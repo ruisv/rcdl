@@ -1,0 +1,621 @@
+// SPDX-License-Identifier: Apache-2.0 AND MIT
+//
+// Convolution lowering for the RK3588 NPU. The convolution-buffer tiling,
+// weight / bias packing and register-command sequence are ported from Mesa's
+// rocket driver (src/gallium/drivers/rocket/rkt_{task,coefs,regcmd,ml}.c):
+//
+//   Copyright (c) 2024 Tomeu Vizoso <tomeu@tomeuvizoso.net>
+//   SPDX-License-Identifier: MIT
+//
+//   Permission is hereby granted, free of charge, to any person obtaining a
+//   copy of this software and associated documentation files (the "Software"),
+//   to deal in the Software without restriction, including without limitation
+//   the rights to use, copy, modify, merge, publish, distribute, sublicense,
+//   and/or sell copies of the Software, and to permit persons to whom the
+//   Software is furnished to do so, subject to the following conditions:
+//   The above copyright notice and this permission notice (including the next
+//   paragraph) shall be included in all copies or substantial portions of the
+//   Software. THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND.
+//
+// Changes from the Mesa code: width is the fast (innermost) spatial axis and
+// height the slow one throughout (Mesa takes TFLite dims[1] as "width", which
+// is only right for square tensors); submission goes through the vendor rknpu
+// driver's task descriptors instead of the mainline rocket driver; weights too
+// large for the convolution buffer are rejected instead of mis-tiled; the
+// requantization multiplier is rounded rather than truncated-plus-one; the
+// shape-specific workarounds Mesa carries for single MobileNet layers are not
+// ported.
+#include "rcdl/npu/conv.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <sstream>
+
+#include "rcdl/core/status.h"
+#include "regs.h"
+#include "rknpu_abi.h"
+
+namespace rcdl::npu {
+
+using namespace regs;
+
+namespace {
+
+// Convolution buffer (CBUF): 12 banks x 256 entries x 128 bytes per core.
+constexpr unsigned kCbufBanks = 12;
+constexpr unsigned kCbufEntriesPerBank = 256;
+constexpr unsigned kCbufEntrySize = 32768 / kCbufEntriesPerBank;
+constexpr unsigned kFeatureAtomic = 16;  // int8 channels per feature atomic (C2)
+constexpr unsigned kWeightAtomic = 32;
+constexpr unsigned kAtomicK = 16;
+
+[[noreturn]] void fail(const std::string& msg) { throw Error(-1, "RCDL npu conv: " + msg); }
+
+unsigned alignUp(unsigned v, unsigned a) { return (v + a - 1) / a * a; }
+unsigned divUp(unsigned v, unsigned d) { return (v + d - 1) / d; }
+
+/// Bytes of one feature row in the NPU layout ([C/16][H][W][16]).
+unsigned lineBytes(unsigned width) { return width * kAtomicK; }
+
+struct Task {
+  unsigned top_slice = 0, bottom_slice = 0;
+  unsigned pad_top = 0, pad_bottom = 0, pad_left = 0, pad_right = 0;
+  unsigned input_height = 0;  // rows of this task
+  unsigned output_width = 0, output_height = 0;
+  unsigned input_offset = 0, output_offset = 0;  // bytes into the I/O tensors
+  unsigned input_banks = 0, weights_banks = 0;
+  unsigned atomic_count = 0;
+};
+
+}  // namespace
+
+struct Conv2d::Impl {
+  Device dev;
+  Conv2dDesc d;
+  uint32_t core_mask = 1;
+
+  // Derived layout.
+  unsigned in_c_aligned = 0;   // input channels padded to the feature atomic
+  unsigned out_c_aligned = 0;  // output channels the DPU writes
+  unsigned kernels = 0;        // weight kernels (1 when depthwise)
+  bool reuse_weights = false;
+  Requant rq;
+  std::vector<Task> tasks;
+
+  std::unique_ptr<Buffer> weights, biases, input, output, regcmd, taskbuf;
+  std::vector<uint32_t> task_words;  // regcmd words per task, incl. 4-word tail
+  double last_npu_us = 0;
+
+  Impl(const Device& device) : dev(device) {}
+
+  // ---- tiling (rkt_task.c) ----------------------------------------------
+  unsigned entriesPerSlice() const {
+    const unsigned atomics_per_entry = kCbufEntrySize / kFeatureAtomic;
+    const unsigned total = divUp(d.in_c, kFeatureAtomic);
+    const unsigned last = total % atomics_per_entry;
+    const unsigned whole = (total / atomics_per_entry) * d.in_w;
+    // A remainder of 3 or 7 atomics is padded (see data_entries in emitTask);
+    // count a whole entry per pixel for it, as Mesa does for 3.
+    const unsigned frac = (last == 3 || last == 7) ? d.in_w : divUp(last * d.in_w, atomics_per_entry);
+    return whole + frac;
+  }
+  unsigned inputBanks() const {
+    return divUp(entriesPerSlice() * d.in_h, kCbufEntriesPerBank);
+  }
+  unsigned weightBanks() const {
+    unsigned bytes = d.kernel_w * d.kernel_h * in_c_aligned;
+    if (!d.depthwise) bytes *= d.out_c;
+    // Mesa adds one spare bank; the vendor blob does the same.
+    return divUp(divUp(bytes, kCbufEntrySize), kCbufEntriesPerBank) + 1;
+  }
+
+  void splitTasks() {
+    const unsigned eps = entriesPerSlice();
+    const unsigned in_banks_needed = inputBanks();
+    const unsigned w_banks_needed = weightBanks();
+    if (w_banks_needed + 1 >= kCbufBanks) {
+      std::ostringstream os;
+      os << "weights need " << w_banks_needed << " of " << kCbufBanks
+         << " convolution-buffer banks; output-channel splitting is not implemented yet";
+      fail(os.str());
+    }
+    reuse_weights = true;
+    const unsigned avail_in = kCbufBanks - w_banks_needed;
+    const unsigned avail_w = w_banks_needed;
+    const unsigned kh = d.kernel_h, s = d.stride, H = d.in_h;
+
+    if (in_banks_needed <= avail_in) {
+      Task t;
+      t.top_slice = 0;
+      t.bottom_slice = H - 1;
+      t.pad_top = d.pad_top;
+      t.pad_bottom = d.pad_bottom;
+      t.pad_left = d.pad_left;
+      t.pad_right = d.pad_right;
+      t.input_banks = in_banks_needed;
+      t.weights_banks = kCbufBanks - in_banks_needed;
+      tasks.push_back(t);
+    } else {
+      const unsigned avail_slices = kCbufEntriesPerBank * avail_in / eps;
+      if (avail_slices < kh + s) fail("a single input row does not fit the convolution buffer");
+      Task first;
+      first.top_slice = 0;
+      first.bottom_slice = avail_slices - 1;
+      first.pad_top = d.pad_top;
+      first.pad_left = d.pad_left;
+      first.pad_right = d.pad_right;
+      tasks.push_back(first);
+      // Each later task starts at the first input row the next output row needs.
+      for (unsigned slice = kh - d.pad_top - 1; slice < H;) {
+        const Task& prev = tasks.back();
+        while (slice <= prev.bottom_slice) slice += s;
+        if (slice > prev.bottom_slice) slice -= s;
+        Task t;
+        t.top_slice = std::min(slice, prev.bottom_slice) - (kh - 1) + s;
+        t.bottom_slice = t.top_slice + avail_slices - 1;
+        t.pad_left = d.pad_left;
+        t.pad_right = d.pad_right;
+        if (t.bottom_slice >= H - 1) {
+          t.bottom_slice = H - 1;
+          t.pad_bottom = d.pad_bottom;
+          tasks.push_back(t);
+          break;
+        }
+        slice = t.top_slice + kh - 1;
+        tasks.push_back(t);
+      }
+      const Task& last = tasks.back();
+      if (last.top_slice >= H || last.bottom_slice >= H + d.pad_bottom) tasks.pop_back();
+    }
+
+    unsigned rows_done = 0;
+    for (Task& t : tasks) {
+      if (t.input_banks == 0) {
+        t.input_banks = avail_in;
+        t.weights_banks = avail_w;
+      }
+      t.bottom_slice = std::min(t.bottom_slice, H - 1);
+      t.input_height = t.bottom_slice - t.top_slice + 1;
+      t.output_width = (d.in_w + t.pad_left + t.pad_right - d.kernel_w) / s + 1;
+      t.output_height = (t.input_height + t.pad_top + t.pad_bottom - kh) / s + 1;
+      t.atomic_count = t.output_width * t.output_height;
+      t.input_offset = lineBytes(d.in_w) * t.top_slice;
+      t.output_offset = lineBytes(d.outW()) * rows_done;
+      rows_done += t.output_height;
+    }
+    if (rows_done != unsigned(d.outH())) {
+      std::ostringstream os;
+      os << "tiling produced " << rows_done << " output rows, expected " << d.outH();
+      fail(os.str());
+    }
+  }
+
+  // ---- weights and biases (rkt_coefs.c) ----------------------------------
+  void packWeights(const uint8_t* w) {
+    const unsigned kh = d.kernel_h, kw = d.kernel_w, IC = d.in_c;
+    const unsigned oc_count = d.depthwise ? 1 : alignUp(d.out_c, 2);
+    const unsigned groups = d.depthwise ? kWeightAtomic * 2 : kWeightAtomic;
+    const unsigned ic1_n = divUp(in_c_aligned, groups);
+    const unsigned ic2_n = std::min(in_c_aligned, groups);
+    const unsigned oc2_n = std::min(oc_count, kWeightAtomic);
+    const size_t size = size_t(kh) * kw * oc_count * alignUp(in_c_aligned, kWeightAtomic) * 2;
+    weights = std::make_unique<Buffer>(dev, size, Buffer::kCacheable, core_mask);
+    int8_t* out = weights->as<int8_t>();
+    const int wzp = d.weight.zero_point;
+    size_t n = 0;
+    for (unsigned oc1 = 0; oc1 < divUp(oc_count, kWeightAtomic); ++oc1)
+      for (unsigned ic1 = 0; ic1 < ic1_n; ++ic1)
+        for (unsigned y = 0; y < kh; ++y)
+          for (unsigned x = 0; x < kw; ++x)
+            for (unsigned oc2 = 0; oc2 < oc2_n; ++oc2)
+              for (unsigned ic2 = 0; ic2 < ic2_n; ++ic2) {
+                const unsigned oc = oc1 * kWeightAtomic + oc2;
+                const unsigned ic = ic1 * groups + ic2;
+                if (d.out_c > 2 && oc >= alignUp(d.out_c, 2) && !d.depthwise) continue;
+                if (!d.depthwise && oc >= unsigned(d.out_c)) {
+                  out[n++] = 0;
+                } else if (ic >= IC) {
+                  // Padding channels of the last group of 32: only the first 16
+                  // are stored when the real count ends in the lower half.
+                  if (ic2 < 16 || (IC % 32) > 16) out[n++] = int8_t(wzp - 0x80);
+                } else {
+                  const size_t idx = ((size_t(oc) * kh + y) * kw + x) * IC + ic;
+                  out[n++] = int8_t(int(w[idx]) - 0x80);
+                }
+              }
+    if (n > size) fail("weight packing overran its buffer");
+    weights->syncToDevice();
+  }
+
+  void packBiases(const uint8_t* w, const int32_t* bias) {
+    const unsigned kh = d.kernel_h, kw = d.kernel_w, IC = d.in_c, OC = d.out_c;
+    const int izp = d.input.zero_point, wzp = d.weight.zero_point;
+    std::vector<int64_t> corrected(OC);
+    int64_t worst = 0;
+    for (unsigned oc = 0; oc < OC; ++oc) {
+      // The NPU sees inputs as (x - 128); fold (x_zp - 128) * sum(w - w_zp) in.
+      int64_t wsum = 0, wabs = 0;
+      if (d.depthwise) {
+        for (unsigned i = 0; i < kh * kw; ++i) {
+          const int v = int(w[size_t(i) * IC + oc]) - wzp;
+          wsum += v;
+          wabs += std::abs(v);
+        }
+      } else {
+        const size_t base = size_t(oc) * kh * kw * IC;
+        for (size_t i = 0; i < size_t(kh) * kw * IC; ++i) {
+          const int v = int(w[base + i]) - wzp;
+          wsum += v;
+          wabs += std::abs(v);
+        }
+      }
+      const int64_t b = bias ? bias[oc] : 0;
+      corrected[oc] = b - wsum * (izp - 0x80);
+      worst = std::max(worst, wabs * 255 + std::abs(b));
+    }
+    // The accumulator reaches the DPU as 32 bits: shift it down if it could
+    // overflow (CORE_CLIP_TRUNCATE), and the bias with it.
+    unsigned t = 0;
+    while ((worst >> t) > 0x7fffffff) ++t;
+    rq.truncate = t;
+
+    biases = std::make_unique<Buffer>(dev, alignUp(out_c_aligned, 16) * sizeof(int32_t),
+                                      Buffer::kCacheable, core_mask);
+    int32_t* out = biases->as<int32_t>();
+    for (unsigned oc = 0; oc < OC; ++oc) out[oc] = int32_t(corrected[oc] / (int64_t(1) << t));
+    biases->syncToDevice();
+  }
+
+  void computeRequant() {
+    const double m = double(d.input.scale) * d.weight.scale / d.output.scale;
+    if (!(m > 0) || !std::isfinite(m)) fail("non-positive or non-finite requantization scale");
+    // scale in [2^14, 2^15): 15 significant bits.
+    int s = 14 - int(std::floor(std::log2(m)));
+    long long scale = std::llround(std::ldexp(m, s));
+    if (scale >= (1 << 15)) {
+      --s;
+      scale = std::llround(std::ldexp(m, s));
+    }
+    s -= int(rq.truncate);
+    if (s < 0 || s > 0xfff) fail("requantization shift out of range");
+    rq.scale = uint32_t(scale);
+    rq.shift = uint32_t(s);
+    rq.offset = d.output.zero_point - 0x80;
+  }
+
+  // ---- register commands (rkt_regcmd.c) -----------------------------------
+  void emitTask(std::vector<uint64_t>& r, const Task& t, bool chained) const {
+    auto raw = [&](uint32_t target, uint32_t reg, uint32_t value) {
+      r.push_back((uint64_t(target) << 48) | (uint64_t(value) << 16) | reg);
+    };
+    auto emit = [&](uint32_t reg, uint32_t value) { raw(targetOf(reg) + 1, reg, value); };
+
+    const unsigned W = d.in_w, H = d.in_h;
+    const unsigned line_stride = lineBytes(W) / 4;
+    const unsigned surf_stride = unsigned(float(line_stride) * (float(H) / 4 - 1));
+    const unsigned out_surf_stride = d.outW() * d.outH();
+    // CBUF space one input row takes, in 4-atomic (64-byte) units. A pixel
+    // whose feature-atomic count is 3 mod 4 is padded by one atomic (measured
+    // on RK3588: 48, 112 and 176 channels need it, 80 and 96 must not have
+    // it; Mesa's 40x40x40 special case is the same rule).
+    unsigned atomics = divUp(d.in_c, kFeatureAtomic);
+    if (atomics % 4 == 3) ++atomics;
+    const unsigned data_entries = divUp(W * atomics, 4);
+    const unsigned surfaces_per_row = d.outW() * d.outH() * 2 * (d.depthwise ? 2 : 1);
+    const uint32_t in_addr = input->dmaAddr() + t.input_offset;
+    const uint32_t out_addr = output->dmaAddr() + t.output_offset;
+
+    uint32_t con0 = CNA_CBUF_CON0_WEIGHT_BANK(t.weights_banks) |
+                    CNA_CBUF_CON0_DATA_BANK(t.input_banks);
+    if (&t != &tasks.front() && reuse_weights) con0 |= CNA_CBUF_CON0_WEIGHT_REUSE(1);
+    emit(REG_CNA_CBUF_CON0, con0);
+    emit(REG_CNA_DCOMP_REGNUM, 0);
+    emit(REG_CNA_DCOMP_CTRL, 0);
+    const uint32_t con1 = d.depthwise ? CNA_CONV_CON1_CONV_MODE(3) : 0;
+    emit(REG_CNA_CONV_CON1, con1);
+    emit(REG_DPU_S_POINTER, DPU_S_POINTER_POINTER_PP_MODE(1) | DPU_S_POINTER_EXECUTER_PP_EN(1) |
+                                DPU_S_POINTER_POINTER_PP_EN(1));
+    emit(REG_DPU_RDMA_RDMA_S_POINTER, DPU_RDMA_RDMA_S_POINTER_POINTER_PP_MODE(1) |
+                                          DPU_RDMA_RDMA_S_POINTER_EXECUTER_PP_EN(1) |
+                                          DPU_RDMA_RDMA_S_POINTER_POINTER_PP_EN(1));
+    emit(REG_CNA_CONV_CON1, con1);
+    emit(REG_CNA_CONV_CON2, CNA_CONV_CON2_FEATURE_GRAINS(50 + d.stride + 1));
+    emit(REG_CNA_CONV_CON3,
+         CNA_CONV_CON3_CONV_X_STRIDE(d.stride) | CNA_CONV_CON3_CONV_Y_STRIDE(d.stride));
+    emit(REG_CNA_DATA_SIZE0,
+         CNA_DATA_SIZE0_DATAIN_WIDTH(W) | CNA_DATA_SIZE0_DATAIN_HEIGHT(t.input_height));
+    emit(REG_CNA_DATA_SIZE1, CNA_DATA_SIZE1_DATAIN_CHANNEL_REAL(d.in_c - 1) |
+                                 CNA_DATA_SIZE1_DATAIN_CHANNEL(in_c_aligned));
+    emit(REG_CNA_DATA_SIZE2, CNA_DATA_SIZE2_DATAOUT_WIDTH(t.output_width));
+    emit(REG_CNA_DATA_SIZE3, CNA_DATA_SIZE3_DATAOUT_ATOMICS(t.atomic_count));
+    emit(REG_CNA_WEIGHT_SIZE0, d.kernel_w * d.kernel_h * in_c_aligned * kernels);
+    emit(REG_CNA_WEIGHT_SIZE1, d.kernel_w * d.kernel_h * in_c_aligned);
+    emit(REG_CNA_WEIGHT_SIZE2, CNA_WEIGHT_SIZE2_WEIGHT_WIDTH(d.kernel_w) |
+                                   CNA_WEIGHT_SIZE2_WEIGHT_HEIGHT(d.kernel_h) |
+                                   CNA_WEIGHT_SIZE2_WEIGHT_KERNELS(kernels));
+    emit(REG_CNA_CBUF_CON0, con0);
+    emit(REG_CNA_CBUF_CON1, CNA_CBUF_CON1_DATA_ENTRIES(data_entries));
+    emit(REG_CNA_CVT_CON0,
+         CNA_CVT_CON0_DATA_SIGN(1) | CNA_CVT_CON0_CVT_TYPE(1) | CNA_CVT_CON0_CVT_BYPASS(1));
+    emit(REG_CNA_CVT_CON1, CNA_CVT_CON1_CVT_SCALE0(1));
+    emit(REG_CNA_CVT_CON2, CNA_CVT_CON2_CVT_SCALE1(1));
+    emit(REG_CNA_CVT_CON3, CNA_CVT_CON3_CVT_SCALE2(1));
+    emit(REG_CNA_CVT_CON4, CNA_CVT_CON4_CVT_SCALE3(1));
+    emit(REG_CNA_FC_CON0, 0);
+    emit(REG_CNA_FC_CON1, 0);
+    emit(REG_CNA_PAD_CON0, CNA_PAD_CON0_PAD_LEFT(t.pad_left) | CNA_PAD_CON0_PAD_TOP(t.pad_top));
+    emit(REG_CNA_FEATURE_DATA_ADDR, in_addr);
+    emit(REG_CNA_FC_CON2, 0);
+    emit(REG_CNA_DMA_CON0, CNA_DMA_CON0_WEIGHT_BURST_LEN(15) | CNA_DMA_CON0_DATA_BURST_LEN(15));
+    emit(REG_CNA_DMA_CON1, CNA_DMA_CON1_LINE_STRIDE(line_stride));
+    emit(REG_CNA_DMA_CON2, CNA_DMA_CON2_SURF_STRIDE(surf_stride));
+    emit(REG_CNA_FC_DATA_SIZE0,
+         CNA_FC_DATA_SIZE0_DMA_WIDTH(W) | CNA_FC_DATA_SIZE0_DMA_HEIGHT(t.input_height));
+    emit(REG_CNA_FC_DATA_SIZE1, CNA_FC_DATA_SIZE1_DMA_CHANNEL(in_c_aligned));
+    emit(REG_CNA_DCOMP_CTRL, 0);
+    emit(REG_CNA_DCOMP_REGNUM, 0);
+    emit(REG_CNA_DCOMP_ADDR0, weights->dmaAddr());
+    const uint32_t dcomp_amounts[] = {
+        REG_CNA_DCOMP_AMOUNT0,  REG_CNA_DCOMP_AMOUNT1,  REG_CNA_DCOMP_AMOUNT2,
+        REG_CNA_DCOMP_AMOUNT3,  REG_CNA_DCOMP_AMOUNT4,  REG_CNA_DCOMP_AMOUNT5,
+        REG_CNA_DCOMP_AMOUNT6,  REG_CNA_DCOMP_AMOUNT7,  REG_CNA_DCOMP_AMOUNT8,
+        REG_CNA_DCOMP_AMOUNT9,  REG_CNA_DCOMP_AMOUNT10, REG_CNA_DCOMP_AMOUNT11,
+        REG_CNA_DCOMP_AMOUNT12, REG_CNA_DCOMP_AMOUNT13, REG_CNA_DCOMP_AMOUNT14,
+        REG_CNA_DCOMP_AMOUNT15};
+    for (uint32_t reg : dcomp_amounts) emit(reg, 0);
+    emit(REG_CNA_CVT_CON5, 0);
+    // Padding value = the input zero point in the NPU's signed domain,
+    // replicated into both bytes of the low half-word (what the blob writes).
+    const uint32_t pb = uint32_t(d.input.zero_point - 0x80) & 0xff;
+    emit(REG_CNA_PAD_CON1, uint32_t(int32_t(int16_t((pb << 8) | pb))));
+
+    emit(REG_CORE_MISC_CFG, CORE_MISC_CFG_QD_EN(1) | (d.depthwise ? CORE_MISC_CFG_DW_EN(1) : 0));
+    emit(REG_CORE_DATAOUT_SIZE_0, CORE_DATAOUT_SIZE_0_DATAOUT_HEIGHT(t.output_height - 1) |
+                                      CORE_DATAOUT_SIZE_0_DATAOUT_WIDTH(t.output_width - 1));
+    emit(REG_CORE_DATAOUT_SIZE_1, CORE_DATAOUT_SIZE_1_DATAOUT_CHANNEL(out_c_aligned - 1));
+    emit(REG_CORE_CLIP_TRUNCATE, CORE_CLIP_TRUNCATE_CLIP_TRUNCATE(rq.truncate));
+    raw(TARGET_CORE + 1, 0x3030, 0);
+
+    emit(REG_DPU_FEATURE_MODE_CFG, DPU_FEATURE_MODE_CFG_BURST_LEN(15) |
+                                       DPU_FEATURE_MODE_CFG_OUTPUT_MODE(2) |
+                                       (d.depthwise ? DPU_FEATURE_MODE_CFG_CONV_MODE(3) : 0));
+    emit(REG_DPU_DATA_FORMAT, 0);
+    emit(REG_DPU_OFFSET_PEND, 0);
+    emit(REG_DPU_DST_BASE_ADDR, out_addr);
+    emit(REG_DPU_DST_SURF_STRIDE, DPU_DST_SURF_STRIDE_DST_SURF_STRIDE(out_surf_stride));
+    emit(REG_DPU_DATA_CUBE_WIDTH, DPU_DATA_CUBE_WIDTH_WIDTH(t.output_width - 1));
+    emit(REG_DPU_DATA_CUBE_HEIGHT, DPU_DATA_CUBE_HEIGHT_HEIGHT(t.output_height - 1));
+    emit(REG_DPU_DATA_CUBE_NOTCH_ADDR, 0);
+    emit(REG_DPU_DATA_CUBE_CHANNEL, DPU_DATA_CUBE_CHANNEL_ORIG_CHANNEL(d.out_c - 1) |
+                                        DPU_DATA_CUBE_CHANNEL_CHANNEL(out_c_aligned - 1));
+    emit(REG_DPU_BS_CFG, DPU_BS_CFG_BS_ALU_ALGO(2) | DPU_BS_CFG_BS_ALU_SRC(1) |
+                             DPU_BS_CFG_BS_RELU_BYPASS(1) | DPU_BS_CFG_BS_MUL_BYPASS(1));
+    emit(REG_DPU_BS_ALU_CFG, 0);
+    emit(REG_DPU_BS_MUL_CFG, 0);
+    emit(REG_DPU_BS_RELUX_CMP_VALUE, 0);
+    const unsigned ow = d.depthwise ? 3 : 1;
+    emit(REG_DPU_BS_OW_CFG,
+         DPU_BS_OW_CFG_SIZE_E_2(ow) | DPU_BS_OW_CFG_SIZE_E_1(ow) | DPU_BS_OW_CFG_SIZE_E_0(ow));
+    emit(REG_DPU_BS_OW_OP, DPU_BS_OW_OP_OW_OP(uint32_t(0x80 - d.weight.zero_point) & 0xffff));
+    emit(REG_DPU_WDMA_SIZE_0, DPU_WDMA_SIZE_0_CHANNEL_WDMA(out_c_aligned - 1));
+    emit(REG_DPU_WDMA_SIZE_1, DPU_WDMA_SIZE_1_HEIGHT_WDMA(t.output_height - 1) |
+                                  DPU_WDMA_SIZE_1_WIDTH_WDMA(t.output_width - 1));
+    emit(REG_DPU_BN_CFG, DPU_BN_CFG_BN_RELU_BYPASS(1) | DPU_BN_CFG_BN_MUL_BYPASS(1) |
+                             DPU_BN_CFG_BN_ALU_BYPASS(1) | DPU_BN_CFG_BN_BYPASS(1));
+    emit(REG_DPU_BN_ALU_CFG, 0);
+    emit(REG_DPU_BN_MUL_CFG, 0);
+    emit(REG_DPU_BN_RELUX_CMP_VALUE, 0);
+    emit(REG_DPU_EW_CFG, DPU_EW_CFG_EW_RELU_BYPASS(1) | DPU_EW_CFG_EW_OP_CVT_BYPASS(1) |
+                             DPU_EW_CFG_EW_LUT_BYPASS(1) | DPU_EW_CFG_EW_OP_BYPASS(1) |
+                             DPU_EW_CFG_EW_BYPASS(1));
+    emit(REG_DPU_EW_CVT_OFFSET_VALUE, 0);
+    emit(REG_DPU_EW_CVT_SCALE_VALUE, DPU_EW_CVT_SCALE_VALUE_EW_OP_CVT_SCALE(1));
+    emit(REG_DPU_EW_RELUX_CMP_VALUE, 0);
+    emit(REG_DPU_OUT_CVT_OFFSET, uint32_t(rq.offset));
+    emit(REG_DPU_OUT_CVT_SCALE, DPU_OUT_CVT_SCALE_OUT_CVT_SCALE(rq.scale));
+    emit(REG_DPU_OUT_CVT_SHIFT, DPU_OUT_CVT_SHIFT_OUT_CVT_SHIFT(rq.shift));
+    const uint32_t ew_values[] = {REG_DPU_EW_OP_VALUE_0, REG_DPU_EW_OP_VALUE_1,
+                                  REG_DPU_EW_OP_VALUE_2, REG_DPU_EW_OP_VALUE_3,
+                                  REG_DPU_EW_OP_VALUE_4, REG_DPU_EW_OP_VALUE_5,
+                                  REG_DPU_EW_OP_VALUE_6, REG_DPU_EW_OP_VALUE_7};
+    for (uint32_t reg : ew_values) emit(reg, 0);
+    emit(REG_DPU_SURFACE_ADD, DPU_SURFACE_ADD_SURF_ADD(surfaces_per_row));
+    raw(TARGET_DPU + 1, 0x40c4, 0);
+    const uint32_t lut_regs[] = {REG_DPU_LUT_ACCESS_CFG,     REG_DPU_LUT_ACCESS_DATA,
+                                 REG_DPU_LUT_CFG,            REG_DPU_LUT_INFO,
+                                 REG_DPU_LUT_LE_START,       REG_DPU_LUT_LE_END,
+                                 REG_DPU_LUT_LO_START,       REG_DPU_LUT_LO_END,
+                                 REG_DPU_LUT_LE_SLOPE_SCALE, REG_DPU_LUT_LE_SLOPE_SHIFT,
+                                 REG_DPU_LUT_LO_SLOPE_SCALE, REG_DPU_LUT_LO_SLOPE_SHIFT};
+    for (uint32_t reg : lut_regs) emit(reg, 0);
+    emit(REG_DPU_RDMA_RDMA_DATA_CUBE_WIDTH,
+         DPU_RDMA_RDMA_DATA_CUBE_WIDTH_WIDTH(t.output_width - 1));
+    emit(REG_DPU_RDMA_RDMA_DATA_CUBE_HEIGHT,
+         DPU_RDMA_RDMA_DATA_CUBE_HEIGHT_HEIGHT(t.output_height - 1));
+    emit(REG_DPU_RDMA_RDMA_DATA_CUBE_CHANNEL,
+         DPU_RDMA_RDMA_DATA_CUBE_CHANNEL_CHANNEL(out_c_aligned - 1));
+    emit(REG_DPU_RDMA_RDMA_SRC_BASE_ADDR, 0);
+    emit(REG_DPU_RDMA_RDMA_BRDMA_CFG, DPU_RDMA_RDMA_BRDMA_CFG_BRDMA_DATA_USE(1));
+    emit(REG_DPU_RDMA_RDMA_BS_BASE_ADDR, biases->dmaAddr());
+    emit(REG_DPU_RDMA_RDMA_NRDMA_CFG, 0);
+    emit(REG_DPU_RDMA_RDMA_BN_BASE_ADDR, 0);
+    emit(REG_DPU_RDMA_RDMA_ERDMA_CFG, DPU_RDMA_RDMA_ERDMA_CFG_ERDMA_DISABLE(1));
+    emit(REG_DPU_RDMA_RDMA_EW_BASE_ADDR, 0);
+    emit(REG_DPU_RDMA_RDMA_EW_SURF_STRIDE, 0);
+    emit(REG_DPU_RDMA_RDMA_FEATURE_MODE_CFG,
+         DPU_RDMA_RDMA_FEATURE_MODE_CFG_BURST_LEN(15) |
+             DPU_RDMA_RDMA_FEATURE_MODE_CFG_MRDMA_DISABLE(1) |
+             (d.depthwise ? DPU_RDMA_RDMA_FEATURE_MODE_CFG_CONV_MODE(3) : 0));
+    emit(REG_DPU_RDMA_RDMA_SRC_DMA_CFG, 0);
+    emit(REG_DPU_RDMA_RDMA_SURF_NOTCH, 0);
+    emit(REG_DPU_RDMA_RDMA_PAD_CFG, 0);
+    emit(REG_DPU_RDMA_RDMA_WEIGHT, DPU_RDMA_RDMA_WEIGHT_E_WEIGHT(1) |
+                                       DPU_RDMA_RDMA_WEIGHT_N_WEIGHT(1) |
+                                       DPU_RDMA_RDMA_WEIGHT_B_WEIGHT(1) |
+                                       DPU_RDMA_RDMA_WEIGHT_M_WEIGHT(1));
+    emit(REG_DPU_RDMA_RDMA_EW_SURF_NOTCH, 0);
+
+    // PC tail: next-task address and fetch amount (patched by the caller when
+    // chained), the version word the TRM requires before op_en, then op_en
+    // for every block.
+    if (chained)
+      emit(REG_PC_BASE_ADDRESS, 0);
+    else
+      r.push_back(0);
+    emit(REG_PC_REGISTER_AMOUNTS, 0);
+    r.push_back(0x0041000000000000ull);
+    // 0x1d: op_en plus the per-block enables in bits 1..4 (CNA, CORE, DPU,
+    // DPU_RDMA groups) -- the value Mesa writes for a convolution.
+    raw(0x81, REG_PC_OPERATION_ENABLE, (14u << 1) | PC_OPERATION_ENABLE_OP_EN(1));
+  }
+
+  void compile() {
+    const size_t n = tasks.size();
+    std::vector<std::vector<uint64_t>> lists(n);
+    size_t total = 0;
+    for (size_t i = 0; i < n; ++i) {
+      emitTask(lists[i], tasks[i], n > 1);
+      total += alignUp(unsigned(lists[i].size() * 8), 64);
+    }
+    regcmd = std::make_unique<Buffer>(dev, total, Buffer::kCacheable, core_mask);
+    taskbuf = std::make_unique<Buffer>(dev, n * sizeof(abi::Task),
+                                       Buffer::kCacheable | Buffer::kKernelMapping, core_mask);
+    auto* bytes = regcmd->as<uint8_t>();
+    auto* descs = taskbuf->as<abi::Task>();
+    size_t off = 0;
+    task_words.clear();
+    for (size_t i = 0; i < n; ++i) {
+      auto& words = lists[i];
+      const size_t sz = words.size();
+      const size_t next_off = off + alignUp(unsigned(sz * 8), 64);
+      if (i + 1 < n) {
+        // Point this task's tail at the next list (address, then amount).
+        words[sz - 4] |= uint64_t(regcmd->dmaAddr() + next_off) << 16;
+        const unsigned next_fetch = alignUp(unsigned((lists[i + 1].size() - 4) / 2), 2);
+        words[sz - 3] |= uint64_t(next_fetch) << 16;
+      }
+      std::memcpy(bytes + off, words.data(), sz * 8);
+      abi::Task& t = descs[i];
+      std::memset(&t, 0, sizeof(t));
+      t.op_idx = 1;
+      t.enable_mask = 0xd;
+      t.int_mask = abi::kIntDpu;
+      t.int_clear = abi::kIntClearAll;
+      t.regcfg_amount = uint32_t(sz - 4);
+      t.regcmd_addr = regcmd->dmaAddr() + off;
+      task_words.push_back(uint32_t(sz));
+      off = next_off;
+    }
+    regcmd->syncToDevice();
+    taskbuf->syncToDevice();
+  }
+};
+
+Conv2d::Conv2d(const Device& dev, const Conv2dDesc& desc, const uint8_t* weights,
+               const int32_t* bias, int core)
+    : p_(std::make_unique<Impl>(dev)) {
+  Impl& p = *p_;
+  p.d = desc;
+  const Conv2dDesc& d = p.d;
+  if (core < 0 || core > 2) fail("core must be 0, 1 or 2");
+  p.core_mask = 1u << core;
+  if (d.in_h <= 0 || d.in_w <= 0 || d.in_c <= 0 || d.out_c <= 0) fail("empty shape");
+  if (d.in_c < 2) fail("single-channel input is not supported yet");
+  if (d.kernel_h != d.kernel_w) fail("non-square kernels are not supported yet");
+  if (d.stride < 1 || d.stride > 7) fail("stride must be 1..7");
+  if (d.depthwise && d.in_c != d.out_c) fail("depthwise needs out_c == in_c");
+  if (d.outH() <= 0 || d.outW() <= 0) fail("kernel larger than the padded input");
+  if (d.in_h < 4) fail("inputs shorter than 4 rows are not supported yet");
+  for (const QuantParam* q : {&d.input, &d.weight, &d.output})
+    if (q->zero_point < 0 || q->zero_point > 255 || !(q->scale > 0))
+      fail("zero points must be 0..255 and scales positive");
+  if (!weights) fail("weights are required");
+
+  p.in_c_aligned = alignUp(std::max<unsigned>(d.in_c, kFeatureAtomic), kFeatureAtomic);
+  p.out_c_aligned = alignUp(std::max<unsigned>(d.out_c, 32), 32);
+  if (d.depthwise) {
+    if (d.out_c <= 32) p.out_c_aligned *= 2;
+    p.out_c_aligned = alignUp(p.out_c_aligned, 64);
+  }
+  p.kernels = d.depthwise ? 1 : alignUp(d.out_c, 2);
+
+  p.splitTasks();
+  p.packWeights(weights);
+  p.packBiases(weights, bias);
+  p.computeRequant();
+
+  const size_t in_bytes = size_t(p.in_c_aligned) * d.in_h * d.in_w;
+  const size_t out_bytes = size_t(alignUp(p.out_c_aligned, kFeatureAtomic)) * d.outH() * d.outW();
+  p.input = std::make_unique<Buffer>(dev, in_bytes * 2, Buffer::kCacheable, p.core_mask);
+  p.output = std::make_unique<Buffer>(dev, out_bytes * 2, Buffer::kCacheable, p.core_mask);
+  // The driver zeroes new memory through a cached kernel mapping and never
+  // cleans it: without this, those dirty zero lines can be written back over
+  // what the NPU stores, so the first run reads zeros.
+  p.output->syncToDevice();
+  p.compile();
+}
+
+Conv2d::~Conv2d() = default;
+Conv2d::Conv2d(Conv2d&&) noexcept = default;
+Conv2d& Conv2d::operator=(Conv2d&&) noexcept = default;
+
+void Conv2d::run(const uint8_t* in, uint8_t* out) {
+  Impl& p = *p_;
+  const Conv2dDesc& d = p.d;
+  const unsigned H = d.in_h, W = d.in_w, C = d.in_c;
+  // NHWC uint8 -> [C/16][H][W][16] int8 (x - 128); padding channels hold the
+  // zero point so they contribute nothing.
+  int8_t* dst = p.input->as<int8_t>();
+  const int8_t pad = int8_t(d.input.zero_point - 0x80);
+  for (unsigned g = 0; g < p.in_c_aligned / kFeatureAtomic; ++g)
+    for (unsigned y = 0; y < H; ++y)
+      for (unsigned x = 0; x < W; ++x) {
+        const uint8_t* src = in + (size_t(y) * W + x) * C;
+        int8_t* o = dst + ((size_t(g) * H + y) * W + x) * kFeatureAtomic;
+        for (unsigned c = 0; c < kFeatureAtomic; ++c) {
+          const unsigned ch = g * kFeatureAtomic + c;
+          o[c] = ch < C ? int8_t(int(src[ch]) - 0x80) : pad;
+        }
+      }
+  p.input->syncToDevice();
+
+  const auto t0 = std::chrono::steady_clock::now();
+  p.dev.submit(*p.taskbuf, unsigned(p.tasks.size()), p.core_mask);
+  p.last_npu_us =
+      std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+
+  p.output->syncFromDevice();
+  const int8_t* raw = p.output->as<int8_t>();
+  const unsigned OH = d.outH(), OW = d.outW(), OC = d.out_c;
+  for (unsigned y = 0; y < OH; ++y)
+    for (unsigned x = 0; x < OW; ++x) {
+      uint8_t* o = out + (size_t(y) * OW + x) * OC;
+      for (unsigned oc = 0; oc < OC; ++oc) {
+        const unsigned g = oc / kFeatureAtomic, c = oc % kFeatureAtomic;
+        o[oc] = uint8_t(int(raw[((size_t(g) * OH + y) * OW + x) * kFeatureAtomic + c]) + 0x80);
+      }
+    }
+}
+
+const Conv2dDesc& Conv2d::desc() const { return p_->d; }
+const Requant& Conv2d::requant() const { return p_->rq; }
+const Buffer& Conv2d::rawOutput() const { return *p_->output; }
+int Conv2d::taskCount() const { return int(p_->tasks.size()); }
+double Conv2d::lastNpuUs() const { return p_->last_npu_us; }
+
+std::vector<uint64_t> Conv2d::regcmdWords() const {
+  std::vector<uint64_t> all;
+  const auto* bytes = p_->regcmd->as<const uint8_t>();
+  size_t off = 0;
+  for (uint32_t n : p_->task_words) {
+    const auto* w = reinterpret_cast<const uint64_t*>(bytes + off);
+    all.insert(all.end(), w, w + n);
+    off += alignUp(n * 8, 64);
+  }
+  return all;
+}
+
+}  // namespace rcdl::npu

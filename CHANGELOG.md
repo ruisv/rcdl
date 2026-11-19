@@ -6,6 +6,24 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- **Open NPU backend, first step (experimental): one quantized convolution
+  on the RK3588 NPU without librknnrt.** `rcdl::npu::Device` / `Buffer` talk
+  to the rknpu DRM driver directly (allocation, cache sync, task submission);
+  `rcdl::npu::Conv2d` compiles a per-tensor uint8 convolution (any kernel
+  size, stride, padding, depthwise, channel counts that are not multiples of
+  16 or 32, inputs that need several tasks) into NPU register commands and
+  runs it. The tiling, weight packing and register sequence are ported from
+  Mesa's rocket driver (MIT; notice in `src/npu/conv.cc` and the register
+  database `src/npu/registers.xml`); `scripts/gen_npu_regs.py` generates
+  `src/npu/regs.h` from that database. `examples/npu_conv_probe` checks 21
+  shapes, up to the 640×640 first layer of YOLOv8n, against a CPU reference:
+  every output byte equals the requantization the hardware is programmed
+  with (round half up), on all three cores, and alongside librknnrt in the
+  same process or another one. Configure with `-DRCDL_NPU_ONLY=ON` to build
+  just this part, with no librknnrt, RGA, MPP or Python. Not yet wired into
+  `Engine` or the pipelines.
+
 ## [0.2.0] - 2026-11-26
 
 ### Added

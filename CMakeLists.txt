@@ -25,6 +25,30 @@ option(RCDL_BUILD_EXAMPLES "Build example executables" ON)
 option(RCDL_INSTALL "Generate install + find_package(rcdl) export rules" ON)
 option(RCDL_WITH_RGA "Use the RGA 2-D engine for preprocessing when available" ON)
 option(RCDL_WITH_MPP "Use MPP (VPU) for video/JPEG codecs when available" ON)
+option(RCDL_NPU_ONLY
+  "Build only the open NPU backend (rcdl_npu) and its probes: no librknnrt, RGA, MPP or Python" OFF)
+
+# --- open NPU backend --------------------------------------------------------
+# Drives the NPU through the rknpu DRM driver directly; needs nothing but libc.
+add_library(rcdl_npu STATIC
+  src/npu/device.cc
+  src/npu/conv.cc)
+add_library(rcdl::npu ALIAS rcdl_npu)
+target_include_directories(rcdl_npu
+  PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+  PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/npu")
+set_target_properties(rcdl_npu PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_compile_options(rcdl_npu PRIVATE -Wall -Wextra)
+if(RCDL_BUILD_EXAMPLES)
+  add_executable(npu_conv_probe examples/npu_conv_probe.cc)
+  target_link_libraries(npu_conv_probe PRIVATE rcdl_npu)
+endif()
+if(RCDL_NPU_ONLY)
+  message(STATUS "RCDL_NPU_ONLY: building the open NPU backend only")
+  return()
+endif()
 
 find_package(Rknn REQUIRED)
 find_package(Threads REQUIRED)   # std::thread in the async pipelines
@@ -235,8 +259,10 @@ if(RCDL_INSTALL)
     LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
     RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
     INCLUDES DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}")
+  # include/rcdl/npu belongs to the experimental rcdl_npu, which is not installed.
   install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/include/rcdl"
-    DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}")
+    DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}"
+    PATTERN "npu" EXCLUDE)
   install(FILES "${CMAKE_CURRENT_BINARY_DIR}/include/rcdl/version.h"
     DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/rcdl")
 
