@@ -13,8 +13,23 @@
 //   float     round(acc * in_scale * w_scale / out_scale) + zero point
 // A case passes when the NPU equals one of the two hw references everywhere,
 // is within 1 of the float reference, and gives the same bytes twice.
+//
+// Image-input cases ("rgb...") hand the NPU raw 8-bit pixels and let its input
+// converter normalise them; their hw references apply the programmed pixel
+// conversion with a floor or a round-half-up shift, and the float reference
+// (normalised in floating point) may be 2 away. "...dmabuf" cases put the
+// image in a udmabuf, import it and run on it in place.
+#include <fcntl.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
 #include <algorithm>
+#include <array>
 #include <chrono>
+#include <memory>
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -39,6 +54,10 @@ struct Case {
   bool depthwise;
   int izp, wzp, ozp;
   bool identity = false;  // w = I (1x1), bias 0, scales 1: output == input
+  int pix = 0;             // image input with this many bytes per pixel (3, 4)
+  int pix_stride = 0;      // pixels per image row in memory; 0 = w
+  int norm = 0;            // image normalisation: 0 = x / 255, 1 = ImageNet mean/std
+  bool dmabuf = false;     // the image lives in an imported udmabuf
 };
 
 const Case kCases[] = {
@@ -63,29 +82,83 @@ const Case kCases[] = {
     {"depthwise", 32, 32, 32, 32, 3, 1, 1, true, 100, 140, 90},
     {"split_rows", 80, 80, 64, 64, 3, 1, 1, false, 100, 140, 90},
     {"yolo_stem_640", 640, 640, 3, 16, 3, 2, 1, false, 0, 128, 60},
+    // image input: the NPU reads the pixels and normalises them itself
+    {"rgb_yolo", 64, 64, 3, 16, 3, 2, 1, false, 0, 128, 60, false, 3, 0, 0},
+    {"rgb_imagenet", 64, 64, 3, 16, 3, 2, 1, false, 0, 128, 60, false, 3, 0, 1},
+    {"rgb_asym_w", 64, 64, 3, 32, 3, 1, 1, false, 0, 140, 90, false, 3, 0, 1},
+    {"rgb_1x1", 64, 64, 3, 16, 1, 1, 0, false, 0, 128, 60, false, 3, 0, 1},
+    {"rgba", 64, 64, 4, 16, 3, 2, 1, false, 0, 128, 60, false, 4, 0, 1},
+    {"rgbx", 64, 64, 3, 32, 3, 2, 1, false, 0, 128, 60, false, 4, 0, 1},
+    {"rgb_stride80", 50, 70, 3, 16, 3, 1, 0, false, 0, 128, 60, false, 3, 80, 1},
+    {"rgb_stride70", 50, 70, 3, 16, 3, 1, 1, false, 0, 128, 60, false, 3, 0, 1},
+    {"rgb_640", 640, 640, 3, 16, 3, 2, 1, false, 0, 128, 60, false, 3, 0, 0},
+    {"rgb_dmabuf", 64, 64, 3, 16, 3, 2, 1, false, 0, 128, 60, false, 3, 0, 1, true},
+    {"rgbx_640_dmabuf", 640, 640, 3, 16, 3, 2, 1, false, 0, 128, 60, false, 4, 0, 0, true},
 };
 
-std::vector<int64_t> accumulate(const Conv2dDesc& d, const std::vector<uint8_t>& in,
-                                const std::vector<uint8_t>& w, const std::vector<int32_t>& b) {
+const float kImageNetMean[4] = {123.675f, 116.28f, 103.53f, 127.5f};
+const float kImageNetStd[4] = {58.395f, 57.12f, 57.375f, 64.0f};
+
+// A udmabuf: memfd pages exported as a dma-buf, standing in for a frame
+// another device wrote. Returns -1 when /dev/udmabuf is not there.
+#ifndef MFD_CLOEXEC
+#define MFD_CLOEXEC 0x0001U
+#endif
+#ifndef MFD_ALLOW_SEALING
+#define MFD_ALLOW_SEALING 0x0002U
+#endif
+#ifndef F_ADD_SEALS
+#define F_ADD_SEALS 1033
+#endif
+#ifndef F_SEAL_SHRINK
+#define F_SEAL_SHRINK 0x0002
+#endif
+struct UdmabufCreate {
+  uint32_t memfd;
+  uint32_t flags;
+  uint64_t offset;
+  uint64_t size;
+};
+constexpr unsigned long kUdmabufCreate = _IOW('u', 0x42, UdmabufCreate);
+
+int makeUdmabuf(size_t size) {
+  const int mfd = int(syscall(SYS_memfd_create, "npu-probe", MFD_CLOEXEC | MFD_ALLOW_SEALING));
+  if (mfd < 0) return -1;
+  int fd = -1;
+  if (ftruncate(mfd, off_t(size)) == 0 && fcntl(mfd, F_ADD_SEALS, F_SEAL_SHRINK) == 0) {
+    const int dev = open("/dev/udmabuf", O_RDWR | O_CLOEXEC);
+    if (dev >= 0) {
+      UdmabufCreate c{uint32_t(mfd), 0x01 /* UDMABUF_FLAGS_CLOEXEC */, 0, size};
+      fd = ioctl(dev, kUdmabufCreate, &c);
+      close(dev);
+    }
+  }
+  close(mfd);
+  return fd;
+}
+
+template <typename T, typename A = int64_t>
+std::vector<A> accumulate(const Conv2dDesc& d, const std::vector<T>& in,
+                          const std::vector<uint8_t>& w, const std::vector<int32_t>& b) {
   const int OH = d.outH(), OW = d.outW(), OC = d.out_c, C = d.in_c, K = d.kernel_h;
   const int izp = d.input.zero_point, wzp = d.weight.zero_point;
-  std::vector<int64_t> acc(size_t(OH) * OW * OC);
+  std::vector<A> acc(size_t(OH) * OW * OC);
   for (int oy = 0; oy < OH; ++oy)
     for (int ox = 0; ox < OW; ++ox)
       for (int oc = 0; oc < OC; ++oc) {
-        int64_t s = b[oc];
+        A s = A(b[oc]);
         for (int ky = 0; ky < K; ++ky) {
           const int iy = oy * d.stride - d.pad_top + ky;
           if (iy < 0 || iy >= d.in_h) continue;
           for (int kx = 0; kx < K; ++kx) {
             const int ix = ox * d.stride - d.pad_left + kx;
             if (ix < 0 || ix >= d.in_w) continue;
-            const uint8_t* px = &in[(size_t(iy) * d.in_w + ix) * C];
+            const T* px = &in[(size_t(iy) * d.in_w + ix) * C];
             if (d.depthwise) {
-              s += int64_t(px[oc] - izp) * (w[(size_t(ky) * K + kx) * C + oc] - wzp);
+              s += A(px[oc] - izp) * (w[(size_t(ky) * K + kx) * C + oc] - wzp);
             } else {
               const uint8_t* wk = &w[((size_t(oc) * K + ky) * K + kx) * C];
-              for (int ic = 0; ic < C; ++ic) s += int64_t(px[ic] - izp) * (wk[ic] - wzp);
+              for (int ic = 0; ic < C; ++ic) s += A(px[ic] - izp) * (wk[ic] - wzp);
             }
           }
         }
@@ -95,6 +168,11 @@ std::vector<int64_t> accumulate(const Conv2dDesc& d, const std::vector<uint8_t>&
 }
 
 uint8_t clampQ(int64_t v) { return uint8_t(std::min<int64_t>(127, std::max<int64_t>(-128, v)) + 128); }
+
+struct Ref {
+  const char* name;
+  std::vector<int64_t> acc;
+};
 
 bool runCase(const Device& dev, const Case& cs, int core, int iters, bool dump, bool diag) {
   Conv2dDesc d;
@@ -109,10 +187,44 @@ bool runCase(const Device& dev, const Case& cs, int core, int iters, bool dump, 
   d.input = {0.05f, cs.izp};
   d.weight = {0.01f, cs.wzp};
 
-  std::mt19937 rng(0x5eed ^ (cs.h * 131 + cs.c * 7 + cs.oc));
+  std::mt19937 rng(0x5eed ^ (cs.h * 131 + cs.c * 7 + cs.oc + cs.pix * 1009 + cs.pix_stride));
   std::uniform_int_distribution<int> u8(0, 255);
-  std::vector<uint8_t> in(size_t(cs.h) * cs.w * cs.c);
-  for (auto& v : in) v = uint8_t(u8(rng));
+
+  // The input as the NPU is handed it (NHWC, or the raw image), and the
+  // quantized tensor the convolution is defined on (NHWC uint8, per rounding
+  // variant of the pixel conversion) plus its unrounded float version.
+  std::vector<uint8_t> in;
+  std::vector<double> qf;
+  const int stride = cs.pix_stride ? cs.pix_stride : cs.w;
+  if (cs.pix) {
+    d.pixels.enabled = true;
+    d.pixels.channels = cs.pix;
+    d.pixels.stride = cs.pix_stride;
+    float lo = 1e30f, hi = -1e30f;
+    for (int c = 0; c < cs.c; ++c) {
+      d.pixels.mean[c] = cs.norm ? kImageNetMean[c] : 0.f;
+      d.pixels.std[c] = cs.norm ? kImageNetStd[c] : 255.f;
+      lo = std::min(lo, (0.f - d.pixels.mean[c]) / d.pixels.std[c]);
+      hi = std::max(hi, (255.f - d.pixels.mean[c]) / d.pixels.std[c]);
+    }
+    lo = std::min(lo, 0.f);
+    const float scale = (hi - lo) / 255.f;
+    d.input = {scale, int(std::lround(-lo / scale))};
+    in.resize(size_t(cs.h) * stride * cs.pix);
+    for (auto& v : in) v = uint8_t(u8(rng));
+    qf.resize(size_t(cs.h) * cs.w * cs.c);
+    for (int y = 0; y < cs.h; ++y)
+      for (int x = 0; x < cs.w; ++x)
+        for (int c = 0; c < cs.c; ++c) {
+          const double v = (in[(size_t(y) * stride + x) * cs.pix + c] - d.pixels.mean[c]) / d.pixels.std[c];
+          qf[(size_t(y) * cs.w + x) * cs.c + c] = v / d.input.scale + d.input.zero_point;
+        }
+  } else {
+    in.resize(size_t(cs.h) * cs.w * cs.c);
+    for (auto& v : in) v = uint8_t(u8(rng));
+    qf.assign(in.begin(), in.end());
+  }
+
   const size_t wcount = cs.depthwise ? size_t(cs.k) * cs.k * cs.c : size_t(d.out_c) * cs.k * cs.k * cs.c;
   std::vector<uint8_t> w(wcount);
   std::uniform_int_distribution<int> wd(std::max(0, cs.wzp - 60), std::min(255, cs.wzp + 60));
@@ -126,11 +238,11 @@ bool runCase(const Device& dev, const Case& cs, int core, int iters, bool dump, 
 
   // Pick the bias spread and output scale from the accumulator statistics so
   // the outputs use most of the uint8 range.
-  auto acc0 = accumulate(d, in, w, zero_bias);
+  auto acc0 = accumulate<double, double>(d, qf, w, zero_bias);
   double mean = 0, sq = 0;
-  for (int64_t a : acc0) mean += double(a);
+  for (double a : acc0) mean += a;
   mean /= double(acc0.size());
-  for (int64_t a : acc0) sq += (double(a) - mean) * (double(a) - mean);
+  for (double a : acc0) sq += (a - mean) * (a - mean);
   const double sigma = std::sqrt(sq / double(acc0.size())) + 1.0;
   std::uniform_int_distribution<int> bd(-int(sigma), int(sigma));
   if (cs.identity) {
@@ -141,38 +253,134 @@ bool runCase(const Device& dev, const Case& cs, int core, int iters, bool dump, 
     d.output = {float(3.5 * sigma * d.input.scale * d.weight.scale / 127.0), cs.ozp};
   }
 
-  auto acc = accumulate(d, in, w, bias);
-
   Conv2d conv(dev, d, w.data(), bias.data(), core);
   const auto& rq = conv.requant();
+
+  std::vector<Ref> refs;
+  if (cs.pix) {
+    const auto& pc = conv.pixelConvert();
+    for (int rounded = 0; rounded < 2; ++rounded) {
+      std::vector<uint8_t> q(size_t(cs.h) * cs.w * cs.c);
+      for (int y = 0; y < cs.h; ++y)
+        for (int x = 0; x < cs.w; ++x)
+          for (int c = 0; c < cs.c; ++c) {
+            const int64_t px = in[(size_t(y) * stride + x) * cs.pix + c];
+            int64_t prod = px * int64_t(pc.scale[c]);
+            if (rounded && pc.shift[c]) prod += int64_t(1) << (pc.shift[c] - 1);
+            q[(size_t(y) * cs.w + x) * cs.c + c] = clampQ((prod >> pc.shift[c]) + pc.offset[c]);
+          }
+      refs.push_back({rounded ? "cvt-round" : "cvt-floor", accumulate(d, q, w, bias)});
+    }
+    if (stride > cs.w) {
+      // Diagnostic: the bytes past the image width in each row read as pixels
+      // (the convolution on a stride-wide image, its first w columns kept).
+      Conv2dDesc dw = d;
+      dw.in_w = stride;
+      dw.pad_right = 0;
+      std::vector<uint8_t> q(size_t(cs.h) * stride * cs.c);
+      for (int y = 0; y < cs.h; ++y)
+        for (int x = 0; x < stride; ++x)
+          for (int c = 0; c < cs.c; ++c) {
+            const int64_t px = in[(size_t(y) * stride + x) * cs.pix + c];
+            int64_t prod = px * int64_t(pc.scale[c]);
+            if (pc.shift[c]) prod += int64_t(1) << (pc.shift[c] - 1);
+            q[(size_t(y) * stride + x) * cs.c + c] = clampQ((prod >> pc.shift[c]) + pc.offset[c]);
+          }
+      const auto wide = accumulate(dw, q, w, bias);
+      std::vector<int64_t> acc(size_t(d.outH()) * d.outW() * d.out_c);
+      const int OWw = dw.outW();
+      for (int y = 0; y < d.outH(); ++y)
+        for (int x = 0; x < d.outW(); ++x)
+          for (int oc = 0; oc < d.out_c; ++oc)
+            acc[(size_t(y) * d.outW() + x) * d.out_c + oc] = wide[(size_t(y) * OWw + x) * d.out_c + oc];
+      refs.push_back({"stride-as-data", std::move(acc)});
+    }
+  } else {
+    refs.push_back({"", accumulate(d, in, w, bias)});
+  }
+  const auto accf = accumulate<double, double>(d, qf, w, bias);
+
   if (dump) {
     auto words = conv.regcmdWords();
     std::printf("  regcmd (%zu words):\n", words.size());
-    for (uint64_t x : words)
-      std::printf("    %04x %04x %08x\n", unsigned(x >> 48), unsigned(x & 0xffff),
-                  unsigned((x >> 16) & 0xffffffff));
+    for (uint64_t x : words) std::printf("    %016llx\n", (unsigned long long)x);
   }
 
+  // Run: from a host pointer (copied into the convolution's own buffer), or
+  // in place from an imported udmabuf.
   const size_t n_out = size_t(d.outH()) * d.outW() * d.out_c;
   std::vector<uint8_t> out(n_out), out2(n_out);
-  conv.run(in.data(), out.data());
-  conv.run(in.data(), out2.data());
+  std::unique_ptr<rcdl::npu::Buffer> shared;
+  std::string how;
+  if (cs.dmabuf) {
+    const size_t bytes = (conv.inputBytes() + 4095) / 4096 * 4096;
+    // A frame another device wrote: try importing a udmabuf. A driver that
+    // cannot map scattered foreign pages into the NPU's address space refuses
+    // (ERANGE); then the NPU allocates the frame and exports it instead, the
+    // direction a decoder or RGA would use with such a driver.
+    const int fd = makeUdmabuf(bytes);
+    if (fd >= 0) {
+      try {
+        shared = std::make_unique<rcdl::npu::Buffer>(rcdl::npu::Buffer::import(dev, fd));
+        how = "udmabuf imported";
+      } catch (const rcdl::Error& e) {
+        if (e.code() != -ERANGE) throw;
+      }
+      close(fd);  // an imported Buffer holds its own reference
+    }
+    void* map = nullptr;
+    int efd = -1;
+    if (shared) {
+      map = shared->data();
+      if (!map) throw rcdl::Error(-1, "udmabuf has no CPU mapping");
+      std::memcpy(map, in.data(), conv.inputBytes());
+      shared->syncToDevice();
+    } else {
+      shared = std::make_unique<rcdl::npu::Buffer>(dev, bytes, rcdl::npu::Buffer::kCacheable, 1u << core);
+      shared->syncToDevice();
+      efd = shared->exportFd();
+      // Write through the exported dma-buf, as a foreign producer would.
+      map = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, efd, 0);
+      if (map == MAP_FAILED) throw rcdl::Error(-errno, "mmap of the exported NPU buffer failed");
+      struct { uint64_t flags; } sync{0 /* START */ | 3 /* RW */};
+      ioctl(efd, _IOW('b', 0, uint64_t), &sync);
+      std::memcpy(map, in.data(), conv.inputBytes());
+      sync.flags = 4 /* END */ | 3;
+      ioctl(efd, _IOW('b', 0, uint64_t), &sync);
+      munmap(map, bytes);
+      close(efd);
+      if (!std::getenv("PROBE_NO_OWNER_SYNC")) shared->syncToDevice();
+      how = "npu buffer exported";
+    }
+    conv.bindInput(shared.get());
+    conv.run();
+    conv.readOutput(out.data());
+    conv.run();
+    conv.readOutput(out2.data());
+  } else {
+    conv.run(in.data(), out.data());
+    conv.run(in.data(), out2.data());
+  }
   const bool deterministic = out == out2;
 
   const double m = double(d.input.scale) * d.weight.scale / d.output.scale;
-  size_t mis_floor = 0, mis_round = 0, worst_float = 0, first_bad = SIZE_MAX;
+  // mismatches[ref][0 = requant floor, 1 = requant round]
+  std::vector<std::array<size_t, 2>> mis(refs.size(), {0, 0});
+  size_t worst_float = 0, first_bad = SIZE_MAX;
   for (size_t i = 0; i < n_out; ++i) {
-    const int64_t a = acc[i] >> rq.truncate;
-    const int64_t prod = a * int64_t(rq.scale);
-    const uint8_t hf = clampQ((prod >> rq.shift) + rq.offset);
-    const uint8_t hr =
-        clampQ(((prod + (rq.shift ? (int64_t(1) << (rq.shift - 1)) : 0)) >> rq.shift) + rq.offset);
-    const uint8_t fr = clampQ(std::llround(double(acc[i]) * m) + d.output.zero_point - 128);
-    if (out[i] != hf) ++mis_floor;
-    if (out[i] != hr) {
-      ++mis_round;
-      if (first_bad == SIZE_MAX) first_bad = i;
+    for (size_t r = 0; r < refs.size(); ++r) {
+      const int64_t a = refs[r].acc[i] >> rq.truncate;
+      const int64_t prod = a * int64_t(rq.scale);
+      const uint8_t hf = clampQ((prod >> rq.shift) + rq.offset);
+      const uint8_t hr =
+          clampQ(((prod + (rq.shift ? (int64_t(1) << (rq.shift - 1)) : 0)) >> rq.shift) + rq.offset);
+      mis[r][0] += out[i] != hf;
+      if (out[i] != hr) {
+        ++mis[r][1];
+        if (r == refs.size() - 1 && first_bad == SIZE_MAX) first_bad = i;
+      }
     }
+    const uint8_t fr = clampQ(std::llround(accf[i] * m) + d.output.zero_point - 128);
     worst_float = std::max<size_t>(worst_float, size_t(std::abs(int(out[i]) - int(fr))));
   }
   size_t saturated = 0;
@@ -183,7 +391,12 @@ bool runCase(const Device& dev, const Case& cs, int core, int iters, bool dump, 
     std::vector<uint8_t> tmp(n_out);
     const auto t0 = std::chrono::steady_clock::now();
     for (int i = 0; i < iters; ++i) {
-      conv.run(in.data(), tmp.data());
+      if (cs.dmabuf) {
+        conv.run();
+        conv.readOutput(tmp.data());
+      } else {
+        conv.run(in.data(), tmp.data());
+      }
       npu_us += conv.lastNpuUs();
       npu_min = std::min(npu_min, conv.lastNpuUs());
     }
@@ -192,18 +405,44 @@ bool runCase(const Device& dev, const Case& cs, int core, int iters, bool dump, 
     npu_us /= iters;
   }
 
-  const bool exact = mis_floor == 0 || mis_round == 0;
-  const bool pass = exact && worst_float <= 1 && deterministic;
-  std::printf(
-      "%-14s %4dx%-4d c%-3d->%-3d k%d s%d p%d%s  tasks %-3d  rq %u>>%u%+d t%u  "
-      "mismatch floor %zu round %zu / %zu  |npu-float|<=%zu  sat %.1f%%  %s%s",
-      cs.name, cs.h, cs.w, cs.c, d.out_c, cs.k, cs.stride, cs.pad, cs.depthwise ? " dw" : "",
-      conv.taskCount(), rq.scale, rq.shift, rq.offset, rq.truncate, mis_floor, mis_round, n_out,
-      worst_float, 100.0 * double(saturated) / double(n_out), deterministic ? "" : "NONDETERMINISTIC ",
-      pass ? "PASS" : "FAIL");
+  bool exact = false;
+  std::string matched;
+  for (size_t r = 0; r < refs.size(); ++r)
+    for (int k = 0; k < 2; ++k)
+      if (mis[r][k] == 0) {
+        exact = true;
+        if (!matched.empty()) matched += ",";
+        matched += std::string(refs[r].name) + (refs[r].name[0] ? "+" : "") + (k ? "round" : "floor");
+      }
+  const size_t float_tol = cs.pix ? 2 : 1;
+  const bool pass = exact && worst_float <= float_tol && deterministic;
+  std::printf("%-15s %4dx%-4d c%-3d->%-3d k%d s%d p%d%s%s  tasks %-3d  rq %u>>%u%+d t%u  ", cs.name, cs.h,
+              cs.w, cs.c, d.out_c, cs.k, cs.stride, cs.pad, cs.depthwise ? " dw" : "",
+              cs.pix ? (cs.pix == 4 ? " px4" : " px3") : "", conv.taskCount(), rq.scale, rq.shift,
+              rq.offset, rq.truncate);
+  if (exact) {
+    std::printf("exact (%s)", matched.c_str());
+  } else {
+    std::printf("mismatch");
+    for (size_t r = 0; r < refs.size(); ++r)
+      std::printf(" %s%sfloor %zu round %zu", refs[r].name, refs[r].name[0] ? ":" : "", mis[r][0],
+                  mis[r][1]);
+    std::printf(" / %zu", n_out);
+  }
+  std::printf("  |npu-float|<=%zu  sat %.1f%%  %s%s", worst_float, 100.0 * double(saturated) / double(n_out),
+              deterministic ? "" : "NONDETERMINISTIC ", pass ? "PASS" : "FAIL");
   if (iters > 0) std::printf("  npu %.0f us (min %.0f), run %.0f us", npu_us, npu_min, wall_us);
+  if (!how.empty()) std::printf("  [%s]", how.c_str());
   std::printf("\n");
+  if (cs.pix && (diag || dump)) {
+    const auto& pc = conv.pixelConvert();
+    std::printf("  pixel convert:");
+    for (int c = 0; c < cs.pix; ++c)
+      std::printf(" [%u>>%u%+d]", pc.scale[c], pc.shift[c], pc.offset[c]);
+    std::printf("  input q scale %g zp %d\n", d.input.scale, d.input.zero_point);
+  }
   if (!pass && diag) {
+    const auto& acc = refs.back().acc;
     // Where do the NPU values agree with the reference? Per 16-channel group
     // and per output row; plus how many were never written (zeroed memory
     // reads back as 128) and whether the second run differed.
@@ -235,25 +474,24 @@ bool runCase(const Device& dev, const Case& cs, int core, int iters, bool dump, 
         std::printf(" %u/%u", out[i], clampQ(((prod + (int64_t(1) << (rq.shift - 1))) >> rq.shift) + rq.offset));
       }
     std::printf("\n");
-    const auto& rawbuf = conv.rawOutput();
-    rawbuf.syncFromDevice();
-    const auto* raw = rawbuf.as<const int8_t>();
-    const size_t surf = size_t(OH) * OW * 16;
-    std::printf("  raw output, pixel (0,0), groups 0..%d (+128):", (OC + 15) / 16 - 1);
-    for (int g = 0; g < (OC + 15) / 16; ++g)
-      for (int c = 0; c < 16; ++c) std::printf(" %d", raw[g * surf + c] + 128);
-    std::printf("\n  input pixel (0,0):");
-    for (int c = 0; c < std::min(cs.c, 16); ++c) std::printf(" %u", in[c]);
-    size_t nz = 0, last_nz = 0;
-    for (size_t i = 0; i < rawbuf.size(); ++i)
-      if (raw[i] != 0) { ++nz; last_nz = i; }
-    std::printf("\n  raw buffer: %zu bytes, %zu non-zero, last non-zero at %zu (surface %zu bytes)\n",
-                rawbuf.size(), nz, last_nz, surf);
+    // By output column too (border columns show padding / stride problems).
+    std::vector<size_t> c_ok(OW), c_n(OW);
+    for (int y = 0; y < OH; ++y)
+      for (int x = 0; x < OW; ++x)
+        for (int oc = 0; oc < OC; ++oc) {
+          const size_t i = (size_t(y) * OW + x) * OC + oc;
+          const int64_t prod = (acc[i] >> rq.truncate) * int64_t(rq.scale);
+          const uint8_t hr = clampQ(((prod + (int64_t(1) << (rq.shift - 1))) >> rq.shift) + rq.offset);
+          c_ok[x] += std::abs(int(out[i]) - int(hr)) <= 1; ++c_n[x];
+        }
+    std::printf("  by output column:");
+    for (int x = 0; x < OW; ++x) std::printf(" %zu", 100 * c_ok[x] / c_n[x]);
+    std::printf("\n");
   }
   if (!pass && first_bad != SIZE_MAX) {
     const size_t px = first_bad / d.out_c, oc = first_bad % d.out_c;
     std::printf("  first mismatch at y=%zu x=%zu oc=%zu: npu %u, acc %lld\n", px / d.outW(),
-                px % d.outW(), oc, out[first_bad], (long long)acc[first_bad]);
+                px % d.outW(), oc, out[first_bad], (long long)refs.back().acc[first_bad]);
   }
   return pass;
 }
@@ -298,7 +536,7 @@ int main(int argc, char** argv) {
         if (!runCase(dev, cs, core, iters, dump, diag)) ++failed;
       } catch (const std::exception& e) {
         ++failed;
-        std::printf("%-14s ERROR %s\n", cs.name, e.what());
+        std::printf("%-15s ERROR %s\n", cs.name, e.what());
       }
     }
     std::printf("%d/%d passed\n", ran - failed, ran);

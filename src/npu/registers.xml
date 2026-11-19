@@ -251,8 +251,11 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
       <bitfield name="DATA_BANK" low="0" high="3" type="uint"/>
    </reg32>
    <reg32 offset="0x1044" name="CBUF_CON1">
-      <bitfield name="RESERVED_0" low="14" high="31" type="uint"/>
-      <bitfield name="DATA_ENTRIES" low="0" high="13" type="uint"/>
+      <!-- RCDL: DATA_ENTRIES widened from 14 to 15 bits. In pixel-input mode it
+           counts every pixel of the task (up to 11 banks x 2048 16-byte cells),
+           and the vendor runtime writes values such as 0x5780 here. -->
+      <bitfield name="RESERVED_0" low="15" high="31" type="uint"/>
+      <bitfield name="DATA_ENTRIES" low="0" high="14" type="uint"/>
    </reg32>
    <reg32 offset="0x104C" name="CVT_CON0">
       <bitfield name="RESERVED_0" low="28" high="31" type="uint"/>

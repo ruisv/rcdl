@@ -193,7 +193,7 @@ constexpr uint32_t CNA_CBUF_CON0_FC_DATA_BANK(uint32_t v) { return field(v, 8, 0
 constexpr uint32_t CNA_CBUF_CON0_WEIGHT_BANK(uint32_t v) { return field(v, 4, 0xfu, "CNA_CBUF_CON0_WEIGHT_BANK"); }
 constexpr uint32_t CNA_CBUF_CON0_DATA_BANK(uint32_t v) { return field(v, 0, 0xfu, "CNA_CBUF_CON0_DATA_BANK"); }
 inline constexpr uint32_t REG_CNA_CBUF_CON1 = 0x1044;
-constexpr uint32_t CNA_CBUF_CON1_DATA_ENTRIES(uint32_t v) { return field(v, 0, 0x3fffu, "CNA_CBUF_CON1_DATA_ENTRIES"); }
+constexpr uint32_t CNA_CBUF_CON1_DATA_ENTRIES(uint32_t v) { return field(v, 0, 0x7fffu, "CNA_CBUF_CON1_DATA_ENTRIES"); }
 inline constexpr uint32_t REG_CNA_CVT_CON0 = 0x104c;
 constexpr uint32_t CNA_CVT_CON0_CVT_TRUNCATE_3(uint32_t v) { return field(v, 22, 0x3fu, "CNA_CVT_CON0_CVT_TRUNCATE_3"); }
 constexpr uint32_t CNA_CVT_CON0_CVT_TRUNCATE_2(uint32_t v) { return field(v, 16, 0x3fu, "CNA_CVT_CON0_CVT_TRUNCATE_2"); }

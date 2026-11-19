@@ -57,6 +57,11 @@ class Device {
 /// will write must get one syncToDevice() before its first use: the driver
 /// zeroes new memory through a cached mapping without cleaning it, and those
 /// dirty lines can later land on top of the NPU's output.
+///
+/// A Buffer can also wrap a dma-buf that another device or allocator owns
+/// (import()), and any Buffer can be handed to another device as a dma-buf
+/// (exportFd()): that is how a frame goes from a decoder or RGA to the NPU
+/// without a copy.
 class Buffer {
  public:
   enum Flags : uint32_t {
@@ -72,6 +77,28 @@ class Buffer {
   Buffer(Buffer&& o) noexcept;
   Buffer& operator=(Buffer&& o) noexcept;
 
+  /// Makes a dma-buf (from V4L2, a DRM driver, udmabuf, a dma-heap...) usable
+  /// by the NPU in place. The Buffer keeps its own reference to the dma-buf,
+  /// maps it for the CPU through the dma-buf when the exporter allows that
+  /// (data() is null otherwise), and syncs through DMA_BUF_IOCTL_SYNC, whole
+  /// buffer only. Import a given dma-buf once per Device, and never one this
+  /// Device exported: the driver hands out one handle per dma-buf, so the two
+  /// Buffers would share it.
+  ///
+  /// Whether this works depends on the driver build: one that keeps a private
+  /// IOMMU domain per core and does not map foreign pages into it accepts only
+  /// a physically contiguous dma-buf, and refuses a scattered one with ERANGE.
+  /// Allocate on the NPU and exportFd() it to the producer instead.
+  static Buffer import(const Device& dev, int dmabuf_fd);
+
+  /// A new dma-buf fd for this buffer (caller closes it), for another device
+  /// to read or write it in place. Before a device first writes it, call
+  /// syncToDevice() once (see the class comment). The rknpu driver's
+  /// dma-bufs ignore DMA_BUF_IOCTL_SYNC: a CPU that writes through the
+  /// exported fd's mapping must still call syncToDevice() on this Buffer.
+  int exportFd() const;
+
+  bool imported() const { return dmabuf_fd_ >= 0; }
   void* data() const { return map_; }
   template <typename T>
   T* as() const { return static_cast<T*>(map_); }
@@ -84,6 +111,7 @@ class Buffer {
   void syncFromDevice(size_t offset = 0, size_t len = SIZE_MAX) const;
 
  private:
+  Buffer() = default;
   void sync(uint32_t dir, size_t offset, size_t len) const;
   void release() noexcept;
 
@@ -94,6 +122,7 @@ class Buffer {
   uint64_t dma_addr_ = 0;
   size_t size_ = 0;
   void* map_ = nullptr;
+  int dmabuf_fd_ = -1;  // imported: our reference to the dma-buf
 };
 
 }  // namespace rcdl::npu

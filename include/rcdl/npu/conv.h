@@ -19,6 +19,20 @@ struct QuantParam {
   int zero_point = 128;  // uint8 domain
 };
 
+/// The first layer of a vision model fed straight from an image: interleaved
+/// 8-bit pixels (RGB888, or RGBA8888 / RGBX8888) the way RGA or a decoder
+/// writes them, rows `stride` pixels apart. The NPU's input converter
+/// normalises each channel, (x - mean[c]) / std[c], and quantizes the result
+/// with Conv2dDesc::input before the convolution, so no CPU pass touches the
+/// image. The 4th byte of a 4-byte pixel is read but ignored when in_c is 3.
+struct PixelInput {
+  bool enabled = false;
+  int channels = 0;  // bytes per pixel in memory, 3 or 4; 0 = in_c
+  int stride = 0;    // pixels from one row to the next; 0 = in_w
+  float mean[4] = {0.f, 0.f, 0.f, 0.f};
+  float std[4] = {1.f, 1.f, 1.f, 1.f};
+};
+
 struct Conv2dDesc {
   int in_h = 0, in_w = 0, in_c = 0;
   int out_c = 0;
@@ -27,9 +41,19 @@ struct Conv2dDesc {
   int pad_top = 0, pad_bottom = 0, pad_left = 0, pad_right = 0;
   bool depthwise = false;  // one filter per channel; out_c must equal in_c
   QuantParam input, weight, output;
+  PixelInput pixels;  // input is an image the NPU converts itself
 
   int outH() const { return (in_h + pad_top + pad_bottom - kernel_h) / stride + 1; }
   int outW() const { return (in_w + pad_left + pad_right - kernel_w) / stride + 1; }
+};
+
+/// The pixel conversion programmed for PixelInput, per channel:
+///   q = clamp(((x * scale) >> shift) + offset, -128, 127) + 128
+/// with x the 8-bit pixel and q the quantized normalised input.
+struct PixelConvert {
+  uint32_t scale[4] = {};
+  uint32_t shift[4] = {};
+  int32_t offset[4] = {};
 };
 
 /// The requantization programmed into the output converter:
@@ -52,11 +76,27 @@ class Conv2d {
   Conv2d(Conv2d&&) noexcept;
   Conv2d& operator=(Conv2d&&) noexcept;
 
-  /// NHWC uint8 in, NHWC uint8 out ([outH][outW][out_c]).
+  /// NHWC uint8 in, NHWC uint8 out ([outH][outW][out_c]). With PixelInput the
+  /// input is the image as the NPU reads it: in_h rows of `stride` pixels of
+  /// `channels` bytes.
   void run(const uint8_t* input, uint8_t* output);
+
+  /// Zero copy: read the input from `buffer` at byte `offset` (an imported
+  /// dma-buf that RGA or a decoder wrote, say) instead of this convolution's
+  /// own input buffer, in the layout run() would copy it into: the image as
+  /// is for PixelInput, [C/16][H][W][16] int8 otherwise. `buffer` must stay
+  /// alive while it is bound; nullptr goes back to the own buffer.
+  void bindInput(const Buffer* buffer, size_t offset = 0);
+  /// Runs on the bound input. The result stays in rawOutput().
+  void run();
+  /// rawOutput() converted to NHWC uint8.
+  void readOutput(uint8_t* output) const;
+  /// Bytes the input occupies in the NPU's layout (what bindInput() needs).
+  size_t inputBytes() const;
 
   const Conv2dDesc& desc() const;
   const Requant& requant() const;
+  const PixelConvert& pixelConvert() const;
   int taskCount() const;
   /// Wall time of the last run()'s NPU submission (the blocking ioctl: arm,
   /// execute, interrupt), in microseconds. Excludes the layout conversion.

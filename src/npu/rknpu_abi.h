@@ -127,6 +127,28 @@ struct DrmVersion {
   char* desc;
 };
 
+// struct drm_prime_handle: dma-buf fd <-> GEM handle on this DRM file.
+struct DrmPrimeHandle {
+  uint32_t handle;
+  uint32_t flags;  // DRM_CLOEXEC | DRM_RDWR for export
+  int32_t fd;
+};
+constexpr uint32_t kDrmCloexec = 02000000;  // O_CLOEXEC
+constexpr uint32_t kDrmRdwr = 02;           // O_RDWR
+
+// struct dma_buf_sync (linux/dma-buf.h), restated so old sysroots build.
+struct DmaBufSync {
+  uint64_t flags;
+};
+enum : uint64_t {
+  kDmaBufSyncRead = 1u << 0,
+  kDmaBufSyncWrite = 2u << 0,
+  kDmaBufSyncStart = 0u << 2,
+  kDmaBufSyncEnd = 1u << 2,
+};
+constexpr unsigned long kDmaBufIoctlSync = _IOW('b', 0, DmaBufSync);
+
+static_assert(sizeof(DrmPrimeHandle) == 12, "drm_prime_handle layout");
 static_assert(sizeof(MemCreate) == 48, "rknpu_mem_create layout");
 static_assert(sizeof(MemMap) == 16, "rknpu_mem_map layout");
 static_assert(sizeof(MemDestroy) == 16, "rknpu_mem_destroy layout");
@@ -137,6 +159,8 @@ static_assert(sizeof(Action) == 8, "rknpu_action layout");
 
 // DRM_IOWR(DRM_COMMAND_BASE + n, T): type 'd', driver commands start at 0x40.
 constexpr unsigned long kDrmIoctlVersion = _IOWR('d', 0x00, DrmVersion);
+constexpr unsigned long kDrmIoctlPrimeHandleToFd = _IOWR('d', 0x2d, DrmPrimeHandle);
+constexpr unsigned long kDrmIoctlPrimeFdToHandle = _IOWR('d', 0x2e, DrmPrimeHandle);
 constexpr unsigned long kIoctlAction = _IOWR('d', 0x40 + 0x00, Action);
 constexpr unsigned long kIoctlSubmit = _IOWR('d', 0x40 + 0x01, Submit);
 constexpr unsigned long kIoctlMemCreate = _IOWR('d', 0x40 + 0x02, MemCreate);

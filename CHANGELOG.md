@@ -23,6 +23,21 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   same process or another one. Configure with `-DRCDL_NPU_ONLY=ON` to build
   just this part, with no librknnrt, RGA, MPP or Python. Not yet wired into
   `Engine` or the pipelines.
+- **Open NPU backend: the first layer reads the image itself.**
+  `Conv2dDesc::pixels` (`PixelInput`) makes a convolution take interleaved
+  8-bit pixels (RGB888, RGBA8888 or RGBX8888, rows any whole number of
+  pixels apart) and normalise
+  them, `(x - mean) / std` per channel, in the NPU's input converter, the way
+  the vendor runtime feeds a model's first layer: no CPU pass over the image,
+  and on the YOLOv8n 640×640 stem the NPU time drops by about half against
+  padding three channels to sixteen. `Buffer::import()` / `Buffer::exportFd()`
+  move frames between the NPU and other devices as dma-bufs, and
+  `Conv2d::bindInput()` points a compiled convolution at one in place.
+  `examples/npu_rga_probe` runs the chain on a mainline kernel: the V4L2 RGA
+  driver converts an NV12 frame into memory the NPU exported, and the NPU's
+  first-layer output is bit-exact against a CPU reference on what RGA wrote.
+  `scripts/npu_regcmd_decode.py` turns register-command dumps into register
+  and field names, and diffs two of them.
 
 ## [0.2.0] - 2026-11-26
 

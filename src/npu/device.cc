@@ -177,6 +177,46 @@ Buffer::Buffer(const Device& dev, size_t size, uint32_t flags, uint32_t core_mas
   map_ = p;
 }
 
+Buffer Buffer::import(const Device& dev, int dmabuf_fd) {
+  if (dmabuf_fd < 0) throw Error(-1, "RCDL npu: import of an invalid dma-buf fd");
+  Buffer b;
+  b.fd_ = dev.fd_;
+  b.flags_ = kCacheable;
+  abi::DrmPrimeHandle ph{};
+  ph.fd = dmabuf_fd;
+  if (xioctl(b.fd_->fd, abi::kDrmIoctlPrimeFdToHandle, &ph) < 0) sysFail("import dma-buf into the NPU");
+  b.handle_ = ph.handle;
+  // MEM_CREATE on an existing handle only reports the object: its size and
+  // the address the NPU's IOMMU mapped it at.
+  abi::MemCreate c{};
+  c.handle = ph.handle;
+  if (xioctl(b.fd_->fd, abi::kIoctlMemCreate, &c) < 0) sysFail("query imported dma-buf");
+  b.obj_addr_ = c.obj_addr;
+  b.dma_addr_ = c.dma_addr;
+  b.size_ = c.size;
+  if (b.dma_addr_ > 0xffffffffull)
+    throw Error(-1, "RCDL npu: imported dma-buf mapped above the NPU's 32-bit address space");
+  b.dmabuf_fd_ = ::fcntl(dmabuf_fd, F_DUPFD_CLOEXEC, 0);
+  if (b.dmabuf_fd_ < 0) sysFail("dup dma-buf fd");
+  // The dma-buf's own size (the GEM object is page-rounded).
+  const off_t end = ::lseek(b.dmabuf_fd_, 0, SEEK_END);
+  if (end > 0 && size_t(end) < b.size_) b.size_ = size_t(end);
+  ::lseek(b.dmabuf_fd_, 0, SEEK_SET);
+  void* p = ::mmap(nullptr, b.size_, PROT_READ | PROT_WRITE, MAP_SHARED, b.dmabuf_fd_, 0);
+  if (p != MAP_FAILED) b.map_ = p;
+  return b;
+}
+
+int Buffer::exportFd() const {
+  if (!fd_ || !handle_) throw Error(-1, "RCDL npu: export of an empty buffer");
+  abi::DrmPrimeHandle ph{};
+  ph.handle = handle_;
+  ph.flags = abi::kDrmCloexec | abi::kDrmRdwr;
+  ph.fd = -1;
+  if (xioctl(fd_->fd, abi::kDrmIoctlPrimeHandleToFd, &ph) < 0) sysFail("export NPU buffer as dma-buf");
+  return ph.fd;
+}
+
 Buffer::~Buffer() { release(); }
 
 Buffer::Buffer(Buffer&& o) noexcept { *this = std::move(o); }
@@ -191,6 +231,7 @@ Buffer& Buffer::operator=(Buffer&& o) noexcept {
     dma_addr_ = std::exchange(o.dma_addr_, 0);
     size_ = std::exchange(o.size_, 0);
     map_ = std::exchange(o.map_, nullptr);
+    dmabuf_fd_ = std::exchange(o.dmabuf_fd_, -1);
   }
   return *this;
 }
@@ -205,10 +246,22 @@ void Buffer::release() noexcept {
     xioctl(fd_->fd, abi::kIoctlMemDestroy, &d);
   }
   handle_ = 0;
+  if (dmabuf_fd_ >= 0) ::close(dmabuf_fd_);
+  dmabuf_fd_ = -1;
   fd_.reset();
 }
 
 void Buffer::sync(uint32_t dir, size_t offset, size_t len) const {
+  if (dmabuf_fd_ >= 0) {
+    // The exporter keeps the caches: end of CPU writes cleans them, start of
+    // CPU reads invalidates them (the whole dma-buf either way).
+    abi::DmaBufSync s{};
+    s.flags = dir == abi::kSyncToDevice
+                  ? (abi::kDmaBufSyncEnd | abi::kDmaBufSyncRead | abi::kDmaBufSyncWrite)
+                  : (abi::kDmaBufSyncStart | abi::kDmaBufSyncRead | abi::kDmaBufSyncWrite);
+    if (xioctl(dmabuf_fd_, abi::kDmaBufIoctlSync, &s) < 0) sysFail("sync imported dma-buf");
+    return;
+  }
   if (!(flags_ & kCacheable) || !fd_) return;
   if (offset >= size_) return;
   if (len > size_ - offset) len = size_ - offset;
