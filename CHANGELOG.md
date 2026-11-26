@@ -52,6 +52,18 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   first-layer output is bit-exact against a CPU reference either way. At a
   fixed 800 MHz NPU clock, the pixel-input 640×640 stem takes about 1.38 ms
   of NPU time, against 1.56 ms for librknnrt 2.3.2 running the same layer.
+- **Open NPU backend: the convolutions ResNet18 is made of.** Weights larger
+  than the convolution buffer are streamed through it, as a 3×3 512→512
+  layer's 2.36 MB needs. Inputs can be as short as one row, so the classifier
+  runs as a 1×1 convolution and global average pooling as a 7×7 depthwise.
+  Weights can be quantized per output channel (`Conv2dDesc::weight_scales`,
+  `weight_zero_points`). A ReLU can be fused into the convolution, and so
+  can a residual addition (`Conv2dDesc::add`, Conv + Add + ReLU) that reads
+  the other tensor in place. `Conv2d::bindOutput()` and `bindAddend()` keep
+  tensors in NPU memory from one layer to the next. `npu_conv_probe` checks
+  59 cases, bit-exact on all three cores. The hardware rounds half up in the
+  per-channel multiplier and the output converter, and half to even in the
+  addend's converter.
 
 ## [0.2.0] - 2026-11-26
 

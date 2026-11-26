@@ -61,6 +61,9 @@ struct Case {
   int pix_stride = 0;      // pixels per image row in memory; 0 = w
   int norm = 0;            // image normalisation: 0 = x / 255, 1 = ImageNet mean/std
   bool dmabuf = false;     // the image lives in an imported foreign dma-buf
+  int perch = 0;           // per-channel weights: 1 = scales, 2 = scales and zero points
+  bool relu = false;       // fused ReLU
+  int add = 0;             // fused addend with this zero point + 1 (0 = none)
 };
 
 const Case kCases[] = {
@@ -85,6 +88,36 @@ const Case kCases[] = {
     {"depthwise", 32, 32, 32, 32, 3, 1, 1, true, 100, 140, 90},
     {"split_rows", 80, 80, 64, 64, 3, 1, 1, false, 100, 140, 90},
     {"yolo_stem_640", 640, 640, 3, 16, 3, 2, 1, false, 0, 128, 60},
+    // ResNet18 shapes: weights streamed through the convolution buffer
+    // (more than eleven banks), short inputs, the strided 1x1 shortcut, the
+    // global average pool as a 7x7 depthwise and the classifier as a 1x1.
+    {"stream_7x7_512", 7, 7, 512, 512, 3, 1, 1, false, 90, 125, 110},
+    {"stream_14x14_256", 14, 14, 256, 256, 3, 1, 1, false, 90, 125, 110},
+    {"stream_s2_256_512", 14, 14, 256, 512, 3, 2, 1, false, 90, 125, 110},
+    {"stream_rows_56_256", 56, 56, 128, 256, 3, 1, 1, false, 90, 125, 110},
+    {"1x1_s2_64_128", 56, 56, 64, 128, 1, 2, 0, false, 90, 125, 110},
+    {"gap_7x7_512", 7, 7, 512, 512, 7, 1, 0, true, 90, 128, 110},
+    {"fc_512_1000", 1, 1, 512, 1000, 1, 1, 0, false, 90, 125, 110},
+    {"h1_1x1", 1, 16, 32, 32, 1, 1, 0, false, 90, 125, 110},
+    {"h2_3x3", 2, 8, 32, 32, 3, 1, 1, false, 90, 125, 110},
+    {"h3_3x3", 3, 5, 48, 40, 3, 1, 1, false, 90, 125, 110},
+    // Per-channel weights: scales, then scales and zero points (asymmetric).
+    {"pc_3x3", 32, 32, 64, 64, 3, 1, 1, false, 90, 128, 110, false, 0, 0, 0, false, 1},
+    {"pc_3x3_zp", 32, 32, 64, 64, 3, 1, 1, false, 90, 128, 110, false, 0, 0, 0, false, 2},
+    {"pc_oc40", 20, 20, 48, 40, 3, 1, 1, false, 90, 128, 110, false, 0, 0, 0, false, 2},
+    {"pc_depthwise", 32, 32, 32, 32, 3, 1, 1, true, 100, 128, 90, false, 0, 0, 0, false, 2},
+    {"pc_stream_7x7_512", 7, 7, 512, 512, 3, 1, 1, false, 90, 128, 110, false, 0, 0, 0, false, 1},
+    {"pc_fc_512_1000", 1, 1, 512, 1000, 1, 1, 0, false, 90, 128, 110, false, 0, 0, 0, false, 1},
+    {"pc_rows_80", 80, 80, 64, 64, 3, 1, 1, false, 100, 128, 90, false, 0, 0, 0, false, 2},
+    // Fused ReLU, and the residual add (Conv + Add + ReLU) of a ResNet block.
+    {"relu_3x3", 32, 32, 64, 64, 3, 1, 1, false, 90, 125, 30, false, 0, 0, 0, false, 0, true},
+    {"pc_relu_3x3", 56, 56, 64, 64, 3, 1, 1, false, 0, 128, 0, false, 0, 0, 0, false, 1, true},
+    {"add_3x3", 32, 32, 64, 64, 3, 1, 1, false, 90, 125, 110, false, 0, 0, 0, false, 0, false, 111},
+    {"add_relu_3x3", 32, 32, 64, 64, 3, 1, 1, false, 90, 125, 0, false, 0, 0, 0, false, 0, true, 1},
+    {"pc_add_relu_56", 56, 56, 64, 64, 3, 1, 1, false, 0, 128, 0, false, 0, 0, 0, false, 1, true, 1},
+    {"pc_add_relu_rows", 80, 80, 64, 64, 3, 1, 1, false, 0, 128, 0, false, 0, 0, 0, false, 2, true, 1},
+    {"pc_add_1x1_s2", 56, 56, 64, 128, 1, 2, 0, false, 0, 128, 0, false, 0, 0, 0, false, 1, true, 128},
+    {"pc_add_relu_7x7_512", 7, 7, 512, 512, 3, 1, 1, false, 0, 128, 0, false, 0, 0, 0, false, 1, true, 1},
     // image input: the NPU reads the pixels and normalises them itself
     {"rgb_yolo", 64, 64, 3, 16, 3, 2, 1, false, 0, 128, 60, false, 3, 0, 0},
     {"rgb_imagenet", 64, 64, 3, 16, 3, 2, 1, false, 0, 128, 60, false, 3, 0, 1},
@@ -95,6 +128,8 @@ const Case kCases[] = {
     {"rgb_stride80", 50, 70, 3, 16, 3, 1, 0, false, 0, 128, 60, false, 3, 80, 1},
     {"rgb_stride70", 50, 70, 3, 16, 3, 1, 1, false, 0, 128, 60, false, 3, 0, 1},
     {"rgb_640", 640, 640, 3, 16, 3, 2, 1, false, 0, 128, 60, false, 3, 0, 0},
+    {"rgb_resnet_stem", 224, 224, 3, 64, 7, 2, 3, false, 0, 128, 60, false, 3, 0, 1},
+    {"pc_rgb_resnet_stem", 224, 224, 3, 64, 7, 2, 3, false, 0, 128, 60, false, 3, 0, 1, false, 2},
     {"rgb_dmabuf", 64, 64, 3, 16, 3, 2, 1, false, 0, 128, 60, false, 3, 0, 1, true},
     {"rgbx_640_dmabuf", 640, 640, 3, 16, 3, 2, 1, false, 0, 128, 60, false, 4, 0, 0, true},
 };
@@ -167,11 +202,12 @@ template <typename T, typename A = int64_t>
 std::vector<A> accumulate(const Conv2dDesc& d, const std::vector<T>& in,
                           const std::vector<uint8_t>& w, const std::vector<int32_t>& b) {
   const int OH = d.outH(), OW = d.outW(), OC = d.out_c, C = d.in_c, K = d.kernel_h;
-  const int izp = d.input.zero_point, wzp = d.weight.zero_point;
+  const int izp = d.input.zero_point;
   std::vector<A> acc(size_t(OH) * OW * OC);
   for (int oy = 0; oy < OH; ++oy)
     for (int ox = 0; ox < OW; ++ox)
       for (int oc = 0; oc < OC; ++oc) {
+        const int wzp = d.weight_zero_points.empty() ? d.weight.zero_point : d.weight_zero_points[oc];
         A s = A(b[oc]);
         for (int ky = 0; ky < K; ++ky) {
           const int iy = oy * d.stride - d.pad_top + ky;
@@ -196,7 +232,7 @@ std::vector<A> accumulate(const Conv2dDesc& d, const std::vector<T>& in,
 uint8_t clampQ(int64_t v) { return uint8_t(std::min<int64_t>(127, std::max<int64_t>(-128, v)) + 128); }
 
 struct Ref {
-  const char* name;
+  std::string name;
   std::vector<int64_t> acc;
 };
 
@@ -257,6 +293,25 @@ bool runCase(const Device& dev, const Case& cs, int core, int iters, bool dump, 
   for (auto& v : w) v = uint8_t(wd(rng));
   std::vector<int32_t> bias(d.out_c, 0);
   std::vector<int32_t> zero_bias(d.out_c, 0);
+  if (cs.perch) {
+    // Channel scales spread over 8x and, for perch 2, zero points per
+    // channel; the weights are redrawn around each channel's zero point.
+    std::uniform_real_distribution<float> sd(0.25f, 2.0f);
+    std::uniform_int_distribution<int> zd(cs.wzp - 30, cs.wzp + 30);
+    d.weight_scales.resize(d.out_c);
+    for (auto& v : d.weight_scales) v = 0.01f * sd(rng);
+    if (cs.perch == 2) {
+      d.weight_zero_points.resize(d.out_c);
+      for (auto& v : d.weight_zero_points) v = zd(rng);
+      const int per = cs.depthwise ? 1 : cs.k * cs.k * cs.c;
+      for (size_t i = 0; i < w.size(); ++i) {
+        const int oc = cs.depthwise ? int(i % cs.c) : int(i / per);
+        std::uniform_int_distribution<int> wz(std::max(0, d.weight_zero_points[oc] - 60),
+                                              std::min(255, d.weight_zero_points[oc] + 60));
+        w[i] = uint8_t(wz(rng));
+      }
+    }
+  }
   if (cs.identity) {
     for (int oc = 0; oc < d.out_c; ++oc)
       for (int ic = 0; ic < cs.c; ++ic) w[size_t(oc) * cs.c + ic] = uint8_t(cs.wzp + (oc == ic));
@@ -279,8 +334,18 @@ bool runCase(const Device& dev, const Case& cs, int core, int iters, bool dump, 
     d.output = {float(3.5 * sigma * d.input.scale * d.weight.scale / 127.0), cs.ozp};
   }
 
+  d.relu = cs.relu;
+  std::vector<uint8_t> addend;
+  if (cs.add) {
+    d.add = true;
+    d.addend = {d.output.scale * 1.3f, cs.add - 1};
+    addend.resize(size_t(d.outH()) * d.outW() * d.out_c);
+    for (auto& v : addend) v = uint8_t(u8(rng));
+  }
+
   Conv2d conv(dev, d, w.data(), bias.data(), core);
   const auto& rq = conv.requant();
+  if (cs.add) conv.setAddend(addend.data());
 
   std::vector<Ref> refs;
   if (cs.pix) {
@@ -399,13 +464,61 @@ bool runCase(const Device& dev, const Case& cs, int core, int iters, bool dump, 
   }
   const bool deterministic = out == out2;
 
-  const double m = double(d.input.scale) * d.weight.scale / d.output.scale;
+  // Every reference goes to the BS stage's output: the accumulator shifted
+  // down by the truncation and, per channel, multiplied with a floor or a
+  // round-half-up shift (each reference becomes two). Then the addend, with
+  // a floor or a round-half-up converter, and the ReLU.
+  if (!cs.perch)
+    for (Ref& r : refs)
+      for (auto& v : r.acc) v >>= rq.truncate;
+  if (cs.perch) {
+    std::vector<Ref> split;
+    for (const Ref& r : refs)
+      for (int rounded = 0; rounded < 2; ++rounded) {
+        Ref o{r.name + (r.name.empty() ? "" : "+") + (rounded ? "bs-round" : "bs-floor"), r.acc};
+        for (size_t i = 0; i < n_out; ++i) {
+          const int64_t v = (o.acc[i] >> rq.truncate) * int64_t(rq.mul[i % d.out_c]);
+          o.acc[i] = (v + (rounded ? (int64_t(1) << 13) : 0)) >> 14;
+        }
+        split.push_back(std::move(o));
+      }
+    refs = std::move(split);
+  }
+  if (cs.add) {
+    std::vector<Ref> split;
+    for (const Ref& r : refs)
+      // The hardware rounds this converter half to even (measured); floor and
+      // half up stay as references that show the difference.
+      for (int mode = 0; mode < 3; ++mode) {
+        static const char* names[] = {"ew-floor", "ew-round", "ew-even"};
+        Ref o{r.name + (r.name.empty() ? "" : "+") + names[mode], r.acc};
+        const unsigned sh = rq.add_shift;
+        for (size_t i = 0; i < n_out; ++i) {
+          const int64_t a = (int64_t(addend[i]) - 128 + rq.add_offset) * int64_t(rq.add_scale);
+          int64_t q = a >> sh;  // floor
+          if (sh) {
+            const int64_t rem = a - (q << sh), half = int64_t(1) << (sh - 1);
+            if (mode == 1 && rem >= half) ++q;                                  // half up
+            if (mode == 2 && (rem > half || (rem == half && (q & 1)))) ++q;     // half to even
+          }
+          o.acc[i] += q;
+        }
+        split.push_back(std::move(o));
+      }
+    refs = std::move(split);
+  }
+  if (cs.relu)
+    for (Ref& r : refs)
+      for (auto& v : r.acc) v = std::max<int64_t>(v, 0);
+  auto mOf = [&](int oc) {
+    return double(d.input.scale) * (cs.perch ? d.weight_scales[oc] : d.weight.scale) / d.output.scale;
+  };
   // mismatches[ref][0 = requant floor, 1 = requant round]
   std::vector<std::array<size_t, 2>> mis(refs.size(), {0, 0});
   size_t worst_float = 0, first_bad = SIZE_MAX;
   for (size_t i = 0; i < n_out; ++i) {
     for (size_t r = 0; r < refs.size(); ++r) {
-      const int64_t a = refs[r].acc[i] >> rq.truncate;
+      const int64_t a = refs[r].acc[i];
       const int64_t prod = a * int64_t(rq.scale);
       const uint8_t hf = clampQ((prod >> rq.shift) + rq.offset);
       const uint8_t hr =
@@ -416,7 +529,10 @@ bool runCase(const Device& dev, const Case& cs, int core, int iters, bool dump, 
         if (r == refs.size() - 1 && first_bad == SIZE_MAX) first_bad = i;
       }
     }
-    const uint8_t fr = clampQ(std::llround(accf[i] * m) + d.output.zero_point - 128);
+    double y = accf[i] * mOf(int(i % d.out_c));  // in output steps
+    if (cs.add) y += (double(addend[i]) - d.addend.zero_point) * d.addend.scale / d.output.scale;
+    if (cs.relu) y = std::max(y, 0.0);
+    const uint8_t fr = clampQ(std::llround(y) + d.output.zero_point - 128);
     worst_float = std::max<size_t>(worst_float, size_t(std::abs(int(out[i]) - int(fr))));
   }
   size_t saturated = 0;
@@ -448,7 +564,7 @@ bool runCase(const Device& dev, const Case& cs, int core, int iters, bool dump, 
       if (mis[r][k] == 0) {
         exact = true;
         if (!matched.empty()) matched += ",";
-        matched += std::string(refs[r].name) + (refs[r].name[0] ? "+" : "") + (k ? "round" : "floor");
+        matched += refs[r].name + (refs[r].name.empty() ? "" : "+") + (k ? "round" : "floor");
       }
   const size_t float_tol = cs.pix ? 2 : 1;
   const bool pass = exact && worst_float <= float_tol && deterministic;
@@ -461,7 +577,7 @@ bool runCase(const Device& dev, const Case& cs, int core, int iters, bool dump, 
   } else {
     std::printf("mismatch");
     for (size_t r = 0; r < refs.size(); ++r)
-      std::printf(" %s%sfloor %zu round %zu", refs[r].name, refs[r].name[0] ? ":" : "", mis[r][0],
+      std::printf(" %s%sfloor %zu round %zu", refs[r].name.c_str(), refs[r].name.empty() ? "" : ":", mis[r][0],
                   mis[r][1]);
     std::printf(" / %zu", n_out);
   }

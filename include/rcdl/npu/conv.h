@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // Open RKNPU backend: one quantized 2-D convolution, compiled to NPU register
-// commands and run without librknnrt. Quantization is per-tensor uint8
-// asymmetric (scale, zero point), bias int32 at scale input*weight — the
-// TFLite convention.
+// commands and run without librknnrt. Activations are uint8 asymmetric
+// (scale, zero point); weights uint8 per tensor or per output channel; bias
+// int32 at scale input*weight — the TFLite / ONNX QDQ convention.
 #pragma once
 
 #include <cstdint>
@@ -41,6 +41,21 @@ struct Conv2dDesc {
   int pad_top = 0, pad_bottom = 0, pad_left = 0, pad_right = 0;
   bool depthwise = false;  // one filter per channel; out_c must equal in_c
   QuantParam input, weight, output;
+  /// Per-output-channel weight quantization: out_c scales (and optionally
+  /// out_c zero points, uint8 domain; empty = weight.zero_point for every
+  /// channel). Empty = per tensor, `weight.scale`. The per-channel path
+  /// requantizes in two steps, a 16-bit multiplier per channel and then the
+  /// shared output converter (see Requant).
+  std::vector<float> weight_scales;
+  std::vector<int> weight_zero_points;
+  /// max(0, x) before the output quantization (after the addition when
+  /// `add` is set): a fused Conv + ReLU, or Conv + Add + ReLU.
+  bool relu = false;
+  /// Adds a second tensor of the output's shape (a residual) to the
+  /// convolution result before the ReLU and the output quantization, in
+  /// real values: y = conv(x) + addend. `addend` is its quantization.
+  bool add = false;
+  QuantParam addend;
   PixelInput pixels;  // input is an image the NPU converts itself
 
   int outH() const { return (in_h + pad_top + pad_bottom - kernel_h) / stride + 1; }
@@ -58,12 +73,21 @@ struct PixelConvert {
 
 /// The requantization programmed into the output converter:
 ///   q = clamp(((acc >> truncate) * scale) >> shift + offset, -128, 127) + 128
-/// where acc = sum((x - x_zp) * (w - w_zp)) + bias.
+/// where acc = sum((x - x_zp) * (w - w_zp)) + bias. With per-channel weights
+/// a 16-bit multiplier per channel comes first:
+///   v = ((acc >> truncate) * mul[c]) >> 14
+///   q = clamp((v * scale) >> shift + offset, -128, 127) + 128
+///
+/// With an addend `a` (uint8), before the ReLU and the output converter:
+///   v += ((a - 128 + add_offset) * add_scale) >> add_shift
 struct Requant {
   uint32_t scale = 0;
   uint32_t shift = 0;
   int32_t offset = 0;
   uint32_t truncate = 0;
+  std::vector<uint32_t> mul;  // per output channel; empty when per tensor
+  uint32_t add_scale = 0, add_shift = 0;
+  int32_t add_offset = 0;
 };
 
 class Conv2d {
@@ -87,6 +111,19 @@ class Conv2d {
   /// is for PixelInput, [C/16][H][W][16] int8 otherwise. `buffer` must stay
   /// alive while it is bound; nullptr goes back to the own buffer.
   void bindInput(const Buffer* buffer, size_t offset = 0);
+  /// Where the convolution writes ([C/16][H][W][16] int8, the layout
+  /// bindInput() reads: another convolution's input, in place). nullptr goes
+  /// back to its own buffer. `buffer` must stay alive while it is bound.
+  void bindOutput(const Buffer* buffer, size_t offset = 0);
+  /// The addend of a convolution with `add`: an NPU tensor in the output's
+  /// layout (another convolution's output, say). `buffer` must stay alive
+  /// while it is bound; nullptr goes back to the own buffer setAddend() fills.
+  void bindAddend(const Buffer* buffer, size_t offset = 0);
+  /// Copies an NHWC uint8 addend ([outH][outW][out_c]) into the own addend
+  /// buffer and binds it.
+  void setAddend(const uint8_t* addend);
+  /// Bytes the output (and an addend) occupies in the NPU's layout.
+  size_t outputBytes() const;
   /// Runs on the bound input. The result stays in rawOutput().
   void run();
   /// rawOutput() converted to NHWC uint8.
