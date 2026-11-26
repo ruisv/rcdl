@@ -127,6 +127,14 @@ const Case kCases[] = {
     {"pc_sigmoid_1x1", 20, 20, 64, 80, 1, 1, 0, false, 90, 128, 0, false, 0, 0, 0, false, 1, false, 0, 2},
     {"pc_silu_s2_rows", 80, 80, 32, 64, 3, 2, 1, false, 90, 128, 20, false, 0, 0, 0, false, 1, false, 0, 3},
     {"pc_rgb_silu_stem", 64, 64, 3, 16, 3, 2, 1, false, 0, 128, 20, false, 3, 0, 0, false, 1, false, 0, 3},
+    // The YOLOv8 first layer after space-to-depth: a 2x2 stride-1 over 12
+    // channels, row-split, with and without SiLU.
+    {"k2_small", 40, 40, 12, 16, 2, 1, 0, false, 0, 128, 60, false, 0, 0, 0, false, 1},
+    {"k2_silu_small", 40, 40, 12, 16, 2, 1, 0, false, 0, 128, 20, false, 0, 0, 0, false, 1, false, 0, 3},
+    {"k2_rows", 321, 321, 12, 16, 2, 1, 0, false, 0, 128, 60, false, 0, 0, 0, false, 1},
+    {"k2_silu_rows", 321, 321, 12, 16, 2, 1, 0, false, 0, 128, 20, false, 0, 0, 0, false, 1, false, 0, 3},
+    {"k3_silu_rows_12", 200, 200, 12, 16, 3, 1, 1, false, 0, 128, 20, false, 0, 0, 0, false, 1, false, 0, 3},
+    {"k4_rows_12", 200, 200, 12, 16, 4, 1, 0, false, 0, 128, 60, false, 0, 0, 0, false, 1},
     // image input: the NPU reads the pixels and normalises them itself
     {"rgb_yolo", 64, 64, 3, 16, 3, 2, 1, false, 0, 128, 60, false, 3, 0, 0},
     {"rgb_imagenet", 64, 64, 3, 16, 3, 2, 1, false, 0, 128, 60, false, 3, 0, 1},

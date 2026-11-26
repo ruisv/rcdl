@@ -2,16 +2,18 @@
 //
 // Open RKNPU backend: a whole quantized network, compiled offline by
 // scripts/npu_compile.py from a QDQ ONNX model, run as one NPU submission
-// without librknnrt. Every tensor stays in NPU memory; the first layer reads
+// (one per lookup table it needs) without librknnrt. Every tensor stays in NPU memory; the first layer reads
 // RGB pixels and normalises them itself, so an image RGA wrote can be bound
 // in place.
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>
 
+#include "rcdl/npu/conv.h"
 #include "rcdl/npu/device.h"
 
 namespace rcdl::npu {
@@ -39,19 +41,32 @@ class Network {
   /// Runs on the bound input.
   void run();
 
-  /// The last run's output, dequantized: one value per channel of the last
-  /// layer (the logits of a classifier).
-  std::vector<float> output() const;
+  /// The network's outputs (a classifier has one; YOLOv8 nine).
+  int outputCount() const;
+  /// {channels, height, width} of output `i`.
+  std::array<int, 3> outputShape(int i) const;
+  QuantParam outputQuant(int i) const;
+  /// Output `i` of the last run, NCHW: as quantized (uint8), or dequantized.
+  std::vector<uint8_t> outputRaw(int i) const;
+  std::vector<float> output(int i = 0) const;
+
+  /// Every tensor of the last run, for debugging a compiled model against
+  /// a reference (scripts/npu_compile.py --names gives each one's name and
+  /// quantization): uint8 NCHW as stored.
+  int tensorCount() const;
+  std::vector<uint8_t> tensorRaw(int t) const;
 
   int layerCount() const;
   /// "conv 7x7/2 3->64 224x224 pixels relu", "maxpool 3x3/2 64 112x112", ...
   std::string describeLayer(int i) const;
   /// Mean NPU time of each layer over `iters` runs, every layer submitted
   /// on its own (the sum exceeds a whole-network run by the per-submission
-  /// overhead). For finding where the time goes.
+  /// overhead). For finding where the time goes; -1 for a layer whose
+  /// submission fails.
   std::vector<double> profileLayers(int iters);
   int taskCount() const;
-  /// Wall time of the last run's submission, in microseconds.
+  int submissionCount() const;
+  /// Wall time of the last run's submission(s), in microseconds.
   double lastNpuUs() const;
 
  private:

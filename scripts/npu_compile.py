@@ -3,7 +3,7 @@
 """Compile a QDQ-quantized ONNX model for RCDL's open NPU backend.
 
     python3 scripts/npu_compile.py model_qdq.onnx out.rnpu \\
-        [--mean 0.485,0.456,0.406 --std 0.229,0.224,0.225]
+        [--mean 0.485,0.456,0.406 --std 0.229,0.224,0.225] [--no-stem-s2d]
 
 The input is the format onnxruntime's static quantization writes (QDQ:
 QuantizeLinear / DequantizeLinear around float operators), uint8
@@ -20,10 +20,15 @@ integers, and about a third of the NPU time, since the image's 3 channels
 fill only 3 of the 16 lanes the convolution engine reads per pixel.
 
 Supported: Conv (any kernel, stride, padding; groups 1 or depthwise),
-Relu after a Conv or an Add, Add of two tensors one of which a Conv
-produces (fused into that Conv: the vendor runtime's ConvAddRelu), MaxPool,
-GlobalAveragePool (a depthwise convolution of ones), Flatten, Gemm (a 1x1
-convolution). Anything else stops the compiler with the node it met.
+with Relu, Sigmoid or SiLU (Sigmoid + Mul) after it, fused; Add (fused into
+the Conv that produces one input when that Conv has no activation, the
+vendor runtime's ConvAddRelu, else a DPU addition); Concat and Split along
+channels, in multiples of 16 (no copy: the tensors are views of one buffer,
+and every tensor they join shares one quantization); MaxPool;
+GlobalAveragePool (a depthwise convolution of ones); Resize (nearest, x2);
+ReduceSum over channels followed by Clip(0, 1) (a 1x1 convolution of ones,
+the clip its [0, 1] output range); Flatten; Gemm (a 1x1 convolution); any
+number of outputs. Anything else stops the compiler with the node it met.
 """
 import argparse
 import collections
@@ -34,7 +39,8 @@ import numpy as np
 import onnx
 from onnx import numpy_helper, shape_inference
 
-KIND_CONV, KIND_POOL = 1, 2
+KIND_CONV, KIND_POOL, KIND_ADD, KIND_UP = 1, 2, 3, 4
+ACT_NONE, ACT_RELU, ACT_SIGMOID, ACT_SILU = 0, 1, 2, 3
 
 
 def die(msg):
@@ -110,10 +116,13 @@ def stem_space_to_depth(layers, qt, image):
        ceil(k/2) x ceil(k/2) stride 1 over 4C, weights rearranged to match.
 
     The pixel-input first layer fills 3 of the 16 lanes of every input atom;
-    after the rewrite the big convolution fills 12.
+    after the rewrite the big convolution fills 12. Only for kernels of 5 and
+    up: a 3x3 stem (YOLO's, 16 output channels at 320x320) is bound by its
+    output, not its multiplies, and the copy costs more than it saves
+    (measured: 1.26 ms copy + 2.03 ms convolution against 1.94 ms).
     """
     L = layers[0]
-    if L.kind != KIND_CONV or L.x != image or getattr(L, "gap", False) or L.stride != 2 or L.group != 1 or L.k < 3:
+    if L.kind != KIND_CONV or L.x != image or getattr(L, "gap", False) or L.stride != 2 or L.group != 1 or L.k < 5:
         return False
     xs, xzp, shape = qt[image]
     _, C, H, W = shape
@@ -142,7 +151,7 @@ def stem_space_to_depth(layers, qt, image):
     qt[s2d] = (xs, xzp, [1, 4 * C, Hb, Wb])
     copy = Layer(KIND_CONV, name=L.name + ":s2d", x=image, out=s2d, w=copy_w, ws=np.array(1.0),
                  wzp=np.array(0, np.int8), b=np.zeros(4 * C, np.int32), k=2, stride=2, pads=[cpt, cpl, pb, pr],
-                 group=1, relu=False, add=None, at=L.at - 0.5)
+                 group=1, relu=False, act=ACT_NONE, add=None, at=L.at - 0.5)
     w2 = np.zeros((O, 4 * C, kb, kb), np.int8)
     for kby in range(kb):
         for kbx in range(kb):
@@ -154,6 +163,58 @@ def stem_space_to_depth(layers, qt, image):
     L.x, L.w, L.k, L.stride, L.pads = s2d, w2, kb, 1, [bpt, bpl, bpb, bpr]
     layers.insert(0, copy)
     return True
+
+
+def align(v, a):
+    return (v + a - 1) // a * a
+
+
+class UnionFind:
+    def __init__(self):
+        self.parent = {}
+
+    def find(self, x):
+        self.parent.setdefault(x, x)
+        while self.parent[x] != x:
+            self.parent[x] = self.parent[self.parent[x]]
+            x = self.parent[x]
+        return x
+
+    def union(self, a, b):
+        ra, rb = self.find(a), self.find(b)
+        if ra != rb:
+            self.parent[rb] = ra
+
+
+class Views:
+    """Tensors that are slices of another's channels: each has a root and a
+    channel offset in it (a weighted union-find)."""
+
+    def __init__(self):
+        self.parent, self.off = {}, {}
+
+    def find(self, t):
+        self.parent.setdefault(t, t)
+        self.off.setdefault(t, 0)
+        if self.parent[t] == t:
+            return t, 0
+        root, o = self.find(self.parent[t])
+        self.parent[t], self.off[t] = root, self.off[t] + o
+        return root, self.off[t]
+
+    def link(self, child, parent, off):
+        """`child` is channels [off, off + c) of `parent`."""
+        rc, oc = self.find(child)
+        rp, op = self.find(parent)
+        if rc == rp:
+            if oc != op + off:
+                die(f"{child}: placed at two channel offsets of the same buffer")
+            return
+        delta = op + off - oc
+        if delta >= 0:
+            self.parent[rc], self.off[rc] = rp, delta
+        else:
+            self.parent[rp], self.off[rp] = rc, -delta
 
 
 def compile_graph(g, mean, std, stem_s2d=False):
@@ -172,6 +233,11 @@ def compile_graph(g, mean, std, stem_s2d=False):
     if image is None:
         die("the model input is not quantized")
 
+    def conv_layer(n, **kw):
+        base = dict(name=n.name, add=None, relu=False, act=ACT_NONE, at=g.order[id(n)])
+        base.update(kw)
+        return Layer(KIND_CONV, **base)
+
     layers = []
     alias = {}  # a quantized shape-only operator's output -> its input
     for q in g.nodes:
@@ -184,52 +250,94 @@ def compile_graph(g, mean, std, stem_s2d=False):
             relu = True
             n = g.producer[n.input[0]]
         op = n.op_type
+        at = g.order[id(n)]
         if op in ("Flatten", "Reshape"):
             src = g.act(n.input[0])
             if qt[src][:2] != qt[out][:2]:
                 die(f"{n.name}: a reshape must keep the quantization")
-            alias[out] = src  # shape only: the next layer reads its input
+            alias[out] = src
             continue
         if op == "Conv":
             if (g.attr(n, "dilations") or [1, 1]) != [1, 1]:
                 die(f"{n.name}: dilated convolutions are not supported")
-            w, ws, wzp, waxis = g.const(n.input[1])
-            group = g.attr(n, "group", 1)
-            b = g.const(n.input[2])[0] if len(n.input) > 2 and n.input[2] else None
+            w, ws, wzp, _ = g.const(n.input[1])
+            b, bs = g.const(n.input[2])[:2] if len(n.input) > 2 and n.input[2] else (None, None)
             k = g.attr(n, "kernel_shape")
-            if k[0] != k[1]:
-                die(f"{n.name}: non-square kernel")
             st = g.attr(n, "strides", [1, 1])
-            if st[0] != st[1]:
-                die(f"{n.name}: unequal strides")
-            layers.append(Layer(KIND_CONV, name=n.name, x=g.act(n.input[0]), out=out, w=w, ws=ws, wzp=wzp,
-                                b=b, k=k[0], stride=st[0], pads=g.attr(n, "pads", [0, 0, 0, 0]),
-                                group=group, relu=relu, add=None, at=g.order[id(n)]))
+            if k[0] != k[1] or st[0] != st[1]:
+                die(f"{n.name}: non-square kernel or unequal strides")
+            layers.append(conv_layer(n, x=g.act(n.input[0]), out=out, w=w, ws=ws, wzp=wzp, b=b, bs=bs, k=k[0], stride=st[0],
+                                     pads=g.attr(n, "pads", [0, 0, 0, 0]), group=g.attr(n, "group", 1), relu=relu))
         elif op == "Gemm":
             if g.attr(n, "transB", 0) != 1 or g.attr(n, "transA", 0) != 0:
                 die(f"{n.name}: Gemm must be x * W^T")
-            w, ws, wzp, waxis = g.const(n.input[1])
-            b = g.const(n.input[2])[0] if len(n.input) > 2 and n.input[2] else None
-            layers.append(Layer(KIND_CONV, name=n.name, x=g.act(n.input[0]), out=out,
-                                w=w.reshape(w.shape[0], w.shape[1], 1, 1), ws=ws, wzp=wzp, b=b, k=1, stride=1,
-                                pads=[0, 0, 0, 0], group=1, relu=relu, add=None, at=g.order[id(n)]))
+            w, ws, wzp, _ = g.const(n.input[1])
+            b, bs = g.const(n.input[2])[:2] if len(n.input) > 2 and n.input[2] else (None, None)
+            layers.append(conv_layer(n, x=g.act(n.input[0]), out=out, w=w.reshape(w.shape[0], w.shape[1], 1, 1),
+                                     ws=ws, wzp=wzp, b=b, bs=bs, k=1, stride=1, pads=[0, 0, 0, 0], group=1,
+                                     relu=relu))
         elif op == "GlobalAveragePool":
-            layers.append(Layer(KIND_CONV, name=n.name, x=g.act(n.input[0]), out=out, gap=True, relu=relu,
-                                add=None, at=g.order[id(n)]))
+            layers.append(conv_layer(n, x=g.act(n.input[0]), out=out, gap=True, relu=relu))
         elif op == "MaxPool":
-            if relu:
-                die(f"{n.name}: ReLU after a max pool")
             k = g.attr(n, "kernel_shape")
             st = g.attr(n, "strides", [1, 1])
-            if k[0] != k[1] or st[0] != st[1] or g.attr(n, "ceil_mode", 0):
-                die(f"{n.name}: max pool must be square, equal strides, floor mode")
+            if relu or k[0] != k[1] or st[0] != st[1] or g.attr(n, "ceil_mode", 0):
+                die(f"{n.name}: max pool must be square, equal strides, floor mode, no ReLU")
             layers.append(Layer(KIND_POOL, name=n.name, x=g.act(n.input[0]), out=out, k=k[0], stride=st[0],
-                                pads=g.attr(n, "pads", [0, 0, 0, 0]), at=g.order[id(n)]))
+                                pads=g.attr(n, "pads", [0, 0, 0, 0]), at=at))
         elif op == "Add":
-            layers.append(Layer("add", name=n.name, a=g.act(n.input[0]), b=g.act(n.input[1]), out=out,
-                                relu=relu, at=g.order[id(n)]))
+            layers.append(Layer("add", name=n.name, a=g.act(n.input[0]), b=g.act(n.input[1]), out=out, relu=relu,
+                                at=at))
+        elif op == "Sigmoid" and not relu:
+            layers.append(Layer("sigmoid", name=n.name, x=g.act(n.input[0]), out=out, at=at))
+        elif op == "Mul" and not relu:
+            layers.append(Layer("mul", name=n.name, a=g.act(n.input[0]), b=g.act(n.input[1]), out=out, at=at))
+        elif op == "Concat" and not relu:
+            if g.attr(n, "axis") != 1:
+                die(f"{n.name}: concat along channels only")
+            layers.append(Layer("concat", name=n.name, xs=[g.act(i) for i in n.input], out=out, at=at))
+        elif op == "Split" and not relu:
+            if g.attr(n, "axis", 0) != 1:
+                die(f"{n.name}: split along channels only")
+            sizes = g.attr(n, "split")
+            if sizes is None and len(n.input) > 1 and n.input[1]:
+                sizes = [int(v) for v in g.init[n.input[1]]]
+            k = list(n.output).index(q.input[0])
+            layers.append(Layer("split", name=n.name, x=g.act(n.input[0]), out=out, off=sum(sizes[:k]), at=at))
+        elif op == "Resize" and not relu:
+            mode = g.attr(n, "mode", b"nearest")
+            scales = g.init.get(n.input[2]) if len(n.input) > 2 and n.input[2] else None
+            if mode != b"nearest" or scales is None or list(np.asarray(scales).astype(float)) != [1, 1, 2, 2]:
+                die(f"{n.name}: Resize must be nearest x2")
+            layers.append(Layer(KIND_UP, name=n.name, x=g.act(n.input[0]), out=out, at=at))
         else:
             die(f"{n.name}: {op} is not supported")
+
+    # Outputs: the dequantization of a layer's output, or ReduceSum over
+    # channels then Clip(0, 1), left in float by the quantizer: a 1x1
+    # convolution of ones whose [0, 1] output range is the clip.
+    outputs = []
+    for o in g.outputs:
+        n = g.producer[o]
+        if n.op_type == "DequantizeLinear":
+            outputs.append(n.input[0])
+        elif n.op_type == "Clip" and g.producer.get(n.input[0]) is not None and \
+                g.producer[n.input[0]].op_type == "ReduceSum":
+            rs = g.producer[n.input[0]]
+            lo, hi = float(g.init[n.input[1]]), float(g.init[n.input[2]])
+            axes = g.attr(rs, "axes") or ([int(v) for v in g.init[rs.input[1]]] if len(rs.input) > 1 else None)
+            if (lo, hi) != (0.0, 1.0) or axes != [1] or g.attr(rs, "keepdims", 1) != 1:
+                die(f"{rs.name}: only ReduceSum over channels, kept, then Clip(0, 1)")
+            x = g.act(rs.input[0])
+            _, c, h, w = qt[x][2]
+            name = o + ":q"
+            qt[name] = (1.0 / 255.0, 0, [1, 1, h, w])
+            layers.append(conv_layer(rs, x=x, out=name, w=np.ones((1, c, 1, 1), np.int8), ws=np.array(1.0),
+                                     wzp=np.array(0, np.int8), b=np.zeros(1, np.int32), k=1, stride=1,
+                                     pads=[0, 0, 0, 0], group=1))
+            outputs.append(name)
+        else:
+            die(f"output {o}: produced by {n.op_type}")
 
     def resolve(t):
         while t in alias:
@@ -237,42 +345,157 @@ def compile_graph(g, mean, std, stem_s2d=False):
         return t
 
     for L in layers:
-        for f in (("a", "b") if L.kind == "add" else ("x",)):
+        for f in (("a", "b") if L.kind in ("add", "mul") else () if L.kind == "concat" else ("x",)):
             setattr(L, f, resolve(getattr(L, f)))
+        if hasattr(L, "xs"):
+            L.xs = [resolve(t) for t in L.xs]
+    outputs = [resolve(t) for t in outputs]
 
-    # Fuse every Add into the convolution that produces one of its inputs,
-    # the one that runs later (the other input is then ready), as long as
-    # nothing else reads that convolution's own output.
+    def inputs_of(L):
+        if hasattr(L, "xs"):
+            return list(L.xs)
+        if L.kind in ("add", "mul", KIND_ADD):
+            return [L.a, L.b]
+        return [L.x] + ([L.add] if getattr(L, "add", None) else [])
+
+    def readers():
+        r = collections.Counter(t for L in layers for t in inputs_of(L))
+        for t in outputs:
+            r[t] += 1
+        return r
+
+    def plain_conv(L):
+        return (L is not None and L.kind == KIND_CONV and not getattr(L, "gap", False) and L.act == ACT_NONE and
+                not L.relu and L.add is None)
+
+    # SiLU: Mul(c, Sigmoid(c)) of a convolution's output c.
+    fused = 0
     by_out = {L.out: L for L in layers}
-    readers = collections.Counter()
+    rd = readers()
+    drop = set()
     for L in layers:
-        for t in ([L.a, L.b] if L.kind == "add" else [L.x]):
-            readers[t] += 1
-    fused = []
+        if L.kind != "mul":
+            continue
+        for c, s in ((L.a, L.b), (L.b, L.a)):
+            sig, conv = by_out.get(s), by_out.get(c)
+            if sig is not None and sig.kind == "sigmoid" and sig.x == c and plain_conv(conv) and rd[c] == 2 and \
+                    rd[s] == 1:
+                conv.act, conv.out, conv.at = ACT_SILU, L.out, L.at
+                drop.update((id(sig), id(L)))
+                fused += 1
+                break
+    layers = [L for L in layers if id(L) not in drop]
+    # Sigmoid of a convolution's output that nothing else reads.
+    by_out, rd, drop = {L.out: L for L in layers}, readers(), set()
+    for L in layers:
+        if L.kind == "sigmoid":
+            conv = by_out.get(L.x)
+            if plain_conv(conv) and rd[L.x] == 1:
+                conv.act, conv.out, conv.at = ACT_SIGMOID, L.out, L.at
+                drop.add(id(L))
+                fused += 1
+    layers = [L for L in layers if id(L) not in drop]
+    # Add: into the convolution that produces one input and runs last, if it
+    # has no activation and nothing else reads it; else an Add of its own.
+    by_out, rd, drop = {L.out: L for L in layers}, readers(), set()
     for L in layers:
         if L.kind != "add":
             continue
-        cands = [(by_out.get(t), other) for t, other in ((L.a, L.b), (L.b, L.a))]
-        cands = [(c, o) for c, o in cands if c is not None and c.kind == KIND_CONV and not getattr(c, "gap", False)
-                 and c.add is None and not c.relu and readers[c.out] == 1]
-        if not cands:
-            die(f"{L.name}: an Add needs a convolution input that nothing else reads")
-        conv, other = max(cands, key=lambda co: co[0].at)
-        conv.add = other
-        conv.out = L.out
-        conv.relu = L.relu
-        conv.at = L.at  # runs where the Add was
-        fused.append(L)
-    layers = sorted((L for L in layers if L.kind != "add"), key=lambda L: L.at)
+        cands = [(by_out.get(t), o) for t, o in ((L.a, L.b), (L.b, L.a))]
+        cands = [(c, o) for c, o in cands if plain_conv(c) and rd[c.out] == 1]
+        if cands:
+            conv, other = max(cands, key=lambda co: co[0].at)
+            conv.add, conv.out, conv.relu, conv.at = other, L.out, L.relu, L.at
+            drop.add(id(L))
+            fused += 1
+        else:
+            L.kind = KIND_ADD
+    layers = [L for L in layers if id(L) not in drop]
+    for L in layers:
+        if L.kind in ("sigmoid", "mul"):
+            die(f"{L.name}: a {L.kind} that is not part of a convolution's activation")
+    # A sigmoid's range is [0, 1] whatever the calibration saw: a calibrated
+    # range clips the confident scores a detector ranks by.
+    for L in layers:
+        if L.kind == KIND_CONV and L.act == ACT_SIGMOID:
+            qt[L.out] = (1.0 / 255.0, 0, qt[L.out][2])
+
+    # One quantization for every tensor a concat, split, pool or upsample
+    # joins: the union of their ranges.
+    uf = UnionFind()
+    for L in layers:
+        if L.kind == "concat":
+            for t in L.xs:
+                uf.union(L.out, t)
+        elif L.kind in ("split", KIND_POOL, KIND_UP):
+            uf.union(L.x, L.out)
+    groups = collections.defaultdict(list)
+    for t in list(uf.parent):
+        groups[uf.find(t)].append(t)
+    for members in groups.values():
+        if len(members) < 2:
+            continue
+        lo = min((0 - qt[t][1]) * qt[t][0] for t in members)
+        hi = max((255 - qt[t][1]) * qt[t][0] for t in members)
+        s = (hi - lo) / 255.0
+        zp = int(min(255, max(0, round(-lo / s))))
+        for t in members:
+            qt[t] = (s, zp, qt[t][2])
+
+    # Concat inputs and split outputs are channel slices of one buffer.
+    views = Views()
+    for L in layers:
+        if L.kind == "concat":
+            off = 0
+            for t in L.xs:
+                views.link(t, L.out, off)
+                off += qt[t][2][1]
+        elif L.kind == "split":
+            views.link(L.out, L.x, L.off)
+    for t in list(views.parent):
+        root, off = views.find(t)
+        if off % 16:
+            die(f"{t}: at channel {off} of its buffer, not a multiple of 16")
+        if qt[t][2][2:] != qt[root][2][2:]:
+            die(f"{t}: a different spatial size from the buffer it is a slice of")
+    layers = [L for L in layers if L.kind not in ("concat", "split")]
+    layers.sort(key=lambda L: L.at)
+    # A change of lookup table starts a new NPU submission: run the sigmoid
+    # layers (YOLO's class scores) and what reads them after the rest, so
+    # SiLU and sigmoid need one table each instead of alternating.
+    late = set()
+    for L in layers:
+        if (L.kind == KIND_CONV and L.act == ACT_SIGMOID) or any(views.find(t)[0] in late or t in late
+                                                                  for t in inputs_of(L)):
+            late.add(L.out)
+            late.add(views.find(L.out)[0])
+    if late:
+        early = [L for L in layers if L.out not in late]
+        layers = early + [L for L in layers if L.out in late]
     s2d = stem_s2d and stem_space_to_depth(layers, qt, image)
 
-    # Tensors: the image first, then every layer output.
+    # A convolution writes its channels rounded up to 32: in a shared buffer
+    # that must not run into a slice another layer writes.
+    written = collections.defaultdict(list)
+    for L in layers:
+        root, off = views.find(L.out)
+        c = qt[L.out][2][1]
+        ext = align(max(c, 32), 32) if L.kind == KIND_CONV else align(c, 16)
+        written[root].append((off, c, ext, L.out))
+    for root, items in written.items():
+        for off, c, ext, t in items:
+            for off2, c2, _, t2 in items:
+                if t2 != t and off < off2 < off + ext:
+                    die(f"{t}: its 32-channel write would overwrite {t2} in their shared buffer")
+
     tid = {image: 0}
     for L in layers:
-        tid.setdefault(L.out, len(tid))
-    for L in layers:
-        if L.x not in tid or (L.kind == KIND_CONV and L.add is not None and L.add not in tid):
-            die(f"{L.name}: an input is produced by no layer")
+        for t in inputs_of(L) + [L.out]:
+            tid.setdefault(views.find(t)[0], len(tid))
+            tid.setdefault(t, len(tid))
+    for t in outputs:
+        if t not in tid:
+            die(f"output {t}: produced by no layer")
 
     def hwc(t):
         shape = qt[t][2]
@@ -284,44 +507,44 @@ def compile_graph(g, mean, std, stem_s2d=False):
             return 1, 1, shape[1]
         die(f"{t}: shape {shape}")
 
-    out_name = None
-    for o in g.outputs:
-        n = g.producer[o]
-        out_name = resolve(n.input[0]) if n.op_type == "DequantizeLinear" else None
-    if out_name not in tid:
-        die("the model output is not the dequantization of a layer's output")
-
-    blob = bytearray(b"RNPU") + struct.pack("<I", 1)
+    blob = bytearray(b"RNPU") + struct.pack("<I", 2)
     blob += struct.pack("<I", len(tid))
     for t, i in sorted(tid.items(), key=lambda kv: kv[1]):
-        blob += struct.pack("<3i", *hwc(t))
+        root, off = views.find(t)
+        blob += struct.pack("<5i", *hwc(t), tid[root], off)
     blob += struct.pack("<I", len(layers))
     for L in layers:
+        if L.kind == KIND_ADD:
+            h, w, c = hwc(L.out)
+            (sa, za, _), (sb, zb, _), (so, zo, _) = qt[L.a], qt[L.b], qt[L.out]
+            blob += struct.pack("<I3i", KIND_ADD, tid[L.a], tid[L.b], tid[L.out])
+            blob += struct.pack("<3i", h, w, c) + struct.pack("<fifififi", sa, za, sb, zb, so, zo, 0.0, 0)
+            blob += struct.pack("<i", int(L.relu))
+            continue
         h, w, c = hwc(L.x)
         xs, xzp, _ = qt[L.x]
         os_, ozp, _ = qt[L.out]
+        if L.kind == KIND_UP:
+            blob += struct.pack("<I3i", KIND_UP, tid[L.x], tid[L.out], -1) + struct.pack("<3i", h, w, c)
+            continue
         if L.kind == KIND_POOL:
             pt, pl, pb, pr = L.pads
             blob += struct.pack("<I3i", KIND_POOL, tid[L.x], tid[L.out], -1)
             blob += struct.pack("<9i", h, w, c, L.k, L.stride, pt, pb, pl, pr)
             blob += struct.pack("<fi", xs, xzp)
-            if (os_, ozp) != (xs, xzp):
-                die(f"{L.name}: a max pool must keep the quantization ({xs},{xzp}) -> ({os_},{ozp})")
             continue
         oh, ow, oc = hwc(L.out)
         if getattr(L, "gap", False):
             # A k x k depthwise convolution of ones, weight scale 1/(k*k).
-            if h != w:
+            if h != w or oc != c:
                 die(f"{L.name}: global average pool of a non-square map")
             k, stride, pads, dw = h, 1, [0, 0, 0, 0], 1
             wq = np.full((k, k, c), 129, np.uint8)  # 1 with zero point 128
             ch_scales, ch_zps, wscale, wzp_t = [], [], 1.0 / (k * k), 128
             bias = np.zeros(c, np.int32)
-            if oc != c:
-                die(f"{L.name}: channel count changes")
         else:
             k, stride, pads = L.k, L.stride, L.pads
-            O, I = L.w.shape[0], L.w.shape[1]
+            I = L.w.shape[1]
             dw = 1 if (L.group == c and I == 1 and L.group > 1) else 0
             if L.group != 1 and not dw:
                 die(f"{L.name}: grouped convolution")
@@ -339,23 +562,42 @@ def compile_graph(g, mean, std, stem_s2d=False):
                 ch_scales = ws.tolist()
                 ch_zps = wzp.tolist() if np.any(wzp != 128) else []
                 wscale, wzp_t = float(ws.mean()), 128
-            bias = L.b.astype(np.int32) if L.b is not None else np.zeros(oc, np.int32)
+            # The bias is int32 at input scale * weight scale. The quantizer
+            # used the input's own scale; a concat or split may have given
+            # the input another, so requantize for the one it has now.
+            if L.b is None:
+                bias = np.zeros(oc, np.int32)
+            elif getattr(L, "bs", None) is None:
+                bias = L.b.astype(np.int32)
+            else:
+                bs = np.broadcast_to(np.asarray(L.bs, np.float64), L.b.shape)
+                want = xs * np.broadcast_to(ws, (oc,))
+                bias = np.round(L.b.astype(np.float64) * bs / want).astype(np.int64)
+                same = np.abs(bs - want) <= 1e-6 * np.abs(want)  # the scale the quantizer used
+                bias[same] = L.b[same]
+                if np.any(np.abs(bias) > 2**31 - 1):
+                    die(f"{L.name}: the requantized bias overflows int32")
+                bias = bias.astype(np.int32)
         pt, pl, pb, pr = pads
-        adds, addzp = (qt[L.add][0], qt[L.add][1]) if L.kind == KIND_CONV and L.add else (1.0, 0)
+        adds, addzp = (qt[L.add][0], qt[L.add][1]) if L.add else (1.0, 0)
         pixel = int(tid[L.x] == 0)
         blob += struct.pack("<I3i", KIND_CONV, tid[L.x], tid[L.out], tid[L.add] if L.add else -1)
-        blob += struct.pack("<13i", h, w, c, oc, k, stride, pt, pb, pl, pr, dw, int(L.relu), int(L.add is not None))
+        blob += struct.pack("<14i", h, w, c, oc, k, stride, pt, pb, pl, pr, dw, int(L.relu), int(L.add is not None),
+                            L.act)
         blob += struct.pack("<fifififi", xs, xzp, os_, ozp, adds, addzp, wscale, wzp_t)
         blob += struct.pack("<i", len(ch_scales)) + struct.pack(f"<{len(ch_scales)}f", *ch_scales)
         blob += struct.pack("<i", len(ch_zps)) + struct.pack(f"<{len(ch_zps)}i", *ch_zps)
         m = [v * 255 for v in mean] + [0.0] * (4 - len(mean))
-        s = [v * 255 for v in std] + [1.0] * (4 - len(std))
-        blob += struct.pack("<i4f4fi", pixel, *m, *s, c)
+        sd = [v * 255 for v in std] + [1.0] * (4 - len(std))
+        blob += struct.pack("<i4f4fi", pixel, *m, *sd, c)
         blob += struct.pack("<I", wq.size) + wq.tobytes()
         blob += struct.pack(f"<{oc}i", *bias.tolist())
-    os_, ozp, _ = qt[out_name]
-    blob += struct.pack("<ifi", tid[out_name], os_, ozp)
-    return blob, layers, len(fused), s2d
+    blob += struct.pack("<I", len(outputs))
+    for t in outputs:
+        os_, ozp, _ = qt[t]
+        blob += struct.pack("<ifi", tid[t], os_, ozp)
+    names = [(i, t, hwc(t), qt[t][0], qt[t][1]) for t, i in sorted(tid.items(), key=lambda kv: kv[1])]
+    return blob, layers, fused, s2d, names
 
 
 def main():
@@ -364,6 +606,7 @@ def main():
     ap.add_argument("out")
     ap.add_argument("--mean", default="0.485,0.456,0.406")
     ap.add_argument("--std", default="0.229,0.224,0.225")
+    ap.add_argument("--names", help="also write each tensor's id, ONNX name, shape and quantization here")
     ap.add_argument("--no-stem-s2d", dest="stem_s2d", action="store_false",
                     help="keep a stride-2 first layer as it is (by default it runs as space-to-depth "
                          "+ a stride-1 convolution: the same integers, a third of the work)")
@@ -371,12 +614,17 @@ def main():
     g = Graph(onnx.load(args.model))
     mean = [float(v) for v in args.mean.split(",")]
     std = [float(v) for v in args.std.split(",")]
-    blob, layers, fused, s2d = compile_graph(g, mean, std, args.stem_s2d)
+    blob, layers, fused, s2d, names = compile_graph(g, mean, std, args.stem_s2d)
     with open(args.out, "wb") as f:
         f.write(blob)
-    convs = sum(1 for L in layers if L.kind == KIND_CONV)
-    print(f"{args.out}: {len(layers)} layers ({convs} convolutions, {len(layers) - convs} pools, "
-          f"{fused} additions fused{', space-to-depth first layer' if s2d else ''}), {len(blob)} bytes")
+    if args.names:
+        with open(args.names, "w") as f:
+            for i, t, (h, w, c), s, zp in names:
+                f.write(f"{i} {t} {c} {h} {w} {s:.9g} {zp}\n")
+    kinds = collections.Counter({KIND_CONV: "conv", KIND_POOL: "pool", KIND_ADD: "add", KIND_UP: "upsample"}[L.kind]
+                                for L in layers)
+    print(f"{args.out}: {len(layers)} layers ({', '.join(f'{v} {k}' for k, v in kinds.items())}), {fused} fused"
+          f"{', space-to-depth first layer' if s2d else ''}, {len(blob)} bytes")
 
 
 if __name__ == "__main__":

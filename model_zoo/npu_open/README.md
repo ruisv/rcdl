@@ -2,7 +2,8 @@
 
 RCDL's open NPU backend (`rcdl::npu`, experimental) runs quantized networks on
 the RK3588 NPU without librknnrt. It writes the NPU's register commands itself
-and submits a whole network as one job. Its models are not `.rknn` files: they
+and submits a whole network as one job, or as two when it needs two lookup
+tables. Its models are not `.rknn` files: they
 start as ONNX, are quantized with onnxruntime's open-source static quantization,
 and are compiled by [`scripts/npu_compile.py`](../../scripts/npu_compile.py)
 into an `.rnpu` file that `rcdl::npu::Network` loads.
@@ -71,3 +72,86 @@ which that layer alone takes 1.31 ms.
 The int8 QDQ model, run on onnxruntime's x86 CPU kernels, scores lower (74.39%
 top-1). That is the CPU kernels' arithmetic: the same quantized model on the NPU,
 whose integer arithmetic is exact, scores 78.19%.
+
+## YOLOv8n (COCO detection)
+
+The YOLOv8n export from Rockchip's
+[rknn_model_zoo](https://github.com/airockchip/rknn_model_zoo), the same
+layout as RCDL's `yolov8n_rk3588.rknn`. It takes RGB / 255, NCHW 1×3×640×640,
+and has 9 outputs: per scale, a 4 × 16 box distribution, 80 sigmoid class
+scores and their clipped sum. The weights are Ultralytics' (AGPL-3.0). Neither
+the weights nor anything built from them is in this repository.
+
+Images and labels come from COCO val2017. `prepare.py` letterboxes the
+images to 640×640 (scaled to fit, centred, padded with grey 114). It
+evaluates on the first 500 by id and calibrates on the last 200, so no
+evaluated image is used for calibration.
+
+On the conversion host (onnx, onnxruntime, Pillow, pycocotools):
+
+```bash
+python model_zoo/npu_open/yolov8/prepare.py --coco PATH/coco --out y8
+python model_zoo/npu_open/yolov8/quantize.py --model yolov8n.onnx --dir y8
+python scripts/npu_compile.py y8/yolov8n_qdq.onnx y8/yolov8n.rnpu --mean 0,0,0 --std 1,1,1
+```
+
+On the board:
+
+```bash
+./build/npu_infer y8/yolov8n.rnpu y8/eval_640.u8 y8/npu_out.u8
+```
+
+Back on the conversion host:
+
+```bash
+python model_zoo/npu_open/yolov8/evaluate.py --dir y8 --coco PATH/coco --onnx yolov8n.onnx --run open-npu=y8/npu_out.u8
+```
+
+`npu_infer` writes every output of every image as uint8 NCHW, plus a
+`.txt` file giving each output's shape and quantization. `evaluate.py` reads
+any runner's outputs in that format. Its decoder is rknn_model_zoo's:
+expected box distance from the 16-bin distribution, class-wise NMS at IoU
+0.7, at most 300 boxes, confidence 0.001.
+
+The network runs as 77 layers: 66 convolutions, 6 additions, 3 max pools
+and 2 upsamplings. On the NPU that is 161 tasks in two submissions:
+
+- SiLU runs in the DPU's lookup table, in the same task as its convolution.
+  Ultralytics' activation is Sigmoid followed by Mul; the compiler fuses the
+  pair. The class-score convolutions take their sigmoid the same way.
+- The NPU loads a lookup table reliably only as the first task of a
+  submission, so a change of table starts a new one. The compiler orders
+  the sigmoid layers, and everything that reads them, after the SiLU
+  layers. The whole network then needs one switch.
+- Concat and Split cost nothing: the tensors they join are channel slices
+  of one buffer, quantized alike. Each layer writes its slice in place.
+- The SPPF block's three 5×5 max pools run on the pooling unit. The C2f
+  bottleneck's residual addition comes after an activation, so it runs as
+  its own element-wise layer rather than inside the convolution.
+- Upsampling runs through the DPU's read DMA.
+- The score-sum output, ReduceSum then Clip(0, 1), runs as a 1×1
+  convolution with weights of ones. The decoder above does not need it.
+- The class scores keep the sigmoid's full [0, 1] range at a scale of 1/255,
+  whatever range the calibration images reached. A range calibrated on 200
+  images clips the confident scores a detector ranks by.
+
+Measured on an RK3588S board, vendor kernel, rknpu driver 0.9.8, NPU core 0
+fixed at 1 GHz, CPU governor `performance`. NPU time is one image run 300
+times. librknnrt runs RCDL's `yolov8n_rk3588.rknn` (rknn-toolkit2 2.3.2, int8,
+calibrated the rknn_model_zoo way), timed around `rknn_run`.
+
+| | mAP50-95 | mAP50 | NPU time per image |
+|---|---|---|---|
+| float, onnxruntime | 0.4001 | 0.5540 | — |
+| **int8, open NPU backend (percentile calibration)** | **0.3998** | **0.5522** | **12.6 ms** (min 12.2) |
+| int8, open NPU backend (MinMax calibration) | 0.3926 | 0.5464 | the same tasks |
+| int8, librknnrt 2.3.2 | 0.3941 | 0.5449 | 16.3–17.0 ms (min 14.4) |
+
+These are 500-image numbers, not the full val2017 figure. Treat differences
+of a few thousandths as noise.
+
+The space-to-depth first layer that speeds up ResNet18 slows this network
+down. YOLOv8n's 3×3 stem writes 16 channels at 320×320, and that output, not
+its multiplies, sets its time. The copy costs 1.26 ms, the convolution after
+it 2.03 ms, against 1.94 ms for the plain layer. The compiler therefore uses
+it only for first-layer kernels of 5 and up.

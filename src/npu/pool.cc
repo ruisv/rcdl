@@ -37,6 +37,7 @@ struct Pool2d::Impl {
   unsigned surfaces = 0;   // channel groups of 16
   unsigned pad_bottom = 0, pad_right = 0;  // as far as the output reaches
   std::unique_ptr<Buffer> input, output, regcmd, taskbuf;
+  unsigned task_count = 1;
   const Buffer* in_buf = nullptr;
   size_t in_off = 0;
   const Buffer* out_buf = nullptr;
@@ -54,48 +55,67 @@ struct Pool2d::Impl {
   const Buffer& outBuffer() const { return out_buf ? *out_buf : *output; }
 
   std::vector<TaskCommands> commands() const {
-    std::vector<uint64_t> r;
-    detail::PpuJob j;
-    j.in_w = unsigned(d.in_w);
-    j.in_h = unsigned(d.in_h);
-    j.channels = unsigned(d.channels);
-    j.out_w = unsigned(d.outW());
-    j.out_h = unsigned(d.outH());
-    j.kernel_w = unsigned(d.kernel_w);
-    j.kernel_h = unsigned(d.kernel_h);
-    j.stride = unsigned(d.stride);
-    j.pad_top = unsigned(d.pad_top);
-    j.pad_left = unsigned(d.pad_left);
-    j.pad_bottom = pad_bottom;
-    j.pad_right = pad_right;
-    j.in_addr = inAddr();
-    j.out_addr = outAddr();
-    detail::emitPpu(r, j);
-    // PC tail; op_en for the PPU and its RDMA (0x60, as the vendor runtime).
-    auto raw = [&](uint32_t target, uint32_t reg, uint32_t value) {
-      r.push_back((uint64_t(target) << 48) | (uint64_t(value) << 16) | reg);
-    };
-    raw(targetOf(REG_PC_BASE_ADDRESS) + 1, REG_PC_BASE_ADDRESS, 0);
-    raw(targetOf(REG_PC_REGISTER_AMOUNTS) + 1, REG_PC_REGISTER_AMOUNTS, 0);
-    r.push_back(0x0041000000000000ull);
-    raw(0x81, REG_PC_OPERATION_ENABLE, 0x60);
-
-    TaskCommands t;
-    t.words = std::move(r);
-    t.enable_mask = 0x60;
-    t.int_mask = abi::kIntPpu;
-    return {t};
+    // Column slices of at most maxPoolTaskWidth() outputs, each reading the
+    // input columns its windows cover, in the vendor runtime's way.
+    const unsigned OW = unsigned(d.outW()), W = unsigned(d.in_w), s = unsigned(d.stride);
+    const unsigned kw = unsigned(d.kernel_w), pl = unsigned(d.pad_left);
+    // Balanced slices (20 columns as 10 + 10, as the vendor runtime does): a
+    // sliver of one or two columns hangs the unit.
+    const unsigned limit = std::min(OW, detail::maxPoolTaskWidth(unsigned(d.kernel_h), s));
+    const unsigned n_slices = (OW + limit - 1) / limit;
+    const unsigned slice = (OW + n_slices - 1) / n_slices;
+    std::vector<TaskCommands> tasks;
+    for (unsigned o0 = 0; o0 < OW; o0 += slice) {
+      const unsigned o1 = std::min(OW, o0 + slice);
+      const int first = int(o0 * s) - int(pl);                    // first input column, maybe padding
+      const int last = int((o1 - 1) * s) - int(pl) + int(kw) - 1;  // last one
+      const unsigned i0 = unsigned(std::max(first, 0)), i1 = unsigned(std::min(last, int(W) - 1));
+      std::vector<uint64_t> r;
+      detail::PpuJob j;
+      j.in_w = i1 - i0 + 1;
+      j.in_h = unsigned(d.in_h);
+      j.channels = unsigned(d.channels);
+      j.out_w = o1 - o0;
+      j.out_h = unsigned(d.outH());
+      j.kernel_w = kw;
+      j.kernel_h = unsigned(d.kernel_h);
+      j.stride = s;
+      j.pad_top = unsigned(d.pad_top);
+      j.pad_left = unsigned(std::max(-first, 0));
+      j.pad_bottom = pad_bottom;
+      j.pad_right = unsigned(std::max(last - int(W) + 1, 0));
+      j.in_addr = inAddr() + i0 * kAtom;
+      j.out_addr = outAddr() + o0 * kAtom;
+      j.src_line_px = W;
+      j.dst_line_px = OW;
+      detail::emitPpu(r, j);
+      // PC tail; op_en for the PPU and its RDMA (0x60, as the vendor runtime).
+      auto raw = [&](uint32_t target, uint32_t reg, uint32_t value) {
+        r.push_back((uint64_t(target) << 48) | (uint64_t(value) << 16) | reg);
+      };
+      raw(targetOf(REG_PC_BASE_ADDRESS) + 1, REG_PC_BASE_ADDRESS, 0);
+      raw(targetOf(REG_PC_REGISTER_AMOUNTS) + 1, REG_PC_REGISTER_AMOUNTS, 0);
+      r.push_back(0x0041000000000000ull);
+      raw(0x81, REG_PC_OPERATION_ENABLE, 0x60);
+      TaskCommands t;
+      t.words = std::move(r);
+      t.enable_mask = 0x60;
+      t.int_mask = abi::kIntPpu;
+      tasks.push_back(std::move(t));
+    }
+    return tasks;
   }
 
   void compile() {
     detail::Chain c = detail::buildChain(dev, core_mask, commands());
     regcmd = std::move(c.regcmd);
     taskbuf = std::move(c.taskbuf);
+    task_count = c.count;
   }
 
   void submit() {
     const auto t0 = std::chrono::steady_clock::now();
-    dev.submit(*taskbuf, 1, core_mask);
+    dev.submit(*taskbuf, task_count, core_mask);
     last_npu_us =
         std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
     outBuffer().syncFromDevice();

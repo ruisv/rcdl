@@ -58,6 +58,24 @@ const PoolCase kPools[] = {
     {"k3_s1_p1_c40", 20, 20, 40, 3, 1, 1},
     {"k3_s2_p1_nonsquare", 30, 44, 32, 3, 2, 1},
     {"k3_s2_odd", 15, 15, 16, 3, 2, 1},
+    {"sppf_k5_c128", 20, 20, 128, 5, 1, 2},
+    {"k5_c16_w20", 20, 20, 16, 5, 1, 2},
+    {"k5_c128_w12", 20, 12, 128, 5, 1, 2},
+    {"k5_c16_w12", 20, 12, 16, 5, 1, 2},
+    {"k3_c128_w20", 20, 20, 128, 3, 1, 1},
+    {"k5_p0_c16", 20, 20, 16, 5, 1, 0},
+    {"k4_p1_c16", 20, 20, 16, 4, 1, 1},
+    {"k5p2_w13", 8, 13, 16, 5, 1, 2},
+    {"k5p2_w14", 8, 14, 16, 5, 1, 2},
+    {"k5p2_w15", 8, 15, 16, 5, 1, 2},
+    {"k5p2_w16", 8, 16, 16, 5, 1, 2},
+    {"k5p2_w17", 8, 17, 16, 5, 1, 2},
+    {"k5p2_w18", 8, 18, 16, 5, 1, 2},
+    {"k5p1_w20", 8, 20, 16, 5, 1, 1},
+    {"k5p2_w40", 8, 40, 16, 5, 1, 2},
+    {"k5p2_s2_w40", 8, 40, 16, 5, 2, 2},
+    {"k3p1_w200", 8, 200, 16, 3, 1, 1},
+    {"k7p3_w12", 8, 12, 16, 7, 1, 3},
 };
 
 std::vector<uint8_t> refPool(const Pool2dDesc& d, const std::vector<uint8_t>& in, bool pad_counts) {
@@ -400,6 +418,83 @@ bool runFused(const Device& dev, const FuseCase& fc, int core, int iters) {
   return pass;
 }
 
+// A lookup-table layer after a layer without one: the table load lands in
+// the middle of the submission. The chained result must equal the layer
+// run on its own.
+bool runLutChain(const Device& dev, int core) {
+  // Chains of layers whose activations need different tables (or none):
+  // every table load but the first lands in the middle of the submission.
+  // Each layer's chained output must equal the layer run on its own.
+  struct Spec {
+    int h, c, oc, act;  // act: 0 none, 2 sigmoid, 3 SiLU
+  };
+  const std::vector<std::pair<const char*, std::vector<Spec>>> chains = {
+      {"none -> SiLU", {{32, 16, 32, 0}, {32, 32, 32, 3}}},
+      {"none -> SiLU (row tasks)", {{96, 16, 32, 0}, {96, 32, 64, 3}}},
+      {"SiLU -> sigmoid", {{32, 16, 32, 3}, {32, 32, 80, 2}}},
+      {"SiLU -> sigmoid -> SiLU", {{32, 16, 32, 3}, {32, 32, 32, 2}, {32, 32, 32, 3}}},
+      {"SiLU rows -> sigmoid -> SiLU rows", {{96, 16, 32, 3}, {96, 32, 32, 2}, {96, 32, 64, 3}}},
+  };
+  std::mt19937 rng(77);
+  bool pass = true;
+  for (const auto& [name, specs] : chains) {
+    std::vector<std::unique_ptr<Layer>> ls;
+    std::vector<std::vector<uint8_t>> alone;
+    std::vector<uint8_t> x(size_t(specs[0].h) * specs[0].h * specs[0].c);
+    for (auto& v : x) v = uint8_t(rng() & 0xff);
+    std::vector<uint8_t> cur = x;
+    QuantParam q = {0.03f, 110};
+    for (const Spec& sp : specs) {
+      auto L = std::make_unique<Layer>();
+      L->d.in_h = L->d.in_w = sp.h;
+      L->d.in_c = sp.c;
+      L->d.out_c = sp.oc;
+      L->d.pad_top = L->d.pad_bottom = L->d.pad_left = L->d.pad_right = 1;
+      L->d.input = q;
+      makeLayer(dev, *L, rng, cur, core);
+      Conv2dDesc d = L->d;
+      d.activation = sp.act == 3 ? Activation::kSilu : sp.act == 2 ? Activation::kSigmoid : Activation::kNone;
+      if (sp.act == 2) d.output = {1.0f / 255.0f, 0};
+      L->d = d;
+      L->conv = std::make_unique<Conv2d>(dev, d, L->w.data(), L->b.data(), core);
+      std::vector<uint8_t> out(size_t(sp.h) * sp.h * sp.oc);
+      L->conv->run(cur.data(), out.data());
+      alone.push_back(out);
+      cur = out;
+      q = d.output;
+      ls.push_back(std::move(L));
+    }
+    std::vector<std::unique_ptr<Buffer>> ts;
+    std::vector<uint8_t> scratch(size_t(specs[0].h) * specs[0].h * specs[0].oc);
+    ls[0]->conv->run(x.data(), scratch.data());  // leaves x in the first layer's own input buffer
+    Program prog(dev, core);
+    for (size_t i = 0; i < ls.size(); ++i) {
+      ts.push_back(std::make_unique<Buffer>(dev, ls[i]->conv->outputBytes(), Buffer::kCacheable, 1u << core));
+      ts.back()->syncToDevice();
+      if (i) ls[i]->conv->bindInput(ts[i - 1].get());
+      ls[i]->conv->bindOutput(ts[i].get());
+      prog.append(ls[i]->conv->commands());
+    }
+    prog.run();
+    size_t mis = 0, total = 0;
+    std::string per;
+    for (size_t i = 0; i < ls.size(); ++i) {
+      ts[i]->syncFromDevice();
+      std::vector<uint8_t> got(alone[i].size());
+      ls[i]->conv->readOutput(got.data());
+      size_t m = 0;
+      for (size_t k = 0; k < got.size(); ++k) m += got[k] != alone[i][k];
+      mis += m;
+      total += got.size();
+      per += " " + std::to_string(m);
+    }
+    std::printf("lut chain %-34s %2d tasks, %d submission(s): differ from each layer alone:%s  %s\n", name,
+                prog.taskCount(), prog.submissionCount(), per.c_str(), mis ? "FAIL" : "PASS");
+    pass &= mis == 0;
+  }
+  return pass;
+}
+
 bool runChain(const Device& dev, int core, int iters) {
   std::mt19937 rng(2024);
   const int H = 64, W = 64;
@@ -643,6 +738,13 @@ int main(int argc, char** argv) {
         ++failed;
         std::printf("fused %-18s ERROR %s\n", fc.name, e.what());
       }
+    }
+    ++ran;
+    try {
+      if (!runLutChain(dev, core)) ++failed;
+    } catch (const std::exception& e) {
+      ++failed;
+      std::printf("lut chain ERROR %s\n", e.what());
     }
     ++ran;
     try {

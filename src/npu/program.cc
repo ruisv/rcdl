@@ -19,26 +19,27 @@ size_t alignUp(size_t v, size_t a) { return (v + a - 1) / a * a; }
 Chain buildChain(const Device& dev, uint32_t core_mask, const std::vector<TaskCommands>& given) {
   if (given.empty()) throw Error(-1, "RCDL npu: a chain needs at least one task");
   Chain c;
-  // A table load before every task that needs a table other than the one
-  // the previous load left in the DPU.
-  bool any_lut = false;
-  for (const TaskCommands& t : given) any_lut |= t.lut != 0;
-  if (any_lut) {
-    c.scratch = std::make_unique<Buffer>(dev, 4096, Buffer::kCacheable, core_mask);
-    c.scratch->syncToDevice();
+  // The one lookup table the tasks use, loaded by the submission's first
+  // task: the only place a load is reliable (lut.h).
+  int table = 0;
+  for (const TaskCommands& t : given) {
+    if (t.lut == 0) continue;
+    if (table != 0 && t.lut != table)
+      throw Error(-1, "RCDL npu: a chain needs one lookup table (split it where the table changes)");
+    table = t.lut;
   }
   std::vector<TaskCommands> tasks;
   std::vector<size_t> given_index;  // position of each given task in `tasks`
-  int loaded = 0;
+  if (table != 0) {
+    c.scratch = std::make_unique<Buffer>(dev, 4096, Buffer::kCacheable, core_mask);
+    c.scratch->syncToDevice();
+    TaskCommands load;
+    load.words = lutUploadWords(table, c.scratch->dmaAddr());
+    load.enable_mask = 0x18;
+    load.int_mask = abi::kIntDpu;
+    tasks.push_back(std::move(load));
+  }
   for (const TaskCommands& t : given) {
-    if (t.lut != 0 && t.lut != loaded) {
-      TaskCommands load;
-      load.words = lutUploadWords(t.lut, c.scratch->dmaAddr());
-      load.enable_mask = 0x18;
-      load.int_mask = abi::kIntDpu;
-      tasks.push_back(std::move(load));
-      loaded = t.lut;
-    }
     given_index.push_back(tasks.size());
     tasks.push_back(t);
   }
@@ -98,7 +99,9 @@ struct Program::Impl {
   Device dev;
   uint32_t core_mask = 1;
   std::vector<TaskCommands> tasks;
-  detail::Chain chain;
+  // One submission per lookup table the tasks need, in order: a table load
+  // works only as a submission's first task (lut.h).
+  std::vector<detail::Chain> chains;
   bool compiled = false;
   double last_npu_us = 0;
   explicit Impl(const Device& d) : dev(d) {}
@@ -119,19 +122,37 @@ void Program::append(const std::vector<TaskCommands>& tasks) {
 }
 
 void Program::compile() {
-  p_->chain = detail::buildChain(p_->dev, p_->core_mask, p_->tasks);
+  p_->chains.clear();
+  std::vector<TaskCommands> seg;
+  int table = 0;
+  for (const TaskCommands& t : p_->tasks) {
+    if (t.lut != 0 && table != 0 && t.lut != table) {
+      p_->chains.push_back(detail::buildChain(p_->dev, p_->core_mask, seg));
+      seg.clear();
+    }
+    if (t.lut != 0) table = t.lut;
+    seg.push_back(t);
+  }
+  if (!seg.empty()) p_->chains.push_back(detail::buildChain(p_->dev, p_->core_mask, seg));
   p_->compiled = true;
 }
 
 void Program::run() {
   if (!p_->compiled) compile();
   const auto t0 = std::chrono::steady_clock::now();
-  p_->dev.submit(*p_->chain.taskbuf, p_->chain.count, p_->core_mask);
+  for (const detail::Chain& c : p_->chains) p_->dev.submit(*c.taskbuf, c.count, p_->core_mask);
   p_->last_npu_us =
       std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
 }
 
-int Program::taskCount() const { return p_->compiled ? int(p_->chain.count) : int(p_->tasks.size()); }
+int Program::taskCount() const {
+  if (!p_->compiled) return int(p_->tasks.size());
+  int n = 0;
+  for (const detail::Chain& c : p_->chains) n += int(c.count);
+  return n;
+}
+
+int Program::submissionCount() const { return p_->compiled ? int(p_->chains.size()) : 0; }
 double Program::lastNpuUs() const { return p_->last_npu_us; }
 
 }  // namespace rcdl::npu

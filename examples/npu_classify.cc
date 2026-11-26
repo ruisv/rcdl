@@ -74,8 +74,8 @@ int main(int argc, char** argv) {
       for (int v; lf >> v;) labels.push_back(v);
     }
     std::FILE* lo = logits_path.empty() ? nullptr : std::fopen(logits_path.c_str(), "wb");
-    std::printf("%s: %d layers, %d NPU tasks in one submission, input %dx%d, %zu images\n", argv[1],
-                net.layerCount(), net.taskCount(), net.inputWidth(), net.inputHeight(), n);
+    std::printf("%s: %d layers, %d NPU tasks in %d submission(s), input %dx%d, %zu images\n", argv[1],
+                net.layerCount(), net.taskCount(), net.submissionCount(), net.inputWidth(), net.inputHeight(), n);
 
     std::vector<uint8_t> img(img_bytes), first;
     size_t top1 = 0, top5 = 0;
@@ -114,11 +114,11 @@ int main(int argc, char** argv) {
     if (profile > 0) {
       const std::vector<double> us = net.profileLayers(profile);
       double total = 0;
-      for (double v : us) total += v;
+      for (double v : us) total += std::max(v, 0.0);
       std::printf("per layer, each submitted alone (%d runs):\n", profile);
       for (int i = 0; i < net.layerCount(); ++i)
-        std::printf("  %2d  %7.0f us  %5.1f%%  %s\n", i, us[size_t(i)], 100.0 * us[size_t(i)] / total,
-                    net.describeLayer(i).c_str());
+        std::printf("  %2d  %7.0f us  %5.1f%%  %s%s\n", i, us[size_t(i)], 100.0 * std::max(us[size_t(i)], 0.0) / total,
+                    net.describeLayer(i).c_str(), us[size_t(i)] < 0 ? "  FAILED" : "");
       std::printf("  sum %.0f us\n", total);
     }
     return 0;

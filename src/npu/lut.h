@@ -65,6 +65,14 @@ inline const LutSpec& lutSpec(int fn) {
 /// 1x1x16 pass-through (it needs a task for the register writes to run in)
 /// reading and writing `scratch`, then both tables. Ends with the 4-word PC
 /// tail.
+///
+/// A load works as the first task of a submission, and only there
+/// (measured): in the middle of one, the command processor fetches it while
+/// the task before is still running, which rewrites the table under a layer
+/// that uses it; even behind a barrier task the LE half of a second load
+/// does not take; and a first load after an image-input layer leaves the
+/// next layer off by tens of steps. A chain therefore loads its one table
+/// first, and a Program starts a new submission where the table changes.
 inline std::vector<uint64_t> lutUploadWords(int fn, uint32_t scratch) {
   using namespace regs;
   std::vector<uint64_t> r;

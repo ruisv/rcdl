@@ -9,6 +9,7 @@
 
 #include "rcdl/core/status.h"
 #include "rcdl/npu/conv.h"
+#include "rcdl/npu/eltwise.h"
 #include "rcdl/npu/pool.h"
 #include "rcdl/npu/program.h"
 
@@ -40,48 +41,76 @@ struct Reader {
   }
 };
 
-constexpr uint32_t kKindConv = 1, kKindPool = 2;
+constexpr uint32_t kKindConv = 1, kKindPool = 2, kKindAdd = 3, kKindUp = 4;
 
 }  // namespace
 
 struct Network::Impl {
   Device dev;
   int core = 0;
-  struct Shape {
-    int h, w, c;
+  struct Tensor {
+    int h = 0, w = 0, c = 0;
+    int root = -1;  // the tensor whose buffer holds this one
+    int off = 0;    // channel offset in it, a multiple of 16
   };
-  std::vector<Shape> shapes;
+  std::vector<Tensor> tensors;
   struct Layer {
     std::unique_ptr<Conv2d> conv;
     std::unique_ptr<Pool2d> pool;
-    int in = -1, out = -1, add = -1;
+    std::unique_ptr<Add> add;
+    std::unique_ptr<Upsample> up;
+    int in = -1, in2 = -1, out = -1;  // in2: the addend / Add's second input
   };
   std::vector<Layer> layers;
-  std::vector<std::unique_ptr<Buffer>> tensors;
-  int out_tensor = -1;
-  float out_scale = 1.f;
-  int out_zp = 0;
+  std::vector<std::unique_ptr<Buffer>> buffers;  // per root tensor
+  struct Output {
+    int tensor;
+    QuantParam q;
+  };
+  std::vector<Output> outputs;
   const Buffer* in_bound = nullptr;
   size_t in_offset = 0;
   std::unique_ptr<Program> prog;
 
   explicit Impl(const Device& d) : dev(d) {}
 
+  size_t offsetBytes(int t) const {
+    const Tensor& T = tensors[size_t(t)];
+    return size_t(T.off / 16) * 16 * T.h * T.w;
+  }
+  const Buffer* buf(int t) const {
+    if (t == 0 && in_bound) return in_bound;
+    return buffers[size_t(tensors[size_t(t)].root)].get();
+  }
+  size_t off(int t) const { return t == 0 && in_bound ? in_offset : offsetBytes(t); }
+
+  static std::vector<TaskCommands> commandsOf(const Layer& L) {
+    if (L.conv) return L.conv->commands();
+    if (L.pool) return L.pool->commands();
+    if (L.add) return L.add->commands();
+    return L.up->commands();
+  }
+
   void bindAll() {
     for (Layer& L : layers) {
-      const Buffer* in = L.in == 0 && in_bound ? in_bound : tensors[L.in].get();
-      const size_t off = L.in == 0 && in_bound ? in_offset : 0;
       if (L.conv) {
-        L.conv->bindInput(in, off);
-        L.conv->bindOutput(tensors[L.out].get());
-        if (L.add >= 0) L.conv->bindAddend(tensors[L.add].get());
+        L.conv->bindInput(buf(L.in), off(L.in));
+        L.conv->bindOutput(buf(L.out), off(L.out));
+        if (L.in2 >= 0) L.conv->bindAddend(buf(L.in2), off(L.in2));
+      } else if (L.pool) {
+        L.pool->bindInput(buf(L.in), off(L.in));
+        L.pool->bindOutput(buf(L.out), off(L.out));
+      } else if (L.add) {
+        L.add->bindA(buf(L.in), off(L.in));
+        L.add->bindB(buf(L.in2), off(L.in2));
+        L.add->bindOutput(buf(L.out), off(L.out));
       } else {
-        L.pool->bindInput(in, off);
-        L.pool->bindOutput(tensors[L.out].get());
+        L.up->bindInput(buf(L.in), off(L.in));
+        L.up->bindOutput(buf(L.out), off(L.out));
       }
     }
     prog = std::make_unique<Program>(dev, core);
-    for (Layer& L : layers) prog->append(L.conv ? L.conv->commands() : L.pool->commands());
+    for (Layer& L : layers) prog->append(commandsOf(L));
     prog->compile();
   }
 };
@@ -96,34 +125,70 @@ Network::Network(const Device& dev, const std::string& path, int core, bool fuse
   Reader r{bytes};
   if (bytes.size() < 8 || std::memcmp(bytes.data(), "RNPU", 4) != 0) fail(path + " is not an .rnpu file");
   r.pos = 4;
-  if (r.get<uint32_t>() != 1) fail(path + ": unsupported .rnpu version");
+  if (r.get<uint32_t>() != 2) fail(path + ": unsupported .rnpu version (recompile it with scripts/npu_compile.py)");
   const uint32_t n_tensors = r.get<uint32_t>();
-  for (uint32_t t = 0; t < n_tensors; ++t) {
-    const int h = r.i(), w = r.i(), c = r.i();
-    p.shapes.push_back({h, w, c});
-  }
-  const uint32_t n_layers = r.get<uint32_t>();
   auto check = [&](int t) {
-    if (t < 0 || uint32_t(t) >= n_tensors) fail("layer refers to a tensor that does not exist");
+    if (t < 0 || uint32_t(t) >= n_tensors) fail("a reference to a tensor that does not exist");
     return t;
   };
+  for (uint32_t t = 0; t < n_tensors; ++t) {
+    Impl::Tensor T;
+    T.h = r.i();
+    T.w = r.i();
+    T.c = r.i();
+    T.root = r.i();
+    T.off = r.i();
+    p.tensors.push_back(T);
+  }
+  for (const Impl::Tensor& T : p.tensors) {
+    check(T.root);
+    if (T.off % 16 || p.tensors[size_t(T.root)].root != T.root) fail("a malformed tensor view");
+  }
+  if (p.tensors[0].root != 0) fail("the image must be a tensor of its own");
+
   // Every layer as the file describes it, before any is built.
   struct Spec {
     uint32_t kind = 0;
-    int in = -1, out = -1, add = -1;
+    int in = -1, in2 = -1, out = -1;
     Conv2dDesc cd;
     std::vector<uint8_t> w;
     std::vector<int32_t> b;
     Pool2dDesc pd;
+    AddDesc ad;
+    UpsampleDesc ud;
   };
+  const uint32_t n_layers = r.get<uint32_t>();
   std::vector<Spec> specs(n_layers);
   for (Spec& sp : specs) {
     sp.kind = r.get<uint32_t>();
-    sp.in = check(r.i());
-    sp.out = check(r.i());
-    sp.add = r.i();
-    if (sp.add >= 0) check(sp.add);
-    if (sp.kind == kKindPool) {
+    const int a = r.i(), b = r.i(), c = r.i();
+    if (sp.kind == kKindAdd) {
+      sp.in = check(a);
+      sp.in2 = check(b);
+      sp.out = check(c);
+      AddDesc& d = sp.ad;
+      d.h = r.i();
+      d.w = r.i();
+      d.c = r.i();
+      d.a.scale = r.f();
+      d.a.zero_point = r.i();
+      d.b.scale = r.f();
+      d.b.zero_point = r.i();
+      d.output.scale = r.f();
+      d.output.zero_point = r.i();
+      r.f();
+      r.i();
+      d.relu = r.i() != 0;
+      continue;
+    }
+    sp.in = check(a);
+    sp.out = check(b);
+    sp.in2 = c >= 0 ? check(c) : -1;
+    if (sp.kind == kKindUp) {
+      sp.ud.h = r.i();
+      sp.ud.w = r.i();
+      sp.ud.c = r.i();
+    } else if (sp.kind == kKindPool) {
       Pool2dDesc& d = sp.pd;
       d.in_h = r.i();
       d.in_w = r.i();
@@ -151,6 +216,8 @@ Network::Network(const Device& dev, const std::string& path, int core, bool fuse
       d.depthwise = r.i() != 0;
       d.relu = r.i() != 0;
       d.add = r.i() != 0;
+      const int act = r.i();
+      d.activation = act == 2 ? Activation::kSigmoid : act == 3 ? Activation::kSilu : Activation::kNone;
       d.input.scale = r.f();
       d.input.zero_point = r.i();
       d.output.scale = r.f();
@@ -169,9 +236,9 @@ Network::Network(const Device& dev, const std::string& path, int core, bool fuse
       if (pixel) {
         d.pixels.enabled = true;
         d.pixels.channels = pix_channels;
-        for (int c = 0; c < 4; ++c) {
-          d.pixels.mean[c] = mean[c];
-          d.pixels.std[c] = stdv[c];
+        for (int k = 0; k < 4; ++k) {
+          d.pixels.mean[k] = mean[k];
+          d.pixels.std[k] = stdv[k];
         }
       }
       sp.w = r.vec<uint8_t>(r.get<uint32_t>());
@@ -180,36 +247,54 @@ Network::Network(const Device& dev, const std::string& path, int core, bool fuse
       fail("unknown layer kind");
     }
   }
-  p.out_tensor = check(r.i());
-  p.out_scale = r.f();
-  p.out_zp = r.i();
+  const uint32_t n_out = r.get<uint32_t>();
+  for (uint32_t k = 0; k < n_out; ++k) {
+    Impl::Output o;
+    o.tensor = check(r.i());
+    o.q.scale = r.f();
+    o.q.zero_point = r.i();
+    p.outputs.push_back(o);
+  }
   if (specs.empty() || specs.front().in != 0 || specs.front().kind != kKindConv)
     fail("the first layer must be a convolution reading the image");
 
-  // How many layers read each tensor (a fused pool must be the only one).
-  std::vector<int> readers(n_tensors, 0);
+  // A max pool can take a convolution's output on the fly only if nothing
+  // else needs that output in memory: no other reader, not an output, and
+  // no other tensor a slice of it.
+  std::vector<int> readers(n_tensors, 0), slices(n_tensors, 0);
   for (const Spec& sp : specs) {
-    ++readers[sp.in];
-    if (sp.add >= 0) ++readers[sp.add];
+    ++readers[size_t(sp.in)];
+    if (sp.in2 >= 0) ++readers[size_t(sp.in2)];
   }
-  std::vector<size_t> need(n_tensors, 0);
+  for (const Impl::Output& o : p.outputs) ++readers[size_t(o.tensor)];
+  for (uint32_t t = 0; t < n_tensors; ++t)
+    if (p.tensors[t].root != int(t)) ++slices[size_t(p.tensors[t].root)];
+
+  std::vector<size_t> need(n_tensors, 0);  // bytes past each tensor's offset
+  auto require = [&](int t, size_t bytes) { need[size_t(t)] = std::max(need[size_t(t)], bytes); };
   for (size_t l = 0; l < specs.size(); ++l) {
     Spec& sp = specs[l];
     Impl::Layer L;
     L.in = sp.in;
+    L.in2 = sp.in2;
     L.out = sp.out;
-    L.add = sp.add;
     try {
       if (sp.kind == kKindPool) {
         L.pool = std::make_unique<Pool2d>(dev, sp.pd, core);
-        need[L.in] = std::max(need[L.in], L.pool->inputBytes());
-        need[L.out] = std::max(need[L.out], L.pool->outputBytes());
+        require(L.in, L.pool->inputBytes());
+        require(L.out, L.pool->outputBytes());
+      } else if (sp.kind == kKindAdd) {
+        L.add = std::make_unique<Add>(dev, sp.ad, core);
+        for (int t : {L.in, L.in2, L.out}) require(t, L.add->tensorBytes());
+      } else if (sp.kind == kKindUp) {
+        L.up = std::make_unique<Upsample>(dev, sp.ud, core);
+        require(L.in, L.up->inputBytes());
+        require(L.out, L.up->outputBytes());
       } else {
-        // A max pool that is the only reader of this convolution's output
-        // runs in the same task, on the output as it leaves the DPU.
         const Spec* next = l + 1 < specs.size() ? &specs[l + 1] : nullptr;
-        if (fuse && next && next->kind == kKindPool && next->in == sp.out && readers[sp.out] == 1 &&
-            sp.out != p.out_tensor && next->pd.kernel_h == next->pd.kernel_w) {
+        if (fuse && next && next->kind == kKindPool && next->in == sp.out && readers[size_t(sp.out)] == 1 &&
+            slices[size_t(sp.out)] == 0 && p.tensors[size_t(sp.out)].root == sp.out &&
+            next->pd.kernel_h == next->pd.kernel_w) {
           Conv2dDesc fd = sp.cd;
           fd.max_pool.enabled = true;
           fd.max_pool.kernel = next->pd.kernel_h;
@@ -227,9 +312,9 @@ Network::Network(const Device& dev, const std::string& path, int core, bool fuse
           }
         }
         if (!L.conv) L.conv = std::make_unique<Conv2d>(dev, sp.cd, sp.w.data(), sp.b.data(), core);
-        need[L.in] = std::max(need[L.in], L.conv->inputBytes());
-        need[L.out] = std::max(need[L.out], L.conv->outputBytes());
-        if (L.add >= 0) need[L.add] = std::max(need[L.add], L.conv->addendBytes());
+        require(L.in, L.conv->inputBytes());
+        require(L.out, L.conv->outputBytes());
+        if (L.in2 >= 0) require(L.in2, L.conv->addendBytes());
       }
     } catch (const Error& e) {
       std::ostringstream os;
@@ -239,12 +324,20 @@ Network::Network(const Device& dev, const std::string& path, int core, bool fuse
     p.layers.push_back(std::move(L));
   }
 
-  const uint32_t mask = 1u << core;
+  // One buffer per root, big enough for every slice's reach.
+  std::vector<size_t> root_bytes(n_tensors, 0);
   for (uint32_t t = 0; t < n_tensors; ++t) {
-    // At least the bytes the tensor's readers and writers touch, page-rounded.
-    const size_t bytes = std::max<size_t>(4096, (need[t] + 4095) / 4096 * 4096);
-    p.tensors.push_back(std::make_unique<Buffer>(dev, bytes, Buffer::kCacheable, mask));
-    p.tensors.back()->syncToDevice();  // no dirty zero lines over what the NPU writes
+    const size_t reach = p.offsetBytes(int(t)) + need[t];
+    size_t& rb = root_bytes[size_t(p.tensors[t].root)];
+    rb = std::max(rb, reach);
+  }
+  const uint32_t mask = 1u << core;
+  p.buffers.resize(n_tensors);
+  for (uint32_t t = 0; t < n_tensors; ++t) {
+    if (p.tensors[t].root != int(t)) continue;
+    const size_t bytes = std::max<size_t>(4096, (root_bytes[t] + 4095) / 4096 * 4096);
+    p.buffers[t] = std::make_unique<Buffer>(dev, bytes, Buffer::kCacheable, mask);
+    p.buffers[t]->syncToDevice();  // no dirty zero lines over what the NPU writes
   }
   p.bindAll();
 }
@@ -253,15 +346,15 @@ Network::~Network() = default;
 Network::Network(Network&&) noexcept = default;
 Network& Network::operator=(Network&&) noexcept = default;
 
-int Network::inputHeight() const { return p_->shapes[0].h; }
-int Network::inputWidth() const { return p_->shapes[0].w; }
+int Network::inputHeight() const { return p_->tensors[0].h; }
+int Network::inputWidth() const { return p_->tensors[0].w; }
 
 void Network::run(const uint8_t* rgb) {
   Impl& p = *p_;
   if (p.in_bound) bindInput(nullptr);
-  const Impl::Shape& s = p.shapes[0];
-  std::memcpy(p.tensors[0]->data(), rgb, size_t(s.h) * s.w * 3);
-  p.tensors[0]->syncToDevice();
+  const Impl::Tensor& s = p.tensors[0];
+  std::memcpy(p.buffers[0]->data(), rgb, size_t(s.h) * s.w * 3);
+  p.buffers[0]->syncToDevice();
   run();
 }
 
@@ -274,20 +367,42 @@ void Network::bindInput(const Buffer* buffer, size_t offset) {
 void Network::run() {
   Impl& p = *p_;
   p.prog->run();
-  p.tensors[p.out_tensor]->syncFromDevice();
+  for (const Impl::Output& o : p.outputs) p.buf(o.tensor)->syncFromDevice();
 }
 
-std::vector<float> Network::output() const {
+int Network::outputCount() const { return int(p_->outputs.size()); }
+
+std::array<int, 3> Network::outputShape(int i) const {
+  const Impl::Tensor& T = p_->tensors[size_t(p_->outputs.at(size_t(i)).tensor)];
+  return {T.c, T.h, T.w};
+}
+
+QuantParam Network::outputQuant(int i) const { return p_->outputs.at(size_t(i)).q; }
+
+std::vector<uint8_t> Network::outputRaw(int i) const { return tensorRaw(p_->outputs.at(size_t(i)).tensor); }
+
+int Network::tensorCount() const { return int(p_->tensors.size()); }
+
+std::vector<uint8_t> Network::tensorRaw(int t) const {
   const Impl& p = *p_;
-  const Impl::Shape& s = p.shapes[p.out_tensor];
-  const int8_t* raw = p.tensors[p.out_tensor]->as<const int8_t>();
-  std::vector<float> out(size_t(s.h) * s.w * s.c);
-  for (int y = 0; y < s.h; ++y)
-    for (int x = 0; x < s.w; ++x)
-      for (int c = 0; c < s.c; ++c) {
-        const int v = int(raw[((size_t(c / 16) * s.h + y) * s.w + x) * 16 + c % 16]) + 0x80;
-        out[(size_t(y) * s.w + x) * s.c + c] = float(v - p.out_zp) * p.out_scale;
-      }
+  if (t < 0 || size_t(t) >= p.tensors.size()) fail("no such tensor");
+  p.buf(t)->syncFromDevice();
+  const Impl::Tensor& T = p.tensors[size_t(t)];
+  const int8_t* raw = p.buf(t)->as<const int8_t>() + p.off(t);
+  std::vector<uint8_t> out(size_t(T.c) * T.h * T.w);
+  for (int c = 0; c < T.c; ++c)
+    for (int y = 0; y < T.h; ++y)
+      for (int x = 0; x < T.w; ++x)
+        out[(size_t(c) * T.h + y) * T.w + x] =
+            uint8_t(int(raw[((size_t(c / 16) * T.h + y) * T.w + x) * 16 + c % 16]) + 0x80);
+  return out;
+}
+
+std::vector<float> Network::output(int i) const {
+  const QuantParam q = outputQuant(i);
+  const std::vector<uint8_t> raw = outputRaw(i);
+  std::vector<float> out(raw.size());
+  for (size_t k = 0; k < raw.size(); ++k) out[k] = float(int(raw[k]) - q.zero_point) * q.scale;
   return out;
 }
 
@@ -303,12 +418,21 @@ std::string Network::describeLayer(int i) const {
     if (d.pixels.enabled) os << " pixels";
     if (d.add) os << " +add";
     if (d.relu) os << " relu";
-    if (d.max_pool.enabled) os << " +maxpool " << d.max_pool.kernel << "x" << d.max_pool.kernel << "/" << d.max_pool.stride;
+    if (d.activation == Activation::kSilu) os << " silu";
+    if (d.activation == Activation::kSigmoid) os << " sigmoid";
+    if (d.max_pool.enabled)
+      os << " +maxpool " << d.max_pool.kernel << "x" << d.max_pool.kernel << "/" << d.max_pool.stride;
     os << " (" << L.conv->taskCount() << " task" << (L.conv->taskCount() > 1 ? "s" : "") << ")";
-  } else {
+  } else if (L.pool) {
     const Pool2dDesc& d = L.pool->desc();
     os << "maxpool " << d.kernel_h << "x" << d.kernel_w << "/" << d.stride << " " << d.channels << " "
        << d.in_w << "x" << d.in_h;
+  } else if (L.add) {
+    const AddDesc& d = L.add->desc();
+    os << "add " << d.c << " " << d.w << "x" << d.h << (d.relu ? " relu" : "");
+  } else {
+    const UpsampleDesc& d = L.up->desc();
+    os << "upsample x2 " << d.c << " " << d.w << "x" << d.h;
   }
   return os.str();
 }
@@ -317,20 +441,25 @@ std::vector<double> Network::profileLayers(int iters) {
   Impl& p = *p_;
   std::vector<double> us(p.layers.size(), 0.0);
   for (size_t i = 0; i < p.layers.size(); ++i) {
-    const Impl::Layer& L = p.layers[i];
-    Program one(p.dev, p.core);
-    one.append(L.conv ? L.conv->commands() : L.pool->commands());
-    one.compile();
-    one.run();  // warm-up
-    for (int k = 0; k < iters; ++k) {
-      one.run();
-      us[i] += one.lastNpuUs();
+    try {
+      Program one(p.dev, p.core);
+      one.append(Impl::commandsOf(p.layers[i]));
+      one.compile();
+      one.run();  // warm-up
+      for (int k = 0; k < iters; ++k) {
+        one.run();
+        us[i] += one.lastNpuUs();
+      }
+      us[i] /= std::max(1, iters);
+    } catch (const Error&) {
+      us[i] = -1;  // the layer's submission failed
     }
-    us[i] /= std::max(1, iters);
   }
   return us;
 }
+
 int Network::taskCount() const { return p_->prog->taskCount(); }
+int Network::submissionCount() const { return p_->prog->submissionCount(); }
 double Network::lastNpuUs() const { return p_->prog->lastNpuUs(); }
 
 }  // namespace rcdl::npu

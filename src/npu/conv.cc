@@ -969,6 +969,8 @@ Conv2d::Conv2d(const Device& dev, const Conv2dDesc& desc, const uint8_t* weights
         m.pad_left >= m.kernel || m.pad_bottom >= m.kernel || m.pad_right >= m.kernel)
       fail("fused pool: padding must be 0 .. kernel - 1");
     if (p.poolH() <= 0 || p.poolW() <= 0) fail("fused pool: kernel larger than the padded output");
+    if (unsigned(p.poolW()) > detail::maxPoolTaskWidth(unsigned(m.kernel), unsigned(m.stride)))
+      fail("fused pool: too wide for one pooling task");
   }
   p.splitTasks();
   if (d.max_pool.enabled && p.tasks.size() != 1)

@@ -91,8 +91,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   scores 77.76% on the same ONNX. NPU time is 3.94 ms per image against
   librknnrt's 3.90 ms (NPU at 1 GHz).
 - **Open NPU backend: ResNet18 in 3.14 ms, 20% under librknnrt.** The
-  compiler runs a stride-2 first layer as a 2×2 space-to-depth copy of the
-  image (3 → 12 channels) followed by a stride-1 convolution, which computes
+  compiler runs a stride-2 first layer with a kernel of 5 or more as a 2×2
+  space-to-depth copy of the image (3 → 12 channels) followed by a stride-1
+  convolution, which computes
   the same integers: the ResNet18 logits are bit-identical on every
   validation image. The image's 3 channels fill only 3 of the 16 lanes the
   convolution engine reads per pixel; 12 fill most of them, and the first
@@ -113,8 +114,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   upsampling.** `Conv2dDesc::activation` runs a sigmoid or SiLU in the
   DPU's lookup table, fused into the convolution (the vendor runtime's
   ConvExSwish). The tables are RCDL's own, sampled over [-8, 8]. A
-  `Program` loads one with a task of its own before the first convolution
-  that needs it, and every layer with the same function shares it.
+  `Program` loads one as the first task of a submission, and every layer
+  with the same function shares it.
   `rcdl::npu::Add` adds two tensors in place (a residual that comes after
   an activation, like YOLO's C2f bottleneck). `rcdl::npu::Upsample` doubles
   a tensor through the DPU read DMA's unpooling. Measured on the board:
@@ -122,6 +123,37 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   and the output converter rounds half to even, which only shows when a
   value lands exactly halfway. `npu_conv_probe` (65 cases) and
   `npu_layer_probe` (16) are bit-exact on all three cores.
+- **Open NPU backend: YOLOv8n end to end, without librknnrt, 25% under
+  librknnrt's time at librknnrt's accuracy.**
+  - `scripts/npu_compile.py` (`.rnpu` format 2) compiles the rknn_model_zoo
+    export of YOLOv8: SiLU (Sigmoid + Mul) and sigmoid fused into their
+    convolutions, residual additions after an activation as `Add` layers,
+    nearest upsampling, and the SPPF max pools. Concat and Split cost
+    nothing: their inputs and outputs are channel slices of one buffer, and
+    the tensors they join share one quantization. A bias is requantized when
+    that changes its convolution's input scale. Sigmoid outputs keep the
+    full [0, 1] range (scale 1/255) whatever the calibration saw. The
+    score-sum branch (ReduceSum, Clip) runs as a 1×1 convolution.
+  - `rcdl::npu::Network` loads networks with several outputs and tensors
+    that are slices of one buffer. `examples/npu_infer` writes every output
+    of every image, and can dump every tensor of the first one.
+  - A stride-1 max pool too wide for the pooling unit (YOLO's 5×5 on a
+    20×20 map) runs as balanced column tasks instead of hanging the NPU.
+  - `model_zoo/npu_open/yolov8/` prepares letterboxed COCO images,
+    quantizes with onnxruntime (percentile calibration) and scores the
+    board's outputs with pycocotools.
+
+  On 500 COCO val2017 images YOLOv8n scores 0.3998 mAP50-95 (float 0.4001,
+  librknnrt 2.3.2 0.3941). NPU time is 12.6 ms per image against librknnrt's
+  16.3–17.0 ms (RK3588S, NPU core 0 at 1 GHz, CPU governor `performance`).
+- **Open NPU backend: a lookup table loaded in the middle of a submission
+  corrupts results.** In the middle of a chain the command processor fetches
+  the load while the task before it still runs. That rewrites the table
+  under a layer still using it, and even behind a barrier task half of a
+  second table does not take. A chain therefore loads its one table first,
+  and `Program` starts a new submission where the table changes. The
+  compiler runs the sigmoid layers last, so YOLOv8n needs two submissions.
+  `npu_layer_probe` checks chains that switch tables.
 - **Open NPU backend: a chained task whose register list has an odd length
   hung its submission.** The previous task's tail told the command
   processor to fetch one register pair too few, so the processor never
