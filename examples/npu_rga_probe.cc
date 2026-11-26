@@ -1,21 +1,30 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// RGA -> NPU without a copy, on a mainline kernel: the V4L2 RGA driver
-// (rockchip-rga) converts and scales an NV12 frame straight into memory the
-// NPU allocated and exported as a dma-buf, and an rcdl::npu::Conv2d with
-// PixelInput reads those pixels in place as the first layer of a network.
-// No CPU pass touches the image between the source frame and the first
-// layer's output.
+// RGA -> NPU without a copy: RGA converts and scales an NV12 frame straight
+// into memory the NPU reads, and an rcdl::npu::Conv2d with PixelInput reads
+// those pixels in place as the first layer of a network. No CPU pass touches
+// the image between the source frame and the first layer's output.
 //
-//   npu_rga_probe [--rga /dev/videoN] [--format rgb24|rgbx] [--src WxH]
-//                 [--dst WxH] [--frames N] [--check N] [--core N]
-//                 [--colorspace default|601|709]
+// RGA is reached one of two ways (--rga):
+//   /dev/videoN  a mainline kernel's V4L2 RGA driver (rockchip-rga);
+//   librga       a vendor kernel's /dev/rga through librga (builds with RGA).
+// The frame is shared one of two ways (--frame):
+//   export  the NPU allocates it and exports a dma-buf that RGA writes, for an
+//           NPU driver that cannot import scattered foreign pages;
+//   import  RGA writes a dma-heap buffer (rcdl::DmaBuf, the memory RGA and the
+//           video decoder use on a vendor kernel) and the NPU imports it
+//           (builds with RGA).
+//
+//   npu_rga_probe [--rga /dev/videoN|librga] [--frame import|export]
+//                 [--format rgb24|rgbx] [--src WxH] [--dst WxH] [--frames N]
+//                 [--check N] [--core N] [--colorspace default|601|709]
 //
 // The first --check frames are verified: the NPU's output must equal the CPU
 // reference computed on the bytes RGA actually wrote (bit-exact), and RGA's
 // colour conversion is compared with the usual YCbCr matrices (the source is
-// declared as --colorspace; "default" leaves it to the driver). The other
-// frames run back to back for timing: RGA job, NPU job, and the two together.
+// declared as --colorspace; "default" leaves it to the driver, which for
+// librga means rcdl's default, BT.601 limited range). The other frames run
+// back to back for timing: RGA job, NPU job, and the two together.
 #include <fcntl.h>
 #include <linux/videodev2.h>
 #include <poll.h>
@@ -29,6 +38,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <random>
 #include <string>
 #include <vector>
@@ -36,6 +46,11 @@
 #include "rcdl/core/status.h"
 #include "rcdl/npu/conv.h"
 #include "rcdl/npu/device.h"
+#ifdef RCDL_HAVE_RGA
+#include "rcdl/core/dma_buf.h"
+#include "rcdl/preproc/image.h"
+#include "rcdl/preproc/rga.h"
+#endif
 
 #ifndef V4L2_PIX_FMT_RGBX32
 #define V4L2_PIX_FMT_RGBX32 v4l2_fourcc('X', 'B', '2', '4')
@@ -65,13 +80,26 @@ void xioctl(int fd, unsigned long req, void* arg, const char* what) {
   if (r < 0) sysFail(what);
 }
 
-/// One V4L2 memory-to-memory RGA job set up for a fixed format pair: the
-/// source in an MMAP buffer the CPU fills, the destination a dma-buf.
-struct RgaM2m {
+/// One RGA job set up for a fixed format pair: an NV12 source the CPU fills
+/// (`y`, `uv`, rows of `src_bpl` bytes) and a destination dma-buf of
+/// `dst_size` bytes in rows of `dst_bpl`.
+struct Rga {
+  uint8_t* y = nullptr;
+  uint8_t* uv = nullptr;
+  uint32_t src_bpl = 0, dst_bpl = 0, dst_size = 0;
+  virtual ~Rga() = default;
+  /// Brackets the CPU's writes into the source.
+  virtual void beginSourceWrite() {}
+  virtual void endSourceWrite() {}
+  /// Converts the source into the dma-buf `dst_fd` and waits.
+  virtual void run(int dst_fd, size_t dst_len) = 0;
+};
+
+/// The V4L2 memory-to-memory RGA driver: the source in an MMAP buffer.
+struct RgaM2m : Rga {
   int fd = -1;
   uint8_t* src_map = nullptr;
   size_t src_len = 0;
-  uint32_t src_bpl = 0, dst_bpl = 0, dst_size = 0;
 
   RgaM2m(const std::string& node, int sw, int sh, int dw, int dh, uint32_t dst_fourcc, int dst_bpp,
          const std::string& colorspace) {
@@ -129,6 +157,8 @@ struct RgaM2m {
     void* p = mmap(nullptr, src_len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, pl.m.mem_offset);
     if (p == MAP_FAILED) sysFail("mmap source");
     src_map = static_cast<uint8_t*>(p);
+    y = src_map;
+    uv = src_map + size_t(src_bpl) * sh;
 
     rb = {};
     rb.count = 1;
@@ -141,13 +171,12 @@ struct RgaM2m {
     t = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
     xioctl(fd, VIDIOC_STREAMON, &t, "STREAMON destination");
   }
-  ~RgaM2m() {
+  ~RgaM2m() override {
     if (src_map) munmap(src_map, src_len);
     if (fd >= 0) close(fd);
   }
 
-  /// Converts the source buffer into the dma-buf `dst_fd` and waits.
-  void run(int dst_fd, size_t dst_len) {
+  void run(int dst_fd, size_t dst_len) override {
     v4l2_plane sp{}, dp{};
     v4l2_buffer s{}, d{};
     s.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
@@ -173,13 +202,62 @@ struct RgaM2m {
   }
 };
 
+#ifdef RCDL_HAVE_RGA
+/// librga on a vendor kernel: the source is an NV12 rcdl::Image (dma-heap
+/// system), the job one rcdl::rgaResize (scale + colour conversion, RGA3).
+struct RgaLib : Rga {
+  rcdl::Image src;
+  rcdl::ImageView dst;
+  rcdl::YuvColorSpace yuv;
+
+  RgaLib(int sw, int sh, int dw, int dh, bool rgbx, const std::string& colorspace) {
+    if (!rcdl::rgaAvailable()) throw Error(-1, "librga is not usable on this board");
+    std::string ver = rcdl::rgaVersion();  // several lines: fold them onto one
+    for (char& ch : ver)
+      if (ch == '\n') ch = ' ';
+    while (!ver.empty() && ver.back() == ' ') ver.pop_back();
+    std::printf("rga: librga (%s)\n", ver.c_str());
+    if (colorspace == "709") yuv = {rcdl::YuvRange::kStudioToFull, rcdl::YuvMatrix::kBt709};
+    else if (colorspace != "default" && colorspace != "601")
+      throw Error(-1, "librga takes --colorspace default, 601 or 709");
+    std::printf("source colorspace: %s limited range\n", colorspace == "709" ? "BT.709" : "BT.601");
+    src = rcdl::Image::alloc(sw, sh, rcdl::PixelFormat::NV12);
+    const rcdl::ImageView v = src.view();
+    y = v.bytePtr();
+    uv = v.bytePtr() + v.uvOffset();
+    src_bpl = uint32_t(v.rowBytes());
+    dst.width = dw;
+    dst.height = dh;
+    dst.wstride = dw;
+    dst.hstride = dh;
+    dst.format = rgbx ? rcdl::PixelFormat::RGBA8888 : rcdl::PixelFormat::RGB888;
+    dst_bpl = uint32_t(dst.rowBytes());
+    dst_size = uint32_t(dst.bytes());
+  }
+  void beginSourceWrite() override { src.syncStart(false, true); }
+  void endSourceWrite() override { src.syncEnd(false, true); }
+  void run(int dst_fd, size_t dst_len) override {
+    dst.fd = dst_fd;
+    dst.size = dst_len;
+    rcdl::rgaResize(dst, src.deviceView(), yuv);
+  }
+};
+#endif
+
 uint8_t clampQ(int64_t v) { return uint8_t(std::min<int64_t>(127, std::max<int64_t>(-128, v)) + 128); }
 uint8_t clamp8(double v) { return uint8_t(std::min(255.0, std::max(0.0, std::round(v)))); }
 
 }  // namespace
 
 int main(int argc, char** argv) {
-  std::string rga_node = "/dev/video0", format = "rgb24", colorspace = "default";
+#ifdef RCDL_HAVE_RGA
+  // A vendor kernel has /dev/rga and no V4L2 RGA.
+  const bool vendor = access("/dev/rga", F_OK) == 0;
+#else
+  const bool vendor = false;
+#endif
+  std::string rga_node = vendor ? "librga" : "/dev/video0", format = "rgb24", colorspace = "default";
+  std::string frame_mode;
   int sw = 1280, sh = 720, dw = 640, dh = 640, frames = 200, check = 5, core = 0;
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
@@ -191,6 +269,7 @@ int main(int argc, char** argv) {
       if (std::sscanf(next().c_str(), "%dx%d", &w, &h) != 2) std::exit(2);
     };
     if (a == "--rga") rga_node = next();
+    else if (a == "--frame") frame_mode = next();
     else if (a == "--format") format = next();
     else if (a == "--src") wh(sw, sh);
     else if (a == "--dst") wh(dw, dh);
@@ -200,27 +279,65 @@ int main(int argc, char** argv) {
     else if (a == "--core") core = std::atoi(next().c_str());
     else {
       std::fprintf(stderr,
-                   "usage: %s [--rga /dev/videoN] [--format rgb24|rgbx] [--src WxH] [--dst WxH] "
-                   "[--frames N] [--check N] [--core N] [--colorspace default|601|709]\n",
+                   "usage: %s [--rga /dev/videoN|librga] [--frame import|export] [--format rgb24|rgbx] "
+                   "[--src WxH] [--dst WxH] [--frames N] [--check N] [--core N] "
+                   "[--colorspace default|601|709]\n",
                    argv[0]);
       return 2;
     }
   }
   const bool rgbx = format == "rgbx";
   const int bpp = rgbx ? 4 : 3;
+  const bool use_librga = rga_node == "librga";
+  if (frame_mode.empty()) frame_mode = use_librga ? "import" : "export";
+  if (frame_mode != "import" && frame_mode != "export") {
+    std::fprintf(stderr, "--frame takes import or export\n");
+    return 2;
+  }
   try {
     Device dev = Device::open();
-    RgaM2m rga(rga_node, sw, sh, dw, dh, rgbx ? V4L2_PIX_FMT_RGBX32 : V4L2_PIX_FMT_RGB24, bpp, colorspace);
+    std::unique_ptr<Rga> rga_owner;
+    if (use_librga) {
+#ifdef RCDL_HAVE_RGA
+      rga_owner = std::make_unique<RgaLib>(sw, sh, dw, dh, rgbx, colorspace);
+#else
+      throw Error(-1, "this build has no librga (--rga librga needs a build with RGA)");
+#endif
+    } else {
+      rga_owner = std::make_unique<RgaM2m>(rga_node, sw, sh, dw, dh,
+                                           rgbx ? V4L2_PIX_FMT_RGBX32 : V4L2_PIX_FMT_RGB24, bpp, colorspace);
+    }
+    Rga& rga = *rga_owner;
     if (rga.dst_bpl % bpp) throw Error(-1, "destination stride is not a whole number of pixels");
     const int stride_px = int(rga.dst_bpl / bpp);
     std::printf("source NV12 %dx%d (stride %u), destination %s %dx%d (stride %d px, %u bytes)\n", sw, sh,
                 rga.src_bpl, format.c_str(), dw, dh, stride_px, rga.dst_size);
 
-    // The frame: allocated by the NPU, written by RGA, read by the NPU.
+    // The frame RGA writes and the NPU reads.
     const size_t frame_bytes = (size_t(rga.dst_size) + 4095) / 4096 * 4096;
-    Buffer frame(dev, frame_bytes, Buffer::kCacheable, 1u << core);
-    frame.syncToDevice();  // no dirty lines from the driver's zeroing over RGA's output
-    const int frame_fd = frame.exportFd();
+    std::unique_ptr<Buffer> frame;
+    int frame_fd = -1;
+#ifdef RCDL_HAVE_RGA
+    rcdl::DmaBuf heap_frame;
+#endif
+    if (frame_mode == "export") {
+      // Allocated by the NPU and exported.
+      frame = std::make_unique<Buffer>(dev, frame_bytes, Buffer::kCacheable, 1u << core);
+      frame->syncToDevice();  // no dirty lines from the driver's zeroing over RGA's output
+      frame_fd = frame->exportFd();
+    } else {
+#ifdef RCDL_HAVE_RGA
+      // Allocated where RGA and the decoder allocate, and imported by the NPU.
+      heap_frame = rcdl::DmaBuf::alloc(frame_bytes, rcdl::DmaBuf::Heap::System);
+      frame = std::make_unique<Buffer>(Buffer::import(dev, heap_frame.fd()));
+      frame_fd = ::fcntl(heap_frame.fd(), F_DUPFD_CLOEXEC, 0);
+#else
+      throw Error(-1, "--frame import needs a build with RGA (rcdl::DmaBuf)");
+#endif
+    }
+    std::printf("frame: %s, %zu bytes at NPU address 0x%llx\n",
+                frame_mode == "export" ? "NPU buffer, exported to RGA" : "dma-heap system, imported by the NPU",
+                frame_bytes, (unsigned long long)frame->dmaAddr());
 
     // First layer of a detector: 3x3 stride 2, 3 -> 16 channels, x / 255.
     Conv2dDesc d;
@@ -244,7 +361,7 @@ int main(int argc, char** argv) {
     std::vector<int32_t> bias(d.out_c);
     for (auto& v : bias) v = int32_t(rng() % 2001) - 1000;
     Conv2d conv(dev, d, w.data(), bias.data(), core);
-    conv.bindInput(&frame);
+    conv.bindInput(frame.get());
     const auto& rq = conv.requant();
     const auto& pc = conv.pixelConvert();
     const int OH = d.outH(), OW = d.outW(), OC = d.out_c;
@@ -253,12 +370,13 @@ int main(int argc, char** argv) {
     double rga_us = 0, npu_us = 0, both_us = 0, rga_min = 1e30, npu_min = 1e30, both_min = 1e30;
     int bad_frames = 0;
     double worst_rgb = 0;
-    uint8_t* const Y = rga.src_map;
-    uint8_t* const UV = rga.src_map + size_t(rga.src_bpl) * sh;
+    uint8_t* const Y = rga.y;
+    uint8_t* const UV = rga.uv;
     for (int f = 0; f < frames; ++f) {
       // A moving test card: gradients plus a square that walks across (the
       // timing frames reuse the last one).
       if (f <= check) {
+        rga.beginSourceWrite();
         for (int y = 0; y < sh; ++y)
           for (int x = 0; x < sw; ++x) {
             const bool box = std::abs(x - (f * 37) % sw) < 80 && std::abs(y - sh / 2) < 80;
@@ -269,6 +387,7 @@ int main(int argc, char** argv) {
             UV[size_t(y) * rga.src_bpl + 2 * x] = uint8_t(16 + (y * 2 * 224) / sh);
             UV[size_t(y) * rga.src_bpl + 2 * x + 1] = uint8_t(240 - (x * 2 * 224) / sw);
           }
+        rga.endSourceWrite();
       }
 
       const double t0 = nowUs();
@@ -288,9 +407,10 @@ int main(int argc, char** argv) {
       }
       conv.readOutput(out.data());
 
-      // Reference on what RGA wrote (read through the NPU's own mapping).
-      frame.syncFromDevice();
-      const uint8_t* img = frame.as<const uint8_t>();
+      // Reference on what RGA wrote (read through the frame's CPU mapping).
+      frame->syncFromDevice();
+      const uint8_t* img = frame->as<const uint8_t>();
+      if (!img) throw Error(-1, "the frame has no CPU mapping");
       std::vector<uint8_t> q(size_t(dh) * dw * 3);
       for (int y = 0; y < dh; ++y)
         for (int x = 0; x < dw; ++x)

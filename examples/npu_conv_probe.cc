@@ -5,7 +5,7 @@
 // references. Exit status 0 = every case matched.
 //
 //   npu_conv_probe [--device /dev/dri/renderDN] [--core 0|1|2] [--iters N]
-//                  [--case NAME] [--dump-regcmd]
+//                  [--case NAME] [--dump-regcmd] [--heap NAME|none]
 //
 // References, per output value:
 //   hw-floor  the programmed requantization, product shifted down (floor)
@@ -18,7 +18,10 @@
 // converter normalise them; their hw references apply the programmed pixel
 // conversion with a floor or a round-half-up shift, and the float reference
 // (normalised in floating point) may be 2 away. "...dmabuf" cases put the
-// image in a udmabuf, import it and run on it in place.
+// image in memory another allocator made, import it and run on it in place:
+// a dma-heap buffer (--heap, default "system", the heap RGA and the decoders
+// write into on a vendor kernel), else a udmabuf. A driver that refuses the
+// import gets the reverse direction: the NPU allocates and exports the frame.
 #include <fcntl.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
@@ -57,7 +60,7 @@ struct Case {
   int pix = 0;             // image input with this many bytes per pixel (3, 4)
   int pix_stride = 0;      // pixels per image row in memory; 0 = w
   int norm = 0;            // image normalisation: 0 = x / 255, 1 = ImageNet mean/std
-  bool dmabuf = false;     // the image lives in an imported udmabuf
+  bool dmabuf = false;     // the image lives in an imported foreign dma-buf
 };
 
 const Case kCases[] = {
@@ -135,6 +138,29 @@ int makeUdmabuf(size_t size) {
   }
   close(mfd);
   return fd;
+}
+
+// A dma-heap buffer (/dev/dma_heap/NAME), the memory RGA, the video decoder
+// and rcdl::DmaBuf use on a vendor kernel. Returns -1 when the heap is absent
+// or cannot allocate the size.
+struct DmaHeapAlloc {
+  uint64_t len;
+  uint32_t fd;
+  uint32_t fd_flags;
+  uint64_t heap_flags;
+};
+constexpr unsigned long kDmaHeapAlloc = _IOWR('H', 0x0, DmaHeapAlloc);
+
+std::string g_heap = "system";  // --heap; "none" skips dma-heap
+
+int makeHeapDmabuf(size_t size) {
+  if (g_heap.empty() || g_heap == "none") return -1;
+  const int heap = open(("/dev/dma_heap/" + g_heap).c_str(), O_RDWR | O_CLOEXEC);
+  if (heap < 0) return -1;
+  DmaHeapAlloc a{size, 0, O_RDWR | O_CLOEXEC, 0};
+  const int r = ioctl(heap, kDmaHeapAlloc, &a);
+  close(heap);
+  return r < 0 ? -1 : int(a.fd);
 }
 
 template <typename T, typename A = int64_t>
@@ -307,32 +333,42 @@ bool runCase(const Device& dev, const Case& cs, int core, int iters, bool dump, 
   }
 
   // Run: from a host pointer (copied into the convolution's own buffer), or
-  // in place from an imported udmabuf.
+  // in place from an imported foreign dma-buf.
   const size_t n_out = size_t(d.outH()) * d.outW() * d.out_c;
   std::vector<uint8_t> out(n_out), out2(n_out);
   std::unique_ptr<rcdl::npu::Buffer> shared;
   std::string how;
   if (cs.dmabuf) {
     const size_t bytes = (conv.inputBytes() + 4095) / 4096 * 4096;
-    // A frame another device wrote: try importing a udmabuf. A driver that
-    // cannot map scattered foreign pages into the NPU's address space refuses
-    // (ERANGE); then the NPU allocates the frame and exports it instead, the
-    // direction a decoder or RGA would use with such a driver.
-    const int fd = makeUdmabuf(bytes);
+    // A frame another device wrote: try importing a dma-heap buffer, then a
+    // udmabuf. A driver that cannot map scattered foreign pages into the NPU's
+    // address space refuses (ERANGE); then the NPU allocates the frame and
+    // exports it instead, the direction a decoder or RGA would use with such a
+    // driver.
+    std::string src;
+    int fd = makeHeapDmabuf(bytes);
+    if (fd >= 0) {
+      src = "dma-heap " + g_heap;
+    } else if ((fd = makeUdmabuf(bytes)) >= 0) {
+      src = "udmabuf";
+    }
     if (fd >= 0) {
       try {
         shared = std::make_unique<rcdl::npu::Buffer>(rcdl::npu::Buffer::import(dev, fd));
-        how = "udmabuf imported";
+        how = src + " imported";
       } catch (const rcdl::Error& e) {
         if (e.code() != -ERANGE) throw;
+        src += " refused (ERANGE), ";
       }
       close(fd);  // an imported Buffer holds its own reference
+    } else if (g_heap != "none") {
+      src = "no " + g_heap + " buffer (heap absent or allocation failed), no udmabuf, ";
     }
     void* map = nullptr;
     int efd = -1;
     if (shared) {
       map = shared->data();
-      if (!map) throw rcdl::Error(-1, "udmabuf has no CPU mapping");
+      if (!map) throw rcdl::Error(-1, src + " has no CPU mapping");
       std::memcpy(map, in.data(), conv.inputBytes());
       shared->syncToDevice();
     } else {
@@ -350,7 +386,7 @@ bool runCase(const Device& dev, const Case& cs, int core, int iters, bool dump, 
       munmap(map, bytes);
       close(efd);
       if (!std::getenv("PROBE_NO_OWNER_SYNC")) shared->syncToDevice();
-      how = "npu buffer exported";
+      how = src + "npu buffer exported";
     }
     conv.bindInput(shared.get());
     conv.run();
@@ -517,8 +553,10 @@ int main(int argc, char** argv) {
     else if (a == "--case") only = next();
     else if (a == "--dump-regcmd") dump = true;
     else if (a == "--diag") diag = true;
+    else if (a == "--heap") g_heap = next();
     else {
-      std::fprintf(stderr, "usage: %s [--device PATH] [--core N] [--iters N] [--case NAME] [--dump-regcmd]\n",
+      std::fprintf(stderr, "usage: %s [--device PATH] [--core N] [--iters N] [--case NAME] [--dump-regcmd] "
+                   "[--heap NAME|none]\n",
                    argv[0]);
       return 2;
     }

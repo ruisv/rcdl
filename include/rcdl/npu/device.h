@@ -85,10 +85,12 @@ class Buffer {
   /// Device exported: the driver hands out one handle per dma-buf, so the two
   /// Buffers would share it.
   ///
-  /// Whether this works depends on the driver build: one that keeps a private
-  /// IOMMU domain per core and does not map foreign pages into it accepts only
-  /// a physically contiguous dma-buf, and refuses a scattered one with ERANGE.
-  /// Allocate on the NPU and exportFd() it to the producer instead.
+  /// Whether this works depends on the driver build. The vendor kernel's
+  /// rknpu maps foreign pages through the NPU's IOMMU and imports a dma-heap
+  /// buffer, scattered or contiguous, cached or not. A build that keeps a
+  /// private IOMMU domain per core and does not map foreign pages into it
+  /// accepts only a physically contiguous dma-buf, and refuses a scattered one
+  /// with ERANGE: allocate on the NPU and exportFd() it to the producer instead.
   static Buffer import(const Device& dev, int dmabuf_fd);
 
   /// A new dma-buf fd for this buffer (caller closes it), for another device

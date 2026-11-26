@@ -38,6 +38,20 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   first-layer output is bit-exact against a CPU reference on what RGA wrote.
   `scripts/npu_regcmd_decode.py` turns register-command dumps into register
   and field names, and diffs two of them.
+- **Open NPU backend on the vendor kernel.** On an RK3588S board with the
+  vendor BSP kernel (rknpu 0.9.8), `npu_conv_probe` passes all 32 cases on
+  all three cores, including while librknnrt runs a detector on all three
+  cores in another process. That driver imports dma-heap buffers (`system`,
+  `system-dma32`, the uncached heaps, `cma`), so the NPU reads a frame RGA or
+  the decoder wrote in place. The probe's `dmabuf` cases now take their frame
+  from a dma-heap (`--heap`, default `system`), then a udmabuf, then an
+  NPU-exported buffer, and say which one ran. `examples/npu_rga_probe` gains a
+  librga backend (`--rga librga`, the default where `/dev/rga` exists) and
+  `--frame import|export`. librga converts a 1280×720 NV12 frame into a
+  640×640 RGB888 or RGBX buffer that the NPU imports or exported, and the
+  first-layer output is bit-exact against a CPU reference either way. At a
+  fixed 800 MHz NPU clock, the pixel-input 640×640 stem takes about 1.38 ms
+  of NPU time, against 1.56 ms for librknnrt 2.3.2 running the same layer.
 
 ## [0.2.0] - 2026-11-26
 
