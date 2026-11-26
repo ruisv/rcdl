@@ -34,10 +34,15 @@ calibration. On the board, with RCDL built:
 ./build/npu_classify r18/resnet18.rnpu r18/val_224.u8 --labels r18/val_labels.txt --logits npu.f32
 ```
 
-The compiled network is 23 layers, run as one NPU submission of 26 tasks:
+The compiled network is 24 layers, run as one NPU submission of 27 tasks:
 
-- the 7×7 first layer reads the RGB pixels and normalises them in the NPU's
-  input converter;
+- the first layer reads the RGB pixels and normalises them in the NPU's
+  input converter. The 7×7 stride-2 convolution then runs as a 2×2
+  space-to-depth copy (3 → 12 channels) followed by a 4×4 stride-1
+  convolution. That gives the same integers, so the logits are bit-identical,
+  and half the time of the first layer: the image's 3 channels fill only 3 of
+  the 16 lanes the convolution engine reads per pixel, while 12 fill most of
+  them;
 - the max pool runs on the NPU's pooling unit;
 - each residual addition and the ReLU after it are fused into the
   convolution that runs last;
@@ -52,8 +57,11 @@ the float model.
 | | top-1 | top-5 | agrees with float | NPU time per image |
 |---|---|---|---|---|
 | float, onnxruntime | 77.99% | 95.13% | — | — |
-| **int8, open NPU backend** | **78.19%** | **95.06%** | 97.6% | 3.94 ms (min 3.82) |
+| **int8, open NPU backend** | **78.19%** | **95.06%** | 97.6% | **3.14 ms** (min 3.06) |
 | int8, librknnrt 2.3.2 (same ONNX, rknn-toolkit2 2.3.2, same calibration images) | 77.76% | 94.98% | 97.2% | 3.90 ms (min 3.86) |
+
+Without the space-to-depth first layer (`npu_compile.py --no-stem-s2d`) the
+NPU time is 3.94 ms (min 3.82), the first layer alone 1.31 ms of it.
 
 The int8 QDQ model, run on onnxruntime's x86 CPU kernels, scores lower (74.39%
 top-1). That is the CPU kernels' arithmetic: the same quantized model on the NPU,

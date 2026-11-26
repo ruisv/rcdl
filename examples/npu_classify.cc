@@ -4,12 +4,13 @@
 // (scripts/npu_compile.py) on a file of RGB images, without librknnrt.
 //
 //   npu_classify model.rnpu images.u8 [--labels labels.txt] [--logits out.f32]
-//                [--count N] [--core N] [--repeat N]
+//                [--count N] [--core N] [--repeat N] [--profile N]
 //
 // images.u8 holds RGB888 images at the model's input size, back to back.
 // --labels gives the class index of each, one per line, for top-1 / top-5.
 // --logits writes the dequantized outputs, float32, one row per image.
 // --repeat N runs the first image N more times for the timing.
+// --profile N times every layer on its own, N runs each.
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -30,7 +31,7 @@ int main(int argc, char** argv) {
     return 2;
   }
   std::string labels_path, logits_path;
-  int count = -1, core = 0, repeat = 0;
+  int count = -1, core = 0, repeat = 0, profile = 0;
   for (int i = 3; i + 1 < argc; i += 2) {
     const std::string a = argv[i];
     if (a == "--labels") labels_path = argv[i + 1];
@@ -38,6 +39,7 @@ int main(int argc, char** argv) {
     else if (a == "--count") count = std::atoi(argv[i + 1]);
     else if (a == "--core") core = std::atoi(argv[i + 1]);
     else if (a == "--repeat") repeat = std::atoi(argv[i + 1]);
+    else if (a == "--profile") profile = std::atoi(argv[i + 1]);
     else {
       std::fprintf(stderr, "unknown option %s\n", a.c_str());
       return 2;
@@ -97,6 +99,16 @@ int main(int argc, char** argv) {
         best = std::min(best, net.lastNpuUs());
       }
       std::printf("npu, first image %d more times: mean %.0f us, min %.0f us\n", repeat, sum / repeat, best);
+    }
+    if (profile > 0) {
+      const std::vector<double> us = net.profileLayers(profile);
+      double total = 0;
+      for (double v : us) total += v;
+      std::printf("per layer, each submitted alone (%d runs):\n", profile);
+      for (int i = 0; i < net.layerCount(); ++i)
+        std::printf("  %2d  %7.0f us  %5.1f%%  %s\n", i, us[size_t(i)], 100.0 * us[size_t(i)] / total,
+                    net.describeLayer(i).c_str());
+      std::printf("  sum %.0f us\n", total);
     }
     return 0;
   } catch (const std::exception& e) {

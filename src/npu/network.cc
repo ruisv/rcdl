@@ -244,6 +244,43 @@ std::vector<float> Network::output() const {
 }
 
 int Network::layerCount() const { return int(p_->layers.size()); }
+
+std::string Network::describeLayer(int i) const {
+  const Impl::Layer& L = p_->layers.at(size_t(i));
+  std::ostringstream os;
+  if (L.conv) {
+    const Conv2dDesc& d = L.conv->desc();
+    os << (d.depthwise ? "dwconv " : "conv ") << d.kernel_h << "x" << d.kernel_w << "/" << d.stride << " "
+       << d.in_c << "->" << d.out_c << " " << d.in_w << "x" << d.in_h;
+    if (d.pixels.enabled) os << " pixels";
+    if (d.add) os << " +add";
+    if (d.relu) os << " relu";
+    os << " (" << L.conv->taskCount() << " task" << (L.conv->taskCount() > 1 ? "s" : "") << ")";
+  } else {
+    const Pool2dDesc& d = L.pool->desc();
+    os << "maxpool " << d.kernel_h << "x" << d.kernel_w << "/" << d.stride << " " << d.channels << " "
+       << d.in_w << "x" << d.in_h;
+  }
+  return os.str();
+}
+
+std::vector<double> Network::profileLayers(int iters) {
+  Impl& p = *p_;
+  std::vector<double> us(p.layers.size(), 0.0);
+  for (size_t i = 0; i < p.layers.size(); ++i) {
+    const Impl::Layer& L = p.layers[i];
+    Program one(p.dev, p.core);
+    one.append(L.conv ? L.conv->commands() : L.pool->commands());
+    one.compile();
+    one.run();  // warm-up
+    for (int k = 0; k < iters; ++k) {
+      one.run();
+      us[i] += one.lastNpuUs();
+    }
+    us[i] /= std::max(1, iters);
+  }
+  return us;
+}
 int Network::taskCount() const { return p_->prog->taskCount(); }
 double Network::lastNpuUs() const { return p_->prog->lastNpuUs(); }
 

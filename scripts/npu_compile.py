@@ -14,6 +14,11 @@ The model's input is the normalised image; --mean / --std (in 0..1 units)
 say how it was normalised, and the first convolution takes RGB pixels and
 normalises them in the NPU's input converter instead.
 
+A stride-2 first convolution (ResNet's 7x7) runs as a 2x2 space-to-depth
+copy and a stride-1 convolution over four times the channels: the same
+integers, and about a third of the NPU time, since the image's 3 channels
+fill only 3 of the 16 lanes the convolution engine reads per pixel.
+
 Supported: Conv (any kernel, stride, padding; groups 1 or depthwise),
 Relu after a Conv or an Add, Add of two tensors one of which a Conv
 produces (fused into that Conv: the vendor runtime's ConvAddRelu), MaxPool,
@@ -94,7 +99,64 @@ class Layer:
         self.__dict__.update(kw)
 
 
-def compile_graph(g, mean, std):
+def stem_space_to_depth(layers, qt, image):
+    """Rewrites a stride-2 first convolution on the image as two layers that
+    compute the same integers with a third of the multiply-accumulates:
+
+    1. a 2x2 stride-2 copy of the (padded) image into 4x as many channels,
+       channel (r * 2 + s) * C + c holding pixel (2y + r, 2x + s) of colour
+       c. Identity weights and the input's own quantization make it exact.
+    2. the convolution, k x k stride 2 over C channels becoming
+       ceil(k/2) x ceil(k/2) stride 1 over 4C, weights rearranged to match.
+
+    The pixel-input first layer fills 3 of the 16 lanes of every input atom;
+    after the rewrite the big convolution fills 12.
+    """
+    L = layers[0]
+    if L.kind != KIND_CONV or L.x != image or getattr(L, "gap", False) or L.stride != 2 or L.group != 1 or L.k < 3:
+        return False
+    xs, xzp, shape = qt[image]
+    _, C, H, W = shape
+    O = L.w.shape[0]
+    k, kb = L.k, (L.k + 1) // 2
+    pt, pl, _, _ = L.pads
+    OH = (H + L.pads[0] + L.pads[2] - k) // 2 + 1
+    OW = (W + L.pads[1] + L.pads[3] - k) // 2 + 1
+    # Odd padding goes to the copy (a pixel row or column), whole blocks of
+    # it to the convolution as its own padding: a block of padding pixels
+    # holds the zero point in every channel, the convolution's padding value.
+    # The copy covers the image (plus at most one padding row / column at
+    # each edge); the convolution pads by whole blocks past that.
+    cpt, cpl, bpt, bpl = pt % 2, pl % 2, pt // 2, pl // 2
+    Hb, Wb = (H + cpt + 1) // 2, (W + cpl + 1) // 2
+    pb, pr = 2 * Hb - H - cpt, 2 * Wb - W - cpl
+    bpb, bpr = OH + kb - 1 - bpt - Hb, OW + kb - 1 - bpl - Wb
+    if bpb < 0 or bpr < 0:
+        return False
+    copy_w = np.zeros((4 * C, C, 2, 2), np.int8)
+    for r in range(2):
+        for s_ in range(2):
+            for c in range(C):
+                copy_w[(r * 2 + s_) * C + c, c, r, s_] = 1
+    s2d = image + ":s2d"
+    qt[s2d] = (xs, xzp, [1, 4 * C, Hb, Wb])
+    copy = Layer(KIND_CONV, name=L.name + ":s2d", x=image, out=s2d, w=copy_w, ws=np.array(1.0),
+                 wzp=np.array(0, np.int8), b=np.zeros(4 * C, np.int32), k=2, stride=2, pads=[cpt, cpl, pb, pr],
+                 group=1, relu=False, add=None, at=L.at - 0.5)
+    w2 = np.zeros((O, 4 * C, kb, kb), np.int8)
+    for kby in range(kb):
+        for kbx in range(kb):
+            for r in range(2):
+                for s_ in range(2):
+                    ky, kx = 2 * kby + r, 2 * kbx + s_
+                    if ky < k and kx < k:
+                        w2[:, (r * 2 + s_) * C:(r * 2 + s_ + 1) * C, kby, kbx] = L.w[:, :, ky, kx]
+    L.x, L.w, L.k, L.stride, L.pads = s2d, w2, kb, 1, [bpt, bpl, bpb, bpr]
+    layers.insert(0, copy)
+    return True
+
+
+def compile_graph(g, mean, std, stem_s2d=False):
     # Quantized activations: QuantizeLinear output -> (scale, zp, shape NCHW).
     qt = {}
     for n in g.nodes:
@@ -202,6 +264,7 @@ def compile_graph(g, mean, std):
         conv.at = L.at  # runs where the Add was
         fused.append(L)
     layers = sorted((L for L in layers if L.kind != "add"), key=lambda L: L.at)
+    s2d = stem_s2d and stem_space_to_depth(layers, qt, image)
 
     # Tensors: the image first, then every layer output.
     tid = {image: 0}
@@ -292,7 +355,7 @@ def compile_graph(g, mean, std):
         blob += struct.pack(f"<{oc}i", *bias.tolist())
     os_, ozp, _ = qt[out_name]
     blob += struct.pack("<ifi", tid[out_name], os_, ozp)
-    return blob, layers, len(fused)
+    return blob, layers, len(fused), s2d
 
 
 def main():
@@ -301,16 +364,19 @@ def main():
     ap.add_argument("out")
     ap.add_argument("--mean", default="0.485,0.456,0.406")
     ap.add_argument("--std", default="0.229,0.224,0.225")
+    ap.add_argument("--no-stem-s2d", dest="stem_s2d", action="store_false",
+                    help="keep a stride-2 first layer as it is (by default it runs as space-to-depth "
+                         "+ a stride-1 convolution: the same integers, a third of the work)")
     args = ap.parse_args()
     g = Graph(onnx.load(args.model))
     mean = [float(v) for v in args.mean.split(",")]
     std = [float(v) for v in args.std.split(",")]
-    blob, layers, fused = compile_graph(g, mean, std)
+    blob, layers, fused, s2d = compile_graph(g, mean, std, args.stem_s2d)
     with open(args.out, "wb") as f:
         f.write(blob)
     convs = sum(1 for L in layers if L.kind == KIND_CONV)
     print(f"{args.out}: {len(layers)} layers ({convs} convolutions, {len(layers) - convs} pools, "
-          f"{fused} additions fused), {len(blob)} bytes")
+          f"{fused} additions fused{', space-to-depth first layer' if s2d else ''}), {len(blob)} bytes")
 
 
 if __name__ == "__main__":

@@ -90,6 +90,15 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   scores 78.19% top-1 against the float model's 77.99%, and librknnrt 2.3.2
   scores 77.76% on the same ONNX. NPU time is 3.94 ms per image against
   librknnrt's 3.90 ms (NPU at 1 GHz).
+- **Open NPU backend: ResNet18 in 3.14 ms, 20% under librknnrt.** The
+  compiler runs a stride-2 first layer as a 2×2 space-to-depth copy of the
+  image (3 → 12 channels) followed by a stride-1 convolution, which computes
+  the same integers: the ResNet18 logits are bit-identical on every
+  validation image. The image's 3 channels fill only 3 of the 16 lanes the
+  convolution engine reads per pixel; 12 fill most of them, and the first
+  layer drops from 1.31 ms to 0.64 ms. `--no-stem-s2d` keeps the plain
+  layer. A convolution whose padding is as tall as its kernel no longer
+  loses its later row tasks.
 
 ## [0.2.0] - 2026-11-26
 

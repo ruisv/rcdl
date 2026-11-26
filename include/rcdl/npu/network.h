@@ -41,6 +41,12 @@ class Network {
   std::vector<float> output() const;
 
   int layerCount() const;
+  /// "conv 7x7/2 3->64 224x224 pixels relu", "maxpool 3x3/2 64 112x112", ...
+  std::string describeLayer(int i) const;
+  /// Mean NPU time of each layer over `iters` runs, every layer submitted
+  /// on its own (the sum exceeds a whole-network run by the per-submission
+  /// overhead). For finding where the time goes.
+  std::vector<double> profileLayers(int iters);
   int taskCount() const;
   /// Wall time of the last run's submission, in microseconds.
   double lastNpuUs() const;

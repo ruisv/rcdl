@@ -223,13 +223,15 @@ struct Conv2d::Impl {
       first.pad_left = d.pad_left;
       first.pad_right = d.pad_right;
       tasks.push_back(first);
-      // Each later task starts at the first input row the next output row needs.
-      for (unsigned slice = kh - d.pad_top - 1; slice < H;) {
+      // Each later task starts at the first input row the next output row
+      // needs. Signed: with padding at least as tall as the kernel the first
+      // output rows read padding only, and the start row is negative.
+      for (int slice = int(kh) - int(d.pad_top) - 1; slice < int(H);) {
         const Task& prev = tasks.back();
-        while (slice <= prev.bottom_slice) slice += s;
-        if (slice > prev.bottom_slice) slice -= s;
+        while (slice <= int(prev.bottom_slice)) slice += int(s);
+        if (slice > int(prev.bottom_slice)) slice -= int(s);
         Task t;
-        t.top_slice = std::min(slice, prev.bottom_slice) - (kh - 1) + s;
+        t.top_slice = unsigned(std::min(slice, int(prev.bottom_slice)) - (int(kh) - 1) + int(s));
         t.bottom_slice = t.top_slice + avail_slices - 1;
         t.pad_left = d.pad_left;
         t.pad_right = d.pad_right;
@@ -239,7 +241,7 @@ struct Conv2d::Impl {
           tasks.push_back(t);
           break;
         }
-        slice = t.top_slice + kh - 1;
+        slice = int(t.top_slice + kh - 1);
         tasks.push_back(t);
       }
       const Task& last = tasks.back();
