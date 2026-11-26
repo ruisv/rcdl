@@ -64,6 +64,8 @@ struct Case {
   int perch = 0;           // per-channel weights: 1 = scales, 2 = scales and zero points
   bool relu = false;       // fused ReLU
   int add = 0;             // fused addend with this zero point + 1 (0 = none)
+  int act = 0;             // lookup-table activation: 2 sigmoid, 3 SiLU
+  int big = 1;             // weight scales times this (activations past the table)
 };
 
 const Case kCases[] = {
@@ -118,6 +120,13 @@ const Case kCases[] = {
     {"pc_add_relu_rows", 80, 80, 64, 64, 3, 1, 1, false, 0, 128, 0, false, 0, 0, 0, false, 2, true, 1},
     {"pc_add_1x1_s2", 56, 56, 64, 128, 1, 2, 0, false, 0, 128, 0, false, 0, 0, 0, false, 1, true, 128},
     {"pc_add_relu_7x7_512", 7, 7, 512, 512, 3, 1, 1, false, 0, 128, 0, false, 0, 0, 0, false, 1, true, 1},
+    // Sigmoid and SiLU through the DPU lookup table.
+    {"silu_3x3", 32, 32, 16, 32, 3, 1, 1, false, 90, 128, 20, false, 0, 0, 0, false, 0, false, 0, 3},
+    {"pc_silu_3x3", 32, 32, 32, 64, 3, 1, 1, false, 90, 128, 20, false, 0, 0, 0, false, 1, false, 0, 3},
+    {"pc_silu_big", 32, 32, 32, 64, 3, 1, 1, false, 90, 128, 20, false, 0, 0, 0, false, 1, false, 0, 3, 6},
+    {"pc_sigmoid_1x1", 20, 20, 64, 80, 1, 1, 0, false, 90, 128, 0, false, 0, 0, 0, false, 1, false, 0, 2},
+    {"pc_silu_s2_rows", 80, 80, 32, 64, 3, 2, 1, false, 90, 128, 20, false, 0, 0, 0, false, 1, false, 0, 3},
+    {"pc_rgb_silu_stem", 64, 64, 3, 16, 3, 2, 1, false, 0, 128, 20, false, 3, 0, 0, false, 1, false, 0, 3},
     // image input: the NPU reads the pixels and normalises them itself
     {"rgb_yolo", 64, 64, 3, 16, 3, 2, 1, false, 0, 128, 60, false, 3, 0, 0},
     {"rgb_imagenet", 64, 64, 3, 16, 3, 2, 1, false, 0, 128, 60, false, 3, 0, 1},
@@ -335,6 +344,20 @@ bool runCase(const Device& dev, const Case& cs, int core, int iters, bool dump, 
   }
 
   d.relu = cs.relu;
+  if (cs.act) {
+    d.activation = cs.act == 2 ? rcdl::npu::Activation::kSigmoid : rcdl::npu::Activation::kSilu;
+    if (cs.big > 1) {
+      for (auto& v : d.weight_scales) v *= float(cs.big);
+      d.weight.scale *= float(cs.big);
+    }
+    // The real values the accumulators stand for, and an output range for
+    // the function of them.
+    const double sr = sigma * d.input.scale * (d.weight_scales.empty() ? d.weight.scale : d.weight_scales[0]) * cs.big;
+    if (cs.act == 2)
+      d.output = {1.0f / 255.0f, 0};
+    else
+      d.output = {float(std::max(1.0, 3.5 * sr) / 230.0), cs.ozp};
+  }
   std::vector<uint8_t> addend;
   if (cs.add) {
     d.add = true;
@@ -468,10 +491,11 @@ bool runCase(const Device& dev, const Case& cs, int core, int iters, bool dump, 
   // down by the truncation and, per channel, multiplied with a floor or a
   // round-half-up shift (each reference becomes two). Then the addend, with
   // a floor or a round-half-up converter, and the ReLU.
-  if (!cs.perch)
+  // (A lookup-table layer always takes the per-channel multiplier.)
+  if (!cs.perch && !cs.act)
     for (Ref& r : refs)
       for (auto& v : r.acc) v >>= rq.truncate;
-  if (cs.perch) {
+  if (cs.perch || cs.act) {
     std::vector<Ref> split;
     for (const Ref& r : refs)
       for (int rounded = 0; rounded < 2; ++rounded) {
@@ -510,11 +534,49 @@ bool runCase(const Device& dev, const Case& cs, int core, int iters, bool dump, 
   if (cs.relu)
     for (Ref& r : refs)
       for (auto& v : r.acc) v = std::max<int64_t>(v, 0);
+  if (cs.act) {
+    // BN multiply (floor / half up), table interpolation (floor / half up),
+    // and the table output saturated to int16 or not.
+    const rcdl::npu::LutTable& T = conv.lutTable();
+    auto lutEval = [&](int64_t x, bool round_interp) -> int64_t {
+      auto interp = [&](const std::vector<int16_t>& t, int64_t off) -> int64_t {
+        const int64_t idx = off >> 5, frac = off & 31;
+        if (idx >= 512) return t[512];
+        const int64_t dt = int64_t(t[size_t(idx) + 1]) - t[size_t(idx)];
+        return t[size_t(idx)] + ((dt * frac + (round_interp ? 16 : 0)) >> 5);
+      };
+      if (x < -16384) return T.le[0] + (((x + 16384) * int64_t(T.le_uflow_scale)) >> T.le_uflow_shift);
+      if (x <= 0) return interp(T.le, x + 16384);
+      if (x <= 16384) return interp(T.lo, x);
+      return T.lo[512] + (((x - 16384) * int64_t(T.lo_oflow_scale)) >> T.lo_oflow_shift);
+    };
+    std::vector<Ref> split;
+    for (const Ref& r : refs) {
+      if (r.name.find("bs-floor") != std::string::npos) continue;  // BS rounds half up (measured)
+      for (int bnr = 0; bnr < 2; ++bnr)
+        for (int ir = 0; ir < 2; ++ir)
+          for (int sat = 0; sat < 2; ++sat) {
+            Ref o{r.name + (bnr ? "+bn-round" : "+bn-floor") + (ir ? "+lut-round" : "+lut-floor") +
+                      (sat ? "+sat16" : ""),
+                  r.acc};
+            for (auto& v : o.acc) {
+              const int64_t u =
+                  (v * int64_t(rq.bn_mul) + (bnr && rq.bn_shift ? int64_t(1) << (rq.bn_shift - 1) : 0)) >>
+                  rq.bn_shift;
+              int64_t y = lutEval(u, ir != 0);
+              if (sat) y = std::min<int64_t>(32767, std::max<int64_t>(-32768, y));
+              v = y;
+            }
+            split.push_back(std::move(o));
+          }
+    }
+    refs = std::move(split);
+  }
   auto mOf = [&](int oc) {
     return double(d.input.scale) * (cs.perch ? d.weight_scales[oc] : d.weight.scale) / d.output.scale;
   };
-  // mismatches[ref][0 = requant floor, 1 = requant round]
-  std::vector<std::array<size_t, 2>> mis(refs.size(), {0, 0});
+  // mismatches[ref][0 = requant floor, 1 = half up, 2 = half to even]
+  std::vector<std::array<size_t, 3>> mis(refs.size(), {0, 0, 0});
   size_t worst_float = 0, first_bad = SIZE_MAX;
   for (size_t i = 0; i < n_out; ++i) {
     for (size_t r = 0; r < refs.size(); ++r) {
@@ -524,6 +586,14 @@ bool runCase(const Device& dev, const Case& cs, int core, int iters, bool dump, 
       const uint8_t hr =
           clampQ(((prod + (rq.shift ? (int64_t(1) << (rq.shift - 1)) : 0)) >> rq.shift) + rq.offset);
       mis[r][0] += out[i] != hf;
+      {
+        int64_t q = prod >> rq.shift;
+        if (rq.shift) {
+          const int64_t rem = prod - (q << rq.shift), half = int64_t(1) << (rq.shift - 1);
+          if (rem > half || (rem == half && (q & 1))) ++q;
+        }
+        mis[r][2] += out[i] != clampQ(q + rq.offset);
+      }
       if (out[i] != hr) {
         ++mis[r][1];
         if (r == refs.size() - 1 && first_bad == SIZE_MAX) first_bad = i;
@@ -532,8 +602,17 @@ bool runCase(const Device& dev, const Case& cs, int core, int iters, bool dump, 
     double y = accf[i] * mOf(int(i % d.out_c));  // in output steps
     if (cs.add) y += (double(addend[i]) - d.addend.zero_point) * d.addend.scale / d.output.scale;
     if (cs.relu) y = std::max(y, 0.0);
+    if (cs.act) {
+      const double xr = y * d.output.scale;  // the convolution's real value
+      const double sg = 1.0 / (1.0 + std::exp(-xr));
+      y = (cs.act == 2 ? sg : xr * sg) / d.output.scale;
+    }
     const uint8_t fr = clampQ(std::llround(y) + d.output.zero_point - 128);
-    worst_float = std::max<size_t>(worst_float, size_t(std::abs(int(out[i]) - int(fr))));
+    const size_t ferr = size_t(std::abs(int(out[i]) - int(fr)));
+    if (diag && cs.act && ferr > worst_float)
+      std::printf("  [diag] i=%zu oc=%zu acc=%.0f real=%.4f npu=%u float=%u model=%lld\n", i, i % d.out_c, accf[i],
+                  accf[i] * mOf(int(i % d.out_c)) * d.output.scale, out[i], fr, (long long)refs.back().acc[i]);
+    worst_float = std::max(worst_float, ferr);
   }
   size_t saturated = 0;
   for (uint8_t v : out) saturated += (v == 0 || v == 255);
@@ -560,14 +639,16 @@ bool runCase(const Device& dev, const Case& cs, int core, int iters, bool dump, 
   bool exact = false;
   std::string matched;
   for (size_t r = 0; r < refs.size(); ++r)
-    for (int k = 0; k < 2; ++k)
+    for (int k = 0; k < 3; ++k)
       if (mis[r][k] == 0) {
         exact = true;
         if (!matched.empty()) matched += ",";
-        matched += refs[r].name + (refs[r].name.empty() ? "" : "+") + (k ? "round" : "floor");
+        static const char* fin[] = {"floor", "round", "even"};
+        matched += refs[r].name + (refs[r].name.empty() ? "" : "+") + fin[k];
       }
   const size_t float_tol = cs.pix ? 2 : 1;
   const bool pass = exact && worst_float <= float_tol && deterministic;
+  if (cs.act) std::printf("[bn %u>>%u] ", rq.bn_mul, rq.bn_shift);
   std::printf("%-15s %4dx%-4d c%-3d->%-3d k%d s%d p%d%s%s  tasks %-3d  rq %u>>%u%+d t%u  ", cs.name, cs.h,
               cs.w, cs.c, d.out_c, cs.k, cs.stride, cs.pad, cs.depthwise ? " dw" : "",
               cs.pix ? (cs.pix == 4 ? " px4" : " px3") : "", conv.taskCount(), rq.scale, rq.shift,

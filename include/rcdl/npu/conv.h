@@ -42,6 +42,23 @@ struct FusedMaxPool {
   int pad_top = 1, pad_bottom = 1, pad_left = 1, pad_right = 1;
 };
 
+/// An activation after the convolution. Sigmoid and SiLU (x * sigmoid(x))
+/// run through the DPU's lookup table.
+enum class Activation { kNone, kRelu, kSigmoid, kSilu };
+
+/// The lookup table of a sigmoid / SiLU layer. Inputs from -16384 to 0 index
+/// `le`, from 0 to 16384 `lo`, 32 apart (513 entries each), values between
+/// entries interpolated; below -16384 the output follows the LE underflow
+/// slope from le[0], past 16384 the LO overflow slope from lo[512]
+/// (scale / 2^shift per input unit). One input unit is `in_step` in real
+/// terms, one output unit `out_step`.
+struct LutTable {
+  double in_step = 0, out_step = 0;
+  std::vector<int16_t> le, lo;
+  uint32_t le_uflow_scale = 0, le_uflow_shift = 0;
+  uint32_t lo_oflow_scale = 0, lo_oflow_shift = 0;
+};
+
 struct Conv2dDesc {
   int in_h = 0, in_w = 0, in_c = 0;
   int out_c = 0;
@@ -60,6 +77,9 @@ struct Conv2dDesc {
   /// max(0, x) before the output quantization (after the addition when
   /// `add` is set): a fused Conv + ReLU, or Conv + Add + ReLU.
   bool relu = false;
+  /// Sigmoid or SiLU through the lookup table (kRelu is the same as relu).
+  /// Not combined with `add`.
+  Activation activation = Activation::kNone;
   /// Adds a second tensor of the output's shape (a residual) to the
   /// convolution result before the ReLU and the output quantization, in
   /// real values: y = conv(x) + addend. `addend` is its quantization.
@@ -92,6 +112,12 @@ struct PixelConvert {
 ///
 /// With an addend `a` (uint8), before the ReLU and the output converter:
 ///   v += ((a - 128 + add_offset) * add_scale) >> add_shift
+///
+/// With a lookup-table activation (lut != 0) the per-channel multiplier
+/// always applies, then a shared one, then the table; the output converter
+/// takes the table's output:
+///   v = ((acc >> truncate) * mul[c]) >> 14,  u = (v * bn_mul) >> bn_shift
+///   q = clamp((LUT(u) * scale) >> shift + offset, -128, 127) + 128
 struct Requant {
   uint32_t scale = 0;
   uint32_t shift = 0;
@@ -100,6 +126,8 @@ struct Requant {
   std::vector<uint32_t> mul;  // per output channel; empty when per tensor
   uint32_t add_scale = 0, add_shift = 0;
   int32_t add_offset = 0;
+  uint32_t bn_mul = 0, bn_shift = 14;
+  int lut = 0;  // 0 none, 1 sigmoid, 2 SiLU
 };
 
 class Conv2d {
@@ -155,6 +183,8 @@ class Conv2d {
   const Conv2dDesc& desc() const;
   const Requant& requant() const;
   const PixelConvert& pixelConvert() const;
+  /// The lookup table this layer uses (empty tables when it has none).
+  const LutTable& lutTable() const;
   int taskCount() const;
   /// Wall time of the last run()'s NPU submission (the blocking ioctl: arm,
   /// execute, interrupt), in microseconds. Excludes the layout conversion.

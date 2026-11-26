@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstring>
 
+#include "lut.h"
 #include "rcdl/core/status.h"
 #include "rknpu_abi.h"
 
@@ -15,20 +16,44 @@ namespace {
 size_t alignUp(size_t v, size_t a) { return (v + a - 1) / a * a; }
 }  // namespace
 
-Chain buildChain(const Device& dev, uint32_t core_mask, const std::vector<TaskCommands>& tasks) {
+Chain buildChain(const Device& dev, uint32_t core_mask, const std::vector<TaskCommands>& given) {
+  if (given.empty()) throw Error(-1, "RCDL npu: a chain needs at least one task");
+  Chain c;
+  // A table load before every task that needs a table other than the one
+  // the previous load left in the DPU.
+  bool any_lut = false;
+  for (const TaskCommands& t : given) any_lut |= t.lut != 0;
+  if (any_lut) {
+    c.scratch = std::make_unique<Buffer>(dev, 4096, Buffer::kCacheable, core_mask);
+    c.scratch->syncToDevice();
+  }
+  std::vector<TaskCommands> tasks;
+  std::vector<size_t> given_index;  // position of each given task in `tasks`
+  int loaded = 0;
+  for (const TaskCommands& t : given) {
+    if (t.lut != 0 && t.lut != loaded) {
+      TaskCommands load;
+      load.words = lutUploadWords(t.lut, c.scratch->dmaAddr());
+      load.enable_mask = 0x18;
+      load.int_mask = abi::kIntDpu;
+      tasks.push_back(std::move(load));
+      loaded = t.lut;
+    }
+    given_index.push_back(tasks.size());
+    tasks.push_back(t);
+  }
   const size_t n = tasks.size();
-  if (n == 0) throw Error(-1, "RCDL npu: a chain needs at least one task");
   size_t total = 0;
   for (const TaskCommands& t : tasks) {
     if (t.words.size() < 5) throw Error(-1, "RCDL npu: a task needs commands and its 4-word tail");
     total += alignUp(t.words.size() * 8, 64);
   }
-  Chain c;
   c.regcmd = std::make_unique<Buffer>(dev, total, Buffer::kCacheable, core_mask);
   c.taskbuf = std::make_unique<Buffer>(dev, n * sizeof(abi::Task),
                                        Buffer::kCacheable | Buffer::kKernelMapping, core_mask);
   auto* bytes = c.regcmd->as<uint8_t>();
   auto* descs = c.taskbuf->as<abi::Task>();
+  std::vector<size_t> offsets;
   size_t off = 0;
   for (size_t i = 0; i < n; ++i) {
     std::vector<uint64_t> words = tasks[i].words;
@@ -57,9 +82,11 @@ Chain buildChain(const Device& dev, uint32_t core_mask, const std::vector<TaskCo
     t.int_clear = abi::kIntClearAll;
     t.regcfg_amount = uint32_t(sz - 4);
     t.regcmd_addr = c.regcmd->dmaAddr() + off;
-    c.list_offset.push_back(off);
+    offsets.push_back(off);
     off = next_off;
   }
+  for (size_t i : given_index) c.list_offset.push_back(offsets[i]);
+  c.count = unsigned(n);
   c.regcmd->syncToDevice();
   c.taskbuf->syncToDevice();
   return c;
@@ -99,12 +126,12 @@ void Program::compile() {
 void Program::run() {
   if (!p_->compiled) compile();
   const auto t0 = std::chrono::steady_clock::now();
-  p_->dev.submit(*p_->chain.taskbuf, unsigned(p_->tasks.size()), p_->core_mask);
+  p_->dev.submit(*p_->chain.taskbuf, p_->chain.count, p_->core_mask);
   p_->last_npu_us =
       std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
 }
 
-int Program::taskCount() const { return int(p_->tasks.size()); }
+int Program::taskCount() const { return p_->compiled ? int(p_->chain.count) : int(p_->tasks.size()); }
 double Program::lastNpuUs() const { return p_->last_npu_us; }
 
 }  // namespace rcdl::npu

@@ -1,0 +1,161 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// The DPU's lookup table (LUT): an activation function applied in the EW
+// stage, the way the vendor runtime runs a convolution followed by SiLU
+// ("ConvExSwish") or by a sigmoid. Two 513-entry tables of int16 cover the
+// input range: LE from -16384 to 0 and LO from 0 to 16384, in steps of 32
+// (index select 5), values between entries interpolated. Past either end the
+// output follows a slope from the last entry. The tables live in the DPU and
+// stay loaded across tasks; a DPU-only task writes them.
+//
+// The tables here are RCDL's own: each function sampled over [-8, 8] (an
+// input step of 2^-11), with a fixed output step per function. A layer maps
+// its accumulator onto the input step and the output step onto its own
+// quantization, so every layer with the same function shares one table.
+#pragma once
+
+#include <cmath>
+#include <cstdint>
+#include <vector>
+
+#include "rcdl/npu/conv.h"
+#include "regs.h"
+
+namespace rcdl::npu::detail {
+
+enum LutFunction : int { kLutNone = 0, kLutSigmoid = 1, kLutSilu = 2 };
+
+using LutSpec = LutTable;
+
+constexpr int kLutEntries = 513;
+constexpr int kLutStart = -16384, kLutEnd = 16384, kLutIndexSelect = 5;
+
+inline LutSpec makeLut(int fn) {
+  LutSpec s;
+  s.in_step = 8.0 / 16384.0;  // 2^-11: [-16384, 16384] is [-8, 8]
+  auto f = [fn](double x) {
+    const double sig = 1.0 / (1.0 + std::exp(-x));
+    return fn == kLutSilu ? x * sig : sig;
+  };
+  // SiLU tops out near 8 (8 * sigmoid(8) = 7.997): 2^-12 keeps it in int16.
+  // A sigmoid stays under 1: 2^-15.
+  s.out_step = fn == kLutSilu ? 1.0 / 4096.0 : 1.0 / 32768.0;
+  s.le.resize(kLutEntries);
+  s.lo.resize(kLutEntries);
+  for (int i = 0; i < kLutEntries; ++i) {
+    const double xe = (kLutStart + (i << kLutIndexSelect)) * s.in_step;
+    const double xo = (i << kLutIndexSelect) * s.in_step;
+    s.le[i] = int16_t(std::lround(std::fmin(32767.0, f(xe) / s.out_step)));
+    s.lo[i] = int16_t(std::lround(std::fmin(32767.0, f(xo) / s.out_step)));
+  }
+  if (fn == kLutSilu) {
+    // Past 8, SiLU(x) is x to within 0.003: slope in_step / out_step = 2.
+    s.lo_oflow_scale = 16384;
+    s.lo_oflow_shift = 13;
+  }
+  return s;
+}
+
+inline const LutSpec& lutSpec(int fn) {
+  static const LutSpec sigmoid = makeLut(kLutSigmoid), silu = makeLut(kLutSilu);
+  return fn == kLutSilu ? silu : sigmoid;
+}
+
+/// The DPU-only task that writes a function's tables: the vendor runtime's
+/// 1x1x16 pass-through (it needs a task for the register writes to run in)
+/// reading and writing `scratch`, then both tables. Ends with the 4-word PC
+/// tail.
+inline std::vector<uint64_t> lutUploadWords(int fn, uint32_t scratch) {
+  using namespace regs;
+  std::vector<uint64_t> r;
+  auto emit = [&](uint32_t reg, uint32_t value) {
+    r.push_back((uint64_t(targetOf(reg) + 1) << 48) | (uint64_t(value) << 16) | reg);
+  };
+  emit(REG_DPU_S_POINTER, 0xe);
+  emit(REG_DPU_RDMA_RDMA_S_POINTER, 0xe);
+  emit(REG_DPU_FEATURE_MODE_CFG, 0x1e5);  // input from memory, output to memory
+  emit(REG_DPU_DATA_FORMAT, 0);
+  emit(REG_DPU_OFFSET_PEND, 0);
+  emit(REG_DPU_DST_BASE_ADDR, scratch);
+  emit(REG_DPU_DST_SURF_STRIDE, 0x10);
+  emit(REG_DPU_DATA_CUBE_WIDTH, 0);
+  emit(REG_DPU_DATA_CUBE_HEIGHT, 0);
+  emit(REG_DPU_DATA_CUBE_NOTCH_ADDR, 0);
+  emit(REG_DPU_DATA_CUBE_CHANNEL, 0xf000f);
+  emit(REG_DPU_BS_CFG, 0x53);  // every stage bypassed
+  emit(REG_DPU_BS_ALU_CFG, 0);
+  emit(REG_DPU_BS_MUL_CFG, 0);
+  emit(REG_DPU_BS_RELUX_CMP_VALUE, 0);
+  emit(REG_DPU_BS_OW_CFG, 0x2);
+  emit(REG_DPU_BS_OW_OP, 0);
+  emit(REG_DPU_WDMA_SIZE_0, 0xf);
+  emit(REG_DPU_WDMA_SIZE_1, 0);
+  emit(REG_DPU_BN_CFG, 0x53);
+  emit(REG_DPU_BN_ALU_CFG, 0);
+  emit(REG_DPU_BN_MUL_CFG, 0);
+  emit(REG_DPU_BN_RELUX_CMP_VALUE, 0);
+  emit(REG_DPU_EW_CFG, 0x383);
+  emit(REG_DPU_EW_CVT_OFFSET_VALUE, 0);
+  emit(REG_DPU_EW_CVT_SCALE_VALUE, 1);
+  emit(REG_DPU_EW_RELUX_CMP_VALUE, 0);
+  emit(REG_DPU_OUT_CVT_OFFSET, 0);
+  emit(REG_DPU_OUT_CVT_SCALE, 1);
+  emit(REG_DPU_OUT_CVT_SHIFT, 0);
+  for (uint32_t reg = REG_DPU_EW_OP_VALUE_0; reg <= REG_DPU_EW_OP_VALUE_7; reg += 4) emit(reg, 0);
+  emit(REG_DPU_SURFACE_ADD, 0x10);
+  r.push_back((uint64_t(TARGET_DPU + 1) << 48) | 0x40c4);
+  for (uint32_t reg = REG_DPU_LUT_ACCESS_CFG; reg <= REG_DPU_LUT_LO_SLOPE_SHIFT; reg += 4) emit(reg, 0);
+  emit(REG_DPU_RDMA_RDMA_DATA_CUBE_WIDTH, 0);
+  emit(REG_DPU_RDMA_RDMA_DATA_CUBE_HEIGHT, 0);
+  emit(REG_DPU_RDMA_RDMA_DATA_CUBE_CHANNEL, 0xf);
+  emit(REG_DPU_RDMA_RDMA_SRC_BASE_ADDR, scratch);
+  emit(REG_DPU_RDMA_RDMA_BRDMA_CFG, 0);
+  emit(REG_DPU_RDMA_RDMA_BS_BASE_ADDR, 0);
+  emit(REG_DPU_RDMA_RDMA_NRDMA_CFG, 0);
+  emit(REG_DPU_RDMA_RDMA_BN_BASE_ADDR, 0);
+  emit(REG_DPU_RDMA_RDMA_ERDMA_CFG, 1);
+  emit(REG_DPU_RDMA_RDMA_EW_BASE_ADDR, 0);
+  emit(REG_DPU_RDMA_RDMA_EW_SURF_STRIDE, 0);
+  emit(REG_DPU_RDMA_RDMA_FEATURE_MODE_CFG, 0x7801);
+  emit(REG_DPU_RDMA_RDMA_SRC_DMA_CFG, 0);
+  emit(REG_DPU_RDMA_RDMA_SURF_NOTCH, 0);
+  emit(REG_DPU_RDMA_RDMA_PAD_CFG, 0);
+  emit(REG_DPU_RDMA_RDMA_WEIGHT, 0x1010101);
+  emit(REG_DPU_RDMA_RDMA_EW_SURF_NOTCH, 0);
+  const LutSpec& s = lutSpec(fn);
+  // Write access (bit 17), table 0 = LE, 1 = LO, from address 0.
+  emit(REG_DPU_LUT_ACCESS_CFG, DPU_LUT_ACCESS_CFG_LUT_ACCESS_TYPE(1) | DPU_LUT_ACCESS_CFG_LUT_TABLE_ID(0));
+  for (int16_t v : s.le) emit(REG_DPU_LUT_ACCESS_DATA, uint32_t(int32_t(v)));
+  emit(REG_DPU_LUT_ACCESS_CFG, DPU_LUT_ACCESS_CFG_LUT_ACCESS_TYPE(1) | DPU_LUT_ACCESS_CFG_LUT_TABLE_ID(1));
+  for (int16_t v : s.lo) emit(REG_DPU_LUT_ACCESS_DATA, uint32_t(int32_t(v)));
+  emit(REG_PC_BASE_ADDRESS, 0);
+  emit(REG_PC_REGISTER_AMOUNTS, 0);
+  r.push_back(0x0041000000000000ull);
+  r.push_back((uint64_t(0x81) << 48) | (uint64_t(0x18) << 16) | REG_PC_OPERATION_ENABLE);  // DPU + DPU_RDMA
+  return r;
+}
+
+/// The LUT registers of a task that applies function `fn`.
+inline void emitLutConfig(std::vector<uint64_t>& r, int fn) {
+  using namespace regs;
+  auto emit = [&](uint32_t reg, uint32_t value) {
+    r.push_back((uint64_t(targetOf(reg) + 1) << 48) | (uint64_t(value) << 16) | reg);
+  };
+  const LutSpec& s = lutSpec(fn);
+  emit(REG_DPU_LUT_ACCESS_CFG, 0);
+  emit(REG_DPU_LUT_ACCESS_DATA, 0);
+  emit(REG_DPU_LUT_CFG, DPU_LUT_CFG_LUT_HYBRID_PRIORITY(1) | DPU_LUT_CFG_LUT_OFLOW_PRIORITY(1) |
+                            DPU_LUT_CFG_LUT_LO_LE_MUX(2));
+  emit(REG_DPU_LUT_INFO, DPU_LUT_INFO_LUT_LO_INDEX_SELECT(kLutIndexSelect) |
+                             DPU_LUT_INFO_LUT_LE_INDEX_SELECT(kLutIndexSelect));
+  emit(REG_DPU_LUT_LE_START, uint32_t(kLutStart));
+  emit(REG_DPU_LUT_LE_END, 0);
+  emit(REG_DPU_LUT_LO_START, 0);
+  emit(REG_DPU_LUT_LO_END, uint32_t(kLutEnd));
+  emit(REG_DPU_LUT_LE_SLOPE_SCALE, DPU_LUT_LE_SLOPE_SCALE_LUT_LE_SLOPE_UFLOW_SCALE(s.le_uflow_scale));
+  emit(REG_DPU_LUT_LE_SLOPE_SHIFT, DPU_LUT_LE_SLOPE_SHIFT_LUT_LE_SLOPE_UFLOW_SHIFT(s.le_uflow_shift));
+  emit(REG_DPU_LUT_LO_SLOPE_SCALE, DPU_LUT_LO_SLOPE_SCALE_LUT_LO_SLOPE_OFLOW_SCALE(s.lo_oflow_scale));
+  emit(REG_DPU_LUT_LO_SLOPE_SHIFT, DPU_LUT_LO_SLOPE_SHIFT_LUT_LO_SLOPE_OFLOW_SHIFT(s.lo_oflow_shift));
+}
+
+}  // namespace rcdl::npu::detail

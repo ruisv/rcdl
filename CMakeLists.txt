@@ -35,6 +35,7 @@ add_library(rcdl_npu STATIC
   src/npu/conv.cc
   src/npu/pool.cc
   src/npu/program.cc
+  src/npu/eltwise.cc
   src/npu/network.cc)
 add_library(rcdl::npu ALIAS rcdl_npu)
 target_include_directories(rcdl_npu

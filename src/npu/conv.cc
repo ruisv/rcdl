@@ -37,6 +37,7 @@
 #include <sstream>
 
 #include "rcdl/core/status.h"
+#include "lut.h"
 #include "ppu_emit.h"
 #include "rcdl/npu/program.h"
 #include "regs.h"
@@ -96,6 +97,8 @@ struct Conv2d::Impl {
   PixelConvert pc;
 
   std::unique_ptr<Buffer> weights, biases, input, output, addend, regcmd, taskbuf;
+  std::unique_ptr<Buffer> lut_scratch;  // read and written by a table-loading task
+  unsigned chain_count = 0;             // tasks submitted, table loads included
   std::vector<uint32_t> task_words;  // regcmd words per task, incl. 4-word tail
 
   // Addresses the register commands carry, re-pointed by the bind*() calls.
@@ -116,6 +119,14 @@ struct Conv2d::Impl {
   Impl(const Device& device) : dev(device) {}
 
   bool perChannel() const { return !d.weight_scales.empty(); }
+  int lutFn() const {
+    return d.activation == Activation::kSigmoid ? detail::kLutSigmoid
+           : d.activation == Activation::kSilu  ? detail::kLutSilu
+                                                : detail::kLutNone;
+  }
+  /// The per-channel BS layout: per-channel weights, or a lookup table.
+  bool pcMul() const { return perChannel() || lutFn() != 0; }
+  bool reluOn() const { return d.relu || d.activation == Activation::kRelu; }
   /// Weight zero point (uint8 domain) of output channel `oc`.
   int wzp(unsigned oc) const {
     return d.weight_zero_points.empty() || oc >= d.weight_zero_points.size() ? d.weight.zero_point
@@ -355,7 +366,7 @@ struct Conv2d::Impl {
     // The accumulator reaches the DPU as 32 bits: shift it down if it could
     // overflow (CORE_CLIP_TRUNCATE), and the bias with it. A per-channel
     // multiplier can double it (up to 32767 / 2^14).
-    if (perChannel()) worst *= 2;
+    if (pcMul()) worst *= 2;
     unsigned t = 0;
     while ((worst >> t) > 0x7fffffff) ++t;
     rq.truncate = t;
@@ -371,7 +382,7 @@ struct Conv2d::Impl {
     auto b32 = [&](unsigned oc) {
       return oc < OC ? int32_t(corrected_bias[oc] / (int64_t(1) << t)) : 0;
     };
-    if (!perChannel()) {
+    if (!pcMul()) {
       biases = std::make_unique<Buffer>(dev, alignUp(out_c_aligned, 16) * sizeof(int32_t),
                                         Buffer::kCacheable, core_mask);
       int32_t* out = biases->as<int32_t>();
@@ -396,7 +407,51 @@ struct Conv2d::Impl {
     biases->syncToDevice();
   }
 
+  /// A lookup-table activation: the accumulator goes onto the table's input
+  /// step through two 16-bit multipliers (BS per channel, BN shared, each
+  /// shift 14, sized alike so both keep their bits), and the output
+  /// converter maps the table's output step onto the output quantization.
+  void computeLutRequant() {
+    const detail::LutSpec& L = detail::lutSpec(lutFn());
+    const unsigned OC = d.out_c;
+    std::vector<double> mc(OC);
+    double m = 0;
+    for (unsigned oc = 0; oc < OC; ++oc) {
+      mc[oc] = double(d.input.scale) * wscale(oc) / L.in_step * std::ldexp(1.0, int(rq.truncate));
+      m = std::max(m, mc[oc]);
+    }
+    if (!(m > 0) || !std::isfinite(m)) fail("non-positive or non-finite requantization scale");
+    // mul * bn / 2^(14 + bn_shift) reaches 32767^2 / 2^28 = 4 with the
+    // shifts at 14: a larger multiplier takes a smaller BN shift.
+    unsigned k = 0;
+    while (m / double(1u << k) > 3.99 && k < 14) ++k;
+    rq.bn_shift = 14 - k;
+    const double total = std::ldexp(1.0, int(14 + rq.bn_shift));  // mul * bn / total = M
+    double bn = std::min(32767.0, std::max(1.0, std::round(std::sqrt(m * total / 268435456.0) * 16384.0)));
+    if (m * total / bn > 32767.0) bn = std::min(32767.0, std::ceil(m * total / 32767.0));
+    rq.bn_mul = uint32_t(bn);
+    rq.mul.resize(OC);
+    for (unsigned oc = 0; oc < OC; ++oc)
+      rq.mul[oc] = uint32_t(std::min<long long>(32767, std::llround(mc[oc] * total / bn)));
+    const double mo = L.out_step / d.output.scale;
+    int s = 14 - int(std::floor(std::log2(mo)));
+    long long scale = std::llround(std::ldexp(mo, s));
+    if (scale >= (1 << 15)) {
+      --s;
+      scale = std::llround(std::ldexp(mo, s));
+    }
+    if (s < 0 || s > 0xfff) fail("output converter shift out of range");
+    rq.scale = uint32_t(scale);
+    rq.shift = uint32_t(s);
+    rq.offset = d.output.zero_point - 0x80;
+    rq.lut = lutFn();
+  }
+
   void computeRequant() {
+    if (lutFn()) {
+      computeLutRequant();
+      return;
+    }
     const unsigned OC = d.out_c;
     std::vector<double> mc(OC);
     double m = 0;
@@ -604,7 +659,8 @@ struct Conv2d::Impl {
     emit(REG_CORE_CLIP_TRUNCATE, CORE_CLIP_TRUNCATE_CLIP_TRUNCATE(rq.truncate));
     raw(TARGET_CORE + 1, 0x3030, 0);
 
-    const bool pc_mul = perChannel();
+    const bool pc_mul = pcMul();
+    const bool lut = lutFn() != 0;
     // OUTPUT_MODE is two enables (measured): bit 0 sends the output on the
     // fly to the PPU, bit 1 writes it to memory. Every vendor-runtime task
     // writes 2; a fused pool takes 1, and the convolution's output never
@@ -614,7 +670,8 @@ struct Conv2d::Impl {
     emit(REG_DPU_FEATURE_MODE_CFG, DPU_FEATURE_MODE_CFG_BURST_LEN(15) |
                                        DPU_FEATURE_MODE_CFG_OUTPUT_MODE(out_mode) |
                                        (d.depthwise ? DPU_FEATURE_MODE_CFG_CONV_MODE(3) : 0));
-    emit(REG_DPU_DATA_FORMAT, pc_mul ? DPU_DATA_FORMAT_BS_MUL_SHIFT_VALUE_NEG(14) : 0);
+    emit(REG_DPU_DATA_FORMAT, (pc_mul ? DPU_DATA_FORMAT_BS_MUL_SHIFT_VALUE_NEG(14) : 0) |
+                                  (lut ? DPU_DATA_FORMAT_BN_MUL_SHIFT_VALUE_NEG(rq.bn_shift) : 0));
     emit(REG_DPU_OFFSET_PEND, 0);
     emit(REG_DPU_DST_BASE_ADDR, out_addr);
     emit(REG_DPU_DST_SURF_STRIDE, DPU_DST_SURF_STRIDE_DST_SURF_STRIDE(out_surf_stride));
@@ -626,7 +683,7 @@ struct Conv2d::Impl {
     // BS stage: + bias, then (per channel) * mul >> 14 and + (128 - w_zp)
     // times the input sum, all three read from the bias buffer.
     // ReLU here when nothing is added; after the addition (EW) otherwise.
-    const bool bs_relu = d.relu && !d.add;
+    const bool bs_relu = reluOn() && !d.add;
     emit(REG_DPU_BS_CFG, DPU_BS_CFG_BS_ALU_ALGO(2) | DPU_BS_CFG_BS_ALU_SRC(1) |
                              (bs_relu ? 0 : DPU_BS_CFG_BS_RELU_BYPASS(1)) |
                              (pc_mul ? 0 : DPU_BS_CFG_BS_MUL_BYPASS(1)));
@@ -642,21 +699,31 @@ struct Conv2d::Impl {
     emit(REG_DPU_WDMA_SIZE_0, DPU_WDMA_SIZE_0_CHANNEL_WDMA(out_c_aligned - 1));
     emit(REG_DPU_WDMA_SIZE_1, DPU_WDMA_SIZE_1_HEIGHT_WDMA(t.output_height - 1) |
                                   DPU_WDMA_SIZE_1_WIDTH_WDMA(t.output_width - 1));
-    emit(REG_DPU_BN_CFG, DPU_BN_CFG_BN_RELU_BYPASS(1) | DPU_BN_CFG_BN_MUL_BYPASS(1) |
-                             DPU_BN_CFG_BN_ALU_BYPASS(1) | DPU_BN_CFG_BN_BYPASS(1));
+    // BN stage: off, or (lookup table) the shared multiplier onto the
+    // table's input step (its ALU adds the register operand, 0).
+    emit(REG_DPU_BN_CFG, lut ? DPU_BN_CFG_BN_ALU_ALGO(2) | DPU_BN_CFG_BN_RELU_BYPASS(1)
+                             : DPU_BN_CFG_BN_RELU_BYPASS(1) | DPU_BN_CFG_BN_MUL_BYPASS(1) |
+                                   DPU_BN_CFG_BN_ALU_BYPASS(1) | DPU_BN_CFG_BN_BYPASS(1));
     emit(REG_DPU_BN_ALU_CFG, 0);
-    emit(REG_DPU_BN_MUL_CFG, 0);
+    emit(REG_DPU_BN_MUL_CFG,
+         lut ? DPU_BN_MUL_CFG_BN_MUL_OPERAND(rq.bn_mul) | DPU_BN_MUL_CFG_BN_MUL_SHIFT_VALUE(rq.bn_shift) : 0);
     emit(REG_DPU_BN_RELUX_CMP_VALUE, 0);
     if (d.add) {
       // EW stage: + the addend read from memory (ERDMA), converted into the
       // BS output's unit, then the ReLU (the vendor runtime's ConvAddRelu).
       emit(REG_DPU_EW_CFG, DPU_EW_CFG_EW_CVT_TYPE(1) | DPU_EW_CFG_EW_DATA_MODE(1) |
                                DPU_EW_CFG_EDATA_SIZE(1) | DPU_EW_CFG_EW_ALU_ALGO(2) |
-                               (d.relu ? 0 : DPU_EW_CFG_EW_RELU_BYPASS(1)) |
+                               (reluOn() ? 0 : DPU_EW_CFG_EW_RELU_BYPASS(1)) |
                                DPU_EW_CFG_EW_LUT_BYPASS(1) | DPU_EW_CFG_EW_OP_SRC(1));
       emit(REG_DPU_EW_CVT_OFFSET_VALUE, uint32_t(rq.add_offset));
       emit(REG_DPU_EW_CVT_SCALE_VALUE, DPU_EW_CVT_SCALE_VALUE_EW_OP_CVT_SHIFT(rq.add_shift) |
                                            DPU_EW_CVT_SCALE_VALUE_EW_OP_CVT_SCALE(rq.add_scale));
+    } else if (lut) {
+      // EW stage: the lookup table only (the vendor runtime's ConvExSwish).
+      emit(REG_DPU_EW_CFG, DPU_EW_CFG_EW_RELU_BYPASS(1) | DPU_EW_CFG_EW_OP_CVT_BYPASS(1) |
+                               DPU_EW_CFG_EW_OP_BYPASS(1));
+      emit(REG_DPU_EW_CVT_OFFSET_VALUE, 0);
+      emit(REG_DPU_EW_CVT_SCALE_VALUE, DPU_EW_CVT_SCALE_VALUE_EW_OP_CVT_SCALE(1));
     } else {
       emit(REG_DPU_EW_CFG, DPU_EW_CFG_EW_RELU_BYPASS(1) | DPU_EW_CFG_EW_OP_CVT_BYPASS(1) |
                                DPU_EW_CFG_EW_LUT_BYPASS(1) | DPU_EW_CFG_EW_OP_BYPASS(1) |
@@ -681,7 +748,10 @@ struct Conv2d::Impl {
                                  REG_DPU_LUT_LO_START,       REG_DPU_LUT_LO_END,
                                  REG_DPU_LUT_LE_SLOPE_SCALE, REG_DPU_LUT_LE_SLOPE_SHIFT,
                                  REG_DPU_LUT_LO_SLOPE_SCALE, REG_DPU_LUT_LO_SLOPE_SHIFT};
-    for (uint32_t reg : lut_regs) emit(reg, 0);
+    if (lut)
+      detail::emitLutConfig(r, lutFn());
+    else
+      for (uint32_t reg : lut_regs) emit(reg, 0);
     emit(REG_DPU_RDMA_RDMA_DATA_CUBE_WIDTH,
          DPU_RDMA_RDMA_DATA_CUBE_WIDTH_WIDTH(t.output_width - 1));
     emit(REG_DPU_RDMA_RDMA_DATA_CUBE_HEIGHT,
@@ -761,6 +831,7 @@ struct Conv2d::Impl {
       // A fused pool adds the PPU (0x20, not its RDMA) and finishes last.
       out[i].enable_mask = 0xd | (fusedPool() ? 0x20u : 0u);
       out[i].int_mask = fusedPool() ? abi::kIntPpu : abi::kIntDpu;
+      out[i].lut = rq.lut;
     }
     return out;
   }
@@ -770,6 +841,8 @@ struct Conv2d::Impl {
     detail::Chain chain = detail::buildChain(dev, core_mask, cmds);
     regcmd = std::move(chain.regcmd);
     taskbuf = std::move(chain.taskbuf);
+    lut_scratch = std::move(chain.scratch);
+    chain_count = chain.count;
     task_words.clear();
     patches.clear();
     size_t feature_words = 0;
@@ -822,7 +895,7 @@ struct Conv2d::Impl {
 
   void submit() {
     const auto t0 = std::chrono::steady_clock::now();
-    dev.submit(*taskbuf, unsigned(tasks.size()), core_mask);
+    dev.submit(*taskbuf, chain_count, core_mask);
     last_npu_us =
         std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
     outputBuffer().syncFromDevice();
@@ -876,6 +949,8 @@ Conv2d::Conv2d(const Device& dev, const Conv2dDesc& desc, const uint8_t* weights
       if (v < 0 || v > 255) fail("weight zero points must be 0..255");
   }
   if (!weights) fail("weights are required");
+  if ((d.activation == Activation::kSigmoid || d.activation == Activation::kSilu) && (d.add || d.relu))
+    fail("a lookup-table activation does not combine with add or relu");
   if (d.add && (d.addend.zero_point < 0 || d.addend.zero_point > 255 || !(d.addend.scale > 0)))
     fail("the addend's zero point must be 0..255 and its scale positive");
 
@@ -1018,6 +1093,10 @@ void Conv2d::readOutput(uint8_t* out) const {
 const Conv2dDesc& Conv2d::desc() const { return p_->d; }
 const Requant& Conv2d::requant() const { return p_->rq; }
 const PixelConvert& Conv2d::pixelConvert() const { return p_->pc; }
+const LutTable& Conv2d::lutTable() const {
+  static const LutTable none;
+  return p_->lutFn() ? detail::lutSpec(p_->lutFn()) : none;
+}
 const Buffer& Conv2d::rawOutput() const { return p_->outputBuffer(); }
 int Conv2d::taskCount() const { return int(p_->tasks.size()); }
 double Conv2d::lastNpuUs() const { return p_->last_npu_us; }

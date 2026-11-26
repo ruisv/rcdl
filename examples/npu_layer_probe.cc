@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// Open-NPU layer probe: max pooling on the PPU, convolutions with the max
-// pool fused into their task (the pool takes the DPU's output on the fly),
-// and layers chained in one Program with every tensor left in NPU memory,
+// Open-NPU layer probe: max pooling on the PPU, the DPU-only Add and
+// Upsample, convolutions with the max pool fused into their task (the pool
+// takes the DPU's output on the fly), and layers chained in one Program with every tensor left in NPU memory,
 // each checked byte for byte against a CPU reference of the arithmetic the
 // layers are programmed with.
 // Exit status 0 = everything matched.
@@ -26,6 +26,7 @@
 #include "rcdl/core/status.h"
 #include "rcdl/npu/conv.h"
 #include "rcdl/npu/device.h"
+#include "rcdl/npu/eltwise.h"
 #include "rcdl/npu/pool.h"
 #include "rcdl/npu/program.h"
 
@@ -203,6 +204,107 @@ void makeLayer(const Device& dev, Layer& L, std::mt19937& rng, const std::vector
   d.output = d.relu ? rcdl::npu::QuantParam{float(3.0 * spread / 255.0), 0}
                     : rcdl::npu::QuantParam{float(3.0 * spread / 127.0), 128};
   L.conv = std::make_unique<Conv2d>(dev, d, L.w.data(), L.b.data(), core);
+}
+
+// ------------------------------------------------------- add / upsample --
+
+struct AddCase {
+  const char* name;
+  int h, w, c;
+  float sa, sb, so;
+  int za, zb, zo;
+  bool relu;
+};
+
+const AddCase kAdds[] = {
+    {"c2f_residual", 40, 40, 16, 0.05f, 0.08f, 0.1f, 4, 2, 4, false},
+    {"relu_c64", 20, 20, 64, 0.03f, 0.02f, 0.04f, 128, 120, 0, true},
+    {"big_c16", 160, 160, 16, 0.07f, 0.05f, 0.09f, 10, 3, 8, false},
+    {"ratio_100", 16, 24, 32, 0.002f, 0.2f, 0.2f, 128, 128, 128, false},
+};
+
+bool runAdd(const Device& dev, const AddCase& ac, int core, int iters) {
+  AddDesc d;
+  d.h = ac.h;
+  d.w = ac.w;
+  d.c = ac.c;
+  d.a = {ac.sa, ac.za};
+  d.b = {ac.sb, ac.zb};
+  d.output = {ac.so, ac.zo};
+  d.relu = ac.relu;
+  Add add(dev, d, core);
+  const AddRequant& rq = add.requant();
+  std::mt19937 rng(ac.h + ac.c);
+  const size_t n = size_t(ac.h) * ac.w * ac.c;
+  std::vector<uint8_t> a(n), b(n), out(n);
+  for (auto& v : a) v = uint8_t(rng() & 0xff);
+  for (auto& v : b) v = uint8_t(rng() & 0xff);
+  add.run(a.data(), b.data(), out.data());
+  // a: half up; b: floor, half up, half to even.
+  size_t mis[3] = {0, 0, 0}, worst = 0;
+  for (size_t i = 0; i < n; ++i) {
+    const int64_t va = shiftRound((int64_t(a[i]) - 128 + rq.a_offset) * int64_t(rq.a_mul), rq.a_shift);
+    const int64_t pb = (int64_t(b[i]) - 128 + rq.b_offset) * int64_t(rq.b_mul);
+    const int64_t vbs[3] = {pb >> rq.b_shift, shiftRound(pb, rq.b_shift), shiftEven(pb, rq.b_shift)};
+    for (int k = 0; k < 3; ++k) {
+      int64_t v = va + vbs[k];
+      if (ac.relu) v = std::max<int64_t>(v, 0);
+      mis[k] += out[i] != clampQ(shiftEven(v * int64_t(rq.scale), rq.shift) + rq.offset);  // OUT_CVT: half to even
+    }
+    double y = (double(a[i]) - ac.za) * ac.sa + (double(b[i]) - ac.zb) * ac.sb;
+    if (ac.relu) y = std::max(y, 0.0);
+    const uint8_t fr = clampQ(std::llround(y / ac.so) + ac.zo - 128);
+    worst = std::max<size_t>(worst, size_t(std::abs(int(out[i]) - int(fr))));
+  }
+  double us = 0;
+  for (int i = 0; i < iters; ++i) {
+    add.run();
+    us += add.lastNpuUs();
+  }
+  const bool pass = (mis[0] == 0 || mis[1] == 0 || mis[2] == 0) && worst <= 1;
+  std::printf("add %-14s %3dx%-3d c%-3d  b floor %zu, half up %zu, half even %zu / %zu differ  |npu-float|<=%zu  %s",
+              ac.name, ac.h, ac.w, ac.c, mis[0], mis[1], mis[2], n, worst, pass ? "PASS" : "FAIL");
+  if (iters) std::printf("  npu %.0f us", us / iters);
+  std::printf("\n");
+  return pass;
+}
+
+struct UpCase {
+  const char* name;
+  int h, w, c;
+};
+
+const UpCase kUps[] = {
+    {"yolo_20_256", 20, 20, 256},
+    {"nonsquare_16", 6, 10, 16},
+    {"c40_15", 15, 15, 40},
+};
+
+bool runUp(const Device& dev, const UpCase& uc, int core, int iters) {
+  UpsampleDesc d;
+  d.h = uc.h;
+  d.w = uc.w;
+  d.c = uc.c;
+  Upsample up(dev, d, core);
+  std::mt19937 rng(uc.h * 3 + uc.c);
+  std::vector<uint8_t> in(size_t(uc.h) * uc.w * uc.c), out(size_t(4) * in.size());
+  for (auto& v : in) v = uint8_t(rng() & 0xff);
+  up.run(in.data(), out.data());
+  size_t mis = 0;
+  for (int y = 0; y < 2 * uc.h; ++y)
+    for (int x = 0; x < 2 * uc.w; ++x)
+      for (int c = 0; c < uc.c; ++c)
+        mis += out[(size_t(y) * 2 * uc.w + x) * uc.c + c] != in[(size_t(y / 2) * uc.w + x / 2) * uc.c + c];
+  double us = 0;
+  for (int i = 0; i < iters; ++i) {
+    up.run();
+    us += up.lastNpuUs();
+  }
+  std::printf("upsample %-12s %3dx%-3d c%-3d -> %dx%d  %zu / %zu differ  %s", uc.name, uc.h, uc.w, uc.c, 2 * uc.h,
+              2 * uc.w, mis, out.size(), mis ? "FAIL" : "PASS");
+  if (iters) std::printf("  npu %.0f us", us / iters);
+  std::printf("\n");
+  return mis == 0;
 }
 
 // A convolution with its max pool fused into the same task: the pool reads
@@ -513,6 +615,24 @@ int main(int argc, char** argv) {
       } catch (const std::exception& e) {
         ++failed;
         std::printf("pool %-20s ERROR %s\n", pc.name, e.what());
+      }
+    }
+    for (const AddCase& ac : kAdds) {
+      ++ran;
+      try {
+        if (!runAdd(dev, ac, core, iters)) ++failed;
+      } catch (const std::exception& e) {
+        ++failed;
+        std::printf("add %-14s ERROR %s\n", ac.name, e.what());
+      }
+    }
+    for (const UpCase& uc : kUps) {
+      ++ran;
+      try {
+        if (!runUp(dev, uc, core, iters)) ++failed;
+      } catch (const std::exception& e) {
+        ++failed;
+        std::printf("upsample %-12s ERROR %s\n", uc.name, e.what());
       }
     }
     for (const FuseCase& fc : kFuses) {

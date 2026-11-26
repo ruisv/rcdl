@@ -109,6 +109,19 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   output on the fly to the pooling unit, the other writes it to memory. On
   ResNet18 the fused first layer takes no longer than the convolution alone,
   and the logits stay bit-identical.
+- **Open NPU backend: sigmoid and SiLU, element-wise addition, nearest
+  upsampling.** `Conv2dDesc::activation` runs a sigmoid or SiLU in the
+  DPU's lookup table, fused into the convolution (the vendor runtime's
+  ConvExSwish). The tables are RCDL's own, sampled over [-8, 8]. A
+  `Program` loads one with a task of its own before the first convolution
+  that needs it, and every layer with the same function shares it.
+  `rcdl::npu::Add` adds two tensors in place (a residual that comes after
+  an activation, like YOLO's C2f bottleneck). `rcdl::npu::Upsample` doubles
+  a tensor through the DPU read DMA's unpooling. Measured on the board:
+  table interpolation rounds down, the BN-stage multiply rounds half up,
+  and the output converter rounds half to even, which only shows when a
+  value lands exactly halfway. `npu_conv_probe` (65 cases) and
+  `npu_layer_probe` (16) are bit-exact on all three cores.
 - **Open NPU backend: a chained task whose register list has an odd length
   hung its submission.** The previous task's tail told the command
   processor to fetch one register pair too few, so the processor never

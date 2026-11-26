@@ -22,6 +22,9 @@ struct TaskCommands {
   std::vector<uint64_t> words;
   uint32_t enable_mask = 0;
   uint32_t int_mask = 0;
+  /// The DPU lookup table the task needs loaded (0: none). A chain loads it
+  /// with a task of its own before the first task that needs it.
+  int lut = 0;
 };
 
 class Program {
@@ -55,7 +58,9 @@ namespace detail {
 /// but the last pointing at the next list, and the task descriptors.
 struct Chain {
   std::unique_ptr<Buffer> regcmd, taskbuf;
-  std::vector<size_t> list_offset;  // byte offset of each task's list in regcmd
+  std::unique_ptr<Buffer> scratch;  // what the table-loading tasks read and write
+  std::vector<size_t> list_offset;  // byte offset of each given task's list in regcmd
+  unsigned count = 0;               // tasks in the chain, table loads included
 };
 Chain buildChain(const Device& dev, uint32_t core_mask, const std::vector<TaskCommands>& tasks);
 }  // namespace detail
