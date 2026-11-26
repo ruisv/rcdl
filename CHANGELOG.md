@@ -64,6 +64,16 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   59 cases, bit-exact on all three cores. The hardware rounds half up in the
   per-channel multiplier and the output converter, and half to even in the
   addend's converter.
+- **Open NPU backend: max pooling, and whole networks in one submission.**
+  `rcdl::npu::Pool2d` runs max pooling on the NPU's pooling unit (PPU).
+  Padding takes no part in the maximum, as in ONNX. `rcdl::npu::Program`
+  chains the tasks of any number of layers (`Conv2d::commands()`,
+  `Pool2d::commands()`) into one NPU submission with every tensor left in NPU
+  memory, the way the vendor runtime runs a network. `examples/npu_layer_probe`
+  checks five pooling shapes and a seven-layer ResNet-style chain: a
+  pixel-input first layer, a max pool, a basic block, and a downsampling
+  block whose shortcut carries the addition. It is bit-exact at every layer
+  on all three cores.
 
 ## [0.2.0] - 2026-11-26
 

@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "rcdl/npu/device.h"
+#include "rcdl/npu/program.h"
 
 namespace rcdl::npu {
 
@@ -126,6 +127,9 @@ class Conv2d {
   size_t outputBytes() const;
   /// Runs on the bound input. The result stays in rawOutput().
   void run();
+  /// The tasks' register commands for the current bindings, to chain this
+  /// convolution with other layers in one Program.
+  std::vector<TaskCommands> commands() const;
   /// rawOutput() converted to NHWC uint8.
   void readOutput(uint8_t* output) const;
   /// Bytes the input occupies in the NPU's layout (what bindInput() needs).

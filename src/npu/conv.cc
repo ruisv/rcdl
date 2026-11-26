@@ -37,6 +37,7 @@
 #include <sstream>
 
 #include "rcdl/core/status.h"
+#include "rcdl/npu/program.h"
 #include "regs.h"
 #include "rknpu_abi.h"
 
@@ -455,7 +456,7 @@ struct Conv2d::Impl {
   }
 
   // ---- register commands (rkt_regcmd.c) -----------------------------------
-  void emitTask(std::vector<uint64_t>& r, const Task& t, bool chained) const {
+  void emitTask(std::vector<uint64_t>& r, const Task& t) const {
     auto raw = [&](uint32_t target, uint32_t reg, uint32_t value) {
       r.push_back((uint64_t(target) << 48) | (uint64_t(value) << 16) | reg);
     };
@@ -695,13 +696,10 @@ struct Conv2d::Impl {
     emit(REG_DPU_RDMA_RDMA_EW_SURF_NOTCH,
          d.add ? DPU_RDMA_RDMA_EW_SURF_NOTCH_EW_SURF_NOTCH(notch) : 0);
 
-    // PC tail: next-task address and fetch amount (patched by the caller when
-    // chained), the version word the TRM requires before op_en, then op_en
-    // for every block.
-    if (chained)
-      emit(REG_PC_BASE_ADDRESS, 0);
-    else
-      r.push_back(0);
+    // PC tail: next-task address and fetch amount (filled in when the task
+    // is chained to another), the version word the TRM requires before
+    // op_en, then op_en for every block.
+    emit(REG_PC_BASE_ADDRESS, 0);
     emit(REG_PC_REGISTER_AMOUNTS, 0);
     r.push_back(0x0041000000000000ull);
     // 0x1d: op_en plus the per-block enables in bits 1..4 (CNA, CORE, DPU,
@@ -709,27 +707,28 @@ struct Conv2d::Impl {
     raw(0x81, REG_PC_OPERATION_ENABLE, (14u << 1) | PC_OPERATION_ENABLE_OP_EN(1));
   }
 
-  void compile() {
-    const size_t n = tasks.size();
-    std::vector<std::vector<uint64_t>> lists(n);
-    size_t total = 0;
-    for (size_t i = 0; i < n; ++i) {
-      emitTask(lists[i], tasks[i], n > 1);
-      total += alignUp(unsigned(lists[i].size() * 8), 64);
+  std::vector<TaskCommands> commands() const {
+    std::vector<TaskCommands> out(tasks.size());
+    for (size_t i = 0; i < tasks.size(); ++i) {
+      emitTask(out[i].words, tasks[i]);
+      out[i].enable_mask = 0xd;
+      out[i].int_mask = abi::kIntDpu;
     }
-    regcmd = std::make_unique<Buffer>(dev, total, Buffer::kCacheable, core_mask);
-    taskbuf = std::make_unique<Buffer>(dev, n * sizeof(abi::Task),
-                                       Buffer::kCacheable | Buffer::kKernelMapping, core_mask);
-    auto* bytes = regcmd->as<uint8_t>();
-    auto* descs = taskbuf->as<abi::Task>();
-    size_t off = 0;
+    return out;
+  }
+
+  void compile() {
+    const auto cmds = commands();
+    detail::Chain chain = detail::buildChain(dev, core_mask, cmds);
+    regcmd = std::move(chain.regcmd);
+    taskbuf = std::move(chain.taskbuf);
     task_words.clear();
     patches.clear();
     size_t feature_words = 0;
-    for (size_t i = 0; i < n; ++i) {
-      auto& words = lists[i];
-      const size_t sz = words.size();
-      for (size_t k = 0; k < sz; ++k) {
+    for (size_t i = 0; i < cmds.size(); ++i) {
+      const auto& words = cmds[i].words;
+      task_words.push_back(uint32_t(words.size()));
+      for (size_t k = 0; k < words.size(); ++k) {
         const uint32_t reg = uint32_t(words[k] & 0xffff);
         const uint32_t value = uint32_t(words[k] >> 16);
         Role role;
@@ -743,30 +742,10 @@ struct Conv2d::Impl {
         } else {
           continue;
         }
-        patches.push_back({off + k * 8, role, value - baseOf(role)});
+        patches.push_back({chain.list_offset[i] + k * 8, role, value - baseOf(role)});
       }
-      const size_t next_off = off + alignUp(unsigned(sz * 8), 64);
-      if (i + 1 < n) {
-        // Point this task's tail at the next list (address, then amount).
-        words[sz - 4] |= uint64_t(regcmd->dmaAddr() + next_off) << 16;
-        const unsigned next_fetch = alignUp(unsigned((lists[i + 1].size() - 4) / 2), 2);
-        words[sz - 3] |= uint64_t(next_fetch) << 16;
-      }
-      std::memcpy(bytes + off, words.data(), sz * 8);
-      abi::Task& t = descs[i];
-      std::memset(&t, 0, sizeof(t));
-      t.op_idx = 1;
-      t.enable_mask = 0xd;
-      t.int_mask = abi::kIntDpu;
-      t.int_clear = abi::kIntClearAll;
-      t.regcfg_amount = uint32_t(sz - 4);
-      t.regcmd_addr = regcmd->dmaAddr() + off;
-      task_words.push_back(uint32_t(sz));
-      off = next_off;
     }
-    if (feature_words != n) fail("every task must set FEATURE_DATA_ADDR once");
-    regcmd->syncToDevice();
-    taskbuf->syncToDevice();
+    if (feature_words != cmds.size()) fail("every task must set FEATURE_DATA_ADDR once");
   }
 
   /// Re-points every address word at the current bindings.
@@ -950,6 +929,8 @@ void Conv2d::setAddend(const uint8_t* a) {
 }
 
 size_t Conv2d::outputBytes() const { return p_->outputBytes(); }
+
+std::vector<TaskCommands> Conv2d::commands() const { return p_->commands(); }
 
 void Conv2d::run() { p_->submit(); }
 
