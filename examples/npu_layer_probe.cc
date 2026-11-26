@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// Open-NPU layer probe: max pooling on the PPU, and layers chained in one
-// Program with every tensor left in NPU memory, each checked byte for byte
-// against a CPU reference of the arithmetic the layers are programmed with.
+// Open-NPU layer probe: max pooling on the PPU, convolutions with the max
+// pool fused into their task (the pool takes the DPU's output on the fly),
+// and layers chained in one Program with every tensor left in NPU memory,
+// each checked byte for byte against a CPU reference of the arithmetic the
+// layers are programmed with.
 // Exit status 0 = everything matched.
 //
 //   npu_layer_probe [--core N] [--iters N]
@@ -201,6 +203,99 @@ void makeLayer(const Device& dev, Layer& L, std::mt19937& rng, const std::vector
   d.output = d.relu ? rcdl::npu::QuantParam{float(3.0 * spread / 255.0), 0}
                     : rcdl::npu::QuantParam{float(3.0 * spread / 127.0), 128};
   L.conv = std::make_unique<Conv2d>(dev, d, L.w.data(), L.b.data(), core);
+}
+
+// A convolution with its max pool fused into the same task: the pool reads
+// the DPU's output on the fly.
+struct FuseCase {
+  const char* name;
+  int h, w, c, oc, k, pad, pk, ps, pp;
+};
+
+const FuseCase kFuses[] = {
+    {"s2d_stem+maxpool", 113, 113, 12, 64, 4, 1, 3, 2, 1},
+    {"3x3_relu+pool2", 32, 32, 16, 32, 3, 1, 2, 2, 0},
+    {"3x3+pool3s2_odd", 30, 30, 32, 64, 3, 1, 3, 2, 1},
+};
+
+bool runFused(const Device& dev, const FuseCase& fc, int core, int iters) {
+  std::mt19937 rng(fc.h * 7 + fc.oc);
+  Layer L;
+  Conv2dDesc& d = L.d;
+  d.in_h = fc.h;
+  d.in_w = fc.w;
+  d.in_c = fc.c;
+  d.out_c = fc.oc;
+  d.kernel_h = d.kernel_w = fc.k;
+  d.stride = 1;
+  d.pad_top = d.pad_bottom = d.pad_left = d.pad_right = fc.pad;
+  d.input = {0.03f, 110};
+  d.relu = true;
+  std::vector<uint8_t> x(size_t(fc.h) * fc.w * fc.c);
+  for (auto& v : x) v = uint8_t(rng() & 0xff);
+  // The reference layer without the pool, then the pool on its output.
+  makeLayer(dev, L, rng, x, core);
+  const auto r_conv = finish(L, accumulate(d, x, L.w, L.b), nullptr);
+  Pool2dDesc pd;
+  pd.in_h = d.outH();
+  pd.in_w = d.outW();
+  pd.channels = d.out_c;
+  pd.kernel_h = pd.kernel_w = fc.pk;
+  pd.stride = fc.ps;
+  pd.pad_top = pd.pad_bottom = pd.pad_left = pd.pad_right = fc.pp;
+  const auto ref = refPool(pd, r_conv, false);
+
+  Conv2dDesc fd = d;
+  fd.max_pool.enabled = true;
+  fd.max_pool.kernel = fc.pk;
+  fd.max_pool.stride = fc.ps;
+  fd.max_pool.pad_top = fd.max_pool.pad_bottom = fd.max_pool.pad_left = fd.max_pool.pad_right = fc.pp;
+  Conv2d fused(dev, fd, L.w.data(), L.b.data(), core);
+  std::vector<uint8_t> out(ref.size()), out2(ref.size());
+  fused.run(x.data(), out.data());
+  fused.run(x.data(), out2.data());
+  size_t mis = 0;
+  for (size_t i = 0; i < out.size(); ++i) mis += out[i] != ref[i];
+  // Again as the second task of a submission, after an unrelated
+  // convolution: the PC then fetches the fused task's odd-length list
+  // itself, by the amount the previous task's tail gives.
+  size_t mis_chained = 0;
+  {
+    Program after(dev, core);
+    after.append(L.conv->commands());
+    after.append(fused.commands());
+    after.run();
+    fused.rawOutput().syncFromDevice();
+    std::vector<uint8_t> o3(ref.size());
+    fused.readOutput(o3.data());
+    for (size_t i = 0; i < o3.size(); ++i) mis_chained += o3[i] != ref[i];
+  }
+  double us_f = 0, us_s = 0;
+  if (iters) {
+    // Against the same two layers run back to back, the pool reading memory.
+    Pool2d pool(dev, pd, core);
+    auto t = std::make_unique<Buffer>(dev, L.conv->outputBytes(), Buffer::kCacheable, 1u << core);
+    t->syncToDevice();
+    L.conv->bindOutput(t.get());
+    pool.bindInput(t.get());
+    Program two(dev, core);
+    two.append(L.conv->commands());
+    two.append(pool.commands());
+    for (int i = 0; i < iters; ++i) {
+      fused.run();
+      us_f += fused.lastNpuUs();
+      two.run();
+      us_s += two.lastNpuUs();
+    }
+  }
+  const bool pass = mis == 0 && mis_chained == 0 && out == out2;
+  std::printf("fused %-18s %3dx%-3d c%-3d->%-3d k%d + pool k%d s%d p%d -> %dx%d  %zu / %zu differ, %zu as a "
+              "second task  %s%s",
+              fc.name, fc.h, fc.w, fc.c, fc.oc, fc.k, fc.pk, fc.ps, fc.pp, fused.outputHeight(), fused.outputWidth(),
+              mis, out.size(), mis_chained, out == out2 ? "" : "NONDETERMINISTIC ", pass ? "PASS" : "FAIL");
+  if (iters) std::printf("  npu fused %.0f us, conv + pool %.0f us", us_f / iters, us_s / iters);
+  std::printf("\n");
+  return pass;
 }
 
 bool runChain(const Device& dev, int core, int iters) {
@@ -418,6 +513,15 @@ int main(int argc, char** argv) {
       } catch (const std::exception& e) {
         ++failed;
         std::printf("pool %-20s ERROR %s\n", pc.name, e.what());
+      }
+    }
+    for (const FuseCase& fc : kFuses) {
+      ++ran;
+      try {
+        if (!runFused(dev, fc, core, iters)) ++failed;
+      } catch (const std::exception& e) {
+        ++failed;
+        std::printf("fused %-18s ERROR %s\n", fc.name, e.what());
       }
     }
     ++ran;

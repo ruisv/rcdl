@@ -37,6 +37,7 @@
 #include <sstream>
 
 #include "rcdl/core/status.h"
+#include "ppu_emit.h"
 #include "rcdl/npu/program.h"
 #include "regs.h"
 #include "rknpu_abi.h"
@@ -139,8 +140,23 @@ struct Conv2d::Impl {
     return r == kInput ? inputBase() : r == kOutput ? outputBase() : addendBase();
   }
   const Buffer& outputBuffer() const { return bound_out.buffer ? *bound_out.buffer : *output; }
-  size_t outputBytes() const {
+  bool fusedPool() const { return d.max_pool.enabled; }
+  int poolH() const {
+    const FusedMaxPool& m = d.max_pool;
+    return (d.outH() + m.pad_top + m.pad_bottom - m.kernel) / m.stride + 1;
+  }
+  int poolW() const {
+    const FusedMaxPool& m = d.max_pool;
+    return (d.outW() + m.pad_left + m.pad_right - m.kernel) / m.stride + 1;
+  }
+  int finalH() const { return fusedPool() ? poolH() : d.outH(); }
+  int finalW() const { return fusedPool() ? poolW() : d.outW(); }
+  /// The convolution's own output in the NPU layout (an addend's size).
+  size_t convOutBytes() const {
     return size_t(alignUp(out_c_aligned, kFeatureAtomic)) * d.outH() * d.outW();
+  }
+  size_t outputBytes() const {
+    return size_t(alignUp(out_c_aligned, kFeatureAtomic)) * finalH() * finalW();
   }
   size_t inputBytes() const {
     return pix ? size_t(d.in_h) * pix_stride * pix_channels
@@ -481,7 +497,9 @@ struct Conv2d::Impl {
     const unsigned data_entries = pix ? t.input_height * pix_stride : divUp(W * atomics, 4);
     const unsigned surfaces_per_row = d.outW() * d.outH() * 2 * (d.depthwise ? 2 : 1);
     const uint32_t in_addr = inputBase() + t.input_offset;
-    const uint32_t out_addr = outputBase() + t.output_offset;
+    // With a fused pool the DPU does not write memory (OUTPUT_MODE 1); its
+    // address register still holds a valid one.
+    const uint32_t out_addr = outputBase() + (fusedPool() ? 0 : t.output_offset);
     const uint32_t add_addr = d.add ? addendBase() + t.output_offset : 0;
     const unsigned out_plane = d.outW() * d.outH();
 
@@ -587,8 +605,14 @@ struct Conv2d::Impl {
     raw(TARGET_CORE + 1, 0x3030, 0);
 
     const bool pc_mul = perChannel();
+    // OUTPUT_MODE is two enables (measured): bit 0 sends the output on the
+    // fly to the PPU, bit 1 writes it to memory. Every vendor-runtime task
+    // writes 2; a fused pool takes 1, and the convolution's output never
+    // reaches memory (3 would write it as well; 0 sends it nowhere, and the
+    // task never finishes).
+    const unsigned out_mode = fusedPool() ? 1 : 2;
     emit(REG_DPU_FEATURE_MODE_CFG, DPU_FEATURE_MODE_CFG_BURST_LEN(15) |
-                                       DPU_FEATURE_MODE_CFG_OUTPUT_MODE(2) |
+                                       DPU_FEATURE_MODE_CFG_OUTPUT_MODE(out_mode) |
                                        (d.depthwise ? DPU_FEATURE_MODE_CFG_CONV_MODE(3) : 0));
     emit(REG_DPU_DATA_FORMAT, pc_mul ? DPU_DATA_FORMAT_BS_MUL_SHIFT_VALUE_NEG(14) : 0);
     emit(REG_DPU_OFFSET_PEND, 0);
@@ -698,6 +722,25 @@ struct Conv2d::Impl {
     emit(REG_DPU_RDMA_RDMA_EW_SURF_NOTCH,
          d.add ? DPU_RDMA_RDMA_EW_SURF_NOTCH_EW_SURF_NOTCH(notch) : 0);
 
+    if (fusedPool()) {
+      const FusedMaxPool& m = d.max_pool;
+      detail::PpuJob j;
+      j.in_w = d.outW();
+      j.in_h = d.outH();
+      j.channels = out_c_aligned;
+      j.out_w = unsigned(poolW());
+      j.out_h = unsigned(poolH());
+      j.kernel_w = j.kernel_h = unsigned(m.kernel);
+      j.stride = unsigned(m.stride);
+      j.pad_top = unsigned(m.pad_top);
+      j.pad_left = unsigned(m.pad_left);
+      j.pad_bottom = detail::reachedPad(d.outH(), poolH(), m.kernel, m.stride, m.pad_top);
+      j.pad_right = detail::reachedPad(d.outW(), poolW(), m.kernel, m.stride, m.pad_left);
+      j.out_addr = outputBase();
+      j.flying_in = true;
+      detail::emitPpu(r, j);
+    }
+
     // PC tail: next-task address and fetch amount (filled in when the task
     // is chained to another), the version word the TRM requires before
     // op_en, then op_en for every block.
@@ -705,16 +748,19 @@ struct Conv2d::Impl {
     emit(REG_PC_REGISTER_AMOUNTS, 0);
     r.push_back(0x0041000000000000ull);
     // 0x1d: op_en plus the per-block enables in bits 1..4 (CNA, CORE, DPU,
-    // DPU_RDMA groups) -- the value Mesa writes for a convolution.
-    raw(0x81, REG_PC_OPERATION_ENABLE, (14u << 1) | PC_OPERATION_ENABLE_OP_EN(1));
+    // DPU_RDMA groups) -- the value Mesa writes for a convolution; a fused
+    // pool adds the PPU's (0x20).
+    raw(0x81, REG_PC_OPERATION_ENABLE,
+        (14u << 1) | PC_OPERATION_ENABLE_OP_EN(1) | (fusedPool() ? 0x20u : 0u));
   }
 
   std::vector<TaskCommands> commands() const {
     std::vector<TaskCommands> out(tasks.size());
     for (size_t i = 0; i < tasks.size(); ++i) {
       emitTask(out[i].words, tasks[i]);
-      out[i].enable_mask = 0xd;
-      out[i].int_mask = abi::kIntDpu;
+      // A fused pool adds the PPU (0x20, not its RDMA) and finishes last.
+      out[i].enable_mask = 0xd | (fusedPool() ? 0x20u : 0u);
+      out[i].int_mask = fusedPool() ? abi::kIntPpu : abi::kIntDpu;
     }
     return out;
   }
@@ -737,7 +783,7 @@ struct Conv2d::Impl {
         if (reg == REG_CNA_FEATURE_DATA_ADDR) {
           role = kInput;
           ++feature_words;
-        } else if (reg == REG_DPU_DST_BASE_ADDR) {
+        } else if (reg == (fusedPool() ? REG_PPU_DST_BASE_ADDR : REG_DPU_DST_BASE_ADDR)) {
           role = kOutput;
         } else if (d.add && (reg == REG_DPU_RDMA_RDMA_SRC_BASE_ADDR || reg == REG_DPU_RDMA_RDMA_EW_BASE_ADDR)) {
           role = kAddend;
@@ -841,7 +887,17 @@ Conv2d::Conv2d(const Device& dev, const Conv2dDesc& desc, const uint8_t* weights
   }
   p.kernels = d.depthwise ? 1 : alignUp(d.out_c, 2);
 
+  if (d.max_pool.enabled) {
+    const FusedMaxPool& m = d.max_pool;
+    if (m.kernel < 1 || m.kernel > 8 || m.stride < 1 || m.stride > 8) fail("fused pool: kernel / stride 1..8");
+    if (m.pad_top < 0 || m.pad_left < 0 || m.pad_bottom < 0 || m.pad_right < 0 || m.pad_top >= m.kernel ||
+        m.pad_left >= m.kernel || m.pad_bottom >= m.kernel || m.pad_right >= m.kernel)
+      fail("fused pool: padding must be 0 .. kernel - 1");
+    if (p.poolH() <= 0 || p.poolW() <= 0) fail("fused pool: kernel larger than the padded output");
+  }
   p.splitTasks();
+  if (d.max_pool.enabled && p.tasks.size() != 1)
+    fail("a fused max pool needs the convolution to fit in one task");
   p.packWeights(weights);
   p.computeBiases(weights, bias);
   p.computeRequant();
@@ -857,9 +913,10 @@ Conv2d::Conv2d(const Device& dev, const Conv2dDesc& desc, const uint8_t* weights
   // what the NPU stores, so the first run reads zeros.
   p.output->syncToDevice();
   if (d.add) {
-    p.addend = std::make_unique<Buffer>(dev, out_bytes, Buffer::kCacheable, p.core_mask);
+    p.addend = std::make_unique<Buffer>(dev, p.convOutBytes(), Buffer::kCacheable, p.core_mask);
     p.addend->syncToDevice();
   }
+
   p.compile();
 }
 
@@ -906,7 +963,7 @@ void Conv2d::bindOutput(const Buffer* buffer, size_t offset) {
 
 void Conv2d::bindAddend(const Buffer* buffer, size_t offset) {
   if (!p_->d.add) fail("bindAddend on a convolution without add");
-  p_->bind(p_->bound_add, buffer, offset, p_->outputBytes(), "addend");
+  p_->bind(p_->bound_add, buffer, offset, p_->convOutBytes(), "addend");
 }
 
 void Conv2d::setAddend(const uint8_t* a) {
@@ -931,6 +988,9 @@ void Conv2d::setAddend(const uint8_t* a) {
 }
 
 size_t Conv2d::outputBytes() const { return p_->outputBytes(); }
+size_t Conv2d::addendBytes() const { return p_->convOutBytes(); }
+int Conv2d::outputHeight() const { return p_->finalH(); }
+int Conv2d::outputWidth() const { return p_->finalW(); }
 
 std::vector<TaskCommands> Conv2d::commands() const { return p_->commands(); }
 
@@ -944,7 +1004,7 @@ void Conv2d::readOutput(uint8_t* out) const {
   const int8_t* base = p.outputBuffer().as<int8_t>();
   if (!base) fail("the output buffer has no CPU mapping");
   const int8_t* raw = base + p.bound_out.offset;
-  const unsigned OH = d.outH(), OW = d.outW(), OC = d.out_c;
+  const unsigned OH = unsigned(p.finalH()), OW = unsigned(p.finalW()), OC = d.out_c;
   for (unsigned y = 0; y < OH; ++y)
     for (unsigned x = 0; x < OW; ++x) {
       uint8_t* o = out + (size_t(y) * OW + x) * OC;

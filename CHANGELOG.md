@@ -99,6 +99,21 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   layer drops from 1.31 ms to 0.64 ms. `--no-stem-s2d` keeps the plain
   layer. A convolution whose padding is as tall as its kernel no longer
   loses its later row tasks.
+- **Open NPU backend: a max pool fused into the convolution before it,
+  ResNet18 in 2.94 ms (25% under librknnrt's 3.90 ms).**
+  `Conv2dDesc::max_pool` runs the pool in the convolution's own task, on the
+  output as it leaves the DPU, so that output never goes to memory.
+  `rcdl::npu::Network` fuses a max pool that alone reads a convolution's
+  output whenever the convolution fits one task (`npu_classify --no-fuse`
+  keeps them apart). The DPU's output mode is two enables: one sends the
+  output on the fly to the pooling unit, the other writes it to memory. On
+  ResNet18 the fused first layer takes no longer than the convolution alone,
+  and the logits stay bit-identical.
+- **Open NPU backend: a chained task whose register list has an odd length
+  hung its submission.** The previous task's tail told the command
+  processor to fetch one register pair too few, so the processor never
+  reached that task's operation enable. The amount now follows the driver's
+  formula.
 
 ## [0.2.0] - 2026-11-26
 

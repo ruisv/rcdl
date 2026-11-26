@@ -34,7 +34,7 @@ calibration. On the board, with RCDL built:
 ./build/npu_classify r18/resnet18.rnpu r18/val_224.u8 --labels r18/val_labels.txt --logits npu.f32
 ```
 
-The compiled network is 24 layers, run as one NPU submission of 27 tasks:
+The network runs as 23 layers, one NPU submission of 26 tasks:
 
 - the first layer reads the RGB pixels and normalises them in the NPU's
   input converter. The 7×7 stride-2 convolution then runs as a 2×2
@@ -43,7 +43,9 @@ The compiled network is 24 layers, run as one NPU submission of 27 tasks:
   and half the time of the first layer: the image's 3 channels fill only 3 of
   the 16 lanes the convolution engine reads per pixel, while 12 fill most of
   them;
-- the max pool runs on the NPU's pooling unit;
+- the max pool runs in the same task as that 4×4 convolution, on its output
+  as it leaves the DPU (`rcdl::npu::Network` fuses it when it loads the
+  file), so the 112×112×64 tensor never goes to memory;
 - each residual addition and the ReLU after it are fused into the
   convolution that runs last;
 - global average pooling runs as a 7×7 depthwise convolution;
@@ -57,11 +59,14 @@ the float model.
 | | top-1 | top-5 | agrees with float | NPU time per image |
 |---|---|---|---|---|
 | float, onnxruntime | 77.99% | 95.13% | — | — |
-| **int8, open NPU backend** | **78.19%** | **95.06%** | 97.6% | **3.14 ms** (min 3.06) |
-| int8, librknnrt 2.3.2 (same ONNX, rknn-toolkit2 2.3.2, same calibration images) | 77.76% | 94.98% | 97.2% | 3.90 ms (min 3.86) |
+| **int8, open NPU backend** | **78.19%** | **95.06%** | 97.6% | **2.94 ms** (min 2.86) |
+| int8, librknnrt 2.3.2 (same ONNX, rknn-toolkit2 2.3.2, same calibration images) | 77.76% | 94.98% | 97.2% | 3.90 ms (min 3.84) |
 
-Without the space-to-depth first layer (`npu_compile.py --no-stem-s2d`) the
-NPU time is 3.94 ms (min 3.82), the first layer alone 1.31 ms of it.
+Both optimisations compute the same integers: the logits are bit-identical
+with them and without them. Keeping the max pool a separate task
+(`npu_classify --no-fuse`) gives 3.13 ms. Running the first layer as one plain
+7×7 convolution as well (`npu_compile.py --no-stem-s2d`) gives 3.94 ms, of
+which that layer alone takes 1.31 ms.
 
 The int8 QDQ model, run on onnxruntime's x86 CPU kernels, scores lower (74.39%
 top-1). That is the CPU kernels' arithmetic: the same quantized model on the NPU,

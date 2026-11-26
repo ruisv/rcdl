@@ -11,6 +11,7 @@
 #include <cstring>
 #include <sstream>
 
+#include "ppu_emit.h"
 #include "rcdl/core/status.h"
 #include "regs.h"
 #include "rknpu_abi.h"
@@ -54,51 +55,28 @@ struct Pool2d::Impl {
 
   std::vector<TaskCommands> commands() const {
     std::vector<uint64_t> r;
+    detail::PpuJob j;
+    j.in_w = unsigned(d.in_w);
+    j.in_h = unsigned(d.in_h);
+    j.channels = unsigned(d.channels);
+    j.out_w = unsigned(d.outW());
+    j.out_h = unsigned(d.outH());
+    j.kernel_w = unsigned(d.kernel_w);
+    j.kernel_h = unsigned(d.kernel_h);
+    j.stride = unsigned(d.stride);
+    j.pad_top = unsigned(d.pad_top);
+    j.pad_left = unsigned(d.pad_left);
+    j.pad_bottom = pad_bottom;
+    j.pad_right = pad_right;
+    j.in_addr = inAddr();
+    j.out_addr = outAddr();
+    detail::emitPpu(r, j);
+    // PC tail; op_en for the PPU and its RDMA (0x60, as the vendor runtime).
     auto raw = [&](uint32_t target, uint32_t reg, uint32_t value) {
       r.push_back((uint64_t(target) << 48) | (uint64_t(value) << 16) | reg);
     };
-    auto emit = [&](uint32_t reg, uint32_t value) { raw(targetOf(reg) + 1, reg, value); };
-    const unsigned W = d.in_w, H = d.in_h, C = d.channels, OW = d.outW(), OH = d.outH();
-    const uint32_t pp = 0xe;  // POINTER_PP_MODE | EXECUTER_PP_EN | POINTER_PP_EN
-    emit(REG_PPU_S_POINTER, pp);
-    emit(REG_PPU_RDMA_RDMA_S_POINTER, pp);
-    emit(REG_PPU_DATA_CUBE_IN_WIDTH, W - 1);
-    emit(REG_PPU_DATA_CUBE_IN_HEIGHT, H - 1);
-    emit(REG_PPU_DATA_CUBE_IN_CHANNEL, C - 1);
-    emit(REG_PPU_DATA_CUBE_OUT_WIDTH, OW - 1);
-    emit(REG_PPU_DATA_CUBE_OUT_HEIGHT, OH - 1);
-    emit(REG_PPU_DATA_CUBE_OUT_CHANNEL, C - 1);
-    // Input from memory (PPU_RDMA, not flying in from the DPU), max.
-    emit(REG_PPU_OPERATION_MODE_CFG,
-         PPU_OPERATION_MODE_CFG_FLYING_MODE(1) | PPU_OPERATION_MODE_CFG_POOLING_METHOD(1));
-    emit(REG_PPU_POOLING_KERNEL_CFG, PPU_POOLING_KERNEL_CFG_KERNEL_STRIDE_HEIGHT(d.stride - 1) |
-                                         PPU_POOLING_KERNEL_CFG_KERNEL_STRIDE_WIDTH(d.stride - 1) |
-                                         PPU_POOLING_KERNEL_CFG_KERNEL_HEIGHT(d.kernel_h - 1) |
-                                         PPU_POOLING_KERNEL_CFG_KERNEL_WIDTH(d.kernel_w - 1));
-    emit(REG_PPU_RECIP_KERNEL_WIDTH, 0);
-    emit(REG_PPU_RECIP_KERNEL_HEIGHT, 0);
-    emit(REG_PPU_POOLING_PADDING_CFG,
-         PPU_POOLING_PADDING_CFG_PAD_TOP(d.pad_top) | PPU_POOLING_PADDING_CFG_PAD_LEFT(d.pad_left) |
-             PPU_POOLING_PADDING_CFG_PAD_BOTTOM(pad_bottom) |
-             PPU_POOLING_PADDING_CFG_PAD_RIGHT(pad_right));
-    emit(REG_PPU_PADDING_VALUE_1_CFG, 0);
-    emit(REG_PPU_PADDING_VALUE_2_CFG, 0);
-    // Addresses and strides are bytes (16-byte aligned: the low 4 bits of
-    // these registers are not fields).
-    emit(REG_PPU_DST_BASE_ADDR, outAddr());
-    emit(REG_PPU_DST_SURF_STRIDE, OW * OH * kAtom);
-    emit(REG_PPU_DATA_FORMAT, OW * OH * kAtom);  // INDEX_ADD: the vendor runtime's value
-    emit(REG_PPU_MISC_CTRL, PPU_MISC_CTRL_BURST_LEN(3));
-    emit(REG_PPU_RDMA_RDMA_CUBE_IN_WIDTH, W - 1);
-    emit(REG_PPU_RDMA_RDMA_CUBE_IN_HEIGHT, H - 1);
-    emit(REG_PPU_RDMA_RDMA_CUBE_IN_CHANNEL, C - 1);
-    emit(REG_PPU_RDMA_RDMA_SRC_BASE_ADDR, inAddr());
-    emit(REG_PPU_RDMA_RDMA_SRC_LINE_STRIDE, W * kAtom);
-    emit(REG_PPU_RDMA_RDMA_SRC_SURF_STRIDE, W * H * kAtom);
-    emit(REG_PPU_RDMA_RDMA_DATA_FORMAT, PPU_RDMA_RDMA_DATA_FORMAT_IN_PRECISION(1));
-    // PC tail; op_en for the PPU and its RDMA (0x60, as the vendor runtime).
-    emit(REG_PC_BASE_ADDRESS, 0);
-    emit(REG_PC_REGISTER_AMOUNTS, 0);
+    raw(targetOf(REG_PC_BASE_ADDRESS) + 1, REG_PC_BASE_ADDRESS, 0);
+    raw(targetOf(REG_PC_REGISTER_AMOUNTS) + 1, REG_PC_REGISTER_AMOUNTS, 0);
     r.push_back(0x0041000000000000ull);
     raw(0x81, REG_PC_OPERATION_ENABLE, 0x60);
 
@@ -144,8 +122,8 @@ Pool2d::Pool2d(const Device& dev, const Pool2dDesc& desc, int core) : p_(std::ma
   p.surfaces = divUp(unsigned(d.channels), kAtom);
   // Only the padding the last window reaches is programmed (the vendor
   // runtime gives 112 -> 56 with k3 s2 a top/left pad of 1 and none below).
-  p.pad_bottom = unsigned(std::max(0, (d.outH() - 1) * d.stride + d.kernel_h - d.in_h - d.pad_top));
-  p.pad_right = unsigned(std::max(0, (d.outW() - 1) * d.stride + d.kernel_w - d.in_w - d.pad_left));
+  p.pad_bottom = detail::reachedPad(d.in_h, d.outH(), d.kernel_h, d.stride, d.pad_top);
+  p.pad_right = detail::reachedPad(d.in_w, d.outW(), d.kernel_w, d.stride, d.pad_left);
   p.input = std::make_unique<Buffer>(dev, p.inputBytes(), Buffer::kCacheable, p.core_mask);
   p.output = std::make_unique<Buffer>(dev, p.outputBytes(), Buffer::kCacheable, p.core_mask);
   p.output->syncToDevice();  // no dirty zero lines over what the NPU writes (see Conv2d)

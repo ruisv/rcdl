@@ -86,7 +86,8 @@ struct Network::Impl {
   }
 };
 
-Network::Network(const Device& dev, const std::string& path, int core) : p_(std::make_unique<Impl>(dev)) {
+Network::Network(const Device& dev, const std::string& path, int core, bool fuse)
+    : p_(std::make_unique<Impl>(dev)) {
   Impl& p = *p_;
   p.core = core;
   std::ifstream f(path, std::ios::binary);
@@ -102,20 +103,28 @@ Network::Network(const Device& dev, const std::string& path, int core) : p_(std:
     p.shapes.push_back({h, w, c});
   }
   const uint32_t n_layers = r.get<uint32_t>();
-  std::vector<size_t> need(n_tensors, 0);
   auto check = [&](int t) {
     if (t < 0 || uint32_t(t) >= n_tensors) fail("layer refers to a tensor that does not exist");
     return t;
   };
-  for (uint32_t l = 0; l < n_layers; ++l) {
-    Impl::Layer L;
-    const uint32_t kind = r.get<uint32_t>();
-    L.in = check(r.i());
-    L.out = check(r.i());
-    L.add = r.i();
-    if (L.add >= 0) check(L.add);
-    if (kind == kKindPool) {
-      Pool2dDesc d;
+  // Every layer as the file describes it, before any is built.
+  struct Spec {
+    uint32_t kind = 0;
+    int in = -1, out = -1, add = -1;
+    Conv2dDesc cd;
+    std::vector<uint8_t> w;
+    std::vector<int32_t> b;
+    Pool2dDesc pd;
+  };
+  std::vector<Spec> specs(n_layers);
+  for (Spec& sp : specs) {
+    sp.kind = r.get<uint32_t>();
+    sp.in = check(r.i());
+    sp.out = check(r.i());
+    sp.add = r.i();
+    if (sp.add >= 0) check(sp.add);
+    if (sp.kind == kKindPool) {
+      Pool2dDesc& d = sp.pd;
       d.in_h = r.i();
       d.in_w = r.i();
       d.channels = r.i();
@@ -127,11 +136,8 @@ Network::Network(const Device& dev, const std::string& path, int core) : p_(std:
       d.pad_right = r.i();
       d.quant.scale = r.f();
       d.quant.zero_point = r.i();
-      L.pool = std::make_unique<Pool2d>(dev, d, core);
-      need[L.in] = std::max(need[L.in], L.pool->inputBytes());
-      need[L.out] = std::max(need[L.out], L.pool->outputBytes());
-    } else if (kind == kKindConv) {
-      Conv2dDesc d;
+    } else if (sp.kind == kKindConv) {
+      Conv2dDesc& d = sp.cd;
       d.in_h = r.i();
       d.in_w = r.i();
       d.in_c = r.i();
@@ -168,28 +174,70 @@ Network::Network(const Device& dev, const std::string& path, int core) : p_(std:
           d.pixels.std[c] = stdv[c];
         }
       }
-      const auto w = r.vec<uint8_t>(r.get<uint32_t>());
-      const auto b = r.vec<int32_t>(size_t(d.out_c));
-      try {
-        L.conv = std::make_unique<Conv2d>(dev, d, w.data(), b.data(), core);
-      } catch (const Error& e) {
-        std::ostringstream os;
-        os << "layer " << l << ": " << e.what();
-        fail(os.str());
-      }
-      need[L.in] = std::max(need[L.in], L.conv->inputBytes());
-      need[L.out] = std::max(need[L.out], L.conv->outputBytes());
-      if (L.add >= 0) need[L.add] = std::max(need[L.add], L.conv->outputBytes());
+      sp.w = r.vec<uint8_t>(r.get<uint32_t>());
+      sp.b = r.vec<int32_t>(size_t(d.out_c));
     } else {
       fail("unknown layer kind");
     }
-    p.layers.push_back(std::move(L));
   }
   p.out_tensor = check(r.i());
   p.out_scale = r.f();
   p.out_zp = r.i();
-  if (p.layers.empty() || p.layers.front().in != 0 || !p.layers.front().conv)
+  if (specs.empty() || specs.front().in != 0 || specs.front().kind != kKindConv)
     fail("the first layer must be a convolution reading the image");
+
+  // How many layers read each tensor (a fused pool must be the only one).
+  std::vector<int> readers(n_tensors, 0);
+  for (const Spec& sp : specs) {
+    ++readers[sp.in];
+    if (sp.add >= 0) ++readers[sp.add];
+  }
+  std::vector<size_t> need(n_tensors, 0);
+  for (size_t l = 0; l < specs.size(); ++l) {
+    Spec& sp = specs[l];
+    Impl::Layer L;
+    L.in = sp.in;
+    L.out = sp.out;
+    L.add = sp.add;
+    try {
+      if (sp.kind == kKindPool) {
+        L.pool = std::make_unique<Pool2d>(dev, sp.pd, core);
+        need[L.in] = std::max(need[L.in], L.pool->inputBytes());
+        need[L.out] = std::max(need[L.out], L.pool->outputBytes());
+      } else {
+        // A max pool that is the only reader of this convolution's output
+        // runs in the same task, on the output as it leaves the DPU.
+        const Spec* next = l + 1 < specs.size() ? &specs[l + 1] : nullptr;
+        if (fuse && next && next->kind == kKindPool && next->in == sp.out && readers[sp.out] == 1 &&
+            sp.out != p.out_tensor && next->pd.kernel_h == next->pd.kernel_w) {
+          Conv2dDesc fd = sp.cd;
+          fd.max_pool.enabled = true;
+          fd.max_pool.kernel = next->pd.kernel_h;
+          fd.max_pool.stride = next->pd.stride;
+          fd.max_pool.pad_top = next->pd.pad_top;
+          fd.max_pool.pad_bottom = next->pd.pad_bottom;
+          fd.max_pool.pad_left = next->pd.pad_left;
+          fd.max_pool.pad_right = next->pd.pad_right;
+          try {
+            L.conv = std::make_unique<Conv2d>(dev, fd, sp.w.data(), sp.b.data(), core);
+            L.out = next->out;
+            ++l;  // the pool is done
+          } catch (const Error&) {
+            L.conv.reset();  // does not fit one task: the pool stays a layer of its own
+          }
+        }
+        if (!L.conv) L.conv = std::make_unique<Conv2d>(dev, sp.cd, sp.w.data(), sp.b.data(), core);
+        need[L.in] = std::max(need[L.in], L.conv->inputBytes());
+        need[L.out] = std::max(need[L.out], L.conv->outputBytes());
+        if (L.add >= 0) need[L.add] = std::max(need[L.add], L.conv->addendBytes());
+      }
+    } catch (const Error& e) {
+      std::ostringstream os;
+      os << "layer " << l << ": " << e.what();
+      fail(os.str());
+    }
+    p.layers.push_back(std::move(L));
+  }
 
   const uint32_t mask = 1u << core;
   for (uint32_t t = 0; t < n_tensors; ++t) {
@@ -255,6 +303,7 @@ std::string Network::describeLayer(int i) const {
     if (d.pixels.enabled) os << " pixels";
     if (d.add) os << " +add";
     if (d.relu) os << " relu";
+    if (d.max_pool.enabled) os << " +maxpool " << d.max_pool.kernel << "x" << d.max_pool.kernel << "/" << d.max_pool.stride;
     os << " (" << L.conv->taskCount() << " task" << (L.conv->taskCount() > 1 ? "s" : "") << ")";
   } else {
     const Pool2dDesc& d = L.pool->desc();

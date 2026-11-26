@@ -39,7 +39,13 @@ Chain buildChain(const Device& dev, uint32_t core_mask, const std::vector<TaskCo
       // PC_REGISTER_AMOUNTS with zero values: point them at the next list
       // (address, then how many register pairs to fetch from it).
       words[sz - 4] |= uint64_t(c.regcmd->dmaAddr() + next_off) << 16;
-      const size_t next_fetch = alignUp((tasks[i + 1].words.size() - 4) / 2, 2);
+      // The amount the driver programs for a first task: register pairs
+      // past the first, the 4-word tail included, ceil((n + 4) / 2) - 1 for
+      // n register words. Rounding n / 2 down instead loses the tail of an
+      // odd-length list (a convolution with a fused pool has 145 words) and
+      // the PC never reaches that task's operation enable.
+      const size_t n_next = tasks[i + 1].words.size() - 4;
+      const size_t next_fetch = (n_next + 4 + 1) / 2 - 1;
       words[sz - 3] |= uint64_t(next_fetch) << 16;
     }
     std::memcpy(bytes + off, words.data(), sz * 8);

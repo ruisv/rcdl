@@ -34,6 +34,14 @@ struct PixelInput {
   float std[4] = {1.f, 1.f, 1.f, 1.f};
 };
 
+/// A max pool run on the convolution's output as it leaves the DPU, in the
+/// same NPU task: the convolution's own output never reaches memory.
+struct FusedMaxPool {
+  bool enabled = false;
+  int kernel = 3, stride = 2;
+  int pad_top = 1, pad_bottom = 1, pad_left = 1, pad_right = 1;
+};
+
 struct Conv2dDesc {
   int in_h = 0, in_w = 0, in_c = 0;
   int out_c = 0;
@@ -57,6 +65,9 @@ struct Conv2dDesc {
   /// real values: y = conv(x) + addend. `addend` is its quantization.
   bool add = false;
   QuantParam addend;
+  /// Max pooling of the result (after the ReLU), fused into the task. Needs
+  /// the convolution to fit in one task. Padding takes no part in the max.
+  FusedMaxPool max_pool;
   PixelInput pixels;  // input is an image the NPU converts itself
 
   int outH() const { return (in_h + pad_top + pad_bottom - kernel_h) / stride + 1; }
@@ -123,8 +134,14 @@ class Conv2d {
   /// Copies an NHWC uint8 addend ([outH][outW][out_c]) into the own addend
   /// buffer and binds it.
   void setAddend(const uint8_t* addend);
-  /// Bytes the output (and an addend) occupies in the NPU's layout.
+  /// Bytes the output occupies in the NPU's layout (an addend: the
+  /// convolution's own output size, before a fused pool).
   size_t outputBytes() const;
+  /// Bytes an addend occupies: the convolution's own output, before a fused pool.
+  size_t addendBytes() const;
+  /// The output's size: the convolution's, or the fused pool's.
+  int outputHeight() const;
+  int outputWidth() const;
   /// Runs on the bound input. The result stays in rawOutput().
   void run();
   /// The tasks' register commands for the current bindings, to chain this

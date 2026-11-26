@@ -4,13 +4,14 @@
 // (scripts/npu_compile.py) on a file of RGB images, without librknnrt.
 //
 //   npu_classify model.rnpu images.u8 [--labels labels.txt] [--logits out.f32]
-//                [--count N] [--core N] [--repeat N] [--profile N]
+//                [--count N] [--core N] [--repeat N] [--profile N] [--no-fuse]
 //
 // images.u8 holds RGB888 images at the model's input size, back to back.
 // --labels gives the class index of each, one per line, for top-1 / top-5.
 // --logits writes the dequantized outputs, float32, one row per image.
 // --repeat N runs the first image N more times for the timing.
 // --profile N times every layer on its own, N runs each.
+// --no-fuse keeps every max pool a layer of its own.
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -32,8 +33,18 @@ int main(int argc, char** argv) {
   }
   std::string labels_path, logits_path;
   int count = -1, core = 0, repeat = 0, profile = 0;
-  for (int i = 3; i + 1 < argc; i += 2) {
+  bool fuse = true;
+  for (int i = 3; i < argc; i += 2) {
     const std::string a = argv[i];
+    if (a == "--no-fuse") {
+      fuse = false;
+      --i;
+      continue;
+    }
+    if (i + 1 >= argc) {
+      std::fprintf(stderr, "%s needs a value\n", a.c_str());
+      return 2;
+    }
     if (a == "--labels") labels_path = argv[i + 1];
     else if (a == "--logits") logits_path = argv[i + 1];
     else if (a == "--count") count = std::atoi(argv[i + 1]);
@@ -47,7 +58,7 @@ int main(int argc, char** argv) {
   }
   try {
     rcdl::npu::Device dev = rcdl::npu::Device::open();
-    rcdl::npu::Network net(dev, argv[1], core);
+    rcdl::npu::Network net(dev, argv[1], core, fuse);
     const size_t img_bytes = size_t(net.inputHeight()) * net.inputWidth() * 3;
     std::ifstream f(argv[2], std::ios::binary | std::ios::ate);
     if (!f) {
