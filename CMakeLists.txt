@@ -34,7 +34,8 @@ add_library(rcdl_npu STATIC
   src/npu/device.cc
   src/npu/conv.cc
   src/npu/pool.cc
-  src/npu/program.cc)
+  src/npu/program.cc
+  src/npu/network.cc)
 add_library(rcdl::npu ALIAS rcdl_npu)
 target_include_directories(rcdl_npu
   PUBLIC
@@ -50,6 +51,8 @@ if(RCDL_BUILD_EXAMPLES)
   target_link_libraries(npu_rga_probe PRIVATE rcdl_npu)
   add_executable(npu_layer_probe examples/npu_layer_probe.cc)
   target_link_libraries(npu_layer_probe PRIVATE rcdl_npu)
+  add_executable(npu_classify examples/npu_classify.cc)
+  target_link_libraries(npu_classify PRIVATE rcdl_npu)
 endif()
 if(RCDL_NPU_ONLY)
   message(STATUS "RCDL_NPU_ONLY: building the open NPU backend only")

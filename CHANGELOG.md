@@ -74,6 +74,22 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   pixel-input first layer, a max pool, a basic block, and a downsampling
   block whose shortcut carries the addition. It is bit-exact at every layer
   on all three cores.
+- **Open NPU backend: ResNet18 end to end, without librknnrt.**
+  - `scripts/npu_compile.py` compiles a QDQ ONNX model, as onnxruntime's
+    static quantization writes it, into an `.rnpu` file. It fuses
+    Conv + ReLU and Conv + Add + ReLU, folds the input normalisation into the
+    pixel-input first layer, and maps global average pooling and Gemm onto
+    convolutions.
+  - `rcdl::npu::Network` loads the file and runs the whole network as one NPU
+    submission, with every tensor left in NPU memory.
+  - `examples/npu_classify` runs it over a file of images.
+  - `model_zoo/npu_open/` holds the ResNet18 export, quantization and
+    evaluation scripts.
+
+  On 3,925 Imagenette validation images (1000-way ImageNet), ResNet18 int8
+  scores 78.19% top-1 against the float model's 77.99%, and librknnrt 2.3.2
+  scores 77.76% on the same ONNX. NPU time is 3.94 ms per image against
+  librknnrt's 3.90 ms (NPU at 1 GHz).
 
 ## [0.2.0] - 2026-11-26
 

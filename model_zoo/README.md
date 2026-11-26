@@ -91,6 +91,7 @@ model_zoo/
   hf/<repo>/README.md  the model card published as that Hugging Face repo's README
   publish_hf.py      uploads a repo's files and card, then checks every byte arrived
   speech/            fp16 RK3588 builds of the speech models, and the rewrites they need
+  npu_open/          models for the experimental open NPU backend (no librknnrt): ResNet18
 ```
 
 The list of published files and their SHA-256 sums lives in one place, the
