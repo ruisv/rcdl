@@ -133,7 +133,8 @@ struct Requant {
 class Conv2d {
  public:
   /// `weights`: OHWI uint8, i.e. [out_c][kh][kw][in_c] ([1][kh][kw][c] when
-  /// depthwise). `bias`: int32[out_c], may be null. Runs on NPU core `core`.
+  /// depthwise). `bias`: int32[out_c], may be null. Runs on NPU core `core`,
+  /// or with kAllCores on all three, each core a band of the output rows.
   Conv2d(const Device& dev, const Conv2dDesc& desc, const uint8_t* weights,
          const int32_t* bias, int core = 0);
   ~Conv2d();

@@ -20,10 +20,12 @@ namespace rcdl::npu {
 
 class Network {
  public:
-  /// Loads an .rnpu file and builds every layer for NPU core `core`. With
-  /// `fuse`, a max pool that alone reads a convolution's output runs in that
-  /// convolution's task (on the output as it leaves the DPU) whenever the
-  /// convolution fits in one task.
+  /// Loads an .rnpu file and builds every layer for NPU core `core`, or with
+  /// kAllCores for all three: each layer split in row bands, one per core,
+  /// and run as one job of the three cores, the jobs queued back to back.
+  /// With `fuse`, a max pool that alone reads a convolution's output runs in
+  /// that convolution's task (on the output as it leaves the DPU) whenever
+  /// the convolution fits in one task on one core.
   Network(const Device& dev, const std::string& path, int core = 0, bool fuse = true);
   ~Network();
   Network(Network&&) noexcept;

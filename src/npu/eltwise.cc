@@ -44,6 +44,9 @@ struct DpuJob {
   uint32_t src = 0, ew_base = 0, ew_surf_stride = 0;  // pixels
   bool erdma = false;
   uint32_t rdma_feature_mode = 0x7801, src_dma_cfg = 0;
+  // A row band of a taller tensor: bytes the read DMAs skip after each
+  // surface's band (the vendor runtime sets both to the rows left out).
+  uint32_t surf_notch = 0;
 };
 
 void emitDpuJob(std::vector<uint64_t>& r, const DpuJob& j) {
@@ -101,10 +104,10 @@ void emitDpuJob(std::vector<uint64_t>& r, const DpuJob& j) {
   emit(REG_DPU_RDMA_RDMA_EW_SURF_STRIDE, DPU_RDMA_RDMA_EW_SURF_STRIDE_EW_SURF_STRIDE(j.ew_surf_stride));
   emit(REG_DPU_RDMA_RDMA_FEATURE_MODE_CFG, j.rdma_feature_mode);
   emit(REG_DPU_RDMA_RDMA_SRC_DMA_CFG, j.src_dma_cfg);
-  emit(REG_DPU_RDMA_RDMA_SURF_NOTCH, 0);
+  emit(REG_DPU_RDMA_RDMA_SURF_NOTCH, j.surf_notch);
   emit(REG_DPU_RDMA_RDMA_PAD_CFG, 0);
   emit(REG_DPU_RDMA_RDMA_WEIGHT, 0x1010101);
-  emit(REG_DPU_RDMA_RDMA_EW_SURF_NOTCH, 0);
+  emit(REG_DPU_RDMA_RDMA_EW_SURF_NOTCH, j.erdma ? j.surf_notch : 0);
   emit(REG_PC_BASE_ADDRESS, 0);
   emit(REG_PC_REGISTER_AMOUNTS, 0);
   r.push_back(0x0041000000000000ull);
@@ -165,10 +168,14 @@ void checkBind(const Buffer* buffer, size_t offset, size_t need, const char* wha
   }
 }
 
-double submitTimed(const Device& dev, const Buffer& taskbuf, unsigned count, uint32_t mask) {
+double runTimed(const Device& dev, const detail::Chain& chain, int core) {
   const auto t0 = std::chrono::steady_clock::now();
-  dev.submit(taskbuf, count, mask);
+  detail::runChain(dev, chain, core);
   return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+}
+
+detail::Chain chainFor(const Device& dev, int core, const std::vector<TaskCommands>& tasks) {
+  return core == kAllCores ? detail::buildSteps(dev, {tasks}) : detail::buildChain(dev, coreMaskOf(core), tasks);
 }
 
 }  // namespace
@@ -178,6 +185,7 @@ double submitTimed(const Device& dev, const Buffer& taskbuf, unsigned count, uin
 struct Add::Impl {
   Device dev;
   AddDesc d;
+  int core = 0;  // 0..2, or kAllCores
   uint32_t mask = 1;
   AddRequant rq;
   std::unique_ptr<Buffer> a, b, out;
@@ -189,13 +197,27 @@ struct Add::Impl {
   size_t bytes() const { return size_t(divUp(unsigned(d.c), kAtom)) * kAtom * d.h * d.w; }
 
   std::vector<TaskCommands> commands() const {
+    // One task, or on all cores one row band per core.
+    const unsigned parts = core == kAllCores ? 3 : 1, H = unsigned(d.h);
+    std::vector<TaskCommands> tasks;
+    for (unsigned b = 0; b < parts; ++b) {
+      const unsigned r0 = H * b / parts, r1 = H * (b + 1) / parts;
+      if (r1 == r0) continue;
+      tasks.push_back(band(r0, r1));
+      tasks.back().core = int(b);
+    }
+    return tasks;
+  }
+
+  TaskCommands band(unsigned r0, unsigned r1) const {
     const unsigned c16 = divUp(unsigned(d.c), kAtom) * kAtom, plane = unsigned(d.w * d.h);
+    const uint32_t skip = r0 * unsigned(d.w) * kAtom;  // bytes to the band in each surface
     DpuJob j;
     j.data_format = DPU_DATA_FORMAT_BS_MUL_SHIFT_VALUE_NEG(rq.a_shift);
-    j.dst = bo.addr(*out);
+    j.dst = bo.addr(*out) + skip;
     j.dst_surf_stride = plane;
     j.width = unsigned(d.w);
-    j.height = unsigned(d.h);
+    j.height = r1 - r0;
     j.channels = c16;
     j.orig_channels = unsigned(d.c);
     // BS: a + (128 - a_zp), times a's multiplier (register operands).
@@ -214,26 +236,28 @@ struct Add::Impl {
     j.out_shift = rq.shift;
     j.surface_add = plane;
     j.rdma_width = unsigned(d.w);
-    j.rdma_height = unsigned(d.h);
+    j.rdma_height = r1 - r0;
     j.rdma_channels = c16;
-    j.src = ba.addr(*a);
+    j.src = ba.addr(*a) + skip;
     j.erdma = true;
-    j.ew_base = bb.addr(*b);
+    j.ew_base = bb.addr(*b) + skip;
     j.ew_surf_stride = plane;
+    j.surf_notch = (unsigned(d.h) - (r1 - r0)) * unsigned(d.w) * kAtom;
     std::vector<uint64_t> w;
     emitDpuJob(w, j);
-    return {dpuTask(std::move(w))};
+    return dpuTask(std::move(w));
   }
 
-  void compile() { chain = detail::buildChain(dev, mask, commands()); }
+  void compile() { chain = chainFor(dev, core, commands()); }
 };
 
 Add::Add(const Device& dev, const AddDesc& desc, int core) : p_(std::make_unique<Impl>(dev)) {
   Impl& p = *p_;
   p.d = desc;
   const AddDesc& d = p.d;
-  if (core < 0 || core > 2) fail("core must be 0, 1 or 2");
-  p.mask = 1u << core;
+  if (core < 0 || core > kAllCores) fail("core must be 0, 1, 2 or kAllCores");
+  p.core = core;
+  p.mask = coreMaskOf(core);
   if (d.h <= 0 || d.w <= 0 || d.c <= 0) fail("empty shape");
   for (const QuantParam* q : {&d.a, &d.b, &d.output})
     if (q->zero_point < 0 || q->zero_point > 255 || !(q->scale > 0))
@@ -300,7 +324,7 @@ void Add::bindOutput(const Buffer* buffer, size_t offset) {
 
 void Add::run() {
   Impl& p = *p_;
-  p.last_us = submitTimed(p.dev, *p.chain.taskbuf, p.chain.count, p.mask);
+  p.last_us = runTimed(p.dev, p.chain, p.core);
   (p.bo.buf ? *p.bo.buf : *p.out).syncFromDevice();
 }
 
@@ -321,6 +345,7 @@ double Add::lastNpuUs() const { return p_->last_us; }
 struct Upsample::Impl {
   Device dev;
   UpsampleDesc d;
+  int core = 0;  // 0..2, or kAllCores
   uint32_t mask = 1;
   std::unique_ptr<Buffer> in, out;
   Binding bi, bo;
@@ -363,18 +388,21 @@ struct Upsample::Impl {
       std::vector<uint64_t> w;
       emitDpuJob(w, j);
       tasks.push_back(dpuTask(std::move(w)));
+      // On all cores, the surfaces in three contiguous groups.
+      if (core == kAllCores) tasks.back().core = int(s * 3 / surfaces());
     }
     return tasks;
   }
 
-  void compile() { chain = detail::buildChain(dev, mask, commands()); }
+  void compile() { chain = chainFor(dev, core, commands()); }
 };
 
 Upsample::Upsample(const Device& dev, const UpsampleDesc& desc, int core) : p_(std::make_unique<Impl>(dev)) {
   Impl& p = *p_;
   p.d = desc;
-  if (core < 0 || core > 2) fail("core must be 0, 1 or 2");
-  p.mask = 1u << core;
+  if (core < 0 || core > kAllCores) fail("core must be 0, 1, 2 or kAllCores");
+  p.core = core;
+  p.mask = coreMaskOf(core);
   if (desc.h <= 0 || desc.w <= 0 || desc.c <= 0) fail("empty shape");
   p.in = std::make_unique<Buffer>(dev, p.inBytes(), Buffer::kCacheable, p.mask);
   p.out = std::make_unique<Buffer>(dev, p.outBytes(), Buffer::kCacheable, p.mask);
@@ -412,7 +440,7 @@ void Upsample::bindOutput(const Buffer* buffer, size_t offset) {
 
 void Upsample::run() {
   Impl& p = *p_;
-  p.last_us = submitTimed(p.dev, *p.chain.taskbuf, p.chain.count, p.mask);
+  p.last_us = runTimed(p.dev, p.chain, p.core);
   (p.bo.buf ? *p.bo.buf : *p.out).syncFromDevice();
 }
 

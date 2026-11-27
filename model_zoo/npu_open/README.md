@@ -68,6 +68,12 @@ with them and without them. Keeping the max pool a separate task
 7×7 convolution as well (`npu_compile.py --no-stem-s2d`) gives 3.94 ms, of
 which that layer alone takes 1.31 ms.
 
+With `--core 3` (every layer split across the three NPU cores, the max pool
+then a layer of its own) the logits stay bit-identical and NPU time is 2.25 ms
+(min 2.18). Splitting by output rows gives each core a third of the rows but
+all of the weights. ResNet18's last stages are small and stream their
+weights, so the gain there is small.
+
 The int8 QDQ model, run on onnxruntime's x86 CPU kernels, scores lower (74.39%
 top-1). That is the CPU kernels' arithmetic: the same quantized model on the NPU,
 whose integer arithmetic is exact, scores 78.19%.
@@ -147,6 +153,16 @@ calibrated the rknn_model_zoo way), timed around `rknn_run`.
 
 These are 500-image numbers, not the full val2017 figure. Treat differences
 of a few thousandths as noise.
+
+With `--core 3`, every layer is split across the three NPU cores: each core
+takes a band of a convolution's output rows, or a group of a pool's or
+upsampling's channels. Each layer runs as one job of the three cores. The
+outputs are bit-identical to one core on all 500 images, and NPU time drops
+to **5.81 ms** (min 5.66) under the conditions above. librknnrt's own
+three-core mode (`RKNN_NPU_CORE_0_1_2`) runs the same `.rknn` in 16.3 ms, no
+faster than one core: it keeps every convolution that loads a lookup table
+on one core. The CPU queues the 77 jobs. Under the `schedutil` governor that
+is slower, and so is the network: 8.9 ms per image.
 
 The space-to-depth first layer that speeds up ResNet18 slows this network
 down. YOLOv8n's 3×3 stem writes 16 channels at 320×320, and that output, not

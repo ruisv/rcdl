@@ -148,6 +148,34 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   librknnrt runs it as 50. NPU time is 12.6 ms per image against
   librknnrt's 16.1–19.3 ms (RK3588S, NPU core 0 at 1 GHz, CPU governor
   `performance`).
+- **Open NPU backend: every layer split across all three NPU cores; YOLOv8n
+  in 5.8 ms, ResNet18 in 2.25 ms.** `kAllCores` (`--core 3` in the
+  examples) builds a layer, a `Program` or a `Network` for all three cores.
+  - Convolutions and additions split their output rows into three bands, one
+    per core.
+  - Max pools and upsampling split their 16-channel surfaces. The pooling
+    unit mishandles bands shorter than it expects: a 4-row band of a 3x3/2
+    pool hangs it, and a 6-row band under a 7x7 window writes past the
+    tensor.
+  - Each layer runs as one job of the three cores. `Device::submitAllCores()`
+    queues the jobs without waiting, and the driver starts each one only
+    when all three cores have finished the one before. A network therefore
+    goes from layer to layer without returning to the CPU, and the call waits
+    only on the last job.
+  - A core with nothing to do in a layer runs a no-op task. A job for one
+    core, queued after a job for three, would start as soon as that core is
+    free.
+  - Each core loads its own lookup table and reloads its own weights.
+  - On an RK3588S board (rknpu 0.9.8, NPU at 1 GHz, CPU governor
+    `performance`), YOLOv8n drops from 12.66 ms to 5.81 ms, against
+    librknnrt's 16.1–19.3 ms. librknnrt's own three-core mode runs it in
+    16.3 ms, because it keeps every convolution that loads a table on one
+    core. ResNet18 drops from 2.98 ms to 2.25 ms: its small late layers stream
+    their weights, and every band streams all of them.
+  - Outputs are bit-identical to one core: all 500 YOLOv8n evaluation
+    images, and all 3,925 ResNet18 images.
+  - Queuing 77 jobs takes CPU time. Under the `schedutil` governor YOLOv8n
+    takes 8.9 ms per image.
 - **Open NPU backend: a per-layer profile of the chained network.**
   `Network::profileChain()` (`npu_classify --profile-chain N`) times what
   each layer adds to the chain: the driver's time for layers 0..i, minus

@@ -15,6 +15,14 @@
 
 namespace rcdl::npu {
 
+/// The `core` argument of a layer, Program or Network that splits every
+/// layer across all three NPU cores (each core takes a band of the output
+/// rows) instead of running on one.
+inline constexpr int kAllCores = 3;
+
+/// The core mask a layer built for `core` (0, 1, 2 or kAllCores) uses.
+inline uint32_t coreMaskOf(int core) { return core == kAllCores ? 7u : 1u << core; }
+
 /// One NPU task: its register-command words, ending in the 4-word PC tail
 /// (next-task address, fetch amount, version word, operation enable), and
 /// the hardware blocks it runs and waits for.
@@ -25,12 +33,17 @@ struct TaskCommands {
   /// The DPU lookup table the task needs loaded (0: none). A chain loads it
   /// with a task of its own before the first task that needs it.
   int lut = 0;
+  /// The core that runs the task when its layer is split across all three
+  /// (0, 1 or 2; ignored on one core).
+  int core = 0;
 };
 
 class Program {
  public:
-  /// Runs on NPU core `core` (0, 1 or 2); every layer appended must have
-  /// been built for the same core.
+  /// Runs on NPU core `core` (0, 1 or 2), every task in one submission; or,
+  /// with kAllCores, on all three: each append() is one job of the three
+  /// cores, run once every core has finished the one before. Every layer
+  /// appended must have been built for the same `core`.
   Program(const Device& dev, int core = 0);
   ~Program();
   Program(Program&&) noexcept;
@@ -41,14 +54,14 @@ class Program {
   void append(const std::vector<TaskCommands>& tasks);
   /// Builds the chained command buffer; run() calls it on first use.
   void compile();
-  /// One submission of every task, in order; returns when the last is done.
+  /// Every task, in order; returns when the last is done.
   void run();
 
   int taskCount() const;
-  /// Wall time of the last run()'s submission, in microseconds.
+  /// Wall time of the last run(), in microseconds.
   double lastNpuUs() const;
   /// The driver's own time for it (commit to completion, without the ioctl
-  /// round trip), in microseconds.
+  /// round trip), in microseconds; on all cores, that of the last job only.
   double lastHwUs() const;
 
  private:
@@ -58,14 +71,27 @@ class Program {
 
 namespace detail {
 /// A chained command buffer: every list copied 64-byte aligned, each PC tail
-/// but the last pointing at the next list, and the task descriptors.
+/// but the last of its chain pointing at the next list, and the task
+/// descriptors. One chain on one core, or one per core per job.
 struct Chain {
   std::unique_ptr<Buffer> regcmd, taskbuf;
-  std::unique_ptr<Buffer> scratch;  // what the table-loading tasks read and write
+  std::vector<std::unique_ptr<Buffer>> scratch;  // what table-loading and no-op tasks read and write
   std::vector<size_t> list_offset;  // byte offset of each given task's list in regcmd
-  unsigned count = 0;               // tasks in the chain, table loads included
+  unsigned count = 0;               // descriptors, table loads and no-ops included
+  struct Job {
+    uint32_t start[3], count[3];  // per core: descriptors [start, start + count)
+  };
+  std::vector<Job> jobs;  // all cores: one per step; empty on one core
 };
+/// One core: the tasks as one chain.
 Chain buildChain(const Device& dev, uint32_t core_mask, const std::vector<TaskCommands>& tasks);
+/// All three cores: one job per step, core c running the step's tasks whose
+/// `core` is c (a no-op when it has none). list_offset follows the steps'
+/// tasks in order.
+Chain buildSteps(const Device& dev, const std::vector<std::vector<TaskCommands>>& steps);
+/// Submits a chain built for `core` (0..2 or kAllCores); returns the
+/// driver's hardware time in nanoseconds.
+int64_t runChain(const Device& dev, const Chain& chain, int core);
 }  // namespace detail
 
 }  // namespace rcdl::npu

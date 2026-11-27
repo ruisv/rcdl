@@ -292,7 +292,8 @@ Network::Network(const Device& dev, const std::string& path, int core, bool fuse
         require(L.out, L.up->outputBytes());
       } else {
         const Spec* next = l + 1 < specs.size() ? &specs[l + 1] : nullptr;
-        if (fuse && next && next->kind == kKindPool && next->in == sp.out && readers[size_t(sp.out)] == 1 &&
+        // A fused pool needs its convolution in one task, on one core.
+        if (fuse && core != kAllCores && next && next->kind == kKindPool && next->in == sp.out && readers[size_t(sp.out)] == 1 &&
             slices[size_t(sp.out)] == 0 && p.tensors[size_t(sp.out)].root == sp.out &&
             next->pd.kernel_h == next->pd.kernel_w) {
           Conv2dDesc fd = sp.cd;
@@ -331,7 +332,7 @@ Network::Network(const Device& dev, const std::string& path, int core, bool fuse
     size_t& rb = root_bytes[size_t(p.tensors[t].root)];
     rb = std::max(rb, reach);
   }
-  const uint32_t mask = 1u << core;
+  const uint32_t mask = coreMaskOf(core);
   p.buffers.resize(n_tensors);
   for (uint32_t t = 0; t < n_tensors; ++t) {
     if (p.tensors[t].root != int(t)) continue;

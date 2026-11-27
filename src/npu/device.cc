@@ -144,6 +144,39 @@ int64_t Device::submit(const Buffer& tasks, uint32_t task_count, uint32_t core_m
   return s.hw_elapse_time;
 }
 
+int64_t Device::submitAllCores(const Buffer& tasks, const uint32_t starts[3], const uint32_t counts[3], bool wait,
+                               uint32_t timeout_ms) const {
+  uint32_t total = 0;
+  for (int c = 0; c < 3; ++c) {
+    if (counts[c] == 0) throw Error(-1, "RCDL npu: every core of an all-core job needs a task");
+    if (tasks.size() < (size_t(starts[c]) + counts[c]) * sizeof(abi::Task))
+      throw Error(-1, "RCDL npu: task buffer smaller than the descriptors a core runs");
+    total += counts[c];
+  }
+  abi::Submit s{};
+  s.flags = abi::kJobPc | (wait ? 0u : abi::kJobNonBlock);  // no ping-pong: see submit()
+  // When a job is queued, the driver soft-resets the NPU if a job running
+  // on one of its cores is older than `timeout` -- compared in
+  // microseconds although the field is milliseconds. A queued job's value
+  // is that window: 60000 gives the jobs of one run 60 ms to be queued.
+  s.timeout = wait ? timeout_ms : 60000;
+  s.task_start = 0;
+  s.task_number = total;
+  s.task_obj_addr = tasks.objAddr();
+  s.core_mask = 7;
+  s.fence_fd = -1;
+  // With all three cores the driver reads slots 2, 3 and 4.
+  for (int c = 0; c < 3; ++c) s.subcore_task[2 + c] = {starts[c], counts[c]};
+  if (xioctl(fd(), abi::kIoctlSubmit, &s) < 0) {
+    const int e = errno;
+    std::ostringstream os;
+    os << "RCDL npu: all-core submit of " << counts[0] << "+" << counts[1] << "+" << counts[2]
+       << " task(s) failed: " << std::strerror(e) << " (errno " << e << ")";
+    throw Error(-e, os.str());
+  }
+  return wait ? s.hw_elapse_time : 0;
+}
+
 // ---------------------------------------------------------------- Buffer ----
 
 Buffer::Buffer(const Device& dev, size_t size, uint32_t flags, uint32_t core_mask)

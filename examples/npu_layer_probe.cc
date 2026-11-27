@@ -7,7 +7,7 @@
 // layers are programmed with.
 // Exit status 0 = everything matched.
 //
-//   npu_layer_probe [--core N] [--iters N]
+//   npu_layer_probe [--core N] [--iters N]     (--core 3: every layer split across all three cores)
 //
 // The chain is a small ResNet: a 7x7 stride-2 first layer that reads RGB
 // pixels, a 3x3 stride-2 max pool, a basic block (conv + ReLU, conv + the
@@ -394,7 +394,7 @@ bool runFused(const Device& dev, const FuseCase& fc, int core, int iters) {
   if (iters) {
     // Against the same two layers run back to back, the pool reading memory.
     Pool2d pool(dev, pd, core);
-    auto t = std::make_unique<Buffer>(dev, L.conv->outputBytes(), Buffer::kCacheable, 1u << core);
+    auto t = std::make_unique<Buffer>(dev, L.conv->outputBytes(), Buffer::kCacheable, coreMaskOf(core));
     t->syncToDevice();
     L.conv->bindOutput(t.get());
     pool.bindInput(t.get());
@@ -469,7 +469,7 @@ bool runLutChain(const Device& dev, int core) {
     ls[0]->conv->run(x.data(), scratch.data());  // leaves x in the first layer's own input buffer
     Program prog(dev, core);
     for (size_t i = 0; i < ls.size(); ++i) {
-      ts.push_back(std::make_unique<Buffer>(dev, ls[i]->conv->outputBytes(), Buffer::kCacheable, 1u << core));
+      ts.push_back(std::make_unique<Buffer>(dev, ls[i]->conv->outputBytes(), Buffer::kCacheable, coreMaskOf(core)));
       ts.back()->syncToDevice();
       if (i) ls[i]->conv->bindInput(ts[i - 1].get());
       ls[i]->conv->bindOutput(ts[i].get());
@@ -592,7 +592,7 @@ bool runChain(const Device& dev, int core, int iters) {
 
   // NPU tensors between the layers, and the bindings.
   auto tensor = [&](size_t bytes) {
-    auto b = std::make_unique<Buffer>(dev, bytes, Buffer::kCacheable, 1u << core);
+    auto b = std::make_unique<Buffer>(dev, bytes, Buffer::kCacheable, coreMaskOf(core));
     b->syncToDevice();
     return b;
   };
@@ -731,6 +731,10 @@ int main(int argc, char** argv) {
       }
     }
     for (const FuseCase& fc : kFuses) {
+      if (core == kAllCores) {
+        std::printf("fused %-18s skipped: a fused pool runs on one core\n", fc.name);
+        continue;
+      }
       ++ran;
       try {
         if (!runFused(dev, fc, core, iters)) ++failed;

@@ -64,7 +64,8 @@ inline const LutSpec& lutSpec(int fn) {
 /// The DPU-only task that writes a function's tables: the vendor runtime's
 /// 1x1x16 pass-through (it needs a task for the register writes to run in)
 /// reading and writing `scratch`, then both tables. Ends with the 4-word PC
-/// tail.
+/// tail. With fn kLutNone it writes no table: a no-op task (what a core
+/// with nothing to do in a job of all three cores runs).
 ///
 /// The table is written when the command processor fetches this task, not
 /// when the task runs. It goes anywhere in a chain because a submission
@@ -130,12 +131,14 @@ inline std::vector<uint64_t> lutUploadWords(int fn, uint32_t scratch) {
   emit(REG_DPU_RDMA_RDMA_PAD_CFG, 0);
   emit(REG_DPU_RDMA_RDMA_WEIGHT, 0x1010101);
   emit(REG_DPU_RDMA_RDMA_EW_SURF_NOTCH, 0);
-  const LutSpec& s = lutSpec(fn);
-  // Write access (bit 17), table 0 = LE, 1 = LO, from address 0.
-  emit(REG_DPU_LUT_ACCESS_CFG, DPU_LUT_ACCESS_CFG_LUT_ACCESS_TYPE(1) | DPU_LUT_ACCESS_CFG_LUT_TABLE_ID(0));
-  for (int16_t v : s.le) emit(REG_DPU_LUT_ACCESS_DATA, uint32_t(int32_t(v)));
-  emit(REG_DPU_LUT_ACCESS_CFG, DPU_LUT_ACCESS_CFG_LUT_ACCESS_TYPE(1) | DPU_LUT_ACCESS_CFG_LUT_TABLE_ID(1));
-  for (int16_t v : s.lo) emit(REG_DPU_LUT_ACCESS_DATA, uint32_t(int32_t(v)));
+  if (fn != kLutNone) {
+    const LutSpec& s = lutSpec(fn);
+    // Write access (bit 17), table 0 = LE, 1 = LO, from address 0.
+    emit(REG_DPU_LUT_ACCESS_CFG, DPU_LUT_ACCESS_CFG_LUT_ACCESS_TYPE(1) | DPU_LUT_ACCESS_CFG_LUT_TABLE_ID(0));
+    for (int16_t v : s.le) emit(REG_DPU_LUT_ACCESS_DATA, uint32_t(int32_t(v)));
+    emit(REG_DPU_LUT_ACCESS_CFG, DPU_LUT_ACCESS_CFG_LUT_ACCESS_TYPE(1) | DPU_LUT_ACCESS_CFG_LUT_TABLE_ID(1));
+    for (int16_t v : s.lo) emit(REG_DPU_LUT_ACCESS_DATA, uint32_t(int32_t(v)));
+  }
   emit(REG_PC_BASE_ADDRESS, 0);
   emit(REG_PC_REGISTER_AMOUNTS, 0);
   r.push_back(0x0041000000000000ull);

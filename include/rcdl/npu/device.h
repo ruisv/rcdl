@@ -38,6 +38,17 @@ class Device {
   int64_t submit(const Buffer& tasks, uint32_t task_count, uint32_t core_mask = 1,
                  uint32_t timeout_ms = 2000) const;
 
+  /// One job on all three cores: core c runs counts[c] descriptors from
+  /// index starts[c] of `tasks`, each core's list a closed chain; every core
+  /// needs at least one task. With `wait` false the call returns once the
+  /// driver has queued the job. The driver starts a job of all three cores
+  /// only when each of them has finished the job queued before it, so jobs
+  /// queued back to back run one after another, layer after layer, with no
+  /// return to the CPU in between; waiting on the last waits for all.
+  /// Returns the driver's hardware time of a waited job, in nanoseconds.
+  int64_t submitAllCores(const Buffer& tasks, const uint32_t starts[3], const uint32_t counts[3], bool wait,
+                         uint32_t timeout_ms = 2000) const;
+
   /// Raw driver action (abi::kAct*); returns the value the driver reported.
   uint32_t action(uint32_t act, uint32_t value = 0) const;
 

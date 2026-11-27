@@ -7,6 +7,7 @@
 //                                         [--dump DIR] [--separate]
 //
 // images.u8 holds RGB888 images at the model's input size, back to back.
+// --core 3 splits every layer across all three NPU cores.
 // out.u8 receives, per image, every output in order as quantized uint8
 // NCHW; out.u8.txt gives one line per output: "channels height width scale
 // zero_point". --repeat N runs the first image N more times for the timing.
@@ -71,8 +72,10 @@ int main(int argc, char** argv) {
       std::fclose(h);
     }
     std::FILE* out = std::fopen(argv[3], "wb");
-    std::printf("%s: %d layers, %d NPU tasks in one submission, %d outputs, input %dx%d, %zu images\n", argv[1],
-                net.layerCount(), net.taskCount(), net.outputCount(), net.inputWidth(), net.inputHeight(), n);
+    std::printf("%s: %d layers, %d NPU tasks %s, %d outputs, input %dx%d, %zu images\n", argv[1],
+                net.layerCount(), net.taskCount(),
+                core == rcdl::npu::kAllCores ? "on all three cores, one job per layer" : "in one submission",
+                net.outputCount(), net.inputWidth(), net.inputHeight(), n);
     std::vector<uint8_t> img(img_bytes), first;
     double sum = 0, best = 1e30;
     for (size_t i = 0; i < n; ++i) {

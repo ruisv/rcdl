@@ -73,6 +73,8 @@ struct Task {
   unsigned input_offset = 0, output_offset = 0;  // bytes into the I/O tensors
   unsigned input_banks = 0, weights_banks = 0;
   unsigned atomic_count = 0;
+  int core = 0;               // split across all cores: the core that runs it
+  bool first_on_core = true;  // that core's first task of the layer (loads the weights)
 };
 
 }  // namespace
@@ -80,7 +82,9 @@ struct Task {
 struct Conv2d::Impl {
   Device dev;
   Conv2dDesc d;
+  int core = 0;  // 0..2, or kAllCores
   uint32_t core_mask = 1;
+  unsigned parts = 1;  // row bands, one per core
 
   // Derived layout.
   unsigned in_c_aligned = 0;   // input channels padded to the feature atomic
@@ -96,9 +100,8 @@ struct Conv2d::Impl {
   unsigned pix_channels = 0, pix_stride = 0;
   PixelConvert pc;
 
-  std::unique_ptr<Buffer> weights, biases, input, output, addend, regcmd, taskbuf;
-  std::unique_ptr<Buffer> lut_scratch;  // read and written by a table-loading task
-  unsigned chain_count = 0;             // tasks submitted, table loads included
+  std::unique_ptr<Buffer> weights, biases, input, output, addend;
+  detail::Chain chain;               // the layer on its own (table loads included)
   std::vector<uint32_t> task_words;  // regcmd words per task, incl. 4-word tail
 
   // Addresses the register commands carry, re-pointed by the bind*() calls.
@@ -229,7 +232,42 @@ struct Conv2d::Impl {
     const unsigned avail_w = min_w;
     const unsigned kh = d.kernel_h, s = d.stride, H = d.in_h;
 
-    if (in_banks_needed <= avail_in) {
+    // An image row that is not a whole number of 16-byte cells cannot start
+    // a band (the input address of a task must be 16-byte aligned).
+    if (parts > 1 && pix && (pix_stride * pix_channels) % 16 != 0) parts = 1;
+    if (parts > 1) {
+      // Split across the cores: the output rows in `parts` balanced bands,
+      // core b computing band b, each band in as many tasks as the
+      // convolution buffer needs. A task reads the input rows its outputs'
+      // windows cover, padding only where those reach past the input.
+      const unsigned OH = unsigned(d.outH());
+      const bool whole = in_banks_needed <= avail_in;
+      const unsigned max_slices = whole ? H : kCbufEntriesPerBank * avail_in / eps;
+      if (!whole && max_slices < kh) fail("a single input row does not fit the convolution buffer");
+      const unsigned max_out = whole ? OH : (max_slices - kh) / s + 1;
+      for (unsigned b = 0; b < parts; ++b) {
+        const unsigned o0 = OH * b / parts, o1 = OH * (b + 1) / parts;
+        if (o1 == o0) continue;
+        const unsigned n = divUp(o1 - o0, max_out);
+        for (unsigned k = 0; k < n; ++k) {
+          const unsigned a = o0 + (o1 - o0) * k / n, e = o0 + (o1 - o0) * (k + 1) / n;
+          const int first = int(a * s) - int(d.pad_top);
+          const int last = int((e - 1) * s) - int(d.pad_top) + int(kh) - 1;
+          Task t;
+          t.top_slice = unsigned(std::max(first, 0));
+          t.bottom_slice = unsigned(std::min(last, int(H) - 1));
+          t.pad_top = unsigned(std::max(-first, 0));
+          t.pad_bottom = unsigned(std::max(last - int(H) + 1, 0));
+          t.pad_left = d.pad_left;
+          t.pad_right = d.pad_right;
+          t.input_banks = whole ? in_banks_needed : avail_in;
+          t.weights_banks = kCbufBanks - t.input_banks;
+          t.core = int(b);
+          t.first_on_core = k == 0;
+          tasks.push_back(t);
+        }
+      }
+    } else if (in_banks_needed <= avail_in) {
       Task t;
       t.top_slice = 0;
       t.bottom_slice = H - 1;
@@ -560,7 +598,7 @@ struct Conv2d::Impl {
 
     uint32_t con0 = CNA_CBUF_CON0_WEIGHT_BANK(t.weights_banks) |
                     CNA_CBUF_CON0_DATA_BANK(t.input_banks);
-    if (&t != &tasks.front() && reuse_weights) con0 |= CNA_CBUF_CON0_WEIGHT_REUSE(1);
+    if (!t.first_on_core && reuse_weights) con0 |= CNA_CBUF_CON0_WEIGHT_REUSE(1);
     emit(REG_CNA_CBUF_CON0, con0);
     emit(REG_CNA_DCOMP_REGNUM, 0);
     emit(REG_CNA_DCOMP_CTRL, 0);
@@ -832,17 +870,14 @@ struct Conv2d::Impl {
       out[i].enable_mask = 0xd | (fusedPool() ? 0x20u : 0u);
       out[i].int_mask = fusedPool() ? abi::kIntPpu : abi::kIntDpu;
       out[i].lut = rq.lut;
+      out[i].core = tasks[i].core;
     }
     return out;
   }
 
   void compile() {
     const auto cmds = commands();
-    detail::Chain chain = detail::buildChain(dev, core_mask, cmds);
-    regcmd = std::move(chain.regcmd);
-    taskbuf = std::move(chain.taskbuf);
-    lut_scratch = std::move(chain.scratch);
-    chain_count = chain.count;
+    chain = core == kAllCores ? detail::buildSteps(dev, {cmds}) : detail::buildChain(dev, core_mask, cmds);
     task_words.clear();
     patches.clear();
     size_t feature_words = 0;
@@ -871,14 +906,14 @@ struct Conv2d::Impl {
 
   /// Re-points every address word at the current bindings.
   void patchAddresses() {
-    auto* bytes = regcmd->as<uint8_t>();
+    auto* bytes = chain.regcmd->as<uint8_t>();
     for (const Patch& pt : patches) {
       uint64_t w;
       std::memcpy(&w, bytes + pt.byte_offset, 8);
       w = (w & ~(uint64_t(0xffffffffu) << 16)) | (uint64_t(baseOf(pt.role) + pt.extra) << 16);
       std::memcpy(bytes + pt.byte_offset, &w, 8);
     }
-    regcmd->syncToDevice();
+    chain.regcmd->syncToDevice();
   }
 
   void bind(Binding& b, const Buffer* buffer, size_t offset, size_t need, const char* what) {
@@ -895,7 +930,7 @@ struct Conv2d::Impl {
 
   void submit() {
     const auto t0 = std::chrono::steady_clock::now();
-    dev.submit(*taskbuf, chain_count, core_mask);
+    detail::runChain(dev, chain, core);
     last_npu_us =
         std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
     outputBuffer().syncFromDevice();
@@ -908,9 +943,12 @@ Conv2d::Conv2d(const Device& dev, const Conv2dDesc& desc, const uint8_t* weights
   Impl& p = *p_;
   p.d = desc;
   const Conv2dDesc& d = p.d;
-  if (core < 0 || core > 2) fail("core must be 0, 1 or 2");
-  p.core_mask = 1u << core;
+  if (core < 0 || core > kAllCores) fail("core must be 0, 1, 2 or kAllCores");
+  p.core = core;
+  p.core_mask = coreMaskOf(core);
+  p.parts = core == kAllCores ? 3 : 1;
   if (d.in_h <= 0 || d.in_w <= 0 || d.in_c <= 0 || d.out_c <= 0) fail("empty shape");
+  if (d.max_pool.enabled && core == kAllCores) fail("a fused max pool runs on one core");
   p.pix = d.pixels.enabled;
   if (p.pix) {
     p.pix_channels = unsigned(d.pixels.channels ? d.pixels.channels : d.in_c);
@@ -1105,12 +1143,10 @@ double Conv2d::lastNpuUs() const { return p_->last_npu_us; }
 
 std::vector<uint64_t> Conv2d::regcmdWords() const {
   std::vector<uint64_t> all;
-  const auto* bytes = p_->regcmd->as<const uint8_t>();
-  size_t off = 0;
-  for (uint32_t n : p_->task_words) {
-    const auto* w = reinterpret_cast<const uint64_t*>(bytes + off);
-    all.insert(all.end(), w, w + n);
-    off += alignUp(n * 8, 64);
+  const auto* bytes = p_->chain.regcmd->as<const uint8_t>();
+  for (size_t i = 0; i < p_->task_words.size(); ++i) {
+    const auto* w = reinterpret_cast<const uint64_t*>(bytes + p_->chain.list_offset[i]);
+    all.insert(all.end(), w, w + p_->task_words[i]);
   }
   return all;
 }

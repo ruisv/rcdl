@@ -10,7 +10,8 @@
 // --labels gives the class index of each, one per line, for top-1 / top-5.
 // --logits writes the dequantized outputs, float32, one row per image.
 // --repeat N runs the first image N more times for the timing.
-// --profile N times every layer on its own, N runs each. --profile-chain N
+// --core 3 splits every layer across all three NPU cores. --profile N
+// times every layer on its own, N runs each. --profile-chain N
 // times what each layer adds to the chain (N runs of every prefix).
 // --no-fuse keeps every max pool a layer of its own.
 #include <algorithm>
@@ -76,8 +77,10 @@ int main(int argc, char** argv) {
       for (int v; lf >> v;) labels.push_back(v);
     }
     std::FILE* lo = logits_path.empty() ? nullptr : std::fopen(logits_path.c_str(), "wb");
-    std::printf("%s: %d layers, %d NPU tasks in one submission, input %dx%d, %zu images\n", argv[1],
-                net.layerCount(), net.taskCount(), net.inputWidth(), net.inputHeight(), n);
+    std::printf("%s: %d layers, %d NPU tasks %s, input %dx%d, %zu images\n", argv[1],
+                net.layerCount(), net.taskCount(),
+                core == rcdl::npu::kAllCores ? "on all three cores, one job per layer" : "in one submission",
+                net.inputWidth(), net.inputHeight(), n);
 
     std::vector<uint8_t> img(img_bytes), first;
     size_t top1 = 0, top5 = 0;

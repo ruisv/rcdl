@@ -4,7 +4,7 @@
 // rcdl::npu (no librknnrt) and compares every output value with CPU
 // references. Exit status 0 = every case matched.
 //
-//   npu_conv_probe [--device /dev/dri/renderDN] [--core 0|1|2] [--iters N]
+//   npu_conv_probe [--device /dev/dri/renderDN] [--core 0|1|2|3] [--iters N]
 //                  [--case NAME] [--dump-regcmd] [--heap NAME|none]
 //
 // References, per output value:
@@ -468,7 +468,7 @@ bool runCase(const Device& dev, const Case& cs, int core, int iters, bool dump, 
       std::memcpy(map, in.data(), conv.inputBytes());
       shared->syncToDevice();
     } else {
-      shared = std::make_unique<rcdl::npu::Buffer>(dev, bytes, rcdl::npu::Buffer::kCacheable, 1u << core);
+      shared = std::make_unique<rcdl::npu::Buffer>(dev, bytes, rcdl::npu::Buffer::kCacheable, rcdl::npu::coreMaskOf(core));
       shared->syncToDevice();
       efd = shared->exportFd();
       // Write through the exported dma-buf, as a foreign producer would.
