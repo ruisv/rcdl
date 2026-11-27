@@ -86,7 +86,14 @@ def test_tail_weight_only_ever_completes_the_last_character():
     Whether a given clip needs it depends on the build: on an int16 BPU build of
     this model three of these four clips lost their last character without it, and
     on the fp16 NPU build all four fire their last token unaided. Both are correct
-    with it, which test_transcribes_the_samples_exactly checks."""
+    with it, which test_transcribes_the_samples_exactly checks.
+
+    One token fewer means one acoustic embedding fewer, and the decoder is not
+    autoregressive: it may drop the character anywhere, not only the last. The
+    float32 build (the open NPU backend runs all three graphs on the CPU) loses
+    one clip's last firing and reads '动植物保护工程' as '动植保护工程'. So the
+    check is that the transcript is the text with at most one character left
+    out."""
     cfg = rcdl.ParaformerConfig()
     cif = rcdl.CifConfig()
     cif.tail_threshold = 0.0
@@ -95,7 +102,8 @@ def test_tail_weight_only_ever_completes_the_last_character():
     for name, pcm, text in _clips():
         got = no_tail.transcribe(pcm).text
         print(f"  {name} without the tail: {got!r} (want {text!r})")
-        assert text.startswith(got) and len(got) >= len(text) - 1
+        assert len(got) >= len(text) - 1 and any(text[:k] + text[k + 1:] == got for k in range(len(text) + 1)), \
+            f"{got!r} is not {text!r} with at most one character left out"
 
 
 def test_int16_pcm_is_accepted(asr):

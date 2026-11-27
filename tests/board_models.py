@@ -79,3 +79,11 @@ COCO_NAMES = [
     "refrigerator", "book", "clock", "vase", "scissors", "teddy bear",
     "hair drier", "toothbrush",
 ]
+
+
+def open_backend(model_path):
+    """Whether rcdl.Engine(model_path) runs on the open NPU backend: an .rnpu
+    path, or RCDL_OPEN_NPU=1 with an .rnpu beside the .rknn."""
+    if model_path.endswith(".rnpu"):
+        return True
+    return os.environ.get("RCDL_OPEN_NPU") == "1" and os.path.isfile(os.path.splitext(model_path)[0] + ".rnpu")
