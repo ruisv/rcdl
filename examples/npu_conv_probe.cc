@@ -66,6 +66,8 @@ struct Case {
   int add = 0;             // fused addend with this zero point + 1 (0 = none)
   int act = 0;             // lookup-table activation: 2 sigmoid, 3 SiLU
   int big = 1;             // weight scales times this (activations past the table)
+  int kh = 0;              // kernel height when not k (k is the width)
+  int sy = 0;              // vertical stride when not stride
 };
 
 const Case kCases[] = {
@@ -149,6 +151,20 @@ const Case kCases[] = {
     {"pc_rgb_resnet_stem", 224, 224, 3, 64, 7, 2, 3, false, 0, 128, 60, false, 3, 0, 1, false, 2},
     {"rgb_dmabuf", 64, 64, 3, 16, 3, 2, 1, false, 0, 128, 60, false, 3, 0, 1, true},
     {"rgbx_640_dmabuf", 640, 640, 3, 16, 3, 2, 1, false, 0, 128, 60, false, 4, 0, 0, true},
+    // Non-square kernels and different strides across and down.
+    {"k2x3_s1x2", 40, 40, 32, 32, 3, 2, 1, false, 90, 125, 110, false, 0, 0, 0, false, 0, false, 0, 0, 1, 2, 1},
+    {"k5x3_s4x2", 64, 48, 32, 32, 3, 2, 1, false, 90, 125, 110, false, 0, 0, 0, false, 0, false, 0, 0, 1, 5, 4},
+    {"k1x3_s1", 20, 24, 48, 32, 3, 1, 1, false, 90, 125, 110, false, 0, 0, 0, false, 0, false, 0, 0, 1, 1, 0},
+    // Row packing (Conv2dDesc::pack_rows): the YOLOv8n narrow layers (the
+    // 16 -> 32 one stays plain), a narrow output under 16 channels, both
+    // sides narrow and strided, a multi-task one, an odd height (plain).
+    {"pack_16_16_160", 160, 160, 16, 16, 3, 1, 1, false, 90, 128, 20, false, 0, 0, 0, false, 1, false, 0, 3},
+    {"yolo_16_32_s2", 320, 320, 16, 32, 3, 2, 1, false, 90, 128, 20, false, 0, 0, 0, false, 1, false, 0, 3},
+    {"pack_16_16_s2", 64, 64, 16, 16, 3, 2, 1, false, 100, 140, 90},
+    {"pack_8_8", 32, 32, 8, 8, 3, 1, 1, false, 100, 140, 90, false, 0, 0, 0, false, 2},
+    {"pack_16_8_1x1", 40, 40, 16, 8, 1, 1, 0, false, 100, 140, 90},
+    {"pack_relu_rows", 200, 120, 16, 16, 3, 1, 1, false, 90, 125, 30, false, 0, 0, 0, false, 0, true},
+    {"pack_odd_h", 31, 32, 16, 16, 3, 1, 1, false, 100, 140, 90},
 };
 
 const float kImageNetMean[4] = {123.675f, 116.28f, 103.53f, 127.5f};
@@ -218,7 +234,7 @@ int makeHeapDmabuf(size_t size) {
 template <typename T, typename A = int64_t>
 std::vector<A> accumulate(const Conv2dDesc& d, const std::vector<T>& in,
                           const std::vector<uint8_t>& w, const std::vector<int32_t>& b) {
-  const int OH = d.outH(), OW = d.outW(), OC = d.out_c, C = d.in_c, K = d.kernel_h;
+  const int OH = d.outH(), OW = d.outW(), OC = d.out_c, C = d.in_c, KH = d.kernel_h, KW = d.kernel_w;
   const int izp = d.input.zero_point;
   std::vector<A> acc(size_t(OH) * OW * OC);
   for (int oy = 0; oy < OH; ++oy)
@@ -226,17 +242,17 @@ std::vector<A> accumulate(const Conv2dDesc& d, const std::vector<T>& in,
       for (int oc = 0; oc < OC; ++oc) {
         const int wzp = d.weight_zero_points.empty() ? d.weight.zero_point : d.weight_zero_points[oc];
         A s = A(b[oc]);
-        for (int ky = 0; ky < K; ++ky) {
-          const int iy = oy * d.stride - d.pad_top + ky;
+        for (int ky = 0; ky < KH; ++ky) {
+          const int iy = oy * d.strideH() - d.pad_top + ky;
           if (iy < 0 || iy >= d.in_h) continue;
-          for (int kx = 0; kx < K; ++kx) {
+          for (int kx = 0; kx < KW; ++kx) {
             const int ix = ox * d.stride - d.pad_left + kx;
             if (ix < 0 || ix >= d.in_w) continue;
             const T* px = &in[(size_t(iy) * d.in_w + ix) * C];
             if (d.depthwise) {
-              s += A(px[oc] - izp) * (w[(size_t(ky) * K + kx) * C + oc] - wzp);
+              s += A(px[oc] - izp) * (w[(size_t(ky) * KW + kx) * C + oc] - wzp);
             } else {
-              const uint8_t* wk = &w[((size_t(oc) * K + ky) * K + kx) * C];
+              const uint8_t* wk = &w[((size_t(oc) * KH + ky) * KW + kx) * C];
               for (int ic = 0; ic < C; ++ic) s += A(px[ic] - izp) * (wk[ic] - wzp);
             }
           }
@@ -253,14 +269,20 @@ struct Ref {
   std::vector<int64_t> acc;
 };
 
+bool g_pack = true;  // --no-pack: Conv2dDesc::pack_rows off
+
 bool runCase(const Device& dev, const Case& cs, int core, int iters, bool dump, bool diag) {
   Conv2dDesc d;
   d.in_h = cs.h;
   d.in_w = cs.w;
   d.in_c = cs.c;
   d.out_c = cs.depthwise ? cs.c : cs.oc;
-  d.kernel_h = d.kernel_w = cs.k;
+  const int kh = cs.kh ? cs.kh : cs.k;
+  d.kernel_h = kh;
+  d.kernel_w = cs.k;
   d.stride = cs.stride;
+  d.stride_h = cs.sy;
+  d.pack_rows = g_pack;
   d.pad_top = d.pad_bottom = d.pad_left = d.pad_right = cs.pad;
   d.depthwise = cs.depthwise;
   d.input = {0.05f, cs.izp};
@@ -304,7 +326,7 @@ bool runCase(const Device& dev, const Case& cs, int core, int iters, bool dump, 
     qf.assign(in.begin(), in.end());
   }
 
-  const size_t wcount = cs.depthwise ? size_t(cs.k) * cs.k * cs.c : size_t(d.out_c) * cs.k * cs.k * cs.c;
+  const size_t wcount = cs.depthwise ? size_t(kh) * cs.k * cs.c : size_t(d.out_c) * kh * cs.k * cs.c;
   std::vector<uint8_t> w(wcount);
   std::uniform_int_distribution<int> wd(std::max(0, cs.wzp - 60), std::min(255, cs.wzp + 60));
   for (auto& v : w) v = uint8_t(wd(rng));
@@ -320,7 +342,7 @@ bool runCase(const Device& dev, const Case& cs, int core, int iters, bool dump, 
     if (cs.perch == 2) {
       d.weight_zero_points.resize(d.out_c);
       for (auto& v : d.weight_zero_points) v = zd(rng);
-      const int per = cs.depthwise ? 1 : cs.k * cs.k * cs.c;
+      const int per = cs.depthwise ? 1 : kh * cs.k * cs.c;
       for (size_t i = 0; i < w.size(); ++i) {
         const int oc = cs.depthwise ? int(i % cs.c) : int(i / per);
         std::uniform_int_distribution<int> wz(std::max(0, d.weight_zero_points[oc] - 60),
@@ -494,6 +516,17 @@ bool runCase(const Device& dev, const Case& cs, int core, int iters, bool dump, 
     conv.run(in.data(), out2.data());
   }
   const bool deterministic = out == out2;
+  // A row-packed convolution must give exactly what the plain one gives.
+  const bool packed = conv.inputRowPack() > 1 || conv.outputRowPack() > 1;
+  size_t plain_diff = 0;
+  if (packed) {
+    Conv2dDesc pd = d;
+    pd.pack_rows = false;
+    Conv2d plain(dev, pd, w.data(), bias.data(), core);
+    std::vector<uint8_t> ref(n_out);
+    plain.run(in.data(), ref.data());
+    for (size_t i = 0; i < n_out; ++i) plain_diff += out[i] != ref[i];
+  }
 
   // Every reference goes to the BS stage's output: the accumulator shifted
   // down by the truncation and, per channel, multiplied with a floor or a
@@ -655,12 +688,21 @@ bool runCase(const Device& dev, const Case& cs, int core, int iters, bool dump, 
         matched += refs[r].name + (refs[r].name.empty() ? "" : "+") + fin[k];
       }
   const size_t float_tol = cs.pix ? 2 : 1;
-  const bool pass = exact && worst_float <= float_tol && deterministic;
+  const bool pass = exact && worst_float <= float_tol && deterministic && plain_diff == 0;
   if (cs.act) std::printf("[bn %u>>%u] ", rq.bn_mul, rq.bn_shift);
-  std::printf("%-15s %4dx%-4d c%-3d->%-3d k%d s%d p%d%s%s  tasks %-3d  rq %u>>%u%+d t%u  ", cs.name, cs.h,
-              cs.w, cs.c, d.out_c, cs.k, cs.stride, cs.pad, cs.depthwise ? " dw" : "",
-              cs.pix ? (cs.pix == 4 ? " px4" : " px3") : "", conv.taskCount(), rq.scale, rq.shift,
-              rq.offset, rq.truncate);
+  char geo[48], pack[64] = "";
+  if (kh == cs.k && d.strideH() == cs.stride)
+    std::snprintf(geo, sizeof geo, "k%d s%d", cs.k, cs.stride);
+  else
+    std::snprintf(geo, sizeof geo, "k%dx%d s%dx%d", kh, cs.k, d.strideH(), cs.stride);
+  if (conv.inputRowPack() > 1 || conv.outputRowPack() > 1) {
+    const Conv2dDesc& n = conv.npuDesc();
+    std::snprintf(pack, sizeof pack, " pack%d:%d(k%dx%d s%d)", conv.inputRowPack(), conv.outputRowPack(), n.kernel_h,
+                  n.kernel_w, n.strideH());
+  }
+  std::printf("%-15s %4dx%-4d c%-3d->%-3d %s p%d%s%s%s  tasks %-3d  rq %u>>%u%+d t%u  ", cs.name, cs.h, cs.w, cs.c,
+              d.out_c, geo, cs.pad, cs.depthwise ? " dw" : "", cs.pix ? (cs.pix == 4 ? " px4" : " px3") : "", pack,
+              conv.taskCount(), rq.scale, rq.shift, rq.offset, rq.truncate);
   if (exact) {
     std::printf("exact (%s)", matched.c_str());
   } else {
@@ -670,6 +712,7 @@ bool runCase(const Device& dev, const Case& cs, int core, int iters, bool dump, 
                   mis[r][1]);
     std::printf(" / %zu", n_out);
   }
+  if (packed) std::printf("  %s", plain_diff ? "PACKED != PLAIN" : "== plain");
   std::printf("  |npu-float|<=%zu  sat %.1f%%  %s%s", worst_float, 100.0 * double(saturated) / double(n_out),
               deterministic ? "" : "NONDETERMINISTIC ", pass ? "PASS" : "FAIL");
   if (iters > 0) std::printf("  npu %.0f us (min %.0f), run %.0f us", npu_us, npu_min, wall_us);
@@ -759,9 +802,10 @@ int main(int argc, char** argv) {
     else if (a == "--dump-regcmd") dump = true;
     else if (a == "--diag") diag = true;
     else if (a == "--heap") g_heap = next();
+    else if (a == "--no-pack") g_pack = false;
     else {
       std::fprintf(stderr, "usage: %s [--device PATH] [--core N] [--iters N] [--case NAME] [--dump-regcmd] "
-                   "[--heap NAME|none]\n",
+                   "[--heap NAME|none] [--no-pack]\n",
                    argv[0]);
       return 2;
     }

@@ -5,6 +5,7 @@
 //
 //   npu_classify model.rnpu images.u8 [--labels labels.txt] [--logits out.f32]
 //                [--count N] [--core N] [--repeat N] [--profile N] [--profile-chain N] [--no-fuse]
+//                [--no-pack]
 //
 // images.u8 holds RGB888 images at the model's input size, back to back.
 // --labels gives the class index of each, one per line, for top-1 / top-5.
@@ -13,7 +14,8 @@
 // --core 3 splits every layer across all three NPU cores. --profile N
 // times every layer on its own, N runs each. --profile-chain N
 // times what each layer adds to the chain (N runs of every prefix).
-// --no-fuse keeps every max pool a layer of its own.
+// --no-fuse keeps every max pool a layer of its own. --no-pack keeps the
+// narrow layers plain (Conv2dDesc::pack_rows off).
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -35,11 +37,11 @@ int main(int argc, char** argv) {
   }
   std::string labels_path, logits_path;
   int count = -1, core = 0, repeat = 0, profile = 0, profile_chain = 0;
-  bool fuse = true;
+  bool fuse = true, pack = true;
   for (int i = 3; i < argc; i += 2) {
     const std::string a = argv[i];
-    if (a == "--no-fuse") {
-      fuse = false;
+    if (a == "--no-fuse" || a == "--no-pack") {
+      (a == "--no-fuse" ? fuse : pack) = false;
       --i;
       continue;
     }
@@ -61,7 +63,7 @@ int main(int argc, char** argv) {
   }
   try {
     rcdl::npu::Device dev = rcdl::npu::Device::open();
-    rcdl::npu::Network net(dev, argv[1], core, fuse);
+    rcdl::npu::Network net(dev, argv[1], core, fuse, pack);
     const size_t img_bytes = size_t(net.inputHeight()) * net.inputWidth() * 3;
     std::ifstream f(argv[2], std::ios::binary | std::ios::ate);
     if (!f) {

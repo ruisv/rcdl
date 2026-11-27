@@ -27,8 +27,10 @@ class Network {
   /// (TaskCommands::share).
   /// With `fuse`, a max pool that alone reads a convolution's output runs in
   /// that convolution's task (on the output as it leaves the DPU) whenever
-  /// the convolution fits in one task on one core.
-  Network(const Device& dev, const std::string& path, int core = 0, bool fuse = true);
+  /// the convolution fits in one task on one core. With `pack_rows`, the
+  /// convolutions with a narrow output pack two rows into 32 channels
+  /// (Conv2dDesc::pack_rows); false keeps every layer plain, for comparison.
+  Network(const Device& dev, const std::string& path, int core = 0, bool fuse = true, bool pack_rows = true);
   ~Network();
   Network(Network&&) noexcept;
   Network& operator=(Network&&) noexcept;

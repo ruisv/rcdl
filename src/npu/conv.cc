@@ -26,7 +26,9 @@
 // shape-specific workarounds Mesa carries for single MobileNet layers are not
 // ported; no spare weight bank is reserved. Image (pixel) input, which reads
 // interleaved 8-bit pixels and normalises them in the input converter, is
-// RCDL's own, from the vendor runtime's register programming and measurement.
+// RCDL's own, from the vendor runtime's register programming and measurement,
+// as are non-square kernels with separate strides across and down, the
+// splitting across the three cores, and the row packing of narrow layers.
 #include "rcdl/npu/conv.h"
 
 #include <algorithm>
@@ -61,6 +63,7 @@ constexpr unsigned kAtomicK = 16;
 
 unsigned alignUp(unsigned v, unsigned a) { return (v + a - 1) / a * a; }
 unsigned divUp(unsigned v, unsigned d) { return (v + d - 1) / d; }
+int floorDiv(int a, int b) { return a >= 0 ? a / b : -((-a + b - 1) / b); }
 
 /// Bytes of one feature row in the NPU layout ([C/16][H][W][16]).
 unsigned lineBytes(unsigned width) { return width * kAtomicK; }
@@ -83,7 +86,9 @@ struct Task {
 
 struct Conv2d::Impl {
   Device dev;
-  Conv2dDesc d;
+  Conv2dDesc user;  // the convolution as asked for (desc())
+  Conv2dDesc d;     // the one the NPU runs: `user`, or its row-packed equivalent
+  unsigned pack_in = 1, pack_out = 1;  // tensor rows per NPU row of the input / output
   int core = 0;  // 0..2, or kAllCores
   uint32_t core_mask = 1;
   unsigned parts = 1;  // row bands, one per core
@@ -166,18 +171,102 @@ struct Conv2d::Impl {
     const FusedMaxPool& m = d.max_pool;
     return (d.outW() + m.pad_left + m.pad_right - m.kernel) / m.stride + 1;
   }
-  int finalH() const { return fusedPool() ? poolH() : d.outH(); }
-  int finalW() const { return fusedPool() ? poolW() : d.outW(); }
-  /// The convolution's own output in the NPU layout (an addend's size).
+  int finalH() const { return fusedPool() ? poolH() : user.outH(); }
+  int finalW() const { return fusedPool() ? poolW() : user.outW(); }
+  /// The convolution's own output in the NPU layout (an addend's size). A
+  /// packed output is one 16-channel surface; otherwise the DPU writes
+  /// whole groups of 32 channels.
   size_t convOutBytes() const {
-    return size_t(alignUp(out_c_aligned, kFeatureAtomic)) * d.outH() * d.outW();
+    if (pack_out > 1) return size_t(kFeatureAtomic) * user.outH() * user.outW();
+    return size_t(alignUp(out_c_aligned, kFeatureAtomic)) * user.outH() * user.outW();
   }
   size_t outputBytes() const {
+    if (!fusedPool()) return convOutBytes();
     return size_t(alignUp(out_c_aligned, kFeatureAtomic)) * finalH() * finalW();
   }
+  /// Input channels of `user` padded to the feature atomic (its memory layout).
+  unsigned userInAligned() const {
+    return alignUp(std::max<unsigned>(user.in_c, kFeatureAtomic), kFeatureAtomic);
+  }
   size_t inputBytes() const {
-    return pix ? size_t(d.in_h) * pix_stride * pix_channels
-               : size_t(in_c_aligned) * d.in_h * d.in_w;
+    return pix ? size_t(user.in_h) * pix_stride * pix_channels
+               : size_t(userInAligned()) * user.in_h * user.in_w;
+  }
+
+  // ---- row packing (Conv2dDesc::pack_rows) --------------------------------
+  // A tensor of at most 16 channels is one channel surface, rows W * 16
+  // bytes apart. Read with a line stride of P rows and a surface stride of
+  // one row, it is a tensor of 16 * P channels and H / P rows: channel
+  // 16 * j + c of packed row r is channel c of row P * r + j. With the input
+  // packed by pi rows and the output by po, output row po * y' + i of the
+  // convolution reads input rows (po * y' + i) * sy + dy - pt, which is
+  // packed row y' * S + dy' - P' with S = po * sy / pi and
+  //   dy = pi * (dy' - P') + j - i * sy + pt.
+  // So packed kernel o' = 16 * i + o, channel c' = 16 * j + c, tap (dy', dx)
+  // holds the original tap (dy, dx) where 0 <= dy < kh, and the weight zero
+  // point (no contribution) elsewhere. Packed padding rows are padding rows
+  // of the original: the pad value is the same.
+
+  /// Sets `d` to the row-packed equivalent of `user`, and fills its weights
+  /// (OHWI) and biases. False (d stays `user`) when packing does not apply.
+  bool packRows(const uint8_t* w, const int32_t* b, std::vector<uint8_t>& pw, std::vector<int32_t>& pb) {
+    const Conv2dDesc& u = user;
+    if (!u.pack_rows || u.depthwise || u.add || u.max_pool.enabled) return false;
+    const int sy = u.strideH(), kh = u.kernel_h, kw = u.kernel_w, pt = u.pad_top;
+    // The output decides: a narrow output halves the DPU's work, and a
+    // narrow input packed with it keeps the convolution engine on 32
+    // channels. An input packed on its own does not pay (measured, 16 -> 32
+    // stride 2 with SiLU: the DPU's output is the bound either way).
+    if (u.out_c > 16 || u.outH() % 2 != 0) return false;
+    const int po = 2;
+    const int pi = !u.pixels.enabled && u.in_c <= 16 && u.in_h % 2 == 0 ? 2 : 1;
+    Conv2dDesc e = u;
+    const int S = po * sy / pi, P = (pt + pi - 1) / pi;  // packed stride and top padding
+    const int hi = floorDiv((po - 1) * sy + kh - 1 - pt, pi);
+    const int KH = hi + P + 1;
+    const int OH = u.outH() / po, H = u.in_h / pi;
+    e.in_h = H;
+    e.in_c = pi == 2 ? 32 : u.in_c;
+    e.out_c = 32;
+    e.kernel_h = KH;
+    e.stride_h = S;
+    e.pad_top = P;
+    e.pad_bottom = std::max(0, (OH - 1) * S + KH - H - P);
+    if (S > 7 || KH > 16 || P > 15 || e.pad_bottom > 15 || e.outH() != OH || e.outW() != u.outW()) return false;
+    const int IC = u.in_c, OC = u.out_c, IC2 = e.in_c, OC2 = e.out_c;
+    // Packed output channel o2 is channel o2 % 16 of row i = o2 / 16; past
+    // out_c (fewer than 16 channels) a dead channel, computed like channel
+    // 0 with no weights.
+    auto live = [&](int o2) { return o2 % 16 < OC; };
+    auto src = [&](int o2) { return live(o2) ? o2 % 16 : 0; };
+    if (!u.weight_scales.empty()) {
+      e.weight_scales.resize(size_t(OC2));
+      for (int o2 = 0; o2 < OC2; ++o2) e.weight_scales[size_t(o2)] = u.weight_scales[size_t(src(o2))];
+    }
+    if (!u.weight_zero_points.empty()) {
+      e.weight_zero_points.resize(size_t(OC2));
+      for (int o2 = 0; o2 < OC2; ++o2) e.weight_zero_points[size_t(o2)] = u.weight_zero_points[size_t(src(o2))];
+    }
+    pw.assign(size_t(OC2) * KH * kw * IC2, 0);
+    pb.assign(size_t(OC2), 0);
+    for (int o2 = 0; o2 < OC2; ++o2) {
+      const int i = o2 / 16, o = src(o2);
+      const uint8_t zp = uint8_t(u.weight_zero_points.empty() ? u.weight.zero_point : u.weight_zero_points[size_t(o)]);
+      if (live(o2) && b) pb[size_t(o2)] = b[o];
+      for (int dy2 = 0; dy2 < KH; ++dy2)
+        for (int dx = 0; dx < kw; ++dx)
+          for (int c2 = 0; c2 < IC2; ++c2) {
+            const int j = pi == 2 ? c2 / 16 : 0, c = pi == 2 ? c2 % 16 : c2;
+            const int dy = pi * (dy2 - P) + j - i * sy + pt;
+            const bool tap = live(o2) && c < IC && dy >= 0 && dy < kh;
+            pw[((size_t(o2) * KH + dy2) * kw + dx) * IC2 + c2] =
+                tap ? w[((size_t(o) * kh + dy) * kw + dx) * IC + c] : zp;
+          }
+    }
+    d = e;
+    pack_in = unsigned(pi);
+    pack_out = unsigned(po);
+    return true;
   }
 
   // ---- tiling (rkt_task.c) ----------------------------------------------
@@ -218,14 +307,15 @@ struct Conv2d::Impl {
   /// Fills in a task's sizes and offsets from its input rows and padding;
   /// `out_row` is its first output row.
   void finishTask(Task& t, unsigned out_row) const {
-    const unsigned s = d.stride, kh = d.kernel_h, H = d.in_h;
+    const unsigned sx = d.stride, sy = d.strideH(), kh = d.kernel_h, H = d.in_h;
     t.bottom_slice = std::min(t.bottom_slice, H - 1);
     t.input_height = t.bottom_slice - t.top_slice + 1;
-    t.output_width = (d.in_w + t.pad_left + t.pad_right - d.kernel_w) / s + 1;
-    t.output_height = (t.input_height + t.pad_top + t.pad_bottom - kh) / s + 1;
+    t.output_width = (d.in_w + t.pad_left + t.pad_right - d.kernel_w) / sx + 1;
+    t.output_height = (t.input_height + t.pad_top + t.pad_bottom - kh) / sy + 1;
     t.atomic_count = t.output_width * t.output_height;
-    t.input_offset = pix ? pix_stride * pix_channels * t.top_slice : lineBytes(d.in_w) * t.top_slice;
-    t.output_offset = lineBytes(d.outW()) * out_row;
+    // Packed rows start every pack_in / pack_out rows of the tensors.
+    t.input_offset = pix ? pix_stride * pix_channels * t.top_slice : lineBytes(d.in_w) * t.top_slice * pack_in;
+    t.output_offset = lineBytes(d.outW()) * out_row * pack_out;
   }
 
   /// The whole output in tasks of as many input rows as the convolution
@@ -249,7 +339,7 @@ struct Conv2d::Impl {
     }
     const unsigned avail_in = kCbufBanks - min_w;
     const unsigned avail_w = min_w;
-    const unsigned kh = d.kernel_h, s = d.stride, H = d.in_h;
+    const unsigned kh = d.kernel_h, s = d.strideH(), H = d.in_h;
     std::vector<Task> ts;
 
     if (in_banks_needed <= avail_in) {
@@ -367,7 +457,7 @@ struct Conv2d::Impl {
       // core b computing band b, each band in as many tasks as the
       // convolution buffer needs. A task reads the input rows its outputs'
       // windows cover, padding only where those reach past the input.
-      const unsigned OH = unsigned(d.outH()), H = d.in_h, kh = d.kernel_h, s = d.stride;
+      const unsigned OH = unsigned(d.outH()), H = d.in_h, kh = d.kernel_h, s = d.strideH();
       const unsigned eps = entriesPerSlice();
       const unsigned in_banks_needed = inputBanks();
       const unsigned w_banks_needed = weightBanks(kernels);
@@ -662,12 +752,27 @@ struct Conv2d::Impl {
     auto emit = [&](uint32_t reg, uint32_t value) { raw(targetOf(reg) + 1, reg, value); };
 
     const unsigned W = d.in_w, H = d.in_h;
-    const unsigned line_stride = lineBytes(W) / 4;
-    // Negative for inputs under 4 rows; the field is 28 bits, two's
-    // complement (the vendor runtime writes 0x0ffffffd for a 1x1 input).
+    // The feature DMA reads lines in groups of four, contiguous within a
+    // group: LINE_STRIDE (16-byte units) is the stride from one group to
+    // the next, and SURF_STRIDE the distance from the end of a surface's
+    // first group to the next surface, so 4 lines short of the surface
+    // (negative for inputs under 4 rows; the field is 28 bits, two's
+    // complement: the vendor runtime writes 0x0ffffffd for a 1x1 input).
+    // A packed input's lines are two rows apart: with GROUP_LINE_OFF the
+    // DMA takes each line on its own, LINE_STRIDE becomes the line stride
+    // and SURF_STRIDE counts from the end of the first line (the vendor
+    // runtime's mode for a narrower window of a tensor). Its surfaces are
+    // one row apart: SURF_STRIDE 0.
+    const bool line_off = pack_in > 1;
+    const unsigned line_stride = line_off ? W * pack_in : 4 * W;
     const uint32_t surf_stride =
-        uint32_t(int32_t(std::floor(double(line_stride) * (double(H) / 4 - 1)))) & 0x0fffffffu;
-    const unsigned out_surf_stride = d.outW() * d.outH();
+        uint32_t(line_off ? 0 : int32_t(W * H) - int32_t(4 * W)) & 0x0fffffffu;
+    // The DPU's output: a packed one writes its second 16-channel surface
+    // one tensor row down, and skips that row after each line (the notch).
+    const unsigned out_surf_stride = pack_out > 1 ? d.outW() : d.outW() * d.outH();
+    const uint32_t out_notch = pack_out > 1 ? DPU_DATA_CUBE_NOTCH_ADDR_NOTCH_ADDR_1(d.outW()) |
+                                                  DPU_DATA_CUBE_NOTCH_ADDR_NOTCH_ADDR_0(d.outW())
+                                            : 0;
     // CBUF space one input row takes, in 4-atomic (64-byte) units. A pixel
     // whose feature-atomic count is 3 mod 4 is padded by one atomic (measured
     // on RK3588: 48, 112 and 176 channels need it, 80 and 96 must not have
@@ -676,7 +781,7 @@ struct Conv2d::Impl {
     if (atomics % 4 == 3) ++atomics;
     // Pixel input: the whole task's pixels, one cell each (vendor runtime).
     const unsigned data_entries = pix ? t.input_height * pix_stride : divUp(W * atomics, 4);
-    const unsigned surfaces_per_row = d.outW() * d.outH() * 2 * (d.depthwise ? 2 : 1);
+    const unsigned surfaces_per_row = out_surf_stride * 2 * (d.depthwise ? 2 : 1);
     const uint32_t in_addr = inputBase() + t.input_offset;
     // With a fused pool the DPU does not write memory (OUTPUT_MODE 1); its
     // address register still holds a valid one.
@@ -697,10 +802,11 @@ struct Conv2d::Impl {
     emit(REG_CNA_DCOMP_REGNUM, 0);
     emit(REG_CNA_DCOMP_CTRL, 0);
     // Pixel input: ARGB_IN 10 = 3 bytes per pixel, 11 = 4 (8 would be 1).
-    const uint32_t con1 =
+    uint32_t con1 =
         pix ? CNA_CONV_CON1_NONALIGN_DMA(1) | CNA_CONV_CON1_GROUP_LINE_OFF(1) |
                   CNA_CONV_CON1_ARGB_IN(pix_channels == 4 ? 11 : 10)
             : d.depthwise ? CNA_CONV_CON1_CONV_MODE(3) : 0;
+    if (line_off) con1 |= CNA_CONV_CON1_GROUP_LINE_OFF(1);
     emit(REG_CNA_CONV_CON1, con1);
     emit(REG_DPU_S_POINTER, DPU_S_POINTER_POINTER_PP_MODE(1) | DPU_S_POINTER_EXECUTER_PP_EN(1) |
                                 DPU_S_POINTER_POINTER_PP_EN(1));
@@ -709,9 +815,9 @@ struct Conv2d::Impl {
                                           DPU_RDMA_RDMA_S_POINTER_POINTER_PP_EN(1));
     emit(REG_CNA_CONV_CON1, con1);
     emit(REG_CNA_CONV_CON2,
-         CNA_CONV_CON2_FEATURE_GRAINS(pix ? t.input_height : 50 + d.stride + 1));
+         CNA_CONV_CON2_FEATURE_GRAINS(pix ? t.input_height : 50 + d.strideH() + 1));
     emit(REG_CNA_CONV_CON3,
-         CNA_CONV_CON3_CONV_X_STRIDE(d.stride) | CNA_CONV_CON3_CONV_Y_STRIDE(d.stride));
+         CNA_CONV_CON3_CONV_X_STRIDE(d.stride) | CNA_CONV_CON3_CONV_Y_STRIDE(d.strideH()));
     // Pixel input: the buffer width must be the memory stride (rows are
     // addressed by it); DMA_WIDTH below is the image width.
     emit(REG_CNA_DATA_SIZE0, CNA_DATA_SIZE0_DATAIN_WIDTH(pix ? pix_stride : W) |
@@ -809,7 +915,7 @@ struct Conv2d::Impl {
     emit(REG_DPU_DST_SURF_STRIDE, DPU_DST_SURF_STRIDE_DST_SURF_STRIDE(out_surf_stride));
     emit(REG_DPU_DATA_CUBE_WIDTH, DPU_DATA_CUBE_WIDTH_WIDTH(t.output_width - 1));
     emit(REG_DPU_DATA_CUBE_HEIGHT, DPU_DATA_CUBE_HEIGHT_HEIGHT(t.output_height - 1));
-    emit(REG_DPU_DATA_CUBE_NOTCH_ADDR, 0);
+    emit(REG_DPU_DATA_CUBE_NOTCH_ADDR, out_notch);
     emit(REG_DPU_DATA_CUBE_CHANNEL, DPU_DATA_CUBE_CHANNEL_ORIG_CHANNEL(kn - 1) |
                                         DPU_DATA_CUBE_CHANNEL_CHANNEL(t_oc_aligned - 1));
     // BS stage: + bias, then (per channel) * mul >> 14 and + (128 - w_zp)
@@ -1037,8 +1143,8 @@ Conv2d::Conv2d(const Device& dev, const Conv2dDesc& desc, const uint8_t* weights
                const int32_t* bias, int core)
     : p_(std::make_unique<Impl>(dev)) {
   Impl& p = *p_;
-  p.d = desc;
-  const Conv2dDesc& d = p.d;
+  p.user = p.d = desc;
+  const Conv2dDesc& d = p.user;
   if (core < 0 || core > kAllCores) fail("core must be 0, 1, 2 or kAllCores");
   p.core = core;
   p.core_mask = coreMaskOf(core);
@@ -1064,8 +1170,8 @@ Conv2d::Conv2d(const Device& dev, const Conv2dDesc& desc, const uint8_t* weights
   } else if (d.in_c < 2) {
     fail("single-channel input is not supported yet");
   }
-  if (d.kernel_h != d.kernel_w) fail("non-square kernels are not supported yet");
-  if (d.stride < 1 || d.stride > 7) fail("stride must be 1..7");
+  if (d.kernel_h < 1 || d.kernel_w < 1 || d.kernel_h > 16 || d.kernel_w > 16) fail("kernel sides must be 1..16");
+  if (d.stride < 1 || d.stride > 7 || d.strideH() < 1 || d.strideH() > 7) fail("strides must be 1..7");
   if (d.depthwise && d.in_c != d.out_c) fail("depthwise needs out_c == in_c");
   if (d.outH() <= 0 || d.outW() <= 0) fail("kernel larger than the padded input");
   for (const QuantParam* q : {&d.input, &d.weight, &d.output})
@@ -1088,13 +1194,21 @@ Conv2d::Conv2d(const Device& dev, const Conv2dDesc& desc, const uint8_t* weights
   if (d.add && (d.addend.zero_point < 0 || d.addend.zero_point > 255 || !(d.addend.scale > 0)))
     fail("the addend's zero point must be 0..255 and its scale positive");
 
-  p.in_c_aligned = alignUp(std::max<unsigned>(d.in_c, kFeatureAtomic), kFeatureAtomic);
-  p.out_c_aligned = alignUp(std::max<unsigned>(d.out_c, 32), 32);
-  if (d.depthwise) {
-    if (d.out_c <= 32) p.out_c_aligned *= 2;
+  // From here on the convolution the NPU runs (packed or not).
+  std::vector<uint8_t> packed_w;
+  std::vector<int32_t> packed_b;
+  if (p.packRows(weights, bias, packed_w, packed_b)) {
+    weights = packed_w.data();
+    bias = packed_b.data();
+  }
+  const Conv2dDesc& n = p.d;
+  p.in_c_aligned = alignUp(std::max<unsigned>(n.in_c, kFeatureAtomic), kFeatureAtomic);
+  p.out_c_aligned = alignUp(std::max<unsigned>(n.out_c, 32), 32);
+  if (n.depthwise) {
+    if (n.out_c <= 32) p.out_c_aligned *= 2;
     p.out_c_aligned = alignUp(p.out_c_aligned, 64);
   }
-  p.kernels = d.depthwise ? 1 : alignUp(d.out_c, 2);
+  p.kernels = n.depthwise ? 1 : alignUp(n.out_c, 2);
 
   if (d.max_pool.enabled) {
     const FusedMaxPool& m = d.max_pool;
@@ -1137,7 +1251,7 @@ Conv2d& Conv2d::operator=(Conv2d&&) noexcept = default;
 
 void Conv2d::run(const uint8_t* in, uint8_t* out) {
   Impl& p = *p_;
-  const Conv2dDesc& d = p.d;
+  const Conv2dDesc& d = p.user;
   if (p.bound_in.buffer) bindInput(nullptr);
   const unsigned H = d.in_h, W = d.in_w, C = d.in_c;
   if (p.pix) {
@@ -1148,7 +1262,7 @@ void Conv2d::run(const uint8_t* in, uint8_t* out) {
     // the zero point so they contribute nothing.
     int8_t* dst = p.input->as<int8_t>();
     const int8_t pad = int8_t(d.input.zero_point - 0x80);
-    for (unsigned g = 0; g < p.in_c_aligned / kFeatureAtomic; ++g)
+    for (unsigned g = 0; g < p.userInAligned() / kFeatureAtomic; ++g)
       for (unsigned y = 0; y < H; ++y)
         for (unsigned x = 0; x < W; ++x) {
           const uint8_t* src = in + (size_t(y) * W + x) * C;
@@ -1179,7 +1293,7 @@ void Conv2d::bindAddend(const Buffer* buffer, size_t offset) {
 
 void Conv2d::setAddend(const uint8_t* a) {
   Impl& p = *p_;
-  const Conv2dDesc& d = p.d;
+  const Conv2dDesc& d = p.user;
   if (!d.add) fail("setAddend on a convolution without add");
   const unsigned OH = d.outH(), OW = d.outW(), OC = d.out_c;
   int8_t* dst = p.addend->as<int8_t>();
@@ -1211,7 +1325,7 @@ size_t Conv2d::inputBytes() const { return p_->inputBytes(); }
 
 void Conv2d::readOutput(uint8_t* out) const {
   const Impl& p = *p_;
-  const Conv2dDesc& d = p.d;
+  const Conv2dDesc& d = p.user;
   const int8_t* base = p.outputBuffer().as<int8_t>();
   if (!base) fail("the output buffer has no CPU mapping");
   const int8_t* raw = base + p.bound_out.offset;
@@ -1226,7 +1340,10 @@ void Conv2d::readOutput(uint8_t* out) const {
     }
 }
 
-const Conv2dDesc& Conv2d::desc() const { return p_->d; }
+const Conv2dDesc& Conv2d::desc() const { return p_->user; }
+const Conv2dDesc& Conv2d::npuDesc() const { return p_->d; }
+int Conv2d::inputRowPack() const { return int(p_->pack_in); }
+int Conv2d::outputRowPack() const { return int(p_->pack_out); }
 const Requant& Conv2d::requant() const { return p_->rq; }
 const PixelConvert& Conv2d::pixelConvert() const { return p_->pc; }
 const LutTable& Conv2d::lutTable() const {

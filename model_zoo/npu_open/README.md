@@ -122,8 +122,15 @@ expected box distance from the 16-bin distribution, class-wise NMS at IoU
 0.7, at most 300 boxes, confidence 0.001.
 
 The network runs as 77 layers: 66 convolutions, 6 additions, 3 max pools
-and 2 upsamplings. On the NPU that is one submission of 165 tasks.
+and 2 upsamplings. On the NPU that is one submission of 162 tasks.
 librknnrt runs the same network as 50 submissions.
+
+- The layers with a 16-channel output pack two rows into 32 channels: the
+  NPU computes 32 channels at a time, and a 16-channel tensor read two rows
+  per line is a 32-channel tensor of half the height. The stem runs as a
+  5×3 kernel with a vertical stride of 4, the C2f bottleneck's 3×3
+  16→16 layers as 32→32. The DPU writes half as many rows, and those layers
+  take 45% less time.
 
 - SiLU runs in the DPU's lookup table, in the same task as its convolution.
   Ultralytics' activation is Sigmoid followed by Mul; the compiler fuses the
@@ -143,16 +150,17 @@ librknnrt runs the same network as 50 submissions.
   images clips the confident scores a detector ranks by.
 
 Measured on an RK3588S board, vendor kernel, rknpu driver 0.9.8, NPU core 0
-fixed at 1 GHz, CPU governor `performance`. NPU time is one image run 300
-times. librknnrt runs RCDL's `yolov8n_rk3588.rknn` (rknn-toolkit2 2.3.2, int8,
-calibrated the rknn_model_zoo way), timed around `rknn_run`.
+fixed at 1 GHz, DDR fixed at 2112 MHz, CPU governor `performance`. NPU time
+is one image run 300 times. librknnrt runs RCDL's `yolov8n_rk3588.rknn`
+(rknn-toolkit2 2.3.2, int8, calibrated the rknn_model_zoo way), timed around
+`rknn_run`.
 
 | | mAP50-95 | mAP50 | NPU time per image |
 |---|---|---|---|
 | float, onnxruntime | 0.4001 | 0.5540 | — |
-| **int8, open NPU backend (percentile calibration)** | **0.3998** | **0.5522** | **12.6 ms** (min 12.3) |
+| **int8, open NPU backend (percentile calibration)** | **0.3998** | **0.5522** | **11.0 ms** (min 11.0) |
 | int8, open NPU backend (MinMax calibration) | 0.3926 | 0.5464 | the same tasks |
-| int8, librknnrt 2.3.2 | 0.3941 | 0.5449 | 16.1–19.3 ms (min 14.4) |
+| int8, librknnrt 2.3.2 | 0.3941 | 0.5449 | 16.1–16.7 ms (min 14.4) |
 
 These are 500-image numbers, not the full val2017 figure. Treat differences
 of a few thousandths as noise.
@@ -162,14 +170,20 @@ takes a band of a convolution's output rows (the weights fetched once, by
 core 0, for all three), or a group of a pool's or upsampling's channels. The
 whole network runs as one job of the three cores, which keep in step among
 themselves. The outputs are bit-identical to one core on all 500 images, and
-NPU time drops to **4.7 ms** (4.69–4.80, min 4.61) under the conditions
+NPU time drops to **4.25 ms** (median 4.24, min 4.20) under the conditions
 above. librknnrt's own three-core mode (`RKNN_NPU_CORE_0_1_2`) runs the same
-`.rknn` in 16.3 ms, no faster than one core: it keeps every convolution that
-loads a lookup table on one core. Under the `schedutil` governor the
-per-image time over the 500 images rises to a mean of 6.6–6.8 ms.
+`.rknn` in 16.2–16.4 ms, no faster than one core: it keeps every convolution
+that loads a lookup table on one core.
+
+Left to their default on-demand governors, the NPU and DDR clocks follow the
+load and set the time more than the code does. Over the 500 images one core
+averages 13.1 ms per image, and three cores 5.2–8.1 ms from one run to the
+next. With only the DDR clock left free, the three-core median stays at
+4.24 ms, but the mean over 20 images rises to 5.1–5.3 ms.
 
 The space-to-depth first layer that speeds up ResNet18 slows this network
 down. YOLOv8n's 3×3 stem writes 16 channels at 320×320, and that output, not
 its multiplies, sets its time. The copy costs 1.26 ms, the convolution after
 it 2.03 ms, against 1.94 ms for the plain layer. The compiler therefore uses
-it only for first-layer kernels of 5 and up.
+it only for first-layer kernels of 5 and up. Packing the stem's output rows
+attacks that output instead: the stem takes 1.01 ms.

@@ -148,6 +148,47 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   librknnrt runs it as 50. NPU time is 12.6 ms per image against
   librknnrt's 16.1–19.3 ms (RK3588S, NPU core 0 at 1 GHz, CPU governor
   `performance`).
+- **Open NPU backend: narrow layers pack two rows into 32 channels; YOLOv8n
+  in 11.0 ms on one core and 4.25 ms on three.**
+  - The NPU computes 32 channels at a time, so a 16-channel output costs as
+    much as a 32-channel one. Read with a line stride of two rows and a
+    channel-surface stride of one row, a 16-channel tensor is a 32-channel
+    tensor of half the height, in the same bytes.
+  - `Conv2dDesc::pack_rows` (on by default) runs a convolution with a
+    narrow output (16 channels or fewer) as the equivalent convolution over
+    that view: 32 channels, half the rows, a taller kernel and stride, the
+    weights rewritten when it is built, the tensors untouched. A narrow
+    input is packed along with it. YOLOv8n's 3×3/2 stem becomes a 5×3
+    kernel with a vertical stride of 4; the C2f bottleneck's 16→16 3×3
+    layers become 32→32 3×3.
+  - The DPU writes the second 16 channels one row down: a surface stride of
+    one row, and a one-row notch after each line.
+  - The convolution engine reads a packed input in its feature DMA's
+    GROUP_LINE_OFF mode (measured). By default the DMA fetches lines in
+    groups of four that must be contiguous, and its line stride steps from
+    one group to the next. In that mode the line stride is per line, and
+    the surface stride counts from the end of the first line. The vendor
+    runtime uses the mode to read a narrower window of a tensor.
+  - An input packed on its own does not pay, so the output decides. A
+    16→32 stride-2 SiLU layer went from 694 to 712 µs: its DPU output is the
+    bound either way.
+  - `Conv2d` also takes non-square kernels and different strides across and
+    down (`Conv2dDesc::stride_h`).
+  - Measured on an RK3588S board (rknpu 0.9.8, NPU at 1 GHz, DDR at
+    2112 MHz, CPU governor `performance`):
+    - On one core, YOLOv8n's stem drops from 1834 to 1014 µs, and each
+      16-channel 3×3 layer from 440 to 241 µs.
+    - The whole network drops from 12.27 to 11.03 ms on one core, and from
+      4.66 to 4.25 ms on three.
+    - librknnrt 2.3.2 under the same clocks takes 16.1–16.7 ms, and
+      16.2–16.4 ms in its three-core mode.
+  - Outputs are bit-identical to the plain layout: 500 YOLOv8n images, on
+    one core and on three.
+  - `npu_conv_probe` compares every packed case byte for byte with the same
+    convolution unpacked. `--no-pack` runs every case plain, and
+    `npu_infer` and `npu_classify` take it too.
+  - The DDR clock scales on demand, and that spreads NPU times. Earlier
+    numbers in this log left it free.
 - **Open NPU backend: the three NPU cores share operands and keep in step
   in hardware; a whole network runs as one job. YOLOv8n in 4.7 ms, ResNet18
   in 1.45 ms on three cores.**

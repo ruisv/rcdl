@@ -34,6 +34,7 @@ std::vector<TaskCommands> barrierTasks(const Device& dev, Chain& c) {
   d.in_c = d.out_c = 16;
   d.kernel_h = d.kernel_w = 1;
   d.input = d.weight = d.output = {1.0f, 128};
+  d.pack_rows = false;  // the same plain task on every core
   const std::vector<uint8_t> w(16 * 16, 128);
   std::vector<TaskCommands> out;
   for (int core = 0; core < 3; ++core) {

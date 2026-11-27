@@ -4,7 +4,7 @@
 // on a file of RGB images and writes every output, without librknnrt.
 //
 //   npu_infer model.rnpu images.u8 out.u8 [--count N] [--core N] [--repeat N]
-//                                         [--dump DIR] [--separate]
+//                                         [--dump DIR] [--separate] [--no-pack]
 //
 // images.u8 holds RGB888 images at the model's input size, back to back.
 // --core 3 splits every layer across all three NPU cores.
@@ -14,7 +14,8 @@
 // --dump DIR writes every tensor of the first image to DIR/t<id>.u8 (uint8
 // NCHW; npu_compile.py --names says which is which). --separate recomputes
 // the first image layer by layer, each layer its own submission, before the
-// dump (to tell a layer's fault from the chain's).
+// dump (to tell a layer's fault from the chain's). --no-pack keeps the
+// narrow layers plain (Conv2dDesc::pack_rows off).
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -32,11 +33,11 @@ int main(int argc, char** argv) {
   }
   int count = -1, core = 0, repeat = 0;
   std::string dump;
-  bool separate = false;
+  bool separate = false, pack = true;
   for (int i = 4; i < argc; i += 2) {
     const std::string a = argv[i];
-    if (a == "--separate") {
-      separate = true;
+    if (a == "--separate" || a == "--no-pack") {
+      (a == "--separate" ? separate : pack) = a == "--separate";
       --i;
       continue;
     }
@@ -52,7 +53,7 @@ int main(int argc, char** argv) {
   }
   try {
     rcdl::npu::Device dev = rcdl::npu::Device::open();
-    rcdl::npu::Network net(dev, argv[1], core);
+    rcdl::npu::Network net(dev, argv[1], core, true, pack);
     const size_t img_bytes = size_t(net.inputHeight()) * net.inputWidth() * 3;
     std::ifstream f(argv[2], std::ios::binary | std::ios::ate);
     if (!f) {
@@ -105,14 +106,18 @@ int main(int argc, char** argv) {
       sum = 0;
       best = 1e30;
       double hw = 0;
+      std::vector<double> times;
       for (int i = 0; i < repeat; ++i) {
         net.run(first.data());
         sum += net.lastNpuUs();
         hw += net.lastHwUs();
         best = std::min(best, net.lastNpuUs());
+        times.push_back(net.lastNpuUs());
       }
-      std::printf("npu, first image %d more times: mean %.0f us, min %.0f us (driver time mean %.0f us)\n", repeat,
-                  sum / repeat, best, hw / repeat);
+      std::sort(times.begin(), times.end());
+      std::printf("npu, first image %d more times: mean %.0f us, min %.0f us, median %.0f us, p90 %.0f us "
+                  "(driver time mean %.0f us)\n",
+                  repeat, sum / repeat, best, times[times.size() / 2], times[times.size() * 9 / 10], hw / repeat);
     }
     return 0;
   } catch (const std::exception& e) {

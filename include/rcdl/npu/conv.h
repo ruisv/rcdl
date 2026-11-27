@@ -63,7 +63,8 @@ struct Conv2dDesc {
   int in_h = 0, in_w = 0, in_c = 0;
   int out_c = 0;
   int kernel_h = 3, kernel_w = 3;
-  int stride = 1;
+  int stride = 1;    // horizontal, and vertical unless stride_h is set
+  int stride_h = 0;  // vertical; 0 = stride
   int pad_top = 0, pad_bottom = 0, pad_left = 0, pad_right = 0;
   bool depthwise = false;  // one filter per channel; out_c must equal in_c
   QuantParam input, weight, output;
@@ -89,8 +90,21 @@ struct Conv2dDesc {
   /// the convolution to fit in one task. Padding takes no part in the max.
   FusedMaxPool max_pool;
   PixelInput pixels;  // input is an image the NPU converts itself
+  /// Narrow tensors (16 channels or fewer) take two rows per row of 32
+  /// channels: a 16-channel tensor read with a line stride of two rows and
+  /// a channel-surface stride of one row is the same bytes as a 32-channel
+  /// tensor of half the height, and the NPU computes in groups of 32
+  /// channels. A convolution with a narrow output (and a narrow input, if
+  /// it has one) runs as an equivalent convolution with a taller kernel and
+  /// stride over that packed view (the weights rewritten, the tensors
+  /// untouched), so the DPU writes half the rows. Applies when the output
+  /// height is even (and the input's, to pack the input) and the
+  /// convolution has no addend and no fused pool; false keeps the plain
+  /// layout (for comparison).
+  bool pack_rows = true;
 
-  int outH() const { return (in_h + pad_top + pad_bottom - kernel_h) / stride + 1; }
+  int strideH() const { return stride_h ? stride_h : stride; }
+  int outH() const { return (in_h + pad_top + pad_bottom - kernel_h) / strideH() + 1; }
   int outW() const { return (in_w + pad_left + pad_right - kernel_w) / stride + 1; }
 };
 
@@ -182,6 +196,13 @@ class Conv2d {
   size_t inputBytes() const;
 
   const Conv2dDesc& desc() const;
+  /// The convolution the NPU runs: desc(), or with Conv2dDesc::pack_rows in
+  /// effect its row-packed equivalent (32 channels, half the rows, a taller
+  /// kernel and stride).
+  const Conv2dDesc& npuDesc() const;
+  /// Rows of the input / output tensor packed into one NPU row (1 or 2).
+  int inputRowPack() const;
+  int outputRowPack() const;
   const Requant& requant() const;
   const PixelConvert& pixelConvert() const;
   /// The lookup table this layer uses (empty tables when it has none).

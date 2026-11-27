@@ -115,7 +115,7 @@ struct Network::Impl {
   }
 };
 
-Network::Network(const Device& dev, const std::string& path, int core, bool fuse)
+Network::Network(const Device& dev, const std::string& path, int core, bool fuse, bool pack_rows)
     : p_(std::make_unique<Impl>(dev)) {
   Impl& p = *p_;
   p.core = core;
@@ -213,6 +213,7 @@ Network::Network(const Device& dev, const std::string& path, int core, bool fuse
       d.pad_bottom = r.i();
       d.pad_left = r.i();
       d.pad_right = r.i();
+      d.pack_rows = pack_rows;
       d.depthwise = r.i() != 0;
       d.relu = r.i() != 0;
       d.add = r.i() != 0;
@@ -423,6 +424,11 @@ std::string Network::describeLayer(int i) const {
     if (d.activation == Activation::kSigmoid) os << " sigmoid";
     if (d.max_pool.enabled)
       os << " +maxpool " << d.max_pool.kernel << "x" << d.max_pool.kernel << "/" << d.max_pool.stride;
+    if (L.conv->inputRowPack() > 1 || L.conv->outputRowPack() > 1) {
+      const Conv2dDesc& n = L.conv->npuDesc();
+      os << " [rows packed " << L.conv->inputRowPack() << ":" << L.conv->outputRowPack() << ", runs " << n.kernel_h
+         << "x" << n.kernel_w << "/" << n.strideH() << "x" << n.stride << " " << n.in_c << "->" << n.out_c << "]";
+    }
     os << " (" << L.conv->taskCount() << " task" << (L.conv->taskCount() > 1 ? "s" : "") << ")";
   } else if (L.pool) {
     const Pool2dDesc& d = L.pool->desc();
