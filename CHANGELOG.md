@@ -46,7 +46,14 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     its range, in fp16 and its finer mantissa where they do not; cosine
     0.999998 or better against float on every shape tried;
   - a transformer's residual sum where only one operand comes from the NPU
-    (the other converted once), so the residual stream stays there.
+    (the other converted once), so the residual stream stays there;
+  - attention: the scores, their softmax and the values, per head, in one
+    NPU segment for all heads (fp16). The softmax takes each query's
+    maximum with the DPU's reduction across channels, exponentiates through
+    the lookup table, sums with a convolution and takes 1/x by the int16
+    bit trick and three Newton steps: cosine 0.9999998 against float on
+    every shape tried. A scale and a constant mask per key fold into the
+    scores (Paraformer's).
 
   A LayerNorm exported below opset 17 (mean, subtract, square, mean, add,
   square root, divide or multiply by its reciprocal, scale, shift) becomes
@@ -57,8 +64,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
   New layer options: an fp16 convolution adds or multiplies a second tensor
   in its EW stage (`Conv2dDesc::add`, `add_mul`), runs in bf16
-  (`Conv2dDesc::bf16`), and `DpuOp` runs a DPU stage configured register by
-  register.
+  (`Conv2dDesc::bf16`) or reads one packed fp16 value per pixel
+  (`Conv2dDesc::packed_input`); `DpuOp` runs a DPU stage configured register
+  by register, a reduction across channels included; `Activation::kExp`.
 
   A token sequence `[..., M, K]` is K channels of M pixels on the NPU.
   It converts to and from the CPU without a transpose, and a `Transpose`
@@ -74,11 +82,12 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - ArcFace went from 310 ms to 63 ms;
   - YOLOP went from 1.2 s to 0.12 s in fp16 and from 650 ms to 110 ms in
     int8;
-  - SigLIP went from 1.5 s to 0.17 s (librknnrt's build: 0.17 s);
+  - SigLIP went from 1.5 s to 0.16 s (librknnrt's build: 0.17 s);
   - EdgeSAM's decoder went from 0.66 s to 0.12 s, and Paraformer's decoder
     from 0.49 s to 0.16 s;
   - Depth-Anything (308x308, int8, `--int8-linear`) went from 3.3 s to
-    0.24 s, at cosine 0.9999 against float (librknnrt's build: 0.995);
+    0.19 s, at cosine 0.9998 against float (librknnrt's build: 0.995);
+  - Paraformer's encoder went from 0.78 s to 0.71 s;
   - Real-ESRGAN fp16 is now one NPU submission.
 - **Open NPU backend: zero-copy image input through the Engine.**
   `Engine::inputFd()` returns the dma-buf of an `.rnpu` model's image
@@ -456,6 +465,13 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   formula.
 
 ### Fixed
+- **Open NPU backend: a model holds a few hundred NPU buffers, not
+  thousands.** A layer's weights, biases and slopes are slices of shared 4 MB
+  buffers, and a layer builds a command chain of its own only when it runs
+  on its own (in a model the program takes its commands). Paraformer's
+  encoder went from 4500 NPU mappings to 800. With thousands per model, two
+  speech pipelines loaded at once left the NPU's address space too
+  fragmented for a 4 MB buffer (`dma map fail`).
 - **Open NPU backend:** an int8 ReduceSum over channels goes to the NPU (as a
   1x1 convolution of ones) only where its output has a quantization: a QDQ
   model's score sum, unquantized, stopped the compiler (YOLOv8n's export).

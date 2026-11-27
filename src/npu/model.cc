@@ -82,6 +82,7 @@ struct Model::Impl {
     int dyn_w = -1;
     size_t dyn_off = 0;
     int dyn_k = 0, dyn_n = 0;
+    float dyn_scale = 1.f;  // (attention's 1 / sqrt(d), folded into the repack)
     std::vector<uint16_t> dyn_buf;
     std::vector<TaskCommands> commands() const {
       if (conv) return conv->commands();
@@ -128,7 +129,8 @@ struct Model::Impl {
     uint16_t* w = L.dyn_buf.data();
     cpu::parallelFor(N, [&](int64_t a, int64_t e) {
       for (int64_t n = a; n < e; ++n)
-        for (int k = 0; k < K; ++k) w[size_t(n) * size_t(K) + size_t(k)] = toHalf(B[size_t(k) * size_t(N) + size_t(n)]);
+        for (int k = 0; k < K; ++k)
+          w[size_t(n) * size_t(K) + size_t(k)] = toHalf(B[size_t(k) * size_t(N) + size_t(n)] * L.dyn_scale);
     }, 8);
     L.conv->updateWeights(reinterpret_cast<const uint8_t*>(w));
   }
@@ -450,7 +452,7 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
         if (nv.has("deconv")) d.deconv = int(nv["deconv"].asInt());
         d.relu = nv["relu"].asInt() != 0;
         const int act = int(nv["act"].asInt());
-        if (act < 0 || act > int(Activation::kClip)) fail("NpuConv: unknown activation");
+        if (act < 0 || act > int(Activation::kExp)) fail("NpuConv: unknown activation");
         d.activation = Activation(act);
         d.act_alpha = float(nv.getFloat("act_alpha", 0.0));
         d.act_beta = float(nv.getFloat("act_beta", 0.0));
@@ -462,7 +464,10 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
         d.fp16 = nv.getInt("fp16", 0) != 0;
         d.add_mul = nv.getInt("add_mul", 0) != 0;
         d.bf16 = nv.getInt("bf16", 0) != 0;
-        if (d.fp16 && d.add && (L.in2 < 0 || p.npu[size_t(L.in2)].q.scale != 1.f || Y.q.scale != 1.f))
+        d.packed_input = nv.getInt("packed_input", 0) != 0;
+        // A sum takes its addend as it is (its unit the output's); a product
+        // has the addend's scale folded into its weights by the compiler.
+        if (d.fp16 && d.add && (L.in2 < 0 || Y.q.scale != 1.f || (!d.add_mul && p.npu[size_t(L.in2)].q.scale != 1.f)))
           fail("NpuConv: an fp16 addend and output in unit scale");
         d.lut_out_step = float(nv.getFloat("lut_step", 0.0));
         if (nv.has("prelu")) d.prelu = nv["prelu"].floats();
@@ -487,6 +492,7 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
         if (nv.has("dyn_w")) {
           L.dyn_w = check(nv["dyn_w"].asInt());
           L.dyn_off = size_t(nv.getInt("dyn_off", 0));
+          L.dyn_scale = float(nv.getFloat("dyn_scale", 1.0));
           L.dyn_k = d.in_c;
           L.dyn_n = d.out_c;
           if (!d.fp16 || d.kernel_h != 1 || d.kernel_w != 1) fail("NpuConv: run-time weights need an fp16 1x1");

@@ -29,6 +29,7 @@
 // RCDL's own, from the vendor runtime's register programming and measurement,
 // as are non-square kernels with separate strides across and down, the
 // splitting across the three cores, and the row packing of narrow layers.
+#include "const_pool.h"
 #include "rcdl/npu/conv.h"
 
 #include <algorithm>
@@ -110,12 +111,19 @@ struct Conv2d::Impl {
 
   // Pixel (image) input: bytes per pixel and pixels per row in memory.
   bool pix = false;
+  bool pk = false;  // packed fp16 pixels (Conv2dDesc::packed_input): pix, one 2-byte element each
   unsigned pix_channels = 0, pix_stride = 0;
+  unsigned pbpp() const { return pk ? 2u : pix_channels; }  // bytes per pixel
   PixelConvert pc;
 
-  std::unique_ptr<Buffer> weights, biases, input, output, addend;
+  detail::ConstSlice weights, biases;  // (slices of shared buffers: const_pool.h)
+  std::unique_ptr<Buffer> input, output, addend;
   detail::Chain chain;               // the layer on its own (table loads included)
   std::vector<uint32_t> task_words;  // regcmd words per task, incl. 4-word tail
+  // The layer's own chain, built when it first runs on its own: in a Model
+  // the program takes commands() and the chain (one more NPU buffer per
+  // layer: thousands for a transformer) would never be used.
+  bool compiled = false;
 
   // Addresses the register commands carry, re-pointed by the bind*() calls.
   enum Role { kInput, kOutput, kAddend };
@@ -155,7 +163,7 @@ struct Conv2d::Impl {
     return !d.fp16 && !lut && !d.add && d.activation == Activation::kLeakyRelu && d.act_alpha >= 0.f &&
            d.act_alpha < 1.f;
   }
-  std::unique_ptr<Buffer> slopes;  // fp16 PReLU slopes, one per output channel
+  detail::ConstSlice slopes;  // fp16 PReLU slopes, one per output channel
 
   bool perChannel() const { return !d.weight_scales.empty(); }
   int lut_id = -1;
@@ -205,7 +213,7 @@ struct Conv2d::Impl {
       addend = std::make_unique<Buffer>(dev, convOutBytes(), Buffer::kCacheable, core_mask);
       addend->syncToDevice();
     }
-    compile();  // every address word, not only the patched ones
+    compiled = false;  // (rebuilt with every address word at the next run)
   }
   bool unbound() const { return !bound_in.buffer || !bound_out.buffer || (d.add && !bound_add.buffer); }
   uint32_t addendBase() const {
@@ -249,7 +257,7 @@ struct Conv2d::Impl {
     // A depthwise convolution reads in_c_aligned channels, past the
     // tensor's own when its last group is padded (they meet zero weights).
     const unsigned c = d.depthwise ? std::max(userInAligned(), in_c_aligned) : userInAligned();
-    return pix ? size_t(user.in_h) * pix_stride * pix_channels : size_t(c) * eb() * user.in_h * user.in_w;
+    return pix ? size_t(user.in_h) * pix_stride * pbpp() : size_t(c) * eb() * user.in_h * user.in_w;
   }
 
   // ---- row packing (Conv2dDesc::pack_rows) --------------------------------
@@ -395,7 +403,7 @@ struct Conv2d::Impl {
     t.atomic_count = t.output_width * t.output_height;
     // Packed rows start every pack_in / pack_out rows of the tensors.
     t.input_offset =
-        pix ? pix_stride * pix_channels * t.top_slice : lineBytes(d.in_w) * t.top_slice * pack_in + t.x0 * 16;
+        pix ? pix_stride * pbpp() * t.top_slice : lineBytes(d.in_w) * t.top_slice * pack_in + t.x0 * 16;
     t.output_offset = lineBytes(d.outW()) * out_row * pack_out + t.ox0 * 16;
   }
 
@@ -592,7 +600,7 @@ struct Conv2d::Impl {
     if (d.deconv) return deconvTasks();
     // An image row that is not a whole number of 16-byte cells cannot start
     // a band (the input address of a task must be 16-byte aligned).
-    if (parts > 1 && pix && (pix_stride * pix_channels) % 16 != 0) parts = 1;
+    if (parts > 1 && pix && (pix_stride * pbpp()) % 16 != 0) parts = 1;
     // Column bands go through rowTasks(): by output channels on all cores,
     // or one core.
     const bool bands = columnBands() > 1;
@@ -711,7 +719,7 @@ struct Conv2d::Impl {
     // Repacked in place when it exists (updateWeights()): the compiled
     // commands point at this buffer.
     // (size(): the allocation, rounded up to whole pages.)
-    if (!weights || weights->size() < size) weights = std::make_unique<Buffer>(dev, size, Buffer::kCacheable, core_mask);
+    if (!weights || weights->size() < size) weights = detail::constAlloc(dev, size, core_mask);
     int8_t* out = weights->as<int8_t>();
     uint16_t* out16 = weights->as<uint16_t>();
     const uint16_t* w16 = reinterpret_cast<const uint16_t*>(w);
@@ -807,14 +815,12 @@ struct Conv2d::Impl {
   void writeBiases() {
     const unsigned OC = d.out_c, t = rq.truncate;
     if (d.fp16) {
-      biases = std::make_unique<Buffer>(dev, alignUp(out_c_aligned, 16) * sizeof(uint32_t), Buffer::kCacheable,
-                                        core_mask);
+      biases = detail::constAlloc(dev, alignUp(out_c_aligned, 16) * sizeof(uint32_t), core_mask);
       uint32_t* out = biases->as<uint32_t>();
       for (unsigned oc = 0; oc < out_c_aligned; ++oc) out[oc] = oc < OC ? uint32_t(corrected_bias[oc]) : 0u;
       biases->syncToDevice();
       if (preluOn()) {
-        slopes = std::make_unique<Buffer>(dev, alignUp(out_c_aligned, 16) * sizeof(uint16_t), Buffer::kCacheable,
-                                          core_mask);
+        slopes = detail::constAlloc(dev, alignUp(out_c_aligned, 16) * sizeof(uint16_t), core_mask);
         uint16_t* sl = slopes->as<uint16_t>();
         for (unsigned oc = 0; oc < out_c_aligned; ++oc)
           sl[oc] = toHalf(oc < OC ? (d.prelu.empty() ? d.act_alpha : d.prelu[oc]) : 0.f);
@@ -826,13 +832,12 @@ struct Conv2d::Impl {
       return oc < OC ? int32_t(corrected_bias[oc] / (int64_t(1) << t)) : 0;
     };
     if (!pcMul()) {
-      biases = std::make_unique<Buffer>(dev, alignUp(out_c_aligned, 16) * sizeof(int32_t),
-                                        Buffer::kCacheable, core_mask);
+      biases = detail::constAlloc(dev, alignUp(out_c_aligned, 16) * sizeof(int32_t), core_mask);
       int32_t* out = biases->as<int32_t>();
       for (unsigned oc = 0; oc < out_c_aligned; ++oc) out[oc] = b32(oc);
     } else {
       const unsigned groups = divUp(out_c_aligned, 8);
-      biases = std::make_unique<Buffer>(dev, size_t(groups) * 64, Buffer::kCacheable, core_mask);
+      biases = detail::constAlloc(dev, size_t(groups) * 64, core_mask);
       auto* bytes = biases->as<uint8_t>();
       for (unsigned g = 0; g < groups; ++g) {
         uint8_t* blk = bytes + size_t(g) * 64;
@@ -1046,7 +1051,7 @@ struct Conv2d::Impl {
     // Pixel input: ARGB_IN 10 = 3 bytes per pixel, 11 = 4 (8 would be 1).
     uint32_t con1 =
         pix ? CNA_CONV_CON1_NONALIGN_DMA(1) | CNA_CONV_CON1_GROUP_LINE_OFF(1) |
-                  CNA_CONV_CON1_ARGB_IN(pix_channels == 4 ? 11 : 10)
+                  CNA_CONV_CON1_ARGB_IN(pk ? 8 : pix_channels == 4 ? 11 : 10)
             : d.depthwise ? CNA_CONV_CON1_CONV_MODE(3) : 0;
     if (line_off) con1 |= CNA_CONV_CON1_GROUP_LINE_OFF(1);
     if (f16()) con1 |= CNA_CONV_CON1_PROC_PRECISION(prec()) | CNA_CONV_CON1_IN_PRECISION(prec());
@@ -1089,7 +1094,7 @@ struct Conv2d::Impl {
                                    CNA_WEIGHT_SIZE2_WEIGHT_KERNELS(t_kernels));
     emit(REG_CNA_CBUF_CON0, con0);
     emit(REG_CNA_CBUF_CON1, CNA_CBUF_CON1_DATA_ENTRIES(data_entries));
-    if (pix) {
+    if (pix && !pk) {
       // Unsigned 8-bit pixels through the converter; unused channels keep
       // scale 1 and no shift, as the vendor runtime leaves them.
       auto sc = [&](unsigned c) { return c < pix_channels ? pc.scale[c] : 1u; };
@@ -1136,7 +1141,7 @@ struct Conv2d::Impl {
         REG_CNA_DCOMP_AMOUNT15};
     for (uint32_t reg : dcomp_amounts) emit(reg, 0);
     // Per-channel conversion enables: 4 bits per channel of the pixel.
-    emit(REG_CNA_CVT_CON5, pix ? (pix_channels == 4 ? 0xffffu : 0xfffu) : 0u);
+    emit(REG_CNA_CVT_CON5, pix && !pk ? (pix_channels == 4 ? 0xffffu : 0xfffu) : 0u);
     // Padding value = the input zero point in the NPU's signed domain. For a
     // feature map it is replicated into both bytes of the low half-word, for
     // converted pixels it is the plain sign-extended value (what the blob
@@ -1369,6 +1374,7 @@ struct Conv2d::Impl {
   }
 
   void compile() {
+    compiled = true;
     const auto cmds = commands();
     chain = core == kAllCores ? detail::buildSteps(dev, {cmds}) : detail::buildChain(dev, core_mask, cmds);
     task_words.clear();
@@ -1401,6 +1407,7 @@ struct Conv2d::Impl {
 
   /// Re-points every address word at the current bindings.
   void patchAddresses() {
+    if (!compiled) return;
     auto* bytes = chain.regcmd->as<uint8_t>();
     for (const Patch& pt : patches) {
       uint64_t w;
@@ -1424,6 +1431,7 @@ struct Conv2d::Impl {
   }
 
   void submit() {
+    if (!compiled) compile();
     const auto t0 = std::chrono::steady_clock::now();
     detail::runChain(dev, chain, core);
     last_npu_us =
@@ -1445,7 +1453,14 @@ Conv2d::Conv2d(const Device& dev, const Conv2dDesc& desc, const uint8_t* weights
   if (d.in_h <= 0 || d.in_w <= 0 || d.in_c <= 0 || d.out_c <= 0) fail("empty shape");
   if (d.max_pool.enabled && core == kAllCores) fail("a fused max pool runs on one core");
   p.pix = d.pixels.enabled;
-  if (p.pix) {
+  if (d.packed_input) {
+    if (!d.fp16 || d.in_c != 1 || d.depthwise || d.pixels.enabled || d.kernel_h != 1 || d.kernel_w != 1 || d.stride != 1 ||
+        d.pad_top || d.pad_bottom || d.pad_left || d.pad_right)
+      fail("packed_input: an fp16 1x1 convolution of one input channel");
+    p.pix = p.pk = true;
+    p.pix_channels = 1;
+    p.pix_stride = unsigned(d.in_w);
+  } else if (p.pix) {
     p.pix_channels = unsigned(d.pixels.channels ? d.pixels.channels : d.in_c);
     p.pix_stride = unsigned(d.pixels.stride ? d.pixels.stride : d.in_w);
     if (p.pix_channels != 3 && p.pix_channels != 4)
@@ -1475,7 +1490,7 @@ Conv2d::Conv2d(const Device& dev, const Conv2dDesc& desc, const uint8_t* weights
   if (d.depthwise && d.in_c != d.out_c) fail("depthwise needs out_c == in_c");
   if (d.outH() <= 0 || d.outW() <= 0) fail("kernel larger than the padded input");
   if (d.fp16) {
-    if (d.max_pool.enabled || p.pix) fail("fp16: no fused pool or pixel input yet");
+    if (d.max_pool.enabled || (p.pix && !p.pk)) fail("fp16: no fused pool or pixel input yet");
     if (d.add && d.activation != Activation::kNone && d.activation != Activation::kRelu)
       fail("fp16: an addend takes no lookup-table activation (both use the EW stage)");
     if (d.activation != Activation::kNone && d.activation != Activation::kRelu && d.activation != Activation::kLeakyRelu &&
@@ -1550,9 +1565,7 @@ Conv2d::Conv2d(const Device& dev, const Conv2dDesc& desc, const uint8_t* weights
   p.computeBiases(weights, bias);
   p.computeRequant();
   p.writeBiases();
-  if (p.pix) p.computePixelConvert();
-
-  p.compile();
+  if (p.pix && !p.pk) p.computePixelConvert();
 }
 
 Conv2d::~Conv2d() = default;
@@ -1681,6 +1694,7 @@ double Conv2d::lastNpuUs() const { return p_->last_npu_us; }
 
 std::vector<uint64_t> Conv2d::regcmdWords() const {
   std::vector<uint64_t> all;
+  if (!p_->compiled) p_->compile();
   const auto* bytes = p_->chain.regcmd->as<const uint8_t>();
   for (size_t i = 0; i < p_->task_words.size(); ++i) {
     const auto* w = reinterpret_cast<const uint64_t*>(bytes + p_->chain.list_offset[i]);

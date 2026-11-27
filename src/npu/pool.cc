@@ -40,6 +40,7 @@ struct Pool2d::Impl {
   unsigned surfaces = 0;   // channel groups of 16
   std::unique_ptr<Buffer> input, output;
   detail::Chain chain;
+  bool dirty = true;  // the own chain needs (re)building: at the next run (see Conv2d::Impl::compiled)
   const Buffer* in_buf = nullptr;
   size_t in_off = 0;
   const Buffer* out_buf = nullptr;
@@ -135,11 +136,14 @@ struct Pool2d::Impl {
     return tasks;
   }
 
-  void compile() {
+  void compile() { dirty = true; }
+  void build() {
     chain = core == kAllCores ? detail::buildSteps(dev, {commands()}) : detail::buildChain(dev, core_mask, commands());
+    dirty = false;
   }
 
   void submit() {
+    if (dirty) build();
     const auto t0 = std::chrono::steady_clock::now();
     detail::runChain(dev, chain, core);
     last_npu_us =

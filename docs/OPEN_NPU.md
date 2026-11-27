@@ -38,11 +38,11 @@ and how to extend the backend.
   CPU governor.
 - **Transformers and speech graphs** run their linear layers (with a GELU
   after them), their LayerNorms, their residual additions, their 1-D
-  convolutions and their attention products on the NPU. Softmax stays on the
-  CPU for now. Under the default `schedutil` governor:
-  - Paraformer's encoder (fp16, 400 frames) takes 0.79 s, against 4.6 s with
+  convolutions and their attention (scores, softmax, values) on the NPU.
+  Under the default `schedutil` governor:
+  - Paraformer's encoder (fp16, 400 frames) takes 0.71 s, against 4.6 s with
     all of it on the CPU;
-  - SigLIP (fp16) takes 0.17 s, against 1.5 s with its LayerNorms, GELUs and
+  - SigLIP (fp16) takes 0.16 s, against 1.5 s with its LayerNorms, GELUs and
     MLP outputs on the CPU; librknnrt's build takes 0.17 s.
 
 ## Architecture
@@ -74,7 +74,8 @@ model.onnx ──► scripts/rnpu (Python, offline) ──► model.rnpu ──�
        bias and its ReLU or lookup-table activation;
      - products of two activations (attention's scores and values), one
        fp16 convolution per head, with one operand loaded as its weights on
-       every run;
+       every run, and the softmax between them (scale and per-key mask
+       folded into the scores);
      - global average pooling;
      - max pooling and 2x nearest upsampling;
      - additions of two tensors, and in fp16 multiplications, on the DPU
@@ -133,6 +134,10 @@ int16 activations there instead.
 **Memory** is planned by lifetime:
 
 - NPU tensors whose lives do not overlap share a buffer.
+- Layer constants (weights, biases, slopes) are slices of shared 4 MB
+  buffers, and a layer builds its own command chain only when run on its
+  own: a model holds a few hundred NPU buffers. Thousands fragment the NPU's
+  address space.
 - The CPU's intermediate tensors share one arena.
 - Constants stay where the loaded file holds them.
 - A layer allocates buffers of its own only when it is run outside a
@@ -346,6 +351,16 @@ These are measured on RK3588, and each one has a probe case (see
   the mean taken times 4^k to keep small variances out of fp16's
   subnormals: bf16's 8-bit mantissa costs 0.1% on every 1/√v.
 
+- **Softmax** over channels: `DATA_CUBE_HEIGHT.MINMAX_CTL` = 7 with fp16
+  processing, `OFFSET_PEND` = 0xfbff (−65504, the start), surfaces written to
+  one place and `FEATURE_MODE` NONALIGN with SURF_LEN = ⌈W/8⌉ gives each
+  pixel's maximum over all its channels, one fp16 value per pixel, packed.
+  A task takes at most 128 pixels (more hang) and writes from a 16-byte
+  aligned address. A convolution reads the packed values as one-element
+  pixels (`CONV_CON1` NONALIGN_DMA, GROUP_LINE_OFF, ARGB_IN 8) to broadcast
+  them; 1/z is `0x7800 − bits(z)` and three Newton steps. In int16 the
+  maximum compares fp16 bit patterns, wrong for negative ones.
+
 - **Rounding** is different in each stage:
   - the BS stage's multiplier rounds half up;
   - the output and addend converters round half to even;
@@ -409,7 +424,7 @@ On the board, with RCDL built:
 ./build/npu_f16_probe  [--core 3]     # fp16 convolutions (with an addend, transposed), linear layers,
                                       # lookup tables, add / multiply, pools, upsampling: 59 cases
 ./build/npu_ln_probe   [--core 3]     # LayerNorm on the NPU, stage by stage: both recipes, 9 cases
-./build/npu_softmax_probe             # the DPU's maximum across channels (MINMAX_CTL), for a softmax
+./build/npu_softmax_probe --softmax  # softmax on the NPU, stage by stage: 5 shapes
 ./build/npu_layer_probe [--core 3]    # pools, chains, fused pools: 35 (37 on three cores)
 RCDL_OPEN_NPU=1 PYTHONPATH=build:python python -m pytest tests/
 ```

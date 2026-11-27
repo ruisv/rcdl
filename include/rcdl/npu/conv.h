@@ -47,7 +47,8 @@ struct FusedMaxPool {
 /// for the functions that are linear or flat out there). kHardSigmoid is
 /// clip(alpha x + beta, 0, 1); kLeakyRelu and kElu take alpha; kClip clamps
 /// to [alpha, beta], both within [-8, 8] (ReLU6).
-enum class Activation { kNone, kRelu, kSigmoid, kSilu, kHardSwish, kHardSigmoid, kLeakyRelu, kGelu, kTanh, kMish, kElu, kClip };
+/// kExp: e^(alpha x), a softmax's exponential over inputs at or below 0.
+enum class Activation { kNone, kRelu, kSigmoid, kSilu, kHardSwish, kHardSigmoid, kLeakyRelu, kGelu, kTanh, kMish, kElu, kClip, kExp };
 
 /// The lookup table of a sigmoid / SiLU layer. Inputs from -16384 to 0 index
 /// `le`, from 0 to 16384 `lo`, 32 apart (513 entries each), values between
@@ -100,6 +101,11 @@ struct Conv2dDesc {
   /// output and processing; precision code 3): fp32's range, for sums of
   /// squares that pass fp16's 65504 (LayerNorm's variance).
   bool bf16 = false;
+  /// With fp16 and in_c 1: the input holds one fp16 value per pixel, packed
+  /// (no atom of 8): what a reduction across channels writes (the DPU's
+  /// MINMAX_CTL). Read the vendor runtime's way, as an image of one-element
+  /// pixels (CONV_CON1 NONALIGN_DMA, GROUP_LINE_OFF, ARGB_IN 8).
+  bool packed_input = false;
   /// Max pooling of the result (after the ReLU), fused into the task. Needs
   /// the convolution to fit in one task. Padding takes no part in the max.
   FusedMaxPool max_pool;

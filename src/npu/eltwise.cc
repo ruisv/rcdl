@@ -50,6 +50,7 @@ struct DpuJob {
   uint32_t src = 0, ew_base = 0, ew_surf_stride = 0;  // pixels
   bool erdma = false;
   uint32_t erdma_size = 1;  // the addend's element size code: 1 int8, 2 fp16
+  uint32_t erdma_cfg = 0;   // ERDMA_CFG as it is (0: from erdma / erdma_size)
   uint32_t rdma_feature_mode = 0x7801, src_dma_cfg = 0;
   // A row band of a taller tensor: bytes the read DMAs skip after each
   // surface's band (the vendor runtime sets both to the rows left out).
@@ -104,9 +105,10 @@ void emitDpuJob(std::vector<uint64_t>& r, const DpuJob& j) {
   emit(REG_DPU_RDMA_RDMA_BS_BASE_ADDR, 0);
   emit(REG_DPU_RDMA_RDMA_NRDMA_CFG, 0);
   emit(REG_DPU_RDMA_RDMA_BN_BASE_ADDR, 0);
-  emit(REG_DPU_RDMA_RDMA_ERDMA_CFG, j.erdma ? DPU_RDMA_RDMA_ERDMA_CFG_ERDMA_DATA_MODE(1) |
+  emit(REG_DPU_RDMA_RDMA_ERDMA_CFG, j.erdma_cfg ? j.erdma_cfg
+                                    : j.erdma ? DPU_RDMA_RDMA_ERDMA_CFG_ERDMA_DATA_MODE(1) |
                                                   DPU_RDMA_RDMA_ERDMA_CFG_ERDMA_DATA_SIZE(j.erdma_size)
-                                            : DPU_RDMA_RDMA_ERDMA_CFG_ERDMA_DISABLE(1));
+                                              : DPU_RDMA_RDMA_ERDMA_CFG_ERDMA_DISABLE(1));
   emit(REG_DPU_RDMA_RDMA_EW_BASE_ADDR, j.ew_base);
   emit(REG_DPU_RDMA_RDMA_EW_SURF_STRIDE, DPU_RDMA_RDMA_EW_SURF_STRIDE_EW_SURF_STRIDE(j.ew_surf_stride));
   emit(REG_DPU_RDMA_RDMA_FEATURE_MODE_CFG, j.rdma_feature_mode);
@@ -290,7 +292,12 @@ struct Add::Impl {
     return dpuTask(std::move(w));
   }
 
-  void compile() { chain = chainFor(dev, core, commands()); }
+  bool dirty = true;  // the own chain, built at the next run (in a Model it is never used)
+  void compile() { dirty = true; }
+  void build() {
+    chain = chainFor(dev, core, commands());
+    dirty = false;
+  }
 };
 
 Add::Add(const Device& dev, const AddDesc& desc, int core) : p_(std::make_unique<Impl>(dev)) {
@@ -381,6 +388,7 @@ void Add::bindOutput(const Buffer* buffer, size_t offset) {
 void Add::run() {
   Impl& p = *p_;
   if (!p.ba.buf || !p.bb.buf || !p.bo.buf) ownAll(p, {{&p.a, p.bytes()}, {&p.b, p.bytes()}, {&p.out, p.bytes()}});
+  if (p.dirty) p.build();
   p.last_us = runTimed(p.dev, p.chain, p.core);
   (p.bo.buf ? *p.bo.buf : *p.out).syncFromDevice();
 }
@@ -415,9 +423,52 @@ struct DpuOp::Impl {
   explicit Impl(const Device& dv) : dev(dv) {}
 
   size_t bytes() const { return size_t(divUp(unsigned(d.c), 8u)) * 16 * d.h * d.w; }
-  size_t outBytes() const { return d.reduce ? size_t(16) * d.h * d.w : bytes(); }
+  // (a reduction writes whole 16-byte cells: the last one past the width too)
+  size_t outBytes() const { return d.reduce ? size_t(2) * d.h * ((unsigned(d.w) + 7) / 8 * 8) : bytes(); }
+
+  /// A reduction across channels, in tasks of at most 128 pixels (wider ones
+  /// hang: the vendor runtime splits 196 into 128 + 68). Each writes one
+  /// 16-bit value per pixel, packed, from a 16-byte aligned address (an
+  /// unaligned one is rounded down: measured, 98 + 98 put the second half
+  /// two pixels early): the tasks start at multiples of 128 pixels.
+  std::vector<TaskCommands> reduceCommands() const {
+    if (d.h != 1) fail("DpuOp: a reduction over one row of pixels");
+    const unsigned W = unsigned(d.w), c8 = divUp(unsigned(d.c), 8u) * 8, n = divUp(W, 128u);
+    std::vector<TaskCommands> tasks;
+    for (unsigned k = 0; k < n; ++k) {
+      const unsigned x0 = 128 * k, x1 = std::min(W, x0 + 128), P = x1 - x0;
+      DpuJob j;
+      j.data_format = d.data_format;
+      j.bs_cfg = d.bs_cfg, j.bs_alu = d.bs_alu, j.bs_mul = d.bs_mul;
+      j.bn_cfg = d.bn_cfg, j.bn_alu = d.bn_alu, j.bn_mul = d.bn_mul;
+      j.ew_cfg = d.ew_cfg;
+      j.out_scale = d.out_scale, j.out_shift = d.out_shift;
+      j.rdma_feature_mode = d.rdma_mode;
+      j.feature_mode = 0x020001e5u | ((P + 7) / 8) << 9;  // NONALIGN, SURF_LEN ceil(P / 8)
+      j.minmax = d.minmax;
+      j.offset_pend = d.offset_pend;
+      j.dst = bo.addr(out) + x0 * 2;
+      j.dst_surf_stride = 0;
+      j.width = P;
+      j.height = 1;
+      j.channels = c8;
+      j.orig_channels = unsigned(d.c);
+      j.surface_add = 0;
+      j.rdma_width = P;
+      j.rdma_height = 1;
+      j.rdma_channels = c8;
+      j.src = ba.addr(a) + x0 * 16;
+      j.surf_notch = (W - P) * 16;
+      std::vector<uint64_t> w;
+      emitDpuJob(w, j);
+      tasks.push_back(dpuTask(std::move(w)));
+      tasks.back().core = core == kAllCores ? int(k % 3) : 0;
+    }
+    return tasks;
+  }
 
   std::vector<TaskCommands> commands() const {
+    if (d.reduce) return reduceCommands();
     const unsigned parts = core == kAllCores ? 3 : 1, H = unsigned(d.h);
     std::vector<TaskCommands> tasks;
     for (unsigned p = 0; p < parts; ++p) {
@@ -453,8 +504,9 @@ struct DpuOp::Impl {
       j.src = ba.addr(a) + skip;
       j.erdma = d.operand;
       j.erdma_size = d.erdma_size;
-      j.ew_base = d.operand ? bb.addr(b) + skip : 0;
-      j.ew_surf_stride = d.operand ? plane : 0;
+      j.erdma_cfg = d.erdma_cfg;
+      j.ew_base = d.operand ? bb.addr(b) + (d.packed_operand ? r0 * unsigned(d.w) * 2 : skip) : 0;
+      j.ew_surf_stride = d.operand ? (d.packed_operand ? 0 : plane) : 0;
       j.surf_notch = (unsigned(d.h) - (r1 - r0)) * unsigned(d.w) * 16;
       std::vector<uint64_t> w;
       emitDpuJob(w, j);
@@ -463,7 +515,12 @@ struct DpuOp::Impl {
     }
     return tasks;
   }
-  void compile() { chain = chainFor(dev, core, commands()); }
+  bool dirty = true;  // the own chain, built at the next run (in a Model it is never used)
+  void compile() { dirty = true; }
+  void build() {
+    chain = chainFor(dev, core, commands());
+    dirty = false;
+  }
 };
 
 DpuOp::DpuOp(const Device& dev, const DpuOpDesc& desc, int core) : p_(std::make_unique<Impl>(dev)) {
@@ -485,7 +542,7 @@ void DpuOp::bindInput(const Buffer* buffer, size_t offset) {
   p_->compile();
 }
 void DpuOp::bindOperand(const Buffer* buffer, size_t offset) {
-  checkBind(buffer, offset, p_->bytes(), "operand");
+  checkBind(buffer, offset, p_->d.packed_operand ? size_t(2) * p_->d.h * p_->d.w : p_->bytes(), "operand");
   p_->bb = {buffer, buffer ? offset : 0};
   p_->compile();
 }
@@ -497,6 +554,7 @@ void DpuOp::bindOutput(const Buffer* buffer, size_t offset) {
 void DpuOp::run() {
   Impl& p = *p_;
   if (!p.ba.buf || (p.d.operand && !p.bb.buf) || !p.bo.buf) fail("DpuOp: bind its tensors before running it");
+  if (p.dirty) p.build();
   p.last_us = runTimed(p.dev, p.chain, p.core);
   p.bo.buf->syncFromDevice();
 }
@@ -560,7 +618,12 @@ struct Upsample::Impl {
     return tasks;
   }
 
-  void compile() { chain = chainFor(dev, core, commands()); }
+  bool dirty = true;  // the own chain, built at the next run (in a Model it is never used)
+  void compile() { dirty = true; }
+  void build() {
+    chain = chainFor(dev, core, commands());
+    dirty = false;
+  }
 };
 
 Upsample::Upsample(const Device& dev, const UpsampleDesc& desc, int core) : p_(std::make_unique<Impl>(dev)) {
@@ -604,6 +667,7 @@ void Upsample::bindOutput(const Buffer* buffer, size_t offset) {
 void Upsample::run() {
   Impl& p = *p_;
   if (!p.bi.buf || !p.bo.buf) ownAll(p, {{&p.in, p.inBytes()}, {&p.out, p.outBytes()}});
+  if (p.dirty) p.build();
   p.last_us = runTimed(p.dev, p.chain, p.core);
   (p.bo.buf ? *p.bo.buf : *p.out).syncFromDevice();
 }

@@ -22,7 +22,8 @@ from .ir import _per_channel as ir_per_channel
 from .ir import die
 
 ACT_NONE, ACT_RELU, ACT_SIGMOID, ACT_SILU = 0, 1, 2, 3
-ACT_HARDSWISH, ACT_HARDSIGMOID, ACT_LEAKY, ACT_GELU, ACT_TANH, ACT_MISH, ACT_ELU, ACT_CLIP = 4, 5, 6, 7, 8, 9, 10, 11
+ACT_HARDSWISH, ACT_HARDSIGMOID, ACT_LEAKY, ACT_GELU, ACT_TANH, ACT_MISH, ACT_ELU, ACT_CLIP, ACT_EXP = \
+    4, 5, 6, 7, 8, 9, 10, 11, 12
 
 
 def lut_act(g, n):
@@ -565,6 +566,14 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
             continue
         lin = _linear(g, n)
         if lin is None:
+            att = _attention(g, n, cons, lambda t: _cval(g, t)) if npu_attention else None
+            if att is not None and not any(id(m) in taken for m in att[0]) and \
+                    not os.environ.get("RNPU_CPU_SOFTMAX"):  # (a debugging switch)
+                members, scale, mm1, mm2, bias = att
+                take(Op("attention", members[-1], members, [n.inputs[0], n.inputs[1], members[-1].inputs[1]],
+                        members[-1].outputs[0], scale=scale, mm1=mm1, mm2=mm2, bias=bias))
+                mm_nodes.add(id(members[-1]))
+                continue
             mm = _matmul_dyn(g, n) if npu_attention else None  # (fp16 on its own, in an int8 model too)
             if mm is not None:
                 take(Op("matmul", n, [n], list(n.inputs[:2]), n.outputs[0], **mm))
@@ -1089,6 +1098,108 @@ def layernorm_steps(K, H, W, eps, gamma=None, beta=None, wide=True, amax=None):
     if shift:
         chans["yb"] = K
     return steps, chans
+
+
+def softmax_steps(N, H, W):
+    """A softmax over the N channels of H x W pixels (attention scores: keys
+    as channels, queries as pixels), as NPU nodes, fp16:
+
+        mx = max over the channels      DPU MINMAX_CTL: one value per pixel,
+                                        packed (tasks of <= 128 pixels)
+        d  = conv(mx; -1) + x           mx read as one-element pixels
+        e  = exp(d)                     the table, over d / 2 (e^(2t) on
+                                        [-8, 0]: down to e^-16), its integers
+                                        in steps of 2^-14
+        z  = conv(e; 2^-14)             the sums
+        r  = 1 / z                      0x7800 - bits(z) (int16, 12%), three
+                                        Newton steps r (2 - z r)
+        p  = conv(r; 2^-14 / 8) * e     (r's 8 lanes are equal)
+
+    Returns [(op, input keys, output key, attributes)] over the keys x, y and
+    internal ones, {internal key: channels} and {key: tensor scale}."""
+    if H != 1:
+        raise ValueError("softmax_steps: one row of pixels")
+    st = 1.0 / 16384.0
+    bc = np.zeros((N, 8))
+    bc[:, :] = st / 8
+    steps = [
+        ("NpuDpu", ["x"], "mx", dict(data_format=0x48000002, rdma_mode=0x17841, bs_cfg=0x53, bs_alu=0, bs_mul=0,
+                                     bn_cfg=0x53, bn_alu=0, bn_mul=0, ew_cfg=0x383, out_scale=1,
+                                     out_shift=0x40000000, minmax=7, offset_pend=0xfbff, reduce=1)),
+        ("NpuConv", ["mx", "x"], "d", dict(_conv16(1, H, W, N, -np.ones((N, 1)), add=True), packed_input=1)),
+        ("NpuConv", ["d"], "e", dict(_conv16(N, H, W, N, np.full(N, 0.5), dw=True), act=ACT_EXP, act_alpha=2.0,
+                                     lut_step=st, out_q=[st, 0])),
+        ("NpuConv", ["e"], "z", _conv16(N, H, W, 16, np.full((16, N), st))),
+        ("NpuDpu", ["z"], "r0", dict(data_format=0x24000001, rdma_mode=0xf821, bs_cfg=0x42, bs_alu=0,
+                                     bs_mul=0xffff0000, bn_cfg=0x20050, bn_alu=0x7800, bn_mul=0, ew_cfg=0x383,
+                                     out_scale=1)),
+    ]
+    base = dict(data_format=0x48000002, rdma_mode=0x17849, bn_cfg=0x53, bn_alu=0, bn_mul=0, ew_cfg=0x108003c4,
+                out_scale=0x10001)
+    for it in range(3):
+        r, rn = f"r{it}", f"r{it + 1}"
+        steps += [("NpuDpu", ["z", r], "t", dict(base, bs_cfg=0x42, bs_alu=0, bs_mul=0xbc000000)),
+                  ("NpuDpu", ["t", r], rn, dict(base, bs_cfg=0x20050, bs_alu=0x40000000, bs_mul=0))]
+    steps.append(("NpuConv", ["r3", "e"], "y", _conv16(8, H, W, N, bc, add=True, mul=True)))
+    chans = dict(mx=1, d=N, e=N, z=16, r0=8, r1=8, r2=8, r3=8, t=8)
+    return steps, chans, {"e": st}
+
+
+def _cval(g, name):
+    if name in g.consts and np.size(g.consts[name]) == 1:
+        return float(np.asarray(g.consts[name]).reshape(-1)[0])
+    return None
+
+
+def _attention(g, n, cons, cval):
+    """attention: MatMul(Q, K^T) [* / by a constant] [+ a constant per key]
+    -> Softmax(last axis) -> MatMul(., V), both products per batch element
+    (_matmul_dyn), the scores one row of queries (tokens_hw): (members,
+    scale, scores geometry, values geometry, per-head bias or None), or
+    None."""
+    mm1 = _matmul_dyn(g, n)
+    if mm1 is None or tokens_hw(mm1["M"])[0] != 1:
+        return None
+    members, scale, s = [n], 1.0, n.outputs[0]
+    c = cons.get(s, [])
+    if len(c) == 1 and c[0].op in ("Mul", "Div") and s not in g.outputs:
+        k = next((cval(t) for t in c[0].inputs if t != s), None)
+        if k is None or k == 0:
+            return None
+        scale = k if c[0].op == "Mul" else 1.0 / k
+        members.append(c[0])
+        s = c[0].outputs[0]
+        c = cons.get(s, [])
+    # A constant added to the scores per key (a mask: Paraformer's), the same
+    # for every query: each head's convolution takes it as its bias.
+    bias = None
+    if len(c) == 1 and c[0].op == "Add" and s not in g.outputs:
+        k = next((t for t in c[0].inputs if t != s), None)
+        sh = g.shape[s]
+        if k is None or k not in g.consts:
+            return None
+        kv = np.asarray(g.consts[k], np.float64)
+        kv = kv.reshape((1,) * (len(sh) - kv.ndim) + kv.shape)
+        if kv.shape[-2] != 1 or kv.shape[-1] not in (1, mm1["N"]):
+            return None
+        heads = np.broadcast_to(kv, tuple(sh[:-2]) + (1, mm1["N"])).reshape(mm1["batch"], mm1["N"])
+        bias = np.maximum(heads, -30000.0)  # (-inf masks: fp16 would make inf - inf)
+        members.append(c[0])
+        s = c[0].outputs[0]
+        c = cons.get(s, [])
+    if len(c) != 1 or c[0].op != "Softmax" or s in g.outputs or \
+            int(c[0].attr("axis", -1)) % len(g.shape[s]) != len(g.shape[s]) - 1:
+        return None
+    members.append(c[0])
+    p = c[0].outputs[0]
+    c = cons.get(p, [])
+    if len(c) != 1 or c[0].op != "MatMul" or c[0].inputs[0] != p or p in g.outputs:
+        return None
+    mm2 = _matmul_dyn(g, c[0])
+    if mm2 is None or mm2["batch"] != mm1["batch"] or mm2["M"] != mm1["M"] or mm2["K"] != mm1["N"]:
+        return None
+    members.append(c[0])
+    return members, scale, mm1, mm2, bias
 
 
 def conv_attrs_f16(P, op):

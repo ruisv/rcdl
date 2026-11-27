@@ -53,6 +53,8 @@ class Device {
   uint32_t action(uint32_t act, uint32_t value = 0) const;
 
   int fd() const;
+  /// What tells this device's open driver handle apart (copies share it).
+  const void* identity() const { return fd_.get(); }
 
  private:
   Device() = default;

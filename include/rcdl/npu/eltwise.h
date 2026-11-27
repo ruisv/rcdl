@@ -92,6 +92,8 @@ struct DpuOpDesc {
   // surface written to the same place (one atom of output).
   uint32_t minmax = 0, offset_pend = 0;
   bool reduce = false;
+  uint32_t erdma_cfg = 0;       // DPU_RDMA ERDMA_CFG as it is (0: the usual one)
+  bool packed_operand = false;  // the operand is one 16-bit value per pixel (a reduction's output)
 };
 
 class DpuOp {

@@ -33,6 +33,7 @@ option(RCDL_NPU_ONLY
 add_library(rcdl_npu STATIC
   src/npu/device.cc
   src/npu/conv.cc
+  src/npu/const_pool.cc
   src/npu/pool.cc
   src/npu/program.cc
   src/npu/eltwise.cc

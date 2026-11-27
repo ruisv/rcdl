@@ -268,6 +268,45 @@ def emit(em, g, inputs, P=None, args_=None):
                 names[key] = nm
             for opn, ins, out, attrs in steps:
                 em.node(opn, [names[i] for i in ins], [names[out]], **attrs)
+        elif op.kind == "attention":
+            # Per batch element (head): its rows of Q to the NPU, the scores
+            # by K^T as run-time weights (the scale folded in), the softmax
+            # on the NPU, the values by V as run-time weights, its rows back.
+            q, kt, v = (need_cpu(t) for t in op.ins)
+            m1, m2 = op.mm1, op.mm2
+            M, D, Nk, Dv = m1["M"], m1["K"], m1["N"], m2["N"]
+            th, tw = npum.tokens_hw(M)
+            steps, chans, scales = npum.softmax_steps(Nk, th, tw)
+
+            def npu_t(nm, c, s=1.0):
+                em.g.shape[nm] = [1, c, th, tw]
+                em.tensor(nm, where="npu", c=c, h=th, w=tw, root=-1, off=0, q=[float(s), 0], fmt="f16")
+                return nm
+            wz = lambda o, i: np.zeros((o, 1, 1, i), np.float16).tobytes()
+            # Every head's rows in, then every head's NPU work (one segment),
+            # then every head's rows out.
+            heads = [tuple(npu_t(f"{op.out}:{tag}{k}@npu", c) for tag, c in
+                           (("q", D), ("s", Nk), ("p", Nk), ("y", Dv))) for k in range(m1["batch"])]
+            for k, (an, _, _, _) in enumerate(heads):
+                em.node("CpuToNpu", [q], [an], rows=1, at=k * M * D)
+            for k, (an, sn, pn, yn) in enumerate(heads):
+                names = {"x": sn, "y": pn}
+                for key, c in chans.items():
+                    names[key] = npu_t(f"{op.out}:sm{k}_{key}@npu", c, scales.get(key, 1.0))
+                em.node("NpuConv", [an], [sn], in_h=th, in_w=tw, in_c=D, out_c=Nk, kh=1, kw=1, sh=1, sw=1,
+                        pads=[0, 0, 0, 0], depthwise=0, relu=0, act=0, act_alpha=0.0, act_beta=0.0, add=0, fp16=1,
+                        in_q=[1.0, 0], out_q=[1.0, 0], w_q=[1.0, 0], w_scales=[], w_zps=[], weights=wz(Nk, D),
+                        bias=(np.zeros(Nk) if op.bias is None else op.bias[k]).astype("<f4").tobytes(),
+                        dyn_w=em.tensor(kt), dyn_off=k * D * Nk, dyn_scale=float(op.scale))
+                for opn, ins, out, attrs in steps:
+                    em.node(opn, [names[i] for i in ins], [names[out]], **attrs)
+                em.node("NpuConv", [pn], [yn], in_h=th, in_w=tw, in_c=Nk, out_c=Dv, kh=1, kw=1, sh=1, sw=1,
+                        pads=[0, 0, 0, 0], depthwise=0, relu=0, act=0, act_alpha=0.0, act_beta=0.0, add=0, fp16=1,
+                        in_q=[1.0, 0], out_q=[1.0, 0], w_q=[1.0, 0], w_scales=[], w_zps=[], weights=wz(Dv, Nk),
+                        bias=np.zeros(Dv, "<f4").tobytes(), dyn_w=em.tensor(v), dyn_off=k * Nk * Dv)
+            for k, (_, _, _, yn) in enumerate(heads):
+                em.node("NpuToCpu", [yn], [op.out], rows=1, at=k * M * Dv)
+            loc.setdefault(op.out, set()).add("cpu")
         elif op.kind == "matmul":
             # Per batch element: its rows of A to the NPU, a 1x1 fp16
             # convolution with B's slice as run-time weights, its rows back.

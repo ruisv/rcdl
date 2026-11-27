@@ -126,6 +126,9 @@ inline bool lutFunction(Activation act, float a, float b, std::function<double(d
     case A::kElu:
       f = [a](double x) { return x >= 0 ? x : a * (std::exp(x) - 1.0); };
       return true;
+    case A::kExp:  // e^(a x) for x in [-8, 0] (a softmax's, after its maximum); 1 = 2^14 steps
+      f = [a](double x) { return std::exp(double(a) * std::min(x, 0.0)); }, step = 1.0 / 16384.0, hi = 0.0;
+      return true;
     case A::kClip:  // [a, b] within [-8, 8]
       f = [a, b](double x) { return std::fmin(double(b), std::fmax(double(a), x)); }, hi = 0.0;
       return true;
