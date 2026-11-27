@@ -45,6 +45,7 @@ struct DpuJob {
   unsigned rdma_width = 0, rdma_height = 0, rdma_channels = 0;
   uint32_t src = 0, ew_base = 0, ew_surf_stride = 0;  // pixels
   bool erdma = false;
+  uint32_t erdma_size = 1;  // the addend's element size code: 1 int8, 2 fp16
   uint32_t rdma_feature_mode = 0x7801, src_dma_cfg = 0;
   // A row band of a taller tensor: bytes the read DMAs skip after each
   // surface's band (the vendor runtime sets both to the rows left out).
@@ -100,7 +101,7 @@ void emitDpuJob(std::vector<uint64_t>& r, const DpuJob& j) {
   emit(REG_DPU_RDMA_RDMA_NRDMA_CFG, 0);
   emit(REG_DPU_RDMA_RDMA_BN_BASE_ADDR, 0);
   emit(REG_DPU_RDMA_RDMA_ERDMA_CFG, j.erdma ? DPU_RDMA_RDMA_ERDMA_CFG_ERDMA_DATA_MODE(1) |
-                                                  DPU_RDMA_RDMA_ERDMA_CFG_ERDMA_DATA_SIZE(1)
+                                                  DPU_RDMA_RDMA_ERDMA_CFG_ERDMA_DATA_SIZE(j.erdma_size)
                                             : DPU_RDMA_RDMA_ERDMA_CFG_ERDMA_DISABLE(1));
   emit(REG_DPU_RDMA_RDMA_EW_BASE_ADDR, j.ew_base);
   emit(REG_DPU_RDMA_RDMA_EW_SURF_STRIDE, DPU_RDMA_RDMA_EW_SURF_STRIDE_EW_SURF_STRIDE(j.ew_surf_stride));
@@ -199,7 +200,8 @@ struct Add::Impl {
   double last_us = 0;
   explicit Impl(const Device& dv) : dev(dv) {}
 
-  size_t bytes() const { return size_t(divUp(unsigned(d.c), kAtom)) * kAtom * d.h * d.w; }
+  unsigned cpa() const { return d.fp16 ? 8u : kAtom; }  // channels per 16-byte atom
+  size_t bytes() const { return size_t(divUp(unsigned(d.c), cpa())) * 16 * d.h * d.w; }
 
   std::vector<TaskCommands> commands() const {
     // One task, or on all cores one row band per core.
@@ -215,9 +217,40 @@ struct Add::Impl {
   }
 
   TaskCommands band(unsigned r0, unsigned r1) const {
-    const unsigned c16 = divUp(unsigned(d.c), kAtom) * kAtom, plane = unsigned(d.w * d.h);
-    const uint32_t skip = r0 * unsigned(d.w) * kAtom;  // bytes to the band in each surface
+    const unsigned c16 = divUp(unsigned(d.c), cpa()) * cpa(), plane = unsigned(d.w * d.h);
+    const uint32_t skip = r0 * unsigned(d.w) * 16;  // bytes to the band in each surface
     DpuJob j;
+    if (d.fp16) {
+      // The vendor runtime's fp16 add / multiply (DPU alone, both operands
+      // from memory): every stage but EW bypassed, EW a + b (ALU, sum) or
+      // a * b (multiplier) on fp32, the output back to fp16.
+      j.data_format = DPU_DATA_FORMAT_OUT_PRECISION(2) | DPU_DATA_FORMAT_IN_PRECISION(2) |
+                      DPU_DATA_FORMAT_PROC_PRECISION(2);
+      j.ew_cfg = DPU_EW_CFG_EW_DATA_MODE(1) | DPU_EW_CFG_EDATA_SIZE(2) | DPU_EW_CFG_EW_LUT_BYPASS(1) |
+                 DPU_EW_CFG_EW_OP_SRC(1) | (d.relu ? 0 : DPU_EW_CFG_EW_RELU_BYPASS(1)) |
+                 (d.mul ? DPU_EW_CFG_EW_OP_TYPE(1) | DPU_EW_CFG_EW_OP_CVT_BYPASS(1) : DPU_EW_CFG_EW_ALU_ALGO(2));
+      j.out_scale = DPU_OUT_CVT_SCALE_FP32TOFP16_EN(1) | DPU_OUT_CVT_SCALE_OUT_CVT_SCALE(1);
+      j.erdma_size = 2;
+      j.rdma_feature_mode = 0x17849;  // fp16 in and processing, MRDMA fp16 -> fp32, from memory
+      j.dst = bo.addr(out) + skip;
+      j.dst_surf_stride = plane;
+      j.width = unsigned(d.w);
+      j.height = r1 - r0;
+      j.channels = c16;
+      j.orig_channels = unsigned(d.c);
+      j.surface_add = plane;
+      j.rdma_width = unsigned(d.w);
+      j.rdma_height = r1 - r0;
+      j.rdma_channels = c16;
+      j.src = ba.addr(a) + skip;
+      j.erdma = true;
+      j.ew_base = bb.addr(b) + skip;
+      j.ew_surf_stride = plane;
+      j.surf_notch = (unsigned(d.h) - (r1 - r0)) * unsigned(d.w) * 16;
+      std::vector<uint64_t> w;
+      emitDpuJob(w, j);
+      return dpuTask(std::move(w));
+    }
     j.data_format = DPU_DATA_FORMAT_BS_MUL_SHIFT_VALUE_NEG(rq.a_shift);
     j.dst = bo.addr(out) + skip;
     j.dst_surf_stride = plane;
@@ -264,6 +297,11 @@ Add::Add(const Device& dev, const AddDesc& desc, int core) : p_(std::make_unique
   p.core = core;
   p.mask = coreMaskOf(core);
   if (d.h <= 0 || d.w <= 0 || d.c <= 0) fail("empty shape");
+  if (d.mul && !d.fp16) fail("a multiply is fp16 only");
+  if (d.fp16) {
+    p.compile();
+    return;
+  }
   for (const QuantParam* q : {&d.a, &d.b, &d.output})
     if (q->zero_point < 0 || q->zero_point > 255 || !(q->scale > 0))
       fail("zero points must be 0..255 and scales positive");
@@ -372,7 +410,7 @@ struct Upsample::Impl {
   double last_us = 0;
   explicit Impl(const Device& dv) : dev(dv) {}
 
-  unsigned surfaces() const { return divUp(unsigned(d.c), kAtom); }
+  unsigned surfaces() const { return divUp(unsigned(d.c), d.fp16 ? 8u : kAtom); }
   size_t inBytes() const { return size_t(surfaces()) * kAtom * d.h * d.w; }
   size_t outBytes() const { return size_t(surfaces()) * kAtom * 4 * d.h * d.w; }
 

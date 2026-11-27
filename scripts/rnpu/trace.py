@@ -61,10 +61,16 @@ def main(argv=None):
                 fn = fn[:-8] + ".npy"
             if not os.path.exists(fn) or o not in vals:
                 continue
-            got = np.load(fn).astype(np.float64).reshape(-1)
-            want = np.asarray(vals[o], np.float64).reshape(-1)
+            got = np.load(fn).astype(np.float64)
+            want = np.asarray(vals[o], np.float64)
             if got.size != want.size:
                 continue
+            # An NPU dump of a token tensor [..., M, K] (the rows layout) is
+            # [1, K, H, W] with H * W = M: back to tokens first.
+            if fn.endswith("_npu.npy") and got.ndim == 4 and want.ndim >= 2 and got.shape[1] == want.shape[-1] \
+                    and got.shape[2] * got.shape[3] == int(np.prod(want.shape[:-1])) and got.shape != want.shape:
+                got = got.reshape(got.shape[1], -1).T
+            got, want = got.reshape(-1), want.reshape(-1)
             den = np.linalg.norm(got) * np.linalg.norm(want)
             cos = float(got @ want / den) if den else 1.0
             mad = float(np.abs(got - want).max()) if got.size else 0.0

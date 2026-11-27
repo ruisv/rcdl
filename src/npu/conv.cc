@@ -157,13 +157,19 @@ struct Conv2d::Impl {
 
   bool perChannel() const { return !d.weight_scales.empty(); }
   int lut_id = -1;
+  /// The table of an activation it runs through the lookup table. fp16:
+  /// the output is the table's integers (fp16 holds them exactly up to
+  /// 2048, to 11 bits past), in units of d.lut_out_step: the tensor's
+  /// scale, which its readers undo (measured: OUT_CVT_SHIFT on fp16 is an
+  /// integer shift, the fraction lost; OUT_PRECISION 5, the vendor's int16
+  /// output, hangs this configuration).
   int lutFn() const {
-    if (d.fp16 || prelu8()) return detail::kLutNone;
-    if (lut_id < 0) const_cast<Impl*>(this)->lut_id = detail::lutIdFor(d.activation, d.act_alpha, d.act_beta);
+    if ((d.fp16 && (preluOn() || d.activation == Activation::kRelu)) || prelu8()) return detail::kLutNone;
+    if (lut_id < 0) const_cast<Impl*>(this)->lut_id = detail::lutIdFor(d.activation, d.act_alpha, d.act_beta, d.fp16 ? d.lut_out_step : 0.0);
     return lut_id;
   }
   /// The per-channel BS layout: per-channel weights, or a lookup table.
-  bool pcMul() const { return perChannel() || lutFn() != 0; }
+  bool pcMul() const { return perChannel() || (lutFn() != 0 && !d.fp16); }
   bool reluOn() const { return d.relu || d.activation == Activation::kRelu; }
   /// Weight zero point (uint8 domain) of output channel `oc`.
   int wzp(unsigned oc) const {
@@ -648,7 +654,10 @@ struct Conv2d::Impl {
     const unsigned ic2_n = d.depthwise ? std::min(alignUp(in_c_aligned, groups), groups) : std::min(w_c, groups);
     const unsigned oc2_n = std::min(oc_count, wa());
     const size_t size = size_t(kh) * kw * oc_count * alignUp(std::max(in_c_aligned, w_c), 32) * eb() * 2;
-    weights = std::make_unique<Buffer>(dev, size, Buffer::kCacheable, core_mask);
+    // Repacked in place when it exists (updateWeights()): the compiled
+    // commands point at this buffer.
+    // (size(): the allocation, rounded up to whole pages.)
+    if (!weights || weights->size() < size) weights = std::make_unique<Buffer>(dev, size, Buffer::kCacheable, core_mask);
     int8_t* out = weights->as<int8_t>();
     uint16_t* out16 = weights->as<uint16_t>();
     const uint16_t* w16 = reinterpret_cast<const uint16_t*>(w);
@@ -828,7 +837,10 @@ struct Conv2d::Impl {
   }
 
   void computeRequant() {
-    if (d.fp16) return;  // the float path converts fp32 -> fp16 at scale 1
+    if (d.fp16) {  // the float path converts fp32 -> fp16 at scale 1
+      rq.lut = lutFn();
+      return;
+    }
     if (lutFn()) {
       computeLutRequant();
       return;
@@ -1096,6 +1108,7 @@ struct Conv2d::Impl {
     emit(REG_DPU_FEATURE_MODE_CFG, DPU_FEATURE_MODE_CFG_BURST_LEN(15) |
                                        DPU_FEATURE_MODE_CFG_OUTPUT_MODE(out_mode) |
                                        (d.depthwise ? DPU_FEATURE_MODE_CFG_CONV_MODE(3) : 0));
+    const bool f16lut = f16() && lut;
     emit(REG_DPU_DATA_FORMAT, f16() ? DPU_DATA_FORMAT_OUT_PRECISION(2) | DPU_DATA_FORMAT_IN_PRECISION(2) |
                                           DPU_DATA_FORMAT_PROC_PRECISION(2)
                                     : (pc_mul ? DPU_DATA_FORMAT_BS_MUL_SHIFT_VALUE_NEG(14) : 0) |
@@ -1135,12 +1148,16 @@ struct Conv2d::Impl {
     // per channel read from memory (NRDMA; the vendor runtime's layout).
     emit(REG_DPU_BN_CFG, preluOn() || prelu8() ? DPU_BN_CFG_BN_RELU_BYPASS(1) | DPU_BN_CFG_BN_MUL_PRELU(1) |
                                                      DPU_BN_CFG_BN_ALU_BYPASS(1)
-                         : lut ? DPU_BN_CFG_BN_ALU_ALGO(2) | DPU_BN_CFG_BN_RELU_BYPASS(1)
+                         : lut ? DPU_BN_CFG_BN_ALU_ALGO(2) | DPU_BN_CFG_BN_RELU_BYPASS(1)  // (fp16: the vendor's)
                                : DPU_BN_CFG_BN_RELU_BYPASS(1) | DPU_BN_CFG_BN_MUL_BYPASS(1) |
                                      DPU_BN_CFG_BN_ALU_BYPASS(1) | DPU_BN_CFG_BN_BYPASS(1));
-    emit(REG_DPU_BN_ALU_CFG, 0);
+    // fp16 into the table: x * (1 / in_step) on fp32, the operand an fp16
+    // (the vendor runtime's 0x6984 is 2824 for its own table range), and an
+    // ALU operand of -0.0 as it writes.
+    emit(REG_DPU_BN_ALU_CFG, f16lut ? 0x80000000u : 0u);
     emit(REG_DPU_BN_MUL_CFG,
-         preluOn()  ? DPU_BN_MUL_CFG_BN_MUL_SRC(1)
+         f16lut     ? DPU_BN_MUL_CFG_BN_MUL_OPERAND(toHalf(float(1.0 / detail::lutSpec(lutFn()).in_step)))
+         : preluOn()  ? DPU_BN_MUL_CFG_BN_MUL_SRC(1)
          : prelu8() ? DPU_BN_MUL_CFG_BN_MUL_OPERAND(rq.prelu_mul)
          : lut      ? DPU_BN_MUL_CFG_BN_MUL_OPERAND(rq.bn_mul) | DPU_BN_MUL_CFG_BN_MUL_SHIFT_VALUE(rq.bn_shift)
                     : 0);
@@ -1169,7 +1186,7 @@ struct Conv2d::Impl {
       emit(REG_DPU_EW_CVT_SCALE_VALUE, DPU_EW_CVT_SCALE_VALUE_EW_OP_CVT_SCALE(1));
     }
     emit(REG_DPU_EW_RELUX_CMP_VALUE, 0);
-    if (f16()) {  // fp32 -> fp16, scale 1
+    if (f16()) {  // fp32 -> fp16, scale 1 (through the table: its integers)
       emit(REG_DPU_OUT_CVT_OFFSET, 0);
       emit(REG_DPU_OUT_CVT_SCALE, DPU_OUT_CVT_SCALE_FP32TOFP16_EN(1) | DPU_OUT_CVT_SCALE_OUT_CVT_SCALE(1));
       emit(REG_DPU_OUT_CVT_SHIFT, 0);
@@ -1387,7 +1404,8 @@ Conv2d::Conv2d(const Device& dev, const Conv2dDesc& desc, const uint8_t* weights
   if (d.outH() <= 0 || d.outW() <= 0) fail("kernel larger than the padded input");
   if (d.fp16) {
     if (d.add || d.max_pool.enabled || p.pix) fail("fp16: no addend, fused pool or pixel input yet");
-    if (d.activation != Activation::kNone && d.activation != Activation::kRelu && d.activation != Activation::kLeakyRelu)
+    if (d.activation != Activation::kNone && d.activation != Activation::kRelu && d.activation != Activation::kLeakyRelu &&
+        detail::lutIdFor(d.activation, d.act_alpha, d.act_beta, d.lut_out_step) == 0)
       fail("fp16: only ReLU, LeakyReLU or PReLU");
     if (!d.prelu.empty() && d.prelu.size() != size_t(d.out_c)) fail("fp16: one PReLU slope per output channel");
   }
@@ -1495,6 +1513,12 @@ void Conv2d::run(const uint8_t* in, uint8_t* out) {
   p.input->syncToDevice();
   p.submit();
   readOutput(out);
+}
+
+void Conv2d::updateWeights(const uint8_t* weights) {
+  Impl& p = *p_;
+  if (p.pack_in > 1 || p.pack_out > 1) fail("updateWeights on a row-packed convolution");
+  p.packWeights(weights);
 }
 
 void Conv2d::bindInput(const Buffer* buffer, size_t offset) {

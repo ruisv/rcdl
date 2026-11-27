@@ -23,6 +23,7 @@ struct PpuJob {
   // the same as in_w / out_w).
   unsigned src_line_px = 0, dst_line_px = 0;
   bool flying_in = false;  // the input streams from the DPU of the same task
+  bool fp16 = false;       // fp16 data (PROC / IN precision 2, the vendor runtime's)
 };
 
 /// Appends the PPU (and, reading from memory, PPU_RDMA) registers of a max
@@ -66,7 +67,7 @@ inline void emitPpu(std::vector<uint64_t>& r, const PpuJob& j) {
   emit(REG_PPU_DST_SURF_STRIDE, dst_line * j.out_h * kAtom);
   // INDEX_ADD (the vendor runtime's value). DPU_FLYIN stays 0 even when the
   // input flies in from the DPU: setting it corrupts the result (measured).
-  emit(REG_PPU_DATA_FORMAT, dst_line * j.out_h * kAtom);
+  emit(REG_PPU_DATA_FORMAT, dst_line * j.out_h * kAtom | (j.fp16 ? PPU_DATA_FORMAT_PROC_PRECISION(2) : 0u));
   emit(REG_PPU_MISC_CTRL, PPU_MISC_CTRL_BURST_LEN(3));
   if (!j.flying_in) {
     emit(REG_PPU_RDMA_RDMA_CUBE_IN_WIDTH, j.in_w - 1);
@@ -75,7 +76,7 @@ inline void emitPpu(std::vector<uint64_t>& r, const PpuJob& j) {
     emit(REG_PPU_RDMA_RDMA_SRC_BASE_ADDR, j.in_addr);
     emit(REG_PPU_RDMA_RDMA_SRC_LINE_STRIDE, src_line * kAtom);
     emit(REG_PPU_RDMA_RDMA_SRC_SURF_STRIDE, src_line * j.in_h * kAtom);
-    emit(REG_PPU_RDMA_RDMA_DATA_FORMAT, PPU_RDMA_RDMA_DATA_FORMAT_IN_PRECISION(1));
+    emit(REG_PPU_RDMA_RDMA_DATA_FORMAT, PPU_RDMA_RDMA_DATA_FORMAT_IN_PRECISION(j.fp16 ? 2 : 1));
   }
 }
 

@@ -14,6 +14,8 @@
 #include <map>
 #include <sstream>
 
+#include <sched.h>
+
 #include "cpu_ops.h"
 #include "half.h"
 #include "mpack.h"
@@ -74,6 +76,12 @@ struct Model::Impl {
     std::unique_ptr<Add> add;
     std::unique_ptr<Upsample> up;
     int in = -1, in2 = -1, out = -1;
+    // A product of two activations: the weights are [off, off + K*N) of CPU
+    // tensor dyn_w ([K][N]), repacked before every run.
+    int dyn_w = -1;
+    size_t dyn_off = 0;
+    int dyn_k = 0, dyn_n = 0;
+    std::vector<uint16_t> dyn_buf;
     std::vector<TaskCommands> commands() const {
       if (conv) return conv->commands();
       if (pool) return pool->commands();
@@ -87,6 +95,7 @@ struct Model::Impl {
     cpu::Kernel kernel;
     std::vector<int> ops;  // an NPU segment: indices into `ops`
     std::vector<cpu::Tensor*> in, out;  // a CPU step's tensors (RCDL_NPU_POISON checks them)
+    std::vector<int> dyn;               // an NPU segment's ops with run-time weights
     std::unique_ptr<Program> prog;
     double us = 0;
   };
@@ -108,12 +117,59 @@ struct Model::Impl {
     return T.raw ? T.raw_bytes : size_t((T.c + T.ca() - 1) / T.ca()) * 16 * size_t(T.h) * size_t(T.w);
   }
 
-  cpu::Kernel npuToCpu(int t, cpu::Tensor* y) {
+  /// A run-time-weight convolution's weights from its CPU tensor: [K][N]
+  /// there, [N][K] fp16 (OHWI of a 1x1) for the convolution.
+  void loadDynWeights(NpuOp& L) {
+    const float* B = cpu[size_t(L.dyn_w)].ptr() + L.dyn_off;
+    const int K = L.dyn_k, N = L.dyn_n;
+    L.dyn_buf.resize(size_t(K) * size_t(N));
+    uint16_t* w = L.dyn_buf.data();
+    cpu::parallelFor(N, [&](int64_t a, int64_t e) {
+      for (int64_t n = a; n < e; ++n)
+        for (int k = 0; k < K; ++k) w[size_t(n) * size_t(K) + size_t(k)] = toHalf(B[size_t(k) * size_t(N) + size_t(n)]);
+    }, 8);
+    L.conv->updateWeights(reinterpret_cast<const uint8_t*>(w));
+  }
+
+  // The rows layout (a linear layer's tokens): the CPU tensor is [h*w][c]
+  // row-major, channels innermost, instead of [c][h][w].
+  // `at`: the rows go to elements [at, at + c*h*w) of the CPU tensor (one
+  // head of a batched product).
+  cpu::Kernel npuToCpu(int t, cpu::Tensor* y, bool rows = false, long slice = -1) {
+    const size_t at = slice >= 0 ? size_t(slice) : 0;
     Impl& p = *this;
   const NpuTensor T = p.npu[size_t(t)];
   Buffer* b = p.buf(t);
   const size_t off = p.offsetBytes(t);
-  if (y->numel() != size_t(T.c) * T.h * T.w) fail("NpuToCpu: element counts differ");
+  if (slice >= 0 ? y->numel() < at + size_t(T.c) * T.h * T.w : y->numel() != size_t(T.c) * T.h * T.w)
+    fail("NpuToCpu: element counts differ");
+  if (slice >= 0 && !rows) fail("NpuToCpu: a slice needs the rows layout");
+  if (rows)
+    return [=] {
+      b->syncFromDevice();
+      const size_t HW = size_t(T.h) * T.w, A = size_t(T.ca()), C = size_t(T.c), G = (C + A - 1) / A;
+      const uint8_t* base = b->as<const uint8_t>() + off;
+      float* Y = y->ptr() + at;
+      const float s = T.q.scale;
+      const int zp = T.q.zero_point - 128;
+      // Token m's channels sit in G atoms, one per channel group, HW atoms
+      // apart: each is A contiguous values.
+      cpu::parallelFor(int64_t(HW), [&](int64_t a, int64_t e) {
+        for (int64_t m = a; m < e; ++m) {
+          float* yp = Y + size_t(m) * C;
+          for (size_t g = 0; g < G; ++g) {
+            const size_t n = std::min(A, C - g * A), at = (g * HW + size_t(m)) * A;
+            if (T.f16) {
+              const uint16_t* src = reinterpret_cast<const uint16_t*>(base) + at;
+              for (size_t j = 0; j < n; ++j) yp[g * A + j] = fromHalf(src[j]) * s;
+            } else {
+              const int8_t* src = reinterpret_cast<const int8_t*>(base) + at;
+              for (size_t j = 0; j < n; ++j) yp[g * A + j] = float(int(src[j]) - zp) * s;
+            }
+          }
+        }
+      }, 16);
+    };
   if (T.f16)
     return [=] {
       b->syncFromDevice();
@@ -127,7 +183,7 @@ struct Model::Impl {
           const int64_t g = i / int64_t(HW), k = i % int64_t(HW);
           const uint16_t* src = raw + size_t(i) * 8;
           const int c0 = int(g) * 8, n = std::min(8, T.c - c0);
-          for (int j = 0; j < n; ++j) Y[size_t(c0 + j) * HW + size_t(k)] = fromHalf(src[j]);
+          for (int j = 0; j < n; ++j) Y[size_t(c0 + j) * HW + size_t(k)] = fromHalf(src[j]) * T.q.scale;
         }
       }, 16384);
     };
@@ -146,12 +202,44 @@ struct Model::Impl {
   };
 }
 
-  cpu::Kernel cpuToNpu(const cpu::Tensor* x, int t) {
+  cpu::Kernel cpuToNpu(const cpu::Tensor* x, int t, bool rows = false, long slice = -1) {
+    const size_t at = slice >= 0 ? size_t(slice) : 0;
     Impl& p = *this;
   const NpuTensor T = p.npu[size_t(t)];
   Buffer* b = p.buf(t);
   const size_t off = p.offsetBytes(t);
-  if (x->numel() != size_t(T.c) * T.h * T.w) fail("CpuToNpu: element counts differ");
+  if (slice >= 0 ? x->numel() < at + size_t(T.c) * T.h * T.w : x->numel() != size_t(T.c) * T.h * T.w)
+    fail("CpuToNpu: element counts differ");
+  if (slice >= 0 && !rows) fail("CpuToNpu: a slice needs the rows layout");
+  if (rows)
+    return [=] {
+      const size_t HW = size_t(T.h) * T.w, A = size_t(T.ca()), C = size_t(T.c), G = (C + A - 1) / A;
+      uint8_t* base = b->as<uint8_t>() + off;
+      const float* X = x->ptr() + at;
+      const float inv = 1.f / T.q.scale;
+      const int zp = T.q.zero_point;
+      cpu::parallelFor(int64_t(HW), [&](int64_t a, int64_t e) {
+        for (int64_t m = a; m < e; ++m) {
+          const float* xp = X + size_t(m) * C;
+          for (size_t g = 0; g < G; ++g) {
+            const size_t n = std::min(A, C - g * A), at = (g * HW + size_t(m)) * A;
+            if (T.f16) {
+              uint16_t* dst = reinterpret_cast<uint16_t*>(base) + at;
+              for (size_t j = 0; j < n; ++j) dst[j] = toHalf(xp[g * A + j] * inv);
+              for (size_t j = n; j < A; ++j) dst[j] = 0;
+            } else {
+              int8_t* dst = reinterpret_cast<int8_t*>(base) + at;
+              for (size_t j = 0; j < n; ++j) {
+                const int q = int(std::nearbyint(xp[g * A + j] * inv)) + zp;
+                dst[j] = int8_t(std::min(255, std::max(0, q)) - 128);
+              }
+              for (size_t j = n; j < A; ++j) dst[j] = int8_t(zp - 128);
+            }
+          }
+        }
+      }, 16);
+      b->syncToDevice();
+    };
   if (T.f16)
     return [=] {
       uint16_t* raw = reinterpret_cast<uint16_t*>(b->as<uint8_t>() + off);
@@ -164,7 +252,7 @@ struct Model::Impl {
           uint16_t* dst = raw + size_t(i) * 8;
           const int c0 = int(g) * 8;
           for (int j = 0; j < 8; ++j)
-            dst[j] = c0 + j < T.c ? toHalf(X[size_t(c0 + j) * HW + size_t(k)]) : uint16_t(0);
+            dst[j] = c0 + j < T.c ? toHalf(X[size_t(c0 + j) * HW + size_t(k)] / T.q.scale) : uint16_t(0);
         }
       }, 16384);
       b->syncToDevice();
@@ -369,6 +457,7 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
         d.weight = quantOf(nv["w_q"]);
         if (d.add) d.addend = quantOf(nv["add_q"]);
         d.fp16 = nv.getInt("fp16", 0) != 0;
+        d.lut_out_step = float(nv.getFloat("lut_step", 0.0));
         if (nv.has("prelu")) d.prelu = nv["prelu"].floats();
         d.weight_scales = nv["w_scales"].floats();
         for (int64_t v : nv["w_zps"].ints()) d.weight_zero_points.push_back(int(v));
@@ -387,7 +476,16 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
         }
         if (Y.c != d.out_c || Y.h != d.outH() || Y.w != d.outW())
           fail("NpuConv: the output tensor's shape differs from the convolution's");
-        d.pack_rows = pack_rows;
+        d.pack_rows = pack_rows && !nv.has("dyn_w");
+        if (nv.has("dyn_w")) {
+          L.dyn_w = check(nv["dyn_w"].asInt());
+          L.dyn_off = size_t(nv.getInt("dyn_off", 0));
+          L.dyn_k = d.in_c;
+          L.dyn_n = d.out_c;
+          if (!d.fp16 || d.kernel_h != 1 || d.kernel_w != 1) fail("NpuConv: run-time weights need an fp16 1x1");
+          if (p.cpu[size_t(L.dyn_w)].numel() < L.dyn_off + size_t(L.dyn_k) * size_t(L.dyn_n))
+            fail("NpuConv: run-time weights past the end of their tensor");
+        }
         const std::string& w = nv["weights"].asStr();
         const std::string& b = nv["bias"].asStr();
         if (b.size() != size_t(d.out_c) * 4) fail("NpuConv: bias size");
@@ -420,6 +518,11 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
         }
         if (!L.conv)
           L.conv = std::make_unique<Conv2d>(dev, d, reinterpret_cast<const uint8_t*>(w.data()), bias.data(), core);
+        // fp16 through the table: the output holds its integers, the tensor's
+        // scale says in what unit.
+        if (d.fp16 && L.conv->lutTable().out_step > 0 &&
+            std::fabs(double(Y.q.scale) / L.conv->lutTable().out_step - 1.0) > 1e-6)
+          fail("NpuConv: an fp16 lookup-table output whose tensor scale is not the table's step");
         require(L.in, L.conv->inputBytes());
         require(L.out, L.conv->outputBytes());
         if (L.in2 >= 0) require(L.in2, L.conv->addendBytes());
@@ -436,6 +539,8 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
         d.pad_left = int(pads[2]);
         d.pad_right = int(pads[3]);
         d.quant = quantOf(nv["q"]);
+        d.fp16 = X.f16;
+        if (X.f16 != Y.f16 || (X.f16 && X.q.scale != Y.q.scale)) fail("NpuPool: input and output formats differ");
         if (Y.c != d.channels || Y.h != d.outH() || Y.w != d.outW()) fail("NpuPool: output shape");
         L.pool = std::make_unique<Pool2d>(dev, d, core);
         require(L.in, L.pool->inputBytes());
@@ -449,6 +554,15 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
         d.b = quantOf(nv["b_q"]);
         d.output = quantOf(nv["out_q"]);
         d.relu = nv["relu"].asInt() != 0;
+        d.fp16 = X.f16;
+        d.mul = nv.getInt("mul", 0) != 0;
+        if (X.f16 != Y.f16) fail("NpuAdd: inputs and output in different formats");
+        if (d.fp16) {  // scales: a sum needs one unit, a product's is theirs multiplied
+          const Impl::NpuTensor& B = p.npu[size_t(L.in2)];
+          const double want = d.mul ? double(X.q.scale) * B.q.scale : double(X.q.scale);
+          if ((!d.mul && X.q.scale != B.q.scale) || std::fabs(double(Y.q.scale) / want - 1.0) > 1e-6)
+            fail("NpuAdd: fp16 operand and output scales do not match");
+        }
         L.add = std::make_unique<Add>(dev, d, core);
         for (int t : {L.in, L.in2, L.out}) require(t, L.add->tensorBytes());
       } else if (op == "NpuUpsample") {
@@ -456,6 +570,8 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
         d.h = X.h;
         d.w = X.w;
         d.c = X.c;
+        d.fp16 = X.f16;
+        if (X.f16 != Y.f16 || (X.f16 && X.q.scale != Y.q.scale)) fail("NpuUpsample: input and output formats differ");
         L.up = std::make_unique<Upsample>(dev, d, core);
         require(L.in, L.up->inputBytes());
         require(L.out, L.up->outputBytes());
@@ -580,6 +696,8 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
       if (order[i].op < 0) {
         for (const mpack::Value& v : (*order[i].node)["in"].list) ctouch(int(v.asInt()), long(i));
         for (const mpack::Value& v : (*order[i].node)["out"].list) ctouch(int(v.asInt()), long(i));
+      } else if (p.ops[size_t(order[i].op)].dyn_w >= 0) {
+        ctouch(p.ops[size_t(order[i].op)].dyn_w, long(i));  // run-time weights: read before its segment
       }
     std::vector<char> own(nt, 0);
     for (const Impl::In& in : p.ins) own[size_t(in.tensor)] = 1;
@@ -675,8 +793,10 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
     s.in = in;
     s.out = out;
     try {
-      if (op == "NpuToCpu") s.kernel = p.npuToCpu(int(nv["in"][0].asInt()), out.at(0));
-      else if (op == "CpuToNpu") s.kernel = p.cpuToNpu(in.at(0), int(nv["out"][0].asInt()));
+      if (op == "NpuToCpu")
+        s.kernel = p.npuToCpu(int(nv["in"][0].asInt()), out.at(0), nv.getInt("rows", 0) != 0, long(nv.getInt("at", -1)));
+      else if (op == "CpuToNpu")
+        s.kernel = p.cpuToNpu(in.at(0), int(nv["out"][0].asInt()), nv.getInt("rows", 0) != 0, long(nv.getInt("at", -1)));
       else s.kernel = cpu::build(nv, in, out);
     } catch (const Error& e) {
       fail(s.what + ": " + e.what());
@@ -686,6 +806,8 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
   int seg = 0;
   for (Impl::Step& s : p.steps) {
     if (s.ops.empty()) continue;
+    for (int k : s.ops)
+      if (p.ops[size_t(k)].dyn_w >= 0) s.dyn.push_back(k);
     s.prog = std::make_unique<Program>(dev, core);
     for (int k : s.ops) s.prog->append(p.ops[size_t(k)].commands());
     s.prog->compile();
@@ -741,6 +863,26 @@ int Model::inputFd(int i) {
 
 void Model::run() {
   Impl& p = *p_;
+  // Keep the clock up while this thread alternates between waiting for the
+  // NPU and running CPU operators (cpu::setUtilMin); restored after.
+  // The CPU operators also run on this thread: on the fast cores for the
+  // run, the caller's affinity restored after.
+  struct Clamp {
+    bool on = cpu::runUtilMin() > 0 && cpu::setUtilMin(cpu::runUtilMin());
+    cpu_set_t saved;
+    bool pinned = false;
+    Clamp() {
+      if (!cpu::bigCores().empty() && sched_getaffinity(0, sizeof(saved), &saved) == 0)
+        pinned = cpu::pinThread(cpu::bigCores());
+      if (spin) cpu::setSpin(true);
+    }
+    bool spin = cpu::spinWanted();
+    ~Clamp() {
+      if (on) cpu::setUtilMin(0);
+      if (pinned) sched_setaffinity(0, sizeof(saved), &saved);
+      if (spin) cpu::setSpin(false);
+    }
+  } clamp;
   const double t0 = nowUs();
   for (const Impl::In& in : p.ins)  // what was written in place
     if (p.npu[size_t(in.tensor)].raw) p.bufs[size_t(in.tensor)]->syncToDevice();
@@ -765,9 +907,10 @@ void Model::run() {
               break;
             }
         }
+      for (int k : s.dyn) p.loadDynWeights(p.ops[size_t(k)]);
       if (s.prog) s.prog->run();
       else s.kernel();
-      if (poison && !s.prog) {
+      if (poison && !s.prog && s.what.rfind("NpuToCpu", 0) != 0) {  // (a slice writes part of its tensor)
         // The first operator to make NaN from inputs without any read
         // memory it never wrote.
         auto has_nan = [](const cpu::Tensor* t) {
@@ -820,7 +963,7 @@ void Model::dumpTensors(const std::string& dir) const {
       for (int c = 0; c < N.c; ++c)
         for (size_t k = 0; k < HW; ++k)
           v[size_t(c) * HW + k] =
-              N.f16 ? fromHalf(raw16[size_t(c / 8) * HW * 8 + k * 8 + c % 8])
+              N.f16 ? fromHalf(raw16[size_t(c / 8) * HW * 8 + k * 8 + c % 8]) * N.q.scale
                     : float(int(raw[size_t(c / 16) * HW * 16 + k * 16 + c % 16]) + 128 - N.q.zero_point) * N.q.scale;
       shape = {1, N.c, N.h, N.w};
     } else if (p.cpu[t].ext || !p.cpu[t].data.empty()) {

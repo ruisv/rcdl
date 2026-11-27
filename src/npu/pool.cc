@@ -48,6 +48,8 @@ struct Pool2d::Impl {
 
   explicit Impl(const Device& device) : dev(device) {}
 
+  // Channels per 16-byte atom: 16 int8, 8 fp16. A surface is one atom per pixel.
+  unsigned cpa() const { return d.fp16 ? 8u : kAtom; }
   size_t inputBytes() const { return size_t(surfaces) * kAtom * d.in_h * d.in_w; }
   size_t outputBytes() const { return size_t(surfaces) * kAtom * d.outH() * d.outW(); }
   // Unbound, the pool's own buffers, allocated when first needed (a Model
@@ -88,7 +90,7 @@ struct Pool2d::Impl {
     for (unsigned g = 0; g < parts; ++g) {
       const unsigned s0 = surfaces * g / parts, s1 = surfaces * (g + 1) / parts;
       if (s1 == s0) continue;
-      const unsigned channels = std::min(unsigned(d.channels), s1 * kAtom) - s0 * kAtom;
+      const unsigned channels = std::min(unsigned(d.channels), s1 * cpa()) - s0 * cpa();
       for (unsigned o0 = 0; o0 < OW; o0 += slice) {
         const unsigned o1 = std::min(OW, o0 + slice);
         const int first = int(o0 * s) - int(pl);                    // first input column, maybe padding
@@ -99,6 +101,7 @@ struct Pool2d::Impl {
         j.in_w = i1 - i0 + 1;
         j.in_h = H;
         j.channels = channels;
+        j.fp16 = d.fp16;
         j.out_w = o1 - o0;
         j.out_h = OH;
         j.kernel_w = kw;
@@ -164,7 +167,7 @@ Pool2d::Pool2d(const Device& dev, const Pool2dDesc& desc, int core) : p_(std::ma
       d.pad_right >= d.kernel_w)
     fail("padding must be smaller than the kernel (a window of padding only has no maximum)");
   if (d.outH() <= 0 || d.outW() <= 0) fail("kernel larger than the padded input");
-  p.surfaces = divUp(unsigned(d.channels), kAtom);
+  p.surfaces = divUp(unsigned(d.channels), p.cpa());
   // Only the padding the last window reaches is programmed (the vendor
   // runtime gives 112 -> 56 with k3 s2 a top/left pad of 1 and none below).
   p.pad_bottom = detail::reachedPad(d.in_h, d.outH(), d.kernel_h, d.stride, d.pad_top);

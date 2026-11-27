@@ -85,6 +85,9 @@ struct Conv2dDesc {
   /// parameters. Not combined with `add`.
   Activation activation = Activation::kNone;
   float act_alpha = 0, act_beta = 0;
+  // fp16 through the lookup table: the output's step (a power of two; 0 =
+  // the function's own). The output holds the table's integers in it.
+  float lut_out_step = 0.f;
   /// Adds a second tensor of the output's shape (a residual) to the
   /// convolution result before the ReLU and the output quantization, in
   /// real values: y = conv(x) + addend. `addend` is its quantization.
@@ -192,6 +195,11 @@ class Conv2d {
   /// Copies an NHWC uint8 addend ([outH][outW][out_c]) into the own addend
   /// buffer and binds it.
   void setAddend(const uint8_t* addend);
+  /// Replaces the weights, in the constructor's layout, in place: the
+  /// commands compiled for them stay valid (a matrix product of two
+  /// activations takes one operand as weights, new every run). For fp16 and
+  /// for int8 with unchanged scales; not with Conv2dDesc::pack_rows.
+  void updateWeights(const uint8_t* weights);
   /// Bytes the output occupies in the NPU's layout (an addend: the
   /// convolution's own output size, before a fused pool).
   size_t outputBytes() const;

@@ -1,0 +1,374 @@
+# The open NPU backend
+
+RCDL can run models on the RK3588 NPU **without librknnrt**. Its own
+runtime drives the rknpu kernel driver directly, and its own compiler turns
+an ONNX model into an `.rnpu` file. Every model in `scripts/fetch_models.sh`
+compiles and runs this way, through the same `Engine` the `.rknn` builds use.
+On an RK3588S board (vendor kernel 6.1.118, rknpu driver 0.9.8) the whole
+board test suite gives the same result on both backends.
+
+This page explains how the backend is put together, how to compile and check
+a model, how to debug one, what the hardware does that the code relies on,
+and how to extend the backend.
+
+- [Status and scope](#status-and-scope)
+- [Architecture](#architecture)
+- [Compiling a model](#compiling-a-model)
+- [Quantization](#quantization)
+- [Running and checking](#running-and-checking)
+- [Debugging](#debugging)
+- [Hardware notes](#hardware-notes)
+- [Extending the backend](#extending-the-backend)
+- [Tests](#tests)
+
+## Status and scope
+
+- **Experimental.** The file format (`.rnpu` format 3) and the C++ API
+  (`include/rcdl/npu/`) may still change.
+- **SoC:** RK3588 / RK3588S, through the rknpu DRM driver of the vendor BSP
+  kernels (measured with rknpu 0.9.8). One core or all three.
+- **Precision:**
+  - int8: per-channel weights and per-tensor uint8 activations;
+  - fp16: the NPU's float path;
+  - float32: on the CPU, for what the NPU does not run.
+- **Speed:** CNNs that run mostly on the NPU are faster than librknnrt.
+  ResNet-18 takes 2.94 ms against 3.90 ms on one core. YOLOv8n takes 11.0 ms
+  on one core and 4.25 ms on three, against librknnrt's 16.1-16.7 ms. These
+  were measured with the NPU at 1 GHz, DDR at 2112 MHz and the `performance`
+  CPU governor.
+- **Transformers and speech graphs** run their linear layers (with a GELU
+  after them), their 1-D convolutions and their attention products on the
+  NPU. LayerNorm and Softmax stay on the CPU for now. Paraformer's encoder
+  (fp16, 400 frames) takes 0.76 s, against 4.6 s with all of it on the CPU.
+  That was measured under the default `schedutil` governor.
+
+## Architecture
+
+```
+model.onnx ──► scripts/rnpu (Python, offline) ──► model.rnpu ──► rcdl::npu::Model (C++) ──► Engine
+               load, fold, calibrate,                           NPU segments: one submission each
+               place on NPU / CPU, emit                         CPU operators: float32 kernels
+```
+
+**The compiler** (`scripts/rnpu`, `python3 -m rnpu`) works in these steps:
+
+1. It fixes the input shapes. It runs the model once in onnxruntime to learn
+   every tensor's shape and type.
+2. It folds what the static shapes make constant. BatchNormalization goes
+   into the convolution before it, and so does a per-channel Mul / Add / Sub
+   / Div that follows one. A max pool larger than 5x5 at stride 1 becomes an
+   exact cascade of 5x5 pools.
+3. It calibrates, or takes the quantization from a QDQ model.
+4. It places each operator:
+   - **on the NPU:**
+     - convolutions, 2-D and 1-D, with their activation, a residual addition
+       and a following max pool fused into them (a zero Pad before a
+       convolution becomes its padding);
+     - linear layers over token sequences (fp16): a MatMul or Gemm by
+       constant weights, with its bias and ReLU;
+     - products of two activations (fp16; attention's scores and values),
+       one convolution per head, with one operand loaded as its weights on
+       every run;
+     - global average pooling;
+     - max pooling and 2x nearest upsampling;
+     - additions of two tensors, and in fp16 multiplications, on the DPU
+       alone;
+     - per-channel scales and shifts (BatchNormalization, Mul / Add by a
+       constant) after a tensor the NPU made;
+     - concatenation and splitting along channels, as views of one buffer;
+   - **on the CPU in float32:** everything else.
+5. It writes the result, with conversions where the NPU and the CPU meet.
+
+**The runtime** (`src/npu/`) runs the result:
+
+- `Model` loads the file and turns each run of consecutive NPU operators
+  into one `Program`, a single submission. It builds every CPU operator once
+  at load time (`cpu_ops.cc`, about 80 ONNX operators). It also plans memory
+  (see below).
+- The NPU layers (`Conv2d`, `Pool2d`, `Add`, `Upsample`) emit register
+  commands. `Program` chains the commands into one job, on one core or on
+  all three.
+- `Device` and `Buffer` talk to the driver: allocation, cache
+  synchronisation, submission, and dma-buf import and export.
+
+NPU tensors are int8 `[C/16][H][W][16]` or fp16 `[C/8][H][W][8]`. CPU
+tensors are float32 and row-major.
+
+A token sequence `[..., M, K]` is K channels of M pixels on the NPU (the
+"rows" layout). It converts to and from the CPU without a transpose, and
+`[1, M, K]` and `[1, K, M]` are then the same NPU tensor, so a Transpose
+between them costs nothing.
+
+**During a run** the CPU work moves to the fast cores (the A76s), and the
+idle worker threads spin instead of sleeping. A thread that waits for the
+NPU and then runs a CPU operator would otherwise run it on a slow core at a
+lowered clock under `schedutil`. For a graph that alternates between the two
+hundreds of times, that costs several times its run time.
+
+**fp16 through the lookup table:** the DPU's table holds int16 integers.
+In fp16 the layer writes those integers as fp16 values, so the tensor
+carries the table's step as its scale (`q`, a power of two):
+
+- a convolution that reads it folds the scale into its weights;
+- a conversion to the CPU multiplies by it;
+- a sum needs both operands in one unit, and a product's unit is the two
+  scales multiplied;
+- in a concatenation that mixes units, the scaled members are copied in
+  with a gain.
+
+Each layer's step is chosen from the sample's range, so values stay under
+15000 steps. `OUT_CVT_SHIFT` cannot do this scaling instead: in fp16 it is
+an integer shift and drops the fraction. librknnrt's own fp16 builds write
+int16 activations there instead.
+
+**Memory** is planned by lifetime:
+
+- NPU tensors whose lives do not overlap share a buffer.
+- The CPU's intermediate tensors share one arena.
+- Constants stay where the loaded file holds them.
+- A layer allocates buffers of its own only when it is run outside a
+  model.
+
+**The Engine** runs an `.rnpu` through the usual interface. It is used when
+the path ends in `.rnpu`, or when `RCDL_OPEN_NPU=1` is set and an `.rnpu`
+sits beside the `.rknn`:
+
+- Inputs are presented as librknnrt presents them:
+  - an image is NHWC uint8, with the normalisation inside the model;
+  - a float input of an int8 model shows as uint8 unless it is listed in
+    `float_inputs`.
+- Outputs are float32 NCHW.
+
+Credits: the register database (`src/npu/registers.xml`) and the first
+convolution tiling and weight packing come from Mesa's rocket driver (MIT).
+The rest was measured on hardware.
+
+## Compiling a model
+
+```bash
+PYTHONPATH=scripts python3 -m rnpu model.onnx model.rnpu \
+    --shape 1,3,640,640 --mean 0,0,0 --std 255,255,255 --input-type u8 \
+    --precision int8 --calib calib.txt --calib-method percentile \
+    --sample image.jpg --ref model.npz
+```
+
+It needs Python with `onnx` (1.23) and `onnxruntime` (1.32). It runs on any
+host, the board included.
+
+The input contract is the one rknn-toolkit2 gives a converted model, so an
+`.rnpu` stands in for its `.rknn`:
+
+- Every 4-D input is fed NHWC.
+- The first input uses `--input-type` and `--mean` / `--std`, given in the
+  units it is fed in. The other 4-D inputs are float32, normalised by 0 / 1.
+- Every other input is fed as the ONNX model declares it.
+- `--plain-input` feeds the first input as the ONNX model declares it
+  (speech models).
+
+| Flag | Meaning |
+|---|---|
+| `--shape` | Input shape; repeat it once per input. |
+| `--mean`, `--std` | Normalisation of the first input, in the units it is fed in. |
+| `--input-type u8\|f32` | How the first 4-D input is fed. |
+| `--plain-input` | Feed the first input as the ONNX model declares it. |
+| `--precision int8\|fp16\|cpu` | How the heavy operators run. `cpu` puts everything on the CPU, a reference for the other two. |
+| `--calib list.txt` | Calibration images, one path per line. `--calib-count N` uses the first N (default 100). |
+| `--calib-method minmax\|percentile\|mse` | How activation ranges are set (see [Quantization](#quantization)). |
+| `--equalize` | Cross-layer equalization of Conv → ReLU / LeakyReLU → Conv pairs. |
+| `--bias-correct N` | Empirical bias correction on N calibration inputs. |
+| `--sensitivity N` | Print which NPU operators cost the most accuracy. |
+| `--float-outputs` | int8: the convolutions that make the outputs run on the CPU in float32. |
+| `--cpu-attention` | fp16: products of two activations stay on the CPU. |
+| `--bgr` | The model takes BGR: calibration and sample images are loaded as BGR. |
+| `--no-s2d` | Keep a stride-2 first convolution of k ≥ 5 as it is, instead of a space-to-depth copy and a stride-1 convolution. |
+| `--sample` | An image, `.npy` or `.npz` (`in0`, `in1`, ...) to run the float model on. |
+| `--ref` | Where to save the sample's input and outputs, for checking. |
+
+Feed `--sample` what the application feeds. The value range matters: in
+fp16, any tensor that the sample drives past half of fp16's range stays on
+the CPU.
+
+## Quantization
+
+int8 uses per-channel symmetric weights and per-tensor asymmetric uint8
+activations, which is what the NPU computes. The compiler offers these
+tools, roughly in order of cost:
+
+- **Calibration data like the real input.** A driving model should see its
+  own scenes. A text-line classifier should see text lines. People and face
+  models should see people. This one choice often matters more than the
+  method.
+- **`--calib-method`** sets the activation ranges:
+  - `minmax` takes the extremes seen;
+  - `percentile` clips each range at its 0.001 % and 99.999 % points;
+  - `mse` searches each tensor's histogram for the range with the least
+    uint8 quantization error.
+- **`--equalize`** balances the channels of a Conv → ReLU / LeakyReLU → Conv
+  pair. The result is exact in float, and it lets a depthwise layer whose
+  channels differ a hundredfold share one int8 step.
+- **`--bias-correct N`** works like this:
+  1. It simulates the planned int8 network in onnxruntime. Every tensor the
+     NPU holds in int8 is fake-quantized with its scale and zero point, and
+     every NPU convolution gets the int8 weights the runtime gets.
+  2. It measures each convolution's mean output error per channel and
+     removes it from the bias.
+  3. It works layer by layer: one pass per convolution depth, each measured
+     with the layers before it already corrected.
+- **`--sensitivity N`** ranks the NPU operators by how much the outputs'
+  cosine against the float model improves when only that one stays in
+  float. It shows where more precision would pay.
+
+Measured on the board, against the float model, these are the cosines of
+the int8 builds. librknnrt's builds of the same models score lower.
+
+| Model | Recipe | Cosine | librknnrt |
+|---|---|---|---|
+| PP-OCRv5 detection | `--equalize --calib-method mse --bias-correct 8` | 0.980 | 0.905 |
+| PP-OCRv5 detection | `--equalize --calib-method percentile` | 0.934 | 0.905 |
+| RetinaFace | `--equalize --calib-method mse --bias-correct 8`, calibrated on COCO images of people | 0.989 | 0.987 |
+
+Whether a method helps depends on the model: OSNet is best with plain min /
+max. Check every recipe with `rnpu.check`.
+
+## Running and checking
+
+```bash
+# Through the Engine (Python or C++), anywhere an .rknn is accepted:
+RCDL_OPEN_NPU=1 python3 my_app.py          # uses model.rnpu beside model.rknn
+python3 -c "import rcdl; e = rcdl.Engine('model.rnpu')"
+
+# On .npy inputs, with the operator summary and per-step profile:
+./build/npu_run model.rnpu input.npy --repeat 20 --profile [--core 3]
+
+# Against onnxruntime on the --ref sample (cosine and max error per output):
+PYTHONPATH=scripts python3 -m rnpu.check model.rnpu model.npz --repeat 5
+```
+
+`npu_run` prints:
+
+- the placement: NPU operators and segments, CPU nodes by type;
+- how much NPU and CPU memory the tensors take;
+- the wall time, and the NPU's share of it.
+
+## Debugging
+
+| Variable | Effect |
+|---|---|
+| `RCDL_NPU_ONE_BY_ONE=1` | Every NPU operator in its own submission. A hang then names the operator. |
+| `RCDL_NPU_DUMP=dir` | Writes every tensor of the run as float32 `.npy`, with NPU tensors dequantized. Use it with `RCDL_NPU_NO_REUSE=1`, so that no tensor's memory is reused before the dump. |
+| `RCDL_NPU_NO_REUSE=1` | Every tensor gets memory of its own. |
+| `RCDL_NPU_POISON=1` | Fills the CPU arena with NaN before each run. It names the first operator that reads memory it never wrote, or that makes NaN from inputs without any. With `=warn` it reports and continues. |
+| `RCDL_NPU_LEAKY_LUT=1` | int8 LeakyReLU through the lookup table, not the BN stage, for comparison. |
+| `RCDL_NPU_SPIN=0` | Idle worker threads sleep during a run instead of spinning. This uses less power and runs slower under `schedutil`. |
+| `RCDL_NPU_BIG_CORES=0` | No pinning of the CPU work to the fast cores. |
+| `RCDL_NPU_UCLAMP=N` | Ask the scheduler for a minimum utilization N (0-1024) during a run. It is off by default, because it measured no better. |
+
+`python3 -m rnpu.trace model.onnx dumpdir model.npz [compile flags] [--all]`
+compares every dumped tensor with onnxruntime and prints where the cosine
+drops. Pass `--equalize` if the model was compiled with it: equalization
+rescales intermediate channels, and only the equalized float graph matches
+them.
+
+A job that times out ("submit ... failed: Connection timed out") leaks the
+driver's IOVA space. Allocations start failing after a few of them, and
+then the board needs a reboot.
+
+## Hardware notes
+
+These are measured on RK3588, and each one has a probe case (see
+[Tests](#tests)).
+
+**Submission and DMA**
+
+- **No ping-pong submission.** In ping-pong mode the command processor
+  prefetches the next task. A lookup-table load writes the table itself, so
+  it would rewrite the table under a layer still using it.
+- **Feature DMA.** It reads lines in groups of four, contiguous within a
+  group: `LINE_STRIDE` is the stride from one group to the next. Any other
+  layout needs `GROUP_LINE_OFF`, which makes the stride per line.
+
+**Convolution buffer**
+
+- **One input row holds at most 2048 64-byte entries** (an fp16 1x1 over
+  1024 channels, 80 wide, needs 2560). A wider row runs in column bands,
+  with the output's and the addend's line notches set for each band.
+- **`FEATURE_GRAINS` is the buffer's ring of input rows.** It must hold the
+  task's rows plus the kernel's. Mesa's value of 52 corrupts the first
+  output rows of a taller task, and differently on every run.
+- **Streamed weights** need room for two groups of kernels. They must not be
+  shared across the three cores.
+- **Depthwise** reads channels in 64-byte groups, the last one padded to a
+  quarter, a half or the whole group. Depthwise with a fused addition hangs.
+
+**Arithmetic**
+
+- **Rounding** is different in each stage:
+  - the BS stage's multiplier rounds half up;
+  - the output and addend converters round half to even;
+  - lookup-table interpolation rounds down;
+  - the BN stage's PReLU rounds half up.
+- **int8 LeakyReLU** runs in the BN stage's PReLU mode: the operand is
+  round(α·2^14), and `DATA_FORMAT.BN_MUL_SHIFT_VALUE_NEG` = 14. It is exact.
+- **The per-channel multiplier has 16 bits.** A channel's scale is kept at
+  1/1024 of the largest or more.
+
+**Pooling**
+
+- **Pooling unit.** A stride-1 pool with out_w x k over about 80 is split
+  into column tasks. A 13x13 pool hangs.
+- **Fused pool.** The DPU writes no memory (`OUTPUT_MODE` 1), but its
+  destination address must still be valid.
+
+**Three cores**
+
+- Core 0 can fetch the weights (`CONV_CON2` 0x20) or the input (0x50) for
+  all three.
+- Shared tasks act as a barrier: every core needs the same number of them,
+  with the same shared data.
+
+## Extending the backend
+
+**A CPU operator:**
+
+1. In the compiler, map the ONNX node to resolved attributes in
+   `cpu_node()` (`scripts/rnpu/lower.py`).
+2. In the runtime, add a `build*` function in `src/npu/cpu_ops.cc` and
+   dispatch it in `build()`.
+3. Kernels:
+   - read and write through `Tensor::ptr()`;
+   - write every element of the output, since the arena holds another
+     tensor's old values;
+   - split heavy loops with `parallelFor`.
+4. Check the operator with `--precision cpu` and `rnpu.check` (cosine
+   1.000000 expected), and with `RCDL_NPU_POISON=1`.
+
+**An NPU operator or a new layer configuration:**
+
+1. Reproduce the configuration in a probe first: `examples/npu_conv_probe`
+   for int8, `npu_f16_probe` for fp16, `npu_layer_probe` for pools and
+   chains. Probes compare every output against a CPU model of the
+   arithmetic and run twice, to catch nondeterminism. Run them on one core
+   and on three.
+2. If librknnrt runs the same layer, compare its register stream with
+   yours. Trace its submissions with an `LD_PRELOAD` shim, then decode them
+   with `scripts/npu_regcmd_decode.py`.
+3. Add placement in `npu.plan()` (`scripts/rnpu/npu.py`), the node's
+   attributes in the emitter, and its parsing and binding in
+   `src/npu/model.cc`.
+
+## Tests
+
+On the board, with RCDL built:
+
+```bash
+./build/npu_conv_probe [--core 3]     # int8 convolutions: 150 cases, bit-exact
+./build/npu_f16_probe  [--core 3]     # fp16 convolutions, linear layers, lookup tables, add / multiply,
+                                      # pools, upsampling: 52 cases
+./build/npu_layer_probe [--core 3]    # pools, chains, fused pools: 35 (37 on three cores)
+RCDL_OPEN_NPU=1 PYTHONPATH=build:python python -m pytest tests/
+```
+
+Where a board test depends on one librknnrt build's quantization noise or
+on a librknnrt limitation, it states what holds for any faithful build.
+`tests/board_models.open_backend()` tells which backend a model path runs
+on.

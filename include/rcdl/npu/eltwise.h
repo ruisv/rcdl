@@ -25,6 +25,10 @@ struct AddDesc {
   int h = 0, w = 0, c = 0;
   QuantParam a, b, output;
   bool relu = false;
+  // The float path: fp16 tensors ([C/8][H][W][8]), no quantization; and
+  // with `mul`, a * b instead of a + b (fp16 only).
+  bool fp16 = false;
+  bool mul = false;
 };
 
 /// The arithmetic an Add is programmed with, per value (a, b uint8):
@@ -66,6 +70,9 @@ class Add {
 
 struct UpsampleDesc {
   int h = 0, w = 0, c = 0;  // the input; the output is 2h x 2w
+  // fp16 tensors: the same bytes moved (a copy does not care what they hold),
+  // in surfaces of 8 channels.
+  bool fp16 = false;
 };
 
 class Upsample {

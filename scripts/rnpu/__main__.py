@@ -36,6 +36,7 @@ fed, for checking the compiled model on the board. Feed it what the
 application feeds: the range of the values matters to an fp16 build.
 """
 import argparse
+import copy
 import sys
 
 import numpy as np
@@ -171,7 +172,7 @@ def emit(em, g, inputs, P=None, args_=None):
             npu_entry(root)
         name = npu_name(t)
         if name not in em.ids:
-            C, H, W = npum.chw(g.shape[t])
+            C, H, W = npum.tchw(P, t)
             s_, zp = P.q(t)
             em.g.shape[name] = g.shape[t]
             em.tensor(name, where="npu", c=C, h=H, w=W, root=em.ids[npu_name(root)] if root != t else -1,
@@ -190,7 +191,9 @@ def emit(em, g, inputs, P=None, args_=None):
         r = P.resolve(t) if P else t
         if P is None or "npu" not in loc.get(r, ()):
             die(f"{t}: needed before it is computed")
-        em.node("NpuToCpu", [npu_entry(r)], [t])
+        # The layout of the CPU tensor asked for: an alias of another layout
+        # (a free transpose) converts into its own.
+        em.node("NpuToCpu", [npu_entry(r)], [t], **({"rows": 1} if t in P.rows else {}))
         loc.setdefault(t, set()).add("cpu")
         return t
 
@@ -199,7 +202,7 @@ def emit(em, g, inputs, P=None, args_=None):
         if "npu" in loc.get(r, ()):
             return npu_entry(r)
         need_cpu(r)
-        em.node("CpuToNpu", [r], [npu_entry(r)])
+        em.node("CpuToNpu", [r], [npu_entry(r)], **({"rows": 1} if r in P.rows else {}))
         loc.setdefault(r, set()).add("npu")
         return npu_name(r)
 
@@ -253,6 +256,30 @@ def emit(em, g, inputs, P=None, args_=None):
             em.node("NpuConv", [], [], **attrs)
             em.nodes[-1]["in"] = [em.ids[i] for i in ins]
             em.nodes[-1]["out"] = [em.ids[made_npu(op.out)]]
+        elif op.kind == "matmul":
+            # Per batch element: its rows of A to the NPU, a 1x1 fp16
+            # convolution with B's slice as run-time weights, its rows back.
+            a, b = need_cpu(op.ins[0]), need_cpu(op.ins[1])
+            M, K, N = op.M, op.K, op.N
+            th, tw = npum.tokens_hw(M)
+            names = []
+            for k in range(op.batch):
+                an, yn = f"{a}@npu:{k}", f"{op.out}@npu:{k}"
+                for nm, c in ((an, K), (yn, N)):
+                    em.g.shape[nm] = [1, c, th, tw]
+                    em.tensor(nm, where="npu", c=c, h=th, w=tw, root=-1, off=0, q=[1.0, 0], fmt="f16")
+                names.append((an, yn))
+                em.node("CpuToNpu", [a], [an], rows=1, at=k * M * K)
+            wz = np.zeros((N, 1, 1, K), np.float16)
+            for k, (an, yn) in enumerate(names):
+                em.node("NpuConv", [an], [yn], in_h=th, in_w=tw, in_c=K, out_c=N, kh=1, kw=1, sh=1, sw=1,
+                        pads=[0, 0, 0, 0], depthwise=0, relu=0, act=0, act_alpha=0.0, act_beta=0.0, add=0, fp16=1,
+                        in_q=[1.0, 0], out_q=[1.0, 0], w_q=[1.0, 0], w_scales=[], w_zps=[],
+                        weights=wz.tobytes(), bias=np.zeros(N, "<f4").tobytes(), dyn_w=em.tensor(b),
+                        dyn_off=k * K * N)
+            for k, (an, yn) in enumerate(names):
+                em.node("NpuToCpu", [yn], [op.out], rows=1, at=k * M * N)
+            loc.setdefault(op.out, set()).add("cpu")
         elif op.kind == "pool":
             x = need_npu(op.ins[0])
             pt, pl, pb, pr = op.pads
@@ -262,7 +289,7 @@ def emit(em, g, inputs, P=None, args_=None):
         elif op.kind == "add":
             a, b = need_npu(op.ins[0]), need_npu(op.ins[1])
             em.node("NpuAdd", [], [], a_q=list(P.q(op.ins[0])), b_q=list(P.q(op.ins[1])), out_q=list(P.q(op.out)),
-                    relu=int(op.relu))
+                    relu=int(op.relu), mul=int(getattr(op, "mul", False)))
             em.nodes[-1]["in"] = [em.ids[a], em.ids[b]]
             em.nodes[-1]["out"] = [em.ids[made_npu(op.out)]]
         elif op.kind == "up":
@@ -306,11 +333,19 @@ def main(argv=None):
                                                        "images are converted)")
     ap.add_argument("--calib")
     ap.add_argument("--calib-count", type=int, default=100)
+    ap.add_argument("--cpu-attention", action="store_true",
+                    help="fp16: products of two activations (attention) stay on the CPU")
     ap.add_argument("--float-outputs", action="store_true",
                     help="int8: the convolutions that make the graph's outputs run on the CPU in float32")
     ap.add_argument("--equalize", action="store_true",
                     help="int8: cross-layer equalization of Conv -> ReLU/LeakyReLU -> Conv pairs before calibration")
-    ap.add_argument("--calib-method", default="minmax", choices=["minmax", "percentile"])
+    ap.add_argument("--calib-method", default="minmax", choices=["minmax", "percentile", "mse"])
+    ap.add_argument("--sensitivity", type=int, default=0, metavar="N",
+                    help="int8: print which NPU ops cost the most accuracy (leave-one-out in a fake-quantized "
+                         "onnxruntime simulation, on N calibration inputs)")
+    ap.add_argument("--bias-correct", type=int, default=0, metavar="N",
+                    help="int8: correct each NPU convolution's bias for the mean error quantization adds, "
+                         "measured on N calibration inputs (fake-quantized in onnxruntime)")
     ap.add_argument("--no-s2d", action="store_true",
                     help="keep a stride-2 first convolution of k >= 5 as it is (by default it runs as a 2x2 "
                          "space-to-depth copy and a stride-1 convolution: the same integers, a third of the work)")
@@ -347,6 +382,7 @@ def main(argv=None):
         from . import calib, npu
         act_q, wq = qdq if qdq else ({}, {})
         ranges = {}
+        cal = []
         if not act_q:
             if not args.calib:
                 die("int8 needs --calib (a list of calibration images) or a QDQ model")
@@ -362,15 +398,30 @@ def main(argv=None):
             ranges = calib.calibrate(g, cal, args.calib_method)
         pix = inputs.specs[0]["name"] if inputs.specs[0]["layout"] == "nhwc" and inputs.specs[0]["dtype"] == "u8" \
             else None
+        g_ref = copy.deepcopy(g) if args.bias_correct or args.sensitivity else None  # ORT runs it: before lower_forms
         ir.lower_forms(g)
         P = npu.plan(g, ranges, act_q, wq, pixel_input=pix, float_outputs=args.float_outputs)
+        if args.bias_correct:
+            from . import quant
+            if not cal:
+                die("--bias-correct needs --calib")
+            quant.bias_correct(g_ref, P, cal[:args.bias_correct], log=lambda m: print("rnpu: " + m))
+        if args.sensitivity:
+            from . import quant
+            if not cal:
+                die("--sensitivity needs --calib")
+            quant.sensitivity(g_ref, P, cal[:args.sensitivity], log=lambda m: print("rnpu: " + m))
     elif args.precision == "fp16":
         from . import npu
-        # Tensors the sample input takes past 32768 (fp16 ends at 65504).
-        big = {k for k, v in ir.run(g, feeds, all_outputs=True).items()
-               if np.asarray(v).dtype.kind == "f" and np.asarray(v).size and float(np.abs(v).max()) > 32768.0}
+        # Each tensor's largest magnitude on the sample: past 32768 it stays on
+        # the CPU (fp16 ends at 65504), and a lookup table's output step is
+        # chosen to hold it.
+        amax = {k: float(np.abs(v).max()) for k, v in ir.run(g, feeds, all_outputs=True).items()
+                if np.asarray(v).dtype.kind == "f" and np.asarray(v).size}
+        big = {k for k, m in amax.items() if m > 32768.0}
         ir.lower_forms(g)
-        P = npu.plan(g, {}, {}, {}, pixel_input=None, fp16=True, big=big)
+        P = npu.plan(g, {}, {}, {}, pixel_input=None, fp16=True, big=big, npu_attention=not args.cpu_attention,
+                     amax=amax)
     else:
         ir.lower_forms(g)
 

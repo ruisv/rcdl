@@ -5,6 +5,7 @@
 // on one core or all three.
 //
 //   npu_f16_probe [--core N] [--case NAME]
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -15,6 +16,8 @@
 #include "../src/npu/half.h"
 #include "rcdl/npu/conv.h"
 #include "rcdl/npu/device.h"
+#include "rcdl/npu/eltwise.h"
+#include "rcdl/npu/pool.h"
 #include "rcdl/npu/program.h"
 
 using namespace rcdl::npu;
@@ -25,7 +28,7 @@ struct Case {
   const char* name;
   int h, w, c, oc, kh, kw, stride, pad;
   bool depthwise = false;
-  int act = 0;  // 0 none, 1 relu, 2 leaky 0.1, 3 prelu
+  int act = 0;  // 0 none, 1 relu, 2 leaky 0.1, 3 prelu; lookup table: 4 SiLU, 5 sigmoid, 6 GELU, 7 HardSwish
 };
 
 const Case kCases[] = {
@@ -56,8 +59,168 @@ const Case kCases[] = {
     {"c1x1_1024_512_8x80", 8, 80, 1024, 512, 1, 1, 1, 0},
     {"c1x1_1024_512_6x64", 6, 64, 1024, 512, 1, 1, 1, 0},
     {"c1x1_768_512_6x80", 6, 80, 768, 512, 1, 1, 1, 0},
+    {"lut_silu", 16, 16, 32, 64, 3, 3, 1, 1, false, 4},
+    {"lut_sigmoid", 16, 16, 32, 64, 3, 3, 1, 1, false, 5},
+    {"lut_gelu", 16, 16, 32, 64, 3, 3, 1, 1, false, 6},
+    {"lut_hswish", 16, 16, 32, 64, 3, 3, 1, 1, false, 7},
+    // Linear layers over a token sequence: 1 row of M tokens, K -> N.
+    {"lin_512_2048_x400", 1, 400, 512, 2048, 1, 1, 1, 0},
+    {"lin_2048_512_x400", 1, 400, 2048, 512, 1, 1, 1, 0},
+    {"lin_384_1152_x197", 1, 197, 384, 1152, 1, 1, 1, 0},
+    {"lin_768_3072_x196", 1, 196, 768, 3072, 1, 1, 1, 0},
+    {"lin_384_384_x1370", 1, 1370, 384, 384, 1, 1, 1, 0},
+    {"lin_80_256_x512", 1, 512, 80, 256, 1, 1, 1, 0},
+    {"lin_128_133_x133", 1, 133, 128, 133, 1, 1, 1, 0},
+    {"lin_128_134_x133", 1, 133, 128, 134, 1, 1, 1, 0},
+    {"lin_128_133_x128", 1, 128, 128, 133, 1, 1, 1, 0},
+    {"lin_128_32_x133", 1, 133, 128, 32, 1, 1, 1, 0},
     {"c1x1_2048_64_30x30", 30, 30, 2048, 64, 1, 1, 1, 0},
 };
+
+// fp16 a + b and a * b of two tensors, on the DPU alone.
+struct EwCase {
+  const char* name;
+  int h, w, c;
+  bool mul, relu;
+};
+const EwCase kEwCases[] = {
+    {"ew_add_32x32x64", 32, 32, 64, false, false}, {"ew_mul_32x32x64", 32, 32, 64, true, false},
+    {"ew_add_relu", 20, 20, 48, false, true},      {"ew_mul_c13", 17, 23, 13, true, false},
+    {"ew_add_1x400x512", 1, 400, 512, false, false},
+};
+
+int runEw(const Device& dev, const EwCase& cs, int ncore) {
+  std::mt19937 rng(77);
+  std::normal_distribution<float> nd(0.f, 2.f);
+  AddDesc d;
+  d.h = cs.h;
+  d.w = cs.w;
+  d.c = cs.c;
+  d.fp16 = true;
+  d.mul = cs.mul;
+  d.relu = cs.relu;
+  Add op(dev, d, ncore);
+  const size_t bytes = op.tensorBytes(), HW = size_t(cs.h) * cs.w;
+  Buffer a(dev, bytes, Buffer::kCacheable, coreMaskOf(ncore)), b(dev, bytes, Buffer::kCacheable, coreMaskOf(ncore)),
+      y(dev, bytes, Buffer::kCacheable, coreMaskOf(ncore));
+  std::vector<float> fa(HW * cs.c), fb(HW * cs.c);
+  uint16_t *pa = a.as<uint16_t>(), *pb = b.as<uint16_t>();
+  std::fill(pa, pa + bytes / 2, uint16_t(0));
+  std::fill(pb, pb + bytes / 2, uint16_t(0));
+  for (int c = 0; c < cs.c; ++c)
+    for (size_t k = 0; k < HW; ++k) {
+      const size_t at = (size_t(c / 8) * HW + k) * 8 + c % 8;
+      fa[c * HW + k] = fromHalf(pa[at] = toHalf(nd(rng)));
+      fb[c * HW + k] = fromHalf(pb[at] = toHalf(nd(rng)));
+    }
+  a.syncToDevice();
+  b.syncToDevice();
+  y.syncToDevice();
+  op.bindA(&a);
+  op.bindB(&b);
+  op.bindOutput(&y);
+  op.run();
+  y.syncFromDevice();
+  const uint16_t* py = y.as<const uint16_t>();
+  int bad = 0;
+  double worst = 0;
+  for (int c = 0; c < cs.c; ++c)
+    for (size_t k = 0; k < HW; ++k) {
+      double r = cs.mul ? double(fa[c * HW + k]) * fb[c * HW + k] : double(fa[c * HW + k]) + fb[c * HW + k];
+      if (cs.relu) r = std::max(r, 0.0);
+      const double got = fromHalf(py[(size_t(c / 8) * HW + k) * 8 + c % 8]);
+      const double err = std::fabs(got - r);
+      worst = std::max(worst, err);
+      bad += err > 1e-3 * std::max(1.0, std::fabs(r)) + 1e-3;
+    }
+  std::printf("%-18s %3dx%-4d c%-4d %s%s  max|err| %.3g  %d off  %s\n", cs.name, cs.h, cs.w, cs.c,
+              cs.mul ? "mul" : "add", cs.relu ? "+relu" : "", worst, bad, bad ? "FAIL" : "PASS");
+  return bad == 0;
+}
+
+// fp16 max pooling on the PPU.
+struct PoolCase {
+  const char* name;
+  int h, w, c, k, stride, pad;
+};
+const PoolCase kPoolCases[] = {{"pool3s2_32x32x48", 32, 32, 48, 3, 2, 1}, {"pool5s1_20x20x64", 20, 20, 64, 5, 1, 2},
+                               {"pool2s2_c13", 16, 24, 13, 2, 2, 0}};
+
+int runPool(const Device& dev, const PoolCase& cs, int ncore) {
+  std::mt19937 rng(91);
+  std::normal_distribution<float> nd(0.f, 2.f);
+  Pool2dDesc d;
+  d.in_h = cs.h;
+  d.in_w = cs.w;
+  d.channels = cs.c;
+  d.kernel_h = d.kernel_w = cs.k;
+  d.stride = cs.stride;
+  d.pad_top = d.pad_bottom = d.pad_left = d.pad_right = cs.pad;
+  d.fp16 = true;
+  Pool2d op(dev, d, ncore);
+  const size_t HW = size_t(cs.h) * cs.w, OH = size_t(d.outH()), OW = size_t(d.outW());
+  Buffer in(dev, op.inputBytes(), Buffer::kCacheable, coreMaskOf(ncore));
+  Buffer out(dev, op.outputBytes(), Buffer::kCacheable, coreMaskOf(ncore));
+  uint16_t* pi = in.as<uint16_t>();
+  std::fill(pi, pi + op.inputBytes() / 2, uint16_t(0));
+  std::vector<float> x(HW * cs.c);
+  for (int c = 0; c < cs.c; ++c)
+    for (size_t k = 0; k < HW; ++k) x[c * HW + k] = fromHalf(pi[(size_t(c / 8) * HW + k) * 8 + c % 8] = toHalf(nd(rng)));
+  in.syncToDevice();
+  out.syncToDevice();
+  op.bindInput(&in);
+  op.bindOutput(&out);
+  op.run();
+  out.syncFromDevice();
+  const uint16_t* po = out.as<const uint16_t>();
+  int bad = 0;
+  for (int c = 0; c < cs.c; ++c)
+    for (size_t oy = 0; oy < OH; ++oy)
+      for (size_t ox = 0; ox < OW; ++ox) {
+        float m = -1e30f;
+        for (int i = 0; i < cs.k; ++i)
+          for (int j = 0; j < cs.k; ++j) {
+            const int iy = int(oy) * cs.stride - cs.pad + i, ix = int(ox) * cs.stride - cs.pad + j;
+            if (iy >= 0 && iy < cs.h && ix >= 0 && ix < cs.w) m = std::max(m, x[c * HW + size_t(iy) * cs.w + ix]);
+          }
+        bad += fromHalf(po[(size_t(c / 8) * OH * OW + oy * OW + ox) * 8 + c % 8]) != m;
+      }
+  std::printf("%-18s %3dx%-4d c%-4d k%d s%d p%d  %d off  %s\n", cs.name, cs.h, cs.w, cs.c, cs.k, cs.stride, cs.pad, bad,
+              bad ? "FAIL" : "PASS");
+  return bad == 0;
+}
+
+// fp16 nearest 2x upsampling (the same bytes the int8 one moves).
+int runUp(const Device& dev, int h, int w, int c, int ncore) {
+  std::mt19937 rng(5);
+  std::normal_distribution<float> nd(0.f, 2.f);
+  UpsampleDesc d;
+  d.h = h;
+  d.w = w;
+  d.c = c;
+  d.fp16 = true;
+  Upsample op(dev, d, ncore);
+  Buffer in(dev, op.inputBytes(), Buffer::kCacheable, coreMaskOf(ncore));
+  Buffer out(dev, op.outputBytes(), Buffer::kCacheable, coreMaskOf(ncore));
+  uint16_t* pi = in.as<uint16_t>();
+  for (size_t k = 0; k < op.inputBytes() / 2; ++k) pi[k] = toHalf(nd(rng));
+  in.syncToDevice();
+  out.syncToDevice();
+  op.bindInput(&in);
+  op.bindOutput(&out);
+  op.run();
+  out.syncFromDevice();
+  const uint16_t* po = out.as<const uint16_t>();
+  const size_t HW = size_t(h) * w, OW = size_t(2 * w), OHW = 4 * HW;
+  int bad = 0;
+  for (int g = 0; g < (c + 7) / 8; ++g)
+    for (size_t y = 0; y < size_t(2 * h); ++y)
+      for (size_t x = 0; x < OW; ++x)
+        for (int k = 0; k < 8; ++k)
+          bad += po[(g * OHW + y * OW + x) * 8 + k] != pi[(g * HW + (y / 2) * w + x / 2) * 8 + k];
+  std::printf("up2x_%dx%dx%-8d  %d off  %s\n", h, w, c, bad, bad ? "FAIL" : "PASS");
+  return bad == 0;
+}
 
 }  // namespace
 
@@ -74,6 +237,34 @@ int main(int argc, char** argv) {
   const int ncore = core == 3 ? kAllCores : core;
   Device dev = Device::open();
   int passed = 0, total = 0;
+  if (only.empty() || only == "up2x") {
+    for (auto [h, w, c] : {std::array<int, 3>{16, 16, 24}, std::array<int, 3>{20, 20, 128}}) {
+      ++total;
+      try {
+        passed += runUp(dev, h, w, c, ncore);
+      } catch (const std::exception& e) {
+        std::printf("up2x ERROR %s\n", e.what());
+      }
+    }
+  }
+  for (const PoolCase& cs : kPoolCases) {
+    if (!only.empty() && only != cs.name) continue;
+    ++total;
+    try {
+      passed += runPool(dev, cs, ncore);
+    } catch (const std::exception& e) {
+      std::printf("%-18s ERROR %s\n", cs.name, e.what());
+    }
+  }
+  for (const EwCase& cs : kEwCases) {
+    if (!only.empty() && only != cs.name) continue;
+    ++total;
+    try {
+      passed += runEw(dev, cs, ncore);
+    } catch (const std::exception& e) {
+      std::printf("%-18s ERROR %s\n", cs.name, e.what());
+    }
+  }
   for (const Case& cs : kCases) {
     if (!only.empty() && only != cs.name) continue;
     ++total;
@@ -94,6 +285,10 @@ int main(int argc, char** argv) {
     if (cs.act == 2) {
       d.activation = Activation::kLeakyRelu;
       d.act_alpha = 0.1f;
+    }
+    if (cs.act >= 4) {
+      const Activation acts[] = {Activation::kSilu, Activation::kSigmoid, Activation::kGelu, Activation::kHardSwish};
+      d.activation = acts[cs.act - 4];
     }
     const int O = d.out_c, I = cs.depthwise ? 1 : cs.c;
     const size_t wn = size_t(O) * cs.kh * cs.kw * I;
@@ -155,8 +350,29 @@ int main(int argc, char** argv) {
             if (cs.act == 1) acc = std::max(acc, 0.0);
             if (cs.act == 2 && acc < 0) acc *= 0.1;
             if (cs.act == 3 && acc < 0) acc *= d.prelu[size_t(o)];
-            const double got = fromHalf(op[((size_t(o / 8) * OH + y) * OW + xx) * 8 + o % 8]);
+            if (cs.act == 4) acc = acc / (1.0 + std::exp(-acc));
+            if (cs.act == 5) acc = 1.0 / (1.0 + std::exp(-acc));
+            if (cs.act == 6) acc = 0.5 * acc * (1.0 + std::erf(acc / std::sqrt(2.0)));
+            if (cs.act == 7) acc = acc * std::min(1.0, std::max(0.0, acc / 6.0 + 0.5));
+            const uint16_t raw16 = op[((size_t(o / 8) * OH + y) * OW + xx) * 8 + o % 8];
+            // Through the lookup table the output holds the table's integers:
+            // in units of its output step.
+            const double got = cs.act >= 4 ? double(fromHalf(raw16)) * conv.lutTable().out_step : fromHalf(raw16);
             const double err = std::fabs(got - acc);
+            static int shown = 0;
+            if (std::getenv("RCDL_F16DIAG") && shown < 12 && o < 2) {
+              ++shown;
+              double pre = bias[size_t(o)];
+              for (int i = 0; i < cs.kh; ++i)
+                for (int j = 0; j < cs.kw; ++j) {
+                  const int iy = y * cs.stride - cs.pad + i, ix = xx * cs.stride - cs.pad + j;
+                  if (iy < 0 || iy >= H || ix < 0 || ix >= W || cs.depthwise) continue;
+                  const float* xp = &x[(size_t(iy) * W + ix) * C];
+                  const float* wp = &wf[((size_t(o) * cs.kh + i) * cs.kw + j) * I];
+                  for (int c = 0; c < C; ++c) pre += double(xp[c]) * wp[c];
+                }
+              std::printf("  pre %9.4f  want %9.4f  got %9.4f (0x%04x)\n", pre, acc, got, raw16);
+            }
             const double tol = 2e-3 * std::max(1.0, std::fabs(acc)) + 1e-2;
             if (err > tol) ++bad;
             if (err > worst) {

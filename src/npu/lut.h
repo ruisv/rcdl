@@ -72,14 +72,15 @@ struct LutRegistry {
   struct Entry {
     int act;
     float a, b;
+    double step;  // the output step it was built with
     LutSpec spec;
   };
   std::mutex m;
   std::deque<Entry> e;  // stable addresses
   LutRegistry() {
-    e.push_back({-1, 0, 0, LutSpec()});
-    e.push_back({int(Activation::kSigmoid), 0, 0, makeLut(kLutSigmoid)});
-    e.push_back({int(Activation::kSilu), 0, 0, makeLut(kLutSilu)});
+    e.push_back({-1, 0, 0, 0, LutSpec()});
+    e.push_back({int(Activation::kSigmoid), 0, 0, 1.0 / 32768.0, makeLut(kLutSigmoid)});
+    e.push_back({int(Activation::kSilu), 0, 0, 1.0 / 4096.0, makeLut(kLutSilu)});
   }
   static LutRegistry& get() {
     static LutRegistry r;
@@ -87,47 +88,69 @@ struct LutRegistry {
   }
 };
 
-/// The table id of an activation (0: it needs none).
-inline int lutIdFor(Activation act, float a, float b) {
+/// The function, default output step and slopes past [-8, 8] of an
+/// activation the table runs; false for one it does not.
+inline bool lutFunction(Activation act, float a, float b, std::function<double(double)>& f, double& step, double& lo,
+                        double& hi) {
+  using A = Activation;
+  const double i12 = 1.0 / 4096.0, i15 = 1.0 / 32768.0;
+  lo = 0.0, hi = 1.0, step = i12;
+  switch (act) {
+    case A::kSigmoid:
+      f = [](double x) { return 1.0 / (1.0 + std::exp(-x)); }, step = i15, hi = 0.0;
+      return true;
+    case A::kSilu:
+      f = [](double x) { return x / (1.0 + std::exp(-x)); };
+      return true;
+    case A::kHardSwish:
+      f = [](double x) { return x * std::fmin(1.0, std::fmax(0.0, x / 6.0 + 0.5)); };
+      return true;
+    case A::kHardSigmoid:
+      f = [a, b](double x) { return std::fmin(1.0, std::fmax(0.0, a * x + b)); }, step = i15, hi = 0.0;
+      return true;
+    case A::kLeakyRelu:
+      f = [a](double x) { return x >= 0 ? x : a * x; }, lo = a;
+      return true;
+    case A::kGelu:
+      f = [](double x) { return 0.5 * x * (1.0 + std::erf(x / std::sqrt(2.0))); };
+      return true;
+    case A::kTanh:
+      f = [](double x) { return std::tanh(x); }, step = i15, hi = 0.0;
+      return true;
+    case A::kMish:
+      f = [](double x) { return x * std::tanh(std::log1p(std::exp(x))); };
+      return true;
+    case A::kElu:
+      f = [a](double x) { return x >= 0 ? x : a * (std::exp(x) - 1.0); };
+      return true;
+    case A::kClip:  // [a, b] within [-8, 8]
+      f = [a, b](double x) { return std::fmin(double(b), std::fmax(double(a), x)); }, hi = 0.0;
+      return true;
+    default:
+      return false;
+  }
+}
+
+/// The table id of an activation (0: it needs none). `out_step` (an fp16
+/// layer's, a power of two) replaces the function's default output step:
+/// fp16 holds the table's integers, so a layer whose values reach past
+/// 65504 steps takes a coarser one.
+inline int lutIdFor(Activation act, float a, float b, double out_step = 0) {
   using A = Activation;
   if (act == A::kNone || act == A::kRelu) return kLutNone;
-  if (act == A::kSigmoid) return kLutSigmoid;
-  if (act == A::kSilu) return kLutSilu;
+  if (out_step == 0) {
+    if (act == A::kSigmoid) return kLutSigmoid;
+    if (act == A::kSilu) return kLutSilu;
+  }
+  std::function<double(double)> f;
+  double step, lo, hi;
+  if (!lutFunction(act, a, b, f, step, lo, hi)) return kLutNone;
+  if (out_step > 0) step = out_step;
   LutRegistry& r = LutRegistry::get();
   std::lock_guard<std::mutex> lk(r.m);
   for (size_t i = 1; i < r.e.size(); ++i)
-    if (r.e[i].act == int(act) && r.e[i].a == a && r.e[i].b == b) return int(i);
-  const double i12 = 1.0 / 4096.0, i15 = 1.0 / 32768.0;
-  LutSpec s;
-  switch (act) {
-    case A::kHardSwish:
-      s = makeLut([](double x) { return x * std::fmin(1.0, std::fmax(0.0, x / 6.0 + 0.5)); }, i12, 0.0, 1.0);
-      break;
-    case A::kHardSigmoid:
-      s = makeLut([a, b](double x) { return std::fmin(1.0, std::fmax(0.0, a * x + b)); }, i15, 0.0, 0.0);
-      break;
-    case A::kLeakyRelu:
-      s = makeLut([a](double x) { return x >= 0 ? x : a * x; }, i12, a, 1.0);
-      break;
-    case A::kGelu:
-      s = makeLut([](double x) { return 0.5 * x * (1.0 + std::erf(x / std::sqrt(2.0))); }, i12, 0.0, 1.0);
-      break;
-    case A::kTanh:
-      s = makeLut([](double x) { return std::tanh(x); }, i15, 0.0, 0.0);
-      break;
-    case A::kMish:
-      s = makeLut([](double x) { return x * std::tanh(std::log1p(std::exp(x))); }, i12, 0.0, 1.0);
-      break;
-    case A::kElu:
-      s = makeLut([a](double x) { return x >= 0 ? x : a * (std::exp(x) - 1.0); }, i12, 0.0, 1.0);
-      break;
-    case A::kClip:  // [a, b] within [-8, 8]
-      s = makeLut([a, b](double x) { return std::fmin(double(b), std::fmax(double(a), x)); }, i12, 0.0, 0.0);
-      break;
-    default:
-      return kLutNone;
-  }
-  r.e.push_back({int(act), a, b, s});
+    if (r.e[i].act == int(act) && r.e[i].a == a && r.e[i].b == b && r.e[i].step == step) return int(i);
+  r.e.push_back({int(act), a, b, step, makeLut(f, step, lo, hi)});
   return int(r.e.size() - 1);
 }
 

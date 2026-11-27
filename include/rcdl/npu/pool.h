@@ -24,6 +24,8 @@ struct Pool2dDesc {
   int pad_top = 0, pad_bottom = 0, pad_left = 0, pad_right = 0;
   /// Quantization of the input, and of the output: a max keeps it.
   QuantParam quant;
+  /// fp16 tensors ([C/8][H][W][8]) instead of int8.
+  bool fp16 = false;
   int outH() const { return (in_h + pad_top + pad_bottom - kernel_h) / stride + 1; }
   int outW() const { return (in_w + pad_left + pad_right - kernel_w) / stride + 1; }
 };

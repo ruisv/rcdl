@@ -223,6 +223,7 @@ CPU 需要碰缓冲区时才做 cache 同步，纯硬件路径上一次都不做
 | [`docs/MODELS.md`](docs/MODELS.md) | 已验证模型、各模型的输入约定、转换注意事项 |
 | [`model_zoo/README.md`](model_zoo/README.md) | Hugging Face 上的预编译模型，以及每个模型的许可证能允许什么 |
 | [`docs/RGA.md`](docs/RGA.md) | RK3588 上 RGA 能做什么、不能做什么，全部带实测数据 |
+| [`docs/OPEN_NPU.md`](docs/OPEN_NPU.md) | 不依赖 librknnrt 的开放 NPU 后端（实验性）：架构、编译模型、量化、调试、实测的硬件规律 |
 | [`benchmarks/RESULTS.md`](benchmarks/RESULTS.md) | 各任务延迟与结果，可在你的板子上重跑 |
 | [`CHANGELOG.md`](CHANGELOG.md) | 版本记录 |
 

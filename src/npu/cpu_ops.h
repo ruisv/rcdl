@@ -47,6 +47,33 @@ Kernel build(const mpack::Value& node, const std::vector<Tensor*>& in, const std
 /// default 4.
 void setThreads(int n);
 
+/// The scheduler's minimum utilization (uclamp_min, 0..1024) for a thread
+/// (tid 0: the calling one); false where the kernel or the permissions do
+/// not allow it. Under schedutil a thread that waits for the NPU between
+/// CPU operators runs those at a lowered clock, and the scheduler puts it on
+/// the slow cores (measured: the Paraformer encoder, 200 NPU layers among
+/// its CPU operators, takes 6.7 s under schedutil, 2.6 s with its CPU work
+/// pinned to the fast cores, 1.3 s under the performance governor).
+bool setUtilMin(int util_min, int tid = 0);
+
+/// The util_min for the run of a model (RCDL_NPU_UCLAMP; default 0, off:
+/// with the work on the fast cores it measured no better, and erratic).
+/// The worker threads keep it.
+int runUtilMin();
+
+/// The CPUs of the largest capacity (the A76s of an RK3588), from
+/// /sys/devices/system/cpu/cpu*/cpu_capacity; empty where all are alike, it
+/// cannot be read, or RCDL_NPU_BIG_CORES=0.
+const std::vector<int>& bigCores();
+
+/// Pins thread `tid` (0: the calling one) to `cpus`; false on failure.
+bool pinThread(const std::vector<int>& cpus, int tid = 0);
+
+/// Idle worker threads spin (on) or sleep (off): Model::run() turns it on
+/// for the run unless RCDL_NPU_SPIN=0 (spinWanted()).
+void setSpin(bool on);
+bool spinWanted();
+
 /// Runs fn(begin, end) over [0, n) in chunks on the worker threads.
 void parallelFor(int64_t n, const std::function<void(int64_t, int64_t)>& fn, int64_t min_chunk = 1);
 

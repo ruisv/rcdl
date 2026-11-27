@@ -4,9 +4,10 @@ calibration inputs, or from the QDQ nodes of a model onnxruntime already
 quantized.
 
 calibrate() returns {tensor: (lo, hi)} in real values: the min / max seen
-(method "minmax"), or the 0.001 % and 99.999 % points of a histogram over
+(method "minmax"), the 0.001 % and 99.999 % points of a histogram over
 that range ("percentile", a second pass), which a few outliers then no
-longer stretch.
+longer stretch, or the range of least uint8 quantization error on that
+histogram ("mse", quant.mse_range).
 """
 import numpy as np
 
@@ -37,6 +38,11 @@ def calibrate(g, feeds_iter, method="minmax", bins=4096, pct=99.999):
             h, _ = np.histogram(np.asarray(v, np.float64).reshape(-1), bins=bins, range=(lo[k], hi[k]))
             hist[k] = hist.get(k, 0) + h
     out = {}
+    if method == "mse":
+        from .quant import mse_range
+        for k in lo:
+            out[k] = mse_range(hist[k], lo[k], hi[k]) if k in hist else (lo[k], hi[k])
+        return out
     for k in lo:
         if k not in hist:
             out[k] = (lo[k], hi[k])

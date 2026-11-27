@@ -6,15 +6,90 @@
 #include <atomic>
 #include <cmath>
 #include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <mutex>
 #include <numeric>
+#include <string>
 #include <thread>
+
+#include <sched.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 
 #include "rcdl/core/status.h"
 
 namespace rcdl::npu::cpu {
+
+// --- scheduling hints ---------------------------------------------------------
+
+bool setUtilMin(int util_min, int tid) {
+#if defined(__linux__) && defined(SYS_sched_setattr)
+  struct {
+    uint32_t size, policy;
+    uint64_t flags;
+    int32_t nice;
+    uint32_t priority;
+    uint64_t runtime, deadline, period;
+    uint32_t util_min, util_max;
+  } a{};
+  a.size = sizeof(a);
+  a.flags = 0x08 /* KEEP_POLICY */ | 0x10 /* KEEP_PARAMS */ | 0x20 /* UTIL_CLAMP_MIN */;
+  a.util_min = uint32_t(std::min(1024, std::max(0, util_min)));
+  return syscall(SYS_sched_setattr, tid, &a, 0) == 0;
+#else
+  (void)util_min;
+  (void)tid;
+  return false;
+#endif
+}
+
+const std::vector<int>& bigCores() {
+  static const std::vector<int> big = [] {
+    std::vector<int> out;
+    const char* e = std::getenv("RCDL_NPU_BIG_CORES");
+    if (e && std::string(e) == "0") return out;
+    std::vector<std::pair<int, int>> caps;
+    for (int c = 0; c < 64; ++c) {
+      FILE* f = std::fopen(("/sys/devices/system/cpu/cpu" + std::to_string(c) + "/cpu_capacity").c_str(), "r");
+      if (!f) break;
+      int v = 0;
+      if (std::fscanf(f, "%d", &v) == 1) caps.emplace_back(c, v);
+      std::fclose(f);
+    }
+    int hi = 0, lo = 1 << 30;
+    for (auto [c, v] : caps) hi = std::max(hi, v), lo = std::min(lo, v);
+    if (caps.empty() || hi == lo) return out;
+    for (auto [c, v] : caps)
+      if (v == hi) out.push_back(c);
+    return out;
+  }();
+  return big;
+}
+
+bool pinThread(const std::vector<int>& cpus, int tid) {
+#if defined(__linux__)
+  if (cpus.empty()) return false;
+  cpu_set_t set;
+  CPU_ZERO(&set);
+  for (int c : cpus) CPU_SET(c, &set);
+  return sched_setaffinity(tid, sizeof(set), &set) == 0;
+#else
+  (void)cpus;
+  (void)tid;
+  return false;
+#endif
+}
+
+int runUtilMin() {
+  static const int v = [] {
+    const char* e = std::getenv("RCDL_NPU_UCLAMP");
+    return e ? std::atoi(e) : 0;
+  }();
+  return v;
+}
 
 namespace {
 
@@ -44,6 +119,7 @@ class Pool {
     next_ = 0;
     done_ = 0;
     ++gen_;
+    gen_a_.store(gen_, std::memory_order_release);
     cv_.notify_all();
     lk.unlock();
     work();
@@ -52,6 +128,18 @@ class Pool {
     fn_ = nullptr;
   }
   ~Pool() { stop(); }
+
+  /// While on, idle workers spin instead of sleeping: their cores stay busy
+  /// while the caller waits for the NPU, so schedutil keeps the clock up
+  /// for the CPU operators in between, and a job starts without a wake-up.
+  void setSpin(bool on) {
+    if (on) start();
+    spin_.store(on, std::memory_order_release);
+    if (!on) {
+      std::lock_guard<std::mutex> lk(m_);
+      cv_.notify_all();
+    }
+  }
 
  private:
   void work() {
@@ -67,13 +155,24 @@ class Pool {
   void start() {
     if (!threads_.empty() || want_ <= 1) return;
     quit_ = false;
+    quit_a_.store(false, std::memory_order_release);
     for (int k = 0; k + 1 < want_; ++k)
       threads_.emplace_back([this] {
+        // They only run kernels: the fast cores, the clock kept up.
+        pinThread(bigCores());
+        if (runUtilMin() > 0) setUtilMin(runUtilMin());
         uint64_t seen = 0;
         for (;;) {
+          while (spin_.load(std::memory_order_acquire) && gen_a_.load(std::memory_order_acquire) == seen &&
+                 !quit_a_.load(std::memory_order_acquire)) {
+#if defined(__aarch64__)
+            asm volatile("yield");
+#endif
+          }
           std::unique_lock<std::mutex> lk(m_);
-          cv_.wait(lk, [&] { return quit_ || gen_ != seen; });
+          cv_.wait(lk, [&] { return quit_ || gen_ != seen || spin_.load(std::memory_order_acquire); });
           if (quit_) return;
+          if (gen_ == seen) continue;  // woken to spin
           seen = gen_;
           lk.unlock();
           if (fn_) work();
@@ -84,6 +183,7 @@ class Pool {
     {
       std::lock_guard<std::mutex> lk(m_);
       quit_ = true;
+      quit_a_.store(true, std::memory_order_release);
     }
     cv_.notify_all();
     for (auto& t : threads_) t.join();
@@ -99,6 +199,8 @@ class Pool {
   int64_t done_ = 0;
   uint64_t gen_ = 0;
   bool quit_ = false;
+  std::atomic<uint64_t> gen_a_{0};  // gen_, for the spinning workers
+  std::atomic<bool> spin_{false}, quit_a_{false};
 };
 
 Pool& pool() {
@@ -251,6 +353,16 @@ void gemmBlock(int64_t m0, int64_t m1, int64_t N, int64_t K, const float* __rest
 }  // namespace
 
 void setThreads(int n) { pool().resize(n); }
+
+void setSpin(bool on) { pool().setSpin(on); }
+
+bool spinWanted() {
+  static const bool v = [] {
+    const char* e = std::getenv("RCDL_NPU_SPIN");
+    return !(e && std::string(e) == "0");
+  }();
+  return v;
+}
 
 void parallelFor(int64_t n, const std::function<void(int64_t, int64_t)>& fn, int64_t min_chunk) {
   pool().run(n, fn, min_chunk);
@@ -694,14 +806,42 @@ Kernel buildGemm(const Value& n, Tensor* a, Tensor* b, Tensor* c, Tensor* y) {
         for (int64_t k = 0; k < K; ++k) at[size_t(i * K + k)] = A[k * M + i];
       A = at.data();
     }
-    if (tb) {
-      bt.resize(size_t(K * N));
-      for (int64_t k = 0; k < K; ++k)
-        for (int64_t j = 0; j < N; ++j) bt[size_t(k * N + j)] = B[j * K + k];
-      B = bt.data();
-    }
     float* Y = y->ptr();
-    sgemm(M, N, K, A, K, B, N, Y, N, false);
+    if (tb && M <= 16) {
+      // A few rows against B [N][K]: dot products of contiguous rows, over N
+      // on the threads (a fully connected layer: ArcFace's 25088 -> 512 took
+      // 322 ms through a strided transpose, this a few).
+      parallelFor(N, [&](int64_t j0, int64_t j1) {
+        for (int64_t j = j0; j < j1; ++j) {
+          const float* bj = B + j * K;
+          for (int64_t i = 0; i < M; ++i) {
+            const float* ai = A + i * K;
+            float acc0 = 0, acc1 = 0, acc2 = 0, acc3 = 0;
+            int64_t k = 0;
+            for (; k + 4 <= K; k += 4) {
+              acc0 += ai[k] * bj[k];
+              acc1 += ai[k + 1] * bj[k + 1];
+              acc2 += ai[k + 2] * bj[k + 2];
+              acc3 += ai[k + 3] * bj[k + 3];
+            }
+            float acc = (acc0 + acc1) + (acc2 + acc3);
+            for (; k < K; ++k) acc += ai[k] * bj[k];
+            Y[i * N + j] = acc;
+          }
+        }
+      }, 16);
+    } else {
+      if (tb) {
+        // Blocked: 32 x 32 tiles keep both sides in cache.
+        bt.resize(size_t(K * N));
+        for (int64_t j0 = 0; j0 < N; j0 += 32)
+          for (int64_t k0 = 0; k0 < K; k0 += 32)
+            for (int64_t j = j0; j < std::min(N, j0 + 32); ++j)
+              for (int64_t k = k0; k < std::min(K, k0 + 32); ++k) bt[size_t(k * N + j)] = B[j * K + k];
+        B = bt.data();
+      }
+      sgemm(M, N, K, A, K, B, N, Y, N, false);
+    }
     for (int64_t i = 0; i < M; ++i)
       for (int64_t j = 0; j < N; ++j) {
         float v = alpha * Y[i * N + j];

@@ -8,6 +8,7 @@
 
 #include <cstdlib>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include "rcdl/backend/custom_ops.h"
 #include "rcdl/backend/output_reader.h"
@@ -93,6 +94,14 @@ struct Engine::Open {
   // follows, as librknnrt's does).
   std::vector<std::vector<std::uint8_t>> u8_stage;
   std::vector<char> stage_dirty;
+  // An image input the NPU reads itself lives in an NPU buffer: its dma-buf,
+  // exported once and owned here, as librknnrt owns its input memory's fd
+  // (RGA then writes the frame into it in place).
+  std::vector<int> in_fds;
+  ~Open() {
+    for (int fd : in_fds)
+      if (fd >= 0) ::close(fd);
+  }
   void flush(int i) {
     if (u8_stage[size_t(i)].empty() || !stage_dirty[size_t(i)]) return;
     const std::vector<std::uint8_t>& s = u8_stage[size_t(i)];
@@ -409,7 +418,13 @@ void* Engine::inputData(int i) {
 }
 int Engine::inputFd(int i) const {
   checkInput(i);
-  if (open_) return -1;  // RGA writes through inputData()
+  if (open_) {
+    if (!open_->u8_stage[size_t(i)].empty()) return -1;  // staged bytes: RGA writes through inputData()
+    if (open_->in_fds.empty()) open_->in_fds.assign(inputs_.size(), -2);
+    int& fd = open_->in_fds[size_t(i)];
+    if (fd == -2) fd = open_->model->inputFd(i);  // -1: not an NPU buffer
+    return fd;
+  }
   return inputs_[i].mem->fd;
 }
 

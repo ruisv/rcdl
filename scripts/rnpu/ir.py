@@ -404,6 +404,20 @@ def canonical(g):
                     if k is not None:
                         x = other(a, k)
                         d = cons.get(n.outputs[0], [])
+                        # x * Clip(x + 3, 0, 6) / 6 (the division last: YOLOv5 / YOLOP's
+                        # Hardswish)  ->  HardSwish(x)
+                        if len(d) == 1 and d[0].op == "Mul" and n.outputs[0] not in g.outputs and \
+                                other(d[0], n.outputs[0]) == x and d[0].outputs[0] not in g.outputs:
+                            e = cons.get(d[0].outputs[0], [])
+                            if len(e) == 1 and ((e[0].op == "Div" and e[0].inputs[0] == d[0].outputs[0] and
+                                                 cval(e[0].inputs[1]) == 6.0) or
+                                                (e[0].op == "Mul" and
+                                                 abs((cval(other(e[0], d[0].outputs[0])) or 0) - 1 / 6) < 1e-6)):
+                                g.nodes[g.nodes.index(e[0])] = Node("HardSwish", [x], e[0].outputs, {}, e[0].name)
+                                for m in (d[0], n, a):
+                                    g.nodes.remove(m)
+                                changed = True
+                                break
                         if len(d) == 1 and n.outputs[0] not in g.outputs and \
                                 ((d[0].op == "Div" and d[0].inputs[0] == n.outputs[0] and cval(d[0].inputs[1]) == 6.0) or
                                  (d[0].op == "Mul" and abs((cval(other(d[0], n.outputs[0])) or 0) - 1 / 6) < 1e-6)):
@@ -491,9 +505,49 @@ def simplify(g):
     fold(g)
     fold_batchnorm(g)
     fold_affine(g)
+    fold_pad_into_conv(g)
     cascade_maxpools(g)
     g.prune()
     g.toposort()
+
+
+def fold_pad_into_conv(g):
+    """A zero constant Pad of the spatial axes that alone feeds a Conv is
+    the Conv's own padding (Paraformer's FSMN memory pads every block's
+    sequence before a depthwise Conv1d)."""
+    prod, cons = g.producers(), g.consumers()
+    drop = set()
+    for n in g.nodes:
+        if n.op != "Conv" or n.attr("auto_pad", "NOTSET") not in ("NOTSET",):
+            continue
+        p = prod.get(n.inputs[0])
+        if p is None or p.op != "Pad" or len(cons.get(p.outputs[0], [])) != 1 or p.outputs[0] in g.outputs:
+            continue
+        if p.attr("mode", "constant") != "constant":
+            continue
+        if len(p.inputs) > 1 and p.inputs[1]:
+            if p.inputs[1] not in g.consts:
+                continue
+            pads = [int(v) for v in np.asarray(g.consts[p.inputs[1]]).reshape(-1)]
+        else:
+            pads = list(p.attr("pads", []))
+        if len(p.inputs) > 2 and p.inputs[2]:
+            if p.inputs[2] not in g.consts or np.any(np.asarray(g.consts[p.inputs[2]]) != 0):
+                continue
+        elif p.attr("value", 0.0) != 0.0:
+            continue
+        if len(p.inputs) > 3 and p.inputs[3]:
+            continue  # axes: not written out
+        r = len(pads) // 2
+        if r < 3 or any(pads[i] or pads[r + i] for i in (0, 1)) or min(pads) < 0:
+            continue
+        sp = r - 2
+        cp = list(n.attr("pads", [0] * (2 * sp)))
+        n.attrs["pads"] = [cp[i] + pads[2 + i] for i in range(sp)] + [cp[sp + i] + pads[r + 2 + i] for i in range(sp)]
+        n.inputs[0] = p.inputs[0]
+        drop.add(id(p))
+    if drop:
+        g.nodes = [m for m in g.nodes if id(m) not in drop]
 
 
 def _same_maxpool(n):

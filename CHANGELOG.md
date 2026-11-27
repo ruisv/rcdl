@@ -7,6 +7,68 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Added
+- **Open NPU backend: transformers and speech graphs move onto the NPU.**
+  In fp16 builds the compiler now places these on the NPU:
+  - linear layers over token sequences (MatMul / Gemm by constant weights),
+    with their bias and ReLU;
+  - products of two activations (attention's scores and values), one
+    convolution per head, the second operand loaded as its weights before
+    every run;
+  - 1-D convolutions, with a zero Pad before them folded into their padding;
+  - additions and multiplications of two NPU tensors;
+  - a BatchNormalization or per-channel scale after an addition;
+  - lookup-table activations (SiLU, sigmoid, HardSwish, GELU, tanh,
+    Mish…), max pooling and 2x nearest upsampling, all of them in fp16.
+    The DPU writes a table's integers, so such a tensor carries its step as a
+    scale. The next convolution folds that scale into its weights, and a
+    conversion to the CPU applies it. Each layer's step comes from the
+    sample's range, so fp16 cannot overflow. In a concatenation that mixes
+    units, the scaled members are copied in with a gain.
+  - `x * Clip(x + 3, 0, 6) / 6` is recognised as HardSwish (YOLOP), in int8
+    builds too.
+
+  A token sequence `[..., M, K]` is K channels of M pixels on the NPU.
+  It converts to and from the CPU without a transpose, and a `Transpose`
+  between `[1, M, K]` and `[1, K, M]` costs nothing.
+
+  During a run the CPU work moves to the fast cores and idle worker threads
+  spin. Waiting for the NPU between CPU operators otherwise put that work on
+  a slow core at a lowered clock under `schedutil`. `RCDL_NPU_SPIN=0` and
+  `RCDL_NPU_BIG_CORES=0` turn these off.
+
+  On the board, under `schedutil`:
+  - Paraformer's encoder (400 frames) went from 4.6 s to 0.76 s;
+  - ArcFace went from 310 ms to 63 ms;
+  - YOLOP went from 1.2 s to 0.12 s in fp16 and from 650 ms to 110 ms in
+    int8;
+  - Real-ESRGAN fp16 is now one NPU submission.
+- **Open NPU backend: zero-copy image input through the Engine.**
+  `Engine::inputFd()` returns the dma-buf of an `.rnpu` model's image
+  input. RGA then writes a frame straight into the memory the NPU reads.
+
+- **Open NPU backend: the compiler quantizes better than min / max.**
+  These are compile-time options, chosen per model:
+  - `--calib-method mse` sets each activation's range to the one of least
+    uint8 quantization error on its histogram.
+  - `--bias-correct N` removes the mean error that quantization adds to each
+    convolution's output, channel by channel:
+    1. It simulates the planned int8 network in onnxruntime. Every tensor
+       the NPU holds in int8 is fake-quantized with its scale and zero point,
+       and every NPU convolution gets its int8 weights.
+    2. It measures each convolution's mean output error per channel over N
+       calibration inputs and subtracts it from the bias.
+    3. It works layer by layer, each convolution depth measured with the
+       ones before it corrected. Correcting all at once diverges.
+  - `--sensitivity N` ranks the NPU operators by what keeping each one in
+    float would buy.
+
+  On the board, PP-OCRv5's text detector goes from cosine 0.934 to 0.980
+  against the float model (librknnrt's build: 0.905). RetinaFace goes from
+  0.986 to 0.989, its scores on a hard false-positive candidate now match
+  the float model's, and it ships as int8 again: 3.1 ms per frame, where
+  the fp16 build it needed took 17 ms. `docs/OPEN_NPU.md` describes the backend's
+  architecture, the compiler and its quantization options, debugging, the
+  measured hardware rules, and how to extend it.
 - **Open NPU backend: every model in the registry runs without librknnrt.**
   All 47 models `scripts/fetch_models.sh` lists compile with `scripts/rnpu`
   and run through `Engine` on the open backend (`RCDL_OPEN_NPU=1` swaps each
@@ -19,7 +81,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   On an RK3588S board (vendor kernel 6.1.118, rknpu 0.9.8) the whole board
   test suite passes on the open backend as it does on librknnrt 2.3.2: 746
   passed, 8 skipped, each way. Where an int8 build cannot match the float
-  model the model ships as fp16 (RetinaFace) or keeps the layer on the CPU.
+  model, the model is built as fp16 or keeps the layer on the CPU.
   What it took:
   - fp16 convolutions over channels whose row no longer fits one convolution
     buffer line (2048 64-byte entries: a 1x1 over 1024 channels, 80 wide)
@@ -354,6 +416,15 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   processor to fetch one register pair too few, so the processor never
   reached that task's operation enable. The amount now follows the driver's
   formula.
+
+### Fixed
+- **Open NPU backend:** a convolution whose weights are replaced at run time
+  reallocated its weight buffer when the size was not a whole number of
+  pages. The compiled commands still pointed at the old buffer, and the NPU
+  hung.
+- **Open NPU backend:** a CPU Gemm with `transB` transposed the weight matrix
+  with strided reads on every run. ArcFace's 25088 → 512 layer took 322 ms;
+  it now computes dot products of the rows.
 
 ## [0.2.0] - 2026-11-26
 

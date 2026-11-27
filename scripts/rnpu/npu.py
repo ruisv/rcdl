@@ -64,12 +64,38 @@ def lut_act(g, n):
 
 
 def chw(shape):
-    """The NPU (C, H, W) of an ONNX shape, or None."""
+    """The NPU (C, H, W) of an ONNX shape, or None. A 3-D [1, C, L] (1-D
+    convolutions) is a row of L pixels."""
     if len(shape) == 4 and shape[0] == 1:
         return shape[1], shape[2], shape[3]
+    if len(shape) == 3 and shape[0] == 1:
+        return shape[1], 1, shape[2]
     if len(shape) == 2 and shape[0] == 1:
         return shape[1], 1, 1
     return None
+
+
+def tokens_hw(M):
+    """H x W = M pixels for M tokens: one row, or (past the 2047 the 11-bit
+    width and height registers hold) the widest divisor that fits; None
+    where none does. The memory is the same either way ([C/atom][M][atom])."""
+    M = int(M)
+    if M <= 2047:
+        return 1, M
+    w = max(d for d in range(1, 2048) if M % d == 0)
+    return (M // w, w) if M // w <= 2047 else None
+
+
+def rows_chw(shape):
+    """The NPU (C, H, W) of a tensor in the rows layout: [..., M, K] on the
+    CPU (row-major, K innermost) is K channels of M pixels on the NPU."""
+    h, w = tokens_hw(np.prod(shape[:-1]))
+    return int(shape[-1]), h, w
+
+
+def tchw(P, t):
+    """The NPU (C, H, W) of tensor t as the plan holds it."""
+    return rows_chw(P.g.shape[t]) if t in P.rows else chw(P.g.shape[t])
 
 
 class Op:
@@ -143,7 +169,11 @@ def fits_cbuf(C, W, kh, kw, sh, O, fp16, dw):
     gbanks = -(-group // 32768)
     total_banks = -(-(group * max(1, -(-O // wa)) if not dw else group) // 32768)
     wbanks = total_banks if total_banks < 12 else 2 * gbanks
-    row = W * -(-cin // atom) * 16
+    # A row wider than one buffer line (2048 64-byte entries) runs in column
+    # bands (src/npu/conv.cc): what has to fit is one band's rows.
+    line = 2048 * 64
+    band = max(1, min(W, line // max(1, -(-cin // atom) * 16) - (kw - 1)))
+    row = (band + kw - 1 if band < W else W) * -(-cin // atom) * 16
     need_rows = kh + sh
     return wbanks < 12 and (12 - min(wbanks, 2 * gbanks)) * 32768 >= need_rows * row
 
@@ -162,11 +192,13 @@ class Plan:
         self.quant = {}
         self.alias = {}           # an NPU reshape's output -> its input
         self.views = Views()
+        self.rows = set()         # tensors in the rows layout (linear layers on token sequences)
+        self.f16s = {}            # fp16 tensors that hold values / scale (a lookup table's integers)
 
     # -- quantization --------------------------------------------------------
     def q(self, t):
         if self.fp16:
-            return 1.0, 0
+            return float(self.f16s.get(self.resolve(t), 1.0)), 0
         t = self.resolve(t)
         if t in self.quant:
             return self.quant[t]
@@ -221,7 +253,44 @@ def _weights_q(plan, wname, w, bias=None, xs=None):
     return (q + 128).astype(np.uint8), s, np.full(o, 128, np.int64)
 
 
-def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False, big=()):
+def _linear(g, n):
+    """(activation, weights [N, K], bias or None) of a MatMul / Gemm whose
+    second operand is constant, else None."""
+    if n.op == "MatMul" and len(n.inputs) == 2 and g.is_const(n.inputs[1]) and \
+            np.ndim(g.consts[n.inputs[1]]) == 2:
+        return n.inputs[0], np.asarray(g.consts[n.inputs[1]], np.float64).T, None
+    if n.op == "Gemm" and g.is_const(n.inputs[1]) and n.attr("transA", 0) == 0 and n.attr("alpha", 1.0) == 1.0 and \
+            n.attr("beta", 1.0) == 1.0 and (len(n.inputs) < 3 or not n.inputs[2] or g.is_const(n.inputs[2])):
+        w = np.asarray(g.consts[n.inputs[1]], np.float64)
+        w = w if n.attr("transB", 0) else w.T
+        b = None
+        if len(n.inputs) > 2 and n.inputs[2]:
+            b = np.broadcast_to(np.asarray(g.consts[n.inputs[2]], np.float64).reshape(-1), (w.shape[0],))
+        return n.inputs[0], w, b
+    return None
+
+
+def _matmul_dyn(g, n):
+    """A product of two activations, A [..., M, K] x B [..., K, N] with the
+    same batch dimensions (attention's scores and values): one fp16 1x1
+    convolution per batch element, B's slice its run-time weights. The
+    geometry, else None."""
+    if n.op != "MatMul" or len(n.inputs) != 2 or any(g.is_const(i) for i in n.inputs):
+        return None
+    sa, sb = g.shape.get(n.inputs[0]), g.shape.get(n.inputs[1])
+    if not sa or not sb or len(sa) < 2 or len(sa) != len(sb) or list(sa[:-2]) != list(sb[:-2]):
+        return None
+    M, K, N = int(sa[-2]), int(sa[-1]), int(sb[-1])
+    batch = int(np.prod(sa[:-2])) if len(sa) > 2 else 1
+    if int(sb[-2]) != K or M < 2 or K < 2 or N < 2 or batch > 64 or K > 8191 or N > 8191 or tokens_hw(M) is None:
+        return None
+    if not fits_cbuf(K, M, 1, 1, 1, N, True, False):
+        return None
+    return dict(batch=batch, M=M, K=K, N=N)
+
+
+def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False, big=(), npu_attention=True,
+         amax=None):
     """Decides which ONNX nodes become NPU nodes. Returns the Plan. With
     fp16, the float path: convolutions with ReLU, LeakyReLU or PReLU (the
     lookup table, the fused addend and the DPU-only operators are int8 only
@@ -257,7 +326,20 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
         return len(cons.get(t, [])) + (t in outputs)
 
     def is_act4(t):
-        return t in g.shape and chw(g.shape[t]) is not None and t not in g.consts
+        # A [1, C, L] row is fp16's (1-D convolutions); in int8 a token
+        # sequence would only gain requantizations. Widths and heights past
+        # 2047 do not fit their 11-bit registers.
+        if t not in g.shape or t in g.consts or t in P.rows:
+            return False
+        c = chw(g.shape[t])
+        return c is not None and c[1] <= 2047 and c[2] <= 2047 and (fp16 or len(g.shape[t]) != 3)
+
+    mm_nodes = set()  # products of two activations: their results are made on the CPU side
+
+    def npu_made(t):
+        """Whether the NPU makes t (an NPU op's output, not a product of two
+        activations, whose result is gathered on the CPU)."""
+        return t in prod and id(prod[t]) in taken and id(prod[t]) not in mm_nodes
 
     taken = set()
 
@@ -273,14 +355,16 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
             out = cs[0].outputs[0]
             prelu = [float(t) for t in v]
         elif out not in outputs and len(cs) == 1 and id(cs[0]) not in taken and (la := act_ok(cs[0])) is not None \
-                and is_act4(cs[0].outputs[0]):
+                and is_act4(cs[0].outputs[0]) and \
+                (not fp16 or la[0] in (ACT_RELU, ACT_LEAKY) or lut_step(la[0], cs[0].outputs[0]) is not None):
             members.append(cs[0])
             out = cs[0].outputs[0]
             if la[0] == ACT_RELU:
                 relu = True
             else:
                 act, act_a, act_b = la
-        elif out not in outputs and len(cs) == 2 and not fp16:
+        elif out not in outputs and len(cs) == 2 and \
+                (not fp16 or lut_step(ACT_SILU, next((c.outputs[0] for c in cs if c.op == "Mul"), "")) is not None):
             sig = next((c for c in cs if c.op == "Sigmoid"), None)
             mul = next((c for c in cs if c.op == "Mul"), None)
             if sig is not None and mul is not None and sig.outputs[0] in mul.inputs and out in mul.inputs and \
@@ -288,15 +372,29 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
                 members += [sig, mul]
                 out, act = mul.outputs[0], ACT_SILU
         conv["act_a"], conv["act_b"] = act_a, act_b
+        step = lut_step(act, out)
+        if step is not None:
+            P.f16s[out] = step
         return Op("conv", members[-1], members, [x or n.inputs[0]], out, act=act, relu=relu, add=None, prelu=prelu,
-                  **conv)
+                  lut_step=step, **conv)
 
     def act_ok(n):
         """lut_act(), limited to what the precision runs."""
-        la = lut_act(g, n)
-        if la is not None and fp16 and la[0] not in (ACT_RELU, ACT_LEAKY):
+        return lut_act(g, n)
+
+    def lut_step(act, out):
+        """fp16 through the lookup table: the output's step (its tensor's
+        scale), a power of two from the function's own (2^-12; 2^-15 for
+        those bounded by 1), coarser where the sample took the output past
+        15000 steps (fp16 ends at 65504; a sum of two still fits); None past
+        2^-4."""
+        if not fp16 or act in (ACT_NONE, ACT_RELU, ACT_LEAKY):
             return None
-        return la
+        step = 2.0 ** -15 if act in (ACT_SIGMOID, ACT_TANH, ACT_HARDSIGMOID) else 2.0 ** -12
+        m = float((amax or {}).get(out, 8.0))
+        while m / step > 15000.0:  # room for a sum of two such outputs as well
+            step *= 2.0
+        return step if step <= 2.0 ** -4 else None
 
     def take(op):
         P.ops.append(op)
@@ -319,21 +417,26 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
         # the CPU in float32 (PP-OCRv4's recognizer reaches -95272 in its neck).
         if big and any(t in big for t in list(n.inputs) + list(n.outputs) if t):
             continue
-        if n.op == "Conv" and len(g.shape[n.inputs[0]]) == 4 and g.is_const(n.inputs[1]) and \
+        if n.op == "Conv" and len(g.shape[n.inputs[0]]) in (3, 4) and g.is_const(n.inputs[1]) and \
                 (len(n.inputs) < 3 or not n.inputs[2] or g.is_const(n.inputs[2])):
             w = g.consts[n.inputs[1]]
+            one_d = np.ndim(w) == 3  # Conv1d: a 1 x k kernel over a row
+            if one_d:
+                w = np.asarray(w)[:, :, None, :]
             O, I, kh, kw = w.shape
             C = g.shape[n.inputs[0]][1]
             grp = n.attr("group", 1)
             dw = grp == C and I == 1 and O == C and grp > 1
-            dil = n.attr("dilations", [1, 1])
-            st = n.attr("strides", [1, 1])
-            pads = n.attr("pads", [0, 0, 0, 0])
+            dil = n.attr("dilations", [1] if one_d else [1, 1])
+            st = n.attr("strides", [1] if one_d else [1, 1])
+            pads = n.attr("pads", [0, 0] if one_d else [0, 0, 0, 0])
+            if one_d:
+                dil, st, pads = [1] + list(dil), [1] + list(st), [0, pads[0], 0, pads[1]]
             if n.attr("auto_pad", "NOTSET") not in ("NOTSET", "VALID"):
                 pads = None
             ok = (grp == 1 or dw) and list(dil) == [1, 1] and 1 <= kh <= 16 and 1 <= kw <= 16 and \
                 max(st) <= 7 and pads is not None and max(pads) <= 15 and g.shape[n.inputs[0]][0] == 1 and \
-                fits_cbuf(C, g.shape[n.inputs[0]][3], kh, kw, st[0], O, fp16, dw)
+                fits_cbuf(C, chw(g.shape[n.inputs[0]])[2], kh, kw, st[0], O, fp16, dw)
             pix = n.inputs[0] == pixel_input and C == 3 and not dw
             if ok and (C >= 2 or pix or fp16):
                 b = g.consts[n.inputs[2]] if len(n.inputs) > 2 and n.inputs[2] else None
@@ -365,7 +468,7 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
         if not conv.get("gap") and "w" in conv:
             cw = np.shape(conv["w"])
             xin = g.shape[n.inputs[0]]
-            Win = xin[3] if len(xin) == 4 else 1
+            Win = chw(xin)[2] if chw(xin) else 1
             if not fits_cbuf(cw[1] if not conv["dw"] else cw[0], Win, conv["kh"], conv["kw"], conv["sh"], cw[0], fp16,
                              conv["dw"]):
                 continue
@@ -373,63 +476,121 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
         out = n.outputs[0]
         take(fused_conv(n, members, out, conv))
 
+    # Linear layers on token sequences (transformers, speech): an activation
+    # [..., M, K] times constant weights [K, N] (MatMul, Gemm) is a 1x1
+    # convolution over M pixels of K channels, its tensors in the rows
+    # layout (rows_chw). A constant bias Add after it folds in. fp16 only:
+    # the activations of attention blocks are what int8 handles worst.
+    for n in g.nodes if fp16 else []:
+        if id(n) in taken or (big and any(t in big for t in list(n.inputs) + list(n.outputs) if t)):
+            continue
+        lin = _linear(g, n)
+        if lin is None:
+            mm = _matmul_dyn(g, n) if npu_attention else None
+            if mm is not None:
+                take(Op("matmul", n, [n], list(n.inputs[:2]), n.outputs[0], **mm))
+                mm_nodes.add(id(n))
+            continue
+        x, w, b = lin
+        xs = g.shape.get(x)
+        if not xs or len(xs) < 2 or x in g.consts or (npu_made(x) and x not in P.rows):
+            continue
+        K, N = int(xs[-1]), int(w.shape[0])
+        M = int(np.prod(xs[:-1]))
+        if M < 2 or K < 2 or N > 8191 or tokens_hw(M) is None or not fits_cbuf(K, M, 1, 1, 1, N, fp16, False):
+            continue
+        members, out = [n], n.outputs[0]
+        cs = cons.get(out, [])
+        if out not in outputs and len(cs) == 1 and cs[0].op == "Add" and id(cs[0]) not in taken:
+            other = [i for i in cs[0].inputs if i != out]
+            if len(other) == 1 and g.is_const(other[0]) and np.size(g.consts[other[0]]) in (1, N) and \
+                    g.shape.get(cs[0].outputs[0]) == g.shape.get(out):
+                bv = np.broadcast_to(np.asarray(g.consts[other[0]], np.float64).reshape(-1), (N,))
+                b = bv if b is None else b + bv
+                members.append(cs[0])
+                out = cs[0].outputs[0]
+        relu, act, step, la_a, la_b = False, ACT_NONE, None, 0.0, 0.0
+        cs = cons.get(out, [])
+        if out not in outputs and len(cs) == 1 and id(cs[0]) not in taken and (la := act_ok(cs[0])) is not None and \
+                g.shape.get(cs[0].outputs[0]) == g.shape.get(out):
+            if la[0] == ACT_RELU:
+                members.append(cs[0])
+                out, relu = cs[0].outputs[0], True
+            elif (st := lut_step(la[0], cs[0].outputs[0])) is not None:  # GELU after a ViT's MLP
+                members.append(cs[0])
+                out, (act, la_a, la_b), step = cs[0].outputs[0], la, st
+                P.f16s[out] = step
+        conv = dict(w=w.reshape(N, K, 1, 1), wname=None, b=b, kh=1, kw=1, sh=1, sw=1, pads=[0, 0, 0, 0],
+                    dw=False, pix=False, act_a=la_a, act_b=la_b)
+        take(Op("conv", members[-1], members, [x], out, act=act, relu=relu, add=None, prelu=None, lut_step=step,
+                **conv))
+        P.rows.update((x, out))
+
     # Elementwise operators on their own (not after a convolution): an
     # activation, a per-channel scale / shift (BatchNormalization, Mul / Add
     # / Sub / Div by a constant): a 1x1 depthwise convolution, which also
     # takes the activation after it. Only where its input is made on the
     # NPU: between CPU operators (an attention block's scaling) it would add
     # two conversions and a quantization to float work.
-    for n in g.nodes:
-        if id(n) in taken or not n.inputs or not is_act4(n.outputs[0]):
-            continue
-        x = n.inputs[0] if is_act4(n.inputs[0]) else n.inputs[1] if len(n.inputs) > 1 and is_act4(n.inputs[1]) \
-            else None
-        if x is None or x not in prod or id(prod[x]) not in taken:
-            continue
-        C = g.shape[x][1]
-        if C < 2 or g.shape[n.outputs[0]] != g.shape[x]:
-            continue
-        k = b = None
-        la = act_ok(n)
-        if la is not None:
-            k, b = np.ones(C), None
-        elif n.op == "BatchNormalization" and all(g.is_const(i) for i in n.inputs[1:5]):
-            sc, bi, mu, var = (np.asarray(g.consts[i], np.float64).reshape(-1) for i in n.inputs[1:5])
-            k = sc / np.sqrt(var + n.attr("epsilon", 1e-5))
-            b = bi - mu * k
-        elif n.op in ("Mul", "Add") and len(n.inputs) == 2 and n.inputs[0] in g.consts and is_act4(n.inputs[1]):
-            x = n.inputs[1]  # constant first: the same, commuted
-            v = ir_per_channel(g, n.inputs[0], C)
-            if v is None:
+    def elementwise_pass():
+        for n in g.nodes:
+            if id(n) in taken or not n.inputs or not is_act4(n.outputs[0]):
                 continue
-            k, b = (v, None) if n.op == "Mul" else (np.ones(C), v)
-        elif n.op in ("Mul", "Add", "Sub", "Div") and len(n.inputs) == 2 and n.inputs[1] in g.consts:
-            v = ir_per_channel(g, n.inputs[1], C)
-            if v is None:
+            x = n.inputs[0] if is_act4(n.inputs[0]) else n.inputs[1] if len(n.inputs) > 1 and is_act4(n.inputs[1]) \
+                else None
+            if x is None or not npu_made(x):
                 continue
-            if n.op == "Mul":
-                k, b = v, None
-            elif n.op == "Div":
-                if np.any(v == 0):
+            C = g.shape[x][1]
+            if C < 2 or g.shape[n.outputs[0]] != g.shape[x]:
+                continue
+            k = b = None
+            la = act_ok(n)
+            if la is not None:
+                k, b = np.ones(C), None
+            elif n.op == "BatchNormalization" and all(g.is_const(i) for i in n.inputs[1:5]):
+                sc, bi, mu, var = (np.asarray(g.consts[i], np.float64).reshape(-1) for i in n.inputs[1:5])
+                k = sc / np.sqrt(var + n.attr("epsilon", 1e-5))
+                b = bi - mu * k
+            elif n.op in ("Mul", "Add") and len(n.inputs) == 2 and n.inputs[0] in g.consts and is_act4(n.inputs[1]):
+                x = n.inputs[1]  # constant first: the same, commuted
+                v = ir_per_channel(g, n.inputs[0], C)
+                if v is None:
                     continue
-                k, b = 1.0 / v, None
-            elif n.op == "Add":
-                k, b = np.ones(C), v
+                k, b = (v, None) if n.op == "Mul" else (np.ones(C), v)
+            elif n.op in ("Mul", "Add", "Sub", "Div") and len(n.inputs) == 2 and n.inputs[1] in g.consts:
+                v = ir_per_channel(g, n.inputs[1], C)
+                if v is None:
+                    continue
+                if n.op == "Mul":
+                    k, b = v, None
+                elif n.op == "Div":
+                    if np.any(v == 0):
+                        continue
+                    k, b = 1.0 / v, None
+                elif n.op == "Add":
+                    k, b = np.ones(C), v
+                else:
+                    k, b = np.ones(C), -v
+            if k is None:
+                continue
+            w = np.asarray(k, np.float32).reshape(C, 1, 1, 1)
+            conv = dict(w=w, wname=None, b=None if b is None else np.asarray(b, np.float32), kh=1, kw=1, sh=1, sw=1,
+                        pads=[0, 0, 0, 0], dw=True, pix=False)
+            if la is not None:
+                # The activation is the op itself: an identity convolution with it.
+                act, a, bb = la
+                step = lut_step(act, n.outputs[0])
+                if fp16 and act not in (ACT_RELU, ACT_LEAKY) and step is None:
+                    continue
+                if step is not None:
+                    P.f16s[n.outputs[0]] = step
+                op = Op("conv", n, [n], [x], n.outputs[0], act=ACT_NONE if act == ACT_RELU else act, lut_step=step,
+                        relu=act == ACT_RELU, add=None, act_a=a, act_b=bb, **conv)
+                take(op)
             else:
-                k, b = np.ones(C), -v
-        if k is None:
-            continue
-        w = np.asarray(k, np.float32).reshape(C, 1, 1, 1)
-        conv = dict(w=w, wname=None, b=None if b is None else np.asarray(b, np.float32), kh=1, kw=1, sh=1, sw=1,
-                    pads=[0, 0, 0, 0], dw=True, pix=False)
-        if la is not None:
-            # The activation is the op itself: an identity convolution with it.
-            act, a, bb = la
-            op = Op("conv", n, [n], [x], n.outputs[0], act=ACT_NONE if act == ACT_RELU else act,
-                    relu=act == ACT_RELU, add=None, act_a=a, act_b=bb, **conv)
-            take(op)
-        else:
-            take(fused_conv(n, [n], n.outputs[0], conv, x))
+                take(fused_conv(n, [n], n.outputs[0], conv, x))
+
+    elementwise_pass()
 
     # A residual Add(conv, other) [+ Relu] goes into the convolution that
     # finishes last (its other input is then ready), if it has no
@@ -465,8 +626,6 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
         if id(n) in taken:
             continue
         x = n.inputs[0] if n.inputs else None
-        if fp16 and n.op in ("MaxPool", "Add", "Resize"):
-            continue
         if n.op == "MaxPool" and is_act4(x) and len(n.outputs) == 1:
             k = n.attr("kernel_shape")
             st = n.attr("strides", [1, 1])
@@ -474,7 +633,35 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
                     n.attr("auto_pad", "NOTSET") == "NOTSET" and list(n.attr("dilations", [1, 1])) == [1, 1] and \
                     g.shape[x][1] >= 2:
                 take(Op("pool", n, [n], [x], n.outputs[0], k=k[0], stride=st[0], pads=list(n.attr("pads", [0] * 4))))
-        elif n.op == "Add" and len(n.inputs) == 2 and all(is_act4(t) for t in n.inputs) and n.inputs[0] != n.inputs[1] and \
+                if fp16 and P.q(x)[0] != 1.0:  # a maximum keeps the unit
+                    P.f16s[n.outputs[0]] = P.q(x)[0]
+        elif fp16 and n.op in ("Add", "Mul") and len(n.inputs) == 2 and \
+                (all(is_act4(t) for t in n.inputs) or all(t in P.rows for t in n.inputs)) and \
+                g.shape[n.inputs[0]] == g.shape[n.inputs[1]] == g.shape[n.outputs[0]] and \
+                all(npu_made(t) for t in n.inputs):
+            # fp16: a + b or a * b of two tensors the NPU makes (DPU alone);
+            # between CPU tensors it would only add two conversions. A sum
+            # needs both in one unit; a product's unit is theirs multiplied.
+            sa, sb = P.q(n.inputs[0])[0], P.q(n.inputs[1])[0]
+            if n.op == "Add" and sa != sb:
+                continue
+            so = sa * sb if n.op == "Mul" else sa
+            if so != 1.0 and float((amax or {}).get(n.outputs[0], 8.0)) / so > 30000.0:
+                continue
+            relu = False
+            out = n.outputs[0]
+            members = [n]
+            r = single_reader(out, "Relu") if n.op == "Add" else None
+            if r is not None and id(r) not in taken:
+                members.append(r)
+                out, relu = r.outputs[0], True
+            take(Op("add", members[-1], members, list(n.inputs), out, relu=relu, mul=n.op == "Mul"))
+            if so != 1.0:
+                P.f16s[out] = so
+            if n.inputs[0] in P.rows:  # token sequences: elementwise, the same layout out
+                P.rows.update(m.outputs[0] for m in members)
+        elif not fp16 and n.op == "Add" and len(n.inputs) == 2 and all(is_act4(t) for t in n.inputs) and \
+                n.inputs[0] != n.inputs[1] and \
                 g.shape[n.inputs[0]] == g.shape[n.inputs[1]] == g.shape[n.outputs[0]] and g.shape[x][1] >= 2:
             relu = False
             out = n.outputs[0]
@@ -486,13 +673,26 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
             take(Op("add", members[-1], members, list(n.inputs), out, relu=relu))
         elif n.op == "Resize" and is_act4(x) and n.attr("mode", "nearest") == "nearest":
             s_in, s_out = g.shape[x], g.shape[n.outputs[0]]
-            if s_out[:2] == s_in[:2] and s_out[2] == 2 * s_in[2] and s_out[3] == 2 * s_in[3] and s_in[1] >= 2:
+            if len(s_in) == 4 and len(s_out) == 4 and s_out[:2] == s_in[:2] and s_out[2] == 2 * s_in[2] and \
+                    s_out[3] == 2 * s_in[3] and s_in[1] >= 2:
                 take(Op("up", n, [n], [x], n.outputs[0]))
+                if fp16 and P.q(x)[0] != 1.0:  # a copy keeps the unit
+                    P.f16s[n.outputs[0]] = P.q(x)[0]
         elif n.op == "Concat" and n.attr("axis") in (1, -3) and all(is_act4(t) or t in g.consts for t in n.inputs) \
                 and len(g.shape[n.outputs[0]]) == 4 and not any(t in g.consts for t in n.inputs):
-            take(Op("concat", n, [n], list(n.inputs), n.outputs[0]))
+            op = Op("concat", n, [n], list(n.inputs), n.outputs[0])
+            take(op)
+            # fp16: one buffer, one unit. Mixed, the scaled members are
+            # copied into their slots in real values (a copy with a gain).
+            scales = {P.q(t)[0] for t in n.inputs} if fp16 else {1.0}
+            if len(scales) == 1 and scales != {1.0}:
+                P.f16s[n.outputs[0]] = scales.pop()
+            elif len(scales) > 1:
+                op.rescale = {t for t in n.inputs if P.q(t)[0] != 1.0}
         elif n.op == "Split" and n.attr("axis", 0) in (1, -3) and is_act4(x) and len(g.shape[x]) == 4:
             take(Op("split", n, [n], [x], None, outs=list(n.outputs)))
+            if fp16 and P.q(x)[0] != 1.0:
+                P.f16s.update({o: P.q(x)[0] for o in n.outputs})
         elif n.op == "Slice" and is_act4(x) and len(g.shape[x]) == 4 and len(n.inputs) >= 3 and \
                 all(g.is_const(i) for i in n.inputs[1:] if i):
             st = [int(v) for v in np.asarray(g.consts[n.inputs[1]]).reshape(-1)]
@@ -504,6 +704,8 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
             if [a % 4 for a in axes] == [1] and steps == [1] and so[0] == 1 and so[2:] == si[2:]:
                 start = st[0] + si[1] if st[0] < 0 else min(st[0], si[1])
                 take(Op("split", n, [n], [x], None, outs=[n.outputs[0]], start=start))
+                if fp16 and P.q(x)[0] != 1.0:
+                    P.f16s[n.outputs[0]] = P.q(x)[0]
         elif n.op == "ReduceSum" and is_act4(x) and g.shape[x][1] >= 2 and n.attr("keepdims", 1) == 1 and \
                 ((len(n.inputs) > 1 and n.inputs[1] and [int(v) % 4 for v in np.asarray(g.consts[n.inputs[1]]).reshape(-1)] == [1])
                  or n.attr("axes") in ([1], [-3])):
@@ -511,10 +713,28 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
             take(Op("conv", n, [n], [x], n.outputs[0], w=np.ones((1, C, 1, 1), np.float32), wname=None, b=None, kh=1,
                     kw=1, sh=1, sw=1, pads=[0, 0, 0, 0], dw=False, pix=False, act=ACT_NONE, relu=False, add=None,
                     ones=True))
+        elif n.op == "Transpose" and x in g.shape and len(g.shape[x]) == 3 and g.shape[x][0] == 1 and \
+                list(n.attr("perm", [])) == [0, 2, 1] and npu_made(x) and \
+                n.outputs[0] not in outputs:
+            # [1, M, K] in the rows layout and [1, K, M] as channels are the
+            # same NPU tensor (K channels of M pixels): the transpose is free.
+            y = n.outputs[0]
+            same = rows_chw(g.shape[x]) == chw(g.shape[y]) if x in P.rows else \
+                chw(g.shape[x]) is not None and rows_chw(g.shape[y]) == chw(g.shape[x])
+            if same:
+                if x not in P.rows:
+                    P.rows.add(y)
+                take(Op("alias", n, [n], [x], y))
         elif n.op in ("Reshape", "Flatten", "Squeeze", "Unsqueeze") and is_act4(x) and \
                 n.outputs[0] in g.shape and chw(g.shape[n.outputs[0]]) == chw(g.shape[x]) and \
                 chw(g.shape[x])[1:] == (1, 1):
             take(Op("alias", n, [n], [x], n.outputs[0]))
+
+    # Elementwise ops after what pass 2 put on the NPU (a BatchNormalization
+    # after an addition, as ArcFace's blocks end). fp16 only: in int8 each is
+    # one more requantization (YOLOE lost 0.006 of cosine to them).
+    if fp16:
+        elementwise_pass()
 
     # 3. Views: concat inputs and split outputs are slices of one buffer, at
     #    channel offsets in multiples of 16, all with one quantization. Drop
@@ -560,7 +780,7 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
                     trial.parent, trial.off = dict(P.views.parent), dict(P.views.off)
                     srcs = []
                     for t, o in zip(op.ins, offs):
-                        if attempt == 1 and t in split_outs:
+                        if (attempt == 1 and t in split_outs) or t in getattr(op, "rescale", ()):
                             d = t + ":slot"
                             g.shape[d] = g.shape[t]
                             srcs.append((t, d))
@@ -696,26 +916,35 @@ def conv_attrs_f16(P, op):
     """An fp16 convolution's runtime attributes: fp16 weights (OHWI, or
     [kh][kw][C] depthwise), a float32 bias, the activation."""
     g = P.g
-    C, H, W = chw(g.shape[P.resolve(op.ins[0])])
-    OC = chw(g.shape[op.out])[0]
+    C, H, W = tchw(P, P.resolve(op.ins[0]))
+    OC = tchw(P, op.out)[0]
     if getattr(op, "ones", False):
         w = np.ones((OC, C, 1, 1), np.float32)
     elif getattr(op, "gap", False):
         w = np.full((C, 1, op.kh, op.kw), 1.0 / (op.kh * op.kw), np.float32)
     elif getattr(op, "ident", False):
         w = np.zeros((C, C, 1, 1), np.float32)
-        w[np.arange(C), np.arange(C)] = 1.0
+        w[np.arange(C), np.arange(C)] = float(getattr(op, "gain", 1.0))
     else:
         w = np.asarray(op.w, np.float32)
+    # An input that holds values / s (a lookup table's integers): s goes into
+    # the weights.
+    s_in = P.q(P.resolve(op.ins[0]))[0]
+    if s_in != 1.0 and not getattr(op, "ident", False):  # (a copy keeps the unit)
+        w = w * np.float32(s_in)
     wl = w.transpose(2, 3, 1, 0)[:, :, 0, :] if op.dw else w.transpose(0, 2, 3, 1)
     b = np.zeros(OC, np.float32) if getattr(op, "b", None) is None else np.asarray(op.b, np.float32).reshape(-1)
     pt, pl, pb, pr = op.pads
     a = dict(in_h=H, in_w=W, in_c=C, out_c=OC, kh=op.kh, kw=op.kw, sh=op.sh, sw=op.sw, pads=[pt, pb, pl, pr],
              depthwise=int(op.dw), relu=int(op.relu), act=op.act, act_alpha=float(getattr(op, "act_a", 0.0)),
-             act_beta=0.0, add=0, fp16=1, in_q=[1.0, 0], out_q=[1.0, 0], w_q=[1.0, 0], w_scales=[], w_zps=[],
+             act_beta=float(getattr(op, "act_b", 0.0)), add=0, fp16=1, in_q=[1.0, 0], out_q=[1.0, 0], w_q=[1.0, 0],
+             w_scales=[], w_zps=[],
              weights=_f16(wl), bias=np.ascontiguousarray(b, "<f4").tobytes())
     if getattr(op, "prelu", None):
         a["prelu"] = list(op.prelu)
+    if getattr(op, "lut_step", None):
+        a["lut_step"] = float(op.lut_step)
+    a["out_q"] = [float(P.q(op.out)[0]), 0]
     return a
 
 
@@ -727,8 +956,8 @@ def conv_attrs(P, op, in_q, override=None):
     g = P.g
     xs, xzp = in_q
     os_, ozp = P.q(op.out)
-    C, H, W = chw(g.shape[P.resolve(op.ins[0])]) if not op.pix else chw(g.shape[op.ins[0]])
-    OC = chw(g.shape[op.out])[0]
+    C, H, W = tchw(P, P.resolve(op.ins[0])) if not op.pix else chw(g.shape[op.ins[0]])
+    OC = tchw(P, op.out)[0]
     if override is not None:
         o = override
         C, H, W, OC = o["C"], o["H"], o["W"], o["OC"]
@@ -848,9 +1077,10 @@ def copy_attrs(P, src, dst):
     """An identity 1x1 convolution: src's values into dst (exact when the
     two share a quantization)."""
     g = P.g
-    if P.fp16:
+    if P.fp16:  # (the gain turns src's unit into dst's)
         return conv_attrs_f16(P, Op("conv", None, [], [src], dst, pix=False, dw=False, act=ACT_NONE, relu=False,
-                                    add=None, ident=True, kh=1, kw=1, sh=1, sw=1, pads=[0, 0, 0, 0]))
+                                    add=None, ident=True, gain=P.q(src)[0] / P.q(dst)[0], kh=1, kw=1, sh=1, sw=1,
+                                    pads=[0, 0, 0, 0]))
     C, H, W = chw(g.shape[src])
     q = np.zeros((C, C, 1, 1), np.int16)
     q[np.arange(C), np.arange(C), 0, 0] = 1
