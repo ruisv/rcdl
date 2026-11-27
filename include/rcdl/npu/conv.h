@@ -106,6 +106,14 @@ struct Conv2dDesc {
   /// convolution has no addend and no fused pool; false keeps the plain
   /// layout (for comparison).
   bool pack_rows = true;
+  /// Float16 instead of int8 (the NPU's float path, what the vendor runtime
+  /// runs an unquantized model on): input and output [C/8][H][W][8] fp16,
+  /// `weights` fp16 bit patterns (OHWI, as uint16_t), `bias` float32 bit
+  /// patterns. The quantization fields do not apply. Activation: none,
+  /// ReLU, kLeakyRelu (act_alpha), or a PReLU with `prelu` (one slope per
+  /// output channel). No addend, fused pool, pixel input or row packing.
+  bool fp16 = false;
+  std::vector<float> prelu;
 
   int strideH() const { return stride_h ? stride_h : stride; }
   int outH() const { return (in_h + pad_top + pad_bottom - kernel_h) / strideH() + 1; }
