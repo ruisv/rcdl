@@ -70,6 +70,15 @@ void layout(const Device& dev, uint32_t mask, const std::vector<std::vector<Task
     for (size_t i = 0; i < chain.size(); ++i, ++d) {
       std::vector<uint64_t> words = chain[i].words;
       const size_t sz = words.size();
+      if (chain[i].sync) {
+        bool found = false;
+        for (uint64_t& w : words)
+          if ((w >> 48) == 0x0201 && (w & 0xffff) == 0x1010) {
+            w |= uint64_t(0x20000000u) << 16;
+            found = true;
+          }
+        if (!found) throw Error(-1, "RCDL npu: a synchronising task must be a convolution");
+      }
       const size_t next_off = off + alignUp(sz * 8, 64);
       if (i + 1 < chain.size()) {
         // The tail's first two words are PC_BASE_ADDRESS and

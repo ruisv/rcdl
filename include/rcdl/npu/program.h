@@ -36,6 +36,15 @@ struct TaskCommands {
   /// The core that runs the task when its layer is split across all three
   /// (0, 1 or 2; ignored on one core).
   int core = 0;
+  /// A convolution task that synchronises the three cores in a job
+  /// (CNA_CONV_CON2 bit 29, which the vendor runtime sets on every
+  /// convolution of a job spanning many layers). Measured: once a core has
+  /// finished its k-th such task, its next task waits until every core has
+  /// finished its own k-th; each core must reach the same number of them;
+  /// and core 0 must be the last to finish -- when it finishes first, the
+  /// others never resume. Program does not use it (it cannot promise core 0
+  /// finishes last); npu_layer_probe checks the behaviour.
+  bool sync = false;
 };
 
 class Program {

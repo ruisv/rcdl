@@ -68,11 +68,13 @@ with them and without them. Keeping the max pool a separate task
 7×7 convolution as well (`npu_compile.py --no-stem-s2d`) gives 3.94 ms, of
 which that layer alone takes 1.31 ms.
 
-With `--core 3` (every layer split across the three NPU cores, the max pool
-then a layer of its own) the logits stay bit-identical and NPU time is 2.25 ms
-(min 2.18). Splitting by output rows gives each core a third of the rows but
-all of the weights. ResNet18's last stages are small and stream their
-weights, so the gain there is small.
+With `--core 3` every layer is split across the three NPU cores, and the max
+pool runs as a layer of its own. The logits stay bit-identical and NPU time is
+**1.82 ms** (min 1.70), against 1.79 ms (min 1.73) for librknnrt's own
+three-core mode on the same `.rknn`. The early layers split by output rows.
+Layer2, layer3, layer4 and the classifier have weights larger than their
+inputs, so they split by output channels: each core reads a third of the
+weights.
 
 The int8 QDQ model, run on onnxruntime's x86 CPU kernels, scores lower (74.39%
 top-1). That is the CPU kernels' arithmetic: the same quantized model on the NPU,

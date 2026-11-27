@@ -495,6 +495,107 @@ bool runLutChain(const Device& dev, int core) {
   return pass;
 }
 
+// The cores' barrier (TaskCommands::sync, CNA_CONV_CON2 bit 29) that lets a
+// whole network run as one job of the three cores. `seq` gives each core's
+// tasks, cores separated by '|': A = a 40x40x64 3x3 convolution (one task),
+// B = a tiny convolution, C = a 1x1 convolution reading A's output (checked
+// against the CPU); a trailing 's' sets the bit. With `must` the reads must
+// all be exact; otherwise the line only reports (a control without a
+// barrier, whose reads are expected to come too early). Core 0 finishes its
+// marked task last in every sequence here: when it finishes first the job
+// hangs (TaskCommands::sync).
+bool runBarrier(const Device& dev, const std::string& seq, bool must) {
+  std::mt19937 rng(5);
+  Layer A, C, Bl;
+  A.d.in_h = A.d.in_w = 40;
+  A.d.in_c = 64;
+  A.d.out_c = 64;
+  A.d.pad_top = A.d.pad_bottom = A.d.pad_left = A.d.pad_right = 1;
+  A.d.input = {0.03f, 110};
+  std::vector<uint8_t> x(size_t(40) * 40 * 64);
+  for (auto& v : x) v = uint8_t(rng() & 0xff);
+  makeLayer(dev, A, rng, x, 0);
+  const auto r_a = finish(A, accumulate(A.d, x, A.w, A.b), nullptr);
+  C.d.in_h = C.d.in_w = 40;
+  C.d.in_c = 64;
+  C.d.out_c = 64;
+  C.d.kernel_h = C.d.kernel_w = 1;
+  C.d.input = A.d.output;
+  makeLayer(dev, C, rng, r_a, 0);
+  const auto r_c = finish(C, accumulate(C.d, r_a, C.w, C.b), nullptr);
+  Bl.d.in_h = 1;
+  Bl.d.in_w = 1;
+  Bl.d.in_c = 16;
+  Bl.d.out_c = 32;
+  Bl.d.kernel_h = Bl.d.kernel_w = 1;
+  Bl.d.input = {0.03f, 110};
+  std::vector<uint8_t> xb(16, 100);
+  makeLayer(dev, Bl, rng, xb, 0);
+  auto t_a = std::make_unique<Buffer>(dev, A.conv->outputBytes(), Buffer::kCacheable, 7);
+  auto t_c = std::make_unique<Buffer>(dev, C.conv->outputBytes(), Buffer::kCacheable, 7);
+  std::vector<uint8_t> scratch(r_a.size());
+  A.conv->run(x.data(), scratch.data());  // x into A's own input buffer
+  A.conv->bindOutput(t_a.get());
+  C.conv->bindInput(t_a.get());
+  C.conv->bindOutput(t_c.get());
+  std::vector<TaskCommands> step;
+  bool has_c = false;
+  int core = 0;
+  std::string tok;
+  auto flush = [&]() {
+    if (tok.empty()) return;
+    const bool sy = tok.size() > 1 && tok[1] == 's';
+    std::vector<TaskCommands> ts = tok[0] == 'A' ? A.conv->commands() : tok[0] == 'C' ? C.conv->commands()
+                                                                                       : Bl.conv->commands();
+    if (tok[0] == 'C') has_c = true;
+    for (auto& t : ts) {
+      t.core = core;
+      t.sync = sy;
+      step.push_back(t);
+    }
+    tok.clear();
+  };
+  for (char ch : seq) {
+    if (ch == ',') flush();
+    else if (ch == '|') {
+      flush();
+      ++core;
+    } else tok += ch;
+  }
+  flush();
+  // One step as one job, the bits exactly as given.
+  const detail::Chain chain = detail::buildSteps(dev, {step});
+  int bad = 0, ok = 0;
+  std::string err;
+  for (int run = 0; run < 5; ++run) {
+    std::memset(t_a->data(), 0x11, t_a->size());
+    std::memset(t_c->data(), 0x22, t_c->size());
+    t_a->syncToDevice();
+    t_c->syncToDevice();
+    try {
+      detail::runChain(dev, chain, kAllCores);
+    } catch (const std::exception& e) {
+      err = e.what();
+      break;
+    }
+    ++ok;
+    if (has_c) {
+      t_c->syncFromDevice();
+      std::vector<uint8_t> got(r_c.size());
+      C.conv->readOutput(got.data());
+      size_t mis = 0;
+      for (size_t i = 0; i < got.size(); ++i) mis += got[i] != r_c[i];
+      bad += mis != 0;
+    }
+  }
+  const bool pass = err.empty() && (!must || bad == 0);
+  std::printf("barrier %-16s %s  %s\n", seq.c_str(),
+              !err.empty() ? "HANG (timed out)"
+                           : (std::to_string(bad) + " of " + std::to_string(ok) + " runs read A too early").c_str(),
+              must ? (pass ? "PASS" : "FAIL") : "(control, no barrier)");
+  return pass;
+}
+
 bool runChain(const Device& dev, int core, int iters) {
   std::mt19937 rng(2024);
   const int H = 64, W = 64;
@@ -741,6 +842,23 @@ int main(int argc, char** argv) {
       } catch (const std::exception& e) {
         ++failed;
         std::printf("fused %-18s ERROR %s\n", fc.name, e.what());
+      }
+    }
+    if (core == kAllCores) {
+      // The barrier after A on core 0, then on A itself; and the control.
+      for (const char* seq : {"A,Bs|Bs,C|Bs", "As|Bs,C|Bs"}) {
+        ++ran;
+        try {
+          if (!runBarrier(dev, seq, true)) ++failed;
+        } catch (const std::exception& e) {
+          ++failed;
+          std::printf("barrier %-16s ERROR %s\n", seq, e.what());
+        }
+      }
+      try {
+        runBarrier(dev, "A,B|B,C|B", false);
+      } catch (const std::exception& e) {
+        std::printf("barrier control ERROR %s\n", e.what());
       }
     }
     ++ran;

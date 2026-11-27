@@ -148,6 +148,27 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   librknnrt runs it as 50. NPU time is 12.6 ms per image against
   librknnrt's 16.1–19.3 ms (RK3588S, NPU core 0 at 1 GHz, CPU governor
   `performance`).
+- **Open NPU backend: weight-heavy convolutions split across the cores by
+  output channels; ResNet18 on three cores in 1.82 ms, level with
+  librknnrt's 1.79 ms.**
+  - Split by rows, each core reads all the weights. A convolution whose
+    weights are larger than its input, or whose output has fewer than three
+    rows, now gives each core a run of whole 32-kernel groups instead, at
+    full height. ResNet18's 3x3 512-channel convolutions drop from 249 µs to
+    112 µs each, and its classifier runs on all three cores.
+  - The vendor runtime makes the same choice for ResNet18: rows for layer1,
+    output channels for layer3 and layer4.
+  - Outputs stay bit-identical, on 3,925 ResNet18 images and on 500 YOLOv8n
+    images (YOLOv8n's time does not change: 5.8 ms).
+  - `TaskCommands::sync` sets CNA_CONV_CON2 bit 29. The vendor runtime sets
+    that bit to run many layers as one job of the three cores. Measured:
+    - once a core has finished its k-th such task, its next task waits until
+      every core has finished its own k-th;
+    - each core must reach the same number of them;
+    - the job hangs when core 0 finishes its k-th first.
+
+    `Program` does not use it yet. `npu_layer_probe --core 3` checks the
+    barrier.
 - **Open NPU backend: every layer split across all three NPU cores; YOLOv8n
   in 5.8 ms, ResNet18 in 2.25 ms.** `kAllCores` (`--core 3` in the
   examples) builds a layer, a `Program` or a `Network` for all three cores.
