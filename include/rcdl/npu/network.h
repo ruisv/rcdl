@@ -2,7 +2,7 @@
 //
 // Open RKNPU backend: a whole quantized network, compiled offline by
 // scripts/npu_compile.py from a QDQ ONNX model, run as one NPU submission
-// (one per lookup table it needs) without librknnrt. Every tensor stays in NPU memory; the first layer reads
+// without librknnrt. Every tensor stays in NPU memory; the first layer reads
 // RGB pixels and normalises them itself, so an image RGA wrote can be bound
 // in place.
 #pragma once
@@ -65,8 +65,7 @@ class Network {
   /// submission fails.
   std::vector<double> profileLayers(int iters);
   int taskCount() const;
-  int submissionCount() const;
-  /// Wall time of the last run's submission(s), in microseconds.
+  /// Wall time of the last run's submission, in microseconds.
   double lastNpuUs() const;
 
  private:

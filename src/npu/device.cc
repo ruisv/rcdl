@@ -116,7 +116,14 @@ int64_t Device::submit(const Buffer& tasks, uint32_t task_count, uint32_t core_m
     throw Error(-1, "RCDL npu: task buffer smaller than task_count descriptors");
 
   abi::Submit s{};
-  s.flags = abi::kJobPc | abi::kJobPingPong;
+  // Without the driver's ping-pong mode, as the vendor runtime submits: the
+  // command processor then fetches a task only once the one before it is
+  // done. With it, the next task's register writes overlap the running
+  // task. That is harmless for registers, which have two groups, but not
+  // for a lookup-table load, which writes the table itself: it rewrote the
+  // table under a layer still using it. Ping-pong saved no more than run-to-
+  // run noise (median 0.3% on YOLOv8n, 0.7% on ResNet18, NPU at 1 GHz).
+  s.flags = abi::kJobPc;
   s.timeout = timeout_ms;
   s.task_start = 0;
   s.task_number = task_count;

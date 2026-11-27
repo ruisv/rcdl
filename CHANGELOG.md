@@ -114,8 +114,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   upsampling.** `Conv2dDesc::activation` runs a sigmoid or SiLU in the
   DPU's lookup table, fused into the convolution (the vendor runtime's
   ConvExSwish). The tables are RCDL's own, sampled over [-8, 8]. A
-  `Program` loads one as the first task of a submission, and every layer
-  with the same function shares it.
+  `Program` loads one with a task of its own before the first convolution
+  that needs it, and every layer with the same function shares it.
   `rcdl::npu::Add` adds two tensors in place (a residual that comes after
   an activation, like YOLO's C2f bottleneck). `rcdl::npu::Upsample` doubles
   a tensor through the DPU read DMA's unpooling. Measured on the board:
@@ -144,16 +144,19 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     board's outputs with pycocotools.
 
   On 500 COCO val2017 images YOLOv8n scores 0.3998 mAP50-95 (float 0.4001,
-  librknnrt 2.3.2 0.3941). NPU time is 12.6 ms per image against librknnrt's
-  16.3–17.0 ms (RK3588S, NPU core 0 at 1 GHz, CPU governor `performance`).
+  librknnrt 2.3.2 0.3941). It runs as one NPU submission of 165 tasks;
+  librknnrt runs it as 50. NPU time is 12.6 ms per image against
+  librknnrt's 16.1–19.3 ms (RK3588S, NPU core 0 at 1 GHz, CPU governor
+  `performance`).
 - **Open NPU backend: a lookup table loaded in the middle of a submission
-  corrupts results.** In the middle of a chain the command processor fetches
-  the load while the task before it still runs. That rewrites the table
-  under a layer still using it, and even behind a barrier task half of a
-  second table does not take. A chain therefore loads its one table first,
-  and `Program` starts a new submission where the table changes. The
-  compiler runs the sigmoid layers last, so YOLOv8n needs two submissions.
-  `npu_layer_probe` checks chains that switch tables.
+  corrupted results.** Submissions used the driver's ping-pong mode, in
+  which the command processor fetches the next task while one still runs.
+  Registers have two groups, so that is safe for them. A table load is not
+  safe: it writes the table itself, and so rewrote it under a layer still
+  using it. Submissions now run without ping-pong, as the vendor runtime's
+  do, and a table can be loaded anywhere in a chain. Measured speed is the
+  same within noise. `npu_layer_probe` checks chains that switch tables
+  (SiLU, sigmoid, back to SiLU) against each layer run alone.
 - **Open NPU backend: a chained task whose register list has an odd length
   hung its submission.** The previous task's tail told the command
   processor to fetch one register pair too few, so the processor never

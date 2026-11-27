@@ -2,8 +2,7 @@
 
 RCDL's open NPU backend (`rcdl::npu`, experimental) runs quantized networks on
 the RK3588 NPU without librknnrt. It writes the NPU's register commands itself
-and submits a whole network as one job, or as two when it needs two lookup
-tables. Its models are not `.rknn` files: they
+and submits a whole network as one job. Its models are not `.rknn` files: they
 start as ONNX, are quantized with onnxruntime's open-source static quantization,
 and are compiled by [`scripts/npu_compile.py`](../../scripts/npu_compile.py)
 into an `.rnpu` file that `rcdl::npu::Network` loads.
@@ -114,15 +113,14 @@ expected box distance from the 16-bin distribution, class-wise NMS at IoU
 0.7, at most 300 boxes, confidence 0.001.
 
 The network runs as 77 layers: 66 convolutions, 6 additions, 3 max pools
-and 2 upsamplings. On the NPU that is 161 tasks in two submissions:
+and 2 upsamplings. On the NPU that is one submission of 165 tasks.
+librknnrt runs the same network as 50 submissions.
 
 - SiLU runs in the DPU's lookup table, in the same task as its convolution.
   Ultralytics' activation is Sigmoid followed by Mul; the compiler fuses the
-  pair. The class-score convolutions take their sigmoid the same way.
-- The NPU loads a lookup table reliably only as the first task of a
-  submission, so a change of table starts a new one. The compiler orders
-  the sigmoid layers, and everything that reads them, after the SiLU
-  layers. The whole network then needs one switch.
+  pair. The class-score convolutions take their sigmoid the same way. A
+  task of its own loads the table wherever the function changes: six
+  times in YOLOv8n.
 - Concat and Split cost nothing: the tensors they join are channel slices
   of one buffer, quantized alike. Each layer writes its slice in place.
 - The SPPF block's three 5×5 max pools run on the pooling unit. The C2f
@@ -143,9 +141,9 @@ calibrated the rknn_model_zoo way), timed around `rknn_run`.
 | | mAP50-95 | mAP50 | NPU time per image |
 |---|---|---|---|
 | float, onnxruntime | 0.4001 | 0.5540 | — |
-| **int8, open NPU backend (percentile calibration)** | **0.3998** | **0.5522** | **12.6 ms** (min 12.2) |
+| **int8, open NPU backend (percentile calibration)** | **0.3998** | **0.5522** | **12.6 ms** (min 12.3) |
 | int8, open NPU backend (MinMax calibration) | 0.3926 | 0.5464 | the same tasks |
-| int8, librknnrt 2.3.2 | 0.3941 | 0.5449 | 16.3–17.0 ms (min 14.4) |
+| int8, librknnrt 2.3.2 | 0.3941 | 0.5449 | 16.1–19.3 ms (min 14.4) |
 
 These are 500-image numbers, not the full val2017 figure. Treat differences
 of a few thousandths as noise.

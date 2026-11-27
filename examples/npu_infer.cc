@@ -71,9 +71,8 @@ int main(int argc, char** argv) {
       std::fclose(h);
     }
     std::FILE* out = std::fopen(argv[3], "wb");
-    std::printf("%s: %d layers, %d NPU tasks in %d submission(s), %d outputs, input %dx%d, %zu images\n", argv[1],
-                net.layerCount(), net.taskCount(), net.submissionCount(), net.outputCount(), net.inputWidth(),
-                net.inputHeight(), n);
+    std::printf("%s: %d layers, %d NPU tasks in one submission, %d outputs, input %dx%d, %zu images\n", argv[1],
+                net.layerCount(), net.taskCount(), net.outputCount(), net.inputWidth(), net.inputHeight(), n);
     std::vector<uint8_t> img(img_bytes), first;
     double sum = 0, best = 1e30;
     for (size_t i = 0; i < n; ++i) {

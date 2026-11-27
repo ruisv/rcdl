@@ -459,7 +459,6 @@ std::vector<double> Network::profileLayers(int iters) {
 }
 
 int Network::taskCount() const { return p_->prog->taskCount(); }
-int Network::submissionCount() const { return p_->prog->submissionCount(); }
 double Network::lastNpuUs() const { return p_->prog->lastNpuUs(); }
 
 }  // namespace rcdl::npu

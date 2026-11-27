@@ -488,8 +488,8 @@ bool runLutChain(const Device& dev, int core) {
       total += got.size();
       per += " " + std::to_string(m);
     }
-    std::printf("lut chain %-34s %2d tasks, %d submission(s): differ from each layer alone:%s  %s\n", name,
-                prog.taskCount(), prog.submissionCount(), per.c_str(), mis ? "FAIL" : "PASS");
+    std::printf("lut chain %-34s %2d tasks: differ from each layer alone:%s  %s\n", name, prog.taskCount(),
+                per.c_str(), mis ? "FAIL" : "PASS");
     pass &= mis == 0;
   }
   return pass;

@@ -66,13 +66,13 @@ inline const LutSpec& lutSpec(int fn) {
 /// reading and writing `scratch`, then both tables. Ends with the 4-word PC
 /// tail.
 ///
-/// A load works as the first task of a submission, and only there
-/// (measured): in the middle of one, the command processor fetches it while
-/// the task before is still running, which rewrites the table under a layer
-/// that uses it; even behind a barrier task the LE half of a second load
-/// does not take; and a first load after an image-input layer leaves the
-/// next layer off by tens of steps. A chain therefore loads its one table
-/// first, and a Program starts a new submission where the table changes.
+/// The table is written when the command processor fetches this task, not
+/// when the task runs. It goes anywhere in a chain because a submission
+/// runs without the driver's ping-pong mode (Device::submit): the processor
+/// fetches a task only once the one before is done. With ping-pong on, a
+/// load fetched during a layer that uses the table rewrote it under that
+/// layer (the vendor runtime, which also submits without ping-pong, loads a
+/// table before every layer that needs one).
 inline std::vector<uint64_t> lutUploadWords(int fn, uint32_t scratch) {
   using namespace regs;
   std::vector<uint64_t> r;

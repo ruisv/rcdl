@@ -74,8 +74,8 @@ int main(int argc, char** argv) {
       for (int v; lf >> v;) labels.push_back(v);
     }
     std::FILE* lo = logits_path.empty() ? nullptr : std::fopen(logits_path.c_str(), "wb");
-    std::printf("%s: %d layers, %d NPU tasks in %d submission(s), input %dx%d, %zu images\n", argv[1],
-                net.layerCount(), net.taskCount(), net.submissionCount(), net.inputWidth(), net.inputHeight(), n);
+    std::printf("%s: %d layers, %d NPU tasks in one submission, input %dx%d, %zu images\n", argv[1],
+                net.layerCount(), net.taskCount(), net.inputWidth(), net.inputHeight(), n);
 
     std::vector<uint8_t> img(img_bytes), first;
     size_t top1 = 0, top5 = 0;

@@ -4,9 +4,7 @@
 // (Conv2d, Pool2d) produces its tasks' register commands for the tensors it
 // is bound to; a Program chains them, the way the vendor runtime runs a
 // whole network as one job, so the NPU goes from one layer to the next
-// without coming back to the CPU. A lookup table loads reliably only as a
-// submission's first task, so a Program starts a new submission wherever
-// the table its layers need changes.
+// without coming back to the CPU.
 #pragma once
 
 #include <cstdint>
@@ -43,13 +41,10 @@ class Program {
   void append(const std::vector<TaskCommands>& tasks);
   /// Builds the chained command buffer; run() calls it on first use.
   void compile();
-  /// Every task, in order; returns when the last is done. One submission,
-  /// or one per lookup table where the tasks need more than one (a table
-  /// loads only as a submission's first task).
+  /// One submission of every task, in order; returns when the last is done.
   void run();
 
   int taskCount() const;
-  int submissionCount() const;
   /// Wall time of the last run()'s submission, in microseconds.
   double lastNpuUs() const;
 

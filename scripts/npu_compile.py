@@ -460,18 +460,6 @@ def compile_graph(g, mean, std, stem_s2d=False):
             die(f"{t}: a different spatial size from the buffer it is a slice of")
     layers = [L for L in layers if L.kind not in ("concat", "split")]
     layers.sort(key=lambda L: L.at)
-    # A change of lookup table starts a new NPU submission: run the sigmoid
-    # layers (YOLO's class scores) and what reads them after the rest, so
-    # SiLU and sigmoid need one table each instead of alternating.
-    late = set()
-    for L in layers:
-        if (L.kind == KIND_CONV and L.act == ACT_SIGMOID) or any(views.find(t)[0] in late or t in late
-                                                                  for t in inputs_of(L)):
-            late.add(L.out)
-            late.add(views.find(L.out)[0])
-    if late:
-        early = [L for L in layers if L.out not in late]
-        layers = early + [L for L in layers if L.out in late]
     s2d = stem_s2d and stem_space_to_depth(layers, qt, image)
 
     # A convolution writes its channels rounded up to 32: in a shared buffer
