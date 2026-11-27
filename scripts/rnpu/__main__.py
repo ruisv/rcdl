@@ -50,12 +50,15 @@ def parse_list(s, typ=float):
     return [typ(v) for v in s.split(",")] if s else None
 
 
+BGR = False  # --bgr: the model takes BGR images
+
+
 def load_image(path, h, w, c):
     from PIL import Image
     im = Image.open(path)
     im = im.convert("L" if c == 1 else "RGB").resize((w, h), Image.BILINEAR)
-    a = np.asarray(im, np.uint8)
-    return a.reshape(h, w, c)
+    a = np.asarray(im, np.uint8).reshape(h, w, c)
+    return a[:, :, ::-1].copy() if BGR and c == 3 else a
 
 
 class Inputs:
@@ -274,6 +277,8 @@ def main(argv=None):
     ap.add_argument("--input-type", default="u8", choices=["u8", "f32"])
     ap.add_argument("--plain-input", action="store_true", help="feed the first input as declared, not NHWC")
     ap.add_argument("--precision", default="cpu", choices=["cpu", "int8", "fp16"])
+    ap.add_argument("--bgr", action="store_true", help="the model takes BGR images (calibration and --sample "
+                                                       "images are converted)")
     ap.add_argument("--calib")
     ap.add_argument("--calib-count", type=int, default=100)
     ap.add_argument("--calib-method", default="minmax", choices=["minmax", "percentile"])
@@ -284,6 +289,8 @@ def main(argv=None):
     ap.add_argument("--ref")
     args = ap.parse_args(argv)
 
+    global BGR
+    BGR = args.bgr
     shapes = [parse_list(s, int) for s in args.shape] if args.shape else None
     g = ir.load(args.onnx, shapes)
     inputs = Inputs(g, args)

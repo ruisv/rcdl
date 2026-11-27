@@ -185,6 +185,14 @@ def _weights_q(plan, wname, w, bias=None, xs=None):
     if bias is not None and xs:
         need = np.abs(np.asarray(bias, np.float64).reshape(-1)) / (xs * (2**31 - 1) * 0.5)
         s = np.maximum(s, need)
+    # The DPU requantizes per channel with a 16-bit multiplier, the largest
+    # channel's near 2^15: a channel scale under 1/1024 of the largest would
+    # keep under 8 bits of it, or none (a channel of near-zero weights and a
+    # real bias, common after folding BatchNormalization, came out 0); 1/1024
+    # keeps 5 bits there and costs the channels that carry signal nothing
+    # measurable (1/128 cost YOLO26n 0.012 of cosine).
+    # Coarser steps for such small weights cost far less.
+    s = np.maximum(s, s.max() / float(__import__("os").environ.get("RNPU_PC_SPREAD", "1024")))
     q = np.clip(np.round(w / s.reshape(-1, *([1] * (w.ndim - 1)))), -127, 127).astype(np.int16)
     return (q + 128).astype(np.uint8), s, np.full(o, 128, np.int64)
 
@@ -204,7 +212,7 @@ def plan(g, ranges, act_q, wq, pixel_input=None):
 
     taken = set()
 
-    def fused_conv(n, members, out, conv):
+    def fused_conv(n, members, out, conv, x=None):
         """The conv op for `conv`, with the activation that alone reads its
         output fused: Relu, Mul(x, Sigmoid(x)) = SiLU, any lookup-table one."""
         act, relu, act_a, act_b = ACT_NONE, False, 0.0, 0.0
@@ -225,7 +233,7 @@ def plan(g, ranges, act_q, wq, pixel_input=None):
                 members += [sig, mul]
                 out, act = mul.outputs[0], ACT_SILU
         conv["act_a"], conv["act_b"] = act_a, act_b
-        return Op("conv", members[-1], members, [n.inputs[0]], out, act=act, relu=relu, add=None, **conv)
+        return Op("conv", members[-1], members, [x or n.inputs[0]], out, act=act, relu=relu, add=None, **conv)
 
     def take(op):
         P.ops.append(op)
@@ -290,11 +298,16 @@ def plan(g, ranges, act_q, wq, pixel_input=None):
     # Elementwise operators on their own (not after a convolution): an
     # activation, a per-channel scale / shift (BatchNormalization, Mul / Add
     # / Sub / Div by a constant): a 1x1 depthwise convolution, which also
-    # takes the activation after it.
+    # takes the activation after it. Only where its input is made on the
+    # NPU: between CPU operators (an attention block's scaling) it would add
+    # two conversions and a quantization to float work.
     for n in g.nodes:
-        if id(n) in taken or not n.inputs or not is_act4(n.inputs[0]) or not is_act4(n.outputs[0]):
+        if id(n) in taken or not n.inputs or not is_act4(n.outputs[0]):
             continue
-        x = n.inputs[0]
+        x = n.inputs[0] if is_act4(n.inputs[0]) else n.inputs[1] if len(n.inputs) > 1 and is_act4(n.inputs[1]) \
+            else None
+        if x is None or x not in prod or id(prod[x]) not in taken:
+            continue
         C = g.shape[x][1]
         if C < 2 or g.shape[n.outputs[0]] != g.shape[x]:
             continue
@@ -306,6 +319,12 @@ def plan(g, ranges, act_q, wq, pixel_input=None):
             sc, bi, mu, var = (np.asarray(g.consts[i], np.float64).reshape(-1) for i in n.inputs[1:5])
             k = sc / np.sqrt(var + n.attr("epsilon", 1e-5))
             b = bi - mu * k
+        elif n.op in ("Mul", "Add") and len(n.inputs) == 2 and n.inputs[0] in g.consts and is_act4(n.inputs[1]):
+            x = n.inputs[1]  # constant first: the same, commuted
+            v = ir_per_channel(g, n.inputs[0], C)
+            if v is None:
+                continue
+            k, b = (v, None) if n.op == "Mul" else (np.ones(C), v)
         elif n.op in ("Mul", "Add", "Sub", "Div") and len(n.inputs) == 2 and n.inputs[1] in g.consts:
             v = ir_per_channel(g, n.inputs[1], C)
             if v is None:
@@ -320,8 +339,6 @@ def plan(g, ranges, act_q, wq, pixel_input=None):
                 k, b = np.ones(C), v
             else:
                 k, b = np.ones(C), -v
-        elif n.op in ("Mul", "Add") and len(n.inputs) == 2 and n.inputs[0] in g.consts and is_act4(n.inputs[1]):
-            continue  # constant first: rare, left to the CPU
         if k is None:
             continue
         w = np.asarray(k, np.float32).reshape(C, 1, 1, 1)
@@ -334,7 +351,7 @@ def plan(g, ranges, act_q, wq, pixel_input=None):
                     relu=act == ACT_RELU, add=None, act_a=a, act_b=bb, **conv)
             take(op)
         else:
-            take(fused_conv(n, [n], n.outputs[0], conv))
+            take(fused_conv(n, [n], n.outputs[0], conv, x))
 
     # A residual Add(conv, other) [+ Relu] goes into the convolution that
     # finishes last (its other input is then ready), if it has no

@@ -64,7 +64,7 @@ struct Case {
   int perch = 0;           // per-channel weights: 1 = scales, 2 = scales and zero points
   bool relu = false;       // fused ReLU
   int add = 0;             // fused addend with this zero point + 1 (0 = none)
-  int act = 0;             // lookup-table activation: 2 sigmoid, 3 SiLU
+  int act = 0;             // lookup-table activation (rcdl::npu::Activation): 2 sigmoid, 3 SiLU, 4.. the others
   int big = 1;             // weight scales times this (activations past the table)
   int kh = 0;              // kernel height when not k (k is the width)
   int sy = 0;              // vertical stride when not stride
@@ -165,6 +165,16 @@ const Case kCases[] = {
     {"pc_add_relu_7x7_512", 7, 7, 512, 512, 3, 1, 1, false, 0, 128, 0, false, 0, 0, 0, false, 1, true, 1},
     // Sigmoid and SiLU through the DPU lookup table.
     {"silu_3x3", 32, 32, 16, 32, 3, 1, 1, false, 90, 128, 20, false, 0, 0, 0, false, 0, false, 0, 3},
+    {"lut_hardswish", 32, 32, 16, 32, 3, 1, 1, false, 90, 128, 20, false, 0, 0, 0, false, 0, false, 0, 4},
+    {"lut_hardsigmoid", 32, 32, 16, 32, 3, 1, 1, false, 90, 128, 20, false, 0, 0, 0, false, 0, false, 0, 5},
+    {"lut_leaky", 32, 32, 16, 32, 3, 1, 1, false, 90, 128, 20, false, 0, 0, 0, false, 0, false, 0, 6},
+    {"lut_gelu", 32, 32, 16, 32, 3, 1, 1, false, 90, 128, 20, false, 0, 0, 0, false, 0, false, 0, 7},
+    {"lut_tanh", 32, 32, 16, 32, 3, 1, 1, false, 90, 128, 20, false, 0, 0, 0, false, 0, false, 0, 8},
+    {"lut_mish", 32, 32, 16, 32, 3, 1, 1, false, 90, 128, 20, false, 0, 0, 0, false, 0, false, 0, 9},
+    {"lut_elu", 32, 32, 16, 32, 3, 1, 1, false, 90, 128, 20, false, 0, 0, 0, false, 0, false, 0, 10},
+    {"lut_relu6", 32, 32, 16, 32, 3, 1, 1, false, 90, 128, 20, false, 0, 0, 0, false, 0, false, 0, 11},
+    {"se_hardsigmoid_1x1", 1, 1, 48, 192, 1, 1, 0, false, 90, 128, 20, false, 0, 0, 0, false, 0, false, 0, 5},
+    {"se_sigmoid_1x1", 1, 1, 48, 192, 1, 1, 0, false, 90, 128, 20, false, 0, 0, 0, false, 0, false, 0, 2},
     {"pc_silu_3x3", 32, 32, 32, 64, 3, 1, 1, false, 90, 128, 20, false, 0, 0, 0, false, 1, false, 0, 3},
     {"pc_silu_big", 32, 32, 32, 64, 3, 1, 1, false, 90, 128, 20, false, 0, 0, 0, false, 1, false, 0, 3, 6},
     {"pc_sigmoid_1x1", 20, 20, 64, 80, 1, 1, 0, false, 90, 128, 0, false, 0, 0, 0, false, 1, false, 0, 2},
@@ -416,7 +426,12 @@ bool runCase(const Device& dev, const Case& cs, int core, int iters, bool dump, 
 
   d.relu = cs.relu;
   if (cs.act) {
-    d.activation = cs.act == 2 ? rcdl::npu::Activation::kSigmoid : rcdl::npu::Activation::kSilu;
+    d.activation = rcdl::npu::Activation(cs.act);
+    using A = rcdl::npu::Activation;
+    if (d.activation == A::kHardSigmoid) d.act_alpha = 0.2f, d.act_beta = 0.5f;
+    if (d.activation == A::kLeakyRelu) d.act_alpha = 0.1f;
+    if (d.activation == A::kElu) d.act_alpha = 1.0f;
+    if (d.activation == A::kClip) d.act_alpha = 0.0f, d.act_beta = 6.0f;
     if (cs.big > 1) {
       for (auto& v : d.weight_scales) v *= float(cs.big);
       d.weight.scale *= float(cs.big);
@@ -424,8 +439,10 @@ bool runCase(const Device& dev, const Case& cs, int core, int iters, bool dump, 
     // The real values the accumulators stand for, and an output range for
     // the function of them.
     const double sr = sigma * d.input.scale * (d.weight_scales.empty() ? d.weight.scale : d.weight_scales[0]) * cs.big;
-    if (cs.act == 2)
+    if (cs.act == 2 || cs.act == int(rcdl::npu::Activation::kHardSigmoid))
       d.output = {1.0f / 255.0f, 0};
+    else if (cs.act == int(rcdl::npu::Activation::kTanh))
+      d.output = {2.0f / 255.0f, 128};
     else
       d.output = {float(std::max(1.0, 3.5 * sr) / 230.0), cs.ozp};
   }
@@ -687,7 +704,20 @@ bool runCase(const Device& dev, const Case& cs, int core, int iters, bool dump, 
     if (cs.act) {
       const double xr = y * d.output.scale;  // the convolution's real value
       const double sg = 1.0 / (1.0 + std::exp(-xr));
-      y = (cs.act == 2 ? sg : xr * sg) / d.output.scale;
+      double f = xr * sg;
+      switch (cs.act) {
+        case 2: f = sg; break;
+        case 4: f = xr * std::min(1.0, std::max(0.0, xr / 6 + 0.5)); break;
+        case 5: f = std::min(1.0, std::max(0.0, 0.2 * xr + 0.5)); break;
+        case 6: f = xr >= 0 ? xr : 0.1 * xr; break;
+        case 7: f = 0.5 * xr * (1 + std::erf(xr / std::sqrt(2.0))); break;
+        case 8: f = std::tanh(xr); break;
+        case 9: f = xr * std::tanh(std::log1p(std::exp(xr))); break;
+        case 10: f = xr >= 0 ? xr : std::exp(xr) - 1; break;
+        case 11: f = std::min(6.0, std::max(0.0, xr)); break;
+        default: break;
+      }
+      y = f / d.output.scale;
     }
     const uint8_t fr = clampQ(std::llround(y) + d.output.zero_point - 128);
     const size_t ferr = size_t(std::abs(int(out[i]) - int(fr)));

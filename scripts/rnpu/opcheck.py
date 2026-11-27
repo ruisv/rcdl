@@ -69,10 +69,17 @@ def main(argv=None):
             acc += a
         if nd["relu"]:
             acc = np.maximum(acc, 0)
-        if nd["act"] == 2:
-            acc = 1 / (1 + np.exp(-acc))
-        elif nd["act"] == 3:
-            acc = acc / (1 + np.exp(-acc))
+        a, b = nd.get("act_alpha", 0.0), nd.get("act_beta", 0.0)
+        acts = {2: lambda v: 1 / (1 + np.exp(-v)), 3: lambda v: v / (1 + np.exp(-v)),
+                4: lambda v: v * np.clip(v / 6 + 0.5, 0, 1), 5: lambda v: np.clip(a * v + b, 0, 1),
+                6: lambda v: np.where(v >= 0, v, a * v), 8: np.tanh,
+                9: lambda v: v * np.tanh(np.log1p(np.exp(v))), 10: lambda v: np.where(v >= 0, v, a * (np.exp(v) - 1)),
+                11: lambda v: np.clip(v, a, b)}
+        if nd["act"] == 7:
+            from math import erf
+            acc = 0.5 * acc * (1 + np.vectorize(erf)(acc / np.sqrt(2)))
+        elif nd["act"] in acts:
+            acc = acts[nd["act"]](acc)
         lo, hi = (0 - yzp) * ys, (255 - yzp) * ys
         acc = np.clip(acc, lo, hi)
         if acc.shape != y.shape:
