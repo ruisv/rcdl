@@ -50,11 +50,25 @@ struct Pool2d::Impl {
 
   size_t inputBytes() const { return size_t(surfaces) * kAtom * d.in_h * d.in_w; }
   size_t outputBytes() const { return size_t(surfaces) * kAtom * d.outH() * d.outW(); }
-  uint32_t inAddr() const { return in_buf ? uint32_t(in_buf->dmaAddr() + in_off) : input->dmaAddr(); }
-  uint32_t outAddr() const {
-    return out_buf ? uint32_t(out_buf->dmaAddr() + out_off) : output->dmaAddr();
+  // Unbound, the pool's own buffers, allocated when first needed (a Model
+  // binds every tensor).
+  uint32_t inAddr() const {
+    return in_buf ? uint32_t(in_buf->dmaAddr() + in_off) : input ? input->dmaAddr() : 0;
   }
-  const Buffer& outBuffer() const { return out_buf ? *out_buf : *output; }
+  uint32_t outAddr() const {
+    return out_buf ? uint32_t(out_buf->dmaAddr() + out_off) : output ? output->dmaAddr() : 0;
+  }
+  void ownBuffers() {
+    if (input) return;
+    input = std::make_unique<Buffer>(dev, inputBytes(), Buffer::kCacheable, core_mask);
+    output = std::make_unique<Buffer>(dev, outputBytes(), Buffer::kCacheable, core_mask);
+    output->syncToDevice();  // no dirty zero lines over what the NPU writes (see Conv2d)
+    compile();
+  }
+  const Buffer& outBuffer() const {
+    if (!out_buf) const_cast<Impl*>(this)->ownBuffers();
+    return out_buf ? *out_buf : *output;
+  }
 
   std::vector<TaskCommands> commands() const {
     // Column slices of at most maxPoolTaskWidth() outputs, each reading the
@@ -154,9 +168,6 @@ Pool2d::Pool2d(const Device& dev, const Pool2dDesc& desc, int core) : p_(std::ma
   // Only the padding the last window reaches is programmed (the vendor
   // runtime gives 112 -> 56 with k3 s2 a top/left pad of 1 and none below).
   p.pad_bottom = detail::reachedPad(d.in_h, d.outH(), d.kernel_h, d.stride, d.pad_top);
-  p.input = std::make_unique<Buffer>(dev, p.inputBytes(), Buffer::kCacheable, p.core_mask);
-  p.output = std::make_unique<Buffer>(dev, p.outputBytes(), Buffer::kCacheable, p.core_mask);
-  p.output->syncToDevice();  // no dirty zero lines over what the NPU writes (see Conv2d)
   p.compile();
 }
 
@@ -167,6 +178,7 @@ Pool2d& Pool2d::operator=(Pool2d&&) noexcept = default;
 void Pool2d::run(const uint8_t* in, uint8_t* out) {
   Impl& p = *p_;
   const Pool2dDesc& d = p.d;
+  p.ownBuffers();
   if (p.in_buf) bindInput(nullptr);
   const unsigned H = d.in_h, W = d.in_w, C = d.channels;
   int8_t* dst = p.input->as<int8_t>();
@@ -204,7 +216,10 @@ void Pool2d::bindOutput(const Buffer* buffer, size_t offset) {
   p.compile();
 }
 
-void Pool2d::run() { p_->submit(); }
+void Pool2d::run() {
+  if (!p_->in_buf || !p_->out_buf) p_->ownBuffers();
+  p_->submit();
+}
 
 void Pool2d::readOutput(uint8_t* out) const {
   const Impl& p = *p_;
@@ -222,7 +237,10 @@ void Pool2d::readOutput(uint8_t* out) const {
 
 size_t Pool2d::inputBytes() const { return p_->inputBytes(); }
 size_t Pool2d::outputBytes() const { return p_->outputBytes(); }
-std::vector<TaskCommands> Pool2d::commands() const { return p_->commands(); }
+std::vector<TaskCommands> Pool2d::commands() const {
+  if (!p_->in_buf || !p_->out_buf) const_cast<Impl&>(*p_).ownBuffers();
+  return p_->commands();
+}
 const Pool2dDesc& Pool2d::desc() const { return p_->d; }
 double Pool2d::lastNpuUs() const { return p_->last_npu_us; }
 

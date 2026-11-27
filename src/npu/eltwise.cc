@@ -10,7 +10,9 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <initializer_list>
 #include <sstream>
+#include <utility>
 
 #include "rcdl/core/status.h"
 #include "regs.h"
@@ -157,7 +159,10 @@ void fromNpu(const int8_t* src, uint8_t* nhwc, unsigned h, unsigned w, unsigned 
 struct Binding {
   const Buffer* buf = nullptr;
   size_t off = 0;
-  uint32_t addr(const Buffer& own) const { return buf ? uint32_t(buf->dmaAddr() + off) : own.dmaAddr(); }
+  // Unbound: the layer's own buffer, 0 until it has one (ownBuffers()).
+  uint32_t addr(const std::unique_ptr<Buffer>& own) const {
+    return buf ? uint32_t(buf->dmaAddr() + off) : own ? own->dmaAddr() : 0;
+  }
 };
 
 void checkBind(const Buffer* buffer, size_t offset, size_t need, const char* what) {
@@ -214,7 +219,7 @@ struct Add::Impl {
     const uint32_t skip = r0 * unsigned(d.w) * kAtom;  // bytes to the band in each surface
     DpuJob j;
     j.data_format = DPU_DATA_FORMAT_BS_MUL_SHIFT_VALUE_NEG(rq.a_shift);
-    j.dst = bo.addr(*out) + skip;
+    j.dst = bo.addr(out) + skip;
     j.dst_surf_stride = plane;
     j.width = unsigned(d.w);
     j.height = r1 - r0;
@@ -238,9 +243,9 @@ struct Add::Impl {
     j.rdma_width = unsigned(d.w);
     j.rdma_height = r1 - r0;
     j.rdma_channels = c16;
-    j.src = ba.addr(*a) + skip;
+    j.src = ba.addr(a) + skip;
     j.erdma = true;
-    j.ew_base = bb.addr(*b) + skip;
+    j.ew_base = bb.addr(b) + skip;
     j.ew_surf_stride = plane;
     j.surf_notch = (unsigned(d.h) - (r1 - r0)) * unsigned(d.w) * kAtom;
     std::vector<uint64_t> w;
@@ -280,10 +285,6 @@ Add::Add(const Device& dev, const AddDesc& desc, int core) : p_(std::make_unique
   p.rq.scale = uint32_t(scale);
   p.rq.shift = uint32_t(s);
   p.rq.offset = d.output.zero_point - 0x80;
-  for (auto* buf : {&p.a, &p.b, &p.out}) {
-    *buf = std::make_unique<Buffer>(dev, p.bytes(), Buffer::kCacheable, p.mask);
-    (*buf)->syncToDevice();
-  }
   p.compile();
 }
 
@@ -291,8 +292,21 @@ Add::~Add() = default;
 Add::Add(Add&&) noexcept = default;
 Add& Add::operator=(Add&&) noexcept = default;
 
+namespace {
+template <class P>
+void ownAll(P& p, std::initializer_list<std::pair<std::unique_ptr<Buffer>*, size_t>> bufs) {
+  if (*bufs.begin()->first) return;
+  for (const auto& [b, n] : bufs) {
+    *b = std::make_unique<Buffer>(p.dev, n, Buffer::kCacheable, p.mask);
+    (*b)->syncToDevice();  // no dirty zero lines over what the NPU writes
+  }
+  p.compile();
+}
+}  // namespace
+
 void Add::run(const uint8_t* a, const uint8_t* b, uint8_t* out) {
   Impl& p = *p_;
+  ownAll(p, {{&p.a, p.bytes()}, {&p.b, p.bytes()}, {&p.out, p.bytes()}});
   if (p.ba.buf || p.bb.buf) {
     p.ba = {};
     p.bb = {};
@@ -324,6 +338,7 @@ void Add::bindOutput(const Buffer* buffer, size_t offset) {
 
 void Add::run() {
   Impl& p = *p_;
+  if (!p.ba.buf || !p.bb.buf || !p.bo.buf) ownAll(p, {{&p.a, p.bytes()}, {&p.b, p.bytes()}, {&p.out, p.bytes()}});
   p.last_us = runTimed(p.dev, p.chain, p.core);
   (p.bo.buf ? *p.bo.buf : *p.out).syncFromDevice();
 }
@@ -335,7 +350,11 @@ void Add::readOutput(uint8_t* out) const {
 }
 
 size_t Add::tensorBytes() const { return p_->bytes(); }
-std::vector<TaskCommands> Add::commands() const { return p_->commands(); }
+std::vector<TaskCommands> Add::commands() const {
+  Impl& p = const_cast<Impl&>(*p_);
+  if (!p.ba.buf || !p.bb.buf || !p.bo.buf) ownAll(p, {{&p.a, p.bytes()}, {&p.b, p.bytes()}, {&p.out, p.bytes()}});
+  return p_->commands();
+}
 const AddDesc& Add::desc() const { return p_->d; }
 const AddRequant& Add::requant() const { return p_->rq; }
 double Add::lastNpuUs() const { return p_->last_us; }
@@ -368,7 +387,7 @@ struct Upsample::Impl {
     for (unsigned s = 0; s < surfaces(); ++s) {
       DpuJob j;
       j.data_format = 0x04000000;  // IN_PRECISION 1: int16
-      j.dst = bo.addr(*out) + s * OW * OH * kAtom;
+      j.dst = bo.addr(out) + s * OW * OH * kAtom;
       j.dst_surf_stride = OW;
       j.width = OW;
       j.height = H;
@@ -379,7 +398,7 @@ struct Upsample::Impl {
       j.rdma_width = W;
       j.rdma_height = H;
       j.rdma_channels = 8;
-      j.src = bi.addr(*in) + s * W * H * kAtom;
+      j.src = bi.addr(in) + s * W * H * kAtom;
       j.rdma_feature_mode = 0xf801;  // IN_PRECISION 1, burst 15, from memory
       // UNPOOLING_EN, kernel 2x2, stride 2x2 (fields hold n - 1).
       j.src_dma_cfg = DPU_RDMA_RDMA_SRC_DMA_CFG_UNPOOLING_EN(1) | DPU_RDMA_RDMA_SRC_DMA_CFG_KERNEL_STRIDE_HEIGHT(1) |
@@ -404,10 +423,6 @@ Upsample::Upsample(const Device& dev, const UpsampleDesc& desc, int core) : p_(s
   p.core = core;
   p.mask = coreMaskOf(core);
   if (desc.h <= 0 || desc.w <= 0 || desc.c <= 0) fail("empty shape");
-  p.in = std::make_unique<Buffer>(dev, p.inBytes(), Buffer::kCacheable, p.mask);
-  p.out = std::make_unique<Buffer>(dev, p.outBytes(), Buffer::kCacheable, p.mask);
-  p.in->syncToDevice();
-  p.out->syncToDevice();
   p.compile();
 }
 
@@ -417,6 +432,7 @@ Upsample& Upsample::operator=(Upsample&&) noexcept = default;
 
 void Upsample::run(const uint8_t* in, uint8_t* out) {
   Impl& p = *p_;
+  ownAll(p, {{&p.in, p.inBytes()}, {&p.out, p.outBytes()}});
   if (p.bi.buf) {
     p.bi = {};
     p.compile();
@@ -440,6 +456,7 @@ void Upsample::bindOutput(const Buffer* buffer, size_t offset) {
 
 void Upsample::run() {
   Impl& p = *p_;
+  if (!p.bi.buf || !p.bo.buf) ownAll(p, {{&p.in, p.inBytes()}, {&p.out, p.outBytes()}});
   p.last_us = runTimed(p.dev, p.chain, p.core);
   (p.bo.buf ? *p.bo.buf : *p.out).syncFromDevice();
 }
@@ -452,7 +469,11 @@ void Upsample::readOutput(uint8_t* out) const {
 
 size_t Upsample::inputBytes() const { return p_->inBytes(); }
 size_t Upsample::outputBytes() const { return p_->outBytes(); }
-std::vector<TaskCommands> Upsample::commands() const { return p_->commands(); }
+std::vector<TaskCommands> Upsample::commands() const {
+  Impl& p = const_cast<Impl&>(*p_);
+  if (!p.bi.buf || !p.bo.buf) ownAll(p, {{&p.in, p.inBytes()}, {&p.out, p.outBytes()}});
+  return p_->commands();
+}
 const UpsampleDesc& Upsample::desc() const { return p_->d; }
 double Upsample::lastNpuUs() const { return p_->last_us; }
 

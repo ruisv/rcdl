@@ -21,10 +21,13 @@ using Shape = std::vector<int64_t>;
 /// caller's bytes until Preprocess reads them.
 struct Tensor {
   Shape shape;
-  std::vector<float> data;
+  std::vector<float> data;   // its values, held here ...
+  float* ext = nullptr;      // ... or where they live instead (the model's arena, its file)
   std::vector<uint8_t> raw;  // a model input as fed: u8, or float32 bytes
   const uint8_t* raw_ext = nullptr;  // ... or where it lives instead (an NPU buffer)
   bool raw_f32 = false;
+  float* ptr() { return ext ? ext : data.data(); }
+  const float* ptr() const { return ext ? ext : data.data(); }
   const uint8_t* rawData() const { return raw_ext ? raw_ext : raw.data(); }
   size_t numel() const {
     size_t n = 1;

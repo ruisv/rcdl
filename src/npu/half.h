@@ -10,6 +10,13 @@
 namespace rcdl::npu {
 
 inline uint16_t toHalf(float f) {
+#if defined(__aarch64__)
+  // The FPU's own conversion (fcvt, round to nearest even as below).
+  const __fp16 h = static_cast<__fp16>(f);
+  uint16_t u;
+  std::memcpy(&u, &h, 2);
+  return u;
+#else
   uint32_t x;
   std::memcpy(&x, &f, 4);
   const uint32_t sign = (x >> 16) & 0x8000u;
@@ -29,9 +36,15 @@ inline uint16_t toHalf(float f) {
   const uint32_t rem = abs & 0x1fffu;
   if (rem > 0x1000u || (rem == 0x1000u && (v & 1))) ++v;
   return uint16_t(sign | v);
+#endif
 }
 
 inline float fromHalf(uint16_t h) {
+#if defined(__aarch64__)
+  __fp16 v;
+  std::memcpy(&v, &h, 2);
+  return float(v);
+#else
   const uint32_t sign = uint32_t(h & 0x8000u) << 16;
   uint32_t e = (h >> 10) & 0x1fu, m = h & 0x3ffu;
   uint32_t x;
@@ -54,6 +67,7 @@ inline float fromHalf(uint16_t h) {
   float f;
   std::memcpy(&f, &x, 4);
   return f;
+#endif
 }
 
 }  // namespace rcdl::npu

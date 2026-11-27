@@ -101,7 +101,8 @@ int main(int argc, char** argv) {
   try {
     rcdl::npu::Device dev = rcdl::npu::Device::open();
     rcdl::npu::Model m(dev, argv[1], core == 3 ? rcdl::npu::kAllCores : core, fuse, pack);
-    std::printf("%s\n", m.summary().c_str());
+    std::printf("%s; %.1f MB of NPU tensors, %.1f MB of CPU ones\n", m.summary().c_str(),
+                double(m.npuBytes()) / 1048576.0, double(m.cpuArenaBytes()) / 1048576.0);
     if (int(inputs.size()) != m.inputCount()) {
       std::fprintf(stderr, "the model takes %d inputs, %zu given\n", m.inputCount(), inputs.size());
       return 2;

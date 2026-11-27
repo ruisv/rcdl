@@ -3,9 +3,12 @@
 
 #include <algorithm>
 #include <chrono>
+#include <climits>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <fstream>
 #include <iterator>
 #include <map>
@@ -29,8 +32,6 @@ namespace {
 double nowUs() {
   return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
-
-size_t align16(size_t v) { return (v + 15) / 16 * 16; }
 
 QuantParam quantOf(const mpack::Value& v) {
   QuantParam q;
@@ -57,7 +58,8 @@ struct Model::Impl {
     size_t raw_bytes = 0;
   };
   std::vector<NpuTensor> npu;
-  std::vector<std::unique_ptr<Buffer>> bufs;  // per root tensor
+  std::vector<Buffer*> bufs;                  // per root tensor (shared by tensors whose lives do not overlap)
+  std::vector<std::unique_ptr<Buffer>> pool;  // the buffers themselves
   struct In {
     int tensor;
     bool u8, raw;
@@ -84,10 +86,13 @@ struct Model::Impl {
     std::string what;
     cpu::Kernel kernel;
     std::vector<int> ops;  // an NPU segment: indices into `ops`
+    std::vector<cpu::Tensor*> in, out;  // a CPU step's tensors (RCDL_NPU_POISON checks them)
     std::unique_ptr<Program> prog;
     double us = 0;
   };
   std::vector<Step> steps;
+  std::vector<float> arena;  // the CPU tensors that share storage
+  size_t arena_bytes = 0;
   double run_us = 0, npu_us = 0;
 
   explicit Impl(const Device& d) : dev(d) {}
@@ -97,7 +102,7 @@ struct Model::Impl {
     const NpuTensor& T = npu[size_t(t)];
     return T.raw ? 0 : size_t(T.off / T.ca()) * 16 * size_t(T.h) * size_t(T.w);
   }
-  Buffer* buf(int t) const { return bufs[size_t(rootOf(t))].get(); }
+  Buffer* buf(int t) const { return bufs[size_t(rootOf(t))]; }
   size_t plainBytes(int t) const {
     const NpuTensor& T = npu[size_t(t)];
     return T.raw ? T.raw_bytes : size_t((T.c + T.ca() - 1) / T.ca()) * 16 * size_t(T.h) * size_t(T.w);
@@ -113,18 +118,23 @@ struct Model::Impl {
     return [=] {
       b->syncFromDevice();
       const uint16_t* raw = reinterpret_cast<const uint16_t*>(b->as<const uint8_t>() + off);
-      float* Y = y->data.data();
+      float* Y = y->ptr();
       const size_t HW = size_t(T.h) * T.w;
-      for (int c = 0; c < T.c; ++c) {
-        const uint16_t* src = raw + size_t(c / 8) * HW * 8 + c % 8;
-        float* dst = Y + size_t(c) * HW;
-        for (size_t k = 0; k < HW; ++k) dst[k] = fromHalf(src[k * 8]);
-      }
+      const int G = (T.c + 7) / 8;
+      // A group of 8 channels at a time: contiguous reads, 8 planes written.
+      cpu::parallelFor(int64_t(G) * int64_t(HW), [&](int64_t a, int64_t e) {
+        for (int64_t i = a; i < e; ++i) {
+          const int64_t g = i / int64_t(HW), k = i % int64_t(HW);
+          const uint16_t* src = raw + size_t(i) * 8;
+          const int c0 = int(g) * 8, n = std::min(8, T.c - c0);
+          for (int j = 0; j < n; ++j) Y[size_t(c0 + j) * HW + size_t(k)] = fromHalf(src[j]);
+        }
+      }, 16384);
     };
   return [=] {
     b->syncFromDevice();
     const int8_t* raw = b->as<const int8_t>() + off;
-    float* Y = y->data.data();
+    float* Y = y->ptr();
     const size_t HW = size_t(T.h) * T.w;
     const float s = T.q.scale;
     const int zp = T.q.zero_point - 128;
@@ -145,23 +155,23 @@ struct Model::Impl {
   if (T.f16)
     return [=] {
       uint16_t* raw = reinterpret_cast<uint16_t*>(b->as<uint8_t>() + off);
-      const float* X = x->data.data();
+      const float* X = x->ptr();
       const size_t HW = size_t(T.h) * T.w;
-      const int C8 = (T.c + 7) / 8 * 8;
-      for (int c = 0; c < C8; ++c) {
-        uint16_t* dst = raw + size_t(c / 8) * HW * 8 + c % 8;
-        if (c >= T.c) {
-          for (size_t k = 0; k < HW; ++k) dst[k * 8] = 0;
-          continue;
+      const int G = (T.c + 7) / 8;
+      cpu::parallelFor(int64_t(G) * int64_t(HW), [&](int64_t a, int64_t e) {
+        for (int64_t i = a; i < e; ++i) {
+          const int64_t g = i / int64_t(HW), k = i % int64_t(HW);
+          uint16_t* dst = raw + size_t(i) * 8;
+          const int c0 = int(g) * 8;
+          for (int j = 0; j < 8; ++j)
+            dst[j] = c0 + j < T.c ? toHalf(X[size_t(c0 + j) * HW + size_t(k)]) : uint16_t(0);
         }
-        const float* src = X + size_t(c) * HW;
-        for (size_t k = 0; k < HW; ++k) dst[k * 8] = toHalf(src[k]);
-      }
+      }, 16384);
       b->syncToDevice();
     };
   return [=] {
     int8_t* raw = b->as<int8_t>() + off;
-    const float* X = x->data.data();
+    const float* X = x->ptr();
     const size_t HW = size_t(T.h) * T.w;
     const float inv = 1.f / T.q.scale;
     const int zp = T.q.zero_point;
@@ -188,14 +198,20 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
     : p_(std::make_unique<Impl>(dev)) {
   Impl& p = *p_;
   p.core = core;
-  std::ifstream f(path, std::ios::binary);
-  if (!f) fail("cannot open " + path);
-  const std::vector<char> bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+  std::vector<char> bytes;
+  {
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    if (!f) fail("cannot open " + path);
+    bytes.resize(size_t(f.tellg()));
+    f.seekg(0);
+    if (!f.read(bytes.data(), std::streamsize(bytes.size()))) fail("cannot read " + path);
+  }
   if (bytes.size() < 8 || std::memcmp(bytes.data(), "RNPU", 4) != 0) fail(path + " is not an .rnpu file");
   uint32_t ver;
   std::memcpy(&ver, bytes.data() + 4, 4);
   if (ver != 3) fail(path + ": .rnpu format " + std::to_string(ver) + " (this runtime reads format 3)");
   p.file = mpack::Parser(bytes.data() + 8, bytes.size() - 8).parse();
+  std::vector<char>().swap(bytes);  // the parsed tree holds what is needed
   const mpack::Value& F = p.file;
   const mpack::Value& T = F["tensors"];
   const size_t nt = T.size();
@@ -219,13 +235,19 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
       continue;
     }
     if (tv.has("data")) {
+      // A constant stays where the parsed file holds it (the string's
+      // storage is heap memory, aligned for floats).
       const std::string& d = tv["data"].asStr();
       if (d.size() != ct.numel() * sizeof(float)) fail("tensor " + tv["name"].asStr() + ": data size");
-      ct.data.resize(ct.numel());
-      std::memcpy(ct.data.data(), d.data(), d.size());
-    } else {
-      ct.data.assign(ct.numel(), 0.f);
+      ct.ext = const_cast<float*>(reinterpret_cast<const float*>(d.data()));
+      if (reinterpret_cast<uintptr_t>(ct.ext) % alignof(float)) {
+        ct.ext = nullptr;
+        ct.data.resize(ct.numel());
+        std::memcpy(ct.data.data(), d.data(), d.size());
+      }
     }
+    // Every other CPU tensor gets its storage below: the inputs and outputs
+    // their own, the rest a place in the arena.
   }
   auto check = [&](int64_t id) -> int {
     if (id < 0 || size_t(id) >= nt) fail("a reference to a tensor that does not exist");
@@ -259,6 +281,9 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
     p.ins.push_back(in);
     ModelTensorInfo info;
     info.name = T[size_t(in.tensor)]["name"].asStr();
+    // An input fed NHWC is the compiler's "<name>:raw": report the model's name.
+    if (info.name.size() > 4 && info.name.compare(info.name.size() - 4, 4, ":raw") == 0)
+      info.name.resize(info.name.size() - 4);
     info.shape = t->shape;
     info.u8 = in.u8;
     p.in_info.push_back(info);
@@ -465,23 +490,149 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
   for (const Impl::In& in : p.ins)
     if (p.npu[size_t(in.tensor)].raw) require(in.tensor, p.npu[size_t(in.tensor)].raw_bytes);
 
-  // One buffer per root NPU tensor, big enough for every slice's reach.
+  // Each root NPU tensor needs its buffer from the step that first writes
+  // it to the last that reads it (any of its slices): roots whose lives do
+  // not overlap share one (steps run strictly in order, an NPU segment's
+  // operators one after another). An image input keeps its own.
   std::vector<size_t> root_bytes(nt, 0);
   for (size_t t = 0; t < nt; ++t) {
     if (!p.npu[t].on && !p.npu[t].raw) continue;
     size_t& rb = root_bytes[size_t(p.rootOf(int(t)))];
     rb = std::max(rb, p.offsetBytes(int(t)) + need[t]);
   }
-  const uint32_t mask = coreMaskOf(core);
-  p.bufs.resize(nt);
-  for (size_t t = 0; t < nt; ++t) {
-    if ((!p.npu[t].on && !p.npu[t].raw) || p.rootOf(int(t)) != int(t)) continue;
-    const size_t b = std::max<size_t>(4096, (root_bytes[t] + 4095) / 4096 * 4096);
-    p.bufs[t] = std::make_unique<Buffer>(dev, b, Buffer::kCacheable, mask);
-    p.bufs[t]->syncToDevice();  // no dirty zero lines over what the NPU writes
+  std::vector<long> first(nt, -1), last(nt, -1);
+  auto touch = [&](int t, long step) {
+    if (t < 0 || !(p.npu[size_t(t)].on || p.npu[size_t(t)].raw)) return;
+    const size_t r = size_t(p.rootOf(t));
+    if (first[r] < 0 || step < first[r]) first[r] = step;
+    last[r] = std::max(last[r], step);
+  };
+  for (size_t i = 0; i < order.size(); ++i) {
+    const Pending& pd = order[i];
+    if (pd.op >= 0) {
+      const Impl::NpuOp& L = p.ops[size_t(pd.op)];
+      touch(L.in, long(i));
+      touch(L.in2, long(i));
+      touch(L.out, long(i));
+    } else {
+      for (const mpack::Value& v : (*pd.node)["in"].list) touch(int(v.asInt()), long(i));
+      for (const mpack::Value& v : (*pd.node)["out"].list) touch(int(v.asInt()), long(i));
+    }
   }
+  const uint32_t mask = coreMaskOf(core);
+  p.bufs.assign(nt, nullptr);
+  struct Slot {
+    size_t bytes = 0;
+    long busy_until = -1;
+  };
+  std::vector<Slot> slots;
+  std::vector<int> slot_of(nt, -1);
+  std::vector<size_t> roots;
+  for (size_t t = 0; t < nt; ++t)
+    if ((p.npu[t].on || p.npu[t].raw) && p.rootOf(int(t)) == int(t) && first[t] >= 0) roots.push_back(t);
+  std::sort(roots.begin(), roots.end(), [&](size_t a, size_t b) { return first[a] < first[b]; });
+  const bool reuse = std::getenv("RCDL_NPU_NO_REUSE") == nullptr;  // debugging (dumps) wants every tensor kept
+  for (size_t r : roots) {
+    const size_t bytes = std::max<size_t>(4096, (root_bytes[r] + 4095) / 4096 * 4096);
+    int best = -1;
+    if (!p.npu[r].raw && reuse)
+      for (size_t k = 0; k < slots.size(); ++k) {
+        if (slots[k].busy_until >= first[r] || slots[k].busy_until == LONG_MAX) continue;
+        // The smallest slot that holds it, else the largest (it grows).
+        const bool fits = slots[k].bytes >= bytes;
+        if (best < 0) best = int(k);
+        else {
+          const bool bfits = slots[size_t(best)].bytes >= bytes;
+          if ((fits && !bfits) || (fits && bfits && slots[k].bytes < slots[size_t(best)].bytes) ||
+              (!fits && !bfits && slots[k].bytes > slots[size_t(best)].bytes))
+            best = int(k);
+        }
+      }
+    if (best < 0) {
+      best = int(slots.size());
+      slots.push_back({});
+    }
+    Slot& sl = slots[size_t(best)];
+    sl.bytes = std::max(sl.bytes, bytes);
+    sl.busy_until = p.npu[r].raw ? LONG_MAX : last[r];
+    slot_of[r] = best;
+  }
+  for (const Slot& sl : slots) {
+    p.pool.push_back(std::make_unique<Buffer>(dev, sl.bytes, Buffer::kCacheable, mask));
+    p.pool.back()->syncToDevice();  // no dirty zero lines over what the NPU writes
+  }
+  for (size_t r : roots) p.bufs[r] = p.pool[size_t(slot_of[r])].get();
   for (const Impl::In& in : p.ins)
     if (p.npu[size_t(in.tensor)].raw) p.cpu[size_t(in.tensor)].raw_ext = p.bufs[size_t(in.tensor)]->as<const uint8_t>();
+
+  // CPU tensors the same way: inputs and outputs (and, debugging, every
+  // tensor) hold their own values; the others share an arena of float
+  // blocks, a block for each run of tensors whose lives do not overlap
+  // (Paraformer's encoder: 2758 tensors, 3.4 GB each on its own).
+  {
+    std::vector<long> cf(nt, -1), cl(nt, -1);
+    auto ctouch = [&](int t, long step) {
+      if (t < 0 || p.npu[size_t(t)].on || p.npu[size_t(t)].raw) return;
+      if (cf[size_t(t)] < 0 || step < cf[size_t(t)]) cf[size_t(t)] = step;
+      cl[size_t(t)] = std::max(cl[size_t(t)], step);
+    };
+    for (size_t i = 0; i < order.size(); ++i)
+      if (order[i].op < 0) {
+        for (const mpack::Value& v : (*order[i].node)["in"].list) ctouch(int(v.asInt()), long(i));
+        for (const mpack::Value& v : (*order[i].node)["out"].list) ctouch(int(v.asInt()), long(i));
+      }
+    std::vector<char> own(nt, 0);
+    for (const Impl::In& in : p.ins) own[size_t(in.tensor)] = 1;
+    for (int o : p.outs) own[size_t(o)] = 1;
+    std::vector<size_t> pooled;
+    for (size_t t = 0; t < nt; ++t) {
+      cpu::Tensor& ct = p.cpu[t];
+      if (p.npu[t].on || p.npu[t].raw || ct.ext || !ct.data.empty() || !ct.raw.empty()) continue;
+      if (own[t] || cf[t] < 0) {
+        ct.data.assign(ct.numel(), 0.f);
+        continue;
+      }
+      pooled.push_back(t);
+    }
+    std::sort(pooled.begin(), pooled.end(), [&](size_t a, size_t b) { return cf[a] < cf[b]; });
+    struct Block {
+      size_t floats = 0;
+      long busy_until = -1;
+    };
+    std::vector<Block> blocks;
+    std::vector<int> block_of(nt, -1);
+    for (size_t t : pooled) {
+      const size_t n = std::max<size_t>(p.cpu[t].numel(), 1);
+      int best = -1;
+      for (size_t k = 0; reuse && k < blocks.size(); ++k) {  // debugging: each its own block
+        if (blocks[k].busy_until >= cf[t]) continue;
+        const bool fits = blocks[k].floats >= n;
+        if (best < 0) best = int(k);
+        else {
+          const bool bfits = blocks[size_t(best)].floats >= n;
+          if ((fits && !bfits) || (fits && bfits && blocks[k].floats < blocks[size_t(best)].floats) ||
+              (!fits && !bfits && blocks[k].floats > blocks[size_t(best)].floats))
+            best = int(k);
+        }
+      }
+      if (best < 0) {
+        best = int(blocks.size());
+        blocks.push_back({});
+      }
+      blocks[size_t(best)].floats = std::max(blocks[size_t(best)].floats, n);
+      blocks[size_t(best)].busy_until = cl[t];
+      block_of[t] = best;
+    }
+    size_t total = 0;
+    std::vector<size_t> base(blocks.size());
+    for (size_t k = 0; k < blocks.size(); ++k) {
+      base[k] = total;
+      total += (blocks[k].floats + 15) / 16 * 16;  // 64-byte aligned blocks
+    }
+    p.arena.assign(total, 0.f);
+    for (size_t t : pooled) p.cpu[t].ext = p.arena.data() + base[size_t(block_of[t])];
+    p.arena_bytes = total * sizeof(float);
+  }
 
   // Bind the NPU operators; steps in file order, consecutive NPU operators
   // one segment (one submission).
@@ -521,6 +672,8 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
     Impl::Step s;
     s.what = op;
     if (!nv["out"].list.empty()) s.what += " -> " + T[size_t(nv["out"][0].asInt())]["name"].asStr();
+    s.in = in;
+    s.out = out;
     try {
       if (op == "NpuToCpu") s.kernel = p.npuToCpu(int(nv["in"][0].asInt()), out.at(0));
       else if (op == "CpuToNpu") s.kernel = p.cpuToNpu(in.at(0), int(nv["out"][0].asInt()));
@@ -558,7 +711,7 @@ void Model::setInput(int i, const void* data, size_t bytes) {
   const Impl::NpuTensor& nt = p.npu[size_t(in.tensor)];
   if (nt.raw) {
     if (bytes != nt.raw_bytes) fail("input " + std::to_string(i) + ": expected " + std::to_string(nt.raw_bytes) + " bytes");
-    Buffer* b = p.bufs[size_t(in.tensor)].get();
+    Buffer* b = p.bufs[size_t(in.tensor)];
     std::memcpy(b->data(), data, bytes);
     b->syncToDevice();
   } else if (in.raw) {
@@ -592,11 +745,51 @@ void Model::run() {
   for (const Impl::In& in : p.ins)  // what was written in place
     if (p.npu[size_t(in.tensor)].raw) p.bufs[size_t(in.tensor)]->syncToDevice();
   p.npu_us = 0;
+  // Debugging: an operator that reads what it has not written sees NaN.
+  static const bool poison = std::getenv("RCDL_NPU_POISON") != nullptr;
+  static const bool poison_warn = poison && std::string(std::getenv("RCDL_NPU_POISON")) == "warn";
+  if (poison) std::fill(p.arena.begin(), p.arena.end(), std::numeric_limits<float>::quiet_NaN());
   for (Impl::Step& s : p.steps) {
     const double a = nowUs();
     try {
+      if (poison && !s.prog)
+        for (size_t k = 0; k < s.in.size(); ++k) {
+          const cpu::Tensor* t = s.in[k];
+          if (!t || !t->ptr() || !t->raw.empty() || t->raw_ext) continue;
+          for (size_t e = 0; e < t->numel(); ++e)
+            if (std::isnan(t->ptr()[e])) {
+              const std::string m = s.what + ": input " + std::to_string(k) + " holds NaN at " + std::to_string(e) +
+                                    " of " + std::to_string(t->numel()) + " (RCDL_NPU_POISON)";
+              if (!poison_warn) fail(m);
+              std::fprintf(stderr, "%s\n", m.c_str());
+              break;
+            }
+        }
       if (s.prog) s.prog->run();
       else s.kernel();
+      if (poison && !s.prog) {
+        // The first operator to make NaN from inputs without any read
+        // memory it never wrote.
+        auto has_nan = [](const cpu::Tensor* t) {
+          if (!t || !t->ptr() || t->raw_f32 || !t->raw.empty() || t->raw_ext) return false;
+          for (size_t k = 0; k < t->numel(); ++k)
+            if (std::isnan(t->ptr()[k])) return true;
+          return false;
+        };
+        bool in_nan = false;
+        for (const cpu::Tensor* t : s.in) in_nan = in_nan || has_nan(t);
+        for (const cpu::Tensor* t : s.out)
+          if (!in_nan && has_nan(t)) {
+            size_t k = 0;
+            while (!std::isnan(t->ptr()[k])) ++k;
+            std::ostringstream os;
+            os << s.what << ": NaN from inputs without (RCDL_NPU_POISON), at " << k << " of " << t->numel();
+            for (const cpu::Tensor* x : s.in)
+              if (x && x->numel() == t->numel()) os << "; input " << x->ptr()[k];
+            if (!poison_warn) fail(os.str());
+            std::fprintf(stderr, "%s\n", os.str().c_str());
+          }
+      }
     } catch (const Error& e) {
       fail(s.what + ": " + e.what());
     }
@@ -616,7 +809,7 @@ void Model::dumpTensors(const std::string& dir) const {
     std::string name = T[t]["name"].asStr();
     std::vector<float> v;
     std::vector<int64_t> shape;
-    if (p.npu[t].on) {
+    if (p.npu[t].on && p.buf(int(t))) {
       const Impl::NpuTensor& N = p.npu[t];
       Buffer* b = p.buf(int(t));
       b->syncFromDevice();
@@ -630,8 +823,8 @@ void Model::dumpTensors(const std::string& dir) const {
               N.f16 ? fromHalf(raw16[size_t(c / 8) * HW * 8 + k * 8 + c % 8])
                     : float(int(raw[size_t(c / 16) * HW * 16 + k * 16 + c % 16]) + 128 - N.q.zero_point) * N.q.scale;
       shape = {1, N.c, N.h, N.w};
-    } else if (!p.cpu[t].data.empty()) {
-      v = p.cpu[t].data;
+    } else if (p.cpu[t].ext || !p.cpu[t].data.empty()) {
+      v.assign(p.cpu[t].ptr(), p.cpu[t].ptr() + p.cpu[t].numel());
       shape = p.cpu[t].shape;
     } else {
       continue;
@@ -654,9 +847,12 @@ void Model::dumpTensors(const std::string& dir) const {
   }
 }
 
-const float* Model::outputData(int i) const { return p_->cpu[size_t(p_->outs.at(size_t(i)))].data.data(); }
+const float* Model::outputData(int i) const { return p_->cpu[size_t(p_->outs.at(size_t(i)))].ptr(); }
 
-std::vector<float> Model::output(int i) const { return p_->cpu[size_t(p_->outs.at(size_t(i)))].data; }
+std::vector<float> Model::output(int i) const {
+  const cpu::Tensor& t = p_->cpu[size_t(p_->outs.at(size_t(i)))];
+  return std::vector<float>(t.ptr(), t.ptr() + t.numel());
+}
 
 double Model::lastRunUs() const { return p_->run_us; }
 double Model::lastNpuUs() const { return p_->npu_us; }
@@ -668,6 +864,20 @@ std::string Model::profile(int top) const {
   std::ostringstream os;
   for (size_t k = 0; k < v.size() && int(k) < top; ++k) os << int(v[k]->us) << " us  " << v[k]->what << "\n";
   return os.str();
+}
+
+size_t Model::cpuArenaBytes() const { return p_->arena_bytes; }
+
+bool Model::quantized() const {
+  for (const auto& t : p_->npu)
+    if (t.on && !t.f16) return true;
+  return false;
+}
+
+size_t Model::npuBytes() const {
+  size_t n = 0;
+  for (const auto& b : p_->pool) n += b->size();
+  return n;
 }
 
 std::string Model::summary() const {

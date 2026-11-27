@@ -64,6 +64,12 @@ class Model {
   std::string profile(int top = 30) const;
   /// "npu: 42 nodes in 3 segments, cpu: 17 nodes (Softmax 2, ...)".
   std::string summary() const;
+  /// NPU memory the model holds (tensors, weights and command buffers), bytes.
+  size_t npuBytes() const;
+  /// CPU memory the intermediate CPU tensors share (the arena), bytes.
+  size_t cpuArenaBytes() const;
+  /// Whether any tensor on the NPU is int8 (an int8 build, not fp16).
+  bool quantized() const;
   /// Debugging: every tensor of the last run as float32 .npy files in
   /// `dir` (NPU tensors dequantized, NCHW), named after the ONNX tensors.
   /// run() does this by itself when RCDL_NPU_DUMP names a directory.

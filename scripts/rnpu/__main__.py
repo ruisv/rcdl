@@ -3,7 +3,8 @@
 
     PYTHONPATH=scripts python3 -m rnpu model.onnx out.rnpu \\
         [--shape 1,3,640,640] [--mean 0,0,0 --std 255,255,255] [--input-type u8|f32] \\
-        [--precision int8|fp16|cpu] [--calib images.txt] [--sample image.jpg --ref ref.npz]
+        [--precision int8|fp16|cpu] [--calib images.txt [--calib-method minmax|percentile]
+        [--equalize] [--float-outputs]] [--sample image.jpg --ref ref.npz]
 
 The input contract is the one rknn-toolkit2 gives a converted model, so a
 compiled model is a drop-in for its .rknn: a 4-D input is fed NHWC (as an
@@ -18,9 +19,21 @@ onnxruntime quantized), fp16 on the NPU, or everything on the CPU in
 float32 (a reference for the other two). What the NPU cannot run stays on
 the CPU in float32 either way.
 
---sample runs the float model in onnxruntime on one input (an image file or
-an .npy of the raw input) and with --ref saves its outputs, and the raw input
-the runtime is to be fed, for checking the compiled model on the board.
+For int8, --calib-method percentile clips each range at its 0.001 % /
+99.999 % points, --equalize first balances the channels of each
+Conv -> ReLU / LeakyReLU -> Conv pair (cross-layer equalization: exact in
+float, and it lets a depthwise layer whose channels differ 100-fold share
+one int8 step), and --float-outputs keeps the convolutions that make the
+outputs on the CPU in float32. Use calibration images like the ones the
+model will see: a driving model's own scenes, text lines for a text-line
+classifier. For fp16, a tensor the sample takes past half of fp16's range
+stays on the CPU in float32.
+
+--sample runs the float model in onnxruntime on one input (an image file,
+an .npy of the raw input, or an .npz of every raw input as in0, in1, ...)
+and with --ref saves its outputs, and the raw input the runtime is to be
+fed, for checking the compiled model on the board. Feed it what the
+application feeds: the range of the values matters to an fp16 build.
 """
 import argparse
 import sys
@@ -62,7 +75,12 @@ def load_image(path, h, w, c):
 
 
 class Inputs:
-    """How each model input is fed: raw dtype, layout and normalisation."""
+    """How each model input is fed: raw dtype, layout and normalisation.
+
+    As rknn-toolkit2 presents a converted model: every 4-D input is fed
+    NHWC (the first in --input-type, the others float32), normalised by
+    --mean / --std (the first input; the others by 0 / 1); every other
+    input as the ONNX model declares it, in float32."""
 
     def __init__(self, g, args):
         self.specs = []
@@ -70,46 +88,53 @@ class Inputs:
         for k, name in enumerate(g.inputs):
             shape = g.shape[name]
             spec = {"name": name, "shape": shape, "layout": "plain", "dtype": "f32", "mean": None, "std": None}
-            if len(shape) == 4 and k == 0 and not args.plain_input:
+            if len(shape) == 4 and not (k == 0 and args.plain_input):
                 spec["layout"] = "nhwc"
-                spec["dtype"] = args.input_type
                 c = shape[1]
-                spec["mean"] = (mean or [0.0]) * (c if mean is None or len(mean) == 1 else 1)
-                spec["std"] = (std or [1.0]) * (c if std is None or len(std) == 1 else 1)
+                if k == 0:
+                    spec["dtype"] = args.input_type
+                    spec["mean"] = (mean or [0.0]) * (c if mean is None or len(mean) == 1 else 1)
+                    spec["std"] = (std or [1.0]) * (c if std is None or len(std) == 1 else 1)
+                else:
+                    spec["mean"], spec["std"] = [0.0] * c, [1.0] * c
                 if len(spec["mean"]) != c or len(spec["std"]) != c:
                     die(f"--mean / --std need {c} values")
             self.specs.append(spec)
+        self.onnx_dtype = {name: np.dtype(g.dtype[name]) for name in g.inputs}
 
     def raw_shape(self, s):
         n, c, h, w = s["shape"] if s["layout"] == "nhwc" else (None,) * 4
         return [n, h, w, c] if s["layout"] == "nhwc" else s["shape"]
 
     def model_feed(self, raws):
-        """The ONNX model's feeds from raw inputs."""
+        """The ONNX model's feeds from raw inputs (in the ONNX input types)."""
         feeds = {}
         for s, r in zip(self.specs, raws):
             if s["layout"] == "nhwc":
                 x = (r.astype(np.float32) - np.float32(s["mean"])) / np.float32(s["std"])
                 feeds[s["name"]] = np.ascontiguousarray(x.transpose(0, 3, 1, 2))
             else:
-                feeds[s["name"]] = r
+                feeds[s["name"]] = np.asarray(r).astype(self.onnx_dtype.get(s["name"], np.float32))
         return feeds
 
     def raw_from(self, s, path):
         if path.endswith(".npy"):
-            return np.load(path)
+            a = np.load(path)
+            if s["layout"] == "nhwc" and list(a.shape) == list(s["shape"]):  # stored NCHW
+                a = np.ascontiguousarray(a.transpose(0, 2, 3, 1))
+            return a.astype(np.uint8 if s["dtype"] == "u8" else np.float32)
         n, c, h, w = s["shape"]
         a = load_image(path, h, w, c)[None]
         return a if s["dtype"] == "u8" else a.astype(np.float32)
 
     def random_raws(self, g, rng):
         out = []
-        for s in self.specs:
+        for k, s in enumerate(self.specs):
             shp = self.raw_shape(s)
-            if s["layout"] == "nhwc":
+            if s["layout"] == "nhwc" and k == 0:
                 a = rng.integers(0, 256, shp).astype(np.uint8 if s["dtype"] == "u8" else np.float32)
             elif np.issubdtype(np.dtype(g.dtype[s["name"]]), np.integer):
-                a = np.zeros(shp, g.dtype[s["name"]])
+                a = np.zeros(shp, np.float32)
             else:
                 a = rng.standard_normal(shp).astype(np.float32)
             out.append(a)
@@ -281,6 +306,10 @@ def main(argv=None):
                                                        "images are converted)")
     ap.add_argument("--calib")
     ap.add_argument("--calib-count", type=int, default=100)
+    ap.add_argument("--float-outputs", action="store_true",
+                    help="int8: the convolutions that make the graph's outputs run on the CPU in float32")
+    ap.add_argument("--equalize", action="store_true",
+                    help="int8: cross-layer equalization of Conv -> ReLU/LeakyReLU -> Conv pairs before calibration")
     ap.add_argument("--calib-method", default="minmax", choices=["minmax", "percentile"])
     ap.add_argument("--no-s2d", action="store_true",
                     help="keep a stride-2 first convolution of k >= 5 as it is (by default it runs as a 2x2 "
@@ -295,8 +324,12 @@ def main(argv=None):
     g = ir.load(args.onnx, shapes)
     inputs = Inputs(g, args)
     rng = np.random.default_rng(0)
-    if args.sample:
+    if args.sample and inputs.specs[0]["layout"] == "nhwc" and inputs.specs[0]["shape"][1] in (1, 3, 4) and \
+            not args.sample.endswith(".npz"):
         raws = [inputs.raw_from(inputs.specs[0], args.sample)] + inputs.random_raws(g, rng)[1:]
+    elif args.sample and args.sample.endswith(".npz"):
+        z = np.load(args.sample)
+        raws = [np.asarray(z[f"in{k}"]) for k in range(len(inputs.specs))]
     else:
         raws = inputs.random_raws(g, rng)
     feeds = inputs.model_feed(raws)
@@ -323,15 +356,21 @@ def main(argv=None):
             for p in paths[:args.calib_count]:
                 rs = [inputs.raw_from(spec, p)] + inputs.random_raws(g, rng)[1:]
                 cal.append(inputs.model_feed(rs))
+            if args.equalize:
+                ir.equalize(g)
+                g.prune()
             ranges = calib.calibrate(g, cal, args.calib_method)
         pix = inputs.specs[0]["name"] if inputs.specs[0]["layout"] == "nhwc" and inputs.specs[0]["dtype"] == "u8" \
             else None
         ir.lower_forms(g)
-        P = npu.plan(g, ranges, act_q, wq, pixel_input=pix)
+        P = npu.plan(g, ranges, act_q, wq, pixel_input=pix, float_outputs=args.float_outputs)
     elif args.precision == "fp16":
         from . import npu
+        # Tensors the sample input takes past 32768 (fp16 ends at 65504).
+        big = {k for k, v in ir.run(g, feeds, all_outputs=True).items()
+               if np.asarray(v).dtype.kind == "f" and np.asarray(v).size and float(np.abs(v).max()) > 32768.0}
         ir.lower_forms(g)
-        P = npu.plan(g, {}, {}, {}, pixel_input=None, fp16=True)
+        P = npu.plan(g, {}, {}, {}, pixel_input=None, fp16=True, big=big)
     else:
         ir.lower_forms(g)
 

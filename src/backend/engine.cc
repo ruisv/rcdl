@@ -87,6 +87,19 @@ int openCore(NpuCore c) {
 struct Engine::Open {
   npu::Device dev = npu::Device::open();
   std::unique_ptr<npu::Model> model;
+  // A float input of an int8 model shown as uint8, as librknnrt shows a
+  // quantized model's input unless it is in float_inputs: bytes staged
+  // here, each byte its value in float (the model's own normalization
+  // follows, as librknnrt's does).
+  std::vector<std::vector<std::uint8_t>> u8_stage;
+  std::vector<char> stage_dirty;
+  void flush(int i) {
+    if (u8_stage[size_t(i)].empty() || !stage_dirty[size_t(i)]) return;
+    const std::vector<std::uint8_t>& s = u8_stage[size_t(i)];
+    auto* f = static_cast<float*>(model->inputPointer(i));
+    for (size_t k = 0; k < s.size(); ++k) f[k] = float(s[k]);
+    stage_dirty[size_t(i)] = 0;
+  }
 };
 
 void Engine::initOpen(const std::string& path) {
@@ -105,16 +118,24 @@ void Engine::initOpen(const std::string& path) {
     a.n_elems = n;
   };
   inputs_.resize(size_t(m.inputCount()));
+  open_->u8_stage.resize(size_t(m.inputCount()));
+  open_->stage_dirty.assign(size_t(m.inputCount()), 0);
+  const bool quantized = m.quantized();
   for (int i = 0; i < m.inputCount(); ++i) {
     const npu::ModelTensorInfo& info = m.inputInfo(i);
     Tensor& t = inputs_[size_t(i)];
     fill(t.attr, info.name, info.shape);
     t.attr.index = std::uint32_t(i);
     t.attr.fmt = info.shape.size() == 4 ? RKNN_TENSOR_NHWC : RKNN_TENSOR_UNDEFINED;
-    t.attr.type = info.u8 ? RKNN_TENSOR_INT8 : RKNN_TENSOR_FLOAT16;
+    const bool want_float =
+        std::find(float_inputs_.begin(), float_inputs_.end(), i) != float_inputs_.end();
+    const bool staged = !info.u8 && quantized && info.shape.size() == 4 && !want_float;
+    const bool u8 = info.u8 || staged;
+    if (staged) open_->u8_stage[size_t(i)].assign(size_t(t.attr.n_elems), 0);
+    t.attr.type = quantized ? RKNN_TENSOR_INT8 : RKNN_TENSOR_FLOAT16;
     t.io_attr = t.attr;
-    t.io_attr.type = info.u8 ? RKNN_TENSOR_UINT8 : RKNN_TENSOR_FLOAT32;
-    t.packed_bytes = size_t(t.attr.n_elems) * (info.u8 ? 1 : 4);
+    t.io_attr.type = u8 ? RKNN_TENSOR_UINT8 : RKNN_TENSOR_FLOAT32;
+    t.packed_bytes = size_t(t.attr.n_elems) * (u8 ? 1 : 4);
     t.attr.size = t.attr.size_with_stride = std::uint32_t(t.packed_bytes);
     t.attr.w_stride = info.shape.size() == 4 ? std::uint32_t(info.shape[2]) : 0;
   }
@@ -341,6 +362,11 @@ void Engine::setInput(int i, const void* data, std::size_t bytes) {
   RCDL_REQUIRE(data != nullptr, "setInput: null data");
   if (open_) {
     RCDL_REQUIRE(bytes == t.packed_bytes, "setInput: byte count is not inputPackedBytes(i)");
+    if (!open_->u8_stage[size_t(i)].empty()) {
+      std::memcpy(open_->u8_stage[size_t(i)].data(), data, bytes);
+      open_->stage_dirty[size_t(i)] = 1;
+      return;
+    }
     open_->model->setInput(i, data, bytes);
     return;
   }
@@ -372,7 +398,13 @@ void Engine::setInput(int i, const void* data, std::size_t bytes) {
 
 void* Engine::inputData(int i) {
   checkInput(i);
-  if (open_) return open_->model->inputPointer(i);
+  if (open_) {
+    if (!open_->u8_stage[size_t(i)].empty()) {
+      open_->stage_dirty[size_t(i)] = 1;  // written through the pointer
+      return open_->u8_stage[size_t(i)].data();
+    }
+    return open_->model->inputPointer(i);
+  }
   return inputs_[i].mem->virt_addr;
 }
 int Engine::inputFd(int i) const {
@@ -383,6 +415,7 @@ int Engine::inputFd(int i) const {
 
 void Engine::infer() {
   if (open_) {
+    for (int k = 0; k < int(inputs_.size()); ++k) open_->flush(k);
     open_->model->run();
     async_pending_ = false;
     return;
@@ -393,6 +426,7 @@ void Engine::infer() {
 
 void Engine::inferAsync() {
   if (open_) {  // runs to completion here; wait() then has nothing to wait for
+    for (int k = 0; k < int(inputs_.size()); ++k) open_->flush(k);
     open_->model->run();
     return;
   }

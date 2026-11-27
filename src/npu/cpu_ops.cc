@@ -163,9 +163,9 @@ void forEachBroadcast(const Shape& out, const std::array<Shape, N>& strides, F f
 template <typename F>
 Kernel unary(Tensor* x, Tensor* y, F f) {
   return [x, y, f] {
-    const float* a = x->data.data();
-    float* o = y->data.data();
-    const size_t n = y->data.size();
+    const float* a = x->ptr();
+    float* o = y->ptr();
+    const size_t n = y->numel();
     for (size_t i = 0; i < n; ++i) o[i] = f(a[i]);
   };
 }
@@ -176,11 +176,11 @@ Kernel binary(Tensor* a, Tensor* b, Tensor* y, F f) {
   const std::array<Shape, 2> st{bcastStrides(a->shape, out), bcastStrides(b->shape, out)};
   const bool same = a->numel() == y->numel() && b->numel() == y->numel();
   return [a, b, y, f, out, st, same] {
-    const float* A = a->data.data();
-    const float* B = b->data.data();
-    float* O = y->data.data();
+    const float* A = a->ptr();
+    const float* B = b->ptr();
+    float* O = y->ptr();
     if (same) {
-      const size_t n = y->data.size();
+      const size_t n = y->numel();
       for (size_t i = 0; i < n; ++i) O[i] = f(A[i], B[i]);
       return;
     }
@@ -401,8 +401,8 @@ Kernel buildWhere(Tensor* c, Tensor* a, Tensor* b, Tensor* y) {
   const Shape out = y->shape;
   const std::array<Shape, 3> st{bcastStrides(c->shape, out), bcastStrides(a->shape, out), bcastStrides(b->shape, out)};
   return [=] {
-    const float *C = c->data.data(), *A = a->data.data(), *B = b->data.data();
-    float* O = y->data.data();
+    const float *C = c->ptr(), *A = a->ptr(), *B = b->ptr();
+    float* O = y->ptr();
     forEachBroadcast<3>(out, st, [&](int64_t dst, const std::array<int64_t, 3>& off, int64_t n,
                                      const std::array<int64_t, 3>& is) {
       for (int64_t j = 0; j < n; ++j)
@@ -433,9 +433,9 @@ Kernel buildReduce(const std::string& op, const Value& n, Tensor* x, Tensor* y) 
   else if (op == "ReduceSumSquare") kind = kSumSq;
   else kind = kLse;
   return [=] {
-    const float* X = x->data.data();
-    float* Y = y->data.data();
-    const size_t no = y->data.size();
+    const float* X = x->ptr();
+    float* Y = y->ptr();
+    const size_t no = y->numel();
     std::vector<double> acc(no);
     const double init = kind == kMax ? -std::numeric_limits<double>::infinity()
                         : kind == kMin ? std::numeric_limits<double>::infinity()
@@ -494,8 +494,8 @@ Kernel buildSoftmax(const std::string& op, const Value& n, Tensor* x, Tensor* y)
   around(x->shape, n["axis"].asInt(), n.getInt("flatten", 0) != 0, outer, len, inner);
   const int kind = op == "Softmax" ? 0 : op == "LogSoftmax" ? 1 : 2;
   return [=] {
-    const float* X = x->data.data();
-    float* Y = y->data.data();
+    const float* X = x->ptr();
+    float* Y = y->ptr();
     parallelFor(outer, [&](int64_t b, int64_t e) {
       std::vector<float> tmp(static_cast<size_t>(len));
       for (int64_t o = b; o < e; ++o)
@@ -535,8 +535,8 @@ Kernel buildArg(const std::string& op, const Value& n, Tensor* x, Tensor* y) {
   around(x->shape, n["axis"].asInt(), false, outer, len, inner);
   const bool mx = op == "ArgMax", last = n.getInt("last", 0) != 0;
   return [=] {
-    const float* X = x->data.data();
-    float* Y = y->data.data();
+    const float* X = x->ptr();
+    float* Y = y->ptr();
     for (int64_t o = 0; o < outer; ++o)
       for (int64_t i = 0; i < inner; ++i) {
         const float* p = X + o * len * inner + i;
@@ -557,10 +557,10 @@ Kernel buildLayerNorm(const Value& n, Tensor* x, Tensor* sc, Tensor* bi, Tensor*
   const float eps = float(n["epsilon"].asFloat());
   if (sc && int64_t(sc->numel()) != inner && sc->numel() != 1) fail("LayerNormalization: scale shape");
   return [=] {
-    const float* X = x->data.data();
-    float* Y = y->data.data();
-    const float* S = sc ? sc->data.data() : nullptr;
-    const float* B = bi ? bi->data.data() : nullptr;
+    const float* X = x->ptr();
+    float* Y = y->ptr();
+    const float* S = sc ? sc->ptr() : nullptr;
+    const float* B = bi ? bi->ptr() : nullptr;
     const bool s1 = sc && sc->numel() == 1, b1 = bi && bi->numel() == 1;
     parallelFor(outer, [&](int64_t b, int64_t e) {
       for (int64_t o = b; o < e; ++o) {
@@ -587,8 +587,8 @@ Kernel buildInstanceNorm(const Value& n, Tensor* x, Tensor* sc, Tensor* bi, Tens
   const int64_t N = x->shape[0], C = x->shape[1], S = int64_t(x->numel()) / (N * C);
   const float eps = float(n["epsilon"].asFloat());
   return [=] {
-    const float* X = x->data.data();
-    float* Y = y->data.data();
+    const float* X = x->ptr();
+    float* Y = y->ptr();
     for (int64_t nc = 0; nc < N * C; ++nc) {
       const int64_t c = nc % C;
       const float* p = X + nc * S;
@@ -598,7 +598,7 @@ Kernel buildInstanceNorm(const Value& n, Tensor* x, Tensor* sc, Tensor* bi, Tens
       m /= double(S);
       for (int64_t k = 0; k < S; ++k) v += (p[k] - m) * (p[k] - m);
       v /= double(S);
-      const float r = float(1.0 / std::sqrt(v + eps)) * sc->data[size_t(c)], b = bi->data[size_t(c)];
+      const float r = float(1.0 / std::sqrt(v + eps)) * sc->ptr()[size_t(c)], b = bi->ptr()[size_t(c)];
       const float mf = float(m);
       for (int64_t k = 0; k < S; ++k) q[k] = (p[k] - mf) * r + b;
     }
@@ -611,12 +611,12 @@ Kernel buildBatchNorm(const Value& n, const std::vector<Tensor*>& in, Tensor* y)
   const int64_t S = int64_t(x->numel()) / std::max<int64_t>(1, N * C);
   const float eps = float(n["epsilon"].asFloat());
   return [=] {
-    const float* X = x->data.data();
-    float* Y = y->data.data();
+    const float* X = x->ptr();
+    float* Y = y->ptr();
     for (int64_t nc = 0; nc < N * C; ++nc) {
       const size_t c = size_t(nc % C);
-      const float k = sc->data[c] / std::sqrt(var->data[c] + eps);
-      const float b = bi->data[c] - mu->data[c] * k;
+      const float k = sc->ptr()[c] / std::sqrt(var->ptr()[c] + eps);
+      const float b = bi->ptr()[c] - mu->ptr()[c] * k;
       for (int64_t s = 0; s < S; ++s) Y[nc * S + s] = X[nc * S + s] * k + b;
     }
   };
@@ -627,8 +627,8 @@ Kernel buildLpNorm(const Value& n, Tensor* x, Tensor* y) {
   around(x->shape, n["axis"].asInt(), false, outer, len, inner);
   const int p = int(n.getInt("p", 2));
   return [=] {
-    const float* X = x->data.data();
-    float* Y = y->data.data();
+    const float* X = x->ptr();
+    float* Y = y->ptr();
     for (int64_t o = 0; o < outer; ++o)
       for (int64_t i = 0; i < inner; ++i) {
         double s = 0;
@@ -661,9 +661,9 @@ Kernel buildMatMul(Tensor* a, Tensor* b, Tensor* y) {
   const Shape sta = bcastStrides(ba, bo), stb = bcastStrides(bb, bo);
   const int64_t batches = numel(bo);
   return [=] {
-    const float* A = a->data.data();
-    const float* B = b->data.data();
-    float* Y = y->data.data();
+    const float* A = a->ptr();
+    const float* B = b->ptr();
+    float* Y = y->ptr();
     std::vector<int64_t> idx(r, 0);
     for (int64_t t = 0; t < batches; ++t) {
       int64_t oa = 0, ob = 0, rem = t;
@@ -686,8 +686,8 @@ Kernel buildGemm(const Value& n, Tensor* a, Tensor* b, Tensor* c, Tensor* y) {
   const Shape cst = c ? bcastStrides(c->shape, {M, N}) : Shape{};
   return [=] {
     std::vector<float> at, bt;
-    const float* A = a->data.data();
-    const float* B = b->data.data();
+    const float* A = a->ptr();
+    const float* B = b->ptr();
     if (ta) {
       at.resize(size_t(M * K));
       for (int64_t i = 0; i < M; ++i)
@@ -700,12 +700,12 @@ Kernel buildGemm(const Value& n, Tensor* a, Tensor* b, Tensor* c, Tensor* y) {
         for (int64_t j = 0; j < N; ++j) bt[size_t(k * N + j)] = B[j * K + k];
       B = bt.data();
     }
-    float* Y = y->data.data();
+    float* Y = y->ptr();
     sgemm(M, N, K, A, K, B, N, Y, N, false);
     for (int64_t i = 0; i < M; ++i)
       for (int64_t j = 0; j < N; ++j) {
         float v = alpha * Y[i * N + j];
-        if (c) v += beta * c->data[size_t(i * cst[0] + j * cst[1])];
+        if (c) v += beta * c->ptr()[size_t(i * cst[0] + j * cst[1])];
         Y[i * N + j] = v;
       }
   };
@@ -736,9 +736,9 @@ Kernel buildConv(const Value& n, Tensor* x, Tensor* w, Tensor* b, Tensor* y) {
   nchw(y->shape, N2, O, OH, OW);
   const int64_t Cg = C / G, Og = O / G, KK = Cg * k.kh * k.kw;
   return [=] {
-    const float* X = x->data.data();
-    const float* Wt = w->data.data();
-    float* Y = y->data.data();
+    const float* X = x->ptr();
+    const float* Wt = w->ptr();
+    float* Y = y->ptr();
     const int64_t P = OH * OW;
     if (Cg == 1 && Og == 1) {  // depthwise
       parallelFor(N * C, [&](int64_t bb, int64_t ee) {
@@ -747,7 +747,7 @@ Kernel buildConv(const Value& n, Tensor* x, Tensor* w, Tensor* b, Tensor* y) {
           const float* xp = X + nc * H * W;
           const float* wp = Wt + c * k.kh * k.kw;
           float* yp = Y + nc * P;
-          const float bias = b ? b->data[size_t(c)] : 0.f;
+          const float bias = b ? b->ptr()[size_t(c)] : 0.f;
           for (int64_t oy = 0; oy < OH; ++oy)
             for (int64_t ox = 0; ox < OW; ++ox) {
               float s = bias;
@@ -799,7 +799,7 @@ Kernel buildConv(const Value& n, Tensor* x, Tensor* w, Tensor* b, Tensor* y) {
         sgemm(Og, P, KK, Wt + g * Og * KK, KK, colp, P, yg, P, false);
         if (b)
           for (int64_t o = 0; o < Og; ++o) {
-            const float bv = b->data[size_t(g * Og + o)];
+            const float bv = b->ptr()[size_t(g * Og + o)];
             float* yp = yg + o * P;
             for (int64_t q = 0; q < P; ++q) yp[q] += bv;
           }
@@ -815,10 +815,10 @@ Kernel buildConvTranspose(const Value& n, Tensor* x, Tensor* w, Tensor* b, Tenso
   nchw(y->shape, N2, O, OH, OW);
   const int64_t Cg = C / G, Og = O / G, KK = Og * k.kh * k.kw, P = H * W;
   return [=] {
-    const float* X = x->data.data();
-    const float* Wt = w->data.data();  // [C][Og][kh][kw]
-    float* Y = y->data.data();
-    std::fill(y->data.begin(), y->data.end(), 0.f);
+    const float* X = x->ptr();
+    const float* Wt = w->ptr();  // [C][Og][kh][kw]
+    float* Y = y->ptr();
+    std::fill(y->ptr(), y->ptr() + y->numel(), 0.f);
     std::vector<float> wt(size_t(KK * Cg)), col(size_t(KK * P));
     for (int64_t g = 0; g < G; ++g) {
       // wt[KK][Cg] = W[g*Cg + c][r]^T
@@ -846,7 +846,7 @@ Kernel buildConvTranspose(const Value& n, Tensor* x, Tensor* w, Tensor* b, Tenso
       for (int64_t nb = 0; nb < N; ++nb)
         for (int64_t o = 0; o < O; ++o) {
           float* yp = Y + (nb * O + o) * OH * OW;
-          for (int64_t q = 0; q < OH * OW; ++q) yp[q] += b->data[size_t(o)];
+          for (int64_t q = 0; q < OH * OW; ++q) yp[q] += b->ptr()[size_t(o)];
         }
   };
 }
@@ -860,8 +860,8 @@ Kernel buildPool(const std::string& op, const Value& n, Tensor* x, Tensor* y) {
   nchw(x->shape, N, C, H, W);
   nchw(y->shape, N2, C2, OH, OW);
   return [=] {
-    const float* X = x->data.data();
-    float* Y = y->data.data();
+    const float* X = x->ptr();
+    float* Y = y->ptr();
     parallelFor(N * C, [&](int64_t bb, int64_t ee) {
       for (int64_t nc = bb; nc < ee; ++nc) {
         const float* xp = X + nc * H * W;
@@ -902,8 +902,8 @@ Kernel buildGlobalPool(const std::string& op, Tensor* x, Tensor* y) {
   const int64_t NC = x->shape[0] * x->shape[1], S = int64_t(x->numel()) / std::max<int64_t>(1, NC);
   const bool mx = op == "GlobalMaxPool";
   return [=] {
-    const float* X = x->data.data();
-    float* Y = y->data.data();
+    const float* X = x->ptr();
+    float* Y = y->ptr();
     for (int64_t k = 0; k < NC; ++k) {
       double s = 0;
       float m = -std::numeric_limits<float>::infinity();
@@ -924,10 +924,10 @@ Kernel buildConcat(const Value& n, const std::vector<Tensor*>& in, Tensor* y) {
   for (Tensor* t : in) blk.push_back(outer ? int64_t(t->numel()) / std::max<int64_t>(1, outer) : 0);
   const int64_t oblk = std::accumulate(blk.begin(), blk.end(), int64_t(0));
   return [=] {
-    float* Y = y->data.data();
+    float* Y = y->ptr();
     int64_t at = 0;
     for (size_t k = 0; k < in.size(); ++k) {
-      const float* X = in[k]->data.data();
+      const float* X = in[k]->ptr();
       for (int64_t o = 0; o < outer; ++o)
         std::memcpy(Y + o * oblk + at, X + o * blk[k], size_t(blk[k]) * sizeof(float));
       at += blk[k];
@@ -941,13 +941,13 @@ Kernel buildSplit(const Value& n, Tensor* x, const std::vector<Tensor*>& out) {
   for (int64_t d = 0; d < axis; ++d) outer *= x->shape[size_t(d)];
   const int64_t iblk = int64_t(x->numel()) / std::max<int64_t>(1, outer);
   return [=] {
-    const float* X = x->data.data();
+    const float* X = x->ptr();
     int64_t at = 0;
     for (Tensor* t : out) {
       if (!t) continue;
       const int64_t b = int64_t(t->numel()) / std::max<int64_t>(1, outer);
       for (int64_t o = 0; o < outer; ++o)
-        std::memcpy(t->data.data() + o * b, X + o * iblk + at, size_t(b) * sizeof(float));
+        std::memcpy(t->ptr() + o * b, X + o * iblk + at, size_t(b) * sizeof(float));
       at += b;
     }
   };
@@ -958,8 +958,8 @@ Kernel buildSplit(const Value& n, Tensor* x, const std::vector<Tensor*>& out) {
 Kernel strided(Tensor* x, Tensor* y, int64_t base, const Shape& st) {
   const Shape out = y->shape;
   return [=] {
-    const float* X = x->data.data();
-    float* Y = y->data.data();
+    const float* X = x->ptr();
+    float* Y = y->ptr();
     forEachBroadcast<1>(out, {st}, [&](int64_t dst, const std::array<int64_t, 1>& off, int64_t m,
                                        const std::array<int64_t, 1>& is) {
       const float* p = X + base + off[0];
@@ -995,11 +995,11 @@ Kernel buildExpand(Tensor* x, Tensor* y) { return strided(x, y, 0, bcastStrides(
 Kernel buildTile(Tensor* x, Tensor* y) {
   const Shape in = x->shape, out = y->shape, ist = stridesOf(in);
   return [=] {
-    const float* X = x->data.data();
-    float* Y = y->data.data();
+    const float* X = x->ptr();
+    float* Y = y->ptr();
     const size_t r = out.size();
     std::vector<int64_t> idx(r, 0);
-    const size_t total = y->data.size();
+    const size_t total = y->numel();
     for (size_t q = 0; q < total; ++q) {
       int64_t off = 0;
       for (size_t d = 0; d < r; ++d) off += (idx[d] % in[d]) * ist[d];
@@ -1021,12 +1021,12 @@ Kernel buildGather(const Value& n, Tensor* x, Tensor* ind, Tensor* y) {
   }
   const int64_t dim = x->shape[size_t(axis)];
   return [=] {
-    const float* X = x->data.data();
-    float* Y = y->data.data();
-    const size_t ni = ind->data.size();
+    const float* X = x->ptr();
+    float* Y = y->ptr();
+    const size_t ni = ind->numel();
     for (int64_t o = 0; o < outer; ++o)
       for (size_t k = 0; k < ni; ++k) {
-        int64_t i = int64_t(ind->data[k]);
+        int64_t i = int64_t(ind->ptr()[k]);
         if (i < 0) i += dim;
         if (i < 0 || i >= dim) fail("Gather: index out of range");
         std::memcpy(Y + (o * int64_t(ni) + int64_t(k)) * inner, X + (o * dim + i) * inner, size_t(inner) * sizeof(float));
@@ -1039,16 +1039,16 @@ Kernel buildGatherElements(const Value& n, Tensor* x, Tensor* ind, Tensor* y) {
   const Shape ist = stridesOf(x->shape), ost = stridesOf(y->shape);
   const int64_t dim = x->shape[size_t(axis)];
   return [=] {
-    const float* X = x->data.data();
-    float* Y = y->data.data();
-    const size_t total = y->data.size(), r = ost.size();
+    const float* X = x->ptr();
+    float* Y = y->ptr();
+    const size_t total = y->numel(), r = ost.size();
     for (size_t q = 0; q < total; ++q) {
       int64_t rem = int64_t(q), off = 0;
       for (size_t d = 0; d < r; ++d) {
         const int64_t i = rem / ost[d];
         rem %= ost[d];
         if (int64_t(d) == axis) {
-          int64_t v = int64_t(ind->data[q]);
+          int64_t v = int64_t(ind->ptr()[q]);
           if (v < 0) v += dim;
           off += v * ist[d];
         } else {
@@ -1067,10 +1067,10 @@ Kernel buildPad(const Value& n, Tensor* x, Tensor* y) {
   const Shape in = x->shape, out = y->shape, ist = stridesOf(in);
   const size_t r = in.size();
   return [=] {
-    const float* X = x->data.data();
-    float* Y = y->data.data();
+    const float* X = x->ptr();
+    float* Y = y->ptr();
     std::vector<int64_t> idx(r, 0);
-    const size_t total = y->data.size();
+    const size_t total = y->numel();
     for (size_t q = 0; q < total; ++q) {
       int64_t off = 0;
       bool outside = false;
@@ -1191,16 +1191,27 @@ Kernel buildResize(const Value& n, Tensor* x, Tensor* y) {
   const Taps ty = resizeTaps(mode, ctm, nearest, a, excl, r >= 2 ? scales[r - 2] : 1.f, H, OH);
   const Taps tx = resizeTaps(mode, ctm, nearest, a, excl, scales[r - 1], W, OW);
   const int64_t planes = int64_t(x->numel()) / std::max<int64_t>(1, H * W);
+  bool one_tap = ty.n == 1 && tx.n == 1;
+  for (size_t k = 0; one_tap && k < ty.w.size(); ++k) one_tap = ty.w[k] == 1.f;
+  for (size_t k = 0; one_tap && k < tx.w.size(); ++k) one_tap = tx.w[k] == 1.f;
   return [=] {
-    const float* X = x->data.data();
-    float* Y = y->data.data();
+    const float* X = x->ptr();
+    float* Y = y->ptr();
     parallelFor(planes, [&](int64_t bb, int64_t ee) {
-      std::vector<float> rows(size_t(ty.n) * size_t(OW));
       for (int64_t p = bb; p < ee; ++p) {
         const float* xp = X + p * H * W;
         float* yp = Y + p * OH * OW;
         for (int64_t oy = 0; oy < OH; ++oy) {
           float* q = yp + oy * OW;
+          if (one_tap) {  // nearest: a gather of one row
+            const float* row = xp + ty.idx[size_t(oy)] * W;
+            if (oy > 0 && ty.idx[size_t(oy)] == ty.idx[size_t(oy - 1)]) {
+              std::memcpy(q, q - OW, size_t(OW) * sizeof(float));
+              continue;
+            }
+            for (int64_t ox = 0; ox < OW; ++ox) q[ox] = row[tx.idx[size_t(ox)]];
+            continue;
+          }
           for (int64_t ox = 0; ox < OW; ++ox) {
             float s = 0;
             for (int i = 0; i < ty.n; ++i) {
@@ -1223,8 +1234,8 @@ Kernel buildDepthSpace(const std::string& op, const Value& n, Tensor* x, Tensor*
   const bool d2s = op == "DepthToSpace";
   const Shape in = x->shape, out = y->shape;
   return [=] {
-    const float* X = x->data.data();
-    float* Y = y->data.data();
+    const float* X = x->ptr();
+    float* Y = y->ptr();
     if (d2s) {
       const int64_t N = in[0], C = in[1], H = in[2], W = in[3], Co = C / (b * b);
       for (int64_t nn = 0; nn < N; ++nn)
@@ -1254,8 +1265,8 @@ Kernel buildCumSum(const Value& n, Tensor* x, Tensor* y) {
   around(x->shape, n["axis"].asInt(), false, outer, len, inner);
   const bool ex = n["exclusive"].asInt() != 0, rev = n["reverse"].asInt() != 0;
   return [=] {
-    const float* X = x->data.data();
-    float* Y = y->data.data();
+    const float* X = x->ptr();
+    float* Y = y->ptr();
     for (int64_t o = 0; o < outer; ++o)
       for (int64_t i = 0; i < inner; ++i) {
         double s = 0;
@@ -1284,7 +1295,7 @@ Kernel buildTrilu(const Value& n, Tensor* x, Tensor* y) {
       for (int64_t i = 0; i < R; ++i)
         for (int64_t j = 0; j < C; ++j) {
           const bool keep = upper ? j - i >= k : j - i <= k;
-          y->data[size_t((m * R + i) * C + j)] = keep ? x->data[size_t((m * R + i) * C + j)] : 0.f;
+          y->ptr()[size_t((m * R + i) * C + j)] = keep ? x->ptr()[size_t((m * R + i) * C + j)] : 0.f;
         }
   };
 }
@@ -1298,9 +1309,9 @@ Kernel buildGridSample(const Value& n, Tensor* x, Tensor* grid, Tensor* y) {
   const bool nearest = mode == "nearest";
   if (!nearest && mode != "bilinear" && mode != "linear") fail("GridSample: mode " + mode);
   return [=] {
-    const float* X = x->data.data();
-    const float* G = grid->data.data();
-    float* Y = y->data.data();
+    const float* X = x->ptr();
+    const float* G = grid->ptr();
+    float* Y = y->ptr();
     auto unnorm = [ac](float v, int64_t len) {
       return ac ? (v + 1.f) / 2.f * float(len - 1) : ((v + 1.f) * float(len) - 1.f) / 2.f;
     };
@@ -1387,18 +1398,18 @@ Kernel buildRnn(const std::string& op, const Value& n, const std::vector<Tensor*
     std::vector<float> h(size_t(Bn * Hs)), c(size_t(Bn * Hs)), g(size_t(Bn * gates * Hs)), rg(size_t(Bn * gates * Hs));
     for (int d = 0; d < ndir; ++d) {
       const bool rev = dir == "reverse" || d == 1;
-      const float* w = Wt->data.data() + d * gates * Hs * I;
-      const float* r = R->data.data() + d * gates * Hs * Hs;
-      const float* wb = B ? B->data.data() + d * 2 * gates * Hs : nullptr;
+      const float* w = Wt->ptr() + d * gates * Hs * I;
+      const float* r = R->ptr() + d * gates * Hs * Hs;
+      const float* wb = B ? B->ptr() + d * 2 * gates * Hs : nullptr;
       const float* rb = wb ? wb + gates * Hs : nullptr;
       for (int64_t k = 0; k < Bn * Hs; ++k) {
-        h[size_t(k)] = h0 ? h0->data[size_t(d * Bn * Hs + k)] : 0.f;
-        c[size_t(k)] = c0 ? c0->data[size_t(d * Bn * Hs + k)] : 0.f;
+        h[size_t(k)] = h0 ? h0->ptr()[size_t(d * Bn * Hs + k)] : 0.f;
+        c[size_t(k)] = c0 ? c0->ptr()[size_t(d * Bn * Hs + k)] : 0.f;
       }
       const std::string* A = &acts[size_t(d * (op == "LSTM" ? 3 : op == "GRU" ? 2 : 1))];
       for (int64_t s = 0; s < T; ++s) {
         const int64_t t = rev ? T - 1 - s : s;
-        const float* xt = X->data.data() + t * Bn * I;
+        const float* xt = X->ptr() + t * Bn * I;
         for (int64_t b = 0; b < Bn; ++b)
           for (int64_t q = 0; q < gates * Hs; ++q) {
             float a = wb ? wb[q] : 0.f, ra = rb ? rb[q] : 0.f;
@@ -1450,10 +1461,10 @@ Kernel buildRnn(const std::string& op, const Value& n, const std::vector<Tensor*
             }
         if (Y)
           for (int64_t b = 0; b < Bn; ++b)
-            std::memcpy(Y->data.data() + ((t * ndir + d) * Bn + b) * Hs, &h[size_t(b * Hs)], size_t(Hs) * sizeof(float));
+            std::memcpy(Y->ptr() + ((t * ndir + d) * Bn + b) * Hs, &h[size_t(b * Hs)], size_t(Hs) * sizeof(float));
       }
-      if (Yh) std::memcpy(Yh->data.data() + d * Bn * Hs, h.data(), size_t(Bn * Hs) * sizeof(float));
-      if (Yc && op == "LSTM") std::memcpy(Yc->data.data() + d * Bn * Hs, c.data(), size_t(Bn * Hs) * sizeof(float));
+      if (Yh) std::memcpy(Yh->ptr() + d * Bn * Hs, h.data(), size_t(Bn * Hs) * sizeof(float));
+      if (Yc && op == "LSTM") std::memcpy(Yc->ptr() + d * Bn * Hs, c.data(), size_t(Bn * Hs) * sizeof(float));
     }
   };
 }
@@ -1461,18 +1472,30 @@ Kernel buildRnn(const std::string& op, const Value& n, const std::vector<Tensor*
 Kernel buildPreprocess(const Value& n, Tensor* x, Tensor* y) {
   const auto mean = n["mean"].floats(), stdv = n["std"].floats();
   const int64_t H = x->shape[1], W = x->shape[2], C = x->shape[3];
+  std::vector<float> inv(static_cast<size_t>(C));
+  for (int64_t c = 0; c < C; ++c) inv[size_t(c)] = 1.f / stdv[size_t(c)];
   return [=] {
-    float* Y = y->data.data();
-    std::vector<float> inv(static_cast<size_t>(C));
-    for (int64_t c = 0; c < C; ++c) inv[size_t(c)] = 1.f / stdv[size_t(c)];
+    float* Y = y->ptr();
+    const int64_t HW = H * W;
+    // In bands of pixels on the worker threads: one plane per channel.
     if (x->raw_f32) {
       const float* X = reinterpret_cast<const float*>(x->rawData());
-      for (int64_t p = 0; p < H * W; ++p)
-        for (int64_t c = 0; c < C; ++c) Y[c * H * W + p] = (X[p * C + c] - mean[size_t(c)]) * inv[size_t(c)];
+      parallelFor(HW, [&](int64_t a, int64_t e) {
+        for (int64_t c = 0; c < C; ++c) {
+          const float m = mean[size_t(c)], k = inv[size_t(c)];
+          float* o = Y + c * HW;
+          for (int64_t p = a; p < e; ++p) o[p] = (X[p * C + c] - m) * k;
+        }
+      }, 16384);
     } else {
       const uint8_t* X = x->rawData();
-      for (int64_t p = 0; p < H * W; ++p)
-        for (int64_t c = 0; c < C; ++c) Y[c * H * W + p] = (float(X[p * C + c]) - mean[size_t(c)]) * inv[size_t(c)];
+      parallelFor(HW, [&](int64_t a, int64_t e) {
+        for (int64_t c = 0; c < C; ++c) {
+          const float m = mean[size_t(c)], k = inv[size_t(c)];
+          float* o = Y + c * HW;
+          for (int64_t p = a; p < e; ++p) o[p] = (float(X[p * C + c]) - m) * k;
+        }
+      }, 16384);
     }
   };
 }

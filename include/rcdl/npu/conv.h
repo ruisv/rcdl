@@ -154,6 +154,9 @@ struct Requant {
   int32_t add_offset = 0;
   uint32_t bn_mul = 0, bn_shift = 14;
   int lut = 0;  // 0 none, 1 sigmoid, 2 SiLU
+  // int8 LeakyReLU in the BN stage (PReLU mode): a negative v becomes
+  // (v * prelu_mul) >> prelu_shift; 0 = not used.
+  uint32_t prelu_mul = 0, prelu_shift = 0;
 };
 
 class Conv2d {

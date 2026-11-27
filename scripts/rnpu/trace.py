@@ -29,6 +29,8 @@ def main(argv=None):
     ap.add_argument("--std")
     ap.add_argument("--input-type", default="u8")
     ap.add_argument("--plain-input", action="store_true")
+    ap.add_argument("--bgr", action="store_true")
+    ap.add_argument("--equalize", action="store_true", help="the model was compiled with --equalize")
     ap.add_argument("--warn", type=float, default=0.99)
     ap.add_argument("--all", action="store_true", help="print every tensor, not only the drops")
     args, _ = ap.parse_known_args(argv)
@@ -47,6 +49,9 @@ def main(argv=None):
     feeds = inputs.model_feed(raws)
     ir.probe(g, feeds)
     ir.simplify(g)
+    if args.equalize:  # its intermediate tensors are the equalized graph's
+        ir.equalize(g)
+        g.prune()
     vals = ir.run(g, feeds, all_outputs=True)
     worst = 1.0
     for n in g.nodes:

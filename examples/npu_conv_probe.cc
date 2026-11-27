@@ -105,6 +105,23 @@ const Case kCases[] = {
     {"dw3_48_4x8", 4, 8, 48, 48, 3, 1, 1, true, 100, 140, 90},
     {"dw3_16_4x96", 4, 96, 16, 16, 3, 1, 1, true, 100, 140, 90},
     {"dw3_64_4x96", 4, 96, 64, 64, 3, 1, 1, true, 100, 140, 90},
+    // OSNet's 16-channel depthwise layers (64x32), per channel.
+    {"dw3_16_64x32", 64, 32, 16, 16, 3, 1, 1, true, 100, 140, 90, false, 0, 0, 0, false, 1},
+    {"dw3_16_64x32_t", 64, 32, 16, 16, 3, 1, 1, true, 100, 140, 90},
+    {"dw3_32_64x32", 64, 32, 32, 32, 3, 1, 1, true, 100, 140, 90, false, 0, 0, 0, false, 1},
+    {"dw16s_8x32", 8, 32, 16, 16, 3, 1, 1, true, 100, 140, 90},
+    {"dw16s_16x32", 16, 32, 16, 16, 3, 1, 1, true, 100, 140, 90},
+    {"dw16s_32x32", 32, 32, 16, 16, 3, 1, 1, true, 100, 140, 90},
+    {"dw16s_48x32", 48, 32, 16, 16, 3, 1, 1, true, 100, 140, 90},
+    {"dw16s_56x32", 56, 32, 16, 16, 3, 1, 1, true, 100, 140, 90},
+    {"dw16s_63x32", 63, 32, 16, 16, 3, 1, 1, true, 100, 140, 90},
+    {"dw16s_64x16", 64, 16, 16, 16, 3, 1, 1, true, 100, 140, 90},
+    {"dw16s_64x8", 64, 8, 16, 16, 3, 1, 1, true, 100, 140, 90},
+    {"dw16s_128x16", 128, 16, 16, 16, 3, 1, 1, true, 100, 140, 90},
+    {"dw16s_32x64", 32, 64, 16, 16, 3, 1, 1, true, 100, 140, 90},
+    {"dw16s_64x32_p0", 64, 32, 16, 16, 3, 1, 0, true, 100, 140, 90},
+    {"dw16s_64x32_k1", 64, 32, 16, 16, 1, 1, 0, true, 100, 140, 90},
+    {"c16s_64x32", 64, 32, 16, 16, 3, 1, 1, false, 100, 140, 90},
     {"dw3_96_4x96", 4, 96, 96, 96, 3, 1, 1, true, 100, 140, 90},
     // Weights too big for one task (split by output channels) with an addend.
     {"add_1x1_1792_896", 15, 15, 1792, 896, 1, 1, 0, false, 100, 128, 90, false, 0, 0, 0, false, 0, false, 120},
@@ -174,6 +191,12 @@ const Case kCases[] = {
     {"lut_elu", 32, 32, 16, 32, 3, 1, 1, false, 90, 128, 20, false, 0, 0, 0, false, 0, false, 0, 10},
     {"lut_relu6", 32, 32, 16, 32, 3, 1, 1, false, 90, 128, 20, false, 0, 0, 0, false, 0, false, 0, 11},
     {"se_hardsigmoid_1x1", 1, 1, 48, 192, 1, 1, 0, false, 90, 128, 20, false, 0, 0, 0, false, 0, false, 0, 5},
+    {"lut_leaky_big", 32, 32, 16, 32, 3, 1, 1, false, 90, 128, 20, false, 0, 0, 0, false, 0, false, 0, 6, 16},
+    // LeakyReLU in the BN stage (PReLU mode): per channel, depthwise, wide.
+    {"leaky_pc", 32, 32, 16, 32, 3, 1, 1, false, 90, 128, 20, false, 0, 0, 0, false, 1, false, 0, 6},
+    {"leaky_dw", 32, 32, 64, 64, 3, 1, 1, true, 90, 128, 20, false, 0, 0, 0, false, 1, false, 0, 6},
+    {"leaky_1x1_256", 20, 20, 256, 128, 1, 1, 0, false, 110, 128, 60, false, 0, 0, 0, false, 1, false, 0, 6},
+    {"lut_silu_big", 32, 32, 16, 32, 3, 1, 1, false, 90, 128, 20, false, 0, 0, 0, false, 0, false, 0, 3, 16},
     {"se_sigmoid_1x1", 1, 1, 48, 192, 1, 1, 0, false, 90, 128, 20, false, 0, 0, 0, false, 0, false, 0, 2},
     {"pc_silu_3x3", 32, 32, 32, 64, 3, 1, 1, false, 90, 128, 20, false, 0, 0, 0, false, 1, false, 0, 3},
     {"pc_silu_big", 32, 32, 32, 64, 3, 1, 1, false, 90, 128, 20, false, 0, 0, 0, false, 1, false, 0, 3, 6},
@@ -591,10 +614,10 @@ bool runCase(const Device& dev, const Case& cs, int core, int iters, bool dump, 
   // round-half-up shift (each reference becomes two). Then the addend, with
   // a floor or a round-half-up converter, and the ReLU.
   // (A lookup-table layer always takes the per-channel multiplier.)
-  if (!cs.perch && !cs.act)
+  if (rq.mul.empty())
     for (Ref& r : refs)
       for (auto& v : r.acc) v >>= rq.truncate;
-  if (cs.perch || cs.act) {
+  if (!rq.mul.empty()) {
     std::vector<Ref> split;
     for (const Ref& r : refs)
       for (int rounded = 0; rounded < 2; ++rounded) {
@@ -633,7 +656,21 @@ bool runCase(const Device& dev, const Case& cs, int core, int iters, bool dump, 
   if (cs.relu)
     for (Ref& r : refs)
       for (auto& v : r.acc) v = std::max<int64_t>(v, 0);
-  if (cs.act) {
+  if (cs.act && rq.prelu_mul) {
+    // int8 PReLU in the BN stage: negatives times prelu_mul >> prelu_shift,
+    // floor or half up.
+    std::vector<Ref> split;
+    for (const Ref& r : refs)
+      for (int bnr = 0; bnr < 2; ++bnr) {
+        Ref o{r.name + (bnr ? "+prelu-round" : "+prelu-floor"), r.acc};
+        for (auto& v : o.acc)
+          if (v < 0)
+            v = (v * int64_t(rq.prelu_mul) + (bnr && rq.prelu_shift ? int64_t(1) << (rq.prelu_shift - 1) : 0)) >>
+                rq.prelu_shift;
+        split.push_back(std::move(o));
+      }
+    refs = std::move(split);
+  } else if (cs.act) {
     // BN multiply (floor / half up), table interpolation (floor / half up),
     // and the table output saturated to int16 or not.
     const rcdl::npu::LutTable& T = conv.lutTable();

@@ -491,8 +491,120 @@ def simplify(g):
     fold(g)
     fold_batchnorm(g)
     fold_affine(g)
+    cascade_maxpools(g)
     g.prune()
     g.toposort()
+
+
+def _same_maxpool(n):
+    """The kernel of a stride-1 square MaxPool padded to keep the size
+    ((k - 1) / 2 on every side), else None."""
+    if n.op != "MaxPool" or len(n.outputs) != 1 or n.attr("ceil_mode", 0) or \
+            n.attr("auto_pad", "NOTSET") != "NOTSET" or list(n.attr("dilations", [1, 1])) != [1, 1]:
+        return None
+    k = list(n.attr("kernel_shape", []))
+    if len(k) != 2 or k[0] != k[1] or k[0] % 2 == 0 or list(n.attr("strides", [1, 1])) != [1, 1]:
+        return None
+    if list(n.attr("pads", [0] * 4)) != [(k[0] - 1) // 2] * 4:
+        return None
+    return k[0]
+
+
+def cascade_maxpools(g, kmax=5):
+    """A stride-1 'same' MaxPool of kernel k > kmax becomes a chain of
+    pools of kmax at most (max over a window of a max over windows: exact,
+    padding being -inf at every step), from the output of a smaller one on
+    the same input where there is one (YOLOv5 / YOLOP's SPP: 5, 9, 13 is
+    SPPF's 5, 5, 5). The NPU's pooling hangs on 13 x 13."""
+    prod = g.producers()
+    by_input = collections.defaultdict(list)
+    for n in g.nodes:
+        k = _same_maxpool(n)
+        if k is not None:
+            by_input[n.inputs[0]].append((k, n))
+    new_nodes = {}
+    for x, pools in by_input.items():
+        pools.sort(key=lambda kn: kn[0])
+        done = []  # (kernel, output) computed so far on this input
+        for k, n in pools:
+            if k <= kmax:
+                done.append((k, n.outputs[0]))
+                continue
+            base = max(((kd, o) for kd, o in done if kd <= k), default=(1, x))
+            rest = k - base[0]  # the window still to grow, an even number
+            src, chain = base[1], []
+            while rest > 0:
+                step = min(kmax - 1, rest)
+                last = rest == step
+                out = n.outputs[0] if last else g.fresh(n.outputs[0] + ":pool")
+                if not last:
+                    g.shape[out] = list(g.shape[x])
+                    if x in g.dtype:
+                        g.dtype[out] = g.dtype[x]
+                chain.append(Node("MaxPool", [src], [out], {"kernel_shape": [step + 1] * 2, "strides": [1, 1],
+                                                            "pads": [step // 2] * 4},
+                                  name=f"{n.name or n.outputs[0]}:pool{len(chain)}"))
+                src, rest = out, rest - step
+            new_nodes[id(n)] = chain
+            done.append((k, n.outputs[0]))
+    if new_nodes:
+        g.nodes = [m for n in g.nodes for m in new_nodes.get(id(n), [n])]
+
+
+def equalize(g, iters=4):
+    """Cross-layer equalization (Nagel et al., "Data-free quantization",
+    2019) for int8: in Conv -> [ReLU | LeakyReLU] -> Conv, output channel c
+    of the first scaled by 1/s_c and input channel c of the second by s_c,
+    s_c = sqrt(r1_c / r2_c) from the two weight ranges. Exact in float (the
+    activations are positively homogeneous); per-tensor int8 then no longer
+    has to share one step between a channel of range 5 and one of 0.05 that
+    the next layer multiplies by 60 (RetinaFace's depthwise convolutions
+    after BatchNormalization folding)."""
+    for _ in range(iters):
+        prod, cons = g.producers(), g.consumers()
+        for n2 in g.nodes:
+            if n2.op != "Conv" or not g.is_const(n2.inputs[1]):
+                continue
+            x = n2.inputs[0]
+            a = prod.get(x)
+            act = None
+            if a is not None and a.op in ("Relu", "LeakyRelu") and len(cons.get(x, [])) == 1 and x not in g.outputs:
+                act, y = a, a.inputs[0]
+            else:
+                y = x
+            n1 = prod.get(y)
+            if n1 is None or n1.op != "Conv" or len(cons.get(y, [])) != 1 or y in g.outputs or \
+                    not g.is_const(n1.inputs[1]) or (len(n1.inputs) > 2 and n1.inputs[2] and not g.is_const(n1.inputs[2])):
+                continue
+            if n1.attr("group", 1) not in (1, np.shape(g.consts[n1.inputs[1]])[0]):
+                continue
+            w1 = np.asarray(g.consts[n1.inputs[1]], np.float64)
+            w2 = np.asarray(g.consts[n2.inputs[1]], np.float64)
+            O = w1.shape[0]
+            g2 = n2.attr("group", 1)
+            if g2 == 1 and w2.shape[1] == O:
+                r2 = np.abs(w2).transpose(1, 0, 2, 3).reshape(O, -1).max(1)
+            elif g2 == O and w2.shape[0] == O and w2.shape[1] == 1:
+                r2 = np.abs(w2).reshape(O, -1).max(1)
+            else:
+                continue
+            r1 = np.abs(w1).reshape(O, -1).max(1)
+            ok = (r1 > 0) & (r2 > 0)
+            sc = np.ones(O)
+            sc[ok] = np.sqrt(r1[ok] / r2[ok])
+            sc = np.clip(sc, 1e-3, 1e3)
+            b1 = np.asarray(g.consts[n1.inputs[2]], np.float64).reshape(-1) if len(n1.inputs) > 2 and n1.inputs[2] \
+                else np.zeros(O)
+            w1n = w1 / sc.reshape(-1, 1, 1, 1)
+            b1n = b1 / sc
+            if g2 == 1:
+                w2n = w2 * sc.reshape(1, -1, 1, 1)
+            else:
+                w2n = w2 * sc.reshape(-1, 1, 1, 1)
+            k1, kb, k2 = g.fresh(n1.inputs[1] + ":cle"), g.fresh(y + ":cle_b"), g.fresh(n2.inputs[1] + ":cle")
+            g.consts[k1], g.consts[kb], g.consts[k2] = w1n.astype(np.float32), b1n.astype(np.float32), w2n.astype(np.float32)
+            n1.inputs = [n1.inputs[0], k1, kb]
+            n2.inputs = [n2.inputs[0], k2] + n2.inputs[2:]
 
 
 def lower_forms(g):

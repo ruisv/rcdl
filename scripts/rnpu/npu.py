@@ -221,13 +221,34 @@ def _weights_q(plan, wname, w, bias=None, xs=None):
     return (q + 128).astype(np.uint8), s, np.full(o, 128, np.int64)
 
 
-def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False):
+def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False, big=()):
     """Decides which ONNX nodes become NPU nodes. Returns the Plan. With
     fp16, the float path: convolutions with ReLU, LeakyReLU or PReLU (the
     lookup table, the fused addend and the DPU-only operators are int8 only
     so far), and views; everything else on the CPU."""
     P = Plan(g, ranges, act_q, wq, pixel_input, fp16)
     atom = 8 if fp16 else 16  # channels per 16-byte atom
+    # --float-outputs: the convolutions that make a graph output (through
+    # reshapes / concats / activations only) stay on the CPU in float32, so
+    # no output passes an int8 quantization (what a hybrid build keeps in
+    # float: the heads that the decoders threshold).
+    head = set()
+    if float_outputs and not fp16:
+        prod0 = g.producers()
+        passthru = {"Concat", "Reshape", "Transpose", "Sigmoid", "Flatten", "Squeeze", "Unsqueeze", "Mul", "Add",
+                    "Slice", "Split"}
+        stack = list(g.outputs)
+        seen = set()
+        while stack:
+            t = stack.pop()
+            if t in seen or t not in prod0:
+                continue
+            seen.add(t)
+            n = prod0[t]
+            if n.op == "Conv":
+                head.add(id(n))
+            elif n.op in passthru:
+                stack.extend(i for i in n.inputs if i and i not in g.consts)
     prod, cons = g.producers(), g.consumers()
     order = {id(n): i for i, n in enumerate(g.nodes)}
     outputs = set(g.outputs)
@@ -292,6 +313,12 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False):
         if id(n) in taken:
             continue
         conv = None
+        if id(n) in head:
+            continue
+        # fp16: values the sample run took past half of fp16's range stay on
+        # the CPU in float32 (PP-OCRv4's recognizer reaches -95272 in its neck).
+        if big and any(t in big for t in list(n.inputs) + list(n.outputs) if t):
+            continue
         if n.op == "Conv" and len(g.shape[n.inputs[0]]) == 4 and g.is_const(n.inputs[1]) and \
                 (len(n.inputs) < 3 or not n.inputs[2] or g.is_const(n.inputs[2])):
             w = g.consts[n.inputs[1]]
@@ -330,7 +357,8 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False):
                         pads=[0, 0, 0, 0], dw=False, pix=False)
         elif n.op == "GlobalAveragePool" and is_act4(n.inputs[0]):
             C, H, W = chw(g.shape[n.inputs[0]])
-            if H <= 16 and W <= 16 and C >= 2:
+            # The whole map in the buffer at once: a window of all H rows.
+            if H <= 16 and W <= 16 and (C >= 2 or fp16) and fits_cbuf(C, W, H, W, 0, C, fp16, True):
                 conv = dict(gap=True, kh=H, kw=W, sh=1, sw=1, pads=[0, 0, 0, 0], dw=True, pix=False, b=None)
         if conv is None:
             continue

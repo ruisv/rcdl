@@ -7,6 +7,45 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Added
+- **Open NPU backend: every model in the registry runs without librknnrt.**
+  All 47 models `scripts/fetch_models.sh` lists compile with `scripts/rnpu`
+  and run through `Engine` on the open backend (`RCDL_OPEN_NPU=1` swaps each
+  `.rknn` for the `.rnpu` beside it): the int8 detectors, segmenters, pose,
+  OCR and super-resolution models, the fp16 ones, the ViT / SAM / SigLIP /
+  Depth-Anything transformers, NeuFlow and every speech graph. Against the
+  float model each is at least as close as librknnrt's own build on the same
+  input (fp16 and CPU graphs at cosine 0.9999 or better; YOLOP int8, for
+  one, 0.9952 on its drivable-area mask against librknnrt's 0.9932).
+  On an RK3588S board (vendor kernel 6.1.118, rknpu 0.9.8) the whole board
+  test suite passes on the open backend as it does on librknnrt 2.3.2: 746
+  passed, 8 skipped, each way. Where an int8 build cannot match the float
+  model the model ships as fp16 (RetinaFace) or keeps the layer on the CPU.
+  What it took:
+  - fp16 convolutions over channels whose row no longer fits one convolution
+    buffer line (2048 64-byte entries: a 1x1 over 1024 channels, 80 wide)
+    run in column bands, as the vendor runtime does; they were silently
+    wrong.
+  - Weights streamed through the convolution buffer are no longer shared
+    across the three cores (the result changed from run to run).
+  - A task of more than 52 input rows (a narrow 16-channel map fits 64 in a
+    bank) wrapped the convolution buffer's row ring (FEATURE_GRAINS): its
+    first output rows came out wrong, differently each run. The ring now
+    holds the task's rows and the kernel's, as the vendor runtime sets it.
+  - A max pool larger than 5x5 at stride 1 compiles to a cascade of 5x5
+    pools, exactly equal (YOLOP's 13x13 pool hung the NPU).
+  - int8 LeakyReLU runs in the DPU's BN stage as a PReLU, bit-exact, in
+    place of the lookup table.
+  - Memory: the CPU tensors share one arena by lifetime and constants stay
+    where the file put them (the Paraformer encoder's load drops from
+    3.4 GB to 0.6 GB), and a layer allocates buffers of its own only when it
+    runs unbound (a 640x640 layer held 13-50 MB of NPU memory it never used).
+  - The compiler gains `--equalize` (cross-layer equalization), `--float-outputs`,
+    `.npz` samples for models with several inputs, and keeps on the CPU any
+    fp16 tensor the sample drives past half of fp16's range.
+  - `Engine` shows an int8 model's float input as uint8 unless it is in
+    `float_inputs`, as librknnrt does, and names inputs as the ONNX model does.
+  - Debugging: `RCDL_NPU_POISON=1` fills the CPU arena with NaN before each
+    run and names the first operator that reads what it never wrote.
 - **Open NPU backend: any ONNX model, compiled by RCDL's own compiler and
   run as a graph of NPU segments and CPU operators.** `scripts/rnpu`
   (`PYTHONPATH=scripts python3 -m rnpu model.onnx out.rnpu ...`) fixes the
