@@ -21,8 +21,10 @@ namespace rcdl::npu {
 class Network {
  public:
   /// Loads an .rnpu file and builds every layer for NPU core `core`, or with
-  /// kAllCores for all three: each layer split in row bands, one per core,
-  /// and run as one job of the three cores, the jobs queued back to back.
+  /// kAllCores for all three: each layer split across the cores (bands of
+  /// rows, or groups of output channels or surfaces), the whole network one
+  /// job of the three cores that keep in step among themselves
+  /// (TaskCommands::share).
   /// With `fuse`, a max pool that alone reads a convolution's output runs in
   /// that convolution's task (on the output as it leaves the DPU) whenever
   /// the convolution fits in one task on one core.

@@ -6,6 +6,7 @@
 
 #include "lut.h"
 #include "rcdl/core/status.h"
+#include "rcdl/npu/conv.h"
 #include "rknpu_abi.h"
 
 namespace rcdl::npu {
@@ -23,6 +24,37 @@ TaskCommands auxTask(int fn, const Buffer& scratch) {
   t.enable_mask = 0x18;
   t.int_mask = abi::kIntDpu;
   return t;
+}
+
+/// A barrier: the same tiny convolution (one 16-channel pixel, 1x1) on
+/// each core, its weights shared, in buffers of its own.
+std::vector<TaskCommands> barrierTasks(const Device& dev, Chain& c) {
+  Conv2dDesc d;
+  d.in_h = d.in_w = 1;
+  d.in_c = d.out_c = 16;
+  d.kernel_h = d.kernel_w = 1;
+  d.input = d.weight = d.output = {1.0f, 128};
+  const std::vector<uint8_t> w(16 * 16, 128);
+  std::vector<TaskCommands> out;
+  for (int core = 0; core < 3; ++core) {
+    auto conv = std::make_shared<Conv2d>(dev, d, w.data(), nullptr, 0);
+    TaskCommands t = conv->commands().at(0);
+    c.keep.push_back(conv);
+    t.core = core;
+    t.share = kShareWeights;
+    out.push_back(std::move(t));
+  }
+  return out;
+}
+
+/// Whether every core runs shared tasks in the step, and nothing else.
+bool sharedStep(const std::vector<TaskCommands>& step) {
+  bool core_has[3] = {false, false, false};
+  for (const TaskCommands& t : step) {
+    if (t.share == kShareNone || t.dpu_operand) return false;
+    core_has[t.core] = true;
+  }
+  return core_has[0] && core_has[1] && core_has[2];
 }
 
 /// One core's list: the tasks, a table load before every task that needs
@@ -70,14 +102,15 @@ void layout(const Device& dev, uint32_t mask, const std::vector<std::vector<Task
     for (size_t i = 0; i < chain.size(); ++i, ++d) {
       std::vector<uint64_t> words = chain[i].words;
       const size_t sz = words.size();
-      if (chain[i].sync) {
+      if (chain[i].share != kShareNone) {
         bool found = false;
+        const uint32_t bits = chain[i].share == kShareWeights ? 0x20000000u : 0x50000000u;
         for (uint64_t& w : words)
           if ((w >> 48) == 0x0201 && (w & 0xffff) == 0x1010) {
-            w |= uint64_t(0x20000000u) << 16;
+            w |= uint64_t(bits) << 16;
             found = true;
           }
-        if (!found) throw Error(-1, "RCDL npu: a synchronising task must be a convolution");
+        if (!found) throw Error(-1, "RCDL npu: a shared task must be a convolution");
       }
       const size_t next_off = off + alignUp(sz * 8, 64);
       if (i + 1 < chain.size()) {
@@ -131,7 +164,7 @@ Chain buildChain(const Device& dev, uint32_t core_mask, const std::vector<TaskCo
   return c;
 }
 
-Chain buildSteps(const Device& dev, const std::vector<std::vector<TaskCommands>>& steps) {
+Chain buildSteps(const Device& dev, const std::vector<std::vector<TaskCommands>>& steps, bool one_job) {
   if (steps.empty()) throw Error(-1, "RCDL npu: a program needs at least one step");
   Chain c;
   for (int core = 0; core < 3; ++core) {
@@ -144,22 +177,57 @@ Chain buildSteps(const Device& dev, const std::vector<std::vector<TaskCommands>>
   std::vector<std::vector<TaskCommands>> chains;
   // Where each given task landed: (chain, position), in the given order.
   std::vector<std::pair<size_t, size_t>> where;
-  for (const auto& step : steps) {
+  for (size_t si = 0; si < steps.size(); ++si) {
+    const auto& step = steps[si];
     std::vector<const TaskCommands*> per[3];
     for (const TaskCommands& t : step) {
       if (t.core < 0 || t.core > 2) throw Error(-1, "RCDL npu: a task's core must be 0, 1 or 2");
       per[t.core].push_back(&t);
     }
+    // In one job, a step that is not shared convolutions on every core
+    // waits behind a barrier for what the cores did before (the first step
+    // has nothing before it).
+    std::vector<TaskCommands> barrier;
+    if (one_job && si > 0 && !sharedStep(step)) barrier = barrierTasks(dev, c);
     std::vector<std::pair<size_t, size_t>> pos[3];
     for (int core = 0; core < 3; ++core) {
       std::vector<size_t> given;
-      std::vector<TaskCommands> chain = withLoads(per[core], loaded[core], *c.scratch[size_t(core)], given);
-      if (chain.empty()) chain.push_back(auxTask(kLutNone, *c.scratch[size_t(core)]));
+      std::vector<TaskCommands> chain;
+      if (!barrier.empty()) chain.push_back(barrier[size_t(core)]);
+      std::vector<TaskCommands> rest = withLoads(per[core], loaded[core], *c.scratch[size_t(core)], given);
+      for (size_t& g : given) g += chain.size();
+      chain.insert(chain.end(), rest.begin(), rest.end());
+      if (chain.empty() && !one_job) chain.push_back(auxTask(kLutNone, *c.scratch[size_t(core)]));
       for (size_t g : given) pos[core].push_back({chains.size(), g});
       chains.push_back(std::move(chain));
     }
     size_t next[3] = {0, 0, 0};
     for (const TaskCommands& t : step) where.push_back(pos[t.core][next[t.core]++]);
+  }
+  if (one_job) {
+    // One chain per core: the steps back to back.
+    std::vector<std::vector<TaskCommands>> joined(3);
+    std::vector<size_t> base(chains.size());
+    for (size_t k = 0; k < chains.size(); ++k) {
+      auto& j = joined[k % 3];
+      base[k] = j.size();
+      j.insert(j.end(), chains[k].begin(), chains[k].end());
+    }
+    for (int core = 0; core < 3; ++core) {
+      if (joined[size_t(core)].empty()) joined[size_t(core)].push_back(auxTask(kLutNone, *c.scratch[size_t(core)]));
+      if (joined[size_t(core)].size() > 4095) throw Error(-1, "RCDL npu: more than 4095 tasks on one core in a job");
+    }
+    std::vector<uint32_t> first;
+    std::vector<std::vector<size_t>> offsets;
+    layout(dev, 7, joined, c, first, offsets);
+    Chain::Job j;
+    for (int core = 0; core < 3; ++core) {
+      j.start[core] = first[size_t(core)];
+      j.count[core] = uint32_t(joined[size_t(core)].size());
+    }
+    c.jobs.push_back(j);
+    for (const auto& [chain, i] : where) c.list_offset.push_back(offsets[chain % 3][base[chain] + i]);
+    return c;
   }
   std::vector<uint32_t> first;
   std::vector<std::vector<size_t>> offsets;
@@ -216,7 +284,7 @@ void Program::append(const std::vector<TaskCommands>& tasks) {
 
 void Program::compile() {
   if (p_->steps.empty()) throw Error(-1, "RCDL npu: an empty program");
-  p_->chain = p_->core == kAllCores ? detail::buildSteps(p_->dev, p_->steps)
+  p_->chain = p_->core == kAllCores ? detail::buildSteps(p_->dev, p_->steps, true)
                                     : detail::buildChain(p_->dev, coreMaskOf(p_->core), p_->steps[0]);
   p_->compiled = true;
 }

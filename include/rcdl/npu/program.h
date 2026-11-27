@@ -23,6 +23,9 @@ inline constexpr int kAllCores = 3;
 /// The core mask a layer built for `core` (0, 1, 2 or kAllCores) uses.
 inline uint32_t coreMaskOf(int core) { return core == kAllCores ? 7u : 1u << core; }
 
+/// TaskCommands::share.
+enum : int { kShareNone = 0, kShareWeights = 1, kShareInput = 2 };
+
 /// One NPU task: its register-command words, ending in the 4-word PC tail
 /// (next-task address, fetch amount, version word, operation enable), and
 /// the hardware blocks it runs and waits for.
@@ -36,15 +39,21 @@ struct TaskCommands {
   /// The core that runs the task when its layer is split across all three
   /// (0, 1 or 2; ignored on one core).
   int core = 0;
-  /// A convolution task that synchronises the three cores in a job
-  /// (CNA_CONV_CON2 bit 29, which the vendor runtime sets on every
-  /// convolution of a job spanning many layers). Measured: once a core has
-  /// finished its k-th such task, its next task waits until every core has
-  /// finished its own k-th; each core must reach the same number of them;
-  /// and core 0 must be the last to finish -- when it finishes first, the
-  /// others never resume. Program does not use it (it cannot promise core 0
-  /// finishes last); npu_layer_probe checks the behaviour.
-  bool sync = false;
+  /// A convolution task whose operand core 0 fetches for all three cores
+  /// (CNA_CONV_CON2 bits 28..30, measured): kShareWeights (0x20) gives
+  /// cores 1 and 2 core 0's weights, kShareInput (0x50) its input. The
+  /// cores' k-th shared tasks of a job run together: none goes past it
+  /// before every core has reached its own, its input reads included -- a
+  /// barrier. Every core must reach the same number of shared tasks, each
+  /// needing exactly the operand core 0 fetches (one that waits for more
+  /// hangs the job). The vendor runtime shares the weights of a convolution
+  /// split by rows and the input of one split by output channels.
+  int share = 0;
+  /// The task's DPU reads an operand from memory (a fused addend). Its read
+  /// DMA does not wait at a shared task's barrier (measured: a core read
+  /// addend rows another core had not yet written), so in one job such a
+  /// task waits behind a barrier of its own.
+  bool dpu_operand = false;
 };
 
 class Program {
@@ -90,14 +99,19 @@ struct Chain {
   struct Job {
     uint32_t start[3], count[3];  // per core: descriptors [start, start + count)
   };
-  std::vector<Job> jobs;  // all cores: one per step; empty on one core
+  std::vector<Job> jobs;  // all cores: the jobs, in order; empty on one core
+  std::vector<std::shared_ptr<void>> keep;  // what the chain's own tasks use (barrier convolutions)
 };
 /// One core: the tasks as one chain.
 Chain buildChain(const Device& dev, uint32_t core_mask, const std::vector<TaskCommands>& tasks);
-/// All three cores: one job per step, core c running the step's tasks whose
-/// `core` is c (a no-op when it has none). list_offset follows the steps'
-/// tasks in order.
-Chain buildSteps(const Device& dev, const std::vector<std::vector<TaskCommands>>& steps);
+/// All three cores: core c runs each step's tasks whose `core` is c. With
+/// `one_job`, every step in one job: a step of shared convolutions
+/// (TaskCommands::share) on every core waits for the step before by
+/// itself, any other step behind a barrier of its own (a tiny shared
+/// convolution on each core). Otherwise one job per step, each started by
+/// the driver once all three cores are free (a core with nothing to do
+/// runs a no-op). list_offset follows the steps' tasks in order.
+Chain buildSteps(const Device& dev, const std::vector<std::vector<TaskCommands>>& steps, bool one_job = false);
 /// Submits a chain built for `core` (0..2 or kAllCores); returns the
 /// driver's hardware time in nanoseconds.
 int64_t runChain(const Device& dev, const Chain& chain, int core);

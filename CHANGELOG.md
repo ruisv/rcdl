@@ -148,6 +148,40 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   librknnrt runs it as 50. NPU time is 12.6 ms per image against
   librknnrt's 16.1–19.3 ms (RK3588S, NPU core 0 at 1 GHz, CPU governor
   `performance`).
+- **Open NPU backend: the three NPU cores share operands and keep in step
+  in hardware; a whole network runs as one job. YOLOv8n in 4.7 ms, ResNet18
+  in 1.45 ms on three cores.**
+  - CNA_CONV_CON2 bits 28..30 (reserved in the register database) make core
+    0 fetch an operand for all three cores (measured). The value 0x20 shares
+    the weights: cores 1 and 2 pointed at all-zero weights still compute
+    exactly. The value 0x50 shares the input.
+  - A convolution split by rows now shares its weights, and one split by
+    output channels its input. Each core gets the same number of tasks, and
+    every core reads each shared operand once.
+  - The cores' k-th shared tasks run together: none goes past one before
+    every core has reached its own, input reads included. That barrier lets
+    a whole network run as one job of the three cores, with no return to the
+    driver between layers.
+  - Layers that cannot share wait behind a barrier of their own: a tiny
+    shared 1x1 convolution on each core. That covers additions, pools,
+    upsampling, and convolutions whose output cannot be split evenly. So do
+    convolutions with a fused addend: the DPU's read DMA does not wait at
+    the barrier, and a core read addend rows another core had not yet
+    written (5 runs in 1,000 on ResNet18 before this).
+  - The vendor runtime uses the same bits, with the same split rules. It
+    runs ResNet18's 19 middle convolutions as one job this way.
+  - Measured on an RK3588S board (rknpu 0.9.8, NPU at 1 GHz, CPU governor
+    `performance`):
+    - YOLOv8n drops from 5.8 ms to 4.69–4.80 ms. librknnrt's own three-core
+      mode takes 16.3 ms.
+    - ResNet18 drops from 1.82 ms to 1.44–1.46 ms. librknnrt's own
+      three-core mode takes 1.93–2.02 ms.
+  - Outputs are bit-identical to one core: 500 YOLOv8n images, 3,925
+    ResNet18 images, and every intermediate tensor over 4,000 ResNet18 and
+    300 YOLOv8n runs.
+  - `npu_layer_probe --core 3` checks both kinds of sharing and the barrier.
+  - A job that hangs can leak the driver's NPU address space. The test board
+    needed a reboot after deliberately hung experiments.
 - **Open NPU backend: weight-heavy convolutions split across the cores by
   output channels; ResNet18 on three cores in 1.82 ms, level with
   librknnrt's 1.79 ms.**
@@ -160,15 +194,6 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     output channels for layer3 and layer4.
   - Outputs stay bit-identical, on 3,925 ResNet18 images and on 500 YOLOv8n
     images (YOLOv8n's time does not change: 5.8 ms).
-  - `TaskCommands::sync` sets CNA_CONV_CON2 bit 29. The vendor runtime sets
-    that bit to run many layers as one job of the three cores. Measured:
-    - once a core has finished its k-th such task, its next task waits until
-      every core has finished its own k-th;
-    - each core must reach the same number of them;
-    - the job hangs when core 0 finishes its k-th first.
-
-    `Program` does not use it yet. `npu_layer_probe --core 3` checks the
-    barrier.
 - **Open NPU backend: every layer split across all three NPU cores; YOLOv8n
   in 5.8 ms, ResNet18 in 2.25 ms.** `kAllCores` (`--core 3` in the
   examples) builds a layer, a `Program` or a `Network` for all three cores.

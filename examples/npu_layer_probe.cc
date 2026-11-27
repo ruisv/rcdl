@@ -495,15 +495,15 @@ bool runLutChain(const Device& dev, int core) {
   return pass;
 }
 
-// The cores' barrier (TaskCommands::sync, CNA_CONV_CON2 bit 29) that lets a
-// whole network run as one job of the three cores. `seq` gives each core's
+// The cores' barrier (TaskCommands::share) that lets a whole network run as
+// one job of the three cores. `seq` gives each core's
 // tasks, cores separated by '|': A = a 40x40x64 3x3 convolution (one task),
 // B = a tiny convolution, C = a 1x1 convolution reading A's output (checked
 // against the CPU); a trailing 's' sets the bit. With `must` the reads must
 // all be exact; otherwise the line only reports (a control without a
-// barrier, whose reads are expected to come too early). Core 0 finishes its
-// marked task last in every sequence here: when it finishes first the job
-// hangs (TaskCommands::sync).
+// barrier, whose reads are expected to come too early). A marked task
+// shares its weights (kShareWeights): every core's marked tasks here are of
+// the same convolution, as sharing needs.
 bool runBarrier(const Device& dev, const std::string& seq, bool must) {
   std::mt19937 rng(5);
   Layer A, C, Bl;
@@ -538,19 +538,32 @@ bool runBarrier(const Device& dev, const std::string& seq, bool must) {
   A.conv->bindOutput(t_a.get());
   C.conv->bindInput(t_a.get());
   C.conv->bindOutput(t_c.get());
+  // C split across the cores (bands c0, c1, c2: weights shared), reading t_a.
+  auto C3 = std::make_unique<Conv2d>(dev, C.d, C.w.data(), C.b.data(), kAllCores);
+  auto t_c3 = std::make_unique<Buffer>(dev, C3->outputBytes(), Buffer::kCacheable, 7);
+  C3->bindInput(t_a.get());
+  C3->bindOutput(t_c3.get());
+  bool has_c3 = false;
   std::vector<TaskCommands> step;
   bool has_c = false;
   int core = 0;
   std::string tok;
   auto flush = [&]() {
     if (tok.empty()) return;
-    const bool sy = tok.size() > 1 && tok[1] == 's';
-    std::vector<TaskCommands> ts = tok[0] == 'A' ? A.conv->commands() : tok[0] == 'C' ? C.conv->commands()
-                                                                                       : Bl.conv->commands();
+    std::vector<TaskCommands> ts;
+    if (tok[0] == 'c') {  // band n of C split across the cores
+      const int bnd = tok[1] - '0';
+      for (auto& t : C3->commands())
+        if (t.core == bnd) ts.push_back(t);
+      has_c3 = true;
+    } else {
+      ts = tok[0] == 'A' ? A.conv->commands() : tok[0] == 'C' ? C.conv->commands() : Bl.conv->commands();
+    }
+    const bool sy = tok.back() == 's';
     if (tok[0] == 'C') has_c = true;
     for (auto& t : ts) {
       t.core = core;
-      t.sync = sy;
+      t.share = sy ? kShareWeights : kShareNone;
       step.push_back(t);
     }
     tok.clear();
@@ -565,13 +578,15 @@ bool runBarrier(const Device& dev, const std::string& seq, bool must) {
   flush();
   // One step as one job, the bits exactly as given.
   const detail::Chain chain = detail::buildSteps(dev, {step});
-  int bad = 0, ok = 0;
+  int bad = 0, ok = 0, bad3 = 0;
   std::string err;
   for (int run = 0; run < 5; ++run) {
     std::memset(t_a->data(), 0x11, t_a->size());
     std::memset(t_c->data(), 0x22, t_c->size());
+    std::memset(t_c3->data(), 0x22, t_c3->size());
     t_a->syncToDevice();
     t_c->syncToDevice();
+    t_c3->syncToDevice();
     try {
       detail::runChain(dev, chain, kAllCores);
     } catch (const std::exception& e) {
@@ -579,6 +594,14 @@ bool runBarrier(const Device& dev, const std::string& seq, bool must) {
       break;
     }
     ++ok;
+    if (has_c3) {
+      t_c3->syncFromDevice();
+      std::vector<uint8_t> got(r_c.size());
+      C3->readOutput(got.data());
+      size_t mis = 0;
+      for (size_t i = 0; i < got.size(); ++i) mis += got[i] != r_c[i];
+      bad3 += mis != 0;
+    }
     if (has_c) {
       t_c->syncFromDevice();
       std::vector<uint8_t> got(r_c.size());
@@ -588,11 +611,116 @@ bool runBarrier(const Device& dev, const std::string& seq, bool must) {
       bad += mis != 0;
     }
   }
-  const bool pass = err.empty() && (!must || bad == 0);
+  const bool pass = err.empty() && (!must || (bad == 0 && bad3 == 0));
   std::printf("barrier %-16s %s  %s\n", seq.c_str(),
               !err.empty() ? "HANG (timed out)"
-                           : (std::to_string(bad) + " of " + std::to_string(ok) + " runs read A too early").c_str(),
+                           : (std::to_string(has_c3 ? bad3 : bad) + " of " + std::to_string(ok) + " runs read A too early")
+                                 .c_str(),
               must ? (pass ? "PASS" : "FAIL") : "(control, no barrier)");
+  return pass;
+}
+
+// Weight sharing (TaskCommands::share): a convolution split by rows on all
+// cores, cores 1 and 2 pointed at all-zero weights, must still be exact --
+// their weights are the ones core 0 fetches.
+bool runShare(const Device& dev) {
+  std::mt19937 rng(9);
+  Layer L;
+  L.d.in_h = L.d.in_w = 40;
+  L.d.in_c = 64;
+  L.d.out_c = 64;
+  L.d.pad_top = L.d.pad_bottom = L.d.pad_left = L.d.pad_right = 1;
+  L.d.input = {0.03f, 110};
+  std::vector<uint8_t> x(size_t(40) * 40 * 64);
+  for (auto& v : x) v = uint8_t(rng() & 0xff);
+  makeLayer(dev, L, rng, x, kAllCores);
+  const auto ref = finish(L, accumulate(L.d, x, L.w, L.b), nullptr);
+  std::vector<uint8_t> out(ref.size());
+  L.conv->run(x.data(), out.data());  // also leaves x in its input buffer
+  auto zero_w = std::make_unique<Buffer>(dev, 1 << 20, Buffer::kCacheable, 7);
+  std::memset(zero_w->data(), 0, zero_w->size());  // int8 0 = uint8 128: zero weights (zero point 128)
+  zero_w->syncToDevice();
+  auto t_out = std::make_unique<Buffer>(dev, L.conv->outputBytes(), Buffer::kCacheable, 7);
+  L.conv->bindOutput(t_out.get());
+  auto cmds = L.conv->commands();
+  for (auto& t : cmds) {
+    for (uint64_t& w : t.words) {
+      if ((w >> 48) == 0x0201 && (w & 0xffff) == 0x1110 && t.core != 0)
+        w = (w & ~(uint64_t(0xffffffff) << 16)) | (uint64_t(zero_w->dmaAddr()) << 16);  // DCOMP_ADDR0
+    }
+    if (t.share != kShareWeights) throw rcdl::Error(-1, "the convolution's tasks do not share their weights");
+  }
+  const detail::Chain chain = detail::buildSteps(dev, {cmds});
+  std::memset(t_out->data(), 0x33, t_out->size());
+  t_out->syncToDevice();
+  std::string err;
+  try {
+    detail::runChain(dev, chain, kAllCores);
+  } catch (const std::exception& e) {
+    err = e.what();
+  }
+  t_out->syncFromDevice();
+  L.conv->readOutput(out.data());
+  // Rows by core: the band split of 40 output rows.
+  size_t mis[3] = {0, 0, 0};
+  for (size_t i = 0; i < out.size(); ++i) {
+    const int row = int(i / (40 * 64));
+    const int core = row < 13 ? 0 : row < 26 ? 1 : 2;
+    mis[core] += out[i] != ref[i];
+  }
+  const bool pass = err.empty() && mis[0] + mis[1] + mis[2] == 0;
+  std::printf("share weights: cores 1 and 2 on zero weights, rows of core 0/1/2 wrong: %zu %zu %zu  %s%s\n", mis[0],
+              mis[1], mis[2], err.empty() ? "" : "HANG ", pass ? "PASS" : "FAIL");
+  return pass;
+}
+
+// Input sharing: a convolution split by output channels on all cores, cores 1
+// and 2 pointed at a garbage input, must still be exact.
+bool runShareIn(const Device& dev) {
+  std::mt19937 rng(10);
+  Layer L;
+  L.d.in_h = L.d.in_w = 14;
+  L.d.in_c = 256;
+  L.d.out_c = 256;
+  L.d.pad_top = L.d.pad_bottom = L.d.pad_left = L.d.pad_right = 1;
+  L.d.input = {0.03f, 110};
+  std::vector<uint8_t> x(size_t(14) * 14 * 256);
+  for (auto& v : x) v = uint8_t(rng() & 0xff);
+  makeLayer(dev, L, rng, x, kAllCores);
+  const auto ref = finish(L, accumulate(L.d, x, L.w, L.b), nullptr);
+  std::vector<uint8_t> out(ref.size());
+  L.conv->run(x.data(), out.data());
+  auto zero_in = std::make_unique<Buffer>(dev, L.conv->inputBytes(), Buffer::kCacheable, 7);
+  std::memset(zero_in->data(), 0x11, zero_in->size());
+  zero_in->syncToDevice();
+  auto t_out = std::make_unique<Buffer>(dev, L.conv->outputBytes(), Buffer::kCacheable, 7);
+  L.conv->bindOutput(t_out.get());
+  auto cmds = L.conv->commands();
+  for (auto& t : cmds) {
+    if (t.share != kShareInput) throw rcdl::Error(-1, "the convolution's tasks do not share their input");
+    for (uint64_t& w : t.words)
+      if ((w >> 48) == 0x0201 && (w & 0xffff) == 0x1070 && t.core != 0)
+        w = (w & ~(uint64_t(0xffffffff) << 16)) | (uint64_t(zero_in->dmaAddr()) << 16);  // FEATURE_DATA_ADDR
+  }
+  const detail::Chain chain = detail::buildSteps(dev, {cmds});
+  std::memset(t_out->data(), 0x33, t_out->size());
+  t_out->syncToDevice();
+  std::string err;
+  try {
+    detail::runChain(dev, chain, kAllCores);
+  } catch (const std::exception& e) {
+    err = e.what();
+  }
+  t_out->syncFromDevice();
+  L.conv->readOutput(out.data());
+  size_t mis[3] = {0, 0, 0};
+  for (size_t i = 0; i < out.size(); ++i) {
+    const int ch = int(i % 256);
+    mis[ch < 64 ? 0 : ch < 160 ? 1 : 2] += out[i] != ref[i];
+  }
+  const bool pass = err.empty() && mis[0] + mis[1] + mis[2] == 0;
+  std::printf("share input: cores 1 and 2 on a garbage input, channels of core 0/1/2 wrong: %zu %zu %zu  %s%s\n",
+              mis[0], mis[1], mis[2], err.empty() ? "" : "HANG ", pass ? "PASS" : "FAIL");
   return pass;
 }
 
@@ -845,8 +973,20 @@ int main(int argc, char** argv) {
       }
     }
     if (core == kAllCores) {
-      // The barrier after A on core 0, then on A itself; and the control.
-      for (const char* seq : {"A,Bs|Bs,C|Bs", "As|Bs,C|Bs"}) {
+      // Core 0 fetches the shared operand for all three cores.
+      for (int which : {kShareWeights, kShareInput}) {
+        ++ran;
+        try {
+          if (!(which == kShareWeights ? runShare(dev) : runShareIn(dev))) ++failed;
+        } catch (const std::exception& e) {
+          ++failed;
+          std::printf("share ERROR %s\n", e.what());
+        }
+      }
+      // Shared tasks as a barrier: core 1 then reads what core 0 computed
+      // (C after a shared tiny convolution B; C's bands, weights shared,
+      // reading A's output from core 0 and from core 1); and the control.
+      for (const char* seq : {"A,Bs|Bs,C|Bs", "A,c0s|c1s|c2s", "c0s|A,c1s|c2s"}) {
         ++ran;
         try {
           if (!runBarrier(dev, seq, true)) ++failed;

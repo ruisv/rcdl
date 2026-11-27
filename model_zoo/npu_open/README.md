@@ -70,11 +70,12 @@ which that layer alone takes 1.31 ms.
 
 With `--core 3` every layer is split across the three NPU cores, and the max
 pool runs as a layer of its own. The logits stay bit-identical and NPU time is
-**1.82 ms** (min 1.70), against 1.79 ms (min 1.73) for librknnrt's own
-three-core mode on the same `.rknn`. The early layers split by output rows.
-Layer2, layer3, layer4 and the classifier have weights larger than their
-inputs, so they split by output channels: each core reads a third of the
-weights.
+**1.45 ms** (1.44–1.46, min 1.36), against 1.93–2.02 ms (min 1.73) for
+librknnrt's own three-core mode on the same `.rknn`. The early layers split
+by output rows, with core 0 fetching the weights for all three. Layer2,
+layer3, layer4 and the classifier have weights larger than their inputs, so
+they split by output channels, with core 0 fetching the input for all three.
+The network runs as one job of the three cores.
 
 The int8 QDQ model, run on onnxruntime's x86 CPU kernels, scores lower (74.39%
 top-1). That is the CPU kernels' arithmetic: the same quantized model on the NPU,
@@ -157,14 +158,15 @@ These are 500-image numbers, not the full val2017 figure. Treat differences
 of a few thousandths as noise.
 
 With `--core 3`, every layer is split across the three NPU cores: each core
-takes a band of a convolution's output rows, or a group of a pool's or
-upsampling's channels. Each layer runs as one job of the three cores. The
-outputs are bit-identical to one core on all 500 images, and NPU time drops
-to **5.81 ms** (min 5.66) under the conditions above. librknnrt's own
-three-core mode (`RKNN_NPU_CORE_0_1_2`) runs the same `.rknn` in 16.3 ms, no
-faster than one core: it keeps every convolution that loads a lookup table
-on one core. The CPU queues the 77 jobs. Under the `schedutil` governor that
-is slower, and so is the network: 8.9 ms per image.
+takes a band of a convolution's output rows (the weights fetched once, by
+core 0, for all three), or a group of a pool's or upsampling's channels. The
+whole network runs as one job of the three cores, which keep in step among
+themselves. The outputs are bit-identical to one core on all 500 images, and
+NPU time drops to **4.7 ms** (4.69–4.80, min 4.61) under the conditions
+above. librknnrt's own three-core mode (`RKNN_NPU_CORE_0_1_2`) runs the same
+`.rknn` in 16.3 ms, no faster than one core: it keeps every convolution that
+loads a lookup table on one core. Under the `schedutil` governor the
+per-image time over the 500 images rises to a mean of 6.6–6.8 ms.
 
 The space-to-depth first layer that speeds up ResNet18 slows this network
 down. YOLOv8n's 3×3 stem writes 16 channels at 320×320, and that output, not

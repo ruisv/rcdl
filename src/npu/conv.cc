@@ -87,6 +87,7 @@ struct Conv2d::Impl {
   int core = 0;  // 0..2, or kAllCores
   uint32_t core_mask = 1;
   unsigned parts = 1;  // row bands, one per core
+  int share = kShareNone;  // on all cores: what core 0 fetches for the others (TaskCommands::share)
 
   // Derived layout.
   unsigned in_c_aligned = 0;   // input channels padded to the feature atomic
@@ -336,18 +337,29 @@ struct Conv2d::Impl {
     if (parts > 1 && kernelSplit()) {
       // Core b computes kernels [k0, k0 + kn): a run of whole groups of 32
       // (the DPU writes 32 channels at a time, so groups never overlap).
+      // Every group reads the same input rows (the tiling of the largest
+      // group), so core 0 can fetch the input for all three.
       const unsigned n32 = divUp(unsigned(d.out_c), kWeightAtomic);
+      unsigned kn_max = 0, groups = 0;
+      for (unsigned b = 0; b < parts; ++b) {
+        const unsigned g0 = n32 * b / parts, g1 = n32 * (b + 1) / parts;
+        if (g1 == g0) continue;
+        kn_max = std::max(kn_max, std::min(unsigned(d.out_c), g1 * kWeightAtomic) - g0 * kWeightAtomic);
+        ++groups;
+      }
+      const std::vector<Task> rows = rowTasks(kn_max);
       for (unsigned b = 0; b < parts; ++b) {
         const unsigned g0 = n32 * b / parts, g1 = n32 * (b + 1) / parts;
         if (g1 == g0) continue;
         const unsigned k0 = g0 * kWeightAtomic, kn = std::min(unsigned(d.out_c), g1 * kWeightAtomic) - k0;
-        for (Task t : rowTasks(kn)) {
+        for (Task t : rows) {
           t.k0 = k0;
           t.kn = kn;
           t.core = int(b);
           tasks.push_back(t);
         }
       }
+      share = groups == parts ? kShareInput : kShareNone;
       return;
     }
     if (parts > 1) {
@@ -367,12 +379,22 @@ struct Conv2d::Impl {
       const unsigned max_slices = whole ? H : kCbufEntriesPerBank * avail_in / eps;
       if (!whole && max_slices < kh) fail("a single input row does not fit the convolution buffer");
       const unsigned max_out = whole ? OH : (max_slices - kh) / s + 1;
+      // The same number of tasks in every band, so core 0 can fetch each
+      // task's weights for all three (they are the same weights).
+      unsigned n = 1;
+      bool all_bands = true;
+      for (unsigned b = 0; b < parts; ++b) {
+        const unsigned o0 = OH * b / parts, o1 = OH * (b + 1) / parts;
+        if (o1 == o0) all_bands = false;
+        else n = std::max(n, divUp(o1 - o0, max_out));
+      }
       for (unsigned b = 0; b < parts; ++b) {
         const unsigned o0 = OH * b / parts, o1 = OH * (b + 1) / parts;
         if (o1 == o0) continue;
-        const unsigned n = divUp(o1 - o0, max_out);
-        for (unsigned k = 0; k < n; ++k) {
-          const unsigned a = o0 + (o1 - o0) * k / n, e = o0 + (o1 - o0) * (k + 1) / n;
+        if (o1 - o0 < n) all_bands = false;
+        const unsigned n_b = std::min(n, o1 - o0);
+        for (unsigned k = 0; k < n_b; ++k) {
+          const unsigned a = o0 + (o1 - o0) * k / n_b, e = o0 + (o1 - o0) * (k + 1) / n_b;
           const int first = int(a * s) - int(d.pad_top);
           const int last = int((e - 1) * s) - int(d.pad_top) + int(kh) - 1;
           Task t;
@@ -392,6 +414,7 @@ struct Conv2d::Impl {
           tasks.push_back(t);
         }
       }
+      share = all_bands ? kShareWeights : kShareNone;
       return;
     }
     tasks = rowTasks(kernels);
@@ -942,6 +965,8 @@ struct Conv2d::Impl {
       out[i].int_mask = fusedPool() ? abi::kIntPpu : abi::kIntDpu;
       out[i].lut = rq.lut;
       out[i].core = tasks[i].core;
+      out[i].share = share;
+      out[i].dpu_operand = d.add;
     }
     return out;
   }
