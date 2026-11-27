@@ -471,7 +471,8 @@ std::vector<double> Network::profileChain(int iters) {
     std::vector<double> t;
     for (int k = 0; k < std::max(1, iters); ++k) {
       prefix.run();
-      t.push_back(prefix.lastHwUs());
+      // On all cores the driver times only the last job: use wall time.
+      t.push_back(p.core == kAllCores ? prefix.lastNpuUs() : prefix.lastHwUs());
     }
     std::nth_element(t.begin(), t.begin() + long(t.size() / 2), t.end());
     const double med = t[t.size() / 2];

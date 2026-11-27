@@ -68,7 +68,7 @@ class Network {
   std::vector<double> profileLayers(int iters);
   /// What each layer adds to the chained network: the driver's time for
   /// layers 0..i in one submission, minus that for layers 0..i-1 (medians
-  /// of `iters` runs each). The first entry includes the submission's own
+  /// of `iters` runs each; wall time on all cores). The first entry includes the submission's own
   /// cost. Unlike profileLayers(), no layer pays for a submission or a
   /// table load of its own.
   std::vector<double> profileChain(int iters);
