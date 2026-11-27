@@ -150,7 +150,7 @@ def emit(em, g, inputs, P=None, args_=None):
             s_, zp = P.q(t)
             em.g.shape[name] = g.shape[t]
             em.tensor(name, where="npu", c=C, h=H, w=W, root=em.ids[npu_name(root)] if root != t else -1,
-                      off=off, q=[float(s_), int(zp)])
+                      off=off, q=[float(s_), int(zp)], fmt="f16" if P.fp16 else "i8")
         return name
 
     def need_cpu(t):
@@ -329,7 +329,9 @@ def main(argv=None):
         ir.lower_forms(g)
         P = npu.plan(g, ranges, act_q, wq, pixel_input=pix)
     elif args.precision == "fp16":
-        die("fp16 is not implemented yet")
+        from . import npu
+        ir.lower_forms(g)
+        P = npu.plan(g, {}, {}, {}, pixel_input=None, fp16=True)
     else:
         ir.lower_forms(g)
 

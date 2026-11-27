@@ -97,6 +97,7 @@ struct Conv2d::Impl {
 
   // Derived layout.
   unsigned in_c_aligned = 0;   // input channels padded to the feature atomic
+  unsigned w_c = 0;            // weight channels per kernel position (in_c_aligned, or more)
   unsigned out_c_aligned = 0;  // output channels the DPU writes
   unsigned kernels = 0;        // weight kernels (1 when depthwise)
   std::vector<size_t> group_offset;  // byte offset of each group of 32 kernels in the weights
@@ -302,7 +303,7 @@ struct Conv2d::Impl {
   }
   /// Banks the weights of `kn` kernels take.
   unsigned weightBanks(unsigned kn) const {
-    unsigned bytes = d.kernel_w * d.kernel_h * (d.depthwise ? alignUp(in_c_aligned, 64 / eb()) : in_c_aligned) * eb();
+    unsigned bytes = d.kernel_w * d.kernel_h * (d.depthwise ? alignUp(in_c_aligned, 64 / eb()) : w_c) * eb();
     if (!d.depthwise) bytes *= kn;
     // Mesa adds a spare bank. The vendor runtime does not (a 3x3x16x16 stem
     // gets one weight bank and eleven data banks), and every probe shape is
@@ -314,7 +315,7 @@ struct Conv2d::Impl {
   /// weight tensor must be given.
   unsigned kernelGroupBanks() const {
     const unsigned group = d.depthwise ? 1 : std::min<unsigned>(kernels, wa());
-    const unsigned bytes = d.kernel_w * d.kernel_h * (d.depthwise ? alignUp(in_c_aligned, 64 / eb()) : in_c_aligned) * eb() * group;
+    const unsigned bytes = d.kernel_w * d.kernel_h * (d.depthwise ? alignUp(in_c_aligned, 64 / eb()) : w_c) * eb() * group;
     return std::max(1u, divUp(divUp(bytes, kCbufEntrySize), kCbufEntriesPerBank));
   }
 
@@ -343,7 +344,13 @@ struct Conv2d::Impl {
     // consumes them (the vendor runtime gives a 2.36 MB 3x3x512x512 tensor
     // eleven banks, 352 KB). Streamed weights cannot be kept for the next
     // task of the same convolution.
-    const bool reuse = w_banks_needed < kCbufBanks;
+    bool reuse = w_banks_needed < kCbufBanks;
+    // Kept weights must leave room for a task's rows (kh + stride of them),
+    // or they are streamed instead (fp16 3x3 stride 2 over 128 channels:
+    // 9 banks of weights left 4 rows of a 5-row window).
+    if (reuse && in_banks_needed > kCbufBanks - w_banks_needed &&
+        kCbufEntriesPerBank * (kCbufBanks - w_banks_needed) / eps < unsigned(d.kernel_h + d.strideH()))
+      reuse = false;
     // Streamed, the weight banks hold two groups of kernels at least (the
     // engine fetches one while it uses the other: measured, a 1x1
     // 1792->896 given room for one group hangs; the vendor runtime gives it
@@ -351,7 +358,7 @@ struct Conv2d::Impl {
     const unsigned min_w = reuse ? w_banks_needed : std::min(2 * kernelGroupBanks(), std::max(kernelGroupBanks(), kCbufBanks - 1));
     if (min_w >= kCbufBanks) {
       std::ostringstream os;
-      os << "one group of " << kWeightAtomic << " kernels needs " << min_w << " of " << kCbufBanks
+      os << "one group of " << wa() << " kernels needs " << min_w << " of " << kCbufBanks
          << " convolution-buffer banks";
       fail(os.str());
     }
@@ -479,7 +486,10 @@ struct Conv2d::Impl {
       const unsigned eps = entriesPerSlice();
       const unsigned in_banks_needed = inputBanks();
       const unsigned w_banks_needed = weightBanks(kernels);
-      const bool reuse = w_banks_needed < kCbufBanks;
+      bool reuse = w_banks_needed < kCbufBanks;
+      if (reuse && in_banks_needed > kCbufBanks - w_banks_needed &&
+          kCbufEntriesPerBank * (kCbufBanks - w_banks_needed) / eps < kh + s)
+        reuse = false;
       const unsigned min_w = reuse ? w_banks_needed : std::min(2 * kernelGroupBanks(), std::max(kernelGroupBanks(), kCbufBanks - 1));
       if (min_w >= kCbufBanks) fail("one group of kernels does not fit the convolution buffer");
       const unsigned avail_in = kCbufBanks - min_w;
@@ -543,10 +553,10 @@ struct Conv2d::Impl {
     const unsigned oc_count = d.depthwise ? 1 : alignUp(d.out_c, 2);
     // Channels per group: 32 (64 when depthwise, int8); kernels per group wa().
     const unsigned groups = d.depthwise ? 64 / eb() : 32;
-    const unsigned ic1_n = divUp(in_c_aligned, groups);
-    const unsigned ic2_n = d.depthwise ? std::min(alignUp(in_c_aligned, groups), groups) : std::min(in_c_aligned, groups);
+    const unsigned ic1_n = divUp(d.depthwise ? in_c_aligned : w_c, groups);
+    const unsigned ic2_n = d.depthwise ? std::min(alignUp(in_c_aligned, groups), groups) : std::min(w_c, groups);
     const unsigned oc2_n = std::min(oc_count, wa());
-    const size_t size = size_t(kh) * kw * oc_count * alignUp(in_c_aligned, 32) * eb() * 2;
+    const size_t size = size_t(kh) * kw * oc_count * alignUp(std::max(in_c_aligned, w_c), 32) * eb() * 2;
     weights = std::make_unique<Buffer>(dev, size, Buffer::kCacheable, core_mask);
     int8_t* out = weights->as<int8_t>();
     uint16_t* out16 = weights->as<uint16_t>();
@@ -579,7 +589,7 @@ struct Conv2d::Impl {
                   // first holds the real ones (measured: 40 or 48 channels
                   // stored as 48, or 88 as 128, give wrong outputs).
                   const bool keep = d.depthwise ? ic2 < dwLastGroupPad(IC, eb()) || ic < (IC / groups) * groups
-                                                : ic < in_c_aligned;
+                                                : ic < w_c;
                   if (keep) put(int(wzp(d.depthwise ? ic : oc)) - 0x80, 0);
                 } else {
                   const size_t idx = ((size_t(oc) * kh + y) * kw + x) * IC + ic;
@@ -892,8 +902,8 @@ struct Conv2d::Impl {
              CNA_DATA_SIZE1_DATAIN_CHANNEL(in_c_aligned));
     emit(REG_CNA_DATA_SIZE2, CNA_DATA_SIZE2_DATAOUT_WIDTH(t.output_width));
     emit(REG_CNA_DATA_SIZE3, CNA_DATA_SIZE3_DATAOUT_ATOMICS(t.atomic_count));
-    emit(REG_CNA_WEIGHT_SIZE0, d.kernel_w * d.kernel_h * in_c_aligned * eb() * t_kernels);
-    emit(REG_CNA_WEIGHT_SIZE1, d.kernel_w * d.kernel_h * in_c_aligned * eb());
+    emit(REG_CNA_WEIGHT_SIZE0, d.kernel_w * d.kernel_h * w_c * eb() * t_kernels);
+    emit(REG_CNA_WEIGHT_SIZE1, d.kernel_w * d.kernel_h * w_c * eb());
     emit(REG_CNA_WEIGHT_SIZE2, CNA_WEIGHT_SIZE2_WEIGHT_WIDTH(d.kernel_w) |
                                    CNA_WEIGHT_SIZE2_WEIGHT_HEIGHT(d.kernel_h) |
                                    CNA_WEIGHT_SIZE2_WEIGHT_KERNELS(t_kernels));
@@ -1303,6 +1313,11 @@ Conv2d::Conv2d(const Device& dev, const Conv2dDesc& desc, const uint8_t* weights
     const unsigned G = 64 / p.eb();
     p.in_c_aligned = unsigned(n.in_c) / G * G + (n.in_c % int(G) ? Impl::dwLastGroupPad(unsigned(n.in_c), p.eb()) : 0);
   }
+  // fp16 weights: a kernel position of 3 atoms (mod 4) is stored as 4, the
+  // 4th zero (the vendor runtime: 24 channels as 32; 24 or 56 stored as is
+  // give wrong outputs).
+  p.w_c = p.in_c_aligned;
+  if (n.fp16 && !n.depthwise && (p.w_c / 8) % 4 == 3) p.w_c += 8;
   p.out_c_aligned = alignUp(std::max<unsigned>(n.out_c, p.wa()), p.wa());
   if (n.depthwise) {  // 64-byte groups: 64 int8 channels, 32 fp16
     if (unsigned(n.out_c) <= p.wa()) p.out_c_aligned *= 2;

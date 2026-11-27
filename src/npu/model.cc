@@ -12,6 +12,7 @@
 #include <sstream>
 
 #include "cpu_ops.h"
+#include "half.h"
 #include "mpack.h"
 #include "rcdl/core/status.h"
 #include "rcdl/npu/conv.h"
@@ -49,6 +50,8 @@ struct Model::Impl {
   // channel `off`; a raw one holds an input image as fed.
   struct NpuTensor {
     bool on = false, raw = false;
+    bool f16 = false;  // [C/8][H][W][8] fp16 (else [C/16][H][W][16] int8)
+    int ca() const { return f16 ? 8 : 16; }  // channels per 16-byte atom
     int c = 0, h = 0, w = 0, root = -1, off = 0;
     QuantParam q;
     size_t raw_bytes = 0;
@@ -92,12 +95,12 @@ struct Model::Impl {
   int rootOf(int t) const { return npu[size_t(t)].root < 0 ? t : npu[size_t(t)].root; }
   size_t offsetBytes(int t) const {
     const NpuTensor& T = npu[size_t(t)];
-    return T.raw ? 0 : size_t(T.off / 16) * 16 * size_t(T.h) * size_t(T.w);
+    return T.raw ? 0 : size_t(T.off / T.ca()) * 16 * size_t(T.h) * size_t(T.w);
   }
   Buffer* buf(int t) const { return bufs[size_t(rootOf(t))].get(); }
   size_t plainBytes(int t) const {
     const NpuTensor& T = npu[size_t(t)];
-    return T.raw ? T.raw_bytes : align16(size_t(T.c)) * size_t(T.h) * size_t(T.w);
+    return T.raw ? T.raw_bytes : size_t((T.c + T.ca() - 1) / T.ca()) * 16 * size_t(T.h) * size_t(T.w);
   }
 
   cpu::Kernel npuToCpu(int t, cpu::Tensor* y) {
@@ -106,6 +109,18 @@ struct Model::Impl {
   Buffer* b = p.buf(t);
   const size_t off = p.offsetBytes(t);
   if (y->numel() != size_t(T.c) * T.h * T.w) fail("NpuToCpu: element counts differ");
+  if (T.f16)
+    return [=] {
+      b->syncFromDevice();
+      const uint16_t* raw = reinterpret_cast<const uint16_t*>(b->as<const uint8_t>() + off);
+      float* Y = y->data.data();
+      const size_t HW = size_t(T.h) * T.w;
+      for (int c = 0; c < T.c; ++c) {
+        const uint16_t* src = raw + size_t(c / 8) * HW * 8 + c % 8;
+        float* dst = Y + size_t(c) * HW;
+        for (size_t k = 0; k < HW; ++k) dst[k] = fromHalf(src[k * 8]);
+      }
+    };
   return [=] {
     b->syncFromDevice();
     const int8_t* raw = b->as<const int8_t>() + off;
@@ -127,6 +142,23 @@ struct Model::Impl {
   Buffer* b = p.buf(t);
   const size_t off = p.offsetBytes(t);
   if (x->numel() != size_t(T.c) * T.h * T.w) fail("CpuToNpu: element counts differ");
+  if (T.f16)
+    return [=] {
+      uint16_t* raw = reinterpret_cast<uint16_t*>(b->as<uint8_t>() + off);
+      const float* X = x->data.data();
+      const size_t HW = size_t(T.h) * T.w;
+      const int C8 = (T.c + 7) / 8 * 8;
+      for (int c = 0; c < C8; ++c) {
+        uint16_t* dst = raw + size_t(c / 8) * HW * 8 + c % 8;
+        if (c >= T.c) {
+          for (size_t k = 0; k < HW; ++k) dst[k * 8] = 0;
+          continue;
+        }
+        const float* src = X + size_t(c) * HW;
+        for (size_t k = 0; k < HW; ++k) dst[k * 8] = toHalf(src[k]);
+      }
+      b->syncToDevice();
+    };
   return [=] {
     int8_t* raw = b->as<int8_t>() + off;
     const float* X = x->data.data();
@@ -182,7 +214,8 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
       nt_.root = int(tv["root"].asInt());
       nt_.off = int(tv["off"].asInt());
       nt_.q = quantOf(tv["q"]);
-      if (nt_.off % 16) fail("an NPU tensor at a channel offset that is not a multiple of 16");
+      nt_.f16 = tv.getStr("fmt", "i8") == "f16";
+      if (nt_.off % nt_.ca()) fail("an NPU tensor at a channel offset that is not a whole number of atoms");
       continue;
     }
     if (tv.has("data")) {
@@ -310,6 +343,8 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
         d.output = quantOf(nv["out_q"]);
         d.weight = quantOf(nv["w_q"]);
         if (d.add) d.addend = quantOf(nv["add_q"]);
+        d.fp16 = nv.getInt("fp16", 0) != 0;
+        if (nv.has("prelu")) d.prelu = nv["prelu"].floats();
         d.weight_scales = nv["w_scales"].floats();
         for (int64_t v : nv["w_zps"].ints()) d.weight_zero_points.push_back(int(v));
         if (nv.has("pixels")) {
@@ -586,11 +621,14 @@ void Model::dumpTensors(const std::string& dir) const {
       Buffer* b = p.buf(int(t));
       b->syncFromDevice();
       const int8_t* raw = b->as<const int8_t>() + p.offsetBytes(int(t));
+      const uint16_t* raw16 = reinterpret_cast<const uint16_t*>(raw);
       const size_t HW = size_t(N.h) * N.w;
       v.resize(size_t(N.c) * HW);
       for (int c = 0; c < N.c; ++c)
         for (size_t k = 0; k < HW; ++k)
-          v[size_t(c) * HW + k] = float(int(raw[size_t(c / 16) * HW * 16 + k * 16 + c % 16]) + 128 - N.q.zero_point) * N.q.scale;
+          v[size_t(c) * HW + k] =
+              N.f16 ? fromHalf(raw16[size_t(c / 8) * HW * 8 + k * 8 + c % 8])
+                    : float(int(raw[size_t(c / 16) * HW * 16 + k * 16 + c % 16]) + 128 - N.q.zero_point) * N.q.scale;
       shape = {1, N.c, N.h, N.w};
     } else if (!p.cpu[t].data.empty()) {
       v = p.cpu[t].data;
