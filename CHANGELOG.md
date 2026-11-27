@@ -148,6 +148,15 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   librknnrt runs it as 50. NPU time is 12.6 ms per image against
   librknnrt's 16.1–19.3 ms (RK3588S, NPU core 0 at 1 GHz, CPU governor
   `performance`).
+- **Open NPU backend: a per-layer profile of the chained network.**
+  `Network::profileChain()` (`npu_classify --profile-chain N`) times what
+  each layer adds to the chain: the driver's time for layers 0..i, minus
+  that for layers 0..i-1. Timing each layer in a submission of its own
+  (`--profile`) charges it a submission and a table load. That made
+  YOLOv8n's layers sum to 30.6 ms against 12.6 ms for the network. The
+  chained profile sums to 12.56 ms. `Program::lastHwUs()` and
+  `Network::lastHwUs()` give the driver's own time for a submission, and
+  `npu_infer --repeat` prints it.
 - **Open NPU backend: a lookup table loaded in the middle of a submission
   corrupted results.** Submissions used the driver's ping-pong mode, in
   which the command processor fetches the next task while one still runs.

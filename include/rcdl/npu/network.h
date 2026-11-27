@@ -64,9 +64,17 @@ class Network {
   /// overhead). For finding where the time goes; -1 for a layer whose
   /// submission fails.
   std::vector<double> profileLayers(int iters);
+  /// What each layer adds to the chained network: the driver's time for
+  /// layers 0..i in one submission, minus that for layers 0..i-1 (medians
+  /// of `iters` runs each). The first entry includes the submission's own
+  /// cost. Unlike profileLayers(), no layer pays for a submission or a
+  /// table load of its own.
+  std::vector<double> profileChain(int iters);
   int taskCount() const;
   /// Wall time of the last run's submission, in microseconds.
   double lastNpuUs() const;
+  /// The driver's time for it, without the ioctl round trip.
+  double lastHwUs() const;
 
  private:
   struct Impl;

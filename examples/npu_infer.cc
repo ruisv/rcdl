@@ -101,12 +101,15 @@ int main(int argc, char** argv) {
     if (repeat > 0 && !first.empty()) {
       sum = 0;
       best = 1e30;
+      double hw = 0;
       for (int i = 0; i < repeat; ++i) {
         net.run(first.data());
         sum += net.lastNpuUs();
+        hw += net.lastHwUs();
         best = std::min(best, net.lastNpuUs());
       }
-      std::printf("npu, first image %d more times: mean %.0f us, min %.0f us\n", repeat, sum / repeat, best);
+      std::printf("npu, first image %d more times: mean %.0f us, min %.0f us (driver time mean %.0f us)\n", repeat,
+                  sum / repeat, best, hw / repeat);
     }
     return 0;
   } catch (const std::exception& e) {

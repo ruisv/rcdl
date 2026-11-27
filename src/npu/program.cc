@@ -101,7 +101,7 @@ struct Program::Impl {
   std::vector<TaskCommands> tasks;
   detail::Chain chain;
   bool compiled = false;
-  double last_npu_us = 0;
+  double last_npu_us = 0, last_hw_us = 0;
   explicit Impl(const Device& d) : dev(d) {}
 };
 
@@ -127,12 +127,13 @@ void Program::compile() {
 void Program::run() {
   if (!p_->compiled) compile();
   const auto t0 = std::chrono::steady_clock::now();
-  p_->dev.submit(*p_->chain.taskbuf, p_->chain.count, p_->core_mask);
+  p_->last_hw_us = double(p_->dev.submit(*p_->chain.taskbuf, p_->chain.count, p_->core_mask)) / 1000.0;
   p_->last_npu_us =
       std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
 }
 
 int Program::taskCount() const { return p_->compiled ? int(p_->chain.count) : int(p_->tasks.size()); }
 double Program::lastNpuUs() const { return p_->last_npu_us; }
+double Program::lastHwUs() const { return p_->last_hw_us; }
 
 }  // namespace rcdl::npu

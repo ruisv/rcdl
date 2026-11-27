@@ -458,7 +458,30 @@ std::vector<double> Network::profileLayers(int iters) {
   return us;
 }
 
+std::vector<double> Network::profileChain(int iters) {
+  Impl& p = *p_;
+  std::vector<double> us(p.layers.size(), 0.0);
+  double prev = 0;
+  for (size_t i = 0; i < p.layers.size(); ++i) {
+    Program prefix(p.dev, p.core);
+    for (size_t j = 0; j <= i; ++j) prefix.append(Impl::commandsOf(p.layers[j]));
+    prefix.compile();
+    prefix.run();  // warm-up
+    std::vector<double> t;
+    for (int k = 0; k < std::max(1, iters); ++k) {
+      prefix.run();
+      t.push_back(prefix.lastHwUs());
+    }
+    std::nth_element(t.begin(), t.begin() + long(t.size() / 2), t.end());
+    const double med = t[t.size() / 2];
+    us[i] = med - prev;
+    prev = med;
+  }
+  return us;
+}
+
 int Network::taskCount() const { return p_->prog->taskCount(); }
+double Network::lastHwUs() const { return p_->prog->lastHwUs(); }
 double Network::lastNpuUs() const { return p_->prog->lastNpuUs(); }
 
 }  // namespace rcdl::npu

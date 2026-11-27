@@ -47,6 +47,9 @@ class Program {
   int taskCount() const;
   /// Wall time of the last run()'s submission, in microseconds.
   double lastNpuUs() const;
+  /// The driver's own time for it (commit to completion, without the ioctl
+  /// round trip), in microseconds.
+  double lastHwUs() const;
 
  private:
   struct Impl;
