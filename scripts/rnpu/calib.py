@@ -1,0 +1,115 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Activation ranges for int8: from onnxruntime runs of the float model on
+calibration inputs, or from the QDQ nodes of a model onnxruntime already
+quantized.
+
+calibrate() returns {tensor: (lo, hi)} in real values: the min / max seen
+(method "minmax"), or the 0.001 % and 99.999 % points of a histogram over
+that range ("percentile", a second pass), which a few outliers then no
+longer stretch.
+"""
+import numpy as np
+
+from . import ir
+
+
+def calibrate(g, feeds_iter, method="minmax", bins=4096, pct=99.999):
+    feeds_list = list(feeds_iter)
+    lo, hi = {}, {}
+    for feeds in feeds_list:
+        for k, v in ir.run(g, feeds, all_outputs=True).items():
+            v = np.asarray(v)
+            if v.dtype.kind != "f" or v.size == 0:
+                continue
+            a, b = float(v.min()), float(v.max())
+            lo[k] = min(lo.get(k, a), a)
+            hi[k] = max(hi.get(k, b), b)
+    for k, v in feeds_list[0].items():
+        v = np.concatenate([np.asarray(f[k], np.float32).reshape(-1) for f in feeds_list])
+        lo[k], hi[k] = float(v.min()), float(v.max())
+    if method == "minmax":
+        return {k: (lo[k], hi[k]) for k in lo}
+    hist = {}
+    for feeds in feeds_list:
+        for k, v in ir.run(g, feeds, all_outputs=True).items():
+            if k not in lo or hi[k] <= lo[k]:
+                continue
+            h, _ = np.histogram(np.asarray(v, np.float64).reshape(-1), bins=bins, range=(lo[k], hi[k]))
+            hist[k] = hist.get(k, 0) + h
+    out = {}
+    for k in lo:
+        if k not in hist:
+            out[k] = (lo[k], hi[k])
+            continue
+        c = np.cumsum(hist[k]) / hist[k].sum()
+        edges = np.linspace(lo[k], hi[k], bins + 1)
+        a = edges[int(np.searchsorted(c, (100 - pct) / 100))]
+        b = edges[min(bins, int(np.searchsorted(c, pct / 100)) + 1)]
+        out[k] = (float(min(a, 0.0) if lo[k] < 0 else lo[k]), float(b))
+    return out
+
+
+def qparams(lo, hi):
+    """uint8 asymmetric (scale, zero point) covering [lo, hi] and 0."""
+    lo, hi = min(float(lo), 0.0), max(float(hi), 0.0)
+    if hi - lo < 1e-12:
+        return 1.0 / 255.0, 0 if lo >= 0 else 255
+    s = (hi - lo) / 255.0
+    zp = int(min(255, max(0, round(-lo / s))))
+    return s, zp
+
+
+def strip_qdq(g):
+    """Removes onnxruntime's QuantizeLinear / DequantizeLinear pairs:
+    returns ({activation: (scale, zp)}, {weight const: (int8 values, scales,
+    zps)}), the graph left in float with the weights dequantized."""
+    from .ir import Node
+    prod = g.producers()
+    act, wq = {}, {}
+    keep = []
+    nonneg = set()  # tensors that cannot be negative
+    keeps_sign = {"MaxPool", "AveragePool", "GlobalAveragePool", "GlobalMaxPool", "Reshape", "Flatten", "Squeeze",
+                  "Unsqueeze", "Resize", "Split", "Slice", "Transpose", "Concat", "Identity", "Upsample"}
+    for n in g.nodes:
+        if n.op in ("Relu", "Sigmoid", "Softmax", "HardSigmoid") or \
+                (n.op in keeps_sign and all(i in nonneg for i in n.inputs[:1 if n.op != "Concat" else None] if i)):
+            nonneg.update(n.outputs)
+        if n.op == "QuantizeLinear":
+            s = float(np.asarray(g.consts[n.inputs[1]]).reshape(-1)[0])
+            zpa = np.asarray(g.consts[n.inputs[2]]) if len(n.inputs) > 2 and n.inputs[2] else np.zeros(1, np.uint8)
+            zp = int(zpa.reshape(-1)[0])
+            x = n.inputs[0]
+            p = prod.get(x)
+            # The quantizer drops a ReLU before a uint8 quantization with
+            # zero point 0 (the clamp at 0 is the ReLU): put it back.
+            if zpa.dtype == np.uint8 and zp == 0 and p is not None and x not in nonneg and p.op != "Clip":
+                r = x + ":relu"
+                keep.append(Node("Relu", [x], [r], name=n.name + ":relu"))
+                x = r
+            nonneg.add(x) if zp == 0 and zpa.dtype == np.uint8 else None
+            if x in nonneg:
+                nonneg.add(n.outputs[0])
+            act[x] = (s, zp)
+            g.rename(n.outputs[0], x)
+            continue
+        if n.op == "DequantizeLinear":
+            x = n.inputs[0]
+            if x in g.consts:  # a quantized weight
+                q = np.asarray(g.consts[x])
+                s = np.asarray(g.consts[n.inputs[1]], np.float64)
+                zp = np.asarray(g.consts[n.inputs[2]]) if len(n.inputs) > 2 and n.inputs[2] else np.zeros_like(s)
+                axis = n.attr("axis", 1)
+                shp = [1] * q.ndim
+                if s.size > 1:
+                    shp[axis] = -1
+                w = (q.astype(np.float64) - zp.reshape(shp)) * s.reshape(shp)
+                g.consts[n.outputs[0]] = w.astype(np.float32)
+                wq[n.outputs[0]] = (q, s, zp)
+            else:
+                if x in nonneg:
+                    nonneg.add(n.outputs[0])
+                g.rename(n.outputs[0], x)
+            continue
+        keep.append(n)
+    g.nodes = keep
+    return act, wq

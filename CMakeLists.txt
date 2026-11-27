@@ -36,7 +36,9 @@ add_library(rcdl_npu STATIC
   src/npu/pool.cc
   src/npu/program.cc
   src/npu/eltwise.cc
-  src/npu/network.cc)
+  src/npu/network.cc
+  src/npu/cpu_ops.cc
+  src/npu/model.cc)
 add_library(rcdl::npu ALIAS rcdl_npu)
 target_include_directories(rcdl_npu
   PUBLIC
@@ -45,6 +47,8 @@ target_include_directories(rcdl_npu
   PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/npu")
 set_target_properties(rcdl_npu PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_compile_options(rcdl_npu PRIVATE -Wall -Wextra)
+find_package(Threads REQUIRED)  # the CPU kernels' worker threads
+target_link_libraries(rcdl_npu PUBLIC Threads::Threads)
 if(RCDL_BUILD_EXAMPLES)
   add_executable(npu_conv_probe examples/npu_conv_probe.cc)
   target_link_libraries(npu_conv_probe PRIVATE rcdl_npu)
@@ -56,6 +60,8 @@ if(RCDL_BUILD_EXAMPLES)
   target_link_libraries(npu_classify PRIVATE rcdl_npu)
   add_executable(npu_infer examples/npu_infer.cc)
   target_link_libraries(npu_infer PRIVATE rcdl_npu)
+  add_executable(npu_run examples/npu_run.cc)
+  target_link_libraries(npu_run PRIVATE rcdl_npu)
 endif()
 if(RCDL_NPU_ONLY)
   message(STATUS "RCDL_NPU_ONLY: building the open NPU backend only")

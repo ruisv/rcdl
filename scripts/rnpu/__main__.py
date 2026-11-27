@@ -1,0 +1,305 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Compile an ONNX model for RCDL's open NPU backend.
+
+    PYTHONPATH=scripts python3 -m rnpu model.onnx out.rnpu \\
+        [--shape 1,3,640,640] [--mean 0,0,0 --std 255,255,255] [--input-type u8|f32] \\
+        [--precision int8|fp16|cpu] [--calib images.txt] [--sample image.jpg --ref ref.npz]
+
+The input contract is the one rknn-toolkit2 gives a converted model, so a
+compiled model is a drop-in for its .rknn: a 4-D input is fed NHWC (as an
+image is stored), in u8 or float32 (--input-type), and normalised as
+(x - mean) / std per channel (--mean / --std, in the units the input is fed
+in) before the network sees it. Other inputs are fed as the ONNX model
+declares them. Outputs come back in the ONNX model's shapes (NCHW).
+
+--precision says how the heavy operators run: int8 on the NPU (calibrated
+on --calib, a list of image files, or on the QDQ nodes of a model that
+onnxruntime quantized), fp16 on the NPU, or everything on the CPU in
+float32 (a reference for the other two). What the NPU cannot run stays on
+the CPU in float32 either way.
+
+--sample runs the float model in onnxruntime on one input (an image file or
+an .npy of the raw input) and with --ref saves its outputs, and the raw input
+the runtime is to be fed, for checking the compiled model on the board.
+"""
+import argparse
+import sys
+
+import numpy as np
+
+from . import ir, lower, mpack
+from .ir import die
+
+
+def parse_list(s, typ=float):
+    return [typ(v) for v in s.split(",")] if s else None
+
+
+def load_image(path, h, w, c):
+    from PIL import Image
+    im = Image.open(path)
+    im = im.convert("L" if c == 1 else "RGB").resize((w, h), Image.BILINEAR)
+    a = np.asarray(im, np.uint8)
+    return a.reshape(h, w, c)
+
+
+class Inputs:
+    """How each model input is fed: raw dtype, layout and normalisation."""
+
+    def __init__(self, g, args):
+        self.specs = []
+        mean, std = parse_list(args.mean), parse_list(args.std)
+        for k, name in enumerate(g.inputs):
+            shape = g.shape[name]
+            spec = {"name": name, "shape": shape, "layout": "plain", "dtype": "f32", "mean": None, "std": None}
+            if len(shape) == 4 and k == 0 and not args.plain_input:
+                spec["layout"] = "nhwc"
+                spec["dtype"] = args.input_type
+                c = shape[1]
+                spec["mean"] = (mean or [0.0]) * (c if mean is None or len(mean) == 1 else 1)
+                spec["std"] = (std or [1.0]) * (c if std is None or len(std) == 1 else 1)
+                if len(spec["mean"]) != c or len(spec["std"]) != c:
+                    die(f"--mean / --std need {c} values")
+            self.specs.append(spec)
+
+    def raw_shape(self, s):
+        n, c, h, w = s["shape"] if s["layout"] == "nhwc" else (None,) * 4
+        return [n, h, w, c] if s["layout"] == "nhwc" else s["shape"]
+
+    def model_feed(self, raws):
+        """The ONNX model's feeds from raw inputs."""
+        feeds = {}
+        for s, r in zip(self.specs, raws):
+            if s["layout"] == "nhwc":
+                x = (r.astype(np.float32) - np.float32(s["mean"])) / np.float32(s["std"])
+                feeds[s["name"]] = np.ascontiguousarray(x.transpose(0, 3, 1, 2))
+            else:
+                feeds[s["name"]] = r
+        return feeds
+
+    def raw_from(self, s, path):
+        if path.endswith(".npy"):
+            return np.load(path)
+        n, c, h, w = s["shape"]
+        a = load_image(path, h, w, c)[None]
+        return a if s["dtype"] == "u8" else a.astype(np.float32)
+
+    def random_raws(self, g, rng):
+        out = []
+        for s in self.specs:
+            shp = self.raw_shape(s)
+            if s["layout"] == "nhwc":
+                a = rng.integers(0, 256, shp).astype(np.uint8 if s["dtype"] == "u8" else np.float32)
+            elif np.issubdtype(np.dtype(g.dtype[s["name"]]), np.integer):
+                a = np.zeros(shp, g.dtype[s["name"]])
+            else:
+                a = rng.standard_normal(shp).astype(np.float32)
+            out.append(a)
+        return out
+
+
+def emit(em, g, inputs, P=None):
+    """Every node in graph order: the NPU plan's nodes where it has them,
+    CPU nodes otherwise, with a conversion wherever a tensor is needed on
+    the other side from where it was made."""
+    from . import npu as npum
+    loc = {}            # ONNX tensor -> {"cpu", "npu"}: where it exists so far
+    lazy = {}           # normalised image -> its Preprocess, emitted when the CPU needs it
+    in_specs = []
+    for s in inputs.specs:
+        raw = s["name"] + ":raw" if s["layout"] == "nhwc" else s["name"]
+        if s["layout"] == "nhwc":
+            g.shape[raw] = inputs.raw_shape(s)
+            lazy[s["name"]] = (raw, s)
+        tid = em.tensor(raw)
+        loc[raw] = {"cpu"}
+        if s["layout"] != "nhwc":
+            loc[s["name"]] = {"cpu"}
+        in_specs.append({"tensor": tid, "dtype": s["dtype"], "layout": s["layout"]})
+
+    def npu_name(t):
+        return t + "@npu"
+
+    def npu_entry(t):
+        """The runtime tensor holding ONNX tensor t on the NPU."""
+        t = P.resolve(t)
+        root, off = P.views.find(t)
+        if root != t:
+            npu_entry(root)
+        name = npu_name(t)
+        if name not in em.ids:
+            C, H, W = npum.chw(g.shape[t])
+            s_, zp = P.q(t)
+            em.g.shape[name] = g.shape[t]
+            em.tensor(name, where="npu", c=C, h=H, w=W, root=em.ids[npu_name(root)] if root != t else -1,
+                      off=off, q=[float(s_), int(zp)])
+        return name
+
+    def need_cpu(t):
+        if not t or t in g.consts:
+            return t
+        if t in lazy and "cpu" not in loc.get(t, ()):
+            raw, s = lazy[t]
+            em.node("Preprocess", [raw], [t], mean=s["mean"], std=s["std"])
+            loc.setdefault(t, set()).add("cpu")
+        if "cpu" in loc.get(t, ()):
+            return t
+        r = P.resolve(t) if P else t
+        if P is None or "npu" not in loc.get(r, ()):
+            die(f"{t}: needed before it is computed")
+        em.node("NpuToCpu", [npu_entry(r)], [t])
+        loc.setdefault(t, set()).add("cpu")
+        return t
+
+    def need_npu(t):
+        r = P.resolve(t)
+        if "npu" in loc.get(r, ()):
+            return npu_entry(r)
+        need_cpu(r)
+        em.node("CpuToNpu", [r], [npu_entry(r)])
+        loc.setdefault(r, set()).add("npu")
+        return npu_name(r)
+
+    def made_npu(t):
+        loc.setdefault(P.resolve(t), set()).add("npu")
+        return npu_entry(t)
+
+    for n in g.nodes:
+        op = P.member_of.get(id(n)) if P else None
+        if op is None:
+            for i in n.inputs:
+                need_cpu(i)
+            lower.cpu_node(em, n)
+            for o in n.outputs:
+                if o:
+                    loc.setdefault(o, set()).add("cpu")
+            continue
+        if n is not op.anchor:
+            continue
+        if op.kind == "conv":
+            if op.pix:
+                raw, s = lazy[op.ins[0]]
+                em.tensors[em.ids[raw]]["npu_raw"] = 1
+                ins = [raw]
+                in_q = P.q(op.ins[0])
+            else:
+                ins = [need_npu(op.ins[0])]
+                in_q = P.q(op.ins[0])
+            if op.add:
+                ins.append(need_npu(op.add))
+            attrs = npum.conv_attrs(P, op, in_q)
+            if op.pix:
+                attrs["pixels"] = {"mean": [float(v) for v in s["mean"]], "std": [float(v) for v in s["std"]],
+                                   "channels": int(s["shape"][1])}
+            em.node("NpuConv", [], [], **attrs)
+            em.nodes[-1]["in"] = [em.ids[i] for i in ins]
+            em.nodes[-1]["out"] = [em.ids[made_npu(op.out)]]
+        elif op.kind == "pool":
+            x = need_npu(op.ins[0])
+            pt, pl, pb, pr = op.pads
+            em.node("NpuPool", [], [], k=op.k, stride=op.stride, pads=[pt, pb, pl, pr], q=list(P.q(op.ins[0])))
+            em.nodes[-1]["in"] = [em.ids[x]]
+            em.nodes[-1]["out"] = [em.ids[made_npu(op.out)]]
+        elif op.kind == "add":
+            a, b = need_npu(op.ins[0]), need_npu(op.ins[1])
+            em.node("NpuAdd", [], [], a_q=list(P.q(op.ins[0])), b_q=list(P.q(op.ins[1])), out_q=list(P.q(op.out)),
+                    relu=int(op.relu))
+            em.nodes[-1]["in"] = [em.ids[a], em.ids[b]]
+            em.nodes[-1]["out"] = [em.ids[made_npu(op.out)]]
+        elif op.kind == "up":
+            x = need_npu(op.ins[0])
+            em.node("NpuUpsample", [], [])
+            em.nodes[-1]["in"] = [em.ids[x]]
+            em.nodes[-1]["out"] = [em.ids[made_npu(op.out)]]
+        elif op.kind == "concat":
+            for t in op.ins:
+                need_npu(t)
+            made_npu(op.out)
+        elif op.kind == "split":
+            need_npu(op.ins[0])
+            for t in op.outs:
+                made_npu(t)
+        elif op.kind == "alias":
+            need_npu(op.ins[0])
+            loc.setdefault(op.out, set())
+        else:
+            die(f"unknown NPU op {op.kind}")
+    for o in g.outputs:
+        need_cpu(o)
+    return in_specs
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="rnpu", description=__doc__.split("\n\n")[0])
+    ap.add_argument("onnx")
+    ap.add_argument("out")
+    ap.add_argument("--shape", action="append", help="static shape of an input, 1,3,640,640 (in input order)")
+    ap.add_argument("--mean")
+    ap.add_argument("--std")
+    ap.add_argument("--input-type", default="u8", choices=["u8", "f32"])
+    ap.add_argument("--plain-input", action="store_true", help="feed the first input as declared, not NHWC")
+    ap.add_argument("--precision", default="cpu", choices=["cpu", "int8", "fp16"])
+    ap.add_argument("--calib")
+    ap.add_argument("--calib-count", type=int, default=100)
+    ap.add_argument("--calib-method", default="minmax", choices=["minmax", "percentile"])
+    ap.add_argument("--sample")
+    ap.add_argument("--ref")
+    args = ap.parse_args(argv)
+
+    shapes = [parse_list(s, int) for s in args.shape] if args.shape else None
+    g = ir.load(args.onnx, shapes)
+    inputs = Inputs(g, args)
+    rng = np.random.default_rng(0)
+    if args.sample:
+        raws = [inputs.raw_from(inputs.specs[0], args.sample)] + inputs.random_raws(g, rng)[1:]
+    else:
+        raws = inputs.random_raws(g, rng)
+    feeds = inputs.model_feed(raws)
+    qdq = None
+    if any(n.op in ("QuantizeLinear", "DequantizeLinear") for n in g.nodes):
+        from . import calib
+        qdq = calib.strip_qdq(g)  # the float graph, its quantization kept aside
+    ir.probe(g, feeds)
+    ir.simplify(g)
+    ref = ir.run(g, feeds) if args.ref else None
+
+    P = None
+    if args.precision == "int8":
+        from . import calib, npu
+        act_q, wq = qdq if qdq else ({}, {})
+        ranges = {}
+        if not act_q:
+            if not args.calib:
+                die("int8 needs --calib (a list of calibration images) or a QDQ model")
+            paths = [p.strip() for p in open(args.calib) if p.strip()]
+            spec = inputs.specs[0]
+            cal = []
+            for p in paths[:args.calib_count]:
+                rs = [inputs.raw_from(spec, p)] + inputs.random_raws(g, rng)[1:]
+                cal.append(inputs.model_feed(rs))
+            ranges = calib.calibrate(g, cal, args.calib_method)
+        pix = inputs.specs[0]["name"] if inputs.specs[0]["layout"] == "nhwc" and inputs.specs[0]["dtype"] == "u8" \
+            else None
+        P = npu.plan(g, ranges, act_q, wq, pixel_input=pix)
+    elif args.precision == "fp16":
+        die("fp16 is not implemented yet")
+
+    em = lower.Emitter(g)
+    in_specs = emit(em, g, inputs, P)
+    model = {"inputs": in_specs, "outputs": [em.tensor(o) for o in g.outputs], "tensors": em.tensors,
+             "nodes": em.nodes}
+    with open(args.out, "wb") as f:
+        f.write(mpack.dumps(model))
+    ops = {}
+    for nd in em.nodes:
+        ops[nd["op"]] = ops.get(nd["op"], 0) + 1
+    print(f"rnpu: {args.out}: {len(em.nodes)} nodes, {len(em.tensors)} tensors;",
+          " ".join(f"{k}:{v}" for k, v in sorted(ops.items())))
+    if args.ref:
+        np.savez(args.ref, **{f"in{k}": r for k, r in enumerate(raws)},
+                 **{f"out{k}": np.asarray(ref[o], np.float32) for k, o in enumerate(g.outputs)})
+        print(f"rnpu: {args.ref}: {len(raws)} inputs, {len(g.outputs)} reference outputs")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

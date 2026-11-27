@@ -7,6 +7,35 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Added
+- **Open NPU backend: any ONNX model, compiled by RCDL's own compiler and
+  run as a graph of NPU segments and CPU operators.** `scripts/rnpu`
+  (`PYTHONPATH=scripts python3 -m rnpu model.onnx out.rnpu ...`) fixes the
+  input shapes, runs the model once in onnxruntime to learn every tensor's
+  shape, folds everything the static shapes make constant (Shape and all
+  that hangs off it, BatchNormalization into the convolution before it), and
+  places each operator: int8 on the NPU where it can run there
+  (convolutions with their ReLU, sigmoid, SiLU and residual addition fused,
+  max pools, global average pools, additions, nearest x2 upsampling,
+  concatenation and splitting along channels as views of one buffer), on the
+  CPU in float32 otherwise, converting tensors where the two meet. The input
+  contract is rknn-toolkit2's (an image input fed NHWC, u8 or float32, with
+  its mean / std inside the model), so a compiled model stands in for its
+  `.rknn`. Quantization comes from the model's QDQ nodes (onnxruntime's
+  static quantization; the ReLUs its quantizer folds into a zero point are
+  put back) or from RCDL's own calibration (min / max or percentile) on a
+  list of images. `rcdl::npu::Model` (`include/rcdl/npu/model.h`) loads the
+  result (`.rnpu` format 3), every shape static, the CPU operators
+  (`src/npu/cpu_ops.cc`: about 80 ONNX operators, elementwise with
+  broadcasting, reductions, softmax, normalizations, MatMul / Gemm / Conv /
+  ConvTranspose on a blocked, threaded GEMM, pools, the data-movement
+  operators, Resize, GridSample, LSTM / GRU) built once at load time.
+  `examples/npu_run` runs one on `.npy` inputs and `python3 -m rnpu.check`
+  compares it with onnxruntime. Measured on the board (RK3588S, BSP kernel
+  6.1.118, rknpu 0.9.8): ResNet-18, Real-ESRGAN Compact, OSNet and
+  Depth-Anything-V2-Small compiled for the CPU alone reproduce onnxruntime
+  (cosine 1.000000); compiled for int8, ResNet-18 runs as one NPU submission
+  and YOLOv8n as three, both against the float model at the cosines int8
+  gives (0.9995; 0.983 to 0.9997 per output).
 - **Open NPU backend, first step (experimental): one quantized convolution
   on the RK3588 NPU without librknnrt.** `rcdl::npu::Device` / `Buffer` talk
   to the rknpu DRM driver directly (allocation, cache sync, task submission);

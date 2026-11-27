@@ -1,0 +1,443 @@
+# SPDX-License-Identifier: Apache-2.0
+"""What runs on the NPU, int8: convolutions (with ReLU, sigmoid or SiLU, and
+a residual addition, fused), max pools, global average pools, additions,
+nearest x2 upsampling, and concatenation / splitting along channels in
+multiples of 16 (no copy: the tensors are channel slices of one buffer).
+Everything else stays on the CPU in float32, the tensors converted where
+the two meet.
+
+plan() decides; the emission is interleaved with the CPU nodes, in the
+graph's order, by __main__.emit().
+
+NPU tensors are NCHW with N = 1 (a [1, C] tensor is C x 1 x 1), stored as
+[C/16][H][W][16] int8 with a per-tensor scale and zero point.
+"""
+import collections
+
+import numpy as np
+
+from .calib import qparams
+from .ir import die
+
+ACT_NONE, ACT_RELU, ACT_SIGMOID, ACT_SILU = 0, 1, 2, 3
+
+
+def chw(shape):
+    """The NPU (C, H, W) of an ONNX shape, or None."""
+    if len(shape) == 4 and shape[0] == 1:
+        return shape[1], shape[2], shape[3]
+    if len(shape) == 2 and shape[0] == 1:
+        return shape[1], 1, 1
+    return None
+
+
+class Op:
+    """One NPU node: kind, the ONNX nodes it replaces, inputs, output."""
+
+    def __init__(self, kind, anchor, members, ins, out, **kw):
+        self.kind, self.anchor, self.members, self.ins, self.out = kind, anchor, members, ins, out
+        self.__dict__.update(kw)
+
+
+class UnionFind:
+    def __init__(self):
+        self.parent = {}
+
+    def find(self, x):
+        self.parent.setdefault(x, x)
+        while self.parent[x] != x:
+            self.parent[x] = self.parent[self.parent[x]]
+            x = self.parent[x]
+        return x
+
+    def union(self, a, b):
+        ra, rb = self.find(a), self.find(b)
+        if ra != rb:
+            self.parent[rb] = ra
+
+
+class Views:
+    """Tensors that are channel slices of another: root and channel offset."""
+
+    def __init__(self):
+        self.parent, self.off = {}, {}
+
+    def find(self, t):
+        self.parent.setdefault(t, t)
+        self.off.setdefault(t, 0)
+        if self.parent[t] == t:
+            return t, 0
+        root, o = self.find(self.parent[t])
+        self.parent[t], self.off[t] = root, self.off[t] + o
+        return root, self.off[t]
+
+    def link(self, child, parent, off):
+        rc, oc = self.find(child)
+        rp, op = self.find(parent)
+        if rc == rp:
+            return oc == op + off
+        delta = op + off - oc
+        if delta >= 0:
+            self.parent[rc], self.off[rc] = rp, delta
+        else:
+            self.parent[rp], self.off[rp] = rc, -delta
+        return True
+
+
+def align(v, a):
+    return (v + a - 1) // a * a
+
+
+class Plan:
+    def __init__(self, g, ranges, act_q, wq, pixel_input):
+        self.g = g
+        self.ranges = ranges      # {tensor: (lo, hi)} from calibration
+        self.act_q = act_q        # {tensor: (scale, zp)} from QDQ (wins)
+        self.wq = wq              # {weight const: (int8, scales, zps)} from QDQ
+        self.pixel_input = pixel_input  # the normalised image tensor, if the NPU may read its pixels
+        self.ops = []
+        self.by_anchor = {}
+        self.member_of = {}
+        self.quant = {}
+        self.alias = {}           # an NPU reshape's output -> its input
+        self.views = Views()
+
+    # -- quantization --------------------------------------------------------
+    def q(self, t):
+        t = self.resolve(t)
+        if t in self.quant:
+            return self.quant[t]
+        if t in self.act_q:
+            return self.act_q[t]
+        if t in self.ranges:
+            return qparams(*self.ranges[t])
+        die(f"{t}: no calibration range")
+
+    def has_q(self, t):
+        t = self.resolve(t)
+        return t in self.quant or t in self.act_q or t in self.ranges
+
+    def resolve(self, t):
+        while t in self.alias:
+            t = self.alias[t]
+        return t
+
+
+def _weights_q(plan, wname, w):
+    """Per output channel uint8 (int8 + 128) weights and scales."""
+    if wname in plan.wq:
+        q, s, zp = plan.wq[wname]
+        q = np.asarray(q)
+        if q.dtype != np.int8:
+            die(f"{wname}: QDQ weights must be int8")
+        s = np.broadcast_to(np.asarray(s, np.float64).reshape(-1), (q.shape[0],)) if np.size(s) > 1 else \
+            np.full(q.shape[0], float(np.asarray(s).reshape(-1)[0]))
+        zp = np.broadcast_to(np.asarray(zp, np.int64).reshape(-1), (q.shape[0],)) if np.size(zp) > 1 else \
+            np.full(q.shape[0], int(np.asarray(zp).reshape(-1)[0]))
+        return (q.astype(np.int16) + 128).astype(np.uint8), s.astype(np.float64), (zp + 128).astype(np.int64)
+    w = np.asarray(w, np.float64)
+    o = w.shape[0]
+    m = np.abs(w.reshape(o, -1)).max(axis=1)
+    s = np.where(m > 0, m / 127.0, 1.0)
+    q = np.clip(np.round(w / s.reshape(-1, *([1] * (w.ndim - 1)))), -127, 127).astype(np.int16)
+    return (q + 128).astype(np.uint8), s, np.full(o, 128, np.int64)
+
+
+def plan(g, ranges, act_q, wq, pixel_input=None):
+    """Decides which ONNX nodes become NPU nodes. Returns the Plan."""
+    P = Plan(g, ranges, act_q, wq, pixel_input)
+    prod, cons = g.producers(), g.consumers()
+    order = {id(n): i for i, n in enumerate(g.nodes)}
+    outputs = set(g.outputs)
+
+    def readers(t):
+        return len(cons.get(t, [])) + (t in outputs)
+
+    def is_act4(t):
+        return t in g.shape and chw(g.shape[t]) is not None and t not in g.consts
+
+    taken = set()
+
+    def take(op):
+        P.ops.append(op)
+        for n in op.members:
+            taken.add(id(n))
+
+    def single_reader(t, op_type):
+        c = cons.get(t, [])
+        return c[0] if len(c) == 1 and c[0].op == op_type and t not in outputs else None
+
+    # 1. Convolutions (and Gemm / MatMul of a [1, K] vector), with their
+    #    activation fused.
+    for n in g.nodes:
+        if id(n) in taken:
+            continue
+        conv = None
+        if n.op == "Conv" and len(g.shape[n.inputs[0]]) == 4 and g.is_const(n.inputs[1]) and \
+                (len(n.inputs) < 3 or not n.inputs[2] or g.is_const(n.inputs[2])):
+            w = g.consts[n.inputs[1]]
+            O, I, kh, kw = w.shape
+            C = g.shape[n.inputs[0]][1]
+            grp = n.attr("group", 1)
+            dw = grp == C and I == 1 and O == C and grp > 1
+            dil = n.attr("dilations", [1, 1])
+            st = n.attr("strides", [1, 1])
+            pads = n.attr("pads", [0, 0, 0, 0])
+            if n.attr("auto_pad", "NOTSET") not in ("NOTSET", "VALID"):
+                pads = None
+            ok = (grp == 1 or dw) and list(dil) == [1, 1] and 1 <= kh <= 16 and 1 <= kw <= 16 and \
+                max(st) <= 7 and pads is not None and max(pads) <= 15 and g.shape[n.inputs[0]][0] == 1
+            pix = n.inputs[0] == pixel_input and C == 3 and not dw
+            if ok and (C >= 2 or pix):
+                b = g.consts[n.inputs[2]] if len(n.inputs) > 2 and n.inputs[2] else None
+                conv = dict(w=w, wname=n.inputs[1], b=b, kh=kh, kw=kw, sh=st[0], sw=st[1], pads=list(pads),
+                            dw=dw, pix=pix)
+        elif n.op == "Gemm" and g.is_const(n.inputs[1]) and len(g.shape[n.inputs[0]]) == 2 and \
+                g.shape[n.inputs[0]][0] == 1 and n.attr("transA", 0) == 0 and n.attr("alpha", 1.0) == 1.0 and \
+                n.attr("beta", 1.0) == 1.0 and (len(n.inputs) < 3 or not n.inputs[2] or g.is_const(n.inputs[2])):
+            w = np.asarray(g.consts[n.inputs[1]])
+            w = w if n.attr("transB", 0) else w.T
+            if g.shape[n.inputs[0]][1] >= 2:
+                b = np.asarray(g.consts[n.inputs[2]]).reshape(-1) if len(n.inputs) > 2 and n.inputs[2] else None
+                if b is not None and b.size == 1:
+                    b = np.full(w.shape[0], float(b[0]))
+                conv = dict(w=w.reshape(w.shape[0], w.shape[1], 1, 1), wname=None if n.attr("transB", 0) == 0
+                            else n.inputs[1], b=b, kh=1, kw=1, sh=1, sw=1, pads=[0, 0, 0, 0], dw=False, pix=False)
+        elif n.op == "MatMul" and g.is_const(n.inputs[1]) and len(g.shape[n.inputs[0]]) == 2 and \
+                g.shape[n.inputs[0]][0] == 1 and np.ndim(g.consts[n.inputs[1]]) == 2 and g.shape[n.inputs[0]][1] >= 2:
+            w = np.asarray(g.consts[n.inputs[1]]).T
+            conv = dict(w=w.reshape(w.shape[0], w.shape[1], 1, 1), wname=None, b=None, kh=1, kw=1, sh=1, sw=1,
+                        pads=[0, 0, 0, 0], dw=False, pix=False)
+        elif n.op == "GlobalAveragePool" and is_act4(n.inputs[0]):
+            C, H, W = chw(g.shape[n.inputs[0]])
+            if H <= 16 and W <= 16 and C >= 2:
+                conv = dict(gap=True, kh=H, kw=W, sh=1, sw=1, pads=[0, 0, 0, 0], dw=True, pix=False, b=None)
+        if conv is None:
+            continue
+        members = [n]
+        out = n.outputs[0]
+        act, add, relu = ACT_NONE, None, False
+        # Activation: Relu; Sigmoid; Mul(x, Sigmoid(x)) = SiLU.
+        r = single_reader(out, "Relu")
+        if r is not None:
+            members.append(r)
+            out, relu = r.outputs[0], True
+        else:
+            cs = cons.get(out, [])
+            if out not in outputs and len(cs) == 1 and cs[0].op == "Sigmoid":
+                members.append(cs[0])
+                out, act = cs[0].outputs[0], ACT_SIGMOID
+            elif out not in outputs and len(cs) == 2:
+                sig = next((c for c in cs if c.op == "Sigmoid"), None)
+                mul = next((c for c in cs if c.op == "Mul"), None)
+                if sig is not None and mul is not None and sig.outputs[0] in mul.inputs and out in mul.inputs and \
+                        readers(sig.outputs[0]) == 1:
+                    members += [sig, mul]
+                    out, act = mul.outputs[0], ACT_SILU
+        take(Op("conv", members[-1], members, [n.inputs[0]], out, act=act, relu=relu, add=None, **conv))
+
+    # A residual Add(conv, other) [+ Relu] goes into the convolution that
+    # finishes last (its other input is then ready), if it has no
+    # activation and nothing else reads it; else it is an NPU Add of its own.
+    conv_by_out = {op.out: op for op in P.ops if op.kind == "conv"}
+    for n in g.nodes:
+        if id(n) in taken or n.op != "Add" or len(n.inputs) != 2:
+            continue
+        cands = []
+        for t, other in ((n.inputs[0], n.inputs[1]), (n.inputs[1], n.inputs[0])):
+            op = conv_by_out.get(t)
+            if op is not None and op.act == ACT_NONE and not op.relu and op.add is None and readers(t) == 1 and \
+                    other != t and other in g.shape and g.shape[other] == g.shape[n.outputs[0]] == g.shape[t] and \
+                    is_act4(other) and not getattr(op, "gap", False):
+                cands.append((order[id(op.anchor)], op, other))
+        if not cands:
+            continue
+        _, op, other = max(cands, key=lambda c: c[0])
+        op.members.append(n)
+        taken.add(id(n))
+        op.add, op.out = other, n.outputs[0]
+        op.ins = op.ins[:1] + [other]
+        r = single_reader(op.out, "Relu")
+        if r is not None and id(r) not in taken:
+            op.members.append(r)
+            taken.add(id(r))
+            op.out, op.relu = r.outputs[0], True
+        op.anchor = op.members[-1]
+
+    # 2. Pools, additions, upsampling, concat / split views, reshapes.
+    for n in g.nodes:
+        if id(n) in taken:
+            continue
+        x = n.inputs[0] if n.inputs else None
+        if n.op == "MaxPool" and is_act4(x) and len(n.outputs) == 1:
+            k = n.attr("kernel_shape")
+            st = n.attr("strides", [1, 1])
+            if len(k) == 2 and k[0] == k[1] and st[0] == st[1] and not n.attr("ceil_mode", 0) and \
+                    n.attr("auto_pad", "NOTSET") == "NOTSET" and list(n.attr("dilations", [1, 1])) == [1, 1] and \
+                    g.shape[x][1] >= 2:
+                take(Op("pool", n, [n], [x], n.outputs[0], k=k[0], stride=st[0], pads=list(n.attr("pads", [0] * 4))))
+        elif n.op == "Add" and len(n.inputs) == 2 and all(is_act4(t) for t in n.inputs) and n.inputs[0] != n.inputs[1] and \
+                g.shape[n.inputs[0]] == g.shape[n.inputs[1]] == g.shape[n.outputs[0]] and g.shape[x][1] >= 2:
+            relu = False
+            out = n.outputs[0]
+            members = [n]
+            r = single_reader(out, "Relu")
+            if r is not None and id(r) not in taken:
+                members.append(r)
+                out, relu = r.outputs[0], True
+            take(Op("add", members[-1], members, list(n.inputs), out, relu=relu))
+        elif n.op == "Resize" and is_act4(x) and n.attr("mode", "nearest") == "nearest":
+            s_in, s_out = g.shape[x], g.shape[n.outputs[0]]
+            if s_out[:2] == s_in[:2] and s_out[2] == 2 * s_in[2] and s_out[3] == 2 * s_in[3] and s_in[1] >= 2:
+                take(Op("up", n, [n], [x], n.outputs[0]))
+        elif n.op == "Concat" and n.attr("axis") in (1, -3) and all(is_act4(t) or t in g.consts for t in n.inputs) \
+                and len(g.shape[n.outputs[0]]) == 4 and not any(t in g.consts for t in n.inputs):
+            take(Op("concat", n, [n], list(n.inputs), n.outputs[0]))
+        elif n.op == "Split" and n.attr("axis", 0) in (1, -3) and is_act4(x) and len(g.shape[x]) == 4:
+            take(Op("split", n, [n], [x], None, outs=list(n.outputs)))
+        elif n.op in ("Reshape", "Flatten", "Squeeze", "Unsqueeze") and is_act4(x) and \
+                n.outputs[0] in g.shape and chw(g.shape[n.outputs[0]]) == chw(g.shape[x]) and \
+                chw(g.shape[x])[1:] == (1, 1):
+            take(Op("alias", n, [n], [x], n.outputs[0]))
+
+    # 3. Views: concat inputs and split outputs are slices of one buffer, at
+    #    channel offsets in multiples of 16, all with one quantization. Drop
+    #    any concat / split that cannot be one.
+    npu_out = {op.out for op in P.ops if op.out} | {o for op in P.ops if op.kind == "split" for o in op.outs}
+    for op in list(P.ops):
+        if op.kind == "alias":
+            P.alias[op.out] = op.ins[0]
+    keep = []
+    for op in P.ops:
+        if op.kind == "concat":
+            offs, off = [], 0
+            for t in op.ins:
+                offs.append(off)
+                off += g.shape[t][1]
+            # Every input written by an NPU op that is not itself a view, read
+            # by nothing it would be copied for... keep it simple: each input
+            # must be produced on the NPU and be the output of exactly this
+            # concat's slice.
+            good = all(o % 16 == 0 for o in offs) and all(t in npu_out for t in op.ins) and \
+                len(set(op.ins)) == len(op.ins)
+            if good:
+                trial = Views()
+                trial.parent, trial.off = dict(P.views.parent), dict(P.views.off)
+                good = all(trial.link(t, op.out, o) for t, o in zip(op.ins, offs))
+            if not good:
+                _untake(P, op, taken)
+                continue
+            for t, o in zip(op.ins, offs):
+                P.views.link(t, op.out, o)
+            op.offs = offs
+        elif op.kind == "split":
+            offs, off = [], 0
+            for t in op.outs:
+                offs.append(off)
+                off += g.shape[t][1]
+            if not all(o % 16 == 0 for o in offs):
+                _untake(P, op, taken)
+                continue
+            ok = True
+            for t, o in zip(op.outs, offs):
+                ok = ok and P.views.link(t, op.ins[0], o)
+            if not ok:
+                die(f"{op.anchor.name}: a split whose outputs are already slices elsewhere")
+            op.offs = offs
+        keep.append(op)
+    P.ops = keep
+
+    # 4. One quantization per group of tensors a view, pool or upsample joins.
+    uf = UnionFind()
+    for op in P.ops:
+        if op.kind == "concat":
+            for t in op.ins:
+                uf.union(op.out, t)
+        elif op.kind == "split":
+            for t in op.outs:
+                uf.union(op.ins[0], t)
+        elif op.kind in ("pool", "up"):
+            uf.union(op.ins[0], op.out)
+    for op in P.ops:  # a sigmoid's range is [0, 1], whatever calibration saw
+        if op.kind == "conv" and op.act == ACT_SIGMOID:
+            P.quant[op.out] = (1.0 / 255.0, 0)
+    groups = collections.defaultdict(list)
+    for t in list(uf.parent):
+        groups[uf.find(t)].append(t)
+    for members in groups.values():
+        if len(members) < 2:
+            continue
+        qs = [P.q(t) for t in members if P.has_q(t)]
+        if not qs:
+            die(f"{members[0]}: no calibration range")
+        lo = min((0 - zp) * s for s, zp in qs)
+        hi = max((255 - zp) * s for s, zp in qs)
+        sq = qparams(lo, hi)
+        for t in members:
+            P.quant[t] = sq
+
+    # 5. A convolution writes its channels rounded up to 32 (16 when row
+    #    packed it still writes the full width): in a shared buffer that must
+    #    not run into a slice another op writes.
+    written = collections.defaultdict(list)
+    for op in P.ops:
+        if op.kind in ("conv", "pool", "add", "up"):
+            root, off = P.views.find(op.out)
+            c = g.shape[op.out][1] if len(g.shape[op.out]) >= 2 else 1
+            ext = align(max(c, 32), 32) if op.kind == "conv" else align(c, 16)
+            written[root].append((off, ext, op))
+    for root, items in written.items():
+        for off, ext, op in items:
+            for off2, _, op2 in items:
+                if op2 is not op and off < off2 < off + ext:
+                    die(f"{op.out}: its 32-channel write would overwrite {op2.out} in their shared buffer")
+    for op in P.ops:
+        op.order = order[id(op.anchor)]
+        for n in op.members:
+            P.member_of[id(n)] = op
+        P.by_anchor[id(op.anchor)] = op
+    return P
+
+
+def _untake(P, op, taken):
+    for n in op.members:
+        taken.discard(id(n))
+
+
+def conv_attrs(P, op, in_q):
+    """The runtime attributes of an NPU convolution."""
+    g = P.g
+    xs, xzp = in_q
+    os_, ozp = P.q(op.out)
+    C, H, W = chw(g.shape[P.resolve(op.ins[0])]) if not op.pix else chw(g.shape[op.ins[0]])
+    OC = chw(g.shape[op.out])[0]
+    if getattr(op, "gap", False):
+        k = H * W
+        wq = np.full((H, W, C), 129, np.uint8)  # 1 with zero point 128
+        ch_s, ch_zp, wscale, wzp = [], [], 1.0 / k, 128
+        bias = np.zeros(C, np.int32)
+    else:
+        q, s, zp = _weights_q(P, op.wname, op.w)
+        q = q.reshape(np.shape(op.w))
+        if op.dw:
+            wq = q.transpose(2, 3, 1, 0)[:, :, 0, :]  # [C][1][kh][kw] -> [kh][kw][C]
+        else:
+            wq = q.transpose(0, 2, 3, 1)  # OIHW -> OHWI
+        ch_s = [float(v) for v in s]
+        ch_zp = [int(v) for v in zp] if np.any(zp != 128) else []
+        wscale, wzp = float(np.mean(s)), 128
+        if op.b is None:
+            bias = np.zeros(OC, np.int32)
+        else:
+            bias = np.round(np.asarray(op.b, np.float64).reshape(-1) / (xs * s)).astype(np.int64)
+            if np.any(np.abs(bias) > 2**31 - 1):
+                die(f"{op.anchor.name}: the quantized bias overflows int32")
+            bias = bias.astype(np.int32)
+    pt, pl, pb, pr = op.pads
+    a = dict(in_h=H, in_w=W, in_c=C, out_c=OC, kh=op.kh, kw=op.kw, sh=op.sh, sw=op.sw, pads=[pt, pb, pl, pr],
+             depthwise=int(op.dw), relu=int(op.relu), act=op.act, add=int(op.add is not None),
+             in_q=[xs, xzp], out_q=[os_, ozp], w_q=[wscale, wzp], w_scales=ch_s, w_zps=ch_zp,
+             weights=np.ascontiguousarray(wq).tobytes(), bias=bias.astype("<i4").tobytes())
+    if op.add is not None:
+        a["add_q"] = list(P.q(op.add))
+    return a

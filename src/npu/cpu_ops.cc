@@ -1,0 +1,1522 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "cpu_ops.h"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cmath>
+#include <condition_variable>
+#include <cstring>
+#include <limits>
+#include <mutex>
+#include <numeric>
+#include <thread>
+
+#include "rcdl/core/status.h"
+
+namespace rcdl::npu::cpu {
+
+namespace {
+
+[[noreturn]] void fail(const std::string& m) { throw Error(-1, "RCDL npu cpu: " + m); }
+
+using mpack::Value;
+
+// --- a small thread pool ----------------------------------------------------
+
+class Pool {
+ public:
+  void resize(int n) {
+    stop();
+    want_ = std::max(1, n);
+  }
+  void run(int64_t n, const std::function<void(int64_t, int64_t)>& fn, int64_t min_chunk) {
+    const int64_t chunks = std::min<int64_t>(want_, std::max<int64_t>(1, n / std::max<int64_t>(1, min_chunk)));
+    if (chunks <= 1) {
+      fn(0, n);
+      return;
+    }
+    start();
+    std::unique_lock<std::mutex> lk(m_);
+    fn_ = &fn;
+    n_ = n;
+    chunks_ = chunks;
+    next_ = 0;
+    done_ = 0;
+    ++gen_;
+    cv_.notify_all();
+    lk.unlock();
+    work();
+    lk.lock();
+    done_cv_.wait(lk, [&] { return done_ == chunks_; });
+    fn_ = nullptr;
+  }
+  ~Pool() { stop(); }
+
+ private:
+  void work() {
+    for (;;) {
+      const int64_t c = next_.fetch_add(1);
+      if (c >= chunks_) return;
+      const int64_t b = n_ * c / chunks_, e = n_ * (c + 1) / chunks_;
+      (*fn_)(b, e);
+      std::lock_guard<std::mutex> lk(m_);
+      if (++done_ == chunks_) done_cv_.notify_all();
+    }
+  }
+  void start() {
+    if (!threads_.empty() || want_ <= 1) return;
+    quit_ = false;
+    for (int k = 0; k + 1 < want_; ++k)
+      threads_.emplace_back([this] {
+        uint64_t seen = 0;
+        for (;;) {
+          std::unique_lock<std::mutex> lk(m_);
+          cv_.wait(lk, [&] { return quit_ || gen_ != seen; });
+          if (quit_) return;
+          seen = gen_;
+          lk.unlock();
+          if (fn_) work();
+        }
+      });
+  }
+  void stop() {
+    {
+      std::lock_guard<std::mutex> lk(m_);
+      quit_ = true;
+    }
+    cv_.notify_all();
+    for (auto& t : threads_) t.join();
+    threads_.clear();
+  }
+  int want_ = 4;
+  std::vector<std::thread> threads_;
+  std::mutex m_;
+  std::condition_variable cv_, done_cv_;
+  const std::function<void(int64_t, int64_t)>* fn_ = nullptr;
+  int64_t n_ = 0, chunks_ = 0;
+  std::atomic<int64_t> next_{0};
+  int64_t done_ = 0;
+  uint64_t gen_ = 0;
+  bool quit_ = false;
+};
+
+Pool& pool() {
+  static Pool p;
+  return p;
+}
+
+// --- shapes -----------------------------------------------------------------
+
+int64_t numel(const Shape& s) {
+  int64_t n = 1;
+  for (int64_t d : s) n *= d;
+  return n;
+}
+
+Shape stridesOf(const Shape& s) {
+  Shape st(s.size(), 1);
+  for (int k = int(s.size()) - 2; k >= 0; --k) st[size_t(k)] = st[size_t(k) + 1] * s[size_t(k) + 1];
+  return st;
+}
+
+/// Strides of `in` read as broadcast to `out`'s rank and shape.
+Shape bcastStrides(const Shape& in, const Shape& out) {
+  Shape s(out.size(), 0);
+  int64_t st = 1;
+  for (int k = int(in.size()) - 1, j = int(out.size()) - 1; k >= 0 && j >= 0; --k, --j) {
+    s[size_t(j)] = in[size_t(k)] == 1 ? 0 : st;
+    st *= in[size_t(k)];
+  }
+  return s;
+}
+
+/// Calls f(dst_index, src offsets...) over every element of `out`, with
+/// each operand's broadcast strides, the innermost axis as a run.
+template <size_t N, typename F>
+void forEachBroadcast(const Shape& out, const std::array<Shape, N>& strides, F f) {
+  const size_t r = out.size();
+  if (r == 0) {
+    std::array<int64_t, N> off{};
+    f(int64_t(0), off, int64_t(1), std::array<int64_t, N>{});
+    return;
+  }
+  const int64_t inner = out[r - 1];
+  std::array<int64_t, N> inner_st{};
+  for (size_t k = 0; k < N; ++k) inner_st[k] = strides[k][r - 1];
+  const int64_t outer = numel(out) / std::max<int64_t>(1, inner);
+  std::vector<int64_t> idx(r, 0);
+  std::array<int64_t, N> off{};
+  for (int64_t o = 0; o < outer; ++o) {
+    f(o * inner, off, inner, inner_st);
+    for (int d = int(r) - 2; d >= 0; --d) {
+      if (++idx[size_t(d)] < out[size_t(d)]) {
+        for (size_t k = 0; k < N; ++k) off[k] += strides[k][size_t(d)];
+        break;
+      }
+      for (size_t k = 0; k < N; ++k) off[k] -= strides[k][size_t(d)] * (out[size_t(d)] - 1);
+      idx[size_t(d)] = 0;
+    }
+  }
+}
+
+template <typename F>
+Kernel unary(Tensor* x, Tensor* y, F f) {
+  return [x, y, f] {
+    const float* a = x->data.data();
+    float* o = y->data.data();
+    const size_t n = y->data.size();
+    for (size_t i = 0; i < n; ++i) o[i] = f(a[i]);
+  };
+}
+
+template <typename F>
+Kernel binary(Tensor* a, Tensor* b, Tensor* y, F f) {
+  const Shape out = y->shape;
+  const std::array<Shape, 2> st{bcastStrides(a->shape, out), bcastStrides(b->shape, out)};
+  const bool same = a->numel() == y->numel() && b->numel() == y->numel();
+  return [a, b, y, f, out, st, same] {
+    const float* A = a->data.data();
+    const float* B = b->data.data();
+    float* O = y->data.data();
+    if (same) {
+      const size_t n = y->data.size();
+      for (size_t i = 0; i < n; ++i) O[i] = f(A[i], B[i]);
+      return;
+    }
+    forEachBroadcast<2>(out, st, [&](int64_t dst, const std::array<int64_t, 2>& off, int64_t n,
+                                     const std::array<int64_t, 2>& is) {
+      const float* pa = A + off[0];
+      const float* pb = B + off[1];
+      float* po = O + dst;
+      if (is[0] == 1 && is[1] == 1) {
+        for (int64_t j = 0; j < n; ++j) po[j] = f(pa[j], pb[j]);
+      } else if (is[0] == 1 && is[1] == 0) {
+        const float bv = *pb;
+        for (int64_t j = 0; j < n; ++j) po[j] = f(pa[j], bv);
+      } else if (is[0] == 0 && is[1] == 1) {
+        const float av = *pa;
+        for (int64_t j = 0; j < n; ++j) po[j] = f(av, pb[j]);
+      } else {
+        for (int64_t j = 0; j < n; ++j) po[j] = f(pa[j * is[0]], pb[j * is[1]]);
+      }
+    });
+  };
+}
+
+float sigmoidf(float x) { return 1.f / (1.f + std::exp(-x)); }
+
+// --- GEMM -------------------------------------------------------------------
+
+void gemmBlock(int64_t m0, int64_t m1, int64_t N, int64_t K, const float* __restrict A, int64_t lda,
+               const float* __restrict B, int64_t ldb, float* __restrict C, int64_t ldc, bool acc) {
+  constexpr int64_t KB = 256, NB = 512;
+  for (int64_t i = m0; i < m1; ++i)
+    if (!acc) std::memset(C + i * ldc, 0, size_t(N) * sizeof(float));
+  for (int64_t n0 = 0; n0 < N; n0 += NB) {
+    const int64_t n1 = std::min(N, n0 + NB);
+    for (int64_t k0 = 0; k0 < K; k0 += KB) {
+      const int64_t k1 = std::min(K, k0 + KB);
+      int64_t i = m0;
+      for (; i + 4 <= m1; i += 4) {
+        float* __restrict c0 = C + i * ldc;
+        float* __restrict c1 = c0 + ldc;
+        float* __restrict c2 = c1 + ldc;
+        float* __restrict c3 = c2 + ldc;
+        for (int64_t k = k0; k < k1; ++k) {
+          const float a0 = A[i * lda + k], a1 = A[(i + 1) * lda + k], a2 = A[(i + 2) * lda + k],
+                      a3 = A[(i + 3) * lda + k];
+          const float* __restrict b = B + k * ldb;
+          for (int64_t j = n0; j < n1; ++j) {
+            const float bv = b[j];
+            c0[j] += a0 * bv;
+            c1[j] += a1 * bv;
+            c2[j] += a2 * bv;
+            c3[j] += a3 * bv;
+          }
+        }
+      }
+      for (; i < m1; ++i) {
+        float* __restrict c = C + i * ldc;
+        for (int64_t k = k0; k < k1; ++k) {
+          const float a = A[i * lda + k];
+          const float* __restrict b = B + k * ldb;
+          for (int64_t j = n0; j < n1; ++j) c[j] += a * b[j];
+        }
+      }
+    }
+  }
+}
+
+}  // namespace
+
+void setThreads(int n) { pool().resize(n); }
+
+void parallelFor(int64_t n, const std::function<void(int64_t, int64_t)>& fn, int64_t min_chunk) {
+  pool().run(n, fn, min_chunk);
+}
+
+void sgemm(int64_t M, int64_t N, int64_t K, const float* A, int64_t lda, const float* B, int64_t ldb, float* C,
+           int64_t ldc, bool accumulate) {
+  if (M <= 0 || N <= 0) return;
+  if (K <= 0) {
+    if (!accumulate)
+      for (int64_t i = 0; i < M; ++i) std::memset(C + i * ldc, 0, size_t(N) * sizeof(float));
+    return;
+  }
+  const int64_t work = M * N * K;
+  if (work < (1 << 18) || M < 8) {
+    // Small, or a matrix-vector product: split over columns instead.
+    if (M < 8 && work >= (1 << 18) && N >= 64) {
+      parallelFor(N, [&](int64_t b, int64_t e) {
+        gemmBlock(0, M, e - b, K, A, lda, B + b, ldb, C + b, ldc, accumulate);
+      }, 32);
+      return;
+    }
+    gemmBlock(0, M, N, K, A, lda, B, ldb, C, ldc, accumulate);
+    return;
+  }
+  parallelFor(M, [&](int64_t b, int64_t e) { gemmBlock(b, e, N, K, A, lda, B, ldb, C, ldc, accumulate); }, 4);
+}
+
+namespace {
+
+// --- operators ----------------------------------------------------------------
+
+Kernel buildUnary(const std::string& op, const Value& n, Tensor* x, Tensor* y) {
+  if (op == "Relu") return unary(x, y, [](float v) { return v > 0 ? v : 0.f; });
+  if (op == "Sigmoid") return unary(x, y, sigmoidf);
+  if (op == "Tanh") return unary(x, y, [](float v) { return std::tanh(v); });
+  if (op == "Exp") return unary(x, y, [](float v) { return std::exp(v); });
+  if (op == "Log") return unary(x, y, [](float v) { return std::log(v); });
+  if (op == "Sqrt") return unary(x, y, [](float v) { return std::sqrt(v); });
+  if (op == "Abs") return unary(x, y, [](float v) { return std::fabs(v); });
+  if (op == "Neg") return unary(x, y, [](float v) { return -v; });
+  if (op == "Erf") return unary(x, y, [](float v) { return std::erf(v); });
+  if (op == "Sin") return unary(x, y, [](float v) { return std::sin(v); });
+  if (op == "Cos") return unary(x, y, [](float v) { return std::cos(v); });
+  if (op == "Tan") return unary(x, y, [](float v) { return std::tan(v); });
+  if (op == "Atan") return unary(x, y, [](float v) { return std::atan(v); });
+  if (op == "Asin") return unary(x, y, [](float v) { return std::asin(v); });
+  if (op == "Acos") return unary(x, y, [](float v) { return std::acos(v); });
+  if (op == "Sinh") return unary(x, y, [](float v) { return std::sinh(v); });
+  if (op == "Cosh") return unary(x, y, [](float v) { return std::cosh(v); });
+  if (op == "Floor") return unary(x, y, [](float v) { return std::floor(v); });
+  if (op == "Ceil") return unary(x, y, [](float v) { return std::ceil(v); });
+  if (op == "Round") return unary(x, y, [](float v) { return std::nearbyint(v); });
+  if (op == "Reciprocal") return unary(x, y, [](float v) { return 1.f / v; });
+  if (op == "Sign") return unary(x, y, [](float v) { return float((v > 0) - (v < 0)); });
+  if (op == "Not") return unary(x, y, [](float v) { return v != 0 ? 0.f : 1.f; });
+  if (op == "IsNaN") return unary(x, y, [](float v) { return std::isnan(v) ? 1.f : 0.f; });
+  if (op == "IsInf") return unary(x, y, [](float v) { return std::isinf(v) ? 1.f : 0.f; });
+  if (op == "Softplus")
+    return unary(x, y, [](float v) { return v > 20 ? v : std::log1p(std::exp(v)); });
+  if (op == "Softsign") return unary(x, y, [](float v) { return v / (1.f + std::fabs(v)); });
+  if (op == "Mish")
+    return unary(x, y, [](float v) { return v * std::tanh(v > 20 ? v : std::log1p(std::exp(v))); });
+  if (op == "HardSwish")
+    return unary(x, y, [](float v) { return v * std::min(1.f, std::max(0.f, v / 6.f + 0.5f)); });
+  if (op == "Identity" || op == "Reshape") return unary(x, y, [](float v) { return v; });
+  if (op == "LeakyRelu") {
+    const float a = float(n["alpha"].asFloat());
+    return unary(x, y, [a](float v) { return v >= 0 ? v : v * a; });
+  }
+  if (op == "Elu") {
+    const float a = float(n["alpha"].asFloat());
+    return unary(x, y, [a](float v) { return v >= 0 ? v : a * (std::exp(v) - 1.f); });
+  }
+  if (op == "Celu") {
+    const float a = float(n["alpha"].asFloat());
+    return unary(x, y, [a](float v) { return std::max(0.f, v) + std::min(0.f, a * (std::exp(v / a) - 1.f)); });
+  }
+  if (op == "ThresholdedRelu") {
+    const float a = float(n["alpha"].asFloat());
+    return unary(x, y, [a](float v) { return v > a ? v : 0.f; });
+  }
+  if (op == "Selu") {
+    const float a = float(n["alpha"].asFloat()), g = float(n["gamma"].asFloat());
+    return unary(x, y, [a, g](float v) { return v > 0 ? g * v : g * (a * std::exp(v) - a); });
+  }
+  if (op == "HardSigmoid") {
+    const float a = float(n["alpha"].asFloat()), b = float(n["beta"].asFloat());
+    return unary(x, y, [a, b](float v) { return std::min(1.f, std::max(0.f, a * v + b)); });
+  }
+  if (op == "Gelu") {
+    if (n["tanh"].asInt())
+      return unary(x, y, [](float v) {
+        return 0.5f * v * (1.f + std::tanh(0.7978845608028654f * (v + 0.044715f * v * v * v)));
+      });
+    return unary(x, y, [](float v) { return 0.5f * v * (1.f + std::erf(v * 0.7071067811865476f)); });
+  }
+  if (op == "Clip") {
+    const float lo = float(n["min"].asFloat()), hi = float(n["max"].asFloat());
+    return unary(x, y, [lo, hi](float v) { return std::min(hi, std::max(lo, v)); });
+  }
+  if (op == "Cast") {
+    const std::string to = n["to"].asStr();
+    if (to == "int") return unary(x, y, [](float v) { return std::trunc(v); });
+    if (to == "bool") return unary(x, y, [](float v) { return v != 0 ? 1.f : 0.f; });
+    return unary(x, y, [](float v) { return v; });
+  }
+  return nullptr;
+}
+
+Kernel buildBinary(const std::string& op, const Value& n, Tensor* a, Tensor* b, Tensor* y) {
+  if (op == "Add" || op == "Sum") return binary(a, b, y, [](float u, float v) { return u + v; });
+  if (op == "Sub") return binary(a, b, y, [](float u, float v) { return u - v; });
+  if (op == "Mul") return binary(a, b, y, [](float u, float v) { return u * v; });
+  if (op == "Div") return binary(a, b, y, [](float u, float v) { return u / v; });
+  if (op == "Mean") return binary(a, b, y, [](float u, float v) { return 0.5f * (u + v); });
+  if (op == "Pow")
+    return binary(a, b, y, [](float u, float v) {
+      if (v == 2.f) return u * u;
+      if (v == 0.5f) return std::sqrt(u);
+      if (v == 1.f) return u;
+      if (v == 3.f) return u * u * u;
+      return std::pow(u, v);
+    });
+  if (op == "Max") return binary(a, b, y, [](float u, float v) { return std::max(u, v); });
+  if (op == "Min") return binary(a, b, y, [](float u, float v) { return std::min(u, v); });
+  if (op == "Equal") return binary(a, b, y, [](float u, float v) { return u == v ? 1.f : 0.f; });
+  if (op == "Greater") return binary(a, b, y, [](float u, float v) { return u > v ? 1.f : 0.f; });
+  if (op == "Less") return binary(a, b, y, [](float u, float v) { return u < v ? 1.f : 0.f; });
+  if (op == "GreaterOrEqual") return binary(a, b, y, [](float u, float v) { return u >= v ? 1.f : 0.f; });
+  if (op == "LessOrEqual") return binary(a, b, y, [](float u, float v) { return u <= v ? 1.f : 0.f; });
+  if (op == "And") return binary(a, b, y, [](float u, float v) { return (u != 0 && v != 0) ? 1.f : 0.f; });
+  if (op == "Or") return binary(a, b, y, [](float u, float v) { return (u != 0 || v != 0) ? 1.f : 0.f; });
+  if (op == "Xor") return binary(a, b, y, [](float u, float v) { return ((u != 0) != (v != 0)) ? 1.f : 0.f; });
+  if (op == "PRelu") return binary(a, b, y, [](float u, float v) { return u >= 0 ? u : u * v; });
+  if (op == "Mod") {
+    if (n.getInt("fmod", 0)) return binary(a, b, y, [](float u, float v) { return std::fmod(u, v); });
+    return binary(a, b, y, [](float u, float v) {
+      float r = std::fmod(u, v);
+      if (r != 0 && ((r < 0) != (v < 0))) r += v;
+      return r;
+    });
+  }
+  return nullptr;
+}
+
+Kernel buildWhere(Tensor* c, Tensor* a, Tensor* b, Tensor* y) {
+  const Shape out = y->shape;
+  const std::array<Shape, 3> st{bcastStrides(c->shape, out), bcastStrides(a->shape, out), bcastStrides(b->shape, out)};
+  return [=] {
+    const float *C = c->data.data(), *A = a->data.data(), *B = b->data.data();
+    float* O = y->data.data();
+    forEachBroadcast<3>(out, st, [&](int64_t dst, const std::array<int64_t, 3>& off, int64_t n,
+                                     const std::array<int64_t, 3>& is) {
+      for (int64_t j = 0; j < n; ++j)
+        O[dst + j] = C[off[0] + j * is[0]] != 0 ? A[off[1] + j * is[1]] : B[off[2] + j * is[2]];
+    });
+  };
+}
+
+Kernel buildReduce(const std::string& op, const Value& n, Tensor* x, Tensor* y) {
+  const Shape in = x->shape;
+  std::vector<bool> red(in.size(), false);
+  for (int64_t a : n["axes"].ints()) red[size_t(a)] = true;
+  // Output strides over the input's rank, 0 on reduced axes.
+  Shape kept;
+  for (size_t d = 0; d < in.size(); ++d) kept.push_back(red[d] ? 1 : in[d]);
+  const Shape ost = bcastStrides(kept, in);
+  int64_t count = 1;
+  for (size_t d = 0; d < in.size(); ++d)
+    if (red[d]) count *= in[d];
+  enum { kSum, kMean, kMax, kMin, kProd, kL2, kL1, kSumSq, kLse } kind;
+  if (op == "ReduceSum") kind = kSum;
+  else if (op == "ReduceMean") kind = kMean;
+  else if (op == "ReduceMax") kind = kMax;
+  else if (op == "ReduceMin") kind = kMin;
+  else if (op == "ReduceProd") kind = kProd;
+  else if (op == "ReduceL2") kind = kL2;
+  else if (op == "ReduceL1") kind = kL1;
+  else if (op == "ReduceSumSquare") kind = kSumSq;
+  else kind = kLse;
+  return [=] {
+    const float* X = x->data.data();
+    float* Y = y->data.data();
+    const size_t no = y->data.size();
+    std::vector<double> acc(no);
+    const double init = kind == kMax ? -std::numeric_limits<double>::infinity()
+                        : kind == kMin ? std::numeric_limits<double>::infinity()
+                        : kind == kProd ? 1.0
+                                        : 0.0;
+    std::fill(acc.begin(), acc.end(), init);
+    std::vector<double> mx;
+    if (kind == kLse) {
+      mx.assign(no, -std::numeric_limits<double>::infinity());
+      forEachBroadcast<1>(in, {ost}, [&](int64_t src, const std::array<int64_t, 1>& off, int64_t m,
+                                          const std::array<int64_t, 1>& is) {
+        for (int64_t j = 0; j < m; ++j) mx[size_t(off[0] + j * is[0])] = std::max<double>(mx[size_t(off[0] + j * is[0])], X[src + j]);
+      });
+    }
+    forEachBroadcast<1>(in, {ost}, [&](int64_t src, const std::array<int64_t, 1>& off, int64_t m,
+                                        const std::array<int64_t, 1>& is) {
+      for (int64_t j = 0; j < m; ++j) {
+        const double v = X[src + j];
+        double& a = acc[size_t(off[0] + j * is[0])];
+        switch (kind) {
+          case kSum: case kMean: a += v; break;
+          case kMax: a = std::max(a, v); break;
+          case kMin: a = std::min(a, v); break;
+          case kProd: a *= v; break;
+          case kL2: case kSumSq: a += v * v; break;
+          case kL1: a += std::fabs(v); break;
+          case kLse: a += std::exp(v - mx[size_t(off[0] + j * is[0])]); break;
+        }
+      }
+    });
+    for (size_t k = 0; k < no; ++k) {
+      double v = acc[k];
+      if (kind == kMean) v /= double(count);
+      else if (kind == kL2) v = std::sqrt(v);
+      else if (kind == kLse) v = std::log(v) + mx[k];
+      Y[k] = float(v);
+    }
+  };
+}
+
+/// outer x axis x inner decomposition around `axis` (or, legacy, flattened
+/// from `axis` on).
+void around(const Shape& s, int64_t axis, bool flatten, int64_t& outer, int64_t& len, int64_t& inner) {
+  outer = 1;
+  len = 1;
+  inner = 1;
+  for (int64_t d = 0; d < int64_t(s.size()); ++d) {
+    if (d < axis) outer *= s[size_t(d)];
+    else if (d == axis || flatten) len *= s[size_t(d)];
+    else inner *= s[size_t(d)];
+  }
+}
+
+Kernel buildSoftmax(const std::string& op, const Value& n, Tensor* x, Tensor* y) {
+  int64_t outer, len, inner;
+  around(x->shape, n["axis"].asInt(), n.getInt("flatten", 0) != 0, outer, len, inner);
+  const int kind = op == "Softmax" ? 0 : op == "LogSoftmax" ? 1 : 2;
+  return [=] {
+    const float* X = x->data.data();
+    float* Y = y->data.data();
+    parallelFor(outer, [&](int64_t b, int64_t e) {
+      std::vector<float> tmp(static_cast<size_t>(len));
+      for (int64_t o = b; o < e; ++o)
+        for (int64_t i = 0; i < inner; ++i) {
+          const float* p = X + o * len * inner + i;
+          float* q = Y + o * len * inner + i;
+          float m = -std::numeric_limits<float>::infinity();
+          int64_t am = 0;
+          for (int64_t k = 0; k < len; ++k)
+            if (p[k * inner] > m) {
+              m = p[k * inner];
+              am = k;
+            }
+          if (kind == 2) {
+            for (int64_t k = 0; k < len; ++k) q[k * inner] = k == am ? 1.f : 0.f;
+            continue;
+          }
+          double s = 0;
+          for (int64_t k = 0; k < len; ++k) {
+            tmp[size_t(k)] = std::exp(p[k * inner] - m);
+            s += tmp[size_t(k)];
+          }
+          if (kind == 0) {
+            const float r = float(1.0 / s);
+            for (int64_t k = 0; k < len; ++k) q[k * inner] = tmp[size_t(k)] * r;
+          } else {
+            const float ls = float(std::log(s));
+            for (int64_t k = 0; k < len; ++k) q[k * inner] = p[k * inner] - m - ls;
+          }
+        }
+    }, 8);
+  };
+}
+
+Kernel buildArg(const std::string& op, const Value& n, Tensor* x, Tensor* y) {
+  int64_t outer, len, inner;
+  around(x->shape, n["axis"].asInt(), false, outer, len, inner);
+  const bool mx = op == "ArgMax", last = n.getInt("last", 0) != 0;
+  return [=] {
+    const float* X = x->data.data();
+    float* Y = y->data.data();
+    for (int64_t o = 0; o < outer; ++o)
+      for (int64_t i = 0; i < inner; ++i) {
+        const float* p = X + o * len * inner + i;
+        int64_t best = 0;
+        for (int64_t k = 1; k < len; ++k) {
+          const float v = p[k * inner], bv = p[best * inner];
+          if (mx ? (v > bv || (last && v == bv)) : (v < bv || (last && v == bv))) best = k;
+        }
+        Y[o * inner + i] = float(best);
+      }
+  };
+}
+
+Kernel buildLayerNorm(const Value& n, Tensor* x, Tensor* sc, Tensor* bi, Tensor* y) {
+  const int64_t axis = n["axis"].asInt();
+  int64_t outer = 1, inner = 1;
+  for (int64_t d = 0; d < int64_t(x->shape.size()); ++d) (d < axis ? outer : inner) *= x->shape[size_t(d)];
+  const float eps = float(n["epsilon"].asFloat());
+  if (sc && int64_t(sc->numel()) != inner && sc->numel() != 1) fail("LayerNormalization: scale shape");
+  return [=] {
+    const float* X = x->data.data();
+    float* Y = y->data.data();
+    const float* S = sc ? sc->data.data() : nullptr;
+    const float* B = bi ? bi->data.data() : nullptr;
+    const bool s1 = sc && sc->numel() == 1, b1 = bi && bi->numel() == 1;
+    parallelFor(outer, [&](int64_t b, int64_t e) {
+      for (int64_t o = b; o < e; ++o) {
+        const float* p = X + o * inner;
+        float* q = Y + o * inner;
+        double m = 0, v = 0;
+        for (int64_t k = 0; k < inner; ++k) m += p[k];
+        m /= double(inner);
+        for (int64_t k = 0; k < inner; ++k) v += (p[k] - m) * (p[k] - m);
+        v /= double(inner);
+        const float r = float(1.0 / std::sqrt(v + eps)), mf = float(m);
+        for (int64_t k = 0; k < inner; ++k) {
+          float t = (p[k] - mf) * r;
+          if (S) t *= S[s1 ? 0 : k];
+          if (B) t += B[b1 ? 0 : k];
+          q[k] = t;
+        }
+      }
+    }, 4);
+  };
+}
+
+Kernel buildInstanceNorm(const Value& n, Tensor* x, Tensor* sc, Tensor* bi, Tensor* y) {
+  const int64_t N = x->shape[0], C = x->shape[1], S = int64_t(x->numel()) / (N * C);
+  const float eps = float(n["epsilon"].asFloat());
+  return [=] {
+    const float* X = x->data.data();
+    float* Y = y->data.data();
+    for (int64_t nc = 0; nc < N * C; ++nc) {
+      const int64_t c = nc % C;
+      const float* p = X + nc * S;
+      float* q = Y + nc * S;
+      double m = 0, v = 0;
+      for (int64_t k = 0; k < S; ++k) m += p[k];
+      m /= double(S);
+      for (int64_t k = 0; k < S; ++k) v += (p[k] - m) * (p[k] - m);
+      v /= double(S);
+      const float r = float(1.0 / std::sqrt(v + eps)) * sc->data[size_t(c)], b = bi->data[size_t(c)];
+      const float mf = float(m);
+      for (int64_t k = 0; k < S; ++k) q[k] = (p[k] - mf) * r + b;
+    }
+  };
+}
+
+Kernel buildBatchNorm(const Value& n, const std::vector<Tensor*>& in, Tensor* y) {
+  Tensor *x = in[0], *sc = in[1], *bi = in[2], *mu = in[3], *var = in[4];
+  const int64_t N = x->shape[0], C = x->shape.size() > 1 ? x->shape[1] : 1;
+  const int64_t S = int64_t(x->numel()) / std::max<int64_t>(1, N * C);
+  const float eps = float(n["epsilon"].asFloat());
+  return [=] {
+    const float* X = x->data.data();
+    float* Y = y->data.data();
+    for (int64_t nc = 0; nc < N * C; ++nc) {
+      const size_t c = size_t(nc % C);
+      const float k = sc->data[c] / std::sqrt(var->data[c] + eps);
+      const float b = bi->data[c] - mu->data[c] * k;
+      for (int64_t s = 0; s < S; ++s) Y[nc * S + s] = X[nc * S + s] * k + b;
+    }
+  };
+}
+
+Kernel buildLpNorm(const Value& n, Tensor* x, Tensor* y) {
+  int64_t outer, len, inner;
+  around(x->shape, n["axis"].asInt(), false, outer, len, inner);
+  const int p = int(n.getInt("p", 2));
+  return [=] {
+    const float* X = x->data.data();
+    float* Y = y->data.data();
+    for (int64_t o = 0; o < outer; ++o)
+      for (int64_t i = 0; i < inner; ++i) {
+        double s = 0;
+        for (int64_t k = 0; k < len; ++k) {
+          const float v = X[(o * len + k) * inner + i];
+          s += p == 1 ? std::fabs(v) : double(v) * v;
+        }
+        const double d = p == 1 ? s : std::sqrt(s);
+        for (int64_t k = 0; k < len; ++k)
+          Y[(o * len + k) * inner + i] = d > 0 ? float(X[(o * len + k) * inner + i] / d) : 0.f;
+      }
+  };
+}
+
+Kernel buildMatMul(Tensor* a, Tensor* b, Tensor* y) {
+  Shape sa = a->shape, sb = b->shape;
+  const bool a1 = sa.size() == 1, b1 = sb.size() == 1;
+  if (a1) sa.insert(sa.begin(), 1);
+  if (b1) sb.push_back(1);
+  const int64_t M = sa[sa.size() - 2], K = sa.back(), N = sb.back();
+  if (sb[sb.size() - 2] != K) fail("MatMul: inner dimensions differ");
+  Shape ba(sa.begin(), sa.end() - 2), bb(sb.begin(), sb.end() - 2);
+  const size_t r = std::max(ba.size(), bb.size());
+  Shape bo(r, 1);
+  for (size_t k = 0; k < r; ++k) {
+    const int64_t da = k + ba.size() >= r ? ba[k + ba.size() - r] : 1;
+    const int64_t db = k + bb.size() >= r ? bb[k + bb.size() - r] : 1;
+    bo[k] = std::max(da, db);
+  }
+  const Shape sta = bcastStrides(ba, bo), stb = bcastStrides(bb, bo);
+  const int64_t batches = numel(bo);
+  return [=] {
+    const float* A = a->data.data();
+    const float* B = b->data.data();
+    float* Y = y->data.data();
+    std::vector<int64_t> idx(r, 0);
+    for (int64_t t = 0; t < batches; ++t) {
+      int64_t oa = 0, ob = 0, rem = t;
+      for (int k = int(r) - 1; k >= 0; --k) {
+        const int64_t i = rem % bo[size_t(k)];
+        rem /= bo[size_t(k)];
+        oa += i * sta[size_t(k)];
+        ob += i * stb[size_t(k)];
+      }
+      sgemm(M, N, K, A + oa * M * K, K, B + ob * K * N, N, Y + t * M * N, N, false);
+    }
+  };
+}
+
+Kernel buildGemm(const Value& n, Tensor* a, Tensor* b, Tensor* c, Tensor* y) {
+  const bool ta = n["transA"].asInt() != 0, tb = n["transB"].asInt() != 0;
+  const float alpha = float(n["alpha"].asFloat()), beta = float(n["beta"].asFloat());
+  const int64_t M = ta ? a->shape[1] : a->shape[0], K = ta ? a->shape[0] : a->shape[1];
+  const int64_t N = tb ? b->shape[0] : b->shape[1];
+  const Shape cst = c ? bcastStrides(c->shape, {M, N}) : Shape{};
+  return [=] {
+    std::vector<float> at, bt;
+    const float* A = a->data.data();
+    const float* B = b->data.data();
+    if (ta) {
+      at.resize(size_t(M * K));
+      for (int64_t i = 0; i < M; ++i)
+        for (int64_t k = 0; k < K; ++k) at[size_t(i * K + k)] = A[k * M + i];
+      A = at.data();
+    }
+    if (tb) {
+      bt.resize(size_t(K * N));
+      for (int64_t k = 0; k < K; ++k)
+        for (int64_t j = 0; j < N; ++j) bt[size_t(k * N + j)] = B[j * K + k];
+      B = bt.data();
+    }
+    float* Y = y->data.data();
+    sgemm(M, N, K, A, K, B, N, Y, N, false);
+    for (int64_t i = 0; i < M; ++i)
+      for (int64_t j = 0; j < N; ++j) {
+        float v = alpha * Y[i * N + j];
+        if (c) v += beta * c->data[size_t(i * cst[0] + j * cst[1])];
+        Y[i * N + j] = v;
+      }
+  };
+}
+
+struct Win {
+  int64_t kh, kw, sh, sw, pt, pl, pb, pr, dh, dw;
+};
+
+Win winOf(const Value& n) {
+  const auto k = n["kernel"].ints(), s = n["strides"].ints(), p = n["pads"].ints(), d = n["dilations"].ints();
+  return {k[0], k[1], s[0], s[1], p[0], p[1], p[2], p[3], d[0], d[1]};
+}
+
+/// NC[H]W as N, C, H, W (a 1-D tensor's H is 1).
+void nchw(const Shape& s, int64_t& N, int64_t& C, int64_t& H, int64_t& W) {
+  N = s[0];
+  C = s[1];
+  H = s.size() == 4 ? s[2] : 1;
+  W = s.back();
+}
+
+Kernel buildConv(const Value& n, Tensor* x, Tensor* w, Tensor* b, Tensor* y) {
+  const Win k = winOf(n);
+  const int64_t G = n["group"].asInt();
+  int64_t N, C, H, W, N2, O, OH, OW;
+  nchw(x->shape, N, C, H, W);
+  nchw(y->shape, N2, O, OH, OW);
+  const int64_t Cg = C / G, Og = O / G, KK = Cg * k.kh * k.kw;
+  return [=] {
+    const float* X = x->data.data();
+    const float* Wt = w->data.data();
+    float* Y = y->data.data();
+    const int64_t P = OH * OW;
+    if (Cg == 1 && Og == 1) {  // depthwise
+      parallelFor(N * C, [&](int64_t bb, int64_t ee) {
+        for (int64_t nc = bb; nc < ee; ++nc) {
+          const int64_t c = nc % C;
+          const float* xp = X + nc * H * W;
+          const float* wp = Wt + c * k.kh * k.kw;
+          float* yp = Y + nc * P;
+          const float bias = b ? b->data[size_t(c)] : 0.f;
+          for (int64_t oy = 0; oy < OH; ++oy)
+            for (int64_t ox = 0; ox < OW; ++ox) {
+              float s = bias;
+              for (int64_t i = 0; i < k.kh; ++i) {
+                const int64_t iy = oy * k.sh - k.pt + i * k.dh;
+                if (iy < 0 || iy >= H) continue;
+                for (int64_t j = 0; j < k.kw; ++j) {
+                  const int64_t ix = ox * k.sw - k.pl + j * k.dw;
+                  if (ix < 0 || ix >= W) continue;
+                  s += xp[iy * W + ix] * wp[i * k.kw + j];
+                }
+              }
+              yp[oy * OW + ox] = s;
+            }
+        }
+      }, 1);
+      return;
+    }
+    std::vector<float> col(size_t(KK * P));
+    for (int64_t nb = 0; nb < N; ++nb)
+      for (int64_t g = 0; g < G; ++g) {
+        const float* xg = X + (nb * C + g * Cg) * H * W;
+        const bool direct = k.kh == 1 && k.kw == 1 && k.sh == 1 && k.sw == 1 && k.pt == 0 && k.pl == 0 &&
+                            k.pb == 0 && k.pr == 0;
+        const float* colp = xg;
+        if (!direct) {
+          parallelFor(KK, [&](int64_t bb, int64_t ee) {
+            for (int64_t r = bb; r < ee; ++r) {
+              const int64_t c = r / (k.kh * k.kw), i = r / k.kw % k.kh, j = r % k.kw;
+              float* cp = col.data() + r * P;
+              const float* xp = xg + c * H * W;
+              for (int64_t oy = 0; oy < OH; ++oy) {
+                const int64_t iy = oy * k.sh - k.pt + i * k.dh;
+                float* row = cp + oy * OW;
+                if (iy < 0 || iy >= H) {
+                  std::fill(row, row + OW, 0.f);
+                  continue;
+                }
+                for (int64_t ox = 0; ox < OW; ++ox) {
+                  const int64_t ix = ox * k.sw - k.pl + j * k.dw;
+                  row[ox] = ix < 0 || ix >= W ? 0.f : xp[iy * W + ix];
+                }
+              }
+            }
+          }, 1);
+          colp = col.data();
+        }
+        float* yg = Y + (nb * O + g * Og) * P;
+        sgemm(Og, P, KK, Wt + g * Og * KK, KK, colp, P, yg, P, false);
+        if (b)
+          for (int64_t o = 0; o < Og; ++o) {
+            const float bv = b->data[size_t(g * Og + o)];
+            float* yp = yg + o * P;
+            for (int64_t q = 0; q < P; ++q) yp[q] += bv;
+          }
+      }
+  };
+}
+
+Kernel buildConvTranspose(const Value& n, Tensor* x, Tensor* w, Tensor* b, Tensor* y) {
+  const Win k = winOf(n);
+  const int64_t G = n["group"].asInt();
+  int64_t N, C, H, W, N2, O, OH, OW;
+  nchw(x->shape, N, C, H, W);
+  nchw(y->shape, N2, O, OH, OW);
+  const int64_t Cg = C / G, Og = O / G, KK = Og * k.kh * k.kw, P = H * W;
+  return [=] {
+    const float* X = x->data.data();
+    const float* Wt = w->data.data();  // [C][Og][kh][kw]
+    float* Y = y->data.data();
+    std::fill(y->data.begin(), y->data.end(), 0.f);
+    std::vector<float> wt(size_t(KK * Cg)), col(size_t(KK * P));
+    for (int64_t g = 0; g < G; ++g) {
+      // wt[KK][Cg] = W[g*Cg + c][r]^T
+      for (int64_t c = 0; c < Cg; ++c)
+        for (int64_t r = 0; r < KK; ++r) wt[size_t(r * Cg + c)] = Wt[(g * Cg + c) * KK + r];
+      for (int64_t nb = 0; nb < N; ++nb) {
+        sgemm(KK, P, Cg, wt.data(), Cg, X + (nb * C + g * Cg) * P, P, col.data(), P, false);
+        float* yg = Y + (nb * O + g * Og) * OH * OW;
+        for (int64_t r = 0; r < KK; ++r) {
+          const int64_t o = r / (k.kh * k.kw), i = r / k.kw % k.kh, j = r % k.kw;
+          const float* cp = col.data() + r * P;
+          float* yp = yg + o * OH * OW;
+          for (int64_t iy = 0; iy < H; ++iy) {
+            const int64_t oy = iy * k.sh - k.pt + i * k.dh;
+            if (oy < 0 || oy >= OH) continue;
+            for (int64_t ix = 0; ix < W; ++ix) {
+              const int64_t ox = ix * k.sw - k.pl + j * k.dw;
+              if (ox >= 0 && ox < OW) yp[oy * OW + ox] += cp[iy * W + ix];
+            }
+          }
+        }
+      }
+    }
+    if (b)
+      for (int64_t nb = 0; nb < N; ++nb)
+        for (int64_t o = 0; o < O; ++o) {
+          float* yp = Y + (nb * O + o) * OH * OW;
+          for (int64_t q = 0; q < OH * OW; ++q) yp[q] += b->data[size_t(o)];
+        }
+  };
+}
+
+Kernel buildPool(const std::string& op, const Value& n, Tensor* x, Tensor* y) {
+  const Win k = winOf(n);
+  const bool incl = n.getInt("count_include_pad", 0) != 0;
+  const int kind = op == "MaxPool" ? 0 : op == "AveragePool" ? 1 : 2;
+  const int lp = int(n.getInt("p", 2));
+  int64_t N, C, H, W, N2, C2, OH, OW;
+  nchw(x->shape, N, C, H, W);
+  nchw(y->shape, N2, C2, OH, OW);
+  return [=] {
+    const float* X = x->data.data();
+    float* Y = y->data.data();
+    parallelFor(N * C, [&](int64_t bb, int64_t ee) {
+      for (int64_t nc = bb; nc < ee; ++nc) {
+        const float* xp = X + nc * H * W;
+        float* yp = Y + nc * OH * OW;
+        for (int64_t oy = 0; oy < OH; ++oy)
+          for (int64_t ox = 0; ox < OW; ++ox) {
+            float m = -std::numeric_limits<float>::infinity();
+            double s = 0;
+            int64_t cnt = 0;
+            for (int64_t i = 0; i < k.kh; ++i) {
+              const int64_t iy = oy * k.sh - k.pt + i * k.dh;
+              for (int64_t j = 0; j < k.kw; ++j) {
+                const int64_t ix = ox * k.sw - k.pl + j * k.dw;
+                const bool inside = iy >= 0 && iy < H && ix >= 0 && ix < W;
+                if (incl && kind == 1) {
+                  // Padding counts, but only up to the padded extent.
+                  if (iy < -k.pt || iy >= H + k.pb || ix < -k.pl || ix >= W + k.pr) continue;
+                  ++cnt;
+                  if (inside) s += xp[iy * W + ix];
+                  continue;
+                }
+                if (!inside) continue;
+                const float v = xp[iy * W + ix];
+                m = std::max(m, v);
+                s += kind == 2 ? std::pow(std::fabs(double(v)), lp) : v;
+                ++cnt;
+              }
+            }
+            yp[oy * OW + ox] = kind == 0 ? m : kind == 1 ? float(cnt ? s / double(cnt) : 0.0)
+                                                         : float(std::pow(s, 1.0 / lp));
+          }
+      }
+    }, 1);
+  };
+}
+
+Kernel buildGlobalPool(const std::string& op, Tensor* x, Tensor* y) {
+  const int64_t NC = x->shape[0] * x->shape[1], S = int64_t(x->numel()) / std::max<int64_t>(1, NC);
+  const bool mx = op == "GlobalMaxPool";
+  return [=] {
+    const float* X = x->data.data();
+    float* Y = y->data.data();
+    for (int64_t k = 0; k < NC; ++k) {
+      double s = 0;
+      float m = -std::numeric_limits<float>::infinity();
+      for (int64_t q = 0; q < S; ++q) {
+        s += X[k * S + q];
+        m = std::max(m, X[k * S + q]);
+      }
+      Y[k] = mx ? m : float(s / double(S));
+    }
+  };
+}
+
+Kernel buildConcat(const Value& n, const std::vector<Tensor*>& in, Tensor* y) {
+  const int64_t axis = n["axis"].asInt();
+  int64_t outer = 1;
+  for (int64_t d = 0; d < axis; ++d) outer *= y->shape[size_t(d)];
+  std::vector<int64_t> blk;
+  for (Tensor* t : in) blk.push_back(outer ? int64_t(t->numel()) / std::max<int64_t>(1, outer) : 0);
+  const int64_t oblk = std::accumulate(blk.begin(), blk.end(), int64_t(0));
+  return [=] {
+    float* Y = y->data.data();
+    int64_t at = 0;
+    for (size_t k = 0; k < in.size(); ++k) {
+      const float* X = in[k]->data.data();
+      for (int64_t o = 0; o < outer; ++o)
+        std::memcpy(Y + o * oblk + at, X + o * blk[k], size_t(blk[k]) * sizeof(float));
+      at += blk[k];
+    }
+  };
+}
+
+Kernel buildSplit(const Value& n, Tensor* x, const std::vector<Tensor*>& out) {
+  const int64_t axis = n["axis"].asInt();
+  int64_t outer = 1;
+  for (int64_t d = 0; d < axis; ++d) outer *= x->shape[size_t(d)];
+  const int64_t iblk = int64_t(x->numel()) / std::max<int64_t>(1, outer);
+  return [=] {
+    const float* X = x->data.data();
+    int64_t at = 0;
+    for (Tensor* t : out) {
+      if (!t) continue;
+      const int64_t b = int64_t(t->numel()) / std::max<int64_t>(1, outer);
+      for (int64_t o = 0; o < outer; ++o)
+        std::memcpy(t->data.data() + o * b, X + o * iblk + at, size_t(b) * sizeof(float));
+      at += b;
+    }
+  };
+}
+
+/// Copies with an affine input index per output axis: in = base +
+/// sum(idx[d] * st[d]).
+Kernel strided(Tensor* x, Tensor* y, int64_t base, const Shape& st) {
+  const Shape out = y->shape;
+  return [=] {
+    const float* X = x->data.data();
+    float* Y = y->data.data();
+    forEachBroadcast<1>(out, {st}, [&](int64_t dst, const std::array<int64_t, 1>& off, int64_t m,
+                                       const std::array<int64_t, 1>& is) {
+      const float* p = X + base + off[0];
+      if (is[0] == 1) std::memcpy(Y + dst, p, size_t(m) * sizeof(float));
+      else
+        for (int64_t j = 0; j < m; ++j) Y[dst + j] = p[j * is[0]];
+    });
+  };
+}
+
+Kernel buildSlice(const Value& n, Tensor* x, Tensor* y) {
+  const auto starts = n["starts"].ints(), steps = n["steps"].ints();
+  const Shape ist = stridesOf(x->shape);
+  Shape st(ist.size());
+  int64_t base = 0;
+  for (size_t d = 0; d < ist.size(); ++d) {
+    base += starts[d] * ist[d];
+    st[d] = steps[d] * ist[d];
+  }
+  return strided(x, y, base, st);
+}
+
+Kernel buildTranspose(const Value& n, Tensor* x, Tensor* y) {
+  const auto perm = n["perm"].ints();
+  const Shape ist = stridesOf(x->shape);
+  Shape st(perm.size());
+  for (size_t d = 0; d < perm.size(); ++d) st[d] = ist[size_t(perm[d])];
+  return strided(x, y, 0, st);
+}
+
+Kernel buildExpand(Tensor* x, Tensor* y) { return strided(x, y, 0, bcastStrides(x->shape, y->shape)); }
+
+Kernel buildTile(Tensor* x, Tensor* y) {
+  const Shape in = x->shape, out = y->shape, ist = stridesOf(in);
+  return [=] {
+    const float* X = x->data.data();
+    float* Y = y->data.data();
+    const size_t r = out.size();
+    std::vector<int64_t> idx(r, 0);
+    const size_t total = y->data.size();
+    for (size_t q = 0; q < total; ++q) {
+      int64_t off = 0;
+      for (size_t d = 0; d < r; ++d) off += (idx[d] % in[d]) * ist[d];
+      Y[q] = X[off];
+      for (int d = int(r) - 1; d >= 0; --d) {
+        if (++idx[size_t(d)] < out[size_t(d)]) break;
+        idx[size_t(d)] = 0;
+      }
+    }
+  };
+}
+
+Kernel buildGather(const Value& n, Tensor* x, Tensor* ind, Tensor* y) {
+  const int64_t axis = n["axis"].asInt();
+  int64_t outer = 1, inner = 1;
+  for (int64_t d = 0; d < int64_t(x->shape.size()); ++d) {
+    if (d < axis) outer *= x->shape[size_t(d)];
+    if (d > axis) inner *= x->shape[size_t(d)];
+  }
+  const int64_t dim = x->shape[size_t(axis)];
+  return [=] {
+    const float* X = x->data.data();
+    float* Y = y->data.data();
+    const size_t ni = ind->data.size();
+    for (int64_t o = 0; o < outer; ++o)
+      for (size_t k = 0; k < ni; ++k) {
+        int64_t i = int64_t(ind->data[k]);
+        if (i < 0) i += dim;
+        if (i < 0 || i >= dim) fail("Gather: index out of range");
+        std::memcpy(Y + (o * int64_t(ni) + int64_t(k)) * inner, X + (o * dim + i) * inner, size_t(inner) * sizeof(float));
+      }
+  };
+}
+
+Kernel buildGatherElements(const Value& n, Tensor* x, Tensor* ind, Tensor* y) {
+  const int64_t axis = n["axis"].asInt();
+  const Shape ist = stridesOf(x->shape), ost = stridesOf(y->shape);
+  const int64_t dim = x->shape[size_t(axis)];
+  return [=] {
+    const float* X = x->data.data();
+    float* Y = y->data.data();
+    const size_t total = y->data.size(), r = ost.size();
+    for (size_t q = 0; q < total; ++q) {
+      int64_t rem = int64_t(q), off = 0;
+      for (size_t d = 0; d < r; ++d) {
+        const int64_t i = rem / ost[d];
+        rem %= ost[d];
+        if (int64_t(d) == axis) {
+          int64_t v = int64_t(ind->data[q]);
+          if (v < 0) v += dim;
+          off += v * ist[d];
+        } else {
+          off += i * ist[d];
+        }
+      }
+      Y[q] = X[off];
+    }
+  };
+}
+
+Kernel buildPad(const Value& n, Tensor* x, Tensor* y) {
+  const auto pads = n["pads"].ints();
+  const std::string mode = n["mode"].asStr();
+  const float val = float(n["value"].asFloat());
+  const Shape in = x->shape, out = y->shape, ist = stridesOf(in);
+  const size_t r = in.size();
+  return [=] {
+    const float* X = x->data.data();
+    float* Y = y->data.data();
+    std::vector<int64_t> idx(r, 0);
+    const size_t total = y->data.size();
+    for (size_t q = 0; q < total; ++q) {
+      int64_t off = 0;
+      bool outside = false;
+      for (size_t d = 0; d < r; ++d) {
+        int64_t i = idx[d] - pads[d];
+        const int64_t D = in[d];
+        if (i < 0 || i >= D) {
+          if (mode == "constant") {
+            outside = true;
+            break;
+          }
+          if (mode == "edge") i = std::min(std::max<int64_t>(i, 0), D - 1);
+          else if (mode == "reflect") {
+            if (D == 1) i = 0;
+            else {
+              const int64_t per = 2 * (D - 1);
+              i = ((i % per) + per) % per;
+              if (i >= D) i = per - i;
+            }
+          } else {  // wrap
+            i = ((i % D) + D) % D;
+          }
+        }
+        off += i * ist[d];
+      }
+      Y[q] = outside ? val : X[off];
+      for (int d = int(r) - 1; d >= 0; --d) {
+        if (++idx[size_t(d)] < out[size_t(d)]) break;
+        idx[size_t(d)] = 0;
+      }
+    }
+  };
+}
+
+/// Resize coordinate transform: output coordinate -> input coordinate.
+float srcCoord(const std::string& ctm, float xo, float scale, int64_t len_in, int64_t len_out) {
+  if (ctm == "half_pixel") return (xo + 0.5f) / scale - 0.5f;
+  if (ctm == "pytorch_half_pixel") return len_out > 1 ? (xo + 0.5f) / scale - 0.5f : 0.f;
+  if (ctm == "align_corners") return len_out == 1 ? 0.f : xo * float(len_in - 1) / float(len_out - 1);
+  if (ctm == "asymmetric") return xo / scale;
+  if (ctm == "tf_half_pixel_for_nn") return (xo + 0.5f) / scale;
+  if (ctm == "half_pixel_symmetric") {
+    const float adj = float(len_out) / (scale * float(len_in));
+    const float center = float(len_in) / 2.f;
+    const float off = center * (1.f - adj);
+    return off + (xo + 0.5f) / scale - 0.5f;
+  }
+  fail("Resize: coordinate_transformation_mode " + ctm);
+}
+
+struct Taps {
+  std::vector<int64_t> idx;  // per output position: n taps
+  std::vector<float> w;
+  int n = 1;
+};
+
+Taps resizeTaps(const std::string& mode, const std::string& ctm, const std::string& nearest, float cubic_a,
+                bool exclude, float scale, int64_t in, int64_t out) {
+  Taps t;
+  t.n = mode == "nearest" ? 1 : mode == "linear" ? 2 : 4;
+  for (int64_t o = 0; o < out; ++o) {
+    const float x = srcCoord(ctm, float(o), scale, in, out);
+    if (mode == "nearest") {
+      float r;
+      if (nearest == "floor") r = std::floor(x);
+      else if (nearest == "ceil") r = std::ceil(x);
+      else if (nearest == "round_prefer_ceil") r = std::floor(x + 0.5f);
+      else r = (x - std::floor(x) == 0.5f) ? std::floor(x) : std::round(x);  // round_prefer_floor
+      t.idx.push_back(std::min<int64_t>(std::max<int64_t>(int64_t(r), 0), in - 1));
+      t.w.push_back(1.f);
+    } else if (mode == "linear") {
+      const float xc = std::min(std::max(x, 0.f), float(in - 1));
+      const int64_t x0 = int64_t(std::floor(xc));
+      const int64_t x1 = std::min(x0 + 1, in - 1);
+      const float f = xc - float(x0);
+      t.idx.push_back(x0);
+      t.idx.push_back(x1);
+      t.w.push_back(1.f - f);
+      t.w.push_back(f);
+    } else {  // cubic
+      const int64_t x0 = int64_t(std::floor(x));
+      const float f = x - float(x0);
+      auto coef = [cubic_a](float d) {
+        d = std::fabs(d);
+        if (d <= 1) return ((cubic_a + 2) * d - (cubic_a + 3)) * d * d + 1;
+        if (d < 2) return ((cubic_a * d - 5 * cubic_a) * d + 8 * cubic_a) * d - 4 * cubic_a;
+        return 0.f;
+      };
+      float ws[4], sum = 0;
+      int64_t is[4];
+      for (int k = 0; k < 4; ++k) {
+        const int64_t i = x0 - 1 + k;
+        ws[k] = coef(float(k - 1) - f);
+        if (exclude && (i < 0 || i >= in)) ws[k] = 0;
+        is[k] = std::min<int64_t>(std::max<int64_t>(i, 0), in - 1);
+        sum += ws[k];
+      }
+      for (int k = 0; k < 4; ++k) {
+        t.idx.push_back(is[k]);
+        t.w.push_back(exclude && sum != 0 ? ws[k] / sum : ws[k]);
+      }
+    }
+  }
+  return t;
+}
+
+Kernel buildResize(const Value& n, Tensor* x, Tensor* y) {
+  const auto scales = n["scales"].floats();
+  const Shape in = x->shape, out = y->shape;
+  const size_t r = in.size();
+  // Only the last two axes may scale.
+  for (size_t d = 0; d + 2 < r; ++d)
+    if (in[d] != out[d]) fail("Resize: only the last two axes may change size");
+  const std::string mode = n["mode"].asStr(), ctm = n["ctm"].asStr(), nearest = n["nearest"].asStr();
+  const float a = float(n["cubic_a"].asFloat());
+  const bool excl = n["exclude_outside"].asInt() != 0;
+  const int64_t H = r >= 2 ? in[r - 2] : 1, W = in[r - 1], OH = r >= 2 ? out[r - 2] : 1, OW = out[r - 1];
+  const Taps ty = resizeTaps(mode, ctm, nearest, a, excl, r >= 2 ? scales[r - 2] : 1.f, H, OH);
+  const Taps tx = resizeTaps(mode, ctm, nearest, a, excl, scales[r - 1], W, OW);
+  const int64_t planes = int64_t(x->numel()) / std::max<int64_t>(1, H * W);
+  return [=] {
+    const float* X = x->data.data();
+    float* Y = y->data.data();
+    parallelFor(planes, [&](int64_t bb, int64_t ee) {
+      std::vector<float> rows(size_t(ty.n) * size_t(OW));
+      for (int64_t p = bb; p < ee; ++p) {
+        const float* xp = X + p * H * W;
+        float* yp = Y + p * OH * OW;
+        for (int64_t oy = 0; oy < OH; ++oy) {
+          float* q = yp + oy * OW;
+          for (int64_t ox = 0; ox < OW; ++ox) {
+            float s = 0;
+            for (int i = 0; i < ty.n; ++i) {
+              const float* row = xp + ty.idx[size_t(oy * ty.n + i)] * W;
+              float t = 0;
+              for (int j = 0; j < tx.n; ++j) t += row[tx.idx[size_t(ox * tx.n + j)]] * tx.w[size_t(ox * tx.n + j)];
+              s += t * ty.w[size_t(oy * ty.n + i)];
+            }
+            q[ox] = s;
+          }
+        }
+      }
+    }, 1);
+  };
+}
+
+Kernel buildDepthSpace(const std::string& op, const Value& n, Tensor* x, Tensor* y) {
+  const int64_t b = n["blocksize"].asInt();
+  const bool crd = n.getStr("mode", "DCR") == "CRD";
+  const bool d2s = op == "DepthToSpace";
+  const Shape in = x->shape, out = y->shape;
+  return [=] {
+    const float* X = x->data.data();
+    float* Y = y->data.data();
+    if (d2s) {
+      const int64_t N = in[0], C = in[1], H = in[2], W = in[3], Co = C / (b * b);
+      for (int64_t nn = 0; nn < N; ++nn)
+        for (int64_t c = 0; c < Co; ++c)
+          for (int64_t yy = 0; yy < H * b; ++yy)
+            for (int64_t xx = 0; xx < W * b; ++xx) {
+              const int64_t i = yy % b, j = xx % b;
+              const int64_t ci = crd ? c * b * b + i * b + j : (i * b + j) * Co + c;
+              Y[((nn * Co + c) * H * b + yy) * W * b + xx] = X[((nn * C + ci) * H + yy / b) * W + xx / b];
+            }
+    } else {
+      const int64_t N = in[0], C = in[1], H = in[2], W = in[3];
+      for (int64_t nn = 0; nn < N; ++nn)
+        for (int64_t c = 0; c < C; ++c)
+          for (int64_t yy = 0; yy < H; ++yy)
+            for (int64_t xx = 0; xx < W; ++xx) {
+              const int64_t i = yy % b, j = xx % b;
+              const int64_t co = (i * b + j) * C + c;
+              Y[((nn * C * b * b + co) * (H / b) + yy / b) * (W / b) + xx / b] = X[((nn * C + c) * H + yy) * W + xx];
+            }
+    }
+  };
+}
+
+Kernel buildCumSum(const Value& n, Tensor* x, Tensor* y) {
+  int64_t outer, len, inner;
+  around(x->shape, n["axis"].asInt(), false, outer, len, inner);
+  const bool ex = n["exclusive"].asInt() != 0, rev = n["reverse"].asInt() != 0;
+  return [=] {
+    const float* X = x->data.data();
+    float* Y = y->data.data();
+    for (int64_t o = 0; o < outer; ++o)
+      for (int64_t i = 0; i < inner; ++i) {
+        double s = 0;
+        for (int64_t q = 0; q < len; ++q) {
+          const int64_t k = rev ? len - 1 - q : q;
+          const int64_t at = (o * len + k) * inner + i;
+          if (ex) {
+            Y[at] = float(s);
+            s += X[at];
+          } else {
+            s += X[at];
+            Y[at] = float(s);
+          }
+        }
+      }
+  };
+}
+
+Kernel buildTrilu(const Value& n, Tensor* x, Tensor* y) {
+  const bool upper = n["upper"].asInt() != 0;
+  const int64_t k = n["k"].asInt();
+  const int64_t R = x->shape[x->shape.size() - 2], C = x->shape.back();
+  const int64_t mats = int64_t(x->numel()) / std::max<int64_t>(1, R * C);
+  return [=] {
+    for (int64_t m = 0; m < mats; ++m)
+      for (int64_t i = 0; i < R; ++i)
+        for (int64_t j = 0; j < C; ++j) {
+          const bool keep = upper ? j - i >= k : j - i <= k;
+          y->data[size_t((m * R + i) * C + j)] = keep ? x->data[size_t((m * R + i) * C + j)] : 0.f;
+        }
+  };
+}
+
+Kernel buildGridSample(const Value& n, Tensor* x, Tensor* grid, Tensor* y) {
+  const std::string mode = n["mode"].asStr(), pad = n["padding"].asStr();
+  const bool ac = n["align_corners"].asInt() != 0;
+  if (x->shape.size() != 4) fail("GridSample: 4-D only");
+  const int64_t N = x->shape[0], C = x->shape[1], H = x->shape[2], W = x->shape[3];
+  const int64_t OH = y->shape[2], OW = y->shape[3];
+  const bool nearest = mode == "nearest";
+  if (!nearest && mode != "bilinear" && mode != "linear") fail("GridSample: mode " + mode);
+  return [=] {
+    const float* X = x->data.data();
+    const float* G = grid->data.data();
+    float* Y = y->data.data();
+    auto unnorm = [ac](float v, int64_t len) {
+      return ac ? (v + 1.f) / 2.f * float(len - 1) : ((v + 1.f) * float(len) - 1.f) / 2.f;
+    };
+    auto reflect = [](float v, float lo, float hi) {
+      const float span = hi - lo;
+      if (span <= 0) return lo;
+      float d = std::fabs(v - lo);
+      const float flips = std::floor(d / span);
+      d -= flips * span;
+      return (int64_t(flips) % 2 == 0) ? lo + d : hi - d;
+    };
+    parallelFor(N * OH, [&](int64_t bb, int64_t ee) {
+      for (int64_t q = bb; q < ee; ++q) {
+        const int64_t nn = q / OH, oy = q % OH;
+        for (int64_t ox = 0; ox < OW; ++ox) {
+          const float* gp = G + ((nn * OH + oy) * OW + ox) * 2;
+          float fx = unnorm(gp[0], W), fy = unnorm(gp[1], H);
+          if (pad == "border") {
+            fx = std::min(std::max(fx, 0.f), float(W - 1));
+            fy = std::min(std::max(fy, 0.f), float(H - 1));
+          } else if (pad == "reflection") {
+            fx = ac ? reflect(fx, 0.f, float(W - 1)) : reflect(fx, -0.5f, float(W) - 0.5f);
+            fy = ac ? reflect(fy, 0.f, float(H - 1)) : reflect(fy, -0.5f, float(H) - 0.5f);
+            fx = std::min(std::max(fx, 0.f), float(W - 1));
+            fy = std::min(std::max(fy, 0.f), float(H - 1));
+          }
+          for (int64_t c = 0; c < C; ++c) {
+            const float* xp = X + (nn * C + c) * H * W;
+            auto at = [&](int64_t yy, int64_t xx) {
+              return (yy < 0 || yy >= H || xx < 0 || xx >= W) ? 0.f : xp[yy * W + xx];
+            };
+            float v;
+            if (nearest) {
+              v = at(int64_t(std::nearbyint(fy)), int64_t(std::nearbyint(fx)));
+            } else {
+              const int64_t x0 = int64_t(std::floor(fx)), y0 = int64_t(std::floor(fy));
+              const float ax = fx - float(x0), ay = fy - float(y0);
+              v = at(y0, x0) * (1 - ax) * (1 - ay) + at(y0, x0 + 1) * ax * (1 - ay) + at(y0 + 1, x0) * (1 - ax) * ay +
+                  at(y0 + 1, x0 + 1) * ax * ay;
+            }
+            Y[((nn * C + c) * OH + oy) * OW + ox] = v;
+          }
+        }
+      }
+    }, 1);
+  };
+}
+
+float actf(const std::string& a, float v) {
+  if (a == "Sigmoid") return sigmoidf(v);
+  if (a == "Tanh") return std::tanh(v);
+  if (a == "Relu") return v > 0 ? v : 0.f;
+  fail("RNN activation " + a);
+}
+
+Kernel buildRnn(const std::string& op, const Value& n, const std::vector<Tensor*>& in, const std::vector<Tensor*>& out) {
+  const int64_t Hs = n["hidden"].asInt();
+  const std::string dir = n["direction"].asStr();
+  const bool lbr = n.getInt("linear_before_reset", 0) != 0;
+  if (n.getInt("layout", 0) != 0) fail(op + ": layout 1");
+  std::vector<std::string> acts;
+  for (const Value& v : n["activations"].list) acts.push_back(v.asStr());
+  const int ndir = dir == "bidirectional" ? 2 : 1;
+  const int gates = op == "LSTM" ? 4 : op == "GRU" ? 3 : 1;
+  if (acts.empty()) {
+    for (int d = 0; d < ndir; ++d) {
+      if (op == "LSTM") acts.insert(acts.end(), {"Sigmoid", "Tanh", "Tanh"});
+      else if (op == "GRU") acts.insert(acts.end(), {"Sigmoid", "Tanh"});
+      else acts.push_back("Tanh");
+    }
+  }
+  Tensor *X = in[0], *Wt = in[1], *R = in[2];
+  Tensor* B = in.size() > 3 ? in[3] : nullptr;
+  Tensor* h0 = in.size() > 5 ? in[5] : nullptr;
+  Tensor* c0 = in.size() > 6 ? in[6] : nullptr;
+  if (in.size() > 4 && in[4]) {
+    // sequence_lens: assume every sequence is full length (checked at run).
+  }
+  Tensor* Y = out.size() > 0 ? out[0] : nullptr;
+  Tensor* Yh = out.size() > 1 ? out[1] : nullptr;
+  Tensor* Yc = out.size() > 2 ? out[2] : nullptr;
+  const int64_t T = X->shape[0], Bn = X->shape[1], I = X->shape[2];
+  return [=] {
+    std::vector<float> h(size_t(Bn * Hs)), c(size_t(Bn * Hs)), g(size_t(Bn * gates * Hs)), rg(size_t(Bn * gates * Hs));
+    for (int d = 0; d < ndir; ++d) {
+      const bool rev = dir == "reverse" || d == 1;
+      const float* w = Wt->data.data() + d * gates * Hs * I;
+      const float* r = R->data.data() + d * gates * Hs * Hs;
+      const float* wb = B ? B->data.data() + d * 2 * gates * Hs : nullptr;
+      const float* rb = wb ? wb + gates * Hs : nullptr;
+      for (int64_t k = 0; k < Bn * Hs; ++k) {
+        h[size_t(k)] = h0 ? h0->data[size_t(d * Bn * Hs + k)] : 0.f;
+        c[size_t(k)] = c0 ? c0->data[size_t(d * Bn * Hs + k)] : 0.f;
+      }
+      const std::string* A = &acts[size_t(d * (op == "LSTM" ? 3 : op == "GRU" ? 2 : 1))];
+      for (int64_t s = 0; s < T; ++s) {
+        const int64_t t = rev ? T - 1 - s : s;
+        const float* xt = X->data.data() + t * Bn * I;
+        for (int64_t b = 0; b < Bn; ++b)
+          for (int64_t q = 0; q < gates * Hs; ++q) {
+            float a = wb ? wb[q] : 0.f, ra = rb ? rb[q] : 0.f;
+            for (int64_t i = 0; i < I; ++i) a += xt[b * I + i] * w[q * I + i];
+            for (int64_t i = 0; i < Hs; ++i) ra += h[size_t(b * Hs + i)] * r[q * Hs + i];
+            g[size_t(b * gates * Hs + q)] = a;
+            rg[size_t(b * gates * Hs + q)] = ra;
+          }
+        for (int64_t b = 0; b < Bn; ++b)
+          for (int64_t i = 0; i < Hs; ++i) {
+            const float* gx = &g[size_t(b * gates * Hs)];
+            const float* gr = &rg[size_t(b * gates * Hs)];
+            float& hv = h[size_t(b * Hs + i)];
+            if (op == "LSTM") {  // gate order i, o, f, c
+              const float it = actf(A[0], gx[i] + gr[i]);
+              const float ot = actf(A[0], gx[Hs + i] + gr[Hs + i]);
+              const float ft = actf(A[0], gx[2 * Hs + i] + gr[2 * Hs + i]);
+              const float ct = actf(A[1], gx[3 * Hs + i] + gr[3 * Hs + i]);
+              float& cv = c[size_t(b * Hs + i)];
+              cv = ft * cv + it * ct;
+              hv = ot * actf(A[2], cv);
+            } else if (op == "GRU") {  // z, r, h
+              const float zt = actf(A[0], gx[i] + gr[i]);
+              const float rt = actf(A[0], gx[Hs + i] + gr[Hs + i]);
+              float ht;
+              if (lbr) {
+                ht = actf(A[1], gx[2 * Hs + i] + rt * gr[2 * Hs + i]);
+              } else {
+                // (r . h) through the recurrence weights, then the bias.
+                float acc = rb ? rb[2 * Hs + i] : 0.f;
+                for (int64_t k = 0; k < Hs; ++k) {
+                  const float rk = actf(A[0], gx[Hs + k] + gr[Hs + k]);
+                  acc += rk * h[size_t(b * Hs + k)] * r[(2 * Hs + i) * Hs + k];
+                }
+                ht = actf(A[1], gx[2 * Hs + i] + acc);
+              }
+              g[size_t(b * gates * Hs + i)] = zt;  // keep z for the update below
+              rg[size_t(b * gates * Hs + 2 * Hs + i)] = ht;
+            } else {
+              hv = actf(A[0], gx[i] + gr[i]);
+            }
+          }
+        if (op == "GRU")
+          for (int64_t b = 0; b < Bn; ++b)
+            for (int64_t i = 0; i < Hs; ++i) {
+              const float zt = g[size_t(b * gates * Hs + i)], ht = rg[size_t(b * gates * Hs + 2 * Hs + i)];
+              float& hv = h[size_t(b * Hs + i)];
+              hv = (1 - zt) * ht + zt * hv;
+            }
+        if (Y)
+          for (int64_t b = 0; b < Bn; ++b)
+            std::memcpy(Y->data.data() + ((t * ndir + d) * Bn + b) * Hs, &h[size_t(b * Hs)], size_t(Hs) * sizeof(float));
+      }
+      if (Yh) std::memcpy(Yh->data.data() + d * Bn * Hs, h.data(), size_t(Bn * Hs) * sizeof(float));
+      if (Yc && op == "LSTM") std::memcpy(Yc->data.data() + d * Bn * Hs, c.data(), size_t(Bn * Hs) * sizeof(float));
+    }
+  };
+}
+
+Kernel buildPreprocess(const Value& n, Tensor* x, Tensor* y) {
+  const auto mean = n["mean"].floats(), stdv = n["std"].floats();
+  const int64_t H = x->shape[1], W = x->shape[2], C = x->shape[3];
+  return [=] {
+    float* Y = y->data.data();
+    std::vector<float> inv(static_cast<size_t>(C));
+    for (int64_t c = 0; c < C; ++c) inv[size_t(c)] = 1.f / stdv[size_t(c)];
+    if (x->raw_f32) {
+      const float* X = reinterpret_cast<const float*>(x->rawData());
+      for (int64_t p = 0; p < H * W; ++p)
+        for (int64_t c = 0; c < C; ++c) Y[c * H * W + p] = (X[p * C + c] - mean[size_t(c)]) * inv[size_t(c)];
+    } else {
+      const uint8_t* X = x->rawData();
+      for (int64_t p = 0; p < H * W; ++p)
+        for (int64_t c = 0; c < C; ++c) Y[c * H * W + p] = (float(X[p * C + c]) - mean[size_t(c)]) * inv[size_t(c)];
+    }
+  };
+}
+
+}  // namespace
+
+Kernel build(const Value& n, const std::vector<Tensor*>& in, const std::vector<Tensor*>& out) {
+  const std::string op = n["op"].asStr();
+  auto I = [&](size_t k) -> Tensor* { return k < in.size() ? in[k] : nullptr; };
+  Tensor* y = out.empty() ? nullptr : out[0];
+  Kernel k;
+  if (op == "Preprocess") return buildPreprocess(n, I(0), y);
+  if ((k = buildUnary(op, n, I(0), y))) return k;
+  if (in.size() >= 2 && (k = buildBinary(op, n, I(0), I(1), y))) return k;
+  if (op == "Where") return buildWhere(I(0), I(1), I(2), y);
+  if (op.rfind("Reduce", 0) == 0) return buildReduce(op, n, I(0), y);
+  if (op == "ArgMax" || op == "ArgMin") return buildArg(op, n, I(0), y);
+  if (op == "Softmax" || op == "LogSoftmax" || op == "Hardmax") return buildSoftmax(op, n, I(0), y);
+  if (op == "LayerNormalization") return buildLayerNorm(n, I(0), I(1), I(2), y);
+  if (op == "InstanceNormalization") return buildInstanceNorm(n, I(0), I(1), I(2), y);
+  if (op == "BatchNormalization") return buildBatchNorm(n, in, y);
+  if (op == "LpNormalization") return buildLpNorm(n, I(0), y);
+  if (op == "MatMul") return buildMatMul(I(0), I(1), y);
+  if (op == "Gemm") return buildGemm(n, I(0), I(1), I(2), y);
+  if (op == "Conv") return buildConv(n, I(0), I(1), I(2), y);
+  if (op == "ConvTranspose") return buildConvTranspose(n, I(0), I(1), I(2), y);
+  if (op == "MaxPool" || op == "AveragePool" || op == "LpPool") return buildPool(op, n, I(0), y);
+  if (op == "GlobalAveragePool" || op == "GlobalMaxPool") return buildGlobalPool(op, I(0), y);
+  if (op == "Concat") return buildConcat(n, in, y);
+  if (op == "Split") return buildSplit(n, I(0), out);
+  if (op == "Slice") return buildSlice(n, I(0), y);
+  if (op == "Transpose") return buildTranspose(n, I(0), y);
+  if (op == "Expand") return buildExpand(I(0), y);
+  if (op == "Tile") return buildTile(I(0), y);
+  if (op == "Gather") return buildGather(n, I(0), I(1), y);
+  if (op == "GatherElements") return buildGatherElements(n, I(0), I(1), y);
+  if (op == "Pad") return buildPad(n, I(0), y);
+  if (op == "Resize") return buildResize(n, I(0), y);
+  if (op == "DepthToSpace" || op == "SpaceToDepth") return buildDepthSpace(op, n, I(0), y);
+  if (op == "CumSum") return buildCumSum(n, I(0), y);
+  if (op == "Trilu") return buildTrilu(n, I(0), y);
+  if (op == "GridSample") return buildGridSample(n, I(0), I(1), y);
+  if (op == "LSTM" || op == "GRU" || op == "RNN") return buildRnn(op, n, in, out);
+  fail("operator " + op + " is not supported");
+}
+
+}  // namespace rcdl::npu::cpu
