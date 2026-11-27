@@ -4,7 +4,9 @@
 // outputs as .npy files (scripts/rnpu/check.py drives it against
 // onnxruntime's outputs):
 //
-//   npu_run model.rnpu [--core N] [--repeat N] [--profile] [--out PREFIX] in0.npy [in1.npy ...]
+//   npu_run model.rnpu [--core N] [--repeat N] [--profile] [--no-fuse] [--no-pack] [--out PREFIX] in0.npy ...
+//
+// --core 3 runs on all three cores.
 //
 // writes PREFIX0.npy, PREFIX1.npy, ... (float32, the ONNX output shapes).
 #include <algorithm>
@@ -83,7 +85,7 @@ int main(int argc, char** argv) {
     return 2;
   }
   int core = 0, repeat = 1;
-  bool profile = false;
+  bool profile = false, fuse = true, pack = true;
   std::string prefix = "out";
   std::vector<std::string> inputs;
   for (int k = 2; k < argc; ++k) {
@@ -91,12 +93,14 @@ int main(int argc, char** argv) {
     if (a == "--core" && k + 1 < argc) core = std::atoi(argv[++k]);
     else if (a == "--repeat" && k + 1 < argc) repeat = std::atoi(argv[++k]);
     else if (a == "--profile") profile = true;
+    else if (a == "--no-fuse") fuse = false;
+    else if (a == "--no-pack") pack = false;
     else if (a == "--out" && k + 1 < argc) prefix = argv[++k];
     else inputs.push_back(a);
   }
   try {
     rcdl::npu::Device dev = rcdl::npu::Device::open();
-    rcdl::npu::Model m(dev, argv[1], core == 3 ? rcdl::npu::kAllCores : core);
+    rcdl::npu::Model m(dev, argv[1], core == 3 ? rcdl::npu::kAllCores : core, fuse, pack);
     std::printf("%s\n", m.summary().c_str());
     if (int(inputs.size()) != m.inputCount()) {
       std::fprintf(stderr, "the model takes %d inputs, %zu given\n", m.inputCount(), inputs.size());

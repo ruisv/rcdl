@@ -27,8 +27,12 @@ struct ModelTensorInfo {
 class Model {
  public:
   /// Loads an .rnpu file; its NPU work runs on core `core` (0..2), or with
-  /// kAllCores on all three.
-  Model(const Device& dev, const std::string& path, int core = 0);
+  /// kAllCores on all three (each NPU operator split across them). With
+  /// `fuse_pools`, a max pool that alone reads a convolution's output runs
+  /// in that convolution's task, on the output as it leaves the DPU; with
+  /// `pack_rows`, narrow convolutions pack two rows into 32 channels
+  /// (Conv2dDesc::pack_rows). Both off: every operator as compiled.
+  Model(const Device& dev, const std::string& path, int core = 0, bool fuse_pools = true, bool pack_rows = true);
   ~Model();
   Model(Model&&) noexcept;
   Model& operator=(Model&&) noexcept;
@@ -53,6 +57,10 @@ class Model {
   std::string profile(int top = 30) const;
   /// "npu: 42 nodes in 3 segments, cpu: 17 nodes (Softmax 2, ...)".
   std::string summary() const;
+  /// Debugging: every tensor of the last run as float32 .npy files in
+  /// `dir` (NPU tensors dequantized, NCHW), named after the ONNX tensors.
+  /// run() does this by itself when RCDL_NPU_DUMP names a directory.
+  void dumpTensors(const std::string& dir) const;
 
  private:
   struct Impl;

@@ -47,3 +47,56 @@ def dumps(v):
     out = bytearray(MAGIC + struct.pack("<I", VERSION))
     _w(v, out)
     return bytes(out)
+
+
+def loads(b):
+    """The value tree of an .rnpu file's bytes (bytes stay bytes)."""
+    import struct as st
+    if b[:4] != MAGIC:
+        raise ValueError("not an .rnpu file")
+    pos = 8
+
+    def r():
+        nonlocal pos
+        tag = b[pos]
+        pos += 1
+        if tag == 0:
+            return None
+        if tag == 1:
+            v = st.unpack_from("<q", b, pos)[0]
+            pos += 8
+            return v
+        if tag == 2:
+            v = st.unpack_from("<d", b, pos)[0]
+            pos += 8
+            return v
+        if tag == 3:
+            n = st.unpack_from("<I", b, pos)[0]
+            pos += 4
+            v = b[pos:pos + n].decode()
+            pos += n
+            return v
+        if tag == 4:
+            n = st.unpack_from("<Q", b, pos)[0]
+            pos += 8
+            v = b[pos:pos + n]
+            pos += n
+            return v
+        if tag == 5:
+            n = st.unpack_from("<I", b, pos)[0]
+            pos += 4
+            return [r() for _ in range(n)]
+        if tag == 6:
+            n = st.unpack_from("<I", b, pos)[0]
+            pos += 4
+            d = {}
+            for _ in range(n):
+                k = st.unpack_from("<I", b, pos)[0]
+                pos += 4
+                key = b[pos:pos + k].decode()
+                pos += k
+                d[key] = r()
+            return d
+        raise ValueError(f"bad tag {tag}")
+
+    return r()

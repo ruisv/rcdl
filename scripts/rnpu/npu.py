@@ -123,8 +123,10 @@ class Plan:
         return t
 
 
-def _weights_q(plan, wname, w):
-    """Per output channel uint8 (int8 + 128) weights and scales."""
+def _weights_q(plan, wname, w, bias=None, xs=None):
+    """Per output channel uint8 (int8 + 128) weights and scales. With the
+    bias and the input scale, a channel's scale is raised where the bias
+    would not fit int32 at input scale x weight scale."""
     if wname in plan.wq:
         q, s, zp = plan.wq[wname]
         q = np.asarray(q)
@@ -139,6 +141,9 @@ def _weights_q(plan, wname, w):
     o = w.shape[0]
     m = np.abs(w.reshape(o, -1)).max(axis=1)
     s = np.where(m > 0, m / 127.0, 1.0)
+    if bias is not None and xs:
+        need = np.abs(np.asarray(bias, np.float64).reshape(-1)) / (xs * (2**31 - 1) * 0.5)
+        s = np.maximum(s, need)
     q = np.clip(np.round(w / s.reshape(-1, *([1] * (w.ndim - 1)))), -127, 127).astype(np.int16)
     return (q + 128).astype(np.uint8), s, np.full(o, 128, np.int64)
 
@@ -248,7 +253,8 @@ def plan(g, ranges, act_q, wq, pixel_input=None):
             op = conv_by_out.get(t)
             if op is not None and op.act == ACT_NONE and not op.relu and op.add is None and readers(t) == 1 and \
                     other != t and other in g.shape and g.shape[other] == g.shape[n.outputs[0]] == g.shape[t] and \
-                    is_act4(other) and not getattr(op, "gap", False):
+                    is_act4(other) and not getattr(op, "gap", False) and not op.dw:
+                # (A depthwise convolution with an addend hangs the NPU: measured.)
                 cands.append((order[id(op.anchor)], op, other))
         if not cands:
             continue
@@ -295,6 +301,24 @@ def plan(g, ranges, act_q, wq, pixel_input=None):
             take(Op("concat", n, [n], list(n.inputs), n.outputs[0]))
         elif n.op == "Split" and n.attr("axis", 0) in (1, -3) and is_act4(x) and len(g.shape[x]) == 4:
             take(Op("split", n, [n], [x], None, outs=list(n.outputs)))
+        elif n.op == "Slice" and is_act4(x) and len(g.shape[x]) == 4 and len(n.inputs) >= 3 and \
+                all(g.is_const(i) for i in n.inputs[1:] if i):
+            st = [int(v) for v in np.asarray(g.consts[n.inputs[1]]).reshape(-1)]
+            axes = [int(v) for v in np.asarray(g.consts[n.inputs[3]]).reshape(-1)] if len(n.inputs) > 3 and \
+                n.inputs[3] else list(range(len(st)))
+            steps = [int(v) for v in np.asarray(g.consts[n.inputs[4]]).reshape(-1)] if len(n.inputs) > 4 and \
+                n.inputs[4] else [1] * len(st)
+            so, si = g.shape[n.outputs[0]], g.shape[x]
+            if [a % 4 for a in axes] == [1] and steps == [1] and so[0] == 1 and so[2:] == si[2:]:
+                start = st[0] + si[1] if st[0] < 0 else min(st[0], si[1])
+                take(Op("split", n, [n], [x], None, outs=[n.outputs[0]], start=start))
+        elif n.op == "ReduceSum" and is_act4(x) and g.shape[x][1] >= 2 and n.attr("keepdims", 1) == 1 and \
+                ((len(n.inputs) > 1 and n.inputs[1] and [int(v) % 4 for v in np.asarray(g.consts[n.inputs[1]]).reshape(-1)] == [1])
+                 or n.attr("axes") in ([1], [-3])):
+            C = g.shape[x][1]
+            take(Op("conv", n, [n], [x], n.outputs[0], w=np.ones((1, C, 1, 1), np.float32), wname=None, b=None, kh=1,
+                    kw=1, sh=1, sw=1, pads=[0, 0, 0, 0], dw=False, pix=False, act=ACT_NONE, relu=False, add=None,
+                    ones=True))
         elif n.op in ("Reshape", "Flatten", "Squeeze", "Unsqueeze") and is_act4(x) and \
                 n.outputs[0] in g.shape and chw(g.shape[n.outputs[0]]) == chw(g.shape[x]) and \
                 chw(g.shape[x])[1:] == (1, 1):
@@ -307,6 +331,27 @@ def plan(g, ranges, act_q, wq, pixel_input=None):
     for op in list(P.ops):
         if op.kind == "alias":
             P.alias[op.out] = op.ins[0]
+    # A tensor an NPU op writes occupies [off, off + C) of its root buffer;
+    # two writes there must not overlap (a concat slot over a split slice
+    # still read later). A concat input that would make them is copied into
+    # its slot instead, by an identity convolution.
+    def writes_overlap(V, extra=()):
+        spans = collections.defaultdict(list)
+        written = [op.out for op in P.ops if op.kind in ("conv", "pool", "add", "up") and op.out] + list(extra)
+        for op in P.ops:
+            if op.kind == "concat":
+                written += [d for _, d in getattr(op, "copies", [])]
+        for t in written:
+            root, off = V.find(t)
+            spans[root].append((off, off + g.shape[t][1], t))
+        for items in spans.values():
+            items.sort()
+            for (a0, a1, ta), (b0, b1, tb) in zip(items, items[1:]):
+                if b0 < a1:
+                    return ta, tb
+        return None
+
+    split_outs = {o for op in P.ops if op.kind == "split" for o in op.outs}
     keep = []
     for op in P.ops:
         if op.kind == "concat":
@@ -314,24 +359,45 @@ def plan(g, ranges, act_q, wq, pixel_input=None):
             for t in op.ins:
                 offs.append(off)
                 off += g.shape[t][1]
-            # Every input written by an NPU op that is not itself a view, read
-            # by nothing it would be copied for... keep it simple: each input
-            # must be produced on the NPU and be the output of exactly this
-            # concat's slice.
             good = all(o % 16 == 0 for o in offs) and all(t in npu_out for t in op.ins) and \
                 len(set(op.ins)) == len(op.ins)
+            op.copies = []
             if good:
-                trial = Views()
-                trial.parent, trial.off = dict(P.views.parent), dict(P.views.off)
-                good = all(trial.link(t, op.out, o) for t, o in zip(op.ins, offs))
+                for attempt in range(2):
+                    trial = Views()
+                    trial.parent, trial.off = dict(P.views.parent), dict(P.views.off)
+                    srcs = []
+                    for t, o in zip(op.ins, offs):
+                        if attempt == 1 and t in split_outs:
+                            d = t + ":slot"
+                            g.shape[d] = g.shape[t]
+                            srcs.append((t, d))
+                            t = d
+                        if not trial.link(t, op.out, o):
+                            srcs = None
+                            break
+                    if srcs is None:
+                        continue
+                    op.copies = srcs
+                    if writes_overlap(trial) is None:
+                        break
+                    op.copies = []
+                else:
+                    good = False
             if not good:
+                op.copies = []
                 _untake(P, op, taken)
                 continue
-            for t, o in zip(op.ins, offs):
+            if op.copies:
+                rep = dict(op.copies)
+                op.slot_ins = [rep.get(t, t) for t in op.ins]
+            else:
+                op.slot_ins = list(op.ins)
+            for t, o in zip(op.slot_ins, offs):
                 P.views.link(t, op.out, o)
             op.offs = offs
         elif op.kind == "split":
-            offs, off = [], 0
+            offs, off = [], getattr(op, "start", 0)
             for t in op.outs:
                 offs.append(off)
                 off += g.shape[t][1]
@@ -346,12 +412,15 @@ def plan(g, ranges, act_q, wq, pixel_input=None):
             op.offs = offs
         keep.append(op)
     P.ops = keep
+    clash = writes_overlap(P.views)
+    if clash:
+        die(f"{clash[0]} and {clash[1]}: two NPU writes into the same buffer region")
 
     # 4. One quantization per group of tensors a view, pool or upsample joins.
     uf = UnionFind()
     for op in P.ops:
         if op.kind == "concat":
-            for t in op.ins:
+            for t in op.slot_ins:
                 uf.union(op.out, t)
         elif op.kind == "split":
             for t in op.outs:
@@ -376,21 +445,44 @@ def plan(g, ranges, act_q, wq, pixel_input=None):
         for t in members:
             P.quant[t] = sq
 
-    # 5. A convolution writes its channels rounded up to 32 (16 when row
-    #    packed it still writes the full width): in a shared buffer that must
-    #    not run into a slice another op writes.
-    written = collections.defaultdict(list)
-    for op in P.ops:
-        if op.kind in ("conv", "pool", "add", "up"):
-            root, off = P.views.find(op.out)
-            c = g.shape[op.out][1] if len(g.shape[op.out]) >= 2 else 1
-            ext = align(max(c, 32), 32) if op.kind == "conv" else align(c, 16)
-            written[root].append((off, ext, op))
-    for root, items in written.items():
-        for off, ext, op in items:
-            for off2, _, op2 in items:
-                if op2 is not op and off < off2 < off + ext:
-                    die(f"{op.out}: its 32-channel write would overwrite {op2.out} in their shared buffer")
+    # 5. A convolution writes its channels rounded up to 32: in a shared
+    #    buffer that runs into the next slice. Harmless if that slice is
+    #    written later (it overwrites what spilled); a concat whose slice
+    #    would be clobbered after it was written falls back to the CPU.
+    while True:
+        written = collections.defaultdict(list)
+        for op in P.ops:
+            if op.kind in ("conv", "pool", "add", "up"):
+                root, off = P.views.find(op.out)
+                c = g.shape[op.out][1] if len(g.shape[op.out]) >= 2 else 1
+                ext = align(max(c, 32), 32) if op.kind == "conv" and c > 16 else align(c, 16) if op.kind != "conv" \
+                    else 32
+                written[root].append((off, ext, order[id(op.anchor)], op))
+        bad = None
+        for root, items in written.items():
+            for off, ext, at, op in items:
+                for off2, _, at2, op2 in items:
+                    if op2 is not op and off < off2 < off + ext and at2 < at:
+                        bad = (op, op2)
+        if bad is None:
+            break
+        # Undo the concat that put the two in one buffer.
+        victim = None
+        for op in P.ops:
+            if op.kind == "concat" and (bad[0].out in op.slot_ins or bad[1].out in op.slot_ins):
+                victim = op
+        if victim is None:
+            die(f"{bad[0].out}: its 32-channel write would overwrite {bad[1].out} in their shared buffer")
+        P.ops.remove(victim)
+        _untake(P, victim, taken)
+        P.views = Views()
+        for op in P.ops:
+            if op.kind == "concat":
+                for t, o in zip(op.slot_ins, op.offs):
+                    P.views.link(t, op.out, o)
+            elif op.kind == "split":
+                for t, o in zip(op.outs, op.offs):
+                    P.views.link(t, op.ins[0], o)
     for op in P.ops:
         op.order = order[id(op.anchor)]
         for n in op.members:
@@ -404,20 +496,43 @@ def _untake(P, op, taken):
         taken.discard(id(n))
 
 
-def conv_attrs(P, op, in_q):
-    """The runtime attributes of an NPU convolution."""
+def conv_attrs(P, op, in_q, override=None):
+    """The runtime attributes of an NPU convolution. `override` replaces
+    the geometry and integer weights (the space-to-depth rewrite)."""
     g = P.g
     xs, xzp = in_q
     os_, ozp = P.q(op.out)
     C, H, W = chw(g.shape[P.resolve(op.ins[0])]) if not op.pix else chw(g.shape[op.ins[0]])
     OC = chw(g.shape[op.out])[0]
+    if override is not None:
+        o = override
+        C, H, W, OC = o["C"], o["H"], o["W"], o["OC"]
+        os_, ozp = o.get("out_q", (os_, ozp))
+        q = o["q"]  # int16 OIHW, int8 range
+        s = np.asarray(o["s"], np.float64)
+        wq = (q + 128).astype(np.uint8).transpose(0, 2, 3, 1)
+        ch_s = [float(v) for v in s] if s.size > 1 else []
+        wscale = float(s.mean())
+        bias = o["bias"]
+        a = dict(in_h=H, in_w=W, in_c=C, out_c=OC, kh=o["k"], kw=o["k"], sh=o["stride"], sw=o["stride"],
+                 pads=[o["pads"][0], o["pads"][2], o["pads"][1], o["pads"][3]], depthwise=0,
+                 relu=int(o.get("relu", 0)), act=o.get("act", ACT_NONE), add=0, in_q=[xs, xzp], out_q=[os_, ozp],
+                 w_q=[wscale, 128], w_scales=ch_s, w_zps=[], weights=np.ascontiguousarray(wq).tobytes(),
+                 bias=np.asarray(bias, "<i4").tobytes())
+        return a
+    if getattr(op, "ones", False):
+        wq = np.full((OC, 1, 1, C), 129, np.uint8)  # 1 with zero point 128, weight scale 1
+        a = dict(in_h=H, in_w=W, in_c=C, out_c=OC, kh=1, kw=1, sh=1, sw=1, pads=[0, 0, 0, 0], depthwise=0, relu=0,
+                 act=ACT_NONE, add=0, in_q=[xs, xzp], out_q=[os_, ozp], w_q=[1.0, 128], w_scales=[], w_zps=[],
+                 weights=wq.tobytes(), bias=np.zeros(OC, "<i4").tobytes())
+        return a
     if getattr(op, "gap", False):
         k = H * W
         wq = np.full((H, W, C), 129, np.uint8)  # 1 with zero point 128
         ch_s, ch_zp, wscale, wzp = [], [], 1.0 / k, 128
         bias = np.zeros(C, np.int32)
     else:
-        q, s, zp = _weights_q(P, op.wname, op.w)
+        q, s, zp = _weights_q(P, op.wname, op.w, op.b, xs)
         q = q.reshape(np.shape(op.w))
         if op.dw:
             wq = q.transpose(2, 3, 1, 0)[:, :, 0, :]  # [C][1][kh][kw] -> [kh][kw][C]
@@ -441,3 +556,76 @@ def conv_attrs(P, op, in_q):
     if op.add is not None:
         a["add_q"] = list(P.q(op.add))
     return a
+
+
+def space_to_depth(P, op, in_q):
+    """A stride-2 first convolution of k >= 5 on the image as two NPU
+    convolutions computing the same integers with a third of the
+    multiply-accumulates:
+
+    1. a 2x2 stride-2 copy of the (padded) image into 4x the channels,
+       channel (r * 2 + s) * C + c holding pixel (2y + r, 2x + s) of colour
+       c (identity weights, the input's own quantization: exact);
+    2. the convolution, k x k stride 2 over C channels becoming
+       ceil(k/2) x ceil(k/2) stride 1 over 4C, the weights rearranged.
+
+    The image's 3 channels fill 3 of the 16 lanes the convolution engine
+    reads per pixel; after the rewrite the big convolution fills 12. Only
+    for kernels of 5 and up: a 3x3 stem is bound by its output, not its
+    multiplies (measured: copy 1.26 ms + convolution 2.03 ms against 1.94).
+    Returns (copy attrs, convolution attrs, the copy's output shape), or
+    None when the rewrite does not apply.
+    """
+    g = P.g
+    if not op.pix or op.dw or op.kh != op.kw or op.sh != 2 or op.sw != 2 or op.kh < 5 or op.add is not None or \
+            getattr(op, "gap", False):
+        return None
+    C, H, W = chw(g.shape[op.ins[0]])
+    _, OH, OW = chw(g.shape[op.out])
+    O = op.w.shape[0]
+    k, kb = op.kh, (op.kh + 1) // 2
+    pt, pl, pbt, prt = op.pads
+    cpt, cpl, bpt, bpl = pt % 2, pl % 2, pt // 2, pl // 2
+    Hb, Wb = (H + cpt + 1) // 2, (W + cpl + 1) // 2
+    pb, pr = 2 * Hb - H - cpt, 2 * Wb - W - cpl
+    bpb, bpr = OH + kb - 1 - bpt - Hb, OW + kb - 1 - bpl - Wb
+    if bpb < 0 or bpr < 0 or bpb > 15 or bpr > 15:
+        return None
+    cq = np.zeros((4 * C, C, 2, 2), np.int16)
+    for r in range(2):
+        for s_ in range(2):
+            for c in range(C):
+                cq[(r * 2 + s_) * C + c, c, r, s_] = 1
+    copy = dict(C=C, H=H, W=W, OC=4 * C, k=2, stride=2, pads=[cpt, cpl, pb, pr], q=cq, s=np.array(1.0),
+                bias=np.zeros(4 * C, np.int32), out_q=tuple(in_q))
+    q, s, zp = _weights_q(P, op.wname, op.w)
+    q = q.reshape(np.shape(op.w)).astype(np.int16) - 128
+    if np.any(zp != 128):
+        return None
+    q2 = np.zeros((O, 4 * C, kb, kb), np.int16)
+    for kby in range(kb):
+        for kbx in range(kb):
+            for r in range(2):
+                for s_ in range(2):
+                    ky, kx = 2 * kby + r, 2 * kbx + s_
+                    if ky < k and kx < k:
+                        q2[:, (r * 2 + s_) * C:(r * 2 + s_ + 1) * C, kby, kbx] = q[:, :, ky, kx]
+    xs = in_q[0]
+    bias = np.zeros(O, np.int64) if op.b is None else \
+        np.round(np.asarray(op.b, np.float64).reshape(-1) / (xs * s)).astype(np.int64)
+    main = dict(C=4 * C, H=Hb, W=Wb, OC=O, k=kb, stride=1, pads=[bpt, bpl, bpb, bpr], q=q2, s=s,
+                bias=bias.astype(np.int32), relu=op.relu, act=op.act)
+    return copy, main, [1, 4 * C, Hb, Wb]
+
+
+def copy_attrs(P, src, dst):
+    """An identity 1x1 convolution: src's values into dst (exact when the
+    two share a quantization)."""
+    g = P.g
+    C, H, W = chw(g.shape[src])
+    q = np.zeros((C, C, 1, 1), np.int16)
+    q[np.arange(C), np.arange(C), 0, 0] = 1
+    o = dict(C=C, H=H, W=W, OC=C, k=1, stride=1, pads=[0, 0, 0, 0], q=q, s=np.array(1.0),
+             bias=np.zeros(C, np.int32), out_q=P.q(dst))
+    op = Op("conv", None, [], [src], dst, pix=False, dw=False, act=ACT_NONE, relu=False, add=None)
+    return conv_attrs(P, op, P.q(src), o)

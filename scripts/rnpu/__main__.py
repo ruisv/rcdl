@@ -31,6 +31,21 @@ from . import ir, lower, mpack
 from .ir import die
 
 
+def resolve(path, list_file):
+    """A path from a list file: as written, else relative to the list's
+    directory, else under $RNPU_SRC_ROOT (a copy of another machine's tree)."""
+    import os
+    if os.path.exists(path):
+        return path
+    rel = os.path.join(os.path.dirname(os.path.abspath(list_file)), path)
+    if os.path.exists(rel):
+        return rel
+    root = os.environ.get("RNPU_SRC_ROOT")
+    if root and os.path.exists(root + path):
+        return root + path
+    die(f"{path}: not found (listed in {list_file})")
+
+
 def parse_list(s, typ=float):
     return [typ(v) for v in s.split(",")] if s else None
 
@@ -98,7 +113,7 @@ class Inputs:
         return out
 
 
-def emit(em, g, inputs, P=None):
+def emit(em, g, inputs, P=None, args_=None):
     """Every node in graph order: the NPU plan's nodes where it has them,
     CPU nodes otherwise, with a conversion wherever a tensor is needed on
     the other side from where it was made."""
@@ -187,6 +202,22 @@ def emit(em, g, inputs, P=None):
                 in_q = P.q(op.ins[0])
             if op.add:
                 ins.append(need_npu(op.add))
+            s2d = npum.space_to_depth(P, op, in_q) if op.pix and not args_.no_s2d else None
+            if s2d is not None:
+                copy, main, shape = s2d
+                mid = op.ins[0] + ":s2d"
+                g.shape[mid] = shape
+                P.quant[mid] = tuple(in_q)
+                a = npum.conv_attrs(P, op, in_q, copy)
+                a["pixels"] = {"mean": [float(v) for v in s["mean"]], "std": [float(v) for v in s["std"]],
+                               "channels": int(s["shape"][1])}
+                em.node("NpuConv", [], [], **a)
+                em.nodes[-1]["in"] = [em.ids[raw]]
+                em.nodes[-1]["out"] = [em.ids[made_npu(mid)]]
+                em.node("NpuConv", [], [], **npum.conv_attrs(P, op, in_q, main))
+                em.nodes[-1]["in"] = [em.ids[npu_entry(mid)]]
+                em.nodes[-1]["out"] = [em.ids[made_npu(op.out)]]
+                continue
             attrs = npum.conv_attrs(P, op, in_q)
             if op.pix:
                 attrs["pixels"] = {"mean": [float(v) for v in s["mean"]], "std": [float(v) for v in s["std"]],
@@ -214,6 +245,10 @@ def emit(em, g, inputs, P=None):
         elif op.kind == "concat":
             for t in op.ins:
                 need_npu(t)
+            for src, dst in getattr(op, "copies", []):
+                em.node("NpuConv", [], [], **npum.copy_attrs(P, src, dst))
+                em.nodes[-1]["in"] = [em.ids[need_npu(src)]]
+                em.nodes[-1]["out"] = [em.ids[made_npu(dst)]]
             made_npu(op.out)
         elif op.kind == "split":
             need_npu(op.ins[0])
@@ -242,6 +277,9 @@ def main(argv=None):
     ap.add_argument("--calib")
     ap.add_argument("--calib-count", type=int, default=100)
     ap.add_argument("--calib-method", default="minmax", choices=["minmax", "percentile"])
+    ap.add_argument("--no-s2d", action="store_true",
+                    help="keep a stride-2 first convolution of k >= 5 as it is (by default it runs as a 2x2 "
+                         "space-to-depth copy and a stride-1 convolution: the same integers, a third of the work)")
     ap.add_argument("--sample")
     ap.add_argument("--ref")
     args = ap.parse_args(argv)
@@ -271,7 +309,7 @@ def main(argv=None):
         if not act_q:
             if not args.calib:
                 die("int8 needs --calib (a list of calibration images) or a QDQ model")
-            paths = [p.strip() for p in open(args.calib) if p.strip()]
+            paths = [resolve(p.strip(), args.calib) for p in open(args.calib) if p.strip()]
             spec = inputs.specs[0]
             cal = []
             for p in paths[:args.calib_count]:
@@ -285,7 +323,7 @@ def main(argv=None):
         die("fp16 is not implemented yet")
 
     em = lower.Emitter(g)
-    in_specs = emit(em, g, inputs, P)
+    in_specs = emit(em, g, inputs, P, args)
     model = {"inputs": in_specs, "outputs": [em.tensor(o) for o in g.outputs], "tensors": em.tensors,
              "nodes": em.nodes}
     with open(args.out, "wb") as f:

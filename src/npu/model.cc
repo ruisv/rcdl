@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iterator>
@@ -62,6 +63,7 @@ struct Model::Impl {
   std::vector<int> outs;
   std::vector<ModelTensorInfo> in_info, out_info;
   struct NpuOp {
+    std::string what;
     std::unique_ptr<Conv2d> conv;
     std::unique_ptr<Pool2d> pool;
     std::unique_ptr<Add> add;
@@ -150,7 +152,8 @@ struct Model::Impl {
 
 };
 
-Model::Model(const Device& dev, const std::string& path, int core) : p_(std::make_unique<Impl>(dev)) {
+Model::Model(const Device& dev, const std::string& path, int core, bool fuse_pools, bool pack_rows)
+    : p_(std::make_unique<Impl>(dev)) {
   Impl& p = *p_;
   p.core = core;
   std::ifstream f(path, std::ios::binary);
@@ -237,6 +240,16 @@ Model::Model(const Device& dev, const std::string& path, int core) : p_(std::mak
     p.out_info.push_back(info);
   }
 
+  // Who reads each tensor: a max pool can take a convolution's output on the
+  // fly only if nothing else needs that output in memory.
+  std::vector<int> readers(nt, 0), slices(nt, 0);
+  for (const mpack::Value& nv : F["nodes"].list)
+    for (const mpack::Value& v : nv["in"].list)
+      if (v.asInt() >= 0) ++readers[size_t(check(v.asInt()))];
+  for (int o : p.outs) ++readers[size_t(o)];
+  for (size_t t = 0; t < nt; ++t)
+    if (p.npu[t].on && p.npu[t].root >= 0) ++slices[size_t(p.npu[t].root)];
+
   // NPU operators first: their sizes decide the buffers.
   std::vector<size_t> need(nt, 0);
   auto require = [&](int t, size_t b) { need[size_t(t)] = std::max(need[size_t(t)], b); };
@@ -245,7 +258,9 @@ Model::Model(const Device& dev, const std::string& path, int core) : p_(std::mak
     const mpack::Value* node = nullptr;  // a CPU node / conversion
   };
   std::vector<Pending> order;
-  for (const mpack::Value& nv : F["nodes"].list) {
+  const std::vector<mpack::Value>& nodes = F["nodes"].list;
+  for (size_t ni = 0; ni < nodes.size(); ++ni) {
+    const mpack::Value& nv = nodes[ni];
     const std::string op = nv["op"].asStr();
     std::vector<int> in, out;
     for (const mpack::Value& v : nv["in"].list) in.push_back(v.asInt() < 0 ? -1 : check(v.asInt()));
@@ -309,12 +324,39 @@ Model::Model(const Device& dev, const std::string& path, int core) : p_(std::mak
         }
         if (Y.c != d.out_c || Y.h != d.outH() || Y.w != d.outW())
           fail("NpuConv: the output tensor's shape differs from the convolution's");
+        d.pack_rows = pack_rows;
         const std::string& w = nv["weights"].asStr();
         const std::string& b = nv["bias"].asStr();
         if (b.size() != size_t(d.out_c) * 4) fail("NpuConv: bias size");
         std::vector<int32_t> bias(size_t(d.out_c));
         std::memcpy(bias.data(), b.data(), b.size());
-        L.conv = std::make_unique<Conv2d>(dev, d, reinterpret_cast<const uint8_t*>(w.data()), bias.data(), core);
+        // A max pool right after, alone in reading the output, runs in the
+        // convolution's task when the convolution fits one task on one core.
+        if (ni + 1 < nodes.size() && core != kAllCores && fuse_pools) {
+          const mpack::Value& nx = nodes[ni + 1];
+          if (nx["op"].asStr() == "NpuPool" && nx["in"][0].asInt() == L.out && readers[size_t(L.out)] == 1 &&
+              slices[size_t(L.out)] == 0 && p.npu[size_t(L.out)].root < 0) {
+            Conv2dDesc fd = d;
+            const auto pp = nx["pads"].ints();
+            fd.max_pool.enabled = true;
+            fd.max_pool.kernel = int(nx["k"].asInt());
+            fd.max_pool.stride = int(nx["stride"].asInt());
+            fd.max_pool.pad_top = int(pp[0]);
+            fd.max_pool.pad_bottom = int(pp[1]);
+            fd.max_pool.pad_left = int(pp[2]);
+            fd.max_pool.pad_right = int(pp[3]);
+            const int pool_out = check(nx["out"][0].asInt());
+            try {
+              L.conv = std::make_unique<Conv2d>(dev, fd, reinterpret_cast<const uint8_t*>(w.data()), bias.data(), core);
+              L.out = pool_out;
+              ++ni;  // the pool is done
+            } catch (const Error&) {
+              L.conv.reset();  // does not fit one task: the pool stays an operator of its own
+            }
+          }
+        }
+        if (!L.conv)
+          L.conv = std::make_unique<Conv2d>(dev, d, reinterpret_cast<const uint8_t*>(w.data()), bias.data(), core);
         require(L.in, L.conv->inputBytes());
         require(L.out, L.conv->outputBytes());
         if (L.in2 >= 0) require(L.in2, L.conv->addendBytes());
@@ -359,6 +401,21 @@ Model::Model(const Device& dev, const std::string& path, int core) : p_(std::mak
       }
     } catch (const Error& e) {
       fail(op + " -> " + T[size_t(L.out)]["name"].asStr() + ": " + e.what());
+    }
+    {
+      std::ostringstream os;
+      os << op << " -> " << T[size_t(L.out)]["name"].asStr();
+      if (L.conv) {
+        const Conv2dDesc& d = L.conv->desc();
+        os << " [" << (d.depthwise ? "dw " : "") << d.kernel_h << "x" << d.kernel_w << "/" << d.strideH() << "x"
+           << d.stride << " " << d.in_c << "->" << d.out_c << " " << d.in_w << "x" << d.in_h
+           << (d.pixels.enabled ? " pixels" : "") << (d.add ? " +add" : "") << (d.relu ? " relu" : "")
+           << (d.activation == Activation::kSilu ? " silu" : d.activation == Activation::kSigmoid ? " sigmoid" : "")
+           << (d.max_pool.enabled ? " +pool" : "") << ", " << L.conv->taskCount() << " tasks]";
+      } else {
+        os << " [" << X.c << "x" << X.h << "x" << X.w << "]";
+      }
+      L.what = os.str();
     }
     Pending pd;
     pd.op = int(p.ops.size());
@@ -407,9 +464,10 @@ Model::Model(const Device& dev, const std::string& path, int core) : p_(std::mak
       L.up->bindOutput(p.buf(L.out), p.offsetBytes(L.out));
     }
   }
+  const bool one_by_one = std::getenv("RCDL_NPU_ONE_BY_ONE") != nullptr;  // debugging: each op its own submission
   for (const Pending& pd : order) {
     if (pd.op >= 0) {
-      if (p.steps.empty() || p.steps.back().ops.empty()) {
+      if (p.steps.empty() || p.steps.back().ops.empty() || one_by_one) {
         Impl::Step s;
         s.what = "npu";
         p.steps.push_back(std::move(s));
@@ -442,6 +500,7 @@ Model::Model(const Device& dev, const std::string& path, int core) : p_(std::mak
     s.prog->compile();
     s.what = "npu segment " + std::to_string(seg++) + " (" + std::to_string(s.ops.size()) + " ops, " +
              std::to_string(s.prog->taskCount()) + " tasks)";
+    if (s.ops.size() == 1) s.what += ": " + p.ops[size_t(s.ops[0])].what;
   }
 }
 
@@ -480,12 +539,61 @@ void Model::run() {
   p.npu_us = 0;
   for (Impl::Step& s : p.steps) {
     const double a = nowUs();
-    if (s.prog) s.prog->run();
-    else s.kernel();
+    try {
+      if (s.prog) s.prog->run();
+      else s.kernel();
+    } catch (const Error& e) {
+      fail(s.what + ": " + e.what());
+    }
     s.us = nowUs() - a;
     if (s.prog) p.npu_us += s.us;
   }
   p.run_us = nowUs() - t0;
+  if (const char* dir = std::getenv("RCDL_NPU_DUMP")) dumpTensors(dir);
+}
+
+void Model::dumpTensors(const std::string& dir) const {
+  // Every tensor of the last run as float32 .npy (NPU ones dequantized,
+  // NCHW), named after the ONNX tensor ("/" and ":" replaced by "_").
+  const Impl& p = *p_;
+  const mpack::Value& T = p.file["tensors"];
+  for (size_t t = 0; t < p.cpu.size(); ++t) {
+    std::string name = T[t]["name"].asStr();
+    std::vector<float> v;
+    std::vector<int64_t> shape;
+    if (p.npu[t].on) {
+      const Impl::NpuTensor& N = p.npu[t];
+      Buffer* b = p.buf(int(t));
+      b->syncFromDevice();
+      const int8_t* raw = b->as<const int8_t>() + p.offsetBytes(int(t));
+      const size_t HW = size_t(N.h) * N.w;
+      v.resize(size_t(N.c) * HW);
+      for (int c = 0; c < N.c; ++c)
+        for (size_t k = 0; k < HW; ++k)
+          v[size_t(c) * HW + k] = float(int(raw[size_t(c / 16) * HW * 16 + k * 16 + c % 16]) + 128 - N.q.zero_point) * N.q.scale;
+      shape = {1, N.c, N.h, N.w};
+    } else if (!p.cpu[t].data.empty()) {
+      v = p.cpu[t].data;
+      shape = p.cpu[t].shape;
+    } else {
+      continue;
+    }
+    for (char& c : name)
+      if (c == '/' || c == ':' || c == '@') c = '_';
+    std::string sh = "(";
+    for (int64_t d : shape) sh += std::to_string(d) + ",";
+    if (shape.size() > 1) sh.pop_back();
+    sh += ")";
+    std::string h = "{'descr': '<f4', 'fortran_order': False, 'shape': " + sh + ", }";
+    while ((10 + h.size() + 1) % 64) h += ' ';
+    h += '\n';
+    std::ofstream f(dir + "/" + name + ".npy", std::ios::binary);
+    f.write("\x93NUMPY\x01\x00", 8);
+    const uint16_t hl = uint16_t(h.size());
+    f.write(reinterpret_cast<const char*>(&hl), 2);
+    f.write(h.data(), std::streamsize(h.size()));
+    f.write(reinterpret_cast<const char*>(v.data()), std::streamsize(v.size() * sizeof(float)));
+  }
 }
 
 const float* Model::outputData(int i) const { return p_->cpu[size_t(p_->outs.at(size_t(i)))].data.data(); }
