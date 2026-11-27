@@ -17,9 +17,50 @@ import collections
 import numpy as np
 
 from .calib import qparams
+from .ir import _per_channel as ir_per_channel
 from .ir import die
 
 ACT_NONE, ACT_RELU, ACT_SIGMOID, ACT_SILU = 0, 1, 2, 3
+ACT_HARDSWISH, ACT_HARDSIGMOID, ACT_LEAKY, ACT_GELU, ACT_TANH, ACT_MISH, ACT_ELU, ACT_CLIP = 4, 5, 6, 7, 8, 9, 10, 11
+
+
+def lut_act(g, n):
+    """(code, alpha, beta) of a unary ONNX node the DPU's lookup table runs,
+    or None."""
+    op = n.op
+    if op == "Relu":
+        return ACT_RELU, 0.0, 0.0
+    if op == "Sigmoid":
+        return ACT_SIGMOID, 0.0, 0.0
+    if op == "HardSwish":
+        return ACT_HARDSWISH, 0.0, 0.0
+    if op == "HardSigmoid":
+        return ACT_HARDSIGMOID, float(n.attr("alpha", 0.2)), float(n.attr("beta", 0.5))
+    if op == "LeakyRelu":
+        return ACT_LEAKY, float(n.attr("alpha", 0.01)), 0.0
+    if op == "Gelu" and n.attr("approximate", "none") == "none":
+        return ACT_GELU, 0.0, 0.0
+    if op == "Tanh":
+        return ACT_TANH, 0.0, 0.0
+    if op == "Mish":
+        return ACT_MISH, 0.0, 0.0
+    if op == "Elu":
+        return ACT_ELU, float(n.attr("alpha", 1.0)), 0.0
+    if op == "Clip":
+        lo, hi = n.attr("min", -np.inf), n.attr("max", np.inf)
+        if len(n.inputs) > 1 and n.inputs[1]:
+            if n.inputs[1] not in g.consts:
+                return None
+            lo = float(np.asarray(g.consts[n.inputs[1]]).reshape(-1)[0])
+        if len(n.inputs) > 2 and n.inputs[2]:
+            if n.inputs[2] not in g.consts:
+                return None
+            hi = float(np.asarray(g.consts[n.inputs[2]]).reshape(-1)[0])
+        if lo == 0 and hi == np.inf:
+            return ACT_RELU, 0.0, 0.0
+        if -8 <= lo < hi <= 8:
+            return ACT_CLIP, float(lo), float(hi)
+    return None
 
 
 def chw(shape):
@@ -163,6 +204,29 @@ def plan(g, ranges, act_q, wq, pixel_input=None):
 
     taken = set()
 
+    def fused_conv(n, members, out, conv):
+        """The conv op for `conv`, with the activation that alone reads its
+        output fused: Relu, Mul(x, Sigmoid(x)) = SiLU, any lookup-table one."""
+        act, relu, act_a, act_b = ACT_NONE, False, 0.0, 0.0
+        cs = cons.get(out, [])
+        if out not in outputs and len(cs) == 1 and id(cs[0]) not in taken and (la := lut_act(g, cs[0])) is not None \
+                and is_act4(cs[0].outputs[0]):
+            members.append(cs[0])
+            out = cs[0].outputs[0]
+            if la[0] == ACT_RELU:
+                relu = True
+            else:
+                act, act_a, act_b = la
+        elif out not in outputs and len(cs) == 2:
+            sig = next((c for c in cs if c.op == "Sigmoid"), None)
+            mul = next((c for c in cs if c.op == "Mul"), None)
+            if sig is not None and mul is not None and sig.outputs[0] in mul.inputs and out in mul.inputs and \
+                    readers(sig.outputs[0]) == 1 and id(sig) not in taken and id(mul) not in taken:
+                members += [sig, mul]
+                out, act = mul.outputs[0], ACT_SILU
+        conv["act_a"], conv["act_b"] = act_a, act_b
+        return Op("conv", members[-1], members, [n.inputs[0]], out, act=act, relu=relu, add=None, **conv)
+
     def take(op):
         P.ops.append(op)
         for n in op.members:
@@ -221,25 +285,56 @@ def plan(g, ranges, act_q, wq, pixel_input=None):
             continue
         members = [n]
         out = n.outputs[0]
-        act, add, relu = ACT_NONE, None, False
-        # Activation: Relu; Sigmoid; Mul(x, Sigmoid(x)) = SiLU.
-        r = single_reader(out, "Relu")
-        if r is not None:
-            members.append(r)
-            out, relu = r.outputs[0], True
+        take(fused_conv(n, members, out, conv))
+
+    # Elementwise operators on their own (not after a convolution): an
+    # activation, a per-channel scale / shift (BatchNormalization, Mul / Add
+    # / Sub / Div by a constant): a 1x1 depthwise convolution, which also
+    # takes the activation after it.
+    for n in g.nodes:
+        if id(n) in taken or not n.inputs or not is_act4(n.inputs[0]) or not is_act4(n.outputs[0]):
+            continue
+        x = n.inputs[0]
+        C = g.shape[x][1]
+        if C < 2 or g.shape[n.outputs[0]] != g.shape[x]:
+            continue
+        k = b = None
+        la = lut_act(g, n)
+        if la is not None:
+            k, b = np.ones(C), None
+        elif n.op == "BatchNormalization" and all(g.is_const(i) for i in n.inputs[1:5]):
+            sc, bi, mu, var = (np.asarray(g.consts[i], np.float64).reshape(-1) for i in n.inputs[1:5])
+            k = sc / np.sqrt(var + n.attr("epsilon", 1e-5))
+            b = bi - mu * k
+        elif n.op in ("Mul", "Add", "Sub", "Div") and len(n.inputs) == 2 and n.inputs[1] in g.consts:
+            v = ir_per_channel(g, n.inputs[1], C)
+            if v is None:
+                continue
+            if n.op == "Mul":
+                k, b = v, None
+            elif n.op == "Div":
+                if np.any(v == 0):
+                    continue
+                k, b = 1.0 / v, None
+            elif n.op == "Add":
+                k, b = np.ones(C), v
+            else:
+                k, b = np.ones(C), -v
+        elif n.op in ("Mul", "Add") and len(n.inputs) == 2 and n.inputs[0] in g.consts and is_act4(n.inputs[1]):
+            continue  # constant first: rare, left to the CPU
+        if k is None:
+            continue
+        w = np.asarray(k, np.float32).reshape(C, 1, 1, 1)
+        conv = dict(w=w, wname=None, b=None if b is None else np.asarray(b, np.float32), kh=1, kw=1, sh=1, sw=1,
+                    pads=[0, 0, 0, 0], dw=True, pix=False)
+        if la is not None:
+            # The activation is the op itself: an identity convolution with it.
+            act, a, bb = la
+            op = Op("conv", n, [n], [x], n.outputs[0], act=ACT_NONE if act == ACT_RELU else act,
+                    relu=act == ACT_RELU, add=None, act_a=a, act_b=bb, **conv)
+            take(op)
         else:
-            cs = cons.get(out, [])
-            if out not in outputs and len(cs) == 1 and cs[0].op == "Sigmoid":
-                members.append(cs[0])
-                out, act = cs[0].outputs[0], ACT_SIGMOID
-            elif out not in outputs and len(cs) == 2:
-                sig = next((c for c in cs if c.op == "Sigmoid"), None)
-                mul = next((c for c in cs if c.op == "Mul"), None)
-                if sig is not None and mul is not None and sig.outputs[0] in mul.inputs and out in mul.inputs and \
-                        readers(sig.outputs[0]) == 1:
-                    members += [sig, mul]
-                    out, act = mul.outputs[0], ACT_SILU
-        take(Op("conv", members[-1], members, [n.inputs[0]], out, act=act, relu=relu, add=None, **conv))
+            take(fused_conv(n, [n], n.outputs[0], conv))
 
     # A residual Add(conv, other) [+ Relu] goes into the convolution that
     # finishes last (its other input is then ready), if it has no
@@ -550,7 +645,8 @@ def conv_attrs(P, op, in_q, override=None):
             bias = bias.astype(np.int32)
     pt, pl, pb, pr = op.pads
     a = dict(in_h=H, in_w=W, in_c=C, out_c=OC, kh=op.kh, kw=op.kw, sh=op.sh, sw=op.sw, pads=[pt, pb, pl, pr],
-             depthwise=int(op.dw), relu=int(op.relu), act=op.act, add=int(op.add is not None),
+             depthwise=int(op.dw), relu=int(op.relu), act=op.act, act_alpha=float(getattr(op, "act_a", 0.0)),
+             act_beta=float(getattr(op, "act_b", 0.0)), add=int(op.add is not None),
              in_q=[xs, xzp], out_q=[os_, ozp], w_q=[wscale, wzp], w_scales=ch_s, w_zps=ch_zp,
              weights=np.ascontiguousarray(wq).tobytes(), bias=bias.astype("<i4").tobytes())
     if op.add is not None:

@@ -304,8 +304,201 @@ def fold_batchnorm(g):
     g.nodes = keep
 
 
+def _per_channel(g, name, C):
+    """A constant broadcastable over channel axis 1 of [1, C, ...]: its C
+    values, or None."""
+    if name not in g.consts:
+        return None
+    v = np.asarray(g.consts[name], np.float64)
+    if v.size == 1:
+        return np.full(C, float(v.reshape(-1)[0]))
+    shp = list(v.shape)
+    while shp and shp[0] == 1 and len(shp) > 3:
+        shp = shp[1:]
+    if v.size == C and (shp in ([C], [C, 1, 1], [1, C, 1, 1], [C, 1], [1, C, 1])):
+        return v.reshape(-1)
+    return None
+
+
+def fold_affine(g):
+    """Conv -> Mul(constant per channel) and Conv -> Add / Sub(constant per
+    channel), the Conv read by nothing else: into its weights and bias."""
+    changed = True
+    while changed:
+        changed = False
+        prod, cons = g.producers(), g.consumers()
+        for n in list(g.nodes):
+            if n.op not in ("Mul", "Add", "Sub", "Div") or len(n.inputs) != 2:
+                continue
+            for xi, ci in ((0, 1), (1, 0)):
+                x, c = n.inputs[xi], n.inputs[ci]
+                p = prod.get(x)
+                if p is None or p.op != "Conv" or len(cons.get(x, [])) != 1 or x in g.outputs or \
+                        not g.is_const(p.inputs[1]) or (len(p.inputs) > 2 and p.inputs[2] and not g.is_const(p.inputs[2])):
+                    continue
+                if (n.op in ("Sub", "Div")) and xi != 0:
+                    continue
+                w = np.asarray(g.consts[p.inputs[1]], np.float64)
+                O = w.shape[0]
+                if len(g.shape.get(x, [])) not in (3, 4) or g.shape[x][1] != O or g.shape[n.outputs[0]] != g.shape[x]:
+                    continue
+                v = _per_channel(g, c, O)
+                if v is None:
+                    continue
+                b = np.asarray(g.consts[p.inputs[2]], np.float64).reshape(-1) if len(p.inputs) > 2 and p.inputs[2] \
+                    else np.zeros(O)
+                if n.op == "Mul":
+                    w = w * v.reshape(-1, *([1] * (w.ndim - 1)))
+                    b = b * v
+                elif n.op == "Div":
+                    if np.any(v == 0):
+                        continue
+                    w = w / v.reshape(-1, *([1] * (w.ndim - 1)))
+                    b = b / v
+                elif n.op == "Add":
+                    b = b + v
+                else:
+                    b = b - v
+                wn, bn = g.fresh(p.inputs[1] + ":aff"), g.fresh(p.outputs[0] + ":bias")
+                g.consts[wn] = w.astype(np.float32)
+                g.consts[bn] = b.astype(np.float32)
+                p.inputs = [p.inputs[0], wn, bn]
+                p.outputs = [n.outputs[0]]
+                g.nodes.remove(n)
+                changed = True
+                break
+            if changed:
+                break
+
+
+def canonical(g):
+    """Rewrites the spelled-out forms of common activations as one node:
+    HardSwish from x * HardSigmoid(x) or x * Clip(x + 3, 0, 6) / 6 (and
+    / 6 then * x), GELU from 0.5 * x * (1 + Erf(x / sqrt 2)), Mish from
+    x * Tanh(Softplus(x)); HardSigmoid from Clip(x + 3, 0, 6) / 6."""
+    from .ir import Node as _N  # noqa: F401  (same module; kept for clarity)
+
+    def cval(name):
+        if name in g.consts and np.size(g.consts[name]) == 1:
+            return float(np.asarray(g.consts[name]).reshape(-1)[0])
+        return None
+
+    changed = True
+    while changed:
+        changed = False
+        prod, cons = g.producers(), g.consumers()
+
+        def only(t):
+            c = cons.get(t, [])
+            return len(c) == 1 and t not in g.outputs
+
+        def other(n, t):
+            return n.inputs[1] if n.inputs[0] == t else n.inputs[0]
+
+        for n in list(g.nodes):
+            # Clip(x + 3, 0, 6) [/ 6 | * 1/6]  ->  HardSigmoid(x) * (6 if no division)
+            if n.op == "Clip" and len(n.inputs) >= 3 and cval(n.inputs[1]) == 0.0 and cval(n.inputs[2]) == 6.0:
+                a = prod.get(n.inputs[0])
+                if a is not None and a.op == "Add" and only(n.inputs[0]):
+                    k = next((i for i in a.inputs if cval(i) == 3.0), None)
+                    if k is not None:
+                        x = other(a, k)
+                        d = cons.get(n.outputs[0], [])
+                        if len(d) == 1 and n.outputs[0] not in g.outputs and \
+                                ((d[0].op == "Div" and d[0].inputs[0] == n.outputs[0] and cval(d[0].inputs[1]) == 6.0) or
+                                 (d[0].op == "Mul" and abs((cval(other(d[0], n.outputs[0])) or 0) - 1 / 6) < 1e-6)):
+                            hs = d[0]
+                            g.nodes[g.nodes.index(hs)] = Node("HardSigmoid", [x], hs.outputs, {"alpha": 1 / 6, "beta": 0.5},
+                                                             hs.name)
+                            g.nodes.remove(n)
+                            g.nodes.remove(a)
+                            changed = True
+                            break
+            # x * HardSigmoid(x; 1/6, 0.5)  ->  HardSwish(x)
+            if n.op == "Mul" and len(n.inputs) == 2:
+                for t in n.inputs:
+                    h = prod.get(t)
+                    x = other(n, t)
+                    if h is not None and h.op == "HardSigmoid" and h.inputs[0] == x and only(t) and \
+                            abs(h.attr("alpha", 0.2) - 1 / 6) < 1e-6 and abs(h.attr("beta", 0.5) - 0.5) < 1e-6:
+                        g.nodes[g.nodes.index(n)] = Node("HardSwish", [x], n.outputs, {}, n.name)
+                        g.nodes.remove(h)
+                        changed = True
+                        break
+                if changed:
+                    break
+            # GELU: Erf(x / sqrt2 | x * 1/sqrt2) -> + 1 -> * x -> * 0.5 (any order of the two Muls)
+            if n.op == "Erf":
+                dv = prod.get(n.inputs[0])
+                if dv is None or not only(n.inputs[0]):
+                    continue
+                if dv.op == "Div" and abs((cval(dv.inputs[1]) or 0) - 1.4142135) < 1e-4:
+                    x = dv.inputs[0]
+                elif dv.op == "Mul" and abs((cval(other(dv, dv.inputs[0] if cval(dv.inputs[1]) else dv.inputs[1])) or 0)
+                                            - 0.70710678) < 1e-4:
+                    x = dv.inputs[0] if cval(dv.inputs[1]) else dv.inputs[1]
+                else:
+                    continue
+                ad = cons.get(n.outputs[0], [])
+                if len(ad) != 1 or ad[0].op != "Add" or cval(other(ad[0], n.outputs[0])) != 1.0:
+                    continue
+                m1 = cons.get(ad[0].outputs[0], [])
+                if len(m1) != 1 or m1[0].op != "Mul":
+                    continue
+                o1 = other(m1[0], ad[0].outputs[0])
+                chain = [dv, n, ad[0], m1[0]]
+                if o1 == x:  # (1 + erf) * x, then * 0.5
+                    m2 = cons.get(m1[0].outputs[0], [])
+                    if len(m2) != 1 or m2[0].op != "Mul" or cval(other(m2[0], m1[0].outputs[0])) != 0.5:
+                        continue
+                    chain.append(m2[0])
+                elif cval(o1) == 0.5 or (prod.get(o1) is not None and prod[o1].op == "Mul" and x in prod[o1].inputs
+                                         and any(cval(i) == 0.5 for i in prod[o1].inputs) and only(o1)):
+                    if cval(o1) == 0.5:  # (1 + erf) * 0.5, then * x
+                        m2 = cons.get(m1[0].outputs[0], [])
+                        if len(m2) != 1 or m2[0].op != "Mul" or other(m2[0], m1[0].outputs[0]) != x:
+                            continue
+                        chain.append(m2[0])
+                    else:  # (x * 0.5) * (1 + erf)
+                        chain.insert(0, prod[o1])
+                else:
+                    continue
+                last = chain[-1]
+                g.nodes[g.nodes.index(last)] = Node("Gelu", [x], last.outputs, {}, last.name)
+                for c in chain[:-1]:
+                    if c in g.nodes:
+                        g.nodes.remove(c)
+                changed = True
+                break
+            # Mish: x * Tanh(Softplus(x))
+            if n.op == "Mul" and len(n.inputs) == 2:
+                for t in n.inputs:
+                    th = prod.get(t)
+                    x = other(n, t)
+                    if th is not None and th.op == "Tanh" and only(t):
+                        sp = prod.get(th.inputs[0])
+                        if sp is not None and sp.op == "Softplus" and sp.inputs[0] == x and only(th.inputs[0]):
+                            g.nodes[g.nodes.index(n)] = Node("Mish", [x], n.outputs, {}, n.name)
+                            g.nodes.remove(th)
+                            g.nodes.remove(sp)
+                            changed = True
+                            break
+                if changed:
+                    break
+
+
 def simplify(g):
     fold(g)
     fold_batchnorm(g)
+    fold_affine(g)
+    g.prune()
+    g.toposort()
+
+
+def lower_forms(g):
+    """canonical(), for the compiler alone: the ops it writes (HardSwish,
+    Gelu, Mish) may not exist at the model's opset, so onnxruntime runs
+    (reference, calibration) happen before."""
+    canonical(g)
     g.prune()
     g.toposort()

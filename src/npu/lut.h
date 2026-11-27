@@ -16,6 +16,9 @@
 
 #include <cmath>
 #include <cstdint>
+#include <deque>
+#include <functional>
+#include <mutex>
 #include <vector>
 
 #include "rcdl/npu/conv.h"
@@ -30,35 +33,108 @@ using LutSpec = LutTable;
 constexpr int kLutEntries = 513;
 constexpr int kLutStart = -16384, kLutEnd = 16384, kLutIndexSelect = 5;
 
-inline LutSpec makeLut(int fn) {
+/// Samples f over [-8, 8] (an input step of 2^-11) with output step
+/// out_step; past 8 the output follows `hi_slope`, below -8 `lo_slope`,
+/// both in real units per real unit.
+inline LutSpec makeLut(const std::function<double(double)>& f, double out_step, double lo_slope, double hi_slope) {
   LutSpec s;
   s.in_step = 8.0 / 16384.0;  // 2^-11: [-16384, 16384] is [-8, 8]
-  auto f = [fn](double x) {
-    const double sig = 1.0 / (1.0 + std::exp(-x));
-    return fn == kLutSilu ? x * sig : sig;
-  };
-  // SiLU tops out near 8 (8 * sigmoid(8) = 7.997): 2^-12 keeps it in int16.
-  // A sigmoid stays under 1: 2^-15.
-  s.out_step = fn == kLutSilu ? 1.0 / 4096.0 : 1.0 / 32768.0;
+  s.out_step = out_step;
   s.le.resize(kLutEntries);
   s.lo.resize(kLutEntries);
   for (int i = 0; i < kLutEntries; ++i) {
     const double xe = (kLutStart + (i << kLutIndexSelect)) * s.in_step;
     const double xo = (i << kLutIndexSelect) * s.in_step;
-    s.le[i] = int16_t(std::lround(std::fmin(32767.0, f(xe) / s.out_step)));
-    s.lo[i] = int16_t(std::lround(std::fmin(32767.0, f(xo) / s.out_step)));
+    s.le[i] = int16_t(std::lround(std::fmax(-32768.0, std::fmin(32767.0, f(xe) / s.out_step))));
+    s.lo[i] = int16_t(std::lround(std::fmax(-32768.0, std::fmin(32767.0, f(xo) / s.out_step))));
   }
-  if (fn == kLutSilu) {
-    // Past 8, SiLU(x) is x to within 0.003: slope in_step / out_step = 2.
-    s.lo_oflow_scale = 16384;
-    s.lo_oflow_shift = 13;
-  }
+  // A slope of k real units per real unit is k * in_step / out_step table
+  // units per input unit: scale / 2^13.
+  auto slope = [&](double k, uint32_t& scale, uint32_t& shift) {
+    const double v = k * s.in_step / s.out_step;
+    if (v <= 0) return;
+    shift = 13;
+    scale = uint32_t(std::min(65535.0, std::round(v * 8192.0)));
+  };
+  slope(lo_slope, s.le_uflow_scale, s.le_uflow_shift);
+  slope(hi_slope, s.lo_oflow_scale, s.lo_oflow_shift);
   return s;
 }
 
+inline LutSpec makeLut(int fn) {
+  if (fn == kLutSilu)  // SiLU tops out near 8: 2^-12; past 8 it is x to within 0.003
+    return makeLut([](double x) { return x / (1.0 + std::exp(-x)); }, 1.0 / 4096.0, 0.0, 1.0);
+  return makeLut([](double x) { return 1.0 / (1.0 + std::exp(-x)); }, 1.0 / 32768.0, 0.0, 0.0);
+}
+
+/// Every table a process has asked for, by id (sigmoid and SiLU first).
+struct LutRegistry {
+  struct Entry {
+    int act;
+    float a, b;
+    LutSpec spec;
+  };
+  std::mutex m;
+  std::deque<Entry> e;  // stable addresses
+  LutRegistry() {
+    e.push_back({-1, 0, 0, LutSpec()});
+    e.push_back({int(Activation::kSigmoid), 0, 0, makeLut(kLutSigmoid)});
+    e.push_back({int(Activation::kSilu), 0, 0, makeLut(kLutSilu)});
+  }
+  static LutRegistry& get() {
+    static LutRegistry r;
+    return r;
+  }
+};
+
+/// The table id of an activation (0: it needs none).
+inline int lutIdFor(Activation act, float a, float b) {
+  using A = Activation;
+  if (act == A::kNone || act == A::kRelu) return kLutNone;
+  if (act == A::kSigmoid) return kLutSigmoid;
+  if (act == A::kSilu) return kLutSilu;
+  LutRegistry& r = LutRegistry::get();
+  std::lock_guard<std::mutex> lk(r.m);
+  for (size_t i = 1; i < r.e.size(); ++i)
+    if (r.e[i].act == int(act) && r.e[i].a == a && r.e[i].b == b) return int(i);
+  const double i12 = 1.0 / 4096.0, i15 = 1.0 / 32768.0;
+  LutSpec s;
+  switch (act) {
+    case A::kHardSwish:
+      s = makeLut([](double x) { return x * std::fmin(1.0, std::fmax(0.0, x / 6.0 + 0.5)); }, i12, 0.0, 1.0);
+      break;
+    case A::kHardSigmoid:
+      s = makeLut([a, b](double x) { return std::fmin(1.0, std::fmax(0.0, a * x + b)); }, i15, 0.0, 0.0);
+      break;
+    case A::kLeakyRelu:
+      s = makeLut([a](double x) { return x >= 0 ? x : a * x; }, i12, a, 1.0);
+      break;
+    case A::kGelu:
+      s = makeLut([](double x) { return 0.5 * x * (1.0 + std::erf(x / std::sqrt(2.0))); }, i12, 0.0, 1.0);
+      break;
+    case A::kTanh:
+      s = makeLut([](double x) { return std::tanh(x); }, i15, 0.0, 0.0);
+      break;
+    case A::kMish:
+      s = makeLut([](double x) { return x * std::tanh(std::log1p(std::exp(x))); }, i12, 0.0, 1.0);
+      break;
+    case A::kElu:
+      s = makeLut([a](double x) { return x >= 0 ? x : a * (std::exp(x) - 1.0); }, i12, 0.0, 1.0);
+      break;
+    case A::kClip:  // [a, b] within [-8, 8]
+      s = makeLut([a, b](double x) { return std::fmin(double(b), std::fmax(double(a), x)); }, i12, 0.0, 0.0);
+      break;
+    default:
+      return kLutNone;
+  }
+  r.e.push_back({int(act), a, b, s});
+  return int(r.e.size() - 1);
+}
+
 inline const LutSpec& lutSpec(int fn) {
-  static const LutSpec sigmoid = makeLut(kLutSigmoid), silu = makeLut(kLutSilu);
-  return fn == kLutSilu ? silu : sigmoid;
+  LutRegistry& r = LutRegistry::get();
+  std::lock_guard<std::mutex> lk(r.m);
+  return r.e.at(size_t(fn)).spec;
 }
 
 /// The DPU-only task that writes a function's tables: the vendor runtime's

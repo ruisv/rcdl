@@ -302,6 +302,7 @@ def main(argv=None):
     ref = ir.run(g, feeds) if args.ref else None
 
     P = None
+    ranges = None
     if args.precision == "int8":
         from . import calib, npu
         act_q, wq = qdq if qdq else ({}, {})
@@ -318,9 +319,12 @@ def main(argv=None):
             ranges = calib.calibrate(g, cal, args.calib_method)
         pix = inputs.specs[0]["name"] if inputs.specs[0]["layout"] == "nhwc" and inputs.specs[0]["dtype"] == "u8" \
             else None
+        ir.lower_forms(g)
         P = npu.plan(g, ranges, act_q, wq, pixel_input=pix)
     elif args.precision == "fp16":
         die("fp16 is not implemented yet")
+    else:
+        ir.lower_forms(g)
 
     em = lower.Emitter(g)
     in_specs = emit(em, g, inputs, P, args)

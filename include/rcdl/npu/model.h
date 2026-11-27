@@ -44,6 +44,13 @@ class Model {
 
   /// Copies input `i`: exactly the bytes of inputInfo(i).shape in its type.
   void setInput(int i, const void* data, size_t bytes);
+  /// Where input `i` lives, to write it in place (RGA, a decoder): the
+  /// bytes setInput() would copy, in that layout. run() makes what was
+  /// written there visible to the NPU.
+  void* inputPointer(int i);
+  /// A dma-buf of input `i` when it lives in NPU memory (an image the first
+  /// convolution reads itself), else -1. The caller owns the descriptor.
+  int inputFd(int i);
   void run();
   /// Output `i` of the last run, float32 in outputInfo(i).shape.
   const float* outputData(int i) const;

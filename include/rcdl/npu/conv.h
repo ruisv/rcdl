@@ -42,9 +42,12 @@ struct FusedMaxPool {
   int pad_top = 1, pad_bottom = 1, pad_left = 1, pad_right = 1;
 };
 
-/// An activation after the convolution. Sigmoid and SiLU (x * sigmoid(x))
-/// run through the DPU's lookup table.
-enum class Activation { kNone, kRelu, kSigmoid, kSilu };
+/// An activation after the convolution. Everything but ReLU runs through
+/// the DPU's lookup table (sampled over [-8, 8], past that a slope: exact
+/// for the functions that are linear or flat out there). kHardSigmoid is
+/// clip(alpha x + beta, 0, 1); kLeakyRelu and kElu take alpha; kClip clamps
+/// to [alpha, beta], both within [-8, 8] (ReLU6).
+enum class Activation { kNone, kRelu, kSigmoid, kSilu, kHardSwish, kHardSigmoid, kLeakyRelu, kGelu, kTanh, kMish, kElu, kClip };
 
 /// The lookup table of a sigmoid / SiLU layer. Inputs from -16384 to 0 index
 /// `le`, from 0 to 16384 `lo`, 32 apart (513 entries each), values between
@@ -78,9 +81,10 @@ struct Conv2dDesc {
   /// max(0, x) before the output quantization (after the addition when
   /// `add` is set): a fused Conv + ReLU, or Conv + Add + ReLU.
   bool relu = false;
-  /// Sigmoid or SiLU through the lookup table (kRelu is the same as relu).
-  /// Not combined with `add`.
+  /// A lookup-table activation (kRelu is the same as relu), with its
+  /// parameters. Not combined with `add`.
   Activation activation = Activation::kNone;
+  float act_alpha = 0, act_beta = 0;
   /// Adds a second tensor of the output's shape (a residual) to the
   /// convolution result before the ReLU and the output quantization, in
   /// real values: y = conv(x) + addend. `addend` is its quantization.

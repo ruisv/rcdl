@@ -130,10 +130,10 @@ struct Conv2d::Impl {
   Impl(const Device& device) : dev(device) {}
 
   bool perChannel() const { return !d.weight_scales.empty(); }
+  int lut_id = -1;
   int lutFn() const {
-    return d.activation == Activation::kSigmoid ? detail::kLutSigmoid
-           : d.activation == Activation::kSilu  ? detail::kLutSilu
-                                                : detail::kLutNone;
+    if (lut_id < 0) const_cast<Impl*>(this)->lut_id = detail::lutIdFor(d.activation, d.act_alpha, d.act_beta);
+    return lut_id;
   }
   /// The per-channel BS layout: per-channel weights, or a lookup table.
   bool pcMul() const { return perChannel() || lutFn() != 0; }
@@ -1206,8 +1206,10 @@ Conv2d::Conv2d(const Device& dev, const Conv2dDesc& desc, const uint8_t* weights
       if (v < 0 || v > 255) fail("weight zero points must be 0..255");
   }
   if (!weights) fail("weights are required");
-  if ((d.activation == Activation::kSigmoid || d.activation == Activation::kSilu) && (d.add || d.relu))
+  if (d.activation != Activation::kNone && d.activation != Activation::kRelu && (d.add || d.relu))
     fail("a lookup-table activation does not combine with add or relu");
+  if (d.activation == Activation::kClip && (d.act_alpha < -8 || d.act_beta > 8 || d.act_alpha >= d.act_beta))
+    fail("a clip activation needs -8 <= low < high <= 8");
   if (d.add && (d.addend.zero_point < 0 || d.addend.zero_point > 255 || !(d.addend.scale > 0)))
     fail("the addend's zero point must be 0..255 and its scale positive");
 

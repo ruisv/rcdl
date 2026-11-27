@@ -301,7 +301,10 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
         d.depthwise = nv["depthwise"].asInt() != 0;
         d.relu = nv["relu"].asInt() != 0;
         const int act = int(nv["act"].asInt());
-        d.activation = act == 2 ? Activation::kSigmoid : act == 3 ? Activation::kSilu : Activation::kNone;
+        if (act < 0 || act > int(Activation::kClip)) fail("NpuConv: unknown activation");
+        d.activation = Activation(act);
+        d.act_alpha = float(nv.getFloat("act_alpha", 0.0));
+        d.act_beta = float(nv.getFloat("act_beta", 0.0));
         d.add = nv["add"].asInt() != 0;
         d.input = quantOf(nv["in_q"]);
         d.output = quantOf(nv["out_q"]);
@@ -410,7 +413,7 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
         os << " [" << (d.depthwise ? "dw " : "") << d.kernel_h << "x" << d.kernel_w << "/" << d.strideH() << "x"
            << d.stride << " " << d.in_c << "->" << d.out_c << " " << d.in_w << "x" << d.in_h
            << (d.pixels.enabled ? " pixels" : "") << (d.add ? " +add" : "") << (d.relu ? " relu" : "")
-           << (d.activation == Activation::kSilu ? " silu" : d.activation == Activation::kSigmoid ? " sigmoid" : "")
+           << (d.activation > Activation::kRelu ? " act" + std::to_string(int(d.activation)) : std::string())
            << (d.max_pool.enabled ? " +pool" : "") << ", " << L.conv->taskCount() << " tasks]";
       } else {
         os << " [" << X.c << "x" << X.h << "x" << X.w << "]";
@@ -533,9 +536,26 @@ void Model::setInput(int i, const void* data, size_t bytes) {
   }
 }
 
+void* Model::inputPointer(int i) {
+  Impl& p = *p_;
+  const Impl::In& in = p.ins.at(size_t(i));
+  cpu::Tensor& t = p.cpu[size_t(in.tensor)];
+  if (p.npu[size_t(in.tensor)].raw) return p.bufs[size_t(in.tensor)]->data();
+  return in.raw ? static_cast<void*>(t.raw.data()) : static_cast<void*>(t.data.data());
+}
+
+int Model::inputFd(int i) {
+  Impl& p = *p_;
+  const Impl::In& in = p.ins.at(size_t(i));
+  if (!p.npu[size_t(in.tensor)].raw) return -1;
+  return p.bufs[size_t(in.tensor)]->exportFd();
+}
+
 void Model::run() {
   Impl& p = *p_;
   const double t0 = nowUs();
+  for (const Impl::In& in : p.ins)  // what was written in place
+    if (p.npu[size_t(in.tensor)].raw) p.bufs[size_t(in.tensor)]->syncToDevice();
   p.npu_us = 0;
   for (Impl::Step& s : p.steps) {
     const double a = nowUs();

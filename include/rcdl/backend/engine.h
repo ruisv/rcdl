@@ -26,6 +26,13 @@ enum class NpuCore : int {
 
 /// Loads a compiled `.rknn` model and runs NPU inference through librknnrt.
 ///
+/// An `.rnpu` model (RCDL's own compiler, scripts/rnpu) runs on the open
+/// NPU backend instead (rcdl::npu::Model, no librknnrt), behind the same
+/// interface: its inputs as an `.rknn` takes them, its outputs FLOAT32
+/// NCHW. With RCDL_OPEN_NPU=1 in the environment an `.rknn` path whose
+/// sibling `.rnpu` exists loads that instead, which runs any program (or
+/// the test suite) on the open backend unchanged.
+///
 /// Tensor buffers (one rknn_tensor_mem per input/output, dma-buf backed) are
 /// allocated once at construction from the model's tensor attributes and bound
 /// with rknn_set_io_mem — the "zero-copy" path — then reused every infer():
@@ -156,6 +163,10 @@ class Engine {
   void checkInput(int i) const;
   void checkOutput(int i) const;
 
+  struct Open;  // the open NPU backend, for an .rnpu model
+  void initOpen(const std::string& path);
+
+  std::unique_ptr<Open> open_;
   std::string path_;
   NpuCore core_ = NpuCore::Auto;
   rknn_context ctx_ = 0;
