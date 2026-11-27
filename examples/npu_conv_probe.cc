@@ -68,7 +68,26 @@ struct Case {
   int big = 1;             // weight scales times this (activations past the table)
   int kh = 0;              // kernel height when not k (k is the width)
   int sy = 0;              // vertical stride when not stride
+  int deconv = 0;          // a transposed convolution of this stride (k must equal it)
 };
+
+// Transposed convolutions (ConvTranspose, kernel == stride): the YOLO
+// segmentation proto (64 -> 64, 2x2 over 80x80), DB heads, depth heads.
+std::vector<Case> deconvCases() {
+  std::vector<Case> v;
+  auto add = [&](const char* name, int h, int w, int c, int oc, int k, bool relu = false) {
+    Case cs{name, h, w, c, oc, k, 1, 0, false, 110, 125, 100};
+    cs.deconv = k;
+    cs.relu = relu;
+    v.push_back(cs);
+  };
+  add("deconv2_proto", 80, 80, 64, 64, 2);
+  add("deconv2_small", 12, 20, 32, 48, 2, true);
+  add("deconv2_oc24", 40, 40, 96, 24, 2);
+  add("deconv4_c64", 22, 22, 64, 48, 4);
+  add("deconv2_tall", 160, 40, 32, 32, 2);
+  return v;
+}
 
 const Case kCases[] = {
     {"identity_1x1", 8, 8, 16, 32, 1, 1, 0, false, 128, 128, 128, true},
@@ -316,11 +335,18 @@ std::vector<A> accumulate(const Conv2dDesc& d, const std::vector<T>& in,
       for (int oc = 0; oc < OC; ++oc) {
         const int wzp = d.weight_zero_points.empty() ? d.weight.zero_point : d.weight_zero_points[oc];
         A s = A(b[oc]);
+        // A transposed convolution: the convolution over the input with
+        // deconv - 1 zeros between pixels, padded by k - 1.
+        auto at = [&](int o, int k, int stride, int pad, int K) {
+          if (!d.deconv) return o * stride - pad + k;
+          const int z = o - (K - 1) + k;
+          return z < 0 || z % d.deconv ? -1 : z / d.deconv;
+        };
         for (int ky = 0; ky < KH; ++ky) {
-          const int iy = oy * d.strideH() - d.pad_top + ky;
+          const int iy = at(oy, ky, d.strideH(), d.pad_top, KH);
           if (iy < 0 || iy >= d.in_h) continue;
           for (int kx = 0; kx < KW; ++kx) {
-            const int ix = ox * d.stride - d.pad_left + kx;
+            const int ix = at(ox, kx, d.stride, d.pad_left, KW);
             if (ix < 0 || ix >= d.in_w) continue;
             const T* px = &in[(size_t(iy) * d.in_w + ix) * C];
             if (d.depthwise) {
@@ -359,6 +385,7 @@ bool runCase(const Device& dev, const Case& cs, int core, int iters, bool dump, 
   d.pack_rows = g_pack;
   d.pad_top = d.pad_bottom = d.pad_left = d.pad_right = cs.pad;
   d.depthwise = cs.depthwise;
+  d.deconv = cs.deconv;
   d.input = {0.05f, cs.izp};
   d.weight = {0.01f, cs.wzp};
 
@@ -924,7 +951,9 @@ int main(int argc, char** argv) {
     std::printf("npu: %s, rknpu driver %u.%u.%u, iommu %s, core %d\n", dev.path().c_str(), v / 10000,
                 (v / 100) % 100, v % 100, dev.iommu() ? "on" : "off", core);
     int failed = 0, ran = 0;
-    for (const Case& cs : kCases) {
+    std::vector<Case> cases(std::begin(kCases), std::end(kCases));
+    for (const Case& cs : deconvCases()) cases.push_back(cs);
+    for (const Case& cs : cases) {
       if (!only.empty() && only != cs.name) continue;
       ++ran;
       try {

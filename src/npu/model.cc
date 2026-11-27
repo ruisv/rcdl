@@ -75,6 +75,7 @@ struct Model::Impl {
     std::unique_ptr<Pool2d> pool;
     std::unique_ptr<Add> add;
     std::unique_ptr<Upsample> up;
+    std::unique_ptr<DpuOp> dpu;
     int in = -1, in2 = -1, out = -1;
     // A product of two activations: the weights are [off, off + K*N) of CPU
     // tensor dyn_w ([K][N]), repacked before every run.
@@ -86,6 +87,7 @@ struct Model::Impl {
       if (conv) return conv->commands();
       if (pool) return pool->commands();
       if (add) return add->commands();
+      if (dpu) return dpu->commands();
       return up->commands();
     }
   };
@@ -445,6 +447,7 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
         d.pad_left = int(pads[2]);
         d.pad_right = int(pads[3]);
         d.depthwise = nv["depthwise"].asInt() != 0;
+        if (nv.has("deconv")) d.deconv = int(nv["deconv"].asInt());
         d.relu = nv["relu"].asInt() != 0;
         const int act = int(nv["act"].asInt());
         if (act < 0 || act > int(Activation::kClip)) fail("NpuConv: unknown activation");
@@ -457,6 +460,10 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
         d.weight = quantOf(nv["w_q"]);
         if (d.add) d.addend = quantOf(nv["add_q"]);
         d.fp16 = nv.getInt("fp16", 0) != 0;
+        d.add_mul = nv.getInt("add_mul", 0) != 0;
+        d.bf16 = nv.getInt("bf16", 0) != 0;
+        if (d.fp16 && d.add && (L.in2 < 0 || p.npu[size_t(L.in2)].q.scale != 1.f || Y.q.scale != 1.f))
+          fail("NpuConv: an fp16 addend and output in unit scale");
         d.lut_out_step = float(nv.getFloat("lut_step", 0.0));
         if (nv.has("prelu")) d.prelu = nv["prelu"].floats();
         d.weight_scales = nv["w_scales"].floats();
@@ -556,6 +563,7 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
         d.relu = nv["relu"].asInt() != 0;
         d.fp16 = X.f16;
         d.mul = nv.getInt("mul", 0) != 0;
+        d.bf16_out = nv.getInt("bf16", 0) != 0;
         if (X.f16 != Y.f16) fail("NpuAdd: inputs and output in different formats");
         if (d.fp16) {  // scales: a sum needs one unit, a product's is theirs multiplied
           const Impl::NpuTensor& B = p.npu[size_t(L.in2)];
@@ -565,6 +573,36 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
         }
         L.add = std::make_unique<Add>(dev, d, core);
         for (int t : {L.in, L.in2, L.out}) require(t, L.add->tensorBytes());
+      } else if (op == "NpuDpu") {
+        // A DPU-only stage configured register by register (LayerNorm's
+        // bit trick and Newton steps), on 16-bit tensors the CPU never reads.
+        DpuOpDesc d;
+        d.c = Y.c;
+        d.h = Y.h;
+        d.w = Y.w;
+        d.data_format = uint32_t(nv["data_format"].asInt());
+        d.rdma_mode = uint32_t(nv["rdma_mode"].asInt());
+        d.bs_cfg = uint32_t(nv["bs_cfg"].asInt());
+        d.bs_alu = uint32_t(nv["bs_alu"].asInt());
+        d.bs_mul = uint32_t(nv["bs_mul"].asInt());
+        d.bn_cfg = uint32_t(nv["bn_cfg"].asInt());
+        d.bn_alu = uint32_t(nv["bn_alu"].asInt());
+        d.bn_mul = uint32_t(nv["bn_mul"].asInt());
+        d.ew_cfg = uint32_t(nv["ew_cfg"].asInt());
+        d.out_scale = uint32_t(nv["out_scale"].asInt());
+        d.out_shift = uint32_t(nv.getInt("out_shift", 0));
+        d.feature_mode = uint32_t(nv.getInt("feature_mode", 0x1e5));
+        d.minmax = uint32_t(nv.getInt("minmax", 0));
+        d.offset_pend = uint32_t(nv.getInt("offset_pend", 0));
+        d.reduce = nv.getInt("reduce", 0) != 0;
+        if (d.reduce) d.c = X.c;  // (the input's channels, reduced to one atom)
+        d.operand = L.in2 >= 0;
+        if (!X.f16 || !Y.f16 || (L.in2 >= 0 && !p.npu[size_t(L.in2)].f16))
+          fail("NpuDpu: 16-bit tensors only");
+        L.dpu = std::make_unique<DpuOp>(dev, d, core);
+        for (int t : {L.in, L.in2})
+          if (t >= 0) require(t, L.dpu->tensorBytes());
+        require(L.out, L.dpu->outputBytes());
       } else if (op == "NpuUpsample") {
         UpsampleDesc d;
         d.h = X.h;
@@ -766,6 +804,10 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
       L.add->bindA(p.buf(L.in), p.offsetBytes(L.in));
       L.add->bindB(p.buf(L.in2), p.offsetBytes(L.in2));
       L.add->bindOutput(p.buf(L.out), p.offsetBytes(L.out));
+    } else if (L.dpu) {
+      L.dpu->bindInput(p.buf(L.in), p.offsetBytes(L.in));
+      if (L.in2 >= 0) L.dpu->bindOperand(p.buf(L.in2), p.offsetBytes(L.in2));
+      L.dpu->bindOutput(p.buf(L.out), p.offsetBytes(L.out));
     } else {
       L.up->bindInput(p.buf(L.in), p.offsetBytes(L.in));
       L.up->bindOutput(p.buf(L.out), p.offsetBytes(L.out));

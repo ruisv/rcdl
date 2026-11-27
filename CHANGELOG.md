@@ -26,6 +26,39 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     units, the scaled members are copied in with a gain.
   - `x * Clip(x + 3, 0, 6) / 6` is recognised as HardSwish (YOLOP), in int8
     builds too.
+  - transposed convolutions (ConvTranspose) whose kernel equals their stride,
+    in int8 and fp16, through the NPU's own deconvolution mode. These are the
+    YOLO segmentation protos, PP-OCR's DB heads and the Depth-Anything and
+    EdgeSAM upsamplers, and they are bit-exact against the reference in
+    int8.
+  - the tanh form of GELU (`gelu_pytorch_tanh`, SigLIP), exported as nine
+    elementwise nodes, becomes one GELU that runs in its linear layer's
+    lookup table;
+  - linear layers with 3072 input channels (a ViT's MLP output) and token
+    rows wider than 2047 pixels (folded into a height and a width);
+  - with `--int8-linear`, the linear layers of an int8 model's transformer,
+    and in any model the attention products (in fp16 of their own).
+
+  - LayerNorm over a token sequence's channels (fp16), in about 17 NPU
+    tasks: the mean and the sum of squares by convolutions, 1/√ by the
+    int16 bit trick and two Newton steps on the DPU (no lookup table, no
+    range to calibrate); the sums in bf16 where the sample's values need
+    its range, in fp16 and its finer mantissa where they do not; cosine
+    0.999998 or better against float on every shape tried;
+  - a transformer's residual sum where only one operand comes from the NPU
+    (the other converted once), so the residual stream stays there.
+
+  A LayerNorm exported below opset 17 (mean, subtract, square, mean, add,
+  square root, divide or multiply by its reciprocal, scale, shift) becomes
+  one LayerNormalization. One over the channels of `[1, C, L]` or
+  `[1, C, H, W]` (EdgeSAM's LayerNorm2d, Matcha's encoder) becomes a
+  LayerNormalization between two transposes, which cost nothing on the NPU:
+  `[1, H, W, C]` and `[1, C, H, W]` are the same NPU tensor.
+
+  New layer options: an fp16 convolution adds or multiplies a second tensor
+  in its EW stage (`Conv2dDesc::add`, `add_mul`), runs in bf16
+  (`Conv2dDesc::bf16`), and `DpuOp` runs a DPU stage configured register by
+  register.
 
   A token sequence `[..., M, K]` is K channels of M pixels on the NPU.
   It converts to and from the CPU without a transpose, and a `Transpose`
@@ -41,6 +74,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - ArcFace went from 310 ms to 63 ms;
   - YOLOP went from 1.2 s to 0.12 s in fp16 and from 650 ms to 110 ms in
     int8;
+  - SigLIP went from 1.5 s to 0.17 s (librknnrt's build: 0.17 s);
+  - EdgeSAM's decoder went from 0.66 s to 0.17 s, and Paraformer's decoder
+    from 0.49 s to 0.18 s;
+  - Depth-Anything (308x308, int8) went from 3.3 s to 1.1 s;
   - Real-ESRGAN fp16 is now one NPU submission.
 - **Open NPU backend: zero-copy image input through the Engine.**
   `Engine::inputFd()` returns the dma-buf of an `.rnpu` model's image
@@ -418,6 +455,13 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   formula.
 
 ### Fixed
+- **Open NPU backend:** an int8 ReduceSum over channels goes to the NPU (as a
+  1x1 convolution of ones) only where its output has a quantization: a QDQ
+  model's score sum, unquantized, stopped the compiler (YOLOv8n's export).
+- The fast cores a run pins its CPU work to are those within a quarter of
+  the fastest. An RK3588S can boot with its two big clusters at capacities
+  1024 and 1002, and taking only the 1024s put five spinning threads on two
+  cores: Paraformer's encoder took 1.8 s instead of 0.78 s.
 - **Open NPU backend:** a convolution whose weights are replaced at run time
   reallocated its weight buffer when the size was not a whole number of
   pages. The compiled commands still pointed at the old buffer, and the NPU

@@ -847,12 +847,18 @@ def test_the_v6_detector_matches_v4_under_its_own_thresholds(rcdl):
 
     assert n6 == n4 == n6d, f"v6 found {n6}/{n6d} regions, v4 found {n4}"
     assert len(t4) >= 14, f"only {len(t4)} lines came back from v4 — the page should give 15"
-    assert t6 == t4, (
+    # The same lines, in any order: two regions on one row of the page (the
+    # ingredient line's continuation and "（成品包材）") start within a pixel
+    # of each other, so the (y1, x1) sort swaps them whenever a detector's
+    # box top moves by one (measured on the open backend once the DB head's
+    # transposed convolutions ran on the NPU; the text is unchanged).
+    assert sorted(t6) == sorted(t4), (
         f"under PP-OCRv6's own thresholds the two detectors led to different text:"
         f"\n  v4 {t4}\n  v6 {t6}")
     # The library defaults are not wrong here, just tighter — the difference has
     # to stay small enough to be a crop-boundary effect rather than a decode one.
-    differing = sum(1 for a, b in zip(t6d, t4) if a != b)
+    import collections
+    differing = sum((collections.Counter(t6d) - collections.Counter(t4)).values())
     assert len(t6d) == len(t4) and differing <= 1, (
         f"the library defaults changed {differing} lines, not a crop boundary:"
         f"\n  own thresholds {t6}\n  defaults       {t6d}")

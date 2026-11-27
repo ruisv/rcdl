@@ -37,10 +37,13 @@ and how to extend the backend.
   were measured with the NPU at 1 GHz, DDR at 2112 MHz and the `performance`
   CPU governor.
 - **Transformers and speech graphs** run their linear layers (with a GELU
-  after them), their 1-D convolutions and their attention products on the
-  NPU. LayerNorm and Softmax stay on the CPU for now. Paraformer's encoder
-  (fp16, 400 frames) takes 0.76 s, against 4.6 s with all of it on the CPU.
-  That was measured under the default `schedutil` governor.
+  after them), their LayerNorms, their residual additions, their 1-D
+  convolutions and their attention products on the NPU. Softmax stays on the
+  CPU for now. Under the default `schedutil` governor:
+  - Paraformer's encoder (fp16, 400 frames) takes 0.79 s, against 4.6 s with
+    all of it on the CPU;
+  - SigLIP (fp16) takes 0.17 s, against 1.5 s with its LayerNorms, GELUs and
+    MLP outputs on the CPU; librknnrt's build takes 0.17 s.
 
 ## Architecture
 
@@ -64,15 +67,21 @@ model.onnx ──► scripts/rnpu (Python, offline) ──► model.rnpu ──�
      - convolutions, 2-D and 1-D, with their activation, a residual addition
        and a following max pool fused into them (a zero Pad before a
        convolution becomes its padding);
-     - linear layers over token sequences (fp16): a MatMul or Gemm by
-       constant weights, with its bias and ReLU;
-     - products of two activations (fp16; attention's scores and values),
-       one convolution per head, with one operand loaded as its weights on
+     - transposed convolutions whose kernel equals their stride, in the
+       NPU's deconvolution mode;
+     - linear layers over token sequences (fp16, and int8 with
+       `--int8-linear`): a MatMul or Gemm by constant weights, with its
+       bias and its ReLU or lookup-table activation;
+     - products of two activations (attention's scores and values), one
+       fp16 convolution per head, with one operand loaded as its weights on
        every run;
      - global average pooling;
      - max pooling and 2x nearest upsampling;
      - additions of two tensors, and in fp16 multiplications, on the DPU
-       alone;
+       alone (in fp16 also a transformer's residual sum where only one side
+       comes from the NPU);
+     - LayerNorm over a token sequence's channels (fp16), as the vendor
+       runtime builds it: see [Hardware notes](#hardware-notes);
      - per-channel scales and shifts (BatchNormalization, Mul / Add by a
        constant) after a tensor the NPU made;
      - concatenation and splitting along channels, as views of one buffer;
@@ -178,7 +187,8 @@ The input contract is the one rknn-toolkit2 gives a converted model, so an
 | `--bias-correct N` | Empirical bias correction on N calibration inputs. |
 | `--sensitivity N` | Print which NPU operators cost the most accuracy. |
 | `--float-outputs` | int8: the convolutions that make the outputs run on the CPU in float32. |
-| `--cpu-attention` | fp16: products of two activations stay on the CPU. |
+| `--cpu-attention` | Products of two activations stay on the CPU. |
+| `--int8-linear` | int8: linear layers over token sequences run on the NPU too (by default an int8 model's transformer stays on the CPU). |
 | `--bgr` | The model takes BGR: calibration and sample images are loaded as BGR. |
 | `--no-s2d` | Keep a stride-2 first convolution of k ≥ 5 as it is, instead of a space-to-depth copy and a stride-1 convolution. |
 | `--sample` | An image, `.npy` or `.npz` (`in0`, `in1`, ...) to run the float model on. |
@@ -300,7 +310,41 @@ These are measured on RK3588, and each one has a probe case (see
 - **Depthwise** reads channels in 64-byte groups, the last one padded to a
   quarter, a half or the whole group. Depthwise with a fused addition hangs.
 
+- **Deconvolution** (a transposed convolution, kernel == stride s): set
+  `CONV_CON1.DECONV` and `CONV_CON3.DECONV_X/Y_STRIDE` = s − 1, with conv
+  strides 1. `DATA_SIZE0` is the task's input rows, `DATA_SIZE2/3` and the
+  DPU take the output's (s times as many), and `PAD_CON0` is k − 1 on top
+  and left. The weights are those of the convolution over the input with
+  zeros inserted: ConvTranspose's in and out swapped, the kernel rotated by
+  180°. Input row i makes output rows [s·i, s·i + s), so tasks are runs of
+  whole input rows. Also, width and height registers hold 11 bits: 2047 is
+  the most.
+
+- **Register groups.** CNA and DPU registers come in two groups that
+  alternate between tasks (ping-pong): a task the vendor runtime writes
+  only in part inherits the rest from two tasks back, not from the one
+  before. RCDL writes every register of every task.
+
 **Arithmetic**
+
+- **Precision codes** (CNA `CONV_CON1`, DPU `DATA_FORMAT`, RDMA
+  `FEATURE_MODE_CFG`): 0 int8, 1 int16, 2 fp16, 3 bf16. A stage's 16-bit
+  operand (`BS_MUL_CFG`) is in its processing precision: −0.5 is 0xbf00 in
+  bf16 and 0xb800 in fp16; an ALU operand (`BS_ALU_CFG`) is fp32.
+- **LayerNorm** (the vendor runtime's fp16 recipe, rebuilt from RCDL's
+  layers): the negated mean by a K → 16 convolution, x − mean by a 16 → K
+  broadcast convolution with x added in the EW stage, the squares written as
+  bf16 (fp16 overflows past 65504), their sum by a bf16 convolution, then
+  1/√v without a lookup table: read v's bf16 bits as int16 and compute
+  `0x5f37 − (i >> 1)` in the BS and BN stages (the fast inverse square root;
+  4% off), refined by two Newton steps y·(1.5 − 0.5·v·y²) on the DPU alone.
+  A last broadcast convolution multiplies by x − mean in the EW stage. Every
+  channel of an atom must hold the sum: a padding channel at 0 becomes
+  0x5f37 (10¹⁹), then infinity, and infinity times a zero weight is NaN.
+  Where the sample shows the squares fit fp16 (|x| under 100), the squares,
+  their mean and both Newton steps stay in fp16 instead (constant 0x59ba),
+  the mean taken times 4^k to keep small variances out of fp16's
+  subnormals: bf16's 8-bit mantissa costs 0.1% on every 1/√v.
 
 - **Rounding** is different in each stage:
   - the BS stage's multiplier rounds half up;
@@ -362,8 +406,10 @@ On the board, with RCDL built:
 
 ```bash
 ./build/npu_conv_probe [--core 3]     # int8 convolutions: 150 cases, bit-exact
-./build/npu_f16_probe  [--core 3]     # fp16 convolutions, linear layers, lookup tables, add / multiply,
-                                      # pools, upsampling: 52 cases
+./build/npu_f16_probe  [--core 3]     # fp16 convolutions (with an addend, transposed), linear layers,
+                                      # lookup tables, add / multiply, pools, upsampling: 59 cases
+./build/npu_ln_probe   [--core 3]     # LayerNorm on the NPU, stage by stage: both recipes, 9 cases
+./build/npu_softmax_probe             # the DPU's maximum across channels (MINMAX_CTL), for a softmax
 ./build/npu_layer_probe [--core 3]    # pools, chains, fused pools: 35 (37 on three cores)
 RCDL_OPEN_NPU=1 PYTHONPATH=build:python python -m pytest tests/
 ```

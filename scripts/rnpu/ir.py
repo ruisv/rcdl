@@ -484,6 +484,98 @@ def canonical(g):
                         g.nodes.remove(c)
                 changed = True
                 break
+            # GELU, tanh form (HF's gelu_pytorch_tanh):
+            # 0.5 * x * (1 + Tanh(sqrt(2/pi) * (x + 0.044715 * x^3))), x^3 as
+            # x * (x * x) or Pow(x, 3), the products in any order.
+            if n.op == "Tanh":
+                ms = prod.get(n.inputs[0])
+                if ms is None or ms.op != "Mul" or not only(n.inputs[0]):
+                    continue
+                ks = [cval(i) for i in ms.inputs]
+                if not any(k is not None and abs(k - 0.7978845608) < 1e-5 for k in ks):
+                    continue
+                a0 = prod.get(ms.inputs[1] if ks[0] is not None else ms.inputs[0])
+                if a0 is None or a0.op != "Add" or not only(a0.outputs[0]):
+                    continue
+                chain, x = None, None
+                for xi in a0.inputs:
+                    m2 = prod.get(other(a0, xi))
+                    if m2 is None or m2.op != "Mul" or not only(m2.outputs[0]):
+                        continue
+                    kc = [cval(i) for i in m2.inputs]
+                    if not any(k is not None and abs(k - 0.044715) < 1e-6 for k in kc):
+                        continue
+                    m1 = prod.get(m2.inputs[1] if kc[0] is not None else m2.inputs[0])
+                    if m1 is None or not only(m1.outputs[0]):
+                        continue
+                    if m1.op == "Pow" and m1.inputs[0] == xi and cval(m1.inputs[1]) == 3.0:
+                        chain, x = [m1, m2, a0, ms, n], xi
+                    elif m1.op == "Mul" and xi in m1.inputs:
+                        m0 = prod.get(other(m1, xi))
+                        if m0 is not None and m0.op == "Mul" and m0.inputs == [xi, xi] and only(m0.outputs[0]):
+                            chain, x = [m0, m1, m2, a0, ms, n], xi
+                    if chain:
+                        break
+                if not chain:
+                    continue
+                ad = cons.get(n.outputs[0], [])
+                if len(ad) != 1 or ad[0].op != "Add" or cval(other(ad[0], n.outputs[0])) != 1.0:
+                    continue
+                m4 = cons.get(ad[0].outputs[0], [])
+                if len(m4) != 1 or m4[0].op != "Mul" or not only(ad[0].outputs[0]):
+                    continue
+                chain.append(ad[0])
+                o1 = other(m4[0], ad[0].outputs[0])
+                chain.append(m4[0])
+                if o1 == x:  # x * (1 + tanh), then * 0.5
+                    m5 = cons.get(m4[0].outputs[0], [])
+                    if len(m5) != 1 or m5[0].op != "Mul" or cval(other(m5[0], m4[0].outputs[0])) != 0.5 or \
+                            not only(m4[0].outputs[0]):
+                        continue
+                    chain.append(m5[0])
+                elif prod.get(o1) is not None and prod[o1].op == "Mul" and x in prod[o1].inputs and \
+                        any(cval(i) == 0.5 for i in prod[o1].inputs) and only(o1):  # (0.5 * x) * (1 + tanh)
+                    chain.insert(0, prod[o1])
+                else:
+                    continue
+                last = chain[-1]
+                g.nodes[g.nodes.index(last)] = Node("Gelu", [x], last.outputs, {"approximate": "tanh"}, last.name)
+                for c in chain[:-1]:
+                    if c in g.nodes:
+                        g.nodes.remove(c)
+                changed = True
+                break
+            # LayerNorm as exported below opset 17, over the last axis:
+            # (x - mean) / Sqrt(mean((x - mean)^2) + eps) [* gamma] [+ beta].
+            if n.op in ("Div", "Mul") and (ln := _layernorm_chain(g, n, prod, cons, cval, only)) is not None:
+                chain, x, eps, gamma, beta, axis = ln
+                r = len(g.shape[x])
+                K = g.shape[x][axis]
+                ins = [x]
+                for nm, v, dflt in (("gamma", gamma, 1.0), ("beta", beta, 0.0)):
+                    if v is None:
+                        v = f"{x}:ln_{nm}"
+                        g.consts[v] = np.full(K, dflt, np.float32)
+                    ins.append(v)
+                last = chain[-1]
+                at = g.nodes.index(last)
+                if axis == r - 1:
+                    g.nodes[at] = Node("LayerNormalization", ins, last.outputs, {"axis": -1, "epsilon": eps}, last.name)
+                else:  # over the channels of [1, C, L] / [1, C, H, W]: channels last, normalised, back (free on the NPU)
+                    perm = [0, 2, 1] if r == 3 else [0, 2, 3, 1]
+                    inv = [0, 2, 1] if r == 3 else [0, 3, 1, 2]
+                    t1, t2 = f"{x}:chlast", f"{last.outputs[0]}:chlast"
+                    g.shape[t1] = g.shape[t2] = [g.shape[x][p] for p in perm]
+                    ins[0] = t1
+                    g.nodes[at:at + 1] = [Node("Transpose", [x], [t1], {"perm": perm}, last.name + "/to_last"),
+                                          Node("LayerNormalization", ins, [t2], {"axis": -1, "epsilon": eps},
+                                               last.name),
+                                          Node("Transpose", [t2], last.outputs, {"perm": inv}, last.name + "/back")]
+                for c in chain[:-1]:
+                    if c in g.nodes:
+                        g.nodes.remove(c)
+                changed = True
+                break
             # Mish: x * Tanh(Softplus(x))
             if n.op == "Mul" and len(n.inputs) == 2:
                 for t in n.inputs:
@@ -659,6 +751,77 @@ def equalize(g, iters=4):
             g.consts[k1], g.consts[kb], g.consts[k2] = w1n.astype(np.float32), b1n.astype(np.float32), w2n.astype(np.float32)
             n1.inputs = [n1.inputs[0], k1, kb]
             n2.inputs = [n2.inputs[0], k2] + n2.inputs[2:]
+
+
+def _layernorm_chain(g, div, prod, cons, cval, only):
+    """The nodes of a LayerNorm over the last axis that ends in `div` (or
+    in the Mul / Add of gamma and beta after it): (chain, x, eps, gamma,
+    beta), or None."""
+    def red_axis(n, t):
+        """The one axis ReduceMean n averages t over, keeping it: the last,
+        or the channels of a 3-D / 4-D tensor; else None."""
+        r = len(g.shape.get(t, []))
+        ax = n.attr("axes", None)
+        if ax is None and len(n.inputs) > 1 and n.inputs[1] in g.consts:
+            ax = np.asarray(g.consts[n.inputs[1]]).reshape(-1).tolist()
+        if r == 0 or ax is None or len(ax) != 1 or n.attr("keepdims", 1) != 1:
+            return None
+        a = int(ax[0]) % r
+        return a if a == r - 1 or (a == 1 and r in (3, 4) and int(g.shape[t][0]) == 1) else None
+
+    rcp = None
+    if div.op == "Mul":  # d * (1 / Sqrt(...)), the rsqrt form (Matcha)
+        for i, t in enumerate(div.inputs):
+            r = prod.get(t)
+            if r is not None and r.op == "Div" and cval(r.inputs[0]) == 1.0 and only(t):
+                rcp, d, sq = r, div.inputs[1 - i], r.inputs[1]
+                break
+        if rcp is None:
+            return None
+    else:
+        d, sq = div.inputs
+    s = prod.get(sq)
+    if s is None or s.op != "Sqrt" or not only(sq):
+        return None
+    a = prod.get(s.inputs[0])
+    if a is None or a.op != "Add" or not only(s.inputs[0]):
+        return None
+    eps = cval(a.inputs[1]) if cval(a.inputs[1]) is not None else cval(a.inputs[0])
+    v = prod.get(a.inputs[0] if cval(a.inputs[1]) is not None else a.inputs[1])
+    if eps is None or v is None or v.op != "ReduceMean" or not only(v.outputs[0]) or red_axis(v, v.inputs[0]) is None:
+        return None
+    pw = prod.get(v.inputs[0])
+    if pw is None or not only(v.inputs[0]) or not ((pw.op == "Pow" and pw.inputs[0] == d and cval(pw.inputs[1]) == 2.0)
+                                                   or (pw.op == "Mul" and pw.inputs == [d, d])):
+        return None
+    sub = prod.get(d)
+    if sub is None or sub.op != "Sub" or d in g.outputs or sorted(id(c) for c in cons.get(d, [])) != \
+            sorted([id(pw), id(div)]):
+        return None
+    x, mt = sub.inputs
+    mu = prod.get(mt)
+    axis = red_axis(mu, x) if mu is not None and mu.op == "ReduceMean" else None
+    if mu is None or mu.op != "ReduceMean" or mu.inputs[0] != x or not only(mt) or axis is None or \
+            red_axis(v, v.inputs[0]) != axis:
+        return None
+    K = g.shape.get(x, [0])[axis]
+    chain = [mu, sub, pw, v, a, s] + ([rcp] if rcp is not None else []) + [div]
+    gamma = beta = None
+    y = div.outputs[0]
+    cs = cons.get(y, [])
+    if only(y) and cs[0].op == "Mul" and (gn := next((t for t in cs[0].inputs if t != y), None)) in g.consts and \
+            np.size(g.consts[gn]) == K:
+        chain.append(cs[0])
+        gamma, y = gn, cs[0].outputs[0]
+        cs = cons.get(y, [])
+    if only(y) and cs[0].op == "Add" and (bn := next((t for t in cs[0].inputs if t != y), None)) in g.consts and \
+            np.size(g.consts[bn]) == K:
+        chain.append(cs[0])
+        beta = bn
+    for t in (gamma, beta):
+        if t is not None:
+            g.consts[t] = np.asarray(g.consts[t], np.float32).reshape(-1)
+    return chain, x, float(eps), gamma, beta, axis
 
 
 def lower_forms(g):

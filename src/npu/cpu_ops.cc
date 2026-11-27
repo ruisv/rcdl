@@ -62,8 +62,11 @@ const std::vector<int>& bigCores() {
     int hi = 0, lo = 1 << 30;
     for (auto [c, v] : caps) hi = std::max(hi, v), lo = std::min(lo, v);
     if (caps.empty() || hi == lo) return out;
+    // The fast cores: within a quarter of the fastest. Their clusters need
+    // not report the same capacity (an RK3588S boots with 1024, 1024, 1002,
+    // 1002; taking only the 1024s put five spinning threads on two cores).
     for (auto [c, v] : caps)
-      if (v == hi) out.push_back(c);
+      if (4 * v >= 3 * hi) out.push_back(c);
     return out;
   }();
   return big;

@@ -29,6 +29,7 @@ struct AddDesc {
   // with `mul`, a * b instead of a + b (fp16 only).
   bool fp16 = false;
   bool mul = false;
+  bool bf16_out = false;  // fp16: the result written as bf16 (a square that may pass 65504)
 };
 
 /// The arithmetic an Add is programmed with, per value (a, b uint8):
@@ -61,6 +62,53 @@ class Add {
   std::vector<TaskCommands> commands() const;
   const AddDesc& desc() const;
   const AddRequant& requant() const;
+  double lastNpuUs() const;
+
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> p_;
+};
+
+/// A DPU-only operator configured register by register: the stages the
+/// vendor runtime chains for LayerNorm (an int16 bit trick for 1/sqrt, its
+/// Newton steps). One [C/8][H][W][8] tensor of 16-bit elements in, the
+/// second (`operand`) through the element-wise DMA, one out. The values are
+/// raw register words (see `src/npu/regs.h`); `data_format` carries the
+/// precisions: 1 int16, 2 fp16, 3 bf16.
+struct DpuOpDesc {
+  int c = 0, h = 0, w = 0;
+  uint32_t data_format = 0x48000002;  // DPU_DATA_FORMAT: fp16 in, out and processing
+  uint32_t rdma_mode = 0x17849;       // DPU_RDMA FEATURE_MODE_CFG: fp16 from memory
+  uint32_t bs_cfg = 0x53, bs_alu = 0, bs_mul = 0;  // BS stage (0x53: bypassed)
+  uint32_t bn_cfg = 0x53, bn_alu = 0, bn_mul = 0;  // BN stage
+  uint32_t ew_cfg = 0x383;                         // EW stage (0x383: bypassed)
+  bool operand = false;                            // a second input tensor
+  uint32_t erdma_size = 2;
+  uint32_t out_scale = 0x10001;  // DPU_OUT_CVT_SCALE: fp32 -> 16 bits, scale 1
+  uint32_t out_shift = 0;        // DPU_OUT_CVT_SHIFT
+  uint32_t feature_mode = 0x1e5;  // DPU_FEATURE_MODE_CFG: from memory to memory
+  // A reduction across the channels (the vendor runtime's softmax maximum):
+  // DATA_CUBE_HEIGHT.MINMAX_CTL, its starting value (OFFSET_PEND), and every
+  // surface written to the same place (one atom of output).
+  uint32_t minmax = 0, offset_pend = 0;
+  bool reduce = false;
+};
+
+class DpuOp {
+ public:
+  DpuOp(const Device& dev, const DpuOpDesc& desc, int core = 0);
+  ~DpuOp();
+  DpuOp(DpuOp&&) noexcept;
+  DpuOp& operator=(DpuOp&&) noexcept;
+
+  void bindInput(const Buffer* buffer, size_t offset = 0);
+  void bindOperand(const Buffer* buffer, size_t offset = 0);
+  void bindOutput(const Buffer* buffer, size_t offset = 0);
+  void run();
+  size_t tensorBytes() const;
+  size_t outputBytes() const;  // tensorBytes(), or one atom's worth when reducing
+  std::vector<TaskCommands> commands() const;
+  const DpuOpDesc& desc() const;
   double lastNpuUs() const;
 
  private:

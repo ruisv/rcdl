@@ -39,6 +39,10 @@ struct DpuJob {
   uint32_t notch = 0;
   unsigned channels = 0, orig_channels = 0;
   uint32_t bs_cfg = 0x53, bs_alu = 0, bs_mul = 0, bs_ow_cfg = 0x2;
+  uint32_t bn_cfg = 0x53, bn_alu = 0, bn_mul = 0;  // bypassed
+  uint32_t feature_mode = 0x1e5;  // input from memory, output to memory
+  uint32_t minmax = 0;            // DATA_CUBE_HEIGHT.MINMAX_CTL: a min / max across the surfaces
+  uint32_t offset_pend = 0;       // ... and its starting value
   uint32_t ew_cfg = 0x383, ew_cvt_offset = 0, ew_cvt_scale = 1;
   uint32_t out_offset = 0, out_scale = 1, out_shift = 0;
   uint32_t surface_add = 0;  // pixels
@@ -58,13 +62,13 @@ void emitDpuJob(std::vector<uint64_t>& r, const DpuJob& j) {
   };
   emit(REG_DPU_S_POINTER, 0xe);
   emit(REG_DPU_RDMA_RDMA_S_POINTER, 0xe);
-  emit(REG_DPU_FEATURE_MODE_CFG, 0x1e5);  // input from memory, output to memory
+  emit(REG_DPU_FEATURE_MODE_CFG, j.feature_mode);
   emit(REG_DPU_DATA_FORMAT, j.data_format);
-  emit(REG_DPU_OFFSET_PEND, 0);
+  emit(REG_DPU_OFFSET_PEND, j.offset_pend);
   emit(REG_DPU_DST_BASE_ADDR, j.dst);
   emit(REG_DPU_DST_SURF_STRIDE, DPU_DST_SURF_STRIDE_DST_SURF_STRIDE(j.dst_surf_stride));
   emit(REG_DPU_DATA_CUBE_WIDTH, j.width - 1);
-  emit(REG_DPU_DATA_CUBE_HEIGHT, j.height - 1);
+  emit(REG_DPU_DATA_CUBE_HEIGHT, (j.height - 1) | DPU_DATA_CUBE_HEIGHT_MINMAX_CTL(j.minmax));
   emit(REG_DPU_DATA_CUBE_NOTCH_ADDR, j.notch);
   emit(REG_DPU_DATA_CUBE_CHANNEL, DPU_DATA_CUBE_CHANNEL_ORIG_CHANNEL(j.orig_channels - 1) |
                                       DPU_DATA_CUBE_CHANNEL_CHANNEL(j.channels - 1));
@@ -77,9 +81,9 @@ void emitDpuJob(std::vector<uint64_t>& r, const DpuJob& j) {
   emit(REG_DPU_WDMA_SIZE_0, DPU_WDMA_SIZE_0_CHANNEL_WDMA(j.channels - 1));
   emit(REG_DPU_WDMA_SIZE_1,
        DPU_WDMA_SIZE_1_HEIGHT_WDMA(j.height - 1) | DPU_WDMA_SIZE_1_WIDTH_WDMA(j.width - 1));
-  emit(REG_DPU_BN_CFG, 0x53);  // bypassed
-  emit(REG_DPU_BN_ALU_CFG, 0);
-  emit(REG_DPU_BN_MUL_CFG, 0);
+  emit(REG_DPU_BN_CFG, j.bn_cfg);
+  emit(REG_DPU_BN_ALU_CFG, j.bn_alu);
+  emit(REG_DPU_BN_MUL_CFG, j.bn_mul);
   emit(REG_DPU_BN_RELUX_CMP_VALUE, 0);
   emit(REG_DPU_EW_CFG, j.ew_cfg);
   emit(REG_DPU_EW_CVT_OFFSET_VALUE, j.ew_cvt_offset);
@@ -224,7 +228,7 @@ struct Add::Impl {
       // The vendor runtime's fp16 add / multiply (DPU alone, both operands
       // from memory): every stage but EW bypassed, EW a + b (ALU, sum) or
       // a * b (multiplier) on fp32, the output back to fp16.
-      j.data_format = DPU_DATA_FORMAT_OUT_PRECISION(2) | DPU_DATA_FORMAT_IN_PRECISION(2) |
+      j.data_format = DPU_DATA_FORMAT_OUT_PRECISION(d.bf16_out ? 3 : 2) | DPU_DATA_FORMAT_IN_PRECISION(2) |
                       DPU_DATA_FORMAT_PROC_PRECISION(2);
       j.ew_cfg = DPU_EW_CFG_EW_DATA_MODE(1) | DPU_EW_CFG_EDATA_SIZE(2) | DPU_EW_CFG_EW_LUT_BYPASS(1) |
                  DPU_EW_CFG_EW_OP_SRC(1) | (d.relu ? 0 : DPU_EW_CFG_EW_RELU_BYPASS(1)) |
@@ -396,6 +400,111 @@ std::vector<TaskCommands> Add::commands() const {
 const AddDesc& Add::desc() const { return p_->d; }
 const AddRequant& Add::requant() const { return p_->rq; }
 double Add::lastNpuUs() const { return p_->last_us; }
+
+// ------------------------------------------------------------------ DpuOp --
+
+struct DpuOp::Impl {
+  Device dev;
+  DpuOpDesc d;
+  int core = 0;
+  uint32_t mask = 1;
+  std::unique_ptr<Buffer> a, b, out;
+  Binding ba, bb, bo;
+  detail::Chain chain;
+  double last_us = 0;
+  explicit Impl(const Device& dv) : dev(dv) {}
+
+  size_t bytes() const { return size_t(divUp(unsigned(d.c), 8u)) * 16 * d.h * d.w; }
+  size_t outBytes() const { return d.reduce ? size_t(16) * d.h * d.w : bytes(); }
+
+  std::vector<TaskCommands> commands() const {
+    const unsigned parts = core == kAllCores ? 3 : 1, H = unsigned(d.h);
+    std::vector<TaskCommands> tasks;
+    for (unsigned p = 0; p < parts; ++p) {
+      const unsigned r0 = H * p / parts, r1 = H * (p + 1) / parts;
+      if (r1 == r0) continue;
+      const unsigned c8 = divUp(unsigned(d.c), 8u) * 8, plane = unsigned(d.w * d.h);
+      const uint32_t skip = r0 * unsigned(d.w) * 16;
+      DpuJob j;
+      j.data_format = d.data_format;
+      j.bs_cfg = d.bs_cfg;
+      j.bs_alu = d.bs_alu;
+      j.bs_mul = d.bs_mul;
+      j.bn_cfg = d.bn_cfg;
+      j.bn_alu = d.bn_alu;
+      j.bn_mul = d.bn_mul;
+      j.ew_cfg = d.ew_cfg;
+      j.out_scale = d.out_scale;
+      j.out_shift = d.out_shift;
+      j.rdma_feature_mode = d.rdma_mode;
+      j.feature_mode = d.feature_mode;
+      j.minmax = d.minmax;
+      j.offset_pend = d.offset_pend;
+      j.dst = bo.addr(out) + (d.reduce ? r0 * unsigned(d.w) * 16 : skip);
+      j.dst_surf_stride = d.reduce ? 0 : plane;
+      j.width = unsigned(d.w);
+      j.height = r1 - r0;
+      j.channels = c8;
+      j.orig_channels = unsigned(d.c);
+      j.surface_add = d.reduce ? 0 : plane;
+      j.rdma_width = unsigned(d.w);
+      j.rdma_height = r1 - r0;
+      j.rdma_channels = c8;
+      j.src = ba.addr(a) + skip;
+      j.erdma = d.operand;
+      j.erdma_size = d.erdma_size;
+      j.ew_base = d.operand ? bb.addr(b) + skip : 0;
+      j.ew_surf_stride = d.operand ? plane : 0;
+      j.surf_notch = (unsigned(d.h) - (r1 - r0)) * unsigned(d.w) * 16;
+      std::vector<uint64_t> w;
+      emitDpuJob(w, j);
+      tasks.push_back(dpuTask(std::move(w)));
+      tasks.back().core = int(p);
+    }
+    return tasks;
+  }
+  void compile() { chain = chainFor(dev, core, commands()); }
+};
+
+DpuOp::DpuOp(const Device& dev, const DpuOpDesc& desc, int core) : p_(std::make_unique<Impl>(dev)) {
+  Impl& p = *p_;
+  p.d = desc;
+  if (core < 0 || core > kAllCores) fail("core must be 0, 1, 2 or kAllCores");
+  p.core = core;
+  p.mask = coreMaskOf(core);
+  if (desc.h <= 0 || desc.w <= 0 || desc.c <= 0) fail("empty shape");
+  p.compile();
+}
+DpuOp::~DpuOp() = default;
+DpuOp::DpuOp(DpuOp&&) noexcept = default;
+DpuOp& DpuOp::operator=(DpuOp&&) noexcept = default;
+
+void DpuOp::bindInput(const Buffer* buffer, size_t offset) {
+  checkBind(buffer, offset, p_->bytes(), "input");
+  p_->ba = {buffer, buffer ? offset : 0};
+  p_->compile();
+}
+void DpuOp::bindOperand(const Buffer* buffer, size_t offset) {
+  checkBind(buffer, offset, p_->bytes(), "operand");
+  p_->bb = {buffer, buffer ? offset : 0};
+  p_->compile();
+}
+void DpuOp::bindOutput(const Buffer* buffer, size_t offset) {
+  checkBind(buffer, offset, p_->outBytes(), "output");
+  p_->bo = {buffer, buffer ? offset : 0};
+  p_->compile();
+}
+void DpuOp::run() {
+  Impl& p = *p_;
+  if (!p.ba.buf || (p.d.operand && !p.bb.buf) || !p.bo.buf) fail("DpuOp: bind its tensors before running it");
+  p.last_us = runTimed(p.dev, p.chain, p.core);
+  p.bo.buf->syncFromDevice();
+}
+size_t DpuOp::tensorBytes() const { return p_->bytes(); }
+size_t DpuOp::outputBytes() const { return p_->outBytes(); }
+std::vector<TaskCommands> DpuOp::commands() const { return p_->commands(); }
+const DpuOpDesc& DpuOp::desc() const { return p_->d; }
+double DpuOp::lastNpuUs() const { return p_->last_us; }
 
 // --------------------------------------------------------------- Upsample --
 

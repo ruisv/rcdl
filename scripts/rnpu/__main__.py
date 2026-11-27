@@ -256,6 +256,18 @@ def emit(em, g, inputs, P=None, args_=None):
             em.node("NpuConv", [], [], **attrs)
             em.nodes[-1]["in"] = [em.ids[i] for i in ins]
             em.nodes[-1]["out"] = [em.ids[made_npu(op.out)]]
+        elif op.kind == "ln":
+            x = need_npu(op.ins[0])
+            th, tw = op.H, op.W
+            steps, chans = npum.layernorm_steps(op.K, th, tw, op.eps, op.gamma, op.beta, wide=op.wide, amax=op.amax)
+            names = {"x": x, "y": made_npu(op.out)}
+            for key, c in chans.items():
+                nm = f"{op.out}:ln_{key}@npu"
+                em.g.shape[nm] = [1, c, th, tw]
+                em.tensor(nm, where="npu", c=c, h=th, w=tw, root=-1, off=0, q=[1.0, 0], fmt="f16")
+                names[key] = nm
+            for opn, ins, out, attrs in steps:
+                em.node(opn, [names[i] for i in ins], [names[out]], **attrs)
         elif op.kind == "matmul":
             # Per batch element: its rows of A to the NPU, a 1x1 fp16
             # convolution with B's slice as run-time weights, its rows back.
@@ -333,6 +345,8 @@ def main(argv=None):
                                                        "images are converted)")
     ap.add_argument("--calib")
     ap.add_argument("--calib-count", type=int, default=100)
+    ap.add_argument("--int8-linear", action="store_true",
+                    help="int8: linear layers on token sequences (transformers) on the NPU as well")
     ap.add_argument("--cpu-attention", action="store_true",
                     help="fp16: products of two activations (attention) stay on the CPU")
     ap.add_argument("--float-outputs", action="store_true",
@@ -400,7 +414,8 @@ def main(argv=None):
             else None
         g_ref = copy.deepcopy(g) if args.bias_correct or args.sensitivity else None  # ORT runs it: before lower_forms
         ir.lower_forms(g)
-        P = npu.plan(g, ranges, act_q, wq, pixel_input=pix, float_outputs=args.float_outputs)
+        P = npu.plan(g, ranges, act_q, wq, pixel_input=pix, float_outputs=args.float_outputs,
+                     int8_linear=args.int8_linear)
         if args.bias_correct:
             from . import quant
             if not cal:
@@ -416,10 +431,23 @@ def main(argv=None):
         # Each tensor's largest magnitude on the sample: past 32768 it stays on
         # the CPU (fp16 ends at 65504), and a lookup table's output step is
         # chosen to hold it.
-        amax = {k: float(np.abs(v).max()) for k, v in ir.run(g, feeds, all_outputs=True).items()
+        vals = ir.run(g, feeds, all_outputs=True)
+        amax = {k: float(np.abs(v).max()) for k, v in vals.items()
                 if np.asarray(v).dtype.kind == "f" and np.asarray(v).size}
         big = {k for k, m in amax.items() if m > 32768.0}
         ir.lower_forms(g)
+        # A LayerNorm's smallest variance on the sample (over the axis it
+        # normalises): whether fp16 can hold it (npu.layernorm_steps).
+        for n in g.nodes:
+            if n.op == "LayerNormalization":
+                x = n.inputs[0]
+                src = x[:-len(":chlast")] if x.endswith(":chlast") else x
+                v = vals.get(src)
+                if v is not None and np.asarray(v).ndim >= 2:
+                    ax = 1 if x.endswith(":chlast") else -1
+                    amax[x + "#varmin"] = float(np.asarray(v, np.float64).var(axis=ax).min())
+                    amax.setdefault(x, amax.get(src, 1e9))
+        del vals
         P = npu.plan(g, {}, {}, {}, pixel_input=None, fp16=True, big=big, npu_attention=not args.cpu_attention,
                      amax=amax)
     else:

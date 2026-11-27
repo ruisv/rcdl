@@ -29,10 +29,19 @@ struct Case {
   int h, w, c, oc, kh, kw, stride, pad;
   bool depthwise = false;
   int act = 0;  // 0 none, 1 relu, 2 leaky 0.1, 3 prelu; lookup table: 4 SiLU, 5 sigmoid, 6 GELU, 7 HardSwish
+  int deconv = 0;  // a transposed convolution of this stride (kh == kw == it, stride 1, pad 0)
+  int add = 0;     // an addend tensor: 1 added, 2 multiplied (EW)
 };
 
 const Case kCases[] = {
     {"rgb_3_64", 128, 128, 3, 64, 3, 3, 1, 1, false, 3},
+    {"deconv2_256_64", 32, 32, 256, 64, 2, 2, 1, 0, false, 0, 2},
+    {"add_3x3_64_48", 20, 24, 64, 48, 3, 3, 1, 1, false, 0, 0, 1},
+    {"add_relu_1x1_96", 16, 16, 96, 96, 1, 1, 1, 0, false, 1, 0, 1},
+    {"mul_1x1_8_768", 1, 196, 8, 768, 1, 1, 1, 0, false, 0, 0, 2},
+    {"mul_1x1_32_40", 12, 30, 32, 40, 1, 1, 1, 0, false, 0, 0, 2},
+    {"deconv2_64_32_gelu", 64, 64, 64, 32, 2, 2, 1, 0, false, 6, 2},
+    {"deconv4_96_48", 22, 22, 96, 48, 4, 4, 1, 0, false, 1, 4},
     {"c64_64_prelu", 64, 64, 64, 64, 3, 3, 1, 1, false, 3},
     {"c64_48", 32, 32, 64, 48, 3, 3, 1, 1},
     {"c13_20", 17, 23, 13, 20, 3, 3, 1, 1, false, 1},
@@ -281,6 +290,9 @@ int main(int argc, char** argv) {
     d.stride = cs.stride;
     d.pad_top = d.pad_bottom = d.pad_left = d.pad_right = cs.pad;
     d.depthwise = cs.depthwise;
+    d.deconv = cs.deconv;
+    d.add = cs.add != 0;
+    d.add_mul = cs.add == 2;
     if (cs.act == 1) d.relu = true;
     if (cs.act == 2) {
       d.activation = Activation::kLeakyRelu;
@@ -326,6 +338,17 @@ int main(int argc, char** argv) {
       out.syncToDevice();
       conv.bindInput(&in);
       conv.bindOutput(&out);
+      // The addend: random values in the output's layout ([C/8][OH][OW][8]).
+      std::unique_ptr<Buffer> addb;
+      std::vector<float> av;
+      if (cs.add) {
+        addb = std::make_unique<Buffer>(dev, conv.addendBytes() + 4096, Buffer::kCacheable, coreMaskOf(ncore));
+        uint16_t* ap = addb->as<uint16_t>();
+        av.resize(conv.addendBytes() / 2);
+        for (size_t k = 0; k < av.size(); ++k) av[k] = fromHalf(ap[k] = toHalf(nd(rng)));
+        addb->syncToDevice();
+        conv.bindAddend(addb.get());
+      }
       conv.run();
       out.syncFromDevice();
       const uint16_t* op = out.as<const uint16_t>();
@@ -335,9 +358,16 @@ int main(int argc, char** argv) {
         for (int y = 0; y < OH; ++y)
           for (int xx = 0; xx < OW; ++xx) {
             double acc = bias[size_t(o)];
+            // Transposed: the convolution over the input with zeros between
+            // pixels, padded by k - 1.
+            auto at = [&](int o2, int k, int K) {
+              if (!cs.deconv) return o2 * cs.stride - cs.pad + k;
+              const int z = o2 - (K - 1) + k;
+              return z < 0 || z % cs.deconv ? -1 : z / cs.deconv;
+            };
             for (int i = 0; i < cs.kh; ++i)
               for (int j = 0; j < cs.kw; ++j) {
-                const int iy = y * cs.stride - cs.pad + i, ix = xx * cs.stride - cs.pad + j;
+                const int iy = at(y, i, cs.kh), ix = at(xx, j, cs.kw);
                 if (iy < 0 || iy >= H || ix < 0 || ix >= W) continue;
                 if (cs.depthwise) {
                   acc += double(x[(size_t(iy) * W + ix) * C + o]) * wf[(size_t(i) * cs.kw + j) * C + o];
@@ -347,6 +377,10 @@ int main(int argc, char** argv) {
                   for (int c = 0; c < C; ++c) acc += double(xp[c]) * wp[c];
                 }
               }
+            if (cs.add) {
+              const double a = av[((size_t(o / 8) * OH + y) * OW + xx) * 8 + o % 8];
+              acc = cs.add == 2 ? acc * a : acc + a;
+            }
             if (cs.act == 1) acc = std::max(acc, 0.0);
             if (cs.act == 2 && acc < 0) acc *= 0.1;
             if (cs.act == 3 && acc < 0) acc *= d.prelu[size_t(o)];

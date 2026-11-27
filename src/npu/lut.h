@@ -111,8 +111,11 @@ inline bool lutFunction(Activation act, float a, float b, std::function<double(d
     case A::kLeakyRelu:
       f = [a](double x) { return x >= 0 ? x : a * x; }, lo = a;
       return true;
-    case A::kGelu:
-      f = [](double x) { return 0.5 * x * (1.0 + std::erf(x / std::sqrt(2.0))); };
+    case A::kGelu:  // a = 1: the tanh form
+      if (a == 1.f)
+        f = [](double x) { return 0.5 * x * (1.0 + std::tanh(0.7978845608028654 * (x + 0.044715 * x * x * x))); };
+      else
+        f = [](double x) { return 0.5 * x * (1.0 + std::erf(x / std::sqrt(2.0))); };
       return true;
     case A::kTanh:
       f = [](double x) { return std::tanh(x); }, step = i15, hi = 0.0;

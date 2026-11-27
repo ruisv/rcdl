@@ -93,6 +93,13 @@ struct Conv2dDesc {
   /// real values: y = conv(x) + addend. `addend` is its quantization.
   bool add = false;
   QuantParam addend;
+  /// fp16: multiply the convolution result by the addend tensor instead of
+  /// adding it (an EW product; LayerNorm's d * rstd).
+  bool add_mul = false;
+  /// With fp16: the 16-bit elements are bf16 instead (input, weights,
+  /// output and processing; precision code 3): fp32's range, for sums of
+  /// squares that pass fp16's 65504 (LayerNorm's variance).
+  bool bf16 = false;
   /// Max pooling of the result (after the ReLU), fused into the task. Needs
   /// the convolution to fit in one task. Padding takes no part in the max.
   FusedMaxPool max_pool;
@@ -118,9 +125,23 @@ struct Conv2dDesc {
   bool fp16 = false;
   std::vector<float> prelu;
 
+  /// A transposed convolution (ConvTranspose) of this stride on both axes,
+  /// 0 = an ordinary one. The kernel must equal the stride and there is
+  /// no padding (each input pixel becomes a deconv x deconv block of the
+  /// output); `stride` stays 1. The weights are the convolution's
+  /// [out_c][kh][kw][in_c] of the equivalent convolution over the input
+  /// with zeros inserted, i.e. ConvTranspose's [in][out][kh][kw] with in
+  /// and out swapped and the kernel rotated by 180 degrees.
+  int deconv = 0;
   int strideH() const { return stride_h ? stride_h : stride; }
-  int outH() const { return (in_h + pad_top + pad_bottom - kernel_h) / strideH() + 1; }
-  int outW() const { return (in_w + pad_left + pad_right - kernel_w) / stride + 1; }
+  int outH() const {
+    return deconv ? (in_h - 1) * deconv + kernel_h - pad_top - pad_bottom
+                  : (in_h + pad_top + pad_bottom - kernel_h) / strideH() + 1;
+  }
+  int outW() const {
+    return deconv ? (in_w - 1) * deconv + kernel_w - pad_left - pad_right
+                  : (in_w + pad_left + pad_right - kernel_w) / stride + 1;
+  }
 };
 
 /// The pixel conversion programmed for PixelInput, per channel:
