@@ -84,6 +84,21 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     place like separate Q, K and V ones, so none of those nodes run. In
     Depth-Anything the CPU's share went from 458 nodes to 81: no LayerNorm,
     Gather or residual sum is left, and 41 conversions remain of 237.
+  - a group normalisation exported elementwise (Matcha's decoder, masked
+    by its frames). The CPU computes only each group's mean and variance,
+    two passes over its values (`GroupNormCoef`). They become a scale and
+    shift per channel, which a depthwise 1x1 convolution applies on the NPU
+    as run-time weights and bias, with the Mish after it in its lookup table;
+  - any chain of elementwise operators on one tensor whose other operands
+    are constant numbers, as one lookup table of its values
+    (`Activation::kTable`): Matcha's SnakeBeta, whose sin² is exported as
+    Abs, Clip, Sub and a polynomial, runs in the convolution before it. The
+    compiler samples the chain at the table's 1025 points, its input scaled
+    by a power of two to the range where the function still changes;
+  - a per-pixel mask on a channel-first tensor ([1, C, T] by [1, 1, T]),
+    like the per-token one; a token tensor times or plus a constant per
+    feature; a Reshape between two shapes of one token tensor ([M, K] and
+    [1, M, K]) costs nothing;
   - a ViT's patch embedding on the image (kernel == stride, past the NPU's
     stride of 7: Depth-Anything's 14x14): the space-to-depth stem's 2x2
     copy into 12 channels, then a 7x7 stride-7 convolution with the weights
@@ -118,7 +133,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
   Attention's K and V, the run-time weights of its products, go from the
   CPU's copy straight into the NPU's weight layout in one pass on all cores
-  (`Conv2d::weightOrder16`, `weights16`, `syncWeights`). They used to be
+  (`Conv2d::weightOrder16`, `weights16`, `syncWeights`; a run-time bias:
+  `biasesF32`, `syncBiases`). They used to be
   converted once and then repacked on one thread. That repacking was 116 ms
   of Paraformer's encoder's 508 ms on one core and is 24 ms now. A profile
   (`npu_run --profile-all`) shows it on a line of its own.
@@ -137,6 +153,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     0.995);
   - Paraformer's encoder (400 frames) went from 4.6 s to 0.41 s on one core
     and 0.27 s on three (librknnrt's build: 0.46 s and 0.40 s);
+  - Matcha's decoder (512 frames) went from 4.1 s to 0.15 s, at cosine
+    0.999996 against float, and its encoder runs in 15 ms; Vocos in 23 ms;
   - Real-ESRGAN fp16 is now one NPU submission.
 - **Open NPU backend: zero-copy image input through the Engine.**
   `Engine::inputFd()` returns the dma-buf of an `.rnpu` model's image
@@ -518,6 +536,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   scanned for quiet samples with comparisons that a NaN fails both ways, so
   it never moved past one. A sample that is not provably quiet now counts as
   sound.
+- **Open NPU backend: an fp16 convolution that multiplies by its addend took
+  the addend in unit scale.** An addend holding a lookup table's integers
+  (its unit a power of two) gave a product that many times off. Its unit now
+  goes into the weights.
 - **Open NPU backend: an image whose rows are not whole 16-byte cells read
   its rows shifted past the first row task** (518 RGB pixels: 1554 bytes per
   row, the second task starting at row 42). A task's input address must be

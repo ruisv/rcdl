@@ -720,6 +720,51 @@ Kernel buildInstanceNorm(const Value& n, Tensor* x, Tensor* sc, Tensor* bi, Tens
   };
 }
 
+// A group normalisation's per-channel affine, x A_c + B_c (Matcha's decoder:
+// its masked GroupNorm, the scale and shift then done on the NPU). For x
+// [1, C, S...] in `groups` groups, over each group's channels and positions:
+// mean = sum(x m) / cnt, var = sum(((x - mean) m)^2) / cnt, m one value per
+// position (none: 1) and cnt given (none: the group's size); then
+// A_c = gamma_c / sqrt(var + eps), B_c = beta_c - mean A_c. y: A then B.
+Kernel buildGroupNormCoef(const Value& n, Tensor* x, Tensor* m, Tensor* cnt, Tensor* y) {
+  const int64_t C = x->shape.size() > 1 ? x->shape[1] : 1, S = int64_t(x->numel()) / std::max<int64_t>(1, C);
+  const int64_t G = n["groups"].asInt();
+  const float eps = float(n["epsilon"].asFloat());
+  const std::vector<float> gamma = n["gamma"].floats(), beta = n["beta"].floats();
+  if (G <= 0 || C % G != 0 || int64_t(gamma.size()) != C || int64_t(beta.size()) != C)
+    fail("GroupNormCoef: groups, gamma and beta must fit the channels");
+  if (m && int64_t(m->numel()) != S) fail("GroupNormCoef: one mask value per position");
+  if (int64_t(y->numel()) != 2 * C) fail("GroupNormCoef: the output holds A and B");
+  return [=] {
+    const float* X = x->ptr();
+    const float* M = m ? m->ptr() : nullptr;
+    float* Y = y->ptr();
+    const int64_t cg = C / G;
+    const double count = cnt ? double(cnt->ptr()[0]) : double(cg * S);
+    parallelFor(G, [&](int64_t a, int64_t e) {
+      for (int64_t gi = a; gi < e; ++gi) {
+        const float* p = X + gi * cg * S;
+        double s = 0;
+        for (int64_t c = 0; c < cg; ++c)
+          for (int64_t k = 0; k < S; ++k) s += double(p[c * S + k]) * (M ? M[k] : 1.f);
+        const double mean = count > 0 ? s / count : 0.0;
+        double v = 0;
+        for (int64_t c = 0; c < cg; ++c)
+          for (int64_t k = 0; k < S; ++k) {
+            const double d = (double(p[c * S + k]) - mean) * (M ? M[k] : 1.f);
+            v += d * d;
+          }
+        const double inv = 1.0 / std::sqrt((count > 0 ? v / count : 0.0) + eps);
+        for (int64_t c = gi * cg; c < (gi + 1) * cg; ++c) {
+          const double A = double(gamma[size_t(c)]) * inv;
+          Y[c] = float(A);
+          Y[C + c] = float(double(beta[size_t(c)]) - mean * A);
+        }
+      }
+    }, 1);
+  };
+}
+
 Kernel buildBatchNorm(const Value& n, const std::vector<Tensor*>& in, Tensor* y) {
   Tensor *x = in[0], *sc = in[1], *bi = in[2], *mu = in[3], *var = in[4];
   const int64_t N = x->shape[0], C = x->shape.size() > 1 ? x->shape[1] : 1;
@@ -1659,6 +1704,7 @@ Kernel build(const Value& n, const std::vector<Tensor*>& in, const std::vector<T
   if (op == "Softmax" || op == "LogSoftmax" || op == "Hardmax") return buildSoftmax(op, n, I(0), y);
   if (op == "LayerNormalization") return buildLayerNorm(n, I(0), I(1), I(2), y);
   if (op == "InstanceNormalization") return buildInstanceNorm(n, I(0), I(1), I(2), y);
+  if (op == "GroupNormCoef") return buildGroupNormCoef(n, I(0), I(1), I(2), y);
   if (op == "BatchNormalization") return buildBatchNorm(n, in, y);
   if (op == "LpNormalization") return buildLpNorm(n, I(0), y);
   if (op == "MatMul") return buildMatMul(I(0), I(1), y);

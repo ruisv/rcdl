@@ -21,6 +21,7 @@
 #include <mutex>
 #include <vector>
 
+#include "rcdl/core/status.h"
 #include "rcdl/npu/conv.h"
 #include "regs.h"
 
@@ -74,6 +75,7 @@ struct LutRegistry {
     float a, b;
     double step;  // the output step it was built with
     LutSpec spec;
+    std::vector<float> table;  // Activation::kTable's values
   };
   std::mutex m;
   std::deque<Entry> e;  // stable addresses
@@ -141,7 +143,7 @@ inline bool lutFunction(Activation act, float a, float b, std::function<double(d
 /// layer's, a power of two) replaces the function's default output step:
 /// fp16 holds the table's integers, so a layer whose values reach past
 /// 65504 steps takes a coarser one.
-inline int lutIdFor(Activation act, float a, float b, double out_step = 0) {
+inline int lutIdFor(Activation act, float a, float b, double out_step = 0, const std::vector<float>* table = nullptr) {
   using A = Activation;
   if (act == A::kNone || act == A::kRelu) return kLutNone;
   if (out_step == 0) {
@@ -150,13 +152,26 @@ inline int lutIdFor(Activation act, float a, float b, double out_step = 0) {
   }
   std::function<double(double)> f;
   double step, lo, hi;
-  if (!lutFunction(act, a, b, f, step, lo, hi)) return kLutNone;
+  std::vector<float> values;
+  if (act == A::kTable) {
+    // values at the table's own points, -8 + k / 64
+    if (!table || table->size() != 1025) throw Error(-1, "RCDL npu lut: a kTable activation needs its 1025 values");
+    values = *table;
+    f = [values](double x) {
+      const long k = std::lround((x + 8.0) * 64.0);
+      return double(values[size_t(std::min(1024L, std::max(0L, k)))]);
+    };
+    step = 1.0 / 4096.0, lo = std::max(0.f, a), hi = std::max(0.f, b);
+  } else if (!lutFunction(act, a, b, f, step, lo, hi)) {
+    return kLutNone;
+  }
   if (out_step > 0) step = out_step;
   LutRegistry& r = LutRegistry::get();
   std::lock_guard<std::mutex> lk(r.m);
   for (size_t i = 1; i < r.e.size(); ++i)
-    if (r.e[i].act == int(act) && r.e[i].a == a && r.e[i].b == b && r.e[i].step == step) return int(i);
-  r.e.push_back({int(act), a, b, step, makeLut(f, step, lo, hi)});
+    if (r.e[i].act == int(act) && r.e[i].a == a && r.e[i].b == b && r.e[i].step == step && r.e[i].table == values)
+      return int(i);
+  r.e.push_back({int(act), a, b, step, makeLut(f, step, lo, hi), values});
   return int(r.e.size() - 1);
 }
 

@@ -176,7 +176,9 @@ struct Conv2d::Impl {
   /// output, hangs this configuration).
   int lutFn() const {
     if ((d.fp16 && (preluOn() || d.activation == Activation::kRelu)) || prelu8()) return detail::kLutNone;
-    if (lut_id < 0) const_cast<Impl*>(this)->lut_id = detail::lutIdFor(d.activation, d.act_alpha, d.act_beta, d.fp16 ? d.lut_out_step : 0.0);
+    if (lut_id < 0)
+      const_cast<Impl*>(this)->lut_id =
+          detail::lutIdFor(d.activation, d.act_alpha, d.act_beta, d.fp16 ? d.lut_out_step : 0.0, &d.lut_table);
     return lut_id;
   }
   /// The per-channel BS layout: per-channel weights, or a lookup table.
@@ -1584,7 +1586,7 @@ Conv2d::Conv2d(const Device& dev, const Conv2dDesc& desc, const uint8_t* weights
     if (d.add && d.activation != Activation::kNone && d.activation != Activation::kRelu)
       fail("fp16: an addend takes no lookup-table activation (both use the EW stage)");
     if (d.activation != Activation::kNone && d.activation != Activation::kRelu && d.activation != Activation::kLeakyRelu &&
-        detail::lutIdFor(d.activation, d.act_alpha, d.act_beta, d.lut_out_step) == 0)
+        detail::lutIdFor(d.activation, d.act_alpha, d.act_beta, d.lut_out_step, &d.lut_table) == 0)
       fail("fp16: only ReLU, LeakyReLU or PReLU");
     if (!d.prelu.empty() && d.prelu.size() != size_t(d.out_c)) fail("fp16: one PReLU slope per output channel");
   }
@@ -1709,6 +1711,13 @@ uint16_t* Conv2d::weights16() {
 }
 
 void Conv2d::syncWeights() { p_->weights->syncToDevice(); }
+
+float* Conv2d::biasesF32() {
+  if (!p_->d.fp16 || !p_->biases) fail("biasesF32: an fp16 convolution with its biases");
+  return p_->biases->as<float>();
+}
+
+void Conv2d::syncBiases() { p_->biases->syncToDevice(); }
 
 void Conv2d::bindInput(const Buffer* buffer, size_t offset) {
   p_->bind(p_->bound_in, buffer, offset, p_->inputBytes(), "input");

@@ -24,6 +24,60 @@ from .ir import die
 ACT_NONE, ACT_RELU, ACT_SIGMOID, ACT_SILU = 0, 1, 2, 3
 ACT_HARDSWISH, ACT_HARDSIGMOID, ACT_LEAKY, ACT_GELU, ACT_TANH, ACT_MISH, ACT_ELU, ACT_CLIP, ACT_EXP = \
     4, 5, 6, 7, 8, 9, 10, 11, 12
+ACT_TABLE = 13  # any function, by its values at the table's points
+
+# Elementwise operators a table chain may hold (table_chain): unary ones, and
+# binary ones whose other operand is the chain's own or one constant number.
+_TABLE_UNARY = {
+    "Abs": np.abs, "Neg": np.negative, "Relu": lambda v: np.maximum(v, 0.0), "Exp": np.exp, "Sin": np.sin,
+    "Cos": np.cos, "Tanh": np.tanh, "Sigmoid": lambda v: 1.0 / (1.0 + np.exp(-v)),
+    "Softplus": lambda v: np.logaddexp(0.0, v), "Sqrt": np.sqrt, "Reciprocal": lambda v: 1.0 / v, "Log": np.log,
+}
+_TABLE_BINARY = {"Add": np.add, "Sub": np.subtract, "Mul": np.multiply, "Div": np.divide, "Pow": np.power,
+                 "Max": np.maximum, "Min": np.minimum}
+
+
+def table_eval(g, nodes, t, y, v):
+    """The chain `nodes` (in order) from tensor t to y, run on the values v."""
+    env = {t: np.asarray(v, np.float64)}
+
+    def val(i):
+        return env[i] if i in env else float(np.asarray(g.consts[i]).reshape(-1)[0])
+    with np.errstate(all="ignore"):
+        for n in nodes:
+            if n.op in _TABLE_UNARY:
+                env[n.outputs[0]] = _TABLE_UNARY[n.op](val(n.inputs[0]))
+            elif n.op == "Clip":
+                lo = float(np.asarray(g.consts[n.inputs[1]]).reshape(-1)[0]) if len(n.inputs) > 1 and n.inputs[1] \
+                    else n.attr("min", -np.inf)
+                hi = float(np.asarray(g.consts[n.inputs[2]]).reshape(-1)[0]) if len(n.inputs) > 2 and n.inputs[2] \
+                    else n.attr("max", np.inf)
+                env[n.outputs[0]] = np.clip(val(n.inputs[0]), lo, hi)
+            else:
+                env[n.outputs[0]] = _TABLE_BINARY[n.op](val(n.inputs[0]), val(n.inputs[1]))
+    return np.broadcast_to(env[y], np.shape(v))
+
+
+def table_values(g, nodes, t, y, amax):
+    """A chain as a table activation: (1025 values at u = -8 + k / 64, the
+    slopes below and past, kappa), the table's input u being t / kappa, a
+    power of two that puts the sample's range of t (or the part where the
+    function still changes) within [-8, 8]; or None (not finite)."""
+    A = max(float(amax), 1e-3) * 1.25
+    xs = np.linspace(-A, A, 8193)
+    f = table_eval(g, nodes, t, y, xs)
+    if not np.all(np.isfinite(f)):
+        return None
+    moving = np.nonzero(np.abs(np.diff(f)) > 1e-9 * max(1.0, float(np.abs(f).max())))[0]
+    R = max(abs(xs[moving[0]]), abs(xs[moving[-1] + 1])) if moving.size else 1.0
+    kappa = 2.0 ** int(np.clip(np.ceil(np.log2(max(min(R, A), 1e-3) / 8.0)), -6, 10))
+    u = -8.0 + np.arange(1025) / 64.0
+    v = table_eval(g, nodes, t, y, u * kappa)
+    if not np.all(np.isfinite(v)):
+        return None
+    lo = max(0.0, float(v[1] - v[0]) * 64.0)  # (per unit of u; the table takes no falling slope)
+    hi = max(0.0, float(v[1024] - v[1023]) * 64.0)
+    return [float(x) for x in v], lo, hi, kappa
 
 
 def lut_act(g, n):
@@ -364,9 +418,79 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
 
     taken = set()
 
+    table_cache = {}
+
+    def table_chain(t):
+        """fp16: the elementwise operators only t (and constant numbers)
+        feed, two at least, ending in the one tensor read past them, t read
+        by them alone (Matcha's sin^2 of a SnakeBeta activation, exported as
+        Abs, Clip, Sub and a polynomial): (nodes in order, output) or None."""
+        if not fp16 or t in outputs:
+            return None
+        if t in table_cache:
+            return table_cache[t]
+        ts = g.shape.get(t)
+        vals, nodes, ids = {t}, [], set()
+
+        def ok(c):
+            if id(c) in taken or id(c) in ids or g.shape.get(c.outputs[0]) != ts or len(c.outputs) != 1:
+                return False
+            if c.op in _TABLE_UNARY:
+                return len(c.inputs) == 1 and c.inputs[0] in vals
+            if c.op == "Clip":
+                return c.inputs[0] in vals and all(not i or _cval(g, i) is not None for i in c.inputs[1:])
+            if c.op in _TABLE_BINARY and len(c.inputs) == 2:
+                return any(i in vals for i in c.inputs) and all(i in vals or _cval(g, i) is not None for i in c.inputs) \
+                    and (c.op != "Pow" or _cval(g, c.inputs[1]) is not None)
+            return False
+        grown = True
+        while grown:
+            grown = False
+            for v in list(vals):
+                for c in cons.get(v, []):
+                    if ok(c):
+                        nodes.append(c)
+                        ids.add(id(c))
+                        vals.add(c.outputs[0])
+                        grown = True
+        res = None
+        if len(nodes) >= 2 and all(id(c) in ids for c in cons.get(t, [])):
+            esc = [v for v in vals if v != t and (v in outputs or any(id(c) not in ids for c in cons.get(v, [])))]
+            if len(esc) == 1:
+                order = {id(n): k for k, n in enumerate(g.nodes)}
+                nodes.sort(key=lambda m: order[id(m)])
+                # (every node feeds the output: none left over)
+                need, keep = {esc[0]}, []
+                for m in reversed(nodes):
+                    if m.outputs[0] in need:
+                        keep.append(m)
+                        need.update(i for i in m.inputs if i in vals)
+                if len(keep) == len(nodes):
+                    res = (nodes, esc[0])
+        table_cache[t] = res
+        return res
+
+    def fuse_table(members, out, conv):
+        """The table chain after `out` into `conv`'s activation: (out, act
+        fields) or None."""
+        ch = table_chain(out)
+        if ch is None:
+            return None
+        tv = table_values(g, ch[0], out, ch[1], (amax or {}).get(out, 8.0))
+        if tv is None:
+            return None
+        values, lo, hi, kappa = tv
+        members += ch[0]
+        conv["w"] = np.asarray(conv["w"], np.float64) / kappa
+        if conv.get("b") is not None:
+            conv["b"] = np.asarray(conv["b"], np.float64) / kappa
+        conv["table"] = values
+        return ch[1], lo, hi
+
     def fused_conv(n, members, out, conv, x=None):
         """The conv op for `conv`, with the activation that alone reads its
-        output fused: Relu, Mul(x, Sigmoid(x)) = SiLU, any lookup-table one."""
+        output fused: Relu, Mul(x, Sigmoid(x)) = SiLU, any lookup-table one,
+        a chain of elementwise operators as a table of their values."""
         act, relu, act_a, act_b = ACT_NONE, False, 0.0, 0.0
         cs = cons.get(out, [])
         prelu = None
@@ -392,6 +516,11 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
                     readers(sig.outputs[0]) == 1 and id(sig) not in taken and id(mul) not in taken:
                 members += [sig, mul]
                 out, act = mul.outputs[0], ACT_SILU
+        if act == ACT_NONE and not relu and prelu is None and fp16:
+            ft = fuse_table(members, out, conv)
+            if ft is not None:
+                out, act_a, act_b = ft
+                act = ACT_TABLE
         conv["act_a"], conv["act_b"] = act_a, act_b
         step = lut_step(act, out)
         if step is not None:
@@ -411,7 +540,7 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
         2^-4."""
         if not fp16 or act in (ACT_NONE, ACT_RELU, ACT_LEAKY):
             return None
-        step = 2.0 ** -15 if act in (ACT_SIGMOID, ACT_TANH, ACT_HARDSIGMOID) else 2.0 ** -12
+        step = 2.0 ** -15 if act in (ACT_SIGMOID, ACT_TANH, ACT_HARDSIGMOID, ACT_TABLE) else 2.0 ** -12
         m = float((amax or {}).get(out, 8.0))
         while m / step > 15000.0:  # room for a sum of two such outputs as well
             step *= 2.0
@@ -538,6 +667,29 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
         if os.environ.get("RNPU_LN_DEBUG"):
             print(f"rnpu: LN {x}: amax {a:.4g} var min {float(vmin):.3g} s {s:g}")
         return (float(vmin) + eps) * s < 1e-3
+
+    # A group normalisation exported elementwise (Matcha's decoder: masked):
+    # its statistics on the CPU (GroupNormCoef, two passes over the group's
+    # values), the per-channel scale and shift they make a depthwise 1x1
+    # convolution on the NPU with run-time weights and bias, taking the
+    # activation after it (Mish) in its lookup table.
+    for n in g.nodes if fp16 else []:
+        if n.op != "Sqrt" or id(n) in taken:
+            continue
+        gn = _groupnorm(g, prod, cons, n)
+        if gn is None or any(id(m) in taken for m in gn["members"]) or gn["out"] in outputs:
+            continue
+        x = gn["x"]
+        xs = g.shape[x]
+        C = int(xs[1])
+        c3 = chw(xs)
+        if c3 is None or C < 2 or C > 8191 or not fits_cbuf(C, c3[2], 1, 1, 1, C, True, True, H=c3[1]):
+            continue
+        conv = dict(w=np.ones((C, 1, 1, 1)), wname=None, b=np.zeros(C), kh=1, kw=1, sh=1, sw=1, pads=[0, 0, 0, 0],
+                    dw=True, pix=False)
+        op = fused_conv(gn["members"][-1], list(gn["members"]), gn["out"], conv, x=x)
+        op.gn = gn
+        take(op)
 
     # LayerNorm over a token sequence's channels (fp16), as the vendor
     # runtime runs it (layernorm_steps): before the linear layers, so they
@@ -774,25 +926,45 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
         if act_ok(n) is not None and len(n.inputs) == 1:
             return x
         others = [t for t in n.inputs if t != x]
-        if n.op in ("Mul", "Add") and len(others) == 1 and _cval(g, others[0]) is not None:
+        K = rows_chw(g.shape[x])[0]
+        if n.op in ("Mul", "Add") and len(others) == 1 and rows_const(others[0], K) is not None:
             return x
-        if n.op in ("Div", "Sub") and n.inputs[0] == x and _cval(g, n.inputs[1]) is not None:
+        if n.op in ("Div", "Sub") and n.inputs[0] == x and rows_const(n.inputs[1], K) is not None:
             return x
         return None
 
+    def rows_const(t, K):
+        """A constant over a token tensor's features: one number, or K
+        values broadcast along the last axis ([K], [1, .., 1, K]); its K
+        values or None."""
+        if t not in g.consts:
+            return None
+        v = np.asarray(g.consts[t], np.float64)
+        if v.size == 1:
+            return np.full(K, float(v.reshape(-1)[0]))
+        if v.size == K and v.ndim >= 1 and v.shape[-1] == K:
+            return v.reshape(-1)
+        return None
+
     def token_mask(n):
-        """fp16: x * m, x a token tensor [..., M, K] the NPU makes, m one
-        number per token [..., M, 1] (a mask the CPU makes from a length):
-        a 1 -> K convolution of m by ones, times x in its EW stage. (x, m) or
-        None."""
+        """fp16: x * m, m one number per pixel the CPU makes (a mask from a
+        length) and x a tensor the NPU makes: a token tensor [..., M, K] by
+        [..., M, 1] (Paraformer's decoder), or [1, C, ...] by [1, 1, ...]
+        (Matcha's frames): a 1 -> K convolution of m by ones, times x in its
+        EW stage (x's unit folded into the ones). (x, m, K, rows) or None."""
         if not fp16 or n.op != "Mul" or len(n.inputs) != 2 or n.outputs[0] in outputs:
             return None
         for x, m in ((n.inputs[0], n.inputs[1]), (n.inputs[1], n.inputs[0])):
             xs, ms = g.shape.get(x), g.shape.get(m)
-            if x in P.rows and npu_made(x) and m not in g.consts and xs and ms and len(ms) == len(xs) and \
-                    list(ms[:-1]) == list(xs[:-1]) and int(ms[-1]) == 1 and int(xs[-1]) >= 2 and \
-                    g.shape.get(n.outputs[0]) == xs and P.q(x)[0] == 1.0:
-                return x, m
+            if not npu_made(x) or m in g.consts or not xs or not ms or len(ms) != len(xs) or \
+                    g.shape.get(n.outputs[0]) != xs:
+                continue
+            if x in P.rows and list(ms[:-1]) == list(xs[:-1]) and int(ms[-1]) == 1 and int(xs[-1]) >= 2:
+                return x, m, int(xs[-1]), True
+            if x not in P.rows and len(xs) >= 3 and int(xs[0]) == 1 and int(ms[0]) == 1 and int(ms[1]) == 1 and \
+                    list(ms[2:]) == list(xs[2:]) and int(xs[1]) >= 2 and chw(xs) is not None and \
+                    fits_cbuf(1, chw(xs)[2], 1, 1, 1, int(xs[1]), True, False, H=chw(xs)[1]):
+                return x, m, int(xs[1]), False
         return None
 
     def elementwise_pass():
@@ -801,12 +973,12 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
                 continue
             tm = token_mask(n)
             if tm is not None:
-                x, m = tm
-                K = int(g.shape[x][-1])
+                x, m, K, rows = tm
                 take(Op("conv", n, [n], [m], n.outputs[0], w=np.ones((K, 1, 1, 1), np.float32), wname=None, b=None,
                         kh=1, kw=1, sh=1, sw=1, pads=[0, 0, 0, 0], dw=False, pix=False, act=ACT_NONE, relu=False,
                         add=x, add_mul=True, prelu=None, lut_step=None))
-                P.rows.update((m, n.outputs[0]))
+                if rows:
+                    P.rows.update((m, n.outputs[0]))
                 continue
             xr = rows_elementwise(n)
             if xr is None and not is_act4(n.outputs[0]):
@@ -826,14 +998,15 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
                 sc, bi, mu, var = (np.asarray(g.consts[i], np.float64).reshape(-1) for i in n.inputs[1:5])
                 k = sc / np.sqrt(var + n.attr("epsilon", 1e-5))
                 b = bi - mu * k
-            elif n.op in ("Mul", "Add") and len(n.inputs) == 2 and n.inputs[0] in g.consts and is_act4(n.inputs[1]):
+            elif n.op in ("Mul", "Add") and len(n.inputs) == 2 and n.inputs[0] in g.consts and \
+                    (is_act4(n.inputs[1]) or xr is not None):
                 x = n.inputs[1]  # constant first: the same, commuted
-                v = ir_per_channel(g, n.inputs[0], C)
+                v = rows_const(n.inputs[0], C) if xr is not None else ir_per_channel(g, n.inputs[0], C)
                 if v is None:
                     continue
                 k, b = (v, None) if n.op == "Mul" else (np.ones(C), v)
             elif n.op in ("Mul", "Add", "Sub", "Div") and len(n.inputs) == 2 and n.inputs[1] in g.consts:
-                v = ir_per_channel(g, n.inputs[1], C)
+                v = rows_const(n.inputs[1], C) if xr is not None else ir_per_channel(g, n.inputs[1], C)
                 if v is None:
                     continue
                 if n.op == "Mul":
@@ -1020,6 +1193,13 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
                 if x not in P.rows:
                     P.rows.add(y)
                 take(Op("alias", n, [n], [x], y))
+        elif n.op in ("Reshape", "Flatten", "Squeeze", "Unsqueeze") and x in P.rows and npu_made(x) and \
+                n.outputs[0] not in outputs and n.outputs[0] in g.shape and len(g.shape[n.outputs[0]]) >= 2 and \
+                rows_chw(g.shape[n.outputs[0]]) == rows_chw(g.shape[x]):
+            # Token tensors of the same features and tokens ([M, K] and
+            # [1, M, K]: a Gemm's input and output reshapes) are one NPU tensor.
+            P.rows.add(n.outputs[0])
+            take(Op("alias", n, [n], [x], n.outputs[0]))
         elif n.op in ("Reshape", "Flatten", "Squeeze", "Unsqueeze") and is_act4(x) and n.outputs[0] not in P.rows and \
                 n.outputs[0] in g.shape and chw(g.shape[n.outputs[0]]) == chw(g.shape[x]) and \
                 chw(g.shape[x])[1:] == (1, 1):
@@ -1340,6 +1520,142 @@ def softmax_steps(N, H, W):
     return steps, chans, {"e": st}
 
 
+def _groupnorm(g, prod, cons, sq):
+    """A group normalisation exported elementwise, from its Sqrt node:
+    x [1, C, S...] -> Reshape [1, G, C/G, S...] = r; mean = ReduceSum(r [* m])
+    / cnt or ReduceMean(r); d = r - mean; var = ReduceSum((d [* m])^2) / cnt
+    or ReduceMean(d^2); y = d / Sqrt(var [+ eps]) -> Reshape to x's shape
+    [* gamma] [+ beta], the reductions over every axis from 2 on, m one value
+    per position (Matcha's decoder: its frames' mask, cnt their count times
+    C/G). Returns dict(x, mask, cnt, G, eps, gamma, beta, members, out) or
+    None."""
+    members = []
+
+    def only(t, op=None):
+        cs = cons.get(t, [])
+        return cs[0] if len(cs) == 1 and t not in g.outputs and (op is None or cs[0].op == op) else None
+
+    def other(n, t):
+        return next((i for i in n.inputs if i != t), None)
+
+    def reduce_of(t):
+        """t's producer as a reduction over axes 2.. with keepdims: (node,
+        input, mean?) or None."""
+        p = prod.get(t)
+        if p is None or p.op not in ("ReduceSum", "ReduceMean") or not p.attr("keepdims", 1):
+            return None
+        r = len(g.shape.get(p.inputs[0], []))
+        axes = p.attr("axes", None)
+        if axes is None and len(p.inputs) > 1 and p.inputs[1] in g.consts:
+            axes = [int(v) for v in np.asarray(g.consts[p.inputs[1]]).reshape(-1)]
+        if axes is None or sorted(a % r for a in axes) != list(range(2, r)):
+            return None
+        return p, p.inputs[0], p.op == "ReduceMean"
+
+    def stat(t):
+        """t = ReduceSum(u) / cnt or ReduceMean(u): (u, cnt or None, nodes)."""
+        p = prod.get(t)
+        if p is not None and p.op == "Div" and p.inputs[0] in prod:
+            red = reduce_of(p.inputs[0])
+            if red is not None and not red[2] and only(p.inputs[0]) is p:
+                return red[1], p.inputs[1], [red[0], p]
+        red = reduce_of(t)
+        if red is not None and red[2]:
+            return red[1], None, [red[0]]
+        return None
+
+    y = only(sq.outputs[0], "Div")
+    if y is None or y.inputs[1] != sq.outputs[0]:
+        return None
+    members.append(sq)
+    a = prod.get(sq.inputs[0])
+    eps, var = 0.0, sq.inputs[0]
+    if a is not None and a.op == "Add" and only(a.outputs[0]) is sq:
+        e = next((i for i in a.inputs if _cval(g, i) is not None), None)
+        if e is not None:
+            eps, var = _cval(g, e), other(a, e)
+            members.append(a)
+    st = stat(var)
+    if st is None:
+        return None
+    sq_in, cnt, nodes = st
+    members += nodes
+    pw = prod.get(sq_in)
+    if pw is None or not ((pw.op == "Pow" and _cval(g, pw.inputs[1]) == 2.0) or
+                          (pw.op == "Mul" and pw.inputs[0] == pw.inputs[1])):
+        return None
+    members.append(pw)
+    dm, mask = pw.inputs[0], None
+    p = prod.get(dm)
+    d = y.inputs[0]
+    if p is not None and p.op == "Mul" and d in p.inputs and dm != d:
+        mask = other(p, d)
+        members.append(p)
+    elif dm != d:
+        return None
+    sub = prod.get(d)
+    if sub is None or sub.op != "Sub":
+        return None
+    members.append(sub)
+    r, mean = sub.inputs
+    st = stat(mean)
+    if st is None:
+        return None
+    rm, cnt2, nodes = st
+    members += nodes
+    if (cnt is None) != (cnt2 is None) or cnt != cnt2:
+        return None
+    if rm != r:
+        pm = prod.get(rm)
+        if pm is None or pm.op != "Mul" or r not in pm.inputs or other(pm, r) != mask or mask is None:
+            return None
+        members.append(pm)
+    elif mask is not None:
+        return None
+    rs = prod.get(r)
+    if rs is None or rs.op != "Reshape":
+        return None
+    x = rs.inputs[0]
+    xs, rsh = g.shape.get(x), g.shape.get(r)
+    if not xs or not rsh or len(xs) < 3 or xs[0] != 1 or len(rsh) != len(xs) + 1 or rsh[0] != 1 or \
+            rsh[1] * rsh[2] != xs[1] or list(rsh[3:]) != list(xs[2:]):
+        return None
+    G, C, S = int(rsh[1]), int(xs[1]), int(np.prod(xs[2:]))
+    members.append(rs)
+    if mask is not None and (mask not in g.shape or int(np.prod(g.shape[mask])) != S or
+                             any(int(v) != 1 for v in g.shape[mask][:-len(xs[2:])])):
+        return None
+    if cnt is not None and int(np.prod(g.shape.get(cnt, np.shape(g.consts.get(cnt, 0))))) != 1:
+        return None
+    members.append(y)
+    back = only(y.outputs[0], "Reshape")
+    if back is None or g.shape.get(back.outputs[0]) != xs:
+        return None
+    members.append(back)
+    out = back.outputs[0]
+    gamma, beta = np.ones(C), np.zeros(C)
+    for opn in ("Mul", "Add"):
+        c = only(out, opn)
+        v = None if c is None else ir_per_channel(g, other(c, out), C)
+        if c is None or v is None or g.shape.get(c.outputs[0]) != xs:
+            continue
+        if opn == "Mul":
+            gamma = np.asarray(v, np.float64)
+        else:
+            beta = np.asarray(v, np.float64)
+        members.append(c)
+        out = c.outputs[0]
+    # every value made inside is read inside, but the output
+    inside = {id(m) for m in members}
+    for m in members:
+        for o in m.outputs:
+            if o != out and (o in g.outputs or any(id(c) not in inside for c in cons.get(o, []))):
+                return None
+    order = {id(n): k for k, n in enumerate(g.nodes)}
+    members.sort(key=lambda m: order[id(m)])
+    return dict(x=x, mask=mask, cnt=cnt, G=G, eps=float(eps), gamma=gamma, beta=beta, members=members, out=out)
+
+
 def _cval(g, name):
     if name in g.consts and np.size(g.consts[name]) == 1:
         return float(np.asarray(g.consts[name]).reshape(-1)[0])
@@ -1512,6 +1828,12 @@ def conv_attrs_f16(P, op):
     s_in = P.q(P.resolve(op.ins[0]))[0]
     if s_in != 1.0 and not getattr(op, "ident", False):  # (a copy keeps the unit)
         w = w * np.float32(s_in)
+    # A product by the addend in the EW stage takes the addend's unit in the
+    # weights too (a mask times a lookup table's output).
+    if getattr(op, "add", None) and getattr(op, "add_mul", False):
+        s_add = P.q(P.resolve(op.add))[0]
+        if s_add != 1.0:
+            w = w * np.float32(s_add)
     wl = w.transpose(2, 3, 1, 0)[:, :, 0, :] if op.dw else w.transpose(0, 2, 3, 1)
     b = np.zeros(OC, np.float32) if getattr(op, "b", None) is None else np.asarray(op.b, np.float32).reshape(-1)
     pt, pl, pb, pr = op.pads
@@ -1524,6 +1846,8 @@ def conv_attrs_f16(P, op):
         a["prelu"] = list(op.prelu)
     if getattr(op, "lut_step", None):
         a["lut_step"] = float(op.lut_step)
+    if op.act == ACT_TABLE:
+        a["lut_table"] = [float(v) for v in op.table]
     if getattr(op, "add", None):  # (fp16: + or, add_mul, * a tensor of the output's shape in the EW stage)
         a["add"], a["add_q"] = 1, [1.0, 0]
         if getattr(op, "add_mul", False):

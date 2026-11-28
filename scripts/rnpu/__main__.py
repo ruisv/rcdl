@@ -276,6 +276,23 @@ def emit(em, g, inputs, P=None, args_=None):
             if op.pix:
                 attrs["pixels"] = {"mean": [float(v) for v in s["mean"]], "std": [float(v) for v in s["std"]],
                                    "channels": int(s["shape"][1])}
+            if getattr(op, "gn", None) is not None:
+                # A group normalisation: its statistics on the CPU into the
+                # scale and shift per channel (A then B) this depthwise
+                # convolution takes as run-time weights (times the input's
+                # unit) and bias.
+                gn = op.gn
+                C = int(g.shape[gn["x"]][1])
+                xc = need_cpu(op.ins[0])
+                mc = need_cpu(gn["mask"]) if gn["mask"] else ""
+                cc = need_cpu(gn["cnt"]) if gn["cnt"] else ""
+                coef = op.out + ":gn_coef"
+                g.shape[coef] = [2 * C]
+                em.node("GroupNormCoef", [xc, mc, cc], [coef], groups=int(gn["G"]), epsilon=float(gn["eps"]),
+                        gamma=[float(v) for v in gn["gamma"]], beta=[float(v) for v in gn["beta"]])
+                loc.setdefault(coef, set()).add("cpu")
+                attrs.update(dyn_w=em.tensor(coef), dyn_off=0, dyn_scale=float(P.q(op.ins[0])[0]),
+                             dyn_b=em.tensor(coef), dyn_b_off=C)
             em.node("NpuConv", [], [], **attrs)
             em.nodes[-1]["in"] = [em.ids[i] for i in ins]
             em.nodes[-1]["out"] = [em.ids[made_npu(op.out)]]

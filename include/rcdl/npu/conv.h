@@ -48,7 +48,8 @@ struct FusedMaxPool {
 /// clip(alpha x + beta, 0, 1); kLeakyRelu and kElu take alpha; kClip clamps
 /// to [alpha, beta], both within [-8, 8] (ReLU6).
 /// kExp: e^(alpha x), a softmax's exponential over inputs at or below 0.
-enum class Activation { kNone, kRelu, kSigmoid, kSilu, kHardSwish, kHardSigmoid, kLeakyRelu, kGelu, kTanh, kMish, kElu, kClip, kExp };
+/// kTable: any function, given by its values (Conv2dDesc::lut_table).
+enum class Activation { kNone, kRelu, kSigmoid, kSilu, kHardSwish, kHardSigmoid, kLeakyRelu, kGelu, kTanh, kMish, kElu, kClip, kExp, kTable };
 
 /// The lookup table of a sigmoid / SiLU layer. Inputs from -16384 to 0 index
 /// `le`, from 0 to 16384 `lo`, 32 apart (513 entries each), values between
@@ -86,6 +87,11 @@ struct Conv2dDesc {
   /// parameters. Not combined with `add`.
   Activation activation = Activation::kNone;
   float act_alpha = 0, act_beta = 0;
+  /// Activation::kTable: the function at -8 + k / 64, k = 0 .. 1024 (the
+  /// table's own points), in real units; act_alpha and act_beta its slopes
+  /// below -8 and past 8 (real units per input unit, 0 or more). A compiler
+  /// samples a chain of elementwise operators with it (Matcha's sin^2).
+  std::vector<float> lut_table;
   // fp16 through the lookup table: the output's step (a power of two; 0 =
   // the function's own). The output holds the table's integers in it.
   float lut_out_step = 0.f;
@@ -236,6 +242,11 @@ class Conv2d {
   std::vector<int32_t> weightOrder16() const;
   uint16_t* weights16();
   void syncWeights();
+  /// fp16: the bias, one float32 per output channel, written in place and
+  /// flushed with syncBiases() (a bias computed every run: a normalisation's
+  /// shift).
+  float* biasesF32();
+  void syncBiases();
   /// Bytes the output occupies in the NPU's layout (an addend: the
   /// convolution's own output size, before a fused pool).
   size_t outputBytes() const;

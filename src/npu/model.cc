@@ -88,6 +88,11 @@ struct Model::Impl {
     // they are), else [K][N].
     size_t dyn_stride = 0;
     bool dyn_t = false;
+    // A depthwise convolution's run-time weights: one per channel, [off, off + C).
+    bool dyn_dw = false;
+    // Run-time bias: [off, off + out_c) of CPU tensor dyn_b (-1: none).
+    int dyn_b = -1;
+    size_t dyn_b_off = 0;
     // For each 16-bit weight in the NPU's layout, where in the CPU tensor
     // (past dyn_off) it comes from, -1 for padding: one parallel pass per run.
     std::vector<int64_t> dyn_src;
@@ -145,6 +150,10 @@ struct Model::Impl {
           L.dyn_src[k] = -1;
           continue;
         }
+        if (L.dyn_dw) {  // (depthwise 1x1: the index is the channel)
+          L.dyn_src[k] = order[k];
+          continue;
+        }
         const size_t n = size_t(order[k]) / K, c = size_t(order[k]) % K;
         L.dyn_src[k] = int64_t(L.dyn_t ? n * st + c : c * st + n);
       }
@@ -156,6 +165,11 @@ struct Model::Impl {
       for (int64_t k = a; k < e; ++k) w[k] = src[k] < 0 ? 0 : toHalf(B[src[k]] * s);
     }, 4096);
     L.conv->syncWeights();
+    if (L.dyn_b >= 0) {
+      const float* b = cpu[size_t(L.dyn_b)].ptr() + L.dyn_b_off;
+      std::memcpy(L.conv->biasesF32(), b, size_t(L.dyn_n) * sizeof(float));
+      L.conv->syncBiases();
+    }
   }
 
   // The rows layout (a linear layer's tokens): the CPU tensor is [h*w][c]
@@ -475,7 +489,8 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
         if (nv.has("deconv")) d.deconv = int(nv["deconv"].asInt());
         d.relu = nv["relu"].asInt() != 0;
         const int act = int(nv["act"].asInt());
-        if (act < 0 || act > int(Activation::kExp)) fail("NpuConv: unknown activation");
+        if (act < 0 || act > int(Activation::kTable)) fail("NpuConv: unknown activation");
+        if (act == int(Activation::kTable)) d.lut_table = nv["lut_table"].floats();
         d.activation = Activation(act);
         d.act_alpha = float(nv.getFloat("act_alpha", 0.0));
         d.act_beta = float(nv.getFloat("act_beta", 0.0));
@@ -520,11 +535,19 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
           L.dyn_t = nv.getInt("dyn_t", 0) != 0;
           L.dyn_k = d.in_c;
           L.dyn_n = d.out_c;
+          L.dyn_dw = d.depthwise;
           if (!d.fp16 || d.kernel_h != 1 || d.kernel_w != 1) fail("NpuConv: run-time weights need an fp16 1x1");
-          const size_t rows = L.dyn_t ? size_t(L.dyn_n) : size_t(L.dyn_k), cols = L.dyn_t ? size_t(L.dyn_k) : size_t(L.dyn_n);
+          const size_t rows = L.dyn_dw ? 1 : L.dyn_t ? size_t(L.dyn_n) : size_t(L.dyn_k);
+          const size_t cols = L.dyn_dw ? size_t(d.out_c) : L.dyn_t ? size_t(L.dyn_k) : size_t(L.dyn_n);
           const size_t st = L.dyn_stride ? L.dyn_stride : cols;
           if (st < cols || p.cpu[size_t(L.dyn_w)].numel() < L.dyn_off + (rows - 1) * st + cols)
             fail("NpuConv: run-time weights past the end of their tensor");
+          if (nv.has("dyn_b")) {
+            L.dyn_b = check(nv["dyn_b"].asInt());
+            L.dyn_b_off = size_t(nv.getInt("dyn_b_off", 0));
+            if (p.cpu[size_t(L.dyn_b)].numel() < L.dyn_b_off + size_t(d.out_c))
+              fail("NpuConv: run-time bias past the end of its tensor");
+          }
         }
         const std::string& w = nv["weights"].asStr();
         const std::string& b = nv["bias"].asStr();
@@ -775,6 +798,7 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
         for (const mpack::Value& v : (*order[i].node)["out"].list) ctouch(int(v.asInt()), long(i));
       } else if (p.ops[size_t(order[i].op)].dyn_w >= 0) {
         ctouch(p.ops[size_t(order[i].op)].dyn_w, long(i));  // run-time weights: read before its segment
+        if (p.ops[size_t(order[i].op)].dyn_b >= 0) ctouch(p.ops[size_t(order[i].op)].dyn_b, long(i));
       }
     std::vector<char> own(nt, 0);
     for (const Impl::In& in : p.ins) own[size_t(in.tensor)] = 1;

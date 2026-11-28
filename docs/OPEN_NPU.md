@@ -86,6 +86,12 @@ model.onnx ──► scripts/rnpu (Python, offline) ──► model.rnpu ──�
        comes from the NPU);
      - LayerNorm over a token sequence's channels (fp16), as the vendor
        runtime builds it: see [Hardware notes](#hardware-notes);
+     - a group normalisation exported elementwise: its statistics on the
+       CPU, its per-channel scale and shift (and the activation after it)
+       a depthwise convolution with run-time weights and bias;
+     - any chain of elementwise operators on one tensor with constant
+       numbers, as one lookup table of its values, in the convolution
+       before it;
      - with `--int8-linear`, a transformer's LayerNorms, attention heads
        and residual stream in an int8 model: the DPU converts between int8
        and fp16, the LayerNorms and attention run in fp16 between int8
