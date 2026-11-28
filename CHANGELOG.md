@@ -146,7 +146,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     detectors: 33 NPU segments -> 18, 70 -> 41 ms. Their int8 builds
     now take MSE ranges and bias correction (`--calib-method mse
     --bias-correct 8`, with equalization): cosine against float 0.987 ->
-    0.994 (v4) and 0.934 -> 0.980 (v5; librknnrt's int8: 0.905);
+    0.994 (v4) and 0.934 -> 0.980 (v5; librknnrt's int8: 0.905). The same
+    for Real-ESRGAN (0.99836 -> 0.99924) and YOLOv8n-obb (worst output
+    0.99496 -> 0.99537); YOLO26n-obb and PP-OCRv6's detector lose with it
+    and keep their ranges;
   - (opt-in, `RNPU_BILINEAR=1`) a half-pixel linear Resize by an even
     factor as a nearest one, then a depthwise [1/2, 1, ..., 1, 1/2] / s
     filter down the columns and along the rows, with a factor on the first
