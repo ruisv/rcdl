@@ -278,13 +278,47 @@ void forEachBroadcast(const Shape& out, const std::array<Shape, N>& strides, F f
   }
 }
 
+/// forEachBroadcast() over output rows [o0, o1) only (rows of the last
+/// axis), its offsets worked out from o0: a chunk of a parallelFor.
+template <size_t N, typename F>
+void forEachBroadcastRows(const Shape& out, const std::array<Shape, N>& strides, int64_t o0, int64_t o1, F f) {
+  const size_t r = out.size();
+  if (r == 0) {
+    if (o0 == 0 && o1 > 0) f(int64_t(0), std::array<int64_t, N>{}, int64_t(1), std::array<int64_t, N>{});
+    return;
+  }
+  const int64_t inner = out[r - 1];
+  std::array<int64_t, N> inner_st{};
+  for (size_t k = 0; k < N; ++k) inner_st[k] = strides[k][r - 1];
+  std::vector<int64_t> idx(r, 0);
+  std::array<int64_t, N> off{};
+  int64_t rem = o0;
+  for (int d = int(r) - 2; d >= 0; --d) {
+    idx[size_t(d)] = rem % out[size_t(d)];
+    rem /= out[size_t(d)];
+    for (size_t k = 0; k < N; ++k) off[k] += idx[size_t(d)] * strides[k][size_t(d)];
+  }
+  for (int64_t o = o0; o < o1; ++o) {
+    f(o * inner, off, inner, inner_st);
+    for (int d = int(r) - 2; d >= 0; --d) {
+      if (++idx[size_t(d)] < out[size_t(d)]) {
+        for (size_t k = 0; k < N; ++k) off[k] += strides[k][size_t(d)];
+        break;
+      }
+      for (size_t k = 0; k < N; ++k) off[k] -= strides[k][size_t(d)] * (out[size_t(d)] - 1);
+      idx[size_t(d)] = 0;
+    }
+  }
+}
+
 template <typename F>
 Kernel unary(Tensor* x, Tensor* y, F f) {
   return [x, y, f] {
     const float* a = x->ptr();
     float* o = y->ptr();
-    const size_t n = y->numel();
-    for (size_t i = 0; i < n; ++i) o[i] = f(a[i]);
+    parallelFor(int64_t(y->numel()), [&](int64_t b, int64_t e) {
+      for (int64_t i = b; i < e; ++i) o[i] = f(a[i]);
+    }, 32768);
   };
 }
 
@@ -298,12 +332,16 @@ Kernel binary(Tensor* a, Tensor* b, Tensor* y, F f) {
     const float* B = b->ptr();
     float* O = y->ptr();
     if (same) {
-      const size_t n = y->numel();
-      for (size_t i = 0; i < n; ++i) O[i] = f(A[i], B[i]);
+      parallelFor(int64_t(y->numel()), [&](int64_t b, int64_t e) {
+        for (int64_t i = b; i < e; ++i) O[i] = f(A[i], B[i]);
+      }, 32768);
       return;
     }
-    forEachBroadcast<2>(out, st, [&](int64_t dst, const std::array<int64_t, 2>& off, int64_t n,
-                                     const std::array<int64_t, 2>& is) {
+    const int64_t inner = out.empty() ? 1 : std::max<int64_t>(1, out.back());
+    const int64_t rows = int64_t(y->numel()) / inner;
+    parallelFor(rows, [&](int64_t r0, int64_t r1) {
+    forEachBroadcastRows<2>(out, st, r0, r1, [&](int64_t dst, const std::array<int64_t, 2>& off, int64_t n,
+                                                 const std::array<int64_t, 2>& is) {
       const float* pa = A + off[0];
       const float* pb = B + off[1];
       float* po = O + dst;
@@ -319,6 +357,7 @@ Kernel binary(Tensor* a, Tensor* b, Tensor* y, F f) {
         for (int64_t j = 0; j < n; ++j) po[j] = f(pa[j * is[0]], pb[j * is[1]]);
       }
     });
+    }, std::max<int64_t>(1, 32768 / inner));
   };
 }
 
@@ -1126,13 +1165,22 @@ Kernel buildConcat(const Value& n, const std::vector<Tensor*>& in, Tensor* y) {
   const int64_t oblk = std::accumulate(blk.begin(), blk.end(), int64_t(0));
   return [=] {
     float* Y = y->ptr();
-    int64_t at = 0;
-    for (size_t k = 0; k < in.size(); ++k) {
-      const float* X = in[k]->ptr();
-      for (int64_t o = 0; o < outer; ++o)
-        std::memcpy(Y + o * oblk + at, X + o * blk[k], size_t(blk[k]) * sizeof(float));
-      at += blk[k];
-    }
+    // Outer rows on all cores; a short block (NeuFlow's coordinates: one
+    // value each, 248K rows) copied by a loop rather than a call per row.
+    parallelFor(outer, [&](int64_t a, int64_t e) {
+      int64_t at = 0;
+      for (size_t k = 0; k < in.size(); ++k) {
+        const float* X = in[k]->ptr();
+        const int64_t b = blk[k];
+        if (b < 16) {
+          for (int64_t o = a; o < e; ++o)
+            for (int64_t j = 0; j < b; ++j) Y[o * oblk + at + j] = X[o * b + j];
+        } else {
+          for (int64_t o = a; o < e; ++o) std::memcpy(Y + o * oblk + at, X + o * b, size_t(b) * sizeof(float));
+        }
+        at += b;
+      }
+    }, std::max<int64_t>(1, 16384 / std::max<int64_t>(1, oblk)));
   };
 }
 
@@ -1143,14 +1191,21 @@ Kernel buildSplit(const Value& n, Tensor* x, const std::vector<Tensor*>& out) {
   const int64_t iblk = int64_t(x->numel()) / std::max<int64_t>(1, outer);
   return [=] {
     const float* X = x->ptr();
-    int64_t at = 0;
-    for (Tensor* t : out) {
-      if (!t) continue;
-      const int64_t b = int64_t(t->numel()) / std::max<int64_t>(1, outer);
-      for (int64_t o = 0; o < outer; ++o)
-        std::memcpy(t->ptr() + o * b, X + o * iblk + at, size_t(b) * sizeof(float));
-      at += b;
-    }
+    parallelFor(outer, [&](int64_t a, int64_t e) {
+      int64_t at = 0;
+      for (Tensor* t : out) {
+        if (!t) continue;
+        const int64_t b = int64_t(t->numel()) / std::max<int64_t>(1, outer);
+        float* Y = t->ptr();
+        if (b < 16) {
+          for (int64_t o = a; o < e; ++o)
+            for (int64_t j = 0; j < b; ++j) Y[o * b + j] = X[o * iblk + at + j];
+        } else {
+          for (int64_t o = a; o < e; ++o) std::memcpy(Y + o * b, X + o * iblk + at, size_t(b) * sizeof(float));
+        }
+        at += b;
+      }
+    }, std::max<int64_t>(1, 16384 / std::max<int64_t>(1, iblk)));
   };
 }
 

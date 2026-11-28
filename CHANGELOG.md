@@ -178,6 +178,12 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   of Paraformer's encoder's 508 ms on one core and is 24 ms now. A profile
   (`npu_run --profile-all`) shows it on a line of its own.
 
+  The CPU fallbacks got faster too: elementwise operators run on all cores
+  (a broadcast one over rows, each chunk starting from its own row), and a
+  Concat or Split whose blocks are a few values (NeuFlow's coordinates: one
+  value per row, 248K rows) copies them in a loop instead of a call per
+  block, on all cores.
+
   On the board, under `schedutil`:
   - ArcFace went from 310 ms to 63 ms;
   - YOLOP went from 1.2 s to 0.12 s in fp16 and from 650 ms to 110 ms in
@@ -187,7 +193,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - EdgeSAM's encoder runs in 0.175 s, its decoder went from 0.66 s to
     0.071 s, and Paraformer's decoder
     from 0.49 s to 0.063 s (0.047 s on three cores);
-  - NeuFlow went from 1.39 s to 0.50 s, at cosine 0.99919 against float;
+  - NeuFlow went from 1.39 s to 0.38 s, at cosine 0.99919 against float;
   - Depth-Anything (308x308, int8, `--int8-linear`) went from 3.3 s to
     0.125 s on one core, at cosine 0.9998 against float (librknnrt's build:
     0.995);
