@@ -164,7 +164,14 @@ struct Conv2d::Impl {
     return !d.fp16 && !lut && !d.add && d.activation == Activation::kLeakyRelu && d.act_alpha >= 0.f &&
            d.act_alpha < 1.f;
   }
-  detail::ConstSlice slopes;  // fp16 PReLU slopes, one per output channel
+  /// int8 PReLU, one slope per channel: the same BN-stage PReLU, its
+  /// multipliers round(alpha * 2^14) as int16 read from memory (NRDMA, as
+  /// the fp16 slopes), exact for slopes in [0, 1) (measured: a negative one
+  /// or one past 1 is not what it multiplies by; the vendor runtime's
+  /// Real-ESRGAN has negative slopes, a BN shift of 0 and a slope format not
+  /// found yet). Not after a fused addition.
+  bool prelu8pc() const { return !d.fp16 && !d.add && !d.prelu.empty(); }
+  detail::ConstSlice slopes;  // PReLU slopes, one per output channel (fp16; int8: int16 multipliers)
 
   bool perChannel() const { return !d.weight_scales.empty(); }
   int lut_id = -1;
@@ -175,7 +182,7 @@ struct Conv2d::Impl {
   /// integer shift, the fraction lost; OUT_PRECISION 5, the vendor's int16
   /// output, hangs this configuration).
   int lutFn() const {
-    if ((d.fp16 && (preluOn() || d.activation == Activation::kRelu)) || prelu8()) return detail::kLutNone;
+    if ((d.fp16 && (preluOn() || d.activation == Activation::kRelu)) || prelu8() || prelu8pc()) return detail::kLutNone;
     if (lut_id < 0)
       const_cast<Impl*>(this)->lut_id =
           detail::lutIdFor(d.activation, d.act_alpha, d.act_beta, d.fp16 ? d.lut_out_step : 0.0, &d.lut_table);
@@ -281,7 +288,8 @@ struct Conv2d::Impl {
   /// (OHWI) and biases. False (d stays `user`) when packing does not apply.
   bool packRows(const uint8_t* w, const int32_t* b, std::vector<uint8_t>& pw, std::vector<int32_t>& pb) {
     const Conv2dDesc& u = user;
-    if (!u.pack_rows || u.depthwise || u.add || u.max_pool.enabled || u.fp16 || u.deconv) return false;
+    if (!u.pack_rows || u.depthwise || u.add || u.max_pool.enabled || u.fp16 || u.deconv || !u.prelu.empty())
+      return false;  // (a PReLU's slopes are per output channel)
     const int sy = u.strideH(), kh = u.kernel_h, kw = u.kernel_w, pt = u.pad_top;
     // The output decides: a narrow output halves the DPU's work, and a
     // narrow input packed with it keeps the convolution engine on 32
@@ -920,6 +928,13 @@ struct Conv2d::Impl {
       }
       return;
     }
+    if (prelu8pc()) {
+      slopes = detail::constAlloc(dev, alignUp(out_c_aligned, 16) * sizeof(int16_t), core_mask);
+      int16_t* sl = slopes->as<int16_t>();
+      for (unsigned oc = 0; oc < out_c_aligned; ++oc)
+        sl[oc] = oc < OC ? int16_t(std::lround(std::ldexp(double(d.prelu[oc]), 14))) : int16_t(0);
+      slopes->syncToDevice();
+    }
     auto b32 = [&](unsigned oc) {
       return oc < OC ? int32_t(corrected_bias[oc] / (int64_t(1) << t)) : 0;
     };
@@ -1268,7 +1283,8 @@ struct Conv2d::Impl {
                                           DPU_DATA_FORMAT_PROC_PRECISION(prec())
                                     : (pc_mul ? DPU_DATA_FORMAT_BS_MUL_SHIFT_VALUE_NEG(14) : 0) |
                                           (lut ? DPU_DATA_FORMAT_BN_MUL_SHIFT_VALUE_NEG(rq.bn_shift) : 0) |
-                                          (prelu8() ? DPU_DATA_FORMAT_BN_MUL_SHIFT_VALUE_NEG(rq.prelu_shift) : 0));
+                                          (prelu8() ? DPU_DATA_FORMAT_BN_MUL_SHIFT_VALUE_NEG(rq.prelu_shift) : 0) |
+                                          (prelu8pc() ? DPU_DATA_FORMAT_BN_MUL_SHIFT_VALUE_NEG(14) : 0));
     emit(REG_DPU_OFFSET_PEND, 0);
     emit(REG_DPU_DST_BASE_ADDR, out_addr + (fusedPool() ? 0 : ch_off));
     emit(REG_DPU_DST_SURF_STRIDE, DPU_DST_SURF_STRIDE_DST_SURF_STRIDE(out_surf_stride));
@@ -1301,7 +1317,7 @@ struct Conv2d::Impl {
     // table's input step (its ALU adds the register operand, 0).
     // Float path PReLU: BN multiplies the negative values only, by a slope
     // per channel read from memory (NRDMA; the vendor runtime's layout).
-    emit(REG_DPU_BN_CFG, preluOn() || prelu8() ? DPU_BN_CFG_BN_RELU_BYPASS(1) | DPU_BN_CFG_BN_MUL_PRELU(1) |
+    emit(REG_DPU_BN_CFG, preluOn() || prelu8() || prelu8pc() ? DPU_BN_CFG_BN_RELU_BYPASS(1) | DPU_BN_CFG_BN_MUL_PRELU(1) |
                                                      DPU_BN_CFG_BN_ALU_BYPASS(1)
                          : lut ? DPU_BN_CFG_BN_ALU_ALGO(2) | DPU_BN_CFG_BN_RELU_BYPASS(1)  // (fp16: the vendor's)
                                : DPU_BN_CFG_BN_RELU_BYPASS(1) | DPU_BN_CFG_BN_MUL_BYPASS(1) |
@@ -1312,7 +1328,7 @@ struct Conv2d::Impl {
     emit(REG_DPU_BN_ALU_CFG, f16lut ? 0x80000000u : 0u);
     emit(REG_DPU_BN_MUL_CFG,
          f16lut     ? DPU_BN_MUL_CFG_BN_MUL_OPERAND(toHalf(float(1.0 / detail::lutSpec(lutFn()).in_step)))
-         : preluOn()  ? DPU_BN_MUL_CFG_BN_MUL_SRC(1)
+         : preluOn() || prelu8pc() ? DPU_BN_MUL_CFG_BN_MUL_SRC(1)
          : prelu8() ? DPU_BN_MUL_CFG_BN_MUL_OPERAND(rq.prelu_mul)
          : lut      ? DPU_BN_MUL_CFG_BN_MUL_OPERAND(rq.bn_mul) | DPU_BN_MUL_CFG_BN_MUL_SHIFT_VALUE(rq.bn_shift)
                     : 0);
@@ -1388,8 +1404,8 @@ struct Conv2d::Impl {
     // Bias only (1), or bias + multiplier + weight offset (7).
     emit(REG_DPU_RDMA_RDMA_BRDMA_CFG, DPU_RDMA_RDMA_BRDMA_CFG_BRDMA_DATA_USE(pc_mul ? 7 : 1));
     emit(REG_DPU_RDMA_RDMA_BS_BASE_ADDR, biases->dmaAddr() + (pc_mul ? t.k0 / 8 * 64 : t.k0 * 4));
-    emit(REG_DPU_RDMA_RDMA_NRDMA_CFG, preluOn() ? DPU_RDMA_RDMA_NRDMA_CFG_NRDMA_DATA_USE(4) : 0);
-    emit(REG_DPU_RDMA_RDMA_BN_BASE_ADDR, preluOn() ? slopes->dmaAddr() + t.k0 * 2 : 0);
+    emit(REG_DPU_RDMA_RDMA_NRDMA_CFG, preluOn() || prelu8pc() ? DPU_RDMA_RDMA_NRDMA_CFG_NRDMA_DATA_USE(4) : 0);
+    emit(REG_DPU_RDMA_RDMA_BN_BASE_ADDR, preluOn() || prelu8pc() ? slopes->dmaAddr() + t.k0 * 2 : 0);
     const unsigned notch = out_plane + d.outW() * (d.outH() - t.output_height) + add_skip;
     if (d.add) {
       emit(REG_DPU_RDMA_RDMA_ERDMA_CFG, DPU_RDMA_RDMA_ERDMA_CFG_ERDMA_DATA_MODE(1) |
@@ -1595,6 +1611,11 @@ Conv2d::Conv2d(const Device& dev, const Conv2dDesc& desc, const uint8_t* weights
         detail::lutIdFor(d.activation, d.act_alpha, d.act_beta, d.lut_out_step, &d.lut_table) == 0)
       fail("fp16: only ReLU, LeakyReLU or PReLU");
     if (!d.prelu.empty() && d.prelu.size() != size_t(d.out_c)) fail("fp16: one PReLU slope per output channel");
+  }
+  if (!d.fp16 && !d.prelu.empty()) {
+    if (d.prelu.size() != size_t(d.out_c) || d.add) fail("int8 PReLU: one slope per output channel, no addend");
+    for (float a : d.prelu)
+      if (!(a >= 0.f && a < 1.f)) fail("int8 PReLU: slopes in [0, 1)");
   }
   for (const QuantParam* q : {&d.input, &d.weight, &d.output})
     if (!d.fp16 && (q->zero_point < 0 || q->zero_point > 255 || !(q->scale > 0)))

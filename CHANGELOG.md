@@ -101,6 +101,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - a 1-D transposed convolution whose kernel passes its stride (Matcha's
     upsampler: kernel 4, stride 2, padding 1), in the NPU's deconvolution
     mode on one row with the padding as it is (`Conv2dDesc::deconv_h` = 1);
+  - an int8 PReLU with one slope per channel, all in [0, 1), in the
+    convolution's BN stage (its slopes round(a * 2^14) as int16 read from
+    memory), bit-exact. A negative slope or one past 1 is not what that
+    stage multiplies by, so Real-ESRGAN's int8 PReLUs (negative slopes)
+    stay on the CPU; its fp16 build runs on the NPU alone;
   - a squeeze-and-excitation block (EdgeSAM's RepViT): the mean over a
     map larger than 16 x 16 as means of 4 x 4 (depthwise, stride 4) down to
     one window, and x times its gate per channel as one DPU task whose BN

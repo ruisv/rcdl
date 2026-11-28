@@ -69,6 +69,7 @@ struct Case {
   int kh = 0;              // kernel height when not k (k is the width)
   int sy = 0;              // vertical stride when not stride
   int deconv = 0;          // a transposed convolution of this stride (k must equal it)
+  int prelu = 0;           // a PReLU, one slope per output channel (Conv2dDesc::prelu)
 };
 
 // Transposed convolutions (ConvTranspose, kernel == stride): the YOLO
@@ -215,6 +216,11 @@ const Case kCases[] = {
     {"leaky_pc", 32, 32, 16, 32, 3, 1, 1, false, 90, 128, 20, false, 0, 0, 0, false, 1, false, 0, 6},
     {"leaky_dw", 32, 32, 64, 64, 3, 1, 1, true, 90, 128, 20, false, 0, 0, 0, false, 1, false, 0, 6},
     {"leaky_1x1_256", 20, 20, 256, 128, 1, 1, 0, false, 110, 128, 60, false, 0, 0, 0, false, 1, false, 0, 6},
+    // PReLU, a slope per channel (Real-ESRGAN's), in the same BN stage.
+    {"prelu_pc_3x3_64", 32, 32, 64, 64, 3, 1, 1, false, 90, 128, 20, false, 0, 0, 0, false, 1, false, 0, 0, 1, 0, 0, 0,
+     1},
+    {"prelu_pc_1x1_40", 20, 24, 48, 40, 1, 1, 0, false, 110, 128, 60, false, 0, 0, 0, false, 1, false, 0, 0, 1, 0, 0, 0,
+     1},
     {"lut_silu_big", 32, 32, 16, 32, 3, 1, 1, false, 90, 128, 20, false, 0, 0, 0, false, 0, false, 0, 3, 16},
     {"se_sigmoid_1x1", 1, 1, 48, 192, 1, 1, 0, false, 90, 128, 20, false, 0, 0, 0, false, 0, false, 0, 2},
     {"pc_silu_3x3", 32, 32, 32, 64, 3, 1, 1, false, 90, 128, 20, false, 0, 0, 0, false, 1, false, 0, 3},
@@ -481,6 +487,14 @@ bool runCase(const Device& dev, const Case& cs, int core, int iters, bool dump, 
   }
 
   d.relu = cs.relu;
+  if (cs.prelu)
+    for (int c = 0; c < d.out_c; ++c) {
+      // (0 .. 0.99, the range the BN stage takes: measured exact; PRELU_LO /
+      // PRELU_HI to probe another; a negative slope or one past 1 is not)
+      const float lo = std::getenv("PRELU_LO") ? std::strtof(std::getenv("PRELU_LO"), nullptr) : 0.0f;
+      const float hi = std::getenv("PRELU_HI") ? std::strtof(std::getenv("PRELU_HI"), nullptr) : 0.99f;
+      d.prelu.push_back(lo + (hi - lo) * float(c % 9) / 8.f);
+    }
   if (cs.act) {
     d.activation = rcdl::npu::Activation(cs.act);
     using A = rcdl::npu::Activation;
@@ -689,7 +703,21 @@ bool runCase(const Device& dev, const Case& cs, int core, int iters, bool dump, 
   if (cs.relu)
     for (Ref& r : refs)
       for (auto& v : r.acc) v = std::max<int64_t>(v, 0);
-  if (cs.act && rq.prelu_mul) {
+  if (cs.prelu) {
+    // a PReLU per channel: negatives times round(alpha_c 2^14) >> 14
+    std::vector<Ref> split;
+    for (const Ref& r : refs)
+      for (int bnr = 0; bnr < 2; ++bnr) {
+        Ref o{r.name + (bnr ? "+prelu-round" : "+prelu-floor"), r.acc};
+        for (size_t i = 0; i < o.acc.size(); ++i)
+          if (o.acc[i] < 0) {
+            const int64_t m = std::lround(std::ldexp(double(d.prelu[i % size_t(d.out_c)]), 14));
+            o.acc[i] = (o.acc[i] * m + (bnr ? int64_t(1) << 13 : 0)) >> 14;
+          }
+        split.push_back(std::move(o));
+      }
+    refs = std::move(split);
+  } else if (cs.act && rq.prelu_mul) {
     // int8 PReLU in the BN stage: negatives times prelu_mul >> prelu_shift,
     // floor or half up.
     std::vector<Ref> split;
@@ -771,6 +799,7 @@ bool runCase(const Device& dev, const Case& cs, int core, int iters, bool dump, 
     double y = accf[i] * mOf(int(i % d.out_c));  // in output steps
     if (cs.add) y += (double(addend[i]) - d.addend.zero_point) * d.addend.scale / d.output.scale;
     if (cs.relu) y = std::max(y, 0.0);
+    if (cs.prelu && y < 0) y *= double(d.prelu[i % size_t(d.out_c)]);
     if (cs.act) {
       const double xr = y * d.output.scale;  // the convolution's real value
       const double sg = 1.0 / (1.0 + std::exp(-xr));
@@ -791,7 +820,7 @@ bool runCase(const Device& dev, const Case& cs, int core, int iters, bool dump, 
     }
     const uint8_t fr = clampQ(std::llround(y) + d.output.zero_point - 128);
     const size_t ferr = size_t(std::abs(int(out[i]) - int(fr)));
-    if (diag && cs.act && ferr > worst_float)
+    if (diag && (cs.act || cs.prelu) && ferr > worst_float)
       std::printf("  [diag] i=%zu oc=%zu acc=%.0f real=%.4f npu=%u float=%u model=%lld\n", i, i % d.out_c, accf[i],
                   accf[i] * mOf(int(i % d.out_c)) * d.output.scale, out[i], fr, (long long)refs.back().acc[i]);
     worst_float = std::max(worst_float, ferr);

@@ -416,6 +416,11 @@ These are measured on RK3588, and each one has a probe case (see
   - the BN stage's PReLU rounds half up.
 - **int8 LeakyReLU** runs in the BN stage's PReLU mode: the operand is
   round(α·2^14), and `DATA_FORMAT.BN_MUL_SHIFT_VALUE_NEG` = 14. It is exact.
+  One slope per channel is the same with the multipliers read from memory
+  as int16 (`BN_MUL_SRC`, NRDMA DATA_USE 4), exact for slopes in [0, 1). A
+  negative slope saturates, and one past 1 is off by a step here and there.
+  The vendor runtime's int8 PReLU with negative slopes sets a BN shift of 0,
+  its slope format unknown.
 - **The per-channel multiplier has 16 bits.** A channel's scale is kept at
   1/1024 of the largest or more.
 

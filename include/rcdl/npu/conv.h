@@ -135,6 +135,8 @@ struct Conv2dDesc {
   /// ReLU, kLeakyRelu (act_alpha), or a PReLU with `prelu` (one slope per
   /// output channel). No addend, fused pool, pixel input or row packing.
   bool fp16 = false;
+  /// A PReLU, one slope per output channel (fp16, and int8 without an
+  /// addend: in the BN stage, as int16 round(slope * 2^14)).
   std::vector<float> prelu;
 
   /// A transposed convolution (ConvTranspose) of this stride on both axes,

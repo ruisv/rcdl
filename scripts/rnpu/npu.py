@@ -596,8 +596,14 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
         act, relu, act_a, act_b = ACT_NONE, False, 0.0, 0.0
         cs = cons.get(out, [])
         prelu = None
-        if fp16 and out not in outputs and len(cs) == 1 and id(cs[0]) not in taken and cs[0].op == "PRelu" and \
-                cs[0].inputs[0] == out and (v := ir_per_channel(g, cs[0].inputs[1], g.shape[out][1])) is not None:
+        # (a PReLU per channel: fp16, and int8 in the BN stage without an
+        # addend, its slopes in [0, 1) as int16 multipliers; Real-ESRGAN's
+        # negative ones stay on the CPU in int8)
+        if (fp16 or (conv.get("add") is None and not conv.get("dw") and not conv.get("pix") and
+                     P.has_q(cs[0].outputs[0] if len(cs) == 1 else out))) and \
+                out not in outputs and len(cs) == 1 and id(cs[0]) not in taken and cs[0].op == "PRelu" and \
+                cs[0].inputs[0] == out and (v := ir_per_channel(g, cs[0].inputs[1], g.shape[out][1])) is not None and \
+                (fp16 or all(0.0 <= float(t) < 1.0 for t in v)):
             members.append(cs[0])
             out = cs[0].outputs[0]
             prelu = [float(t) for t in v]
@@ -1193,7 +1199,8 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
         cands = []
         for t, other in ((n.inputs[0], n.inputs[1]), (n.inputs[1], n.inputs[0])):
             op = conv_by_out.get(t)
-            if op is not None and op.act == ACT_NONE and not op.relu and op.add is None and readers(t) == 1 and \
+            if op is not None and op.act == ACT_NONE and not op.relu and not getattr(op, "prelu", None) and \
+                    op.add is None and readers(t) == 1 and \
                     other != t and other in g.shape and g.shape[other] == g.shape[n.outputs[0]] == g.shape[t] and \
                     is_act4(other) and not getattr(op, "gap", False) and not op.dw:
                 # (A depthwise convolution with an addend hangs the NPU: measured.)
@@ -2065,6 +2072,8 @@ def conv_attrs(P, op, in_q, override=None):
              weights=np.ascontiguousarray(wq).tobytes(), bias=bias.astype("<i4").tobytes())
     if op.add is not None:
         a["add_q"] = list(P.q(op.add))
+    if getattr(op, "prelu", None):
+        a["prelu"] = [float(v) for v in op.prelu]
     if getattr(op, "deconv", 0):
         a["deconv"] = int(op.deconv)
         if getattr(op, "deconv_h", 0):
