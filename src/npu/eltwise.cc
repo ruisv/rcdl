@@ -274,7 +274,8 @@ struct Add::Impl {
     j.bs_mul = DPU_BS_MUL_CFG_BS_MUL_OPERAND(rq.a_mul) | DPU_BS_MUL_CFG_BS_MUL_SHIFT_VALUE(rq.a_shift);
     // EW: + b, converted (ERDMA), then the ReLU if asked.
     j.ew_cfg = DPU_EW_CFG_EW_CVT_TYPE(1) | DPU_EW_CFG_EW_DATA_MODE(1) | DPU_EW_CFG_EDATA_SIZE(1) |
-               DPU_EW_CFG_EW_ALU_ALGO(2) | (d.relu ? 0 : DPU_EW_CFG_EW_RELU_BYPASS(1)) |
+               (d.mul ? DPU_EW_CFG_EW_OP_TYPE(1) : DPU_EW_CFG_EW_ALU_ALGO(d.max ? 0 : 2)) |
+               (d.relu ? 0 : DPU_EW_CFG_EW_RELU_BYPASS(1)) |
                DPU_EW_CFG_EW_LUT_BYPASS(1) | DPU_EW_CFG_EW_OP_SRC(1);
     j.ew_cvt_offset = uint32_t(rq.b_offset);
     j.ew_cvt_scale =
@@ -312,7 +313,7 @@ Add::Add(const Device& dev, const AddDesc& desc, int core) : p_(std::make_unique
   p.core = core;
   p.mask = coreMaskOf(core);
   if (d.h <= 0 || d.w <= 0 || d.c <= 0) fail("empty shape");
-  if (d.mul && !d.fp16) fail("a multiply is fp16 only");
+  if (d.mul && d.max) fail("a multiply or a maximum, not both");
   if (d.fp16) {
     p.compile();
     return;
@@ -321,13 +322,20 @@ Add::Add(const Device& dev, const AddDesc& desc, int core) : p_(std::make_unique
     if (q->zero_point < 0 || q->zero_point > 255 || !(q->scale > 0))
       fail("zero points must be 0..255 and scales positive");
   // Both inputs onto one unit: the larger scale over 2^14, so the larger
-  // input's multiplier is 2^14 and the other's what the ratio gives.
+  // input's multiplier is 2^14 and the other's what the ratio gives. A
+  // product takes each as its integers (a - za, b - zb) and the output
+  // converter their scales' product.
   const double unit = std::max(d.a.scale, d.b.scale) / 16384.0;
-  fit15(d.a.scale / unit, 31, p.rq.a_mul, p.rq.a_shift);
-  fit15(d.b.scale / unit, 63, p.rq.b_mul, p.rq.b_shift);
+  if (d.mul) {
+    p.rq.a_mul = p.rq.b_mul = 1;
+    p.rq.a_shift = p.rq.b_shift = 0;
+  } else {
+    fit15(d.a.scale / unit, 31, p.rq.a_mul, p.rq.a_shift);
+    fit15(d.b.scale / unit, 63, p.rq.b_mul, p.rq.b_shift);
+  }
   p.rq.a_offset = 0x80 - d.a.zero_point;
   p.rq.b_offset = 0x80 - d.b.zero_point;
-  const double mo = unit / d.output.scale;
+  const double mo = d.mul ? double(d.a.scale) * d.b.scale / d.output.scale : unit / d.output.scale;
   int s = 14 - int(std::floor(std::log2(mo)));
   long long scale = std::llround(std::ldexp(mo, s));
   if (scale >= (1 << 15)) {

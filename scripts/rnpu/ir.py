@@ -388,6 +388,186 @@ def fold_affine(g):
                 break
 
 
+def same_size_resizes(g):
+    """A Resize to its input's size (PP-LiteSeg's first fusion block): its
+    readers take the input."""
+    for n in list(g.nodes):
+        if n.op == "Resize" and g.shape.get(n.inputs[0]) and g.shape.get(n.inputs[0]) == g.shape.get(n.outputs[0]) \
+                and n.outputs[0] not in g.outputs and n.attr("mode", "nearest") in ("nearest", "linear"):
+            y, x = n.outputs[0], n.inputs[0]
+            for c in g.nodes:
+                c.inputs = [x if t == y else t for t in c.inputs]
+            g.nodes.remove(n)
+
+
+def _const(g, name, v):
+    g.consts[name] = np.asarray(v, np.float32)
+    g.shape[name], g.dtype[name] = list(g.consts[name].shape), np.dtype(np.float32)
+    return name
+
+
+def _channel_axes(g, n):
+    ax = n.attr("axes", None)
+    if ax is None and len(n.inputs) > 1 and n.inputs[1] in g.consts:
+        ax = np.asarray(g.consts[n.inputs[1]]).reshape(-1).tolist()
+    s = g.shape.get(n.inputs[0])
+    return s is not None and len(s) == 4 and s[0] == 1 and ax is not None and [int(a) % 4 for a in ax] == [1] and \
+        n.attr("keepdims", 1) == 1
+
+
+def fusion_blocks(g):
+    """int8: PP-LiteSeg's fusion blocks as NPU operators, all ONNX as it is
+    (the CPU runs it the same): a channel mean as a 1 x 1 convolution of
+    1 / C; a channel maximum as Max over 16-channel slices down to 16, then
+    four rounds of Max with a copy of itself whose channels a 1 x 1
+    convolution of 0 / 1 permutes (channel c takes c ^ s, s = 8, 4, 2, 1:
+    channel 0 ends with the maximum); a convolution over a concatenation of
+    one-channel maps as one convolution per map, summed; and a one-channel
+    sigmoid gate that multiplies a C-channel map (and 1 - it another) as a
+    convolution of C outputs, its weights repeated (and for 1 - s, negated:
+    sigmoid(-z) = 1 - sigmoid(z)). The nodes it adds share the
+    quantization of the tensor named in their rnpu_q."""
+    dt = np.dtype(np.float32)
+
+    def shape_like(t, c, like):
+        s = list(g.shape[like])
+        g.shape[t], g.dtype[t] = [s[0], c] + s[2:], dt
+        return t
+
+    # channel means and maxima
+    for n in list(g.nodes):
+        if n.op not in ("ReduceMean", "ReduceMax") or not _channel_axes(g, n):
+            continue
+        x, y = n.inputs[0], n.outputs[0]
+        C = int(g.shape[x][1])
+        if n.op == "ReduceMean":
+            if C < 2:
+                continue
+            w = _const(g, y + "::w", np.full((1, C, 1, 1), 1.0 / C))
+            g.nodes[g.nodes.index(n)] = Node("Conv", [x, w], [y], dict(kernel_shape=[1, 1]), n.name + "/conv")
+            continue
+        if C < 16 or C % 16 or (C // 16) & (C // 16 - 1):
+            continue
+        nodes, cur, c, k = [], x, C, 0
+
+        def slc(t, a, e, out):
+            st, en, ax = (_const(g, f"{out}::{nm}", v) for nm, v in (("s", [a]), ("e", [e]), ("a", [1])))
+            for q in (st, en, ax):
+                g.consts[q] = g.consts[q].astype(np.int64)
+                g.dtype[q] = np.dtype(np.int64)
+            nodes.append(Node("Slice", [t, st, en, ax], [out], {}, out))
+            return shape_like(out, e - a, t)
+
+        while c > 16:  # (halves: C is 16 times a power of 2)
+            k += 1
+            h = c // 2
+            lo, hi = slc(cur, 0, h, f"{y}::lo{k}"), slc(cur, h, c, f"{y}::hi{k}")
+            m = shape_like(f"{y}::max{k}", h, cur)
+            nodes.append(Node("Max", [lo, hi], [m], dict(rnpu_q=x), f"{y}::max{k}"))
+            cur, c = m, h
+        for s in (8, 4, 2, 1):
+            P = np.zeros((16, 16, 1, 1), np.float32)
+            for o in range(16):
+                P[o, o ^ s, 0, 0] = 1.0
+            w = _const(g, f"{y}::perm{s}", P)
+            p = shape_like(f"{y}::p{s}", 16, cur)
+            nodes.append(Node("Conv", [cur, w], [p], dict(kernel_shape=[1, 1], rnpu_copy=1), p))
+            m = shape_like(f"{y}::m{s}", 16, cur)
+            nodes.append(Node("Max", [cur, p], [m], dict(rnpu_q=x), m))
+            cur = m
+        slc(cur, 0, 1, y)
+        g.shape[y] = [1, 1] + list(g.shape[x][2:])
+        i = g.nodes.index(n)
+        g.nodes[i:i + 1] = nodes
+    # a convolution over one-channel maps concatenated
+    prod, cons = g.producers(), g.consumers()
+    for n in list(g.nodes):
+        if n.op != "Conv" or n.attr("group", 1) != 1 or n.inputs[1] not in g.consts:
+            continue
+        cat = prod.get(n.inputs[0])
+        if cat is None or cat.op != "Concat" or int(cat.attr("axis", 0)) % 4 != 1 or len(cons.get(cat.outputs[0], [])) != 1:
+            continue
+        chans = [int(g.shape[t][1]) for t in cat.inputs]
+        # (one-channel maps only: each part's sum is requantized to 8 bits,
+        # which a wide concatenation would pay for: YOLOP 0.9971 -> 0.9925)
+        if any(c != 1 for c in chans) or any(t in g.consts for t in cat.inputs):
+            continue
+        W = np.asarray(g.consts[n.inputs[1]], np.float32)
+        b = np.asarray(g.consts[n.inputs[2]], np.float32) if len(n.inputs) > 2 and n.inputs[2] else None
+        y = n.outputs[0]
+        nodes, off, acc = [], 0, None
+        attrs = {k: v for k, v in n.attrs.items()}
+        for j, (t, c) in enumerate(zip(cat.inputs, chans)):
+            w = _const(g, f"{y}::w{j}", W[:, off:off + c])
+            off += c
+            ins = [t, w] + ([_const(g, f"{y}::b", b)] if j == 0 and b is not None else [])
+            part = y if (j == len(chans) - 1 and acc is None) else f"{y}::part{j}"
+            shape_like(part, W.shape[0], y)
+            nodes.append(Node("Conv", ins, [part], dict(attrs, rnpu_q=y), f"{y}::conv{j}"))
+            if acc is not None:
+                s_ = y if j == len(chans) - 1 else f"{y}::sum{j}"
+                shape_like(s_, W.shape[0], y)
+                nodes.append(Node("Add", [part, acc], [s_], dict(rnpu_q=y), f"{y}::add{j}"))
+                acc = s_
+            else:
+                acc = part
+        i = g.nodes.index(n)
+        g.nodes[i:i + 1] = nodes
+        g.nodes.remove(cat)
+        prod, cons = g.producers(), g.consumers()
+    # a one-channel sigmoid gate times C-channel maps
+    prod, cons = g.producers(), g.consumers()
+    for sg in list(g.nodes):
+        if sg.op != "Sigmoid" or sg not in g.nodes:
+            continue
+        z = prod.get(sg.inputs[0])
+        s = sg.outputs[0]
+        if z is None or z.op != "Conv" or z.inputs[1] not in g.consts or g.shape.get(s, [0, 0])[1] != 1 or \
+                len(cons.get(z.outputs[0], [])) != 1 or s in g.outputs:
+            continue
+        W = np.asarray(g.consts[z.inputs[1]], np.float32)
+        b = np.asarray(g.consts[z.inputs[2]], np.float32).reshape(-1) if len(z.inputs) > 2 and z.inputs[2] else \
+            np.zeros(1, np.float32)
+        uses = []  # (Mul node, the C-channel input, negated)
+        ok = True
+        for r in cons.get(s, []):
+            if r.op == "Mul" and len(r.inputs) == 2:
+                o = r.inputs[0] if r.inputs[1] == s else r.inputs[1]
+                uses.append((r, o, False))
+            elif r.op == "Sub" and r.inputs[1] == s and r.inputs[0] in g.consts and \
+                    float(np.asarray(g.consts[r.inputs[0]]).reshape(-1)[0]) == 1.0 and np.size(g.consts[r.inputs[0]]) == 1:
+                for r2 in cons.get(r.outputs[0], []):
+                    if r2.op == "Mul" and len(r2.inputs) == 2:
+                        o = r2.inputs[0] if r2.inputs[1] == r.outputs[0] else r2.inputs[1]
+                        uses.append((r2, o, True))
+                    else:
+                        ok = False
+                if r.outputs[0] in g.outputs:
+                    ok = False
+            else:
+                ok = False
+        if not ok or not uses or any(len(g.shape.get(o, [])) != 4 or g.shape[o][2:] != g.shape[s][2:] for _, o, _ in uses):
+            continue
+        for k, (mul, o, neg) in enumerate(uses):
+            C = int(g.shape[o][1])
+            sgn = -1.0 if neg else 1.0
+            wn = _const(g, f"{s}::w{k}", np.repeat(W * sgn, C, axis=0))
+            bn = _const(g, f"{s}::b{k}", np.repeat(b * sgn, C))
+            zc = shape_like(f"{s}::z{k}", C, o)
+            ac = shape_like(f"{s}::g{k}", C, o)
+            i = g.nodes.index(mul)
+            g.nodes[i:i] = [Node("Conv", [z.inputs[0], wn, bn], [zc], dict(z.attrs), f"{s}::conv{k}"),
+                            Node("Sigmoid", [zc], [ac], {}, f"{s}::sig{k}")]
+            mul.inputs = [o, ac]
+        for r in list(cons.get(s, [])):
+            if r.op == "Sub" and r in g.nodes:
+                g.nodes.remove(r)
+        for t in (sg, z):
+            if t in g.nodes:
+                g.nodes.remove(t)
+        prod, cons = g.producers(), g.consumers()
+
+
 def bilinear_convs(g):
     """int8: a linear Resize, half-pixel, by a whole factor s per axis, even
     (PP-LiteSeg's 2, 4 and 8), as a nearest one, then down the columns a
@@ -430,7 +610,12 @@ def bilinear_convs(g):
             sz = y + "::sizes"
             g.consts[sz] = np.array([1, C, OH, OW], np.int64)
             g.shape[sz], g.dtype[sz] = [4], np.dtype(np.int64)
-            nodes.append(Node("Resize", [x, "", "", sz], [u], dict(mode="nearest", nearest_mode="floor",
+            # (roi and scales as empty constants: an omitted input is not
+            # valid at every opset)
+            none = y + "::none"
+            g.consts[none] = np.zeros(0, np.float32)
+            g.shape[none], g.dtype[none] = [0], np.dtype(np.float32)
+            nodes.append(Node("Resize", [x, none, none, sz], [u], dict(mode="nearest", nearest_mode="floor",
                                                                      coordinate_transformation_mode="asymmetric",
                                                                      rnpu_copy=1), n.name + "/nearest"))
             g.shape[u], g.dtype[u] = [1, C, OH, OW], g.dtype.get(x, np.dtype(np.float32))
@@ -1153,7 +1338,7 @@ def unroll_batch(g):
     g.nodes = nodes
 
 
-def lower_forms(g, unroll=False, bilinear=False):
+def lower_forms(g, unroll=False, bilinear=False, int8=False):
     """canonical(), for the compiler alone: the ops it writes (HardSwish,
     Gelu, Mish) may not exist at the model's opset, so onnxruntime runs
     (reference, calibration) happen before. With `unroll`, batches through
@@ -1163,8 +1348,11 @@ def lower_forms(g, unroll=False, bilinear=False):
     _relu_twice(g)
     pixel_shuffle(g)
     split_pools(g)
+    same_size_resizes(g)
     if bilinear:
         bilinear_convs(g)
+    if int8:
+        fusion_blocks(g)
     if unroll:
         unroll_batch(g)
     g.prune()

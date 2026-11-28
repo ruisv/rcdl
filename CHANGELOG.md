@@ -143,8 +143,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     1 x 1 convolution, when an NPU op makes its input and NPU ops read its
     output: the CPU's round trip quantizes at the same two places, so the
     results are identical, without the two conversions. PP-OCRv4 / v5's
-    detectors: 33 NPU segments -> 18, 70 -> 41 ms. Their int8 builds
-    now take MSE ranges and bias correction (`--calib-method mse
+    detectors: 70 -> 41 ms. Their int8 builds now take MSE ranges and bias
+    correction (`--calib-method mse
     --bias-correct 8`, with equalization): cosine against float 0.987 ->
     0.994 (v4) and 0.934 -> 0.980 (v5; librknnrt's int8: 0.905). The same
     for Real-ESRGAN (0.99836 -> 0.99924) and YOLOv8n-obb (worst output
@@ -152,8 +152,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     and keep their ranges. YOLO26's int8 builds take MSE ranges alone (bias
     correction costs them): worst output against float, YOLO26n 0.900 ->
     0.938, pose 0.978 -> 0.992, seg 0.561 -> 0.585, the semantic one
-    0.9963 -> 0.9989 (their worst outputs are class scores that stay near
-    zero on the sample, where an int8 step is most of the value);
+    0.9963 -> 0.9989. These are cosines on one sample each, the one the
+    settings were picked on, not a task's accuracy over a test set;
   - an int8 convolution of one input channel (as two, the second's weights
     zero: a one-channel tensor fills its 16-channel atom anyway), but for a
     squeeze-and-excitation's gate, whose int8 sigmoid the CPU's product
@@ -162,12 +162,23 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     taps for its head: a block's norm1 and the shared final norm) as one
     LayerNorm per affine, so each runs on the NPU with its own gamma and
     beta; Relu(Relu(x)) as one. Depth-Anything (308): 71 CPU nodes -> 55;
-  - (opt-in, `RNPU_BILINEAR=1`) a half-pixel linear Resize by an even
-    factor as a nearest one, then a depthwise [1/2, 1, ..., 1, 1/2] / s
-    filter down the columns and along the rows, with a factor on the first
-    and last s / 2 rows and columns (they read padding): exact. Off by
-    default: PP-LiteSeg's feed its fusion blocks' channel means and maxima
-    on the CPU, where the CPU's own resize costs less;
+  - in int8, a half-pixel linear Resize by an even factor as a nearest
+    one, then a depthwise [1/2, 1, ..., 1, 1/2] / s filter down the columns
+    and along the rows, with a factor on the first and last s / 2 rows and
+    columns (they read padding): exact (`RNPU_BILINEAR=0` keeps them on the
+    CPU). Not a model output's: the CPU's own resize costs less than
+    converting the int8 one;
+  - an int8 elementwise maximum (the EW ALU's) and product (the EW
+    multiplier, each input as its integers) of two NPU tensors;
+  - PP-LiteSeg's fusion blocks: a channel mean as a 1 x 1 convolution of
+    1 / C; a channel maximum as maxima of 16-channel halves down to 16, then
+    four rounds of the maximum with a copy whose channels a 0 / 1
+    convolution permutes (channel c takes c ^ s); the convolution over the
+    four one-channel maps as four convolutions summed; and the gate as a
+    convolution of C outputs, its weights repeated, with 1 - gate as the
+    same negated (sigmoid(-z) = 1 - sigmoid(z)). PP-LiteSeg runs as one NPU
+    segment, its output's x8 resize on the CPU: 19 -> 17 ms (best of 20),
+    cosine 0.99615 against float;
     Real-ESRGAN runs on the NPU alone in int8 too: 197 -> 34 ms on one
     core, 19 ms on three, at cosine 0.99836 against float (0.99783 with its
     PReLUs and tail on the CPU); fp16 61 -> 56 ms;

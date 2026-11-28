@@ -96,6 +96,7 @@ std::vector<Case> deconvCases() {
   add("deconv4_48_8", 16, 16, 48, 8, 4);
   add("deconv4_48_16", 16, 16, 48, 16, 4);
   add("deconv4_48_24", 16, 16, 48, 24, 4);
+  add("deconv2_48_1", 16, 16, 48, 1, 2);  // (a DB head's last)
   add("deconv2_48_3", 16, 16, 48, 3, 2);
   add("deconv2_48_4", 16, 16, 48, 4, 2);
   add("deconv2_48_6", 16, 16, 48, 6, 2);

@@ -1376,17 +1376,20 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
                     P.f16s[n.outputs[0]] = P.q(x)[0]
         elif f16_binary(n):
             pass
-        elif not fp16 and n.op == "Add" and len(n.inputs) == 2 and all(is_act4(t) for t in n.inputs) and \
-                n.inputs[0] != n.inputs[1] and \
+        elif not fp16 and n.op in (("Add", "Mul", "Max") if os.environ.get("RNPU_INT8_EW2", "1") != "0" else ("Add",)) and \
+                len(n.inputs) == 2 and \
+                all(is_act4(t) for t in n.inputs) and n.inputs[0] != n.inputs[1] and \
                 g.shape[n.inputs[0]] == g.shape[n.inputs[1]] == g.shape[n.outputs[0]] and g.shape[x][1] >= 2:
+            # (int8: a + b, a * b in the EW multiplier, max(a, b) in its ALU)
             relu = False
             out = n.outputs[0]
             members = [n]
-            r = single_reader(out, "Relu")
+            r = single_reader(out, "Relu") if n.op == "Add" else None
             if r is not None and id(r) not in taken:
                 members.append(r)
                 out, relu = r.outputs[0], True
-            take(Op("add", members[-1], members, list(n.inputs), out, relu=relu))
+            take(Op("add", members[-1], members, list(n.inputs), out, relu=relu, mul=n.op == "Mul",
+                    max=n.op == "Max"))
         elif n.op == "Resize" and is_act4(x) and n.attr("mode", "nearest") == "nearest":
             s_in, s_out = g.shape[x], g.shape[n.outputs[0]]
             f = s_out[2] // s_in[2] if len(s_in) == 4 and len(s_out) == 4 and s_in[2] else 0
@@ -1618,6 +1621,10 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
         elif op.kind == "conv" and getattr(op, "copy", False) and op.act == ACT_NONE and not op.relu and \
                 getattr(op, "add", None) is None:
             uf.union(op.ins[0], op.out)  # (a pixel shuffle keeps the values)
+        # (the tensors ir.fusion_blocks adds: the quantization of their rnpu_q)
+        for m in getattr(op, "members", []) or []:
+            if m.attr("rnpu_q", None) and op.out and P.has_q(m.attr("rnpu_q")):
+                uf.union(m.attr("rnpu_q"), op.out)
     for op in P.ops:  # a sigmoid's range is [0, 1], whatever calibration saw
         if op.kind == "conv" and op.act == ACT_SIGMOID:
             P.quant[op.out] = (1.0 / 255.0, 0)

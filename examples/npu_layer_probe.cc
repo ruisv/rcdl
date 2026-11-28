@@ -232,6 +232,8 @@ struct AddCase {
   float sa, sb, so;
   int za, zb, zo;
   bool relu;
+  bool max = false;  // max(a, b) instead of a + b (AddDesc::max)
+  bool mul = false;  // a * b (AddDesc::mul, int8)
 };
 
 const AddCase kAdds[] = {
@@ -239,6 +241,12 @@ const AddCase kAdds[] = {
     {"relu_c64", 20, 20, 64, 0.03f, 0.02f, 0.04f, 128, 120, 0, true},
     {"big_c16", 160, 160, 16, 0.07f, 0.05f, 0.09f, 10, 3, 8, false},
     {"ratio_100", 16, 24, 32, 0.002f, 0.2f, 0.2f, 128, 128, 128, false},
+    // max(a, b): a channel maximum's tree (PP-LiteSeg's fusion blocks)
+    {"max_c64", 20, 20, 64, 0.03f, 0.02f, 0.04f, 128, 120, 100, false, true},
+    {"max_same_q", 16, 16, 16, 0.05f, 0.05f, 0.05f, 110, 110, 110, false, true},
+    // a * b: a fusion block's x * attention
+    {"mul_c64", 20, 20, 64, 0.03f, 1.0f / 255, 0.02f, 128, 0, 120, false, false, true},
+    {"mul_c16_wide", 64, 64, 16, 0.05f, 0.04f, 0.1f, 100, 140, 128, false, false, true},
 };
 
 bool runAdd(const Device& dev, const AddCase& ac, int core, int iters) {
@@ -250,6 +258,8 @@ bool runAdd(const Device& dev, const AddCase& ac, int core, int iters) {
   d.b = {ac.sb, ac.zb};
   d.output = {ac.so, ac.zo};
   d.relu = ac.relu;
+  d.max = ac.max;
+  d.mul = ac.mul;
   Add add(dev, d, core);
   const AddRequant& rq = add.requant();
   std::mt19937 rng(ac.h + ac.c);
@@ -265,11 +275,12 @@ bool runAdd(const Device& dev, const AddCase& ac, int core, int iters) {
     const int64_t pb = (int64_t(b[i]) - 128 + rq.b_offset) * int64_t(rq.b_mul);
     const int64_t vbs[3] = {pb >> rq.b_shift, shiftRound(pb, rq.b_shift), shiftEven(pb, rq.b_shift)};
     for (int k = 0; k < 3; ++k) {
-      int64_t v = va + vbs[k];
+      int64_t v = ac.mul ? va * vbs[k] : ac.max ? std::max(va, vbs[k]) : va + vbs[k];
       if (ac.relu) v = std::max<int64_t>(v, 0);
       mis[k] += out[i] != clampQ(shiftEven(v * int64_t(rq.scale), rq.shift) + rq.offset);  // OUT_CVT: half to even
     }
-    double y = (double(a[i]) - ac.za) * ac.sa + (double(b[i]) - ac.zb) * ac.sb;
+    const double ya = (double(a[i]) - ac.za) * ac.sa, yb = (double(b[i]) - ac.zb) * ac.sb;
+    double y = ac.mul ? ya * yb : ac.max ? std::max(ya, yb) : ya + yb;
     if (ac.relu) y = std::max(y, 0.0);
     const uint8_t fr = clampQ(std::llround(y / ac.so) + ac.zo - 128);
     worst = std::max<size_t>(worst, size_t(std::abs(int(out[i]) - int(fr))));

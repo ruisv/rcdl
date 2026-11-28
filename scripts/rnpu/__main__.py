@@ -652,7 +652,7 @@ def emit(em, g, inputs, P=None, args_=None):
         elif op.kind == "add":
             a, b = need_npu(op.ins[0]), need_npu(op.ins[1])
             em.node("NpuAdd", [], [], a_q=list(P.q(op.ins[0])), b_q=list(P.q(op.ins[1])), out_q=list(P.q(op.out)),
-                    relu=int(op.relu), mul=int(getattr(op, "mul", False)))
+                    relu=int(op.relu), mul=int(getattr(op, "mul", False)), max=int(getattr(op, "max", False)))
             em.nodes[-1]["in"] = [em.ids[a], em.ids[b]]
             em.nodes[-1]["out"] = [em.ids[made_npu(op.out)]]
         elif op.kind == "up":
@@ -766,10 +766,11 @@ def main(argv=None):
         pix = inputs.specs[0]["name"] if inputs.specs[0]["layout"] == "nhwc" and inputs.specs[0]["dtype"] == "u8" \
             else None
         g_ref = copy.deepcopy(g) if args.bias_correct or args.sensitivity else None  # ORT runs it: before lower_forms
-        # (RNPU_BILINEAR=1: linear Resizes as NPU convolutions, ir.bilinear_convs.
-        # Exact, but PP-LiteSeg's feed its fusion blocks' channel means and
-        # maxima, which the CPU computes: the CPU's own resize costs less there.)
-        ir.lower_forms(g, bilinear=os.environ.get("RNPU_BILINEAR") == "1")
+        # (linear Resizes as NPU convolutions, ir.bilinear_convs, and
+        # PP-LiteSeg's fusion blocks as NPU operators, ir.fusion_blocks;
+        # RNPU_BILINEAR=0 keeps the resizes on the CPU)
+        ir.lower_forms(g, bilinear=os.environ.get("RNPU_BILINEAR", "1") != "0",
+                       int8=os.environ.get("RNPU_FUSION", "1") != "0")
         P = npu.plan(g, ranges, act_q, wq, pixel_input=pix, float_outputs=args.float_outputs,
                      int8_linear=args.int8_linear)
         if args.bias_correct:

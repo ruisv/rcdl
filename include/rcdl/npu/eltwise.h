@@ -25,10 +25,14 @@ struct AddDesc {
   int h = 0, w = 0, c = 0;
   QuantParam a, b, output;
   bool relu = false;
-  // The float path: fp16 tensors ([C/8][H][W][8]), no quantization; and
-  // with `mul`, a * b instead of a + b (fp16 only).
+  // The float path: fp16 tensors ([C/8][H][W][8]), no quantization. With
+  // `mul`, a * b instead of a + b (int8: (a - za) (b - zb) in the EW
+  // multiplier, the output converter taking sa sb / so).
   bool fp16 = false;
   bool mul = false;
+  // int8: max(a, b) instead of a + b, both in the one unit the sum takes
+  // (the EW ALU's maximum; a channel maximum's tree, PP-LiteSeg's).
+  bool max = false;
   bool bf16_out = false;  // fp16: the result written as bf16 (a square that may pass 65504)
 };
 

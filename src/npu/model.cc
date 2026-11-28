@@ -638,6 +638,7 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
         d.relu = nv["relu"].asInt() != 0;
         d.fp16 = X.f16;
         d.mul = nv.getInt("mul", 0) != 0;
+        d.max = nv.getInt("max", 0) != 0;
         d.bf16_out = nv.getInt("bf16", 0) != 0;
         if (X.f16 != Y.f16) fail("NpuAdd: inputs and output in different formats");
         if (d.fp16) {  // scales: a sum needs one unit, a product's is theirs multiplied
