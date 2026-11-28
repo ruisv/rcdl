@@ -121,11 +121,11 @@ class Pool {
     chunks_ = chunks;
     next_ = 0;
     done_ = 0;
-    ++gen_;
+    const uint64_t gen = ++gen_;
     gen_a_.store(gen_, std::memory_order_release);
     cv_.notify_all();
     lk.unlock();
-    work();
+    work(gen);
     lk.lock();
     done_cv_.wait(lk, [&] { return done_ == chunks_; });
     fn_ = nullptr;
@@ -145,12 +145,25 @@ class Pool {
   }
 
  private:
-  void work() {
+  /// Chunks of job `gen` until none is left. A chunk is claimed under the
+  /// lock, for that job only: a worker woken for one job that gets here
+  /// after the next has been posted (measured: it once claimed a chunk of
+  /// the next job with the last one's counters and counted it done, the
+  /// caller returned while other workers still ran its kernel, and they
+  /// crashed in what it had freed) finds the generation changed and leaves.
+  /// The job's chunks all done is what lets the caller return, so a claimed
+  /// chunk's function outlives it.
+  void work(uint64_t gen) {
     for (;;) {
-      const int64_t c = next_.fetch_add(1);
-      if (c >= chunks_) return;
-      const int64_t b = n_ * c / chunks_, e = n_ * (c + 1) / chunks_;
-      (*fn_)(b, e);
+      int64_t c, n, chunks;
+      const std::function<void(int64_t, int64_t)>* fn;
+      {
+        std::lock_guard<std::mutex> lk(m_);
+        if (gen_ != gen || fn_ == nullptr || next_ >= chunks_) return;
+        c = next_++;
+        n = n_, chunks = chunks_, fn = fn_;
+      }
+      (*fn)(n * c / chunks, n * (c + 1) / chunks);
       std::lock_guard<std::mutex> lk(m_);
       if (++done_ == chunks_) done_cv_.notify_all();
     }
@@ -178,7 +191,7 @@ class Pool {
           if (gen_ == seen) continue;  // woken to spin
           seen = gen_;
           lk.unlock();
-          if (fn_) work();
+          work(seen);
         }
       });
   }
@@ -198,7 +211,7 @@ class Pool {
   std::condition_variable cv_, done_cv_;
   const std::function<void(int64_t, int64_t)>* fn_ = nullptr;
   int64_t n_ = 0, chunks_ = 0;
-  std::atomic<int64_t> next_{0};
+  int64_t next_ = 0;  // (under m_)
   int64_t done_ = 0;
   uint64_t gen_ = 0;
   bool quit_ = false;

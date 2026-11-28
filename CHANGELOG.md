@@ -563,6 +563,12 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   formula.
 
 ### Fixed
+- **Open NPU backend: an occasional crash in a CPU operator's worker
+  thread** (once in a few full test runs, in the text recognizer's
+  softmax). A worker woken for one job could claim a chunk of the next one
+  with the last one's counters and count it done. The caller then returned
+  while other workers still ran its kernel over what it had freed. Workers
+  now claim chunks under the pool's lock, for the job they woke for only.
 - **`TextToSpeech` looped forever on a NaN sample.** Its pause shortening
   scanned for quiet samples with comparisons that a NaN fails both ways, so
   it never moved past one. A sample that is not provably quiet now counts as
