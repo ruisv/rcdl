@@ -503,6 +503,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   formula.
 
 ### Fixed
+- **Open NPU backend: an image whose rows are not whole 16-byte cells read
+  its rows shifted past the first row task** (518 RGB pixels: 1554 bytes per
+  row, the second task starting at row 42). A task's input address must be
+  16-byte aligned. Such an image's row tasks now start at aligned rows,
+  and a convolution on it that would need an odd start row is not row-packed.
 - **Open NPU backend: a model holds a few hundred NPU buffers, not
   thousands.** A layer's weights, biases and slopes are slices of shared 4 MB
   buffers, and a layer builds a command chain of its own only when it runs

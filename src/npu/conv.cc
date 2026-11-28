@@ -37,6 +37,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <numeric>
 #include <sstream>
 
 #include "rcdl/core/status.h"
@@ -285,6 +286,11 @@ struct Conv2d::Impl {
     // channels. An input packed on its own does not pay (measured, 16 -> 32
     // stride 2 with SiLU: the DPU's output is the bound either way).
     if (u.out_c > 16 || u.outH() % 2 != 0) return false;
+    // An image whose rows are not whole 16-byte cells starts its row tasks
+    // at aligned rows only (rowTasksOf): packed, with a top padding the
+    // packed tasks' first rows can all be odd.
+    if (u.pixels.enabled && (u.pixels.stride ? u.pixels.stride : u.in_w) * u.pixels.channels % 16 != 0 && pt % 2 != 0)
+      return false;
     const int po = 2;
     const int pi = !u.pixels.enabled && u.in_c <= 16 && u.in_h % 2 == 0 ? 2 : 1;
     Conv2dDesc e = u;
@@ -485,6 +491,44 @@ struct Conv2d::Impl {
       t.input_banks = in_banks_needed;
       t.weights_banks = kCbufBanks - in_banks_needed;
       ts.push_back(t);
+    } else if (const unsigned row_bytes = pix ? pix_stride * pbpp() : 16; row_bytes % 16 != 0 && !fusedPool()) {
+      // An image whose rows are not whole 16-byte cells (518 RGB pixels:
+      // 1554 bytes): a task's input address must be 16-byte aligned, so the
+      // tasks start at input rows that are multiples of 16 / gcd(bytes, 16),
+      // each holding whole output rows (measured: a task from row 42 of a
+      // 518-wide image read its rows shifted, cosine 0.85).
+      const unsigned avail_slices = kCbufEntriesPerBank * avail_in / eps;
+      const unsigned A = 16 / std::gcd(row_bytes, 16u), OH = unsigned(d.outH());
+      const int pt = int(d.pad_top);
+      unsigned o0 = 0;
+      while (o0 < OH) {
+        const int r0 = std::max(int(o0 * s) - pt, 0);
+        unsigned o1 = 0;
+        for (unsigned o = o0 + 1; o <= OH; ++o) {
+          const int last = std::min(int((o - 1) * s) - pt + int(kh) - 1, int(H) - 1);
+          if (last - r0 + 1 > int(avail_slices)) break;
+          if (o == OH || (int(o * s) - pt >= 0 && (unsigned(int(o * s) - pt) % A) == 0)) o1 = o;
+        }
+        if (o1 == 0) {
+          std::ostringstream os;
+          os << "an image band from output row " << o0 << " does not fit the convolution buffer (" << avail_slices
+             << " rows) up to a row a multiple of " << A << " apart (kernel " << kh << ", stride " << s << ", pad "
+             << pt << ", " << H << " -> " << OH << " rows)";
+          fail(os.str());
+        }
+        Task t;
+        t.top_slice = unsigned(r0);
+        t.bottom_slice = unsigned(std::min(int((o1 - 1) * s) - pt + int(kh) - 1, int(H) - 1));
+        if (o0 == 0) t.pad_top = d.pad_top;
+        if (o1 == OH) {
+          t.bottom_slice = H - 1;
+          t.pad_bottom = d.pad_bottom;
+        }
+        t.pad_left = unsigned(padl);
+        t.pad_right = unsigned(padr);
+        ts.push_back(t);
+        o0 = o1;
+      }
     } else {
       const unsigned avail_slices = kCbufEntriesPerBank * avail_in / eps;
       if (avail_slices < kh + s) fail("a single input row does not fit the convolution buffer");

@@ -241,6 +241,12 @@ const Case kCases[] = {
     {"rgb_stride70", 50, 70, 3, 16, 3, 1, 1, false, 0, 128, 60, false, 3, 0, 1},
     {"rgb_640", 640, 640, 3, 16, 3, 2, 1, false, 0, 128, 60, false, 3, 0, 0},
     {"rgb_resnet_stem", 224, 224, 3, 64, 7, 2, 3, false, 0, 128, 60, false, 3, 0, 1},
+    // Rows of 1554 / 924 bytes (518 / 308 RGB pixels, not whole 16-byte
+    // cells) in several row tasks, each starting at an aligned row: a ViT
+    // patch embedding's 2x2 space-to-depth copy, and a padded 3x3.
+    {"rgb_518_s2d", 518, 518, 3, 12, 2, 2, 0, false, 0, 128, 60, false, 3, 0, 1},
+    {"rgb_308_s2d", 308, 308, 3, 12, 2, 2, 0, false, 0, 128, 60, false, 3, 0, 1},
+    {"rgb_518_3x3", 518, 518, 3, 16, 3, 1, 1, false, 0, 128, 60, false, 3, 0, 1},
     {"pc_rgb_resnet_stem", 224, 224, 3, 64, 7, 2, 3, false, 0, 128, 60, false, 3, 0, 1, false, 2},
     {"rgb_dmabuf", 64, 64, 3, 16, 3, 2, 1, false, 0, 128, 60, false, 3, 0, 1, true},
     {"rgbx_640_dmabuf", 640, 640, 3, 16, 3, 2, 1, false, 0, 128, 60, false, 4, 0, 0, true},

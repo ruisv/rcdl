@@ -309,6 +309,10 @@ These are measured on RK3588, and each one has a probe case (see
 - **Feature DMA.** It reads lines in groups of four, contiguous within a
   group: `LINE_STRIDE` is the stride from one group to the next. Any other
   layout needs `GROUP_LINE_OFF`, which makes the stride per line.
+- **A task's input address is 16-byte aligned.** An image whose rows are not
+  whole 16-byte cells (518 RGB pixels, 1554 bytes) can start a row task only
+  at a row a multiple of 16 / gcd(row bytes, 16) (8 for 518) apart; from any
+  other row the task reads its rows shifted.
 
 **Convolution buffer**
 
