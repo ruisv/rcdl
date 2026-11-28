@@ -128,11 +128,23 @@ class Pool {
     // inline (another thread's engine: the asynchronous video pipeline's
     // stages each convert their tensors here, and a second job posted over
     // the first crashed the workers; or a job started from inside a chunk).
+    // (The flag first: try_lock on a mutex this thread already holds, from a
+    // chunk the caller itself runs, is undefined.)
+    static thread_local bool posting = false;
+    if (posting) {
+      fn(0, n);
+      return;
+    }
     std::unique_lock<std::mutex> job(job_m_, std::try_to_lock);
     if (!job.owns_lock()) {
       fn(0, n);
       return;
     }
+    struct Posting {
+      bool& f;
+      explicit Posting(bool& flag) : f(flag) { f = true; }
+      ~Posting() { f = false; }
+    } guard(posting);
     start();
     std::unique_lock<std::mutex> lk(m_);
     fn_ = &fn;
