@@ -136,8 +136,12 @@ struct Conv2dDesc {
   /// output channel). No addend, fused pool, pixel input or row packing.
   bool fp16 = false;
   /// A PReLU, one slope per output channel (fp16, and int8 without an
-  /// addend: in the BN stage, as int16 round(slope * 2^14)).
+  /// addend: in the BN stage, as int16 round(slope * 2^14), so in [-2, 2)).
   std::vector<float> prelu;
+  /// int8 PReLU with a slope outside [0, 1): the largest |value| before it,
+  /// in real units (0 = unknown: then taken as 128 output steps over the
+  /// smallest negative slope). Sizes how far the BS stage scales up.
+  float prelu_in_absmax = 0.f;
 
   /// A transposed convolution (ConvTranspose) of this stride on both axes,
   /// 0 = an ordinary one. The kernel must equal the stride and there is
@@ -199,6 +203,17 @@ struct Requant {
   // int8 LeakyReLU in the BN stage (PReLU mode): a negative v becomes
   // (v * prelu_mul) >> prelu_shift; 0 = not used.
   uint32_t prelu_mul = 0, prelu_shift = 0;
+  // The per-channel multiply's shifts: a v >= 0 shifts by bs_shift, a
+  // negative one by bs_neg_shift (14 and 14 but for the split PReLU below).
+  uint32_t bs_shift = 14, bs_neg_shift = 14;
+  // An int8 PReLU per channel: a negative v becomes
+  // (v * round(alpha_c * 2^14)) >> slope_shift. 14 for slopes in [0, 1);
+  // 0 with one outside, the 2^14 taken off before it in the BS stage:
+  //   v = (acc * mul[c]) >> bs_shift          (v >= 0)
+  //   v = (acc * mul[c]) >> (bs_shift + 14)   (v < 0), then * alpha_c * 2^14
+  // (the vendor runtime's way: a negative slope times a negative value
+  // multiplied first and shifted after saturates).
+  uint32_t slope_shift = 14;
 };
 
 class Conv2d {

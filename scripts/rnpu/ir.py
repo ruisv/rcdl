@@ -388,6 +388,46 @@ def fold_affine(g):
                 break
 
 
+def pixel_shuffle(g):
+    """DepthToSpace (4-D, block b in 2..8) as two transposed convolutions of
+    one axis each, kernel == stride == b, weights 0 / 1: along the row (C to
+    C / b channels, W b times), then down the columns (to C / b^2, H b
+    times). The NPU's DECONV mode costs as a convolution over its output:
+    one 2-D b x b kernel takes b^2 taps of all C channels per output pixel,
+    the two b of C, then b of C / b (Real-ESRGAN's x4 tail, 48 -> 3 over
+    128 x 128: 9 ms as one). Both nodes are marked copies (rnpu_copy): the
+    values pass unchanged, so one quantization holds for all three."""
+    for n in list(g.nodes):
+        if n.op != "DepthToSpace":
+            continue
+        x, y = n.inputs[0], n.outputs[0]
+        s = g.shape.get(x)
+        b, mode = int(n.attr("blocksize", 0)), n.attr("mode", "DCR")
+        if not s or len(s) != 4 or s[0] != 1 or not 2 <= b <= 8 or s[1] % (b * b) or mode not in ("CRD", "DCR"):
+            continue
+        C, H, W = s[1:]
+        O = C // (b * b)
+        w1 = np.zeros((C, O * b, 1, b), np.float32)  # [in, out, kh, kw]
+        w2 = np.zeros((O * b, O, b, 1), np.float32)
+        for c in range(O):
+            for i in range(b):
+                w2[c * b + i, c, i, 0] = 1.0
+                for j in range(b):
+                    w1[c * b * b + i * b + j if mode == "CRD" else (i * b + j) * O + c, c * b + i, 0, j] = 1.0
+        mid, wr, wc = y + "::rows", y + "::w_rows", y + "::w_cols"
+        g.consts[wr], g.consts[wc] = w1, w2
+        g.shape[wr], g.shape[wc] = list(w1.shape), list(w2.shape)
+        g.dtype[wr] = g.dtype[wc] = np.dtype(np.float32)
+        g.shape[mid] = [1, O * b, H, W * b]
+        g.dtype[mid] = g.dtype.get(x, np.dtype(np.float32))
+        k = g.nodes.index(n)
+        g.nodes[k:k + 1] = [
+            Node("ConvTranspose", [x, wr], [mid], dict(kernel_shape=[1, b], strides=[1, b], rnpu_copy=1),
+                 n.name + "/rows"),
+            Node("ConvTranspose", [mid, wc], [y], dict(kernel_shape=[b, 1], strides=[b, 1], rnpu_copy=1),
+                 n.name + "/cols")]
+
+
 def canonical(g):
     """Rewrites the spelled-out forms of common activations as one node:
     HardSwish from x * HardSigmoid(x) or x * Clip(x + 3, 0, 6) / 6 (and
@@ -971,6 +1011,7 @@ def lower_forms(g, unroll=False):
     per-element operators unrolled (unroll_batch: fp16, where no tensor
     needs a calibrated range)."""
     canonical(g)
+    pixel_shuffle(g)
     if unroll:
         unroll_batch(g)
     g.prune()

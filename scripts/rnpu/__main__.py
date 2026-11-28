@@ -656,9 +656,11 @@ def emit(em, g, inputs, P=None, args_=None):
             em.nodes[-1]["out"] = [em.ids[made_npu(op.out)]]
         elif op.kind == "up":
             x = need_npu(op.ins[0])
-            em.node("NpuUpsample", [], [])
-            em.nodes[-1]["in"] = [em.ids[x]]
-            em.nodes[-1]["out"] = [em.ids[made_npu(op.out)]]
+            for o in list(getattr(op, "mids", [])) + [op.out]:  # (x4, x8: x2 in a chain)
+                em.node("NpuUpsample", [], [])
+                em.nodes[-1]["in"] = [em.ids[x]]
+                x = made_npu(o)
+                em.nodes[-1]["out"] = [em.ids[x]]
         elif op.kind == "concat":
             for t in op.ins:
                 need_npu(t)

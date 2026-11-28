@@ -171,6 +171,11 @@ struct Conv2d::Impl {
   /// Real-ESRGAN has negative slopes, a BN shift of 0 and a slope format not
   /// found yet). Not after a fused addition.
   bool prelu8pc() const { return !d.fp16 && !d.add && !d.prelu.empty(); }
+  /// One of its slopes outside [0, 1): the BS stage takes the slope's 2^14
+  /// off the negative values before BN multiplies them (Requant::slope_shift).
+  bool preluSplit() const {
+    return prelu8pc() && std::any_of(d.prelu.begin(), d.prelu.end(), [](float a) { return !(a >= 0.f && a < 1.f); });
+  }
   detail::ConstSlice slopes;  // PReLU slopes, one per output channel (fp16; int8: int16 multipliers)
 
   bool perChannel() const { return !d.weight_scales.empty(); }
@@ -189,7 +194,7 @@ struct Conv2d::Impl {
     return lut_id;
   }
   /// The per-channel BS layout: per-channel weights, or a lookup table.
-  bool pcMul() const { return perChannel() || (lutFn() != 0 && !d.fp16); }
+  bool pcMul() const { return perChannel() || (lutFn() != 0 && !d.fp16) || preluSplit(); }
   bool reluOn() const { return d.relu || d.activation == Activation::kRelu; }
   /// Weight zero point (uint8 domain) of output channel `oc`.
   int wzp(unsigned oc) const {
@@ -932,7 +937,7 @@ struct Conv2d::Impl {
       slopes = detail::constAlloc(dev, alignUp(out_c_aligned, 16) * sizeof(int16_t), core_mask);
       int16_t* sl = slopes->as<int16_t>();
       for (unsigned oc = 0; oc < out_c_aligned; ++oc)
-        sl[oc] = oc < OC ? int16_t(std::lround(std::ldexp(double(d.prelu[oc]), 14))) : int16_t(0);
+        sl[oc] = oc < OC ? int16_t(std::min(32767L, std::lround(std::ldexp(double(d.prelu[oc]), 14)))) : int16_t(0);
       slopes->syncToDevice();
     }
     auto b32 = [&](unsigned oc) {
@@ -1018,6 +1023,10 @@ struct Conv2d::Impl {
       mc[oc] = double(d.input.scale) * wscale(oc) / d.output.scale;
       m = std::max(m, mc[oc]);
     }
+    if (preluSplit()) {
+      computePreluSplitRequant(mc, m);
+      return;
+    }
     // Per channel: the shared converter takes the largest channel's
     // multiplier over 32767 / 2^14, so that channel's own is 32767 and the
     // others keep as many bits as they can.
@@ -1046,6 +1055,40 @@ struct Conv2d::Impl {
       rq.prelu_shift = 14;
     }
     if (d.add && !d.fp16) computeAddendConvert();
+  }
+
+  /// An int8 PReLU with a slope outside [0, 1) (Requant::slope_shift): the
+  /// BS stage scales the accumulator up to 2^L units per output step (its
+  /// multiplier per channel, shift bs_shift), a negative value 2^14 less,
+  /// so BN's slope times it needs no shift; the output converter takes the
+  /// 2^L off (scale 2^14, shift L + 14). L as large as the multiplier's 15
+  /// bits and int32 for the value before the PReLU allow: a negative
+  /// value's truncation by 2^14 costs at most |alpha| 2^(14 - L) steps.
+  void computePreluSplitRequant(const std::vector<double>& mc, double m) {
+    const unsigned OC = d.out_c;
+    if (!(m > 0) || !std::isfinite(m)) fail("non-positive or non-finite requantization scale");
+    const double mt = std::ldexp(m, int(rq.truncate));  // per (acc >> truncate)
+    double neg = 1.0;
+    for (float a : d.prelu) {
+      if (!(a >= -2.f && a < 2.f)) fail("int8 PReLU: slopes in [-2, 2)");
+      if (a < 0.f) neg = std::min(neg, double(-a));
+    }
+    // the largest |value| before the PReLU, in output steps
+    double r = d.prelu_in_absmax > 0.f ? double(d.prelu_in_absmax) / d.output.scale : 128.0 / std::max(neg, 1.0 / 64);
+    r = std::max(r, 128.0) * 2.0;  // (a calibrated range is not a bound)
+    int L = std::min({int(std::floor(std::log2(32767.0 / mt))), int(std::floor(31.0 - std::log2(r))), 24});
+    if (L < 15) fail("int8 PReLU: the value before it too wide for the split BS stage");
+    int sp = int(std::floor(std::log2(32767.0 / std::ldexp(mt, L))));
+    sp = std::max(0, std::min(sp, 31));
+    rq.mul.resize(OC);
+    for (unsigned oc = 0; oc < OC; ++oc)
+      rq.mul[oc] = uint32_t(std::min<long long>(32767, std::llround(std::ldexp(mc[oc], int(rq.truncate) + L + sp))));
+    rq.bs_shift = uint32_t(sp);
+    rq.bs_neg_shift = uint32_t(sp + 14);
+    rq.slope_shift = 0;
+    rq.scale = 16384;
+    rq.shift = uint32_t(L + 14);
+    rq.offset = d.output.zero_point - 0x80;
   }
 
   /// The addend joins the BS stage's output, whose unit is what the output
@@ -1281,10 +1324,10 @@ struct Conv2d::Impl {
     const bool f16lut = f16() && lut;
     emit(REG_DPU_DATA_FORMAT, f16() ? DPU_DATA_FORMAT_OUT_PRECISION(prec()) | DPU_DATA_FORMAT_IN_PRECISION(prec()) |
                                           DPU_DATA_FORMAT_PROC_PRECISION(prec())
-                                    : (pc_mul ? DPU_DATA_FORMAT_BS_MUL_SHIFT_VALUE_NEG(14) : 0) |
+                                    : (pc_mul ? DPU_DATA_FORMAT_BS_MUL_SHIFT_VALUE_NEG(rq.bs_neg_shift) : 0) |
                                           (lut ? DPU_DATA_FORMAT_BN_MUL_SHIFT_VALUE_NEG(rq.bn_shift) : 0) |
                                           (prelu8() ? DPU_DATA_FORMAT_BN_MUL_SHIFT_VALUE_NEG(rq.prelu_shift) : 0) |
-                                          (prelu8pc() ? DPU_DATA_FORMAT_BN_MUL_SHIFT_VALUE_NEG(14) : 0));
+                                          (prelu8pc() ? DPU_DATA_FORMAT_BN_MUL_SHIFT_VALUE_NEG(rq.slope_shift) : 0));
     emit(REG_DPU_OFFSET_PEND, 0);
     emit(REG_DPU_DST_BASE_ADDR, out_addr + (fusedPool() ? 0 : ch_off));
     emit(REG_DPU_DST_SURF_STRIDE, DPU_DST_SURF_STRIDE_DST_SURF_STRIDE(out_surf_stride));
@@ -1302,7 +1345,7 @@ struct Conv2d::Impl {
                              (pc_mul ? 0 : DPU_BS_CFG_BS_MUL_BYPASS(1)));
     emit(REG_DPU_BS_ALU_CFG, 0);
     emit(REG_DPU_BS_MUL_CFG,
-         pc_mul ? DPU_BS_MUL_CFG_BS_MUL_SHIFT_VALUE(14) | DPU_BS_MUL_CFG_BS_MUL_SRC(1) : 0);
+         pc_mul ? DPU_BS_MUL_CFG_BS_MUL_SHIFT_VALUE(rq.bs_shift) | DPU_BS_MUL_CFG_BS_MUL_SRC(1) : 0);
     emit(REG_DPU_BS_RELUX_CMP_VALUE, 0);
     const unsigned ow = d.depthwise ? 3 : 1;
     emit(REG_DPU_BS_OW_CFG, DPU_BS_OW_CFG_SIZE_E_2(ow) | DPU_BS_OW_CFG_SIZE_E_1(ow) |
@@ -1554,6 +1597,29 @@ Conv2d::Conv2d(const Device& dev, const Conv2dDesc& desc, const uint8_t* weights
   Impl& p = *p_;
   p.user = p.d = desc;
   const Conv2dDesc& d = p.user;
+  // DECONV mode writes an odd number of output channels wrong (measured:
+  // 3 and 7 off, 4, 6, 8, 12, 16, 20 and 24 exact, fp16 and int8): one
+  // more, its weights zero, into the padding of the same output atom (an
+  // odd count and the even one after it never straddle a multiple of 8).
+  std::vector<uint8_t> w_even;
+  std::vector<int32_t> b_even;
+  if (desc.deconv && (desc.out_c & 1) && !desc.depthwise && desc.out_c > 0 && weights) {
+    Conv2dDesc& e = p.d;
+    const size_t per = size_t(desc.kernel_h) * size_t(desc.kernel_w) * size_t(desc.in_c) * (desc.fp16 ? 2 : 1);
+    const uint8_t zero =
+        desc.fp16 ? 0 : uint8_t(desc.weight_zero_points.empty() ? desc.weight.zero_point : 128);
+    w_even.assign(weights, weights + per * size_t(desc.out_c));
+    w_even.resize(per * size_t(desc.out_c + 1), zero);
+    b_even.assign(size_t(desc.out_c + 1), 0);
+    if (bias) std::copy(bias, bias + desc.out_c, b_even.begin());
+    ++e.out_c;
+    if (!e.weight_scales.empty())
+      e.weight_scales.push_back(*std::min_element(e.weight_scales.begin(), e.weight_scales.end()));
+    if (!e.weight_zero_points.empty()) e.weight_zero_points.push_back(128);
+    if (!e.prelu.empty()) e.prelu.push_back(0.f);
+    weights = w_even.data();
+    bias = b_even.data();
+  }
   if (core < 0 || core > kAllCores) fail("core must be 0, 1, 2 or kAllCores");
   p.core = core;
   p.core_mask = coreMaskOf(core);
@@ -1593,7 +1659,10 @@ Conv2d::Conv2d(const Device& dev, const Conv2dDesc& desc, const uint8_t* weights
   // (1-D, along one row: the kernel may pass the stride, with the
   // ConvTranspose's own padding left and right)
   const bool deconv_1d = d.deconv && d.deconvH() == 1 && d.kernel_h == 1;
-  if (d.deconv && (d.deconv < 2 || d.deconv > 8 || d.deconvH() < 1 || d.deconvH() > 8 || d.kernel_h != d.deconvH() ||
+  // (a stride of 1 along the row when the vertical one is 2 or more: a
+  // pixel shuffle's second half, down the columns)
+  if (d.deconv && (d.deconv < 1 || (d.deconv < 2 && d.deconvH() < 2) || d.deconv > 8 || d.deconvH() < 1 ||
+                   d.deconvH() > 8 || d.kernel_h != d.deconvH() ||
                    (deconv_1d ? d.kernel_w < d.deconv || d.kernel_w > 16 || d.pad_left >= d.kernel_w ||
                                     d.pad_right >= d.kernel_w
                               : d.kernel_w != d.deconv || d.pad_left || d.pad_right) ||
@@ -1615,7 +1684,7 @@ Conv2d::Conv2d(const Device& dev, const Conv2dDesc& desc, const uint8_t* weights
   if (!d.fp16 && !d.prelu.empty()) {
     if (d.prelu.size() != size_t(d.out_c) || d.add) fail("int8 PReLU: one slope per output channel, no addend");
     for (float a : d.prelu)
-      if (!(a >= 0.f && a < 1.f)) fail("int8 PReLU: slopes in [0, 1)");
+      if (!(a >= -2.f && a < 2.f)) fail("int8 PReLU: slopes in [-2, 2)");
   }
   for (const QuantParam* q : {&d.input, &d.weight, &d.output})
     if (!d.fp16 && (q->zero_point < 0 || q->zero_point > 255 || !(q->scale > 0)))

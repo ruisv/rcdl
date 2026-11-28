@@ -76,16 +76,34 @@ struct Case {
 // segmentation proto (64 -> 64, 2x2 over 80x80), DB heads, depth heads.
 std::vector<Case> deconvCases() {
   std::vector<Case> v;
-  auto add = [&](const char* name, int h, int w, int c, int oc, int k, bool relu = false) {
+  auto add = [&](const char* name, int h, int w, int c, int oc, int k, bool relu = false, int kh = 0) {
     Case cs{name, h, w, c, oc, k, 1, 0, false, 110, 125, 100};
     cs.deconv = k;
     cs.relu = relu;
+    if (kh) {  // one axis: 1 x k along the row (kh 1), or kh x 1 down the columns (k 1)
+      cs.kh = kh;
+      cs.sy = kh;
+    }
     v.push_back(cs);
   };
   add("deconv2_proto", 80, 80, 64, 64, 2);
   add("deconv2_small", 12, 20, 32, 48, 2, true);
   add("deconv2_oc24", 40, 40, 96, 24, 2);
   add("deconv4_c64", 22, 22, 64, 48, 4);
+  add("deconv4_48_3", 128, 128, 48, 3, 4);  // (a pixel shuffle's shape)
+  add("deconv4_48_3_small", 16, 16, 48, 3, 4);
+  add("deconv4_48_8", 16, 16, 48, 8, 4);
+  add("deconv4_48_16", 16, 16, 48, 16, 4);
+  add("deconv4_48_24", 16, 16, 48, 24, 4);
+  add("deconv2_48_3", 16, 16, 48, 3, 2);
+  add("deconv2_48_4", 16, 16, 48, 4, 2);
+  add("deconv2_48_6", 16, 16, 48, 6, 2);
+  add("deconv2_48_7", 16, 16, 48, 7, 2);
+  add("deconv2_48_12", 16, 16, 48, 12, 2);
+  add("deconv2_48_20", 16, 16, 48, 20, 2);
+  // a pixel shuffle in two: along the row, then down the columns
+  add("deconv1x4_48_12", 16, 32, 48, 12, 4, false, 1);
+  add("deconv4x1_12_3", 16, 64, 12, 3, 1, false, 4);
   add("deconv2_tall", 160, 40, 32, 32, 2);
   return v;
 }
@@ -221,6 +239,16 @@ const Case kCases[] = {
      1},
     {"prelu_pc_1x1_40", 20, 24, 48, 40, 1, 1, 0, false, 110, 128, 60, false, 0, 0, 0, false, 1, false, 0, 0, 1, 0, 0, 0,
      1},
+    // ... slopes in [-1.5, 1.5]: the BS stage split; per tensor and per channel.
+    {"prelu_neg_3x3_64", 32, 32, 64, 64, 3, 1, 1, false, 90, 128, 20, false, 0, 0, 0, false, 0, false, 0, 0, 1, 0, 0, 0,
+     2},
+    {"prelu_neg_pc_3x3_64", 32, 32, 64, 64, 3, 1, 1, false, 90, 128, 20, false, 0, 0, 0, false, 1, false, 0, 0, 1, 0, 0,
+     0, 2},
+    {"prelu_neg_pc_1x1_40", 20, 24, 48, 40, 1, 1, 0, false, 110, 128, 60, false, 0, 0, 0, false, 2, false, 0, 0, 1, 0,
+     0, 0, 2},
+    // ... on an image (Real-ESRGAN's first layer: RGB, 3 x 3, 64 channels).
+    {"prelu_neg_rgb", 64, 64, 3, 64, 3, 1, 1, false, 0, 128, 20, false, 3, 0, 0, false, 1, false, 0, 0, 1, 0, 0, 0, 2},
+    {"prelu_rgb", 64, 64, 3, 64, 3, 1, 1, false, 0, 128, 20, false, 3, 0, 0, false, 0, false, 0, 0, 1, 0, 0, 0, 1},
     {"lut_silu_big", 32, 32, 16, 32, 3, 1, 1, false, 90, 128, 20, false, 0, 0, 0, false, 0, false, 0, 3, 16},
     {"se_sigmoid_1x1", 1, 1, 48, 192, 1, 1, 0, false, 90, 128, 20, false, 0, 0, 0, false, 0, false, 0, 2},
     {"pc_silu_3x3", 32, 32, 32, 64, 3, 1, 1, false, 90, 128, 20, false, 0, 0, 0, false, 1, false, 0, 3},
@@ -349,16 +377,16 @@ std::vector<A> accumulate(const Conv2dDesc& d, const std::vector<T>& in,
         A s = A(b[oc]);
         // A transposed convolution: the convolution over the input with
         // deconv - 1 zeros between pixels, padded by k - 1.
-        auto at = [&](int o, int k, int stride, int pad, int K) {
+        auto at = [&](int o, int k, int stride, int pad, int K, int ds) {
           if (!d.deconv) return o * stride - pad + k;
           const int z = o - (K - 1) + k;
-          return z < 0 || z % d.deconv ? -1 : z / d.deconv;
+          return z < 0 || z % ds ? -1 : z / ds;
         };
         for (int ky = 0; ky < KH; ++ky) {
-          const int iy = at(oy, ky, d.strideH(), d.pad_top, KH);
+          const int iy = at(oy, ky, d.strideH(), d.pad_top, KH, d.deconvH());
           if (iy < 0 || iy >= d.in_h) continue;
           for (int kx = 0; kx < KW; ++kx) {
-            const int ix = at(ox, kx, d.stride, d.pad_left, KW);
+            const int ix = at(ox, kx, d.stride, d.pad_left, KW, d.deconv);
             if (ix < 0 || ix >= d.in_w) continue;
             const T* px = &in[(size_t(iy) * d.in_w + ix) * C];
             if (d.depthwise) {
@@ -398,6 +426,10 @@ bool runCase(const Device& dev, const Case& cs, int core, int iters, bool dump, 
   d.pad_top = d.pad_bottom = d.pad_left = d.pad_right = cs.pad;
   d.depthwise = cs.depthwise;
   d.deconv = cs.deconv;
+  if (cs.deconv) {  // (sy: the deconvolution's vertical stride when it differs)
+    d.deconv_h = cs.sy;
+    d.stride_h = 0;
+  }
   d.input = {0.05f, cs.izp};
   d.weight = {0.01f, cs.wzp};
 
@@ -489,10 +521,11 @@ bool runCase(const Device& dev, const Case& cs, int core, int iters, bool dump, 
   d.relu = cs.relu;
   if (cs.prelu)
     for (int c = 0; c < d.out_c; ++c) {
-      // (0 .. 0.99, the range the BN stage takes: measured exact; PRELU_LO /
-      // PRELU_HI to probe another; a negative slope or one past 1 is not)
-      const float lo = std::getenv("PRELU_LO") ? std::strtof(std::getenv("PRELU_LO"), nullptr) : 0.0f;
-      const float hi = std::getenv("PRELU_HI") ? std::strtof(std::getenv("PRELU_HI"), nullptr) : 0.99f;
+      // prelu 1: 0 .. 0.99, BN's shift 14; 2: -1.5 .. 1.5 (Real-ESRGAN's
+      // reach -1.45), the BS stage split (Requant::slope_shift). PRELU_LO /
+      // PRELU_HI to probe another range.
+      const float lo = std::getenv("PRELU_LO") ? std::strtof(std::getenv("PRELU_LO"), nullptr) : cs.prelu == 2 ? -1.5f : 0.0f;
+      const float hi = std::getenv("PRELU_HI") ? std::strtof(std::getenv("PRELU_HI"), nullptr) : cs.prelu == 2 ? 1.5f : 0.99f;
       d.prelu.push_back(lo + (hi - lo) * float(c % 9) / 8.f);
     }
   if (cs.act) {
@@ -670,8 +703,10 @@ bool runCase(const Device& dev, const Case& cs, int core, int iters, bool dump, 
       for (int rounded = 0; rounded < 2; ++rounded) {
         Ref o{r.name + (r.name.empty() ? "" : "+") + (rounded ? "bs-round" : "bs-floor"), r.acc};
         for (size_t i = 0; i < n_out; ++i) {
+          // (a split PReLU shifts a negative value 14 further: Requant)
           const int64_t v = (o.acc[i] >> rq.truncate) * int64_t(rq.mul[i % d.out_c]);
-          o.acc[i] = (v + (rounded ? (int64_t(1) << 13) : 0)) >> 14;
+          const unsigned sh = v < 0 ? rq.bs_neg_shift : rq.bs_shift;
+          o.acc[i] = (v + (rounded && sh ? (int64_t(1) << (sh - 1)) : 0)) >> sh;
         }
         split.push_back(std::move(o));
       }
@@ -704,15 +739,17 @@ bool runCase(const Device& dev, const Case& cs, int core, int iters, bool dump, 
     for (Ref& r : refs)
       for (auto& v : r.acc) v = std::max<int64_t>(v, 0);
   if (cs.prelu) {
-    // a PReLU per channel: negatives times round(alpha_c 2^14) >> 14
+    // a PReLU per channel: negatives times round(alpha_c 2^14) >> slope_shift
     std::vector<Ref> split;
+    const unsigned ss = rq.slope_shift;
     for (const Ref& r : refs)
       for (int bnr = 0; bnr < 2; ++bnr) {
         Ref o{r.name + (bnr ? "+prelu-round" : "+prelu-floor"), r.acc};
         for (size_t i = 0; i < o.acc.size(); ++i)
           if (o.acc[i] < 0) {
-            const int64_t m = std::lround(std::ldexp(double(d.prelu[i % size_t(d.out_c)]), 14));
-            o.acc[i] = (o.acc[i] * m + (bnr ? int64_t(1) << 13 : 0)) >> 14;
+            const int64_t m =
+                std::min<int64_t>(32767, std::lround(std::ldexp(double(d.prelu[i % size_t(d.out_c)]), 14)));
+            o.acc[i] = (o.acc[i] * m + (bnr && ss ? int64_t(1) << (ss - 1) : 0)) >> ss;
           }
         split.push_back(std::move(o));
       }

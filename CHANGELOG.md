@@ -112,11 +112,24 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     (RTMW: 41 -> 17 ms);
   - convolutions and max pools with `auto_pad` SAME_UPPER / SAME_LOWER (an
     even kernel padded at one end: PP-OCRv6's detector, 235 -> 102 ms);
-  - an int8 PReLU with one slope per channel, all in [0, 1), in the
+  - an int8 PReLU with one slope per channel in [-2, 2), in the
     convolution's BN stage (its slopes round(a * 2^14) as int16 read from
-    memory), bit-exact. A negative slope or one past 1 is not what that
-    stage multiplies by, so Real-ESRGAN's int8 PReLUs (negative slopes)
-    stay on the CPU; its fp16 build runs on the NPU alone;
+    memory), bit-exact, on the image too. With a slope outside [0, 1) the
+    BS stage takes the slope's 2^14 off the negative values before BN
+    multiplies them, as the vendor runtime does: it scales the accumulator
+    up to 2^L units per output step with a multiplier per channel, a
+    negative value shifted 14 further, and the output converter takes the
+    2^L off. Multiplied first and shifted after, a negative slope times a
+    negative value saturates;
+  - a pixel shuffle (`DepthToSpace`) as two transposed convolutions of one
+    axis each, weights 0 / 1: along the row, then down the columns (a
+    deconvolution with a stride of 1 along the row now runs too). One 4 x 4
+    deconvolution costs as a convolution over its output, so the halves
+    take 1/8 of its time. A nearest Resize of 4 or 8 is a chain of 2x ones
+    (PP-OCRv6's detector, its FPN's: 85 -> 75 ms).
+    Real-ESRGAN runs on the NPU alone in int8 too: 197 -> 34 ms on one
+    core, 19 ms on three, at cosine 0.99836 against float (0.99783 with its
+    PReLUs and tail on the CPU); fp16 61 -> 56 ms;
   - a squeeze-and-excitation block (EdgeSAM's RepViT): the mean over a
     map larger than 16 x 16 as means of 4 x 4 (depthwise, stride 4) down to
     one window, and x times its gate per channel as one DPU task whose BN
@@ -209,6 +222,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - Matcha's decoder (512 frames) went from 4.1 s to 0.088 s, at cosine
     1.000000 against float, and its encoder runs in 15 ms; Vocos in 23 ms;
   - Real-ESRGAN fp16 is now one NPU submission.
+- **Fixed: an open-NPU deconvolution with an odd number of output
+  channels.** The NPU's DECONV mode writes them wrong (3 and 7 are; 4, 6,
+  8, 12, 16, 20 and 24 are exact, int8 and fp16). `Conv2d` adds a zero
+  channel, which lands in the padding of the same output atom.
 - **Open NPU backend: zero-copy image input through the Engine.**
   `Engine::inputFd()` returns the dma-buf of an `.rnpu` model's image
   input. RGA then writes a frame straight into the memory the NPU reads.

@@ -611,14 +611,26 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
         cs = cons.get(out, [])
         prelu = None
         # (a PReLU per channel: fp16, and int8 in the BN stage without an
-        # addend, its slopes in [0, 1) as int16 multipliers; Real-ESRGAN's
-        # negative ones stay on the CPU in int8)
-        if (fp16 or (conv.get("add") is None and not conv.get("dw") and not conv.get("pix") and
+        # addend, its slopes as int16 round(slope 2^14), so in [-2, 2); one
+        # outside [0, 1) has the BS stage scale the value before it up to
+        # 2^L units per output step, L >= 15, which its range bounds)
+        def prelu8_ok(v, pre, post):
+            if all(0.0 <= float(t) < 1.0 for t in v):
+                return True
+            if not all(-2.0 <= float(t) < 2.0 for t in v) or not P.has_q(pre):
+                return False
+            return prelu_absmax(pre) / P.q(post)[0] <= 16384.0
+        # (on the image too, but for a strided one the emitter may turn
+        # into a space-to-depth copy and a convolution after it)
+        if (fp16 or (conv.get("add") is None and not conv.get("dw") and
+                     not (conv.get("pix") and max(conv["sh"], conv["sw"]) > 1) and
                      P.has_q(cs[0].outputs[0] if len(cs) == 1 else out))) and \
                 out not in outputs and len(cs) == 1 and id(cs[0]) not in taken and cs[0].op == "PRelu" and \
                 cs[0].inputs[0] == out and (v := ir_per_channel(g, cs[0].inputs[1], g.shape[out][1])) is not None and \
-                (fp16 or all(0.0 <= float(t) < 1.0 for t in v)):
+                (fp16 or prelu8_ok(v, out, cs[0].outputs[0])):
             members.append(cs[0])
+            if not fp16 and not all(0.0 <= float(t) < 1.0 for t in v):
+                conv["prelu_in"] = prelu_absmax(out)
             out = cs[0].outputs[0]
             prelu = [float(t) for t in v]
         elif out not in outputs and len(cs) == 1 and id(cs[0]) not in taken and (la := act_ok(cs[0])) is not None \
@@ -649,6 +661,11 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
             P.f16s[out] = step
         return Op("conv", members[-1], members, [x or n.inputs[0]], out, act=act, relu=relu, add=None, prelu=prelu,
                   lut_step=step, **conv)
+
+    def prelu_absmax(t):
+        """The largest |value| of int8 tensor t: its calibrated range."""
+        s, zp = P.q(t)
+        return float(s) * max(int(zp), 255 - int(zp))
 
     def act_ok(n):
         """lut_act(), limited to what the precision runs."""
@@ -769,7 +786,12 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
             st = list(n.attr("strides", [1, 1]))
             atoms = -(-C // (8 if fp16 else 16))
             atoms += atoms % 4 == 3
-            if n.attr("group", 1) == 1 and kh == kw == st[0] == st[1] and 2 <= kh <= 8 and \
+            # (or along one axis, kernel == stride on it and 1 on the other:
+            # a pixel shuffle's halves, pixel_shuffle)
+            sq = kh == kw == st[0] == st[1] and 2 <= kh <= 8
+            row = kh == st[0] == 1 and kw == st[1] and 2 <= kw <= 8
+            col = kw == st[1] == 1 and kh == st[0] and 2 <= kh <= 8
+            if n.attr("group", 1) == 1 and (sq or row or col) and \
                     not any(n.attr("pads", [0, 0, 0, 0])) and not any(n.attr("output_padding", [0, 0])) and \
                     list(n.attr("dilations", [1, 1])) == [1, 1] and \
                     n.attr("auto_pad", "NOTSET") in ("NOTSET", "VALID") and not n.attr("output_shape", None) and \
@@ -777,7 +799,8 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
                 b = g.consts[n.inputs[2]] if len(n.inputs) > 2 and n.inputs[2] else None
                 wc = np.ascontiguousarray(w.transpose(1, 0, 2, 3)[:, :, ::-1, ::-1])
                 conv = dict(w=wc, wname=None, b=b, kh=kh, kw=kw, sh=1, sw=1, pads=[0, 0, 0, 0], dw=False, pix=False,
-                            deconv=kh)
+                            deconv=kw, **({"deconv_h": kh} if kh != kw else {}),
+                            copy=bool(n.attr("rnpu_copy", 0)))
         elif n.op == "Gemm" and g.is_const(n.inputs[1]) and len(g.shape[n.inputs[0]]) == 2 and \
                 g.shape[n.inputs[0]][0] == 1 and n.attr("transA", 0) == 0 and n.attr("alpha", 1.0) == 1.0 and \
                 n.attr("beta", 1.0) == 1.0 and (len(n.inputs) < 3 or not n.inputs[2] or g.is_const(n.inputs[2])):
@@ -1284,11 +1307,20 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
             take(Op("add", members[-1], members, list(n.inputs), out, relu=relu))
         elif n.op == "Resize" and is_act4(x) and n.attr("mode", "nearest") == "nearest":
             s_in, s_out = g.shape[x], g.shape[n.outputs[0]]
-            if len(s_in) == 4 and len(s_out) == 4 and s_out[:2] == s_in[:2] and s_out[2] == 2 * s_in[2] and \
-                    s_out[3] == 2 * s_in[3] and s_in[1] >= 2:
-                take(Op("up", n, [n], [x], n.outputs[0]))
+            f = s_out[2] // s_in[2] if len(s_in) == 4 and len(s_out) == 4 and s_in[2] else 0
+            if f in (2, 4, 8) and s_out[:2] == s_in[:2] and s_out[2] == f * s_in[2] and \
+                    s_out[3] == f * s_in[3] and s_in[1] >= 2:
+                # x4 / x8 (Real-ESRGAN's image under its output): x2 ones in
+                # a chain, through tensors of their own
+                mids = []
+                for i in range(1, f.bit_length() - 1):
+                    m = f"{n.outputs[0]}::up{i}"
+                    g.shape[m] = [s_in[0], s_in[1], s_in[2] << i, s_in[3] << i]
+                    mids.append(m)
+                take(Op("up", n, [n], [x], n.outputs[0], mids=mids))
                 if fp16 and P.q(x)[0] != 1.0:  # a copy keeps the unit
-                    P.f16s[n.outputs[0]] = P.q(x)[0]
+                    for t in mids + [n.outputs[0]]:
+                        P.f16s[t] = P.q(x)[0]
         elif n.op == "Concat" and n.attr("axis") in (1, -3) and all(is_act4(t) or t in g.consts for t in n.inputs) \
                 and len(g.shape[n.outputs[0]]) == 4 and not any(t in g.consts for t in n.inputs):
             op = Op("concat", n, [n], list(n.inputs), n.outputs[0])
@@ -1499,6 +1531,11 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
                 uf.union(op.ins[0], t)
         elif op.kind in ("pool", "up"):
             uf.union(op.ins[0], op.out)
+            for t in getattr(op, "mids", []):
+                uf.union(op.ins[0], t)
+        elif op.kind == "conv" and getattr(op, "copy", False) and op.act == ACT_NONE and not op.relu and \
+                getattr(op, "add", None) is None:
+            uf.union(op.ins[0], op.out)  # (a pixel shuffle keeps the values)
     for op in P.ops:  # a sigmoid's range is [0, 1], whatever calibration saw
         if op.kind == "conv" and op.act == ACT_SIGMOID:
             P.quant[op.out] = (1.0 / 255.0, 0)
@@ -2125,6 +2162,8 @@ def conv_attrs(P, op, in_q, override=None):
         a["add_q"] = list(P.q(op.add))
     if getattr(op, "prelu", None):
         a["prelu"] = [float(v) for v in op.prelu]
+        if getattr(op, "prelu_in", 0.0):
+            a["prelu_in_absmax"] = float(op.prelu_in)
     if getattr(op, "deconv", 0):
         a["deconv"] = int(op.deconv)
         if getattr(op, "deconv_h", 0):

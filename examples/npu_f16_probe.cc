@@ -45,6 +45,17 @@ const Case kCases[] = {
     {"mul_1x1_32_40", 12, 30, 32, 40, 1, 1, 1, 0, false, 0, 0, 2},
     {"deconv2_64_32_gelu", 64, 64, 64, 32, 2, 2, 1, 0, false, 6, 2},
     {"deconv4_96_48", 22, 22, 96, 48, 4, 4, 1, 0, false, 1, 4},
+    // a pixel shuffle's shape (Real-ESRGAN's x4 tail: 48 -> 3, 128 -> 512)
+    {"deconv4_48_3", 128, 128, 48, 3, 4, 4, 1, 0, false, 0, 4},
+    {"deconv4_48_3_small", 16, 16, 48, 3, 4, 4, 1, 0, false, 0, 4},
+    {"deconv4_48_16", 16, 16, 48, 16, 4, 4, 1, 0, false, 0, 4},
+    {"deconv4_48_8", 16, 16, 48, 8, 4, 4, 1, 0, false, 0, 4},
+    {"deconv4_48_12", 16, 16, 48, 12, 4, 4, 1, 0, false, 0, 4},
+    {"deconv2_48_3", 16, 16, 48, 3, 2, 2, 1, 0, false, 0, 2},
+    // a pixel shuffle in two: along the row (1 x 4), then down the columns (4 x 1)
+    {"deconv1x4_48_12", 16, 32, 48, 12, 1, 4, 1, 0, false, 0, 4, 0, 1},
+    {"deconv4x1_12_3", 16, 64, 12, 3, 4, 1, 1, 0, false, 0, 1, 0, 4},
+    {"deconv4x1_12_4", 16, 64, 12, 4, 4, 1, 1, 0, false, 0, 1, 0, 4},
     // 1-D along the width (Matcha's upsampling: a phase interleave)
     {"deconv1x4_64_40", 3, 50, 64, 40, 1, 4, 1, 0, false, 0, 4, 0, 1},
     // ConvTranspose1d kernel 4, stride 2, padding 1 as it is (Matcha's upsampler)

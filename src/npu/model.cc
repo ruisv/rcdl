@@ -513,6 +513,7 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
           fail("NpuConv: an fp16 addend and output in unit scale");
         d.lut_out_step = float(nv.getFloat("lut_step", 0.0));
         if (nv.has("prelu")) d.prelu = nv["prelu"].floats();
+        d.prelu_in_absmax = float(nv.getFloat("prelu_in_absmax", 0.0));
         d.weight_scales = nv["w_scales"].floats();
         for (int64_t v : nv["w_zps"].ints()) d.weight_zero_points.push_back(int(v));
         if (nv.has("pixels")) {

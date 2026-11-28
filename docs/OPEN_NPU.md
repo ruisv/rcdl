@@ -344,7 +344,13 @@ These are measured on RK3588, and each one has a probe case (see
   the most. On one row (`DECONV_Y_STRIDE` 0, a 1 x k kernel) the kernel may
   pass the stride and the left and right padding are k − 1 − p (the
   ConvTranspose's p): a ConvTranspose1d of kernel 4, stride 2, padding 1 runs
-  as it is.
+  as it is. Down the columns alone (`DECONV_X_STRIDE` 0, a k x 1 kernel)
+  works too. An odd number of output channels comes out wrong (3 and 7 do;
+  4 to 24 even are exact): `Conv2d` adds a zero channel. DECONV costs as a
+  convolution over the output: a k x k kernel takes k² taps of every input
+  channel per output pixel, so a pixel shuffle runs as a 1 x k one along
+  the row and a k x 1 one down the columns (`pixel_shuffle` in the
+  compiler), 1/8 of the 2-D one's time at k = 4.
 
 - **Register groups.** CNA and DPU registers come in two groups that
   alternate between tasks (ping-pong): a task the vendor runtime writes
@@ -419,8 +425,19 @@ These are measured on RK3588, and each one has a probe case (see
   One slope per channel is the same with the multipliers read from memory
   as int16 (`BN_MUL_SRC`, NRDMA DATA_USE 4), exact for slopes in [0, 1). A
   negative slope saturates, and one past 1 is off by a step here and there.
-  The vendor runtime's int8 PReLU with negative slopes sets a BN shift of 0,
-  its slope format unknown.
+- **int8 PReLU with any slope in [-2, 2)** (the vendor runtime's
+  Real-ESRGAN, read from its trace: the same int16 round(α·2^14) slopes,
+  BN shift 0). The BS stage's shifts differ by sign: `BS_MUL_CFG`'s shift
+  for a value ≥ 0, `DATA_FORMAT.BS_MUL_SHIFT_VALUE_NEG` for a negative
+  one. With the second 14 more than the first, a negative value reaches BN
+  with the slope's 2^14 already off, and BN's product needs no shift. So
+  the BS multiplier per channel scales the accumulator up to 2^L units per
+  output step, and the output converter takes 2^L off (scale 2^14, shift
+  L + 14). L is as large as the multiplier's 15 bits and int32 for the
+  value before the PReLU allow (its calibrated range, twice), 15 at least.
+  A negative value's truncation by 2^14 then costs at most |α|·2^(14 − L)
+  steps. Bit-exact against that model: BS rounds half up, and the output
+  converter rounds half to even.
 - **The per-channel multiplier has 16 bits.** A channel's scale is kept at
   1/1024 of the largest or more.
 
