@@ -251,6 +251,23 @@ def fold(g):
                 g.rename(n.outputs[0], n.inputs[0])
                 changed = True
                 continue
+            # x * 1, x / 1, x + 0, x - 0 by a constant that broadcasts to
+            # nothing larger than x: x (a fixed-length export's all-ones
+            # masks, Paraformer's: 100 of them).
+            if n.op in ("Mul", "Div", "Add", "Sub") and len(n.inputs) == 2 and n.outputs[0] not in g.outputs:
+                unit = 1.0 if n.op in ("Mul", "Div") else 0.0
+                same = None
+                for x, c in ((n.inputs[0], n.inputs[1]), (n.inputs[1], n.inputs[0])):
+                    if n.op in ("Div", "Sub") and x != n.inputs[0]:
+                        continue
+                    if c in g.consts and x not in g.consts and x in g.shape and n.outputs[0] in g.shape and \
+                            list(g.shape[x]) == list(g.shape[n.outputs[0]]) and np.all(np.asarray(g.consts[c]) == unit):
+                        same = x
+                        break
+                if same is not None:
+                    g.rename(n.outputs[0], same)
+                    changed = True
+                    continue
             if n.op not in NO_FOLD and all((not i) or g.is_const(i) for i in n.inputs) and n.inputs:
                 try:
                     outs = _eval_node(g, n)

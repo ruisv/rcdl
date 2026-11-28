@@ -268,6 +268,56 @@ def emit(em, g, inputs, P=None, args_=None):
                 names[key] = nm
             for opn, ins, out, attrs in steps:
                 em.node(opn, [names[i] for i in ins], [names[out]], **attrs)
+        elif op.kind == "attention" and getattr(op, "heads", None):
+            # Heads read where their projections leave them: Q as channel
+            # slices of its token tensor on the NPU, K and V repacked from
+            # its CPU copy (rows C apart), each head's values written into
+            # the merged token tensor's channels. No Split, Reshape or
+            # Transpose, no per-head conversion.
+            hd = op.heads
+            m1, m2 = op.mm1, op.mm2
+            H, M, D, Nk, Dv = m1["batch"], m1["M"], m1["K"], m1["N"], m2["N"]
+            th, tw = npum.tokens_hw(M)
+            steps, chans, scales = npum.softmax_steps(Nk, th, tw)
+            q_entry = need_npu(hd["q"][0])
+            q_root, q_off = P.views.find(P.resolve(hd["q"][0]))
+            q_root_id = em.ids[npu_entry(q_root)]
+            kc, vc = need_cpu(hd["k"][0]), need_cpu(hd["v"][0])
+            Ck, Cv = int(g.shape[hd["k"][0]][-1]), int(g.shape[hd["v"][0]][-1])
+            out_entry = made_npu(op.out)
+            out_root, out_off = P.views.find(P.resolve(op.out))
+            out_root_id = em.ids[npu_entry(out_root)]
+
+            def view(nm, c, root_id, off):
+                em.g.shape[nm] = [1, c, th, tw]
+                em.tensor(nm, where="npu", c=c, h=th, w=tw, root=root_id, off=int(off), q=[1.0, 0], fmt="f16")
+                return nm
+
+            def npu_t(nm, c, s=1.0):
+                em.g.shape[nm] = [1, c, th, tw]
+                em.tensor(nm, where="npu", c=c, h=th, w=tw, root=-1, off=0, q=[float(s), 0], fmt="f16")
+                return nm
+            wz = lambda o, i: np.zeros((o, 1, 1, i), np.float16).tobytes()
+            for k in range(H):
+                an = view(f"{op.out}:qh{k}@npu", D, q_root_id, q_off + hd["q"][1] + k * D)
+                yn = view(f"{op.out}:yh{k}@npu", Dv, out_root_id, out_off + k * Dv)
+                sn, pn = npu_t(f"{op.out}:s{k}@npu", Nk), npu_t(f"{op.out}:p{k}@npu", Nk)
+                names = {"x": sn, "y": pn}
+                for key, c in chans.items():
+                    names[key] = npu_t(f"{op.out}:sm{k}_{key}@npu", c, scales.get(key, 1.0))
+                em.node("NpuConv", [an], [sn], in_h=th, in_w=tw, in_c=D, out_c=Nk, kh=1, kw=1, sh=1, sw=1,
+                        pads=[0, 0, 0, 0], depthwise=0, relu=0, act=0, act_alpha=0.0, act_beta=0.0, add=0, fp16=1,
+                        in_q=[1.0, 0], out_q=[1.0, 0], w_q=[1.0, 0], w_scales=[], w_zps=[], weights=wz(Nk, D),
+                        bias=(np.zeros(Nk) if op.bias is None else op.bias[k]).astype("<f4").tobytes(),
+                        dyn_w=em.tensor(kc), dyn_off=hd["k"][1] + k * D, dyn_stride=Ck, dyn_t=1,
+                        dyn_scale=float(op.scale))
+                for opn, ins, out, attrs in steps:
+                    em.node(opn, [names[i] for i in ins], [names[out]], **attrs)
+                em.node("NpuConv", [pn], [yn], in_h=th, in_w=tw, in_c=Nk, out_c=Dv, kh=1, kw=1, sh=1, sw=1,
+                        pads=[0, 0, 0, 0], depthwise=0, relu=0, act=0, act_alpha=0.0, act_beta=0.0, add=0, fp16=1,
+                        in_q=[1.0, 0], out_q=[1.0, 0], w_q=[1.0, 0], w_scales=[], w_zps=[], weights=wz(Dv, Nk),
+                        bias=np.zeros(Dv, "<f4").tobytes(), dyn_w=em.tensor(vc), dyn_off=hd["v"][1] + k * Dv,
+                        dyn_stride=Cv, dyn_scale=float(hd["vscale"]))
         elif op.kind == "attention":
             # Per batch element (head): its rows of Q to the NPU, the scores
             # by K^T as run-time weights (the scale folded in), the softmax

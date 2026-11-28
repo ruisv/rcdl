@@ -567,6 +567,33 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
         lin = _linear(g, n)
         if lin is None:
             att = _attention(g, n, cons, lambda t: _cval(g, t)) if npu_attention else None
+            hv = None
+            if att is not None and not os.environ.get("RNPU_ATTENTION_CPU_HEADS"):  # (a debugging switch)
+                members, scale, mm1, mm2, bias = att
+                H, Mq, D, Nk, Dv = mm1["batch"], mm1["M"], mm1["K"], mm1["N"], mm2["N"]
+                q = _heads_source(g, prod, cons, n.inputs[0])
+                kk = _heads_source(g, prod, cons, n.inputs[1], k_side=True)
+                vv = _heads_source(g, prod, cons, members[-1].inputs[1])
+                y = members[-1].outputs[0]
+                t1 = cons.get(y, [])
+                t2 = cons.get(t1[0].outputs[0], []) if len(t1) == 1 else []
+                ok = q is not None and kk is not None and vv is not None and D % 8 == 0 and Dv % 16 == 0 and \
+                    npu_made(q[0]) and q[0] in P.rows and y not in outputs and len(t1) == 1 and \
+                    t1[0].op == "Transpose" and list(t1[0].attr("perm", [])) == [0, 2, 1, 3] and \
+                    t1[0].outputs[0] not in outputs and len(t2) == 1 and t2[0].op == "Reshape" and \
+                    g.shape.get(t2[0].outputs[0], [0])[-1] == H * Dv and \
+                    int(np.prod(g.shape[t2[0].outputs[0]][:-1])) == Mq
+                if ok:
+                    extra = q[3] + kk[3] + vv[3] + [t1[0], t2[0]]
+                    if not any(id(m) in taken for m in members + extra):
+                        hv = dict(members=members + extra, q=q[:2], k=kk[:2], v=vv[:2],
+                                  scale=scale * q[2] * kk[2], vscale=vv[2], out=t2[0].outputs[0])
+            if hv is not None:
+                take(Op("attention", hv["members"][-1], hv["members"], [hv["q"][0], hv["k"][0], hv["v"][0]],
+                        hv["out"], scale=hv["scale"], mm1=att[2], mm2=att[3], bias=att[4],
+                        heads=dict(q=hv["q"], k=hv["k"], v=hv["v"], vscale=hv["vscale"])))
+                P.rows.add(hv["out"])
+                continue
             if att is not None and not any(id(m) in taken for m in att[0]) and \
                     not os.environ.get("RNPU_CPU_SOFTMAX"):  # (a debugging switch)
                 members, scale, mm1, mm2, bias = att
@@ -623,15 +650,36 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
     # takes the activation after it. Only where its input is made on the
     # NPU: between CPU operators (an attention block's scaling) it would add
     # two conversions and a quantization to float work.
+    def rows_elementwise(n):
+        """fp16: an activation of a token tensor, or a multiply / add of it by
+        one constant number: the same in its rows layout (K channels of M
+        pixels). The token input, else None."""
+        if not fp16 or not n.inputs or n.outputs[0] not in g.shape:
+            return None
+        x = next((t for t in n.inputs if t in P.rows and npu_made(t)), None)
+        if x is None or g.shape[x] != g.shape[n.outputs[0]] or rows_chw(g.shape[x])[0] < 2:
+            return None
+        if act_ok(n) is not None and len(n.inputs) == 1:
+            return x
+        others = [t for t in n.inputs if t != x]
+        if n.op in ("Mul", "Add") and len(others) == 1 and _cval(g, others[0]) is not None:
+            return x
+        if n.op in ("Div", "Sub") and n.inputs[0] == x and _cval(g, n.inputs[1]) is not None:
+            return x
+        return None
+
     def elementwise_pass():
         for n in g.nodes:
-            if id(n) in taken or not n.inputs or not is_act4(n.outputs[0]):
+            if id(n) in taken or not n.inputs:
                 continue
-            x = n.inputs[0] if is_act4(n.inputs[0]) else n.inputs[1] if len(n.inputs) > 1 and is_act4(n.inputs[1]) \
-                else None
+            xr = rows_elementwise(n)
+            if xr is None and not is_act4(n.outputs[0]):
+                continue
+            x = xr if xr is not None else n.inputs[0] if is_act4(n.inputs[0]) else \
+                n.inputs[1] if len(n.inputs) > 1 and is_act4(n.inputs[1]) else None
             if x is None or not npu_made(x):
                 continue
-            C = g.shape[x][1]
+            C = rows_chw(g.shape[x])[0] if xr is not None else g.shape[x][1]
             if C < 2 or g.shape[n.outputs[0]] != g.shape[x]:
                 continue
             k = b = None
@@ -680,6 +728,8 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
                 take(op)
             else:
                 take(fused_conv(n, [n], n.outputs[0], conv, x))
+            if xr is not None:
+                P.rows.add(P.ops[-1].out)
 
     elementwise_pass()
 
@@ -789,6 +839,15 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
         elif n.op == "Split" and n.attr("axis", 0) in (1, -3) and is_act4(x) and len(g.shape[x]) == 4:
             take(Op("split", n, [n], [x], None, outs=list(n.outputs)))
             if fp16 and P.q(x)[0] != 1.0:
+                P.f16s.update({o: P.q(x)[0] for o in n.outputs})
+        elif fp16 and n.op == "Split" and x in P.rows and npu_made(x) and \
+                int(n.attr("axis", 0)) % len(g.shape[x]) == len(g.shape[x]) - 1 and \
+                all(o in g.shape and o not in outputs for o in n.outputs):
+            # A token tensor's features cut along the last axis: channel
+            # slices of the same NPU tensor (Paraformer's q / k / v).
+            take(Op("split", n, [n], [x], None, outs=list(n.outputs)))
+            P.rows.update(n.outputs)
+            if P.q(x)[0] != 1.0:
                 P.f16s.update({o: P.q(x)[0] for o in n.outputs})
         elif n.op == "Slice" and is_act4(x) and len(g.shape[x]) == 4 and len(n.inputs) >= 3 and \
                 all(g.is_const(i) for i in n.inputs[1:] if i):
@@ -912,7 +971,7 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
             offs, off = [], getattr(op, "start", 0)
             for t in op.outs:
                 offs.append(off)
-                off += g.shape[t][1]
+                off += tchw(P, t)[0]  # (a token tensor's channels are its last axis)
             if not all(o % atom == 0 for o in offs):
                 _untake(P, op, taken)
                 continue
@@ -1200,6 +1259,70 @@ def _attention(g, n, cons, cval):
         return None
     members.append(c[0])
     return members, scale, mm1, mm2, bias
+
+
+def _heads_source(g, prod, cons, t, k_side=False):
+    """Where attention's per-head operand t comes from: [1, H, M, d] (or, for
+    K^T, [1, H, d, M]) made by Reshape([1, M, H, d]) and Transpose (perhaps
+    two for K^T) from a token tensor [1, M, C], perhaps a channel slice of it
+    (Split on the last axis), perhaps times a constant. Returns (source,
+    first channel, scale, members) or None."""
+    members, scale = [], 1.0
+
+    def only(x):
+        return len(cons.get(x, [])) == 1 and x not in g.outputs
+
+    def scalar(n, x):
+        o = next((i for i in n.inputs if i != x), None)
+        v = _cval(g, o) if o is not None else None
+        return None if v is None or v == 0 else (v if n.op == "Mul" else 1.0 / v)
+
+    def take_scale(x):
+        nonlocal scale
+        p = prod.get(x)
+        if p is not None and p.op in ("Mul", "Div") and only(x):
+            src = next((i for i in p.inputs if i not in g.consts), None)
+            v = scalar(p, src) if src is not None and (p.op == "Mul" or p.inputs[0] == src) else None
+            if v is not None:
+                scale *= v
+                members.append(p)
+                return src
+        return x
+
+    t = take_scale(t)
+    p = prod.get(t)
+    if p is None or p.op != "Transpose" or not only(t):
+        return None
+    perm = list(p.attr("perm", []))
+    if k_side and perm == [0, 1, 3, 2]:  # K^T as a transpose of the heads' [1, H, M, d]
+        members.append(p)
+        t = take_scale(p.inputs[0])
+        p = prod.get(t)
+        if p is None or p.op != "Transpose" or not only(t) or list(p.attr("perm", [])) != [0, 2, 1, 3]:
+            return None
+    elif perm != ([0, 2, 3, 1] if k_side else [0, 2, 1, 3]):
+        return None
+    members.append(p)
+    t = take_scale(p.inputs[0])
+    r = prod.get(t)
+    if r is None or r.op != "Reshape" or not only(t) or len(g.shape.get(t, [])) != 4:
+        return None
+    members.append(r)
+    x = take_scale(r.inputs[0])
+    xs, rs = g.shape.get(x), g.shape[t]
+    if not xs or int(np.prod(xs)) != int(np.prod(rs)) or int(xs[-1]) != int(rs[2]) * int(rs[3]) or \
+            int(np.prod(xs[:-1])) != int(rs[1]):
+        return None
+    base = 0
+    sp = prod.get(x)
+    if sp is not None and sp.op == "Split" and int(sp.attr("axis", 0)) % len(g.shape[sp.inputs[0]]) == \
+            len(g.shape[sp.inputs[0]]) - 1:
+        for o in sp.outputs:
+            if o == x:
+                break
+            base += int(g.shape[o][-1])
+        x = sp.inputs[0]
+    return x, base, scale, members
 
 
 def conv_attrs_f16(P, op):

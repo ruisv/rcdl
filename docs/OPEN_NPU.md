@@ -40,10 +40,12 @@ and how to extend the backend.
   after them), their LayerNorms, their residual additions, their 1-D
   convolutions and their attention (scores, softmax, values) on the NPU.
   Under the default `schedutil` governor:
-  - Paraformer's encoder (fp16, 400 frames) takes 0.71 s, against 4.6 s with
-    all of it on the CPU;
-  - SigLIP (fp16) takes 0.16 s, against 1.5 s with its LayerNorms, GELUs and
-    MLP outputs on the CPU; librknnrt's build takes 0.17 s.
+  - Paraformer's encoder (fp16, 400 frames) takes 0.51 s on one NPU core and
+    0.36 s on three, against 4.6 s with all of it on the CPU (librknnrt's
+    build: 0.46 s);
+  - SigLIP (fp16) takes 0.14 s on one core and 0.095 s on three, against
+    1.5 s with its LayerNorms, GELUs and MLP outputs on the CPU (librknnrt's
+    build: 0.17 s).
 
 ## Architecture
 
@@ -75,7 +77,8 @@ model.onnx ──► scripts/rnpu (Python, offline) ──► model.rnpu ──�
      - products of two activations (attention's scores and values), one
        fp16 convolution per head, with one operand loaded as its weights on
        every run, and the softmax between them (scale and per-key mask
-       folded into the scores);
+       folded into the scores); Q read as channel slices of its projection,
+       each head's values written into the merged token tensor;
      - global average pooling;
      - max pooling and 2x nearest upsampling;
      - additions of two tensors, and in fp16 multiplications, on the DPU

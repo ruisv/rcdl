@@ -53,7 +53,16 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     the lookup table, sums with a convolution and takes 1/x by the int16
     bit trick and three Newton steps: cosine 0.9999998 against float on
     every shape tried. A scale and a constant mask per key fold into the
-    scores (Paraformer's).
+    scores (Paraformer's). The heads are read where their projections
+    leave them: Q as channel slices of its token tensor on the NPU, K and V
+    repacked from its CPU copy, each head's values written straight into the
+    merged token tensor, so the Split / Reshape / Transpose around attention
+    no longer run, on the CPU or anywhere;
+  - a token tensor split along its features (channel views), and a token
+    tensor's activation or product / sum with one constant number.
+
+  Multiplications by all-ones constants and additions of all-zeros ones (a
+  fixed-length export's masks) are folded away.
 
   A LayerNorm exported below opset 17 (mean, subtract, square, mean, add,
   square root, divide or multiply by its reciprocal, scale, shift) becomes
@@ -78,16 +87,17 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `RCDL_NPU_BIG_CORES=0` turn these off.
 
   On the board, under `schedutil`:
-  - Paraformer's encoder (400 frames) went from 4.6 s to 0.76 s;
   - ArcFace went from 310 ms to 63 ms;
   - YOLOP went from 1.2 s to 0.12 s in fp16 and from 650 ms to 110 ms in
     int8;
-  - SigLIP went from 1.5 s to 0.16 s (librknnrt's build: 0.17 s);
-  - EdgeSAM's decoder went from 0.66 s to 0.12 s, and Paraformer's decoder
-    from 0.49 s to 0.16 s;
+  - SigLIP went from 1.5 s to 0.14 s on one NPU core and 0.095 s on three
+    (librknnrt's build: 0.17 s);
+  - EdgeSAM's decoder went from 0.66 s to 0.10 s, and Paraformer's decoder
+    from 0.49 s to 0.12 s;
   - Depth-Anything (308x308, int8, `--int8-linear`) went from 3.3 s to
     0.19 s, at cosine 0.9998 against float (librknnrt's build: 0.995);
-  - Paraformer's encoder went from 0.78 s to 0.71 s;
+  - Paraformer's encoder (400 frames) went from 4.6 s to 0.51 s on one core
+    and 0.36 s on three (librknnrt's build: 0.46 s);
   - Real-ESRGAN fp16 is now one NPU submission.
 - **Open NPU backend: zero-copy image input through the Engine.**
   `Engine::inputFd()` returns the dma-buf of an `.rnpu` model's image

@@ -83,6 +83,11 @@ struct Model::Impl {
     size_t dyn_off = 0;
     int dyn_k = 0, dyn_n = 0;
     float dyn_scale = 1.f;  // (attention's 1 / sqrt(d), folded into the repack)
+    // B's layout: rows dyn_stride elements apart (0: N, or K transposed);
+    // dyn_t: B is [N][K] as stored (keys by their features: the weights as
+    // they are), else [K][N].
+    size_t dyn_stride = 0;
+    bool dyn_t = false;
     std::vector<uint16_t> dyn_buf;
     std::vector<TaskCommands> commands() const {
       if (conv) return conv->commands();
@@ -121,17 +126,29 @@ struct Model::Impl {
   }
 
   /// A run-time-weight convolution's weights from its CPU tensor: [K][N]
-  /// there, [N][K] fp16 (OHWI of a 1x1) for the convolution.
+  /// there (or [N][K], dyn_t), rows dyn_stride apart, [N][K] fp16 (OHWI of a
+  /// 1x1) for the convolution.
   void loadDynWeights(NpuOp& L) {
     const float* B = cpu[size_t(L.dyn_w)].ptr() + L.dyn_off;
     const int K = L.dyn_k, N = L.dyn_n;
     L.dyn_buf.resize(size_t(K) * size_t(N));
     uint16_t* w = L.dyn_buf.data();
-    cpu::parallelFor(N, [&](int64_t a, int64_t e) {
-      for (int64_t n = a; n < e; ++n)
-        for (int k = 0; k < K; ++k)
-          w[size_t(n) * size_t(K) + size_t(k)] = toHalf(B[size_t(k) * size_t(N) + size_t(n)] * L.dyn_scale);
-    }, 8);
+    const float s = L.dyn_scale;
+    if (L.dyn_t) {
+      const size_t st = L.dyn_stride ? L.dyn_stride : size_t(K);
+      cpu::parallelFor(N, [&](int64_t a, int64_t e) {
+        for (int64_t n = a; n < e; ++n) {
+          const float* row = B + size_t(n) * st;
+          for (int k = 0; k < K; ++k) w[size_t(n) * size_t(K) + size_t(k)] = toHalf(row[k] * s);
+        }
+      }, 8);
+    } else {
+      const size_t st = L.dyn_stride ? L.dyn_stride : size_t(N);
+      cpu::parallelFor(N, [&](int64_t a, int64_t e) {
+        for (int64_t n = a; n < e; ++n)
+          for (int k = 0; k < K; ++k) w[size_t(n) * size_t(K) + size_t(k)] = toHalf(B[size_t(k) * st + size_t(n)] * s);
+      }, 8);
+    }
     L.conv->updateWeights(reinterpret_cast<const uint8_t*>(w));
   }
 
@@ -493,10 +510,14 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
           L.dyn_w = check(nv["dyn_w"].asInt());
           L.dyn_off = size_t(nv.getInt("dyn_off", 0));
           L.dyn_scale = float(nv.getFloat("dyn_scale", 1.0));
+          L.dyn_stride = size_t(nv.getInt("dyn_stride", 0));
+          L.dyn_t = nv.getInt("dyn_t", 0) != 0;
           L.dyn_k = d.in_c;
           L.dyn_n = d.out_c;
           if (!d.fp16 || d.kernel_h != 1 || d.kernel_w != 1) fail("NpuConv: run-time weights need an fp16 1x1");
-          if (p.cpu[size_t(L.dyn_w)].numel() < L.dyn_off + size_t(L.dyn_k) * size_t(L.dyn_n))
+          const size_t rows = L.dyn_t ? size_t(L.dyn_n) : size_t(L.dyn_k), cols = L.dyn_t ? size_t(L.dyn_k) : size_t(L.dyn_n);
+          const size_t st = L.dyn_stride ? L.dyn_stride : cols;
+          if (st < cols || p.cpu[size_t(L.dyn_w)].numel() < L.dyn_off + (rows - 1) * st + cols)
             fail("NpuConv: run-time weights past the end of their tensor");
         }
         const std::string& w = nv["weights"].asStr();
