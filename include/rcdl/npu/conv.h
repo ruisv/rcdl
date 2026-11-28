@@ -145,9 +145,13 @@ struct Conv2dDesc {
   /// with zeros inserted, i.e. ConvTranspose's [in][out][kh][kw] with in
   /// and out swapped and the kernel rotated by 180 degrees.
   int deconv = 0;
+  /// The vertical one when it differs (0: deconv): 1 with kernel_h 1 for a
+  /// 1-D transposed convolution along the width.
+  int deconv_h = 0;
   int strideH() const { return stride_h ? stride_h : stride; }
+  int deconvH() const { return deconv_h ? deconv_h : deconv; }
   int outH() const {
-    return deconv ? (in_h - 1) * deconv + kernel_h - pad_top - pad_bottom
+    return deconv ? (in_h - 1) * deconvH() + kernel_h - pad_top - pad_bottom
                   : (in_h + pad_top + pad_bottom - kernel_h) / strideH() + 1;
   }
   int outW() const {

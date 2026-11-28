@@ -166,8 +166,10 @@ struct Model::Impl {
     }, 4096);
     L.conv->syncWeights();
     if (L.dyn_b >= 0) {
+      // (a mask of -inf would make inf - inf in fp16: at -30000 at most)
       const float* b = cpu[size_t(L.dyn_b)].ptr() + L.dyn_b_off;
-      std::memcpy(L.conv->biasesF32(), b, size_t(L.dyn_n) * sizeof(float));
+      float* d = L.conv->biasesF32();
+      for (int k = 0; k < L.dyn_n; ++k) d[k] = std::max(b[k], -30000.f);
       L.conv->syncBiases();
     }
   }
@@ -487,6 +489,7 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
         d.pad_right = int(pads[3]);
         d.depthwise = nv["depthwise"].asInt() != 0;
         if (nv.has("deconv")) d.deconv = int(nv["deconv"].asInt());
+        if (nv.has("deconv_h")) d.deconv_h = int(nv["deconv_h"].asInt());
         d.relu = nv["relu"].asInt() != 0;
         const int act = int(nv["act"].asInt());
         if (act < 0 || act > int(Activation::kTable)) fail("NpuConv: unknown activation");

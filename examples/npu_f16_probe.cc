@@ -31,6 +31,7 @@ struct Case {
   int act = 0;  // 0 none, 1 relu, 2 leaky 0.1, 3 prelu; lookup table: 4 SiLU, 5 sigmoid, 6 GELU, 7 HardSwish
   int deconv = 0;  // a transposed convolution of this stride (kh == kw == it, stride 1, pad 0)
   int add = 0;     // an addend tensor: 1 added, 2 multiplied (EW)
+  int deconv_h = 0;  // its vertical stride when it differs (a 1-D one: 1, kh 1)
 };
 
 const Case kCases[] = {
@@ -44,6 +45,11 @@ const Case kCases[] = {
     {"mul_1x1_32_40", 12, 30, 32, 40, 1, 1, 1, 0, false, 0, 0, 2},
     {"deconv2_64_32_gelu", 64, 64, 64, 32, 2, 2, 1, 0, false, 6, 2},
     {"deconv4_96_48", 22, 22, 96, 48, 4, 4, 1, 0, false, 1, 4},
+    // 1-D along the width (Matcha's upsampling: a phase interleave)
+    {"deconv1x4_64_40", 3, 50, 64, 40, 1, 4, 1, 0, false, 0, 4, 0, 1},
+    // ConvTranspose1d kernel 4, stride 2, padding 1 as it is (Matcha's upsampler)
+    {"deconv1x4s2p1_256", 1, 256, 256, 256, 1, 4, 1, 1, false, 0, 2, 0, 1},
+    {"deconv1x4s2p1_40_24", 1, 37, 40, 24, 1, 4, 1, 1, false, 1, 2, 0, 1},
     {"c64_64_prelu", 64, 64, 64, 64, 3, 3, 1, 1, false, 3},
     {"c64_48", 32, 32, 64, 48, 3, 3, 1, 1},
     {"c13_20", 17, 23, 13, 20, 3, 3, 1, 1, false, 1},
@@ -291,8 +297,10 @@ int main(int argc, char** argv) {
     d.kernel_w = cs.kw;
     d.stride = cs.stride;
     d.pad_top = d.pad_bottom = d.pad_left = d.pad_right = cs.pad;
+    if (cs.deconv) d.pad_top = d.pad_bottom = 0;  // (a 1-D one's padding is along the row)
     d.depthwise = cs.depthwise;
     d.deconv = cs.deconv;
+    d.deconv_h = cs.deconv_h;
     d.add = cs.add != 0;
     d.add_mul = cs.add == 2;
     if (cs.act == 1) d.relu = true;
@@ -362,14 +370,14 @@ int main(int argc, char** argv) {
             double acc = bias[size_t(o)];
             // Transposed: the convolution over the input with zeros between
             // pixels, padded by k - 1.
-            auto at = [&](int o2, int k, int K) {
+            auto at = [&](int o2, int k, int K, int s) {
               if (!cs.deconv) return o2 * cs.stride - cs.pad + k;
-              const int z = o2 - (K - 1) + k;
-              return z < 0 || z % cs.deconv ? -1 : z / cs.deconv;
+              const int z = o2 - (K - 1 - (K > 1 && cs.deconv_h == 1 ? cs.pad : 0)) + k;
+              return z < 0 || z % s ? -1 : z / s;
             };
             for (int i = 0; i < cs.kh; ++i)
               for (int j = 0; j < cs.kw; ++j) {
-                const int iy = at(y, i, cs.kh), ix = at(xx, j, cs.kw);
+                const int iy = at(y, i, cs.kh, cs.deconv_h ? cs.deconv_h : cs.deconv), ix = at(xx, j, cs.kw, cs.deconv);
                 if (iy < 0 || iy >= H || ix < 0 || ix >= W) continue;
                 if (cs.depthwise) {
                   acc += double(x[(size_t(iy) * W + ix) * C + o]) * wf[(size_t(i) * cs.kw + j) * C + o];

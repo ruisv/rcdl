@@ -341,7 +341,10 @@ These are measured on RK3588, and each one has a probe case (see
   zeros inserted: ConvTranspose's in and out swapped, the kernel rotated by
   180°. Input row i makes output rows [s·i, s·i + s), so tasks are runs of
   whole input rows. Also, width and height registers hold 11 bits: 2047 is
-  the most.
+  the most. On one row (`DECONV_Y_STRIDE` 0, a 1 x k kernel) the kernel may
+  pass the stride and the left and right padding are k − 1 − p (the
+  ConvTranspose's p): a ConvTranspose1d of kernel 4, stride 2, padding 1 runs
+  as it is.
 
 - **Register groups.** CNA and DPU registers come in two groups that
   alternate between tasks (ping-pong): a task the vendor runtime writes

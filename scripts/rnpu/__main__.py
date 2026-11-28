@@ -231,6 +231,20 @@ def emit(em, g, inputs, P=None, args_=None):
         same = {k for k in g.shape if P.resolve(k) == r or P.views.find(P.resolve(k))[0] == r}
         return any(id(n) in P.member_of for n in g.nodes if any(i in same for i in n.inputs))
 
+    def static_bias(op, k, Nk):
+        """Head k's scores bias as the convolution's constant one (zeros
+        when the run computes it)."""
+        b = op.bias
+        return (np.zeros(Nk) if b is None or isinstance(b, dict) else b[k]).astype("<f4").tobytes()
+
+    def dyn_bias(op, k, Nk):
+        """Head k's scores bias the run computes: its CPU tensor and offset
+        (per head, or one for all), as run-time bias attributes."""
+        b = op.bias
+        if not isinstance(b, dict):
+            return {}
+        return dict(dyn_b=em.tensor(need_cpu(b["t"])), dyn_b_off=k * Nk if b["per_head"] else 0)
+
     for n in g.nodes:
         op = P.member_of.get(id(n)) if P else None
         if op is None:
@@ -443,9 +457,8 @@ def emit(em, g, inputs, P=None, args_=None):
                 em.node("NpuConv", [an], [sn], in_h=th, in_w=tw, in_c=D, out_c=Nk, kh=1, kw=1, sh=1, sw=1,
                         pads=[0, 0, 0, 0], depthwise=0, relu=0, act=0, act_alpha=0.0, act_beta=0.0, add=0, fp16=1,
                         in_q=[1.0, 0], out_q=[1.0, 0], w_q=[1.0, 0], w_scales=[], w_zps=[], weights=wz(Nk, D),
-                        bias=(np.zeros(Nk) if op.bias is None else op.bias[k]).astype("<f4").tobytes(),
-                        dyn_w=em.tensor(kc), dyn_off=hd["k"][1] + k * D, dyn_stride=Ck, dyn_t=1,
-                        dyn_scale=att_scale)
+                        bias=static_bias(op, k, Nk), dyn_w=em.tensor(kc), dyn_off=hd["k"][1] + k * D,
+                        dyn_stride=Ck, dyn_t=1, dyn_scale=att_scale, **dyn_bias(op, k, Nk))
                 for opn, ins, out, attrs in steps:
                     em.node(opn, [names[i] for i in ins], [names[out]], **attrs)
                 em.node("NpuConv", [pn], [yn], in_h=th, in_w=tw, in_c=Nk, out_c=Dv, kh=1, kw=1, sh=1, sw=1,
@@ -487,8 +500,8 @@ def emit(em, g, inputs, P=None, args_=None):
                 em.node("NpuConv", [an], [sn], in_h=th, in_w=tw, in_c=D, out_c=Nk, kh=1, kw=1, sh=1, sw=1,
                         pads=[0, 0, 0, 0], depthwise=0, relu=0, act=0, act_alpha=0.0, act_beta=0.0, add=0, fp16=1,
                         in_q=[1.0, 0], out_q=[1.0, 0], w_q=[1.0, 0], w_scales=[], w_zps=[], weights=wz(Nk, D),
-                        bias=(np.zeros(Nk) if op.bias is None else op.bias[k]).astype("<f4").tobytes(),
-                        dyn_w=em.tensor(kt), dyn_off=k * D * Nk, dyn_scale=float(op.scale))
+                        bias=static_bias(op, k, Nk), dyn_w=em.tensor(kt), dyn_off=k * D * Nk,
+                        dyn_scale=float(op.scale), **dyn_bias(op, k, Nk))
                 for opn, ins, out, attrs in steps:
                     em.node(opn, [names[i] for i in ins], [names[out]], **attrs)
                 em.node("NpuConv", [pn], [yn], in_h=th, in_w=tw, in_c=Nk, out_c=Dv, kh=1, kw=1, sh=1, sw=1,

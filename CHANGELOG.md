@@ -95,6 +95,12 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     Abs, Clip, Sub and a polynomial, runs in the convolution before it. The
     compiler samples the chain at the table's 1025 points, its input scaled
     by a power of two to the range where the function still changes;
+  - attention whose mask the run computes (Matcha's, from its frames'
+    lengths), one value per key for every query: each head's scores take it
+    as their convolution's run-time bias;
+  - a 1-D transposed convolution whose kernel passes its stride (Matcha's
+    upsampler: kernel 4, stride 2, padding 1), in the NPU's deconvolution
+    mode on one row with the padding as it is (`Conv2dDesc::deconv_h` = 1);
   - a per-pixel mask on a channel-first tensor ([1, C, T] by [1, 1, T]),
     like the per-token one; a token tensor times or plus a constant per
     feature; a Reshape between two shapes of one token tensor ([M, K] and
@@ -153,8 +159,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     0.995);
   - Paraformer's encoder (400 frames) went from 4.6 s to 0.41 s on one core
     and 0.27 s on three (librknnrt's build: 0.46 s and 0.40 s);
-  - Matcha's decoder (512 frames) went from 4.1 s to 0.15 s, at cosine
-    0.999996 against float, and its encoder runs in 15 ms; Vocos in 23 ms;
+  - Matcha's decoder (512 frames) went from 4.1 s to 0.091 s, at cosine
+    0.999995 against float, and its encoder runs in 15 ms; Vocos in 23 ms;
   - Real-ESRGAN fp16 is now one NPU submission.
 - **Open NPU backend: zero-copy image input through the Engine.**
   `Engine::inputFd()` returns the dma-buf of an `.rnpu` model's image

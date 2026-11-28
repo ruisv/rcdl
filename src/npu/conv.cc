@@ -612,7 +612,7 @@ struct Conv2d::Impl {
   /// input rows, DATA_SIZE2/3 and the DPU the output's, two tasks of 70
   /// and 10 input rows, each one PAD_CON0 = 0x11).
   void deconvTasks() {
-    const unsigned s = unsigned(d.deconv), H = d.in_h, W = d.in_w;
+    const unsigned s = unsigned(d.deconvH()), H = d.in_h, W = d.in_w;  // (s: the rows each input row makes)
     if (rowEntries64(W) > 2048) fail("deconvolution: a row too wide for the convolution buffer");
     const unsigned eps = entriesPerSlice();
     const unsigned in_banks_needed = inputBanks();
@@ -638,7 +638,7 @@ struct Conv2d::Impl {
         t.bottom_slice = e - 1;
         t.input_height = e - a;
         t.pad_top = unsigned(d.kernel_h) - 1;
-        t.pad_left = unsigned(d.kernel_w) - 1;
+        t.pad_left = unsigned(d.kernel_w) - 1 - unsigned(d.pad_left);  // (a 1-D one's ConvTranspose padding)
         t.output_width = unsigned(d.outW());
         t.output_height = (e - a) * s;
         t.atomic_count = t.output_width * t.output_height;
@@ -1168,7 +1168,7 @@ struct Conv2d::Impl {
     emit(REG_CNA_CONV_CON3,
          CNA_CONV_CON3_CONV_X_STRIDE(d.stride) | CNA_CONV_CON3_CONV_Y_STRIDE(d.strideH()) |
              (d.deconv ? CNA_CONV_CON3_DECONV_X_STRIDE(unsigned(d.deconv) - 1) |
-                             CNA_CONV_CON3_DECONV_Y_STRIDE(unsigned(d.deconv) - 1)
+                             CNA_CONV_CON3_DECONV_Y_STRIDE(unsigned(d.deconvH()) - 1)
                        : 0u));
     // Pixel input: the buffer width must be the memory stride (rows are
     // addressed by it); DMA_WIDTH below is the image width.
@@ -1574,10 +1574,16 @@ Conv2d::Conv2d(const Device& dev, const Conv2dDesc& desc, const uint8_t* weights
   if (d.add_mul && (!d.fp16 || !d.add)) fail("add_mul: an fp16 convolution with an addend");
   if (d.bf16 && (!d.fp16 || d.add || d.activation != Activation::kNone || !d.prelu.empty()))
     fail("bf16: an fp16 convolution without an addend or activation");
-  if (d.deconv && (d.deconv < 2 || d.deconv > 8 || d.kernel_h != d.deconv || d.kernel_w != d.deconv || d.stride != 1 ||
-                   d.stride_h > 1 || d.pad_top || d.pad_bottom || d.pad_left || d.pad_right || d.depthwise || p.pix ||
+  // (1-D, along one row: the kernel may pass the stride, with the
+  // ConvTranspose's own padding left and right)
+  const bool deconv_1d = d.deconv && d.deconvH() == 1 && d.kernel_h == 1;
+  if (d.deconv && (d.deconv < 2 || d.deconv > 8 || d.deconvH() < 1 || d.deconvH() > 8 || d.kernel_h != d.deconvH() ||
+                   (deconv_1d ? d.kernel_w < d.deconv || d.kernel_w > 16 || d.pad_left >= d.kernel_w ||
+                                    d.pad_right >= d.kernel_w
+                              : d.kernel_w != d.deconv || d.pad_left || d.pad_right) ||
+                   d.stride != 1 || d.stride_h > 1 || d.pad_top || d.pad_bottom || d.depthwise || p.pix ||
                    d.max_pool.enabled))
-    fail("deconvolution: kernel == stride (2..8), no padding, a plain convolution otherwise");
+    fail("deconvolution: kernel == stride (2..8; 1..8 vertically), no padding, a plain convolution otherwise");
   if (d.stride < 1 || d.stride > 7 || d.strideH() < 1 || d.strideH() > 7) fail("strides must be 1..7");
   if (d.depthwise && d.in_c != d.out_c) fail("depthwise needs out_c == in_c");
   if (d.outH() <= 0 || d.outW() <= 0) fail("kernel larger than the padded input");

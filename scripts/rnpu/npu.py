@@ -411,6 +411,44 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
             return False
         return any(id(c) in taken for c in cons.get(n.outputs[0], []))
 
+    def f16_binary(n):
+        """fp16: a + b or a * b of two tensors the NPU makes (or a residual
+        sum, residual_add): an "add" op, True when taken."""
+        if not (fp16 and n.op in ("Add", "Mul") and len(n.inputs) == 2 and id(n) not in taken and
+                all(t in g.shape for t in n.inputs) and n.outputs[0] in g.shape and
+                g.shape[n.inputs[0]] == g.shape[n.inputs[1]] == g.shape[n.outputs[0]] and
+                ((all(npu_made(t) for t in n.inputs) and
+                  (all(is_act4(t) for t in n.inputs) or all(t in P.rows for t in n.inputs))) or
+                 residual_add(n))):
+            return False
+        # fp16: a + b or a * b of two tensors the NPU makes (DPU alone);
+        # between CPU tensors it would only add two conversions. A sum
+        # needs both in one unit; a product's unit is theirs multiplied.
+        # A transformer's residual stream joins on the NPU too (its CPU
+        # operand converted once, residual_add).
+        for t in n.inputs:
+            if t in P.rows or residual_add(n):
+                P.rows.add(t)
+        sa, sb = P.q(n.inputs[0])[0], P.q(n.inputs[1])[0]
+        if n.op == "Add" and sa != sb:
+            return False
+        so = sa * sb if n.op == "Mul" else sa
+        if so != 1.0 and float((amax or {}).get(n.outputs[0], 8.0)) / so > 30000.0:
+            return False
+        relu = False
+        out = n.outputs[0]
+        members = [n]
+        r = single_reader(out, "Relu") if n.op == "Add" else None
+        if r is not None and id(r) not in taken:
+            members.append(r)
+            out, relu = r.outputs[0], True
+        take(Op("add", members[-1], members, list(n.inputs), out, relu=relu, mul=n.op == "Mul"))
+        if so != 1.0:
+            P.f16s[out] = so
+        if n.inputs[0] in P.rows:  # token sequences: elementwise, the same layout out
+            P.rows.update(m.outputs[0] for m in members)
+        return True
+
     def npu_made(t):
         """Whether the NPU makes t (an NPU op's output, not a product of two
         activations, whose result is gathered on the CPU)."""
@@ -599,6 +637,26 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
                 b = g.consts[n.inputs[2]] if len(n.inputs) > 2 and n.inputs[2] else None
                 conv = dict(w=w, wname=n.inputs[1], b=b, kh=kh, kw=kw, sh=st[0], sw=st[1], pads=list(pads),
                             dw=dw, pix=pix)
+        elif n.op == "ConvTranspose" and len(g.shape[n.inputs[0]]) == 3 and g.is_const(n.inputs[1]) and \
+                (len(n.inputs) < 3 or not n.inputs[2] or g.is_const(n.inputs[2])) and g.shape[n.inputs[0]][0] == 1:
+            # 1-D, along a row (Matcha's upsampler: kernel 4, stride 2,
+            # padding 1): the deconvolution mode takes a kernel past the
+            # stride and the ConvTranspose's padding as they are on one row.
+            w = np.asarray(g.consts[n.inputs[1]])
+            Ci, O, k = w.shape
+            C, H, W = chw(g.shape[n.inputs[0]])
+            st = list(n.attr("strides", [1]))
+            pads = list(n.attr("pads", [0, 0]))
+            atoms = -(-C // (8 if fp16 else 16))
+            atoms += atoms % 4 == 3
+            if n.attr("group", 1) == 1 and 2 <= st[0] <= 8 and st[0] <= k <= 16 and max(pads) < k and \
+                    not any(n.attr("output_padding", [0])) and list(n.attr("dilations", [1])) == [1] and \
+                    n.attr("auto_pad", "NOTSET") in ("NOTSET", "VALID") and not n.attr("output_shape", None) and \
+                    (C >= 2 or fp16) and -(-W * atoms // 4) <= 2048 and fits_cbuf(C, W, 1, k, 1, O, fp16, False):
+                b = g.consts[n.inputs[2]] if len(n.inputs) > 2 and n.inputs[2] else None
+                wc = np.ascontiguousarray(w.reshape(Ci, O, 1, k).transpose(1, 0, 2, 3)[:, :, :, ::-1])
+                conv = dict(w=wc, wname=None, b=b, kh=1, kw=k, sh=1, sw=1, pads=[0, int(pads[0]), 0, int(pads[1])],
+                            dw=False, pix=False, deconv=int(st[0]), deconv_h=1)
         elif n.op == "ConvTranspose" and len(g.shape[n.inputs[0]]) == 4 and g.is_const(n.inputs[1]) and \
                 (len(n.inputs) < 3 or not n.inputs[2] or g.is_const(n.inputs[2])):
             # Kernel == stride, no padding: each input pixel becomes a k x k
@@ -1085,37 +1143,8 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
                 take(Op("pool", n, [n], [x], n.outputs[0], k=k[0], stride=st[0], pads=list(n.attr("pads", [0] * 4))))
                 if fp16 and P.q(x)[0] != 1.0:  # a maximum keeps the unit
                     P.f16s[n.outputs[0]] = P.q(x)[0]
-        elif fp16 and n.op in ("Add", "Mul") and len(n.inputs) == 2 and \
-                g.shape[n.inputs[0]] == g.shape[n.inputs[1]] == g.shape[n.outputs[0]] and \
-                ((all(npu_made(t) for t in n.inputs) and
-                  (all(is_act4(t) for t in n.inputs) or all(t in P.rows for t in n.inputs))) or
-                 residual_add(n)):
-            # fp16: a + b or a * b of two tensors the NPU makes (DPU alone);
-            # between CPU tensors it would only add two conversions. A sum
-            # needs both in one unit; a product's unit is theirs multiplied.
-            # A transformer's residual stream joins on the NPU too (its CPU
-            # operand converted once, residual_add).
-            for t in n.inputs:
-                if t in P.rows or residual_add(n):
-                    P.rows.add(t)
-            sa, sb = P.q(n.inputs[0])[0], P.q(n.inputs[1])[0]
-            if n.op == "Add" and sa != sb:
-                continue
-            so = sa * sb if n.op == "Mul" else sa
-            if so != 1.0 and float((amax or {}).get(n.outputs[0], 8.0)) / so > 30000.0:
-                continue
-            relu = False
-            out = n.outputs[0]
-            members = [n]
-            r = single_reader(out, "Relu") if n.op == "Add" else None
-            if r is not None and id(r) not in taken:
-                members.append(r)
-                out, relu = r.outputs[0], True
-            take(Op("add", members[-1], members, list(n.inputs), out, relu=relu, mul=n.op == "Mul"))
-            if so != 1.0:
-                P.f16s[out] = so
-            if n.inputs[0] in P.rows:  # token sequences: elementwise, the same layout out
-                P.rows.update(m.outputs[0] for m in members)
+        elif f16_binary(n):
+            pass
         elif not fp16 and n.op == "Add" and len(n.inputs) == 2 and all(is_act4(t) for t in n.inputs) and \
                 n.inputs[0] != n.inputs[1] and \
                 g.shape[n.inputs[0]] == g.shape[n.inputs[1]] == g.shape[n.outputs[0]] and g.shape[x][1] >= 2:
@@ -1210,6 +1239,14 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
     # one more requantization (YOLOE lost 0.006 of cosine to them).
     if fp16:
         elementwise_pass()
+        # Each pass can put what the other waits for on the NPU (a SnakeBeta's
+        # x + a sin^2 once its per-channel multiply is there): until neither
+        # takes more.
+        for _ in range(4):
+            took = sum(1 for n in g.nodes if f16_binary(n))
+            if not took:
+                break
+            elementwise_pass()
 
     # 3. Views: concat inputs and split outputs are slices of one buffer, at
     #    channel offsets in multiples of 16, all with one quantization. Drop
@@ -1663,11 +1700,13 @@ def _cval(g, name):
 
 
 def _attention(g, n, cons, cval):
-    """attention: MatMul(Q, K^T) [* / by a constant] [+ a constant per key]
+    """attention: MatMul(Q, K^T) [* / by a constant] [+ a mask per key]
     -> Softmax(last axis) -> MatMul(., V), both products per batch element
     (_matmul_dyn), the scores one row of queries (tokens_hw): (members,
-    scale, scores geometry, values geometry, per-head bias or None), or
-    None."""
+    scale, scores geometry, values geometry, bias), or None. The bias: None,
+    a constant per head and key [batch, N], or a tensor the run computes
+    (Matcha's mask from its frames' lengths) as dict(t, per_head), shaped
+    [..., 1, N] and the same for every query."""
     mm1 = _matmul_dyn(g, n)
     if mm1 is None or tokens_hw(mm1["M"])[0] != 1:
         return None
@@ -1687,8 +1726,17 @@ def _attention(g, n, cons, cval):
     if len(c) == 1 and c[0].op == "Add" and s not in g.outputs:
         k = next((t for t in c[0].inputs if t != s), None)
         sh = g.shape[s]
-        if k is None or k not in g.consts:
+        if k is None:
             return None
+        if k not in g.consts:
+            ks = list(g.shape.get(k, []))
+            ks = [1] * (len(sh) - len(ks)) + ks
+            nb = int(np.prod(ks[:-2])) if len(ks) > 2 else 1
+            if len(ks) != len(sh) or ks[-2] != 1 or ks[-1] != mm1["N"] or nb not in (1, mm1["batch"]) or \
+                    any(a not in (1, b) for a, b in zip(ks[:-2], sh[:-2])):
+                return None
+            members.append(c[0])
+            return _attention_rest(g, cons, members, scale, mm1, c[0].outputs[0], dict(t=k, per_head=nb > 1))
         kv = np.asarray(g.consts[k], np.float64)
         kv = kv.reshape((1,) * (len(sh) - kv.ndim) + kv.shape)
         if kv.shape[-2] != 1 or kv.shape[-1] not in (1, mm1["N"]):
@@ -1697,7 +1745,12 @@ def _attention(g, n, cons, cval):
         bias = np.maximum(heads, -30000.0)  # (-inf masks: fp16 would make inf - inf)
         members.append(c[0])
         s = c[0].outputs[0]
-        c = cons.get(s, [])
+    return _attention_rest(g, cons, members, scale, mm1, s, bias)
+
+
+def _attention_rest(g, cons, members, scale, mm1, s, bias):
+    """_attention() from the scores s on: their Softmax and the product by V."""
+    c = cons.get(s, [])
     if len(c) != 1 or c[0].op != "Softmax" or s in g.outputs or \
             int(c[0].attr("axis", -1)) % len(g.shape[s]) != len(g.shape[s]) - 1:
         return None
@@ -1854,6 +1907,8 @@ def conv_attrs_f16(P, op):
             a["add_mul"] = 1
     if getattr(op, "deconv", 0):
         a["deconv"] = int(op.deconv)
+        if getattr(op, "deconv_h", 0):
+            a["deconv_h"] = int(op.deconv_h)
     a["out_q"] = [float(P.q(op.out)[0]), 0]
     return a
 
@@ -1922,6 +1977,8 @@ def conv_attrs(P, op, in_q, override=None):
         a["add_q"] = list(P.q(op.add))
     if getattr(op, "deconv", 0):
         a["deconv"] = int(op.deconv)
+        if getattr(op, "deconv_h", 0):
+            a["deconv_h"] = int(op.deconv_h)
     return a
 
 
