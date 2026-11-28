@@ -59,7 +59,18 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     merged token tensor, so the Split / Reshape / Transpose around attention
     no longer run, on the CPU or anywhere;
   - a token tensor split along its features (channel views), and a token
-    tensor's activation or product / sum with one constant number.
+    tensor's activation or product / sum with one constant number;
+  - a token tensor times one value per token (a mask the CPU makes from a
+    length: Paraformer's decoder), as a 1 -> K convolution of the mask with
+    the tensor multiplied in its EW stage;
+  - linear layers past 8191 outputs (Paraformer's 8404-token vocabulary), in
+    slices of 8176 written into one output;
+  - fp16 operators on a batch of B > 1 (NeuFlow's two frames): each one that
+    treats the batch's elements on their own runs B times with batch 1,
+    split at its input and joined at its output;
+  - convolutions whose rows do not fit beside their streamed weights, in
+    narrower column bands (NeuFlow's 3x3 384 -> 192 and 6x6 stride-2
+    convolutions).
 
   Multiplications by all-ones constants and additions of all-zeros ones (a
   fixed-length export's masks) are folded away.
@@ -93,7 +104,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - SigLIP went from 1.5 s to 0.14 s on one NPU core and 0.095 s on three
     (librknnrt's build: 0.18 s and 0.12 s);
   - EdgeSAM's decoder went from 0.66 s to 0.10 s, and Paraformer's decoder
-    from 0.49 s to 0.12 s;
+    from 0.49 s to 0.097 s;
+  - NeuFlow went from 1.39 s to 0.52 s;
   - Depth-Anything (308x308, int8, `--int8-linear`) went from 3.3 s to
     0.19 s, at cosine 0.9998 against float (librknnrt's build: 0.995);
   - Paraformer's encoder (400 frames) went from 4.6 s to 0.51 s on one core

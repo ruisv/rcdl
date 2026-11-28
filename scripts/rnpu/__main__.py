@@ -256,6 +256,14 @@ def emit(em, g, inputs, P=None, args_=None):
             em.node("NpuConv", [], [], **attrs)
             em.nodes[-1]["in"] = [em.ids[i] for i in ins]
             em.nodes[-1]["out"] = [em.ids[made_npu(op.out)]]
+        elif op.kind == "linear_split":
+            xin = need_npu(op.ins[0])
+            in_q = P.q(op.ins[0])
+            made_npu(op.out)
+            for part in op.parts:
+                em.node("NpuConv", [], [], **npum.conv_attrs(P, part, in_q))
+                em.nodes[-1]["in"] = [em.ids[xin]]
+                em.nodes[-1]["out"] = [em.ids[npu_entry(part.out)]]
         elif op.kind == "ln":
             x = need_npu(op.ins[0])
             th, tw = op.H, op.W
@@ -524,7 +532,16 @@ def main(argv=None):
         amax = {k: float(np.abs(v).max()) for k, v in vals.items()
                 if np.asarray(v).dtype.kind == "f" and np.asarray(v).size}
         big = {k for k, m in amax.items() if m > 32768.0}
-        ir.lower_forms(g)
+        ir.lower_forms(g, unroll=True)
+        # A tensor unrolled per batch element ("t#b<k>") has t's range.
+        import re
+        for t in list(g.shape):
+            src = re.sub(r"#b\d+$", "", t)
+            if src != t:
+                if src in amax:
+                    amax.setdefault(t, amax[src])
+                if src in big:
+                    big.add(t)
         # A LayerNorm's smallest variance on the sample (over the axis it
         # normalises): whether fp16 can hold it (npu.layernorm_steps).
         for n in g.nodes:

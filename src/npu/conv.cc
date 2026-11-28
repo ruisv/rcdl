@@ -364,13 +364,26 @@ struct Conv2d::Impl {
   /// entries at most (measured: an fp16 1x1 over 1024 channels 80 wide,
   /// 2560 entries a row, gets nearly every output wrong; 64 wide, 2048,
   /// is exact; the vendor runtime runs the 80 as two bands of 40).
+  /// Narrower too where a task's rows (kh + stride of them) would not fit
+  /// beside the weights (streamed: two groups of kernels): an fp16 3x3 384 ->
+  /// 192 over 64 columns leaves 4 banks for 4 rows of 6; bands of 32 fit.
   unsigned columnBands() const {
     if (pix || pack_in > 1 || pack_out > 1) return 1;
+    const unsigned wb = weightBanks(kernels), kgb = kernelGroupBanks();
+    const unsigned need = unsigned(d.kernel_h + d.strideH());
+    auto fits = [&](unsigned xw) {
+      bool reuse = wb < kCbufBanks;
+      const auto rows = [&](unsigned banks) { return kCbufEntriesPerBank * banks / entriesPerSlice(xw); };
+      if (reuse && inputBanks(xw) > kCbufBanks - wb && rows(kCbufBanks - wb) < need) reuse = false;
+      const unsigned min_w = reuse ? wb : std::min(2 * kgb, std::max(kgb, kCbufBanks - 1));
+      if (min_w >= kCbufBanks) return true;  // (rowTasksOf says why)
+      return inputBanks(xw) <= kCbufBanks - min_w || rows(kCbufBanks - min_w) >= need;
+    };
     unsigned n = 1;
     for (;;) {
       const unsigned ow = divUp(unsigned(d.outW()), n);
-      const unsigned xw = (ow - 1) * unsigned(d.stride) + unsigned(d.kernel_w);
-      if (rowEntries64(std::min(xw, unsigned(d.in_w))) <= 2048 || ow <= 1) return n;
+      const unsigned xw = std::min((ow - 1) * unsigned(d.stride) + unsigned(d.kernel_w), unsigned(d.in_w));
+      if ((rowEntries64(xw) <= 2048 && fits(xw)) || ow <= 1) return n;
       ++n;
     }
   }

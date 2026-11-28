@@ -841,10 +841,123 @@ def _layernorm_chain(g, div, prod, cons, cval, only):
     return chain, x, float(eps), gamma, beta, axis
 
 
-def lower_forms(g):
+_BATCH_FREE = {"Conv", "ConvTranspose", "Relu", "LeakyRelu", "PRelu", "Sigmoid", "Tanh", "HardSwish", "HardSigmoid",
+               "Gelu", "Mish", "Clip", "Elu", "Softplus", "BatchNormalization", "MaxPool", "AveragePool",
+               "GlobalAveragePool", "Add", "Sub", "Mul", "Div", "Concat", "Split", "Pad", "Exp", "Sqrt", "Neg", "Abs",
+               "Resize", "Softmax", "LayerNormalization", "Transpose"}
+
+
+def unroll_batch(g):
+    """A batch of B > 1 (NeuFlow's two frames) through operators that treat
+    each element on its own: each such operator becomes B of batch 1 (the
+    planner takes those to the NPU), a Split on axis 0 where a batch enters
+    them and a Concat where it leaves. 987 ms of NeuFlow's convolutions ran on
+    the CPU for their batch of 2."""
+    def batch_of(t):
+        s = g.shape.get(t)
+        return int(s[0]) if s and len(s) >= 1 else None
+
+    def free(n):
+        if n.op not in _BATCH_FREE or not n.outputs or any(not o for o in n.outputs):
+            return 0
+        bs = {batch_of(o) for o in n.outputs}
+        if len(bs) != 1:
+            return 0
+        B = bs.pop()
+        if B is None or B < 2 or B > 8:
+            return 0
+        for i in n.inputs:
+            if i and i not in g.consts and batch_of(i) not in (B, 1):
+                return 0
+        if n.inputs and batch_of(n.inputs[0]) != B:
+            return 0
+        r = len(g.shape[n.outputs[0]])
+        if n.op in ("Concat", "Split", "Softmax", "LayerNormalization") and int(n.attr("axis", -1 if n.op != "Concat" else 0)) % r == 0:
+            return 0
+        if n.op == "Transpose" and list(n.attr("perm", [0]))[0] != 0:
+            return 0
+        if n.op == "Split" and len(n.inputs) > 1 and n.inputs[1] and n.inputs[1] not in g.consts:
+            return 0
+        if n.op == "Pad":
+            pads = list(n.attr("pads", [])) if len(n.inputs) < 2 or not n.inputs[1] else \
+                [int(v) for v in np.asarray(g.consts.get(n.inputs[1], [1])).reshape(-1)]
+            if not pads or pads[0] or pads[len(pads) // 2]:
+                return 0
+        if n.op == "Resize":
+            ins = list(n.inputs) + [""] * 4
+            if (ins[2] and ins[2] not in g.consts) or (ins[3] and ins[3] not in g.consts):
+                return 0
+            if ins[2] and np.size(g.consts[ins[2]]) and float(np.asarray(g.consts[ins[2]]).reshape(-1)[0]) != 1.0:
+                return 0
+        return B
+
+    per, out_unrolled, done_concat = {}, set(), set()
+    nodes = []
+
+    def parts(t, B):
+        if not t or t in g.consts or batch_of(t) == 1:
+            return [t] * B
+        if t not in per:
+            names = [g.fresh(f"{t}#b{b}") for b in range(B)]
+            for nm in names:
+                g.shape[nm] = [1] + list(g.shape[t][1:])
+                if t in g.dtype:
+                    g.dtype[nm] = g.dtype[t]
+            nodes.append(Node("Split", [t], names, {"axis": 0}, f"{t}/unbatch"))
+            per[t] = names
+        return per[t]
+
+    def joined(t):
+        if t in out_unrolled and t not in done_concat:
+            nodes.append(Node("Concat", list(per[t]), [t], {"axis": 0}, f"{t}/rebatch"))
+            done_concat.add(t)
+
+    changed = False
+    for n in list(g.nodes):
+        B = free(n)
+        if not B:
+            for i in n.inputs:
+                joined(i)
+            nodes.append(n)
+            continue
+        changed = True
+        ins = [parts(i, B) for i in n.inputs]
+        outs = []
+        for o in n.outputs:
+            names = [g.fresh(f"{o}#b{b}") for b in range(B)]
+            for nm in names:
+                g.shape[nm] = [1] + list(g.shape[o][1:])
+                if o in g.dtype:
+                    g.dtype[nm] = g.dtype[o]
+            per[o] = names
+            out_unrolled.add(o)
+            outs.append(names)
+        for b in range(B):
+            bins = [p[b] for p in ins]
+            if n.op == "Resize" and len(bins) > 3 and bins[3] and bins[3] in g.consts:  # sizes: batch 1
+                sz = np.asarray(g.consts[bins[3]]).copy()
+                sz[0] = 1
+                nm = g.fresh(f"{bins[3]}#1")
+                g.consts[nm] = sz
+                bins[3] = nm
+            if n.op == "Split" and len(bins) > 1 and bins[1] and bins[1] in g.consts:
+                pass  # sizes along another axis: unchanged
+            nodes.append(Node(n.op, bins, [o[b] for o in outs], dict(n.attrs), f"{n.name}#b{b}", n.domain))
+    if not changed:
+        return
+    for o in g.outputs:
+        joined(o)
+    g.nodes = nodes
+
+
+def lower_forms(g, unroll=False):
     """canonical(), for the compiler alone: the ops it writes (HardSwish,
     Gelu, Mish) may not exist at the model's opset, so onnxruntime runs
-    (reference, calibration) happen before."""
+    (reference, calibration) happen before. With `unroll`, batches through
+    per-element operators unrolled (unroll_batch: fp16, where no tensor
+    needs a calibrated range)."""
     canonical(g)
+    if unroll:
+        unroll_batch(g)
     g.prune()
     g.toposort()
