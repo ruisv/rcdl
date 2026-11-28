@@ -153,7 +153,12 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     correction costs them): worst output against float, YOLO26n 0.900 ->
     0.938, pose 0.978 -> 0.992, seg 0.561 -> 0.585, the semantic one
     0.9963 -> 0.9989. These are cosines on one sample each, the one the
-    settings were picked on, not a task's accuracy over a test set;
+    settings were picked on, not a task's accuracy over a test set.
+    Box AP over 471 COCO val2017 images outside every calibration set, the
+    same pipeline for all, int8 / librknnrt's int8 / float: YOLOv8n 0.408 /
+    0.409 / 0.411, YOLO11n 0.428 / 0.428 / 0.436, YOLO26n 0.428 / 0.428 /
+    0.440. YOLO26n's MSE ranges change its AP by 0.001 (95 % interval
+    -0.007 to 0.007): the cosine they gained is no accuracy gained;
   - an int8 convolution of one input channel (as two, the second's weights
     zero: a one-channel tensor fills its 16-channel atom anyway), but for a
     squeeze-and-excitation's gate, whose int8 sigmoid the CPU's product
