@@ -531,6 +531,19 @@ def pixel_shuffle(g):
                  n.name + "/cols")]
 
 
+def _relu_twice(g):
+    """Relu(Relu(x)) -> Relu(x) (Depth-Anything's last: the head's own and
+    the model's)."""
+    prod = g.producers()
+    for n in list(g.nodes):
+        if n.op == "Relu" and (p := prod.get(n.inputs[0])) is not None and p.op == "Relu" and \
+                n.outputs[0] not in g.outputs:
+            y, x = n.outputs[0], n.inputs[0]
+            for c in g.nodes:
+                c.inputs = [x if t == y else t for t in c.inputs]
+            g.nodes.remove(n)
+
+
 def canonical(g):
     """Rewrites the spelled-out forms of common activations as one node:
     HardSwish from x * HardSigmoid(x) or x * Clip(x + 3, 0, 6) / 6 (and
@@ -711,6 +724,39 @@ def canonical(g):
                 chain, x, eps, gamma, beta, axis = ln
                 r = len(g.shape[x])
                 K = g.shape[x][axis]
+                # One normalisation, several affines (Depth-Anything's taps:
+                # a block's norm1 and the shared final norm on the same x):
+                # a LayerNorm for each reader, its own gamma and beta.
+                yd = chain[-1].outputs[0]
+                rd = cons.get(yd, [])
+                if gamma is None and beta is None and axis == r - 1 and len(rd) >= 2 and yd not in g.outputs and \
+                        all(c.op == "Mul" and (gn := next((t for t in c.inputs if t != yd), None)) in g.consts and
+                            np.size(g.consts[gn]) == K for c in rd):
+                    lns, gone = [], []
+                    for c in rd:
+                        gn = next(t for t in c.inputs if t != yd)
+                        yy, bn = c.outputs[0], None
+                        gone.append(c)
+                        c2 = cons.get(yy, [])
+                        if len(c2) == 1 and yy not in g.outputs and c2[0].op == "Add" and \
+                                (b2 := next((t for t in c2[0].inputs if t != yy), None)) in g.consts and \
+                                np.size(g.consts[b2]) == K:
+                            bn, yy = b2, c2[0].outputs[0]
+                            gone.append(c2[0])
+                        gk = f"{yy}:ln_gamma"
+                        g.consts[gk] = np.asarray(g.consts[gn], np.float32).reshape(-1)
+                        bk = f"{yy}:ln_beta"
+                        g.consts[bk] = np.asarray(g.consts[bn], np.float32).reshape(-1) if bn is not None else \
+                            np.zeros(K, np.float32)
+                        lns.append(Node("LayerNormalization", [x, gk, bk], [yy], {"axis": -1, "epsilon": eps},
+                                        c.name + "/ln"))
+                    at = g.nodes.index(chain[-1])
+                    g.nodes[at:at + 1] = lns
+                    for c in chain[:-1] + gone:
+                        if c in g.nodes:
+                            g.nodes.remove(c)
+                    changed = True
+                    break
                 ins = [x]
                 for nm, v, dflt in (("gamma", gamma, 1.0), ("beta", beta, 0.0)):
                     if v is None:
@@ -1114,6 +1160,7 @@ def lower_forms(g, unroll=False, bilinear=False):
     per-element operators unrolled (unroll_batch: fp16, where no tensor
     needs a calibrated range)."""
     canonical(g)
+    _relu_twice(g)
     pixel_shuffle(g)
     split_pools(g)
     if bilinear:

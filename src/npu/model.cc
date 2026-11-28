@@ -238,11 +238,17 @@ struct Model::Impl {
     const size_t HW = size_t(T.h) * T.w;
     const float s = T.q.scale;
     const int zp = T.q.zero_point - 128;
-    for (int c = 0; c < T.c; ++c) {
-      const int8_t* src = raw + size_t(c / 16) * HW * 16 + c % 16;
-      float* dst = Y + size_t(c) * HW;
-      for (size_t k = 0; k < HW; ++k) dst[k] = float(int(src[k * 16]) - zp) * s;
-    }
+    // (by channel group and pixel, on all cores: Depth-Anything's 32 x 308 x
+    // 308 took 1.3 ms on one)
+    const size_t G = size_t(T.c + 15) / 16;
+    cpu::parallelFor(int64_t(G * HW), [&](int64_t a, int64_t e) {
+      for (int64_t i = a; i < e; ++i) {
+        const size_t g = size_t(i) / HW, k = size_t(i) % HW;
+        const int8_t* src = raw + (g * HW + k) * 16;
+        const int n = std::min(16, T.c - int(g) * 16);
+        for (int j = 0; j < n; ++j) Y[(g * 16 + size_t(j)) * HW + k] = float(int(src[j]) - zp) * s;
+      }
+    }, 4096);
   };
 }
 
@@ -307,19 +313,25 @@ struct Model::Impl {
     const size_t HW = size_t(T.h) * T.w;
     const float inv = 1.f / T.q.scale;
     const int zp = T.q.zero_point;
-    const int C16 = (T.c + 15) / 16 * 16;
-    for (int c = 0; c < C16; ++c) {
-      int8_t* dst = raw + size_t(c / 16) * HW * 16 + c % 16;
-      if (c >= T.c) {
-        for (size_t k = 0; k < HW; ++k) dst[k * 16] = int8_t(zp - 128);
-        continue;
+    // (by channel group and pixel, on all cores: Depth-Anything's 32 x 308 x
+    // 308 took 4.5 ms on one)
+    const size_t G = size_t(T.c + 15) / 16;
+    cpu::parallelFor(int64_t(G * HW), [&](int64_t a, int64_t e) {
+      for (int64_t i = a; i < e; ++i) {
+        const size_t g = size_t(i) / HW, k = size_t(i) % HW;
+        int8_t* dst = raw + (g * HW + k) * 16;
+        for (int j = 0; j < 16; ++j) {
+          const int c = int(g) * 16 + j;
+          if (c >= T.c) {
+            dst[j] = int8_t(zp - 128);
+            continue;
+          }
+          // (rint: nearbyint's rounding, ties to even, as one instruction)
+          const int q = int(std::rint(X[size_t(c) * HW + k] * inv)) + zp;
+          dst[j] = int8_t(std::min(255, std::max(0, q)) - 128);
+        }
       }
-      const float* src = X + size_t(c) * HW;
-      for (size_t k = 0; k < HW; ++k) {
-        const int q = int(std::nearbyint(src[k] * inv)) + zp;
-        dst[k * 16] = int8_t(std::min(255, std::max(0, q)) - 128);
-      }
-    }
+    }, 4096);
     b->syncToDevice();
   };
 }

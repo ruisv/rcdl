@@ -124,6 +124,15 @@ class Pool {
       fn(0, n);
       return;
     }
+    // One job at a time: a caller that finds the pool busy runs its own
+    // inline (another thread's engine: the asynchronous video pipeline's
+    // stages each convert their tensors here, and a second job posted over
+    // the first crashed the workers; or a job started from inside a chunk).
+    std::unique_lock<std::mutex> job(job_m_, std::try_to_lock);
+    if (!job.owns_lock()) {
+      fn(0, n);
+      return;
+    }
     start();
     std::unique_lock<std::mutex> lk(m_);
     fn_ = &fn;
@@ -218,6 +227,7 @@ class Pool {
   int want_ = 4;
   std::vector<std::thread> threads_;
   std::mutex m_;
+  std::mutex job_m_;  // (held by the caller whose job the pool runs)
   std::condition_variable cv_, done_cv_;
   const std::function<void(int64_t, int64_t)>* fn_ = nullptr;
   int64_t n_ = 0, chunks_ = 0;

@@ -154,6 +154,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     0.938, pose 0.978 -> 0.992, seg 0.561 -> 0.585, the semantic one
     0.9963 -> 0.9989 (their worst outputs are class scores that stay near
     zero on the sample, where an int8 step is most of the value);
+  - a LayerNorm whose normalised value several affines read (Depth-Anything's
+    taps for its head: a block's norm1 and the shared final norm) as one
+    LayerNorm per affine, so each runs on the NPU with its own gamma and
+    beta; Relu(Relu(x)) as one. Depth-Anything (308): 71 CPU nodes -> 55;
   - (opt-in, `RNPU_BILINEAR=1`) a half-pixel linear Resize by an even
     factor as a nearest one, then a depthwise [1/2, 1, ..., 1, 1/2] / s
     filter down the columns and along the rows, with a factor on the first
@@ -224,12 +228,14 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   of Paraformer's encoder's 508 ms on one core and is 24 ms now. A profile
   (`npu_run --profile-all`) shows it on a line of its own.
 
-  The CPU fallbacks got faster too. A parallel job splits into four chunks
-  per worker, which claim them as they finish: a slow core (an A55, or an
-  A76 the governor has not clocked up) takes fewer. A linear Resize is two
-  passes (along the rows, then down the columns), and a pool window inside
-  the map skips the border checks (PP-LiteSeg's x8 output 12.5 -> 3.5 ms,
-  its 3 x 3 pools 9.7 -> 4-5 ms). Elementwise operators run on all cores
+  The CPU fallbacks got faster too. A channel tensor's conversion between
+  the CPU's float layout and the NPU's int8 one runs on all cores. A
+  parallel job splits into four chunks per worker, which claim them as they
+  finish: a slow core (an A55, or an A76 the governor has not clocked up)
+  takes fewer. A linear Resize is two passes (along the rows, then down
+  the columns), and a pool window inside the map skips the border checks
+  (PP-LiteSeg's x8 output 12.5 -> 3.5 ms, its 3 x 3 pools 9.7 -> 4-5 ms).
+  Elementwise operators run on all cores
   (a broadcast one over rows, each chunk starting from its own row), and a
   Concat or Split whose blocks are a few values (NeuFlow's coordinates: one
   value per row, 248K rows) copies them in a loop instead of a call per
@@ -260,6 +266,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - Matcha's decoder (512 frames) went from 4.1 s to 0.088 s, at cosine
     1.000000 against float, and its encoder runs in 15 ms; Vocos in 23 ms;
   - Real-ESRGAN fp16 is now one NPU submission.
+- **Fixed: the open backend's CPU pool took one job at a time without
+  saying so.** A second thread's job posted over a running one crashed its
+  workers (the asynchronous video pipeline's stages, once their tensor
+  conversions went to the pool). A caller that finds the pool busy runs its
+  job on its own thread.
 - **Fixed: an open-NPU convolution over the whole input's width writing
   fewer output columns** (a column band of factors per column) skipped no
   output columns at each line's end.
