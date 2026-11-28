@@ -103,6 +103,10 @@ struct DpuOpDesc {
   // BN's multiplier per channel (fp16 in memory; bn_cfg must leave the
   // multiplier on): a layer scale, a per-channel dequantization.
   std::vector<float> bn_mul_pc;
+  // ... or from a tensor bound at run time (bindChannelOperand: C fp16
+  // values in a row, a [1, C, 1, 1] NPU tensor's own layout): a squeeze-and-
+  // excitation's gate.
+  bool bn_mul_operand = false;
 };
 
 class DpuOp {
@@ -114,6 +118,7 @@ class DpuOp {
 
   void bindInput(const Buffer* buffer, size_t offset = 0);
   void bindOperand(const Buffer* buffer, size_t offset = 0);
+  void bindChannelOperand(const Buffer* buffer, size_t offset = 0);
   void bindOutput(const Buffer* buffer, size_t offset = 0);
   void run();
   size_t tensorBytes() const;

@@ -101,6 +101,16 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - a 1-D transposed convolution whose kernel passes its stride (Matcha's
     upsampler: kernel 4, stride 2, padding 1), in the NPU's deconvolution
     mode on one row with the padding as it is (`Conv2dDesc::deconv_h` = 1);
+  - a squeeze-and-excitation block (EdgeSAM's RepViT): the mean over a
+    map larger than 16 x 16 as means of 4 x 4 (depthwise, stride 4) down to
+    one window, and x times its gate per channel as one DPU task whose BN
+    stage reads the gate from its tensor (`DpuOpDesc::bn_mul_operand`,
+    `DpuOp::bindChannelOperand`). A ReduceMean over the two spatial axes is
+    a global average pool. EdgeSAM's encoder went from 183 CPU nodes in 59
+    segments to 9 in 2;
+  - the transpose of a CPU tensor only it reads into tokens (EdgeSAM's
+    decoder takes its image embedding [1, C, H, W] as [1, HW, C]) costs
+    nothing: the tensor goes to the NPU as it is;
   - a GELU, SiLU, Mish or HardSwish whose outputs pass what a lookup
     table holds in fp16 (NeuFlow's MLP, in the hundreds) as x times its
     gate: the gate, bounded by 1, from the table in an identity depthwise
@@ -158,7 +168,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     int8;
   - SigLIP went from 1.5 s to 0.12 s on one NPU core and 0.076 s on three
     (librknnrt's build: 0.18 s and 0.12 s);
-  - EdgeSAM's decoder went from 0.66 s to 0.084 s, and Paraformer's decoder
+  - EdgeSAM's encoder runs in 0.175 s, its decoder went from 0.66 s to
+    0.071 s, and Paraformer's decoder
     from 0.49 s to 0.063 s (0.047 s on three cores);
   - NeuFlow went from 1.39 s to 0.50 s, at cosine 0.99919 against float;
   - Depth-Anything (308x308, int8, `--int8-linear`) went from 3.3 s to

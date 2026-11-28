@@ -77,6 +77,7 @@ struct Model::Impl {
     std::unique_ptr<Upsample> up;
     std::unique_ptr<DpuOp> dpu;
     int in = -1, in2 = -1, out = -1;
+    bool dpu_channel_operand = false;  // NpuDpu: in2 is BN's per-channel multiplier
     // A product of two activations: the weights are [off, off + K*N) of CPU
     // tensor dyn_w ([K][N]), repacked before every run.
     int dyn_w = -1;
@@ -656,7 +657,13 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
         d.offset_pend = uint32_t(nv.getInt("offset_pend", 0));
         d.reduce = nv.getInt("reduce", 0) != 0;
         if (d.reduce) d.c = X.c;  // (the input's channels, reduced to one atom)
-        d.operand = L.in2 >= 0;
+        // The second input: the EW stage's operand, or (bn_mul_operand) the
+        // BN stage's multiplier per channel, a [1, C, 1, 1] fp16 tensor.
+        d.bn_mul_operand = nv.getInt("bn_mul_operand", 0) != 0;
+        d.operand = L.in2 >= 0 && !d.bn_mul_operand;
+        if (d.bn_mul_operand && (L.in2 < 0 || !p.npu[size_t(L.in2)].f16 || p.npu[size_t(L.in2)].c < d.c ||
+                                 p.npu[size_t(L.in2)].h * p.npu[size_t(L.in2)].w != 1))
+          fail("NpuDpu: a per-channel multiplier is an fp16 [1, C, 1, 1] tensor");
         d.bs_ow_cfg = uint32_t(nv.getInt("bs_ow_cfg", 0x2));
         if (nv.has("bn_mul_pc")) d.bn_mul_pc = nv["bn_mul_pc"].floats();
         // int8 on one side: a conversion between an int8 network and fp16.
@@ -665,8 +672,9 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
         if ((d.int8_in && d.int8_out) || (L.in2 >= 0 && !p.npu[size_t(L.in2)].f16) || (d.reduce && (d.int8_in || d.int8_out)))
           fail("NpuDpu: 16-bit tensors, or a conversion between int8 and fp16");
         L.dpu = std::make_unique<DpuOp>(dev, d, core);
-        for (int t : {L.in, L.in2})
-          if (t >= 0) require(t, L.dpu->tensorBytes());
+        require(L.in, L.dpu->tensorBytes());
+        if (L.in2 >= 0) require(L.in2, d.bn_mul_operand ? size_t((d.c + 7) / 8) * 16 : L.dpu->tensorBytes());
+        L.dpu_channel_operand = d.bn_mul_operand;
         require(L.out, L.dpu->outputBytes());
       } else if (op == "NpuUpsample") {
         UpsampleDesc d;
@@ -872,7 +880,10 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
       L.add->bindOutput(p.buf(L.out), p.offsetBytes(L.out));
     } else if (L.dpu) {
       L.dpu->bindInput(p.buf(L.in), p.offsetBytes(L.in));
-      if (L.in2 >= 0) L.dpu->bindOperand(p.buf(L.in2), p.offsetBytes(L.in2));
+      if (L.in2 >= 0 && L.dpu_channel_operand)
+        L.dpu->bindChannelOperand(p.buf(L.in2), p.offsetBytes(L.in2));
+      else if (L.in2 >= 0)
+        L.dpu->bindOperand(p.buf(L.in2), p.offsetBytes(L.in2));
       L.dpu->bindOutput(p.buf(L.out), p.offsetBytes(L.out));
     } else {
       L.up->bindInput(p.buf(L.in), p.offsetBytes(L.in));

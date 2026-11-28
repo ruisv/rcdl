@@ -176,6 +176,8 @@ def rows_chw(shape):
 
 def tchw(P, t):
     """The NPU (C, H, W) of tensor t as the plan holds it."""
+    if t in P.fold:
+        return P.fold[t]
     return rows_chw(P.g.shape[t]) if t in P.rows else chw(P.g.shape[t])
 
 
@@ -277,7 +279,8 @@ class Plan:
         self.views = Views()
         self.rows = set()         # tensors in the rows layout (linear layers on token sequences)
         self.f16s = {}            # fp16 tensors that hold values / scale (a lookup table's integers)
-        self.f16t = set()         # fp16 tensors of an int8 plan (an fp16 LayerNorm's output the CPU takes)
+        self.f16t = set()
+        self.fold = {}            # (C, H, W) of a channel tensor a token tensor aliases (pixels folded past 2047)         # fp16 tensors of an int8 plan (an fp16 LayerNorm's output the CPU takes)
 
     # -- quantization --------------------------------------------------------
     def q(self, t):
@@ -469,6 +472,46 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
         if n.inputs[0] in P.rows:  # token sequences: elementwise, the same layout out
             P.rows.update(m.outputs[0] for m in members)
         return True
+
+    def input_made(t):
+        """fp16: t a CPU tensor only this reads that is a map's pixels
+        flattened, [1, C, H W] from a Reshape / Flatten of [1, C, H, W]
+        (EdgeSAM's decoder makes its image embedding tokens): converted to the
+        NPU as it is (the conversion happens either way), its transpose costs
+        nothing. (A [1, T, C] token tensor transposed for a Conv1d is not
+        one.)"""
+        p = prod.get(t)
+        if not fp16 or t in g.consts or t in outputs or len(cons.get(t, [])) != 1 or npu_made(t) or \
+                p is None or p.op not in ("Reshape", "Flatten"):
+            return False
+        src, ts = g.shape.get(p.inputs[0], []), g.shape.get(t, [])
+        return len(src) == 4 and len(ts) == 3 and src[0] == 1 and ts[0] == 1 and src[1] == ts[1] and \
+            src[2] * src[3] == ts[2]
+
+    def reduce_hw(n):
+        """A ReduceMean over a map's two spatial axes, keeping them."""
+        r = len(g.shape.get(n.inputs[0], []))
+        axes = n.attr("axes", None)
+        if axes is None and len(n.inputs) > 1 and n.inputs[1] in g.consts:
+            axes = [int(v) for v in np.asarray(g.consts[n.inputs[1]]).reshape(-1)]
+        return r == 4 and axes is not None and sorted(a % 4 for a in axes) == [2, 3] and n.attr("keepdims", 1) == 1
+
+    def chan_mul(n):
+        """fp16: x [1, C, H, W] times g [1, C, 1, 1], both made on the NPU (a
+        squeeze-and-excitation's gate): one DPU task, BN multiplying by g read
+        from memory. True when taken."""
+        if not fp16 or n.op != "Mul" or len(n.inputs) != 2 or id(n) in taken or n.outputs[0] in outputs:
+            return False
+        for x, gt in ((n.inputs[0], n.inputs[1]), (n.inputs[1], n.inputs[0])):
+            xs, gs = g.shape.get(x), g.shape.get(gt)
+            if xs and gs and len(xs) == 4 and xs[0] == 1 and list(gs) == [1, xs[1], 1, 1] and npu_made(x) and \
+                    npu_made(gt) and is_act4(x) and x not in P.rows and g.shape.get(n.outputs[0]) == xs and \
+                    not P.views.find(P.resolve(gt))[1] and P.views.find(P.resolve(gt))[0] == P.resolve(gt):
+                take(Op("chmul", n, [n], [x, gt], n.outputs[0]))
+                if P.q(x)[0] != 1.0:
+                    P.f16s[n.outputs[0]] = P.q(x)[0]
+                return True
+        return False
 
     def npu_made(t):
         """Whether the NPU makes t (an NPU op's output, not a product of two
@@ -715,11 +758,22 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
             w = np.asarray(g.consts[n.inputs[1]]).T
             conv = dict(w=w.reshape(w.shape[0], w.shape[1], 1, 1), wname=None, b=None, kh=1, kw=1, sh=1, sw=1,
                         pads=[0, 0, 0, 0], dw=False, pix=False)
-        elif n.op == "GlobalAveragePool" and is_act4(n.inputs[0]):
+        elif (n.op == "GlobalAveragePool" or (n.op == "ReduceMean" and reduce_hw(n))) and is_act4(n.inputs[0]):
             C, H, W = chw(g.shape[n.inputs[0]])
             # The whole map in the buffer at once: a window of all H rows.
             if H <= 16 and W <= 16 and (C >= 2 or fp16) and fits_cbuf(C, W, H, W, 0, C, fp16, True):
                 conv = dict(gap=True, kh=H, kw=W, sh=1, sw=1, pads=[0, 0, 0, 0], dw=True, pix=False, b=None)
+            elif fp16 and C >= 2 and n.outputs[0] not in outputs:
+                # A larger map (EdgeSAM's squeeze-and-excitation over 256 x
+                # 256): means of 4 x 4 (depthwise, stride 4) until it is 16
+                # or less, then the whole map's.
+                stages, h, w = [], H, W
+                while (h > 16 or w > 16) and h % 4 == 0 and w % 4 == 0 and fits_cbuf(C, w, 4, 4, 4, C, True, True, H=h):
+                    stages.append((h, w))
+                    h, w = h // 4, w // 4
+                if stages and h <= 16 and w <= 16 and fits_cbuf(C, w, h, w, 0, C, True, True):
+                    take(Op("gapc", n, [n], [n.inputs[0]], n.outputs[0], stages=stages, last=(h, w)))
+                    continue
         if conv is None:
             continue
         if not conv.get("gap") and "w" in conv:
@@ -1237,7 +1291,7 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
             take(Op("conv", n, [n], [x], n.outputs[0], w=np.ones((1, C, 1, 1), np.float32), wname=None, b=None, kh=1,
                     kw=1, sh=1, sw=1, pads=[0, 0, 0, 0], dw=False, pix=False, act=ACT_NONE, relu=False, add=None,
                     ones=True))
-        elif n.op == "Transpose" and x in g.shape and g.shape[x][0] == 1 and npu_made(x) and \
+        elif n.op == "Transpose" and x in g.shape and g.shape[x][0] == 1 and (npu_made(x) or input_made(x)) and \
                 n.outputs[0] not in outputs and \
                 ((len(g.shape[x]) == 3 and list(n.attr("perm", [])) == [0, 2, 1]) or
                  (len(g.shape[x]) == 4 and list(n.attr("perm", [])) == ([0, 3, 1, 2] if x in P.rows else [0, 2, 3, 1]))):
@@ -1247,6 +1301,13 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
             y = n.outputs[0]
             same = rows_chw(g.shape[x]) == chw(g.shape[y]) if x in P.rows else \
                 chw(g.shape[x]) is not None and rows_chw(g.shape[y]) == chw(g.shape[x])
+            if not same and not npu_made(x) and x not in P.rows and chw(g.shape[x]) is not None and \
+                    len(g.shape[x]) == 3 and rows_chw(g.shape[y])[0] == chw(g.shape[x])[0] and \
+                    np.prod(rows_chw(g.shape[y])[1:]) == np.prod(chw(g.shape[x])[1:]):
+                # (the same pixels folded into rows past 2047: the input's
+                # NPU tensor takes the token tensor's shape)
+                P.fold[x] = rows_chw(g.shape[y])
+                same = True
             if same:
                 if x not in P.rows:
                     P.rows.add(y)
@@ -1272,7 +1333,7 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
         # x + a sin^2 once its per-channel multiply is there): until neither
         # takes more.
         for _ in range(4):
-            took = sum(1 for n in g.nodes if f16_binary(n))
+            took = sum(1 for n in g.nodes if f16_binary(n) or chan_mul(n))
             if not took:
                 break
             elementwise_pass()

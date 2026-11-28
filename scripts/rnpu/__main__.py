@@ -377,6 +377,38 @@ def emit(em, g, inputs, P=None, args_=None):
                 names[key] = nm
             for opn, ins, out, attrs in steps:
                 em.node(opn, [names[i] for i in ins], [names[out]], **attrs)
+        elif op.kind == "gapc":
+            # A large map's mean: means of 4 x 4 (depthwise, stride 4), then
+            # the whole remaining map's.
+            src = need_npu(op.ins[0])
+            C = int(g.shape[op.ins[0]][1])
+            cur = op.ins[0]
+            for k, (h, w) in enumerate(op.stages):
+                nm = f"{op.out}:gap{k}"
+                g.shape[nm] = [1, C, h // 4, w // 4]
+                sop = npum.Op("conv", None, [], [cur], nm, w=np.full((C, 1, 4, 4), 1.0 / 16.0, np.float32), wname=None,
+                              b=None, kh=4, kw=4, sh=4, sw=4, pads=[0, 0, 0, 0], dw=True, pix=False,
+                              act=npum.ACT_NONE, relu=False, add=None, prelu=None, lut_step=None)
+                em.node("NpuConv", [], [], **npum.conv_attrs_f16(P, sop))
+                em.nodes[-1]["in"] = [em.ids[src if k == 0 else npu_entry(cur)]]
+                em.nodes[-1]["out"] = [em.ids[made_npu(nm)]]
+                cur = nm
+            h, w = op.last
+            lop = npum.Op("conv", None, [], [cur], op.out, gap=True, kh=h, kw=w, sh=1, sw=1, pads=[0, 0, 0, 0],
+                          dw=True, pix=False, b=None, act=npum.ACT_NONE, relu=False, add=None, prelu=None,
+                          lut_step=None)
+            em.node("NpuConv", [], [], **npum.conv_attrs_f16(P, lop))
+            em.nodes[-1]["in"] = [em.ids[npu_entry(cur)]]
+            em.nodes[-1]["out"] = [em.ids[made_npu(op.out)]]
+        elif op.kind == "chmul":
+            # x times a per-channel gate on the NPU: BS by the gate's unit,
+            # BN by the gate per channel, read from its tensor.
+            x, gt = need_npu(op.ins[0]), need_npu(op.ins[1])
+            sg = float(P.q(op.ins[1])[0])
+            em.node("NpuDpu", [x, gt], [made_npu(op.out)], data_format=0x48000002, rdma_mode=0x17849,
+                    bs_cfg=0x42 if sg != 1.0 else 0x53, bs_alu=0,
+                    bs_mul=(int(np.float16(sg).view(np.uint16)) << 16) if sg != 1.0 else 0, bn_cfg=0x42, bn_alu=0,
+                    bn_mul=0, bn_mul_operand=1, ew_cfg=0x383, out_scale=0x10001)
         elif op.kind == "gated":
             # x g(x), g bounded by 1 (a GELU whose outputs pass a table's
             # reach): g by the table in an identity depthwise convolution,

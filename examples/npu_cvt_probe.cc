@@ -8,7 +8,8 @@
 //                                        128 - zp (an int32) to the stored q - 128
 //   fp16 -> int8:  q = round(x / s) + zp BS * (1 / s), BN + (zp - 128); two
 //                                        fp16 surfaces combined into one int8
-//   x * m[c] + e:  fp16, BN's multiplier per channel from memory, EW's sum
+//   x * m[c] + e:  fp16, BN's multiplier per channel from memory (constant,
+//                  or a tensor bound at run time), EW's sum
 //
 //   npu_cvt_probe [--core N] [--c C --h H --w W]
 #include <algorithm>
@@ -117,8 +118,9 @@ bool toInt8Case(const Device& dev, int C, int H, int W, int core) {
   return bad == 0;
 }
 
-// fp16: y = x * m[c] + e.
-bool perChannelCase(const Device& dev, int C, int H, int W, int core) {
+// fp16: y = x * m[c] + e, m constant (bn_mul_pc) or a tensor bound at run
+// time (bn_mul_operand: a squeeze-and-excitation's gate, C fp16 in a row).
+bool perChannelCase(const Device& dev, int C, int H, int W, int core, bool bound = false) {
   DpuOpDesc d;
   d.c = C, d.h = H, d.w = W;
   d.bn_cfg = 0x42;  // multiplier only
@@ -126,8 +128,17 @@ bool perChannelCase(const Device& dev, int C, int H, int W, int core) {
   d.operand = true;
   std::mt19937 rng(11 + C);
   std::normal_distribution<float> nd(0.f, 2.f);
-  for (int c = 0; c < C; ++c) d.bn_mul_pc.push_back(fromHalf(toHalf(nd(rng) * 0.2f)));
+  std::vector<float> m;
+  for (int c = 0; c < C; ++c) m.push_back(fromHalf(toHalf(nd(rng) * 0.2f)));
+  if (bound)
+    d.bn_mul_operand = true;
+  else
+    d.bn_mul_pc = m;
   DpuOp op(dev, d, core);
+  Buffer mb(dev, size_t((C + 7) / 8) * 16 + 4096, Buffer::kCacheable, coreMaskOf(core));
+  for (int c = 0; c < C; ++c) mb.as<uint16_t>()[c] = toHalf(m[size_t(c)]);
+  mb.syncToDevice();
+  if (bound) op.bindChannelOperand(&mb);
   Buffer in(dev, op.tensorBytes() + 4096, Buffer::kCacheable, coreMaskOf(core));
   Buffer e(dev, op.tensorBytes() + 4096, Buffer::kCacheable, coreMaskOf(core));
   Buffer out(dev, op.outputBytes() + 4096, Buffer::kCacheable, coreMaskOf(core));
@@ -138,7 +149,7 @@ bool perChannelCase(const Device& dev, int C, int H, int W, int core) {
     for (size_t k = 0; k < HW; ++k) {
       const size_t at = (size_t(c / 8) * HW + k) * 8 + c % 8;
       const float x = fromHalf(xp[at] = toHalf(nd(rng))), v = fromHalf(ep[at] = toHalf(nd(rng)));
-      want[c * HW + k] = x * d.bn_mul_pc[size_t(c)] + v;
+      want[c * HW + k] = x * m[size_t(c)] + v;
     }
   in.syncToDevice();
   e.syncToDevice();
@@ -154,7 +165,8 @@ bool perChannelCase(const Device& dev, int C, int H, int W, int core) {
       const float got = fromHalf(o[(size_t(c / 8) * HW + k) * 8 + c % 8]), w = want[c * HW + k];
       bad += std::fabs(got - w) > 2e-3f * (1.f + std::fabs(w));
     }
-  std::printf("x * m[c] + e  C %4d %3dx%-4d: %d off  %s\n", C, H, W, bad, bad ? "FAIL" : "PASS");
+  std::printf("x * m[c] + e  C %4d %3dx%-4d %s: %d off  %s\n", C, H, W, bound ? "bound" : "const", bad,
+              bad ? "FAIL" : "PASS");
   return bad == 0;
 }
 
@@ -183,10 +195,13 @@ int main(int argc, char** argv) {
       } catch (const std::exception& e) {
         std::printf("fp16 -> int8  C %d ERROR %s\n", C, e.what());
       }
-      try {
-        ok += perChannelCase(dev, C, H, W, core);
-      } catch (const std::exception& e) {
-        std::printf("x * m[c] + e  C %d ERROR %s\n", C, e.what());
+      for (bool bound : {false, true}) {
+        n += bound;
+        try {
+          ok += perChannelCase(dev, C, H, W, core, bound);
+        } catch (const std::exception& e) {
+          std::printf("x * m[c] + e  C %d ERROR %s\n", C, e.what());
+        }
       }
     }
     std::printf("%d/%d passed\n", ok, n);

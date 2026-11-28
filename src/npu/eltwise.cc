@@ -421,7 +421,7 @@ struct DpuOp::Impl {
   int core = 0;
   uint32_t mask = 1;
   std::unique_ptr<Buffer> a, b, out;
-  Binding ba, bb, bo;
+  Binding ba, bb, bo, bc;  // (bc: the per-channel operand, bn_mul_operand)
   detail::Chain chain;
   detail::ConstSlice pc;  // bn_mul_pc as fp16
   double last_us = 0;
@@ -502,10 +502,11 @@ struct DpuOp::Impl {
       j.bs_ow_cfg = d.bs_ow_cfg;
       j.brdma_cfg = d.brdma_cfg;
       j.nrdma_cfg = d.nrdma_cfg;
-      if (pc) {
+      if (pc || d.bn_mul_operand) {
         // BN multiplies by a value per channel, fp16 from memory (NRDMA; the
         // fp16 PReLU's slopes are read the same way)
-        j.bn_base = pc.dmaAddr();
+        static const std::unique_ptr<Buffer> none;
+        j.bn_base = d.bn_mul_operand ? bc.addr(none) : pc.dmaAddr();
         j.bn_mul |= DPU_BN_MUL_CFG_BN_MUL_SRC(1);
         if (!d.nrdma_cfg) j.nrdma_cfg = DPU_RDMA_RDMA_NRDMA_CFG_NRDMA_DATA_USE(4);  // (measured: 1, 2, 3 hang)
       }
@@ -590,6 +591,12 @@ void DpuOp::bindOperand(const Buffer* buffer, size_t offset) {
   p_->bb = {buffer, buffer ? offset : 0};
   p_->compile();
 }
+void DpuOp::bindChannelOperand(const Buffer* buffer, size_t offset) {
+  if (!p_->d.bn_mul_operand) fail("DpuOp: no per-channel operand to bind");
+  checkBind(buffer, offset, size_t(divUp(unsigned(p_->d.c), 8u)) * 16, "channel operand");
+  p_->bc = {buffer, buffer ? offset : 0};
+  p_->compile();
+}
 void DpuOp::bindOutput(const Buffer* buffer, size_t offset) {
   checkBind(buffer, offset, p_->outBytes(), "output");
   p_->bo = {buffer, buffer ? offset : 0};
@@ -597,7 +604,8 @@ void DpuOp::bindOutput(const Buffer* buffer, size_t offset) {
 }
 void DpuOp::run() {
   Impl& p = *p_;
-  if (!p.ba.buf || (p.d.operand && !p.bb.buf) || !p.bo.buf) fail("DpuOp: bind its tensors before running it");
+  if (!p.ba.buf || (p.d.operand && !p.bb.buf) || (p.d.bn_mul_operand && !p.bc.buf) || !p.bo.buf)
+    fail("DpuOp: bind its tensors before running it");
   if (p.dirty) p.build();
   p.last_us = runTimed(p.dev, p.chain, p.core);
   p.bo.buf->syncFromDevice();
