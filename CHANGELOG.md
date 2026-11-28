@@ -514,6 +514,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   formula.
 
 ### Fixed
+- **`TextToSpeech` looped forever on a NaN sample.** Its pause shortening
+  scanned for quiet samples with comparisons that a NaN fails both ways, so
+  it never moved past one. A sample that is not provably quiet now counts as
+  sound.
 - **Open NPU backend: an image whose rows are not whole 16-byte cells read
   its rows shifted past the first row task** (518 RGB pixels: 1554 bytes per
   row, the second task starting at row 42). A task's input address must be
