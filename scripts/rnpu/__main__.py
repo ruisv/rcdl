@@ -377,6 +377,28 @@ def emit(em, g, inputs, P=None, args_=None):
                 names[key] = nm
             for opn, ins, out, attrs in steps:
                 em.node(opn, [names[i] for i in ins], [names[out]], **attrs)
+        elif op.kind == "gated":
+            # x g(x), g bounded by 1 (a GELU whose outputs pass a table's
+            # reach): g by the table in an identity depthwise convolution,
+            # then times its step and times x on the DPU (EW product).
+            x = need_npu(op.ins[0])
+            C, th, tw = npum.tchw(P, P.resolve(op.ins[0]))
+            gname = op.out + ":gate"
+            step = 2.0 ** -13  # (g at most 1: 8192 steps)
+            g.shape[gname] = list(g.shape[op.ins[0]])
+            if op.ins[0] in P.rows:
+                P.rows.add(gname)
+            P.f16s[gname] = step
+            gop = npum.Op("conv", None, [], [op.ins[0]], gname, w=np.ones((C, 1, 1, 1), np.float32), wname=None,
+                          b=None, kh=1, kw=1, sh=1, sw=1, pads=[0, 0, 0, 0], dw=True, pix=False,
+                          act=npum.ACT_TABLE, table=op.gate, act_a=0.0, act_b=0.0, relu=False, add=None,
+                          prelu=None, lut_step=step)
+            em.node("NpuConv", [], [], **npum.conv_attrs_f16(P, gop))
+            em.nodes[-1]["in"] = [em.ids[x]]
+            em.nodes[-1]["out"] = [em.ids[made_npu(gname)]]
+            em.node("NpuDpu", [npu_entry(gname), x], [made_npu(op.out)], data_format=0x48000002, rdma_mode=0x17849,
+                    bs_cfg=0x42, bs_alu=0, bs_mul=int(np.float16(step).view(np.uint16)) << 16, bn_cfg=0x53, bn_alu=0,
+                    bn_mul=0, ew_cfg=0x108003c4, out_scale=0x10001)
         elif op.kind == "stream_add":
             # x + ls s (q - zp): the int8 f(x) to fp16 integers (q - zp), then
             # times the layer scale ls and its step s per channel (BN, fp16

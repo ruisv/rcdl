@@ -101,6 +101,13 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - a 1-D transposed convolution whose kernel passes its stride (Matcha's
     upsampler: kernel 4, stride 2, padding 1), in the NPU's deconvolution
     mode on one row with the padding as it is (`Conv2dDesc::deconv_h` = 1);
+  - a GELU, SiLU, Mish or HardSwish whose outputs pass what a lookup
+    table holds in fp16 (NeuFlow's MLP, in the hundreds) as x times its
+    gate: the gate, bounded by 1, from the table in an identity depthwise
+    convolution, then times x on the DPU, in real units;
+  - fp16 operators on a batch also unroll a MatMul by constant weights and a
+    Reshape that keeps the batch as its first axis, so NeuFlow's
+    cross-attention MLP runs per frame on the NPU;
   - a per-pixel mask on a channel-first tensor ([1, C, T] by [1, 1, T]),
     like the per-token one; a token tensor times or plus a constant per
     feature; a Reshape between two shapes of one token tensor ([M, K] and
@@ -153,7 +160,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     (librknnrt's build: 0.18 s and 0.12 s);
   - EdgeSAM's decoder went from 0.66 s to 0.084 s, and Paraformer's decoder
     from 0.49 s to 0.063 s (0.047 s on three cores);
-  - NeuFlow went from 1.39 s to 0.52 s;
+  - NeuFlow went from 1.39 s to 0.50 s, at cosine 0.99919 against float;
   - Depth-Anything (308x308, int8, `--int8-linear`) went from 3.3 s to
     0.125 s on one core, at cosine 0.9998 against float (librknnrt's build:
     0.995);

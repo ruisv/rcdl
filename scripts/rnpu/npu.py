@@ -37,6 +37,27 @@ _TABLE_BINARY = {"Add": np.add, "Sub": np.subtract, "Mul": np.multiply, "Div": n
                  "Max": np.maximum, "Min": np.minimum}
 
 
+def gate_values(act, a=0.0):
+    """x f(x) = x g(x) with g bounded by [0, 1] (GELU, SiLU, Mish, HardSwish):
+    g at the table's points -8 + k / 64 (flat past them), or None."""
+    u = -8.0 + np.arange(1025) / 64.0
+    if act == ACT_GELU:
+        if a == 1.0:  # the tanh form
+            v = 0.5 * (1.0 + np.tanh(0.7978845608028654 * (u + 0.044715 * u ** 3)))
+        else:
+            import math
+            v = np.array([0.5 * (1.0 + math.erf(t / math.sqrt(2.0))) for t in u])
+    elif act == ACT_SILU:
+        v = 1.0 / (1.0 + np.exp(-u))
+    elif act == ACT_MISH:
+        v = np.tanh(np.logaddexp(0.0, u))
+    elif act == ACT_HARDSWISH:
+        v = np.clip(u / 6.0 + 0.5, 0.0, 1.0)
+    else:
+        return None
+    return [float(t) for t in v]
+
+
 def table_eval(g, nodes, t, y, v):
     """The chain `nodes` (in order) from tensor t to y, run on the values v."""
     env = {t: np.asarray(v, np.float64)}
@@ -1087,6 +1108,14 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
                 act, a, bb = la
                 step = lut_step(act, n.outputs[0])
                 if fp16 and act not in (ACT_RELU, ACT_LEAKY) and step is None:
+                    # Past the table's reach (its integers would pass fp16:
+                    # NeuFlow's MLP GELU in the hundreds): x times its gate,
+                    # bounded by 1, in real units.
+                    gv = gate_values(act, a)
+                    if gv is not None and P.q(x)[0] == 1.0:
+                        take(Op("gated", n, [n], [x], n.outputs[0], gate=gv))
+                        if xr is not None:
+                            P.rows.add(n.outputs[0])
                     continue
                 if step is not None:
                     P.f16s[n.outputs[0]] = step

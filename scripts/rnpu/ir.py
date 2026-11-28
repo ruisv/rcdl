@@ -844,7 +844,7 @@ def _layernorm_chain(g, div, prod, cons, cval, only):
 _BATCH_FREE = {"Conv", "ConvTranspose", "Relu", "LeakyRelu", "PRelu", "Sigmoid", "Tanh", "HardSwish", "HardSigmoid",
                "Gelu", "Mish", "Clip", "Elu", "Softplus", "BatchNormalization", "MaxPool", "AveragePool",
                "GlobalAveragePool", "Add", "Sub", "Mul", "Div", "Concat", "Split", "Pad", "Exp", "Sqrt", "Neg", "Abs",
-               "Resize", "Softmax", "LayerNormalization", "Transpose"}
+               "Resize", "Softmax", "LayerNormalization", "Transpose", "MatMul", "Reshape"}
 
 
 def unroll_batch(g):
@@ -882,6 +882,15 @@ def unroll_batch(g):
             pads = list(n.attr("pads", [])) if len(n.inputs) < 2 or not n.inputs[1] else \
                 [int(v) for v in np.asarray(g.consts.get(n.inputs[1], [1])).reshape(-1)]
             if not pads or pads[0] or pads[len(pads) // 2]:
+                return 0
+        if n.op == "MatMul" and (len(n.inputs) < 2 or n.inputs[1] not in g.consts or
+                                 np.ndim(g.consts[n.inputs[1]]) != 2):
+            return 0  # (by constant weights only: each element times the same matrix)
+        if n.op == "Reshape":
+            # (the batch kept as the first axis, the rest from a constant shape)
+            if len(n.inputs) < 2 or n.inputs[1] not in g.consts or n.attr("allowzero", 0):
+                return 0
+            if list(g.shape[n.outputs[0]][:1]) != [B] or list(g.shape[n.inputs[0]][:1]) != [B]:
                 return 0
         if n.op == "Resize":
             ins = list(n.inputs) + [""] * 4
@@ -942,6 +951,11 @@ def unroll_batch(g):
                 bins[3] = nm
             if n.op == "Split" and len(bins) > 1 and bins[1] and bins[1] in g.consts:
                 pass  # sizes along another axis: unchanged
+            if n.op == "Reshape":  # the shape of one element
+                nm = g.fresh(f"{bins[1]}#1")
+                g.consts[nm] = np.asarray([1] + list(g.shape[n.outputs[0]][1:]), np.int64)
+                g.shape[nm] = [len(g.shape[n.outputs[0]])]
+                bins[1] = nm
             nodes.append(Node(n.op, bins, [o[b] for o in outs], dict(n.attrs), f"{n.name}#b{b}", n.domain))
     if not changed:
         return
