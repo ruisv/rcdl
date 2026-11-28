@@ -254,7 +254,9 @@ def emit(em, g, inputs, P=None, args_=None):
                 in_q = P.q(op.ins[0])
             if op.add:
                 ins.append(need_npu(op.add))
-            s2d = npum.space_to_depth(P, op, in_q) if op.pix and not args_.no_s2d else None
+            s2d = npum.space_to_depth(P, op, in_q) if op.pix and (not args_.no_s2d or op.sh > 7) else None
+            if s2d is None and op.sh > 7:
+                die(f"{op.out}: a stride-{op.sh} convolution without its space-to-depth rewrite")
             if s2d is not None:
                 copy, main, shape = s2d
                 mid = op.ins[0] + ":s2d"

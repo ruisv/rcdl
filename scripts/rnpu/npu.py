@@ -455,10 +455,17 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
                 dil, st, pads = [1] + list(dil), [1] + list(st), [0, pads[0], 0, pads[1]]
             if n.attr("auto_pad", "NOTSET") not in ("NOTSET", "VALID"):
                 pads = None
-            ok = (grp == 1 or dw) and list(dil) == [1, 1] and 1 <= kh <= 16 and 1 <= kw <= 16 and \
-                max(st) <= 7 and pads is not None and max(pads) <= 15 and g.shape[n.inputs[0]][0] == 1 and \
-                fits_cbuf(C, chw(g.shape[n.inputs[0]])[2], kh, kw, st[0], O, fp16, dw, H=chw(g.shape[n.inputs[0]])[1])
             pix = n.inputs[0] == pixel_input and C == 3 and not dw
+            # A ViT's patch embedding on the image (kernel == stride, even,
+            # past the NPU's 7: Depth-Anything's 14): space_to_depth's 2x2
+            # copy, then kernel and stride halved over 4C channels.
+            Hi, Wi = chw(g.shape[n.inputs[0]])[1:]
+            patch = pix and not fp16 and kh == kw == st[0] == st[1] and 7 < kh <= 14 and kh % 2 == 0 and \
+                pads is not None and not any(pads) and Hi % kh == 0 and Wi % kw == 0 and \
+                fits_cbuf(4 * C, Wi // 2, kh // 2, kw // 2, st[0] // 2, O, False, False, H=Hi // 2)
+            ok = (grp == 1 or dw) and list(dil) == [1, 1] and 1 <= kh <= 16 and 1 <= kw <= 16 and \
+                (patch or (max(st) <= 7 and fits_cbuf(C, Wi, kh, kw, st[0], O, fp16, dw, H=Hi))) and \
+                pads is not None and max(pads) <= 15 and g.shape[n.inputs[0]][0] == 1
             if ok and (C >= 2 or pix or fp16):
                 b = g.consts[n.inputs[2]] if len(n.inputs) > 2 and n.inputs[2] else None
                 conv = dict(w=w, wname=n.inputs[1], b=b, kh=kh, kw=kw, sh=st[0], sw=st[1], pads=list(pads),
@@ -1613,9 +1620,13 @@ def space_to_depth(P, op, in_q):
     None when the rewrite does not apply.
     """
     g = P.g
-    if not op.pix or op.dw or op.kh != op.kw or op.sh != 2 or op.sw != 2 or op.kh < 5 or op.add is not None or \
-            getattr(op, "gap", False):
+    # (a stride 2s with s up to 7, kernel == stride: a patch embedding, the
+    # second convolution of stride s)
+    patch = op.kh == op.kw == op.sh == op.sw and op.sh % 2 == 0 and 2 < op.sh <= 14 and not any(op.pads)
+    if not op.pix or op.dw or op.kh != op.kw or op.sh != op.sw or op.add is not None or getattr(op, "gap", False) or \
+            not (patch or (op.sh == 2 and op.kh >= 5)):
         return None
+    s2 = op.sh // 2
     C, H, W = chw(g.shape[op.ins[0]])
     _, OH, OW = chw(g.shape[op.out])
     O = op.w.shape[0]
@@ -1624,7 +1635,7 @@ def space_to_depth(P, op, in_q):
     cpt, cpl, bpt, bpl = pt % 2, pl % 2, pt // 2, pl // 2
     Hb, Wb = (H + cpt + 1) // 2, (W + cpl + 1) // 2
     pb, pr = 2 * Hb - H - cpt, 2 * Wb - W - cpl
-    bpb, bpr = OH + kb - 1 - bpt - Hb, OW + kb - 1 - bpl - Wb
+    bpb, bpr = (OH - 1) * s2 + kb - bpt - Hb, (OW - 1) * s2 + kb - bpl - Wb
     if bpb < 0 or bpr < 0 or bpb > 15 or bpr > 15:
         return None
     cq = np.zeros((4 * C, C, 2, 2), np.int16)
@@ -1649,7 +1660,7 @@ def space_to_depth(P, op, in_q):
     xs = in_q[0]
     bias = np.zeros(O, np.int64) if op.b is None else \
         np.round(np.asarray(op.b, np.float64).reshape(-1) / (xs * s)).astype(np.int64)
-    main = dict(C=4 * C, H=Hb, W=Wb, OC=O, k=kb, stride=1, pads=[bpt, bpl, bpb, bpr], q=q2, s=s,
+    main = dict(C=4 * C, H=Hb, W=Wb, OC=O, k=kb, stride=s2, pads=[bpt, bpl, bpb, bpr], q=q2, s=s,
                 bias=bias.astype(np.int32), relu=op.relu, act=op.act)
     return copy, main, [1, 4 * C, Hb, Wb]
 

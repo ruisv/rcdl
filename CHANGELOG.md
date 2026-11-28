@@ -84,6 +84,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     place like separate Q, K and V ones, so none of those nodes run. In
     Depth-Anything the CPU's share went from 458 nodes to 81: no LayerNorm,
     Gather or residual sum is left, and 41 conversions remain of 237.
+  - a ViT's patch embedding on the image (kernel == stride, past the NPU's
+    stride of 7: Depth-Anything's 14x14): the space-to-depth stem's 2x2
+    copy into 12 channels, then a 7x7 stride-7 convolution with the weights
+    rearranged.
 
   Multiplications by all-ones constants and additions of all-zeros ones (a
   fixed-length export's masks) are folded away.
@@ -122,8 +126,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     from 0.49 s to 0.097 s;
   - NeuFlow went from 1.39 s to 0.52 s;
   - Depth-Anything (308x308, int8, `--int8-linear`) went from 3.3 s to
-    0.155 s on one core and 0.14 s on three, at cosine 0.9998 against float
-    (librknnrt's build: 0.995);
+    0.14 s on one core, at cosine 0.9998 against float (librknnrt's build:
+    0.995);
   - Paraformer's encoder (400 frames) went from 4.6 s to 0.51 s on one core
     and 0.36 s on three (librknnrt's build: 0.46 s and 0.40 s);
   - Real-ESRGAN fp16 is now one NPU submission.
