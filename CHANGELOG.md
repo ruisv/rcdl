@@ -138,6 +138,12 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     multipliers per channel. PP-LiteSeg's backbone and pooling pyramid run
     on the NPU: 62 -> 19 ms with the CPU changes below, at cosine 0.99622
     against float (0.99611 before);
+  - in int8, a per-channel or scalar scale and the constant added after it
+    (PP-LCNetV3's learnable affine blocks, w x + b) alone, as a depthwise
+    1 x 1 convolution, when an NPU op makes its input and NPU ops read its
+    output: the CPU's round trip quantizes at the same two places, so the
+    results are identical, without the two conversions. PP-OCRv4 / v5's
+    detectors: 33 NPU segments -> 18, 70 -> 41 ms;
   - (opt-in, `RNPU_BILINEAR=1`) a half-pixel linear Resize by an even
     factor as a nearest one, then a depthwise [1/2, 1, ..., 1, 1/2] / s
     filter down the columns and along the rows, with a factor on the first

@@ -1293,9 +1293,29 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
                         relu=act == ACT_RELU, add=None, act_a=a, act_b=bb, **conv)
                 take(op)
             else:
-                op = fused_conv(n, [n], n.outputs[0], conv, x)
+                members, out = [n], n.outputs[0]
+                # int8: a scale and the constant added after it (PP-LCNetV3's
+                # learnable affine blocks, w x + b, scalars) are one op
+                cs = cons.get(out, [])
+                if not fp16 and n.op == "Mul" and b is None and xr is None and out not in outputs and len(cs) == 1 and \
+                        cs[0].op == "Add" and id(cs[0]) not in taken and len(cs[0].inputs) == 2 and \
+                        g.shape.get(cs[0].outputs[0]) == g.shape[x]:
+                    oth = [i for i in cs[0].inputs if i != out]
+                    v = ir_per_channel(g, oth[0], C) if len(oth) == 1 and g.is_const(oth[0]) else None
+                    if v is not None:
+                        conv["b"] = np.asarray(v, np.float32)
+                        members.append(cs[0])
+                        out = cs[0].outputs[0]
+                op = fused_conv(n, members, out, conv, x)
                 if not fp16 and op.act == ACT_NONE and not op.relu and not op.prelu:
-                    continue  # (int8: only with the activation after it, see below)
+                    # int8: alone, only between two NPU ops (its input made
+                    # there, all its readers there): the CPU's round trip
+                    # would quantize once too, after it (PP-LCNetV3's affine
+                    # blocks: PP-OCRv4 / v5's detectors). Else with the
+                    # activation after it, see below.
+                    rd = cons.get(op.out, [])
+                    if op.out in outputs or not rd or not all(id(c) in taken for c in rd):
+                        continue
                 take(op)
             if xr is not None:
                 P.rows.add(P.ops[-1].out)
