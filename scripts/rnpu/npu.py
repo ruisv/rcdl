@@ -202,6 +202,7 @@ class Plan:
         self.views = Views()
         self.rows = set()         # tensors in the rows layout (linear layers on token sequences)
         self.f16s = {}            # fp16 tensors that hold values / scale (a lookup table's integers)
+        self.f16t = set()         # fp16 tensors of an int8 plan (an fp16 LayerNorm's output the CPU takes)
 
     # -- quantization --------------------------------------------------------
     def q(self, t):
@@ -534,16 +535,21 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
     # LayerNorm over a token sequence's channels (fp16), as the vendor
     # runtime runs it (layernorm_steps): before the linear layers, so they
     # take its output in the rows layout.
-    for n in g.nodes if fp16 and not os.environ.get("RNPU_CPU_LAYERNORM") else []:  # (a debugging switch)
+    for n in g.nodes if (fp16 or int8_linear) and not os.environ.get("RNPU_CPU_LAYERNORM") else []:  # (debug switch)
         if id(n) in taken or n.op != "LayerNormalization" or len(n.inputs) < 2:
             continue
         x, y = n.inputs[0], n.outputs[0]
+        # int8 (--int8-linear): the fp16 LayerNorm (layernorm_steps) between
+        # int8 tensors: its input as fp16 (uploaded so from the CPU, or the
+        # NPU's integers converted), its output converted to int8.
+        if not fp16 and not P.has_q(y):
+            continue
         xs = g.shape.get(x)
         if not xs or len(xs) < 2 or x in g.consts or int(n.attr("axis", -1)) % len(xs) != len(xs) - 1:
             continue
         K, M = int(xs[-1]), int(np.prod(xs[:-1]))
         hw = tokens_hw(M)
-        if K < 8 or K > 8191 or hw is None or (npu_made(x) and x not in P.rows) or P.q(x)[0] != 1.0 or \
+        if K < 8 or K > 8191 or hw is None or (npu_made(x) and x not in P.rows) or (fp16 and P.q(x)[0] != 1.0) or \
                 (big and (x in big or y in big)) or not g.is_const(n.inputs[1]) or \
                 (len(n.inputs) > 2 and n.inputs[2] and not g.is_const(n.inputs[2])) or \
                 not fits_cbuf(K, hw[1], 1, 1, 1, 16, True, False, H=hw[0]) or \
@@ -554,9 +560,14 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
             if len(n.inputs) > 2 and n.inputs[2] else None
         P.rows.update((x, y))
         _, H, W = tchw(P, x) if not npu_made(x) or x in P.rows else (K, hw[0], hw[1])
-        take(Op("ln", n, [n], [x], y, K=K, M=M, H=H, W=W, eps=float(n.attr("epsilon", 1e-5)), gamma=gamma,
-                beta=beta, wide=ln_wide(x, eps=float(n.attr("epsilon", 1e-5))),
-                amax=float((amax or {}).get(x, 100.0))))
+        eps = float(n.attr("epsilon", 1e-5))
+        # int8: an fp16 residual stream (stream_add, planned later) as it is,
+        # else the CPU's float uploaded as fp16 or the NPU's int8 converted.
+        int8 = None if fp16 else "npu" if npu_made(x) else "cpu"
+        if int8 == "npu" and not P.has_q(x):
+            continue
+        take(Op("ln", n, [n], [x], y, K=K, M=M, H=H, W=W, eps=eps, gamma=gamma, beta=beta,
+                wide=True if int8 else ln_wide(x, eps=eps), amax=float((amax or {}).get(x, 100.0)), int8=int8))
 
     # Linear layers on token sequences (transformers, speech): an activation
     # [..., M, K] times constant weights [K, N] (MatMul, Gemm) is a 1x1
@@ -570,7 +581,7 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
         if lin is None:
             att = _attention(g, n, cons, lambda t: _cval(g, t)) if npu_attention else None
             hv = None
-            if att is not None and fp16 and not os.environ.get("RNPU_ATTENTION_CPU_HEADS"):  # (fp16 views; a debugging switch)
+            if att is not None and (fp16 or int8_linear) and not os.environ.get("RNPU_ATTENTION_CPU_HEADS"):  # (debug switch)
                 members, scale, mm1, mm2, bias = att
                 H, Mq, D, Nk, Dv = mm1["batch"], mm1["M"], mm1["K"], mm1["N"], mm2["N"]
                 q = _heads_source(g, prod, cons, n.inputs[0])
@@ -585,6 +596,11 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
                     t1[0].outputs[0] not in outputs and len(t2) == 1 and t2[0].op == "Reshape" and \
                     g.shape.get(t2[0].outputs[0], [0])[-1] == H * Dv and \
                     int(np.prod(g.shape[t2[0].outputs[0]][:-1])) == Mq
+                # int8: Q converted to fp16 from its int8 channels (a 16-channel
+                # boundary), the merged heads back to int8 in its quantization.
+                if ok and not fp16:
+                    ok = P.has_q(q[0]) and P.has_q(t2[0].outputs[0]) and \
+                        (P.views.find(P.resolve(q[0]))[1] + q[1]) % 16 == 0 and (H * D) % 16 == 0
                 if ok:
                     extra = q[3] + kk[3] + vv[3] + [t1[0], t2[0]]
                     if not any(id(m) in taken for m in members + extra):
@@ -627,6 +643,22 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
                 b = bv if b is None else b + bv
                 members.append(cs[0])
                 out = cs[0].outputs[0]
+        # fp16: a constant per-channel multiply after it (a ViT's layer
+        # scale) folds into its weights and bias. (Not in int8: the channels
+        # it makes small would share the others' quantization step;
+        # stream_add applies it in fp16.)
+        cs = cons.get(out, [])
+        if fp16 and out not in outputs and len(cs) == 1 and cs[0].op == "Mul" and id(cs[0]) not in taken:
+            other = [i for i in cs[0].inputs if i != out]
+            ls = np.broadcast_to(np.asarray(g.consts[other[0]], np.float64).reshape(-1), (N,)) \
+                if len(other) == 1 and g.is_const(other[0]) and np.size(g.consts[other[0]]) in (1, N) else None
+            # (factors within 2^+-8: the scaled fp16 weights stay clear of its subnormals and its end)
+            if ls is not None and g.shape.get(cs[0].outputs[0]) == g.shape.get(out) and \
+                    np.all((np.abs(ls) >= 2.0 ** -8) & (np.abs(ls) <= 2.0 ** 8)):
+                w = np.asarray(w, np.float64) * ls.reshape((N,) + (1,) * (np.ndim(w) - 1))
+                b = None if b is None else np.asarray(b, np.float64) * ls
+                members.append(cs[0])
+                out = cs[0].outputs[0]
         relu, act, step, la_a, la_b = False, ACT_NONE, None, 0.0, 0.0
         cs = cons.get(out, [])
         if out not in outputs and len(cs) == 1 and id(cs[0]) not in taken and (la := act_ok(cs[0])) is not None and \
@@ -667,6 +699,55 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
             P.views.link(p.out, out, c0)
             if not fp16:
                 P.quant[p.out] = P.q(out)
+
+    # int8 (--int8-linear): a transformer's residual stream x + f(x) kept on
+    # the NPU in fp16, where f(x) is an int8 token tensor the NPU makes and
+    # what reads the sum is LayerNorms (fp16 inside, layernorm_steps) and the
+    # next such sums: the int8 rounding never touches the stream (its
+    # outliers are what int8 handles worst), and no Add, Mul or conversion of
+    # it runs on the CPU. f(x) as fp16 (its integers q - zp), then x + s f.
+    def stream_end(t):
+        """Every consumer of t a LayerNorm or an Add not yet planned."""
+        cs = cons.get(t, [])
+        return bool(cs) and all(c.op == "LayerNormalization" or (c.op == "Add" and id(c) not in taken) for c in cs)
+
+    for n in g.nodes if int8_linear and not fp16 else []:
+        if id(n) in taken or n.op != "Add" or len(n.inputs) != 2 or any(t in g.consts for t in n.inputs):
+            continue
+        y = n.outputs[0]
+        ys = g.shape.get(y)
+        if not ys or len(ys) < 2 or any(g.shape.get(t) != ys for t in n.inputs) or y in outputs:
+            continue
+        hw, K = tokens_hw(int(np.prod(ys[:-1]))), int(ys[-1])
+
+        def branch(t):
+            """t as (int8 NPU token tensor, its constant per-channel factor,
+            members) or None: the tensor, or a Mul of it by a constant (a
+            layer scale)."""
+            if npu_made(t) and t in P.rows and t not in P.f16t and P.has_q(t):
+                return t, np.ones(K), []
+            m = prod.get(t)
+            if m is None or m.op != "Mul" or id(m) in taken or len(cons.get(t, [])) != 1:
+                return None
+            u = next((i for i in m.inputs if npu_made(i) and i in P.rows and i not in P.f16t and P.has_q(i)), None)
+            c = next((i for i in m.inputs if i != u), None)
+            if u is None or c is None or not g.is_const(c) or np.size(g.consts[c]) not in (1, K) or \
+                    len(cons.get(u, [])) != 1 or g.shape.get(u) != ys:
+                return None
+            return u, np.broadcast_to(np.asarray(g.consts[c], np.float64).reshape(-1), (K,)), [m]
+
+        bx = [(i, branch(t)) for i, t in enumerate(n.inputs)]
+        j, br = next(((i, b) for i, b in bx if b is not None), (None, None))
+        if hw is None or br is None or K < 8:
+            continue
+        f, ls, extra = br
+        x = n.inputs[1 - j]
+        if not ((x in P.f16t and npu_made(x)) or (not npu_made(x) and stream_end(x))) or \
+                not stream_end(y) or not any(c.op == "LayerNormalization" and id(c) in taken for c in cons[y]):
+            continue
+        P.f16t.update((x, y))
+        P.rows.update((x, y))
+        take(Op("stream_add", n, extra + [n], [x, f], y, ls=ls))
 
     # Elementwise operators on their own (not after a convolution): an
     # activation, a per-channel scale / shift (BatchNormalization, Mul / Add
@@ -1313,12 +1394,37 @@ def _heads_source(g, prod, cons, t, k_side=False):
     """Where attention's per-head operand t comes from: [1, H, M, d] (or, for
     K^T, [1, H, d, M]) made by Reshape([1, M, H, d]) and Transpose (perhaps
     two for K^T) from a token tensor [1, M, C], perhaps a channel slice of it
-    (Split on the last axis), perhaps times a constant. Returns (source,
-    first channel, scale, members) or None."""
+    (Split on the last axis), perhaps times a constant; or a ViT's fused
+    projection: Gather(i) of Transpose([2, 0, 3, 1, 4]) of Reshape([1, M, n,
+    H, d]) of [1, M, n H d] (K^T a Transpose of that). Returns (source, first
+    channel, scale, members) or None."""
     members, scale = [], 1.0
 
     def only(x):
         return len(cons.get(x, [])) == 1 and x not in g.outputs
+
+    def packed(x):
+        """x = Gather(i, axis 0) of a fused projection's Transpose: (source,
+        first channel, members) or None. Every consumer of the Transpose is
+        such a Gather (Q, K and V: all of them this attention's)."""
+        p = prod.get(x)
+        if p is None or p.op != "Gather" or not only(x) or int(p.attr("axis", 0)) != 0 or len(p.inputs) < 2:
+            return None
+        i = _cval(g, p.inputs[1])
+        tr = prod.get(p.inputs[0])
+        if i is None or tr is None or tr.op != "Transpose" or list(tr.attr("perm", [])) != [2, 0, 3, 1, 4] or \
+                tr.outputs[0] in g.outputs or \
+                not all(c.op == "Gather" and int(c.attr("axis", 0)) == 0 for c in cons.get(tr.outputs[0], [])):
+            return None
+        r = prod.get(tr.inputs[0])
+        if r is None or r.op != "Reshape" or not only(tr.inputs[0]):
+            return None
+        rs, src = g.shape.get(r.outputs[0], []), r.inputs[0]
+        xs = g.shape.get(src)
+        if len(rs) != 5 or rs[0] != 1 or not xs or int(np.prod(xs[:-1])) != int(rs[1]) or \
+                int(xs[-1]) != int(rs[2]) * int(rs[3]) * int(rs[4]) or not 0 <= int(i) < int(rs[2]):
+            return None
+        return src, int(i) * int(rs[3]) * int(rs[4]), [p, tr, r]
 
     def scalar(n, x):
         o = next((i for i in n.inputs if i != x), None)
@@ -1338,6 +1444,9 @@ def _heads_source(g, prod, cons, t, k_side=False):
         return x
 
     t = take_scale(t)
+    pk = packed(t) if not k_side else None
+    if pk is not None:
+        return pk[0], pk[1], scale, members + pk[2]
     p = prod.get(t)
     if p is None or p.op != "Transpose" or not only(t):
         return None
@@ -1345,6 +1454,9 @@ def _heads_source(g, prod, cons, t, k_side=False):
     if k_side and perm == [0, 1, 3, 2]:  # K^T as a transpose of the heads' [1, H, M, d]
         members.append(p)
         t = take_scale(p.inputs[0])
+        pk = packed(t)
+        if pk is not None:
+            return pk[0], pk[1], scale, members + pk[2]
         p = prod.get(t)
         if p is None or p.op != "Transpose" or not only(t) or list(p.attr("perm", [])) != [0, 2, 1, 3]:
             return None

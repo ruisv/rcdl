@@ -15,6 +15,8 @@
 #include <utility>
 
 #include "rcdl/core/status.h"
+#include "const_pool.h"
+#include "half.h"
 #include "regs.h"
 #include "rknpu_abi.h"
 
@@ -51,6 +53,8 @@ struct DpuJob {
   bool erdma = false;
   uint32_t erdma_size = 1;  // the addend's element size code: 1 int8, 2 fp16
   uint32_t erdma_cfg = 0;   // ERDMA_CFG as it is (0: from erdma / erdma_size)
+  uint32_t brdma_cfg = 0, nrdma_cfg = 0;  // BRDMA / NRDMA_CFG
+  uint32_t bn_base = 0;                   // the BN operands per channel (NRDMA)
   uint32_t rdma_feature_mode = 0x7801, src_dma_cfg = 0;
   // A row band of a taller tensor: bytes the read DMAs skip after each
   // surface's band (the vendor runtime sets both to the rows left out).
@@ -101,10 +105,10 @@ void emitDpuJob(std::vector<uint64_t>& r, const DpuJob& j) {
   emit(REG_DPU_RDMA_RDMA_DATA_CUBE_HEIGHT, j.rdma_height - 1);
   emit(REG_DPU_RDMA_RDMA_DATA_CUBE_CHANNEL, j.rdma_channels - 1);
   emit(REG_DPU_RDMA_RDMA_SRC_BASE_ADDR, j.src);
-  emit(REG_DPU_RDMA_RDMA_BRDMA_CFG, 0);
+  emit(REG_DPU_RDMA_RDMA_BRDMA_CFG, j.brdma_cfg);
   emit(REG_DPU_RDMA_RDMA_BS_BASE_ADDR, 0);
-  emit(REG_DPU_RDMA_RDMA_NRDMA_CFG, 0);
-  emit(REG_DPU_RDMA_RDMA_BN_BASE_ADDR, 0);
+  emit(REG_DPU_RDMA_RDMA_NRDMA_CFG, j.nrdma_cfg);
+  emit(REG_DPU_RDMA_RDMA_BN_BASE_ADDR, j.bn_base);
   emit(REG_DPU_RDMA_RDMA_ERDMA_CFG, j.erdma_cfg ? j.erdma_cfg
                                     : j.erdma ? DPU_RDMA_RDMA_ERDMA_CFG_ERDMA_DATA_MODE(1) |
                                                   DPU_RDMA_RDMA_ERDMA_CFG_ERDMA_DATA_SIZE(j.erdma_size)
@@ -419,12 +423,18 @@ struct DpuOp::Impl {
   std::unique_ptr<Buffer> a, b, out;
   Binding ba, bb, bo;
   detail::Chain chain;
+  detail::ConstSlice pc;  // bn_mul_pc as fp16
   double last_us = 0;
   explicit Impl(const Device& dv) : dev(dv) {}
 
-  size_t bytes() const { return size_t(divUp(unsigned(d.c), 8u)) * 16 * d.h * d.w; }
+  unsigned inAtom() const { return d.int8_in ? 16u : 8u; }   // channels per 16-byte atom
+  unsigned outAtom() const { return d.int8_out ? 16u : 8u; }
+  size_t bytes() const { return size_t(divUp(unsigned(d.c), inAtom())) * 16 * d.h * d.w; }
   // (a reduction writes whole 16-byte cells: the last one past the width too)
-  size_t outBytes() const { return d.reduce ? size_t(2) * d.h * ((unsigned(d.w) + 7) / 8 * 8) : bytes(); }
+  size_t outBytes() const {
+    return d.reduce ? size_t(2) * d.h * ((unsigned(d.w) + 7) / 8 * 8)
+                    : size_t(divUp(unsigned(d.c), outAtom())) * 16 * d.h * d.w;
+  }
 
   /// A reduction across channels, in tasks of at most 128 pixels (wider ones
   /// hang: the vendor runtime splits 196 into 128 + 68). Each writes one
@@ -474,7 +484,8 @@ struct DpuOp::Impl {
     for (unsigned p = 0; p < parts; ++p) {
       const unsigned r0 = H * p / parts, r1 = H * (p + 1) / parts;
       if (r1 == r0) continue;
-      const unsigned c8 = divUp(unsigned(d.c), 8u) * 8, plane = unsigned(d.w * d.h);
+      const unsigned ca = std::max(inAtom(), outAtom());
+      const unsigned c8 = divUp(unsigned(d.c), ca) * ca, plane = unsigned(d.w * d.h);
       const uint32_t skip = r0 * unsigned(d.w) * 16;
       DpuJob j;
       j.data_format = d.data_format;
@@ -487,6 +498,17 @@ struct DpuOp::Impl {
       j.ew_cfg = d.ew_cfg;
       j.out_scale = d.out_scale;
       j.out_shift = d.out_shift;
+      j.out_offset = d.out_offset;
+      j.bs_ow_cfg = d.bs_ow_cfg;
+      j.brdma_cfg = d.brdma_cfg;
+      j.nrdma_cfg = d.nrdma_cfg;
+      if (pc) {
+        // BN multiplies by a value per channel, fp16 from memory (NRDMA; the
+        // fp16 PReLU's slopes are read the same way)
+        j.bn_base = pc.dmaAddr();
+        j.bn_mul |= DPU_BN_MUL_CFG_BN_MUL_SRC(1);
+        if (!d.nrdma_cfg) j.nrdma_cfg = DPU_RDMA_RDMA_NRDMA_CFG_NRDMA_DATA_USE(4);  // (measured: 1, 2, 3 hang)
+      }
       j.rdma_feature_mode = d.rdma_mode;
       j.feature_mode = d.feature_mode;
       j.minmax = d.minmax;
@@ -497,7 +519,9 @@ struct DpuOp::Impl {
       j.height = r1 - r0;
       j.channels = c8;
       j.orig_channels = unsigned(d.c);
-      j.surface_add = d.reduce ? 0 : plane;
+      // int8 in, fp16 out: each 16-channel input surface is two output ones
+      // (the vendor runtime's 0x40000000 conversion writes SURFACE_ADD 2x).
+      j.surface_add = d.reduce ? 0 : d.int8_in && !d.int8_out ? 2 * plane : plane;
       j.rdma_width = unsigned(d.w);
       j.rdma_height = r1 - r0;
       j.rdma_channels = c8;
@@ -508,6 +532,17 @@ struct DpuOp::Impl {
       j.ew_base = d.operand ? bb.addr(b) + (d.packed_operand ? r0 * unsigned(d.w) * 2 : skip) : 0;
       j.ew_surf_stride = d.operand ? (d.packed_operand ? 0 : plane) : 0;
       j.surf_notch = (unsigned(d.h) - (r1 - r0)) * unsigned(d.w) * 16;
+      // fp16 in, int8 out (FEATURE_MODE COMB_USE): each int8 surface is two
+      // fp16 ones, the even read by MRDMA, the odd by ERDMA one surface on,
+      // each stepping over the other's (SURF_NOTCH: one surface more), the
+      // EW stage itself bypassed (the vendor runtime's conversion).
+      if (d.int8_out && !d.int8_in) {
+        j.surf_notch += plane * 16;
+        j.erdma = true;
+        j.erdma_size = 2;
+        j.ew_base = ba.addr(a) + skip + plane * 16;
+        j.ew_surf_stride = 2 * plane;
+      }
       std::vector<uint64_t> w;
       emitDpuJob(w, j);
       tasks.push_back(dpuTask(std::move(w)));
@@ -530,6 +565,15 @@ DpuOp::DpuOp(const Device& dev, const DpuOpDesc& desc, int core) : p_(std::make_
   p.core = core;
   p.mask = coreMaskOf(core);
   if (desc.h <= 0 || desc.w <= 0 || desc.c <= 0) fail("empty shape");
+  if (!desc.bn_mul_pc.empty()) {
+    if (desc.bn_mul_pc.size() != size_t(desc.c) || desc.int8_in || desc.int8_out || desc.reduce)
+      fail("DpuOp: a per-channel multiply needs one value per channel, 16-bit tensors");
+    const size_t n = divUp(unsigned(desc.c), 8u) * 8;
+    p.pc = detail::constAlloc(dev, n * 2, p.mask);
+    uint16_t* v = p.pc.as<uint16_t>();
+    for (size_t k = 0; k < n; ++k) v[k] = k < desc.bn_mul_pc.size() ? toHalf(desc.bn_mul_pc[k]) : 0;
+    p.pc.syncToDevice();
+  }
   p.compile();
 }
 DpuOp::~DpuOp() = default;

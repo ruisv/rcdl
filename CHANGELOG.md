@@ -70,7 +70,20 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     split at its input and joined at its output;
   - convolutions whose rows do not fit beside their streamed weights, in
     narrower column bands (NeuFlow's 3x3 384 -> 192 and 6x6 stride-2
-    convolutions).
+    convolutions);
+  - with `--int8-linear`, a transformer's LayerNorms, attention heads and
+    residual stream in an int8 model. The DPU converts between int8 and
+    fp16 on its own: the stored integers to fp16 in one task, and fp16 back
+    to int8 by combining two fp16 surfaces into one int8 one. The fp16
+    LayerNorm and attention run between int8 tensors. The residual stream
+    stays in fp16, so int8 rounding never touches it (its outliers are what
+    int8 handles worst), and each sum adds `ls * s * (q - zp)`, the layer
+    scale applied per channel by the DPU. A LayerNorm whose output only the
+    CPU reads hands it over in fp16, unrounded. A ViT's fused `qkv`
+    projection (Reshape to `[1, M, 3, H, d]`, Transpose, Gather) is read in
+    place like separate Q, K and V ones, so none of those nodes run. In
+    Depth-Anything the CPU's share went from 458 nodes to 81: no LayerNorm,
+    Gather or residual sum is left, and 41 conversions remain of 237.
 
   Multiplications by all-ones constants and additions of all-zeros ones (a
   fixed-length export's masks) are folded away.
@@ -86,7 +99,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   in its EW stage (`Conv2dDesc::add`, `add_mul`), runs in bf16
   (`Conv2dDesc::bf16`) or reads one packed fp16 value per pixel
   (`Conv2dDesc::packed_input`); `DpuOp` runs a DPU stage configured register
-  by register, a reduction across channels included; `Activation::kExp`.
+  by register, a reduction across channels included, converts between int8
+  and fp16 (`DpuOpDesc::int8_in`, `int8_out`) and multiplies by a value per
+  channel from memory (`DpuOpDesc::bn_mul_pc`); `Activation::kExp`.
 
   A token sequence `[..., M, K]` is K channels of M pixels on the NPU.
   It converts to and from the CPU without a transpose, and a `Transpose`
@@ -107,7 +122,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     from 0.49 s to 0.097 s;
   - NeuFlow went from 1.39 s to 0.52 s;
   - Depth-Anything (308x308, int8, `--int8-linear`) went from 3.3 s to
-    0.19 s, at cosine 0.9998 against float (librknnrt's build: 0.995);
+    0.155 s on one core and 0.14 s on three, at cosine 0.9998 against float
+    (librknnrt's build: 0.995);
   - Paraformer's encoder (400 frames) went from 4.6 s to 0.51 s on one core
     and 0.36 s on three (librknnrt's build: 0.46 s and 0.40 s);
   - Real-ESRGAN fp16 is now one NPU submission.

@@ -1,0 +1,198 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// int8 <-> fp16 on the DPU alone, the bridge between an int8 network and the
+// fp16 operators it hands a LayerNorm, an attention or its residual stream
+// to, and the per-channel multiply that stream's sums take:
+//
+//   int8 -> fp16:  y = q - zp            int8 processing, the BS ALU adding
+//                                        128 - zp (an int32) to the stored q - 128
+//   fp16 -> int8:  q = round(x / s) + zp BS * (1 / s), BN + (zp - 128); two
+//                                        fp16 surfaces combined into one int8
+//   x * m[c] + e:  fp16, BN's multiplier per channel from memory, EW's sum
+//
+//   npu_cvt_probe [--core N] [--c C --h H --w W]
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <random>
+#include <string>
+#include <vector>
+
+#include "../src/npu/half.h"
+#include "rcdl/npu/device.h"
+#include "rcdl/npu/eltwise.h"
+
+using namespace rcdl::npu;
+
+namespace {
+
+uint32_t f32bits(float f) {
+  uint32_t u;
+  std::memcpy(&u, &f, 4);
+  return u;
+}
+
+uint32_t opt(int argc, char** argv, const char* name, uint32_t dflt) {
+  for (int i = 1; i + 1 < argc; ++i)
+    if (std::string(argv[i]) == name) return uint32_t(std::strtoul(argv[i + 1], nullptr, 0));
+  return dflt;
+}
+
+// int8 [C/16][H][W][16] (q - 128) -> fp16 [C/8][H][W][8] (q - zp).
+bool toHalfCase(const Device& dev, int C, int H, int W, int core, int zp) {
+  DpuOpDesc d;
+  d.c = C, d.h = H, d.w = W;
+  d.int8_in = true;
+  d.data_format = 0x40000000;  // fp16 out, int8 in and processing
+  d.rdma_mode = 0x7801;
+  d.bs_ow_cfg = 0x126;
+  d.bs_cfg = 0x20050;  // ALU add (an int32 operand), the multiplier bypassed
+  d.bs_alu = uint32_t(int32_t(128 - zp));
+  DpuOp op(dev, d, core);
+  Buffer in(dev, op.tensorBytes() + 4096, Buffer::kCacheable, coreMaskOf(core));
+  Buffer out(dev, op.outputBytes() + 4096, Buffer::kCacheable, coreMaskOf(core));
+  std::mt19937 rng(C + H * W);
+  std::uniform_int_distribution<int> u8(0, 255);
+  const size_t HW = size_t(H) * W;
+  std::vector<int> q(size_t(C) * HW);
+  int8_t* ip = in.as<int8_t>();
+  for (int c = 0; c < C; ++c)
+    for (size_t k = 0; k < HW; ++k) ip[(size_t(c / 16) * HW + k) * 16 + c % 16] = int8_t((q[c * HW + k] = u8(rng)) - 128);
+  in.syncToDevice();
+  out.syncToDevice();
+  op.bindInput(&in);
+  op.bindOutput(&out);
+  op.run();
+  const uint16_t* o = out.as<const uint16_t>();
+  int bad = 0;
+  for (int c = 0; c < C; ++c)
+    for (size_t k = 0; k < HW; ++k) bad += fromHalf(o[(size_t(c / 8) * HW + k) * 8 + c % 8]) != float(q[c * HW + k] - zp);
+  std::printf("int8 -> fp16  C %4d %3dx%-4d zp %3d: %d off  %s\n", C, H, W, zp, bad, bad ? "FAIL" : "PASS");
+  return bad == 0;
+}
+
+// fp16 -> int8: q = round(x / s) + zp, within one step of exact rounding.
+bool toInt8Case(const Device& dev, int C, int H, int W, int core) {
+  const int zp = 131;
+  const float s = 0.05f;
+  DpuOpDesc d;
+  d.c = C, d.h = H, d.w = W;
+  d.int8_out = true;
+  d.data_format = 0x08000002;   // int8 out, fp16 in and processing
+  d.rdma_mode = 0x17b49;
+  d.feature_mode = 0x800001e5;  // COMB_USE: two fp16 surfaces into one int8 one
+  d.bs_cfg = 0x42;              // multiplier only: * (1 / s)
+  d.bs_mul = uint32_t(toHalf(1.f / s)) << 16;
+  d.bn_cfg = 0x20050;           // ALU only: + (zp - 128), an fp32 operand
+  d.bn_alu = f32bits(float(zp - 128));
+  DpuOp op(dev, d, core);
+  Buffer in(dev, op.tensorBytes() + 4096, Buffer::kCacheable, coreMaskOf(core));
+  Buffer out(dev, op.outputBytes() + 4096, Buffer::kCacheable, coreMaskOf(core));
+  std::mt19937 rng(7 + C);
+  std::normal_distribution<float> nd(0.f, 3.f);
+  const size_t HW = size_t(H) * W;
+  std::vector<float> x(size_t(C) * HW);
+  uint16_t* ip = in.as<uint16_t>();
+  for (int c = 0; c < C; ++c)
+    for (size_t k = 0; k < HW; ++k) x[c * HW + k] = fromHalf(ip[(size_t(c / 8) * HW + k) * 8 + c % 8] = toHalf(nd(rng)));
+  in.syncToDevice();
+  out.syncToDevice();
+  op.bindInput(&in);
+  op.bindOutput(&out);
+  op.run();
+  const int8_t* o = out.as<const int8_t>();
+  int bad = 0, off1 = 0;
+  for (int c = 0; c < C; ++c)
+    for (size_t k = 0; k < HW; ++k) {
+      const int want = std::min(255, std::max(0, int(std::lround(x[c * HW + k] / s)) + zp));
+      const int got = int(o[(size_t(c / 16) * HW + k) * 16 + c % 16]) + 128;
+      bad += std::abs(got - want) > 1;
+      off1 += std::abs(got - want) == 1;
+    }
+  std::printf("fp16 -> int8  C %4d %3dx%-4d: %d off by more than 1, %d by 1  %s\n", C, H, W, bad, off1,
+              bad ? "FAIL" : "PASS");
+  return bad == 0;
+}
+
+// fp16: y = x * m[c] + e.
+bool perChannelCase(const Device& dev, int C, int H, int W, int core) {
+  DpuOpDesc d;
+  d.c = C, d.h = H, d.w = W;
+  d.bn_cfg = 0x42;  // multiplier only
+  d.ew_cfg = 0x108202c0;
+  d.operand = true;
+  std::mt19937 rng(11 + C);
+  std::normal_distribution<float> nd(0.f, 2.f);
+  for (int c = 0; c < C; ++c) d.bn_mul_pc.push_back(fromHalf(toHalf(nd(rng) * 0.2f)));
+  DpuOp op(dev, d, core);
+  Buffer in(dev, op.tensorBytes() + 4096, Buffer::kCacheable, coreMaskOf(core));
+  Buffer e(dev, op.tensorBytes() + 4096, Buffer::kCacheable, coreMaskOf(core));
+  Buffer out(dev, op.outputBytes() + 4096, Buffer::kCacheable, coreMaskOf(core));
+  const size_t HW = size_t(H) * W;
+  uint16_t *xp = in.as<uint16_t>(), *ep = e.as<uint16_t>();
+  std::vector<float> want(size_t(C) * HW);
+  for (int c = 0; c < C; ++c)
+    for (size_t k = 0; k < HW; ++k) {
+      const size_t at = (size_t(c / 8) * HW + k) * 8 + c % 8;
+      const float x = fromHalf(xp[at] = toHalf(nd(rng))), v = fromHalf(ep[at] = toHalf(nd(rng)));
+      want[c * HW + k] = x * d.bn_mul_pc[size_t(c)] + v;
+    }
+  in.syncToDevice();
+  e.syncToDevice();
+  out.syncToDevice();
+  op.bindInput(&in);
+  op.bindOperand(&e);
+  op.bindOutput(&out);
+  op.run();
+  const uint16_t* o = out.as<const uint16_t>();
+  int bad = 0;
+  for (int c = 0; c < C; ++c)
+    for (size_t k = 0; k < HW; ++k) {
+      const float got = fromHalf(o[(size_t(c / 8) * HW + k) * 8 + c % 8]), w = want[c * HW + k];
+      bad += std::fabs(got - w) > 2e-3f * (1.f + std::fabs(w));
+    }
+  std::printf("x * m[c] + e  C %4d %3dx%-4d: %d off  %s\n", C, H, W, bad, bad ? "FAIL" : "PASS");
+  return bad == 0;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  const int core = int(opt(argc, argv, "--core", 0));
+  try {
+    Device dev = Device::open();
+    int ok = 0, n = 0;
+    const int gc = int(opt(argc, argv, "--c", 0)), gh = int(opt(argc, argv, "--h", 1)), gw = int(opt(argc, argv, "--w", 1));
+    std::vector<std::array<int, 3>> shapes = {{48, 1, 196}, {384, 1, 1370}, {64, 8, 8}, {13, 5, 7}};
+    if (gc) shapes = {{gc, gh, gw}};
+    for (auto [C, H, W] : shapes) {
+      for (int zp : {128, 131, 3}) {
+        ++n;
+        try {
+          ok += toHalfCase(dev, C, H, W, core, zp);
+        } catch (const std::exception& e) {
+          std::printf("int8 -> fp16  C %d ERROR %s\n", C, e.what());
+        }
+      }
+      n += 2;
+      try {
+        ok += toInt8Case(dev, C, H, W, core);
+      } catch (const std::exception& e) {
+        std::printf("fp16 -> int8  C %d ERROR %s\n", C, e.what());
+      }
+      try {
+        ok += perChannelCase(dev, C, H, W, core);
+      } catch (const std::exception& e) {
+        std::printf("x * m[c] + e  C %d ERROR %s\n", C, e.what());
+      }
+    }
+    std::printf("%d/%d passed\n", ok, n);
+    return ok == n ? 0 : 1;
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "%s\n", e.what());
+    return 1;
+  }
+}

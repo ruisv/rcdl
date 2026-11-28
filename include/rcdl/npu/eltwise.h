@@ -86,6 +86,9 @@ struct DpuOpDesc {
   uint32_t erdma_size = 2;
   uint32_t out_scale = 0x10001;  // DPU_OUT_CVT_SCALE: fp32 -> 16 bits, scale 1
   uint32_t out_shift = 0;        // DPU_OUT_CVT_SHIFT
+  uint32_t out_offset = 0;       // DPU_OUT_CVT_OFFSET
+  uint32_t bs_ow_cfg = 0x2;      // DPU_BS_OW_CFG
+  uint32_t brdma_cfg = 0, nrdma_cfg = 0;  // DPU_RDMA BRDMA / NRDMA_CFG
   uint32_t feature_mode = 0x1e5;  // DPU_FEATURE_MODE_CFG: from memory to memory
   // A reduction across the channels (the vendor runtime's softmax maximum):
   // DATA_CUBE_HEIGHT.MINMAX_CTL, its starting value (OFFSET_PEND), and every
@@ -93,7 +96,13 @@ struct DpuOpDesc {
   uint32_t minmax = 0, offset_pend = 0;
   bool reduce = false;
   uint32_t erdma_cfg = 0;       // DPU_RDMA ERDMA_CFG as it is (0: the usual one)
+  // int8 tensors ([C/16][H][W][16]) on the input or the output side (a
+  // conversion between int8 and fp16); else 16-bit ([C/8][H][W][8]).
+  bool int8_in = false, int8_out = false;
   bool packed_operand = false;  // the operand is one 16-bit value per pixel (a reduction's output)
+  // BN's multiplier per channel (fp16 in memory; bn_cfg must leave the
+  // multiplier on): a layer scale, a per-channel dequantization.
+  std::vector<float> bn_mul_pc;
 };
 
 class DpuOp {

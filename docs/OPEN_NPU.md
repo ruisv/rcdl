@@ -86,6 +86,11 @@ model.onnx ──► scripts/rnpu (Python, offline) ──► model.rnpu ──�
        comes from the NPU);
      - LayerNorm over a token sequence's channels (fp16), as the vendor
        runtime builds it: see [Hardware notes](#hardware-notes);
+     - with `--int8-linear`, a transformer's LayerNorms, attention heads
+       and residual stream in an int8 model: the DPU converts between int8
+       and fp16, the LayerNorms and attention run in fp16 between int8
+       tensors, and the residual stream stays in fp16 (each sum adds the
+       int8 branch times its layer scale and step, per channel);
      - per-channel scales and shifts (BatchNormalization, Mul / Add by a
        constant) after a tensor the NPU made;
      - concatenation and splitting along channels, as views of one buffer;
@@ -196,7 +201,7 @@ The input contract is the one rknn-toolkit2 gives a converted model, so an
 | `--sensitivity N` | Print which NPU operators cost the most accuracy. |
 | `--float-outputs` | int8: the convolutions that make the outputs run on the CPU in float32. |
 | `--cpu-attention` | Products of two activations stay on the CPU. |
-| `--int8-linear` | int8: linear layers over token sequences run on the NPU too (by default an int8 model's transformer stays on the CPU). |
+| `--int8-linear` | int8: a transformer runs on the NPU too: its linear layers in int8, its LayerNorms, attention and residual stream in fp16 (by default an int8 model's transformer stays on the CPU). |
 | `--bgr` | The model takes BGR: calibration and sample images are loaded as BGR. |
 | `--no-s2d` | Keep a stride-2 first convolution of k ≥ 5 as it is, instead of a space-to-depth copy and a stride-1 convolution. |
 | `--sample` | An image, `.npy` or `.npz` (`in0`, `in1`, ...) to run the float model on. |
@@ -363,6 +368,27 @@ These are measured on RK3588, and each one has a probe case (see
   pixels (`CONV_CON1` NONALIGN_DMA, GROUP_LINE_OFF, ARGB_IN 8) to broadcast
   them; 1/z is `0x7800 − bits(z)` and three Newton steps. In int16 the
   maximum compares fp16 bit patterns, wrong for negative ones.
+
+- **int8 ↔ fp16 on the DPU alone** (the vendor runtime's conversions
+  around its int8 LayerNorm):
+  - int8 → fp16: `DATA_FORMAT` 0x40000000 (int8 in and processing, fp16
+    out), RDMA mode 0x7801, `BS_OW_CFG` 0x126, `SURFACE_ADD` twice the
+    plane (each 16-channel input surface is two 8-channel output ones). It
+    writes the stored integers. Processing is integer: the BS ALU adds an
+    int32 operand exactly (`+ 128 − zp` gives q − zp), but its multiplier
+    saturates past 17 bits, and fp16 processing of an int8 input gives
+    garbage.
+  - fp16 → int8: `DATA_FORMAT` 0x08000002, `FEATURE_MODE` 0x800001e5
+    (COMB_USE), RDMA mode 0x17b49. MRDMA reads each even fp16 surface and
+    ERDMA the odd one, a surface further on (`EW_BASE` one plane on,
+    `EW_SURF_STRIDE` two planes, both `SURF_NOTCH` one plane more). BS
+    multiplies by 1/s and BN adds zp − 128 (fp32 operand). It lands within
+    one step of exact rounding (0.3% one off).
+  - With `BS_OW_CFG` 0x2 or any other RDMA mode, both hang.
+- **A multiplier per channel from memory:** BN with `BN_MUL_SRC` reads one
+  fp16 value per channel from `BN_BASE_ADDR` with `NRDMA_CFG` DATA_USE 4
+  (the fp16 PReLU's slopes are read the same way). DATA_USE 1, 2 and 3
+  hang.
 
 - **Rounding** is different in each stage:
   - the BS stage's multiplier rounds half up;

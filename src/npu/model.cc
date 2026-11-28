@@ -602,7 +602,8 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
         for (int t : {L.in, L.in2, L.out}) require(t, L.add->tensorBytes());
       } else if (op == "NpuDpu") {
         // A DPU-only stage configured register by register (LayerNorm's
-        // bit trick and Newton steps), on 16-bit tensors the CPU never reads.
+        // bit trick and Newton steps, softmax's reductions, conversions
+        // between int8 and fp16), on tensors the CPU never reads.
         DpuOpDesc d;
         d.c = Y.c;
         d.h = Y.h;
@@ -624,8 +625,13 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
         d.reduce = nv.getInt("reduce", 0) != 0;
         if (d.reduce) d.c = X.c;  // (the input's channels, reduced to one atom)
         d.operand = L.in2 >= 0;
-        if (!X.f16 || !Y.f16 || (L.in2 >= 0 && !p.npu[size_t(L.in2)].f16))
-          fail("NpuDpu: 16-bit tensors only");
+        d.bs_ow_cfg = uint32_t(nv.getInt("bs_ow_cfg", 0x2));
+        if (nv.has("bn_mul_pc")) d.bn_mul_pc = nv["bn_mul_pc"].floats();
+        // int8 on one side: a conversion between an int8 network and fp16.
+        d.int8_in = !X.f16;
+        d.int8_out = !Y.f16;
+        if ((d.int8_in && d.int8_out) || (L.in2 >= 0 && !p.npu[size_t(L.in2)].f16) || (d.reduce && (d.int8_in || d.int8_out)))
+          fail("NpuDpu: 16-bit tensors, or a conversion between int8 and fp16");
         L.dpu = std::make_unique<DpuOp>(dev, d, core);
         for (int t : {L.in, L.in2})
           if (t >= 0) require(t, L.dpu->tensorBytes());

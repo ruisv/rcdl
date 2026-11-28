@@ -142,6 +142,20 @@ class Inputs:
         return out
 
 
+def ln_stats(g, vals, amax):
+    """Each LayerNorm input's largest magnitude and smallest variance on the
+    sample (over the axis it normalises), into amax as x and x#varmin:
+    whether fp16 holds its sums (npu.layernorm_steps)."""
+    for n in g.nodes:
+        if n.op == "LayerNormalization":
+            x = n.inputs[0]
+            src = x[:-len(":chlast")] if x.endswith(":chlast") else x
+            v = vals.get(src)
+            if v is not None and np.asarray(v).ndim >= 2:
+                ax = 1 if x.endswith(":chlast") else -1
+                amax[x + "#varmin"] = float(np.asarray(v, np.float64).var(axis=ax).min())
+                amax.setdefault(x, float(np.abs(np.asarray(v)).max()) if src not in amax else amax[src])
+
 def emit(em, g, inputs, P=None, args_=None):
     """Every node in graph order: the NPU plan's nodes where it has them,
     CPU nodes otherwise, with a conversion wherever a tensor is needed on
@@ -175,8 +189,9 @@ def emit(em, g, inputs, P=None, args_=None):
             C, H, W = npum.tchw(P, t)
             s_, zp = P.q(t)
             em.g.shape[name] = g.shape[t]
+            f16 = P.fp16 or t in P.f16t
             em.tensor(name, where="npu", c=C, h=H, w=W, root=em.ids[npu_name(root)] if root != t else -1,
-                      off=off, q=[float(s_), int(zp)], fmt="f16" if P.fp16 else "i8")
+                      off=off, q=[float(s_), int(zp)] if not f16 or P.fp16 else [1.0, 0], fmt="f16" if f16 else "i8")
         return name
 
     def need_cpu(t):
@@ -209,6 +224,12 @@ def emit(em, g, inputs, P=None, args_=None):
     def made_npu(t):
         loc.setdefault(P.resolve(t), set()).add("npu")
         return npu_entry(t)
+
+    def npu_consumed(t):
+        """Whether an NPU node takes tensor t (or a view or alias of it)."""
+        r = P.resolve(t)
+        same = {k for k in g.shape if P.resolve(k) == r or P.views.find(P.resolve(k))[0] == r}
+        return any(id(n) in P.member_of for n in g.nodes if any(i in same for i in n.inputs))
 
     for n in g.nodes:
         op = P.member_of.get(id(n)) if P else None
@@ -265,10 +286,57 @@ def emit(em, g, inputs, P=None, args_=None):
                 em.nodes[-1]["in"] = [em.ids[xin]]
                 em.nodes[-1]["out"] = [em.ids[npu_entry(part.out)]]
         elif op.kind == "ln":
-            x = need_npu(op.ins[0])
+            int8 = getattr(op, "int8", None)
             th, tw = op.H, op.W
-            steps, chans = npum.layernorm_steps(op.K, th, tw, op.eps, op.gamma, op.beta, wide=op.wide, amax=op.amax)
+            eps, xin = op.eps, None
+            if int8:
+                # The input as fp16: an fp16 residual stream (stream_add) as it
+                # is, the CPU's float uploaded so, or the NPU's int8 integers
+                # converted (the vendor runtime's 0x40000000; LN(s (q - zp)) is
+                # LN(q - 128 + c) with eps / s^2).
+                r = P.resolve(op.ins[0])
+                if r in P.f16t:
+                    xin = need_npu(r)
+                elif "npu" in loc.get(r, ()):
+                    xin = "int8"
+                    eps /= float(P.q(r)[0]) ** 2
+            steps, chans = npum.layernorm_steps(op.K, th, tw, eps, op.gamma, op.beta, wide=op.wide, amax=op.amax)
+            if int8 and not npu_consumed(op.out):
+                P.f16t.add(P.resolve(op.out))  # the CPU takes it: fp16, not rounded to int8 on the way
+            x = need_npu(op.ins[0]) if not int8 or xin is not None else None
             names = {"x": x, "y": made_npu(op.out)}
+            if int8:
+                if xin is not None and xin != "int8":
+                    names["xf"] = xin
+                else:
+                    nm = f"{op.out}:ln_xf@npu"
+                    em.g.shape[nm] = [1, op.K, th, tw]
+                    em.tensor(nm, where="npu", c=op.K, h=th, w=tw, root=-1, off=0, q=[1.0, 0], fmt="f16")
+                    names["xf"] = nm
+                    if xin == "int8":
+                        em.node("NpuDpu", [x], [nm], data_format=0x40000000, rdma_mode=0x7801, bs_cfg=0x53, bs_alu=0,
+                                bs_mul=0, bn_cfg=0x53, bn_alu=0, bn_mul=0, ew_cfg=0x383, out_scale=0x10001,
+                                bs_ow_cfg=0x126)
+                    else:
+                        r = P.resolve(op.ins[0])
+                        need_cpu(r)
+                        em.node("CpuToNpu", [r], [nm], rows=1)
+                yk = "y" if P.resolve(op.out) in P.f16t else "yf"
+                steps = [(o, ["xf" if i == "x" else i for i in ins], yk if out == "y" else out, a)
+                         for o, ins, out, a in steps]
+                if yk == "yf":
+                    # back to int8 in the output's quantization (the vendor
+                    # runtime's COMB_USE conversion)
+                    nm = f"{op.out}:ln_yf@npu"
+                    em.g.shape[nm] = [1, op.K, th, tw]
+                    em.tensor(nm, where="npu", c=op.K, h=th, w=tw, root=-1, off=0, q=[1.0, 0], fmt="f16")
+                    names["yf"] = nm
+                    sy, zy = P.q(op.out)
+                    steps.append(("NpuDpu", ["yf"], "y", dict(
+                        data_format=0x08000002, rdma_mode=0x17b49, feature_mode=0x800001e5, bs_cfg=0x42, bs_alu=0,
+                        bs_mul=int(np.float16(1.0 / sy).view(np.uint16)) << 16, bn_cfg=0x20050,
+                        bn_alu=int(np.float32(zy - 128).view(np.uint32)), bn_mul=0, ew_cfg=0x383,
+                        out_scale=0x10001)))
             for key, c in chans.items():
                 nm = f"{op.out}:ln_{key}@npu"
                 em.g.shape[nm] = [1, c, th, tw]
@@ -276,6 +344,24 @@ def emit(em, g, inputs, P=None, args_=None):
                 names[key] = nm
             for opn, ins, out, attrs in steps:
                 em.node(opn, [names[i] for i in ins], [names[out]], **attrs)
+        elif op.kind == "stream_add":
+            # x + ls s (q - zp): the int8 f(x) to fp16 integers (q - zp), then
+            # times the layer scale ls and its step s per channel (BN, fp16
+            # from memory) and plus the fp16 stream x (EW sum).
+            xs_ = need_npu(op.ins[0])
+            f8 = need_npu(op.ins[1])
+            sf, zf = P.q(op.ins[1])
+            C, th, tw = npum.tchw(P, P.resolve(op.out))
+            ff = f"{op.out}:f16@npu"
+            em.g.shape[ff] = [1, C, th, tw]
+            em.tensor(ff, where="npu", c=C, h=th, w=tw, root=-1, off=0, q=[1.0, 0], fmt="f16")
+            em.node("NpuDpu", [f8], [ff], data_format=0x40000000, rdma_mode=0x7801, bs_cfg=0x20050,
+                    bs_alu=int(np.int32(128 - int(zf)).view(np.uint32)), bs_mul=0, bn_cfg=0x53, bn_alu=0, bn_mul=0,
+                    ew_cfg=0x383, out_scale=0x10001, bs_ow_cfg=0x126)
+            em.node("NpuDpu", [ff, xs_], [made_npu(op.out)], data_format=0x48000002, rdma_mode=0x17849, bs_cfg=0x53,
+                    bs_alu=0, bs_mul=0, bn_cfg=0x42, bn_alu=0, bn_mul=0,
+                    bn_mul_pc=[float(v) for v in np.asarray(op.ls, np.float64) * float(sf)], ew_cfg=0x108202c0,
+                    out_scale=0x10001)
         elif op.kind == "attention" and getattr(op, "heads", None):
             # Heads read where their projections leave them: Q as channel
             # slices of its token tensor on the NPU, K and V repacked from
@@ -295,6 +381,28 @@ def emit(em, g, inputs, P=None, args_=None):
             out_entry = made_npu(op.out)
             out_root, out_off = P.views.find(P.resolve(op.out))
             out_root_id = em.ids[npu_entry(out_root)]
+            q_base, att_scale = hd["q"][1], float(op.scale)
+            if not P.fp16:
+                # int8 model: the heads' Q channels converted to fp16 (the
+                # integers q - zp, the scale into the scores'), the heads'
+                # values merged in fp16 and converted to the output's int8.
+                sq, zq = P.q(hd["q"][0])
+                q8 = f"{op.out}:q8@npu"
+                em.g.shape[q8] = [1, H * D, th, tw]
+                em.tensor(q8, where="npu", c=H * D, h=th, w=tw, root=q_root_id, off=int(q_off + q_base),
+                          q=[float(sq), int(zq)], fmt="i8")
+                qf = f"{op.out}:qf@npu"
+                em.g.shape[qf] = [1, H * D, th, tw]
+                em.tensor(qf, where="npu", c=H * D, h=th, w=tw, root=-1, off=0, q=[1.0, 0], fmt="f16")
+                em.node("NpuDpu", [q8], [qf], data_format=0x40000000, rdma_mode=0x7801, bs_cfg=0x20050,
+                        bs_alu=int(np.int32(128 - int(zq)).view(np.uint32)), bs_mul=0, bn_cfg=0x53, bn_alu=0,
+                        bn_mul=0, ew_cfg=0x383, out_scale=0x10001, bs_ow_cfg=0x126)
+                q_root_id, q_off, q_base, att_scale = em.ids[qf], 0, 0, att_scale * float(sq)
+                of = f"{op.out}:of@npu"
+                em.g.shape[of] = [1, H * Dv, th, tw]
+                em.tensor(of, where="npu", c=H * Dv, h=th, w=tw, root=-1, off=0, q=[1.0, 0], fmt="f16")
+                int8_out = out_entry
+                out_root_id, out_off = em.ids[of], 0
 
             def view(nm, c, root_id, off):
                 em.g.shape[nm] = [1, c, th, tw]
@@ -307,7 +415,7 @@ def emit(em, g, inputs, P=None, args_=None):
                 return nm
             wz = lambda o, i: np.zeros((o, 1, 1, i), np.float16).tobytes()
             for k in range(H):
-                an = view(f"{op.out}:qh{k}@npu", D, q_root_id, q_off + hd["q"][1] + k * D)
+                an = view(f"{op.out}:qh{k}@npu", D, q_root_id, q_off + q_base + k * D)
                 yn = view(f"{op.out}:yh{k}@npu", Dv, out_root_id, out_off + k * Dv)
                 sn, pn = npu_t(f"{op.out}:s{k}@npu", Nk), npu_t(f"{op.out}:p{k}@npu", Nk)
                 names = {"x": sn, "y": pn}
@@ -318,7 +426,7 @@ def emit(em, g, inputs, P=None, args_=None):
                         in_q=[1.0, 0], out_q=[1.0, 0], w_q=[1.0, 0], w_scales=[], w_zps=[], weights=wz(Nk, D),
                         bias=(np.zeros(Nk) if op.bias is None else op.bias[k]).astype("<f4").tobytes(),
                         dyn_w=em.tensor(kc), dyn_off=hd["k"][1] + k * D, dyn_stride=Ck, dyn_t=1,
-                        dyn_scale=float(op.scale))
+                        dyn_scale=att_scale)
                 for opn, ins, out, attrs in steps:
                     em.node(opn, [names[i] for i in ins], [names[out]], **attrs)
                 em.node("NpuConv", [pn], [yn], in_h=th, in_w=tw, in_c=Nk, out_c=Dv, kh=1, kw=1, sh=1, sw=1,
@@ -326,6 +434,12 @@ def emit(em, g, inputs, P=None, args_=None):
                         in_q=[1.0, 0], out_q=[1.0, 0], w_q=[1.0, 0], w_scales=[], w_zps=[], weights=wz(Dv, Nk),
                         bias=np.zeros(Dv, "<f4").tobytes(), dyn_w=em.tensor(vc), dyn_off=hd["v"][1] + k * Dv,
                         dyn_stride=Cv, dyn_scale=float(hd["vscale"]))
+            if not P.fp16:
+                so, zo = P.q(op.out)
+                em.node("NpuDpu", [of], [int8_out], data_format=0x08000002, rdma_mode=0x17b49,
+                        feature_mode=0x800001e5, bs_cfg=0x42, bs_alu=0,
+                        bs_mul=int(np.float16(1.0 / so).view(np.uint16)) << 16, bn_cfg=0x20050,
+                        bn_alu=int(np.float32(zo - 128).view(np.uint32)), bn_mul=0, ew_cfg=0x383, out_scale=0x10001)
         elif op.kind == "attention":
             # Per batch element (head): its rows of Q to the NPU, the scores
             # by K^T as run-time weights (the scale folded in), the softmax
@@ -542,17 +656,7 @@ def main(argv=None):
                     amax.setdefault(t, amax[src])
                 if src in big:
                     big.add(t)
-        # A LayerNorm's smallest variance on the sample (over the axis it
-        # normalises): whether fp16 can hold it (npu.layernorm_steps).
-        for n in g.nodes:
-            if n.op == "LayerNormalization":
-                x = n.inputs[0]
-                src = x[:-len(":chlast")] if x.endswith(":chlast") else x
-                v = vals.get(src)
-                if v is not None and np.asarray(v).ndim >= 2:
-                    ax = 1 if x.endswith(":chlast") else -1
-                    amax[x + "#varmin"] = float(np.asarray(v, np.float64).var(axis=ax).min())
-                    amax.setdefault(x, amax.get(src, 1e9))
+        ln_stats(g, vals, amax)
         del vals
         P = npu.plan(g, {}, {}, {}, pixel_input=None, fp16=True, big=big, npu_attention=not args.cpu_attention,
                      amax=amax)
