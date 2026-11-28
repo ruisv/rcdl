@@ -513,15 +513,16 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
         """fp16: x [1, C, H, W] times g [1, C, 1, 1], both made on the NPU (a
         squeeze-and-excitation's gate): one DPU task, BN multiplying by g read
         from memory. True when taken."""
-        if not fp16 or n.op != "Mul" or len(n.inputs) != 2 or id(n) in taken or n.outputs[0] in outputs:
+        if n.op != "Mul" or len(n.inputs) != 2 or id(n) in taken or n.outputs[0] in outputs:
             return False
         for x, gt in ((n.inputs[0], n.inputs[1]), (n.inputs[1], n.inputs[0])):
             xs, gs = g.shape.get(x), g.shape.get(gt)
             if xs and gs and len(xs) == 4 and xs[0] == 1 and list(gs) == [1, xs[1], 1, 1] and npu_made(x) and \
                     npu_made(gt) and is_act4(x) and x not in P.rows and g.shape.get(n.outputs[0]) == xs and \
-                    not P.views.find(P.resolve(gt))[1] and P.views.find(P.resolve(gt))[0] == P.resolve(gt):
+                    not P.views.find(P.resolve(gt))[1] and P.views.find(P.resolve(gt))[0] == P.resolve(gt) and \
+                    (fp16 or (P.has_q(x) and P.has_q(gt) and P.has_q(n.outputs[0]))):
                 take(Op("chmul", n, [n], [x, gt], n.outputs[0]))
-                if P.q(x)[0] != 1.0:
+                if fp16 and P.q(x)[0] != 1.0:
                     P.f16s[n.outputs[0]] = P.q(x)[0]
                 return True
         return False
@@ -784,15 +785,15 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
             # The whole map in the buffer at once: a window of all H rows.
             if H <= 16 and W <= 16 and (C >= 2 or fp16) and fits_cbuf(C, W, H, W, 0, C, fp16, True):
                 conv = dict(gap=True, kh=H, kw=W, sh=1, sw=1, pads=[0, 0, 0, 0], dw=True, pix=False, b=None)
-            elif fp16 and C >= 2 and n.outputs[0] not in outputs:
+            elif C >= 2 and n.outputs[0] not in outputs and (fp16 or (P.has_q(n.inputs[0]) and P.has_q(n.outputs[0]))):
                 # A larger map (EdgeSAM's squeeze-and-excitation over 256 x
                 # 256): means of 4 x 4 (depthwise, stride 4) until it is 16
                 # or less, then the whole map's.
                 stages, h, w = [], H, W
-                while (h > 16 or w > 16) and h % 4 == 0 and w % 4 == 0 and fits_cbuf(C, w, 4, 4, 4, C, True, True, H=h):
+                while (h > 16 or w > 16) and h % 4 == 0 and w % 4 == 0 and fits_cbuf(C, w, 4, 4, 4, C, fp16, True, H=h):
                     stages.append((h, w))
                     h, w = h // 4, w // 4
-                if stages and h <= 16 and w <= 16 and fits_cbuf(C, w, h, w, 0, C, True, True):
+                if stages and h <= 16 and w <= 16 and fits_cbuf(C, w, h, w, 0, C, fp16, True):
                     take(Op("gapc", n, [n], [n.inputs[0]], n.outputs[0], stages=stages, last=(h, w)))
                     continue
         if conv is None:
@@ -1198,7 +1199,10 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
                         relu=act == ACT_RELU, add=None, act_a=a, act_b=bb, **conv)
                 take(op)
             else:
-                take(fused_conv(n, [n], n.outputs[0], conv, x))
+                op = fused_conv(n, [n], n.outputs[0], conv, x)
+                if not fp16 and op.act == ACT_NONE and not op.relu and not op.prelu:
+                    continue  # (int8: only with the activation after it, see below)
+                take(op)
             if xr is not None:
                 P.rows.add(P.ops[-1].out)
 
@@ -1350,8 +1354,23 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
             take(Op("alias", n, [n], [x], n.outputs[0]))
 
     # Elementwise ops after what pass 2 put on the NPU (a BatchNormalization
-    # after an addition, as ArcFace's blocks end). fp16 only: in int8 each is
-    # one more requantization (YOLOE lost 0.006 of cosine to them).
+    # after an addition, as ArcFace's blocks end). In int8 only a per-channel
+    # scale and shift with an activation after it (YOLOP's BatchNormalization
+    # and LeakyReLU after a Concat): alone, each is one more requantization
+    # (YOLOE lost 0.006 of cosine to them); with its activation it replaces
+    # the round trip through the CPU, which quantizes once too.
+    # A squeeze-and-excitation's x * gate in int8 (chan_mul: both to fp16,
+    # the product, back to int8) only with RNPU_INT8_GATES=1: each product is
+    # within half a step of its inputs', yet PP-OCR's int8 classifier lost
+    # cosine 0.996 -> 0.970 through its nine, for barely any time (OSNet 7.5
+    # -> 7.2 ms); on the CPU those products stay float until the next
+    # conversion.
+    if not fp16 and not os.environ.get("RNPU_INT8_NO_EW"):  # (a debugging switch)
+        elementwise_pass()
+        for _ in range(3 if os.environ.get("RNPU_INT8_GATES") else 0):
+            if not sum(1 for n in g.nodes if chan_mul(n)):
+                break
+            elementwise_pass()
     if fp16:
         elementwise_pass()
         # Each pass can put what the other waits for on the NPU (a SnakeBeta's

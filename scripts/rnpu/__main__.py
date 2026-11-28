@@ -386,24 +386,51 @@ def emit(em, g, inputs, P=None, args_=None):
             for k, (h, w) in enumerate(op.stages):
                 nm = f"{op.out}:gap{k}"
                 g.shape[nm] = [1, C, h // 4, w // 4]
+                if not P.fp16:
+                    P.quant[nm] = P.q(op.ins[0])  # (a mean keeps its input's range)
                 sop = npum.Op("conv", None, [], [cur], nm, w=np.full((C, 1, 4, 4), 1.0 / 16.0, np.float32), wname=None,
                               b=None, kh=4, kw=4, sh=4, sw=4, pads=[0, 0, 0, 0], dw=True, pix=False,
                               act=npum.ACT_NONE, relu=False, add=None, prelu=None, lut_step=None)
-                em.node("NpuConv", [], [], **npum.conv_attrs_f16(P, sop))
+                em.node("NpuConv", [], [], **(npum.conv_attrs_f16(P, sop) if P.fp16 else
+                                             npum.conv_attrs(P, sop, P.q(cur))))
                 em.nodes[-1]["in"] = [em.ids[src if k == 0 else npu_entry(cur)]]
                 em.nodes[-1]["out"] = [em.ids[made_npu(nm)]]
                 cur = nm
             h, w = op.last
             lop = npum.Op("conv", None, [], [cur], op.out, gap=True, kh=h, kw=w, sh=1, sw=1, pads=[0, 0, 0, 0],
                           dw=True, pix=False, b=None, act=npum.ACT_NONE, relu=False, add=None, prelu=None,
-                          lut_step=None)
-            em.node("NpuConv", [], [], **npum.conv_attrs_f16(P, lop))
+                          lut_step=None, w=None, wname=None)
+            em.node("NpuConv", [], [], **(npum.conv_attrs_f16(P, lop) if P.fp16 else npum.conv_attrs(P, lop, P.q(cur))))
             em.nodes[-1]["in"] = [em.ids[npu_entry(cur)]]
             em.nodes[-1]["out"] = [em.ids[made_npu(op.out)]]
         elif op.kind == "chmul":
             # x times a per-channel gate on the NPU: BS by the gate's unit,
             # BN by the gate per channel, read from its tensor.
             x, gt = need_npu(op.ins[0]), need_npu(op.ins[1])
+            if not P.fp16:
+                # int8: x and the gate to fp16 integers (q - zp), their product
+                # times sx sg / so per channel, back to int8 (+ zo)
+                (sx, zx), (sgq, zg), (so, zo) = P.q(op.ins[0]), P.q(op.ins[1]), P.q(op.out)
+                C, H, W = npum.tchw(P, P.resolve(op.ins[0]))
+
+                def f16t(nm, c, h, w):
+                    em.g.shape[nm] = [1, c, h, w]
+                    em.tensor(nm, where="npu", c=c, h=h, w=w, root=-1, off=0, q=[1.0, 0], fmt="f16")
+                    return nm
+                xf, gf, yf = f16t(op.out + ":xf", C, H, W), f16t(op.out + ":gf", C, 1, 1), f16t(op.out + ":yf", C, H, W)
+                for src_, dst_, z in ((x, xf, zx), (gt, gf, zg)):
+                    em.node("NpuDpu", [src_], [dst_], data_format=0x40000000, rdma_mode=0x7801, bs_cfg=0x20050,
+                            bs_alu=int(np.int32(128 - int(z)).view(np.uint32)), bs_mul=0, bn_cfg=0x53, bn_alu=0,
+                            bn_mul=0, ew_cfg=0x383, out_scale=0x10001, bs_ow_cfg=0x126)
+                k = float(sx) * float(sgq) / float(so)
+                em.node("NpuDpu", [xf, gf], [yf], data_format=0x48000002, rdma_mode=0x17849, bs_cfg=0x42, bs_alu=0,
+                        bs_mul=int(np.float16(k).view(np.uint16)) << 16, bn_cfg=0x42, bn_alu=0, bn_mul=0,
+                        bn_mul_operand=1, ew_cfg=0x383, out_scale=0x10001)
+                em.node("NpuDpu", [yf], [made_npu(op.out)], data_format=0x08000002, rdma_mode=0x17b49,
+                        feature_mode=0x800001e5, bs_cfg=0x42, bs_alu=0,
+                        bs_mul=int(np.float16(1.0).view(np.uint16)) << 16, bn_cfg=0x20050,
+                        bn_alu=int(np.float32(zo - 128).view(np.uint32)), bn_mul=0, ew_cfg=0x383, out_scale=0x10001)
+                continue
             sg = float(P.q(op.ins[1])[0])
             em.node("NpuDpu", [x, gt], [made_npu(op.out)], data_format=0x48000002, rdma_mode=0x17849,
                     bs_cfg=0x42 if sg != 1.0 else 0x53, bs_alu=0,

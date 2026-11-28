@@ -101,6 +101,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - a 1-D transposed convolution whose kernel passes its stride (Matcha's
     upsampler: kernel 4, stride 2, padding 1), in the NPU's deconvolution
     mode on one row with the padding as it is (`Conv2dDesc::deconv_h` = 1);
+  - in int8 builds, a per-channel scale and shift with its activation after
+    an NPU tensor (YOLOP's BatchNormalization and LeakyReLU after a Concat):
+    one depthwise convolution, which quantizes once as the CPU round trip it
+    replaces did (YOLOP int8: 13 NPU segments -> 3, 165 -> about 110 ms);
+    the mean of a large map in int8 too;
   - convolutions and max pools with `auto_pad` SAME_UPPER / SAME_LOWER (an
     even kernel padded at one end: PP-OCRv6's detector, 235 -> 102 ms);
   - an int8 PReLU with one slope per channel, all in [0, 1), in the
@@ -569,6 +574,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   with the last one's counters and count it done. The caller then returned
   while other workers still ran its kernel over what it had freed. Workers
   now claim chunks under the pool's lock, for the job they woke for only.
+- **Open NPU backend: a conversion between int8 and fp16 of a tensor whose
+  channels are not a multiple of 16 wrote past its fp16 tensor.** It moves
+  whole int8 surfaces (88 channels as 96); its tensors are now that large.
 - **`TextToSpeech` looped forever on a NaN sample.** Its pause shortening
   scanned for quiet samples with comparisons that a NaN fails both ways, so
   it never moved past one. A sample that is not provably quiet now counts as

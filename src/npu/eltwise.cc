@@ -429,11 +429,15 @@ struct DpuOp::Impl {
 
   unsigned inAtom() const { return d.int8_in ? 16u : 8u; }   // channels per 16-byte atom
   unsigned outAtom() const { return d.int8_out ? 16u : 8u; }
-  size_t bytes() const { return size_t(divUp(unsigned(d.c), inAtom())) * 16 * d.h * d.w; }
+  // The channels it moves: a conversion between int8 and fp16 moves them in
+  // whole int8 surfaces (16), so an fp16 side of 88 channels reads or writes
+  // 96 (measured: a write past the tensor faulted the job).
+  unsigned movedChannels() const { return divUp(unsigned(d.c), std::max(inAtom(), outAtom())) * std::max(inAtom(), outAtom()); }
+  size_t bytes() const { return size_t(movedChannels() / inAtom()) * 16 * d.h * d.w; }
   // (a reduction writes whole 16-byte cells: the last one past the width too)
   size_t outBytes() const {
     return d.reduce ? size_t(2) * d.h * ((unsigned(d.w) + 7) / 8 * 8)
-                    : size_t(divUp(unsigned(d.c), outAtom())) * 16 * d.h * d.w;
+                    : size_t(movedChannels() / outAtom()) * 16 * d.h * d.w;
   }
 
   /// A reduction across channels, in tasks of at most 128 pixels (wider ones
