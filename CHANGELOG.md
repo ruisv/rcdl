@@ -184,6 +184,13 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   value per row, 248K rows) copies them in a loop instead of a call per
   block, on all cores.
 
+  The fp16 speech, flow and segmentation models are compiled on real inputs
+  (a run of their pipeline on real audio, text and images), not random
+  ones: a lookup table's output step and what stays on the CPU for fp16's
+  range come from the sample's values. On a real utterance four of
+  Paraformer's encoder attentions pass 32768 and stay on the CPU; on random
+  ones they had looked safe.
+
   On the board, under `schedutil`:
   - ArcFace went from 310 ms to 63 ms;
   - YOLOP went from 1.2 s to 0.12 s in fp16 and from 650 ms to 110 ms in
@@ -191,16 +198,16 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - SigLIP went from 1.5 s to 0.12 s on one NPU core and 0.076 s on three
     (librknnrt's build: 0.18 s and 0.12 s);
   - EdgeSAM's encoder runs in 0.175 s, its decoder went from 0.66 s to
-    0.071 s, and Paraformer's decoder
-    from 0.49 s to 0.063 s (0.047 s on three cores);
+    0.077 s, and Paraformer's decoder from 0.49 s to 0.063 s (0.047 s on
+    three cores), at cosine 0.999998 against float on a real utterance;
   - NeuFlow went from 1.39 s to 0.38 s, at cosine 0.99919 against float;
   - Depth-Anything (308x308, int8, `--int8-linear`) went from 3.3 s to
     0.125 s on one core, at cosine 0.9998 against float (librknnrt's build:
     0.995);
-  - Paraformer's encoder (400 frames) went from 4.6 s to 0.41 s on one core
-    and 0.27 s on three (librknnrt's build: 0.46 s and 0.40 s);
-  - Matcha's decoder (512 frames) went from 4.1 s to 0.091 s, at cosine
-    0.999995 against float, and its encoder runs in 15 ms; Vocos in 23 ms;
+  - Paraformer's encoder (400 frames) went from 4.6 s to 0.44 s on one core
+    and 0.29 s on three (librknnrt's build: 0.46 s and 0.40 s);
+  - Matcha's decoder (512 frames) went from 4.1 s to 0.088 s, at cosine
+    1.000000 against float, and its encoder runs in 15 ms; Vocos in 23 ms;
   - Real-ESRGAN fp16 is now one NPU submission.
 - **Open NPU backend: zero-copy image input through the Engine.**
   `Engine::inputFd()` returns the dma-buf of an `.rnpu` model's image
