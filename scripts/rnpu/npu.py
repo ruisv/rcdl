@@ -776,7 +776,12 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
                     take(Op("ksplit", n, [n], [n.inputs[0]], n.outputs[0], w=np.asarray(w), b=b, kh=kh, kw=kw,
                             sh=st[0], sw=st[1], pads=list(pads), parts=parts))
                     continue
-            if ok and (C >= 2 or pix or fp16):
+            # (int8 one input channel: two, the second's weights zero, the
+            # runtime's; not a squeeze-and-excitation's gate, whose sigmoid
+            # in int8 steps the CPU's product would take: OSNet x0.25's lost
+            # 0.0009 of cosine)
+            gate = any(c.op in ("Sigmoid", "HardSigmoid") for c in cons.get(n.outputs[0], []))
+            if ok and (C >= 2 or pix or fp16 or (not dw and not gate)):
                 b = g.consts[n.inputs[2]] if len(n.inputs) > 2 and n.inputs[2] else None
                 conv = dict(w=w, wname=n.inputs[1], b=b, kh=kh, kw=kw, sh=st[0], sw=st[1], pads=list(pads),
                             dw=dw, pix=pix, copy=bool(n.attr("rnpu_copy", 0)))

@@ -250,6 +250,11 @@ const Case kCases[] = {
     // ... on an image (Real-ESRGAN's first layer: RGB, 3 x 3, 64 channels).
     {"prelu_neg_rgb", 64, 64, 3, 64, 3, 1, 1, false, 0, 128, 20, false, 3, 0, 0, false, 1, false, 0, 0, 1, 0, 0, 0, 2},
     {"prelu_rgb", 64, 64, 3, 64, 3, 1, 1, false, 0, 128, 20, false, 3, 0, 0, false, 0, false, 0, 0, 1, 0, 0, 0, 1},
+    // One input channel (OSNet x0.25's gates, 1 -> 16 over 1 x 1; a 3 x 3
+    // over a one-channel map).
+    {"c1_1x1_16", 1, 1, 1, 16, 1, 1, 0, false, 100, 140, 90},
+    {"c1_1x1_8x8", 8, 8, 1, 16, 1, 1, 0, false, 100, 140, 90},
+    {"c1_3x3_2", 16, 16, 1, 2, 3, 1, 1, false, 100, 140, 90},
     // Factors per output row / column (an average pool that excludes the
     // padding: PP-LiteSeg's 3 x 3, stride 2, over 128 x 128): the tasks
     // split where they change, each with its own multipliers.

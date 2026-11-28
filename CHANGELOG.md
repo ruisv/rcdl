@@ -154,6 +154,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     0.938, pose 0.978 -> 0.992, seg 0.561 -> 0.585, the semantic one
     0.9963 -> 0.9989 (their worst outputs are class scores that stay near
     zero on the sample, where an int8 step is most of the value);
+  - an int8 convolution of one input channel (as two, the second's weights
+    zero: a one-channel tensor fills its 16-channel atom anyway), but for a
+    squeeze-and-excitation's gate, whose int8 sigmoid the CPU's product
+    would take (OSNet x0.25's: 0.0009 of cosine);
   - a LayerNorm whose normalised value several affines read (Depth-Anything's
     taps for its head: a block's norm1 and the shared final norm) as one
     LayerNorm per affine, so each runs on the NPU with its own gamma and

@@ -440,6 +440,10 @@ These are measured on RK3588, and each one has a probe case (see
   A negative value's truncation by 2^14 then costs at most |α|·2^(14 − L)
   steps. Bit-exact against that model: BS rounds to nearest (a tie to
   even), and the output converter rounds half to even.
+- **One input channel** (int8): the convolution runs as two, the
+  second's weights the zero point. A one-channel tensor fills its 16-channel
+  atom all the same, so the second reads that atom's padding times nothing
+  (row packing off: it would build its weights from the one).
 - **Factors per output row and column** (`Conv2dDesc::row_scale` /
   `col_scale`; an average pool that excludes the padding its windows
   reach, a bilinear filter's edges). Each task reads its BS operands from

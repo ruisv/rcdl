@@ -296,8 +296,9 @@ struct Conv2d::Impl {
   bool packRows(const uint8_t* w, const int32_t* b, std::vector<uint8_t>& pw, std::vector<int32_t>& pb) {
     const Conv2dDesc& u = user;
     if (!u.pack_rows || u.depthwise || u.add || u.max_pool.enabled || u.fp16 || u.deconv || !u.prelu.empty() ||
-        !u.row_scale.empty() || !u.col_scale.empty())
-      return false;  // (a PReLU's slopes are per output channel; factors per output row and column)
+        !u.row_scale.empty() || !u.col_scale.empty() || (u.in_c == 1 && !u.fp16))
+      return false;  // (a PReLU's slopes are per output channel; factors per output row and column;
+                     // one input channel is two, the constructor's)
     const int sy = u.strideH(), kh = u.kernel_h, kw = u.kernel_w, pt = u.pad_top;
     // The output decides: a narrow output halves the DPU's work, and a
     // narrow input packed with it keeps the convolution engine on 32
@@ -1703,6 +1704,24 @@ Conv2d::Conv2d(const Device& dev, const Conv2dDesc& desc, const uint8_t* weights
     weights = w_even.data();
     bias = b_even.data();
   }
+  // int8, one input channel (OSNet x0.25's gates): two, the second's
+  // weights the zero point. A one-channel tensor fills its 16-channel atom
+  // all the same, so the second reads that atom's padding, times nothing.
+  std::vector<uint8_t> w_two;
+  if (!desc.fp16 && desc.in_c == 1 && !desc.depthwise && !desc.pixels.enabled && !desc.packed_input && weights) {
+    Conv2dDesc& e = p.d;
+    const size_t taps = size_t(e.kernel_h) * size_t(e.kernel_w), OC = size_t(e.out_c);
+    w_two.resize(OC * taps * 2);
+    for (size_t oc = 0; oc < OC; ++oc) {
+      const uint8_t zero = uint8_t(e.weight_zero_points.empty() ? e.weight.zero_point : e.weight_zero_points[oc]);
+      for (size_t t = 0; t < taps; ++t) {
+        w_two[(oc * taps + t) * 2] = weights[oc * taps + t];
+        w_two[(oc * taps + t) * 2 + 1] = zero;
+      }
+    }
+    e.in_c = 2;
+    weights = w_two.data();
+  }
   if (core < 0 || core > kAllCores) fail("core must be 0, 1, 2 or kAllCores");
   p.core = core;
   p.core_mask = coreMaskOf(core);
@@ -1732,8 +1751,8 @@ Conv2d::Conv2d(const Device& dev, const Conv2dDesc& desc, const uint8_t* weights
     if (p.pix_stride > unsigned(d.in_w) && last_col >= d.in_w)
       fail("pixel input: with right padding the rows must be exactly in_w pixels apart "
            "(the NPU reads the bytes past the width as pixels, not as padding)");
-  } else if (d.in_c < 2 && !d.fp16) {
-    fail("single-channel input is not supported yet");
+  } else if (p.d.in_c < 2 && !d.fp16) {
+    fail("single-channel input: a depthwise or packed one is not supported");
   }
   if (d.kernel_h < 1 || d.kernel_w < 1 || d.kernel_h > 16 || d.kernel_w > 16) fail("kernel sides must be 1..16");
   if (d.add_mul && (!d.fp16 || !d.add)) fail("add_mul: an fp16 convolution with an addend");
