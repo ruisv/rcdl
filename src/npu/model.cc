@@ -88,7 +88,9 @@ struct Model::Impl {
     // they are), else [K][N].
     size_t dyn_stride = 0;
     bool dyn_t = false;
-    std::vector<uint16_t> dyn_buf;
+    // For each 16-bit weight in the NPU's layout, where in the CPU tensor
+    // (past dyn_off) it comes from, -1 for padding: one parallel pass per run.
+    std::vector<int64_t> dyn_src;
     std::vector<TaskCommands> commands() const {
       if (conv) return conv->commands();
       if (pool) return pool->commands();
@@ -106,6 +108,7 @@ struct Model::Impl {
     std::vector<int> dyn;               // an NPU segment's ops with run-time weights
     std::unique_ptr<Program> prog;
     double us = 0;
+    double dyn_us = 0;  // of `us`: repacking the run-time weights on the CPU
   };
   std::vector<Step> steps;
   std::vector<float> arena;  // the CPU tensors that share storage
@@ -130,26 +133,29 @@ struct Model::Impl {
   /// 1x1) for the convolution.
   void loadDynWeights(NpuOp& L) {
     const float* B = cpu[size_t(L.dyn_w)].ptr() + L.dyn_off;
-    const int K = L.dyn_k, N = L.dyn_n;
-    L.dyn_buf.resize(size_t(K) * size_t(N));
-    uint16_t* w = L.dyn_buf.data();
-    const float s = L.dyn_scale;
-    if (L.dyn_t) {
-      const size_t st = L.dyn_stride ? L.dyn_stride : size_t(K);
-      cpu::parallelFor(N, [&](int64_t a, int64_t e) {
-        for (int64_t n = a; n < e; ++n) {
-          const float* row = B + size_t(n) * st;
-          for (int k = 0; k < K; ++k) w[size_t(n) * size_t(K) + size_t(k)] = toHalf(row[k] * s);
+    if (L.dyn_src.empty()) {
+      // (once) each NPU-layout weight's source: weight (n, k) of [N][K] is
+      // B[n * st + k] stored as [N][K] (dyn_t), else B[k * st + n]
+      const std::vector<int32_t> order = L.conv->weightOrder16();
+      const size_t K = size_t(L.dyn_k);
+      const size_t st = L.dyn_stride ? L.dyn_stride : (L.dyn_t ? K : size_t(L.dyn_n));
+      L.dyn_src.resize(order.size());
+      for (size_t k = 0; k < order.size(); ++k) {
+        if (order[k] < 0) {
+          L.dyn_src[k] = -1;
+          continue;
         }
-      }, 8);
-    } else {
-      const size_t st = L.dyn_stride ? L.dyn_stride : size_t(N);
-      cpu::parallelFor(N, [&](int64_t a, int64_t e) {
-        for (int64_t n = a; n < e; ++n)
-          for (int k = 0; k < K; ++k) w[size_t(n) * size_t(K) + size_t(k)] = toHalf(B[size_t(k) * st + size_t(n)] * s);
-      }, 8);
+        const size_t n = size_t(order[k]) / K, c = size_t(order[k]) % K;
+        L.dyn_src[k] = int64_t(L.dyn_t ? n * st + c : c * st + n);
+      }
     }
-    L.conv->updateWeights(reinterpret_cast<const uint8_t*>(w));
+    uint16_t* w = L.conv->weights16();
+    const int64_t* src = L.dyn_src.data();
+    const float s = L.dyn_scale;
+    cpu::parallelFor(int64_t(L.dyn_src.size()), [&](int64_t a, int64_t e) {
+      for (int64_t k = a; k < e; ++k) w[k] = src[k] < 0 ? 0 : toHalf(B[src[k]] * s);
+    }, 4096);
+    L.conv->syncWeights();
   }
 
   // The rows layout (a linear layer's tokens): the CPU tensor is [h*w][c]
@@ -982,7 +988,11 @@ void Model::run() {
               break;
             }
         }
-      for (int k : s.dyn) p.loadDynWeights(p.ops[size_t(k)]);
+      if (!s.dyn.empty()) {
+        const double d0 = nowUs();
+        for (int k : s.dyn) p.loadDynWeights(p.ops[size_t(k)]);
+        s.dyn_us = nowUs() - d0;
+      }
       if (s.prog) s.prog->run();
       else s.kernel();
       if (poison && !s.prog && s.what.rfind("NpuToCpu", 0) != 0) {  // (a slice writes part of its tensor)
@@ -1080,7 +1090,10 @@ std::string Model::profile(int top) const {
   for (const Impl::Step& s : p_->steps) v.push_back(&s);
   std::stable_sort(v.begin(), v.end(), [](const Impl::Step* a, const Impl::Step* b) { return a->us > b->us; });
   std::ostringstream os;
-  for (size_t k = 0; k < v.size() && int(k) < top; ++k) os << int(v[k]->us) << " us  " << v[k]->what << "\n";
+  for (size_t k = 0; k < v.size() && int(k) < top; ++k) {
+    os << int(v[k]->us) << " us  " << v[k]->what << "\n";
+    if (v[k]->dyn_us > 0) os << int(v[k]->dyn_us) << " us  (of which run-time weights on the CPU)\n";
+  }
   return os.str();
 }
 

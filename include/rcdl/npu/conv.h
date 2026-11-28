@@ -227,6 +227,15 @@ class Conv2d {
   /// activations takes one operand as weights, new every run). For fp16 and
   /// for int8 with unchanged scales; not with Conv2dDesc::pack_rows.
   void updateWeights(const uint8_t* weights);
+  /// fp16: for each 16-bit weight of the NPU's layout, the index into the
+  /// constructor's [out_c][kh][kw][in_c] it holds, -1 for padding. A caller
+  /// that writes run-time weights itself computes where each comes from
+  /// once, then writes them straight into weights16() and flushes them with
+  /// syncWeights() (one pass, instead of updateWeights()' repack). Same
+  /// constraints as updateWeights.
+  std::vector<int32_t> weightOrder16() const;
+  uint16_t* weights16();
+  void syncWeights();
   /// Bytes the output occupies in the NPU's layout (an addend: the
   /// convolution's own output size, before a fused pool).
   size_t outputBytes() const;

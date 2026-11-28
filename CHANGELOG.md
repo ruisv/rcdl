@@ -116,20 +116,27 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   a slow core at a lowered clock under `schedutil`. `RCDL_NPU_SPIN=0` and
   `RCDL_NPU_BIG_CORES=0` turn these off.
 
+  Attention's K and V, the run-time weights of its products, go from the
+  CPU's copy straight into the NPU's weight layout in one pass on all cores
+  (`Conv2d::weightOrder16`, `weights16`, `syncWeights`). They used to be
+  converted once and then repacked on one thread. That repacking was 116 ms
+  of Paraformer's encoder's 508 ms on one core and is 24 ms now. A profile
+  (`npu_run --profile-all`) shows it on a line of its own.
+
   On the board, under `schedutil`:
   - ArcFace went from 310 ms to 63 ms;
   - YOLOP went from 1.2 s to 0.12 s in fp16 and from 650 ms to 110 ms in
     int8;
-  - SigLIP went from 1.5 s to 0.14 s on one NPU core and 0.095 s on three
+  - SigLIP went from 1.5 s to 0.12 s on one NPU core and 0.076 s on three
     (librknnrt's build: 0.18 s and 0.12 s);
-  - EdgeSAM's decoder went from 0.66 s to 0.10 s, and Paraformer's decoder
-    from 0.49 s to 0.097 s;
+  - EdgeSAM's decoder went from 0.66 s to 0.084 s, and Paraformer's decoder
+    from 0.49 s to 0.063 s (0.047 s on three cores);
   - NeuFlow went from 1.39 s to 0.52 s;
   - Depth-Anything (308x308, int8, `--int8-linear`) went from 3.3 s to
-    0.14 s on one core, at cosine 0.9998 against float (librknnrt's build:
+    0.125 s on one core, at cosine 0.9998 against float (librknnrt's build:
     0.995);
-  - Paraformer's encoder (400 frames) went from 4.6 s to 0.51 s on one core
-    and 0.36 s on three (librknnrt's build: 0.46 s and 0.40 s);
+  - Paraformer's encoder (400 frames) went from 4.6 s to 0.41 s on one core
+    and 0.27 s on three (librknnrt's build: 0.46 s and 0.40 s);
   - Real-ESRGAN fp16 is now one NPU submission.
 - **Open NPU backend: zero-copy image input through the Engine.**
   `Engine::inputFd()` returns the dma-buf of an `.rnpu` model's image

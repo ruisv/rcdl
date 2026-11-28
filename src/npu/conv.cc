@@ -764,6 +764,39 @@ struct Conv2d::Impl {
     return r <= G / 4 ? G / 4 : r <= G / 2 ? G / 2 : G;
   }
 
+  /// The order packWeights() writes an fp16 convolution's weights in: the
+  /// OHWI index of each, -1 for a padding one.
+  std::vector<int32_t> weightOrder16() const {
+    if (!d.fp16) fail("weightOrder16: fp16 convolutions only");
+    const unsigned kh = d.kernel_h, kw = d.kernel_w, IC = d.in_c;
+    const unsigned oc_count = d.depthwise ? 1 : alignUp(d.out_c, 2);
+    const unsigned groups = d.depthwise ? 64 / eb() : 32;
+    const unsigned ic1_n = divUp(d.depthwise ? in_c_aligned : w_c, groups);
+    const unsigned ic2_n = d.depthwise ? std::min(alignUp(in_c_aligned, groups), groups) : std::min(w_c, groups);
+    const unsigned oc2_n = std::min(oc_count, wa());
+    std::vector<int32_t> order;
+    for (unsigned oc1 = 0; oc1 < divUp(oc_count, wa()); ++oc1)
+      for (unsigned ic1 = 0; ic1 < ic1_n; ++ic1)
+        for (unsigned y = 0; y < kh; ++y)
+          for (unsigned x = 0; x < kw; ++x)
+            for (unsigned oc2 = 0; oc2 < oc2_n; ++oc2)
+              for (unsigned ic2 = 0; ic2 < ic2_n; ++ic2) {
+                const unsigned oc = oc1 * wa() + oc2;
+                const unsigned ic = ic1 * groups + ic2;
+                if (d.out_c > 2 && oc >= alignUp(d.out_c, 2) && !d.depthwise) continue;
+                if (!d.depthwise && oc >= unsigned(d.out_c)) {
+                  order.push_back(-1);
+                } else if (ic >= IC) {
+                  const bool keep = d.depthwise ? ic2 < dwLastGroupPad(IC, eb()) || ic < (IC / groups) * groups
+                                                : ic < w_c;
+                  if (keep) order.push_back(-1);
+                } else {
+                  order.push_back(int32_t(((size_t(oc) * kh + y) * kw + x) * IC + ic));
+                }
+              }
+    return order;
+  }
+
   void packWeights(const uint8_t* w) {
     const unsigned kh = d.kernel_h, kw = d.kernel_w, IC = d.in_c;
     const unsigned oc_count = d.depthwise ? 1 : alignUp(d.out_c, 2);
@@ -1664,6 +1697,18 @@ void Conv2d::updateWeights(const uint8_t* weights) {
   if (p.pack_in > 1 || p.pack_out > 1) fail("updateWeights on a row-packed convolution");
   p.packWeights(weights);
 }
+
+std::vector<int32_t> Conv2d::weightOrder16() const {
+  if (p_->pack_in > 1 || p_->pack_out > 1) fail("weightOrder16 on a row-packed convolution");
+  return p_->weightOrder16();
+}
+
+uint16_t* Conv2d::weights16() {
+  if (!p_->d.fp16 || !p_->weights) fail("weights16: an fp16 convolution with its weights");
+  return p_->weights->as<uint16_t>();
+}
+
+void Conv2d::syncWeights() { p_->weights->syncToDevice(); }
 
 void Conv2d::bindInput(const Buffer* buffer, size_t offset) {
   p_->bind(p_->bound_in, buffer, offset, p_->inputBytes(), "input");

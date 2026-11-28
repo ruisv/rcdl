@@ -389,6 +389,12 @@ These are measured on RK3588, and each one has a probe case (see
     multiplies by 1/s and BN adds zp − 128 (fp32 operand). It lands within
     one step of exact rounding (0.3% one off).
   - With `BS_OW_CFG` 0x2 or any other RDMA mode, both hang.
+- **Transpose mode** (`DPU_FEATURE_MODE_CFG.TP_EN`, the vendor runtime's
+  head split before its attention, int16 processing, `BS_OW_CFG` 0x7fe,
+  `WDMA_SIZE_0.TP_PRECISION`): the DPU writes each surface's W x H
+  16-byte atoms transposed, atom (w, h) at w·H + h. It moves whole atoms
+  (8 fp16 values), so it can lay out K as a convolution's weights but not
+  V, which needs its values transposed within the atoms. Not used yet.
 - **A multiplier per channel from memory:** BN with `BN_MUL_SRC` reads one
   fp16 value per channel from `BN_BASE_ADDR` with `NRDMA_CFG` DATA_USE 4
   (the fp16 PReLU's slopes are read the same way). DATA_USE 1, 2 and 3
@@ -453,12 +459,15 @@ These are measured on RK3588, and each one has a probe case (see
 On the board, with RCDL built:
 
 ```bash
-./build/npu_conv_probe [--core 3]     # int8 convolutions: 150 cases, bit-exact
+./build/npu_conv_probe [--core 3]     # int8 convolutions: 158 cases, bit-exact
 ./build/npu_f16_probe  [--core 3]     # fp16 convolutions (with an addend, transposed), linear layers,
-                                      # lookup tables, add / multiply, pools, upsampling: 59 cases
+                                      # lookup tables, add / multiply, pools, upsampling: 61 cases
 ./build/npu_ln_probe   [--core 3]     # LayerNorm on the NPU, stage by stage: both recipes, 9 cases
 ./build/npu_softmax_probe --softmax  # softmax on the NPU, stage by stage: 5 shapes
+./build/npu_cvt_probe  [--core 3]     # int8 <-> fp16 on the DPU, the per-channel multiply: 20 cases
 ./build/npu_layer_probe [--core 3]    # pools, chains, fused pools: 35 (37 on three cores)
+./build/npu_dpu_raw IN OUT 0xREG=0xVAL ...  # one DPU task, every register given, its input
+                                      # filled with element indices: what a setting does to the data
 RCDL_OPEN_NPU=1 PYTHONPATH=build:python python -m pytest tests/
 ```
 
