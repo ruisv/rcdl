@@ -106,6 +106,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     one depthwise convolution, which quantizes once as the CPU round trip it
     replaces did (YOLOP int8: 13 NPU segments -> 3, 165 -> about 110 ms);
     the mean of a large map in int8 too;
+  - an fp16 convolution whose weights do not fit the convolution buffer
+    whole (RTMW's 7 x 7 over 512 channels on an 8 x 6 map): over slices of
+    its input channels that do, each adding the one before in its EW stage
+    (RTMW: 41 -> 17 ms);
   - convolutions and max pools with `auto_pad` SAME_UPPER / SAME_LOWER (an
     even kernel padded at one end: PP-OCRv6's detector, 235 -> 102 ms);
   - an int8 PReLU with one slope per channel, all in [0, 1), in the

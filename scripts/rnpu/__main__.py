@@ -377,6 +377,32 @@ def emit(em, g, inputs, P=None, args_=None):
                 names[key] = nm
             for opn, ins, out, attrs in steps:
                 em.node(opn, [names[i] for i in ins], [names[out]], **attrs)
+        elif op.kind == "ksplit":
+            # A convolution over slices of its input channels (its weights
+            # past the convolution buffer whole), each adding the last.
+            x = need_npu(op.ins[0])
+            root, off = P.views.find(P.resolve(op.ins[0]))
+            root_id = em.ids[npu_entry(root)]
+            C, H, W = npum.tchw(P, P.resolve(op.ins[0]))
+            prev = None
+            for k, (c0, c1) in enumerate(op.parts):
+                vin = f"{op.out}:kin{k}"
+                g.shape[vin] = [1, c1 - c0, H, W]
+                if P.q(op.ins[0])[0] != 1.0:
+                    P.f16s[vin] = P.q(op.ins[0])[0]
+                em.tensor(vin + "@npu", where="npu", c=c1 - c0, h=H, w=W, root=root_id, off=int(off + c0),
+                          q=[float(P.q(op.ins[0])[0]), 0], fmt="f16")
+                last = k == len(op.parts) - 1
+                pout = op.out if last else f"{op.out}:kp{k}"
+                if not last:
+                    g.shape[pout] = list(g.shape[op.out])
+                sub = npum.Op("conv", None, [], [vin], pout, w=op.w[:, c0:c1], wname=None,
+                              b=op.b if k == 0 else None, kh=op.kh, kw=op.kw, sh=op.sh, sw=op.sw, pads=op.pads,
+                              dw=False, pix=False, act=npum.ACT_NONE, relu=False, add=prev, prelu=None, lut_step=None)
+                em.node("NpuConv", [], [], **npum.conv_attrs_f16(P, sub))
+                em.nodes[-1]["in"] = [em.ids[vin + "@npu"]] + ([em.ids[npu_entry(prev)]] if prev else [])
+                em.nodes[-1]["out"] = [em.ids[made_npu(pout)]]
+                prev = pout
         elif op.kind == "gapc":
             # A large map's mean: means of 4 x 4 (depthwise, stride 4), then
             # the whole remaining map's.

@@ -719,6 +719,20 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
             ok = (grp == 1 or dw) and list(dil) == [1, 1] and 1 <= kh <= 16 and 1 <= kw <= 16 and \
                 (patch or (max(st) <= 7 and fits_cbuf(C, Wi, kh, kw, st[0], O, fp16, dw, H=Hi))) and \
                 pads is not None and max(pads) <= 15 and g.shape[n.inputs[0]][0] == 1
+            # fp16, weights past the convolution buffer (RTMW's 7 x 7 over 512
+            # channels): over slices of the input channels that fit, each
+            # convolution adding the one before in its EW stage.
+            if not ok and fp16 and grp == 1 and not pix and list(dil) == [1, 1] and 1 <= kh <= 16 and \
+                    1 <= kw <= 16 and max(st) <= 7 and pads is not None and max(pads) <= 15 and \
+                    g.shape[n.inputs[0]][0] == 1 and C >= 32 and n.outputs[0] not in outputs:
+                ck = next((c for c in (256, 128, 64, 32, 16) if c < C and
+                           fits_cbuf(c, Wi, kh, kw, st[0], O, True, False, H=Hi)), None)
+                if ck is not None:
+                    b = g.consts[n.inputs[2]] if len(n.inputs) > 2 and n.inputs[2] else None
+                    parts = [(c0, min(C, c0 + ck)) for c0 in range(0, C, ck)]
+                    take(Op("ksplit", n, [n], [n.inputs[0]], n.outputs[0], w=np.asarray(w), b=b, kh=kh, kw=kw,
+                            sh=st[0], sw=st[1], pads=list(pads), parts=parts))
+                    continue
             if ok and (C >= 2 or pix or fp16):
                 b = g.consts[n.inputs[2]] if len(n.inputs) > 2 and n.inputs[2] else None
                 conv = dict(w=w, wname=n.inputs[1], b=b, kh=kh, kw=kw, sh=st[0], sw=st[1], pads=list(pads),
