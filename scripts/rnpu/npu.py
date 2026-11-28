@@ -801,6 +801,26 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
                 conv = dict(w=wc, wname=None, b=b, kh=kh, kw=kw, sh=1, sw=1, pads=[0, 0, 0, 0], dw=False, pix=False,
                             deconv=kw, **({"deconv_h": kh} if kh != kw else {}),
                             copy=bool(n.attr("rnpu_copy", 0)))
+        elif n.op == "AveragePool" and is_act4(n.inputs[0]) and len(g.shape[n.inputs[0]]) == 4 and \
+                g.shape[n.inputs[0]][0] == 1 and len(n.attr("kernel_shape", [])) == 2:
+            # A depthwise convolution of weights 1 / (kh kw): exact when no
+            # window reaches the padding, or the padding counts (zeros).
+            # Excluded padding a window reaches (PP-LiteSeg's 3 x 3, stride
+            # 2) divides those windows by fewer: the CPU's.
+            kh, kw = n.attr("kernel_shape")
+            st = list(n.attr("strides", [1, 1]))
+            pt, pl, pb, pr = list(n.attr("pads", [0, 0, 0, 0]))
+            C, H, W = chw(g.shape[n.inputs[0]])
+            OH, OW = g.shape[n.outputs[0]][2:]
+            reach = pt > 0 or pl > 0 or (OH - 1) * st[0] - pt + kh > H or (OW - 1) * st[1] - pl + kw > W
+            if n.attr("auto_pad", "NOTSET") in ("NOTSET", "VALID") and \
+                    list(n.attr("dilations", [1, 1])) == [1, 1] and max(st) <= 7 and kh <= 16 and kw <= 16 and \
+                    OH == (H + pt + pb - kh) // st[0] + 1 and OW == (W + pl + pr - kw) // st[1] + 1 and \
+                    (not reach or n.attr("count_include_pad", 0)) and max(pt, pl, pb, pr) <= 15 and \
+                    (C >= 2 or fp16) and fits_cbuf(C, W, kh, kw, st[0], C, fp16, True, H=H):
+                conv = dict(w=np.full((C, 1, kh, kw), 1.0 / (kh * kw), np.float32), wname=None, b=None, kh=kh, kw=kw,
+                            sh=st[0], sw=st[1], pads=[pt, pl, pb, pr], dw=True, pix=False,
+                            copy=n.outputs[0].endswith("::pool"))  # (split_pools' middle has no range of its own)
         elif n.op == "Gemm" and g.is_const(n.inputs[1]) and len(g.shape[n.inputs[0]]) == 2 and \
                 g.shape[n.inputs[0]][0] == 1 and n.attr("transA", 0) == 0 and n.attr("alpha", 1.0) == 1.0 and \
                 n.attr("beta", 1.0) == 1.0 and (len(n.inputs) < 3 or not n.inputs[2] or g.is_const(n.inputs[2])):
@@ -826,8 +846,11 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
                 # A larger map (EdgeSAM's squeeze-and-excitation over 256 x
                 # 256): means of 4 x 4 (depthwise, stride 4) until it is 16
                 # or less, then the whole map's.
+                # (or a map of 16 x 16 or less whose window does not fit the
+                # buffer: PP-LiteSeg's 1024 channels)
                 stages, h, w = [], H, W
-                while (h > 16 or w > 16) and h % 4 == 0 and w % 4 == 0 and fits_cbuf(C, w, 4, 4, 4, C, fp16, True, H=h):
+                while (h > 16 or w > 16 or not fits_cbuf(C, w, h, w, 0, C, fp16, True)) and h % 4 == 0 and \
+                        w % 4 == 0 and h >= 4 and w >= 4 and fits_cbuf(C, w, 4, 4, 4, C, fp16, True, H=h):
                     stages.append((h, w))
                     h, w = h // 4, w // 4
                 if stages and h <= 16 and w <= 16 and fits_cbuf(C, w, h, w, 0, C, fp16, True):

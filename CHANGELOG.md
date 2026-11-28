@@ -126,7 +126,14 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     deconvolution with a stride of 1 along the row now runs too). One 4 x 4
     deconvolution costs as a convolution over its output, so the halves
     take 1/8 of its time. A nearest Resize of 4 or 8 is a chain of 2x ones
-    (PP-OCRv6's detector, its FPN's: 85 -> 75 ms).
+    (PP-OCRv6's detector, its FPN's: 85 -> 75 ms);
+  - an AveragePool whose windows never reach the padding, or count it, as a
+    depthwise convolution; one whose windows tile the map past the stride
+    of 7 as two (PP-LiteSeg's 8 x 8: 4 x 4, then 2 x 2); a global average
+    over a map of 16 x 16 or less whose window does not fit the buffer
+    through the 4 x 4 means (PP-LiteSeg's 1024 channels). PP-LiteSeg's
+    pooling pyramid runs on the NPU: 62 -> 40 ms with the CPU changes
+    below, at cosine 0.99608 against float (0.99611);
     Real-ESRGAN runs on the NPU alone in int8 too: 197 -> 34 ms on one
     core, 19 ms on three, at cosine 0.99836 against float (0.99783 with its
     PReLUs and tail on the CPU); fp16 61 -> 56 ms;
@@ -191,7 +198,12 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   of Paraformer's encoder's 508 ms on one core and is 24 ms now. A profile
   (`npu_run --profile-all`) shows it on a line of its own.
 
-  The CPU fallbacks got faster too: elementwise operators run on all cores
+  The CPU fallbacks got faster too. A parallel job splits into four chunks
+  per worker, which claim them as they finish: a slow core (an A55, or an
+  A76 the governor has not clocked up) takes fewer. A linear Resize is two
+  passes (along the rows, then down the columns), and a pool window inside
+  the map skips the border checks (PP-LiteSeg's x8 output 12.5 -> 3.5 ms,
+  its 3 x 3 pools 9.7 -> 4-5 ms). Elementwise operators run on all cores
   (a broadcast one over rows, each chunk starting from its own row), and a
   Concat or Split whose blocks are a few values (NeuFlow's coordinates: one
   value per row, 248K rows) copies them in a loop instead of a call per

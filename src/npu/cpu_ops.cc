@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <numeric>
 #include <string>
@@ -109,7 +110,16 @@ class Pool {
     want_ = std::max(1, n);
   }
   void run(int64_t n, const std::function<void(int64_t, int64_t)>& fn, int64_t min_chunk) {
-    const int64_t chunks = std::min<int64_t>(want_, std::max<int64_t>(1, n / std::max<int64_t>(1, min_chunk)));
+    // Four chunks a worker: they claim them as they finish, so a core that
+    // runs slow (an A55, or an A76 the governor has not clocked up yet)
+    // takes fewer (PP-LiteSeg's 3 x 3 average pool over 128 planes: one
+    // chunk a worker, 7.5 ms, the slowest worker's).
+    const int64_t chunks =
+        std::min<int64_t>(int64_t(want_) * 4, std::max<int64_t>(1, n / std::max<int64_t>(1, min_chunk)));
+    if (want_ <= 1) {
+      fn(0, n);
+      return;
+    }
     if (chunks <= 1) {
       fn(0, n);
       return;
@@ -1108,6 +1118,22 @@ Kernel buildPool(const std::string& op, const Value& n, Tensor* x, Tensor* y) {
         float* yp = Y + nc * OH * OW;
         for (int64_t oy = 0; oy < OH; ++oy)
           for (int64_t ox = 0; ox < OW; ++ox) {
+            const int64_t y0 = oy * k.sh - k.pt, x0 = ox * k.sw - k.pl;
+            if (kind != 2 && y0 >= 0 && x0 >= 0 && y0 + (k.kh - 1) * k.dh < H && x0 + (k.kw - 1) * k.dw < W) {
+              // a window inside the map: no checks
+              float m = -std::numeric_limits<float>::infinity();
+              double s = 0;
+              for (int64_t i = 0; i < k.kh; ++i) {
+                const float* r = xp + (y0 + i * k.dh) * W + x0;
+                for (int64_t j = 0; j < k.kw; ++j) {
+                  const float v = r[j * k.dw];
+                  m = std::max(m, v);
+                  s += v;
+                }
+              }
+              yp[oy * OW + ox] = kind == 0 ? m : float(s / double(k.kh * k.kw));
+              continue;
+            }
             float m = -std::numeric_limits<float>::infinity();
             double s = 0;
             int64_t cnt = 0;
@@ -1450,6 +1476,41 @@ Kernel buildResize(const Value& n, Tensor* x, Tensor* y) {
   bool one_tap = ty.n == 1 && tx.n == 1;
   for (size_t k = 0; one_tap && k < ty.w.size(); ++k) one_tap = ty.w[k] == 1.f;
   for (size_t k = 0; one_tap && k < tx.w.size(); ++k) one_tap = tx.w[k] == 1.f;
+  if (!one_tap) {
+    // Separable: every input row interpolated along x once (H x OW per
+    // plane), then each output row from its taps of those; both passes by
+    // rows on all cores (PP-LiteSeg's x8 of 19 planes, 12 -> 1.5 ms).
+    auto tmp = std::make_shared<std::vector<float>>(size_t(planes * H * OW));
+    return [=] {
+      const float* X = x->ptr();
+      float* Y = y->ptr();
+      float* T = tmp->data();
+      parallelFor(planes * H, [&](int64_t bb, int64_t ee) {
+        for (int64_t r = bb; r < ee; ++r) {
+          const float* row = X + r * W;
+          float* t = T + r * OW;
+          for (int64_t ox = 0; ox < OW; ++ox) {
+            float s = 0;
+            for (int j = 0; j < tx.n; ++j) s += row[tx.idx[size_t(ox * tx.n + j)]] * tx.w[size_t(ox * tx.n + j)];
+            t[ox] = s;
+          }
+        }
+      }, 4);
+      parallelFor(planes * OH, [&](int64_t bb, int64_t ee) {
+        for (int64_t r = bb; r < ee; ++r) {
+          const int64_t p = r / OH, oy = r % OH;
+          float* q = Y + r * OW;
+          const float* tp = T + p * H * OW;
+          for (int64_t ox = 0; ox < OW; ++ox) q[ox] = 0.f;
+          for (int i = 0; i < ty.n; ++i) {
+            const float wy = ty.w[size_t(oy * ty.n + i)];
+            const float* t = tp + ty.idx[size_t(oy * ty.n + i)] * OW;
+            for (int64_t ox = 0; ox < OW; ++ox) q[ox] += t[ox] * wy;
+          }
+        }
+      }, 4);
+    };
+  }
   return [=] {
     const float* X = x->ptr();
     float* Y = y->ptr();

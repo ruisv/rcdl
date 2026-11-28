@@ -388,6 +388,33 @@ def fold_affine(g):
                 break
 
 
+def split_pools(g):
+    """An AveragePool whose windows tile the map (kernel == stride, no
+    padding) past the NPU's stride of 7 (PP-LiteSeg's 8 x 8 over 16 x 16):
+    two of them, kernel and stride a and s / a (the mean of equal blocks'
+    means is the mean)."""
+    for n in list(g.nodes):
+        if n.op != "AveragePool":
+            continue
+        k, st = list(n.attr("kernel_shape", [])), list(n.attr("strides", [1, 1]))
+        x, y = n.inputs[0], n.outputs[0]
+        s = g.shape.get(x)
+        if not s or len(s) != 4 or len(k) != 2 or k != st or max(k) <= 7 or any(n.attr("pads", [0, 0, 0, 0])) or \
+                n.attr("auto_pad", "NOTSET") not in ("NOTSET", "VALID") or n.attr("ceil_mode", 0) or \
+                s[2] % k[0] or s[3] % k[1]:
+            continue
+        a = [next((f for f in (4, 2, 3, 5, 6, 7) if v % f == 0 and v // f <= 7 and f <= 7), 0) for v in k]
+        if not all(a):
+            continue
+        mid = y + "::pool"
+        g.shape[mid] = [s[0], s[1], s[2] // a[0], s[3] // a[1]]
+        g.dtype[mid] = g.dtype.get(x, np.dtype(np.float32))
+        b = [v // f for v, f in zip(k, a)]
+        i = g.nodes.index(n)
+        g.nodes[i:i + 1] = [Node("AveragePool", [x], [mid], dict(kernel_shape=a, strides=a), n.name + "/a"),
+                            Node("AveragePool", [mid], [y], dict(kernel_shape=b, strides=b), n.name + "/b")]
+
+
 def pixel_shuffle(g):
     """DepthToSpace (4-D, block b in 2..8) as two transposed convolutions of
     one axis each, kernel == stride == b, weights 0 / 1: along the row (C to
@@ -1012,6 +1039,7 @@ def lower_forms(g, unroll=False):
     needs a calibrated range)."""
     canonical(g)
     pixel_shuffle(g)
+    split_pools(g)
     if unroll:
         unroll_batch(g)
     g.prune()
