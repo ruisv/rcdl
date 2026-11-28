@@ -42,10 +42,10 @@ and how to extend the backend.
   Under the default `schedutil` governor:
   - Paraformer's encoder (fp16, 400 frames) takes 0.51 s on one NPU core and
     0.36 s on three, against 4.6 s with all of it on the CPU (librknnrt's
-    build: 0.46 s);
+    build: 0.46 s and 0.40 s);
   - SigLIP (fp16) takes 0.14 s on one core and 0.095 s on three, against
     1.5 s with its LayerNorms, GELUs and MLP outputs on the CPU (librknnrt's
-    build: 0.17 s).
+    build: 0.18 s and 0.12 s).
 
 ## Architecture
 

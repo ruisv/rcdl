@@ -91,13 +91,13 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - YOLOP went from 1.2 s to 0.12 s in fp16 and from 650 ms to 110 ms in
     int8;
   - SigLIP went from 1.5 s to 0.14 s on one NPU core and 0.095 s on three
-    (librknnrt's build: 0.17 s);
+    (librknnrt's build: 0.18 s and 0.12 s);
   - EdgeSAM's decoder went from 0.66 s to 0.10 s, and Paraformer's decoder
     from 0.49 s to 0.12 s;
   - Depth-Anything (308x308, int8, `--int8-linear`) went from 3.3 s to
     0.19 s, at cosine 0.9998 against float (librknnrt's build: 0.995);
   - Paraformer's encoder (400 frames) went from 4.6 s to 0.51 s on one core
-    and 0.36 s on three (librknnrt's build: 0.46 s);
+    and 0.36 s on three (librknnrt's build: 0.46 s and 0.40 s);
   - Real-ESRGAN fp16 is now one NPU submission.
 - **Open NPU backend: zero-copy image input through the Engine.**
   `Engine::inputFd()` returns the dma-buf of an `.rnpu` model's image
