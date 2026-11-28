@@ -127,13 +127,23 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     deconvolution costs as a convolution over its output, so the halves
     take 1/8 of its time. A nearest Resize of 4 or 8 is a chain of 2x ones
     (PP-OCRv6's detector, its FPN's: 85 -> 75 ms);
-  - an AveragePool whose windows never reach the padding, or count it, as a
-    depthwise convolution; one whose windows tile the map past the stride
-    of 7 as two (PP-LiteSeg's 8 x 8: 4 x 4, then 2 x 2); a global average
-    over a map of 16 x 16 or less whose window does not fit the buffer
-    through the 4 x 4 means (PP-LiteSeg's 1024 channels). PP-LiteSeg's
-    pooling pyramid runs on the NPU: 62 -> 40 ms with the CPU changes
-    below, at cosine 0.99608 against float (0.99611);
+  - an AveragePool as a depthwise convolution; one whose windows tile the
+    map past the stride of 7 as two (PP-LiteSeg's 8 x 8: 4 x 4, then 2 x 2);
+    a global average over a map of 16 x 16 or less whose window does not
+    fit the buffer through the 4 x 4 means (PP-LiteSeg's 1024 channels).
+    One that excludes the padding its windows reach (PP-LiteSeg's 3 x 3,
+    stride 2) takes a factor per output row and column, kh over the rows it
+    counts and kw over the columns (`Conv2dDesc::row_scale` / `col_scale`):
+    the tasks split where a factor changes, each reading its own
+    multipliers per channel. PP-LiteSeg's backbone and pooling pyramid run
+    on the NPU: 62 -> 19 ms with the CPU changes below, at cosine 0.99622
+    against float (0.99611 before);
+  - (opt-in, `RNPU_BILINEAR=1`) a half-pixel linear Resize by an even
+    factor as a nearest one, then a depthwise [1/2, 1, ..., 1, 1/2] / s
+    filter down the columns and along the rows, with a factor on the first
+    and last s / 2 rows and columns (they read padding): exact. Off by
+    default: PP-LiteSeg's feed its fusion blocks' channel means and maxima
+    on the CPU, where the CPU's own resize costs less;
     Real-ESRGAN runs on the NPU alone in int8 too: 197 -> 34 ms on one
     core, 19 ms on three, at cosine 0.99836 against float (0.99783 with its
     PReLUs and tail on the CPU); fp16 61 -> 56 ms;
@@ -234,6 +244,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - Matcha's decoder (512 frames) went from 4.1 s to 0.088 s, at cosine
     1.000000 against float, and its encoder runs in 15 ms; Vocos in 23 ms;
   - Real-ESRGAN fp16 is now one NPU submission.
+- **Fixed: an open-NPU convolution over the whole input's width writing
+  fewer output columns** (a column band of factors per column) skipped no
+  output columns at each line's end.
 - **Fixed: an open-NPU deconvolution with an odd number of output
   channels.** The NPU's DECONV mode writes them wrong (3 and 7 are; 4, 6,
   8, 12, 16, 20 and 24 are exact, int8 and fp16). `Conv2d` adds a zero

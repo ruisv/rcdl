@@ -142,6 +142,14 @@ struct Conv2dDesc {
   /// in real units (0 = unknown: then taken as 128 output steps over the
   /// smallest negative slope). Sizes how far the BS stage scales up.
   float prelu_in_absmax = 0.f;
+  /// int8: output row y and column x scaled by row_scale[y] * col_scale[x]
+  /// (one factor per output row / column; empty: all 1), on the
+  /// accumulator before the output conversion. An average pool that
+  /// excludes the padding its windows reach is a depthwise convolution of
+  /// weights 1 / (kh kw) with kh / (rows it counts) and kw / (columns it
+  /// counts) here. The tasks split where a factor changes (one core), each
+  /// reading its own multipliers per channel.
+  std::vector<float> row_scale, col_scale;
 
   /// A transposed convolution (ConvTranspose) of this stride on both axes,
   /// 0 = an ordinary one. The kernel must equal the stride and there is
@@ -214,6 +222,10 @@ struct Requant {
   // (the vendor runtime's way: a negative slope times a negative value
   // multiplied first and shifted after saturates).
   uint32_t slope_shift = 14;
+  // Desc::row_scale / col_scale: the distinct products, and per product
+  // the multipliers per channel (mul is set_mul[0]).
+  std::vector<float> set_factor;
+  std::vector<std::vector<uint32_t>> set_mul;
 };
 
 class Conv2d {

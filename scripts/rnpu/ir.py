@@ -388,6 +388,82 @@ def fold_affine(g):
                 break
 
 
+def bilinear_convs(g):
+    """int8: a linear Resize, half-pixel, by a whole factor s per axis, even
+    (PP-LiteSeg's 2, 4 and 8), as a nearest one, then down the columns a
+    depthwise (s + 1) x 1 convolution of [1/2, 1, ..., 1, 1/2] / s and a Mul
+    by a factor per row, then the same along the rows (1 x (s + 1)) and a
+    factor per column. With zero padding, the first and last s / 2 rows read
+    the edge row's value and padding only: their factor (1 over the weight
+    their taps keep) gives the edge row's value, as the clamped bilinear
+    does. An axis of size 1 is constant (the nearest alone). The planner
+    fuses each Mul into its convolution (Conv2dDesc::row_scale / col_scale);
+    the rewritten graph is ONNX as it is (the CPU runs it the same)."""
+    for n in list(g.nodes):
+        if n.op != "Resize" or n.attr("mode", "nearest") != "linear" or \
+                n.attr("coordinate_transformation_mode", "half_pixel") not in ("half_pixel", "pytorch_half_pixel"):
+            continue
+        x, y = n.inputs[0], n.outputs[0]
+        si, so = g.shape.get(x), g.shape.get(y)
+        # (not a model output: its float result costs the CPU more as int8
+        # converted than as its own resize, PP-LiteSeg's x8 to 512 x 512)
+        if not si or not so or len(si) != 4 or si[0] != 1 or list(si[:2]) != list(so[:2]) or y in g.outputs:
+            continue
+        (H, W), (OH, OW) = si[2:], so[2:]
+        if OH % H or OW % W or OH == 1 or OW == 1:
+            continue
+        sh, sw = OH // H, OW // W
+        axes = []  # (axis, s) that need the convolution
+        ok = True
+        for ax, s, n_in in ((2, sh, H), (3, sw, W)):
+            if s == 1 or n_in == 1:
+                continue
+            if s % 2 or s > 14:
+                ok = False
+            axes.append((ax, s))
+        if not ok:
+            continue
+        C = si[1]
+        nodes, cur = [], x
+        if (sh, sw) != (1, 1):
+            u = y + "::near" if axes else y
+            sz = y + "::sizes"
+            g.consts[sz] = np.array([1, C, OH, OW], np.int64)
+            g.shape[sz], g.dtype[sz] = [4], np.dtype(np.int64)
+            nodes.append(Node("Resize", [x, "", "", sz], [u], dict(mode="nearest", nearest_mode="floor",
+                                                                     coordinate_transformation_mode="asymmetric",
+                                                                     rnpu_copy=1), n.name + "/nearest"))
+            g.shape[u], g.dtype[u] = [1, C, OH, OW], g.dtype.get(x, np.dtype(np.float32))
+            cur = u
+        for k, (ax, s) in enumerate(axes):
+            taps = np.ones(s + 1) / s
+            taps[0] = taps[-1] = 0.5 / s
+            L = OH if ax == 2 else OW
+            keep = np.array([sum(taps[j] for j in range(s + 1) if 0 <= i - s // 2 + j < L) for i in range(L)])
+            last = k == len(axes) - 1
+            c_out, m_out = y + f"::blur{ax}", (y if last else y + f"::scaled{ax}")
+            wn, fn = y + f"::w{ax}", y + f"::f{ax}"
+            kshape = [s + 1, 1] if ax == 2 else [1, s + 1]
+            g.consts[wn] = np.broadcast_to(taps.reshape([1, 1] + kshape), [C, 1] + kshape).astype(np.float32).copy()
+            g.consts[fn] = (1.0 / keep).astype(np.float32).reshape([1, 1, L, 1] if ax == 2 else [1, 1, 1, L])
+            for t in (wn, fn):
+                g.shape[t], g.dtype[t] = list(g.consts[t].shape), np.dtype(np.float32)
+            pads = [s // 2, 0, s // 2, 0] if ax == 2 else [0, s // 2, 0, s // 2]
+            nodes.append(Node("Conv", [cur, wn], [c_out], dict(kernel_shape=kshape, pads=pads, group=C, rnpu_copy=1),
+                              n.name + f"/blur{ax}"))
+            nodes.append(Node("Mul", [c_out, fn], [m_out], {}, n.name + f"/edge{ax}"))
+            for t in (c_out, m_out):
+                g.shape[t], g.dtype[t] = [1, C, OH, OW], g.dtype.get(x, np.dtype(np.float32))
+            cur = m_out
+        i = g.nodes.index(n)
+        if not nodes:  # the same size: its readers take the input
+            if y in g.outputs:
+                continue
+            for c in g.nodes:
+                c.inputs = [x if t == y else t for t in c.inputs]
+        g.nodes[i:i + 1] = nodes
+
+
 def split_pools(g):
     """An AveragePool whose windows tile the map (kernel == stride, no
     padding) past the NPU's stride of 7 (PP-LiteSeg's 8 x 8 over 16 x 16):
@@ -1031,7 +1107,7 @@ def unroll_batch(g):
     g.nodes = nodes
 
 
-def lower_forms(g, unroll=False):
+def lower_forms(g, unroll=False, bilinear=False):
     """canonical(), for the compiler alone: the ops it writes (HardSwish,
     Gelu, Mish) may not exist at the model's opset, so onnxruntime runs
     (reference, calibration) happen before. With `unroll`, batches through
@@ -1040,6 +1116,8 @@ def lower_forms(g, unroll=False):
     canonical(g)
     pixel_shuffle(g)
     split_pools(g)
+    if bilinear:
+        bilinear_convs(g)
     if unroll:
         unroll_batch(g)
     g.prune()

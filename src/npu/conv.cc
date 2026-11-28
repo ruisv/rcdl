@@ -86,6 +86,8 @@ struct Task {
   // A band of columns (a row too wide for the buffer): input columns
   // [x0, x0 + xw), output columns from ox0. xw 0: the whole width.
   unsigned x0 = 0, xw = 0, ox0 = 0;
+  unsigned oy0 = 0;  // its first output row
+  unsigned set = 0;  // which of Requant::set_mul its BS stage reads
 };
 
 }  // namespace
@@ -194,7 +196,7 @@ struct Conv2d::Impl {
     return lut_id;
   }
   /// The per-channel BS layout: per-channel weights, or a lookup table.
-  bool pcMul() const { return perChannel() || (lutFn() != 0 && !d.fp16) || preluSplit(); }
+  bool pcMul() const { return perChannel() || (lutFn() != 0 && !d.fp16) || preluSplit() || regions(); }
   bool reluOn() const { return d.relu || d.activation == Activation::kRelu; }
   /// Weight zero point (uint8 domain) of output channel `oc`.
   int wzp(unsigned oc) const {
@@ -293,8 +295,9 @@ struct Conv2d::Impl {
   /// (OHWI) and biases. False (d stays `user`) when packing does not apply.
   bool packRows(const uint8_t* w, const int32_t* b, std::vector<uint8_t>& pw, std::vector<int32_t>& pb) {
     const Conv2dDesc& u = user;
-    if (!u.pack_rows || u.depthwise || u.add || u.max_pool.enabled || u.fp16 || u.deconv || !u.prelu.empty())
-      return false;  // (a PReLU's slopes are per output channel)
+    if (!u.pack_rows || u.depthwise || u.add || u.max_pool.enabled || u.fp16 || u.deconv || !u.prelu.empty() ||
+        !u.row_scale.empty() || !u.col_scale.empty())
+      return false;  // (a PReLU's slopes are per output channel; factors per output row and column)
     const int sy = u.strideH(), kh = u.kernel_h, kw = u.kernel_w, pt = u.pad_top;
     // The output decides: a narrow output halves the DPU's work, and a
     // narrow input packed with it keeps the convolution engine on 32
@@ -439,6 +442,69 @@ struct Conv2d::Impl {
     t.input_offset =
         pix ? pix_stride * pbpp() * t.top_slice : lineBytes(d.in_w) * t.top_slice * pack_in + t.x0 * 16;
     t.output_offset = lineBytes(d.outW()) * out_row * pack_out + t.ox0 * 16;
+    t.oy0 = out_row;
+  }
+
+  // ---- output factors per row and column (Desc::row_scale / col_scale) --
+  bool regions() const { return !d.row_scale.empty() || !d.col_scale.empty(); }
+  float rowScale(unsigned y) const { return d.row_scale.empty() ? 1.f : d.row_scale[y]; }
+  float colScale(unsigned x) const { return d.col_scale.empty() ? 1.f : d.col_scale[x]; }
+  /// The distinct products row_scale[y] * col_scale[x], in order met.
+  std::vector<float> regionFactors() const {
+    std::vector<float> f;
+    for (unsigned y = 0; y < unsigned(d.outH()); ++y)
+      for (unsigned x = 0; x < unsigned(d.outW()); ++x) {
+        const float v = rowScale(y) * colScale(x);
+        if (std::find(f.begin(), f.end(), v) == f.end()) f.push_back(v);
+      }
+    return f;
+  }
+  /// rowTasks() cut where a factor changes: column groups (within each, the
+  /// bands the buffer needs), each task split at the rows a factor changes
+  /// on, and given the set of its product.
+  void regionTasks() {
+    const unsigned OH = unsigned(d.outH()), OW = unsigned(d.outW()), sx = unsigned(d.stride),
+                   sy = d.strideH(), kw = unsigned(d.kernel_w), kh = d.kernel_h, W = d.in_w, H = d.in_h;
+    const std::vector<float> fs = regionFactors();
+    std::vector<unsigned> cc = {0}, rc = {0};
+    for (unsigned x = 1; x < OW; ++x)
+      if (colScale(x) != colScale(x - 1)) cc.push_back(x);
+    for (unsigned y = 1; y < OH; ++y)
+      if (rowScale(y) != rowScale(y - 1)) rc.push_back(y);
+    cc.push_back(OW);
+    rc.push_back(OH);
+    const unsigned need = columnBands();
+    for (size_t g = 0; g + 1 < cc.size(); ++g) {
+      const unsigned c0 = cc[g], c1 = cc[g + 1], bands = divUp(need * (c1 - c0), OW);
+      for (unsigned b = 0; b < bands; ++b) {
+        const unsigned o0 = c0 + (c1 - c0) * b / bands, o1 = c0 + (c1 - c0) * (b + 1) / bands;
+        if (o1 == o0) continue;
+        const int first = int(o0 * sx) - d.pad_left, last = int((o1 - 1) * sx) - d.pad_left + int(kw) - 1;
+        const unsigned x0 = unsigned(std::max(first, 0)), x1 = unsigned(std::min(last, int(W) - 1));
+        const int pl = std::max(-first, 0), pr = std::max(last - int(W) + 1, 0);
+        bool first_task = true;
+        for (const Task& t : rowTasksOf(kernels, x0, x1 - x0 + 1, o0, o1 - o0, pl, pr)) {
+          const unsigned a0 = t.oy0, a1 = t.oy0 + t.output_height;
+          for (size_t r = 0; r + 1 < rc.size(); ++r) {
+            const unsigned a = std::max(a0, rc[r]), e = std::min(a1, rc[r + 1]);
+            if (a >= e) continue;
+            Task u = t;
+            const int top = int(a * sy) - int(d.pad_top), bot = int((e - 1) * sy) - int(d.pad_top) + int(kh) - 1;
+            u.top_slice = unsigned(std::max(top, 0));
+            u.pad_top = unsigned(std::max(-top, 0));
+            u.bottom_slice = unsigned(std::min(bot, int(H) - 1));
+            u.pad_bottom = unsigned(std::max(bot - int(H) + 1, 0));
+            u.first_on_core = first_task;
+            if (!first_task && !t.reuse) u.first_on_core = true;  // (streamed weights: fetched again)
+            first_task = false;
+            finishTask(u, a);
+            if (u.output_height != e - a) fail("a region task produced the wrong number of rows");
+            u.set = unsigned(std::find(fs.begin(), fs.end(), rowScale(a) * colScale(o0)) - fs.begin());
+            tasks.push_back(u);
+          }
+        }
+      }
+    }
   }
 
   /// The whole output in tasks of as many input rows as the convolution
@@ -588,7 +654,7 @@ struct Conv2d::Impl {
       }
       t.reuse = reuse && !band;  // a band's rows are other columns: reload
       t.first_on_core = i == 0;
-      if (band) {
+      if (band || ow != unsigned(d.outW())) {  // (or the whole input's width for fewer output columns)
         t.x0 = x0;
         t.xw = xw;
         t.ox0 = ox0;
@@ -670,6 +736,10 @@ struct Conv2d::Impl {
 
   void splitTasks() {
     if (d.deconv) return deconvTasks();
+    if (regions()) {
+      parts = 1;
+      return regionTasks();
+    }
     // An image row that is not a whole number of 16-byte cells cannot start
     // a band (the input address of a task must be 16-byte aligned).
     if (parts > 1 && pix && (pix_stride * pbpp()) % 16 != 0) parts = 1;
@@ -948,16 +1018,20 @@ struct Conv2d::Impl {
       int32_t* out = biases->as<int32_t>();
       for (unsigned oc = 0; oc < out_c_aligned; ++oc) out[oc] = b32(oc);
     } else {
+      // (one block of groups per multiplier set: Desc::row_scale / col_scale)
       const unsigned groups = divUp(out_c_aligned, 8);
-      biases = detail::constAlloc(dev, size_t(groups) * 64, core_mask);
+      const size_t sets = std::max<size_t>(1, rq.set_mul.size());
+      biases = detail::constAlloc(dev, size_t(groups) * 64 * sets, core_mask);
       auto* bytes = biases->as<uint8_t>();
+      for (size_t k = 0; k < sets; ++k)
       for (unsigned g = 0; g < groups; ++g) {
-        uint8_t* blk = bytes + size_t(g) * 64;
+        uint8_t* blk = bytes + (k * groups + g) * 64;
+        const std::vector<uint32_t>& ms = rq.set_mul.empty() ? rq.mul : rq.set_mul[k];
         for (unsigned i = 0; i < 8; ++i) {
           const unsigned oc = g * 8 + i;
           const int32_t b = b32(oc);
           const int16_t ow = oc < OC ? int16_t(0x80 - wzp(oc)) : 0;
-          const uint16_t mul = oc < OC ? uint16_t(rq.mul[oc]) : 0;
+          const uint16_t mul = oc < OC ? uint16_t(ms[oc]) : 0;
           std::memcpy(blk + 4 * i, &b, 4);
           std::memcpy(blk + 32 + 2 * i, &ow, 2);
           std::memcpy(blk + 48 + 2 * i, &mul, 2);
@@ -1029,8 +1103,12 @@ struct Conv2d::Impl {
     }
     // Per channel: the shared converter takes the largest channel's
     // multiplier over 32767 / 2^14, so that channel's own is 32767 and the
-    // others keep as many bits as they can.
-    if (perChannel()) m *= 16384.0 / 32767.0;
+    // others keep as many bits as they can. (Factors per row and column: the
+    // largest product's.)
+    const std::vector<float> fs = regions() ? regionFactors() : std::vector<float>{1.f};
+    const double fmax = *std::max_element(fs.begin(), fs.end());
+    if (!(fmax > 0) || !std::isfinite(fmax)) fail("row / column factors: positive and finite");
+    if (perChannel() || regions()) m *= fmax * 16384.0 / 32767.0;
     if (!(m > 0) || !std::isfinite(m)) fail("non-positive or non-finite requantization scale");
     // scale in [2^14, 2^15): 15 significant bits.
     int s = 14 - int(std::floor(std::log2(m)));
@@ -1039,11 +1117,14 @@ struct Conv2d::Impl {
       --s;
       scale = std::llround(std::ldexp(m, s));
     }
-    if (perChannel()) {
+    if (perChannel() || regions()) {
       const double g = std::ldexp(double(scale), -s);  // the shared multiplier as programmed
-      rq.mul.resize(OC);
-      for (unsigned oc = 0; oc < OC; ++oc)
-        rq.mul[oc] = uint32_t(std::min<long long>(32767, std::llround(mc[oc] / g * 16384.0)));
+      rq.set_factor = fs;
+      rq.set_mul.assign(fs.size(), std::vector<uint32_t>(OC));
+      for (size_t k = 0; k < fs.size(); ++k)
+        for (unsigned oc = 0; oc < OC; ++oc)
+          rq.set_mul[k][oc] = uint32_t(std::min<long long>(32767, std::llround(mc[oc] * fs[k] / g * 16384.0)));
+      rq.mul = rq.set_mul[0];
     }
     s -= int(rq.truncate);
     if (s < 0 || s > 0xfff) fail("requantization shift out of range");
@@ -1164,7 +1245,8 @@ struct Conv2d::Impl {
     // The DPU's output: a packed one writes its second 16-channel surface
     // one tensor row down, and skips that row after each line (the notch).
     const unsigned out_surf_stride = pack_out > 1 ? d.outW() : d.outW() * d.outH();
-    const unsigned skip = band ? unsigned(d.outW()) - t.output_width : 0;
+    // (output columns a band, or a task over the whole input's width, leaves to others)
+    const unsigned skip = t.output_width < unsigned(d.outW()) ? unsigned(d.outW()) - t.output_width : 0;
     const uint32_t out_notch = pack_out > 1 ? DPU_DATA_CUBE_NOTCH_ADDR_NOTCH_ADDR_1(d.outW()) |
                                                   DPU_DATA_CUBE_NOTCH_ADDR_NOTCH_ADDR_0(d.outW())
                                : skip       ? DPU_DATA_CUBE_NOTCH_ADDR_NOTCH_ADDR_1(skip) |
@@ -1446,7 +1528,8 @@ struct Conv2d::Impl {
     emit(REG_DPU_RDMA_RDMA_SRC_BASE_ADDR, add_addr);
     // Bias only (1), or bias + multiplier + weight offset (7).
     emit(REG_DPU_RDMA_RDMA_BRDMA_CFG, DPU_RDMA_RDMA_BRDMA_CFG_BRDMA_DATA_USE(pc_mul ? 7 : 1));
-    emit(REG_DPU_RDMA_RDMA_BS_BASE_ADDR, biases->dmaAddr() + (pc_mul ? t.k0 / 8 * 64 : t.k0 * 4));
+    emit(REG_DPU_RDMA_RDMA_BS_BASE_ADDR,
+         biases->dmaAddr() + (pc_mul ? t.k0 / 8 * 64 + size_t(t.set) * divUp(out_c_aligned, 8) * 64 : t.k0 * 4));
     emit(REG_DPU_RDMA_RDMA_NRDMA_CFG, preluOn() || prelu8pc() ? DPU_RDMA_RDMA_NRDMA_CFG_NRDMA_DATA_USE(4) : 0);
     emit(REG_DPU_RDMA_RDMA_BN_BASE_ADDR, preluOn() || prelu8pc() ? slopes->dmaAddr() + t.k0 * 2 : 0);
     const unsigned notch = out_plane + d.outW() * (d.outH() - t.output_height) + add_skip;
@@ -1680,6 +1763,14 @@ Conv2d::Conv2d(const Device& dev, const Conv2dDesc& desc, const uint8_t* weights
         detail::lutIdFor(d.activation, d.act_alpha, d.act_beta, d.lut_out_step, &d.lut_table) == 0)
       fail("fp16: only ReLU, LeakyReLU or PReLU");
     if (!d.prelu.empty() && d.prelu.size() != size_t(d.out_c)) fail("fp16: one PReLU slope per output channel");
+  }
+  if (!d.row_scale.empty() || !d.col_scale.empty()) {
+    if (d.fp16 || d.add || d.deconv || !d.prelu.empty() || d.max_pool.enabled || p.pix || d.packed_input ||
+        d.activation != Activation::kNone)
+      fail("row / column factors: an int8 convolution without addend, activation, pool or image input");
+    if ((!d.row_scale.empty() && d.row_scale.size() != size_t(d.outH())) ||
+        (!d.col_scale.empty() && d.col_scale.size() != size_t(d.outW())))
+      fail("row / column factors: one per output row / column");
   }
   if (!d.fp16 && !d.prelu.empty()) {
     if (d.prelu.size() != size_t(d.out_c) || d.add) fail("int8 PReLU: one slope per output channel, no addend");

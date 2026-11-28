@@ -325,6 +325,13 @@ def _weights_q(plan, wname, w, bias=None, xs=None):
     o = w.shape[0]
     m = np.abs(w.reshape(o, -1)).max(axis=1)
     s = np.where(m > 0, m / 127.0, 1.0)
+    # A channel whose weights are all multiples of half its largest (a
+    # bilinear filter's 1/2 and 1) takes 126 steps for it: exact.
+    for c in range(o):
+        if m[c] > 0:
+            r = w[c].reshape(-1) / m[c] * 126.0
+            if np.all(np.abs(r - np.round(r)) < 1e-6) and not np.all(np.abs(r * 127.0 / 126.0 - np.round(r * 127.0 / 126.0)) < 1e-6):
+                s[c] = m[c] / 126.0
     if bias is not None and xs:
         need = np.abs(np.asarray(bias, np.float64).reshape(-1)) / (xs * (2**31 - 1) * 0.5)
         s = np.maximum(s, need)
@@ -609,6 +616,25 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
         a chain of elementwise operators as a table of their values."""
         act, relu, act_a, act_b = ACT_NONE, False, 0.0, 0.0
         cs = cons.get(out, [])
+        # int8: a Mul by a positive factor per output row or column (a
+        # bilinear Resize's edges: ir.bilinear_convs) in the BS stage's
+        # multipliers, per region (Conv2dDesc::row_scale / col_scale)
+        if not fp16 and out not in outputs and len(cs) == 1 and cs[0].op == "Mul" and id(cs[0]) not in taken and \
+                conv.get("add") is None and not conv.get("pix") and not conv.get("deconv") and \
+                not conv.get("row_scale") and not conv.get("col_scale") and len(g.shape.get(out, [])) == 4:
+            other = [i for i in cs[0].inputs if i != out]
+            f = np.asarray(g.consts[other[0]], np.float64) if len(other) == 1 and g.is_const(other[0]) else None
+            OH_, OW_ = g.shape[out][2:]
+            if f is not None and f.size and np.all(f > 0) and np.all(np.isfinite(f)) and \
+                    g.shape.get(cs[0].outputs[0]) == g.shape.get(out):
+                if f.shape in ((1, 1, OH_, 1), (OH_, 1)):
+                    conv["row_scale"] = [float(v) for v in f.reshape(-1)]
+                elif f.shape in ((1, 1, 1, OW_), (OW_,), (1, OW_)):
+                    conv["col_scale"] = [float(v) for v in f.reshape(-1)]
+                if conv.get("row_scale") or conv.get("col_scale"):
+                    members.append(cs[0])
+                    out = cs[0].outputs[0]
+                    cs = cons.get(out, [])
         prelu = None
         # (a PReLU per channel: fp16, and int8 in the BN stage without an
         # addend, its slopes as int16 round(slope 2^14), so in [-2, 2); one
@@ -753,7 +779,7 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
             if ok and (C >= 2 or pix or fp16):
                 b = g.consts[n.inputs[2]] if len(n.inputs) > 2 and n.inputs[2] else None
                 conv = dict(w=w, wname=n.inputs[1], b=b, kh=kh, kw=kw, sh=st[0], sw=st[1], pads=list(pads),
-                            dw=dw, pix=pix)
+                            dw=dw, pix=pix, copy=bool(n.attr("rnpu_copy", 0)))
         elif n.op == "ConvTranspose" and len(g.shape[n.inputs[0]]) == 3 and g.is_const(n.inputs[1]) and \
                 (len(n.inputs) < 3 or not n.inputs[2] or g.is_const(n.inputs[2])) and g.shape[n.inputs[0]][0] == 1:
             # 1-D, along a row (Matcha's upsampler: kernel 4, stride 2,
@@ -806,21 +832,29 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
             # A depthwise convolution of weights 1 / (kh kw): exact when no
             # window reaches the padding, or the padding counts (zeros).
             # Excluded padding a window reaches (PP-LiteSeg's 3 x 3, stride
-            # 2) divides those windows by fewer: the CPU's.
+            # 2) divides those windows by fewer: in int8 the output rows and
+            # columns take kh / (rows counted) and kw / (columns counted)
+            # (Conv2dDesc::row_scale / col_scale, tasks split where they change).
             kh, kw = n.attr("kernel_shape")
             st = list(n.attr("strides", [1, 1]))
             pt, pl, pb, pr = list(n.attr("pads", [0, 0, 0, 0]))
             C, H, W = chw(g.shape[n.inputs[0]])
             OH, OW = g.shape[n.outputs[0]][2:]
             reach = pt > 0 or pl > 0 or (OH - 1) * st[0] - pt + kh > H or (OW - 1) * st[1] - pl + kw > W
-            if n.attr("auto_pad", "NOTSET") in ("NOTSET", "VALID") and \
+            excl = reach and not n.attr("count_include_pad", 0)
+            rows = [sum(0 <= y * st[0] - pt + i < H for i in range(kh)) for y in range(OH)]
+            cols = [sum(0 <= x * st[1] - pl + j < W for j in range(kw)) for x in range(OW)]
+            if n.attr("auto_pad", "NOTSET") in ("NOTSET", "VALID") and (not excl or (not fp16 and min(rows + cols) > 0)) and \
                     list(n.attr("dilations", [1, 1])) == [1, 1] and max(st) <= 7 and kh <= 16 and kw <= 16 and \
                     OH == (H + pt + pb - kh) // st[0] + 1 and OW == (W + pl + pr - kw) // st[1] + 1 and \
-                    (not reach or n.attr("count_include_pad", 0)) and max(pt, pl, pb, pr) <= 15 and \
+                    max(pt, pl, pb, pr) <= 15 and \
                     (C >= 2 or fp16) and fits_cbuf(C, W, kh, kw, st[0], C, fp16, True, H=H):
                 conv = dict(w=np.full((C, 1, kh, kw), 1.0 / (kh * kw), np.float32), wname=None, b=None, kh=kh, kw=kw,
                             sh=st[0], sw=st[1], pads=[pt, pl, pb, pr], dw=True, pix=False,
                             copy=n.outputs[0].endswith("::pool"))  # (split_pools' middle has no range of its own)
+                if excl:
+                    conv["row_scale"] = [kh / r for r in rows] if any(r != kh for r in rows) else []
+                    conv["col_scale"] = [kw / c for c in cols] if any(c != kw for c in cols) else []
         elif n.op == "Gemm" and g.is_const(n.inputs[1]) and len(g.shape[n.inputs[0]]) == 2 and \
                 g.shape[n.inputs[0]][0] == 1 and n.attr("transA", 0) == 0 and n.attr("alpha", 1.0) == 1.0 and \
                 n.attr("beta", 1.0) == 1.0 and (len(n.inputs) < 3 or not n.inputs[2] or g.is_const(n.inputs[2])):
@@ -1331,7 +1365,7 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
         elif n.op == "Resize" and is_act4(x) and n.attr("mode", "nearest") == "nearest":
             s_in, s_out = g.shape[x], g.shape[n.outputs[0]]
             f = s_out[2] // s_in[2] if len(s_in) == 4 and len(s_out) == 4 and s_in[2] else 0
-            if f in (2, 4, 8) and s_out[:2] == s_in[:2] and s_out[2] == f * s_in[2] and \
+            if f in (2, 4, 8, 16) and s_out[:2] == s_in[:2] and s_out[2] == f * s_in[2] and \
                     s_out[3] == f * s_in[3] and s_in[1] >= 2:
                 # x4 / x8 (Real-ESRGAN's image under its output): x2 ones in
                 # a chain, through tensors of their own
@@ -2183,6 +2217,9 @@ def conv_attrs(P, op, in_q, override=None):
              weights=np.ascontiguousarray(wq).tobytes(), bias=bias.astype("<i4").tobytes())
     if op.add is not None:
         a["add_q"] = list(P.q(op.add))
+    for k in ("row_scale", "col_scale"):  # (an average pool that excludes its padding)
+        if getattr(op, k, None):
+            a[k] = [float(v) for v in getattr(op, k)]
     if getattr(op, "prelu", None):
         a["prelu"] = [float(v) for v in op.prelu]
         if getattr(op, "prelu_in", 0.0):

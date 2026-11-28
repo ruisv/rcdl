@@ -37,6 +37,7 @@ application feeds: the range of the values matters to an fp16 build.
 """
 import argparse
 import copy
+import os
 import sys
 
 import numpy as np
@@ -765,7 +766,10 @@ def main(argv=None):
         pix = inputs.specs[0]["name"] if inputs.specs[0]["layout"] == "nhwc" and inputs.specs[0]["dtype"] == "u8" \
             else None
         g_ref = copy.deepcopy(g) if args.bias_correct or args.sensitivity else None  # ORT runs it: before lower_forms
-        ir.lower_forms(g)
+        # (RNPU_BILINEAR=1: linear Resizes as NPU convolutions, ir.bilinear_convs.
+        # Exact, but PP-LiteSeg's feed its fusion blocks' channel means and
+        # maxima, which the CPU computes: the CPU's own resize costs less there.)
+        ir.lower_forms(g, bilinear=os.environ.get("RNPU_BILINEAR") == "1")
         P = npu.plan(g, ranges, act_q, wq, pixel_input=pix, float_outputs=args.float_outputs,
                      int8_linear=args.int8_linear)
         if args.bias_correct:

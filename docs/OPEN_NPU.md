@@ -420,6 +420,8 @@ These are measured on RK3588, and each one has a probe case (see
   - the output and addend converters round half to even;
   - lookup-table interpolation rounds down;
   - the BN stage's PReLU rounds half up.
+  - the BS stage's per-channel multiply rounds to nearest, a tie to even
+    (2832 · 2560 / 2^14 = 442.5 gives 442).
 - **int8 LeakyReLU** runs in the BN stage's PReLU mode: the operand is
   round(α·2^14), and `DATA_FORMAT.BN_MUL_SHIFT_VALUE_NEG` = 14. It is exact.
   One slope per channel is the same with the multipliers read from memory
@@ -436,8 +438,16 @@ These are measured on RK3588, and each one has a probe case (see
   L + 14). L is as large as the multiplier's 15 bits and int32 for the
   value before the PReLU allow (its calibrated range, twice), 15 at least.
   A negative value's truncation by 2^14 then costs at most |α|·2^(14 − L)
-  steps. Bit-exact against that model: BS rounds half up, and the output
-  converter rounds half to even.
+  steps. Bit-exact against that model: BS rounds to nearest (a tie to
+  even), and the output converter rounds half to even.
+- **Factors per output row and column** (`Conv2dDesc::row_scale` /
+  `col_scale`; an average pool that excludes the padding its windows
+  reach, a bilinear filter's edges). Each task reads its BS operands from
+  its own address, so a task per region of equal factor reads its own
+  multipliers per channel, the factor in them; the output converter is
+  sized for the largest. Column regions are column bands. A task over the
+  whole input's width that writes fewer output columns needs the DPU's
+  notch (the columns at a line's end it leaves to others), as a band does.
 - **The per-channel multiplier has 16 bits.** A channel's scale is kept at
   1/1024 of the largest or more.
 

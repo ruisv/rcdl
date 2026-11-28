@@ -70,6 +70,7 @@ struct Case {
   int sy = 0;              // vertical stride when not stride
   int deconv = 0;          // a transposed convolution of this stride (k must equal it)
   int prelu = 0;           // a PReLU, one slope per output channel (Conv2dDesc::prelu)
+  int regions = 0;         // an average pool's factors per output row / column (Conv2dDesc::row_scale)
 };
 
 // Transposed convolutions (ConvTranspose, kernel == stride): the YOLO
@@ -249,6 +250,27 @@ const Case kCases[] = {
     // ... on an image (Real-ESRGAN's first layer: RGB, 3 x 3, 64 channels).
     {"prelu_neg_rgb", 64, 64, 3, 64, 3, 1, 1, false, 0, 128, 20, false, 3, 0, 0, false, 1, false, 0, 0, 1, 0, 0, 0, 2},
     {"prelu_rgb", 64, 64, 3, 64, 3, 1, 1, false, 0, 128, 20, false, 3, 0, 0, false, 0, false, 0, 0, 1, 0, 0, 0, 1},
+    // Factors per output row / column (an average pool that excludes the
+    // padding: PP-LiteSeg's 3 x 3, stride 2, over 128 x 128): the tasks
+    // split where they change, each with its own multipliers.
+    {"region_dw_3x3s2", 32, 32, 64, 64, 3, 2, 1, true, 100, 140, 90, false, 0, 0, 0, false, 0, false, 0, 0, 1, 0, 0,
+     0, 0, 1},
+    {"region_dw_3x3s2_128", 128, 128, 128, 128, 3, 2, 1, true, 100, 140, 90, false, 0, 0, 0, false, 0, false, 0, 0, 1,
+     0, 0, 0, 0, 1},
+    {"region_dw_pc_3x3s1", 31, 33, 48, 48, 3, 1, 1, true, 100, 140, 90, false, 0, 0, 0, false, 1, false, 0, 0, 1, 0, 0,
+     0, 0, 1},
+    {"region_conv_3x3s2", 32, 32, 32, 48, 3, 2, 1, false, 100, 140, 90, false, 0, 0, 0, false, 0, false, 0, 0, 1, 0, 0,
+     0, 0, 1},
+    {"region_dw_3x3s1", 31, 33, 48, 48, 3, 1, 1, true, 100, 140, 90, false, 0, 0, 0, false, 0, false, 0, 0, 1, 0, 0,
+     0, 0, 1},
+    {"region_dw_pc_3x3s2", 32, 32, 48, 48, 3, 2, 1, true, 100, 140, 90, false, 0, 0, 0, false, 1, false, 0, 0, 1, 0, 0,
+     0, 0, 1},
+    {"region_dw_3x3s1_32", 32, 32, 48, 48, 3, 1, 1, true, 100, 140, 90, false, 0, 0, 0, false, 0, false, 0, 0, 1, 0, 0,
+     0, 0, 1},
+    {"region_rows_3x3s1", 32, 32, 48, 48, 3, 1, 1, true, 100, 140, 90, false, 0, 0, 0, false, 0, false, 0, 0, 1, 0, 0,
+     0, 0, 2},
+    {"region_cols_3x3s1", 32, 32, 48, 48, 3, 1, 1, true, 100, 140, 90, false, 0, 0, 0, false, 0, false, 0, 0, 1, 0, 0,
+     0, 0, 3},
     {"lut_silu_big", 32, 32, 16, 32, 3, 1, 1, false, 90, 128, 20, false, 0, 0, 0, false, 0, false, 0, 3, 16},
     {"se_sigmoid_1x1", 1, 1, 48, 192, 1, 1, 0, false, 90, 128, 20, false, 0, 0, 0, false, 0, false, 0, 2},
     {"pc_silu_3x3", 32, 32, 32, 64, 3, 1, 1, false, 90, 128, 20, false, 0, 0, 0, false, 1, false, 0, 3},
@@ -364,6 +386,13 @@ int makeHeapDmabuf(size_t size) {
   return r < 0 ? -1 : int(a.fd);
 }
 
+/// Output element i's factor (Conv2dDesc::row_scale x col_scale), 1 without.
+float regionFactor(const Conv2dDesc& d, size_t i) {
+  const size_t px = i / size_t(d.out_c);
+  const size_t y = px / size_t(d.outW()), x = px % size_t(d.outW());
+  return (d.row_scale.empty() ? 1.f : d.row_scale[y]) * (d.col_scale.empty() ? 1.f : d.col_scale[x]);
+}
+
 template <typename T, typename A = int64_t>
 std::vector<A> accumulate(const Conv2dDesc& d, const std::vector<T>& in,
                           const std::vector<uint8_t>& w, const std::vector<int32_t>& b) {
@@ -429,6 +458,18 @@ bool runCase(const Device& dev, const Case& cs, int core, int iters, bool dump, 
   if (cs.deconv) {  // (sy: the deconvolution's vertical stride when it differs)
     d.deconv_h = cs.sy;
     d.stride_h = 0;
+  }
+  if (cs.regions) {  // kh / (window rows inside the map), kw / (columns inside); 2: rows only, 3: columns only
+    for (int y = 0; y < d.outH() && cs.regions != 3; ++y) {
+      int n = 0;
+      for (int i = 0; i < d.kernel_h; ++i) n += unsigned(y * d.strideH() - d.pad_top + i) < unsigned(d.in_h);
+      d.row_scale.push_back(float(d.kernel_h) / float(n));
+    }
+    for (int x = 0; x < d.outW() && cs.regions != 2; ++x) {
+      int n = 0;
+      for (int j = 0; j < d.kernel_w; ++j) n += unsigned(x * d.stride - d.pad_left + j) < unsigned(d.in_w);
+      d.col_scale.push_back(float(d.kernel_w) / float(n));
+    }
   }
   d.input = {0.05f, cs.izp};
   d.weight = {0.01f, cs.wzp};
@@ -603,6 +644,7 @@ bool runCase(const Device& dev, const Case& cs, int core, int iters, bool dump, 
   } else {
     refs.push_back({"", accumulate(d, in, w, bias)});
   }
+  const std::vector<int64_t> acc_raw = refs.back().acc;  // (the accumulator, for the mismatch report)
   const auto accf = accumulate<double, double>(d, qf, w, bias);
 
   if (dump) {
@@ -700,13 +742,25 @@ bool runCase(const Device& dev, const Case& cs, int core, int iters, bool dump, 
   if (!rq.mul.empty()) {
     std::vector<Ref> split;
     for (const Ref& r : refs)
-      for (int rounded = 0; rounded < 2; ++rounded) {
-        Ref o{r.name + (r.name.empty() ? "" : "+") + (rounded ? "bs-round" : "bs-floor"), r.acc};
+      // (floor, half up, half to even: a tie in the BS stage, measured, goes
+      // to even: 2832 * 2560 / 2^14 = 442.5 gave 442)
+      for (int rounded = 0; rounded < 3; ++rounded) {
+        static const char* bs_names[] = {"bs-floor", "bs-round", "bs-even"};
+        Ref o{r.name + (r.name.empty() ? "" : "+") + bs_names[rounded], r.acc};
         for (size_t i = 0; i < n_out; ++i) {
-          // (a split PReLU shifts a negative value 14 further: Requant)
-          const int64_t v = (o.acc[i] >> rq.truncate) * int64_t(rq.mul[i % d.out_c]);
+          // (a split PReLU shifts a negative value 14 further: Requant;
+          // factors per output row / column take their set's multipliers)
+          int64_t mul = rq.mul[i % d.out_c];
+          if (!d.row_scale.empty() || !d.col_scale.empty()) {
+            const float f = regionFactor(d, i);
+            const size_t k = size_t(std::find(rq.set_factor.begin(), rq.set_factor.end(), f) - rq.set_factor.begin());
+            mul = rq.set_mul.at(k)[i % d.out_c];
+          }
+          const int64_t v = (o.acc[i] >> rq.truncate) * mul;
           const unsigned sh = v < 0 ? rq.bs_neg_shift : rq.bs_shift;
-          o.acc[i] = (v + (rounded && sh ? (int64_t(1) << (sh - 1)) : 0)) >> sh;
+          int64_t q = (v + (rounded && sh ? (int64_t(1) << (sh - 1)) : 0)) >> sh;
+          if (rounded == 2 && sh && (v & ((int64_t(1) << sh) - 1)) == (int64_t(1) << (sh - 1)) && (q & 1)) --q;
+          o.acc[i] = q;
         }
         split.push_back(std::move(o));
       }
@@ -833,7 +887,7 @@ bool runCase(const Device& dev, const Case& cs, int core, int iters, bool dump, 
         if (r == refs.size() - 1 && first_bad == SIZE_MAX) first_bad = i;
       }
     }
-    double y = accf[i] * mOf(int(i % d.out_c));  // in output steps
+    double y = accf[i] * mOf(int(i % d.out_c)) * regionFactor(d, i);  // in output steps
     if (cs.add) y += (double(addend[i]) - d.addend.zero_point) * d.addend.scale / d.output.scale;
     if (cs.relu) y = std::max(y, 0.0);
     if (cs.prelu && y < 0) y *= double(d.prelu[i % size_t(d.out_c)]);
@@ -915,8 +969,8 @@ bool runCase(const Device& dev, const Case& cs, int core, int iters, bool dump, 
   } else {
     std::printf("mismatch");
     for (size_t r = 0; r < refs.size(); ++r)
-      std::printf(" %s%sfloor %zu round %zu", refs[r].name.c_str(), refs[r].name.empty() ? "" : ":", mis[r][0],
-                  mis[r][1]);
+      std::printf(" %s%sfloor %zu round %zu even %zu", refs[r].name.c_str(), refs[r].name.empty() ? "" : ":",
+                  mis[r][0], mis[r][1], mis[r][2]);
     std::printf(" / %zu", n_out);
   }
   if (packed) std::printf("  %s", plain_diff ? "PACKED != PLAIN" : "== plain");
@@ -981,8 +1035,9 @@ bool runCase(const Device& dev, const Case& cs, int core, int iters, bool dump, 
   }
   if (!pass && first_bad != SIZE_MAX) {
     const size_t px = first_bad / d.out_c, oc = first_bad % d.out_c;
-    std::printf("  first mismatch at y=%zu x=%zu oc=%zu: npu %u, acc %lld\n", px / d.outW(),
-                px % d.outW(), oc, out[first_bad], (long long)refs.back().acc[first_bad]);
+    std::printf("  first mismatch at y=%zu x=%zu oc=%zu: npu %u, acc %lld (raw %lld, mul %u)\n", px / d.outW(),
+                px % d.outW(), oc, out[first_bad], (long long)refs.back().acc[first_bad],
+                (long long)acc_raw[first_bad], rq.mul.empty() ? 0u : rq.mul[oc]);
   }
   return pass;
 }
