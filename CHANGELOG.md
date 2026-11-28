@@ -101,6 +101,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - a 1-D transposed convolution whose kernel passes its stride (Matcha's
     upsampler: kernel 4, stride 2, padding 1), in the NPU's deconvolution
     mode on one row with the padding as it is (`Conv2dDesc::deconv_h` = 1);
+  - convolutions and max pools with `auto_pad` SAME_UPPER / SAME_LOWER (an
+    even kernel padded at one end: PP-OCRv6's detector, 235 -> 102 ms);
   - an int8 PReLU with one slope per channel, all in [0, 1), in the
     convolution's BN stage (its slopes round(a * 2^14) as int16 read from
     memory), bit-exact. A negative slope or one past 1 is not what that

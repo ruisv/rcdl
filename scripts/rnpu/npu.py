@@ -488,6 +488,19 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
         return len(src) == 4 and len(ts) == 3 and src[0] == 1 and ts[0] == 1 and src[1] == ts[1] and \
             src[2] * src[3] == ts[2]
 
+    def same_pads(n, hw, k, st, dil):
+        """ONNX pads [t, l, b, r] of a SAME_UPPER / SAME_LOWER window over the
+        spatial sizes hw: the output ceil(in / stride), the odd one of an
+        even total at the end (SAME_UPPER) or the start."""
+        lo, hi = [], []
+        for i in range(2):
+            out = -(-int(hw[i]) // int(st[i]))
+            tot = max(0, (out - 1) * int(st[i]) + (int(k[i]) - 1) * int(dil[i]) + 1 - int(hw[i]))
+            a = tot // 2 if n.attr("auto_pad") == "SAME_UPPER" else tot - tot // 2
+            lo.append(a)
+            hi.append(tot - a)
+        return [lo[0], lo[1], hi[0], hi[1]]
+
     def reduce_hw(n):
         """A ReduceMean over a map's two spatial axes, keeping them."""
         r = len(g.shape.get(n.inputs[0], []))
@@ -690,7 +703,9 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
             pads = n.attr("pads", [0, 0] if one_d else [0, 0, 0, 0])
             if one_d:
                 dil, st, pads = [1] + list(dil), [1] + list(st), [0, pads[0], 0, pads[1]]
-            if n.attr("auto_pad", "NOTSET") not in ("NOTSET", "VALID"):
+            if n.attr("auto_pad", "NOTSET") in ("SAME_UPPER", "SAME_LOWER") and len(g.shape[n.inputs[0]]) == 4:
+                pads = same_pads(n, g.shape[n.inputs[0]][2:], [kh, kw], st, dil)  # (PP-OCRv6's even 2 x 2)
+            elif n.attr("auto_pad", "NOTSET") not in ("NOTSET", "VALID"):
                 pads = None
             pix = n.inputs[0] == pixel_input and C == 3 and not dw
             # A ViT's patch embedding on the image (kernel == stride, even,
@@ -1227,10 +1242,13 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
         if n.op == "MaxPool" and is_act4(x) and len(n.outputs) == 1:
             k = n.attr("kernel_shape")
             st = n.attr("strides", [1, 1])
+            ap = n.attr("auto_pad", "NOTSET")
             if len(k) == 2 and k[0] == k[1] and st[0] == st[1] and not n.attr("ceil_mode", 0) and \
-                    n.attr("auto_pad", "NOTSET") == "NOTSET" and list(n.attr("dilations", [1, 1])) == [1, 1] and \
+                    ap in ("NOTSET", "SAME_UPPER", "SAME_LOWER") and list(n.attr("dilations", [1, 1])) == [1, 1] and \
                     g.shape[x][1] >= 2:
-                take(Op("pool", n, [n], [x], n.outputs[0], k=k[0], stride=st[0], pads=list(n.attr("pads", [0] * 4))))
+                pp = list(n.attr("pads", [0] * 4)) if ap == "NOTSET" else \
+                    same_pads(n, g.shape[x][2:], list(k), list(st), [1, 1])
+                take(Op("pool", n, [n], [x], n.outputs[0], k=k[0], stride=st[0], pads=pp))
                 if fp16 and P.q(x)[0] != 1.0:  # a maximum keeps the unit
                     P.f16s[n.outputs[0]] = P.q(x)[0]
         elif f16_binary(n):
