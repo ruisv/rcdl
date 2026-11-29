@@ -632,6 +632,78 @@ Kernel buildReduce(const std::string& op, const Value& n, Tensor* x, Tensor* y) 
   else if (op == "ReduceL1") kind = kL1;
   else if (op == "ReduceSumSquare") kind = kSumSq;
   else kind = kLse;
+  // The axes as runs: kept runs and reduced runs in turn. [kept] [reduced]
+  // [kept] reduces block by block, each output in the input's own order, on
+  // all cores; another pattern, and the ones with a second pass, go serially.
+  std::vector<std::pair<bool, int64_t>> runs;
+  for (size_t d = 0; d < in.size(); ++d) {
+    if (in[d] == 1) continue;
+    if (!runs.empty() && runs.back().first == red[d]) runs.back().second *= in[d];
+    else runs.push_back({red[d], in[d]});
+  }
+  int64_t K0 = 1, R = 1, K1 = 1;
+  bool blocks = kind != kLse && !runs.empty() && runs.size() <= 3;
+  if (blocks) {
+    size_t i = 0;
+    if (!runs[i].first) K0 = runs[i++].second;
+    if (i < runs.size() && runs[i].first) R = runs[i++].second;
+    if (i < runs.size() && !runs[i].first) K1 = runs[i++].second;
+    blocks = i == runs.size();
+  }
+  if (blocks && y->numel() == size_t(K0 * K1) && x->numel() == size_t(K0 * R * K1))
+    return [=] {
+      const float* X = x->ptr();
+      float* Y = y->ptr();
+      const double init = kind == kMax ? -std::numeric_limits<double>::infinity()
+                          : kind == kMin ? std::numeric_limits<double>::infinity()
+                          : kind == kProd ? 1.0
+                                          : 0.0;
+      // Units: a block of at most 1024 of the trailing outputs of one K0.
+      const int64_t B = std::min<int64_t>(K1, 1024), nb = (K1 + B - 1) / B;
+      parallelFor(K0 * nb, [&](int64_t a, int64_t e) {
+        std::vector<double> acc(static_cast<size_t>(B));
+        for (int64_t u = a; u < e; ++u) {
+          const int64_t k0 = u / nb, i0 = (u % nb) * B, i1 = std::min(K1, i0 + B), m = i1 - i0;
+          std::fill(acc.begin(), acc.begin() + m, init);
+          const float* base = X + k0 * R * K1 + i0;
+          if (K1 == 1) {  // a trailing reduction: one run of values
+            double s = init;
+            for (int64_t r = 0; r < R; ++r) {
+              const double v = base[r];
+              switch (kind) {
+                case kSum: case kMean: s += v; break;
+                case kMax: s = std::max(s, v); break;
+                case kMin: s = std::min(s, v); break;
+                case kProd: s *= v; break;
+                case kL2: case kSumSq: s += v * v; break;
+                case kL1: s += std::fabs(v); break;
+                case kLse: break;
+              }
+            }
+            acc[0] = s;
+          } else {
+            for (int64_t r = 0; r < R; ++r) {
+              const float* p = base + r * K1;
+              switch (kind) {
+                case kSum: case kMean: for (int64_t j = 0; j < m; ++j) acc[size_t(j)] += double(p[j]); break;
+                case kMax: for (int64_t j = 0; j < m; ++j) acc[size_t(j)] = std::max(acc[size_t(j)], double(p[j])); break;
+                case kMin: for (int64_t j = 0; j < m; ++j) acc[size_t(j)] = std::min(acc[size_t(j)], double(p[j])); break;
+                case kProd: for (int64_t j = 0; j < m; ++j) acc[size_t(j)] *= double(p[j]); break;
+                case kL2: case kSumSq: for (int64_t j = 0; j < m; ++j) acc[size_t(j)] += double(p[j]) * double(p[j]); break;
+                case kL1: for (int64_t j = 0; j < m; ++j) acc[size_t(j)] += std::fabs(double(p[j])); break;
+                case kLse: break;
+              }
+            }
+          }
+          for (int64_t j = 0; j < m; ++j) {
+            double v = acc[size_t(j)];
+            if (kind == kMean) v /= double(count);
+            else if (kind == kL2) v = std::sqrt(v);
+            Y[k0 * K1 + i0 + j] = float(v);
+          }
+        }
+      }, std::max<int64_t>(1, 32768 / std::max<int64_t>(1, B * R)));
+    };
   return [=] {
     const float* X = x->ptr();
     float* Y = y->ptr();
@@ -1195,15 +1267,17 @@ Kernel buildGlobalPool(const std::string& op, Tensor* x, Tensor* y) {
   return [=] {
     const float* X = x->ptr();
     float* Y = y->ptr();
-    for (int64_t k = 0; k < NC; ++k) {
-      double s = 0;
-      float m = -std::numeric_limits<float>::infinity();
-      for (int64_t q = 0; q < S; ++q) {
-        s += X[k * S + q];
-        m = std::max(m, X[k * S + q]);
+    parallelFor(NC, [&](int64_t a, int64_t e) {
+      for (int64_t k = a; k < e; ++k) {
+        double s = 0;
+        float m = -std::numeric_limits<float>::infinity();
+        for (int64_t q = 0; q < S; ++q) {
+          s += X[k * S + q];
+          m = std::max(m, X[k * S + q]);
+        }
+        Y[k] = mx ? m : float(s / double(S));
       }
-      Y[k] = mx ? m : float(s / double(S));
-    }
+    }, std::max<int64_t>(1, 32768 / std::max<int64_t>(1, S)));
   };
 }
 
@@ -1267,13 +1341,16 @@ Kernel strided(Tensor* x, Tensor* y, int64_t base, const Shape& st) {
   return [=] {
     const float* X = x->ptr();
     float* Y = y->ptr();
-    forEachBroadcast<1>(out, {st}, [&](int64_t dst, const std::array<int64_t, 1>& off, int64_t m,
-                                       const std::array<int64_t, 1>& is) {
-      const float* p = X + base + off[0];
-      if (is[0] == 1) std::memcpy(Y + dst, p, size_t(m) * sizeof(float));
-      else
-        for (int64_t j = 0; j < m; ++j) Y[dst + j] = p[j * is[0]];
-    });
+    const int64_t inner = out.empty() ? 1 : out.back(), rows = numel(out) / std::max<int64_t>(1, inner);
+    parallelFor(rows, [&](int64_t a, int64_t e) {
+      forEachBroadcastRows<1>(out, {st}, a, e, [&](int64_t dst, const std::array<int64_t, 1>& off, int64_t m,
+                                                  const std::array<int64_t, 1>& is) {
+        const float* p = X + base + off[0];
+        if (is[0] == 1) std::memcpy(Y + dst, p, size_t(m) * sizeof(float));
+        else
+          for (int64_t j = 0; j < m; ++j) Y[dst + j] = p[j * is[0]];
+      });
+    }, std::max<int64_t>(1, 16384 / std::max<int64_t>(1, inner)));
   };
 }
 
@@ -1827,6 +1904,27 @@ Kernel buildPreprocess(const Value& n, Tensor* x, Tensor* y) {
   return [=] {
     float* Y = y->ptr();
     const int64_t HW = H * W;
+    // Many channels (an embedding fed as it is): blocks of 16 pixels by 16
+    // channels, a plane per channel otherwise strides a row of them per value
+    // (EdgeSAM's 64 x 64 x 256 took 8.6 ms, on one core).
+    if (C > 4) {
+      const bool f32 = x->raw_f32;
+      const float* Xf = f32 ? reinterpret_cast<const float*>(x->rawData()) : nullptr;
+      const uint8_t* Xu = f32 ? nullptr : x->rawData();
+      parallelFor((HW + 15) / 16, [&](int64_t a, int64_t e) {
+        for (int64_t b = a; b < e; ++b) {
+          const int64_t p0 = b * 16, p1 = std::min(HW, p0 + 16);
+          for (int64_t c0 = 0; c0 < C; c0 += 16)
+            for (int64_t c = c0; c < std::min(C, c0 + 16); ++c) {
+              const float m = mean[size_t(c)], k = inv[size_t(c)];
+              float* o = Y + c * HW;
+              if (f32) for (int64_t p = p0; p < p1; ++p) o[p] = (Xf[p * C + c] - m) * k;
+              else for (int64_t p = p0; p < p1; ++p) o[p] = (float(Xu[p * C + c]) - m) * k;
+            }
+        }
+      }, std::max<int64_t>(1, 8192 / (16 * C)));
+      return;
+    }
     // In bands of pixels on the worker threads: one plane per channel.
     if (x->raw_f32) {
       const float* X = reinterpret_cast<const float*>(x->rawData());

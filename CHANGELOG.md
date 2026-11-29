@@ -282,7 +282,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   ms -> 0.9). Outputs are byte-identical. Five alternating runs of each
   runtime: NeuFlow 322 -> 278 ms, Depth-Anything (518) 539 -> 515 and (308)
   110 -> 102, EdgeSAM's encoder 172 -> 164 and decoder 71 -> 67; XFeat 14.4 ->
-  13.0 (twelve runs). A
+  13.0 (twelve runs). Reductions, global pools, slices and the remaining
+  transposes split over the outputs (each output still sums its inputs in
+  order), and an embedding fed as a many-channel image is normalised by
+  blocks (EdgeSAM's decoder: 61 -> 54 ms, PP-OCRv6's detector 70 -> 57,
+  seven alternating runs). A
   parallel job splits into four chunks per worker, which claim them as they
   finish: a slow core (an A55, or an A76 the governor has not clocked up)
   takes fewer. A linear Resize is two passes (along the rows, then down
