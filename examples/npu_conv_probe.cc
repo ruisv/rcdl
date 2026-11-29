@@ -71,6 +71,7 @@ struct Case {
   int deconv = 0;          // a transposed convolution of this stride (k must equal it)
   int prelu = 0;           // a PReLU, one slope per output channel (Conv2dDesc::prelu)
   int regions = 0;         // an average pool's factors per output row / column (Conv2dDesc::row_scale)
+  int post = 0;            // act(x) * 0.678 - 0.229 in the output converter (Conv2dDesc::post_mul, post_add)
 };
 
 // Transposed convolutions (ConvTranspose, kernel == stride): the YOLO
@@ -231,6 +232,9 @@ const Case kCases[] = {
     {"lut_elu", 32, 32, 16, 32, 3, 1, 1, false, 90, 128, 20, false, 0, 0, 0, false, 0, false, 0, 10},
     {"lut_relu6", 32, 32, 16, 32, 3, 1, 1, false, 90, 128, 20, false, 0, 0, 0, false, 0, false, 0, 11},
     {"se_hardsigmoid_1x1", 1, 1, 48, 192, 1, 1, 0, false, 90, 128, 20, false, 0, 0, 0, false, 0, false, 0, 5},
+    // ... a learnable affine block after a hard swish, in the output converter
+    {"hswish_post", 32, 32, 16, 32, 3, 1, 1, false, 90, 128, 20, false, 0, 0, 0, false, 0, false, 0, 4, 1, 0, 0, 0, 0, 0, 1},
+    {"hswish_post_pc", 20, 24, 48, 40, 1, 1, 0, false, 110, 128, 60, false, 0, 0, 0, false, 1, false, 0, 4, 1, 0, 0, 0, 0, 0, 1},
     {"lut_leaky_big", 32, 32, 16, 32, 3, 1, 1, false, 90, 128, 20, false, 0, 0, 0, false, 0, false, 0, 6, 16},
     // LeakyReLU in the BN stage (PReLU mode): per channel, depthwise, wide.
     {"leaky_pc", 32, 32, 16, 32, 3, 1, 1, false, 90, 128, 20, false, 0, 0, 0, false, 1, false, 0, 6},
@@ -465,6 +469,7 @@ bool runCase(const Device& dev, const Case& cs, int core, int iters, bool dump, 
     d.deconv_h = cs.sy;
     d.stride_h = 0;
   }
+  if (cs.post) d.post_mul = 0.678f, d.post_add = -0.229f;
   if (cs.regions) {  // kh / (window rows inside the map), kw / (columns inside); 2: rows only, 3: columns only
     for (int y = 0; y < d.outH() && cs.regions != 3; ++y) {
       int n = 0;
@@ -913,7 +918,7 @@ bool runCase(const Device& dev, const Case& cs, int core, int iters, bool dump, 
         case 11: f = std::min(6.0, std::max(0.0, xr)); break;
         default: break;
       }
-      y = f / d.output.scale;
+      y = (f * d.post_mul + d.post_add) / d.output.scale;
     }
     const uint8_t fr = clampQ(std::llround(y) + d.output.zero_point - 128);
     const size_t ferr = size_t(std::abs(int(out[i]) - int(fr)));

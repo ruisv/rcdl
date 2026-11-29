@@ -87,6 +87,10 @@ struct Conv2dDesc {
   /// parameters. Not combined with `add`.
   Activation activation = Activation::kNone;
   float act_alpha = 0, act_beta = 0;
+  /// int8, a lookup-table activation: the output is act(x) * post_mul +
+  /// post_add (a learnable affine block after it), in the output converter:
+  /// one quantization, post_add to half an output step. post_mul > 0.
+  float post_mul = 1.f, post_add = 0.f;
   /// Activation::kTable: the function at -8 + k / 64, k = 0 .. 1024 (the
   /// table's own points), in real units; act_alpha and act_beta its slopes
   /// below -8 and past 8 (real units per input unit, 0 or more). A compiler

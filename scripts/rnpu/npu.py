@@ -300,6 +300,7 @@ class Plan:
         self.rows = set()         # tensors in the rows layout (linear layers on token sequences)
         self.f16s = {}            # fp16 tensors that hold values / scale (a lookup table's integers)
         self.f16t = set()
+        self.post = {}            # int8 tensors a converter's post_add ends: the addend, in real units
         self.fold = {}            # (C, H, W) of a channel tensor a token tensor aliases (pixels folded past 2047)         # fp16 tensors of an int8 plan (an fp16 LayerNorm's output the CPU takes)
 
     # -- quantization --------------------------------------------------------
@@ -696,6 +697,26 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
                     readers(sig.outputs[0]) == 1 and id(sig) not in taken and id(mul) not in taken:
                 members += [sig, mul]
                 out, act = mul.outputs[0], ACT_SILU
+        # int8: w x + b after a hard swish (PP-LCNetV3's learnable affine
+        # blocks) in its output converter: one quantization, not two.
+        if not fp16 and act == ACT_HARDSWISH and out not in outputs and os.environ.get("RNPU_POST_AFFINE", "1") != "0":
+            def scalar_of(n_, t):
+                o = [i for i in n_.inputs if i != t]
+                return float(np.asarray(g.consts[o[0]]).reshape(-1)[0]) if len(o) == 1 and o[0] in g.consts and \
+                    np.size(g.consts[o[0]]) == 1 else None
+            c1 = cons.get(out, [])
+            if len(c1) == 1 and c1[0].op == "Mul" and id(c1[0]) not in taken and c1[0].outputs[0] not in outputs and \
+                    (pm := scalar_of(c1[0], out)) is not None and pm > 0:
+                mo_ = c1[0].outputs[0]
+                c2 = cons.get(mo_, [])
+                if len(c2) == 1 and c2[0].op == "Add" and id(c2[0]) not in taken and \
+                        (pa := scalar_of(c2[0], mo_)) is not None and P.has_q(c2[0].outputs[0]) and \
+                        c2[0].outputs[0] not in outputs and \
+                        all(c.op == "Conv" for c in cons.get(c2[0].outputs[0], [])):
+                    members += [c1[0], c2[0]]
+                    out = c2[0].outputs[0]
+                    conv["post_mul"], conv["post_add"] = pm, pa
+                    P.post[out] = pa  # (its rounding, taken out of the readers' biases: conv_attrs)
         if act == ACT_NONE and not relu and prelu is None and fp16:
             ft = fuse_table(members, out, conv)
             if ft is not None:
@@ -2266,6 +2287,14 @@ def conv_attrs(P, op, in_q, override=None):
             bias = np.round(np.asarray(op.b, np.float64).reshape(-1) / (xs * s)).astype(np.int64)
             if np.any(np.abs(bias) > 2**31 - 1):
                 die(f"{op.anchor.name}: the quantized bias overflows int32")
+        # The input's converter rounded its post_add to whole steps: that
+        # many steps more or less on every value, known, out of the bias.
+        pa = P.post.get(P.resolve(op.ins[0]))
+        if pa is not None:
+            t = pa / xs
+            e = np.sign(t) * np.floor(abs(t) + 0.5) - t  # (lround, as the runtime)
+            qs = (q.astype(np.int64) - np.asarray(zp, np.int64).reshape(-1, 1, 1, 1)).reshape(OC, -1).sum(1)
+            bias = np.asarray(bias, np.int64) - np.round(e * qs).astype(np.int64)
             bias = bias.astype(np.int32)
     pt, pl, pb, pr = op.pads
     a = dict(in_h=H, in_w=W, in_c=C, out_c=OC, kh=op.kh, kw=op.kw, sh=op.sh, sw=op.sw, pads=[pt, pb, pl, pr],
@@ -2282,6 +2311,8 @@ def conv_attrs(P, op, in_q, override=None):
         a["prelu"] = [float(v) for v in op.prelu]
         if getattr(op, "prelu_in", 0.0):
             a["prelu_in_absmax"] = float(op.prelu_in)
+    if getattr(op, "post_mul", None) is not None:
+        a["post_mul"], a["post_add"] = float(op.post_mul), float(op.post_add)
     if getattr(op, "deconv", 0):
         a["deconv"] = int(op.deconv)
         if getattr(op, "deconv_h", 0):

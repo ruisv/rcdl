@@ -163,6 +163,16 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     0.409 / 0.411, YOLO11n 0.428 / 0.428 / 0.436, YOLO26n 0.428 / 0.428 /
     0.440. YOLO26n's MSE ranges change its AP by 0.001 (95 % interval
     -0.007 to 0.007): the cosine they gained is no accuracy gained;
+  - in int8, w x + b after a hard swish (PP-LCNetV3's learnable affine
+    blocks) in the activation's output converter, one quantization instead
+    of two (`Conv2dDesc::post_mul` / `post_add`). The converter's offset is
+    whole steps; what b loses to that is a known constant, taken out of the
+    biases of the convolutions that read the tensor. PP-OCRv4 / v5's
+    detectors: 38 -> 33 ms, and closer to float: over the COCO images with
+    text, outside every calibration set, their text regions overlap float's
+    by 0.79 (0.67 before; 150 images) and 0.52 (0.39; 200 images). Without
+    the bias correction of that constant they do not improve (v5's falls by
+    0.003);
   - an int8 convolution of one input channel (as two, the second's weights
     zero: a one-channel tensor fills its 16-channel atom anyway), but for a
     squeeze-and-excitation's gate, whose int8 sigmoid the CPU's product

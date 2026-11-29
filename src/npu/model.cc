@@ -526,6 +526,8 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
         d.lut_out_step = float(nv.getFloat("lut_step", 0.0));
         if (nv.has("prelu")) d.prelu = nv["prelu"].floats();
         d.prelu_in_absmax = float(nv.getFloat("prelu_in_absmax", 0.0));
+        d.post_mul = float(nv.getFloat("post_mul", 1.0));
+        d.post_add = float(nv.getFloat("post_add", 0.0));
         if (nv.has("row_scale")) d.row_scale = nv["row_scale"].floats();
         if (nv.has("col_scale")) d.col_scale = nv["col_scale"].floats();
         d.weight_scales = nv["w_scales"].floats();

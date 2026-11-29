@@ -1068,7 +1068,7 @@ struct Conv2d::Impl {
     rq.mul.resize(OC);
     for (unsigned oc = 0; oc < OC; ++oc)
       rq.mul[oc] = uint32_t(std::min<long long>(32767, std::llround(mc[oc] * total / bn)));
-    const double mo = L.out_step / d.output.scale;
+    const double mo = L.out_step * double(d.post_mul) / d.output.scale;
     int s = 14 - int(std::floor(std::log2(mo)));
     long long scale = std::llround(std::ldexp(mo, s));
     if (scale >= (1 << 15)) {
@@ -1078,7 +1078,7 @@ struct Conv2d::Impl {
     if (s < 0 || s > 0xfff) fail("output converter shift out of range");
     rq.scale = uint32_t(scale);
     rq.shift = uint32_t(s);
-    rq.offset = d.output.zero_point - 0x80;
+    rq.offset = d.output.zero_point - 0x80 + int32_t(std::lround(double(d.post_add) / d.output.scale));
     rq.lut = lutFn();
   }
 
@@ -1782,6 +1782,10 @@ Conv2d::Conv2d(const Device& dev, const Conv2dDesc& desc, const uint8_t* weights
         detail::lutIdFor(d.activation, d.act_alpha, d.act_beta, d.lut_out_step, &d.lut_table) == 0)
       fail("fp16: only ReLU, LeakyReLU or PReLU");
     if (!d.prelu.empty() && d.prelu.size() != size_t(d.out_c)) fail("fp16: one PReLU slope per output channel");
+  }
+  if (d.post_mul != 1.f || d.post_add != 0.f) {
+    if (d.fp16 || p.lutFn() == 0 || !(d.post_mul > 0.f) || !std::isfinite(d.post_add))
+      fail("post_mul / post_add: an int8 lookup-table activation, post_mul > 0");
   }
   if (!d.row_scale.empty() || !d.col_scale.empty()) {
     if (d.fp16 || d.add || d.deconv || !d.prelu.empty() || d.max_pool.enabled || p.pix || d.packed_input ||
