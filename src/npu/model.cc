@@ -13,6 +13,7 @@
 #include <fstream>
 #include <iterator>
 #include <map>
+#include <numeric>
 #include <sstream>
 
 #include <sched.h>
@@ -813,14 +814,45 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
       }
       pooled.push_back(t);
     }
-    std::sort(pooled.begin(), pooled.end(), [&](size_t a, size_t b) { return cf[a] < cf[b]; });
+    // A Reshape's (or Identity's) result is its input's values: both in one
+    // block, for as long as either is read. Nothing writes a tensor once it
+    // is read, so no copy is needed (the kernel sees the same address).
+    std::vector<size_t> rep(nt);
+    std::iota(rep.begin(), rep.end(), size_t(0));
+    auto root = [&](size_t t) {
+      while (rep[t] != t) t = rep[t] = rep[rep[t]];
+      return t;
+    };
+    std::vector<char> in_pool(nt, 0);
+    for (size_t t : pooled) in_pool[t] = 1;
+    for (const Pending& pd : order) {
+      if (pd.op >= 0 || !reuse || pd.node == nullptr) continue;
+      const std::string op = (*pd.node)["op"].asStr();
+      if (op != "Reshape" && op != "Identity") continue;
+      const int64_t a = (*pd.node)["in"][0].asInt(), b = (*pd.node)["out"][0].asInt();
+      if (a < 0 || b < 0 || !in_pool[size_t(a)] || !in_pool[size_t(b)] ||
+          p.cpu[size_t(a)].numel() != p.cpu[size_t(b)].numel())
+        continue;
+      const size_t ra = root(size_t(a)), rb = root(size_t(b));
+      if (ra != rb) rep[rb] = ra;
+    }
+    for (size_t t : pooled) {  // the class lives while any of its tensors does
+      const size_t r = root(t);
+      if (r == t) continue;
+      cf[r] = std::min(cf[r], cf[t]);
+      cl[r] = std::max(cl[r], cl[t]);
+    }
+    std::vector<size_t> kept;
+    for (size_t t : pooled)
+      if (root(t) == t) kept.push_back(t);
+    std::sort(kept.begin(), kept.end(), [&](size_t a, size_t b) { return cf[a] < cf[b]; });
     struct Block {
       size_t floats = 0;
       long busy_until = -1;
     };
     std::vector<Block> blocks;
     std::vector<int> block_of(nt, -1);
-    for (size_t t : pooled) {
+    for (size_t t : kept) {
       const size_t n = std::max<size_t>(p.cpu[t].numel(), 1);
       int best = -1;
       for (size_t k = 0; reuse && k < blocks.size(); ++k) {  // debugging: each its own block
@@ -849,7 +881,7 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
       total += (blocks[k].floats + 15) / 16 * 16;  // 64-byte aligned blocks
     }
     p.arena.assign(total, 0.f);
-    for (size_t t : pooled) p.cpu[t].ext = p.arena.data() + base[size_t(block_of[t])];
+    for (size_t t : pooled) p.cpu[t].ext = p.arena.data() + base[size_t(block_of[root(t)])];
     p.arena_bytes = total * sizeof(float);
   }
 

@@ -516,7 +516,12 @@ Kernel buildUnary(const std::string& op, const Value& n, Tensor* x, Tensor* y) {
     return unary(x, y, [](float v) { return v * std::tanh(v > 20 ? v : std::log1p(std::exp(v))); });
   if (op == "HardSwish")
     return unary(x, y, [](float v) { return v * std::min(1.f, std::max(0.f, v / 6.f + 0.5f)); });
-  if (op == "Identity" || op == "Reshape") return unary(x, y, [](float v) { return v; });
+  if (op == "Identity" || op == "Reshape") {
+    Kernel copy = unary(x, y, [](float v) { return v; });
+    return [=] {  // (the model may have put both in one block)
+      if (x->ptr() != y->ptr()) copy();
+    };
+  }
   if (op == "LeakyRelu") {
     const float a = float(n["alpha"].asFloat());
     return unary(x, y, [a](float v) { return v >= 0 ? v : v * a; });

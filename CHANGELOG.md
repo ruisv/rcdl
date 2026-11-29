@@ -286,7 +286,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   transposes split over the outputs (each output still sums its inputs in
   order), and an embedding fed as a many-channel image is normalised by
   blocks (EdgeSAM's decoder: 61 -> 54 ms, PP-OCRv6's detector 70 -> 57,
-  seven alternating runs). A
+  seven alternating runs). A Reshape shares its input's storage instead of
+  copying it (EdgeSAM's decoder 51 -> 47 ms, Matcha 79 -> 76, Vocos 21.7 ->
+  20.3). A
   parallel job splits into four chunks per worker, which claim them as they
   finish: a slow core (an A55, or an A76 the governor has not clocked up)
   takes fewer. A linear Resize is two passes (along the rows, then down
