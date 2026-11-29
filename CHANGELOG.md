@@ -143,11 +143,14 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     1 x 1 convolution, when an NPU op makes its input and NPU ops read its
     output: the CPU's round trip quantizes at the same two places, so the
     results are identical, without the two conversions. PP-OCRv4 / v5's
-    detectors: 70 -> 41 ms. Their int8 builds now take MSE ranges and bias
-    correction (`--calib-method mse
-    --bias-correct 8`, with equalization): cosine against float 0.987 ->
-    0.994 (v4) and 0.934 -> 0.980 (v5; librknnrt's int8: 0.905). The same
-    for Real-ESRGAN (0.99836 -> 0.99924); YOLO26n-obb and PP-OCRv6's
+    detectors: 70 -> 41 ms. Bias
+    correction (`--calib-method mse --bias-correct 8`) raised their cosine
+    on one image (0.987 -> 0.994 and 0.934 -> 0.980) and is not used: over
+    the COCO images with text, outside every calibration set, the overlap
+    of their text regions with float's does not change for v4 (150 images,
+    +0.013, 95 % interval -0.032 to 0.056) and falls for v5 (200 images,
+    0.392 -> 0.341, -0.087 to -0.016). Real-ESRGAN takes it (0.99836 ->
+    0.99924; closer to float on 40 of 40 such images); YOLO26n-obb and PP-OCRv6's
     detector lose with it and keep their ranges. Bias correction is not
     safe for every model: YOLOv8n's AP falls from 0.406 to 0.301 with it
     and YOLO26n's from 0.430 to 0.419, so no YOLO build takes it. YOLO26's int8 builds take MSE ranges alone (bias
