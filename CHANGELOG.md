@@ -271,8 +271,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
   The CPU fallbacks got faster too. A channel tensor's conversion between
   the CPU's float layout and the NPU's int8 or fp16 one runs on all cores,
-  a block of pixels transposed at a time (NEON): PP-OCRv4 / v5's detectors
-  33 -> 25 ms, Depth-Anything (308) 115 -> 107 ms, NeuFlow 340 -> 329 ms. A
+  a block of pixels transposed at a time (NEON): PP-OCRv4's detector 33.5 ->
+  25.5 ms, v5's 34.6 -> 25.6, v6's 72.7 -> 70.6, Depth-Anything (308) 115.4
+  -> 110.9, YOLOP int8 104.5 -> 102.2 and fp16 117.8 -> 114.4, NeuFlow 347.5
+  -> 331.2 (RK3588S, one core, schedutil; medians of five alternating runs of
+  20 each). A
   parallel job splits into four chunks per worker, which claim them as they
   finish: a slow core (an A55, or an A76 the governor has not clocked up)
   takes fewer. A linear Resize is two passes (along the rows, then down
@@ -703,6 +706,13 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   processor to fetch one register pair too few, so the processor never
   reached that task's operation enable. The amount now follows the driver's
   formula.
+- **The open backend's ResNet18 is quantized by this compiler** (MSE ranges,
+  20 ImageNet calibration images) instead of an external QDQ model calibrated
+  on 200 Imagenette training images. On the 3,925 labelled Imagenette
+  validation images (1000-way, a tie at the maximum shared equally between
+  the classes): top-1 78.25 % against the QDQ build's 78.22 % (difference
+  +0.03 points, 95 % interval -0.24 to +0.32), float 77.99 %, librknnrt 77.86 %
+  from the same ONNX. Differences this small are not a gain.
 
 ### Fixed
 - **Open NPU backend: an occasional crash in a CPU operator's worker
