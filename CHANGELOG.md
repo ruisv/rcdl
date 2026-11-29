@@ -147,9 +147,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     correction (`--calib-method mse
     --bias-correct 8`, with equalization): cosine against float 0.987 ->
     0.994 (v4) and 0.934 -> 0.980 (v5; librknnrt's int8: 0.905). The same
-    for Real-ESRGAN (0.99836 -> 0.99924) and YOLOv8n-obb (worst output
-    0.99496 -> 0.99537); YOLO26n-obb and PP-OCRv6's detector lose with it
-    and keep their ranges. YOLO26's int8 builds take MSE ranges alone (bias
+    for Real-ESRGAN (0.99836 -> 0.99924); YOLO26n-obb and PP-OCRv6's
+    detector lose with it and keep their ranges. Bias correction is not
+    safe for every model: YOLOv8n's AP falls from 0.406 to 0.301 with it
+    and YOLO26n's from 0.430 to 0.419, so no YOLO build takes it. YOLO26's int8 builds take MSE ranges alone (bias
     correction costs them): worst output against float, YOLO26n 0.900 ->
     0.938, pose 0.978 -> 0.992, seg 0.561 -> 0.585, the semantic one
     0.9963 -> 0.9989. These are cosines on one sample each, the one the
