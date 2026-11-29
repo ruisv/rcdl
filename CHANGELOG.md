@@ -279,16 +279,15 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   too, and a softmax splits over every line of its axis, not only the outer
   blocks (NeuFlow's upsampling softmax ran on one core). A transposition
   whose last axis changes goes by 16 x 16 blocks (EdgeSAM's 4096 x 256: 7.9
-  ms -> 0.9). Outputs are byte-identical. Five alternating runs of each
-  runtime: NeuFlow 322 -> 278 ms, Depth-Anything (518) 539 -> 515 and (308)
-  110 -> 102, EdgeSAM's encoder 172 -> 164 and decoder 71 -> 67; XFeat 14.4 ->
-  13.0 (twelve runs). Reductions, global pools, slices and the remaining
-  transposes split over the outputs (each output still sums its inputs in
-  order), and an embedding fed as a many-channel image is normalised by
-  blocks (EdgeSAM's decoder: 61 -> 54 ms, PP-OCRv6's detector 70 -> 57,
-  seven alternating runs). A Reshape shares its input's storage instead of
-  copying it (EdgeSAM's decoder 51 -> 47 ms, Matcha 79 -> 76, Vocos 21.7 ->
-  20.3). A
+  ms -> 0.9). Reductions, global pools, slices and the remaining transposes
+  split over the outputs (each output still sums its inputs in order), an
+  embedding fed as a many-channel image is normalised by blocks, and a
+  Reshape shares its input's storage. Outputs are byte-identical in all of
+  it. Together, against the runtime before them, five alternating runs (one
+  core, schedutil): EdgeSAM's decoder 75.8 -> 47.5 ms and encoder 172.5 ->
+  164.9, PP-OCRv6's detector 71.6 -> 57.6, NeuFlow 320 -> 269, Depth-Anything
+  (518) 540 -> 515 and (308) 110.6 -> 102.9, Matcha 79.7 -> 76.2; the
+  Paraformer encoder and Vocos show no separable change. A
   parallel job splits into four chunks per worker, which claim them as they
   finish: a slow core (an A55, or an A76 the governor has not clocked up)
   takes fewer. A linear Resize is two passes (along the rows, then down
