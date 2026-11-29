@@ -2,6 +2,7 @@
 #include "rcdl/npu/model.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <climits>
 #include <cmath>
@@ -35,6 +36,8 @@ namespace {
 double nowUs() {
   return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
+
+constexpr size_t kProfileRuns = 32;  // profile(): the median of this many runs
 
 QuantParam quantOf(const mpack::Value& v) {
   QuantParam q;
@@ -116,11 +119,13 @@ struct Model::Impl {
     std::unique_ptr<Program> prog;
     double us = 0;
     double dyn_us = 0;  // of `us`: repacking the run-time weights on the CPU
+    std::array<float, kProfileRuns> us_runs{}, dyn_runs{};  // the last runs', a ring
   };
   std::vector<Step> steps;
   std::vector<float> arena;  // the CPU tensors that share storage
   size_t arena_bytes = 0;
   double run_us = 0, npu_us = 0;
+  uint64_t runs = 0;  // how many the rings hold (past kProfileRuns they wrap)
 
   explicit Impl(const Device& d) : dev(d) {}
 
@@ -192,28 +197,20 @@ struct Model::Impl {
   if (rows)
     return [=] {
       b->syncFromDevice();
-      const size_t HW = size_t(T.h) * T.w, A = size_t(T.ca()), C = size_t(T.c), G = (C + A - 1) / A;
+      const size_t HW = size_t(T.h) * T.w, C = size_t(T.c);
       const uint8_t* base = b->as<const uint8_t>() + off;
       float* Y = y->ptr() + at;
       const float s = T.q.scale;
       const int zp = T.q.zero_point - 128;
       // Token m's channels sit in G atoms, one per channel group, HW atoms
-      // apart: each is A contiguous values.
-      cpu::parallelFor(int64_t(HW), [&](int64_t a, int64_t e) {
-        for (int64_t m = a; m < e; ++m) {
-          float* yp = Y + size_t(m) * C;
-          for (size_t g = 0; g < G; ++g) {
-            const size_t n = std::min(A, C - g * A), at = (g * HW + size_t(m)) * A;
-            if (T.f16) {
-              const uint16_t* src = reinterpret_cast<const uint16_t*>(base) + at;
-              for (size_t j = 0; j < n; ++j) yp[g * A + j] = fromHalf(src[j]) * s;
-            } else {
-              const int8_t* src = reinterpret_cast<const int8_t*>(base) + at;
-              for (size_t j = 0; j < n; ++j) yp[g * A + j] = float(int(src[j]) - zp) * s;
-            }
-          }
+      // apart: a block of 32 tokens, group by group.
+      cpu::parallelFor(int64_t((HW + 31) / 32), [&](int64_t a, int64_t e) {
+        for (int64_t i = a; i < e; ++i) {
+          const size_t m0 = size_t(i) * 32, m1 = std::min(HW, m0 + 32);
+          if (T.f16) layout::rowsHalfToFloat(reinterpret_cast<const uint16_t*>(base), Y, HW, C, m0, m1, s);
+          else layout::rowsInt8ToFloat(reinterpret_cast<const int8_t*>(base), Y, HW, C, m0, m1, s, zp);
         }
-      }, 16);
+      }, 1);
     };
   if (T.f16)
     return [=] {
@@ -261,30 +258,18 @@ struct Model::Impl {
   if (slice >= 0 && !rows) fail("CpuToNpu: a slice needs the rows layout");
   if (rows)
     return [=] {
-      const size_t HW = size_t(T.h) * T.w, A = size_t(T.ca()), C = size_t(T.c), G = (C + A - 1) / A;
+      const size_t HW = size_t(T.h) * T.w, C = size_t(T.c);
       uint8_t* base = b->as<uint8_t>() + off;
       const float* X = x->ptr() + at;
       const float inv = 1.f / T.q.scale;
       const int zp = T.q.zero_point;
-      cpu::parallelFor(int64_t(HW), [&](int64_t a, int64_t e) {
-        for (int64_t m = a; m < e; ++m) {
-          const float* xp = X + size_t(m) * C;
-          for (size_t g = 0; g < G; ++g) {
-            const size_t n = std::min(A, C - g * A), at = (g * HW + size_t(m)) * A;
-            if (T.f16) {
-              uint16_t* dst = reinterpret_cast<uint16_t*>(base) + at;
-              for (size_t j = 0; j < n; ++j) dst[j] = toHalf(xp[g * A + j] * inv);
-              for (size_t j = n; j < A; ++j) dst[j] = 0;
-            } else {
-              int8_t* dst = reinterpret_cast<int8_t*>(base) + at;
-              for (size_t j = 0; j < n; ++j) {
-                dst[j] = layout::quant8(xp[g * A + j] * inv, zp);
-              }
-              for (size_t j = n; j < A; ++j) dst[j] = int8_t(zp - 128);
-            }
-          }
+      cpu::parallelFor(int64_t((HW + 31) / 32), [&](int64_t a, int64_t e) {
+        for (int64_t i = a; i < e; ++i) {
+          const size_t m0 = size_t(i) * 32, m1 = std::min(HW, m0 + 32);
+          if (T.f16) layout::rowsFloatToHalf(X, reinterpret_cast<uint16_t*>(base), HW, C, m0, m1, inv);
+          else layout::rowsFloatToInt8(X, reinterpret_cast<int8_t*>(base), HW, C, m0, m1, inv, zp);
         }
-      }, 16);
+      }, 1);
       b->syncToDevice();
     };
   if (T.f16)
@@ -1067,6 +1052,11 @@ void Model::run() {
     if (s.prog) p.npu_us += s.us;
   }
   p.run_us = nowUs() - t0;
+  for (Impl::Step& s : p.steps) {
+    s.us_runs[p.runs % kProfileRuns] = float(s.us);
+    s.dyn_runs[p.runs % kProfileRuns] = float(s.dyn_us);
+  }
+  ++p.runs;
   if (const char* dir = std::getenv("RCDL_NPU_DUMP")) dumpTensors(dir);
 }
 
@@ -1128,13 +1118,26 @@ double Model::lastRunUs() const { return p_->run_us; }
 double Model::lastNpuUs() const { return p_->npu_us; }
 
 std::string Model::profile(int top) const {
-  std::vector<const Impl::Step*> v;
-  for (const Impl::Step& s : p_->steps) v.push_back(&s);
-  std::stable_sort(v.begin(), v.end(), [](const Impl::Step* a, const Impl::Step* b) { return a->us > b->us; });
+  // Each step's median over the last runs: one run's time can be a large
+  // outlier (a core waking up, a page fault).
+  const size_t n = size_t(std::min<uint64_t>(p_->runs, kProfileRuns));
+  auto median = [n](const std::array<float, kProfileRuns>& r) {
+    if (!n) return 0.0;
+    std::vector<float> v(r.begin(), r.begin() + long(n));
+    std::nth_element(v.begin(), v.begin() + long(n / 2), v.end());
+    return double(v[n / 2]);
+  };
+  struct Row {
+    const Impl::Step* s;
+    double us, dyn;
+  };
+  std::vector<Row> v;
+  for (const Impl::Step& s : p_->steps) v.push_back({&s, median(s.us_runs), median(s.dyn_runs)});
+  std::stable_sort(v.begin(), v.end(), [](const Row& a, const Row& b) { return a.us > b.us; });
   std::ostringstream os;
   for (size_t k = 0; k < v.size() && int(k) < top; ++k) {
-    os << int(v[k]->us) << " us  " << v[k]->what << "\n";
-    if (v[k]->dyn_us > 0) os << int(v[k]->dyn_us) << " us  (of which run-time weights on the CPU)\n";
+    os << int(v[k].us) << " us  " << v[k].s->what << "\n";
+    if (v[k].dyn > 0) os << int(v[k].dyn) << " us  (of which run-time weights on the CPU)\n";
   }
   return os.str();
 }

@@ -59,8 +59,9 @@ class Model {
   /// Wall time of the last run, and the NPU submissions' share of it, us.
   double lastRunUs() const;
   double lastNpuUs() const;
-  /// Each step of the last run (an NPU segment or a CPU operator) and its
-  /// wall time, one per line, the slowest first; `top` lines at most.
+  /// Each step (an NPU segment or a CPU operator) and its wall time, the
+  /// median of the last 32 runs at most, one per line, the slowest first;
+  /// `top` lines at most.
   std::string profile(int top = 30) const;
   /// "npu: 42 nodes in 3 segments, cpu: 17 nodes (Softmax 2, ...)".
   std::string summary() const;

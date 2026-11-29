@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "cpu_ops.h"
+#include "transpose.h"
 
 #include <algorithm>
 #include <array>
@@ -695,37 +696,39 @@ Kernel buildSoftmax(const std::string& op, const Value& n, Tensor* x, Tensor* y)
   return [=] {
     const float* X = x->ptr();
     float* Y = y->ptr();
-    parallelFor(outer, [&](int64_t b, int64_t e) {
+    // (every line over the axis is a unit of work: NeuFlow's upsampling
+    // softmax has all its 196608 lines in one outer block)
+    parallelFor(outer * inner, [&](int64_t b, int64_t e) {
       std::vector<float> tmp(static_cast<size_t>(len));
-      for (int64_t o = b; o < e; ++o)
-        for (int64_t i = 0; i < inner; ++i) {
-          const float* p = X + o * len * inner + i;
-          float* q = Y + o * len * inner + i;
-          float m = -std::numeric_limits<float>::infinity();
-          int64_t am = 0;
-          for (int64_t k = 0; k < len; ++k)
-            if (p[k * inner] > m) {
-              m = p[k * inner];
-              am = k;
-            }
-          if (kind == 2) {
-            for (int64_t k = 0; k < len; ++k) q[k * inner] = k == am ? 1.f : 0.f;
-            continue;
+      for (int64_t u = b; u < e; ++u) {
+        const int64_t o = u / inner, i = u % inner;
+        const float* p = X + o * len * inner + i;
+        float* q = Y + o * len * inner + i;
+        float m = -std::numeric_limits<float>::infinity();
+        int64_t am = 0;
+        for (int64_t k = 0; k < len; ++k)
+          if (p[k * inner] > m) {
+            m = p[k * inner];
+            am = k;
           }
-          double s = 0;
-          for (int64_t k = 0; k < len; ++k) {
-            tmp[size_t(k)] = std::exp(p[k * inner] - m);
-            s += tmp[size_t(k)];
-          }
-          if (kind == 0) {
-            const float r = float(1.0 / s);
-            for (int64_t k = 0; k < len; ++k) q[k * inner] = tmp[size_t(k)] * r;
-          } else {
-            const float ls = float(std::log(s));
-            for (int64_t k = 0; k < len; ++k) q[k * inner] = p[k * inner] - m - ls;
-          }
+        if (kind == 2) {
+          for (int64_t k = 0; k < len; ++k) q[k * inner] = k == am ? 1.f : 0.f;
+          continue;
         }
-    }, 8);
+        double s = 0;
+        for (int64_t k = 0; k < len; ++k) {
+          tmp[size_t(k)] = std::exp(p[k * inner] - m);
+          s += tmp[size_t(k)];
+        }
+        if (kind == 0) {
+          const float r = float(1.0 / s);
+          for (int64_t k = 0; k < len; ++k) q[k * inner] = tmp[size_t(k)] * r;
+        } else {
+          const float ls = float(std::log(s));
+          for (int64_t k = 0; k < len; ++k) q[k * inner] = p[k * inner] - m - ls;
+        }
+      }
+    }, inner == 1 ? 8 : std::max<int64_t>(8, 2048 / len));
   };
 }
 
@@ -1291,6 +1294,14 @@ Kernel buildTranspose(const Value& n, Tensor* x, Tensor* y) {
   const Shape ist = stridesOf(x->shape);
   Shape st(perm.size());
   for (size_t d = 0; d < perm.size(); ++d) st[d] = ist[size_t(perm[d])];
+  BlockedTranspose t;
+  if (t.init(y->shape, st))
+    return [=] {
+      const float* X = x->ptr();
+      float* Y = y->ptr();
+      parallelFor(t.units(), [&](int64_t a, int64_t e) { t.run(X, Y, a, e); },
+                  std::max<int64_t>(1, 8192 / t.unitElements()));
+    };
   return strided(x, y, 0, st);
 }
 

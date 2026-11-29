@@ -140,4 +140,91 @@ inline void floatToHalf(const float* src, uint16_t* dst, size_t HW, int n, size_
       dst[k * 8 + size_t(j)] = j < n ? toHalf(src[size_t(j) * HW + k] / s) : uint16_t(0);
 }
 
+// The rows layout ([HW][C] on the CPU, the NPU's [C/A][HW][A]): tokens
+// [m0, m1), a group of channels at a time, so a block of tokens reads each
+// group's atoms contiguously and writes its rows at one offset.
+inline void rowsHalfToFloat(const uint16_t* src, float* Y, size_t HW, size_t C, size_t m0, size_t m1, float s) {
+  for (size_t g = 0; g * 8 < C; ++g) {
+    const size_t n = std::min<size_t>(8, C - g * 8);
+    for (size_t m = m0; m < m1; ++m) {
+      const uint16_t* a = src + (g * HW + m) * 8;
+      float* d = Y + m * C + g * 8;
+#if defined(__aarch64__)
+      if (n == 8) {
+        const uint16x8_t h = vld1q_u16(a);
+        vst1q_f32(d, vmulq_n_f32(vcvt_f32_f16(vreinterpret_f16_u16(vget_low_u16(h))), s));
+        vst1q_f32(d + 4, vmulq_n_f32(vcvt_f32_f16(vreinterpret_f16_u16(vget_high_u16(h))), s));
+        continue;
+      }
+#endif
+      for (size_t j = 0; j < n; ++j) d[j] = fromHalf(a[j]) * s;
+    }
+  }
+}
+
+/// y = (q - zp) * s, `zp` in the stored int8's domain.
+inline void rowsInt8ToFloat(const int8_t* src, float* Y, size_t HW, size_t C, size_t m0, size_t m1, float s, int zp) {
+  for (size_t g = 0; g * 16 < C; ++g) {
+    const size_t n = std::min<size_t>(16, C - g * 16);
+    for (size_t m = m0; m < m1; ++m) {
+      const int8_t* a = src + (g * HW + m) * 16;
+      float* d = Y + m * C + g * 16;
+#if defined(__aarch64__)
+      if (n == 16) {
+        const int32x4_t z = vdupq_n_s32(zp);
+        const int8x16_t q = vld1q_s8(a);
+        const int16x8_t h[2] = {vmovl_s8(vget_low_s8(q)), vmovl_s8(vget_high_s8(q))};
+        for (int i = 0; i < 2; ++i) {
+          vst1q_f32(d + 8 * i, vmulq_n_f32(vcvtq_f32_s32(vsubq_s32(vmovl_s16(vget_low_s16(h[i])), z)), s));
+          vst1q_f32(d + 8 * i + 4, vmulq_n_f32(vcvtq_f32_s32(vsubq_s32(vmovl_s16(vget_high_s16(h[i])), z)), s));
+        }
+        continue;
+      }
+#endif
+      for (size_t j = 0; j < n; ++j) d[j] = float(int(a[j]) - zp) * s;
+    }
+  }
+}
+
+inline void rowsFloatToHalf(const float* X, uint16_t* dst, size_t HW, size_t C, size_t m0, size_t m1, float inv) {
+  for (size_t g = 0; g * 8 < C; ++g) {
+    const size_t n = std::min<size_t>(8, C - g * 8);
+    for (size_t m = m0; m < m1; ++m) {
+      const float* x = X + m * C + g * 8;
+      uint16_t* d = dst + (g * HW + m) * 8;
+#if defined(__aarch64__)
+      if (n == 8) {
+        vst1q_u16(d, vcombine_u16(vreinterpret_u16_f16(vcvt_f16_f32(vmulq_n_f32(vld1q_f32(x), inv))),
+                                  vreinterpret_u16_f16(vcvt_f16_f32(vmulq_n_f32(vld1q_f32(x + 4), inv)))));
+        continue;
+      }
+#endif
+      for (size_t j = 0; j < n; ++j) d[j] = toHalf(x[j] * inv);
+      for (size_t j = n; j < 8; ++j) d[j] = 0;
+    }
+  }
+}
+
+inline void rowsFloatToInt8(const float* X, int8_t* dst, size_t HW, size_t C, size_t m0, size_t m1, float inv, int zp) {
+  for (size_t g = 0; g * 16 < C; ++g) {
+    const size_t n = std::min<size_t>(16, C - g * 16);
+    for (size_t m = m0; m < m1; ++m) {
+      const float* x = X + m * C + g * 16;
+      int8_t* d = dst + (g * HW + m) * 16;
+#if defined(__aarch64__)
+      if (n == 16) {
+        const int32x4_t z = vdupq_n_s32(zp - 128);
+        int16x4_t h[4];
+        for (int i = 0; i < 4; ++i)
+          h[i] = vqmovn_s32(vqaddq_s32(vcvtnq_s32_f32(vmulq_n_f32(vld1q_f32(x + 4 * i), inv)), z));
+        vst1q_s8(d, vcombine_s8(vqmovn_s16(vcombine_s16(h[0], h[1])), vqmovn_s16(vcombine_s16(h[2], h[3]))));
+        continue;
+      }
+#endif
+      for (size_t j = 0; j < n; ++j) d[j] = quant8(x[j] * inv, zp);
+      for (size_t j = n; j < 16; ++j) d[j] = int8_t(zp - 128);
+    }
+  }
+}
+
 }  // namespace rcdl::npu::layout

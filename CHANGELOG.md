@@ -275,7 +275,14 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   25.5 ms, v5's 34.6 -> 25.6, v6's 72.7 -> 70.6, Depth-Anything (308) 115.4
   -> 110.9, YOLOP int8 104.5 -> 102.2 and fp16 117.8 -> 114.4, NeuFlow 347.5
   -> 331.2 (RK3588S, one core, schedutil; medians of five alternating runs of
-  20 each). A
+  20 each). The token (rows) layout's conversions go by blocks of 32 tokens,
+  too, and a softmax splits over every line of its axis, not only the outer
+  blocks (NeuFlow's upsampling softmax ran on one core). A transposition
+  whose last axis changes goes by 16 x 16 blocks (EdgeSAM's 4096 x 256: 7.9
+  ms -> 0.9). Outputs are byte-identical. Five alternating runs of each
+  runtime: NeuFlow 322 -> 278 ms, Depth-Anything (518) 539 -> 515 and (308)
+  110 -> 102, EdgeSAM's encoder 172 -> 164 and decoder 71 -> 67; XFeat 14.4 ->
+  13.0 (twelve runs). A
   parallel job splits into four chunks per worker, which claim them as they
   finish: a slow core (an A55, or an A76 the governor has not clocked up)
   takes fewer. A linear Resize is two passes (along the rows, then down
@@ -706,6 +713,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   processor to fetch one register pair too few, so the processor never
   reached that task's operation enable. The amount now follows the driver's
   formula.
+- **`npu_run --profile`** reports each step's median over the repeats (the last
+  32), not the last repeat's time: one run's step can be a large outlier (a
+  12 ms Add where the others take 0.2 ms).
 - **The open backend's ResNet18 is quantized by this compiler** (MSE ranges,
   20 ImageNet calibration images) instead of an external QDQ model calibrated
   on 200 Imagenette training images. On the 3,925 labelled Imagenette
