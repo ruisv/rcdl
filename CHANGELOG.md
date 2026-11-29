@@ -170,7 +170,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     biases of the convolutions that read the tensor. PP-OCRv4 / v5's
     detectors: 38 -> 33 ms, and closer to float: over the COCO images with
     text, outside every calibration set, their text regions overlap float's
-    by 0.79 (0.67 before; 150 images) and 0.52 (0.39; 200 images). Without
+    by 0.80 (0.67 before; 288 images, +0.10 to +0.16) and 0.51 (0.40; 378
+    images, +0.09 to +0.14) in a set no setting was chosen on. Without
     the bias correction of that constant they do not improve (v5's falls by
     0.003);
   - an int8 convolution of one input channel (as two, the second's weights
