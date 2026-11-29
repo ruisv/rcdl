@@ -1257,9 +1257,16 @@ def unroll_batch(g):
                 [int(v) for v in np.asarray(g.consts.get(n.inputs[1], [1])).reshape(-1)]
             if not pads or pads[0] or pads[len(pads) // 2]:
                 return 0
-        if n.op == "MatMul" and (len(n.inputs) < 2 or n.inputs[1] not in g.consts or
-                                 np.ndim(g.consts[n.inputs[1]]) != 2):
-            return 0  # (by constant weights only: each element times the same matrix)
+        if n.op == "MatMul":
+            # by constant weights (each element times the same matrix), or of
+            # two tensors whose first axis is the batch in both (NeuFlow's
+            # cross-attention of its two frames: each element times its own)
+            ss = [g.shape.get(i) for i in n.inputs]
+            const_w = len(n.inputs) == 2 and n.inputs[1] in g.consts and np.ndim(g.consts[n.inputs[1]]) == 2
+            both = len(n.inputs) == 2 and not any(i in g.consts for i in n.inputs) and all(ss) and \
+                len(ss[0]) == len(ss[1]) == r and r >= 3 and batch_of(n.inputs[1]) == B
+            if not (const_w or both):
+                return 0
         if n.op == "Reshape":
             # (the batch kept as the first axis, the rest from a constant shape)
             if len(n.inputs) < 2 or n.inputs[1] not in g.consts or n.attr("allowzero", 0):

@@ -265,6 +265,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   value per row, 248K rows) copies them in a loop instead of a call per
   block, on all cores.
 
+  NeuFlow's cross-attention of its two frames, a MatMul of two batched
+  tensors, unrolls per frame and runs on the NPU (339 -> 328 ms on one core,
+  248 -> 233 ms on three). On 20 pairs of COCO images and their translation
+  its fp16 build is 0.003 pixels from float (end-point error; 0.013 at most).
+
   The fp16 speech, flow and segmentation models are compiled on real inputs
   (a run of their pipeline on real audio, text and images), not random
   ones: a lookup table's output step and what stays on the CPU for fp16's
@@ -281,7 +286,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - EdgeSAM's encoder runs in 0.175 s, its decoder went from 0.66 s to
     0.077 s, and Paraformer's decoder from 0.49 s to 0.063 s (0.047 s on
     three cores), at cosine 0.999998 against float on a real utterance;
-  - NeuFlow went from 1.39 s to 0.38 s, at cosine 0.99919 against float;
+  - NeuFlow went from 1.39 s to 0.33 s;
   - Depth-Anything (308x308, int8, `--int8-linear`) went from 3.3 s to
     0.125 s on one core, at cosine 0.9998 against float (librknnrt's build:
     0.995);
