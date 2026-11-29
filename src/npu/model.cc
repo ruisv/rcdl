@@ -18,6 +18,7 @@
 
 #include "cpu_ops.h"
 #include "half.h"
+#include "layout.h"
 #include "mpack.h"
 #include "rcdl/core/status.h"
 #include "rcdl/npu/conv.h"
@@ -221,15 +222,14 @@ struct Model::Impl {
       float* Y = y->ptr();
       const size_t HW = size_t(T.h) * T.w;
       const int G = (T.c + 7) / 8;
-      // A group of 8 channels at a time: contiguous reads, 8 planes written.
-      cpu::parallelFor(int64_t(G) * int64_t(HW), [&](int64_t a, int64_t e) {
+      // (blocks of 1024 pixels of a channel group, on all cores)
+      const size_t nb = (HW + 1023) / 1024;
+      cpu::parallelFor(int64_t(G) * int64_t(nb), [&](int64_t a, int64_t e) {
         for (int64_t i = a; i < e; ++i) {
-          const int64_t g = i / int64_t(HW), k = i % int64_t(HW);
-          const uint16_t* src = raw + size_t(i) * 8;
-          const int c0 = int(g) * 8, n = std::min(8, T.c - c0);
-          for (int j = 0; j < n; ++j) Y[size_t(c0 + j) * HW + size_t(k)] = fromHalf(src[j]) * T.q.scale;
+          const size_t g = size_t(i) / nb, k0 = (size_t(i) % nb) * 1024, k1 = std::min(HW, k0 + 1024);
+          layout::halfToFloat(raw + g * HW * 8, Y + g * 8 * HW, HW, std::min(8, T.c - int(g) * 8), k0, k1, T.q.scale);
         }
-      }, 16384);
+      }, 4);
     };
   return [=] {
     b->syncFromDevice();
@@ -238,17 +238,15 @@ struct Model::Impl {
     const size_t HW = size_t(T.h) * T.w;
     const float s = T.q.scale;
     const int zp = T.q.zero_point - 128;
-    // (by channel group and pixel, on all cores: Depth-Anything's 32 x 308 x
-    // 308 took 1.3 ms on one)
     const size_t G = size_t(T.c + 15) / 16;
-    cpu::parallelFor(int64_t(G * HW), [&](int64_t a, int64_t e) {
+    // (blocks of 1024 pixels of a channel group, on all cores)
+    const size_t nb = (HW + 1023) / 1024;
+    cpu::parallelFor(int64_t(G) * int64_t(nb), [&](int64_t a, int64_t e) {
       for (int64_t i = a; i < e; ++i) {
-        const size_t g = size_t(i) / HW, k = size_t(i) % HW;
-        const int8_t* src = raw + (g * HW + k) * 16;
-        const int n = std::min(16, T.c - int(g) * 16);
-        for (int j = 0; j < n; ++j) Y[(g * 16 + size_t(j)) * HW + k] = float(int(src[j]) - zp) * s;
+        const size_t g = size_t(i) / nb, k0 = (size_t(i) % nb) * 1024, k1 = std::min(HW, k0 + 1024);
+        layout::int8ToFloat(raw + g * HW * 16, Y + g * 16 * HW, HW, std::min(16, T.c - int(g) * 16), k0, k1, s, zp);
       }
-    }, 4096);
+    }, 4);
   };
 }
 
@@ -280,8 +278,7 @@ struct Model::Impl {
             } else {
               int8_t* dst = reinterpret_cast<int8_t*>(base) + at;
               for (size_t j = 0; j < n; ++j) {
-                const int q = int(std::nearbyint(xp[g * A + j] * inv)) + zp;
-                dst[j] = int8_t(std::min(255, std::max(0, q)) - 128);
+                dst[j] = layout::quant8(xp[g * A + j] * inv, zp);
               }
               for (size_t j = n; j < A; ++j) dst[j] = int8_t(zp - 128);
             }
@@ -296,15 +293,14 @@ struct Model::Impl {
       const float* X = x->ptr();
       const size_t HW = size_t(T.h) * T.w;
       const int G = (T.c + 7) / 8;
-      cpu::parallelFor(int64_t(G) * int64_t(HW), [&](int64_t a, int64_t e) {
+      // (blocks of 1024 pixels of a channel group, on all cores)
+      const size_t nb = (HW + 1023) / 1024;
+      cpu::parallelFor(int64_t(G) * int64_t(nb), [&](int64_t a, int64_t e) {
         for (int64_t i = a; i < e; ++i) {
-          const int64_t g = i / int64_t(HW), k = i % int64_t(HW);
-          uint16_t* dst = raw + size_t(i) * 8;
-          const int c0 = int(g) * 8;
-          for (int j = 0; j < 8; ++j)
-            dst[j] = c0 + j < T.c ? toHalf(X[size_t(c0 + j) * HW + size_t(k)] / T.q.scale) : uint16_t(0);
+          const size_t g = size_t(i) / nb, k0 = (size_t(i) % nb) * 1024, k1 = std::min(HW, k0 + 1024);
+          layout::floatToHalf(X + g * 8 * HW, raw + g * HW * 8, HW, std::min(8, T.c - int(g) * 8), k0, k1, T.q.scale);
         }
-      }, 16384);
+      }, 4);
       b->syncToDevice();
     };
   return [=] {
@@ -313,25 +309,15 @@ struct Model::Impl {
     const size_t HW = size_t(T.h) * T.w;
     const float inv = 1.f / T.q.scale;
     const int zp = T.q.zero_point;
-    // (by channel group and pixel, on all cores: Depth-Anything's 32 x 308 x
-    // 308 took 4.5 ms on one)
     const size_t G = size_t(T.c + 15) / 16;
-    cpu::parallelFor(int64_t(G * HW), [&](int64_t a, int64_t e) {
+    // (blocks of 1024 pixels of a channel group, on all cores)
+    const size_t nb = (HW + 1023) / 1024;
+    cpu::parallelFor(int64_t(G) * int64_t(nb), [&](int64_t a, int64_t e) {
       for (int64_t i = a; i < e; ++i) {
-        const size_t g = size_t(i) / HW, k = size_t(i) % HW;
-        int8_t* dst = raw + (g * HW + k) * 16;
-        for (int j = 0; j < 16; ++j) {
-          const int c = int(g) * 16 + j;
-          if (c >= T.c) {
-            dst[j] = int8_t(zp - 128);
-            continue;
-          }
-          // (rint: nearbyint's rounding, ties to even, as one instruction)
-          const int q = int(std::rint(X[size_t(c) * HW + k] * inv)) + zp;
-          dst[j] = int8_t(std::min(255, std::max(0, q)) - 128);
-        }
+        const size_t g = size_t(i) / nb, k0 = (size_t(i) % nb) * 1024, k1 = std::min(HW, k0 + 1024);
+        layout::floatToInt8(X + g * 16 * HW, raw + g * HW * 16, HW, std::min(16, T.c - int(g) * 16), k0, k1, inv, zp);
       }
-    }, 4096);
+    }, 4);
     b->syncToDevice();
   };
 }

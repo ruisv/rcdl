@@ -270,7 +270,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   (`npu_run --profile-all`) shows it on a line of its own.
 
   The CPU fallbacks got faster too. A channel tensor's conversion between
-  the CPU's float layout and the NPU's int8 one runs on all cores. A
+  the CPU's float layout and the NPU's int8 or fp16 one runs on all cores,
+  a block of pixels transposed at a time (NEON): PP-OCRv4 / v5's detectors
+  33 -> 25 ms, Depth-Anything (308) 115 -> 107 ms, NeuFlow 340 -> 329 ms. A
   parallel job splits into four chunks per worker, which claim them as they
   finish: a slow core (an A55, or an A76 the governor has not clocked up)
   takes fewer. A linear Resize is two passes (along the rows, then down
@@ -312,6 +314,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - Matcha's decoder (512 frames) went from 4.1 s to 0.088 s, at cosine
     1.000000 against float, and its encoder runs in 15 ms; Vocos in 23 ms;
   - Real-ESRGAN fp16 is now one NPU submission.
+- **Fixed: a float past int32 after scaling quantized to the opposite end**
+  (a huge positive value to -128) where the open backend converts a tensor
+  for the NPU: it saturates now.
 - **Fixed: the open backend's CPU pool took one job at a time without
   saying so.** A second thread's job posted over a running one crashed its
   workers (the asynchronous video pipeline's stages, once their tensor
