@@ -238,6 +238,26 @@ def align(v, a):
     return (v + a - 1) // a * a
 
 
+def mean_stages(C, H, W, fp16):
+    """A map's mean as means of equal blocks, each axis its own factor of 2 to
+    7 (kernel == stride), until the rest is a window of 16 x 16 or less that
+    fits the buffer: ([(h, w, kh, kw)], h, w), no stages when there is no
+    way. The mean of equal blocks' means is the mean (PP-OCRv6's 30 x 30,
+    15 x 15 over 896 channels, 3 x 80)."""
+    stages, h, w = [], H, W
+    fits = lambda: h <= 16 and w <= 16 and fits_cbuf(C, w, h, w, 0, C, fp16, True)
+    factor = lambda v: next((f for f in (4, 5, 6, 7, 3, 2) if v % f == 0), 1)
+    while not fits():
+        big = h > 16 or w > 16  # an axis over 16, or (all under) whichever divides
+        kh = factor(h) if (h > 16 or not big) else 1
+        kw = factor(w) if (w > 16 or not big) else 1
+        if kh * kw == 1 or len(stages) > 5 or not fits_cbuf(C, w, kh, kw, kh, C, fp16, True, H=h):
+            return [], H, W
+        stages.append((h, w, kh, kw))
+        h, w = h // kh, w // kw
+    return stages, h, w
+
+
 def fits_cbuf(C, W, kh, kw, sh, O, fp16, dw, H=None):
     """Whether the convolution buffer (12 banks of 32 KiB) can run a
     convolution at all: two groups of kernels streamed (one when they are
@@ -892,7 +912,13 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
                         w % 4 == 0 and h >= 4 and w >= 4 and fits_cbuf(C, w, 4, 4, 4, C, fp16, True, H=h):
                     stages.append((h, w))
                     h, w = h // 4, w // 4
-                if stages and h <= 16 and w <= 16 and fits_cbuf(C, w, h, w, 0, C, fp16, True):
+                stages = [(a, b_, 4, 4) for a, b_ in stages]
+                if not (stages and h <= 16 and w <= 16 and fits_cbuf(C, w, h, w, 0, C, fp16, True)):
+                    # fp16 only: in int8 every stage requantizes at the map's
+                    # scale (PP-OCRv6's detector then led to other text than
+                    # PP-OCRv4's on the test page, its cosine no lower).
+                    stages, h, w = mean_stages(C, H, W, fp16) if fp16 else ([], H, W)
+                if stages:
                     take(Op("gapc", n, [n], [n.inputs[0]], n.outputs[0], stages=stages, last=(h, w)))
                     continue
         if conv is None:

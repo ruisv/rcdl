@@ -167,6 +167,12 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     zero: a one-channel tensor fills its 16-channel atom anyway), but for a
     squeeze-and-excitation's gate, whose int8 sigmoid the CPU's product
     would take (OSNet x0.25's: 0.0009 of cosine);
+  - in fp16, a map's mean over any size as means of equal blocks, each axis
+    its own factor of 2 to 7, where the 4 x 4 cascade does not divide it
+    (12 x 80, 3 x 80): PP-OCRv6's medium recognizer 41-45 -> 22-23 ms. It
+    picks float's class on 99.88 % of steps (99.92 % before; 60 images).
+    Not in int8: every stage requantizes, and PP-OCRv6's detector then led
+    to other text on the test page;
   - a LayerNorm whose normalised value several affines read (Depth-Anything's
     taps for its head: a block's norm1 and the shared final norm) as one
     LayerNorm per affine, so each runs on the NPU with its own gamma and

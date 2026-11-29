@@ -405,18 +405,18 @@ def emit(em, g, inputs, P=None, args_=None):
                 em.nodes[-1]["out"] = [em.ids[made_npu(pout)]]
                 prev = pout
         elif op.kind == "gapc":
-            # A large map's mean: means of 4 x 4 (depthwise, stride 4), then
-            # the whole remaining map's.
+            # A large map's mean: means of blocks (depthwise, kernel ==
+            # stride), then the whole remaining map's.
             src = need_npu(op.ins[0])
             C = int(g.shape[op.ins[0]][1])
             cur = op.ins[0]
-            for k, (h, w) in enumerate(op.stages):
+            for k, (h, w, kh, kw) in enumerate(op.stages):
                 nm = f"{op.out}:gap{k}"
-                g.shape[nm] = [1, C, h // 4, w // 4]
+                g.shape[nm] = [1, C, h // kh, w // kw]
                 if not P.fp16:
                     P.quant[nm] = P.q(op.ins[0])  # (a mean keeps its input's range)
-                sop = npum.Op("conv", None, [], [cur], nm, w=np.full((C, 1, 4, 4), 1.0 / 16.0, np.float32), wname=None,
-                              b=None, kh=4, kw=4, sh=4, sw=4, pads=[0, 0, 0, 0], dw=True, pix=False,
+                sop = npum.Op("conv", None, [], [cur], nm, w=np.full((C, 1, kh, kw), 1.0 / (kh * kw), np.float32),
+                              wname=None, b=None, kh=kh, kw=kw, sh=kh, sw=kw, pads=[0, 0, 0, 0], dw=True, pix=False,
                               act=npum.ACT_NONE, relu=False, add=None, prelu=None, lut_step=None)
                 em.node("NpuConv", [], [], **(npum.conv_attrs_f16(P, sop) if P.fp16 else
                                              npum.conv_attrs(P, sop, P.q(cur))))
