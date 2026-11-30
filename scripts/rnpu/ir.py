@@ -142,8 +142,60 @@ def _onnx_attrs(attrs):
     return {k: numpy_helper.from_array(v) if isinstance(v, np.ndarray) else v for k, v in attrs.items()}
 
 
+# ONNX operators that are functions of others and that neither the planner nor
+# the CPU kernels know by name: the standard's own definition replaces them.
+_FUNCTIONS = ("AffineGrid", "Attention", "BlackmanWindow", "CastLike", "CausalConvWithState", "CenterCropPad",
+              "DynamicQuantizeLinear", "GroupNormalization", "HammingWindow", "HannWindow", "LinearAttention",
+              "MeanVarianceNormalization", "NegativeLogLikelihoodLoss", "Range", "RMSNormalization", "ReduceLogSum",
+              "ReduceLogSumExp", "RotaryEmbedding", "Shrink", "SoftmaxCrossEntropyLoss", "SwiGLU", "Swish")
+
+
+def expand_functions(m, keep=()):
+    """`m` with the operators of _FUNCTIONS (and a LayerNormalization of more
+    than one output) as the operators the standard defines them by. One whose
+    definition would bring control flow stays as it is."""
+    import onnx.inliner
+    import onnx.shape_inference
+
+    def todo(m):
+        names = {n.op_type for n in m.graph.node if n.domain in ("", "ai.onnx")} & (set(_FUNCTIONS) - set(keep))
+        if any(n.op_type == "LayerNormalization" and len([o for o in n.output if o]) > 1 for n in m.graph.node):
+            names.add("LayerNormalization")
+        return names
+
+    for _ in range(8):  # (a definition may use another function)
+        names = todo(m)
+        if not names:
+            break
+        # A definition can depend on its operands' types: all of them known,
+        # the initializers' too.
+        t = onnx.ModelProto()
+        t.CopyFrom(m)
+        have = {v.name for v in list(t.graph.input) + list(t.graph.value_info)}
+        for c in t.graph.initializer:
+            if c.name not in have:
+                t.graph.value_info.append(helper.make_tensor_value_info(c.name, c.data_type, list(c.dims)))
+        try:
+            t = onnx.shape_inference.infer_shapes(t, data_prop=True)
+        except Exception:
+            pass
+        done = False
+        for nm in sorted(names):
+            try:
+                u = onnx.inliner.inline_selected_functions(t, [("", nm)], inline_schema_functions=True)
+            except Exception:
+                continue
+            if any(n.op_type in ("If", "Loop", "Scan") for n in u.graph.node):
+                continue
+            t, done = u, True
+        if not done:
+            break
+        m = t
+    return m
+
+
 def load(path, input_shapes=None):
-    m = onnx.load(path)
+    m = expand_functions(onnx.load(path))
     g = Graph()
     g.opset = max([o.version for o in m.opset_import if o.domain in ("", "ai.onnx")] or [17])
     g.ir_version = m.ir_version
