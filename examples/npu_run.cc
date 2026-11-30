@@ -86,7 +86,7 @@ int main(int argc, char** argv) {
   }
   int core = 0, repeat = 1;
   bool profile = false, fuse = true, pack = true;
-  int profile_top = 30;
+  int profile_top = 30, segment = -1;
   std::string prefix = "out";
   std::vector<std::string> inputs;
   for (int k = 2; k < argc; ++k) {
@@ -95,6 +95,7 @@ int main(int argc, char** argv) {
     else if (a == "--repeat" && k + 1 < argc) repeat = std::atoi(argv[++k]);
     else if (a == "--profile") profile = true;
     else if (a == "--profile-all") profile = true, profile_top = 1 << 20;
+    else if (a == "--profile-segment" && k + 1 < argc) segment = std::atoi(argv[++k]);
     else if (a == "--no-fuse") fuse = false;
     else if (a == "--no-pack") pack = false;
     else if (a == "--out" && k + 1 < argc) prefix = argv[++k];
@@ -137,6 +138,7 @@ int main(int argc, char** argv) {
     std::printf("run: mean %.3f ms, min %.3f, median %.3f (npu %.3f ms of the last)\n", mean / 1e3, s.front() / 1e3,
                 s[s.size() / 2] / 1e3, m.lastNpuUs() / 1e3);
     if (profile) std::printf("%s", m.profile(profile_top).c_str());
+    if (segment >= 0) std::printf("%s", m.profileSegment(segment).c_str());
     for (int i = 0; i < m.outputCount(); ++i) {
       const auto& info = m.outputInfo(i);
       size_t n = 1;

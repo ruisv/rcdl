@@ -63,6 +63,11 @@ class Model {
   /// median of the last 32 runs at most, one per line, the slowest first;
   /// `top` lines at most.
   std::string profile(int top = 30) const;
+  /// Where an NPU segment's time goes: each operator's part, as the median of
+  /// `iters` runs of the segment's first k operators less that of k - 1, in
+  /// order, one per line. Takes a model that has run (its tensors hold data);
+  /// `segment` counts the NPU segments as profile() names them.
+  std::string profileSegment(int segment, int iters = 15) const;
   /// "npu: 42 nodes in 3 segments, cpu: 17 nodes (Softmax 2, ...)".
   std::string summary() const;
   /// NPU memory the model holds (tensors, weights and command buffers), bytes.

@@ -1197,6 +1197,34 @@ std::string Model::profile(int top) const {
   return os.str();
 }
 
+std::string Model::profileSegment(int segment, int iters) const {
+  Impl& p = *p_;
+  int at = -1;
+  const Impl::Step* step = nullptr;
+  for (const Impl::Step& s : p.steps)
+    if (!s.ops.empty() && ++at == segment) step = &s;
+  if (!step) fail("no NPU segment " + std::to_string(segment));
+  for (int k : step->dyn) p.loadDynWeights(p.ops[size_t(k)]);
+  std::ostringstream os;
+  double prev = 0;
+  for (size_t i = 0; i < step->ops.size(); ++i) {
+    Program prefix(p.dev, p.core);
+    for (size_t j = 0; j <= i; ++j) prefix.append(p.ops[size_t(step->ops[j])].commands());
+    prefix.compile();
+    prefix.run();  // warm-up
+    std::vector<double> t;
+    for (int k = 0; k < std::max(1, iters); ++k) {
+      prefix.run();
+      t.push_back(p.core == kAllCores ? prefix.lastNpuUs() : prefix.lastHwUs());
+    }
+    std::nth_element(t.begin(), t.begin() + long(t.size() / 2), t.end());
+    const double med = t[t.size() / 2];
+    os << med - prev << " us  " << p.ops[size_t(step->ops[i])].what << "\n";
+    prev = med;
+  }
+  return os.str();
+}
+
 size_t Model::cpuArenaBytes() const { return p_->arena_bytes; }
 
 bool Model::quantized() const {
