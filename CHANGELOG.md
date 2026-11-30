@@ -737,6 +737,14 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   core, RK3588S, fixed clocks: Paraformer's encoder 434.8 -> 377.0 ms and
   decoder 62.9 -> 55.6, SigLIP 124.3 -> 90.9. The outputs' cosine to the float
   model is unchanged (SigLIP 0.999955 -> 0.999951).
+- **Attention's K and V reach the NPU without a pass through floats.** The
+  open backend read them as the CPU's floats, converted from the NPU's fp16 and
+  back, to write them as a convolution's weights. A K or V that only the NPU
+  reads now goes from the NPU's tensor to the weights, the same bits: eight
+  models are 2-9 % faster (Paraformer's encoder 359.4 -> 339.8 ms, its decoder
+  56.7 -> 51.8, EdgeSAM's decoder 48.5 -> 44.6, Matcha's encoder 9.1 -> 8.4; one
+  core, RK3588S, fixed clocks) and all 49 builds' outputs are bit for bit the
+  same. `RCDL_NPU_NO_DIRECT=1` turns it off.
 - **Attention scores that are large only below zero run on the NPU** (fp16). The
   compiler kept every tensor past 32768 on the CPU; a score of -59546 gives its
   key probability zero whatever its value, and only a large positive one
