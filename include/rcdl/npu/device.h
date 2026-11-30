@@ -106,6 +106,16 @@ class Buffer {
   /// with ERANGE: allocate on the NPU and exportFd() it to the producer instead.
   static Buffer import(const Device& dev, int dmabuf_fd);
 
+  /// A buffer of at most 128 KB cut, at a page boundary, from a block that the
+  /// device's small buffers share; a larger `size` gets a buffer of its own.
+  /// For command lists and the like, which a model has hundreds of: the kernel
+  /// keeps the addresses of freed ranges of up to 32 pages for reuse, and the
+  /// rknpu driver does not release them when a large allocation finds no room
+  /// between them, so hundreds of small buffers can leave other programs
+  /// without an address range for a big one. It has no driver object of its
+  /// own: it cannot be exported, nor hold task descriptors.
+  static Buffer small(const Device& dev, size_t size, uint32_t core_mask = 1);
+
   /// A new dma-buf fd for this buffer (caller closes it), for another device
   /// to read or write it in place. Before a device first writes it, call
   /// syncToDevice() once (see the class comment). The rknpu driver's
@@ -138,6 +148,8 @@ class Buffer {
   size_t size_ = 0;
   void* map_ = nullptr;
   int dmabuf_fd_ = -1;  // imported: our reference to the dma-buf
+  std::shared_ptr<Buffer> block_;  // small(): the block it is cut from, at base_
+  size_t base_ = 0;
 };
 
 }  // namespace rcdl::npu

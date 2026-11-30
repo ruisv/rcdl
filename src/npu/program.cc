@@ -91,7 +91,7 @@ void layout(const Device& dev, uint32_t mask, const std::vector<std::vector<Task
       ++n;
     }
   if (n == 0) throw Error(-1, "RCDL npu: a chain needs at least one task");
-  c.regcmd = std::make_unique<Buffer>(dev, total, Buffer::kCacheable, mask);
+  c.regcmd = std::make_unique<Buffer>(Buffer::small(dev, total, mask));
   c.taskbuf = std::make_unique<Buffer>(dev, n * sizeof(abi::Task), Buffer::kCacheable | Buffer::kKernelMapping,
                                        mask);
   auto* bytes = c.regcmd->as<uint8_t>();
@@ -151,7 +151,7 @@ void layout(const Device& dev, uint32_t mask, const std::vector<std::vector<Task
 Chain buildChain(const Device& dev, uint32_t core_mask, const std::vector<TaskCommands>& given) {
   if (given.empty()) throw Error(-1, "RCDL npu: a chain needs at least one task");
   Chain c;
-  c.scratch.push_back(std::make_unique<Buffer>(dev, 4096, Buffer::kCacheable, core_mask));
+  c.scratch.push_back(std::make_unique<Buffer>(Buffer::small(dev, 4096, core_mask)));
   c.scratch[0]->syncToDevice();
   std::vector<const TaskCommands*> ptrs;
   for (const TaskCommands& t : given) ptrs.push_back(&t);
@@ -169,7 +169,7 @@ Chain buildSteps(const Device& dev, const std::vector<std::vector<TaskCommands>>
   if (steps.empty()) throw Error(-1, "RCDL npu: a program needs at least one step");
   Chain c;
   for (int core = 0; core < 3; ++core) {
-    c.scratch.push_back(std::make_unique<Buffer>(dev, 4096, Buffer::kCacheable, 7));
+    c.scratch.push_back(std::make_unique<Buffer>(Buffer::small(dev, 4096, 7)));
     c.scratch.back()->syncToDevice();
   }
   // Each core starts a run with no table it can count on (an idle NPU

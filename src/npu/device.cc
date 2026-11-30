@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
+#include <mutex>
 #include <sstream>
 #include <utility>
 #include <vector>
@@ -23,6 +24,10 @@ namespace detail {
 struct Fd {
   int fd = -1;
   explicit Fd(int f) : fd(f) {}
+  // The block small buffers are cut from, alive while any of them is.
+  std::mutex small_mutex;
+  std::weak_ptr<Buffer> small_block;
+  size_t small_used = 0;
   ~Fd() {
     if (fd >= 0) ::close(fd);
   }
@@ -30,6 +35,12 @@ struct Fd {
 }  // namespace detail
 
 namespace {
+
+constexpr size_t kPage = 4096;
+// The largest range, in pages, whose address the kernel keeps after it is
+// freed (IOVA_RANGE_CACHE_MAX_SIZE: 2^5 pages).
+constexpr size_t kKeptPages = 32;
+constexpr size_t kSmallBlock = size_t(1) << 20;
 
 [[noreturn]] void sysFail(const std::string& what) {
   const int e = errno;
@@ -183,16 +194,18 @@ Buffer::Buffer(const Device& dev, size_t size, uint32_t flags, uint32_t core_mas
     : fd_(dev.fd_), flags_(flags) {
   if (size == 0) throw Error(-1, "RCDL npu: zero-sized buffer");
   abi::MemCreate c{};
+  const size_t pages = (size + kPage - 1) / kPage;
   c.flags = flags | abi::kMemZeroing;
   if (dev.iommu()) c.flags |= abi::kMemNonContiguous | abi::kMemIommu;
-  c.size = size;
+  // Past the ranges the kernel keeps after they are freed: see small().
+  c.size = std::max(pages, dev.iommu() ? kKeptPages + 1 : pages) * kPage;
   c.core_mask = core_mask;
   if (xioctl(fd_->fd, abi::kIoctlMemCreate, &c) < 0)
     sysFail("allocate " + std::to_string(size) + " bytes of NPU memory");
   handle_ = c.handle;
   obj_addr_ = c.obj_addr;
   dma_addr_ = c.dma_addr;
-  size_ = c.size;
+  size_ = pages * kPage;
   if (dma_addr_ > 0xffffffffull) {
     release();
     throw Error(-1, "RCDL npu: buffer landed above the NPU's 32-bit address space");
@@ -215,6 +228,28 @@ Buffer::Buffer(const Device& dev, size_t size, uint32_t flags, uint32_t core_mas
     sysFail("mmap NPU buffer");
   }
   map_ = p;
+}
+
+Buffer Buffer::small(const Device& dev, size_t size, uint32_t core_mask) {
+  if (!dev.iommu() || size == 0 || size > kKeptPages * kPage) return Buffer(dev, size, kCacheable, core_mask);
+  const size_t bytes = (size + kPage - 1) / kPage * kPage;
+  std::lock_guard<std::mutex> lock(dev.fd_->small_mutex);
+  std::shared_ptr<Buffer> block = dev.fd_->small_block.lock();
+  if (!block || dev.fd_->small_used + bytes > block->size()) {
+    block = std::make_shared<Buffer>(dev, kSmallBlock, kCacheable, 7u);
+    dev.fd_->small_block = block;
+    dev.fd_->small_used = 0;
+  }
+  Buffer b;
+  b.fd_ = dev.fd_;
+  b.flags_ = kCacheable;
+  b.base_ = dev.fd_->small_used;
+  b.dma_addr_ = block->dma_addr_ + b.base_;
+  b.size_ = bytes;
+  b.map_ = static_cast<uint8_t*>(block->map_) + b.base_;
+  b.block_ = std::move(block);
+  dev.fd_->small_used += bytes;
+  return b;
 }
 
 Buffer Buffer::import(const Device& dev, int dmabuf_fd) {
@@ -272,12 +307,14 @@ Buffer& Buffer::operator=(Buffer&& o) noexcept {
     size_ = std::exchange(o.size_, 0);
     map_ = std::exchange(o.map_, nullptr);
     dmabuf_fd_ = std::exchange(o.dmabuf_fd_, -1);
+    block_ = std::move(o.block_);
+    base_ = std::exchange(o.base_, 0);
   }
   return *this;
 }
 
 void Buffer::release() noexcept {
-  if (map_) ::munmap(map_, size_);
+  if (map_ && !block_) ::munmap(map_, size_);
   map_ = nullptr;
   if (fd_ && handle_) {
     abi::MemDestroy d{};
@@ -288,6 +325,7 @@ void Buffer::release() noexcept {
   handle_ = 0;
   if (dmabuf_fd_ >= 0) ::close(dmabuf_fd_);
   dmabuf_fd_ = -1;
+  block_.reset();  // (the last one frees the block)
   fd_.reset();
 }
 
@@ -305,6 +343,7 @@ void Buffer::sync(uint32_t dir, size_t offset, size_t len) const {
   if (!(flags_ & kCacheable) || !fd_) return;
   if (offset >= size_) return;
   if (len > size_ - offset) len = size_ - offset;
+  if (block_) return block_->sync(dir, base_ + offset, len);
   abi::MemSync s{};
   s.flags = dir;
   s.obj_addr = obj_addr_;

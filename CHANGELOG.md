@@ -757,6 +757,14 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   from the same ONNX. Differences this small are not a gain.
 
 ### Fixed
+- **Open NPU backend: running models left other programs without room for
+  a big buffer.** A model made hundreds of NPU buffers of at most 128 KB, whose
+  addresses the kernel keeps for reuse after they are freed. The vendor driver
+  does not give them up when a large allocation finds no room between them, so
+  after a few speech models librknnrt's NeuFlow (497 MB) could not load until a
+  reboot. Command lists and the like are now cut from shared 1 MB blocks, and
+  other small buffers are just past that size: 50 runs over five models leave
+  the address space as it was.
 - **Open NPU backend: an occasional crash in a CPU operator's worker
   thread** (once in a few full test runs, in the text recognizer's
   softmax). A worker woken for one job could claim a chunk of the next one
