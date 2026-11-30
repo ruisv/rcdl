@@ -99,6 +99,9 @@ def cpu_node(em, n):
     x = ins[0] if ins else None
     rank = len(g.shape.get(x, [])) if x else 0
 
+    if op == "IsInf":
+        return em.node(op, ins[:1], outs, positive=int(n.attr("detect_positive", 1)),
+                       negative=int(n.attr("detect_negative", 1)))
     if op in UNARY:
         return em.node(op, ins[:1], outs[:1])
     if op in ("LeakyRelu", "Elu", "Celu", "ThresholdedRelu"):
@@ -127,6 +130,8 @@ def cpu_node(em, n):
                 return em.node("Identity", ins, outs)
             die(f"{n.name}: variadic {op} over {len(ins)} inputs")
         extra = {"fmod": int(n.attr("fmod", 0))} if op == "Mod" else {}
+        if op == "Div" and np.issubdtype(np.dtype(g.dtype.get(outs[0], np.float32)), np.integer):
+            extra["integer"] = 1
         return em.node(op, ins, outs, **extra)
     if op == "Where":
         return em.node(op, ins, outs)
@@ -165,7 +170,8 @@ def cpu_node(em, n):
         if op == "ConvTranspose":
             extra["output_padding"] = list(n.attr("output_padding", [0, 0]))
             if n.attr("output_shape") is not None or n.attr("auto_pad", "NOTSET") != "NOTSET":
-                # Output shape is known: derive the begin pads from it.
+                # (as ir.canonical_deconv, which leaves none of them in a
+                # graph it has seen) Output shape is known: the begin pads.
                 rk = len(g.shape[x]) - 2
                 out = g.shape[outs[0]][2:]
                 inn = g.shape[x][2:]
@@ -264,8 +270,20 @@ def cpu_node(em, n):
     if op in ("GridSample", "cstGridSample"):
         return em.node("GridSample", ins, outs, mode=n.attr("mode", "bilinear"),
                        padding=n.attr("padding_mode", "zeros"), align_corners=int(n.attr("align_corners", 0)))
+    if op in ("QuantizeLinear", "DequantizeLinear"):
+        q = op == "QuantizeLinear"
+        t = np.dtype(g.dtype[outs[0] if q else x])
+        if t.kind not in "iu":
+            die(f"{n.name}: {op} to or from {t}")
+        lo, hi = np.iinfo(t).min, np.iinfo(t).max
+        return em.node(op, ins[:3], outs, axis=_axis(n.attr("axis", 1), rank) if rank else 0,
+                       block=int(n.attr("block_size", 0)), lo=float(lo), hi=float(hi))
     if op in ("LSTM", "GRU", "RNN"):
         acts = n.attr("activations")
+        if len(ins) > 4 and ins[4]:
+            T_ = int(g.shape[x][0])
+            if ins[4] not in g.consts or any(int(v) != T_ for v in np.asarray(g.consts[ins[4]]).reshape(-1)):
+                die(f"{n.name}: sequences of different lengths")
         return em.node(op, ins, outs, hidden=int(n.attr("hidden_size")), direction=n.attr("direction", "forward"),
                        linear_before_reset=int(n.attr("linear_before_reset", 0)),
                        layout=int(n.attr("layout", 0)), activations=list(acts) if acts else [])

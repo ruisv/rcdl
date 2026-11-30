@@ -180,6 +180,17 @@ def expand_functions(m, keep=()):
         except Exception:
             pass
         done = False
+        # (the definitions read attributes the node leaves at their defaults)
+        for n in t.graph.node:
+            if n.op_type in names and n.domain in ("", "ai.onnx"):
+                have = {a.name for a in n.attribute}
+                try:
+                    sch = onnx.defs.get_schema(n.op_type, next(o.version for o in t.opset_import
+                                                                if o.domain in ("", "ai.onnx")), "")
+                except Exception:
+                    continue
+                n.attribute.extend(a.default_value for nm_, a in sch.attributes.items()
+                                   if nm_ not in have and a.default_value.type)
         for nm in sorted(names):
             try:
                 u = onnx.inliner.inline_selected_functions(t, [("", nm)], inline_schema_functions=True)
@@ -1290,7 +1301,53 @@ def split_wide_linear(g, width=512, at_least=1536):
     return done
 
 
+# Attributes neither the NPU nor the CPU kernels implement: a model that sets
+# one is refused, not run without it.
+_REFUSE = {"BatchNormalization": {"training_mode": 0}, "Resize": {"antialias": 0},
+           "LSTM": {"input_forget": 0, "clip": None, "activation_alpha": None, "activation_beta": None},
+           "GRU": {"clip": None, "activation_alpha": None, "activation_beta": None},
+           "RNN": {"clip": None, "activation_alpha": None, "activation_beta": None}}
+
+
+def refuse(g):
+    for n in g.nodes:
+        for a, d in _REFUSE.get(n.op, {}).items():
+            v = n.attr(a)
+            if v is not None and v != d:
+                die(f"{n.name or n.op}: {n.op} with {a}={v} is not supported")
+
+
+def canonical_deconv(g):
+    """A ConvTranspose given by its output's shape (or auto_pad) with explicit
+    pads instead, as the standard derives them: what it would have to crop, or
+    (less than nothing) rows and columns added at the end."""
+    for n in g.nodes:
+        if n.op != "ConvTranspose" or n.inputs[0] not in g.shape or n.outputs[0] not in g.shape or \
+                n.inputs[1] not in g.shape:
+            continue
+        ap, want = n.attr("auto_pad", "NOTSET"), n.attr("output_shape")
+        if want is None and ap in ("NOTSET", "VALID"):
+            continue
+        xs, ys, r = g.shape[n.inputs[0]][2:], g.shape[n.outputs[0]][2:], len(g.shape[n.inputs[0]]) - 2
+        k = list(n.attr("kernel_shape") or g.shape[n.inputs[1]][2:])
+        s, d = list(n.attr("strides", [1] * r)), list(n.attr("dilations", [1] * r))
+        op = list(n.attr("output_padding", [0] * r))
+        lo, hi = [], []
+        for i in range(r):
+            tot = s[i] * (xs[i] - 1) + op[i] + (k[i] - 1) * d[i] + 1 - ys[i]
+            if tot < 0:
+                op[i], tot = op[i] - tot, 0
+            a, b = (tot // 2, tot - tot // 2) if ap == "SAME_UPPER" else (tot - tot // 2, tot // 2)
+            lo.append(int(a))
+            hi.append(int(b))
+        for a in ("auto_pad", "output_shape"):
+            n.attrs.pop(a, None)
+        n.attrs.update(pads=lo + hi, output_padding=[int(v) for v in op])
+
+
 def simplify(g):
+    refuse(g)
+    canonical_deconv(g)
     fold(g)
     fold_batchnorm(g)
     fold_affine(g)
