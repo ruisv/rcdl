@@ -13,9 +13,9 @@ from .ir import die
 
 UNARY = {"Relu", "Sigmoid", "Tanh", "Exp", "Log", "Sqrt", "Abs", "Neg", "Erf", "Sin", "Cos", "Floor", "Ceil",
          "Round", "Reciprocal", "Softplus", "Softsign", "Not", "HardSwish", "Sign", "IsNaN", "IsInf", "Tan",
-         "Atan", "Asin", "Acos", "Sinh", "Cosh", "Mish"}
+         "Atan", "Asin", "Acos", "Sinh", "Cosh", "Mish", "Acosh", "Asinh", "Atanh"}
 BINARY = {"Add", "Sub", "Mul", "Div", "Pow", "Max", "Min", "Equal", "Greater", "Less", "GreaterOrEqual",
-          "LessOrEqual", "And", "Or", "Xor", "Mod", "PRelu", "BitShift", "Sum", "Mean"}
+          "LessOrEqual", "And", "Or", "Xor", "Mod", "PRelu", "Sum", "Mean", "BitwiseAnd", "BitwiseOr", "BitwiseXor"}
 REDUCE = {"ReduceMean", "ReduceSum", "ReduceMax", "ReduceMin", "ReduceProd", "ReduceL2", "ReduceL1",
           "ReduceSumSquare", "ReduceLogSumExp"}
 COPY = {"Reshape", "Flatten", "Squeeze", "Unsqueeze", "Identity"}
@@ -124,11 +124,31 @@ def cpu_node(em, n):
         to = np.dtype(__import__("onnx").helper.tensor_dtype_to_np_dtype(n.attr("to")))
         kind = "bool" if to == np.bool_ else "int" if to.type in INT_TYPES else "float"
         return em.node(op, ins, outs, to=kind)
+    if op in ("BitwiseAnd", "BitwiseOr", "BitwiseXor", "BitwiseNot", "BitShift") and \
+            np.dtype(g.dtype[x]).itemsize > 2:
+        # (the CPU's tensors are float32: exact to 24 bits)
+        die(f"{n.name}: {op} of {np.dtype(g.dtype[x])}")
     if op in BINARY:
         if op in ("Sum", "Mean", "Max", "Min") and len(ins) != 2:
             if len(ins) == 1:
                 return em.node("Identity", ins, outs)
-            die(f"{n.name}: variadic {op} over {len(ins)} inputs")
+            # (two at a time; a mean is the sum over their number)
+            acc = ins[0]
+            two = "Add" if op in ("Sum", "Mean") else op
+            for j, t in enumerate(ins[1:]):
+                last = j == len(ins) - 2
+                o = outs[0] if last and op != "Mean" else f"{outs[0]}::v{j}"
+                if o not in g.shape:
+                    g.shape[o] = list(np.broadcast_shapes(tuple(g.shape[acc]), tuple(g.shape[t])))
+                    g.dtype[o] = g.dtype.get(outs[0], np.dtype(np.float32))
+                em.node(two, [acc, t], [o])
+                acc = o
+            if op != "Mean":
+                return None
+            c = f"{outs[0]}::n"
+            g.consts[c] = np.array(len(ins), np.float32)
+            g.shape[c], g.dtype[c] = [], np.dtype(np.float32)
+            return em.node("Div", [acc, c], outs)
         extra = {"fmod": int(n.attr("fmod", 0))} if op == "Mod" else {}
         if op == "Div" and np.issubdtype(np.dtype(g.dtype.get(outs[0], np.float32)), np.integer):
             extra["integer"] = 1
@@ -184,6 +204,49 @@ def cpu_node(em, n):
                 p = [0, pb[0], 0, pe[0]] if rk == 1 else [pb[0], pb[1], pe[0], pe[1]]
         return em.node(op, ins, outs, kernel=k, strides=s, pads=p, dilations=d, group=int(n.attr("group", 1)),
                        **extra)
+    if op in ("BitwiseNot", "BitShift"):
+        t = np.iinfo(np.dtype(g.dtype[x]))
+        return em.node(op, ins, outs, lo=float(t.min), hi=float(t.max), bits=int(t.bits),
+                       left=int(n.attr("direction", "") == "LEFT"))
+    if op in ("ScatterElements", "Scatter", "ScatterND"):
+        return em.node("ScatterND" if op == "ScatterND" else "ScatterElements", ins, outs,
+                       axis=_axis(n.attr("axis", 0), rank), reduction=n.attr("reduction", "none"))
+    if op == "GatherND":
+        return em.node(op, ins, outs, batch=int(n.attr("batch_dims", 0)))
+    if op == "TopK":
+        return em.node(op, ins[:1], outs, axis=_axis(n.attr("axis", -1), rank), largest=int(n.attr("largest", 1)))
+    if op == "OneHot":
+        off, on = _floats(g, ins[2])
+        return em.node(op, ins[:1], outs, axis=_axis(n.attr("axis", -1), rank + 1), off=off, on=on,
+                       depth=int(np.asarray(g.consts[ins[1]]).reshape(-1)[0]))
+    if op == "CumProd":
+        return em.node(op, ins[:1], outs, axis=_axis(_ints(g, ins[1], f"{n.name}: axis")[0], rank),
+                       exclusive=int(n.attr("exclusive", 0)), reverse=int(n.attr("reverse", 0)))
+    if op == "LRN":
+        return em.node(op, ins, outs, size=int(n.attr("size")), alpha=float(n.attr("alpha", 1e-4)),
+                       beta=float(n.attr("beta", 0.75)), bias=float(n.attr("bias", 1.0)))
+    if op == "ReverseSequence":
+        return em.node(op, ins, outs, batch_axis=int(n.attr("batch_axis", 1)), time_axis=int(n.attr("time_axis", 0)))
+    if op == "MaxUnpool" and len(ins) > 2 and ins[2]:
+        die(f"{n.name}: MaxUnpool with an output shape (its indices are of another)")
+    if op in ("Det", "MaxUnpool"):
+        return em.node(op, ins[:2] if op == "MaxUnpool" else ins, outs)
+    if op in ("MaxPool", "AveragePool", "LpPool") and rank > 4:
+        if len(outs) > 1 and outs[1]:
+            die(f"{n.name}: MaxPool indices are not supported")
+        r = rank - 2
+        k, s = list(n.attr("kernel_shape")), list(n.attr("strides", [1] * r))
+        d, p = list(n.attr("dilations", [1] * r)), list(n.attr("pads", [0] * (2 * r)))
+        if n.attr("auto_pad", "NOTSET") in ("SAME_UPPER", "SAME_LOWER"):
+            lo, hi = [], []
+            for i in range(r):
+                o = g.shape[outs[0]][2 + i]
+                tot = max(0, (o - 1) * s[i] + (k[i] - 1) * d[i] + 1 - g.shape[x][2 + i])
+                a = tot // 2 if n.attr("auto_pad") == "SAME_UPPER" else tot - tot // 2
+                lo, hi = lo + [a], hi + [tot - a]
+            p = lo + hi
+        return em.node("PoolNd", ins[:1], outs[:1], kind=op, kernel=k, strides=s, pads=p, dilations=d,
+                       count_include_pad=int(n.attr("count_include_pad", 0)), p=int(n.attr("p", 2)))
     if op in ("MaxPool", "AveragePool", "LpPool"):
         if len(outs) > 1 and outs[1]:
             die(f"{n.name}: MaxPool indices are not supported")

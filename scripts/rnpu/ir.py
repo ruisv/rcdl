@@ -205,8 +205,71 @@ def expand_functions(m, keep=()):
     return m
 
 
+def expand_integer(m):
+    """ConvInteger, MatMulInteger, QLinearConv and QLinearMatMul as the float
+    operators between dequantizations they stand for (exact: their sums stay
+    within float32's integers for the sizes models have)."""
+    nodes, k = [], 0
+
+    def const(a):
+        nonlocal k
+        k += 1
+        m.graph.initializer.append(numpy_helper.from_array(np.asarray(a), f"rnpu_int{k}"))
+        return f"rnpu_int{k}"
+
+    def new(op, ins, **a):
+        nonlocal k
+        k += 1
+        nodes.append(helper.make_node(op, ins, [f"rnpu_int{k}"], **a))
+        return f"rnpu_int{k}"
+
+    F = onnx.TensorProto.FLOAT
+    for n in m.graph.node:
+        i = list(n.input) + [""] * 9
+        attrs = {a.name: helper.get_attribute_value(a) for a in n.attribute}
+
+        def real(x, scale, zp, ch=False):
+            """(x - zp) [* scale]; a zero point or scale per output channel of weights as [O, 1, ...]."""
+            x = new("Cast", [x], to=F)
+            for t, op in ((zp, "Sub"), (scale, "Mul")):
+                if t:
+                    t = new("Cast", [t], to=F)
+                    if ch:
+                        c = next((v for v in m.graph.initializer if v.name in (zp, scale) and
+                                  int(np.prod(v.dims or [1])) > 1), None)
+                        if c is not None and len(attrs.get("kernel_shape", [0, 0])):
+                            t = new("Reshape", [t, const(np.array([-1] + [1] * (ch - 1), np.int64))])
+                    x = new(op, [x, t])
+            return x
+
+        wrank = next((len(v.dims) for v in m.graph.initializer if v.name in (i[1], i[3]) and len(v.dims) > 2), 4)
+        if n.op_type == "MatMulInteger":
+            y = new("MatMul", [real(i[0], "", i[2]), real(i[1], "", i[3])])
+            nodes.append(helper.make_node("Cast", [y], list(n.output), to=onnx.TensorProto.INT32))
+        elif n.op_type == "ConvInteger":
+            y = new("Conv", [real(i[0], "", i[2]), real(i[1], "", i[3], wrank)], **attrs)
+            nodes.append(helper.make_node("Cast", [y], list(n.output), to=onnx.TensorProto.INT32))
+        elif n.op_type == "QLinearMatMul":
+            y = new("MatMul", [real(i[0], i[1], i[2]), real(i[3], i[4], i[5])])
+            nodes.append(helper.make_node("QuantizeLinear", [y, i[6], i[7]], list(n.output)))
+        elif n.op_type == "QLinearConv":
+            ins = [real(i[0], i[1], i[2]), real(i[3], i[4], i[5], wrank)]
+            if i[8]:
+                s = new("Mul", [i[1], i[4]])
+                ins.append(new("Mul", [new("Cast", [i[8]], to=F), s]))
+            y = new("Conv", ins, **attrs)
+            nodes.append(helper.make_node("QuantizeLinear", [y, i[6], i[7]], list(n.output)))
+        else:
+            nodes.append(n)
+    if k:
+        keep = [onnx.NodeProto.FromString(x.SerializeToString()) for x in nodes]
+        del m.graph.node[:]
+        m.graph.node.extend(keep)
+    return m
+
+
 def load(path, input_shapes=None):
-    m = expand_functions(onnx.load(path))
+    m = expand_integer(expand_functions(onnx.load(path)))
     g = Graph()
     g.opset = max([o.version for o in m.opset_import if o.domain in ("", "ai.onnx")] or [17])
     g.ir_version = m.ir_version
@@ -252,9 +315,19 @@ def run(g, feeds, all_outputs=False):
     so = ort.SessionOptions()
     so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
     so.log_severity_level = 3
-    s = ort.InferenceSession(g.to_onnx(all_outputs).SerializeToString(), so, providers=["CPUExecutionProvider"])
-    names = [o.name for o in s.get_outputs()]
-    return dict(zip(names, s.run(None, feeds)))
+    m = g.to_onnx(all_outputs)
+    try:
+        s = ort.InferenceSession(m.SerializeToString(), so, providers=["CPUExecutionProvider"])
+        names = [o.name for o in s.get_outputs()]
+        return dict(zip(names, s.run(None, feeds)))
+    except Exception as e:
+        # (an operator onnxruntime has no kernel for, at this opset or type:
+        # the standard's reference, slow but whole)
+        if "NOT_IMPLEMENTED" not in str(e) and "not implemented" not in str(e).lower():
+            raise
+        from onnx.reference import ReferenceEvaluator
+        names = [o.name for o in m.graph.output]
+        return dict(zip(names, ReferenceEvaluator(m).run(None, feeds)))
 
 
 def probe(g, feeds):

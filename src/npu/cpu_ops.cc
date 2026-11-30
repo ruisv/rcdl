@@ -2033,6 +2033,7 @@ Kernel build(const Value& n, const std::vector<Tensor*>& in, const std::vector<T
   if (op == "Trilu") return buildTrilu(n, I(0), y);
   if (op == "GridSample") return buildGridSample(n, I(0), I(1), y);
   if (op == "LSTM" || op == "GRU" || op == "RNN") return buildRnn(op, n, in, out);
+  if ((k = buildIndex(op, n, in, out))) return k;
   fail("operator " + op + " is not supported");
 }
 

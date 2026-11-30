@@ -39,6 +39,7 @@ add_library(rcdl_npu STATIC
   src/npu/eltwise.cc
   src/npu/network.cc
   src/npu/cpu_ops.cc
+  src/npu/cpu_index.cc
   src/npu/model.cc)
 add_library(rcdl::npu ALIAS rcdl_npu)
 target_include_directories(rcdl_npu
