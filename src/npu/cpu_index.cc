@@ -296,7 +296,8 @@ Kernel buildIndex(const std::string& op, const Value& n, const std::vector<Tenso
     const int64_t bits = n["bits"].asInt(), span = int64_t(1) << bits;
     const bool left = n["left"].asInt() != 0, sgn = n["lo"].asFloat() < 0;
     return bcast(x, I(1), y, [=](float a, float b) {
-      const int64_t s = std::min<int64_t>(std::max<int64_t>(int64_t(b), 0), bits);
+      // (a shift that is negative or past the type: the sign bit's fill alone)
+      const int64_t s = int64_t(b) < 0 || int64_t(b) >= bits ? bits : int64_t(b);
       int64_t v = int64_t(a);
       if (!left) return float(v >> s);
       v = ((v * (int64_t(1) << s)) % span + span) % span;
