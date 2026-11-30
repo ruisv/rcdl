@@ -737,6 +737,12 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   core, RK3588S, fixed clocks: Paraformer's encoder 434.8 -> 377.0 ms and
   decoder 62.9 -> 55.6, SigLIP 124.3 -> 90.9. The outputs' cosine to the float
   model is unchanged (SigLIP 0.999955 -> 0.999951).
+- **Attention scores that are large only below zero run on the NPU** (fp16). The
+  compiler kept every tensor past 32768 on the CPU; a score of -59546 gives its
+  key probability zero whatever its value, and only a large positive one
+  overflows. Four of Paraformer's encoder's fifty layers had their attention on
+  the CPU for it: 379.0 -> 359.4 ms. Inputs scaled up to five times, noise and
+  constants give no NaN, and the same cosine as before.
 - `npu_run --profile-segment N`: the time of each operator of an NPU segment,
   from running its first k operators.
 - **YOLO11n's and YOLO26n's attention runs on the NPU** (`--int8-linear`): the

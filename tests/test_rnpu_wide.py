@@ -97,3 +97,38 @@ def test_what_does_not_qualify_is_left(tmp_path, K, D, M):
     g, x = _load(tmp_path, K, D, M)
     assert ir.split_wide_linear(g) == 0
     assert sum(n.op == "MatMul" for n in g.nodes) == 1
+
+
+# ---------------------------------------------------------------- scores past fp16's comfortable range
+
+
+def _scores(path, scale_after=True):
+    nodes = [h.make_node("MatMul", ["q", "kt"], ["s"])]
+    if scale_after:
+        nodes.append(h.make_node("Mul", ["s", "c"], ["s2"]))
+    nodes += [h.make_node("Add", ["s2" if scale_after else "s", "mask"], ["s3"]), h.make_node("Softmax", ["s3"], ["p"], axis=-1)]
+    g = h.make_graph(nodes, "g", [h.make_tensor_value_info("q", T.FLOAT, [1, 2, 4, 8]),
+                                  h.make_tensor_value_info("kt", T.FLOAT, [1, 2, 8, 4])],
+                     [h.make_tensor_value_info("p", T.FLOAT, [1, 2, 4, 4])],
+                     [nh.from_array(np.float32(0.5), "c"), nh.from_array(np.zeros((1, 1, 1, 4), np.float32), "mask")])
+    onnx.save(h.make_model(g, opset_imports=[h.make_opsetid("", 13)]), path)
+
+
+@pytest.mark.parametrize("lo,hi,safe", [(-59546.0, 9034.0, True), (-35051.0, 999.0, True), (-200.0, 40000.0, False),
+                                        (-70000.0, 10.0, False)])
+def test_scores_large_only_below_zero(tmp_path, lo, hi, safe):
+    f = str(tmp_path / "m.onnx")
+    _scores(f)
+    g = ir.load(f)
+    vals = {t: np.array([lo, hi], np.float32) for t in ("s", "s2", "s3")}
+    big = {t for t, v in vals.items() if np.abs(v).max() > 32768.0}
+    assert (ir.large_negative_scores(g, vals, big) == big) is safe
+
+
+def test_a_large_tensor_that_feeds_no_softmax_stays_big(tmp_path):
+    f = str(tmp_path / "m.onnx")
+    _scores(f)
+    g = ir.load(f)
+    g.nodes = [n for n in g.nodes if n.op != "Softmax"]
+    vals = {"s": np.array([-50000.0, 1.0], np.float32)}
+    assert ir.large_negative_scores(g, vals, {"s"}) == set()

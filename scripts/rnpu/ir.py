@@ -1135,6 +1135,38 @@ def canonical(g):
                     break
 
 
+def large_negative_scores(g, vals, big):
+    """The tensors of `big` (past fp16's comfortable range) that are attention
+    scores (a product of two activations, or that plus or times a constant, on
+    the way to a Softmax over its last axis) and large only below zero: the
+    Softmax gives their key probability zero, whatever the value, and fp16
+    cannot overflow upwards. (Paraformer's encoder: scores down to -59546, up
+    to 9034, in four of its layers.) Returns those."""
+    prod = {o: n for n in g.nodes for o in n.outputs}
+    safe = set()
+    for sm in g.nodes:
+        if sm.op != "Softmax":
+            continue
+        chain, t = [], sm.inputs[0]
+        while t is not None:
+            chain.append(t)
+            n = prod.get(t)
+            if n is None:
+                break
+            if n.op == "MatMul":
+                if not any(i in g.consts for i in n.inputs):
+                    lo = min(float(np.min(vals[c])) if c in vals else 0.0 for c in chain)
+                    hi = max(float(np.max(vals[c])) if c in vals else 0.0 for c in chain)
+                    if hi <= 32768.0 and lo >= -65504.0:
+                        safe.update(c for c in chain if c in big)
+                break
+            k = [i for i in n.inputs if i in g.consts]
+            if n.op not in ("Add", "Mul", "Div") or len(n.inputs) != 2 or len(k) != 1 or (n.op == "Div" and n.inputs[1] != k[0]):
+                break
+            t = next(i for i in n.inputs if i not in k)
+    return safe
+
+
 def split_wide_linear(g, width=512, at_least=1536):
     """A MatMul by a constant of K >= at_least rows, on token sequences, as
     MatMuls of `width` columns of the input each, their results added (an Add

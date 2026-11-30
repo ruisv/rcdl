@@ -810,6 +810,7 @@ def main(argv=None):
         amax = {k: float(np.abs(v).max()) for k, v in vals.items()
                 if np.asarray(v).dtype.kind == "f" and np.asarray(v).size}
         big = {k for k, m in amax.items() if m > 32768.0}
+        big -= ir.large_negative_scores(g, vals, big)
         ir.lower_forms(g, unroll=True)
         # A tensor unrolled per batch element ("t#b<k>") has t's range.
         import re
