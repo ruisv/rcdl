@@ -433,6 +433,14 @@ class Engine:
         return self._e.core
 
     @property
+    def assigned_core(self) -> int:
+        """Open backend: the core the model runs on (0, 1 or 2; 3: all three).
+
+        With ``core=NpuCore.AUTO`` it is the core with the fewest engines of this
+        process. ``-1`` with librknnrt, which picks a core for every run."""
+        return self._e.assigned_core
+
+    @property
     def num_inputs(self) -> int:
         return self._e.num_inputs
 

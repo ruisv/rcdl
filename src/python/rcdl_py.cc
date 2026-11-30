@@ -796,6 +796,8 @@ NB_MODULE(rcdl_py, m) {
       .def("dup", &rcdl::Engine::dup, "core"_a = rcdl::NpuCore::Auto)
       .def_prop_ro("path", &rcdl::Engine::path)
       .def_prop_ro("core", &rcdl::Engine::core)
+      .def_prop_ro("assigned_core", &rcdl::Engine::assignedCore,
+                   "open backend: the core the model runs on (3: all three), -1 with librknnrt")
       .def_prop_ro("num_inputs", &rcdl::Engine::numInputs)
       .def_prop_ro("num_outputs", &rcdl::Engine::numOutputs)
       .def("input_shape", &rcdl::Engine::inputShape, "i"_a)

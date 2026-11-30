@@ -721,6 +721,15 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **`npu_run --profile`** reports each step's median over the repeats (the last
   32), not the last repeat's time: one run's step can be a large outlier (a
   12 ms Add where the others take 0.2 ms).
+- **Engines of the open backend spread over the NPU's cores.** An engine
+  whose core was left to the library (`NpuCore.AUTO`) ran on core 0, and so
+  did every other, however many there were: three engines at once gave 81
+  YOLOv8n frames a second where a core each gives 218. The engine now takes
+  the core with the fewest engines of its process (the first still core 0),
+  and three AUTO engines give 216 (YOLO11n 69 -> 187, ResNet18 341 -> 950;
+  RK3588S, default governors).
+  `Engine.assigned_core` says which. The choice is made when the engine is
+  made, and only within a process.
 - **The open backend's ResNet18 is quantized by this compiler** (MSE ranges,
   20 ImageNet calibration images) instead of an external QDQ model calibrated
   on 200 Imagenette training images. On the 3,925 labelled Imagenette

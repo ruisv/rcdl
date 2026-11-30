@@ -4,6 +4,7 @@
 #include <cstring>
 #include <fstream>
 #include <iterator>
+#include <mutex>
 #include <sstream>
 
 #include <cstdlib>
@@ -83,6 +84,39 @@ int openCore(NpuCore c) {
   }
 }
 
+/// How many open engines of this process hold each core. An engine whose
+/// core is left to the library (Auto) takes the one with the fewest, the
+/// lowest of equals: librknnrt picks an idle core for every run, and a model
+/// here is compiled for one core, so it picks when the engine is made. All
+/// of them on core 0 left the other two idle however many engines ran at
+/// once (YOLOv8n, three engines: 81 frames a second against 218 on a core
+/// each). Core01, which the open backend cannot split a model over, takes
+/// one of the two the same way.
+struct CoreLoad {
+  std::mutex m;
+  int live[3] = {0, 0, 0};
+};
+CoreLoad& coreLoad() {
+  static CoreLoad l;
+  return l;
+}
+
+int takeCore(int cores) {
+  CoreLoad& l = coreLoad();
+  std::lock_guard<std::mutex> lk(l.m);
+  int best = 0;
+  for (int c = 1; c < cores; ++c)
+    if (l.live[c] < l.live[best]) best = c;
+  ++l.live[best];
+  return best;
+}
+
+void releaseCore(int core) {
+  CoreLoad& l = coreLoad();
+  std::lock_guard<std::mutex> lk(l.m);
+  --l.live[core];
+}
+
 }  // namespace
 
 struct Engine::Open {
@@ -98,7 +132,10 @@ struct Engine::Open {
   // exported once and owned here, as librknnrt owns its input memory's fd
   // (RGA then writes the frame into it in place).
   std::vector<int> in_fds;
+  int core = 0;        // the core (kAllCores: all three) the model runs on
+  bool taken = false;  // it was takeCore()'s choice, to give back
   ~Open() {
+    if (taken) releaseCore(core);
     for (int fd : in_fds)
       if (fd >= 0) ::close(fd);
   }
@@ -113,7 +150,12 @@ struct Engine::Open {
 
 void Engine::initOpen(const std::string& path) {
   open_ = std::make_unique<Open>();
-  open_->model = std::make_unique<npu::Model>(open_->dev, path, openCore(core_));
+  open_->core = openCore(core_);
+  if (core_ == NpuCore::Auto || core_ == NpuCore::Core01) {
+    open_->core = takeCore(core_ == NpuCore::Auto ? 3 : 2);
+    open_->taken = true;
+  }
+  open_->model = std::make_unique<npu::Model>(open_->dev, path, open_->core);
   const npu::Model& m = *open_->model;
   auto fill = [](rknn_tensor_attr& a, const std::string& name, const std::vector<int64_t>& shape) {
     std::memset(&a, 0, sizeof(a));
@@ -312,6 +354,8 @@ std::unique_ptr<Engine> Engine::dup(NpuCore core) const {
 }
 
 // --- introspection ------------------------------------------------------------
+
+int Engine::assignedCore() const noexcept { return open_ ? open_->core : -1; }
 
 void Engine::checkInput(int i) const {
   RCDL_REQUIRE(i >= 0 && i < numInputs(), "input index out of range");

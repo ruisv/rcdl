@@ -86,6 +86,11 @@ class Engine {
 
   const std::string& path() const noexcept { return path_; }
   NpuCore core() const noexcept { return core_; }
+  /// The core the open backend runs the model on: 0, 1 or 2, or 3 for all
+  /// three; -1 with librknnrt, which picks one for every run. With Auto it is
+  /// the core with the fewest engines of this process, so several engines
+  /// spread over the NPU instead of queueing on one core.
+  int assignedCore() const noexcept;
 
   int numInputs() const noexcept { return static_cast<int>(inputs_.size()); }
   int numOutputs() const noexcept { return static_cast<int>(outputs_.size()); }
