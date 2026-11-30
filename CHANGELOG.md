@@ -766,10 +766,6 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Open NPU backend: a conversion between int8 and fp16 of a tensor whose
   channels are not a multiple of 16 wrote past its fp16 tensor.** It moves
   whole int8 surfaces (88 channels as 96); its tensors are now that large.
-- **`TextToSpeech` looped forever on a NaN sample.** Its pause shortening
-  scanned for quiet samples with comparisons that a NaN fails both ways, so
-  it never moved past one. A sample that is not provably quiet now counts as
-  sound.
 - **Open NPU backend: an fp16 convolution that multiplies by its addend took
   the addend in unit scale.** An addend holding a lookup table's integers
   (its unit a power of two) gave a product that many times off. Its unit now
@@ -800,6 +796,31 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Open NPU backend:** a CPU Gemm with `transB` transposed the weight matrix
   with strided reads on every run. ArcFace's 25088 → 512 layer took 322 ms;
   it now computes dot products of the rows.
+
+## [0.2.1] - 2026-11-30
+
+### Changed
+- **The conda packages no longer bring `librknnrt`.** Rockchip changed its
+  license with 2.5.0, and the new one does not clearly allow passing the
+  library on. RCDL now uses the board image's `librknnrt.so` (`/usr/lib`), or
+  one you put in the environment's `lib`; 2.3.2 or newer. An `import rcdl` that
+  cannot find the library says where to get it. A C++ application built against
+  `librcdl` also needs Rockchip's `rknn_api.h`, which RCDL's headers include and
+  the `librknnrt` package used to bring. See `docs/INSTALL.md`.
+- **Works with librknnrt 2.5.0.** The whole board suite passes on it
+  (RK3588S, driver 0.9.8, librga 1.10.6) as it does on 2.3.2, with the published
+  models, which stay 2.3.2 builds. `scripts/fetch_sdk.sh` now fetches the 2.5.0
+  headers by default. Converting YOLO26 or YOLOE with rknn-toolkit2 2.5.0 needs
+  a fusion rule turned off; `docs/INSTALL.md` has the line.
+
+### Fixed
+- **`TextToSpeech` looped forever on a NaN sample.** Its pause shortening
+  scanned for quiet samples with comparisons that a NaN fails both ways, so
+  it never moved past one. A sample that is not provably quiet now counts as
+  sound.
+- **`find_package(rcdl)` did not link in an environment whose OpenCV has fewer
+  modules than the build's** (a headless OpenCV: `cannot find -lopencv_cvv`).
+  The config now drops the modules the environment does not have.
 
 ## [0.2.0] - 2026-11-26
 

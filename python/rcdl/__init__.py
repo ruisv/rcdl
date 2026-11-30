@@ -12,7 +12,16 @@ from typing import Sequence
 
 import numpy as np
 
-import rcdl_py
+try:
+    import rcdl_py
+except ImportError as _e:
+    if "librknnrt" in str(_e):
+        raise ImportError(
+            f"{_e}. Rockchip's NPU runtime, librknnrt.so, was not found. RCDL's packages "
+            "do not contain it: it comes with the board's system image (/usr/lib) or from "
+            "Rockchip's rknn-toolkit2 repository; see docs/INSTALL.md."
+        ) from _e
+    raise
 from rcdl_py import (
     AsyncVideoDetectionPipeline,
     Classifier,

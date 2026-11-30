@@ -50,9 +50,10 @@ conda activate rcdl
 python -c "import rcdl; print(rcdl.__version__, rcdl.rga_version())"
 ```
 
-That brings the Python bindings, the C++ library and the Rockchip userspace
-libraries (`librknnrt` 2.3.2, `librga`, `rockchip-mpp`). The board image only
-has to provide the kernel drivers. To add RCDL to an environment you already
+That brings the Python bindings, the C++ library, `librga` and `rockchip-mpp`.
+The board image has to provide the kernel drivers and the NPU runtime,
+`librknnrt.so` (2.3.2 or newer; Rockchip's images have it in `/usr/lib`, and
+[`docs/INSTALL.md`](docs/INSTALL.md#librknnrt) says how to get it otherwise). To add RCDL to an environment you already
 have, replace `create -n rcdl` with `install`. For C++ only, install `librcdl`.
 
 No conda on the board yet? Install [Miniforge](https://github.com/conda-forge/miniforge) once:

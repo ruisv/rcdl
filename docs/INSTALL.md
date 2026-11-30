@@ -10,15 +10,44 @@ drivers, so there is nothing to install on an x86 workstation except an editor.
 | SoC | RK3588 / RK3588S, RK3576, RK356x (the RKNPU2 runtime's platforms). **Tested on RK3588 / RK3588S only**; on another SoC, use `.rknn` files compiled for it |
 | OS | Linux, aarch64, glibc ≥ 2.28 |
 | Kernel drivers | RKNPU ≥ 0.9.x (a `/dev/dri/renderD*` node), RGA (`/dev/rga`), MPP (`/dev/mpp_service`) |
+| NPU runtime | `librknnrt.so` ≥ 2.3.2, in `/usr/lib` on Rockchip's images ([below](#librknnrt)) |
 | dma-heap | `/dev/dma_heap/system` readable and writable by your user |
 
-Verified stack: kernel 6.1, RKNPU driver 0.9.8, librknnrt 2.3.2, librga 1.10.6 —
-on Ubuntu 24.04 and on a source-built 6.1.141 image, so the suite is not tied to
-one distribution. The full board suite is 754 tests.
+Verified stack: kernel 6.1, RKNPU driver 0.9.8, librga 1.10.6; librknnrt 2.3.2 on
+Ubuntu 24.04 and on a source-built 6.1.141 image, librknnrt 2.5.0 on Ubuntu 24.04
+only. The full board suite is 754 tests.
 
-Everything in userspace — `librknnrt`, `librga`, `librockchip_mpp`, OpenCV — comes
-with the conda packages. A vendor image that already ships them in `/usr/lib` is
-fine too; the conda environment's copies take precedence inside the environment.
+`librga`, `librockchip_mpp` and OpenCV come with the conda packages. A vendor image
+that already ships them in `/usr/lib` is fine too; the conda environment's copies
+take precedence inside the environment.
+
+### librknnrt
+
+Since 0.2.1 the conda packages do not include `librknnrt`, Rockchip's NPU runtime:
+the license it has had since 2.5.0 does not clearly allow passing the library on.
+Rockchip's board images carry it. See what yours has:
+
+```bash
+strings /usr/lib/librknnrt.so | grep -m1 "librknnrt version"
+```
+
+If it is missing or older than 2.3.2, take it from Rockchip's repository. Read the
+license there first; from 2.5.0 on, downloading the library accepts it:
+
+```bash
+curl -LO https://github.com/airockchip/rknn-toolkit2/raw/v2.5.0/rknpu2/runtime/Linux/librknn_api/aarch64/librknnrt.so
+sudo install -m 644 librknnrt.so /usr/lib/ && sudo ldconfig     # the whole board, or:
+install -m 644 librknnrt.so "$CONDA_PREFIX/lib/"                # one environment; it is found first
+```
+
+A model converted with rknn-toolkit2 X.Y needs `librknnrt` X.Y or newer. The
+published models are built with 2.3.2.
+
+If you convert models yourself with 2.5.0: graphs with YOLO's attention block
+(YOLO26, YOLOE) stop in its fusion rules with `IndexError: list index out of range`
+(in `..._to_sdpa`). Passing
+`disable_rules=["fuse_exmatmul_add_mul_exsoftmax13_exmatmul_to_sdpa"]` to
+`rknn.config` skips that rule.
 
 ### Permissions
 
@@ -60,7 +89,7 @@ python -c "import rcdl; print(rcdl.__version__); print(rcdl.rga_version())"
 |---|---|
 | `rcdl` | Python bindings (3.9–3.14); depends on `librcdl` |
 | `librcdl` | `librcdl.so`, headers, `find_package(rcdl)` CMake config |
-| `librknnrt` · `librga` · `rockchip-mpp` | Rockchip's userspace libraries and headers, pulled in automatically |
+| `librga` · `rockchip-mpp` | Rockchip's 2-D and codec libraries and headers, pulled in automatically |
 
 Then fetch a model. The prebuilt ones are on Hugging Face (see
 [`model_zoo/README.md`](../model_zoo/README.md)):
@@ -88,6 +117,9 @@ target_link_libraries(app PRIVATE rcdl::rcdl)
 
 ```bash
 conda install -c https://mirrors.ruis.ai/conda -c conda-forge librcdl cmake ninja cxx-compiler
+# RCDL's headers include Rockchip's rknn_api.h, which the packages do not contain
+# (its license: see librknnrt above). Take it from the version you run:
+curl -fsSL -o "$CONDA_PREFIX/include/rknn_api.h" https://raw.githubusercontent.com/airockchip/rknn-toolkit2/v2.5.0/rknpu2/runtime/Linux/librknn_api/include/rknn_api.h
 cmake -S . -B build -G Ninja -DCMAKE_PREFIX_PATH=$CONDA_PREFIX && cmake --build build
 ```
 
@@ -103,7 +135,7 @@ scripts/build.sh          # --no-python, --no-examples, --install PREFIX, --pip
 ```
 
 The build links `librknnrt` / `librga` / `librockchip_mpp` from the conda
-environment when they are installed there, otherwise from the board image
+environment when they are there, otherwise from the board image
 (`/usr/lib`, `/usr/include/rga`, `/usr/include/rockchip`). RGA and MPP are
 optional at configure time — check the configure log for
 `RGA hardware preproc: enabled` and `MPP video/JPEG codecs: enabled`, because

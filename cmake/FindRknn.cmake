@@ -2,8 +2,8 @@
 # board build.
 #
 # Sources, searched in this order:
-#   1. The active conda env ($PREFIX / $BUILD_PREFIX / $CONDA_PREFIX) — when the
-#      `librknnrt` conda package is installed (headers in include/, lib in lib/).
+#   1. The active conda env ($PREFIX / $BUILD_PREFIX / $CONDA_PREFIX) — when a
+#      librknnrt.so (and its headers) was put there.
 #   2. An explicit RKNN_ROOT (e.g. a checkout of the rknn-toolkit2 repo:
 #      rknpu2/runtime/Linux/librknn_api).
 #   3. The repo-local mirror third_party/rknpu2 (gitignored; populated by
@@ -43,7 +43,8 @@ find_library(RKNN_LIBRARY
 
 include(FindPackageHandleStandardArgs)
 find_package_handle_standard_args(Rknn
-  REQUIRED_VARS RKNN_INCLUDE_DIR RKNN_LIBRARY)
+  REQUIRED_VARS RKNN_INCLUDE_DIR RKNN_LIBRARY
+  REASON_FAILURE_MESSAGE "Rockchip's NPU runtime (librknnrt.so and rknn_api.h) was not found. RCDL's packages do not contain it (see docs/INSTALL.md)")
 
 if(Rknn_FOUND)
   get_filename_component(RKNN_RUNTIME_LIB_DIR "${RKNN_LIBRARY}" DIRECTORY)

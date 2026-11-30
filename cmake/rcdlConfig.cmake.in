@@ -12,4 +12,20 @@ find_dependency(Threads)
 
 include("${CMAKE_CURRENT_LIST_DIR}/rcdlTargets.cmake")
 
+# The link interface names every OpenCV module of the build that made this
+# package. An environment's OpenCV can have fewer (a headless one has no
+# opencv_cvv), so what it does not have is left out.
+get_target_property(_rcdl_libs rcdl::rcdl INTERFACE_LINK_LIBRARIES)
+if(_rcdl_libs)
+  set(_rcdl_kept "")
+  foreach(_lib IN LISTS _rcdl_libs)
+    if(NOT _lib MATCHES "^opencv_" OR TARGET ${_lib})
+      list(APPEND _rcdl_kept "${_lib}")
+    endif()
+  endforeach()
+  set_target_properties(rcdl::rcdl PROPERTIES INTERFACE_LINK_LIBRARIES "${_rcdl_kept}")
+endif()
+unset(_rcdl_libs)
+unset(_rcdl_kept)
+
 check_required_components(rcdl)

@@ -49,8 +49,9 @@ conda activate rcdl
 python -c "import rcdl; print(rcdl.__version__, rcdl.rga_version())"
 ```
 
-Python 绑定、C++ 库和 Rockchip 用户态库（`librknnrt` 2.3.2、`librga`、`rockchip-mpp`）一起装好，
-板子镜像只需要提供内核驱动。已经有 conda 环境的话，把 `create -n rcdl` 换成 `install` 装进当前环境；
+Python 绑定、C++ 库、`librga` 和 `rockchip-mpp` 一起装好。板子镜像需要提供内核驱动和
+NPU 运行时 `librknnrt.so`（≥ 2.3.2，Rockchip 的镜像自带在 `/usr/lib`；没有或太旧时的安装方法见
+[`docs/INSTALL.md`](docs/INSTALL.md#librknnrt)）。已经有 conda 环境的话，把 `create -n rcdl` 换成 `install` 装进当前环境；
 只用 C++ 的话装 `librcdl`。
 
 板子上还没有 conda，就先装一次 [Miniforge](https://github.com/conda-forge/miniforge)：
