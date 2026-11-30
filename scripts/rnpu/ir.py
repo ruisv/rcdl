@@ -1135,6 +1135,77 @@ def canonical(g):
                     break
 
 
+def split_wide_linear(g, width=512, at_least=1536):
+    """A MatMul by a constant of K >= at_least rows, on token sequences, as
+    MatMuls of `width` columns of the input each, their results added (an Add
+    of the bias after it goes into the last). The weights of a wide layer do
+    not fit beside its input in the convolution buffer, so the NPU reads all
+    of them again for every few tokens (K 2048 to 512 over 400 tokens: 13
+    times 2 MB, 2.5 ms of which 0.8 are arithmetic); a group's weights stay
+    for hundreds of tokens. The sum is the same number, its terms in another
+    order. Only where K is a multiple of 16 * the groups (the channel block),
+    and the MatMul's result goes only on as a tensor of its own. Returns how
+    many it split."""
+    done = 0
+    for n in list(g.nodes):
+        if n.op != "MatMul" or len(n.inputs) != 2 or n.inputs[1] not in g.consts or n.inputs[0] in g.consts:
+            continue
+        W = np.asarray(g.consts[n.inputs[1]])
+        xs = g.shape.get(n.inputs[0])
+        if W.ndim != 2 or not xs or len(xs) < 2 or int(xs[-1]) != W.shape[0] or W.shape[0] < at_least or \
+                int(np.prod(xs[:-2] or [1])) != 1 or int(xs[-2]) < 64:
+            continue
+        K, D = W.shape
+        parts = int(round(K / width)) if K >= 4 * width else 2  # (measured: 1536 is best in two)
+        if K % (16 * parts):
+            continue
+        k, base, m = K // parts, n.outputs[0] + "::wide", n.outputs[0]
+        readers = [c for c in g.nodes if m in c.inputs]
+        bias = None
+        if len(readers) == 1 and readers[0].op == "Add" and m not in g.outputs:
+            o = [i for i in readers[0].inputs if i != m]
+            if len(o) == 1 and g.is_const(o[0]) and np.size(g.consts[o[0]]) == D:
+                bias = (readers[0], o[0])
+
+        def tensor(nm, shape):
+            g.shape[nm], g.dtype[nm] = list(shape), g.dtype[n.inputs[0]]
+            return nm
+
+        sizes = base + "/sizes"
+        g.consts[sizes] = np.array([k] * parts, np.int64)
+        g.shape[sizes], g.dtype[sizes] = [parts], np.dtype(np.int64)
+        pre = list(xs[:-1])
+        cols = [tensor(f"{base}/x{i}", pre + [k]) for i in range(parts)]
+        new = [Node("Split", [n.inputs[0], sizes], cols, dict(axis=len(xs) - 1), n.name + "/split")]
+        out = bias[0].outputs[0] if bias else m
+        last = None
+        for i in range(parts):
+            w = f"{base}/w{i}"
+            g.consts[w] = W[i * k:(i + 1) * k]
+            g.shape[w], g.dtype[w] = [k, D], W.dtype
+            t = tensor(f"{base}/m{i}", pre + [D])
+            new.append(Node("MatMul", [cols[i], w], [t], {}, f"{n.name}/{i}"))
+            if bias and i == parts - 1:
+                u = tensor(f"{base}/b", pre + [D])
+                new.append(Node("Add", [t, bias[1]], [u], {}, n.name + "/bias"))
+                t = u
+            if last is None:
+                last = t
+            else:
+                o = out if i == parts - 1 else tensor(f"{base}/s{i}", pre + [D])
+                new.append(Node("Add", [last, t], [o], {}, f"{n.name}/sum{i}"))
+                last = o
+        drop = [n] + ([bias[0]] if bias else [])
+        k0 = g.nodes.index(n)
+        g.nodes = [x for x in g.nodes if x not in drop]
+        g.nodes[k0:k0] = new
+        done += 1
+    if done:
+        g.toposort()
+        g.prune()
+    return done
+
+
 def simplify(g):
     fold(g)
     fold_batchnorm(g)

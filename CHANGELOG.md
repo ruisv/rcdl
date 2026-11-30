@@ -730,6 +730,15 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   RK3588S, default governors).
   `Engine.assigned_core` says which. The choice is made when the engine is
   made, and only within a process.
+- **Wide linear layers are split by input columns** (fp16 builds; `RNPU_WIDE=0`
+  turns it off). A layer of 1536 columns or more had its weights read again for
+  every few tokens, as they do not fit beside its input in the NPU's buffer;
+  groups of about 512 columns keep theirs, and their results are added. One
+  core, RK3588S, fixed clocks: Paraformer's encoder 434.8 -> 377.0 ms and
+  decoder 62.9 -> 55.6, SigLIP 124.3 -> 90.9. The outputs' cosine to the float
+  model is unchanged (SigLIP 0.999955 -> 0.999951).
+- `npu_run --profile-segment N`: the time of each operator of an NPU segment,
+  from running its first k operators.
 - **YOLO11n's and YOLO26n's attention runs on the NPU** (`--int8-linear`): the
   compiler rewrites the PSA block (the convolution that makes Q, K and V of
   both heads has its channels reordered so each is one run, the values

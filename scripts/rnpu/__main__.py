@@ -749,6 +749,8 @@ def main(argv=None):
     ir.probe(g, feeds)
     ir.simplify(g)
     ref = ir.run(g, feeds) if args.ref else None
+    if args.precision == "fp16" and os.environ.get("RNPU_WIDE", "1") != "0":
+        ir.split_wide_linear(g, width=int(os.environ.get("RNPU_WIDE_COLS", "512")))
     if args.precision == "int8" and args.int8_linear and not qdq and os.environ.get("RNPU_PSA", "1") != "0":
         ir.psa_attention(g)  # (before the calibration: its tensors get ranges)
 

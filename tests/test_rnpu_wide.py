@@ -1,0 +1,99 @@
+# SPDX-License-Identifier: Apache-2.0
+"""rnpu's split of a wide MatMul (ir.split_wide_linear): the rewritten graph computes the same
+numbers, the bias goes into the last group, and what does not qualify stays as it is. Runs on
+onnxruntime, so it needs onnx (the compile env), not the board."""
+import os
+import sys
+
+import numpy as np
+import pytest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
+onnx = pytest.importorskip("onnx")
+pytest.importorskip("onnxruntime")
+from onnx import TensorProto as T, helper as h, numpy_helper as nh  # noqa: E402
+
+from rnpu import ir  # noqa: E402
+
+
+def _model(path, K, D, M, bias=True, const_first=False, output_is_matmul=False, extra_reader=False):
+    rng = np.random.default_rng(0)
+    W = rng.standard_normal((K, D)).astype(np.float32) * 0.1
+    b = rng.standard_normal(D).astype(np.float32)
+    nodes = [h.make_node("MatMul", ["x", "W"], ["m"])]
+    outs = ["m"]
+    if bias:
+        nodes.append(h.make_node("Add", ["b", "m"] if const_first else ["m", "b"], ["y"]))
+        outs = ["y"] + (["m"] if output_is_matmul else [])
+    if extra_reader:
+        nodes.append(h.make_node("Relu", ["m"], ["z"]))
+        outs.append("z")
+    g = h.make_graph(nodes, "g", [h.make_tensor_value_info("x", T.FLOAT, [1, M, K])],
+                     [h.make_tensor_value_info(o, T.FLOAT, [1, M, D]) for o in outs],
+                     [nh.from_array(W, "W"), nh.from_array(b, "b")])
+    onnx.save(h.make_model(g, opset_imports=[h.make_opsetid("", 13)]), path)
+
+
+def _load(tmp_path, *a, **k):
+    f = str(tmp_path / "m.onnx")
+    _model(f, *a, **k)
+    g = ir.load(f)
+    x = np.random.default_rng(1).standard_normal(g.shape["x"] if "x" in g.shape else (1,)).astype(np.float32)
+    return g, x
+
+
+def _run(g, x):
+    return ir.run(g, {"x": x})
+
+
+@pytest.mark.parametrize("K,D,M,parts", [(2048, 512, 400, 4), (3072, 768, 196, 6), (1536, 384, 400, 2)])
+@pytest.mark.parametrize("bias", [True, False])
+def test_same_numbers(tmp_path, K, D, M, parts, bias):
+    g, x = _load(tmp_path, K, D, M, bias=bias)
+    ref = _run(g, x)
+    assert ir.split_wide_linear(g) == 1
+    assert sum(n.op == "MatMul" for n in g.nodes) == parts
+    assert sum(n.op == "Split" for n in g.nodes) == 1
+    for k, v in _run(g, x).items():
+        np.testing.assert_allclose(v, ref[k], rtol=0, atol=2e-4 * np.abs(ref[k]).max())
+
+
+def test_the_bias_goes_into_one_group_only(tmp_path):
+    g, x = _load(tmp_path, 2048, 512, 400)
+    ir.split_wide_linear(g)
+    # (three sums of groups and one addition of the constant)
+    adds = [n for n in g.nodes if n.op == "Add"]
+    assert len(adds) == 4
+    assert sum(any(i in g.consts for i in n.inputs) for n in adds) == 1
+
+
+@pytest.mark.parametrize("const_first", [True, False])
+def test_the_bias_may_come_first(tmp_path, const_first):
+    g, x = _load(tmp_path, 2048, 512, 400, const_first=const_first)
+    ref = _run(g, x)
+    assert ir.split_wide_linear(g) == 1
+    np.testing.assert_allclose(list(_run(g, x).values())[0], list(ref.values())[0], rtol=0, atol=1e-3)
+
+
+def test_a_matmul_the_graph_outputs_keeps_its_result(tmp_path):
+    # The Add reads a tensor the graph also outputs: it is not folded in.
+    g, x = _load(tmp_path, 2048, 512, 400, output_is_matmul=True)
+    ref = _run(g, x)
+    assert ir.split_wide_linear(g) == 1
+    for k, v in _run(g, x).items():
+        np.testing.assert_allclose(v, ref[k], rtol=0, atol=1e-3)
+
+
+def test_another_reader_of_the_matmul(tmp_path):
+    g, x = _load(tmp_path, 2048, 512, 400, extra_reader=True)
+    ref = _run(g, x)
+    assert ir.split_wide_linear(g) == 1
+    for k, v in _run(g, x).items():
+        np.testing.assert_allclose(v, ref[k], rtol=0, atol=1e-3)
+
+
+@pytest.mark.parametrize("K,D,M", [(1024, 512, 400), (1536, 384, 32), (1540, 384, 400)])
+def test_what_does_not_qualify_is_left(tmp_path, K, D, M):
+    g, x = _load(tmp_path, K, D, M)
+    assert ir.split_wide_linear(g) == 0
+    assert sum(n.op == "MatMul" for n in g.nodes) == 1
