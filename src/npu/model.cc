@@ -186,7 +186,10 @@ struct Model::Impl {
   // row-major, channels innermost, instead of [c][h][w].
   // `at`: the rows go to elements [at, at + c*h*w) of the CPU tensor (one
   // head of a batched product).
-  cpu::Kernel npuToCpu(int t, cpu::Tensor* y, bool rows = false, long slice = -1) {
+  // `pc`: a scale and a zero point (uint8 domain) per channel, empty for the
+  // tensor's own.
+  cpu::Kernel npuToCpu(int t, cpu::Tensor* y, bool rows = false, long slice = -1, std::vector<float> pc_scale = {},
+                       std::vector<float> pc_zp = {}) {
     const size_t at = slice >= 0 ? size_t(slice) : 0;
     Impl& p = *this;
   const NpuTensor T = p.npu[size_t(t)];
@@ -195,6 +198,24 @@ struct Model::Impl {
   if (slice >= 0 ? y->numel() < at + size_t(T.c) * T.h * T.w : y->numel() != size_t(T.c) * T.h * T.w)
     fail("NpuToCpu: element counts differ");
   if (slice >= 0 && !rows) fail("NpuToCpu: a slice needs the rows layout");
+  if (!pc_scale.empty()) {
+    if (rows || T.f16 || pc_scale.size() != size_t(T.c) || pc_zp.size() != size_t(T.c))
+      fail("NpuToCpu: a step per channel is for int8 channel tensors");
+    for (float& z : pc_zp) z -= 128.f;  // as stored
+    return [=] {
+      b->syncFromDevice();
+      const int8_t* raw = b->as<const int8_t>() + off;
+      float* Y = y->ptr();
+      const size_t HW = size_t(T.h) * T.w, G = size_t(T.c + 15) / 16, nb = (HW + 1023) / 1024;
+      cpu::parallelFor(int64_t(G) * int64_t(nb), [&](int64_t a, int64_t e) {
+        for (int64_t i = a; i < e; ++i) {
+          const size_t g = size_t(i) / nb, k0 = (size_t(i) % nb) * 1024, k1 = std::min(HW, k0 + 1024);
+          layout::int8ToFloatPc(raw + g * HW * 16, Y + g * 16 * HW, HW, std::min(16, T.c - int(g) * 16), k0, k1,
+                                pc_scale.data() + g * 16, pc_zp.data() + g * 16);
+        }
+      }, 4);
+    };
+  }
   if (rows)
     return [=] {
       b->syncFromDevice();
@@ -934,7 +955,9 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
     s.out = out;
     try {
       if (op == "NpuToCpu")
-        s.kernel = p.npuToCpu(int(nv["in"][0].asInt()), out.at(0), nv.getInt("rows", 0) != 0, long(nv.getInt("at", -1)));
+        s.kernel = p.npuToCpu(int(nv["in"][0].asInt()), out.at(0), nv.getInt("rows", 0) != 0, long(nv.getInt("at", -1)),
+                              nv.has("pc_scale") ? nv["pc_scale"].floats() : std::vector<float>(),
+                              nv.has("pc_zp") ? nv["pc_zp"].floats() : std::vector<float>());
       else if (op == "CpuToNpu")
         s.kernel = p.cpuToNpu(in.at(0), int(nv["out"][0].asInt()), nv.getInt("rows", 0) != 0, long(nv.getInt("at", -1)));
       else s.kernel = cpu::build(nv, in, out);

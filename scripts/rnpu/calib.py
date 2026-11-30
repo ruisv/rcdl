@@ -55,6 +55,47 @@ def calibrate(g, feeds_iter, method="minmax", bins=4096, pct=99.999):
     return out
 
 
+def calibrate_channels(g, feeds_list, names, method="minmax", bins=2048, pct=99.999):
+    """{tensor: (lo, hi)} of arrays, a range per channel (axis 1): the
+    tensors' own method, channel by channel (what a convolution whose output
+    only the CPU reads is quantized with, npu.plan's pc_outputs)."""
+    names = [n for n in names if len(g.shape.get(n, [])) >= 2]
+    lo, hi = {}, {}
+    for feeds in feeds_list:
+        vals = ir.run(g, feeds, all_outputs=True)
+        for n in names:
+            v = np.moveaxis(np.asarray(vals[n], np.float64), 1, 0).reshape(g.shape[n][1], -1)
+            lo[n] = np.minimum(lo.get(n, v.min(1)), v.min(1))
+            hi[n] = np.maximum(hi.get(n, v.max(1)), v.max(1))
+    if method == "minmax":
+        return {n: (lo[n], hi[n]) for n in names}
+    hist = {n: np.zeros((len(lo[n]), bins)) for n in names}
+    for feeds in feeds_list:
+        vals = ir.run(g, feeds, all_outputs=True)
+        for n in names:
+            v = np.moveaxis(np.asarray(vals[n], np.float64), 1, 0).reshape(g.shape[n][1], -1)
+            for c in range(len(v)):
+                if hi[n][c] > lo[n][c]:
+                    hist[n][c] += np.histogram(v[c], bins=bins, range=(lo[n][c], hi[n][c]))[0]
+    if method == "mse":
+        from .quant import mse_range
+        return {n: tuple(np.array(x) for x in zip(*(
+            mse_range(hist[n][c], lo[n][c], hi[n][c]) if hi[n][c] > lo[n][c] else (lo[n][c], hi[n][c])
+            for c in range(len(lo[n]))))) for n in names}
+    out = {}
+    for n in names:
+        a, b = lo[n].copy(), hi[n].copy()
+        for c in range(len(a)):
+            if hist[n][c].sum() <= 0:
+                continue
+            cdf = np.cumsum(hist[n][c]) / hist[n][c].sum()
+            edges = np.linspace(lo[n][c], hi[n][c], bins + 1)
+            a[c] = edges[int(np.searchsorted(cdf, (100 - pct) / 100))]
+            b[c] = edges[min(bins, int(np.searchsorted(cdf, pct / 100)) + 1)]
+        out[n] = (a, b)
+    return out
+
+
 def qparams(lo, hi):
     """uint8 asymmetric (scale, zero point) covering [lo, hi] and 0."""
     lo, hi = min(float(lo), 0.0), max(float(hi), 0.0)

@@ -209,7 +209,11 @@ def emit(em, g, inputs, P=None, args_=None):
             die(f"{t}: needed before it is computed")
         # The layout of the CPU tensor asked for: an alias of another layout
         # (a free transpose) converts into its own.
-        em.node("NpuToCpu", [npu_entry(r)], [t], **({"rows": 1} if t in P.rows else {}))
+        extra = {"rows": 1} if t in P.rows else {}
+        if P and r in P.pc_out:  # (a step and a zero point per channel)
+            so, zo = P.pc_out[r]
+            extra.update(pc_scale=[float(v) for v in so], pc_zp=[float(v) for v in zo])
+        em.node("NpuToCpu", [npu_entry(r)], [t], **extra)
         loc.setdefault(t, set()).add("cpu")
         return t
 
@@ -705,6 +709,8 @@ def main(argv=None):
                     help="fp16: products of two activations (attention) stay on the CPU")
     ap.add_argument("--float-outputs", action="store_true",
                     help="int8: the convolutions that make the graph's outputs run on the CPU in float32")
+    ap.add_argument("--pc-outputs", action="store_true",
+                    help="int8: a step and zero point per channel for the convolutions only the CPU reads")
     ap.add_argument("--equalize", action="store_true",
                     help="int8: cross-layer equalization of Conv -> ReLU/LeakyReLU -> Conv pairs before calibration")
     ap.add_argument("--calib-method", default="minmax", choices=["minmax", "percentile", "mse"])
@@ -768,14 +774,21 @@ def main(argv=None):
             ranges = calib.calibrate(g, cal, args.calib_method)
         pix = inputs.specs[0]["name"] if inputs.specs[0]["layout"] == "nhwc" and inputs.specs[0]["dtype"] == "u8" \
             else None
-        g_ref = copy.deepcopy(g) if args.bias_correct or args.sensitivity else None  # ORT runs it: before lower_forms
+        g_ref = copy.deepcopy(g) if args.bias_correct or args.sensitivity or args.pc_outputs else None  # ORT runs it: before lower_forms
         # (linear Resizes as NPU convolutions, ir.bilinear_convs, and
         # PP-LiteSeg's fusion blocks as NPU operators, ir.fusion_blocks;
         # RNPU_BILINEAR=0 keeps the resizes on the CPU)
         ir.lower_forms(g, bilinear=os.environ.get("RNPU_BILINEAR", "1") != "0",
                        int8=os.environ.get("RNPU_FUSION", "1") != "0")
         P = npu.plan(g, ranges, act_q, wq, pixel_input=pix, float_outputs=args.float_outputs,
-                     int8_linear=args.int8_linear)
+                     int8_linear=args.int8_linear, pc_outputs=args.pc_outputs and bool(cal))
+        if args.pc_outputs and cal:
+            names = [op.out for op in P.ops if getattr(op, "pc", False)]
+            rng_ch = calib.calibrate_channels(g_ref, cal, names, args.calib_method)
+            for n, (lo, hi) in rng_ch.items():
+                qp = [calib.qparams(a, b) for a, b in zip(lo, hi)]
+                P.pc_out[n] = (np.array([q[0] for q in qp]), np.array([q[1] for q in qp]))
+            print(f"rnpu: {len(rng_ch)} outputs with a step per channel")
         if args.bias_correct:
             from . import quant
             if not cal:

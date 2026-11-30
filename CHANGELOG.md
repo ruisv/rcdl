@@ -737,6 +737,12 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   (4,409 of COCO val2017): AP unchanged (yolo11n -0.0001, 95 % interval
   -0.0009 to +0.0009; yolo26n +0.0002, -0.0015 to +0.0016). One core, five
   alternating runs: 18.3 -> 15.6 ms and 22.6 -> 16.5 ms.
+- **`--pc-outputs`: a step and zero point per channel for an int8 convolution
+  whose output only the CPU reads**, folded into the channel multipliers and
+  the bias, and undone on the CPU; the convolution stays int8 on the NPU.
+  YOLOv8n-pose uses it: its keypoints' and box's outputs shared one step.
+  Test images (4,409): AP 0.4804 -> 0.4924 (+0.0120, 95 % interval +0.0100 to
+  +0.0139), at no measurable time.
 - **YOLOv8n is quantized by this compiler** (percentile ranges, 20 calibration
   images) instead of an external QDQ model. No test set was left unused for
   it: on the 451 dev images outside the QDQ model's calibration set it scores

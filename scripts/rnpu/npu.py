@@ -300,6 +300,7 @@ class Plan:
         self.rows = set()         # tensors in the rows layout (linear layers on token sequences)
         self.f16s = {}            # fp16 tensors that hold values / scale (a lookup table's integers)
         self.f16t = set()
+        self.pc_out = {}  # a convolution output only the CPU reads: (scales, zero points) per channel
         self.post = {}            # int8 tensors a converter's post_add ends: the addend, in real units
         self.fold = {}            # (C, H, W) of a channel tensor a token tensor aliases (pixels folded past 2047)         # fp16 tensors of an int8 plan (an fp16 LayerNorm's output the CPU takes)
 
@@ -405,7 +406,7 @@ def _matmul_dyn(g, n):
 
 
 def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False, big=(), npu_attention=True,
-         amax=None, int8_linear=False):
+         amax=None, int8_linear=False, pc_outputs=False):
     """Decides which ONNX nodes become NPU nodes. Returns the Plan. With
     fp16, the float path: convolutions with ReLU, LeakyReLU or PReLU (the
     lookup table, the fused addend and the DPU-only operators are int8 only
@@ -1459,7 +1460,11 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
                     for t in mids + [n.outputs[0]]:
                         P.f16s[t] = P.q(x)[0]
         elif n.op == "Concat" and n.attr("axis") in (1, -3) and all(is_act4(t) or t in g.consts for t in n.inputs) \
-                and len(g.shape[n.outputs[0]]) == 4 and not any(t in g.consts for t in n.inputs):
+                and len(g.shape[n.outputs[0]]) == 4 and not any(t in g.consts for t in n.inputs) and \
+                not (pc_outputs and not fp16 and n.outputs[0] in outputs and
+                     all(t in prod and prod[t].op == "Conv" and len(cons.get(t, [])) == 1 for t in n.inputs)):
+            # (an output joined from convolutions alone: the CPU joins it, so
+            # each keeps its own steps, pc_outputs)
             op = Op("concat", n, [n], list(n.inputs), n.outputs[0])
             take(op)
             # fp16: one buffer, one unit. Mixed, the scaled members are
@@ -1735,6 +1740,21 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
             elif op.kind == "split":
                 for t, o in zip(op.outs, op.offs):
                     P.views.link(t, op.ins[0], o)
+    # Convolutions the CPU alone reads (no activation, no addend, not a slice
+    # of a shared buffer): each output channel can have its own step and zero
+    # point (P.pc_out, filled by the caller from a channel-wise calibration),
+    # as the DPU's multiplier is per channel and the CPU undoes it. A pose
+    # head's coordinates and visibilities, or a box's 64 bins, share one
+    # otherwise.
+    outer = {t for op in P.ops for t in ([op.out] if op.out else []) + list(getattr(op, "outs", []))}
+    for op in P.ops if pc_outputs and not fp16 else []:
+        if op.kind == "conv" and op.act == ACT_NONE and not op.relu and op.add is None and not op.pix and \
+                op.out not in P.rows and P.views.find(op.out)[0] == op.out and \
+                not any(P.views.find(t)[0] == op.out for t in outer if t != op.out) and \
+                all(id(c) not in taken for c in cons.get(op.out, [])) and not any(
+                    getattr(op, a, None) for a in ("prelu", "deconv", "gap", "ones", "ident", "gn", "row_scale",
+                                                   "col_scale", "post_mul")):
+            op.pc = True
     for op in P.ops:
         op.order = order[id(op.anchor)]
         for n in op.members:
@@ -2309,6 +2329,28 @@ def conv_attrs(P, op, in_q, override=None):
              act_beta=float(getattr(op, "act_b", 0.0)), add=int(op.add is not None),
              in_q=[xs, xzp], out_q=[os_, ozp], w_q=[wscale, wzp], w_scales=ch_s, w_zps=ch_zp,
              weights=np.ascontiguousarray(wq).tobytes(), bias=bias.astype("<i4").tobytes())
+    pc = P.pc_out.get(op.out)
+    if pc is not None:
+        # An output step and zero point per channel: the step goes into the
+        # channel's multiplier (the weights' scale as the runtime sees it,
+        # the integers unchanged), the zero point's distance from the shared
+        # one into the bias.
+        so, zo = (np.asarray(v, np.float64) for v in pc)
+        s_w = np.broadcast_to(np.asarray(ch_s, np.float64), (OC,))
+        # The multiplier is 16 bits, the largest channel's near 2^15: a
+        # channel far below it would keep few of them, so the finest steps
+        # widen until none is over 128 times the coarsest.
+        m = s_w / so
+        so = np.maximum(so, s_w / (m.min() * 128.0))
+        S = float(so.max())
+        a["w_scales"] = [float(v) for v in s_w * S / so]
+        a["w_q"] = [float(np.mean(s_w * S / so)), 128]
+        a["out_q"] = [S, 128]
+        bias = np.round(np.asarray(bias, np.int64) + (zo - 128.0) * so / (xs * s_w)).astype(np.int64)
+        if np.any(np.abs(bias) > 2**31 - 1):
+            die(f"{op.anchor.name}: a per-channel zero point overflows the bias")
+        a["bias"] = bias.astype("<i4").tobytes()
+        P.pc_out[op.out] = (so, zo)
     if op.add is not None:
         a["add_q"] = list(P.q(op.add))
     for k in ("row_scale", "col_scale"):  # (an average pool that excludes its padding)

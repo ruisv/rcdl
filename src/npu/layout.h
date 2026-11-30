@@ -71,6 +71,29 @@ inline void int8ToFloat(const int8_t* src, float* dst, size_t HW, int n, size_t 
     for (int j = 0; j < n; ++j) dst[size_t(j) * HW + k] = float(int(src[k * 16 + size_t(j)]) - zp) * s;
 }
 
+/// int8ToFloat() with a scale and a zero point per channel of the group.
+inline void int8ToFloatPc(const int8_t* src, float* dst, size_t HW, int n, size_t k0, size_t k1, const float* s,
+                          const float* zp) {
+  size_t k = k0;
+#if defined(__aarch64__)
+  for (; k + 16 <= k1; k += 16) {
+    int8x16_t r[16];
+    for (int i = 0; i < 16; ++i) r[i] = vld1q_s8(src + (k + size_t(i)) * 16);
+    transpose16(r);
+    for (int j = 0; j < n; ++j) {
+      float* d = dst + size_t(j) * HW + k;
+      const int16x8_t h[2] = {vmovl_s8(vget_low_s8(r[j])), vmovl_s8(vget_high_s8(r[j]))};
+      for (int i = 0; i < 2; ++i) {
+        vst1q_f32(d + 8 * i, vmulq_n_f32(vsubq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(h[i]))), vdupq_n_f32(zp[j])), s[j]));
+        vst1q_f32(d + 8 * i + 4, vmulq_n_f32(vsubq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(h[i]))), vdupq_n_f32(zp[j])), s[j]));
+      }
+    }
+  }
+#endif
+  for (; k < k1; ++k)
+    for (int j = 0; j < n; ++j) dst[size_t(j) * HW + k] = (float(int(src[k * 16 + size_t(j)])) - zp[j]) * s[j];
+}
+
 /// q = clamp(rint(x * inv) + zp, 0, 255) - 128; channels from n on get zp - 128.
 inline void floatToInt8(const float* src, int8_t* dst, size_t HW, int n, size_t k0, size_t k1, float inv, int zp) {
   size_t k = k0;
