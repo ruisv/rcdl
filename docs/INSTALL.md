@@ -117,6 +117,9 @@ target_link_libraries(app PRIVATE rcdl::rcdl)
 
 ```bash
 conda install -c https://mirrors.ruis.ai/conda -c conda-forge librcdl cmake ninja cxx-compiler
+# RCDL's headers include Rockchip's rknn_api.h, which the packages do not contain
+# (its license: see librknnrt above). Take it from the version you run:
+curl -fsSL -o "$CONDA_PREFIX/include/rknn_api.h" https://raw.githubusercontent.com/airockchip/rknn-toolkit2/v2.5.0/rknpu2/runtime/Linux/librknn_api/include/rknn_api.h
 cmake -S . -B build -G Ninja -DCMAKE_PREFIX_PATH=$CONDA_PREFIX && cmake --build build
 ```
 

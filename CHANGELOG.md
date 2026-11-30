@@ -12,10 +12,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **The conda packages no longer bring `librknnrt`.** Rockchip changed its
   license with 2.5.0, and the new one does not clearly allow passing the
   library on. RCDL now uses the board image's `librknnrt.so` (`/usr/lib`), or
-  one you put in the environment's `lib`; 2.3.2 or newer. A C++ application
-  built against the packages needs only the library, no longer Rockchip's
-  headers. An `import rcdl` that cannot find the library says where to get it.
-  See `docs/INSTALL.md`.
+  one you put in the environment's `lib`; 2.3.2 or newer. An `import rcdl` that
+  cannot find the library says where to get it. A C++ application built against
+  `librcdl` also needs Rockchip's `rknn_api.h`, which RCDL's headers include and
+  the `librknnrt` package used to bring. See `docs/INSTALL.md`.
 - **Works with librknnrt 2.5.0.** The whole board suite passes on it
   (RK3588S, driver 0.9.8, librga 1.10.6) as it does on 2.3.2, with the published
   models, which stay 2.3.2 builds. `scripts/fetch_sdk.sh` now fetches the 2.5.0
