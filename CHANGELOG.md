@@ -27,6 +27,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   scanned for quiet samples with comparisons that a NaN fails both ways, so
   it never moved past one. A sample that is not provably quiet now counts as
   sound.
+- **`find_package(rcdl)` did not link in an environment whose OpenCV has fewer
+  modules than the build's** (a headless OpenCV: `cannot find -lopencv_cvv`).
+  The config now drops the modules the environment does not have.
 
 ## [0.2.0] - 2026-11-26
 
