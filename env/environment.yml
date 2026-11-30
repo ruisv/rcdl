@@ -3,8 +3,9 @@
 #
 # The Rockchip runtime libs (librknnrt / librga / librockchip_mpp) are NOT in
 # here: the source build links them from the board image (/usr/lib,
-# /usr/include/rga, /usr/include/rockchip). The published packages carry them
-# as conda packages instead (librknnrt / librga / rockchip-mpp, see README).
+# /usr/include/rga, /usr/include/rockchip). The published packages bring librga
+# and rockchip-mpp as conda packages; librknnrt always comes from the board
+# image or Rockchip's own repository (docs/INSTALL.md).
 # Kernel drivers always come from the board image.
 name: rcdl
 channels:
