@@ -540,8 +540,9 @@ def emit(em, g, inputs, P=None, args_=None):
                         bn_mul=0, ew_cfg=0x383, out_scale=0x10001, bs_ow_cfg=0x126)
                 q_root_id, q_off, q_base, att_scale = em.ids[qf], 0, 0, att_scale * float(sq)
                 of = f"{op.out}:of@npu"
-                em.g.shape[of] = [1, H * Dv, th, tw]
-                em.tensor(of, where="npu", c=H * Dv, h=th, w=tw, root=-1, off=0, q=[1.0, 0], fmt="f16")
+                _, oh, ow = npum.tchw(P, P.resolve(op.out))  # (PSA: its map's height and width)
+                em.g.shape[of] = [1, H * Dv, oh, ow]
+                em.tensor(of, where="npu", c=H * Dv, h=oh, w=ow, root=-1, off=0, q=[1.0, 0], fmt="f16")
                 int8_out = out_entry
                 out_root_id, out_off = em.ids[of], 0
 
@@ -742,6 +743,8 @@ def main(argv=None):
     ir.probe(g, feeds)
     ir.simplify(g)
     ref = ir.run(g, feeds) if args.ref else None
+    if args.precision == "int8" and args.int8_linear and not qdq and os.environ.get("RNPU_PSA", "1") != "0":
+        ir.psa_attention(g)  # (before the calibration: its tensors get ranges)
 
     P = None
     ranges = None

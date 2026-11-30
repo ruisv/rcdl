@@ -1034,6 +1034,11 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
     # convolution over M pixels of K channels, its tensors in the rows
     # layout (rows_chw). A constant bias Add after it folds in. fp16 only:
     # the activations of attention blocks are what int8 handles worst.
+    # PSA (ir.psa_attention): the qkv map's pixels as tokens, the same memory.
+    for n in g.nodes if int8_linear and not fp16 else []:
+        if n.outputs[0] in g.psa and id(n) not in taken and npu_made(n.inputs[0]):
+            P.rows.add(n.outputs[0])
+            take(Op("alias", n, [n], [n.inputs[0]], n.outputs[0]))
     for n in g.nodes if fp16 or int8_linear else []:
         if id(n) in taken or (big and any(t in big for t in list(n.inputs) + list(n.outputs) if t)):
             continue
@@ -1521,7 +1526,9 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
                 take(Op("alias", n, [n], [x], y))
         elif n.op in ("Reshape", "Flatten", "Squeeze", "Unsqueeze") and x in P.rows and npu_made(x) and \
                 n.outputs[0] not in outputs and n.outputs[0] in g.shape and len(g.shape[n.outputs[0]]) >= 2 and \
-                rows_chw(g.shape[n.outputs[0]]) == rows_chw(g.shape[x]):
+                (rows_chw(g.shape[n.outputs[0]]) == rows_chw(g.shape[x]) or n.outputs[0] in g.psa):
+            if n.outputs[0] in g.psa:  # (the merged heads' tokens, held as their map)
+                P.fold[x] = rows_chw(g.shape[n.outputs[0]])
             # Token tensors of the same features and tokens ([M, K] and
             # [1, M, K]: a Gemm's input and output reshapes) are one NPU tensor.
             P.rows.add(n.outputs[0])

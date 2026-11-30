@@ -730,6 +730,18 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   RK3588S, default governors).
   `Engine.assigned_core` says which. The choice is made when the engine is
   made, and only within a process.
+- **YOLO11n's and YOLO26n's attention runs on the NPU** (`--int8-linear`): the
+  compiler rewrites the PSA block (the convolution that makes Q, K and V of
+  both heads has its channels reordered so each is one run, the values
+  unchanged) as the attention over tokens the planner takes. Test images
+  (4,409 of COCO val2017): AP unchanged (yolo11n -0.0001, 95 % interval
+  -0.0009 to +0.0009; yolo26n +0.0002, -0.0015 to +0.0016). One core, five
+  alternating runs: 18.3 -> 15.6 ms and 22.6 -> 16.5 ms.
+- **YOLOv8n is quantized by this compiler** (percentile ranges, 20 calibration
+  images) instead of an external QDQ model. No test set was left unused for
+  it: on the 451 dev images outside the QDQ model's calibration set it scores
+  -0.0027 AP against that model (95 % interval -0.0070 to +0.0020); the
+  MSE-range build, on 4,235 such test images, -0.0015 (-0.0025 to -0.0004).
 - **The open backend's ResNet18 is quantized by this compiler** (MSE ranges,
   20 ImageNet calibration images) instead of an external QDQ model calibrated
   on 200 Imagenette training images. On the 3,925 labelled Imagenette

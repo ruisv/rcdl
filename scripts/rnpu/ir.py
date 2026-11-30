@@ -56,6 +56,7 @@ class Graph:
         self.inputs = []
         self.outputs = []
         self.opset = 17
+        self.psa = set()  # psa_attention's views of one map
         self.ir_version = 8
 
     # -- structure ---------------------------------------------------------
@@ -714,6 +715,156 @@ def pixel_shuffle(g):
                  n.name + "/rows"),
             Node("ConvTranspose", [mid, wc], [y], dict(kernel_shape=[b, 1], strides=[b, 1], rnpu_copy=1),
                  n.name + "/cols")]
+
+
+def psa_attention(g):
+    """YOLO11 / YOLO26's attention over a map's pixels (PSA) as attention over
+    tokens, the form the planner takes to the NPU. There, one 1x1 convolution
+    makes Q, K and V of every head, the heads one after the other ([q k v] of
+    head 0, then of head 1); its output channels are reordered (its weights'
+    and bias' rows) to all heads' Q, all K, all V, so each is one run of
+    channels. Nothing else reads that output, and no activation follows, so
+    the values are the same. Runs before the calibration (the rewritten graph
+    is ONNX as it is). Returns how many it rewrote."""
+    done = 0
+    for sm in list(g.nodes):
+        if sm.op != "Softmax":
+            continue
+        prod = {o: n for n in g.nodes for o in n.outputs}
+        cons = {}
+        for n in g.nodes:
+            for i in n.inputs:
+                cons.setdefault(i, []).append(n)
+
+        def one(t, op):
+            c = cons.get(t, [])
+            return c[0] if len(c) == 1 and c[0].op == op and t not in g.outputs else None
+
+        def made(t, op):
+            n = prod.get(t)
+            return n if n is not None and n.op == op and len(cons.get(t, [])) == 1 and t not in g.outputs else None
+
+        s = g.shape.get(sm.inputs[0])
+        if not s or len(s) != 4 or s[0] != 1 or s[2] != s[3] or int(sm.attr("axis", -1)) % 4 != 3:
+            continue
+        def scaled(t):
+            """t = x * scalar or x / scalar: (x, [node], (op, constant))."""
+            n = made(t, "Mul") or made(t, "Div")
+            if n is None:
+                return t, [], None
+            k = next((i for i in n.inputs if i in g.consts and np.size(g.consts[i]) == 1), None)
+            u = next((i for i in n.inputs if i != k), None)
+            if k is None or u is None or (n.op == "Div" and n.inputs[1] != k):
+                return t, [], None
+            return u, [n], (n.op, k)
+
+        # (the scale on the scores, or on Q: YOLO11's and YOLO26's exports)
+        N = int(s[2])
+        t, sc, s1 = scaled(sm.inputs[0])
+        mm1 = made(t, "MatMul")
+        qt = made(mm1.inputs[0], "Transpose") if mm1 is not None else None
+        if qt is None or list(qt.attr("perm", [])) != [0, 1, 3, 2]:
+            continue
+        qs, sc2, s2 = scaled(qt.inputs[0])
+        scales = [i for i in (s2, s1) if i is not None]
+        sp = prod.get(qs)
+        pt = one(sm.outputs[0], "Transpose")
+        if sp is None or sp.op != "Split" or len(sp.outputs) != 3 or pt is None or \
+                list(pt.attr("perm", [])) != [0, 1, 3, 2]:
+            continue
+        mm2 = one(pt.outputs[0], "MatMul")
+        q, k, v = sp.outputs
+        if mm2 is None or mm2.inputs[0] != v or mm2.inputs[1] != pt.outputs[0] or qs != q or \
+                mm1.inputs[1] != k or any(len(cons.get(i, [])) != 1 for i in (q, k)) or \
+                any(i in g.outputs for i in (q, k, v)):
+            continue
+        rs, out = made(sp.inputs[0], "Reshape"), one(mm2.outputs[0], "Reshape")
+        conv = made(rs.inputs[0], "Conv") if rs is not None else None
+        if conv is None or out is None or int(sp.attr("axis", 0)) % 4 != 2:
+            continue
+        x, (H_, dq, dk, dv) = conv.outputs[0], (int(g.shape[q][1]),) + tuple(int(g.shape[i][2]) for i in (q, k, v))
+        xs, step = g.shape[x], dq + dk + dv
+        if len(xs) != 4 or xs[0] != 1 or list(g.shape[rs.outputs[0]]) != [1, H_, step, N] or \
+                xs[1] != H_ * step or xs[2] * xs[3] != N or dq != dk or int(conv.attr("group", 1)) != 1 or \
+                conv.inputs[1] not in g.consts or any(i and i not in g.consts for i in conv.inputs[2:]) or \
+                list(g.shape[out.outputs[0]]) != [1, H_ * dv, xs[2], xs[3]]:
+            continue
+        # V's other readers (the positional convolution's Reshape to a map)
+        pe = [n for n in cons[v] if n is not mm2]
+        if any(n.op != "Reshape" or list(g.shape[n.outputs[0]]) != list(g.shape[out.outputs[0]]) or
+               n.inputs[0] != v for n in pe):
+            continue
+        C, H, W = (int(i) for i in xs[1:])
+        order = np.array([h * step + a + j for a, d in ((0, dq), (dq, dk), (dq + dk, dv)) for h in range(H_)
+                          for j in range(d)])
+        base, nodes = x + "::psa", []
+
+        def const(tag, val):
+            nm = f"{base}/{tag}"
+            g.consts[nm] = np.asarray(val)
+            g.shape[nm], g.dtype[nm] = list(np.shape(val)), np.asarray(val).dtype
+            return nm
+
+        def node(op, ins, tag, shape, **attrs):
+            nm = f"{base}/{tag}"
+            nodes.append(Node(op, ins, [nm], attrs, f"{sm.name}/{tag}"))
+            g.shape[nm], g.dtype[nm] = list(shape), g.dtype[x]
+            return nm
+
+        def split(t, axis, sizes, tags, shapes):
+            outs = [f"{base}/{i}" for i in tags]
+            ins, attrs = [t], dict(axis=axis)
+            if g.opset >= 13:
+                ins.append(const(f"{tags[0]}_sizes", np.array(sizes, np.int64)))
+            else:
+                attrs["split"] = list(sizes)
+            nodes.append(Node("Split", ins, outs, attrs, f"{sm.name}/{tags[0]}_split"))
+            for o, sh in zip(outs, shapes):
+                g.shape[o], g.dtype[o] = list(sh), g.dtype[x]
+            return outs
+
+        # the convolution, its output channels in the new order
+        conv.inputs[1] = const("w", np.asarray(g.consts[conv.inputs[1]])[order])
+        if len(conv.inputs) > 2 and conv.inputs[2]:
+            conv.inputs[2] = const("b", np.asarray(g.consts[conv.inputs[2]])[order])
+        conv.outputs[0] = xn = base + "/qkv"
+        g.shape[xn], g.dtype[xn] = list(xs), g.dtype[x]
+        a, b = H_ * (dq + dk), H_ * dv
+        if pe:
+            vmap = split(xn, 1, [a, b], ["qk_map", "v_map"], [[1, a, H, W], [1, b, H, W]])[1]
+        tok = node("Transpose", [xn], "hwc", [1, H, W, C], perm=[0, 2, 3, 1])
+        tok = node("Reshape", [tok, const("s_tok", np.array([1, N, C], np.int64))], "tokens", [1, N, C])
+        parts = split(tok, 2, [H_ * dq, H_ * dk, H_ * dv], ["tq", "tk", "tv"],
+                      [[1, N, H_ * d] for d in (dq, dk, dv)])
+        hd = []
+        for tag, t_, d, perm in (("q", parts[0], dq, [0, 2, 1, 3]), ("k", parts[1], dk, [0, 2, 3, 1]),
+                                 ("v", parts[2], dv, [0, 2, 1, 3])):
+            r = node("Reshape", [t_, const(f"s_{tag}", np.array([1, N, H_, d], np.int64))], f"r{tag}", [1, N, H_, d])
+            full = [1, N, H_, d]
+            hd.append(node("Transpose", [r], f"h{tag}", [full[i] for i in perm], perm=perm))
+        score = node("MatMul", hd[:2], "scores", [1, H_, N, N])
+        for j, (sop, sk) in enumerate(scales):
+            score = node(sop, [score, sk], f"scaled{j}", [1, H_, N, N])
+        p = node("Softmax", [score], "p", [1, H_, N, N], axis=-1 if g.opset >= 13 else 3)
+        y = node("MatMul", [p, hd[2]], "y", [1, H_, N, dv])
+        y = node("Transpose", [y], "yt", [1, N, H_, dv], perm=[0, 2, 1, 3])
+        y = node("Reshape", [y, const("s_y", np.array([1, N, b], np.int64))], "merged", [1, N, b])
+        y = node("Reshape", [y, const("s_yh", np.array([1, H, W, b], np.int64))], "yhwc", [1, H, W, b])
+        o = out.outputs[0]
+        # (the same pixels as a map and as a row of tokens: one NPU tensor,
+        # which the planner takes from here)
+        g.psa |= {f"{base}/hwc", tok, y}
+        drop = [sm, mm1, qt, sp, pt, mm2, rs, out] + sc + sc2 + pe
+        nodes.append(Node("Transpose", [y], [o], dict(perm=[0, 3, 1, 2]), f"{sm.name}/chw"))
+        g.nodes = [n for n in g.nodes if not any(n is d for d in drop)] + nodes
+        for n in pe:  # (the positional convolution reads V's channels of the map)
+            for m in g.nodes:
+                m.inputs = [vmap if i == n.outputs[0] else i for i in m.inputs]
+        done += 1
+    if done:
+        g.toposort()  # (prune takes the nodes in order)
+        g.prune()
+    return done
 
 
 def _relu_twice(g):
