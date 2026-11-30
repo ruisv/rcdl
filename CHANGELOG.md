@@ -6,6 +6,28 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-11-30
+
+### Changed
+- **The conda packages no longer bring `librknnrt`.** Rockchip changed its
+  license with 2.5.0, and the new one does not clearly allow passing the
+  library on. RCDL now uses the board image's `librknnrt.so` (`/usr/lib`), or
+  one you put in the environment's `lib`; 2.3.2 or newer. A C++ application
+  built against the packages needs only the library, no longer Rockchip's
+  headers. An `import rcdl` that cannot find the library says where to get it.
+  See `docs/INSTALL.md`.
+- **Works with librknnrt 2.5.0.** The whole board suite passes on it
+  (RK3588S, driver 0.9.8, librga 1.10.6) as it does on 2.3.2, with the published
+  models, which stay 2.3.2 builds. `scripts/fetch_sdk.sh` now fetches the 2.5.0
+  headers by default. Converting YOLO26 or YOLOE with rknn-toolkit2 2.5.0 needs
+  a fusion rule turned off; `docs/INSTALL.md` has the line.
+
+### Fixed
+- **`TextToSpeech` looped forever on a NaN sample.** Its pause shortening
+  scanned for quiet samples with comparisons that a NaN fails both ways, so
+  it never moved past one. A sample that is not provably quiet now counts as
+  sound.
+
 ## [0.2.0] - 2026-11-26
 
 ### Added
