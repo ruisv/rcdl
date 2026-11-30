@@ -615,7 +615,9 @@ std::vector<float> scaleSilence(const std::vector<float>& pcm, int sample_rate, 
   out.reserve(scale < 1.0f ? n : static_cast<std::size_t>(n * scale));
   std::size_t i = 0, copied = 0;
   while (i < n) {
-    if (std::fabs(pcm[i]) > level) {
+    // (not provably silent, NaN included, is sound: a NaN sample must not
+    // stop the scan)
+    if (!(std::fabs(pcm[i]) <= level)) {
       ++i;
       continue;
     }
