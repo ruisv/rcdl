@@ -79,6 +79,23 @@ bool pinThread(const std::vector<int>& cpus, int tid = 0);
 void setSpin(bool on);
 bool spinWanted();
 
+/// Keeps the CPU that takes the NPU's interrupts out of its deep idle state
+/// while one of these exists (RCDL_NPU_KEEP_AWAKE=1, off otherwise): a thread
+/// of idle priority spins there, asleep between runs. An interrupt that finds
+/// that CPU asleep is served tens of microseconds late, and a model in many
+/// NPU segments waits for one after each: OSNet's 25 took 3.8 ms instead of
+/// 2.8 (RK3588S, performance governor).
+class KeepAwake {
+ public:
+  KeepAwake();
+  ~KeepAwake();
+  KeepAwake(const KeepAwake&) = delete;
+  KeepAwake& operator=(const KeepAwake&) = delete;
+
+ private:
+  bool on_ = false;
+};
+
 /// Runs fn(begin, end) over [0, n) in chunks on the worker threads.
 void parallelFor(int64_t n, const std::function<void(int64_t, int64_t)>& fn, int64_t min_chunk = 1);
 

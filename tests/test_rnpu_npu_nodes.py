@@ -127,3 +127,22 @@ def test_the_default_leaves_the_slower_forms_to_the_cpu(tmp_path, monkeypatch):
     m.graph.output.append(h.make_tensor_value_info("z", T.FLOAT, want.shape))
     _, text = _compile(m, tmp_path, x)
     assert "Round" in text.split("tensors;")[-1]
+
+
+@pytest.mark.parametrize("name", ["b_Max", "c_ConvTranspose_k4s2", "n_LRN", "f_Exp"])
+def test_keeping_the_interrupt_cpu_awake_changes_no_bit(name, tmp_path, monkeypatch):
+    case = next(t for t in CASES if t.name == name)
+    m, x = case.model()
+    want = ort.InferenceSession(m.SerializeToString(), providers=["CPUExecutionProvider"]).run(None, {"x": x})[0]
+    del m.graph.output[:]
+    m.graph.output.append(h.make_tensor_value_info("z", T.FLOAT, want.shape))
+    r, _ = _compile(m, tmp_path, x)
+    np.save(tmp_path / "x.npy", np.ascontiguousarray(x, np.float32))
+    out = {}
+    for v in ("0", "1"):
+        env = dict(os.environ, RCDL_NPU_KEEP_AWAKE=v)
+        p = subprocess.run([str(RUN), str(r), "--core", "0", "--repeat", "5", "--out", str(tmp_path / f"o{v}"),
+                            str(tmp_path / "x.npy")], capture_output=True, text=True, timeout=60, env=env)
+        assert p.returncode == 0, p.stderr[-300:]
+        out[v] = np.load(tmp_path / f"o{v}0.npy")
+    assert np.array_equal(out["0"], out["1"])

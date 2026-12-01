@@ -1257,6 +1257,7 @@ void Model::run() {
       if (spin) cpu::setSpin(false);
     }
   } clamp;
+  const cpu::KeepAwake awake;
   const double t0 = nowUs();
   for (const Impl::In& in : p.ins)  // what was written in place
     if (p.npu[size_t(in.tensor)].raw) p.bufs[size_t(in.tensor)]->syncToDevice();

@@ -6,6 +6,7 @@
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -450,6 +451,102 @@ bool spinWanted() {
     return !(e && std::string(e) == "0");
   }();
   return v;
+}
+
+namespace {
+
+/// The CPU that takes the NPU's interrupts: the busiest one of the lines
+/// of /proc/interrupts that name it, 0 where that cannot be read.
+int npuInterruptCpu() {
+#if defined(__linux__)
+  std::FILE* f = std::fopen("/proc/interrupts", "re");
+  if (!f) return 0;
+  char line[4096];
+  long long best = -1;
+  int cpu = 0;
+  while (std::fgets(line, sizeof(line), f)) {
+    if (!std::strstr(line, ".npu")) continue;
+    const char* q = std::strchr(line, ':');
+    if (!q) continue;
+    ++q;
+    for (int c = 0; c < 64; ++c) {
+      char* e = nullptr;
+      const long long v = std::strtoll(q, &e, 10);
+      if (e == q) break;
+      if (v > best) best = v, cpu = c;
+      q = e;
+    }
+  }
+  std::fclose(f);
+  return cpu;
+#else
+  return 0;
+#endif
+}
+
+/// The thread KeepAwake keeps: parked until a run begins, spinning while one
+/// goes on and for a short while after (a run right behind it needs no wake).
+struct AwakeThread {
+  std::atomic<int> active{0};
+  std::mutex m;
+  std::condition_variable cv;
+
+  AwakeThread() {
+    std::thread([this] {
+      const int cpu = npuInterruptCpu();
+      pinThread({cpu});
+#if defined(__linux__)
+      sched_param sp{};
+      sched_setscheduler(0, SCHED_IDLE, &sp);
+#endif
+      for (;;) {
+        {
+          std::unique_lock<std::mutex> lk(m);
+          cv.wait(lk, [this] { return active.load(std::memory_order_relaxed) > 0; });
+        }
+        auto until = std::chrono::steady_clock::now();
+        for (;;) {
+          for (int i = 0; i < 64; ++i) {
+#if defined(__aarch64__)
+            __asm__ __volatile__("yield");
+#endif
+          }
+          const auto now = std::chrono::steady_clock::now();
+          if (active.load(std::memory_order_relaxed) > 0) until = now + std::chrono::milliseconds(2);
+          else if (now >= until) break;
+        }
+      }
+    }).detach();
+  }
+  void enter() {
+    if (active.fetch_add(1, std::memory_order_relaxed) == 0) {
+      { std::lock_guard<std::mutex> lk(m); }
+      cv.notify_one();
+    }
+  }
+  void leave() { active.fetch_sub(1, std::memory_order_relaxed); }
+};
+
+AwakeThread& awake() {
+  static AwakeThread* t = new AwakeThread();  // (as long as the process: the thread may outlive any static)
+  return *t;
+}
+
+}  // namespace
+
+KeepAwake::KeepAwake() {
+  static const bool wanted = [] {
+    const char* e = std::getenv("RCDL_NPU_KEEP_AWAKE");
+    return e && std::string(e) != "0" && *e;
+  }();
+  if (wanted) {
+    awake().enter();
+    on_ = true;
+  }
+}
+
+KeepAwake::~KeepAwake() {
+  if (on_) awake().leave();
 }
 
 void parallelFor(int64_t n, const std::function<void(int64_t, int64_t)>& fn, int64_t min_chunk) {
