@@ -744,8 +744,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Min of two maps, Where, Mod, reductions, Trilu, a softmax over channels, the
   elementwise functions in a table, and more. A rewriting is kept only if the
   NPU takes all of it and nothing that ran there moves to the CPU. By default
-  those that are not slower than the CPU's own operator (measured over maps of
-  40 to 160 pixels a side, RK3588S); `RNPU_LEGAL=all` also takes the slower ones
+  those that take at most a tenth longer than the CPU's own operator (measured
+  over maps of 40 to 160 pixels a side, RK3588S); `RNPU_LEGAL=all` also takes the slower ones
   and `0` none. Of 463 models of one operator with random shapes and parameters
   (101 operators), 299 ran wholly on the NPU and were right by default, 376 with
   all; 124 cases are kept in `tests/test_rnpu_npu_nodes.py`.
