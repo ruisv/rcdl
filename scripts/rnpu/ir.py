@@ -814,7 +814,7 @@ def split_pools(g):
 
 
 def pixel_shuffle(g):
-    """DepthToSpace (4-D, block b in 2..8) as two transposed convolutions of
+    """DepthToSpace (4-D, block b 2, 4 or 8) as two transposed convolutions of
     one axis each, kernel == stride == b, weights 0 / 1: along the row (C to
     C / b channels, W b times), then down the columns (to C / b^2, H b
     times). The NPU's DECONV mode costs as a convolution over its output:
@@ -828,7 +828,7 @@ def pixel_shuffle(g):
         x, y = n.inputs[0], n.outputs[0]
         s = g.shape.get(x)
         b, mode = int(n.attr("blocksize", 0)), n.attr("mode", "DCR")
-        if not s or len(s) != 4 or s[0] != 1 or not 2 <= b <= 8 or s[1] % (b * b) or mode not in ("CRD", "DCR"):
+        if not s or len(s) != 4 or s[0] != 1 or b not in (2, 4, 8) or s[1] % (b * b) or mode not in ("CRD", "DCR"):
             continue
         C, H, W = s[1:]
         O = C // (b * b)

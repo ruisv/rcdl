@@ -24,6 +24,9 @@ from .ir import die
 ACT_NONE, ACT_RELU, ACT_SIGMOID, ACT_SILU = 0, 1, 2, 3
 ACT_HARDSWISH, ACT_HARDSIGMOID, ACT_LEAKY, ACT_GELU, ACT_TANH, ACT_MISH, ACT_ELU, ACT_CLIP, ACT_EXP = \
     4, 5, 6, 7, 8, 9, 10, 11, 12
+# The deconvolution mode's strides: at any other it inserts no zeros, as if
+# at 1 (3, 5, 6 and 7 measured: another result, no error).
+_DECONV_STRIDES = (2, 4, 8)
 ACT_TABLE = 13  # any function, by its values at the table's points
 
 # Elementwise operators a table chain may hold (table_chain): unary ones, and
@@ -839,7 +842,7 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
             pads = list(n.attr("pads", [0, 0]))
             atoms = -(-C // (8 if fp16 else 16))
             atoms += atoms % 4 == 3
-            if n.attr("group", 1) == 1 and 2 <= st[0] <= 8 and st[0] <= k <= 16 and max(pads) < k and \
+            if n.attr("group", 1) == 1 and st[0] in _DECONV_STRIDES and st[0] <= k <= 16 and max(pads) < k and \
                     not any(n.attr("output_padding", [0])) and list(n.attr("dilations", [1])) == [1] and \
                     n.attr("auto_pad", "NOTSET") in ("NOTSET", "VALID") and not n.attr("output_shape", None) and \
                     (C >= 2 or fp16) and -(-W * atoms // 4) <= 2048 and fits_cbuf(C, W, 1, k, 1, O, fp16, False):
@@ -861,9 +864,9 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
             atoms += atoms % 4 == 3
             # (or along one axis, kernel == stride on it and 1 on the other:
             # a pixel shuffle's halves, pixel_shuffle)
-            sq = kh == kw == st[0] == st[1] and 2 <= kh <= 8
-            row = kh == st[0] == 1 and kw == st[1] and 2 <= kw <= 8
-            col = kw == st[1] == 1 and kh == st[0] and 2 <= kh <= 8
+            sq = kh == kw == st[0] == st[1] and kh in _DECONV_STRIDES
+            row = kh == st[0] == 1 and kw == st[1] and kw in _DECONV_STRIDES
+            col = kw == st[1] == 1 and kh == st[0] and kh in _DECONV_STRIDES
             if n.attr("group", 1) == 1 and (sq or row or col) and \
                     not any(n.attr("pads", [0, 0, 0, 0])) and not any(n.attr("output_padding", [0, 0])) and \
                     list(n.attr("dilations", [1, 1])) == [1, 1] and \
