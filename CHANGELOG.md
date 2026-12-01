@@ -737,6 +737,15 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   core, RK3588S, fixed clocks: Paraformer's encoder 434.8 -> 377.0 ms and
   decoder 62.9 -> 55.6, SigLIP 124.3 -> 90.9. The outputs' cosine to the float
   model is unchanged (SigLIP 0.999955 -> 0.999951).
+- **Open NPU backend: linear layers that onnxsim wrote as Gemms are linear
+  layers on the tokens again** (fp16 builds): the activation is fused, a wide
+  layer's weights are split, and nothing goes to the CPU between. Vocos 20.1 to
+  12.6 ms, Matcha's decoder 73.7 to 67.9 (RK3588S).
+- **`RCDL_NPU_KEEP_AWAKE=1`**: a thread of idle priority keeps the CPU that takes
+  the NPU's interrupts from its deep idle state while a model runs. Models in
+  many NPU segments wait for an interrupt after each: the keyword spotter 8.6 to
+  5.9 ms, OSNet 3.9 to 2.9 (medians, RK3588S, performance governor). Off by
+  default: it takes a CPU's idle time while a model runs.
 - **fp16 on the open backend: operators the NPU has no unit for, written with
   the ones it has.** Dilated and grouped convolutions, transposed ones of any
   kernel at strides of 1, 2, 4 and 8, padded average pools, linear Resizes by 2,
