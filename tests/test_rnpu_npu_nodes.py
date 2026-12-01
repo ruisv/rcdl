@@ -24,7 +24,12 @@ if not RUN.exists() or platform.machine() != "aarch64" or sys.platform != "linux
     pytest.skip("no build/npu_run on the board", allow_module_level=True)
 from onnx import TensorProto as T, helper as h, numpy_helper as nh, save  # noqa: E402
 
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import rnpu.__main__ as compiler  # noqa: E402
+from rnpu_cases import CASES  # noqa: E402
+
+# Conversions and layouts, not work.
+FREE = {"CpuToNpu", "NpuToCpu", "Preprocess", "Cast", "Reshape", "Identity", "Transpose"}
 
 
 def _compile(model, d, x):
@@ -74,3 +79,51 @@ def test_depth_to_space(b, tmp_path):
     c = 4 * b * b
     _check([h.make_node("DepthToSpace", ["x"], ["y"], blocksize=b, mode="CRD")], [], [1, c, 8, 8], [1, 4, 8 * b, 8 * b],
            tmp_path)
+
+
+@pytest.mark.parametrize("case", CASES, ids=[t.name for t in CASES])
+def test_an_operator_between_convolutions(case, tmp_path, monkeypatch):
+    """Right, and (but for `npu=False`) without a step on the CPU: with every
+    form the NPU can run, the slower ones too."""
+    monkeypatch.setenv("RNPU_LEGAL", "all")
+    m, x = case.model()
+    want = ort.InferenceSession(m.SerializeToString(), providers=["CPUExecutionProvider"]).run(None, {"x": x})[0]
+    del m.graph.output[:]
+    m.graph.output.append(h.make_tensor_value_info("z", T.FLOAT, want.shape))
+    r, text = _compile(m, tmp_path, x)
+    np.save(tmp_path / "x.npy", np.ascontiguousarray(x, np.float32))
+    p = subprocess.run([str(RUN), str(r), "--core", "0", "--out", str(tmp_path / "o"), str(tmp_path / "x.npy")],
+                       capture_output=True, text=True, timeout=60)
+    assert p.returncode == 0, p.stderr[-300:]
+    got = np.load(tmp_path / "o0.npy").reshape(want.shape).astype(np.float64)
+    amp = max(float(np.abs(want).max()), 1e-6)
+    bad = np.abs(got - want) > 1e-2 * np.abs(want) + 2e-3 * amp
+    assert not bad.any(), f"{bad.sum()} of {bad.size} off, the worst by {np.abs(got - want).max()} of {amp}"
+    left = {w.split(":")[0] for w in text.split("tensors;")[-1].split()} - FREE
+    left = {o for o in left if not o.startswith("Npu")}
+    assert not left or not case.npu, f"on the CPU: {left}"
+
+
+@pytest.mark.parametrize("name", ["b_Max", "c_Conv_d2", "c_Conv_g4", "c_ConvTranspose_k4s2", "c_AveragePool_excl",
+                                  "n_LRN", "s_Pad_edge", "s_SpaceToDepth", "f_Exp"])
+def test_the_default_keeps_the_faster_forms(name, tmp_path, monkeypatch):
+    monkeypatch.delenv("RNPU_LEGAL", raising=False)
+    case = next(t for t in CASES if t.name == name)
+    m, x = case.model()
+    want = ort.InferenceSession(m.SerializeToString(), providers=["CPUExecutionProvider"]).run(None, {"x": x})[0]
+    del m.graph.output[:]
+    m.graph.output.append(h.make_tensor_value_info("z", T.FLOAT, want.shape))
+    _, text = _compile(m, tmp_path, x)
+    left = {w.split(":")[0] for w in text.split("tensors;")[-1].split()} - FREE
+    assert all(o.startswith("Npu") for o in left), left
+
+
+def test_the_default_leaves_the_slower_forms_to_the_cpu(tmp_path, monkeypatch):
+    monkeypatch.delenv("RNPU_LEGAL", raising=False)
+    case = next(t for t in CASES if t.name == "d_Round")
+    m, x = case.model()
+    want = ort.InferenceSession(m.SerializeToString(), providers=["CPUExecutionProvider"]).run(None, {"x": x})[0]
+    del m.graph.output[:]
+    m.graph.output.append(h.make_tensor_value_info("z", T.FLOAT, want.shape))
+    _, text = _compile(m, tmp_path, x)
+    assert "Round" in text.split("tensors;")[-1]

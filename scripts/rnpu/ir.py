@@ -139,7 +139,8 @@ class Graph:
 
 
 def _onnx_attrs(attrs):
-    return {k: numpy_helper.from_array(v) if isinstance(v, np.ndarray) else v for k, v in attrs.items()}
+    return {k: numpy_helper.from_array(v) if isinstance(v, np.ndarray) else v for k, v in attrs.items()
+            if not k.startswith("rnpu_")}
 
 
 # ONNX operators that are functions of others and that neither the planner nor
