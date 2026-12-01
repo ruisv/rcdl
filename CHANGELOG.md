@@ -737,6 +737,15 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   core, RK3588S, fixed clocks: Paraformer's encoder 434.8 -> 377.0 ms and
   decoder 62.9 -> 55.6, SigLIP 124.3 -> 90.9. The outputs' cosine to the float
   model is unchanged (SigLIP 0.999955 -> 0.999951).
+- **The open backend runs 129 of the 172 operators ONNX's own node tests cover
+  in full, and 1307 of the 1488 tests that apply** (91 and 783 before), on its
+  CPU kernels. Operators the standard defines by others (Attention,
+  RMSNormalization, RotaryEmbedding, GroupNormalization, the losses, ...) are
+  expanded; new are TopK, ScatterElements, ScatterND, GatherND, OneHot, Einsum,
+  LRN, CumProd, Det, ReverseSequence, MaxUnpool, BitShift and the bitwise ones,
+  QuantizeLinear and DequantizeLinear as operators of their own, the integer
+  convolutions and products, pooling over three dimensions and Sum, Max, Min and
+  Mean of any number of inputs. `tests/test_rnpu_onnx_nodes.py` keeps them so.
 - **A Pad by nothing is dropped, and an elementwise operator after an int8
   tensor is looked up** (open backend). torch exports an AveragePool with a Pad
   of no rows or columns: OSNet had two, copied on the CPU and cutting the NPU's
@@ -787,6 +796,15 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   from the same ONNX. Differences this small are not a gain.
 
 ### Fixed
+- **Open NPU backend: results that were wrong without a word.** The standard's
+  tests found: a 4-D input with a batch above one had only its first image
+  converted; an LSTM, GRU or RNN whose first output is left out wrote past the
+  one value it was given; attributes that were ignored (IsInf's directions, a
+  ConvTranspose's output shape, an LSTM's peepholes and sequence lengths,
+  SpaceToDepth's CRD mode, Upsample's floor, a Resize's antialiasing, a
+  BatchNormalization's training mode); integers divided as floats; and a
+  QuantizeLinear or DequantizeLinear on its own taken for a mark and dropped.
+  Each is computed now or refused.
 - **Open NPU backend: running models left other programs without room for
   a big buffer.** A model made hundreds of NPU buffers of at most 128 KB, whose
   addresses the kernel keeps for reuse after they are freed. The vendor driver
