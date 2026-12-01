@@ -1304,6 +1304,58 @@ def large_negative_scores(g, vals, big):
     return safe
 
 
+def gemm_on_tokens(g):
+    """Reshape [1, M, K] to [M, K], Gemm by a constant, Reshape back to
+    [1, M, N] (what onnxsim makes of a MatMul and an Add on tokens): the linear
+    layer again, on the tokens themselves. Its activation then follows it, its
+    weights can be split (split_wide_linear) and no Reshape sits between. The
+    same numbers; returns how many it rewrote."""
+    done = 0
+    prod = g.producers()
+    cons = g.consumers()
+    for n in list(g.nodes):
+        if n.op != "Gemm" or len(n.inputs) < 2 or n.attr("transA", 0) or n.attr("alpha", 1.0) != 1.0 or \
+                n.attr("beta", 1.0) != 1.0 or n.inputs[1] not in g.consts or n.inputs[0] in g.consts or \
+                (len(n.inputs) > 2 and n.inputs[2] and n.inputs[2] not in g.consts):
+            continue
+        pre, post = prod.get(n.inputs[0]), cons.get(n.outputs[0], [])
+        if pre is None or pre.op != "Reshape" or len(cons.get(n.inputs[0], [])) != 1 or len(post) != 1 or \
+                post[0].op != "Reshape" or n.inputs[0] in g.outputs or n.outputs[0] in g.outputs:
+            continue
+        x, y = pre.inputs[0], post[0].outputs[0]
+        xs, ys = g.shape.get(x), g.shape.get(y)
+        W = np.asarray(g.consts[n.inputs[1]])
+        K, N = (W.shape[1], W.shape[0]) if n.attr("transB", 0) else W.shape
+        if not xs or not ys or len(xs) != 3 or len(ys) != 3 or xs[0] != 1 or ys[0] != 1 or xs[1] != ys[1] or \
+                xs[2] != K or ys[2] != N or g.shape[n.inputs[0]] != [xs[1], K] or g.shape[n.outputs[0]] != [xs[1], N]:
+            continue
+        b = np.asarray(g.consts[n.inputs[2]]) if len(n.inputs) > 2 and n.inputs[2] else None
+        if b is not None and b.size not in (1, N):
+            continue
+        wn = y + "::linear_w"
+        g.consts[wn] = np.ascontiguousarray(W.T if n.attr("transB", 0) else W)
+        g.shape[wn], g.dtype[wn] = [K, N], W.dtype
+        new = []
+        if b is None:
+            new.append(Node("MatMul", [x, wn], [y], {}, n.name + "/linear"))
+        else:
+            bn, t = y + "::linear_b", y + "::linear"
+            g.consts[bn] = np.broadcast_to(b.reshape(-1), (N,)).astype(W.dtype).copy()
+            g.shape[bn], g.dtype[bn] = [N], W.dtype
+            g.shape[t], g.dtype[t] = list(ys), g.dtype.get(y, W.dtype)
+            new += [Node("MatMul", [x, wn], [t], {}, n.name + "/linear"), Node("Add", [t, bn], [y], {}, n.name + "/bias")]
+        i = g.nodes.index(n)
+        drop = {id(pre), id(n), id(post[0])}
+        g.nodes[i:i + 1] = new
+        g.nodes = [m for m in g.nodes if id(m) not in drop]
+        done += 1
+        prod, cons = g.producers(), g.consumers()
+    if done:
+        g.toposort()
+        g.prune()
+    return done
+
+
 def split_wide_linear(g, width=512, at_least=1536):
     """A MatMul by a constant of K >= at_least rows, on token sequences, as
     MatMuls of `width` columns of the input each, their results added (an Add
