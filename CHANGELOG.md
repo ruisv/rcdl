@@ -737,6 +737,13 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   core, RK3588S, fixed clocks: Paraformer's encoder 434.8 -> 377.0 ms and
   decoder 62.9 -> 55.6, SigLIP 124.3 -> 90.9. The outputs' cosine to the float
   model is unchanged (SigLIP 0.999955 -> 0.999951).
+- **A Pad by nothing is dropped, and an elementwise operator after an int8
+  tensor is looked up** (open backend). torch exports an AveragePool with a Pad
+  of no rows or columns: OSNet had two, copied on the CPU and cutting the NPU's
+  segments there (5.16 -> 2.92 ms, the same bits). A one-input operator (Sigmoid,
+  HardSigmoid, ...) that alone reads an int8 tensor converted for the CPU is a
+  table of its 256 values, looked up as the tensor comes over, the same bits;
+  `RCDL_NPU_NO_TABLE=1` turns it off.
 - **Attention's K and V reach the NPU without a pass through floats.** The
   open backend read them as the CPU's floats, converted from the NPU's fp16 and
   back, to write them as a convolution's weights. A K or V that only the NPU

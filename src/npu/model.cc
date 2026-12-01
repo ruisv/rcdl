@@ -126,6 +126,8 @@ struct Model::Impl {
     std::vector<int> dyn_from;          // ... and the NPU tensors they are read from (directly)
     int from_npu = -1;                  // a NpuToCpu step's NPU tensor, and whether it is whole and in rows
     cpu::Tensor* to_cpu = nullptr;
+    int int8_npu = -1;                  // a NpuToCpu step of a whole int8 tensor, one step for all channels
+    const mpack::Value* node = nullptr;  // a CPU step's node (while the model loads)
     std::unique_ptr<Program> prog;
     double us = 0;
     double dyn_us = 0;  // of `us`: repacking the run-time weights on the CPU
@@ -222,6 +224,67 @@ struct Model::Impl {
     }, 4096);
     L.conv->syncWeights();
     if (L.dyn_b >= 0) loadDynBias(L);
+  }
+
+  // An elementwise operator of one input right after an int8 NpuToCpu, the only
+  // reader of its result: a table of its 256 values, looked up as the tensor
+  // comes over (the same floats, its kernel computed the table).
+  void tabulateUnary() {
+    if (std::getenv("RCDL_NPU_NO_TABLE") || std::getenv("RCDL_NPU_DUMP") || std::getenv("RCDL_NPU_POISON")) return;
+    static const char* const kOps[] = {"Sigmoid", "HardSigmoid", "HardSwish", "Relu", "LeakyRelu", "Tanh", "Exp",
+                                       "Log", "Sqrt", "Abs", "Neg", "Elu", "Softplus", "Mish", "Gelu", "Clip"};
+    for (size_t i = 0; i + 1 < steps.size(); ++i) {
+      Step& c = steps[i];
+      if (c.int8_npu < 0 || c.out.size() != 1) continue;
+      cpu::Tensor* y = c.out[0];
+      const int yi = int(y - cpu.data());
+      if (std::find(outs.begin(), outs.end(), yi) != outs.end()) continue;
+      Step* u = nullptr;
+      int readers = 0;
+      for (Step& s : steps) {
+        readers += int(std::count(s.in.begin(), s.in.end(), y));
+        if (std::find(s.in.begin(), s.in.end(), y) != s.in.end()) u = &s;
+      }
+      for (const NpuOp& o : ops) readers += o.dyn_w == yi || o.dyn_b == yi;
+      // (the very next step: the result's block of the CPU tensors' arena is
+      // its own only from that step on)
+      if (readers != 1 || u != &steps[i + 1] || !u->node || u->in.size() != 1 || u->out.size() != 1) continue;
+      const std::string op = (*u->node)["op"].asStr();
+      if (std::none_of(std::begin(kOps), std::end(kOps), [&](const char* k) { return op == k; })) continue;
+      cpu::Tensor* z = u->out[0];
+      if (z->numel() != y->numel() || (op == "Clip" && (*u->node)["in"].list.size() != 1)) continue;
+      // the operator over every int8 value, by its own kernel
+      const NpuTensor& T = npu[size_t(c.int8_npu)];
+      cpu::Tensor tx, ty;
+      tx.shape = ty.shape = {1, 256};
+      tx.data.resize(256);
+      ty.data.resize(256);
+      for (int q = -128; q < 128; ++q) tx.data[size_t(q + 128)] = float(q - (T.q.zero_point - 128)) * T.q.scale;
+      cpu::build(*u->node, {&tx}, {&ty})();
+      const std::vector<float> tab = ty.data;
+      Buffer* b = buf(c.int8_npu);
+      const size_t off = offsetBytes(c.int8_npu);
+      const size_t HW = size_t(T.h) * T.w, C = size_t(T.c), G = (C + 15) / 16, nb = (HW + 1023) / 1024;
+      c.kernel = [=] {
+        b->syncFromDevice();
+        const int8_t* raw = b->as<const int8_t>() + off;
+        float* Z = z->ptr();
+        cpu::parallelFor(int64_t(G) * int64_t(nb), [&](int64_t a, int64_t e) {
+          for (int64_t k = a; k < e; ++k) {
+            const size_t g = size_t(k) / nb, k0 = (size_t(k) % nb) * 1024, k1 = std::min(HW, k0 + 1024);
+            const int n = int(std::min<size_t>(16, C - g * 16));
+            const int8_t* r = raw + g * HW * 16;
+            for (int j = 0; j < n; ++j) {
+              float* d = Z + (g * 16 + size_t(j)) * HW;
+              for (size_t p = k0; p < k1; ++p) d[p] = tab[size_t(int(r[p * 16 + size_t(j)]) + 128)];
+            }
+          }
+        }, 4);
+      };
+      c.what += " (with its " + op + ")";
+      u->kernel = [] {};
+      u->what += " (looked up)";
+    }
   }
 
   // Which run-time weights read the NPU's tensor itself: those whose CPU tensor
@@ -1064,6 +1127,8 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
     if (!nv["out"].list.empty()) s.what += " -> " + T[size_t(nv["out"][0].asInt())]["name"].asStr();
     s.in = in;
     s.out = out;
+    s.node = &nv;
+    s.out = out;
     try {
       if (op == "NpuToCpu")
         {
@@ -1074,6 +1139,9 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
             s.from_npu = int(nv["in"][0].asInt());
             s.to_cpu = out.at(0);
           }
+          if (nv.getInt("rows", 0) == 0 && nv.getInt("at", -1) < 0 && !nv.has("pc_scale") &&
+              !p.npu[size_t(nv["in"][0].asInt())].f16)
+            s.int8_npu = int(nv["in"][0].asInt());
         }
       else if (op == "CpuToNpu")
         s.kernel = p.cpuToNpu(in.at(0), int(nv["out"][0].asInt()), nv.getInt("rows", 0) != 0, long(nv.getInt("at", -1)));
@@ -1096,6 +1164,7 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
     if (s.ops.size() == 1) s.what += ": " + p.ops[size_t(s.ops[0])].what;
   }
   p.directDynWeights();
+  p.tabulateUnary();
 }
 
 Model::~Model() = default;
