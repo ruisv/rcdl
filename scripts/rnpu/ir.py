@@ -1418,10 +1418,27 @@ def canonical_deconv(g):
         n.attrs.update(pads=lo + hi, output_padding=[int(v) for v in op])
 
 
+def drop_noop_pads(g):
+    """A Pad by nothing is its input (torch's AveragePool2d with
+    count_include_pad exports one): it stays a copy on the CPU otherwise, and
+    cuts the NPU's segment there."""
+    for n in list(g.nodes):
+        if n.op != "Pad":
+            continue
+        pads = n.attr("pads") if n.attr("pads") is not None else \
+            (g.consts.get(n.inputs[1]) if len(n.inputs) > 1 else None)
+        if pads is None or any(int(v) for v in np.asarray(pads).reshape(-1)) or n.outputs[0] in g.outputs or \
+                (len(n.inputs) > 3 and n.inputs[3]):
+            continue
+        g.rename(n.outputs[0], n.inputs[0])
+        g.nodes = [x for x in g.nodes if x is not n]
+
+
 def simplify(g):
     refuse(g)
     canonical_deconv(g)
     fold(g)
+    drop_noop_pads(g)
     fold_batchnorm(g)
     fold_affine(g)
     fold_pad_into_conv(g)
