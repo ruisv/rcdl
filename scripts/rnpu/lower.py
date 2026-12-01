@@ -328,7 +328,7 @@ def cpu_node(em, n):
         if ctm == "tf_crop_and_resize":
             die(f"{n.name}: Resize with tf_crop_and_resize")
         return em.node("Resize", ins[:1], outs, scales=[float(v) for v in scales], mode=mode,
-                       ctm=ctm, nearest=n.attr("nearest_mode", "round_prefer_floor"),
+                       ctm=ctm, nearest="floor" if op == "Upsample" else n.attr("nearest_mode", "round_prefer_floor"),
                        cubic_a=float(n.attr("cubic_coeff_a", -0.75)), exclude_outside=int(n.attr("exclude_outside", 0)))
     if op in ("DepthToSpace", "SpaceToDepth"):
         return em.node(op, ins, outs, blocksize=int(n.attr("blocksize")), mode=n.attr("mode", "DCR"))
