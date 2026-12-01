@@ -48,6 +48,14 @@ class Emitter:
         return self.ids[name]
 
     def node(self, op, inputs, outputs, **attrs):
+        # An output the model leaves out has no tensor: none at the end, and no
+        # kernel is given one it would write past (an LSTM whose Y nobody asked
+        # for got one float, and wrote the sequence there).
+        outputs = list(outputs)
+        while outputs and not outputs[-1]:
+            outputs.pop()
+        if not all(outputs):
+            die(f"{op}: an output left out before another")
         self.nodes.append({"op": op, "in": [self.tensor(i) if i else -1 for i in inputs],
                            "out": [self.tensor(o) for o in outputs], **attrs})
 
@@ -347,6 +355,13 @@ def cpu_node(em, n):
             T_ = int(g.shape[x][0])
             if ins[4] not in g.consts or any(int(v) != T_ for v in np.asarray(g.consts[ins[4]]).reshape(-1)):
                 die(f"{n.name}: sequences of different lengths")
+        D_ = 2 if n.attr("direction", "forward") == "bidirectional" else 1
+        T_, B_, H_ = int(g.shape[x][0]), int(g.shape[x][1]), int(n.attr("hidden_size"))
+        outs = list(outs)
+        for j, sh in enumerate(([T_, D_, B_, H_], [D_, B_, H_], [D_, B_, H_])):
+            if j < len(outs) and not outs[j]:  # (left out: the kernel still writes it)
+                outs[j] = f"{n.name or op}:{next(o for o in outs if o)}:out{j}"
+                g.shape[outs[j]], g.dtype[outs[j]] = sh, np.dtype(np.float32)
         return em.node(op, ins, outs, hidden=int(n.attr("hidden_size")), direction=n.attr("direction", "forward"),
                        linear_before_reset=int(n.attr("linear_before_reset", 0)),
                        layout=int(n.attr("layout", 0)), activations=list(acts) if acts else [])
