@@ -737,6 +737,18 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   core, RK3588S, fixed clocks: Paraformer's encoder 434.8 -> 377.0 ms and
   decoder 62.9 -> 55.6, SigLIP 124.3 -> 90.9. The outputs' cosine to the float
   model is unchanged (SigLIP 0.999955 -> 0.999951).
+- **fp16 on the open backend: operators the NPU has no unit for, written with
+  the ones it has.** Dilated and grouped convolutions, transposed ones of any
+  kernel at strides of 1, 2, 4 and 8, padded average pools, linear Resizes by 2,
+  Pads of edges and reflections, slices along rows and columns, LRN, a Max or
+  Min of two maps, Where, Mod, reductions, Trilu, a softmax over channels, the
+  elementwise functions in a table, and more. A rewriting is kept only if the
+  NPU takes all of it and nothing that ran there moves to the CPU. By default
+  those that are not slower than the CPU's own operator (measured over maps of
+  40 to 160 pixels a side, RK3588S); `RNPU_LEGAL=all` also takes the slower ones
+  and `0` none. Of 463 models of one operator with random shapes and parameters
+  (101 operators), 299 ran wholly on the NPU and were right by default, 376 with
+  all; 124 cases are kept in `tests/test_rnpu_npu_nodes.py`.
 - **The open backend runs 129 of the 172 operators ONNX's own node tests cover
   in full, and 1307 of the 1488 tests that apply** (91 and 783 before), on its
   CPU kernels. Operators the standard defines by others (Attention,
@@ -796,6 +808,15 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   from the same ONNX. Differences this small are not a gain.
 
 ### Fixed
+- **Open NPU backend: a ConvTranspose or DepthToSpace of a kernel and stride of
+  3, 5, 6 or 7 computed another result.** The NPU's deconvolution mode takes
+  strides of 2, 4 and 8 and treats any other as 1, without an error: the planner
+  leaves those to the CPU and the runtime refuses them (a pixel shuffle by 3
+  among them).
+- **Open NPU backend: a Transpose of a map or of tokens that a convolution or a
+  linear layer reads the other way round was refused at run time.**
+- **Open NPU backend: an fp16 softmax over the channels of more than 2047
+  pixels compiled, and the run refused it;** it stays on the CPU.
 - **Open NPU backend: results that were wrong without a word.** The standard's
   tests found: a 4-D input with a batch above one had only its first image
   converted; an LSTM, GRU or RNN whose first output is left out wrote past the
