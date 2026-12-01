@@ -13,6 +13,7 @@ NPU tensors are NCHW with N = 1 (a [1, C] tensor is C x 1 x 1), stored as
 [C/16][H][W][16] int8 with a per-tensor scale and zero point.
 """
 import collections
+import math
 import os
 
 import numpy as np
@@ -24,6 +25,9 @@ from .ir import die
 ACT_NONE, ACT_RELU, ACT_SIGMOID, ACT_SILU = 0, 1, 2, 3
 ACT_HARDSWISH, ACT_HARDSIGMOID, ACT_LEAKY, ACT_GELU, ACT_TANH, ACT_MISH, ACT_ELU, ACT_CLIP, ACT_EXP = \
     4, 5, 6, 7, 8, 9, 10, 11, 12
+# The deconvolution mode's strides: at any other it inserts no zeros, as if
+# at 1 (3, 5, 6 and 7 measured: another result, no error).
+_DECONV_STRIDES = (2, 4, 8)
 ACT_TABLE = 13  # any function, by its values at the table's points
 
 # Elementwise operators a table chain may hold (table_chain): unary ones, and
@@ -33,6 +37,16 @@ _TABLE_UNARY = {
     "Cos": np.cos, "Tanh": np.tanh, "Sigmoid": lambda v: 1.0 / (1.0 + np.exp(-v)),
     "Softplus": lambda v: np.logaddexp(0.0, v), "Sqrt": np.sqrt, "Reciprocal": lambda v: 1.0 / v, "Log": np.log,
 }
+# With attributes of their own, or not among a chain's: each a table by itself.
+_TABLE_ALONE = {
+    "Erf": lambda v, n: np.array([math.erf(t) for t in np.ravel(v)]).reshape(np.shape(v)),
+    "Softsign": lambda v, n: v / (1.0 + np.abs(v)), "Atan": lambda v, n: np.arctan(v),
+    "Asinh": lambda v, n: np.arcsinh(v), "Sinh": lambda v, n: np.sinh(v), "Cosh": lambda v, n: np.cosh(v),
+    "Selu": lambda v, n: n.attr("gamma", 1.0507009873554805) *
+    np.where(v > 0, v, n.attr("alpha", 1.6732632423543772) * np.expm1(np.minimum(v, 0.0))),
+    "Celu": lambda v, n: np.maximum(v, 0.0) + n.attr("alpha", 1.0) * np.expm1(np.minimum(v, 0.0) / n.attr("alpha", 1.0)),
+}
+_TABLE_SINGLE = set(_TABLE_ALONE) | (set(_TABLE_UNARY) - {"Relu"}) | {"Pow", "Clip"}
 _TABLE_BINARY = {"Add": np.add, "Sub": np.subtract, "Mul": np.multiply, "Div": np.divide, "Pow": np.power,
                  "Max": np.maximum, "Min": np.minimum}
 
@@ -66,7 +80,9 @@ def table_eval(g, nodes, t, y, v):
         return env[i] if i in env else float(np.asarray(g.consts[i]).reshape(-1)[0])
     with np.errstate(all="ignore"):
         for n in nodes:
-            if n.op in _TABLE_UNARY:
+            if n.op in _TABLE_ALONE:
+                env[n.outputs[0]] = _TABLE_ALONE[n.op](val(n.inputs[0]), n)
+            elif n.op in _TABLE_UNARY:
                 env[n.outputs[0]] = _TABLE_UNARY[n.op](val(n.inputs[0]))
             elif n.op == "Clip":
                 lo = float(np.asarray(g.consts[n.inputs[1]]).reshape(-1)[0]) if len(n.inputs) > 1 and n.inputs[1] \
@@ -86,6 +102,8 @@ def table_values(g, nodes, t, y, amax):
     function still changes) within [-8, 8]; or None (not finite)."""
     A = max(float(amax), 1e-3) * 1.25
     xs = np.linspace(-A, A, 8193)
+    if len(nodes) == 1 and nodes[0].op in _TABLE_SINGLE:
+        return _single_values(g, nodes, t, y, A, xs)
     f = table_eval(g, nodes, t, y, xs)
     if not np.all(np.isfinite(f)):
         return None
@@ -99,6 +117,42 @@ def table_values(g, nodes, t, y, amax):
     lo = max(0.0, float(v[1] - v[0]) * 64.0)  # (per unit of u; the table takes no falling slope)
     hi = max(0.0, float(v[1024] - v[1023]) * 64.0)
     return [float(x) for x in v], lo, hi, kappa
+
+
+def _single_values(g, nodes, t, y, A, xs):
+    """table_values() of one function: defined from the least value t can
+    take (Log, Sqrt, Reciprocal: below it the value there), and only where
+    the table's straight pieces stay within 0.4% of the function."""
+    from .legal import lower_bound
+    lb = lower_bound(g, t)
+    u = -8.0 + np.arange(1025) / 64.0
+    best = None
+    # (from a least value on, the table centred on what is left: twice the points)
+    for lo_x, c in ((-A, 0.0),) if not np.isfinite(lb) or lb <= -A else \
+            ((float(lb), 0.0), (float(lb), round(8.0 * (float(lb) + A) / 2.0) / 8.0)):
+        R = max(abs(lo_x - c), abs(A - c))
+        f = table_eval(g, nodes, t, y, np.linspace(lo_x, A, 8193))
+        if not np.all(np.isfinite(f)):
+            continue
+        if lo_x == -A:
+            moving = np.nonzero(np.abs(np.diff(f)) > 1e-9 * max(1.0, float(np.abs(f).max())))[0]
+            R = min(R, max(abs(xs[moving[0]]), abs(xs[moving[-1] + 1]))) if moving.size else 1.0
+        kappa = 2.0 ** int(np.clip(np.ceil(np.log2(max(R, 1e-3) / 8.0)), -6, 10))
+        x = u * kappa + c
+        # below the least value: the function where it goes on to the next
+        # point of the table, then flat
+        first = x[np.searchsorted(x, lo_x + 1e-12) - 1] if x[0] < lo_x else x[0]
+        if not np.all(np.isfinite(table_eval(g, nodes, t, y, np.array([first, lo_x])))):
+            first = lo_x
+        v = table_eval(g, nodes, t, y, np.maximum(x, first))
+        if not np.all(np.isfinite(v)):
+            continue
+        fine = np.linspace(max(lo_x, x[0]), min(A, x[-1]), 65537)
+        err = np.abs(np.interp(fine, x, v) - table_eval(g, nodes, t, y, fine)).max() / max(float(np.abs(f).max()), 1e-6)
+        if err <= 4e-3 and (best is None or err < 0.5 * best[0]):
+            best = err, [float(q) for q in v], max(0.0, float(v[1] - v[0]) * 64.0), \
+                max(0.0, float(v[1024] - v[1023]) * 64.0), kappa, c
+    return None if best is None else best[1:]
 
 
 def lut_act(g, n):
@@ -580,6 +634,10 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
         def ok(c):
             if id(c) in taken or id(c) in ids or g.shape.get(c.outputs[0]) != ts or len(c.outputs) != 1:
                 return False
+            if c.op in _TABLE_ALONE:  # (one by itself)
+                return c.inputs[0] == t and not nodes and len(cons.get(t, [])) == 1
+            if nodes and nodes[0].op in _TABLE_ALONE:
+                return False
             if c.op in _TABLE_UNARY:
                 return len(c.inputs) == 1 and c.inputs[0] in vals
             if c.op == "Clip":
@@ -599,7 +657,8 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
                         vals.add(c.outputs[0])
                         grown = True
         res = None
-        if len(nodes) >= 2 and all(id(c) in ids for c in cons.get(t, [])):
+        if (len(nodes) >= 2 or (len(nodes) == 1 and nodes[0].op in _TABLE_SINGLE)) and \
+                all(id(c) in ids for c in cons.get(t, [])):
             esc = [v for v in vals if v != t and (v in outputs or any(id(c) not in ids for c in cons.get(v, [])))]
             if len(esc) == 1:
                 order = {id(n): k for k, n in enumerate(g.nodes)}
@@ -624,9 +683,12 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
         tv = table_values(g, ch[0], out, ch[1], (amax or {}).get(out, 8.0))
         if tv is None:
             return None
-        values, lo, hi, kappa = tv
+        values, lo, hi, kappa = tv[:4]
         members += ch[0]
         conv["w"] = np.asarray(conv["w"], np.float64) / kappa
+        if len(tv) > 4 and tv[4]:
+            nb = np.shape(conv["w"])[0]
+            conv["b"] = (np.zeros(nb) if conv.get("b") is None else np.asarray(conv["b"], np.float64)) - tv[4]
         if conv.get("b") is not None:
             conv["b"] = np.asarray(conv["b"], np.float64) / kappa
         conv["table"] = values
@@ -839,7 +901,7 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
             pads = list(n.attr("pads", [0, 0]))
             atoms = -(-C // (8 if fp16 else 16))
             atoms += atoms % 4 == 3
-            if n.attr("group", 1) == 1 and 2 <= st[0] <= 8 and st[0] <= k <= 16 and max(pads) < k and \
+            if n.attr("group", 1) == 1 and st[0] in _DECONV_STRIDES and st[0] <= k <= 16 and max(pads) < k and \
                     not any(n.attr("output_padding", [0])) and list(n.attr("dilations", [1])) == [1] and \
                     n.attr("auto_pad", "NOTSET") in ("NOTSET", "VALID") and not n.attr("output_shape", None) and \
                     (C >= 2 or fp16) and -(-W * atoms // 4) <= 2048 and fits_cbuf(C, W, 1, k, 1, O, fp16, False):
@@ -861,9 +923,9 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
             atoms += atoms % 4 == 3
             # (or along one axis, kernel == stride on it and 1 on the other:
             # a pixel shuffle's halves, pixel_shuffle)
-            sq = kh == kw == st[0] == st[1] and 2 <= kh <= 8
-            row = kh == st[0] == 1 and kw == st[1] and 2 <= kw <= 8
-            col = kw == st[1] == 1 and kh == st[0] and 2 <= kh <= 8
+            sq = kh == kw == st[0] == st[1] and kh in _DECONV_STRIDES
+            row = kh == st[0] == 1 and kw == st[1] and kw in _DECONV_STRIDES
+            col = kw == st[1] == 1 and kh == st[0] and kh in _DECONV_STRIDES
             if n.attr("group", 1) == 1 and (sq or row or col) and \
                     not any(n.attr("pads", [0, 0, 0, 0])) and not any(n.attr("output_padding", [0, 0])) and \
                     list(n.attr("dilations", [1, 1])) == [1, 1] and \
@@ -1274,9 +1336,95 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
                 return x, m, int(xs[1]), False
         return None
 
+    def const_map(n):
+        """fp16: x * m or x + m, m a constant map [1, 1, H, W] or the whole
+        tensor (legal.forms): a convolution of m (ones, or the identity),
+        x in its EW stage. (x, m, its weights) or None."""
+        if not fp16 or n.attr("rnpu_from") is None or n.op not in ("Mul", "Add") or len(n.inputs) != 2 or \
+                n.outputs[0] in outputs:
+            return None
+        x, m = n.inputs
+        xs, ms = g.shape.get(x), g.shape.get(m)
+        if m not in g.consts or not npu_made(x) or not is_act4(x) or len(xs) != 4 or list(ms[2:]) != list(xs[2:]) or \
+                ms[0] != 1 or ms[1] not in (1, xs[1]) or not fits_cbuf(ms[1], xs[3], 1, 1, 1, xs[1], True, False, H=xs[2]):
+            return None
+        w = np.ones((xs[1], 1, 1, 1), np.float32) if ms[1] == 1 else np.eye(xs[1], dtype=np.float32).reshape(
+            xs[1], xs[1], 1, 1)
+        return x, m, w
+
+    EW_ALGO = {"Max": 0, "Min": 1, "Sub": 4, "Abs": 5, "Floor": 7, "Ceil": 8}
+
+    def elementwise(n):
+        """fp16: max, min or a difference of two maps the NPU makes, or the
+        absolute value, floor or ceiling of one: the EW unit's own, on two
+        tensors of one unit."""
+        if not fp16 or n.op not in EW_ALGO or n.outputs[0] in outputs or n.attr("rnpu_from") is None:
+            return False
+        two = n.op in ("Max", "Min", "Sub")
+        if len(n.inputs) != (2 if two else 1) or any(not npu_made(t) or not is_act4(t) or len(g.shape[t]) != 4
+                                                     for t in n.inputs):
+            return False
+        y = n.outputs[0]
+        ss = {P.q(t)[0] for t in n.inputs}
+        if any(g.shape[t] != g.shape[y] for t in n.inputs) or len(ss) != 1:
+            return False
+        s = ss.pop()
+        if s != 1.0 and n.op in ("Floor", "Ceil"):
+            return False
+        take(Op("ew", n, [n], list(n.inputs), y, algo=EW_ALGO[n.op]))
+        if s != 1.0:
+            P.f16s[y] = s
+        return True
+
+    def newton(n):
+        """fp16: Sqrt or Reciprocal of a map (real units, nothing below zero)
+        that no table holds, from the bits of its values (newton_steps)."""
+        from .legal import lower_bound
+        if not fp16 or n.op not in ("Sqrt", "Reciprocal") or not npu_made(n.inputs[0]) or n.outputs[0] in outputs:
+            return False
+        x = n.inputs[0]
+        if not is_act4(x) or len(g.shape[x]) != 4 or P.q(x)[0] != 1.0 or lower_bound(g, x) < 0 or \
+                float((amax or {}).get(x, 1e9)) > 30000.0 or P.views.find(P.resolve(x))[1]:
+            return False
+        take(Op("newton", n, [n], [x], n.outputs[0], fn=n.op))
+        return True
+
+    def softmax(n):
+        """fp16: a softmax over a map's channels (or a token tensor's last
+        axis): softmax_steps over its pixels as one row."""
+        if not fp16 or n.op != "Softmax" or not npu_made(n.inputs[0]) or n.outputs[0] in outputs:
+            return False
+        x = n.inputs[0]
+        s, ax = g.shape[x], int(n.attr("axis", -1)) % len(g.shape[x])
+        rows = x in P.rows
+        if P.q(x)[0] != 1.0 or (ax != len(s) - 1 if rows else not (is_act4(x) and len(s) == 4 and ax == 1)) or \
+                P.views.find(P.resolve(x))[1]:
+            return False
+        C, H, W = rows_chw(s) if rows else chw(s)
+        # (one row of pixels: its width is an 11-bit register)
+        if C < 2 or C > 8176 or H * W > 2047 or not fits_cbuf(C, H * W, 1, 1, 1, C, True, True, H=1) or \
+                not fits_cbuf(C, H * W, 1, 1, 1, 16, True, False, H=1) or not fits_cbuf(8, H * W, 1, 1, 1, C, True, False, H=1):
+            return False
+        if rows:
+            P.rows.add(n.outputs[0])
+        take(Op("softmax", n, [n], [x], n.outputs[0], C=C, H=H, W=W))
+        return True
+
     def elementwise_pass():
         for n in g.nodes:
             if id(n) in taken or not n.inputs:
+                continue
+            if elementwise(n) or newton(n) or softmax(n):
+                continue
+            cm = const_map(n)
+            if cm is not None:
+                x, m, w = cm
+                sx = P.q(x)[0]
+                take(Op("conv", n, [n], [m], n.outputs[0], w=w if n.op == "Mul" else w / np.float32(sx), wname=None, b=None,
+                        kh=1, kw=1, sh=1, sw=1, pads=[0, 0, 0, 0], dw=False, pix=False, act=ACT_NONE, relu=False,
+                        add=x, add_mul=n.op == "Mul", prelu=None, lut_step=None))
+                if n.op == "Add" and sx != 1.0:
+                    P.f16s[n.outputs[0]] = sx
                 continue
             tm = token_mask(n)
             if tm is not None:
@@ -1516,8 +1664,13 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
             # same NPU tensor (K channels of M pixels): the transpose is free;
             # so are [1, H, W, C] and [1, C, H, W].
             y = n.outputs[0]
-            same = rows_chw(g.shape[x]) == chw(g.shape[y]) if x in P.rows else \
-                chw(g.shape[x]) is not None and rows_chw(g.shape[y]) == chw(g.shape[x])
+            # (not where a reader already planned holds y the other way round: a
+            # convolution over the transposed map, a linear layer over the
+            # transposed tokens)
+            maps = any(id(c) in taken and c.op in ("Conv", "ConvTranspose", "MaxPool", "AveragePool", "GlobalAveragePool",
+                                                   "Resize") for c in cons.get(y, []))
+            same = (rows_chw(g.shape[x]) == chw(g.shape[y]) and y not in P.rows) if x in P.rows else \
+                chw(g.shape[x]) is not None and rows_chw(g.shape[y]) == chw(g.shape[x]) and not maps
             if not same and not npu_made(x) and x not in P.rows and chw(g.shape[x]) is not None and \
                     len(g.shape[x]) == 3 and rows_chw(g.shape[y])[0] == chw(g.shape[x])[0] and \
                     np.prod(rows_chw(g.shape[y])[1:]) == np.prod(chw(g.shape[x])[1:]):
@@ -1858,6 +2011,32 @@ def layernorm_steps(K, H, W, eps, gamma=None, beta=None, wide=True, amax=None):
     if shift:
         chans["yb"] = K
     return steps, chans
+
+
+def newton_steps(fn, C):
+    """1 / x (x > 0) or sqrt(x) (x >= 0) of a map, fp16: a first guess from
+    the bits (int16), Newton steps for 1 / x or 1 / sqrt(x), and for the root
+    x times that. [(inputs, output, attributes)] over x, y and internal keys,
+    all of the map's shape."""
+    base = dict(data_format=0x48000002, rdma_mode=0x17849, bn_cfg=0x53, bn_alu=0, bn_mul=0, ew_cfg=0x108003c4,
+                out_scale=0x10001)
+    guess = dict(rdma_mode=0xf821, bs_cfg=0x42, bn_cfg=0x20050, bn_mul=0, ew_cfg=0x383, out_scale=1, bs_alu=0)
+    steps = []
+    if fn == "Reciprocal":
+        steps.append((["x"], "r0", dict(guess, data_format=0x24000001, bs_mul=0xffff0000, bn_alu=0x7800)))
+        for it in range(3):
+            r, rn = f"r{it}", "y" if it == 2 else f"r{it + 1}"
+            steps += [(["x", r], "t", dict(base, bs_cfg=0x42, bs_alu=0, bs_mul=0xbc000000)),
+                      (["t", r], rn, dict(base, bs_cfg=0x20050, bs_alu=0x40000000, bs_mul=0))]
+        return steps
+    steps.append((["x"], "r0", dict(guess, data_format=0x24000011, bs_mul=0xffff0100, bn_alu=0x59ba)))
+    for it in range(2):
+        r = f"r{it}"
+        steps += [(["x", r], "t", dict(base, bs_cfg=0x42, bs_alu=0, bs_mul=0xb8000000)),
+                  (["t", r], "t2", dict(base, bs_cfg=0x53, bs_alu=0, bs_mul=0)),
+                  (["t2", r], f"r{it + 1}", dict(base, bs_cfg=0x20050, bs_alu=0x3fc00000, bs_mul=0))]
+    steps.append((["r2", "x"], "y", dict(base, bs_cfg=0x53, bs_alu=0, bs_mul=0)))
+    return steps
 
 
 def softmax_steps(N, H, W):

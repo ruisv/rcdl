@@ -911,6 +911,26 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
     if (first[r] < 0 || step < first[r]) first[r] = step;
     last[r] = std::max(last[r], step);
   };
+  // A constant converted to the NPU (a map x is multiplied by) goes over once,
+  // now: nothing else may write where it lies, so its buffer is its own, and
+  // the conversion is no step of a run.
+  std::vector<int> root_writers(nt, 0);
+  for (const Pending& pd : order) {
+    if (pd.op >= 0) {
+      const int o = p.ops[size_t(pd.op)].out;
+      if (o >= 0) ++root_writers[size_t(p.rootOf(o))];
+    } else {
+      for (const mpack::Value& v : (*pd.node)["out"].list)
+        if (v.asInt() >= 0 && p.npu[size_t(v.asInt())].on) ++root_writers[size_t(p.rootOf(int(v.asInt())))];
+    }
+  }
+  std::vector<char> once(nt, 0);
+  for (const Pending& pd : order)
+    if (pd.op < 0 && (*pd.node)["op"].asStr() == "CpuToNpu" && T[size_t((*pd.node)["in"][0].asInt())].has("data") &&
+        (*pd.node).getInt("at", -1) < 0 && !p.npu[size_t((*pd.node)["out"][0].asInt())].raw) {
+      const size_t r = size_t(p.rootOf(int((*pd.node)["out"][0].asInt())));
+      once[r] = root_writers[r] == 1;
+    }
   // (run-time weights may be read from the NPU tensor their CPU tensor was
   // converted from, so it lives until then)
   std::vector<int> converted(nt, -1);
@@ -947,7 +967,7 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
   for (size_t r : roots) {
     const size_t bytes = std::max<size_t>(4096, (root_bytes[r] + 4095) / 4096 * 4096);
     int best = -1;
-    if (!p.npu[r].raw && reuse)
+    if (!p.npu[r].raw && reuse && !once[r])
       for (size_t k = 0; k < slots.size(); ++k) {
         if (slots[k].busy_until >= first[r] || slots[k].busy_until == LONG_MAX) continue;
         // The smallest slot that holds it, else the largest (it grows).
@@ -966,7 +986,7 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
     }
     Slot& sl = slots[size_t(best)];
     sl.bytes = std::max(sl.bytes, bytes);
-    sl.busy_until = p.npu[r].raw ? LONG_MAX : last[r];
+    sl.busy_until = p.npu[r].raw || once[r] ? LONG_MAX : last[r];
     slot_of[r] = best;
   }
   for (const Slot& sl : slots) {
@@ -1148,6 +1168,10 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
       else s.kernel = cpu::build(nv, in, out);
     } catch (const Error& e) {
       fail(s.what + ": " + e.what());
+    }
+    if (op == "CpuToNpu" && once[size_t(p.rootOf(int(nv["out"][0].asInt())))]) {
+      s.kernel();
+      continue;
     }
     p.steps.push_back(std::move(s));
   }

@@ -1763,6 +1763,10 @@ Conv2d::Conv2d(const Device& dev, const Conv2dDesc& desc, const uint8_t* weights
   const bool deconv_1d = d.deconv && d.deconvH() == 1 && d.kernel_h == 1;
   // (a stride of 1 along the row when the vertical one is 2 or more: a
   // pixel shuffle's second half, down the columns)
+  // (strides of 2, 4 and 8 alone: the NPU takes any other for 1)
+  const auto deconv_stride = [](int v) { return v == 1 || v == 2 || v == 4 || v == 8; };
+  if (d.deconv && (!deconv_stride(d.deconv) || !deconv_stride(d.deconvH())))
+    fail("deconvolution: strides of 2, 4 or 8 (or 1 along one axis)");
   if (d.deconv && (d.deconv < 1 || (d.deconv < 2 && d.deconvH() < 2) || d.deconv > 8 || d.deconvH() < 1 ||
                    d.deconvH() > 8 || d.kernel_h != d.deconvH() ||
                    (deconv_1d ? d.kernel_w < d.deconv || d.kernel_w > 16 || d.pad_left >= d.kernel_w ||

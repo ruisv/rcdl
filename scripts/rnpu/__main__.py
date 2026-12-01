@@ -648,6 +648,43 @@ def emit(em, g, inputs, P=None, args_=None):
             for k, (an, yn) in enumerate(names):
                 em.node("NpuToCpu", [yn], [op.out], rows=1, at=k * M * N)
             loc.setdefault(op.out, set()).add("cpu")
+        elif op.kind == "newton":
+            x = need_npu(op.ins[0])
+            C, H, W = npum.tchw(P, P.resolve(op.ins[0]))
+            names = {"x": x, "y": made_npu(op.out)}
+            for ins, out, attrs in npum.newton_steps(op.fn, C):
+                for k in [out]:
+                    if k not in names:
+                        names[k] = f"{op.out}:{k}@npu"
+                        em.g.shape[names[k]] = [1, C, H, W]
+                        em.tensor(names[k], where="npu", c=C, h=H, w=W, root=-1, off=0, q=[1.0, 0], fmt="f16")
+                em.node("NpuDpu", [], [], **attrs)
+                em.nodes[-1]["in"] = [em.ids[names[i]] for i in ins]
+                em.nodes[-1]["out"] = [em.ids[names[out]]]
+        elif op.kind == "ew":
+            a = need_npu(op.ins[0])
+            b = need_npu(op.ins[1]) if len(op.ins) > 1 else a
+            em.node("NpuDpu", [], [], data_format=0x48000002, rdma_mode=0x17849, bs_cfg=0x53, bs_alu=0, bs_mul=0,
+                    bn_cfg=0x53, bn_alu=0, bn_mul=0, ew_cfg=0x108002c0 | op.algo << 16, out_scale=0x10001)
+            em.nodes[-1]["in"] = [em.ids[a], em.ids[b]]
+            em.nodes[-1]["out"] = [em.ids[made_npu(op.out)]]
+        elif op.kind == "softmax":
+            x, y = need_npu(op.ins[0]), made_npu(op.out)
+            C, M = op.C, op.H * op.W
+            steps, chans, scales = npum.softmax_steps(C, 1, M)
+
+            def row(t, nm):  # (the map's pixels as one row: the same memory)
+                em.g.shape[nm] = [1, C, 1, M]
+                em.tensor(nm, where="npu", c=C, h=1, w=M, root=em.ids[t], off=0, q=[1.0, 0], fmt="f16")
+                return nm
+            names = {"x": row(x, f"{op.out}:smx@npu"), "y": row(y, f"{op.out}:smy@npu")}
+            for key, c in chans.items():
+                names[key] = f"{op.out}:sm_{key}@npu"
+                em.g.shape[names[key]] = [1, c, 1, M]
+                em.tensor(names[key], where="npu", c=c, h=1, w=M, root=-1, off=0, q=[float(scales.get(key, 1.0)), 0],
+                          fmt="f16")
+            for opn, ins, out, attrs in steps:
+                em.node(opn, [names[i] for i in ins], [names[out]], **attrs)
         elif op.kind == "pool":
             x = need_npu(op.ins[0])
             pt, pl, pb, pr = op.pads
@@ -804,29 +841,34 @@ def main(argv=None):
                 die("--sensitivity needs --calib")
             quant.sensitivity(g_ref, P, cal[:args.sensitivity], log=lambda m: print("rnpu: " + m))
     elif args.precision == "fp16":
-        from . import npu
+        from . import legal, npu
         # Each tensor's largest magnitude on the sample: past 32768 it stays on
         # the CPU (fp16 ends at 65504), and a lookup table's output step is
         # chosen to hold it.
-        vals = ir.run(g, feeds, all_outputs=True)
-        amax = {k: float(np.abs(v).max()) for k, v in vals.items()
-                if np.asarray(v).dtype.kind == "f" and np.asarray(v).size}
-        big = {k for k, m in amax.items() if m > 32768.0}
-        big -= ir.large_negative_scores(g, vals, big)
-        ir.lower_forms(g, unroll=True)
-        # A tensor unrolled per batch element ("t#b<k>") has t's range.
-        import re
-        for t in list(g.shape):
-            src = re.sub(r"#b\d+$", "", t)
-            if src != t:
-                if src in amax:
-                    amax.setdefault(t, amax[src])
-                if src in big:
-                    big.add(t)
-        ln_stats(g, vals, amax)
-        del vals
-        P = npu.plan(g, {}, {}, {}, pixel_input=None, fp16=True, big=big, npu_attention=not args.cpu_attention,
-                     amax=amax)
+        def planned(g):
+            vals = ir.run(g, feeds, all_outputs=True)
+            amax = {k: float(np.abs(v).max()) for k, v in vals.items()
+                    if np.asarray(v).dtype.kind == "f" and np.asarray(v).size}
+            big = {k for k, m in amax.items() if m > 32768.0}
+            big -= ir.large_negative_scores(g, vals, big)
+            g = legal._copy(g)
+            ir.lower_forms(g, unroll=True)
+            # A tensor unrolled per batch element ("t#b<k>") has t's range.
+            import re
+            for t in list(g.shape):
+                src = re.sub(r"#b\d+$", "", t)
+                if src != t:
+                    if src in amax:
+                        amax.setdefault(t, amax[src])
+                    if src in big:
+                        big.add(t)
+            ln_stats(g, vals, amax)
+            del vals
+            return g, npu.plan(g, {}, {}, {}, pixel_input=None, fp16=True, big=big, npu_attention=not args.cpu_attention,
+                               amax=amax)
+        # (operators the NPU has no unit for, written with the ones it has)
+        g = legal.legalize(g, planned, log=lambda m: print("rnpu: " + m))
+        g, P = planned(g)
     else:
         ir.lower_forms(g)
 
