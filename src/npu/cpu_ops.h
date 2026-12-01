@@ -43,6 +43,11 @@ using Kernel = std::function<void()>;
 /// Throws rcdl::Error for an operator or attribute it does not support.
 Kernel build(const mpack::Value& node, const std::vector<Tensor*>& in, const std::vector<Tensor*>& out);
 
+/// Those of cpu_index.cc, or nullptr: gathers, scatters, TopK and the less
+/// common arithmetic.
+Kernel buildIndex(const std::string& op, const mpack::Value& node, const std::vector<Tensor*>& in,
+                  const std::vector<Tensor*>& out);
+
 /// Worker threads the heavy kernels (MatMul, Gemm, Conv) split across;
 /// default 4.
 void setThreads(int n);

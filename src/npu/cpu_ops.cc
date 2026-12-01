@@ -508,7 +508,10 @@ Kernel buildUnary(const std::string& op, const Value& n, Tensor* x, Tensor* y) {
   if (op == "Sign") return unary(x, y, [](float v) { return float((v > 0) - (v < 0)); });
   if (op == "Not") return unary(x, y, [](float v) { return v != 0 ? 0.f : 1.f; });
   if (op == "IsNaN") return unary(x, y, [](float v) { return std::isnan(v) ? 1.f : 0.f; });
-  if (op == "IsInf") return unary(x, y, [](float v) { return std::isinf(v) ? 1.f : 0.f; });
+  if (op == "IsInf") {
+    const bool pos = n.getInt("positive", 1) != 0, neg = n.getInt("negative", 1) != 0;
+    return unary(x, y, [pos, neg](float v) { return std::isinf(v) && (v > 0 ? pos : neg) ? 1.f : 0.f; });
+  }
   if (op == "Softplus")
     return unary(x, y, [](float v) { return v > 20 ? v : std::log1p(std::exp(v)); });
   if (op == "Softsign") return unary(x, y, [](float v) { return v / (1.f + std::fabs(v)); });
@@ -570,6 +573,8 @@ Kernel buildBinary(const std::string& op, const Value& n, Tensor* a, Tensor* b, 
   if (op == "Add" || op == "Sum") return binary(a, b, y, [](float u, float v) { return u + v; });
   if (op == "Sub") return binary(a, b, y, [](float u, float v) { return u - v; });
   if (op == "Mul") return binary(a, b, y, [](float u, float v) { return u * v; });
+  if (op == "Div" && n.getInt("integer", 0))  // (ONNX truncates)
+    return binary(a, b, y, [](float u, float v) { return std::trunc(u / v); });
   if (op == "Div") return binary(a, b, y, [](float u, float v) { return u / v; });
   if (op == "Mean") return binary(a, b, y, [](float u, float v) { return 0.5f * (u + v); });
   if (op == "Pow")
@@ -1685,7 +1690,7 @@ Kernel buildDepthSpace(const std::string& op, const Value& n, Tensor* x, Tensor*
           for (int64_t yy = 0; yy < H; ++yy)
             for (int64_t xx = 0; xx < W; ++xx) {
               const int64_t i = yy % b, j = xx % b;
-              const int64_t co = (i * b + j) * C + c;
+              const int64_t co = crd ? c * b * b + i * b + j : (i * b + j) * C + c;
               Y[((nn * C * b * b + co) * (H / b) + yy / b) * (W / b) + xx / b] = X[((nn * C + c) * H + yy) * W + xx];
             }
     }
@@ -1819,9 +1824,7 @@ Kernel buildRnn(const std::string& op, const Value& n, const std::vector<Tensor*
   Tensor* B = in.size() > 3 ? in[3] : nullptr;
   Tensor* h0 = in.size() > 5 ? in[5] : nullptr;
   Tensor* c0 = in.size() > 6 ? in[6] : nullptr;
-  if (in.size() > 4 && in[4]) {
-    // sequence_lens: assume every sequence is full length (checked at run).
-  }
+  Tensor* peep = op == "LSTM" && in.size() > 7 ? in[7] : nullptr;  // [directions, 3 Hs]: i, o, f
   Tensor* Y = out.size() > 0 ? out[0] : nullptr;
   Tensor* Yh = out.size() > 1 ? out[1] : nullptr;
   Tensor* Yc = out.size() > 2 ? out[2] : nullptr;
@@ -1856,12 +1859,13 @@ Kernel buildRnn(const std::string& op, const Value& n, const std::vector<Tensor*
             const float* gr = &rg[size_t(b * gates * Hs)];
             float& hv = h[size_t(b * Hs + i)];
             if (op == "LSTM") {  // gate order i, o, f, c
-              const float it = actf(A[0], gx[i] + gr[i]);
-              const float ot = actf(A[0], gx[Hs + i] + gr[Hs + i]);
-              const float ft = actf(A[0], gx[2 * Hs + i] + gr[2 * Hs + i]);
-              const float ct = actf(A[1], gx[3 * Hs + i] + gr[3 * Hs + i]);
               float& cv = c[size_t(b * Hs + i)];
+              const float* pp = peep ? peep->ptr() + d * 3 * Hs : nullptr;
+              const float it = actf(A[0], gx[i] + gr[i] + (pp ? pp[i] * cv : 0.f));
+              const float ft = actf(A[0], gx[2 * Hs + i] + gr[2 * Hs + i] + (pp ? pp[2 * Hs + i] * cv : 0.f));
+              const float ct = actf(A[1], gx[3 * Hs + i] + gr[3 * Hs + i]);
               cv = ft * cv + it * ct;
+              const float ot = actf(A[0], gx[Hs + i] + gr[Hs + i] + (pp ? pp[Hs + i] * cv : 0.f));
               hv = ot * actf(A[2], cv);
             } else if (op == "GRU") {  // z, r, h
               const float zt = actf(A[0], gx[i] + gr[i]);
@@ -1901,21 +1905,53 @@ Kernel buildRnn(const std::string& op, const Value& n, const std::vector<Tensor*
   };
 }
 
+/// QuantizeLinear / DequantizeLinear: the scale and zero point as the standard
+/// spreads them (one, one per index of an axis, or one per block of it).
+Kernel buildQuant(const std::string& op, const Value& n, Tensor* x, Tensor* sc, Tensor* zp, Tensor* y) {
+  const int64_t rank = int64_t(x->shape.size()), axis = n.getInt("axis", 1), block = n.getInt("block", 0);
+  const float lo = float(n.getFloat("lo", 0)), hi = float(n.getFloat("hi", 255));
+  const bool q = op == "QuantizeLinear";
+  int64_t inner = 1, len = 1;
+  const bool one = sc->numel() == 1;
+  if (!one) {
+    if (axis < 0 || axis >= rank) fail(op + ": axis");
+    len = x->shape[size_t(axis)];
+    for (int64_t k = axis + 1; k < rank; ++k) inner *= x->shape[size_t(k)];
+  }
+  const int64_t sinner = block ? inner : 1, sl = one ? 1 : block ? sc->shape[size_t(axis)] : len;
+  if (!one && !block && int64_t(sc->numel()) != len) fail(op + ": one scale per index of the axis");
+  return [=] {
+    const float *X = x->ptr(), *S = sc->ptr(), *Z = zp ? zp->ptr() : nullptr;
+    float* Y = y->ptr();
+    parallelFor(int64_t(x->numel()), [&](int64_t a, int64_t e) {
+      for (int64_t k = a; k < e; ++k) {
+        int64_t at = 0;
+        if (!one) {
+          const int64_t i = (k / inner) % len, o = k / (inner * len);
+          at = block ? (o * sl + i / block) * sinner + k % inner : i;
+        }
+        const float z = Z ? Z[at] : 0.f;
+        Y[k] = q ? std::min(hi, std::max(lo, std::nearbyint(X[k] / S[at]) + z)) : (X[k] - z) * S[at];
+      }
+    }, 16384);
+  };
+}
+
 Kernel buildPreprocess(const Value& n, Tensor* x, Tensor* y) {
   const auto mean = n["mean"].floats(), stdv = n["std"].floats();
-  const int64_t H = x->shape[1], W = x->shape[2], C = x->shape[3];
+  const int64_t N = x->shape[0], H = x->shape[1], W = x->shape[2], C = x->shape[3];
   std::vector<float> inv(static_cast<size_t>(C));
   for (int64_t c = 0; c < C; ++c) inv[size_t(c)] = 1.f / stdv[size_t(c)];
-  return [=] {
-    float* Y = y->ptr();
-    const int64_t HW = H * W;
+  const int64_t HW = H * W;
+  auto image = [=](int64_t nn) {  // one of the batch
+    float* Y = y->ptr() + nn * C * HW;
     // Many channels (an embedding fed as it is): blocks of 16 pixels by 16
     // channels, a plane per channel otherwise strides a row of them per value
     // (EdgeSAM's 64 x 64 x 256 took 8.6 ms, on one core).
     if (C > 4) {
       const bool f32 = x->raw_f32;
-      const float* Xf = f32 ? reinterpret_cast<const float*>(x->rawData()) : nullptr;
-      const uint8_t* Xu = f32 ? nullptr : x->rawData();
+      const float* Xf = f32 ? reinterpret_cast<const float*>(x->rawData()) + nn * HW * C : nullptr;
+      const uint8_t* Xu = f32 ? nullptr : x->rawData() + nn * HW * C;
       parallelFor((HW + 15) / 16, [&](int64_t a, int64_t e) {
         for (int64_t b = a; b < e; ++b) {
           const int64_t p0 = b * 16, p1 = std::min(HW, p0 + 16);
@@ -1932,7 +1968,7 @@ Kernel buildPreprocess(const Value& n, Tensor* x, Tensor* y) {
     }
     // In bands of pixels on the worker threads: one plane per channel.
     if (x->raw_f32) {
-      const float* X = reinterpret_cast<const float*>(x->rawData());
+      const float* X = reinterpret_cast<const float*>(x->rawData()) + nn * HW * C;
       parallelFor(HW, [&](int64_t a, int64_t e) {
         for (int64_t c = 0; c < C; ++c) {
           const float m = mean[size_t(c)], k = inv[size_t(c)];
@@ -1941,7 +1977,7 @@ Kernel buildPreprocess(const Value& n, Tensor* x, Tensor* y) {
         }
       }, 16384);
     } else {
-      const uint8_t* X = x->rawData();
+      const uint8_t* X = x->rawData() + nn * HW * C;
       parallelFor(HW, [&](int64_t a, int64_t e) {
         for (int64_t c = 0; c < C; ++c) {
           const float m = mean[size_t(c)], k = inv[size_t(c)];
@@ -1950,6 +1986,9 @@ Kernel buildPreprocess(const Value& n, Tensor* x, Tensor* y) {
         }
       }, 16384);
     }
+  };
+  return [=] {
+    for (int64_t nn = 0; nn < N; ++nn) image(nn);
   };
 }
 
@@ -1988,11 +2027,13 @@ Kernel build(const Value& n, const std::vector<Tensor*>& in, const std::vector<T
   if (op == "GatherElements") return buildGatherElements(n, I(0), I(1), y);
   if (op == "Pad") return buildPad(n, I(0), y);
   if (op == "Resize") return buildResize(n, I(0), y);
+  if (op == "QuantizeLinear" || op == "DequantizeLinear") return buildQuant(op, n, I(0), I(1), I(2), y);
   if (op == "DepthToSpace" || op == "SpaceToDepth") return buildDepthSpace(op, n, I(0), y);
   if (op == "CumSum") return buildCumSum(n, I(0), y);
   if (op == "Trilu") return buildTrilu(n, I(0), y);
   if (op == "GridSample") return buildGridSample(n, I(0), I(1), y);
   if (op == "LSTM" || op == "GRU" || op == "RNN") return buildRnn(op, n, in, out);
+  if ((k = buildIndex(op, n, in, out))) return k;
   fail("operator " + op + " is not supported");
 }
 

@@ -114,6 +114,14 @@ def strip_qdq(g):
     prod = g.producers()
     act, wq = {}, {}
     keep = []
+    cons = g.consumers()
+    # A QuantizeLinear is a mark where nothing but DequantizeLinears read it
+    # (one scale); any other, and a DequantizeLinear of what no such one made
+    # and no constant is, computes values and stays.
+    marks = {n.outputs[0] for n in g.nodes if n.op == "QuantizeLinear" and n.outputs[0] not in g.outputs and
+             n.inputs[1] in g.consts and np.size(g.consts[n.inputs[1]]) == 1 and cons.get(n.outputs[0]) and
+             all(c.op == "DequantizeLinear" for c in cons[n.outputs[0]])}
+    marked = set(marks)  # (their names, and what they are renamed to)
     nonneg = set()  # tensors that cannot be negative
     keeps_sign = {"MaxPool", "AveragePool", "GlobalAveragePool", "GlobalMaxPool", "Reshape", "Flatten", "Squeeze",
                   "Unsqueeze", "Resize", "Split", "Slice", "Transpose", "Concat", "Identity", "Upsample"}
@@ -121,7 +129,7 @@ def strip_qdq(g):
         if n.op in ("Relu", "Sigmoid", "Softmax", "HardSigmoid") or \
                 (n.op in keeps_sign and all(i in nonneg for i in n.inputs[:1 if n.op != "Concat" else None] if i)):
             nonneg.update(n.outputs)
-        if n.op == "QuantizeLinear":
+        if n.op == "QuantizeLinear" and n.outputs[0] in marks:
             s = float(np.asarray(g.consts[n.inputs[1]]).reshape(-1)[0])
             zpa = np.asarray(g.consts[n.inputs[2]]) if len(n.inputs) > 2 and n.inputs[2] else np.zeros(1, np.uint8)
             zp = int(zpa.reshape(-1)[0])
@@ -138,8 +146,10 @@ def strip_qdq(g):
                 nonneg.add(n.outputs[0])
             act[x] = (s, zp)
             g.rename(n.outputs[0], x)
+            marked.add(x)
             continue
-        if n.op == "DequantizeLinear":
+        if n.op == "DequantizeLinear" and n.inputs[1] in g.consts and \
+                ((n.inputs[0] in g.consts and not n.attr("block_size", 0)) or n.inputs[0] in marked):
             x = n.inputs[0]
             if x in g.consts:  # a quantized weight
                 q = np.asarray(g.consts[x])

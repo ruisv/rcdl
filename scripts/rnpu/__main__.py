@@ -746,6 +746,8 @@ def main(argv=None):
     if any(n.op in ("QuantizeLinear", "DequantizeLinear") for n in g.nodes):
         from . import calib
         qdq = calib.strip_qdq(g)  # the float graph, its quantization kept aside
+        if not qdq[0] and not qdq[1]:
+            qdq = None  # (they compute values: no quantization to take)
     ir.probe(g, feeds)
     ir.simplify(g)
     ref = ir.run(g, feeds) if args.ref else None

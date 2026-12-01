@@ -142,8 +142,134 @@ def _onnx_attrs(attrs):
     return {k: numpy_helper.from_array(v) if isinstance(v, np.ndarray) else v for k, v in attrs.items()}
 
 
+# ONNX operators that are functions of others and that neither the planner nor
+# the CPU kernels know by name: the standard's own definition replaces them.
+_FUNCTIONS = ("AffineGrid", "Attention", "BlackmanWindow", "CastLike", "CausalConvWithState", "CenterCropPad",
+              "DynamicQuantizeLinear", "GroupNormalization", "HammingWindow", "HannWindow", "LinearAttention",
+              "MeanVarianceNormalization", "NegativeLogLikelihoodLoss", "Range", "RMSNormalization", "ReduceLogSum",
+              "ReduceLogSumExp", "RotaryEmbedding", "Shrink", "SoftmaxCrossEntropyLoss", "SwiGLU", "Swish")
+
+
+def expand_functions(m, keep=()):
+    """`m` with the operators of _FUNCTIONS (and a LayerNormalization of more
+    than one output) as the operators the standard defines them by. One whose
+    definition would bring control flow stays as it is."""
+    import onnx.inliner
+    import onnx.shape_inference
+
+    def todo(m):
+        names = {n.op_type for n in m.graph.node if n.domain in ("", "ai.onnx")} & (set(_FUNCTIONS) - set(keep))
+        if any(n.op_type == "LayerNormalization" and len([o for o in n.output if o]) > 1 for n in m.graph.node):
+            names.add("LayerNormalization")
+        return names
+
+    for _ in range(8):  # (a definition may use another function)
+        names = todo(m)
+        if not names:
+            break
+        # A definition can depend on its operands' types: all of them known,
+        # the initializers' too.
+        t = onnx.ModelProto()
+        t.CopyFrom(m)
+        have = {v.name for v in list(t.graph.input) + list(t.graph.value_info)}
+        for c in t.graph.initializer:
+            if c.name not in have:
+                t.graph.value_info.append(helper.make_tensor_value_info(c.name, c.data_type, list(c.dims)))
+        try:
+            t = onnx.shape_inference.infer_shapes(t, data_prop=True)
+        except Exception:
+            pass
+        done = False
+        # (the definitions read attributes the node leaves at their defaults)
+        for n in t.graph.node:
+            if n.op_type in names and n.domain in ("", "ai.onnx"):
+                have = {a.name for a in n.attribute}
+                try:
+                    sch = onnx.defs.get_schema(n.op_type, next(o.version for o in t.opset_import
+                                                                if o.domain in ("", "ai.onnx")), "")
+                except Exception:
+                    continue
+                n.attribute.extend(a.default_value for nm_, a in sch.attributes.items()
+                                   if nm_ not in have and a.default_value.type)
+        for nm in sorted(names):
+            try:
+                u = onnx.inliner.inline_selected_functions(t, [("", nm)], inline_schema_functions=True)
+            except Exception:
+                continue
+            if any(n.op_type in ("If", "Loop", "Scan") for n in u.graph.node):
+                continue
+            t, done = u, True
+        if not done:
+            break
+        m = t
+    return m
+
+
+def expand_integer(m):
+    """ConvInteger, MatMulInteger, QLinearConv and QLinearMatMul as the float
+    operators between dequantizations they stand for (exact: their sums stay
+    within float32's integers for the sizes models have)."""
+    nodes, k = [], 0
+
+    def const(a):
+        nonlocal k
+        k += 1
+        m.graph.initializer.append(numpy_helper.from_array(np.asarray(a), f"rnpu_int{k}"))
+        return f"rnpu_int{k}"
+
+    def new(op, ins, **a):
+        nonlocal k
+        k += 1
+        nodes.append(helper.make_node(op, ins, [f"rnpu_int{k}"], **a))
+        return f"rnpu_int{k}"
+
+    F = onnx.TensorProto.FLOAT
+    for n in m.graph.node:
+        i = list(n.input) + [""] * 9
+        attrs = {a.name: helper.get_attribute_value(a) for a in n.attribute}
+
+        def real(x, scale, zp, ch=False):
+            """(x - zp) [* scale]; a zero point or scale per output channel of weights as [O, 1, ...]."""
+            x = new("Cast", [x], to=F)
+            for t, op in ((zp, "Sub"), (scale, "Mul")):
+                if t:
+                    t = new("Cast", [t], to=F)
+                    if ch:
+                        c = next((v for v in m.graph.initializer if v.name in (zp, scale) and
+                                  int(np.prod(v.dims or [1])) > 1), None)
+                        if c is not None and len(attrs.get("kernel_shape", [0, 0])):
+                            t = new("Reshape", [t, const(np.array([-1] + [1] * (ch - 1), np.int64))])
+                    x = new(op, [x, t])
+            return x
+
+        wrank = next((len(v.dims) for v in m.graph.initializer if v.name in (i[1], i[3]) and len(v.dims) > 2), 4)
+        if n.op_type == "MatMulInteger":
+            y = new("MatMul", [real(i[0], "", i[2]), real(i[1], "", i[3])])
+            nodes.append(helper.make_node("Cast", [y], list(n.output), to=onnx.TensorProto.INT32))
+        elif n.op_type == "ConvInteger":
+            y = new("Conv", [real(i[0], "", i[2]), real(i[1], "", i[3], wrank)], **attrs)
+            nodes.append(helper.make_node("Cast", [y], list(n.output), to=onnx.TensorProto.INT32))
+        elif n.op_type == "QLinearMatMul":
+            y = new("MatMul", [real(i[0], i[1], i[2]), real(i[3], i[4], i[5])])
+            nodes.append(helper.make_node("QuantizeLinear", [y, i[6], i[7]], list(n.output)))
+        elif n.op_type == "QLinearConv":
+            ins = [real(i[0], i[1], i[2]), real(i[3], i[4], i[5], wrank)]
+            if i[8]:
+                s = new("Mul", [i[1], i[4]])
+                ins.append(new("Mul", [new("Cast", [i[8]], to=F), s]))
+            y = new("Conv", ins, **attrs)
+            nodes.append(helper.make_node("QuantizeLinear", [y, i[6], i[7]], list(n.output)))
+        else:
+            nodes.append(n)
+    if k:
+        keep = [onnx.NodeProto.FromString(x.SerializeToString()) for x in nodes]
+        del m.graph.node[:]
+        m.graph.node.extend(keep)
+    return m
+
+
 def load(path, input_shapes=None):
-    m = onnx.load(path)
+    m = expand_integer(expand_functions(onnx.load(path)))
     g = Graph()
     g.opset = max([o.version for o in m.opset_import if o.domain in ("", "ai.onnx")] or [17])
     g.ir_version = m.ir_version
@@ -189,9 +315,19 @@ def run(g, feeds, all_outputs=False):
     so = ort.SessionOptions()
     so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
     so.log_severity_level = 3
-    s = ort.InferenceSession(g.to_onnx(all_outputs).SerializeToString(), so, providers=["CPUExecutionProvider"])
-    names = [o.name for o in s.get_outputs()]
-    return dict(zip(names, s.run(None, feeds)))
+    m = g.to_onnx(all_outputs)
+    try:
+        s = ort.InferenceSession(m.SerializeToString(), so, providers=["CPUExecutionProvider"])
+        names = [o.name for o in s.get_outputs()]
+        return dict(zip(names, s.run(None, feeds)))
+    except Exception as e:
+        # (an operator onnxruntime has no kernel for, at this opset or type:
+        # the standard's reference, slow but whole)
+        if "NOT_IMPLEMENTED" not in str(e) and "not implemented" not in str(e).lower():
+            raise
+        from onnx.reference import ReferenceEvaluator
+        names = [o.name for o in m.graph.output]
+        return dict(zip(names, ReferenceEvaluator(m).run(None, feeds)))
 
 
 def probe(g, feeds):
@@ -1238,6 +1374,50 @@ def split_wide_linear(g, width=512, at_least=1536):
     return done
 
 
+# Attributes neither the NPU nor the CPU kernels implement: a model that sets
+# one is refused, not run without it.
+_REFUSE = {"BatchNormalization": {"training_mode": 0}, "Resize": {"antialias": 0},
+           "LSTM": {"input_forget": 0, "clip": None, "activation_alpha": None, "activation_beta": None},
+           "GRU": {"clip": None, "activation_alpha": None, "activation_beta": None},
+           "RNN": {"clip": None, "activation_alpha": None, "activation_beta": None}}
+
+
+def refuse(g):
+    for n in g.nodes:
+        for a, d in _REFUSE.get(n.op, {}).items():
+            v = n.attr(a)
+            if v is not None and v != d:
+                die(f"{n.name or n.op}: {n.op} with {a}={v} is not supported")
+
+
+def canonical_deconv(g):
+    """A ConvTranspose given by its output's shape (or auto_pad) with explicit
+    pads instead, as the standard derives them: what it would have to crop, or
+    (less than nothing) rows and columns added at the end."""
+    for n in g.nodes:
+        if n.op != "ConvTranspose" or n.inputs[0] not in g.shape or n.outputs[0] not in g.shape or \
+                n.inputs[1] not in g.shape:
+            continue
+        ap, want = n.attr("auto_pad", "NOTSET"), n.attr("output_shape")
+        if want is None and ap in ("NOTSET", "VALID"):
+            continue
+        xs, ys, r = g.shape[n.inputs[0]][2:], g.shape[n.outputs[0]][2:], len(g.shape[n.inputs[0]]) - 2
+        k = list(n.attr("kernel_shape") or g.shape[n.inputs[1]][2:])
+        s, d = list(n.attr("strides", [1] * r)), list(n.attr("dilations", [1] * r))
+        op = list(n.attr("output_padding", [0] * r))
+        lo, hi = [], []
+        for i in range(r):
+            tot = s[i] * (xs[i] - 1) + op[i] + (k[i] - 1) * d[i] + 1 - ys[i]
+            if tot < 0:
+                op[i], tot = op[i] - tot, 0
+            a, b = (tot // 2, tot - tot // 2) if ap == "SAME_UPPER" else (tot - tot // 2, tot // 2)
+            lo.append(int(a))
+            hi.append(int(b))
+        for a in ("auto_pad", "output_shape"):
+            n.attrs.pop(a, None)
+        n.attrs.update(pads=lo + hi, output_padding=[int(v) for v in op])
+
+
 def drop_noop_pads(g):
     """A Pad by nothing is its input (torch's AveragePool2d with
     count_include_pad exports one): it stays a copy on the CPU otherwise, and
@@ -1255,6 +1435,8 @@ def drop_noop_pads(g):
 
 
 def simplify(g):
+    refuse(g)
+    canonical_deconv(g)
     fold(g)
     drop_noop_pads(g)
     fold_batchnorm(g)

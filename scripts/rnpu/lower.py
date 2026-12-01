@@ -13,9 +13,9 @@ from .ir import die
 
 UNARY = {"Relu", "Sigmoid", "Tanh", "Exp", "Log", "Sqrt", "Abs", "Neg", "Erf", "Sin", "Cos", "Floor", "Ceil",
          "Round", "Reciprocal", "Softplus", "Softsign", "Not", "HardSwish", "Sign", "IsNaN", "IsInf", "Tan",
-         "Atan", "Asin", "Acos", "Sinh", "Cosh", "Mish"}
+         "Atan", "Asin", "Acos", "Sinh", "Cosh", "Mish", "Acosh", "Asinh", "Atanh"}
 BINARY = {"Add", "Sub", "Mul", "Div", "Pow", "Max", "Min", "Equal", "Greater", "Less", "GreaterOrEqual",
-          "LessOrEqual", "And", "Or", "Xor", "Mod", "PRelu", "BitShift", "Sum", "Mean"}
+          "LessOrEqual", "And", "Or", "Xor", "Mod", "PRelu", "Sum", "Mean", "BitwiseAnd", "BitwiseOr", "BitwiseXor"}
 REDUCE = {"ReduceMean", "ReduceSum", "ReduceMax", "ReduceMin", "ReduceProd", "ReduceL2", "ReduceL1",
           "ReduceSumSquare", "ReduceLogSumExp"}
 COPY = {"Reshape", "Flatten", "Squeeze", "Unsqueeze", "Identity"}
@@ -48,6 +48,14 @@ class Emitter:
         return self.ids[name]
 
     def node(self, op, inputs, outputs, **attrs):
+        # An output the model leaves out has no tensor: none at the end, and no
+        # kernel is given one it would write past (an LSTM whose Y nobody asked
+        # for got one float, and wrote the sequence there).
+        outputs = list(outputs)
+        while outputs and not outputs[-1]:
+            outputs.pop()
+        if not all(outputs):
+            die(f"{op}: an output left out before another")
         self.nodes.append({"op": op, "in": [self.tensor(i) if i else -1 for i in inputs],
                            "out": [self.tensor(o) for o in outputs], **attrs})
 
@@ -99,6 +107,9 @@ def cpu_node(em, n):
     x = ins[0] if ins else None
     rank = len(g.shape.get(x, [])) if x else 0
 
+    if op == "IsInf":
+        return em.node(op, ins[:1], outs, positive=int(n.attr("detect_positive", 1)),
+                       negative=int(n.attr("detect_negative", 1)))
     if op in UNARY:
         return em.node(op, ins[:1], outs[:1])
     if op in ("LeakyRelu", "Elu", "Celu", "ThresholdedRelu"):
@@ -121,12 +132,34 @@ def cpu_node(em, n):
         to = np.dtype(__import__("onnx").helper.tensor_dtype_to_np_dtype(n.attr("to")))
         kind = "bool" if to == np.bool_ else "int" if to.type in INT_TYPES else "float"
         return em.node(op, ins, outs, to=kind)
+    if op in ("BitwiseAnd", "BitwiseOr", "BitwiseXor", "BitwiseNot", "BitShift") and \
+            np.dtype(g.dtype[x]).itemsize > 2:
+        # (the CPU's tensors are float32: exact to 24 bits)
+        die(f"{n.name}: {op} of {np.dtype(g.dtype[x])}")
     if op in BINARY:
         if op in ("Sum", "Mean", "Max", "Min") and len(ins) != 2:
             if len(ins) == 1:
                 return em.node("Identity", ins, outs)
-            die(f"{n.name}: variadic {op} over {len(ins)} inputs")
+            # (two at a time; a mean is the sum over their number)
+            acc = ins[0]
+            two = "Add" if op in ("Sum", "Mean") else op
+            for j, t in enumerate(ins[1:]):
+                last = j == len(ins) - 2
+                o = outs[0] if last and op != "Mean" else f"{outs[0]}::v{j}"
+                if o not in g.shape:
+                    g.shape[o] = list(np.broadcast_shapes(tuple(g.shape[acc]), tuple(g.shape[t])))
+                    g.dtype[o] = g.dtype.get(outs[0], np.dtype(np.float32))
+                em.node(two, [acc, t], [o])
+                acc = o
+            if op != "Mean":
+                return None
+            c = f"{outs[0]}::n"
+            g.consts[c] = np.array(len(ins), np.float32)
+            g.shape[c], g.dtype[c] = [], np.dtype(np.float32)
+            return em.node("Div", [acc, c], outs)
         extra = {"fmod": int(n.attr("fmod", 0))} if op == "Mod" else {}
+        if op == "Div" and np.issubdtype(np.dtype(g.dtype.get(outs[0], np.float32)), np.integer):
+            extra["integer"] = 1
         return em.node(op, ins, outs, **extra)
     if op == "Where":
         return em.node(op, ins, outs)
@@ -165,7 +198,8 @@ def cpu_node(em, n):
         if op == "ConvTranspose":
             extra["output_padding"] = list(n.attr("output_padding", [0, 0]))
             if n.attr("output_shape") is not None or n.attr("auto_pad", "NOTSET") != "NOTSET":
-                # Output shape is known: derive the begin pads from it.
+                # (as ir.canonical_deconv, which leaves none of them in a
+                # graph it has seen) Output shape is known: the begin pads.
                 rk = len(g.shape[x]) - 2
                 out = g.shape[outs[0]][2:]
                 inn = g.shape[x][2:]
@@ -178,6 +212,49 @@ def cpu_node(em, n):
                 p = [0, pb[0], 0, pe[0]] if rk == 1 else [pb[0], pb[1], pe[0], pe[1]]
         return em.node(op, ins, outs, kernel=k, strides=s, pads=p, dilations=d, group=int(n.attr("group", 1)),
                        **extra)
+    if op in ("BitwiseNot", "BitShift"):
+        t = np.iinfo(np.dtype(g.dtype[x]))
+        return em.node(op, ins, outs, lo=float(t.min), hi=float(t.max), bits=int(t.bits),
+                       left=int(n.attr("direction", "") == "LEFT"))
+    if op in ("ScatterElements", "Scatter", "ScatterND"):
+        return em.node("ScatterND" if op == "ScatterND" else "ScatterElements", ins, outs,
+                       axis=_axis(n.attr("axis", 0), rank), reduction=n.attr("reduction", "none"))
+    if op == "GatherND":
+        return em.node(op, ins, outs, batch=int(n.attr("batch_dims", 0)))
+    if op == "TopK":
+        return em.node(op, ins[:1], outs, axis=_axis(n.attr("axis", -1), rank), largest=int(n.attr("largest", 1)))
+    if op == "OneHot":
+        off, on = _floats(g, ins[2])
+        return em.node(op, ins[:1], outs, axis=_axis(n.attr("axis", -1), rank + 1), off=off, on=on,
+                       depth=int(np.asarray(g.consts[ins[1]]).reshape(-1)[0]))
+    if op == "CumProd":
+        return em.node(op, ins[:1], outs, axis=_axis(_ints(g, ins[1], f"{n.name}: axis")[0], rank),
+                       exclusive=int(n.attr("exclusive", 0)), reverse=int(n.attr("reverse", 0)))
+    if op == "LRN":
+        return em.node(op, ins, outs, size=int(n.attr("size")), alpha=float(n.attr("alpha", 1e-4)),
+                       beta=float(n.attr("beta", 0.75)), bias=float(n.attr("bias", 1.0)))
+    if op == "ReverseSequence":
+        return em.node(op, ins, outs, batch_axis=int(n.attr("batch_axis", 1)), time_axis=int(n.attr("time_axis", 0)))
+    if op == "MaxUnpool" and len(ins) > 2 and ins[2]:
+        die(f"{n.name}: MaxUnpool with an output shape (its indices are of another)")
+    if op in ("Det", "MaxUnpool"):
+        return em.node(op, ins[:2] if op == "MaxUnpool" else ins, outs)
+    if op in ("MaxPool", "AveragePool", "LpPool") and rank > 4:
+        if len(outs) > 1 and outs[1]:
+            die(f"{n.name}: MaxPool indices are not supported")
+        r = rank - 2
+        k, s = list(n.attr("kernel_shape")), list(n.attr("strides", [1] * r))
+        d, p = list(n.attr("dilations", [1] * r)), list(n.attr("pads", [0] * (2 * r)))
+        if n.attr("auto_pad", "NOTSET") in ("SAME_UPPER", "SAME_LOWER"):
+            lo, hi = [], []
+            for i in range(r):
+                o = g.shape[outs[0]][2 + i]
+                tot = max(0, (o - 1) * s[i] + (k[i] - 1) * d[i] + 1 - g.shape[x][2 + i])
+                a = tot // 2 if n.attr("auto_pad") == "SAME_UPPER" else tot - tot // 2
+                lo, hi = lo + [a], hi + [tot - a]
+            p = lo + hi
+        return em.node("PoolNd", ins[:1], outs[:1], kind=op, kernel=k, strides=s, pads=p, dilations=d,
+                       count_include_pad=int(n.attr("count_include_pad", 0)), p=int(n.attr("p", 2)))
     if op in ("MaxPool", "AveragePool", "LpPool"):
         if len(outs) > 1 and outs[1]:
             die(f"{n.name}: MaxPool indices are not supported")
@@ -251,7 +328,7 @@ def cpu_node(em, n):
         if ctm == "tf_crop_and_resize":
             die(f"{n.name}: Resize with tf_crop_and_resize")
         return em.node("Resize", ins[:1], outs, scales=[float(v) for v in scales], mode=mode,
-                       ctm=ctm, nearest=n.attr("nearest_mode", "round_prefer_floor"),
+                       ctm=ctm, nearest="floor" if op == "Upsample" else n.attr("nearest_mode", "round_prefer_floor"),
                        cubic_a=float(n.attr("cubic_coeff_a", -0.75)), exclude_outside=int(n.attr("exclude_outside", 0)))
     if op in ("DepthToSpace", "SpaceToDepth"):
         return em.node(op, ins, outs, blocksize=int(n.attr("blocksize")), mode=n.attr("mode", "DCR"))
@@ -264,8 +341,27 @@ def cpu_node(em, n):
     if op in ("GridSample", "cstGridSample"):
         return em.node("GridSample", ins, outs, mode=n.attr("mode", "bilinear"),
                        padding=n.attr("padding_mode", "zeros"), align_corners=int(n.attr("align_corners", 0)))
+    if op in ("QuantizeLinear", "DequantizeLinear"):
+        q = op == "QuantizeLinear"
+        t = np.dtype(g.dtype[outs[0] if q else x])
+        if t.kind not in "iu":
+            die(f"{n.name}: {op} to or from {t}")
+        lo, hi = np.iinfo(t).min, np.iinfo(t).max
+        return em.node(op, ins[:3], outs, axis=_axis(n.attr("axis", 1), rank) if rank else 0,
+                       block=int(n.attr("block_size", 0)), lo=float(lo), hi=float(hi))
     if op in ("LSTM", "GRU", "RNN"):
         acts = n.attr("activations")
+        if len(ins) > 4 and ins[4]:
+            T_ = int(g.shape[x][0])
+            if ins[4] not in g.consts or any(int(v) != T_ for v in np.asarray(g.consts[ins[4]]).reshape(-1)):
+                die(f"{n.name}: sequences of different lengths")
+        D_ = 2 if n.attr("direction", "forward") == "bidirectional" else 1
+        T_, B_, H_ = int(g.shape[x][0]), int(g.shape[x][1]), int(n.attr("hidden_size"))
+        outs = list(outs)
+        for j, sh in enumerate(([T_, D_, B_, H_], [D_, B_, H_], [D_, B_, H_])):
+            if j < len(outs) and not outs[j]:  # (left out: the kernel still writes it)
+                outs[j] = f"{n.name or op}:{next(o for o in outs if o)}:out{j}"
+                g.shape[outs[j]], g.dtype[outs[j]] = sh, np.dtype(np.float32)
         return em.node(op, ins, outs, hidden=int(n.attr("hidden_size")), direction=n.attr("direction", "forward"),
                        linear_before_reset=int(n.attr("linear_before_reset", 0)),
                        layout=int(n.attr("layout", 0)), activations=list(acts) if acts else [])
