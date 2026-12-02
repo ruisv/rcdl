@@ -795,6 +795,9 @@ def main(argv=None):
     if args.precision == "int8" and args.int8_linear and not qdq and os.environ.get("RNPU_PSA", "1") != "0":
         ir.psa_attention(g)  # (before the calibration: its tensors get ranges)
 
+    if args.precision == "int8" and os.environ.get("RNPU_FOCUS", "1") != "0":
+        ir.focus_conv(g)  # (before the calibration: the Concat's range is gone)
+
     P = None
     ranges = None
     if args.precision == "int8":

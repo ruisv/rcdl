@@ -1304,6 +1304,70 @@ def large_negative_scores(g, vals, big):
     return safe
 
 
+def focus_conv(g):
+    """YOLOv5's Focus: the four pixels of every 2 x 2 block as channels (Slices
+    by 2 along both axes, a Concat), then a convolution of stride 1: one
+    convolution of the input itself, kernel 2k, stride 2, padding 2p, its
+    weights the same numbers in other places. In int8 the NPU then reads the
+    image's pixels itself (its 2 x 2 space-to-depth copy is the Focus). Not in
+    fp16, whose image is converted on the CPU first: there it measured slower
+    (YOLOP 113.5 to 117.3 ms). Returns how many."""
+    def axis_slice(n):
+        """(source, axis 2 or 3, start) of a Slice by 2 of one spatial axis."""
+        if n.op != "Slice" or len(n.inputs) < 5 or not all(i in g.consts for i in n.inputs[1:5]):
+            return None
+        st, en, ax, sp = (np.asarray(g.consts[i]).reshape(-1) for i in n.inputs[1:5])
+        if st.size != 1 or int(sp[0]) != 2 or int(st[0]) not in (0, 1) or int(en[0]) < 2 ** 30:
+            return None
+        return n.inputs[0], int(ax[0]) % 4, int(st[0])
+
+    done = 0
+    prod, cons = g.producers(), g.consumers()
+    for cat in list(g.nodes):
+        if cat.op != "Concat" or cat.attr("axis") not in (1, -3) or len(cat.inputs) != 4:
+            continue
+        offs, src = [], None
+        for t in cat.inputs:
+            b = prod.get(t)
+            s2 = axis_slice(b) if b is not None else None
+            a = prod.get(s2[0]) if s2 is not None else None
+            s1 = axis_slice(a) if a is not None else None
+            if s2 is None or s1 is None or {s1[1], s2[1]} != {2, 3}:
+                break
+            o = {s1[1]: s1[2], s2[1]: s2[2]}
+            offs.append((o[2], o[3]))
+            if src not in (None, s1[0]):
+                break
+            src = s1[0]
+        else:
+            if sorted(offs) != [(0, 0), (0, 1), (1, 0), (1, 1)] or not g.shape.get(src) or len(g.shape[src]) != 4:
+                continue
+            cs = cons.get(cat.outputs[0], [])
+            if len(cs) != 1 or cs[0].op != "Conv" or cat.outputs[0] in g.outputs or cs[0].inputs[1] not in g.consts:
+                continue
+            cv = cs[0]
+            N, C, H, W = g.shape[src]
+            w = np.asarray(g.consts[cv.inputs[1]], np.float32)
+            O, I, kh, kw = w.shape
+            if H % 2 or W % 2 or I != 4 * C or cv.attr("group", 1) != 1 or list(cv.attr("strides", [1, 1])) != [1, 1] or \
+                    list(cv.attr("dilations", [1, 1])) != [1, 1] or cv.attr("auto_pad", "NOTSET") not in ("NOTSET", "VALID"):
+                continue
+            pads = list(cv.attr("pads", [0, 0, 0, 0]))
+            w2 = np.zeros((O, C, 2 * kh, 2 * kw), np.float32)
+            for k, (a, b) in enumerate(offs):
+                w2[:, :, a::2, b::2] = w[:, k * C:(k + 1) * C]
+            wn = g.fresh(cv.inputs[1] + ":focus")
+            g.consts[wn], g.shape[wn], g.dtype[wn] = w2, list(w2.shape), np.dtype(np.float32)
+            cv.inputs = [src, wn] + list(cv.inputs[2:])
+            cv.attrs = dict(cv.attrs, kernel_shape=[2 * kh, 2 * kw], strides=[2, 2], pads=[2 * p for p in pads])
+            done += 1
+            prod, cons = g.producers(), g.consumers()
+    if done:
+        g.prune()
+        g.toposort()
+    return done
+
+
 def gemm_on_tokens(g):
     """Reshape [1, M, K] to [M, K], Gemm by a constant, Reshape back to
     [1, M, N] (what onnxsim makes of a MatMul and an Add on tokens): the linear
