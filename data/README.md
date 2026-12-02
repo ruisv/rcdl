@@ -120,6 +120,11 @@ DejaVu / Ubuntu fonts; its picture is `images/obb.jpg`).
 (ImageNet mean / std), decoded by `rcdl.decode_box_scores` (0.5, NMS IoU 0.6);
 `tests/test_box_score_board_py.py`.
 
+`rfdetr_seg_nano_bus_ref.npz` (`boxes`, `logits`, `masks`): the float
+RF-DETR-Seg Nano's rows for the five queries that pass 0.5 on
+`images/bus.jpg` stretched to 312 x 312 by OpenCV, its 78 x 78 mask logits
+among them.
+
 ## pp_doclayout_plus_l_labels.txt
 
 PP-DocLayout_plus-L's 20 layout classes in index order, from its published
@@ -144,4 +149,11 @@ pixels. `tests/test_rtmo_board_py.py`.
 0, 90 clockwise, 180 and 90 counter-clockwise, centre-cropped by
 `rcdl.center_crop_box` (0.875) and OpenCV's bilinear resize to 224 x 224, the
 float PP-LCNet_x1_0_doc_ori on each. `tests/test_doc_orientation_board_py.py`.
+
+## face/lvface_t_ref.npz — LVFace reference
+
+`crops` (2 x 112 x 112 x 3, RGB): the two faces of `images/zidane.jpg`, found
+by RetinaFace and warped onto the five-point ArcFace template by OpenCV;
+`embeddings`: the float LVFace-T's unit vectors for them.
+`tests/test_lvface_board_py.py`.
 

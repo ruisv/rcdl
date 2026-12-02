@@ -7,6 +7,12 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Added
+- **Face recognition with MIT weights** (LVFace-T): the same five-point
+  aligned crop through the same `face_recognizer()`, on the open NPU backend
+  in fp16, as an alternative to ArcFace R50, whose weights are for
+  non-commercial research. Against the float model on 15 aligned faces: mean
+  embedding cosine 0.99994, pairwise similarities within 0.003; 20 ms on one
+  core of an RK3588.
 - **Document orientation** (PP-LCNet_x1_0_doc_ori): a page turned 0, 90,
   180 or 270 degrees, through the plain `classifier(apply_softmax=False)`, on
   the open NPU backend in fp16. Against the float model on 21 pages each turned

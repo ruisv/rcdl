@@ -145,6 +145,7 @@ video pipelines.
 |---|---|---|
 | Object detection | `engine.detector()` | YOLOv8 · YOLO11 · YOLO26 |
 | Object detection, DETR (no NMS) | `engine.detr_detector()` | RF-DETR Nano · D-FINE Nano (open NPU backend) |
+| Instance segmentation, DETR (no NMS) | `engine.detr_segmenter()` | RF-DETR-Seg Nano (open NPU backend) |
 | Document layout (20 classes) | `engine.detr_detector()` | PP-DocLayout_plus-L (open NPU backend) |
 | Document layout, fast (23 classes) | `engine.box_score_detector()` | PP-DocLayout-S (open NPU backend) |
 | Document orientation (0/90/180/270°) | `engine.classifier(apply_softmax=False)` | PP-LCNet doc_ori (open NPU backend) |
@@ -159,7 +160,7 @@ video pipelines.
 | Oriented boxes | `engine.obb_detector()` | YOLOv8-obb · YOLO26-obb |
 | Monocular depth | `engine.depth_estimator()` | Depth-Anything-V2-Small |
 | OCR (detection · direction · recognition) | `engine.text_detector()` and friends | PP-OCRv4 · v5 · v6 |
-| Face detection + recognition | `engine.face_detector()` · `engine.face_recognizer()` | RetinaFace · ArcFace R50 |
+| Face detection + recognition | `engine.face_detector()` · `engine.face_recognizer()` | RetinaFace · ArcFace R50 · LVFace-T (MIT weights, open NPU backend) |
 | Image / person embeddings | `engine.embedder()` | SigLIP · OSNet |
 | Sparse features and matching | `engine.feature_extractor()` | XFeat |
 | Dense optical flow | `engine.flow_estimator()` | NeuFlow v2 |

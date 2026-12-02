@@ -57,12 +57,14 @@ rknn-toolkit2 2.3.2 from the airockchip model zoo.
 | `dfine_n_640_fp16.rnpu` | detection, DETR (D-FINE Nano); open NPU backend only | 640×640 u8 | rgb, **stretched** | `boxes[1,300,4]` + `logits[1,300,80]`, the 80 contiguous COCO indices; x / 255 in the build. `engine.detr_detector(coco_category_ids=False)` |
 | `pp_doclayout_plus_l_800_fp16.rnpu` | document layout (PP-DocLayout_plus-L, RT-DETR-L); open NPU backend only | 800×800 u8 | rgb, **stretched** | `boxes[1,300,4]` + `logits[1,300,20]`, the 20 classes of `data/pp_doclayout_plus_l_labels.txt` (paragraph title, text, table, image, formula, header, footer, seal, chart ...); the published ONNX cut before its post-processing, x / 255 in the build. `engine.detr_detector(coco_category_ids=False)` |
 | `pp_doclayout_s_480_fp16.rnpu` | document layout, fast (PP-DocLayout-S, PicoDet-S); open NPU backend only | 480×480 u8 | rgb, **stretched** | `boxes[1,4789,4]` (x1, y1, x2, y2 in input pixels) + `scores[1,23,4789]` probabilities over the 23 classes of `data/pp_doclayout_s_labels.txt`; the export cut before its NMS, which runs on the CPU (IoU 0.6). ImageNet mean / std in the build. `engine.box_score_detector()` |
+| `rfdetr_seg_nano_312_fp16.rnpu` | instance seg, DETR (RF-DETR-Seg Nano); open NPU backend only | 312×312 u8 | rgb, **stretched** | `boxes[1,100,4]` + `logits[1,100,91]` (COCO category ids) + mask logits `[1,100,78,78]` over the whole input, resized bilinearly and kept where positive, within each box; no NMS. `engine.detr_segmenter()` |
 | `yolo26n-seg_rk3588.rknn` | instance seg | 640×640 u8 | rgb | 13 outputs, the v8-seg layout with 4-channel box branches. Prototypes are built from **all three scales**, not P3 alone |
 | `yolo26n-pose_rk3588.rknn` | pose | 640×640 u8 | rgb | 9 outputs: per scale box(4), cls(1, sigmoid on the CPU), keypoints(51) raw. **Decode with `kpt_decode="cell_relative_whole"`** — see below |
 | `yolo26n-obb_rk3588.rknn` | oriented boxes | 640×640 u8 | rgb | 9 outputs: per scale box(4), cls(15), angle(1). **The angle is in RADIANS** — decode with `angle_bias=0`, `angle_scale=1` |
 | `yolo26n-cls_rk3588.rknn` | classification | 224×224 u8 | rgb | `[1,1000]` with the **softmax IN the graph** — pass `apply_softmax=False` |
 | `rtmo_s_dense_640_fp16.rnpu` + `rtmo_s_dcc_8_fp16.rnpu` | multi-person pose, one stage (RTMO-s); open NPU backend only | 640×640 u8 | **bgr**, raw 0..255 | dense: `boxes[1,2000,4]` (x1, y1, x2, y2), `scores[1,2000,1]`, pose vectors `[1,2000,256]`, visibility `[1,2000,17]`; the NMS on the CPU; dcc: 8 kept rows (`[1,8,256]`, box + score `[1,8,5]`, anchor point `[1,8,2]`) → keypoints `[1,8,17,2]`. `rcdl.RtmoPoseEstimator(dense, dcc)` |
 | `pp_lcnet_doc_ori_224_fp16.rnpu` | document orientation (PP-LCNet_x1_0_doc_ori); open NPU backend only | 224×224 u8 | rgb | `[1,4]` **softmax in-graph** — pass `apply_softmax=False`; class k = the page turned k × 90° clockwise (turn it back k × 90° counter-clockwise to read) |
+| `lvface_t_112_fp16.rnpu` | face recognition (identity), LVFace-T; open NPU backend only | 112×112 u8 | rgb | `[1,512]` embedding, L2-normalised on read-out; the (x−127.5)/127.5 is in the build; the same five-point aligned crop as ArcFace. MIT weights, an alternative to ArcFace's non-commercial ones |
 | `yolov8n-seg_rk3588.rknn` | instance seg | 640×640 u8 | rgb | 13 outputs: per scale `box(64)`, `cls(80)`, `sum(1)`, `mc(32)` + `proto[1,32,160,160]`, NCHW |
 | `yolov8n-pose_rk3588.rknn` | pose | 640×640 u8 | rgb | 4 outputs: per scale **fused** `[1,65,H,W]` = 64 DFL + 1 class, plus `keypoints[1,17,3,8400]` f16. **Sigmoid applied on the CPU.** |
 | `yolov8n-obb_rk3588.rknn` | oriented boxes | 640×640 u8 | rgb | 4 outputs: per scale **fused** `[1,79,H,W]` = 64 DFL + 15 DOTA classes, plus `angle[1,1,8400]` (sigmoid in-graph; decode as `(a − 0.25)·π`). **Class sigmoid on the CPU.** |
@@ -689,6 +691,14 @@ That is now measured rather than asserted. Taking one face from `zidane.jpg`:
 | itself, **box-cropped instead of five-point aligned** | **0.493** |
 | the three other (different) people in the samples | −0.10 – +0.08 |
 
+LVFace-T (`lvface_t_112_fp16.rnpu`, ByteDance, ICCV 2025) takes the same crop
+through the same `face_recognizer()`; its weights are MIT, where ArcFace's are
+for non-commercial research. Its fp16 build agrees with the float model to a
+cosine of 0.99994 on average over 15 aligned faces (0.99989 at worst). The
+pairwise similarities move by at most 0.003. The four different people in the
+samples score at most +0.08 against each other, and the same face through
+those nuisances at least 0.996. It takes 20 ms on one core of an RK3588.
+
 The box crop keeps enough to look plausible and loses half the identity. That is
 why `FaceRecognizer` owns the warp instead of handing the caller a matrix: the
 template, the output size, the channel order and whether the model wants bytes
@@ -929,6 +939,7 @@ stretched images, detections at score 0.5 matched by class and IoU 0.5:
 | `dfine_n_640_fp16.rnpu` | 20 COCO | 0.998 | 0.0012 | 73 / 49 ms |
 | `pp_doclayout_plus_l_800_fp16.rnpu` | 20 rendered pages + `ocr.jpg` | 1.000 | 0.0001 | 409 / 249 ms |
 | `pp_doclayout_s_480_fp16.rnpu` (NMS, below) | 20 rendered pages + `ocr.jpg` | 0.992 | 0.0016 | 19 / 9 ms |
+| `rfdetr_seg_nano_312_fp16.rnpu` (masks: mean IoU 0.994 to float) | 20 COCO | 0.988 | — | 209 / 159 ms |
 
 Every unmatched detection scores within 0.03 of the threshold. Times are
 medians of 20 runs with the default governors (CPU schedutil, NPU on demand).

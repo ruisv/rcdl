@@ -133,6 +133,7 @@ target_link_libraries(app PRIVATE rcdl::rcdl)
 |---|---|---|
 | 目标检测 | `engine.detector()` | YOLOv8 · YOLO11 · YOLO26 |
 | 目标检测，DETR（无 NMS） | `engine.detr_detector()` | RF-DETR Nano · D-FINE Nano（开放 NPU 后端） |
+| 实例分割，DETR（无 NMS） | `engine.detr_segmenter()` | RF-DETR-Seg Nano（开放 NPU 后端） |
 | 文档版面分析（20 类） | `engine.detr_detector()` | PP-DocLayout_plus-L（开放 NPU 后端） |
 | 文档版面分析，快速（23 类） | `engine.box_score_detector()` | PP-DocLayout-S（开放 NPU 后端） |
 | 文档方向（0/90/180/270°） | `engine.classifier(apply_softmax=False)` | PP-LCNet doc_ori（开放 NPU 后端） |
@@ -147,7 +148,7 @@ target_link_libraries(app PRIVATE rcdl::rcdl)
 | 旋转框 | `engine.obb_detector()` | YOLOv8-obb · YOLO26-obb |
 | 单目深度 | `engine.depth_estimator()` | Depth-Anything-V2-Small |
 | OCR（检测 · 方向 · 识别） | `engine.text_detector()` 等 | PP-OCRv4 · v5 · v6 |
-| 人脸检测 + 识别 | `engine.face_detector()` · `engine.face_recognizer()` | RetinaFace · ArcFace R50 |
+| 人脸检测 + 识别 | `engine.face_detector()` · `engine.face_recognizer()` | RetinaFace · ArcFace R50 · LVFace-T（MIT 权重，开放 NPU 后端） |
 | 图像 / 行人特征 | `engine.embedder()` | SigLIP · OSNet |
 | 稀疏特征与匹配 | `engine.feature_extractor()` | XFeat |
 | 稠密光流 | `engine.flow_estimator()` | NeuFlow v2 |

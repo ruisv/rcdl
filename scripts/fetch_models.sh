@@ -231,6 +231,12 @@ REGISTRY=(
   # (ustc-community/dfine-nano-coco), opset 17, (pred_boxes, logits).
   # DetrDetector with coco_category_ids=False.
   "dfine_n_640_fp16.rnpu|convert|detr/dfine_n_640_fp16.rnpu"
+  # RF-DETR-Seg Nano instance segmentation (Apache-2.0, Roboflow): an OPEN NPU
+  # BACKEND build, fp16, 312x312 u8 rgb stretched, ImageNet mean / std in the
+  # build -> boxes [1,100,4], logits [1,100,91] (COCO category ids), mask
+  # logits [1,100,78,78]. RFDETRSegNano().export(opset_version=17).
+  # DetrSegmenter.
+  "rfdetr_seg_nano_312_fp16.rnpu|convert|detr/rfdetr_seg_nano_312_fp16.rnpu"
   # PP-DocLayout_plus-L document layout (Apache-2.0, PaddleOCR; RT-DETR-L, 20
   # classes: data/pp_doclayout_plus_l_labels.txt): an OPEN NPU BACKEND build,
   # fp16, 800x800 u8 rgb stretched, x / 255 in the build. From the published
@@ -263,6 +269,12 @@ REGISTRY=(
   # class k is a page turned k x 90 degrees clockwise. paddle2onnx (opset 16)
   # of the published inference model. classifier(apply_softmax=False).
   "pp_lcnet_doc_ori_224_fp16.rnpu|convert|doc_ori/pp_lcnet_doc_ori_224_fp16.rnpu"
+  # LVFace-T face recognition (bytedance, MIT code and weights; trained on
+  # Glint360K): an OPEN NPU BACKEND build, fp16, 112x112 u8 rgb five-point
+  # aligned (the ArcFace template), (x - 127.5) / 127.5 in the build -> [1,512].
+  # The published ONNX (LVFace-T_Glint360K), batch fixed to 1.
+  # face_recognizer().
+  "lvface_t_112_fp16.rnpu|convert|face/lvface_t_112_fp16.rnpu"
   "rtmo_s_dense_640_fp16.rnpu|convert|pose/rtmo_s_dense_640_fp16.rnpu"
   "rtmo_s_dcc_8_fp16.rnpu|convert|pose/rtmo_s_dcc_8_fp16.rnpu"
   # Matcha-TTS (zh-en) acoustic model: encoder + duration predictor (128
