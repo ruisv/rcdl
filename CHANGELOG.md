@@ -770,7 +770,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   and `0` none. Of 463 models of one operator with random shapes and parameters
   (101 operators), 299 ran wholly on the NPU and were right by default, 376 with
   all; 124 cases are kept in `tests/test_rnpu_npu_nodes.py`. Hardmax, ArgMax and
-  ArgMin over channels too, with `RNPU_LEGAL=all` (ties go to the first).
+  ArgMin over channels too, with `RNPU_LEGAL=all` (ties go to the first), and
+  LSTMs and GRUs step by step (forward, one sequence, no initial state).
 - **The open backend runs 129 of the 172 operators ONNX's own node tests cover
   in full, and 1307 of the 1488 tests that apply** (91 and 783 before), on its
   CPU kernels. Operators the standard defines by others (Attention,
