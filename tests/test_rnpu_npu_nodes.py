@@ -26,6 +26,7 @@ from onnx import TensorProto as T, helper as h, numpy_helper as nh, save  # noqa
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import rnpu.__main__ as compiler  # noqa: E402
+from rnpu import mpack  # noqa: E402
 from rnpu_cases import CASES  # noqa: E402
 
 # Conversions and layouts, not work.
@@ -280,3 +281,44 @@ def test_an_int8_squeeze_and_excitation_gate_on_the_npu_with_int8_gates(tmp_path
     assert ("Mul" not in cpu) == gates, cpu
     cos = float((got * want).sum() / (np.linalg.norm(got) * np.linalg.norm(want)))
     assert cos > 0.995, cos
+
+
+@pytest.mark.parametrize("once", [False, True])
+def test_fp16_lut_once_takes_the_gate_out_of_the_table(tmp_path, once):
+    """--lut-once: a squeeze-and-excitation's hard sigmoid as the EW stage's
+    minimum with ones (clip(x, 0, 1), no table) and the hard swishes with one
+    table step; the block computes the same within fp16's error."""
+    rng = np.random.default_rng(12)
+    c = lambda nm, a: nh.from_array(np.asarray(a, np.float32), nm)
+    n = h.make_node
+    init = [c("w0", rng.standard_normal((32, 16, 3, 3)) * 0.2), c("w1", rng.standard_normal((8, 32, 1, 1)) * 0.3),
+            c("w2", rng.standard_normal((32, 8, 1, 1)) * 0.3), c("b2", rng.standard_normal(32)),
+            c("w3", rng.standard_normal((16, 32, 1, 1)) * 0.2)]
+    nodes = [n("Conv", ["x", "w0"], ["a"], pads=[1] * 4), n("HardSwish", ["a"], ["s"]), n("GlobalAveragePool", ["s"], ["m"]),
+             n("Conv", ["m", "w1"], ["e1"]), n("Relu", ["e1"], ["e2"]), n("Conv", ["e2", "w2", "b2"], ["e3"]),
+             n("HardSigmoid", ["e3"], ["gt"], alpha=0.2, beta=0.5), n("Mul", ["s", "gt"], ["p"]),
+             n("Conv", ["p", "w3"], ["q"]), n("HardSwish", ["q"], ["y"])]
+    m = h.make_model(h.make_graph(nodes, "g", [h.make_tensor_value_info("x", T.FLOAT, [1, 16, 24, 40])],
+                                  [h.make_tensor_value_info("y", T.FLOAT, [1, 16, 24, 40])], init),
+                     opset_imports=[h.make_opsetid("", 14)])
+    m.ir_version = 8
+    x = rng.standard_normal((1, 16, 24, 40)).astype(np.float32)
+    want = ort.InferenceSession(m.SerializeToString(), providers=["CPUExecutionProvider"]).run(None, {"x": x})[0]
+    f, r, s = tmp_path / "m.onnx", tmp_path / "m.rnpu", tmp_path / "s.npz"
+    save(m, str(f))
+    np.savez(s, in0=x)
+    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        compiler.main([str(f), str(r), "--precision", "fp16", "--plain-input", "--input-type", "f32", "--sample", str(s)] +
+                      (["--lut-once"] if once else []))
+    np.save(tmp_path / "x.npy", x)
+    p = subprocess.run([str(RUN), str(r), "--core", "0", "--out", str(tmp_path / "o"), str(tmp_path / "x.npy")],
+                       capture_output=True, text=True, timeout=60)
+    assert p.returncode == 0, p.stderr[-300:]
+    got = np.load(tmp_path / "o0.npy").reshape(want.shape).astype(np.float64)
+    amp = float(np.abs(want).max())
+    assert np.abs(got - want).max() <= 1e-2 * amp, (np.abs(got - want).max(), amp)
+    nodes_ = mpack.loads(r.read_bytes())["nodes"]
+    mins = [q for q in nodes_ if q.get("add_min")]
+    assert (len(mins) == 1) == once, [q.get("act") for q in nodes_ if q["op"] == "NpuConv"]
+    steps = {q.get("lut_step") for q in nodes_ if q["op"] == "NpuConv" and q.get("act") == 4}
+    assert len(steps) == 1 or not once, steps

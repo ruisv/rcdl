@@ -460,7 +460,7 @@ def _matmul_dyn(g, n):
 
 
 def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False, big=(), npu_attention=True,
-         amax=None, int8_linear=False, pc_outputs=False, int8_gates=False):
+         amax=None, int8_linear=False, pc_outputs=False, int8_gates=False, lut_once=False):
     """Decides which ONNX nodes become NPU nodes. Returns the Plan. With
     fp16, the float path: convolutions with ReLU, LeakyReLU or PReLU (the
     lookup table, the fused addend and the DPU-only operators are int8 only
@@ -785,12 +785,33 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
             if ft is not None:
                 out, act_a, act_b = ft
                 act = ACT_TABLE
+        # lut_once (fp16): a hard sigmoid of a small output (a squeeze-and-
+        # excitation's gate) in no table: alpha and beta in the weights and
+        # bias, then the EW stage's minimum with ones and its ReLU, clip(x,
+        # 0, 1) exactly; and every hard swish with one step (hs_amax). The
+        # table is then loaded once, not before every gate (PP-OCR's
+        # direction classifier: 125 -> 103 tasks, 4.8% faster). Not the
+        # default: elsewhere the coarser steps cost up to 2e-4 of cosine.
+        add, add_min = None, False
+        if fp16 and act == ACT_HARDSIGMOID and conv.get("w") is not None and len(g.shape.get(out, [])) == 4 and \
+                int(np.prod(g.shape[out])) <= 65536 and not any(conv.get(k) for k in ("gap", "ones", "ident", "deconv",
+                                                                                         "pix", "row_scale", "col_scale")) \
+                and lut_once:
+            OC = int(np.asarray(conv["w"]).shape[0])
+            conv["w"] = np.asarray(conv["w"], np.float32) * np.float32(act_a)
+            b0 = np.zeros(OC, np.float32) if conv.get("b") is None else np.asarray(conv["b"], np.float32).reshape(-1)
+            conv["b"] = b0 * np.float32(act_a) + np.float32(act_b)
+            conv["wname"] = None
+            add, add_min = out + ":one", True
+            g.consts[add] = np.ones(g.shape[out], np.float32)
+            g.shape[add] = list(g.shape[out])
+            act, relu, act_a, act_b = ACT_NONE, True, 0.0, 0.0
         conv["act_a"], conv["act_b"] = act_a, act_b
         step = lut_step(act, out)
         if step is not None:
             P.f16s[out] = step
-        return Op("conv", members[-1], members, [x or n.inputs[0]], out, act=act, relu=relu, add=None, prelu=prelu,
-                  lut_step=step, **conv)
+        return Op("conv", members[-1], members, [x or n.inputs[0]], out, act=act, relu=relu, add=add, prelu=prelu,
+                  lut_step=step, add_min=add_min, **conv)
 
     def prelu_absmax(t):
         """The largest |value| of int8 tensor t: its calibrated range."""
@@ -800,6 +821,13 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
     def act_ok(n):
         """lut_act(), limited to what the precision runs."""
         return lut_act(g, n)
+
+    # With lut_once, the largest hard swish output of the sample: their
+    # common step's (a table per step, and a load before every layer whose
+    # table differs).
+    lut_once = fp16 and (lut_once or bool(os.environ.get("RNPU_LUT_ONCE")))
+    hs_amax = max([float((amax or {}).get(n.outputs[0], 0.0)) for n in g.nodes if n.op == "HardSwish"] or [0.0]) \
+        if lut_once else 0.0
 
     def folds_step(t):
         """Some reader of t (past layout operators) takes its step into fp16
@@ -834,6 +862,8 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
         if step < 2.0 ** -12 and folds_step(out):
             step = 2.0 ** -12
         m = float((amax or {}).get(out, 8.0))
+        if act == ACT_HARDSWISH and hs_amax:
+            m = max(m, hs_amax)  # (one step for every hard swish: one table, loaded once)
         while m / step > 15000.0:  # room for a sum of two such outputs as well
             step *= 2.0
         return step if step <= 2.0 ** -4 else None
@@ -2464,6 +2494,8 @@ def conv_attrs_f16(P, op):
         a["add"], a["add_q"] = 1, [1.0, 0]
         if getattr(op, "add_mul", False):
             a["add_mul"] = 1
+        if getattr(op, "add_min", False):
+            a["add_min"] = 1
     if getattr(op, "deconv", 0):
         a["deconv"] = int(op.deconv)
         if getattr(op, "deconv_h", 0):

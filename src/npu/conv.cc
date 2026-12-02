@@ -1463,7 +1463,9 @@ struct Conv2d::Impl {
       // fp16: + (or *) the addend as it is, in fp16 (the vendor runtime's
       // fp16 ConvAdd and its LayerNorm's broadcast products: EW_CFG
       // 0x108202c0 / 0x108003c4, ERDMA data size 2).
-      emit(REG_DPU_EW_CFG, (d.add_mul ? 0x108003c4u : 0x108202c0u) & ~(reluOn() ? DPU_EW_CFG_EW_RELU_BYPASS(1) : 0u));
+      // (add_min: EW_ALU_ALGO 1, the minimum, exact in fp16; the ReLU after it)
+      emit(REG_DPU_EW_CFG, (d.add_mul ? 0x108003c4u : d.add_min ? 0x108102c0u : 0x108202c0u) &
+                               ~(reluOn() ? DPU_EW_CFG_EW_RELU_BYPASS(1) : 0u));
       emit(REG_DPU_EW_CVT_OFFSET_VALUE, 0);
       emit(REG_DPU_EW_CVT_SCALE_VALUE, DPU_EW_CVT_SCALE_VALUE_EW_OP_CVT_SCALE(1));
     } else if (d.add) {
@@ -1756,6 +1758,7 @@ Conv2d::Conv2d(const Device& dev, const Conv2dDesc& desc, const uint8_t* weights
   }
   if (d.kernel_h < 1 || d.kernel_w < 1 || d.kernel_h > 16 || d.kernel_w > 16) fail("kernel sides must be 1..16");
   if (d.add_mul && (!d.fp16 || !d.add)) fail("add_mul: an fp16 convolution with an addend");
+  if (d.add_min && (!d.fp16 || !d.add || d.add_mul)) fail("add_min: an fp16 convolution with an addend, no product");
   if (d.bf16 && (!d.fp16 || d.add || d.activation != Activation::kNone || !d.prelu.empty()))
     fail("bf16: an fp16 convolution without an addend or activation");
   // (1-D, along one row: the kernel may pass the stride, with the

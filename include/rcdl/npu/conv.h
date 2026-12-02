@@ -107,6 +107,9 @@ struct Conv2dDesc {
   /// fp16: multiply the convolution result by the addend tensor instead of
   /// adding it (an EW product; LayerNorm's d * rstd).
   bool add_mul = false;
+  /// fp16 with `add`: the smaller of the result and the addend, not their
+  /// sum (with relu, clip(x, 0, addend): a hard sigmoid in no table).
+  bool add_min = false;
   /// With fp16: the 16-bit elements are bf16 instead (input, weights,
   /// output and processing; precision code 3): fp32's range, for sums of
   /// squares that pass fp16's 65504 (LayerNorm's variance).

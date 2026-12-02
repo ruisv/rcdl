@@ -846,6 +846,15 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   in 9 NPU segments instead of 18; its 0.3 masks agree with the default
   build's on 99.9 % of the pixels and find the same number of text regions.
 
+- **`--lut-once` (fp16): the lookup table loaded once a run.** The NPU's
+  table holds one function at a time, and a model that alternates hard swishes
+  and squeeze-and-excitation gates reloaded it before nearly every layer. With
+  the option a small hard sigmoid runs without the table (the EW stage's
+  minimum with ones, then its ReLU: `Conv2dDesc::add_min`) and every hard
+  swish shares one table step. PP-OCR's fp16 direction classifier goes from
+  125 to 103 NPU tasks and from 0.90 to 0.86 ms (RK3588S, fixed clocks), its
+  predictions the same on all 160 test images.
+
 ### Fixed
 - **Open NPU backend: a max pool could hang the NPU, or leave it to hang the
   next one.** A pool whose last window leaves the input's last row unread left

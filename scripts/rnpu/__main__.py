@@ -745,6 +745,9 @@ def main(argv=None):
     ap.add_argument("--int8-gates", action="store_true",
                     help="int8: a squeeze-and-excitation's x * gate on the NPU (RNPU_INT8_GATES=1): through fp16 and back, "
                          "faster where the maps are large, a requantization more")
+    ap.add_argument("--lut-once", action="store_true",
+                    help="fp16: hard sigmoids of small outputs without the lookup table, and every hard swish with one "
+                         "table step, so the table is loaded once (more tasks saved, coarser steps)")
     ap.add_argument("--cpu-attention", action="store_true",
                     help="fp16: products of two activations (attention) stay on the CPU")
     ap.add_argument("--float-outputs", action="store_true",
@@ -880,6 +883,7 @@ def main(argv=None):
             ln_stats(g, vals, amax)
             del vals
             return g, npu.plan(g, {}, {}, {}, pixel_input=None, fp16=True, big=big, npu_attention=not args.cpu_attention,
+                               lut_once=args.lut_once,
                                amax=amax)
         # (operators the NPU has no unit for, written with the ones it has)
         g = legal.legalize(g, planned, log=lambda m: print("rnpu: " + m))

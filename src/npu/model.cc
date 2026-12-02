@@ -852,6 +852,7 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
         if (d.add) d.addend = quantOf(nv["add_q"]);
         d.fp16 = nv.getInt("fp16", 0) != 0;
         d.add_mul = nv.getInt("add_mul", 0) != 0;
+        d.add_min = nv.getInt("add_min", 0) != 0;
         d.bf16 = nv.getInt("bf16", 0) != 0;
         d.packed_input = nv.getInt("packed_input", 0) != 0;
         // A sum takes its addend as it is (its unit the output's); a product
