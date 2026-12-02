@@ -147,6 +147,7 @@ video pipelines.
 | Object detection, DETR (no NMS) | `engine.detr_detector()` | RF-DETR Nano · D-FINE Nano (open NPU backend) |
 | Document layout (20 classes) | `engine.detr_detector()` | PP-DocLayout_plus-L (open NPU backend) |
 | Document layout, fast (23 classes) | `engine.box_score_detector()` | PP-DocLayout-S (open NPU backend) |
+| Document orientation (0/90/180/270°) | `engine.classifier(apply_softmax=False)` | PP-LCNet doc_ori (open NPU backend) |
 | Multi-person pose, one stage (17 joints) | `rcdl.RtmoPoseEstimator` | RTMO-s (open NPU backend, two builds) |
 | Open-vocabulary detection / segmentation | `engine.detector()` · `engine.instance_segmenter()` | YOLOE-11s |
 | Classification | `engine.classifier()` | ResNet-18 · YOLO26-cls |

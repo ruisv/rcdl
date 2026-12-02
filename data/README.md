@@ -138,3 +138,10 @@ visibility per joint): `images/zidane.jpg` and `images/bus.jpg` letterboxed to
 (end2end, its own NMS) on them, people at 0.3 or more, mapped back to source
 pixels. `tests/test_rtmo_board_py.py`.
 
+## doc_ori/ — document orientation reference
+
+`pp_lcnet_doc_ori_page_ref.npz` (`probs`, 4 x 4): `images/doc_page.jpg` turned
+0, 90 clockwise, 180 and 90 counter-clockwise, centre-cropped by
+`rcdl.center_crop_box` (0.875) and OpenCV's bilinear resize to 224 x 224, the
+float PP-LCNet_x1_0_doc_ori on each. `tests/test_doc_orientation_board_py.py`.
+

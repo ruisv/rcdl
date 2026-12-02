@@ -257,6 +257,12 @@ REGISTRY=(
   #          (8 rows: --shape 1,8,256 --shape 1,8,5 --shape 1,8,2
   #          --plain-inputs --input-type f32)
   # RtmoPoseEstimator.
+  # PP-LCNet_x1_0_doc_ori document orientation (Apache-2.0, PaddleOCR): an OPEN
+  # NPU BACKEND build, fp16, 224x224 u8 rgb (the classifier's 0.875 centre
+  # crop), ImageNet mean / std in the build, softmax in the graph -> [1,4]:
+  # class k is a page turned k x 90 degrees clockwise. paddle2onnx (opset 16)
+  # of the published inference model. classifier(apply_softmax=False).
+  "pp_lcnet_doc_ori_224_fp16.rnpu|convert|doc_ori/pp_lcnet_doc_ori_224_fp16.rnpu"
   "rtmo_s_dense_640_fp16.rnpu|convert|pose/rtmo_s_dense_640_fp16.rnpu"
   "rtmo_s_dcc_8_fp16.rnpu|convert|pose/rtmo_s_dcc_8_fp16.rnpu"
   # Matcha-TTS (zh-en) acoustic model: encoder + duration predictor (128

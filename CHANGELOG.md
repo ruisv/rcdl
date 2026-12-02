@@ -7,6 +7,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Added
+- **Document orientation** (PP-LCNet_x1_0_doc_ori): a page turned 0, 90,
+  180 or 270 degrees, through the plain `classifier(apply_softmax=False)`, on
+  the open NPU backend in fp16. Against the float model on 21 pages each turned
+  four ways: top-1 the same on all 84, probabilities within 0.0005; 3.2 / 1.3
+  ms on one / three cores of an RK3588.
 - **`RtmoPoseEstimator`: one-stage multi-person pose** (RTMO-s, 17 COCO
   joints), on the open NPU backend in fp16. RTMO's export decodes the joints
   of the people its NMS keeps, in a graph whose size depends on the picture;
