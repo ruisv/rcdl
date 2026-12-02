@@ -475,6 +475,7 @@ playing to a speaker stay in your code.
 | `ParaformerAsr` | utterance → Chinese text | encoder, predictor, decoder | fbank + LFR + CMVN, CIF, argmax |
 | `SenseVoiceAsr` | recording → text in zh / en / yue / ja / ko, with language, emotion and event tags | one model (open NPU backend) | fbank + LFR + CMVN, CTC |
 | `SpeakerEmbedder` | recording → unit voice embedding (who is speaking) | CAM++ (open NPU backend) | fbank, mean normalisation, windows averaged |
+| `AudioTagger` | recording → AudioSet's 527 sound classes (speech, music, a dog, a siren ...) | EfficientAT (open NPU backend) | ×2 upsampling, log-mel, windows (max) |
 | `CommandMatcher` | text → one of your commands, or "not a command" | — | pinyin edit distance |
 | `TextToSpeech` | reply text → speech | Matcha encoder + decoder, Vocos | text front end, length regulation, iSTFT |
 
@@ -636,6 +637,15 @@ silently, on features that are merely similar.
   challenge: pair it with a blink or a head turn where spoofing matters.
   `liveness_crop_box` and `crop_resize_transform` are its pure steps;
   `FaceRecognizer.run_transform(img, w, h, fmt, m)` runs any such crop.
+- **`AudioTagger(model, labels=None, config=None)`** — what is in a
+  recording, as independent probabilities over AudioSet's 527 classes
+  (EfficientAT mn10_as, open NPU backend). `AudioTagger.from_files(model,
+  labels_csv)`; `.probabilities(pcm, sample_rate=16000)` gives all 527,
+  `.top(pcm, k=5)` the k most probable as (name, probability). 16 kHz audio
+  is upsampled to 32 kHz; a recording shorter than 10 s is padded with
+  silence, a longer one tagged in 10 s windows 5 s apart (each class keeps its
+  highest probability). Pure steps: `upsample2x`, `audio_mel` (EfficientAT's
+  front end), `load_audioset_labels`.
 - **`SpeakerEmbedder(model, config=None)`** — CAM++, one model (open NPU
   backend). `SpeakerEmbedder.from_file(model)`; `.embed(pcm)` gives a unit
   embedding of `.dim` values: the dot product of two is their cosine, high for

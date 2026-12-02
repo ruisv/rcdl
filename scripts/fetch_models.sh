@@ -212,6 +212,12 @@ REGISTRY=(
   # (Virtual KITTI, up to 80 m). DepthEstimator with normalize=False.
   "depth_anything_v2_metric_indoor_vits_518_fp16.rnpu|convert|depth/depth_anything_v2_metric_indoor_vits_518_fp16.rnpu"
   "depth_anything_v2_metric_outdoor_vits_518_fp16.rnpu|convert|depth/depth_anything_v2_metric_outdoor_vits_518_fp16.rnpu"
+  # EfficientAT mn10_as audio tagging (MIT; AudioSet's 527 classes): an OPEN NPU
+  # BACKEND build, fp16, [1,1,128,1000] log-mel (10 s at 32 kHz) -> sigmoid
+  # probabilities. The labels are AudioSet's class_labels_indices.csv
+  # (the ontology is CC BY-SA 4.0). AudioTagger.
+  "efficientat_mn10_as_1000_fp16.rnpu|convert|audio_tag/efficientat_mn10_as_1000_fp16.rnpu"
+  "audioset_labels.csv|convert|audio_tag/audioset_labels.csv"
   # Matcha-TTS (zh-en) acoustic model: encoder + duration predictor (128
   # tokens) and the flow-matching decoder (512 frames). The embedding lookup is
   # a CPU table; tokens.txt and lexicon.txt are sherpa-onnx's, unchanged.

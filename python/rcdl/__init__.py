@@ -390,6 +390,13 @@ __all__ = [
     "window_starts",
     "SpeakerConfig",
     "SpeakerEmbedder",
+    "upsample2x",
+    "AudioMelConfig",
+    "audio_mel",
+    "load_audioset_labels",
+    "AudioTagConfig",
+    "AudioTag",
+    "AudioTagger",
     "to_pinyin",
     "CommandMatch",
     "CommandMatcher",
@@ -1164,6 +1171,12 @@ SenseVoiceConfig = rcdl_py.SenseVoiceConfig
 mean_normalize_frames = rcdl_py.mean_normalize_frames
 window_starts = rcdl_py.window_starts
 SpeakerConfig = rcdl_py.SpeakerConfig
+upsample2x = rcdl_py.upsample2x
+AudioMelConfig = rcdl_py.AudioMelConfig
+audio_mel = rcdl_py.audio_mel
+load_audioset_labels = rcdl_py.load_audioset_labels
+AudioTagConfig = rcdl_py.AudioTagConfig
+AudioTag = rcdl_py.AudioTag
 SenseVoiceResult = rcdl_py.SenseVoiceResult
 ctc_collapse = rcdl_py.ctc_collapse
 sentencepiece_text = rcdl_py.sentencepiece_text
@@ -1192,6 +1205,42 @@ def scale_silence(pcm, sample_rate: int, scale: float, min_pause_s: float = 0.2,
     ``scale`` of its length — sherpa-onnx's silence_scale. float32 PCM in and out."""
     return rcdl_py.scale_silence(np.ascontiguousarray(pcm, dtype=np.float32).reshape(-1),
                                  sample_rate, scale, min_pause_s, level)
+
+
+class AudioTagger:
+    """What is in a recording: AudioSet's 527 sound classes (speech, music, a dog,
+    a siren ...) as independent probabilities (EfficientAT). 16 kHz audio is
+    upsampled to the model's 32 kHz; a recording shorter than
+    :attr:`window_seconds` is padded with silence, a longer one tagged in
+    windows half a window apart, each class keeping its highest probability."""
+
+    def __init__(self, model: "Engine", labels=None, config: "AudioTagConfig | None" = None):
+        self.model = model
+        self.labels = list(labels) if labels is not None else None
+        self.config = config if config is not None else AudioTagConfig()
+        self._t = rcdl_py.AudioTagger(model._e, self.config)
+
+    @classmethod
+    def from_files(cls, model: str, labels: "str | None" = None,
+                   config: "AudioTagConfig | None" = None) -> "AudioTagger":
+        """The compiled model, and AudioSet's ``class_labels_indices.csv`` for names."""
+        return cls(Engine(model), load_audioset_labels(labels) if labels else None, config)
+
+    def probabilities(self, pcm: np.ndarray, sample_rate: int = 16000) -> np.ndarray:
+        return self._t.probabilities(_as_float_pcm(pcm), sample_rate)
+
+    def top(self, pcm: np.ndarray, k: int = 5, sample_rate: int = 16000):
+        """[(name or index, probability)] of the k most probable classes."""
+        tags = self._t.top(_as_float_pcm(pcm), k, sample_rate)
+        return [(self.labels[t.index] if self.labels else t.index, t.probability) for t in tags]
+
+    @property
+    def num_classes(self) -> int:
+        return self._t.num_classes
+
+    @property
+    def window_seconds(self) -> float:
+        return self._t.window_seconds
 
 
 class SpeakerEmbedder:

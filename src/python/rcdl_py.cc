@@ -57,6 +57,7 @@
 #include "rcdl/preproc/istft.h"
 #include "rcdl/tasks/asr.h"
 #include "rcdl/tasks/speaker.h"
+#include "rcdl/tasks/audio_tag.h"
 #include "rcdl/tasks/command.h"
 #include "rcdl/tasks/kws.h"
 #include "rcdl/tasks/tts.h"
@@ -4624,6 +4625,72 @@ NB_MODULE(rcdl_py, m) {
           },
           "image"_a, "w"_a, "h"_a, "fmt"_a, "x1"_a, "y1"_a, "x2"_a, "y2"_a,
           "Each model's three class probabilities for the box.");
+
+  m.def(
+      "upsample2x",
+      [](nb::ndarray<const float, nb::ndim<1>, nb::c_contig> pcm, int taps) {
+        std::vector<float> out = rcdl::upsample2x(pcm.data(), pcm.shape(0), taps);
+        const size_t n = out.size();
+        return toNumpy(std::move(out), {n});
+      },
+      "pcm"_a, "taps"_a = 32, "Upsample by 2 (16 -> 32 kHz) with a windowed-sinc low-pass.");
+  nb::class_<rcdl::AudioMelConfig>(m, "AudioMelConfig")
+      .def(nb::init<>())
+      .def_rw("sample_rate", &rcdl::AudioMelConfig::sample_rate)
+      .def_rw("n_fft", &rcdl::AudioMelConfig::n_fft)
+      .def_rw("win_length", &rcdl::AudioMelConfig::win_length)
+      .def_rw("hop", &rcdl::AudioMelConfig::hop)
+      .def_rw("n_mels", &rcdl::AudioMelConfig::n_mels)
+      .def_rw("fmin", &rcdl::AudioMelConfig::fmin)
+      .def_rw("fmax", &rcdl::AudioMelConfig::fmax)
+      .def_rw("preemphasis", &rcdl::AudioMelConfig::preemphasis);
+  m.def(
+      "audio_mel",
+      [](nb::ndarray<const float, nb::ndim<1>, nb::c_contig> pcm, const rcdl::AudioMelConfig& cfg) {
+        rcdl::AudioMel mel(cfg);
+        std::vector<float> out;
+        const int frames = mel.compute(pcm.data(), pcm.shape(0), out);
+        return toNumpy(std::move(out), {static_cast<size_t>(cfg.n_mels), static_cast<size_t>(frames)});
+      },
+      "pcm"_a, "config"_a = rcdl::AudioMelConfig{},
+      "EfficientAT's log-mel front end: (n_mels, frames) for 32 kHz audio.");
+  m.def("load_audioset_labels", &rcdl::loadAudioSetLabels, "path"_a,
+        "AudioSet's class names in index order, from class_labels_indices.csv.");
+  nb::class_<rcdl::AudioTagConfig>(m, "AudioTagConfig")
+      .def(nb::init<>())
+      .def_rw("mel", &rcdl::AudioTagConfig::mel)
+      .def_rw("hop_seconds", &rcdl::AudioTagConfig::hop_seconds);
+  nb::class_<rcdl::AudioTag>(m, "AudioTag")
+      .def(nb::init<>())
+      .def_ro("index", &rcdl::AudioTag::index)
+      .def_ro("probability", &rcdl::AudioTag::probability)
+      .def("__repr__", [](const rcdl::AudioTag& t) {
+        return "AudioTag(index=" + std::to_string(t.index) + ", probability=" + std::to_string(t.probability) + ")";
+      });
+  nb::class_<rcdl::AudioTagger>(m, "AudioTagger")
+      .def(nb::init<rcdl::Engine&, rcdl::AudioTagConfig>(), "model"_a, "config"_a = rcdl::AudioTagConfig{},
+           nb::keep_alive<1, 2>())
+      .def(
+          "probabilities",
+          [](rcdl::AudioTagger& t, nb::ndarray<const float, nb::ndim<1>, nb::c_contig> pcm, int sample_rate) {
+            std::vector<float> p;
+            {
+              nb::gil_scoped_release rel;
+              p = t.probabilities(pcm.data(), pcm.shape(0), sample_rate);
+            }
+            const size_t n = p.size();
+            return toNumpy(std::move(p), {n});
+          },
+          "pcm"_a, "sample_rate"_a = 16000, "Every class's probability (C,).")
+      .def(
+          "top",
+          [](rcdl::AudioTagger& t, nb::ndarray<const float, nb::ndim<1>, nb::c_contig> pcm, int k, int sample_rate) {
+            nb::gil_scoped_release rel;
+            return t.top(pcm.data(), pcm.shape(0), k, sample_rate);
+          },
+          "pcm"_a, "k"_a = 5, "sample_rate"_a = 16000, "The k most probable classes.")
+      .def_prop_ro("num_classes", &rcdl::AudioTagger::numClasses)
+      .def_prop_ro("window_seconds", &rcdl::AudioTagger::windowSeconds);
 
   m.def("to_pinyin", &rcdl::toPinyin, "text"_a,
         "Toneless pinyin of a UTF-8 string, one token per syllable.");

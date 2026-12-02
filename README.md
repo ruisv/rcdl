@@ -156,6 +156,7 @@ target_link_libraries(app PRIVATE rcdl::rcdl)
 | 说话人识别（声纹嵌入） | `rcdl.SpeakerEmbedder` | CAM++ 中英（开放 NPU 后端） |
 | 人脸活体检测 | `rcdl.FaceLiveness` | MiniFASNet V2 + V1SE（开放 NPU 后端） |
 | 度量深度（米） | `Engine.depth_estimator(normalize=False)` | Depth Anything V2 Metric Small 室内 / 室外（开放 NPU 后端） |
+| 声音事件识别（AudioSet 527 类） | `rcdl.AudioTagger` | EfficientAT mn10_as（开放 NPU 后端） |
 | 语音指令匹配 | `rcdl.CommandMatcher` | 拼音编辑距离，纯 CPU |
 | 语音合成 | `rcdl.TextToSpeech` | Matcha-TTS 中英 + Vocos |
 

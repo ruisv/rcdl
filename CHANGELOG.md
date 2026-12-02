@@ -896,6 +896,13 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   MobileSAM's encoder: cosine to the float model 0.99888 → 0.99991, two
   more operations per activation.
 
+- **`AudioTagger`: what is in a recording** (EfficientAT mn10_as, AudioSet's
+  527 classes: speech, music, animals, alarms, ...), on the open NPU backend
+  in fp16, about 17 ms for 10 s of audio. Its front end is EfficientAT's own,
+  rewritten (pre-emphasis, centred STFT, Kaldi mel, log), within 2.2e-5 of
+  the original; 16 kHz audio is upsampled by 2 with a windowed sinc. On
+  AISHELL-1 clip 1 its probabilities are the float model's to 0.002 (Speech
+  first, 0.81).
 - **Metric depth in metres**: Depth Anything V2 Metric Small, indoor (up to
   20 m) and outdoor (up to 80 m), on the open NPU backend in fp16, through
   `depth_estimator(normalize=False)`. The outdoor build matches the float

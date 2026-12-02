@@ -97,3 +97,11 @@ Outdoor Small ONNX model's depth in metres for `images/bus.jpg` resized to
 518 × 518 with cv2.resize (INTER_LINEAR), every 7th pixel.
 `tests/test_metric_depth_board_py.py` checks the NPU build against it.
 
+## audio_tag/ — audio tagging reference
+
+`efficientat_ref.npz` (`mel_40`, `probs`): AISHELL-1 clip 1 upsampled to 32 kHz
+by `rcdl.upsample2x` and padded to 10 s; EfficientAT's own front end
+(AugmentMelSTFT, eval mode) on it, every 40th frame, and the float mn10_as
+model's 527 probabilities. `tests/test_audio_tag.py` checks `audio_mel`,
+`tests/test_audio_tag_board_py.py` the NPU build.
+
