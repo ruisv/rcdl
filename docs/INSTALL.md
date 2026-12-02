@@ -31,6 +31,12 @@ Rockchip's board images carry it. See what yours has:
 strings /usr/lib/librknnrt.so | grep -m1 "librknnrt version"
 ```
 
+RCDL loads `librknnrt` when an `.rknn` model first needs it, not when the library
+loads: without it RCDL still imports, and the open NPU backend runs `.rnpu`
+models (see [OPEN_NPU.md](OPEN_NPU.md)); an `.rknn` model then fails with a
+message saying what to install. `RCDL_RKNNRT=/path/to/librknnrt.so` picks a
+library outside the loader's search path.
+
 If it is missing or older than 2.3.2, take it from Rockchip's repository. Read the
 license there first; from 2.5.0 on, downloading the library accepts it:
 

@@ -1,4 +1,5 @@
 #include "rcdl/backend/custom_ops.h"
+#include "rknn_dl.h"
 
 #include <algorithm>
 #include <cmath>
@@ -73,7 +74,7 @@ std::string unquote(std::string s) {
 
 int attrInt(rknn_custom_op_context* ctx, const char* name, int fallback) {
   rknn_custom_op_attr a{};
-  rknn_custom_op_get_op_attr(ctx, name, &a);
+  rkdl::rknn_custom_op_get_op_attr(ctx, name, &a);
   if (a.n_elems == 0 || a.data == nullptr) return fallback;
   switch (a.dtype) {
     case RKNN_TENSOR_INT64: return static_cast<int>(*static_cast<const std::int64_t*>(a.data));
@@ -98,7 +99,7 @@ int attrInt(rknn_custom_op_context* ctx, const char* name, int fallback) {
 /// ONNX spelling never matches and the kernel refuses a mode it implements.
 std::string attrString(rknn_custom_op_context* ctx, const char* name) {
   rknn_custom_op_attr a{};
-  rknn_custom_op_get_op_attr(ctx, name, &a);
+  rkdl::rknn_custom_op_get_op_attr(ctx, name, &a);
   if (a.n_elems == 0 || a.data == nullptr) return std::string();
   return unquote(std::string(static_cast<const char*>(a.data), a.n_elems));
 }
@@ -266,7 +267,7 @@ int registerCustomOps(Engine& engine) {
   std::snprintf(op.op_type, sizeof(op.op_type), "%s", kGridSampleOpType);
   op.compute = gridSampleCompute;
 
-  RCDL_CHECK(rknn_register_custom_ops(engine.handle(), &op, 1));
+  RCDL_CHECK(rkdl::rknn_register_custom_ops(engine.handle(), &op, 1));
   return 1;
 }
 

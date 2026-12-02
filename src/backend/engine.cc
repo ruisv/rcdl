@@ -1,4 +1,5 @@
 #include "rcdl/backend/engine.h"
+#include "rknn_dl.h"
 
 #include <algorithm>
 #include <cstring>
@@ -228,9 +229,9 @@ Engine::Engine(rknn_context dup_from, const std::string& path, NpuCore core,
                std::vector<int> float_inputs)
     : path_(path), core_(core), float_inputs_(std::move(float_inputs)) {
   rknn_context in = dup_from;
-  RCDL_CHECK(rknn_dup_context(&in, &ctx_));
+  RCDL_CHECK(rkdl::rknn_dup_context(&in, &ctx_));
   if (core_ != NpuCore::Auto) {
-    RCDL_CHECK(rknn_set_core_mask(ctx_, static_cast<rknn_core_mask>(core_)));
+    RCDL_CHECK(rkdl::rknn_set_core_mask(ctx_, static_cast<rknn_core_mask>(core_)));
   }
   // The duplicate is its own context, so it needs its own registration.
   registerCustomOps(*this);
@@ -243,10 +244,10 @@ void Engine::init(const void* model_data, std::size_t model_size, const Options&
   float_inputs_ = opts.float_inputs;
   // rknn_init copies the model image (unless RKNN_FLAG_MODEL_BUFFER_ZERO_COPY),
   // so the caller's buffer may go away afterwards.
-  RCDL_CHECK(rknn_init(&ctx_, const_cast<void*>(model_data),
+  RCDL_CHECK(rkdl::rknn_init(&ctx_, const_cast<void*>(model_data),
                        static_cast<std::uint32_t>(model_size), opts.init_flags, nullptr));
   if (core_ != NpuCore::Auto) {
-    RCDL_CHECK(rknn_set_core_mask(ctx_, static_cast<rknn_core_mask>(core_)));
+    RCDL_CHECK(rkdl::rknn_set_core_mask(ctx_, static_cast<rknn_core_mask>(core_)));
   }
   // After init (the API needs a live context), before any run.
   if (opts.custom_ops) registerCustomOps(*this);
@@ -255,14 +256,14 @@ void Engine::init(const void* model_data, std::size_t model_size, const Options&
 
 void Engine::setupIo() {
   rknn_input_output_num io{};
-  RCDL_CHECK(rknn_query(ctx_, RKNN_QUERY_IN_OUT_NUM, &io, sizeof(io)));
+  RCDL_CHECK(rkdl::rknn_query(ctx_, RKNN_QUERY_IN_OUT_NUM, &io, sizeof(io)));
   inputs_.resize(io.n_input);
   outputs_.resize(io.n_output);
 
   for (std::uint32_t i = 0; i < io.n_input; ++i) {
     Tensor& t = inputs_[i];
     t.attr.index = i;
-    RCDL_CHECK(rknn_query(ctx_, RKNN_QUERY_INPUT_ATTR, &t.attr, sizeof(t.attr)));
+    RCDL_CHECK(rkdl::rknn_query(ctx_, RKNN_QUERY_INPUT_ATTR, &t.attr, sizeof(t.attr)));
     t.io_attr = t.attr;
     // What the caller hands us: image bytes for quantized models, float32 for
     // float models. The runtime converts to the model's own encoding on the way
@@ -306,15 +307,15 @@ void Engine::setupIo() {
     t.packed_bytes = static_cast<std::size_t>(t.attr.n_elems) * io_elem;
     const std::size_t bytes = strided_elems * io_elem;
 
-    t.mem = rknn_create_mem(ctx_, static_cast<std::uint32_t>(bytes));
+    t.mem = rkdl::rknn_create_mem(ctx_, static_cast<std::uint32_t>(bytes));
     RCDL_REQUIRE(t.mem != nullptr, "rknn_create_mem (input) failed");
-    RCDL_CHECK(rknn_set_io_mem(ctx_, t.mem, &t.io_attr));
+    RCDL_CHECK(rkdl::rknn_set_io_mem(ctx_, t.mem, &t.io_attr));
   }
 
   for (std::uint32_t i = 0; i < io.n_output; ++i) {
     Tensor& t = outputs_[i];
     t.attr.index = i;
-    RCDL_CHECK(rknn_query(ctx_, RKNN_QUERY_OUTPUT_ATTR, &t.attr, sizeof(t.attr)));
+    RCDL_CHECK(rkdl::rknn_query(ctx_, RKNN_QUERY_OUTPUT_ATTR, &t.attr, sizeof(t.attr)));
     // Keep the model's own encoding (int8 affine / fp16 / fp32) and the standard
     // NCHW layout; dequantisation is ours (outputAsFloat) and stays off the
     // critical path for decoders that can work on int8 directly.
@@ -324,21 +325,21 @@ void Engine::setupIo() {
     t.packed_bytes = static_cast<std::size_t>(t.attr.n_elems) * elem;
     const std::size_t bytes = std::max<std::size_t>(
         std::max<std::size_t>(t.attr.size_with_stride, t.attr.size), t.packed_bytes);
-    t.mem = rknn_create_mem(ctx_, static_cast<std::uint32_t>(bytes));
+    t.mem = rkdl::rknn_create_mem(ctx_, static_cast<std::uint32_t>(bytes));
     RCDL_REQUIRE(t.mem != nullptr, "rknn_create_mem (output) failed");
-    RCDL_CHECK(rknn_set_io_mem(ctx_, t.mem, &t.io_attr));
+    RCDL_CHECK(rkdl::rknn_set_io_mem(ctx_, t.mem, &t.io_attr));
   }
 }
 
 Engine::~Engine() {
   if (open_) return;
   for (auto& t : inputs_) {
-    if (t.mem) rknn_destroy_mem(ctx_, t.mem);
+    if (t.mem) rkdl::rknn_destroy_mem(ctx_, t.mem);
   }
   for (auto& t : outputs_) {
-    if (t.mem) rknn_destroy_mem(ctx_, t.mem);
+    if (t.mem) rkdl::rknn_destroy_mem(ctx_, t.mem);
   }
-  if (ctx_) rknn_destroy(ctx_);
+  if (ctx_) rkdl::rknn_destroy(ctx_);
 }
 
 std::unique_ptr<Engine> Engine::dup(NpuCore core) const {
@@ -479,7 +480,7 @@ void Engine::infer() {
     async_pending_ = false;
     return;
   }
-  RCDL_CHECK(rknn_run(ctx_, nullptr));
+  RCDL_CHECK(rkdl::rknn_run(ctx_, nullptr));
   async_pending_ = false;
 }
 
@@ -491,7 +492,7 @@ void Engine::inferAsync() {
   }
   rknn_run_extend ext{};
   ext.non_block = 1;
-  RCDL_CHECK(rknn_run(ctx_, &ext));
+  RCDL_CHECK(rkdl::rknn_run(ctx_, &ext));
   async_pending_ = true;
 }
 
@@ -500,7 +501,7 @@ void Engine::wait(int timeout_ms) {
   rknn_run_extend ext{};
   ext.non_block = 0;
   ext.timeout_ms = timeout_ms;
-  RCDL_CHECK(rknn_wait(ctx_, &ext));
+  RCDL_CHECK(rkdl::rknn_wait(ctx_, &ext));
   async_pending_ = false;
 }
 
@@ -563,14 +564,14 @@ std::vector<float> Engine::outputAsFloat(int i) const {
 long Engine::lastRunMicros() const {
   if (open_) return static_cast<long>(open_->model->lastRunUs());
   rknn_perf_run pr{};
-  if (rknn_query(ctx_, RKNN_QUERY_PERF_RUN, &pr, sizeof(pr)) != RKNN_SUCC) return -1;
+  if (rkdl::rknn_query(ctx_, RKNN_QUERY_PERF_RUN, &pr, sizeof(pr)) != RKNN_SUCC) return -1;
   return static_cast<long>(pr.run_duration);
 }
 
 std::string Engine::perfDetail() const {
   if (open_) return open_->model->summary() + "\n" + open_->model->profile(50);
   rknn_perf_detail pd{};
-  if (rknn_query(ctx_, RKNN_QUERY_PERF_DETAIL, &pd, sizeof(pd)) != RKNN_SUCC || !pd.perf_data) {
+  if (rkdl::rknn_query(ctx_, RKNN_QUERY_PERF_DETAIL, &pd, sizeof(pd)) != RKNN_SUCC || !pd.perf_data) {
     return "";
   }
   return std::string(pd.perf_data, pd.perf_data + pd.data_len);
@@ -579,7 +580,7 @@ std::string Engine::perfDetail() const {
 std::string Engine::sdkVersion() const {
   if (open_) return "rcdl open npu";
   rknn_sdk_version v{};
-  RCDL_CHECK(rknn_query(ctx_, RKNN_QUERY_SDK_VERSION, &v, sizeof(v)));
+  RCDL_CHECK(rkdl::rknn_query(ctx_, RKNN_QUERY_SDK_VERSION, &v, sizeof(v)));
   return v.api_version;
 }
 
@@ -589,7 +590,7 @@ std::string Engine::driverVersion() const {
     return std::to_string(v / 10000) + "." + std::to_string(v / 100 % 100) + "." + std::to_string(v % 100);
   }
   rknn_sdk_version v{};
-  RCDL_CHECK(rknn_query(ctx_, RKNN_QUERY_SDK_VERSION, &v, sizeof(v)));
+  RCDL_CHECK(rkdl::rknn_query(ctx_, RKNN_QUERY_SDK_VERSION, &v, sizeof(v)));
   return v.drv_version;
 }
 

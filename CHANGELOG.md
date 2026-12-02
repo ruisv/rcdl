@@ -906,6 +906,13 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `scripts/sensevoice_mvn.py` writes the `am.mvn` from the export's metadata;
   `ctc_collapse`, `sentencepiece_text` and `sensevoice_tags` are the pure steps.
 
+- **RCDL no longer needs librknnrt to load.** Rockchip's runtime is loaded
+  when an `.rknn` model first needs it (`dlopen`), and no RCDL library or
+  program depends on it any more: without it RCDL imports and the open NPU
+  backend runs `.rnpu` models, and an `.rknn` model fails with a message
+  saying what to install. `RCDL_RKNNRT` names the library's path. (The build
+  still uses `rknn_api.h`.)
+
 ### Fixed
 - **Open NPU backend: graphs of published models that broke the compiler or
   the runtime** (each now with a test against onnxruntime):

@@ -81,6 +81,10 @@ if(RCDL_NPU_ONLY)
 endif()
 
 find_package(Rknn REQUIRED)
+# librknnrt is loaded when an .rknn model first needs it (src/backend/rknn_dl.cc):
+# nothing references its symbols, and --as-needed keeps it out of every
+# target's dependencies, so RCDL loads, and runs .rnpu models, without it.
+add_link_options("LINKER:--as-needed")
 find_package(Threads REQUIRED)   # std::thread in the async pipelines
 # OpenMP parallelizes the CPU preproc fallbacks. Optional.
 find_package(OpenMP)
@@ -114,6 +118,7 @@ add_library(rcdl SHARED
   src/core/status.cc
   src/core/dma_buf.cc
   src/backend/engine.cc
+  src/backend/rknn_dl.cc
   src/backend/output_reader.cc
   src/backend/custom_ops.cc
   src/preproc/image.cc
@@ -169,7 +174,7 @@ target_include_directories(rcdl PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/include>
   $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
-target_link_libraries(rcdl PUBLIC rknn::rt Threads::Threads)
+target_link_libraries(rcdl PUBLIC rknn::rt Threads::Threads ${CMAKE_DL_LIBS})
 if(OpenMP_CXX_FOUND)
   target_link_libraries(rcdl PUBLIC OpenMP::OpenMP_CXX)
 endif()
