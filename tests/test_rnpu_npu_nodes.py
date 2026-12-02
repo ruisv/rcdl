@@ -146,3 +146,51 @@ def test_keeping_the_interrupt_cpu_awake_changes_no_bit(name, tmp_path, monkeypa
         assert p.returncode == 0, p.stderr[-300:]
         out[v] = np.load(tmp_path / f"o{v}0.npy")
     assert np.array_equal(out["0"], out["1"])
+
+
+def _int8_head(tmp_path):
+    """An int8 build of an image model ending as PP-OCR's detector does: a
+    deconvolution, its bias in an Add, a BatchNormalization and a ReLU on the
+    CPU between two NPU tensors, then another with a bias and a sigmoid."""
+    rng = np.random.default_rng(4)
+    c = lambda nm, a: nh.from_array(np.asarray(a, np.float32), nm)
+    n = h.make_node
+    init = [c("w0", rng.standard_normal((16, 3, 3, 3)) * 0.3), c("w1", rng.standard_normal((16, 16, 2, 2)) * 0.3),
+            c("b1", rng.standard_normal((1, 16, 1, 1))), c("sc", rng.random(16) + 0.5), c("bb", rng.standard_normal(16)),
+            c("mu", rng.standard_normal(16) * 0.2), c("var", rng.random(16) + 0.5), c("w2", rng.standard_normal((16, 1, 2, 2)) * 0.3),
+            c("b2", rng.standard_normal((1, 1, 1, 1)))]
+    nodes = [n("Conv", ["x", "w0"], ["a"], pads=[1] * 4), n("Relu", ["a"], ["r"]),
+             n("ConvTranspose", ["r", "w1"], ["d"], kernel_shape=[2, 2], strides=[2, 2]), n("Add", ["d", "b1"], ["e"]),
+             n("BatchNormalization", ["e", "sc", "bb", "mu", "var"], ["f"]), n("Relu", ["f"], ["g"]),
+             n("ConvTranspose", ["g", "w2"], ["k"], kernel_shape=[2, 2], strides=[2, 2]), n("Add", ["k", "b2"], ["l"]),
+             n("Sigmoid", ["l"], ["y"])]
+    m = h.make_model(h.make_graph(nodes, "g", [h.make_tensor_value_info("x", T.FLOAT, [1, 3, 32, 32])],
+                                  [h.make_tensor_value_info("y", T.FLOAT, [1, 1, 128, 128])], init),
+                     opset_imports=[h.make_opsetid("", 13)])
+    m.ir_version = 8
+    save(m, str(tmp_path / "m.onnx"))
+    cal = []
+    for k in range(8):
+        p = tmp_path / f"c{k}.npy"
+        np.save(p, rng.integers(0, 256, (1, 3, 32, 32)).astype(np.uint8))
+        cal.append(str(p))
+    (tmp_path / "cal.txt").write_text("\n".join(cal))
+    x = rng.integers(0, 256, (1, 32, 32, 3)).astype(np.uint8)
+    np.save(tmp_path / "x.npy", x)
+    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        compiler.main([str(tmp_path / "m.onnx"), str(tmp_path / "m.rnpu"), "--precision", "int8", "--mean", "127.5,127.5,127.5",
+                       "--std", "64,64,64", "--calib", str(tmp_path / "cal.txt")])
+    return tmp_path / "m.rnpu"
+
+
+def test_int8_operators_between_npu_tensors_become_a_table_that_changes_no_bit(tmp_path):
+    r = _int8_head(tmp_path)
+    out, text = {}, {}
+    for k, env in (("table", {}), ("none", {"RCDL_NPU_NO_TABLE": "1"})):
+        p = subprocess.run([str(RUN), str(r), "--core", "0", "--repeat", "3", "--profile", "--out", str(tmp_path / k),
+                            str(tmp_path / "x.npy")], capture_output=True, text=True, timeout=60, env=dict(os.environ, **env))
+        assert p.returncode == 0, p.stderr[-300:]
+        out[k], text[k] = np.load(tmp_path / f"{k}0.npy"), p.stdout
+    assert "table per channel" in text["table"], text["table"][-600:]
+    assert "(in the table)" in text["table"] or "table per channel" in text["table"]
+    assert np.array_equal(out["table"], out["none"])

@@ -14,6 +14,7 @@
 #include <iterator>
 #include <map>
 #include <numeric>
+#include <set>
 #include <sstream>
 
 #include <sched.h>
@@ -73,6 +74,7 @@ struct Model::Impl {
   };
   std::vector<In> ins;
   std::vector<int> outs;
+  std::set<int> const_tensors;  // of `cpu`: the file's values, nothing writes them
   std::vector<ModelTensorInfo> in_info, out_info;
   struct NpuOp {
     std::string what;
@@ -226,6 +228,138 @@ struct Model::Impl {
     if (L.dyn_b >= 0) loadDynBias(L);
   }
 
+  // An int8 NPU tensor brought over, elementwise operators of one value per
+  // channel (an Add or Mul by constants per channel, a BatchNormalization, an
+  // activation), and the result taken back as int8: each output integer is a
+  // function of the input integer and its channel, so a table of 256 per
+  // channel, computed by the operators' own kernels and the conversion's own
+  // rounding, maps one NPU tensor to the other (the same integers, PP-OCR's
+  // detector after its first deconvolution).
+  void tabulateInt8() {
+    if (std::getenv("RCDL_NPU_NO_TABLE") || std::getenv("RCDL_NPU_DUMP") || std::getenv("RCDL_NPU_POISON")) return;
+    static const char* const kUnary[] = {"Relu", "LeakyRelu", "Sigmoid", "HardSigmoid", "HardSwish", "Tanh", "Clip",
+                                         "Abs", "Neg", "Elu", "Mish", "Softplus", "Gelu"};
+    auto readersOf = [&](cpu::Tensor* t, Step** only) {
+      int r = 0;
+      for (Step& s : steps) {
+        const int k = int(std::count(s.in.begin(), s.in.end(), t));
+        r += k;
+        if (k) *only = &s;
+      }
+      const int ti = int(t - cpu.data());
+      for (const NpuOp& o : ops) r += o.dyn_w == ti || o.dyn_b == ti;
+      return r + int(std::find(outs.begin(), outs.end(), ti) != outs.end());
+    };
+    for (size_t i = 0; i < steps.size(); ++i) {
+      Step& c = steps[i];
+      if (c.int8_npu < 0 || c.out.size() != 1) continue;
+      const NpuTensor TI = npu[size_t(c.int8_npu)];
+      cpu::Tensor* from = c.out[0];
+      const size_t C = size_t(TI.c), HW = size_t(TI.h) * TI.w;
+      if (from->shape.size() != 4 || from->numel() != C * HW) continue;
+      std::vector<Step*> chain;
+      Step* end = nullptr;
+      for (size_t at = i + 1; at < steps.size(); ++at) {
+        Step* u = nullptr;
+        if (readersOf(from, &u) != 1 || u != &steps[at] || !u->node || u->ops.size()) break;
+        const std::string op = (*u->node)["op"].asStr();
+        if (op == "CpuToNpu") {
+          const int o = int((*u->node)["out"][0].asInt());
+          const NpuTensor& TO = npu[size_t(o)];
+          if (TO.f16 || TO.raw || TO.c != TI.c || TO.h != TI.h || TO.w != TI.w || (*u->node).getInt("rows", 0) ||
+              (*u->node).getInt("at", -1) >= 0 || u->in.size() != 1 || u->in[0] != from)
+            break;
+          end = u;
+          break;
+        }
+        if (u->out.size() != 1 || u->out[0]->numel() != from->numel() || u->out[0]->shape != from->shape) break;
+        bool ok = false;
+        if (u->in.size() == 1) ok = std::any_of(std::begin(kUnary), std::end(kUnary), [&](const char* k) { return op == k; });
+        else {
+          // every other input a constant of one value per channel at most
+          ok = op == "Add" || op == "Sub" || op == "Mul" || op == "Div" || op == "BatchNormalization" || op == "Clip";
+          for (size_t k = 0; k < u->in.size() && ok; ++k) {
+            cpu::Tensor* t = u->in[k];
+            if (t == from) continue;
+            if (!t) continue;  // (an input left out)
+            const std::vector<int64_t>& s = t->shape;
+            const size_t n = t->numel();
+            const bool per = n == 1 || (n == C && (s.size() == 1 || (s.size() >= 3 && s[s.size() - 1] == 1 && s[s.size() - 2] == 1 &&
+                                                               s[s.size() - 3] == int64_t(C))));
+            ok = per && const_tensors.count(int(t - cpu.data())) != 0;
+          }
+          ok = ok && std::count(u->in.begin(), u->in.end(), from) == 1;
+          // (one operand of a Sub or Div, the other the tensor: either order)
+        }
+        if (!ok) break;
+        chain.push_back(u);
+        from = u->out[0];
+      }
+      if (!end || chain.empty()) continue;
+      const int o = int((*end->node)["out"][0].asInt());
+      const NpuTensor TO = npu[size_t(o)];
+      Buffer *bi = buf(c.int8_npu), *bo = buf(o);
+      const size_t oi = offsetBytes(c.int8_npu), oo = offsetBytes(o), bytes = (C + 15) / 16 * 16 * HW;
+      if (bi == bo && oi != oo && oi < oo + bytes && oo < oi + bytes) continue;  // (overlapping, not the same place)
+      // Every integer of every channel through the operators, as a [1, C, 1, 256] tensor.
+      cpu::Tensor cur, nxt;
+      cur.shape = {1, int64_t(C), 1, 256};
+      cur.data.resize(C * 256);
+      for (size_t ch = 0; ch < C; ++ch)
+        for (int q = -128; q < 128; ++q)
+          cur.data[ch * 256 + size_t(q + 128)] = float(q - (TI.q.zero_point - 128)) * TI.q.scale;
+      for (size_t k = 0; k < chain.size(); ++k) {
+        nxt.shape = cur.shape;
+        nxt.data.assign(C * 256, 0.f);
+        std::vector<cpu::Tensor*> in = chain[k]->in;
+        cpu::Tensor* x = k == 0 ? c.out[0] : chain[k - 1]->out[0];
+        for (cpu::Tensor*& t : in)
+          if (t == x) t = &cur;
+        cpu::build(*chain[k]->node, in, {&nxt})();
+        std::swap(cur.data, nxt.data);
+      }
+      // ... and through the conversion's own rounding
+      std::vector<int8_t> q8((C + 15) / 16 * 256 * 16);
+      for (size_t g = 0; g < (C + 15) / 16; ++g)
+        layout::floatToInt8(cur.data.data() + g * 16 * 256, q8.data() + g * 256 * 16, 256,
+                            int(std::min<size_t>(16, C - g * 16)), 0, 256, 1.f / TO.q.scale, TO.q.zero_point);
+      std::vector<int8_t> tab(C * 256);
+      for (size_t ch = 0; ch < C; ++ch)
+        for (size_t q = 0; q < 256; ++q) tab[ch * 256 + q] = q8[((ch / 16) * 256 + q) * 16 + ch % 16];
+      const int8_t pad = int8_t(TO.q.zero_point - 128);
+      const size_t G = (C + 15) / 16, nb = (HW + 1023) / 1024;
+      c.kernel = [=] {
+        bi->syncFromDevice(oi, bytes);
+        const int8_t* src = bi->as<const int8_t>() + oi;
+        int8_t* dst = bo->as<int8_t>() + oo;
+        cpu::parallelFor(int64_t(G * nb), [&](int64_t a, int64_t e) {
+          for (int64_t k = a; k < e; ++k) {
+            const size_t g = size_t(k) / nb, p0 = (size_t(k) % nb) * 1024, p1 = std::min(HW, p0 + 1024);
+            const size_t n = std::min<size_t>(16, C - g * 16);
+            const int8_t* t = tab.data() + g * 16 * 256;
+            for (size_t p = p0; p < p1; ++p) {
+              const int8_t* s_ = src + (g * HW + p) * 16;
+              int8_t* d = dst + (g * HW + p) * 16;
+              if (n == 16)
+                for (size_t j = 0; j < 16; ++j) d[j] = t[j * 256 + uint8_t(s_[j] ^ 0x80)];
+              else
+                for (size_t j = 0; j < 16; ++j) d[j] = j < n ? t[j * 256 + uint8_t(s_[j] ^ 0x80)] : pad;
+            }
+          }
+        }, 4);
+        bo->syncToDevice(oo, bytes);
+      };
+      c.int8_npu = -1;  // (no table of tabulateUnary's on top)
+      c.what += " (to the NPU again through a table per channel)";
+      for (Step* s : chain) {
+        s->kernel = [] {};
+        s->what += " (in the table)";
+      }
+      end->kernel = [] {};
+      end->what += " (in the table)";
+    }
+  }
+
   // An elementwise operator of one input right after an int8 NpuToCpu, the only
   // reader of its result: a table of its 256 values, looked up as the tensor
   // comes over (the same floats, its kernel computed the table).
@@ -248,7 +382,36 @@ struct Model::Impl {
       for (const NpuOp& o : ops) readers += o.dyn_w == yi || o.dyn_b == yi;
       // (the very next step: the result's block of the CPU tensors' arena is
       // its own only from that step on)
-      if (readers != 1 || u != &steps[i + 1] || !u->node || u->in.size() != 1 || u->out.size() != 1) continue;
+      // Additions and multiplications by one constant number before the
+      // operator (a last layer's bias) are part of it: the steps that follow
+      // one another, each read by the next alone.
+      std::vector<Step*> chain;  // (numbers: each with the operand that is not one)
+      cpu::Tensor* from = y;
+      bool linked = readers == 1 && u == &steps[i + 1];
+      while (linked && u->node && u->in.size() == 2 && u->out.size() == 1 && !u->ops.size()) {
+        const std::string op = (*u->node)["op"].asStr();
+        if (op != "Add" && op != "Sub" && op != "Mul" && op != "Div") break;
+        cpu::Tensor* k = u->in[0] == from ? u->in[1] : u->in[0];
+        const int ki = int(k - cpu.data());
+        const bool constant = k != from && k->numel() == 1 && from->numel() != 1 && const_tensors.count(ki) != 0;
+        if (!constant || u->out[0]->numel() != from->numel() || std::find(outs.begin(), outs.end(), int(u->out[0] - cpu.data())) != outs.end()) break;
+        chain.push_back(u);
+        from = u->out[0];
+        // the one step that reads it, right behind
+        Step* nx = nullptr;
+        int rd = 0;
+        for (Step& s : steps) {
+          const int c_ = int(std::count(s.in.begin(), s.in.end(), from));
+          rd += c_;
+          if (c_) nx = &s;
+        }
+        const int fi = int(from - cpu.data());
+        for (const NpuOp& o : ops) rd += o.dyn_w == fi || o.dyn_b == fi;
+        const size_t at = i + 1 + chain.size();
+        linked = rd == 1 && at < steps.size() && nx == &steps[at];
+        u = nx;
+      }
+      if (!linked || !u || !u->node || u->in.size() != 1 || u->out.size() != 1) continue;
       const std::string op = (*u->node)["op"].asStr();
       if (std::none_of(std::begin(kOps), std::end(kOps), [&](const char* k) { return op == k; })) continue;
       cpu::Tensor* z = u->out[0];
@@ -260,6 +423,14 @@ struct Model::Impl {
       tx.data.resize(256);
       ty.data.resize(256);
       for (int q = -128; q < 128; ++q) tx.data[size_t(q + 128)] = float(q - (T.q.zero_point - 128)) * T.q.scale;
+      cpu::Tensor number;
+      number.shape = {1, 1};
+      for (Step* s : chain) {
+        const bool left = s->in[0]->numel() == 1;
+        number.data = {s->in[left ? 0 : 1]->ptr()[0]};
+        cpu::build(*s->node, left ? std::vector<cpu::Tensor*>{&number, &tx} : std::vector<cpu::Tensor*>{&tx, &number}, {&ty})();
+        tx.data = ty.data;
+      }
       cpu::build(*u->node, {&tx}, {&ty})();
       const std::vector<float> tab = ty.data;
       Buffer* b = buf(c.int8_npu);
@@ -284,6 +455,10 @@ struct Model::Impl {
       c.what += " (with its " + op + ")";
       u->kernel = [] {};
       u->what += " (looked up)";
+      for (Step* s : chain) {
+        s->kernel = [] {};
+        s->what += " (looked up)";
+      }
     }
   }
 
@@ -541,6 +716,7 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
       // A constant stays where the parsed file holds it (the string's
       // storage is heap memory, aligned for floats).
       const std::string& d = tv["data"].asStr();
+      p.const_tensors.insert(int(t));
       if (d.size() != ct.numel() * sizeof(float)) fail("tensor " + tv["name"].asStr() + ": data size");
       ct.ext = const_cast<float*>(reinterpret_cast<const float*>(d.data()));
       if (reinterpret_cast<uintptr_t>(ct.ext) % alignof(float)) {
@@ -1188,6 +1364,7 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
     if (s.ops.size() == 1) s.what += ": " + p.ops[size_t(s.ops[0])].what;
   }
   p.directDynWeights();
+  p.tabulateInt8();
   p.tabulateUnary();
 }
 
