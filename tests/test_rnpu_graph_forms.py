@@ -343,3 +343,29 @@ def test_a_ceil_mode_pool_at_stride_one(tmp_path):
     ops = text.split("nodes,")[-1].split("\n")[0]
     assert " MaxPool:" not in ops and "NpuPool" in ops, ops
     np.testing.assert_allclose(got[0].reshape(1, 16, 40, 40), _ort(m, [x])[0], atol=1e-2)
+
+
+@board
+def test_a_sum_of_two_units(tmp_path):
+    """YOLOX's residual sums (RTMO): a SiLU whose values the sigmoid table
+    reaches is kept in the table's step, one past its reach in real units
+    (x times a gate). Their sum went to the CPU, and the concat after it; the
+    finer operand is now converted to the coarser unit on the NPU."""
+    rng = np.random.default_rng(16)
+    m = _model([h.make_node("Conv", ["x", "wa"], ["a"], kernel_shape=[3, 3], pads=[1, 1, 1, 1]),
+                h.make_node("Sigmoid", ["a"], ["sa"]), h.make_node("Mul", ["a", "sa"], ["ya"]),
+                h.make_node("Conv", ["x", "wb"], ["b"], kernel_shape=[3, 3], pads=[1, 1, 1, 1]),
+                h.make_node("Sigmoid", ["b"], ["sb"]), h.make_node("Mul", ["b", "sb"], ["yb"]),
+                h.make_node("Add", ["ya", "yb"], ["s"]),
+                h.make_node("Concat", ["s", "ya"], ["c"], axis=1),
+                h.make_node("Conv", ["c", "wc"], ["y"], kernel_shape=[1, 1])],
+               [h.make_tensor_value_info("x", T.FLOAT, [1, 32, 24, 24])],
+               [h.make_tensor_value_info("y", T.FLOAT, [1, 32, 24, 24])],
+               [nh.from_array(_w(rng, 32, 32, 3, 3), "wa"), nh.from_array(_w(rng, 32, 32, 3, 3) * 60, "wb"),
+                nh.from_array(_w(rng, 32, 64, 1, 1), "wc")])
+    x = rng.standard_normal((1, 32, 24, 24)).astype(np.float32)
+    got, text = _compile_run(m, tmp_path, [x], ["--precision", "fp16", "--plain-inputs"])
+    ops = text.split("nodes,")[-1].split("\n")[0]
+    assert " Add:" not in ops and " Concat:" not in ops, ops
+    want = _ort(m, [x])[0]
+    assert _cos(got[0], want) > 0.9999

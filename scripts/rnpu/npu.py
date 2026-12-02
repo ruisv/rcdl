@@ -550,9 +550,13 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
             if t in P.rows or residual_add(n):
                 P.rows.add(t)
         sa, sb = P.q(n.inputs[0])[0], P.q(n.inputs[1])[0]
-        if n.op == "Add" and sa != sb:
+        if n.op == "Add" and sa != sb and not all(npu_made(t) and is_act4(t) and t not in P.rows and
+                                                  len(g.shape[t]) == 4 for t in n.inputs):
             return False
-        so = sa * sb if n.op == "Mul" else sa
+        # (two units, maps: the finer operand converted to the coarser unit on
+        # the NPU, emit; YOLOX's residual sums of a SiLU in a table's step and
+        # one in real units had gone to the CPU with the concats after them)
+        so = sa * sb if n.op == "Mul" else max(sa, sb)
         if so != 1.0 and float((amax or {}).get(n.outputs[0], 8.0)) / so > 30000.0:
             return False
         relu = False
@@ -1888,9 +1892,9 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
                     op.rescale = {t for t in op.ins if P.q(t)[0] != 1.0} if len(scales) > 1 else set()
                 elif op.kind == "add" and len(op.ins) == 2:
                     sa, sb = P.q(op.ins[0])[0], P.q(op.ins[1])[0]
-                    if not op.mul and sa != sb:
-                        die(f"{op.anchor.name}: a sum of tensors in two units ({sa:g}, {sb:g})")
-                    put(op.out, sa * sb if op.mul else sa)
+                    if not op.mul and sa != sb and any(t in P.rows for t in op.ins):
+                        die(f"{op.anchor.name}: a sum of token tensors in two units ({sa:g}, {sb:g})")
+                    put(op.out, sa * sb if op.mul else max(sa, sb))  # (maps: the finer converted, emit)
             if P.f16s == before:
                 break
 

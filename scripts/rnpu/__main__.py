@@ -796,6 +796,19 @@ def emit(em, g, inputs, P=None, args_=None):
             em.nodes[-1]["out"] = [em.ids[made_npu(op.out)]]
         elif op.kind == "add":
             a, b = need_npu(op.ins[0]), need_npu(op.ins[1])
+            sa, sb = float(P.q(op.ins[0])[0]), float(P.q(op.ins[1])[0])
+            if P.fp16 and sa != sb and not getattr(op, "mul", False) and not getattr(op, "max", False):
+                # A sum in one unit: the operand of the finer step converted to
+                # the coarser one (stored values times the ratio of the steps) by
+                # an identity depthwise convolution.
+                k = 0 if sa < sb else 1
+                so, sk = max(sa, sb), min(sa, sb)
+                C, H, W = npum.tchw(P, P.resolve(op.ins[k]))
+                nm = f"{op.out}:unit{k}@npu"
+                em.g.shape[nm] = [1, C, H, W]
+                em.tensor(nm, where="npu", c=C, h=H, w=W, root=-1, off=0, q=[so, 0], fmt="f16")
+                em.node("NpuConv", [a if k == 0 else b], [nm], **npum._conv16(C, H, W, C, np.full(C, sk / so), dw=True))
+                a, b = (nm, b) if k == 0 else (a, nm)
             em.node("NpuAdd", [], [], a_q=list(P.q(op.ins[0])), b_q=list(P.q(op.ins[1])), out_q=list(P.q(op.out)),
                     relu=int(op.relu), mul=int(getattr(op, "mul", False)), max=int(getattr(op, "max", False)))
             em.nodes[-1]["in"] = [em.ids[a], em.ids[b]]

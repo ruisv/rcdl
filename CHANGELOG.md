@@ -35,6 +35,13 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   / all three: RF-DETR Nano 130 / 101 ms, D-FINE Nano 73 / 49 ms,
   PP-DocLayout_plus-L 413 / 254 ms. Pure:
   `decode_detr`, `coco_category_to_index`.
+- **Open NPU backend: a sum of two units on the NPU (fp16).** A table's
+  output, and a product with it, is kept in the table's step; a gated form
+  past its reach in real units. A sum of two such maps (YOLOX's residual
+  sums of SiLUs, in RTMO) went to the CPU, and the concats after it; the
+  operand of the finer step is now converted to the coarser one by an
+  identity depthwise convolution on the NPU. RTMO's dense build: 39 to 26
+  conversions, 63 to 58 ms on one core.
 - **Open NPU backend: patch embeddings past the NPU's stride, and a 2 x 2
   stem pool, on the NPU (fp16).** A convolution whose kernel equals its
   stride past 7 (a ViT's 16 x 16 patch embedding) is compiled as the image
