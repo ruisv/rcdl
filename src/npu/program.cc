@@ -28,7 +28,11 @@ TaskCommands auxTask(int fn, const Buffer& scratch) {
 
 /// A barrier: the same tiny convolution (one 16-channel pixel, 1x1) on
 /// each core, its weights shared, in buffers of its own.
-std::vector<TaskCommands> barrierTasks(const Device& dev, Chain& c) {
+std::vector<TaskCommands> barrierTasks(const Device& dev, Chain& c, std::vector<TaskCommands>& made) {
+  // The same three tasks for every barrier of the chain: built once (each
+  // Conv2d has buffers of its own, 135 KB of NPU addresses apiece: a new
+  // set per step took RF-DETR's 1200 steps past the 4 GB the NPU reaches).
+  if (!made.empty()) return made;
   Conv2dDesc d;
   d.in_h = d.in_w = 1;
   d.in_c = d.out_c = 16;
@@ -45,6 +49,7 @@ std::vector<TaskCommands> barrierTasks(const Device& dev, Chain& c) {
     t.share = kShareWeights;
     out.push_back(std::move(t));
   }
+  made = out;
   return out;
 }
 
@@ -178,6 +183,7 @@ Chain buildSteps(const Device& dev, const std::vector<std::vector<TaskCommands>>
   std::vector<std::vector<TaskCommands>> chains;
   // Where each given task landed: (chain, position), in the given order.
   std::vector<std::pair<size_t, size_t>> where;
+  std::vector<TaskCommands> barrier_tasks;  // (built at the first barrier)
   for (size_t si = 0; si < steps.size(); ++si) {
     const auto& step = steps[si];
     std::vector<const TaskCommands*> per[3];
@@ -189,7 +195,7 @@ Chain buildSteps(const Device& dev, const std::vector<std::vector<TaskCommands>>
     // waits behind a barrier for what the cores did before (the first step
     // has nothing before it).
     std::vector<TaskCommands> barrier;
-    if (one_job && si > 0 && !sharedStep(step)) barrier = barrierTasks(dev, c);
+    if (one_job && si > 0 && !sharedStep(step)) barrier = barrierTasks(dev, c, barrier_tasks);
     std::vector<std::pair<size_t, size_t>> pos[3];
     for (int core = 0; core < 3; ++core) {
       std::vector<size_t> given;

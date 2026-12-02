@@ -246,3 +246,64 @@ def test_a_length_input_held_at_the_padded_size(tmp_path):
     got, text = _compile_run(m, tmp_path, [x], ["--precision", "fp16", "--plain-inputs", "--input-type", "f32", "--fix-input", "n=8"])
     assert "Range" not in text.split("nodes,")[-1].split("\n")[0], text[-300:]
     np.testing.assert_allclose(got[0].reshape(1, 8, 4), _ort(m, [x, np.array(8, np.int64)])[0], atol=1e-2)
+
+
+def _w(rng, *s):
+    return (rng.standard_normal(s) / np.sqrt(np.prod(s[1:]))).astype(np.float32)
+
+
+def _ln_silu(x, y, C, tag, inits):
+    """LayerNorm over the channels of a map (as RF-DETR exports its LayerNorm2d:
+    transposes around a last-axis LayerNorm), then SiLU."""
+    inits += [nh.from_array(np.ones(C, np.float32), f"{tag}g"), nh.from_array(np.zeros(C, np.float32), f"{tag}b")]
+    return [h.make_node("Transpose", [x], [f"{tag}t"], perm=[0, 2, 3, 1]),
+            h.make_node("LayerNormalization", [f"{tag}t", f"{tag}g", f"{tag}b"], [f"{tag}n"], axis=-1, epsilon=1e-6),
+            h.make_node("Transpose", [f"{tag}n"], [f"{tag}u"], perm=[0, 3, 1, 2]),
+            h.make_node("Sigmoid", [f"{tag}u"], [f"{tag}s"]), h.make_node("Mul", [f"{tag}u", f"{tag}s"], [y])]
+
+
+@board
+def test_a_split_of_a_tables_product(tmp_path):
+    """RF-DETR's C2f blocks: x sigmoid(x) after a LayerNorm, split in two,
+    a convolution on one half. The product is in the sigmoid table's step
+    (2^-12), given after the split was planned: the split's halves stayed in
+    real units and the convolution read the integers as values (4096 times
+    too large, past fp16 in one channel)."""
+    rng = np.random.default_rng(12)
+    inits = [nh.from_array(_w(rng, 64, 96, 1, 1), "w1"), nh.from_array(_w(rng, 32, 32, 3, 3), "w3"),
+             nh.from_array(np.array([32, 32], np.int64), "sp")]
+    nodes = [h.make_node("Conv", ["x", "w1"], ["a"], kernel_shape=[1, 1])] + _ln_silu("a", "act", 64, "p", inits) + [
+        h.make_node("Split", ["act", "sp"], ["s0", "s1"], axis=1),
+        h.make_node("Conv", ["s1", "w3"], ["c"], kernel_shape=[3, 3], pads=[1, 1, 1, 1])] + \
+        _ln_silu("c", "m", 32, "q", inits) + [h.make_node("Concat", ["s0", "s1", "m"], ["y"], axis=1)]
+    m = _model(nodes, [h.make_tensor_value_info("x", T.FLOAT, [1, 96, 16, 16])],
+               [h.make_tensor_value_info("y", T.FLOAT, [1, 96, 16, 16])], inits, opset=17)
+    x = (3 * rng.standard_normal((1, 96, 16, 16))).astype(np.float32)
+    got, _ = _compile_run(m, tmp_path, [x], ["--precision", "fp16", "--plain-inputs"])
+    want = _ort(m, [x])[0]
+    assert np.isfinite(got[0]).all()
+    assert _cos(got[0], want) > 0.9999
+
+
+@board
+def test_a_batch_through_a_linear_with_its_bias_first(tmp_path):
+    """RF-DETR's windowed attention: a batch of 4 windows through Linear
+    layers exported as Add(bias, x W), the constant first. The unrolling
+    looked for the batch in the first input only: the sum, and all after it,
+    ran on the CPU for the whole batch."""
+    rng = np.random.default_rng(13)
+    inits = [nh.from_array(_w(rng, 128, 64).T.copy(), "w"), nh.from_array(rng.standard_normal(128).astype(np.float32), "b")]
+    nodes = [h.make_node("MatMul", ["x", "w"], ["xw"]), h.make_node("Add", ["b", "xw"], ["z"]),
+             h.make_node("Relu", ["z"], ["y"])]
+    m = _model(nodes, [h.make_tensor_value_info("x", T.FLOAT, [4, 40, 64])],
+               [h.make_tensor_value_info("y", T.FLOAT, [4, 40, 128])], inits)
+    path = tmp_path / "u.onnx"
+    save(m, str(path))
+    x = rng.standard_normal((4, 40, 64)).astype(np.float32)
+    g = ir.load(str(path))
+    ir.probe(g, {"x": x})
+    ir.lower_forms(g, unroll=True)
+    assert [g.shape[n.outputs[0]][0] for n in g.nodes if n.op == "Add"] == [1] * 4
+    got, text = _compile_run(m, tmp_path, [x], ["--precision", "fp16", "--plain-inputs"])
+    np.testing.assert_allclose(got[0].reshape(4, 40, 128), _ort(m, [x])[0], atol=2e-2)
+

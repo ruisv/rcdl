@@ -938,6 +938,25 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   still uses `rknn_api.h`.)
 
 ### Fixed
+- **Open NPU backend: a split of a table's product read its integers as
+  values.** In fp16 a sigmoid (or any table) writes integers times its step,
+  and a product with it, x sigmoid(x), carries that step. The compiler
+  planned splits, concats, pools, upsamplings and sums before the passes
+  that give those steps, so a split of x sigmoid(x) (RF-DETR's C2f blocks)
+  kept real units and the convolution after it read values 4096 times too
+  large, past fp16's range. Their units are now derived again, to a fixed
+  point, once the later passes have run.
+- **Open NPU backend: a batch through a Linear whose bias comes first stayed
+  on the CPU.** A batch of 2 to 8 is unrolled through per-element operators;
+  an Add(bias, x W), the constant first as some exports write a Linear, was
+  not unrolled, and everything after it ran on the CPU for the whole batch
+  (RF-DETR's windowed attention, 4 windows: 290 to 136 ms on one core of an
+  RK3588, default governors).
+- **Open NPU backend, all three cores: a model of many steps ran out of NPU
+  addresses.** Each step that waits for the one before got a barrier of three
+  new 1 x 1 convolutions, each with buffers of its own (135 KB of addresses
+  apiece); RF-DETR's 1200 steps made 14878 buffers and the allocation failed.
+  The barrier's tasks are built once per program (690 buffers).
 - **Open NPU backend: a 4-D input compiled with `--plain-inputs` was
   reported as NHWC.** The Engine marked every 4-D input of an `.rnpu` model
   NHWC, so a task reading its logical shape took a [1, 1, 128, 1000] mel

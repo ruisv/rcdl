@@ -1846,7 +1846,10 @@ def unroll_batch(g):
         for i in n.inputs:
             if i and i not in g.consts and batch_of(i) not in (B, 1):
                 return 0
-        if n.inputs and batch_of(n.inputs[0]) != B:
+        # the batch enters through the first input, or for an elementwise
+        # operator through any (a Linear's bias first: Add(b, x W), RF-DETR)
+        lead = [i for i in n.inputs if i and i not in g.consts] if n.op in _ELEMENTWISE else list(n.inputs[:1])
+        if not any(batch_of(i) == B for i in lead):
             return 0
         r = len(g.shape[n.outputs[0]])
         if n.op in ("Concat", "Split", "Softmax", "LayerNormalization") and int(n.attr("axis", -1 if n.op != "Concat" else 0)) % r == 0:

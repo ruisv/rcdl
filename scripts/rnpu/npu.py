@@ -1857,17 +1857,56 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
             if not sum(1 for n in g.nodes if chan_mul(n)):
                 break
             elementwise_pass()
+    def restep():
+        """fp16: the units of what pass 2 cut, joined, pooled, upsampled or
+        added before its inputs had theirs. The later passes give a table's
+        output, and a product with it, the table's step: RF-DETR's
+        x sigmoid(x) before a split, which had handed its readers the
+        integers as real values (4096 times too large, past fp16). A view, a
+        maximum and an upsampling keep their input's unit; a concat takes its
+        inputs' one unit or copies the scaled ones in real values; a sum
+        needs one unit, a product's is theirs multiplied. Until nothing
+        changes (a split of a concat of a split ...)."""
+        def put(t, s):
+            if s != 1.0:
+                P.f16s[t] = s
+            else:
+                P.f16s.pop(t, None)
+        for _ in range(len(P.ops) + 1):
+            before = dict(P.f16s)
+            for op in P.ops:
+                if op.kind == "split":
+                    for o in op.outs:
+                        put(o, P.q(op.ins[0])[0])
+                elif op.kind in ("pool", "up"):
+                    for t in list(getattr(op, "mids", [])) + [op.out]:
+                        put(t, P.q(op.ins[0])[0])
+                elif op.kind == "concat":
+                    scales = {P.q(t)[0] for t in op.ins}
+                    put(op.out, next(iter(scales)) if len(scales) == 1 else 1.0)
+                    op.rescale = {t for t in op.ins if P.q(t)[0] != 1.0} if len(scales) > 1 else set()
+                elif op.kind == "add" and len(op.ins) == 2:
+                    sa, sb = P.q(op.ins[0])[0], P.q(op.ins[1])[0]
+                    if not op.mul and sa != sb:
+                        die(f"{op.anchor.name}: a sum of tensors in two units ({sa:g}, {sb:g})")
+                    put(op.out, sa * sb if op.mul else sa)
+            if P.f16s == before:
+                break
+
     if fp16:
+        restep()
         elementwise_pass()
         # Each pass can put what the other waits for on the NPU (a SnakeBeta's
         # x + a sin^2 once its per-channel multiply is there): until neither
         # takes more (a recurrent network step by step alternates for every
         # step, legal._recurrent).
         for _ in range(64):
+            restep()
             took = sum(1 for n in g.nodes if f16_binary(n) or chan_mul(n))
             if not took:
                 break
             elementwise_pass()
+        restep()
 
     # 3. Views: concat inputs and split outputs are slices of one buffer, at
     #    channel offsets in multiples of 16, all with one quantization. Drop
