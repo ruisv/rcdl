@@ -262,6 +262,36 @@ def emit(em, g, inputs, P=None, args_=None):
             continue
         if n is not op.anchor:
             continue
+        if op.kind == "conv" and getattr(op, "f16", False):
+            # Mixed precision (--fp16-ops): int8 x to fp16 integers (q - zx),
+            # the convolution in fp16 with sx in its weights and its own
+            # float bias, then y / sy + zy to int8 (the int8 op's output).
+            x = need_npu(op.ins[0])
+            (sx, zx), (sy, zy) = P.q(op.ins[0]), P.q(op.out)
+            C, H, W = npum.tchw(P, P.resolve(op.ins[0]))
+            OC, OH, OW = npum.tchw(P, op.out)
+
+            def f16t(nm, c, h, w):
+                em.g.shape[nm] = [1, c, h, w]
+                P.quant[nm] = (1.0, 0)
+                em.tensor(nm, where="npu", c=c, h=h, w=w, root=-1, off=0, q=[1.0, 0], fmt="f16")
+                return nm
+            xf, yf = f16t(op.out + ":f16x", C, H, W), f16t(op.out + ":f16y", OC, OH, OW)
+            em.node("NpuDpu", [x], [xf], data_format=0x40000000, rdma_mode=0x7801, bs_cfg=0x20050,
+                    bs_alu=int(np.int32(128 - int(zx)).view(np.uint32)), bs_mul=0, bn_cfg=0x53, bn_alu=0,
+                    bn_mul=0, ew_cfg=0x383, out_scale=0x10001, bs_ow_cfg=0x126)
+            fop = npum.Op("conv", None, [], [xf], yf, w=np.asarray(op.w, np.float32) * np.float32(sx), wname=None,
+                          b=getattr(op, "b0", op.b), kh=op.kh, kw=op.kw, sh=op.sh, sw=op.sw, pads=list(op.pads),
+                          dw=op.dw, pix=False, act=npum.ACT_NONE, relu=op.relu, add=None, prelu=None, lut_step=None,
+                          act_a=0.0, act_b=0.0, dilations=getattr(op, "dilations", None))
+            em.node("NpuConv", [], [], **npum.conv_attrs_f16(P, fop))
+            em.nodes[-1]["in"] = [em.ids[xf]]
+            em.nodes[-1]["out"] = [em.ids[yf]]
+            em.node("NpuDpu", [yf], [made_npu(op.out)], data_format=0x08000002, rdma_mode=0x17b49,
+                    feature_mode=0x800001e5, bs_cfg=0x42, bs_alu=0,
+                    bs_mul=int(np.float16(1.0 / float(sy)).view(np.uint16)) << 16, bn_cfg=0x20050,
+                    bn_alu=int(np.float32(zy - 128).view(np.uint32)), bn_mul=0, ew_cfg=0x383, out_scale=0x10001)
+            continue
         if op.kind == "conv":
             if op.pix:
                 raw, s = lazy[op.ins[0]]
@@ -814,6 +844,9 @@ def main(argv=None):
     ap.add_argument("--int8-se16", action="store_true",
                     help="int8: a squeeze-and-excitation block (mean, two 1x1 convolutions, hard sigmoid, x * gate) on "
                          "the NPU in fp16, quantized once at the end")
+    ap.add_argument("--fp16-ops", type=int, default=0, metavar="N",
+                    help="int8: mixed precision, the N convolutions that cost the most accuracy (--sensitivity's "
+                         "leave-one-out) computed in fp16 between their int8 input and output")
     ap.add_argument("--cpu-attention", action="store_true",
                     help="fp16: products of two activations (attention) stay on the CPU")
     ap.add_argument("--float-outputs", action="store_true",
@@ -899,7 +932,7 @@ def main(argv=None):
             ranges = calib.calibrate(g, cal, args.calib_method)
         pix = inputs.specs[0]["name"] if inputs.specs[0]["layout"] == "nhwc" and inputs.specs[0]["dtype"] == "u8" \
             else None
-        g_ref = copy.deepcopy(g) if args.bias_correct or args.sensitivity or args.pc_outputs else None  # ORT runs it: before lower_forms
+        g_ref = copy.deepcopy(g) if args.bias_correct or args.sensitivity or args.pc_outputs or args.fp16_ops else None  # ORT runs it: before lower_forms
         # (linear Resizes as NPU convolutions, ir.bilinear_convs, and
         # PP-LiteSeg's fusion blocks as NPU operators, ir.fusion_blocks;
         # RNPU_BILINEAR=0 keeps the resizes on the CPU)
@@ -915,6 +948,9 @@ def main(argv=None):
                 qp = [calib.qparams(a, b) for a, b in zip(lo, hi)]
                 P.pc_out[n] = (np.array([q[0] for q in qp]), np.array([q[1] for q in qp]))
             print(f"rnpu: {len(rng_ch)} outputs with a step per channel")
+        for op in P.ops:  # (an fp16 op's bias: before the int8 weights' correction)
+            if op.kind == "conv" and getattr(op, "b", None) is not None:
+                op.b0 = np.array(op.b, np.float32, copy=True)
         if args.bias_correct:
             from . import quant
             if not cal:
@@ -925,6 +961,23 @@ def main(argv=None):
             if not cal:
                 die("--sensitivity needs --calib")
             quant.sensitivity(g_ref, P, cal[:args.sensitivity], log=lambda m: print("rnpu: " + m))
+        if args.fp16_ops:
+            # Mixed precision: the N convolutions whose float copy buys the
+            # most (leave-one-out, quant.sensitivity) computed in fp16, their
+            # input and output still int8.
+            from . import quant
+            if not cal:
+                die("--fp16-ops needs --calib")
+            _, rows = quant.sensitivity(g_ref, P, cal[:max(args.sensitivity, 8)], log=lambda m: None)
+            def whole(t):  # (not a view into another buffer, not in the rows layout: the conversions take maps)
+                r = P.resolve(t)
+                return P.views.find(r) == (r, 0) and r not in P.rows
+            picked = [op for gain, op in rows if gain > 0 and npu.f16_eligible(op) and whole(op.ins[0]) and
+                      whole(op.out) and P.resolve(op.ins[0]) not in P.post][:args.fp16_ops]  # (post: its readers'
+            # biases take the producer's rounding, which the fp16 path does not)
+            for op in picked:
+                op.f16 = True
+                print(f"rnpu: fp16: {op.out} (+{next(gn for gn, o in rows if o is op):.6f})")
     elif args.precision == "fp16":
         from . import legal, npu
         # Each tensor's largest magnitude on the sample: past 32768 it stays on

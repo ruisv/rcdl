@@ -872,6 +872,13 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   known text its F1 (0.865) and end-to-end character error rate (8.4 %) are
   as good as the default build's.
 
+- **`--fp16-ops N`: mixed precision for int8 builds.** The compiler ranks the
+  NPU's convolutions by how much accuracy a float copy of each would buy
+  (leave-one-out in a fake-quantized simulation, as `--sensitivity` prints)
+  and computes the first N in fp16 between their int8 input and output: no
+  weight quantization and an fp16 sum there, the tensors around them as they
+  were.
+
 ### Fixed
 - **Open NPU backend: a max pool could hang the NPU, or leave it to hang the
   next one.** A pool whose last window leaves the input's last row unread left

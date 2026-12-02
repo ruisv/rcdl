@@ -292,6 +292,17 @@ def align(v, a):
     return (v + a - 1) // a * a
 
 
+def f16_eligible(op):
+    """Whether an int8 convolution can be computed in fp16 between its int8
+    input and output (--fp16-ops): a plain convolution or depthwise one,
+    ReLU at most, nothing fused that the int8 path alone knows."""
+    if op.kind != "conv" or getattr(op, "w", None) is None or getattr(op, "pix", False) or getattr(op, "add", None) or \
+            getattr(op, "prelu", None) or getattr(op, "act", ACT_NONE) != ACT_NONE or getattr(op, "deconv", 0):
+        return False
+    return not any(getattr(op, k, None) for k in ("gap", "ones", "ident", "gn", "row_scale", "col_scale", "post_mul",
+                                                  "post_add", "dyn_w", "regions"))
+
+
 def mean_stages(C, H, W, fp16):
     """A map's mean as means of equal blocks, each axis its own factor of 2 to
     7 (kernel == stride), until the rest is a window of 16 x 16 or less that

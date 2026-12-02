@@ -398,3 +398,44 @@ def test_an_int8_squeeze_and_excitation_in_fp16_with_int8_se16(tmp_path, se16):
     assert cos > 0.995, cos
     cpu = p.stdout.split("cpu:")[1].split(")")[0]
     assert ("Mul" not in cpu and "ReduceMean" not in cpu) == se16, cpu
+
+
+def test_int8_mixed_precision_fp16_ops(tmp_path):
+    """--fp16-ops N: the N convolutions --sensitivity ranks first computed in
+    fp16 between their int8 input and output (an int8 -> fp16 conversion, the
+    fp16 convolution, a conversion back); the model as close to float."""
+    rng = np.random.default_rng(15)
+    c = lambda nm, a: nh.from_array(np.asarray(a, np.float32), nm)
+    n = h.make_node
+    init = [c("w0", rng.standard_normal((16, 3, 3, 3)) * 0.3), c("w1", rng.standard_normal((16, 16, 3, 3)) * 0.15),
+            c("b1", rng.standard_normal(16) * 0.1), c("w2", rng.standard_normal((16, 16, 1, 1)) * 0.3),
+            c("w3", rng.standard_normal((8, 16, 3, 3)) * 0.15)]
+    nodes = [n("Conv", ["x", "w0"], ["a"], pads=[1] * 4), n("Relu", ["a"], ["r0"]),
+             n("Conv", ["r0", "w1", "b1"], ["b"], pads=[1] * 4), n("Relu", ["b"], ["r1"]),
+             n("Conv", ["r1", "w2"], ["d"]), n("Relu", ["d"], ["r2"]), n("Conv", ["r2", "w3"], ["y"], pads=[1] * 4)]
+    m = h.make_model(h.make_graph(nodes, "g", [h.make_tensor_value_info("x", T.FLOAT, [1, 3, 32, 40])],
+                                  [h.make_tensor_value_info("y", T.FLOAT, [1, 8, 32, 40])], init),
+                     opset_imports=[h.make_opsetid("", 13)])
+    m.ir_version = 8
+    save(m, str(tmp_path / "m.onnx"))
+    cal = []
+    for k in range(8):
+        p = tmp_path / f"c{k}.npy"
+        np.save(p, rng.integers(0, 256, (1, 3, 32, 40)).astype(np.uint8))
+        cal.append(str(p))
+    (tmp_path / "cal.txt").write_text("\n".join(cal))
+    x = rng.integers(0, 256, (1, 32, 40, 3)).astype(np.uint8)
+    np.save(tmp_path / "x.npy", x)
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+        compiler.main([str(tmp_path / "m.onnx"), str(tmp_path / "m.rnpu"), "--precision", "int8", "--mean", "127.5,127.5,127.5",
+                       "--std", "64,64,64", "--calib", str(tmp_path / "cal.txt"), "--fp16-ops", "2"])
+    assert out.getvalue().count("rnpu: fp16: ") == 2, out.getvalue()[-500:]
+    p = subprocess.run([str(RUN), str(tmp_path / "m.rnpu"), "--core", "0", "--out", str(tmp_path / "o"), str(tmp_path / "x.npy")],
+                       capture_output=True, text=True, timeout=60)
+    assert p.returncode == 0, p.stderr[-300:]
+    want = ort.InferenceSession(m.SerializeToString(), providers=["CPUExecutionProvider"]).run(
+        None, {"x": ((x.transpose(0, 3, 1, 2).astype(np.float32) - 127.5) / 64.0)})[0].astype(np.float64)
+    got = np.load(tmp_path / "o0.npy").reshape(want.shape).astype(np.float64)
+    assert float((got * want).sum() / (np.linalg.norm(got) * np.linalg.norm(want))) > 0.995
+    assert sum(1 for q in mpack.loads((tmp_path / "m.rnpu").read_bytes())["nodes"] if q["op"] == "NpuDpu") == 4
