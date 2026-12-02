@@ -7,6 +7,12 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Added
+- **A second image-text model: PE-Core-S16-384** (Meta Perception Encoder,
+  Apache-2.0) through the plain `embedder()`, its image tower on the open NPU
+  backend in fp16, with a COCO-80 text table its text tower computed off the
+  board. Against the float model on 23 images: embedding cosine 0.99991 on
+  average, the same best COCO name on every image. 167 / 143 ms on one /
+  three cores of an RK3588: its rotary positions still run on the CPU.
 - **`DetrSegmenter`: DETR instance segmentation** (RF-DETR-Seg Nano), on the
   open NPU backend in fp16: `DetrDetector`'s decode with each query's 78 x 78
   mask logits resized bilinearly to the image and kept where positive, within

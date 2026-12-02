@@ -65,6 +65,7 @@ rknn-toolkit2 2.3.2 from the airockchip model zoo.
 | `rtmo_s_dense_640_fp16.rnpu` + `rtmo_s_dcc_8_fp16.rnpu` | multi-person pose, one stage (RTMO-s); open NPU backend only | 640×640 u8 | **bgr**, raw 0..255 | dense: `boxes[1,2000,4]` (x1, y1, x2, y2), `scores[1,2000,1]`, pose vectors `[1,2000,256]`, visibility `[1,2000,17]`; the NMS on the CPU; dcc: 8 kept rows (`[1,8,256]`, box + score `[1,8,5]`, anchor point `[1,8,2]`) → keypoints `[1,8,17,2]`. `rcdl.RtmoPoseEstimator(dense, dcc)` |
 | `pp_lcnet_doc_ori_224_fp16.rnpu` | document orientation (PP-LCNet_x1_0_doc_ori); open NPU backend only | 224×224 u8 | rgb | `[1,4]` **softmax in-graph** — pass `apply_softmax=False`; class k = the page turned k × 90° clockwise (turn it back k × 90° counter-clockwise to read) |
 | `lvface_t_112_fp16.rnpu` | face recognition (identity), LVFace-T; open NPU backend only | 112×112 u8 | rgb | `[1,512]` embedding, L2-normalised on read-out; the (x−127.5)/127.5 is in the build; the same five-point aligned crop as ArcFace. MIT weights, an alternative to ArcFace's non-commercial ones |
+| `pe_core_s16_384_fp16.rnpu` | image embedding (image-text), PE-Core-S16-384; open NPU backend only | 384×384 u8 | rgb, **stretched** | `[1,512]`, unit length on read-out; the (x−127.5)/127.5 is in the build. Pair with `pe_core_s16_384_text_coco80.npy` + `pe_core_s16_384_labels.txt` (the text tower's vectors, computed off the board). Apache-2.0, a smaller alternative to SigLIP B/16 |
 | `yolov8n-seg_rk3588.rknn` | instance seg | 640×640 u8 | rgb | 13 outputs: per scale `box(64)`, `cls(80)`, `sum(1)`, `mc(32)` + `proto[1,32,160,160]`, NCHW |
 | `yolov8n-pose_rk3588.rknn` | pose | 640×640 u8 | rgb | 4 outputs: per scale **fused** `[1,65,H,W]` = 64 DFL + 1 class, plus `keypoints[1,17,3,8400]` f16. **Sigmoid applied on the CPU.** |
 | `yolov8n-obb_rk3588.rknn` | oriented boxes | 640×640 u8 | rgb | 4 outputs: per scale **fused** `[1,79,H,W]` = 64 DFL + 15 DOTA classes, plus `angle[1,1,8400]` (sigmoid in-graph; decode as `(a − 0.25)·π`). **Class sigmoid on the CPU.** |
@@ -674,6 +675,25 @@ the whole zero-copy VPU → RGA → NPU path. The fp16 build does run on the boa
 fed a float32 tensor still in 0..255, and that is how the table above was
 measured. If lane geometry is what a deployment needs rather than drivable area
 and vehicles, take it and pay for the CPU input pass.
+
+### A second image-text model: PE-Core-S16
+
+Meta's Perception Encoder PE-Core-S16-384 (Apache-2.0, April 2025) is a
+ViT-S/16 image tower at 384 with 2-D rotary positions and attention pooling.
+Its fp16 build runs through the same `embedder()` as SigLIP, with a text
+table its own text tower computed off the board for the same 80 COCO names.
+
+Against the float model on 23 images (20 COCO, bus, bird, the space
+shuttle), the embeddings agree to a cosine of 0.99991 on average (0.99981
+at worst). Every image's best COCO name is the float model's.
+
+It names bus.jpg `bus` (+0.30, next +0.23), bird.jpg `bird` and the shuttle
+`airplane`.
+
+It takes 167 ms on one core of an RK3588 and 143 ms on three. The rotary
+positions and the per-head splits around them run on the CPU (90 conversions
+each way). On the NPU's side the attention is ready for them, but the
+compiler does not yet place a rotary embedding there.
 
 ### Face recognition: the crop is the model contract
 

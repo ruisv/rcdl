@@ -157,3 +157,10 @@ by RetinaFace and warped onto the five-point ArcFace template by OpenCV;
 `embeddings`: the float LVFace-T's unit vectors for them.
 `tests/test_lvface_board_py.py`.
 
+## embedding/ — PE-Core reference
+
+`pe_core_s16_bus_ref.npz` (`embedding`): `images/bus.jpg` stretched to 384 x
+384 by OpenCV's bilinear resize (what the ImageEmbedder's CPU path does), the
+float PE-Core-S16-384 image tower on it, unit length.
+`tests/test_pe_core_board_py.py`.
+

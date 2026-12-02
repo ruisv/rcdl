@@ -161,7 +161,7 @@ video pipelines.
 | Monocular depth | `engine.depth_estimator()` | Depth-Anything-V2-Small |
 | OCR (detection · direction · recognition) | `engine.text_detector()` and friends | PP-OCRv4 · v5 · v6 |
 | Face detection + recognition | `engine.face_detector()` · `engine.face_recognizer()` | RetinaFace · ArcFace R50 · LVFace-T (MIT weights, open NPU backend) |
-| Image / person embeddings | `engine.embedder()` | SigLIP · OSNet |
+| Image / person embeddings | `engine.embedder()` | SigLIP · PE-Core-S16 (open NPU backend) · OSNet |
 | Sparse features and matching | `engine.feature_extractor()` | XFeat |
 | Dense optical flow | `engine.flow_estimator()` | NeuFlow v2 |
 | ×4 super-resolution | `engine.upscaler()` | Real-ESRGAN Compact |

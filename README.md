@@ -149,7 +149,7 @@ target_link_libraries(app PRIVATE rcdl::rcdl)
 | 单目深度 | `engine.depth_estimator()` | Depth-Anything-V2-Small |
 | OCR（检测 · 方向 · 识别） | `engine.text_detector()` 等 | PP-OCRv4 · v5 · v6 |
 | 人脸检测 + 识别 | `engine.face_detector()` · `engine.face_recognizer()` | RetinaFace · ArcFace R50 · LVFace-T（MIT 权重，开放 NPU 后端） |
-| 图像 / 行人特征 | `engine.embedder()` | SigLIP · OSNet |
+| 图像 / 行人特征 | `engine.embedder()` | SigLIP · PE-Core-S16（开放 NPU 后端）· OSNet |
 | 稀疏特征与匹配 | `engine.feature_extractor()` | XFeat |
 | 稠密光流 | `engine.flow_estimator()` | NeuFlow v2 |
 | ×4 超分 | `engine.upscaler()` | Real-ESRGAN Compact |

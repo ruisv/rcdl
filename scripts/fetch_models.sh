@@ -275,6 +275,16 @@ REGISTRY=(
   # The published ONNX (LVFace-T_Glint360K), batch fixed to 1.
   # face_recognizer().
   "lvface_t_112_fp16.rnpu|convert|face/lvface_t_112_fp16.rnpu"
+  # PE-Core-S16-384 image-text embedding (Meta Perception Encoder, Apache-2.0):
+  # an OPEN NPU BACKEND build of the image tower, fp16, 384x384 u8 rgb
+  # stretched, (x - 127.5) / 127.5 in the build -> [1,512]. Exported from
+  # facebookresearch/perception_models (CLIP.from_config("PE-Core-S16-384"),
+  # .visual, opset 17). The text table: its text tower's unit vectors of
+  # "a photo of a <name>." over the 80 COCO names of the labels file, the
+  # SigLIP table's. embedder().
+  "pe_core_s16_384_fp16.rnpu|convert|embedding/pe_core_s16_384_fp16.rnpu"
+  "pe_core_s16_384_text_coco80.npy|convert|embedding/pe_core_s16_384_text_coco80.npy"
+  "pe_core_s16_384_labels.txt|convert|embedding/pe_core_s16_384_labels.txt"
   "rtmo_s_dense_640_fp16.rnpu|convert|pose/rtmo_s_dense_640_fp16.rnpu"
   "rtmo_s_dcc_8_fp16.rnpu|convert|pose/rtmo_s_dcc_8_fp16.rnpu"
   # Matcha-TTS (zh-en) acoustic model: encoder + duration predictor (128
