@@ -22,6 +22,7 @@ struct ModelTensorInfo {
   std::string name;
   std::vector<int64_t> shape;  // as fed / as returned (an image input: NHWC)
   bool u8 = false;             // an input fed as uint8 (else float32)
+  bool nhwc = false;           // an image input fed NHWC (else as the model declares it)
 };
 
 class Model {

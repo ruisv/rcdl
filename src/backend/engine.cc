@@ -178,10 +178,11 @@ void Engine::initOpen(const std::string& path) {
     Tensor& t = inputs_[size_t(i)];
     fill(t.attr, info.name, info.shape);
     t.attr.index = std::uint32_t(i);
-    t.attr.fmt = info.shape.size() == 4 ? RKNN_TENSOR_NHWC : RKNN_TENSOR_UNDEFINED;
+    // (an image NHWC; a 4-D state or feature input fed as declared, --plain-inputs: NCHW)
+    t.attr.fmt = info.shape.size() == 4 ? (info.nhwc ? RKNN_TENSOR_NHWC : RKNN_TENSOR_NCHW) : RKNN_TENSOR_UNDEFINED;
     const bool want_float =
         std::find(float_inputs_.begin(), float_inputs_.end(), i) != float_inputs_.end();
-    const bool staged = !info.u8 && quantized && info.shape.size() == 4 && !want_float;
+    const bool staged = !info.u8 && quantized && info.nhwc && !want_float;  // (images only, as librknnrt)
     const bool u8 = info.u8 || staged;
     if (staged) open_->u8_stage[size_t(i)].assign(size_t(t.attr.n_elems), 0);
     t.attr.type = quantized ? RKNN_TENSOR_INT8 : RKNN_TENSOR_FLOAT16;
@@ -189,7 +190,7 @@ void Engine::initOpen(const std::string& path) {
     t.io_attr.type = u8 ? RKNN_TENSOR_UINT8 : RKNN_TENSOR_FLOAT32;
     t.packed_bytes = size_t(t.attr.n_elems) * (u8 ? 1 : 4);
     t.attr.size = t.attr.size_with_stride = std::uint32_t(t.packed_bytes);
-    t.attr.w_stride = info.shape.size() == 4 ? std::uint32_t(info.shape[2]) : 0;
+    t.attr.w_stride = info.shape.size() == 4 ? std::uint32_t(info.shape[info.nhwc ? 2 : 3]) : 0;
   }
   outputs_.resize(size_t(m.outputCount()));
   for (int i = 0; i < m.outputCount(); ++i) {

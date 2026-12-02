@@ -765,6 +765,7 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
       info.name.resize(info.name.size() - 4);
     info.shape = t->shape;
     info.u8 = in.u8;
+    info.nhwc = in.raw;
     p.in_info.push_back(info);
   }
   for (const mpack::Value& ov : F["outputs"].list) {

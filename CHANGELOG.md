@@ -931,6 +931,12 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   still uses `rknn_api.h`.)
 
 ### Fixed
+- **Open NPU backend: a 4-D input compiled with `--plain-inputs` was
+  reported as NHWC.** The Engine marked every 4-D input of an `.rnpu` model
+  NHWC, so a task reading its logical shape took a [1, 1, 128, 1000] mel
+  input for [1, 1000, 1, 128]; and a quantized model's 4-D float input was
+  presented as uint8 even when it was not an image. Inputs fed as declared
+  are now NCHW, and only images take the uint8 presentation.
 - **Open NPU backend: graphs of published models that broke the compiler or
   the runtime** (each now with a test against onnxruntime):
   - integer tensors (token ids, TopK's indices) could be held on the NPU,
