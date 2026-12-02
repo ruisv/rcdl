@@ -831,6 +831,13 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   +0.03 points, 95 % interval -0.24 to +0.32), float 77.99 %, librknnrt 77.86 %
   from the same ONNX. Differences this small are not a gain.
 
+- **Open NPU backend, fp16: a large fully connected layer the CPU runs reads
+  its weights in fp16** (converted once at load): half the memory traffic of a
+  layer that only streams them. ArcFace R50 (its 25088 -> 512 layer, 51 MB of
+  fp32 weights) runs in 20.7 ms instead of 21.6 (RK3588S, fixed clocks, one
+  core); its embeddings of 150 faces stay as close to the float model's.
+  `RNPU_W16=0` keeps fp32 weights.
+
 ### Fixed
 - **Open NPU backend: a max pool could hang the NPU, or leave it to hang the
   next one.** A pool whose last window leaves the input's last row unread left

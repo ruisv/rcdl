@@ -790,6 +790,13 @@ def main(argv=None):
     ref = ir.run(g, feeds) if args.ref else None
     if args.precision == "fp16" and os.environ.get("RNPU_GEMM_TOKENS", "1") != "0":
         ir.gemm_on_tokens(g)
+    if args.precision == "fp16" and os.environ.get("RNPU_W16", "1") != "0":
+        # A large constant Gemm the CPU may run reads its weights in fp16
+        # there (half the memory traffic; ArcFace's 25088 -> 512: 51 MB of fp32)
+        for n in g.nodes:
+            if n.op == "Gemm" and len(n.inputs) > 1 and g.is_const(n.inputs[1]) and \
+                    np.asarray(g.consts[n.inputs[1]]).size >= 1 << 20:
+                n.attrs["rnpu_w16"] = 1
     if args.precision == "fp16" and os.environ.get("RNPU_WIDE", "1") != "0":
         ir.split_wide_linear(g, width=int(os.environ.get("RNPU_WIDE_COLS", "512")))
     if args.precision == "int8" and args.int8_linear and not qdq and os.environ.get("RNPU_PSA", "1") != "0":

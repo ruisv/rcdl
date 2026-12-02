@@ -190,8 +190,9 @@ def cpu_node(em, n):
     if op == "MatMul":
         return em.node(op, ins, outs)
     if op == "Gemm":
+        w16 = {"w16": 1} if n.attr("rnpu_w16", 0) else {}  # (its constant weights read in fp16: an fp16 build's)
         return em.node(op, ins, outs, alpha=float(n.attr("alpha", 1.0)), beta=float(n.attr("beta", 1.0)),
-                       transA=int(n.attr("transA", 0)), transB=int(n.attr("transB", 0)))
+                       transA=int(n.attr("transA", 0)), transB=int(n.attr("transB", 0)), **w16)
     if op in ("Conv", "ConvTranspose"):
         k, s, p, d = _spatial2d(n, g, x)
         extra = {}

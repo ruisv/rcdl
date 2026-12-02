@@ -18,6 +18,9 @@
 #include <string>
 #include <thread>
 
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 #include <sched.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -1110,6 +1113,20 @@ Kernel buildGemm(const Value& n, Tensor* a, Tensor* b, Tensor* c, Tensor* y) {
   const int64_t M = ta ? a->shape[1] : a->shape[0], K = ta ? a->shape[0] : a->shape[1];
   const int64_t N = tb ? b->shape[0] : b->shape[1];
   const Shape cst = c ? bcastStrides(c->shape, {M, N}) : Shape{};
+  // Constant weights an fp16 build marks: read in fp16 ([N][K], made here,
+  // at load), half the memory traffic of a layer that only streams them
+  // (ArcFace's 25088 -> 512: 51 MB of fp32 a run).
+  const bool w16 = n.getInt("w16", 0) != 0 && M <= 16;
+  std::shared_ptr<std::vector<__fp16>> b16;
+  if (w16) {
+    b16 = std::make_shared<std::vector<__fp16>>(size_t(N * K));
+    const float* B = b->ptr();
+    __fp16* h = b16->data();
+    parallelFor(N, [&](int64_t j0, int64_t j1) {
+      for (int64_t j = j0; j < j1; ++j)
+        for (int64_t k = 0; k < K; ++k) h[j * K + k] = __fp16(tb ? B[j * K + k] : B[k * N + j]);
+    }, 16);
+  }
   return [=] {
     std::vector<float> at, bt;
     const float* A = a->ptr();
@@ -1121,7 +1138,30 @@ Kernel buildGemm(const Value& n, Tensor* a, Tensor* b, Tensor* c, Tensor* y) {
       A = at.data();
     }
     float* Y = y->ptr();
-    if (tb && M <= 16) {
+    if (w16) {
+      const __fp16* H = b16->data();
+      parallelFor(N, [&](int64_t j0, int64_t j1) {
+        for (int64_t j = j0; j < j1; ++j) {
+          const __fp16* bj = H + j * K;
+          for (int64_t i = 0; i < M; ++i) {
+            const float* ai = A + i * K;
+            int64_t k = 0;
+            float acc = 0;
+#if defined(__aarch64__)
+            float32x4_t s0 = vdupq_n_f32(0.f), s1 = vdupq_n_f32(0.f);
+            for (; k + 8 <= K; k += 8) {
+              const float16x8_t w = vld1q_f16(bj + k);
+              s0 = vfmaq_f32(s0, vld1q_f32(ai + k), vcvt_f32_f16(vget_low_f16(w)));
+              s1 = vfmaq_f32(s1, vld1q_f32(ai + k + 4), vcvt_high_f32_f16(w));
+            }
+            acc = vaddvq_f32(vaddq_f32(s0, s1));
+#endif
+            for (; k < K; ++k) acc += ai[k] * float(bj[k]);
+            Y[i * N + j] = acc;
+          }
+        }
+      }, 16);
+    } else if (tb && M <= 16) {
       // A few rows against B [N][K]: dot products of contiguous rows, over N
       // on the threads (a fully connected layer: ArcFace's 25088 -> 512 took
       // 322 ms through a strided transpose, this a few).
