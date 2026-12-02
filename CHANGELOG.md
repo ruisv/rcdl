@@ -40,6 +40,15 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   / all three: RF-DETR Nano 130 / 101 ms, D-FINE Nano 73 / 49 ms,
   PP-DocLayout_plus-L 409 / 249 ms. Pure:
   `decode_detr`, `coco_category_to_index`.
+- **Open NPU backend: a ViT's fused projection behind a redundant cast, and
+  a patch embedding with a margin (fp16).** A Cast after a Gather to the type
+  the tensor already has is dropped (LVFace casts Q, K and V float to float,
+  which hid the fused projection's Gather from the attention planner: 112
+  conversions each way, Q, K and V on the CPU); elsewhere such a cast stays,
+  as one inside a spelled-out LayerNorm keeps it in float32 on the CPU. A
+  patch embedding whose stride leaves rows and columns no patch reads (9 x 9
+  over 112) has them cut off before the image is cut into patches. LVFace-T:
+  30 to 20 ms on one core.
 - **Open NPU backend: a sum of two units on the NPU (fp16).** A table's
   output, and a product with it, is kept in the table's step; a gated form
   past its reach in real units. A sum of two such maps (YOLOX's residual

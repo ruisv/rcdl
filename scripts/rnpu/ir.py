@@ -401,6 +401,7 @@ def fold(g):
     while changed:
         changed = False
         keep = []
+        gathered = {o: True for m in g.nodes if m.op == "Gather" for o in m.outputs}
         for n in g.nodes:
             if n.op in ("Shape", "Size") and n.inputs[0] in g.shape:
                 shp = np.array(g.shape[n.inputs[0]], np.int64)
@@ -412,6 +413,18 @@ def fold(g):
                 changed = True
                 continue
             if n.op in ("Identity", "Dropout") and n.outputs[0] not in g.outputs:
+                g.rename(n.outputs[0], n.inputs[0])
+                changed = True
+                continue
+            # a Cast to the type x already has, after a Gather (LVFace's float
+            # of float after each of Q, K and V: it hid the fused projection's
+            # Gather from the attention planner). Not elsewhere: such a cast
+            # inside MMS-TTS's spelled-out LayerNorm kept it on the CPU in
+            # float32, and on the NPU its duration output moved 4 times as far.
+            if n.op == "Cast" and n.outputs[0] not in g.outputs and n.inputs[0] not in g.consts and \
+                    gathered.get(n.inputs[0]) and \
+                    g.dtype.get(n.inputs[0]) is not None and n.attr("to") is not None and \
+                    np.dtype(g.dtype[n.inputs[0]]) == np.dtype(helper.tensor_dtype_to_np_dtype(int(n.attr("to")))):
                 g.rename(n.outputs[0], n.inputs[0])
                 changed = True
                 continue
@@ -896,10 +909,22 @@ def patch_convs(g):
             continue
         k, st = list(n.attr("kernel_shape", list(w.shape[2:]))), list(n.attr("strides", [1, 1]))
         P = int(k[0])
-        if not (k[0] == k[1] == st[0] == st[1] == w.shape[2] == w.shape[3] and P > 7) or s[2] % P or s[3] % P:
+        if not (k[0] == k[1] == st[0] == st[1] == w.shape[2] == w.shape[3] and P > 7) or s[2] < P or s[3] < P:
             continue
         C, Ho, Wo, O = int(s[1]), int(s[2]) // P, int(s[3]) // P, int(w.shape[0])
         dt = g.dtype.get(x, np.dtype(np.float32))
+        pre = []
+        if Ho * P != s[2] or Wo * P != s[3]:
+            # rows and columns past the last whole patch, which the convolution
+            # never reads (LVFace's 9 x 9 over 112: 4 of each), cut off first
+            xc, c0, c1, ca = (g.fresh(f"{y}::patch_{t}") for t in ("crop", "c0", "c1", "ca"))
+            g.consts[c0], g.consts[c1] = np.array([0, 0], np.int64), np.array([Ho * P, Wo * P], np.int64)
+            g.consts[ca] = np.array([2, 3], np.int64)
+            for c in (c0, c1, ca):
+                g.shape[c], g.dtype[c] = [2], np.dtype(np.int64)
+            g.shape[xc], g.dtype[xc] = [1, C, Ho * P, Wo * P], dt
+            pre = [Node("Slice", [x, c0, c1, ca], [xc], {}, (n.name or y) + "/patch_crop")]
+            x = xc
         x6, t6, x2 = (g.fresh(f"{y}::patch_{t}") for t in ("x6", "t6", "x2"))
         c6, c2, w2 = (g.fresh(f"{y}::patch_{t}") for t in ("shape6", "shape2", "w"))
         g.consts[c6] = np.array([1, C, Ho, P, Wo, P], np.int64)
@@ -911,7 +936,7 @@ def patch_convs(g):
         g.dtype[x6] = g.dtype[t6] = g.dtype[x2] = dt
         at = g.nodes.index(n)
         name = n.name or y
-        g.nodes[at:at + 1] = [
+        g.nodes[at:at + 1] = pre + [
             Node("Reshape", [x, c6], [x6], {}, name + "/patch_rows"),
             Node("Transpose", [x6], [t6], {"perm": [0, 1, 3, 5, 2, 4]}, name + "/patch_cut"),
             Node("Reshape", [t6, c2], [x2], {}, name + "/patch_cols"),

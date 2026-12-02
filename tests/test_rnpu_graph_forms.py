@@ -369,3 +369,36 @@ def test_a_sum_of_two_units(tmp_path):
     assert " Add:" not in ops and " Concat:" not in ops, ops
     want = _ort(m, [x])[0]
     assert _cos(got[0], want) > 0.9999
+
+
+@board
+def test_a_patch_embedding_that_leaves_a_margin(tmp_path):
+    """LVFace's 9 x 9 patches over 112: the convolution reads 12 x 12 whole
+    patches and never the last 4 rows and columns; they are cut off before
+    the image is cut into patches, and the 1 x 1 convolution runs on the NPU."""
+    rng = np.random.default_rng(17)
+    m = _model([h.make_node("Conv", ["x", "w", "b"], ["y"], kernel_shape=[9, 9], strides=[9, 9])],
+               [h.make_tensor_value_info("x", T.FLOAT, [1, 3, 112, 112])],
+               [h.make_tensor_value_info("y", T.FLOAT, [1, 32, 12, 12])],
+               [nh.from_array(_w(rng, 32, 3, 9, 9), "w"), nh.from_array(rng.standard_normal(32).astype(np.float32), "b")])
+    x = rng.standard_normal((1, 3, 112, 112)).astype(np.float32)
+    got, text = _compile_run(m, tmp_path, [x], ["--precision", "fp16", "--plain-inputs"])
+    ops = text.split("nodes,")[-1].split("\n")[0]
+    assert " Conv:" not in ops and "NpuConv" in ops, ops
+    np.testing.assert_allclose(got[0].reshape(1, 32, 12, 12), _ort(m, [x])[0], atol=2e-2)
+
+
+def test_a_cast_to_the_type_it_has_after_a_gather_is_dropped(tmp_path):
+    """LVFace casts each of Q, K and V float to float after the fused
+    projection's Gather; the Cast hid the Gather from the attention planner.
+    Elsewhere such a cast stays (MMS-TTS's kept a LayerNorm in float32)."""
+    m = _model([h.make_node("Gather", ["x", "i"], ["q"], axis=0), h.make_node("Cast", ["q"], ["c"], to=T.FLOAT),
+                h.make_node("Relu", ["c"], ["r"]), h.make_node("Cast", ["r"], ["y"], to=T.FLOAT)],
+               [h.make_tensor_value_info("x", T.FLOAT, [3, 8])], [h.make_tensor_value_info("y", T.FLOAT, [8])],
+               [nh.from_array(np.array(1, np.int64), "i")])
+    path = tmp_path / "c.onnx"
+    save(m, str(path))
+    g = ir.load(str(path))
+    ir.probe(g, {"x": np.ones((3, 8), np.float32)})
+    ir.simplify(g)
+    assert [n.op for n in g.nodes] == ["Gather", "Relu", "Cast"]
