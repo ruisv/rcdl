@@ -683,9 +683,11 @@ def _resize(g, n, B):
             pads.append((0, 0))
             fac.append(np.ones(o))
             continue
-        # out[i] = sum over j of x[j] t(i - j v): t the triangle around c
+        # out[i] = sum over j of x[j] t(i - j v): t the triangle around c,
+        # nonzero within c +- v (half pixels: past v itself for factors of 4
+        # and 8, as -v..v left out)
         c = (v - 1) / 2.0 if half else 0.0
-        off = np.arange(-v, v + 1)
+        off = np.arange(int(np.floor(c - v)), int(np.ceil(c + v)) + 1)
         t = np.maximum(0.0, 1.0 - np.abs(off - c) / v)
         nz = np.nonzero(t)[0]
         lo, hi = int(off[nz[0]]), int(off[nz[-1]])

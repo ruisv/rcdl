@@ -125,6 +125,8 @@ for name, a in dict(k4s2=dict(kernel_shape=[4, 4], strides=[2, 2], pads=[1] * 4)
         (np.random.default_rng(2).standard_normal((32, 32) + tuple(a["kernel_shape"])) * 0.15).astype(F))], **a))
 for name, f, a in [("linear2", 2, dict(mode="linear", coordinate_transformation_mode="half_pixel")),
                    ("linear4_asym", 4, dict(mode="linear", coordinate_transformation_mode="asymmetric")),
+                   ("linear4", 4, dict(mode="linear", coordinate_transformation_mode="half_pixel")),
+                   ("linear8", 8, dict(mode="linear", coordinate_transformation_mode="half_pixel")),
                    ("halving", 0.5, dict(mode="linear", coordinate_transformation_mode="half_pixel"))]:
     case("c_Resize_" + name, "Resize", lambda x, add, k, f=f, a=a: add("Resize", [x, "", k(c([1, 1, f, f]))], **a))
 case("c_AveragePool_excl", "AveragePool", U("AveragePool", kernel_shape=[3, 3], strides=[2, 2], pads=[1] * 4))

@@ -832,6 +832,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   from the same ONNX. Differences this small are not a gain.
 
 ### Fixed
+- **Open NPU backend, `RNPU_LEGAL=all`: a linear Resize by 4 or 8 with half
+  pixels computed another result** (the interpolation's kernel was cut short).
 - **Open NPU backend: a ConvTranspose or DepthToSpace of a kernel and stride of
   3, 5, 6 or 7 computed another result.** The NPU's deconvolution mode takes
   strides of 2, 4 and 8 and treats any other as 1, without an error: the planner
