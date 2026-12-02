@@ -33,7 +33,7 @@ def main(argv=None):
         k = 0
         while f"in{k}" in ref:
             p = os.path.join(d, f"in{k}.npy")
-            np.save(p, ref[f"in{k}"])
+            np.save(p, np.ascontiguousarray(ref[f"in{k}"]))  # (npu_run reads C order)
             ins.append(p)
             k += 1
         cmd = [args.npu_run, args.model, "--core", args.core, "--repeat", args.repeat, "--out",

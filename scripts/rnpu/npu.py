@@ -472,7 +472,7 @@ def _matmul_dyn(g, n):
 
 def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False, big=(), npu_attention=True,
          amax=None, int8_linear=False, pc_outputs=False, int8_gates=False, lut_once=False, npu_until=None,
-         int8_se16=False):
+         int8_se16=False, gate_step_max=None):
     """Decides which ONNX nodes become NPU nodes. Returns the Plan. With
     fp16, the float path: convolutions with ReLU, LeakyReLU or PReLU (the
     lookup table, the fused addend and the DPU-only operators are int8 only
@@ -511,7 +511,8 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
         # A [1, C, L] row is fp16's (1-D convolutions); in int8 a token
         # sequence would only gain requantizations. Widths and heights past
         # 2047 do not fit their 11-bit registers.
-        if t not in g.shape or t in g.consts or t in P.rows:
+        if t not in g.shape or t in g.consts or t in P.rows or \
+                np.issubdtype(np.dtype(g.dtype.get(t, np.float32)), np.integer):  # (indices are not maps)
             return False
         c = chw(g.shape[t])
         return c is not None and c[1] <= 2047 and c[2] <= 2047 and (fp16 or len(g.shape[t]) != 3)
@@ -887,6 +888,10 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
             m = max(m, hs_amax)  # (one step for every hard swish: one table, loaded once)
         while m / step > 15000.0:  # room for a sum of two such outputs as well
             step *= 2.0
+        if gate_step_max and step > gate_step_max and gate_values(act) is not None:
+            # (the table's integers are its output truncated: past this step
+            # that is a bias, x g(x) with g in steps of 2^-13 is not)
+            return None
         return step if step <= 2.0 ** -4 else None
 
     def take(op):
@@ -930,6 +935,14 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
             elif n.attr("auto_pad", "NOTSET") not in ("NOTSET", "VALID"):
                 pads = None
             pix = n.inputs[0] == pixel_input and C == 3 and not dw
+            if pix and pads is not None:
+                # Image rows not whole 16-byte cells (deeplabv3's 513 RGB
+                # pixels): the NPU's tasks start on rows A apart, and the
+                # output rows (o s - pad) only reach such rows when
+                # gcd(s, A) divides the top padding; else the CPU converts.
+                A = 16 // int(np.gcd(int(chw(g.shape[n.inputs[0]])[2]) * 3, 16))
+                if A > 1 and pads[0] % int(np.gcd(st[0], A)):
+                    pix = False
             # A ViT's patch embedding on the image (kernel == stride, even,
             # past the NPU's 7: Depth-Anything's 14): space_to_depth's 2x2
             # copy, then kernel and stride halved over 4C channels.
@@ -1644,6 +1657,9 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
         if id(n) in taken:
             continue
         x = n.inputs[0] if n.inputs else None
+        if x is not None and (np.issubdtype(np.dtype(g.dtype.get(x, np.float32)), np.integer) or any(
+                np.issubdtype(np.dtype(g.dtype.get(o, np.float32)), np.integer) for o in n.outputs if o)):
+            continue  # (integers stay on the CPU: fp16 holds token ids only to 2048, int8 not at all)
         if n.op == "MaxPool" and is_act4(x) and len(n.outputs) == 1:
             k = n.attr("kernel_shape")
             st = n.attr("strides", [1, 1])

@@ -1176,7 +1176,7 @@ def slower(g, n):
     if n.op in _SLOWER:
         return True
     s = g.shape.get(n.inputs[0], []) if n.inputs else []
-    ax = _ints(g, n, 1, "axes") or []
+    ax = (_ints(g, n, 1, "axes") or []) if n.op.startswith("Reduce") else []  # (input 1 is axes only there)
     if n.op in ("Max", "Min"):  # (with a constant: x + relu(c - x))
         return any(i in g.consts for i in n.inputs)
     if n.op in ("Softmax", "LogSoftmax", "Concat", "Split"):

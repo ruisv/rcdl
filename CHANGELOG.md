@@ -879,7 +879,42 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   weight quantization and an fp16 sum there, the tensors around them as they
   were.
 
+- **Open NPU backend: models cut like rknn-toolkit2 does, and every input as
+  declared.** `--inputs` / `--outputs` compile the part of a model between
+  two sets of tensors (a decoder's noise as an input in place of its
+  `RandomNormalLike`, a detection head cut before its TopK);
+  `--plain-inputs` feeds 4-D state and cache tensors as the model declares
+  them; a calibration list may name one file per input on a line.
+- **`--gate-step-max STEP`: precise GELU / SiLU where their outputs are
+  large.** The NPU's lookup table truncates its interpolated outputs to whole
+  steps, and a table whose outputs reach the hundreds needs coarse steps: a
+  bias every later sum adds up. Past STEP the activation is computed as x
+  times its gate (a bounded table in fine steps, the product on the DPU).
+  MobileSAM's encoder: cosine to the float model 0.99888 → 0.99991, two
+  more operations per activation.
+
 ### Fixed
+- **Open NPU backend: graphs of published models that broke the compiler or
+  the runtime** (each now with a test against onnxruntime):
+  - integer tensors (token ids, TopK's indices) could be held on the NPU,
+    where fp16 rounds 49406 to 49408: they stay on the CPU;
+  - a node split per element of a batch took the whole of a constant along
+    that batch (a streaming encoder's frame counter [1..6]); unnamed nodes
+    split that way had the same name;
+  - a linear layer split along its inputs wrote Split's sizes as an input,
+    which opset 12 does not have;
+  - the check for slower operator forms converted an attention mask of
+    -inf to an integer;
+  - a LayerNorm whose input is a lookup table's output took it as its
+    addend in the table's units;
+  - a pool or convolution whose windows leave the last rows unread counted
+    2^30 output rows;
+  - an image whose rows are not whole 16-byte cells, under a stride-2
+    convolution padded by one, cannot be read by the NPU's tasks: the CPU
+    converts it instead;
+  - 1-D convolutions over long sequences (wav2vec2's 64000 columns) passed
+    the 11-bit input and output widths of a column band and the 13-bit
+    notch of a one-row output.
 - **Open NPU backend: a max pool could hang the NPU, or leave it to hang the
   next one.** A pool whose last window leaves the input's last row unread left
   that row in the pooling unit, and the next pool timed out (a 5x5 pool by 2

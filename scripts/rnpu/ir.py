@@ -309,6 +309,32 @@ def load(path, input_shapes=None):
     return g
 
 
+def cut(g, inputs=None, outputs=None, shapes=None):
+    """The part of the graph between `inputs` and `outputs` (tensor names,
+    in order; either may be None to keep the model's): a named tensor the
+    model computes becomes an input of shape shapes[k] (float32 unless it
+    already was an input), its producers dropped when nothing else needs them."""
+    if outputs:
+        g.outputs = list(outputs)
+    if inputs:
+        old = set(g.inputs)
+        for k, t in enumerate(inputs):
+            if shapes and k < len(shapes):
+                g.shape[t] = list(shapes[k])
+            elif t not in g.shape:
+                die(f"--inputs {t}: give its shape with --shape")
+            if t not in old:
+                g.dtype[t] = np.dtype(np.float32)
+        g.inputs = list(inputs)
+        cut_at = set(inputs)
+        for n in g.nodes:  # (a cut tensor is no longer computed)
+            n.outputs = ["" if o in cut_at else o for o in n.outputs]
+    g.prune()
+    for t in inputs or []:  # (the model's own inputs may go unread when the outputs are cut early)
+        if not any(t in n.inputs for n in g.nodes) and t not in g.outputs:
+            die(f"--inputs {t}: nothing reads it")
+
+
 def run(g, feeds, all_outputs=False):
     """The model in onnxruntime (CPU): {name: array} of its outputs, or with
     all_outputs of every tensor."""
@@ -1456,12 +1482,15 @@ def split_wide_linear(g, width=512, at_least=1536):
             g.shape[nm], g.dtype[nm] = list(shape), g.dtype[n.inputs[0]]
             return nm
 
-        sizes = base + "/sizes"
-        g.consts[sizes] = np.array([k] * parts, np.int64)
-        g.shape[sizes], g.dtype[sizes] = [parts], np.dtype(np.int64)
         pre = list(xs[:-1])
         cols = [tensor(f"{base}/x{i}", pre + [k]) for i in range(parts)]
-        new = [Node("Split", [n.inputs[0], sizes], cols, dict(axis=len(xs) - 1), n.name + "/split")]
+        if g.opset >= 13:  # (the sizes an input from opset 13, an attribute before)
+            sizes = base + "/sizes"
+            g.consts[sizes] = np.array([k] * parts, np.int64)
+            g.shape[sizes], g.dtype[sizes] = [parts], np.dtype(np.int64)
+            new = [Node("Split", [n.inputs[0], sizes], cols, dict(axis=len(xs) - 1), n.name + "/split")]
+        else:
+            new = [Node("Split", [n.inputs[0]], cols, dict(axis=len(xs) - 1, split=[k] * parts), n.name + "/split")]
         out = bias[0].outputs[0] if bias else m
         last = None
         for i in range(parts):
@@ -1791,6 +1820,10 @@ _BATCH_FREE = {"Conv", "ConvTranspose", "Relu", "LeakyRelu", "PRelu", "Sigmoid",
                "Resize", "Softmax", "LayerNormalization", "Transpose", "MatMul", "Reshape"}
 
 
+_ELEMENTWISE = {"Add", "Sub", "Mul", "Div", "Pow", "Max", "Min", "Mod", "Where", "Equal", "Less", "LessOrEqual",
+                "Greater", "GreaterOrEqual", "And", "Or", "Xor", "PRelu", "BitShift", "Sum", "Mean"}
+
+
 def unroll_batch(g):
     """A batch of B > 1 (NeuFlow's two frames) through operators that treat
     each element on its own: each such operator becomes B of batch 1 (the
@@ -1892,8 +1925,19 @@ def unroll_batch(g):
             per[o] = names
             out_unrolled.add(o)
             outs.append(names)
+        rank = len(g.shape[n.outputs[0]])
         for b in range(B):
             bins = [p[b] for p in ins]
+            if n.op in _ELEMENTWISE:
+                # A constant operand along the batch axis itself (the frame
+                # counter [1..6] of shape [6, 1] in Zipformer's running
+                # averages): its element b, not the whole of it.
+                for k, t in enumerate(bins):
+                    if t and t in g.consts and np.ndim(g.consts[t]) == rank and np.shape(g.consts[t])[0] == B:
+                        nm = g.fresh(f"{t}#b{b}")
+                        g.consts[nm] = np.asarray(g.consts[t])[b:b + 1]
+                        g.shape[nm], g.dtype[nm] = [1] + list(np.shape(g.consts[t])[1:]), np.asarray(g.consts[t]).dtype
+                        bins[k] = nm
             if n.op == "Resize" and len(bins) > 3 and bins[3] and bins[3] in g.consts:  # sizes: batch 1
                 sz = np.asarray(g.consts[bins[3]]).copy()
                 sz[0] = 1
@@ -1907,7 +1951,8 @@ def unroll_batch(g):
                 g.consts[nm] = np.asarray([1] + list(g.shape[n.outputs[0]][1:]), np.int64)
                 g.shape[nm] = [len(g.shape[n.outputs[0]])]
                 bins[1] = nm
-            nodes.append(Node(n.op, bins, [o[b] for o in outs], dict(n.attrs), f"{n.name}#b{b}", n.domain))
+            nodes.append(Node(n.op, bins, [o[b] for o in outs], dict(n.attrs), f"{n.name or n.outputs[0]}#b{b}",
+                              n.domain))  # (unnamed nodes are legal: their output names the copies)
     if not changed:
         return
     for o in g.outputs:

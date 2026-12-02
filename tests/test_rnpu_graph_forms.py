@@ -1,0 +1,230 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Graph forms that broke the compiler or the runtime on published models
+(speech encoders, CLIP's text tower, a TensorFlow DeepLab, a licence-plate
+reader, YOLO heads with TopK): each against onnxruntime.
+
+Needs the compile env (onnx, onnxruntime), build/npu_run and the NPU; the
+IR-level ones only the compile env."""
+import contextlib
+import io
+import pathlib
+import platform
+import subprocess
+import sys
+
+import numpy as np
+import pytest
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "scripts"))
+pytest.importorskip("onnx")
+ort = pytest.importorskip("onnxruntime")
+from onnx import TensorProto as T, helper as h, numpy_helper as nh, save  # noqa: E402
+
+import rnpu.__main__ as compiler  # noqa: E402
+from rnpu import ir  # noqa: E402
+
+RUN = ROOT / "build" / "npu_run"
+ON_BOARD = RUN.exists() and platform.machine() == "aarch64" and sys.platform == "linux"
+board = pytest.mark.skipif(not ON_BOARD, reason="no build/npu_run on the board")
+
+
+def _model(nodes, inputs, outputs, inits=(), opset=13):
+    m = h.make_model(h.make_graph(nodes, "g", inputs, outputs, list(inits)), opset_imports=[h.make_opsetid("", opset)])
+    m.ir_version = 8
+    return m
+
+
+def _compile_run(m, tmp_path, feeds, args, raws=None):
+    """Compiles m with args, runs it on core 0 with raws (default: feeds); (outputs, compiler text)."""
+    save(m, str(tmp_path / "m.onnx"))
+    raws = feeds if raws is None else raws
+    np.savez(tmp_path / "s.npz", **{f"in{k}": np.ascontiguousarray(r) for k, r in enumerate(raws)})
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+        compiler.main([str(tmp_path / "m.onnx"), str(tmp_path / "m.rnpu"), "--sample", str(tmp_path / "s.npz")] + args)
+    ins = []
+    for k, r in enumerate(raws):
+        p = tmp_path / f"in{k}.npy"
+        a = np.asarray(r)
+        np.save(p, np.ascontiguousarray(a if a.dtype == np.uint8 else a.astype(np.float32)))  # (images stay bytes)
+        ins.append(str(p))
+    p = subprocess.run([str(RUN), str(tmp_path / "m.rnpu"), "--core", "0", "--out", str(tmp_path / "o")] + ins,
+                       capture_output=True, text=True, timeout=120)
+    assert p.returncode == 0, p.stderr[-300:]
+    k, got = 0, []
+    while (tmp_path / f"o{k}.npy").exists():
+        got.append(np.load(tmp_path / f"o{k}.npy"))
+        k += 1
+    return got, out.getvalue()
+
+
+def _ort(m, feeds):
+    s = ort.InferenceSession(m.SerializeToString(), providers=["CPUExecutionProvider"])
+    return s.run(None, dict(zip([i.name for i in s.get_inputs()], feeds)))
+
+
+def _cos(a, b):
+    a, b = np.asarray(a, np.float64).ravel(), np.asarray(b, np.float64).ravel()
+    return float(a @ b / (np.linalg.norm(a) * np.linalg.norm(b)))
+
+
+@board
+@pytest.mark.parametrize("ci,co,L,k,s,p", [(16, 16, 20000, 3, 1, 1), (24, 24, 40000, 3, 2, 1), (1, 32, 60000, 10, 5, 0)])
+def test_a_1d_convolution_over_a_long_sequence(ci, co, L, k, s, p, tmp_path):
+    """Output rows past the 13-bit notch and input bands past the 11-bit
+    width (wav2vec2's 64000 columns): it failed to build its registers."""
+    rng = np.random.default_rng(L)
+    w = (rng.standard_normal((co, ci, k)) / np.sqrt(ci * k)).astype(np.float32)
+    Lo = (L + 2 * p - k) // s + 1
+    m = _model([h.make_node("Conv", ["x", "w"], ["y"], kernel_shape=[k], strides=[s], pads=[p, p])],
+               [h.make_tensor_value_info("x", T.FLOAT, [1, ci, L])], [h.make_tensor_value_info("y", T.FLOAT, [1, co, Lo])],
+               [nh.from_array(w, "w")])
+    x = rng.standard_normal((1, ci, L)).astype(np.float32)
+    got, text = _compile_run(m, tmp_path, [x], ["--precision", "fp16", "--plain-inputs", "--input-type", "f32"])
+    assert "NpuConv" in text, text[-300:]
+    assert _cos(got[0], _ort(m, [x])[0]) > 0.9999
+
+
+@board
+def test_a_pool_whose_windows_leave_the_last_rows(tmp_path):
+    """LPRNet's 4 x 10 average pool of stride 4 over 18 rows: the last two
+    rows belong to no window, and the task holding them counted 2^30 rows."""
+    m = _model([h.make_node("AveragePool", ["x"], ["y"], kernel_shape=[4, 10], strides=[4, 2])],
+               [h.make_tensor_value_info("x", T.FLOAT, [1, 256, 18, 44])], [h.make_tensor_value_info("y", T.FLOAT, [1, 256, 4, 18])])
+    x = np.random.default_rng(3).standard_normal((1, 256, 18, 44)).astype(np.float32)
+    got, _ = _compile_run(m, tmp_path, [x], ["--precision", "fp16", "--plain-inputs", "--input-type", "f32"])
+    assert _cos(got[0], _ort(m, [x])[0]) > 0.9999
+
+
+@board
+def test_token_ids_stay_integers(tmp_path):
+    """CLIP's input_ids through a Reshape to the embedding table: held on the
+    NPU in fp16, 49406 became 49408, past the table."""
+    table = np.random.default_rng(4).standard_normal((49408, 8)).astype(np.float32)
+    m = _model([h.make_node("Reshape", ["ids", "shp"], ["r"]), h.make_node("Gather", ["tab", "r"], ["e"], axis=0),
+                h.make_node("Relu", ["e"], ["y"])],
+               [h.make_tensor_value_info("ids", T.INT64, [1, 20])], [h.make_tensor_value_info("y", T.FLOAT, [1, 20, 8])],
+               [nh.from_array(table, "tab"), nh.from_array(np.array([1, 20], np.int64), "shp")])
+    ids = np.array([[49406, 320, 1125, 539, 49407, 40001, 2049, 2051] + [0] * 12], np.int64)
+    got, _ = _compile_run(m, tmp_path, [ids], ["--precision", "fp16", "--plain-inputs", "--input-type", "f32"],
+                          raws=[ids.astype(np.float32)])
+    np.testing.assert_allclose(got[0].reshape(1, 20, 8), _ort(m, [ids])[0], atol=2e-2, rtol=2e-2)
+
+
+@board
+def test_a_wide_linear_layer_at_opset_12(tmp_path):
+    """A linear layer split along K (two halves) wrote Split's sizes as an
+    input, which opset 12 does not have (Whisper's and wav2vec2's MLPs)."""
+    rng = np.random.default_rng(5)
+    w = (rng.standard_normal((3072, 64)) / 55).astype(np.float32)
+    m = _model([h.make_node("MatMul", ["x", "w"], ["y"])], [h.make_tensor_value_info("x", T.FLOAT, [1, 16, 3072])],
+               [h.make_tensor_value_info("y", T.FLOAT, [1, 16, 64])], [nh.from_array(w, "w")], opset=12)
+    x = rng.standard_normal((1, 16, 3072)).astype(np.float32)
+    got, _ = _compile_run(m, tmp_path, [x], ["--precision", "fp16", "--plain-inputs", "--input-type", "f32"])
+    assert _cos(got[0], _ort(m, [x])[0]) > 0.9999
+
+
+@board
+def test_a_layernorm_of_a_gelu(tmp_path):
+    """wav2vec2's projection: a LayerNorm whose input is a table's output
+    (integers times the table's step), its deviation's addend as it is."""
+    rng = np.random.default_rng(6)
+    C = 64
+    nodes = [h.make_node("Div", ["x", "r2"], ["a"]), h.make_node("Erf", ["a"], ["e"]), h.make_node("Add", ["e", "one"], ["e1"]),
+             h.make_node("Mul", ["x", "e1"], ["g0"]), h.make_node("Mul", ["g0", "half"], ["g"]),
+             h.make_node("LayerNormalization", ["g", "gam", "bet"], ["y"], axis=-1, epsilon=1e-5)]
+    c = lambda nm, v: nh.from_array(np.asarray(v, np.float32), nm)
+    m = _model(nodes, [h.make_tensor_value_info("x", T.FLOAT, [1, 128, C])], [h.make_tensor_value_info("y", T.FLOAT, [1, 128, C])],
+               [c("r2", np.sqrt(2.0)), c("one", 1.0), c("half", 0.5), c("gam", 1 + 0.1 * rng.standard_normal(C)),
+                c("bet", 0.1 * rng.standard_normal(C))], opset=17)
+    x = (2 * rng.standard_normal((1, 128, C))).astype(np.float32)
+    got, _ = _compile_run(m, tmp_path, [x], ["--precision", "fp16", "--plain-inputs", "--input-type", "f32"])
+    assert _cos(got[0], _ort(m, [x])[0]) > 0.999
+
+
+@board
+def test_a_4d_state_input_as_declared(tmp_path):
+    """A decoder's cached keys [1, 4, 15, 64] beside its token: with
+    --plain-inputs every input is fed as the model declares it."""
+    rng = np.random.default_rng(7)
+    m = _model([h.make_node("ReduceMean", ["k"], ["km"], axes=[2], keepdims=1), h.make_node("Add", ["km", "t"], ["y"])],
+               [h.make_tensor_value_info("t", T.FLOAT, [1, 1, 1, 64]), h.make_tensor_value_info("k", T.FLOAT, [1, 4, 15, 64])],
+               [h.make_tensor_value_info("y", T.FLOAT, [1, 4, 1, 64])])
+    t, k = rng.standard_normal((1, 1, 1, 64)).astype(np.float32), rng.standard_normal((1, 4, 15, 64)).astype(np.float32)
+    got, _ = _compile_run(m, tmp_path, [t, k], ["--precision", "fp16", "--plain-inputs", "--input-type", "f32"])
+    np.testing.assert_allclose(got[0].reshape(1, 4, 1, 64), _ort(m, [t, k])[0], atol=1e-2)
+
+
+@board
+def test_an_image_whose_rows_are_not_16_byte_cells(tmp_path):
+    """DeepLab's 513 RGB pixels, a 3 x 3 stride-2 convolution padded by 1:
+    the NPU's tasks start on rows 16 apart and no output row starts on one;
+    the CPU converts the image instead of the NPU reading its pixels."""
+    rng = np.random.default_rng(8)
+    w = (rng.standard_normal((16, 3, 3, 3)) / 5).astype(np.float32)
+    m = _model([h.make_node("Conv", ["x", "w"], ["c"], kernel_shape=[3, 3], strides=[2, 2], pads=[1, 1, 1, 1]),
+                h.make_node("Relu", ["c"], ["y"])],
+               [h.make_tensor_value_info("x", T.FLOAT, [1, 3, 513, 513])], [h.make_tensor_value_info("y", T.FLOAT, [1, 16, 257, 257])],
+               [nh.from_array(w, "w")])
+    img = rng.integers(0, 256, (1, 513, 513, 3)).astype(np.uint8)
+    cal = tmp_path / "cal.txt"
+    paths = []
+    for i in range(4):
+        p = tmp_path / f"c{i}.npy"
+        np.save(p, rng.integers(0, 256, (1, 513, 513, 3)).astype(np.uint8))
+        paths.append(str(p))
+    cal.write_text("\n".join(paths))
+    got, _ = _compile_run(m, tmp_path, [img], ["--precision", "int8", "--mean", "127.5,127.5,127.5", "--std", "127.5,127.5,127.5",
+                                               "--calib", str(cal)])
+    x = (img.astype(np.float32) - 127.5) / 127.5
+    assert _cos(got[0], _ort(m, [x.transpose(0, 3, 1, 2)])[0]) > 0.99
+
+
+def test_splitting_a_batch_takes_each_element_of_a_constant():
+    """Zipformer's frame counter [1..6] of shape [6, 1] added per element of
+    a batch of 6: every element got the counter's first value."""
+    c = np.arange(1, 7, dtype=np.float32).reshape(6, 1, 1)
+    m = _model([h.make_node("Add", ["x", "c"], ["a"]), h.make_node("Relu", ["a"], ["y"])],
+               [h.make_tensor_value_info("x", T.FLOAT, [6, 1, 4])], [h.make_tensor_value_info("y", T.FLOAT, [6, 1, 4])],
+               [nh.from_array(c, "c")])
+    path = pathlib.Path(__import__("tempfile").mkdtemp()) / "m.onnx"
+    save(m, str(path))
+    g = ir.load(str(path))
+    x = np.random.default_rng(9).standard_normal((6, 1, 4)).astype(np.float32)
+    ir.probe(g, {"x": x})  # (every tensor's shape, as the compiler has them)
+    want = ir.run(g, {"x": x})["y"]
+    ir.unroll_batch(g)
+    g.prune()
+    g.toposort()
+    assert any("#b" in n.name for n in g.nodes)
+    np.testing.assert_allclose(ir.run(g, {"x": x})["y"], want, rtol=1e-6)
+
+
+def test_cutting_a_graph_between_tensors():
+    """--inputs / --outputs (rknn-toolkit's load_onnx inputs= / outputs=): a
+    computed tensor becomes an input, what only fed the cut part goes."""
+    m = _model([h.make_node("RandomNormalLike", ["x"], ["n"]), h.make_node("Add", ["x", "n"], ["a"]),
+                h.make_node("Relu", ["a"], ["b"]), h.make_node("Neg", ["b"], ["y"])],
+               [h.make_tensor_value_info("x", T.FLOAT, [1, 8])], [h.make_tensor_value_info("y", T.FLOAT, [1, 8])])
+    path = pathlib.Path(__import__("tempfile").mkdtemp()) / "m.onnx"
+    save(m, str(path))
+    g = ir.load(str(path))
+    ir.cut(g, ["x", "n"], ["b"], [[1, 8], [1, 8]])
+    assert [n.op for n in g.nodes] == ["Add", "Relu"] and g.inputs == ["x", "n"] and g.outputs == ["b"]
+    x, n = np.ones((1, 8), np.float32), np.full((1, 8), -2, np.float32)
+    np.testing.assert_allclose(ir.run(g, {"x": x, "n": n})["b"], np.zeros((1, 8)))
+
+
+def test_a_mask_of_minus_infinity_does_not_break_planning():
+    """Whisper's decoder adds a causal mask of -inf: the check for slower
+    forms read every node's second input as axes and converted -inf to int."""
+    from rnpu import legal
+    mask = np.triu(np.full((12, 12), -np.inf, np.float32), 1)
+    m = _model([h.make_node("Add", ["x", "mask"], ["a"]), h.make_node("Softmax", ["a"], ["y"], axis=-1)],
+               [h.make_tensor_value_info("x", T.FLOAT, [1, 12, 12])], [h.make_tensor_value_info("y", T.FLOAT, [1, 12, 12])],
+               [nh.from_array(mask, "mask")])
+    path = pathlib.Path(__import__("tempfile").mkdtemp()) / "m.onnx"
+    save(m, str(path))
+    g = ir.load(str(path))
+    assert all(isinstance(legal.slower(g, n), bool) for n in g.nodes)

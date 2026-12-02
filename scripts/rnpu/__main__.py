@@ -82,7 +82,8 @@ class Inputs:
     As rknn-toolkit2 presents a converted model: every 4-D input is fed
     NHWC (the first in --input-type, the others float32), normalised by
     --mean / --std (the first input; the others by 0 / 1); every other
-    input as the ONNX model declares it, in float32."""
+    input as the ONNX model declares it, in float32. --plain-input feeds
+    the first input as declared, --plain-inputs all of them."""
 
     def __init__(self, g, args):
         self.specs = []
@@ -90,7 +91,7 @@ class Inputs:
         for k, name in enumerate(g.inputs):
             shape = g.shape[name]
             spec = {"name": name, "shape": shape, "layout": "plain", "dtype": "f32", "mean": None, "std": None}
-            if len(shape) == 4 and not (k == 0 and args.plain_input):
+            if len(shape) == 4 and not (args.plain_inputs or (k == 0 and args.plain_input)):
                 spec["layout"] = "nhwc"
                 c = shape[1]
                 if k == 0:
@@ -124,6 +125,8 @@ class Inputs:
             a = np.load(path)
             if s["layout"] == "nhwc" and list(a.shape) == list(s["shape"]):  # stored NCHW
                 a = np.ascontiguousarray(a.transpose(0, 2, 3, 1))
+            elif s["layout"] != "nhwc" and list(a.shape) != list(s["shape"]) and a.size == int(np.prod(s["shape"])):
+                a = a.reshape(s["shape"])  # ((80, 512) for (1, 80, 512))
             return a.astype(np.uint8 if s["dtype"] == "u8" else np.float32)
         n, c, h, w = s["shape"]
         a = load_image(path, h, w, c)[None]
@@ -372,6 +375,16 @@ def emit(em, g, inputs, P=None, args_=None):
             if int8 and not npu_consumed(op.out):
                 P.f16t.add(P.resolve(op.out))  # the CPU takes it: fp16, not rounded to int8 on the way
             x = need_npu(op.ins[0]) if not int8 or xin is not None else None
+            if not int8 and x is not None and float(P.q(op.ins[0])[0]) != 1.0:
+                # A table's output (integers times its step) as LayerNorm's
+                # input: x is the mean's convolution input and the deviation's
+                # addend, which takes its tensor as it is: to unit scale first.
+                nm = f"{op.out}:ln_xu@npu"
+                em.g.shape[nm] = [1, op.K, th, tw]
+                em.tensor(nm, where="npu", c=op.K, h=th, w=tw, root=-1, off=0, q=[1.0, 0], fmt="f16")
+                em.node("NpuConv", [x], [nm], **npum._conv16(op.K, th, tw, op.K,
+                                                            np.full(op.K, float(P.q(op.ins[0])[0])), dw=True))
+                x = nm
             names = {"x": x, "y": made_npu(op.out)}
             if int8:
                 if xin is not None and xin != "int8":
@@ -821,10 +834,15 @@ def main(argv=None):
     ap.add_argument("onnx")
     ap.add_argument("out")
     ap.add_argument("--shape", action="append", help="static shape of an input, 1,3,640,640 (in input order)")
+    ap.add_argument("--inputs", help="compile the part of the model from these tensors (comma-separated, in order; "
+                                     "a tensor the model computes becomes an input, its shape from --shape)")
+    ap.add_argument("--outputs", help="compile the part of the model up to these tensors (comma-separated)")
     ap.add_argument("--mean")
     ap.add_argument("--std")
     ap.add_argument("--input-type", default="u8", choices=["u8", "f32"])
     ap.add_argument("--plain-input", action="store_true", help="feed the first input as declared, not NHWC")
+    ap.add_argument("--plain-inputs", action="store_true",
+                    help="feed every input as declared (4-D state or cache tensors, not images)")
     ap.add_argument("--precision", default="cpu", choices=["cpu", "int8", "fp16"])
     ap.add_argument("--bgr", action="store_true", help="the model takes BGR images (calibration and --sample "
                                                        "images are converted)")
@@ -841,6 +859,10 @@ def main(argv=None):
     ap.add_argument("--npu-until", metavar="TENSOR",
                     help="the NPU takes the graph up to the node that makes TENSOR; every node after it (graph order) "
                          "runs on the CPU (a few large convolutions first, many small operators after)")
+    ap.add_argument("--gate-step-max", type=float, default=None, metavar="STEP",
+                    help="fp16: an activation x g(x) (GELU, SiLU, Mish, HardSwish) whose table would hold its outputs in "
+                         "steps coarser than STEP computed as x times its gate instead (g by a table in fine steps, the "
+                         "product on the DPU): the table truncates its interpolated outputs to whole steps")
     ap.add_argument("--int8-se16", action="store_true",
                     help="int8: a squeeze-and-excitation block (mean, two 1x1 convolutions, hard sigmoid, x * gate) on "
                          "the NPU in fp16, quantized once at the end")
@@ -872,7 +894,12 @@ def main(argv=None):
     global BGR
     BGR = args.bgr
     shapes = [parse_list(s, int) for s in args.shape] if args.shape else None
-    g = ir.load(args.onnx, shapes)
+    if args.inputs or args.outputs:  # (a part of the model: rknn-toolkit's load_onnx(inputs=, outputs=))
+        g = ir.load(args.onnx, None if args.inputs else shapes)
+        ir.cut(g, args.inputs.split(",") if args.inputs else None, args.outputs.split(",") if args.outputs else None,
+               shapes if args.inputs else None)
+    else:
+        g = ir.load(args.onnx, shapes)
     inputs = Inputs(g, args)
     rng = np.random.default_rng(0)
     if args.sample and inputs.specs[0]["layout"] == "nhwc" and inputs.specs[0]["shape"][1] in (1, 3, 4) and \
@@ -920,11 +947,14 @@ def main(argv=None):
         if not act_q:
             if not args.calib:
                 die("int8 needs --calib (a list of calibration images) or a QDQ model")
-            paths = [resolve(p.strip(), args.calib) for p in open(args.calib) if p.strip()]
-            spec = inputs.specs[0]
+            # One sample per line: a file per input in input order (rknn-toolkit's
+            # dataset format), the inputs a line leaves out random.
+            lines = [ln.split() for ln in open(args.calib) if ln.strip()]
             cal = []
-            for p in paths[:args.calib_count]:
-                rs = [inputs.raw_from(spec, p)] + inputs.random_raws(g, rng)[1:]
+            for ln in lines[:args.calib_count]:
+                rs = inputs.random_raws(g, rng)
+                for k, p in enumerate(ln[:len(inputs.specs)]):
+                    rs[k] = inputs.raw_from(inputs.specs[k], resolve(p, args.calib))
                 cal.append(inputs.model_feed(rs))
             if args.equalize:
                 ir.equalize(g)
@@ -1004,7 +1034,7 @@ def main(argv=None):
             del vals
             return g, npu.plan(g, {}, {}, {}, pixel_input=None, fp16=True, big=big, npu_attention=not args.cpu_attention,
                                lut_once=args.lut_once, npu_until=args.npu_until,
-                               amax=amax)
+                               amax=amax, gate_step_max=args.gate_step_max)
         # (operators the NPU has no unit for, written with the ones it has)
         g = legal.legalize(g, planned, log=lambda m: print("rnpu: " + m))
         g, P = planned(g)
@@ -1023,7 +1053,7 @@ def main(argv=None):
     print(f"rnpu: {args.out}: {len(em.nodes)} nodes, {len(em.tensors)} tensors;",
           " ".join(f"{k}:{v}" for k, v in sorted(ops.items())))
     if args.ref:
-        np.savez(args.ref, **{f"in{k}": r for k, r in enumerate(raws)},
+        np.savez(args.ref, **{f"in{k}": np.ascontiguousarray(r) for k, r in enumerate(raws)},
                  **{f"out{k}": np.asarray(ref[o], np.float32) for k, o in enumerate(g.outputs)})
         print(f"rnpu: {args.ref}: {len(raws)} inputs, {len(g.outputs)} reference outputs")
 

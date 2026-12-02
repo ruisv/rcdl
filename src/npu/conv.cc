@@ -408,7 +408,8 @@ struct Conv2d::Impl {
     for (;;) {
       const unsigned ow = divUp(unsigned(d.outW()), n);
       const unsigned xw = std::min((ow - 1) * unsigned(d.stride) + unsigned(d.kernel_w), unsigned(d.in_w));
-      if ((rowEntries64(xw) <= 2048 && fits(xw)) || ow <= 1) return n;
+      // (CNA_DATA_SIZE0/2: input and output widths of 11 bits)
+      if ((rowEntries64(xw) <= 2048 && xw <= 0x7ffu && ow <= 0x7ffu && fits(xw)) || ow <= 1) return n;
       ++n;
     }
   }
@@ -642,8 +643,12 @@ struct Conv2d::Impl {
         slice = int(t.top_slice + kh - 1);
         ts.push_back(t);
       }
+      // (a last task of rows no output row ends in: the rows a stride past
+      // the last window leaves, LPRNet's 4x10 pool of stride 4 over 18 rows)
       const Task& last = ts.back();
-      if (last.top_slice >= H || last.bottom_slice >= H + d.pad_bottom) ts.pop_back();
+      if (last.top_slice >= H || last.bottom_slice >= H + d.pad_bottom ||
+          last.top_slice + kh > H + d.pad_bottom)
+        ts.pop_back();
     }
 
     unsigned rows_done = 0;
@@ -1247,7 +1252,13 @@ struct Conv2d::Impl {
     // one tensor row down, and skips that row after each line (the notch).
     const unsigned out_surf_stride = pack_out > 1 ? d.outW() : d.outW() * d.outH();
     // (output columns a band, or a task over the whole input's width, leaves to others)
-    const unsigned skip = t.output_width < unsigned(d.outW()) ? unsigned(d.outW()) - t.output_width : 0;
+    unsigned skip = t.output_width < unsigned(d.outW()) ? unsigned(d.outW()) - t.output_width : 0;
+    // A band of one output row has no next line to skip to: a 1-D
+    // convolution over a long sequence (wav2vec2's 64000 columns) past the
+    // 13-bit notch writes 0 there (probed: 1-D convolutions of 1 to 32
+    // channels over 12000 to 30000 columns, with a residual, bit for bit
+    // as the float reference in fp16).
+    if (skip > 0x1fffu && t.output_height == 1) skip = 0;
     const uint32_t out_notch = pack_out > 1 ? DPU_DATA_CUBE_NOTCH_ADDR_NOTCH_ADDR_1(d.outW()) |
                                                   DPU_DATA_CUBE_NOTCH_ADDR_NOTCH_ADDR_0(d.outW())
                                : skip       ? DPU_DATA_CUBE_NOTCH_ADDR_NOTCH_ADDR_1(skip) |
