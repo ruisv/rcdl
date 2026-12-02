@@ -1447,6 +1447,13 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
                 continue
             k = b = None
             la = act_ok(n)
+            # int8: an activation by itself whose result is a model output
+            # stays on the CPU, where the runtime looks it up as the int8 input
+            # comes over (Model::tabulateUnary): YOLOP's two sigmoids over
+            # 640 x 640 x 2 took 13.9 ms each as NPU convolutions.
+            if la is not None and not fp16 and n.outputs[0] in outputs and la[0] != ACT_RELU and \
+                    os.environ.get("RNPU_INT8_HEAD_ACT", "1") != "0":
+                continue
             if la is not None:
                 k, b = np.ones(C), None
             elif n.op == "BatchNormalization" and all(g.is_const(i) for i in n.inputs[1:5]):

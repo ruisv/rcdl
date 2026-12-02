@@ -194,3 +194,41 @@ def test_int8_operators_between_npu_tensors_become_a_table_that_changes_no_bit(t
     assert "table per channel" in text["table"], text["table"][-600:]
     assert "(in the table)" in text["table"] or "table per channel" in text["table"]
     assert np.array_equal(out["table"], out["none"])
+
+
+def test_an_int8_output_activation_stays_on_the_cpu(tmp_path):
+    """A sigmoid by itself (its convolution has an activation already) at the
+    end of an int8 model: looked up on the CPU
+    as the integers come over, not an NPU convolution of its own (YOLOP's two
+    heads: 13.9 ms each over 640 x 640 x 2)."""
+    rng = np.random.default_rng(6)
+    c = lambda nm, a: nh.from_array(np.asarray(a, np.float32), nm)
+    n = h.make_node
+    m = h.make_model(h.make_graph(
+        [n("Conv", ["x", "w0"], ["a"], pads=[1] * 4), n("Relu", ["a"], ["r"]), n("Conv", ["r", "w1"], ["b"], pads=[1] * 4),
+         n("HardSwish", ["b"], ["s"]), n("Sigmoid", ["s"], ["y"])], "g", [h.make_tensor_value_info("x", T.FLOAT, [1, 3, 64, 64])],
+        [h.make_tensor_value_info("y", T.FLOAT, [1, 2, 64, 64])],
+        [c("w0", rng.standard_normal((16, 3, 3, 3)) * 0.3), c("w1", rng.standard_normal((2, 16, 3, 3)) * 0.3)]),
+        opset_imports=[h.make_opsetid("", 14)])
+    m.ir_version = 8
+    save(m, str(tmp_path / "m.onnx"))
+    cal = []
+    for k in range(6):
+        cal.append(str(tmp_path / f"c{k}.npy"))
+        np.save(cal[-1], rng.integers(0, 256, (1, 3, 64, 64)).astype(np.uint8))
+    (tmp_path / "cal.txt").write_text("\n".join(cal))
+    np.save(tmp_path / "x.npy", rng.integers(0, 256, (1, 64, 64, 3)).astype(np.uint8))
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+        compiler.main([str(tmp_path / "m.onnx"), str(tmp_path / "m.rnpu"), "--precision", "int8", "--mean", "127.5,127.5,127.5",
+                       "--std", "64,64,64", "--calib", str(tmp_path / "cal.txt")])
+    assert "Sigmoid:1" in out.getvalue(), out.getvalue()[-300:]
+    got = {}
+    for k, env in (("table", {}), ("none", {"RCDL_NPU_NO_TABLE": "1"})):
+        p = subprocess.run([str(RUN), str(tmp_path / "m.rnpu"), "--core", "0", "--profile", "--out", str(tmp_path / k),
+                            str(tmp_path / "x.npy")], capture_output=True, text=True, timeout=60, env=dict(os.environ, **env))
+        assert p.returncode == 0, p.stderr[-300:]
+        got[k] = np.load(tmp_path / f"{k}0.npy")
+        if k == "table":
+            assert "looked up" in p.stdout, p.stdout[-500:]
+    assert np.array_equal(got["table"], got["none"])
