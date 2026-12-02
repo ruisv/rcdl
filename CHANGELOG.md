@@ -896,6 +896,13 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   MobileSAM's encoder: cosine to the float model 0.99888 → 0.99991, two
   more operations per activation.
 
+- **`SpeakerEmbedder`: who is speaking** (CAM++ zh-en, 3D-Speaker), on the
+  open NPU backend in fp16: 16 kHz audio to a unit 192-d voice embedding,
+  compared by dot product. A 3 s window: shorter audio is repeated to fill
+  it, longer audio embedded in windows and averaged. Its embeddings of the
+  AISHELL-1 clips are the float model's to cosine 0.99997; two sentences in
+  the TTS's one voice score 0.89 against each other and at most 0.10 against
+  the clips' speakers.
 - **`SenseVoiceAsr`: multilingual speech recognition with language, emotion
   and audio-event tags** (SenseVoice-Small: Chinese, English, Cantonese,
   Japanese, Korean), on the open NPU backend in fp16. One model and CTC on

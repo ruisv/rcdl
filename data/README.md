@@ -74,3 +74,11 @@ requires `MatchaFrontend` to reproduce every one. `matcha_ref_00.npz` and
 float acoustic model's mel with the decoder noise off, which
 `tests/test_tts_board_py.py` compares the NPU build against.
 
+## speaker/ — speaker embedding reference
+
+`campplus_zh_en_ref.npz` (`clip1`, `clip3`): the float CAM++ zh-en model's
+(3D-Speaker, through sherpa-onnx's ONNX export) unit embeddings of
+`audio/aishell1_test_1.wav` and `aishell1_test_3.wav`, computed from
+`SpeakerEmbedder`'s own front-end features, windowed and averaged as it does.
+`tests/test_speaker_board_py.py` checks the NPU build against them.
+

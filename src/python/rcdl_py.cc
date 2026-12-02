@@ -56,6 +56,7 @@
 #include "rcdl/preproc/fbank.h"
 #include "rcdl/preproc/istft.h"
 #include "rcdl/tasks/asr.h"
+#include "rcdl/tasks/speaker.h"
 #include "rcdl/tasks/command.h"
 #include "rcdl/tasks/kws.h"
 #include "rcdl/tasks/tts.h"
@@ -4508,6 +4509,51 @@ NB_MODULE(rcdl_py, m) {
       .def_prop_ro("max_seconds", &rcdl::SenseVoiceAsr::maxSeconds)
       .def_prop_ro("feature_dim", &rcdl::SenseVoiceAsr::featureDim)
       .def_prop_ro("vocab_size", &rcdl::SenseVoiceAsr::vocabSize);
+
+  m.def(
+      "mean_normalize_frames",
+      [](nb::ndarray<const float, nb::ndim<2>, nb::c_contig> f) {
+        std::vector<float> out(f.data(), f.data() + f.size());
+        rcdl::meanNormalizeFrames(out.data(), static_cast<int>(f.shape(0)), static_cast<int>(f.shape(1)));
+        return toNumpy(std::move(out), {f.shape(0), f.shape(1)});
+      },
+      "feats"_a, "Each column minus its mean over the rows (a new array).");
+  m.def("window_starts", &rcdl::windowStarts, "frames"_a, "window"_a, "hop"_a,
+        "Start rows of windows `hop` apart covering `frames` rows, the last ending on the last row.");
+  nb::class_<rcdl::SpeakerConfig>(m, "SpeakerConfig")
+      .def(nb::init<>())
+      .def_rw("fbank", &rcdl::SpeakerConfig::fbank)
+      .def_rw("hop_frames", &rcdl::SpeakerConfig::hop_frames);
+  nb::class_<rcdl::SpeakerEmbedder>(m, "SpeakerEmbedder")
+      .def(nb::init<rcdl::Engine&, rcdl::SpeakerConfig>(), "model"_a, "config"_a = rcdl::SpeakerConfig{},
+           nb::keep_alive<1, 2>())
+      .def(
+          "embed",
+          [](rcdl::SpeakerEmbedder& self, nb::ndarray<const float, nb::ndim<1>, nb::c_contig> pcm) {
+            std::vector<float> e;
+            {
+              nb::gil_scoped_release rel;
+              e = self.embed(pcm.data(), pcm.shape(0));
+            }
+            const size_t n = e.size();
+            return toNumpy(std::move(e), {n});
+          },
+          "pcm"_a, "One mono 16 kHz float recording -> its unit embedding (D,).")
+      .def(
+          "features",
+          [](rcdl::SpeakerEmbedder& self, nb::ndarray<const float, nb::ndim<1>, nb::c_contig> pcm) {
+            std::vector<float> out;
+            int n;
+            {
+              nb::gil_scoped_release rel;
+              n = self.features(pcm.data(), pcm.shape(0), out);
+            }
+            return toNumpy(std::move(out), {static_cast<size_t>(n), static_cast<size_t>(80)});
+          },
+          "pcm"_a, "Front end only: PCM -> (frames, 80) mean-normalised features.")
+      .def_prop_ro("dim", &rcdl::SpeakerEmbedder::dim)
+      .def_prop_ro("window_frames", &rcdl::SpeakerEmbedder::windowFrames)
+      .def_prop_ro("window_seconds", &rcdl::SpeakerEmbedder::windowSeconds);
 
   m.def("to_pinyin", &rcdl::toPinyin, "text"_a,
         "Toneless pinyin of a UTF-8 string, one token per syllable.");

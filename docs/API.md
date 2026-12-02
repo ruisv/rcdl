@@ -474,6 +474,7 @@ playing to a speaker stay in your code.
 | `VadSegmenter` (`SileroVad`) | after the wake word, cuts out one whole utterance | Silero, one 32 ms chunk per call | STFT magnitude, segmenting |
 | `ParaformerAsr` | utterance → Chinese text | encoder, predictor, decoder | fbank + LFR + CMVN, CIF, argmax |
 | `SenseVoiceAsr` | recording → text in zh / en / yue / ja / ko, with language, emotion and event tags | one model (open NPU backend) | fbank + LFR + CMVN, CTC |
+| `SpeakerEmbedder` | recording → unit voice embedding (who is speaking) | CAM++ (open NPU backend) | fbank, mean normalisation, windows averaged |
 | `CommandMatcher` | text → one of your commands, or "not a command" | — | pinyin edit distance |
 | `TextToSpeech` | reply text → speech | Matcha encoder + decoder, Vocos | text front end, length regulation, iSTFT |
 
@@ -625,6 +626,15 @@ silently, on features that are merely similar.
   (drops `<specials>`, glues `@@` pieces, spaces Latin words).
 - **`AsrResult`** — `text`, `token_ids`, `feature_frames`, `truncated`.
 - **`ParaformerConfig`** — `fbank`, `lfr_m`, `lfr_n`, `cif`.
+- **`SpeakerEmbedder(model, config=None)`** — CAM++, one model (open NPU
+  backend). `SpeakerEmbedder.from_file(model)`; `.embed(pcm)` gives a unit
+  embedding of `.dim` values: the dot product of two is their cosine, high for
+  one speaker (calibrate the threshold on your audio: about 0.3 to 0.5 for
+  CAM++ on clean speech). A recording shorter than `.window_seconds` is
+  repeated to fill the window; a longer one is embedded in windows half a
+  window apart and the unit embeddings averaged. `.features(pcm)` gives the
+  front end's (frames, 80) features; `mean_normalize_frames` and
+  `window_starts` are its pure steps.
 - **`SenseVoiceAsr(model, vocab, cmvn, config=None)`** — SenseVoice-Small, one
   model (open NPU backend, `.rnpu`), CTC decoding on the CPU.
   `SenseVoiceAsr.from_files(model, tokens, cmvn)` takes the compiled model, the

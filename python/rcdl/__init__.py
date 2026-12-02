@@ -378,6 +378,10 @@ __all__ = [
     "SenseVoiceResult",
     "SenseVoiceConfig",
     "SenseVoiceAsr",
+    "mean_normalize_frames",
+    "window_starts",
+    "SpeakerConfig",
+    "SpeakerEmbedder",
     "to_pinyin",
     "CommandMatch",
     "CommandMatcher",
@@ -1129,6 +1133,9 @@ tokens_to_text = rcdl_py.tokens_to_text
 AsrResult = rcdl_py.AsrResult
 ParaformerConfig = rcdl_py.ParaformerConfig
 SenseVoiceConfig = rcdl_py.SenseVoiceConfig
+mean_normalize_frames = rcdl_py.mean_normalize_frames
+window_starts = rcdl_py.window_starts
+SpeakerConfig = rcdl_py.SpeakerConfig
 SenseVoiceResult = rcdl_py.SenseVoiceResult
 ctc_collapse = rcdl_py.ctc_collapse
 sentencepiece_text = rcdl_py.sentencepiece_text
@@ -1157,6 +1164,39 @@ def scale_silence(pcm, sample_rate: int, scale: float, min_pause_s: float = 0.2,
     ``scale`` of its length — sherpa-onnx's silence_scale. float32 PCM in and out."""
     return rcdl_py.scale_silence(np.ascontiguousarray(pcm, dtype=np.float32).reshape(-1),
                                  sample_rate, scale, min_pause_s, level)
+
+
+class SpeakerEmbedder:
+    """Who is speaking: one 16 kHz recording in, a unit-length voice embedding
+    out (CAM++). Compare two with :func:`numpy.dot`: high for one speaker, low
+    for two; calibrate the threshold on your own audio (about 0.3 to 0.5 for
+    CAM++ on clean speech). A recording shorter than :attr:`window_seconds` is
+    repeated to fill the window, a longer one embedded in windows and averaged."""
+
+    def __init__(self, model: "Engine", config: "SpeakerConfig | None" = None):
+        self.model = model
+        self.config = config if config is not None else SpeakerConfig()
+        self._s = rcdl_py.SpeakerEmbedder(model._e, self.config)
+
+    @classmethod
+    def from_file(cls, model: str, config: "SpeakerConfig | None" = None) -> "SpeakerEmbedder":
+        return cls(Engine(model), config)
+
+    def embed(self, pcm: np.ndarray) -> np.ndarray:
+        """Mono 16 kHz PCM (float in [-1, 1], or int16) -> unit embedding (D,)."""
+        return self._s.embed(_as_float_pcm(pcm))
+
+    def features(self, pcm: np.ndarray) -> np.ndarray:
+        """The front end only: (frames, 80) mean-normalised log-mel features."""
+        return self._s.features(_as_float_pcm(pcm))
+
+    @property
+    def dim(self) -> int:
+        return self._s.dim
+
+    @property
+    def window_seconds(self) -> float:
+        return self._s.window_seconds
 
 
 class SenseVoiceAsr:

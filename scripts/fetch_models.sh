@@ -199,6 +199,9 @@ REGISTRY=(
   "sensevoice_small_166_fp16.rnpu|convert|sensevoice/sensevoice_small_166_fp16.rnpu"
   "sensevoice_tokens.txt|convert|sensevoice/sensevoice_tokens.txt"
   "sensevoice_am.mvn|convert|sensevoice/sensevoice_am.mvn"
+  # CAM++ zh-en speaker embedding (3D-Speaker, Apache-2.0; sherpa-onnx's export):
+  # an OPEN NPU BACKEND build, fp16, 300 frames (3 s) -> 192-d. SpeakerEmbedder.
+  "campplus_zh_en_300_fp16.rnpu|convert|speaker/campplus_zh_en_300_fp16.rnpu"
   # Matcha-TTS (zh-en) acoustic model: encoder + duration predictor (128
   # tokens) and the flow-matching decoder (512 frames). The embedding lookup is
   # a CPU table; tokens.txt and lexicon.txt are sherpa-onnx's, unchanged.

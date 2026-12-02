@@ -283,3 +283,20 @@ def test_sensevoice_tags_are_read_and_removed():
     lang, emo, ev, rest = rcdl.sensevoice_tags([6, 7, 8, 9, 10], vocab)
     assert (lang, emo, ev, rest) == ("en", "HAPPY", "BGM", [10])
     assert rcdl.sensevoice_tags([5, 1], vocab)[3] == [5, 1]  # (tags only at the start)
+
+
+# --- speaker embedding: its front end's pure steps --------------------------------------------------
+
+def test_mean_normalize_frames_removes_each_column_mean():
+    f = np.random.default_rng(3).standard_normal((50, 80)).astype(np.float32) + 7.0
+    out = rcdl.mean_normalize_frames(f)
+    np.testing.assert_allclose(out.mean(0), 0.0, atol=1e-5)
+    np.testing.assert_allclose(out, f - f.mean(0, dtype=np.float64), atol=1e-5)
+
+
+def test_window_starts_cover_every_row():
+    assert rcdl.window_starts(200, 300, 150) == [0]
+    assert rcdl.window_starts(300, 300, 150) == [0]
+    assert rcdl.window_starts(384, 300, 150) == [0, 84]
+    s = rcdl.window_starts(1000, 300, 150)
+    assert s[0] == 0 and s[-1] == 700 and all(b - a <= 150 for a, b in zip(s, s[1:]))

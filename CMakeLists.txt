@@ -148,6 +148,7 @@ add_library(rcdl SHARED
   src/tasks/vad.cc
   src/tasks/kws.cc
   src/tasks/asr.cc
+  src/tasks/speaker.cc
   src/tasks/command.cc
   src/tasks/vocoder.cc
   src/tasks/tts.cc
