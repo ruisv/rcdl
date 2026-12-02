@@ -741,6 +741,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   layers on the tokens again** (fp16 builds): the activation is fused, a wide
   layer's weights are split, and nothing goes to the CPU between. Vocos 20.1 to
   12.6 ms, Matcha's decoder 73.7 to 67.9 (RK3588S).
+- **Open NPU backend: YOLOv5's Focus (four Slices by 2 and a Concat before a
+  convolution) is compiled as one convolution of stride 2 in int8 builds**, so
+  the NPU reads the image itself: YOLOP 98.1 to 94.9 ms.
 - **Open NPU backend: int8 operators between two NPU tensors run as a table**
   of 256 integers per channel (an Add of constants per channel, a
   BatchNormalization, an activation), and a bias before an activation joins its
