@@ -862,6 +862,16 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   and the encoder on the CPU it runs in 4.7 ms instead of 9.2 (RK3588S, fixed
   clocks, one core), its outputs as close to the float model's.
 
+- **`--int8-se16`: an int8 build's squeeze-and-excitation blocks in fp16 on
+  the NPU.** The block's input goes to fp16 on the NPU, its mean, the gate's
+  two small convolutions and hard sigmoid and the product are computed in
+  fp16, and the result is quantized once, where the CPU's float product was
+  quantized before: the map no longer goes to the CPU and back, and the gate
+  is not quantized. PP-OCRv6's detector runs in one NPU segment and in 52.8 ms
+  instead of 55.6 (RK3588S, fixed clocks, one core); on 120 synthetic pages of
+  known text its F1 (0.865) and end-to-end character error rate (8.4 %) are
+  as good as the default build's.
+
 ### Fixed
 - **Open NPU backend: a max pool could hang the NPU, or leave it to hang the
   next one.** A pool whose last window leaves the input's last row unread left

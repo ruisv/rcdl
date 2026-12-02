@@ -460,7 +460,8 @@ def _matmul_dyn(g, n):
 
 
 def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False, big=(), npu_attention=True,
-         amax=None, int8_linear=False, pc_outputs=False, int8_gates=False, lut_once=False, npu_until=None):
+         amax=None, int8_linear=False, pc_outputs=False, int8_gates=False, lut_once=False, npu_until=None,
+         int8_se16=False):
     """Decides which ONNX nodes become NPU nodes. Returns the Plan. With
     fp16, the float path: convolutions with ReLU, LeakyReLU or PReLU (the
     lookup table, the fused addend and the DPU-only operators are int8 only
@@ -1778,6 +1779,51 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
     # cosine 0.996 -> 0.970 through its nine, for barely any time (OSNet 7.5
     # -> 7.2 ms); on the CPU those products stay float until the next
     # conversion.
+    # int8_se16 (--int8-se16): a squeeze-and-excitation block, mean over the
+    # map -> 1x1 conv -> ReLU -> 1x1 conv -> HardSigmoid -> x * gate, as one
+    # op in fp16 (se16): x to fp16 on the NPU, its mean, the gate and the
+    # product in fp16, one quantization at the end, where the CPU's float
+    # product is quantized too. The map does not go to the CPU and back, the
+    # gate is not int8, and the mean is not requantized at each stage.
+    def se16(r):
+        if r.op not in ("ReduceMean", "GlobalAveragePool") or (r.op == "ReduceMean" and not reduce_hw(r)):
+            return False
+        x = r.inputs[0]
+        if not npu_made(x) or not P.has_q(x) or not is_act4(x) or x in P.rows:
+            return False
+        c1 = single_reader(r.outputs[0], "Conv")
+        rl = single_reader(c1.outputs[0], "Relu") if c1 is not None else None
+        c2 = single_reader(rl.outputs[0], "Conv") if rl is not None else None
+        hs = single_reader(c2.outputs[0], "HardSigmoid") if c2 is not None else None
+        mu = single_reader(hs.outputs[0], "Mul") if hs is not None else None
+        if mu is None or sorted(mu.inputs) != sorted([x, hs.outputs[0]]) or mu.outputs[0] in outputs or \
+                not P.has_q(mu.outputs[0]) or id(mu) in taken:
+            return False
+        for c in (c1, c2):
+            if len(c.inputs) < 2 or not g.is_const(c.inputs[1]) or (len(c.inputs) > 2 and c.inputs[2] and
+                                                                   not g.is_const(c.inputs[2])) or \
+                    np.asarray(g.consts[c.inputs[1]]).shape[2:] != (1, 1) or int(c.attr("group", 1)) != 1:
+                return False
+        mine = [r, c1, rl, c2, hs, mu]
+        ids = {id(m) for m in mine}
+        own = [o for o in P.ops if any(id(m) in ids for m in o.members)]
+        if any(o.kind not in ("conv", "gapc") or not all(id(m) in ids for m in o.members) for o in own):
+            return False
+        C, H, W = chw(g.shape[x])
+        if not (H <= 16 and W <= 16 and fits_cbuf(C, W, H, W, 0, C, True, True)) and not mean_stages(C, H, W, True)[0]:
+            return False
+        for o in own:
+            P.ops.remove(o)
+            for m in o.members:
+                taken.discard(id(m))
+        take(Op("se16", mu, mine, [x], mu.outputs[0], c1=c1, c2=c2, alpha=float(hs.attr("alpha", 0.2)),
+                beta=float(hs.attr("beta", 0.5))))
+        return True
+
+    if not fp16 and (int8_se16 or os.environ.get("RNPU_INT8_SE16")):
+        for n in list(g.nodes):
+            se16(n)
+
     if not fp16 and not os.environ.get("RNPU_INT8_NO_EW"):  # (a debugging switch)
         elementwise_pass()
         for _ in range(3 if int8_gates or os.environ.get("RNPU_INT8_GATES") else 0):

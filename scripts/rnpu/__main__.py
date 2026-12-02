@@ -467,6 +467,66 @@ def emit(em, g, inputs, P=None, args_=None):
                     bs_cfg=0x42 if sg != 1.0 else 0x53, bs_alu=0,
                     bs_mul=(int(np.float16(sg).view(np.uint16)) << 16) if sg != 1.0 else 0, bn_cfg=0x42, bn_alu=0,
                     bn_mul=0, bn_mul_operand=1, ew_cfg=0x383, out_scale=0x10001)
+        elif op.kind == "se16":
+            # int8 x times its squeeze-and-excitation gate, all in fp16 (npu.py
+            # se16): x to fp16 integers (q - zx), their mean (staged), the two
+            # small convolutions (sx folded into the first's weights), the hard
+            # sigmoid by the table in steps of 2^-11, the product times
+            # sx 2^-11 / so per element, back to int8 (+ zo).
+            x = need_npu(op.ins[0])
+            (sx, zx), (so, zo) = P.q(op.ins[0]), P.q(op.out)
+            C, H, W = npum.tchw(P, P.resolve(op.ins[0]))
+            gstep = 2.0 ** -11
+
+            def f16t(nm, c, h, w, scale=1.0):
+                em.g.shape[nm] = [1, c, h, w]
+                P.quant[nm] = (scale, 0)
+                em.tensor(nm, where="npu", c=c, h=h, w=w, root=-1, off=0, q=[scale, 0], fmt="f16")
+                return nm
+
+            def conv16(src, dst, **kw):
+                cop = npum.Op("conv", None, [], [src], dst, **dict(dict(
+                    wname=None, b=None, kh=1, kw=1, sh=1, sw=1, pads=[0, 0, 0, 0], dw=False, pix=False,
+                    act=npum.ACT_NONE, relu=False, add=None, prelu=None, lut_step=None, act_a=0.0, act_b=0.0), **kw))
+                em.node("NpuConv", [], [], **npum.conv_attrs_f16(P, cop))
+                em.nodes[-1]["in"] = [em.ids[src]]
+                em.nodes[-1]["out"] = [em.ids[dst]]
+
+            xf = f16t(op.out + ":xf", C, H, W)
+            em.node("NpuDpu", [x], [xf], data_format=0x40000000, rdma_mode=0x7801, bs_cfg=0x20050,
+                    bs_alu=int(np.int32(128 - int(zx)).view(np.uint32)), bs_mul=0, bn_cfg=0x53, bn_alu=0,
+                    bn_mul=0, ew_cfg=0x383, out_scale=0x10001, bs_ow_cfg=0x126)
+            if H <= 16 and W <= 16 and npum.fits_cbuf(C, W, H, W, 0, C, True, True):
+                stages, h, w = [], H, W
+            else:
+                stages, h, w = npum.mean_stages(C, H, W, True)
+            cur = xf
+            for k, (sh_, sw_, kh, kw) in enumerate(stages):
+                nm = f16t(f"{op.out}:se_m{k}", C, sh_ // kh, sw_ // kw)
+                conv16(cur, nm, w=np.full((C, 1, kh, kw), 1.0 / (kh * kw), np.float32), kh=kh, kw=kw, sh=kh, sw=kw,
+                       dw=True)
+                cur = nm
+            mf = f16t(op.out + ":se_mean", C, 1, 1)
+            conv16(cur, mf, gap=True, kh=h, kw=w, dw=True, w=None)
+            w1 = np.asarray(g.consts[op.c1.inputs[1]], np.float32)
+            b1 = np.asarray(g.consts[op.c1.inputs[2]], np.float32).reshape(-1) if len(op.c1.inputs) > 2 and \
+                op.c1.inputs[2] else None
+            w2 = np.asarray(g.consts[op.c2.inputs[1]], np.float32)
+            b2 = np.asarray(g.consts[op.c2.inputs[2]], np.float32).reshape(-1) if len(op.c2.inputs) > 2 and \
+                op.c2.inputs[2] else None
+            h1 = f16t(op.out + ":se_h", int(w1.shape[0]), 1, 1)
+            conv16(mf, h1, w=w1 * np.float32(sx), b=b1, relu=True)
+            gf = f16t(op.out + ":se_g", C, 1, 1, gstep)
+            conv16(h1, gf, w=w2, b=b2, act=npum.ACT_HARDSIGMOID, act_a=op.alpha, act_b=op.beta, lut_step=gstep)
+            k = float(sx) * gstep / float(so)
+            yf = f16t(op.out + ":se_y", C, H, W)
+            em.node("NpuDpu", [xf, gf], [yf], data_format=0x48000002, rdma_mode=0x17849, bs_cfg=0x42, bs_alu=0,
+                    bs_mul=int(np.float16(k).view(np.uint16)) << 16, bn_cfg=0x42, bn_alu=0, bn_mul=0,
+                    bn_mul_operand=1, ew_cfg=0x383, out_scale=0x10001)
+            em.node("NpuDpu", [yf], [made_npu(op.out)], data_format=0x08000002, rdma_mode=0x17b49,
+                    feature_mode=0x800001e5, bs_cfg=0x42, bs_alu=0,
+                    bs_mul=int(np.float16(1.0).view(np.uint16)) << 16, bn_cfg=0x20050,
+                    bn_alu=int(np.float32(zo - 128).view(np.uint32)), bn_mul=0, ew_cfg=0x383, out_scale=0x10001)
         elif op.kind == "gated":
             # x g(x), g bounded by 1 (a GELU whose outputs pass a table's
             # reach): g by the table in an identity depthwise convolution,
@@ -751,6 +811,9 @@ def main(argv=None):
     ap.add_argument("--npu-until", metavar="TENSOR",
                     help="the NPU takes the graph up to the node that makes TENSOR; every node after it (graph order) "
                          "runs on the CPU (a few large convolutions first, many small operators after)")
+    ap.add_argument("--int8-se16", action="store_true",
+                    help="int8: a squeeze-and-excitation block (mean, two 1x1 convolutions, hard sigmoid, x * gate) on "
+                         "the NPU in fp16, quantized once at the end")
     ap.add_argument("--cpu-attention", action="store_true",
                     help="fp16: products of two activations (attention) stay on the CPU")
     ap.add_argument("--float-outputs", action="store_true",
@@ -843,7 +906,7 @@ def main(argv=None):
         ir.lower_forms(g, bilinear=os.environ.get("RNPU_BILINEAR", "1") != "0",
                        int8=os.environ.get("RNPU_FUSION", "1") != "0")
         P = npu.plan(g, ranges, act_q, wq, pixel_input=pix, float_outputs=args.float_outputs, int8_gates=args.int8_gates,
-                     npu_until=args.npu_until,
+                     npu_until=args.npu_until, int8_se16=args.int8_se16,
                      int8_linear=args.int8_linear, pc_outputs=args.pc_outputs and bool(cal))
         if args.pc_outputs and cal:
             names = [op.out for op in P.ops if getattr(op, "pc", False)]

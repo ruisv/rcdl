@@ -354,3 +354,47 @@ def test_npu_until_keeps_the_rest_on_the_cpu(tmp_path):
     cpu = p.stdout.split("cpu:")[1].split(")")[0]
     assert "Conv" in cpu and "Sigmoid" in cpu, cpu
     assert "npu: 1 ops" in p.stdout, p.stdout.split("\n")[0]
+
+
+@pytest.mark.parametrize("se16", [False, True])
+def test_an_int8_squeeze_and_excitation_in_fp16_with_int8_se16(tmp_path, se16):
+    """--int8-se16: the block (mean over the map, two 1x1 convolutions, hard
+    sigmoid, x * gate) as one fp16 op on the NPU, quantized once; without it
+    the mean and the product stay on the CPU. The same within int8's error."""
+    rng = np.random.default_rng(14)
+    c = lambda nm, a: nh.from_array(np.asarray(a, np.float32), nm)
+    n = h.make_node
+    init = [c("w0", rng.standard_normal((32, 3, 3, 3)) * 0.3), c("w1", rng.standard_normal((8, 32, 1, 1)) * 0.3),
+            c("b1", rng.standard_normal(8) * 0.1), c("w2", rng.standard_normal((32, 8, 1, 1)) * 0.3),
+            c("b2", rng.standard_normal(32) * 0.1), c("w3", rng.standard_normal((16, 32, 3, 3)) * 0.1),
+            nh.from_array(np.array([2, 3], np.int64), "ax")]
+    nodes = [n("Conv", ["x", "w0"], ["a"], pads=[1] * 4), n("Relu", ["a"], ["r"]), n("ReduceMean", ["r", "ax"], ["m"]),
+             n("Conv", ["m", "w1", "b1"], ["s1"]), n("Relu", ["s1"], ["s2"]), n("Conv", ["s2", "w2", "b2"], ["s3"]),
+             n("HardSigmoid", ["s3"], ["gt"], alpha=0.2, beta=0.5), n("Mul", ["r", "gt"], ["p"]),
+             n("Conv", ["p", "w3"], ["y"], pads=[1] * 4)]
+    m = h.make_model(h.make_graph(nodes, "g", [h.make_tensor_value_info("x", T.FLOAT, [1, 3, 48, 64])],
+                                  [h.make_tensor_value_info("y", T.FLOAT, [1, 16, 48, 64])], init),
+                     opset_imports=[h.make_opsetid("", 18)])
+    m.ir_version = 8
+    save(m, str(tmp_path / "m.onnx"))
+    cal = []
+    for k in range(8):
+        p = tmp_path / f"c{k}.npy"
+        np.save(p, rng.integers(0, 256, (1, 3, 48, 64)).astype(np.uint8))
+        cal.append(str(p))
+    (tmp_path / "cal.txt").write_text("\n".join(cal))
+    x = rng.integers(0, 256, (1, 48, 64, 3)).astype(np.uint8)
+    np.save(tmp_path / "x.npy", x)
+    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        compiler.main([str(tmp_path / "m.onnx"), str(tmp_path / "m.rnpu"), "--precision", "int8", "--mean", "127.5,127.5,127.5",
+                       "--std", "64,64,64", "--calib", str(tmp_path / "cal.txt")] + (["--int8-se16"] if se16 else []))
+    p = subprocess.run([str(RUN), str(tmp_path / "m.rnpu"), "--core", "0", "--out", str(tmp_path / "o"), str(tmp_path / "x.npy")],
+                       capture_output=True, text=True, timeout=60)
+    assert p.returncode == 0, p.stderr[-300:]
+    want = ort.InferenceSession(m.SerializeToString(), providers=["CPUExecutionProvider"]).run(
+        None, {"x": ((x.transpose(0, 3, 1, 2).astype(np.float32) - 127.5) / 64.0)})[0].astype(np.float64)
+    got = np.load(tmp_path / "o0.npy").reshape(want.shape).astype(np.float64)
+    cos = float((got * want).sum() / (np.linalg.norm(got) * np.linalg.norm(want)))
+    assert cos > 0.995, cos
+    cpu = p.stdout.split("cpu:")[1].split(")")[0]
+    assert ("Mul" not in cpu and "ReduceMean" not in cpu) == se16, cpu
