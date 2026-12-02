@@ -22,6 +22,9 @@ struct PpuJob {
   // A column slice of a wider tensor: the full rows' widths in pixels (0:
   // the same as in_w / out_w).
   unsigned src_line_px = 0, dst_line_px = 0;
+  // The input's full height in rows when in_h is only those the windows
+  // reach (0: the same as in_h): the surface stride.
+  unsigned src_rows = 0;
   bool flying_in = false;  // the input streams from the DPU of the same task
   bool fp16 = false;       // fp16 data (PROC / IN precision 2, the vendor runtime's)
 };
@@ -75,18 +78,21 @@ inline void emitPpu(std::vector<uint64_t>& r, const PpuJob& j) {
     emit(REG_PPU_RDMA_RDMA_CUBE_IN_CHANNEL, j.channels - 1);
     emit(REG_PPU_RDMA_RDMA_SRC_BASE_ADDR, j.in_addr);
     emit(REG_PPU_RDMA_RDMA_SRC_LINE_STRIDE, src_line * kAtom);
-    emit(REG_PPU_RDMA_RDMA_SRC_SURF_STRIDE, src_line * j.in_h * kAtom);
+    emit(REG_PPU_RDMA_RDMA_SRC_SURF_STRIDE, src_line * (j.src_rows ? j.src_rows : j.in_h) * kAtom);
     emit(REG_PPU_RDMA_RDMA_DATA_FORMAT, PPU_RDMA_RDMA_DATA_FORMAT_IN_PRECISION(j.fp16 ? 2 : 1));
   }
 }
 
 /// Output columns one PPU task can produce. With overlapping stride-1
 /// windows the pooling unit hangs past a width that shrinks with the kernel
-/// (measured: 5x5 works up to 16 output columns and fails from 17, 3x3 at
-/// 20 but not 200, 7x7 at 12); the vendor runtime splits such a pool by
-/// width. Larger strides are not limited (3x3/2 at 112 columns works).
+/// (measured: 5x5 works up to 16 output columns and fails from 17, 7x7 at
+/// 12); the vendor runtime splits such a pool by width. Strides of 2 are
+/// limited too, by no rule that the measurements make plain (fp16, RK3588S:
+/// 5x5 passes 32 columns and hangs at 33; 3x3 passes 60 and hangs at 80;
+/// 2x2 passes 64 and is wrong at 129; 4x4 passes 64, 7x7 32): 32, which
+/// every kernel measured passes.
 inline unsigned maxPoolTaskWidth(unsigned kernel_h, unsigned stride) {
-  return stride >= 2 ? 1u << 20 : 80u / kernel_h;
+  return stride >= 2 ? 32u : 80u / kernel_h;
 }
 
 /// Only the padding the last window reaches (the vendor runtime gives

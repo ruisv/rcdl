@@ -84,6 +84,12 @@ struct Pool2d::Impl {
     const unsigned s = unsigned(d.stride), kw = unsigned(d.kernel_w), pl = unsigned(d.pad_left);
     // Balanced slices (20 columns as 10 + 10, as the vendor runtime does): a
     // sliver of one or two columns hangs the unit.
+    // Only the rows the windows reach, as with the columns: a row the last
+    // window leaves out (5x5/2 over 80 rows uses 79) stays in the unit, and
+    // the next pool of a later task hangs (measured: after 5x5/2 over 80x59,
+    // 80x60, 60x80 or 40x80; not after 79x60 or 81x61, nor over 40 columns).
+    const unsigned rows =
+        unsigned(std::min(int(H), int((OH - 1) * s) - int(d.pad_top) + int(d.kernel_h)));
     const unsigned limit = std::min(OW, detail::maxPoolTaskWidth(unsigned(d.kernel_h), s));
     const unsigned n_slices = (OW + limit - 1) / limit;
     const unsigned slice = (OW + n_slices - 1) / n_slices;
@@ -100,7 +106,8 @@ struct Pool2d::Impl {
         std::vector<uint64_t> r;
         detail::PpuJob j;
         j.in_w = i1 - i0 + 1;
-        j.in_h = H;
+        j.in_h = rows;
+        j.src_rows = H;
         j.channels = channels;
         j.fp16 = d.fp16;
         j.out_w = o1 - o0;

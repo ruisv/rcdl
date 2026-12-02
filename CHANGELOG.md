@@ -832,6 +832,15 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   from the same ONNX. Differences this small are not a gain.
 
 ### Fixed
+- **Open NPU backend: a max pool could hang the NPU, or leave it to hang the
+  next one.** A pool whose last window leaves the input's last row unread left
+  that row in the pooling unit, and the next pool timed out (a 5x5 pool by 2
+  over 80 rows, then a 3x3 one); the unit is now given only the rows its
+  windows reach. Pools by a stride of 2 hung past an output width of 33 to 80
+  columns, depending on the kernel (5x5 at 33, 3x3 at 80), and a 2x2 one was
+  wrong at 129: they are split into tasks of at most 32 columns. A max pool
+  fused into the convolution before it is fused only when its windows reach
+  every row and column.
 - **Open NPU backend, fp16: an operator run by the lookup table and read by a
   convolution lost precision with many channels** (Softsign, Tanh, Sigmoid,
   Erf: about 0.3% of the output's range over 128 channels). The table's

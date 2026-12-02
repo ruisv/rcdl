@@ -914,7 +914,17 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
         // convolution's task when the convolution fits one task on one core.
         if (ni + 1 < nodes.size() && core != kAllCores && fuse_pools) {
           const mpack::Value& nx = nodes[ni + 1];
-          if (nx["op"].asStr() == "NpuPool" && nx["in"][0].asInt() == L.out && readers[size_t(L.out)] == 1 &&
+          // ... and its windows reach the last row and column: the unit cannot
+          // be given fewer than the convolution writes, and a row it leaves
+          // unread hangs a later pool (Pool2d's comment).
+          const auto reaches = [&](int in, int before, int after) {
+            const int k = int(nx["k"].asInt()), st = int(nx["stride"].asInt());
+            const int out = (in + before + after - k) / st + 1;
+            return (out - 1) * st - before + k >= in;
+          };
+          const bool whole = nx["op"].asStr() == "NpuPool" && reaches(d.outH(), int(nx["pads"].ints()[0]), int(nx["pads"].ints()[1])) &&
+                             reaches(d.outW(), int(nx["pads"].ints()[2]), int(nx["pads"].ints()[3]));
+          if (nx["op"].asStr() == "NpuPool" && whole && nx["in"][0].asInt() == L.out && readers[size_t(L.out)] == 1 &&
               slices[size_t(L.out)] == 0 && p.npu[size_t(L.out)].root < 0) {
             Conv2dDesc fd = d;
             const auto pp = nx["pads"].ints();

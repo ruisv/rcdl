@@ -134,6 +134,12 @@ for name, f, a in [("linear2", 2, dict(mode="linear", coordinate_transformation_
 case("c_AveragePool_excl", "AveragePool", U("AveragePool", kernel_shape=[3, 3], strides=[2, 2], pads=[1] * 4))
 case("c_LpPool", "LpPool", U("LpPool", kernel_shape=[2, 2], strides=[2, 2], p=2))
 case("c_GlobalMaxPool", "GlobalMaxPool", U("GlobalMaxPool"), shape=(1, 32, 8, 8))
+# Pools by 2: past 32 output columns (5x5 hung at 33), then one whose last
+# window leaves a row unread, then the pool that hung after it (in this order).
+case("c_MaxPool_k5s2_wide", "MaxPool", U("MaxPool", kernel_shape=[5, 5], strides=[2, 2]), shape=(1, 16, 21, 80))
+case("c_MaxPool_k5s2_row_left", "MaxPool", U("MaxPool", kernel_shape=[5, 5], strides=[2, 2]), shape=(1, 16, 80, 60))
+case("c_MaxPool_k3s2p1_next", "MaxPool", U("MaxPool", kernel_shape=[3, 3], strides=[2, 2], pads=[1] * 4),
+     shape=(1, 24, 40, 40))
 # Reductions.
 for op in ("ReduceMean", "ReduceSum", "ReduceMax", "ReduceMin", "ReduceL1", "ReduceL2", "ReduceSumSquare",
            "ReduceLogSumExp"):
