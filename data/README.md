@@ -105,3 +105,20 @@ by `rcdl.upsample2x` and padded to 10 s; EfficientAT's own front end
 model's 527 probabilities. `tests/test_audio_tag.py` checks `audio_mel`,
 `tests/test_audio_tag_board_py.py` the NPU build.
 
+## detr/ — RF-DETR reference
+
+`rfdetr_nano_bus_ref.npz` (`dets`, rows x1, y1, x2, y2, score, class index):
+`images/bus.jpg` stretched to 384 x 384 by OpenCV's bilinear resize (what
+RCDL's CPU resize does), the float RF-DETR Nano ONNX on it, decoded by
+`rcdl.decode_detr` at 0.5. `dfine_n_bus_ref.npz`: the same for D-FINE Nano at
+640 x 640 (x / 255, its 80 contiguous classes). `tests/test_detr_board_py.py`
+checks the NPU builds against them. `pp_doclayout_plus_l_page_ref.npz`: the
+same for PP-DocLayout_plus-L at 800 x 800 (x / 255, 20 classes) on
+`images/doc_page.jpg`, a page rendered for this test (made-up text in
+DejaVu / Ubuntu fonts; its picture is `images/obb.jpg`).
+
+## pp_doclayout_plus_l_labels.txt
+
+PP-DocLayout_plus-L's 20 layout classes in index order, from its published
+`inference.yml` (Apache-2.0).
+

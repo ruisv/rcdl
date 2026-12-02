@@ -144,6 +144,8 @@ video pipelines.
 | Task | Python entry point | Verified models |
 |---|---|---|
 | Object detection | `engine.detector()` | YOLOv8 · YOLO11 · YOLO26 |
+| Object detection, DETR (no NMS) | `engine.detr_detector()` | RF-DETR Nano · D-FINE Nano (open NPU backend) |
+| Document layout (20 classes) | `engine.detr_detector()` | PP-DocLayout_plus-L (open NPU backend) |
 | Open-vocabulary detection / segmentation | `engine.detector()` · `engine.instance_segmenter()` | YOLOE-11s |
 | Classification | `engine.classifier()` | ResNet-18 · YOLO26-cls |
 | Instance segmentation | `engine.instance_segmenter()` | YOLOv8-seg · YOLO26-seg |

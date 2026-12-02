@@ -150,6 +150,7 @@ add_library(rcdl SHARED
   src/tasks/asr.cc
   src/tasks/speaker.cc
   src/tasks/audio_tag.cc
+  src/tasks/detr.cc
   src/tasks/command.cc
   src/tasks/vocoder.cc
   src/tasks/tts.cc

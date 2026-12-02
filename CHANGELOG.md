@@ -7,6 +7,20 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Added
+- **`DetrDetector`: DETR-family detection, no NMS** (RF-DETR Nano, D-FINE
+  Nano, and PP-DocLayout_plus-L for document layout: titles, text, tables,
+  figures, formulas, headers ... 20 classes), on the open NPU backend in fp16. The model answers 300 queries, a
+  box and class logits each; every (query, class) pair above the threshold is
+  a detection. The image is stretched onto the input as these models are
+  trained, by RGA or the CPU straight into the NPU's input tensor. RF-DETR's
+  COCO category ids come back as the 80 indices the other COCO models use.
+  Against the float models on 20 COCO images (score 0.5, IoU 0.5), the
+  builds' detections agree at F1 0.983 (RF-DETR) and 0.998 (D-FINE), each
+  unmatched detection within 0.03 of the threshold; PP-DocLayout_plus-L
+  at 0.998 on 21 document pages. On an RK3588 (default governors), one core
+  / all three: RF-DETR Nano 130 / 101 ms, D-FINE Nano 73 / 49 ms,
+  PP-DocLayout_plus-L 413 / 254 ms. Pure:
+  `decode_detr`, `coco_category_to_index`.
 - **Open NPU backend: patch embeddings past the NPU's stride, and a 2 x 2
   stem pool, on the NPU (fp16).** A convolution whose kernel equals its
   stride past 7 (a ViT's 16 x 16 patch embedding) is compiled as the image

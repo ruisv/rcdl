@@ -53,6 +53,9 @@ rknn-toolkit2 2.3.2 from the airockchip model zoo.
 | `yolov8n_rk3588.rknn` | detection | 640×640 u8 | rgb | 9 outputs: per scale `box[1,64,H,W]`, `cls[1,80,H,W]`, `sum[1,1,H,W]`, NCHW. **Sigmoid in-graph.** |
 | `yolo11n_rk3588.rknn` | detection | 640×640 u8 | rgb | same as yolov8n |
 | `yolo26n_rk3588.rknn` | detection | 640×640 u8 | rgb | 9 outputs, same shape as yolov8n except the box branch is **4 channels, not 64: this head has no DFL**. Exported from the NMS-free head's one2one branch |
+| `rfdetr_nano_384_fp16.rnpu` | detection, DETR (RF-DETR Nano); open NPU backend only | 384×384 u8 | rgb, **stretched** | `boxes[1,300,4]` (cx, cy, w, h in 0..1) + `logits[1,300,91]` over **COCO category ids** (1 = person ... 90); no NMS. ImageNet mean / std in the build. `engine.detr_detector()` |
+| `dfine_n_640_fp16.rnpu` | detection, DETR (D-FINE Nano); open NPU backend only | 640×640 u8 | rgb, **stretched** | `boxes[1,300,4]` + `logits[1,300,80]`, the 80 contiguous COCO indices; x / 255 in the build. `engine.detr_detector(coco_category_ids=False)` |
+| `pp_doclayout_plus_l_800_fp16.rnpu` | document layout (PP-DocLayout_plus-L, RT-DETR-L); open NPU backend only | 800×800 u8 | rgb, **stretched** | `boxes[1,300,4]` + `logits[1,300,20]`, the 20 classes of `data/pp_doclayout_plus_l_labels.txt` (paragraph title, text, table, image, formula, header, footer, seal, chart ...); the published ONNX cut before its post-processing, x / 255 in the build. `engine.detr_detector(coco_category_ids=False)` |
 | `yolo26n-seg_rk3588.rknn` | instance seg | 640×640 u8 | rgb | 13 outputs, the v8-seg layout with 4-channel box branches. Prototypes are built from **all three scales**, not P3 alone |
 | `yolo26n-pose_rk3588.rknn` | pose | 640×640 u8 | rgb | 9 outputs: per scale box(4), cls(1, sigmoid on the CPU), keypoints(51) raw. **Decode with `kpt_decode="cell_relative_whole"`** — see below |
 | `yolo26n-obb_rk3588.rknn` | oriented boxes | 640×640 u8 | rgb | 9 outputs: per scale box(4), cls(15), angle(1). **The angle is in RADIANS** — decode with `angle_bias=0`, `angle_scale=1` |
@@ -902,6 +905,40 @@ registry records v6's next to the model and the board test decodes it both ways.
 The v6 recogniser in the registry predates this route and works as it is, so it
 stays; the published ONNX is the place to start from for both halves next time —
 note that it, too, ends in the softmax that has to come out of the graph.
+
+### DETR without NMS: RF-DETR, D-FINE and document layout
+
+Three builds share one decoder (`engine.detr_detector()`): RF-DETR Nano
+(Apache-2.0, a DINOv2 backbone at 384), D-FINE Nano (Apache-2.0, HGNetv2 at
+640) and PP-DocLayout_plus-L (Apache-2.0, RT-DETR-L at 800, 20 layout
+classes). Each answers 300 queries; a (query, class) pair above the
+threshold is a detection, and nothing is suppressed. All three are trained
+on images **stretched** to the square input, so the detector stretches too
+(RGA or the CPU, straight into the NPU's input tensor) and scales the
+normalised boxes back to the source.
+
+They are open-backend fp16 builds. Against each float ONNX model on the same
+stretched images, detections at score 0.5 matched by class and IoU 0.5:
+
+| Build | Images | F1 against float | Median score difference | One core / three (RK3588) |
+|---|---|---|---|---|
+| `rfdetr_nano_384_fp16.rnpu` | 20 COCO | 0.983 | 0.0014 | 130 / 101 ms |
+| `dfine_n_640_fp16.rnpu` | 20 COCO | 0.998 | 0.0012 | 73 / 49 ms |
+| `pp_doclayout_plus_l_800_fp16.rnpu` | 20 rendered pages + `ocr.jpg` | 0.998 | 0.0001 | 413 / 254 ms |
+
+Every unmatched detection scores within 0.03 of the threshold. Times are
+medians of 20 runs with the default governors (CPU schedutil, NPU on demand).
+They include the CPU's part, which here is the decoders' deformable-attention
+sampling (GridSample) and, in RF-DETR, the reshapes between windowed and
+global attention.
+
+The class spaces differ. RF-DETR emits COCO's category ids (91 slots,
+11 unused); the detector maps them to the 80 contiguous indices by default.
+D-FINE and the layout model emit contiguous indices already, so create
+their detectors with `coco_category_ids=False`. The layout model is the
+published ONNX cut before PaddleDetection's post-processing (`--inputs image
+--outputs p2o.pd_op.slice.85.0,p2o.pd_op.slice.86.0`: the sigmoid-ed
+`cx, cy, w, h` boxes and the class logits).
 
 ## Speech
 

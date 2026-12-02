@@ -58,6 +58,9 @@ from rcdl_py import (
     XfeatConfig,
     ObbDetection,
     ObbDetector,
+    DetrDetector,
+    decode_detr,
+    coco_category_to_index,
     OcrDetConfig,
     OcrRecConfig,
     PoseConfig,
@@ -273,6 +276,10 @@ __all__ = [
     "ObbConfig",
     "ObbDetection",
     "ObbDetector",
+    "DetrDetector",
+    "decode_detr",
+    "coco_category_to_index",
+    "detect_detr",
     "RotatedBox",
     "decode_obb",
     "rotated_iou",
@@ -758,6 +765,17 @@ class Engine:
         """
         return ObbDetector(self._e, **kwargs)
 
+    def detr_detector(self, **kwargs) -> DetrDetector:
+        """A DetrDetector driving this Engine (RF-DETR: queries, no NMS).
+
+        The image is stretched onto the model input, as RF-DETR is trained.
+        Keyword arguments: ``conf_thresh`` (0.5), ``max_dets``,
+        ``apply_sigmoid``, ``coco_category_ids`` (COCO's ids 1..90 come back
+        as the 80 indices :func:`coco_class_name` takes), ``model_input``,
+        ``backend``.
+        """
+        return DetrDetector(self._e, **kwargs)
+
     def text_detector(self, **kwargs) -> TextDetector:
         """A TextDetector driving this Engine (PP-OCR DBNet head).
 
@@ -1039,6 +1057,13 @@ def estimate_pose(estimator: PoseEstimator, img, fmt: str = "bgr888"):
 
 def detect_obb(detector: ObbDetector, img, fmt: str = "bgr888"):
     """Detect oriented boxes in a numpy image. Returns ObbDetections."""
+    flat, w, h = _as_buffer(img, fmt)
+    return detector.process(flat, w, h, fmt)
+
+
+def detect_detr(detector: DetrDetector, img, fmt: str = "bgr888"):
+    """Detect objects in a numpy image with a DETR-family model. Detections
+    in source pixels, best first."""
     flat, w, h = _as_buffer(img, fmt)
     return detector.process(flat, w, h, fmt)
 

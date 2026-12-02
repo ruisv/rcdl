@@ -104,6 +104,30 @@ rcdl.decode_yolo_ltrb(cls_list, box_list, grids, strides, lb, reg_max=16)
 rcdl.nms(boxes_n6, iou_thresh=0.45, max_dets=300)
 ```
 
+### RF-DETR (queries, no NMS)
+
+```python
+det = rcdl.Engine("models/rfdetr_nano_384_fp16.rnpu").detr_detector(conf_thresh=0.5)
+for d in rcdl.detect_detr(det, bgr_image):
+    print(rcdl.coco_class_name(d.class_id), d.score, d.x1, d.y1, d.x2, d.y2)
+```
+
+A DETR-family model answers a fixed set of queries (300 for RF-DETR), each a
+box and one logit per class, and nothing overlaps by construction: there is no
+NMS, every (query, class) pair whose sigmoid passes `conf_thresh` is a
+detection. The image is **stretched** onto the model input, as RF-DETR is
+trained (no letterbox), so boxes scale straight back to the source. RF-DETR's
+classes are COCO's category ids (1 = person ... 90, 11 unused);
+`coco_category_ids=True` (the default) returns the 80 contiguous indices every
+other COCO model in RCDL uses. `det.num_queries`, `det.num_classes`,
+`det.backend`; `det.process_frame(frame)` takes a decoded video frame.
+D-FINE's 80 classes are already the contiguous indices: create its detector
+with `coco_category_ids=False`. So is document layout analysis
+(PP-DocLayout_plus-L): its 20 class names, in index order, are in
+`data/pp_doclayout_plus_l_labels.txt`.
+Pure: `rcdl.decode_detr(boxes, logits, img_w, img_h, conf_thresh=0.5)`,
+`rcdl.coco_category_to_index(id)`.
+
 ---
 
 ## Video (VPU)

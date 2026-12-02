@@ -47,6 +47,7 @@
 #include "rcdl/tasks/superres.h"
 #include "rcdl/tasks/wholebody.h"
 #include "rcdl/tasks/instance_seg.h"
+#include "rcdl/tasks/detr.h"
 #include "rcdl/tasks/obb.h"
 #include "rcdl/tasks/open_vocab.h"
 #include "rcdl/tasks/panoptic_drive.h"
@@ -760,6 +761,34 @@ struct BoundTask {
   void run(const rcdl::ImageView& src) {
     last_lb = rcdl::letterbox(input, src, pad, backend, rcdl::YuvRange::kStudioToFull,
                               &last_backend);
+    engine->infer();
+  }
+};
+
+// A head whose model takes the whole image stretched onto its input, no
+// letterbox (RF-DETR is trained that way): RGA, or the CPU, resizes the
+// source straight into the NPU's input tensor.
+template <typename Task>
+struct StretchTask {
+  rcdl::Engine* engine;
+  rcdl::ImageView input;
+  rcdl::PreprocBackend backend;
+  rcdl::PreprocBackend last_backend = rcdl::PreprocBackend::Auto;
+  int last_w = 0, last_h = 0;
+  Task task;
+
+  template <typename... Args>
+  StretchTask(rcdl::Engine& e, const std::string& model_input, const std::string& backend_name, Args&&... args)
+      : engine(&e),
+        input(rcdl::engineInputView(e, 0, formatFromName(model_input))),
+        backend(backendFromName(backend_name)),
+        task(e, std::forward<Args>(args)...) {}
+
+  /// Preproc + infer. Call with the GIL released.
+  void run(const rcdl::ImageView& src) {
+    rcdl::resize(input, src, backend, rcdl::YuvRange::kStudioToFull, &last_backend);
+    last_w = src.width;
+    last_h = src.height;
     engine->infer();
   }
 };
@@ -3028,6 +3057,80 @@ NB_MODULE(rcdl_py, m) {
                    [](const PyObbDetector& p) { return p.task.layout().num_classes; })
       .def_prop_ro("head_layout",
                    [](const PyObbDetector& p) { return p.task.layout().describe(); });
+
+  // --- DETR-family detection (RF-DETR): queries, no NMS ------------------------------
+  m.def("coco_category_to_index", &rcdl::cocoCategoryToIndex, "category_id"_a,
+        "COCO category id (1..90) to the contiguous 80-class index; -1 for an unused id");
+  m.def(
+      "decode_detr",
+      [](const Contig& boxes, const Contig& logits, float img_w, float img_h, float conf_thresh, int max_dets,
+         bool apply_sigmoid, bool coco_category_ids) {
+        if (boxes.ndim() < 2 || boxes.shape(boxes.ndim() - 1) != 4 || logits.ndim() < 2) {
+          throw std::invalid_argument("decode_detr: expected boxes [..., Q, 4] and logits [..., Q, C]");
+        }
+        const int q = static_cast<int>(boxes.shape(boxes.ndim() - 2));
+        const int c = static_cast<int>(logits.shape(logits.ndim() - 1));
+        if (static_cast<int>(logits.shape(logits.ndim() - 2)) != q) {
+          throw std::invalid_argument("decode_detr: boxes and logits answer different numbers of queries");
+        }
+        rcdl::DetrConfig cfg;
+        cfg.conf_thresh = conf_thresh;
+        cfg.max_dets = max_dets;
+        cfg.apply_sigmoid = apply_sigmoid;
+        cfg.coco_category_ids = coco_category_ids;
+        return rcdl::decodeDetr(floatData(boxes, "decode_detr"), floatData(logits, "decode_detr"), q, c, cfg,
+                                img_w, img_h);
+      },
+      "boxes"_a, "logits"_a, "img_w"_a, "img_h"_a, "conf_thresh"_a = 0.5f, "max_dets"_a = 300,
+      "apply_sigmoid"_a = true, "coco_category_ids"_a = true,
+      "Decode DETR queries (boxes cx, cy, w, h in 0..1; class logits) into Detections in an img_w x img_h image");
+
+  using PyDetrDetector = StretchTask<rcdl::DetrDetector>;
+  nb::class_<PyDetrDetector>(m, "DetrDetector")
+      .def(
+          "__init__",
+          [](PyDetrDetector* self, nb::handle engine_arg, float conf_thresh, int max_dets, bool apply_sigmoid,
+             bool coco_category_ids, const std::string& model_input, const std::string& backend) {
+            rcdl::Engine& engine = engineFrom(engine_arg);
+            rcdl::DetrConfig cfg;
+            cfg.conf_thresh = conf_thresh;
+            cfg.max_dets = max_dets;
+            cfg.apply_sigmoid = apply_sigmoid;
+            cfg.coco_category_ids = coco_category_ids;
+            new (self) PyDetrDetector(engine, model_input, backend, cfg);
+          },
+          "engine"_a, "conf_thresh"_a = 0.5f, "max_dets"_a = 300, "apply_sigmoid"_a = true,
+          "coco_category_ids"_a = true, "model_input"_a = "rgb888", "backend"_a = "auto", nb::keep_alive<1, 2>())
+      .def(
+          "process",
+          [](PyDetrDetector& p, const Contig& img, int w, int h, const std::string& fmt, int wstride,
+             int hstride) {
+            const rcdl::ImageView v = viewFromArray(img, w, h, fmt, wstride, hstride);
+            nb::gil_scoped_release nogil;  // resize + NPU infer + decode
+            p.run(v);
+            return p.task.postprocess(p.last_w, p.last_h);
+          },
+          "image"_a, "w"_a, "h"_a, "fmt"_a = "bgr888", "wstride"_a = 0, "hstride"_a = 0,
+          "Stretch onto the input, infer and decode one frame; boxes in source pixels")
+      .def(
+          "process_frame",
+          [](PyDetrDetector& p, const rcdl::VideoFrame& f) {
+            nb::gil_scoped_release nogil;  // RGA reads the decoder's dma-buf directly
+            p.run(f.view());
+            return p.task.postprocess(p.last_w, p.last_h);
+          },
+          "frame"_a, "Detect on a decoded VideoFrame without copying it out of the VPU's buffer")
+      .def(
+          "postprocess",
+          [](const PyDetrDetector& p, int src_w, int src_h) {
+            nb::gil_scoped_release nogil;
+            return p.task.postprocess(src_w, src_h);
+          },
+          "src_w"_a, "src_h"_a, "Decode the bound outputs as they stand, for a src_w x src_h source")
+      .def_prop_ro("backend",
+                   [](const PyDetrDetector& p) { return std::string(rcdl::backendName(p.last_backend)); })
+      .def_prop_ro("num_queries", [](const PyDetrDetector& p) { return p.task.numQueries(); })
+      .def_prop_ro("num_classes", [](const PyDetrDetector& p) { return p.task.numClasses(); });
 
   // --- OCR: DBNet detection + CRNN/CTC recognition ---------------------------------
   nb::class_<rcdl::TextBox>(m, "TextBox")

@@ -218,6 +218,27 @@ REGISTRY=(
   # (the ontology is CC BY-SA 4.0). AudioTagger.
   "efficientat_mn10_as_1000_fp16.rnpu|convert|audio_tag/efficientat_mn10_as_1000_fp16.rnpu"
   "audioset_labels.csv|convert|audio_tag/audioset_labels.csv"
+  # RF-DETR Nano detection (Apache-2.0, Roboflow; COCO's 91 category ids):
+  # an OPEN NPU BACKEND build, fp16, 384x384 u8 rgb stretched (no letterbox),
+  # ImageNet mean / std in the build -> boxes [1,300,4] (cx, cy, w, h in 0..1)
+  # + logits [1,300,91]. Exported with the rfdetr package's
+  # RFDETRNano().export(opset_version=17). DetrDetector.
+  "rfdetr_nano_384_fp16.rnpu|convert|detr/rfdetr_nano_384_fp16.rnpu"
+  # D-FINE Nano detection (Apache-2.0; COCO's 80 classes as contiguous indices):
+  # an OPEN NPU BACKEND build, fp16, 640x640 u8 rgb stretched, x / 255 in the
+  # build -> boxes [1,300,4] (cx, cy, w, h in 0..1) + logits [1,300,80].
+  # Exported from transformers' DFineForObjectDetection
+  # (ustc-community/dfine-nano-coco), opset 17, (pred_boxes, logits).
+  # DetrDetector with coco_category_ids=False.
+  "dfine_n_640_fp16.rnpu|convert|detr/dfine_n_640_fp16.rnpu"
+  # PP-DocLayout_plus-L document layout (Apache-2.0, PaddleOCR; RT-DETR-L, 20
+  # classes: data/pp_doclayout_plus_l_labels.txt): an OPEN NPU BACKEND build,
+  # fp16, 800x800 u8 rgb stretched, x / 255 in the build. From the published
+  # ONNX (PaddlePaddle/PP-DocLayout_plus-L_onnx), cut before the
+  # post-processing: --inputs image --outputs
+  # p2o.pd_op.slice.85.0,p2o.pd_op.slice.86.0 -> boxes [1,300,4] + logits
+  # [1,300,20]. DetrDetector with coco_category_ids=False.
+  "pp_doclayout_plus_l_800_fp16.rnpu|convert|layout/pp_doclayout_plus_l_800_fp16.rnpu"
   # Matcha-TTS (zh-en) acoustic model: encoder + duration predictor (128
   # tokens) and the flow-matching decoder (512 frames). The embedding lookup is
   # a CPU table; tokens.txt and lexicon.txt are sherpa-onnx's, unchanged.
