@@ -841,6 +841,8 @@ def main(argv=None):
     ap.add_argument("--std")
     ap.add_argument("--input-type", default="u8", choices=["u8", "f32"])
     ap.add_argument("--plain-input", action="store_true", help="feed the first input as declared, not NHWC")
+    ap.add_argument("--fix-input", action="append", metavar="NAME=V[,V...]",
+                    help="hold an input at a constant value (folded away): a length that must equal the padded size")
     ap.add_argument("--plain-inputs", action="store_true",
                     help="feed every input as declared (4-D state or cache tensors, not images)")
     ap.add_argument("--precision", default="cpu", choices=["cpu", "int8", "fp16"])
@@ -900,6 +902,15 @@ def main(argv=None):
                shapes if args.inputs else None)
     else:
         g = ir.load(args.onnx, shapes)
+    model_inputs = list(g.inputs)  # (before --fix-input: the sample's in0, in1, ... follow these)
+    for spec in args.fix_input or []:
+        # An input held at a value (SenseVoice's x_length at the padded
+        # length it compiles for: the mask it makes takes that shape).
+        name, vals = spec.split("=", 1)
+        if name not in g.inputs:
+            die(f"--fix-input {name}: not an input of the model")
+        g.consts[name] = np.array([float(v) for v in vals.split(",")]).astype(g.dtype[name]).reshape(g.shape[name])
+        g.inputs.remove(name)
     inputs = Inputs(g, args)
     rng = np.random.default_rng(0)
     if args.sample and inputs.specs[0]["layout"] == "nhwc" and inputs.specs[0]["shape"][1] in (1, 3, 4) and \
@@ -907,7 +918,8 @@ def main(argv=None):
         raws = [inputs.raw_from(inputs.specs[0], args.sample)] + inputs.random_raws(g, rng)[1:]
     elif args.sample and args.sample.endswith(".npz"):
         z = np.load(args.sample)
-        raws = [np.asarray(z[f"in{k}"]) for k in range(len(inputs.specs))]
+        raws = [np.asarray(z[f"in{model_inputs.index(s['name'])}"]) if s["name"] in model_inputs else
+                np.asarray(z[f"in{k}"]) for k, s in enumerate(inputs.specs)]
     else:
         raws = inputs.random_raws(g, rng)
     feeds = inputs.model_feed(raws)

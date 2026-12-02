@@ -200,6 +200,7 @@ The input contract is the one rknn-toolkit2 gives a converted model, so an
 | `--input-type u8\|f32` | How the first 4-D input is fed. |
 | `--plain-input` | Feed the first input as the ONNX model declares it. |
 | `--plain-inputs` | Feed every input as the ONNX model declares it: 4-D state or cache tensors (a decoder's keys and values, a streaming encoder's caches), not images. |
+| `--fix-input NAME=V[,V...]` | Hold an input at a constant value, folded into the model: a length input that must equal the padded size the model is compiled for (SenseVoice's `x_length`, whose mask `Range(0, length)` takes the input's shape). |
 | `--inputs T1,T2,...`, `--outputs T1,...` | Compile the part of the model between these tensors, as rknn-toolkit2's `load_onnx(inputs=, outputs=)`: a tensor the model computes becomes an input (its shape from `--shape`), what only fed the cut part goes. For a noise input in place of a `RandomNormalLike`, or a head cut before its TopK. |
 | `--precision int8\|fp16\|cpu` | How the heavy operators run. `cpu` puts everything on the CPU, a reference for the other two. |
 | `--calib list.txt` | Calibration images, one path per line. `--calib-count N` uses the first N (default 100).  A line may name one file per input (an image and a `.npy`), as rknn-toolkit2's dataset lists do; inputs a line leaves out are random. |

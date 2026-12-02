@@ -228,3 +228,21 @@ def test_a_mask_of_minus_infinity_does_not_break_planning():
     save(m, str(path))
     g = ir.load(str(path))
     assert all(isinstance(legal.slower(g, n), bool) for n in g.nodes)
+
+
+@board
+def test_a_length_input_held_at_the_padded_size(tmp_path):
+    """SenseVoice's x_length makes its mask through Range(0, length): with
+    --fix-input the length is a constant, the Range folds, the mask's shape
+    is the padded one."""
+    nodes = [h.make_node("Range", ["zero", "n", "one"], ["r"]), h.make_node("Less", ["r", "n"], ["lt"]),
+             h.make_node("Cast", ["lt"], ["m"], to=T.FLOAT), h.make_node("Reshape", ["m", "shp"], ["m3"]),
+             h.make_node("Mul", ["x", "m3"], ["y"])]
+    m = _model(nodes, [h.make_tensor_value_info("x", T.FLOAT, [1, 8, 4]), h.make_tensor_value_info("n", T.INT64, [])],
+               [h.make_tensor_value_info("y", T.FLOAT, [1, 8, 4])],
+               [nh.from_array(np.array(0, np.int64), "zero"), nh.from_array(np.array(1, np.int64), "one"),
+                nh.from_array(np.array([1, 8, 1], np.int64), "shp")])
+    x = np.random.default_rng(10).standard_normal((1, 8, 4)).astype(np.float32)
+    got, text = _compile_run(m, tmp_path, [x], ["--precision", "fp16", "--plain-inputs", "--input-type", "f32", "--fix-input", "n=8"])
+    assert "Range" not in text.split("nodes,")[-1].split("\n")[0], text[-300:]
+    np.testing.assert_allclose(got[0].reshape(1, 8, 4), _ort(m, [x, np.array(8, np.int64)])[0], atol=1e-2)

@@ -885,6 +885,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `RandomNormalLike`, a detection head cut before its TopK);
   `--plain-inputs` feeds 4-D state and cache tensors as the model declares
   them; a calibration list may name one file per input on a line.
+  `--fix-input NAME=V` holds an input at a constant: a length that must
+  equal the padded size (SenseVoice-Small's, whose mask comes from
+  `Range(0, length)`), so the shapes it makes are static.
 - **`--gate-step-max STEP`: precise GELU / SiLU where their outputs are
   large.** The NPU's lookup table truncates its interpolated outputs to whole
   steps, and a table whose outputs reach the hundreds needs coarse steps: a
