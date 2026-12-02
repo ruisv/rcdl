@@ -208,6 +208,7 @@ The input contract is the one rknn-toolkit2 gives a converted model, so an
 | `--float-outputs` | int8: the convolutions that make the outputs run on the CPU in float32. |
 | `--cpu-attention` | Products of two activations stay on the CPU. |
 | `--int8-linear` | int8: a transformer runs on the NPU too: its linear layers in int8, its LayerNorms, attention and residual stream in fp16 (by default an int8 model's transformer stays on the CPU). |
+| `--int8-gates` | int8: a squeeze-and-excitation's product by its gate on the NPU (to fp16 and back, one more rounding), not on the CPU. Faster where the maps are large: PP-OCRv4's detector 20.7 → 19.5 ms; its masks agree with the default build's on 99.9 % of the pixels. Not for small maps, where it saves little and the extra rounding costs (PP-OCR's int8 direction classifier lost cosine 0.996 → 0.970). |
 | `--bgr` | The model takes BGR: calibration and sample images are loaded as BGR. |
 | `--no-s2d` | Keep a stride-2 first convolution of k ≥ 5 as it is, instead of a space-to-depth copy and a stride-1 convolution. |
 | `--sample` | An image, `.npy` or `.npz` (`in0`, `in1`, ...) to run the float model on. |

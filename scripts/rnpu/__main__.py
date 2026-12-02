@@ -742,6 +742,9 @@ def main(argv=None):
     ap.add_argument("--calib-count", type=int, default=100)
     ap.add_argument("--int8-linear", action="store_true",
                     help="int8: linear layers on token sequences (transformers) on the NPU as well")
+    ap.add_argument("--int8-gates", action="store_true",
+                    help="int8: a squeeze-and-excitation's x * gate on the NPU (RNPU_INT8_GATES=1): through fp16 and back, "
+                         "faster where the maps are large, a requantization more")
     ap.add_argument("--cpu-attention", action="store_true",
                     help="fp16: products of two activations (attention) stay on the CPU")
     ap.add_argument("--float-outputs", action="store_true",
@@ -833,7 +836,7 @@ def main(argv=None):
         # RNPU_BILINEAR=0 keeps the resizes on the CPU)
         ir.lower_forms(g, bilinear=os.environ.get("RNPU_BILINEAR", "1") != "0",
                        int8=os.environ.get("RNPU_FUSION", "1") != "0")
-        P = npu.plan(g, ranges, act_q, wq, pixel_input=pix, float_outputs=args.float_outputs,
+        P = npu.plan(g, ranges, act_q, wq, pixel_input=pix, float_outputs=args.float_outputs, int8_gates=args.int8_gates,
                      int8_linear=args.int8_linear, pc_outputs=args.pc_outputs and bool(cal))
         if args.pc_outputs and cal:
             names = [op.out for op in P.ops if getattr(op, "pc", False)]

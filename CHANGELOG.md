@@ -838,6 +838,14 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   core); its embeddings of 150 faces stay as close to the float model's.
   `RNPU_W16=0` keeps fp32 weights.
 
+- **`--int8-gates`: an int8 build's squeeze-and-excitation products by their
+  gate on the NPU** (through fp16 and back), instead of the CPU, where the maps
+  are large enough for the round trip to cost more than the extra rounding.
+  PP-OCRv4's detector, whose RSE blocks gate maps of up to 96 x 120 x 120,
+  runs in 19.5 ms instead of 20.7 (RK3588S, fixed clocks, one core) and
+  in 9 NPU segments instead of 18; its 0.3 masks agree with the default
+  build's on 99.9 % of the pixels and find the same number of text regions.
+
 ### Fixed
 - **Open NPU backend: a max pool could hang the NPU, or leave it to hang the
   next one.** A pool whose last window leaves the input's last row unread left

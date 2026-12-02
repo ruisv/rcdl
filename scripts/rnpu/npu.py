@@ -460,7 +460,7 @@ def _matmul_dyn(g, n):
 
 
 def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False, big=(), npu_attention=True,
-         amax=None, int8_linear=False, pc_outputs=False):
+         amax=None, int8_linear=False, pc_outputs=False, int8_gates=False):
     """Decides which ONNX nodes become NPU nodes. Returns the Plan. With
     fp16, the float path: convolutions with ReLU, LeakyReLU or PReLU (the
     lookup table, the fused addend and the DPU-only operators are int8 only
@@ -1733,14 +1733,15 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
     # (YOLOE lost 0.006 of cosine to them); with its activation it replaces
     # the round trip through the CPU, which quantizes once too.
     # A squeeze-and-excitation's x * gate in int8 (chan_mul: both to fp16,
-    # the product, back to int8) only with RNPU_INT8_GATES=1: each product is
+    # the product, back to int8) only with int8_gates (--int8-gates,
+    # RNPU_INT8_GATES=1; PP-OCRv4's detector: 6% faster): each product is
     # within half a step of its inputs', yet PP-OCR's int8 classifier lost
     # cosine 0.996 -> 0.970 through its nine, for barely any time (OSNet 7.5
     # -> 7.2 ms); on the CPU those products stay float until the next
     # conversion.
     if not fp16 and not os.environ.get("RNPU_INT8_NO_EW"):  # (a debugging switch)
         elementwise_pass()
-        for _ in range(3 if os.environ.get("RNPU_INT8_GATES") else 0):
+        for _ in range(3 if int8_gates or os.environ.get("RNPU_INT8_GATES") else 0):
             if not sum(1 for n in g.nodes if chan_mul(n)):
                 break
             elementwise_pass()
