@@ -116,9 +116,16 @@ checks the NPU builds against them. `pp_doclayout_plus_l_page_ref.npz`: the
 same for PP-DocLayout_plus-L at 800 x 800 (x / 255, 20 classes) on
 `images/doc_page.jpg`, a page rendered for this test (made-up text in
 DejaVu / Ubuntu fonts; its picture is `images/obb.jpg`).
+`pp_doclayout_s_page_ref.npz`: PP-DocLayout-S on the same page at 480 x 480
+(ImageNet mean / std), decoded by `rcdl.decode_box_scores` (0.5, NMS IoU 0.6);
+`tests/test_box_score_board_py.py`.
 
 ## pp_doclayout_plus_l_labels.txt
 
 PP-DocLayout_plus-L's 20 layout classes in index order, from its published
 `inference.yml` (Apache-2.0).
 
+## pp_doclayout_s_labels.txt
+
+PP-DocLayout-S's 23 layout classes in index order, from its published
+`inference.yml` (Apache-2.0).

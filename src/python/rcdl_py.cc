@@ -47,6 +47,7 @@
 #include "rcdl/tasks/superres.h"
 #include "rcdl/tasks/wholebody.h"
 #include "rcdl/tasks/instance_seg.h"
+#include "rcdl/tasks/box_score.h"
 #include "rcdl/tasks/detr.h"
 #include "rcdl/tasks/obb.h"
 #include "rcdl/tasks/open_vocab.h"
@@ -3131,6 +3132,77 @@ NB_MODULE(rcdl_py, m) {
                    [](const PyDetrDetector& p) { return std::string(rcdl::backendName(p.last_backend)); })
       .def_prop_ro("num_queries", [](const PyDetrDetector& p) { return p.task.numQueries(); })
       .def_prop_ro("num_classes", [](const PyDetrDetector& p) { return p.task.numClasses(); });
+
+  // --- decoded boxes + class scores, then NMS (PicoDet: PP-DocLayout-S) -------------
+  m.def(
+      "decode_box_scores",
+      [](const Contig& boxes, const Contig& scores, float model_w, float model_h, float img_w, float img_h,
+         float conf_thresh, float iou_thresh, int max_dets, bool class_major) {
+        if (boxes.ndim() < 2 || boxes.shape(boxes.ndim() - 1) != 4 || scores.ndim() < 2) {
+          throw std::invalid_argument("decode_box_scores: expected boxes [..., N, 4] and scores [..., C, N]");
+        }
+        const int n = static_cast<int>(boxes.shape(boxes.ndim() - 2));
+        const std::size_t sa = scores.shape(scores.ndim() - 2), sb = scores.shape(scores.ndim() - 1);
+        if ((class_major ? sb : sa) != static_cast<std::size_t>(n)) {
+          throw std::invalid_argument("decode_box_scores: the scores do not cover the boxes");
+        }
+        rcdl::BoxScoreConfig cfg;
+        cfg.conf_thresh = conf_thresh;
+        cfg.iou_thresh = iou_thresh;
+        cfg.max_dets = max_dets;
+        return rcdl::decodeBoxScores(floatData(boxes, "decode_box_scores"), floatData(scores, "decode_box_scores"),
+                                     n, static_cast<int>(class_major ? sa : sb), class_major, cfg, model_w,
+                                     model_h, img_w, img_h);
+      },
+      "boxes"_a, "scores"_a, "model_w"_a, "model_h"_a, "img_w"_a, "img_h"_a, "conf_thresh"_a = 0.5f,
+      "iou_thresh"_a = 0.6f, "max_dets"_a = 300, "class_major"_a = true,
+      "Decode boxes (x1, y1, x2, y2 in model pixels) and class scores, per-class NMS, into an img_w x img_h image");
+
+  using PyBoxScoreDetector = StretchTask<rcdl::BoxScoreDetector>;
+  nb::class_<PyBoxScoreDetector>(m, "BoxScoreDetector")
+      .def(
+          "__init__",
+          [](PyBoxScoreDetector* self, nb::handle engine_arg, float conf_thresh, float iou_thresh, int max_dets,
+             const std::string& model_input, const std::string& backend) {
+            rcdl::Engine& engine = engineFrom(engine_arg);
+            rcdl::BoxScoreConfig cfg;
+            cfg.conf_thresh = conf_thresh;
+            cfg.iou_thresh = iou_thresh;
+            cfg.max_dets = max_dets;
+            new (self) PyBoxScoreDetector(engine, model_input, backend, cfg);
+          },
+          "engine"_a, "conf_thresh"_a = 0.5f, "iou_thresh"_a = 0.6f, "max_dets"_a = 300, "model_input"_a = "rgb888",
+          "backend"_a = "auto", nb::keep_alive<1, 2>())
+      .def(
+          "process",
+          [](PyBoxScoreDetector& p, const Contig& img, int w, int h, const std::string& fmt, int wstride,
+             int hstride) {
+            const rcdl::ImageView v = viewFromArray(img, w, h, fmt, wstride, hstride);
+            nb::gil_scoped_release nogil;  // resize + NPU infer + decode
+            p.run(v);
+            return p.task.postprocess(p.last_w, p.last_h);
+          },
+          "image"_a, "w"_a, "h"_a, "fmt"_a = "bgr888", "wstride"_a = 0, "hstride"_a = 0,
+          "Stretch onto the input, infer and decode one frame; boxes in source pixels")
+      .def(
+          "process_frame",
+          [](PyBoxScoreDetector& p, const rcdl::VideoFrame& f) {
+            nb::gil_scoped_release nogil;
+            p.run(f.view());
+            return p.task.postprocess(p.last_w, p.last_h);
+          },
+          "frame"_a, "Detect on a decoded VideoFrame without copying it out of the VPU's buffer")
+      .def(
+          "postprocess",
+          [](const PyBoxScoreDetector& p, int src_w, int src_h) {
+            nb::gil_scoped_release nogil;
+            return p.task.postprocess(src_w, src_h);
+          },
+          "src_w"_a, "src_h"_a, "Decode the bound outputs as they stand, for a src_w x src_h source")
+      .def_prop_ro("backend",
+                   [](const PyBoxScoreDetector& p) { return std::string(rcdl::backendName(p.last_backend)); })
+      .def_prop_ro("num_boxes", [](const PyBoxScoreDetector& p) { return p.task.numBoxes(); })
+      .def_prop_ro("num_classes", [](const PyBoxScoreDetector& p) { return p.task.numClasses(); });
 
   // --- OCR: DBNet detection + CRNN/CTC recognition ---------------------------------
   nb::class_<rcdl::TextBox>(m, "TextBox")

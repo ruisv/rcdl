@@ -59,6 +59,8 @@ from rcdl_py import (
     ObbDetection,
     ObbDetector,
     DetrDetector,
+    BoxScoreDetector,
+    decode_box_scores,
     decode_detr,
     coco_category_to_index,
     OcrDetConfig,
@@ -277,6 +279,9 @@ __all__ = [
     "ObbDetection",
     "ObbDetector",
     "DetrDetector",
+    "BoxScoreDetector",
+    "decode_box_scores",
+    "detect_boxes",
     "decode_detr",
     "coco_category_to_index",
     "detect_detr",
@@ -776,6 +781,17 @@ class Engine:
         """
         return DetrDetector(self._e, **kwargs)
 
+    def box_score_detector(self, **kwargs) -> BoxScoreDetector:
+        """A BoxScoreDetector driving this Engine: a dense head decoded in the
+        graph (boxes and class scores, the export cut before its NMS:
+        PP-DocLayout-S), per-class NMS on the CPU.
+
+        The image is stretched onto the model input. Keyword arguments:
+        ``conf_thresh`` (0.5), ``iou_thresh`` (0.6), ``max_dets``,
+        ``model_input``, ``backend``.
+        """
+        return BoxScoreDetector(self._e, **kwargs)
+
     def text_detector(self, **kwargs) -> TextDetector:
         """A TextDetector driving this Engine (PP-OCR DBNet head).
 
@@ -1064,6 +1080,13 @@ def detect_obb(detector: ObbDetector, img, fmt: str = "bgr888"):
 def detect_detr(detector: DetrDetector, img, fmt: str = "bgr888"):
     """Detect objects in a numpy image with a DETR-family model. Detections
     in source pixels, best first."""
+    flat, w, h = _as_buffer(img, fmt)
+    return detector.process(flat, w, h, fmt)
+
+
+def detect_boxes(detector: BoxScoreDetector, img, fmt: str = "bgr888"):
+    """Detect with a BoxScoreDetector on a numpy image. Detections in source
+    pixels, best first."""
     flat, w, h = _as_buffer(img, fmt)
     return detector.process(flat, w, h, fmt)
 

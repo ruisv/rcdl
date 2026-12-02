@@ -125,6 +125,22 @@ D-FINE's 80 classes are already the contiguous indices: create its detector
 with `coco_category_ids=False`. So is document layout analysis
 (PP-DocLayout_plus-L): its 20 class names, in index order, are in
 `data/pp_doclayout_plus_l_labels.txt`.
+
+### Decoded boxes and scores, then NMS (PP-DocLayout-S)
+
+```python
+det = rcdl.Engine("models/pp_doclayout_s_480_fp16.rnpu").box_score_detector()
+names = open("data/pp_doclayout_s_labels.txt").read().split()
+for d in rcdl.detect_boxes(det, bgr_page):
+    print(names[d.class_id], d.score, d.x1, d.y1, d.x2, d.y2)
+```
+
+For a dense head whose decode is in the graph, the export cut before its
+NMS: boxes `[1, N, 4]` (x1, y1, x2, y2 in input pixels) and class
+probabilities `[1, C, N]` or `[1, N, C]`. The image is stretched onto the
+input; boxes at or above `conf_thresh` (0.5) go through greedy NMS per class
+(`iou_thresh`, 0.6). `det.num_boxes`, `det.num_classes`. Pure:
+`rcdl.decode_box_scores(boxes, scores, model_w, model_h, img_w, img_h)`.
 Pure: `rcdl.decode_detr(boxes, logits, img_w, img_h, conf_thresh=0.5)`,
 `rcdl.coco_category_to_index(id)`.
 

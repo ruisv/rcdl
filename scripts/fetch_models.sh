@@ -239,6 +239,14 @@ REGISTRY=(
   # p2o.pd_op.slice.85.0,p2o.pd_op.slice.86.0 -> boxes [1,300,4] + logits
   # [1,300,20]. DetrDetector with coco_category_ids=False.
   "pp_doclayout_plus_l_800_fp16.rnpu|convert|layout/pp_doclayout_plus_l_800_fp16.rnpu"
+  # PP-DocLayout-S document layout (Apache-2.0, PaddleOCR; PicoDet-S, 23
+  # classes: data/pp_doclayout_s_labels.txt): an OPEN NPU BACKEND build, fp16,
+  # 480x480 u8 rgb stretched, ImageNet mean / std in the build. paddle2onnx
+  # (opset 16) of the published inference model (PaddlePaddle/PP-DocLayout-S),
+  # cut before its NMS: --inputs image --outputs
+  # p2o.pd_op.multiply.10.0,p2o.pd_op.concat.4.0 -> boxes [1,4789,4] (x1, y1,
+  # x2, y2 in input pixels) + scores [1,23,4789]. BoxScoreDetector.
+  "pp_doclayout_s_480_fp16.rnpu|convert|layout/pp_doclayout_s_480_fp16.rnpu"
   # Matcha-TTS (zh-en) acoustic model: encoder + duration predictor (128
   # tokens) and the flow-matching decoder (512 frames). The embedding lookup is
   # a CPU table; tokens.txt and lexicon.txt are sherpa-onnx's, unchanged.

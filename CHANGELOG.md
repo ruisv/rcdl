@@ -7,6 +7,12 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Added
+- **`BoxScoreDetector`: fast document layout** (PP-DocLayout-S, PicoDet-S,
+  23 classes), on the open NPU backend in fp16: a dense head decoded in the
+  graph, its export cut before the NMS, which runs per class on the CPU. The
+  image is stretched onto the 480 x 480 input. Against the float model on 21
+  document pages the detections agree at F1 0.992; 19 / 9 ms on one / three
+  cores of an RK3588. Pure: `decode_box_scores`.
 - **`DetrDetector`: DETR-family detection, no NMS** (RF-DETR Nano, D-FINE
   Nano, and PP-DocLayout_plus-L for document layout: titles, text, tables,
   figures, formulas, headers ... 20 classes), on the open NPU backend in fp16. The model answers 300 queries, a

@@ -56,6 +56,7 @@ rknn-toolkit2 2.3.2 from the airockchip model zoo.
 | `rfdetr_nano_384_fp16.rnpu` | detection, DETR (RF-DETR Nano); open NPU backend only | 384×384 u8 | rgb, **stretched** | `boxes[1,300,4]` (cx, cy, w, h in 0..1) + `logits[1,300,91]` over **COCO category ids** (1 = person ... 90); no NMS. ImageNet mean / std in the build. `engine.detr_detector()` |
 | `dfine_n_640_fp16.rnpu` | detection, DETR (D-FINE Nano); open NPU backend only | 640×640 u8 | rgb, **stretched** | `boxes[1,300,4]` + `logits[1,300,80]`, the 80 contiguous COCO indices; x / 255 in the build. `engine.detr_detector(coco_category_ids=False)` |
 | `pp_doclayout_plus_l_800_fp16.rnpu` | document layout (PP-DocLayout_plus-L, RT-DETR-L); open NPU backend only | 800×800 u8 | rgb, **stretched** | `boxes[1,300,4]` + `logits[1,300,20]`, the 20 classes of `data/pp_doclayout_plus_l_labels.txt` (paragraph title, text, table, image, formula, header, footer, seal, chart ...); the published ONNX cut before its post-processing, x / 255 in the build. `engine.detr_detector(coco_category_ids=False)` |
+| `pp_doclayout_s_480_fp16.rnpu` | document layout, fast (PP-DocLayout-S, PicoDet-S); open NPU backend only | 480×480 u8 | rgb, **stretched** | `boxes[1,4789,4]` (x1, y1, x2, y2 in input pixels) + `scores[1,23,4789]` probabilities over the 23 classes of `data/pp_doclayout_s_labels.txt`; the export cut before its NMS, which runs on the CPU (IoU 0.6). ImageNet mean / std in the build. `engine.box_score_detector()` |
 | `yolo26n-seg_rk3588.rknn` | instance seg | 640×640 u8 | rgb | 13 outputs, the v8-seg layout with 4-channel box branches. Prototypes are built from **all three scales**, not P3 alone |
 | `yolo26n-pose_rk3588.rknn` | pose | 640×640 u8 | rgb | 9 outputs: per scale box(4), cls(1, sigmoid on the CPU), keypoints(51) raw. **Decode with `kpt_decode="cell_relative_whole"`** — see below |
 | `yolo26n-obb_rk3588.rknn` | oriented boxes | 640×640 u8 | rgb | 9 outputs: per scale box(4), cls(15), angle(1). **The angle is in RADIANS** — decode with `angle_bias=0`, `angle_scale=1` |
@@ -925,6 +926,7 @@ stretched images, detections at score 0.5 matched by class and IoU 0.5:
 | `rfdetr_nano_384_fp16.rnpu` | 20 COCO | 0.983 | 0.0014 | 130 / 101 ms |
 | `dfine_n_640_fp16.rnpu` | 20 COCO | 0.998 | 0.0012 | 73 / 49 ms |
 | `pp_doclayout_plus_l_800_fp16.rnpu` | 20 rendered pages + `ocr.jpg` | 0.998 | 0.0001 | 413 / 254 ms |
+| `pp_doclayout_s_480_fp16.rnpu` (NMS, below) | 20 rendered pages + `ocr.jpg` | 0.992 | 0.0016 | 19 / 9 ms |
 
 Every unmatched detection scores within 0.03 of the threshold. Times are
 medians of 20 runs with the default governors (CPU schedutil, NPU on demand).
@@ -939,6 +941,13 @@ their detectors with `coco_category_ids=False`. The layout model is the
 published ONNX cut before PaddleDetection's post-processing (`--inputs image
 --outputs p2o.pd_op.slice.85.0,p2o.pd_op.slice.86.0`: the sigmoid-ed
 `cx, cy, w, h` boxes and the class logits).
+
+PP-DocLayout-S is the fast layout model: PicoDet-S at 480, 23 classes, a
+dense head whose decode is in the graph. Its export is cut before the NMS,
+and `engine.box_score_detector()` thresholds the boxes and runs the NMS per
+class on the CPU (IoU 0.6, the export's own value), on the boxes scaled back
+to the image as PaddleDetection does. In its row above, both sides ran the
+same threshold and NMS (on the boxes in the input's pixels).
 
 ## Speech
 
