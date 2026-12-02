@@ -7,6 +7,14 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Added
+- **`RtmoPoseEstimator`: one-stage multi-person pose** (RTMO-s, 17 COCO
+  joints), on the open NPU backend in fp16. RTMO's export decodes the joints
+  of the people its NMS keeps, in a graph whose size depends on the picture;
+  it is split at the NMS into two fixed-shape builds, the dense network and
+  the joint decoder for 8 people at a time, with the NMS on the CPU between
+  them. Against the float export on 20 COCO images: F1 0.996 on people at 0.3
+  or more, mean keypoint OKS 0.998. On an RK3588, one core / three: 63 / 36
+  ms, and 8 / 5 ms per 8 people. Pure: `rtmo_grid`, `rtmo_select`.
 - **`BoxScoreDetector`: fast document layout** (PP-DocLayout-S, PicoDet-S,
   23 classes), on the open NPU backend in fp16: a dense head decoded in the
   graph, its export cut before the NMS, which runs per class on the CPU. The

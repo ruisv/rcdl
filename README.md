@@ -135,6 +135,7 @@ target_link_libraries(app PRIVATE rcdl::rcdl)
 | 目标检测，DETR（无 NMS） | `engine.detr_detector()` | RF-DETR Nano · D-FINE Nano（开放 NPU 后端） |
 | 文档版面分析（20 类） | `engine.detr_detector()` | PP-DocLayout_plus-L（开放 NPU 后端） |
 | 文档版面分析，快速（23 类） | `engine.box_score_detector()` | PP-DocLayout-S（开放 NPU 后端） |
+| 多人姿态，一阶段（17 点） | `rcdl.RtmoPoseEstimator` | RTMO-s（开放 NPU 后端，两段构建） |
 | 开放词表检测 / 分割 | `engine.detector()` · `engine.instance_segmenter()` | YOLOE-11s |
 | 分类 | `engine.classifier()` | ResNet-18 · YOLO26-cls |
 | 实例分割 | `engine.instance_segmenter()` | YOLOv8-seg · YOLO26-seg |

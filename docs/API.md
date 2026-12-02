@@ -141,6 +141,23 @@ probabilities `[1, C, N]` or `[1, N, C]`. The image is stretched onto the
 input; boxes at or above `conf_thresh` (0.5) go through greedy NMS per class
 (`iou_thresh`, 0.6). `det.num_boxes`, `det.num_classes`. Pure:
 `rcdl.decode_box_scores(boxes, scores, model_w, model_h, img_w, img_h)`.
+
+### RTMO (one-stage multi-person pose)
+
+```python
+est = rcdl.RtmoPoseEstimator(rcdl.Engine("models/rtmo_s_dense_640_fp16.rnpu"),
+                             rcdl.Engine("models/rtmo_s_dcc_8_fp16.rnpu"), conf_thresh=0.3)
+for p in rcdl.estimate_pose(est, bgr_image):
+    print(p.box.score, [(k.x, k.y, k.score) for k in p.keypoints])
+```
+
+RTMO's export split in two at its NMS: the dense build scores every anchor;
+the NMS keeps people at or above `conf_thresh` (IoU 0.65, at most 50); the
+decoder turns the kept ones into 17 COCO joints, 8 at a time. The image is
+letterboxed (BGR, pad 114) as in `detector()`; poses come back as
+`PoseDetection`s in source pixels, each joint's score its visibility.
+`est.num_anchors`, `est.batch_rows`, `est.letterbox`; `process_frame(frame)`.
+Pure: `rcdl.rtmo_grid(w, h)`, `rcdl.rtmo_select(boxes, scores)`.
 Pure: `rcdl.decode_detr(boxes, logits, img_w, img_h, conf_thresh=0.5)`,
 `rcdl.coco_category_to_index(id)`.
 

@@ -50,6 +50,7 @@
 #include "rcdl/tasks/box_score.h"
 #include "rcdl/tasks/detr.h"
 #include "rcdl/tasks/obb.h"
+#include "rcdl/tasks/rtmo.h"
 #include "rcdl/tasks/open_vocab.h"
 #include "rcdl/tasks/panoptic_drive.h"
 #include "rcdl/tasks/ocr.h"
@@ -2770,6 +2771,66 @@ NB_MODULE(rcdl_py, m) {
   m.def("coco_keypoint_names", &rcdl::cocoKeypointNames);
   m.def("coco_skeleton", &rcdl::cocoSkeleton,
         "COCO-17 bones as 0-based (joint, joint) pairs — the topology a demo draws");
+
+  // --- RTMO: one-stage multi-person pose, two builds around an NMS --------------------
+  m.def("rtmo_grid", &rcdl::rtmoGrid, "w"_a, "h"_a, "strides"_a = std::vector<int>{16, 32},
+        "RTMO's anchor grid points ((x + 0.5) s - 0.5, (y + 0.5) s - 0.5), flat x, y pairs");
+  m.def(
+      "rtmo_select",
+      [](const Contig& boxes, const Contig& scores, float conf_thresh, float iou_thresh, int max_dets) {
+        const std::size_t n = boxes.size() / 4;
+        if (boxes.size() != n * 4 || scores.size() != n) {
+          throw std::invalid_argument("rtmo_select: expected boxes [N, 4] and scores [N]");
+        }
+        rcdl::RtmoConfig cfg;
+        cfg.conf_thresh = conf_thresh;
+        cfg.iou_thresh = iou_thresh;
+        cfg.max_dets = max_dets;
+        return rcdl::rtmoSelect(floatData(boxes, "rtmo_select"), floatData(scores, "rtmo_select"),
+                                static_cast<int>(n), cfg);
+      },
+      "boxes"_a, "scores"_a, "conf_thresh"_a = 0.3f, "iou_thresh"_a = 0.65f, "max_dets"_a = 50,
+      "Rows RTMO's NMS keeps: at or above the threshold, highest first, greedy suppression");
+
+  using PyRtmo = BoundTask<rcdl::RtmoPoseEstimator>;
+  nb::class_<PyRtmo>(m, "RtmoPoseEstimator")
+      .def(
+          "__init__",
+          [](PyRtmo* self, nb::handle dense_arg, nb::handle dcc_arg, float conf_thresh, float iou_thresh,
+             int max_dets, const std::string& model_input, std::uint8_t pad, const std::string& backend) {
+            rcdl::Engine& dense = engineFrom(dense_arg);
+            rcdl::Engine& dcc = engineFrom(dcc_arg);
+            rcdl::RtmoConfig cfg;
+            cfg.conf_thresh = conf_thresh;
+            cfg.iou_thresh = iou_thresh;
+            cfg.max_dets = max_dets;
+            new (self) PyRtmo(dense, model_input, pad, backend, dcc, cfg);
+          },
+          "dense"_a, "dcc"_a, "conf_thresh"_a = 0.3f, "iou_thresh"_a = 0.65f, "max_dets"_a = 50,
+          "model_input"_a = "bgr888", "pad"_a = std::uint8_t(114), "backend"_a = "auto", nb::keep_alive<1, 2>(),
+          nb::keep_alive<1, 3>())
+      .def(
+          "process",
+          [](PyRtmo& p, const Contig& img, int w, int h, const std::string& fmt, int wstride, int hstride) {
+            const rcdl::ImageView v = viewFromArray(img, w, h, fmt, wstride, hstride);
+            nb::gil_scoped_release nogil;  // letterbox + both NPU builds + NMS
+            p.run(v);
+            return p.task.postprocess(p.last_lb);
+          },
+          "image"_a, "w"_a, "h"_a, "fmt"_a = "bgr888", "wstride"_a = 0, "hstride"_a = 0,
+          "Letterbox, run both builds around the NMS; poses in source pixels")
+      .def(
+          "process_frame",
+          [](PyRtmo& p, const rcdl::VideoFrame& f) {
+            nb::gil_scoped_release nogil;
+            p.run(f.view());
+            return p.task.postprocess(p.last_lb);
+          },
+          "frame"_a, "Estimate poses on a decoded VideoFrame without copying it out of the VPU's buffer")
+      .def_prop_ro("letterbox", [](const PyRtmo& p) { return lbToTuple(p.last_lb); })
+      .def_prop_ro("backend", [](const PyRtmo& p) { return std::string(rcdl::backendName(p.last_backend)); })
+      .def_prop_ro("num_anchors", [](const PyRtmo& p) { return p.task.numAnchors(); })
+      .def_prop_ro("batch_rows", [](const PyRtmo& p) { return p.task.batchRows(); });
 
   using PyPoseEstimator = BoundTask<rcdl::PoseEstimator>;
   nb::class_<PyPoseEstimator>(m, "PoseEstimator")

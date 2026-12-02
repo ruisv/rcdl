@@ -129,3 +129,12 @@ PP-DocLayout_plus-L's 20 layout classes in index order, from its published
 
 PP-DocLayout-S's 23 layout classes in index order, from its published
 `inference.yml` (Apache-2.0).
+
+## pose/ — RTMO reference
+
+`rtmo_s_ref.npz` (`<image>_dets` x1, y1, x2, y2, score; `<image>_kpts` x, y,
+visibility per joint): `images/zidane.jpg` and `images/bus.jpg` letterboxed to
+640 x 640 by RCDL's CPU letterbox (BGR, pad 114), the float RTMO-s export
+(end2end, its own NMS) on them, people at 0.3 or more, mapped back to source
+pixels. `tests/test_rtmo_board_py.py`.
+

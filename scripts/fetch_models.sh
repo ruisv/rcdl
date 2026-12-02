@@ -247,6 +247,18 @@ REGISTRY=(
   # p2o.pd_op.multiply.10.0,p2o.pd_op.concat.4.0 -> boxes [1,4789,4] (x1, y1,
   # x2, y2 in input pixels) + scores [1,23,4789]. BoxScoreDetector.
   "pp_doclayout_s_480_fp16.rnpu|convert|layout/pp_doclayout_s_480_fp16.rnpu"
+  # RTMO-s multi-person pose (Apache-2.0, OpenMMLab; body7, 17 COCO joints):
+  # two OPEN NPU BACKEND builds, fp16, around an NMS on the CPU. From
+  # mmdeploy's end2end.onnx of rtmo-s_8xb32-600e_body7-640x640 (batch fixed to
+  # 1), split with onnx.utils.extract_model:
+  #   dense: input -> y.3, y, onnx::Shape_1089, onnx::Shape_1117 (640x640 u8
+  #          bgr letterboxed, raw 0..255: --mean 0,0,0 --std 1,1,1)
+  #   dcc:   onnx::MatMul_1413, dets, onnx::Sub_1429 -> onnx::Concat_1618
+  #          (8 rows: --shape 1,8,256 --shape 1,8,5 --shape 1,8,2
+  #          --plain-inputs --input-type f32)
+  # RtmoPoseEstimator.
+  "rtmo_s_dense_640_fp16.rnpu|convert|pose/rtmo_s_dense_640_fp16.rnpu"
+  "rtmo_s_dcc_8_fp16.rnpu|convert|pose/rtmo_s_dcc_8_fp16.rnpu"
   # Matcha-TTS (zh-en) acoustic model: encoder + duration predictor (128
   # tokens) and the flow-matching decoder (512 frames). The embedding lookup is
   # a CPU table; tokens.txt and lexicon.txt are sherpa-onnx's, unchanged.

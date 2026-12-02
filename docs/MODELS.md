@@ -61,6 +61,7 @@ rknn-toolkit2 2.3.2 from the airockchip model zoo.
 | `yolo26n-pose_rk3588.rknn` | pose | 640×640 u8 | rgb | 9 outputs: per scale box(4), cls(1, sigmoid on the CPU), keypoints(51) raw. **Decode with `kpt_decode="cell_relative_whole"`** — see below |
 | `yolo26n-obb_rk3588.rknn` | oriented boxes | 640×640 u8 | rgb | 9 outputs: per scale box(4), cls(15), angle(1). **The angle is in RADIANS** — decode with `angle_bias=0`, `angle_scale=1` |
 | `yolo26n-cls_rk3588.rknn` | classification | 224×224 u8 | rgb | `[1,1000]` with the **softmax IN the graph** — pass `apply_softmax=False` |
+| `rtmo_s_dense_640_fp16.rnpu` + `rtmo_s_dcc_8_fp16.rnpu` | multi-person pose, one stage (RTMO-s); open NPU backend only | 640×640 u8 | **bgr**, raw 0..255 | dense: `boxes[1,2000,4]` (x1, y1, x2, y2), `scores[1,2000,1]`, pose vectors `[1,2000,256]`, visibility `[1,2000,17]`; the NMS on the CPU; dcc: 8 kept rows (`[1,8,256]`, box + score `[1,8,5]`, anchor point `[1,8,2]`) → keypoints `[1,8,17,2]`. `rcdl.RtmoPoseEstimator(dense, dcc)` |
 | `yolov8n-seg_rk3588.rknn` | instance seg | 640×640 u8 | rgb | 13 outputs: per scale `box(64)`, `cls(80)`, `sum(1)`, `mc(32)` + `proto[1,32,160,160]`, NCHW |
 | `yolov8n-pose_rk3588.rknn` | pose | 640×640 u8 | rgb | 4 outputs: per scale **fused** `[1,65,H,W]` = 64 DFL + 1 class, plus `keypoints[1,17,3,8400]` f16. **Sigmoid applied on the CPU.** |
 | `yolov8n-obb_rk3588.rknn` | oriented boxes | 640×640 u8 | rgb | 4 outputs: per scale **fused** `[1,79,H,W]` = 64 DFL + 15 DOTA classes, plus `angle[1,1,8400]` (sigmoid in-graph; decode as `(a − 0.25)·π`). **Class sigmoid on the CPU.** |
@@ -948,6 +949,36 @@ and `engine.box_score_detector()` thresholds the boxes and runs the NMS per
 class on the CPU (IoU 0.6, the export's own value), on the boxes scaled back
 to the image as PaddleDetection does. In its row above, both sides ran the
 same threshold and NMS (on the boxes in the input's pixels).
+
+### RTMO: one-stage pose in two builds
+
+RTMO-s (Apache-2.0, OpenMMLab) scores a box and a 256-wide pose vector for
+each of 2000 anchors, keeps the best by NMS, and only then decodes each kept
+vector into 17 joints. Its decoder is a gated attention over the joints, then
+x and y bin distributions placed around the box. The published export does
+all of it in one graph whose size after the NMS depends on the picture.
+RCDL splits it at the NMS into two fixed-shape builds:
+
+- the dense network;
+- the decoder for 8 kept people at a time.
+
+The NMS runs on the CPU between them (`rcdl.RtmoPoseEstimator`). In
+onnxruntime, the split reproduces the export's 201 people on 20 COCO images
+exactly.
+
+As fp16 builds on the open NPU backend, against the float export on those
+images, the two agree:
+
+- at F1 0.996 on people at 0.3 or more;
+- at a mean keypoint OKS of 0.998.
+
+Joints the model marks unseen (an ankle outside the picture) are guesses, and
+may move.
+
+On an RK3588 with the default governors, the dense build takes 63 ms on one
+core and 36 ms on three. Each batch of 8 people takes 8 ms on one core and
+5 ms on three. Decoding all 2000 anchors instead of the kept ones took over a
+second.
 
 ## Speech
 
