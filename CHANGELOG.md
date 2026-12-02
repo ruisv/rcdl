@@ -7,6 +7,13 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Added
+- **Open NPU backend: patch embeddings past the NPU's stride, and a 2 x 2
+  stem pool, on the NPU (fp16).** A convolution whose kernel equals its
+  stride past 7 (a ViT's 16 x 16 patch embedding) is compiled as the image
+  cut into patches (one copy on the CPU) and a 1 x 1 convolution on the NPU
+  (RF-DETR: 136 to 130 ms); a max pool in ceil mode at stride 1, where ceil
+  mode changes nothing (HGNetv2's stem in D-FINE), is no longer left to the
+  CPU.
 - **Open NPU backend: transformers and speech graphs move onto the NPU.**
   In fp16 builds the compiler now places these on the NPU:
   - linear layers over token sequences (MatMul / Gemm by constant weights),

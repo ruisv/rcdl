@@ -880,6 +880,44 @@ def pixel_shuffle(g):
                  n.name + "/cols")]
 
 
+def patch_convs(g):
+    """fp16: a ViT's patch embedding, kernel == stride P past the NPU's 7
+    (RF-DETR's DINOv2: 16): the image cut into its patches on the CPU (a
+    Reshape and a Transpose, one copy), then a 1 x 1 convolution over C P^2
+    channels the NPU runs. RF-DETR's 16 x 16 one took 8 to 22 ms on the CPU."""
+    for n in list(g.nodes):
+        if n.op != "Conv" or len(n.inputs) < 2 or n.inputs[1] not in g.consts:
+            continue
+        x, y = n.inputs[0], n.outputs[0]
+        s, w = g.shape.get(x), np.asarray(g.consts[n.inputs[1]])
+        if not s or len(s) != 4 or s[0] != 1 or w.ndim != 4 or int(n.attr("group", 1)) != 1 or \
+                list(n.attr("dilations", [1, 1])) != [1, 1] or any(n.attr("pads", [0, 0, 0, 0])) or \
+                n.attr("auto_pad", "NOTSET") not in ("NOTSET", "VALID"):
+            continue
+        k, st = list(n.attr("kernel_shape", list(w.shape[2:]))), list(n.attr("strides", [1, 1]))
+        P = int(k[0])
+        if not (k[0] == k[1] == st[0] == st[1] == w.shape[2] == w.shape[3] and P > 7) or s[2] % P or s[3] % P:
+            continue
+        C, Ho, Wo, O = int(s[1]), int(s[2]) // P, int(s[3]) // P, int(w.shape[0])
+        dt = g.dtype.get(x, np.dtype(np.float32))
+        x6, t6, x2 = (g.fresh(f"{y}::patch_{t}") for t in ("x6", "t6", "x2"))
+        c6, c2, w2 = (g.fresh(f"{y}::patch_{t}") for t in ("shape6", "shape2", "w"))
+        g.consts[c6] = np.array([1, C, Ho, P, Wo, P], np.int64)
+        g.consts[c2] = np.array([1, C * P * P, Ho, Wo], np.int64)
+        g.consts[w2] = w.reshape(O, C * P * P, 1, 1)  # (input channels in the order c, ky, kx)
+        for c in (c6, c2, w2):
+            g.shape[c], g.dtype[c] = list(np.shape(g.consts[c])), np.asarray(g.consts[c]).dtype
+        g.shape[x6], g.shape[t6], g.shape[x2] = [1, C, Ho, P, Wo, P], [1, C, P, P, Ho, Wo], [1, C * P * P, Ho, Wo]
+        g.dtype[x6] = g.dtype[t6] = g.dtype[x2] = dt
+        at = g.nodes.index(n)
+        name = n.name or y
+        g.nodes[at:at + 1] = [
+            Node("Reshape", [x, c6], [x6], {}, name + "/patch_rows"),
+            Node("Transpose", [x6], [t6], {"perm": [0, 1, 3, 5, 2, 4]}, name + "/patch_cut"),
+            Node("Reshape", [t6, c2], [x2], {}, name + "/patch_cols"),
+            Node("Conv", [x2, w2] + list(n.inputs[2:]), [y], {"kernel_shape": [1, 1], "strides": [1, 1]}, name)]
+
+
 def psa_attention(g):
     """YOLO11 / YOLO26's attention over a map's pixels (PSA) as attention over
     tokens, the form the planner takes to the NPU. There, one 1x1 convolution
@@ -1980,5 +2018,6 @@ def lower_forms(g, unroll=False, bilinear=False, int8=False):
         fusion_blocks(g)
     if unroll:
         unroll_batch(g)
+        patch_convs(g)  # (fp16 alone: int8 has no range for the patches)
     g.prune()
     g.toposort()

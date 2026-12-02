@@ -1664,7 +1664,8 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
             k = n.attr("kernel_shape")
             st = n.attr("strides", [1, 1])
             ap = n.attr("auto_pad", "NOTSET")
-            if len(k) == 2 and k[0] == k[1] and st[0] == st[1] and not n.attr("ceil_mode", 0) and \
+            # (ceil_mode changes nothing at stride 1: HGNetv2's 2 x 2 stem pool, D-FINE)
+            if len(k) == 2 and k[0] == k[1] and st[0] == st[1] and (not n.attr("ceil_mode", 0) or st[0] == 1) and \
                     ap in ("NOTSET", "SAME_UPPER", "SAME_LOWER") and list(n.attr("dilations", [1, 1])) == [1, 1] and \
                     g.shape[x][1] >= 2:
                 pp = list(n.attr("pads", [0] * 4)) if ap == "NOTSET" else \

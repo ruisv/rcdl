@@ -307,3 +307,39 @@ def test_a_batch_through_a_linear_with_its_bias_first(tmp_path):
     got, text = _compile_run(m, tmp_path, [x], ["--precision", "fp16", "--plain-inputs"])
     np.testing.assert_allclose(got[0].reshape(4, 40, 128), _ort(m, [x])[0], atol=2e-2)
 
+
+@board
+def test_a_patch_embedding_past_the_npus_stride(tmp_path):
+    """A ViT's 16 x 16 patch embedding (kernel == stride 16, past the NPU's
+    7): the image cut into patches, a 1 x 1 convolution over 3 x 16 x 16
+    channels on the NPU, not a convolution on the CPU."""
+    rng = np.random.default_rng(14)
+    m = _model([h.make_node("Conv", ["x", "w", "b"], ["y"], kernel_shape=[16, 16], strides=[16, 16])],
+               [h.make_tensor_value_info("x", T.FLOAT, [1, 3, 64, 96])],
+               [h.make_tensor_value_info("y", T.FLOAT, [1, 48, 4, 6])],
+               [nh.from_array(_w(rng, 48, 3, 16, 16), "w"), nh.from_array(rng.standard_normal(48).astype(np.float32), "b")])
+    x = rng.standard_normal((1, 3, 64, 96)).astype(np.float32)
+    got, text = _compile_run(m, tmp_path, [x], ["--precision", "fp16", "--plain-inputs"])
+    ops = text.split("nodes,")[-1].split("\n")[0]
+    assert " Conv:" not in ops and "NpuConv" in ops, ops
+    np.testing.assert_allclose(got[0].reshape(1, 48, 4, 6), _ort(m, [x])[0], atol=2e-2)
+
+
+@board
+def test_a_ceil_mode_pool_at_stride_one(tmp_path):
+    """HGNetv2's stem (D-FINE): a zero pad of one row and column, then a 2 x 2
+    max pool at stride 1 in ceil mode, which changes no output size at
+    stride 1. It was left to the CPU (17 ms at 320 x 320 x 16)."""
+    rng = np.random.default_rng(15)
+    m = _model([h.make_node("Conv", ["x", "w"], ["a"], kernel_shape=[3, 3], pads=[1, 1, 1, 1]),
+                h.make_node("Relu", ["a"], ["r"]),
+                h.make_node("Pad", ["r", "p"], ["q"], mode="constant"),
+                h.make_node("MaxPool", ["q"], ["y"], kernel_shape=[2, 2], strides=[1, 1], ceil_mode=1)],
+               [h.make_tensor_value_info("x", T.FLOAT, [1, 16, 40, 40])],
+               [h.make_tensor_value_info("y", T.FLOAT, [1, 16, 40, 40])],
+               [nh.from_array(_w(rng, 16, 16, 3, 3), "w"), nh.from_array(np.array([0, 0, 0, 0, 0, 0, 1, 1], np.int64), "p")])
+    x = rng.standard_normal((1, 16, 40, 40)).astype(np.float32)
+    got, text = _compile_run(m, tmp_path, [x], ["--precision", "fp16", "--plain-inputs"])
+    ops = text.split("nodes,")[-1].split("\n")[0]
+    assert " MaxPool:" not in ops and "NpuPool" in ops, ops
+    np.testing.assert_allclose(got[0].reshape(1, 16, 40, 40), _ort(m, [x])[0], atol=1e-2)
