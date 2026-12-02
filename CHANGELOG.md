@@ -741,6 +741,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   layers on the tokens again** (fp16 builds): the activation is fused, a wide
   layer's weights are split, and nothing goes to the CPU between. Vocos 20.1 to
   12.6 ms, Matcha's decoder 73.7 to 67.9 (RK3588S).
+- **Open NPU backend: int8 operators between two NPU tensors run as a table**
+  of 256 integers per channel (an Add of constants per channel, a
+  BatchNormalization, an activation), and a bias before an activation joins its
+  table: the same integers, computed by the same kernels. PP-OCRv4 and v5's
+  detectors 23.4 to 20.6 ms (RK3588S).
 - **`RCDL_NPU_KEEP_AWAKE=1`**: a thread of idle priority keeps the CPU that takes
   the NPU's interrupts from its deep idle state while a model runs. Models in
   many NPU segments wait for an interrupt after each: the keyword spotter 8.6 to
