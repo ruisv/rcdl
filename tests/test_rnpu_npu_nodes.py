@@ -322,3 +322,35 @@ def test_fp16_lut_once_takes_the_gate_out_of_the_table(tmp_path, once):
     assert (len(mins) == 1) == once, [q.get("act") for q in nodes_ if q["op"] == "NpuConv"]
     steps = {q.get("lut_step") for q in nodes_ if q["op"] == "NpuConv" and q.get("act") == 4}
     assert len(steps) == 1 or not once, steps
+
+
+def test_npu_until_keeps_the_rest_on_the_cpu(tmp_path):
+    """--npu-until TENSOR: the NPU takes the nodes up to the one making
+    TENSOR, the CPU every node after it; the result the same."""
+    rng = np.random.default_rng(13)
+    c = lambda nm, a: nh.from_array(np.asarray(a, np.float32), nm)
+    n = h.make_node
+    init = [c("w0", rng.standard_normal((16, 8, 3, 3)) * 0.2), c("w1", rng.standard_normal((16, 16, 1, 1)) * 0.2)]
+    nodes = [n("Conv", ["x", "w0"], ["a"], pads=[1] * 4), n("Relu", ["a"], ["r"]), n("Conv", ["r", "w1"], ["b"]),
+             n("Sigmoid", ["b"], ["y"])]
+    m = h.make_model(h.make_graph(nodes, "g", [h.make_tensor_value_info("x", T.FLOAT, [1, 8, 16, 20])],
+                                  [h.make_tensor_value_info("y", T.FLOAT, [1, 16, 16, 20])], init),
+                     opset_imports=[h.make_opsetid("", 13)])
+    m.ir_version = 8
+    x = rng.standard_normal((1, 8, 16, 20)).astype(np.float32)
+    want = ort.InferenceSession(m.SerializeToString(), providers=["CPUExecutionProvider"]).run(None, {"x": x})[0]
+    f, r, s = tmp_path / "m.onnx", tmp_path / "m.rnpu", tmp_path / "s.npz"
+    save(m, str(f))
+    np.savez(s, in0=x)
+    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        compiler.main([str(f), str(r), "--precision", "fp16", "--plain-input", "--input-type", "f32", "--sample", str(s),
+                       "--npu-until", "r"])
+    np.save(tmp_path / "x.npy", x)
+    p = subprocess.run([str(RUN), str(r), "--core", "0", "--out", str(tmp_path / "o"), str(tmp_path / "x.npy")],
+                       capture_output=True, text=True, timeout=60)
+    assert p.returncode == 0, p.stderr[-300:]
+    got = np.load(tmp_path / "o0.npy").reshape(want.shape).astype(np.float64)
+    assert np.abs(got - want).max() <= 1e-2 * float(np.abs(want).max())
+    cpu = p.stdout.split("cpu:")[1].split(")")[0]
+    assert "Conv" in cpu and "Sigmoid" in cpu, cpu
+    assert "npu: 1 ops" in p.stdout, p.stdout.split("\n")[0]

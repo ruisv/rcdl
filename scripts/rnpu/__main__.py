@@ -748,6 +748,9 @@ def main(argv=None):
     ap.add_argument("--lut-once", action="store_true",
                     help="fp16: hard sigmoids of small outputs without the lookup table, and every hard swish with one "
                          "table step, so the table is loaded once (more tasks saved, coarser steps)")
+    ap.add_argument("--npu-until", metavar="TENSOR",
+                    help="the NPU takes the graph up to the node that makes TENSOR; every node after it (graph order) "
+                         "runs on the CPU (a few large convolutions first, many small operators after)")
     ap.add_argument("--cpu-attention", action="store_true",
                     help="fp16: products of two activations (attention) stay on the CPU")
     ap.add_argument("--float-outputs", action="store_true",
@@ -840,6 +843,7 @@ def main(argv=None):
         ir.lower_forms(g, bilinear=os.environ.get("RNPU_BILINEAR", "1") != "0",
                        int8=os.environ.get("RNPU_FUSION", "1") != "0")
         P = npu.plan(g, ranges, act_q, wq, pixel_input=pix, float_outputs=args.float_outputs, int8_gates=args.int8_gates,
+                     npu_until=args.npu_until,
                      int8_linear=args.int8_linear, pc_outputs=args.pc_outputs and bool(cal))
         if args.pc_outputs and cal:
             names = [op.out for op in P.ops if getattr(op, "pc", False)]
@@ -883,7 +887,7 @@ def main(argv=None):
             ln_stats(g, vals, amax)
             del vals
             return g, npu.plan(g, {}, {}, {}, pixel_input=None, fp16=True, big=big, npu_attention=not args.cpu_attention,
-                               lut_once=args.lut_once,
+                               lut_once=args.lut_once, npu_until=args.npu_until,
                                amax=amax)
         # (operators the NPU has no unit for, written with the ones it has)
         g = legal.legalize(g, planned, log=lambda m: print("rnpu: " + m))

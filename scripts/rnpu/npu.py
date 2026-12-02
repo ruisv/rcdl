@@ -460,7 +460,7 @@ def _matmul_dyn(g, n):
 
 
 def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False, big=(), npu_attention=True,
-         amax=None, int8_linear=False, pc_outputs=False, int8_gates=False, lut_once=False):
+         amax=None, int8_linear=False, pc_outputs=False, int8_gates=False, lut_once=False, npu_until=None):
     """Decides which ONNX nodes become NPU nodes. Returns the Plan. With
     fp16, the float path: convolutions with ReLU, LeakyReLU or PReLU (the
     lookup table, the fused addend and the DPU-only operators are int8 only
@@ -616,6 +616,15 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
         return t in prod and id(prod[t]) in taken and id(prod[t]) not in mm_nodes
 
     taken = set()
+    # npu_until: the nodes after the one that makes this tensor (graph order)
+    # stay on the CPU: a model whose head is a few large convolutions and
+    # whose rest is many small operators the NPU would cut into segments
+    # (a streaming keyword spotter: 94 segments, slower than the CPU alone).
+    if npu_until:
+        at = [i for i, n in enumerate(g.nodes) if npu_until in n.outputs]
+        if not at:
+            die(f"--npu-until {npu_until}: no node makes it")
+        taken.update(id(n) for n in g.nodes[at[0] + 1:])
 
     table_cache = {}
 

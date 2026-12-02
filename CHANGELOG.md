@@ -855,6 +855,13 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   125 to 103 NPU tasks and from 0.90 to 0.86 ms (RK3588S, fixed clocks), its
   predictions the same on all 160 test images.
 
+- **`--npu-until TENSOR`: the NPU takes a model's head, the CPU the rest.**
+  Every NPU segment costs a submission and an interrupt; a streaming keyword
+  spotter whose many small operators cut its NPU work into 94 segments ran
+  slower than on the CPU alone. With its convolutional front end on the NPU
+  and the encoder on the CPU it runs in 4.7 ms instead of 9.2 (RK3588S, fixed
+  clocks, one core), its outputs as close to the float model's.
+
 ### Fixed
 - **Open NPU backend: a max pool could hang the NPU, or leave it to hang the
   next one.** A pool whose last window leaves the input's last row unread left
