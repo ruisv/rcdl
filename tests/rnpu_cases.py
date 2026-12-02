@@ -169,4 +169,14 @@ case("n_LpNormalization", "LpNormalization", U("LpNormalization", axis=1, p=2))
 case("t_Softmax", "Softmax", U("Softmax", axis=-1), **TOK)
 case("t_Slice", "Slice", lambda x, add, k: add("Slice", [x, k(c([1], np.int64)), k(c([60], np.int64)), k(c([1], np.int64))]),
      **TOK)
+# Recurrent networks, step by step (RNPU_LEGAL=all).
+for op, gates in (("LSTM", 4), ("GRU", 3)):
+    for lbr in ((0, 1) if op == "GRU" else (0,)):
+        case(f"t_{op}{'_lbr' if lbr else ''}", op, lambda x, add, k, op=op, gates=gates, lbr=lbr: add("Squeeze", [add(
+            op, [add("Transpose", [x], perm=[1, 0, 2]),
+                 k((np.random.default_rng(7).standard_normal((1, gates * 32, 64)) * 0.15).astype(F)),
+                 k((np.random.default_rng(8).standard_normal((1, gates * 32, 32)) * 0.15).astype(F)),
+                 k((np.random.default_rng(9).standard_normal((1, 2 * gates * 32)) * 0.1).astype(F))],
+            hidden_size=32, **({"linear_before_reset": 1} if lbr else {})), k(c([1], np.int64))]),
+            shape=(1, 12, 64), tokens=True, post=False)
 case("t_ReduceMean", "ReduceMean", U("ReduceMean", axes=[1], keepdims=1), npu=False, **TOK)

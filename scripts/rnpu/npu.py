@@ -1725,8 +1725,9 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
         elementwise_pass()
         # Each pass can put what the other waits for on the NPU (a SnakeBeta's
         # x + a sin^2 once its per-channel multiply is there): until neither
-        # takes more.
-        for _ in range(4):
+        # takes more (a recurrent network step by step alternates for every
+        # step, legal._recurrent).
+        for _ in range(64):
             took = sum(1 for n in g.nodes if f16_binary(n) or chan_mul(n))
             if not took:
                 break

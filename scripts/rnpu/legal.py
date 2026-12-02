@@ -17,12 +17,17 @@ from .ir import Node
 F32 = np.dtype(np.float32)
 
 
+def key(n):
+    """A node's name for the rewriting: its first output it has."""
+    return next((o for o in n.outputs if o), "")
+
+
 class _Build:
     """A replacement under construction: nodes, and the tensors they make."""
 
     def __init__(self, g, n):
         self.g, self.n, self.k, self.nodes, self.consts, self.shape = g, n, 0, [], {}, {}
-        self.base = n.outputs[0] + "::l"
+        self.base = key(n) + "::l"
 
     def const(self, v):
         self.k += 1
@@ -34,7 +39,7 @@ class _Build:
     def add(self, op, ins, shape, out=None, **attrs):
         self.k += 1
         t = out or f"{self.base}{self.k}"
-        self.nodes.append(Node(op, ins, [t], dict(attrs, rnpu_from=self.n.outputs[0]), t))
+        self.nodes.append(Node(op, ins, [t], dict(attrs, rnpu_from=key(self.n)), t))
         self.shape[t] = [int(v) for v in shape]
         return t
 
@@ -251,7 +256,8 @@ def _crop(B, x, s, ax, start, stop, step, out):
     return cur
 
 
-POW2 = (1, 2, 4, 8)  # the strides of the NPU's deconvolution
+POW2 = (1, 2, 4, 8)
+LAYOUT = ("Reshape", "Transpose", "Squeeze", "Unsqueeze", "Flatten", "Identity")  # the strides of the NPU's deconvolution
 
 
 def _expand(B, x, C, H, W, out=None):
@@ -360,6 +366,88 @@ def _first_max(B, x, s, out=None):
     C = s[1]
     count = B.channels(top, np.tril(np.ones((C, C))), s)
     return B.add("Mul", [B.alone(top, s), B.step(B.shift(count, -1.0, s), s, inv=True)], s, out)
+
+
+def _recurrent(g, n, B):
+    """LSTM or GRU, forward, one sequence, the default activations, no initial
+    state or a zero one: step by step on [1, C, 1, 1] maps. The input as
+    [1, T I, 1, 1], so that x_t is a slice of channels; each step two 1x1
+    convolutions (x_t by W, h by R) and their sum, the gates slices of its
+    channels through their tables, the state by products and sums; the h of
+    every step joined along the channels, then shaped as Y."""
+    op, ins, outs = n.op, list(n.inputs) + [""] * 8, list(n.outputs) + ["", "", ""]
+    X = ins[0]
+    xs = g.shape.get(X)
+    if not xs or len(xs) != 3 or xs[1] != 1 or n.attr("direction", "forward") != "forward" or n.attr("layout", 0) or \
+            n.attr("activations") or n.attr("clip") is not None or (op == "LSTM" and n.attr("input_forget", 0)) or \
+            ins[4] or not all(i in g.consts for i in ins[1:3]) or (ins[3] and ins[3] not in g.consts):
+        return None
+    for k in ((5, 6, 7) if op == "LSTM" else (5,)):
+        if ins[k] and (ins[k] not in g.consts or np.any(np.asarray(g.consts[ins[k]]))):
+            return None  # (an initial state or peepholes that are not zero)
+    T, I = int(xs[0]), int(xs[2])
+    Hs = int(n.attr("hidden_size"))
+    G = 4 if op == "LSTM" else 3
+    if I % 16 or Hs % 16 or T < 1 or T * I > 8176 or T * Hs > 8176:
+        return None
+    W = np.asarray(g.consts[ins[1]], np.float32).reshape(G * Hs, I)
+    R = np.asarray(g.consts[ins[2]], np.float32).reshape(G * Hs, Hs)
+    bb = np.asarray(g.consts[ins[3]], np.float32).reshape(2 * G * Hs) if ins[3] else np.zeros(2 * G * Hs, np.float32)
+    Wb, Rb = bb[:G * Hs], bb[G * Hs:]
+    lbr = op == "GRU" and n.attr("linear_before_reset", 0)
+    one = lambda c: [1, c, 1, 1]
+    xflat = B.add("Reshape", [X, B.const(np.array([1, T * I, 1, 1], np.int64))], one(T * I))
+
+    def piece(t, c0, c1, s):
+        return B.add("Slice", [t, B.const(np.array([c0])), B.const(np.array([c1])), B.const(np.array([1]))], one(c1 - c0))
+
+    def sl(t, k, width=Hs):  # gate k of a [1, G H, 1, 1] map
+        return piece(t, k * width, (k + 1) * width, None)
+    act = lambda fn, t: B.alone(B.unary(fn, t, one(Hs)), one(Hs))  # (in real units: products of them fit fp16)
+    hs, h, c = [], None, None
+    for t in range(T):
+        xt = piece(xflat, t * I, (t + 1) * I, None)
+        if op == "LSTM":
+            pre = B.conv(xt, W.reshape(G * Hs, I, 1, 1), one(G * Hs), b=Wb + Rb)
+            if h is not None:
+                pre = B.add("Add", [pre, B.conv(h, R.reshape(G * Hs, Hs, 1, 1), one(G * Hs))], one(G * Hs))
+            i_, o_, f_, c_ = (sl(pre, k) for k in range(4))
+            ig = act("Sigmoid", i_)
+            og = act("Sigmoid", o_)
+            cg = act("Tanh", c_)
+            c = B.add("Mul", [ig, cg], one(Hs)) if c is None else \
+                B.add("Add", [B.add("Mul", [act("Sigmoid", f_), c], one(Hs)), B.add("Mul", [ig, cg], one(Hs))],
+                      one(Hs))
+            h = B.add("Mul", [og, act("Tanh", c)], one(Hs))
+        else:
+            px = B.conv(xt, W.reshape(G * Hs, I, 1, 1), one(G * Hs), b=Wb)
+            ph = B.conv(h, R.reshape(G * Hs, Hs, 1, 1), one(G * Hs), b=Rb) if h is not None else None
+            zr = B.add("Add", [piece(px, 0, 2 * Hs, None), piece(ph, 0, 2 * Hs, None)], one(2 * Hs)) if ph else \
+                B.shift(piece(px, 0, 2 * Hs, None), Rb[:2 * Hs], one(2 * Hs))
+            z = act("Sigmoid", sl(zr, 0))
+            r = act("Sigmoid", sl(zr, 1))
+            xn = sl(px, 2)
+            if ph is None:  # (h = 0: R h is its bias alone)
+                hn = B.shift(B.scale(r, 0.0, one(Hs)), Rb[2 * Hs:], one(Hs)) if lbr else None
+                nn = act("Tanh", B.add("Add", [xn, B.add("Mul", [r, hn], one(Hs))], one(Hs)) if lbr else
+                         B.shift(xn, Rb[2 * Hs:], one(Hs)))
+                h = B.add("Sub", [nn, B.add("Mul", [z, nn], one(Hs))], one(Hs))
+            else:
+                if lbr:
+                    inner = B.add("Mul", [r, sl(ph, 2)], one(Hs))
+                else:
+                    inner = B.conv(B.add("Mul", [r, h], one(Hs)), R[2 * Hs:].reshape(Hs, Hs, 1, 1), one(Hs), b=Rb[2 * Hs:])
+                nn = act("Tanh", B.add("Add", [xn, inner], one(Hs)))
+                h = B.add("Add", [nn, B.add("Mul", [z, B.add("Sub", [h, nn], one(Hs))], one(Hs))], one(Hs))
+        hs.append(h)
+    if outs[0]:
+        cat = hs[0] if T == 1 else B.add("Concat", hs, one(T * Hs), axis=1)
+        B.add("Reshape", [cat, B.const(np.array([T, 1, 1, Hs], np.int64))], [T, 1, 1, Hs], outs[0])
+    if outs[1]:
+        B.add("Reshape", [h, B.const(np.array([1, 1, Hs], np.int64))], [1, 1, Hs], outs[1])
+    if op == "LSTM" and outs[2]:
+        B.add("Reshape", [c, B.const(np.array([1, 1, Hs], np.int64))], [1, 1, Hs], outs[2])
+    return next(o for o in outs if o)
 
 
 def _log_sum_exp(B, x, s, ax, so, out):
@@ -586,9 +674,12 @@ def _resize(g, n, B):
 
 def forms(g, n):
     """(nodes, constants, shapes) a node can be replaced by, or None."""
-    if not n.inputs or n.outputs[0] not in g.shape or any(i and i not in g.shape for i in n.inputs) or \
+    if not n.inputs or key(n) not in g.shape or any(i and i not in g.shape for i in n.inputs) or \
             n.attr("rnpu_from") is not None:
         return None
+    if n.op in ("LSTM", "GRU"):
+        B = _Build(g, n)
+        return (B.nodes, B.consts, B.shape) if _recurrent(g, n, B) is not None else None
     x, y = n.inputs[0], n.outputs[0]
     s, so, op, B = list(g.shape[x]), list(g.shape[y]), n.op, _Build(g, n)
     if np.dtype(g.dtype.get(y, F32)) != F32:
@@ -1039,7 +1130,7 @@ def apply(g, n, f):
 # (RK3588S), take longer than the CPU's operator: left to the CPU unless
 # RNPU_LEGAL=all asks for everything that can run on the NPU.
 _SLOWER = {"Round", "Sign", "ThresholdedRelu", "InstanceNormalization", "Expand", "CumSum", "ReduceMin", "ReduceL1",
-           "Hardmax"}
+           "Hardmax", "LSTM", "GRU"}
 
 
 def slower(g, n):
@@ -1092,7 +1183,7 @@ def legalize(g, plan, rounds=4, log=None):
         """(graph, the planner's outputs, replacements it did not take whole)"""
         t = _copy(g)
         for n in list(t.nodes):
-            if n.outputs and n.outputs[0] in todo:
+            if key(n) in todo:
                 f = forms(t, n)
                 if f is not None:
                     apply(t, n, f)
@@ -1100,7 +1191,10 @@ def legalize(g, plan, rounds=4, log=None):
         t.toposort()
         h, P = plan(t)
         made = made_by(h, P)
-        gone = {n.attr("rnpu_from") for n in h.nodes if n.attr("rnpu_from") is not None and id(n) not in P.member_of}
+        # (a layout's Reshape on the CPU is no work: a recurrent network's
+        # input and output put into shape)
+        gone = {n.attr("rnpu_from") for n in h.nodes if n.attr("rnpu_from") is not None and id(n) not in P.member_of
+                and n.op not in LAYOUT}
         return t, made, gone
 
     refused = set()
@@ -1110,15 +1204,15 @@ def legalize(g, plan, rounds=4, log=None):
         present = {o for n in h.nodes for o in n.outputs}
         todo = []
         for n in g.nodes:
-            if not n.outputs or n.outputs[0] in refused or n.outputs[0] in made or n.outputs[0] not in present:
+            if not key(n) or key(n) in refused or key(n) in made or key(n) not in present:
                 continue
-            if not any(i in made for i in n.inputs) and n.op not in ("Reshape", "Cast", "Where", "Div"):
+            if not any(i in made for i in n.inputs) and n.op not in ("Reshape", "Cast", "Where", "Div", "LSTM", "GRU"):
                 continue
             if mode != "all" and slower(g, n):
                 continue
             f = forms(g, n)
-            if f is not None and any(i in made for m in f[0] for i in m.inputs):
-                todo.append(n.outputs[0])
+            if f is not None and (any(i in made for m in f[0] for i in m.inputs) or n.op in ("LSTM", "GRU")):
+                todo.append(key(n))
         # What the planner has no unit for whole is dropped, until every
         # replacement is whole.
         while todo:
