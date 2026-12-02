@@ -90,3 +90,10 @@ ONNX models' class probabilities for their crops, cut by the original rule and
 resized with cv2.resize. `tests/test_liveness_board_py.py` checks the NPU builds
 against them.
 
+## depth/ — metric depth reference
+
+`da2_metric_outdoor_ref.npz` (`depth_7`): the float Depth Anything V2 Metric
+Outdoor Small ONNX model's depth in metres for `images/bus.jpg` resized to
+518 × 518 with cv2.resize (INTER_LINEAR), every 7th pixel.
+`tests/test_metric_depth_board_py.py` checks the NPU build against it.
+

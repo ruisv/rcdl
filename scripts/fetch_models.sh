@@ -207,6 +207,11 @@ REGISTRY=(
   # the face box widened 2.7x, V1SE 4.0x; FaceLiveness averages them.
   "minifasnet_v2_80_fp16.rnpu|convert|liveness/minifasnet_v2_80_fp16.rnpu"
   "minifasnet_v1se_80_fp16.rnpu|convert|liveness/minifasnet_v1se_80_fp16.rnpu"
+  # Depth Anything V2 Metric Small (Apache-2.0, Small only): depth in METRES, an
+  # OPEN NPU BACKEND build, fp16, 518. Indoor (Hypersim, up to 20 m) and outdoor
+  # (Virtual KITTI, up to 80 m). DepthEstimator with normalize=False.
+  "depth_anything_v2_metric_indoor_vits_518_fp16.rnpu|convert|depth/depth_anything_v2_metric_indoor_vits_518_fp16.rnpu"
+  "depth_anything_v2_metric_outdoor_vits_518_fp16.rnpu|convert|depth/depth_anything_v2_metric_outdoor_vits_518_fp16.rnpu"
   # Matcha-TTS (zh-en) acoustic model: encoder + duration predictor (128
   # tokens) and the flow-matching decoder (512 frames). The embedding lookup is
   # a CPU table; tokens.txt and lexicon.txt are sherpa-onnx's, unchanged.

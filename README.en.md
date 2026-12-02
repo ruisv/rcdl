@@ -167,6 +167,7 @@ video pipelines.
 | Multilingual speech recognition (language / emotion / event tags) | `rcdl.SenseVoiceAsr` | SenseVoice-Small (zh, en, yue, ja, ko; open NPU backend) |
 | Speaker recognition (voice embedding) | `rcdl.SpeakerEmbedder` | CAM++ zh-en (open NPU backend) |
 | Face liveness (anti-spoofing) | `rcdl.FaceLiveness` | MiniFASNet V2 + V1SE (open NPU backend) |
+| Metric depth (metres) | `Engine.depth_estimator(normalize=False)` | Depth Anything V2 Metric Small, indoor / outdoor (open NPU backend) |
 | Voice commands | `rcdl.CommandMatcher` | pinyin edit distance, CPU only |
 | Speech synthesis | `rcdl.TextToSpeech` | Matcha-TTS zh-en + Vocos |
 

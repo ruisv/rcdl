@@ -896,6 +896,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   MobileSAM's encoder: cosine to the float model 0.99888 → 0.99991, two
   more operations per activation.
 
+- **Metric depth in metres**: Depth Anything V2 Metric Small, indoor (up to
+  20 m) and outdoor (up to 80 m), on the open NPU backend in fp16, through
+  `depth_estimator(normalize=False)`. The outdoor build matches the float
+  model on `bus.jpg` to cosine 0.999999 (median relative error 0.09%).
 - **`FaceLiveness`: is it a live face or a photo?** (MiniFASNet V2 and V1SE,
   Silent-Face-Anti-Spoofing), on the open NPU backend in fp16, about 1.2 ms
   a model: each sees the face box widened 2.7x / 4.0x as the original
