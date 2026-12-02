@@ -368,6 +368,40 @@ def _first_max(B, x, s, out=None):
     return B.add("Mul", [B.alone(top, s), B.step(B.shift(count, -1.0, s), s, inv=True)], s, out)
 
 
+def _gather_elements(B, x, s, idx, ax, out):
+    """GatherElements by constant indices along axis 1, 2 or 3, the indices
+    as large as x on the other axes: for every place k of that axis, x's slice
+    at k spread over the output's length there, times the constant 0 / 1 mask
+    of where the index is k, summed. Exact in fp16 (each value times 1 or 0,
+    one term per place)."""
+    so = list(idx.shape)
+    L = s[ax]
+    if L > 64 or len(so) != 4 or so[0] != 1 or any(so[a] != s[a] for a in (1, 2, 3) if a != ax):
+        return None
+    acc = None
+    for k in range(L):
+        m = (np.asarray(idx) % L == k)
+        if not m.any():
+            continue
+        if ax == 1:
+            sel = np.zeros((1, s[1]))
+            sel[0, k] = 1
+            col = B.channels(x, sel, [1, 1] + s[2:])
+            t = _spread(B, col, [1, 1] + s[2:], so)
+        else:
+            sc = list(s)
+            sc[ax] = 1
+            col = _crop(B, x, s, ax, k, k + 1, 1, None)
+            if col is None:
+                return None
+            t = _spread(B, col, sc, so)
+        if t is None:
+            return None
+        term = B.add("Mul", [t, B.const(m.astype(np.float32).reshape(so))], so)
+        acc = term if acc is None else B.add("Add", [acc, term], so)
+    return None if acc is None else B.scale(acc, 1.0, so, out)
+
+
 def _recurrent(g, n, B):
     """LSTM or GRU, forward, one sequence, the default activations, no initial
     state or a zero one: step by step on [1, C, 1, 1] maps. The input as
@@ -753,6 +787,8 @@ def forms(g, n):
     elif op == "ThresholdedRelu" and four:
         a = n.attr("alpha", 1.0)
         r = B.add("Mul", [B.alone(x, s), B.step(B.shift(x, -a, s), s)], s, y)
+    elif op == "GatherElements" and four and n.inputs[1] in g.consts and n.attr("axis", 0) % 4 in (1, 2, 3):
+        r = _gather_elements(B, x, s, np.asarray(g.consts[n.inputs[1]]).astype(np.int64), n.attr("axis", 0) % 4, y)
     elif op == "Hardmax" and four and n.attr("axis", -1) % 4 == 1:
         r = _first_max(B, x, s, y)
     elif op == "Cast" and four and n.attr("to") == 1 and x not in g.consts and \
@@ -1130,7 +1166,7 @@ def apply(g, n, f):
 # (RK3588S), take longer than the CPU's operator: left to the CPU unless
 # RNPU_LEGAL=all asks for everything that can run on the NPU.
 _SLOWER = {"Round", "Sign", "ThresholdedRelu", "InstanceNormalization", "Expand", "CumSum", "ReduceMin", "ReduceL1",
-           "Hardmax", "LSTM", "GRU"}
+           "Hardmax", "LSTM", "GRU", "GatherElements"}
 
 
 def slower(g, n):
