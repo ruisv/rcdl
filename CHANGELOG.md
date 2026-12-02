@@ -13,7 +13,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   it is split at the NMS into two fixed-shape builds, the dense network and
   the joint decoder for 8 people at a time, with the NMS on the CPU between
   them. Against the float export on 20 COCO images: F1 0.996 on people at 0.3
-  or more, mean keypoint OKS 0.998. On an RK3588, one core / three: 63 / 36
+  or more, mean keypoint OKS 0.998. On an RK3588, one core / three: 55 / 28
   ms, and 8 / 5 ms per 8 people. Pure: `rtmo_grid`, `rtmo_select`.
 - **`BoxScoreDetector`: fast document layout** (PP-DocLayout-S, PicoDet-S,
   23 classes), on the open NPU backend in fp16: a dense head decoded in the
@@ -31,9 +31,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Against the float models on 20 COCO images (score 0.5, IoU 0.5), the
   builds' detections agree at F1 0.983 (RF-DETR) and 0.998 (D-FINE), each
   unmatched detection within 0.03 of the threshold; PP-DocLayout_plus-L
-  at 0.998 on 21 document pages. On an RK3588 (default governors), one core
+  at 1.000 on 21 document pages. On an RK3588 (default governors), one core
   / all three: RF-DETR Nano 130 / 101 ms, D-FINE Nano 73 / 49 ms,
-  PP-DocLayout_plus-L 413 / 254 ms. Pure:
+  PP-DocLayout_plus-L 409 / 249 ms. Pure:
   `decode_detr`, `coco_category_to_index`.
 - **Open NPU backend: a sum of two units on the NPU (fp16).** A table's
   output, and a product with it, is kept in the table's step; a gated form
@@ -41,7 +41,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   sums of SiLUs, in RTMO) went to the CPU, and the concats after it; the
   operand of the finer step is now converted to the coarser one by an
   identity depthwise convolution on the NPU. RTMO's dense build: 39 to 26
-  conversions, 63 to 58 ms on one core.
+  conversions, 63 to 55 ms on one core of an RK3588.
 - **Open NPU backend: patch embeddings past the NPU's stride, and a 2 x 2
   stem pool, on the NPU (fp16).** A convolution whose kernel equals its
   stride past 7 (a ViT's 16 x 16 patch embedding) is compiled as the image

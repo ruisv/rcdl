@@ -926,7 +926,7 @@ stretched images, detections at score 0.5 matched by class and IoU 0.5:
 |---|---|---|---|---|
 | `rfdetr_nano_384_fp16.rnpu` | 20 COCO | 0.983 | 0.0014 | 130 / 101 ms |
 | `dfine_n_640_fp16.rnpu` | 20 COCO | 0.998 | 0.0012 | 73 / 49 ms |
-| `pp_doclayout_plus_l_800_fp16.rnpu` | 20 rendered pages + `ocr.jpg` | 0.998 | 0.0001 | 413 / 254 ms |
+| `pp_doclayout_plus_l_800_fp16.rnpu` | 20 rendered pages + `ocr.jpg` | 1.000 | 0.0001 | 409 / 249 ms |
 | `pp_doclayout_s_480_fp16.rnpu` (NMS, below) | 20 rendered pages + `ocr.jpg` | 0.992 | 0.0016 | 19 / 9 ms |
 
 Every unmatched detection scores within 0.03 of the threshold. Times are
@@ -975,8 +975,8 @@ images, the two agree:
 Joints the model marks unseen (an ankle outside the picture) are guesses, and
 may move.
 
-On an RK3588 with the default governors, the dense build takes 63 ms on one
-core and 36 ms on three. Each batch of 8 people takes 8 ms on one core and
+On an RK3588 with the default governors, the dense build takes 55 ms on one
+core and 28 ms on three. Each batch of 8 people takes 8 ms on one core and
 5 ms on three. Decoding all 2000 anchors instead of the kept ones took over a
 second.
 
