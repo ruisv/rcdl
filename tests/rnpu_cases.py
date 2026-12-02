@@ -108,6 +108,11 @@ case("d_ThresholdedRelu", "ThresholdedRelu", U("ThresholdedRelu", alpha=0.5), gr
 case("d_Mod", "Mod", lambda x, add, k: add("Mod", [x, k(c(0.5))], fmod=1), grid=True)
 for op in ("Equal", "Greater", "Less", "GreaterOrEqual", "LessOrEqual"):
     case("d_" + op, op, lambda a, b, add, k, op=op: add("Cast", [add(op, [a, b])], to=T.FLOAT), two=True, grid=True)
+# (ties on the grid: the first of them)
+case("d_Hardmax", "Hardmax", U("Hardmax", axis=1), grid=True)
+for op in ("ArgMax", "ArgMin"):
+    case("d_" + op, op, lambda x, add, k, op=op: add("Cast", [add(op, [x], axis=1, keepdims=1)], to=T.FLOAT), grid=True,
+         post=False)
 case("d_Where", "Where", lambda a, b, add, k: add("Where", [add("Greater", [a, k(c(0))]), a, b]), two=True, grid=True)
 # Convolutions the NPU has no form for, resizes, pools.
 for name, a in dict(d2=dict(dilations=[2, 2], pads=[2] * 4), g4=dict(group=4, pads=[1] * 4)).items():

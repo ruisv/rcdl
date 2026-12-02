@@ -345,6 +345,23 @@ def _axis_max(B, x, s, axes, out, sgn=1.0):
     return B.scale(cur, -1.0, sh, out) if sgn < 0 else cur
 
 
+def _first_max(B, x, s, out=None):
+    """1 at the first channel of the largest value of each pixel, else 0:
+    where x equals the maximum (the same fp16 number: the maximum is one of
+    them), and of those where the count from channel 0 on is 1."""
+    so1 = [1, 1] + list(s[2:])
+    m = _axis_max(B, x, s, [1], None)
+    if m is None:
+        return None
+    w = _spread(B, m, so1, s)
+    if w is None:
+        return None
+    top = B.step(B.add("Sub", [w, x], s), s, inv=True)
+    C = s[1]
+    count = B.channels(top, np.tril(np.ones((C, C))), s)
+    return B.add("Mul", [B.alone(top, s), B.step(B.shift(count, -1.0, s), s, inv=True)], s, out)
+
+
 def _log_sum_exp(B, x, s, ax, so, out):
     """The maximum, and the logarithm of the sum of e^(x - maximum), which is
     1 or more: (the result, the sum's shape)."""
@@ -645,6 +662,18 @@ def forms(g, n):
     elif op == "ThresholdedRelu" and four:
         a = n.attr("alpha", 1.0)
         r = B.add("Mul", [B.alone(x, s), B.step(B.shift(x, -a, s), s)], s, y)
+    elif op == "Hardmax" and four and n.attr("axis", -1) % 4 == 1:
+        r = _first_max(B, x, s, y)
+    elif op == "Cast" and four and n.attr("to") == 1 and x not in g.consts and \
+            (p := g.producers().get(x)) is not None and p.op in ("ArgMax", "ArgMin") and \
+            p.attr("axis", 0) % 4 == 1 and p.attr("keepdims", 1) == 1 and not p.attr("select_last_index", 0) and \
+            len(g.consumers().get(x, [])) == 1 and x not in g.outputs and len(g.shape.get(p.inputs[0], [])) == 4 and \
+            np.dtype(g.dtype.get(p.inputs[0], F32)) == F32:
+        # the index of the first largest (smallest) channel, as a number
+        xs = list(g.shape[p.inputs[0]])
+        v = p.inputs[0] if p.op == "ArgMax" else B.scale(p.inputs[0], -1.0, xs)
+        oh = _first_max(B, v, xs)
+        r = None if oh is None else B.conv(oh, np.arange(xs[1], dtype=np.float32).reshape(1, xs[1], 1, 1), so, y)
     elif op == "Cast" and four and n.attr("to") == 1 and x not in g.consts:
         # a comparison and its cast to numbers, as one
         p = g.producers().get(x)
@@ -1009,7 +1038,8 @@ def apply(g, n, f):
 # Forms that are right and, measured over maps of 40 to 160 pixels a side
 # (RK3588S), take longer than the CPU's operator: left to the CPU unless
 # RNPU_LEGAL=all asks for everything that can run on the NPU.
-_SLOWER = {"Round", "Sign", "ThresholdedRelu", "InstanceNormalization", "Expand", "CumSum", "ReduceMin", "ReduceL1"}
+_SLOWER = {"Round", "Sign", "ThresholdedRelu", "InstanceNormalization", "Expand", "CumSum", "ReduceMin", "ReduceL1",
+           "Hardmax"}
 
 
 def slower(g, n):
