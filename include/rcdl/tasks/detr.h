@@ -3,6 +3,7 @@
 #include <vector>
 
 #include "rcdl/tasks/detection.h"
+#include "rcdl/tasks/instance_seg.h"
 
 namespace rcdl {
 
@@ -42,6 +43,13 @@ struct DetrConfig {
 std::vector<Detection> decodeDetr(const float* boxes, const float* logits, int queries, int classes,
                                   const DetrConfig& cfg, float img_w, float img_h);
 
+/// decodeDetr with masks: `masks` [Q, mh, mw] logits over the whole model
+/// input (RF-DETR-Seg: a quarter of its side), resized to the image
+/// bilinearly (align corners off) and kept where positive, within each box
+/// (the window of the InstanceMask). Pure.
+std::vector<InstanceMask> decodeDetrSeg(const float* boxes, const float* logits, const float* masks, int queries,
+                                        int classes, int mh, int mw, const DetrConfig& cfg, int img_w, int img_h);
+
 /// Engine-bound decoder: finds the [1, Q, 4] boxes and the [1, Q, C] logits
 /// among the outputs.
 class DetrDetector {
@@ -60,6 +68,28 @@ class DetrDetector {
   Engine& engine_;
   DetrConfig cfg_;
   int boxes_out_ = -1, logits_out_ = -1, queries_ = 0, classes_ = 0;
+};
+
+/// Engine-bound DETR instance segmenter (RF-DETR-Seg): boxes, logits and the
+/// [1, Q, mh, mw] mask logits.
+class DetrSegmenter {
+ public:
+  explicit DetrSegmenter(Engine& engine, DetrConfig cfg = DetrConfig());
+
+  /// Instances of a `src_w` x `src_h` image the caller stretched onto the
+  /// model input and ran; masks in source pixels, within each box.
+  std::vector<InstanceMask> postprocess(int src_w, int src_h) const;
+
+  int numQueries() const noexcept { return queries_; }
+  int numClasses() const noexcept { return classes_; }
+  int maskWidth() const noexcept { return mw_; }
+  int maskHeight() const noexcept { return mh_; }
+  const DetrConfig& config() const noexcept { return cfg_; }
+
+ private:
+  Engine& engine_;
+  DetrConfig cfg_;
+  int boxes_out_ = -1, logits_out_ = -1, masks_out_ = -1, queries_ = 0, classes_ = 0, mh_ = 0, mw_ = 0;
 };
 
 }  // namespace rcdl

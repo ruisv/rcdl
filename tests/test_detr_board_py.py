@@ -20,11 +20,13 @@ _MODELS = os.environ.get("RCDL_MODELS", os.path.join(_REPO, "models"))
 _MODEL = os.path.join(_MODELS, "rfdetr_nano_384_fp16.rnpu")
 _DFINE = os.path.join(_MODELS, "dfine_n_640_fp16.rnpu")
 _LAYOUT = os.path.join(_MODELS, "pp_doclayout_plus_l_800_fp16.rnpu")
+_SEG = os.path.join(_MODELS, "rfdetr_seg_nano_312_fp16.rnpu")
 _IMG = os.path.join(_REPO, "data", "images", "bus.jpg")
 
 rfdetr = pytest.mark.skipif(not os.path.exists(_MODEL), reason="RF-DETR build missing")
 dfine = pytest.mark.skipif(not os.path.exists(_DFINE), reason="D-FINE build missing")
 layout = pytest.mark.skipif(not os.path.exists(_LAYOUT), reason="PP-DocLayout build missing")
+seg = pytest.mark.skipif(not os.path.exists(_SEG), reason="RF-DETR-Seg build missing")
 
 
 def _iou(a, b):
@@ -98,3 +100,33 @@ def test_rga_and_a_video_frame_size(engine):
     names = sorted(rcdl.coco_class_name(d.class_id) for d in got)
     assert names.count("person") >= 4 and "bus" in names
     assert all(0 <= d.x1 < d.x2 <= 800 and 0 <= d.y1 < d.y2 <= 1072 for d in got)
+
+
+@seg
+def test_instance_masks_match_the_float_model():
+    """RF-DETR-Seg Nano: the float model's rows for bus.jpg (data/detr:
+    boxes, logits and 78 x 78 mask logits of the queries that pass), decoded
+    by decode_detr_seg, against the NPU build through DetrSegmenter."""
+    img = cv2.imread(_IMG)
+    H, W = img.shape[:2]
+    z = np.load(os.path.join(_REPO, "data", "detr", "rfdetr_seg_nano_bus_ref.npz"))
+    ref = rcdl.decode_detr_seg(z["boxes"][None], z["logits"][None], z["masks"][None], W, H)
+    det = rcdl.Engine(_SEG).detr_segmenter(backend="cpu")
+    assert (det.num_queries, det.num_classes, det.mask_size) == (100, 91, (78, 78))
+    got = rcdl.segment_instances(det, img)
+    assert len(got) == len(ref) == 5
+
+    def full(m):
+        a = np.zeros((H, W), bool)
+        a[m.mask_y0:m.mask_y0 + m.mask_h, m.mask_x0:m.mask_x0 + m.mask_w] = np.asarray(m.mask) > 0
+        return a
+
+    for r in ref:
+        g = max(got, key=lambda q: _iou((q.x1, q.y1, q.x2, q.y2), (r.x1, r.y1, r.x2, r.y2)) if q.class_id == r.class_id else -1)
+        assert _iou((g.x1, g.y1, g.x2, g.y2), (r.x1, r.y1, r.x2, r.y2)) > 0.98
+        assert g.score == pytest.approx(r.score, abs=0.02)
+        a, b = full(r), full(g)
+        m = (a & b).sum() / (a | b).sum()
+        print(f"  {rcdl.coco_class_name(r.class_id)}: mask IoU to the float model {m:.4f}")
+        assert m > 0.97
+

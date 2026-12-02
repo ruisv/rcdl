@@ -7,6 +7,13 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Added
+- **`DetrSegmenter`: DETR instance segmentation** (RF-DETR-Seg Nano), on the
+  open NPU backend in fp16: `DetrDetector`'s decode with each query's 78 x 78
+  mask logits resized bilinearly to the image and kept where positive, within
+  its box (`InstanceMask`, as the YOLO segmenters give). Against the float
+  model on 20 COCO images: detections at F1 0.988, masks at a mean IoU of
+  0.994. On an RK3588, one core / three: 209 / 159 ms. Pure:
+  `decode_detr_seg`.
 - **Face recognition with MIT weights** (LVFace-T): the same five-point
   aligned crop through the same `face_recognizer()`, on the open NPU backend
   in fp16, as an alternative to ArcFace R50, whose weights are for

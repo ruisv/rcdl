@@ -3194,6 +3194,73 @@ NB_MODULE(rcdl_py, m) {
       .def_prop_ro("num_queries", [](const PyDetrDetector& p) { return p.task.numQueries(); })
       .def_prop_ro("num_classes", [](const PyDetrDetector& p) { return p.task.numClasses(); });
 
+  m.def(
+      "decode_detr_seg",
+      [](const Contig& boxes, const Contig& logits, const Contig& masks, int img_w, int img_h, float conf_thresh,
+         int max_dets, bool apply_sigmoid, bool coco_category_ids) {
+        if (boxes.ndim() < 2 || boxes.shape(boxes.ndim() - 1) != 4 || logits.ndim() < 2 || masks.ndim() < 3) {
+          throw std::invalid_argument("decode_detr_seg: expected boxes [..., Q, 4], logits [..., Q, C], masks [..., Q, mh, mw]");
+        }
+        const int q = static_cast<int>(boxes.shape(boxes.ndim() - 2));
+        const int c = static_cast<int>(logits.shape(logits.ndim() - 1));
+        const int mh = static_cast<int>(masks.shape(masks.ndim() - 2)), mw = static_cast<int>(masks.shape(masks.ndim() - 1));
+        if (static_cast<int>(logits.shape(logits.ndim() - 2)) != q || static_cast<int>(masks.shape(masks.ndim() - 3)) != q) {
+          throw std::invalid_argument("decode_detr_seg: boxes, logits and masks answer different numbers of queries");
+        }
+        rcdl::DetrConfig cfg;
+        cfg.conf_thresh = conf_thresh;
+        cfg.max_dets = max_dets;
+        cfg.apply_sigmoid = apply_sigmoid;
+        cfg.coco_category_ids = coco_category_ids;
+        return rcdl::decodeDetrSeg(floatData(boxes, "decode_detr_seg"), floatData(logits, "decode_detr_seg"),
+                                   floatData(masks, "decode_detr_seg"), q, c, mh, mw, cfg, img_w, img_h);
+      },
+      "boxes"_a, "logits"_a, "masks"_a, "img_w"_a, "img_h"_a, "conf_thresh"_a = 0.5f, "max_dets"_a = 300,
+      "apply_sigmoid"_a = true, "coco_category_ids"_a = true,
+      "decode_detr with mask logits over the model input: resized bilinearly, kept where positive, within each box");
+
+  using PyDetrSegmenter = StretchTask<rcdl::DetrSegmenter>;
+  nb::class_<PyDetrSegmenter>(m, "DetrSegmenter")
+      .def(
+          "__init__",
+          [](PyDetrSegmenter* self, nb::handle engine_arg, float conf_thresh, int max_dets, bool apply_sigmoid,
+             bool coco_category_ids, const std::string& model_input, const std::string& backend) {
+            rcdl::Engine& engine = engineFrom(engine_arg);
+            rcdl::DetrConfig cfg;
+            cfg.conf_thresh = conf_thresh;
+            cfg.max_dets = max_dets;
+            cfg.apply_sigmoid = apply_sigmoid;
+            cfg.coco_category_ids = coco_category_ids;
+            new (self) PyDetrSegmenter(engine, model_input, backend, cfg);
+          },
+          "engine"_a, "conf_thresh"_a = 0.5f, "max_dets"_a = 300, "apply_sigmoid"_a = true,
+          "coco_category_ids"_a = true, "model_input"_a = "rgb888", "backend"_a = "auto", nb::keep_alive<1, 2>())
+      .def(
+          "process",
+          [](PyDetrSegmenter& p, const Contig& img, int w, int h, const std::string& fmt, int wstride, int hstride) {
+            const rcdl::ImageView v = viewFromArray(img, w, h, fmt, wstride, hstride);
+            nb::gil_scoped_release nogil;
+            p.run(v);
+            return p.task.postprocess(p.last_w, p.last_h);
+          },
+          "image"_a, "w"_a, "h"_a, "fmt"_a = "bgr888", "wstride"_a = 0, "hstride"_a = 0,
+          "Stretch onto the input, infer and decode one frame; boxes and masks in source pixels")
+      .def(
+          "process_frame",
+          [](PyDetrSegmenter& p, const rcdl::VideoFrame& f) {
+            nb::gil_scoped_release nogil;
+            p.run(f.view());
+            return p.task.postprocess(p.last_w, p.last_h);
+          },
+          "frame"_a, "Segment a decoded VideoFrame without copying it out of the VPU's buffer")
+      .def_prop_ro("backend",
+                   [](const PyDetrSegmenter& p) { return std::string(rcdl::backendName(p.last_backend)); })
+      .def_prop_ro("num_queries", [](const PyDetrSegmenter& p) { return p.task.numQueries(); })
+      .def_prop_ro("num_classes", [](const PyDetrSegmenter& p) { return p.task.numClasses(); })
+      .def_prop_ro("mask_size", [](const PyDetrSegmenter& p) {
+        return nb::make_tuple(p.task.maskWidth(), p.task.maskHeight());
+      });
+
   // --- decoded boxes + class scores, then NMS (PicoDet: PP-DocLayout-S) -------------
   m.def(
       "decode_box_scores",

@@ -59,6 +59,8 @@ from rcdl_py import (
     ObbDetection,
     ObbDetector,
     DetrDetector,
+    DetrSegmenter,
+    decode_detr_seg,
     BoxScoreDetector,
     decode_box_scores,
     decode_detr,
@@ -285,6 +287,8 @@ __all__ = [
     "ObbDetection",
     "ObbDetector",
     "DetrDetector",
+    "DetrSegmenter",
+    "decode_detr_seg",
     "BoxScoreDetector",
     "decode_box_scores",
     "detect_boxes",
@@ -786,6 +790,13 @@ class Engine:
         ``backend``.
         """
         return DetrDetector(self._e, **kwargs)
+
+    def detr_segmenter(self, **kwargs) -> DetrSegmenter:
+        """A DetrSegmenter driving this Engine (RF-DETR-Seg: queries with
+        masks, no NMS). Use with :func:`segment_instances`; the keyword
+        arguments are :meth:`detr_detector`'s. Masks are kept within each box.
+        """
+        return DetrSegmenter(self._e, **kwargs)
 
     def box_score_detector(self, **kwargs) -> BoxScoreDetector:
         """A BoxScoreDetector driving this Engine: a dense head decoded in the

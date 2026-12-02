@@ -121,6 +121,10 @@ classes are COCO's category ids (1 = person ... 90, 11 unused);
 `coco_category_ids=True` (the default) returns the 80 contiguous indices every
 other COCO model in RCDL uses. `det.num_queries`, `det.num_classes`,
 `det.backend`; `det.process_frame(frame)` takes a decoded video frame.
+`engine.detr_segmenter()` is the same with instance masks (RF-DETR-Seg):
+use it with `rcdl.segment_instances(seg, img)`; each `InstanceMask` holds the
+mask within its box, from the model's mask logits resized bilinearly and
+kept where positive (pure: `rcdl.decode_detr_seg`).
 D-FINE's 80 classes are already the contiguous indices: create its detector
 with `coco_category_ids=False`. So is document layout analysis
 (PP-DocLayout_plus-L): its 20 class names, in index order, are in

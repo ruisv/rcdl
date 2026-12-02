@@ -58,3 +58,34 @@ def test_decode_limits():
     assert [round(d.score, 3) for d in probs] == [4.0, 3.0, 2.0]  # (already probabilities: as given)
     with pytest.raises(ValueError):
         rcdl.decode_detr(boxes[:, :1], logits, 100, 50)
+
+
+def _bilinear(m, w, h):
+    mh, mw = m.shape
+    ys = np.clip((np.arange(h) + 0.5) * mh / h - 0.5, 0, mh - 1)
+    xs = np.clip((np.arange(w) + 0.5) * mw / w - 0.5, 0, mw - 1)
+    y0, x0 = np.floor(ys).astype(int), np.floor(xs).astype(int)
+    y1, x1 = np.minimum(y0 + 1, mh - 1), np.minimum(x0 + 1, mw - 1)
+    fy, fx = (ys - y0)[:, None], (xs - x0)[None, :]
+    return (m[y0][:, x0] * (1 - fx) + m[y0][:, x1] * fx) * (1 - fy) + (m[y1][:, x0] * (1 - fx) + m[y1][:, x1] * fx) * fy
+
+
+def test_decode_with_masks_matches_numpy():
+    rng = np.random.default_rng(4)
+    Q, C, W, H = 12, 91, 57, 43
+    boxes = np.column_stack([rng.uniform(0.3, 0.7, (Q, 2)), rng.uniform(0.2, 0.6, (Q, 2))]).astype(np.float32)
+    logits = rng.normal(-5, 1, (Q, C)).astype(np.float32)
+    logits[[2, 5, 9], [1, 6, 3]] = 4.0
+    masks = rng.normal(0, 3, (Q, 9, 11)).astype(np.float32)
+    got = rcdl.decode_detr_seg(boxes[None], logits[None], masks[None], W, H)
+    dets = rcdl.decode_detr(boxes[None], logits[None], W, H)
+    assert len(got) == len(dets) == 3
+    for g, d in zip(got, dets):
+        assert (g.class_id, g.score) == (d.class_id, d.score) and (g.x1, g.y2) == (d.x1, d.y2)
+        q = int(np.argmin(np.abs(boxes[:, 0] * W - (d.x1 + d.x2) / 2)))
+        full = _bilinear(masks[q].astype(np.float64), W, H) > 0
+        x0, y0 = int(np.floor(d.x1)), int(np.floor(d.y1))
+        x1, y1 = min(W, int(np.ceil(d.x2))), min(H, int(np.ceil(d.y2)))
+        assert (g.mask_x0, g.mask_y0, g.mask_w, g.mask_h) == (x0, y0, x1 - x0, y1 - y0)
+        mine = np.array(g.mask, np.uint8).reshape(g.mask_h, g.mask_w)
+        assert (mine != full[y0:y1, x0:x1]).sum() <= 1  # (float32 against float64 on a knife edge)
