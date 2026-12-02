@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <string>
 #include <utility>
+#include <memory>
 #include <vector>
 
 #include "rcdl/preproc/geometry.h"
@@ -306,6 +307,12 @@ class FaceRecognizer {
   /// size — for a caller that did the warp itself, or is replaying stored crops.
   std::vector<float> embedAligned(const ImageView& aligned);
 
+  /// Run the model on the crop an affine transform `m` (source pixels to input
+  /// pixels, row-major 2x3) takes from `src`, and return its raw output (a
+  /// unit vector when the config normalises). For crops that are not a face
+  /// alignment: FaceLiveness's widened boxes.
+  std::vector<float> runTransform(const ImageView& src, const float m[6]);
+
   /// Decode the CURRENT contents of the bound output (i.e. after an infer()).
   std::vector<float> postprocess() const;
 
@@ -336,5 +343,55 @@ class FaceRecognizer {
 /// a detector that produced fewer would otherwise align against uninitialised
 /// memory.
 void faceLandmarkArray(const FaceDetection& face, float out[10]);
+
+// ===========================================================================
+// Face liveness (Silent-Face-Anti-Spoofing's MiniFASNet)
+// ===========================================================================
+//
+// Is this a live face or a photo / screen in front of the camera? Each model
+// looks at the face's box widened about its centre (2.7 and 4.0 times for the
+// two released models), resized to 80 x 80 BGR, and gives the probabilities of
+// three classes, class 1 a live face; the models' probabilities are averaged.
+// Passive and single-frame: one model alone is weaker, and neither replaces a
+// challenge (blink, turn) where it matters.
+
+/// Pixel bounds (inclusive) of a liveness crop: the box (x1, y1)-(x2, y2)
+/// widened `scale` times about its centre (at most as far as the frame
+/// allows), then moved inside the frame — Silent-Face-Anti-Spoofing's
+/// CropImage._get_new_box. Pure.
+struct LivenessCrop {
+  int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+};
+LivenessCrop livenessCropBox(int img_w, int img_h, float x1, float y1, float x2, float y2, float scale);
+
+/// The affine (source pixels to input pixels) of resizing the inclusive crop
+/// `c` to out_w x out_h, as cv2.resize samples (pixel centres). Pure.
+void cropResizeTransform(const LivenessCrop& c, int out_w, int out_h, float m[6]);
+
+struct LivenessConfig {
+  float scale_a = 2.7f;  ///< widening for the first model (MiniFASNetV2)
+  float scale_b = 4.0f;  ///< for the second (MiniFASNetV1SE)
+  int live_class = 1;
+};
+
+/// One or two MiniFASNet engines (80 x 80 BGR in, 3 probabilities out).
+class FaceLiveness {
+ public:
+  explicit FaceLiveness(Engine& model_a, Engine* model_b = nullptr, LivenessConfig cfg = {});
+
+  /// Probability that the face in box (x1, y1)-(x2, y2) of `src` is live: the
+  /// models' mean.
+  float score(const ImageView& src, float x1, float y1, float x2, float y2);
+
+  /// Each model's three probabilities for that box (a, then b if present).
+  std::vector<std::vector<float>> probabilities(const ImageView& src, float x1, float y1, float x2, float y2);
+
+  const LivenessConfig& config() const noexcept { return cfg_; }
+
+ private:
+  LivenessConfig cfg_;
+  FaceRecognizer a_;
+  std::unique_ptr<FaceRecognizer> b_;
+};
 
 }  // namespace rcdl

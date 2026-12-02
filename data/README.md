@@ -82,3 +82,11 @@ float acoustic model's mel with the decoder noise off, which
 `SpeakerEmbedder`'s own front-end features, windowed and averaged as it does.
 `tests/test_speaker_board_py.py` checks the NPU build against them.
 
+## face/ — liveness reference
+
+`minifasnet_ref.npz` (`boxes`, `probs_a`, `probs_b`): the two faces RetinaFace
+finds in `images/zidane.jpg`, and the float MiniFASNet V2 (2.7x) and V1SE (4.0x)
+ONNX models' class probabilities for their crops, cut by the original rule and
+resized with cv2.resize. `tests/test_liveness_board_py.py` checks the NPU builds
+against them.
+

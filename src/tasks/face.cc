@@ -628,6 +628,14 @@ void FaceRecognizer::feed(const ImageView& src, const float m[6]) {
   }
 }
 
+std::vector<float> FaceRecognizer::runTransform(const ImageView& src, const float m[6]) {
+  RCDL_REQUIRE(m != nullptr, "FaceRecognizer: null transform");
+  std::copy(m, m + 6, last_m_.begin());
+  feed(src, m);
+  engine_.infer();
+  return postprocess();
+}
+
 std::vector<float> FaceRecognizer::embed(const ImageView& src, const float landmarks[10]) {
   RCDL_REQUIRE(landmarks != nullptr, "FaceRecognizer: null landmarks");
   float m[6];
@@ -657,6 +665,63 @@ std::vector<float> FaceRecognizer::postprocess() const {
   const float* v = outputAsFloat(engine_, out_idx_, scratch, shape);
   if (!cfg_.normalize) return std::vector<float>(v, v + dim_);
   return normalizeEmbedding(v, dim_);
+}
+
+LivenessCrop livenessCropBox(int img_w, int img_h, float x1, float y1, float x2, float y2, float scale) {
+  const float bw = std::max(1.0f, x2 - x1), bh = std::max(1.0f, y2 - y1);
+  scale = std::min({(img_h - 1) / bh, (img_w - 1) / bw, scale});
+  const float w = bw * scale, h = bh * scale, cx = x1 + bw / 2, cy = y1 + bh / 2;
+  float l = cx - w / 2, t = cy - h / 2, r = cx + w / 2, b = cy + h / 2;
+  if (l < 0) { r -= l; l = 0; }
+  if (t < 0) { b -= t; t = 0; }
+  if (r > img_w - 1) { l -= r - img_w + 1; r = static_cast<float>(img_w - 1); }
+  if (b > img_h - 1) { t -= b - img_h + 1; b = static_cast<float>(img_h - 1); }
+  return {static_cast<int>(l), static_cast<int>(t), static_cast<int>(r), static_cast<int>(b)};
+}
+
+void cropResizeTransform(const LivenessCrop& c, int out_w, int out_h, float m[6]) {
+  const float sx = static_cast<float>(out_w) / static_cast<float>(c.x1 - c.x0 + 1);
+  const float sy = static_cast<float>(out_h) / static_cast<float>(c.y1 - c.y0 + 1);
+  m[0] = sx; m[1] = 0; m[2] = -c.x0 * sx;
+  m[3] = 0; m[4] = sy; m[5] = -c.y0 * sy;
+}
+
+namespace {
+FaceRecogConfig livenessInput() {
+  FaceRecogConfig c;
+  c.model_input = PixelFormat::BGR888;  // (MiniFASNet was trained on OpenCV's BGR)
+  c.normalize = false;
+  return c;
+}
+}  // namespace
+
+FaceLiveness::FaceLiveness(Engine& model_a, Engine* model_b, LivenessConfig cfg)
+    : cfg_(cfg), a_(model_a, livenessInput()) {
+  if (model_b != nullptr) b_ = std::make_unique<FaceRecognizer>(*model_b, livenessInput());
+  RCDL_REQUIRE(a_.dim() > cfg_.live_class && (!b_ || b_->dim() > cfg_.live_class),
+               "FaceLiveness: the models must give a probability for each class");
+}
+
+std::vector<std::vector<float>> FaceLiveness::probabilities(const ImageView& src, float x1, float y1, float x2,
+                                                            float y2) {
+  std::vector<std::vector<float>> out;
+  float m[6];
+  cropResizeTransform(livenessCropBox(src.width, src.height, x1, y1, x2, y2, cfg_.scale_a), a_.inputWidth(),
+                      a_.inputHeight(), m);
+  out.push_back(a_.runTransform(src, m));
+  if (b_) {
+    cropResizeTransform(livenessCropBox(src.width, src.height, x1, y1, x2, y2, cfg_.scale_b), b_->inputWidth(),
+                        b_->inputHeight(), m);
+    out.push_back(b_->runTransform(src, m));
+  }
+  return out;
+}
+
+float FaceLiveness::score(const ImageView& src, float x1, float y1, float x2, float y2) {
+  const auto p = probabilities(src, x1, y1, x2, y2);
+  float s = 0.0f;
+  for (const auto& v : p) s += v[static_cast<std::size_t>(cfg_.live_class)];
+  return s / static_cast<float>(p.size());
 }
 
 }  // namespace rcdl

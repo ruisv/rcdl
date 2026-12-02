@@ -42,7 +42,9 @@ from rcdl_py import (
     FaceDetection,
     FaceDetector,
     FaceHeadLayout,
+    FaceLiveness,
     FaceRecognizer,
+    LivenessConfig,
     FeatureExtractor,
     FeatureSet,
     ImageEmbedder,
@@ -303,6 +305,12 @@ __all__ = [
     "FaceDetector",
     "FaceHeadLayout",
     "FaceRecognizer",
+    "FaceLiveness",
+    "LivenessConfig",
+    "liveness_crop_box",
+    "crop_resize_transform",
+    "liveness_score",
+    "liveness_probabilities",
     "embed_face",
     "decode_faces",
     "arcface_template",
@@ -1056,6 +1064,26 @@ def embed_face(recognizer: FaceRecognizer, img, landmarks, fmt: str = "bgr888") 
     """
     flat, w, h = _as_buffer(img, fmt)
     return recognizer.embed(flat, w, h, fmt, np.ascontiguousarray(landmarks, np.float32))
+
+
+liveness_crop_box = rcdl_py.liveness_crop_box
+crop_resize_transform = rcdl_py.crop_resize_transform
+
+
+def liveness_score(liveness: FaceLiveness, img, box, fmt: str = "bgr888") -> float:
+    """Probability that the face in ``box`` (x1, y1, x2, y2 in source pixels, a
+    FaceDetector box) is a live person and not a photo or a screen: the
+    MiniFASNet models' mean probability of their live class."""
+    flat, w, h = _as_buffer(img, fmt)
+    x1, y1, x2, y2 = (float(v) for v in box)
+    return liveness.score(flat, w, h, fmt, x1, y1, x2, y2)
+
+
+def liveness_probabilities(liveness: FaceLiveness, img, box, fmt: str = "bgr888"):
+    """Each MiniFASNet model's three class probabilities for ``box`` (class 1: live)."""
+    flat, w, h = _as_buffer(img, fmt)
+    x1, y1, x2, y2 = (float(v) for v in box)
+    return [np.asarray(p, np.float32) for p in liveness.probabilities(flat, w, h, fmt, x1, y1, x2, y2)]
 
 
 def detect_faces(detector: FaceDetector, img, fmt: str = "bgr888"):

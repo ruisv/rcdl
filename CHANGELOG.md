@@ -896,6 +896,12 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   MobileSAM's encoder: cosine to the float model 0.99888 → 0.99991, two
   more operations per activation.
 
+- **`FaceLiveness`: is it a live face or a photo?** (MiniFASNet V2 and V1SE,
+  Silent-Face-Anti-Spoofing), on the open NPU backend in fp16, about 1.2 ms
+  a model: each sees the face box widened 2.7x / 4.0x as the original
+  crops it, the two live probabilities averaged. Against the float models on
+  the faces in `zidane.jpg`, every probability within 0.004.
+  `FaceRecognizer.run_transform` runs a model on any affine crop.
 - **`SpeakerEmbedder`: who is speaking** (CAM++ zh-en, 3D-Speaker), on the
   open NPU backend in fp16: 16 kHz audio to a unit 192-d voice embedding,
   compared by dot product. A 3 s window: shorter audio is repeated to fill

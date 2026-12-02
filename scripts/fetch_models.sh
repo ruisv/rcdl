@@ -202,6 +202,11 @@ REGISTRY=(
   # CAM++ zh-en speaker embedding (3D-Speaker, Apache-2.0; sherpa-onnx's export):
   # an OPEN NPU BACKEND build, fp16, 300 frames (3 s) -> 192-d. SpeakerEmbedder.
   "campplus_zh_en_300_fp16.rnpu|convert|speaker/campplus_zh_en_300_fp16.rnpu"
+  # MiniFASNet face liveness (Silent-Face-Anti-Spoofing, Apache-2.0): two OPEN NPU
+  # BACKEND builds, fp16, 80x80 BGR -> 3 class probabilities (1: live). V2 sees
+  # the face box widened 2.7x, V1SE 4.0x; FaceLiveness averages them.
+  "minifasnet_v2_80_fp16.rnpu|convert|liveness/minifasnet_v2_80_fp16.rnpu"
+  "minifasnet_v1se_80_fp16.rnpu|convert|liveness/minifasnet_v1se_80_fp16.rnpu"
   # Matcha-TTS (zh-en) acoustic model: encoder + duration predictor (128
   # tokens) and the flow-matching decoder (512 frames). The embedding lookup is
   # a CPU table; tokens.txt and lexicon.txt are sherpa-onnx's, unchanged.

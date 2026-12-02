@@ -3502,6 +3502,21 @@ NB_MODULE(rcdl_py, m) {
           "Warp the five landmarks onto the ArcFace template and embed — the entry point to "
           "prefer, because it owns the conventions the warp has to respect")
       .def(
+          "run_transform",
+          [](rcdl::FaceRecognizer& r, const Contig& img, int w, int h, const std::string& fmt,
+             const std::vector<float>& m) {
+            if (m.size() != 6) throw std::invalid_argument("run_transform: m must have 6 values (2x3)");
+            const rcdl::ImageView v = viewFromArray(img, w, h, fmt, 0, 0);
+            std::vector<float> e;
+            {
+              nb::gil_scoped_release nogil;
+              e = r.runTransform(v, m.data());
+            }
+            return ownedArray<float>(e.data(), {e.size()});
+          },
+          "image"_a, "w"_a, "h"_a, "fmt"_a, "m"_a,
+          "Run the model on the crop the 2x3 affine m (source to input pixels) takes; raw output")
+      .def(
           "embed_aligned",
           [](rcdl::FaceRecognizer& r, const Contig& img, int w, int h, const std::string& fmt) {
             const rcdl::ImageView v = viewFromArray(img, w, h, fmt, 0, 0);
@@ -4554,6 +4569,61 @@ NB_MODULE(rcdl_py, m) {
       .def_prop_ro("dim", &rcdl::SpeakerEmbedder::dim)
       .def_prop_ro("window_frames", &rcdl::SpeakerEmbedder::windowFrames)
       .def_prop_ro("window_seconds", &rcdl::SpeakerEmbedder::windowSeconds);
+
+  m.def(
+      "liveness_crop_box",
+      [](int img_w, int img_h, float x1, float y1, float x2, float y2, float scale) {
+        const rcdl::LivenessCrop c = rcdl::livenessCropBox(img_w, img_h, x1, y1, x2, y2, scale);
+        return nb::make_tuple(c.x0, c.y0, c.x1, c.y1);
+      },
+      "img_w"_a, "img_h"_a, "x1"_a, "y1"_a, "x2"_a, "y2"_a, "scale"_a,
+      "Inclusive (x0, y0, x1, y1) of the box widened `scale` times and moved inside the frame.");
+  m.def(
+      "crop_resize_transform",
+      [](int x0, int y0, int x1, int y1, int out_w, int out_h) {
+        float m6[6];
+        rcdl::cropResizeTransform(rcdl::LivenessCrop{x0, y0, x1, y1}, out_w, out_h, m6);
+        return std::vector<float>(m6, m6 + 6);
+      },
+      "x0"_a, "y0"_a, "x1"_a, "y1"_a, "out_w"_a, "out_h"_a,
+      "The 2x3 affine of resizing the inclusive crop to out_w x out_h (cv2.resize's sampling).");
+  nb::class_<rcdl::LivenessConfig>(m, "LivenessConfig")
+      .def(nb::init<>())
+      .def_rw("scale_a", &rcdl::LivenessConfig::scale_a)
+      .def_rw("scale_b", &rcdl::LivenessConfig::scale_b)
+      .def_rw("live_class", &rcdl::LivenessConfig::live_class);
+  nb::class_<rcdl::FaceLiveness>(m, "FaceLiveness")
+      .def(
+          "__init__",
+          [](rcdl::FaceLiveness* self, nb::handle a, nb::handle b, const rcdl::LivenessConfig& cfg) {
+            new (self) rcdl::FaceLiveness(engineFrom(a), b.is_none() ? nullptr : &engineFrom(b), cfg);
+          },
+          "model_a"_a, "model_b"_a = nb::none(), "config"_a = rcdl::LivenessConfig{}, nb::keep_alive<1, 2>(),
+          nb::keep_alive<1, 3>())
+      .def(
+          "score",
+          [](rcdl::FaceLiveness& l, const Contig& img, int w, int h, const std::string& fmt, float x1, float y1,
+             float x2, float y2) {
+            const rcdl::ImageView v = viewFromArray(img, w, h, fmt, 0, 0);
+            nb::gil_scoped_release nogil;
+            return l.score(v, x1, y1, x2, y2);
+          },
+          "image"_a, "w"_a, "h"_a, "fmt"_a, "x1"_a, "y1"_a, "x2"_a, "y2"_a,
+          "Probability that the face in the box is live (the models' mean).")
+      .def(
+          "probabilities",
+          [](rcdl::FaceLiveness& l, const Contig& img, int w, int h, const std::string& fmt, float x1, float y1,
+             float x2, float y2) {
+            const rcdl::ImageView v = viewFromArray(img, w, h, fmt, 0, 0);
+            std::vector<std::vector<float>> p;
+            {
+              nb::gil_scoped_release nogil;
+              p = l.probabilities(v, x1, y1, x2, y2);
+            }
+            return p;
+          },
+          "image"_a, "w"_a, "h"_a, "fmt"_a, "x1"_a, "y1"_a, "x2"_a, "y2"_a,
+          "Each model's three class probabilities for the box.");
 
   m.def("to_pinyin", &rcdl::toPinyin, "text"_a,
         "Toneless pinyin of a UTF-8 string, one token per syllable.");

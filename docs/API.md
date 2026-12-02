@@ -626,6 +626,16 @@ silently, on features that are merely similar.
   (drops `<specials>`, glues `@@` pieces, spaces Latin words).
 - **`AsrResult`** — `text`, `token_ids`, `feature_frames`, `truncated`.
 - **`ParaformerConfig`** — `fbank`, `lfr_m`, `lfr_n`, `cif`.
+- **`FaceLiveness(model_a, model_b=None, config=None)`** — passive face
+  liveness (MiniFASNet V2 and V1SE, open NPU backend): is the face a live
+  person or a photo / screen? `liveness_score(liveness, img, box)` gives the
+  models' mean probability of their live class for a FaceDetector box
+  (x1, y1, x2, y2); `liveness_probabilities` each model's three. Each model
+  sees the box widened about its centre (`config.scale_a` 2.7, `scale_b` 4.0)
+  and moved inside the frame, resized to 80 × 80 BGR. One frame and no
+  challenge: pair it with a blink or a head turn where spoofing matters.
+  `liveness_crop_box` and `crop_resize_transform` are its pure steps;
+  `FaceRecognizer.run_transform(img, w, h, fmt, m)` runs any such crop.
 - **`SpeakerEmbedder(model, config=None)`** — CAM++, one model (open NPU
   backend). `SpeakerEmbedder.from_file(model)`; `.embed(pcm)` gives a unit
   embedding of `.dim` values: the dot product of two is their cosine, high for
