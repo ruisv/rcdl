@@ -191,6 +191,14 @@ REGISTRY=(
   "paraformer_decoder_fp16_rk3588.rknn|hf|ruisv/rcdl-paraformer|a7a62c578a7f8468c830863e20ff7d23bb478a602474b59cad5372e3ae44e50e"
   "paraformer_tokens_8404.json|hf|ruisv/rcdl-paraformer|2b20c2b12572d682afff84ce1c8d560f67b8b32a4c1f21567411d141ed352127"
   "paraformer_am.mvn|hf|ruisv/rcdl-paraformer|29b3c740a2c0cfc6b308126d31d7f265fa2be74f3bb095cd2f143ea970896ae5"
+  # SenseVoice-Small (zh / en / yue / ja / ko, with language, emotion and event
+  # tags): an OPEN NPU BACKEND build (.rnpu, no .rknn), fp16, 166 LFR rows (about
+  # 10 s), compiled from sherpa-onnx's export with --fix-input x_length=166.
+  # tokens.txt is the export's; the am.mvn comes from its metadata
+  # (scripts/sensevoice_mvn.py). FunASR Model License (attribution).
+  "sensevoice_small_166_fp16.rnpu|convert|sensevoice/sensevoice_small_166_fp16.rnpu"
+  "sensevoice_tokens.txt|convert|sensevoice/sensevoice_tokens.txt"
+  "sensevoice_am.mvn|convert|sensevoice/sensevoice_am.mvn"
   # Matcha-TTS (zh-en) acoustic model: encoder + duration predictor (128
   # tokens) and the flow-matching decoder (512 frames). The embedding lookup is
   # a CPU table; tokens.txt and lexicon.txt are sherpa-onnx's, unchanged.

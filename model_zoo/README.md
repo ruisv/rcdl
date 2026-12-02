@@ -63,6 +63,7 @@ published: silence is not permission.
 | what you may do with the `.rknn` | models | published |
 |---|---|---|
 | **Redistribute, including commercially** | PP-OCR v4/v5/v6 (Apache-2.0 on code and every model card) · Depth-Anything-V2 **Small** (Apache-2.0 on code and weights) · SigLIP base/16 (Apache-2.0) · XFeat (weights committed in the Apache-2.0 repo) · Real-ESRGAN Compact (BSD-3-Clause, weights released by the copyright holder) · Silero VAD v6.2.3 (MIT on code and weights) · Paraformer-large (FunASR Model License: use, modify and share, keeping the source, authors and model name) | yes |
+| **Redistribute, with attribution, not yet published** | SenseVoice-Small (FunASR Model License, as Paraformer: keep the source, authors and model name) | not yet |
 | **Redistributable, with one thing worth checking** | Matcha-TTS zh-en and its Vocos vocoder: the cards declare Apache-2.0, but the training data is undisclosed, and the author's earlier zh-en model was trained with a recipe built on the Baker corpus (BZNSYP, non-commercial). Check before a commercial build | yes |
 | **Redistribute under copyleft** | YOLOv8n, YOLO11n, YOLO26n and their seg / pose / obb / cls variants (Ultralytics, **AGPL-3.0**): software that ships them falls under AGPL-3.0; a closed or commercial product needs Ultralytics' Enterprise licence | yes |
 | **Not yet checked to the end** | RTMW-s (Apache-2.0, trained on a mix of datasets) · RetinaFace (MIT code, trained on WIDER FACE) · ResNet-18 (ImageNet) | not yet |
@@ -79,7 +80,9 @@ the weights and the compiled files.
 ## Speech models
 
 Voice activity, Paraformer recognition and Matcha + Vocos synthesis are
-published above. The wake-word model is not: its licence is unresolved. How to
+published above. SenseVoice-Small (multilingual recognition with language,
+emotion and audio-event tags) runs on the open NPU backend only (`.rnpu`) and is
+not published yet. The wake-word model is not: its licence is unresolved. How to
 build every speech graph for RK3588, the wake word included, and the four things
 a clean conversion gets wrong there, is in [`speech/`](speech/).
 

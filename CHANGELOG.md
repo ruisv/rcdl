@@ -896,6 +896,16 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   MobileSAM's encoder: cosine to the float model 0.99888 → 0.99991, two
   more operations per activation.
 
+- **`SenseVoiceAsr`: multilingual speech recognition with language, emotion
+  and audio-event tags** (SenseVoice-Small: Chinese, English, Cantonese,
+  Japanese, Korean), on the open NPU backend in fp16. One model and CTC on
+  the CPU: the Paraformer front end (fbank, LFR 7/6, CMVN), `language` and
+  `itn` chosen per call, about 10 s per call (segment longer audio with a VAD).
+  On the four AISHELL-1 clips in `data/audio` it transcribes every character
+  (about 370 ms a clip); every frame's argmax is the float model's.
+  `scripts/sensevoice_mvn.py` writes the `am.mvn` from the export's metadata;
+  `ctc_collapse`, `sentencepiece_text` and `sensevoice_tags` are the pure steps.
+
 ### Fixed
 - **Open NPU backend: graphs of published models that broke the compiler or
   the runtime** (each now with a test against onnxruntime):

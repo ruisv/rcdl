@@ -473,6 +473,7 @@ playing to a speaker stay in your code.
 | `KeywordSpotter` | listens for the wake word, all the time | streaming encoder, one 160 ms chunk per call | fbank, decoder + joiner, keyword search |
 | `VadSegmenter` (`SileroVad`) | after the wake word, cuts out one whole utterance | Silero, one 32 ms chunk per call | STFT magnitude, segmenting |
 | `ParaformerAsr` | utterance → Chinese text | encoder, predictor, decoder | fbank + LFR + CMVN, CIF, argmax |
+| `SenseVoiceAsr` | recording → text in zh / en / yue / ja / ko, with language, emotion and event tags | one model (open NPU backend) | fbank + LFR + CMVN, CTC |
 | `CommandMatcher` | text → one of your commands, or "not a command" | — | pinyin edit distance |
 | `TextToSpeech` | reply text → speech | Matcha encoder + decoder, Vocos | text front end, length regulation, iSTFT |
 
@@ -624,6 +625,16 @@ silently, on features that are merely similar.
   (drops `<specials>`, glues `@@` pieces, spaces Latin words).
 - **`AsrResult`** — `text`, `token_ids`, `feature_frames`, `truncated`.
 - **`ParaformerConfig`** — `fbank`, `lfr_m`, `lfr_n`, `cif`.
+- **`SenseVoiceAsr(model, vocab, cmvn, config=None)`** — SenseVoice-Small, one
+  model (open NPU backend, `.rnpu`), CTC decoding on the CPU.
+  `SenseVoiceAsr.from_files(model, tokens, cmvn)` takes the compiled model, the
+  export's `tokens.txt` and an `am.mvn` (`scripts/sensevoice_mvn.py` writes it
+  from the export's metadata). `transcribe(pcm, language="auto", itn=True)`
+  returns a `SenseVoiceResult`: `text`, `language`, `emotion`, `event`,
+  `token_ids`, `feature_frames`, `truncated`. `language` is "auto", "zh", "en",
+  "yue", "ja" or "ko"; `itn` adds punctuation and written-form numbers. The
+  registered build holds about 10 s: segment longer audio with a VAD. The pure
+  steps are `ctc_collapse`, `sentencepiece_text` and `sensevoice_tags`.
 - **`ParaformerAsr(encoder, predictor, decoder, vocab, cmvn, config=None)`** —
   three `Engine`s; also `ParaformerAsr.from_files(encoder, predictor, decoder,
   tokens, cmvn, config=None)`. `.transcribe(pcm)`,

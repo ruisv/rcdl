@@ -372,6 +372,12 @@ __all__ = [
     "AsrResult",
     "ParaformerConfig",
     "ParaformerAsr",
+    "ctc_collapse",
+    "sentencepiece_text",
+    "sensevoice_tags",
+    "SenseVoiceResult",
+    "SenseVoiceConfig",
+    "SenseVoiceAsr",
     "to_pinyin",
     "CommandMatch",
     "CommandMatcher",
@@ -1122,6 +1128,11 @@ argmax_tokens = rcdl_py.argmax_tokens
 tokens_to_text = rcdl_py.tokens_to_text
 AsrResult = rcdl_py.AsrResult
 ParaformerConfig = rcdl_py.ParaformerConfig
+SenseVoiceConfig = rcdl_py.SenseVoiceConfig
+SenseVoiceResult = rcdl_py.SenseVoiceResult
+ctc_collapse = rcdl_py.ctc_collapse
+sentencepiece_text = rcdl_py.sentencepiece_text
+sensevoice_tags = rcdl_py.sensevoice_tags
 to_pinyin = rcdl_py.to_pinyin
 CommandMatch = rcdl_py.CommandMatch
 CommandMatcher = rcdl_py.CommandMatcher
@@ -1146,6 +1157,53 @@ def scale_silence(pcm, sample_rate: int, scale: float, min_pause_s: float = 0.2,
     ``scale`` of its length — sherpa-onnx's silence_scale. float32 PCM in and out."""
     return rcdl_py.scale_silence(np.ascontiguousarray(pcm, dtype=np.float32).reshape(-1),
                                  sample_rate, scale, min_pause_s, level)
+
+
+class SenseVoiceAsr:
+    """Multilingual speech recognition with language, emotion and audio-event
+    tags (SenseVoice-Small: zh, en, yue, ja, ko): one 16 kHz recording in,
+    text out, one forward pass, CTC decoding on the CPU.
+
+    The build has a fixed window (:attr:`max_seconds`); a longer recording is
+    truncated and flagged on the result, so segment it with a VAD first. PCM
+    must be 16 kHz mono float in [-1, 1] (or int16)."""
+
+    def __init__(self, model: "Engine", vocab, cmvn: "Cmvn", config: "SenseVoiceConfig | None" = None):
+        self.model = model
+        self.config = config if config is not None else SenseVoiceConfig()
+        self._a = rcdl_py.SenseVoiceAsr(model._e, list(vocab), cmvn, self.config)
+
+    @classmethod
+    def from_files(cls, model: str, tokens: str, cmvn: str,
+                   config: "SenseVoiceConfig | None" = None) -> "SenseVoiceAsr":
+        """Build from the compiled model's path, its ``tokens.txt`` and an ``am.mvn``
+        (``scripts/sensevoice_mvn.py`` writes one from the ONNX model's metadata)."""
+        return cls(Engine(model), load_token_list(tokens), load_kaldi_cmvn(cmvn), config)
+
+    def transcribe(self, pcm: np.ndarray, language: str = "auto", itn: bool = True) -> "SenseVoiceResult":
+        """Mono 16 kHz PCM -> SenseVoiceResult. ``language``: "auto", "zh", "en",
+        "yue", "ja" or "ko"; ``itn``: punctuation and written-form numbers."""
+        return self._a.transcribe(_as_float_pcm(pcm), language, itn)
+
+    def transcribe_features(self, feats: np.ndarray, language: str = "auto", itn: bool = True) -> "SenseVoiceResult":
+        """(frames, feature_dim) LFR + CMVN features -> SenseVoiceResult."""
+        return self._a.transcribe_features(np.ascontiguousarray(feats, dtype=np.float32), language, itn)
+
+    def features(self, pcm: np.ndarray) -> np.ndarray:
+        """The front end only: PCM -> (frames, feature_dim) normalised features."""
+        return self._a.features(_as_float_pcm(pcm))
+
+    @property
+    def max_frames(self) -> int:
+        return self._a.max_frames
+
+    @property
+    def max_seconds(self) -> float:
+        return self._a.max_seconds
+
+    @property
+    def feature_dim(self) -> int:
+        return self._a.feature_dim
 
 
 class ParaformerAsr:

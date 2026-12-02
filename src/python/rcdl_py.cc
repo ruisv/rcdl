@@ -4441,6 +4441,74 @@ NB_MODULE(rcdl_py, m) {
       .def_prop_ro("vocab_size", &rcdl::ParaformerAsr::vocabSize)
       .def_prop_ro("config", &rcdl::ParaformerAsr::config);
 
+  m.def("ctc_collapse", &rcdl::ctcCollapse, "ids"_a, "blank"_a = 0,
+        "CTC greedy decoding of per-row argmax ids: repeats collapsed, blank dropped.");
+  m.def("sentencepiece_text", &rcdl::sentencePieceText, "ids"_a, "vocab"_a,
+        "SentencePiece pieces to text: U+2581 starts a word, <specials> dropped.");
+  nb::class_<rcdl::SenseVoiceResult>(m, "SenseVoiceResult")
+      .def(nb::init<>())
+      .def_ro("text", &rcdl::SenseVoiceResult::text)
+      .def_ro("language", &rcdl::SenseVoiceResult::language)
+      .def_ro("emotion", &rcdl::SenseVoiceResult::emotion)
+      .def_ro("event", &rcdl::SenseVoiceResult::event)
+      .def_ro("token_ids", &rcdl::SenseVoiceResult::token_ids)
+      .def_ro("feature_frames", &rcdl::SenseVoiceResult::feature_frames)
+      .def_ro("truncated", &rcdl::SenseVoiceResult::truncated)
+      .def("__repr__", [](const rcdl::SenseVoiceResult& r) {
+        return "SenseVoiceResult(text='" + r.text + "', language=" + r.language + ", emotion=" + r.emotion +
+               ", event=" + r.event + (r.truncated ? ", truncated" : "") + ")";
+      });
+  m.def(
+      "sensevoice_tags",
+      [](const std::vector<int>& ids, const std::vector<std::string>& vocab) {
+        rcdl::SenseVoiceResult r;
+        std::vector<int> rest = rcdl::senseVoiceTags(ids, vocab, r);
+        return nb::make_tuple(r.language, r.emotion, r.event, rest);
+      },
+      "ids"_a, "vocab"_a, "The leading <|...|> tags: (language, emotion, event, the ids after them).");
+  nb::class_<rcdl::SenseVoiceConfig>(m, "SenseVoiceConfig")
+      .def(nb::init<>())
+      .def_rw("fbank", &rcdl::SenseVoiceConfig::fbank)
+      .def_rw("lfr_m", &rcdl::SenseVoiceConfig::lfr_m)
+      .def_rw("lfr_n", &rcdl::SenseVoiceConfig::lfr_n);
+  nb::class_<rcdl::SenseVoiceAsr>(m, "SenseVoiceAsr")
+      .def(nb::init<rcdl::Engine&, std::vector<std::string>, rcdl::Cmvn, rcdl::SenseVoiceConfig>(), "model"_a,
+           "vocab"_a, "cmvn"_a, "config"_a = rcdl::SenseVoiceConfig{}, nb::keep_alive<1, 2>())
+      .def(
+          "transcribe",
+          [](rcdl::SenseVoiceAsr& self, nb::ndarray<const float, nb::ndim<1>, nb::c_contig> pcm,
+             const std::string& language, bool itn) {
+            nb::gil_scoped_release rel;
+            return self.transcribe(pcm.data(), pcm.shape(0), language, itn);
+          },
+          "pcm"_a, "language"_a = "auto", "itn"_a = true, "One mono 16 kHz float recording -> SenseVoiceResult.")
+      .def(
+          "transcribe_features",
+          [](rcdl::SenseVoiceAsr& self, nb::ndarray<const float, nb::ndim<2>, nb::c_contig> f,
+             const std::string& language, bool itn) {
+            if (static_cast<int>(f.shape(1)) != self.featureDim())
+              throw std::invalid_argument("transcribe_features: feature dim does not match the model");
+            nb::gil_scoped_release rel;
+            return self.transcribeFeatures(f.data(), static_cast<int>(f.shape(0)), language, itn);
+          },
+          "feats"_a, "language"_a = "auto", "itn"_a = true, "(frames, feature_dim) LFR+CMVN features -> SenseVoiceResult.")
+      .def(
+          "features",
+          [](rcdl::SenseVoiceAsr& self, nb::ndarray<const float, nb::ndim<1>, nb::c_contig> pcm) {
+            std::vector<float> out;
+            int n;
+            {
+              nb::gil_scoped_release rel;
+              n = self.features(pcm.data(), pcm.shape(0), out);
+            }
+            return toNumpy(std::move(out), {static_cast<size_t>(n), static_cast<size_t>(self.featureDim())});
+          },
+          "pcm"_a, "Front end only: PCM -> (frames, feature_dim) normalised features.")
+      .def_prop_ro("max_frames", &rcdl::SenseVoiceAsr::maxFrames)
+      .def_prop_ro("max_seconds", &rcdl::SenseVoiceAsr::maxSeconds)
+      .def_prop_ro("feature_dim", &rcdl::SenseVoiceAsr::featureDim)
+      .def_prop_ro("vocab_size", &rcdl::SenseVoiceAsr::vocabSize);
+
   m.def("to_pinyin", &rcdl::toPinyin, "text"_a,
         "Toneless pinyin of a UTF-8 string, one token per syllable.");
   nb::class_<rcdl::CommandMatch>(m, "CommandMatch")

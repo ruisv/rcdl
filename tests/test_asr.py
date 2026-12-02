@@ -246,3 +246,40 @@ def test_load_token_list_bom_and_bad_surrogates(tmp_path):
         j.write_text(bad, encoding="utf-8")
         with pytest.raises(Exception, match="surrogate"):
             rcdl.load_token_list(str(j))
+
+
+# --- SenseVoice: CTC and its tags ------------------------------------------------------------------
+
+def _ctc_reference(ids, blank=0):
+    out, prev = [], None
+    for i in ids:
+        if i != prev and i != blank:
+            out.append(i)
+        prev = i
+    return out
+
+
+@pytest.mark.parametrize("seed", [0, 1, 2])
+def test_ctc_collapse_matches_reference(seed):
+    ids = np.random.default_rng(seed).integers(0, 5, 200).tolist()
+    assert rcdl.ctc_collapse(ids) == _ctc_reference(ids)
+    assert rcdl.ctc_collapse(ids, blank=3) == _ctc_reference(ids, 3)
+    assert rcdl.ctc_collapse([]) == []
+    assert rcdl.ctc_collapse([2, 0, 2, 2, 0, 0, 2]) == [2, 2, 2]  # (a blank between repeats keeps them)
+
+
+def test_sentencepiece_text_joins_words():
+    vocab = ["<unk>", "<s>", "</s>", "▁the", "▁cat", "s", "▁sat", "<|en|>", "你", "好", "."]
+    assert rcdl.sentencepiece_text([7, 3, 4, 5, 6, 10], vocab) == "the cats sat."
+    assert rcdl.sentencepiece_text([8, 9], vocab) == "你好"
+    assert rcdl.sentencepiece_text([0, 1, 2], vocab) == ""
+
+
+def test_sensevoice_tags_are_read_and_removed():
+    vocab = ["<blank>", "<|zh|>", "<|NEUTRAL|>", "<|Speech|>", "<|withitn|>", "你", "<|en|>", "<|HAPPY|>",
+             "<|BGM|>", "<|woitn|>", "▁hi"]
+    lang, emo, ev, rest = rcdl.sensevoice_tags([1, 2, 3, 4, 5], vocab)
+    assert (lang, emo, ev, rest) == ("zh", "NEUTRAL", "Speech", [5])
+    lang, emo, ev, rest = rcdl.sensevoice_tags([6, 7, 8, 9, 10], vocab)
+    assert (lang, emo, ev, rest) == ("en", "HAPPY", "BGM", [10])
+    assert rcdl.sensevoice_tags([5, 1], vocab)[3] == [5, 1]  # (tags only at the start)

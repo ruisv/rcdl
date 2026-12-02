@@ -402,4 +402,156 @@ AsrResult ParaformerAsr::transcribeFeatures(const float* feats, int frames) {
   return r;
 }
 
+// ---------------------------------------------------------------------------
+// SenseVoice
+// ---------------------------------------------------------------------------
+
+std::vector<int> ctcCollapse(const std::vector<int>& ids, int blank) {
+  std::vector<int> out;
+  int prev = -1;
+  for (int id : ids) {
+    if (id != prev && id != blank) out.push_back(id);
+    prev = id;
+  }
+  return out;
+}
+
+std::string sentencePieceText(const std::vector<int>& ids, const std::vector<std::string>& vocab) {
+  static const std::string kWordStart = "\xE2\x96\x81";  // U+2581
+  std::string t;
+  for (int id : ids) {
+    if (id < 0 || id >= static_cast<int>(vocab.size())) continue;
+    const std::string& p = vocab[static_cast<std::size_t>(id)];
+    if (p.size() >= 2 && p.front() == '<' && p.back() == '>') continue;  // <unk>, <|zh|>, ...
+    for (std::size_t k = 0; k < p.size();) {
+      if (p.compare(k, kWordStart.size(), kWordStart) == 0) {
+        t += ' ';
+        k += kWordStart.size();
+      } else {
+        t += p[k++];
+      }
+    }
+  }
+  const std::size_t a = t.find_first_not_of(' '), b = t.find_last_not_of(' ');
+  return a == std::string::npos ? std::string() : t.substr(a, b - a + 1);
+}
+
+std::vector<int> senseVoiceTags(const std::vector<int>& ids, const std::vector<std::string>& vocab,
+                                SenseVoiceResult& out) {
+  static const char* kLangs[] = {"zh", "en", "yue", "ja", "ko", "nospeech"};
+  std::size_t k = 0;
+  for (; k < ids.size(); ++k) {
+    const int id = ids[k];
+    if (id < 0 || id >= static_cast<int>(vocab.size())) break;
+    const std::string& p = vocab[static_cast<std::size_t>(id)];
+    if (p.size() < 5 || p.compare(0, 2, "<|") != 0 || p.compare(p.size() - 2, 2, "|>") != 0) break;
+    const std::string tag = p.substr(2, p.size() - 4);
+    bool lang = false;
+    for (const char* l : kLangs) lang = lang || tag == l;
+    if (lang) out.language = tag;
+    else if (tag == "withitn" || tag == "woitn") {}
+    else if (out.emotion.empty() && !tag.empty() && std::all_of(tag.begin(), tag.end(), [](char c) {
+               return (c >= 'A' && c <= 'Z') || c == '_';
+             })) out.emotion = tag;  // (emotions are upper case: NEUTRAL, HAPPY, EMO_UNKNOWN)
+    else if (out.event.empty()) out.event = tag;
+  }
+  return std::vector<int>(ids.begin() + static_cast<std::ptrdiff_t>(k), ids.end());
+}
+
+namespace {
+constexpr char kSvWho[] = "SenseVoiceAsr";
+int svLanguageId(const std::string& l) {
+  if (l == "auto") return 0;
+  if (l == "zh") return 3;
+  if (l == "en") return 4;
+  if (l == "yue") return 7;
+  if (l == "ja") return 11;
+  if (l == "ko") return 12;
+  throw Error(-1, "RCDL SenseVoiceAsr: language must be auto, zh, en, yue, ja or ko, not " + l);
+}
+}  // namespace
+
+SenseVoiceAsr::SenseVoiceAsr(Engine& model, std::vector<std::string> vocab, Cmvn cmvn, SenseVoiceConfig cfg)
+    : model_(model), vocab_(std::move(vocab)), cmvn_(std::move(cmvn)), cfg_(std::move(cfg)), fbank_(cfg_.fbank) {
+  const std::string who = std::string("RCDL ") + kSvWho + ": ";
+  for (int i = 0; i < model_.numInputs(); ++i) {
+    const std::vector<int> s = detail::logicalInputShape(model_, i);
+    const std::string n = model_.inputName(i);
+    if (s.size() == 3 && s[0] == 1) {
+      in_feats_ = i;
+      frames_ = s[1];
+      feat_dim_ = s[2];
+    } else if (n.find("language") != std::string::npos) {
+      in_lang_ = i;
+    } else if (n.find("text_norm") != std::string::npos) {
+      in_norm_ = i;
+    }
+  }
+  if (in_feats_ < 0 || in_lang_ < 0 || in_norm_ < 0) {
+    throw Error(-1, who + "the model must take features [1,T,F], \"language\" and \"text_norm\" "
+                          "(its length compiled in)");
+  }
+  if (feat_dim_ != cfg_.fbank.num_mel_bins * cfg_.lfr_m) {
+    throw Error(-1, who + "features of " + std::to_string(feat_dim_) + " values, the front end makes " +
+                        std::to_string(cfg_.fbank.num_mel_bins * cfg_.lfr_m));
+  }
+  if (cmvn_.dim() != feat_dim_) {
+    throw Error(-1, who + "CMVN has " + std::to_string(cmvn_.dim()) + " values, the features " +
+                        std::to_string(feat_dim_));
+  }
+  const std::vector<int> o = detail::logicalOutputShape(model_, 0);
+  if (o.size() != 3 || o[1] != frames_ + 4 || o[2] != static_cast<int>(vocab_.size())) {
+    throw Error(-1, who + "logits must be [1, T+4, " + std::to_string(vocab_.size()) + "], got " +
+                        detail::shapeStr(o) + " (wrong tokens file?)");
+  }
+}
+
+float SenseVoiceAsr::maxSeconds() const noexcept {
+  return static_cast<float>(frames_) * cfg_.lfr_n * cfg_.fbank.frame_shift_ms / 1000.0f;
+}
+
+int SenseVoiceAsr::features(const float* pcm, std::size_t samples, std::vector<float>& out) {
+  const int nfb = fbank_.compute(pcm, samples, fb_);
+  const int n = lfrStack(fb_.data(), nfb, cfg_.fbank.num_mel_bins, cfg_.lfr_m, cfg_.lfr_n, out);
+  cmvn_.apply(out.data(), n);
+  return n;
+}
+
+SenseVoiceResult SenseVoiceAsr::transcribe(const float* pcm, std::size_t samples, const std::string& language,
+                                           bool itn) {
+  const int lfr_n = cfg_.lfr_n, left = (cfg_.lfr_m - 1) / 2;
+  const int need = std::max(frames_ * lfr_n + 1, (frames_ - 1) * lfr_n + cfg_.lfr_m - left);
+  const std::size_t cap = static_cast<std::size_t>(fbank_.frameLength()) +
+                          static_cast<std::size_t>(need - 1) * fbank_.frameShift();
+  const int n = features(pcm, std::min(samples, cap), lfr_);
+  SenseVoiceResult r = transcribeFeatures(lfr_.data(), n, language, itn);
+  r.feature_frames = (fbank_.numFrames(samples) + lfr_n - 1) / lfr_n;
+  return r;
+}
+
+SenseVoiceResult SenseVoiceAsr::transcribeFeatures(const float* feats, int frames, const std::string& language,
+                                                   bool itn) {
+  SenseVoiceResult r;
+  r.feature_frames = frames;
+  const float lang = static_cast<float>(svLanguageId(language)), norm = itn ? 14.0f : 15.0f;
+  if (frames <= 0) return r;
+  if (feats == nullptr) throw Error(-1, "RCDL SenseVoiceAsr: null features");
+  const int valid = std::min(frames, frames_);
+  r.truncated = frames > frames_;
+  x_.assign(static_cast<std::size_t>(frames_) * feat_dim_, 0.0f);
+  std::copy_n(feats, static_cast<std::size_t>(valid) * feat_dim_, x_.data());
+  detail::setInputFloat(model_, in_feats_, x_.data(), x_.size(), stage_, kSvWho);
+  detail::setInputFloat(model_, in_lang_, &lang, 1, stage_, kSvWho);
+  detail::setInputFloat(model_, in_norm_, &norm, 1, stage_, kSvWho);
+  model_.infer();
+  std::vector<int> shape;
+  std::vector<float> scratch;
+  const float* logits = detail::outputFloat(model_, 0, scratch, shape);
+  // The four tag rows, then the recording's rows; the padding's are not read.
+  const std::vector<int> ids = argmaxTokens(logits, 4 + valid, static_cast<int>(vocab_.size()));
+  r.token_ids = ctcCollapse(ids, 0);
+  r.text = sentencePieceText(senseVoiceTags(r.token_ids, vocab_, r), vocab_);
+  return r;
+}
+
 }  // namespace rcdl

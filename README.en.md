@@ -164,6 +164,7 @@ video pipelines.
 | Wake word | `rcdl.KeywordSpotter` | sherpa-onnx zipformer KWS (zh-en) |
 | Voice activity detection | `rcdl.SileroVad` · `rcdl.VadSegmenter` | Silero VAD v6 |
 | Speech recognition | `rcdl.ParaformerAsr` | Paraformer-large (Chinese) |
+| Multilingual speech recognition (language / emotion / event tags) | `rcdl.SenseVoiceAsr` | SenseVoice-Small (zh, en, yue, ja, ko; open NPU backend) |
 | Voice commands | `rcdl.CommandMatcher` | pinyin edit distance, CPU only |
 | Speech synthesis | `rcdl.TextToSpeech` | Matcha-TTS zh-en + Vocos |
 

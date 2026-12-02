@@ -145,4 +145,88 @@ class ParaformerAsr {
   std::vector<float> stage_;
 };
 
+// ===========================================================================
+// Speech recognition (SenseVoice-Small: encoder only, CTC)
+// ===========================================================================
+//
+// Multilingual (zh, en, yue, ja, ko) with language identification, emotion
+// and audio-event tags, in one forward pass and no decoder:
+//
+//   PCM -> fbank -> LFR -> CMVN -> [encoder + CTC head] -> argmax per row -> collapse
+//
+// The model's output has four rows before the audio's: the language, the
+// emotion, the audio event and whether the text is normalised (punctuation,
+// numbers), as tokens like "<|zh|>", "<|NEUTRAL|>", "<|Speech|>",
+// "<|withitn|>". The rest are the frames', CTC-decoded.
+//
+// The build has a fixed window (166 LFR rows, about 10 s for the registered
+// one); a longer recording is truncated and flagged: split it with a VAD.
+
+/// CTC greedy decoding of per-row argmax ids: repeats collapsed, then `blank`
+/// dropped. Pure; numpy-testable.
+std::vector<int> ctcCollapse(const std::vector<int>& ids, int blank = 0);
+
+/// SentencePiece pieces to text: "\u2581" (a word's start) becomes a space,
+/// special tokens (<...>) are dropped, the result is trimmed.
+std::string sentencePieceText(const std::vector<int>& ids, const std::vector<std::string>& vocab);
+
+/// One SenseVoice transcription.
+struct SenseVoiceResult {
+  std::string text;
+  std::string language;          ///< "zh", "en", "yue", "ja", "ko", "nospeech" (the model's choice)
+  std::string emotion;           ///< "NEUTRAL", "HAPPY", "SAD", "ANGRY", ... as the model names them
+  std::string event;             ///< "Speech", "BGM", "Laughter", "Applause", ...
+  std::vector<int> token_ids;    ///< the collapsed ids, tags included
+  int feature_frames = 0;        ///< LFR rows the recording produced (before truncation)
+  bool truncated = false;        ///< longer than the window
+};
+
+/// Moves the leading "<|...|>" tags of `ids` into `out` (language, emotion,
+/// event; the normalisation tag is dropped) and returns the ids after them.
+/// Pure; numpy-testable.
+std::vector<int> senseVoiceTags(const std::vector<int>& ids, const std::vector<std::string>& vocab,
+                                SenseVoiceResult& out);
+
+/// SenseVoice front end (FunASR: 80 mel bins, LFR 7/6, input scaled as 16-bit samples).
+struct SenseVoiceConfig {
+  FbankConfig fbank;
+  int lfr_m = 7;
+  int lfr_n = 6;
+};
+
+/// Engine-bound SenseVoice-Small. Its inputs are told apart by name and shape:
+/// the features [1, T, 560], "language" [1] and "text_norm" [1] (the length
+/// is compiled in: --fix-input x_length=T). Output: [1, T + 4, V] logits.
+class SenseVoiceAsr {
+ public:
+  SenseVoiceAsr(Engine& model, std::vector<std::string> vocab, Cmvn cmvn, SenseVoiceConfig cfg = {});
+
+  /// One mono 16 kHz recording (float samples in [-1, 1]) to text.
+  /// `language`: "auto", "zh", "en", "yue", "ja" or "ko"; `itn`: punctuation
+  /// and written-form numbers.
+  SenseVoiceResult transcribe(const float* pcm, std::size_t samples, const std::string& language = "auto",
+                              bool itn = true);
+
+  /// Same, from [frames, featureDim()] LFR features with CMVN applied.
+  SenseVoiceResult transcribeFeatures(const float* feats, int frames, const std::string& language = "auto",
+                                      bool itn = true);
+
+  /// The front end only: PCM -> [frames, featureDim()] normalised features.
+  int features(const float* pcm, std::size_t samples, std::vector<float>& out);
+
+  int maxFrames() const noexcept { return frames_; }
+  float maxSeconds() const noexcept;
+  int featureDim() const noexcept { return feat_dim_; }
+  int vocabSize() const noexcept { return static_cast<int>(vocab_.size()); }
+
+ private:
+  Engine& model_;
+  std::vector<std::string> vocab_;
+  Cmvn cmvn_;
+  SenseVoiceConfig cfg_;
+  Fbank fbank_;
+  int frames_ = 0, feat_dim_ = 0, in_feats_ = -1, in_lang_ = -1, in_norm_ = -1;
+  std::vector<float> fb_, lfr_, x_, stage_;
+};
+
 }  // namespace rcdl
