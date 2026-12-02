@@ -832,6 +832,12 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   from the same ONNX. Differences this small are not a gain.
 
 ### Fixed
+- **Open NPU backend, fp16: an operator run by the lookup table and read by a
+  convolution lost precision with many channels** (Softsign, Tanh, Sigmoid,
+  Erf: about 0.3% of the output's range over 128 channels). The table's
+  output is in steps the reader folds into its weights, and steps of 2^-15
+  put weights near 0.1 among fp16's subnormal numbers; such a table now has
+  steps of 2^-12, which roughly thirds the error.
 - **Open NPU backend, `RNPU_LEGAL=all`: a linear Resize by 4 or 8 with half
   pixels computed another result** (the interpolation's kernel was cut short).
 - **Open NPU backend: a ConvTranspose or DepthToSpace of a kernel and stride of

@@ -89,6 +89,8 @@ for op, pos in [("Abs", 0), ("Exp", 0), ("Log", 1), ("Sqrt", 1), ("Reciprocal", 
                 ("Erf", 0), ("Elu", 0), ("Celu", 0), ("Selu", 0), ("Softplus", 0), ("Softsign", 0), ("Atan", 0),
                 ("Asinh", 0), ("Sinh", 0), ("Cosh", 0), ("HardSwish", 0), ("Tanh", 0), ("Sigmoid", 0)]:
     case("f_" + op, op, U(op), pos=bool(pos))
+# A table's output read by a convolution of many channels (fp16 weights times its step)
+case("f_Softsign_c128", "Softsign", U("Softsign"), shape=(1, 128, 13, 13))
 case("f_Pow3", "Pow", lambda x, add, k: add("Pow", [x, k(c(3))]))
 case("f_PowHalf", "Pow", lambda x, add, k: add("Pow", [x, k(c(0.5))]), pos=True)
 case("f_Clip", "Clip", lambda x, add, k: add("Clip", [x, k(c(-0.5)), k(c(0.8))]))

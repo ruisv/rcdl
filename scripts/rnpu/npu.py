@@ -801,15 +801,38 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
         """lut_act(), limited to what the precision runs."""
         return lut_act(g, n)
 
+    def folds_step(t):
+        """Some reader of t (past layout operators) takes its step into fp16
+        weights: a convolution's, or a product's in a convolution's EW
+        stage. A step of 2^-15 there puts weights of 0.1 among fp16's
+        subnormals: 2^-10 of error per weight in real units, 0.005 over 128
+        channels; 2^-12 keeps that and the table's own rounding near 1e-4."""
+        lay = ("Reshape", "Transpose", "Squeeze", "Unsqueeze", "Flatten", "Identity", "Concat", "Split", "Slice")
+        todo, seen = [t], set()
+        while todo:
+            u = todo.pop()
+            if u in seen:
+                continue
+            seen.add(u)
+            for c in cons.get(u, []):
+                if c.op in ("Conv", "ConvTranspose", "Gemm", "MatMul", "Mul"):
+                    return True
+                if c.op in lay:
+                    todo.extend(o for o in c.outputs if o)
+        return False
+
     def lut_step(act, out):
         """fp16 through the lookup table: the output's step (its tensor's
         scale), a power of two from the function's own (2^-12; 2^-15 for
-        those bounded by 1), coarser where the sample took the output past
+        those bounded by 1 unless a reader takes it into weights:
+        folds_step), coarser where the sample took the output past
         15000 steps (fp16 ends at 65504; a sum of two still fits); None past
         2^-4."""
         if not fp16 or act in (ACT_NONE, ACT_RELU, ACT_LEAKY):
             return None
         step = 2.0 ** -15 if act in (ACT_SIGMOID, ACT_TANH, ACT_HARDSIGMOID, ACT_TABLE) else 2.0 ** -12
+        if step < 2.0 ** -12 and folds_step(out):
+            step = 2.0 ** -12
         m = float((amax or {}).get(out, 8.0))
         while m / step > 15000.0:  # room for a sum of two such outputs as well
             step *= 2.0
