@@ -771,12 +771,13 @@ class Engine:
     def label_map(self, path: str | None = None) -> LabelMap:
         """The open-vocabulary label table for this model.
 
-        Defaults to ``<model>.labels.txt`` beside the ``.rknn``, and checks it
-        against the class count the model declares — a table from a different
-        vocabulary renames every detection without changing a single box.
+        Defaults to ``<model>.labels.txt`` beside the model (``.rknn`` or
+        ``.rnpu``: one table serves both builds), and checks it against the
+        class count the model declares — a table from a different vocabulary
+        renames every detection without changing a single box.
         """
         if path is None:
-            stem = self.path[: -len(".rknn")] if self.path.endswith(".rknn") else self.path
+            stem = os.path.splitext(self.path)[0] if self.path.endswith((".rknn", ".rnpu")) else self.path
             path = stem + ".labels.txt"
         lm = LabelMap.from_file(path)
         # The vocabulary's length is the CLAIM: a model with no branch that wide

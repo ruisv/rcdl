@@ -6,6 +6,13 @@ RCDL 的所有重要变更都记录在这里。格式遵循 [Keep a Changelog](h
 
 ## [未发布]
 
+### 修复
+- **`Engine.label_map()` 在自研运行时上找不到标签文件**。不带参数时它只去掉 `.rknn` 后缀来找 `<模型>.labels.txt`，所以直接打开 `.rnpu` 或设置 `RCDL_OPEN_NPU=1` 时，开放词表检测只能显式传入路径。现在 `.rknn` 和 `.rnpu` 共用旁边同一个标签文件；新增的板上测试覆盖两种构建。
+
+### 变更
+- **基准与检查图改在自研 NPU 运行时上生成**。`benchmarks/bench.py` 默认打开每个模型旁边的 `.rnpu`（`--runtime rknn` 改用 librknnrt），表中的模型大小是实际加载的那个文件。`infer` 列在自研运行时上是一次模型运行的耗时（NPU 段加上段间的 CPU 算子），取与 `e2e` 同一批运行的中位数；预热至少持续 1 秒，让调频跟上负载。新增 `--compare` 和 `--rows`，可以把另一块板的计时并进同一张表。
+- **新增任务的检查图**：DETR 检测（RF-DETR、D-FINE）与 DETR 实例分割、文档版面分析（两个模型）与文档方向、一阶段多人姿态（RTMO）、度量深度、双目深度、LVFace 人脸识别、人脸活体、PE-Core 零样本分类、EdgeTAM 视频目标跟踪，以及五个语音任务（SenseVoice、Moonshine、Kokoro、CAM++、EfficientAT）。凡有标准答案的，图和结果列都写明对照结果：语音识别对参考文本计词错和字错，Kokoro 合成的语音由板上的 Moonshine 和 SenseVoice 识别回来，视频跟踪对已知的运动计 IoU，度量深度和活体对浮点模型。`benchmarks/RESULTS.md` 现在给出 RK3588S 和 RK3588 两块板的数字，README 图库扩到 33 张。
+
 ## [0.3.0] - 2026-12-03
 
 ### 新增

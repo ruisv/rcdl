@@ -8,6 +8,34 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+- **`Engine.label_map()` could not find the labels on the own NPU runtime.** With
+  no path it stripped only an `.rknn` suffix to find `<model>.labels.txt`, so with
+  an `.rnpu` opened directly, or under `RCDL_OPEN_NPU=1`, open-vocabulary
+  detection needed the path spelled out. An `.rknn` and an `.rnpu` now share the
+  labels file beside them; a new board test covers both builds.
+
+### Changed
+- **The benchmark and its check figures run on the own NPU runtime.**
+  `benchmarks/bench.py` opens the `.rnpu` beside each model by default
+  (`--runtime rknn` for librknnrt), and the size column is the file actually
+  loaded. On the own runtime `infer` is a model run as the runtime times it (its
+  NPU segments and the CPU operators between them), the median over the same
+  runs as `e2e`; warm-up lasts at least a second, so the governors have caught up
+  with the load. `--compare` and `--rows` put another board's timings in the same
+  table.
+- **Check figures for the new tasks**: DETR detection (RF-DETR, D-FINE) and DETR
+  instance segmentation, document layout (both models) and orientation,
+  one-stage multi-person pose (RTMO), metric depth, stereo depth, LVFace face
+  recognition, face liveness, PE-Core zero-shot classification, EdgeTAM video
+  object tracking, and five speech tasks (SenseVoice, Moonshine, Kokoro, CAM++,
+  EfficientAT). Wherever there is a right answer, the figure and the result
+  column say how close the result came: speech recognition against the reference
+  text, Kokoro's speech read back on the board by Moonshine and SenseVoice, video
+  tracking against a known motion, metric depth and liveness against the float
+  models. `benchmarks/RESULTS.md` now gives an RK3588S and an RK3588 board's
+  numbers, and the README gallery has 33 pictures.
+
 ## [0.3.0] - 2026-12-03
 
 ### Added

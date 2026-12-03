@@ -2199,6 +2199,23 @@ def test_the_labels_file_is_checked_against_the_model(rcdl):
         rcdl.Engine(street).label_map(coco[: -len(".rknn")] + ".labels.txt")
 
 
+def test_open_vocab_default_labels_beside_either_build(rcdl):
+    """label_map() with no path finds the table beside the model, whichever
+    build the Engine opened: the .rknn, or the .rnpu (directly, or through
+    RCDL_OPEN_NPU=1). It used to strip only ".rknn"."""
+    import os
+    coco = bm.require_model(YOLOE_COCO)
+    _labels_for(rcdl, coco)
+    builds = [coco] + [p for p in (coco[: -len(".rknn")] + ".rnpu",) if os.path.isfile(p)]
+    for path in builds:
+        try:
+            e = rcdl.Engine(path)
+        except Exception as exc:  # an .rknn without librknnrt
+            print(f"  {os.path.basename(path)}: not loadable here ({str(exc).splitlines()[0][:60]})")
+            continue
+        assert len(e.label_map()) == 80, path
+
+
 # --------------------------------------------------------------------------- #
 # Panoptic driving — YOLOP: an anchor-based detector + two masks, one inference #
 # --------------------------------------------------------------------------- #
