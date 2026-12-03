@@ -12,6 +12,11 @@ should not look like an improvement.
     PYTHONPATH=build:python python benchmarks/bench.py --only det,flow
     PYTHONPATH=build:python python benchmarks/bench.py --json benchmarks/results.json
 
+Every model runs on RCDL's own NPU runtime (`.rnpu`) by default: an `.rknn`
+name below loads the `.rnpu` beside it (RCDL_OPEN_NPU=1). `--runtime rknn`
+runs the `.rknn` builds on librknnrt instead; the tasks that have only an
+`.rnpu` build run on the open runtime either way.
+
 Models come from `models/` (see scripts/fetch_models.sh) and sample images from
 `data/images/`; anything missing is reported as skipped, so a partial checkout
 still produces a partial table.
@@ -36,7 +41,12 @@ import rcdl  # noqa: E402
 
 import figures as fg  # noqa: E402  (benchmarks/ is on the path as this file's dir)
 
-WARMUP, ITERS = 2, 5
+WARMUP, ITERS = 2, 9
+# Warm-up lasts at least this long as well: the boards' default governors
+# (schedutil for the CPU, rknpu_ondemand for the NPU) follow load, and two
+# quick runs leave them at whatever clock the idle board had — a fast task
+# then measured 20 ms on one run of this script and 44 ms on the next.
+WARMUP_S = 1.0
 
 # Set by main() when --figures is given; a task that can draw one appends it as a
 # fifth element of its return tuple, so the picture and the number always come
@@ -44,25 +54,47 @@ WARMUP, ITERS = 2, 5
 DRAW = False
 
 
-def timed(fn, iters=ITERS, warmup=WARMUP):
-    """Median wall-clock ms over `iters` runs, discarding warm-up."""
-    for _ in range(warmup):
+_INFER = {}  # id(engine) -> median of its own run times over timed()'s runs, ms
+
+
+def timed(fn, iters=ITERS, warmup=WARMUP, engine=None):
+    """Median wall-clock ms over `iters` runs, after a warm-up of `warmup`
+    runs and at least WARMUP_S seconds. With
+    `engine`, npu_ms(engine) then reports the median of the runtime's own
+    time over the same runs, so `infer` and `e2e` describe the same runs."""
+    t_end, n = time.perf_counter() + WARMUP_S, 0
+    while n < warmup or (time.perf_counter() < t_end and n < 200):
         fn()
-    ts = []
+        n += 1
+    ts, runs = [], []
     for _ in range(iters):
         t0 = time.perf_counter()
         fn()
         ts.append((time.perf_counter() - t0) * 1e3)
+        if engine is not None:
+            us = engine.last_run_micros()
+            if us and us > 0:
+                runs.append(us / 1e3)
+    if runs:
+        _INFER[id(engine)] = float(np.median(runs))
     return float(np.median(ts))
 
 
 def npu_ms(engine):
-    """The runtime's own view of the last inference, in ms (-1 if unavailable)."""
+    """The runtime's own view of the last inference, in ms (NaN if unavailable):
+    on the open runtime the model's whole run (its NPU segments and any CPU
+    operators between them), on librknnrt RKNN_QUERY_PERF_RUN."""
+    if id(engine) in _INFER:
+        return _INFER.pop(id(engine))
     us = engine.last_run_micros()
     return us / 1e3 if us and us > 0 else float("nan")
 
 
 def model_mb(path):
+    """Size on disk of the build the Engine loads: the .rnpu beside an .rknn
+    when the open runtime is in use."""
+    if bm.open_backend(path) and not path.endswith(".rnpu"):
+        path = os.path.splitext(path)[0] + ".rnpu"
     return os.path.getsize(path) / (1024 * 1024)
 
 
@@ -76,8 +108,8 @@ def bench_detection(name, model):
         e = rcdl.Engine(path)
         det = e.detector()
         dets = rcdl.detect(det, img)
-        e2e = timed(lambda: rcdl.detect(det, img))
-        infer = det.profile[1] if hasattr(det, "profile") else npu_ms(e)
+        e2e = timed(lambda: rcdl.detect(det, img), engine=e)
+        infer = npu_ms(e)
         names = {}
         for d in dets:
             n = rcdl.coco_class_name(d.class_id)
@@ -103,7 +135,7 @@ def bench_classification(name, model, softmax=True):
         e = rcdl.Engine(path)
         cls = e.classifier(apply_softmax=softmax)
         top = rcdl.classify(cls, img)
-        e2e = timed(lambda: rcdl.classify(cls, img))
+        e2e = timed(lambda: rcdl.classify(cls, img), engine=e)
         summary = ", ".join(f"{c.class_id}:{c.score:.3f}" for c in top[:3])
         fig = None
         if DRAW:
@@ -126,7 +158,7 @@ def bench_instance_seg(name, model):
         e = rcdl.Engine(path)
         seg = e.instance_segmenter()
         inst = rcdl.segment_instances(seg, img)
-        e2e = timed(lambda: rcdl.segment_instances(seg, img))
+        e2e = timed(lambda: rcdl.segment_instances(seg, img), engine=e)
         fig = None
         if DRAW:
             fig = img.copy()
@@ -157,7 +189,7 @@ def bench_semantic_seg(name, model):
         e = rcdl.Engine(path)
         seg = e.segmenter()
         m = rcdl.segment(seg, img)
-        e2e = timed(lambda: rcdl.segment(seg, img))
+        e2e = timed(lambda: rcdl.segment(seg, img), engine=e)
         labels = np.asarray(m.labels)
         summary = (f"{labels.shape[1]}x{labels.shape[0]} map, "
                    f"{len(np.unique(labels))} classes present")
@@ -179,23 +211,12 @@ def bench_pose(name, model):
         e = rcdl.Engine(path)
         pose = e.pose_estimator()
         poses = rcdl.estimate_pose(pose, img)
-        e2e = timed(lambda: rcdl.estimate_pose(pose, img))
+        e2e = timed(lambda: rcdl.estimate_pose(pose, img), engine=e)
         vis = sum(1 for p in poses for k in p.keypoints if k.score > 0.5)
         fig = None
         if DRAW:
-            import cv2
             fig = img.copy()
-            for i, p in enumerate(poses):
-                col = fg.class_color(i * 3)
-                kp = p.keypoints
-                for a, b in rcdl.coco_skeleton():
-                    if a < len(kp) and b < len(kp) and kp[a].score > 0.5 and kp[b].score > 0.5:
-                        cv2.line(fig, (int(kp[a].x), int(kp[a].y)), (int(kp[b].x), int(kp[b].y)),
-                                 col, 2, cv2.LINE_AA)
-                for k in kp:
-                    if k.score > 0.5:
-                        cv2.circle(fig, (int(k.x), int(k.y)), 3, (255, 255, 255), -1, cv2.LINE_AA)
-                fg.box(fig, p.box.x1, p.box.y1, p.box.x2, p.box.y2, None, col)
+            _draw_poses(fig, poses)
             fg.caption(fig, f"{name}: {len(poses)} people, {vis} joints over 0.5",
                        "every confident joint has to fall inside its OWN person's box")
         return npu_ms(e), e2e, model_mb(path), f"{len(poses)} people, {vis} joints over 0.5", fig
@@ -209,7 +230,7 @@ def bench_obb(name, model):
         e = rcdl.Engine(path)
         obb = e.obb_detector()
         dets = rcdl.detect_obb(obb, img)
-        e2e = timed(lambda: rcdl.detect_obb(obb, img))
+        e2e = timed(lambda: rcdl.detect_obb(obb, img), engine=e)
         fig = None
         if DRAW:
             import cv2
@@ -234,7 +255,7 @@ def bench_depth(name, model):
         e = rcdl.Engine(path)
         dep = e.depth_estimator()
         m = rcdl.estimate_depth(dep, img)
-        e2e = timed(lambda: rcdl.estimate_depth(dep, img), iters=3)
+        e2e = timed(lambda: rcdl.estimate_depth(dep, img), iters=3, engine=e)
         d = np.asarray(m.data)
         summary = f"{m.width}x{m.height} disparity [{d.min():.2f},{d.max():.2f}]"
         fig = None
@@ -327,7 +348,7 @@ def bench_face(name, model):
         e = rcdl.Engine(path)
         fd = e.face_detector()
         faces = rcdl.detect_faces(fd, img)
-        e2e = timed(lambda: rcdl.detect_faces(fd, img))
+        e2e = timed(lambda: rcdl.detect_faces(fd, img), engine=e)
         summary = f"{len(faces)} faces, best {max((f.score for f in faces), default=0):.3f}"
         fig = None
         if DRAW:
@@ -354,7 +375,7 @@ def bench_reid(name, model):
         emb = e.embedder()
         vecs = [rcdl.embed(emb, img, (d.x1, d.y1, d.x2, d.y2)) for d in people]
         e2e = timed(lambda: rcdl.embed(emb, img, (people[0].x1, people[0].y1,
-                                                  people[0].x2, people[0].y2)))
+                                                  people[0].x2, people[0].y2)), engine=e)
         sims = [float(np.dot(a, b)) for i, a in enumerate(vecs) for b in vecs[i + 1:]]
         summary = f"{len(vecs)} crops, cross-similarity max {max(sims, default=0):.3f}"
         fig = None
@@ -393,7 +414,7 @@ def bench_features(name, model):
         a = rcdl.extract_features(ex, img)
         b = rcdl.extract_features(ex, warped)
         pairs, _ = rcdl.match_features(a, b)
-        e2e = timed(lambda: rcdl.extract_features(ex, img), iters=3)
+        e2e = timed(lambda: rcdl.extract_features(ex, img), iters=3, engine=e)
         match_ms = timed(lambda: rcdl.match_features(a, b), iters=3)
         summary = (f"{len(a)}+{len(b)} features, {len(pairs)} matches "
                    f"(+{match_ms:.0f} ms to match)")
@@ -424,7 +445,7 @@ def bench_superres(name, model):
         e = rcdl.Engine(path)
         sr = e.upscaler()
         up = rcdl.upscale(sr, img)
-        e2e = timed(lambda: rcdl.upscale(sr, img), iters=3)
+        e2e = timed(lambda: rcdl.upscale(sr, img), iters=3, engine=e)
         summary = f"128x128 -> {up.shape[1]}x{up.shape[0]}, {sr.last_tile_count} tile(s)"
         fig = None
         if DRAW:
@@ -448,7 +469,7 @@ def bench_flow(name, model):
         a = np.ascontiguousarray(big[0:est.input_height, 0:est.input_width])
         b = np.ascontiguousarray(big[0:est.input_height, 8:8 + est.input_width])
         f = rcdl.estimate_flow(est, a, b)
-        e2e = timed(lambda: rcdl.estimate_flow(est, a, b), iters=3)
+        e2e = timed(lambda: rcdl.estimate_flow(est, a, b), iters=3, engine=e)
         inner = f[48:-48, 48:-48]
         err = np.hypot(inner[..., 0] + 8.0, inner[..., 1])
         summary = f"{f.shape[1]}x{f.shape[0]} field, EPE {err.mean():.3f} px vs an 8 px shift"
@@ -472,7 +493,7 @@ def bench_promptable(name, enc_model, dec_model):
         sam = enc.prompt_segmenter(dec)
         flat = np.ascontiguousarray(img).reshape(-1)
         encode_ms = timed(lambda: sam.set_image(flat, img.shape[1], img.shape[0], "bgr888"),
-                          iters=3)
+                          iters=3, engine=enc)
         m = sam.box(36, 230, 799, 771)
         prompt_ms = timed(lambda: sam.box(36, 230, 799, 771), iters=3)
         summary = (f"box -> {100 * m.area:.1f}% of the frame @ {m.score:.3f} "
@@ -504,7 +525,7 @@ def bench_wholebody(name, model):
         wb = e.wholebody_estimator()
         box = (p.x1, p.y1, p.x2, p.y2)
         kp = rcdl.estimate_wholebody(wb, img, box)
-        e2e = timed(lambda: rcdl.estimate_wholebody(wb, img, box))
+        e2e = timed(lambda: rcdl.estimate_wholebody(wb, img, box), engine=e)
         summary = f"{int((kp[:, 2] >= 0.3).sum())}/{len(kp)} keypoints over 0.3, one person"
         fig = None
         if DRAW:
@@ -528,7 +549,7 @@ def bench_wholebody(name, model):
     return name, run
 
 
-def bench_face_recognition(name, model):
+def bench_face_recognition(name, model, note="box-cropping instead of this scores 0.493 against the same face"):
     """Identity embedding. `infer` is the NPU alone; the gap to `e2e` is the
     five-point warp, which is CPU because a similarity transform is not
     something the hardware letterbox can express. The result column reports the
@@ -549,7 +570,7 @@ def bench_face_recognition(name, model):
                     one = (img, lm)
         if not vecs:
             raise RuntimeError("no faces to embed")
-        e2e = timed(lambda: rcdl.embed_face(rec, one[0], one[1]))
+        e2e = timed(lambda: rcdl.embed_face(rec, one[0], one[1]), engine=e)
         m = np.stack(vecs) @ np.stack(vecs).T
         off = max(float(m[i, j]) for i in range(len(vecs)) for j in range(i + 1, len(vecs)))
         summary = f"{len(vecs)} faces, worst cross-identity similarity {off:.3f}"
@@ -567,12 +588,11 @@ def bench_face_recognition(name, model):
                     crops.append(cv2.warpAffine(im, mat, (112, 112)))
             if crops:
                 fig = np.hstack([cv2.resize(c, (224, 224)) for c in crops])
-                fg.panel(fig, [(f"{name}: {len(crops)} faces on the ArcFace template",
+                fig = fg.panel_below(fig, [(f"{name}: {len(crops)} faces on the five-point template",
                                 (255, 255, 255)),
                                (f"worst cross-identity cosine {off:+.3f} — all different people",
                                 (190, 220, 255)),
-                               ("box-cropping instead of this scores 0.493 against the same face",
-                                (150, 200, 150))])
+                               (note, (150, 200, 150))])
         return npu_ms(e), e2e, model_mb(path), summary, fig
     return name, run
 
@@ -588,7 +608,7 @@ def bench_open_vocab(name, model):
         labels = e.label_map()
         det = e.detector(num_classes=len(labels))
         dets = rcdl.detect(det, img)
-        e2e = timed(lambda: rcdl.detect(det, img))
+        e2e = timed(lambda: rcdl.detect(det, img), engine=e)
         names = {}
         for d in dets:
             n = labels.name(d.class_id)
@@ -619,7 +639,7 @@ def bench_open_vocab_seg(name, model):
         labels = e.label_map()
         seg = e.instance_segmenter(num_classes=len(labels))
         inst = rcdl.segment_instances(seg, img)
-        e2e = timed(lambda: rcdl.segment_instances(seg, img))
+        e2e = timed(lambda: rcdl.segment_instances(seg, img), engine=e)
         names = {}
         for m in inst:
             n = labels.name(m.class_id)
@@ -664,7 +684,7 @@ def bench_panoptic_drive(name, model):
             return det.postprocess(drive.letterbox), m, lane.postprocess(drive.letterbox)
 
         dets, drivable, lanes = once()
-        e2e = timed(lambda: once())
+        e2e = timed(lambda: once(), engine=e)
         da = np.asarray(drivable.labels).astype(bool).mean() * 100
         ll = np.asarray(lanes.labels).astype(bool).mean() * 100
         summary = f"{len(dets)} vehicles, drivable {da:.1f}%, lane {ll:.1f}% of the frame"
@@ -681,23 +701,690 @@ def bench_panoptic_drive(name, model):
     return name, run
 
 
+# --------------------------------------------------------------------------- #
+# Helpers for the tasks below.                                                 #
+# --------------------------------------------------------------------------- #
+def _count(names):
+    """'1 bus, 4 person' from a sequence of class names."""
+    c = {}
+    for n in names:
+        c[n] = c.get(n, 0) + 1
+    return ", ".join(f"{v} {k}" for k, v in sorted(c.items())) or "nothing"
+
+
+def _lines(path):
+    with open(path, encoding="utf-8") as f:
+        return [l.strip() for l in f if l.strip()]
+
+
+def _wav(name):
+    """A 16 kHz mono PCM16 clip from data/audio as float32 in [-1, 1]."""
+    import wave
+    with wave.open(os.path.join(_REPO, "data", "audio", name)) as w:
+        assert (w.getframerate(), w.getnchannels(), w.getsampwidth()) == (16000, 1, 2), name
+        return np.frombuffer(w.readframes(w.getnframes()), np.int16).astype(np.float32) / 32768.0
+
+
+def _resample(x, sr_in, sr_out):
+    """Band-limited resampling of a whole clip through the FFT (the speech
+    models here take 16 kHz; Kokoro speaks at 24 kHz)."""
+    x = np.asarray(x, np.float64)
+    n_out = int(round(len(x) * sr_out / sr_in))
+    spec = np.fft.rfft(x)[: n_out // 2 + 1]
+    return (np.fft.irfft(spec, n_out) * (n_out / len(x))).astype(np.float32)
+
+
+_SPOKEN = {"mr": "mister", "mrs": "missus", "dr": "doctor"}
+
+
+def _words(text):
+    """Lower-case words without punctuation, abbreviations read out (the usual
+    normalisation before a word error rate)."""
+    words = "".join(ch.lower() if ch.isalnum() or ch == "'" else " " for ch in text).split()
+    return [_SPOKEN.get(w, w) for w in words]
+
+
+def _edits(a, b):
+    """Levenshtein distance between two sequences (words or characters)."""
+    d = list(range(len(b) + 1))
+    for i in range(1, len(a) + 1):
+        p, d[0] = d[0], i
+        for j in range(1, len(b) + 1):
+            p, d[j] = d[j], min(d[j] + 1, d[j - 1] + 1, p + (a[i - 1] != b[j - 1]))
+    return d[len(b)]
+
+
+def _full_mask(m, h, w):
+    """An instance's box-local mask placed in a frame-sized boolean array."""
+    full = np.zeros((h, w), bool)
+    arr = np.asarray(m.mask() if callable(getattr(m, "mask", None)) else m.mask).astype(bool)
+    y0, x0 = m.mask_y0, m.mask_x0
+    ys, xs = max(0, -y0), max(0, -x0)
+    sub = arr[ys:, xs:][: h - max(0, y0), : w - max(0, x0)]
+    full[max(0, y0):max(0, y0) + sub.shape[0], max(0, x0):max(0, x0) + sub.shape[1]] = sub
+    return full
+
+
+def _draw_poses(fig, poses):
+    """COCO-17 skeletons and their boxes; returns the joints over 0.5."""
+    import cv2
+    vis = 0
+    for i, p in enumerate(poses):
+        col = fg.class_color(i * 3)
+        kp = p.keypoints
+        for a, b in rcdl.coco_skeleton():
+            if a < len(kp) and b < len(kp) and kp[a].score > 0.5 and kp[b].score > 0.5:
+                cv2.line(fig, (int(kp[a].x), int(kp[a].y)), (int(kp[b].x), int(kp[b].y)),
+                         col, 2, cv2.LINE_AA)
+        for k in kp:
+            if k.score > 0.5:
+                vis += 1
+                cv2.circle(fig, (int(k.x), int(k.y)), 3, (255, 255, 255), -1, cv2.LINE_AA)
+        fg.box(fig, p.box.x1, p.box.y1, p.box.x2, p.box.y2, None, col)
+    return vis
+
+
+def _people(img):
+    det = rcdl.Engine(bm.require_model("yolov8n_rk3588.rknn")).detector()
+    return [d for d in rcdl.detect(det, img) if rcdl.coco_class_name(d.class_id) == "person"]
+
+
+# --------------------------------------------------------------------------- #
+# Tasks whose builds exist for the open NPU stack only (.rnpu).               #
+# --------------------------------------------------------------------------- #
+def bench_detr(name, model, image="bus.jpg", labels=None, coco_ids=True, note=""):
+    """A DETR-family detector: a fixed set of queries, no NMS. `labels` names
+    a label file in data/ for a head that is not COCO's (document layout)."""
+    def run():
+        path = bm.require_model(model)
+        img = bm.load_bgr(image)
+        e = rcdl.Engine(path)
+        if labels:
+            names = _lines(os.path.join(_REPO, "data", labels))
+            det = e.detr_detector(coco_category_ids=False)
+            name_of = lambda c: names[c] if 0 <= c < len(names) else str(c)  # noqa: E731
+        else:
+            det = e.detr_detector(coco_category_ids=coco_ids)
+            name_of = rcdl.coco_class_name
+        dets = rcdl.detect_detr(det, img)
+        e2e = timed(lambda: rcdl.detect_detr(det, img), engine=e)
+        summary = _count(name_of(d.class_id) for d in dets)
+        fig = None
+        if DRAW:
+            fig = img.copy()
+            for d in dets:
+                fg.box(fig, d.x1, d.y1, d.x2, d.y2, f"{name_of(d.class_id)} {d.score:.2f}",
+                       fg.class_color(d.class_id))
+            fig = (fg.caption_below if labels else fg.caption)(fig, f"{name}: {summary}", note)
+        return npu_ms(e), e2e, model_mb(path), summary, fig
+    return name, run
+
+
+def bench_box_score(name, model, image, labels, note=""):
+    """Boxes and class scores out of the graph, per-class NMS on the CPU."""
+    def run():
+        path = bm.require_model(model)
+        img = bm.load_bgr(image)
+        names = _lines(os.path.join(_REPO, "data", labels))
+        e = rcdl.Engine(path)
+        det = e.box_score_detector()
+        dets = rcdl.detect_boxes(det, img)
+        e2e = timed(lambda: rcdl.detect_boxes(det, img), engine=e)
+        name_of = lambda c: names[c] if 0 <= c < len(names) else str(c)  # noqa: E731
+        summary = _count(name_of(d.class_id) for d in dets)
+        fig = None
+        if DRAW:
+            fig = img.copy()
+            for d in dets:
+                fg.box(fig, d.x1, d.y1, d.x2, d.y2, f"{name_of(d.class_id)} {d.score:.2f}",
+                       fg.class_color(d.class_id))
+            fig = fg.caption_below(fig, f"{name}: {summary}", note)
+        return npu_ms(e), e2e, model_mb(path), summary, fig
+    return name, run
+
+
+def bench_detr_seg(name, model):
+    def run():
+        path = bm.require_model(model)
+        img = bm.load_bgr("bus.jpg")
+        h, w = img.shape[:2]
+        e = rcdl.Engine(path)
+        seg = e.detr_segmenter()
+        inst = rcdl.segment_instances(seg, img)
+        e2e = timed(lambda: rcdl.segment_instances(seg, img), engine=e)
+        summary = f"{len(inst)} instances: " + _count(rcdl.coco_class_name(m.class_id) for m in inst)
+        fig = None
+        if DRAW:
+            fig = img.copy()
+            for m in inst:
+                col = fg.class_color(m.class_id)
+                fg.blend_mask(fig, _full_mask(m, h, w), col)
+                fg.box(fig, m.x1, m.y1, m.x2, m.y2, f"{rcdl.coco_class_name(m.class_id)} {m.score:.2f}",
+                       col)
+            fg.caption(fig, f"{name}: {summary}",
+                       "a mask per query, no NMS — the masks are the model's, not a box fill")
+        return npu_ms(e), e2e, model_mb(path), summary, fig
+    return name, run
+
+
+def bench_doc_orientation(name, model):
+    """The page turned four ways; the class is the clockwise turn / 90."""
+    def run():
+        import cv2
+        path = bm.require_model(model)
+        page = bm.load_bgr("doc_page.jpg")
+        e = rcdl.Engine(path)
+        cls = e.classifier(apply_softmax=False, top_k=4)
+        turns = (None, cv2.ROTATE_90_CLOCKWISE, cv2.ROTATE_180, cv2.ROTATE_90_COUNTERCLOCKWISE)
+        pages = [page if r is None else np.ascontiguousarray(cv2.rotate(page, r)) for r in turns]
+        res = [rcdl.classify(cls, p) for p in pages]
+        e2e = timed(lambda: rcdl.classify(cls, pages[1]), engine=e)
+        right = sum(1 for k, r in enumerate(res) if r[0].class_id == k)
+        summary = (f"{right}/4 turns read right, top scores "
+                   + ", ".join(f"{r[0].score:.2f}" for r in res))
+        fig = None
+        if DRAW:
+            side, head = 440, 44
+            tiles = []
+            for k, (p, r) in enumerate(zip(pages, res)):
+                t = np.full((side + head, side, 3), 24, np.uint8)
+                sc = min((side - 16) / p.shape[1], (side - 16) / p.shape[0])
+                q = cv2.resize(p, (int(p.shape[1] * sc), int(p.shape[0] * sc)), interpolation=cv2.INTER_AREA)
+                y0, x0 = head + (side - q.shape[0]) // 2, (side - q.shape[1]) // 2
+                t[y0:y0 + q.shape[0], x0:x0 + q.shape[1]] = q
+                ok = r[0].class_id == k
+                fg.put(t, f"turned {90 * k}: reads {90 * r[0].class_id} @ {r[0].score:.2f}", (12, 30), 0.7,
+                       (150, 230, 150) if ok else (90, 90, 255), 2)
+                tiles.append(t)
+            gap = np.full((side + head, 8, 3), 24, np.uint8)
+            rows = [np.hstack([tiles[0], gap, tiles[1]]), np.hstack([tiles[2], gap, tiles[3]])]
+            fig = fg.stack(rows)
+            fig = fg.caption_below(fig, f"{name}: {right}/4 turns read right",
+                                   "one page turned 0 / 90 / 180 / 270 degrees clockwise; class = turn / 90")
+        return npu_ms(e), e2e, model_mb(path), summary, fig
+    return name, run
+
+
+def bench_rtmo(name, dense, dcc):
+    """One-stage multi-person pose: every person from one pass, then the
+    keypoint head per batch of people (the second build)."""
+    def run():
+        dp, cp = bm.require_model(dense), bm.require_model(dcc)
+        img = bm.load_bgr("bus.jpg")
+        ed, ec = rcdl.Engine(dp), rcdl.Engine(cp)
+        est = rcdl.RtmoPoseEstimator(ed, ec)
+        poses = rcdl.estimate_pose(est, img)
+        e2e = timed(lambda: rcdl.estimate_pose(est, img), engine=ed)
+        vis = sum(1 for p in poses for k in p.keypoints if k.score > 0.5)
+        summary = f"{len(poses)} people, {vis} joints over 0.5"
+        fig = None
+        if DRAW:
+            fig = img.copy()
+            _draw_poses(fig, poses)
+            fg.caption(fig, f"{name}: {summary}",
+                       "one stage: no person detector in front, unlike the top-down heads")
+        return npu_ms(ed), e2e, model_mb(dp) + model_mb(cp), summary, fig
+    return name, run
+
+
+def bench_zero_shot(name, model, text, labels):
+    """Image-text embeddings: each image against a table of COCO-80 prompt
+    embeddings made offline by the text tower; the best prompt names it."""
+    def run():
+        import cv2
+        path = bm.require_model(model)
+        table = np.load(bm.require_model(text))
+        names = _lines(bm.require_model(labels))
+        e = rcdl.Engine(path)
+        emb = e.embedder()
+        shots = ("bus.jpg", "bird.jpg", "space_shuttle_224.jpg")
+        imgs = [bm.load_bgr(s) for s in shots]
+        tops = []
+        for img in imgs:
+            s = table @ np.asarray(rcdl.embed(emb, img), np.float32).ravel()
+            o = np.argsort(-s)[:3]
+            tops.append([(names[i], float(s[i])) for i in o])
+        e2e = timed(lambda: rcdl.embed(emb, imgs[0]), engine=e)
+        summary = ", ".join(f"{s.split('.')[0].replace('_224', '')} -> {t[0][0]}" for s, t in zip(shots, tops))
+        fig = None
+        if DRAW:
+            tiles = []
+            for img, t in zip(imgs, tops):
+                tile = cv2.resize(img, (int(round(img.shape[1] * 400 / img.shape[0])), 400))
+                if tile.shape[1] < 400:
+                    tile = cv2.resize(tile, (400, 400))
+                fg.bars(tile, [(n, v, fg.class_color(names.index(n))) for n, v in t])
+                tiles.append(tile)
+            fig = fg.hstack(tiles, 400)
+            fig = fg.caption_below(fig, f"{name}: {summary}",
+                       f"cosine to {len(names)} text prompts embedded offline — no detector, no training")
+        return npu_ms(e), e2e, model_mb(path), summary, fig
+    return name, run
+
+
+def bench_liveness(name, model_a, model_b):
+    def run():
+        pa, pb = bm.require_model(model_a), bm.require_model(model_b)
+        img = bm.load_bgr("zidane.jpg")
+        faces = rcdl.detect_faces(rcdl.Engine(bm.require_model("retinaface_rk3588.rknn")).face_detector(), img)
+        if not faces:
+            raise RuntimeError("no face to judge")
+        ea, eb = rcdl.Engine(pa), rcdl.Engine(pb)
+        lv = rcdl.FaceLiveness(ea, eb)
+        boxes = [(f.x1, f.y1, f.x2, f.y2) for f in faces]
+        scores = [rcdl.liveness_score(lv, img, b) for b in boxes]
+        e2e = timed(lambda: rcdl.liveness_score(lv, img, boxes[0]), engine=ea)
+        summary = f"{len(faces)} faces, live scores " + ", ".join(f"{s:.2f}" for s in scores)
+        # data/face holds the float models' probabilities on two fixed boxes:
+        # the same boxes here say whether the builds or the crops moved a score.
+        ref_path = os.path.join(_REPO, "data", "face", "minifasnet_ref.npz")
+        ref_note = ""
+        if os.path.isfile(ref_path):
+            z = np.load(ref_path)
+            ours = [rcdl.liveness_score(lv, img, b) for b in z["boxes"]]
+            flt = (z["probs_a"][:, 1] + z["probs_b"][:, 1]) / 2
+            ref_note = ("on the reference boxes: " + ", ".join(f"{a:.2f}" for a in ours)
+                        + "; the float models: " + ", ".join(f"{b:.2f}" for b in flt))
+            summary += f" ({ref_note})"
+        fig = None
+        if DRAW:
+            import cv2
+            fig = img.copy()
+            h, w = img.shape[:2]
+            for b, s in zip(boxes, scores):
+                x0, y0, x1, y1 = rcdl.liveness_crop_box(w, h, *b, 2.7)
+                cv2.rectangle(fig, (int(x0), int(y0)), (int(x1), int(y1)), (200, 200, 200), 1)
+                fg.box(fig, *b, None, (80, 220, 240))
+                fg.put(fig, f"live {s:.2f}", (int(b[0]), max(24, int(b[1]) - 10)), 0.9, (80, 220, 240), 2)
+            fig = fg.panel_below(fig, [(f"{name}: P(live) of each RetinaFace box, mean of MiniFASNet V2 + V1SE",
+                                        (255, 255, 255)),
+                                       ("crops 2.7x (thin box) and 4x the face; " + ref_note,
+                                        (190, 220, 255))])
+        return npu_ms(ea), e2e, model_mb(pa) + model_mb(pb), summary, fig
+    return name, run
+
+
+def bench_metric_depth(name, model):
+    def run():
+        import cv2
+        path = bm.require_model(model)
+        img = bm.load_bgr("bus.jpg")
+        e = rcdl.Engine(path)
+        est = e.depth_estimator(normalize=False)
+        m = rcdl.estimate_depth(est, img)
+        e2e = timed(lambda: rcdl.estimate_depth(est, img), iters=3, engine=e)
+        d = np.asarray(m.data, np.float32).reshape(m.height, m.width)
+        det = rcdl.Engine(bm.require_model("yolov8n_rk3588.rknn")).detector()
+        objs = []
+        for o in rcdl.detect(det, img):
+            x1, y1, x2, y2 = (int(v) for v in (o.x1, o.y1, o.x2, o.y2))
+            cx, cy, qw, qh = (x1 + x2) // 2, (y1 + y2) // 2, max(1, (x2 - x1) // 4), max(1, (y2 - y1) // 4)
+            objs.append((o, float(np.median(d[cy - qh:cy + qh, cx - qw:cx + qw]))))
+        near = {}
+        for o, z in objs:
+            n = rcdl.coco_class_name(o.class_id)
+            near[n] = min(near.get(n, 1e9), z)
+        summary = (f"{m.width}x{m.height} metres [{d.min():.1f}, {d.max():.1f}]; nearest "
+                   + ", ".join(f"{k} {v:.1f} m" for k, v in sorted(near.items())))
+        # The float model's output on the same 518 x 518 input (data/depth):
+        # whatever the scale says about the scene, it should be the model's.
+        ref_path = os.path.join(_REPO, "data", "depth", "da2_metric_outdoor_ref.npz")
+        ref_note = ""
+        if os.path.isfile(ref_path) and "outdoor" in model:
+            x = cv2.cvtColor(cv2.resize(img, (518, 518), interpolation=cv2.INTER_LINEAR), cv2.COLOR_BGR2RGB)
+            raw = np.asarray(e.infer(x[None])[0], np.float32).reshape(518, 518)[::7, ::7]
+            ref = np.load(ref_path)["depth_7"]
+            ref_note = f"median difference from the float model {100 * np.median(np.abs(raw - ref) / ref):.2f}%"
+            summary += f"; {ref_note}"
+        fig = None
+        if DRAW:
+            left = img.copy()
+            for o, z in objs:
+                fg.box(left, o.x1, o.y1, o.x2, o.y2, None, fg.class_color(o.class_id), 3)
+                fg.put(left, f"{z:.1f} m", (int(o.x1) + 6, int(o.y1) + 34), 1.1, fg.class_color(o.class_id), 2)
+            inv = 1.0 / np.maximum(d, 0.1)
+            inv = np.uint8(255 * (inv - inv.min()) / max(1e-6, float(inv.max() - inv.min())))
+            right = cv2.applyColorMap(inv, cv2.COLORMAP_INFERNO)
+            fig = fg.side_by_side(left, right, labels=("median metres in each box", "metres (near = bright)"))
+            fig = fg.caption_below(fig, f"{name}: depth in METRES, not relative (outdoor model)",
+                                   "each label: the median over the box's central half; " + ref_note)
+        return npu_ms(e), e2e, model_mb(path), summary, fig
+    return name, run
+
+
+def bench_stereo(name, model):
+    def run():
+        import cv2
+        path = bm.require_model(model)
+        data = os.path.join(_REPO, "data", "stereo")
+        left = cv2.imread(os.path.join(data, "stereo_left.jpg"))
+        right = cv2.imread(os.path.join(data, "stereo_right.jpg"))
+        if left is None or right is None:
+            raise RuntimeError("stereo pair missing from data/stereo")
+        e = rcdl.Engine(path)
+        sm = e.stereo_matcher()
+        m = rcdl.match_stereo(sm, left, right)
+        e2e = timed(lambda: rcdl.match_stereo(sm, left, right), iters=3, engine=e)
+        d = np.asarray(m.data, np.float32).reshape(m.height, m.width)
+        lo, hi = np.percentile(d, 1), np.percentile(d, 99)
+        summary = f"{m.width}x{m.height} disparity, 1-99% range {lo:.1f}-{hi:.1f} px"
+        fig = None
+        if DRAW:
+            n = np.uint8(255 * np.clip((d - lo) / max(1e-6, hi - lo), 0, 1))
+            col = cv2.applyColorMap(n, cv2.COLORMAP_INFERNO)
+            fig = fg.stack([fg.side_by_side(left, right, labels=("left", "right")),
+                            fg.side_by_side(left, col, labels=("left", "disparity (near = bright)"))])
+            fg.caption(fig, f"{name}: {summary}",
+                       "a rectified pair in, the left image's disparity out — metres = focal x baseline / it")
+        return npu_ms(e), e2e, model_mb(path), summary, fig
+    return name, run
+
+
+def bench_video_tracking(name, files):
+    """EdgeTAM: a box on the first frame (the detector's, around one person),
+    then a mask per frame from its memory alone. The frames are bus.jpg under a
+    slow zoom and pan, so where the person must be in every frame is KNOWN: the
+    first mask carried by the same warp. The result reports the mask's IoU with
+    that. (A click works too, but on a coat it means the coat.)"""
+    def run():
+        import cv2
+        paths = [bm.require_model(f) for f in files]
+        img = bm.load_bgr("bus.jpg")
+        H, W = img.shape[:2]
+        people = _people(img)
+        if not people:
+            raise RuntimeError("no person to track")
+        p = min(people, key=lambda d: abs((d.x1 + d.x2) / 2 - W / 2))  # the one nearest the middle
+        box = (p.x1, p.y1, p.x2, p.y2)
+
+        def warp(i):  # 2% zoom on the centre and 6 px left per frame
+            m = cv2.getRotationMatrix2D((W / 2, H / 2), 0, 1.0 + 0.02 * i)
+            m[0, 2] -= 6 * i
+            return m
+
+        n = 11
+        frames = [cv2.warpAffine(img, warp(i), (W, H), flags=cv2.INTER_LINEAR,
+                                 borderMode=cv2.BORDER_REFLECT) for i in range(n)]
+        t = rcdl.VideoObjectTracker.from_files(*paths)
+        masks = [np.asarray(t.start(frames[0], box=box).data, np.uint8)]
+        ms = []
+        for f in frames[1:]:
+            t0 = time.perf_counter()
+            masks.append(np.asarray(t.track(f).data, np.uint8))
+            ms.append((time.perf_counter() - t0) * 1e3)
+        ious = []
+        for i in range(1, n):
+            want = cv2.warpAffine(masks[0], warp(i), (W, H), flags=cv2.INTER_NEAREST) > 0
+            got = masks[i] > 0
+            ious.append((want & got).sum() / max(1, (want | got).sum()))
+        summary = (f"box on frame 0, {n - 1} frames from memory: IoU with the known motion "
+                   f"min {min(ious):.3f}, mean {np.mean(ious):.3f}")
+        fig = None
+        if DRAW:
+            tiles = []
+            for i in (0, n // 2, n - 1):
+                tile = frames[i].copy()
+                fg.blend_mask(tile, masks[i] > 0, (60, 200, 240), 0.55)
+                if i == 0:
+                    fg.box(tile, *box, None, (255, 255, 255), 3)
+                fg.put(tile, f"frame {i}" + (": the prompt box" if i == 0 else f": IoU {ious[i - 1]:.3f}"),
+                       (14, 44), 1.3, (255, 255, 255), 3)
+                tiles.append(tile)
+            fig = fg.hstack(tiles, 560)
+            fig = fg.caption_below(fig, f"{name}: one box, then {n - 1} frames from memory, "
+                                        f"IoU min {min(ious):.3f}",
+                                   "frames: the photo under a known zoom + pan, so the right mask is known")
+        return float("nan"), float(np.median(ms)), sum(model_mb(q) for q in paths), summary, fig
+    return name, run
+
+
+# --------------------------------------------------------------------------- #
+# Speech and sound. `e2e` is one call on the clip; the result is checked      #
+# against a reference text or a known answer, and the figure is the clip's    #
+# spectrogram with what came out of it.                                        #
+# --------------------------------------------------------------------------- #
+_LIBRI = "librispeech_1272-128104-0000.wav"
+# LibriSpeech's own transcript of that clip (data/README.md).
+_LIBRI_TEXT = "mister quilter is the apostle of the middle classes and we are glad to welcome his gospel"
+
+
+def _zh_reference(name):
+    for line in _lines(os.path.join(_REPO, "data", "audio", "transcripts.tsv")):
+        clip, text = line.split("\t")
+        if clip == name:
+            return text
+    raise KeyError(name)
+
+
+def _speech_figure(pcm, sr, lines):
+    fig = fg.spectrogram(pcm, sr, 900, 300)
+    pad = np.full((26 * len(lines) + 20, fig.shape[1], 3), 16, np.uint8)
+    fig = np.vstack([fig, pad])
+    return fg.panel(fig, lines, alpha=1.0, bold_first=True)
+
+
+def _wrap(text, n=88):
+    out, cur = [], ""
+    for w in text.split():
+        if cur and len(cur) + 1 + len(w) > n:
+            out.append(cur)
+            cur = w
+        else:
+            cur = f"{cur} {w}".strip()
+    return out + ([cur] if cur else [])
+
+
+def bench_sensevoice(name, model, tokens, cmvn):
+    def run():
+        asr = rcdl.SenseVoiceAsr.from_files(bm.require_model(model), bm.require_model(tokens),
+                                            bm.require_model(cmvn))
+        en, zh = _wav(_LIBRI), _wav("aishell1_test_1.wav")
+        r_en, r_zh = asr.transcribe(en), asr.transcribe(zh)
+        e2e = timed(lambda: asr.transcribe(en), iters=3, warmup=1)
+        wer = _edits(_words(r_en.text), _LIBRI_TEXT.split())
+        ref_zh = _zh_reference("aishell1_test_1.wav")
+        cer = _edits([c for c in r_zh.text if c.isalnum()], list(ref_zh))
+        summary = (f"en [{r_en.language} {r_en.emotion} {r_en.event}] {wer}/{len(_LIBRI_TEXT.split())} "
+                   f"words wrong; zh [{r_zh.language}] {cer}/{len(ref_zh)} characters wrong: {r_zh.text}")
+        fig = None
+        if DRAW:
+            lines = [(f"{name}: {len(en) / 16000:.1f} s of English in {e2e:.0f} ms, "
+                      f"{wer} of {len(_LIBRI_TEXT.split())} words wrong", (255, 255, 255)),
+                     (f"tags: language {r_en.language}, emotion {r_en.emotion}, event {r_en.event}",
+                      (190, 220, 255))]
+            lines += [(l, (150, 220, 150)) for l in _wrap(r_en.text)]
+            lines.append((f"(and the Mandarin clip: {cer} of {len(ref_zh)} characters wrong)",
+                          (190, 190, 190)))
+            fig = _speech_figure(en, 16000, lines)
+        return float("nan"), e2e, model_mb(bm.require_model(model)), summary, fig
+    return name, run
+
+
+def bench_moonshine(name, enc, dec, tokens):
+    def run():
+        pe, pd = bm.require_model(enc), bm.require_model(dec)
+        asr = rcdl.MoonshineAsr.from_files(pe, pd, bm.require_model(tokens))
+        en = _wav(_LIBRI)
+        text = asr.transcribe(en)
+        e2e = timed(lambda: asr.transcribe(en), iters=3, warmup=1)
+        wer = _edits(_words(text), _LIBRI_TEXT.split())
+        summary = f"{wer}/{len(_LIBRI_TEXT.split())} words wrong: {text}"
+        fig = None
+        if DRAW:
+            lines = [(f"{name}: {len(en) / 16000:.1f} s of English in {e2e:.0f} ms, "
+                      f"{wer} of {len(_LIBRI_TEXT.split())} words wrong", (255, 255, 255))]
+            lines += [(l, (150, 220, 150)) for l in _wrap(text)]
+            lines.append(("scored against LibriSpeech's own transcript", (190, 190, 190)))
+            fig = _speech_figure(en, 16000, lines)
+        return float("nan"), e2e, model_mb(pe) + model_mb(pd), summary, fig
+    return name, run
+
+
+_KOKORO = dict(text="kokoro_text_l128_fp16.rnpu",
+               f0n=("kokoro_f0n_t256_fp16.rnpu", "kokoro_f0n_t512_fp16.rnpu"),
+               dec=("kokoro_dec_t256_fp16.rnpu", "kokoro_dec_t512_fp16.rnpu"),
+               source="kokoro_source.npy", tokens="kokoro_tokens.json",
+               lexicon="kokoro_lexicon_zh.txt", lexicon_en="kokoro_lexicon_en.txt")
+
+
+def _kokoro(voice):
+    k = {key: (tuple(bm.require_model(v) for v in val) if isinstance(val, tuple) else bm.require_model(val))
+         for key, val in _KOKORO.items()}
+    return rcdl.KokoroTts.from_files(k["text"], list(k["f0n"]), list(k["dec"]), k["source"], k["tokens"],
+                                     k["lexicon"], bm.require_model(voice), k["lexicon_en"]), k
+
+
+def bench_kokoro(name):
+    """Speech synthesis, judged by ear on the board: the English output goes
+    through Moonshine and the Mandarin through SenseVoice, and the result
+    reports how much of the text came back."""
+    sentence_en = "The weather is lovely today. Let's meet by the library this afternoon."
+    sentence_zh = "今天天气很好，我们去公园散步吧。"
+
+    def run():
+        tts, k = _kokoro("kokoro_voice_af_maple.npy")
+        r = tts.synthesize(sentence_en)
+        pcm = np.asarray(r.pcm, np.float32)
+        secs = len(pcm) / r.sample_rate
+        e2e = timed(lambda: tts.synthesize(sentence_en), iters=3, warmup=1)
+        heard, wer = "", None
+        mo = [bm.find_model(f) for f in ("moonshine_s_enc_10s_fp16.rnpu", "moonshine_s_step_l128_fp16.rnpu",
+                                         "moonshine_s_tokens.json")]
+        if all(mo):
+            heard = rcdl.MoonshineAsr.from_files(*mo).transcribe(_resample(pcm, r.sample_rate, 16000))
+            wer = _edits(_words(heard), _words(sentence_en))
+        zh_note = ""
+        sv = [bm.find_model(f) for f in ("sensevoice_small_166_fp16.rnpu", "sensevoice_tokens.txt",
+                                         "sensevoice_am.mvn")]
+        if all(sv):
+            tts.set_voice(bm.require_model("kokoro_voice_zf_001.npy"))
+            z = np.asarray(tts.synthesize(sentence_zh).pcm, np.float32)
+            got = rcdl.SenseVoiceAsr.from_files(*sv).transcribe(_resample(z, 24000, 16000), language="zh").text
+            ref = [c for c in sentence_zh if c.isalnum()]
+            zh_note = f"; zh: SenseVoice hears {got} ({_edits([c for c in got if c.isalnum()], ref)}/{len(ref)} wrong)"
+        summary = (f"{secs:.1f} s of speech in {e2e:.0f} ms (real-time factor {e2e / 1000 / secs:.2f})"
+                   + (f"; Moonshine hears {wer}/{len(_words(sentence_en))} words wrong" if wer is not None else "")
+                   + zh_note)
+        fig = None
+        if DRAW:
+            lines = [(f"{name}: {secs:.1f} s of 24 kHz speech in {e2e:.0f} ms, "
+                      f"real-time factor {e2e / 1000 / secs:.2f}", (255, 255, 255)),
+                     (f"said:  {sentence_en}", (190, 220, 255))]
+            if wer is not None:
+                lines.append((f"heard: {heard}  (Moonshine on the board, {wer} words wrong)", (150, 220, 150)))
+            fig = _speech_figure(pcm, r.sample_rate, lines)
+        mb = model_mb(k["text"]) + sum(model_mb(p) for p in k["f0n"] + k["dec"])
+        return float("nan"), e2e, mb, summary, fig
+    return name, run
+
+
+def bench_speaker(name, model):
+    """Voice embeddings: two synthetic voices (Kokoro's zf_001 and zm_010),
+    two sentences each, and two recorded clips. The same voice has to agree
+    with itself across sentences and not with the others."""
+    sentences = ("今天天气很好，我们去公园散步吧。", "请把这份文件发给我，谢谢。")
+
+    def run():
+        path = bm.require_model(model)
+        e = rcdl.Engine(path)
+        spk = rcdl.SpeakerEmbedder(e)
+        tts, _ = _kokoro("kokoro_voice_zf_001.npy")
+        clips, labels = [], []
+        for voice, tag in (("kokoro_voice_zf_001.npy", "zf"), ("kokoro_voice_zm_010.npy", "zm")):
+            tts.set_voice(bm.require_model(voice))
+            for i, s in enumerate(sentences):
+                clips.append(_resample(np.asarray(tts.synthesize(s).pcm, np.float32), 24000, 16000))
+                labels.append(f"{tag} s{i + 1}")
+        for k in (1, 3):
+            clips.append(_wav(f"aishell1_test_{k}.wav"))
+            labels.append(f"clip {k}")
+        vecs = np.stack([spk.embed(c) for c in clips])
+        e2e = timed(lambda: spk.embed(clips[-1]), engine=e)
+        sim = vecs @ vecs.T
+        same = min(float(sim[0, 1]), float(sim[2, 3]))
+        cross = max(float(sim[i, j]) for i in (0, 1) for j in range(2, len(clips)))
+        cross = max(cross, max(float(sim[i, j]) for i in (2, 3) for j in range(4, len(clips))))
+        summary = (f"same voice, two sentences: >= {same:.3f}; a Kokoro voice against any other voice: "
+                   f"<= {cross:.3f}")
+        fig = None
+        if DRAW:
+            import cv2
+            n, cell, x0, y0 = len(clips), 90, 110, 40
+            fig = np.full((y0 + n * cell + 80, x0 + n * cell + 20, 3), 24, np.uint8)
+            for i in range(n):
+                fg.put(fig, labels[i], (10, y0 + i * cell + cell // 2 + 6), 0.5, (220, 220, 220))
+                fg.put(fig, labels[i], (x0 + i * cell + 12, y0 - 12), 0.5, (220, 220, 220))
+                for j in range(n):
+                    v = float(sim[i, j])
+                    shade = np.uint8([[int(255 * np.clip((v + 0.2) / 1.2, 0, 1))]])
+                    col = tuple(int(c) for c in cv2.applyColorMap(shade, cv2.COLORMAP_VIRIDIS)[0, 0])
+                    cv2.rectangle(fig, (x0 + j * cell, y0 + i * cell), (x0 + (j + 1) * cell - 3,
+                                  y0 + (i + 1) * cell - 3), col, -1)
+                    fg.put(fig, f"{v:+.2f}", (x0 + j * cell + 18, y0 + i * cell + cell // 2 + 6), 0.55)
+            fg.caption(fig, f"{name}: cosine between voice embeddings, same voice >= {same:.2f}",
+                       "zf, zm: two Kokoro voices, two sentences each; clip 1, 3: AISHELL-1 recordings")
+        return npu_ms(e), e2e, model_mb(path), summary, fig
+    return name, run
+
+
+def bench_audio_tag(name, model, labels):
+    """Sound events: a recorded sentence, a pure 1 kHz tone and white noise —
+    three answers that need no annotator."""
+    def run():
+        path = bm.require_model(model)
+        e = rcdl.Engine(path)
+        tagger = rcdl.AudioTagger(e, rcdl.load_audioset_labels(bm.require_model(labels)))
+        t = np.arange(3 * 16000) / 16000.0
+        clips = [("speech", _wav("aishell1_test_1.wav")),
+                 ("1 kHz tone", (0.3 * np.sin(2 * np.pi * 1000 * t)).astype(np.float32)),
+                 ("white noise", np.random.default_rng(0).normal(0, 0.1, t.shape).astype(np.float32))]
+        tops = [(n, tagger.top(c, 3)) for n, c in clips]
+        e2e = timed(lambda: tagger.probabilities(clips[0][1]), engine=e)
+        summary = "; ".join(f"{n} -> {top[0][0]} {top[0][1]:.2f}" for n, top in tops)
+        fig = None
+        if DRAW:
+            gap = np.zeros(4000, np.float32)
+            pcm = np.concatenate([x for _, c in clips for x in (c, gap)][:-1])
+            lines = [(f"{name}: AudioSet's 527 classes, {e2e:.0f} ms a clip", (255, 255, 255))]
+            for n, top in tops:
+                lines.append((f"{n}: " + ", ".join(f"{k} {v:.2f}" for k, v in top), (150, 220, 150)))
+            fig = _speech_figure(pcm, 16000, lines)
+        return npu_ms(e), e2e, model_mb(path), summary, fig
+    return name, run
+
+
 TASKS = [
     bench_detection("det", "yolov8n_rk3588.rknn"),
     bench_detection("det_yolo11", "yolo11n_rk3588.rknn"),
     bench_detection("det_yolo26", "yolo26n_rk3588.rknn"),
+    bench_detr("det_rfdetr", "rfdetr_nano_384_fp16.rnpu",
+               note="DETR: 300 queries, no NMS; RF-DETR's COCO ids mapped to the 80 classes"),
+    bench_detr("det_dfine", "dfine_n_640_fp16.rnpu", coco_ids=False,
+               note="DETR: 300 queries, no NMS; the image stretched onto the input, as trained"),
     bench_classification("cls", "resnet18_rk3588.rknn"),
     bench_classification("cls_yolo26", "yolo26n-cls_rk3588.rknn", softmax=False),
     bench_instance_seg("instance_seg", "yolov8n-seg_rk3588.rknn"),
+    bench_detr_seg("instance_seg_rfdetr", "rfdetr_seg_nano_312_fp16.rnpu"),
     bench_semantic_seg("semantic_seg", "ppseg_rk3588.rknn"),
     bench_semantic_seg("semantic_seg_yolo26", "yolo26n_sem_640_i8_rk3588.rknn"),
     bench_pose("pose", "yolov8n-pose_rk3588.rknn"),
+    bench_rtmo("pose_rtmo", "rtmo_s_dense_640_fp16.rnpu", "rtmo_s_dcc_8_fp16.rnpu"),
     bench_obb("obb", "yolov8n-obb_rk3588.rknn"),
     bench_depth("depth", "depth_anything_v2_vits_308_rk3588.rknn"),
+    bench_metric_depth("depth_metric", "depth_anything_v2_metric_outdoor_vits_518_fp16.rnpu"),
+    bench_stereo("stereo", "las2_s_640x384_fp16.rnpu"),
     bench_ocr("ocr", "ppocrv4_det_rk3588.rknn", "ppocrv4_rec_rk3588.rknn"),
     bench_ocr("ocr_v6", "ppocrv6_medium_det_rk3588.rknn",
               "ppocrv6_medium_rec_logits_rk3588.rknn",
               dict_name="ppocr_keys_v6_18710.txt", det_thresholds=(0.2, 0.45, 1.4),
               logits=True),
+    bench_detr("doc_layout", "pp_doclayout_plus_l_800_fp16.rnpu", image="doc_page.jpg",
+               labels="pp_doclayout_plus_l_labels.txt",
+               note="PP-DocLayout_plus-L: 20 layout classes, DETR, no NMS"),
+    bench_box_score("doc_layout_fast", "pp_doclayout_s_480_fp16.rnpu", "doc_page.jpg",
+                    "pp_doclayout_s_labels.txt",
+                    note="PP-DocLayout-S: 23 layout classes, per-class NMS on the CPU"),
+    bench_doc_orientation("doc_orientation", "pp_lcnet_doc_ori_224_fp16.rnpu"),
     bench_face("face", "retinaface_rk3588.rknn"),
     bench_reid("reid", "osnet_x0_25_msmt17_rk3588.rknn"),
     bench_features("features", "xfeat_640x480_i8_rk3588.rknn"),
@@ -707,23 +1394,48 @@ TASKS = [
                      "edge_sam_3x_decoder_fp16_rk3588.rknn"),
     bench_wholebody("wholebody", "rtmw_s_133_256x192_fp16_rk3588.rknn"),
     bench_face_recognition("face_recognition", "arcface_r50_112_fp16_rk3588.rknn"),
+    bench_face_recognition("face_recognition_lvface", "lvface_t_112_fp16.rnpu",
+                           note="LVFace-T: a ViT face model with MIT weights"),
+    bench_liveness("liveness", "minifasnet_v2_80_fp16.rnpu", "minifasnet_v1se_80_fp16.rnpu"),
+    bench_zero_shot("zero_shot", "pe_core_s16_384_fp16.rnpu", "pe_core_s16_384_text_coco80.npy",
+                    "pe_core_s16_384_labels.txt"),
+    bench_video_tracking("video_tracking", [f"edgetam_{n}_fp16.rnpu" for n in
+                                            ("enc_1024", "memattn_1024", "dec_p2", "dec_p3", "memenc_1024")]),
     bench_open_vocab("open_vocab", "yoloe_11s_coco80_rk3588.rknn"),
     bench_open_vocab("open_vocab_prompts", "yoloe_11s_streetwear_rk3588.rknn"),
     bench_open_vocab_seg("open_vocab_seg", "yoloe_11s_coco80_seg_rk3588.rknn"),
     bench_panoptic_drive("panoptic_drive", "yolop_cut_640_i8_rk3588.rknn"),
+    bench_sensevoice("asr_sensevoice", "sensevoice_small_166_fp16.rnpu", "sensevoice_tokens.txt",
+                     "sensevoice_am.mvn"),
+    bench_moonshine("asr_moonshine", "moonshine_s_enc_10s_fp16.rnpu", "moonshine_s_step_l128_fp16.rnpu",
+                    "moonshine_s_tokens.json"),
+    bench_kokoro("tts_kokoro"),
+    bench_speaker("speaker", "campplus_zh_en_300_fp16.rnpu"),
+    bench_audio_tag("audio_tag", "efficientat_mn10_as_1000_fp16.rnpu", "audioset_labels.csv"),
 ]
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--only", help="comma-separated task names")
+    ap.add_argument("--runtime", choices=("open", "rknn"), default="open",
+                    help="open: RCDL's own NPU runtime, the .rnpu beside each .rknn (default); "
+                         "rknn: the .rknn builds on librknnrt")
     ap.add_argument("--json", help="write the rows here as JSON")
     ap.add_argument("--markdown", help="write a table here")
+    ap.add_argument("--board", metavar="LABEL", help="name this board's columns in --markdown")
+    ap.add_argument("--compare", metavar="LABEL=JSON",
+                    help="add another board's infer/e2e columns to --markdown, from its --json")
+    ap.add_argument("--rows", metavar="JSON",
+                    help="take the rows from an earlier --json instead of running (to rebuild --markdown)")
     ap.add_argument("--figures", nargs="?", const=os.path.join(_HERE, "figures"),
                     help="also draw a check figure per task into this directory "
                          "(default benchmarks/figures)")
     args = ap.parse_args()
     wanted = set(args.only.split(",")) if args.only else None
+    # Read by rcdl.Engine when it opens a model, so setting it here is enough.
+    os.environ["RCDL_OPEN_NPU"] = "1" if args.runtime == "open" else "0"
+    print(f"  runtime: {'RCDL open NPU (.rnpu)' if args.runtime == 'open' else 'librknnrt (.rknn)'}")
 
     global DRAW
     DRAW = args.figures is not None
@@ -735,7 +1447,11 @@ def main():
             DRAW = False
 
     rows, skipped = [], []
-    for name, run in TASKS:
+    if args.rows:
+        with open(args.rows, encoding="utf-8") as f:
+            saved = json.load(f)
+        rows = [r for r in saved["rows"] if not wanted or r["task"] in wanted]
+    for name, run in ([] if args.rows else TASKS):
         if wanted and name not in wanted:
             continue
         try:
@@ -778,14 +1494,40 @@ def main():
 
     if args.json:
         with open(args.json, "w", encoding="utf-8") as f:
-            json.dump(dict(rows=rows, skipped=skipped), f, indent=1, ensure_ascii=False)
+            json.dump(dict(runtime=args.runtime, rows=rows, skipped=skipped), f, indent=1,
+                      ensure_ascii=False)
         print("wrote", args.json)
     if args.markdown:
-        table = ["| task | infer ms | e2e ms | model MB | result |", "|---|---|---|---|---|"]
+        other, label = {}, None
+        if args.compare:
+            label, path = args.compare.split("=", 1)
+            with open(path, encoding="utf-8") as f:
+                other = {r["task"]: r for r in json.load(f)["rows"]}
+
+        def ms(v, digits):
+            return "—" if v is None else f"{v:.{digits}f}"
+
+        def same(a, b):
+            # The result strings, less the timings some of them carry.
+            import re
+            strip = lambda t: re.sub(r"[\d.]+ ?(ms|s)\b|real-time factor [\d.]+", "#", t)  # noqa: E731
+            return strip(a) == strip(b)
+
+        mine = f" ({args.board})" if args.board else ""
+        head = f"| task | infer ms{mine} | e2e ms{mine} |"
+        rule = "|---|---|---|"
+        if label:
+            head += f" infer ms ({label}) | e2e ms ({label}) |"
+            rule += "---|---|"
+        table = [head + " model MB | result |", rule + "---|---|"]
         for r in rows:
-            inf = "—" if r["infer_ms"] is None else f"{r['infer_ms']:.2f}"
-            table.append(f"| {r['task']} | {inf} | {r['e2e_ms']:.1f} | {r['model_mb']:.1f} | "
-                         f"{r['result']} |")
+            line = f"| {r['task']} | {ms(r['infer_ms'], 2)} | {r['e2e_ms']:.1f} |"
+            if label:
+                o = other.get(r["task"])
+                line += (f" {ms(o['infer_ms'], 2)} | {o['e2e_ms']:.1f} |" if o else " — | — |")
+                if o and not same(o["result"], r["result"]):
+                    print(f"  note: {r['task']} differs on {label}: {o['result']}")
+            table.append(line + f" {r['model_mb']:.1f} | {r['result']} |")
         block = "\n".join(table)
         # Replace only the table when the file already has the markers, so the
         # prose around it survives a regeneration — otherwise the documented

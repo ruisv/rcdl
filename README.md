@@ -24,7 +24,7 @@
 | <img src="benchmarks/figures/depth.jpg" width="260"> | <img src="benchmarks/figures/ocr.jpg" width="260"> | <img src="benchmarks/figures/open_vocab_prompts.jpg" width="260"> |
 | 单目深度 | OCR | 开放词表检测 |
 
-全部 18 类任务的效果图见[下方图库](#效果图库)，每一张都是板上实跑生成的。
+33 类任务（视觉与语音）的效果图见[下方图库](#效果图库)，每一张都是在板上用自研 NPU 运行时实跑生成的。
 
 ## 为什么用 RCDL
 
@@ -33,7 +33,7 @@ Rockchip 官方给的是三套互不相干的 C 库：`librknnrt`（NPU，闭源
 通常要几周。RCDL 把这件事做完了，还把 NPU 这一层换成了自己的实现：
 
 - **自研 NPU 栈，自主可控。** 从 ONNX 到上板运行，编译器、量化工具、运行时和内核驱动都是 RCDL 自己的，全部开源，不需要 librknnrt、rknn-toolkit2 或瑞芯微的头文件（[总览](docs/OPEN_NPU.zh.md)）。注册表里的每个模型都有自研栈的 `.rnpu` 构建，整套板上测试在自研栈和官方运行时上结果相同；官方的 `.rknn` 照样能加载。
-- **十行代码出结果。** `Engine` 加一个任务类，检测、分割、姿态、OCR、人脸、深度、跟踪等 18 类视觉任务开箱即用。
+- **十行代码出结果。** `Engine` 加一个任务类，检测、分割、姿态、OCR、人脸、深度、跟踪等 28 类视觉任务和 10 类语音任务开箱即用。
 - **整条语音链也在板上。** 唤醒词、端点检测、语音识别、指令匹配、语音合成，和视觉任务共用同一套 `Engine` + 任务类写法；网络在 NPU，特征提取、搜索、解码和文本前端在 CPU，不引入任何第三方库。
 - **硬件各司其职。** 模型在 NPU，缩放和色彩转换在 RGA，编解码在 VPU。CPU 只做后处理，以及硬件做不了时的回退。
 - **真正的零拷贝。** 解码帧、RGA、NPU 输入张量、编码器共用同一块 dma-buf，中间没有 `memcpy`。
@@ -182,7 +182,8 @@ target_link_libraries(app PRIVATE rcdl::rcdl)
 
 ## 性能
 
-RK3588S 实测（官方运行时 librknnrt 2.3.2，驱动 0.9.8），完整表格和复现方法见 [`benchmarks/RESULTS.md`](benchmarks/RESULTS.md)；
+下表是 RK3588S 实测（官方运行时 librknnrt 2.3.2，驱动 0.9.8）。全部任务在自研 NPU 运行时上的延迟和结果
+（RK3588S 与 RK3588 两块板）及复现方法见 [`benchmarks/RESULTS.md`](benchmarks/RESULTS.md)；
 自研 NPU 栈上各模型的单独计时见 [`docs/OPEN_NPU.zh.md`](docs/OPEN_NPU.zh.md) 和 [`docs/MODELS.md`](docs/MODELS.md)。
 
 | | |
@@ -274,7 +275,7 @@ librknnrt、不用 rknn-toolkit2，编译也不需要瑞芯微的头文件）：
 ## 效果图库
 
 <details>
-<summary>展开全部 18 张</summary>
+<summary>展开全部 33 张</summary>
 
 | | | |
 |:--:|:--:|:--:|
@@ -290,9 +291,21 @@ librknnrt、不用 rknn-toolkit2，编译也不需要瑞芯微的头文件）：
 | OCR | 稀疏特征 + 匹配 | 可提示分割 |
 | <img src="benchmarks/figures/open_vocab_prompts.jpg" width="250"> | <img src="benchmarks/figures/panoptic_drive.jpg" width="250"> | <img src="benchmarks/figures/cls.jpg" width="250"> |
 | 开放词表检测（`sneakers`） | 全景驾驶 | 分类 |
+| <img src="benchmarks/figures/det_rfdetr.jpg" width="250"> | <img src="benchmarks/figures/instance_seg_rfdetr.jpg" width="250"> | <img src="benchmarks/figures/pose_rtmo.jpg" width="250"> |
+| DETR 检测（RF-DETR，无 NMS） | DETR 实例分割 | 一阶段多人姿态（RTMO） |
+| <img src="benchmarks/figures/depth_metric.jpg" width="250"> | <img src="benchmarks/figures/stereo.jpg" width="250"> | <img src="benchmarks/figures/video_tracking.jpg" width="250"> |
+| 度量深度（米） | 双目深度 | 视频目标跟踪（EdgeTAM） |
+| <img src="benchmarks/figures/doc_layout.jpg" width="250"> | <img src="benchmarks/figures/doc_orientation.jpg" width="250"> | <img src="benchmarks/figures/zero_shot.jpg" width="250"> |
+| 文档版面分析 | 文档方向 | 图文零样本分类（PE-Core） |
+| <img src="benchmarks/figures/liveness.jpg" width="250"> | <img src="benchmarks/figures/speaker.jpg" width="250"> | <img src="benchmarks/figures/audio_tag.jpg" width="250"> |
+| 人脸活体 | 说话人识别 | 声音事件识别 |
+| <img src="benchmarks/figures/asr_sensevoice.jpg" width="250"> | <img src="benchmarks/figures/asr_moonshine.jpg" width="250"> | <img src="benchmarks/figures/tts_kokoro.jpg" width="250"> |
+| 多语种语音识别（SenseVoice） | 英文语音识别（Moonshine） | 语音合成（Kokoro，板上识别回读） |
 
-这些图由 `benchmarks/bench.py --figures` 在板上生成，和性能表来自同一次运行，
-所以图和数字描述的是同一个构建。
+这些图由 `benchmarks/bench.py --figures` 在板上用自研 NPU 运行时（`.rnpu`）生成，和
+[`benchmarks/RESULTS.md`](benchmarks/RESULTS.md) 的表格来自同一次运行，所以图和数字描述的是同一个构建。
+语音任务的图是录音的频谱图加上识别或合成的结果；凡是有标准答案的（参考文本、已知的运动、浮点模型的输出），
+图上都写明了对照结果。
 
 </details>
 

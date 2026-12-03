@@ -79,6 +79,24 @@ def caption(img, text, sub=None):
                  bold_first=True)
 
 
+def pad_below(img, n_lines):
+    """The image with a dark strip under it, as tall as a panel of `n_lines`:
+    for composite figures, where a caption over the picture would hide part
+    of the result."""
+    strip = np.full((14 + 24 * n_lines, img.shape[1], 3), 16, np.uint8)
+    return np.vstack([img, strip])
+
+
+def caption_below(img, text, sub=None):
+    """caption(), on a strip added under the image."""
+    return caption(pad_below(img, 2 if sub else 1), text, sub)
+
+
+def panel_below(img, lines):
+    """panel(), on a strip added under the image."""
+    return panel(pad_below(img, len(lines)), lines, alpha=1.0, bold_first=True)
+
+
 def class_color(i):
     """Stable per-class colour, spread over the hue circle."""
     cv2 = _cv2()
@@ -168,6 +186,63 @@ def bars(img, rows, title=None):
             (255, 255, 255), 1)
         y += 26
     return img
+
+
+def spectrogram(pcm, sr, width=900, height=260, n_mels=80):
+    """A log-mel spectrogram of `pcm` as a BGR image, low frequencies at the
+    bottom — for the speech and sound tasks, whose result is text or a label
+    and whose evidence is the recording it came from.
+
+    Plain numpy (Hann window, a triangular mel bank), so a figure needs nothing
+    beyond what the rest of the benchmark needs."""
+    cv2 = _cv2()
+    x = np.asarray(pcm, np.float64).ravel()
+    n_fft = 1 << int(np.ceil(np.log2(0.032 * sr)))  # ~32 ms
+    hop = max(1, len(x) // width) if len(x) > width * 4 else n_fft // 4
+    win = np.hanning(n_fft + 1)[:-1]
+    if len(x) < n_fft:
+        x = np.pad(x, (0, n_fft - len(x)))
+    frames = 1 + (len(x) - n_fft) // hop
+    idx = np.arange(n_fft)[None, :] + hop * np.arange(frames)[:, None]
+    power = np.abs(np.fft.rfft(x[idx] * win, axis=1)) ** 2
+    mel = lambda f: 2595.0 * np.log10(1.0 + f / 700.0)  # noqa: E731
+    imel = lambda m: 700.0 * (10.0 ** (m / 2595.0) - 1.0)  # noqa: E731
+    pts = imel(np.linspace(mel(20.0), mel(sr / 2.0), n_mels + 2))
+    bins = np.fft.rfftfreq(n_fft, 1.0 / sr)
+    bank = np.zeros((n_mels, len(bins)))
+    for m in range(n_mels):
+        lo, c, hi = pts[m:m + 3]
+        bank[m] = np.clip(np.minimum((bins - lo) / (c - lo), (hi - bins) / (hi - c)), 0, None)
+    db = 10.0 * np.log10(power @ bank.T + 1e-10)
+    db = np.clip((db - (db.max() - 70.0)) / 70.0, 0.0, 1.0)  # a 70 dB window under the peak
+    img = np.uint8(255 * db.T[::-1])
+    img = cv2.resize(img, (width, height), interpolation=cv2.INTER_LINEAR)
+    return cv2.applyColorMap(img, cv2.COLORMAP_MAGMA)
+
+
+def stack(rows, gap=8):
+    """Images one above another at the same width."""
+    cv2 = _cv2()
+    w = max(r.shape[1] for r in rows)
+    out = []
+    for i, r in enumerate(rows):
+        if r.shape[1] != w:
+            r = cv2.resize(r, (w, int(round(r.shape[0] * w / r.shape[1]))))
+        out.append(r)
+        if i + 1 < len(rows):
+            out.append(np.full((gap, w, 3), 24, np.uint8))
+    return np.vstack(out)
+
+
+def hstack(images, height, gap=8):
+    """Images side by side at one height."""
+    cv2 = _cv2()
+    out = []
+    for i, a in enumerate(images):
+        out.append(cv2.resize(a, (int(round(a.shape[1] * height / a.shape[0])), height)))
+        if i + 1 < len(images):
+            out.append(np.full((height, gap, 3), 24, np.uint8))
+    return np.hstack(out)
 
 
 def save(fig, out_dir, name):

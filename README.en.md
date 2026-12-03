@@ -24,7 +24,7 @@ One C++ / Python API over VPU codecs → RGA preprocessing → NPU inference →
 | <img src="benchmarks/figures/depth.jpg" width="260"> | <img src="benchmarks/figures/ocr.jpg" width="260"> | <img src="benchmarks/figures/open_vocab_prompts.jpg" width="260"> |
 | Monocular depth | OCR | Open-vocabulary detection |
 
-All 18 tasks are in the [gallery below](#gallery); every picture was produced on the board.
+33 tasks, vision and speech, are in the [gallery below](#gallery); every picture was produced on the board, on RCDL's own NPU runtime.
 
 ## Why RCDL
 
@@ -35,7 +35,7 @@ post-processing right, is usually weeks of work. RCDL is that work, done, with
 an NPU layer of its own:
 
 - **An NPU stack of its own, under your control.** From ONNX to the board, the compiler, the quantizer, the runtime and the kernel driver are RCDL's, all open source; no librknnrt, rknn-toolkit2 or Rockchip header is needed ([overview](docs/OPEN_NPU.md)). Every model in the registry has an `.rnpu` build for it, and the whole board test suite gives the same results on it as on Rockchip's runtime; Rockchip's `.rknn` models still load.
-- **Ten lines to a result.** An `Engine` plus a task class. Detection, segmentation, pose, OCR, faces, depth, tracking — 18 vision tasks work out of the box.
+- **Ten lines to a result.** An `Engine` plus a task class. Detection, segmentation, pose, OCR, faces, depth, tracking — 28 vision tasks and 10 speech tasks work out of the box.
 - **The whole voice chain is on the board too.** Wake word, voice activity, speech recognition, command matching and speech synthesis use the same `Engine` + task-class model as the vision tasks. The networks run on the NPU; feature extraction, search, decoding and the text front end run on the CPU, with no third-party library.
 - **Each block does its own job.** The model runs on the NPU, scaling and colour conversion on RGA, codecs on the VPU. The CPU does post-processing, and the fallback when the hardware cannot.
 - **Actually zero-copy.** The decoded frame, RGA, the NPU input tensor and the encoder share one dma-buf. There is no `memcpy` between them.
@@ -202,10 +202,11 @@ C++ classes mirror these one to one; see [`docs/CPP_API.md`](docs/CPP_API.md).
 
 ## Performance
 
-Measured on RK3588S with Rockchip's runtime (librknnrt 2.3.2, driver 0.9.8). The
-full table and how to rerun it are in [`benchmarks/RESULTS.md`](benchmarks/RESULTS.md);
-per-model times on RCDL's own NPU stack are in [`docs/OPEN_NPU.md`](docs/OPEN_NPU.md)
-and [`docs/MODELS.md`](docs/MODELS.md).
+The table below was measured on RK3588S with Rockchip's runtime (librknnrt 2.3.2,
+driver 0.9.8). Every task's latency and result on RCDL's own NPU runtime, on an
+RK3588S and an RK3588 board, and how to rerun it, are in
+[`benchmarks/RESULTS.md`](benchmarks/RESULTS.md); per-model times on the own NPU
+stack are in [`docs/OPEN_NPU.md`](docs/OPEN_NPU.md) and [`docs/MODELS.md`](docs/MODELS.md).
 
 | | |
 |---|---|
@@ -303,7 +304,7 @@ suite gives the same result on both backends. Overview:
 ## Gallery
 
 <details>
-<summary>All 18 pictures</summary>
+<summary>All 33 pictures</summary>
 
 | | | |
 |:--:|:--:|:--:|
@@ -319,9 +320,23 @@ suite gives the same result on both backends. Overview:
 | OCR | Sparse features + matching | Promptable segmentation |
 | <img src="benchmarks/figures/open_vocab_prompts.jpg" width="250"> | <img src="benchmarks/figures/panoptic_drive.jpg" width="250"> | <img src="benchmarks/figures/cls.jpg" width="250"> |
 | Open-vocabulary detection (`sneakers`) | Panoptic driving | Classification |
+| <img src="benchmarks/figures/det_rfdetr.jpg" width="250"> | <img src="benchmarks/figures/instance_seg_rfdetr.jpg" width="250"> | <img src="benchmarks/figures/pose_rtmo.jpg" width="250"> |
+| DETR detection (RF-DETR, no NMS) | DETR instance segmentation | One-stage multi-person pose (RTMO) |
+| <img src="benchmarks/figures/depth_metric.jpg" width="250"> | <img src="benchmarks/figures/stereo.jpg" width="250"> | <img src="benchmarks/figures/video_tracking.jpg" width="250"> |
+| Metric depth (metres) | Stereo depth | Video object tracking (EdgeTAM) |
+| <img src="benchmarks/figures/doc_layout.jpg" width="250"> | <img src="benchmarks/figures/doc_orientation.jpg" width="250"> | <img src="benchmarks/figures/zero_shot.jpg" width="250"> |
+| Document layout | Document orientation | Zero-shot image-text (PE-Core) |
+| <img src="benchmarks/figures/liveness.jpg" width="250"> | <img src="benchmarks/figures/speaker.jpg" width="250"> | <img src="benchmarks/figures/audio_tag.jpg" width="250"> |
+| Face liveness | Speaker recognition | Sound event tagging |
+| <img src="benchmarks/figures/asr_sensevoice.jpg" width="250"> | <img src="benchmarks/figures/asr_moonshine.jpg" width="250"> | <img src="benchmarks/figures/tts_kokoro.jpg" width="250"> |
+| Multilingual speech recognition (SenseVoice) | English speech recognition (Moonshine) | Speech synthesis (Kokoro, read back on the board) |
 
-Generated on the board by `benchmarks/bench.py --figures`, in the same run as
-the performance table, so the pictures and the numbers describe the same build.
+Generated on the board by `benchmarks/bench.py --figures` on RCDL's own NPU runtime
+(`.rnpu`), in the same run as the table in [`benchmarks/RESULTS.md`](benchmarks/RESULTS.md),
+so the pictures and the numbers describe the same build. A speech task's picture is
+the recording's spectrogram with what was recognised or synthesised; wherever there is
+a right answer (a reference text, a known motion, the float model's output), the
+picture says how close the result came.
 
 </details>
 
