@@ -8,6 +8,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-03
+
 ### Added
 - **Guides to the own NPU stack, in English and Chinese.**
   `docs/NPU_COMPILER.md` (the compiler and quantizer: every option, the
