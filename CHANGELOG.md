@@ -7,6 +7,18 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Added
+- **Video object tracking: `VideoObjectTracker`** (EdgeTAM, Apache-2.0) on
+  the open NPU backend in fp16: a click or a box on one frame, the object's
+  mask on that frame and every later one, and whether it is there at all.
+  EdgeTAM's predictor grows its memory with the video; here it is five
+  fixed-shape builds (`scripts/edgetam_export.py`: frame encoder, memory
+  attention over 7 memory slots and 16 object pointers with absent ones
+  masked, mask decoders for 2 and 3 prompt points, memory encoder with its
+  spatial perceiver) and the memory kept by the tracker. Built from the
+  exported models, the tracker gives the reference predictor's masks (two
+  videos, 25 frames each, IoU 1.000); the NPU builds on the same frames,
+  0.988 and 0.995 on average. On an RK3588: 870 ms a tracked frame on one
+  NPU core, 490 on all three.
 - **Stereo depth: `StereoMatcher`** (Lite Any Stereo V2 S, MIT) on the open
   NPU backend in fp16: a rectified pair in, the left image's disparity out, in
   source pixels at the source size (`rcdl.match_stereo`), and metric depth

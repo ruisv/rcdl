@@ -52,6 +52,7 @@
 #include "rcdl/tasks/obb.h"
 #include "rcdl/tasks/rtmo.h"
 #include "rcdl/tasks/stereo.h"
+#include "rcdl/tasks/video_tracker.h"
 #include "rcdl/tasks/open_vocab.h"
 #include "rcdl/tasks/panoptic_drive.h"
 #include "rcdl/tasks/ocr.h"
@@ -820,6 +821,29 @@ struct StereoTask {
     last_w = l.width;
     last_h = l.height;
     engine->infer();
+  }
+};
+
+// EdgeTAM over its five builds: each frame stretched onto the encoder's
+// input (RGA or the CPU) and encoded, the tracker running the rest.
+struct TrackerTask {
+  rcdl::Engine* enc;
+  rcdl::ImageView input;
+  rcdl::PreprocBackend backend;
+  rcdl::PreprocBackend last_backend = rcdl::PreprocBackend::Auto;
+  rcdl::VideoObjectTracker task;
+
+  TrackerTask(rcdl::Engine& e, rcdl::Engine& a, rcdl::Engine& d2, rcdl::Engine& d3, rcdl::Engine& m,
+              const std::string& model_input, const std::string& backend_name)
+      : enc(&e),
+        input(rcdl::engineInputView(e, 0, formatFromName(model_input))),
+        backend(backendFromName(backend_name)),
+        task(e, a, d2, d3, m) {}
+
+  /// Preproc + the encoder. Call with the GIL released.
+  void encode(const rcdl::ImageView& src) {
+    rcdl::resize(input, src, backend, rcdl::YuvRange::kStudioToFull, &last_backend);
+    enc->infer();
   }
 };
 }  // namespace
@@ -3246,6 +3270,83 @@ NB_MODULE(rcdl_py, m) {
       "boxes"_a, "logits"_a, "masks"_a, "img_w"_a, "img_h"_a, "conf_thresh"_a = 0.5f, "max_dets"_a = 300,
       "apply_sigmoid"_a = true, "coco_category_ids"_a = true,
       "decode_detr with mask logits over the model input: resized bilinearly, kept where positive, within each box");
+
+  nb::class_<rcdl::TrackedMask>(m, "TrackedMask")
+      .def_ro("width", &rcdl::TrackedMask::width)
+      .def_ro("height", &rcdl::TrackedMask::height)
+      .def_ro("iou", &rcdl::TrackedMask::iou, "the decoder's IoU estimate of the mask")
+      .def_ro("object_score", &rcdl::TrackedMask::object_score, "> 0: the object is in the frame")
+      .def_prop_ro("present", &rcdl::TrackedMask::present)
+      .def_prop_ro(
+          "data",
+          [](const rcdl::TrackedMask& t) {
+            return shapedArray<std::uint8_t>(t.data, {static_cast<std::size_t>(std::max(0, t.height)),
+                                                       static_cast<std::size_t>(std::max(0, t.width))});
+          },
+          nb::rv_policy::move, "The mask as an (h, w) uint8 array of 0 and 1")
+      .def("__repr__", [](const rcdl::TrackedMask& t) {
+        char buf[112];
+        std::snprintf(buf, sizeof(buf), "TrackedMask(%dx%d, iou %.3f, object score %.2f)", t.width, t.height, t.iou,
+                      t.object_score);
+        return std::string(buf);
+      });
+  nb::class_<TrackerTask>(m, "VideoObjectTracker")
+      .def(
+          "__init__",
+          [](TrackerTask* self, nb::handle enc, nb::handle attn, nb::handle dec2, nb::handle dec3, nb::handle menc,
+             const std::string& model_input, const std::string& backend) {
+            new (self) TrackerTask(engineFrom(enc), engineFrom(attn), engineFrom(dec2), engineFrom(dec3),
+                                   engineFrom(menc), model_input, backend);
+          },
+          "encoder"_a, "memory_attention"_a, "decoder_p2"_a, "decoder_p3"_a, "memory_encoder"_a,
+          "model_input"_a = "rgb888", "backend"_a = "cpu", nb::keep_alive<1, 2>(), nb::keep_alive<1, 3>(),
+          nb::keep_alive<1, 4>(), nb::keep_alive<1, 5>(), nb::keep_alive<1, 6>())
+      .def(
+          "start_click",
+          [](TrackerTask& p, const Contig& img, int w, int h, float x, float y, const std::string& fmt) {
+            const rcdl::ImageView v = viewFromArray(img, w, h, fmt, 0, 0);
+            nb::gil_scoped_release nogil;
+            p.encode(v);
+            return p.task.startClick(w, h, x, y);
+          },
+          "image"_a, "w"_a, "h"_a, "x"_a, "y"_a, "fmt"_a = "bgr888",
+          "Prompt with a click (source pixels) on this frame; its mask")
+      .def(
+          "start_box",
+          [](TrackerTask& p, const Contig& img, int w, int h, float x1, float y1, float x2, float y2,
+             const std::string& fmt) {
+            const rcdl::ImageView v = viewFromArray(img, w, h, fmt, 0, 0);
+            nb::gil_scoped_release nogil;
+            p.encode(v);
+            return p.task.startBox(w, h, x1, y1, x2, y2);
+          },
+          "image"_a, "w"_a, "h"_a, "x1"_a, "y1"_a, "x2"_a, "y2"_a, "fmt"_a = "bgr888",
+          "Prompt with a box (source pixels) on this frame; its mask")
+      .def(
+          "track",
+          [](TrackerTask& p, const Contig& img, int w, int h, const std::string& fmt) {
+            const rcdl::ImageView v = viewFromArray(img, w, h, fmt, 0, 0);
+            nb::gil_scoped_release nogil;
+            p.encode(v);
+            return p.task.track(w, h);
+          },
+          "image"_a, "w"_a, "h"_a, "fmt"_a = "bgr888", "The object's mask in the next frame")
+      .def_prop_ro("frame_index", [](const TrackerTask& p) { return p.task.frameIndex(); })
+      .def_prop_ro("backend", [](const TrackerTask& p) { return std::string(rcdl::backendName(p.last_backend)); });
+  m.def(
+      "tracker_choose_mask",
+      [](const Contig& masks, const Contig& iou, bool multimask) {
+        if (masks.ndim() < 3 || masks.shape(masks.ndim() - 3) != 4 || iou.size() != 4)
+          throw std::invalid_argument("tracker_choose_mask: expected masks [..., 4, h, w] and iou [4]");
+        const int h = static_cast<int>(masks.shape(masks.ndim() - 2)), w = static_cast<int>(masks.shape(masks.ndim() - 1));
+        return rcdl::trackerChooseMask(floatData(masks, "tracker_choose_mask"), floatData(iou, "tracker_choose_mask"),
+                                       h, w, multimask);
+      },
+      "masks"_a, "iou"_a, "multimask"_a, "Which of EdgeTAM's four masks it keeps");
+  m.def("tracker_memory_frames", &rcdl::trackerMemoryFrames, "t"_a,
+        "The frames whose memories frame t attends to, slot by slot (-1: none)");
+  m.def("tracker_pointer_frames", &rcdl::trackerPointerFrames, "t"_a,
+        "The frames whose object pointers frame t attends to");
 
   nb::class_<StereoTask>(m, "StereoMatcher")
       .def(

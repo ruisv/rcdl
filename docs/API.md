@@ -387,6 +387,38 @@ input pixels apart. On an RK3588: 194 ms a pair on one NPU core, 98 ms on three.
 
 ---
 
+## Video object tracking
+
+```python
+t = rcdl.VideoObjectTracker.from_files(
+    "models/edgetam_enc_1024_fp16.rnpu", "models/edgetam_memattn_1024_fp16.rnpu",
+    "models/edgetam_dec_p2_fp16.rnpu", "models/edgetam_dec_p3_fp16.rnpu",
+    "models/edgetam_memenc_1024_fp16.rnpu")
+m = t.start(first_frame, point=(x, y))         # or box=(x1, y1, x2, y2), source pixels
+for frame in frames:
+    m = t.track(frame)                          # TrackedMask: .data (h, w) 0/1, .present, .iou
+```
+
+EdgeTAM (Apache-2.0) on the open NPU backend, fp16: one click or box on the
+first frame, then the object's mask on every later one, in source pixels. What
+carries it is a memory: each segmented frame is encoded into 512 tokens, and the
+next frame attends to the prompted frame's, the six latest frames' and the
+object pointers of the fifteen latest. The tracker keeps that memory; the five
+builds (`scripts/edgetam_export.py`) are the frame encoder, the memory attention,
+the mask decoder for a click (and for tracked frames), the mask decoder for a
+box, and the memory encoder. `.present` is false where the model judges the
+object gone (occluded, out of frame); the mask is then empty. One prompt a
+track: `start()` again begins a new one.
+
+Frames are stretched to 1024 x 1024 on the CPU by default (`backend="auto"` for
+RGA, whose upscaling moves the picture by about a source pixel: `docs/RGA.md`
+§4). On an RK3588, through this class: 870 ms a tracked frame with every build
+on one NPU core, 490 ms on all three (`from_files(..., core=rcdl.NpuCore.ALL)`);
+the prompted frame 330 / 190 ms. The memory attention (4096 queries against
+the frame itself and against up to 3648 memory tokens) is most of it.
+
+---
+
 ## Super-resolution
 
 ```python

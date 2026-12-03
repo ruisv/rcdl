@@ -307,6 +307,18 @@ YOLOv8n (`tests/test_detection_board_py.py` pins this):
   where the model is already unsure of an object's extent, so a small change in
   input pixels has leverage.
 
+**Scaling up, RGA also moves the picture.** Fitting a shift to its output
+against `cv2.resize(..., INTER_LINEAR)` (a 960×540 photograph, both boards
+here, librga 2.1.0 and 2.2.0 alike): to 1024×576 the best fit is the picture
+moved about one output pixel right and down, to 1920×1080 about two (one
+source pixel); mean difference ~4 LSB, up to ~160 on edges. Shrinking to
+480×270 it is a quarter pixel the other way. The CPU path matches OpenCV to
+1 LSB in all three. Tasks whose output is geometry at the pixel level default
+to the CPU for this reason: `VideoObjectTracker` (EdgeTAM's mask of a small
+object agreed with the reference predictor at IoU 0.98 through the CPU, 0.89
+through RGA) and `StereoMatcher` (disparity 0.06 px from the float model's
+through the CPU, 0.10 through RGA, on a pair scaled to twice the input).
+
 So: trust the object set, and the boxes of things the detector is confident and
 unambiguous about. If your task turns on the precise extent of partly-visible
 objects — or on a few LSB of preprocessing generally — force

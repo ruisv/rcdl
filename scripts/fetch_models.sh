@@ -226,6 +226,15 @@ REGISTRY=(
   # from scripts/las2_export.py, compiled with --input-type u8,u8 --legal all.
   # StereoMatcher.
   "las2_s_640x384_fp16.rnpu|convert|stereo/las2_s_640x384_fp16.rnpu"
+  # EdgeTAM (Apache-2.0, code and weights): video object tracking from a click
+  # or a box. Five OPEN NPU BACKEND builds, fp16, from scripts/edgetam_export.py:
+  # the frame encoder (1024x1024 RGB), the memory attention, the mask decoder
+  # with 2 and with 3 prompt points, the memory encoder. VideoObjectTracker.
+  "edgetam_enc_1024_fp16.rnpu|convert|edgetam/edgetam_enc_1024_fp16.rnpu"
+  "edgetam_memattn_1024_fp16.rnpu|convert|edgetam/edgetam_memattn_1024_fp16.rnpu"
+  "edgetam_dec_p2_fp16.rnpu|convert|edgetam/edgetam_dec_p2_fp16.rnpu"
+  "edgetam_dec_p3_fp16.rnpu|convert|edgetam/edgetam_dec_p3_fp16.rnpu"
+  "edgetam_memenc_1024_fp16.rnpu|convert|edgetam/edgetam_memenc_1024_fp16.rnpu"
   # EfficientAT mn10_as audio tagging (MIT; AudioSet's 527 classes): an OPEN NPU
   # BACKEND build, fp16, [1,1,128,1000] log-mel (10 s at 32 kHz) -> sigmoid
   # probabilities. The labels are AudioSet's class_labels_indices.csv

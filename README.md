@@ -164,6 +164,7 @@ target_link_libraries(app PRIVATE rcdl::rcdl)
 | 人脸活体检测 | `rcdl.FaceLiveness` | MiniFASNet V2 + V1SE（开放 NPU 后端） |
 | 度量深度（米） | `Engine.depth_estimator(normalize=False)` | Depth Anything V2 Metric Small 室内 / 室外（开放 NPU 后端） |
 | 双目深度（视差 → 米） | `Engine.stereo_matcher()` | Lite Any Stereo V2 S（开放 NPU 后端） |
+| 视频目标跟踪（点一下或框一下，逐帧掩码） | `rcdl.VideoObjectTracker` | EdgeTAM（开放 NPU 后端） |
 | 声音事件识别（AudioSet 527 类） | `rcdl.AudioTagger` | EfficientAT mn10_as（开放 NPU 后端） |
 | 语音指令匹配 | `rcdl.CommandMatcher` | 拼音编辑距离，纯 CPU |
 | 语音合成 | `rcdl.TextToSpeech` | Matcha-TTS 中英 + Vocos |

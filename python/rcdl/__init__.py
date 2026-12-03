@@ -64,7 +64,11 @@ from rcdl_py import (
     DetrSegmenter,
     decode_detr_seg,
     StereoMatcher,
+    TrackedMask,
     decode_disparity,
+    tracker_choose_mask,
+    tracker_memory_frames,
+    tracker_pointer_frames,
     disparity_to_depth,
     BoxScoreDetector,
     decode_box_scores,
@@ -295,6 +299,11 @@ __all__ = [
     "DetrSegmenter",
     "decode_detr_seg",
     "StereoMatcher",
+    "TrackedMask",
+    "VideoObjectTracker",
+    "tracker_choose_mask",
+    "tracker_memory_frames",
+    "tracker_pointer_frames",
     "decode_disparity",
     "disparity_to_depth",
     "match_stereo",
@@ -1370,6 +1379,54 @@ class SpeakerEmbedder:
     @property
     def window_seconds(self) -> float:
         return self._s.window_seconds
+
+
+class VideoObjectTracker:
+    """Video object tracking (EdgeTAM, Apache-2.0): a click or a box on one
+    frame, the object's mask on that frame and every later one. Five builds:
+    the frame encoder (1024 x 1024, once a frame), the memory attention, two
+    mask decoders (a click and tracked frames; a box) and the memory encoder.
+    The memory of the prompted frame, the six latest and the object pointers
+    of the fifteen latest is kept here between frames.
+
+    Masks come back in source pixels (:class:`TrackedMask`: ``data`` an
+    (h, w) array of 0 and 1, ``present``, ``iou``). Frames are resized on the
+    CPU by default: RGA's upscaling lands the picture about a source pixel
+    off OpenCV's bilinear, which a mask's edge follows (``backend="auto"``
+    for RGA)."""
+
+    def __init__(self, encoder: "Engine", memory_attention: "Engine", decoder_p2: "Engine", decoder_p3: "Engine",
+                 memory_encoder: "Engine", model_input: str = "rgb888", backend: str = "cpu"):
+        self.engines = (encoder, memory_attention, decoder_p2, decoder_p3, memory_encoder)
+        self._t = rcdl_py.VideoObjectTracker(*(e._e for e in self.engines), model_input, backend)
+
+    @classmethod
+    def from_files(cls, encoder: str, memory_attention: str, decoder_p2: str, decoder_p3: str,
+                   memory_encoder: str, core: "NpuCore | None" = None, **kwargs) -> "VideoObjectTracker":
+        """Build from the five compiled models' paths, each on ``core``
+        (``NpuCore.ALL``: every build split over the three cores)."""
+        e = (lambda p: Engine(p)) if core is None else (lambda p: Engine(p, core=core))
+        return cls(e(encoder), e(memory_attention), e(decoder_p2), e(decoder_p3), e(memory_encoder), **kwargs)
+
+    def start(self, img: np.ndarray, point=None, box=None, fmt: str = "bgr888") -> "TrackedMask":
+        """Prompt on this frame with a click ``point=(x, y)`` or a ``box=(x1,
+        y1, x2, y2)``, in source pixels; forgets any earlier track."""
+        flat, w, h = _as_buffer(img, fmt)
+        if (point is None) == (box is None):
+            raise ValueError("VideoObjectTracker.start: a point or a box")
+        if point is not None:
+            return self._t.start_click(flat, w, h, float(point[0]), float(point[1]), fmt)
+        return self._t.start_box(flat, w, h, *(float(v) for v in box), fmt)
+
+    def track(self, img: np.ndarray, fmt: str = "bgr888") -> "TrackedMask":
+        """The object's mask in the next frame."""
+        flat, w, h = _as_buffer(img, fmt)
+        return self._t.track(flat, w, h, fmt)
+
+    @property
+    def frame_index(self) -> int:
+        """Frames since the prompted one (0 on it, -1 before a start)."""
+        return self._t.frame_index
 
 
 class MoonshineAsr:
