@@ -7,11 +7,17 @@
 // (c) 2021 PaddlePaddle Authors, Apache License 2.0), word lists included.
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
+#include <cstring>
 #include <fstream>
+#include <iterator>
+#include <optional>
 #include <regex>
 #include <sstream>
 #include <string>
+#include <string_view>
+#include <tuple>
 #include <unordered_set>
 #include <vector>
 
@@ -180,7 +186,53 @@ void tone(std::string& f, char t) {
 
 // ------------------------------------------------------------------ lexicon --
 
-KokoroFrontend::KokoroFrontend(const std::string& lexicon_zh) {
+KokoroFrontend::KokoroFrontend(const std::string& lexicon_zh, const std::string& lexicon_en) {
+  if (!lexicon_en.empty()) {
+    // the text kept as read, each word an index into it (a tenth of the memory of a map of strings)
+    std::ifstream e(lexicon_en, std::ios::binary);
+    if (!e) throw Error(-1, "RCDL KokoroFrontend: cannot open " + lexicon_en);
+    en_text_.assign(std::istreambuf_iterator<char>(e), std::istreambuf_iterator<char>());
+    if (en_text_.size() >= 0xFFFFFFFFu) throw Error(-1, "RCDL KokoroFrontend: " + lexicon_en + " is too large");
+    for (std::size_t a = 0; a < en_text_.size();) {
+      std::size_t eol = en_text_.find('\n', a);
+      if (eol == std::string::npos) eol = en_text_.size();
+      std::size_t end = eol;
+      if (end > a && en_text_[end - 1] == '\r') --end;
+      std::vector<std::pair<std::size_t, std::size_t>> f;  // (offset, length) of each field
+      for (std::size_t k = a;;) {
+        std::size_t t = en_text_.find('\t', k);
+        if (t == std::string::npos || t > end) t = end;
+        f.emplace_back(k, t - k);
+        if (t == end) break;
+        k = t + 1;
+      }
+      const auto field = [&](std::size_t i) { return en_text_.substr(f[i].first, f[i].second); };
+      const std::size_t line_start = a;
+      a = eol + 1;
+      if (f.size() == 5 && field(0) == "%") {  // a word's reading by a neighbour (kokoro_lexicon.py --context)
+        en_ctx_[field(1) + "\t" + field(2)] = {field(3), std::stof(field(4))};
+        continue;
+      }
+      if (en_text_[line_start] == '#' || f.size() < 2 || !f[0].second || !f[1].second) continue;
+      if (std::any_of(f.begin(), f.end(), [](const auto& x) { return x.second > 0xFFFF; })) continue;
+      EnglishWord w;
+      w.word = static_cast<std::uint32_t>(f[0].first);
+      w.word_len = static_cast<std::uint16_t>(f[0].second);
+      w.reading = static_cast<std::uint32_t>(f[1].first);
+      w.reading_len = static_cast<std::uint16_t>(f[1].second);
+      if (f.size() > 2) {
+        w.last = static_cast<std::uint32_t>(f[2].first);
+        w.last_len = static_cast<std::uint16_t>(f[2].second);
+      }
+      const std::string flags = f.size() > 3 ? field(3) : std::string();
+      w.gold = flags.find('s') == std::string::npos;
+      w.noun_spelled = flags.find('n') != std::string::npos;
+      en_.push_back(w);
+    }
+    const auto key = [this](const EnglishWord& w) { return std::string_view(en_text_.data() + w.word, w.word_len); };
+    std::stable_sort(en_.begin(), en_.end(), [&](const EnglishWord& x, const EnglishWord& y) { return key(x) < key(y); });
+    if (en_.empty()) throw Error(-1, "RCDL KokoroFrontend: no words in " + lexicon_en);
+  }
   std::ifstream f(lexicon_zh);
   if (!f) throw Error(-1, "RCDL KokoroFrontend: cannot open " + lexicon_zh);
   std::string line;
@@ -649,6 +701,9 @@ std::string KokoroFrontend::mandarin(const std::u32string& text) const {
 }
 
 std::string KokoroFrontend::phonemes(const std::string& text) const {
+  // no Chinese at all: English throughout (KPipeline's English one)
+  const std::u32string u = toU32(text);
+  if (!en_.empty() && std::none_of(u.begin(), u.end(), isHan)) return english(text);
   // cn2an's an2cn: the digits read out (MatchaFrontend's reading, the same
   // rules), the punctuation folded, then the Latin runs apart from the rest
   const std::string t = mapPunctuation(MatchaFrontend::readNumbers(text));
@@ -665,8 +720,10 @@ std::string KokoroFrontend::phonemes(const std::string& text) const {
     std::string seg;
     if (!zh.empty())
       seg = mandarin(toU32(zh));
+    else if (!en_.empty())
+      seg = english(en);  // (misaki's en_callable)
     else
-      seg = kUnk;  // (Latin: misaki's Mandarin pipeline has no English reader)
+      seg = kUnk;  // (Latin, no English lexicon: dropped, as misaki's Mandarin pipeline without one)
     out += (out.empty() ? "" : " ") + seg;
   }
   return out;
@@ -709,6 +766,784 @@ std::vector<std::string> KokoroFrontend::chunks(const std::string& text, int max
     if (!trimmed.empty()) out.push_back(toU8(trimmed));
   }
   return out;
+}
+
+// ------------------------------------------------------------------ English --
+//
+// misaki's en.G2P (Lexicon and G2P.__call__), without its spaCy tagger: the
+// words its rules tell apart by their tags take the reading of their usual
+// use (a and the as determiners, to and in as prepositions, I as a pronoun).
+
+namespace {
+
+/// The English lexicon: its words, sorted, as places in its text.
+struct EnLex {
+  const std::string& text;
+  const std::vector<KokoroFrontend::EnglishWord>& words;
+
+  std::string_view word(const KokoroFrontend::EnglishWord& e) const { return {text.data() + e.word, e.word_len}; }
+  std::string reading(const KokoroFrontend::EnglishWord& e) const { return text.substr(e.reading, e.reading_len); }
+  std::string last(const KokoroFrontend::EnglishWord& e) const { return text.substr(e.last, e.last_len); }
+  const KokoroFrontend::EnglishWord* find(const std::string& w) const {
+    const std::string_view k(w);
+    const auto it = std::lower_bound(words.begin(), words.end(), k,
+                                     [&](const KokoroFrontend::EnglishWord& e, std::string_view v) { return word(e) < v; });
+    return it != words.end() && word(*it) == k ? &*it : nullptr;
+  }
+  bool count(const std::string& w) const { return find(w) != nullptr; }
+};
+
+const char32_t kPrimary = 0x2C8, kSecondary = 0x2CC;
+const std::u32string kEnVowels = U"AIOQWYaiuæɑɒɔəɛɜɪʊʌᵻ";
+const std::u32string kEnConsonants = U"bdfhjklmnpstvwzðŋɡɹɾʃʒʤʧθ";
+const std::u32string kDiphthongs = U"AIOQWYʤʧ";
+const std::u32string kUsTaus = U"AIOWYiuæɑəɛɪɹʊʌ";
+const std::u32string kEnPuncts = U";:,.!?—…\"“”";
+const std::u32string kNonQuote = U";:,.!?—…";
+
+bool has(const std::u32string& s, char32_t c) { return s.find(c) != std::u32string::npos; }
+bool anyOf(const std::u32string& s, const std::u32string& set) {
+  return std::any_of(s.begin(), s.end(), [&](char32_t c) { return has(set, c); });
+}
+
+struct EnCtx {
+  int vowel = -1;  // the next word starts with a vowel (1), a consonant (0), or nothing follows (-1)
+};
+
+using Stress = std::optional<double>;
+
+std::u32string restress(const std::u32string& ps) {
+  std::vector<std::pair<double, char32_t>> ips;
+  for (std::size_t i = 0; i < ps.size(); ++i) ips.emplace_back(double(i), ps[i]);
+  for (std::size_t i = 0; i < ps.size(); ++i)
+    if (ps[i] == kPrimary || ps[i] == kSecondary)
+      for (std::size_t j = i; j < ps.size(); ++j)
+        if (has(kEnVowels, ps[j])) {
+          ips[i].first = double(j) - 0.5;
+          break;
+        }
+  std::stable_sort(ips.begin(), ips.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+  std::u32string out;
+  for (const auto& p : ips) out.push_back(p.second);
+  return out;
+}
+
+std::u32string strip(std::u32string s, char32_t c) {
+  s.erase(std::remove(s.begin(), s.end(), c), s.end());
+  return s;
+}
+std::u32string swap(std::u32string s, char32_t a, char32_t b) {
+  std::replace(s.begin(), s.end(), a, b);
+  return s;
+}
+
+/// misaki's apply_stress.
+std::u32string applyStress(const std::u32string& ps, Stress st) {
+  if (!st) return ps;
+  const double s = *st;
+  const bool p1 = has(ps, kPrimary), p2 = has(ps, kSecondary);
+  if (s < -1) return strip(strip(ps, kPrimary), kSecondary);
+  if (s == -1 || ((s == 0 || s == -0.5) && p1)) return swap(strip(ps, kSecondary), kPrimary, kSecondary);
+  if ((s == 0 || s == 0.5 || s == 1) && !p1 && !p2) {
+    if (!anyOf(ps, kEnVowels)) return ps;
+    return restress(std::u32string(1, kSecondary) + ps);
+  }
+  if (s >= 1 && !p1 && p2) return swap(ps, kSecondary, kPrimary);
+  if (s > 1 && !p1 && !p2) {
+    if (!anyOf(ps, kEnVowels)) return ps;
+    return restress(std::u32string(1, kPrimary) + ps);
+  }
+  return ps;
+}
+
+int stressWeight(const std::u32string& ps) {
+  int w = 0;
+  for (char32_t c : ps) w += has(kDiphthongs, c) ? 2 : 1;
+  return w;
+}
+
+std::string lower(std::string s) {
+  for (char& c : s) c = char(std::tolower(static_cast<unsigned char>(c)));
+  return s;
+}
+std::string upper(std::string s) {
+  for (char& c : s) c = char(std::toupper(static_cast<unsigned char>(c)));
+  return s;
+}
+bool isAlpha(const std::string& s) {
+  return !s.empty() && std::all_of(s.begin(), s.end(), [](char c) { return std::isalpha(static_cast<unsigned char>(c)); });
+}
+bool isDigits(const std::string& s) {
+  return !s.empty() && std::all_of(s.begin(), s.end(), [](char c) { return c >= '0' && c <= '9'; });
+}
+bool ends(const std::string& s, const std::string& e) { return s.size() >= e.size() && s.compare(s.size() - e.size(), e.size(), e) == 0; }
+
+struct En {
+  const EnLex& lex;
+  bool shout = false;  // the text all capitals: a word in capitals is not taken for a proper noun
+  const std::unordered_map<std::string, std::pair<std::string, float>>* rows = nullptr;
+  std::string self, p2, p1, nx;  // the word being read and its neighbours (two before, one after), lower case
+
+  /// For the word being read itself (not a stem of it, but the one of a
+  /// word's 's, which spaCy cuts off: that's), the reading its surest
+  /// neighbour picks, as misaki's tag would (kokoro_lexicon.py --context).
+  std::optional<std::string> pick(const std::string& w) const {
+    if (!rows || rows->empty()) return std::nullopt;
+    const std::string wl = lower(w);
+    const bool cut = wl + "'s" == self;
+    if (wl != self && !cut) return std::nullopt;
+    const std::pair<std::string, float>* best = nullptr;
+    for (const std::string& c : {"pp:" + p2 + " " + p1, "n:" + (cut ? std::string("'s") : nx), "p:" + p1}) {
+      const auto it = rows->find(wl + "\t" + c);
+      if (it != rows->end() && (!best || it->second.second > best->second)) best = &it->second;
+    }
+    if (!best) return std::nullopt;
+    return best->first;
+  }
+
+  std::optional<std::u32string> entry(const std::string& w, const EnCtx* ctx) const {
+    const auto* it = lex.find(w);
+    if (!it) return std::nullopt;
+    if (ctx && ctx->vowel == -1 && it->last_len) return toU32(lex.last(*it));
+    if (ctx)
+      if (const auto r = pick(w)) return toU32(*r);
+    return toU32(lex.reading(*it));
+  }
+  bool gold(const std::string& w) const {
+    const auto* it = lex.find(w);
+    return it && it->gold;
+  }
+  /// Lexicon.get_NNP: letter by letter, the last stress primary.
+  std::optional<std::u32string> spelled(const std::string& w) const {
+    std::u32string ps;
+    for (char c : w) {
+      if (!std::isalpha(static_cast<unsigned char>(c))) continue;
+      const auto e = entry(std::string(1, char(std::toupper(static_cast<unsigned char>(c)))), nullptr);
+      if (!e) return std::nullopt;
+      ps += *e;
+    }
+    if (ps.empty()) return std::nullopt;
+    ps = applyStress(ps, 0.0);
+    const std::size_t k = ps.rfind(kSecondary);
+    if (k != std::u32string::npos) ps[k] = kPrimary;
+    return ps;
+  }
+  /// Lexicon.lookup; `nnp` a word in capitals taken for a proper noun:
+  /// read only from gold, and spelled when gold gives it no primary
+  /// stress, or none as a noun.
+  std::optional<std::u32string> lookup(std::string w, Stress st, const EnCtx* ctx, bool nnp = false) const {
+    bool proper = false;
+    if (w == upper(w) && !gold(w)) {
+      w = lower(w);
+      proper = nnp;
+    }
+    std::optional<std::u32string> ps;
+    const auto* it = lex.find(w);
+    if (it && (it->gold || !proper) && !(nnp && it->noun_spelled)) ps = entry(w, ctx);
+    if (!ps || (proper && !has(*ps, kPrimary))) {
+      if (auto s = spelled(w)) return s;
+      if (!ps) return std::nullopt;
+    }
+    return applyStress(*ps, st);
+  }
+  bool known(const std::string& w) const {
+    if (lex.count(w)) return true;
+    if (!isAlpha(w)) return false;
+    if (w.size() == 1) return true;
+    if (w == upper(w) && lex.count(lower(w))) return true;
+    const std::string t = w.substr(1);
+    return t == upper(t);
+  }
+  static std::optional<std::u32string> suffixS(const std::optional<std::u32string>& st) {
+    if (!st || st->empty()) return std::nullopt;
+    const char32_t c = st->back();
+    if (has(U"ptkfθ", c)) return *st + U"s";
+    if (has(U"szʃʒʧʤ", c)) return *st + U"ᵻz";
+    return *st + U"z";
+  }
+  static std::optional<std::u32string> suffixEd(const std::optional<std::u32string>& st) {
+    if (!st || st->empty()) return std::nullopt;
+    const std::u32string& s = *st;
+    const char32_t c = s.back();
+    if (has(U"pkfθʃsʧ", c)) return s + U"t";
+    if (c == U'd') return s + U"ᵻd";
+    if (c != U't') return s + U"d";
+    if (s.size() < 2) return s + U"ɪd";
+    if (has(kUsTaus, s[s.size() - 2])) return s.substr(0, s.size() - 1) + U"ɾᵻd";
+    return s + U"ᵻd";
+  }
+  static std::optional<std::u32string> suffixIng(const std::optional<std::u32string>& st) {
+    if (!st || st->empty()) return std::nullopt;
+    const std::u32string& s = *st;
+    if (s.size() > 1 && s.back() == U't' && has(kUsTaus, s[s.size() - 2])) return s.substr(0, s.size() - 1) + U"ɾɪŋ";
+    return s + U"ɪŋ";
+  }
+  std::optional<std::u32string> stemS(const std::string& w, Stress st, const EnCtx* ctx) const {
+    if (w.size() < 3 || !ends(w, "s")) return std::nullopt;
+    std::string stem;
+    if (!ends(w, "ss") && known(w.substr(0, w.size() - 1)))
+      stem = w.substr(0, w.size() - 1);
+    else if ((ends(w, "'s") || (w.size() > 4 && ends(w, "es") && !ends(w, "ies"))) && known(w.substr(0, w.size() - 2)))
+      stem = w.substr(0, w.size() - 2);
+    else if (w.size() > 4 && ends(w, "ies") && known(w.substr(0, w.size() - 3) + "y"))
+      stem = w.substr(0, w.size() - 3) + "y";
+    else
+      return std::nullopt;
+    return suffixS(lookup(stem, st, ctx));
+  }
+  std::optional<std::u32string> stemEd(const std::string& w, Stress st, const EnCtx* ctx) const {
+    if (w.size() < 4 || !ends(w, "d")) return std::nullopt;
+    std::string stem;
+    if (!ends(w, "dd") && known(w.substr(0, w.size() - 1)))
+      stem = w.substr(0, w.size() - 1);
+    else if (w.size() > 4 && ends(w, "ed") && !ends(w, "eed") && known(w.substr(0, w.size() - 2)))
+      stem = w.substr(0, w.size() - 2);
+    else
+      return std::nullopt;
+    return suffixEd(lookup(stem, st, ctx));
+  }
+  std::optional<std::u32string> stemIng(const std::string& w, Stress st, const EnCtx* ctx) const {
+    if (w.size() < 5 || !ends(w, "ing")) return std::nullopt;
+    const std::string b = w.substr(0, w.size() - 3);
+    std::string stem;
+    static const std::regex dbl("([bcdgklmnprstvxz])\\1ing$|cking$");
+    if (w.size() > 5 && known(b))
+      stem = b;
+    else if (known(b + "e"))
+      stem = b + "e";
+    else if (w.size() > 5 && std::regex_search(w, dbl) && known(w.substr(0, w.size() - 4)))
+      stem = w.substr(0, w.size() - 4);
+    else
+      return std::nullopt;
+    return suffixIng(lookup(stem, st, ctx));
+  }
+  /// Lexicon.get_special_case, its tags taken as the usual ones.
+  std::optional<std::u32string> special(const std::string& w, Stress st, const EnCtx& ctx) const {
+    static const std::unordered_map<std::string, std::string> symbols = {{"%", "percent"}, {"&", "and"}, {"+", "plus"}, {"@", "at"}};
+    if (symbols.count(w)) return lookup(symbols.at(w), std::nullopt, &ctx);
+    if (w == "a" || w == "A") return std::u32string(U"ɐ");
+    if (w == "am" || w == "Am" || w == "AM") {
+      if (ctx.vowel == -1 || w != "am" || (st && *st > 0)) return entry("am", nullptr);
+      return std::u32string(U"ɐm");
+    }
+    if (w == "an" || w == "An" || w == "AN") return std::u32string(U"ɐn");
+    if (w == "I") return std::u32string(U"ˌI");
+    if (w == "to" || w == "To" || w == "TO") {
+      if (ctx.vowel == -1) return entry("to", nullptr);
+      return std::u32string(ctx.vowel ? U"tʊ" : U"tə");
+    }
+    if (w == "in" || w == "In" || w == "IN") {  // (stressed but as a preposition: come in)
+      const auto r = pick(w);
+      return (ctx.vowel == -1 || (r && has(toU32(*r), kPrimary)) ? std::u32string(1, kPrimary) : std::u32string()) + U"ɪn";
+    }
+    if (w == "the" || w == "The" || w == "THE") return std::u32string(ctx.vowel == 1 ? U"ði" : U"ðə");
+    if (w == "used" || w == "Used" || w == "USED") {  // (its past reading only before to: used to)
+      if (nx == "to")
+        if (const auto r = pick(w)) return toU32(*r);
+      return entry("used", nullptr);
+    }
+    return std::nullopt;
+  }
+  /// Lexicon.get_word.
+  std::optional<std::u32string> word(std::string w, Stress st, const EnCtx& ctx) const {
+    if (auto s = special(w, st, ctx)) return s;
+    const std::string wl = lower(w);
+    std::string noq = w;
+    noq.erase(std::remove(noq.begin(), noq.end(), '\''), noq.end());
+    // (spaCy tags a word in capitals amid lower case a proper noun: misaki reads those as such)
+    const bool nnp = !shout && w.size() > 1 && isAlpha(noq) && w == upper(w);
+    if (w.size() > 1 && isAlpha(noq) && w != wl && (!nnp || w.size() > 7) && !lex.count(w) &&
+        (w == upper(w) || w.substr(1) == lower(w.substr(1))) &&
+        (lex.count(wl) || stemS(wl, st, &ctx) || stemEd(wl, st, &ctx) || stemIng(wl, st, &ctx)))
+      w = wl;
+    if (known(w)) return lookup(w, st, &ctx, nnp && w != wl);
+    if (ends(w, "s'") && known(w.substr(0, w.size() - 2) + "'s")) return lookup(w.substr(0, w.size() - 2) + "'s", st, &ctx);
+    if (ends(w, "'") && known(w.substr(0, w.size() - 1))) return lookup(w.substr(0, w.size() - 1), st, &ctx);
+    if (auto r = stemS(w, st, &ctx)) return r;
+    if (auto r = stemEd(w, st, &ctx)) return r;
+    if (auto r = stemIng(w, st ? st : Stress(0.5), &ctx)) return r;
+    return std::nullopt;
+  }
+  /// Lexicon.__call__ for a word: capitals stressed.
+  std::optional<std::u32string> read(std::string w, const EnCtx& ctx) const {
+    const Stress st = w == lower(w) ? Stress() : Stress(w == upper(w) ? 2.0 : 0.5);
+    return word(w, st, ctx);
+  }
+  /// A word none of the rules reads (misaki hands it to espeak, which is
+  /// GPL and not ours to ship): the fewest dictionary words of two letters
+  /// or more it is made of (Aspergillus: asper gill us), the first keeping
+  /// its stress, the rest secondary; else letter by letter.
+  std::u32string unknown(const std::string& w, const EnCtx&) const {
+    const std::string wl = lower(w);
+    const int n = static_cast<int>(wl.size());
+    const int inf = 1 << 20;
+    std::vector<int> best(static_cast<std::size_t>(n + 1), inf), from(static_cast<std::size_t>(n + 1), -1);
+    best[0] = 0;
+    for (int i = 0; i < n; ++i) {
+      if (best[static_cast<std::size_t>(i)] >= inf) continue;
+      for (int j = n; j >= i + 2; --j)
+        if (best[static_cast<std::size_t>(i)] + 1 < best[static_cast<std::size_t>(j)] &&
+            lex.count(wl.substr(static_cast<std::size_t>(i), static_cast<std::size_t>(j - i)))) {
+          best[static_cast<std::size_t>(j)] = best[static_cast<std::size_t>(i)] + 1;
+          from[static_cast<std::size_t>(j)] = i;
+        }
+    }
+    if (n >= 2 && best[static_cast<std::size_t>(n)] < inf) {
+      std::vector<std::string> pieces;
+      for (int j = n; j > 0; j = from[static_cast<std::size_t>(j)])
+        pieces.insert(pieces.begin(), wl.substr(static_cast<std::size_t>(from[static_cast<std::size_t>(j)]),
+                                                static_cast<std::size_t>(j - from[static_cast<std::size_t>(j)])));
+      std::u32string ps;
+      for (std::size_t k = 0; k < pieces.size(); ++k) {
+        const std::u32string p = *entry(pieces[k], nullptr);
+        ps += k ? applyStress(p, -0.5) : p;
+      }
+      return ps;
+    }
+    if (auto s = spelled(w)) return *s;
+    return U"";
+  }
+};
+
+// --- numbers, as num2words writes them in English (its "and" left out, as misaki does)
+
+const char* kOnes[] = {"zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
+                       "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen",
+                       "nineteen"};
+const char* kTens[] = {"", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety"};
+
+void under1000(long long n, std::vector<std::string>& out) {
+  if (n >= 100) {
+    out.push_back(kOnes[n / 100]);
+    out.push_back("hundred");
+    n %= 100;
+    if (!n) return;
+  }
+  if (n >= 20) {
+    out.push_back(kTens[n / 10]);
+    if (n % 10) out.push_back(kOnes[n % 10]);
+  } else {
+    out.push_back(kOnes[n]);
+  }
+}
+
+std::vector<std::string> cardinal(long long n) {
+  std::vector<std::string> out;
+  if (n == 0) return {"zero"};
+  if (n < 0) out.push_back("minus"), n = -n;
+  const std::pair<long long, const char*> scales[] = {{1000000000000LL, "trillion"}, {1000000000LL, "billion"},
+                                                      {1000000LL, "million"}, {1000LL, "thousand"}};
+  for (const auto& sc : scales)
+    if (n >= sc.first) {
+      under1000(n / sc.first, out);
+      out.push_back(sc.second);
+      n %= sc.first;
+    }
+  if (n) under1000(n, out);
+  return out;
+}
+
+std::vector<std::string> ordinal(long long n) {
+  std::vector<std::string> w = cardinal(n);
+  std::string& last = w.back();
+  static const std::unordered_map<std::string, std::string> irr = {
+      {"one", "first"}, {"two", "second"}, {"three", "third"}, {"five", "fifth"},
+      {"eight", "eighth"}, {"nine", "ninth"}, {"twelve", "twelfth"}};
+  if (irr.count(last))
+    last = irr.at(last);
+  else if (ends(last, "y"))
+    last = last.substr(0, last.size() - 1) + "ieth";
+  else
+    last += "th";
+  return w;
+}
+
+std::vector<std::string> year(long long v) {
+  const long long hi = v / 100, lo = v % 100;
+  if (hi == 0 || (hi % 10 == 0 && lo < 10) || hi >= 100) return cardinal(v);
+  std::vector<std::string> out = cardinal(hi);
+  if (lo == 0) {
+    out.push_back("hundred");
+  } else if (lo < 10) {
+    out.push_back("oh");
+    for (const std::string& s : cardinal(lo)) out.push_back(s);
+  } else {
+    for (const std::string& s : cardinal(lo)) out.push_back(s);
+  }
+  return out;
+}
+
+/// Lexicon.get_number. `head`: the number starts its token (spaCy's; one
+/// joined to the word before it, 555-1234's second, is read digit by digit
+/// past three digits). A currency sign before it ($ £ €) reads its units.
+std::optional<std::u32string> number(const En& en, std::string w, bool head) {
+  static const std::pair<const char*, std::pair<const char*, const char*>> currencies[] = {
+      {"$", {"dollar", "cent"}}, {"\xC2\xA3", {"pound", "pence"}}, {"\xE2\x82\xAC", {"euro", "cent"}}};
+  const std::pair<const char*, const char*>* unit = nullptr;
+  for (const auto& c : currencies)
+    if (w.compare(0, std::strlen(c.first), c.first) == 0) {
+      unit = &c.second;
+      w = w.substr(std::strlen(c.first));
+      break;
+    }
+  std::string suffix;
+  while (!w.empty() && (std::islower(static_cast<unsigned char>(w.back())) || w.back() == '\'')) suffix.insert(suffix.begin(), w.back()), w.pop_back();
+  std::vector<std::u32string> res;
+  auto push = [&](const std::string& s, Stress st = Stress()) {
+    if (const auto p = en.lookup(s, st, nullptr)) res.push_back(*p);
+  };
+  auto say = [&](const std::vector<std::string>& words) {
+    for (const std::string& s : words)
+      if (s != "and") push(s, s == "point" ? Stress(-2.0) : Stress());
+  };
+  auto digits = [&](const std::string& s) {
+    for (char c : s) say(cardinal(c - '0'));
+  };
+  if (!w.empty() && w[0] == '-') {
+    push("minus");
+    w = w.substr(1);
+  }
+  if (w.empty()) return std::nullopt;
+  const bool ord = suffix == "st" || suffix == "nd" || suffix == "rd" || suffix == "th";
+  std::string plain = w;
+  plain.erase(std::remove(plain.begin(), plain.end(), ','), plain.end());
+  const std::size_t dots = static_cast<std::size_t>(std::count(w.begin(), w.end(), '.'));
+  auto money = [&] {  // (Lexicon.is_currency)
+    if (!dots) return true;
+    if (dots > 1) return false;
+    const std::string cents = plain.substr(plain.find('.') + 1);
+    return cents.size() < 3 || std::all_of(cents.begin(), cents.end(), [](char c) { return c == '0'; });
+  };
+  if (isDigits(w) && ord) {
+    say(ordinal(std::stoll(w)));
+  } else if (res.empty() && w.size() == 4 && !unit && isDigits(w)) {
+    say(year(std::stoll(w)));
+  } else if (!head && !dots) {
+    if (!isDigits(plain)) return std::nullopt;
+    if (plain[0] == '0' || plain.size() > 3) {
+      digits(plain);
+    } else if (plain.size() == 3 && !ends(plain, "00")) {
+      digits(plain.substr(0, 1));
+      if (plain[1] == '0') {
+        push("O", Stress(-2.0));
+        digits(plain.substr(2));
+      } else {
+        say(cardinal(std::stoll(plain.substr(1))));
+      }
+    } else {
+      say(cardinal(std::stoll(plain)));
+    }
+  } else if (dots > 1 || !head) {
+    std::stringstream ss(plain);
+    for (std::string part; std::getline(ss, part, '.');)
+      if (!part.empty()) {
+        if (!isDigits(part)) return std::nullopt;
+        if (part[0] == '0' || (part.size() != 2 && std::any_of(part.begin() + 1, part.end(), [](char c) { return c != '0'; })))
+          digits(part);
+        else
+          say(cardinal(std::stoll(part)));
+      }
+  } else if (unit && money()) {
+    const std::size_t dot = plain.find('.');
+    const std::string a = plain.substr(0, dot), c = dot == std::string::npos ? std::string() : plain.substr(dot + 1);
+    if ((!a.empty() && !isDigits(a)) || (!c.empty() && !isDigits(c))) return std::nullopt;
+    std::vector<std::pair<long long, const char*>> pairs = {{a.empty() ? 0 : std::stoll(a), unit->first}};
+    if (dot != std::string::npos) pairs.emplace_back(c.empty() ? 0 : std::stoll(c), unit->second);
+    if (pairs.size() > 1) {
+      if (pairs[1].first == 0)
+        pairs.pop_back();
+      else if (pairs[0].first == 0)
+        pairs.erase(pairs.begin());
+    }
+    for (std::size_t k = 0; k < pairs.size(); ++k) {
+      if (k) push("and");
+      say(cardinal(pairs[k].first));
+      const std::string u = pairs[k].second;
+      if (pairs[k].first != 1 && u != "pence") {
+        if (const auto p = en.stemS(u + "s", Stress(), nullptr)) res.push_back(*p);
+      } else {
+        push(u);
+      }
+    }
+  } else if (isDigits(plain)) {
+    if (plain.size() > 15) return std::nullopt;
+    say(ord ? ordinal(std::stoll(plain)) : cardinal(std::stoll(plain)));
+  } else {
+    const std::size_t dot = plain.find('.');
+    if (dot == std::string::npos || plain.size() > 15) return std::nullopt;
+    std::string ip = plain.substr(0, dot), fp = plain.substr(dot + 1);
+    while (!fp.empty() && fp.back() == '0') fp.pop_back();
+    if (!ip.empty() && !isDigits(ip)) return std::nullopt;
+    if (!fp.empty() && !isDigits(fp)) return std::nullopt;
+    std::vector<std::string> words = ip.empty() ? std::vector<std::string>{} : cardinal(std::stoll(ip));
+    if (ip.empty() || !fp.empty()) {
+      words.push_back("point");
+      for (char c : fp.empty() ? std::string("0") : fp) words.push_back(kOnes[c - '0']);
+    }
+    say(words);
+  }
+  if (res.empty()) return std::nullopt;
+  std::u32string out;
+  for (std::size_t i = 0; i < res.size(); ++i) out += (i ? U" " : U"") + res[i];
+  if (suffix == "s" || suffix == "'s") return En::suffixS(out);
+  if (suffix == "ed" || suffix == "'d") return En::suffixEd(out);
+  if (suffix == "ing") return En::suffixIng(out);
+  return out;
+}
+
+}  // namespace
+
+std::string KokoroFrontend::english(const std::string& text) const {
+  if (en_.empty()) return "";
+  const bool shout = std::none_of(text.begin(), text.end(), [](char c) { return c >= 'a' && c <= 'z'; });
+  const EnLex lex{en_text_, en_};
+  En en{lex, shout, &en_ctx_, {}, {}, {}, {}};
+  // tokens: words (apostrophes inside; hyphens join their parts), letter
+  // abbreviations (U.S.), numbers (with their suffix), single other marks
+  struct Tok {
+    std::string text, ws;
+    int kind;  // 0 word, 1 abbreviation, 2 number, 3 mark
+    std::u32string ps;
+    bool has = false;
+    bool pre = true;  // a space (or the start) before it
+  };
+  std::string t0 = text;  // (curly apostrophes as misaki folds them)
+  for (const char* q : {"\xE2\x80\x99", "\xE2\x80\x98"})
+    for (std::size_t p; (p = t0.find(q)) != std::string::npos;) t0.replace(p, 3, "'");
+  auto alpha = [&](std::size_t k) { return k < t0.size() && std::isalpha(static_cast<unsigned char>(t0[k])); };
+  auto digit = [&](std::size_t k) { return k < t0.size() && t0[k] >= '0' && t0[k] <= '9'; };
+  std::vector<Tok> toks;
+  for (std::size_t i = 0; i < t0.size();) {
+    const unsigned char c = static_cast<unsigned char>(t0[i]);
+    if (std::isspace(c)) {
+      std::size_t j = i;
+      while (j < t0.size() && std::isspace(static_cast<unsigned char>(t0[j]))) ++j;
+      if (!toks.empty()) toks.back().ws += t0.substr(i, j - i);
+      i = j;
+      continue;
+    }
+    Tok t;
+    t.pre = toks.empty() || !toks.back().ws.empty();
+    std::size_t j = i, sign = 0;  // (a currency sign's bytes)
+    if (c == '$')
+      sign = 1;
+    else if (t0.compare(i, 2, "\xC2\xA3") == 0)
+      sign = 2;
+    else if (t0.compare(i, 3, "\xE2\x82\xAC") == 0)
+      sign = 3;
+    if (!digit(i + sign)) sign = 0;
+    if (alpha(i) && t0.size() > i + 2 && t0[i + 1] == '.' && alpha(i + 2)) {  // U.S.
+      while (alpha(j) && j + 1 < t0.size() && t0[j + 1] == '.') j += 2;
+      if (alpha(j)) ++j;
+      t.kind = 1;
+    } else if (std::isupper(c) && !alpha(i + 1) && t0.compare(i + 1, 1, ".") == 0 && i + 2 < t0.size() &&
+               std::isspace(static_cast<unsigned char>(t0[i + 2])) &&
+               t0.find_first_not_of(" \t\r\n", i + 2) != std::string::npos) {  // an initial (H. Smith): its letter
+      j = i + 2;
+      t.kind = 1;
+    } else if (alpha(i)) {  // a word: apostrophes inside, hyphens between its parts
+      for (;;) {
+        while (alpha(j)) ++j;
+        if (j + 1 < t0.size() && (t0[j] == '\'' || t0[j] == '-') && alpha(j + 1)) {
+          ++j;
+          continue;
+        }
+        break;
+      }
+      if (j < t0.size() && t0[j] == '\'' && j > i && (t0[j - 1] == 's' || t0[j - 1] == 'S')) ++j;  // (students')
+      if (j < t0.size() && t0[j] == '.' && lex.count(t0.substr(i, j - i) + ".") &&
+          t0.find_first_not_of(" \t\r\n", j + 1) != std::string::npos)
+        ++j;  // (Dr. Smith; a sentence's last period its own)
+      t.kind = 0;
+    } else if (sign || digit(i) || (c == '-' && digit(i + 1) && t.pre)) {
+      j += sign;
+      if (c == '-') ++j;
+      while (digit(j)) ++j;
+      while (j + 1 < t0.size() && (t0[j] == '.' || t0[j] == ',') && digit(j + 1)) {
+        ++j;
+        while (digit(j)) ++j;
+      }
+      for (const char* sfx : {"'s", "st", "nd", "rd", "th", "ing", "ed", "s"}) {
+        const std::size_t n = std::strlen(sfx);
+        if (t0.compare(j, n, sfx) == 0 && !alpha(j + n)) {
+          j += n;
+          break;
+        }
+      }
+      t.kind = 2;
+    } else {  // one mark (a UTF-8 character; = a run of them)
+      j = i + 1;
+      while (j < t0.size() && (static_cast<unsigned char>(t0[j]) & 0xC0) == 0x80) ++j;
+      if (c == '=')
+        while (j < t0.size() && t0[j] == '=') ++j;
+      t.kind = 3;
+    }
+    t.text = t0.substr(i, j - i);
+    toks.push_back(t);
+    i = j;
+  }
+  EnCtx ctx;
+  for (std::size_t i = toks.size(); i-- > 0;) {
+    Tok& t = toks[i];
+    en.self = lower(t.text);
+    en.p1 = i >= 1 ? lower(toks[i - 1].text) : std::string();
+    en.p2 = i >= 2 ? lower(toks[i - 2].text) : std::string();
+    en.nx = i + 1 < toks.size() ? lower(toks[i + 1].text) : std::string();
+    if (t.kind == 3) {
+      // misaki's symbols; what it leaves to espeak, read as espeak reads it (= / # \ when apart) or not at all;
+      // an ASCII hyphen silent (spaCy's HYPH), an en or em dash a pause; quotes opening or closing
+      const std::u32string c = toU32(t.text);
+      const bool apart = t.pre && !t.ws.empty();
+      static const std::unordered_map<std::string, std::string> symbols = {{"%", "percent"}, {"&", "and"}, {"+", "plus"}, {"@", "at"}};
+      static const std::unordered_map<std::string, std::string> spoken = {{"/", "slash"}, {"#", "hash"}, {"\\", "backslash"}};
+      if (symbols.count(t.text)) {
+        t.ps = *en.lookup(symbols.at(t.text), std::nullopt, &ctx);
+      } else if (t.text[0] == '=') {
+        const auto eq = en.lookup("equals", std::nullopt, nullptr);
+        for (std::size_t k = 0; eq && k < t.text.size(); ++k) t.ps += k ? applyStress(*eq, -0.5) : *eq;
+      } else if (spoken.count(t.text) && apart) {
+        if (auto p = en.lookup(spoken.at(t.text), std::nullopt, &ctx)) t.ps = *p;
+      } else if (t.text == "\xE2\x80\x93" || t.text == "\xE2\x80\x94") {
+        t.ps = U"—";
+      } else if (t.text == "\"" || t.text == "`") {
+        t.ps = t.pre ? U"“" : U"”";
+      } else if (t.text == "(" || t.text == "[" || t.text == "{") {
+        t.ps = U"(";
+      } else if (t.text == ")" || t.text == "]" || t.text == "}") {
+        t.ps = U")";
+      } else if (c.size() == 1 && has(kEnPuncts, c[0])) {
+        t.ps = c;
+      }
+      t.has = true;
+    } else if (t.kind == 1) {
+      if (auto p = en.spelled(t.text)) t.ps = *p, t.has = true;
+    } else if (t.kind == 2) {
+      const bool head = t.pre || (toks[i - 1].kind == 3 && toks[i - 1].text != "-" && toks[i - 1].text != "/" && toks[i - 1].text != ":");
+      if (auto p = number(en, t.text, head)) t.ps = *p, t.has = true;
+    } else {
+      // the whole word, else its hyphen-joined parts (each the longest run of them the rules read), their stresses
+      // evened out as misaki's resolve_tokens does
+      if (auto p = en.read(t.text, ctx)) {
+        t.ps = *p;
+      } else {
+        std::vector<std::string> parts;
+        std::stringstream ss(t.text);
+        for (std::string p; std::getline(ss, p, '-');) parts.push_back(p);
+        std::vector<std::u32string> ps(parts.size());
+        std::vector<bool> got(parts.size(), false);
+        EnCtx c = ctx;
+        for (int right = static_cast<int>(parts.size()); right > 0;) {
+          int left = 0;
+          for (; left < right; ++left) {
+            std::string w;
+            for (int k = left; k < right; ++k) w += (k > left ? "-" : "") + parts[static_cast<std::size_t>(k)];
+            if (auto p = en.read(w, c)) {
+              ps[static_cast<std::size_t>(left)] = *p;
+              got[static_cast<std::size_t>(left)] = true;
+              break;
+            }
+          }
+          if (left == right) {  // no run ending here: the last part alone, as an unknown word
+            left = right - 1;
+            ps[static_cast<std::size_t>(left)] = en.unknown(parts[static_cast<std::size_t>(left)], c);
+            got[static_cast<std::size_t>(left)] = !ps[static_cast<std::size_t>(left)].empty();
+          }
+          if (got[static_cast<std::size_t>(left)]) {
+            const std::u32string& q = ps[static_cast<std::size_t>(left)];
+            for (char32_t ch : q)
+              if (has(kEnVowels, ch) || has(kEnConsonants, ch)) {
+                c.vowel = has(kEnVowels, ch) ? 1 : 0;
+                break;
+              }
+          }
+          right = left;
+        }
+        std::vector<std::tuple<int, int, int>> idx;  // (primary, weight, index)
+        for (std::size_t k = 0; k < parts.size(); ++k)
+          if (got[k] && !ps[k].empty()) idx.emplace_back(has(ps[k], kPrimary) ? 1 : 0, stressWeight(ps[k]), int(k));
+        if (idx.size() == 2 && parts[std::size_t(std::get<2>(idx[0]))].size() == 1) {
+          std::u32string& q = ps[std::size_t(std::get<2>(idx[1]))];
+          q = applyStress(q, -0.5);
+        } else if (idx.size() >= 2) {
+          int primaries = 0;
+          for (const auto& x : idx) primaries += std::get<0>(x);
+          if (primaries > int(idx.size() + 1) / 2) {
+            std::sort(idx.begin(), idx.end());
+            for (std::size_t k = 0; k < idx.size() / 2; ++k) {
+              std::u32string& q = ps[std::size_t(std::get<2>(idx[k]))];
+              q = applyStress(q, -0.5);
+            }
+          }
+        }
+        for (const std::u32string& q : ps) t.ps += q;
+      }
+      t.has = true;
+    }
+    // the context the word before sees
+    if (t.has && !t.ps.empty()) {
+      for (char32_t ch : t.ps)
+        if (has(kEnVowels, ch) || has(kEnConsonants, ch) || has(kNonQuote, ch)) {
+          ctx.vowel = has(kNonQuote, ch) ? -1 : has(kEnVowels, ch) ? 1 : 0;
+          break;
+        }
+    }
+  }
+  // what spaCy and misaki's retokenize keep together (no space between, punctuation aside: 555-1234, MP3,
+  // and/or, 5%) is one word of parts, as resolve_tokens reads them: apart when they mix letters, digits and
+  // other marks or hold a slash, else run together, their stresses evened out
+  auto inWord = [](const Tok& t) {
+    if (t.kind != 3) return true;
+    const std::u32string c = toU32(t.text);
+    return !(c.size() == 1 && (has(kEnPuncts, c[0]) || has(U"()[]{}`–—", c[0])));
+  };
+  std::u32string out;
+  for (std::size_t a = 0; a < toks.size();) {
+    std::size_t b = a + 1;
+    if (inWord(toks[a]))
+      while (b < toks.size() && toks[b - 1].ws.empty() && inWord(toks[b])) ++b;
+    std::vector<std::size_t> mem;
+    std::string text;
+    for (std::size_t k = a; k < b; ++k) {
+      text += toks[k].text;
+      if (!toks[k].ps.empty()) mem.push_back(k);
+    }
+    bool apart = false;
+    if (b - a > 1) {
+      int al = 0, di = 0, ot = 0;
+      for (char ch : text) {
+        if (std::isalpha(static_cast<unsigned char>(ch)))
+          al = 1;
+        else if (ch >= '0' && ch <= '9')
+          di = 1;
+        else if (!std::strchr("',-._/", ch))
+          ot = 1;
+      }
+      apart = text.find('/') != std::string::npos || al + di + ot > 1;
+      if (!apart && mem.size() >= 2) {
+        std::vector<std::tuple<int, int, std::size_t>> idx;
+        for (std::size_t k : mem) idx.emplace_back(has(toks[k].ps, kPrimary) ? 1 : 0, stressWeight(toks[k].ps), k);
+        int primaries = 0;
+        for (const auto& x : idx) primaries += std::get<0>(x);
+        if (idx.size() == 2 && toks[mem[0]].text.size() == 1) {
+          toks[mem[1]].ps = applyStress(toks[mem[1]].ps, -0.5);
+        } else if (primaries > int(idx.size() + 1) / 2) {
+          std::sort(idx.begin(), idx.end());
+          for (std::size_t k = 0; k < idx.size() / 2; ++k) toks[std::get<2>(idx[k])].ps = applyStress(toks[std::get<2>(idx[k])].ps, -0.5);
+        }
+      }
+    }
+    for (std::size_t k = a; k < b; ++k) {
+      std::u32string p = toks[k].ps;
+      std::replace(p.begin(), p.end(), U'ɾ', U'T');
+      std::replace(p.begin(), p.end(), U'ʔ', U't');
+      if (k > a && apart && !p.empty() && !out.empty() && out.back() != U' ') out += U" ";
+      out += p;
+    }
+    out += toU32(toks[b - 1].ws);
+    a = b;
+  }
+  while (!out.empty() && out.back() == U' ') out.pop_back();
+  return toU8(out);
 }
 
 }  // namespace rcdl

@@ -3,7 +3,9 @@ backend) as its three builds, through KokoroAcoustic and KokoroTts. The
 references are the PyTorch model's own (the kokoro package's KModel, the
 same checkpoint, its source noise off): each token's frames and the log-mel
 spectrum of a Mandarin and an English sentence (data/tts/kokoro_ref.npz),
-and misaki's phonemes of 30 Mandarin sentences (data/tts/kokoro_g2p_zh.tsv).
+and misaki's phonemes of 30 Mandarin sentences (data/tts/kokoro_g2p_zh.tsv)
+and of 36 English ones (data/tts/kokoro_g2p_en.tsv: misaki's English G2P,
+no fallback; the English lexicon, kokoro_lexicon_en.txt, is optional).
 
     PYTHONPATH=build:python pytest -s tests/test_kokoro_board_py.py
 """
@@ -21,6 +23,7 @@ _F = {k: os.path.join(_MODELS, v) for k, v in dict(
     source="kokoro_source.npy", tokens="kokoro_tokens.json", lexicon="kokoro_lexicon_zh.txt",
     zf="kokoro_voice_zf_001.npy", af="kokoro_voice_af_maple.npy").items()}
 _DATA = os.path.join(_REPO, "data", "tts")
+_EN = os.path.join(_MODELS, "kokoro_lexicon_en.txt")
 
 pytestmark = pytest.mark.skipif(not all(os.path.exists(p) for p in _F.values()), reason="Kokoro builds missing")
 
@@ -103,9 +106,36 @@ def test_frontend_as_misaki():
     assert err <= 0.03 * tot
 
 
+@pytest.mark.skipif(not os.path.exists(_EN), reason="English lexicon missing")
+def test_english_frontend_as_misaki():
+    fe = rcdl.KokoroFrontend(_F["lexicon"], _EN)
+    err = tot = same = 0
+    lines = open(os.path.join(_DATA, "kokoro_g2p_en.tsv"), encoding="utf-8").read().splitlines()
+    for line in lines:
+        text, want = line.split("\t")
+        got = fe.phonemes(text)
+        err += _edit(got, want)
+        tot += len(want)
+        same += got == want
+    print(f"   {same} of {len(lines)} sentences as misaki's, {err} of {tot} symbols differ")
+    assert err <= 0.01 * tot and same >= len(lines) - 3
+    # Latin words in Mandarin text read as English; without the English lexicon, left out
+    mixed = "我今天用iPhone给Tom打电话。"
+    assert "tˈɑm" in fe.phonemes(mixed) and "tˈɑm" not in rcdl.KokoroFrontend(_F["lexicon"]).phonemes(mixed)
+
+
 def test_text_to_speech(acoustic):
     tts = rcdl.KokoroTts(rcdl.KokoroFrontend(_F["lexicon"]), acoustic, _F["tokens"], _F["zf"])
     r = tts.synthesize("今天天气很好，我们去公园散步吧。下午三点，我们在图书馆门口见面。")
     assert r.chunks == 2 and not r.truncated and r.sample_rate == 24000
     pcm = np.asarray(r.pcm)
     assert 4.0 < len(pcm) / 24000 < 12.0 and 0.02 < np.abs(pcm).max() < 1.0
+
+
+@pytest.mark.skipif(not os.path.exists(_EN), reason="English lexicon missing")
+def test_english_text_to_speech(acoustic):
+    tts = rcdl.KokoroTts(rcdl.KokoroFrontend(_F["lexicon"], _EN), acoustic, _F["tokens"], _F["af"])
+    r = tts.synthesize("The weather is lovely today. Let's meet at 3 pm by the library.")
+    assert r.chunks == 2 and not r.truncated
+    pcm = np.asarray(r.pcm)
+    assert 2.5 < len(pcm) / 24000 < 10.0 and 0.02 < np.abs(pcm).max() < 1.0

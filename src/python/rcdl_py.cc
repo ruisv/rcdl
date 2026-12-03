@@ -5541,8 +5541,9 @@ NB_MODULE(rcdl_py, m) {
           "phonemes"_a, "A phoneme string -> (ids, its length in symbols).")
       .def_prop_ro("size", &rcdl::KokoroVocab::size);
   nb::class_<rcdl::KokoroFrontend>(m, "KokoroFrontend")
-      .def(nb::init<const std::string&>(), "lexicon"_a)
-      .def("phonemes", &rcdl::KokoroFrontend::phonemes, "text"_a, "Mandarin text -> Kokoro's phonemes (misaki's).")
+      .def(nb::init<const std::string&, const std::string&>(), "lexicon"_a, "lexicon_en"_a = std::string())
+      .def("phonemes", &rcdl::KokoroFrontend::phonemes, "text"_a, "Text -> Kokoro's phonemes (misaki's).")
+      .def("english", &rcdl::KokoroFrontend::english, "text"_a, "English words alone -> phonemes (misaki's en.G2P).")
       .def("chunks", &rcdl::KokoroFrontend::chunks, "text"_a, "max_symbols"_a,
            "The text's phonemes in chunks of at most max_symbols, cut at sentences first.")
       .def_prop_ro("lexicon_size", &rcdl::KokoroFrontend::lexiconSize);

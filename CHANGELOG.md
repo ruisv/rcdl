@@ -8,7 +8,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 - **Speech synthesis: `KokoroTts`** (Kokoro-82M v1.1-zh, Apache-2.0) on the
-  open NPU backend in fp16: Mandarin text in, 24 kHz speech out, in any of
+  open NPU backend in fp16: Mandarin or English text in, 24 kHz speech out, in any of
   the model's voices (`scripts/kokoro_export.py` writes them; two Mandarin
   and one English by default). The front end is our own
   (`KokoroFrontend`): jieba's dictionary (MIT) with pypinyin's readings
@@ -23,8 +23,26 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   frames (none more than one apart) and the log-mel spectrum is 0.23 apart
   after alignment; speech recognition hears both alike (SenseVoice: 0.93%
   of characters wrong in either; Moonshine: 1.04% of words). On an RK3588:
-  a 4.3 s sentence in 0.94 s on three NPU cores, 1.3 s on one. Latin words
-  are left out, as the model's own Mandarin pipeline does.
+  a 4.3 s sentence in 0.94 s on three NPU cores, 1.3 s on one. With the
+  English lexicon (`kokoro_lexicon_en.txt`: misaki's US dictionaries,
+  Apache-2.0, then the CMU Pronouncing Dictionary, BSD-2-Clause, for the
+  names they lack) the front end reads English as misaki's English G2P
+  does (ported: the, to, a by the next word, capitals and proper nouns,
+  -s / -ed / -ing on their stems, numbers, years and money, hyphenated and
+  joined words), without its spaCy tagger: a word misaki reads by its use
+  (live, read, use, that) takes the reading its neighbours pick, from a
+  table drawn from ten public-domain books tagged as misaki tags them (on
+  the books held out of it, 97.6% of such words read as misaki reads them,
+  93.9% by the default alone); a word in no dictionary is read as the
+  words it is made of, else letter by letter (misaki hands those to
+  espeak-ng, GPL, which we neither ship nor link). On 120 sentences (20
+  everyday, 100 from Wikipedia) 4.6% of the symbols differ from misaki's
+  with espeak-ng, the everyday ones not at all; read back by Moonshine,
+  8.0% of the words are wrong against 6.9% from misaki's symbols, the
+  difference in names. Text without Chinese is read as English, Latin
+  words within Mandarin as English; without the English lexicon they are
+  left out, as the model's own Mandarin pipeline does. The lexicon takes
+  31 MB of memory.
 - **Video object tracking: `VideoObjectTracker`** (EdgeTAM, Apache-2.0) on
   the open NPU backend in fp16: a click or a box on one frame, the object's
   mask on that frame and every later one, and whether it is there at all.

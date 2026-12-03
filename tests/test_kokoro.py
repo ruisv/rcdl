@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Kokoro's CPU steps (rcdl.kokoro_*) against numpy written from the model's
 own torch code (StyleTTS 2 / iSTFTNet): frames per token, the harmonic
-source, the STFT and its inverse. No model needed."""
+source, the STFT and its inverse; and the English reader's rules over a
+small lexicon, against misaki's readings. No model needed."""
 import numpy as np
 import pytest
 
@@ -89,3 +90,51 @@ def test_harmonic_source_as_sinegen_without_noise():
     np.testing.assert_allclose(got, want, atol=2e-6)
     noisy = rcdl.kokoro_harmonic_source(f0, w, 0.1, 7)
     assert 1e-4 < np.std(noisy - got) < 0.05  # (noise where asked, small)
+
+
+_EN_LEXICON = """# (a notice line, skipped)
+the\tði
+to\ttu
+walk\twˈɔk
+apple\tˈæpᵊl
+eat\tˈit
+live\tlˈIv
+we\twi
+music\tmjˈuzɪk
+is\tɪz
+great\tɡɹˈAt
+dollar\tdˈɑləɹ
+cent\tsˈɛnt
+one\twˈʌn
+fifty\tfˈɪfti
+five\tfˈIv
+nineteen\tnˌIntˈin
+ninety\tnˈIndi
+and\tænd
+F\tˈɛf
+B\tbˈi
+I\tˈI
+minus\tmˈInəs
+%\tlive\tp:we\tlˈɪv\t0.950
+"""
+
+
+@pytest.mark.parametrize("text,want", [
+    ("We walked to the apple.", "wˌi wˈɔkt tə ði ˈæpᵊl."),       # a capital's stress, -ed on its stem, to and the
+    ("We walk to eat.", "wˌi wˈɔk tʊ ˈit."),                      # by the next word's vowel
+    ("We walk to", "wˌi wˈɔk tu"),                                # at the end: the lexicon's own
+    ("Live music is great; we live to eat.", "lˈIv mjˈuzɪk ɪz ɡɹˈAt; wi lˈɪv tʊ ˈit."),  # live by its neighbour
+    ("$1.50", "wˈʌn dˈɑləɹ ænd fˈɪfti sˈɛnts"),
+    ("1995, the FBI", "nˌIntˈin nˈIndi fˈIv, ði ˌɛfbˌiˈI"),       # a year; capitals as letters
+    ("-5 apples", "mˈInəs fˈIv ˈæpᵊlz"),
+    ("walkapple", "wˈɔkˌæpᵊl"),                                    # in no dictionary: its known parts
+])
+def test_english_reader_as_misaki(tmp_path, text, want):
+    """Each want is what misaki's English G2P gives with these entries (its gold dictionary's)."""
+    zh, en = tmp_path / "zh.txt", tmp_path / "en.txt"
+    zh.write_text("银行\t3021\tnt\t-:in2 h:ang2\n", encoding="utf-8")
+    en.write_text(_EN_LEXICON, encoding="utf-8")
+    fe = rcdl.KokoroFrontend(str(zh), str(en))
+    assert fe.phonemes(text) == want
+    assert fe.english(text) == want
+    assert "wˈɔk" in fe.phonemes("银行walk") and "wˈɔk" not in rcdl.KokoroFrontend(str(zh)).phonemes("银行walk")

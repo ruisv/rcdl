@@ -81,22 +81,45 @@ class KokoroVocab {
 /// pinyin from the lexicon (scripts/kokoro_lexicon.py: pypinyin's, as
 /// misaki looks it up), then misaki's (PaddleSpeech's) merges, tone sandhi
 /// (不, 一, neutral tones, third tones) and erhua, as bopomofo-like symbols
-/// with tone digits, "/" between words. Latin words are left out (the
-/// model's own Mandarin pipeline drops them too).
+/// with tone digits, "/" between words.
+///
+/// With an English lexicon (scripts/kokoro_lexicon.py --en: misaki's US
+/// dictionaries, then CMUdict's names), Latin words are read as misaki's
+/// English G2P reads them (the, to, a, in by the next word; capitals
+/// stressed, a word in capitals amid lower case a proper noun; -s, -ed,
+/// -ing built on their stems; numbers, years and money in words; parts
+/// joined without a space read as misaki joins them), its spaCy tagger
+/// aside: a word misaki reads by its tag (live, read, use, that) takes the
+/// reading the lexicon's table of neighbours picks, else its default; one
+/// the dictionaries lack is read as the fewest known words it is made of,
+/// else letter by letter (misaki leaves those to espeak-ng). A text without
+/// Chinese is read as English throughout. Without one, Latin words are left
+/// out, as the model's own Mandarin pipeline does.
 class KokoroFrontend {
  public:
-  explicit KokoroFrontend(const std::string& lexicon_zh);
+  explicit KokoroFrontend(const std::string& lexicon_zh, const std::string& lexicon_en = "");
   /// The phonemes of a text.
   std::string phonemes(const std::string& text) const;
+  /// English words alone, as misaki's en.G2P (an empty string without an English lexicon).
+  std::string english(const std::string& text) const;
   /// The text cut at sentence ends (and, past `max_symbols`, at commas,
   /// then anywhere) into chunks of at most max_symbols phonemes each.
   std::vector<std::string> chunks(const std::string& text, int max_symbols) const;
   int lexiconSize() const noexcept;
 
   struct Entry;  // (the lexicon's)
+  struct EnglishWord {  // (the English lexicon's: where in its text a word and its readings are)
+    std::uint32_t word = 0, reading = 0, last = 0;  // (last: the reading at a phrase's end, if another)
+    std::uint16_t word_len = 0, reading_len = 0, last_len = 0;
+    bool gold = true;           // from misaki's gold dictionary (a proper noun is read only from it)
+    bool noun_spelled = false;  // spelled out as a noun (RE, WHO)
+  };
 
  private:
   std::string mandarin(const std::u32string& text) const;
+  std::string en_text_;          // the English lexicon as read
+  std::vector<EnglishWord> en_;  // its words, in byte order
+  std::unordered_map<std::string, std::pair<std::string, float>> en_ctx_;  // "word\tcontext" -> reading, share
   std::unordered_map<std::u32string, int> index_;  // word -> entries_
   std::vector<std::u32string> words_;
   std::vector<int> freq_;

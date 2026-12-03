@@ -210,8 +210,10 @@ REGISTRY=(
   # BACKEND builds, fp16, from scripts/kokoro_export.py (the text side for 128
   # symbols; pitch/energy and the decoder for 256 and 512 frames, --frames),
   # compiled with --plain-inputs --input-type f32 --sample each; its source
-  # layer, token table and voices; the lexicon from scripts/kokoro_lexicon.py
-  # (jieba's dictionary and pypinyin's readings, MIT). KokoroTts.
+  # layer, token table and voices; the lexicons from scripts/kokoro_lexicon.py
+  # (Mandarin: jieba's dictionary and pypinyin's readings, MIT; English, --en
+  # --cmudict --context: misaki's US dictionaries, Apache-2.0, CMUdict,
+  # BSD-2-Clause, and readings by context from ten public-domain books). KokoroTts.
   "kokoro_text_l128_fp16.rnpu|convert|kokoro/kokoro_text_l128_fp16.rnpu"
   "kokoro_f0n_t256_fp16.rnpu|convert|kokoro/kokoro_f0n_t256_fp16.rnpu"
   "kokoro_f0n_t512_fp16.rnpu|convert|kokoro/kokoro_f0n_t512_fp16.rnpu"
@@ -220,6 +222,7 @@ REGISTRY=(
   "kokoro_source.npy|convert|kokoro/kokoro_source.npy"
   "kokoro_tokens.json|convert|kokoro/kokoro_tokens.json"
   "kokoro_lexicon_zh.txt|convert|kokoro/kokoro_lexicon_zh.txt"
+  "kokoro_lexicon_en.txt|convert|kokoro/kokoro_lexicon_en.txt"
   "kokoro_voice_zf_001.npy|convert|kokoro/kokoro_voice_zf_001.npy"
   "kokoro_voice_zm_010.npy|convert|kokoro/kokoro_voice_zm_010.npy"
   "kokoro_voice_af_maple.npy|convert|kokoro/kokoro_voice_af_maple.npy"

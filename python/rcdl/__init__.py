@@ -1891,10 +1891,12 @@ class KokoroAcoustic:
 class KokoroTts:
     """Text in, 24 kHz speech out with Kokoro-82M v1.1-zh, all on the board.
 
-    ``KokoroTts.from_files(text, f0n, decoder, source, tokens, lexicon, voice)``;
-    then ``.synthesize(text).pcm``. The text is read a sentence at a time
-    (Mandarin; Latin words are left out, as the model's own Mandarin
-    pipeline does), each chunk with the voice's row for its length."""
+    ``KokoroTts.from_files(text, f0n, decoder, source, tokens, lexicon, voice,
+    lexicon_en="")``; then ``.synthesize(text).pcm``. The text is read a
+    sentence at a time, each chunk with the voice's row for its length:
+    Mandarin, and with the English lexicon English text and the Latin words
+    in Mandarin (without it those are left out, as the model's own Mandarin
+    pipeline does)."""
 
     def __init__(self, frontend: "KokoroFrontend", acoustic: "KokoroAcoustic", tokens: str, voice: str):
         self.frontend, self.acoustic = frontend, acoustic
@@ -1902,9 +1904,10 @@ class KokoroTts:
 
     @classmethod
     def from_files(cls, text: str, f0n, decoder, source: str, tokens: str, lexicon: str,
-                   voice: str) -> "KokoroTts":
+                   voice: str, lexicon_en: str = "") -> "KokoroTts":
         """`f0n` and `decoder` as KokoroAcoustic takes them (a build, or a list of one per length)."""
-        return cls(KokoroFrontend(lexicon), KokoroAcoustic(text, f0n, decoder, source, tokens), tokens, voice)
+        return cls(KokoroFrontend(lexicon, lexicon_en), KokoroAcoustic(text, f0n, decoder, source, tokens), tokens,
+                   voice)
 
     def synthesize(self, text: str, config: "KokoroConfig | None" = None) -> "KokoroTtsResult":
         return self._t.synthesize(text, config if config is not None else KokoroConfig())

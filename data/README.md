@@ -209,4 +209,6 @@ KModel, Apache-2.0, its harmonic source's noise off) for one Mandarin and
 one English sentence of ours: the phonemes (misaki's, Apache-2.0), each
 token's frames and the log-mel spectrum of the speech (80 bands, float16).
 `kokoro_g2p_zh.tsv`: 30 Mandarin sentences of ours and misaki's phonemes
-for them (ZHG2P, version 1.1). `tests/test_kokoro_board_py.py`.
+for them (ZHG2P, version 1.1). `kokoro_g2p_en.tsv`: 36 English sentences of
+ours and misaki's phonemes for them (its English G2P, American, no
+fallback). `tests/test_kokoro_board_py.py`.

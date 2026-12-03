@@ -996,7 +996,7 @@ for ids in fe.encode(text):                  # one id list per sentence
 
 ### Speech synthesis (Kokoro, 24 kHz)
 
-Mandarin text in, 24 kHz speech out, in any of Kokoro-82M v1.1-zh's voices
+Mandarin or English text in, 24 kHz speech out, in any of Kokoro-82M v1.1-zh's voices
 (open NPU backend, fp16). One pass per sentence: no sampling loop and no
 separate vocoder; the CPU rounds the durations, makes the harmonic source
 from the predicted pitch and runs the inverse STFT.
@@ -1007,9 +1007,12 @@ tts = rcdl.KokoroTts.from_files(
     ["models/kokoro_f0n_t256_fp16.rnpu", "models/kokoro_f0n_t512_fp16.rnpu"],
     ["models/kokoro_dec_t256_fp16.rnpu", "models/kokoro_dec_t512_fp16.rnpu"],
     "models/kokoro_source.npy", "models/kokoro_tokens.json",
-    "models/kokoro_lexicon_zh.txt", "models/kokoro_voice_zf_001.npy")
+    "models/kokoro_lexicon_zh.txt", "models/kokoro_voice_zf_001.npy",
+    lexicon_en="models/kokoro_lexicon_en.txt")   # optional: English
 r = tts.synthesize("今天天气很好，我们去公园散步吧。")   # r.pcm float32, r.sample_rate 24000
 tts.set_voice("models/kokoro_voice_zm_010.npy")
+tts.set_voice("models/kokoro_voice_af_maple.npy")
+r = tts.synthesize("The weather is lovely today. Let's meet at 3 pm.")
 
 # or stage by stage:
 fe = rcdl.KokoroFrontend("models/kokoro_lexicon_zh.txt")
@@ -1017,14 +1020,18 @@ ps = fe.phonemes("我们下午三点见面。")      # misaki's symbols: 我3ㄇ
 r = tts.speak(ps)                           # one chunk -> KokoroResult
 ```
 
-- **`KokoroFrontend(lexicon)`** — `.phonemes(text)`, `.chunks(text,
-  max_symbols)` (sentences first, then commas, then words),
-  `.lexicon_size`. misaki's ZHG2P (version 1.1) as Kokoro was trained on:
-  digits read out, punctuation folded, the text cut into words over jieba's
-  dictionary (its most probable route; jieba's HMM for words it lacks is
-  not reproduced), each word's pinyin from the lexicon, then misaki's
-  (PaddleSpeech's) merges, tone sandhi (不, 一, neutral and third tones) and
-  erhua. Latin words are dropped.
+- **`KokoroFrontend(lexicon, lexicon_en="")`** — `.phonemes(text)`,
+  `.english(text)`, `.chunks(text, max_symbols)` (sentences first, then
+  commas, then words), `.lexicon_size`. misaki's ZHG2P (version 1.1) as
+  Kokoro was trained on: digits read out, punctuation folded, the text cut
+  into words over jieba's dictionary (its most probable route; jieba's HMM
+  for words it lacks is not reproduced), each word's pinyin from the
+  lexicon, then misaki's (PaddleSpeech's) merges, tone sandhi (不, 一,
+  neutral and third tones) and erhua. With `lexicon_en`, text without
+  Chinese is read as English and Latin words within Mandarin too, as
+  misaki's English G2P reads them (American; its spaCy tagger replaced by a
+  table of neighbouring words; a word in no dictionary read as its known
+  parts, else spelled); without it, Latin words are dropped.
 - **`KokoroAcoustic(text, f0n, decoder, source, tokens)`** — `f0n` and
   `decoder` one build each or a list, a pair per number of frames;
   `.synthesize(phonemes, voice, config=None) -> KokoroResult` (`pcm`,
@@ -1035,7 +1042,7 @@ r = tts.speak(ps)                           # one chunk -> KokoroResult
 - **`KokoroConfig`** — `speed` (1.0; > 1 faster), `seed` (1; 0 turns the
   harmonic source's noise off: deterministic, quieter consonants).
 - **`KokoroTts(frontend, acoustic, tokens, voice)`** / **`.from_files(text,
-  f0n, decoder, source, tokens, lexicon, voice)`** — `.synthesize(text,
+  f0n, decoder, source, tokens, lexicon, voice, lexicon_en="")`** — `.synthesize(text,
   config=None) -> KokoroTtsResult` (`pcm`, `sample_rate`, `chunks`,
   `truncated`), `.speak(phonemes)`, `.set_voice(path)`. A chunk that would
   pass the frames of the longest build is read in two halves, cut at a word.
