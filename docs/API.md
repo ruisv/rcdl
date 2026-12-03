@@ -30,7 +30,7 @@ nothing inside the runtime. Outputs come back dequantized.
 
 | | |
 |---|---|
-| `Engine(path, core=NpuCore.AUTO, init_flags=0, float_inputs=())` | load a `.rknn` |
+| `Engine(path, core=NpuCore.AUTO, init_flags=0, float_inputs=())` | load an `.rnpu` or `.rknn` (`init_flags`: librknnrt's, an `.rknn` only) |
 | `.dup(core)` | a second context sharing the weights, optionally on another core |
 | `.infer(inputs)` / `.run()` / `.output(i)` | run; `set_input` + `run` + `output` for the explicit form |
 | `.input_shape(i)` `.output_shape(i)` `.input_dtype(i)` `.output_quant(i)` | introspection |

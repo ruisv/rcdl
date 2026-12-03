@@ -139,7 +139,7 @@ WholeBodyEstimator::WholeBodyEstimator(Engine& engine, WholeBodyConfig cfg)
     : engine_(engine), cfg_(cfg) {
   const std::vector<int> is = engine.inputShape(0);
   RCDL_REQUIRE(is.size() == 4, "WholeBodyEstimator: expected a 4-D image input");
-  const bool nhwc = engine.inputFormat(0) == RKNN_TENSOR_NHWC;
+  const bool nhwc = engine.inputFormat(0) == TensorFormat::NHWC;
   in_h_ = nhwc ? is[1] : is[2];
   in_w_ = nhwc ? is[2] : is[3];
   RCDL_REQUIRE(in_w_ > 0 && in_h_ > 0, "WholeBodyEstimator: empty model input size");

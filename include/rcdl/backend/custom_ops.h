@@ -1,7 +1,5 @@
 #pragma once
 
-#include "rknn_api.h"
-
 namespace rcdl {
 
 class Engine;  // backend/engine.h — referenced by ref, not owned.
@@ -32,7 +30,8 @@ class Engine;  // backend/engine.h — referenced by ref, not owned.
 // costs a round trip of the whole tensor — but they are exact, and they turn "no
 // model at all" into "a slow model".
 
-/// Register RCDL's CPU kernels on an Engine's context.
+/// Register RCDL's CPU kernels on an Engine's librknnrt context (an `.rknn`
+/// model; the open backend runs an `.rnpu` model's GridSample itself).
 ///
 /// Must run AFTER rknn_init (the API takes a live context) and BEFORE the first
 /// infer(); `Engine` does it during construction unless
@@ -40,8 +39,9 @@ class Engine;  // backend/engine.h — referenced by ref, not owned.
 /// does not use costs nothing and is not an error, so this is unconditional
 /// rather than something a caller has to know to ask for.
 ///
-/// Returns the number of operator types registered, and throws rcdl::Error only
-/// if the runtime rejects the registration itself.
+/// Returns the number of operator types registered (0 for an `.rnpu` model,
+/// or in a build without the `.rknn` path), and throws rcdl::Error only if the
+/// runtime rejects the registration itself.
 int registerCustomOps(Engine& engine);
 
 /// The op type the conversion recipe renames ONNX `GridSample` to. Exposed so a

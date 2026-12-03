@@ -123,9 +123,9 @@ int nearestIndex(int d, int dst_n, int src_n) noexcept {
 /// Width (innermost spatial dim) of a tensor in its own layout — the axis
 /// w_stride pads. Mirrors the reader's packed-rows test so the raw fast path
 /// below only fires when the buffer really is packed row-major.
-int widthOf(const rknn_tensor_attr& a) noexcept {
+int widthOf(const TensorInfo& a) noexcept {
   if (a.n_dims == 4) {
-    if (a.fmt == RKNN_TENSOR_NHWC) return static_cast<int>(a.dims[2]);
+    if (a.fmt == TensorFormat::NHWC) return static_cast<int>(a.dims[2]);
     return static_cast<int>(a.dims[3]);
   }
   return a.n_dims > 0 ? static_cast<int>(a.dims[a.n_dims - 1]) : 1;
@@ -411,12 +411,12 @@ Segmenter::Segmenter(Engine& engine, SegConfig cfg, int output_index)
   // NHWC logit volume and an NCHW one are the same bytes in a different order,
   // and only fmt tells them apart. UNDEFINED is what the runtime reports for the
   // plain NCHW logical layout, so anything that is not explicitly NHWC is NCHW.
-  const rknn_tensor_attr& attr = engine_.outputAttr(out_idx_);
-  cfg_.channels_first = attr.fmt != RKNN_TENSOR_NHWC;
+  const TensorInfo& attr = engine_.outputAttr(out_idx_);
+  cfg_.channels_first = attr.fmt != TensorFormat::NHWC;
 }
 
 SegMask Segmenter::postprocess() const {
-  const rknn_tensor_attr& attr = engine_.outputAttr(out_idx_);
+  const TensorInfo& attr = engine_.outputAttr(out_idx_);
 
   // Quantized fast path: argmax the int8/uint8 codes in place. See
   // argmaxQuantized() for why this gives bit-identical labels to the float path.
@@ -440,12 +440,12 @@ SegMask Segmenter::postprocess() const {
       m.num_classes = C;
       m.labels.assign(static_cast<std::size_t>(npix), 0);
       const void* base = engine_.outputData(out_idx_);
-      if (attr.type == RKNN_TENSOR_INT8) {
+      if (attr.type == TensorType::Int8) {
         argmaxQuantized(static_cast<const std::int8_t*>(base), C, H, W, cfg_.channels_first,
                         m.labels.data());
         return m;
       }
-      if (attr.type == RKNN_TENSOR_UINT8) {
+      if (attr.type == TensorType::Uint8) {
         argmaxQuantized(static_cast<const std::uint8_t*>(base), C, H, W, cfg_.channels_first,
                         m.labels.data());
         return m;

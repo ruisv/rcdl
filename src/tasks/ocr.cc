@@ -194,13 +194,13 @@ TextBox makeBox(const float pts[8], float score) {
 /// the runtime reports UNDEFINED for the plain NCHW logical layout, so only an
 /// explicit NHWC means channels-last. A 2-D tensor is a bare (H,W).
 /// Returns false when the tensor has too few dims to be a map at all.
-bool resolveMapHWC(const rknn_tensor_attr& a, int& H, int& W, int& C) {
+bool resolveMapHWC(const TensorInfo& a, int& H, int& W, int& C) {
   const int n = static_cast<int>(a.n_dims);
   if (n >= 3) {
     const int d0 = static_cast<int>(a.dims[n - 3]);
     const int d1 = static_cast<int>(a.dims[n - 2]);
     const int d2 = static_cast<int>(a.dims[n - 1]);
-    if (a.fmt == RKNN_TENSOR_NHWC) {
+    if (a.fmt == TensorFormat::NHWC) {
       H = d0;
       W = d1;
       C = d2;
@@ -220,7 +220,7 @@ bool resolveMapHWC(const rknn_tensor_attr& a, int& H, int& W, int& C) {
   return false;
 }
 
-std::string shapeString(const rknn_tensor_attr& a) {
+std::string shapeString(const TensorInfo& a) {
   std::ostringstream os;
   os << '[';
   for (std::uint32_t i = 0; i < a.n_dims; ++i) {
@@ -491,7 +491,7 @@ TextDetector::TextDetector(Engine& engine, OcrDetConfig cfg, int output_index)
     : engine_(engine), cfg_(cfg), out_idx_(output_index) {
   RCDL_REQUIRE(out_idx_ >= 0 && out_idx_ < engine_.numOutputs(),
                "RCDL TextDetector: output index out of range");
-  const rknn_tensor_attr& attr = engine_.outputAttr(out_idx_);
+  const TensorInfo& attr = engine_.outputAttr(out_idx_);
   int c = 0;
   if (!resolveMapHWC(attr, map_h_, map_w_, c)) {
     throw Error(-1, "RCDL TextDetector: output " + shapeString(attr) +
@@ -504,7 +504,7 @@ TextDetector::TextDetector(Engine& engine, OcrDetConfig cfg, int output_index)
   if (c != 1 || map_h_ <= 0 || map_w_ <= 0) {
     std::ostringstream os;
     os << "RCDL TextDetector: output " << shapeString(attr) << " fmt="
-       << (attr.fmt == RKNN_TENSOR_NHWC ? "NHWC" : "NCHW")
+       << (attr.fmt == TensorFormat::NHWC ? "NHWC" : "NCHW")
        << " is not a single-channel probability map (resolved H=" << map_h_
        << " W=" << map_w_ << " C=" << c << ")";
     throw Error(-1, os.str());
@@ -521,7 +521,7 @@ std::vector<TextBox> TextDetector::postprocess(const LetterboxInfo& lb) const {
 }
 
 std::string TextDetector::describe() const {
-  const rknn_tensor_attr& attr = engine_.outputAttr(out_idx_);
+  const TensorInfo& attr = engine_.outputAttr(out_idx_);
   const QuantParams q = quantParams(attr);
   std::ostringstream os;
   os << map_w_ << 'x' << map_h_ << " map, " << dtypeName(attr.type);
@@ -612,7 +612,7 @@ TextRecognizer::TextRecognizer(Engine& engine, std::vector<std::string> dict, Oc
 void TextRecognizer::resolveAxes() {
   RCDL_REQUIRE(out_idx_ >= 0 && out_idx_ < engine_.numOutputs(),
                "RCDL TextRecognizer: output index out of range");
-  const rknn_tensor_attr& attr = engine_.outputAttr(out_idx_);
+  const TensorInfo& attr = engine_.outputAttr(out_idx_);
   const int n = static_cast<int>(attr.n_dims);
   if (n < 2) {
     throw Error(-1, "RCDL TextRecognizer: output " + shapeString(attr) +

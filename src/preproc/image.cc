@@ -125,20 +125,20 @@ ImageView hostView(void* data, int width, int height, PixelFormat format, int ws
 }
 
 ImageView engineInputView(Engine& engine, int i, PixelFormat format) {
-  const rknn_tensor_attr& a = engine.inputAttr(i);  // range-checked by the Engine
+  const TensorInfo& a = engine.inputAttr(i);  // range-checked by the Engine
 
   std::ostringstream where;
   where << "engineInputView: input " << i << " (" << a.name << ")";
   const std::string prefix = where.str();
 
   RCDL_REQUIRE(a.n_dims == 4u, (prefix + " is not a 4-D tensor").c_str());
-  RCDL_REQUIRE(a.fmt == RKNN_TENSOR_NHWC,
+  RCDL_REQUIRE(a.fmt == TensorFormat::NHWC,
                (prefix + " is not NHWC — an image input must be NHWC for RGA to write it "
                          "row by row").c_str());
   // What matters is the encoding the runtime expects from US (io_attr), not the
   // model's internal one: a quantized model stores INT8 but takes UINT8 image
   // bytes and requantizes on the way in.
-  RCDL_REQUIRE(engine.inputType(i) == RKNN_TENSOR_UINT8,
+  RCDL_REQUIRE(engine.inputType(i) == TensorType::Uint8,
                (prefix + " does not take UINT8 image bytes").c_str());
 
   const int height = static_cast<int>(a.dims[1]);

@@ -30,12 +30,12 @@ PipelineConfig resolveDetectionConfig(Engine& engine, PipelineConfig cfg) {
     // the tensor's declared layout rather than guessing from dim magnitudes:
     // a 3-class model's NCHW input is [1,3,H,W] and a 3-channel NHWC input is
     // [1,H,W,3], which are indistinguishable by shape alone.
-    const rknn_tensor_attr& a = engine.inputAttr(0);
+    const TensorInfo& a = engine.inputAttr(0);
     RCDL_REQUIRE(a.n_dims == 4,
                  ("DetectionPipeline: cannot derive the input canvas from a " +
                   std::to_string(a.n_dims) + "-D input tensor; set PipelineConfig::input_w/h")
                      .c_str());
-    const bool nchw = a.fmt == RKNN_TENSOR_NCHW;
+    const bool nchw = a.fmt == TensorFormat::NCHW;
     const int in_h = static_cast<int>(nchw ? a.dims[2] : a.dims[1]);
     const int in_w = static_cast<int>(nchw ? a.dims[3] : a.dims[2]);
     if (cfg.input_w <= 0) cfg.input_w = in_w;
@@ -90,9 +90,9 @@ void requireImageInputModel(Engine& engine) {
   // the input tensor). A float-input model would reinterpret those bytes as
   // float32 and infer on garbage instead of failing, so reject it loudly here.
   // inputType() is the type the runtime expects FROM US, which is what matters.
-  const rknn_tensor_type it = engine.inputType(0);
-  const rknn_tensor_attr& a = engine.inputAttr(0);
-  RCDL_REQUIRE(it == RKNN_TENSOR_UINT8 && a.n_dims == 4,
+  const TensorType it = engine.inputType(0);
+  const TensorInfo& a = engine.inputAttr(0);
+  RCDL_REQUIRE(it == TensorType::Uint8 && a.n_dims == 4,
                ("DetectionPipeline feeds uint8 image bytes, but model input 0 is " +
                 std::to_string(a.n_dims) + "-D " + dtypeName(it) +
                 "; preprocess externally and drive Engine + Detector directly")

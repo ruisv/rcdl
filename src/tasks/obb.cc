@@ -330,28 +330,19 @@ std::vector<ObbDetection> decodeObb(const std::vector<const float*>& cls,
 
 namespace {
 
-const char* formatName(rknn_tensor_format fmt) noexcept {
-  switch (fmt) {
-    case RKNN_TENSOR_NCHW: return "NCHW";
-    case RKNN_TENSOR_NHWC: return "NHWC";
-    case RKNN_TENSOR_NC1HWC2: return "NC1HWC2";
-    default: return "UNDEFINED";
-  }
-}
-
 /// Every output as "[i] 'name' [d0,d1,...] fmt DTYPE" — appended to every error
 /// thrown here, because "resolve failed" without the signature is useless when a
 /// model turns out to have a head RCDL does not know.
 std::string describeOutputs(const Engine& engine) {
   std::ostringstream os;
   for (int i = 0; i < engine.numOutputs(); ++i) {
-    const rknn_tensor_attr& a = engine.outputAttr(i);
+    const TensorInfo& a = engine.outputAttr(i);
     os << "\n  [" << i << "] '" << engine.outputName(i) << "' [";
     for (std::uint32_t d = 0; d < a.n_dims; ++d) {
       if (d) os << ",";
       os << a.dims[d];
     }
-    os << "] fmt " << formatName(a.fmt) << " " << dtypeName(a.type);
+    os << "] fmt " << tensorFormatName(a.fmt) << " " << dtypeName(a.type);
   }
   return os.str();
 }
@@ -378,9 +369,9 @@ struct BranchInfo {
 /// Model input height/width, or (0,0) when input 0 is not a 4-D image tensor.
 std::pair<int, int> modelInputHw(const Engine& engine) {
   if (engine.numInputs() < 1) return {0, 0};
-  const rknn_tensor_attr& in = engine.inputAttr(0);
+  const TensorInfo& in = engine.inputAttr(0);
   if (in.n_dims != 4) return {0, 0};
-  if (in.fmt == RKNN_TENSOR_NHWC) {
+  if (in.fmt == TensorFormat::NHWC) {
     return {static_cast<int>(in.dims[1]), static_cast<int>(in.dims[2])};
   }
   return {static_cast<int>(in.dims[2]), static_cast<int>(in.dims[3])};
@@ -394,7 +385,7 @@ std::vector<BranchInfo> readBranches(const Engine& engine, int input_h, int inpu
   std::vector<BranchInfo> outs;
   outs.reserve(static_cast<std::size_t>(engine.numOutputs()));
   for (int i = 0; i < engine.numOutputs(); ++i) {
-    const rknn_tensor_attr& a = engine.outputAttr(i);
+    const TensorInfo& a = engine.outputAttr(i);
     if (a.n_dims < 2 || a.n_dims > 4) {
       failObb(engine, "output " + std::to_string(i) + " is " + std::to_string(a.n_dims) +
                           "-D, a head branch is 2-D to 4-D");
@@ -405,7 +396,7 @@ std::vector<BranchInfo> readBranches(const Engine& engine, int input_h, int inpu
     }
     BranchInfo o;
     o.index = i;
-    o.channels_first = a.fmt != RKNN_TENSOR_NHWC;
+    o.channels_first = a.fmt != TensorFormat::NHWC;
     o.elems = 1;
     for (std::uint32_t d = 0; d < a.n_dims; ++d) {
       o.elems *= static_cast<std::int64_t>(a.dims[d]);

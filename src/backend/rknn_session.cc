@@ -1,0 +1,240 @@
+// The .rknn path of an Engine, through librknnrt (loaded at first use,
+// rknn_dl.cc). Built only with Rockchip's rknn_api.h (RCDL_WITH_RKNN).
+#include "rknn_session.h"
+
+#include <algorithm>
+#include <cstring>
+
+#include "rcdl/backend/output_reader.h"
+#include "rcdl/core/status.h"
+#include "rknn_dl.h"
+
+namespace rcdl::detail {
+
+// rcdl's enums carry librknnrt's numbers, so a value converts by a cast.
+static_assert(int(TensorType::Float32) == RKNN_TENSOR_FLOAT32 && int(TensorType::Float16) == RKNN_TENSOR_FLOAT16 &&
+                  int(TensorType::Int8) == RKNN_TENSOR_INT8 && int(TensorType::Uint8) == RKNN_TENSOR_UINT8 &&
+                  int(TensorType::Int16) == RKNN_TENSOR_INT16 && int(TensorType::Uint16) == RKNN_TENSOR_UINT16 &&
+                  int(TensorType::Int32) == RKNN_TENSOR_INT32 && int(TensorType::Uint32) == RKNN_TENSOR_UINT32 &&
+                  int(TensorType::Int64) == RKNN_TENSOR_INT64 && int(TensorType::Bool) == RKNN_TENSOR_BOOL,
+              "TensorType and rknn_tensor_type disagree");
+static_assert(int(TensorFormat::NCHW) == RKNN_TENSOR_NCHW && int(TensorFormat::NHWC) == RKNN_TENSOR_NHWC &&
+                  int(TensorFormat::NC1HWC2) == RKNN_TENSOR_NC1HWC2 &&
+                  int(TensorFormat::Undefined) == RKNN_TENSOR_UNDEFINED,
+              "TensorFormat and rknn_tensor_format disagree");
+static_assert(int(QuantType::None) == RKNN_TENSOR_QNT_NONE && int(QuantType::Dfp) == RKNN_TENSOR_QNT_DFP &&
+                  int(QuantType::Affine) == RKNN_TENSOR_QNT_AFFINE_ASYMMETRIC,
+              "QuantType and rknn_tensor_qnt_type disagree");
+static_assert(int(NpuCore::Auto) == RKNN_NPU_CORE_AUTO && int(NpuCore::Core0) == RKNN_NPU_CORE_0 &&
+                  int(NpuCore::Core1) == RKNN_NPU_CORE_1 && int(NpuCore::Core2) == RKNN_NPU_CORE_2 &&
+                  int(NpuCore::Core01) == RKNN_NPU_CORE_0_1 && int(NpuCore::Core012) == RKNN_NPU_CORE_0_1_2 &&
+                  int(NpuCore::All) == RKNN_NPU_CORE_ALL,
+              "NpuCore and rknn_core_mask disagree");
+static_assert(kMaxTensorDims == RKNN_MAX_DIMS, "kMaxTensorDims and RKNN_MAX_DIMS disagree");
+static_assert(sizeof(rknn_context) == sizeof(std::uint64_t), "rknn_context is not 64 bits");
+static_assert(RKNN_SUCC == 0 && RKNN_ERR_FAIL == -1 && RKNN_ERR_TIMEOUT == -2 && RKNN_ERR_DEVICE_UNAVAILABLE == -3 &&
+                  RKNN_ERR_MALLOC_FAIL == -4 && RKNN_ERR_PARAM_INVALID == -5 && RKNN_ERR_MODEL_INVALID == -6 &&
+                  RKNN_ERR_CTX_INVALID == -7 && RKNN_ERR_INPUT_INVALID == -8 && RKNN_ERR_OUTPUT_INVALID == -9 &&
+                  RKNN_ERR_DEVICE_UNMATCH == -10 && RKNN_ERR_INCOMPATILE_PRE_COMPILE_MODEL == -11 &&
+                  RKNN_ERR_INCOMPATILE_OPTIMIZATION_LEVEL_VERSION == -12 && RKNN_ERR_TARGET_PLATFORM_UNMATCH == -13,
+              "rknnErrorName (core/status.cc) and librknnrt's codes disagree");
+
+bool rknnBuilt() noexcept { return true; }
+
+namespace {
+
+TensorInfo toInfo(const rknn_tensor_attr& a) {
+  TensorInfo t;
+  t.index = a.index;
+  t.name = a.name;
+  t.n_dims = a.n_dims;
+  for (std::uint32_t d = 0; d < a.n_dims && d < std::uint32_t(kMaxTensorDims); ++d) t.dims[d] = a.dims[d];
+  t.n_elems = a.n_elems;
+  t.size = a.size;
+  t.size_with_stride = a.size_with_stride;
+  t.w_stride = a.w_stride;
+  t.h_stride = a.h_stride;
+  t.fmt = static_cast<TensorFormat>(a.fmt);
+  t.type = static_cast<TensorType>(a.type);
+  t.qnt_type = static_cast<QuantType>(a.qnt_type);
+  t.fl = a.fl;
+  t.zp = a.zp;
+  t.scale = a.scale;
+  return t;
+}
+
+}  // namespace
+
+struct RknnSession::Impl {
+  rknn_context ctx = 0;
+  std::vector<rknn_tensor_mem*> mems;
+  bool custom_ops = true;
+
+  ~Impl() {
+    for (rknn_tensor_mem* m : mems)
+      if (m) rkdl::rknn_destroy_mem(ctx, m);
+    if (ctx) rkdl::rknn_destroy(ctx);
+  }
+
+  /// Query every input and output, and bind each to a buffer of its own:
+  /// the "zero-copy" path, reused by every run.
+  void setupIo(const std::vector<int>& float_inputs, std::vector<EngineTensor>& ins,
+               std::vector<EngineTensor>& outs) {
+    rknn_input_output_num io{};
+    RCDL_CHECK(rkdl::rknn_query(ctx, RKNN_QUERY_IN_OUT_NUM, &io, sizeof(io)));
+    ins.assign(io.n_input, EngineTensor{});
+    outs.assign(io.n_output, EngineTensor{});
+
+    for (std::uint32_t i = 0; i < io.n_input; ++i) {
+      rknn_tensor_attr attr{};
+      attr.index = i;
+      RCDL_CHECK(rkdl::rknn_query(ctx, RKNN_QUERY_INPUT_ATTR, &attr, sizeof(attr)));
+      rknn_tensor_attr io_attr = attr;
+      // What the caller hands us: image bytes for quantized models, float32 for
+      // float models. The runtime converts to the model's own encoding on the way
+      // in (pass_through == 0).
+      const bool as_float =
+          std::find(float_inputs.begin(), float_inputs.end(), static_cast<int>(i)) != float_inputs.end();
+      switch (attr.type) {
+        case RKNN_TENSOR_INT8:
+        case RKNN_TENSOR_UINT8:
+          // Image bytes by default; FLOAT32 when the caller said this input is a
+          // normalised map (EngineOptions::float_inputs), where the u8 path has
+          // no negative range to put half the values in.
+          io_attr.type = as_float ? RKNN_TENSOR_FLOAT32 : RKNN_TENSOR_UINT8;
+          break;
+        case RKNN_TENSOR_INT16:
+          // A 16-bit quantized input cannot take image bytes, and asking the
+          // caller for pre-quantized int16 would push the tensor's scale and
+          // zero-point into every call site. Present float32 and let the runtime
+          // quantize, exactly as it does for a float model. This is the precision
+          // an OCR recognition head needs: the same PP-OCRv5 export in float16
+          // comes out of the NPU with a flattened softmax and dropped characters.
+        case RKNN_TENSOR_FLOAT16:
+        case RKNN_TENSOR_FLOAT32:
+          io_attr.type = RKNN_TENSOR_FLOAT32;
+          break;
+        default:
+          break;  // keep as is (int32 inputs are rare; provide the model's type)
+      }
+      if (io_attr.fmt == RKNN_TENSOR_NC1HWC2 || io_attr.fmt == RKNN_TENSOR_UNDEFINED) io_attr.fmt = RKNN_TENSOR_NHWC;
+      io_attr.pass_through = 0;
+
+      EngineTensor& t = ins[i];
+      t.attr = toInfo(attr);
+      t.io = toInfo(io_attr);
+      const std::size_t model_elem = elementSize(t.attr.type);
+      const std::size_t io_elem = elementSize(t.io.type);
+      RCDL_REQUIRE(model_elem > 0 && io_elem > 0, "unsupported input tensor type");
+      std::size_t strided_elems = attr.size_with_stride ? attr.size_with_stride / model_elem : attr.n_elems;
+      strided_elems = std::max<std::size_t>(strided_elems, attr.n_elems);
+      t.packed_bytes = static_cast<std::size_t>(attr.n_elems) * io_elem;
+      const std::size_t bytes = strided_elems * io_elem;
+
+      rknn_tensor_mem* mem = rkdl::rknn_create_mem(ctx, static_cast<std::uint32_t>(bytes));
+      RCDL_REQUIRE(mem != nullptr, "rknn_create_mem (input) failed");
+      mems.push_back(mem);
+      RCDL_CHECK(rkdl::rknn_set_io_mem(ctx, mem, &io_attr));
+      t.virt = mem->virt_addr;
+      t.dev_bytes = mem->size;
+      t.fd = mem->fd;
+    }
+
+    for (std::uint32_t i = 0; i < io.n_output; ++i) {
+      rknn_tensor_attr attr{};
+      attr.index = i;
+      RCDL_CHECK(rkdl::rknn_query(ctx, RKNN_QUERY_OUTPUT_ATTR, &attr, sizeof(attr)));
+      // Keep the model's own encoding (int8 affine / fp16 / fp32) and the standard
+      // NCHW layout; dequantisation is ours (outputAsFloat) and stays off the
+      // critical path for decoders that can work on int8 directly.
+      EngineTensor& t = outs[i];
+      t.attr = t.io = toInfo(attr);
+      const std::size_t elem = elementSize(t.attr.type);
+      RCDL_REQUIRE(elem > 0, "unsupported output tensor type");
+      t.packed_bytes = static_cast<std::size_t>(attr.n_elems) * elem;
+      const std::size_t bytes =
+          std::max<std::size_t>(std::max<std::size_t>(attr.size_with_stride, attr.size), t.packed_bytes);
+      rknn_tensor_mem* mem = rkdl::rknn_create_mem(ctx, static_cast<std::uint32_t>(bytes));
+      RCDL_REQUIRE(mem != nullptr, "rknn_create_mem (output) failed");
+      mems.push_back(mem);
+      RCDL_CHECK(rkdl::rknn_set_io_mem(ctx, mem, &attr));
+      t.virt = mem->virt_addr;
+      t.dev_bytes = mem->size;
+      t.fd = mem->fd;
+    }
+  }
+};
+
+RknnSession::RknnSession(const void* model, std::size_t size, const EngineOptions& opts,
+                         std::vector<EngineTensor>& in, std::vector<EngineTensor>& out)
+    : impl_(std::make_unique<Impl>()) {
+  RCDL_REQUIRE(model != nullptr && size > 0, "empty model image");
+  // rknn_init copies the model image (unless RKNN_FLAG_MODEL_BUFFER_ZERO_COPY),
+  // so the caller's buffer may go away afterwards.
+  RCDL_CHECK(rkdl::rknn_init(&impl_->ctx, const_cast<void*>(model), static_cast<std::uint32_t>(size),
+                             opts.init_flags, nullptr));
+  if (opts.core != NpuCore::Auto)
+    RCDL_CHECK(rkdl::rknn_set_core_mask(impl_->ctx, static_cast<rknn_core_mask>(opts.core)));
+  // After init (the API needs a live context), before any run.
+  impl_->custom_ops = opts.custom_ops;
+  if (opts.custom_ops) registerCustomOpsOn(impl_->ctx);
+  impl_->setupIo(opts.float_inputs, in, out);
+}
+
+RknnSession::RknnSession(const RknnSession& from, NpuCore core, const std::vector<int>& float_inputs,
+                         std::vector<EngineTensor>& in, std::vector<EngineTensor>& out)
+    : impl_(std::make_unique<Impl>()) {
+  rknn_context src = from.impl_->ctx;
+  RCDL_CHECK(rkdl::rknn_dup_context(&src, &impl_->ctx));
+  if (core != NpuCore::Auto) RCDL_CHECK(rkdl::rknn_set_core_mask(impl_->ctx, static_cast<rknn_core_mask>(core)));
+  // The duplicate is its own context, so it needs its own registration.
+  registerCustomOpsOn(impl_->ctx);
+  impl_->setupIo(float_inputs, in, out);
+}
+
+RknnSession::~RknnSession() = default;
+
+std::uint64_t RknnSession::handle() const noexcept { return impl_->ctx; }
+
+void RknnSession::run(bool non_block) {
+  if (!non_block) {
+    RCDL_CHECK(rkdl::rknn_run(impl_->ctx, nullptr));
+    return;
+  }
+  rknn_run_extend ext{};
+  ext.non_block = 1;
+  RCDL_CHECK(rkdl::rknn_run(impl_->ctx, &ext));
+}
+
+void RknnSession::wait(int timeout_ms) {
+  rknn_run_extend ext{};
+  ext.non_block = 0;
+  ext.timeout_ms = timeout_ms;
+  RCDL_CHECK(rkdl::rknn_wait(impl_->ctx, &ext));
+}
+
+long RknnSession::lastRunMicros() const {
+  rknn_perf_run pr{};
+  if (rkdl::rknn_query(impl_->ctx, RKNN_QUERY_PERF_RUN, &pr, sizeof(pr)) != RKNN_SUCC) return -1;
+  return static_cast<long>(pr.run_duration);
+}
+
+std::string RknnSession::perfDetail() const {
+  rknn_perf_detail pd{};
+  if (rkdl::rknn_query(impl_->ctx, RKNN_QUERY_PERF_DETAIL, &pd, sizeof(pd)) != RKNN_SUCC || !pd.perf_data) return "";
+  return std::string(pd.perf_data, pd.perf_data + pd.data_len);
+}
+
+std::string RknnSession::sdkVersion() const {
+  rknn_sdk_version v{};
+  RCDL_CHECK(rkdl::rknn_query(impl_->ctx, RKNN_QUERY_SDK_VERSION, &v, sizeof(v)));
+  return v.api_version;
+}
+
+std::string RknnSession::driverVersion() const {
+  rknn_sdk_version v{};
+  RCDL_CHECK(rkdl::rknn_query(impl_->ctx, RKNN_QUERY_SDK_VERSION, &v, sizeof(v)));
+  return v.drv_version;
+}
+
+}  // namespace rcdl::detail

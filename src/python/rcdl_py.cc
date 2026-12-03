@@ -600,8 +600,8 @@ struct BoundRecognizer {
     if (fit != "stretch" && fit != "letterbox" && fit != "pad") {
       throw std::invalid_argument("unknown fit mode: " + fit);
     }
-    const rknn_tensor_attr& a = e.inputAttr(0);
-    if (a.n_dims != 4u || a.fmt != RKNN_TENSOR_NHWC) {
+    const rcdl::TensorInfo& a = e.inputAttr(0);
+    if (a.n_dims != 4u || a.fmt != rcdl::TensorFormat::NHWC) {
       throw std::invalid_argument("TextRecognizer: input 0 is not a 4-D NHWC image tensor");
     }
     in_h = static_cast<int>(a.dims[1]);
@@ -614,11 +614,11 @@ struct BoundRecognizer {
                                   " channels, which " + std::string(pyFormatName(in_fmt)) +
                                   " does not carry");
     }
-    const rknn_tensor_type t = e.inputType(0);
-    if (t == RKNN_TENSOR_FLOAT32) {
+    const rcdl::TensorType t = e.inputType(0);
+    if (t == rcdl::TensorType::Float32) {
       float_input = true;
       floats.resize(bytes);
-    } else if (t != RKNN_TENSOR_UINT8) {
+    } else if (t != rcdl::TensorType::Uint8) {
       throw std::invalid_argument("TextRecognizer: input 0 takes " +
                                   std::string(rcdl::dtypeName(t)) +
                                   "; only u8 and f32 image inputs are supported");
@@ -696,8 +696,8 @@ struct BoundAngleClassifier {
         pad(pad_value),
         backend(backendFromName(backend_name)),
         task(e, thresh, output_index) {
-    const rknn_tensor_attr& a = e.inputAttr(0);
-    if (a.n_dims != 4u || a.fmt != RKNN_TENSOR_NHWC) {
+    const rcdl::TensorInfo& a = e.inputAttr(0);
+    if (a.n_dims != 4u || a.fmt != rcdl::TensorFormat::NHWC) {
       throw std::invalid_argument("TextAngleClassifier: input 0 is not a 4-D NHWC image tensor");
     }
     in_h = static_cast<int>(a.dims[1]);
@@ -710,7 +710,7 @@ struct BoundAngleClassifier {
                                   " channels, which " + std::string(pyFormatName(in_fmt)) +
                                   " does not carry");
     }
-    if (e.inputType(0) != RKNN_TENSOR_UINT8) {
+    if (e.inputType(0) != rcdl::TensorType::Uint8) {
       throw std::invalid_argument("TextAngleClassifier: input 0 takes " +
                                   std::string(rcdl::dtypeName(e.inputType(0))) +
                                   "; this head expects a quantized u8 image input");
@@ -852,6 +852,7 @@ struct TrackerTask {
 NB_MODULE(rcdl_py, m) {
   m.doc() = "RCDL — RKNPU inference & media library (compiled core)";
   m.attr("__version__") = RCDL_VERSION_STRING;
+  m.attr("WITH_RKNN") = rcdl::Engine::rknnSupported();
 
   nb::enum_<rcdl::NpuCore>(m, "NpuCore")
       .value("AUTO", rcdl::NpuCore::Auto)
@@ -898,7 +899,7 @@ NB_MODULE(rcdl_py, m) {
           [](const rcdl::Engine& e, int i) { return rcdl::dtypeName(e.outputType(i)); }, "i"_a)
       .def(
           "input_format",
-          [](const rcdl::Engine& e, int i) { return get_format_string(e.inputFormat(i)); }, "i"_a)
+          [](const rcdl::Engine& e, int i) { return rcdl::tensorFormatName(e.inputFormat(i)); }, "i"_a)
       .def(
           "output_quant",
           [](const rcdl::Engine& e, int i) {
@@ -998,19 +999,19 @@ NB_MODULE(rcdl_py, m) {
 
   m.def("dequantize", [](nb::bytes raw, const std::string& dtype, int qnt_type, int zp, float scale,
                          int fl) {
-    rknn_tensor_attr a{};
-    if (dtype == "f32") a.type = RKNN_TENSOR_FLOAT32;
-    else if (dtype == "f16") a.type = RKNN_TENSOR_FLOAT16;
-    else if (dtype == "i8") a.type = RKNN_TENSOR_INT8;
-    else if (dtype == "u8") a.type = RKNN_TENSOR_UINT8;
-    else if (dtype == "i16") a.type = RKNN_TENSOR_INT16;
-    else if (dtype == "u16") a.type = RKNN_TENSOR_UINT16;
-    else if (dtype == "i32") a.type = RKNN_TENSOR_INT32;
-    else if (dtype == "u32") a.type = RKNN_TENSOR_UINT32;
-    else if (dtype == "i64") a.type = RKNN_TENSOR_INT64;
-    else if (dtype == "bool") a.type = RKNN_TENSOR_BOOL;
+    rcdl::TensorInfo a{};
+    if (dtype == "f32") a.type = rcdl::TensorType::Float32;
+    else if (dtype == "f16") a.type = rcdl::TensorType::Float16;
+    else if (dtype == "i8") a.type = rcdl::TensorType::Int8;
+    else if (dtype == "u8") a.type = rcdl::TensorType::Uint8;
+    else if (dtype == "i16") a.type = rcdl::TensorType::Int16;
+    else if (dtype == "u16") a.type = rcdl::TensorType::Uint16;
+    else if (dtype == "i32") a.type = rcdl::TensorType::Int32;
+    else if (dtype == "u32") a.type = rcdl::TensorType::Uint32;
+    else if (dtype == "i64") a.type = rcdl::TensorType::Int64;
+    else if (dtype == "bool") a.type = rcdl::TensorType::Bool;
     else throw std::invalid_argument("dequantize: unknown dtype " + dtype);
-    a.qnt_type = static_cast<rknn_tensor_qnt_type>(qnt_type);
+    a.qnt_type = static_cast<rcdl::QuantType>(qnt_type);
     a.zp = zp;
     a.scale = scale;
     a.fl = static_cast<std::int8_t>(fl);

@@ -197,6 +197,9 @@ from rcdl_py import (
 )
 
 __version__ = rcdl_py.__version__
+#: Whether this build runs .rknn models (built with Rockchip's rknn_api.h);
+#: .rnpu models run either way.
+WITH_RKNN = rcdl_py.WITH_RKNN
 
 __all__ = [
     "Engine",
@@ -410,6 +413,7 @@ __all__ = [
     "AnchorDetector",
     "decode_yolov5_anchor",
     "__version__",
+    "WITH_RKNN",
     # speech
     "FbankConfig",
     "Fbank",

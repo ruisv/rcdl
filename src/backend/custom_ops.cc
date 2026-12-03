@@ -1,5 +1,8 @@
+// Built only with Rockchip's rknn_api.h (RCDL_WITH_RKNN): the kernels run
+// inside librknnrt's graph, on its buffers.
 #include "rcdl/backend/custom_ops.h"
 #include "rknn_dl.h"
+#include "rknn_session.h"
 
 #include <algorithm>
 #include <cmath>
@@ -125,7 +128,7 @@ std::string describeTensor(const char* name, const rknn_tensor_attr& a) {
     s += std::to_string(a.dims[i]);
   }
   s += "] fmt=" + std::to_string(static_cast<int>(a.fmt)) +
-       " type=" + std::string(dtypeName(a.type));
+       " type=" + std::string(dtypeName(static_cast<TensorType>(a.type)));
   return s;
 }
 
@@ -259,7 +262,8 @@ int gridSampleCompute(rknn_custom_op_context* op_ctx, rknn_custom_op_tensor* inp
 
 }  // namespace
 
-int registerCustomOps(Engine& engine) {
+namespace detail {
+int registerCustomOpsOn(std::uint64_t ctx) {
   rknn_custom_op op;
   std::memset(&op, 0, sizeof(op));
   op.version = 1;
@@ -267,8 +271,13 @@ int registerCustomOps(Engine& engine) {
   std::snprintf(op.op_type, sizeof(op.op_type), "%s", kGridSampleOpType);
   op.compute = gridSampleCompute;
 
-  RCDL_CHECK(rkdl::rknn_register_custom_ops(engine.handle(), &op, 1));
+  RCDL_CHECK(rkdl::rknn_register_custom_ops(static_cast<rknn_context>(ctx), &op, 1));
   return 1;
+}
+}  // namespace detail
+
+int registerCustomOps(Engine& engine) {
+  return engine.handle() ? detail::registerCustomOpsOn(engine.handle()) : 0;
 }
 
 }  // namespace rcdl

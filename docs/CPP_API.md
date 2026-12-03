@@ -53,6 +53,7 @@ aligned up, and `strideAlign()` aligns what RCDL allocates — assuming
 |---|---|
 | `core/status.h` | `rcdl::Error`, `RCDL_CHECK`, `RCDL_REQUIRE` |
 | `core/dma_buf.h` | `DmaBuf` (dma-heap alloc, `syncStart`/`syncEnd`), `dmaBufSyncStart/End(fd, ...)` |
+| `backend/tensor.h` | `TensorInfo`, `TensorType`, `TensorFormat`, `QuantType`, `tensorFormatName` |
 | `backend/engine.h` | `Engine`, `EngineOptions`, `NpuCore` |
 | `backend/engine_pool.h` | `EnginePool`, `EnginePool::Lease` |
 | `backend/output_reader.h` | `outputAsFloat`, `dequantizeToFloat`, `sigmoid`, `quantParams` |

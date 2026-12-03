@@ -278,7 +278,7 @@ FeatureExtractor::FeatureExtractor(Engine& engine, XfeatConfig cfg, int output_b
   // spatial dims have to be read through the format rather than by position —
   // taking dims[2]/dims[3] blindly gives a 640x1 "image" and a shape error far
   // away from the cause.
-  const bool nhwc = engine.inputFormat(0) == RKNN_TENSOR_NHWC;
+  const bool nhwc = engine.inputFormat(0) == TensorFormat::NHWC;
   in_h_ = nhwc ? s[1] : s[2];
   in_w_ = nhwc ? s[2] : s[3];
   const int in_c = nhwc ? s[3] : s[1];
@@ -287,7 +287,7 @@ FeatureExtractor::FeatureExtractor(Engine& engine, XfeatConfig cfg, int output_b
   // The input is a normalized map, not image bytes. Presented as u8 it would
   // lose its whole negative half to the zero point and still decode into
   // plausible-looking keypoints, so this is an error and not a warning.
-  RCDL_REQUIRE(engine.inputType(0) == RKNN_TENSOR_FLOAT32,
+  RCDL_REQUIRE(engine.inputType(0) == TensorType::Float32,
                "FeatureExtractor: XFeat's input is a normalized map, not image bytes — "
                "construct the Engine with EngineOptions::float_inputs = {0}");
 }

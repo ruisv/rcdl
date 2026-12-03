@@ -1,5 +1,7 @@
 # Locates the Rockchip RKNPU2 runtime (librknnrt + rknn_api.h) for an RK35xx
-# board build.
+# board build. Only the header is needed to build RCDL's .rknn path
+# (RCDL_WITH_RKNN); the library's directory, when found, goes into the
+# rpath, so that the run-time load finds a conda env's librknnrt.
 #
 # Sources, searched in this order:
 #   1. The active conda env ($PREFIX / $BUILD_PREFIX / $CONDA_PREFIX) — when a

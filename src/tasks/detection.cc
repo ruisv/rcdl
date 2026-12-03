@@ -266,15 +266,6 @@ std::vector<Detection> decodeYoloLtrb(const std::vector<const float*>& cls,
 
 namespace {
 
-const char* formatName(rknn_tensor_format fmt) noexcept {
-  switch (fmt) {
-    case RKNN_TENSOR_NCHW: return "NCHW";
-    case RKNN_TENSOR_NHWC: return "NHWC";
-    case RKNN_TENSOR_NC1HWC2: return "NC1HWC2";
-    default: return "UNDEFINED";
-  }
-}
-
 /// One output tensor reduced to what head resolution cares about.
 struct OutputInfo {
   int index = -1;
@@ -290,13 +281,13 @@ struct OutputInfo {
 std::string describeOutputs(const Engine& engine) {
   std::ostringstream os;
   for (int i = 0; i < engine.numOutputs(); ++i) {
-    const rknn_tensor_attr& a = engine.outputAttr(i);
+    const TensorInfo& a = engine.outputAttr(i);
     os << "\n  [" << i << "] '" << engine.outputName(i) << "' [";
     for (std::uint32_t d = 0; d < a.n_dims; ++d) {
       if (d) os << ",";
       os << a.dims[d];
     }
-    os << "] fmt " << formatName(a.fmt) << " " << dtypeName(a.type);
+    os << "] fmt " << tensorFormatName(a.fmt) << " " << dtypeName(a.type);
   }
   return os.str();
 }
@@ -333,7 +324,7 @@ YoloHeadLayout resolveYoloHead(const Engine& engine, int num_classes) {
   std::vector<OutputInfo> outs;
   outs.reserve(static_cast<std::size_t>(n_out));
   for (int i = 0; i < n_out; ++i) {
-    const rknn_tensor_attr& a = engine.outputAttr(i);
+    const TensorInfo& a = engine.outputAttr(i);
     if (a.n_dims != 4) {
       failLayout(engine, "output " + std::to_string(i) + " is " +
                              std::to_string(a.n_dims) + "-D, an LTRB head branch is 4-D");
@@ -344,7 +335,7 @@ YoloHeadLayout resolveYoloHead(const Engine& engine, int num_classes) {
     }
     OutputInfo o;
     o.index = i;
-    o.channels_first = a.fmt != RKNN_TENSOR_NHWC;
+    o.channels_first = a.fmt != TensorFormat::NHWC;
     if (o.channels_first) {
       o.c = static_cast<int>(a.dims[1]);
       o.h = static_cast<int>(a.dims[2]);
@@ -502,10 +493,10 @@ YoloHeadLayout resolveYoloHead(const Engine& engine, int num_classes) {
   //    are not the head we think they are, so it is an error rather than a
   //    rounded guess.
   if (engine.numInputs() < 1) failLayout(engine, "model has no inputs to derive strides from");
-  const rknn_tensor_attr& in = engine.inputAttr(0);
+  const TensorInfo& in = engine.inputAttr(0);
   int input_h = 0;
   if (in.n_dims == 4) {
-    input_h = static_cast<int>(in.fmt == RKNN_TENSOR_NHWC ? in.dims[1] : in.dims[2]);
+    input_h = static_cast<int>(in.fmt == TensorFormat::NHWC ? in.dims[1] : in.dims[2]);
   }
   if (input_h <= 0) {
     failLayout(engine, "input 0 is not a 4-D image tensor, cannot derive strides");

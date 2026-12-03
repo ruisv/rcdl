@@ -1,5 +1,6 @@
 """RCDL without Rockchip's librknnrt: the library loads, the open NPU backend
-runs its .rnpu models, and only an .rknn model asks for librknnrt.
+runs its .rnpu models, and only an .rknn model asks for librknnrt (or, in a
+build without rknn_api.h, rcdl.WITH_RKNN false, for an .rnpu build of it).
 
 librknnrt is loaded when an .rknn model first needs it (src/backend/rknn_dl.cc)
 and is in no target's dependencies; RCDL_RKNNRT pointed at a path that does not
@@ -57,4 +58,8 @@ except Exception as e:
     print("refused:", e)
 """)
     assert p.returncode == 0, p.stderr[-500:]
-    assert "refused:" in p.stdout and "librknnrt" in p.stdout and "RCDL_RKNNRT" in p.stdout, p.stdout[-500:]
+    assert "refused:" in p.stdout, p.stdout[-500:]
+    if rcdl.WITH_RKNN:
+        assert "librknnrt" in p.stdout and "RCDL_RKNNRT" in p.stdout, p.stdout[-500:]
+    else:
+        assert "without the .rknn path" in p.stdout and "scripts/rnpu" in p.stdout, p.stdout[-500:]

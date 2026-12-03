@@ -123,10 +123,12 @@ target_link_libraries(app PRIVATE rcdl::rcdl)
 
 ```bash
 conda install -c https://mirrors.ruis.ai/conda -c conda-forge librcdl cmake ninja cxx-compiler
-# RCDL's headers include Rockchip's rknn_api.h, which the packages do not contain
-# (its license: see librknnrt above). Take it from the version you run:
-curl -fsSL -o "$CONDA_PREFIX/include/rknn_api.h" https://raw.githubusercontent.com/airockchip/rknn-toolkit2/v2.5.0/rknpu2/runtime/Linux/librknn_api/include/rknn_api.h
 cmake -S . -B build -G Ninja -DCMAKE_PREFIX_PATH=$CONDA_PREFIX && cmake --build build
+```
+
+RCDL's headers are its own (`rcdl::TensorInfo` describes a model's
+tensors, whichever runtime runs the model), so an application builds
+without any Rockchip header.
 ```
 
 ## Building from source
@@ -136,13 +138,18 @@ On the board:
 ```bash
 git clone https://github.com/ruisv/rcdl.git && cd rcdl
 conda env create -f env/environment.yml && conda activate rcdl   # cmake, ninja, nanobind, numpy, OpenCV
-scripts/fetch_sdk.sh      # rknn_api.h — most board images ship librknnrt.so without its header
+scripts/fetch_sdk.sh      # optional: rknn_api.h, for .rknn models (most board images ship librknnrt.so without it)
 scripts/build.sh          # --no-python, --no-examples, --install PREFIX, --pip
 ```
 
-The build links `librknnrt` / `librga` / `librockchip_mpp` from the conda
-environment when they are there, otherwise from the board image
-(`/usr/lib`, `/usr/include/rga`, `/usr/include/rockchip`). RGA and MPP are
+Rockchip's `rknn_api.h` is needed only for the `.rknn` path (models built
+with rknn-toolkit2, run by `librknnrt`, which RCDL loads when the first one
+is opened): without it the configure log says `RCDL_WITH_RKNN: OFF`, and
+RCDL builds whole and runs `.rnpu` models (its own compiler's,
+`scripts/rnpu`) while refusing `.rknn` ones. The build links `librga` /
+`librockchip_mpp` from the conda environment when they are there,
+otherwise from the board image (`/usr/lib`, `/usr/include/rga`,
+`/usr/include/rockchip`). RGA and MPP are
 optional at configure time — check the configure log for
 `RGA hardware preproc: enabled` and `MPP video/JPEG codecs: enabled`, because
 without them RCDL still builds and quietly runs those stages on the CPU.

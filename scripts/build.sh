@@ -48,11 +48,10 @@ arch="$(uname -m)"
 
 command -v cmake >/dev/null || die "cmake not found"
 command -v ninja >/dev/null || die "ninja not found (apt install ninja-build, or use the conda env)"
-if ! ls /usr/lib/librknnrt.so /usr/lib/aarch64-linux-gnu/librknnrt.so "${CONDA_PREFIX:-/nonexistent}/lib/librknnrt.so" >/dev/null 2>&1; then
-  die "librknnrt.so not found — this board needs the Rockchip RKNPU2 runtime (docs/INSTALL.md, scripts/fetch_sdk.sh --lib)."
-fi
 if [ ! -e third_party/rknpu2/include/rknn_api.h ] && [ ! -e "${CONDA_PREFIX:-/nonexistent}/include/rknn_api.h" ] && [ ! -e /usr/include/rknn_api.h ]; then
-  die "rknn_api.h not found — run scripts/fetch_sdk.sh."
+  say "no rknn_api.h: building without the .rknn path (.rnpu models only; scripts/fetch_sdk.sh adds it)"
+elif ! ls /usr/lib/librknnrt.so /usr/lib/aarch64-linux-gnu/librknnrt.so "${CONDA_PREFIX:-/nonexistent}/lib/librknnrt.so" >/dev/null 2>&1; then
+  say "librknnrt.so not found: .rknn models will not load on this board until it is installed (scripts/fetch_sdk.sh --lib)"
 fi
 if [ "$PY" = "ON" ]; then
   python -c "import nanobind" 2>/dev/null || die \

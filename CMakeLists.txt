@@ -80,7 +80,21 @@ if(RCDL_NPU_ONLY)
   return()
 endif()
 
-find_package(Rknn REQUIRED)
+# Rockchip's rknn_api.h, for the .rknn path only: librknnrt itself is loaded
+# when the first .rknn model is opened. Without the header RCDL builds whole
+# and runs .rnpu models (its own compiler's); an .rknn one is refused.
+find_package(Rknn QUIET)
+if(RKNN_INCLUDE_DIR)
+  set(_rcdl_rknn_default ON)
+else()
+  set(_rcdl_rknn_default OFF)
+endif()
+option(RCDL_WITH_RKNN "The .rknn path through librknnrt (needs Rockchip's rknn_api.h at build time: scripts/fetch_sdk.sh)"
+  ${_rcdl_rknn_default})
+if(RCDL_WITH_RKNN AND NOT RKNN_INCLUDE_DIR)
+  message(FATAL_ERROR "RCDL_WITH_RKNN needs rknn_api.h (scripts/fetch_sdk.sh, or RKNN_ROOT)")
+endif()
+message(STATUS "RCDL_WITH_RKNN: ${RCDL_WITH_RKNN}")
 # librknnrt is loaded when an .rknn model first needs it (src/backend/rknn_dl.cc):
 # nothing references its symbols, and --as-needed keeps it out of every
 # target's dependencies, so RCDL loads, and runs .rnpu models, without it.
@@ -118,9 +132,7 @@ add_library(rcdl SHARED
   src/core/status.cc
   src/core/dma_buf.cc
   src/backend/engine.cc
-  src/backend/rknn_dl.cc
   src/backend/output_reader.cc
-  src/backend/custom_ops.cc
   src/preproc/image.cc
   src/preproc/rga.cc
   src/preproc/letterbox_cpu.cc
@@ -183,7 +195,13 @@ target_include_directories(rcdl PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/include>
   $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
-target_link_libraries(rcdl PUBLIC rknn::rt Threads::Threads ${CMAKE_DL_LIBS})
+target_link_libraries(rcdl PUBLIC Threads::Threads ${CMAKE_DL_LIBS})
+if(RCDL_WITH_RKNN)
+  target_sources(rcdl PRIVATE src/backend/rknn_session.cc src/backend/rknn_dl.cc src/backend/custom_ops.cc)
+  target_include_directories(rcdl PRIVATE "${RKNN_INCLUDE_DIR}")
+else()
+  target_sources(rcdl PRIVATE src/backend/rknn_session_none.cc)
+endif()
 if(OpenMP_CXX_FOUND)
   target_link_libraries(rcdl PUBLIC OpenMP::OpenMP_CXX)
 endif()
@@ -341,7 +359,6 @@ if(RCDL_INSTALL)
   install(FILES
     "${CMAKE_CURRENT_BINARY_DIR}/rcdlConfig.cmake"
     "${CMAKE_CURRENT_BINARY_DIR}/rcdlConfigVersion.cmake"
-    "${CMAKE_CURRENT_SOURCE_DIR}/cmake/FindRknn.cmake"
     "${CMAKE_CURRENT_SOURCE_DIR}/cmake/FindRockchipMedia.cmake"
     DESTINATION "${_cmake_dir}")
 endif()

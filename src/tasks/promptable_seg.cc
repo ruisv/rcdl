@@ -106,7 +106,7 @@ PromptableSegmenter::PromptableSegmenter(Engine& encoder, Engine& decoder, Promp
     : encoder_(encoder), decoder_(decoder), cfg_(cfg) {
   const std::vector<int> es = encoder.inputShape(0);
   RCDL_REQUIRE(es.size() == 4, "PromptableSegmenter: the encoder wants a 4-D image tensor");
-  const bool nhwc = encoder.inputFormat(0) == RKNN_TENSOR_NHWC;
+  const bool nhwc = encoder.inputFormat(0) == TensorFormat::NHWC;
   in_h_ = nhwc ? es[1] : es[2];
   in_w_ = nhwc ? es[2] : es[3];
   RCDL_REQUIRE(in_w_ > 0 && in_h_ > 0, "PromptableSegmenter: empty encoder input size");
@@ -126,11 +126,11 @@ PromptableSegmenter::PromptableSegmenter(Engine& encoder, Engine& decoder, Promp
   // Both models are float here (see the header: the int8 encoder loses small
   // objects entirely), and the prompt tensors could not be image bytes in any
   // case — they are coordinates in a 1024-pixel canvas.
-  RCDL_REQUIRE(encoder.inputType(0) == RKNN_TENSOR_FLOAT32,
+  RCDL_REQUIRE(encoder.inputType(0) == TensorType::Float32,
                "PromptableSegmenter: this encoder's input is not float32 — an int8 build "
                "would take image bytes, and its embeddings are not usable (docs/MODELS.md)");
   for (int i = 1; i <= 2; ++i) {
-    RCDL_REQUIRE(decoder.inputType(i) == RKNN_TENSOR_FLOAT32,
+    RCDL_REQUIRE(decoder.inputType(i) == TensorType::Float32,
                  "PromptableSegmenter: the decoder's prompt inputs must be float32");
   }
 }
@@ -173,7 +173,7 @@ void PromptableSegmenter::setImage(const ImageView& src, PreprocBackend backend)
   RCDL_REQUIRE(shape.size() == 4, "setImage: expected a [1,C,H,W] embedding");
   const int c = shape[1], h = shape[2], w = shape[3];
   const std::size_t plane = static_cast<std::size_t>(h) * w;
-  const bool dec_nhwc = decoder_.inputFormat(0) == RKNN_TENSOR_NHWC;
+  const bool dec_nhwc = decoder_.inputFormat(0) == TensorFormat::NHWC;
   embedding_.resize(plane * c);
   if (dec_nhwc) {
     for (std::size_t p = 0; p < plane; ++p) {

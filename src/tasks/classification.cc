@@ -260,9 +260,9 @@ Classifier::Classifier(Engine& engine, ClsConfig cfg, ClsPreproc pre, int output
   // from dim magnitudes: a 3-class NCHW input is [1,3,H,W] and a 3-channel NHWC
   // input is [1,H,W,3], which shape alone cannot tell apart.
   if (engine_.numInputs() > 0) {
-    const rknn_tensor_attr& a = engine_.inputAttr(0);
+    const TensorInfo& a = engine_.inputAttr(0);
     if (a.n_dims == 4) {
-      const bool nchw = a.fmt == RKNN_TENSOR_NCHW;
+      const bool nchw = a.fmt == TensorFormat::NCHW;
       input_h_ = static_cast<int>(nchw ? a.dims[2] : a.dims[1]);
       input_w_ = static_cast<int>(nchw ? a.dims[3] : a.dims[2]);
     }
@@ -298,7 +298,7 @@ std::vector<ClsResult> Classifier::classify(const ImageView& src) {
   // classify() feeds raw image bytes into the input tensor. A float-input model
   // would reinterpret them as float32 and infer on garbage instead of failing,
   // so reject it here; such a model can still be driven through postprocess().
-  RCDL_REQUIRE(engine_.numInputs() == 1 && engine_.inputType(0) == RKNN_TENSOR_UINT8,
+  RCDL_REQUIRE(engine_.numInputs() == 1 && engine_.inputType(0) == TensorType::Uint8,
                "RCDL Classifier::classify: needs a single uint8 image input; preprocess "
                "externally and call postprocess() for a float-input model");
 

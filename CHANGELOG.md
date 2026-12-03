@@ -1146,6 +1146,33 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   saying what to install. `RCDL_RKNNRT` names the library's path. (The build
   still uses `rknn_api.h`.)
 
+### Changed
+- **Breaking (C++): RCDL's headers no longer include Rockchip's
+  `rknn_api.h`, and building RCDL no longer needs it.** A model's tensors are
+  described by RCDL's own `rcdl::TensorInfo` (`backend/tensor.h`), whichever
+  runtime runs the model; `rknn_api.h` is needed only to build the `.rknn`
+  path (`RCDL_WITH_RKNN`, on when the header is found: `scripts/fetch_sdk.sh`).
+  Without it RCDL builds whole and runs `.rnpu` models, and refuses an
+  `.rknn` one with the way out. Migrating C++ code:
+  - `rknn_tensor_attr` → `rcdl::TensorInfo` (same field names; `name` is a
+    `std::string`; `shape()` gives `dims[0 .. n_dims)`);
+  - `rknn_tensor_type` / `RKNN_TENSOR_UINT8` … → `rcdl::TensorType` /
+    `TensorType::Uint8` …; `rknn_tensor_format` / `RKNN_TENSOR_NHWC` … →
+    `rcdl::TensorFormat` / `TensorFormat::NHWC` …;
+    `RKNN_TENSOR_QNT_AFFINE_ASYMMETRIC` / `_DFP` / `_NONE` →
+    `rcdl::QuantType::Affine` / `Dfp` / `None`; `get_format_string()` →
+    `rcdl::tensorFormatName()`. The numbers are librknnrt's, so a cast
+    converts either way;
+  - `Engine::inputAttr()` / `outputAttr()` return `const TensorInfo&`,
+    `inputType()` / `outputType()` a `TensorType`, `inputFormat()` a
+    `TensorFormat`; `Engine::handle()` is the `rknn_context` as a
+    `std::uint64_t` (0 for an `.rnpu` model);
+  - `dtypeName()`, `elementSize()`, `dequantizeToFloat()` and
+    `quantParams()` take the RCDL types;
+  - an application that calls librknnrt itself includes `rknn_api.h`
+    itself; RCDL's CMake package no longer finds it for you.
+  The Python API is unchanged.
+
 ### Fixed
 - **int8 calibration of a model that holds an `inf` by design.** RT-DETR
   fills the anchors it masks out with `inf`; the percentile and mse methods

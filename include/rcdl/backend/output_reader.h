@@ -5,18 +5,18 @@
 #include <cstdint>
 #include <vector>
 
-#include "rknn_api.h"
+#include "rcdl/backend/tensor.h"
 
 namespace rcdl {
 
 class Engine;  // backend/engine.h — referenced by ref, not owned.
 
 /// Byte size of one element of an RKNN tensor type (0 for unknown).
-std::size_t elementSize(rknn_tensor_type type) noexcept;
+std::size_t elementSize(TensorType type) noexcept;
 
 /// Short dtype name ("f32", "f16", "i8", "u8", ...) matching the numpy-style
 /// strings the Python layer uses.
-const char* dtypeName(rknn_tensor_type type) noexcept;
+const char* dtypeName(TensorType type) noexcept;
 
 /// Convert one fp16 (IEEE binary16) value to fp32.
 float halfToFloat(std::uint16_t h) noexcept;
@@ -33,12 +33,12 @@ std::uint16_t floatToHalf(float f) noexcept;
 /// Dequantize / convert `n` elements of an output tensor into float32.
 ///
 /// Handles the RKNN output encodings:
-///   - INT8 / UINT8 with RKNN_TENSOR_QNT_AFFINE_ASYMMETRIC:  (q - zp) * scale
-///   - INT8 / INT16 with RKNN_TENSOR_QNT_DFP:                q / 2^fl
+///   - INT8 / UINT8 with QuantType::Affine:  (q - zp) * scale
+///   - INT8 / INT16 with QuantType::Dfp:                q / 2^fl
 ///   - FLOAT16 -> FLOAT32 conversion
 ///   - FLOAT32 passthrough; INT32 / INT64 / BOOL cast
 /// `src` must hold `n` packed elements of `attr.type`. Throws for unsupported types.
-void dequantizeToFloat(const rknn_tensor_attr& attr, const void* src, float* dst,
+void dequantizeToFloat(const TensorInfo& attr, const void* src, float* dst,
                        std::size_t n);
 
 /// Numerically-stable logistic sigmoid. Shared by every YOLO-family decoder
@@ -73,6 +73,6 @@ struct QuantParams {
   float scale = 1.0f;
   std::int32_t zero_point = 0;
 };
-QuantParams quantParams(const rknn_tensor_attr& attr) noexcept;
+QuantParams quantParams(const TensorInfo& attr) noexcept;
 
 }  // namespace rcdl

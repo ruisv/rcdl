@@ -193,7 +193,7 @@ OpticalFlowEstimator::OpticalFlowEstimator(Engine& engine, FlowConfig cfg, int o
   RCDL_REQUIRE(s.size() == 4, ("OpticalFlowEstimator: input " + std::to_string(in0_idx_) +
                                " is not a 4-D image tensor")
                                   .c_str());
-  const bool nhwc = engine.inputFormat(in0_idx_) == RKNN_TENSOR_NHWC;
+  const bool nhwc = engine.inputFormat(in0_idx_) == TensorFormat::NHWC;
   in_h_ = nhwc ? s[1] : s[2];
   in_w_ = nhwc ? s[2] : s[3];
   RCDL_REQUIRE(in_w_ > 0 && in_h_ > 0,

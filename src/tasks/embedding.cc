@@ -263,9 +263,9 @@ ImageEmbedder::ImageEmbedder(Engine& engine, EmbedConfig cfg, EmbedPreproc pre, 
   // magnitudes: a 3-class NCHW input is [1,3,H,W] and a 3-channel NHWC input is
   // [1,H,W,3], which shape alone cannot tell apart.
   if (engine_.numInputs() > 0) {
-    const rknn_tensor_attr& a = engine_.inputAttr(0);
+    const TensorInfo& a = engine_.inputAttr(0);
     if (a.n_dims == 4) {
-      const bool nchw = a.fmt == RKNN_TENSOR_NCHW;
+      const bool nchw = a.fmt == TensorFormat::NCHW;
       input_h_ = static_cast<int>(nchw ? a.dims[2] : a.dims[1]);
       input_w_ = static_cast<int>(nchw ? a.dims[3] : a.dims[2]);
     }
@@ -302,8 +302,8 @@ std::vector<float> ImageEmbedder::embed(const ImageView& src, float x1, float y1
   // build (image-text towers, ViTs) are exactly the ones int8 ruins.
   RCDL_REQUIRE(engine_.numInputs() == 1,
                "RCDL ImageEmbedder::embed: needs a single image input");
-  const rknn_tensor_type in_type = engine_.inputType(0);
-  RCDL_REQUIRE(in_type == RKNN_TENSOR_UINT8 || in_type == RKNN_TENSOR_FLOAT32,
+  const TensorType in_type = engine_.inputType(0);
+  RCDL_REQUIRE(in_type == TensorType::Uint8 || in_type == TensorType::Float32,
                "RCDL ImageEmbedder::embed: input 0 takes neither u8 image bytes nor float32; "
                "preprocess externally and call postprocess()");
 
@@ -326,7 +326,7 @@ std::vector<float> ImageEmbedder::embed(const ImageView& src, float x1, float y1
   RCDL_REQUIRE(ix2 > ix1 && iy2 > iy1,
                "RCDL ImageEmbedder::embed: box is empty after clipping to the frame");
 
-  if (in_type == RKNN_TENSOR_UINT8) {
+  if (in_type == TensorType::Uint8) {
     // The crop destination IS the NPU's input tensor: engineInputView() hands
     // its fd + virtual address + row stride to the preproc layer, so on the
     // hardware path RGA writes the model's input directly with no intermediate

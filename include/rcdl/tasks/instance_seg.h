@@ -75,7 +75,7 @@ struct InstanceMask {
 //   - CHANNEL ORDER. The model-zoo export is NCHW: the per-scale branches are
 //     [1,C,H,W] and the prototype is [1,32,160,160]. Other exporters emit NHWC
 //     ([1,H,W,C] / [1,160,160,32]). Take the answer from each output's
-//     rknn_tensor_attr.fmt — that is what resolveInstanceSegHead() does — and
+//     TensorInfo.fmt — that is what resolveInstanceSegHead() does — and
 //     never from the dimension values, because a 160x160x32 tensor and a
 //     32x160x160 one are distinguishable only by fmt.
 //

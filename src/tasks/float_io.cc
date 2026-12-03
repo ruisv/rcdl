@@ -12,9 +12,9 @@ namespace detail {
 
 namespace {
 
-bool nhwc4(const rknn_tensor_attr& a) { return a.n_dims == 4 && a.fmt == RKNN_TENSOR_NHWC; }
+bool nhwc4(const TensorInfo& a) { return a.n_dims == 4 && a.fmt == TensorFormat::NHWC; }
 
-std::vector<int> logical(const rknn_tensor_attr& a) {
+std::vector<int> logical(const TensorInfo& a) {
   std::vector<int> s(a.dims, a.dims + a.n_dims);
   if (nhwc4(a)) return {s[0], s[3], s[1], s[2]};
   return s;
@@ -50,8 +50,8 @@ int outputIndex(const Engine& engine, const std::string& name) {
 
 void setInputFloat(Engine& engine, int i, const float* data, std::size_t n,
                    std::vector<float>& stage, const char* who) {
-  const rknn_tensor_attr& a = engine.inputAttr(i);
-  if (engine.inputType(i) == RKNN_TENSOR_INT32) {
+  const TensorInfo& a = engine.inputAttr(i);
+  if (engine.inputType(i) == TensorType::Int32) {
     // An integer input (a length or a count): rounded, never reinterpreted.
     if (n != a.n_elems)
       throw Error(-1, std::string("RCDL ") + who + ": input '" + a.name + "' holds " +
@@ -61,7 +61,7 @@ void setInputFloat(Engine& engine, int i, const float* data, std::size_t n,
     engine.setInput(i, v.data(), n * sizeof(std::int32_t));
     return;
   }
-  if (engine.inputType(i) != RKNN_TENSOR_FLOAT32)
+  if (engine.inputType(i) != TensorType::Float32)
     throw Error(-1, std::string("RCDL ") + who + ": input '" + a.name +
                         "' is quantized and takes image bytes by default, but this is a "
                         "computed tensor — open the Engine with float_inputs=[" +
@@ -89,7 +89,7 @@ void setInputFloat(Engine& engine, int i, const float* data, std::size_t n,
 
 const float* outputFloat(const Engine& engine, int i, std::vector<float>& scratch,
                          std::vector<int>& shape) {
-  const rknn_tensor_attr& a = engine.outputAttr(i);
+  const TensorInfo& a = engine.outputAttr(i);
   if (!nhwc4(a)) {
     const float* p = outputAsFloat(engine, i, scratch, shape);
     shape = logical(a);

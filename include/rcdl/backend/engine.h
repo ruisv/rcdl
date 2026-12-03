@@ -6,38 +6,56 @@
 #include <string>
 #include <vector>
 
-#include "rknn_api.h"
+#include "rcdl/backend/tensor.h"
 
 namespace rcdl {
 
 /// Which NPU core(s) a context runs on. RK3588 has three cores; RK3576 two;
 /// RK356x one (where only Auto / Core0 are meaningful). Combined masks split a
 /// single inference across cores (helps large models); one context per core
-/// run concurrently maximises throughput for small models.
+/// run concurrently maximises throughput for small models. (The values are
+/// librknnrt's core masks.)
 enum class NpuCore : int {
-  Auto = RKNN_NPU_CORE_AUTO,
-  Core0 = RKNN_NPU_CORE_0,
-  Core1 = RKNN_NPU_CORE_1,
-  Core2 = RKNN_NPU_CORE_2,
-  Core01 = RKNN_NPU_CORE_0_1,
-  Core012 = RKNN_NPU_CORE_0_1_2,
-  All = RKNN_NPU_CORE_ALL,
+  Auto = 0,
+  Core0 = 1,
+  Core1 = 2,
+  Core2 = 4,
+  Core01 = 3,
+  Core012 = 7,
+  All = 0xffff,
 };
 
-/// Loads a compiled `.rknn` model and runs NPU inference through librknnrt.
+namespace detail {
+class RknnSession;  // the librknnrt path of an Engine (src/backend/rknn_session.h)
+
+/// One input or output of an Engine (internal).
+struct EngineTensor {
+  TensorInfo attr;  ///< the model's side, as queried
+  TensorInfo io;    ///< what the caller writes or reads (its type and layout)
+  std::size_t packed_bytes = 0;
+  void* virt = nullptr;    ///< librknnrt: the device buffer
+  std::size_t dev_bytes = 0;
+  int fd = -1;
+};
+}  // namespace detail
+
+/// Loads a compiled model and runs NPU inference.
 ///
 /// An `.rnpu` model (RCDL's own compiler, scripts/rnpu) runs on the open
-/// NPU backend instead (rcdl::npu::Model, no librknnrt), behind the same
-/// interface: its inputs as an `.rknn` takes them, its outputs FLOAT32
-/// NCHW. With RCDL_OPEN_NPU=1 in the environment an `.rknn` path whose
-/// sibling `.rnpu` exists loads that instead, which runs any program (or
-/// the test suite) on the open backend unchanged.
+/// NPU backend (rcdl::npu::Model); an `.rknn` one through Rockchip's
+/// librknnrt, loaded when the first one is opened (a build without
+/// rknn_api.h, RCDL_WITH_RKNN off, has no `.rknn` path at all). Both behind
+/// the same interface and the same TensorInfo: an `.rnpu` takes its inputs
+/// as an `.rknn` takes them and gives its outputs FLOAT32 NCHW. With
+/// RCDL_OPEN_NPU=1 in the environment an `.rknn` path whose sibling `.rnpu`
+/// exists loads that instead, which runs any program (or the test suite) on
+/// the open backend unchanged.
 ///
-/// Tensor buffers (one rknn_tensor_mem per input/output, dma-buf backed) are
-/// allocated once at construction from the model's tensor attributes and bound
-/// with rknn_set_io_mem — the "zero-copy" path — then reused every infer():
+/// Tensor buffers (one per input/output, dma-buf backed) are allocated once at
+/// construction from the model's tensor attributes and bound to the model —
+/// the "zero-copy" path — then reused every infer():
 /// no per-frame allocation, no per-frame copy inside the runtime. The runtime
-/// handles cache coherency of these buffers around rknn_run.
+/// handles cache coherency of these buffers around a run.
 ///
 /// Inputs are presented to the runtime as UINT8 NHWC for quantized models
 /// (image bytes; mean/std normalisation is folded into the model by the
@@ -45,7 +63,8 @@ enum class NpuCore : int {
 /// encoding (INT8 affine / FP16 / FP32); outputAsFloat() dequantizes.
 struct EngineOptions {
   NpuCore core = NpuCore::Auto;
-  /// rknn_init flags (RKNN_FLAG_*). COLLECT_PERF_MASK enables perfDetail().
+  /// librknnrt's rknn_init flags, for an `.rknn` model (RKNN_FLAG_*: 8,
+  /// COLLECT_PERF_MASK, enables perfDetail()). The open backend ignores them.
   std::uint32_t init_flags = 0;
 
   /// Input indices to present as FLOAT32 even though the model quantized them.
@@ -59,9 +78,10 @@ struct EngineOptions {
   /// Task heads that need it check inputType() and say so rather than running.
   std::vector<int> float_inputs;
 
-  /// Register RCDL's CPU kernels for operators this runtime does not implement
-  /// (backend/custom_ops.h). On by default: registering a type the model does
-  /// not use costs nothing, and a model that DOES use one fails at rknn_run
+  /// Register RCDL's CPU kernels for operators librknnrt does not implement
+  /// (backend/custom_ops.h; an `.rknn` model only). On by default:
+  /// registering a type the model does not use costs nothing, and a model
+  /// that DOES use one fails at rknn_run
   /// without it. Turn it off only to prove that is what happened.
   bool custom_ops = true;
 };
@@ -70,9 +90,9 @@ class Engine {
  public:
   using Options = EngineOptions;
 
-  /// Load a `.rknn` file.
-  explicit Engine(const std::string& rknn_path, const Options& opts = Options());
-  /// Load a `.rknn` image from memory.
+  /// Load an `.rnpu` or `.rknn` file.
+  explicit Engine(const std::string& path, const Options& opts = Options());
+  /// Load an `.rknn` image from memory.
   Engine(const void* model_data, std::size_t model_size, const Options& opts = Options());
   ~Engine();
 
@@ -95,18 +115,18 @@ class Engine {
   int numInputs() const noexcept { return static_cast<int>(inputs_.size()); }
   int numOutputs() const noexcept { return static_cast<int>(outputs_.size()); }
 
-  /// Model-side tensor attributes as queried (RKNN_QUERY_INPUT/OUTPUT_ATTR).
-  /// Every index below is range-checked (throws rcdl::Error).
-  const rknn_tensor_attr& inputAttr(int i) const;
-  const rknn_tensor_attr& outputAttr(int i) const;
+  /// Model-side tensor attributes. Every index below is range-checked
+  /// (throws rcdl::Error).
+  const TensorInfo& inputAttr(int i) const;
+  const TensorInfo& outputAttr(int i) const;
 
   std::vector<int> inputShape(int i) const;   ///< dims in the model's fmt (NHWC for quantized image inputs)
   std::vector<int> outputShape(int i) const;
   std::string inputName(int i) const;
   std::string outputName(int i) const;
-  rknn_tensor_type inputType(int i) const;    ///< the type the CALLER provides (UINT8 / FLOAT32)
-  rknn_tensor_type outputType(int i) const;   ///< the model's output encoding
-  rknn_tensor_format inputFormat(int i) const;
+  TensorType inputType(int i) const;    ///< the type the CALLER provides (Uint8 / Float32)
+  TensorType outputType(int i) const;   ///< the model's output encoding
+  TensorFormat inputFormat(int i) const;
 
   /// Allocated byte size of input[i]'s device buffer (with stride).
   std::size_t inputBytes(int i) const;
@@ -142,29 +162,28 @@ class Engine {
   void outputAsFloat(int i, float* dst, std::size_t n_floats) const;
   std::vector<float> outputAsFloat(int i) const;
 
-  /// NPU time of the last infer() in microseconds (RKNN_QUERY_PERF_RUN), or -1.
+  /// NPU time of the last infer() in microseconds, or -1.
   long lastRunMicros() const;
-  /// Per-layer report (requires RKNN_FLAG_COLLECT_PERF_MASK in Options::init_flags).
+  /// Per-layer report (an `.rknn` model: with COLLECT_PERF_MASK in Options::init_flags).
   std::string perfDetail() const;
 
-  /// librknnrt API version + NPU driver version ("2.3.2 ..." / "0.9.8").
+  /// The runtime's version and the NPU driver's ("2.3.2 ..." / "0.9.8"; the
+  /// open backend: "rcdl open npu").
   std::string sdkVersion() const;
   std::string driverVersion() const;
 
-  rknn_context handle() const noexcept { return ctx_; }
+  /// librknnrt's context (rknn_context) of an `.rknn` model; 0 on the open backend.
+  std::uint64_t handle() const noexcept;
+
+  /// Whether this build has the `.rknn` path (built with Rockchip's
+  /// rknn_api.h, RCDL_WITH_RKNN). Without it an `.rknn` model is refused.
+  static bool rknnSupported() noexcept;
 
  private:
-  struct Tensor {
-    rknn_tensor_attr attr{};      ///< model-side attr as queried
-    rknn_tensor_attr io_attr{};   ///< attr handed to rknn_set_io_mem (type/fmt we provide)
-    rknn_tensor_mem* mem = nullptr;
-    std::size_t packed_bytes = 0;
-  };
-
-  Engine(rknn_context dup_from, const std::string& path, NpuCore core,
-         std::vector<int> float_inputs);
-  void init(const void* model_data, std::size_t model_size, const Options& opts);
-  void setupIo();
+  using Tensor = detail::EngineTensor;
+  struct Dup {};
+  Engine(Dup, const Engine& from, NpuCore core);
+  void initRknn(const void* model_data, std::size_t model_size, const Options& opts);
   void checkInput(int i) const;
   void checkOutput(int i) const;
 
@@ -172,9 +191,9 @@ class Engine {
   void initOpen(const std::string& path);
 
   std::unique_ptr<Open> open_;
+  std::unique_ptr<detail::RknnSession> rk_;
   std::string path_;
   NpuCore core_ = NpuCore::Auto;
-  rknn_context ctx_ = 0;
   std::vector<int> float_inputs_;  ///< see EngineOptions::float_inputs
   std::vector<Tensor> inputs_;
   std::vector<Tensor> outputs_;

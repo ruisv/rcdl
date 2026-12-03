@@ -34,7 +34,7 @@ struct SegConfig {
   /// the buffer actually holds, never widened).
   int num_classes = 0;
   /// Logit layout: [1,C,H,W] (true) vs [1,H,W,C] (false). Segmenter takes this
-  /// from the output's rknn_tensor_attr.fmt rather than guessing — a
+  /// from the output's TensorInfo.fmt rather than guessing — a
   /// [1,21,513,513] tensor and a [1,513,513,21] one are the same bytes in a
   /// different order, and only fmt says which.
   bool channels_first = true;

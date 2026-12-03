@@ -17,9 +17,9 @@ namespace {
 /// check the CONFIGURED strides against the grids the model reports.
 int inputHeight(const Engine& engine) {
   if (engine.numInputs() < 1) return 0;
-  const rknn_tensor_attr& in = engine.inputAttr(0);
+  const TensorInfo& in = engine.inputAttr(0);
   if (in.n_dims != 4) return 0;
-  return static_cast<int>(in.fmt == RKNN_TENSOR_NHWC ? in.dims[1] : in.dims[2]);
+  return static_cast<int>(in.fmt == TensorFormat::NHWC ? in.dims[1] : in.dims[2]);
 }
 
 }  // namespace
@@ -161,7 +161,7 @@ std::vector<Detection> AnchorDetector::postprocess(const LetterboxInfo& lb) cons
     // Unlike the LTRB head this decoder walks channel planes directly, so an
     // NHWC export is not the same bytes in a different order to it — say so
     // rather than let the channel check below blame num_classes.
-    if (engine_.outputAttr(idx).fmt == RKNN_TENSOR_NHWC) {
+    if (engine_.outputAttr(idx).fmt == TensorFormat::NHWC) {
       throw Error(-1, "RCDL anchor detect: output " + std::to_string(idx) +
                           " is NHWC; this decoder reads channels-first raw head tensors");
     }

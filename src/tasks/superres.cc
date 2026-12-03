@@ -60,11 +60,11 @@ SuperResolver::SuperResolver(Engine& engine, SuperResConfig cfg, int input_index
   // The toolkit reports a quantized image input as NHWC even when the ONNX was
   // NCHW, so read the spatial dims through the format. The OUTPUT keeps the
   // model's own NCHW planar layout, which is what the read-out below assumes.
-  const bool in_nhwc = engine.inputFormat(input_index) == RKNN_TENSOR_NHWC;
+  const bool in_nhwc = engine.inputFormat(input_index) == TensorFormat::NHWC;
   tile_h_ = in_nhwc ? is[1] : is[2];
   tile_w_ = in_nhwc ? is[2] : is[3];
   const int in_c = in_nhwc ? is[3] : is[1];
-  RCDL_REQUIRE(engine.outputAttr(output_index).fmt == RKNN_TENSOR_NCHW,
+  RCDL_REQUIRE(engine.outputAttr(output_index).fmt == TensorFormat::NCHW,
                "SuperResolver: the upscaled tile is read as planar NCHW; this model's "
                "output is not");
   RCDL_REQUIRE(in_c == 3 && os[1] == 3, "SuperResolver: expected 3-channel tensors");
@@ -80,9 +80,9 @@ SuperResolver::SuperResolver(Engine& engine, SuperResConfig cfg, int input_index
   // A quantized build takes image bytes; a float build takes float32 — of the
   // SAME 0..255 values, because the /255 is folded into the model. Both are
   // written by writeTile(); the type is the only difference.
-  const rknn_tensor_type t = engine.inputType(input_index);
-  float_input_ = t == RKNN_TENSOR_FLOAT32;
-  RCDL_REQUIRE(float_input_ || t == RKNN_TENSOR_UINT8,
+  const TensorType t = engine.inputType(input_index);
+  float_input_ = t == TensorType::Float32;
+  RCDL_REQUIRE(float_input_ || t == TensorType::Uint8,
                "SuperResolver: model input is neither u8 image bytes nor float32");
 }
 

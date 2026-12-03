@@ -186,7 +186,7 @@ void sortTextBoxes(std::vector<TextBox>& boxes, float row_tol = 10.0f);
 /// The caller preprocesses + infer()s; postprocess() reads the selected output
 /// through outputAsFloat() (dequantizing the usual int8-affine map) and runs
 /// decodeTextBoxes(). The map's H/W come from the output's own
-/// rknn_tensor_attr, never from `cfg`.
+/// TensorInfo, never from `cfg`.
 class TextDetector {
  public:
   explicit TextDetector(Engine& engine, OcrDetConfig cfg = OcrDetConfig(),

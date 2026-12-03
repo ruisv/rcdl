@@ -8,38 +8,47 @@
 
 namespace rcdl {
 
-std::size_t elementSize(rknn_tensor_type type) noexcept {
+const char* tensorFormatName(TensorFormat fmt) noexcept {
+  switch (fmt) {
+    case TensorFormat::NCHW: return "NCHW";
+    case TensorFormat::NHWC: return "NHWC";
+    case TensorFormat::NC1HWC2: return "NC1HWC2";
+    default: return "UNDEFINED";
+  }
+}
+
+std::size_t elementSize(TensorType type) noexcept {
   switch (type) {
-    case RKNN_TENSOR_FLOAT32: return 4;
-    case RKNN_TENSOR_FLOAT16: return 2;
-    case RKNN_TENSOR_INT8: return 1;
-    case RKNN_TENSOR_UINT8: return 1;
-    case RKNN_TENSOR_INT16: return 2;
-    case RKNN_TENSOR_UINT16: return 2;
-    case RKNN_TENSOR_INT32: return 4;
-    case RKNN_TENSOR_UINT32: return 4;
-    case RKNN_TENSOR_INT64: return 8;
-    case RKNN_TENSOR_BOOL: return 1;
-    case RKNN_TENSOR_BFLOAT16: return 2;
-    case RKNN_TENSOR_INT4: return 1;  // packed; treated as one byte per element upper bound
+    case TensorType::Float32: return 4;
+    case TensorType::Float16: return 2;
+    case TensorType::Int8: return 1;
+    case TensorType::Uint8: return 1;
+    case TensorType::Int16: return 2;
+    case TensorType::Uint16: return 2;
+    case TensorType::Int32: return 4;
+    case TensorType::Uint32: return 4;
+    case TensorType::Int64: return 8;
+    case TensorType::Bool: return 1;
+    case TensorType::BFloat16: return 2;
+    case TensorType::Int4: return 1;  // packed; treated as one byte per element upper bound
     default: return 0;
   }
 }
 
-const char* dtypeName(rknn_tensor_type type) noexcept {
+const char* dtypeName(TensorType type) noexcept {
   switch (type) {
-    case RKNN_TENSOR_FLOAT32: return "f32";
-    case RKNN_TENSOR_FLOAT16: return "f16";
-    case RKNN_TENSOR_INT8: return "i8";
-    case RKNN_TENSOR_UINT8: return "u8";
-    case RKNN_TENSOR_INT16: return "i16";
-    case RKNN_TENSOR_UINT16: return "u16";
-    case RKNN_TENSOR_INT32: return "i32";
-    case RKNN_TENSOR_UINT32: return "u32";
-    case RKNN_TENSOR_INT64: return "i64";
-    case RKNN_TENSOR_BOOL: return "bool";
-    case RKNN_TENSOR_BFLOAT16: return "bf16";
-    case RKNN_TENSOR_INT4: return "i4";
+    case TensorType::Float32: return "f32";
+    case TensorType::Float16: return "f16";
+    case TensorType::Int8: return "i8";
+    case TensorType::Uint8: return "u8";
+    case TensorType::Int16: return "i16";
+    case TensorType::Uint16: return "u16";
+    case TensorType::Int32: return "i32";
+    case TensorType::Uint32: return "u32";
+    case TensorType::Int64: return "i64";
+    case TensorType::Bool: return "bool";
+    case TensorType::BFloat16: return "bf16";
+    case TensorType::Int4: return "i4";
     default: return "?";
   }
 }
@@ -102,57 +111,57 @@ float halfToFloat(std::uint16_t h) noexcept {
   return f;
 }
 
-void dequantizeToFloat(const rknn_tensor_attr& attr, const void* src, float* dst,
+void dequantizeToFloat(const TensorInfo& attr, const void* src, float* dst,
                        std::size_t n) {
-  const bool affine = attr.qnt_type == RKNN_TENSOR_QNT_AFFINE_ASYMMETRIC;
-  const bool dfp = attr.qnt_type == RKNN_TENSOR_QNT_DFP;
+  const bool affine = attr.qnt_type == QuantType::Affine;
+  const bool dfp = attr.qnt_type == QuantType::Dfp;
   const float scale = affine ? attr.scale : (dfp ? std::ldexp(1.0f, -attr.fl) : 1.0f);
   const float zp = affine ? static_cast<float>(attr.zp) : 0.0f;
   switch (attr.type) {
-    case RKNN_TENSOR_FLOAT32:
+    case TensorType::Float32:
       std::memcpy(dst, src, n * sizeof(float));
       return;
-    case RKNN_TENSOR_FLOAT16: {
+    case TensorType::Float16: {
       const auto* p = static_cast<const std::uint16_t*>(src);
       for (std::size_t k = 0; k < n; ++k) dst[k] = halfToFloat(p[k]);
       return;
     }
-    case RKNN_TENSOR_INT8: {
+    case TensorType::Int8: {
       const auto* p = static_cast<const std::int8_t*>(src);
       for (std::size_t k = 0; k < n; ++k) dst[k] = (static_cast<float>(p[k]) - zp) * scale;
       return;
     }
-    case RKNN_TENSOR_UINT8: {
+    case TensorType::Uint8: {
       const auto* p = static_cast<const std::uint8_t*>(src);
       for (std::size_t k = 0; k < n; ++k) dst[k] = (static_cast<float>(p[k]) - zp) * scale;
       return;
     }
-    case RKNN_TENSOR_INT16: {
+    case TensorType::Int16: {
       const auto* p = static_cast<const std::int16_t*>(src);
       for (std::size_t k = 0; k < n; ++k) dst[k] = (static_cast<float>(p[k]) - zp) * scale;
       return;
     }
-    case RKNN_TENSOR_UINT16: {
+    case TensorType::Uint16: {
       const auto* p = static_cast<const std::uint16_t*>(src);
       for (std::size_t k = 0; k < n; ++k) dst[k] = (static_cast<float>(p[k]) - zp) * scale;
       return;
     }
-    case RKNN_TENSOR_INT32: {
+    case TensorType::Int32: {
       const auto* p = static_cast<const std::int32_t*>(src);
       for (std::size_t k = 0; k < n; ++k) dst[k] = (static_cast<float>(p[k]) - zp) * scale;
       return;
     }
-    case RKNN_TENSOR_UINT32: {
+    case TensorType::Uint32: {
       const auto* p = static_cast<const std::uint32_t*>(src);
       for (std::size_t k = 0; k < n; ++k) dst[k] = (static_cast<float>(p[k]) - zp) * scale;
       return;
     }
-    case RKNN_TENSOR_INT64: {
+    case TensorType::Int64: {
       const auto* p = static_cast<const std::int64_t*>(src);
       for (std::size_t k = 0; k < n; ++k) dst[k] = static_cast<float>(p[k]);
       return;
     }
-    case RKNN_TENSOR_BOOL: {
+    case TensorType::Bool: {
       const auto* p = static_cast<const std::uint8_t*>(src);
       for (std::size_t k = 0; k < n; ++k) dst[k] = p[k] ? 1.0f : 0.0f;
       return;
@@ -168,9 +177,9 @@ namespace {
 // Width (innermost spatial dim) of a tensor in its own layout — the axis
 // w_stride pads. Mirrors the helper Engine uses when it de-pads a row, so the
 // "are the rows packed?" test below agrees with the gather that would run.
-int widthOf(const rknn_tensor_attr& a) noexcept {
+int widthOf(const TensorInfo& a) noexcept {
   if (a.n_dims == 4) {
-    if (a.fmt == RKNN_TENSOR_NHWC) return static_cast<int>(a.dims[2]);
+    if (a.fmt == TensorFormat::NHWC) return static_cast<int>(a.dims[2]);
     return static_cast<int>(a.dims[3]);  // NCHW and friends
   }
   return a.n_dims > 0 ? static_cast<int>(a.dims[a.n_dims - 1]) : 1;
@@ -181,7 +190,7 @@ int widthOf(const rknn_tensor_attr& a) noexcept {
 const float* outputAsFloat(const Engine& engine, int out_idx, std::vector<float>& scratch,
                            std::vector<int>& shape) {
   shape = engine.outputShape(out_idx);  // range-checks out_idx (throws rcdl::Error)
-  const rknn_tensor_attr& attr = engine.outputAttr(out_idx);
+  const TensorInfo& attr = engine.outputAttr(out_idx);
 
   // FAST PATH: the runtime already wrote logical row-major float32 with no row
   // padding, so the decoder can read the device buffer in place. A 640x640
@@ -189,7 +198,7 @@ const float* outputAsFloat(const Engine& engine, int out_idx, std::vector<float>
   // difference between ~10 ms and ~1 ms of post-processing.
   const bool packed_rows =
       attr.w_stride == 0 || static_cast<int>(attr.w_stride) == widthOf(attr);
-  if (attr.type == RKNN_TENSOR_FLOAT32 && packed_rows) {
+  if (attr.type == TensorType::Float32 && packed_rows) {
     return static_cast<const float*>(engine.outputData(out_idx));
   }
 
@@ -200,13 +209,13 @@ const float* outputAsFloat(const Engine& engine, int out_idx, std::vector<float>
   return scratch.data();
 }
 
-QuantParams quantParams(const rknn_tensor_attr& attr) noexcept {
+QuantParams quantParams(const TensorInfo& attr) noexcept {
   QuantParams q;
   // Only the affine-asymmetric int8/uint8 case gives a decoder a usable
   // (scale, zero_point) to threshold in the quantized domain; DFP and float
   // encodings report is_affine = false so callers fall back to dequantizing.
-  q.is_affine = attr.qnt_type == RKNN_TENSOR_QNT_AFFINE_ASYMMETRIC &&
-                (attr.type == RKNN_TENSOR_INT8 || attr.type == RKNN_TENSOR_UINT8);
+  q.is_affine = attr.qnt_type == QuantType::Affine &&
+                (attr.type == TensorType::Int8 || attr.type == TensorType::Uint8);
   q.scale = attr.scale;
   q.zero_point = attr.zp;
   return q;

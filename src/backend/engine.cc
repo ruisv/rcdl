@@ -1,5 +1,5 @@
 #include "rcdl/backend/engine.h"
-#include "rknn_dl.h"
+#include "rknn_session.h"
 
 #include <algorithm>
 #include <cstring>
@@ -12,7 +12,6 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#include "rcdl/backend/custom_ops.h"
 #include "rcdl/backend/output_reader.h"
 #include "rcdl/core/status.h"
 #include "rcdl/npu/model.h"
@@ -30,9 +29,9 @@ std::vector<std::uint8_t> readFile(const std::string& path) {
 
 // Width (innermost spatial dim) of a tensor in its own layout; 1 when the
 // layout has no spatial meaning (1-D / 2-D tensors).
-int widthOf(const rknn_tensor_attr& a) {
+int widthOf(const TensorInfo& a) {
   if (a.n_dims == 4) {
-    if (a.fmt == RKNN_TENSOR_NHWC) return static_cast<int>(a.dims[2]);
+    if (a.fmt == TensorFormat::NHWC) return static_cast<int>(a.dims[2]);
     return static_cast<int>(a.dims[3]);  // NCHW and friends
   }
   return a.n_dims > 0 ? static_cast<int>(a.dims[a.n_dims - 1]) : 1;
@@ -40,9 +39,9 @@ int widthOf(const rknn_tensor_attr& a) {
 
 // Number of "rows" of width elements: product of every dim except the width
 // dim (and, for NHWC, times channels folds into the row).
-std::size_t rowCount(const rknn_tensor_attr& a) {
+std::size_t rowCount(const TensorInfo& a) {
   if (a.n_dims == 4) {
-    if (a.fmt == RKNN_TENSOR_NHWC) return static_cast<std::size_t>(a.dims[0]) * a.dims[1];
+    if (a.fmt == TensorFormat::NHWC) return static_cast<std::size_t>(a.dims[0]) * a.dims[1];
     return static_cast<std::size_t>(a.dims[0]) * a.dims[1] * a.dims[2];
   }
   std::size_t rows = 1;
@@ -51,8 +50,8 @@ std::size_t rowCount(const rknn_tensor_attr& a) {
 }
 
 // Elements per row in packed vs strided layout (NHWC rows carry C per pixel).
-std::size_t rowElems(const rknn_tensor_attr& a, int width) {
-  if (a.n_dims == 4 && a.fmt == RKNN_TENSOR_NHWC) return static_cast<std::size_t>(width) * a.dims[3];
+std::size_t rowElems(const TensorInfo& a, int width) {
+  if (a.n_dims == 4 && a.fmt == TensorFormat::NHWC) return static_cast<std::size_t>(width) * a.dims[3];
   return static_cast<std::size_t>(width);
 }
 
@@ -158,10 +157,10 @@ void Engine::initOpen(const std::string& path) {
   }
   open_->model = std::make_unique<npu::Model>(open_->dev, path, open_->core);
   const npu::Model& m = *open_->model;
-  auto fill = [](rknn_tensor_attr& a, const std::string& name, const std::vector<int64_t>& shape) {
-    std::memset(&a, 0, sizeof(a));
-    std::strncpy(a.name, name.c_str(), sizeof(a.name) - 1);
-    a.n_dims = static_cast<std::uint32_t>(std::min<size_t>(shape.size(), RKNN_MAX_DIMS));
+  auto fill = [](TensorInfo& a, const std::string& name, const std::vector<int64_t>& shape) {
+    a = TensorInfo{};
+    a.name = name;
+    a.n_dims = static_cast<std::uint32_t>(std::min<size_t>(shape.size(), kMaxTensorDims));
     std::uint32_t n = 1;
     for (std::uint32_t d = 0; d < a.n_dims; ++d) {
       a.dims[d] = static_cast<std::uint32_t>(shape[d]);
@@ -179,15 +178,15 @@ void Engine::initOpen(const std::string& path) {
     fill(t.attr, info.name, info.shape);
     t.attr.index = std::uint32_t(i);
     // (an image NHWC; a 4-D state or feature input fed as declared, --plain-inputs: NCHW)
-    t.attr.fmt = info.shape.size() == 4 ? (info.nhwc ? RKNN_TENSOR_NHWC : RKNN_TENSOR_NCHW) : RKNN_TENSOR_UNDEFINED;
+    t.attr.fmt = info.shape.size() == 4 ? (info.nhwc ? TensorFormat::NHWC : TensorFormat::NCHW) : TensorFormat::Undefined;
     const bool want_float =
         std::find(float_inputs_.begin(), float_inputs_.end(), i) != float_inputs_.end();
     const bool staged = !info.u8 && quantized && info.nhwc && !want_float;  // (images only, as librknnrt)
     const bool u8 = info.u8 || staged;
     if (staged) open_->u8_stage[size_t(i)].assign(size_t(t.attr.n_elems), 0);
-    t.attr.type = quantized ? RKNN_TENSOR_INT8 : RKNN_TENSOR_FLOAT16;
-    t.io_attr = t.attr;
-    t.io_attr.type = u8 ? RKNN_TENSOR_UINT8 : RKNN_TENSOR_FLOAT32;
+    t.attr.type = quantized ? TensorType::Int8 : TensorType::Float16;
+    t.io = t.attr;
+    t.io.type = u8 ? TensorType::Uint8 : TensorType::Float32;
     t.packed_bytes = size_t(t.attr.n_elems) * (u8 ? 1 : 4);
     t.attr.size = t.attr.size_with_stride = std::uint32_t(t.packed_bytes);
     t.attr.w_stride = info.shape.size() == 4 ? std::uint32_t(info.shape[info.nhwc ? 2 : 3]) : 0;
@@ -198,11 +197,11 @@ void Engine::initOpen(const std::string& path) {
     Tensor& t = outputs_[size_t(i)];
     fill(t.attr, info.name, info.shape);
     t.attr.index = std::uint32_t(i);
-    t.attr.fmt = RKNN_TENSOR_NCHW;
-    t.attr.type = RKNN_TENSOR_FLOAT32;
-    t.attr.qnt_type = RKNN_TENSOR_QNT_NONE;
+    t.attr.fmt = TensorFormat::NCHW;
+    t.attr.type = TensorType::Float32;
+    t.attr.qnt_type = QuantType::None;
     t.attr.scale = 1.0f;
-    t.io_attr = t.attr;
+    t.io = t.attr;
     t.packed_bytes = size_t(t.attr.n_elems) * 4;
     t.attr.size = t.attr.size_with_stride = std::uint32_t(t.packed_bytes);
   }
@@ -210,138 +209,34 @@ void Engine::initOpen(const std::string& path) {
 
 // --- construction -------------------------------------------------------------
 
-Engine::Engine(const std::string& rknn_path, const Options& opts) : path_(resolveModel(rknn_path)) {
+Engine::Engine(const std::string& path, const Options& opts) : path_(resolveModel(path)) {
+  core_ = opts.core;
+  float_inputs_ = opts.float_inputs;
   if (endsWith(path_, ".rnpu")) {
-    core_ = opts.core;
-    float_inputs_ = opts.float_inputs;
     initOpen(path_);
     return;
   }
   auto blob = readFile(path_);
-  init(blob.data(), blob.size(), opts);
+  initRknn(blob.data(), blob.size(), opts);
 }
 
 Engine::Engine(const void* model_data, std::size_t model_size, const Options& opts)
     : path_("<memory>") {
-  init(model_data, model_size, opts);
-}
-
-Engine::Engine(rknn_context dup_from, const std::string& path, NpuCore core,
-               std::vector<int> float_inputs)
-    : path_(path), core_(core), float_inputs_(std::move(float_inputs)) {
-  rknn_context in = dup_from;
-  RCDL_CHECK(rkdl::rknn_dup_context(&in, &ctx_));
-  if (core_ != NpuCore::Auto) {
-    RCDL_CHECK(rkdl::rknn_set_core_mask(ctx_, static_cast<rknn_core_mask>(core_)));
-  }
-  // The duplicate is its own context, so it needs its own registration.
-  registerCustomOps(*this);
-  setupIo();
-}
-
-void Engine::init(const void* model_data, std::size_t model_size, const Options& opts) {
-  RCDL_REQUIRE(model_data != nullptr && model_size > 0, "empty model image");
   core_ = opts.core;
   float_inputs_ = opts.float_inputs;
-  // rknn_init copies the model image (unless RKNN_FLAG_MODEL_BUFFER_ZERO_COPY),
-  // so the caller's buffer may go away afterwards.
-  RCDL_CHECK(rkdl::rknn_init(&ctx_, const_cast<void*>(model_data),
-                       static_cast<std::uint32_t>(model_size), opts.init_flags, nullptr));
-  if (core_ != NpuCore::Auto) {
-    RCDL_CHECK(rkdl::rknn_set_core_mask(ctx_, static_cast<rknn_core_mask>(core_)));
-  }
-  // After init (the API needs a live context), before any run.
-  if (opts.custom_ops) registerCustomOps(*this);
-  setupIo();
+  initRknn(model_data, model_size, opts);
 }
 
-void Engine::setupIo() {
-  rknn_input_output_num io{};
-  RCDL_CHECK(rkdl::rknn_query(ctx_, RKNN_QUERY_IN_OUT_NUM, &io, sizeof(io)));
-  inputs_.resize(io.n_input);
-  outputs_.resize(io.n_output);
-
-  for (std::uint32_t i = 0; i < io.n_input; ++i) {
-    Tensor& t = inputs_[i];
-    t.attr.index = i;
-    RCDL_CHECK(rkdl::rknn_query(ctx_, RKNN_QUERY_INPUT_ATTR, &t.attr, sizeof(t.attr)));
-    t.io_attr = t.attr;
-    // What the caller hands us: image bytes for quantized models, float32 for
-    // float models. The runtime converts to the model's own encoding on the way
-    // in (pass_through == 0).
-    const bool as_float =
-        std::find(float_inputs_.begin(), float_inputs_.end(), static_cast<int>(i)) !=
-        float_inputs_.end();
-    switch (t.attr.type) {
-      case RKNN_TENSOR_INT8:
-      case RKNN_TENSOR_UINT8:
-        // Image bytes by default; FLOAT32 when the caller said this input is a
-        // normalised map (EngineOptions::float_inputs), where the u8 path has
-        // no negative range to put half the values in.
-        t.io_attr.type = as_float ? RKNN_TENSOR_FLOAT32 : RKNN_TENSOR_UINT8;
-        break;
-      case RKNN_TENSOR_INT16:
-        // A 16-bit quantized input cannot take image bytes, and asking the
-        // caller for pre-quantized int16 would push the tensor's scale and
-        // zero-point into every call site. Present float32 and let the runtime
-        // quantize, exactly as it does for a float model. This is the precision
-        // an OCR recognition head needs: the same PP-OCRv5 export in float16
-        // comes out of the NPU with a flattened softmax and dropped characters.
-      case RKNN_TENSOR_FLOAT16:
-      case RKNN_TENSOR_FLOAT32:
-        t.io_attr.type = RKNN_TENSOR_FLOAT32;
-        break;
-      default:
-        break;  // keep as is (int32 inputs are rare; provide the model's type)
-    }
-    if (t.io_attr.fmt == RKNN_TENSOR_NC1HWC2 || t.io_attr.fmt == RKNN_TENSOR_UNDEFINED) {
-      t.io_attr.fmt = RKNN_TENSOR_NHWC;
-    }
-    t.io_attr.pass_through = 0;
-
-    const std::size_t model_elem = elementSize(t.attr.type);
-    const std::size_t io_elem = elementSize(t.io_attr.type);
-    RCDL_REQUIRE(model_elem > 0 && io_elem > 0, "unsupported input tensor type");
-    std::size_t strided_elems =
-        t.attr.size_with_stride ? t.attr.size_with_stride / model_elem : t.attr.n_elems;
-    strided_elems = std::max<std::size_t>(strided_elems, t.attr.n_elems);
-    t.packed_bytes = static_cast<std::size_t>(t.attr.n_elems) * io_elem;
-    const std::size_t bytes = strided_elems * io_elem;
-
-    t.mem = rkdl::rknn_create_mem(ctx_, static_cast<std::uint32_t>(bytes));
-    RCDL_REQUIRE(t.mem != nullptr, "rknn_create_mem (input) failed");
-    RCDL_CHECK(rkdl::rknn_set_io_mem(ctx_, t.mem, &t.io_attr));
-  }
-
-  for (std::uint32_t i = 0; i < io.n_output; ++i) {
-    Tensor& t = outputs_[i];
-    t.attr.index = i;
-    RCDL_CHECK(rkdl::rknn_query(ctx_, RKNN_QUERY_OUTPUT_ATTR, &t.attr, sizeof(t.attr)));
-    // Keep the model's own encoding (int8 affine / fp16 / fp32) and the standard
-    // NCHW layout; dequantisation is ours (outputAsFloat) and stays off the
-    // critical path for decoders that can work on int8 directly.
-    t.io_attr = t.attr;
-    const std::size_t elem = elementSize(t.attr.type);
-    RCDL_REQUIRE(elem > 0, "unsupported output tensor type");
-    t.packed_bytes = static_cast<std::size_t>(t.attr.n_elems) * elem;
-    const std::size_t bytes = std::max<std::size_t>(
-        std::max<std::size_t>(t.attr.size_with_stride, t.attr.size), t.packed_bytes);
-    t.mem = rkdl::rknn_create_mem(ctx_, static_cast<std::uint32_t>(bytes));
-    RCDL_REQUIRE(t.mem != nullptr, "rknn_create_mem (output) failed");
-    RCDL_CHECK(rkdl::rknn_set_io_mem(ctx_, t.mem, &t.io_attr));
-  }
+Engine::Engine(Dup, const Engine& from, NpuCore core)
+    : path_(from.path_), core_(core), float_inputs_(from.float_inputs_) {
+  rk_ = std::make_unique<detail::RknnSession>(*from.rk_, core, float_inputs_, inputs_, outputs_);
 }
 
-Engine::~Engine() {
-  if (open_) return;
-  for (auto& t : inputs_) {
-    if (t.mem) rkdl::rknn_destroy_mem(ctx_, t.mem);
-  }
-  for (auto& t : outputs_) {
-    if (t.mem) rkdl::rknn_destroy_mem(ctx_, t.mem);
-  }
-  if (ctx_) rkdl::rknn_destroy(ctx_);
+void Engine::initRknn(const void* model_data, std::size_t model_size, const Options& opts) {
+  rk_ = std::make_unique<detail::RknnSession>(model_data, model_size, opts, inputs_, outputs_);
 }
+
+Engine::~Engine() = default;
 
 std::unique_ptr<Engine> Engine::dup(NpuCore core) const {
   if (open_) {
@@ -352,8 +247,12 @@ std::unique_ptr<Engine> Engine::dup(NpuCore core) const {
   }
   // The duplicate binds its own I/O, so it has to be told the same thing about
   // which inputs are maps rather than image bytes.
-  return std::unique_ptr<Engine>(new Engine(ctx_, path_, core, float_inputs_));
+  return std::unique_ptr<Engine>(new Engine(Dup{}, *this, core));
 }
+
+std::uint64_t Engine::handle() const noexcept { return rk_ ? rk_->handle() : 0; }
+
+bool Engine::rknnSupported() noexcept { return detail::rknnBuilt(); }
 
 // --- introspection ------------------------------------------------------------
 
@@ -366,39 +265,33 @@ void Engine::checkOutput(int i) const {
   RCDL_REQUIRE(i >= 0 && i < numOutputs(), "output index out of range");
 }
 
-const rknn_tensor_attr& Engine::inputAttr(int i) const {
+const TensorInfo& Engine::inputAttr(int i) const {
   checkInput(i);
   return inputs_[i].attr;
 }
-const rknn_tensor_attr& Engine::outputAttr(int i) const {
+const TensorInfo& Engine::outputAttr(int i) const {
   checkOutput(i);
   return outputs_[i].attr;
 }
 
-std::vector<int> Engine::inputShape(int i) const {
-  const auto& a = inputAttr(i);
-  return std::vector<int>(a.dims, a.dims + a.n_dims);
-}
-std::vector<int> Engine::outputShape(int i) const {
-  const auto& a = outputAttr(i);
-  return std::vector<int>(a.dims, a.dims + a.n_dims);
-}
+std::vector<int> Engine::inputShape(int i) const { return inputAttr(i).shape(); }
+std::vector<int> Engine::outputShape(int i) const { return outputAttr(i).shape(); }
 std::string Engine::inputName(int i) const { return inputAttr(i).name; }
 std::string Engine::outputName(int i) const { return outputAttr(i).name; }
-rknn_tensor_type Engine::inputType(int i) const {
+TensorType Engine::inputType(int i) const {
   checkInput(i);
-  return inputs_[i].io_attr.type;
+  return inputs_[i].io.type;
 }
-rknn_tensor_type Engine::outputType(int i) const { return outputAttr(i).type; }
-rknn_tensor_format Engine::inputFormat(int i) const {
+TensorType Engine::outputType(int i) const { return outputAttr(i).type; }
+TensorFormat Engine::inputFormat(int i) const {
   checkInput(i);
-  return inputs_[i].io_attr.fmt;
+  return inputs_[i].io.fmt;
 }
 
 std::size_t Engine::inputBytes(int i) const {
   checkInput(i);
   if (open_) return inputs_[i].packed_bytes;
-  return inputs_[i].mem->size;
+  return inputs_[i].dev_bytes;
 }
 std::size_t Engine::inputPackedBytes(int i) const {
   checkInput(i);
@@ -425,27 +318,27 @@ void Engine::setInput(int i, const void* data, std::size_t bytes) {
     open_->model->setInput(i, data, bytes);
     return;
   }
-  const std::size_t dev_bytes = t.mem->size;
+  const std::size_t dev_bytes = t.dev_bytes;
   if (bytes == dev_bytes) {
-    std::memcpy(t.mem->virt_addr, data, bytes);
+    std::memcpy(t.virt, data, bytes);
     return;
   }
   RCDL_REQUIRE(bytes == t.packed_bytes,
                "setInput: byte count is neither inputPackedBytes(i) nor inputBytes(i)");
   const int width = widthOf(t.attr);
   const int stride = inputWidthStride(i);
-  const std::size_t elem = elementSize(t.io_attr.type);
+  const std::size_t elem = elementSize(t.io.type);
   const std::size_t src_row = rowElems(t.attr, width) * elem;
   const std::size_t dst_row = rowElems(t.attr, stride) * elem;
   if (src_row == dst_row) {
-    std::memcpy(t.mem->virt_addr, data, bytes);
+    std::memcpy(t.virt, data, bytes);
     return;
   }
   // Scatter packed rows into the padded device layout.
   const std::size_t rows = rowCount(t.attr);
   RCDL_REQUIRE(rows * dst_row <= dev_bytes, "setInput: strided layout exceeds device buffer");
   const auto* src = static_cast<const std::uint8_t*>(data);
-  auto* dst = static_cast<std::uint8_t*>(t.mem->virt_addr);
+  auto* dst = static_cast<std::uint8_t*>(t.virt);
   for (std::size_t r = 0; r < rows; ++r) {
     std::memcpy(dst + r * dst_row, src + r * src_row, src_row);
   }
@@ -460,7 +353,7 @@ void* Engine::inputData(int i) {
     }
     return open_->model->inputPointer(i);
   }
-  return inputs_[i].mem->virt_addr;
+  return inputs_[i].virt;
 }
 int Engine::inputFd(int i) const {
   checkInput(i);
@@ -471,7 +364,7 @@ int Engine::inputFd(int i) const {
     if (fd == -2) fd = open_->model->inputFd(i);  // -1: not an NPU buffer
     return fd;
   }
-  return inputs_[i].mem->fd;
+  return inputs_[i].fd;
 }
 
 void Engine::infer() {
@@ -481,7 +374,7 @@ void Engine::infer() {
     async_pending_ = false;
     return;
   }
-  RCDL_CHECK(rkdl::rknn_run(ctx_, nullptr));
+  rk_->run(false);
   async_pending_ = false;
 }
 
@@ -491,30 +384,25 @@ void Engine::inferAsync() {
     open_->model->run();
     return;
   }
-  rknn_run_extend ext{};
-  ext.non_block = 1;
-  RCDL_CHECK(rkdl::rknn_run(ctx_, &ext));
+  rk_->run(true);
   async_pending_ = true;
 }
 
 void Engine::wait(int timeout_ms) {
   if (open_ || !async_pending_) return;
-  rknn_run_extend ext{};
-  ext.non_block = 0;
-  ext.timeout_ms = timeout_ms;
-  RCDL_CHECK(rkdl::rknn_wait(ctx_, &ext));
+  rk_->wait(timeout_ms);
   async_pending_ = false;
 }
 
 const void* Engine::outputData(int i) const {
   checkOutput(i);
   if (open_) return open_->model->outputData(i);
-  return outputs_[i].mem->virt_addr;
+  return outputs_[i].virt;
 }
 std::size_t Engine::outputBytes(int i) const {
   checkOutput(i);
   if (open_) return outputs_[i].packed_bytes;
-  return outputs_[i].mem->size;
+  return outputs_[i].dev_bytes;
 }
 std::size_t Engine::outputPackedBytes(int i) const {
   checkOutput(i);
@@ -523,7 +411,7 @@ std::size_t Engine::outputPackedBytes(int i) const {
 int Engine::outputFd(int i) const {
   checkOutput(i);
   if (open_) return -1;
-  return outputs_[i].mem->fd;
+  return outputs_[i].fd;
 }
 
 void Engine::outputAsFloat(int i, float* dst, std::size_t n_floats) const {
@@ -537,7 +425,7 @@ void Engine::outputAsFloat(int i, float* dst, std::size_t n_floats) const {
   const int width = widthOf(t.attr);
   const int stride = t.attr.w_stride ? static_cast<int>(t.attr.w_stride) : width;
   if (stride == width) {
-    dequantizeToFloat(t.attr, t.mem->virt_addr, dst, n_floats);
+    dequantizeToFloat(t.attr, t.virt, dst, n_floats);
     return;
   }
   // Padded rows: gather into a packed scratch buffer first.
@@ -546,7 +434,7 @@ void Engine::outputAsFloat(int i, float* dst, std::size_t n_floats) const {
   const std::size_t dst_row = rowElems(t.attr, width) * elem;
   const std::size_t rows = rowCount(t.attr);
   std::vector<std::uint8_t> packed(rows * dst_row);
-  const auto* src = static_cast<const std::uint8_t*>(t.mem->virt_addr);
+  const auto* src = static_cast<const std::uint8_t*>(t.virt);
   for (std::size_t r = 0; r < rows; ++r) {
     std::memcpy(packed.data() + r * dst_row, src + r * src_row, dst_row);
   }
@@ -564,25 +452,17 @@ std::vector<float> Engine::outputAsFloat(int i) const {
 
 long Engine::lastRunMicros() const {
   if (open_) return static_cast<long>(open_->model->lastRunUs());
-  rknn_perf_run pr{};
-  if (rkdl::rknn_query(ctx_, RKNN_QUERY_PERF_RUN, &pr, sizeof(pr)) != RKNN_SUCC) return -1;
-  return static_cast<long>(pr.run_duration);
+  return rk_->lastRunMicros();
 }
 
 std::string Engine::perfDetail() const {
   if (open_) return open_->model->summary() + "\n" + open_->model->profile(50);
-  rknn_perf_detail pd{};
-  if (rkdl::rknn_query(ctx_, RKNN_QUERY_PERF_DETAIL, &pd, sizeof(pd)) != RKNN_SUCC || !pd.perf_data) {
-    return "";
-  }
-  return std::string(pd.perf_data, pd.perf_data + pd.data_len);
+  return rk_->perfDetail();
 }
 
 std::string Engine::sdkVersion() const {
   if (open_) return "rcdl open npu";
-  rknn_sdk_version v{};
-  RCDL_CHECK(rkdl::rknn_query(ctx_, RKNN_QUERY_SDK_VERSION, &v, sizeof(v)));
-  return v.api_version;
+  return rk_->sdkVersion();
 }
 
 std::string Engine::driverVersion() const {
@@ -590,9 +470,7 @@ std::string Engine::driverVersion() const {
     const uint32_t v = open_->dev.driverVersion();
     return std::to_string(v / 10000) + "." + std::to_string(v / 100 % 100) + "." + std::to_string(v % 100);
   }
-  rknn_sdk_version v{};
-  RCDL_CHECK(rkdl::rknn_query(ctx_, RKNN_QUERY_SDK_VERSION, &v, sizeof(v)));
-  return v.drv_version;
+  return rk_->driverVersion();
 }
 
 }  // namespace rcdl

@@ -80,9 +80,9 @@ inline float at(const float* data, const AxisOrder& ax, int channels, std::int64
 /// Model input height/width, or (0,0) when input 0 is not a 4-D image tensor.
 std::pair<int, int> modelInputHw(const Engine& engine) {
   if (engine.numInputs() < 1) return {0, 0};
-  const rknn_tensor_attr& in = engine.inputAttr(0);
+  const TensorInfo& in = engine.inputAttr(0);
   if (in.n_dims != 4) return {0, 0};
-  if (in.fmt == RKNN_TENSOR_NHWC) {
+  if (in.fmt == TensorFormat::NHWC) {
     return {static_cast<int>(in.dims[1]), static_cast<int>(in.dims[2])};
   }
   return {static_cast<int>(in.dims[2]), static_cast<int>(in.dims[3])};
@@ -93,7 +93,7 @@ std::pair<int, int> modelInputHw(const Engine& engine) {
 std::string describeOutputs(const Engine& engine) {
   std::ostringstream os;
   for (int i = 0; i < engine.numOutputs(); ++i) {
-    const rknn_tensor_attr& a = engine.outputAttr(i);
+    const TensorInfo& a = engine.outputAttr(i);
     os << "\n  out[" << i << "] " << a.name << " shape=[";
     for (std::uint32_t d = 0; d < a.n_dims; ++d) os << (d ? "," : "") << a.dims[d];
     os << "]";
@@ -536,9 +536,9 @@ FaceRecognizer::FaceRecognizer(Engine& engine, FaceRecogConfig cfg, int output_i
   RCDL_REQUIRE(out_idx_ >= 0 && out_idx_ < engine_.numOutputs(),
                "FaceRecognizer: output index out of range");
 
-  const rknn_tensor_attr& in = engine_.inputAttr(0);
+  const TensorInfo& in = engine_.inputAttr(0);
   RCDL_REQUIRE(in.n_dims == 4, "FaceRecognizer: input 0 is not a 4-D image tensor");
-  if (in.fmt == RKNN_TENSOR_NHWC) {
+  if (in.fmt == TensorFormat::NHWC) {
     in_h_ = static_cast<int>(in.dims[1]);
     in_w_ = static_cast<int>(in.dims[2]);
   } else {
@@ -547,10 +547,10 @@ FaceRecognizer::FaceRecognizer(Engine& engine, FaceRecogConfig cfg, int output_i
   }
   RCDL_REQUIRE(in_w_ > 0 && in_h_ > 0, "FaceRecognizer: could not read the input size");
 
-  const rknn_tensor_type it = engine_.inputType(0);
-  RCDL_REQUIRE(it == RKNN_TENSOR_UINT8 || it == RKNN_TENSOR_FLOAT32,
+  const TensorType it = engine_.inputType(0);
+  RCDL_REQUIRE(it == TensorType::Uint8 || it == TensorType::Float32,
                "FaceRecognizer: the model takes neither u8 image bytes nor float32");
-  float_input_ = it == RKNN_TENSOR_FLOAT32;
+  float_input_ = it == TensorType::Float32;
 
   const std::vector<int> os = engine_.outputShape(out_idx_);
   dim_ = os.empty() ? 0 : os.back();
