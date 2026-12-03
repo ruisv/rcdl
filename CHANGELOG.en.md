@@ -8,6 +8,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-03
+
 ### Fixed
 - **`Engine.label_map()` could not find the labels on the own NPU runtime.** With
   no path it stripped only an `.rknn` suffix to find `<model>.labels.txt`, so with
