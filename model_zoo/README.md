@@ -1,11 +1,15 @@
 # Model zoo
 
-RCDL runs compiled `.rknn` files. This directory is about getting them: which
+RCDL runs compiled models: `.rnpu` files on its own NPU runtime, and `.rknn`
+files on Rockchip's librknnrt. This directory is about getting them: which
 builds are published ready to load, what each one's licence allows, and the
 model cards those downloads carry.
 
 Every file here was decoded and checked on an RK3588 board by RCDL's own tests.
-Each was built with rknn-toolkit2 2.3.2, so it needs librknnrt 2.3.2 or newer.
+The `.rnpu` builds come from RCDL's compiler (`scripts/rnpu`) and need nothing
+but RCDL and the board's NPU kernel driver; the first ten repos carry one beside
+each `.rknn`, and the other thirteen have only `.rnpu`. The `.rknn` files were
+built with rknn-toolkit2 2.3.2, so they need librknnrt 2.3.2 or newer.
 How to feed and decode each model, and the conversion traps behind each build,
 are in [`docs/MODELS.md`](../docs/MODELS.md).
 
@@ -23,6 +27,19 @@ are in [`docs/MODELS.md`](../docs/MODELS.md).
 | [`ruisv/rcdl-paraformer`](https://huggingface.co/ruisv/rcdl-paraformer) | Paraformer-large Chinese speech recognition: encoder, predictor, decoder, vocabulary, CMVN | FunASR Model License (attribution) |
 | [`ruisv/rcdl-matcha-tts`](https://huggingface.co/ruisv/rcdl-matcha-tts) | Matcha-TTS zh-en acoustic model, with its embedding table, tokens and lexicon | Apache-2.0, data undisclosed |
 | [`ruisv/rcdl-vocos`](https://huggingface.co/ruisv/rcdl-vocos) | Vocos 16 kHz vocoder, paired with Matcha | Apache-2.0 |
+| [`ruisv/rcdl-kokoro`](https://huggingface.co/ruisv/rcdl-kokoro) | Kokoro-82M v1.1-zh speech synthesis, Mandarin and English: five builds, voices, lexicons | Apache-2.0 (lexicons: MIT, BSD-2-Clause) |
+| [`ruisv/rcdl-sensevoice`](https://huggingface.co/ruisv/rcdl-sensevoice) | SenseVoice-Small multilingual speech recognition, with language, emotion and event tags | FunASR Model License (attribution) |
+| [`ruisv/rcdl-moonshine`](https://huggingface.co/ruisv/rcdl-moonshine) | Moonshine v2 streaming small, English speech recognition: encoder and decoder step | MIT |
+| [`ruisv/rcdl-campplus`](https://huggingface.co/ruisv/rcdl-campplus) | CAM++ zh-en speaker embedding | Apache-2.0 |
+| [`ruisv/rcdl-efficientat`](https://huggingface.co/ruisv/rcdl-efficientat) | EfficientAT mn10_as, 527 AudioSet sound classes | MIT (class names CC BY-SA 4.0) |
+| [`ruisv/rcdl-rf-detr`](https://huggingface.co/ruisv/rcdl-rf-detr) | RF-DETR Nano detection and RF-DETR-Seg Nano instance segmentation | Apache-2.0 |
+| [`ruisv/rcdl-d-fine`](https://huggingface.co/ruisv/rcdl-d-fine) | D-FINE Nano detection | Apache-2.0 |
+| [`ruisv/rcdl-pp-doc`](https://huggingface.co/ruisv/rcdl-pp-doc) | PP-DocLayout_plus-L and PP-DocLayout-S document layout, PP-LCNet document orientation | Apache-2.0 |
+| [`ruisv/rcdl-pe-core`](https://huggingface.co/ruisv/rcdl-pe-core) | PE-Core-S16-384 image tower, plus a COCO-80 text table for zero-shot classification | Apache-2.0 |
+| [`ruisv/rcdl-depth-anything-v2-metric`](https://huggingface.co/ruisv/rcdl-depth-anything-v2-metric) | Depth Anything V2 Metric Small, indoor and outdoor, depth in metres | Apache-2.0 |
+| [`ruisv/rcdl-lite-any-stereo`](https://huggingface.co/ruisv/rcdl-lite-any-stereo) | Lite Any Stereo V2 S stereo matching, 640×384 | MIT |
+| [`ruisv/rcdl-minifasnet`](https://huggingface.co/ruisv/rcdl-minifasnet) | MiniFASNet V2 and V1SE face liveness | Apache-2.0 |
+| [`ruisv/rcdl-edgetam`](https://huggingface.co/ruisv/rcdl-edgetam) | EdgeTAM video object tracking: five builds | Apache-2.0 |
 
 Each repo's model card lists its files, the measured speed and accuracy on the
 board, a working snippet and what to know before deploying. The card sources are
@@ -57,14 +74,14 @@ these exact names. The suffixes say which build a file is (`_fp16`, `_i8`,
 The licence on a repository is often not the licence on its weights. A checkpoint
 also inherits restrictions from the weights it was fine-tuned from and from the
 data it was trained on. The table is grouped by what you may do with the compiled
-`.rknn`. Where no upstream source answers the question, the model is not
+file (`.rknn`, or `.rnpu` for RCDL's own NPU runtime). Where no upstream source answers the question, the model is not
 published: silence is not permission.
 
-| what you may do with the `.rknn` | models | published |
+| what you may do with the compiled file | models | published |
 |---|---|---|
 | **Redistribute, including commercially** | PP-OCR v4/v5/v6 (Apache-2.0 on code and every model card) · Depth-Anything-V2 **Small** (Apache-2.0 on code and weights) · SigLIP base/16 (Apache-2.0) · XFeat (weights committed in the Apache-2.0 repo) · Real-ESRGAN Compact (BSD-3-Clause, weights released by the copyright holder) · Silero VAD v6.2.3 (MIT on code and weights) · Paraformer-large (FunASR Model License: use, modify and share, keeping the source, authors and model name) | yes |
-| **Redistribute, with attribution, not yet published** | SenseVoice-Small (FunASR Model License, as Paraformer: keep the source, authors and model name) | not yet |
-| **Redistribute, including commercially, not yet published** | Kokoro-82M v1.1-zh speech synthesis (Apache-2.0 on code and weights; its Mandarin voices from a professional dataset its owner granted, its English ones synthetic, as the model card says), with its lexicon from jieba's dictionary (MIT) and pypinyin's readings (MIT) and misaki's frontend rules (Apache-2.0), its English lexicon from misaki's US dictionaries (Apache-2.0) and the CMU Pronouncing Dictionary (BSD-2-Clause, its notice at the head of the file) and a table of readings by context drawn from public-domain books · CAM++ zh-en speaker embedding (3D-Speaker, Apache-2.0) · MiniFASNet V2 / V1SE face liveness (Silent-Face-Anti-Spoofing, Apache-2.0 on code and weights; its training data's terms are not stated) · Depth-Anything-V2 Metric **Small**, indoor and outdoor (Apache-2.0; the Base / Large metric models are non-commercial) · EfficientAT mn10_as audio tagging (MIT on code and weights; trained on AudioSet; the class names are AudioSet's ontology, CC BY-SA 4.0) · RF-DETR Nano detection and RF-DETR-Seg Nano instance segmentation (Apache-2.0 on code and weights, Roboflow; its DINOv2 backbone Apache-2.0; trained on COCO) · D-FINE Nano detection (Apache-2.0 on code and weights; trained on COCO) · PP-DocLayout_plus-L and PP-DocLayout-S document layout, PP-LCNet document orientation (Apache-2.0, PaddleOCR) · PE-Core-S16-384 image-text embedding (Apache-2.0 on code and weights, Meta) · Moonshine v2 streaming small English speech recognition (MIT; Moonshine's non-English models are under another licence) · Lite Any Stereo V2 S stereo matching (MIT on code and weights) · EdgeTAM video object tracking (Apache-2.0 on code and weights) | not yet |
+| **Redistribute, with attribution** | SenseVoice-Small (FunASR Model License, as Paraformer: keep the source, authors and model name) | yes |
+| **Redistribute, including commercially** | Kokoro-82M v1.1-zh speech synthesis (Apache-2.0 on code and weights; its Mandarin voices from a professional dataset its owner granted, its English ones synthetic, as the model card says), with its lexicon from jieba's dictionary (MIT) and pypinyin's readings (MIT) and misaki's frontend rules (Apache-2.0), its English lexicon from misaki's US dictionaries (Apache-2.0) and the CMU Pronouncing Dictionary (BSD-2-Clause, its notice at the head of the file) and a table of readings by context drawn from public-domain books · CAM++ zh-en speaker embedding (3D-Speaker, Apache-2.0) · MiniFASNet V2 / V1SE face liveness (Silent-Face-Anti-Spoofing, Apache-2.0 on code and weights; its training data's terms are not stated) · Depth-Anything-V2 Metric **Small**, indoor and outdoor (Apache-2.0; the Base / Large metric models are non-commercial) · EfficientAT mn10_as audio tagging (MIT on code and weights; trained on AudioSet; the class names are AudioSet's ontology, CC BY-SA 4.0) · RF-DETR Nano detection and RF-DETR-Seg Nano instance segmentation (Apache-2.0 on code and weights, Roboflow; its DINOv2 backbone Apache-2.0; trained on COCO) · D-FINE Nano detection (Apache-2.0 on code and weights; trained on COCO) · PP-DocLayout_plus-L and PP-DocLayout-S document layout, PP-LCNet document orientation (Apache-2.0, PaddleOCR) · PE-Core-S16-384 image-text embedding (Apache-2.0 on code and weights, Meta) · Moonshine v2 streaming small English speech recognition (MIT; Moonshine's non-English models are under another licence) · Lite Any Stereo V2 S stereo matching (MIT on code and weights) · EdgeTAM video object tracking (Apache-2.0 on code and weights) | yes, `.rnpu` |
 | **Redistributable, with one thing worth checking** | Matcha-TTS zh-en and its Vocos vocoder: the cards declare Apache-2.0, but the training data is undisclosed, and the author's earlier zh-en model was trained with a recipe built on the Baker corpus (BZNSYP, non-commercial). Check before a commercial build | yes |
 | **Redistribute under copyleft** | YOLOv8n, YOLO11n, YOLO26n and their seg / pose / obb / cls variants (Ultralytics, **AGPL-3.0**): software that ships them falls under AGPL-3.0; a closed or commercial product needs Ultralytics' Enterprise licence | yes |
 | **Not yet checked to the end** | RTMW-s (Apache-2.0, trained on a mix of datasets) · LVFace-T (MIT code and weights, trained on Glint360K, a face dataset released for research) · RTMO-s (Apache-2.0, OpenMMLab; trained on Body7, seven pose datasets whose terms differ) · RetinaFace (MIT code, trained on WIDER FACE) · ResNet-18 (ImageNet) | not yet |
@@ -75,15 +92,17 @@ Unpublished models stay convertible: the input contract and the conversion notes
 for each one are in [`docs/MODELS.md`](../docs/MODELS.md).
 
 **RCDL itself is Apache-2.0, and that does not change any of the above.** It is a
-general-purpose runtime that loads any `.rknn`; the terms in this table apply to
-the weights and the compiled files.
+general-purpose runtime that loads any `.rknn` or `.rnpu`; the terms in this table
+apply to the weights and the compiled files.
 
 ## Speech models
 
 Voice activity, Paraformer recognition and Matcha + Vocos synthesis are
-published above. SenseVoice-Small (multilingual recognition with language,
-emotion and audio-event tags) runs on the open NPU backend only (`.rnpu`) and is
-not published yet. The wake-word model is not: its licence is unresolved. How to
+published above, and so are SenseVoice-Small (multilingual recognition with
+language, emotion and audio-event tags), Moonshine (English recognition),
+Kokoro (synthesis), CAM++ (speaker embedding) and EfficientAT (sound events),
+which run on RCDL's own NPU runtime only (`.rnpu`). The wake-word model is not
+published: its licence is unresolved. How to
 build every speech graph for RK3588, the wake word included, and the four things
 a clean conversion gets wrong there, is in [`speech/`](speech/).
 

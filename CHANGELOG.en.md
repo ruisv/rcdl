@@ -8,6 +8,21 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- **Models for the own runtime on Hugging Face.** The ten existing repos now
+  carry the `.rnpu` build beside each `.rknn` (30 of them), and thirteen new repos
+  have `.rnpu` only: Kokoro speech synthesis (with its voices and Mandarin and
+  English lexicons, and the notices of the sources those come from), SenseVoice,
+  Moonshine, CAM++, EfficientAT, RF-DETR and RF-DETR-Seg, D-FINE, PP-DocLayout (L
+  and S) with PP-LCNet document orientation, PE-Core, Depth Anything V2 Metric
+  (indoor and outdoor), Lite Any Stereo V2, MiniFASNet and EdgeTAM. An `.rnpu`
+  needs nothing but RCDL and the board's NPU kernel driver.
+  `scripts/fetch_models.sh` downloads them and checks each against its SHA-256
+  (30 `.rnpu` rows, 40 files for the new models); `model_zoo/publish_hf.py` keeps
+  `.rnpu` files and the lexicons over 10 MB in LFS. Every repo has a model card in
+  English and Chinese, whose code was run unchanged on the board in a fresh
+  environment from the public channel.
+
 ## [0.3.1] - 2026-12-03
 
 ### Fixed

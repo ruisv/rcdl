@@ -6,6 +6,9 @@ RCDL 的所有重要变更都记录在这里。格式遵循 [Keep a Changelog](h
 
 ## [未发布]
 
+### 新增
+- **自研运行时的模型发布到 Hugging Face**。已有的 10 个仓库里，每个 `.rknn` 旁边都加上了对应的 `.rnpu` 构建（30 个）；另有 13 个新仓库，只有 `.rnpu`：Kokoro 语音合成（含音色和中英发音词典，词典来源的许可声明随附）、SenseVoice、Moonshine、CAM++、EfficientAT、RF-DETR 与 RF-DETR-Seg、D-FINE、PP-DocLayout（L、S）与 PP-LCNet 文档方向、PE-Core、Depth Anything V2 Metric（室内、室外）、Lite Any Stereo V2、MiniFASNet、EdgeTAM。`.rnpu` 只需要 RCDL 和板子自带的 NPU 内核驱动。`scripts/fetch_models.sh` 从 Hugging Face 下载并按 SHA-256 校验它们（`.rnpu` 行 30 条，新模型 40 个文件）；`model_zoo/publish_hf.py` 把 `.rnpu` 和大于 10 MB 的词典存进 LFS。每个仓库都有中英文 model card，其中的代码在板上用公开频道的全新环境原样跑过。
+
 ## [0.3.1] - 2026-12-03
 
 ### 修复

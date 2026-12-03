@@ -219,9 +219,12 @@ stack are in [`docs/OPEN_NPU.md`](docs/OPEN_NPU.md) and [`docs/MODELS.md`](docs/
 
 ## Models
 
-Compiled `.rknn` files, verified on the board, are published on Hugging Face and
-load as downloaded. Each repo's model card gives the measured speed and accuracy,
-a working snippet, and what to know before deploying:
+Compiled models, verified on the board, are published on Hugging Face and load as
+downloaded. The first ten repos carry both an `.rknn` (Rockchip's runtime) and an
+`.rnpu` (RCDL's own runtime) of each model; the other thirteen have only `.rnpu`,
+which needs nothing but RCDL and the board's NPU kernel driver. Each repo's model
+card gives the measured speed and accuracy, a working snippet, and what to know
+before deploying:
 
 | repo | what is in it | licence |
 |---|---|---|
@@ -235,6 +238,19 @@ a working snippet, and what to know before deploying:
 | [`ruisv/rcdl-paraformer`](https://huggingface.co/ruisv/rcdl-paraformer) | Chinese speech recognition (three stages + vocabulary + CMVN) | FunASR Model License (keep the attribution) |
 | [`ruisv/rcdl-matcha-tts`](https://huggingface.co/ruisv/rcdl-matcha-tts) | zh-en speech synthesis (acoustic model + front-end files) | Apache-2.0 (training data undisclosed) |
 | [`ruisv/rcdl-vocos`](https://huggingface.co/ruisv/rcdl-vocos) | vocoder, paired with Matcha | Apache-2.0 |
+| [`ruisv/rcdl-kokoro`](https://huggingface.co/ruisv/rcdl-kokoro) | Speech synthesis, Mandarin and English (Kokoro-82M v1.1-zh): five builds, voices, lexicons | Apache-2.0 (lexicons: MIT, BSD-2-Clause) |
+| [`ruisv/rcdl-sensevoice`](https://huggingface.co/ruisv/rcdl-sensevoice) | Multilingual speech recognition with language, emotion and event tags (SenseVoice-Small) | FunASR Model License (attribution) |
+| [`ruisv/rcdl-moonshine`](https://huggingface.co/ruisv/rcdl-moonshine) | English speech recognition (Moonshine v2 small) | MIT |
+| [`ruisv/rcdl-campplus`](https://huggingface.co/ruisv/rcdl-campplus) | Speaker embedding (CAM++ zh-en) | Apache-2.0 |
+| [`ruisv/rcdl-efficientat`](https://huggingface.co/ruisv/rcdl-efficientat) | Sound event tagging, 527 AudioSet classes (EfficientAT) | MIT (class names CC BY-SA 4.0) |
+| [`ruisv/rcdl-rf-detr`](https://huggingface.co/ruisv/rcdl-rf-detr) | DETR detection and instance segmentation (RF-DETR Nano, RF-DETR-Seg Nano) | Apache-2.0 |
+| [`ruisv/rcdl-d-fine`](https://huggingface.co/ruisv/rcdl-d-fine) | DETR detection (D-FINE Nano) | Apache-2.0 |
+| [`ruisv/rcdl-pp-doc`](https://huggingface.co/ruisv/rcdl-pp-doc) | Document layout (PP-DocLayout_plus-L, PP-DocLayout-S) and orientation (PP-LCNet) | Apache-2.0 |
+| [`ruisv/rcdl-pe-core`](https://huggingface.co/ruisv/rcdl-pe-core) | Image-text embeddings, zero-shot classification (PE-Core-S16) | Apache-2.0 |
+| [`ruisv/rcdl-depth-anything-v2-metric`](https://huggingface.co/ruisv/rcdl-depth-anything-v2-metric) | Metric depth in metres, indoor and outdoor | Apache-2.0 |
+| [`ruisv/rcdl-lite-any-stereo`](https://huggingface.co/ruisv/rcdl-lite-any-stereo) | Stereo depth (Lite Any Stereo V2 S) | MIT |
+| [`ruisv/rcdl-minifasnet`](https://huggingface.co/ruisv/rcdl-minifasnet) | Face liveness (MiniFASNet V2 + V1SE) | Apache-2.0 |
+| [`ruisv/rcdl-edgetam`](https://huggingface.co/ruisv/rcdl-edgetam) | Video object tracking (EdgeTAM): five builds | Apache-2.0 |
 
 From a checkout, `scripts/fetch_models.sh` fetches all of them into `models/` and
 checks each against its SHA-256. `HF_ENDPOINT` points it at a mirror.

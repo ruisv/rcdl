@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Populate models/ with the .rknn files the examples, tests and benchmarks use.
+# Populate models/ with the .rknn and .rnpu files the examples, tests and benchmarks use.
 #
 # Published builds come from Hugging Face (the `hf` rows below) and are checked
 # against the SHA-256 recorded here. HF_ENDPOINT points the download at a mirror.
@@ -31,33 +31,47 @@ mkdir -p "${DEST}"
 # examples and tests do not have to guess; see docs/MODELS.md for the table.
 REGISTRY=(
   "yolov8n_rk3588.rknn|hf|ruisv/rcdl-yolo|ab1ce6a515812e072e4c486e25fa4277285a78c0eae98b3555b79e92ce530d7e"
+  "yolov8n_rk3588.rnpu|hf|ruisv/rcdl-yolo|556567e9d56f82a12b9fbf089971c9a20a68beb377a50d54340a4a89a0742663"
   "yolo11n_rk3588.rknn|hf|ruisv/rcdl-yolo|2c85742eb4970c7b41ca43d5b0014d847b89540ff768a1f537deb738e1d11031"
+  "yolo11n_rk3588.rnpu|hf|ruisv/rcdl-yolo|8d21ba9fced3b7f678c78f6f529ac3937689ec693c44d9db8dfabd56c6296f0b"
   # YOLO26n: NMS-free head, and — the part that matters to the decoder — NO DFL,
   # so the box branch is 4 channels instead of 64 and postprocessing is half the
   # cost. Exported from the one2one branch (see docs/MODELS.md).
   "yolo26n_rk3588.rknn|hf|ruisv/rcdl-yolo|025d7827b1fe95d9125debc21ababb05d667562a1eecfb5d4dc3567886e3ae1b"
+  "yolo26n_rk3588.rnpu|hf|ruisv/rcdl-yolo|35c90a87e90ccdf46ac0e3a55da34651b41ede11c21f29b67243985571e9cea1"
   "yolo26n-seg_rk3588.rknn|hf|ruisv/rcdl-yolo|1567e547f9522347192b3f63b94bdd690da5903181af081677859c2a9b7f83e0"
+  "yolo26n-seg_rk3588.rnpu|hf|ruisv/rcdl-yolo|ce0027eb92eee6df676fc289389cbcffe3d7b0f9edb8f7c7a7d164fc24850ba2"
   # Pose needs the DECODER told which generation it is: YOLO26 dropped the
   # doubling in the keypoint offset (kpt_decode="cell_relative_whole").
   "yolo26n-pose_rk3588.rknn|hf|ruisv/rcdl-yolo|07259facc63d9a50b187ede0b2ed3a8588260def503fdc013e9731a7c2db74dc"
+  "yolo26n-pose_rk3588.rnpu|hf|ruisv/rcdl-yolo|937bc1fe8b5417a619a6a60cbcf31d350268a646191b643fc52b70e3b8139307"
   # OBB: YOLO26 regresses the angle in RADIANS, so decode with angle_bias=0 and
   # angle_scale=1 (the v8 default is (sigmoid-0.25)*pi). Classification: the
   # softmax is IN the graph, so pass apply_softmax=False.
   "yolo26n-obb_rk3588.rknn|hf|ruisv/rcdl-yolo|020673a13a5ff7865cc643096ea9a7b49f1bc8ff9b778ea7c7db199fe181dcd2"
+  "yolo26n-obb_rk3588.rnpu|hf|ruisv/rcdl-yolo|d79757bb23de0a9117821d1e3b5cf61427bfcfec9a08f9128db51ffa3e60392f"
   "yolo26n-cls_rk3588.rknn|hf|ruisv/rcdl-yolo|371709695f2f1dd6fccf0261054ca7c29a6a5977f8a4c869b2fde9f1fb89bc85"
+  "yolo26n-cls_rk3588.rnpu|hf|ruisv/rcdl-yolo|d9e6bf64541dc3d3169dacf233dade4d069c4359f98d282cf269df0771b3af93"
   "yolov8n-pose_rk3588.rknn|hf|ruisv/rcdl-yolo|fbc986f3762b9a62961aec95a7672534fb70aeca3edfce19140f16e5e7e267d7"
+  "yolov8n-pose_rk3588.rnpu|hf|ruisv/rcdl-yolo|d6a6393a80903f79053bfbd6853ad70fd3618d6a5987fe0ba7f8711cc971375e"
   "yolov8n-seg_rk3588.rknn|hf|ruisv/rcdl-yolo|56f08877116bc9b6446cb0e11545d9b9a4e9d6c1dbc49a026ed2eeea232ba243"
+  "yolov8n-seg_rk3588.rnpu|hf|ruisv/rcdl-yolo|b548e5b43b3ebf34706670276fa85ab530d4a9fa22be108866c6df07a18e5cbc"
   "yolov8n-obb_rk3588.rknn|hf|ruisv/rcdl-yolo|9a39bbc383dbd798b84248a51ca608c9817d9444092ad0fd91cd09e4dbab6a52"
+  "yolov8n-obb_rk3588.rnpu|hf|ruisv/rcdl-yolo|32a7fd14a821c546877b87d4cf08a56da62c54ea386148281c6c69eca799ed58"
   "ppocrv4_det_rk3588.rknn|hf|ruisv/rcdl-ppocr|339fa8840518b89f67b584b6de27c4d2983e6034b4b00d4ff67ec546a70d5dbc"
+  "ppocrv4_det_rk3588.rnpu|hf|ruisv/rcdl-ppocr|19e6bad6ffc44a35a45151e04f7f5cd1d9044afab38bf20328f708310b96d18b"
   "ppocrv4_rec_rk3588.rknn|hf|ruisv/rcdl-ppocr|842323890dcd1bb871b2b66a0e8ade617cc58832430b6fe0fbfc45dbf82532f5"
+  "ppocrv4_rec_rk3588.rnpu|hf|ruisv/rcdl-ppocr|f127ecb0443cd300d0c4583a735fc0546785064429ead55497ec27920777cb39"
   # Text-line direction (0/180). BGR in, 48x192, softmax in the graph. It goes
   # between the detector and the recogniser: a CTC model fed an upside-down line
   # reads out confident nonsense rather than failing. See docs/MODELS.md.
   "ppocr_cls_rk3588.rknn|hf|ruisv/rcdl-ppocr|77f7cc59cd9705996a5d3012f320097255f22110627d6aa898df20966fd9c741"
+  "ppocr_cls_rk3588.rnpu|hf|ruisv/rcdl-ppocr|a7a5d7c3862eb9972fe873de383c9af614cc01c6f77cdf04cc289b5eac4d7e21"
   # PP-OCRv5 mobile detection. Measures identical to the v4 detector on the
   # sample page (same boxes, same text); kept as the newer alternative and
   # pinned by a parity test.
   "ppocrv5_det_rk3588.rknn|hf|ruisv/rcdl-ppocr|96ca53204f6e5d1b991d9783861fee4276fb3df2d1e5ec14c7077a04b5cb6637"
+  "ppocrv5_det_rk3588.rnpu|hf|ruisv/rcdl-ppocr|7b983b35fb04020214de3198a7c9efbfe0173fa92f169e83b23d53c2ad902224"
   # PP-OCRv5 server recognition, exported to emit LOGITS: the 18385-way softmax
   # is the one op that does not survive this runtime's f16 path (it comes back
   # summing to 0.64-1.00 per step with no peak, where the simulator peaks at
@@ -65,6 +79,7 @@ REGISTRY=(
   # feed it RAW 0..255 — input_scale=1, input_shift=0. Reads the sample page at
   # mean 0.928 against the v4 build's 0.661. See docs/MODELS.md.
   "ppocrv5_server_rec_logits_rk3588.rknn|hf|ruisv/rcdl-ppocr|d8c20d0a810dbbc2bcb3607ff632bb37ab289bb025ed0117105d71a0cf6c3791"
+  "ppocrv5_server_rec_logits_rk3588.rnpu|hf|ruisv/rcdl-ppocr|7962a97b873471ccb49a18398888d0db5e6ee36d7adb638f24ebc4a9e32293ac"
   "ppseg_rk3588.rknn|convert|ppseg_rk3588.rknn"
   "retinaface_rk3588.rknn|convert|retinaface_rk3588.rknn"
   "resnet18_rk3588.rknn|convert|resnet18_rk3588.rknn"
@@ -72,7 +87,9 @@ REGISTRY=(
   # faster than the native 518x518 build AND closer to the fp32 reference
   # (see docs/MODELS.md). The 518 build is kept for the native-resolution case.
   "depth_anything_v2_vits_308_rk3588.rknn|hf|ruisv/rcdl-depth-anything-v2-small|57827e44f48fbfd7bffea4dad86320888397cf9e4a5ebb9b322df56598bc0f65"
+  "depth_anything_v2_vits_308_rk3588.rnpu|hf|ruisv/rcdl-depth-anything-v2-small|35dbd1a0eaec4e4749c7b414885bf9d41761efc30be02472b2cdb9bdd04cdb57"
   "depth_anything_v2_vits_rk3588.rknn|hf|ruisv/rcdl-depth-anything-v2-small|6a9609d8eaed735efb1a39c820fc7009c469eac831d6eb80aa2bd98f4f2aef55"
+  "depth_anything_v2_vits_rk3588.rnpu|hf|ruisv/rcdl-depth-anything-v2-small|812180c2deab7fc39461e9e2f004be0ccc86072f1393a4a4d8de10f9cd4acd64"
   # Person ReID appearance vectors — what ImageEmbedder/EmbeddingBank and the
   # ReID side of ByteTrack consume. 512-d, crops squashed to 128x256 (NOT
   # letterboxed); see docs/MODELS.md.
@@ -82,13 +99,16 @@ REGISTRY=(
   # float_inputs=[0] (FeatureExtractor refuses otherwise). int8 measured
   # equivalent to the float ONNX on a known-warp match test; see docs/MODELS.md.
   "xfeat_640x480_i8_rk3588.rknn|hf|ruisv/rcdl-xfeat|f8fd597764f88df158f35f57b5cc7ad3bdc5a288a32388f9aa47360e0025b884"
+  "xfeat_640x480_i8_rk3588.rnpu|hf|ruisv/rcdl-xfeat|8f7bbb9276043b46063e7a6b0347c6506a303fdbb2276e746b601c9e991a333e"
   # x4 super-resolution, 128x128 tile. The fp16 build is the default: it
   # reproduces the float model to 63 dB where int8 manages 31 and over-sharpens.
   # int8 is ~1.6x faster and stays for when that trade is worth it.
   # Both take 0..255 (bytes for int8, FLOATS still in 0..255 for fp16) — the
   # /255 is inside the model. See docs/MODELS.md.
   "realesr_general_x4v3_128_fp16_rk3588.rknn|hf|ruisv/rcdl-superres|c722ca1019031fb1c5155204f4b666d49116869a4397951cfa7ba0e9c381330e"
+  "realesr_general_x4v3_128_fp16_rk3588.rnpu|hf|ruisv/rcdl-superres|be1ed4e6758ed79c4f625920987b1e75b322c640e3920735c69e3c003776b01f"
   "realesr_general_x4v3_128_i8_rk3588.rknn|hf|ruisv/rcdl-superres|842f0a1b9fcec63f16167eb587ad44acc189488454e252156eed8d53d96e5caa"
+  "realesr_general_x4v3_128_i8_rk3588.rnpu|hf|ruisv/rcdl-superres|ee915b5a909f5d2bf1e0ac77783b83ac4fbf387ec814bcb433ff0ba6cf3ffd4e"
   # Dense optical flow, 512x384, two frames in. Built with its GridSample nodes
   # declared as a CUSTOM OPERATOR (`cstGridSample`) — librknnrt 2.3.2 implements
   # that op nowhere, and a build without the declaration segfaults inside
@@ -155,6 +175,7 @@ REGISTRY=(
   # sample page against v5's 0.928 and v4's 0.661), and it agrees with v5 on the
   # one character v4 reads differently. Needs data/ppocr_keys_v6_18710.txt.
   "ppocrv6_medium_rec_logits_rk3588.rknn|hf|ruisv/rcdl-ppocr|c0388378c2979b605d1be7df7e0259f687edd18b22850517e99715eb143910e8"
+  "ppocrv6_medium_rec_logits_rk3588.rnpu|hf|ruisv/rcdl-ppocr|af259b5d99cc495d61d5db6aeb5e8c7e37cd6edabd5dd4879be4aaffaa650623"
   # PP-OCRv6 medium detection, 480x480. Converted from the ONNX PaddleOCR
   # PUBLISHES for v6, not from its Paddle inference model: paddle2onnx aborts on
   # the v6 PIR export, and going through it is unnecessary because upstream ships
@@ -163,6 +184,7 @@ REGISTRY=(
   # are comparable; decode it with PP-OCRv6's own DB thresholds (bin 0.2,
   # box 0.45, unclip 1.4) rather than the library defaults — see docs/MODELS.md.
   "ppocrv6_medium_det_rk3588.rknn|hf|ruisv/rcdl-ppocr|e7d53a8e8deddcc8c829cd95f0fa139bb783824b1d25e004d5577781d7fda112"
+  "ppocrv6_medium_det_rk3588.rnpu|hf|ruisv/rcdl-ppocr|467f9a31ed9555a8eb272241be83f73389561dcc18f2ca81fe866514d5a602ff"
   # SigLIP base/16 — the image half of an image-text pair. The TEXT tower runs on
   # the conversion host once per label set, exactly as YOLOE's does, so what
   # reaches the board is an ordinary image encoder and zero-shot classification
@@ -170,6 +192,7 @@ REGISTRY=(
   # (every label lands within noise of every other), which is what a ViT does
   # under PTQ. See docs/MODELS.md.
   "siglip_b16_224_fp16_rk3588.rknn|hf|ruisv/rcdl-siglip-b16|65440e89b95db838e124ebb10005519bd77b4c2ba7727f7e72ba9056ae67022a"
+  "siglip_b16_224_fp16_rk3588.rnpu|hf|ruisv/rcdl-siglip-b16|4e76f26c607cd5ef9967c436d84123adee0ba3f3972ebfd0ca8a0958c25a6737"
   "siglip_b16_224_text_coco80.npy|hf|ruisv/rcdl-siglip-b16|0cf7d3aeed35708dd0140f824ac6432ce51dd0a622daadd6eff787ed10bf48e8"
   "siglip_b16_224_labels.txt|hf|ruisv/rcdl-siglip-b16|bd17f1ee35d5f3c862a4894605855abbb9dda4b0621fdb0ac4c2c8c7bb7e730a"
   # --- speech: every graph is an fp16 build (int8 breaks these networks), and
@@ -177,6 +200,7 @@ REGISTRY=(
   # Silero VAD v6.2.3: one 32 ms chunk per call, LSTM state carried between
   # calls. The graph starts at the magnitude spectrum; the STFT runs on the CPU.
   "silero_vad_16k_fp16_rk3588.rknn|hf|ruisv/rcdl-silero-vad|72e0ec28a1e2f129cec0412331b072dce103a8e58d2c74ea950d9ba6932bd403"
+  "silero_vad_16k_fp16_rk3588.rnpu|hf|ruisv/rcdl-silero-vad|61ab228971648333a2899a5273bb7ca1c2927f20d5a52e50cc9bf6c85c1dcd57"
   # Wake word (zipformer2 KWS, zh-en 3M): the streaming encoder, one 160 ms
   # chunk per call with 37 cache tensors fed back; the decoder + joiner are a
   # CPU table, and the token list is sherpa-onnx's.
@@ -187,8 +211,11 @@ REGISTRY=(
   # with CIF on the CPU between the last two; up to 24 s per utterance. The
   # token list and am.mvn (the CMVN statistics) come from the same release.
   "paraformer_encoder_fp16_rk3588.rknn|hf|ruisv/rcdl-paraformer|fa24193d3440021643fec49045286054bb1b90430f38de095a31bb74be738a87"
+  "paraformer_encoder_fp16_rk3588.rnpu|hf|ruisv/rcdl-paraformer|1a36cd8016fb135a045c56a0758a3980570db3cdef2fabd5ae69006afeb730bc"
   "paraformer_predictor_fp16_rk3588.rknn|hf|ruisv/rcdl-paraformer|eed1c2c99cbf70085875145cbb6242afb005e23eed2f3214a2f0d14302c5a9ef"
+  "paraformer_predictor_fp16_rk3588.rnpu|hf|ruisv/rcdl-paraformer|7ccf8c7716eec50c99cc5cb3d83362ed4470f9e67fae6eb9fe2b945d4cef0af0"
   "paraformer_decoder_fp16_rk3588.rknn|hf|ruisv/rcdl-paraformer|a7a62c578a7f8468c830863e20ff7d23bb478a602474b59cad5372e3ae44e50e"
+  "paraformer_decoder_fp16_rk3588.rnpu|hf|ruisv/rcdl-paraformer|19ddedff30b8b8014fbe79d283634ff26de3a71c55964b28f437fecd803143a6"
   "paraformer_tokens_8404.json|hf|ruisv/rcdl-paraformer|2b20c2b12572d682afff84ce1c8d560f67b8b32a4c1f21567411d141ed352127"
   "paraformer_am.mvn|hf|ruisv/rcdl-paraformer|29b3c740a2c0cfc6b308126d31d7f265fa2be74f3bb095cd2f143ea970896ae5"
   # SenseVoice-Small (zh / en / yue / ja / ko, with language, emotion and event
@@ -196,16 +223,16 @@ REGISTRY=(
   # 10 s), compiled from sherpa-onnx's export with --fix-input x_length=166.
   # tokens.txt is the export's; the am.mvn comes from its metadata
   # (scripts/sensevoice_mvn.py). FunASR Model License (attribution).
-  "sensevoice_small_166_fp16.rnpu|convert|sensevoice/sensevoice_small_166_fp16.rnpu"
+  "sensevoice_small_166_fp16.rnpu|hf|ruisv/rcdl-sensevoice|b19dec3ba4c7cf2e1975fb4babe82124c2928fd6f74c06a37b184218bed39727"
   # Moonshine v2 streaming small, English speech recognition (MIT): two OPEN
   # NPU BACKEND builds, fp16, from scripts/moonshine_export.py (transformers'
   # MoonshineStreaming, moonshine-ai/moonshine-streaming-small): the encoder
   # over a 10 s window (audio [1,160000] -> the decoder's cross-attention keys
   # and values) and one decoder step (128 tokens of cache); the tokens as a
   # JSON array. MoonshineAsr.
-  "moonshine_s_enc_10s_fp16.rnpu|convert|moonshine/moonshine_s_enc_10s_fp16.rnpu"
-  "moonshine_s_step_l128_fp16.rnpu|convert|moonshine/moonshine_s_step_l128_fp16.rnpu"
-  "moonshine_s_tokens.json|convert|moonshine/moonshine_s_tokens.json"
+  "moonshine_s_enc_10s_fp16.rnpu|hf|ruisv/rcdl-moonshine|39fe5ebd1f157e43b082c56d4d6dab4ef77fd5860d01cb4f93c0697c138214b0"
+  "moonshine_s_step_l128_fp16.rnpu|hf|ruisv/rcdl-moonshine|62c64699c73528c5c35459025c0672552be93b5f47f0c6ff86bb8d2ab5090e36"
+  "moonshine_s_tokens.json|hf|ruisv/rcdl-moonshine|bdd04446cc657b88d41eb0fa7b43262bba749e9dd0d9a59b1094b9d9e83b98fe"
   # Kokoro-82M v1.1-zh, Mandarin speech synthesis (Apache-2.0): five OPEN NPU
   # BACKEND builds, fp16, from scripts/kokoro_export.py (the text side for 128
   # symbols; pitch/energy and the decoder for 256 and 512 frames, --frames),
@@ -214,72 +241,72 @@ REGISTRY=(
   # (Mandarin: jieba's dictionary and pypinyin's readings, MIT; English, --en
   # --cmudict --context: misaki's US dictionaries, Apache-2.0, CMUdict,
   # BSD-2-Clause, and readings by context from ten public-domain books). KokoroTts.
-  "kokoro_text_l128_fp16.rnpu|convert|kokoro/kokoro_text_l128_fp16.rnpu"
-  "kokoro_f0n_t256_fp16.rnpu|convert|kokoro/kokoro_f0n_t256_fp16.rnpu"
-  "kokoro_f0n_t512_fp16.rnpu|convert|kokoro/kokoro_f0n_t512_fp16.rnpu"
-  "kokoro_dec_t256_fp16.rnpu|convert|kokoro/kokoro_dec_t256_fp16.rnpu"
-  "kokoro_dec_t512_fp16.rnpu|convert|kokoro/kokoro_dec_t512_fp16.rnpu"
-  "kokoro_source.npy|convert|kokoro/kokoro_source.npy"
-  "kokoro_tokens.json|convert|kokoro/kokoro_tokens.json"
-  "kokoro_lexicon_zh.txt|convert|kokoro/kokoro_lexicon_zh.txt"
-  "kokoro_lexicon_en.txt|convert|kokoro/kokoro_lexicon_en.txt"
-  "kokoro_voice_zf_001.npy|convert|kokoro/kokoro_voice_zf_001.npy"
-  "kokoro_voice_zm_010.npy|convert|kokoro/kokoro_voice_zm_010.npy"
-  "kokoro_voice_af_maple.npy|convert|kokoro/kokoro_voice_af_maple.npy"
-  "sensevoice_tokens.txt|convert|sensevoice/sensevoice_tokens.txt"
-  "sensevoice_am.mvn|convert|sensevoice/sensevoice_am.mvn"
+  "kokoro_text_l128_fp16.rnpu|hf|ruisv/rcdl-kokoro|9ce6d65b80acd57c218c4ba232de44e4cf9f83c9d4dfe0651304c89ec20b8864"
+  "kokoro_f0n_t256_fp16.rnpu|hf|ruisv/rcdl-kokoro|e487fd17f67403f1e0b22e3be2802b11b719edce886725bbb0afee564990b80b"
+  "kokoro_f0n_t512_fp16.rnpu|hf|ruisv/rcdl-kokoro|a80216741e4bbe7ae4d10250c89ab6236c95689ea2d0366aeb55cd7dda2b69f3"
+  "kokoro_dec_t256_fp16.rnpu|hf|ruisv/rcdl-kokoro|8bdadcdeec2980e06e777eee97fec4a66402734a0e9a838fc9e7fe882cbcccfb"
+  "kokoro_dec_t512_fp16.rnpu|hf|ruisv/rcdl-kokoro|4cdc89c7a5aff6bb0a3eafcd584dd66fe18c6a5af72bd633948f78dab615197e"
+  "kokoro_source.npy|hf|ruisv/rcdl-kokoro|ccada83ca99305c8671404cfc79818593c3a6029c90243e337b2ba4ec75a660b"
+  "kokoro_tokens.json|hf|ruisv/rcdl-kokoro|2f25d661cd366452640672f588e119c68a3fbcb7896606b5b3df53fa9e3011f1"
+  "kokoro_lexicon_zh.txt|hf|ruisv/rcdl-kokoro|0984f942c4d9567149b2baa09f86c7cdbad8b339f667d2e99826ef693f24771f"
+  "kokoro_lexicon_en.txt|hf|ruisv/rcdl-kokoro|887cdf19041d4cfd56771a73d9b62f4194689542b6486f4c0447171bd5518a54"
+  "kokoro_voice_zf_001.npy|hf|ruisv/rcdl-kokoro|85189f1c41bba2bccb4535685b6d121bb9645fafc1644a09de00d63165b6143a"
+  "kokoro_voice_zm_010.npy|hf|ruisv/rcdl-kokoro|9630602a11215a86a15eeed0e7284a08793234474e2d2b8318681852f5aec133"
+  "kokoro_voice_af_maple.npy|hf|ruisv/rcdl-kokoro|44ed3dd43264deb473f89faa3314b489417d130ee59cea6b301b233682efa528"
+  "sensevoice_tokens.txt|hf|ruisv/rcdl-sensevoice|f449eb28dc567533d7fa59be34e2abca8784f771850c78a47fb731a31429a1dc"
+  "sensevoice_am.mvn|hf|ruisv/rcdl-sensevoice|39af3ee01fbee3dadda70680077fc336ab7a3f9fec6a476e66ab2d54253fb306"
   # CAM++ zh-en speaker embedding (3D-Speaker, Apache-2.0; sherpa-onnx's export):
   # an OPEN NPU BACKEND build, fp16, 300 frames (3 s) -> 192-d. SpeakerEmbedder.
-  "campplus_zh_en_300_fp16.rnpu|convert|speaker/campplus_zh_en_300_fp16.rnpu"
+  "campplus_zh_en_300_fp16.rnpu|hf|ruisv/rcdl-campplus|03579a7fcf57b3408e9318c716d31336e558f67e19d5bf12ca2940ba38cfefc6"
   # MiniFASNet face liveness (Silent-Face-Anti-Spoofing, Apache-2.0): two OPEN NPU
   # BACKEND builds, fp16, 80x80 BGR -> 3 class probabilities (1: live). V2 sees
   # the face box widened 2.7x, V1SE 4.0x; FaceLiveness averages them.
-  "minifasnet_v2_80_fp16.rnpu|convert|liveness/minifasnet_v2_80_fp16.rnpu"
-  "minifasnet_v1se_80_fp16.rnpu|convert|liveness/minifasnet_v1se_80_fp16.rnpu"
+  "minifasnet_v2_80_fp16.rnpu|hf|ruisv/rcdl-minifasnet|da1444041214ab51c8d7780611a0f6ea1ab5359ed2dedd3eac5af378b6dd25dc"
+  "minifasnet_v1se_80_fp16.rnpu|hf|ruisv/rcdl-minifasnet|04610fc4b876ea6726a5663d84483b2e0eb472e6b87c6b3bf3f70e539b87c7aa"
   # Depth Anything V2 Metric Small (Apache-2.0, Small only): depth in METRES, an
   # OPEN NPU BACKEND build, fp16, 518. Indoor (Hypersim, up to 20 m) and outdoor
   # (Virtual KITTI, up to 80 m). DepthEstimator with normalize=False.
-  "depth_anything_v2_metric_indoor_vits_518_fp16.rnpu|convert|depth/depth_anything_v2_metric_indoor_vits_518_fp16.rnpu"
-  "depth_anything_v2_metric_outdoor_vits_518_fp16.rnpu|convert|depth/depth_anything_v2_metric_outdoor_vits_518_fp16.rnpu"
+  "depth_anything_v2_metric_indoor_vits_518_fp16.rnpu|hf|ruisv/rcdl-depth-anything-v2-metric|7f9d949786bdbebd3e17c577c5646bca194d39197079d48e0808332f1eb16e08"
+  "depth_anything_v2_metric_outdoor_vits_518_fp16.rnpu|hf|ruisv/rcdl-depth-anything-v2-metric|ac7b6165443ef27e5f0d2fa4b4a6a05a2d3b0922db57f5a407f225336f1c52be"
   # Lite Any Stereo V2 S (MIT, code and weights): a rectified pair -> the left
   # image's disparity. An OPEN NPU BACKEND build, fp16, two 640x384 RGB inputs,
   # from scripts/las2_export.py, compiled with --input-type u8,u8 --legal all.
   # StereoMatcher.
-  "las2_s_640x384_fp16.rnpu|convert|stereo/las2_s_640x384_fp16.rnpu"
+  "las2_s_640x384_fp16.rnpu|hf|ruisv/rcdl-lite-any-stereo|0c247cc9da20727cd753354a7b9fd85f84438e77e5dc9a34f5efef51a7622dfd"
   # EdgeTAM (Apache-2.0, code and weights): video object tracking from a click
   # or a box. Five OPEN NPU BACKEND builds, fp16, from scripts/edgetam_export.py:
   # the frame encoder (1024x1024 RGB), the memory attention, the mask decoder
   # with 2 and with 3 prompt points, the memory encoder. VideoObjectTracker.
-  "edgetam_enc_1024_fp16.rnpu|convert|edgetam/edgetam_enc_1024_fp16.rnpu"
-  "edgetam_memattn_1024_fp16.rnpu|convert|edgetam/edgetam_memattn_1024_fp16.rnpu"
-  "edgetam_dec_p2_fp16.rnpu|convert|edgetam/edgetam_dec_p2_fp16.rnpu"
-  "edgetam_dec_p3_fp16.rnpu|convert|edgetam/edgetam_dec_p3_fp16.rnpu"
-  "edgetam_memenc_1024_fp16.rnpu|convert|edgetam/edgetam_memenc_1024_fp16.rnpu"
+  "edgetam_enc_1024_fp16.rnpu|hf|ruisv/rcdl-edgetam|9013b4fdb22ed39b0262983cd6e12b5569f18b5fb950af0efd4638b90de89035"
+  "edgetam_memattn_1024_fp16.rnpu|hf|ruisv/rcdl-edgetam|b912311daee3d0cffd6dd1c1086fcab689226242db63ee80a8343c4b61beaf17"
+  "edgetam_dec_p2_fp16.rnpu|hf|ruisv/rcdl-edgetam|2a008593918c2c4c4750abd709af84046095affb2e5aea2312b3fe98d089f34f"
+  "edgetam_dec_p3_fp16.rnpu|hf|ruisv/rcdl-edgetam|031dc772bf89620bba25d8f04dc402ec079148569f901a910960d660712c33da"
+  "edgetam_memenc_1024_fp16.rnpu|hf|ruisv/rcdl-edgetam|9ddb62865b972ad0162aca3d5da1f98e37036e7d2d96192ab4823fa6f6fb95f7"
   # EfficientAT mn10_as audio tagging (MIT; AudioSet's 527 classes): an OPEN NPU
   # BACKEND build, fp16, [1,1,128,1000] log-mel (10 s at 32 kHz) -> sigmoid
   # probabilities. The labels are AudioSet's class_labels_indices.csv
   # (the ontology is CC BY-SA 4.0). AudioTagger.
-  "efficientat_mn10_as_1000_fp16.rnpu|convert|audio_tag/efficientat_mn10_as_1000_fp16.rnpu"
-  "audioset_labels.csv|convert|audio_tag/audioset_labels.csv"
+  "efficientat_mn10_as_1000_fp16.rnpu|hf|ruisv/rcdl-efficientat|1dcfffc45ba1e5f57b04b8f8bb34df27866c3abb5465c972cd3020f356d92a26"
+  "audioset_labels.csv|hf|ruisv/rcdl-efficientat|cdd1049833c4b86127c2773ac0d14a2754b6a6d0d1798002ed5c66e699708429"
   # RF-DETR Nano detection (Apache-2.0, Roboflow; COCO's 91 category ids):
   # an OPEN NPU BACKEND build, fp16, 384x384 u8 rgb stretched (no letterbox),
   # ImageNet mean / std in the build -> boxes [1,300,4] (cx, cy, w, h in 0..1)
   # + logits [1,300,91]. Exported with the rfdetr package's
   # RFDETRNano().export(opset_version=17). DetrDetector.
-  "rfdetr_nano_384_fp16.rnpu|convert|detr/rfdetr_nano_384_fp16.rnpu"
+  "rfdetr_nano_384_fp16.rnpu|hf|ruisv/rcdl-rf-detr|ac6abf41ef4fd5327ee00c4b91408647e56aeafb304580446d097b98b3194dc4"
   # D-FINE Nano detection (Apache-2.0; COCO's 80 classes as contiguous indices):
   # an OPEN NPU BACKEND build, fp16, 640x640 u8 rgb stretched, x / 255 in the
   # build -> boxes [1,300,4] (cx, cy, w, h in 0..1) + logits [1,300,80].
   # Exported from transformers' DFineForObjectDetection
   # (ustc-community/dfine-nano-coco), opset 17, (pred_boxes, logits).
   # DetrDetector with coco_category_ids=False.
-  "dfine_n_640_fp16.rnpu|convert|detr/dfine_n_640_fp16.rnpu"
+  "dfine_n_640_fp16.rnpu|hf|ruisv/rcdl-d-fine|240b4873a14403b142f24ac8ff24e3b3b8f54f00cbee4f3faf3c7d4ebedac5c9"
   # RF-DETR-Seg Nano instance segmentation (Apache-2.0, Roboflow): an OPEN NPU
   # BACKEND build, fp16, 312x312 u8 rgb stretched, ImageNet mean / std in the
   # build -> boxes [1,100,4], logits [1,100,91] (COCO category ids), mask
   # logits [1,100,78,78]. RFDETRSegNano().export(opset_version=17).
   # DetrSegmenter.
-  "rfdetr_seg_nano_312_fp16.rnpu|convert|detr/rfdetr_seg_nano_312_fp16.rnpu"
+  "rfdetr_seg_nano_312_fp16.rnpu|hf|ruisv/rcdl-rf-detr|dfdd9d0400f32dba60ce49521b4abc9413915e5833b1da1efdeb69fad3b3c506"
   # PP-DocLayout_plus-L document layout (Apache-2.0, PaddleOCR; RT-DETR-L, 20
   # classes: data/pp_doclayout_plus_l_labels.txt): an OPEN NPU BACKEND build,
   # fp16, 800x800 u8 rgb stretched, x / 255 in the build. From the published
@@ -287,7 +314,7 @@ REGISTRY=(
   # post-processing: --inputs image --outputs
   # p2o.pd_op.slice.85.0,p2o.pd_op.slice.86.0 -> boxes [1,300,4] + logits
   # [1,300,20]. DetrDetector with coco_category_ids=False.
-  "pp_doclayout_plus_l_800_fp16.rnpu|convert|layout/pp_doclayout_plus_l_800_fp16.rnpu"
+  "pp_doclayout_plus_l_800_fp16.rnpu|hf|ruisv/rcdl-pp-doc|5dc6a0cc95c60733c8da5ab73e809512f5c5f5d9de20eb54a72c20f0296f12e2"
   # PP-DocLayout-S document layout (Apache-2.0, PaddleOCR; PicoDet-S, 23
   # classes: data/pp_doclayout_s_labels.txt): an OPEN NPU BACKEND build, fp16,
   # 480x480 u8 rgb stretched, ImageNet mean / std in the build. paddle2onnx
@@ -295,7 +322,7 @@ REGISTRY=(
   # cut before its NMS: --inputs image --outputs
   # p2o.pd_op.multiply.10.0,p2o.pd_op.concat.4.0 -> boxes [1,4789,4] (x1, y1,
   # x2, y2 in input pixels) + scores [1,23,4789]. BoxScoreDetector.
-  "pp_doclayout_s_480_fp16.rnpu|convert|layout/pp_doclayout_s_480_fp16.rnpu"
+  "pp_doclayout_s_480_fp16.rnpu|hf|ruisv/rcdl-pp-doc|50d30a50136bfee5656f21d99394e2a3b3a1697016f955f343b012dc3cbb1730"
   # RTMO-s multi-person pose (Apache-2.0, OpenMMLab; body7, 17 COCO joints):
   # two OPEN NPU BACKEND builds, fp16, around an NMS on the CPU. From
   # mmdeploy's end2end.onnx of rtmo-s_8xb32-600e_body7-640x640 (batch fixed to
@@ -311,7 +338,7 @@ REGISTRY=(
   # crop), ImageNet mean / std in the build, softmax in the graph -> [1,4]:
   # class k is a page turned k x 90 degrees clockwise. paddle2onnx (opset 16)
   # of the published inference model. classifier(apply_softmax=False).
-  "pp_lcnet_doc_ori_224_fp16.rnpu|convert|doc_ori/pp_lcnet_doc_ori_224_fp16.rnpu"
+  "pp_lcnet_doc_ori_224_fp16.rnpu|hf|ruisv/rcdl-pp-doc|bfbeebb4ca82631aad2582a7fa69d83f8bdb7677197ff0d43c1b960c59ab51c4"
   # LVFace-T face recognition (bytedance, MIT code and weights; trained on
   # Glint360K): an OPEN NPU BACKEND build, fp16, 112x112 u8 rgb five-point
   # aligned (the ArcFace template), (x - 127.5) / 127.5 in the build -> [1,512].
@@ -325,22 +352,25 @@ REGISTRY=(
   # .visual, opset 17). The text table: its text tower's unit vectors of
   # "a photo of a <name>." over the 80 COCO names of the labels file, the
   # SigLIP table's. embedder().
-  "pe_core_s16_384_fp16.rnpu|convert|embedding/pe_core_s16_384_fp16.rnpu"
-  "pe_core_s16_384_text_coco80.npy|convert|embedding/pe_core_s16_384_text_coco80.npy"
-  "pe_core_s16_384_labels.txt|convert|embedding/pe_core_s16_384_labels.txt"
+  "pe_core_s16_384_fp16.rnpu|hf|ruisv/rcdl-pe-core|a58a995e5bb5e501f4bf4884ed319ab206d47315d85157e3ee3ab7a0680d88f0"
+  "pe_core_s16_384_text_coco80.npy|hf|ruisv/rcdl-pe-core|d526860a43127e65d587a175bac933d6fc94f8346677dc7ca6eda6ee2e3aed47"
+  "pe_core_s16_384_labels.txt|hf|ruisv/rcdl-pe-core|bd17f1ee35d5f3c862a4894605855abbb9dda4b0621fdb0ac4c2c8c7bb7e730a"
   "rtmo_s_dense_640_fp16.rnpu|convert|pose/rtmo_s_dense_640_fp16.rnpu"
   "rtmo_s_dcc_8_fp16.rnpu|convert|pose/rtmo_s_dcc_8_fp16.rnpu"
   # Matcha-TTS (zh-en) acoustic model: encoder + duration predictor (128
   # tokens) and the flow-matching decoder (512 frames). The embedding lookup is
   # a CPU table; tokens.txt and lexicon.txt are sherpa-onnx's, unchanged.
   "matcha_zh_en_enc_l128_fp16_rk3588.rknn|hf|ruisv/rcdl-matcha-tts|4f5c54ddb072fe75eb31f2e353f9cdc7fb1b2d39cd2f90c793b4545937da6428"
+  "matcha_zh_en_enc_l128_fp16_rk3588.rnpu|hf|ruisv/rcdl-matcha-tts|23a0ed5d30b803a9f0d8398ed23cbc89fcd80a03fe2e502364f9b704642dd561"
   "matcha_zh_en_dec_t512_fp16_rk3588.rknn|hf|ruisv/rcdl-matcha-tts|61ccf0521a39c080ffae1dcc5c9a8615b263e1395db95f6a249b531445ecad25"
+  "matcha_zh_en_dec_t512_fp16_rk3588.rnpu|hf|ruisv/rcdl-matcha-tts|717ef9185138f1aec53247848d6360311720e59b6bf7a4aae770c7414c0e4e77"
   "matcha_zh_en_embedding.npy|hf|ruisv/rcdl-matcha-tts|9182b7072805adf33d8b4b893f16e196ff746f3c77b09d229849f3ce66c73ed0"
   "matcha_zh_en_tokens.txt|hf|ruisv/rcdl-matcha-tts|77fee8e5e5dd96b3547119e6159292c648e99e065c54c97777722e3ce710b9a4"
   "matcha_zh_en_lexicon.txt|hf|ruisv/rcdl-matcha-tts|599efdcdaff4df2a123ce988c2cb90abcd59b919ef609ce36eb587d68b7ca2c0"
   # Vocos 16 kHz vocoder: 256 mel frames in, log-magnitude + raw phase out;
   # exp/cos/sin and the inverse STFT run on the CPU.
   "vocos_16k_t256_fp16_rk3588.rknn|hf|ruisv/rcdl-vocos|c59eb3d008514ccfab1d05b303095fa322795977694766cd7bd0965c3e512a98"
+  "vocos_16k_t256_fp16_rk3588.rnpu|hf|ruisv/rcdl-vocos|40951ca8f98de3c73b694cd165a31d8be30c1be131d7970cfe49c7b560267ee6"
 )
 
 if [ "${1:-}" = "--list" ]; then
@@ -410,4 +440,4 @@ for entry in "${REGISTRY[@]}"; do
       fi ;;
   esac
 done
-echo ">> models/: $(ls -1 "${DEST}"/*.rknn 2>/dev/null | wc -l | tr -d ' ') staged, ${missing} missing"
+echo ">> models/: $(ls -1 "${DEST}"/*.rknn "${DEST}"/*.rnpu 2>/dev/null | wc -l | tr -d ' ') models staged, ${missing} missing"

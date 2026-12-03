@@ -197,7 +197,7 @@ target_link_libraries(app PRIVATE rcdl::rcdl)
 
 ## 模型
 
-编译好、在板上验证过的 `.rknn` 发布在 Hugging Face，下载即可加载。每个仓库的 model card 写明了实测速度和精度、可运行的示例，以及部署前要知道的事：
+编译好、在板上验证过的模型发布在 Hugging Face，下载即可加载：前 10 个仓库同时有 `.rknn`（官方运行时）和 `.rnpu`（自研运行时），后 13 个只有 `.rnpu`，只需要 RCDL 和板子自带的 NPU 内核驱动。每个仓库的 model card 写明了实测速度和精度、可运行的示例，以及部署前要知道的事：
 
 | 仓库 | 内容 | 许可证 |
 |---|---|---|
@@ -211,6 +211,19 @@ target_link_libraries(app PRIVATE rcdl::rcdl)
 | [`ruisv/rcdl-paraformer`](https://huggingface.co/ruisv/rcdl-paraformer) | 中文语音识别（三段 + 词表 + CMVN） | FunASR 模型协议（保留署名） |
 | [`ruisv/rcdl-matcha-tts`](https://huggingface.co/ruisv/rcdl-matcha-tts) | 中英语音合成（声学模型 + 文本前端文件） | Apache-2.0（训练数据未公开） |
 | [`ruisv/rcdl-vocos`](https://huggingface.co/ruisv/rcdl-vocos) | 声码器，和 Matcha 配套 | Apache-2.0 |
+| [`ruisv/rcdl-kokoro`](https://huggingface.co/ruisv/rcdl-kokoro) | 中英文语音合成（Kokoro-82M v1.1-zh）：五个构建、音色和发音词典 | Apache-2.0（词典：MIT、BSD-2-Clause） |
+| [`ruisv/rcdl-sensevoice`](https://huggingface.co/ruisv/rcdl-sensevoice) | 多语种语音识别（SenseVoice-Small），带语种、情感、事件标签 | FunASR 模型协议（保留署名） |
+| [`ruisv/rcdl-moonshine`](https://huggingface.co/ruisv/rcdl-moonshine) | 英文语音识别（Moonshine v2 small） | MIT |
+| [`ruisv/rcdl-campplus`](https://huggingface.co/ruisv/rcdl-campplus) | 说话人识别（CAM++ 中英） | Apache-2.0 |
+| [`ruisv/rcdl-efficientat`](https://huggingface.co/ruisv/rcdl-efficientat) | 声音事件识别（EfficientAT，AudioSet 527 类） | MIT（类名 CC BY-SA 4.0） |
+| [`ruisv/rcdl-rf-detr`](https://huggingface.co/ruisv/rcdl-rf-detr) | DETR 检测与实例分割（RF-DETR Nano、RF-DETR-Seg Nano） | Apache-2.0 |
+| [`ruisv/rcdl-d-fine`](https://huggingface.co/ruisv/rcdl-d-fine) | DETR 检测（D-FINE Nano） | Apache-2.0 |
+| [`ruisv/rcdl-pp-doc`](https://huggingface.co/ruisv/rcdl-pp-doc) | 文档版面分析（PP-DocLayout_plus-L、PP-DocLayout-S）与文档方向（PP-LCNet） | Apache-2.0 |
+| [`ruisv/rcdl-pe-core`](https://huggingface.co/ruisv/rcdl-pe-core) | 图文向量、零样本分类（PE-Core-S16） | Apache-2.0 |
+| [`ruisv/rcdl-depth-anything-v2-metric`](https://huggingface.co/ruisv/rcdl-depth-anything-v2-metric) | 度量深度（米），室内 / 室外 | Apache-2.0 |
+| [`ruisv/rcdl-lite-any-stereo`](https://huggingface.co/ruisv/rcdl-lite-any-stereo) | 双目深度（Lite Any Stereo V2 S） | MIT |
+| [`ruisv/rcdl-minifasnet`](https://huggingface.co/ruisv/rcdl-minifasnet) | 人脸活体（MiniFASNet V2 + V1SE） | Apache-2.0 |
+| [`ruisv/rcdl-edgetam`](https://huggingface.co/ruisv/rcdl-edgetam) | 视频目标跟踪（EdgeTAM）：五个构建 | Apache-2.0 |
 
 在源码仓库里，`scripts/fetch_models.sh` 一条命令把它们全部拉到 `models/`，并逐个校验 SHA-256。国内网络可以先 `export HF_ENDPOINT=https://hf-mirror.com`。
 

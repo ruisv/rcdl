@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Publish prebuilt models to Hugging Face, then prove every byte arrived.
+"""Publish prebuilt models (.rknn and .rnpu) to Hugging Face, then prove every byte arrived.
 
 The files to publish, the repo each belongs to and its SHA-256 all come from
 the registry in scripts/fetch_models.sh, the same table users fetch from, so
@@ -48,10 +48,16 @@ EXTRA = {
     "rcdl-ppocr": ["data/ppocr_keys_v1_6625.txt",
                    "data/ppocr_keys_v5_18385.txt",
                    "data/ppocr_keys_v6_18710.txt"],
+    "rcdl-pp-doc": ["data/pp_doclayout_plus_l_labels.txt",
+                    "data/pp_doclayout_s_labels.txt"],
+    "rcdl-kokoro": ["model_zoo/hf/rcdl-kokoro/THIRD_PARTY_NOTICES.md"],
 }
 
-# .rknn is not in Hugging Face's default LFS patterns.
-LFS_LINE = "*.rknn filter=lfs diff=lfs merge=lfs -text"
+# Neither .rknn nor .rnpu is in Hugging Face's default LFS patterns, and a
+# plain-git file over 10 MB is refused (Kokoro's lexicons are text).
+LFS_LINES = ["*.rknn filter=lfs diff=lfs merge=lfs -text",
+             "*.rnpu filter=lfs diff=lfs merge=lfs -text",
+             "kokoro_lexicon_*.txt filter=lfs diff=lfs merge=lfs -text"]
 
 ENTRY = re.compile(r'^\s*"([^"|]+)\|hf\|([^"|]+)\|([0-9a-f]{64})"\s*$')
 
@@ -124,11 +130,12 @@ def ensure_lfs_rule(api, repo: str) -> None:
             text = Path(p).read_text()
     except EntryNotFoundError:
         text = ""
-    if LFS_LINE in text:
+    missing = [line for line in LFS_LINES if line not in text]
+    if not missing:
         return
-    text = text.rstrip("\n") + ("\n" if text else "") + LFS_LINE + "\n"
+    text = text.rstrip("\n") + ("\n" if text else "") + "\n".join(missing) + "\n"
     api.upload_file(path_or_fileobj=text.encode(), path_in_repo=".gitattributes",
-                    repo_id=repo, commit_message="Store .rknn files in LFS")
+                    repo_id=repo, commit_message="Store model files in LFS")
 
 
 def publish(api, repo: str, files, upload: bool) -> bool:
