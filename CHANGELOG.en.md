@@ -1,5 +1,7 @@
 # Changelog
 
+[中文](CHANGELOG.md)
+
 All notable changes to RCDL are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres
 to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
@@ -7,6 +9,30 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Added
+- **Guides to the own NPU stack, in English and Chinese.**
+  `docs/NPU_COMPILER.md` (the compiler and quantizer: every option, the
+  quantization methods, mixed precision, verification, worked examples),
+  `docs/NPU_RUNTIME.md` (the runtime: architecture, the `.rnpu` file format,
+  using it from C++ and Python, environment variables, debugging) and
+  `docs/NPU_DRIVER.md` (the kernel driver), each with a `.zh.md` Chinese
+  version; `docs/OPEN_NPU.md` is the overview, also in Chinese
+  (`OPEN_NPU.zh.md`). The READMEs list the three parts.
+- **The NPU kernel driver, open: `kernel/rknpu-rcdl`** (GPL-2.0). Rockchip's
+  rknpu 0.9.8 source with RCDL's fixes, as a module (`rknpu_rcdl.ko`) that
+  takes the NPU over from the driver the board booted with and gives it back
+  (`npu-swap.sh take` / `back`); RCDL's runtime and librknnrt run on it
+  unchanged. Built without the vendor's devfreq, it now sets the NPU's SRAM
+  read margin and clock again at every power-up itself, so the NPU powers
+  off when idle as with the vendor driver (before, the first job after a
+  real power-down could take a board down, and the module kept the NPU on).
+  Also: a hand-over that leaves no leaked power reference (taken only from an
+  idle driver, powered off before it is given back), job timeouts compared
+  in the right unit, IOVA allocation that flushes the cache of freed ranges
+  instead of running dry. Verified on an RK3588S board (6.1.118, driver built
+  in) and an RK3588 board (6.1.141, driver as a module): every build's
+  outputs bit-identical to the vendor driver's, 722 and 531 power-ups each
+  followed by a correct job, the test suites on both runtimes as under the
+  vendor driver. Guide: `docs/NPU_DRIVER.md` (Chinese: `NPU_DRIVER.zh.md`).
 - **Speech synthesis: `KokoroTts`** (Kokoro-82M v1.1-zh, Apache-2.0) on the
   open NPU backend in fp16: Mandarin or English text in, 24 kHz speech out, in any of
   the model's voices (`scripts/kokoro_export.py` writes them; two Mandarin
@@ -95,7 +121,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   cube width is 13 bits). An activation by itself over such a row stays on
   the CPU: in a table every value is rounded to the output's step, which
   wav2vec2's feature encoder does not stand. With the dilated and
-  transposed convolutions below, the model zoo's MMS-TTS decoder runs in
+  transposed convolutions above, the model zoo's MMS-TTS decoder runs in
   1.5 s instead of 4.3 and its DeepLabV3 in 124 ms instead of 323 (fp16, one
   core, the same results).
 - **Open NPU backend: a group normalisation with a scale and shift made at
@@ -1147,6 +1173,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   still uses `rknn_api.h`.)
 
 ### Changed
+- **The changelog is in Chinese first.** `CHANGELOG.md` is the Chinese
+  version and `CHANGELOG.en.md` the English one; release notes carry both.
 - **Breaking (C++): RCDL's headers no longer include Rockchip's
   `rknn_api.h`, and building RCDL no longer needs it.** A model's tensors are
   described by RCDL's own `rcdl::TensorInfo` (`backend/tensor.h`), whichever
@@ -1174,6 +1202,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   The Python API is unchanged.
 
 ### Fixed
+- **`python -m rnpu.trace` on a model with a 4-D input** stopped with an
+  `AttributeError` (the input contract it shares with the compiler reads
+  `--plain-inputs`, an option it did not have); it now takes
+  `--plain-inputs` like the compiler.
 - **int8 calibration of a model that holds an `inf` by design.** RT-DETR
   fills the anchors it masks out with `inf`; the percentile and mse methods
   then failed ("range not finite") and minmax took an infinite range.

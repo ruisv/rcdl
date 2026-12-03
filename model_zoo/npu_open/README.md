@@ -1,5 +1,13 @@
 # Models for the open NPU backend
 
+> **This page documents the first compiler, `scripts/npu_compile.py`** (QDQ
+> ONNX in, `.rnpu` format 2 out, read by `rcdl::npu::Network`), kept for the
+> two models below. Its `--mean` / `--std` are in other units than the
+> current compiler's. Every model RCDL ships is now compiled by
+> `scripts/rnpu` (format 3 / 4, run through `Engine`): see
+> [docs/NPU_COMPILER.md](../../docs/NPU_COMPILER.md)
+> ([中文](../../docs/NPU_COMPILER.zh.md)).
+
 RCDL's open NPU backend (`rcdl::npu`, experimental) runs quantized networks on
 the RK3588 NPU without librknnrt. It writes the NPU's register commands itself
 and submits a whole network as one job. Its models are not `.rknn` files: they

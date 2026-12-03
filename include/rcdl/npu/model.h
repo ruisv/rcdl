@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // Open RKNPU backend: a whole model compiled from ONNX by scripts/rnpu
-// (.rnpu, format 3), run without librknnrt. The heavy operators run on the
+// (.rnpu, formats 3 and 4), run without librknnrt. The heavy operators run on the
 // NPU (int8 or fp16, as compiled), the rest on the CPU in float32, every
 // shape static. The input contract is the one rknn-toolkit2 gives a
 // converted model, so a compiled model is a drop-in for its .rknn: an image
@@ -69,9 +69,10 @@ class Model {
   /// order, one per line. Takes a model that has run (its tensors hold data);
   /// `segment` counts the NPU segments as profile() names them.
   std::string profileSegment(int segment, int iters = 15) const;
-  /// "npu: 42 nodes in 3 segments, cpu: 17 nodes (Softmax 2, ...)".
+  /// "npu: 42 ops in 3 segments, cpu: 17 nodes (Softmax 2, ...)".
   std::string summary() const;
-  /// NPU memory the model holds (tensors, weights and command buffers), bytes.
+  /// NPU memory of the buffers the model's tensors are planned into, bytes
+  /// (not its weights or command buffers).
   size_t npuBytes() const;
   /// CPU memory the intermediate CPU tensors share (the arena), bytes.
   size_t cpuArenaBytes() const;

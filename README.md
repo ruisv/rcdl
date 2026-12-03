@@ -1,7 +1,7 @@
 <h1 align="center">RCDL — RK3588 NPU 通用 AI 开发框架：视觉 + 语音</h1>
 <p align="center"><b>在 Rockchip RK3588 上，几分钟做出一个跑满硬件的视觉或语音应用。</b><br>
 统一的 C++ / Python API：VPU 硬件编解码 → RGA 硬件预处理 → NPU 推理 → 后处理，整条链路零拷贝。<br>
-<b>构建在 Rockchip 官方运行时之上，不是取代它。</b></p>
+<b>NPU 这一层是自研的：编译器、量化工具、运行时、内核驱动，全部开源；官方 <code>.rknn</code> 也能直接加载。</b></p>
 
 <p align="center">
 <a href="https://github.com/ruisv/rcdl/releases"><img src="https://img.shields.io/github/v/release/ruisv/rcdl?color=2ea44f" alt="release"></a>
@@ -28,16 +28,17 @@
 
 ## 为什么用 RCDL
 
-Rockchip 官方给的是三套互不相干的 C 库：`librknnrt`（NPU）、`librga`（2D 加速）、
+Rockchip 官方给的是三套互不相干的 C 库：`librknnrt`（NPU，闭源）、`librga`（2D 加速）、
 `MPP`（视频编解码）。把它们拼成一条不拷贝内存的流水线，再写对每个模型的后处理，
-通常要几周。RCDL 把这件事做完了：
+通常要几周。RCDL 把这件事做完了，还把 NPU 这一层换成了自己的实现：
 
+- **自研 NPU 栈，自主可控。** 从 ONNX 到上板运行，编译器、量化工具、运行时和内核驱动都是 RCDL 自己的，全部开源，不需要 librknnrt、rknn-toolkit2 或瑞芯微的头文件（[总览](docs/OPEN_NPU.zh.md)）。注册表里的每个模型都有自研栈的 `.rnpu` 构建，整套板上测试在自研栈和官方运行时上结果相同；官方的 `.rknn` 照样能加载。
 - **十行代码出结果。** `Engine` 加一个任务类，检测、分割、姿态、OCR、人脸、深度、跟踪等 18 类视觉任务开箱即用。
 - **整条语音链也在板上。** 唤醒词、端点检测、语音识别、指令匹配、语音合成，和视觉任务共用同一套 `Engine` + 任务类写法；网络在 NPU，特征提取、搜索、解码和文本前端在 CPU，不引入任何第三方库。
 - **硬件各司其职。** 模型在 NPU，缩放和色彩转换在 RGA，编解码在 VPU。CPU 只做后处理，以及硬件做不了时的回退。
 - **真正的零拷贝。** 解码帧、RGA、NPU 输入张量、编码器共用同一块 dma-buf，中间没有 `memcpy`。
 - **三个 NPU 核都用上。** 异步流水线让检测吞吐从 99 fps 到 481 fps，结果与同步版逐帧一致且保序。
-- **结果可复现。** 每个解码器都有 numpy 参考测试，板上 754 个测试覆盖完整硬件路径。RK3588 上那些文档没写的坑（RGA 的 4 GB 限制、两代 RGA 核缩放结果不一致等）已经替你踩过，见 [`docs/RGA.md`](docs/RGA.md)。
+- **结果可复现。** 每个解码器都有 numpy 参考测试，板上 866 个测试覆盖完整硬件路径，另有 490 个编译器与运行时测试。RK3588 上那些文档没写的坑（RGA 的 4 GB 限制、两代 RGA 核缩放结果不一致等）已经替你踩过，见 [`docs/RGA.md`](docs/RGA.md)。
 
 ## 安装
 
@@ -49,9 +50,9 @@ conda activate rcdl
 python -c "import rcdl; print(rcdl.__version__, rcdl.rga_version())"
 ```
 
-Python 绑定、C++ 库、`librga` 和 `rockchip-mpp` 一起装好。板子镜像需要提供内核驱动和
-NPU 运行时 `librknnrt.so`（≥ 2.3.2，Rockchip 的镜像自带在 `/usr/lib`；没有或太旧时的安装方法见
-[`docs/INSTALL.md`](docs/INSTALL.md#librknnrt)）。已经有 conda 环境的话，把 `create -n rcdl` 换成 `install` 装进当前环境；
+Python 绑定、C++ 库、`librga` 和 `rockchip-mpp` 一起装好。跑 `.rnpu` 模型（自研 NPU 栈）只需要
+板子镜像自带的 rknpu 内核驱动；跑官方 `.rknn` 模型还需要 NPU 运行时 `librknnrt.so`（≥ 2.3.2，Rockchip
+的镜像自带在 `/usr/lib`；没有或太旧时的安装方法见 [`docs/INSTALL.md`](docs/INSTALL.md#librknnrt)）。已经有 conda 环境的话，把 `create -n rcdl` 换成 `install` 装进当前环境；
 只用 C++ 的话装 `librcdl`。
 
 板子上还没有 conda，就先装一次 [Miniforge](https://github.com/conda-forge/miniforge)：
@@ -61,10 +62,12 @@ curl -LO https://github.com/conda-forge/miniforge/releases/latest/download/Minif
 bash Miniforge3-Linux-aarch64.sh -b -p ~/miniforge3 && ~/miniforge3/bin/conda init && exec "$SHELL"
 ```
 
-**支持的芯片：** RK3588 / RK3588S、RK3576、RK356x，即 Rockchip RKNPU2 运行时支持的平台。**目前只在 RK3588 / RK3588S 上做过测试**；
-在其他芯片上要用为该芯片编译的 `.rknn`（`target_platform` 不同），Hugging Face 上的预编译模型都是 RK3588 版本。
+**支持的芯片：**
+- **自研 NPU 栈（`.rnpu`）：** RK3588 / RK3588S，已在两块板子、两种 BSP 内核（6.1.118、6.1.141）上验证。
+- **官方运行时（`.rknn`）：** RKNPU2 支持的平台都能加载，包括 RK3576、RK356x，**但目前只在 RK3588 / RK3588S 上测试过**；
+  在其他芯片上要用为该芯片编译的 `.rknn`（`target_platform` 不同），Hugging Face 上的预编译模型都是 RK3588 版本。
 
-**要求：** Linux aarch64，RKNPU 驱动 ≥ 0.9.x，当前用户在 `video` 和 `render` 组里。源码构建、权限设置和常见问题见 [`docs/INSTALL.md`](docs/INSTALL.md)。
+**要求：** Linux aarch64，瑞芯微 BSP 内核（rknpu 驱动 0.9.x；主线内核的 rocket 驱动暂不支持），当前用户在 `video` 和 `render` 组里。源码构建、权限设置和常见问题见 [`docs/INSTALL.md`](docs/INSTALL.md)。
 
 ## 快速上手
 
@@ -86,6 +89,10 @@ for d in rcdl.detect(det, cv2.imread("bus.jpg")):
 ```
 
 框已经还原到原图坐标。网格、类别数、DFL、通道布局都从模型里读出来，模型不匹配会在构造时直接报错，而不是默默解出一堆垃圾。
+
+**同一个程序跑在自研 NPU 栈上：** `Engine` 也接受 `.rnpu`（`rcdl.Engine("yolov8n.rnpu")`），接口不变，
+结果与官方运行时一致。`.rnpu` 用 RCDL 自带的编译器从 ONNX 生成（[NPU_COMPILER.zh.md](docs/NPU_COMPILER.zh.md)）；
+已经用 `.rknn` 写好的程序，设 `RCDL_OPEN_NPU=1` 就会改为加载同目录下同名的 `.rnpu`。
 
 **视频进，带框视频出，帧数据全程不离开硬件**
 
@@ -132,12 +139,12 @@ target_link_libraries(app PRIVATE rcdl::rcdl)
 | 任务 | Python 入口 | 已验证的模型 |
 |---|---|---|
 | 目标检测 | `engine.detector()` | YOLOv8 · YOLO11 · YOLO26 |
-| 目标检测，DETR（无 NMS） | `engine.detr_detector()` | RF-DETR Nano · D-FINE Nano（开放 NPU 后端） |
-| 实例分割，DETR（无 NMS） | `engine.detr_segmenter()` | RF-DETR-Seg Nano（开放 NPU 后端） |
-| 文档版面分析（20 类） | `engine.detr_detector()` | PP-DocLayout_plus-L（开放 NPU 后端） |
-| 文档版面分析，快速（23 类） | `engine.box_score_detector()` | PP-DocLayout-S（开放 NPU 后端） |
-| 文档方向（0/90/180/270°） | `engine.classifier(apply_softmax=False)` | PP-LCNet doc_ori（开放 NPU 后端） |
-| 多人姿态，一阶段（17 点） | `rcdl.RtmoPoseEstimator` | RTMO-s（开放 NPU 后端，两段构建） |
+| 目标检测，DETR（无 NMS） | `engine.detr_detector()` | RF-DETR Nano · D-FINE Nano（仅自研栈） |
+| 实例分割，DETR（无 NMS） | `engine.detr_segmenter()` | RF-DETR-Seg Nano（仅自研栈） |
+| 文档版面分析（20 类） | `engine.detr_detector()` | PP-DocLayout_plus-L（仅自研栈） |
+| 文档版面分析，快速（23 类） | `engine.box_score_detector()` | PP-DocLayout-S（仅自研栈） |
+| 文档方向（0/90/180/270°） | `engine.classifier(apply_softmax=False)` | PP-LCNet doc_ori（仅自研栈） |
+| 多人姿态，一阶段（17 点） | `rcdl.RtmoPoseEstimator` | RTMO-s（仅自研栈，两段构建） |
 | 开放词表检测 / 分割 | `engine.detector()` · `engine.instance_segmenter()` | YOLOE-11s |
 | 分类 | `engine.classifier()` | ResNet-18 · YOLO26-cls |
 | 实例分割 | `engine.instance_segmenter()` | YOLOv8-seg · YOLO26-seg |
@@ -148,8 +155,8 @@ target_link_libraries(app PRIVATE rcdl::rcdl)
 | 旋转框 | `engine.obb_detector()` | YOLOv8-obb · YOLO26-obb |
 | 单目深度 | `engine.depth_estimator()` | Depth-Anything-V2-Small |
 | OCR（检测 · 方向 · 识别） | `engine.text_detector()` 等 | PP-OCRv4 · v5 · v6 |
-| 人脸检测 + 识别 | `engine.face_detector()` · `engine.face_recognizer()` | RetinaFace · ArcFace R50 · LVFace-T（MIT 权重，开放 NPU 后端） |
-| 图像 / 行人特征 | `engine.embedder()` | SigLIP · PE-Core-S16（开放 NPU 后端）· OSNet |
+| 人脸检测 + 识别 | `engine.face_detector()` · `engine.face_recognizer()` | RetinaFace · ArcFace R50 · LVFace-T（MIT 权重，仅自研栈） |
+| 图像 / 行人特征 | `engine.embedder()` | SigLIP · PE-Core-S16（仅自研栈）· OSNet |
 | 稀疏特征与匹配 | `engine.feature_extractor()` | XFeat |
 | 稠密光流 | `engine.flow_estimator()` | NeuFlow v2 |
 | ×4 超分 | `engine.upscaler()` | Real-ESRGAN Compact |
@@ -158,23 +165,25 @@ target_link_libraries(app PRIVATE rcdl::rcdl)
 | 唤醒词 | `rcdl.KeywordSpotter` | sherpa-onnx zipformer KWS（中英） |
 | 语音端点检测 | `rcdl.SileroVad` · `rcdl.VadSegmenter` | Silero VAD v6 |
 | 语音识别 | `rcdl.ParaformerAsr` | Paraformer-large（中文） |
-| 多语种语音识别（语种 / 情感 / 事件标签） | `rcdl.SenseVoiceAsr` | SenseVoice-Small（中、英、粤、日、韩；开放 NPU 后端） |
-| 英文语音识别 | `rcdl.MoonshineAsr` | Moonshine v2 small（开放 NPU 后端） |
-| 中英文语音合成（多音色，24 kHz） | `rcdl.KokoroTts` | Kokoro-82M v1.1-zh（开放 NPU 后端） |
-| 说话人识别（声纹嵌入） | `rcdl.SpeakerEmbedder` | CAM++ 中英（开放 NPU 后端） |
-| 人脸活体检测 | `rcdl.FaceLiveness` | MiniFASNet V2 + V1SE（开放 NPU 后端） |
-| 度量深度（米） | `Engine.depth_estimator(normalize=False)` | Depth Anything V2 Metric Small 室内 / 室外（开放 NPU 后端） |
-| 双目深度（视差 → 米） | `Engine.stereo_matcher()` | Lite Any Stereo V2 S（开放 NPU 后端） |
-| 视频目标跟踪（点一下或框一下，逐帧掩码） | `rcdl.VideoObjectTracker` | EdgeTAM（开放 NPU 后端） |
-| 声音事件识别（AudioSet 527 类） | `rcdl.AudioTagger` | EfficientAT mn10_as（开放 NPU 后端） |
+| 多语种语音识别（语种 / 情感 / 事件标签） | `rcdl.SenseVoiceAsr` | SenseVoice-Small（中、英、粤、日、韩；仅自研栈） |
+| 英文语音识别 | `rcdl.MoonshineAsr` | Moonshine v2 small（仅自研栈） |
+| 中英文语音合成（多音色，24 kHz） | `rcdl.KokoroTts` | Kokoro-82M v1.1-zh（仅自研栈） |
+| 说话人识别（声纹嵌入） | `rcdl.SpeakerEmbedder` | CAM++ 中英（仅自研栈） |
+| 人脸活体检测 | `rcdl.FaceLiveness` | MiniFASNet V2 + V1SE（仅自研栈） |
+| 度量深度（米） | `Engine.depth_estimator(normalize=False)` | Depth Anything V2 Metric Small 室内 / 室外（仅自研栈） |
+| 双目深度（视差 → 米） | `Engine.stereo_matcher()` | Lite Any Stereo V2 S（仅自研栈） |
+| 视频目标跟踪（点一下或框一下，逐帧掩码） | `rcdl.VideoObjectTracker` | EdgeTAM（仅自研栈） |
+| 声音事件识别（AudioSet 527 类） | `rcdl.AudioTagger` | EfficientAT mn10_as（仅自研栈） |
 | 语音指令匹配 | `rcdl.CommandMatcher` | 拼音编辑距离，纯 CPU |
 | 语音合成 | `rcdl.TextToSpeech` | Matcha-TTS 中英 + Vocos |
 
+所有模型都能在自研 NPU 栈上运行；标「仅自研栈」的只有 `.rnpu` 构建，没有 `.rknn`。
 每个任务都是「与引擎无关的纯函数解码器 + numpy 测试 + 板上测试」。C++ 里有一一对应的类，见 [`docs/CPP_API.md`](docs/CPP_API.md)。
 
 ## 性能
 
-RK3588S 实测（librknnrt 2.3.2，驱动 0.9.8），完整表格和复现方法见 [`benchmarks/RESULTS.md`](benchmarks/RESULTS.md)。
+RK3588S 实测（官方运行时 librknnrt 2.3.2，驱动 0.9.8），完整表格和复现方法见 [`benchmarks/RESULTS.md`](benchmarks/RESULTS.md)；
+自研 NPU 栈上各模型的单独计时见 [`docs/OPEN_NPU.zh.md`](docs/OPEN_NPU.zh.md) 和 [`docs/MODELS.md`](docs/MODELS.md)。
 
 | | |
 |---|---|
@@ -207,7 +216,7 @@ RK3588S 实测（librknnrt 2.3.2，驱动 0.9.8），完整表格和复现方法
 - **YOLO 系列是 Ultralytics 的 AGPL-3.0 模型。** 随软件分发或通过网络提供服务，你的软件也要遵守 AGPL-3.0；闭源或商用需要 Ultralytics 的企业授权。
 - **唤醒词模型暂不发布**：上游没有给出模型许可证，也没说训练数据。所有语音网络在 RK3588 上的构建方法和需要的改图见 [`model_zoo/speech/`](model_zoo/speech/)。
 - **其余已验证的模型为什么没有发布**（预训练权重或训练数据带来的非商用限制、上游没有写许可证）逐个写在 [`model_zoo/README.md`](model_zoo/README.md)。
-- **这些模型和你自己的模型，** 用 [rknn-toolkit2](https://github.com/airockchip/rknn-toolkit2) 在 x86 主机上从 ONNX 转换。`.rknn` 和芯片型号绑定，转换用的 toolkit 版本不能高于板上运行时的版本。Rockchip 的 [rknn_model_zoo](https://github.com/airockchip/rknn_model_zoo) 有下载脚本和转换示例，它的 YOLO 导出布局正是 RCDL 解码器读的那种。
+- **你自己的模型，** 用 RCDL 自带的编译器与量化工具直接从 ONNX 编译成 `.rnpu`，在板上或任意装了 Python 的机器上都行，不需要 rknn-toolkit2（[NPU_COMPILER.zh.md](docs/NPU_COMPILER.zh.md)）；仓库里每个 `.rnpu` 构建用的编译参数都写在 `scripts/fetch_models.sh` 里。也可以照旧用 [rknn-toolkit2](https://github.com/airockchip/rknn-toolkit2) 在 x86 主机上转成 `.rknn`：`.rknn` 和芯片型号绑定，转换用的 toolkit 版本不能高于板上运行时的版本；Rockchip 的 [rknn_model_zoo](https://github.com/airockchip/rknn_model_zoo) 有下载脚本和转换示例，它的 YOLO 导出布局正是 RCDL 解码器读的那种。
 - [`docs/MODELS.md`](docs/MODELS.md) 列出了每个已验证模型的输入格式、通道顺序、激活函数在图内还是图外，以及转换时实际踩过的坑。通道顺序和激活位置这两项从 `.rknn` 文件里读不出来，填错只会悄悄掉精度。
 
 ## 工作原理
@@ -220,7 +229,9 @@ RK3588S 实测（librknnrt 2.3.2，驱动 0.9.8），完整表格和复现方法
    │  tasks · tracks · pipeline · media · preproc · backend │
    └──────────────────────────────────────────────────────┘
                               ↓
-   librknnrt (RKNPU2)  ·  librga (im2d)  ·  librockchip_mpp (rk_mpi)
+   自研 NPU 运行时 (.rnpu) | librknnrt (.rknn)  ·  librga (im2d)  ·  librockchip_mpp (rk_mpi)
+                              ↓
+   rknpu 内核驱动（厂商的，或自研的 rknpu-rcdl）
                               ↓
         NPU ×3   ·   RGA3 ×2 + RGA2   ·   VPU（解码 / 编码 / JPEG）
 ```
@@ -228,6 +239,20 @@ RK3588S 实测（librknnrt 2.3.2，驱动 0.9.8），完整表格和复现方法
 一块 dma-buf 走完全程：VPU 把帧解码进去，RGA 按 fd 导入它，一次操作完成裁剪、缩放、NV12→RGB，
 结果直接落在 NPU 已经绑定好的输入张量里；画完框的同一块内存再交给 VPU 编码。
 CPU 需要碰缓冲区时才做 cache 同步，纯硬件路径上一次都不做。
+
+### 自研 NPU 栈
+
+NPU 这一层，RCDL 有一套完全自己的实现，全部开源，不需要瑞芯微的任何用户态软件（不用
+librknnrt、不用 rknn-toolkit2，编译也不需要瑞芯微的头文件）：
+
+| 部分 | 源码 | 文档 |
+|---|---|---|
+| 编译器与量化工具（ONNX → `.rnpu`） | `scripts/rnpu`（Apache-2.0） | [NPU_COMPILER.zh.md](docs/NPU_COMPILER.zh.md) |
+| 运行时（执行 `.rnpu`：NPU 命令流与 CPU 算子） | `src/npu`、`include/rcdl/npu`（Apache-2.0） | [NPU_RUNTIME.zh.md](docs/NPU_RUNTIME.zh.md) |
+| 内核驱动（rknpu 0.9.8 加 RCDL 的修复，可加载模块） | `kernel/rknpu-rcdl`（GPL-2.0） | [NPU_DRIVER.zh.md](docs/NPU_DRIVER.zh.md) |
+
+注册表里的每个模型都有 `.rnpu` 构建，整套板上测试在两种后端上结果相同。总览见
+[OPEN_NPU.zh.md](docs/OPEN_NPU.zh.md)。
 
 ## 文档
 
@@ -239,9 +264,12 @@ CPU 需要碰缓冲区时才做 cache 同步，纯硬件路径上一次都不做
 | [`docs/MODELS.md`](docs/MODELS.md) | 已验证模型、各模型的输入约定、转换注意事项 |
 | [`model_zoo/README.md`](model_zoo/README.md) | Hugging Face 上的预编译模型，以及每个模型的许可证能允许什么 |
 | [`docs/RGA.md`](docs/RGA.md) | RK3588 上 RGA 能做什么、不能做什么，全部带实测数据 |
-| [`docs/OPEN_NPU.md`](docs/OPEN_NPU.md) | 不依赖 librknnrt 的开放 NPU 后端（实验性）：架构、编译模型、量化、调试、实测的硬件规律 |
+| [`docs/OPEN_NPU.zh.md`](docs/OPEN_NPU.zh.md) | 自研 NPU 栈总览（实验性）：架构、编译模型、量化、调试、实测的硬件规律 |
+| [`docs/NPU_COMPILER.zh.md`](docs/NPU_COMPILER.zh.md) | 编译器与量化工具：全部选项、量化方法、混合精度、验证、完整流程 |
+| [`docs/NPU_RUNTIME.zh.md`](docs/NPU_RUNTIME.zh.md) | 运行时：架构、`.rnpu` 文件格式、C++ / Python 用法、环境变量、调试 |
+| [`docs/NPU_DRIVER.zh.md`](docs/NPU_DRIVER.zh.md) | 内核驱动 rknpu-rcdl：编译、接管与交还、参数、上电原理、排错 |
 | [`benchmarks/RESULTS.md`](benchmarks/RESULTS.md) | 各任务延迟与结果，可在你的板子上重跑 |
-| [`CHANGELOG.md`](CHANGELOG.md) | 版本记录 |
+| [`CHANGELOG.md`](CHANGELOG.md) | 版本记录（英文版：[`CHANGELOG.en.md`](CHANGELOG.en.md)） |
 
 ## 效果图库
 
@@ -287,10 +315,11 @@ D-Robotics RDK 板子上的姊妹项目：[**BCDL**](https://github.com/ruisv/bc
 
 ## 致谢
 
-- **Rockchip**：RK3588 平台、RKNPU2 运行时与 rknn-toolkit2、RGA、MPP。
+- **Rockchip**：RK3588 平台、rknpu 内核驱动（rknpu-rcdl 基于它的 GPL 源码）、RKNPU2 运行时与 rknn-toolkit2、RGA、MPP。
+- **Mesa** 的 rocket 驱动（MIT）：自研运行时的卷积分块和权重排布来自它。
 - **[BCDL](https://github.com/ruisv/bcdl)**：D-Robotics RDK 上的姊妹项目，RCDL 的上层 API 设计和后处理算法源自它。
 - Ultralytics YOLO、PaddleOCR、Depth-Anything、EdgeSAM、RTMW、XFeat、NeuFlow、Real-ESRGAN、YOLOP、SigLIP、OSNet、RetinaFace、ArcFace 等上游模型项目。
 
 ## 许可证
 
-[Apache License 2.0](LICENSE)。Rockchip 的运行时库遵循其各自的许可证；模型权重遵循各自上游的许可证，见 [`model_zoo/README.md`](model_zoo/README.md)。
+[Apache License 2.0](LICENSE)。例外：内核驱动 `kernel/rknpu-rcdl` 是 GPL-2.0（与它所基于的瑞芯微驱动一致）。Rockchip 的运行时库遵循其各自的许可证；模型权重遵循各自上游的许可证，见 [`model_zoo/README.md`](model_zoo/README.md)。

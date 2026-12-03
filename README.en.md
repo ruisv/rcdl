@@ -1,7 +1,7 @@
 <h1 align="center">RCDL — a general AI framework for the RK3588 NPU: vision + speech</h1>
 <p align="center"><b>A vision or speech application on Rockchip RK3588 in minutes, with every hardware block doing its job.</b><br>
 One C++ / Python API over VPU codecs → RGA preprocessing → NPU inference → post-processing, zero-copy end to end.<br>
-<b>Built on Rockchip's official runtimes, not a replacement for them.</b></p>
+<b>Its NPU layer is its own: compiler, quantizer, runtime and kernel driver, all open source; Rockchip's <code>.rknn</code> models load too.</b></p>
 
 <p align="center">
 <a href="https://github.com/ruisv/rcdl/releases"><img src="https://img.shields.io/github/v/release/ruisv/rcdl?color=2ea44f" alt="release"></a>
@@ -28,17 +28,19 @@ All 18 tasks are in the [gallery below](#gallery); every picture was produced on
 
 ## Why RCDL
 
-Rockchip ships three unrelated C libraries: `librknnrt` (NPU), `librga` (2-D
-acceleration) and `MPP` (video codecs). Wiring them into one pipeline that never
-copies a frame, and then getting each model's post-processing right, is usually
-weeks of work. RCDL is that work, done:
+Rockchip ships three unrelated C libraries: `librknnrt` (NPU, closed source),
+`librga` (2-D acceleration) and `MPP` (video codecs). Wiring them into one
+pipeline that never copies a frame, and then getting each model's
+post-processing right, is usually weeks of work. RCDL is that work, done, with
+an NPU layer of its own:
 
+- **An NPU stack of its own, under your control.** From ONNX to the board, the compiler, the quantizer, the runtime and the kernel driver are RCDL's, all open source; no librknnrt, rknn-toolkit2 or Rockchip header is needed ([overview](docs/OPEN_NPU.md)). Every model in the registry has an `.rnpu` build for it, and the whole board test suite gives the same results on it as on Rockchip's runtime; Rockchip's `.rknn` models still load.
 - **Ten lines to a result.** An `Engine` plus a task class. Detection, segmentation, pose, OCR, faces, depth, tracking — 18 vision tasks work out of the box.
 - **The whole voice chain is on the board too.** Wake word, voice activity, speech recognition, command matching and speech synthesis use the same `Engine` + task-class model as the vision tasks. The networks run on the NPU; feature extraction, search, decoding and the text front end run on the CPU, with no third-party library.
 - **Each block does its own job.** The model runs on the NPU, scaling and colour conversion on RGA, codecs on the VPU. The CPU does post-processing, and the fallback when the hardware cannot.
 - **Actually zero-copy.** The decoded frame, RGA, the NPU input tensor and the encoder share one dma-buf. There is no `memcpy` between them.
 - **All three NPU cores.** The async pipeline takes detection from 99 fps to 481 fps, with results identical to the synchronous one and in order.
-- **Reproducible.** Every decoder has a numpy reference test, and 754 board tests cover the full hardware path. The things RK3588's documentation does not tell you — RGA's 4 GB line, two RGA generations that resample differently — are already handled, and written up in [`docs/RGA.md`](docs/RGA.md).
+- **Reproducible.** Every decoder has a numpy reference test, 866 board tests cover the full hardware path, and 490 more test the compiler and runtime. The things RK3588's documentation does not tell you — RGA's 4 GB line, two RGA generations that resample differently — are already handled, and written up in [`docs/RGA.md`](docs/RGA.md).
 
 ## Install
 
@@ -51,8 +53,9 @@ python -c "import rcdl; print(rcdl.__version__, rcdl.rga_version())"
 ```
 
 That brings the Python bindings, the C++ library, `librga` and `rockchip-mpp`.
-The board image has to provide the kernel drivers and the NPU runtime,
-`librknnrt.so` (2.3.2 or newer; Rockchip's images have it in `/usr/lib`, and
+`.rnpu` models (RCDL's own NPU stack) need only the board image's rknpu kernel
+driver. Rockchip's `.rknn` models also need its NPU runtime, `librknnrt.so`
+(2.3.2 or newer; Rockchip's images have it in `/usr/lib`, and
 [`docs/INSTALL.md`](docs/INSTALL.md#librknnrt) says how to get it otherwise). To add RCDL to an environment you already
 have, replace `create -n rcdl` with `install`. For C++ only, install `librcdl`.
 
@@ -63,12 +66,16 @@ curl -LO https://github.com/conda-forge/miniforge/releases/latest/download/Minif
 bash Miniforge3-Linux-aarch64.sh -b -p ~/miniforge3 && ~/miniforge3/bin/conda init && exec "$SHELL"
 ```
 
-**Supported SoCs:** RK3588 / RK3588S, RK3576 and RK356x, the platforms Rockchip's
-RKNPU2 runtime supports. **Tested so far on RK3588 / RK3588S only.** On another SoC,
-use a `.rknn` compiled for it (a different `target_platform`); the prebuilt models
-on Hugging Face are RK3588 builds.
+**Supported SoCs:**
+- **RCDL's NPU stack (`.rnpu`):** RK3588 / RK3588S, verified on two boards and
+  two BSP kernels (6.1.118, 6.1.141).
+- **Rockchip's runtime (`.rknn`):** the platforms RKNPU2 supports, RK3576 and
+  RK356x included, **but tested so far on RK3588 / RK3588S only**. On another
+  SoC, use a `.rknn` compiled for it (a different `target_platform`); the
+  prebuilt models on Hugging Face are RK3588 builds.
 
-**Requirements:** Linux aarch64, RKNPU driver ≥ 0.9.x,
+**Requirements:** Linux aarch64, a Rockchip BSP kernel (rknpu driver 0.9.x;
+mainline kernels' rocket driver is not supported yet),
 and your user in the `video` and `render` groups.
 Building from source, permissions and troubleshooting are in
 [`docs/INSTALL.md`](docs/INSTALL.md).
@@ -95,6 +102,12 @@ for d in rcdl.detect(det, cv2.imread("bus.jpg")):
 Boxes come back in original-image pixels. Grids, class count, DFL and channel
 layout are read from the model, and a model that does not match raises at
 construction instead of quietly decoding garbage.
+
+**The same program on RCDL's own NPU stack:** `Engine` takes an `.rnpu` too
+(`rcdl.Engine("yolov8n.rnpu")`), with the same interface and the same results
+as Rockchip's runtime. An `.rnpu` is compiled from ONNX with RCDL's own
+compiler ([NPU_COMPILER.md](docs/NPU_COMPILER.md)); a program written for an
+`.rknn` loads the `.rnpu` of the same name beside it when `RCDL_OPEN_NPU=1`.
 
 **Video in, annotated video out, and the frame never leaves the hardware**
 
@@ -144,12 +157,12 @@ video pipelines.
 | Task | Python entry point | Verified models |
 |---|---|---|
 | Object detection | `engine.detector()` | YOLOv8 · YOLO11 · YOLO26 |
-| Object detection, DETR (no NMS) | `engine.detr_detector()` | RF-DETR Nano · D-FINE Nano (open NPU backend) |
-| Instance segmentation, DETR (no NMS) | `engine.detr_segmenter()` | RF-DETR-Seg Nano (open NPU backend) |
-| Document layout (20 classes) | `engine.detr_detector()` | PP-DocLayout_plus-L (open NPU backend) |
-| Document layout, fast (23 classes) | `engine.box_score_detector()` | PP-DocLayout-S (open NPU backend) |
-| Document orientation (0/90/180/270°) | `engine.classifier(apply_softmax=False)` | PP-LCNet doc_ori (open NPU backend) |
-| Multi-person pose, one stage (17 joints) | `rcdl.RtmoPoseEstimator` | RTMO-s (open NPU backend, two builds) |
+| Object detection, DETR (no NMS) | `engine.detr_detector()` | RF-DETR Nano · D-FINE Nano (own stack only) |
+| Instance segmentation, DETR (no NMS) | `engine.detr_segmenter()` | RF-DETR-Seg Nano (own stack only) |
+| Document layout (20 classes) | `engine.detr_detector()` | PP-DocLayout_plus-L (own stack only) |
+| Document layout, fast (23 classes) | `engine.box_score_detector()` | PP-DocLayout-S (own stack only) |
+| Document orientation (0/90/180/270°) | `engine.classifier(apply_softmax=False)` | PP-LCNet doc_ori (own stack only) |
+| Multi-person pose, one stage (17 joints) | `rcdl.RtmoPoseEstimator` | RTMO-s (own stack only, two builds) |
 | Open-vocabulary detection / segmentation | `engine.detector()` · `engine.instance_segmenter()` | YOLOE-11s |
 | Classification | `engine.classifier()` | ResNet-18 · YOLO26-cls |
 | Instance segmentation | `engine.instance_segmenter()` | YOLOv8-seg · YOLO26-seg |
@@ -160,8 +173,8 @@ video pipelines.
 | Oriented boxes | `engine.obb_detector()` | YOLOv8-obb · YOLO26-obb |
 | Monocular depth | `engine.depth_estimator()` | Depth-Anything-V2-Small |
 | OCR (detection · direction · recognition) | `engine.text_detector()` and friends | PP-OCRv4 · v5 · v6 |
-| Face detection + recognition | `engine.face_detector()` · `engine.face_recognizer()` | RetinaFace · ArcFace R50 · LVFace-T (MIT weights, open NPU backend) |
-| Image / person embeddings | `engine.embedder()` | SigLIP · PE-Core-S16 (open NPU backend) · OSNet |
+| Face detection + recognition | `engine.face_detector()` · `engine.face_recognizer()` | RetinaFace · ArcFace R50 · LVFace-T (MIT weights, own stack only) |
+| Image / person embeddings | `engine.embedder()` | SigLIP · PE-Core-S16 (own stack only) · OSNet |
 | Sparse features and matching | `engine.feature_extractor()` | XFeat |
 | Dense optical flow | `engine.flow_estimator()` | NeuFlow v2 |
 | ×4 super-resolution | `engine.upscaler()` | Real-ESRGAN Compact |
@@ -170,25 +183,29 @@ video pipelines.
 | Wake word | `rcdl.KeywordSpotter` | sherpa-onnx zipformer KWS (zh-en) |
 | Voice activity detection | `rcdl.SileroVad` · `rcdl.VadSegmenter` | Silero VAD v6 |
 | Speech recognition | `rcdl.ParaformerAsr` | Paraformer-large (Chinese) |
-| Multilingual speech recognition (language / emotion / event tags) | `rcdl.SenseVoiceAsr` | SenseVoice-Small (zh, en, yue, ja, ko; open NPU backend) |
-| English speech recognition | `rcdl.MoonshineAsr` | Moonshine v2 small (open NPU backend) |
-| Mandarin and English speech synthesis (many voices, 24 kHz) | `rcdl.KokoroTts` | Kokoro-82M v1.1-zh (open NPU backend) |
-| Speaker recognition (voice embedding) | `rcdl.SpeakerEmbedder` | CAM++ zh-en (open NPU backend) |
-| Face liveness (anti-spoofing) | `rcdl.FaceLiveness` | MiniFASNet V2 + V1SE (open NPU backend) |
-| Metric depth (metres) | `Engine.depth_estimator(normalize=False)` | Depth Anything V2 Metric Small, indoor / outdoor (open NPU backend) |
-| Stereo depth (disparity, then metres) | `Engine.stereo_matcher()` | Lite Any Stereo V2 S (open NPU backend) |
-| Video object tracking (a click or a box, then a mask a frame) | `rcdl.VideoObjectTracker` | EdgeTAM (open NPU backend) |
-| Audio event tagging (AudioSet's 527 classes) | `rcdl.AudioTagger` | EfficientAT mn10_as (open NPU backend) |
+| Multilingual speech recognition (language / emotion / event tags) | `rcdl.SenseVoiceAsr` | SenseVoice-Small (zh, en, yue, ja, ko; own stack only) |
+| English speech recognition | `rcdl.MoonshineAsr` | Moonshine v2 small (own stack only) |
+| Mandarin and English speech synthesis (many voices, 24 kHz) | `rcdl.KokoroTts` | Kokoro-82M v1.1-zh (own stack only) |
+| Speaker recognition (voice embedding) | `rcdl.SpeakerEmbedder` | CAM++ zh-en (own stack only) |
+| Face liveness (anti-spoofing) | `rcdl.FaceLiveness` | MiniFASNet V2 + V1SE (own stack only) |
+| Metric depth (metres) | `Engine.depth_estimator(normalize=False)` | Depth Anything V2 Metric Small, indoor / outdoor (own stack only) |
+| Stereo depth (disparity, then metres) | `Engine.stereo_matcher()` | Lite Any Stereo V2 S (own stack only) |
+| Video object tracking (a click or a box, then a mask a frame) | `rcdl.VideoObjectTracker` | EdgeTAM (own stack only) |
+| Audio event tagging (AudioSet's 527 classes) | `rcdl.AudioTagger` | EfficientAT mn10_as (own stack only) |
 | Voice commands | `rcdl.CommandMatcher` | pinyin edit distance, CPU only |
 | Speech synthesis | `rcdl.TextToSpeech` | Matcha-TTS zh-en + Vocos |
 
-Every task is an engine-free pure decoder, a numpy test and a board test. The
+Every model runs on RCDL's own NPU stack; those marked "own stack only" have an
+`.rnpu` build and no `.rknn`. Every task is an engine-free pure decoder, a numpy
+test and a board test. The
 C++ classes mirror these one to one; see [`docs/CPP_API.md`](docs/CPP_API.md).
 
 ## Performance
 
-Measured on RK3588S (librknnrt 2.3.2, driver 0.9.8). The full table and how to
-rerun it are in [`benchmarks/RESULTS.md`](benchmarks/RESULTS.md).
+Measured on RK3588S with Rockchip's runtime (librknnrt 2.3.2, driver 0.9.8). The
+full table and how to rerun it are in [`benchmarks/RESULTS.md`](benchmarks/RESULTS.md);
+per-model times on RCDL's own NPU stack are in [`docs/OPEN_NPU.md`](docs/OPEN_NPU.md)
+and [`docs/MODELS.md`](docs/MODELS.md).
 
 | | |
 |---|---|
@@ -224,7 +241,7 @@ checks each against its SHA-256. `HF_ENDPOINT` points it at a mirror.
 - **The YOLO family is Ultralytics' AGPL-3.0.** Software that ships these models or serves them over a network falls under AGPL-3.0 too; closed-source or commercial use needs an Ultralytics Enterprise licence.
 - **The wake-word model is not published**: upstream states neither a model licence nor its training data. How to build every speech graph for RK3588, and the rewrites they need there, is in [`model_zoo/speech/`](model_zoo/speech/).
 - **Why the other verified models are not published** (non-commercial terms inherited from pretrained weights or training data, or no licence stated upstream) is set out model by model in [`model_zoo/README.md`](model_zoo/README.md).
-- **For those and for your own models,** convert from ONNX with [rknn-toolkit2](https://github.com/airockchip/rknn-toolkit2) on an x86 host. A `.rknn` is tied to one SoC, and the toolkit version must not be newer than the runtime on the board. Rockchip's [rknn_model_zoo](https://github.com/airockchip/rknn_model_zoo) has download scripts and conversion examples, and its YOLO export layout is the one RCDL's decoders read.
+- **For your own models,** compile them from ONNX to `.rnpu` with RCDL's own compiler and quantizer, on the board or any machine with Python, without rknn-toolkit2 ([NPU_COMPILER.md](docs/NPU_COMPILER.md)); the flags of every `.rnpu` build in the registry are in `scripts/fetch_models.sh`. Converting to `.rknn` with [rknn-toolkit2](https://github.com/airockchip/rknn-toolkit2) on an x86 host works as before: a `.rknn` is tied to one SoC, and the toolkit version must not be newer than the runtime on the board; Rockchip's [rknn_model_zoo](https://github.com/airockchip/rknn_model_zoo) has download scripts and conversion examples, and its YOLO export layout is the one RCDL's decoders read.
 - [`docs/MODELS.md`](docs/MODELS.md) lists, for every verified model, the input format, channel order, whether the activation is inside the graph, and the conversion traps actually hit. Channel order and activation placement cannot be read from a `.rknn`, and getting them wrong only costs accuracy silently.
 
 ## How it works
@@ -237,7 +254,9 @@ checks each against its SHA-256. `HF_ENDPOINT` points it at a mirror.
    │  tasks · tracks · pipeline · media · preproc · backend │
    └──────────────────────────────────────────────────────┘
                               ↓
-   librknnrt (RKNPU2)  ·  librga (im2d)  ·  librockchip_mpp (rk_mpi)
+   RCDL's NPU runtime (.rnpu) | librknnrt (.rknn)  ·  librga (im2d)  ·  librockchip_mpp (rk_mpi)
+                              ↓
+   rknpu kernel driver (Rockchip's, or RCDL's rknpu-rcdl)
                               ↓
         NPU ×3   ·   RGA3 ×2 + RGA2   ·   VPU (decode / encode / JPEG)
 ```
@@ -247,6 +266,22 @@ and crops, scales and converts NV12 → RGB in a single operation whose
 destination is the input tensor the NPU already has bound; the same memory,
 with boxes drawn on it, then goes to the VPU encoder. Caches are synchronised
 only when the CPU touches a buffer, and never on the pure hardware path.
+
+### Own NPU stack
+
+For the NPU, RCDL has an implementation entirely its own, all open source,
+that needs no Rockchip user-space software (no librknnrt, no rknn-toolkit2,
+and no Rockchip header to build):
+
+| Part | Source | Guide |
+|---|---|---|
+| Compiler and quantizer (ONNX → `.rnpu`) | `scripts/rnpu` (Apache-2.0) | [NPU_COMPILER.md](docs/NPU_COMPILER.md) |
+| Runtime (runs `.rnpu`: the NPU's command streams and the CPU operators) | `src/npu`, `include/rcdl/npu` (Apache-2.0) | [NPU_RUNTIME.md](docs/NPU_RUNTIME.md) |
+| Kernel driver (rknpu 0.9.8 with RCDL's fixes, a loadable module) | `kernel/rknpu-rcdl` (GPL-2.0) | [NPU_DRIVER.md](docs/NPU_DRIVER.md) |
+
+Every model in the registry has an `.rnpu` build, and the whole board test
+suite gives the same result on both backends. Overview:
+[OPEN_NPU.md](docs/OPEN_NPU.md).
 
 ## Documentation
 
@@ -258,8 +293,12 @@ only when the CPU touches a buffer, and never on the pure hardware path.
 | [`docs/MODELS.md`](docs/MODELS.md) | verified models, each model's input contract, conversion notes |
 | [`model_zoo/README.md`](model_zoo/README.md) | prebuilt models on Hugging Face, and what each model's licence allows |
 | [`docs/RGA.md`](docs/RGA.md) | what RGA on RK3588 will and will not do, all of it measured |
+| [`docs/OPEN_NPU.md`](docs/OPEN_NPU.md) | the own NPU stack (experimental): architecture, compiling a model, quantization, debugging, the hardware's measured rules |
+| [`docs/NPU_COMPILER.md`](docs/NPU_COMPILER.md) | compiler and quantizer: every option, quantization methods, mixed precision, verification, the workflow |
+| [`docs/NPU_RUNTIME.md`](docs/NPU_RUNTIME.md) | runtime: architecture, the `.rnpu` file format, C++ / Python use, environment variables, debugging |
+| [`docs/NPU_DRIVER.md`](docs/NPU_DRIVER.md) | the rknpu-rcdl kernel driver: building, take-over and give-back, parameters, how power-up works, troubleshooting |
 | [`benchmarks/RESULTS.md`](benchmarks/RESULTS.md) | per-task latency and results, rerunnable on your board |
-| [`CHANGELOG.md`](CHANGELOG.md) | release notes |
+| [`CHANGELOG.en.md`](CHANGELOG.en.md) | release notes (Chinese: [`CHANGELOG.md`](CHANGELOG.md)) |
 
 ## Gallery
 
@@ -309,12 +348,14 @@ Sister projects on D-Robotics RDK boards: [**BCDL**](https://github.com/ruisv/bc
 
 ## Acknowledgements
 
-- **Rockchip** — the RK3588 platform, the RKNPU2 runtime and rknn-toolkit2, RGA, MPP.
+- **Rockchip** — the RK3588 platform, the rknpu kernel driver (rknpu-rcdl is built from its GPL source), the RKNPU2 runtime and rknn-toolkit2, RGA, MPP.
+- **Mesa**'s rocket driver (MIT) — the convolution tiling and weight packing of RCDL's NPU runtime come from it.
 - **[BCDL](https://github.com/ruisv/bcdl)** — the sister project for D-Robotics RDK boards, where RCDL's API design and post-processing come from.
 - The upstream model projects: Ultralytics YOLO, PaddleOCR, Depth-Anything, EdgeSAM, RTMW, XFeat, NeuFlow, Real-ESRGAN, YOLOP, SigLIP, OSNet, RetinaFace, ArcFace.
 
 ## License
 
-[Apache License 2.0](LICENSE). Rockchip's runtime libraries carry their own
-licenses, and model weights carry those of their upstreams; see
+[Apache License 2.0](LICENSE), except the kernel driver
+`kernel/rknpu-rcdl`, which is GPL-2.0 like the Rockchip driver it is built
+from. Rockchip's runtime libraries carry their own licenses, and model weights carry those of their upstreams; see
 [`model_zoo/README.md`](model_zoo/README.md).

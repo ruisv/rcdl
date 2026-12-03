@@ -40,7 +40,9 @@ docs/                 user documentation (install, API references, models, RGA n
   anywhere), plus a board test that skips cleanly when its model is missing.
 - Nothing machine-specific in committed content: no hostnames, IPs or local
   paths. `scripts/install_hooks.sh` installs a pre-commit scan for it.
-- Record user-visible changes under `[Unreleased]` in `CHANGELOG.md`.
+- Record user-visible changes under `[Unreleased]` in both `CHANGELOG.md`
+  (Chinese, the default) and `CHANGELOG.en.md` (English), with the same
+  structure.
 - Commit messages: Conventional Commits style (`feat(backend): ...`).
 
 ## Reporting bugs

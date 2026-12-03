@@ -516,8 +516,9 @@ class Engine:
         return obj
 
     def dup(self, core: NpuCore = NpuCore.AUTO) -> "Engine":
-        """A second context sharing this model's weights, optionally pinned to
-        another NPU core (the way to use all three RK3588 cores concurrently)."""
+        """A second context for this model (an .rknn shares its weights; an
+        .rnpu is loaded again), optionally pinned to another NPU core (the way
+        to use all three RK3588 cores concurrently)."""
         return Engine._wrap(self._e.dup(core))
 
     # --- introspection ---------------------------------------------------

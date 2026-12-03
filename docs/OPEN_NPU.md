@@ -1,15 +1,32 @@
 # The open NPU backend
 
-RCDL can run models on the RK3588 NPU **without librknnrt**. Its own
-runtime drives the rknpu kernel driver directly, and its own compiler turns
-an ONNX model into an `.rnpu` file. Every model in `scripts/fetch_models.sh`
-compiles and runs this way, through the same `Engine` the `.rknn` builds use.
-On an RK3588S board (vendor kernel 6.1.118, rknpu driver 0.9.8) the whole
-board test suite gives the same result on both backends.
+[中文](OPEN_NPU.zh.md)
 
-This page explains how the backend is put together, how to compile and check
-a model, how to debug one, what the hardware does that the code relies on,
-and how to extend the backend.
+RCDL can run models on the RK3588 NPU **without any Rockchip user-space
+software**: no librknnrt, no rknn-toolkit2, and no Rockchip header to build.
+Its own runtime drives the rknpu kernel driver directly, and its own
+compiler and quantizer turn an ONNX model into an `.rnpu` file. Every model
+in `scripts/fetch_models.sh` compiles and runs this way, through the same
+`Engine` the `.rknn` builds use, and the whole board test suite gives the
+same result on both backends.
+
+The stack is three parts, all open source, each with a guide in English and
+Chinese:
+
+| Part | Source | Guide |
+|---|---|---|
+| Compiler and quantizer (ONNX → `.rnpu`) | `scripts/rnpu` (Apache-2.0) | [NPU_COMPILER.md](NPU_COMPILER.md) · [中文](NPU_COMPILER.zh.md) |
+| Runtime (runs `.rnpu`: the NPU's command streams and the CPU operators) | `src/npu`, `include/rcdl/npu` (Apache-2.0) | [NPU_RUNTIME.md](NPU_RUNTIME.md) · [中文](NPU_RUNTIME.zh.md) |
+| Kernel driver (rknpu 0.9.8 with RCDL's fixes, a loadable module) | `kernel/rknpu-rcdl` (GPL-2.0) | [NPU_DRIVER.md](NPU_DRIVER.md) · [中文](NPU_DRIVER.zh.md) |
+
+The runtime also runs on the board's own (vendor) rknpu driver; the driver in
+`kernel/rknpu-rcdl` is for running the NPU on a driver whose source you have,
+with its fixes.
+
+This page is the overview: how the backend is put together, how to compile
+and check a model, how to debug one, what the hardware does that the code
+relies on, and how to extend the backend. The guides above go into each part
+in full.
 
 - [Status and scope](#status-and-scope)
 - [Architecture](#architecture)
@@ -23,10 +40,17 @@ and how to extend the backend.
 
 ## Status and scope
 
-- **Experimental.** The file format (`.rnpu` format 3) and the C++ API
+- **Experimental.** The file format (`.rnpu` format 3, or 4 when a large
+  weight repeats; the runtime reads both) and the C++ API
   (`include/rcdl/npu/`) may still change.
 - **SoC:** RK3588 / RK3588S, through the rknpu DRM driver of the vendor BSP
-  kernels (measured with rknpu 0.9.8). One core or all three.
+  kernels (rknpu 0.9.8: the vendor's own build or `kernel/rknpu-rcdl`),
+  verified on two boards and two kernels (6.1.118, 6.1.141). One core or all
+  three. RK3576 and RK356x: not verified. Mainline kernels (the `rocket`
+  driver): not supported.
+- **Building:** RCDL builds and runs `.rnpu` models without Rockchip's
+  `rknn_api.h` (`RCDL_WITH_RKNN` off); the header is needed only for the
+  `.rknn` path through librknnrt.
 - **Precision:**
   - int8: per-channel weights and per-tensor uint8 activations;
   - fp16: the NPU's float path;
@@ -107,7 +131,7 @@ model.onnx ──► scripts/rnpu (Python, offline) ──► model.rnpu ──�
 
 - `Model` loads the file and turns each run of consecutive NPU operators
   into one `Program`, a single submission. It builds every CPU operator once
-  at load time (`cpu_ops.cc`, about 80 ONNX operators). It also plans memory
+  at load time (`cpu_ops.cc`, about 125 ONNX operators). It also plans memory
   (see below).
 - The NPU layers (`Conv2d`, `Pool2d`, `Add`, `Upsample`) emit register
   commands. `Program` chains the commands into one job, on one core or on
@@ -180,15 +204,18 @@ PYTHONPATH=scripts python3 -m rnpu model.onnx model.rnpu \
     --sample image.jpg --ref model.npz
 ```
 
-It needs Python with `onnx` (1.23) and `onnxruntime` (1.32). It runs on any
-host, the board included.
+It needs Python with `numpy`, `onnx` (1.23), `onnxruntime` (1.32) and
+Pillow (for image inputs). It runs on any host, the board included. Every
+option is explained in [NPU_COMPILER.md](NPU_COMPILER.md).
 
 The input contract is the one rknn-toolkit2 gives a converted model, so an
 `.rnpu` stands in for its `.rknn`:
 
 - Every 4-D input is fed NHWC.
-- The first input uses `--input-type` and `--mean` / `--std`, given in the
-  units it is fed in. The other 4-D inputs are float32, normalised by 0 / 1.
+- `--input-type` says how the 4-D inputs are fed: one value for the first
+  (the others are then float32, normalised by 0 / 1), or a comma-separated
+  list, one per 4-D input (`u8,u8`). `--mean` / `--std` normalise the first,
+  in the units it is fed in.
 - Every other input is fed as the ONNX model declares it.
 - `--plain-input` feeds the first input as the ONNX model declares it
   (speech models).
@@ -197,7 +224,7 @@ The input contract is the one rknn-toolkit2 gives a converted model, so an
 |---|---|
 | `--shape` | Input shape; repeat it once per input. |
 | `--mean`, `--std` | Normalisation of the first input, in the units it is fed in. |
-| `--input-type u8\|f32` | How the first 4-D input is fed. |
+| `--input-type u8\|f32[,...]` | How the 4-D inputs are fed: one value for the first, or one per input. |
 | `--plain-input` | Feed the first input as the ONNX model declares it. |
 | `--plain-inputs` | Feed every input as the ONNX model declares it: 4-D state or cache tensors (a decoder's keys and values, a streaming encoder's caches), not images. |
 | `--fix-input NAME=V[,V...]` | Hold an input at a constant value, folded into the model: a length input that must equal the padded size the model is compiled for (SenseVoice's `x_length`, whose mask `Range(0, length)` takes the input's shape). |
@@ -205,11 +232,13 @@ The input contract is the one rknn-toolkit2 gives a converted model, so an
 | `--precision int8\|fp16\|cpu` | How the heavy operators run. `cpu` puts everything on the CPU, a reference for the other two. |
 | `--calib list.txt` | Calibration images, one path per line. `--calib-count N` uses the first N (default 100).  A line may name one file per input (an image and a `.npy`), as rknn-toolkit2's dataset lists do; inputs a line leaves out are random. |
 | `--calib-method minmax\|percentile\|mse` | How activation ranges are set (see [Quantization](#quantization)). |
-| `--equalize` | Cross-layer equalization of Conv → ReLU / LeakyReLU → Conv pairs. |
+| `--equalize` | Cross-layer equalization of Conv → Conv pairs, with a ReLU or LeakyReLU between them or nothing. |
 | `--bias-correct N` | Empirical bias correction on N calibration inputs. |
 | `--sensitivity N` | Print which NPU operators cost the most accuracy. |
 | `--float-outputs` | int8: the convolutions that make the outputs run on the CPU in float32. |
-| `--cpu-attention` | Products of two activations stay on the CPU. |
+| `--cpu-attention` | fp16: products of two activations stay on the CPU. |
+| `--legal 0\|1\|all` | fp16: operators the NPU has no unit for, written with the ones it has: 0 none, 1 (the default) those that run faster so, `all` every one that can. |
+| `--pc-outputs` | int8: a step and zero point per channel for the convolutions only the CPU reads. |
 | `--int8-linear` | int8: a transformer runs on the NPU too: its linear layers in int8, its LayerNorms, attention and residual stream in fp16 (by default an int8 model's transformer stays on the CPU). |
 | `--npu-until TENSOR` | The NPU takes the graph up to the node that makes TENSOR; every node after it (graph order) runs on the CPU. For a model whose head is a few large convolutions and whose rest is many small operators that would cut the NPU's work into segments: a streaming keyword spotter (zipformer) goes from 94 NPU segments and 9.2 ms to one and 4.7 ms. |
 | `--gate-step-max STEP` | fp16: an activation x·g(x) (GELU, SiLU, Mish, HardSwish) whose lookup table would hold its outputs in steps coarser than STEP is computed as x times its gate instead (g from a table in steps of 2^-13, the product on the DPU). The table truncates its interpolated outputs to whole steps, a bias where its outputs reach the hundreds. Two more operations per activation: MobileSAM's TinyViT encoder, cosine 0.99888 → 0.99991 against the float model at STEP 2^-8, 166 → 197 ms. |
@@ -218,8 +247,8 @@ The input contract is the one rknn-toolkit2 gives a converted model, so an
 | `--int8-se16` | int8: a squeeze-and-excitation block (mean over the map, two 1x1 convolutions, hard sigmoid, x × gate) as one fp16 step on the NPU, quantized once at the end, instead of its mean and product on the CPU. PP-OCRv6's detector runs in one NPU segment, 55.6 → 52.8 ms; on 120 synthetic pages of known text its F1 and character error rate are as good as the default build's. |
 | `--int8-gates` | int8: a squeeze-and-excitation's product by its gate on the NPU (to fp16 and back, one more rounding), not on the CPU. Faster where the maps are large: PP-OCRv4's detector 20.7 → 19.5 ms; its masks agree with the default build's on 99.9 % of the pixels. Not for small maps, where it saves little and the extra rounding costs (PP-OCR's int8 direction classifier lost cosine 0.996 → 0.970). |
 | `--bgr` | The model takes BGR: calibration and sample images are loaded as BGR. |
-| `--no-s2d` | Keep a stride-2 first convolution of k ≥ 5 as it is, instead of a space-to-depth copy and a stride-1 convolution. |
-| `--sample` | An image, `.npy` or `.npz` (`in0`, `in1`, ...) to run the float model on. |
+| `--no-s2d` | Keep a stride-2 first convolution of k ≥ 5 as it is, instead of a space-to-depth copy and a stride-1 convolution (a first convolution of stride above 7, a patch embedding, is rewritten either way). |
+| `--sample` | An `.npz` (`in0`, `in1`, ...) of inputs to run the float model on; an image or `.npy` for a model whose first input is an NHWC image of 1, 3 or 4 channels (for any other model those are replaced by random inputs). |
 | `--ref` | Where to save the sample's input and outputs, for checking. |
 
 Feed `--sample` what the application feeds. The value range matters: in
@@ -241,8 +270,8 @@ tools, roughly in order of cost:
   - `percentile` clips each range at its 0.001 % and 99.999 % points;
   - `mse` searches each tensor's histogram for the range with the least
     uint8 quantization error.
-- **`--equalize`** balances the channels of a Conv → ReLU / LeakyReLU → Conv
-  pair. The result is exact in float, and it lets a depthwise layer whose
+- **`--equalize`** balances the channels of a Conv → Conv pair (with a ReLU
+  or LeakyReLU between them, or nothing). The result is exact in float, and it lets a depthwise layer whose
   channels differ a hundredfold share one int8 step.
 - **`--bias-correct N`** works like this:
   1. It simulates the planned int8 network in onnxruntime. Every tensor the

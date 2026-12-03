@@ -52,7 +52,7 @@ docs/private/
 # project's own documents are tracked.
 /[A-Z]*.md
 !/README*.md
-!/CHANGELOG.md
+!/CHANGELOG*.md
 !/CONTRIBUTING.md
 
 # Hidden files/dirs at the root are editor / tool state, except the few the

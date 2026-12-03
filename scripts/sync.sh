@@ -27,7 +27,7 @@ rsync -az --delete \
   --include 'third_party/rknpu2/***' \
   --include '/README.md' \
   --include '/README.en.md' \
-  --include '/CHANGELOG.md' \
+  --include '/CHANGELOG*.md' \
   --include '/CONTRIBUTING.md' \
   --include '/LICENSE' \
   --filter ':- .gitignore' \

@@ -99,7 +99,8 @@ class Engine {
   Engine(const Engine&) = delete;
   Engine& operator=(const Engine&) = delete;
 
-  /// A second context sharing this model's weights (rknn_dup_context), with its
+  /// A second context for this model (an `.rknn`: sharing its weights,
+  /// rknn_dup_context; an `.rnpu`: the file loaded again), with its
   /// own I/O buffers, optionally pinned to another core. The usual way to run
   /// one model on all three RK3588 cores concurrently.
   std::unique_ptr<Engine> dup(NpuCore core = NpuCore::Auto) const;
