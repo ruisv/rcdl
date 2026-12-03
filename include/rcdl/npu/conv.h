@@ -169,15 +169,24 @@ struct Conv2dDesc {
   /// The vertical one when it differs (0: deconv): 1 with kernel_h 1 for a
   /// 1-D transposed convolution along the width.
   int deconv_h = 0;
+  /// Dilation (atrous convolution): kernel_w x kernel_h taps, `dilation`
+  /// columns and `dilation_h` rows apart (0: dilation), spanning
+  /// extentW() x extentH() of the padded input. Up to 31 (CONV_CON3's
+  /// ATROUS fields); not with a transposed convolution, pixel or packed input.
+  int dilation = 1;
+  int dilation_h = 0;
+  int dilationH() const { return dilation_h ? dilation_h : dilation; }
+  int extentW() const { return (kernel_w - 1) * dilation + 1; }
+  int extentH() const { return (kernel_h - 1) * dilationH() + 1; }
   int strideH() const { return stride_h ? stride_h : stride; }
   int deconvH() const { return deconv_h ? deconv_h : deconv; }
   int outH() const {
     return deconv ? (in_h - 1) * deconvH() + kernel_h - pad_top - pad_bottom
-                  : (in_h + pad_top + pad_bottom - kernel_h) / strideH() + 1;
+                  : (in_h + pad_top + pad_bottom - extentH()) / strideH() + 1;
   }
   int outW() const {
     return deconv ? (in_w - 1) * deconv + kernel_w - pad_left - pad_right
-                  : (in_w + pad_left + pad_right - kernel_w) / stride + 1;
+                  : (in_w + pad_left + pad_right - extentW()) / stride + 1;
   }
 };
 

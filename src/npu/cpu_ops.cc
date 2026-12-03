@@ -995,7 +995,11 @@ Kernel buildInstanceNorm(const Value& n, Tensor* x, Tensor* sc, Tensor* bi, Tens
 // mean = sum(x m) / cnt, var = sum(((x - mean) m)^2) / cnt, m one value per
 // position (none: 1) and cnt given (none: the group's size); then
 // A_c = gamma_c / sqrt(var + eps), B_c = beta_c - mean A_c. y: A then B.
-Kernel buildGroupNormCoef(const Value& n, Tensor* x, Tensor* m, Tensor* cnt, Tensor* y) {
+/// A group normalisation's statistics into the depthwise convolution's
+/// per-channel scale A and shift B (y holds A then B); gt and bt, when
+/// given, a scale and shift per channel that follow it, made at run time
+/// (Kokoro's AdaIN: 1 + gamma and beta from the style vector).
+Kernel buildGroupNormCoef(const Value& n, Tensor* x, Tensor* m, Tensor* cnt, Tensor* gt, Tensor* bt, Tensor* y) {
   const int64_t C = x->shape.size() > 1 ? x->shape[1] : 1, S = int64_t(x->numel()) / std::max<int64_t>(1, C);
   const int64_t G = n["groups"].asInt();
   const float eps = float(n["epsilon"].asFloat());
@@ -1004,6 +1008,8 @@ Kernel buildGroupNormCoef(const Value& n, Tensor* x, Tensor* m, Tensor* cnt, Ten
     fail("GroupNormCoef: groups, gamma and beta must fit the channels");
   if (m && int64_t(m->numel()) != S) fail("GroupNormCoef: one mask value per position");
   if (int64_t(y->numel()) != 2 * C) fail("GroupNormCoef: the output holds A and B");
+  if ((gt && int64_t(gt->numel()) != C) || (bt && int64_t(bt->numel()) != C))
+    fail("GroupNormCoef: one run-time scale and shift per channel");
   return [=] {
     const float* X = x->ptr();
     const float* M = m ? m->ptr() : nullptr;
@@ -1025,9 +1031,11 @@ Kernel buildGroupNormCoef(const Value& n, Tensor* x, Tensor* m, Tensor* cnt, Ten
           }
         const double inv = 1.0 / std::sqrt((count > 0 ? v / count : 0.0) + eps);
         for (int64_t c = gi * cg; c < (gi + 1) * cg; ++c) {
-          const double A = double(gamma[size_t(c)]) * inv;
+          double A = double(gamma[size_t(c)]) * inv, B = double(beta[size_t(c)]) - mean * A;
+          if (gt) A *= double(gt->ptr()[c]), B *= double(gt->ptr()[c]);
+          if (bt) B += double(bt->ptr()[c]);
           Y[c] = float(A);
-          Y[C + c] = float(double(beta[size_t(c)]) - mean * A);
+          Y[C + c] = float(B);
         }
       }
     }, 1);
@@ -1974,111 +1982,169 @@ Kernel buildGridSample(const Value& n, Tensor* x, Tensor* grid, Tensor* y) {
   };
 }
 
-float actf(const std::string& a, float v) {
-  if (a == "Sigmoid") return sigmoidf(v);
-  if (a == "Tanh") return std::tanh(v);
-  if (a == "Relu") return v > 0 ? v : 0.f;
+enum class Act { Sigmoid, Tanh, Relu };
+
+Act rnnAct(const std::string& a) {
+  if (a == "Sigmoid") return Act::Sigmoid;
+  if (a == "Tanh") return Act::Tanh;
+  if (a == "Relu") return Act::Relu;
   fail("RNN activation " + a);
 }
 
+inline float actf(Act a, float v) {
+  if (a == Act::Sigmoid) return sigmoidf(v);
+  if (a == Act::Tanh) return std::tanh(v);
+  return v > 0 ? v : 0.f;
+}
+
+inline float dotf(const float* __restrict a, const float* __restrict b, int64_t n) {
+  int64_t k = 0;
+  float acc = 0;
+#if defined(__aarch64__)
+  float32x4_t s0 = vdupq_n_f32(0.f), s1 = vdupq_n_f32(0.f), s2 = vdupq_n_f32(0.f), s3 = vdupq_n_f32(0.f);
+  for (; k + 16 <= n; k += 16) {
+    s0 = vfmaq_f32(s0, vld1q_f32(a + k), vld1q_f32(b + k));
+    s1 = vfmaq_f32(s1, vld1q_f32(a + k + 4), vld1q_f32(b + k + 4));
+    s2 = vfmaq_f32(s2, vld1q_f32(a + k + 8), vld1q_f32(b + k + 8));
+    s3 = vfmaq_f32(s3, vld1q_f32(a + k + 12), vld1q_f32(b + k + 12));
+  }
+  for (; k + 4 <= n; k += 4) s0 = vfmaq_f32(s0, vld1q_f32(a + k), vld1q_f32(b + k));
+  acc = vaddvq_f32(vaddq_f32(vaddq_f32(s0, s1), vaddq_f32(s2, s3)));
+#endif
+  for (; k < n; ++k) acc += a[k] * b[k];
+  return acc;
+}
+
+/// LSTM / GRU / RNN, as the standard defines them (layout 0: [steps, batch,
+/// features]). The input's part of every gate at every step is one matrix
+/// product a direction (its weights transposed here, at load); the steps then
+/// only add the recurrence. sequence_lens, when given, is each sequence's
+/// length from its start: a reverse direction starts at its last step, and
+/// Y is zero past it (as ONNX Runtime and torch's packed sequences have it).
 Kernel buildRnn(const std::string& op, const Value& n, const std::vector<Tensor*>& in, const std::vector<Tensor*>& out) {
   const int64_t Hs = n["hidden"].asInt();
   const std::string dir = n["direction"].asStr();
   const bool lbr = n.getInt("linear_before_reset", 0) != 0;
   if (n.getInt("layout", 0) != 0) fail(op + ": layout 1");
-  std::vector<std::string> acts;
-  for (const Value& v : n["activations"].list) acts.push_back(v.asStr());
+  std::vector<std::string> names;
+  for (const Value& v : n["activations"].list) names.push_back(v.asStr());
   const int ndir = dir == "bidirectional" ? 2 : 1;
-  const int gates = op == "LSTM" ? 4 : op == "GRU" ? 3 : 1;
-  if (acts.empty()) {
+  const bool lstm = op == "LSTM", gru = op == "GRU";
+  const int gates = lstm ? 4 : gru ? 3 : 1;
+  const int per = lstm ? 3 : gru ? 2 : 1;  // activations a direction
+  if (names.empty())
     for (int d = 0; d < ndir; ++d) {
-      if (op == "LSTM") acts.insert(acts.end(), {"Sigmoid", "Tanh", "Tanh"});
-      else if (op == "GRU") acts.insert(acts.end(), {"Sigmoid", "Tanh"});
-      else acts.push_back("Tanh");
+      if (lstm) names.insert(names.end(), {"Sigmoid", "Tanh", "Tanh"});
+      else if (gru) names.insert(names.end(), {"Sigmoid", "Tanh"});
+      else names.push_back("Tanh");
     }
-  }
+  if (int(names.size()) != ndir * per) fail(op + ": activations");
+  std::vector<Act> acts;
+  for (const std::string& a : names) acts.push_back(rnnAct(a));
   Tensor *X = in[0], *Wt = in[1], *R = in[2];
   Tensor* B = in.size() > 3 ? in[3] : nullptr;
+  Tensor* L = in.size() > 4 ? in[4] : nullptr;
   Tensor* h0 = in.size() > 5 ? in[5] : nullptr;
   Tensor* c0 = in.size() > 6 ? in[6] : nullptr;
-  Tensor* peep = op == "LSTM" && in.size() > 7 ? in[7] : nullptr;  // [directions, 3 Hs]: i, o, f
+  Tensor* peep = lstm && in.size() > 7 ? in[7] : nullptr;  // [directions, 3 Hs]: i, o, f
   Tensor* Y = out.size() > 0 ? out[0] : nullptr;
   Tensor* Yh = out.size() > 1 ? out[1] : nullptr;
   Tensor* Yc = out.size() > 2 ? out[2] : nullptr;
-  const int64_t T = X->shape[0], Bn = X->shape[1], I = X->shape[2];
+  const int64_t T = X->shape[0], Bn = X->shape[1], I = X->shape[2], GH = gates * Hs;
+  auto wt = std::make_shared<std::vector<float>>(size_t(ndir * I * GH));
+  {
+    const float* w = Wt->ptr();
+    float* o = wt->data();
+    for (int64_t d = 0; d < ndir; ++d)
+      for (int64_t q = 0; q < GH; ++q)
+        for (int64_t i = 0; i < I; ++i) o[(d * I + i) * GH + q] = w[(d * GH + q) * I + i];
+  }
   return [=] {
-    std::vector<float> h(size_t(Bn * Hs)), c(size_t(Bn * Hs)), g(size_t(Bn * gates * Hs)), rg(size_t(Bn * gates * Hs));
+    const size_t hs = static_cast<size_t>(Hs);
+    const float* lens = L ? L->ptr() : nullptr;
+    // (the input's part only for the steps some sequence reaches)
+    int64_t Tmax = lens ? 0 : T;
+    for (int64_t b = 0; lens && b < Bn; ++b)
+      Tmax = std::max<int64_t>(Tmax, std::max<int64_t>(0, std::min<int64_t>(T, int64_t(std::lround(lens[b])))));
+    std::vector<float> gxs(static_cast<size_t>(ndir * std::max<int64_t>(Tmax, 1) * Bn * GH));
+    const size_t per_dir = static_cast<size_t>(std::max<int64_t>(Tmax, 1) * Bn * GH);
     for (int d = 0; d < ndir; ++d) {
-      const bool rev = dir == "reverse" || d == 1;
-      const float* w = Wt->ptr() + d * gates * Hs * I;
-      const float* r = R->ptr() + d * gates * Hs * Hs;
-      const float* wb = B ? B->ptr() + d * 2 * gates * Hs : nullptr;
-      const float* rb = wb ? wb + gates * Hs : nullptr;
-      for (int64_t k = 0; k < Bn * Hs; ++k) {
-        h[size_t(k)] = h0 ? h0->ptr()[size_t(d * Bn * Hs + k)] : 0.f;
-        c[size_t(k)] = c0 ? c0->ptr()[size_t(d * Bn * Hs + k)] : 0.f;
-      }
-      const std::string* A = &acts[size_t(d * (op == "LSTM" ? 3 : op == "GRU" ? 2 : 1))];
-      for (int64_t s = 0; s < T; ++s) {
-        const int64_t t = rev ? T - 1 - s : s;
-        const float* xt = X->ptr() + t * Bn * I;
-        for (int64_t b = 0; b < Bn; ++b)
-          for (int64_t q = 0; q < gates * Hs; ++q) {
-            float a = wb ? wb[q] : 0.f, ra = rb ? rb[q] : 0.f;
-            for (int64_t i = 0; i < I; ++i) a += xt[b * I + i] * w[q * I + i];
-            for (int64_t i = 0; i < Hs; ++i) ra += h[size_t(b * Hs + i)] * r[q * Hs + i];
-            g[size_t(b * gates * Hs + q)] = a;
-            rg[size_t(b * gates * Hs + q)] = ra;
-          }
-        for (int64_t b = 0; b < Bn; ++b)
-          for (int64_t i = 0; i < Hs; ++i) {
-            const float* gx = &g[size_t(b * gates * Hs)];
-            const float* gr = &rg[size_t(b * gates * Hs)];
-            float& hv = h[size_t(b * Hs + i)];
-            if (op == "LSTM") {  // gate order i, o, f, c
-              float& cv = c[size_t(b * Hs + i)];
-              const float* pp = peep ? peep->ptr() + d * 3 * Hs : nullptr;
-              const float it = actf(A[0], gx[i] + gr[i] + (pp ? pp[i] * cv : 0.f));
-              const float ft = actf(A[0], gx[2 * Hs + i] + gr[2 * Hs + i] + (pp ? pp[2 * Hs + i] * cv : 0.f));
-              const float ct = actf(A[1], gx[3 * Hs + i] + gr[3 * Hs + i]);
-              cv = ft * cv + it * ct;
-              const float ot = actf(A[0], gx[Hs + i] + gr[Hs + i] + (pp ? pp[Hs + i] * cv : 0.f));
-              hv = ot * actf(A[2], cv);
-            } else if (op == "GRU") {  // z, r, h
-              const float zt = actf(A[0], gx[i] + gr[i]);
-              const float rt = actf(A[0], gx[Hs + i] + gr[Hs + i]);
-              float ht;
-              if (lbr) {
-                ht = actf(A[1], gx[2 * Hs + i] + rt * gr[2 * Hs + i]);
-              } else {
-                // (r . h) through the recurrence weights, then the bias.
-                float acc = rb ? rb[2 * Hs + i] : 0.f;
-                for (int64_t k = 0; k < Hs; ++k) {
-                  const float rk = actf(A[0], gx[Hs + k] + gr[Hs + k]);
-                  acc += rk * h[size_t(b * Hs + k)] * r[(2 * Hs + i) * Hs + k];
-                }
-                ht = actf(A[1], gx[2 * Hs + i] + acc);
-              }
-              g[size_t(b * gates * Hs + i)] = zt;  // keep z for the update below
-              rg[size_t(b * gates * Hs + 2 * Hs + i)] = ht;
-            } else {
-              hv = actf(A[0], gx[i] + gr[i]);
-            }
-          }
-        if (op == "GRU")
-          for (int64_t b = 0; b < Bn; ++b)
-            for (int64_t i = 0; i < Hs; ++i) {
-              const float zt = g[size_t(b * gates * Hs + i)], ht = rg[size_t(b * gates * Hs + 2 * Hs + i)];
-              float& hv = h[size_t(b * Hs + i)];
-              hv = (1 - zt) * ht + zt * hv;
-            }
-        if (Y)
-          for (int64_t b = 0; b < Bn; ++b)
-            std::memcpy(Y->ptr() + ((t * ndir + d) * Bn + b) * Hs, &h[size_t(b * Hs)], size_t(Hs) * sizeof(float));
-      }
-      if (Yh) std::memcpy(Yh->ptr() + d * Bn * Hs, h.data(), size_t(Bn * Hs) * sizeof(float));
-      if (Yc && op == "LSTM") std::memcpy(Yc->ptr() + d * Bn * Hs, c.data(), size_t(Bn * Hs) * sizeof(float));
+      float* gx = gxs.data() + d * per_dir;
+      sgemm(Tmax * Bn, GH, I, X->ptr(), I, wt->data() + d * I * GH, GH, gx, GH, false);
+      const float* wb = B ? B->ptr() + d * 2 * GH : nullptr;
+      if (wb)
+        for (int64_t row = 0; row < Tmax * Bn; ++row)
+          for (int64_t q = 0; q < GH; ++q) gx[row * GH + q] += wb[q];
     }
+    // The steps: both directions at once on two threads (each its rows
+    // alone), or one direction's rows over the threads.
+    const bool two = ndir == 2;
+    auto direction = [&](int d) {
+      const bool rev = dir == "reverse" || d == 1;
+      const float* gx = gxs.data() + d * per_dir;
+      const float* r = R->ptr() + d * GH * Hs;
+      const float* wb = B ? B->ptr() + d * 2 * GH : nullptr;
+      const float* rb = wb ? wb + GH : nullptr;
+      const float* pp = peep ? peep->ptr() + d * 3 * Hs : nullptr;
+      const Act* A = &acts[size_t(d * per)];
+      std::vector<float> h(hs), c(hs), rg(static_cast<size_t>(GH)), rh(hs);
+      // The recurrence's rows q0..q1 against v (h, or r . h for GRU's third gate), its bias added.
+      auto recur = [&](int64_t q0, int64_t q1, const float* v) {
+        auto rows = [&](int64_t a, int64_t e) {
+          for (int64_t q = a; q < e; ++q) rg[size_t(q)] = dotf(r + q * Hs, v, Hs) + (rb ? rb[q] : 0.f);
+        };
+        if (!two && (q1 - q0) * Hs >= (1 << 16)) parallelFor(q1 - q0, [&](int64_t a, int64_t e) { rows(q0 + a, q0 + e); }, 64);
+        else rows(q0, q1);
+      };
+      for (int64_t b = 0; b < Bn; ++b) {
+        int64_t len = T;
+        if (lens) len = std::max<int64_t>(0, std::min<int64_t>(T, int64_t(std::lround(lens[b]))));
+        for (int64_t k = 0; k < Hs; ++k) {
+          h[size_t(k)] = h0 ? h0->ptr()[size_t((d * Bn + b) * Hs + k)] : 0.f;
+          c[size_t(k)] = c0 ? c0->ptr()[size_t((d * Bn + b) * Hs + k)] : 0.f;
+        }
+        for (int64_t s = 0; s < len; ++s) {
+          const int64_t t = rev ? len - 1 - s : s;
+          const float* gt = &gx[size_t((t * Bn + b) * GH)];
+          if (lstm) {  // gate order i, o, f, c
+            recur(0, GH, h.data());
+            for (int64_t i = 0; i < Hs; ++i) {
+              float& cv = c[size_t(i)];
+              const float it = actf(A[0], gt[i] + rg[size_t(i)] + (pp ? pp[i] * cv : 0.f));
+              const float ft = actf(A[0], gt[2 * Hs + i] + rg[size_t(2 * Hs + i)] + (pp ? pp[2 * Hs + i] * cv : 0.f));
+              const float ct = actf(A[1], gt[3 * Hs + i] + rg[size_t(3 * Hs + i)]);
+              cv = ft * cv + it * ct;
+              const float ot = actf(A[0], gt[Hs + i] + rg[size_t(Hs + i)] + (pp ? pp[Hs + i] * cv : 0.f));
+              h[size_t(i)] = ot * actf(A[2], cv);
+            }
+          } else if (gru) {  // z, r, h
+            if (lbr) {
+              recur(0, GH, h.data());
+            } else {
+              recur(0, 2 * Hs, h.data());
+              for (int64_t i = 0; i < Hs; ++i) rh[size_t(i)] = actf(A[0], gt[Hs + i] + rg[size_t(Hs + i)]) * h[size_t(i)];
+              recur(2 * Hs, GH, rh.data());
+            }
+            for (int64_t i = 0; i < Hs; ++i) {
+              const float zt = actf(A[0], gt[i] + rg[size_t(i)]);
+              const float ht = lbr ? actf(A[1], gt[2 * Hs + i] + actf(A[0], gt[Hs + i] + rg[size_t(Hs + i)]) * rg[size_t(2 * Hs + i)])
+                                   : actf(A[1], gt[2 * Hs + i] + rg[size_t(2 * Hs + i)]);
+              h[size_t(i)] = (1 - zt) * ht + zt * h[size_t(i)];
+            }
+          } else {
+            recur(0, GH, h.data());
+            for (int64_t i = 0; i < Hs; ++i) h[size_t(i)] = actf(A[0], gt[i] + rg[size_t(i)]);
+          }
+          if (Y) std::memcpy(Y->ptr() + ((t * ndir + d) * Bn + b) * Hs, h.data(), size_t(Hs) * sizeof(float));
+        }
+        if (Y)
+          for (int64_t t = len; t < T; ++t) std::memset(Y->ptr() + ((t * ndir + d) * Bn + b) * Hs, 0, size_t(Hs) * sizeof(float));
+        if (Yh) std::memcpy(Yh->ptr() + (d * Bn + b) * Hs, h.data(), size_t(Hs) * sizeof(float));
+        if (Yc && lstm) std::memcpy(Yc->ptr() + (d * Bn + b) * Hs, c.data(), size_t(Hs) * sizeof(float));
+      }
+    };
+    if (two) parallelFor(2, [&](int64_t a, int64_t e) { for (int64_t d = a; d < e; ++d) direction(int(d)); }, 1);
+    else direction(0);
   };
 }
 
@@ -2185,7 +2251,7 @@ Kernel build(const Value& n, const std::vector<Tensor*>& in, const std::vector<T
   if (op == "Softmax" || op == "LogSoftmax" || op == "Hardmax") return buildSoftmax(op, n, I(0), y);
   if (op == "LayerNormalization") return buildLayerNorm(n, I(0), I(1), I(2), y);
   if (op == "InstanceNormalization") return buildInstanceNorm(n, I(0), I(1), I(2), y);
-  if (op == "GroupNormCoef") return buildGroupNormCoef(n, I(0), I(1), I(2), y);
+  if (op == "GroupNormCoef") return buildGroupNormCoef(n, I(0), I(1), I(2), I(3), I(4), y);
   if (op == "BatchNormalization") return buildBatchNorm(n, in, y);
   if (op == "LpNormalization") return buildLpNorm(n, I(0), y);
   if (op == "MatMul") return buildMatMul(n, I(0), I(1), y);

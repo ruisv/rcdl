@@ -576,9 +576,67 @@ def _blocks(B, x, s, kh, kw, out=None):
                  strides=[kh, kw])
 
 
+def _deconv1d(g, n, B):
+    """A 1-D ConvTranspose the NPU's deconvolution does not take (a stride
+    other than 2, 4 or 8, depthwise: Kokoro's generator, kernels 20 and 12
+    at strides 10 and 6, and its depthwise 3 at 2), by its output phases:
+    phase r of stride s is an ordinary convolution with taps r, r + s, ...
+    The ConvTranspose's padding p = a s + b gives output phase r' the phase
+    (r' + b) mod s shifted by a or a + 1 inputs: one kernel of M + 1 taps
+    holds either shift (M = ceil(K / s)). All the phases as the channels of
+    one convolution (depthwise: one each, joined), then interleaved
+    (Reshape, Transpose, Reshape: the CPU's layout). None where the output
+    is not a whole number of phases or the padding does not fit."""
+    x, y = n.inputs[0], n.outputs[0]
+    s, so = g.shape[x], g.shape[y]
+    if len(s) != 3 or s[0] != 1 or n.inputs[1] not in g.consts or (len(n.inputs) > 2 and n.inputs[2] and
+                                                                   n.inputs[2] not in g.consts):
+        return None
+    if n.attr("auto_pad", "NOTSET") not in ("NOTSET", "VALID") or n.attr("output_shape") is not None or \
+            list(n.attr("dilations", [1])) != [1]:
+        return None
+    w = np.asarray(g.consts[n.inputs[1]], np.float32)  # [Cin, Cout / group, K]
+    Cin, L, grp = s[1], s[2], n.attr("group", 1)
+    st, pads = int(n.attr("strides", [1])[0]), list(n.attr("pads", [0, 0]))
+    K = w.shape[2]
+    dw = grp == Cin and w.shape[1] == 1 and grp > 1
+    if not (grp == 1 or dw) or st < 2 or pads[0] != pads[1]:
+        return None
+    Cout, Lout = w.shape[1] * grp, so[2]
+    if Lout % st:
+        return None
+    Q, M = Lout // st, -(-K // st)
+    a, b_ = divmod(pads[0], st)
+    P, Pr = M - 1 - a, Q - L + 1 + a
+    if P < 0 or Pr < 0 or P > 15 or Pr > 15:
+        return None
+    bias = np.asarray(g.consts[n.inputs[2]], np.float32).reshape(-1) if len(n.inputs) > 2 and n.inputs[2] else None
+
+    def taps(rp):
+        """[Cin, Cout / group, M + 1] of output phase rp: tap t is w[..., (M - 1 - t + e) s + r]."""
+        r, e = (rp + b_) % st, 1 if rp + b_ >= st else 0
+        k = np.zeros(w.shape[:2] + (M + 1,), np.float32)
+        for t in range(M + 1):
+            m = M - 1 - t + e
+            if 0 <= m < M and m * st + r < K:
+                k[:, :, t] = w[:, :, m * st + r]
+        return k
+    if dw:
+        parts = [B.conv(x, taps(rp), [1, Cin, Q], b=bias, group=Cin, pads=[P, Pr]) for rp in range(st)]
+        cat = B.add("Concat", parts, [1, st * Cout, Q], axis=1, rnpu_layout=1)
+    else:
+        wc = np.concatenate([taps(rp).transpose(1, 0, 2) for rp in range(st)], 0)  # [s Cout, Cin, M + 1]
+        cat = B.conv(x, wc, [1, st * Cout, Q], b=None if bias is None else np.tile(bias, st), pads=[P, Pr])
+    r4 = B.add("Reshape", [cat, B.const(np.array([1, st, Cout, Q], np.int64))], [1, st, Cout, Q])
+    tr = B.add("Transpose", [r4], [1, Cout, Q, st], perm=[0, 2, 3, 1])
+    return B.add("Reshape", [tr, B.const(np.array([1, Cout, Lout], np.int64))], so, y)
+
+
 def _deconv(g, n, B):
     x, y = n.inputs[0], n.outputs[0]
     s, so = g.shape[x], g.shape[y]
+    if len(s) == 3:
+        return _deconv1d(g, n, B)
     if len(s) != 4 or s[0] != 1 or n.inputs[1] not in g.consts or (len(n.inputs) > 2 and n.inputs[2] and
                                                                    n.inputs[2] not in g.consts):
         return None
@@ -615,6 +673,22 @@ def _conv(g, n, B):
     zero between them (or, of 16 channels and more, a convolution each)."""
     x, y = n.inputs[0], n.outputs[0]
     s, so = g.shape[x], g.shape[y]
+    if len(s) == 3 and s[0] == 1 and n.inputs[1] in g.consts and not (len(n.inputs) > 2 and n.inputs[2] and
+                                                                      n.inputs[2] not in g.consts) and \
+            n.attr("auto_pad", "NOTSET") == "NOTSET" and max(n.attr("pads", [0, 0])) > 15:
+        # 1-D, padding past the NPU's 15 (Kokoro's 11 taps 5 apart: 25 a
+        # side): the excess first, by a depthwise convolution of one tap of
+        # ones that pads, then the convolution with the rest.
+        pads = [int(v) for v in n.attr("pads", [0, 0])]
+        e = [max(0, pads[0] - 15), max(0, pads[1] - 15)]
+        if max(e) > 15:
+            return None
+        C, L = s[1], s[2]
+        xp = B.conv(x, np.ones((C, 1, 1), np.float32), [1, C, L + e[0] + e[1]], group=C, pads=e)
+        a = {k: n.attr(k) for k in ("dilations", "strides", "group") if n.attr(k) is not None}
+        ins = [xp] + list(n.inputs[1:])
+        return B.add("Conv", ins, so, y, kernel_shape=list(np.shape(g.consts[n.inputs[1]])[2:]),
+                     pads=[pads[0] - e[0], pads[1] - e[1]], **a)
     if len(s) != 4 or s[0] != 1 or n.inputs[1] not in g.consts or (len(n.inputs) > 2 and n.inputs[2] and
                                                                    n.inputs[2] not in g.consts):
         return None
@@ -1252,8 +1326,9 @@ def legalize(g, plan, rounds=4, log=None, mode=None):
         made = made_by(h, P)
         # (a layout's Reshape on the CPU is no work: a recurrent network's
         # input and output put into shape)
+        # (and a join a rewrite marks as its layout: _deconv1d's phases)
         gone = {n.attr("rnpu_from") for n in h.nodes if n.attr("rnpu_from") is not None and id(n) not in P.member_of
-                and n.op not in LAYOUT}
+                and n.op not in LAYOUT and not n.attr("rnpu_layout")}
         return t, made, gone
 
     refused = set()
@@ -1265,12 +1340,16 @@ def legalize(g, plan, rounds=4, log=None, mode=None):
         for n in g.nodes:
             if not key(n) or key(n) in refused or key(n) in made or key(n) not in present:
                 continue
-            if not any(i in made for i in n.inputs) and n.op not in ("Reshape", "Cast", "Where", "Div", "LSTM", "GRU"):
+            # (heavy enough to be worth an input brought over: a recurrent
+            # network, a transposed convolution, Kokoro's upsamplers after
+            # their LeakyReLU)
+            heavy = n.op in ("LSTM", "GRU", "ConvTranspose")
+            if not any(i in made for i in n.inputs) and n.op not in ("Reshape", "Cast", "Where", "Div") and not heavy:
                 continue
             if mode != "all" and slower(g, n):
                 continue
             f = forms(g, n)
-            if f is not None and (any(i in made for m in f[0] for i in m.inputs) or n.op in ("LSTM", "GRU")):
+            if f is not None and (any(i in made for m in f[0] for i in m.inputs) or heavy):
                 todo.append(key(n))
         # What the planner has no unit for whole is dropped, until every
         # replacement is whole.

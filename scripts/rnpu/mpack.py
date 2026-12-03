@@ -4,15 +4,34 @@
 
     0 nil | 1 int (i64) | 2 float (f64) | 3 str (u32 n, utf-8)
     4 bytes (u64 n) | 5 list (u32 n, values) | 6 map (u32 n, str key + value)
+    7 the same bytes as an earlier 4 (u32: its index among the 4s of
+      SHARED bytes or more, in file order) -- format 4 only
+
+A model whose weights repeat (ALBERT runs one layer twelve times: Kokoro's
+text side) stores each large blob once; one without repeats is written as
+format 3, byte for byte what it was.
 """
+import hashlib
 import struct
 
 import numpy as np
 
 MAGIC, VERSION = b"RNPU", 3
+SHARED = 1 << 16  # (bytes values this long or longer are shared when they repeat)
 
 
-def _w(v, out):
+def _w(v, out, seen=None):
+    if seen is not None and isinstance(v, (bytes, bytearray, memoryview, np.ndarray)):
+        b = np.ascontiguousarray(v).tobytes() if isinstance(v, np.ndarray) else bytes(v)
+        if len(b) >= SHARED:
+            h = hashlib.blake2b(b, digest_size=20).digest()
+            if h in seen["index"]:
+                out += b"\x07" + struct.pack("<I", seen["index"][h])
+                seen["refs"] += 1
+                return
+            seen["index"][h] = len(seen["index"])
+        out += b"\x04" + struct.pack("<Q", len(b)) + b
+        return
     if v is None:
         out += b"\x00"
     elif isinstance(v, (bool, np.bool_)):
@@ -32,20 +51,23 @@ def _w(v, out):
     elif isinstance(v, (list, tuple)):
         out += b"\x05" + struct.pack("<I", len(v))
         for x in v:
-            _w(x, out)
+            _w(x, out, seen)
     elif isinstance(v, dict):
         out += b"\x06" + struct.pack("<I", len(v))
         for k, x in v.items():
             b = str(k).encode()
             out += struct.pack("<I", len(b)) + b
-            _w(x, out)
+            _w(x, out, seen)
     else:
         raise TypeError(f"cannot pack {type(v)}")
 
 
 def dumps(v):
     out = bytearray(MAGIC + struct.pack("<I", VERSION))
-    _w(v, out)
+    seen = {"index": {}, "refs": 0}
+    _w(v, out, seen)
+    if seen["refs"]:
+        out[4:8] = struct.pack("<I", 4)
     return bytes(out)
 
 
@@ -55,6 +77,7 @@ def loads(b):
     if b[:4] != MAGIC:
         raise ValueError("not an .rnpu file")
     pos = 8
+    shared = []
 
     def r():
         nonlocal pos
@@ -81,7 +104,13 @@ def loads(b):
             pos += 8
             v = b[pos:pos + n]
             pos += n
+            if n >= SHARED:
+                shared.append(v)
             return v
+        if tag == 7:
+            k = st.unpack_from("<I", b, pos)[0]
+            pos += 4
+            return shared[k]
         if tag == 5:
             n = st.unpack_from("<I", b, pos)[0]
             pos += 4

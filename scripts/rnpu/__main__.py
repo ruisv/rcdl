@@ -151,19 +151,31 @@ class Inputs:
         return out
 
 
+def ln_axes(g):
+    """{tensor: (axis,)}: the sample tensors whose variance ln_stats needs,
+    each LayerNorm input over the axis it normalises."""
+    need = {}
+    for n in g.nodes:
+        if n.op == "LayerNormalization":
+            x = n.inputs[0]
+            src = x[:-len(":chlast")] if x.endswith(":chlast") else x
+            need.setdefault(src, set()).add(1 if x.endswith(":chlast") else -1)
+    return {k: tuple(sorted(v)) for k, v in need.items()}
+
+
 def ln_stats(g, vals, amax):
     """Each LayerNorm input's largest magnitude and smallest variance on the
     sample (over the axis it normalises), into amax as x and x#varmin:
-    whether fp16 holds its sums (npu.layernorm_steps)."""
+    whether fp16 holds its sums (npu.layernorm_steps). vals: {tensor: Stat}."""
     for n in g.nodes:
         if n.op == "LayerNormalization":
             x = n.inputs[0]
             src = x[:-len(":chlast")] if x.endswith(":chlast") else x
             v = vals.get(src)
-            if v is not None and np.asarray(v).ndim >= 2:
-                ax = 1 if x.endswith(":chlast") else -1
-                amax[x + "#varmin"] = float(np.asarray(v, np.float64).var(axis=ax).min())
-                amax.setdefault(x, float(np.abs(np.asarray(v)).max()) if src not in amax else amax[src])
+            ax = 1 if x.endswith(":chlast") else -1
+            if v is not None and ax in v.varmin:
+                amax[x + "#varmin"] = v.varmin[ax]
+                amax.setdefault(x, v.amax if src not in amax else amax[src])
 
 def emit(em, g, inputs, P=None, args_=None):
     """Every node in graph order: the NPU plan's nodes where it has them,
@@ -345,7 +357,9 @@ def emit(em, g, inputs, P=None, args_=None):
                 cc = need_cpu(gn["cnt"]) if gn["cnt"] else ""
                 coef = op.out + ":gn_coef"
                 g.shape[coef] = [2 * C]
-                em.node("GroupNormCoef", [xc, mc, cc], [coef], groups=int(gn["G"]), epsilon=float(gn["eps"]),
+                rts = [need_cpu(gn[k]) if gn.get(k) else "" for k in ("gamma_t", "beta_t")]
+                em.node("GroupNormCoef", [xc, mc, cc] + (rts if any(rts) else []), [coef], groups=int(gn["G"]),
+                        epsilon=float(gn["eps"]),
                         gamma=[float(v) for v in gn["gamma"]], beta=[float(v) for v in gn["beta"]])
                 loc.setdefault(coef, set()).add("cpu")
                 attrs.update(dyn_w=em.tensor(coef), dyn_off=0, dyn_scale=float(P.q(op.ins[0])[0]),
@@ -1054,13 +1068,13 @@ def main(argv=None):
         # the CPU (fp16 ends at 65504), and a lookup table's output step is
         # chosen to hold it.
         def planned(g):
-            vals = ir.run(g, feeds, all_outputs=True)
-            amax = {k: float(np.abs(v).max()) for k, v in vals.items()
-                    if np.asarray(v).dtype.kind == "f" and np.asarray(v).size}
+            gl = legal._copy(g)
+            ir.lower_forms(gl, unroll=True)
+            vals = ir.stats(g, feeds, var_axes=ln_axes(gl))
+            amax = {k: v.amax for k, v in vals.items() if v.dtype.kind == "f" and v.size}
             big = {k for k, m in amax.items() if m > 32768.0}
             big -= ir.large_negative_scores(g, vals, big)
-            g = legal._copy(g)
-            ir.lower_forms(g, unroll=True)
+            g = gl
             # A tensor unrolled per batch element ("t#b<k>") has t's range.
             import re
             for t in list(g.shape):

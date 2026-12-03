@@ -357,17 +357,116 @@ def run(g, feeds, all_outputs=False):
         return dict(zip(names, ReferenceEvaluator(m).run(None, feeds)))
 
 
-def probe(g, feeds):
-    """Shapes and types of every tensor, from one run."""
-    vals = run(g, feeds, all_outputs=True)
-    for k, v in vals.items():
+class Stat:
+    """What the planner keeps of a tensor's value on the sample."""
+    __slots__ = ("shape", "dtype", "size", "amax", "lo", "hi", "varmin")
+
+    def __init__(self, shape, dtype, amax=0.0, lo=0.0, hi=0.0, varmin=None):
+        self.shape, self.dtype = [int(x) for x in shape], np.dtype(dtype)
+        self.size = int(np.prod(self.shape)) if self.shape else 1
+        self.amax, self.lo, self.hi, self.varmin = float(amax), float(lo), float(hi), varmin or {}
+
+    @classmethod
+    def of(cls, v, axes=()):
         v = np.asarray(v)
+        num = v.size and v.dtype.kind in "fiub"
+        return cls(v.shape, v.dtype, np.abs(v).max() if num else 0.0, v.min() if num else 0.0, v.max() if num else 0.0,
+                   {ax: float(np.asarray(v, np.float64).var(axis=ax).min()) for ax in axes if num and v.ndim >= 2})
+
+
+def stats(g, feeds, var_axes=None):
+    """{tensor: Stat} of every tensor made on one run of the sample (with
+    var_axes {tensor: axes}, also its least variance over each). The graph
+    computes the reductions itself (Shape, ReduceMax of Abs, ReduceMin,
+    ReduceMax, added as its outputs) and only those leave onnxruntime, with
+    the tensors var_axes names: one run in the memory of the model's own
+    (Kokoro's generator: thousands of 61441 x 128 maps, past any board's
+    memory all at once)."""
+    import onnxruntime as ort
+    var_axes = var_axes or {}
+    m = g.to_onnx(False)
+    types = {}
+    try:
+        import onnx.shape_inference
+        inf = onnx.shape_inference.infer_shapes(m)
+        for vi in list(inf.graph.value_info) + list(inf.graph.output) + list(inf.graph.input):
+            tt = vi.type.tensor_type
+            if tt.elem_type and not any(d.HasField("dim_value") and d.dim_value == 0 for d in tt.shape.dim):
+                types[vi.name] = tt.elem_type  # (an empty one has no maximum: fetched whole)
+    except Exception:
+        pass
+    floats = {onnx.TensorProto.FLOAT, onnx.TensorProto.FLOAT16, onnx.TensorProto.DOUBLE}
+    names = list(dict.fromkeys([o for n in g.nodes for o in n.outputs if o] + list(g.outputs)))
+    extra, outs, plan, after = [], [], {}, {}
+    for k, t in enumerate(names):
+        extra = after.setdefault(t, [])
+        if t in var_axes or t not in types:
+            outs.append(t)  # (the whole tensor: its variance, or a type shape inference does not know)
+            plan[t] = ("whole", t)
+            continue
+        ks = [f"rnpu_stat{k}_{w}" for w in ("shape", "abs", "amax", "lo", "hi")]
+        extra.append(helper.make_node("Shape", [t], [ks[0]]))
+        if types[t] in floats:
+            extra += [helper.make_node("Abs", [t], [ks[1]]), helper.make_node("ReduceMax", [ks[1]], [ks[2]], keepdims=0),
+                      helper.make_node("ReduceMin", [t], [ks[3]], keepdims=0),
+                      helper.make_node("ReduceMax", [t], [ks[4]], keepdims=0)]
+            outs += [ks[0], ks[2], ks[3], ks[4]]
+            plan[t] = ("float", ks)
+        else:
+            outs.append(ks[0])
+            plan[t] = ("shape", ks)
+    # each tensor's reductions right after the node that makes it, so that it
+    # is freed as early as without them (onnxruntime runs them in this order)
+    nodes = list(m.graph.node)
+    del m.graph.node[:]
+    seen = set()
+    for n in nodes:
+        m.graph.node.append(n)
+        for o in n.output:
+            if o in after and o not in seen:
+                seen.add(o)
+                m.graph.node.extend(after[o])
+    for t, ns in after.items():
+        if t not in seen:
+            m.graph.node.extend(ns)
+    del m.graph.output[:]
+    m.graph.output.extend([onnx.ValueInfoProto(name=o) for o in outs])
+    so = ort.SessionOptions()
+    so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+    so.log_severity_level = 3
+    if hasattr(ort, "ExecutionOrder"):  # (the default order, from the outputs, keeps every tensor to the end)
+        so.execution_order = ort.ExecutionOrder.PRIORITY_BASED
+    try:
+        s = ort.InferenceSession(m.SerializeToString(), so, providers=["CPUExecutionProvider"])
+        got = dict(zip(outs, s.run(outs, feeds)))
+    except Exception as e:
+        if "NOT_IMPLEMENTED" not in str(e) and "not implemented" not in str(e).lower():
+            raise
+        return {k: Stat.of(v, var_axes.get(k, ())) for k, v in run(g, feeds, all_outputs=True).items()}
+    res = {}
+    for t, (kind, ks) in plan.items():
+        if kind == "whole":
+            res[t] = Stat.of(got[ks], var_axes.get(t, ()))
+            continue
+        shape = [int(x) for x in np.asarray(got[ks[0]]).reshape(-1)]
+        dt = helper.tensor_dtype_to_np_dtype(types[t])
+        if kind == "float" and int(np.prod(shape) if shape else 1):
+            res[t] = Stat(shape, dt, got[ks[2]], got[ks[3]], got[ks[4]])
+        else:
+            res[t] = Stat(shape, dt)
+    return res
+
+
+def probe(g, feeds):
+    """Shapes and types of every tensor, from one run: {tensor: Stat}."""
+    st = stats(g, feeds)
+    for k, v in st.items():
         g.shape[k] = list(v.shape)
         g.dtype[k] = v.dtype
     for k, v in g.consts.items():
         g.shape[k] = list(np.shape(v))
         g.dtype[k] = np.asarray(v).dtype
-    return vals
+    return st
 
 
 def _eval_node(g, n):
@@ -1361,7 +1460,7 @@ def canonical(g):
                     break
 
 
-def large_negative_scores(g, vals, big):
+def large_negative_scores(g, vals, big):  # (vals: {tensor: Stat})
     """The tensors of `big` (past fp16's comfortable range) that are attention
     scores (a product of two activations, or that plus or times a constant, on
     the way to a Softmax over its last axis) and large only below zero: the
@@ -1381,8 +1480,8 @@ def large_negative_scores(g, vals, big):
                 break
             if n.op == "MatMul":
                 if not any(i in g.consts for i in n.inputs):
-                    lo = min(float(np.min(vals[c])) if c in vals else 0.0 for c in chain)
-                    hi = max(float(np.max(vals[c])) if c in vals else 0.0 for c in chain)
+                    lo = min(vals[c].lo if c in vals else 0.0 for c in chain)
+                    hi = max(vals[c].hi if c in vals else 0.0 for c in chain)
                     if hi <= 32768.0 and lo >= -65504.0:
                         safe.update(c for c in chain if c in big)
                 break

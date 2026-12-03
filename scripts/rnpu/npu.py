@@ -332,12 +332,13 @@ def mean_stages(C, H, W, fp16):
     return stages, h, w
 
 
-def fits_cbuf(C, W, kh, kw, sh, O, fp16, dw, H=None):
+def fits_cbuf(C, W, kh, kw, sh, O, fp16, dw, H=None, ekh=None, ekw=None):
     """Whether the convolution buffer (12 banks of 32 KiB) can run a
     convolution at all: two groups of kernels streamed (one when they are
     all one group) beside the rows of one output row's window. Mirrors the
     runtime's tiling (src/npu/conv.cc) closely enough to keep the NPU from
-    being given what it cannot take; the CPU runs the rest."""
+    being given what it cannot take; the CPU runs the rest. ekh, ekw: the
+    rows and columns a dilated kernel's taps span (default kh, kw)."""
     eb = 2 if fp16 else 1
     atom = 16 // eb
     wa = 16 if fp16 else 32
@@ -350,10 +351,11 @@ def fits_cbuf(C, W, kh, kw, sh, O, fp16, dw, H=None):
     wbanks = total_banks if total_banks < 12 else min(2 * gbanks, max(gbanks, 11))
     # A row wider than one buffer line (2048 64-byte entries) runs in column
     # bands (src/npu/conv.cc): what has to fit is one band's rows.
-    need_rows = kh + sh if H is None else min(kh + sh, H)  # (a task never takes more rows than there are)
+    ekh, ekw = ekh or kh, ekw or kw
+    need_rows = ekh + sh if H is None else min(ekh + sh, H)  # (a task never takes more rows than there are)
     # Column bands (src/npu/conv.cc): as narrow as one output column, so what
     # has to fit is kw input columns of the task's rows.
-    row = min(W, kw) * -(-cin // atom) * 16
+    row = min(W, ekw) * -(-cin // atom) * 16
     return wbanks < 12 and (12 - wbanks) * 32768 >= need_rows * row
 
 
@@ -516,15 +518,22 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
     def readers(t):
         return len(cons.get(t, [])) + (t in outputs)
 
-    def is_act4(t):
+    def is_act4(t, long_rows=False):
         # A [1, C, L] row is fp16's (1-D convolutions); in int8 a token
         # sequence would only gain requantizations. Widths and heights past
-        # 2047 do not fit their 11-bit registers.
+        # 2047 do not fit their 11-bit registers; with long_rows, a row of
+        # any length (what becomes a convolution, which runs it in column
+        # bands, or the DPU's sum of two, which bands it too: Kokoro's
+        # generator, 61441 positions).
         if t not in g.shape or t in g.consts or t in P.rows or \
                 np.issubdtype(np.dtype(g.dtype.get(t, np.float32)), np.integer):  # (indices are not maps)
             return False
         c = chw(g.shape[t])
-        return c is not None and c[1] <= 2047 and c[2] <= 2047 and (fp16 or len(g.shape[t]) != 3)
+        if c is None or not (fp16 or len(g.shape[t]) != 3):
+            return False
+        if long_rows and fp16 and len(g.shape[t]) == 3:
+            return True
+        return c[1] <= 2047 and c[2] <= 2047
 
     mm_nodes = set()  # products of two activations: their results are made on the CPU side
 
@@ -547,7 +556,7 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
                 all(t in g.shape for t in n.inputs) and n.outputs[0] in g.shape and
                 g.shape[n.inputs[0]] == g.shape[n.inputs[1]] == g.shape[n.outputs[0]] and
                 ((all(npu_made(t) for t in n.inputs) and
-                  (all(is_act4(t) for t in n.inputs) or all(t in P.rows for t in n.inputs))) or
+                  (all(is_act4(t, True) for t in n.inputs) or all(t in P.rows for t in n.inputs))) or
                  residual_add(n))):
             return False
         # fp16: a + b or a * b of two tensors the NPU makes (DPU alone);
@@ -642,6 +651,7 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
         return t in prod and id(prod[t]) in taken and id(prod[t]) not in mm_nodes
 
     taken = set()
+    gn_maps = set()  # tensors a planned group normalisation reads as channels of positions
     # npu_until: the nodes after the one that makes this tensor (graph order)
     # stay on the CPU: a model whose head is a few large convolutions and
     # whose rest is many small operators the NPU would cut into segments
@@ -963,8 +973,12 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
             patch = pix and not fp16 and kh == kw == st[0] == st[1] and 7 < kh <= 14 and kh % 2 == 0 and \
                 pads is not None and not any(pads) and Hi % kh == 0 and Wi % kw == 0 and \
                 fits_cbuf(4 * C, Wi // 2, kh // 2, kw // 2, st[0] // 2, O, False, False, H=Hi // 2)
-            ok = (grp == 1 or dw) and list(dil) == [1, 1] and 1 <= kh <= 16 and 1 <= kw <= 16 and \
-                (patch or (max(st) <= 7 and fits_cbuf(C, Wi, kh, kw, st[0], O, fp16, dw, H=Hi))) and \
+            # fp16 dilated (atrous): the taps dil apart, CONV_CON3's fields (Kokoro's generator: 7 and 11
+            # taps 3 and 5 apart along its 61441 positions)
+            atrous = list(dil) != [1, 1] and fp16 and not pix and not patch and 1 <= min(dil) and max(dil) <= 31
+            ekh, ekw = (kh - 1) * dil[0] + 1, (kw - 1) * dil[1] + 1
+            ok = (grp == 1 or dw) and (list(dil) == [1, 1] or atrous) and 1 <= kh <= 16 and 1 <= kw <= 16 and \
+                (patch or (max(st) <= 7 and fits_cbuf(C, Wi, kh, kw, st[0], O, fp16, dw, H=Hi, ekh=ekh, ekw=ekw))) and \
                 pads is not None and max(pads) <= 15 and g.shape[n.inputs[0]][0] == 1
             # fp16, weights past the convolution buffer (RTMW's 7 x 7 over 512
             # channels): over slices of the input channels that fit, each
@@ -989,6 +1003,8 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
                 b = g.consts[n.inputs[2]] if len(n.inputs) > 2 and n.inputs[2] else None
                 conv = dict(w=w, wname=n.inputs[1], b=b, kh=kh, kw=kw, sh=st[0], sw=st[1], pads=list(pads),
                             dw=dw, pix=pix, copy=bool(n.attr("rnpu_copy", 0)))
+                if atrous:
+                    conv["dil"] = [int(dil[0]), int(dil[1])]
         elif n.op == "ConvTranspose" and len(g.shape[n.inputs[0]]) == 3 and g.is_const(n.inputs[1]) and \
                 (len(n.inputs) < 3 or not n.inputs[2] or g.is_const(n.inputs[2])) and g.shape[n.inputs[0]][0] == 1:
             # 1-D, along a row (Matcha's upsampler: kernel 4, stride 2,
@@ -1112,8 +1128,9 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
             xin = g.shape[n.inputs[0]]
             Win = chw(xin)[2] if chw(xin) else 1
             Hin = chw(xin)[1] if chw(xin) else 1
+            dh_, dw_ = conv.get("dil", (1, 1))
             if not fits_cbuf(cw[1] if not conv["dw"] else cw[0], Win, conv["kh"], conv["kw"], conv["sh"], cw[0], fp16,
-                             conv["dw"], H=Hin):
+                             conv["dw"], H=Hin, ekh=(conv["kh"] - 1) * dh_ + 1, ekw=(conv["kw"] - 1) * dw_ + 1):
                 continue
         members = [n]
         out = n.outputs[0]
@@ -1153,6 +1170,7 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
                     dw=True, pix=False)
         op = fused_conv(gn["members"][-1], list(gn["members"]), gn["out"], conv, x=x)
         op.gn = gn
+        gn_maps.add(x)
         take(op)
 
     # LayerNorm over a token sequence's channels (fp16), as the vendor
@@ -1537,10 +1555,10 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
                     P.rows.update((m, n.outputs[0]))
                 continue
             xr = rows_elementwise(n)
-            if xr is None and not is_act4(n.outputs[0]):
+            if xr is None and not is_act4(n.outputs[0], True):
                 continue
-            x = xr if xr is not None else n.inputs[0] if is_act4(n.inputs[0]) else \
-                n.inputs[1] if len(n.inputs) > 1 and is_act4(n.inputs[1]) else None
+            x = xr if xr is not None else n.inputs[0] if is_act4(n.inputs[0], True) else \
+                n.inputs[1] if len(n.inputs) > 1 and is_act4(n.inputs[1], True) else None
             if x is None or not npu_made(x):
                 continue
             C = rows_chw(g.shape[x])[0] if xr is not None else g.shape[x][1]
@@ -1548,6 +1566,13 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
                 continue
             k = b = None
             la = act_ok(n)
+            # (an activation by itself over a row past 2047: the CPU's, as
+            # before rows that long were taken; in a table its every value
+            # is rounded to the output's step, and wav2vec2's feature
+            # encoder, four GELUs over 64000 to 8000 positions in a row,
+            # fell from 0.9995 to 0.966 of cosine)
+            if la is not None and xr is None and not is_act4(x):
+                continue
             # int8: an activation by itself whose result is a model output
             # stays on the CPU, where the runtime looks it up as the int8 input
             # comes over (Model::tabulateUnary): YOLOP's two sigmoids over
@@ -1562,7 +1587,7 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
                 k = sc / np.sqrt(var + n.attr("epsilon", 1e-5))
                 b = bi - mu * k
             elif n.op in ("Mul", "Add") and len(n.inputs) == 2 and n.inputs[0] in g.consts and \
-                    (is_act4(n.inputs[1]) or xr is not None):
+                    (is_act4(n.inputs[1], True) or xr is not None):
                 x = n.inputs[1]  # constant first: the same, commuted
                 v = rows_const(n.inputs[0], C) if xr is not None else ir_per_channel(g, n.inputs[0], C)
                 if v is None:
@@ -1779,11 +1804,13 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
             # (not where a reader already planned holds y the other way round: a
             # convolution over the transposed map, a linear layer over the
             # transposed tokens)
+            # (or a group normalisation's statistics and depthwise step over it:
+            # Kokoro's AdaIN after its LSTM, [1, T, 512] to [1, 512, T])
             maps = any(id(c) in taken and c.op in ("Conv", "ConvTranspose", "MaxPool", "AveragePool", "GlobalAveragePool",
-                                                   "Resize") for c in cons.get(y, []))
+                                                   "Resize") for c in cons.get(y, [])) or y in gn_maps
             same = (rows_chw(g.shape[x]) == chw(g.shape[y]) and y not in P.rows) if x in P.rows else \
                 chw(g.shape[x]) is not None and rows_chw(g.shape[y]) == chw(g.shape[x]) and not maps
-            if not same and not npu_made(x) and x not in P.rows and chw(g.shape[x]) is not None and \
+            if not same and not maps and not npu_made(x) and x not in P.rows and chw(g.shape[x]) is not None and \
                     len(g.shape[x]) == 3 and rows_chw(g.shape[y])[0] == chw(g.shape[x])[0] and \
                     np.prod(rows_chw(g.shape[y])[1:]) == np.prod(chw(g.shape[x])[1:]):
                 # (the same pixels folded into rows past 2047: the input's
@@ -2395,13 +2422,22 @@ def _groupnorm(g, prod, cons, sq):
         return None
     members.append(back)
     out = back.outputs[0]
-    gamma, beta = np.ones(C), np.zeros(C)
+    gamma, beta, rt = np.ones(C), np.zeros(C), {}
     for opn in ("Mul", "Add"):
         c = only(out, opn)
-        v = None if c is None else ir_per_channel(g, other(c, out), C)
-        if c is None or v is None or g.shape.get(c.outputs[0]) != xs:
+        if c is None or g.shape.get(c.outputs[0]) != xs:
             continue
-        if opn == "Mul":
+        o = other(c, out)
+        v = ir_per_channel(g, o, C)
+        if v is None:
+            # (made at run time, one per channel: Kokoro's AdaIN, its scale
+            # and shift from the style; GroupNormCoef applies them)
+            so = g.shape.get(o)
+            if o in g.consts or not so or len(so) != len(xs) or so[1] != C or any(int(d) != 1 for k, d in enumerate(so)
+                                                                                      if k != 1):
+                continue
+            rt["gamma_t" if opn == "Mul" else "beta_t"] = o
+        elif opn == "Mul":
             gamma = np.asarray(v, np.float64)
         else:
             beta = np.asarray(v, np.float64)
@@ -2415,7 +2451,8 @@ def _groupnorm(g, prod, cons, sq):
                 return None
     order = {id(n): k for k, n in enumerate(g.nodes)}
     members.sort(key=lambda m: order[id(m)])
-    return dict(x=x, mask=mask, cnt=cnt, G=G, eps=float(eps), gamma=gamma, beta=beta, members=members, out=out)
+    return dict(x=x, mask=mask, cnt=cnt, G=G, eps=float(eps), gamma=gamma, beta=beta, members=members, out=out,
+                gamma_t=rt.get("gamma_t"), beta_t=rt.get("beta_t"))
 
 
 def _cval(g, name):
@@ -2632,6 +2669,8 @@ def conv_attrs_f16(P, op):
             a["add_mul"] = 1
         if getattr(op, "add_min", False):
             a["add_min"] = 1
+    if getattr(op, "dil", None):
+        a["dil"] = [int(v) for v in op.dil]
     if getattr(op, "deconv", 0):
         a["deconv"] = int(op.deconv)
         if getattr(op, "deconv_h", 0):
@@ -2741,6 +2780,8 @@ def conv_attrs(P, op, in_q, override=None):
             a["prelu_in_absmax"] = float(op.prelu_in)
     if getattr(op, "post_mul", None) is not None:
         a["post_mul"], a["post_add"] = float(op.post_mul), float(op.post_add)
+    if getattr(op, "dil", None):
+        a["dil"] = [int(v) for v in op.dil]
     if getattr(op, "deconv", 0):
         a["deconv"] = int(op.deconv)
         if getattr(op, "deconv_h", 0):

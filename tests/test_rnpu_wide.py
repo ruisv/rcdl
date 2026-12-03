@@ -120,8 +120,8 @@ def test_scores_large_only_below_zero(tmp_path, lo, hi, safe):
     f = str(tmp_path / "m.onnx")
     _scores(f)
     g = ir.load(f)
-    vals = {t: np.array([lo, hi], np.float32) for t in ("s", "s2", "s3")}
-    big = {t for t, v in vals.items() if np.abs(v).max() > 32768.0}
+    vals = {t: ir.Stat.of(np.array([lo, hi], np.float32)) for t in ("s", "s2", "s3")}
+    big = {t for t, v in vals.items() if v.amax > 32768.0}
     assert (ir.large_negative_scores(g, vals, big) == big) is safe
 
 
@@ -130,5 +130,5 @@ def test_a_large_tensor_that_feeds_no_softmax_stays_big(tmp_path):
     _scores(f)
     g = ir.load(f)
     g.nodes = [n for n in g.nodes if n.op != "Softmax"]
-    vals = {"s": np.array([-50000.0, 1.0], np.float32)}
+    vals = {"s": ir.Stat.of(np.array([-50000.0, 1.0], np.float32))}
     assert ir.large_negative_scores(g, vals, {"s"}) == set()

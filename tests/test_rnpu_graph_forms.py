@@ -498,3 +498,227 @@ def test_attention_over_more_than_2047_queries_on_the_npu(tmp_path, N):
     got, _ = _compile_run(m, tmp_path, [x, mem], ["--precision", "fp16", "--plain-inputs"])
     assert "Softmax" not in _cpu_ops(tmp_path)
     assert _cos(got[0], _ort(m, [x, mem])[0]) > 0.9999
+
+
+@board
+@pytest.mark.parametrize("op,direction,lbr", [("LSTM", "bidirectional", 0), ("LSTM", "reverse", 0),
+                                              ("GRU", "bidirectional", 0), ("GRU", "bidirectional", 1),
+                                              ("RNN", "bidirectional", 0)])
+def test_recurrent_layers_over_padded_sequences(op, direction, lbr, tmp_path):
+    """sequence_lens given at run time (a padded batch, as torch exports a
+    packed sequence: Kokoro's text encoders): each sequence's own steps, the
+    reverse direction from its last one, zeros past it. It was refused."""
+    rng = np.random.default_rng(len(op) + lbr)
+    Tn, Bn, I, Hs = 12, 2, 24, 40
+    G, D = {"LSTM": 4, "GRU": 3, "RNN": 1}[op], 2 if direction == "bidirectional" else 1
+    W = (rng.standard_normal((D, G * Hs, I)) * 0.2).astype(np.float32)
+    R = (rng.standard_normal((D, G * Hs, Hs)) * 0.2).astype(np.float32)
+    B = (rng.standard_normal((D, 2 * G * Hs)) * 0.1).astype(np.float32)
+    extra = {"linear_before_reset": lbr} if op == "GRU" else {}
+    m = _model([h.make_node(op, ["x", "W", "R", "B", "lens"], ["y", "yh"], hidden_size=Hs, direction=direction, **extra)],
+               [h.make_tensor_value_info("x", T.FLOAT, [Tn, Bn, I]), h.make_tensor_value_info("lens", T.INT32, [Bn])],
+               [h.make_tensor_value_info("y", T.FLOAT, [Tn, D, Bn, Hs]), h.make_tensor_value_info("yh", T.FLOAT, [D, Bn, Hs])],
+               [nh.from_array(W, "W"), nh.from_array(R, "R"), nh.from_array(B, "B")], opset=14)
+    x = rng.standard_normal((Tn, Bn, I)).astype(np.float32)
+    lens = np.array([5, Tn], np.int32)
+    want = _ort(m, [x, lens])
+    got, _ = _compile_run(m, tmp_path, [x, lens], ["--precision", "cpu", "--plain-inputs", "--input-type", "f32"])
+    for g, w in zip(got, want):
+        assert g.shape == w.shape
+        np.testing.assert_allclose(g, w, rtol=1e-4, atol=1e-5)
+    assert not got[0][5:, :, 0].any()  # (past the short sequence's end)
+
+
+@board
+@pytest.mark.parametrize("C,L,k,d", [(16, 300, 3, 2), (64, 1000, 7, 3), (128, 3000, 11, 3), (128, 5000, 7, 5),
+                                     (32, 70000, 3, 5), (16, 64, 3, 1), (128, 4000, 11, 5)])
+def test_dilated_1d_convolutions_on_the_npu(C, L, k, d, tmp_path):
+    """Atrous convolutions (CONV_CON3's dilation fields: Kokoro's generator,
+    7 and 11 taps 3 and 5 apart over 61441 positions) on the NPU, padded to
+    the same length (11 taps 5 apart: 25 a side, past the NPU's 15, the
+    excess by a depthwise convolution first); they ran on the CPU."""
+    rng = np.random.default_rng(C * k + d)
+    w = (rng.standard_normal((C, C, k)) / np.sqrt(C * k)).astype(np.float32)
+    w0 = (rng.standard_normal((C, C, 1)) / np.sqrt(C)).astype(np.float32)
+    p = d * (k - 1) // 2
+    # (after a convolution: what the NPU makes is what the compiler rewrites for it)
+    m = _model([h.make_node("Conv", ["x", "w0"], ["x0"], kernel_shape=[1]),
+                h.make_node("Conv", ["x0", "w"], ["y"], kernel_shape=[k], dilations=[d], pads=[p, p])],
+               [h.make_tensor_value_info("x", T.FLOAT, [1, C, L])], [h.make_tensor_value_info("y", T.FLOAT, [1, C, L])],
+               [nh.from_array(w, "w"), nh.from_array(w0, "w0")])
+    x = rng.standard_normal((1, C, L)).astype(np.float32)
+    want = _ort(m, [x])[0]
+    got, text = _compile_run(m, tmp_path, [x], ["--precision", "fp16", "--plain-inputs", "--input-type", "f32"])
+    assert " Conv:" not in text, text  # (on the NPU)
+    assert _cos(got[0], want) > 0.9999
+    np.testing.assert_allclose(got[0], want, atol=0.02 * float(np.abs(want).max()))
+
+
+@board
+@pytest.mark.parametrize("k,d,s", [(3, 2, 1), (3, 4, 1), (5, 2, 2)])
+def test_dilated_2d_convolutions_on_the_npu(k, d, s, tmp_path):
+    """The same over a map, both axes (DeepLab's atrous convolutions)."""
+    rng = np.random.default_rng(k * d + s)
+    C, H, W = 32, 40, 56
+    w = (rng.standard_normal((C, C, k, k)) / np.sqrt(C * k * k)).astype(np.float32)
+    p = d * (k - 1) // 2
+    Ho, Wo = (H + 2 * p - d * (k - 1) - 1) // s + 1, (W + 2 * p - d * (k - 1) - 1) // s + 1
+    m = _model([h.make_node("Conv", ["x", "w"], ["y"], kernel_shape=[k, k], dilations=[d, d], strides=[s, s],
+                            pads=[p, p, p, p])],
+               [h.make_tensor_value_info("x", T.FLOAT, [1, C, H, W])], [h.make_tensor_value_info("y", T.FLOAT, [1, C, Ho, Wo])],
+               [nh.from_array(w, "w")])
+    x = rng.standard_normal((1, C, H, W)).astype(np.float32)
+    want = _ort(m, [x])[0]
+    got, text = _compile_run(m, tmp_path, [x], ["--precision", "fp16", "--plain-inputs", "--input-type", "f32"])
+    assert " Conv:" not in text, text
+    assert _cos(got[0], want) > 0.9999
+
+
+@pytest.mark.parametrize("Ci,Co,L,k,s,p,op,grp", [(64, 32, 50, 20, 10, 5, 0, 1), (32, 16, 70, 12, 6, 3, 0, 1),
+                                                  (32, 32, 40, 3, 2, 1, 1, 32), (16, 16, 33, 7, 3, 2, 0, 1)])
+def test_a_1d_transposed_convolution_by_its_phases(Ci, Co, L, k, s, p, op, grp):
+    """legal._deconv1d (strides the NPU's deconvolution does not take,
+    depthwise: Kokoro's generator) computes the ConvTranspose's values."""
+    from onnx.reference import ReferenceEvaluator
+    from rnpu import legal
+    rng = np.random.default_rng(k * s + grp)
+    w = rng.standard_normal((Ci, Co // grp, k)).astype(np.float32)
+    b = rng.standard_normal(Co).astype(np.float32)
+    Lo = (L - 1) * s - 2 * p + k + op
+    m = _model([h.make_node("ConvTranspose", ["x", "w", "b"], ["y"], kernel_shape=[k], strides=[s], pads=[p, p],
+                            output_padding=[op], group=grp)],
+               [h.make_tensor_value_info("x", T.FLOAT, [1, Ci, L])], [h.make_tensor_value_info("y", T.FLOAT, [1, Co, Lo])],
+               [nh.from_array(w, "w"), nh.from_array(b, "b")])
+    x = rng.standard_normal((1, Ci, L)).astype(np.float32)
+    want = _ort(m, [x])[0]
+    g = ir.load_model(m) if hasattr(ir, "load_model") else None
+    if g is None:
+        import tempfile, os
+        f = os.path.join(tempfile.mkdtemp(), "m.onnx")
+        save(m, f)
+        g = ir.load(f, None)
+    ir.probe(g, {"x": x})
+    f = legal.forms(g, g.nodes[0])
+    assert f is not None
+    nodes, consts, shapes = f
+    g2 = legal._copy(g)
+    legal.apply(g2, g2.nodes[0], f)
+    g2.toposort()
+    got = ReferenceEvaluator(g2.to_onnx()).run(None, {"x": x})[0]
+    np.testing.assert_allclose(got, want, rtol=1e-4, atol=1e-4 * float(np.abs(want).max()))
+
+
+def _masked_group_norm(x, m, cnt, C, L, a=None, b=None, pre=""):
+    """Nodes of a group normalisation of one channel a group over the positions m marks (Kokoro's AdaIN, as
+    kokoro_export writes it), then times a and plus b (per channel) if given: (nodes, output)."""
+    p = pre
+    nodes = [h.make_node("Reshape", [x, p + "s4"], [p + "r"]),
+             h.make_node("Reshape", [m, p + "m4s"], [p + "m4"]),
+             h.make_node("Mul", [p + "r", p + "m4"], [p + "rm"]),
+             h.make_node("ReduceSum", [p + "rm", p + "ax"], [p + "sm"], keepdims=1),
+             h.make_node("Div", [p + "sm", cnt], [p + "mean"]),
+             h.make_node("Sub", [p + "r", p + "mean"], [p + "d"]),
+             h.make_node("Mul", [p + "d", p + "m4"], [p + "dm"]),
+             h.make_node("Pow", [p + "dm", p + "two"], [p + "sq"]),
+             h.make_node("ReduceSum", [p + "sq", p + "ax"], [p + "ss"], keepdims=1),
+             h.make_node("Div", [p + "ss", cnt], [p + "var"]),
+             h.make_node("Add", [p + "var", p + "eps"], [p + "ve"]),
+             h.make_node("Sqrt", [p + "ve"], [p + "sd"]),
+             h.make_node("Div", [p + "d", p + "sd"], [p + "y4"]),
+             h.make_node("Reshape", [p + "y4", p + "s3"], [p + "y3"])]
+    out = p + "y3"
+    if a is not None:
+        nodes += [h.make_node("Mul", [out, a], [p + "ya"]), h.make_node("Add", [p + "ya", b], [p + "yb"])]
+        out = p + "yb"
+    inits = [nh.from_array(np.array([1, C, 1, L], np.int64), p + "s4"), nh.from_array(np.array([1, 1, 1, L], np.int64), p + "m4s"),
+             nh.from_array(np.array([2, 3], np.int64), p + "ax"), nh.from_array(np.array(2.0, np.float32), p + "two"),
+             nh.from_array(np.array(1e-5, np.float32), p + "eps"), nh.from_array(np.array([1, C, L], np.int64), p + "s3")]
+    return nodes, out, inits
+
+
+@board
+def test_a_masked_group_norm_with_a_run_time_scale_and_shift_on_the_npu(tmp_path):
+    """Kokoro's AdaIN: the statistics over the real frames, then a scale and
+    shift per channel made at run time from the style (GroupNormCoef takes
+    them: the normalisation stays one NPU convolution)."""
+    rng = np.random.default_rng(3)
+    C, Tn, S = 64, 300, 16
+    w0 = (rng.standard_normal((C, C, 1)) / np.sqrt(C)).astype(np.float32)
+    fc = (rng.standard_normal((S, 2 * C)) * 0.3).astype(np.float32)
+    w1 = (rng.standard_normal((C, C, 3)) / np.sqrt(3 * C)).astype(np.float32)
+    gn, out, inits = _masked_group_norm("x0", "m", "cnt", C, Tn, "ga", "be")
+    nodes = [h.make_node("Conv", ["x", "w0"], ["x0"], kernel_shape=[1]),
+             h.make_node("MatMul", ["st", "fc"], ["h"]),
+             h.make_node("Split", ["h", "sp"], ["g0", "b0"], axis=1),
+             h.make_node("Unsqueeze", ["g0", "ax2"], ["ga"]), h.make_node("Unsqueeze", ["b0", "ax2"], ["be"])] + gn + \
+        [h.make_node("Conv", [out, "w1"], ["y"], kernel_shape=[3], pads=[1, 1])]
+    inits += [nh.from_array(w0, "w0"), nh.from_array(fc, "fc"), nh.from_array(w1, "w1"),
+              nh.from_array(np.array([C, C], np.int64), "sp"), nh.from_array(np.array([2], np.int64), "ax2")]
+    m = _model(nodes, [h.make_tensor_value_info("x", T.FLOAT, [1, C, Tn]), h.make_tensor_value_info("st", T.FLOAT, [1, S]),
+                       h.make_tensor_value_info("m", T.FLOAT, [1, 1, Tn]), h.make_tensor_value_info("cnt", T.FLOAT, [1])],
+               [h.make_tensor_value_info("y", T.FLOAT, [1, C, Tn])], inits)
+    n = 220
+    feeds = [rng.standard_normal((1, C, Tn)).astype(np.float32), rng.standard_normal((1, S)).astype(np.float32),
+             (np.arange(Tn) < n).astype(np.float32)[None, None], np.float32([n])]
+    feeds[0][..., n:] = 0
+    want = _ort(m, feeds)[0]
+    got, text = _compile_run(m, tmp_path, feeds, ["--precision", "fp16", "--plain-inputs", "--input-type", "f32"])
+    assert "GroupNormCoef" in text and " Mul:" not in text and " Add:" not in text, text  # (no CPU scale, shift)
+    assert _cos(got[0][..., :n], want[..., :n]) > 0.9999
+
+
+@board
+def test_a_square_sequence_transposed_into_a_group_norm(tmp_path):
+    """[1, Tn, C] made on the CPU, transposed to [1, C, Tn] for a group
+    normalisation (Kokoro: after its LSTM, T = C = 512): the transpose is
+    no free alias there (it was, the channels read as the frames)."""
+    rng = np.random.default_rng(4)
+    C = Tn = 64
+    w1 = (rng.standard_normal((C, C, 3)) / np.sqrt(3 * C)).astype(np.float32)
+    gn, out, inits = _masked_group_norm("xt", "m", "cnt", C, Tn)
+    nodes = [h.make_node("Cos", ["x"], ["xc"]), h.make_node("Transpose", ["xc"], ["xt"], perm=[0, 2, 1])] + gn + \
+        [h.make_node("Conv", [out, "w1"], ["y"], kernel_shape=[3], pads=[1, 1])]
+    inits.append(nh.from_array(w1, "w1"))
+    m = _model(nodes, [h.make_tensor_value_info("x", T.FLOAT, [1, Tn, C]), h.make_tensor_value_info("m", T.FLOAT, [1, 1, Tn]),
+                       h.make_tensor_value_info("cnt", T.FLOAT, [1])], [h.make_tensor_value_info("y", T.FLOAT, [1, C, Tn])], inits)
+    feeds = [rng.standard_normal((1, Tn, C)).astype(np.float32), np.ones((1, 1, Tn), np.float32), np.float32([Tn])]
+    want = _ort(m, feeds)[0]
+    got, _ = _compile_run(m, tmp_path, feeds, ["--precision", "fp16", "--plain-inputs", "--input-type", "f32"])
+    assert _cos(got[0], want) > 0.9999
+
+
+@board
+@pytest.mark.parametrize("C,L", [(32, 61441), (128, 12000)])
+def test_a_frame_mask_over_a_long_row(C, L, tmp_path):
+    """x * m with m [1, 1, L] (a 1 -> C convolution of the mask, times x in
+    its EW stage) in column bands past the 13-bit line notch: the operand's
+    third surface on was read from the wrong columns."""
+    rng = np.random.default_rng(C + L)
+    w0 = (rng.standard_normal((C, C, 1)) / np.sqrt(C)).astype(np.float32)
+    m = _model([h.make_node("Conv", ["x", "w0"], ["x0"], kernel_shape=[1]), h.make_node("Mul", ["x0", "m"], ["y0"]),
+                h.make_node("Conv", ["y0", "w1"], ["y"], kernel_shape=[1])],
+               [h.make_tensor_value_info("x", T.FLOAT, [1, C, L]), h.make_tensor_value_info("m", T.FLOAT, [1, 1, L])],
+               [h.make_tensor_value_info("y", T.FLOAT, [1, C, L])], [nh.from_array(w0, "w0"), nh.from_array(w0, "w1")])
+    feeds = [rng.standard_normal((1, C, L)).astype(np.float32), (np.arange(L) < L * 3 // 4).astype(np.float32)[None, None]]
+    want = _ort(m, feeds)[0]
+    got, text = _compile_run(m, tmp_path, feeds, ["--precision", "fp16", "--plain-inputs", "--input-type", "f32"])
+    assert " Mul:" not in text, text
+    assert _cos(got[0], want) > 0.9999
+
+
+@board
+def test_a_sum_of_two_long_rows_on_the_npu(tmp_path):
+    """a + b of two [1, C, 61441] maps the NPU makes (the DPU alone, its
+    cube width 13 bits): column bands of the one row."""
+    rng = np.random.default_rng(5)
+    C, L = 64, 61441
+    ws = [(rng.standard_normal((C, C, 1)) / np.sqrt(C)).astype(np.float32) for _ in range(3)]
+    m = _model([h.make_node("Conv", ["x", "w0"], ["a"], kernel_shape=[1]), h.make_node("Conv", ["x", "w1"], ["b"], kernel_shape=[1]),
+                h.make_node("Add", ["a", "b"], ["s"]), h.make_node("Conv", ["s", "w2"], ["y"], kernel_shape=[1])],
+               [h.make_tensor_value_info("x", T.FLOAT, [1, C, L])], [h.make_tensor_value_info("y", T.FLOAT, [1, C, L])],
+               [nh.from_array(w, f"w{k}") for k, w in enumerate(ws)])
+    x = rng.standard_normal((1, C, L)).astype(np.float32)
+    want = _ort(m, [x])[0]
+    got, text = _compile_run(m, tmp_path, [x], ["--precision", "fp16", "--plain-inputs", "--input-type", "f32"])
+    assert "NpuAdd" in text and " Add:" not in text, text
+    assert _cos(got[0], want) > 0.9999

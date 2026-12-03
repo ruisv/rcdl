@@ -687,8 +687,8 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
   if (bytes.size() < 8 || std::memcmp(bytes.data(), "RNPU", 4) != 0) fail(path + " is not an .rnpu file");
   uint32_t ver;
   std::memcpy(&ver, bytes.data() + 4, 4);
-  if (ver != 3) fail(path + ": .rnpu format " + std::to_string(ver) + " (this runtime reads format 3)");
-  p.file = mpack::Parser(bytes.data() + 8, bytes.size() - 8).parse();
+  if (ver != 3 && ver != 4) fail(path + ": .rnpu format " + std::to_string(ver) + " (this runtime reads formats 3 and 4)");
+  p.file = mpack::Parser(bytes.data() + 8, bytes.size() - 8, ver == 4).parse();
   std::vector<char>().swap(bytes);  // the parsed tree holds what is needed
   const mpack::Value& F = p.file;
   const mpack::Value& T = F["tensors"];
@@ -838,6 +838,11 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
         d.pad_right = int(pads[3]);
         d.depthwise = nv["depthwise"].asInt() != 0;
         if (nv.has("deconv")) d.deconv = int(nv["deconv"].asInt());
+        if (nv.has("dil")) {
+          const auto dil = nv["dil"].ints();
+          d.dilation_h = int(dil[0]);
+          d.dilation = int(dil[1]);
+        }
         if (nv.has("deconv_h")) d.deconv_h = int(nv["deconv_h"].asInt());
         d.relu = nv["relu"].asInt() != 0;
         const int act = int(nv["act"].asInt());

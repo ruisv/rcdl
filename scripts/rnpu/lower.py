@@ -352,11 +352,7 @@ def cpu_node(em, n):
         return em.node(op, ins[:3], outs, axis=_axis(n.attr("axis", 1), rank) if rank else 0,
                        block=int(n.attr("block_size", 0)), lo=float(lo), hi=float(hi))
     if op in ("LSTM", "GRU", "RNN"):
-        acts = n.attr("activations")
-        if len(ins) > 4 and ins[4]:
-            T_ = int(g.shape[x][0])
-            if ins[4] not in g.consts or any(int(v) != T_ for v in np.asarray(g.consts[ins[4]]).reshape(-1)):
-                die(f"{n.name}: sequences of different lengths")
+        acts = n.attr("activations")  # (sequence_lens, ins[4], constant or not: the kernel reads it)
         D_ = 2 if n.attr("direction", "forward") == "bidirectional" else 1
         T_, B_, H_ = int(g.shape[x][0]), int(g.shape[x][1]), int(n.attr("hidden_size"))
         outs = list(outs)

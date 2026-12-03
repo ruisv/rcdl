@@ -69,7 +69,8 @@ struct Value {
 
 class Parser {
  public:
-  Parser(const char* p, size_t n) : p_(p), n_(n) {}
+  /// `refs`: the file is format 4 (a large blob may be named again by reference).
+  Parser(const char* p, size_t n, bool refs = false) : refs_(refs), p_(p), n_(n) {}
   Value parse() {
     Value v;
     const uint8_t tag = get<uint8_t>();
@@ -79,7 +80,17 @@ class Parser {
       case Value::kInt: v.i = get<int64_t>(); break;
       case Value::kFloat: v.f = get<double>(); break;
       case Value::kStr: v.s = bytes(get<uint32_t>()); break;
-      case Value::kBytes: v.s = bytes(size_t(get<uint64_t>())); break;
+      case Value::kBytes:
+        v.s = bytes(size_t(get<uint64_t>()));
+        if (refs_ && v.s.size() >= kShared) shared_.push_back(v.s);
+        break;
+      case kRef: {  // (format 4: the same bytes as an earlier large blob)
+        const uint32_t k = get<uint32_t>();
+        if (!refs_ || k >= shared_.size()) Value::fail("corrupt model file (bad reference)");
+        v.kind = Value::kBytes;
+        v.s = shared_[k];
+        break;
+      }
       case Value::kList: {
         const uint32_t n = get<uint32_t>();
         v.list.reserve(n);
@@ -99,7 +110,14 @@ class Parser {
     return v;
   }
 
+  static constexpr size_t kShared = size_t(1) << 16;  // (mpack.py's SHARED)
+  static constexpr uint8_t kRef = 7;
+
  private:
+  // Format 4 (refs): the blobs a reference may name, in file order, copied
+  // (the tree's own strings move as it grows).
+  bool refs_ = false;
+  std::vector<std::string> shared_;
   template <typename T>
   T get() {
     if (pos_ + sizeof(T) > n_) Value::fail("truncated model file");

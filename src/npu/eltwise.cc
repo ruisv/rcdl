@@ -214,21 +214,36 @@ struct Add::Impl {
   size_t bytes() const { return size_t(divUp(unsigned(d.c), cpa())) * 16 * d.h * d.w; }
 
   std::vector<TaskCommands> commands() const {
-    // One task, or on all cores one row band per core.
-    const unsigned parts = core == kAllCores ? 3 : 1, H = unsigned(d.h);
+    // One task, or on all cores one row band per core. One row past the
+    // DPU's 13-bit width (a 1-D sequence: Kokoro's 61441 positions): column
+    // bands, each a slice of every surface, on the cores in turn.
+    const unsigned parts = core == kAllCores ? 3 : 1, H = unsigned(d.h), W = unsigned(d.w);
     std::vector<TaskCommands> tasks;
+    if (H == 1 && W > kMaxBandW) {
+      const unsigned n = std::max(parts, divUp(W, kMaxBandW));
+      for (unsigned b = 0; b < n; ++b) {
+        const unsigned x0 = W * b / n, x1 = W * (b + 1) / n;
+        tasks.push_back(band(0, 1, x0, x1));
+        tasks.back().core = int(b % parts);
+      }
+      return tasks;
+    }
     for (unsigned b = 0; b < parts; ++b) {
       const unsigned r0 = H * b / parts, r1 = H * (b + 1) / parts;
       if (r1 == r0) continue;
-      tasks.push_back(band(r0, r1));
+      tasks.push_back(band(r0, r1, 0, W));
       tasks.back().core = int(b);
     }
     return tasks;
   }
 
-  TaskCommands band(unsigned r0, unsigned r1) const {
+  static constexpr unsigned kMaxBandW = 8191;  // (DPU_DATA_CUBE_WIDTH: 13 bits)
+
+  /// Rows r0..r1 of columns x0..x1 (columns: of a one-row tensor only).
+  TaskCommands band(unsigned r0, unsigned r1, unsigned x0, unsigned x1) const {
     const unsigned c16 = divUp(unsigned(d.c), cpa()) * cpa(), plane = unsigned(d.w * d.h);
-    const uint32_t skip = r0 * unsigned(d.w) * 16;  // bytes to the band in each surface
+    const unsigned bw = x1 - x0;  // the band's width
+    const uint32_t skip = (r0 * unsigned(d.w) + x0) * 16;  // bytes to the band in each surface
     DpuJob j;
     if (d.fp16) {
       // The vendor runtime's fp16 add / multiply (DPU alone, both operands
@@ -244,19 +259,19 @@ struct Add::Impl {
       j.rdma_feature_mode = 0x17849;  // fp16 in and processing, MRDMA fp16 -> fp32, from memory
       j.dst = bo.addr(out) + skip;
       j.dst_surf_stride = plane;
-      j.width = unsigned(d.w);
+      j.width = bw;
       j.height = r1 - r0;
       j.channels = c16;
       j.orig_channels = unsigned(d.c);
       j.surface_add = plane;
-      j.rdma_width = unsigned(d.w);
+      j.rdma_width = bw;
       j.rdma_height = r1 - r0;
       j.rdma_channels = c16;
       j.src = ba.addr(a) + skip;
       j.erdma = true;
       j.ew_base = bb.addr(b) + skip;
       j.ew_surf_stride = plane;
-      j.surf_notch = (unsigned(d.h) - (r1 - r0)) * unsigned(d.w) * 16;
+      j.surf_notch = (unsigned(d.h) * unsigned(d.w) - (r1 - r0) * bw) * 16;
       std::vector<uint64_t> w;
       emitDpuJob(w, j);
       return dpuTask(std::move(w));
@@ -264,7 +279,7 @@ struct Add::Impl {
     j.data_format = DPU_DATA_FORMAT_BS_MUL_SHIFT_VALUE_NEG(rq.a_shift);
     j.dst = bo.addr(out) + skip;
     j.dst_surf_stride = plane;
-    j.width = unsigned(d.w);
+    j.width = bw;
     j.height = r1 - r0;
     j.channels = c16;
     j.orig_channels = unsigned(d.c);
@@ -284,14 +299,14 @@ struct Add::Impl {
     j.out_scale = rq.scale;
     j.out_shift = rq.shift;
     j.surface_add = plane;
-    j.rdma_width = unsigned(d.w);
+    j.rdma_width = bw;
     j.rdma_height = r1 - r0;
     j.rdma_channels = c16;
     j.src = ba.addr(a) + skip;
     j.erdma = true;
     j.ew_base = bb.addr(b) + skip;
     j.ew_surf_stride = plane;
-    j.surf_notch = (unsigned(d.h) - (r1 - r0)) * unsigned(d.w) * kAtom;
+    j.surf_notch = (unsigned(d.h) * unsigned(d.w) - (r1 - r0) * bw) * kAtom;
     std::vector<uint64_t> w;
     emitDpuJob(w, j);
     return dpuTask(std::move(w));

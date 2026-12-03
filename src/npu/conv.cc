@@ -56,6 +56,10 @@ namespace {
 
 // Convolution buffer (CBUF): 12 banks x 256 entries x 128 bytes per core.
 constexpr unsigned kCbufBanks = 12;
+
+// CONV_CON3's ATROUS fields: a dilation of d written as d - 1, as NVDLA's
+// x/y_dilation_ext (measured: d itself gets every dilated case wrong).
+unsigned atrous(int d) { return unsigned(d - 1); }
 constexpr unsigned kCbufEntriesPerBank = 256;
 constexpr unsigned kCbufEntrySize = 32768 / kCbufEntriesPerBank;
 constexpr unsigned kFeatureAtomic = 16;  // int8 channels per feature atomic (C2)
@@ -296,6 +300,7 @@ struct Conv2d::Impl {
   bool packRows(const uint8_t* w, const int32_t* b, std::vector<uint8_t>& pw, std::vector<int32_t>& pb) {
     const Conv2dDesc& u = user;
     if (!u.pack_rows || u.depthwise || u.add || u.max_pool.enabled || u.fp16 || u.deconv || !u.prelu.empty() ||
+        u.dilation != 1 || u.dilationH() != 1 ||
         !u.row_scale.empty() || !u.col_scale.empty() || (u.in_c == 1 && !u.fp16))
       return false;  // (a PReLU's slopes are per output channel; factors per output row and column;
                      // one input channel is two, the constructor's)
@@ -397,7 +402,7 @@ struct Conv2d::Impl {
     // too, each starting on a 16-byte cell, bandStart)
     if ((pix && !(pk && d.in_h == 1)) || pack_in > 1 || pack_out > 1) return 1;
     const unsigned wb = weightBanks(kernels), kgb = kernelGroupBanks();
-    const unsigned need = unsigned(d.kernel_h + d.strideH());
+    const unsigned need = unsigned(d.extentH() + d.strideH());
     auto fits = [&](unsigned xw) {
       bool reuse = wb < kCbufBanks;
       const auto rows = [&](unsigned banks) { return kCbufEntriesPerBank * banks / entriesPerSlice(xw); };
@@ -409,7 +414,7 @@ struct Conv2d::Impl {
     unsigned n = 1;
     for (;;) {
       const unsigned ow = divUp(unsigned(d.outW()), n);
-      const unsigned xw = std::min((ow - 1) * unsigned(d.stride) + unsigned(d.kernel_w), unsigned(d.in_w));
+      const unsigned xw = std::min((ow - 1) * unsigned(d.stride) + unsigned(d.extentW()), unsigned(d.in_w));
       // (CNA_DATA_SIZE0/2: input and output widths of 11 bits)
       if ((rowEntries64(xw) <= 2048 && xw <= 0x7ffu && ow <= 0x7ffu && fits(xw)) || ow <= 1) return n;
       ++n;
@@ -436,10 +441,10 @@ struct Conv2d::Impl {
   /// Fills in a task's sizes and offsets from its input rows and padding;
   /// `out_row` is its first output row.
   void finishTask(Task& t, unsigned out_row) const {
-    const unsigned sx = d.stride, sy = d.strideH(), kh = d.kernel_h, H = d.in_h;
+    const unsigned sx = d.stride, sy = d.strideH(), kh = d.extentH(), H = d.in_h;
     t.bottom_slice = std::min(t.bottom_slice, H - 1);
     t.input_height = t.bottom_slice - t.top_slice + 1;
-    t.output_width = ((t.xw ? t.xw : d.in_w) + t.pad_left + t.pad_right - d.kernel_w) / sx + 1;
+    t.output_width = ((t.xw ? t.xw : d.in_w) + t.pad_left + t.pad_right - d.extentW()) / sx + 1;
     t.output_height = (t.input_height + t.pad_top + t.pad_bottom - kh) / sy + 1;
     t.atomic_count = t.output_width * t.output_height;
     // Packed rows start every pack_in / pack_out rows of the tensors.
@@ -468,7 +473,7 @@ struct Conv2d::Impl {
   /// on, and given the set of its product.
   void regionTasks() {
     const unsigned OH = unsigned(d.outH()), OW = unsigned(d.outW()), sx = unsigned(d.stride),
-                   sy = d.strideH(), kw = unsigned(d.kernel_w), kh = d.kernel_h, W = d.in_w, H = d.in_h;
+                   sy = d.strideH(), kw = unsigned(d.extentW()), kh = d.extentH(), W = d.in_w, H = d.in_h;
     const std::vector<float> fs = regionFactors();
     std::vector<unsigned> cc = {0}, rc = {0};
     for (unsigned x = 1; x < OW; ++x)
@@ -524,7 +529,7 @@ struct Conv2d::Impl {
     const unsigned bands = columnBands();
     if (bands == 1) return rowTasksOf(kn, 0, d.in_w, 0, unsigned(d.outW()), d.pad_left, d.pad_right);
     std::vector<Task> all;
-    const unsigned sx = unsigned(d.stride), kw = unsigned(d.kernel_w), W = d.in_w;
+    const unsigned sx = unsigned(d.stride), kw = unsigned(d.extentW()), W = d.in_w;
     for (unsigned b = 0; b < bands; ++b) {
       const unsigned o0 = bandStart(b, bands), o1 = bandStart(b + 1, bands);
       if (o1 == o0) continue;
@@ -554,7 +559,7 @@ struct Conv2d::Impl {
     // or they are streamed instead (fp16 3x3 stride 2 over 128 channels:
     // 9 banks of weights left 4 rows of a 5-row window).
     if (reuse && in_banks_needed > kCbufBanks - w_banks_needed &&
-        kCbufEntriesPerBank * (kCbufBanks - w_banks_needed) / eps < unsigned(d.kernel_h + d.strideH()))
+        kCbufEntriesPerBank * (kCbufBanks - w_banks_needed) / eps < unsigned(d.extentH() + d.strideH()))
       reuse = false;
     // Streamed, the weight banks hold two groups of kernels at least (the
     // engine fetches one while it uses the other: measured, a 1x1
@@ -569,7 +574,7 @@ struct Conv2d::Impl {
     }
     const unsigned avail_in = kCbufBanks - min_w;
     const unsigned avail_w = min_w;
-    const unsigned kh = d.kernel_h, s = d.strideH(), H = d.in_h;
+    const unsigned kh = d.extentH(), s = d.strideH(), H = d.in_h;
     std::vector<Task> ts;
 
     if (in_banks_needed <= avail_in) {
@@ -814,7 +819,7 @@ struct Conv2d::Impl {
       // core b computing band b, each band in as many tasks as the
       // convolution buffer needs. A task reads the input rows its outputs'
       // windows cover, padding only where those reach past the input.
-      const unsigned OH = unsigned(d.outH()), H = d.in_h, kh = d.kernel_h, s = d.strideH();
+      const unsigned OH = unsigned(d.outH()), H = d.in_h, kh = d.extentH(), s = d.strideH();
       const unsigned eps = entriesPerSlice();
       const unsigned in_banks_needed = inputBanks();
       const unsigned w_banks_needed = weightBanks(kernels);
@@ -1280,7 +1285,8 @@ struct Conv2d::Impl {
     // one tensor row down, and skips that row after each line (the notch).
     const unsigned out_surf_stride = pack_out > 1 ? d.outW() : d.outW() * d.outH();
     // (output columns a band, or a task over the whole input's width, leaves to others)
-    unsigned skip = t.output_width < unsigned(d.outW()) ? unsigned(d.outW()) - t.output_width : 0;
+    const unsigned col_skip = t.output_width < unsigned(d.outW()) ? unsigned(d.outW()) - t.output_width : 0;
+    unsigned skip = col_skip;
     // A band of one output row has no next line to skip to: a 1-D
     // convolution over a long sequence (wav2vec2's 64000 columns) past the
     // 13-bit notch writes 0 there (probed: 1-D convolutions of 1 to 32
@@ -1344,12 +1350,15 @@ struct Conv2d::Impl {
     emit(REG_CNA_CONV_CON2,
          CNA_CONV_CON2_FEATURE_GRAINS(pix ? t.input_height
                                           : std::min(1023u, std::max(unsigned(50 + d.strideH() + 1),
-                                                                     t.input_height + unsigned(d.kernel_h) + 1))));
+                                                                     t.input_height + unsigned(d.extentH()) + 1))));
     emit(REG_CNA_CONV_CON3,
          CNA_CONV_CON3_CONV_X_STRIDE(d.stride) | CNA_CONV_CON3_CONV_Y_STRIDE(d.strideH()) |
              (d.deconv ? CNA_CONV_CON3_DECONV_X_STRIDE(unsigned(d.deconv) - 1) |
                              CNA_CONV_CON3_DECONV_Y_STRIDE(unsigned(d.deconvH()) - 1)
-                       : 0u));
+                       : 0u) |
+             (d.dilation > 1 || d.dilationH() > 1
+                  ? CNA_CONV_CON3_ATROUS_X_DILATION(atrous(d.dilation)) | CNA_CONV_CON3_ATROUS_Y_DILATION(atrous(d.dilationH()))
+                  : 0u));
     // Pixel input: the buffer width must be the memory stride (rows are
     // addressed by it); DMA_WIDTH below is the image width. (One row of
     // packed pixels in column bands: the band's width.)
@@ -1575,7 +1584,10 @@ struct Conv2d::Impl {
          biases->dmaAddr() + (pc_mul ? t.k0 / 8 * 64 + size_t(t.set) * divUp(out_c_aligned, 8) * 64 : t.k0 * 4));
     emit(REG_DPU_RDMA_RDMA_NRDMA_CFG, preluOn() || prelu8pc() ? DPU_RDMA_RDMA_NRDMA_CFG_NRDMA_DATA_USE(4) : 0);
     emit(REG_DPU_RDMA_RDMA_BN_BASE_ADDR, preluOn() || prelu8pc() ? slopes->dmaAddr() + t.k0 * 2 : 0);
-    const unsigned notch = out_plane + d.outW() * (d.outH() - t.output_height) + add_skip;
+    // (the columns the band leaves, even where its line notch is 0: one row,
+    // past the 13-bit field; else the addend's third surface on is read
+    // that many columns early: Kokoro's frame mask times 128 channels)
+    const unsigned notch = out_plane + d.outW() * (d.outH() - t.output_height) + (d.add ? col_skip : 0);
     if (d.add) {
       emit(REG_DPU_RDMA_RDMA_ERDMA_CFG, DPU_RDMA_RDMA_ERDMA_CFG_ERDMA_DATA_MODE(1) |
                                             DPU_RDMA_RDMA_ERDMA_CFG_ERDMA_DATA_SIZE(f16() ? 2 : 1));
@@ -1797,6 +1809,9 @@ Conv2d::Conv2d(const Device& dev, const Conv2dDesc& desc, const uint8_t* weights
     fail("single-channel input: a depthwise or packed one is not supported");
   }
   if (d.kernel_h < 1 || d.kernel_w < 1 || d.kernel_h > 16 || d.kernel_w > 16) fail("kernel sides must be 1..16");
+  if (d.dilation < 1 || d.dilationH() < 1 || d.dilation > 31 || d.dilationH() > 31) fail("dilations must be 1..31");
+  if ((d.dilation > 1 || d.dilationH() > 1) && (d.deconv || p.pix || d.max_pool.enabled))
+    fail("dilation: not with a transposed convolution, pixel or packed input, or a fused pool");
   if (d.add_mul && (!d.fp16 || !d.add)) fail("add_mul: an fp16 convolution with an addend");
   if (d.add_min && (!d.fp16 || !d.add || d.add_mul)) fail("add_min: an fp16 convolution with an addend, no product");
   if (d.bf16 && (!d.fp16 || d.add || d.activation != Activation::kNone || !d.prelu.empty()))

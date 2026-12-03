@@ -40,6 +40,48 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the character. On an RK3588: 357 ms for the window, 17.5 ms a token (a
   5.9 s sentence in 0.8 s). SentencePiece decoding now keeps byte-fallback
   pieces (`<0x41>`) as their bytes.
+- **Open NPU backend: dilated convolutions on the NPU.** The convolution
+  engine's atrous fields (CONV_CON3, the dilation less one: measured) take a
+  dilated convolution's taps apart, its tasks and column bands sized by the
+  window the taps span; a 1-D one padded past the register's 15 (11 taps 5
+  apart: 25) gets the rest of its padding from a depthwise copy first. They
+  ran on the CPU: Kokoro's generator has 16, most of its 13.6 s on one core.
+- **Open NPU backend: 1-D transposed convolutions of any stride.** One the
+  deconvolution mode does not take (strides other than 2, 4 and 8,
+  depthwise) is its output phases: each an ordinary convolution, all of
+  them the channels of one (the padding's offset folded into their taps),
+  then interleaved. A transposed convolution is worth bringing its input
+  over to the NPU for, as an LSTM is.
+- **Open NPU backend: 1-D sequences past 2047 positions.** A per-channel
+  scale or shift over a long row (with any chain of elementwise operators
+  after it as its table) runs as a convolution in column bands, and the
+  DPU's sum or product of two such rows in column bands of its own (its
+  cube width is 13 bits). An activation by itself over such a row stays on
+  the CPU: in a table every value is rounded to the output's step, which
+  wav2vec2's feature encoder does not stand. With the dilated and
+  transposed convolutions below, the model zoo's MMS-TTS decoder runs in
+  1.5 s instead of 4.3 and its DeepLabV3 in 124 ms instead of 323 (fp16, one
+  core, the same results).
+- **Open NPU backend: a group normalisation with a scale and shift made at
+  run time** (AdaIN: one plus gamma and beta from a style vector) is still
+  one NPU convolution, the CPU folding them into its per-channel
+  coefficients.
+- **Open NPU backend: recurrent layers over padded sequences.** LSTM, GRU
+  and RNN take their sequence lengths at run time (ONNX's sequence_lens: a
+  reverse direction starts at its sequence's last step, the output is zero
+  past it). The CPU kernels compute the input's part of every gate in one
+  matrix product and run both directions at once: a bidirectional LSTM
+  over 512 steps of 640 inputs, 256 hidden, 951 to 104 ms on one core.
+- **Open NPU backend: models whose activations would not fit in memory at
+  once** compile: the planner's per-tensor statistics of the sample are
+  computed inside the graph (only the numbers come out of onnxruntime),
+  where every tensor used to be kept (Kokoro's decoder, thousands of maps of
+  61441 positions: 15 GB and killed, now 1.9 GB). The same numbers, so the
+  same builds.
+- **.rnpu format 4: a weight repeated is stored once.** A model that runs
+  one layer's weights many times (ALBERT, twelve times) writes each large
+  blob once and refers back to it; a model without repeats is still format
+  3, byte for byte.
 - **Open NPU backend: attention over more than 2047 queries on the NPU.**
   The scores' softmax runs over one row of pixels, whose width was the
   convolution's 11-bit register; a convolution reading the row's maxima
@@ -1069,6 +1111,16 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   still uses `rknn_api.h`.)
 
 ### Fixed
+- **Open NPU backend: a sequence transposed into a group normalisation.**
+  A [1, T, C] tensor made on the CPU and transposed to [1, C, T] for a
+  group normalisation was taken as the same NPU tensor read as tokens,
+  which the normalisation reads as channels: wrong values (and no shape
+  error when T equals C). The transpose stays a real one there.
+- **Open NPU backend: a convolution's operand over a long row.** In column
+  bands of a one-row map, where the line notch is cleared (past its 13
+  bits), the operand's surface notch was cleared with it: from the third
+  group of channels on, the operand was read from the wrong columns (a
+  frame mask times 32 channels or more over 12000 positions or more).
 - **Open NPU backend: a split of a table's product read its integers as
   values.** In fp16 a sigmoid (or any table) writes integers times its step,
   and a product with it, x sigmoid(x), carries that step. The compiler
