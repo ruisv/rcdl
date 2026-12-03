@@ -7,11 +7,18 @@ calibrate() returns {tensor: (lo, hi)} in real values: the min / max seen
 (method "minmax"), the 0.001 % and 99.999 % points of a histogram over
 that range ("percentile", a second pass), which a few outliers then no
 longer stretch, or the range of least uint8 quantization error on that
-histogram ("mse", quant.mse_range).
+histogram ("mse", quant.mse_range). Over the finite values only: a tensor
+can hold an inf by design (RT-DETR fills the anchors it masks out with one),
+and its range is that of the values a quantized one could carry.
 """
 import numpy as np
 
 from . import ir
+
+
+def _finite(v):
+    v = np.asarray(v)
+    return v if np.all(np.isfinite(v)) else v[np.isfinite(v)]
 
 
 def calibrate(g, feeds_iter, method="minmax", bins=4096, pct=99.999):
@@ -21,6 +28,9 @@ def calibrate(g, feeds_iter, method="minmax", bins=4096, pct=99.999):
         for k, v in ir.run(g, feeds, all_outputs=True).items():
             v = np.asarray(v)
             if v.dtype.kind != "f" or v.size == 0:
+                continue
+            v = _finite(v)
+            if v.size == 0:
                 continue
             a, b = float(v.min()), float(v.max())
             lo[k] = min(lo.get(k, a), a)
@@ -35,7 +45,7 @@ def calibrate(g, feeds_iter, method="minmax", bins=4096, pct=99.999):
         for k, v in ir.run(g, feeds, all_outputs=True).items():
             if k not in lo or hi[k] <= lo[k]:
                 continue
-            h, _ = np.histogram(np.asarray(v, np.float64).reshape(-1), bins=bins, range=(lo[k], hi[k]))
+            h, _ = np.histogram(_finite(np.asarray(v, np.float64)).reshape(-1), bins=bins, range=(lo[k], hi[k]))
             hist[k] = hist.get(k, 0) + h
     out = {}
     if method == "mse":
@@ -65,8 +75,12 @@ def calibrate_channels(g, feeds_list, names, method="minmax", bins=2048, pct=99.
         vals = ir.run(g, feeds, all_outputs=True)
         for n in names:
             v = np.moveaxis(np.asarray(vals[n], np.float64), 1, 0).reshape(g.shape[n][1], -1)
-            lo[n] = np.minimum(lo.get(n, v.min(1)), v.min(1))
-            hi[n] = np.maximum(hi.get(n, v.max(1)), v.max(1))
+            ok = np.isfinite(v)
+            a = np.where(ok, v, np.inf).min(1)
+            b = np.where(ok, v, -np.inf).max(1)
+            a, b = np.where(ok.any(1), a, 0.0), np.where(ok.any(1), b, 0.0)
+            lo[n] = np.minimum(lo.get(n, a), a)
+            hi[n] = np.maximum(hi.get(n, b), b)
     if method == "minmax":
         return {n: (lo[n], hi[n]) for n in names}
     hist = {n: np.zeros((len(lo[n]), bins)) for n in names}
@@ -76,7 +90,7 @@ def calibrate_channels(g, feeds_list, names, method="minmax", bins=2048, pct=99.
             v = np.moveaxis(np.asarray(vals[n], np.float64), 1, 0).reshape(g.shape[n][1], -1)
             for c in range(len(v)):
                 if hi[n][c] > lo[n][c]:
-                    hist[n][c] += np.histogram(v[c], bins=bins, range=(lo[n][c], hi[n][c]))[0]
+                    hist[n][c] += np.histogram(_finite(v[c]), bins=bins, range=(lo[n][c], hi[n][c]))[0]
     if method == "mse":
         from .quant import mse_range
         return {n: tuple(np.array(x) for x in zip(*(

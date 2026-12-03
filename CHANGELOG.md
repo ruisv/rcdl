@@ -1147,6 +1147,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   still uses `rknn_api.h`.)
 
 ### Fixed
+- **int8 calibration of a model that holds an `inf` by design.** RT-DETR
+  fills the anchors it masks out with `inf`; the percentile and mse methods
+  then failed ("range not finite") and minmax took an infinite range.
+  Ranges are now taken over the finite values. Every other build compiles
+  to the same bytes as before.
 - **Open NPU backend: a sequence transposed into a group normalisation.**
   A [1, T, C] tensor made on the CPU and transposed to [1, C, T] for a
   group normalisation was taken as the same NPU tensor read as tokens,

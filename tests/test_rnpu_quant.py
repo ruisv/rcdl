@@ -115,3 +115,34 @@ def test_fake_quant_graph_quantizes_npu_tensors():
     before = [np.asarray(op.b if op.b is not None else np.zeros(16)).copy() for op in convs]
     quant.bias_correct(g_ref, P, feeds)
     assert any(not np.allclose(op.b, b0) for op, b0 in zip(convs, before))
+
+
+@pytest.mark.parametrize("method", ["minmax", "percentile", "mse"])
+def test_calibration_over_finite_values(method):
+    """A tensor that holds an inf by design (RT-DETR's masked anchors:
+    Where(valid, anchors, inf)) is calibrated over its finite values, not
+    to an infinite range, nor a histogram that cannot be made."""
+    pytest.importorskip("onnx")
+    pytest.importorskip("onnxruntime")
+    from onnx import TensorProto, helper, numpy_helper
+
+    from rnpu import calib, ir
+    nodes = [helper.make_node("Greater", ["x", "zero"], ["valid"]),
+             helper.make_node("Where", ["valid", "x", "inf"], ["masked"]),
+             helper.make_node("Relu", ["x"], ["y"])]
+    graph = helper.make_graph(
+        nodes, "t", [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4, 8, 8])],
+        [helper.make_tensor_value_info("masked", TensorProto.FLOAT, None),
+         helper.make_tensor_value_info("y", TensorProto.FLOAT, None)],
+        [numpy_helper.from_array(np.zeros(1, np.float32), "zero"),
+         numpy_helper.from_array(np.full(1, np.inf, np.float32), "inf")])
+    import onnx
+    path = os.path.join(os.environ.get("TMPDIR", "/tmp"), "rnpu_calib_inf_test.onnx")
+    onnx.save(helper.make_model(graph, opset_imports=[helper.make_opsetid("", 13)]), path)
+    g = ir.load(path)
+    rng = np.random.default_rng(3)
+    feeds = [{"x": rng.standard_normal((1, 4, 8, 8)).astype(np.float32)} for _ in range(3)]
+    ir.probe(g, feeds[0])
+    r = calib.calibrate(g, feeds, method)
+    lo, hi = r["masked"]
+    assert np.isfinite(lo) and np.isfinite(hi) and 0 < hi <= max(float(f["x"].max()) for f in feeds)
