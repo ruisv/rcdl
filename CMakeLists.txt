@@ -153,6 +153,8 @@ add_library(rcdl SHARED
   src/tasks/box_score.cc
   src/tasks/detr.cc
   src/tasks/rtmo.cc
+  src/tasks/kokoro.cc
+  src/tasks/kokoro_frontend.cc
   src/tasks/stereo.cc
   src/tasks/video_tracker.cc
   src/tasks/command.cc

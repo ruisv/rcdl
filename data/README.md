@@ -201,3 +201,12 @@ halves), each resized to 640 x 384, under its MIT licence:
 (`scripts/las2_export.py`), averaged over 4 x 4 blocks.
 `tests/test_stereo_board_py.py`.
 
+
+## tts/
+
+`kokoro_ref.npz`: Kokoro-82M v1.1-zh's own output (the kokoro package's
+KModel, Apache-2.0, its harmonic source's noise off) for one Mandarin and
+one English sentence of ours: the phonemes (misaki's, Apache-2.0), each
+token's frames and the log-mel spectrum of the speech (80 bands, float16).
+`kokoro_g2p_zh.tsv`: 30 Mandarin sentences of ours and misaki's phonemes
+for them (ZHG2P, version 1.1). `tests/test_kokoro_board_py.py`.

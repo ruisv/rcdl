@@ -7,6 +7,24 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Added
+- **Speech synthesis: `KokoroTts`** (Kokoro-82M v1.1-zh, Apache-2.0) on the
+  open NPU backend in fp16: Mandarin text in, 24 kHz speech out, in any of
+  the model's voices (`scripts/kokoro_export.py` writes them; two Mandarin
+  and one English by default). The front end is our own
+  (`KokoroFrontend`): jieba's dictionary (MIT) with pypinyin's readings
+  (MIT) as a lexicon (`scripts/kokoro_lexicon.py`), the text cut over it
+  as jieba does, misaki's tone sandhi and erhua (Apache-2.0, ported); on
+  230 sentences 1.6% of its symbols differ from misaki's own. The model is
+  three fixed-shape builds: the text side over 128 symbols, then pitch and
+  energy and the decoder for 256 or 512 frames of 25 ms (a sentence runs
+  on the shorter pair that holds it), with the CPU between them for the
+  durations, the harmonic source and the inverse STFT. Against the
+  PyTorch model on the same phonemes, 99.1% of the tokens get the same
+  frames (none more than one apart) and the log-mel spectrum is 0.23 apart
+  after alignment; speech recognition hears both alike (SenseVoice: 0.93%
+  of characters wrong in either; Moonshine: 1.04% of words). On an RK3588:
+  a 4.3 s sentence in 0.94 s on three NPU cores, 1.3 s on one. Latin words
+  are left out, as the model's own Mandarin pipeline does.
 - **Video object tracking: `VideoObjectTracker`** (EdgeTAM, Apache-2.0) on
   the open NPU backend in fp16: a click or a box on one frame, the object's
   mask on that frame and every later one, and whether it is there at all.

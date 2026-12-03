@@ -160,6 +160,7 @@ target_link_libraries(app PRIVATE rcdl::rcdl)
 | 语音识别 | `rcdl.ParaformerAsr` | Paraformer-large（中文） |
 | 多语种语音识别（语种 / 情感 / 事件标签） | `rcdl.SenseVoiceAsr` | SenseVoice-Small（中、英、粤、日、韩；开放 NPU 后端） |
 | 英文语音识别 | `rcdl.MoonshineAsr` | Moonshine v2 small（开放 NPU 后端） |
+| 中文语音合成（多音色，24 kHz） | `rcdl.KokoroTts` | Kokoro-82M v1.1-zh（开放 NPU 后端） |
 | 说话人识别（声纹嵌入） | `rcdl.SpeakerEmbedder` | CAM++ 中英（开放 NPU 后端） |
 | 人脸活体检测 | `rcdl.FaceLiveness` | MiniFASNet V2 + V1SE（开放 NPU 后端） |
 | 度量深度（米） | `Engine.depth_estimator(normalize=False)` | Depth Anything V2 Metric Small 室内 / 室外（开放 NPU 后端） |

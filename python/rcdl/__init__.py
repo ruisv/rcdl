@@ -24,6 +24,11 @@ except ImportError as _e:
     raise
 from rcdl_py import (
     MoonshineConfig,
+    KokoroConfig,
+    KokoroFrontend,
+    KokoroResult,
+    KokoroTtsResult,
+    KokoroVocab,
     quiet_cut,
     AsyncVideoDetectionPipeline,
     Classifier,
@@ -463,6 +468,17 @@ __all__ = [
     "TextToSpeech",
     "TextToSpeechConfig",
     "scale_silence",
+    "KokoroConfig",
+    "KokoroFrontend",
+    "KokoroResult",
+    "KokoroTtsResult",
+    "KokoroVocab",
+    "KokoroAcoustic",
+    "KokoroTts",
+    "kokoro_frames",
+    "kokoro_harmonic_source",
+    "kokoro_stft",
+    "kokoro_istft",
 ]
 
 
@@ -1800,3 +1816,102 @@ class TextToSpeech:
     @property
     def sample_rate(self) -> int:
         return self.vocoder.sample_rate
+
+
+def kokoro_frames(dur, speed: float = 1.0) -> "list[int]":
+    """Kokoro's frames per token: round(dur / speed), at least 1."""
+    return rcdl_py.kokoro_frames(np.ascontiguousarray(dur, dtype=np.float32).reshape(-1), float(speed))
+
+
+def kokoro_harmonic_source(f0, w, b: float, seed: int = 0) -> np.ndarray:
+    """Kokoro's harmonic source on pitch values (Hz): 300 samples a value."""
+    return rcdl_py.kokoro_harmonic_source(np.ascontiguousarray(f0, dtype=np.float32).reshape(-1),
+                                          np.ascontiguousarray(w, dtype=np.float32).reshape(-1), float(b), int(seed))
+
+
+def kokoro_stft(x) -> np.ndarray:
+    """Kokoro's STFT (n_fft 20, hop 5, centred): [22, frames], magnitudes then phases."""
+    return rcdl_py.kokoro_stft(np.ascontiguousarray(x, dtype=np.float32).reshape(-1))
+
+
+def kokoro_istft(x, frames: int) -> np.ndarray:
+    """Kokoro's generator output [22, n] (log magnitudes, phases before their sine), its first `frames`
+    columns, to samples."""
+    return rcdl_py.kokoro_istft(np.ascontiguousarray(x, dtype=np.float32), int(frames))
+
+
+class KokoroAcoustic:
+    """Kokoro-82M v1.1-zh: a phoneme string and a voice -> 24 kHz speech.
+
+    Three compiled graphs (text side with durations; pitch and energy;
+    decoder with the iSTFTNet generator), the CPU between them. A voice is a
+    kokoro_voice_*.npy table [510, 256]; a chunk of n phonemes takes its row
+    n - 1."""
+
+    def __init__(self, text: "Engine | str", f0n, decoder, source: str, tokens: str):
+        """`f0n` and `decoder`: one build each, or lists of them, a pair for
+        each number of frames (a chunk runs on the shortest pair that holds
+        it)."""
+        load = lambda e: Engine(e) if isinstance(e, str) else e  # noqa: E731
+        self.text = load(text)
+        f0ns = [load(e) for e in (f0n if isinstance(f0n, (list, tuple)) else [f0n])]
+        decs = [load(e) for e in (decoder if isinstance(decoder, (list, tuple)) else [decoder])]
+        if len(f0ns) != len(decs) or not f0ns:
+            raise ValueError("KokoroAcoustic: as many f0n builds as decoder builds")
+        self.f0n, self.decoder = f0ns[0], decs[0]
+        self._pairs = list(zip(f0ns, decs))
+        self.vocab = KokoroVocab(tokens)
+        self._a = rcdl_py.KokoroAcoustic(self.text._e, f0ns[0]._e, decs[0]._e, source)
+        for f, d in self._pairs[1:]:
+            self._a.add_length(f._e, d._e)
+
+    @staticmethod
+    def load_voice(path: str) -> np.ndarray:
+        v = np.load(path).astype(np.float32).reshape(-1, 256)
+        return v
+
+    def synthesize(self, phonemes: str, voice, config: "KokoroConfig | None" = None) -> "KokoroResult":
+        """One chunk (at most max_tokens - 2 symbols) of phonemes, in the
+        model's symbols (misaki's: bopomofo with tone digits for Mandarin,
+        IPA for English)."""
+        ids, n = self.vocab.ids(phonemes)
+        v = np.asarray(voice, np.float32).reshape(-1, 256)
+        style = np.ascontiguousarray(v[min(max(n - 1, 0), len(v) - 1)])
+        return self._a.synthesize(ids, style, config if config is not None else KokoroConfig())
+
+    @property
+    def max_tokens(self) -> int:
+        return self._a.max_tokens
+
+    @property
+    def max_frames(self) -> int:
+        return self._a.max_frames
+
+
+class KokoroTts:
+    """Text in, 24 kHz speech out with Kokoro-82M v1.1-zh, all on the board.
+
+    ``KokoroTts.from_files(text, f0n, decoder, source, tokens, lexicon, voice)``;
+    then ``.synthesize(text).pcm``. The text is read a sentence at a time
+    (Mandarin; Latin words are left out, as the model's own Mandarin
+    pipeline does), each chunk with the voice's row for its length."""
+
+    def __init__(self, frontend: "KokoroFrontend", acoustic: "KokoroAcoustic", tokens: str, voice: str):
+        self.frontend, self.acoustic = frontend, acoustic
+        self._t = rcdl_py.KokoroTts(frontend, acoustic._a, tokens, voice)
+
+    @classmethod
+    def from_files(cls, text: str, f0n, decoder, source: str, tokens: str, lexicon: str,
+                   voice: str) -> "KokoroTts":
+        """`f0n` and `decoder` as KokoroAcoustic takes them (a build, or a list of one per length)."""
+        return cls(KokoroFrontend(lexicon), KokoroAcoustic(text, f0n, decoder, source, tokens), tokens, voice)
+
+    def synthesize(self, text: str, config: "KokoroConfig | None" = None) -> "KokoroTtsResult":
+        return self._t.synthesize(text, config if config is not None else KokoroConfig())
+
+    def speak(self, phonemes: str, config: "KokoroConfig | None" = None) -> "KokoroResult":
+        return self._t.speak(phonemes, config if config is not None else KokoroConfig())
+
+    def set_voice(self, voice: str) -> None:
+        self._t.set_voice(voice)
+

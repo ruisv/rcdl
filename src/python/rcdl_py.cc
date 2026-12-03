@@ -65,6 +65,7 @@
 #include "rcdl/tasks/audio_tag.h"
 #include "rcdl/tasks/command.h"
 #include "rcdl/tasks/kws.h"
+#include "rcdl/tasks/kokoro.h"
 #include "rcdl/tasks/tts.h"
 #include "rcdl/tasks/vad.h"
 #include "rcdl/tasks/vocoder.h"
@@ -5492,4 +5493,110 @@ NB_MODULE(rcdl_py, m) {
           "text"_a, "Text -> TtsResult (16 kHz float PCM).")
       .def_prop_ro("frontend", &rcdl::TextToSpeech::frontend)
       .def_prop_ro("config", &rcdl::TextToSpeech::config);
+
+  // ---- Kokoro (Mandarin and English, 24 kHz) ----
+  m.def(
+      "kokoro_frames",
+      [](nb::ndarray<const float, nb::ndim<1>, nb::c_contig> dur, float speed) {
+        return rcdl::kokoroFrames(dur.data(), static_cast<int>(dur.shape(0)), speed);
+      },
+      "dur"_a, "speed"_a = 1.0f, "Frames per token: round(dur / speed), at least 1.");
+  m.def(
+      "kokoro_harmonic_source",
+      [](nb::ndarray<const float, nb::ndim<1>, nb::c_contig> f0, nb::ndarray<const float, nb::ndim<1>, nb::c_contig> w,
+         float b, std::uint32_t seed) {
+        if (w.shape(0) != 9) throw nb::value_error("kokoro_harmonic_source: 9 weights");
+        std::vector<float> out = rcdl::kokoroHarmonicSource(f0.data(), static_cast<int>(f0.shape(0)), w.data(), b, seed);
+        const size_t n = out.size();
+        return toNumpy(std::move(out), {n});
+      },
+      "f0"_a, "w"_a, "b"_a, "seed"_a = 0u, "The generator's harmonic source: 300 samples per pitch value.");
+  m.def(
+      "kokoro_stft",
+      [](nb::ndarray<const float, nb::ndim<1>, nb::c_contig> x) {
+        std::vector<float> out;
+        int frames = 0;
+        rcdl::kokoroStft(x.data(), static_cast<int>(x.shape(0)), out, frames);
+        return toNumpy(std::move(out), {22, static_cast<size_t>(frames)});
+      },
+      "x"_a, "STFT (n_fft 20, hop 5, centred): [22, frames], magnitudes then phases.");
+  m.def(
+      "kokoro_istft",
+      [](nb::ndarray<const float, nb::ndim<2>, nb::c_contig> x, int frames) {
+        if (x.shape(0) != 22) throw nb::value_error("kokoro_istft: x is [22, n]");
+        std::vector<float> out = rcdl::kokoroIstft(x.data(), frames, static_cast<int>(x.shape(1)));
+        const size_t n = out.size();
+        return toNumpy(std::move(out), {n});
+      },
+      "x"_a, "frames"_a, "The generator's output (log magnitudes, phases before their sine) to samples.");
+  nb::class_<rcdl::KokoroVocab>(m, "KokoroVocab")
+      .def(nb::init<const std::string&>(), "tokens"_a)
+      .def(
+          "ids",
+          [](const rcdl::KokoroVocab& v, const std::string& ps) {
+            int symbols = 0;
+            std::vector<int> ids = v.ids(ps, &symbols);
+            return nb::make_tuple(ids, symbols);
+          },
+          "phonemes"_a, "A phoneme string -> (ids, its length in symbols).")
+      .def_prop_ro("size", &rcdl::KokoroVocab::size);
+  nb::class_<rcdl::KokoroFrontend>(m, "KokoroFrontend")
+      .def(nb::init<const std::string&>(), "lexicon"_a)
+      .def("phonemes", &rcdl::KokoroFrontend::phonemes, "text"_a, "Mandarin text -> Kokoro's phonemes (misaki's).")
+      .def("chunks", &rcdl::KokoroFrontend::chunks, "text"_a, "max_symbols"_a,
+           "The text's phonemes in chunks of at most max_symbols, cut at sentences first.")
+      .def_prop_ro("lexicon_size", &rcdl::KokoroFrontend::lexiconSize);
+  nb::class_<rcdl::KokoroConfig>(m, "KokoroConfig")
+      .def(nb::init<>())
+      .def_rw("speed", &rcdl::KokoroConfig::speed)
+      .def_rw("seed", &rcdl::KokoroConfig::seed);
+  nb::class_<rcdl::KokoroResult>(m, "KokoroResult")
+      .def_prop_ro("pcm",
+                   [](const rcdl::KokoroResult& r) { return toNumpy(std::vector<float>(r.pcm), {r.pcm.size()}); },
+                   nb::rv_policy::reference)
+      .def_ro("sample_rate", &rcdl::KokoroResult::sample_rate)
+      .def_ro("durations", &rcdl::KokoroResult::durations)
+      .def_ro("truncated", &rcdl::KokoroResult::truncated);
+  nb::class_<rcdl::KokoroAcoustic>(m, "KokoroAcoustic")
+      .def(nb::init<rcdl::Engine&, rcdl::Engine&, rcdl::Engine&, const std::string&>(), "text"_a, "f0n"_a, "decoder"_a,
+           "source"_a, nb::keep_alive<1, 2>(), nb::keep_alive<1, 3>(), nb::keep_alive<1, 4>())
+      .def(
+          "synthesize",
+          [](rcdl::KokoroAcoustic& self, const std::vector<int>& ids,
+             nb::ndarray<const float, nb::ndim<1>, nb::c_contig> style, const rcdl::KokoroConfig& cfg) {
+            if (style.shape(0) != 256) throw nb::value_error("KokoroAcoustic.synthesize: style is the voice's 256 values");
+            nb::gil_scoped_release rel;
+            return self.synthesize(ids.data(), static_cast<int>(ids.size()), style.data(), cfg);
+          },
+          "ids"_a, "style"_a, "config"_a = rcdl::KokoroConfig{}, "One chunk's phoneme ids and its voice row -> KokoroResult.")
+      .def("add_length", &rcdl::KokoroAcoustic::addLength, "f0n"_a, "decoder"_a, nb::keep_alive<1, 2>(),
+           nb::keep_alive<1, 3>(), "Another f0n / decoder pair, for another number of frames.")
+      .def_prop_ro("max_tokens", &rcdl::KokoroAcoustic::maxTokens)
+      .def_prop_ro("max_frames", &rcdl::KokoroAcoustic::maxFrames);
+  nb::class_<rcdl::KokoroTtsResult>(m, "KokoroTtsResult")
+      .def_prop_ro("pcm",
+                   [](const rcdl::KokoroTtsResult& r) { return toNumpy(std::vector<float>(r.pcm), {r.pcm.size()}); },
+                   nb::rv_policy::reference)
+      .def_ro("sample_rate", &rcdl::KokoroTtsResult::sample_rate)
+      .def_ro("chunks", &rcdl::KokoroTtsResult::chunks)
+      .def_ro("truncated", &rcdl::KokoroTtsResult::truncated);
+  nb::class_<rcdl::KokoroTts>(m, "KokoroTts")
+      .def(nb::init<rcdl::KokoroFrontend, rcdl::KokoroAcoustic&, const std::string&, const std::string&>(), "frontend"_a,
+           "acoustic"_a, "tokens"_a, "voice"_a, nb::keep_alive<1, 3>())
+      .def(
+          "synthesize",
+          [](rcdl::KokoroTts& self, const std::string& text, const rcdl::KokoroConfig& cfg) {
+            nb::gil_scoped_release rel;
+            return self.synthesize(text, cfg);
+          },
+          "text"_a, "config"_a = rcdl::KokoroConfig{}, "Text -> KokoroTtsResult (24 kHz float PCM).")
+      .def(
+          "speak",
+          [](rcdl::KokoroTts& self, const std::string& ph, const rcdl::KokoroConfig& cfg) {
+            nb::gil_scoped_release rel;
+            return self.speak(ph, cfg);
+          },
+          "phonemes"_a, "config"_a = rcdl::KokoroConfig{}, "One chunk's phonemes -> KokoroResult.")
+      .def("set_voice", &rcdl::KokoroTts::setVoice, "voice"_a)
+      .def_prop_ro("frontend", &rcdl::KokoroTts::frontend);
 }

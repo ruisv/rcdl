@@ -994,6 +994,55 @@ for ids in fe.encode(text):                  # one id list per sentence
   that pause shortening on its own (`|x| <= level` counts as silence); matches
   sherpa-onnx sample for sample.
 
+### Speech synthesis (Kokoro, 24 kHz)
+
+Mandarin text in, 24 kHz speech out, in any of Kokoro-82M v1.1-zh's voices
+(open NPU backend, fp16). One pass per sentence: no sampling loop and no
+separate vocoder; the CPU rounds the durations, makes the harmonic source
+from the predicted pitch and runs the inverse STFT.
+
+```python
+tts = rcdl.KokoroTts.from_files(
+    "models/kokoro_text_l128_fp16.rnpu",
+    ["models/kokoro_f0n_t256_fp16.rnpu", "models/kokoro_f0n_t512_fp16.rnpu"],
+    ["models/kokoro_dec_t256_fp16.rnpu", "models/kokoro_dec_t512_fp16.rnpu"],
+    "models/kokoro_source.npy", "models/kokoro_tokens.json",
+    "models/kokoro_lexicon_zh.txt", "models/kokoro_voice_zf_001.npy")
+r = tts.synthesize("今天天气很好，我们去公园散步吧。")   # r.pcm float32, r.sample_rate 24000
+tts.set_voice("models/kokoro_voice_zm_010.npy")
+
+# or stage by stage:
+fe = rcdl.KokoroFrontend("models/kokoro_lexicon_zh.txt")
+ps = fe.phonemes("我们下午三点见面。")      # misaki's symbols: 我3ㄇㄣ5/ㄒ压4ㄨ3/ㄙㄢ1ㄉ言3/ㄐ言4ㄇ言4.
+r = tts.speak(ps)                           # one chunk -> KokoroResult
+```
+
+- **`KokoroFrontend(lexicon)`** — `.phonemes(text)`, `.chunks(text,
+  max_symbols)` (sentences first, then commas, then words),
+  `.lexicon_size`. misaki's ZHG2P (version 1.1) as Kokoro was trained on:
+  digits read out, punctuation folded, the text cut into words over jieba's
+  dictionary (its most probable route; jieba's HMM for words it lacks is
+  not reproduced), each word's pinyin from the lexicon, then misaki's
+  (PaddleSpeech's) merges, tone sandhi (不, 一, neutral and third tones) and
+  erhua. Latin words are dropped.
+- **`KokoroAcoustic(text, f0n, decoder, source, tokens)`** — `f0n` and
+  `decoder` one build each or a list, a pair per number of frames;
+  `.synthesize(phonemes, voice, config=None) -> KokoroResult` (`pcm`,
+  `sample_rate` 24000, `durations` per token, `truncated`), `.max_tokens`
+  (128, two of them the boundary tokens), `.max_frames` (512 = 12.8 s).
+  `KokoroAcoustic.load_voice(path)` reads a voice table (`[510, 256]`: row
+  n - 1 for n phonemes).
+- **`KokoroConfig`** — `speed` (1.0; > 1 faster), `seed` (1; 0 turns the
+  harmonic source's noise off: deterministic, quieter consonants).
+- **`KokoroTts(frontend, acoustic, tokens, voice)`** / **`.from_files(text,
+  f0n, decoder, source, tokens, lexicon, voice)`** — `.synthesize(text,
+  config=None) -> KokoroTtsResult` (`pcm`, `sample_rate`, `chunks`,
+  `truncated`), `.speak(phonemes)`, `.set_voice(path)`. A chunk that would
+  pass the frames of the longest build is read in two halves, cut at a word.
+- **`kokoro_frames(dur, speed)`**, **`kokoro_harmonic_source(f0, w, b,
+  seed)`**, **`kokoro_stft(x)`**, **`kokoro_istft(x, frames)`** — the CPU's
+  steps on their own (numpy-tested against the model's torch code).
+
 ---
 
 ## Errors

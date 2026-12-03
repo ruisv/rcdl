@@ -206,6 +206,23 @@ REGISTRY=(
   "moonshine_s_enc_10s_fp16.rnpu|convert|moonshine/moonshine_s_enc_10s_fp16.rnpu"
   "moonshine_s_step_l128_fp16.rnpu|convert|moonshine/moonshine_s_step_l128_fp16.rnpu"
   "moonshine_s_tokens.json|convert|moonshine/moonshine_s_tokens.json"
+  # Kokoro-82M v1.1-zh, Mandarin speech synthesis (Apache-2.0): five OPEN NPU
+  # BACKEND builds, fp16, from scripts/kokoro_export.py (the text side for 128
+  # symbols; pitch/energy and the decoder for 256 and 512 frames, --frames),
+  # compiled with --plain-inputs --input-type f32 --sample each; its source
+  # layer, token table and voices; the lexicon from scripts/kokoro_lexicon.py
+  # (jieba's dictionary and pypinyin's readings, MIT). KokoroTts.
+  "kokoro_text_l128_fp16.rnpu|convert|kokoro/kokoro_text_l128_fp16.rnpu"
+  "kokoro_f0n_t256_fp16.rnpu|convert|kokoro/kokoro_f0n_t256_fp16.rnpu"
+  "kokoro_f0n_t512_fp16.rnpu|convert|kokoro/kokoro_f0n_t512_fp16.rnpu"
+  "kokoro_dec_t256_fp16.rnpu|convert|kokoro/kokoro_dec_t256_fp16.rnpu"
+  "kokoro_dec_t512_fp16.rnpu|convert|kokoro/kokoro_dec_t512_fp16.rnpu"
+  "kokoro_source.npy|convert|kokoro/kokoro_source.npy"
+  "kokoro_tokens.json|convert|kokoro/kokoro_tokens.json"
+  "kokoro_lexicon_zh.txt|convert|kokoro/kokoro_lexicon_zh.txt"
+  "kokoro_voice_zf_001.npy|convert|kokoro/kokoro_voice_zf_001.npy"
+  "kokoro_voice_zm_010.npy|convert|kokoro/kokoro_voice_zm_010.npy"
+  "kokoro_voice_af_maple.npy|convert|kokoro/kokoro_voice_af_maple.npy"
   "sensevoice_tokens.txt|convert|sensevoice/sensevoice_tokens.txt"
   "sensevoice_am.mvn|convert|sensevoice/sensevoice_am.mvn"
   # CAM++ zh-en speaker embedding (3D-Speaker, Apache-2.0; sherpa-onnx's export):

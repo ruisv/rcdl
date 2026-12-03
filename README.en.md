@@ -172,6 +172,7 @@ video pipelines.
 | Speech recognition | `rcdl.ParaformerAsr` | Paraformer-large (Chinese) |
 | Multilingual speech recognition (language / emotion / event tags) | `rcdl.SenseVoiceAsr` | SenseVoice-Small (zh, en, yue, ja, ko; open NPU backend) |
 | English speech recognition | `rcdl.MoonshineAsr` | Moonshine v2 small (open NPU backend) |
+| Mandarin speech synthesis (many voices, 24 kHz) | `rcdl.KokoroTts` | Kokoro-82M v1.1-zh (open NPU backend) |
 | Speaker recognition (voice embedding) | `rcdl.SpeakerEmbedder` | CAM++ zh-en (open NPU backend) |
 | Face liveness (anti-spoofing) | `rcdl.FaceLiveness` | MiniFASNet V2 + V1SE (open NPU backend) |
 | Metric depth (metres) | `Engine.depth_estimator(normalize=False)` | Depth Anything V2 Metric Small, indoor / outdoor (open NPU backend) |
