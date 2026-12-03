@@ -188,7 +188,8 @@ def cpu_node(em, n):
     if op == "LpNormalization":
         return em.node(op, ins, outs, axis=_axis(n.attr("axis", -1), rank), p=int(n.attr("p", 2)))
     if op == "MatMul":
-        return em.node(op, ins, outs)
+        w16 = {"w16": 1} if n.attr("rnpu_w16", 0) else {}  # (constant [K, N] weights against a few rows: read in fp16)
+        return em.node(op, ins, outs, **w16)
     if op == "Gemm":
         w16 = {"w16": 1} if n.attr("rnpu_w16", 0) else {}  # (its constant weights read in fp16: an fp16 build's)
         return em.node(op, ins, outs, alpha=float(n.attr("alpha", 1.0)), beta=float(n.attr("beta", 1.0)),

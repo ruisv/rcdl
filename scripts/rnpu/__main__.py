@@ -954,6 +954,12 @@ def main(argv=None):
             if n.op == "Gemm" and len(n.inputs) > 1 and g.is_const(n.inputs[1]) and \
                     np.asarray(g.consts[n.inputs[1]]).size >= 1 << 20:
                 n.attrs["rnpu_w16"] = 1
+            # and a MatMul by constant [K, N] weights against a few rows in all
+            # (a decoder's one token: Moonshine's 512 -> 32768 logits)
+            if n.op == "MatMul" and len(n.inputs) > 1 and g.is_const(n.inputs[1]) and \
+                    np.ndim(g.consts[n.inputs[1]]) == 2 and np.asarray(g.consts[n.inputs[1]]).size >= 1 << 18 and \
+                    n.inputs[0] in g.shape and int(np.prod(g.shape[n.inputs[0]][:-1] or [1])) <= 16:
+                n.attrs["rnpu_w16"] = 1
     if args.precision == "fp16" and os.environ.get("RNPU_WIDE", "1") != "0":
         ir.split_wide_linear(g, width=int(os.environ.get("RNPU_WIDE_COLS", "512")))
     if args.precision == "int8" and args.int8_linear and not qdq and os.environ.get("RNPU_PSA", "1") != "0":

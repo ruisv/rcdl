@@ -402,3 +402,23 @@ def test_a_cast_to_the_type_it_has_after_a_gather_is_dropped(tmp_path):
     ir.probe(g, {"x": np.ones((3, 8), np.float32)})
     ir.simplify(g)
     assert [n.op for n in g.nodes] == ["Gather", "Relu", "Cast"]
+
+
+@board
+def test_one_row_against_large_weights_reads_them_in_fp16(tmp_path):
+    """A decoder's one token through Linear layers (Moonshine's step): a
+    MatMul by constant weights of 256K values or more against a few rows is
+    marked, and on the CPU its weights are read in fp16, half the traffic."""
+    from rnpu import mpack
+    rng = np.random.default_rng(18)
+    w1, w2 = _w(rng, 1024, 512).T.copy(), _w(rng, 2048, 1024).T.copy()  # [512, 1024], [1024, 2048]
+    m = _model([h.make_node("MatMul", ["x", "w1"], ["a"]), h.make_node("Relu", ["a"], ["r"]),
+                h.make_node("MatMul", ["r", "w2"], ["y"])],
+               [h.make_tensor_value_info("x", T.FLOAT, [1, 1, 512])], [h.make_tensor_value_info("y", T.FLOAT, [1, 1, 2048])],
+               [nh.from_array(w1, "w1"), nh.from_array(w2, "w2")])
+    x = rng.standard_normal((1, 1, 512)).astype(np.float32)
+    got, _ = _compile_run(m, tmp_path, [x], ["--precision", "fp16", "--plain-inputs"])
+    nodes = mpack.loads((tmp_path / "m.rnpu").read_bytes())["nodes"]
+    marked = [n for n in nodes if n["op"] == "MatMul" and n.get("w16") == 1]
+    assert marked or not any(n["op"] == "MatMul" for n in nodes)  # (on the CPU: marked)
+    assert _cos(got[0], _ort(m, [x])[0]) > 0.9999

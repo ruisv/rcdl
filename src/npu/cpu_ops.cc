@@ -1072,13 +1072,53 @@ Kernel buildLpNorm(const Value& n, Tensor* x, Tensor* y) {
   };
 }
 
-Kernel buildMatMul(Tensor* a, Tensor* b, Tensor* y) {
+Kernel buildMatMul(const Value& n, Tensor* a, Tensor* b, Tensor* y) {
   Shape sa = a->shape, sb = b->shape;
   const bool a1 = sa.size() == 1, b1 = sb.size() == 1;
   if (a1) sa.insert(sa.begin(), 1);
   if (b1) sb.push_back(1);
   const int64_t M = sa[sa.size() - 2], K = sa.back(), N = sb.back();
   if (sb[sb.size() - 2] != K) fail("MatMul: inner dimensions differ");
+  // Constant [K, N] weights an fp16 build marks, against a few rows in all:
+  // read in fp16 ([N][K], made here, at load), half the memory traffic of a
+  // layer that only streams them (a decoder's one token: Moonshine's 512 ->
+  // 32768 logits, 64 MB of fp32 a step).
+  const int64_t rows = numel(sa) / std::max<int64_t>(K, 1);
+  if (n.getInt("w16", 0) != 0 && sb.size() == 2 && !b1 && rows <= 16) {
+    auto b16 = std::make_shared<std::vector<__fp16>>(size_t(N * K));
+    const float* B = b->ptr();
+    __fp16* h = b16->data();
+    parallelFor(N, [&](int64_t j0, int64_t j1) {
+      for (int64_t j = j0; j < j1; ++j)
+        for (int64_t k = 0; k < K; ++k) h[j * K + k] = __fp16(B[k * N + j]);
+    }, 16);
+    return [=] {
+      const float* A = a->ptr();
+      float* Y = y->ptr();
+      const __fp16* H = b16->data();
+      parallelFor(N, [&](int64_t j0, int64_t j1) {
+        for (int64_t j = j0; j < j1; ++j) {
+          const __fp16* bj = H + j * K;
+          for (int64_t i = 0; i < rows; ++i) {
+            const float* ai = A + i * K;
+            int64_t k = 0;
+            float acc = 0;
+#if defined(__aarch64__)
+            float32x4_t s0 = vdupq_n_f32(0.f), s1 = vdupq_n_f32(0.f);
+            for (; k + 8 <= K; k += 8) {
+              const float16x8_t w = vld1q_f16(bj + k);
+              s0 = vfmaq_f32(s0, vld1q_f32(ai + k), vcvt_f32_f16(vget_low_f16(w)));
+              s1 = vfmaq_f32(s1, vld1q_f32(ai + k + 4), vcvt_high_f32_f16(w));
+            }
+            acc = vaddvq_f32(vaddq_f32(s0, s1));
+#endif
+            for (; k < K; ++k) acc += ai[k] * float(bj[k]);
+            Y[i * N + j] = acc;
+          }
+        }
+      }, 16);
+    };
+  }
   Shape ba(sa.begin(), sa.end() - 2), bb(sb.begin(), sb.end() - 2);
   const size_t r = std::max(ba.size(), bb.size());
   Shape bo(r, 1);
@@ -2148,7 +2188,7 @@ Kernel build(const Value& n, const std::vector<Tensor*>& in, const std::vector<T
   if (op == "GroupNormCoef") return buildGroupNormCoef(n, I(0), I(1), I(2), y);
   if (op == "BatchNormalization") return buildBatchNorm(n, in, y);
   if (op == "LpNormalization") return buildLpNorm(n, I(0), y);
-  if (op == "MatMul") return buildMatMul(I(0), I(1), y);
+  if (op == "MatMul") return buildMatMul(n, I(0), I(1), y);
   if (op == "Gemm") return buildGemm(n, I(0), I(1), I(2), y);
   if (op == "Conv") return buildConv(n, I(0), I(1), I(2), y);
   if (op == "ConvTranspose") return buildConvTranspose(n, I(0), I(1), I(2), y);

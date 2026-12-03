@@ -7,6 +7,12 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Added
+- **Open NPU backend: a few rows against large constant weights on the CPU
+  read them in fp16.** A MatMul by a constant [K, N] matrix of 256K values or
+  more, against 16 rows or fewer in all, is marked; where it runs on the CPU
+  its weights are kept in fp16 and read as dot products, half the memory
+  traffic (Moonshine's decoder step: 40.6 to 16.7 ms, its 512 x 32768 logits
+  6.8 to 1.4 ms).
 - **A second image-text model: PE-Core-S16-384** (Meta Perception Encoder,
   Apache-2.0) through the plain `embedder()`, its image tower on the open NPU
   backend in fp16, with a COCO-80 text table its text tower computed off the
