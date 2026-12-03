@@ -1,0 +1,4 @@
+# Out-of-tree build (Makefile.rcdl): kbuild reads this before the vendor Makefile.
+obj-m += rknpu_rcdl.o
+rknpu_rcdl-y := rknpu_drv.o rknpu_reset.o rknpu_job.o rknpu_debugger.o rknpu_iommu.o rknpu_gem.o rcdl_swap.o rcdl_opp.o
+ccflags-y := -I$(src)/include -include $(src)/rcdl_module.h

@@ -1,0 +1,7 @@
+# Out-of-tree build:  make -f Makefile.rcdl [KDIR=<the target kernel's headers or build tree>]
+KDIR ?= /lib/modules/$(shell uname -r)/build
+obj-m += rknpu_rcdl.o
+rknpu_rcdl-y := rknpu_drv.o rknpu_reset.o rknpu_job.o rknpu_debugger.o rknpu_iommu.o rknpu_gem.o rcdl_swap.o rcdl_opp.o
+ccflags-y := -I$(src)/include -include $(src)/rcdl_module.h
+all:
+	$(MAKE) -C $(KDIR) M=$(CURDIR) -f Makefile MAKEFILES= modules
