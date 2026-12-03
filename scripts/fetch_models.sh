@@ -221,6 +221,11 @@ REGISTRY=(
   # (Virtual KITTI, up to 80 m). DepthEstimator with normalize=False.
   "depth_anything_v2_metric_indoor_vits_518_fp16.rnpu|convert|depth/depth_anything_v2_metric_indoor_vits_518_fp16.rnpu"
   "depth_anything_v2_metric_outdoor_vits_518_fp16.rnpu|convert|depth/depth_anything_v2_metric_outdoor_vits_518_fp16.rnpu"
+  # Lite Any Stereo V2 S (MIT, code and weights): a rectified pair -> the left
+  # image's disparity. An OPEN NPU BACKEND build, fp16, two 640x384 RGB inputs,
+  # from scripts/las2_export.py, compiled with --input-type u8,u8 --legal all.
+  # StereoMatcher.
+  "las2_s_640x384_fp16.rnpu|convert|stereo/las2_s_640x384_fp16.rnpu"
   # EfficientAT mn10_as audio tagging (MIT; AudioSet's 527 classes): an OPEN NPU
   # BACKEND build, fp16, [1,1,128,1000] log-mel (10 s at 32 kHz) -> sigmoid
   # probabilities. The labels are AudioSet's class_labels_indices.csv

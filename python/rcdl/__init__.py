@@ -63,6 +63,9 @@ from rcdl_py import (
     DetrDetector,
     DetrSegmenter,
     decode_detr_seg,
+    StereoMatcher,
+    decode_disparity,
+    disparity_to_depth,
     BoxScoreDetector,
     decode_box_scores,
     decode_detr,
@@ -291,6 +294,10 @@ __all__ = [
     "DetrDetector",
     "DetrSegmenter",
     "decode_detr_seg",
+    "StereoMatcher",
+    "decode_disparity",
+    "disparity_to_depth",
+    "match_stereo",
     "BoxScoreDetector",
     "decode_box_scores",
     "detect_boxes",
@@ -803,6 +810,15 @@ class Engine:
         """
         return DetrSegmenter(self._e, **kwargs)
 
+    def stereo_matcher(self, **kwargs) -> StereoMatcher:
+        """A StereoMatcher driving this Engine (Lite Any Stereo: a rectified
+        pair in, the left image's disparity out). Use with
+        :func:`match_stereo`; ``model_input`` (``"rgb888"``) and ``backend``
+        (``"cpu"``: RGA's resize moves the picture by up to a source pixel,
+        and sub-pixel geometry is what a disparity is).
+        """
+        return StereoMatcher(self._e, **kwargs)
+
     def box_score_detector(self, **kwargs) -> BoxScoreDetector:
         """A BoxScoreDetector driving this Engine: a dense head decoded in the
         graph (boxes and class scores, the export cut before its NMS:
@@ -1079,6 +1095,16 @@ def segment(segmenter: Segmenter, img, fmt: str = "bgr888") -> SegMask:
     """Semantically segment a numpy image; the label map is in source pixels."""
     flat, w, h = _as_buffer(img, fmt)
     return segmenter.process(flat, w, h, fmt)
+
+
+def match_stereo(matcher: StereoMatcher, left, right, fmt: str = "bgr888") -> DepthMap:
+    """The disparity of a rectified pair's left image, in source pixels at the
+    source size (both images one size). Depth: :func:`disparity_to_depth`."""
+    lf, w, h = _as_buffer(left, fmt)
+    rf, w2, h2 = _as_buffer(right, fmt)
+    if (w, h) != (w2, h2):
+        raise ValueError(f"match_stereo: the left image is {w}x{h}, the right {w2}x{h2}")
+    return matcher.process(lf, rf, w, h, fmt)
 
 
 def estimate_depth(estimator: DepthEstimator, img, fmt: str = "bgr888") -> DepthMap:

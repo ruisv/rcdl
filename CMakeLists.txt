@@ -153,6 +153,7 @@ add_library(rcdl SHARED
   src/tasks/box_score.cc
   src/tasks/detr.cc
   src/tasks/rtmo.cc
+  src/tasks/stereo.cc
   src/tasks/command.cc
   src/tasks/vocoder.cc
   src/tasks/tts.cc

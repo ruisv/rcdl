@@ -51,6 +51,7 @@
 #include "rcdl/tasks/detr.h"
 #include "rcdl/tasks/obb.h"
 #include "rcdl/tasks/rtmo.h"
+#include "rcdl/tasks/stereo.h"
 #include "rcdl/tasks/open_vocab.h"
 #include "rcdl/tasks/panoptic_drive.h"
 #include "rcdl/tasks/ocr.h"
@@ -791,6 +792,33 @@ struct StretchTask {
     rcdl::resize(input, src, backend, rcdl::YuvRange::kStudioToFull, &last_backend);
     last_w = src.width;
     last_h = src.height;
+    engine->infer();
+  }
+};
+
+// A rectified stereo pair stretched onto the model's two inputs (left 0,
+// right 1), RGA or the CPU resizing each straight into its NPU tensor.
+struct StereoTask {
+  rcdl::Engine* engine;
+  rcdl::ImageView left, right;
+  rcdl::PreprocBackend backend;
+  rcdl::PreprocBackend last_backend = rcdl::PreprocBackend::Auto;
+  int last_w = 0, last_h = 0;
+  rcdl::StereoMatcher task;
+
+  StereoTask(rcdl::Engine& e, const std::string& model_input, const std::string& backend_name)
+      : engine(&e),
+        left(rcdl::engineInputView(e, 0, formatFromName(model_input))),
+        right(rcdl::engineInputView(e, 1, formatFromName(model_input))),
+        backend(backendFromName(backend_name)),
+        task(e) {}
+
+  /// Preproc + infer. Call with the GIL released.
+  void run(const rcdl::ImageView& l, const rcdl::ImageView& r) {
+    rcdl::resize(left, l, backend, rcdl::YuvRange::kStudioToFull, &last_backend);
+    rcdl::resize(right, r, backend, rcdl::YuvRange::kStudioToFull, &last_backend);
+    last_w = l.width;
+    last_h = l.height;
     engine->infer();
   }
 };
@@ -3218,6 +3246,41 @@ NB_MODULE(rcdl_py, m) {
       "boxes"_a, "logits"_a, "masks"_a, "img_w"_a, "img_h"_a, "conf_thresh"_a = 0.5f, "max_dets"_a = 300,
       "apply_sigmoid"_a = true, "coco_category_ids"_a = true,
       "decode_detr with mask logits over the model input: resized bilinearly, kept where positive, within each box");
+
+  nb::class_<StereoTask>(m, "StereoMatcher")
+      .def(
+          "__init__",
+          [](StereoTask* self, nb::handle engine_arg, const std::string& model_input, const std::string& backend) {
+            new (self) StereoTask(engineFrom(engine_arg), model_input, backend);
+          },
+          "engine"_a, "model_input"_a = "rgb888", "backend"_a = "cpu", nb::keep_alive<1, 2>())
+      .def(
+          "process",
+          [](StereoTask& p, const Contig& left, const Contig& right, int w, int h, const std::string& fmt) {
+            const rcdl::ImageView l = viewFromArray(left, w, h, fmt, 0, 0);
+            const rcdl::ImageView r = viewFromArray(right, w, h, fmt, 0, 0);
+            nb::gil_scoped_release nogil;  // two resizes + NPU infer + decode
+            p.run(l, r);
+            return p.task.postprocess(p.last_w, p.last_h);
+          },
+          "left"_a, "right"_a, "w"_a, "h"_a, "fmt"_a = "bgr888",
+          "Stretch a rectified pair (one size) onto the inputs, infer; the left image's disparity in source "
+          "pixels, at the source size")
+      .def_prop_ro("input_width", [](const StereoTask& p) { return p.task.inputWidth(); })
+      .def_prop_ro("input_height", [](const StereoTask& p) { return p.task.inputHeight(); })
+      .def_prop_ro("last_backend", [](const StereoTask& p) { return std::string(rcdl::backendName(p.last_backend)); });
+  m.def(
+      "decode_disparity",
+      [](const Contig& d, int in_w, int src_w, int src_h) {
+        if (d.ndim() < 2) throw std::invalid_argument("decode_disparity: expected a [..., h, w] map");
+        const int h = static_cast<int>(d.shape(d.ndim() - 2)), w = static_cast<int>(d.shape(d.ndim() - 1));
+        return rcdl::decodeDisparity(floatData(d, "decode_disparity"), w, h, in_w, src_w, src_h);
+      },
+      "disparity"_a, "in_w"_a, "src_w"_a, "src_h"_a,
+      "A model's disparity [..., h, w] (pixels of an in_w-wide input) in pixels of the src_w x src_h pair, at that "
+      "size");
+  m.def("disparity_to_depth", &rcdl::disparityToDepth, "disparity"_a, "focal_px"_a, "baseline"_a,
+        "min_disparity"_a = 0.5f, "focal_px * baseline / disparity; 0 where the disparity is under min_disparity");
 
   using PyDetrSegmenter = StretchTask<rcdl::DetrSegmenter>;
   nb::class_<PyDetrSegmenter>(m, "DetrSegmenter")

@@ -363,6 +363,30 @@ scale_y=1)` turns a raw output tensor into a field.
 
 ---
 
+## Stereo depth
+
+```python
+e = rcdl.Engine("models/las2_s_640x384_fp16.rnpu")
+m = e.stereo_matcher()
+disp  = rcdl.match_stereo(m, left_bgr, right_bgr)      # DepthMap, source pixels
+depth = rcdl.disparity_to_depth(disp, focal_px, baseline_m)   # metres; 0: no match
+```
+
+Lite Any Stereo V2 S (MIT) on the open NPU backend, fp16: a **rectified** pair,
+the two images one size, in; the left image's disparity out — how many pixels
+to the left each of its points lies in the right image. With the camera's focal
+length (pixels, from its calibration) and baseline, depth is `f * B / d`: metric,
+in the baseline's units, with no scale to guess (unlike `depth_estimator`).
+
+Both images are stretched onto the 640 x 384 input, so `match_stereo` gives the
+disparity back at the source size and in source pixels (`rcdl.decode_disparity`
+does the same for a map the caller ran). The model's correlation looks up to 192
+input pixels apart. On an RK3588: 194 ms a pair on one NPU core, 98 ms on three.
+`scripts/las2_export.py` exports the model (its correlation volume written in
+4-D operators the NPU has); `docs/MODELS.md` has the build and its accuracy.
+
+---
+
 ## Super-resolution
 
 ```python

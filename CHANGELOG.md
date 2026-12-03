@@ -7,6 +7,16 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Added
+- **Stereo depth: `StereoMatcher`** (Lite Any Stereo V2 S, MIT) on the open
+  NPU backend in fp16: a rectified pair in, the left image's disparity out, in
+  source pixels at the source size (`rcdl.match_stereo`), and metric depth
+  from it with the camera's focal length and baseline
+  (`rcdl.disparity_to_depth`). `scripts/las2_export.py` is the repository's
+  export with the correlation volume written in 4-D operators the NPU has
+  (the right features moved a column at a time, a product per disparity, a
+  channel sum per 8), so the whole model runs on the NPU. On Middlebury 2014
+  (8 scenes at 640 wide) its end-point error is the float model's, 1.655 px.
+  On an RK3588: 194 ms a pair on one NPU core, 98 ms on three.
 - **`MoonshineAsr`: English speech recognition** (Moonshine v2 streaming
   small, MIT) on the open NPU backend in fp16, from raw samples. The model
   becomes two fixed-shape builds (`scripts/moonshine_export.py`): the encoder

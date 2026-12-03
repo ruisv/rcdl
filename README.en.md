@@ -175,6 +175,7 @@ video pipelines.
 | Speaker recognition (voice embedding) | `rcdl.SpeakerEmbedder` | CAM++ zh-en (open NPU backend) |
 | Face liveness (anti-spoofing) | `rcdl.FaceLiveness` | MiniFASNet V2 + V1SE (open NPU backend) |
 | Metric depth (metres) | `Engine.depth_estimator(normalize=False)` | Depth Anything V2 Metric Small, indoor / outdoor (open NPU backend) |
+| Stereo depth (disparity, then metres) | `Engine.stereo_matcher()` | Lite Any Stereo V2 S (open NPU backend) |
 | Audio event tagging (AudioSet's 527 classes) | `rcdl.AudioTagger` | EfficientAT mn10_as (open NPU backend) |
 | Voice commands | `rcdl.CommandMatcher` | pinyin edit distance, CPU only |
 | Speech synthesis | `rcdl.TextToSpeech` | Matcha-TTS zh-en + Vocos |
