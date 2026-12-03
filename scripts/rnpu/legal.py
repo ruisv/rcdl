@@ -626,6 +626,24 @@ def _conv(g, n, B):
     C, grp, d = s[1], n.attr("group", 1), list(n.attr("dilations", [1, 1]))
     a = dict(strides=list(n.attr("strides", [1, 1])), pads=list(n.attr("pads", [0] * 4)))
     dw = grp == C and I == 1 and O == C
+    if d == [1, 1] and (grp == 1 or dw) and max(kh, kw) > 16 and min(kh, kw) <= 16:
+        # Past 16 taps along one axis (SegNeXt's 1 x 21 and 21 x 1
+        # depthwise strips), stride 1 there: the taps up to the leading
+        # padding's end, and the rest after one zero tap with no leading
+        # padding, two convolutions added.
+        ax = 2 if kh > 16 else 3
+        K, pl, pr = (kh, a["pads"][0], a["pads"][2]) if ax == 2 else (kw, a["pads"][1], a["pads"][3])
+        if a["strides"][ax - 2] != 1 or pl + 1 > 16 or K - pl > 16 or pr > 15 or pr < K - pl - 1:
+            return None
+        wa, wb = np.split(w, [pl + 1], axis=ax)
+        zero = np.zeros(wb.shape[:ax] + (1,) + wb.shape[ax + 1:], np.float32)
+        wb = np.concatenate([zero, wb], axis=ax)
+        pa, pb = list(a["pads"]), list(a["pads"])
+        pa[ax] = pr - (K - pl - 1)  # (pads: top, left, bottom, right; ax 2 -> bottom, 3 -> right)
+        pb[ax - 2] = 0
+        ya = B.conv(x, wa, so, b=b, group=grp, strides=a["strides"], pads=pa)
+        yb = B.conv(x, wb, so, group=grp, strides=a["strides"], pads=pb)
+        return B.add("Add", [ya, yb], so, y)
     if d == [1, 1] and (grp == 1 or dw):
         return None
     if d != [1, 1]:
@@ -710,6 +728,9 @@ def _resize(g, n, B):
 
 def forms(g, n):
     """(nodes, constants, shapes) a node can be replaced by, or None."""
+    for i in n.inputs:  # (a constant made by a rewrite, a folded BatchNorm's weights, may have no shape yet)
+        if i and i not in g.shape and i in g.consts:
+            g.shape[i], g.dtype[i] = list(np.shape(g.consts[i])), np.asarray(g.consts[i]).dtype
     if not n.inputs or key(n) not in g.shape or any(i and i not in g.shape for i in n.inputs) or \
             n.attr("rnpu_from") is not None:
         return None
@@ -1205,12 +1226,12 @@ def _copy(g):
     return h
 
 
-def legalize(g, plan, rounds=4, log=None):
+def legalize(g, plan, rounds=4, log=None, mode=None):
     """g with what can be on the NPU written so. plan(graph) returns (the
     planned graph, its Plan) and leaves its argument alone. A replacement
     stays only if the planner takes all of it and loses nothing it had (a
     node may be part of a pattern recognised later, a LayerNorm spelled out)."""
-    mode = os.environ.get("RNPU_LEGAL", "1")  # 0: none, all: the slower ones too
+    mode = mode or os.environ.get("RNPU_LEGAL", "1")  # 0: none, all: the slower ones too
     if mode == "0":
         return g
 

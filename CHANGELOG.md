@@ -18,6 +18,23 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the character. On an RK3588: 357 ms for the window, 17.5 ms a token (a
   5.9 s sentence in 0.8 s). SentencePiece decoding now keeps byte-fallback
   pieces (`<0x41>`) as their bytes.
+- **Open NPU backend: attention over more than 2047 queries on the NPU.**
+  The scores' softmax runs over one row of pixels, whose width was the
+  convolution's 11-bit register; a convolution reading the row's maxima
+  back (packed fp16 pixels) now runs in column bands like any other, so the
+  row takes up to the DPU's 8191 (EdgeTAM's 64 x 64 queries: its memory
+  attention 1108 to 615 ms on one core). On all three cores a convolution
+  with too few kernels to give each core a group of them (a depthwise one:
+  the softmax's exponentials) runs its column bands on the three instead
+  (that memory attention 382 to 293 ms, the same bytes).
+- **Open NPU backend: more convolutions on the NPU.** A transposed
+  convolution with a BatchNorm folded into it was left on the CPU, the
+  folded weights having no recorded shape; it now takes the NPU's form (a
+  feature pyramid's 2x up-steps). A kernel past 16 taps along one axis, at
+  stride 1 there (SegNeXt's 1 x 21 and 21 x 1 depthwise strips), is two
+  convolutions added. `--input-type` takes one type per image input
+  (`u8,u8`, a stereo pair), and `--legal all` asks one build for every
+  operator the NPU can be given, as `RNPU_LEGAL=all` does.
 - **Open NPU backend: a few rows against large constant weights on the CPU
   read them in fp16.** A MatMul by a constant [K, N] matrix of 256K values or
   more, against 16 rows or fewer in all, is marked; where it runs on the CPU

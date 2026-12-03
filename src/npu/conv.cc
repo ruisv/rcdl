@@ -393,7 +393,9 @@ struct Conv2d::Impl {
   /// beside the weights (streamed: two groups of kernels): an fp16 3x3 384 ->
   /// 192 over 64 columns leaves 4 banks for 4 rows of 6; bands of 32 fit.
   unsigned columnBands() const {
-    if (pix || pack_in > 1 || pack_out > 1) return 1;
+    // (one row of packed fp16 pixels, a softmax's maxima read back: bands
+    // too, each starting on a 16-byte cell, bandStart)
+    if ((pix && !(pk && d.in_h == 1)) || pack_in > 1 || pack_out > 1) return 1;
     const unsigned wb = weightBanks(kernels), kgb = kernelGroupBanks();
     const unsigned need = unsigned(d.kernel_h + d.strideH());
     auto fits = [&](unsigned xw) {
@@ -441,8 +443,8 @@ struct Conv2d::Impl {
     t.output_height = (t.input_height + t.pad_top + t.pad_bottom - kh) / sy + 1;
     t.atomic_count = t.output_width * t.output_height;
     // Packed rows start every pack_in / pack_out rows of the tensors.
-    t.input_offset =
-        pix ? pix_stride * pbpp() * t.top_slice : lineBytes(d.in_w) * t.top_slice * pack_in + t.x0 * 16;
+    t.input_offset = pix ? pix_stride * pbpp() * t.top_slice + t.x0 * pbpp()
+                         : lineBytes(d.in_w) * t.top_slice * pack_in + t.x0 * 16;
     t.output_offset = lineBytes(d.outW()) * out_row * pack_out + t.ox0 * 16;
     t.oy0 = out_row;
   }
@@ -511,13 +513,20 @@ struct Conv2d::Impl {
 
   /// The whole output in tasks of as many input rows as the convolution
   /// buffer holds beside the weights of `kn` kernels.
+  /// The first output column of band b of n: packed pixels (2 bytes each)
+  /// start a band on a 16-byte cell, every 8 columns.
+  unsigned bandStart(unsigned b, unsigned n) const {
+    const unsigned OW = unsigned(d.outW()), o = OW * b / n;
+    return pk && b < n ? o / 8 * 8 : o;
+  }
+
   std::vector<Task> rowTasks(unsigned kn) const {
     const unsigned bands = columnBands();
     if (bands == 1) return rowTasksOf(kn, 0, d.in_w, 0, unsigned(d.outW()), d.pad_left, d.pad_right);
     std::vector<Task> all;
-    const unsigned OW = unsigned(d.outW()), sx = unsigned(d.stride), kw = unsigned(d.kernel_w), W = d.in_w;
+    const unsigned sx = unsigned(d.stride), kw = unsigned(d.kernel_w), W = d.in_w;
     for (unsigned b = 0; b < bands; ++b) {
-      const unsigned o0 = OW * b / bands, o1 = OW * (b + 1) / bands;
+      const unsigned o0 = bandStart(b, bands), o1 = bandStart(b + 1, bands);
       if (o1 == o0) continue;
       const int first = int(o0 * sx) - d.pad_left, last = int((o1 - 1) * sx) - d.pad_left + int(kw) - 1;
       const unsigned x0 = unsigned(std::max(first, 0)), x1 = unsigned(std::min(last, int(W) - 1));
@@ -752,7 +761,26 @@ struct Conv2d::Impl {
     // Column bands go through rowTasks(): by output channels on all cores,
     // or one core.
     const bool bands = columnBands() > 1;
-    if (parts > 1 && bands && !(d.out_c >= 3 * int(wa()) && !d.depthwise)) parts = 1;
+    if (parts > 1 && bands && !(d.out_c >= 3 * int(wa()) && !d.depthwise)) {
+      // Too few kernels to give each core a group of them (a depthwise
+      // convolution: a softmax's exponentials over a row of 4096): the
+      // column bands to the cores instead, band b on core b % 3, each its
+      // own columns of input and output and its own weights.
+      const std::vector<Task> rows = rowTasks(kernels);
+      unsigned band = 0;
+      for (size_t i = 0; i < rows.size(); ++i) {
+        if (i > 0 && rows[i].x0 != rows[i - 1].x0) ++band;
+        Task t = rows[i];
+        t.core = int(band % parts);
+        tasks.push_back(t);
+      }
+      if (band == 0) {  // (one band after all: one core)
+        for (Task& t : tasks) t.core = 0;
+        parts = 1;
+      }
+      share = kShareNone;
+      return;
+    }
     if (parts > 1 && (kernelSplit() || bands)) {
       // Core b computes kernels [k0, k0 + kn): a run of whole groups of 32
       // (the DPU writes 32 channels at a time, so groups never overlap).
@@ -1323,8 +1351,9 @@ struct Conv2d::Impl {
                              CNA_CONV_CON3_DECONV_Y_STRIDE(unsigned(d.deconvH()) - 1)
                        : 0u));
     // Pixel input: the buffer width must be the memory stride (rows are
-    // addressed by it); DMA_WIDTH below is the image width.
-    emit(REG_CNA_DATA_SIZE0, CNA_DATA_SIZE0_DATAIN_WIDTH(pix ? pix_stride : TW) |
+    // addressed by it); DMA_WIDTH below is the image width. (One row of
+    // packed pixels in column bands: the band's width.)
+    emit(REG_CNA_DATA_SIZE0, CNA_DATA_SIZE0_DATAIN_WIDTH(pix && !(pk && band) ? pix_stride : TW) |
                                  CNA_DATA_SIZE0_DATAIN_HEIGHT(t.input_height));
     emit(REG_CNA_DATA_SIZE1,
          CNA_DATA_SIZE1_DATAIN_CHANNEL_REAL(std::min(pix ? pix_channels : unsigned(d.in_c), 64u) - 1) |

@@ -217,6 +217,15 @@ def tokens_hw(M):
     return (M // w, w) if M // w <= 2047 else None
 
 
+def attn_hw(M):
+    """An attention's scores: its M queries as one row of pixels (the
+    softmax's maxima are one value per pixel of a row). Past 2047 the
+    convolutions run the row in column bands and the DPU's width register
+    holds 8191; None past that. The memory is a token tensor's either way."""
+    M = int(M)
+    return (1, M) if 2 <= M <= 8191 else None
+
+
 def rows_chw(shape):
     """The NPU (C, H, W) of a tensor in the rows layout: [..., M, K] on the
     CPU (row-major, K innermost) is K channels of M pixels on the NPU. A
@@ -1492,8 +1501,9 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
                 P.views.find(P.resolve(x))[1]:
             return False
         C, H, W = rows_chw(s) if rows else chw(s)
-        # (one row of pixels: its width is an 11-bit register)
-        if C < 2 or C > 8176 or H * W > 2047 or not fits_cbuf(C, H * W, 1, 1, 1, C, True, True, H=1) or \
+        # (one row of pixels: the DPU's width is a 13-bit register; the
+        # convolutions run it in column bands of at most 2047)
+        if C < 2 or C > 8176 or H * W > 8191 or not fits_cbuf(C, H * W, 1, 1, 1, C, True, True, H=1) or \
                 not fits_cbuf(C, H * W, 1, 1, 1, 16, True, False, H=1) or not fits_cbuf(8, H * W, 1, 1, 1, C, True, False, H=1):
             return False
         if rows:
@@ -2417,13 +2427,13 @@ def _cval(g, name):
 def _attention(g, n, cons, cval):
     """attention: MatMul(Q, K^T) [* / by a constant] [+ a mask per key]
     -> Softmax(last axis) -> MatMul(., V), both products per batch element
-    (_matmul_dyn), the scores one row of queries (tokens_hw): (members,
+    (_matmul_dyn), the scores one row of queries (attn_hw): (members,
     scale, scores geometry, values geometry, bias), or None. The bias: None,
     a constant per head and key [batch, N], or a tensor the run computes
     (Matcha's mask from its frames' lengths) as dict(t, per_head), shaped
     [..., 1, N] and the same for every query."""
     mm1 = _matmul_dyn(g, n)
-    if mm1 is None or tokens_hw(mm1["M"])[0] != 1:
+    if mm1 is None or attn_hw(mm1["M"]) is None:
         return None
     members, scale, s = [n], 1.0, n.outputs[0]
     c = cons.get(s, [])

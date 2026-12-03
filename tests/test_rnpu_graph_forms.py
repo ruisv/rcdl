@@ -422,3 +422,79 @@ def test_one_row_against_large_weights_reads_them_in_fp16(tmp_path):
     marked = [n for n in nodes if n["op"] == "MatMul" and n.get("w16") == 1]
     assert marked or not any(n["op"] == "MatMul" for n in nodes)  # (on the CPU: marked)
     assert _cos(got[0], _ort(m, [x])[0]) > 0.9999
+
+
+def _cpu_ops(tmp_path):
+    from rnpu import mpack
+    return [n["op"] for n in mpack.loads((tmp_path / "m.rnpu").read_bytes())["nodes"]
+            if not n["op"].startswith("Npu") and n["op"] not in ("CpuToNpu", "NpuToCpu", "Preprocess")]
+
+
+@board
+def test_upsampling_deconvolution_with_batchnorm_on_the_npu(tmp_path):
+    """A feature pyramid's 2x up-step (Lite Any Stereo's): ConvTranspose,
+    kernel 4, stride 2, padding 1, then BatchNorm and LeakyReLU. The
+    BatchNorm folded into it made weights the legaliser saw no shape of,
+    and the step stayed on the CPU."""
+    rng = np.random.default_rng(19)
+    C, O = 64, 32
+    inits = [nh.from_array(_w(rng, C, 8, 3, 3), "w0"), nh.from_array(_w(rng, C, O, 4, 4), "w1"),
+             nh.from_array((1 + 0.1 * rng.standard_normal(O)).astype(np.float32), "g"),
+             nh.from_array((0.1 * rng.standard_normal(O)).astype(np.float32), "b"),
+             nh.from_array((0.1 * rng.standard_normal(O)).astype(np.float32), "mu"),
+             nh.from_array((1 + 0.2 * rng.random(O)).astype(np.float32), "var")]
+    m = _model([h.make_node("Conv", ["x", "w0"], ["a"], pads=[1, 1, 1, 1]),
+                h.make_node("ConvTranspose", ["a", "w1"], ["t"], kernel_shape=[4, 4], strides=[2, 2], pads=[1, 1, 1, 1]),
+                h.make_node("BatchNormalization", ["t", "g", "b", "mu", "var"], ["n"]),
+                h.make_node("LeakyRelu", ["n"], ["y"], alpha=0.01)],
+               [h.make_tensor_value_info("x", T.FLOAT, [1, 8, 24, 40])], [h.make_tensor_value_info("y", T.FLOAT, [1, O, 48, 80])],
+               inits)
+    x = rng.standard_normal((1, 8, 24, 40)).astype(np.float32)
+    got, _ = _compile_run(m, tmp_path, [x], ["--precision", "fp16", "--plain-inputs"])
+    assert _cpu_ops(tmp_path) == []
+    assert _cos(got[0], _ort(m, [x])[0]) > 0.9999
+
+
+@board
+def test_depthwise_strips_past_16_taps_on_the_npu(tmp_path):
+    """SegNeXt's attention strips (Lite Any Stereo's cost aggregation):
+    depthwise 1 x 21 then 21 x 1, padding 10. A kernel axis past 16 taps is
+    two convolutions added: the taps to the padding's end, the rest."""
+    rng = np.random.default_rng(20)
+    C = 48
+    inits = [nh.from_array(_w(rng, C, 8, 1, 1), "w0"), nh.from_array(_w(rng, C, 1, 1, 21), "wr"),
+             nh.from_array(_w(rng, C, 1, 21, 1), "wc"), nh.from_array((0.1 * rng.standard_normal(C)).astype(np.float32), "bc")]
+    m = _model([h.make_node("Conv", ["x", "w0"], ["a"]),
+                h.make_node("Conv", ["a", "wr"], ["r"], group=C, kernel_shape=[1, 21], pads=[0, 10, 0, 10]),
+                h.make_node("Conv", ["r", "wc", "bc"], ["y"], group=C, kernel_shape=[21, 1], pads=[10, 0, 10, 0])],
+               [h.make_tensor_value_info("x", T.FLOAT, [1, 8, 48, 80])], [h.make_tensor_value_info("y", T.FLOAT, [1, C, 48, 80])],
+               inits)
+    x = rng.standard_normal((1, 8, 48, 80)).astype(np.float32)
+    got, _ = _compile_run(m, tmp_path, [x], ["--precision", "fp16", "--plain-inputs"])
+    assert _cpu_ops(tmp_path) == []
+    assert _cos(got[0], _ort(m, [x])[0]) > 0.9999
+
+
+@board
+@pytest.mark.parametrize("N", [4096, 2500])
+def test_attention_over_more_than_2047_queries_on_the_npu(tmp_path, N):
+    """A memory attention's queries (EdgeTAM: 64 x 64 of them): the softmax
+    of each query's scores runs on the NPU, the maxima's read-back in column
+    bands (a row of more than 2047 pixels)."""
+    rng = np.random.default_rng(21)
+    C, K = 64, 576
+    inits = [nh.from_array(_w(rng, C, C), "wq"), nh.from_array(_w(rng, C, C), "wk"), nh.from_array(_w(rng, C, C), "wv"),
+             nh.from_array(_w(rng, C, C), "wo"), nh.from_array(np.array([0, 2, 1], np.int64), "perm"),
+             nh.from_array(np.float32(C ** -0.5), "sc")]
+    m = _model([h.make_node("MatMul", ["x", "wq"], ["q"]), h.make_node("MatMul", ["mem", "wk"], ["k"]),
+                h.make_node("MatMul", ["mem", "wv"], ["v"]), h.make_node("Transpose", ["k"], ["kt"], perm=[0, 2, 1]),
+                h.make_node("MatMul", ["q", "kt"], ["s"]), h.make_node("Mul", ["s", "sc"], ["ss"]),
+                h.make_node("Softmax", ["ss"], ["p"], axis=-1), h.make_node("MatMul", ["p", "v"], ["a"]),
+                h.make_node("MatMul", ["a", "wo"], ["y"])],
+               [h.make_tensor_value_info("x", T.FLOAT, [1, N, C]), h.make_tensor_value_info("mem", T.FLOAT, [1, K, C])],
+               [h.make_tensor_value_info("y", T.FLOAT, [1, N, C])], [i for i in inits if i.name != "perm"])
+    x = rng.standard_normal((1, N, C)).astype(np.float32)
+    mem = rng.standard_normal((1, K, C)).astype(np.float32)
+    got, _ = _compile_run(m, tmp_path, [x, mem], ["--precision", "fp16", "--plain-inputs"])
+    assert "Softmax" not in _cpu_ops(tmp_path)
+    assert _cos(got[0], _ort(m, [x, mem])[0]) > 0.9999

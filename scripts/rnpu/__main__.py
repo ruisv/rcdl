@@ -83,19 +83,24 @@ class Inputs:
     NHWC (the first in --input-type, the others float32), normalised by
     --mean / --std (the first input; the others by 0 / 1); every other
     input as the ONNX model declares it, in float32. --plain-input feeds
-    the first input as declared, --plain-inputs all of them."""
+    the first input as declared, --plain-inputs all of them. A list
+    (--input-type u8,u8: a stereo pair) gives each listed input its type
+    and the first's --mean / --std."""
 
     def __init__(self, g, args):
         self.specs = []
         mean, std = parse_list(args.mean), parse_list(args.std)
+        types = args.input_type.split(",")
+        if any(t not in ("u8", "f32") for t in types):
+            die(f"--input-type {args.input_type}: u8 or f32, or a list of them")
         for k, name in enumerate(g.inputs):
             shape = g.shape[name]
             spec = {"name": name, "shape": shape, "layout": "plain", "dtype": "f32", "mean": None, "std": None}
             if len(shape) == 4 and not (args.plain_inputs or (k == 0 and args.plain_input)):
                 spec["layout"] = "nhwc"
                 c = shape[1]
-                if k == 0:
-                    spec["dtype"] = args.input_type
+                if k < len(types):
+                    spec["dtype"] = types[k]
                     spec["mean"] = (mean or [0.0]) * (c if mean is None or len(mean) == 1 else 1)
                     spec["std"] = (std or [1.0]) * (c if std is None or len(std) == 1 else 1)
                 else:
@@ -619,7 +624,7 @@ def emit(em, g, inputs, P=None, args_=None):
             hd = op.heads
             m1, m2 = op.mm1, op.mm2
             H, M, D, Nk, Dv = m1["batch"], m1["M"], m1["K"], m1["N"], m2["N"]
-            th, tw = npum.tokens_hw(M)
+            th, tw = npum.attn_hw(M)
             steps, chans, scales = npum.softmax_steps(Nk, th, tw)
             q_entry = need_npu(hd["q"][0])
             q_root, q_off = P.views.find(P.resolve(hd["q"][0]))
@@ -695,7 +700,7 @@ def emit(em, g, inputs, P=None, args_=None):
             q, kt, v = (need_cpu(t) for t in op.ins)
             m1, m2 = op.mm1, op.mm2
             M, D, Nk, Dv = m1["M"], m1["K"], m1["N"], m2["N"]
-            th, tw = npum.tokens_hw(M)
+            th, tw = npum.attn_hw(M)
             steps, chans, scales = npum.softmax_steps(Nk, th, tw)
 
             def npu_t(nm, c, s=1.0):
@@ -852,7 +857,7 @@ def main(argv=None):
     ap.add_argument("--outputs", help="compile the part of the model up to these tensors (comma-separated)")
     ap.add_argument("--mean")
     ap.add_argument("--std")
-    ap.add_argument("--input-type", default="u8", choices=["u8", "f32"])
+    ap.add_argument("--input-type", default="u8", help="u8 or f32, or one per image input: u8,u8")
     ap.add_argument("--plain-input", action="store_true", help="feed the first input as declared, not NHWC")
     ap.add_argument("--fix-input", action="append", metavar="NAME=V[,V...]",
                     help="hold an input at a constant value (folded away): a length that must equal the padded size")
@@ -884,6 +889,10 @@ def main(argv=None):
     ap.add_argument("--fp16-ops", type=int, default=0, metavar="N",
                     help="int8: mixed precision, the N convolutions that cost the most accuracy (--sensitivity's "
                          "leave-one-out) computed in fp16 between their int8 input and output")
+    ap.add_argument("--legal", choices=["0", "1", "all"],
+                    help="fp16: operators the NPU has no unit for, written with the ones it has: 0 none, 1 (the "
+                         "default, RNPU_LEGAL) those that run faster so, all every one that can (a model whose CPU "
+                         "operators would split it: Lite Any Stereo's InstanceNorm before its correlation)")
     ap.add_argument("--cpu-attention", action="store_true",
                     help="fp16: products of two activations (attention) stay on the CPU")
     ap.add_argument("--float-outputs", action="store_true",
@@ -1067,7 +1076,7 @@ def main(argv=None):
                                lut_once=args.lut_once, npu_until=args.npu_until,
                                amax=amax, gate_step_max=args.gate_step_max)
         # (operators the NPU has no unit for, written with the ones it has)
-        g = legal.legalize(g, planned, log=lambda m: print("rnpu: " + m))
+        g = legal.legalize(g, planned, log=lambda m: print("rnpu: " + m), mode=args.legal)
         g, P = planned(g)
     else:
         ir.lower_forms(g)
