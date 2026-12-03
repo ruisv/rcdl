@@ -29,6 +29,7 @@ def main(argv=None):
     ap.add_argument("--std")
     ap.add_argument("--input-type", default="u8")
     ap.add_argument("--plain-input", action="store_true")
+    ap.add_argument("--plain-inputs", action="store_true", help="the model was compiled with --plain-inputs")
     ap.add_argument("--bgr", action="store_true")
     ap.add_argument("--equalize", action="store_true", help="the model was compiled with --equalize")
     ap.add_argument("--warn", type=float, default=0.99)
