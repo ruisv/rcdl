@@ -164,3 +164,10 @@ by RetinaFace and warped onto the five-point ArcFace template by OpenCV;
 float PE-Core-S16-384 image tower on it, unit length.
 `tests/test_pe_core_board_py.py`.
 
+## audio/librispeech_1272-128104-0000.wav
+
+One LibriSpeech dev-clean utterance (speaker 1272, "Mister Quilter is the
+apostle of the middle classes ..."), 16 kHz mono, 5.9 s. LibriSpeech is by
+Vassil Panayotov, Guoguo Chen, Daniel Povey and Sanjeev Khudanpur, from
+LibriVox recordings, under CC BY 4.0. `tests/test_moonshine_board_py.py`.
+

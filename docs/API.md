@@ -535,6 +535,7 @@ playing to a speaker stay in your code.
 | `VadSegmenter` (`SileroVad`) | after the wake word, cuts out one whole utterance | Silero, one 32 ms chunk per call | STFT magnitude, segmenting |
 | `ParaformerAsr` | utterance → Chinese text | encoder, predictor, decoder | fbank + LFR + CMVN, CIF, argmax |
 | `SenseVoiceAsr` | recording → text in zh / en / yue / ja / ko, with language, emotion and event tags | one model (open NPU backend) | fbank + LFR + CMVN, CTC |
+| `MoonshineAsr` | recording → English text | an encoder and a decoder step (open NPU backend) | raw samples; greedy decoding, the cache on the CPU |
 | `SpeakerEmbedder` | recording → unit voice embedding (who is speaking) | CAM++ (open NPU backend) | fbank, mean normalisation, windows averaged |
 | `AudioTagger` | recording → AudioSet's 527 sound classes (speech, music, a dog, a siren ...) | EfficientAT (open NPU backend) | ×2 upsampling, log-mel, windows (max) |
 | `CommandMatcher` | text → one of your commands, or "not a command" | — | pinyin edit distance |
@@ -716,6 +717,16 @@ silently, on features that are merely similar.
   window apart and the unit embeddings averaged. `.features(pcm)` gives the
   front end's (frames, 80) features; `mean_normalize_frames` and
   `window_starts` are its pure steps.
+- **`MoonshineAsr(encoder, decoder, vocab, config=None)`** — English speech
+  recognition with Moonshine v2 streaming small (MIT): raw 16 kHz samples, no
+  features. `MoonshineAsr.from_files(encoder, decoder, tokens_json)`;
+  `.transcribe(pcm)` gives the text. The encoder runs once over a 10 s
+  window; the decoder step then runs once a token, greedy from `<s>` to `</s>`
+  (at most 128 tokens and 6.5 a second of audio), with the keys and values of
+  the tokens so far kept on the CPU. A longer recording is cut into windows at
+  the quietest 20 ms of each window's last 2 s (`rcdl.quiet_cut`); segments
+  from a VAD are better still. `.decode_window(pcm)` gives one window's token
+  ids.
 - **`SenseVoiceAsr(model, vocab, cmvn, config=None)`** — SenseVoice-Small, one
   model (open NPU backend, `.rnpu`), CTC decoding on the CPU.
   `SenseVoiceAsr.from_files(model, tokens, cmvn)` takes the compiled model, the

@@ -197,6 +197,15 @@ REGISTRY=(
   # tokens.txt is the export's; the am.mvn comes from its metadata
   # (scripts/sensevoice_mvn.py). FunASR Model License (attribution).
   "sensevoice_small_166_fp16.rnpu|convert|sensevoice/sensevoice_small_166_fp16.rnpu"
+  # Moonshine v2 streaming small, English speech recognition (MIT): two OPEN
+  # NPU BACKEND builds, fp16, from scripts/moonshine_export.py (transformers'
+  # MoonshineStreaming, moonshine-ai/moonshine-streaming-small): the encoder
+  # over a 10 s window (audio [1,160000] -> the decoder's cross-attention keys
+  # and values) and one decoder step (128 tokens of cache); the tokens as a
+  # JSON array. MoonshineAsr.
+  "moonshine_s_enc_10s_fp16.rnpu|convert|moonshine/moonshine_s_enc_10s_fp16.rnpu"
+  "moonshine_s_step_l128_fp16.rnpu|convert|moonshine/moonshine_s_step_l128_fp16.rnpu"
+  "moonshine_s_tokens.json|convert|moonshine/moonshine_s_tokens.json"
   "sensevoice_tokens.txt|convert|sensevoice/sensevoice_tokens.txt"
   "sensevoice_am.mvn|convert|sensevoice/sensevoice_am.mvn"
   # CAM++ zh-en speaker embedding (3D-Speaker, Apache-2.0; sherpa-onnx's export):

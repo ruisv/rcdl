@@ -4791,6 +4791,37 @@ NB_MODULE(rcdl_py, m) {
       .def_rw("fbank", &rcdl::SenseVoiceConfig::fbank)
       .def_rw("lfr_m", &rcdl::SenseVoiceConfig::lfr_m)
       .def_rw("lfr_n", &rcdl::SenseVoiceConfig::lfr_n);
+  m.def(
+      "quiet_cut",
+      [](nb::ndarray<const float, nb::ndim<1>, nb::c_contig> pcm, std::size_t window, std::size_t search,
+         std::size_t frame) { return rcdl::quietCut(pcm.data(), pcm.shape(0), window, search, frame); },
+      "pcm"_a, "window"_a, "search"_a = 32000, "frame"_a = 320,
+      "Where a window of a longer recording ends: the quietest frame of its last `search` samples");
+  nb::class_<rcdl::MoonshineConfig>(m, "MoonshineConfig")
+      .def(nb::init<>())
+      .def_rw("bos", &rcdl::MoonshineConfig::bos)
+      .def_rw("eos", &rcdl::MoonshineConfig::eos)
+      .def_rw("tokens_per_second", &rcdl::MoonshineConfig::tokens_per_second);
+  nb::class_<rcdl::MoonshineAsr>(m, "MoonshineAsr")
+      .def(nb::init<rcdl::Engine&, rcdl::Engine&, std::vector<std::string>, rcdl::MoonshineConfig>(), "encoder"_a,
+           "decoder"_a, "vocab"_a, "config"_a = rcdl::MoonshineConfig{}, nb::keep_alive<1, 2>(), nb::keep_alive<1, 3>())
+      .def(
+          "transcribe",
+          [](rcdl::MoonshineAsr& self, nb::ndarray<const float, nb::ndim<1>, nb::c_contig> pcm) {
+            nb::gil_scoped_release rel;
+            return self.transcribe(pcm.data(), pcm.shape(0));
+          },
+          "pcm"_a, "One mono 16 kHz float recording -> text (windows of the build's length, joined).")
+      .def(
+          "decode_window",
+          [](rcdl::MoonshineAsr& self, nb::ndarray<const float, nb::ndim<1>, nb::c_contig> pcm) {
+            nb::gil_scoped_release rel;
+            return self.decodeWindow(pcm.data(), pcm.shape(0));
+          },
+          "pcm"_a, "The token ids of one window (no <s> / </s>).")
+      .def_prop_ro("window_seconds", &rcdl::MoonshineAsr::windowSeconds)
+      .def_prop_ro("max_tokens", &rcdl::MoonshineAsr::maxTokens);
+
   nb::class_<rcdl::SenseVoiceAsr>(m, "SenseVoiceAsr")
       .def(nb::init<rcdl::Engine&, std::vector<std::string>, rcdl::Cmvn, rcdl::SenseVoiceConfig>(), "model"_a,
            "vocab"_a, "cmvn"_a, "config"_a = rcdl::SenseVoiceConfig{}, nb::keep_alive<1, 2>())

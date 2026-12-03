@@ -300,3 +300,17 @@ def test_window_starts_cover_every_row():
     assert rcdl.window_starts(384, 300, 150) == [0, 84]
     s = rcdl.window_starts(1000, 300, 150)
     assert s[0] == 0 and s[-1] == 700 and all(b - a <= 150 for a, b in zip(s, s[1:]))
+
+
+def test_sentencepiece_byte_fallback():
+    vocab = ["<unk>", "<s>", "</s>", "▁caf", "<0xC3>", "<0xA9>", "▁ok", "<0x41>"]
+    assert rcdl.sentencepiece_text([1, 3, 4, 5, 6, 7, 2], vocab) == "café okA"
+
+
+def test_quiet_cut_finds_the_pause():
+    rng = np.random.default_rng(6)
+    pcm = (0.3 * rng.standard_normal(16000 * 14)).astype(np.float32)
+    pcm[int(8.6 * 16000):int(8.8 * 16000)] = 0.0  # a pause in the window's last 2 s
+    cut = rcdl.quiet_cut(pcm, 160000)
+    assert int(8.6 * 16000) <= cut < int(8.8 * 16000) and cut % 320 == 0
+    assert rcdl.quiet_cut(pcm[:120000], 160000) == 120000  # fits: no cut

@@ -23,6 +23,8 @@ except ImportError as _e:
         ) from _e
     raise
 from rcdl_py import (
+    MoonshineConfig,
+    quiet_cut,
     AsyncVideoDetectionPipeline,
     Classifier,
     ClsConfig,
@@ -408,6 +410,9 @@ __all__ = [
     "SenseVoiceResult",
     "SenseVoiceConfig",
     "SenseVoiceAsr",
+    "MoonshineAsr",
+    "MoonshineConfig",
+    "quiet_cut",
     "mean_normalize_frames",
     "window_starts",
     "SpeakerConfig",
@@ -1339,6 +1344,46 @@ class SpeakerEmbedder:
     @property
     def window_seconds(self) -> float:
         return self._s.window_seconds
+
+
+class MoonshineAsr:
+    """English speech recognition (Moonshine v2 streaming small, MIT): raw 16
+    kHz samples in, text out. Two builds: the encoder over a fixed window and
+    one decoder step, greedy from <s> to </s>, the keys and values of the
+    tokens so far kept on the CPU between steps.
+
+    A recording longer than :attr:`window_seconds` is cut into windows at the
+    quietest 20 ms of each window's last 2 s (:func:`quiet_cut`), each
+    transcribed on its own; a VAD's segments are better still.
+    PCM must be 16 kHz mono float in [-1, 1] (or int16)."""
+
+    def __init__(self, encoder: "Engine", decoder: "Engine", vocab, config: "MoonshineConfig | None" = None):
+        self.encoder, self.decoder = encoder, decoder
+        self.config = config if config is not None else MoonshineConfig()
+        self._a = rcdl_py.MoonshineAsr(encoder._e, decoder._e, list(vocab), self.config)
+
+    @classmethod
+    def from_files(cls, encoder: str, decoder: str, tokens: str,
+                   config: "MoonshineConfig | None" = None) -> "MoonshineAsr":
+        """Build from the two compiled models' paths and the tokens file (one
+        SentencePiece piece per line, in id order)."""
+        return cls(Engine(encoder), Engine(decoder), load_token_list(tokens), config)
+
+    def transcribe(self, pcm: np.ndarray) -> str:
+        """Mono 16 kHz PCM -> text."""
+        return self._a.transcribe(_as_float_pcm(pcm))
+
+    def decode_window(self, pcm: np.ndarray) -> list:
+        """The token ids of one window (the first :attr:`window_seconds`)."""
+        return self._a.decode_window(_as_float_pcm(pcm))
+
+    @property
+    def window_seconds(self) -> float:
+        return self._a.window_seconds
+
+    @property
+    def max_tokens(self) -> int:
+        return self._a.max_tokens
 
 
 class SenseVoiceAsr:

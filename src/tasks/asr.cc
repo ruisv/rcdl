@@ -1,6 +1,7 @@
 #include "rcdl/tasks/asr.h"
 
 #include <algorithm>
+#include <cctype>
 #include <fstream>
 #include <sstream>
 
@@ -422,6 +423,11 @@ std::string sentencePieceText(const std::vector<int>& ids, const std::vector<std
   for (int id : ids) {
     if (id < 0 || id >= static_cast<int>(vocab.size())) continue;
     const std::string& p = vocab[static_cast<std::size_t>(id)];
+    if (p.size() == 6 && p.compare(0, 3, "<0x") == 0 && p.back() == '>' && std::isxdigit(static_cast<unsigned char>(p[3])) &&
+        std::isxdigit(static_cast<unsigned char>(p[4]))) {  // byte fallback: <0x41>
+      t += static_cast<char>(std::stoi(p.substr(3, 2), nullptr, 16));
+      continue;
+    }
     if (p.size() >= 2 && p.front() == '<' && p.back() == '>') continue;  // <unk>, <|zh|>, ...
     for (std::size_t k = 0; k < p.size();) {
       if (p.compare(k, kWordStart.size(), kWordStart) == 0) {
@@ -554,4 +560,119 @@ SenseVoiceResult SenseVoiceAsr::transcribeFeatures(const float* feats, int frame
   return r;
 }
 
+// ---------------------------------------------------------------------------
+// Moonshine
+// ---------------------------------------------------------------------------
+
+MoonshineAsr::MoonshineAsr(Engine& encoder, Engine& decoder, std::vector<std::string> vocab, MoonshineConfig cfg)
+    : enc_(encoder), dec_(decoder), vocab_(std::move(vocab)), cfg_(cfg) {
+  const std::string who = "RCDL MoonshineAsr: ";
+  const std::vector<int> a = detail::logicalInputShape(enc_, 0);
+  if (enc_.numInputs() != 1 || a.size() != 2 || a[0] != 1) throw Error(-1, who + "the encoder takes audio [1, N]");
+  window_ = a[1];
+  const std::vector<int> ck = detail::logicalOutputShape(enc_, 0);
+  if (enc_.numOutputs() != 2 || ck.size() != 4) throw Error(-1, who + "the encoder gives cross_k, cross_v [layers, heads, T, d]");
+  layers_ = ck[0], heads_ = ck[1], frames_ = ck[2], dim_ = ck[3];
+  auto in = [&](const char* name) {
+    const int i = detail::inputIndex(dec_, name);
+    if (i < 0) throw Error(-1, who + "the decoder has no input " + name);
+    return i;
+  };
+  in_token_ = in("token"), in_pos_ = in("pos"), in_self_mask_ = in("self_mask"), in_self_k_ = in("self_k"),
+  in_self_v_ = in("self_v"), in_cross_mask_ = in("cross_mask"), in_cross_k_ = in("cross_k"), in_cross_v_ = in("cross_v");
+  auto out = [&](const char* name) {
+    const int i = detail::outputIndex(dec_, name);
+    if (i < 0) throw Error(-1, who + "the decoder has no output " + name);
+    return i;
+  };
+  out_logits_ = out("logits"), out_k_ = out("new_k"), out_v_ = out("new_v");
+  const std::vector<int> sk = detail::logicalInputShape(dec_, in_self_k_);
+  if (sk.size() != 4 || sk[0] != layers_ || sk[1] != heads_ || sk[3] != dim_)
+    throw Error(-1, who + "self_k " + detail::shapeStr(sk) + " does not match the encoder's cross_k " + detail::shapeStr(ck));
+  lmax_ = sk[2];
+  if (detail::logicalInputShape(dec_, in_cross_k_) != ck)
+    throw Error(-1, who + "the decoder's cross_k is not the encoder's " + detail::shapeStr(ck));
+  const std::vector<int> lg = detail::logicalOutputShape(dec_, out_logits_);
+  vocab_size_ = lg.back();
+  if (static_cast<int>(vocab_.size()) < vocab_size_)
+    throw Error(-1, who + "the vocabulary has " + std::to_string(vocab_.size()) + " pieces for " + std::to_string(vocab_size_) + " logits");
+}
+
+std::vector<int> MoonshineAsr::decodeWindow(const float* pcm, std::size_t samples) {
+  samples = std::min(samples, static_cast<std::size_t>(window_));
+  audio_.assign(static_cast<std::size_t>(window_), 0.0f);
+  std::copy_n(pcm, samples, audio_.begin());
+  detail::setInputFloat(enc_, 0, audio_.data(), audio_.size(), stage_, "MoonshineAsr");
+  enc_.infer();
+  std::vector<float> s0, s1;
+  std::vector<int> shape;
+  const std::size_t cross = static_cast<std::size_t>(layers_) * heads_ * frames_ * dim_;
+  const float* ck = detail::outputFloat(enc_, 0, s0, shape);
+  detail::setInputFloat(dec_, in_cross_k_, ck, cross, stage_, "MoonshineAsr");
+  const float* cv = detail::outputFloat(enc_, 1, s1, shape);
+  detail::setInputFloat(dec_, in_cross_v_, cv, cross, stage_, "MoonshineAsr");
+  // the window's padding hidden from the cross-attention: one row per 320 samples
+  const int valid = static_cast<int>((samples + 319) / 320);
+  cmask_.assign(static_cast<std::size_t>(frames_), -1e9f);
+  std::fill_n(cmask_.begin(), std::min(valid, frames_), 0.0f);
+  detail::setInputFloat(dec_, in_cross_mask_, cmask_.data(), cmask_.size(), stage_, "MoonshineAsr");
+  const std::size_t row = static_cast<std::size_t>(dim_), plane = static_cast<std::size_t>(lmax_) * row;
+  sk_.assign(static_cast<std::size_t>(layers_) * heads_ * plane, 0.0f);
+  sv_.assign(sk_.size(), 0.0f);
+  const int limit = std::min(lmax_, static_cast<int>(cfg_.tokens_per_second * static_cast<float>(samples) / 16000.0f) + 8);
+  std::vector<int> out;
+  int token = cfg_.bos;
+  for (int p = 0; p < limit; ++p) {
+    one_.assign(1, static_cast<float>(token));
+    detail::setInputFloat(dec_, in_token_, one_.data(), 1, stage_, "MoonshineAsr");
+    one_.assign(1, static_cast<float>(p));
+    detail::setInputFloat(dec_, in_pos_, one_.data(), 1, stage_, "MoonshineAsr");
+    mask_.assign(static_cast<std::size_t>(lmax_), -1e9f);
+    std::fill_n(mask_.begin(), p, 0.0f);
+    detail::setInputFloat(dec_, in_self_mask_, mask_.data(), mask_.size(), stage_, "MoonshineAsr");
+    detail::setInputFloat(dec_, in_self_k_, sk_.data(), sk_.size(), stage_, "MoonshineAsr");
+    detail::setInputFloat(dec_, in_self_v_, sv_.data(), sv_.size(), stage_, "MoonshineAsr");
+    dec_.infer();
+    std::vector<float> a0, a1, a2;
+    const float* lg = detail::outputFloat(dec_, out_logits_, a0, shape);
+    const float* nk = detail::outputFloat(dec_, out_k_, a1, shape);
+    const float* nv = detail::outputFloat(dec_, out_v_, a2, shape);
+    for (int lh = 0; lh < layers_ * heads_; ++lh) {  // the step's own row of the cache
+      std::copy_n(nk + static_cast<std::size_t>(lh) * row, row, sk_.begin() + static_cast<std::ptrdiff_t>(lh * plane + p * row));
+      std::copy_n(nv + static_cast<std::size_t>(lh) * row, row, sv_.begin() + static_cast<std::ptrdiff_t>(lh * plane + p * row));
+    }
+    token = static_cast<int>(std::max_element(lg, lg + vocab_size_) - lg);
+    if (token == cfg_.eos) break;
+    out.push_back(token);
+  }
+  return out;
+}
+
+std::size_t quietCut(const float* pcm, std::size_t samples, std::size_t window, std::size_t search, std::size_t frame) {
+  if (samples <= window) return samples;
+  const std::size_t hi = window - window % frame, lo = hi > search ? hi - search : 0;
+  std::size_t best = hi;
+  double least = -1.0;
+  for (std::size_t s = lo; s + frame <= hi; s += frame) {  // the quietest frame's start, the latest of equals
+    double e = 0.0;
+    for (std::size_t k = 0; k < frame; ++k) e += double(pcm[s + k]) * pcm[s + k];
+    if (least < 0.0 || e <= least) least = e, best = s;
+  }
+  return std::max<std::size_t>(best, frame);
+}
+
+std::string MoonshineAsr::transcribe(const float* pcm, std::size_t samples) {
+  std::string text;
+  const std::size_t w = static_cast<std::size_t>(window_);
+  for (std::size_t a = 0; a < samples;) {
+    // a longer remainder cut at its quietest 20 ms of the window's last 2 s
+    const std::size_t n = quietCut(pcm + a, samples - a, w, 32000, 320);
+    const std::string t = sentencePieceText(decodeWindow(pcm + a, n), vocab_);
+    if (!t.empty()) text += (text.empty() ? "" : " ") + t;
+    a += n;
+  }
+  return text;
+}
+
 }  // namespace rcdl
+

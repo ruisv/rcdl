@@ -7,6 +7,17 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Added
+- **`MoonshineAsr`: English speech recognition** (Moonshine v2 streaming
+  small, MIT) on the open NPU backend in fp16, from raw samples. The model
+  becomes two fixed-shape builds (`scripts/moonshine_export.py`): the encoder
+  over a 10 s window, which gives every decoder layer's cross-attention keys
+  and values, and one decoder step with a 128-token cache the CPU keeps
+  between steps. Greedy decoding to `</s>`; a longer recording is cut at the
+  quietest 20 ms of each window's last 2 s. On LibriSpeech and SenseVoice's
+  English test clips the NPU builds give the float model's transcripts to
+  the character. On an RK3588: 357 ms for the window, 17.5 ms a token (a
+  5.9 s sentence in 0.8 s). SentencePiece decoding now keeps byte-fallback
+  pieces (`<0x41>`) as their bytes.
 - **Open NPU backend: a few rows against large constant weights on the CPU
   read them in fp16.** A MatMul by a constant [K, N] matrix of 256K values or
   more, against 16 rows or fewer in all, is marked; where it runs on the CPU

@@ -167,7 +167,8 @@ class ParaformerAsr {
 std::vector<int> ctcCollapse(const std::vector<int>& ids, int blank = 0);
 
 /// SentencePiece pieces to text: "\u2581" (a word's start) becomes a space,
-/// special tokens (<...>) are dropped, the result is trimmed.
+/// byte-fallback pieces (<0x41>) become their byte, other special tokens
+/// (<...>) are dropped, the result is trimmed.
 std::string sentencePieceText(const std::vector<int>& ids, const std::vector<std::string>& vocab);
 
 /// One SenseVoice transcription.
@@ -227,6 +228,63 @@ class SenseVoiceAsr {
   Fbank fbank_;
   int frames_ = 0, feat_dim_ = 0, in_feats_ = -1, in_lang_ = -1, in_norm_ = -1;
   std::vector<float> fb_, lfr_, x_, stage_;
+};
+
+// ===========================================================================
+// Moonshine (English speech recognition, encoder-decoder)
+// ===========================================================================
+//
+// Moonshine v2 streaming small (MIT): raw 16 kHz samples in, no features.
+// Two fixed-shape builds:
+//
+//   encoder : audio [1, N] (N samples, a fixed window, zero padded) ->
+//             cross_k, cross_v [layers, heads, T, d] (the decoder's
+//             cross-attention keys and values, one row per 20 ms)
+//   decoder : one step: token, pos [1], self_mask [1,1,1,L], self_k,
+//             self_v [layers, heads, L, d] (the tokens so far), cross_mask
+//             [1,1,1,T], cross_k, cross_v -> logits [1, V], new_k, new_v
+//             [layers, heads, 1, d] (the step's own row of the cache)
+//
+// Greedy decoding from <s> to </s>, at most L tokens and 6.5 a second of
+// audio plus a few (the model's own limit, against a loop). The cross mask
+// hides the window's padding; a recording longer than the window is cut
+// into windows at the quietest 20 ms of each window's last 2 s, each
+// transcribed on its own (a VAD's segments are better still).
+
+/// Where to end the first window of a recording longer than `window`
+/// samples: the start of its quietest `frame` (sum of squares) among the
+/// last `search` samples of the window, so a cut falls in a pause rather
+/// than a word. `samples` when it fits. Pure.
+std::size_t quietCut(const float* pcm, std::size_t samples, std::size_t window, std::size_t search = 32000,
+                     std::size_t frame = 320);
+
+struct MoonshineConfig {
+  int bos = 1;
+  int eos = 2;
+  float tokens_per_second = 6.5f;
+};
+
+class MoonshineAsr {
+ public:
+  MoonshineAsr(Engine& encoder, Engine& decoder, std::vector<std::string> vocab, MoonshineConfig cfg = {});
+
+  /// One mono 16 kHz recording (float samples in [-1, 1]) to text.
+  std::string transcribe(const float* pcm, std::size_t samples);
+  /// The token ids of one window (no <s> / </s>).
+  std::vector<int> decodeWindow(const float* pcm, std::size_t samples);
+
+  float windowSeconds() const noexcept { return static_cast<float>(window_) / 16000.0f; }
+  int maxTokens() const noexcept { return lmax_; }
+
+ private:
+  Engine& enc_;
+  Engine& dec_;
+  std::vector<std::string> vocab_;
+  MoonshineConfig cfg_;
+  int window_ = 0, frames_ = 0, layers_ = 0, heads_ = 0, dim_ = 0, lmax_ = 0, vocab_size_ = 0;
+  int in_token_ = -1, in_pos_ = -1, in_self_mask_ = -1, in_self_k_ = -1, in_self_v_ = -1, in_cross_mask_ = -1,
+      in_cross_k_ = -1, in_cross_v_ = -1, out_logits_ = -1, out_k_ = -1, out_v_ = -1;
+  std::vector<float> audio_, sk_, sv_, mask_, cmask_, one_, stage_;
 };
 
 }  // namespace rcdl
