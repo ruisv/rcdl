@@ -153,13 +153,18 @@ struct Conv2d::Impl {
   // fa() channels; the CORE writes wa() output channels at a time (two
   // surfaces), and the weights come in groups of wa() kernels.
   unsigned eb() const { return d.fp16 ? 2 : 1; }
-  unsigned fa() const { return 16 / eb(); }
-  unsigned wa() const { return d.fp16 ? 16 : 32; }
+  /// Conv2dDesc::int4: elements of 4 bits (32 channels a 16-byte atom), 64
+  /// kernels a group, int16 out.
+  bool i4() const { return !d.fp16 && d.int4; }
+  unsigned ebits() const { return d.fp16 ? 16 : i4() ? 4 : 8; }
+  size_t bytesOf(size_t n) const { return n * ebits() / 8; }  // n elements
+  unsigned fa() const { return 128 / ebits(); }
+  unsigned wa() const { return d.fp16 ? 16 : i4() ? 64 : 32; }
   /// int8 with Conv2dDesc::float_output: 4-byte outputs, 4 channels a
   /// 16-byte cell (the DPU writes 8 such surfaces per group of 32).
   bool f32out() const { return !d.fp16 && d.float_output; }
-  unsigned oc2() const { return f32out() ? 4 : fa(); }   // output channels per 16-byte cell
-  unsigned oeb() const { return f32out() ? 4 : eb(); }   // output element bytes
+  unsigned oc2() const { return f32out() ? 4 : i4() ? 8 : fa(); }  // output channels per 16-byte cell
+  unsigned oeb() const { return f32out() ? 4 : i4() ? 2 : eb(); }  // output element bytes
   /// The 16-bit format's precision code: 2 fp16, 3 bf16.
   unsigned prec() const { return d.bf16 ? 3u : 2u; }
   bool f16() const { return d.fp16; }
@@ -283,7 +288,7 @@ struct Conv2d::Impl {
     // A depthwise convolution reads in_c_aligned channels, past the
     // tensor's own when its last group is padded (they meet zero weights).
     const unsigned c = d.depthwise ? std::max(userInAligned(), in_c_aligned) : userInAligned();
-    return pix ? size_t(user.in_h) * pix_stride * pbpp() : size_t(c) * eb() * user.in_h * user.in_w;
+    return pix ? size_t(user.in_h) * pix_stride * pbpp() : bytesOf(size_t(c) * user.in_h * user.in_w);
   }
 
   // ---- row packing (Conv2dDesc::pack_rows) --------------------------------
@@ -304,7 +309,7 @@ struct Conv2d::Impl {
   /// (OHWI) and biases. False (d stays `user`) when packing does not apply.
   bool packRows(const uint8_t* w, const int32_t* b, std::vector<uint8_t>& pw, std::vector<int32_t>& pb) {
     const Conv2dDesc& u = user;
-    if (!u.pack_rows || u.float_output || u.depthwise || u.add || u.max_pool.enabled || u.fp16 || u.deconv || !u.prelu.empty() ||
+    if (!u.pack_rows || u.float_output || u.int4 || u.depthwise || u.add || u.max_pool.enabled || u.fp16 || u.deconv || !u.prelu.empty() ||
         u.dilation != 1 || u.dilationH() != 1 ||
         !u.row_scale.empty() || !u.col_scale.empty() || (u.in_c == 1 && !u.fp16))
       return false;  // (a PReLU's slopes are per output channel; factors per output row and column;
@@ -427,7 +432,7 @@ struct Conv2d::Impl {
   }
   /// Banks the weights of `kn` kernels take.
   unsigned weightBanks(unsigned kn) const {
-    unsigned bytes = d.kernel_w * d.kernel_h * (d.depthwise ? alignUp(in_c_aligned, 64 / eb()) : w_c) * eb();
+    unsigned bytes = unsigned(bytesOf(d.kernel_w * d.kernel_h * (d.depthwise ? alignUp(in_c_aligned, 64 / eb()) : w_c)));
     if (!d.depthwise) bytes *= kn;
     // Mesa adds a spare bank. The vendor runtime does not (a 3x3x16x16 stem
     // gets one weight bank and eleven data banks), and every probe shape is
@@ -439,7 +444,8 @@ struct Conv2d::Impl {
   /// weight tensor must be given.
   unsigned kernelGroupBanks() const {
     const unsigned group = d.depthwise ? 1 : std::min<unsigned>(kernels, wa());
-    const unsigned bytes = d.kernel_w * d.kernel_h * (d.depthwise ? alignUp(in_c_aligned, 64 / eb()) : w_c) * eb() * group;
+    const unsigned bytes =
+        unsigned(bytesOf(d.kernel_w * d.kernel_h * (d.depthwise ? alignUp(in_c_aligned, 64 / eb()) : w_c))) * group;
     return std::max(1u, divUp(divUp(bytes, kCbufEntrySize), kCbufEntriesPerBank));
   }
 
@@ -971,7 +977,7 @@ struct Conv2d::Impl {
     // twice this, as slack never needed: the convolution engine reads
     // WEIGHT_SIZE0's bytes; a language model's 1.5 GB of fp16 weights took
     // 3 GB of the NPU's 4 GB of addresses).
-    const size_t size = size_t(oc_count) * kh * kw * ic1_n * ic2_n * eb();
+    const size_t size = bytesOf(size_t(oc_count) * kh * kw * ic1_n * ic2_n);
     // Repacked in place when it exists (updateWeights()): the compiled
     // commands point at this buffer.
     // (size(): the allocation, rounded up to whole pages.)
@@ -980,13 +986,21 @@ struct Conv2d::Impl {
     uint16_t* out16 = weights->as<uint16_t>();
     const uint16_t* w16 = reinterpret_cast<const uint16_t*>(w);
     size_t n = 0;
+    const bool nib = i4();
     auto put = [&](int v8, uint16_t v16) {
-      if (d.fp16) out16[n++] = v16;
-      else out[n++] = int8_t(v8);
+      if (d.fp16) {
+        out16[n++] = v16;
+      } else if (nib) {  // two a byte, the lower channel in the low nibble
+        uint8_t& b = reinterpret_cast<uint8_t&>(out[n / 2]);
+        b = (n & 1) ? uint8_t((b & 0x0f) | ((v8 & 0xf) << 4)) : uint8_t(v8 & 0xf);
+        ++n;
+      } else {
+        out[n++] = int8_t(v8);
+      }
     };
     group_offset.clear();
     for (unsigned oc1 = 0; oc1 < divUp(oc_count, wa()); ++oc1) {
-      group_offset.push_back(n * eb());
+      group_offset.push_back(bytesOf(n));
       for (unsigned ic1 = 0; ic1 < ic1_n; ++ic1)
         for (unsigned y = 0; y < kh; ++y)
           for (unsigned x = 0; x < kw; ++x)
@@ -1016,7 +1030,7 @@ struct Conv2d::Impl {
                 }
               }
     }
-    if (n * eb() > size) fail("weight packing overran its buffer");
+    if (bytesOf(n) > size) fail("weight packing overran its buffer");
     weights->syncToDevice();
   }
 
@@ -1167,7 +1181,8 @@ struct Conv2d::Impl {
       rq.lut = lutFn();
       return;
     }
-    if (f32out()) {  // no requantization: the reader scales
+    if (i4()) rq.truncate = 0;  // (the int16 sum saturates by itself: the caller keeps it in range)
+    if (f32out() || i4()) {  // no requantization: the reader scales
       if (rq.truncate) fail("float_output: the accumulator could pass 32 bits");
       rq.scale = 1;
       rq.shift = 0;
@@ -1357,7 +1372,7 @@ struct Conv2d::Impl {
     const unsigned data_entries = pix ? t.input_height * pix_stride : divUp(TW * atomics, 4);
     // (the DPU's step from one group of output channels to the next: 2
     // surfaces of 16 int8 or 8 fp16 channels, or 8 of 4 float32 ones)
-    const unsigned surfaces_per_row = out_surf_stride * (f32out() ? 8 : 2) * (d.depthwise ? 2 : 1);
+    const unsigned surfaces_per_row = out_surf_stride * (f32out() || i4() ? 8 : 2) * (d.depthwise ? 2 : 1);
     const uint32_t in_addr = inputBase() + t.input_offset;
     // With a fused pool the DPU does not write memory (OUTPUT_MODE 1); its
     // address register still holds a valid one.
@@ -1384,6 +1399,7 @@ struct Conv2d::Impl {
             : d.depthwise ? CNA_CONV_CON1_CONV_MODE(3) : 0;
     if (line_off) con1 |= CNA_CONV_CON1_GROUP_LINE_OFF(1);
     if (f16()) con1 |= CNA_CONV_CON1_PROC_PRECISION(prec()) | CNA_CONV_CON1_IN_PRECISION(prec());
+    if (i4()) con1 |= CNA_CONV_CON1_PROC_PRECISION(6) | CNA_CONV_CON1_IN_PRECISION(6);
     if (d.deconv) con1 |= CNA_CONV_CON1_DECONV(1);
     emit(REG_CNA_CONV_CON1, con1);
     emit(REG_DPU_S_POINTER, DPU_S_POINTER_POINTER_PP_MODE(1) | DPU_S_POINTER_EXECUTER_PP_EN(1) |
@@ -1416,12 +1432,12 @@ struct Conv2d::Impl {
     emit(REG_CNA_DATA_SIZE0, CNA_DATA_SIZE0_DATAIN_WIDTH(pix && !(pk && band) ? pix_stride : TW) |
                                  CNA_DATA_SIZE0_DATAIN_HEIGHT(t.input_height));
     emit(REG_CNA_DATA_SIZE1,
-         CNA_DATA_SIZE1_DATAIN_CHANNEL_REAL(std::min(pix ? pix_channels : unsigned(d.in_c), 64u) - 1) |
+         CNA_DATA_SIZE1_DATAIN_CHANNEL_REAL((i4() ? in_c_aligned : std::min(pix ? pix_channels : unsigned(d.in_c), 64u)) - 1) |
              CNA_DATA_SIZE1_DATAIN_CHANNEL(in_c_aligned));
     emit(REG_CNA_DATA_SIZE2, CNA_DATA_SIZE2_DATAOUT_WIDTH(t.output_width));
     emit(REG_CNA_DATA_SIZE3, CNA_DATA_SIZE3_DATAOUT_ATOMICS(t.atomic_count));
-    emit(REG_CNA_WEIGHT_SIZE0, d.kernel_w * d.kernel_h * w_c * eb() * t_kernels);
-    emit(REG_CNA_WEIGHT_SIZE1, d.kernel_w * d.kernel_h * w_c * eb());
+    emit(REG_CNA_WEIGHT_SIZE0, uint32_t(bytesOf(d.kernel_w * d.kernel_h * w_c)) * t_kernels);
+    emit(REG_CNA_WEIGHT_SIZE1, uint32_t(bytesOf(d.kernel_w * d.kernel_h * w_c)));
     emit(REG_CNA_WEIGHT_SIZE2, CNA_WEIGHT_SIZE2_WEIGHT_WIDTH(d.kernel_w) |
                                    CNA_WEIGHT_SIZE2_WEIGHT_HEIGHT(d.kernel_h) |
                                    CNA_WEIGHT_SIZE2_WEIGHT_KERNELS(t_kernels));
@@ -1485,7 +1501,9 @@ struct Conv2d::Impl {
                                : uint32_t(int32_t(int16_t((pb << 8) | pb))));
 
     // The float path: no quantized-data mode (QD_EN), precision 2.
-    emit(REG_CORE_MISC_CFG, (f16() ? CORE_MISC_CFG_PROC_PRECISION(prec()) : CORE_MISC_CFG_QD_EN(1)) |
+    emit(REG_CORE_MISC_CFG, (f16() ? CORE_MISC_CFG_PROC_PRECISION(prec())
+                             : i4()  ? CORE_MISC_CFG_PROC_PRECISION(6) | CORE_MISC_CFG_QD_EN(1)
+                                     : CORE_MISC_CFG_QD_EN(1)) |
                                 (d.depthwise ? CORE_MISC_CFG_DW_EN(1) : 0));
     emit(REG_CORE_DATAOUT_SIZE_0, CORE_DATAOUT_SIZE_0_DATAOUT_HEIGHT(t.output_height - 1) |
                                       CORE_DATAOUT_SIZE_0_DATAOUT_WIDTH(t.output_width - 1));
@@ -1508,6 +1526,9 @@ struct Conv2d::Impl {
     emit(REG_DPU_DATA_FORMAT, f16() ? DPU_DATA_FORMAT_OUT_PRECISION(prec()) | DPU_DATA_FORMAT_IN_PRECISION(prec()) |
                                           DPU_DATA_FORMAT_PROC_PRECISION(prec())
                                     : (f32out() ? DPU_DATA_FORMAT_OUT_PRECISION(5) : 0) |
+                                          (i4() ? DPU_DATA_FORMAT_OUT_PRECISION(1) | DPU_DATA_FORMAT_IN_PRECISION(6) |
+                                                      DPU_DATA_FORMAT_PROC_PRECISION(6)
+                                                : 0) |
                                           (pc_mul ? DPU_DATA_FORMAT_BS_MUL_SHIFT_VALUE_NEG(rq.bs_neg_shift) : 0) |
                                           (lut ? DPU_DATA_FORMAT_BN_MUL_SHIFT_VALUE_NEG(rq.bn_shift) : 0) |
                                           (prelu8() ? DPU_DATA_FORMAT_BN_MUL_SHIFT_VALUE_NEG(rq.prelu_shift) : 0) |
@@ -1534,7 +1555,7 @@ struct Conv2d::Impl {
     const unsigned ow = d.depthwise ? 3 : 1;
     // (float output: 8 surfaces per group of 32 channels, the size_e
     // fields one less; the weight-offset term is not used)
-    if (f32out())
+    if (f32out() || i4())
       emit(REG_DPU_BS_OW_CFG, DPU_BS_OW_CFG_SIZE_E_2(7) | DPU_BS_OW_CFG_SIZE_E_1(7) | DPU_BS_OW_CFG_SIZE_E_0(7) |
                                   DPU_BS_OW_CFG_OD_BYPASS(1));
     else
@@ -1542,7 +1563,7 @@ struct Conv2d::Impl {
                                   DPU_BS_OW_CFG_SIZE_E_0(ow) | (pc_mul ? DPU_BS_OW_CFG_OW_SRC(1) : 0) |
                                   (f16() ? DPU_BS_OW_CFG_OD_BYPASS(1) : 0));
     emit(REG_DPU_BS_OW_OP,
-         pc_mul || f16() || f32out() ? 0 : DPU_BS_OW_OP_OW_OP(uint32_t(0x80 - d.weight.zero_point) & 0xffff));
+         pc_mul || f16() || f32out() || i4() ? 0 : DPU_BS_OW_OP_OW_OP(uint32_t(0x80 - d.weight.zero_point) & 0xffff));
     emit(REG_DPU_WDMA_SIZE_0, DPU_WDMA_SIZE_0_CHANNEL_WDMA(t_oc_aligned - 1));
     emit(REG_DPU_WDMA_SIZE_1, DPU_WDMA_SIZE_1_HEIGHT_WDMA(t.output_height - 1) |
                                   DPU_WDMA_SIZE_1_WIDTH_WDMA(t.output_width - 1));
@@ -1603,7 +1624,7 @@ struct Conv2d::Impl {
       emit(REG_DPU_OUT_CVT_OFFSET, 0);
       emit(REG_DPU_OUT_CVT_SCALE, DPU_OUT_CVT_SCALE_FP32TOFP16_EN(1) | DPU_OUT_CVT_SCALE_OUT_CVT_SCALE(1));
       emit(REG_DPU_OUT_CVT_SHIFT, 0);
-    } else if (f32out()) {  // the accumulator as it is
+    } else if (f32out() || i4()) {  // the accumulator as it is
       emit(REG_DPU_OUT_CVT_OFFSET, 0);
       emit(REG_DPU_OUT_CVT_SCALE, DPU_OUT_CVT_SCALE_OUT_CVT_SCALE(1));
       emit(REG_DPU_OUT_CVT_SHIFT, 0);
@@ -1931,6 +1952,13 @@ Conv2d::Conv2d(const Device& dev, const Conv2dDesc& desc, const uint8_t* weights
         (!d.col_scale.empty() && d.col_scale.size() != size_t(d.outW())))
       fail("row / column factors: one per output row / column");
   }
+  if (d.int4 && (d.fp16 || d.float_output || d.kernel_h != 1 || d.kernel_w != 1 || d.stride != 1 || d.strideH() != 1 ||
+                 d.pad_top || d.pad_bottom || d.pad_left || d.pad_right || d.add || d.relu ||
+                 d.activation != Activation::kNone || !d.prelu.empty() || d.max_pool.enabled || d.pixels.enabled ||
+                 d.packed_input || !d.row_scale.empty() || !d.col_scale.empty() || d.deconv || d.depthwise ||
+                 !d.weight_scales.empty() || d.input.zero_point != 128 || d.weight.zero_point != 128 ||
+                 d.post_mul != 1.f || d.post_add != 0.f))
+    fail("int4: a symmetric 1x1 convolution (zero points 128), stride 1, no padding, nothing after it");
   if (d.float_output &&
       (d.fp16 || d.add || d.relu || d.activation != Activation::kNone || !d.prelu.empty() || d.max_pool.enabled ||
        d.pixels.enabled || d.packed_input || !d.row_scale.empty() || !d.col_scale.empty() || d.deconv ||
@@ -2140,7 +2168,7 @@ size_t Conv2d::inputBytes() const { return p_->inputBytes(); }
 void Conv2d::readOutput(uint8_t* out) const {
   const Impl& p = *p_;
   const Conv2dDesc& d = p.user;
-  if (p.f32out()) fail("readOutput: a float_output convolution's output is float32 (rawOutput())");
+  if (p.f32out() || p.i4()) fail("readOutput: a float_output or int4 convolution's output is raw (rawOutput())");
   const int8_t* base = p.outputBuffer().as<int8_t>();
   if (!base) fail("the output buffer has no CPU mapping");
   const int8_t* raw = base + p.bound_out.offset;

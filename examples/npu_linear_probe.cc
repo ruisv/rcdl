@@ -11,7 +11,9 @@
 // A STEP is PREC:K:N[:M]: f (fp16), i (int8 weights per output channel,
 // symmetric, and a symmetric input, int8 out) or w (the same int8 product
 // with the accumulator out as float32, Conv2dDesc::float_output: checked bit
-// for bit against the integer sum), K inputs, N outputs, M tokens (1).
+// for bit against the integer sum) or q (int4 weights per output channel and
+// int4 inputs, Conv2dDesc::int4, the int16 sum bit for bit: K up to 512 keeps
+// it from saturating), K inputs, N outputs, M tokens (1).
 // The layer of a given step is built once and reused when it comes again.
 // --time also reports each layer's NPU time (median of R runs) and the
 // bytes of weights it reads per second. --dump prints each layer's register
@@ -39,6 +41,7 @@ namespace {
 struct Layer {
   bool fp16 = true;
   bool f32 = false;            // int8 in, float32 accumulator out
+  bool i4 = false;             // int4 in, int16 sum out
   std::vector<int64_t> iacc;   // its exact integer sums, [M][N]
   int K = 0, N = 0, M = 1;
   std::unique_ptr<Conv2d> conv;
@@ -52,10 +55,12 @@ struct Layer {
 // The NPU layout of an [M][C] token tensor: [C/atom][M][atom].
 size_t at(int m, int c, int M, int atom) { return (size_t(c / atom) * M + m) * atom + c % atom; }
 
-std::unique_ptr<Layer> build(const Device& dev, bool fp16, bool f32, int K, int N, int M, int core, std::mt19937& rng) {
+std::unique_ptr<Layer> build(const Device& dev, bool fp16, bool f32, bool i4, int K, int N, int M, int core,
+                             std::mt19937& rng) {
   auto L = std::make_unique<Layer>();
   L->fp16 = fp16;
   L->f32 = f32;
+  L->i4 = i4;
   L->K = K;
   L->N = N;
   L->M = M;
@@ -83,7 +88,8 @@ std::unique_ptr<Layer> build(const Device& dev, bool fp16, bool f32, int K, int 
     // Symmetric: zero points 128 in the uint8 domain.
     float xmax = 0;
     for (float v : x) xmax = std::max(xmax, std::fabs(v));
-    L->in_scale = xmax / 127.f;
+    const float qmax = i4 ? 7.f : 127.f;
+    L->in_scale = xmax / qmax;
     L->out_scale = 4.f / 127.f;
     d.input = {L->in_scale, 128};
     d.output = {L->out_scale, 128};
@@ -93,34 +99,46 @@ std::unique_ptr<Layer> build(const Device& dev, bool fp16, bool f32, int K, int 
     for (int n = 0; n < N; ++n) {
       float m = 0;
       for (int k = 0; k < K; ++k) m = std::max(m, std::fabs(w[size_t(n) * K + k]));
-      const float s = m / 127.f;
+      const float s = m / qmax;
       L->wscale[size_t(n)] = s;
       for (int k = 0; k < K; ++k) {
         const int q = int(std::lround(w[size_t(n) * K + k] / s));
-        wq[size_t(n) * K + k] = uint8_t(std::clamp(q, -127, 127) + 128);
+        wq[size_t(n) * K + k] = uint8_t(std::clamp(q, -int(qmax), int(qmax)) + 128);
         wr[size_t(n) * K + k] = double(q) * s;
       }
     }
-    if (f32)
+    if (i4)
+      d.int4 = true;
+    else if (f32)
       d.float_output = true;  // (the scales are the reader's)
     else
       d.weight_scales = L->wscale;
     for (size_t k = 0; k < x.size(); ++k) {
-      const int q = std::clamp(int(std::lround(x[k] / L->in_scale)), -127, 127);
+      const int q = std::clamp(int(std::lround(x[k] / L->in_scale)), i4 ? -8 : -127, int(qmax));
       xr[k] = double(q) * L->in_scale;
     }
     L->conv = std::make_unique<Conv2d>(dev, d, wq.data(), nullptr, core);
   }
   const uint32_t mask = coreMaskOf(core);
   L->in = std::make_unique<Buffer>(dev, L->conv->inputBytes() + 4096, Buffer::kCacheable, mask);
-  L->out = std::make_unique<Buffer>(dev, L->conv->outputBytes() + 4096, Buffer::kCacheable, mask);
-  const int atom = fp16 ? 8 : 16;
+  // (int4: the NPU reads past the tensor; a mapped guard after the output)
+  L->out = std::make_unique<Buffer>(dev, L->conv->outputBytes() + (i4 ? 256 * 1024 : 4096), Buffer::kCacheable, mask);
+  const int atom = fp16 ? 8 : i4 ? 32 : 16;
   if (fp16) {
     uint16_t* p = L->in->as<uint16_t>();
     std::fill(p, p + L->in->size() / 2, uint16_t(0));
     for (int m = 0; m < M; ++m)
       for (int k = 0; k < K; ++k) p[at(m, k, M, atom)] = toHalf(float(xr[size_t(m) * K + k]));
     for (size_t k = 0; k < xr.size(); ++k) xr[k] = fromHalf(toHalf(float(xr[k])));
+  } else if (i4) {  // two a byte, the lower channel in the low nibble
+    uint8_t* p = L->in->as<uint8_t>();
+    std::fill(p, p + L->in->size(), uint8_t(0));
+    for (int m = 0; m < M; ++m)
+      for (int k = 0; k < K; ++k) {
+        const size_t e = at(m, k, M, atom);
+        const int v = int(std::lround(xr[size_t(m) * K + k] / L->in_scale)) & 0xf;
+        p[e / 2] = uint8_t(e & 1 ? (p[e / 2] & 0x0f) | (v << 4) : (p[e / 2] & 0xf0) | v);
+      }
   } else {
     int8_t* p = L->in->as<int8_t>();
     std::fill(p, p + L->in->size(), int8_t(0));
@@ -134,14 +152,14 @@ std::unique_ptr<Layer> build(const Device& dev, bool fp16, bool f32, int K, int 
   L->conv->bindOutput(L->out.get());
   L->ref.assign(size_t(M) * N, 0.0);
   L->mag.assign(size_t(M) * N, 0.0);
-  if (f32) {
-    const int8_t* xq = L->in->as<const int8_t>();
+  if (f32 || i4) {
     L->iacc.assign(size_t(M) * N, 0);
     for (int m = 0; m < M; ++m)
       for (int n = 0; n < N; ++n) {
         int64_t acc = 0;
         for (int k = 0; k < K; ++k)
-          acc += int64_t(xq[at(m, k, M, atom)]) * int64_t(std::lround(wr[size_t(n) * K + k] / L->wscale[size_t(n)]));
+          acc += std::lround(xr[size_t(m) * K + k] / L->in_scale) *
+                 int64_t(std::lround(wr[size_t(n) * K + k] / L->wscale[size_t(n)]));
         L->iacc[size_t(m) * N + n] = acc;
       }
   }
@@ -196,6 +214,14 @@ int check(Layer& L, double* worst, int* over1) {
         if (err > 1 && std::getenv("RCDL_LINEAR_SHOW") && shown++ < 8)
           std::printf("  [%d][%d] exact %.8g npu %.8g (%g ulp, terms %.3g)\n", m, n, r, got, err,
                       L.mag[size_t(m) * L.N + n]);
+      } else if (L.i4) {
+        // Bit for bit: the integer sum as int16.
+        got = L.out->as<const int16_t>()[at(m, n, L.M, 8)];
+        err = std::fabs(got - double(L.iacc[size_t(m) * L.N + n]));
+        bad += err != 0;
+        static int shown4 = 0;
+        if (err != 0 && std::getenv("RCDL_LINEAR_SHOW") && shown4++ < 8)
+          std::printf("  [%d][%d] int %lld npu %g\n", m, n, (long long)L.iacc[size_t(m) * L.N + n], got);
       } else if (L.f32) {
         // Bit for bit: the integer sum, as float32 (exact below 2^24).
         got = L.out->as<const float>()[at(m, n, L.M, 4)];
@@ -242,14 +268,14 @@ int main(int argc, char** argv) {
   for (const std::string& s : steps) {
     char p = 0;
     int K = 0, N = 0, M = 1;
-    if (std::sscanf(s.c_str(), "%c:%d:%d:%d", &p, &K, &N, &M) < 3 || (p != 'f' && p != 'i' && p != 'w')) {
+    if (std::sscanf(s.c_str(), "%c:%d:%d:%d", &p, &K, &N, &M) < 3 || (p != 'f' && p != 'i' && p != 'w' && p != 'q')) {
       std::fprintf(stderr, "bad step %s\n", s.c_str());
       return 2;
     }
     const std::string key = std::string(1, p) + ":" + std::to_string(K) + ":" + std::to_string(N) + ":" + std::to_string(M);
     try {
       auto& L = layers[key];
-      if (!L) L = build(dev, p == 'f', p == 'w', K, N, M, ncore, rng);
+      if (!L) L = build(dev, p == 'f', p == 'w', p == 'q', K, N, M, ncore, rng);
       if (dump) {
         std::printf("%s\n", key.c_str());
         const auto words = L->conv->regcmdWords();
@@ -273,9 +299,9 @@ int main(int argc, char** argv) {
       fails += bad != 0;
       std::sort(us.begin(), us.end());
       const double med = us[us.size() / 2];
-      const double bytes = double(K) * N * (p == 'f' ? 2 : 1);
+      const double bytes = double(K) * N * (p == 'f' ? 2 : p == 'q' ? 0.5 : 1);
       std::printf("%-16s tasks %d  max %s %.4g", key.c_str(), L->conv->taskCount(),
-                  p == 'f' ? "ulp" : p == 'w' ? "abs" : "step", worst);
+                  p == 'f' ? "ulp" : p == 'w' || p == 'q' ? "abs" : "step", worst);
       if (p == 'f') std::printf(" (%d over 1)", over1);
       std::printf("  %d off  %s", bad, bad ? "FAIL" : "PASS");
       if (timing) std::printf("  npu %.1f us (min %.1f)  %.1f GB/s", med, us.front(), bytes / med / 1e3);

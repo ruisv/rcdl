@@ -165,6 +165,15 @@ struct Conv2dDesc {
   /// row / column factors, image input or transposed convolution. A
   /// language model's linear layer with an input scale of its own every run.
   bool float_output = false;
+  /// int4 x int4: inputs and weights of 4 bits (zero point 128 in the uint8
+  /// domain, so values 120..135 for -8..7), the products' sum out as int16
+  /// ([C/8][H][W][8], 16 bytes per 8 channels), with no scale or
+  /// requantization. The NPU saturates the sum at int16: the caller keeps
+  /// sum |x w| within it (input channels in blocks small enough for its
+  /// weights). Inputs in [C/32][H][W][32] nibbles (two per byte, the lower
+  /// channel in the low nibble). A 1x1 convolution, stride 1, no padding,
+  /// per-tensor weights, nothing after it.
+  bool int4 = false;
 
   /// A transposed convolution (ConvTranspose) of this stride on both axes,
   /// 0 = an ordinary one. The kernel must equal the stride and there is

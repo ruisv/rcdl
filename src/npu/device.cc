@@ -7,6 +7,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cstring>
 #include <mutex>
@@ -41,6 +42,10 @@ constexpr size_t kPage = 4096;
 // freed (IOVA_RANGE_CACHE_MAX_SIZE: 2^5 pages).
 constexpr size_t kKeptPages = 32;
 constexpr size_t kSmallBlock = size_t(1) << 20;
+// NPU memory this process holds (for the message when an allocation fails:
+// the NPU addresses 4 GB at once).
+std::atomic<size_t> g_npu_bytes{0}, g_npu_buffers{0};
+size_t heldBytes(size_t size) { return std::max(size, (kKeptPages + 1) * kPage); }
 
 [[noreturn]] void sysFail(const std::string& what) {
   const int e = errno;
@@ -201,7 +206,11 @@ Buffer::Buffer(const Device& dev, size_t size, uint32_t flags, uint32_t core_mas
   c.size = std::max(pages, dev.iommu() ? kKeptPages + 1 : pages) * kPage;
   c.core_mask = core_mask;
   if (xioctl(fd_->fd, abi::kIoctlMemCreate, &c) < 0)
-    sysFail("allocate " + std::to_string(size) + " bytes of NPU memory");
+    sysFail("allocate " + std::to_string(size) + " bytes of NPU memory (" +
+            std::to_string(g_npu_bytes.load() >> 20) + " MB in " + std::to_string(g_npu_buffers.load()) +
+            " buffers held already)");
+  g_npu_bytes += heldBytes(pages * kPage);
+  ++g_npu_buffers;
   handle_ = c.handle;
   obj_addr_ = c.obj_addr;
   dma_addr_ = c.dma_addr;
@@ -317,6 +326,8 @@ void Buffer::release() noexcept {
   if (map_ && !block_) ::munmap(map_, size_);
   map_ = nullptr;
   if (fd_ && handle_) {
+    g_npu_bytes -= heldBytes(size_);
+    --g_npu_buffers;
     abi::MemDestroy d{};
     d.handle = handle_;
     d.obj_addr = obj_addr_;
