@@ -686,7 +686,10 @@ bool runShare(const Device& dev) {
 }
 
 // Input sharing: a convolution split by output channels on all cores, cores 1
-// and 2 pointed at a garbage input, must still be exact.
+// and 2 pointed at a garbage input, must still be exact. (The hardware's
+// mechanism: the runtime itself no longer shares the input of such a split,
+// as about one job in 2600 then gets a group of channels wrong; see
+// splitTasks() in src/npu/conv.cc. This case marks the tasks shared itself.)
 bool runShareIn(const Device& dev) {
   std::mt19937 rng(10);
   Layer L;
@@ -708,7 +711,7 @@ bool runShareIn(const Device& dev) {
   L.conv->bindOutput(t_out.get());
   auto cmds = L.conv->commands();
   for (auto& t : cmds) {
-    if (t.share != kShareInput) throw rcdl::Error(-1, "the convolution's tasks do not share their input");
+    t.share = kShareInput;
     for (uint64_t& w : t.words)
       if ((w >> 48) == 0x0201 && (w & 0xffff) == 0x1070 && t.core != 0)
         w = (w & ~(uint64_t(0xffffffff) << 16)) | (uint64_t(zero_in->dmaAddr()) << 16);  // FEATURE_DATA_ADDR

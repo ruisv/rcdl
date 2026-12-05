@@ -37,6 +37,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <random>
 #include <string>
 #include <vector>
@@ -108,6 +109,26 @@ std::vector<Case> deconvCases() {
   add("deconv1x4_48_12", 16, 32, 48, 12, 4, false, 1);
   add("deconv4x1_12_3", 16, 64, 12, 3, 1, false, 4);
   add("deconv2_tall", 160, 40, 32, 32, 2);
+  return v;
+}
+
+// One token through a language model's linear layers (its decode step): a
+// 1x1 input, K -> N, symmetric per-channel weights and a symmetric input.
+std::vector<Case> tokenCases() {
+  static std::deque<std::string> names;  // (the cases point into it)
+  std::vector<std::pair<int, int>> kn;
+  for (int k : {1024, 2048, 3584})
+    for (int n : {16, 1024, 3584, 8192}) kn.push_back({k, n});
+  kn.push_back({1024, 8224});  // (GDN's in_proj, merged)
+  kn.push_back({1024, 7168});  // (MLP gate | up)
+  kn.push_back({1024, 8191});  // (a block of the vocabulary head)
+  std::vector<Case> v;
+  for (auto [k, n] : kn) {
+    names.push_back("m1_" + std::to_string(k) + "_" + std::to_string(n));
+    Case cs{names.back().c_str(), 1, 1, k, n, 1, 1, 0, false, 128, 128, 128};
+    cs.perch = 1;
+    v.push_back(cs);
+  }
   return v;
 }
 
@@ -1091,6 +1112,7 @@ int main(int argc, char** argv) {
     int failed = 0, ran = 0;
     std::vector<Case> cases(std::begin(kCases), std::end(kCases));
     for (const Case& cs : deconvCases()) cases.push_back(cs);
+    for (const Case& cs : tokenCases()) cases.push_back(cs);
     for (const Case& cs : cases) {
       if (!only.empty() && only != cs.name) continue;
       ++ran;

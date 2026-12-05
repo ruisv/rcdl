@@ -157,6 +157,14 @@ struct Conv2dDesc {
   /// counts) here. The tasks split where a factor changes (one core), each
   /// reading its own multipliers per channel.
   std::vector<float> row_scale, col_scale;
+  /// int8: the accumulator itself as float32, sum((x - x_zp) * (w - w_zp))
+  /// plus the bias (exact while its magnitude stays below 2^24), with no
+  /// scale, activation or output quantization: the reader multiplies by
+  /// input.scale * weight.scale. Its layout is [C/4][H][W][4] (16 bytes per
+  /// 4 channels). Per-tensor weights; no addend, activation, PReLU, pool,
+  /// row / column factors, image input or transposed convolution. A
+  /// language model's linear layer with an input scale of its own every run.
+  bool float_output = false;
 
   /// A transposed convolution (ConvTranspose) of this stride on both axes,
   /// 0 = an ordinary one. The kernel must equal the stride and there is
@@ -251,6 +259,15 @@ class Conv2d {
   /// or with kAllCores on all three, each core a band of the output rows.
   Conv2d(const Device& dev, const Conv2dDesc& desc, const uint8_t* weights,
          const int32_t* bias, int core = 0);
+  /// The same weights as `shared`, already on the NPU, for another input
+  /// size (a language model's linear layer for one token and for a block of
+  /// tokens): nothing is packed or copied, `shared` must outlive this one
+  /// (or rather, its weights live as long as either convolution). The
+  /// channels, kernel, precision and cores must match, without row packing.
+  /// `weights` are the ones `shared` was built from: an int8 convolution
+  /// reads them for its bias correction.
+  Conv2d(const Device& dev, const Conv2dDesc& desc, const uint8_t* weights,
+         const int32_t* bias, int core, const Conv2d& shared);
   ~Conv2d();
   Conv2d(Conv2d&&) noexcept;
   Conv2d& operator=(Conv2d&&) noexcept;
@@ -337,6 +354,8 @@ class Conv2d {
 
  private:
   struct Impl;
+  Conv2d(const Device& dev, const Conv2dDesc& desc, const uint8_t* weights, const int32_t* bias, int core,
+         const Impl* shared);
   std::unique_ptr<Impl> p_;
 };
 

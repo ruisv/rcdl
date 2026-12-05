@@ -4,7 +4,7 @@
 // reference (inputs and weights rounded to fp16, accumulated in double),
 // on one core or all three.
 //
-//   npu_f16_probe [--core N] [--case NAME]
+//   npu_f16_probe [--core N] [--case NAME] [--dump-regcmd]
 #include <array>
 #include <cmath>
 #include <cstdio>
@@ -103,6 +103,22 @@ const Case kCases[] = {
     {"lin_128_133_x128", 1, 128, 128, 133, 1, 1, 1, 0},
     {"lin_128_32_x133", 1, 133, 128, 32, 1, 1, 1, 0},
     {"c1x1_2048_64_30x30", 30, 30, 2048, 64, 1, 1, 1, 0},
+    // One token (a language model's decode step): a 1x1 input, K -> N.
+    {"m1_1024_16", 1, 1, 1024, 16, 1, 1, 1, 0},
+    {"m1_1024_1024", 1, 1, 1024, 1024, 1, 1, 1, 0},
+    {"m1_1024_3584", 1, 1, 1024, 3584, 1, 1, 1, 0},
+    {"m1_1024_8192", 1, 1, 1024, 8192, 1, 1, 1, 0},
+    {"m1_2048_16", 1, 1, 2048, 16, 1, 1, 1, 0},
+    {"m1_2048_1024", 1, 1, 2048, 1024, 1, 1, 1, 0},
+    {"m1_2048_3584", 1, 1, 2048, 3584, 1, 1, 1, 0},
+    {"m1_2048_8192", 1, 1, 2048, 8192, 1, 1, 1, 0},
+    {"m1_3584_16", 1, 1, 3584, 16, 1, 1, 1, 0},
+    {"m1_3584_1024", 1, 1, 3584, 1024, 1, 1, 1, 0},
+    {"m1_3584_3584", 1, 1, 3584, 3584, 1, 1, 1, 0},
+    {"m1_3584_8192", 1, 1, 3584, 8192, 1, 1, 1, 0},
+    {"m1_1024_8224", 1, 1, 1024, 8224, 1, 1, 1, 0},  // (GDN's in_proj, merged)
+    {"m1_1024_7168", 1, 1, 1024, 7168, 1, 1, 1, 0},  // (MLP gate | up)
+    {"m1_1024_8191", 1, 1, 1024, 8191, 1, 1, 1, 0},  // (a block of the vocabulary head)
 };
 
 // fp16 a + b and a * b of two tensors, on the DPU alone.
@@ -114,7 +130,8 @@ struct EwCase {
 const EwCase kEwCases[] = {
     {"ew_add_32x32x64", 32, 32, 64, false, false}, {"ew_mul_32x32x64", 32, 32, 64, true, false},
     {"ew_add_relu", 20, 20, 48, false, true},      {"ew_mul_c13", 17, 23, 13, true, false},
-    {"ew_add_1x400x512", 1, 400, 512, false, false},
+    {"ew_add_1x400x512", 1, 400, 512, false, false},  {"ew_add_1x1x8192", 1, 1, 8192, false, false},
+    {"ew_add_1x2x8192", 1, 2, 8192, false, false},
 };
 
 int runEw(const Device& dev, const EwCase& cs, int ncore) {
@@ -256,11 +273,13 @@ int main(int argc, char** argv) {
   int core = 0;
   std::string only;
   bool nan_slack = false;  // fill memory past the tensor with NaN: does the NPU read it?
+  bool dump = false;       // print each task's register-command words
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
     if (a == "--core" && i + 1 < argc) core = std::atoi(argv[++i]);
     else if (a == "--case" && i + 1 < argc) only = argv[++i];
     else if (a == "--nan") nan_slack = true;
+    else if (a == "--dump-regcmd") dump = true;
   }
   const int ncore = core == 3 ? kAllCores : core;
   Device dev = Device::open();
@@ -341,6 +360,10 @@ int main(int argc, char** argv) {
     try {
       Conv2d conv(dev, d, reinterpret_cast<const uint8_t*>(w.data()), reinterpret_cast<const int32_t*>(bias.data()),
                   ncore);
+      if (dump) {
+        std::printf("  regcmd:\n");
+        for (uint64_t x : conv.regcmdWords()) std::printf("    %016llx\n", (unsigned long long)x);
+      }
       const int H = cs.h, W = cs.w, C = cs.c, OH = d.outH(), OW = d.outW();
       const int C8 = (C + 7) / 8 * 8;
       std::vector<float> x(size_t(H) * W * C);

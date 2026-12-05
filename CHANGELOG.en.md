@@ -9,6 +9,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Added
+- **Open NPU backend: int8 convolutions with their float32 accumulators out**
+  (`Conv2dDesc::float_output`): the integer sums of the int8 products written as float32 (bit for
+  bit below 2^24), with no requantization; the reader multiplies by the scales. A language
+  model's per-token activation scales thus stay out of the command stream. `npu_linear_probe`
+  has a matching `w` precision, checked bit for bit against the integer sums.
 - **Models for the own runtime on Hugging Face.** The ten existing repos now
   carry the `.rnpu` build beside each `.rknn` (30 of them), and thirteen new repos
   have `.rnpu` only: Kokoro speech synthesis (with its voices and Mandarin and
@@ -22,6 +27,36 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `.rnpu` files and the lexicons over 10 MB in LFS. Every repo has a model card in
   English and Chinese, whose code was run unchanged on the board in a fresh
   environment from the public channel.
+- **`npu_linear_probe`** runs a series of linear layers (one token and short
+  sequences, fp16 and int8, on one core or all three) in the given order in one
+  process and checks each against a CPU reference: fp16 within one ULP of the
+  exact result plus one float32 rounding of its accumulation, int8 within one
+  output step. `--time` reports each layer's NPU time and the bandwidth at which
+  it reads its weights. Whatever ran before must not change a layer's result;
+  that is how the first fix below was found.
+
+### Fixed
+- **Open NPU backend: a convolution split by output channels over the three cores now and then
+  got one group of channels wrong.** Core 0 used to fetch the input for all three (as the vendor
+  runtime programs such a split), and about one job in 2600 got a group of channels wrong on
+  core 1 or 2 (32 in int8, 16 in fp16), a different one each time: with fp16, int8 and float32
+  outputs, and in linear layers over one token and over 64. Each core now fetches its own input:
+  no error in 31200 jobs since, and no slower at pinned clocks. Existing builds' outputs are
+  unchanged bit for bit.
+- **Open NPU backend: a convolution task of 8192 output channels left the NPU
+  in a bad state.** With its channels aligned to the DPU's groups (16 in fp16,
+  32 in int8), such a task computes correctly, but later jobs hang (the driver
+  times out and resets the NPU) or compute wrong values until a reboot. A task
+  now computes at most 8176 (fp16) or 8160 (int8) channels; a wider convolution
+  runs as consecutive runs of whole groups (on all cores, each core's share in
+  runs), with bit-identical results. Depthwise and transposed convolutions and
+  those with row or column factors of 8192 channels or more are refused. The
+  compiler cut very wide linear layers into 8176 channels, which int8 aligns to
+  exactly 8192, so it hit this too. A convolution of 8224 outputs on one core,
+  which could not be built before (its register field overflowed), now runs.
+- **A convolution's weight buffer is allocated at its actual size**, not twice
+  that: weights take half the NPU memory and half the 4 GB address space they
+  did. The outputs of existing builds are bit-identical.
 
 ## [0.3.1] - 2026-12-03
 
