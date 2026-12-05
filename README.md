@@ -1,4 +1,4 @@
-<h1 align="center">RCDL — RK3588 NPU 通用 AI 开发框架：视觉 + 语音</h1>
+<h1 align="center">RCDL — RK3588 NPU 通用 AI 开发框架：视觉 + 语音 + 大模型</h1>
 <p align="center"><b>在 Rockchip RK3588 上，几分钟做出一个跑满硬件的视觉或语音应用。</b><br>
 统一的 C++ / Python API：VPU 硬件编解码 → RGA 硬件预处理 → NPU 推理 → 后处理，整条链路零拷贝。<br>
 <b>NPU 这一层是自研的：编译器、量化工具、运行时、内核驱动，全部开源；官方 <code>.rknn</code> 也能直接加载。</b></p>
@@ -35,6 +35,7 @@ Rockchip 官方给的是三套互不相干的 C 库：`librknnrt`（NPU，闭源
 - **自研 NPU 栈，自主可控。** 从 ONNX 到上板运行，编译器、量化工具、运行时和内核驱动都是 RCDL 自己的，全部开源，不需要 librknnrt、rknn-toolkit2 或瑞芯微的头文件（[总览](docs/OPEN_NPU.zh.md)）。注册表里的每个模型都有自研栈的 `.rnpu` 构建，整套板上测试在自研栈和官方运行时上结果相同；官方的 `.rknn` 照样能加载。
 - **十行代码出结果。** `Engine` 加一个任务类，检测、分割、姿态、OCR、人脸、深度、跟踪等 28 类视觉任务和 10 类语音任务开箱即用。
 - **整条语音链也在板上。** 唤醒词、端点检测、语音识别、指令匹配、语音合成，和视觉任务共用同一套 `Engine` + 任务类写法；网络在 NPU，特征提取、搜索、解码和文本前端在 CPU，不引入任何第三方库。
+- **大语言模型也在自研栈上。** Qwen3.5-0.8B 对话（`rcdl.llm`），所有线性层在 NPU 三核上；W8 精度与 float32 只差 0.13% 困惑度，生成 28.9 token/s，比同板 rkllm 快约 1.2 倍（默认调频下 2.2 倍），精度也更高（[说明](docs/LLM.zh.md)）。
 - **硬件各司其职。** 模型在 NPU，缩放和色彩转换在 RGA，编解码在 VPU。CPU 只做后处理，以及硬件做不了时的回退。
 - **真正的零拷贝。** 解码帧、RGA、NPU 输入张量、编码器共用同一块 dma-buf，中间没有 `memcpy`。
 - **三个 NPU 核都用上。** 异步流水线让检测吞吐从 99 fps 到 481 fps，结果与同步版逐帧一致且保序。
@@ -176,6 +177,7 @@ target_link_libraries(app PRIVATE rcdl::rcdl)
 | 声音事件识别（AudioSet 527 类） | `rcdl.AudioTagger` | EfficientAT mn10_as（仅自研栈） |
 | 语音指令匹配 | `rcdl.CommandMatcher` | 拼音编辑距离，纯 CPU |
 | 语音合成 | `rcdl.TextToSpeech` | Matcha-TTS 中英 + Vocos |
+| 大语言模型对话（流式、多轮） | `rcdl.llm.load()` | Qwen3.5-0.8B，fp16 / W8（仅自研栈，[说明](docs/LLM.zh.md)） |
 
 所有模型都能在自研 NPU 栈上运行；标「仅自研栈」的只有 `.rnpu` 构建，没有 `.rknn`。
 每个任务都是「与引擎无关的纯函数解码器 + numpy 测试 + 板上测试」。C++ 里有一一对应的类，见 [`docs/CPP_API.md`](docs/CPP_API.md)。
@@ -282,6 +284,7 @@ librknnrt、不用 rknn-toolkit2，编译也不需要瑞芯微的头文件）：
 | [`docs/NPU_COMPILER.zh.md`](docs/NPU_COMPILER.zh.md) | 编译器与量化工具：全部选项、量化方法、混合精度、验证、完整流程 |
 | [`docs/NPU_RUNTIME.zh.md`](docs/NPU_RUNTIME.zh.md) | 运行时：架构、`.rnpu` 文件格式、C++ / Python 用法、环境变量、调试 |
 | [`docs/NPU_DRIVER.zh.md`](docs/NPU_DRIVER.zh.md) | 内核驱动 rknpu-rcdl：编译、接管与交还、参数、上电原理、排错 |
+| [`docs/LLM.zh.md`](docs/LLM.zh.md) | 大语言模型：模型转换、Python / C++ 用法、精度与速度（与 rkllm 对比） |
 | [`benchmarks/RESULTS.md`](benchmarks/RESULTS.md) | 各任务延迟与结果，可在你的板子上重跑 |
 | [`CHANGELOG.md`](CHANGELOG.md) | 版本记录（英文版：[`CHANGELOG.en.md`](CHANGELOG.en.md)） |
 

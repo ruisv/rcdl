@@ -1,4 +1,4 @@
-<h1 align="center">RCDL — a general AI framework for the RK3588 NPU: vision + speech</h1>
+<h1 align="center">RCDL — a general AI framework for the RK3588 NPU: vision + speech + LLMs</h1>
 <p align="center"><b>A vision or speech application on Rockchip RK3588 in minutes, with every hardware block doing its job.</b><br>
 One C++ / Python API over VPU codecs → RGA preprocessing → NPU inference → post-processing, zero-copy end to end.<br>
 <b>Its NPU layer is its own: compiler, quantizer, runtime and kernel driver, all open source; Rockchip's <code>.rknn</code> models load too.</b></p>
@@ -37,6 +37,7 @@ an NPU layer of its own:
 - **An NPU stack of its own, under your control.** From ONNX to the board, the compiler, the quantizer, the runtime and the kernel driver are RCDL's, all open source; no librknnrt, rknn-toolkit2 or Rockchip header is needed ([overview](docs/OPEN_NPU.md)). Every model in the registry has an `.rnpu` build for it, and the whole board test suite gives the same results on it as on Rockchip's runtime; Rockchip's `.rknn` models still load.
 - **Ten lines to a result.** An `Engine` plus a task class. Detection, segmentation, pose, OCR, faces, depth, tracking — 28 vision tasks and 10 speech tasks work out of the box.
 - **The whole voice chain is on the board too.** Wake word, voice activity, speech recognition, command matching and speech synthesis use the same `Engine` + task-class model as the vision tasks. The networks run on the NPU; feature extraction, search, decoding and the text front end run on the CPU, with no third-party library.
+- **Language models on the same stack.** Qwen3.5-0.8B chat (`rcdl.llm`), every linear layer on the NPU's three cores: W8 within 0.13% of float32's perplexity, 28.9 tokens/s, about 1.2× rkllm on the same board (2.2× under the default governors) and more accurate ([guide](docs/LLM.md)).
 - **Each block does its own job.** The model runs on the NPU, scaling and colour conversion on RGA, codecs on the VPU. The CPU does post-processing, and the fallback when the hardware cannot.
 - **Actually zero-copy.** The decoded frame, RGA, the NPU input tensor and the encoder share one dma-buf. There is no `memcpy` between them.
 - **All three NPU cores.** The async pipeline takes detection from 99 fps to 481 fps, with results identical to the synchronous one and in order.
@@ -194,6 +195,7 @@ video pipelines.
 | Audio event tagging (AudioSet's 527 classes) | `rcdl.AudioTagger` | EfficientAT mn10_as (own stack only) |
 | Voice commands | `rcdl.CommandMatcher` | pinyin edit distance, CPU only |
 | Speech synthesis | `rcdl.TextToSpeech` | Matcha-TTS zh-en + Vocos |
+| Language model chat (streaming, multi-turn) | `rcdl.llm.load()` | Qwen3.5-0.8B, fp16 / W8 (own stack only, [guide](docs/LLM.md)) |
 
 Every model runs on RCDL's own NPU stack; those marked "own stack only" have an
 `.rnpu` build and no `.rknn`. Every task is an engine-free pure decoder, a numpy
@@ -314,6 +316,7 @@ suite gives the same result on both backends. Overview:
 | [`docs/NPU_COMPILER.md`](docs/NPU_COMPILER.md) | compiler and quantizer: every option, quantization methods, mixed precision, verification, the workflow |
 | [`docs/NPU_RUNTIME.md`](docs/NPU_RUNTIME.md) | runtime: architecture, the `.rnpu` file format, C++ / Python use, environment variables, debugging |
 | [`docs/NPU_DRIVER.md`](docs/NPU_DRIVER.md) | the rknpu-rcdl kernel driver: building, take-over and give-back, parameters, how power-up works, troubleshooting |
+| [`docs/LLM.md`](docs/LLM.md) | language models: converting a model, Python / C++, accuracy and speed (against rkllm) |
 | [`benchmarks/RESULTS.md`](benchmarks/RESULTS.md) | per-task latency and results, rerunnable on your board |
 | [`CHANGELOG.en.md`](CHANGELOG.en.md) | release notes (Chinese: [`CHANGELOG.md`](CHANGELOG.md)) |
 

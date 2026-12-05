@@ -187,7 +187,9 @@ add_library(rcdl SHARED
   src/pipeline/detection_pipeline.cc
   src/pipeline/async_detection_pipeline.cc
   src/pipeline/async_video_detection_pipeline.cc
-  src/pipeline/tracking_pipeline.cc)
+  src/pipeline/tracking_pipeline.cc
+  src/llm/weights.cc
+  src/llm/qwen35.cc)
 target_link_libraries(rcdl PRIVATE $<BUILD_INTERFACE:rcdl_npu>)  # Engine runs .rnpu models on the open backend
 add_library(rcdl::rcdl ALIAS rcdl)
 
@@ -257,6 +259,7 @@ if(RCDL_BUILD_EXAMPLES)
       BUILD_RPATH "${RCDL_RPATH}" INSTALL_RPATH "${RCDL_RPATH}")
   endif()
   rcdl_example(model_info)
+  rcdl_example(llm_run)  # a converted language model: perplexity, greedy tokens, timing
   rcdl_example(npu_bench)
   rcdl_example(dma_buf_probe)
   rcdl_example(rga_probe)

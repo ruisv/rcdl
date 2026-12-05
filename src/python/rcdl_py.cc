@@ -11,6 +11,7 @@
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/tuple.h>
 #include <nanobind/stl/unique_ptr.h>
+#include <nanobind/stl/unordered_map.h>
 #include <nanobind/stl/vector.h>
 
 #include <algorithm>
@@ -27,6 +28,8 @@
 #include "rcdl/backend/output_reader.h"
 #include "rcdl/core/dma_buf.h"
 #include "rcdl/core/status.h"
+#include "rcdl/llm/model.h"
+#include "rcdl/llm/sampler.h"
 #include "rcdl/media/jpeg_codec.h"
 #include "rcdl/media/video_codec.h"
 #include "rcdl/media/video_frame.h"
@@ -5601,4 +5604,105 @@ NB_MODULE(rcdl_py, m) {
           "phonemes"_a, "config"_a = rcdl::KokoroConfig{}, "One chunk's phonemes -> KokoroResult.")
       .def("set_voice", &rcdl::KokoroTts::setVoice, "voice"_a)
       .def_prop_ro("frontend", &rcdl::KokoroTts::frontend);
+
+  // ---- language models (python/rcdl/llm) -------------------------------------
+  nb::class_<rcdl::llm::Timing>(m, "LlmTiming")
+      .def_ro("decode_tokens", &rcdl::llm::Timing::decode_tokens)
+      .def_ro("prefill_tokens", &rcdl::llm::Timing::prefill_tokens)
+      .def_ro("decode_ms", &rcdl::llm::Timing::decode_ms)
+      .def_ro("prefill_ms", &rcdl::llm::Timing::prefill_ms)
+      .def_ro("npu_ms", &rcdl::llm::Timing::npu_ms)
+      .def_ro("gdn_ms", &rcdl::llm::Timing::gdn_ms)
+      .def_ro("attention_ms", &rcdl::llm::Timing::attention_ms)
+      .def_ro("npu_submissions", &rcdl::llm::Timing::npu_submissions)
+      .def_ro("io_ms", &rcdl::llm::Timing::io_ms);
+  nb::class_<rcdl::llm::SamplingParams>(m, "LlmSamplingParams")
+      .def(nb::init<>())
+      .def_rw("temperature", &rcdl::llm::SamplingParams::temp)
+      .def_rw("top_k", &rcdl::llm::SamplingParams::top_k)
+      .def_rw("top_p", &rcdl::llm::SamplingParams::top_p)
+      .def_rw("min_p", &rcdl::llm::SamplingParams::min_p)
+      .def_rw("typical_p", &rcdl::llm::SamplingParams::typ_p)
+      .def_rw("min_keep", &rcdl::llm::SamplingParams::min_keep)
+      .def_rw("penalty_last_n", &rcdl::llm::SamplingParams::penalty_last_n)
+      .def_rw("repetition_penalty", &rcdl::llm::SamplingParams::rep_pen)
+      .def_rw("frequency_penalty", &rcdl::llm::SamplingParams::penalty_freq)
+      .def_rw("presence_penalty", &rcdl::llm::SamplingParams::penalty_present)
+      .def_rw("seed", &rcdl::llm::SamplingParams::seed)
+      .def_rw("logit_bias", &rcdl::llm::SamplingParams::logit_bias);
+  nb::class_<rcdl::llm::Model>(m, "LlmModel")
+      .def_static(
+          "load",
+          [](const std::string& dir, int max_context, int prefill_chunk, int threads, bool pin_threads,
+             bool all_logits) {
+            rcdl::llm::LoadOptions o;
+            o.max_context = max_context;
+            o.prefill_chunk = prefill_chunk;
+            o.threads = threads;
+            o.pin_threads = pin_threads;
+            o.all_logits = all_logits;
+            nb::gil_scoped_release nogil;
+            return std::make_unique<rcdl::llm::Model>(rcdl::llm::Model::load(dir, o));
+          },
+          "dir"_a, "max_context"_a = 4096, "prefill_chunk"_a = 64, "threads"_a = 4, "pin_threads"_a = true,
+          "all_logits"_a = false, "A converted model directory (python -m rcdl.llm.convert).")
+      .def_prop_ro("vocab", [](const rcdl::llm::Model& x) { return x.info().vocab; })
+      .def_prop_ro("hidden", [](const rcdl::llm::Model& x) { return x.info().hidden; })
+      .def_prop_ro("layers", [](const rcdl::llm::Model& x) { return x.info().layers; })
+      .def_prop_ro("max_context", [](const rcdl::llm::Model& x) { return x.info().max_context; })
+      .def_prop_ro("prefill_chunk", [](const rcdl::llm::Model& x) { return x.info().prefill_chunk; })
+      .def_prop_ro("stop_ids", [](const rcdl::llm::Model& x) { return x.info().stop_ids; })
+      .def_prop_ro("arch", [](const rcdl::llm::Model& x) { return x.info().arch; })
+      .def_prop_ro("precision", [](const rcdl::llm::Model& x) { return x.info().precision; })
+      .def_prop_ro("decode_weight_bytes", [](const rcdl::llm::Model& x) { return x.info().decode_weight_bytes; })
+      .def_prop_ro("position", &rcdl::llm::Model::position)
+      .def("reset", &rcdl::llm::Model::reset, "Empties the context.")
+      .def(
+          "feed",
+          [](rcdl::llm::Model& x, const std::vector<int32_t>& ids) {
+            const float* l;
+            {
+              nb::gil_scoped_release nogil;
+              l = x.feed(ids.data(), static_cast<int>(ids.size()));
+            }
+            return ownedArray<float>(l, {static_cast<size_t>(x.info().vocab)});
+          },
+          "ids"_a, "Appends tokens to the context -> the logits after the last (float32 [vocab]).")
+      .def(
+          "feed_all",
+          [](rcdl::llm::Model& x, const std::vector<int32_t>& ids) {
+            const size_t V = static_cast<size_t>(x.info().vocab);
+            std::vector<float> out(ids.size() * V);
+            {
+              nb::gil_scoped_release nogil;
+              x.feedAll(ids.data(), static_cast<int>(ids.size()), out.data());
+            }
+            return toNumpy(std::move(out), {ids.size(), V});
+          },
+          "ids"_a, "Appends tokens -> the logits after every one (float32 [n, vocab]); needs all_logits.")
+      .def(
+          "feed_sample",
+          [](rcdl::llm::Model& x, const std::vector<int32_t>& ids, rcdl::llm::Sampler& s) {
+            nb::gil_scoped_release nogil;
+            const float* l = x.feed(ids.data(), static_cast<int>(ids.size()));
+            const int id = s.pick([l](int i) { return l[i]; }, x.info().vocab);
+            if (id >= 0) s.record(id);
+            return id;
+          },
+          "ids"_a, "sampler"_a, "Appends tokens, then picks the next one with `sampler` (not fed yet).")
+      .def(
+          "capture_layers", [](rcdl::llm::Model& x, bool on) { x.captureLayers(on); }, "on"_a,
+          "Keep the residual stream after every layer of the next feeds.")
+      .def("layer_outputs",
+           [](const rcdl::llm::Model& x) {
+             const std::vector<float>& v = x.layerOutputs();
+             return ownedArray<float>(v.data(), {static_cast<size_t>(x.info().layers),
+                                                 static_cast<size_t>(x.capturedTokens()),
+                                                 static_cast<size_t>(x.info().hidden)});
+           })
+      .def("timing", &rcdl::llm::Model::timing)
+      .def("reset_timing", &rcdl::llm::Model::resetTiming);
+  nb::class_<rcdl::llm::Sampler>(m, "LlmSampler")
+      .def(nb::init<const rcdl::llm::SamplingParams&>(), "params"_a)
+      .def("record", &rcdl::llm::Sampler::record, "id"_a, "A token generated outside the sampler (penalty window).");
 }

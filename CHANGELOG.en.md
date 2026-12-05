@@ -9,6 +9,22 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Added
+- **Language models: `rcdl.llm`**, the first family Qwen3.5 (text, a hybrid of Gated DeltaNet
+  and gated attention), verified at 0.8B. Every linear layer runs on the NPU's three cores; the
+  Gated DeltaNet's recurrence, attention, the norms and the residual stream run on the CPU in
+  float32. A prompt goes in blocks of 64 tokens, generation a token at a time.
+  `python -m rcdl.llm.convert` turns the checkpoint as published on Hugging Face into a model
+  directory (numpy only), in two precisions: `fp16`, and `w8` (int8 weights with a scale per
+  output channel, int8 activations with a scale per token; the residual stream and three layers'
+  inputs rotated by Hadamard transforms, at no extra weight bytes). Python: `rcdl.llm.load(dir)`
+  with `chat` / `stream_chat` / `generate` / `perplexity`, the chat template rendered in Python
+  (byte for byte the checkpoint's Jinja template, in the tests), tokenizing with the `tokenizers`
+  package, and a conversation's next turn feeding only its new tokens; C++: `rcdl/llm/model.h`,
+  `rcdl/llm/sampler.h`; the `llm_run` tool. Against transformers' float32 model (WikiText-2, 8160
+  targets): perplexity −0.002% in `fp16`, +0.13% in `w8` (rkllm 1.3.1 W8A8 on the same board:
+  +2.94%); 500 questions each of MMLU / C-Eval, `w8` 45.0% / 51.2% (float32 43.4% / 51.6%, rkllm
+  39.0% / 47.6%). On RK3588S `w8` generates 28.9 tokens/s (pinned clocks; 28.3 under the default
+  governors), rkllm 23.4 on the same board (12.4). Guide: `docs/LLM.md` (Chinese: `LLM.zh.md`).
 - **Open NPU backend: int8 convolutions with their float32 accumulators out**
   (`Conv2dDesc::float_output`): the integer sums of the int8 products written as float32 (bit for
   bit below 2^24), with no requantization; the reader multiplies by the scales. A language
