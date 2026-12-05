@@ -11,7 +11,8 @@
 //       greedy tokens (stop ids ignored). --decode-only feeds the prompt a
 //       token at a time; --logits writes the logits after the prompt;
 //       --suppress a,b never picks those ids (a reference generated with its
-//       end-of-text token masked, as Hugging Face's min_new_tokens does).
+//       end-of-text token masked, as Hugging Face's min_new_tokens does);
+//       --spec decodes speculatively with the model's MTP layer.
 //   llm_run MODEL_DIR layers WINDOWS.npy OUT_PREFIX [--decode] [--pos a,b,..]
 //       window 0: OUT_PREFIXlayers.f32 [layers][L][hidden] and
 //       OUT_PREFIXlogits.f32 [positions][vocab] at --pos.
@@ -19,7 +20,7 @@
 //       multiple choice: each line "<set> <answer> <id A> <id B> <id C> <id D> :
 //       <prompt ids>"; the option whose token has the largest logit after
 //       the prompt is the answer. Accuracy per set.
-//   llm_run MODEL_DIR bench [--prompt N] [--tokens N] [--repeat R]
+//   llm_run MODEL_DIR bench [--prompt N] [--tokens N] [--repeat R] [--spec]
 //       prefill N tokens of a fixed text, then N greedy tokens; times.
 //
 // Common: --chunk C (prefill block), --ctx N (max context), --threads N.
@@ -36,6 +37,7 @@
 #include <vector>
 
 #include "rcdl/llm/model.h"
+#include "rcdl/llm/sampler.h"
 
 using rcdl::llm::LoadOptions;
 using rcdl::llm::Model;
@@ -121,6 +123,9 @@ void printTiming(const Model& m) {
               t.decode_tokens ? t.decode_ms / t.decode_tokens : 0.0);
   std::printf("  NPU %.1f ms over %d submissions; GDN %.1f ms; attention %.1f ms; NPU in/out %.1f ms\n", t.npu_ms,
               t.npu_submissions, t.gdn_ms, t.attention_ms, t.io_ms);
+  if (t.spec_steps)
+    std::printf("  speculative: %d steps, draft taken %d (%.3f), %.2f tokens a step\n", t.spec_steps, t.spec_accepted,
+                double(t.spec_accepted) / t.spec_steps, double(t.decode_tokens) / t.spec_steps);
 }
 
 }  // namespace
@@ -134,7 +139,7 @@ int main(int argc, char** argv) {
   std::vector<std::string> pos_args;
   LoadOptions o;
   int from = -1, nwin = -1, tokens = 64, prompt_len = 512, repeat = 1;
-  bool decode_only = false;
+  bool decode_only = false, spec = false;
   std::string out, logits_out, pos_list = "0,1,63,64,255,256,400,511", suppress, top1_out;
   for (int i = 3; i < argc; ++i) {
     const std::string a = argv[i];
@@ -152,6 +157,7 @@ int main(int argc, char** argv) {
     else if (a == "--prompt") prompt_len = std::atoi(val().c_str());
     else if (a == "--repeat") repeat = std::atoi(val().c_str());
     else if (a == "--decode-only" || a == "--decode") decode_only = true;
+    else if (a == "--spec") spec = true;
     else if (a == "--logits") logits_out = val();
     else if (a == "--pos") pos_list = val();
     else if (a == "--suppress") suppress = val();
@@ -163,6 +169,7 @@ int main(int argc, char** argv) {
   }
   if (mode == "ppl" || mode == "layers") o.all_logits = true;
   if (mode == "ppl" || mode == "layers") o.max_context = std::max(o.max_context, 4096);
+  o.speculative = spec;
   const auto t_load = Clock::now();
   Model m = Model::load(dir, o);
   const auto& info = m.info();
@@ -215,6 +222,25 @@ int main(int argc, char** argv) {
     }
     m.resetTiming();
     const std::vector<int32_t> masked = suppress.empty() ? std::vector<int32_t>() : readIds(suppress);
+    if (spec) {
+      rcdl::llm::SamplingParams sp;  // greedy
+      for (int32_t id : masked) sp.logit_bias[id] = -1e4f;
+      rcdl::llm::Sampler s(sp);
+      int32_t x = s.pick([l](int i) { return l[i]; }, V);
+      s.record(x);
+      gen.push_back(x);
+      while (int(gen.size()) < tokens) {
+        int32_t out2[2];
+        const int n = m.speculativeStep(x, s, out2);
+        for (int i = 0; i < n && int(gen.size()) < tokens; ++i) gen.push_back(out2[i]);
+        x = out2[n - 1];
+      }
+      for (size_t i = 0; i < gen.size(); ++i) std::printf("%s%d", i ? " " : "", gen[i]);
+      std::printf("\n");
+      std::fprintf(stderr, "prompt %zu tokens %.1f ms\n", ids.size(), t_prompt);
+      printTiming(m);
+      return 0;
+    }
     std::vector<float> lm(static_cast<size_t>(V));
     for (int i = 0; i < tokens; ++i) {
       if (!masked.empty()) {
@@ -304,9 +330,20 @@ int main(int argc, char** argv) {
       m.reset();
       m.resetTiming();
       const float* l = m.feed(p.data(), prompt_len);
-      for (int i = 0; i < tokens; ++i) {
-        const int32_t next = argmax(l, V);
-        l = m.feed(&next, 1);
+      if (spec) {
+        rcdl::llm::Sampler s{rcdl::llm::SamplingParams()};
+        int32_t x = argmax(l, V);
+        for (int done = 1; done < tokens;) {
+          int32_t out2[2];
+          const int n = m.speculativeStep(x, s, out2);
+          done += n;
+          x = out2[n - 1];
+        }
+      } else {
+        for (int i = 0; i < tokens; ++i) {
+          const int32_t next = argmax(l, V);
+          l = m.feed(&next, 1);
+        }
       }
       std::printf("run %d: prompt %d, %d tokens\n", r, prompt_len, tokens);
       printTiming(m);

@@ -8,6 +8,7 @@ of Gated DeltaNet and gated attention layers. Qwen3.5-0.8B is the size that
 has been verified.
 
 - [What runs where](#what-runs-where)
+- [Speculative decoding](#speculative-decoding)
 - [Converting a model](#converting-a-model)
 - [Python](#python)
 - [C++ and the command-line tool](#c-and-the-command-line-tool)
@@ -38,6 +39,30 @@ weights where they can be, cost no extra weight bytes, and remove most of what i
 would otherwise lose (see [Accuracy](#accuracy)). The NPU computes the int8 products exactly
 and hands the integer sums back as float32; the CPU multiplies them by the token's and the
 channel's scales.
+
+## Speculative decoding
+
+Qwen3.5 comes with a multi-token-prediction (MTP) layer: from a position's hidden state and the
+token after it, it drafts the token after that. RCDL decodes with it by default. Each step drafts
+one token, runs the current token and the draft through the model together (two rows: the same
+weight reads as one), and takes the draft when the model's own choice for that position is the
+draft. A step yields one or two tokens. The tokens are exactly the ones decoding a token at a
+time gives: greedy, the same tokens (checked token by token in the tests); sampled, the same
+distribution, as every token is drawn from the model's own logits and the draft only decides how
+many come out of one step. A rejected draft is undone without copying: the Gated DeltaNet keeps
+two copies of its state and the step writes the first token's state to the spare one.
+
+The draft's logits come from the vocabulary head, which a draft would otherwise read in full
+(254 MB in `w8`). A draft vocabulary, the tokens the model actually uses, makes it a fraction:
+
+```bash
+python -m rcdl.llm.draft_vocab qwen3.5-0.8b-w8      # about 20 minutes on the board
+```
+
+It counts the tokens of the model's own replies to built-in prompts (Chinese and English; add
+your own text with `--text FILE`) and keeps the 65536 most common, filling up with the lowest ids,
+in `draft_vocab.txt` (named in `model.json`). A token outside it is never drafted; the output is
+unchanged either way. `load(..., speculative=False)` decodes a token at a time.
 
 ## Converting a model
 
@@ -75,7 +100,8 @@ for piece in m.stream_chat([{"role": "user", "content": "Write a haiku about aut
     print(piece, end="", flush=True)
 ```
 
-- `load(path, max_context=4096, prefill_chunk=64, threads=4, pin_threads=True, all_logits=False)`.
+- `load(path, max_context=4096, prefill_chunk=64, threads=4, pin_threads=True, all_logits=False,
+  speculative=True)`.
   `max_context` sizes the key / value cache (12 KiB per token). The CPU workers are pinned to
   the big cores; the calling thread is pinned to one of them while it runs the model and is
   given back its own affinity afterwards.
@@ -162,16 +188,23 @@ RK3588S, tokens per second, 64 tokens generated after a prompt of 64, 512 or 204
 
 | | decode, 64 / 512 / 2048 | prompt, 64 / 512 / 2048 |
 |---|---|---|
-| RCDL `w8`, pinned | **28.9 / 28.0 / 26.0** | 195 / 196 / 151 |
+| RCDL `w8` + speculative, pinned³ | **38.2 / 42.7 / 34.1** | |
+| RCDL `w8` + speculative, default³ | 35.6 / — / — | |
+| RCDL `w8`, pinned | 28.9 / 28.0 / 26.0 | 195 / 196 / 151 |
 | RCDL `w8`, default | 28.3 / 26.7 / 23.2 | 175 / 148 / 118 |
 | RCDL `fp16`, pinned | 17.6 / 17.3 / 16.5 | 236 / 211 / 160 |
 | rkllm 1.3.1 W8A8, pinned² | 23.4 / 23.3 / 22.2 | 137 / 178 / 200 |
 | rkllm 1.3.1 W8A8, default² | 12.4 / 12.9 / 13.2 | 105 / 150 / 168 |
 
 ² rkllm's own timing, with prompts of 39, 266 and 746 tokens.
+³ With a draft vocabulary from `rcdl.llm.draft_vocab`. "64": the mean over 8 chat prompts of 24
+to 323 tokens (32.0 to 42.4 tok/s; 0.68 of the drafts taken); 512 and 2048: continuing WikiText
+text, where drafts are right more often (0.94 and 0.83). Without a draft vocabulary: 34.3 on the
+chat prompts.
 
 Decoding reads every weight once per token, so its speed is the DDR bandwidth divided by the
-weight bytes: `w8` reads 752 MB a token at about 29 GB/s, close to what the DDR delivers. Under
+weight bytes: `w8` reads 752 MB a token at about 29 GB/s, close to what the DDR delivers;
+speculative decoding gets past that by taking more than one token from one read. Under
 the board's default governors rkllm decodes at about half its pinned speed, while RCDL's hardly
 changes: its load keeps the DDR governor at the top clock. Loading
 takes about 5 s (`fp16`) or 7 s (`w8`) with the file in the page cache; memory use is the

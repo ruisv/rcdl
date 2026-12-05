@@ -67,8 +67,38 @@ def test_the_context_continues_across_calls(llm):
     llm.reset()
     first = list(llm.generate_ids(PROMPT_IDS, max_new_tokens=8, stop_ids=[]))
     assert first == HF_GREEDY_32[:8]
-    # The next call extends the context: only the new tokens are fed.
-    pos = llm.position
+    # The next call extends the context: at most the last token is fed (no prompt again).
+    llm.native.reset_timing()
     more = list(llm.generate_ids(PROMPT_IDS + first, max_new_tokens=8, stop_ids=[]))
-    assert llm.position >= pos + 8
+    assert llm.native.timing().prefill_tokens == 0
+    assert llm.position >= len(PROMPT_IDS) + 8 + 7
     assert more == HF_GREEDY_32[8:16]
+
+
+def test_speculative_decoding_gives_the_same_tokens(llm):
+    """The MTP draft only decides how many tokens a step yields: greedy, the tokens are the
+    model's own, token by token."""
+    if not llm.native.speculative:
+        pytest.skip("the model has no multi-token-prediction layer (convert it again)")
+    rcdl_py = pytest.importorskip("rcdl_py")
+    m = llm.native
+
+    def sampler():
+        return rcdl_py.LlmSampler(rcdl_py.LlmSamplingParams())  # greedy
+
+    m.reset()
+    s = sampler()
+    plain = [m.feed_sample(PROMPT_IDS, s)]
+    while len(plain) < 32:
+        plain.append(m.feed_sample([plain[-1]], s))
+    m.reset()
+    s = sampler()
+    spec = [m.feed_sample(PROMPT_IDS, s)]
+    steps = 0
+    while len(spec) < 32:
+        spec += m.spec_step(spec[-1], s)
+        steps += 1
+    spec = spec[:32]
+    assert plain == spec == HF_GREEDY_32
+    assert steps < 31  # some drafts were taken
+    m.reset()

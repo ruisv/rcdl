@@ -39,11 +39,12 @@ class Model:
     """
 
     def __init__(self, path: str, *, max_context: int = 4096, prefill_chunk: int = 64, threads: int = 4,
-                 pin_threads: bool = True, all_logits: bool = False):
+                 pin_threads: bool = True, all_logits: bool = False, speculative: bool = True):
         self.path = path
         with open(os.path.join(path, "model.json"), encoding="utf-8") as f:
             self.manifest = json.load(f)
-        self._m = _native().LlmModel.load(path, max_context, prefill_chunk, threads, pin_threads, all_logits)
+        self._m = _native().LlmModel.load(path, max_context, prefill_chunk, threads, pin_threads, all_logits,
+                                          speculative)
         tok = self.manifest.get("tokenizer", {})
         self._tok = None
         self._tok_file = os.path.join(path, tok.get("file", "tokenizer.json"))
@@ -109,26 +110,44 @@ class Model:
         sampler = self._sampler(temperature, top_k, top_p, min_p, repetition_penalty, seed)
         # Reuse the context when the prompt extends it (the next turn of a chat).
         n = len(self._ctx)
-        if 0 < n < len(ids) and ids[:n] == self._ctx:
-            todo = ids[n:]
+        if 0 < n <= len(ids) and ids[:n] == self._ctx:
+            todo = ids[n:]  # (empty: the context is the prompt already)
         else:
             self.reset()
             todo = ids
         if len(ids) + max_new_tokens > self._m.max_context:
             raise ValueError(f"prompt ({len(ids)}) + max_new_tokens ({max_new_tokens}) exceed the context "
                              f"({self._m.max_context})")
-        nxt = self._m.feed_sample(todo, sampler)
+        nxt = self._m.feed_sample(todo, sampler) if todo else self._m.sample(sampler)
         self._ctx.extend(todo)
-        for _ in range(max_new_tokens):
+        spec = self._m.speculative
+        emitted = 0
+        while emitted < max_new_tokens:
             if nxt < 0 or nxt in stops:
                 if nxt >= 0:  # the stop token closes the turn in the context too
                     self._m.feed([nxt])
                     self._ctx.append(nxt)
                 return
             yield nxt
+            emitted += 1
+            if emitted >= max_new_tokens:
+                return
             cur = nxt
-            nxt = self._m.feed_sample([cur], sampler)
-            self._ctx.append(cur)
+            if spec:  # one or two tokens a step; all but the last are fed
+                toks = self._m.spec_step(cur, sampler)
+                self._ctx.append(cur)
+                if len(toks) == 2:
+                    self._ctx.append(toks[0])
+                    if toks[0] in stops:
+                        return
+                    yield toks[0]
+                    emitted += 1
+                    if emitted >= max_new_tokens:
+                        return
+                nxt = toks[-1]
+            else:
+                nxt = self._m.feed_sample([cur], sampler)
+                self._ctx.append(cur)
 
     def stream(self, prompt: str, **kw) -> Iterator[str]:
         """Text pieces as they are generated, for a raw prompt (no chat template)."""
@@ -199,5 +218,6 @@ class Model:
 
 def load(path: str, **kw) -> Model:
     """A converted model directory -> Model. Keywords: max_context (4096), prefill_chunk (64),
-    threads (4), pin_threads (True), all_logits (False)."""
+    threads (4), pin_threads (True), all_logits (False), speculative (True: decode with the model's
+    multi-token-prediction layer when it has one; the same tokens, faster)."""
     return Model(path, **kw)

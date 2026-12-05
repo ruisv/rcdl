@@ -104,6 +104,23 @@ def _tiny_checkpoint(d):
             t[a + "o_proj.weight"] = rng.standard_normal((H, 2 * 16))
             t[a + "q_norm.weight"] = rng.standard_normal(16) * 0.1
             t[a + "k_norm.weight"] = rng.standard_normal(16) * 0.1
+    # the multi-token-prediction layer: fc over [embedding | hidden], one attention layer, norms
+    t["mtp.fc.weight"] = rng.standard_normal((H, 2 * H))
+    for n in ("pre_fc_norm_embedding", "pre_fc_norm_hidden", "norm"):
+        t[f"mtp.{n}.weight"] = rng.standard_normal(H) * 0.1
+    q = "mtp.layers.0."
+    t[q + "input_layernorm.weight"] = rng.standard_normal(H) * 0.1
+    t[q + "post_attention_layernorm.weight"] = rng.standard_normal(H) * 0.1
+    t[q + "mlp.gate_proj.weight"] = rng.standard_normal((I, H))
+    t[q + "mlp.up_proj.weight"] = rng.standard_normal((I, H))
+    t[q + "mlp.down_proj.weight"] = rng.standard_normal((H, I))
+    a = q + "self_attn."
+    t[a + "q_proj.weight"] = rng.standard_normal((2 * 2 * 16, H))
+    t[a + "k_proj.weight"] = rng.standard_normal((16, H))
+    t[a + "v_proj.weight"] = rng.standard_normal((16, H))
+    t[a + "o_proj.weight"] = rng.standard_normal((H, 2 * 16))
+    t[a + "q_norm.weight"] = rng.standard_normal(16) * 0.1
+    t[a + "k_norm.weight"] = rng.standard_normal(16) * 0.1
     cv.write_safetensors(str(d / "model.safetensors"), [(k, v.astype(np.float32)) for k, v in t.items()])
     tok = {"added_tokens": [{"id": 90, "content": "<|endoftext|>"}, {"id": 91, "content": "<|im_end|>"}]}
     (d / "tokenizer.json").write_text(json.dumps(tok))
@@ -130,6 +147,9 @@ def test_a_small_checkpoint_converts_to_the_engine_layout(tmp_path, precision, r
     assert head["l3.qkv"]["shape"] == [2 * 16 + 2 * 16 + 16 + 16, 64]  # q | gate | k | v
     assert head["l0.gate_up"]["shape"] == [224, 64] and head["l0.down"]["shape"] == [64, 112]
     assert m["tokenizer"]["stop_ids"] == [91, 90]
+    assert m["config"]["mtp"]["layers"] == 1
+    assert head["mtp.fc"]["shape"] == [64, 128] and head["mtp.qkv"]["shape"] == [96, 64]
+    assert head["mtp.norm_e"]["dtype"] == "F32" and "mtp.final_norm" in head
     if precision == "w8":
         assert head["l0.in_proj.scale"]["dtype"] == "F32"
         assert ("rot.s0" in head) == rotate

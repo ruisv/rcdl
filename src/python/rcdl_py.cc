@@ -5615,7 +5615,9 @@ NB_MODULE(rcdl_py, m) {
       .def_ro("gdn_ms", &rcdl::llm::Timing::gdn_ms)
       .def_ro("attention_ms", &rcdl::llm::Timing::attention_ms)
       .def_ro("npu_submissions", &rcdl::llm::Timing::npu_submissions)
-      .def_ro("io_ms", &rcdl::llm::Timing::io_ms);
+      .def_ro("io_ms", &rcdl::llm::Timing::io_ms)
+      .def_ro("spec_steps", &rcdl::llm::Timing::spec_steps)
+      .def_ro("spec_accepted", &rcdl::llm::Timing::spec_accepted);
   nb::class_<rcdl::llm::SamplingParams>(m, "LlmSamplingParams")
       .def(nb::init<>())
       .def_rw("temperature", &rcdl::llm::SamplingParams::temp)
@@ -5634,8 +5636,9 @@ NB_MODULE(rcdl_py, m) {
       .def_static(
           "load",
           [](const std::string& dir, int max_context, int prefill_chunk, int threads, bool pin_threads,
-             bool all_logits) {
+             bool all_logits, bool speculative) {
             rcdl::llm::LoadOptions o;
+            o.speculative = speculative;
             o.max_context = max_context;
             o.prefill_chunk = prefill_chunk;
             o.threads = threads;
@@ -5645,7 +5648,8 @@ NB_MODULE(rcdl_py, m) {
             return std::make_unique<rcdl::llm::Model>(rcdl::llm::Model::load(dir, o));
           },
           "dir"_a, "max_context"_a = 4096, "prefill_chunk"_a = 64, "threads"_a = 4, "pin_threads"_a = true,
-          "all_logits"_a = false, "A converted model directory (python -m rcdl.llm.convert).")
+          "all_logits"_a = false, "speculative"_a = true, "A converted model directory (python -m rcdl.llm.convert).")
+      .def_prop_ro("speculative", [](const rcdl::llm::Model& x) { return x.info().speculative; })
       .def_prop_ro("vocab", [](const rcdl::llm::Model& x) { return x.info().vocab; })
       .def_prop_ro("hidden", [](const rcdl::llm::Model& x) { return x.info().hidden; })
       .def_prop_ro("layers", [](const rcdl::llm::Model& x) { return x.info().layers; })
@@ -5690,6 +5694,28 @@ NB_MODULE(rcdl_py, m) {
             return id;
           },
           "ids"_a, "sampler"_a, "Appends tokens, then picks the next one with `sampler` (not fed yet).")
+      .def(
+          "sample",
+          [](rcdl::llm::Model& x, rcdl::llm::Sampler& s) {
+            const float* l = x.logits();
+            const int id = s.pick([l](int i) { return l[i]; }, x.info().vocab);
+            if (id >= 0) s.record(id);
+            return id;
+          },
+          "sampler"_a, "Picks the next token from the logits after the last token fed (feeds nothing).")
+      .def(
+          "spec_step",
+          [](rcdl::llm::Model& x, int32_t cur, rcdl::llm::Sampler& s) {
+            int32_t out[2];
+            int n;
+            {
+              nb::gil_scoped_release nogil;
+              n = x.speculativeStep(cur, s, out);
+            }
+            return std::vector<int32_t>(out, out + n);
+          },
+          "cur"_a, "sampler"_a,
+          "One speculative step after `cur` (sampled, not fed): the new tokens (1 or 2; all but the last fed).")
       .def(
           "capture_layers", [](rcdl::llm::Model& x, bool on) { x.captureLayers(on); }, "on"_a,
           "Keep the residual stream after every layer of the next feeds.")

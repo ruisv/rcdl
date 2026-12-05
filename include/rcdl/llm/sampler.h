@@ -234,7 +234,10 @@ class Sampler {
       if (c.empty()) return -1;      // nothing is allowed any more: stop generating
     }
 
-    std::sort(c.begin(), c.end(), [](const Cand& a, const Cand& b) { return a.lg > b.lg; });
+    // (equal logits: the lower id first, as an argmax takes the first; float16
+    // logits tie often enough for an unordered sort to pick another token)
+    std::sort(c.begin(), c.end(),
+              [](const Cand& a, const Cand& b) { return a.lg > b.lg || (a.lg == b.lg && a.id < b.id); });
 
     // temp<=0: deterministic argmax over the penalised logits (llama.cpp's greedy path —
     // penalties reorder, filters cannot change the max, so no softmax is needed).

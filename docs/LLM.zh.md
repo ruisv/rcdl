@@ -6,6 +6,7 @@ RCDL 用自研 NPU 栈在 RK3588 的 NPU 上运行大语言模型，不需要 li
 第一个模型族是 **Qwen3.5**（文本），由 Gated DeltaNet 层和门控注意力层混合组成；已验证的是 Qwen3.5-0.8B。
 
 - [各部分在哪里运行](#各部分在哪里运行)
+- [投机解码](#投机解码)
 - [转换模型](#转换模型)
 - [Python](#python)
 - [C++ 与命令行工具](#c-与命令行工具)
@@ -30,6 +31,22 @@ RCDL 用自研 NPU 栈在 RK3588 的 NPU 上运行大语言模型，不需要 li
 `w8` 还用 Hadamard 变换旋转残差流，并在 CPU 上用 Hadamard 变换旋转三个层的输入（Gated DeltaNet 和注意力的输出投影、MLP 的 down 投影）：
 能折进权重的旋转都折进了权重，不增加权重字节，并且消除了 int8 激活本来会带来的大部分损失（见[精度](#精度)）。
 NPU 精确地计算 int8 乘积，以 float32 交回整数和；CPU 再乘上该 token 和该通道的 scale。
+
+## 投机解码
+
+Qwen3.5 带一个多 token 预测（MTP）层：根据某个位置的隐藏状态和它后面的 token，给出再下一个 token 的草稿。RCDL 默认用它解码。
+每一步先出一个草稿，再把当前 token 和草稿一起送进模型（两行：权重只读一遍），模型自己在该位置的选择就是草稿时接受它；每步得到一个或两个 token。
+输出与逐 token 解码完全相同：greedy 时 token 相同（测试中逐 token 检查）；采样时分布相同——每个 token 都从模型自己的 logits 中抽取，草稿只决定一步出几个。
+草稿被拒绝时不需要拷贝就能撤销：Gated DeltaNet 保存两份状态，这一步把第一个 token 之后的状态写进备用的那份。
+
+草稿的 logits 来自词表输出头，否则每次草稿都要把它整个读一遍（`w8` 下 254 MB）。草稿词表——模型实际会用到的 token——让这部分只剩一小部分：
+
+```bash
+python -m rcdl.llm.draft_vocab qwen3.5-0.8b-w8      # 在板子上约 20 分钟
+```
+
+它统计模型对内置提示词（中英文；可用 `--text FILE` 加入你自己的文本）的回复中出现的 token，保留最常见的 65536 个，不足时用最小的 id 补齐，
+写入 `draft_vocab.txt`（在 `model.json` 中登记）。不在其中的 token 永远不会被当作草稿；无论哪种情况输出都不变。`load(..., speculative=False)` 则逐 token 解码。
 
 ## 转换模型
 
@@ -62,7 +79,7 @@ for piece in m.stream_chat([{"role": "user", "content": "Write a haiku about aut
     print(piece, end="", flush=True)
 ```
 
-- `load(path, max_context=4096, prefill_chunk=64, threads=4, pin_threads=True, all_logits=False)`。
+- `load(path, max_context=4096, prefill_chunk=64, threads=4, pin_threads=True, all_logits=False, speculative=True)`。
   `max_context` 决定键值缓存的大小（每个 token 12 KiB）。CPU 工作线程绑定在大核上；调用线程在运行模型期间绑定到其中一个大核，结束后恢复它原来的亲和性。
 - `chat(messages, enable_thinking=False, **sampling)` 返回回复的文本；`chat_message(...)` 返回 OpenAI 格式的消息
   （`content`，开启思考时还有 `reasoning_content`）；`stream_chat(...)` 边生成边返回文本。
@@ -131,15 +148,19 @@ RK3588S，每秒 token 数；在 64、512 或 2048 token 的 prompt 之后生成
 
 | | 生成，64 / 512 / 2048 | prompt，64 / 512 / 2048 |
 |---|---|---|
-| RCDL `w8`，固定频率 | **28.9 / 28.0 / 26.0** | 195 / 196 / 151 |
+| RCDL `w8` + 投机解码，固定频率³ | **38.2 / 42.7 / 34.1** | |
+| RCDL `w8` + 投机解码，默认³ | 35.6 / — / — | |
+| RCDL `w8`，固定频率 | 28.9 / 28.0 / 26.0 | 195 / 196 / 151 |
 | RCDL `w8`，默认 | 28.3 / 26.7 / 23.2 | 175 / 148 / 118 |
 | RCDL `fp16`，固定频率 | 17.6 / 17.3 / 16.5 | 236 / 211 / 160 |
 | rkllm 1.3.1 W8A8，固定频率² | 23.4 / 23.3 / 22.2 | 137 / 178 / 200 |
 | rkllm 1.3.1 W8A8，默认² | 12.4 / 12.9 / 13.2 | 105 / 150 / 168 |
 
 ² rkllm 自己的计时，prompt 长度为 39、266 和 746 个 token。
+³ 使用 `rcdl.llm.draft_vocab` 生成的草稿词表。「64」一列是 8 条 24–323 token 的对话 prompt 的平均（32.0–42.4 tok/s；0.68 的草稿被接受）；
+512 和 2048 是续写 WikiText 文本，草稿更常命中（0.94 和 0.83）。不带草稿词表时，对话 prompt 上为 34.3。
 
-生成时每个 token 把全部权重读一遍，所以速度就是 DDR 带宽除以权重字节数：`w8` 每个 token 读 752 MB，约 29 GB/s，已接近 DDR 能提供的带宽。
+生成时每个 token 把全部权重读一遍，所以速度就是 DDR 带宽除以权重字节数：`w8` 每个 token 读 752 MB，约 29 GB/s，已接近 DDR 能提供的带宽；投机解码让一次读取得到不止一个 token，越过了这个限制。
 在板子的默认调频下，rkllm 的生成速度约为固定频率时的一半，而 RCDL 几乎不变：它的负载让 DDR 调频保持在最高频率。
 文件在页缓存中时，加载约需 5 s（`fp16`）或 7 s（`w8`）；内存占用是权重（0.75 或 1.5 GB）加上键值缓存。
 

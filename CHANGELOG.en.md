@@ -24,7 +24,15 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   targets): perplexity −0.002% in `fp16`, +0.13% in `w8` (rkllm 1.3.1 W8A8 on the same board:
   +2.94%); 500 questions each of MMLU / C-Eval, `w8` 45.0% / 51.2% (float32 43.4% / 51.6%, rkllm
   39.0% / 47.6%). On RK3588S `w8` generates 28.9 tokens/s (pinned clocks; 28.3 under the default
-  governors), rkllm 23.4 on the same board (12.4). Guide: `docs/LLM.md` (Chinese: `LLM.zh.md`).
+  governors), rkllm 23.4 on the same board (12.4). **Speculative decoding**: the model's own
+  multi-token-prediction (MTP) layer drafts a token each step, run through the model together with
+  the current one (two rows, one read of the weights); when the model's own choice is the draft,
+  a step yields two tokens. The output is the same as decoding a token at a time, token by token
+  (sampled: the same distribution); a rejected draft is undone through a second copy of the Gated
+  DeltaNet's state, without copying; a draft vocabulary (`python -m rcdl.llm.draft_vocab`, from the
+  model's own replies to built-in prompts) lets a draft read only the head's rows for common
+  tokens. `w8` averages 38.2 tokens/s on chat prompts (1.63× rkllm). Guide: `docs/LLM.md`
+  (Chinese: `LLM.zh.md`).
 - **Open NPU backend: int8 convolutions with their float32 accumulators out**
   (`Conv2dDesc::float_output`): the integer sums of the int8 products written as float32 (bit for
   bit below 2^24), with no requantization; the reader multiplies by the scales. A language

@@ -280,6 +280,40 @@ def qwen35(src: SafeTensors, cfg: dict, precision: str, rotate: bool = True, see
     # The final norm: its factor stays separate (the head is the embedding table, tied); rotated,
     # the engine applies it as x -> x Q^T diag(g) Q (two transforms around the factor).
     f32("final_norm", 1.0 + src.get(pre + "norm.weight"))
+    # The multi-token-prediction layer (a draft for speculative decoding): its input is the token
+    # after a position and the main model's hidden state there after the final norm, each normed
+    # and concatenated, through fc into a residual stream of its own; then one gated attention
+    # layer, its own final norm and the shared head. Folded and rotated like the main model.
+    mtp = "mtp.fc.weight" in src
+    if mtp:
+        g_e = 1.0 + src.get("mtp.pre_fc_norm_embedding.weight").astype(np.float64)
+        g_h = 1.0 + src.get("mtp.pre_fc_norm_hidden.weight").astype(np.float64)
+        W = src.get("mtp.fc.weight").astype(np.float64)  # [H][2H]: embedding | hidden
+        f32("mtp.norm_e", ones(H) if fold else g_e)
+        f32("mtp.norm_h", ones(H) if fold else g_h)
+        if fold:
+            W = writer(np.concatenate([reader(W[:, :H], g_e), reader(W[:, H:], g_h)], axis=1))
+        lin("mtp.fc", W)
+        p = "mtp.layers.0."
+        g1 = 1.0 + src.get(p + "input_layernorm.weight").astype(np.float64)
+        g2 = 1.0 + src.get(p + "post_attention_layernorm.weight").astype(np.float64)
+        f32("mtp.in_norm", ones(H) if fold else g1)
+        a = p + "self_attn."
+        q = src.get(a + "q_proj.weight").reshape(nh, 2, hd, H)
+        W = np.concatenate([q[:, 0].reshape(nh * hd, H), q[:, 1].reshape(nh * hd, H),
+                            src.get(a + "k_proj.weight"), src.get(a + "v_proj.weight")]).astype(np.float64)
+        lin("mtp.qkv", reader(W, g1) if fold else W)
+        f32("mtp.q_norm", 1.0 + src.get(a + "q_norm.weight"))
+        f32("mtp.k_norm", 1.0 + src.get(a + "k_norm.weight"))
+        W = src.get(a + "o_proj.weight").astype(np.float64)
+        lin("mtp.o_proj", writer(rot.online(W, rot.s_o)) if fold else W)
+        f32("mtp.post_norm", ones(H) if fold else g2)
+        m = p + "mlp."
+        W = np.concatenate([src.get(m + "gate_proj.weight"), src.get(m + "up_proj.weight")]).astype(np.float64)
+        lin("mtp.gate_up", reader(W, g2) if fold else W)
+        W = src.get(m + "down_proj.weight").astype(np.float64)
+        lin("mtp.down", writer(rot.online_down(W)) if fold else W)
+        f32("mtp.final_norm", 1.0 + src.get("mtp.norm.weight"))
     if rot:
         for name, v in rot.tensors():
             f32(name, v)
@@ -301,6 +335,8 @@ def qwen35(src: SafeTensors, cfg: dict, precision: str, rotate: bool = True, see
                       "rotary_dim": int(hd * rope.get("partial_rotary_factor", 0.25))},
         "max_position_embeddings": t["max_position_embeddings"],
     }
+    if mtp:
+        config["mtp"] = {"layers": 1, "hidden_input": "after the final norm", "layer_type": "attention"}
     if w8:
         config["quant"] = {"weights": "int8 symmetric per output channel", "activations": "int8 symmetric per token",
                            "rotation": bool(rot), "seed": seed,
