@@ -23,7 +23,8 @@
 //   llm_run MODEL_DIR bench [--prompt N] [--tokens N] [--repeat R] [--spec]
 //       prefill N tokens of a fixed text, then N greedy tokens; times.
 //
-// Common: --chunk C (prefill block), --ctx N (max context), --threads N.
+// Common: --chunk C (prefill block), --ctx N (max context), --threads N,
+// --core C (the NPU core it runs on, 0..2; default all three).
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -150,6 +151,7 @@ int main(int argc, char** argv) {
     if (a == "--chunk") o.prefill_chunk = std::atoi(val().c_str());
     else if (a == "--ctx") o.max_context = std::atoi(val().c_str());
     else if (a == "--threads") o.threads = std::atoi(val().c_str());
+    else if (a == "--core") o.npu_core = std::atoi(val().c_str());
     else if (a == "--from") from = std::atoi(val().c_str());
     else if (a == "--windows") nwin = std::atoi(val().c_str());
     else if (a == "--out") out = val();

@@ -3,6 +3,7 @@
 
     wake word ──> listen ──> one utterance ──> text ──> command ──> spoken reply
     KeywordSpotter   VadSegmenter   ParaformerAsr   CommandMatcher   TextToSpeech
+                                                       └─ not a command: a language model answers (--llm)
 
 Every network runs on the NPU. Audio is fed in 100 ms blocks, the way a
 microphone delivers it, so the loop below is the loop you would run on a live
@@ -12,6 +13,11 @@ stream; here it reads a recording and writes each spoken reply to a .wav.
     python examples/voice_assistant.py in.wav           # 16 kHz mono PCM16
     python examples/voice_assistant.py in.wav --commands 前进,后退,停下 \\
         --keywords "n ǐ h ǎo x iǎo ch ē @你好小车"
+    python examples/voice_assistant.py --llm qwen3.5-0.8b-w8   # answer what is not a command
+
+--llm takes a language-model directory (python -m rcdl.llm.convert, docs/LLM.md): a request
+that matches no command gets a short spoken answer from the model, which keeps the conversation
+for the session.
 
 With no input it first synthesises a short session with TextToSpeech — speech
 without the wake word, two commands after it, one request that is not a
@@ -120,12 +126,30 @@ def main():
                     help="keyword lines, or a file of them (sherpa-onnx format, see docs/API.md)")
     ap.add_argument("--commands", default=",".join(DEFAULT_COMMANDS),
                     help="comma-separated command list")
+    ap.add_argument("--llm", help="a language-model directory: it answers what is not a command")
     args = ap.parse_args()
     os.makedirs(args.out, exist_ok=True)
 
     kws, vad, asr, tts = load(args.models, args.keywords)
     commands = [c for c in args.commands.split(",") if c]
     matcher = rcdl.CommandMatcher(commands)
+    llm, history = None, []
+    if args.llm:
+        from rcdl import llm as rcdl_llm
+        t0 = time.perf_counter()
+        llm = rcdl_llm.load(args.llm, max_context=2048)
+        history = [{"role": "system", "content": "你是一个车载语音助手。用一两句简短的口语回答，不用列表和符号。"}]
+        print(f"language model loaded in {time.perf_counter() - t0:.1f} s")
+
+    def answer(text):
+        """The model's short reply to a request that is not a command (and the time it took)."""
+        t0 = time.perf_counter()
+        history.append({"role": "user", "content": text})
+        reply = llm.chat(history, max_new_tokens=80).strip() or "这个我不太清楚。"
+        history.append({"role": "assistant", "content": reply})
+        if len(history) > 9:  # keep the system prompt and the last four exchanges
+            del history[1:3]
+        return reply, (time.perf_counter() - t0) * 1000
 
     if args.wav:
         audio = read_wav(args.wav)
@@ -168,7 +192,14 @@ def main():
             m = matcher.match(text)
             print(f"  {start:6.2f} s  heard '{text}' ({end - start:.1f} s, {t_asr:.0f} ms to recognise)"
                   f" -> {('command: ' + m.command) if m else 'not a command'}")
-            say(f"好的，{m.command}。" if m else "没听懂，请再说一遍。", now)
+            if m:
+                say(f"好的，{m.command}。", now)
+            elif llm and text.strip():
+                reply, t_llm = answer(text)
+                print(f"  {now:6.2f} s  language model: {t_llm:.0f} ms")
+                say(reply, now)
+            else:
+                say("没听懂，请再说一遍。", now)
             awake, kws_from = False, now + step
             kws.reset()                               # back to sleep, fresh stream
             break

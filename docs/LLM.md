@@ -4,14 +4,19 @@
 
 RCDL runs large language models on the RK3588 NPU with its own NPU stack: no
 librknnrt and no rkllm. The first model family is **Qwen3.5** (text), a hybrid
-of Gated DeltaNet and gated attention layers. Qwen3.5-0.8B is the size that
-has been verified.
+of Gated DeltaNet and gated attention layers. Qwen3.5-0.8B and 2B have been
+verified. Dense **Qwen3** models (attention only) run on the same engine; Qwen3-0.6B has been
+verified. Qwen3.5 also reads **images**: its vision encoder runs on the NPU too.
 
 - [What runs where](#what-runs-where)
 - [Speculative decoding](#speculative-decoding)
 - [Converting a model](#converting-a-model)
 - [Python](#python)
 - [C++ and the command-line tool](#c-and-the-command-line-tool)
+- [An OpenAI-compatible server](#an-openai-compatible-server)
+- [In the voice assistant](#in-the-voice-assistant)
+- [Images](#images)
+- [Sharing the NPU with vision models](#sharing-the-npu-with-vision-models)
 - [Accuracy](#accuracy)
 - [Speed](#speed)
 - [Limits](#limits)
@@ -72,6 +77,7 @@ A model is a directory made from the Hugging Face checkpoint as published
 ```bash
 python -m rcdl.llm.convert Qwen3.5-0.8B qwen3.5-0.8b-w8 --precision w8
 python -m rcdl.llm.convert Qwen3.5-0.8B qwen3.5-0.8b-fp16 --precision fp16
+python -m rcdl.llm.convert Qwen3-0.6B qwen3-0.6b-w8 --precision w8
 ```
 
 The converter needs only numpy, so it also runs on a machine without RCDL installed:
@@ -101,7 +107,7 @@ for piece in m.stream_chat([{"role": "user", "content": "Write a haiku about aut
 ```
 
 - `load(path, max_context=4096, prefill_chunk=64, threads=4, pin_threads=True, all_logits=False,
-  speculative=True)`.
+  speculative=True, prefix_cache=4)`.
   `max_context` sizes the key / value cache (12 KiB per token). The CPU workers are pinned to
   the big cores; the calling thread is pinned to one of them while it runs the model and is
   given back its own affinity afterwards.
@@ -115,11 +121,16 @@ for piece in m.stream_chat([{"role": "user", "content": "Write a haiku about aut
 - Sampling: `max_new_tokens`, `temperature` (0 = greedy, the default), `top_k`, `top_p`,
   `min_p`, `repetition_penalty`, `seed`, `stop_ids`.
 - The context carries over: a prompt that extends what the model has already seen (the next
-  turn of the same conversation, rendered again) only feeds the new tokens. Anything else
-  starts from an empty context. `reset()` empties it.
+  turn of the same conversation, rendered again) only feeds the new tokens. Besides, the last
+  `prefix_cache` contexts are saved, at the end of every generation and at the end of a chat's
+  system prompt: a prompt that starts with one of them (another conversation with the same
+  system prompt, or one of several conversations taking turns) continues from it. Only saved
+  points can be reused: the Gated DeltaNet's recurrent state cannot be cut back to an earlier
+  position. Anything else starts from an empty context. `reset()` empties it.
 - `perplexity(ids)` scores a token sequence (load with `all_logits=True`).
 - `m.native` is the extension object underneath: `feed(ids)` returns the logits after the last
-  token, `feed_all(ids)` after every token, `timing()` where the time went.
+  token, `feed_all(ids)` after every token, `save()` / `restore(state)` a context (in C++,
+  `Model::save()` / `restore()`), `timing()` where the time went.
 
 ## C++ and the command-line tool
 
@@ -137,6 +148,67 @@ llm_run qwen3.5-0.8b-w8 greedy 248045,846,198,... --tokens 64
 llm_run qwen3.5-0.8b-w8 ppl windows.npy --out nll.npy      # perplexity over int32 [n, L] windows
 llm_run qwen3.5-0.8b-w8 mc tasks.txt                        # multiple choice by the options' logits
 ```
+
+## An OpenAI-compatible server
+
+```bash
+python -m rcdl.llm.serve qwen3.5-0.8b-w8 --host 0.0.0.0 --port 8000 [--api-key KEY]
+```
+
+Python's standard library only. `GET /v1/models`, `POST /v1/chat/completions` (with `"stream":
+true` as server-sent events; `"enable_thinking": true` or `chat_template_kwargs` for thinking, which
+comes back as `reasoning_content`; `tools`, which come back as `tool_calls`), `POST
+/v1/completions`, `GET /health`. Sampling: `max_tokens`, `temperature`, `top_p`, `top_k`, `min_p`,
+`repetition_penalty`, `seed`, `stop`. One request runs at a time; a conversation's next turn reuses
+the context the model already holds.
+
+## In the voice assistant
+
+`examples/voice_assistant.py --llm qwen3.5-0.8b-w8`: what matches no command is answered by the
+model in a sentence or two, spoken by the speech synthesis, and the conversation is kept for the
+session (wake word, voice activity, recognition and synthesis as before, all on the NPU).
+
+## Images
+
+The checkpoint's vision encoder (for 0.8B a 12-layer vision transformer) is compiled for the NPU
+at one image size, 384 x 384: an image is resized to it (its aspect ratio is not kept), cut into
+16 x 16 patches, and becomes 144 rows of the language model's input, each turning by its row and
+column in the model's rotary positions. Making the encoder takes a PC with torch and
+transformers for the export, and this repository's NPU compiler:
+
+```bash
+python -m rcdl.llm.vision export Qwen3.5-0.8B vision_384.onnx
+PYTHONPATH=scripts python -m rnpu vision_384.onnx vision_384.rnpu --precision fp16
+python -m rcdl.llm.vision attach qwen3.5-0.8b-w8 vision_384.rnpu
+```
+
+`attach` copies the encoder into the model directory and records it in `model.json` (the model
+must have been converted by this version: its `model.json` describes the multimodal rotary
+positions). Then images go into chat messages as content parts:
+
+```python
+m = rcdl.llm.load("qwen3.5-0.8b-w8")
+print(m.chat([{"role": "user", "content": [
+    {"type": "image", "image": "photo.jpg"},          # a path, a PIL image or an RGB array
+    {"type": "text", "text": "Describe this image."}]}]))
+```
+
+OpenAI's `{"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,..."}}` works too,
+also through `rcdl.llm.serve`. An image already in the context (the next turn about the same
+picture) is not encoded or fed again. Against Hugging Face's model in float32 on three photos:
+the encoder's rows have a mean cosine similarity of 0.9992 to 0.9996 with float32's, and with
+`fp16` greedy descriptions are the same token for token for 64 tokens on two of them, the
+third parting where float32's top two logits are 0.036 apart.
+
+## Sharing the NPU with vision models
+
+A step of the language model is about a hundred short NPU jobs on all three cores. Next to a
+vision model running back to back on any core, each of them waits behind that model's jobs:
+with yolo11n on one core, `w8` decoding falls from 28.6 to 8.0 tokens/s (pinned clocks). Give
+them cores of their own instead: `load(..., npu_core=0)` (C++ `LoadOptions::npu_core`,
+`llm_run --core 0`) runs the language model on core 0 alone (12.8 tokens/s, 21.9 speculative),
+and with yolo11n on cores 1 and 2 they mostly keep their speeds (9.4 to 11.2 tokens/s; yolo11n
+124 frames/s against 132 alone). The tokens are the same on one core as on three.
 
 ## Accuracy
 
@@ -177,6 +249,15 @@ MMLU (test) and C-Eval (validation):
 
 With 500 questions, one standard error is about 2.2 points.
 
+Qwen3-0.6B (dense): `fp16` perplexity 19.3783 against float32's 19.3781 (+0.001%), top-1 99.7%;
+greedy over 128 tokens the same as float32's on 4 of the 8 prompts, the others parting where
+float32's top two logits are within 0.02. `w8`: 19.5310 (+0.79%), top-1 95.8%.
+
+Qwen3.5-2B in `w8` (1.88 GB of weights a token): perplexity 10.6523 against float32's 10.6327
+(+0.18%), top-1 agreement 98.0%; speculative greedy identical to plain greedy on the 8 prompts
+(0.77 of the drafts taken); 13.9 tokens/s a token at a time and 18.0 speculative without a draft
+vocabulary (pinned clocks).
+
 The prompt and the token-by-token paths give bit-identical results (`fp16` and `w8`), and the
 two boards the engine was tested on (RK3588S and RK3588) give bit-identical perplexity targets.
 
@@ -196,6 +277,9 @@ RK3588S, tokens per second, 64 tokens generated after a prompt of 64, 512 or 204
 | rkllm 1.3.1 W8A8, pinned² | 23.4 / 23.3 / 22.2 | 137 / 178 / 200 |
 | rkllm 1.3.1 W8A8, default² | 12.4 / 12.9 / 13.2 | 105 / 150 / 168 |
 
+Qwen3-0.6B (pinned, 64-token prompt): `w8` 33.0 tokens/s, `fp16` 21.1 (no multi-token-prediction
+layer, so no speculative decoding).
+
 ² rkllm's own timing, with prompts of 39, 266 and 746 tokens.
 ³ With a draft vocabulary from `rcdl.llm.draft_vocab`. "64": the mean over 8 chat prompts of 24
 to 323 tokens (32.0 to 42.4 tok/s; 0.68 of the drafts taken); 512 and 2048: continuing WikiText
@@ -212,8 +296,8 @@ weights (0.75 or 1.5 GB) plus the key / value cache.
 
 ## Limits
 
-- Qwen3.5 text models with as many Gated DeltaNet key heads as value heads (0.8B and 2B; 2B is
-  not verified yet). The 4B model, images and video are not supported yet.
+- Qwen3.5 0.8B and 2B, and dense Qwen3. Qwen3.5-4B's int8 weights (4.2 GB) are past the 4 GB
+  the NPU addresses at once. Images at one size (384 x 384, resized); no video.
 - Long prompts are bound by the CPU (attention and the Gated DeltaNet's recurrence for every
   token): fine for chat-sized prompts, slow for thousands of tokens.
 - One sequence at a time.

@@ -122,8 +122,19 @@ def fwht(x, axis=-1):
     return np.moveaxis(x.reshape(shape), -1, axis)
 
 
+def kron_rotate(X, axis, O, s):
+    """X -> X kron(O, diag(s) H_b / sqrt(b)) along `axis` (length m * b for an m x m O): each block
+    of b through the signs and the transform, then the blocks mixed by O, (X R)_j = sum_i O[i, j] V_i."""
+    X = np.moveaxis(np.asarray(X, dtype=np.float64), axis, -1)
+    m, b = O.shape[0], s.size
+    shape = X.shape
+    V = fwht(X.reshape(-1, m, b) * s, -1) / np.sqrt(b)
+    return np.moveaxis(np.einsum("nib,ij->njb", V, O).reshape(shape), -1, axis)
+
+
 class Rotation:
-    """An orthogonal change of basis of the residual stream, Q = diag(s0) H_n / sqrt(n), and the
+    """An orthogonal change of basis of the residual stream, Q = diag(s0) H_n / sqrt(n) (a width n
+    that is not a power of 2, r x b: Q = kron(O_r, diag(s0) H_b / sqrt(b)), O_r random orthogonal), and the
     online ones on three linear layers' inputs (x -> x R, W -> W R; exact in real arithmetic):
     the Gated DeltaNet's output projection and attention's o_proj, R = diag(s) H_2048 / sqrt(2048),
     and the MLP's down projection, R = kron(O_m, diag(s) H_b / sqrt(b)) for an intermediate size
@@ -133,7 +144,9 @@ class Rotation:
     def __init__(self, hidden, value_dim, attn_dim, intermediate, seed=0):
         rng = np.random.default_rng(seed)
         sign = lambda n: rng.integers(0, 2, n).astype(np.float64) * 2 - 1  # noqa: E731
-        self.s0 = sign(hidden)
+        b0 = hidden & -hidden
+        self.r0 = hidden // b0
+        self.s0 = sign(hidden if self.r0 == 1 else b0)
         self.s_out = sign(value_dim)
         self.s_o = sign(attn_dim)
         b = intermediate & -intermediate  # the largest power of 2 dividing it
@@ -141,16 +154,21 @@ class Rotation:
         self.m = intermediate // b
         self.s_down = sign(b)
         self.o_down, _ = np.linalg.qr(rng.standard_normal((self.m, self.m)))
+        self.o0 = np.linalg.qr(rng.standard_normal((self.r0, self.r0)))[0] if self.r0 > 1 else None
+
+    def residual(self, X, axis):
+        """X -> X Q along axis."""
+        if self.r0 == 1:
+            return fwht(X * np.expand_dims(self.s0, 1 - axis), axis) / np.sqrt(self.s0.size)
+        return kron_rotate(X, axis, self.o0, self.s0)
 
     def reader(self, W, g):
         """y = x' W'^T with x' = x Q: W' = W diag(g) Q (the norm's factor g folded in)."""
-        n = W.shape[1]
-        return fwht(W * (g * self.s0)[None, :], 1) / np.sqrt(n)
+        return self.residual(W * g[None, :], 1)
 
     def writer(self, W):
         """The layer's output added to the rotated stream: W' = Q^T W."""
-        n = W.shape[0]
-        return fwht(W * self.s0[:, None], 0) / np.sqrt(n)
+        return self.residual(W, 0)
 
     @staticmethod
     def online(W, s):
@@ -164,7 +182,7 @@ class Rotation:
 
     def tensors(self):
         return [("rot.s0", self.s0), ("rot.s_out", self.s_out), ("rot.s_o", self.s_o), ("rot.s_down", self.s_down),
-                ("rot.o_down", self.o_down)]
+                ("rot.o_down", self.o_down)] + ([("rot.o0", self.o0)] if self.r0 > 1 else [])
 
 
 # --------------------------------------------------------------------------- Qwen3.5
@@ -189,16 +207,27 @@ def to_w8(W):
     return q, s.astype(np.float32)
 
 
-def qwen35(src: SafeTensors, cfg: dict, precision: str, rotate: bool = True, seed: int = 0):
+def qwen35(src: SafeTensors, cfg: dict, precision: str, rotate: bool = True, seed: int = 0, w4: str = ""):
     t = cfg["text_config"]
-    pre = "model.language_model."
+    # Qwen3.5 (hybrid: Gated DeltaNet and gated attention, norms scaled by 1 + w) or dense Qwen3
+    # (attention only, no output gate, norms scaled by w); the same engine runs both.
+    hybrid = "layer_types" in t and "linear_num_value_heads" in t
+    pre = "model.language_model." if any(k.startswith("model.language_model.") for k in src.index) else "model."
     H, L, I = t["hidden_size"], t["num_hidden_layers"], t["intermediate_size"]
-    types = t["layer_types"]
-    nh, kvh, hd = t["num_attention_heads"], t["num_key_value_heads"], t["head_dim"]
-    gh, gd = t["linear_num_value_heads"], t["linear_value_head_dim"]
+    types = t["layer_types"] if hybrid else ["full_attention"] * L
+    nh, kvh = t["num_attention_heads"], t["num_key_value_heads"]
+    hd = t.get("head_dim") or H // nh
+    gh, gd = (t["linear_num_value_heads"], t["linear_value_head_dim"]) if hybrid else (0, 0)
+    gated = bool(t.get("attn_output_gate", True)) if hybrid else False
+    off = 1.0 if hybrid else 0.0  # the norms' factor is off + w
     stats = {"zeroed": 0, "subnormal": 0, "max_w8_scale": 0.0}
     out = []
-    w8 = precision == "w8"
+    if precision == "w4" and not hybrid:
+        raise ValueError("w4: Qwen3.5 only so far")
+    w4src = SafeTensors([w4]) if precision == "w4" else None
+    if precision == "w4" and (not rotate or seed != 0):
+        raise ValueError("w4 weights come rotated with the default seed (w4_export)")
+    w8 = precision in ("w8", "w4")  # (w4: its embedding, head, GDN a/b gates and MTP layer are w8)
     rot = Rotation(H, gh * gd, nh * hd, I, seed) if (w8 and rotate) else None
     fold = rot is not None  # the norms' factors go into the weights only for the rotation
     ones = lambda n: np.ones(n, dtype=np.float32)  # noqa: E731
@@ -206,7 +235,41 @@ def qwen35(src: SafeTensors, cfg: dict, precision: str, rotate: bool = True, see
     def f32(name, x):
         out.append((name, np.ascontiguousarray(x, dtype=np.float32)))
 
+    def quantized(name, keys, reorder=None):
+        """w4: rows already rotated and quantized (GPTQ, with the same rotation), merged."""
+        qs, ss = [], []
+        for k in keys:
+            mm, base, meta = w4src.index[k]
+            a, b = meta["data_offsets"]
+            qs.append(np.frombuffer(mm[base + a: base + b], dtype=np.int8).reshape(meta["shape"]))
+            ss.append(w4src.get(k + ".scale"))
+        q, sc = np.concatenate(qs), np.concatenate(ss).astype(np.float32)
+        if reorder is not None:
+            q, sc = q[reorder], sc[reorder]
+        out.append((name, np.ascontiguousarray(q)))
+        out.append((name + ".scale", sc))
+
+    def from_w4(name):
+        """The w4 export's rows for an engine linear layer (False: not one of the body's)."""
+        if not w4src or not name.startswith("l"):
+            return False
+        i, kind = name[1:].split(".")
+        if kind == "in_proj":  # q|k|v|z in int4; the a and b gates int8, a layer of their own
+            quantized(name, [f"L{i}.in_proj_qkv", f"L{i}.in_proj_z"])
+            quantized(name + "_ab", [f"L{i}.in_proj_a", f"L{i}.in_proj_b"])
+        elif kind == "qkv":  # q_proj's rows per head [query | gate] -> all queries | all gates
+            per = np.arange(nh * 2 * hd).reshape(nh, 2, hd)
+            order = np.concatenate([per[:, 0].ravel(), per[:, 1].ravel(), nh * 2 * hd + np.arange(2 * kvh * hd)])
+            quantized(name, [f"L{i}.q_proj", f"L{i}.k_proj", f"L{i}.v_proj"], order)
+        elif kind == "gate_up":
+            quantized(name, [f"L{i}.gate_proj", f"L{i}.up_proj"])
+        else:
+            quantized(name, [f"L{i}." + {"out_proj": "out_proj", "o_proj": "o_proj", "down": "down_proj"}[kind]])
+        return True
+
     def lin(name, x):
+        if from_w4(name):
+            return
         if w8:
             q, sc = to_w8(x)
             out.append((name, q))
@@ -236,8 +299,8 @@ def qwen35(src: SafeTensors, cfg: dict, precision: str, rotate: bool = True, see
     del E
     for i in range(L):
         p = f"{pre}layers.{i}."
-        g1 = 1.0 + src.get(p + "input_layernorm.weight").astype(np.float64)
-        g2 = 1.0 + src.get(p + "post_attention_layernorm.weight").astype(np.float64)
+        g1 = off + src.get(p + "input_layernorm.weight").astype(np.float64)
+        g2 = off + src.get(p + "post_attention_layernorm.weight").astype(np.float64)
         # The rotation folds the norms' factors into the linear layers after them (it needs norms
         # without a factor); otherwise they stay apart, as the checkpoint has them.
         f32(f"l{i}.in_norm", ones(H) if fold else g1)
@@ -257,12 +320,17 @@ def qwen35(src: SafeTensors, cfg: dict, precision: str, rotate: bool = True, see
             lin(f"l{i}.out_proj", W)
         else:
             a = p + "self_attn."
-            q = src.get(a + "q_proj.weight").reshape(nh, 2, hd, H)  # per head [query | gate]
-            W = np.concatenate([q[:, 0].reshape(nh * hd, H), q[:, 1].reshape(nh * hd, H),
-                                src.get(a + "k_proj.weight"), src.get(a + "v_proj.weight")]).astype(np.float64)
+            if gated:
+                q = src.get(a + "q_proj.weight").reshape(nh, 2, hd, H)  # per head [query | gate]
+                qs = [q[:, 0].reshape(nh * hd, H), q[:, 1].reshape(nh * hd, H)]
+            else:
+                qs = [src.get(a + "q_proj.weight")]
+            if any(a + x + "_proj.bias" in src.index for x in "qkv"):
+                raise ValueError("attention with biases (Qwen2.5): not handled yet")
+            W = np.concatenate(qs + [src.get(a + "k_proj.weight"), src.get(a + "v_proj.weight")]).astype(np.float64)
             lin(f"l{i}.qkv", reader(W, g1) if fold else W)
-            f32(f"l{i}.q_norm", 1.0 + src.get(a + "q_norm.weight"))
-            f32(f"l{i}.k_norm", 1.0 + src.get(a + "k_norm.weight"))
+            f32(f"l{i}.q_norm", off + src.get(a + "q_norm.weight"))
+            f32(f"l{i}.k_norm", off + src.get(a + "k_norm.weight"))
             W = src.get(a + "o_proj.weight").astype(np.float64)
             if fold:
                 W = writer(rot.online(W, rot.s_o))
@@ -279,7 +347,7 @@ def qwen35(src: SafeTensors, cfg: dict, precision: str, rotate: bool = True, see
     print(file=sys.stderr)
     # The final norm: its factor stays separate (the head is the embedding table, tied); rotated,
     # the engine applies it as x -> x Q^T diag(g) Q (two transforms around the factor).
-    f32("final_norm", 1.0 + src.get(pre + "norm.weight"))
+    f32("final_norm", off + src.get(pre + "norm.weight"))
     # The multi-token-prediction layer (a draft for speculative decoding): its input is the token
     # after a position and the main model's hidden state there after the final norm, each normed
     # and concatenated, through fc into a residual stream of its own; then one gated attention
@@ -316,9 +384,13 @@ def qwen35(src: SafeTensors, cfg: dict, precision: str, rotate: bool = True, see
         f32("mtp.final_norm", 1.0 + src.get("mtp.norm.weight"))
     if rot:
         for name, v in rot.tensors():
-            f32(name, v)
+            if v.size:  # (a dense model has no Gated DeltaNet output projection)
+                f32(name, v)
 
-    rope = t.get("rope_parameters") or {}
+    rope = t.get("rope_parameters") or t.get("rope_scaling") or {}
+    if rope.get("rope_type", "default") not in ("default", "mrope") and rope.get("type") not in (None, "default", "mrope"):
+        raise ValueError(f"RoPE scaling {rope!r}: not handled yet")
+    theta = float(rope.get("rope_theta", t.get("rope_theta", 1e7)))
     config = {
         "hidden": H,
         "intermediate": I,
@@ -327,42 +399,51 @@ def qwen35(src: SafeTensors, cfg: dict, precision: str, rotate: bool = True, see
         "layer_types": ["gdn" if x == "linear_attention" else "attention" for x in types],
         "rms_eps": t["rms_norm_eps"],
         "tie_embeddings": bool(t.get("tie_word_embeddings", cfg.get("tie_word_embeddings", True))),
-        "gdn": {"k_heads": t["linear_num_key_heads"], "v_heads": gh,
-                "k_dim": t["linear_key_head_dim"], "v_dim": gd,
-                "conv_kernel": t["linear_conv_kernel_dim"]},
-        "attention": {"heads": nh, "kv_heads": kvh, "head_dim": hd, "output_gate": bool(t.get("attn_output_gate", True)),
-                      "rope_theta": float(rope.get("rope_theta", 1e7)),
-                      "rotary_dim": int(hd * rope.get("partial_rotary_factor", 0.25))},
+        "attention": {"heads": nh, "kv_heads": kvh, "head_dim": hd, "output_gate": gated,
+                      "rope_theta": theta,
+                      "rotary_dim": int(hd * rope.get("partial_rotary_factor",
+                                                      t.get("partial_rotary_factor", 0.25 if hybrid else 1.0)))},
         "max_position_embeddings": t["max_position_embeddings"],
     }
+    if hybrid and rope.get("mrope_section"):  # (text alone turns by one position; an image's rows by three)
+        config["attention"]["mrope_section"] = list(rope["mrope_section"])
+        config["attention"]["mrope_interleaved"] = bool(rope.get("mrope_interleaved", False))
+    if hybrid:
+        config["gdn"] = {"k_heads": t["linear_num_key_heads"], "v_heads": gh, "k_dim": t["linear_key_head_dim"],
+                         "v_dim": gd, "conv_kernel": t["linear_conv_kernel_dim"]}
     if mtp:
         config["mtp"] = {"layers": 1, "hidden_input": "after the final norm", "layer_type": "attention"}
     if w8:
-        config["quant"] = {"weights": "int8 symmetric per output channel", "activations": "int8 symmetric per token",
+        config["quant"] = {"weights": "int8 symmetric per output channel" if not w4src else
+                           "int4 symmetric per output channel (GPTQ); embedding, head, GDN a/b and MTP int8",
+                           "activations": "int8 symmetric per token",
                            "rotation": bool(rot), "seed": seed,
-                           "online": ["gdn.out_proj", "attention.o_proj", "mlp.down"] if rot else [],
+                           "online": (["gdn.out_proj"] if hybrid else []) + ["attention.o_proj", "mlp.down"]
+                           if rot else [],
                            "down_blocks": [rot.m, rot.block] if rot else None,
+                           "residual_blocks": [rot.r0, rot.s0.size] if rot else None,
                            "norms_folded": fold}
     if not config["tie_embeddings"]:
         raise ValueError("untied embeddings: not handled yet")
-    if config["gdn"]["k_heads"] != config["gdn"]["v_heads"]:
-        raise ValueError("Gated DeltaNet with fewer key heads than value heads (4B): not handled yet")
+    if hybrid and (gh % config["gdn"]["k_heads"] or config["gdn"]["k_dim"] != gd):
+        raise ValueError("Gated DeltaNet: value heads a multiple of key heads, of the same size")
     return out, config, stats
 
 
-def convert(src_dir, dst_dir, precision="fp16", rotate=True, seed=0):
+def convert(src_dir, dst_dir, precision="fp16", rotate=True, seed=0, w4=""):
     t0 = time.time()
     cfg = json.load(open(os.path.join(src_dir, "config.json")))
     arch = (cfg.get("architectures") or [""])[0]
-    if arch not in ("Qwen3_5ForConditionalGeneration", "Qwen3_5ForCausalLM"):
-        raise ValueError(f"architecture {arch!r}: only Qwen3.5 (hybrid) so far")
+    if arch not in ("Qwen3_5ForConditionalGeneration", "Qwen3_5ForCausalLM", "Qwen3ForCausalLM"):
+        raise ValueError(f"architecture {arch!r}: Qwen3.5 (hybrid) and dense Qwen3 so far")
+    dense = arch == "Qwen3ForCausalLM"
     if "text_config" not in cfg:
         cfg = {"text_config": cfg}
     files = sorted(f for f in os.listdir(src_dir) if f.endswith(".safetensors"))
     if not files:
         raise ValueError(f"no .safetensors in {src_dir}")
     src = SafeTensors([os.path.join(src_dir, f) for f in files])
-    tensors, config, stats = qwen35(src, cfg, precision, rotate, seed)
+    tensors, config, stats = qwen35(src, cfg, precision, rotate, seed, w4)
     os.makedirs(dst_dir, exist_ok=True)
     wpath = os.path.join(dst_dir, "weights.safetensors")
     write_safetensors(wpath, tensors, {"format": "rcdl-llm", "version": FORMAT_VERSION})
@@ -377,10 +458,10 @@ def convert(src_dir, dst_dir, precision="fp16", rotate=True, seed=0):
     manifest = {
         "format": "rcdl-llm",
         "version": FORMAT_VERSION,
-        "arch": "qwen35_hybrid",
+        "arch": "qwen3_dense" if dense else "qwen35_hybrid",
         "precision": precision,
         "config": config,
-        "tokenizer": {"file": "tokenizer.json", "chat_dialect": "qwen3.5", "stop_ids": stops,
+        "tokenizer": {"file": "tokenizer.json", "chat_dialect": "qwen3" if dense else "qwen3.5", "stop_ids": stops,
                       "eos": tcfg.get("eos_token"), "special": {k: v for k, v in special.items() if k.startswith("<")}},
         "files": {f: sha256(os.path.join(dst_dir, f)) for f in ("weights.safetensors", "tokenizer.json", "tokenizer_config.json")},
         "source": {"files": {f: os.path.getsize(os.path.join(src_dir, f)) for f in files}},
@@ -390,7 +471,8 @@ def convert(src_dir, dst_dir, precision="fp16", rotate=True, seed=0):
     with open(os.path.join(dst_dir, "model.json"), "w") as f:
         json.dump(manifest, f, indent=1, ensure_ascii=False)
     what = (f"{stats['zeroed']} weights rounded to 0 in fp16" if precision == "fp16"
-            else "int8 per channel" + (", rotated" if config.get("quant", {}).get("rotation") else ""))
+            else ("int4/int8" if precision == "w4" else "int8") + " per channel" +
+            (", rotated" if config.get("quant", {}).get("rotation") else ""))
     print(f"{dst_dir}: {len(tensors)} tensors, {os.path.getsize(wpath) / 1e9:.2f} GB, {what}, "
           f"{time.time() - t0:.0f} s", file=sys.stderr)
     return manifest
@@ -400,12 +482,14 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("src")
     ap.add_argument("dst")
-    ap.add_argument("--precision", default="fp16", choices=["fp16", "w8"],
-                    help="fp16: the reference; w8: int8 weights per output channel, int8 activations per token")
+    ap.add_argument("--precision", default="fp16", choices=["fp16", "w8", "w4"],
+                    help="fp16: the reference; w8: int8 weights per output channel, int8 activations per token; "
+                         "w4: the body's weights int4, from --w4-weights")
+    ap.add_argument("--w4-weights", default="", help="w4: the rotated, quantized weights (GPTQ on the convert host)")
     ap.add_argument("--no-rotate", action="store_true", help="w8 without the Hadamard rotations")
     ap.add_argument("--seed", type=int, default=0, help="the rotations' random signs")
     a = ap.parse_args(argv)
-    convert(a.src, a.dst, a.precision, not a.no_rotate, a.seed)
+    convert(a.src, a.dst, a.precision, not a.no_rotate, a.seed, a.w4_weights)
 
 
 if __name__ == "__main__":

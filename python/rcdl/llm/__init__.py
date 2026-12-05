@@ -14,9 +14,17 @@ A model directory comes from a Hugging Face checkpoint:
 
 Tokenizing uses the `tokenizers` package (Hugging Face's, from conda-forge or PyPI); the chat
 template is rendered in Python (rcdl.llm._chatfmt), checked against the model's own template.
+
+A model with a vision encoder (rcdl.llm.vision) takes images in chat messages, as content parts
+{"type": "image", "image": path / PIL image / RGB array} or OpenAI's {"type": "image_url",
+"image_url": {"url": "data:image/...;base64,..." or a file path}}.
 """
 from __future__ import annotations
 
+import base64
+import collections
+import hashlib
+import io
 import json
 import os
 from typing import Iterator, Optional, Sequence
@@ -35,22 +43,41 @@ class Model:
     """A loaded language model: token ids or text in, tokens or text out.
 
     The context persists between calls: a prompt that extends what the context already
-    holds (the next turn of a conversation) only feeds the new tokens.
+    holds (the next turn of a conversation) only feeds the new tokens. Besides, the last
+    `prefix_cache` contexts are saved (at the end of each generation, and at the end of a
+    chat's system prompt): a prompt that starts with one of them, such as another
+    conversation with the same system prompt, continues from it.
     """
 
     def __init__(self, path: str, *, max_context: int = 4096, prefill_chunk: int = 64, threads: int = 4,
-                 pin_threads: bool = True, all_logits: bool = False, speculative: bool = True):
+                 pin_threads: bool = True, all_logits: bool = False, speculative: bool = True,
+                 prefix_cache: int = 4, npu_core: int = -1):
         self.path = path
         with open(os.path.join(path, "model.json"), encoding="utf-8") as f:
             self.manifest = json.load(f)
         self._m = _native().LlmModel.load(path, max_context, prefill_chunk, threads, pin_threads, all_logits,
-                                          speculative)
+                                          speculative, npu_core)
         tok = self.manifest.get("tokenizer", {})
         self._tok = None
         self._tok_file = os.path.join(path, tok.get("file", "tokenizer.json"))
         self.chat_format = _chatfmt.ChatFormat(dialect=tok.get("chat_dialect", ""))
         self.stop_ids = list(self._m.stop_ids)
         self._ctx: list[int] = []  # the token ids the native context holds, in order
+        self.prefix_cache = prefix_cache
+        self._saved: "collections.OrderedDict[tuple, object]" = collections.OrderedDict()  # ids -> LlmState
+        # Images: in a prompt's ids an image is its rows' count of one negative id, made from its
+        # pixels (so contexts with different images never match); its pixels and rows by that id.
+        self._vision = None
+        self._images: "collections.OrderedDict[int, object]" = collections.OrderedDict()
+        self._rows: "collections.OrderedDict[int, object]" = collections.OrderedDict()
+
+    @property
+    def vision(self):
+        """The model's vision encoder (rcdl.llm.vision.Vision), or None."""
+        if self._vision is None and "vision" in self.manifest:
+            from .vision import Vision
+            self._vision = Vision(self.path, self.manifest["vision"])
+        return self._vision
 
     # ── tokens ────────────────────────────────────────────────────────────────────────
     @property
@@ -99,27 +126,95 @@ class Model:
             p.seed = int(seed)
         return n.LlmSampler(p)
 
+    # ── saved contexts ────────────────────────────────────────────────────────────────
+    def save_context(self) -> None:
+        """Keeps the context as it stands (the oldest saved one goes past prefix_cache)."""
+        if self.prefix_cache <= 0 or not self._ctx:
+            return
+        key = tuple(self._ctx)
+        if key in self._saved:
+            self._saved.move_to_end(key)
+            return
+        self._saved[key] = self._m.save()
+        while len(self._saved) > self.prefix_cache:
+            self._saved.popitem(last=False)
+
+    def _resume(self, ids: list) -> list:
+        """Puts the context at the longest start of ids it holds or has saved; returns the rest."""
+        n = len(self._ctx)
+        if 0 < n <= len(ids) and ids[:n] == self._ctx:
+            return ids[n:]  # the next turn of a chat (empty: the context is the prompt already)
+        best = None
+        for key in self._saved:
+            if len(key) <= len(ids) and (best is None or len(key) > len(best)) and tuple(ids[:len(key)]) == key:
+                best = key
+        if best is None:
+            self.reset()
+            return ids
+        self._m.restore(self._saved[best])
+        self._saved.move_to_end(best)
+        self._ctx = list(best)
+        return ids[len(best):]
+
     def generate_ids(self, prompt_ids: Sequence[int], *, max_new_tokens: int = 256, temperature: float = 0.0,
                      top_k: int = 0, top_p: float = 1.0, min_p: float = 0.0, repetition_penalty: float = 1.0,
-                     seed: Optional[int] = None, stop_ids: Optional[Sequence[int]] = None) -> Iterator[int]:
-        """Yields generated token ids (a stop id ends it and is not yielded)."""
+                     seed: Optional[int] = None, stop_ids: Optional[Sequence[int]] = None,
+                     save_at: int = 0) -> Iterator[int]:
+        """Yields generated token ids (a stop id ends it and is not yielded). save_at: also
+        save the context after the prompt's first save_at tokens (a system prompt)."""
         ids = list(prompt_ids)
         if not ids:
             raise ValueError("generate: an empty prompt")
         stops = set(self.stop_ids if stop_ids is None else stop_ids)
         sampler = self._sampler(temperature, top_k, top_p, min_p, repetition_penalty, seed)
-        # Reuse the context when the prompt extends it (the next turn of a chat).
-        n = len(self._ctx)
-        if 0 < n <= len(ids) and ids[:n] == self._ctx:
-            todo = ids[n:]  # (empty: the context is the prompt already)
-        else:
-            self.reset()
-            todo = ids
         if len(ids) + max_new_tokens > self._m.max_context:
             raise ValueError(f"prompt ({len(ids)}) + max_new_tokens ({max_new_tokens}) exceed the context "
                              f"({self._m.max_context})")
-        nxt = self._m.feed_sample(todo, sampler) if todo else self._m.sample(sampler)
+        todo = self._resume(ids)
+        cut = save_at - len(self._ctx)
+        if self.prefix_cache > 0 and 0 < cut < len(todo) and todo[cut - 1] >= 0 and todo[cut] >= 0:
+            self._feed(todo[:cut])
+            self._ctx.extend(todo[:cut])
+            self.save_context()
+            todo = todo[cut:]
+        nxt = self._feed(todo, sampler)
         self._ctx.extend(todo)
+        try:
+            yield from self._decode(nxt, sampler, stops, max_new_tokens)
+        finally:
+            self.save_context()
+
+    def _feed(self, ids: list, sampler=None):
+        """Feeds ids, an image's rows where its negative id stands; with a sampler, returns the
+        token sampled after them."""
+        i, n = 0, len(ids)
+        while i < n:
+            j = i
+            if ids[i] >= 0:
+                while j < n and ids[j] >= 0:
+                    j += 1
+                if j == n and sampler is not None:
+                    return self._m.feed_sample(ids[i:j], sampler)
+                self._m.feed(ids[i:j])
+            else:
+                v = self.vision
+                if v is None or ids[i] not in self._images:
+                    raise ValueError("negative ids stand for images given in chat messages")
+                while j < n and ids[j] == ids[i] and j - i < v.tokens:
+                    j += 1
+                if j - i != v.tokens:
+                    raise ValueError("an image's rows are fed whole")
+                rows = self._rows.get(ids[i])
+                if rows is None:
+                    rows = v.embed(self._images[ids[i]])
+                    self._rows[ids[i]] = rows
+                    while len(self._rows) > 8:
+                        self._rows.popitem(last=False)
+                self._m.feed_embeddings(rows, v.positions(self._m.rope_position), v.image_token)
+            i = j
+        return self._m.sample(sampler) if sampler is not None else None
+
+    def _decode(self, nxt: int, sampler, stops: set, max_new_tokens: int) -> Iterator[int]:
         spec = self._m.speculative
         emitted = 0
         while emitted < max_new_tokens:
@@ -178,10 +273,81 @@ class Model:
         history, opener = self.chat_format.render(messages, tools=tools, enable_thinking=enable_thinking)
         return history + opener
 
+    def system_length(self, messages: list, ids: Sequence[int], *, tools: Optional[list] = None) -> int:
+        """How many of a chat prompt's tokens (ids) are its system message (and tools): a
+        start several conversations share, worth saving (generate_ids' save_at). 0: none."""
+        if not messages or messages[0].get("role") not in ("system", "developer") and not tools:
+            return 0
+        head = [messages[0]] if messages[0].get("role") in ("system", "developer") else []
+        try:
+            history, _ = self.chat_format.render(head, tools=tools)
+        except _chatfmt.ChatError:
+            return 0
+        sys_ids = self.encode(history)
+        return len(sys_ids) if list(ids[:len(sys_ids)]) == sys_ids else 0
+
+    def _image(self, part: dict):
+        """An image content part -> the encoder's input image (size x size RGB uint8)."""
+        from .vision import load_image
+        img = part.get("image")
+        if img is None and isinstance(part.get("image_url"), (dict, str)):
+            url = part["image_url"]["url"] if isinstance(part["image_url"], dict) else part["image_url"]
+            if url.startswith("data:"):
+                from PIL import Image
+                img = Image.open(io.BytesIO(base64.b64decode(url.split(",", 1)[1])))
+            elif url.startswith(("http://", "https://")):
+                raise _chatfmt.ChatError("images by http(s) URL are not fetched: send a data: URL")
+            else:
+                img = url[len("file://"):] if url.startswith("file://") else url
+        if img is None:
+            raise _chatfmt.ChatError("an image part needs 'image' or 'image_url'")
+        return load_image(img, self.vision.size)
+
+    def chat_ids(self, messages: list, *, enable_thinking: bool = False, tools: Optional[list] = None) -> list:
+        """A chat prompt's token ids, an image's rows standing as negative ids (see _feed)."""
+        if not any(isinstance(m.get("content"), list) and any(isinstance(p, dict) and p.get("type") in
+                   ("image", "image_url") for p in m["content"]) for m in messages):
+            return self.encode(self.chat_prompt(messages, enable_thinking=enable_thinking, tools=tools))
+        if self.vision is None:
+            raise _chatfmt.ChatError("this model has no vision encoder (rcdl.llm.vision attach)")
+        images, msgs = [], []
+        mark = {"type": "text", "text": "<|vision_start|><|image_pad|><|vision_end|>"}
+        for m in messages:
+            c = m.get("content")
+            if isinstance(c, list):
+                parts = []
+                for p in c:
+                    if isinstance(p, dict) and p.get("type") in ("image", "image_url"):
+                        images.append(self._image(p))
+                        parts.append(mark)
+                    else:
+                        parts.append(p)
+                m = dict(m, content=parts)
+            msgs.append(m)
+        ids = self.encode(self.chat_prompt(msgs, enable_thinking=enable_thinking, tools=tools))
+        pad, v = self.vision.image_token, self.vision
+        if ids.count(pad) != len(images):
+            raise _chatfmt.ChatError("the text itself holds <|image_pad|>")
+        out, k = [], 0
+        for t in ids:
+            if t != pad:
+                out.append(t)
+                continue
+            rgb = images[k]
+            k += 1
+            key = -1 - int.from_bytes(hashlib.sha1(rgb.tobytes()).digest()[:4], "little") % (1 << 30)
+            self._images[key] = rgb
+            self._images.move_to_end(key)
+            while len(self._images) > 16:
+                self._images.popitem(last=False)
+            out += [key] * v.tokens
+        return out
+
     def stream_chat(self, messages: list, *, enable_thinking: bool = False, **kw) -> Iterator[str]:
         """The reply's text as it is generated (thinking included when enabled)."""
-        prompt = self.chat_prompt(messages, enable_thinking=enable_thinking)
-        return self._text(self.generate_ids(self.encode(prompt), **kw))
+        ids = self.chat_ids(messages, enable_thinking=enable_thinking)
+        kw.setdefault("save_at", self.system_length(messages, ids))
+        return self._text(self.generate_ids(ids, **kw))
 
     def chat(self, messages: list, *, enable_thinking: bool = False, **kw) -> str:
         """The reply's content (a thinking block, when enabled, is left out: chat_message has it)."""
@@ -219,5 +385,7 @@ class Model:
 def load(path: str, **kw) -> Model:
     """A converted model directory -> Model. Keywords: max_context (4096), prefill_chunk (64),
     threads (4), pin_threads (True), all_logits (False), speculative (True: decode with the model's
-    multi-token-prediction layer when it has one; the same tokens, faster)."""
+    multi-token-prediction layer when it has one; the same tokens, faster), prefix_cache (4: the
+    contexts kept to continue from), npu_core (-1: all three NPU cores; 0, 1 or 2: that one only,
+    leaving the others to vision models running at the same time)."""
     return Model(path, **kw)

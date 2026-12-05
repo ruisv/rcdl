@@ -8,6 +8,7 @@
 #include <nanobind/nanobind.h>
 #include <nanobind/ndarray.h>
 #include <nanobind/stl/pair.h>
+#include <nanobind/stl/shared_ptr.h>
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/tuple.h>
 #include <nanobind/stl/unique_ptr.h>
@@ -5632,13 +5633,17 @@ NB_MODULE(rcdl_py, m) {
       .def_rw("presence_penalty", &rcdl::llm::SamplingParams::penalty_present)
       .def_rw("seed", &rcdl::llm::SamplingParams::seed)
       .def_rw("logit_bias", &rcdl::llm::SamplingParams::logit_bias);
+  nb::class_<rcdl::llm::Model::State>(m, "LlmState", "A saved context (LlmModel.save()).")
+      .def_prop_ro("position", &rcdl::llm::Model::State::position)
+      .def_prop_ro("bytes", &rcdl::llm::Model::State::bytes);
   nb::class_<rcdl::llm::Model>(m, "LlmModel")
       .def_static(
           "load",
           [](const std::string& dir, int max_context, int prefill_chunk, int threads, bool pin_threads,
-             bool all_logits, bool speculative) {
+             bool all_logits, bool speculative, int npu_core) {
             rcdl::llm::LoadOptions o;
             o.speculative = speculative;
+            o.npu_core = npu_core;
             o.max_context = max_context;
             o.prefill_chunk = prefill_chunk;
             o.threads = threads;
@@ -5648,7 +5653,8 @@ NB_MODULE(rcdl_py, m) {
             return std::make_unique<rcdl::llm::Model>(rcdl::llm::Model::load(dir, o));
           },
           "dir"_a, "max_context"_a = 4096, "prefill_chunk"_a = 64, "threads"_a = 4, "pin_threads"_a = true,
-          "all_logits"_a = false, "speculative"_a = true, "A converted model directory (python -m rcdl.llm.convert).")
+          "all_logits"_a = false, "speculative"_a = true, "npu_core"_a = -1,
+          "A converted model directory (python -m rcdl.llm.convert).")
       .def_prop_ro("speculative", [](const rcdl::llm::Model& x) { return x.info().speculative; })
       .def_prop_ro("vocab", [](const rcdl::llm::Model& x) { return x.info().vocab; })
       .def_prop_ro("hidden", [](const rcdl::llm::Model& x) { return x.info().hidden; })
@@ -5662,6 +5668,16 @@ NB_MODULE(rcdl_py, m) {
       .def_prop_ro("position", &rcdl::llm::Model::position)
       .def("reset", &rcdl::llm::Model::reset, "Empties the context.")
       .def(
+          "save", [](const rcdl::llm::Model& x) { return std::const_pointer_cast<rcdl::llm::Model::State>(x.save()); },
+          "The context as it stands, for restore().")
+      .def(
+          "restore",
+          [](rcdl::llm::Model& x, const rcdl::llm::Model::State& st) {
+            nb::gil_scoped_release nogil;
+            x.restore(st);
+          },
+          "state"_a, "Returns the context to a saved one.")
+      .def(
           "feed",
           [](rcdl::llm::Model& x, const std::vector<int32_t>& ids) {
             const float* l;
@@ -5672,6 +5688,24 @@ NB_MODULE(rcdl_py, m) {
             return ownedArray<float>(l, {static_cast<size_t>(x.info().vocab)});
           },
           "ids"_a, "Appends tokens to the context -> the logits after the last (float32 [vocab]).")
+      .def(
+          "feed_embeddings",
+          [](rcdl::llm::Model& x, nb::ndarray<const float, nb::ndim<2>, nb::c_contig, nb::device::cpu> rows,
+             nb::ndarray<const int32_t, nb::ndim<2>, nb::c_contig, nb::device::cpu> pos3, int32_t placeholder) {
+            if (rows.shape(1) != static_cast<size_t>(x.info().hidden) || pos3.shape(0) != rows.shape(0) ||
+                pos3.shape(1) != 3)
+              throw std::invalid_argument("feed_embeddings: rows [n, hidden] float32 and pos3 [n, 3] int32");
+            const float* l;
+            {
+              nb::gil_scoped_release nogil;
+              l = x.feedEmbeddings(rows.data(), pos3.data(), static_cast<int>(rows.shape(0)), placeholder);
+            }
+            return ownedArray<float>(l, {static_cast<size_t>(x.info().vocab)});
+          },
+          "rows"_a, "pos3"_a, "placeholder"_a,
+          "Appends positions given as input rows (an image's, [n, hidden] float32) at rotary positions pos3 "
+          "([n, 3] int32) -> the logits after the last.")
+      .def_prop_ro("rope_position", &rcdl::llm::Model::ropePosition)
       .def(
           "feed_all",
           [](rcdl::llm::Model& x, const std::vector<int32_t>& ids) {

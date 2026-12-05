@@ -38,6 +38,11 @@ struct LoadOptions {
   /// Load the model's multi-token-prediction layer, when it has one, for
   /// speculative decoding (speculativeStep()): about 20 MB of weights more.
   bool speculative = true;
+  /// The NPU cores it runs on: -1 all three (each linear layer split across
+  /// them, the fastest alone), or one (0, 1, 2), leaving the others to other
+  /// models. A step of the language model is about a hundred short NPU jobs:
+  /// sharing a core with another model's long jobs, each waits behind them.
+  int npu_core = -1;
 };
 
 struct ModelInfo {
@@ -88,6 +93,18 @@ class Model {
   /// The logits after the last token fed (as feed() returned them).
   const float* logits() const;
 
+  /// Appends `n` positions whose input rows are given instead of token ids:
+  /// an image's rows from the model's vision encoder, [n][hidden] floats in
+  /// the checkpoint's own basis, at the rotary positions pos3 ([n][3]:
+  /// temporal, height, width). Text fed after them continues at the largest
+  /// of those positions plus one. `placeholder` is the image token id (what
+  /// the draft layer sees at these positions). Returns the logits after the
+  /// last row.
+  const float* feedEmbeddings(const float* rows, const int32_t* pos3, int n, int32_t placeholder);
+  /// The rotary position the next token takes (its index, unless an image
+  /// came before it).
+  int ropePosition() const;
+
   /// Speculative decoding with the model's multi-token-prediction layer
   /// (info().speculative). `cur` is the token sampled after the context, not
   /// fed yet. One step drafts the token after it, runs cur and the draft
@@ -99,6 +116,23 @@ class Model {
   /// (the draft only decides how many come out of one step); greedy, the
   /// same tokens. feed() the prompt first.
   int speculativeStep(int32_t cur, Sampler& sampler, int32_t* out);
+
+  /// The context as it stands (the recurrent and convolution states, the
+  /// attention keys and values, the multi-token-prediction layer's, the last
+  /// logits). restore() returns the model to it, so a prefix several
+  /// conversations share (a system prompt, an earlier turn) is fed once: a
+  /// recurrent state cannot be cut back to an earlier position, only saved.
+  class State {
+   public:
+    State();
+    ~State();
+    int position() const;  ///< tokens in the context it holds
+    size_t bytes() const;  ///< memory it takes
+    struct Data;
+    std::unique_ptr<Data> d;
+  };
+  std::shared_ptr<const State> save() const;
+  void restore(const State& state);
 
   /// Keep the residual stream after every layer for the tokens of the next
   /// feed() / feedAll() calls (testing against a reference implementation):
