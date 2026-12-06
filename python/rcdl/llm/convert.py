@@ -310,7 +310,8 @@ def qwen35(src: SafeTensors, cfg: dict, precision: str, rotate: bool = True, see
                                 src.get(a + "in_proj_a.weight"), src.get(a + "in_proj_b.weight")]).astype(np.float64)
             lin(f"l{i}.in_proj", reader(W, g1) if fold else W)
             f32(f"l{i}.conv", src.get(a + "conv1d.weight")[:, 0, :])  # [6144][4]
-            f32(f"l{i}.neg_a", -np.exp(src.get(a + "A_log")))
+            # (in float64: numpy's float32 exp rounds differently on different CPUs)
+            f32(f"l{i}.neg_a", -np.exp(src.get(a + "A_log").astype(np.float64)))
             f32(f"l{i}.dt_bias", src.get(a + "dt_bias"))
             gn = src.get(a + "norm.weight").astype(np.float64)
             f32(f"l{i}.gnorm", ones(gd) if fold else gn)
@@ -478,14 +479,19 @@ def convert(src_dir, dst_dir, precision="fp16", rotate=True, seed=0, w4=""):
     return manifest
 
 
+def _precision(v: str) -> str:
+    if v not in ("fp16", "w8", "w4"):
+        raise argparse.ArgumentTypeError(f"{v!r}: fp16 or w8")
+    return v
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("src")
     ap.add_argument("dst")
-    ap.add_argument("--precision", default="fp16", choices=["fp16", "w8", "w4"],
-                    help="fp16: the reference; w8: int8 weights per output channel, int8 activations per token; "
-                         "w4: the body's weights int4, from --w4-weights")
-    ap.add_argument("--w4-weights", default="", help="w4: the rotated, quantized weights (GPTQ on the convert host)")
+    ap.add_argument("--precision", default="fp16", type=_precision, metavar="{fp16,w8}",
+                    help="fp16: the reference; w8: int8 weights per output channel, int8 activations per token")
+    ap.add_argument("--w4-weights", default="", help=argparse.SUPPRESS)  # (not offered yet)
     ap.add_argument("--no-rotate", action="store_true", help="w8 without the Hadamard rotations")
     ap.add_argument("--seed", type=int, default=0, help="the rotations' random signs")
     a = ap.parse_args(argv)

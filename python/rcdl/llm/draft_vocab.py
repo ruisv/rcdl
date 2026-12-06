@@ -138,6 +138,8 @@ def main(argv=None):
     path = os.path.join(a.model_dir, "model.json")
     manifest = json.load(open(path))
     manifest["draft_vocab"] = {"file": "draft_vocab.txt", "size": len(ids)}
+    from .convert import sha256
+    manifest.setdefault("files", {})["draft_vocab.txt"] = sha256(os.path.join(a.model_dir, "draft_vocab.txt"))
     with open(path, "w") as f:
         json.dump(manifest, f, indent=1, ensure_ascii=False)
     print(f"{a.model_dir}: draft vocabulary of {len(ids)} tokens", file=sys.stderr)

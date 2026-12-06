@@ -12,6 +12,7 @@
 #
 #   scripts/fetch_models.sh                       # stage everything available
 #   scripts/fetch_models.sh yolov8n_rk3588.rknn   # only the files named
+#   scripts/fetch_models.sh qwen3.5-0.8b-w8       # a directory: all its files
 #   scripts/fetch_models.sh --list                # show the registry
 set -euo pipefail
 
@@ -371,6 +372,17 @@ REGISTRY=(
   # exp/cos/sin and the inverse STFT run on the CPU.
   "vocos_16k_t256_fp16_rk3588.rknn|hf|ruisv/rcdl-vocos|c59eb3d008514ccfab1d05b303095fa322795977694766cd7bd0965c3e512a98"
   "vocos_16k_t256_fp16_rk3588.rnpu|hf|ruisv/rcdl-vocos|40951ca8f98de3c73b694cd165a31d8be30c1be131d7970cfe49c7b560267ee6"
+  # Qwen3.5-0.8B, a language-model directory (rcdl.llm.load("models/qwen3.5-0.8b-w8")):
+  # python -m rcdl.llm.convert --precision w8, then draft_vocab, then the vision encoder
+  # (rcdl.llm.vision export, scripts/rnpu --precision fp16 --sample, attach). model.json holds
+  # every other file's SHA-256 too.
+  "qwen3.5-0.8b-w8/model.json|hf|ruisv/rcdl-qwen3.5|63efb5b2ad9660020fde245567e93f5d4c0790749ce5828b1810ed1f56f0649a"
+  "qwen3.5-0.8b-w8/weights.safetensors|hf|ruisv/rcdl-qwen3.5|0ea868ca9fe20528f1e3448fd891fbbb31e580eaa78a0a8bd7cd79d939904f1d"
+  "qwen3.5-0.8b-w8/tokenizer.json|hf|ruisv/rcdl-qwen3.5|5f9e4d4901a92b997e463c1f46055088b6cca5ca61a6522d1b9f64c4bb81cb42"
+  "qwen3.5-0.8b-w8/tokenizer_config.json|hf|ruisv/rcdl-qwen3.5|49e2b6e395f959f077f1e992b338919c0d4a9732fc6e613995e06557f843500c"
+  "qwen3.5-0.8b-w8/draft_vocab.txt|hf|ruisv/rcdl-qwen3.5|087c6666d0a35770cfc9982eebda0883423f5be9e171f6fb078e193c45b167bc"
+  "qwen3.5-0.8b-w8/vision_576.rnpu|hf|ruisv/rcdl-qwen3.5|cc0f5e81f20e450068219209510ff4b6df3c1f802840bcb94e35c0b82e71ce9c"
+  "qwen3.5-0.8b-w8/vision_576.npz|hf|ruisv/rcdl-qwen3.5|d20c42fc63c1a9f53e03c84faa1a88693574899c36d5ad6f0365dc83f1f177e3"
 )
 
 if [ "${1:-}" = "--list" ]; then
@@ -378,12 +390,16 @@ if [ "${1:-}" = "--list" ]; then
   exit 0
 fi
 
-# Positional arguments narrow the run to the files named. (A plain string, not
-# an associative array: macOS still ships bash 3.2.)
+# Positional arguments narrow the run to the files named, or to a directory's
+# files (a language model's). (A plain string, not an associative array: macOS
+# still ships bash 3.2.)
 WANT=" $* "
+known() {  # a name in the registry, or the directory of some
+  printf '%s\n' "${REGISTRY[@]}" | cut -d'|' -f1 | grep -qxF -- "$1" && return 0
+  printf '%s\n' "${REGISTRY[@]}" | cut -d'|' -f1 | grep '/' | cut -d/ -f1 | grep -qxF -- "${1%/}"
+}
 for a in "$@"; do
-  printf '%s\n' "${REGISTRY[@]}" | cut -d'|' -f1 | grep -qxF -- "${a}" \
-    || { echo "not in the registry: ${a} (see --list)" >&2; exit 2; }
+  known "${a}" || { echo "not in the registry: ${a} (see --list)" >&2; exit 2; }
 done
 
 sha256_of() {
@@ -401,8 +417,12 @@ HF="${HF_ENDPOINT:-https://huggingface.co}"
 missing=0
 for entry in "${REGISTRY[@]}"; do
   IFS='|' read -r name kind rel sha <<<"${entry}"
-  if [ "$#" -gt 0 ] && [[ "${WANT}" != *" ${name} "* ]]; then continue; fi
+  if [ "$#" -gt 0 ] && [[ "${WANT}" != *" ${name} "* ]] && \
+     { [[ "${name}" != */* ]] || [[ "${WANT}" != *" ${name%%/*} "* && "${WANT}" != *" ${name%%/*}/ "* ]]; }; then
+    continue
+  fi
   out="${DEST}/${name}"
+  mkdir -p "$(dirname "${out}")"   # (a language model's files go in its directory)
   if [ -s "${out}" ]; then
     if [ "${kind}" = hf ] && [ "$(sha256_of "${out}")" != "${sha}" ]; then
       echo "STALE  ${name}  — differs from the published build; delete it to refetch"

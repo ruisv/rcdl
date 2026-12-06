@@ -2,7 +2,7 @@
 """An OpenAI-compatible HTTP server for a converted model (Python standard library only).
 
     python -m rcdl.llm.serve MODEL_DIR [--host 0.0.0.0] [--port 8000] [--api-key KEY]
-                                       [--max-context 4096]
+                                       [--max-context 8192]
 
 Endpoints: GET /health, GET /v1/models, POST /v1/chat/completions (streaming with
 "stream": true; thinking with "enable_thinking": true or chat_template_kwargs; tools, returned as
@@ -13,7 +13,9 @@ next turn reuses the context the model already holds; the last --prefix-cache co
 or several that take turns, do not feed it again.
 
 Request fields: messages / prompt, max_tokens (or max_completion_tokens), temperature, top_p,
-top_k, min_p, repetition_penalty, seed, stop (a string or a list), stream, tools.
+top_k, min_p, repetition_penalty, presence_penalty, frequency_penalty, logit_bias, seed, stop (a
+string or a list), stream (with stream_options.include_usage), tools. Refused: n > 1, logprobs,
+a response_format other than text.
 """
 from __future__ import annotations
 
@@ -36,13 +38,50 @@ LOCK = threading.Lock()
 
 
 def _sampling(body: dict) -> dict:
+    if int(body.get("n") or 1) != 1:
+        raise ValueError("n: one choice per request")
+    if body.get("logprobs") or body.get("top_logprobs"):
+        raise ValueError("logprobs are not supported")
+    fmt = body.get("response_format")
+    if fmt and (not isinstance(fmt, dict) or fmt.get("type", "text") != "text"):
+        raise ValueError("response_format: only text")
     out = {"max_new_tokens": int(body.get("max_completion_tokens") or body.get("max_tokens") or 512)}
-    for key, name in (("temperature", "temperature"), ("top_p", "top_p"), ("top_k", "top_k"), ("min_p", "min_p"),
-                      ("repetition_penalty", "repetition_penalty"), ("seed", "seed")):
+    for key, kind in (("temperature", float), ("top_p", float), ("top_k", int), ("min_p", float),
+                      ("repetition_penalty", float), ("presence_penalty", float), ("frequency_penalty", float),
+                      ("seed", int)):
         if body.get(key) is not None:
-            out[name] = body[key]
+            try:
+                out[key] = kind(body[key])
+            except (TypeError, ValueError):
+                raise ValueError(f"{key}: not a number") from None
+    bias = body.get("logit_bias")
+    if bias:
+        if not isinstance(bias, dict):
+            raise ValueError("logit_bias: an object of token ids and values")
+        vocab = MODEL.native.vocab
+        try:
+            out["logit_bias"] = {int(k): float(v) for k, v in bias.items()}
+        except (TypeError, ValueError):
+            raise ValueError("logit_bias: an object of token ids and values") from None
+        if any(not 0 <= k < vocab for k in out["logit_bias"]):
+            raise ValueError(f"logit_bias: a token id outside the vocabulary (0..{vocab - 1})")
     out.setdefault("temperature", 0.0)
     return out
+
+
+def _fit(sampling: dict, body: dict, prompt_tokens: int) -> None:
+    """The reply's room in the context: max_tokens when it fits, else an error; without max_tokens,
+    up to 512 tokens or what is left."""
+    room = MODEL.native.max_context - prompt_tokens
+    if room < 1:
+        raise ValueError(f"the prompt ({prompt_tokens} tokens) does not fit the context "
+                         f"({MODEL.native.max_context})")
+    if body.get("max_completion_tokens") or body.get("max_tokens"):
+        if sampling["max_new_tokens"] > room:
+            raise ValueError(f"the prompt ({prompt_tokens} tokens) and max_tokens ({sampling['max_new_tokens']}) "
+                             f"exceed the context ({MODEL.native.max_context})")
+    else:
+        sampling["max_new_tokens"] = min(sampling["max_new_tokens"], room)
 
 
 def _stops(body: dict) -> list:
@@ -77,6 +116,11 @@ class _StopText:
     def flush(self) -> str:
         out, self.buf = self.buf, ""
         return out
+
+
+def _include_usage(body: dict) -> bool:
+    opts = body.get("stream_options")
+    return isinstance(opts, dict) and bool(opts.get("include_usage"))
 
 
 def _usage(prompt_tokens: int, completion_tokens: int) -> dict:
@@ -128,10 +172,13 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError, json.JSONDecodeError):
             return self._error(400, "the body is not JSON")
         try:
+            # One request at a time, from its messages (images included) to the end of its reply.
             if self.path == "/v1/chat/completions":
-                return self._chat(body)
+                with LOCK:
+                    return self._chat(body)
             if self.path == "/v1/completions":
-                return self._completion(body)
+                with LOCK:
+                    return self._completion(body)
         except chatfmt.ChatError as e:
             return self._error(400, str(e))
         except ValueError as e:
@@ -139,9 +186,8 @@ class Handler(BaseHTTPRequestHandler):
         self._error(404, f"no route {self.path}")
 
     # ── shared ──────────────────────────────────────────────────────────────────────
-    def _run(self, ids: list, body: dict, on_text, stops: list, save_at: int = 0) -> tuple:
+    def _run(self, ids: list, sampling: dict, on_text, stops: list, save_at: int = 0) -> tuple:
         """Generates; on_text(piece) for each piece of text. Returns (tokens, finish_reason)."""
-        sampling = _sampling(body)
         st = _StopText(stops)
         n = [0]
 
@@ -151,19 +197,18 @@ class Handler(BaseHTTPRequestHandler):
                 yield t
 
         finish = "stop"
-        with LOCK:
-            for piece in MODEL._text(counted(MODEL.generate_ids(ids, save_at=save_at, **sampling))):
-                out = st.feed(piece)
-                if out:
-                    on_text(out)
-                if st.done:
-                    break
-            if not st.done:
-                rest = st.flush()
-                if rest:
-                    on_text(rest)
-                if n[0] >= sampling["max_new_tokens"]:
-                    finish = "length"
+        for piece in MODEL._text(counted(MODEL.generate_ids(ids, save_at=save_at, **sampling))):
+            out = st.feed(piece)
+            if out:
+                on_text(out)
+            if st.done:
+                break
+        if not st.done:
+            rest = st.flush()
+            if rest:
+                on_text(rest)
+            if n[0] >= sampling["max_new_tokens"]:
+                finish = "length"
         return n[0], finish
 
     def _sse_start(self):
@@ -181,13 +226,13 @@ class Handler(BaseHTTPRequestHandler):
 
     # ── /v1/chat/completions ────────────────────────────────────────────────────────
     def _chat(self, body: dict):
+        sampling = _sampling(body)  # (its errors before a stream starts)
         messages = body.get("messages")
         tools = body.get("tools") or None
         kw = body.get("chat_template_kwargs") or {}
         thinking = bool(body.get("enable_thinking", kw.get("enable_thinking", False)))
         ids = MODEL.chat_ids(messages, enable_thinking=thinking, tools=tools)  # (images: data: URLs)
-        if len(ids) >= MODEL.native.max_context:
-            raise ValueError(f"the conversation ({len(ids)} tokens) does not fit the context")
+        _fit(sampling, body, len(ids))
         cid, created = "chatcmpl-" + uuid.uuid4().hex[:24], int(time.time())
         rs = MODEL.chat_format.reply_stream(enable_thinking=thinking, tools=tools)
         save_at = MODEL.system_length(messages, ids, tools=tools)
@@ -206,7 +251,7 @@ class Handler(BaseHTTPRequestHandler):
                     if text:
                         self._sse(chunk({"reasoning_content" if kind == "reasoning" else "content": text}))
 
-            n, finish = self._run(ids, body, on_text, _stops(body), save_at)
+            n, finish = self._run(ids, sampling, on_text, _stops(body), save_at)
             for kind, text in rs.finish():
                 if text:
                     self._sse(chunk({"reasoning_content" if kind == "reasoning" else "content": text}))
@@ -214,10 +259,13 @@ class Handler(BaseHTTPRequestHandler):
                 self._sse(chunk({"tool_calls": [dict(c, index=i) for i, c in enumerate(rs.tool_calls)]}))
                 finish = "tool_calls"
             self._sse(chunk({}, finish))
+            if _include_usage(body):
+                self._sse({"id": cid, "object": "chat.completion.chunk", "created": created, "model": NAME,
+                           "choices": [], "usage": _usage(len(ids), n)})
             self._sse(b"[DONE]")
             return
         parts = []
-        n, finish = self._run(ids, body, parts.append, _stops(body), save_at)
+        n, finish = self._run(ids, sampling, parts.append, _stops(body), save_at)
         msg = MODEL.chat_format.parse_reply("".join(parts), enable_thinking=thinking, tools=tools)
         if msg.get("tool_calls"):
             finish = "tool_calls"
@@ -227,22 +275,27 @@ class Handler(BaseHTTPRequestHandler):
 
     # ── /v1/completions ─────────────────────────────────────────────────────────────
     def _completion(self, body: dict):
+        sampling = _sampling(body)
         prompt = body.get("prompt")
         if not isinstance(prompt, str):
             raise ValueError("prompt must be a string")
         ids = MODEL.encode(prompt)
+        _fit(sampling, body, len(ids))
         cid, created = "cmpl-" + uuid.uuid4().hex[:24], int(time.time())
         if body.get("stream"):
             self._sse_start()
-            n, finish = self._run(ids, body, lambda t: self._sse(
+            n, finish = self._run(ids, sampling, lambda t: self._sse(
                 {"id": cid, "object": "text_completion", "created": created, "model": NAME,
                  "choices": [{"index": 0, "text": t, "finish_reason": None}]}), _stops(body))
             self._sse({"id": cid, "object": "text_completion", "created": created, "model": NAME,
                        "choices": [{"index": 0, "text": "", "finish_reason": finish}]})
+            if _include_usage(body):
+                self._sse({"id": cid, "object": "text_completion", "created": created, "model": NAME,
+                           "choices": [], "usage": _usage(len(ids), n)})
             self._sse(b"[DONE]")
             return
         parts = []
-        n, finish = self._run(ids, body, parts.append, _stops(body))
+        n, finish = self._run(ids, sampling, parts.append, _stops(body))
         self._json(200, {"id": cid, "object": "text_completion", "created": created, "model": NAME,
                          "choices": [{"index": 0, "text": "".join(parts), "finish_reason": finish}],
                          "usage": _usage(len(ids), n)})
@@ -255,7 +308,7 @@ def main(argv=None):
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--api-key", default=os.environ.get("RCDL_LLM_API_KEY"))
-    ap.add_argument("--max-context", type=int, default=4096)
+    ap.add_argument("--max-context", type=int, default=8192)
     ap.add_argument("--prefix-cache", type=int, default=8, help="contexts kept to continue from (0: none)")
     ap.add_argument("--name", default=None, help="the model id to report (default: the directory's name)")
     a = ap.parse_args(argv)

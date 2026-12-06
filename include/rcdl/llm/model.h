@@ -22,7 +22,7 @@ class Sampler;
 
 struct LoadOptions {
   /// Tokens the context (the attention layers' key / value cache) holds.
-  int max_context = 4096;
+  int max_context = 8192;
   /// Tokens per NPU pass when a prompt is fed: the linear layers read their
   /// weights once per block of this many tokens.
   int prefill_chunk = 64;

@@ -1,18 +1,22 @@
 """rcdl.llm on the board: a converted Qwen3.5-0.8B (fp16) against Hugging Face's float32 model.
 
-Needs the model directory (python -m rcdl.llm.convert) in RCDL_LLM_MODEL; skips without it.
+Needs the model directory in RCDL_LLM_MODEL (python -m rcdl.llm.convert), or the published one in
+models/qwen3.5-0.8b-w8 (scripts/fetch_models.sh); skips without it.
 With another precision (w8) the tests against float32's tokens skip, and the others compare
 with the model's own token-by-token greedy instead.
 The expected tokens below come from transformers' Qwen3_5ForCausalLM in float32 on the same
 prompt (chat template, thinking off, greedy); the smallest top-2 logit margin over these 32
 steps is 0.077, several times the engine's logit error against that model (about 0.01).
 """
+import json
 import os
 
 import numpy as np
 import pytest
 
-MODEL = os.environ.get("RCDL_LLM_MODEL", "")
+MODEL = os.environ.get("RCDL_LLM_MODEL") or os.path.join(
+    os.environ.get("RCDL_MODELS", os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "models")),
+    "qwen3.5-0.8b-w8")
 
 PROMPT = ("Write a Python function that returns the n-th Fibonacci number iteratively, with a "
           "docstring and two doctests.")
@@ -36,6 +40,11 @@ def _fp16(llm):
 
 
 _OWN = {}
+
+WEATHER = [{"type": "function", "function": {
+    "name": "get_weather", "description": "Get the current weather in a city",
+    "parameters": {"type": "object", "properties": {"city": {"type": "string", "description": "The city"}},
+                   "required": ["city"]}}}]
 
 
 def _expected(llm):
@@ -131,6 +140,44 @@ def test_speculative_decoding_gives_the_same_tokens(llm):
     m.reset()
 
 
+def test_penalties_are_applied_as_openai_defines_them(llm):
+    """Greedy with presence and frequency penalties: the argmax of the logits less the presence
+    penalty once and the frequency penalty per occurrence, for every token the reply already has
+    (speculative steps included)."""
+    pres, freq = 4.0, 2.0  # (large enough to change this reply; exact in float32)
+    m = llm.native
+    m.reset()
+    logits = m.feed(PROMPT_IDS)
+    counts, ref = {}, []
+    while len(ref) < 24:
+        adj = np.asarray(logits, dtype=np.float64).copy()
+        for t, c in counts.items():
+            adj[t] -= c * freq + pres
+        ref.append(int(np.argmax(adj)))
+        counts[ref[-1]] = counts.get(ref[-1], 0) + 1
+        logits = m.feed([ref[-1]])
+    m.reset()
+    llm.reset()
+    got = list(llm.generate_ids(PROMPT_IDS, max_new_tokens=24, presence_penalty=pres, frequency_penalty=freq,
+                                stop_ids=[]))
+    llm.reset()
+    assert got == ref
+    assert got != _expected(llm)[:24]  # (the penalties changed the reply)
+
+
+def test_logit_bias_bans_or_forces_a_token(llm):
+    exp = _expected(llm)
+    llm.reset()
+    banned = list(llm.generate_ids(PROMPT_IDS, max_new_tokens=1, logit_bias={exp[0]: -100}, stop_ids=[]))
+    llm.reset()
+    forced = list(llm.generate_ids(PROMPT_IDS, max_new_tokens=3, logit_bias={"13": 100}, stop_ids=[]))
+    llm.reset()
+    assert banned != [exp[0]]
+    assert forced == [13, 13, 13]
+    with pytest.raises(ValueError):
+        list(llm.generate_ids(PROMPT_IDS, max_new_tokens=1, logit_bias={llm.native.vocab: 1.0}))
+
+
 def test_a_saved_context_restores_exactly(llm):
     """save() / restore(): the logits, and the tokens after, as if the prefix had just been fed."""
     m = llm.native
@@ -151,6 +198,7 @@ def test_a_prompt_that_starts_with_a_saved_context_continues_from_it(llm):
     exp = _expected(llm)
     llm.reset()
     llm._saved.clear()
+    llm._system.clear()
     first = list(llm.generate_ids(PROMPT_IDS, max_new_tokens=8, stop_ids=[], save_at=20))
     assert first == exp[:8]
     # another conversation in between
@@ -165,27 +213,68 @@ def test_a_prompt_that_starts_with_a_saved_context_continues_from_it(llm):
     assert llm.native.timing().prefill_tokens <= 1  # from the save after the first reply
 
 
-BUS_GREEDY_32 = [1919, 369, 264, 5507, 8329, 9994, 4284, 303, 449, 15203, 6047, 11, 4222, 303, 264, 7277, 3177, 2574,
-                 279, 17120, 321, 76371, 13, 561, 5918, 38823, 264, 12655, 4299, 383, 264, 60466]
+def test_a_long_conversation_keeps_one_earlier_save_not_every_one(llm):
+    """Each save holds the key / value cache of all its positions: a conversation's earlier saves
+    are dropped but the closest, which a reply generated again resumes from."""
+    llm.reset()
+    llm._saved.clear()
+    llm._system.clear()
+    list(llm.generate_ids(PROMPT_IDS, max_new_tokens=4, stop_ids=[], save_at=20))
+    for _ in range(4):
+        before = tuple(llm._ctx)
+        ids = list(before) + [11, 12, 13]  # the next turn continues the context
+        list(llm.generate_ids(ids, max_new_tokens=4, stop_ids=[]))
+    assert sorted(len(k) for k in llm._saved) == [20, len(before), len(llm._ctx)]
+    llm.native.reset_timing()
+    list(llm.generate_ids(ids, max_new_tokens=4, stop_ids=[]))  # the last reply again
+    assert llm.native.timing().prefill_tokens == 3
 
 
-def test_an_image_is_described_as_the_float32_model_does(llm):
-    """The vision encoder on the NPU (rcdl.llm.vision attach) and the image's rows in the model:
-    bus.jpg resized to 384 x 384 (PIL bicubic), "Describe this image.", greedy. Hugging Face's
-    Qwen3_5ForConditionalGeneration in float32 on the same pixels gives these 32 tokens (smallest
-    top-2 logit margin 0.039)."""
+# Hugging Face's Qwen3_5ForConditionalGeneration in float32, greedy, on the same pixels (the
+# image resized as its processor's smart_resize sizes it, at most 576 patches): "Describe this
+# image." about bird.jpg (500 x 400 -> 416 x 320: 26 x 20 patches, padded to 576 in the encoder,
+# 130 rows; smallest top-2 logit margin over these tokens 0.196) and zidane.jpg (1280 x 720 ->
+# 512 x 288, 144 rows; 0.076).
+IMAGE_GREEDY_32 = {
+    "bird.jpg": (148, 130, [1919, 2099, 38823, 264, 91491, 11, 5629, 5918, 15963, 264, 3349, 1024, 263, 791, 2320, 383,
+                            279, 22371, 314, 264, 4757, 2272, 264, 2708, 11, 26646, 6105, 12515, 13, 271, 332, 1536]),
+    "zidane.jpg": (162, 144, [1919, 2099, 38823, 264, 8476, 321, 18324, 4299, 2261, 264, 8693, 2353, 11, 4222, 303, 264,
+                              23142, 9896, 440, 66956, 13, 271, 332, 25151, 64700, 198, 12, 1848, 279, 2047, 11, 264]),
+}
+
+
+@pytest.mark.parametrize("name", sorted(IMAGE_GREEDY_32))
+def test_an_image_is_described_as_the_float32_model_does(llm, name):
+    """The vision encoder on the NPU (rcdl.llm.vision attach) and the image's rows in the model,
+    the image at its own aspect ratio: the prompt's length and image rows, then 32 greedy tokens
+    the same as float32's."""
     if llm.vision is None:
         pytest.skip("the model has no vision encoder (python -m rcdl.llm.vision attach)")
     if not _fp16(llm):
         pytest.skip("float32's tokens are the fp16 model's")
     pytest.importorskip("PIL")
     import pathlib
-    img = pathlib.Path(__file__).resolve().parent.parent / "data" / "images" / "bus.jpg"
+    img = pathlib.Path(__file__).resolve().parent.parent / "data" / "images" / name
     msgs = [{"role": "user", "content": [{"type": "image", "image": str(img)},
                                          {"type": "text", "text": "Describe this image."}]}]
+    n, rows, want = IMAGE_GREEDY_32[name]
     ids = llm.chat_ids(msgs)
-    assert len(ids) == 162 and sum(t < 0 for t in ids) == 144
+    assert len(ids) == n and sum(t < 0 for t in ids) == rows
     llm.reset()
     out = list(llm.generate_ids(ids, max_new_tokens=32, stop_ids=[]))
-    assert out == BUS_GREEDY_32
+    assert out == want
     llm.reset()
+
+
+def test_a_tool_call_comes_back_parsed_and_its_result_is_answered(llm):
+    pytest.importorskip("tokenizers")
+    if not llm.chat_format.tool_format:
+        pytest.skip("this model has no tool-calling format")
+    msgs = [{"role": "user", "content": "What's the weather like in Beijing right now?"}]
+    reply = llm.chat_message(msgs, tools=WEATHER, max_new_tokens=64)
+    assert reply["content"] is None and len(reply["tool_calls"]) == 1
+    fn = reply["tool_calls"][0]["function"]
+    assert fn["name"] == "get_weather" and json.loads(fn["arguments"]) == {"city": "Beijing"}
+    msgs += [reply, {"role": "tool", "content": json.dumps({"weather": "sunny", "temperature_c": 23})}]
+    final = llm.chat_message(msgs, tools=WEATHER, max_new_tokens=64)
+    assert "tool_calls" not in final and "23" in final["content"]

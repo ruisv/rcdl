@@ -49,7 +49,7 @@ class Model:
     conversation with the same system prompt, continues from it.
     """
 
-    def __init__(self, path: str, *, max_context: int = 4096, prefill_chunk: int = 64, threads: int = 4,
+    def __init__(self, path: str, *, max_context: int = 8192, prefill_chunk: int = 64, threads: int = 4,
                  pin_threads: bool = True, all_logits: bool = False, speculative: bool = True,
                  prefix_cache: int = 4, npu_core: int = -1):
         self.path = path
@@ -65,6 +65,7 @@ class Model:
         self._ctx: list[int] = []  # the token ids the native context holds, in order
         self.prefix_cache = prefix_cache
         self._saved: "collections.OrderedDict[tuple, object]" = collections.OrderedDict()  # ids -> LlmState
+        self._system: set = set()  # the saved contexts that end with a system prompt
         # Images: in a prompt's ids an image is its rows' count of one negative id, made from its
         # pixels (so contexts with different images never match); its pixels and rows by that id.
         self._vision = None
@@ -114,7 +115,8 @@ class Model:
         return self._m.timing()
 
     # ── generation ────────────────────────────────────────────────────────────────────
-    def _sampler(self, temperature, top_k, top_p, min_p, repetition_penalty, seed):
+    def _sampler(self, temperature, top_k, top_p, min_p, repetition_penalty, presence_penalty,
+                 frequency_penalty, penalty_last_n, logit_bias, seed):
         n = _native()
         p = n.LlmSamplingParams()
         p.temperature = float(temperature)
@@ -122,22 +124,45 @@ class Model:
         p.top_p = float(top_p)
         p.min_p = float(min_p)
         p.repetition_penalty = float(repetition_penalty)
+        p.presence_penalty = float(presence_penalty)
+        p.frequency_penalty = float(frequency_penalty)
+        p.penalty_last_n = int(penalty_last_n)
+        if logit_bias:
+            vocab = self._m.vocab
+            bias = {}
+            for k, v in logit_bias.items():
+                i = int(k)
+                if not 0 <= i < vocab:
+                    raise ValueError(f"logit_bias: token id {i} is outside the vocabulary (0..{vocab - 1})")
+                bias[i] = min(100.0, max(-100.0, float(v)))
+            p.logit_bias = bias
         if seed is not None:
             p.seed = int(seed)
         return n.LlmSampler(p)
 
     # ── saved contexts ────────────────────────────────────────────────────────────────
-    def save_context(self) -> None:
-        """Keeps the context as it stands (the oldest saved one goes past prefix_cache)."""
+    def save_context(self, *, system: bool = False) -> None:
+        """Keeps the context as it stands (the oldest saved one goes past prefix_cache).
+
+        A saved context holds the key / value cache of all its positions, so a conversation's
+        earlier saves, each a start of the next, would add up to several copies of it. Of the
+        saved contexts this one continues, only the closest is kept (a reply generated again
+        resumes from it), besides those saved at the end of a system prompt (system=True)."""
         if self.prefix_cache <= 0 or not self._ctx:
             return
         key = tuple(self._ctx)
         if key in self._saved:
             self._saved.move_to_end(key)
             return
+        older = sorted((k for k in self._saved if len(k) < len(key) and k not in self._system
+                        and key[:len(k)] == k), key=len)
+        for k in older[:-1]:
+            del self._saved[k]
         self._saved[key] = self._m.save()
+        if system:
+            self._system.add(key)
         while len(self._saved) > self.prefix_cache:
-            self._saved.popitem(last=False)
+            self._system.discard(self._saved.popitem(last=False)[0])
 
     def _resume(self, ids: list) -> list:
         """Puts the context at the longest start of ids it holds or has saved; returns the rest."""
@@ -158,15 +183,23 @@ class Model:
 
     def generate_ids(self, prompt_ids: Sequence[int], *, max_new_tokens: int = 256, temperature: float = 0.0,
                      top_k: int = 0, top_p: float = 1.0, min_p: float = 0.0, repetition_penalty: float = 1.0,
-                     seed: Optional[int] = None, stop_ids: Optional[Sequence[int]] = None,
-                     save_at: int = 0) -> Iterator[int]:
-        """Yields generated token ids (a stop id ends it and is not yielded). save_at: also
-        save the context after the prompt's first save_at tokens (a system prompt)."""
+                     presence_penalty: float = 0.0, frequency_penalty: float = 0.0, penalty_last_n: int = -1,
+                     logit_bias: Optional[dict] = None, seed: Optional[int] = None,
+                     stop_ids: Optional[Sequence[int]] = None, save_at: int = 0) -> Iterator[int]:
+        """Yields generated token ids (a stop id ends it and is not yielded).
+
+        The penalties look at the tokens this call generates (the last penalty_last_n of them;
+        -1: all): repetition_penalty divides a positive logit of a token already generated
+        (multiplies a negative one), presence_penalty subtracts once from it and
+        frequency_penalty once per time it occurred, as OpenAI's do. logit_bias maps token ids to
+        values added to their logits (clamped to -100..100). save_at: also save the context after
+        the prompt's first save_at tokens (a system prompt)."""
         ids = list(prompt_ids)
         if not ids:
             raise ValueError("generate: an empty prompt")
         stops = set(self.stop_ids if stop_ids is None else stop_ids)
-        sampler = self._sampler(temperature, top_k, top_p, min_p, repetition_penalty, seed)
+        sampler = self._sampler(temperature, top_k, top_p, min_p, repetition_penalty, presence_penalty,
+                                frequency_penalty, penalty_last_n, logit_bias, seed)
         if len(ids) + max_new_tokens > self._m.max_context:
             raise ValueError(f"prompt ({len(ids)}) + max_new_tokens ({max_new_tokens}) exceed the context "
                              f"({self._m.max_context})")
@@ -175,7 +208,7 @@ class Model:
         if self.prefix_cache > 0 and 0 < cut < len(todo) and todo[cut - 1] >= 0 and todo[cut] >= 0:
             self._feed(todo[:cut])
             self._ctx.extend(todo[:cut])
-            self.save_context()
+            self.save_context(system=True)
             todo = todo[cut:]
         nxt = self._feed(todo, sampler)
         self._ctx.extend(todo)
@@ -200,17 +233,19 @@ class Model:
                 v = self.vision
                 if v is None or ids[i] not in self._images:
                     raise ValueError("negative ids stand for images given in chat messages")
-                while j < n and ids[j] == ids[i] and j - i < v.tokens:
+                rgb = self._images[ids[i]]
+                count = v.tokens(rgb.shape)
+                while j < n and ids[j] == ids[i] and j - i < count:
                     j += 1
-                if j - i != v.tokens:
+                if j - i != count:
                     raise ValueError("an image's rows are fed whole")
                 rows = self._rows.get(ids[i])
                 if rows is None:
-                    rows = v.embed(self._images[ids[i]])
+                    rows = v.embed(rgb)
                     self._rows[ids[i]] = rows
                     while len(self._rows) > 8:
                         self._rows.popitem(last=False)
-                self._m.feed_embeddings(rows, v.positions(self._m.rope_position), v.image_token)
+                self._m.feed_embeddings(rows, v.positions(rgb.shape, self._m.rope_position), v.image_token)
             i = j
         return self._m.sample(sampler) if sampler is not None else None
 
@@ -287,8 +322,8 @@ class Model:
         return len(sys_ids) if list(ids[:len(sys_ids)]) == sys_ids else 0
 
     def _image(self, part: dict):
-        """An image content part -> the encoder's input image (size x size RGB uint8)."""
-        from .vision import load_image
+        """An image content part -> the encoder's view of it (Vision.prepare: RGB uint8, resized
+        with its aspect ratio kept)."""
         img = part.get("image")
         if img is None and isinstance(part.get("image_url"), (dict, str)):
             url = part["image_url"]["url"] if isinstance(part["image_url"], dict) else part["image_url"]
@@ -301,7 +336,7 @@ class Model:
                 img = url[len("file://"):] if url.startswith("file://") else url
         if img is None:
             raise _chatfmt.ChatError("an image part needs 'image' or 'image_url'")
-        return load_image(img, self.vision.size)
+        return self.vision.prepare(img)
 
     def chat_ids(self, messages: list, *, enable_thinking: bool = False, tools: Optional[list] = None) -> list:
         """A chat prompt's token ids, an image's rows standing as negative ids (see _feed)."""
@@ -335,28 +370,35 @@ class Model:
                 continue
             rgb = images[k]
             k += 1
-            key = -1 - int.from_bytes(hashlib.sha1(rgb.tobytes()).digest()[:4], "little") % (1 << 30)
+            digest = hashlib.sha1(repr(rgb.shape).encode() + rgb.tobytes()).digest()
+            key = -1 - int.from_bytes(digest[:4], "little") % (1 << 30)
             self._images[key] = rgb
             self._images.move_to_end(key)
             while len(self._images) > 16:
                 self._images.popitem(last=False)
-            out += [key] * v.tokens
+            out += [key] * v.tokens(rgb.shape)
         return out
 
-    def stream_chat(self, messages: list, *, enable_thinking: bool = False, **kw) -> Iterator[str]:
-        """The reply's text as it is generated (thinking included when enabled)."""
-        ids = self.chat_ids(messages, enable_thinking=enable_thinking)
-        kw.setdefault("save_at", self.system_length(messages, ids))
+    def stream_chat(self, messages: list, *, enable_thinking: bool = False, tools: Optional[list] = None,
+                    **kw) -> Iterator[str]:
+        """The reply's raw text as it is generated (thinking and tool calls included, in the
+        model's own syntax: chat_message parses them). tools: OpenAI-style function tools."""
+        ids = self.chat_ids(messages, enable_thinking=enable_thinking, tools=tools)
+        kw.setdefault("save_at", self.system_length(messages, ids, tools=tools))
         return self._text(self.generate_ids(ids, **kw))
 
-    def chat(self, messages: list, *, enable_thinking: bool = False, **kw) -> str:
-        """The reply's content (a thinking block, when enabled, is left out: chat_message has it)."""
-        return self.chat_message(messages, enable_thinking=enable_thinking, **kw).get("content") or ""
+    def chat(self, messages: list, *, enable_thinking: bool = False, tools: Optional[list] = None, **kw) -> str:
+        """The reply's content (a thinking block, when enabled, is left out: chat_message has it,
+        and the tool calls)."""
+        return self.chat_message(messages, enable_thinking=enable_thinking, tools=tools, **kw).get("content") or ""
 
-    def chat_message(self, messages: list, *, enable_thinking: bool = False, **kw) -> dict:
-        """The reply as an OpenAI-style assistant message (content, reasoning_content)."""
-        text = "".join(self.stream_chat(messages, enable_thinking=enable_thinking, **kw))
-        return self.chat_format.parse_reply(text, enable_thinking=enable_thinking)
+    def chat_message(self, messages: list, *, enable_thinking: bool = False, tools: Optional[list] = None,
+                     **kw) -> dict:
+        """The reply as an OpenAI-style assistant message: role, content, and reasoning_content
+        (thinking on) or tool_calls (when the model calls one of `tools`) when present. Append it
+        to the messages as it is to continue the conversation."""
+        text = "".join(self.stream_chat(messages, enable_thinking=enable_thinking, tools=tools, **kw))
+        return self.chat_format.parse_reply(text, enable_thinking=enable_thinking, tools=tools)
 
     # ── evaluation ────────────────────────────────────────────────────────────────────
     def perplexity(self, ids: Sequence[int], *, start: Optional[int] = None) -> float:
@@ -383,7 +425,7 @@ class Model:
 
 
 def load(path: str, **kw) -> Model:
-    """A converted model directory -> Model. Keywords: max_context (4096), prefill_chunk (64),
+    """A converted model directory -> Model. Keywords: max_context (8192), prefill_chunk (64),
     threads (4), pin_threads (True), all_logits (False), speculative (True: decode with the model's
     multi-token-prediction layer when it has one; the same tokens, faster), prefix_cache (4: the
     contexts kept to continue from), npu_core (-1: all three NPU cores; 0, 1 or 2: that one only,

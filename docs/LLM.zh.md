@@ -2,29 +2,528 @@
 
 [English](LLM.md)
 
-RCDL 用自研 NPU 栈在 RK3588 的 NPU 上运行大语言模型，不需要 librknnrt，也不需要 rkllm。
-第一个模型族是 **Qwen3.5**（文本），由 Gated DeltaNet 层和门控注意力层混合组成；已验证的是 Qwen3.5-0.8B 和 2B。
-稠密的 **Qwen3** 模型（只有注意力层）在同一个引擎上运行，已验证 Qwen3-0.6B。Qwen3.5 也能读**图像**：它的视觉编码器同样在 NPU 上运行。
+RCDL 用自研 NPU 栈在 RK3588 的 NPU 上运行大语言模型，不需要 librknnrt，也不需要 rkllm。模型是 **Qwen3.5-0.8B**，提供下载即用的
+`w8`（在 NPU 上以 int8 运行）。它能用中文、英文等语言对话，能看**图像**，能调用**工具**，也能先思考再回答。它还用自带的多 token
+预测层起草 token，让回复更快：在 RK3588S 上每秒 38 个 token。
 
-- [各部分在哪里运行](#各部分在哪里运行)
-- [投机解码](#投机解码)
-- [转换模型](#转换模型)
-- [Python](#python)
-- [C++ 与命令行工具](#c-与命令行工具)
+- [快速上手](#快速上手)
+- [Python](#python)：[多轮对话](#多轮对话)、[流式输出](#流式输出)、[采样](#采样)、[思考模式](#思考模式)、[工具调用](#工具调用)、
+  [图像](#图像)、[上下文](#上下文)、[参考](#参考)
 - [OpenAI 兼容服务](#openai-兼容服务)
 - [接入语音助手](#接入语音助手)
-- [图像](#图像)
+- [C++ 与命令行工具](#c-与命令行工具)
 - [与视觉模型共用 NPU](#与视觉模型共用-npu)
+- [常见问题](#常见问题)
+- [工作原理](#工作原理)
+- [自己制作模型](#自己制作模型)
 - [精度](#精度)
 - [速度](#速度)
 - [限制](#限制)
 
-## 各部分在哪里运行
+## 快速上手
 
-所有线性层都在 NPU 上运行，三个核一起用：每个 Gated DeltaNet 层和注意力层的输入、输出投影，MLP，以及词表输出头。
-其余部分由 CPU 的四个大核以 float32 完成：各个 norm 和残差流、Gated DeltaNet 的因果卷积和它的递推状态、
-在 float16 键值缓存上的注意力，以及 SwiGLU 的乘积。prompt 按块喂入（默认每块 64 个 token），
-所以 NPU 每块只读一次各层权重；生成时每个 token 读一遍全部权重。
+**需要准备：**
+
+- 一块运行 aarch64 Linux 的 RK3588 或 RK3588S 板子；
+- 瑞芯微 BSP 内核里的 NPU 驱动（RKNPU 0.9.x，会提供一个 `/dev/dri/renderD*` 设备节点）；
+- 当前用户在 `video` 和 `render` 组里；
+- 约 2.5 GB 空闲内存、1 GB 磁盘空间。
+
+详见 [INSTALL.md](INSTALL.md)。
+
+1. 安装 RCDL，以及语言模型要用到的包：`tokenizers` 用于文本，`pillow` 用于图像，`huggingface_hub` 用于下载。
+
+   ```bash
+   conda create -n rcdl -c https://mirrors.ruis.ai/conda -c conda-forge rcdl tokenizers pillow huggingface_hub
+   conda activate rcdl
+   ```
+
+2. 下载模型（950 MB）。国内网络可以先 `export HF_ENDPOINT=https://hf-mirror.com`。
+
+   ```bash
+   hf download ruisv/rcdl-qwen3.5 --include "qwen3.5-0.8b-w8/*" --local-dir .
+   ```
+
+   在本仓库的源码目录里，`scripts/fetch_models.sh qwen3.5-0.8b-w8` 会把它下载到 `models/qwen3.5-0.8b-w8`，并逐个校验文件的 SHA-256。
+
+3. 和它对话：
+
+   ```python
+   import rcdl.llm
+
+   m = rcdl.llm.load("qwen3.5-0.8b-w8")        # 约 7 秒
+   print(m.chat([{"role": "user", "content": "用两句话介绍一下长江。"}]))
+   ```
+
+4. 或者以 OpenAI 的接口提供给其他程序：
+
+   ```bash
+   python -m rcdl.llm.serve qwen3.5-0.8b-w8 --port 8000
+   ```
+
+   ```bash
+   curl http://127.0.0.1:8000/v1/chat/completions -H "Content-Type: application/json" \
+        -d '{"messages": [{"role": "user", "content": "你好，你是谁？"}]}'
+   ```
+
+## Python
+
+### 多轮对话
+
+`chat_message` 以 OpenAI 格式的消息返回回复。要接着对话，把回复追加到消息列表里，再追加下一个问题：
+
+```python
+import rcdl.llm
+
+m = rcdl.llm.load("qwen3.5-0.8b-w8")
+messages = [{"role": "system", "content": "你是一个乐于助人的助手，回答要简短。"}]
+while True:
+    messages.append({"role": "user", "content": input("> ")})
+    reply = m.chat_message(messages)       # {"role": "assistant", "content": "..."}
+    messages.append(reply)
+    print(reply["content"])
+```
+
+模型在两次调用之间保留上下文，所以每一轮只喂入新增的那条消息（见[上下文](#上下文)）。`chat(messages)` 只返回回复的文本。
+
+### 流式输出
+
+`stream_chat` 在模型写出回复的同时逐段返回文本：
+
+```python
+for piece in m.stream_chat(messages, max_new_tokens=512):
+    print(piece, end="", flush=True)
+```
+
+回复在模型输出轮次结束的 token 时结束，或在写满 `max_new_tokens` 个 token 后结束（默认 256）。回答较长时调大 `max_new_tokens`。
+开启思考或提供了工具时，流式输出的是原始文本，思考内容和工具调用以模型自己的标记出现；`chat_message` 会把它们拆开。
+
+### 采样
+
+默认是 greedy：每一步都取模型认为最可能的 token，所以同一个问题每次得到相同的回复。采样能让文字更多样、更自然。下面是 Qwen 对这个模型建议的参数：
+
+| | `temperature` | `top_p` | `top_k` | `presence_penalty` |
+|---|---:|---:|---:|---:|
+| 文字，不思考 | 1.0 | 1.0 | 20 | 2.0 |
+| 图像，不思考 | 0.7 | 0.8 | 20 | 1.5 |
+| 思考 | 1.0 | 0.95 | 20 | 1.5 |
+
+```python
+TEXT = dict(temperature=1.0, top_p=1.0, top_k=20, presence_penalty=2.0)
+print(m.chat(messages, max_new_tokens=512, **TEXT))
+```
+
+`chat`、`chat_message`、`stream_chat`、`generate` 和 `stream` 都接受这些参数：
+
+| 参数 | 默认值 | 作用 |
+|---|---|---|
+| `max_new_tokens` | 256 | 回复最多多少个 token |
+| `temperature` | 0 | 0 为 greedy；越大回复越多样 |
+| `top_k` | 0（关闭） | 只在最可能的 k 个 token 里采样 |
+| `top_p` | 1.0（关闭） | 只在概率累计到 p 的那些最可能的 token 里采样 |
+| `min_p` | 0（关闭） | 去掉概率低于「min_p × 最可能 token 的概率」的 token |
+| `presence_penalty` | 0 | 回复中已出现过的 token，其 logit 减去这个值一次（与 OpenAI 的定义相同） |
+| `frequency_penalty` | 0 | 回复中的 token 每出现一次，其 logit 就减去一次这个值（与 OpenAI 的定义相同） |
+| `repetition_penalty` | 1.0 | 回复中已出现过的 token，正的 logit 除以它，负的乘以它 |
+| `penalty_last_n` | −1 | 惩罚项只统计回复的最后 n 个 token；−1 统计全部 |
+| `logit_bias` | 无 | `{token id: 值}`，加到这些 token 的 logit 上：−100 禁止该 token，100 强制它 |
+| `seed` | 每次随机 | 相同的 seed 得到相同的采样结果 |
+| `stop_ids` | 模型的结束 token | 遇到这些 token id 时结束回复 |
+
+惩罚项统计的是正在生成的这段回复里的 token，不包括 prompt。要查看 token id，用 `m.encode("文本")`；`m.decode(ids)` 把 id 转回文本。
+
+### 思考模式
+
+`enable_thinking=True` 时模型先推理再回答。`chat_message` 把推理过程和答案分开返回：
+
+```python
+m = rcdl.llm.load("qwen3.5-0.8b-w8", max_context=16384)
+reply = m.chat_message([{"role": "user", "content": "91 是质数吗？"}],
+                       enable_thinking=True, max_new_tokens=12000,
+                       temperature=1.0, top_p=0.95, top_k=20, presence_penalty=1.5)
+print(reply["reasoning_content"])     # 推理过程
+print(reply["content"])               # 答案
+```
+
+推理过程很长。用 Qwen 建议的参数（每题采样一次），整段回复的长度：
+
+| 问题 | token 数 | 耗时 |
+|---|---:|---:|
+| 「Is 91 a prime number?」 | 1,056 | 30 秒 |
+| 「What is 17 * 23?」 | 1,438 | 40 秒 |
+| 同样两个问题用中文问 | 2,961 和 3,756 | 1.5 和 2 分钟 |
+| 两道中文应用题 | 约 6,200 | 3.5 分钟 |
+| 「Write a haiku about autumn.」 | 9,545 | 6 分钟 |
+
+所以思考模式的回复要给 8,000 到 12,000 个 token 的 `max_new_tokens`，上下文也要大到能装下它，比如上面的 `max_context=16384`
+（见[上下文](#上下文)）。如果回复在模型还在推理时就被截断，
+它的 `content` 为空。请像上面那样用 Qwen 建议的思考参数采样：greedy 的思考容易绕圈子，上面这个问题用 greedy 问，想了 3,000 个 token 还没想完。
+思考模式默认关闭。
+
+### 工具调用
+
+以 OpenAI 格式的工具把函数提供给模型。模型决定调用某个函数时，`chat_message` 在 `tool_calls` 里返回这些调用。执行它们，把每个结果作为
+`tool` 消息追加进去，再让模型给出回答：
+
+```python
+import json
+
+tools = [{"type": "function", "function": {
+    "name": "get_weather",
+    "description": "查询一个城市当前的天气",
+    "parameters": {"type": "object",
+                   "properties": {"city": {"type": "string", "description": "城市，例如北京"}},
+                   "required": ["city"]}}}]
+
+def get_weather(city):                       # 换成你自己的实现；这里只是示意
+    return {"city": city, "weather": "晴", "temperature_c": 23}
+
+functions = {"get_weather": get_weather}
+messages = [{"role": "user", "content": "北京现在天气怎么样？"}]
+reply = m.chat_message(messages, tools=tools)
+for _ in range(5):                           # 最多五轮调用
+    if not reply.get("tool_calls"):
+        break
+    messages.append(reply)
+    for call in reply["tool_calls"]:
+        args = json.loads(call["function"]["arguments"])        # {"city": "北京"}
+        result = functions[call["function"]["name"]](**args)
+        messages.append({"role": "tool", "content": json.dumps(result, ensure_ascii=False)})
+    reply = m.chat_message(messages, tools=tools)
+print(reply["content"])
+```
+
+这么小的模型很容易调用工具：只提供天气工具时让它讲个笑话，它也调用了 `get_weather`。用系统提示说明什么时候该用工具会有帮助。
+加上下面这条后，模型就直接讲了笑话：
+
+```python
+{"role": "system", "content": "只在用户的请求需要工具提供的信息时才调用工具，否则直接回答。"}
+```
+
+即便如此，执行之前也要检查调用的函数名和参数。
+
+### 图像
+
+图像作为内容部分放进消息里。这个部分可以是文件路径、PIL 图像，或 HxWx3 的 uint8 RGB 数组：
+
+```python
+IMAGE = dict(temperature=0.7, top_p=0.8, top_k=20, presence_penalty=1.5)
+print(m.chat([{"role": "user", "content": [
+    {"type": "image", "image": "photo.jpg"},
+    {"type": "text", "text": "描述这张图片。"}]}], max_new_tokens=256, **IMAGE))
+```
+
+- **多张图像：**放在同一条消息里，或者分几条消息给出。
+- **也支持 OpenAI 的写法：**`{"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,..."}}`。用 http(s) URL 给出的图像不会去下载：
+  请自己打开文件，或者发送 data: URL。
+- **尺寸：**图像保持宽高比，缩放到最多 147,456 像素；小图会放大到 65,536 像素。一张图在上下文里占 130 到 144 个 token。
+- **耗时：**一张图约 0.3 秒。之后关于同一张图的对话不会再编码它。
+
+### 上下文
+
+上下文是模型同时装着的全部内容：系统提示、到目前为止的对话（含图像），以及正在写的回复。它的大小在加载模型时设定，单位是 token：
+`load(..., max_context=8192)`。粗略地说，一个汉字约半个 token，一个英文单词约 1.3 个 token。
+
+- **装满时：**prompt 加上它的 `max_new_tokens` 必须装得下。装不下时，`chat` 抛出
+  `ValueError: prompt (…) + max_new_tokens (…) exceed the context (8192)`。请从 `messages` 里删掉早先的轮次，或者用更大的上下文加载模型。
+- **只喂新增的 token：**如果新的 prompt 接着模型已有的内容往下写（比如同一段对话的下一轮），就只喂入其中新增的 token。
+- **保存的上下文：**模型还会保存最近 `prefix_cache`（4）个上下文：每次回复结束时保存一次，系统提示结束处也保存一次。系统提示相同的另一段对话，
+  或轮流进行的几段对话之一，会从其中某个接着算。
+- **其他情况从头开始：**比如修改了之前的某条消息，就要重新喂入整段对话。`m.reset()` 清空上下文。
+
+在这块板子上，更大的上下文的代价（RK3588S，默认调频）：
+
+| 一次喂入的 prompt | 回复开始前的等待 | 之后的生成速度（逐 token） | 键值缓存 |
+|---|---:|---:|---:|
+| 对话的 prompt（64 个 token） | 0.2 秒 | 28.3 token/s | |
+| 4,096 个 token | 24 秒 | 24.4 token/s | 56 MB |
+| 8,192 个 token（默认上下文） | 70 秒 | 19.8 token/s | 112 MB |
+| 16,384 个 token | 4 分钟 | 17.1 token/s | 224 MB |
+| 32,768 个 token | 19 分钟 | 10.5 token/s | 448 MB |
+
+键值缓存一列是 `max_context` 取该值时上下文占用的内存，在加载模型时分配。投机解码（默认）比生成速度一列更快。
+
+**该用多大：**
+
+- **默认的 8192** 装得下一段长对话、几页文字，或者大多数思考模式的回复（[思考模式](#思考模式)里七个问题中的六个）。
+- **更大的上下文精度一样**（见[精度](#精度)），但在这块板子上填满它很慢：一篇 16,384 个 token 的文档，要等四分钟才开始回复。
+  用思考模式时调大（`max_context=16384`），或者用于可以慢慢等的任务。
+- **想省内存就调小。**语音助手用 2048。
+
+保存的上下文也占内存：每个 token 14 KiB，每份另加 19 MB。一段对话最多保留自己的两份，系统提示处的那份另算。
+
+### 参考
+
+`rcdl.llm.load(path, ...)` 的关键字参数：
+
+| 参数 | 默认值 | |
+|---|---|---|
+| `max_context` | 8192 | 上下文大小，单位 token（见[上下文](#上下文)） |
+| `speculative` | True | 用模型的多 token 预测层解码：token 相同，更快 |
+| `npu_core` | −1 | −1 使用全部三个 NPU 核；0、1 或 2 只用那一个核（见[与视觉模型共用 NPU](#与视觉模型共用-npu)） |
+| `prefix_cache` | 4 | 保存多少个可以接着算的上下文（0 不保存） |
+| `threads` | 4 | CPU 工作线程数，绑定在大核上（`pin_threads=True`） |
+| `prefill_chunk` | 64 | prompt 一次送进 NPU 的 token 数 |
+| `all_logits` | False | 保留 prompt 每个位置的 logits（`perplexity` 要用） |
+
+模型的方法：
+
+- `chat(messages, enable_thinking=False, tools=None, **sampling)` 返回回复的文本。
+- `chat_message(...)` 以消息的形式返回回复：`content`，回复里有时还带 `reasoning_content` 和 `tool_calls`。
+- `stream_chat(...)` 在生成时逐段返回回复的原始文本。
+- `generate(prompt, ...)` 和 `stream(prompt, ...)` 接受原始 prompt，不套对话模板。
+- `generate_ids(ids, ...)` 直接处理 token id。
+- `encode(text)` 和 `decode(ids)` 在文本和 token id 之间转换。`chat_prompt(messages)` 返回对话模板渲染出的 prompt。
+- `reset()` 清空上下文。`position` 是上下文里现有的 token 数。
+- `perplexity(ids)` 给一段 token 序列打分。要用它，加载模型时设 `all_logits=True`。
+- `m.native` 是底层的扩展对象：
+  - `feed(ids)` 返回最后一个 token 之后的 logits，`feed_all(ids)` 返回每个 token 之后的；
+  - `save()` 和 `restore(state)` 保存、恢复上下文；
+  - `timing()` 给出时间都花在了哪里。
+
+对话模板是模型自带的那一个，在 Python 中渲染。测试里会把它与 checkpoint 的 Jinja 模板逐字节比对。
+
+## OpenAI 兼容服务
+
+```bash
+python -m rcdl.llm.serve qwen3.5-0.8b-w8 --host 0.0.0.0 --port 8000 --api-key change-me
+```
+
+| 选项 | 默认值 | |
+|---|---|---|
+| `--host` | `127.0.0.1` | 监听的地址：`127.0.0.1` 只接受本机的请求，`0.0.0.0` 接受网络上的请求 |
+| `--port` | 8000 | |
+| `--api-key` | 无（或环境变量 `$RCDL_LLM_API_KEY`） | 除 `/health` 外，每个请求都必须带 `Authorization: Bearer KEY` |
+| `--max-context` | 8192 | 上下文大小，单位 token（见[上下文](#上下文)） |
+| `--prefix-cache` | 8 | 保存多少个可以接着算的上下文 |
+| `--name` | 目录名 | `/v1/models` 报告的模型 id |
+
+除了模型本身要用的包（`tokenizers`，看图还要 `pillow`），服务只用 Python 标准库。它的接口：
+
+- `POST /v1/chat/completions`：对话；
+- `POST /v1/completions`：原始 prompt，不套对话模板；
+- `GET /v1/models`；
+- `GET /health`。
+
+**用 curl：**
+
+```bash
+curl http://127.0.0.1:8000/v1/chat/completions -H "Content-Type: application/json" \
+  -H "Authorization: Bearer change-me" -d '{
+    "messages": [{"role": "system", "content": "回答要简短。"},
+                 {"role": "user", "content": "法国的首都是哪里？"}],
+    "max_tokens": 128, "temperature": 1.0, "top_p": 1.0, "top_k": 20, "presence_penalty": 2.0}'
+```
+
+加上 `"stream": true` 时，回复以 server-sent events 返回：每行一个 `data: {...}`，最后是 `data: [DONE]`。用 `curl -N` 可以在数据到达时就看到。
+
+**用 OpenAI 的 Python 包**（`pip install openai`，或 conda-forge 的 `openai`），在任何能访问板子的机器上：
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://板子的IP:8000/v1", api_key="change-me")
+r = client.chat.completions.create(
+    model="qwen3.5-0.8b-w8",
+    messages=[{"role": "user", "content": "写一首关于秋天的短诗。"}],
+    max_tokens=256, temperature=1.0, top_p=1.0, presence_penalty=2.0,
+    extra_body={"top_k": 20})
+print(r.choices[0].message.content)
+
+stream = client.chat.completions.create(
+    model="qwen3.5-0.8b-w8", stream=True,
+    messages=[{"role": "user", "content": "从一数到五。"}])
+for chunk in stream:
+    print(chunk.choices[0].delta.content or "", end="", flush=True)
+```
+
+- **API key：**启动服务时没有给 `--api-key`，任何 key 都可以。
+- **模型名：**服务只提供一个模型，所以任何名字都可以。
+- **额外的字段：**OpenAI 没有定义的字段（比如 `top_k`）放在 `extra_body` 里。
+
+**图像**以 data: URL 放在 `image_url` 部分里：
+
+```python
+import base64
+
+with open("photo.jpg", "rb") as f:
+    url = "data:image/jpeg;base64," + base64.b64encode(f.read()).decode()
+r = client.chat.completions.create(model="qwen3.5-0.8b-w8", max_tokens=256, messages=[
+    {"role": "user", "content": [{"type": "image_url", "image_url": {"url": url}},
+                                 {"type": "text", "text": "描述这张图片。"}]}])
+```
+
+**思考模式：**用 `extra_body={"enable_thinking": True}` 开启，或像 vLLM 那样用 `{"chat_template_kwargs": {"enable_thinking": True}}`。
+
+- 推理过程在 `r.choices[0].message.reasoning_content` 里返回；流式时在 `delta.reasoning_content` 里。
+- 要给几千个 token 的 `max_tokens`，服务启动时的上下文也要相应调大。
+- 请求里带上 Qwen 建议的思考参数：greedy 的思考容易绕圈子。
+
+**工具调用：**按 OpenAI 的格式传入 `tools`。
+
+- 调用在 `message.tool_calls` 里返回，`finish_reason` 为 `"tool_calls"`。
+- 把这条消息追加到对话里，再把每个结果作为 `tool` 消息追加进去，然后再请求一次。
+- 不支持 `tool_choice`，由模型自己决定。
+
+**请求的字段：**
+
+| 字段 | |
+|---|---|
+| `messages` | system、user、assistant 和 tool 消息；消息的 content 是字符串，或 `text` 与 `image_url` 部分组成的列表 |
+| `max_tokens` 或 `max_completion_tokens` | 回复最多多少个 token；不给时最多 512 个，或上下文剩下的长度 |
+| `temperature`、`top_p`、`presence_penalty`、`frequency_penalty`、`logit_bias`、`seed`、`stop` | 与 OpenAI 的定义相同 |
+| `top_k`、`min_p`、`repetition_penalty` | 见[采样](#采样) |
+| `stream`、`stream_options: {"include_usage": true}` | server-sent events；`include_usage` 在最后一个分块里给出 token 数 |
+| `tools` | OpenAI 格式的函数工具 |
+| `enable_thinking`，或 `chat_template_kwargs: {"enable_thinking": true}` | 开启思考 |
+
+**返回的内容：**
+
+- 每个回复都带 `usage`，即 prompt 和回复各自的 token 数。
+- `finish_reason` 是以下之一：
+  - `stop`：模型结束了回复，或遇到了 `stop` 字符串；
+  - `length`：回复写满了 `max_tokens`；
+  - `tool_calls`：回复调用了工具。
+
+**错误：**
+
+- 下面这些请求在回复开始之前就得到 400：
+  - `n` 大于 1；
+  - `logprobs`；
+  - 文本以外的 `response_format`（没有 JSON 模式）；
+  - prompt 和 `max_tokens` 装不进上下文；
+  - `logit_bias` 里有词表以外的 token id；
+  - 采样字段不是数字；
+  - 用 http(s) URL 给出的图像。
+- 错误按 OpenAI 的格式返回：`{"error": {"message": "...", "type": "invalid_request_error"}}`。
+- API key 不对时返回 401。
+
+**一次只处理一个请求：**其他请求排队等候。同一段对话的下一轮从模型已有的上下文接着算。几段对话轮流进行，或者共用同一个系统提示时，
+会从保存的上下文接着算（`--prefix-cache`）。
+
+**作为开机启动的服务**，写入 `/etc/systemd/system/rcdl-llm.service`：
+
+```ini
+[Unit]
+Description=RCDL language model server
+After=network-online.target
+
+[Service]
+User=你的用户名
+Environment=RCDL_LLM_API_KEY=change-me
+ExecStart=/path/to/conda/envs/rcdl/bin/python -m rcdl.llm.serve /path/to/qwen3.5-0.8b-w8 --host 0.0.0.0 --port 8000
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+```
+
+然后：
+
+1. 运行 `sudo systemctl daemon-reload && sudo systemctl enable --now rcdl-llm`。
+2. 用 `journalctl -u rcdl-llm` 查看它的输出。
+
+这个用户必须在 `video` 和 `render` 组里。`ExecStart` 直接用环境里的 Python，不需要先激活环境。
+
+## 接入语音助手
+
+运行 `examples/voice_assistant.py --llm models/qwen3.5-0.8b-w8`。
+
+- **模型回答什么：**不匹配任何指令的话。模型用一两句话回答，再由语音合成说出来。
+- **对话历史：**在会话内保留。
+- **其余照旧：**唤醒词、端点检测、识别和合成，全部在 NPU 上。
+- **尽早开口：**系统提示在启动时喂一次。回复按句说出，模型写完一句就合成一句。
+
+从一句 1.1 秒的请求说完到第一段音频，板子默认调频下 1.84 秒，固定频率下 1.42 秒。默认调频下这 1.84 秒的构成：
+
+| 环节 | 耗时 |
+|---|---:|
+| 端点检测确认说完 | 0.21 s |
+| 识别 | 639 ms |
+| 回复的第一句 | 719 ms |
+| 合成 | 271 ms |
+
+识别是最大的一块：识别器总是读满它 24 秒的窗口，不管请求多短。
+
+## C++ 与命令行工具
+
+**模型**（`include/rcdl/llm/model.h`）：
+
+- `rcdl::llm::Model::load(dir, options)` 加载模型。
+- `feed(ids, n)` 返回最后一个 token 之后的 logits；`feedAll` 写出每个 token 之后的。
+- `reset()`、`position()`、`save()` 和 `restore()` 管理上下文；`timing()` 给出时间都花在了哪里。
+
+**采样器**（`include/rcdl/llm/sampler.h`）负责选出下一个 token，支持 temperature、top-k、top-p、min-p、typical-p，重复、频率和存在惩罚，以及 logit bias。
+
+模型只处理 token id，分词由调用方负责。CMake 用 `find_package(rcdl)` 找到这个库（见 [INSTALL.md](INSTALL.md)）。
+
+`llm_run`（随示例程序一起构建）在 token id 上运行转换好的模型：
+
+```bash
+llm_run qwen3.5-0.8b-w8 bench --prompt 512 --tokens 64      # prompt 与生成速度
+llm_run qwen3.5-0.8b-w8 greedy 248045,846,198,... --tokens 64
+llm_run qwen3.5-0.8b-w8 ppl windows.npy --out nll.npy      # 在 int32 [n, L] 窗口上算困惑度
+llm_run qwen3.5-0.8b-w8 mc tasks.txt                        # 按选项的 logits 做选择题
+```
+
+## 与视觉模型共用 NPU
+
+语言模型的每一步是一百来个很短的 NPU 作业，三个核一起跑。旁边如果有视觉模型在任意一个核上连续推理，这些作业每个都要排在视觉模型的作业后面：
+yolo11n 占一个核时，`w8` 的生成速度从 28.6 降到 8.0 token/s（固定频率）。
+
+应当给它们各自的核。`load(..., npu_core=0)` 让语言模型只在核 0 上运行（C++ 中为 `LoadOptions::npu_core`，`llm_run` 中为 `--core 0`）。
+
+| 情形 | 语言模型 | yolo11n |
+|---|---|---|
+| 各自单独运行（语言模型在核 0） | 12.8 token/s，投机解码 21.9 | 132 帧/s |
+| 一起运行：语言模型在核 0，yolo11n 在核 1、2 | 9.4–11.2 token/s | 124 帧/s |
+
+单核与三核生成的 token 相同。
+
+## 常见问题
+
+**`ImportError: rcdl.llm needs the tokenizers package`**：运行 `conda install -c conda-forge tokenizers`（或 `pip install tokenizers`）。
+看图还需要 `pillow`。
+
+**`RCDL npu: no rknpu DRM node found under /dev/dri`**：有两种可能。
+
+- NPU 驱动没有加载：`ls /dev/dri` 里没有 `renderD*`。
+- 当前用户打不开这个节点。用 `ls -l /dev/dri/renderD*` 查看它属于哪个组，然后把用户加进去：
+  `sudo usermod -aG video,render $USER`，再重新登录。见 [INSTALL.md](INSTALL.md#permissions)。
+
+**`ValueError: prompt (…) + max_new_tokens (…) exceed the context (…)`**：对话已经超出了上下文。请删掉早先的轮次、调小
+`max_new_tokens`，或者用更大的 `max_context` 加载模型（见[上下文](#上下文)）。服务对这样的请求返回 400。
+
+**回复在句子中间断掉**：它写满了 `max_new_tokens`（Python 默认 256；服务端不给 `max_tokens` 时是 512）。请调大这个限制。
+
+**思考模式的回复 `content` 为空**：模型还在推理时就到了长度限制。见[思考模式](#思考模式)。
+
+**回复不停重复**：小模型的 greedy 回复可能陷入循环。请用 Qwen 建议的参数采样，其中包括 `presence_penalty`（见[采样](#采样)）。
+
+**比这里的数字慢**：
+
+- 可能有别的程序在用 NPU：见[与视觉模型共用 NPU](#与视觉模型共用-npu)。
+- 第一次加载要从磁盘读 950 MB；之后加载约 7 秒。
+- 表中的数字是在 RK3588S 上、按表中注明的频率测得的。
+
+**模型说错了事实**：它是一个 0.8B 的模型，说话通顺，但在事实、人名和数字上可能自信地说错。重要的内容请核对，或者把事实写进 prompt 里给它。
+
+## 工作原理
+
+所有线性层都在 NPU 上运行，三个核一起用：
+
+- 每个 Gated DeltaNet 层和注意力层的输入、输出投影；
+- MLP；
+- 词表输出头。
+
+其余部分由 CPU 的四个大核以 float32 完成：
+
+- 各个 norm 和残差流；
+- Gated DeltaNet 的因果卷积和它的递推状态；
+- 在 float16 键值缓存上的注意力；
+- SwiGLU 的乘积。
+
+prompt 按块喂入（默认每块 64 个 token），所以 NPU 每块只读一遍各层权重；生成时每个 token 读一遍全部权重。
 
 两种精度：
 
@@ -33,141 +532,84 @@ RCDL 用自研 NPU 栈在 RK3588 的 NPU 上运行大语言模型，不需要 li
 | `fp16` | float16 | float16 | 1.50 GB |
 | `w8` | int8，每个输出通道一个 scale | int8，每个 token 一个 scale，在 CPU 上计算 | 0.75 GB |
 
-`w8` 还用 Hadamard 变换旋转残差流，并在 CPU 上用 Hadamard 变换旋转三个层的输入（Gated DeltaNet 和注意力的输出投影、MLP 的 down 投影）：
-能折进权重的旋转都折进了权重，不增加权重字节，并且消除了 int8 激活本来会带来的大部分损失（见[精度](#精度)）。
+`w8` 还用 Hadamard 变换做旋转：旋转残差流，并在 CPU 上旋转三个层的输入（Gated DeltaNet 和注意力的输出投影、MLP 的 down 投影）。
+
+- 能折进权重的旋转都折进了权重。
+- 它们不增加权重的字节数。
+- 它们消除了 int8 激活本来会带来的大部分损失（见[精度](#精度)）。
+
 NPU 精确地计算 int8 乘积，以 float32 交回整数和；CPU 再乘上该 token 和该通道的 scale。
 
-## 投机解码
+**投机解码。**Qwen3.5 带一个多 token 预测（MTP）层：根据某个位置的隐藏状态和它后面的 token，起草再下一个 token。RCDL 默认用它解码。每一步：
 
-Qwen3.5 带一个多 token 预测（MTP）层：根据某个位置的隐藏状态和它后面的 token，给出再下一个 token 的草稿。RCDL 默认用它解码。
-每一步先出一个草稿，再把当前 token 和草稿一起送进模型（两行：权重只读一遍），模型自己在该位置的选择就是草稿时接受它；每步得到一个或两个 token。
-输出与逐 token 解码完全相同：greedy 时 token 相同（测试中逐 token 检查）；采样时分布相同——每个 token 都从模型自己的 logits 中抽取，草稿只决定一步出几个。
+1. 起草一个 token；
+2. 把当前 token 和草稿一起送进模型（两行和一行一样，只读一遍权重）；
+3. 如果模型自己在该位置的选择就是草稿，就接受它。
+
+所以每步得到一个或两个 token，并且与逐 token 解码得到的 token 完全相同：
+
+- **greedy：**token 相同，测试中逐 token 检查。
+- **采样：**分布相同。每个 token 都从模型自己的 logits 中抽取，草稿只决定一步出几个 token。
+
 草稿被拒绝时不需要拷贝就能撤销：Gated DeltaNet 保存两份状态，这一步把第一个 token 之后的状态写进备用的那份。
 
-草稿的 logits 来自词表输出头，否则每次草稿都要把它整个读一遍（`w8` 下 254 MB）。草稿词表——模型实际会用到的 token——让这部分只剩一小部分：
+草稿的 logits 来自词表输出头，否则每次起草都要把它整个读一遍（`w8` 下 254 MB）。草稿词表把起草限制在模型实际会用到的 65536 个 token 上
+（`draft_vocab.txt`，记在 `model.json` 里），这部分开销就只剩一小部分。草稿词表以外的 token 不会被起草，两种情况下输出都相同。
+`load(..., speculative=False)` 逐 token 解码。
+
+## 自己制作模型
+
+只有自己制作模型目录时才需要这一节。下载得到的文件与此相同。
+
+**转换。**模型是一个目录，由 Hugging Face 发布的 checkpoint 原样生成（`config.json`、`*.safetensors`、`tokenizer.json`、`tokenizer_config.json`）：
+
+```bash
+python -m rcdl.llm.convert Qwen3.5-0.8B qwen3.5-0.8b-w8 --precision w8
+python -m rcdl.llm.convert Qwen3.5-0.8B qwen3.5-0.8b-fp16 --precision fp16
+```
+
+- **在哪里运行：**转换器只需要 numpy，所以也能在没有安装 RCDL 的机器上运行：`python path/to/rcdl/llm/convert.py SRC DST --precision w8`。
+- **耗时：**在板子上 `w8` 约 3 分钟，`fp16` 约 1 分钟。
+- **生成的文件：**
+  - `model.json`：结构、尺寸、精度和各文件的 SHA-256；
+  - `weights.safetensors`：引擎布局的权重，加载时原地读取；
+  - 两个分词器文件。
+- **选项：**`--no-rotate` 生成不带旋转的 `w8` 模型，用于对比（损失更大，见[精度](#精度)）；`--seed` 选择旋转的随机符号。
+
+**草稿词表：**
 
 ```bash
 python -m rcdl.llm.draft_vocab qwen3.5-0.8b-w8      # 在板子上约 20 分钟
 ```
 
-它统计模型对内置提示词（中英文；可用 `--text FILE` 加入你自己的文本）的回复中出现的 token，保留最常见的 65536 个，不足时用最小的 id 补齐，
-写入 `draft_vocab.txt`（在 `model.json` 中登记）。不在其中的 token 永远不会被当作草稿；无论哪种情况输出都不变。`load(..., speculative=False)` 则逐 token 解码。
+它统计模型对内置中英文 prompt 的回复里出现的 token（用 `--text FILE` 可以加入自己的文本），保留最常见的 65536 个，不足时用最小的 id 补齐。
 
-## 转换模型
+**视觉编码器。**checkpoint 自带的视觉编码器（12 层的视觉 Transformer）在 NPU 上以 float16 运行。
 
-模型是由 Hugging Face 上发布的原始 checkpoint（`config.json`、`*.safetensors`、`tokenizer.json`、`tokenizer_config.json`）生成的一个目录：
-
-```bash
-python -m rcdl.llm.convert Qwen3.5-0.8B qwen3.5-0.8b-w8 --precision w8
-python -m rcdl.llm.convert Qwen3.5-0.8B qwen3.5-0.8b-fp16 --precision fp16
-python -m rcdl.llm.convert Qwen3-0.6B qwen3-0.6b-w8 --precision w8
-```
-
-转换工具只依赖 numpy，所以也能在没有安装 RCDL 的机器上运行：`python path/to/rcdl/llm/convert.py SRC DST --precision w8`。
-在板子上转换 `w8` 约 3 分钟（`fp16` 约 1 分钟）。生成的目录里有 `model.json`（架构、尺寸、精度、各文件的 SHA-256）、
-`weights.safetensors`（引擎布局的权重，加载时就地读取）和两个分词器文件。
-
-`--no-rotate` 生成不带旋转的 `w8` 模型（用于对比：损失更大，见下文）；`--seed` 选择旋转所用的随机符号。
-
-## Python
-
-分词需要 Hugging Face 的 `tokenizers` 包（`conda install -c conda-forge tokenizers` 或 `pip install tokenizers`）。
-
-```python
-import rcdl.llm
-
-m = rcdl.llm.load("qwen3.5-0.8b-w8")
-
-print(m.chat([{"role": "user", "content": "用两句话介绍一下长江。"}]))
-
-for piece in m.stream_chat([{"role": "user", "content": "Write a haiku about autumn."}],
-                           temperature=0.7, top_p=0.8, top_k=20, max_new_tokens=128):
-    print(piece, end="", flush=True)
-```
-
-- `load(path, max_context=4096, prefill_chunk=64, threads=4, pin_threads=True, all_logits=False, speculative=True, prefix_cache=4)`。
-  `max_context` 决定键值缓存的大小（每个 token 12 KiB）。CPU 工作线程绑定在大核上；调用线程在运行模型期间绑定到其中一个大核，结束后恢复它原来的亲和性。
-- `chat(messages, enable_thinking=False, **sampling)` 返回回复的文本；`chat_message(...)` 返回 OpenAI 格式的消息
-  （`content`，开启思考时还有 `reasoning_content`）；`stream_chat(...)` 边生成边返回文本。
-  对话模板是模型自带的那一个，在 Python 中渲染（测试里与 checkpoint 的 Jinja 模板逐字节比对）。
-  只有 `enable_thinking=True` 时 Qwen3.5 才会思考。
-- `generate(prompt, ...)` / `stream(prompt, ...)` 接受原始 prompt（不套对话模板）；`generate_ids(ids, ...)` 直接处理 token id。
-- 采样参数：`max_new_tokens`、`temperature`（0 为 greedy，默认）、`top_k`、`top_p`、`min_p`、`repetition_penalty`、`seed`、`stop_ids`。
-- 上下文会延续：如果新的 prompt 是在模型已经见过的内容后面接着写（同一段对话的下一轮，重新渲染过），就只喂入新增的 token。
-  此外最近 `prefix_cache` 个上下文会被保存（每次生成结束时、对话的系统提示结束处）：以其中之一开头的 prompt
-  （同一系统提示的另一段对话，或轮流进行的几段对话之一）从它接着算。只有保存过的位置可以复用：Gated DeltaNet 的递推状态无法退回到更早的位置。
-  其他情况从空上下文开始。`reset()` 清空上下文。
-- `perplexity(ids)` 对一段 token 序列打分（加载时设 `all_logits=True`）。
-- `m.native` 是底层的扩展对象：`feed(ids)` 返回最后一个 token 之后的 logits，`feed_all(ids)` 返回每个 token 之后的，
-  `save()` / `restore(state)` 保存、恢复上下文（C++ 中为 `Model::save()` / `restore()`），`timing()` 给出时间都花在了哪里。
-
-## C++ 与命令行工具
-
-`include/rcdl/llm/model.h`：`rcdl::llm::Model::load(dir, options)`，之后 `feed(ids, n)` 返回最后一个 token 之后的 logits
-（`feedAll` 写出每个 token 之后的），还有 `reset()`、`position()`、`timing()`。`include/rcdl/llm/sampler.h` 负责选出下一个 token
-（temperature、top-k、top-p、min-p、typical-p、重复 / 频率 / 存在惩罚、logit bias）。模型只处理 token id，分词由调用方负责。
-
-`llm_run`（随示例程序一起构建）在 token id 上运行转换好的模型：
+- **图像怎样变成输入：**图像按 Hugging Face 为这个模型做的图像预处理器的方式缩放：边长变成 32 的倍数，保持宽高比。每张图切成 16 × 16 的 patch，
+  每 2 × 2 个 patch 变成语言模型输入的一行：方图或 16:9 的照片 144 行，4:3 的 130 行。
+- **只编译一种尺寸：**编码器只编译一次，按 576 个 patch。小一些的图会补齐，补齐的部分在注意力里被屏蔽，不影响结果。
+- **制作需要：**一台装有 torch 和 transformers 的电脑做导出，再用本仓库的 NPU 编译器。
 
 ```bash
-llm_run qwen3.5-0.8b-w8 bench --prompt 512 --tokens 64      # prefill 与生成速度
-llm_run qwen3.5-0.8b-w8 greedy 248045,846,198,... --tokens 64
-llm_run qwen3.5-0.8b-w8 ppl windows.npy --out nll.npy      # 在 int32 [n, L] 窗口上算困惑度
-llm_run qwen3.5-0.8b-w8 mc tasks.txt                        # 按选项的 logits 做选择题
+python -m rcdl.llm.vision export Qwen3.5-0.8B out/   # vision_576.onnx、.npz、_sample.npz
+PYTHONPATH=scripts python -m rnpu out/vision_576.onnx out/vision_576.rnpu --precision fp16 \
+    --sample out/vision_576_sample.npz
+python -m rcdl.llm.vision attach qwen3.5-0.8b-w8 out/vision_576.rnpu
 ```
 
-## OpenAI 兼容服务
-
-```bash
-python -m rcdl.llm.serve qwen3.5-0.8b-w8 --host 0.0.0.0 --port 8000 [--api-key KEY]
-```
-
-只用 Python 标准库。`GET /v1/models`、`POST /v1/chat/completions`（`"stream": true` 时以 server-sent events 流式返回；
-`"enable_thinking": true` 或 `chat_template_kwargs` 开启思考，思考内容在 `reasoning_content` 中；`tools`，工具调用在 `tool_calls` 中返回）、
-`POST /v1/completions`、`GET /health`。采样参数：`max_tokens`、`temperature`、`top_p`、`top_k`、`min_p`、`repetition_penalty`、`seed`、`stop`。
-一次只处理一个请求；同一段对话的下一轮会复用模型中已有的上下文。
-
-## 接入语音助手
-
-`examples/voice_assistant.py --llm qwen3.5-0.8b-w8`：不匹配任何指令的话由模型用一两句话回答，再由语音合成说出来，会话内保留对话历史
-（唤醒词、端点检测、识别和合成照旧，全部在 NPU 上）。
-
-## 图像
-
-checkpoint 自带的视觉编码器（0.8B 是 12 层的视觉 Transformer）按一个固定尺寸 384 × 384 编译到 NPU 上：图像先缩放到这个尺寸（不保持宽高比），
-切成 16 × 16 的 patch，变成语言模型输入的 144 行，每行在模型的旋转位置里按它的行和列转动。制作编码器需要一台装有 torch 和 transformers 的电脑做导出，
-再用本仓库的 NPU 编译器：
-
-```bash
-python -m rcdl.llm.vision export Qwen3.5-0.8B vision_384.onnx
-PYTHONPATH=scripts python -m rnpu vision_384.onnx vision_384.rnpu --precision fp16
-python -m rcdl.llm.vision attach qwen3.5-0.8b-w8 vision_384.rnpu
-```
-
-`attach` 把编码器复制进模型目录并记在 `model.json` 里（模型须由这个版本转换：它的 `model.json` 里有多模态旋转位置的描述）。之后图像作为对话消息的内容部分传入：
-
-```python
-m = rcdl.llm.load("qwen3.5-0.8b-w8")
-print(m.chat([{"role": "user", "content": [
-    {"type": "image", "image": "photo.jpg"},          # 路径、PIL 图像或 RGB 数组
-    {"type": "text", "text": "描述这张图片。"}]}]))
-```
-
-也支持 OpenAI 的 `{"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,..."}}`，`rcdl.llm.serve` 同样可用。已经在上下文里的图像
-（关于同一张图的下一轮对话）不会再编码、再喂入。与 Hugging Face 的 float32 模型在三张照片上对比：编码器输出的行与 float32 的平均余弦相似度为 0.9992–0.9996；
-`fp16` 的 greedy 描述在其中两张上 64 个 token 逐个相同，第三张在 float32 前两名 logit 相差 0.036 处分开。
-
-## 与视觉模型共用 NPU
-
-语言模型的每一步是一百来个很短的、三个核一起跑的 NPU 作业。旁边如果有视觉模型在任意一个核上连续推理，这些作业每个都要排在它的作业后面：
-yolo11n 占一个核时，`w8` 的生成速度从 28.6 降到 8.0 token/s（固定频率）。应当给它们各自的核：`load(..., npu_core=0)`（C++ 中为 `LoadOptions::npu_core`，
-`llm_run --core 0`）让语言模型只在核 0 上运行（12.8 token/s，投机解码 21.9），yolo11n 在核 1、2 上时两边基本保持各自的速度（9.4–11.2 token/s；
-yolo11n 124 帧/s，单独运行为 132）。单核与三核生成的 token 相同。
+- **`--sample`：**编译器按它设定 float16 的范围。不给它，编码器输出的精度会下降：与 float32 的余弦从 0.9995 降到 0.993。
+- **`attach`：**把编码器和它的表（`.npz`：位置表与旋转频率）复制进模型目录，并记在 `model.json` 里。模型须由这个版本转换：它的 `model.json`
+  里有多模态旋转位置的描述。
+- **每张图的耗时：**NPU 上 277 ms（固定频率），另加 CPU 约 25 ms。CPU 负责缩放图像，以及为没见过的尺寸计算位置表。
+- **不提供 int8 编码器：**
+  - 按常规方式编译出来，输出是错的：余弦只有 0.1–0.4。
+  - 它最多只省五分之一的时间。编码器的时间大头花在 CPU 与 NPU 之间的交接上，不在矩阵乘法上。
 
 ## 精度
 
-与 Hugging Face transformers 的 Qwen3.5-0.8B（float32）在相同 token id 上对比。WikiText-2（test 划分），32 个 512 token 的窗口，
-位置 256–510 的 logits 给其后的 token 打分（共 8160 个目标）；「top-1」是最可能的下一个 token 与 float32 模型一致的比例。
+与 Hugging Face transformers 的 Qwen3.5-0.8B（float32）在相同的 token id 上对比。测试文本是 WikiText-2 的 test 划分，分成 32 个 512 token 的窗口。
+每个窗口里，位置 256–510 的 logits 给其后的 token 打分，共 8160 个目标。「top-1」是模型最可能的下一个 token 与 float32 模型一致的比例。
 
 | | 困惑度 | 相对 float32 | top-1 |
 |---|---:|---:|---:|
@@ -177,15 +619,25 @@ yolo11n 124 帧/s，单独运行为 132）。单核与三核生成的 token 相�
 | RCDL `w8 --no-rotate` | 15.5085 | +1.84% | 93.6% |
 | rkllm 1.3.1 W8A8（其主体，配 float32 输出头）¹ | 15.6756 | +2.94% | |
 
-¹ rkllm 只返回最后一个位置的 logits，因此它的困惑度用的是它能对每个位置返回的最后隐藏状态，再经过 checkpoint 的 float32 输出头算出。
+¹ rkllm 只返回最后一个位置的 logits。因此它的困惑度用的是它能对每个位置返回的最后隐藏状态，再经过 checkpoint 的 float32 输出头算出。
 带它自己的 int8 输出头的完整数字只会更高，不会更低。
 
-在近无损区，困惑度会因为一些并不让模型变好或变坏的细节（旋转的随机符号、求和的顺序）而变动零点几个百分点，top-1 一致率更稳定。
-在 4 个 4096 token 的窗口上：`fp16` 相对 float32 +0.004%，`w8` +0.08%，两者都不随位置漂移。
-在 8 个对话 prompt、各 128 个 token 上，`fp16` 的 greedy 输出只在几乎打平的位置（float32 前两个候选相差不到 0.007）与 float32 分开。
-`w8` 的回复通顺，算术正确；它在几个到几十个 token 之后与 float32 分开，多数也在几乎打平的位置。
+在这个近无损的区间里，困惑度会因为一些既不让模型变好也不让它变坏的细节（比如旋转的随机符号、求和的顺序）而变动零点几个百分点。
+top-1 一致率是更稳定的指标。
 
-选择题（0-shot，取 logit 最大的选项字母），MMLU（test）和 C-Eval（validation）各 500 题：
+在长文本上，两种精度都与 float32 保持接近，也不随位置漂移：
+
+- 4 个 4096 token 的窗口：`fp16` 相对 float32 +0.004%，`w8` +0.08%。
+- 2 个 32,768 token 的窗口：`w8` 相对 float32 +0.11%，top-1 一致率 97.6%。按每 4,096 个 token 一段看，在 −0.03% 到 +0.37% 之间，
+  不随位置变差。
+- 在第 32,704 个位置逐 token 生成，与把这些 token 按块喂入得到的 logits 逐位相同。
+
+在 8 个对话 prompt、各 128 个 token 上：
+
+- **`fp16`：**greedy 输出只在几乎打平的位置与 float32 分开，那里 float32 前两个候选相差不到 0.007。
+- **`w8`：**回复通顺，算术正确。它在几个到几十个 token 之后与 float32 分开，多数也在几乎打平的位置。
+
+选择题（0-shot，取 logit 最大的选项字母作为答案），MMLU（test）和 C-Eval（validation）各 500 题：
 
 | | MMLU | C-Eval |
 |---|---:|---:|
@@ -196,41 +648,62 @@ yolo11n 124 帧/s，单独运行为 132）。单核与三核生成的 token 相�
 
 500 题时，一个标准误约为 2.2 个百分点。
 
-Qwen3-0.6B（稠密）：`fp16` 困惑度 19.3783，float32 为 19.3781（+0.001%），top-1 99.7%；128 个 token 的 greedy 在 8 条 prompt 中 4 条与 float32 完全一致，
-其余在 float32 前两名 logit 相差不到 0.02 处分开。`w8`：19.5310（+0.79%），top-1 95.8%。
+**图像。**在五张照片上，与拿到同样像素的 Hugging Face float32 模型对比。照片分别是方图、16:9、3:4、5:4，以及一张放大的小图。
 
-Qwen3.5-2B 的 `w8`（每个 token 读 1.88 GB 权重）：困惑度 10.6523，float32 为 10.6327（+0.18%），top-1 一致率 98.0%；
-8 条 prompt 上投机 greedy 与普通 greedy 完全一致（草稿接受率 0.77）；固定频率下逐 token 13.9 token/s，不带草稿词表的投机解码 18.0 token/s。
+- prompt 的 token id 与旋转位置完全相同。
+- 编码器输出的行与 float32 的平均余弦相似度为 0.9995–0.9997。
+- `fp16` 的 greedy 描述在其中三张上 64 个 token 逐个相同；另两张在 float32 前两名 logit 相差 0.006 和 0.021 处分开。
 
-按块喂入 prompt 与逐 token 喂入给出逐位相同的结果（`fp16` 和 `w8` 都是），测试用的两块板（RK3588S 和 RK3588）上困惑度的每个目标也逐位相同。
+**两种喂入方式与两块板：**按块喂入 prompt 与逐 token 喂入给出逐位相同的结果，`fp16` 和 `w8` 都是。测试用的两块板（RK3588S 和 RK3588）上，
+困惑度的每个目标也逐位相同。
 
 ## 速度
 
-RK3588S，每秒 token 数；在 64、512 或 2048 token 的 prompt 之后生成 64 个 token。
-「固定频率」：NPU 1 GHz、DDR 最高频率（2112 MHz）、CPU performance 调频；「默认」：板子自己的调频。
+RK3588S，每秒 token 数：在 64、512 或 2048 token 的 prompt 之后生成 64 个 token。
+
+- **固定频率：**NPU 1 GHz，DDR 最高频率（2112 MHz），CPU 用 `performance` 调频。
+- **默认：**板子自己的调频。
 
 | | 生成，64 / 512 / 2048 | prompt，64 / 512 / 2048 |
 |---|---|---|
 | RCDL `w8` + 投机解码，固定频率³ | **38.2 / 42.7 / 34.1** | |
 | RCDL `w8` + 投机解码，默认³ | 35.6 / — / — | |
-| RCDL `w8`，固定频率 | 28.9 / 28.0 / 26.0 | 195 / 196 / 151 |
-| RCDL `w8`，默认 | 28.3 / 26.7 / 23.2 | 175 / 148 / 118 |
-| RCDL `fp16`，固定频率 | 17.6 / 17.3 / 16.5 | 236 / 211 / 160 |
+| RCDL `w8`，固定频率 | 28.9 / 28.0 / 26.0 | 354 / 322 / 243 |
+| RCDL `w8`，默认 | 28.3 / 26.7 / 23.2 | 346 / 311 / 225 |
+| RCDL `fp16`，固定频率 | 17.6 / 17.3 / 16.5 | 314 / 293 / 229 |
 | rkllm 1.3.1 W8A8，固定频率² | 23.4 / 23.3 / 22.2 | 137 / 178 / 200 |
 | rkllm 1.3.1 W8A8，默认² | 12.4 / 12.9 / 13.2 | 105 / 150 / 168 |
 
-Qwen3-0.6B（固定频率，64 token 的 prompt）：`w8` 33.0 token/s，`fp16` 21.1（没有多 token 预测层，所以不做投机解码）。
-
 ² rkllm 自己的计时，prompt 长度为 39、266 和 746 个 token。
-³ 使用 `rcdl.llm.draft_vocab` 生成的草稿词表。「64」一列是 8 条 24–323 token 的对话 prompt 的平均（32.0–42.4 tok/s；0.68 的草稿被接受）；
-512 和 2048 是续写 WikiText 文本，草稿更常命中（0.94 和 0.83）。不带草稿词表时，对话 prompt 上为 34.3。
 
-生成时每个 token 把全部权重读一遍，所以速度就是 DDR 带宽除以权重字节数：`w8` 每个 token 读 752 MB，约 29 GB/s，已接近 DDR 能提供的带宽；投机解码让一次读取得到不止一个 token，越过了这个限制。
-在板子的默认调频下，rkllm 的生成速度约为固定频率时的一半，而 RCDL 几乎不变：它的负载让 DDR 调频保持在最高频率。
-文件在页缓存中时，加载约需 5 s（`fp16`）或 7 s（`w8`）；内存占用是权重（0.75 或 1.5 GB）加上键值缓存。
+³ 使用草稿词表。
+
+- 「64」是 8 条 24–323 token 的对话 prompt 的平均（32.0–42.4 tok/s；0.68 的草稿被接受）。
+- 512 和 2048 是续写 WikiText 文本，草稿更常命中（0.94 和 0.83）。
+- 不带草稿词表时，对话 prompt 上为 34.3。
+
+4096 个 token 及更长的 prompt 见[上下文](#上下文)。
+
+**生成为什么是这个速度。**生成时每个 token 把全部权重读一遍，所以速度就是 DDR 带宽除以权重的字节数。`w8` 每个 token 读 752 MB，约 29 GB/s，
+已接近 DDR 能提供的带宽。投机解码让一次读取得到不止一个 token，越过了这个限制。
+
+**默认调频。**在默认调频下，rkllm 的生成速度约为固定频率时的一半，而 RCDL 几乎不变：它的负载让 DDR 调频保持在最高频率。
+
+**加载与内存。**文件在页缓存中时，加载约需 5 秒（`fp16`）或 7 秒（`w8`）。内存占用是权重（`fp16` 1.5 GB，`w8` 0.75 GB）加上键值缓存。
+
+**prompt 的时间花在哪里。**prompt 在 NPU 上花的时间不多：512 个 token 的 prompt 共 1.59 秒，NPU 只占 0.31 秒。其余在 CPU 的四个大核上：
+
+| CPU 上的工作（512 token 的 prompt） | 耗时 |
+|---|---:|
+| Gated DeltaNet 的递推 | 0.58 s |
+| 准备 NPU 的输入、取回输出 | 0.25 s |
+| 注意力 | 0.24 s |
+
+其间的 norm 与激活占剩下的时间。注意力随长度平方增长：2048 个 token 的 prompt 共 8.4 秒，注意力占 3.0 秒。
 
 ## 限制
 
-- Qwen3.5 的 0.8B、2B 与稠密的 Qwen3。Qwen3.5-4B 的 int8 权重（4.2 GB）超过 NPU 一次能寻址的 4 GB。图像只有一个尺寸（384 × 384，缩放后输入）；不支持视频。
-- 长 prompt 受 CPU 限制（每个 token 都要做注意力和 Gated DeltaNet 的递推）：对话长度的 prompt 没问题，几千个 token 时较慢。
-- 一次只处理一个序列。
+- **模型：**只有 Qwen3.5-0.8B。
+- **图像：**最多 147,456 像素，更大的会缩小。不支持视频。
+- **长 prompt：**受 CPU 限制，因为每个 token 的注意力和 Gated DeltaNet 的递推都在 CPU 上算（见[上下文](#上下文)）。
+- **请求：**一次只处理一个序列；没有 `logprobs`，没有 JSON 模式。

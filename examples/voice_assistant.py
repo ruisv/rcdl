@@ -17,7 +17,8 @@ stream; here it reads a recording and writes each spoken reply to a .wav.
 
 --llm takes a language-model directory (python -m rcdl.llm.convert, docs/LLM.md): a request
 that matches no command gets a short spoken answer from the model, which keeps the conversation
-for the session.
+for the session. The reply is spoken a sentence at a time, each as soon as the model has written
+it, and the time from the end of the request to the first audio is printed in parts.
 
 With no input it first synthesises a short session with TextToSpeech — speech
 without the wake word, two commands after it, one request that is not a
@@ -139,17 +140,35 @@ def main():
         t0 = time.perf_counter()
         llm = rcdl_llm.load(args.llm, max_context=2048)
         history = [{"role": "system", "content": "你是一个车载语音助手。用一两句简短的口语回答，不用列表和符号。"}]
+        # Feed the system prompt now and keep it (every request starts from it), which also
+        # warms the model up: the first request then costs what the later ones do. (The
+        # template needs a question after it; only the system prompt's part is kept.)
+        warm = history + [{"role": "user", "content": "你好"}]
+        ids = llm.chat_ids(warm)
+        list(llm.generate_ids(ids, max_new_tokens=1, save_at=llm.system_length(warm, ids)))
         print(f"language model loaded in {time.perf_counter() - t0:.1f} s")
 
-    def answer(text):
-        """The model's short reply to a request that is not a command (and the time it took)."""
-        t0 = time.perf_counter()
+    def sentences(text):
+        """The model's short reply to a request that is not a command, a sentence at a time as
+        it is written (a long clause ends at a comma too)."""
         history.append({"role": "user", "content": text})
-        reply = llm.chat(history, max_new_tokens=80).strip() or "这个我不太清楚。"
-        history.append({"role": "assistant", "content": reply})
+        reply, buf = "", ""
+        for piece in llm.stream_chat(history, max_new_tokens=80):
+            reply += piece
+            buf += piece
+            while True:
+                ends = [i for i, ch in enumerate(buf) if ch in "。！？；!?;\n" or ch in "，," and i >= 10]
+                if not ends:
+                    break
+                cut = ends[0] + 1
+                if buf[:cut].strip():
+                    yield buf[:cut].strip()
+                buf = buf[cut:]
+        if buf.strip() or not reply.strip():
+            yield buf.strip() or "这个我不太清楚。"
+        history.append({"role": "assistant", "content": reply.strip()})
         if len(history) > 9:  # keep the system prompt and the last four exchanges
             del history[1:3]
-        return reply, (time.perf_counter() - t0) * 1000
 
     if args.wav:
         audio = read_wav(args.wav)
@@ -161,14 +180,16 @@ def main():
     n_reply = 0
 
     def say(text, at):
+        """Synthesises text to the next reply_NN.wav; the time it took, in ms."""
         nonlocal n_reply
         t0 = time.perf_counter()
         pcm = tts.synthesize(text).pcm
         n_reply += 1
         path = os.path.join(args.out, f"reply_{n_reply:02d}.wav")
         write_wav(path, pcm)
-        print(f"  {at:6.2f} s  robot: {text}  ({(time.perf_counter() - t0) * 1000:.0f} ms to "
-              f"synthesise {len(pcm) / SR:.1f} s -> {path})")
+        ms = (time.perf_counter() - t0) * 1000
+        print(f"  {at:6.2f} s  robot: {text}  ({ms:.0f} ms to synthesise {len(pcm) / SR:.1f} s -> {path})")
+        return ms
 
     # KeywordSpotter and VadSegmenter report times from their last reset; a
     # reset made while handling the block at `now` takes effect with the next one.
@@ -195,9 +216,15 @@ def main():
             if m:
                 say(f"好的，{m.command}。", now)
             elif llm and text.strip():
-                reply, t_llm = answer(text)
-                print(f"  {now:6.2f} s  language model: {t_llm:.0f} ms")
-                say(reply, now)
+                t0 = time.perf_counter()
+                for k, sentence in enumerate(sentences(text)):
+                    t_llm = (time.perf_counter() - t0) * 1000
+                    t_tts = say(sentence, now)
+                    if k == 0:
+                        print(f"  {now:6.2f} s  first audio {now - end:.2f} s + {t_asr + t_llm + t_tts:.0f} ms after "
+                              f"the request ended: the VAD closing it {now - end:.2f} s, recognising {t_asr:.0f} ms, "
+                              f"the first sentence {t_llm:.0f} ms, synthesising it {t_tts:.0f} ms")
+                    t0 = time.perf_counter()
             else:
                 say("没听懂，请再说一遍。", now)
             awake, kws_from = False, now + step

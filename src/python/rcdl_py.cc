@@ -5652,7 +5652,7 @@ NB_MODULE(rcdl_py, m) {
             nb::gil_scoped_release nogil;
             return std::make_unique<rcdl::llm::Model>(rcdl::llm::Model::load(dir, o));
           },
-          "dir"_a, "max_context"_a = 4096, "prefill_chunk"_a = 64, "threads"_a = 4, "pin_threads"_a = true,
+          "dir"_a, "max_context"_a = 8192, "prefill_chunk"_a = 64, "threads"_a = 4, "pin_threads"_a = true,
           "all_logits"_a = false, "speculative"_a = true, "npu_core"_a = -1,
           "A converted model directory (python -m rcdl.llm.convert).")
       .def_prop_ro("speculative", [](const rcdl::llm::Model& x) { return x.info().speculative; })

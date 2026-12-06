@@ -57,7 +57,8 @@ EXTRA = {
 # plain-git file over 10 MB is refused (Kokoro's lexicons are text).
 LFS_LINES = ["*.rknn filter=lfs diff=lfs merge=lfs -text",
              "*.rnpu filter=lfs diff=lfs merge=lfs -text",
-             "kokoro_lexicon_*.txt filter=lfs diff=lfs merge=lfs -text"]
+             "kokoro_lexicon_*.txt filter=lfs diff=lfs merge=lfs -text",
+             "tokenizer.json filter=lfs diff=lfs merge=lfs -text"]  # (a language model's: 12.8 MB)
 
 ENTRY = re.compile(r'^\s*"([^"|]+)\|hf\|([^"|]+)\|([0-9a-f]{64})"\s*$')
 

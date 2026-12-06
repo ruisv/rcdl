@@ -19,7 +19,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   inputs rotated by Hadamard transforms, at no extra weight bytes). Python: `rcdl.llm.load(dir)`
   with `chat` / `stream_chat` / `generate` / `perplexity`, the chat template rendered in Python
   (byte for byte the checkpoint's Jinja template, in the tests), tokenizing with the `tokenizers`
-  package, and a conversation's next turn feeding only its new tokens; C++: `rcdl/llm/model.h`,
+  package, a conversation's next turn feeding only its new tokens, and a context of 8192 tokens by default
+  (`max_context`; 14 KiB of key / value cache per token); C++: `rcdl/llm/model.h`,
   `rcdl/llm/sampler.h`; the `llm_run` tool. Against transformers' float32 model (WikiText-2, 8160
   targets): perplexity −0.002% in `fp16`, +0.13% in `w8` (rkllm 1.3.1 W8A8 on the same board:
   +2.94%); 500 questions each of MMLU / C-Eval, `w8` 45.0% / 51.2% (float32 43.4% / 51.6%, rkllm
@@ -36,31 +37,49 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **`python -m rcdl.llm.serve`: an OpenAI-compatible HTTP server** (Python standard library
   only): `/v1/chat/completions` (streaming, thinking as `reasoning_content`, tool calls as
   `tool_calls`), `/v1/completions`, `/v1/models`; a conversation's next turn reuses the context.
+  In Python, `chat_message(..., tools=...)` returns the parsed `tool_calls` as well.
+  Sampling in Python and the server: temperature, top-k, top-p, min-p, repetition, presence and
+  frequency penalties (OpenAI's, over the reply) and `logit_bias`; a request for what the server
+  does not do (`n` above 1, `logprobs`, JSON mode, more tokens than the context holds) gets a 400
+  before any reply.
   **The voice assistant talks to a language model**: `examples/voice_assistant.py --llm DIR`
-  answers what is not a command in a sentence or two, spoken, and keeps the conversation for the
-  session. **Qwen3.5-2B** verified: `w8` within +0.18% of float32's perplexity, speculative greedy
-  the same as plain greedy.
-- **Language models: dense Qwen3, a prefix cache, one NPU core.** Dense Qwen3 (attention only,
-  no output gate, norms scaled by w) runs on the same engine and converter as Qwen3.5;
-  Qwen3-0.6B verified: `fp16` perplexity within +0.001% of float32's, `w8` +0.79%, `w8` decoding
-  at 33.0 tokens/s with pinned clocks. `Model::save()` / `restore()` (Python `save()` /
+  answers what is not a command in a sentence or two, and keeps the conversation for the session.
+  It feeds the system prompt once at start and speaks the reply a sentence at a time, each as
+  soon as the model has written it: from the end of a request to the first audio 1.84 s under the
+  default governors (3.0 s when the whole reply was written first).
+- **A converted Qwen3.5-0.8B ready to download**: `w8` with its draft vocabulary and vision
+  encoder, one directory on Hugging Face (`ruisv/rcdl-qwen3.5`), fetched by
+  `scripts/fetch_models.sh qwen3.5-0.8b-w8` (which now takes a directory's name) with every
+  file's SHA-256 checked; `model.json` lists the SHA-256 of the draft vocabulary and the encoder
+  too. The board tests find it in `models/` without `RCDL_LLM_MODEL`. The converter now gives the
+  same bytes on any CPU (one exponential computed in float64: numpy's float32 one rounds
+  differently on x86 and ARM).
+- **Language models: prompts 1.65× faster** (a 512-token prompt at 322 tokens/s with pinned
+  clocks, from 195; 2048 tokens at 243, from 151), the results the same to the bit: the work
+  between the NPU's layers (norms, activations, rotations, getting the NPU's inputs and outputs
+  ready) is shared out by rows over the four big cores, the Gated DeltaNet's recurrence reads its
+  state for four rows at a time, and attention converts each cached key and value once for the
+  query heads that share it.
+- **Language models: a prefix cache, one NPU core.** `Model::save()` / `restore()` (Python `save()` /
   `restore()`) keep and bring back a whole context (recurrent states, key / value cache, draft
   layer); `rcdl.llm.Model` uses them to keep the last few contexts (at the end of every
   generation and of a chat's system prompt), and a prompt that starts with one continues from it;
-  `serve` keeps 8. `npu_core` runs a model on one NPU core: a step of a language model is about a
+  `serve` keeps 8. Of one conversation's saves only the last two are kept (a reply generated again
+  resumes from the earlier one), besides those at a system prompt, so a long conversation does not
+  pile up copies of its key / value cache. `npu_core` runs a model on one NPU core: a step of a language model is about a
   hundred short NPU jobs, and on a core shared with a vision model each waits behind its jobs;
   on cores of their own neither waits.
-- **Language models read images** (Qwen3.5): the checkpoint's vision encoder compiled for the
-  NPU at 384 x 384 (`python -m rcdl.llm.vision export` to ONNX, `scripts/rnpu`, then `attach` into
-  the model directory); an image's 144 rows enter the language model at interleaved multimodal
-  rotary positions (`Model::feedEmbeddings()`), from `image` / `image_url` parts of chat messages
-  and data: URLs through `serve`. Against Hugging Face's model in float32 the encoder's rows have
-  a mean cosine similarity of 0.9992 to 0.9996, and in `fp16` the 64-token descriptions of two of
-  three photos are the same token for token.
-- **Open NPU backend: int4 convolutions** (`Conv2dDesc::int4`, 1x1, symmetric): int4 inputs and
-  weights, the int16 partial sums written out as they are, for the reader to combine.
-  `npu_linear_probe` gains a `q` precision, checked bit for bit against the integer sum (between
-  layers with fp16, int8 and float32 outputs).
+- **Language models read images** (Qwen3.5), at their own aspect ratio: an image is resized the
+  way Hugging Face's image processor resizes it (sides a multiple of 32, at most 384 x 384's
+  worth of pixels) and goes through the checkpoint's vision encoder, compiled once for the NPU
+  over 576 patches, a smaller image's padding masked out of the attention (`python -m
+  rcdl.llm.vision export` to ONNX, `scripts/rnpu` with the export's sample, then `attach` into the
+  model directory). Its rows enter the language model at interleaved multimodal rotary positions
+  (`Model::feedEmbeddings()`), from `image` / `image_url` parts of chat messages and data: URLs
+  through `serve`. Against Hugging Face's model in float32 on five photos of four shapes, the
+  prompts' ids and positions are the same, the encoder's rows have a mean cosine similarity of
+  0.9995 to 0.9997, and in `fp16` the 64-token descriptions of three are the same token for token
+  (the other two parting where float32's top two logits are 0.006 and 0.021 apart).
 - **Open NPU backend: int8 convolutions with their float32 accumulators out**
   (`Conv2dDesc::float_output`): the integer sums of the int8 products written as float32 (bit for
   bit below 2^24), with no requantization; the reader multiplies by the scales. A language
