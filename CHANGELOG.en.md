@@ -8,6 +8,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-06
+
 ### Added
 - **Language models: `rcdl.llm`**, the first family Qwen3.5 (text, a hybrid of Gated DeltaNet
   and gated attention), verified at 0.8B. Every linear layer runs on the NPU's three cores; the
