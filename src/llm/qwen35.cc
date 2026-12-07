@@ -134,66 +134,119 @@ class Pool {
 
 // ---- float32 kernels ---------------------------------------------------------
 
-/// sum a[i] * b[i], float16 b (n a multiple of 16), four NEON accumulators.
-inline float dotF16(const float* a, const half* b, int n) {
-  float32x4_t s0 = vdupq_n_f32(0.f), s1 = s0, s2 = s0, s3 = s0;
-  for (int i = 0; i < n; i += 16) {
-    const float16x8_t b0 = vld1q_f16(b + i), b1 = vld1q_f16(b + i + 8);
-    s0 = vfmaq_f32(s0, vld1q_f32(a + i), vcvt_f32_f16(vget_low_f16(b0)));
-    s1 = vfmaq_f32(s1, vld1q_f32(a + i + 4), vcvt_high_f32_f16(b0));
-    s2 = vfmaq_f32(s2, vld1q_f32(a + i + 8), vcvt_f32_f16(vget_low_f16(b1)));
-    s3 = vfmaq_f32(s3, vld1q_f32(a + i + 12), vcvt_high_f32_f16(b1));
-  }
-  return vaddvq_f32(vaddq_f32(vaddq_f32(s0, s1), vaddq_f32(s2, s3)));
+// ---- attention over a span of keys ---------------------------------------------
+//
+// The key / value cache is kept in tiles of 16: keys transposed, [j/16][d][16], so that a
+// vector's lanes run over keys; values [d/16][j][16]. A span's scores and weighted values are
+// small matrix products over tiles of 4 query vectors x 16 keys (or 16 dims), each output a
+// sequential sum over d (or j) in a fixed order. So a query vector gets the same bits however
+// many others share its tile, and whether the tiles are read as float16 directly (a decode step)
+// or first converted to float32 once for many query vectors (a prompt block): fp16 -> fp32 is
+// exact.
+
+/// e^x, float32 (x at or below about 88): 2^n p(r), r in [-ln2/2, ln2/2], p a degree-6
+/// polynomial (relative error about 2e-7). Below -87.3, e^-87.3.
+inline float32x4_t vexpq(float32x4_t x) {
+  x = vmaxq_f32(x, vdupq_n_f32(-87.3f));
+  const float32x4_t n = vrndnq_f32(vmulq_f32(x, vdupq_n_f32(1.44269504088896341f)));
+  float32x4_t r = vfmsq_f32(x, n, vdupq_n_f32(0.693359375f));
+  r = vfmsq_f32(r, n, vdupq_n_f32(-2.12194440e-4f));
+  float32x4_t p = vdupq_n_f32(1.f / 720);
+  p = vfmaq_f32(vdupq_n_f32(1.f / 120), p, r);
+  p = vfmaq_f32(vdupq_n_f32(1.f / 24), p, r);
+  p = vfmaq_f32(vdupq_n_f32(1.f / 6), p, r);
+  p = vfmaq_f32(vdupq_n_f32(0.5f), p, r);
+  p = vfmaq_f32(vdupq_n_f32(1.f), p, r);
+  p = vfmaq_f32(vdupq_n_f32(1.f), p, r);
+  const int32x4_t e = vshlq_n_s32(vaddq_s32(vcvtq_s32_f32(n), vdupq_n_s32(127)), 23);
+  return vmulq_f32(p, vreinterpretq_f32_s32(e));
 }
 
-/// o[i] += c * b[i], float16 b (n a multiple of 8).
-inline void axpyF16(float* o, float c, const half* b, int n) {
-  const float32x4_t cv = vdupq_n_f32(c);
-  for (int i = 0; i < n; i += 8) {
-    const float16x8_t bv = vld1q_f16(b + i);
-    vst1q_f32(o + i, vfmaq_f32(vld1q_f32(o + i), cv, vcvt_f32_f16(vget_low_f16(bv))));
-    vst1q_f32(o + i + 4, vfmaq_f32(vld1q_f32(o + i + 4), cv, vcvt_high_f32_f16(bv)));
-  }
+/// The 16 lanes of a key row, or of a value row's 16 dims, as float32 (from float16 or float32).
+inline void lanes16(const half* p, float32x4_t& c0, float32x4_t& c1, float32x4_t& c2, float32x4_t& c3) {
+  const float16x8_t a = vld1q_f16(p), b = vld1q_f16(p + 8);
+  c0 = vcvt_f32_f16(vget_low_f16(a)), c1 = vcvt_high_f32_f16(a), c2 = vcvt_f32_f16(vget_low_f16(b)),
+  c3 = vcvt_high_f32_f16(b);
+}
+inline void lanes16(const float* p, float32x4_t& c0, float32x4_t& c1, float32x4_t& c2, float32x4_t& c3) {
+  c0 = vld1q_f32(p), c1 = vld1q_f32(p + 4), c2 = vld1q_f32(p + 8), c3 = vld1q_f32(p + 12);
 }
 
-/// dotF16 of four rows of a (`ld` apart) with the same b, b converted once;
-/// each row's sum as dotF16 adds it.
-inline void dotF16x4(const float* a, size_t ld, const half* b, int n, float* out) {
-  float32x4_t s[4][4];
-  for (int g = 0; g < 4; ++g)
-    for (int u = 0; u < 4; ++u) s[g][u] = vdupq_n_f32(0.f);
-  for (int i = 0; i < n; i += 16) {
-    const float16x8_t b0 = vld1q_f16(b + i), b1 = vld1q_f16(b + i + 8);
-    const float32x4_t c0 = vcvt_f32_f16(vget_low_f16(b0)), c1 = vcvt_high_f32_f16(b0),
-                      c2 = vcvt_f32_f16(vget_low_f16(b1)), c3 = vcvt_high_f32_f16(b1);
-    for (int g = 0; g < 4; ++g) {
-      const float* ag = a + size_t(g) * ld + i;
-      s[g][0] = vfmaq_f32(s[g][0], vld1q_f32(ag), c0);
-      s[g][1] = vfmaq_f32(s[g][1], vld1q_f32(ag + 4), c1);
-      s[g][2] = vfmaq_f32(s[g][2], vld1q_f32(ag + 8), c2);
-      s[g][3] = vfmaq_f32(s[g][3], vld1q_f32(ag + 12), c3);
-    }
+/// Scores of 4 query vectors (q, `D` apart) against the 16 keys of a key tile kt ([D][16]):
+/// s[m][0..15] (`lds` apart), each a sequential sum over d.
+template <class T>
+inline void qkTile(const float* q, int D, const T* kt, float* s, size_t lds) {
+  float32x4_t a[4][4];
+  for (int m = 0; m < 4; ++m)
+    for (int u = 0; u < 4; ++u) a[m][u] = vdupq_n_f32(0.f);
+  for (int d = 0; d < D; d += 4) {
+    float32x4_t qv[4];
+    for (int m = 0; m < 4; ++m) qv[m] = vld1q_f32(q + size_t(m) * D + d);
+#define RCDL_QK_STEP(L)                                       \
+  {                                                           \
+    float32x4_t c0, c1, c2, c3;                               \
+    lanes16(kt + size_t(d + L) * 16, c0, c1, c2, c3);         \
+    for (int m = 0; m < 4; ++m) {                             \
+      a[m][0] = vfmaq_laneq_f32(a[m][0], c0, qv[m], L);       \
+      a[m][1] = vfmaq_laneq_f32(a[m][1], c1, qv[m], L);       \
+      a[m][2] = vfmaq_laneq_f32(a[m][2], c2, qv[m], L);       \
+      a[m][3] = vfmaq_laneq_f32(a[m][3], c3, qv[m], L);       \
+    }                                                         \
   }
-  for (int g = 0; g < 4; ++g) out[g] = vaddvq_f32(vaddq_f32(vaddq_f32(s[g][0], s[g][1]), vaddq_f32(s[g][2], s[g][3])));
+    RCDL_QK_STEP(0) RCDL_QK_STEP(1) RCDL_QK_STEP(2) RCDL_QK_STEP(3)
+#undef RCDL_QK_STEP
+  }
+  for (int m = 0; m < 4; ++m)
+    for (int u = 0; u < 4; ++u) vst1q_f32(s + size_t(m) * lds + 4 * u, a[m][u]);
 }
 
-/// axpyF16 into four rows of o (`ld` apart), coefficients c[0..3], b converted once.
-inline void axpyF16x4(float* o, size_t ld, const float* c, const half* b, int n) {
-  const float32x4_t c0 = vdupq_n_f32(c[0]), c1 = vdupq_n_f32(c[1]), c2 = vdupq_n_f32(c[2]), c3 = vdupq_n_f32(c[3]);
-  float *o0 = o, *o1 = o + ld, *o2 = o1 + ld, *o3 = o2 + ld;
-  for (int i = 0; i < n; i += 8) {
-    const float16x8_t bv = vld1q_f16(b + i);
-    const float32x4_t lo = vcvt_f32_f16(vget_low_f16(bv)), hi = vcvt_high_f32_f16(bv);
-    vst1q_f32(o0 + i, vfmaq_f32(vld1q_f32(o0 + i), c0, lo));
-    vst1q_f32(o0 + i + 4, vfmaq_f32(vld1q_f32(o0 + i + 4), c0, hi));
-    vst1q_f32(o1 + i, vfmaq_f32(vld1q_f32(o1 + i), c1, lo));
-    vst1q_f32(o1 + i + 4, vfmaq_f32(vld1q_f32(o1 + i + 4), c1, hi));
-    vst1q_f32(o2 + i, vfmaq_f32(vld1q_f32(o2 + i), c2, lo));
-    vst1q_f32(o2 + i + 4, vfmaq_f32(vld1q_f32(o2 + i + 4), c2, hi));
-    vst1q_f32(o3 + i, vfmaq_f32(vld1q_f32(o3 + i), c3, lo));
-    vst1q_f32(o3 + i + 4, vfmaq_f32(vld1q_f32(o3 + i + 4), c3, hi));
+/// o[m][0..15] = sum over j < jn of p[j][m] * vt[j][0..15] for 4 query vectors (p [jn][4], vt a
+/// value tile's 16 dims over the span), each a sequential sum over j; o rows `ldo` apart.
+template <class T>
+inline void pvTile(const float* p, const T* vt, int jn, float* o, size_t ldo) {
+  float32x4_t a[4][4];
+  for (int m = 0; m < 4; ++m)
+    for (int u = 0; u < 4; ++u) a[m][u] = vdupq_n_f32(0.f);
+  for (int j = 0; j < jn; ++j) {
+    float32x4_t c0, c1, c2, c3;
+    lanes16(vt + size_t(j) * 16, c0, c1, c2, c3);
+    const float32x4_t pv = vld1q_f32(p + size_t(j) * 4);
+#define RCDL_PV_ROW(M)                                \
+  a[M][0] = vfmaq_laneq_f32(a[M][0], c0, pv, M);      \
+  a[M][1] = vfmaq_laneq_f32(a[M][1], c1, pv, M);      \
+  a[M][2] = vfmaq_laneq_f32(a[M][2], c2, pv, M);      \
+  a[M][3] = vfmaq_laneq_f32(a[M][3], c3, pv, M);
+    RCDL_PV_ROW(0) RCDL_PV_ROW(1) RCDL_PV_ROW(2) RCDL_PV_ROW(3)
+#undef RCDL_PV_ROW
   }
+  for (int m = 0; m < 4; ++m)
+    for (int u = 0; u < 4; ++u) vst1q_f32(o + size_t(m) * ldo + 4 * u, a[m][u]);
+}
+
+/// The softmax numerators of one query vector's scores over a span: s[j] * scale for j < n (the
+/// keys it sees), the rest out; their max, and e^(x - max) into p[j * 4] for j < jn (0 past n).
+/// Returns the sum of p, accumulated in 4 lanes over j in order.
+inline float spanSoftmax(const float* s, int n, int jn, float scale, float* p, float& mx) {
+  const float32x4_t sc = vdupq_n_f32(scale), ninf = vdupq_n_f32(-INFINITY), step = {0.f, 1.f, 2.f, 3.f};
+  const float32x4_t nv = vdupq_n_f32(float(n));
+  float32x4_t m4 = ninf;
+  for (int j = 0; j < jn; j += 4) {
+    const uint32x4_t live = vcltq_f32(vaddq_f32(vdupq_n_f32(float(j)), step), nv);
+    m4 = vmaxq_f32(m4, vbslq_f32(live, vmulq_f32(vld1q_f32(s + j), sc), ninf));
+  }
+  mx = vmaxvq_f32(m4);
+  const float32x4_t mv = vdupq_n_f32(mx);
+  float32x4_t sum = vdupq_n_f32(0.f);
+  for (int j = 0; j < jn; j += 4) {
+    const uint32x4_t live = vcltq_f32(vaddq_f32(vdupq_n_f32(float(j)), step), nv);
+    const float32x4_t e = vbslq_f32(live, vexpq(vsubq_f32(vmulq_f32(vld1q_f32(s + j), sc), mv)), vdupq_n_f32(0.f));
+    sum = vaddq_f32(sum, e);
+    p[size_t(j) * 4] = vgetq_lane_f32(e, 0);
+    p[size_t(j + 1) * 4] = vgetq_lane_f32(e, 1);
+    p[size_t(j + 2) * 4] = vgetq_lane_f32(e, 2);
+    p[size_t(j + 3) * 4] = vgetq_lane_f32(e, 3);
+  }
+  return vaddvq_f32(sum);
 }
 
 /// sum a[i] * b[i] (n a multiple of 8).
@@ -389,7 +442,9 @@ struct Model::Impl {
     int cur = 0;
     // attention
     const float *q_norm = nullptr, *k_norm = nullptr;
-    std::vector<half> kc, vc;  // [context][kv heads][head dim]
+    // In tiles of 16 positions (see qkTile / pvTile): keys [kv head][j/16][dim][16], values
+    // [kv head][dim/16][j][16], j over ctx_pad positions.
+    std::vector<half> kc, vc;
   };
 
   explicit Impl(const npu::Device& d) : dev(d) {}
@@ -470,8 +525,18 @@ struct Model::Impl {
 
   // float32 scratch, a block of rows each
   std::vector<float> h, xn, proj, mix, tmp, gu, mid, logits, q, tmp_down;
-  std::vector<std::vector<float>> scores;  // per worker: attention scores over a span, for a group of heads
   static constexpr int kAttnSpan = 512;    // positions per attention task
+  static constexpr int kAttnRows = 16;     // rows of a prompt block per attention task
+  int ctx_pad = 0;                         // max_context rounded up to 16: the cache's positions
+  /// Per worker: scores [vectors][kAttnSpan], softmax numerators [vectors/4][kAttnSpan][4], query
+  /// vectors [vectors][dim] (vectors: a task's query vectors, at most kAttnRows x the group,
+  /// rounded up to 4), and a key tile and a value tile in float32.
+  struct AttnScratch {
+    std::vector<float> s, p, q, kt, vt;
+    std::vector<int> valid, jn;  // per query vector: the span's keys it sees, and that rounded up to 16
+  };
+  std::vector<size_t> attn_base;  // per (row, kv head): where its spans' partials start in attn_part
+  std::vector<AttnScratch> attn_ws;
   struct AttnTask {
     int t, kvh, j0, j1;
   };
@@ -598,7 +663,8 @@ struct Model::Impl {
     L.out_proj = lin(p + "o_proj", aHeads * aDim, H);
     L.q_norm = f32(p + "q_norm", {aDim});
     L.k_norm = f32(p + "k_norm", {aDim});
-    L.kc.assign(size_t(opt.max_context) * aKv * aDim, half(0.f));
+    ctx_pad = (opt.max_context + 15) / 16 * 16;
+    L.kc.assign(size_t(ctx_pad) * aKv * aDim, half(0.f));
     L.vc.assign(L.kc.size(), half(0.f));
     L.gate_up = lin(p + "gate_up", H, 2 * I);
     L.down = lin(p + "down", I, H);
@@ -914,7 +980,19 @@ struct Model::Impl {
     q.assign(C * aHeads * aDim, 0.f);
     tmp_down.assign(size_t(threads) * I, 0.f);  // (one per worker: rotateDown's scratch)
     logits.assign(size_t(V), 0.f);
-    scores.assign(size_t(threads), std::vector<float>(size_t(kAttnSpan) * size_t(aHeads / aKv)));
+    {
+      const size_t nv = size_t(kAttnRows * (aHeads / aKv) + 3) / 4 * 4;
+      attn_ws.resize(size_t(threads));
+      for (AttnScratch& w : attn_ws) {
+        w.s.assign(nv * kAttnSpan, 0.f);
+        w.p.assign(nv * kAttnSpan, 0.f);
+        w.q.assign(nv * size_t(aDim), 0.f);
+        w.kt.assign(size_t(aDim) * 16, 0.f);
+        w.vt.assign(size_t(kAttnSpan) * 16, 0.f);
+        w.valid.assign(nv, 0);
+        w.jn.assign(nv, 0);
+      }
+    }
     cap.resize(size_t(NL));
     if (mtp) {
       hfin.assign(C * H, 0.f);
@@ -1017,6 +1095,14 @@ struct Model::Impl {
     }
   }
 
+  /// The cache tile offsets: key (j, kv head, dim) and value (j, kv head, dim).
+  size_t kAt(int j, int kvh, int d) const {
+    return ((size_t(kvh) * (ctx_pad / 16) + size_t(j / 16)) * aDim + size_t(d)) * 16 + size_t(j % 16);
+  }
+  size_t vAt(int j, int kvh, int d) const {
+    return ((size_t(kvh) * (aDim / 16) + size_t(d / 16)) * ctx_pad + size_t(j)) * 16 + size_t(d % 16);
+  }
+
   void attention(Layer& L, int rows, int pos0) {
     const int P = aProj, D = aDim, QH = aHeads * D, KO = gated ? 2 * QH : QH;  // KO: the keys' offset
     for (int t = 0; t < rows; ++t) {
@@ -1030,61 +1116,126 @@ struct Model::Impl {
         float k[512];
         rmsnorm(pr + KO + kvh * D, L.k_norm, k, D, eps);
         rope(k, &rpos[size_t(pos0 + t) * 3]);
-        half* kd = &L.kc[(size_t(pos0 + t) * aKv + kvh) * D];
-        half* vd = &L.vc[(size_t(pos0 + t) * aKv + kvh) * D];
         const float* v = pr + KO + aKv * D + kvh * D;
-        for (int i = 0; i < D; ++i) kd[i] = half(k[i]), vd[i] = half(v[i]);
+        half* kd = &L.kc[kAt(pos0 + t, kvh, 0)];  // dim d at kd[d * 16]
+        for (int i = 0; i < D; ++i) kd[size_t(i) * 16] = half(k[i]);
+        for (int i = 0; i < D; ++i) L.vc[vAt(pos0 + t, kvh, i)] = half(v[i]);
       }
     }
-    // Each task: one row, one key / value head and the query heads that
-    // share it, over one span of kAttnSpan positions (a decode step over a
-    // long context splits into several spans). The key and value rows are
-    // read once for the whole group. The spans' partial softmaxes merge in
-    // order; a span depends only on the positions, so a token gives the same
-    // result fed alone or in a block.
+    // A row's query vectors (the query heads of one key / value head) against the keys, one span
+    // of kAttnSpan positions at a time; the spans' partial softmaxes merge in order below. A span
+    // depends only on the positions, and every query vector's sums run in one order (qkTile,
+    // pvTile), so a token gives the same result fed alone or in a block. A decode step (one or
+    // two rows) reads the float16 tiles directly; a prompt block converts each tile to float32
+    // once for up to kAttnRows rows.
     const float scale = 1.f / std::sqrt(float(D));
     const int group = aHeads / aKv;
-    attn_tasks.clear();
+    const size_t PS = size_t(group) * (D + 2);  // per (row, head, span): for each head, D outputs, max, sum
+    // where (row, kv head, span 0)'s partial goes: rows in order, then kv heads, then spans
+    std::vector<size_t>& base = attn_base;
+    base.resize(size_t(rows) * aKv);
+    size_t total = 0;
     for (int t = 0; t < rows; ++t) {
-      const int n = pos0 + t + 1;
-      for (int kvh = 0; kvh < aKv; ++kvh)
-        for (int j0 = 0; j0 < n; j0 += kAttnSpan) attn_tasks.push_back({t, kvh, j0, std::min(n, j0 + kAttnSpan)});
+      const int spans = (pos0 + t + 1 + kAttnSpan - 1) / kAttnSpan;
+      for (int kvh = 0; kvh < aKv; ++kvh, total += size_t(spans)) base[size_t(t) * aKv + kvh] = total;
     }
-    const size_t PS = size_t(group) * (D + 2);  // per task: for each head, D outputs, max, sum
-    if (attn_part.size() < attn_tasks.size() * PS) attn_part.resize(attn_tasks.size() * PS);
+    if (attn_part.size() < total * PS) attn_part.resize(total * PS);
+    const bool block = rows > 2;
+    attn_tasks.clear();
+    if (block) {
+      const int n_all = pos0 + rows;
+      for (int kvh = 0; kvh < aKv; ++kvh)
+        for (int j0 = 0; j0 < n_all; j0 += kAttnSpan)
+          for (int t0 = std::max(0, j0 - pos0); t0 < rows; t0 += kAttnRows)
+            attn_tasks.push_back({t0, kvh, j0, std::min(rows, t0 + kAttnRows)});
+    } else {
+      for (int t = 0; t < rows; ++t)
+        for (int kvh = 0; kvh < aKv; ++kvh)
+          for (int j0 = 0; j0 < pos0 + t + 1; j0 += kAttnSpan) attn_tasks.push_back({t, kvh, j0, t + 1});
+    }
     pool->run(int(attn_tasks.size()), [&](int task, int w) {
-      const AttnTask& a = attn_tasks[size_t(task)];
-      const int len = a.j1 - a.j0;
-      float* sc = scores[size_t(w)].data();  // [group][len]
-      const float* qg = &q[(size_t(a.t) * aHeads + size_t(a.kvh) * group) * D];
-      float mx[16];
-      for (int g = 0; g < group; ++g) mx[g] = -1e30f;
-      for (int j = 0; j < len; ++j) {
-        const half* k = &L.kc[(size_t(a.j0 + j) * aKv + a.kvh) * D];
-        float d4[4];
-        if (group == 4) dotF16x4(qg, size_t(D), k, D, d4);
-        for (int g = 0; g < group; ++g) {
-          const float v = (group == 4 ? d4[g] : dotF16(qg + size_t(g) * D, k, D)) * scale;
-          sc[size_t(g) * len + j] = v;
-          mx[g] = std::max(mx[g], v);
+      const AttnTask& a = attn_tasks[size_t(task)];  // rows t..j1-1 (j1: the end row), span from j0
+      AttnScratch& ws = attn_ws[size_t(w)];
+      const int nrow = a.j1 - a.t, nv = nrow * group, nv4 = (nv + 3) / 4 * 4;
+      // query vectors of the rows, [vector][D], padded to a multiple of 4 with zeros; how many of
+      // the span's keys each sees, and its padded length
+      int* valid = ws.valid.data();
+      int* jn = ws.jn.data();
+      for (int r = 0; r < nrow; ++r) {
+        const int t = a.t + r;
+        std::memcpy(&ws.q[size_t(r) * group * D], &q[(size_t(t) * aHeads + size_t(a.kvh) * group) * D],
+                    sizeof(float) * size_t(group) * D);
+        const int n = std::min(kAttnSpan, pos0 + t + 1 - a.j0);
+        for (int g = 0; g < group; ++g) valid[r * group + g] = n, jn[r * group + g] = (n + 15) / 16 * 16;
+      }
+      for (int m = nv; m < nv4; ++m) {
+        std::fill(&ws.q[size_t(m) * D], &ws.q[size_t(m + 1) * D], 0.f);
+        valid[m] = valid[nv - 1], jn[m] = jn[nv - 1];
+      }
+      int jmax = 0;
+      for (int m = 0; m < nv4; ++m) jmax = std::max(jmax, jn[m]);
+      const half* kh = &L.kc[kAt(a.j0, a.kvh, 0)];  // the span's key tiles, [jmax/16][D][16]
+      const size_t ldv = size_t(ctx_pad) * 16;      // from one value tile (16 dims) to the next
+      const half* vh = &L.vc[vAt(a.j0, a.kvh, 0)];
+      // scores: tile by tile of 16 keys, for every group of 4 vectors that sees into the tile
+      for (int j = 0; j < jmax; j += 16) {
+        const half* kt16 = kh + size_t(j / 16) * D * 16;
+        if (block) {
+          for (int i = 0; i < D * 16; i += 8) {
+            const float16x8_t x = vld1q_f16(kt16 + i);
+            vst1q_f32(&ws.kt[size_t(i)], vcvt_f32_f16(vget_low_f16(x)));
+            vst1q_f32(&ws.kt[size_t(i) + 4], vcvt_high_f32_f16(x));
+          }
+        }
+        for (int m = 0; m < nv4; m += 4) {
+          if (std::max(std::max(jn[m], jn[m + 1]), std::max(jn[m + 2], jn[m + 3])) <= j) continue;
+          float* sm = &ws.s[size_t(m) * kAttnSpan + size_t(j)];
+          if (block)
+            qkTile(&ws.q[size_t(m) * D], D, ws.kt.data(), sm, kAttnSpan);
+          else
+            qkTile(&ws.q[size_t(m) * D], D, kt16, sm, kAttnSpan);
         }
       }
-      float* part = &attn_part[size_t(task) * PS];
-      for (int g = 0; g < group; ++g) {
-        float* p = sc + size_t(g) * len;
-        double sum = 0;
-        for (int j = 0; j < len; ++j) sum += (p[j] = std::exp(p[j] - mx[g]));
-        part[size_t(g) * (D + 2) + D] = mx[g];
-        part[size_t(g) * (D + 2) + D + 1] = float(sum);
-        std::fill(part + size_t(g) * (D + 2), part + size_t(g) * (D + 2) + D, 0.f);
+      // softmax numerators, [vector/4][j][4]; each vector's max and sum into its partial
+      for (int m = 0; m < nv; ++m) {
+        float mx;
+        float* pm = &ws.p[size_t(m / 4) * kAttnSpan * 4 + size_t(m % 4)];
+        const int jg = std::max(std::max(jn[m & ~3], jn[(m & ~3) + 1]), std::max(jn[(m & ~3) + 2], jn[(m & ~3) + 3]));
+        const float sum = spanSoftmax(&ws.s[size_t(m) * kAttnSpan], valid[m], jn[m], scale, pm, mx);
+        for (int j = jn[m]; j < jg; ++j) pm[size_t(j) * 4] = 0.f;
+        const int t = a.t + m / group, g = m % group;
+        float* part = &attn_part[(base[size_t(t) * aKv + a.kvh] + size_t(a.j0 / kAttnSpan)) * PS + size_t(g) * (D + 2)];
+        part[D] = mx;
+        part[D + 1] = sum;
       }
-      for (int j = 0; j < len; ++j) {
-        const half* v = &L.vc[(size_t(a.j0 + j) * aKv + a.kvh) * D];
-        if (group == 4) {
-          const float c4[4] = {sc[j], sc[size_t(len) + j], sc[2 * size_t(len) + j], sc[3 * size_t(len) + j]};
-          axpyF16x4(part, size_t(D) + 2, c4, v, D);
-        } else {
-          for (int g = 0; g < group; ++g) axpyF16(part + size_t(g) * (D + 2), sc[size_t(g) * len + j], v, D);
+      for (int m = nv; m < nv4; ++m) {  // the padding vectors: no weight
+        float* pm = &ws.p[size_t(m / 4) * kAttnSpan * 4 + size_t(m % 4)];
+        for (int j = 0; j < jmax; ++j) pm[size_t(j) * 4] = 0.f;
+      }
+      // weighted values: value tile by tile of 16 dims, for every group of 4 vectors
+      float o[4 * 16];
+      for (int d = 0; d < D; d += 16) {
+        const half* vt16 = vh + size_t(d / 16) * ldv;
+        if (block) {
+          for (int i = 0; i < jmax * 16; i += 8) {
+            const float16x8_t x = vld1q_f16(vt16 + i);
+            vst1q_f32(&ws.vt[size_t(i)], vcvt_f32_f16(vget_low_f16(x)));
+            vst1q_f32(&ws.vt[size_t(i) + 4], vcvt_high_f32_f16(x));
+          }
+        }
+        for (int m = 0; m < nv4; m += 4) {
+          const int jg = std::max(std::max(jn[m], jn[m + 1]), std::max(jn[m + 2], jn[m + 3]));
+          const float* pg = &ws.p[size_t(m / 4) * kAttnSpan * 4];
+          float* og = o;
+          if (block)
+            pvTile(pg, ws.vt.data(), jg, og, 16);
+          else
+            pvTile(pg, vt16, jg, og, 16);
+          for (int u = 0; u < 4 && m + u < nv; ++u) {
+            const int t = a.t + (m + u) / group, g = (m + u) % group;
+            float* part = &attn_part[(base[size_t(t) * aKv + a.kvh] + size_t(a.j0 / kAttnSpan)) * PS + size_t(g) * (D + 2)];
+            std::memcpy(part + d, og + size_t(u) * 16, sizeof(float) * 16);
+          }
         }
       }
     });
@@ -1579,10 +1730,17 @@ struct Model::Impl {
     s.f.clear();
     s.kv.clear();
     auto keep = [&](const Layer& L, int n) {
-      if (L.attn) {
-        const size_t e = size_t(n) * aKv * aDim;
-        s.kv.insert(s.kv.end(), L.kc.begin(), L.kc.begin() + long(e));
-        s.kv.insert(s.kv.end(), L.vc.begin(), L.vc.begin() + long(e));
+      if (L.attn) {  // the key tiles of the first n positions, and each value tile's first n rows
+        const size_t ke = size_t((n + 15) / 16) * 16 * aDim;
+        for (int kvh = 0; kvh < aKv; ++kvh) {
+          const long k0 = long(kAt(0, kvh, 0));
+          s.kv.insert(s.kv.end(), L.kc.begin() + k0, L.kc.begin() + k0 + long(ke));
+        }
+        for (int kvh = 0; kvh < aKv; ++kvh)
+          for (int d = 0; d < aDim; d += 16) {
+            const long v0 = long(vAt(0, kvh, d));
+            s.kv.insert(s.kv.end(), L.vc.begin() + v0, L.vc.begin() + v0 + long(n) * 16);
+          }
       } else {
         s.f.insert(s.f.end(), L.conv_state[L.cur].begin(), L.conv_state[L.cur].end());
         s.f.insert(s.f.end(), L.state[L.cur].begin(), L.state[L.cur].end());
@@ -1602,11 +1760,13 @@ struct Model::Impl {
     std::copy(s.logits.begin(), s.logits.end(), logits.begin());
     size_t f = 0, kv = 0;
     auto put = [&](Layer& L, int n) {
-      if (L.attn) {
-        const size_t e = size_t(n) * aKv * aDim;
-        std::copy(s.kv.begin() + long(kv), s.kv.begin() + long(kv + e), L.kc.begin());
-        std::copy(s.kv.begin() + long(kv + e), s.kv.begin() + long(kv + 2 * e), L.vc.begin());
-        kv += 2 * e;
+      if (L.attn) {  // as save() laid them out
+        const size_t ke = size_t((n + 15) / 16) * 16 * aDim;
+        for (int kvh = 0; kvh < aKv; ++kvh, kv += ke)
+          std::copy(s.kv.begin() + long(kv), s.kv.begin() + long(kv + ke), L.kc.begin() + long(kAt(0, kvh, 0)));
+        for (int kvh = 0; kvh < aKv; ++kvh)
+          for (int d = 0; d < aDim; d += 16, kv += size_t(n) * 16)
+            std::copy(s.kv.begin() + long(kv), s.kv.begin() + long(kv + size_t(n) * 16), L.vc.begin() + long(vAt(0, kvh, d)));
       } else {
         L.cur = 0;
         for (std::vector<float>* v : {&L.conv_state[0], &L.state[0]}) {

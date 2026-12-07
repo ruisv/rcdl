@@ -8,6 +8,19 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+- **Language models: long prompts 1.3-2.7x faster, decoding in a long context 7-57% faster.**
+  Attention now runs on the CPU as small matrix products: the key / value cache in tiles of 16
+  positions (keys transposed), 4 query vectors x 16 keys (or 16 dims) accumulated in registers,
+  a vectorised exp; a prompt block converts each span of keys and values to float32 once for 16
+  rows, and a decode step reads the float16 tiles directly. A prompt of 2048 / 8192 / 16384 /
+  32768 tokens fed in one go takes 7.1 s / 44 s / 131 s / 7.1 min instead of 9.2 s / 70 s / 238 s
+  / 19 min, and decoding after it runs at 27.5 / 24.4 / 20.8 / 16.6 tokens/s instead of 26.8 /
+  19.8 / 17.1 / 10.5 (RK3588S, default governors); short prompts are as fast as before. A block
+  and a token at a time still give bit-identical results; `fp16` stays as close to float32 as
+  before (+0.004% on a 32K window), and `w8` is +0.06% on the 32K windows (+0.11% before: a
+  change from the different order of sums).
+
 ## [0.4.0] - 2026-12-06
 
 ### Added

@@ -260,11 +260,11 @@ What a larger context costs on this board (RK3588S, default governors):
 
 | prompt fed at once | before the reply starts | decoding after it, a token at a time | key / value cache |
 |---|---:|---:|---:|
-| a chat prompt (64 tokens) | 0.2 s | 28.3 tokens/s | |
-| 4,096 tokens | 24 s | 24.4 tokens/s | 56 MB |
-| 8,192 tokens (the default context) | 70 s | 19.8 tokens/s | 112 MB |
-| 16,384 tokens | 4 min | 17.1 tokens/s | 224 MB |
-| 32,768 tokens | 19 min | 10.5 tokens/s | 448 MB |
+| a chat prompt (64 tokens) | 0.2 s | 28.7 tokens/s | |
+| 4,096 tokens | 18 s | 26.1 tokens/s | 56 MB |
+| 8,192 tokens (the default context) | 44 s | 24.4 tokens/s | 112 MB |
+| 16,384 tokens | 2.2 min | 20.8 tokens/s | 224 MB |
+| 32,768 tokens | 7 min | 16.6 tokens/s | 448 MB |
 
 The key / value cache column is the context's memory at that `max_context`, taken when the model
 loads. Speculative decoding, the default, is faster than the decoding column.
@@ -274,7 +274,7 @@ loads. Speculative decoding, the default, is faster than the decoding column.
 - **The default, 8192,** holds a long conversation, a few pages of text, or most thinking
   replies (six of the seven in [Thinking](#thinking)).
 - **A larger context is just as accurate** (see [Accuracy](#accuracy)), but it is slow to fill
-  on this board: a 16,384-token document waits four minutes before the reply starts. Raise it
+  on this board: a 16,384-token document waits more than two minutes before the reply starts. Raise it
   for thinking replies (`max_context=16384`), or for work that can wait.
 - **To save memory, lower it.** The voice assistant uses 2048.
 
@@ -699,8 +699,8 @@ how often the model's most likely next token agrees with the float32 model's.
 | | perplexity | vs float32 | top-1 |
 |---|---:|---:|---:|
 | Hugging Face, float32 | 15.2279 | | |
-| RCDL `fp16` | 15.2276 | −0.002% | 99.8% |
-| RCDL `w8` | 15.2480 | +0.13% | 97.7% |
+| RCDL `fp16` | 15.2283 | +0.003% | 99.8% |
+| RCDL `w8` | 15.2475 | +0.13% | 97.6% |
 | RCDL `w8 --no-rotate` | 15.5085 | +1.84% | 93.6% |
 | rkllm 1.3.1 W8A8 (its body with a float32 head)¹ | 15.6756 | +2.94% | |
 
@@ -714,9 +714,9 @@ The top-1 agreement is the steadier measure.
 
 On long text, both precisions stay close to float32 and do not drift with position:
 
-- 4 windows of 4096 tokens: `fp16` +0.004% and `w8` +0.08% against float32.
-- 2 windows of 32,768 tokens: `w8` +0.11% against float32, with a top-1 agreement of 97.6%. Each
-  4,096-token stretch is within −0.03% to +0.37%, with no trend along the window.
+- 2 windows of 32,768 tokens: `w8` +0.06% against float32, with a top-1 agreement of 97.6%. Each
+  4,096-token stretch is within −0.08% to +0.27%, with no trend along the window.
+- The first of those windows in `fp16`: +0.004% against float32.
 - Decoding a token at a time at position 32,704 gives the same logits, bit for bit, as feeding
   those tokens as a block.
 
@@ -763,9 +763,9 @@ On an RK3588S, in tokens per second: 64 tokens generated after a prompt of 64, 5
 |---|---|---|
 | RCDL `w8` + speculative, pinned³ | **38.2 / 42.7 / 34.1** | |
 | RCDL `w8` + speculative, default³ | 35.6 / — / — | |
-| RCDL `w8`, pinned | 28.9 / 28.0 / 26.0 | 354 / 322 / 243 |
-| RCDL `w8`, default | 28.3 / 26.7 / 23.2 | 346 / 311 / 225 |
-| RCDL `fp16`, pinned | 17.6 / 17.3 / 16.5 | 314 / 293 / 229 |
+| RCDL `w8`, pinned | 28.8 / 28.4 / 27.4 | 339 / 330 / 293 |
+| RCDL `w8`, default | 28.7 / 28.0 / 27.5 | 351 / 338 / 287 |
+| RCDL `fp16`, pinned | 17.7 / 17.2 / 16.8 | 315 / 305 / 272 |
 | rkllm 1.3.1 W8A8, pinned² | 23.4 / 23.3 / 22.2 | 137 / 178 / 200 |
 | rkllm 1.3.1 W8A8, default² | 12.4 / 12.9 / 13.2 | 105 / 150 / 168 |
 
@@ -792,17 +792,17 @@ speed hardly changes: its load keeps the DDR governor at the top clock.
 the page cache. The memory used is the weights (1.5 GB `fp16`, 0.75 GB `w8`) plus the key /
 value cache.
 
-**Where a prompt's time goes.** A prompt costs the NPU little: 0.31 s of a 512-token prompt's
-1.59 s. The rest is the CPU's, on its four big cores:
+**Where a prompt's time goes.** A prompt costs the NPU little: 0.36 s of a 512-token prompt's
+1.55 s (pinned clocks). The rest is the CPU's, on its four big cores:
 
 | CPU work, 512-token prompt | time |
 |---|---:|
-| the Gated DeltaNet's recurrence | 0.58 s |
-| getting the NPU's inputs and outputs ready | 0.25 s |
-| attention | 0.24 s |
+| the Gated DeltaNet's recurrence | 0.59 s |
+| getting the NPU's inputs and outputs ready | 0.26 s |
+| attention | 0.16 s |
 
 The norms and activations between them take the remainder. Attention grows with the square of
-the length: it takes 3.0 s of a 2048-token prompt's 8.4 s.
+the length: it takes 1.5 s of a 2048-token prompt's 7.0 s, and most of a long prompt's time.
 
 ## Limits
 
