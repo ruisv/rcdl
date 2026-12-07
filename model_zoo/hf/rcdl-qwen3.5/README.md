@@ -159,17 +159,17 @@ every parameter, curl examples, running the server as a service, and troubleshoo
 when the model loads. A later turn of the same conversation, or a new conversation with the same
 system prompt, feeds only the new tokens.
 
-A longer context is just as accurate (two windows of 32,768 tokens: +0.06% perplexity against
-float32, top-1 agreement 97.6%), but the CPU computes the attention, so a long prompt is slow
-to feed on this board. Fed in one go (RK3588S, the board's default governors), with decoding a
+A longer context is just as accurate (two windows of 32,768 tokens: +0.12% perplexity against
+float32, top-1 agreement 97.6%), but a long prompt still takes a while to feed on this board:
+the CPU computes the Gated DeltaNet's recurrence and the attention's softmax for every token. Fed in one go (RK3588S, the board's default governors), with decoding a
 token at a time after it:
 
 | prompt | before the reply starts | decoding after it |
 |---|---:|---:|
-| 4,096 tokens | 18 s | 26.1 tokens/s |
-| 8,192 tokens | 44 s | 24.4 tokens/s |
-| 16,384 tokens | 2.2 min | 20.8 tokens/s |
-| 32,768 tokens | 7 min | 16.6 tokens/s |
+| 4,096 tokens | 13 s | 26.1 tokens/s |
+| 8,192 tokens | 27 s | 24.4 tokens/s |
+| 16,384 tokens | 59 s | 20.8 tokens/s |
+| 32,768 tokens | 2.3 min | 16.7 tokens/s |
 
 A conversation does not pay this, since each turn feeds only its new tokens. A thinking reply
 runs from 1,000 to 9,500 tokens, so load the model with `max_context=16384` for thinking.
@@ -315,9 +315,9 @@ print(r.choices[0].message.content)
 ### 部署前须知
 
 - **上下文。**引擎保存一个 `max_context` 个 token 的上下文，默认 8192，在加载时设定。同一段对话的下一轮、或系统提示相同的新对话，只喂新增的 token。
-  更长的上下文精度一样（2 个 32,768 token 的窗口：困惑度比 float32 高 0.06%，top-1 一致率 97.6%），但注意力在 CPU 上计算，
-  所以在这块板子上喂入长 prompt 很慢。一次喂入时（RK3588S，板子默认调频），回复开始前的等待和之后的逐 token 生成速度：4,096 个 token 18 秒、26.1 token/s；
-  8,192 个 44 秒、24.4 token/s；16,384 个 2.2 分钟、20.8 token/s；32,768 个 7 分钟、16.6 token/s。多轮对话不付这个代价，因为每轮只喂新增的
+  更长的上下文精度一样（2 个 32,768 token 的窗口：困惑度比 float32 高 0.12%，top-1 一致率 97.6%），但在这块板子上喂入长 prompt 仍要一些时间：
+  每个 token 的 Gated DeltaNet 递推和注意力的 softmax 都在 CPU 上算。一次喂入时（RK3588S，板子默认调频），回复开始前的等待和之后的逐 token 生成速度：4,096 个 token 13 秒、26.1 token/s；
+  8,192 个 27 秒、24.4 token/s；16,384 个 59 秒、20.8 token/s；32,768 个 2.3 分钟、16.7 token/s。多轮对话不付这个代价，因为每轮只喂新增的
   token。思考模式的回复有 1,000 到 9,500 个 token，用思考模式时以 `max_context=16384` 加载。
 - **一次一段对话。**服务端会排队。
 - **默认关闭思考。**`enable_thinking=True` 让模型先推理（Qwen3.5 的做法），回复会更慢。

@@ -261,20 +261,22 @@ What a larger context costs on this board (RK3588S, default governors):
 | prompt fed at once | before the reply starts | decoding after it, a token at a time | key / value cache |
 |---|---:|---:|---:|
 | a chat prompt (64 tokens) | 0.2 s | 28.7 tokens/s | |
-| 4,096 tokens | 18 s | 26.1 tokens/s | 56 MB |
-| 8,192 tokens (the default context) | 44 s | 24.4 tokens/s | 112 MB |
-| 16,384 tokens | 2.2 min | 20.8 tokens/s | 224 MB |
-| 32,768 tokens | 7 min | 16.6 tokens/s | 448 MB |
+| 4,096 tokens | 13 s | 26.1 tokens/s | 56 MB |
+| 8,192 tokens (the default context) | 27 s | 24.4 tokens/s | 112 MB |
+| 16,384 tokens | 59 s | 20.8 tokens/s | 224 MB |
+| 32,768 tokens | 2.3 min | 16.7 tokens/s | 448 MB |
 
 The key / value cache column is the context's memory at that `max_context`, taken when the model
-loads. Speculative decoding, the default, is faster than the decoding column.
+loads. Once a context passes 1024 tokens, a prompt's attention runs on the NPU (`npu_attention`,
+see [How it works](#how-it-works)), which keeps a copy of the cache in NPU memory, as large again
+for the part in use. Speculative decoding, the default, is faster than the decoding column.
 
 **Which size to use:**
 
 - **The default, 8192,** holds a long conversation, a few pages of text, or most thinking
   replies (six of the seven in [Thinking](#thinking)).
 - **A larger context is just as accurate** (see [Accuracy](#accuracy)), but it is slow to fill
-  on this board: a 16,384-token document waits more than two minutes before the reply starts. Raise it
+  on this board: a 16,384-token document waits about a minute before the reply starts. Raise it
   for thinking replies (`max_context=16384`), or for work that can wait.
 - **To save memory, lower it.** The voice assistant uses 2048.
 
@@ -290,6 +292,7 @@ keeps at most two of its own, besides the one at its system prompt.
 | `max_context` | 8192 | the context's size in tokens ([The context](#the-context)) |
 | `speculative` | True | decode with the model's multi-token-prediction layer: the same tokens, faster |
 | `npu_core` | −1 | −1 uses all three NPU cores; 0, 1 or 2 runs on that core alone ([sharing the NPU](#sharing-the-npu-with-vision-models)) |
+| `npu_attention` | True | a prompt over a context of 1024 tokens or more computes its attention's matrix products on the NPU, in float16 ([How it works](#how-it-works)); False keeps all of it on the CPU, and the NPU memory for the cache's copy |
 | `prefix_cache` | 4 | how many contexts are saved to continue from (0 saves none) |
 | `threads` | 4 | the CPU worker threads, pinned to the big cores (`pin_threads=True`) |
 | `prefill_chunk` | 64 | how many prompt tokens are fed to the NPU at once |
@@ -582,6 +585,14 @@ The CPU does the rest in float32 on its four big cores:
 A prompt is fed in blocks of tokens (64 by default), so the NPU reads each layer's weights once
 per block. Decoding reads all of them once per token.
 
+**Attention over a long context.** Once a prompt block's context reaches 1024 tokens, the two
+matrix products of its attention move to the NPU, in float16: the scores, queries times keys, and
+the values weighted by the softmax's numerators. The CPU still masks the scores, takes their
+softmax and adds up the parts. The NPU reads the keys and values from a copy of the cache in its
+own layout, brought up to date when a block needs it. Decoding stays on the CPU, a token's
+attention being small. On a 32K-token window this changes the perplexity by 0.001% in `fp16`
+(see [Accuracy](#accuracy)); `npu_attention=False` keeps it all on the CPU.
+
 There are two precisions:
 
 | | weights | activations into the NPU | weights read per token |
@@ -714,9 +725,10 @@ The top-1 agreement is the steadier measure.
 
 On long text, both precisions stay close to float32 and do not drift with position:
 
-- 2 windows of 32,768 tokens: `w8` +0.06% against float32, with a top-1 agreement of 97.6%. Each
-  4,096-token stretch is within −0.08% to +0.27%, with no trend along the window.
-- The first of those windows in `fp16`: +0.004% against float32.
+- 2 windows of 32,768 tokens: `w8` +0.12% against float32, with a top-1 agreement of 97.6%. Each
+  4,096-token stretch is within −0.02% to +0.43%, with no trend along the window.
+- The first of those windows in `fp16`: +0.001% against float32 (+0.004% with the attention all on
+  the CPU).
 - Decoding a token at a time at position 32,704 gives the same logits, bit for bit, as feeding
   those tokens as a block.
 
@@ -763,9 +775,9 @@ On an RK3588S, in tokens per second: 64 tokens generated after a prompt of 64, 5
 |---|---|---|
 | RCDL `w8` + speculative, pinned³ | **38.2 / 42.7 / 34.1** | |
 | RCDL `w8` + speculative, default³ | 35.6 / — / — | |
-| RCDL `w8`, pinned | 28.8 / 28.4 / 27.4 | 339 / 330 / 293 |
-| RCDL `w8`, default | 28.7 / 28.0 / 27.5 | 351 / 338 / 287 |
-| RCDL `fp16`, pinned | 17.7 / 17.2 / 16.8 | 315 / 305 / 272 |
+| RCDL `w8`, pinned | 28.8 / 28.4 / 27.5 | 339 / 330 / 331 |
+| RCDL `w8`, default | 28.7 / 28.0 / 27.6 | 351 / 338 / 314 |
+| RCDL `fp16`, pinned | 17.7 / 17.2 / 17.2 | 315 / 305 / 288 |
 | rkllm 1.3.1 W8A8, pinned² | 23.4 / 23.3 / 22.2 | 137 / 178 / 200 |
 | rkllm 1.3.1 W8A8, default² | 12.4 / 12.9 / 13.2 | 105 / 150 / 168 |
 
@@ -802,12 +814,14 @@ value cache.
 | attention | 0.16 s |
 
 The norms and activations between them take the remainder. Attention grows with the square of
-the length: it takes 1.5 s of a 2048-token prompt's 7.0 s, and most of a long prompt's time.
+the length. Past 1024 tokens of context its matrix products run on the NPU, and the attention of
+an 8192-token prompt takes about 4 s instead of 23 s on the CPU; the Gated DeltaNet's recurrence,
+which grows with the length alone, then takes the largest part (9.5 s).
 
 ## Limits
 
 - **The model:** Qwen3.5-0.8B only.
 - **Images:** up to 147,456 pixels; larger ones are scaled down. There is no video.
-- **Long prompts:** the CPU limits them, because attention and the Gated DeltaNet's recurrence
-  run there for every token (see [The context](#the-context)).
+- **Long prompts:** the CPU limits them: the Gated DeltaNet's recurrence and the attention's
+  softmax run there for every token (see [The context](#the-context)).
 - **Requests:** one sequence at a time; no `logprobs`, and no JSON mode.

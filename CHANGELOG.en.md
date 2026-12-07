@@ -9,17 +9,22 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Changed
-- **Language models: long prompts 1.3-2.7x faster, decoding in a long context 7-57% faster.**
-  Attention now runs on the CPU as small matrix products: the key / value cache in tiles of 16
-  positions (keys transposed), 4 query vectors x 16 keys (or 16 dims) accumulated in registers,
-  a vectorised exp; a prompt block converts each span of keys and values to float32 once for 16
-  rows, and a decode step reads the float16 tiles directly. A prompt of 2048 / 8192 / 16384 /
-  32768 tokens fed in one go takes 7.1 s / 44 s / 131 s / 7.1 min instead of 9.2 s / 70 s / 238 s
-  / 19 min, and decoding after it runs at 27.5 / 24.4 / 20.8 / 16.6 tokens/s instead of 26.8 /
-  19.8 / 17.1 / 10.5 (RK3588S, default governors); short prompts are as fast as before. A block
-  and a token at a time still give bit-identical results; `fp16` stays as close to float32 as
-  before (+0.004% on a 32K window), and `w8` is +0.06% on the 32K windows (+0.11% before: a
-  change from the different order of sums).
+- **Language models: long prompts 1.4-8x faster, decoding in a long context 7-59% faster.**
+  A prompt of 2048 / 8192 / 16384 / 32768 tokens fed in one go takes 6.5 s / 27 s / 59 s /
+  2.3 min instead of 9.2 s / 70 s / 238 s / 19 min, and decoding after it runs at 27.6 / 24.4 /
+  20.8 / 16.7 tokens/s instead of 26.8 / 19.8 / 17.1 / 10.5 (RK3588S, default governors); short
+  prompts are as fast as before. Two changes. Attention on the CPU runs as small matrix products:
+  the key / value cache in tiles of 16 positions (keys transposed), 4 query vectors x 16 keys (or
+  16 dims) accumulated in registers, a vectorised exp; a prompt block converts each span to
+  float32 once for 16 rows, and a decode step reads the float16 tiles directly. Decoding and
+  prompts within 1024 tokens use it, and a block and a token at a time still give bit-identical
+  results. Once a prompt block's context reaches 1024 tokens, its attention's two matrix products
+  (the scores and the weighted values) run on the NPU in float16, the softmax staying on the CPU;
+  the NPU reads a copy of the key / value cache kept in its own layout
+  (`LoadOptions::npu_attention`; Python `load(..., npu_attention=False)` turns it off and saves
+  the copy's NPU memory, about 14 KiB per token in use). On a 32K-token window `fp16` stays
+  +0.001% from float32's perplexity (+0.004% with all the attention on the CPU), `w8` +0.12%
+  (+0.11% before).
 
 ## [0.4.0] - 2026-12-06
 

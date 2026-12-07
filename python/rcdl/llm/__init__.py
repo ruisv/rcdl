@@ -51,12 +51,12 @@ class Model:
 
     def __init__(self, path: str, *, max_context: int = 8192, prefill_chunk: int = 64, threads: int = 4,
                  pin_threads: bool = True, all_logits: bool = False, speculative: bool = True,
-                 prefix_cache: int = 4, npu_core: int = -1):
+                 prefix_cache: int = 4, npu_core: int = -1, npu_attention: bool = True):
         self.path = path
         with open(os.path.join(path, "model.json"), encoding="utf-8") as f:
             self.manifest = json.load(f)
         self._m = _native().LlmModel.load(path, max_context, prefill_chunk, threads, pin_threads, all_logits,
-                                          speculative, npu_core)
+                                          speculative, npu_core, npu_attention)
         tok = self.manifest.get("tokenizer", {})
         self._tok = None
         self._tok_file = os.path.join(path, tok.get("file", "tokenizer.json"))
@@ -429,5 +429,7 @@ def load(path: str, **kw) -> Model:
     threads (4), pin_threads (True), all_logits (False), speculative (True: decode with the model's
     multi-token-prediction layer when it has one; the same tokens, faster), prefix_cache (4: the
     contexts kept to continue from), npu_core (-1: all three NPU cores; 0, 1 or 2: that one only,
-    leaving the others to vision models running at the same time)."""
+    leaving the others to vision models running at the same time), npu_attention (True: a prompt
+    block over a long context computes its attention's matrix products on the NPU, several times
+    faster for long prompts, for a copy of the key / value cache in NPU memory)."""
     return Model(path, **kw)

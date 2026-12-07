@@ -43,6 +43,12 @@ struct LoadOptions {
   /// models. A step of the language model is about a hundred short NPU jobs:
   /// sharing a core with another model's long jobs, each waits behind them.
   int npu_core = -1;
+  /// Prompt blocks over a long context (from about 1024 tokens) compute their
+  /// attention's matrix products on the NPU in float16 (the softmax stays on
+  /// the CPU): several times faster for long prompts, at the cost of a copy
+  /// of the key / value cache in the NPU's layout (14 KiB per token of context
+  /// used). Off: every attention on the CPU, as a token at a time.
+  bool npu_attention = true;
 };
 
 struct ModelInfo {

@@ -278,3 +278,4 @@ def test_a_tool_call_comes_back_parsed_and_its_result_is_answered(llm):
     msgs += [reply, {"role": "tool", "content": json.dumps({"weather": "sunny", "temperature_c": 23})}]
     final = llm.chat_message(msgs, tools=WEATHER, max_new_tokens=64)
     assert "tool_calls" not in final and "23" in final["content"]
+

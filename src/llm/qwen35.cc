@@ -162,6 +162,22 @@ inline float32x4_t vexpq(float32x4_t x) {
   return vmulq_f32(p, vreinterpretq_f32_s32(e));
 }
 
+/// e^x for results stored as float16: a degree-4 polynomial (relative error about 4e-5, well
+/// inside float16's 2.4e-4 rounding).
+inline float32x4_t vexpq16(float32x4_t x) {
+  x = vmaxq_f32(x, vdupq_n_f32(-87.3f));
+  const float32x4_t n = vrndnq_f32(vmulq_f32(x, vdupq_n_f32(1.44269504088896341f)));
+  float32x4_t r = vfmsq_f32(x, n, vdupq_n_f32(0.693359375f));
+  r = vfmsq_f32(r, n, vdupq_n_f32(-2.12194440e-4f));
+  float32x4_t p = vdupq_n_f32(1.f / 24);
+  p = vfmaq_f32(vdupq_n_f32(1.f / 6), p, r);
+  p = vfmaq_f32(vdupq_n_f32(0.5f), p, r);
+  p = vfmaq_f32(vdupq_n_f32(1.f), p, r);
+  p = vfmaq_f32(vdupq_n_f32(1.f), p, r);
+  const int32x4_t e = vshlq_n_s32(vaddq_s32(vcvtq_s32_f32(n), vdupq_n_s32(127)), 23);
+  return vmulq_f32(p, vreinterpretq_f32_s32(e));
+}
+
 /// The 16 lanes of a key row, or of a value row's 16 dims, as float32 (from float16 or float32).
 inline void lanes16(const half* p, float32x4_t& c0, float32x4_t& c1, float32x4_t& c2, float32x4_t& c3) {
   const float16x8_t a = vld1q_f16(p), b = vld1q_f16(p + 8);
@@ -445,6 +461,7 @@ struct Model::Impl {
     // In tiles of 16 positions (see qkTile / pvTile): keys [kv head][j/16][dim][16], values
     // [kv head][dim/16][j][16], j over ctx_pad positions.
     std::vector<half> kc, vc;
+    int attn_index = -1;  // its slot in attn_npu
   };
 
   explicit Impl(const npu::Device& d) : dev(d) {}
@@ -537,6 +554,29 @@ struct Model::Impl {
   };
   std::vector<size_t> attn_base;  // per (row, kv head): where its spans' partials start in attn_part
   std::vector<AttnScratch> attn_ws;
+
+  // ---- attention on the NPU, for prompt blocks over a long context --------------
+  // A copy of each attention layer's keys and values as the weights of float16
+  // matrix products: scores = queries x keys^T in chunks of kSChunk keys, and the
+  // weighted values in chunks of kPChunk keys (larger ones split into many more NPU
+  // tasks), summed on the CPU. Between them the CPU masks, takes each row's softmax
+  // numerators and writes them, float16, where the scores were. Decode steps stay on
+  // the CPU; the copies catch up from the cache tiles when a block needs them.
+  static constexpr int kSChunk = 2048, kPChunk = 512, kPGroup = 8;
+  static constexpr int kNpuAttnFrom = 1024;  // context length (of a block's last row) from which a block uses it
+  struct AttnNpu {
+    std::vector<std::unique_ptr<Conv2d>> s[16], p[16];  // per kv head: the chunks' products
+    std::vector<std::unique_ptr<Program>> sprog;         // [k - 1]: score chunks 0..k-1, every kv head
+    std::vector<std::unique_ptr<Program>> pprog;         // [g * kPGroup + k - 1]: value chunks g*G .. g*G+k-1
+    int synced = 0;  // positions [0, synced) are in the copies
+  };
+  std::vector<AttnNpu> attn_npu;
+  int n_attn = 0, npu_m = 0;  // attention layers (with the MTP layer's); query vectors per kv head in a block
+  std::vector<std::unique_ptr<Buffer>> qbuf, sbuf, obuf;  // per kv head: queries, scores / numerators, value sums
+  std::vector<int32_t> inv_s, inv_p;  // [key][dim] / [dim][key] -> the weight's place in a chunk's NPU layout
+  std::vector<float> attn_sum;        // per kv head and query vector: the numerators' sum
+  std::vector<float> attn_pmax, attn_gmax, attn_acc;  // the softmax's parts; the value sums [kv][D/8][M][8]
+  std::vector<int> attn_valid;        // per query vector of a block: the keys it sees
   struct AttnTask {
     int t, kvh, j0, j1;
   };
@@ -663,6 +703,7 @@ struct Model::Impl {
     L.out_proj = lin(p + "o_proj", aHeads * aDim, H);
     L.q_norm = f32(p + "q_norm", {aDim});
     L.k_norm = f32(p + "k_norm", {aDim});
+    L.attn_index = n_attn++;
     ctx_pad = (opt.max_context + 15) / 16 * 16;
     L.kc.assign(size_t(ctx_pad) * aKv * aDim, half(0.f));
     L.vc.assign(L.kc.size(), half(0.f));
@@ -993,6 +1034,21 @@ struct Model::Impl {
         w.jn.assign(nv, 0);
       }
     }
+    if (opt.npu_attention && aKv <= 16 && opt.max_context > kNpuAttnFrom) {
+      attn_npu.resize(size_t(n_attn));
+      npu_m = C * (aHeads / aKv);
+      const size_t sk = size_t((ctx_pad + kSChunk - 1) / kSChunk) * kSChunk;  // keys the score chunks cover
+      for (int kvh = 0; kvh < aKv; ++kvh) {
+        qbuf.push_back(npuBuffer(size_t(npu_m) * aDim * 2));
+        sbuf.push_back(npuBuffer(sk * npu_m * 2));
+        obuf.push_back(npuBuffer(size_t(ctx_pad + kPChunk - 1) / kPChunk * aDim * npu_m * 2));
+      }
+      attn_sum.assign(size_t(aKv) * npu_m, 0.f);
+      attn_pmax.assign(size_t(aKv) * 2 * threads * npu_m, 0.f);
+      attn_gmax.assign(size_t(aKv) * npu_m, 0.f);
+      attn_acc.assign(size_t(aKv) * aDim * npu_m, 0.f);
+      attn_valid.assign(size_t(npu_m), 0);
+    }
     cap.resize(size_t(NL));
     if (mtp) {
       hfin.assign(C * H, 0.f);
@@ -1103,6 +1159,236 @@ struct Model::Impl {
     return ((size_t(kvh) * (aDim / 16) + size_t(d / 16)) * ctx_pad + size_t(j)) * 16 + size_t(d % 16);
   }
 
+  // ---- attention on the NPU ----------------------------------------------------
+  /// Chunk c of kv head `kvh`'s score products (made on first use, with the layout tables).
+  Conv2d& npuScores(AttnNpu& A, int kvh, int c) {
+    auto& v = A.s[kvh];
+    if (v.size() <= size_t(c)) v.resize(size_t(c) + 1);
+    if (!v[size_t(c)]) {
+      const std::vector<uint16_t> zero(size_t(kSChunk) * aDim, 0);
+      v[size_t(c)] = std::make_unique<Conv2d>(dev, linearDesc(aDim, kSChunk, npu_m, false),
+                                              reinterpret_cast<const uint8_t*>(zero.data()), nullptr, ncore);
+      Conv2d& cv = *v[size_t(c)];
+      cv.bindInput(qbuf[size_t(kvh)].get());
+      cv.bindOutput(sbuf[size_t(kvh)].get(), size_t(c) * kSChunk * npu_m * 2);
+      if (inv_s.empty()) inv_s = invert(cv.weightOrder16(), size_t(kSChunk) * aDim);
+    }
+    return *v[size_t(c)];
+  }
+  /// Chunk c of kv head `kvh`'s weighted-value products.
+  Conv2d& npuValues(AttnNpu& A, int kvh, int c) {
+    auto& v = A.p[kvh];
+    if (v.size() <= size_t(c)) v.resize(size_t(c) + 1);
+    if (!v[size_t(c)]) {
+      const std::vector<uint16_t> zero(size_t(aDim) * kPChunk, 0);
+      v[size_t(c)] = std::make_unique<Conv2d>(dev, linearDesc(kPChunk, aDim, npu_m, false),
+                                              reinterpret_cast<const uint8_t*>(zero.data()), nullptr, ncore);
+      Conv2d& cv = *v[size_t(c)];
+      cv.bindInput(sbuf[size_t(kvh)].get(), size_t(c) * kPChunk * npu_m * 2);
+      cv.bindOutput(obuf[size_t(kvh)].get(), size_t(c) * aDim * npu_m * 2);
+      if (inv_p.empty()) inv_p = invert(cv.weightOrder16(), size_t(aDim) * kPChunk);
+    }
+    return *v[size_t(c)];
+  }
+  static std::vector<int32_t> invert(const std::vector<int32_t>& order, size_t n) {
+    std::vector<int32_t> inv(n, -1);
+    for (size_t i = 0; i < order.size(); ++i)
+      if (order[i] >= 0) inv[size_t(order[i])] = int32_t(i);
+    for (int32_t x : inv)
+      if (x < 0) fail("NPU attention: a weight with no place in the layout");
+    return inv;
+  }
+  /// The score chunks 0..k-1 of every kv head, one submission.
+  Program& npuScoreProg(AttnNpu& A, int k) {
+    if (A.sprog.size() < size_t(k)) A.sprog.resize(size_t(k));
+    auto& pr = A.sprog[size_t(k) - 1];
+    if (!pr) {
+      pr = std::make_unique<Program>(dev, ncore);
+      for (int kvh = 0; kvh < aKv; ++kvh)
+        for (int c = 0; c < k; ++c) pr->append(npuScores(A, kvh, c).commands());
+    }
+    return *pr;
+  }
+  /// The value chunks g*kPGroup .. g*kPGroup+k-1 of every kv head, one submission.
+  Program& npuValueProg(AttnNpu& A, int g, int k) {
+    const size_t i = size_t(g) * kPGroup + size_t(k) - 1;
+    if (A.pprog.size() <= i) A.pprog.resize(i + 1);
+    auto& pr = A.pprog[i];
+    if (!pr) {
+      pr = std::make_unique<Program>(dev, ncore);
+      for (int kvh = 0; kvh < aKv; ++kvh)
+        for (int c = g * kPGroup; c < g * kPGroup + k; ++c) pr->append(npuValues(A, kvh, c).commands());
+    }
+    return *pr;
+  }
+  /// Brings the copies up to position n from the cache tiles, then flushes the chunks written.
+  void npuCatchUp(Layer& L, AttnNpu& A, int n) {
+    const int D = aDim, j0 = A.synced;
+    if (j0 >= n) return;
+    // tasks: (kv head, value chunk) -- each also writes its keys into their score chunk
+    const int c0 = j0 / kPChunk, c1 = (n - 1) / kPChunk;
+    for (int kvh = 0; kvh < aKv; ++kvh)
+      for (int c = c0; c <= c1; ++c) npuValues(A, kvh, c), npuScores(A, kvh, c * kPChunk / kSChunk);
+    const int nc = c1 - c0 + 1;
+    pool->run(aKv * nc, [&](int task, int) {
+      const int kvh = task / nc, c = c0 + task % nc;
+      const int a = std::max(j0, c * kPChunk), b = std::min(n, (c + 1) * kPChunk);
+      uint16_t* kw = npuScores(A, kvh, a / kSChunk).weights16();
+      uint16_t* vw = npuValues(A, kvh, c).weights16();
+      const uint16_t* kc = reinterpret_cast<const uint16_t*>(L.kc.data());
+      const uint16_t* vc = reinterpret_cast<const uint16_t*>(L.vc.data());
+      for (int j = a; j < b; ++j) {
+        const int32_t* is = &inv_s[size_t(j % kSChunk) * D];
+        const size_t kj = kAt(j, kvh, 0);
+        for (int d = 0; d < D; ++d) kw[is[d]] = kc[kj + size_t(d) * 16];
+        for (int d = 0; d < D; ++d) vw[inv_p[size_t(d) * kPChunk + size_t(j % kPChunk)]] = vc[vAt(j, kvh, d)];
+      }
+    });
+    for (int kvh = 0; kvh < aKv; ++kvh) {
+      for (int c = j0 / kSChunk; c <= (n - 1) / kSChunk; ++c) npuScores(A, kvh, c).syncWeights();
+      for (int c = c0; c <= c1; ++c) npuValues(A, kvh, c).syncWeights();
+    }
+    A.synced = n;
+  }
+
+  /// A prompt block's attention on the NPU (rows pos0 .. pos0+rows-1, their keys and values
+  /// already in the cache): the output, gated, into mix.
+  void attentionNpu(Layer& L, int rows, int pos0) {
+    AttnNpu& A = attn_npu[size_t(L.attn_index)];
+    const int D = aDim, M = npu_m, group = aHeads / aKv, P = aProj, QH = aHeads * D, n = pos0 + rows;
+    const int kS = (n + kSChunk - 1) / kSChunk, kP = (n + kPChunk - 1) / kPChunk;
+    const float scale = 1.f / std::sqrt(float(D));
+    const double npu0 = tm.npu_ms;  // (the caller times all of it as attention: the NPU's share is the NPU's)
+    npuCatchUp(L, A, n);
+    // queries x scale, float16, [D/8][M][8]; the vectors past the block's rows zero
+    for (int kvh = 0; kvh < aKv; ++kvh) {
+      half* qb = qbuf[size_t(kvh)]->as<half>();
+      for (int m = 0; m < M; ++m) {
+        const int r = m / group, g = m % group;
+        const float* src = r < rows ? &q[(size_t(r) * aHeads + size_t(kvh) * group + g) * D] : nullptr;
+        for (int d = 0; d < D; ++d) qb[(size_t(d / 8) * M + m) * 8 + d % 8] = half(src ? src[d] * scale : 0.f);
+      }
+      qbuf[size_t(kvh)]->syncToDevice(0, size_t(M) * D * 2);
+    }
+    runProg(npuScoreProg(A, kS));
+    // per query vector: mask the keys past its row, the max, the numerators (float16, in place
+    // of the scores, zero up to the last value chunk's end) and their sum
+    const int kn = kP * kPChunk, ng = kn / 8;  // keys the value products read, in groups of 8
+    for (int kvh = 0; kvh < aKv; ++kvh) sbuf[size_t(kvh)]->syncFromDevice(0, size_t(kn) * M * 2);
+    // tasks: (kv head, a range of key groups), each streaming its [8 keys][M][8] blocks; two passes
+    // (the maxima, then the numerators and their sums), each vector's parts combined between them
+    const int nr = std::min(ng, 2 * pool->size()), per_r = (ng + nr - 1) / nr;
+    int* valid = attn_valid.data();
+    for (int m = 0; m < M; ++m) valid[m] = m / group < rows ? pos0 + m / group + 1 : 0;
+    float* pmax = attn_pmax.data();  // [kv head][range][M]
+    pool->run(aKv * nr, [&](int task, int) {
+      const int kvh = task / nr, r = task % nr;
+      const half* sb = sbuf[size_t(kvh)]->as<const half>();
+      float* mx = pmax + (size_t(kvh) * nr + r) * M;
+      for (int m = 0; m < M; ++m) mx[m] = -INFINITY;
+      const float32x4_t step = {0.f, 1.f, 2.f, 3.f}, ninf = vdupq_n_f32(-INFINITY);
+      for (int jg = r * per_r; jg < std::min(ng, (r + 1) * per_r); ++jg) {
+        const half* blk = sb + size_t(jg) * M * 8;
+        for (int m = 0; m < M; ++m) {
+          const int lim = valid[m] - jg * 8;
+          if (lim <= 0) continue;
+          const float16x8_t h = vld1q_f16(blk + size_t(m) * 8);
+          float32x4_t lo = vcvt_f32_f16(vget_low_f16(h)), hi = vcvt_high_f32_f16(h);
+          if (lim < 8) {
+            const float32x4_t lv = vdupq_n_f32(float(lim));
+            lo = vbslq_f32(vcltq_f32(step, lv), lo, ninf);
+            hi = vbslq_f32(vcltq_f32(vaddq_f32(step, vdupq_n_f32(4.f)), lv), hi, ninf);
+          }
+          mx[m] = std::max(mx[m], vmaxvq_f32(vmaxq_f32(lo, hi)));
+        }
+      }
+    });
+    float* gmax = attn_gmax.data();  // [kv head][M]
+    for (int kvh = 0; kvh < aKv; ++kvh)
+      for (int m = 0; m < M; ++m) {
+        float x = -INFINITY;
+        for (int r = 0; r < nr; ++r) x = std::max(x, pmax[(size_t(kvh) * nr + r) * M + m]);
+        gmax[size_t(kvh) * M + m] = x;
+      }
+    float* psum = attn_pmax.data();  // (reused) [kv head][range][M]
+    pool->run(aKv * nr, [&](int task, int) {
+      const int kvh = task / nr, r = task % nr;
+      half* sb = sbuf[size_t(kvh)]->as<half>();
+      float* sm = psum + (size_t(kvh) * nr + r) * M;
+      const float* gm = gmax + size_t(kvh) * M;
+      for (int m = 0; m < M; ++m) sm[m] = 0.f;
+      const float32x4_t step = {0.f, 1.f, 2.f, 3.f}, zero = vdupq_n_f32(0.f);
+      for (int jg = r * per_r; jg < std::min(ng, (r + 1) * per_r); ++jg) {
+        half* blk = sb + size_t(jg) * M * 8;
+        for (int m = 0; m < M; ++m) {
+          half* x = blk + size_t(m) * 8;
+          const int lim = valid[m] - jg * 8;
+          if (lim <= 0) {
+            std::memset(x, 0, 16);
+            continue;
+          }
+          const float16x8_t h = vld1q_f16(x);
+          const float32x4_t mv = vdupq_n_f32(gm[m]);
+          float32x4_t lo = vexpq16(vsubq_f32(vcvt_f32_f16(vget_low_f16(h)), mv));
+          float32x4_t hi = vexpq16(vsubq_f32(vcvt_high_f32_f16(h), mv));
+          if (lim < 8) {
+            const float32x4_t lv = vdupq_n_f32(float(lim));
+            lo = vbslq_f32(vcltq_f32(step, lv), lo, zero);
+            hi = vbslq_f32(vcltq_f32(vaddq_f32(step, vdupq_n_f32(4.f)), lv), hi, zero);
+          }
+          const float16x8_t e = vcombine_f16(vcvt_f16_f32(lo), vcvt_f16_f32(hi));
+          vst1q_f16(x, e);
+          // the sum of the values as stored
+          sm[m] += vaddvq_f32(vaddq_f32(vcvt_f32_f16(vget_low_f16(e)), vcvt_high_f32_f16(e)));
+        }
+      }
+    });
+    for (int kvh = 0; kvh < aKv; ++kvh)
+      for (int m = 0; m < M; ++m) {
+        float x = 0.f;
+        for (int r = 0; r < nr; ++r) x += psum[(size_t(kvh) * nr + r) * M + m];
+        attn_sum[size_t(kvh) * M + size_t(m)] = x;
+      }
+    for (int kvh = 0; kvh < aKv; ++kvh) sbuf[size_t(kvh)]->syncToDevice(0, size_t(kn) * M * 2);
+    for (int g = 0; g * kPGroup < kP; ++g) runProg(npuValueProg(A, g, std::min(kPGroup, kP - g * kPGroup)));
+    // the chunks' weighted values summed, over the numerators' sum, gated
+    for (int kvh = 0; kvh < aKv; ++kvh) obuf[size_t(kvh)]->syncFromDevice(0, size_t(kP) * D * M * 2);
+    // tasks: (kv head, 8 dims): every chunk's [M][8] block of them streamed into a float32 sum
+    const int ndg = D / 8;
+    pool->run(aKv * ndg, [&](int task, int) {
+      const int kvh = task / ndg, dg = task % ndg;
+      const half* ob = obuf[size_t(kvh)]->as<const half>();
+      float* acc = &attn_acc[(size_t(kvh) * ndg + dg) * M * 8];  // [M][8]
+      const int mn = std::min(M, rows * group);
+      for (int c = 0; c < kP; ++c) {
+        const half* blk = ob + size_t(c) * D * M + size_t(dg) * M * 8;
+        for (int m = 0; m < mn; ++m) {
+          const float16x8_t h = vld1q_f16(blk + size_t(m) * 8);
+          float* a = acc + size_t(m) * 8;
+          const float32x4_t lo = vcvt_f32_f16(vget_low_f16(h)), hi = vcvt_high_f32_f16(h);
+          if (c == 0) {
+            vst1q_f32(a, lo), vst1q_f32(a + 4, hi);
+          } else {
+            vst1q_f32(a, vaddq_f32(vld1q_f32(a), lo)), vst1q_f32(a + 4, vaddq_f32(vld1q_f32(a + 4), hi));
+          }
+        }
+      }
+    });
+    pool->run(rows, [&](int t, int) {
+      for (int hh = 0; hh < aHeads; ++hh) {
+        const int kvh = hh / group, m = t * group + hh % group;
+        const float inv = 1.f / attn_sum[size_t(kvh) * M + size_t(m)];
+        float* out = &mix[size_t(t) * QH + size_t(hh) * D];
+        const float* gate = gated ? &proj[size_t(t) * P + QH + size_t(hh) * D] : nullptr;
+        for (int d = 0; d < D; ++d) {
+          const float o = attn_acc[((size_t(kvh) * ndg + size_t(d / 8)) * M + size_t(m)) * 8 + size_t(d % 8)] * inv;
+          out[d] = gate ? o * sigmoid(gate[d]) : o;
+        }
+      }
+    });
+    tm.attention_ms -= tm.npu_ms - npu0;
+  }
+
   void attention(Layer& L, int rows, int pos0) {
     const int P = aProj, D = aDim, QH = aHeads * D, KO = gated ? 2 * QH : QH;  // KO: the keys' offset
     for (int t = 0; t < rows; ++t) {
@@ -1120,6 +1406,14 @@ struct Model::Impl {
         half* kd = &L.kc[kAt(pos0 + t, kvh, 0)];  // dim d at kd[d * 16]
         for (int i = 0; i < D; ++i) kd[size_t(i) * 16] = half(k[i]);
         for (int i = 0; i < D; ++i) L.vc[vAt(pos0 + t, kvh, i)] = half(v[i]);
+      }
+    }
+    if (!attn_npu.empty()) {
+      AttnNpu& A = attn_npu[size_t(L.attn_index)];
+      A.synced = std::min(A.synced, pos0);  // these positions were just (re)written
+      if (rows > 2 && pos0 + rows >= kNpuAttnFrom) {
+        attentionNpu(L, rows, pos0);
+        return;
       }
     }
     // A row's query vectors (the query heads of one key / value head) against the keys, one span
@@ -1750,6 +2044,7 @@ struct Model::Impl {
     if (mtp) keep(mtp_layer, mtp_pos);
   }
   void restore(const Model::State::Data& s) {
+    for (AttnNpu& A : attn_npu) A.synced = 0;  // the cache is another context's now
     if (s.vocab != V || s.layers != NL || s.pos > opt.max_context) fail("restore: a state of another model");
     pos = s.pos;
     mtp_pos = s.mtp_pos;
