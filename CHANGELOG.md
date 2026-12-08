@@ -6,6 +6,8 @@ RCDL 的所有重要变更都记录在这里。格式遵循 [Keep a Changelog](h
 
 ## [未发布]
 
+## [0.5.0] - 2026-12-08
+
 ### 新增
 - **ROS 2 支持：`ros/` 下的三个包**（Jazzy，说明见 `docs/ROS2.zh.md`）。把硬件解码 / 编码（MPP）、RGA 和 NPU 做成标准的 ROS 2 节点，帧在节点之间不拷贝：它留在解码器写入的 dma-buf 里，同一进程和**同一块板上的不同进程**拿到的都是同一块缓冲。
   - **`rcdl_transport`**：`FramePublisher` / `FrameSubscriber` / `FramePool`（C++）。话题 `<名字>/rcdl` 上发一条很小的 `rcdl_msgs/FrameRef`；缓冲本身给同进程的订阅者直接交帧对象，给其他进程的订阅者经发布端的 Unix 套接字传 dma-buf 的文件描述符（`SCM_RIGHTS`），订阅者放手时归还。同时提供普通的 `sensor_msgs/Image` 话题（只在有人订阅时才拷贝），订阅端在没有本机的 RCDL 发布者时自动改收普通图像，所以 rviz、rosbag、任何相机驱动都不用改。

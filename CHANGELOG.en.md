@@ -8,6 +8,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-08
+
 ### Added
 - **ROS 2 support: three packages in `ros/`** (Jazzy; the guide is `docs/ROS2.md`). The hardware
   video decoder and encoder (MPP), RGA and the NPU as standard ROS 2 nodes, with frames that are
