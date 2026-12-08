@@ -51,12 +51,14 @@ class Model:
 
     def __init__(self, path: str, *, max_context: int = 8192, prefill_chunk: int = 64, threads: int = 4,
                  pin_threads: bool = True, all_logits: bool = False, speculative: bool = True,
-                 prefix_cache: int = 4, npu_core: int = -1, npu_attention: bool = True, overlap: bool = True):
+                 prefix_cache: int = 4, npu_core: int = -1, npu_attention: bool = True, overlap: bool = True,
+                 front: str = "", front_layers: int = 0, address_space_split: int = 0):
         self.path = path
         with open(os.path.join(path, "model.json"), encoding="utf-8") as f:
             self.manifest = json.load(f)
         self._m = _native().LlmModel.load(path, max_context, prefill_chunk, threads, pin_threads, all_logits,
-                                          speculative, npu_core, npu_attention, overlap)
+                                          speculative, npu_core, npu_attention, overlap, front, front_layers,
+                                          address_space_split)
         tok = self.manifest.get("tokenizer", {})
         self._tok = None
         self._tok_file = os.path.join(path, tok.get("file", "tokenizer.json"))
@@ -64,6 +66,7 @@ class Model:
         self.stop_ids = list(self._m.stop_ids)
         self._ctx: list[int] = []  # the token ids the native context holds, in order
         self.prefix_cache = prefix_cache
+        self.front = front
         self._saved: "collections.OrderedDict[tuple, object]" = collections.OrderedDict()  # ids -> LlmState
         self._system: set = set()  # the saved contexts that end with a system prompt
         # Images: in a prompt's ids an image is its rows' count of one negative id, made from its
@@ -176,7 +179,18 @@ class Model:
         if best is None:
             self.reset()
             return ids
-        self._m.restore(self._saved[best])
+        try:
+            self._m.restore(self._saved[best])
+        except RuntimeError as e:
+            if not (self.front and "front board" in str(e)):
+                raise
+            # The front board no longer holds its part of the saved contexts (it went away, or
+            # the connection to it was made again since): none is of use. Start over, which
+            # connects again (and raises if that board is still away).
+            self._saved.clear()
+            self._system.clear()
+            self.reset()
+            return ids
         self._saved.move_to_end(best)
         self._ctx = list(best)
         return ids[len(best):]
@@ -185,7 +199,8 @@ class Model:
                      top_k: int = 0, top_p: float = 1.0, min_p: float = 0.0, repetition_penalty: float = 1.0,
                      presence_penalty: float = 0.0, frequency_penalty: float = 0.0, penalty_last_n: int = -1,
                      logit_bias: Optional[dict] = None, seed: Optional[int] = None,
-                     stop_ids: Optional[Sequence[int]] = None, save_at: int = 0) -> Iterator[int]:
+                     stop_ids: Optional[Sequence[int]] = None, save_at: int = 0,
+                     keep_at: int = 0) -> Iterator[int]:
         """Yields generated token ids (a stop id ends it and is not yielded).
 
         The penalties look at the tokens this call generates (the last penalty_last_n of them;
@@ -193,7 +208,9 @@ class Model:
         (multiplies a negative one), presence_penalty subtracts once from it and
         frequency_penalty once per time it occurred, as OpenAI's do. logit_bias maps token ids to
         values added to their logits (clamped to -100..100). save_at: also save the context after
-        the prompt's first save_at tokens (a system prompt)."""
+        the prompt's first save_at tokens (a system prompt). keep_at: save the context after the
+        prompt's first keep_at tokens instead of after the reply: a chat's next prompt agrees with
+        this one up to there (turn_length), not through the reply as the model wrote it."""
         ids = list(prompt_ids)
         if not ids:
             raise ValueError("generate: an empty prompt")
@@ -203,19 +220,39 @@ class Model:
         if len(ids) + max_new_tokens > self._m.max_context:
             raise ValueError(f"prompt ({len(ids)}) + max_new_tokens ({max_new_tokens}) exceed the context "
                              f"({self._m.max_context})")
+        try:
+            yield from self._generate(ids, sampler, stops, max_new_tokens, save_at, keep_at)
+        except RuntimeError as e:
+            if self.front and "front board" in str(e):
+                # The other board went away: what this one holds no longer matches anything
+                # there. The next call starts from an empty context and connects again.
+                self._ctx = []
+                self._saved.clear()
+                self._system.clear()
+            raise
+
+    def _generate(self, ids, sampler, stops, max_new_tokens, save_at, keep_at) -> Iterator[int]:
         todo = self._resume(ids)
-        cut = save_at - len(self._ctx)
-        if self.prefix_cache > 0 and 0 < cut < len(todo) and todo[cut - 1] >= 0 and todo[cut] >= 0:
-            self._feed(todo[:cut])
-            self._ctx.extend(todo[:cut])
-            self.save_context(system=True)
-            todo = todo[cut:]
+        kept = False
+        for at, system in sorted({(save_at, True), (keep_at, False)}, key=lambda x: (x[0], not x[1])):
+            cut = at - len(self._ctx)
+            if at <= 0 or self.prefix_cache <= 0:
+                continue
+            if cut == 0 and tuple(self._ctx) in self._saved:
+                kept = kept or not system  # (resumed from that very save)
+            elif 0 < cut < len(todo) and todo[cut - 1] >= 0 and todo[cut] >= 0:
+                self._feed(todo[:cut])
+                self._ctx.extend(todo[:cut])
+                self.save_context(system=system)
+                todo = todo[cut:]
+                kept = kept or not system
         nxt = self._feed(todo, sampler)
         self._ctx.extend(todo)
         try:
             yield from self._decode(nxt, sampler, stops, max_new_tokens)
         finally:
-            self.save_context()
+            if not kept:
+                self.save_context()
 
     def _feed(self, ids: list, sampler=None):
         """Feeds ids, an image's rows where its negative id stands; with a sampler, returns the
@@ -316,10 +353,54 @@ class Model:
         head = [messages[0]] if messages[0].get("role") in ("system", "developer") else []
         try:
             history, _ = self.chat_format.render(head, tools=tools)
+            sys_ids = self.encode(history)
+        except _chatfmt.ChatError:
+            # A template that wants a question after the system message: what two prompts with
+            # different questions share (the system message and the question's opening).
+            try:
+                two = [self.encode(self.chat_format.render(head + [{"role": "user", "content": q}], tools=tools)[0])
+                       for q in ("a", "Z")]
+            except _chatfmt.ChatError:
+                return 0
+            n = 0
+            while n < min(len(two[0]), len(two[1])) and two[0][n] == two[1][n]:
+                n += 1
+            sys_ids = two[0][:n]
+        return len(sys_ids) if sys_ids and list(ids[:len(sys_ids)]) == sys_ids else 0
+
+    def turn_length(self, messages: list, ids: Sequence[int], *, enable_thinking: bool = False,
+                    tools: Optional[list] = None) -> int:
+        """How many of a chat prompt's tokens (ids) the conversation's next prompt starts with:
+        all but the opening of the reply. (The template writes an earlier reply into the next
+        prompt without its thinking block, an empty one included, so the context after a reply
+        is not a start of the next prompt; the context here is: generate_ids' keep_at.) 0: unknown."""
+        try:
+            history, opener = self.chat_format.render(self._marked(messages)[0], tools=tools,
+                                                      enable_thinking=enable_thinking)
         except _chatfmt.ChatError:
             return 0
-        sys_ids = self.encode(history)
-        return len(sys_ids) if list(ids[:len(sys_ids)]) == sys_ids else 0
+        head, whole = self.encode(history), self.encode(history + opener)
+        n = len(whole) - len(head)
+        return len(ids) - n if 0 < n < len(ids) and whole[:len(head)] == head else 0
+
+    @staticmethod
+    def _marked(messages: list) -> tuple:
+        """The messages with every image part replaced by its placeholder text, and the parts."""
+        parts_out, msgs = [], []
+        mark = {"type": "text", "text": "<|vision_start|><|image_pad|><|vision_end|>"}
+        for m in messages:
+            c = m.get("content")
+            if isinstance(c, list):
+                parts = []
+                for p in c:
+                    if isinstance(p, dict) and p.get("type") in ("image", "image_url"):
+                        parts_out.append(p)
+                        parts.append(mark)
+                    else:
+                        parts.append(p)
+                m = dict(m, content=parts)
+            msgs.append(m)
+        return msgs, parts_out
 
     def _image(self, part: dict):
         """An image content part -> the encoder's view of it (Vision.prepare: RGB uint8, resized
@@ -345,20 +426,8 @@ class Model:
             return self.encode(self.chat_prompt(messages, enable_thinking=enable_thinking, tools=tools))
         if self.vision is None:
             raise _chatfmt.ChatError("this model has no vision encoder (rcdl.llm.vision attach)")
-        images, msgs = [], []
-        mark = {"type": "text", "text": "<|vision_start|><|image_pad|><|vision_end|>"}
-        for m in messages:
-            c = m.get("content")
-            if isinstance(c, list):
-                parts = []
-                for p in c:
-                    if isinstance(p, dict) and p.get("type") in ("image", "image_url"):
-                        images.append(self._image(p))
-                        parts.append(mark)
-                    else:
-                        parts.append(p)
-                m = dict(m, content=parts)
-            msgs.append(m)
+        msgs, parts = self._marked(messages)
+        images = [self._image(p) for p in parts]
         ids = self.encode(self.chat_prompt(msgs, enable_thinking=enable_thinking, tools=tools))
         pad, v = self.vision.image_token, self.vision
         if ids.count(pad) != len(images):
@@ -385,6 +454,7 @@ class Model:
         model's own syntax: chat_message parses them). tools: OpenAI-style function tools."""
         ids = self.chat_ids(messages, enable_thinking=enable_thinking, tools=tools)
         kw.setdefault("save_at", self.system_length(messages, ids, tools=tools))
+        kw.setdefault("keep_at", self.turn_length(messages, ids, enable_thinking=enable_thinking, tools=tools))
         return self._text(self.generate_ids(ids, **kw))
 
     def chat(self, messages: list, *, enable_thinking: bool = False, tools: Optional[list] = None, **kw) -> str:
@@ -433,5 +503,7 @@ def load(path: str, **kw) -> Model:
     block over a long context computes its attention's matrix products on the NPU, several times
     faster for long prompts, for a copy of the key / value cache in NPU memory), overlap (True: a
     prompt of more than one block runs two blocks at once, a layer apart, the CPU's work on one
-    overlapping the NPU's on the other; the same results)."""
+    overlapping the NPU's on the other; the same results), front ("": none; "host:port": the
+    model's first layers run on another board, which serves them with `python -m rcdl.llm.front`,
+    and this one runs the rest: the same results, a long prompt about twice as fast)."""
     return Model(path, **kw)

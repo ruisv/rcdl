@@ -11,6 +11,7 @@
 // the SwiGLU product. A layer is four NPU submissions: the input projection,
 // the output projection, the MLP's gate and up projection, its down
 // projection, with the CPU work between them.
+#include <poll.h>
 #include <pthread.h>
 #include <sched.h>
 #include <unistd.h>
@@ -28,11 +29,13 @@
 #include <cstring>
 #include <fstream>
 #include <functional>
+#include <map>
 #include <mutex>
 #include <sstream>
 #include <thread>
 
 #include "json.h"
+#include "link.h"
 #include "rcdl/core/status.h"
 #include "rcdl/llm/model.h"
 #include "rcdl/llm/sampler.h"
@@ -434,7 +437,50 @@ std::string readFile(const std::string& path) {
 
 // ---- the model ---------------------------------------------------------------
 
+// A model over two boards: the front board runs the first layers (LoadOptions::front_layers,
+// Model::serveFront), the other one the rest and the head (LoadOptions::front) and asks it for
+// each block's rows after those layers. Little-endian structs over one TCP connection; every
+// command but kDrop is answered by a status (0, or 1 and a message), a block's rows after it.
+namespace wire {
+constexpr uint64_t kMagic = 0x314d4c4c4c444352ull;  // "RCDLLLM1"
+constexpr uint32_t kVersion = 1;
+enum : uint32_t { kFeed = 1, kPrompt, kReset, kSave, kRestore, kDrop, kReject };
+enum : uint32_t { kSpec = 1, kEmb = 2 };
+struct Hello {
+  uint64_t magic;
+  uint32_t version;
+  int32_t hidden, layers, chunk, max_context;
+  uint64_t model;  // the model directory's fingerprint
+};
+struct HelloReply {
+  uint32_t status;
+  int32_t front_layers;
+};
+struct Cmd {
+  uint32_t op, flags;
+  int32_t rows, pos0, rope_delta, n;
+  uint64_t id;
+};
+}  // namespace wire
+
+/// The saved contexts the front board holds for this one, by id: the ones no longer wanted,
+/// to be dropped with the next command.
+struct FrontStates {
+  std::mutex mu;
+  std::vector<std::pair<int, uint64_t>> drops;  // (connection, id)
+};
+
 struct Model::State::Data {
+  // The front board's part of this context: its id there, and the connection it was saved over.
+  uint64_t front_id = 0;
+  int front_epoch = 0;
+  std::shared_ptr<FrontStates> front_owner;
+  ~Data() {
+    if (front_owner && front_id) {
+      std::lock_guard<std::mutex> g(front_owner->mu);
+      front_owner->drops.emplace_back(front_epoch, front_id);
+    }
+  }
   int vocab = 0, layers = 0, pos = 0, mtp_pos = 0, rope_delta = 0;
   std::vector<int32_t> rpos;
   std::vector<float> mtp_h, logits, f;  // f: the Gated DeltaNet layers' convolution and recurrent states
@@ -470,6 +516,7 @@ struct Model::Impl {
   };
   struct Layer {
     bool attn = false;
+    int dom = 0;  // the NPU address space its weights and programs live in (LoadOptions::address_space_split)
     const float *in_norm = nullptr, *post_norm = nullptr;
     Lin in_proj, out_proj, gate_up, down;
     Lin ab;  // w4, Gated DeltaNet: the a and b gates, int8, beside the int4 rest of in_proj
@@ -495,9 +542,24 @@ struct Model::Impl {
   LoadOptions opt;
   int ncore = npu::kAllCores;  // the NPU cores it runs on: one (0, 1, 2) or all three
   npu::Device dev;
+  // A second NPU address space, for the layers from opt.address_space_split on: their weights,
+  // programs and a set of pass buffers of their own (pass1). bdev: where load() is allocating.
+  std::unique_ptr<npu::Device> dev1;
+  const npu::Device* bdev = &dev;
   std::unique_ptr<WeightFile> wf;
 
   int H = 0, I = 0, V = 0, NL = 0;
+  // The layers this board runs, [L0, L1) of the model's NL: `layers` holds those. All of them,
+  // or the first ones (the front board: no head), or the rest (behind a front board).
+  int L0 = 0, L1 = 0;
+  bool two_rows = false;  // the two-row pass (a speculative step) is built
+  uint64_t model_id = 0;  // model.json's fingerprint
+  std::unique_ptr<Link> front;  // the front board, when the first layers run there
+  int front_epoch = 0;          // connections made so far
+  std::shared_ptr<FrontStates> front_states = std::make_shared<FrontStates>();
+  uint64_t front_next_id = 1;
+  std::vector<char> front_msg;
+  std::map<uint64_t, std::shared_ptr<Model::State>> served;  // the front board: contexts saved for the other
   float eps = 1e-6f;
   int gHeads = 0, gDim = 0, convK = 0, gQkv = 0, gProj = 0;  // Gated DeltaNet (gHeads: value heads)
   int gKHeads = 0;  // its key heads: each serves gHeads / gKHeads value heads
@@ -531,6 +593,8 @@ struct Model::Impl {
 
   std::vector<Layer> layers;
   Pass pass[kPasses];
+  Pass pass1[kPasses];  // the layer buffers again, in the second address space
+  Pass& passOf(const Layer& L, int k) { return L.dom ? pass1[k] : pass[k]; }
   std::vector<std::unique_ptr<Conv2d>> head[kPasses];
   std::unique_ptr<Program> head_prog[kPasses];
   int head_block = 0, head_blocks = 0;  // the vocabulary head's blocks: rows each (the last fewer), count
@@ -645,7 +709,7 @@ struct Model::Impl {
   };
 
   std::unique_ptr<Buffer> npuBuffer(size_t bytes) {
-    auto b = std::make_unique<Buffer>(dev, bytes + 64, Buffer::kCacheable, 7u);
+    auto b = std::make_unique<Buffer>(*bdev, bytes + 64, Buffer::kCacheable, 7u);
     std::memset(b->data(), 0, b->size());
     b->syncToDevice();
     return b;
@@ -685,10 +749,10 @@ struct Model::Impl {
       u = offset128(t.data, t.bytes);
       w = u.data();
     }
-    L.conv[kOne] = std::make_unique<Conv2d>(dev, linearDesc(K, N, 1, w8), w, nullptr, ncore);
+    L.conv[kOne] = std::make_unique<Conv2d>(*bdev, linearDesc(K, N, 1, w8), w, nullptr, ncore);
     for (int k = kTwo; k < kPasses; ++k)
       if (pass[k].used)
-        L.conv[k] = std::make_unique<Conv2d>(dev, linearDesc(K, N, pass[k].M, w8), w, nullptr, ncore,
+        L.conv[k] = std::make_unique<Conv2d>(*bdev, linearDesc(K, N, pass[k].M, w8), w, nullptr, ncore,
                                              *L.conv[kOne]);
     return L;
   }
@@ -727,8 +791,8 @@ struct Model::Impl {
         Conv2dDesc d = linearDesc(kn, N, 2 * pass[k].M, true);
         d.float_output = false;
         d.int4 = true;
-        L.blk[k].push_back(k == kOne ? std::make_unique<Conv2d>(dev, d, w.data(), nullptr, ncore)
-                                     : std::make_unique<Conv2d>(dev, d, w.data(), nullptr, ncore,
+        L.blk[k].push_back(k == kOne ? std::make_unique<Conv2d>(*bdev, d, w.data(), nullptr, ncore)
+                                     : std::make_unique<Conv2d>(*bdev, d, w.data(), nullptr, ncore,
                                                                 *L.blk[kOne][size_t(b)]));
       }
     }
@@ -760,7 +824,7 @@ struct Model::Impl {
 
   /// Binds a layer's four linear layers to a pass's buffers and builds their programs.
   void bindLayer(Layer& L, int k) {
-    Pass& P = pass[k];
+    Pass& P = passOf(L, k);
     const size_t M = size_t(P.M), ie = ieb(), oe = oeb();
     struct {
       Lin* lin;
@@ -772,7 +836,7 @@ struct Model::Impl {
     Buffer* in4[4] = {P.x4.get(), P.mix4.get(), P.x4.get(), P.mid4.get()};
     for (int s = 0; s < 4; ++s) {
       Lin& lin = *st[s].lin;
-      L.prog[k][s] = std::make_unique<Program>(dev, ncore);
+      L.prog[k][s] = std::make_unique<Program>(L.dom ? *dev1 : dev, ncore);
       if (lin.w4) {  // every block (and the a/b gates beside them) in one job
         const size_t W = 2 * M;
 
@@ -857,7 +921,24 @@ struct Model::Impl {
     if (aDim % 16 || aDim > 512 || gDim % 8 || gDim > 256) fail("head sizes: attention a multiple of 16 up to 512, "
                                                                  "Gated DeltaNet a multiple of 8 up to 256");
     for (const json::Value& s : m.at("tokenizer").at("stop_ids").arr) info.stop_ids.push_back(s.integer());
-    mtp = opt.speculative && c.find("mtp") != nullptr;
+    L0 = 0;
+    L1 = NL;
+    model_id = 1469598103934665603ull;
+    {  // the weights' SHA-256 as the converter recorded it (a manifest without one: the manifest)
+      std::string key = readFile(dir + "/model.json");
+      if (const json::Value* f = m.find("files"))
+        if (const json::Value* w = f->find("weights.safetensors")) key = info.precision + w->string();
+      for (unsigned char ch : key) model_id = (model_id ^ ch) * 1099511628211ull;
+    }
+    if (opt.front_layers) {
+      if (!opt.front.empty()) fail("front and front_layers: a board is the front one or has one, not both");
+      if (opt.front_layers < 1 || opt.front_layers >= NL)
+        fail("front_layers: 1 to " + std::to_string(NL - 1) + " of the model's " + std::to_string(NL) + " layers");
+      L1 = opt.front_layers;
+    }
+    if (!opt.front.empty()) frontConnect();  // (L0: the layers the front board runs)
+    two_rows = opt.speculative && c.find("mtp") != nullptr;
+    mtp = two_rows && L1 == NL;
     info.vocab = V;
     info.hidden = H;
     info.layers = NL;
@@ -872,7 +953,7 @@ struct Model::Impl {
     pass[kTwo].M = 2;
     pass[kBlock].M = pass[kBlock2].M = opt.prefill_chunk;
     pass[kOne].used = pass[kBlock].used = true;
-    pass[kTwo].used = mtp;
+    pass[kTwo].used = two_rows;
     pass[kBlock2].used = opt.overlap;
     const Tensor& e = wf->get("embed", w8 ? "I8" : "F16", {V, H});
     if (w8) {
@@ -907,10 +988,14 @@ struct Model::Impl {
 
     const json::Value& types = c.at("layer_types");
     if (int(types.size()) != NL) fail("layer_types does not match the layer count");
-    layers.resize(size_t(NL));
+    layers.resize(size_t(L1 - L0));
     size_t bytes = 0;
-    for (int l = 0; l < NL; ++l) {
-      Layer& L = layers[size_t(l)];
+    if (opt.address_space_split < 0 || opt.address_space_split >= NL) fail("address_space_split: a layer index");
+    if (opt.address_space_split > 0) dev1 = std::make_unique<npu::Device>(npu::Device::open(dev.path(), 1));
+    for (int l = L0; l < L1; ++l) {
+      Layer& L = layers[size_t(l - L0)];
+      L.dom = dev1 && l >= opt.address_space_split;
+      bdev = L.dom ? dev1.get() : &dev;
       const std::string p = "l" + std::to_string(l) + ".";
       if (types[size_t(l)].string() == "attention") {
         loadAttention(L, p, true);
@@ -944,6 +1029,7 @@ struct Model::Impl {
       for (const Lin* x : {&L.in_proj, &L.out_proj, &L.gate_up, &L.down, &L.ab})
         bytes += x->w4 ? size_t(x->K) * x->N / 2 : size_t(x->K) * x->N * ieb();
     }
+    bdev = &dev;
     if (mtp) {
       mtp_ne = f32("mtp.norm_e", {H});
       mtp_nh = f32("mtp.norm_h", {H});
@@ -967,8 +1053,10 @@ struct Model::Impl {
     const int align = w8 ? 32 : 16;
     head_block = (V + 8 * align - 1) / (8 * align) * align;
     head_blocks = (V + head_block - 1) / head_block;
-    const bool head_on[kPasses] = {true, mtp, opt.all_logits, opt.all_logits && opt.overlap};
-    for (int b = 0; b < head_blocks; ++b) {
+    const bool has_head = L1 == NL;  // (the front board has none)
+    const bool head_on[kPasses] = {has_head, has_head && mtp, has_head && opt.all_logits,
+                                   has_head && opt.all_logits && opt.overlap};
+    for (int b = 0; has_head && b < head_blocks; ++b) {
       const int n = std::min(head_block, V - b * head_block);
       const size_t wb = size_t(n) * H * ieb();
       std::vector<uint8_t> u;
@@ -983,7 +1071,9 @@ struct Model::Impl {
           head[k].push_back(std::make_unique<Conv2d>(dev, linearDesc(H, n, pass[k].M, w8), w, nullptr, ncore,
                                                      *head[kOne][size_t(b)]));
     }
-    info.decode_weight_bytes = bytes + e.bytes;
+    info.decode_weight_bytes = bytes + (has_head ? e.bytes : 0);
+    info.first_layer = L0;
+    info.last_layer = L1;
     if (!draft_ids.empty()) {
       const size_t K = draft_ids.size(), rb = size_t(H) * ieb();
       draft_w.resize(K * rb);
@@ -1005,25 +1095,33 @@ struct Model::Impl {
       Pass& P = pass[k];
       if (!P.used) continue;
       const size_t M = size_t(P.M), ie = ieb(), oe = oeb();
-      P.x = npuBuffer(M * size_t(std::max(H, I)) * ie);
-      P.proj = npuBuffer(M * size_t(std::max(gProj, aProj)) * oe);
-      P.mix = npuBuffer(M * size_t(std::max(gHeads * gDim, aHeads * aDim)) * ie);
-      P.o = npuBuffer(M * size_t(H) * oe);
-      P.gu = npuBuffer(M * size_t(2 * I) * oe);
-      P.mid = npuBuffer(M * size_t(I) * ie);
-      P.d = npuBuffer(M * size_t(H) * oe);
-      P.xs.assign(M, 1.f);
-      if (w4) {  // (int4: the NPU reads past a tensor; mapped guards after them)
-        P.x4 = npuBuffer(M * size_t(std::max(H, I)) + 256 * 1024);
-        P.mix4 = npuBuffer(M * size_t(std::max(gHeads * gDim, aHeads * aDim)) + 256 * 1024);
-        P.mid4 = npuBuffer(M * size_t(I) + 256 * 1024);
-        if (gHeads) P.ab = npuBuffer(M * size_t(2 * gHeads) * 4);
-        size_t most = 0;  // (the layers run one after another: one output buffer serves them all)
-        for (const Layer& L : layers)
-          for (const Lin* x : {&L.in_proj, &L.out_proj, &L.gate_up, &L.down})
-            if (x->w4) most = std::max(most, size_t(x->nb) * x->N * 2 * M * 2);
-        P.out16 = npuBuffer(most + 256 * 1024);
+      for (Pass* Q : {&P, dev1 ? &pass1[k] : nullptr}) {  // the layers' buffers, per address space
+        if (!Q) continue;
+        Pass& P = *Q;
+        bdev = Q == &pass1[k] ? dev1.get() : &dev;
+        P.M = int(M);
+        P.used = true;
+        P.x = npuBuffer(M * size_t(std::max(H, I)) * ie);
+        P.proj = npuBuffer(M * size_t(std::max(gProj, aProj)) * oe);
+        P.mix = npuBuffer(M * size_t(std::max(gHeads * gDim, aHeads * aDim)) * ie);
+        P.o = npuBuffer(M * size_t(H) * oe);
+        P.gu = npuBuffer(M * size_t(2 * I) * oe);
+        P.mid = npuBuffer(M * size_t(I) * ie);
+        P.d = npuBuffer(M * size_t(H) * oe);
+        P.xs.assign(M, 1.f);
+        if (w4) {  // (int4: the NPU reads past a tensor; mapped guards after them)
+          P.x4 = npuBuffer(M * size_t(std::max(H, I)) + 256 * 1024);
+          P.mix4 = npuBuffer(M * size_t(std::max(gHeads * gDim, aHeads * aDim)) + 256 * 1024);
+          P.mid4 = npuBuffer(M * size_t(I) + 256 * 1024);
+          if (gHeads) P.ab = npuBuffer(M * size_t(2 * gHeads) * 4);
+          size_t most = 0;  // (the layers run one after another: one output buffer serves them all)
+          for (const Layer& L : layers)
+            for (const Lin* x : {&L.in_proj, &L.out_proj, &L.gate_up, &L.down})
+              if (x->w4) most = std::max(most, size_t(x->nb) * x->N * 2 * M * 2);
+          P.out16 = npuBuffer(most + 256 * 1024);
+        }
       }
+      bdev = &dev;
       if (head_on[k]) P.logits = npuBuffer(M * (size_t(V) + 32) * oe);  // (+32: the last block's whole group)
       for (Layer& L : layers) bindLayer(L, k);
       if (mtp) {
@@ -1848,7 +1946,7 @@ struct Model::Impl {
   /// `spec`: a speculative step's two rows; the Gated DeltaNet writes the
   /// state after the first to the spare copy (and the second's to the live one).
   void layerForward(Layer& L, int k, int rows, int pos0, float* hr, bool spec) {
-    Pass& P = pass[k];
+    Pass& P = passOf(L, k);
     const int PN = L.attn ? aProj : gProj, MX = L.attn ? aHeads * aDim : gHeads * gDim;
     forRows(rows, [&](int t0, int t1, int) {
       for (int t = t0; t < t1; ++t) rmsnorm(&hr[size_t(t) * H], L.in_norm, &xn[size_t(t) * H], H, eps);
@@ -1981,7 +2079,8 @@ struct Model::Impl {
   /// the model's input space at the rotary positions pos3 ([rows][3]).
   /// A block's rows into the residual stream hr: their embeddings (or the given rows), and
   /// their rotary positions from pos0.
-  void embedBlock(const int32_t* ids, int rows, int pos0, const float* emb, const int32_t* pos3, float* hr) {
+  /// The rotary positions of a block's rows.
+  void setRpos(int rows, int pos0, const int32_t* pos3) {
     for (int t = 0; t < rows; ++t) {
       int32_t* r = &rpos[size_t(pos0 + t) * 3];
       if (pos3) {
@@ -1989,6 +2088,11 @@ struct Model::Impl {
       } else {
         r[0] = r[1] = r[2] = pos0 + t + rope_delta;
       }
+    }
+  }
+  void embedBlock(const int32_t* ids, int rows, int pos0, const float* emb, const int32_t* pos3, float* hr) {
+    setRpos(rows, pos0, pos3);
+    for (int t = 0; t < rows; ++t) {
       float* x = &hr[size_t(t) * H];
       if (emb) {
         std::copy(emb + size_t(t) * H, emb + size_t(t + 1) * H, x);
@@ -2026,9 +2130,14 @@ struct Model::Impl {
   void block(const int32_t* ids, int rows, float* all_logits, bool spec, const float* emb = nullptr,
              const int32_t* pos3 = nullptr, bool want = true) {
     const int k = spec ? kTwo : passFor(rows);
-    embedBlock(ids, rows, pos, emb, pos3, h.data());
-    for (int l = 0; l < NL; ++l) {
-      layerForward(layers[size_t(l)], k, rows, pos, h.data(), spec);
+    if (!opt.front.empty()) {  // (a lost connection fails there: never these layers on the embeddings)
+      frontFeed(ids, rows, pos, emb, pos3, spec, h.data());
+      setRpos(rows, pos, pos3);
+    } else {
+      embedBlock(ids, rows, pos, emb, pos3, h.data());
+    }
+    for (int l = L0; l < L1; ++l) {
+      layerForward(layers[size_t(l - L0)], k, rows, pos, h.data(), spec);
       if (capture) cap[size_t(l)].insert(cap[size_t(l)].end(), h.begin(), h.begin() + size_t(rows) * H);
     }
     if (capture) cap_tokens += rows;
@@ -2043,12 +2152,43 @@ struct Model::Impl {
   /// Block b's layer l waits for block b-1's layer l (the recurrent states and the caches are
   /// written in order), its end (final norm, head, the MTP layer) for block b-1's end. Every
   /// block computes what it would one at a time: the same bits.
-  void feedOverlap(const int32_t* ids, int n, float* all_logits, const float* emb, const int32_t* pos3) {
+  ///
+  /// Over two boards the same holds across them. Behind a front board, a block starts from
+  /// the rows that board sends (it was given the whole prompt, and sends each block as its
+  /// layers finish it); on the front board (`out`), a block ends by being sent.
+  void feedOverlap(const int32_t* ids, int n, float* all_logits, const float* emb, const int32_t* pos3,
+                   Link* out = nullptr) {
     const int C = pass[kBlock].M, nb = (n + C - 1) / C, pos_start = pos;
-    std::vector<int> done(size_t(nb), 0);  // per block: its layers done, NL + 1 once it has ended
+    std::vector<int> done(size_t(nb), 0);  // per block: its layers done, L1 + 1 once it has ended
     std::mutex mu;
     std::condition_variable cv;
     std::exception_ptr err;
+    std::vector<float> arrived;  // behind a front board: its rows of every block,
+    std::vector<char> got;       // and which blocks have come
+    std::thread reader;
+    const bool behind = !opt.front.empty();  // (a lost connection fails in frontPrompt)
+    if (behind) {
+      arrived.resize(size_t(n) * H);
+      got.assign(size_t(nb), 0);
+      frontPrompt(ids, n, pos_start, emb, pos3);
+      front_keep = true;
+      reader = std::thread([&] {
+        try {
+          for (int b = 0; b < nb; ++b) {
+            frontRows(&arrived[size_t(b) * C * H], std::min(C, n - b * C));
+            {
+              std::lock_guard<std::mutex> g(mu);
+              got[size_t(b)] = 1;
+            }
+            cv.notify_all();
+          }
+        } catch (...) {
+          std::lock_guard<std::mutex> g(mu);
+          if (!err) err = std::current_exception();
+          cv.notify_all();
+        }
+      });
+    }
     auto lane = [&](int which) {
       std::unique_lock<std::mutex> cpu(mu);
       lane_cpu = &cpu;
@@ -2057,13 +2197,31 @@ struct Model::Impl {
           const int d0 = b * C, rows = std::min(C, n - d0), pos0 = pos_start + d0;
           const int k = rows > 2 ? (which ? kBlock2 : kBlock) : passFor(rows);
           float* hr = which ? h2.data() : h.data();
-          embedBlock(ids + d0, rows, pos0, emb ? emb + size_t(d0) * H : nullptr, pos3 ? pos3 + size_t(d0) * 3 : nullptr,
-                     hr);
-          for (int l = 0; l <= NL; ++l) {
+          const int32_t* p3 = pos3 ? pos3 + size_t(d0) * 3 : nullptr;
+          if (behind) {
+            cv.wait(cpu, [&] { return err || got[size_t(b)]; });
+            if (err) break;
+            std::copy(&arrived[size_t(d0) * H], &arrived[size_t(d0 + rows) * H], hr);
+            setRpos(rows, pos0, p3);
+          } else {
+            embedBlock(ids + d0, rows, pos0, emb ? emb + size_t(d0) * H : nullptr, p3, hr);
+          }
+          for (int l = L0; l <= L1; ++l) {
             cv.wait(cpu, [&] { return err || b == 0 || done[size_t(b - 1)] > l; });
             if (err) break;
-            if (l < NL) {
-              layerForward(layers[size_t(l)], k, rows, pos0, hr, false);
+            if (l < L1) {
+              layerForward(layers[size_t(l - L0)], k, rows, pos0, hr, false);
+            } else if (out) {
+              std::vector<char> msg(4 + size_t(rows) * H * 4, 0);  // status 0, the rows
+              std::memcpy(msg.data() + 4, hr, size_t(rows) * H * 4);
+              cpu.unlock();  // (the other block's work goes on while this one is sent)
+              try {
+                out->write(msg.data(), msg.size());
+              } catch (...) {
+                cpu.lock();
+                throw;
+              }
+              cpu.lock();
             } else {
               HoldCpu hold;  // (the head's and the MTP layer's buffers are shared)
               finishBlock(rows, k, hr, all_logits ? all_logits + size_t(d0) * V : nullptr, false,
@@ -2086,8 +2244,304 @@ struct Model::Impl {
     });
     lane(0);
     other.join();
-    if (err) std::rethrow_exception(err);
+    if (reader.joinable()) {
+      if (err && front) front->shutdown();  // (its read would wait for blocks nobody will use)
+      reader.join();
+      front_keep = false;
+    }
+    if (err) {
+      if (front) front.reset();  // the two boards are out of step: reset() connects again
+      std::rethrow_exception(err);
+    }
     pos = pos_start + n;
+  }
+
+  // ---- over two boards -------------------------------------------------------------
+  bool front_keep = false;  // a prompt's reader thread is using the connection: it is dropped after it
+  [[noreturn]] void frontLost(const std::string& why) {
+    if (!front_keep) front.reset();
+    fail("the front board (" + opt.front + "): " + why + "; reset() connects to it again");
+  }
+  /// Connects to the front board and learns which layers it runs.
+  void frontConnect() {
+    auto link = std::make_unique<Link>();
+    wire::HelloReply r;
+    std::string refused;
+    try {
+      link->connect(opt.front, 120);
+      wire::Hello hi{wire::kMagic, wire::kVersion, H, NL, opt.prefill_chunk, opt.max_context, model_id};
+      link->write(&hi, sizeof hi);
+      link->read(&r, sizeof r);
+      if (r.status) {  // (a refusal: the status, the message's length, the message)
+        refused.assign(std::min<uint32_t>(uint32_t(r.front_layers), 4096), ' ');
+        link->read(&refused[0], refused.size());
+      }
+    } catch (const LinkError& e) {
+      fail("the front board (" + opt.front + ") cannot be reached: " + e.what());
+    }
+    if (r.status) fail("the front board (" + opt.front + ") refused: " + refused);
+    if (r.front_layers < 1 || r.front_layers >= NL) fail("the front board reports a bad layer count");
+    if (front_epoch && r.front_layers != L0) fail("the front board now runs a different number of layers");
+    L0 = r.front_layers;
+    front = std::move(link);
+    ++front_epoch;
+  }
+  void frontNeed() {
+    if (!front) fail("the connection to the front board (" + opt.front + ") was lost; reset() connects to it again");
+  }
+  /// A command to the front board (after the drops of saved contexts no longer wanted).
+  void frontSend(uint32_t op, uint32_t flags, int rows, int pos0, int n, uint64_t id, const void* a = nullptr,
+                 size_t na = 0, const void* b = nullptr, size_t nb = 0, const void* c = nullptr, size_t nc = 0) {
+    frontNeed();
+    front_msg.clear();
+    auto add = [&](const void* p, size_t len) {
+      const char* q = static_cast<const char*>(p);
+      front_msg.insert(front_msg.end(), q, q + len);
+    };
+    {
+      std::lock_guard<std::mutex> g(front_states->mu);
+      for (const auto& d : front_states->drops)
+        if (d.first == front_epoch) {
+          const wire::Cmd drop{wire::kDrop, 0, 0, 0, 0, 0, d.second};
+          add(&drop, sizeof drop);
+        }
+      front_states->drops.clear();
+    }
+    const wire::Cmd cmd{op, flags, rows, pos0, rope_delta, n, id};
+    add(&cmd, sizeof cmd);
+    if (na) add(a, na);
+    if (nb) add(b, nb);
+    if (nc) add(c, nc);
+    try {
+      front->write(front_msg.data(), front_msg.size());
+    } catch (const LinkError& e) {
+      frontLost(e.what());
+    }
+  }
+  /// The front board's answer: nothing more when it is 0, else its message, thrown.
+  void frontStatus() {
+    uint32_t st = 0, len = 0;
+    std::string msg;
+    try {
+      front->read(&st, 4);
+      if (!st) return;
+      front->read(&len, 4);
+      msg.assign(std::min<uint32_t>(len, 4096), ' ');
+      front->read(&msg[0], msg.size());
+    } catch (const LinkError& e) {
+      frontLost(e.what());
+    }
+    if (!front_keep) front.reset();  // (it refused: the two contexts no longer agree)
+    fail("the front board (" + opt.front + "): " + msg);
+  }
+  void frontRows(float* hr, int rows) {
+    frontStatus();
+    try {
+      front->read(hr, size_t(rows) * H * 4);
+    } catch (const LinkError& e) {
+      frontLost(e.what());
+    }
+  }
+  /// One block through the front board's layers: its rows into hr.
+  void frontFeed(const int32_t* ids, int rows, int pos0, const float* emb, const int32_t* pos3, bool spec, float* hr) {
+    const auto a = Clock::now();
+    const uint32_t flags = (spec ? wire::kSpec : 0u) | (emb ? wire::kEmb : 0u);
+    frontSend(wire::kFeed, flags, rows, pos0, rows, 0, ids, size_t(rows) * 4, emb, emb ? size_t(rows) * H * 4 : 0,
+              emb ? pos3 : nullptr, emb ? size_t(rows) * 12 : 0);
+    frontRows(hr, rows);
+    tm.front_ms += msSince(a);
+  }
+  /// A whole prompt to the front board: it answers block by block (frontRows).
+  void frontPrompt(const int32_t* ids, int n, int pos0, const float* emb, const int32_t* pos3) {
+    frontSend(wire::kPrompt, emb ? wire::kEmb : 0u, 0, pos0, n, 0, ids, size_t(n) * 4, emb,
+              emb ? size_t(n) * H * 4 : 0, emb ? pos3 : nullptr, emb ? size_t(n) * 12 : 0);
+  }
+  void frontSimple(uint32_t op, uint64_t id = 0) {
+    const auto a = Clock::now();
+    frontSend(op, 0, 0, pos, 0, id);
+    frontStatus();
+    tm.front_ms += msSince(a);
+  }
+
+  /// The front board's loop: one other board at a time, its commands until it leaves.
+  [[noreturn]] void serveFront(const std::string& host, int port) {
+    if (L1 == NL) fail("serveFront: load the model with LoadOptions::front_layers");
+    const int lfd = Link::listenOn(host, port);
+    if (first_cpu >= 0) pinTo(first_cpu);
+    for (;;) {
+      Link c;
+      c.accept(lfd);
+      // The board to serve is one that has said who it is: a connection that says nothing, or
+      // something else, is dropped, and the next one waits those few seconds, not refused.
+      try {
+        if (!greet(c)) continue;
+      } catch (const std::exception&) {
+        continue;
+      }
+      // While that board is served, any other that connects is told so at once.
+      std::atomic<bool> busy{true};
+      std::thread others([&] {
+        while (busy) {
+          pollfd pf{lfd, POLLIN, 0};
+          if (::poll(&pf, 1, 100) <= 0 || !busy) continue;
+          try {
+            Link x;
+            x.accept(lfd);
+            x.setReadTimeout(2);  // (one that says nothing must not keep this thread from ending)
+            wire::Hello hi;
+            x.read(&hi, sizeof hi);
+            sendStatus(x, "this front board is serving another board");
+          } catch (const std::exception&) {
+          }
+        }
+      });
+      try {
+        serveOne(c);
+      } catch (const std::exception& e) {
+        std::fprintf(stderr, "rcdl llm front: %s\n", e.what());
+      }
+      busy = false;
+      others.join();
+      if (std::getenv("RCDL_LLM_FRONT_TIMING"))
+        std::fprintf(stderr, "rcdl llm front: %d single blocks in %.1f ms (NPU %.1f ms / %d, GDN %.1f, attention %.1f, in/out %.1f)\n",
+                     tm.decode_tokens, tm.decode_ms, tm.npu_ms, tm.npu_submissions, tm.gdn_ms, tm.attention_ms, tm.io_ms);
+      tm = Timing();
+      served.clear();
+      reset();
+    }
+  }
+  static void sendStatus(Link& c, const std::string& error) {
+    std::vector<char> m(8 + error.size());
+    const uint32_t st = 1, len = uint32_t(error.size());
+    std::memcpy(m.data(), &st, 4);
+    std::memcpy(m.data() + 4, &len, 4);
+    std::memcpy(m.data() + 8, error.data(), error.size());
+    c.write(m.data(), m.size());
+  }
+  /// The other board's introduction: true once it is accepted (it was told this board's layers).
+  bool greet(Link& c) {
+    wire::Hello hi;
+    c.setReadTimeout(3);  // (a connection that says nothing does not hold the front board)
+    c.read(&hi, sizeof hi);
+    c.setReadTimeout(0);  // (its commands come whenever it has work)
+    std::string no;
+    if (hi.magic != wire::kMagic || hi.version != wire::kVersion) no = "another protocol version: update RCDL on both boards";
+    else if (hi.model != model_id || hi.hidden != H || hi.layers != NL) no = "a different model directory";
+    else if (hi.chunk != opt.prefill_chunk) no = "prefill_chunk differs (" + std::to_string(opt.prefill_chunk) + " here)";
+    else if (hi.max_context > opt.max_context) no = "max_context is " + std::to_string(opt.max_context) + " here, less than asked";
+    if (!no.empty()) {
+      sendStatus(c, no);
+      return false;
+    }
+    const wire::HelloReply ok{0, L1};
+    c.write(&ok, sizeof ok);
+    return true;
+  }
+  void serveOne(Link& c) {
+    std::vector<int32_t> ids, p3;
+    std::vector<float> rows_in;
+    std::vector<char> msg;
+    for (;;) {
+      wire::Cmd cmd;
+      if (!c.readOrEnd(&cmd, sizeof cmd)) return;
+      const int n = cmd.op == wire::kFeed ? cmd.rows : cmd.op == wire::kPrompt ? cmd.n : 0;
+      if (n < 0 || n > opt.max_context) throw LinkError("a malformed command");
+      const bool emb = cmd.flags & wire::kEmb;
+      if (n) {  // (read whole before anything can fail: the stream stays in step)
+        ids.resize(size_t(n));
+        c.read(ids.data(), size_t(n) * 4);
+        if (emb) {
+          rows_in.resize(size_t(n) * H);
+          p3.resize(size_t(n) * 3);
+          c.read(rows_in.data(), rows_in.size() * 4);
+          c.read(p3.data(), p3.size() * 4);
+        }
+      }
+      if (cmd.op == wire::kDrop) {
+        served.erase(cmd.id);
+        continue;
+      }
+      try {
+        const float* e = emb ? rows_in.data() : nullptr;
+        const int32_t* q = emb ? p3.data() : nullptr;
+        switch (cmd.op) {
+          case wire::kFeed: {
+            const bool spec = cmd.flags & wire::kSpec;
+            if (cmd.pos0 != pos) fail("out of step: position " + std::to_string(pos) + " here, " + std::to_string(cmd.pos0) + " asked");
+            if (n < 1 || n > pass[kBlock].M || pos + n > opt.max_context) fail("a block of " + std::to_string(n) + " rows does not fit");
+            if (spec && (n != 2 || !pass[kTwo].used)) fail("speculative steps need the front board loaded with speculative on");
+            rope_delta = cmd.rope_delta;
+            const int k = spec ? kTwo : passFor(n);
+            const auto t0 = Clock::now();
+            embedBlock(ids.data(), n, pos, e, q, h.data());
+            for (int l = L0; l < L1; ++l) layerForward(layers[size_t(l - L0)], k, n, pos, h.data(), spec);
+            pos += n;
+            msg.assign(4 + size_t(n) * H * 4, 0);
+            std::memcpy(msg.data() + 4, h.data(), size_t(n) * H * 4);
+            c.write(msg.data(), msg.size());
+            tm.decode_ms += msSince(t0);
+            ++tm.decode_tokens;
+            break;
+          }
+          case wire::kPrompt: {
+            if (cmd.pos0 != pos) fail("out of step: position " + std::to_string(pos) + " here, " + std::to_string(cmd.pos0) + " asked");
+            if (n < 1 || pos + n > opt.max_context) fail("a prompt of " + std::to_string(n) + " tokens does not fit");
+            rope_delta = cmd.rope_delta;
+            const int C = pass[kBlock].M;
+            if (opt.overlap && n > C) {
+              feedOverlap(ids.data(), n, nullptr, e, q, &c);
+            } else {
+              for (int d0 = 0; d0 < n; d0 += C) {
+                const int rows = std::min(C, n - d0), k = passFor(rows);
+                embedBlock(ids.data() + d0, rows, pos, e ? e + size_t(d0) * H : nullptr, q ? q + size_t(d0) * 3 : nullptr, h.data());
+                for (int l = L0; l < L1; ++l) layerForward(layers[size_t(l - L0)], k, rows, pos, h.data(), false);
+                pos += rows;
+                msg.assign(4 + size_t(rows) * H * 4, 0);
+                std::memcpy(msg.data() + 4, h.data(), size_t(rows) * H * 4);
+                c.write(msg.data(), msg.size());
+              }
+            }
+            break;
+          }
+          case wire::kReset:
+            reset();
+            sendOk(c);
+            break;
+          case wire::kSave: {
+            auto st = std::make_shared<Model::State>();
+            st->d->vocab = V;
+            st->d->layers = NL;
+            save(*st->d);
+            served[cmd.id] = std::move(st);
+            sendOk(c);
+            break;
+          }
+          case wire::kRestore: {
+            const auto it = served.find(cmd.id);
+            if (it == served.end()) fail("no such saved context");
+            restore(*it->second->d);
+            sendOk(c);
+            break;
+          }
+          case wire::kReject:  // a speculative step's draft was wrong: back to the state after its first token
+            pos -= 1;
+            for (Layer& L : layers)
+              if (!L.attn) L.cur = 1 - L.cur;
+            sendOk(c);
+            break;
+          default:
+            throw LinkError("an unknown command");
+        }
+      } catch (const LinkError&) {
+        throw;
+      } catch (const std::exception& ex) {
+        sendStatus(c, ex.what());
+      }
+    }
+  }
+  static void sendOk(Link& c) {
+    const uint32_t st = 0;
+    c.write(&st, 4);
   }
 
   // ---- the multi-token-prediction layer --------------------------------------
@@ -2158,6 +2612,7 @@ struct Model::Impl {
 
   void feed(const int32_t* ids, int n, float* all_logits, const float* emb = nullptr, const int32_t* pos3 = nullptr) {
     if (n <= 0) fail("feed: no tokens");
+    if (L1 != NL) fail("this board runs the model's first layers for another one (serveFront()), not the model");
     if (pos + n > opt.max_context)
       fail("context full: " + std::to_string(pos) + " + " + std::to_string(n) + " tokens past max_context " +
            std::to_string(opt.max_context));
@@ -2226,6 +2681,7 @@ struct Model::Impl {
       ++tm.spec_accepted;
     } else {
       // The draft was wrong: back to the state after cur.
+      if (front) frontSimple(wire::kReject);
       pos -= 1;
       for (Layer& L : layers)
         if (!L.attn) L.cur = 1 - L.cur;
@@ -2274,9 +2730,24 @@ struct Model::Impl {
     for (const Layer& L : layers) keep(L, pos);
     if (mtp) keep(mtp_layer, mtp_pos);
   }
+  /// The front board saves its layers' part under an id this context keeps.
+  void frontSave(Model::State::Data& s) {
+    if (!front) return;
+    const uint64_t id = front_next_id++;
+    frontSimple(wire::kSave, id);
+    s.front_id = id;
+    s.front_epoch = front_epoch;
+    s.front_owner = front_states;
+  }
   void restore(const Model::State::Data& s) {
     for (AttnNpu& A : attn_npu) A.synced = 0;  // the cache is another context's now
     if (s.vocab != V || s.layers != NL || s.pos > opt.max_context) fail("restore: a state of another model");
+    if (!opt.front.empty()) {
+      frontNeed();
+      if (!s.front_id || s.front_epoch != front_epoch)
+        fail("restore: this context was saved before the connection to the front board was lost");
+      frontSimple(wire::kRestore, s.front_id);
+    }
     pos = s.pos;
     mtp_pos = s.mtp_pos;
     rope_delta = s.rope_delta;
@@ -2307,16 +2778,29 @@ struct Model::Impl {
   }
 
   void reset() {
+    if (!opt.front.empty()) {
+      bool ok = false;
+      if (front) {
+        try {
+          frontSimple(wire::kReset);
+          ok = true;
+        } catch (const Error&) {  // (a connection gone stale: connect again below)
+        }
+      }
+      if (!ok) frontConnect();  // (a new connection starts from an empty context there)
+    }
     pos = 0;
     mtp_pos = 0;
     rope_delta = 0;
     mtp_h.clear();
     mtp_t.clear();
-    for (Layer& L : layers)
+    for (Layer& L : layers) {
+      L.cur = 0;
       for (int b = 0; b < 2; ++b) {
         std::fill(L.conv_state[b].begin(), L.conv_state[b].end(), 0.f);
         std::fill(L.state[b].begin(), L.state[b].end(), 0.f);
       }
+    }
   }
 };
 
@@ -2349,6 +2833,7 @@ std::shared_ptr<const Model::State> Model::save() const {
   s->d->vocab = p_->V;
   s->d->layers = p_->NL;
   p_->save(*s->d);
+  p_->frontSave(*s->d);
   return s;
 }
 void Model::restore(const State& state) { p_->restore(*state.d); }
@@ -2380,7 +2865,10 @@ const float* Model::feedEmbeddings(const float* rows, const int32_t* pos3, int n
 }
 int Model::ropePosition() const { return p_->pos + p_->rope_delta; }
 
+void Model::serveFront(const std::string& host, int port) { p_->serveFront(host, port); }
+
 void Model::captureLayers(bool on) {
+  if (on && (p_->L0 != 0 || p_->L1 != p_->NL)) fail("captureLayers: every layer on this board");
   p_->capture = on;
   if (on) {
     for (auto& c : p_->cap) c.clear();

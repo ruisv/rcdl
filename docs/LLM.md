@@ -248,11 +248,15 @@ token, and an English word is about 1.3 tokens.
 - **When it is full,** a prompt and its `max_new_tokens` must still fit in it. If they do not,
   `chat` raises `ValueError: prompt (…) + max_new_tokens (…) exceed the context (8192)`. Drop
   old turns from `messages`, or load the model with a larger context.
-- **Only new tokens are fed.** When a prompt continues what the model already holds, as the next
-  turn of a conversation does, only its new tokens are fed.
-- **Saved contexts.** The model also saves its last `prefix_cache` (4) contexts: at the end of
-  every reply, and at the end of a system prompt. Another conversation with the same system
-  prompt, or one of several conversations taking turns, continues from one of them.
+- **Only new tokens are fed.** A conversation's next turn reads the last reply and the new
+  message, not the conversation again: the model saves the context just before each reply
+  starts, and the next prompt continues from there. (The chat template writes an earlier reply
+  into the next prompt without its thinking block, so the context after a reply is not where the
+  next prompt continues.) A raw prompt (`generate`) that continues what the model holds feeds
+  only its new tokens too.
+- **Saved contexts.** The model keeps its last `prefix_cache` (4) saved contexts: a chat's turns,
+  the end of a system prompt, the end of a raw generation. Another conversation with the same
+  system prompt, or one of several conversations taking turns, continues from one of them.
 - **Anything else starts over.** Editing an earlier message, for example, feeds the whole
   conversation again. `m.reset()` empties the context.
 
@@ -295,6 +299,7 @@ keeps at most two of its own, besides the one at its system prompt.
 | `overlap` | True | a prompt of more than one block runs two blocks at once, a layer apart ([How it works](#how-it-works)): the same results, faster; False feeds one block at a time |
 | `npu_attention` | True | a prompt over a context of 1024 tokens or more computes its attention's matrix products on the NPU, in float16 ([How it works](#how-it-works)); False keeps all of it on the CPU, and the NPU memory for the cache's copy |
 | `prefix_cache` | 4 | how many contexts are saved to continue from (0 saves none) |
+| `front` | `""` | `"host:port"`: the model's first layers run on another board ([one model over two boards](#one-model-over-two-boards)) |
 | `threads` | 4 | the CPU worker threads, pinned to the big cores (`pin_threads=True`) |
 | `prefill_chunk` | 64 | how many prompt tokens are fed to the NPU at once |
 | `all_logits` | False | keep the logits of every prompt position (for `perplexity`) |
@@ -334,6 +339,7 @@ python -m rcdl.llm.serve qwen3.5-0.8b-w8 --host 0.0.0.0 --port 8000 --api-key ch
 | `--max-context` | 8192 | the context's size in tokens ([The context](#the-context)) |
 | `--prefix-cache` | 8 | how many contexts are saved to continue from |
 | `--name` | the directory's name | the model id that `/v1/models` reports |
+| `--front` | none | `HOST:PORT`: the model's first layers run on another board ([one model over two boards](#one-model-over-two-boards)) |
 
 Besides what the model needs (`tokenizers`, and `pillow` for images), the server uses only
 Python's standard library. Its endpoints:
@@ -441,8 +447,10 @@ r = client.chat.completions.create(model="qwen3.5-0.8b-w8", max_tokens=256, mess
 - A wrong API key gets a 401.
 
 **One request at a time:** the others wait their turn. A conversation's next turn continues from
-the context the model holds. Several conversations taking turns, or sharing a system prompt,
-continue from saved contexts (`--prefix-cache`).
+the context saved before its last reply: the model reads that reply and the new message, not the
+conversation again. Several conversations taking turns, or sharing a system prompt, continue from
+their saved contexts (`--prefix-cache`). For several people at once, see
+[Several boards](#several-boards).
 
 **As a service** that starts with the board, `/etc/systemd/system/rcdl-llm.service`:
 
@@ -533,6 +541,222 @@ alone (in C++ `LoadOptions::npu_core`, in `llm_run` `--core 0`).
 | both: language model on core 0, yolo11n on cores 1 and 2 | 9.4 to 11.2 tokens/s | 124 frames/s |
 
 The tokens are the same on one core as on three.
+
+## Several boards
+
+Boards on one network can share the work in three ways. The first two change nothing in the
+model; the third runs one model over two boards.
+
+| you have | use | what you get |
+|---|---|---|
+| several people talking to the model at once | [a router](#a-router-in-front-of-several-boards) in front of boards that each run the whole model | each board answers one person: two boards, twice the tokens per second |
+| speech or vision models beside the language model | [the language model on a board of its own](#the-language-model-on-a-board-of-its-own) | neither waits for the other's NPU jobs |
+| long prompts from one person | [one model over two boards](#one-model-over-two-boards) | a long prompt is read about twice as fast; generation keeps its speed |
+
+The numbers below are from an RK3588S and an RK3588 board on gigabit Ethernet through a switch,
+Qwen3.5-0.8B `w8`, at pinned clocks unless stated. In the commands, `board-a` and `board-b` stand
+for the boards' host names or addresses.
+
+### A router in front of several boards
+
+Every board serves the model; one address stands in front of them:
+
+```bash
+# on every board
+python -m rcdl.llm.serve models/qwen3.5-0.8b-w8 --host 0.0.0.0 --port 8000
+
+# on one of them. (The router uses only Python's standard library: on a machine without RCDL,
+# copy the package's rcdl/llm/router.py there and run `python router.py` with the same arguments.)
+python -m rcdl.llm.router --backend http://board-a:8000 --backend http://board-b:8000 \
+    --host 0.0.0.0 --port 8080
+```
+
+Clients talk to `http://ROUTER:8080/v1` as they would to one board: the same endpoints, the same
+`Authorization` header, which the router passes on.
+
+- **A conversation stays on its board.** Its next turn goes to the board that answered the last
+  one, which still holds its context and reads only the new message.
+- **A new conversation goes to the board with the fewest requests in flight**, so two boards
+  answer two people at once.
+- **A board that cannot be reached is left out** for `--retry-after` seconds (10), and its
+  requests go to the others; its conversations start over there. A reply that already started is
+  not restarted. `GET /health` reports every board.
+
+| | tokens/s in all |
+|---|---:|
+| one board, one conversation | 32.9 |
+| one board, two conversations at once (the second waits) | 32.1 |
+| two boards behind the router, two conversations at once | 65.3 |
+
+The text is the same as from a board asked directly. A 950-token conversation's next turn starts
+answering after 0.25 s, through the router as directly.
+
+### The language model on a board of its own
+
+Speech and vision models that run beside the language model on one board make its NPU jobs wait
+([Sharing the NPU](#sharing-the-npu-with-vision-models)). With a second board, serve the language
+model there and reach it over the network:
+
+```bash
+# on the language model's board
+python -m rcdl.llm.serve models/qwen3.5-0.8b-w8 --host 0.0.0.0 --port 8000
+
+# on the board with the microphone
+python examples/voice_assistant.py --llm http://board-a:8000
+```
+
+In your own code, `rcdl.llm.client` is a small client for such a server (the standard library
+only):
+
+```python
+from rcdl.llm import client
+
+for piece in client.stream_chat("http://board-a:8000", messages, max_tokens=80):
+    print(piece, end="", flush=True)
+text = client.chat("http://board-a:8000", messages)
+```
+
+Any other field of the request goes in as a keyword (`temperature`, `stop`, `enable_thinking`,
+...); `api_key=` sends the key. A request the server refuses, or a server that cannot be reached,
+raises `client.ServerError`.
+
+With speech synthesis running without pause on the same board, generation fell from 29.7 to
+18.3 tokens/s (default governors); on a board of its own it kept its speed.
+
+### One model over two boards
+
+One board, the front board, runs the model's first layers. The other runs the rest and
+everything else: the prompt goes to it and the text comes from it. Both need the same model
+directory.
+
+```bash
+# on the front board
+python -m rcdl.llm.front models/qwen3.5-0.8b-w8 --port 8001
+
+# on the other board: any of
+python -m rcdl.llm.serve models/qwen3.5-0.8b-w8 --front board-a:8001 --host 0.0.0.0
+python -c 'import rcdl.llm; m = rcdl.llm.load("models/qwen3.5-0.8b-w8", front="board-a:8001"); print(m.chat([{"role": "user", "content": "Hello!"}]))'
+llm_run models/qwen3.5-0.8b-w8 bench --prompt 8000 --front board-a:8001
+```
+
+(In C++: `LoadOptions::front_layers` and `Model::serveFront()` on the front board,
+`LoadOptions::front` on the other; `llm_run MODEL_DIR front --front-layers 12` is a front board
+without Python.)
+
+**The results are those of one board**, bit for bit: the same logits, the same tokens with
+speculative decoding, the same text for the same seed. The tests check it.
+
+**What it is for: long prompts.** A prompt's blocks are in flight on both boards at once, each
+block passing from the front board's layers to the other's:
+
+| | one board | two boards |
+|---|---:|---:|
+| a 2048-token prompt | 3.9 s | 2.1 s |
+| an 8000-token prompt | 17.3 s | 8.9 s |
+| generation, a token at a time | 29.3 tokens/s | 28.7 tokens/s |
+| generation, speculative | 40.9 tokens/s | 40.9 tokens/s |
+
+**What it does not do: generate faster.** A generated token passes through one board's layers,
+then the other's, so it takes as long as on one board, plus a quarter of a millisecond on the
+network. For several people at once, a router in front of two whole models does more: it doubles
+generation as well.
+
+**Under the default governors, generation over two boards is slower** than on one, unless the
+clocks are held: see [the next section](#clocks-when-one-model-runs-over-two-boards).
+
+Things to know:
+
+- **Each board holds only its layers' weights** in NPU memory. `--layers N` on the front board
+  sets how many it runs (default: half). The other board learns it when it connects.
+- **Start the front board first**; the other connects when it loads the model. `--max-context` on
+  the front board must be at least the other board's.
+- **One board at a time** uses a front board; a second one is refused at once.
+- **If the front board goes away**, the request in progress fails with a message that names the
+  front board, and the server answers it with an error. The next request connects again, from an
+  empty context (the saved contexts were on the front board too). If it is still away, that
+  request fails the same way.
+- **The connection** is plain TCP on a port of its own: neither authenticated nor encrypted. Use
+  it on a network you trust, and do not expose the port.
+- **The network** is not the limit on gigabit Ethernet: a token is 4 KB, a prompt block 256 KB,
+  under 2% of the time either way. Wi-Fi works but adds its latency to every token.
+
+### Clocks when one model runs over two boards
+
+A board under its default governors lowers its CPU, memory and NPU clocks when it is idle. When
+one model generates over two boards, each board waits while the other works on the token, about
+half of the time, and the governors treat that as idle. Generation is then slower than on one
+board, which is busy all the time and keeps its clocks up by itself. Reading a prompt is not
+affected: both boards are busy.
+
+| generation, tokens/s | a token at a time | speculative |
+|---|---:|---:|
+| one board, default governors | 29.2 | 36.1 |
+| two boards, default governors | 19.1 | 26.8 |
+| two boards, CPU governor `performance` on both | 26.4 | 34.9 |
+| two boards, CPU, memory and NPU clocks held on both | 28.7 | 40.9 |
+
+RCDL does not change a board's governors by itself: held clocks cost power and heat whenever the
+board is idle, and that is your decision. To hold them, on **both** boards:
+
+```bash
+# CPU: the performance governor (this matters most)
+for p in /sys/devices/system/cpu/cpufreq/policy*; do
+  echo performance | sudo tee $p/scaling_governor
+done
+# memory (DDR) and NPU: the lowest frequency they may choose, raised to the highest
+cat /sys/class/devfreq/dmc/max_freq | sudo tee /sys/class/devfreq/dmc/min_freq
+NPU=$(ls -d /sys/class/devfreq/*.npu)
+cat $NPU/max_freq | sudo tee $NPU/min_freq
+```
+
+Check what is set, and what the board is doing now:
+
+```bash
+cat /sys/devices/system/cpu/cpufreq/policy*/scaling_governor
+cat /sys/class/devfreq/dmc/min_freq /sys/class/devfreq/dmc/cur_freq
+```
+
+To go back to the defaults, write the former values (they are also what a reboot restores):
+
+```bash
+for p in /sys/devices/system/cpu/cpufreq/policy*; do
+  echo schedutil | sudo tee $p/scaling_governor     # or the governor the first command showed before
+done
+cat /sys/class/devfreq/dmc/available_frequencies     # the first is the lowest
+echo 528000000 | sudo tee /sys/class/devfreq/dmc/min_freq
+echo 300000000 | sudo tee $NPU/min_freq
+```
+
+The names differ between kernels: if `/sys/class/devfreq/dmc` is missing, the kernel does not
+scale the memory clock and there is nothing to hold; the governor names a board offers are in
+`scaling_available_governors`.
+
+To hold the clocks only while the service runs, let its systemd unit set and restore them
+(the front board's unit; the other board's is the same with its own `ExecStart`):
+
+```ini
+[Unit]
+Description=RCDL language model, front board
+After=network-online.target
+
+[Service]
+User=rcdl
+# "+": these lines run as root
+ExecStartPre=+/bin/sh -c 'for p in /sys/devices/system/cpu/cpufreq/policy*; do echo performance > $p/scaling_governor; done'
+ExecStartPre=+/bin/sh -c 'cat /sys/class/devfreq/dmc/max_freq > /sys/class/devfreq/dmc/min_freq'
+ExecStart=/opt/conda/envs/rcdl/bin/python -m rcdl.llm.front /opt/models/qwen3.5-0.8b-w8 --port 8001
+ExecStopPost=+/bin/sh -c 'for p in /sys/devices/system/cpu/cpufreq/policy*; do echo schedutil > $p/scaling_governor; done'
+ExecStopPost=+/bin/sh -c 'echo 528000000 > /sys/class/devfreq/dmc/min_freq'
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+```
+
+If power matters more than generation speed, leave the governors alone and use the two boards
+for what does not depend on them: long prompts are read twice as fast either way. Or keep the
+whole model on each board behind a router: one board alone is busy all the time while it
+generates, and needs none of this.
 
 ## Troubleshooting
 

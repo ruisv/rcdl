@@ -26,7 +26,12 @@
 // Common: --chunk C (prefill block), --ctx N (max context), --threads N,
 // --core C (the NPU core it runs on, 0..2; default all three), --cpu-attention
 // (every attention on the CPU, LoadOptions::npu_attention off), --no-overlap (a prompt one
-// block at a time, LoadOptions::overlap off).
+// block at a time, LoadOptions::overlap off), --space-split L (the layers from L on in a second
+// NPU address space, LoadOptions::address_space_split), --front HOST:PORT (the first layers run
+// on another board, LoadOptions::front).
+//
+//   llm_run MODEL_DIR front --front-layers N [--port 8001]
+//       the front board of a model over two boards: serves its first N layers.
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -126,6 +131,7 @@ void printTiming(const Model& m) {
               t.decode_tokens ? t.decode_ms / t.decode_tokens : 0.0);
   std::printf("  NPU %.1f ms over %d submissions; GDN %.1f ms; attention %.1f ms; NPU in/out %.1f ms\n", t.npu_ms,
               t.npu_submissions, t.gdn_ms, t.attention_ms, t.io_ms);
+  if (t.front_ms > 0) std::printf("  waiting for the front board %.1f ms\n", t.front_ms);
   if (t.spec_steps)
     std::printf("  speculative: %d steps, draft taken %d (%.3f), %.2f tokens a step\n", t.spec_steps, t.spec_accepted,
                 double(t.spec_accepted) / t.spec_steps, double(t.decode_tokens) / t.spec_steps);
@@ -141,7 +147,7 @@ int main(int argc, char** argv) {
   const std::string dir = argv[1], mode = argv[2];
   std::vector<std::string> pos_args;
   LoadOptions o;
-  int from = -1, nwin = -1, tokens = 64, prompt_len = 512, repeat = 1;
+  int from = -1, nwin = -1, tokens = 64, prompt_len = 512, repeat = 1, port = 8001;
   bool decode_only = false, spec = false;
   std::string out, logits_out, pos_list = "0,1,63,64,255,256,400,511", suppress, top1_out;
   for (int i = 3; i < argc; ++i) {
@@ -156,6 +162,10 @@ int main(int argc, char** argv) {
     else if (a == "--core") o.npu_core = std::atoi(val().c_str());
     else if (a == "--cpu-attention") o.npu_attention = false;
     else if (a == "--no-overlap") o.overlap = false;
+    else if (a == "--space-split") o.address_space_split = std::atoi(val().c_str());
+    else if (a == "--front") o.front = val();
+    else if (a == "--front-layers") o.front_layers = std::atoi(val().c_str());
+    else if (a == "--port") port = std::atoi(val().c_str());
     else if (a == "--from") from = std::atoi(val().c_str());
     else if (a == "--windows") nwin = std::atoi(val().c_str());
     else if (a == "--out") out = val();
@@ -175,13 +185,17 @@ int main(int argc, char** argv) {
   }
   if (mode == "ppl" || mode == "layers") o.all_logits = true;
   if (mode == "ppl" || mode == "layers") o.max_context = std::max(o.max_context, 4096);
-  o.speculative = spec;
+  o.speculative = spec || mode == "front";
   const auto t_load = Clock::now();
   Model m = Model::load(dir, o);
   const auto& info = m.info();
   std::fprintf(stderr, "loaded %s (%s, %d layers, vocab %d) in %.1f s; %.1f MB of weights per token\n", dir.c_str(),
                info.precision.c_str(), info.layers, info.vocab, msSince(t_load) / 1e3, info.decode_weight_bytes / 1e6);
   const int V = info.vocab;
+  if (mode == "front") {
+    std::fprintf(stderr, "layers 0..%d for the board that connects to port %d\n", info.last_layer - 1, port);
+    m.serveFront("0.0.0.0", port);
+  }
 
   if (mode == "ppl") {
     const Npy w = loadNpyI32(pos_args.at(0));
@@ -336,6 +350,7 @@ int main(int argc, char** argv) {
       m.reset();
       m.resetTiming();
       const float* l = m.feed(p.data(), prompt_len);
+      uint32_t hash = 2166136261u;  // (of the tokens generated: the same on one board and on two)
       if (spec) {
         rcdl::llm::Sampler s{rcdl::llm::SamplingParams()};
         int32_t x = argmax(l, V);
@@ -343,15 +358,17 @@ int main(int argc, char** argv) {
           int32_t out2[2];
           const int n = m.speculativeStep(x, s, out2);
           done += n;
+          for (int i = 0; i < n; ++i) hash = (hash ^ uint32_t(out2[i])) * 16777619u;
           x = out2[n - 1];
         }
       } else {
         for (int i = 0; i < tokens; ++i) {
           const int32_t next = argmax(l, V);
+          hash = (hash ^ uint32_t(next)) * 16777619u;
           l = m.feed(&next, 1);
         }
       }
-      std::printf("run %d: prompt %d, %d tokens\n", r, prompt_len, tokens);
+      std::printf("run %d: prompt %d, %d tokens, token hash %08x\n", r, prompt_len, tokens, hash);
       printTiming(m);
     }
   } else {

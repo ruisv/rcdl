@@ -5617,6 +5617,7 @@ NB_MODULE(rcdl_py, m) {
       .def_ro("attention_ms", &rcdl::llm::Timing::attention_ms)
       .def_ro("npu_submissions", &rcdl::llm::Timing::npu_submissions)
       .def_ro("io_ms", &rcdl::llm::Timing::io_ms)
+      .def_ro("front_ms", &rcdl::llm::Timing::front_ms)
       .def_ro("spec_steps", &rcdl::llm::Timing::spec_steps)
       .def_ro("spec_accepted", &rcdl::llm::Timing::spec_accepted);
   nb::class_<rcdl::llm::SamplingParams>(m, "LlmSamplingParams")
@@ -5640,8 +5641,12 @@ NB_MODULE(rcdl_py, m) {
       .def_static(
           "load",
           [](const std::string& dir, int max_context, int prefill_chunk, int threads, bool pin_threads,
-             bool all_logits, bool speculative, int npu_core, bool npu_attention, bool overlap) {
+             bool all_logits, bool speculative, int npu_core, bool npu_attention, bool overlap,
+             const std::string& front, int front_layers, int address_space_split) {
             rcdl::llm::LoadOptions o;
+            o.front = front;
+            o.front_layers = front_layers;
+            o.address_space_split = address_space_split;
             o.speculative = speculative;
             o.npu_core = npu_core;
             o.npu_attention = npu_attention;
@@ -5656,7 +5661,18 @@ NB_MODULE(rcdl_py, m) {
           },
           "dir"_a, "max_context"_a = 8192, "prefill_chunk"_a = 64, "threads"_a = 4, "pin_threads"_a = true,
           "all_logits"_a = false, "speculative"_a = true, "npu_core"_a = -1, "npu_attention"_a = true, "overlap"_a = true,
+          "front"_a = "", "front_layers"_a = 0, "address_space_split"_a = 0,
           "A converted model directory (python -m rcdl.llm.convert).")
+      .def_prop_ro("first_layer", [](const rcdl::llm::Model& x) { return x.info().first_layer; })
+      .def_prop_ro("last_layer", [](const rcdl::llm::Model& x) { return x.info().last_layer; })
+      .def(
+          "serve_front",
+          [](rcdl::llm::Model& x, const std::string& host, int port) {
+            nb::gil_scoped_release nogil;
+            x.serveFront(host, port);
+          },
+          "host"_a = "0.0.0.0", "port"_a = 8001,
+          "A front board's loop (front_layers): runs its layers for the board that connects. Does not return.")
       .def_prop_ro("speculative", [](const rcdl::llm::Model& x) { return x.info().speculative; })
       .def_prop_ro("vocab", [](const rcdl::llm::Model& x) { return x.info().vocab; })
       .def_prop_ro("hidden", [](const rcdl::llm::Model& x) { return x.info().hidden; })

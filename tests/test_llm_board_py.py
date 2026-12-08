@@ -230,6 +230,33 @@ def test_a_long_conversation_keeps_one_earlier_save_not_every_one(llm):
     assert llm.native.timing().prefill_tokens == 3
 
 
+def test_a_chat_next_turn_reads_only_the_last_reply_and_the_new_message(llm):
+    """The template writes a reply into the next prompt without its (empty) thinking block, so
+    the context after the reply is not a start of the next prompt: the one saved before the
+    reply's opening is."""
+    llm.reset()
+    llm._saved.clear()
+    llm._system.clear()
+    msgs = [{"role": "system", "content": "Answer briefly."},
+            {"role": "user", "content": "Here is a note to remember. " + "The river is long. " * 40 + "What is it about?"}]
+    for turn in range(3):
+        ids = llm.chat_ids(msgs)
+        keep = llm.turn_length(msgs, ids)
+        assert 0 < keep < len(ids) and len(ids) - keep <= 8  # all but the reply's opening
+        llm.native.reset_timing()
+        reply = llm.chat(msgs, max_new_tokens=12)
+        fed = llm.native.timing().prefill_tokens
+        if turn:
+            assert fed <= len(ids) - before_keep, (turn, fed)  # from the last turn's save on
+            assert fed < 80
+        before_keep = keep
+        msgs += [{"role": "assistant", "content": reply}, {"role": "user", "content": f"And once more, number {turn}?"}]
+    # the same conversation again from its start: every turn's save is not kept, the system prompt's is
+    llm.native.reset_timing()
+    llm.chat(msgs[:2], max_new_tokens=4)
+    assert llm.native.timing().prefill_tokens < len(llm.chat_ids(msgs[:2]))
+
+
 # Hugging Face's Qwen3_5ForConditionalGeneration in float32, greedy, on the same pixels (the
 # image resized as its processor's smart_resize sizes it, at most 576 patches): "Describe this
 # image." about bird.jpg (500 x 400 -> 416 x 320: 26 x 20 patches, padded to 576 in the encoder,

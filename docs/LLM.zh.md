@@ -226,8 +226,10 @@ print(m.chat([{"role": "user", "content": [
 
 - **装满时：**prompt 加上它的 `max_new_tokens` 必须装得下。装不下时，`chat` 抛出
   `ValueError: prompt (…) + max_new_tokens (…) exceed the context (8192)`。请从 `messages` 里删掉早先的轮次，或者用更大的上下文加载模型。
-- **只喂新增的 token：**如果新的 prompt 接着模型已有的内容往下写（比如同一段对话的下一轮），就只喂入其中新增的 token。
-- **保存的上下文：**模型还会保存最近 `prefix_cache`（4）个上下文：每次回复结束时保存一次，系统提示结束处也保存一次。系统提示相同的另一段对话，
+- **只喂新增的 token：**一段对话的下一轮只读入上一轮的回复和新消息，不重读整段对话：模型在每次回复开始之前保存一次上下文，下一轮的 prompt 从那里接着算。
+  （对话模板把之前的回复写进下一轮 prompt 时不带思考块，所以回复结束后的上下文并不是下一轮 prompt 接着的地方。）
+  接着模型已有内容往下写的裸 prompt（`generate`）同样只喂入新增的 token。
+- **保存的上下文：**模型保留最近 `prefix_cache`（4）个保存的上下文：对话的各轮、系统提示结束处、裸生成结束处。系统提示相同的另一段对话，
   或轮流进行的几段对话之一，会从其中某个接着算。
 - **其他情况从头开始：**比如修改了之前的某条消息，就要重新喂入整段对话。`m.reset()` 清空上下文。
 
@@ -264,6 +266,7 @@ print(m.chat([{"role": "user", "content": [
 | `overlap` | True | 多于一块的 prompt 同时算两块、相差一层（见[工作原理](#工作原理)）：结果相同，更快；False 一次一块 |
 | `npu_attention` | True | 上下文达到 1024 个 token 后，prompt 的注意力里的矩阵乘在 NPU 上以 float16 计算（见[工作原理](#工作原理)）；False 全部留在 CPU 上，也省下缓存副本占用的 NPU 内存 |
 | `prefix_cache` | 4 | 保存多少个可以接着算的上下文（0 不保存） |
+| `front` | `""` | `"主机:端口"`：模型的前几层在另一块板上运行（见[一个模型跑在两块板上](#一个模型跑在两块板上)） |
 | `threads` | 4 | CPU 工作线程数，绑定在大核上（`pin_threads=True`） |
 | `prefill_chunk` | 64 | prompt 一次送进 NPU 的 token 数 |
 | `all_logits` | False | 保留 prompt 每个位置的 logits（`perplexity` 要用） |
@@ -299,6 +302,7 @@ python -m rcdl.llm.serve qwen3.5-0.8b-w8 --host 0.0.0.0 --port 8000 --api-key ch
 | `--max-context` | 8192 | 上下文大小，单位 token（见[上下文](#上下文)） |
 | `--prefix-cache` | 8 | 保存多少个可以接着算的上下文 |
 | `--name` | 目录名 | `/v1/models` 报告的模型 id |
+| `--front` | 无 | `主机:端口`：模型的前几层在另一块板上运行（见[一个模型跑在两块板上](#一个模型跑在两块板上)） |
 
 除了模型本身要用的包（`tokenizers`，看图还要 `pillow`），服务只用 Python 标准库。它的接口：
 
@@ -400,8 +404,8 @@ r = client.chat.completions.create(model="qwen3.5-0.8b-w8", max_tokens=256, mess
 - 错误按 OpenAI 的格式返回：`{"error": {"message": "...", "type": "invalid_request_error"}}`。
 - API key 不对时返回 401。
 
-**一次只处理一个请求：**其他请求排队等候。同一段对话的下一轮从模型已有的上下文接着算。几段对话轮流进行，或者共用同一个系统提示时，
-会从保存的上下文接着算（`--prefix-cache`）。
+**一次只处理一个请求：**其他请求排队等候。同一段对话的下一轮从上一轮回复之前保存的上下文接着算：只读入那次回复和新消息，不重读整段对话。
+几段对话轮流进行，或者共用同一个系统提示时，各自从保存的上下文接着算（`--prefix-cache`）。几个人同时使用见[多块板](#多块板)。
 
 **作为开机启动的服务**，写入 `/etc/systemd/system/rcdl-llm.service`：
 
@@ -481,6 +485,189 @@ yolo11n 占一个核时，`w8` 的生成速度从 28.6 降到 8.0 token/s（固�
 | 一起运行：语言模型在核 0，yolo11n 在核 1、2 | 9.4–11.2 token/s | 124 帧/s |
 
 单核与三核生成的 token 相同。
+
+## 多块板
+
+同一个网络里的几块板可以用三种方式分担工作。前两种不改变模型本身，第三种把一个模型放在两块板上跑。
+
+| 场景 | 做法 | 效果 |
+|---|---|---|
+| 几个人同时和模型对话 | 每块板各跑一个完整的模型，前面放一个[分发服务](#几块板前面的分发服务) | 一块板回答一个人：两块板，总的 token/s 翻倍 |
+| 语言模型旁边还有语音或视觉模型 | [语言模型单独放一块板](#语言模型单独放一块板) | 两边不再互相等对方的 NPU 作业 |
+| 一个人的长 prompt | [一个模型跑在两块板上](#一个模型跑在两块板上) | 长 prompt 读得快一倍左右；生成速度不变 |
+
+下面的数字来自一块 RK3588S 和一块 RK3588，经交换机的千兆以太网，Qwen3.5-0.8B `w8`，除注明外为固定频率。
+命令里的 `board-a`、`board-b` 代表板子的主机名或地址。
+
+### 几块板前面的分发服务
+
+每块板都提供模型服务，前面放一个统一的地址：
+
+```bash
+# 每块板上
+python -m rcdl.llm.serve models/qwen3.5-0.8b-w8 --host 0.0.0.0 --port 8000
+
+# 其中一块板上。（分发服务只用 Python 标准库：在没有安装 RCDL 的机器上，把包里的 rcdl/llm/router.py
+# 拷过去，用同样的参数运行 `python router.py`。）
+python -m rcdl.llm.router --backend http://board-a:8000 --backend http://board-b:8000 \
+    --host 0.0.0.0 --port 8080
+```
+
+客户端像访问一块板那样访问 `http://分发服务:8080/v1`：端点相同，`Authorization` 头相同（分发服务原样转给板子）。
+
+- **一段对话留在同一块板上。**它的下一轮会回到回答上一轮的那块板，那里还保存着它的上下文，只需读入新消息。
+- **新对话交给手头请求最少的板子**，所以两块板可以同时回答两个人。
+- **连不上的板子会被跳过** `--retry-after` 秒（默认 10），它的请求改发给别的板子；它上面的对话在别处从头开始。已经开始回传的回复不会重来。
+  `GET /health` 报告每块板的状态。
+
+| | 总 token/s |
+|---|---:|
+| 一块板，一段对话 | 32.9 |
+| 一块板，两段对话同时来（第二段排队） | 32.1 |
+| 两块板经分发服务，两段对话同时来 | 65.3 |
+
+得到的文本与直接访问板子时相同。一段 950 个 token 的对话，下一轮在 0.25 s 后开始回答，经分发服务与直连一样。
+
+### 语言模型单独放一块板
+
+语音、视觉模型与语言模型在同一块板上运行时，语言模型的 NPU 作业要排队（见[与视觉模型共用 NPU](#与视觉模型共用-npu)）。
+有第二块板时，把语言模型放到那块板上提供服务，通过网络访问：
+
+```bash
+# 语言模型所在的板子
+python -m rcdl.llm.serve models/qwen3.5-0.8b-w8 --host 0.0.0.0 --port 8000
+
+# 接麦克风的板子
+python examples/voice_assistant.py --llm http://board-a:8000
+```
+
+在自己的代码里，`rcdl.llm.client` 是访问这种服务的小客户端（只用标准库）：
+
+```python
+from rcdl.llm import client
+
+for piece in client.stream_chat("http://board-a:8000", messages, max_tokens=80):
+    print(piece, end="", flush=True)
+text = client.chat("http://board-a:8000", messages)
+```
+
+请求的其他字段直接作为关键字传入（`temperature`、`stop`、`enable_thinking` 等）；`api_key=` 发送密钥。
+服务拒绝请求或连不上时抛出 `client.ServerError`。
+
+同一块板上不停地合成语音时，生成速度从 29.7 降到 18.3 token/s（默认调频）；语言模型单独一块板时速度不受影响。
+
+### 一个模型跑在两块板上
+
+一块板（前段板）运行模型的前几层，另一块板运行其余各层和其他一切：prompt 交给它，文本从它出来。两块板都要有同一个模型目录。
+
+```bash
+# 前段板
+python -m rcdl.llm.front models/qwen3.5-0.8b-w8 --port 8001
+
+# 另一块板：任选其一
+python -m rcdl.llm.serve models/qwen3.5-0.8b-w8 --front board-a:8001 --host 0.0.0.0
+python -c 'import rcdl.llm; m = rcdl.llm.load("models/qwen3.5-0.8b-w8", front="board-a:8001"); print(m.chat([{"role": "user", "content": "你好！"}]))'
+llm_run models/qwen3.5-0.8b-w8 bench --prompt 8000 --front board-a:8001
+```
+
+（C++：前段板用 `LoadOptions::front_layers` 和 `Model::serveFront()`，另一块板用 `LoadOptions::front`；
+`llm_run MODEL_DIR front --front-layers 12` 是不需要 Python 的前段板。）
+
+**结果与一块板逐位相同**：logits 相同，投机解码的 token 相同，同一个随机种子的文本相同。测试会检查这一点。
+
+**它的用处是长 prompt。**prompt 的各块同时在两块板上运行，每一块先过前段板的各层，再过另一块板的各层：
+
+| | 一块板 | 两块板 |
+|---|---:|---:|
+| 2048 个 token 的 prompt | 3.9 s | 2.1 s |
+| 8000 个 token 的 prompt | 17.3 s | 8.9 s |
+| 逐 token 生成 | 29.3 token/s | 28.7 token/s |
+| 投机解码生成 | 40.9 token/s | 40.9 token/s |
+
+**它不能让生成变快。**生成的每个 token 先过一块板的各层，再过另一块板的各层，用时与一块板相同，另加网络上的约 0.25 ms。
+几个人同时用时，两块板各跑完整模型、前面放分发服务效果更好：生成也翻倍。
+
+**默认调频下，两块板上的生成比一块板慢**，除非把时钟保持住：见[下一节](#一个模型跑在两块板上时的时钟)。
+
+需要知道的事：
+
+- **每块板只把自己那几层的权重放进 NPU 内存。**前段板的 `--layers N` 决定它运行几层（默认一半），另一块板连接时得知。
+- **先启动前段板**；另一块板在加载模型时连接它。前段板的 `--max-context` 不能小于另一块板的。
+- **一块前段板同一时间只为一块板服务**，第二块板来连接会立即被拒绝。
+- **前段板断开时**，正在进行的请求失败，错误信息里写明是前段板（front board），服务会把这个错误返回给客户端。
+  下一个请求会重新连接，并从空的上下文开始（保存的上下文有一部分在前段板上）。如果它仍然连不上，那个请求同样失败。
+- **连接**是单独一个端口上的普通 TCP，没有认证也没有加密。只在可信的网络里使用，不要把这个端口暴露出去。
+- **网络**在千兆以太网上不是瓶颈：一个 token 4 KB，prompt 的一块 256 KB，两种情况下都不到用时的 2%。Wi-Fi 也能用，但每个 token 都要加上它的延迟。
+
+### 一个模型跑在两块板上时的时钟
+
+板子在默认调频下，空闲时会降低 CPU、内存和 NPU 的时钟。一个模型在两块板上生成时，每块板都有大约一半时间在等对方处理这个 token，
+调频策略把这段时间当作空闲，于是生成比一块板慢——一块板生成时一直在忙，时钟自己就保持在高位。读 prompt 不受影响：两块板都一直在忙。
+
+| 生成速度（token/s） | 逐 token | 投机解码 |
+|---|---:|---:|
+| 一块板，默认调频 | 29.2 | 36.1 |
+| 两块板，默认调频 | 19.1 | 26.8 |
+| 两块板，都把 CPU 调频策略设为 `performance` | 26.4 | 34.9 |
+| 两块板，都保持 CPU、内存和 NPU 的时钟 | 28.7 | 40.9 |
+
+RCDL 不会自己去改板子的调频策略：保持时钟意味着板子空闲时也多耗电、多发热，这应当由你决定。要保持时钟，在**两块板**上都执行：
+
+```bash
+# CPU：performance 策略（影响最大的一项）
+for p in /sys/devices/system/cpu/cpufreq/policy*; do
+  echo performance | sudo tee $p/scaling_governor
+done
+# 内存（DDR）和 NPU：把它们可选的最低频率提到最高
+cat /sys/class/devfreq/dmc/max_freq | sudo tee /sys/class/devfreq/dmc/min_freq
+NPU=$(ls -d /sys/class/devfreq/*.npu)
+cat $NPU/max_freq | sudo tee $NPU/min_freq
+```
+
+查看现在的设置，以及板子此刻的状态：
+
+```bash
+cat /sys/devices/system/cpu/cpufreq/policy*/scaling_governor
+cat /sys/class/devfreq/dmc/min_freq /sys/class/devfreq/dmc/cur_freq
+```
+
+恢复默认时，把原来的值写回去（重启也会恢复）：
+
+```bash
+for p in /sys/devices/system/cpu/cpufreq/policy*; do
+  echo schedutil | sudo tee $p/scaling_governor     # 或者第一条命令之前显示的那个策略
+done
+cat /sys/class/devfreq/dmc/available_frequencies     # 第一个是最低的
+echo 528000000 | sudo tee /sys/class/devfreq/dmc/min_freq
+echo 300000000 | sudo tee $NPU/min_freq
+```
+
+不同内核里这些名字会有出入：没有 `/sys/class/devfreq/dmc` 说明内核不调节内存时钟，不需要处理；
+板子支持哪些调频策略写在 `scaling_available_governors` 里。
+
+如果只想在服务运行期间保持时钟，可以让它的 systemd 单元负责设置和恢复（下面是前段板的；另一块板的相同，换成自己的 `ExecStart`）：
+
+```ini
+[Unit]
+Description=RCDL language model, front board
+After=network-online.target
+
+[Service]
+User=rcdl
+# "+"：这几行以 root 身份执行
+ExecStartPre=+/bin/sh -c 'for p in /sys/devices/system/cpu/cpufreq/policy*; do echo performance > $p/scaling_governor; done'
+ExecStartPre=+/bin/sh -c 'cat /sys/class/devfreq/dmc/max_freq > /sys/class/devfreq/dmc/min_freq'
+ExecStart=/opt/conda/envs/rcdl/bin/python -m rcdl.llm.front /opt/models/qwen3.5-0.8b-w8 --port 8001
+ExecStopPost=+/bin/sh -c 'for p in /sys/devices/system/cpu/cpufreq/policy*; do echo schedutil > $p/scaling_governor; done'
+ExecStopPost=+/bin/sh -c 'echo 528000000 > /sys/class/devfreq/dmc/min_freq'
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+```
+
+如果功耗比生成速度更重要，就不要动调频策略，把两块板用在不受它影响的地方：长 prompt 无论如何都读得快一倍。
+或者每块板各跑完整模型、前面放分发服务：一块板生成时一直在忙，不需要这些设置。
 
 ## 常见问题
 

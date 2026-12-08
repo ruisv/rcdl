@@ -54,6 +54,27 @@ struct LoadOptions {
   /// results, faster for long prompts, for a second block's NPU buffers. Off:
   /// one block at a time.
   bool overlap = true;
+  /// The layers from this index on keep their weights in a second NPU address
+  /// space (the NPU addresses 4 GB at a time, and the driver switches between
+  /// such spaces from one job to the next): for a model whose weights do not
+  /// fit one. 0: one address space. The same results either way. Needs an NPU
+  /// driver that creates address spaces on demand.
+  int address_space_split = 0;
+  /// One model over two boards, each with the model directory. The front
+  /// board runs the first layers; this one the rest, the head and everything
+  /// else (sampling, the draft layer, saved contexts), and asks the front
+  /// board, over TCP, for each block's rows after its layers. `front` is the
+  /// front board's "host:port", where a Model loaded with `front_layers`
+  /// runs serveFront(). The same results as on one board. A prompt's blocks
+  /// are in flight on both boards at once (about twice as fast for a long
+  /// prompt, with `overlap` on); a generated token passes through one board,
+  /// then the other. Each board holds only its own layers' weights.
+  std::string front;
+  /// This board is a front board: it loads the first `front_layers` layers
+  /// only (no head) and serves them with serveFront(). Its max_context must
+  /// be at least the other board's, its prefill_chunk the same, and
+  /// `speculative` on for the other to decode speculatively.
+  int front_layers = 0;
 };
 
 struct ModelInfo {
@@ -66,6 +87,9 @@ struct ModelInfo {
   size_t decode_weight_bytes = 0;
   /// The multi-token-prediction layer is loaded: speculativeStep() works.
   bool speculative = false;
+  /// The layers this board runs, [first_layer, last_layer): all of them, the
+  /// first ones (a front board) or the rest (behind a front board).
+  int first_layer = 0, last_layer = 0;
 };
 
 /// Where the time went since load() or resetTiming().
@@ -75,6 +99,7 @@ struct Timing {
   double npu_ms = 0;                     // NPU submissions (wall, blocking)
   double gdn_ms = 0, attention_ms = 0;   // CPU heads
   double io_ms = 0;  // NPU inputs and outputs: conversion, quantization, cache maintenance
+  double front_ms = 0;  // waiting for the front board's rows of single blocks (LoadOptions::front)
   int npu_submissions = 0;
   int spec_steps = 0, spec_accepted = 0;  // speculative steps, and the ones whose draft was taken
 };
@@ -144,6 +169,12 @@ class Model {
   };
   std::shared_ptr<const State> save() const;
   void restore(const State& state);
+
+  /// A front board's loop (LoadOptions::front_layers): listens on host:port
+  /// ("0.0.0.0": every address) and runs its layers for the board that
+  /// connects, one at a time. Does not return. The connection is neither
+  /// authenticated nor encrypted: for a network you trust.
+  [[noreturn]] void serveFront(const std::string& host, int port);
 
   /// Keep the residual stream after every layer for the tokens of the next
   /// feed() / feedAll() calls (testing against a reference implementation):

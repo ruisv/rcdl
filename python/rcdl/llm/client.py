@@ -1,0 +1,97 @@
+# SPDX-License-Identifier: Apache-2.0
+"""A small client for an OpenAI-compatible chat server (Python standard library only).
+
+For a model that runs elsewhere: rcdl.llm.serve on another board, or rcdl.llm.router in front
+of several.
+
+    from rcdl.llm import client
+    for piece in client.stream_chat("http://board-a:8000/v1", [{"role": "user", "content": "Hello!"}]):
+        print(piece, end="", flush=True)
+    text = client.chat("http://board-a:8000/v1", messages, max_tokens=80)
+
+Keywords besides those named go into the request as they are (max_tokens, temperature, top_p,
+stop, enable_thinking, ...).
+"""
+from __future__ import annotations
+
+import http.client
+import json
+import urllib.error
+import urllib.request
+from typing import Iterator, Optional
+
+__all__ = ["stream_chat", "chat", "ServerError"]
+
+
+class ServerError(RuntimeError):
+    """The server refused the request, or could not be reached."""
+
+
+def _endpoint(url: str) -> str:
+    url = url.rstrip("/")
+    if url.endswith("/chat/completions"):
+        return url
+    if not url.endswith("/v1"):
+        url += "/v1"
+    return url + "/chat/completions"
+
+
+def _open(url: str, body: dict, api_key: Optional[str], timeout: float):
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    req = urllib.request.Request(_endpoint(url), data=json.dumps(body).encode(), headers=headers)
+    try:
+        return urllib.request.urlopen(req, timeout=timeout)
+    except urllib.error.HTTPError as e:
+        try:
+            msg = json.loads(e.read().decode())["error"]["message"]
+        except Exception:  # noqa: BLE001 (not the server's own error body)
+            msg = e.reason
+        raise ServerError(f"{_endpoint(url)}: {e.code} {msg}") from None
+    except (urllib.error.URLError, OSError) as e:
+        raise ServerError(f"{_endpoint(url)}: {getattr(e, 'reason', e)}") from None
+
+
+def stream_chat(url: str, messages: list, *, model: str = "", api_key: Optional[str] = None,
+                timeout: float = 600.0, reasoning: bool = False, **fields) -> Iterator[str]:
+    """The reply's text, piece by piece as the server generates it. reasoning: the thinking text
+    too (a server with thinking on sends it apart from the content)."""
+    body = dict(fields, messages=messages, stream=True)
+    if model:
+        body["model"] = model
+    with _open(url, body, api_key, timeout) as r:
+        lines = iter(r)
+        while True:
+            try:
+                raw = next(lines, None)
+            except (OSError, http.client.HTTPException) as e:  # the reply broke off, or stalled
+                raise ServerError(f"{_endpoint(url)}: the reply broke off: {e}") from None
+            if raw is None:
+                break
+            line = raw.decode("utf-8", "replace").strip()
+            if not line.startswith("data:"):
+                continue
+            data = line[5:].strip()
+            if data == "[DONE]":
+                break
+            try:
+                obj = json.loads(data)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            if "error" in obj:
+                err = obj["error"]
+                raise ServerError(str(err.get("message", err) if isinstance(err, dict) else err))
+            for choice in obj.get("choices") or []:
+                delta = choice.get("delta") or {}
+                if reasoning and delta.get("reasoning_content"):
+                    yield delta["reasoning_content"]
+                if delta.get("content"):
+                    yield delta["content"]
+
+
+def chat(url: str, messages: list, **kw) -> str:
+    """The whole reply."""
+    return "".join(stream_chat(url, messages, **kw))

@@ -14,11 +14,15 @@ stream; here it reads a recording and writes each spoken reply to a .wav.
     python examples/voice_assistant.py in.wav --commands 前进,后退,停下 \\
         --keywords "n ǐ h ǎo x iǎo ch ē @你好小车"
     python examples/voice_assistant.py --llm qwen3.5-0.8b-w8   # answer what is not a command
+    python examples/voice_assistant.py --llm http://board-a:8000   # ... with a model on another board
 
 --llm takes a language-model directory (python -m rcdl.llm.convert, docs/LLM.md): a request
 that matches no command gets a short spoken answer from the model, which keeps the conversation
 for the session. The reply is spoken a sentence at a time, each as soon as the model has written
 it, and the time from the end of the request to the first audio is printed in parts.
+Given an address instead (http://host:port), the model runs on another board, served there by
+`python -m rcdl.llm.serve MODEL_DIR --host 0.0.0.0` (or by rcdl.llm.router in front of several):
+the speech models then have this board's NPU to themselves, and the language model that one's.
 
 With no input it first synthesises a short session with TextToSpeech — speech
 without the wake word, two commands after it, one request that is not a
@@ -127,15 +131,26 @@ def main():
                     help="keyword lines, or a file of them (sherpa-onnx format, see docs/API.md)")
     ap.add_argument("--commands", default=",".join(DEFAULT_COMMANDS),
                     help="comma-separated command list")
-    ap.add_argument("--llm", help="a language-model directory: it answers what is not a command")
+    ap.add_argument("--llm", help="a language-model directory, or the address of a server that runs one "
+                                  "(http://host:port): it answers what is not a command")
     args = ap.parse_args()
     os.makedirs(args.out, exist_ok=True)
 
     kws, vad, asr, tts = load(args.models, args.keywords)
     commands = [c for c in args.commands.split(",") if c]
     matcher = rcdl.CommandMatcher(commands)
-    llm, history = None, []
-    if args.llm:
+    llm, history, remote = None, [], None
+    if args.llm and args.llm.startswith(("http://", "https://")):
+        # The language model on another board (python -m rcdl.llm.serve there): this board's NPU
+        # stays with the speech models, that one's with the language model.
+        from rcdl.llm import client as llm_client
+        remote = llm = args.llm
+        history = [{"role": "system", "content": "你是一个车载语音助手。用一两句简短的口语回答，不用列表和符号。"}]
+        t0 = time.perf_counter()
+        # (the server keeps the system prompt's context after this, as below)
+        llm_client.chat(remote, history + [{"role": "user", "content": "你好"}], max_tokens=1)
+        print(f"language model at {remote}: ready in {time.perf_counter() - t0:.1f} s")
+    elif args.llm:
         from rcdl import llm as rcdl_llm
         t0 = time.perf_counter()
         llm = rcdl_llm.load(args.llm, max_context=2048)
@@ -153,7 +168,9 @@ def main():
         it is written (a long clause ends at a comma too)."""
         history.append({"role": "user", "content": text})
         reply, buf = "", ""
-        for piece in llm.stream_chat(history, max_new_tokens=80):
+        pieces = (llm_client.stream_chat(remote, history, max_tokens=80) if remote
+                  else llm.stream_chat(history, max_new_tokens=80))
+        for piece in pieces:
             reply += piece
             buf += piece
             while True:

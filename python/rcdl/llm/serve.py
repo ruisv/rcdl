@@ -2,15 +2,16 @@
 """An OpenAI-compatible HTTP server for a converted model (Python standard library only).
 
     python -m rcdl.llm.serve MODEL_DIR [--host 0.0.0.0] [--port 8000] [--api-key KEY]
-                                       [--max-context 8192]
+                                       [--max-context 8192] [--front HOST:PORT]
 
 Endpoints: GET /health, GET /v1/models, POST /v1/chat/completions (streaming with
 "stream": true; thinking with "enable_thinking": true or chat_template_kwargs; tools, returned as
 tool_calls; images as image_url parts with data: URLs, for a model with a vision encoder),
 POST /v1/completions. One request runs at a time; the others wait. A conversation's
-next turn reuses the context the model already holds; the last --prefix-cache contexts are saved
-(after each reply, and after a chat's system prompt), so conversations that share a system prompt,
-or several that take turns, do not feed it again.
+next turn continues from the context saved before its last reply (it reads that reply and the new
+message, not the conversation again); the last --prefix-cache contexts are kept (a chat's turns
+and system prompt, a completion's end), so conversations that share a system prompt, or several
+that take turns, do not feed theirs again.
 
 Request fields: messages / prompt, max_tokens (or max_completion_tokens), temperature, top_p,
 top_k, min_p, repetition_penalty, presence_penalty, frequency_penalty, logit_bias, seed, stop (a
@@ -171,6 +172,7 @@ class Handler(BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(n) or b"{}")
         except (ValueError, json.JSONDecodeError):
             return self._error(400, "the body is not JSON")
+        self._sse_open = False
         try:
             # One request at a time, from its messages (images included) to the end of its reply.
             if self.path == "/v1/chat/completions":
@@ -183,10 +185,18 @@ class Handler(BaseHTTPRequestHandler):
             return self._error(400, str(e))
         except ValueError as e:
             return self._error(400, str(e))
+        except RuntimeError as e:
+            # The engine failed (a front board that went away says so): an error the client can
+            # read, in the stream when one has started.
+            if not self._sse_open:
+                return self._error(500, str(e), "server_error")
+            self._sse({"error": {"message": str(e), "type": "server_error"}})
+            self._sse(b"[DONE]")
+            return
         self._error(404, f"no route {self.path}")
 
     # ── shared ──────────────────────────────────────────────────────────────────────
-    def _run(self, ids: list, sampling: dict, on_text, stops: list, save_at: int = 0) -> tuple:
+    def _run(self, ids: list, sampling: dict, on_text, stops: list, save_at: int = 0, keep_at: int = 0) -> tuple:
         """Generates; on_text(piece) for each piece of text. Returns (tokens, finish_reason)."""
         st = _StopText(stops)
         n = [0]
@@ -197,7 +207,7 @@ class Handler(BaseHTTPRequestHandler):
                 yield t
 
         finish = "stop"
-        for piece in MODEL._text(counted(MODEL.generate_ids(ids, save_at=save_at, **sampling))):
+        for piece in MODEL._text(counted(MODEL.generate_ids(ids, save_at=save_at, keep_at=keep_at, **sampling))):
             out = st.feed(piece)
             if out:
                 on_text(out)
@@ -218,6 +228,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Connection", "close")
         self.end_headers()
         self.close_connection = True
+        self._sse_open = True
 
     def _sse(self, obj):
         self.wfile.write(b"data: " + (obj if isinstance(obj, bytes) else json.dumps(obj, ensure_ascii=False).encode())
@@ -236,6 +247,7 @@ class Handler(BaseHTTPRequestHandler):
         cid, created = "chatcmpl-" + uuid.uuid4().hex[:24], int(time.time())
         rs = MODEL.chat_format.reply_stream(enable_thinking=thinking, tools=tools)
         save_at = MODEL.system_length(messages, ids, tools=tools)
+        keep_at = MODEL.turn_length(messages, ids, enable_thinking=thinking, tools=tools)
         stream = bool(body.get("stream"))
 
         def chunk(delta: dict, finish=None):
@@ -251,7 +263,7 @@ class Handler(BaseHTTPRequestHandler):
                     if text:
                         self._sse(chunk({"reasoning_content" if kind == "reasoning" else "content": text}))
 
-            n, finish = self._run(ids, sampling, on_text, _stops(body), save_at)
+            n, finish = self._run(ids, sampling, on_text, _stops(body), save_at, keep_at)
             for kind, text in rs.finish():
                 if text:
                     self._sse(chunk({"reasoning_content" if kind == "reasoning" else "content": text}))
@@ -265,7 +277,7 @@ class Handler(BaseHTTPRequestHandler):
             self._sse(b"[DONE]")
             return
         parts = []
-        n, finish = self._run(ids, sampling, parts.append, _stops(body), save_at)
+        n, finish = self._run(ids, sampling, parts.append, _stops(body), save_at, keep_at)
         msg = MODEL.chat_format.parse_reply("".join(parts), enable_thinking=thinking, tools=tools)
         if msg.get("tool_calls"):
             finish = "tool_calls"
@@ -311,8 +323,10 @@ def main(argv=None):
     ap.add_argument("--max-context", type=int, default=8192)
     ap.add_argument("--prefix-cache", type=int, default=8, help="contexts kept to continue from (0: none)")
     ap.add_argument("--name", default=None, help="the model id to report (default: the directory's name)")
+    ap.add_argument("--front", default="", metavar="HOST:PORT",
+                    help="the model's first layers run on another board (python -m rcdl.llm.front there)")
     a = ap.parse_args(argv)
-    MODEL = load(a.model_dir, max_context=a.max_context, prefix_cache=a.prefix_cache)
+    MODEL = load(a.model_dir, max_context=a.max_context, prefix_cache=a.prefix_cache, front=a.front)
     NAME = a.name or os.path.basename(os.path.normpath(a.model_dir))
     API_KEY = a.api_key
     srv = ThreadingHTTPServer((a.host, a.port), Handler)
