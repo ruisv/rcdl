@@ -22,6 +22,7 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <exception>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -147,7 +148,7 @@ class Pool {
 /// e^x, float32 (x at or below about 88): 2^n p(r), r in [-ln2/2, ln2/2], p a degree-6
 /// polynomial (relative error about 2e-7). Below -87.3, e^-87.3.
 inline float32x4_t vexpq(float32x4_t x) {
-  x = vmaxq_f32(x, vdupq_n_f32(-87.3f));
+  x = vminq_f32(vmaxq_f32(x, vdupq_n_f32(-87.3f)), vdupq_n_f32(88.f));
   const float32x4_t n = vrndnq_f32(vmulq_f32(x, vdupq_n_f32(1.44269504088896341f)));
   float32x4_t r = vfmsq_f32(x, n, vdupq_n_f32(0.693359375f));
   r = vfmsq_f32(r, n, vdupq_n_f32(-2.12194440e-4f));
@@ -176,6 +177,20 @@ inline float32x4_t vexpq16(float32x4_t x) {
   p = vfmaq_f32(vdupq_n_f32(1.f), p, r);
   const int32x4_t e = vshlq_n_s32(vaddq_s32(vcvtq_s32_f32(n), vdupq_n_s32(127)), 23);
   return vmulq_f32(p, vreinterpretq_f32_s32(e));
+}
+
+/// silu(x) = x / (1 + e^-x) and sigmoid(x) = 1 / (1 + e^-x), four at a time (vexpq's precision).
+inline float32x4_t vsiluq(float32x4_t x) { return vdivq_f32(x, vaddq_f32(vdupq_n_f32(1.f), vexpq(vnegq_f32(x)))); }
+inline float32x4_t vsigmoidq(float32x4_t x) {
+  return vdivq_f32(vdupq_n_f32(1.f), vaddq_f32(vdupq_n_f32(1.f), vexpq(vnegq_f32(x))));
+}
+/// dst[i] = silu(src[i]) (n a multiple of 4).
+inline void siluN(const float* src, float* dst, int n) {
+  for (int i = 0; i < n; i += 4) vst1q_f32(dst + i, vsiluq(vld1q_f32(src + i)));
+}
+/// dst[i] = sigmoid(src[i]) (n a multiple of 4).
+inline void sigmoidN(const float* src, float* dst, int n) {
+  for (int i = 0; i < n; i += 4) vst1q_f32(dst + i, vsigmoidq(vld1q_f32(src + i)));
 }
 
 /// The 16 lanes of a key row, or of a value row's 16 dims, as float32 (from float16 or float32).
@@ -303,9 +318,9 @@ void toNpu(const float* x, int ld, int rows, int M, int K, half* dst, int t0 = 0
       half* o = dst + (size_t(g) * M + t) * 8;
       if (t < rows) {
         const float* s = x + size_t(t) * ld + g * 8;
-        for (int c = 0; c < 8; ++c) o[c] = half(s[c]);
+        vst1q_f16(o, vcombine_f16(vcvt_f16_f32(vld1q_f32(s)), vcvt_f16_f32(vld1q_f32(s + 4))));
       } else {
-        for (int c = 0; c < 8; ++c) o[c] = half(0.f);
+        vst1q_f16(o, vdupq_n_f16(0));
       }
     }
 }
@@ -318,9 +333,10 @@ void fromNpu(const half* src, int M, int rows, int N, float* y, int ld, int t0 =
   if (t1 < 0) t1 = rows;
   for (int g = 0; g < N / 8; ++g)
     for (int t = t0; t < t1; ++t) {
-      const half* s = src + (size_t(g) * M + t) * 8;
+      const float16x8_t h = vld1q_f16(src + (size_t(g) * M + t) * 8);
       float* o = y + size_t(t) * ld + g * 8;
-      for (int c = 0; c < 8; ++c) o[c] = float(s[c]);
+      vst1q_f32(o, vcvt_f32_f16(vget_low_f16(h)));
+      vst1q_f32(o + 4, vcvt_high_f32_f16(h));
     }
 }
 
@@ -336,14 +352,21 @@ void toNpu8(const float* x, int ld, int rows, int M, int K, int8_t* dst, float* 
       continue;
     }
     const float* s = x + size_t(t) * ld;
-    float m = 0.f;
-    for (int c = 0; c < K; ++c) m = std::max(m, std::fabs(s[c]));
+    float32x4_t m4 = vdupq_n_f32(0.f);
+    for (int c = 0; c < K; c += 4) m4 = vmaxq_f32(m4, vabsq_f32(vld1q_f32(s + c)));
+    const float m = vmaxvq_f32(m4);
     const float sc = m > 0.f ? m / 127.f : 1.f, inv = 1.f / sc;
     xs[t] = sc;
+    // clamp, then round to nearest even (vcvtnq, as nearbyint): the same as rounding first
+    const float32x4_t iv = vdupq_n_f32(inv), lim = vdupq_n_f32(127.f), nlim = vdupq_n_f32(-127.f);
     for (int g = 0; g < K / 16; ++g) {
-      int8_t* o = dst + (size_t(g) * M + t) * 16;
-      for (int c = 0; c < 16; ++c)
-        o[c] = int8_t(std::clamp(std::nearbyint(s[g * 16 + c] * inv), -127.f, 127.f));
+      const float* sg = s + g * 16;
+      int32x4_t q[4];
+      for (int u = 0; u < 4; ++u)
+        q[u] = vcvtnq_s32_f32(vminq_f32(vmaxq_f32(vmulq_f32(vld1q_f32(sg + 4 * u), iv), nlim), lim));
+      const int16x8_t h0 = vcombine_s16(vmovn_s32(q[0]), vmovn_s32(q[1]));
+      const int16x8_t h1 = vcombine_s16(vmovn_s32(q[2]), vmovn_s32(q[3]));
+      vst1q_s8(dst + (size_t(g) * M + t) * 16, vcombine_s8(vmovn_s16(h0), vmovn_s16(h1)));
     }
   }
 }
@@ -380,12 +403,11 @@ void toNpu4(const float* x, int ld, int rows, int M, int K, uint8_t* dst, int8_t
 void fromNpu32(const float* src, int M, int rows, int N, const float* xs, const float* ws, float* y, int ld,
                int t0 = 0, int t1 = -1) {
   if (t1 < 0) t1 = rows;
-  for (int g = 0; g < N / 4; ++g)
-    for (int t = t0; t < t1; ++t) {
-      const float* a = src + (size_t(g) * M + t) * 4;
-      float* o = y + size_t(t) * ld + g * 4;
-      for (int c = 0; c < 4; ++c) o[c] = a[c] * xs[t] * ws[g * 4 + c];
-    }
+  for (int g = 0; g < N / 4; ++g) {
+    const float32x4_t w = vld1q_f32(ws + g * 4);
+    for (int t = t0; t < t1; ++t)  // (a x_scale) w_scale, as before
+      vst1q_f32(y + size_t(t) * ld + g * 4, vmulq_f32(vmulq_n_f32(vld1q_f32(src + (size_t(g) * M + t) * 4), xs[t]), w));
+  }
 }
 
 /// The unnormalised Walsh-Hadamard transform in place (Sylvester order, n a
@@ -423,7 +445,9 @@ struct Model::State::Data {
 struct Model::Impl {
   // The NPU command sets: one token, two (a speculative step: the token and
   // its draft), a block of LoadOptions::prefill_chunk. One set of weights.
-  enum { kOne = 0, kTwo = 1, kBlock = 2, kPasses = 3 };
+  // kBlock2: a second set of a block's NPU buffers and programs, for the prompt's other block in
+  // flight (feedOverlap).
+  enum { kOne = 0, kTwo = 1, kBlock = 2, kBlock2 = 3, kPasses = 4 };
   struct Lin {
     std::unique_ptr<Conv2d> conv[kPasses];
     int K = 0, N = 0;
@@ -453,8 +477,9 @@ struct Model::Impl {
     // Gated DeltaNet: two copies of the state, `cur` the live one (a
     // speculative step writes its first token's state to the other, kept
     // when its draft is rejected).
-    const float *conv_w = nullptr, *neg_a = nullptr, *dt_bias = nullptr, *gnorm = nullptr;
-    std::vector<float> conv_state[2], state[2];
+    const float *neg_a = nullptr, *dt_bias = nullptr, *gnorm = nullptr;
+    std::vector<float> conv_wt;            // the causal convolution's taps, [tap][channel]
+    std::vector<float> conv_state[2], state[2];  // conv_state [tap][channel]: the last inputs, oldest first
     int cur = 0;
     // attention
     const float *q_norm = nullptr, *k_norm = nullptr;
@@ -542,6 +567,7 @@ struct Model::Impl {
 
   // float32 scratch, a block of rows each
   std::vector<float> h, xn, proj, mix, tmp, gu, mid, logits, q, tmp_down;
+  std::vector<float> h2;  // feedOverlap: the other block's residual stream
   static constexpr int kAttnSpan = 512;    // positions per attention task
   static constexpr int kAttnRows = 16;     // rows of a prompt block per attention task
   int ctx_pad = 0;                         // max_context rounded up to 16: the cache's positions
@@ -554,6 +580,12 @@ struct Model::Impl {
   };
   std::vector<size_t> attn_base;  // per (row, kv head): where its spans' partials start in attn_part
   std::vector<AttnScratch> attn_ws;
+  /// Per worker, a Gated DeltaNet task's tokens: queries, keys [rows][dim], values [value head][rows][dim],
+  /// outputs [rows][dim], decays and betas [value head][rows], q . k [rows].
+  struct GdnScratch {
+    std::vector<float> q, k, v, o, decay, beta, qk;
+  };
+  std::vector<GdnScratch> gdn_ws;
 
   // ---- attention on the NPU, for prompt blocks over a long context --------------
   // A copy of each attention layer's keys and values as the weights of float16
@@ -592,10 +624,25 @@ struct Model::Impl {
 
   void runProg(Program& p) {
     const auto a = Clock::now();
-    p.run();
+    if (lane_cpu && !lane_hold) {  // (feedOverlap: the other block's CPU work goes on meanwhile)
+      lane_cpu->unlock();
+      p.run();
+      lane_cpu->lock();
+    } else {
+      p.run();
+    }
     tm.npu_ms += msSince(a);
     ++tm.npu_submissions;
   }
+  /// feedOverlap: this thread's hold of the CPU lock (null outside it), and whether to keep it
+  /// across NPU runs (attention and the MTP layer share state between the two blocks).
+  static inline thread_local std::unique_lock<std::mutex>* lane_cpu = nullptr;
+  static inline thread_local bool lane_hold = false;
+  struct HoldCpu {
+    bool was;
+    HoldCpu() : was(lane_hold) { lane_hold = true; }
+    ~HoldCpu() { lane_hold = was; }
+  };
 
   std::unique_ptr<Buffer> npuBuffer(size_t bytes) {
     auto b = std::make_unique<Buffer>(dev, bytes + 64, Buffer::kCacheable, 7u);
@@ -778,6 +825,7 @@ struct Model::Impl {
       gKHeads = g->at("k_heads").integer();
       gDim = g->at("v_dim").integer();
       convK = g->at("conv_kernel").integer();
+      if (convK < 2 || convK > 9) fail("Gated DeltaNet: a causal convolution of 2 to 9 taps");
       if (gKHeads < 1 || gHeads % gKHeads || g->at("k_dim").integer() != gDim)
         fail("Gated DeltaNet: value heads must be a multiple of key heads, of the same size");
       gQkv = (2 * gKHeads + gHeads) * gDim;
@@ -822,9 +870,10 @@ struct Model::Impl {
     wf = std::make_unique<WeightFile>(dir + "/weights.safetensors");
     pass[kOne].M = 1;
     pass[kTwo].M = 2;
-    pass[kBlock].M = opt.prefill_chunk;
+    pass[kBlock].M = pass[kBlock2].M = opt.prefill_chunk;
     pass[kOne].used = pass[kBlock].used = true;
     pass[kTwo].used = mtp;
+    pass[kBlock2].used = opt.overlap;
     const Tensor& e = wf->get("embed", w8 ? "I8" : "F16", {V, H});
     if (w8) {
       embed8 = e.as<int8_t>();
@@ -876,7 +925,12 @@ struct Model::Impl {
           L.in_proj = linear(p + "in_proj", H, gProj);
         }
         L.out_proj = body(p + "out_proj", gHeads * gDim, H);
-        L.conv_w = f32(p + "conv", {gQkv, convK});
+        {
+          const float* cw = f32(p + "conv", {gQkv, convK});
+          L.conv_wt.resize(size_t(gQkv) * convK);
+          for (int c = 0; c < gQkv; ++c)
+            for (int j = 0; j < convK; ++j) L.conv_wt[size_t(j) * gQkv + c] = cw[size_t(c) * convK + j];
+        }
         L.neg_a = f32(p + "neg_a", {gHeads});
         L.dt_bias = f32(p + "dt_bias", {gHeads});
         L.gnorm = f32(p + "gnorm", {gDim});
@@ -913,7 +967,7 @@ struct Model::Impl {
     const int align = w8 ? 32 : 16;
     head_block = (V + 8 * align - 1) / (8 * align) * align;
     head_blocks = (V + head_block - 1) / head_block;
-    const bool head_on[kPasses] = {true, mtp, opt.all_logits};
+    const bool head_on[kPasses] = {true, mtp, opt.all_logits, opt.all_logits && opt.overlap};
     for (int b = 0; b < head_blocks; ++b) {
       const int n = std::min(head_block, V - b * head_block);
       const size_t wb = size_t(n) * H * ieb();
@@ -1012,6 +1066,7 @@ struct Model::Impl {
     pool = std::make_unique<Pool>(threads, first_cpu);
     const size_t C = size_t(pass[kBlock].M);
     h.assign(C * H, 0.f);
+    if (opt.overlap) h2.assign(C * H, 0.f);
     xn.assign(C * H, 0.f);
     proj.assign(C * std::max(gProj, aProj), 0.f);
     mix.assign(C * std::max(gHeads * gDim, aHeads * aDim), 0.f);
@@ -1021,6 +1076,14 @@ struct Model::Impl {
     q.assign(C * aHeads * aDim, 0.f);
     tmp_down.assign(size_t(threads) * I, 0.f);  // (one per worker: rotateDown's scratch)
     logits.assign(size_t(V), 0.f);
+    if (gHeads) {
+      const size_t R = size_t(gHeads / gKHeads), D = size_t(gDim);
+      gdn_ws.resize(size_t(threads));
+      for (GdnScratch& g : gdn_ws) {
+        g.q.assign(C * D, 0.f), g.k.assign(C * D, 0.f), g.o.assign(C * D, 0.f);
+        g.v.assign(R * C * D, 0.f), g.decay.assign(R * C, 0.f), g.beta.assign(R * C, 0.f), g.qk.assign(C, 0.f);
+      }
+    }
     {
       const size_t nv = size_t(kAttnRows * (aHeads / aKv) + 3) / 4 * 4;
       attn_ws.resize(size_t(threads));
@@ -1058,85 +1121,143 @@ struct Model::Impl {
     }
   }
 
-  // ---- Gated DeltaNet: one head, one token --------------------------------
-  /// Reads the state copy `from` and writes copy `to` (the same one: in place).
-  /// One token through key head kh and the value heads it serves: the
-  /// causal convolution of their channels (q and k of kh, v of each value
-  /// head), then each value head's recurrence. A task owns its channels and
-  /// states, so the key heads run in parallel.
-  void gdnStep(Layer& L, const float* pr, float* out, int kh, int from, int to) {
-    const int D = gDim, R = gHeads / gKHeads;
-    float qv[256], kv[256], vv[256];  // (head dims up to 256)
+  // ---- Gated DeltaNet ------------------------------------------------------------
+  /// The causal convolution of channels c0 .. c0+n-1 for one token (`pr`: its projections),
+  /// state copy `from` -> `to` (the same one: in place), then silu, into dst. Four channels at a
+  /// time over the [tap][channel] layouts.
+  void convChannels(Layer& L, const float* pr, int c0, int n, int from, int to, float* dst) const {
     const int K1 = convK - 1;
-    auto conv = [&](int c0, float* dst) {
+    const size_t Q = size_t(gQkv);
+    const float* sf = L.conv_state[from].data();
+    float* st = L.conv_state[to].data();
+    const float* w = L.conv_wt.data();
+    for (int i = 0; i < n; i += 4) {
+      const size_t c = size_t(c0 + i);
+      const float32x4_t x = vld1q_f32(pr + c);
+      float32x4_t y = vmulq_f32(vld1q_f32(w + size_t(K1) * Q + c), x);
+      float32x4_t sv[8];
+      for (int j = 0; j < K1; ++j) sv[j] = vld1q_f32(sf + size_t(j) * Q + c);
+      for (int j = 0; j < K1; ++j) y = vfmaq_f32(y, vld1q_f32(w + size_t(j) * Q + c), sv[j]);
+      for (int j = 0; j + 1 < K1; ++j) vst1q_f32(st + size_t(j) * Q + c, sv[j + 1]);
+      vst1q_f32(st + size_t(K1 - 1) * Q + c, x);
+      vst1q_f32(dst + i, vsiluq(y));
+    }
+  }
+
+  /// The row sums k^T S and q^T S of a state (D x D, rows over the key dims), 16 columns at a
+  /// time, each sum adding row after row.
+  static void stateSums(const float* S, int D, const float* k, const float* q, float* kS, float* qS) {
+    for (int j = 0; j < D; j += 16) {
+      float32x4_t a[4], b[4];
+      for (int u = 0; u < 4; ++u) a[u] = b[u] = vdupq_n_f32(0.f);
       for (int i = 0; i < D; ++i) {
-        const int c = c0 + i;
-        const float* si = &L.conv_state[from][size_t(c) * K1];
-        float* so = &L.conv_state[to][size_t(c) * K1];
-        const float* w = &L.conv_w[size_t(c) * convK];
-        const float x = pr[c];
-        float y = w[K1] * x;
-        for (int j = 0; j < K1; ++j) y += w[j] * si[j];
-        for (int j = 0; j + 1 < K1; ++j) so[j] = si[j + 1];
-        so[K1 - 1] = x;
-        dst[i] = silu(y);
-      }
-    };
-    conv(kh * D, qv);
-    conv(gKHeads * D + kh * D, kv);
-    const float nq = dotF32(qv, qv, D), nk = dotF32(kv, kv, D);
-    const float sq = 1.f / std::sqrt(nq + 1e-6f) / std::sqrt(float(D)), sk = 1.f / std::sqrt(nk + 1e-6f);
-    for (int i = 0; i < D; ++i) qv[i] *= sq, kv[i] *= sk;
-    const float qk = dotF32(qv, kv, D);
-    for (int r = 0; r < R; ++r) {
-      const int hd = kh * R + r;
-      conv(2 * gKHeads * D + hd * D, vv);
-      const float a = pr[gQkv + gHeads * D + hd] + L.dt_bias[hd], b = pr[gQkv + gHeads * D + gHeads + hd];
-      const float sp = a > 20.f ? a : std::log1p(std::exp(a));
-      const float decay = std::exp(L.neg_a[hd] * sp), beta = sigmoid(b);
-      // S' = decay S + k (beta (v - decay k^T S))^T; the output q^T S' =
-      // decay q^T S + (q . k) delta, from the same read of S.
-      const float* S = &L.state[from][size_t(hd) * D * D];
-      float* So = &L.state[to][size_t(hd) * D * D];
-      float kS[256], qS[256];
-      std::fill(kS, kS + D, 0.f);
-      std::fill(qS, qS + D, 0.f);
-      // (four rows of S per pass over kS and qS: each sum still adds row after row)
-      for (int i = 0; i < D; i += 4) {
-        const float* r0 = S + size_t(i) * D;
-        const float *r1 = r0 + D, *r2 = r1 + D, *r3 = r2 + D;
-        const float32x4_t k0 = vdupq_n_f32(kv[i]), k1 = vdupq_n_f32(kv[i + 1]), k2 = vdupq_n_f32(kv[i + 2]),
-                          k3 = vdupq_n_f32(kv[i + 3]);
-        const float32x4_t q0 = vdupq_n_f32(qv[i]), q1 = vdupq_n_f32(qv[i + 1]), q2 = vdupq_n_f32(qv[i + 2]),
-                          q3 = vdupq_n_f32(qv[i + 3]);
-        for (int j = 0; j < D; j += 4) {
-          const float32x4_t a0 = vld1q_f32(r0 + j), a1 = vld1q_f32(r1 + j), a2 = vld1q_f32(r2 + j),
-                            a3 = vld1q_f32(r3 + j);
-          float32x4_t ks = vld1q_f32(kS + j), qs = vld1q_f32(qS + j);
-          ks = vfmaq_f32(ks, k0, a0), qs = vfmaq_f32(qs, q0, a0);
-          ks = vfmaq_f32(ks, k1, a1), qs = vfmaq_f32(qs, q1, a1);
-          ks = vfmaq_f32(ks, k2, a2), qs = vfmaq_f32(qs, q2, a2);
-          ks = vfmaq_f32(ks, k3, a3), qs = vfmaq_f32(qs, q3, a3);
-          vst1q_f32(kS + j, ks);
-          vst1q_f32(qS + j, qs);
+        const float* r = S + size_t(i) * D + j;
+        const float32x4_t ki = vdupq_n_f32(k[i]), qi = vdupq_n_f32(q[i]);
+        for (int u = 0; u < 4; ++u) {
+          const float32x4_t x = vld1q_f32(r + 4 * u);
+          a[u] = vfmaq_f32(a[u], ki, x);
+          b[u] = vfmaq_f32(b[u], qi, x);
         }
       }
-      float delta[256], o[256];
-      for (int j = 0; j < D; ++j) {
-        delta[j] = beta * (vv[j] - decay * kS[j]);
-        o[j] = decay * qS[j] + qk * delta[j];
-      }
-      const float32x4_t dv = vdupq_n_f32(decay);
+      for (int u = 0; u < 4; ++u) vst1q_f32(kS + j + 4 * u, a[u]), vst1q_f32(qS + j + 4 * u, b[u]);
+    }
+  }
+  /// So = decay Si + k delta^T; with kn / qn, also the next token's sums from So, in the same pass.
+  static void stateUpdate(const float* Si, float* So, int D, const float* k, const float* delta, float decay,
+                          const float* kn, const float* qn, float* kS, float* qS) {
+    const float32x4_t dv = vdupq_n_f32(decay);
+    if (!kn) {
       for (int i = 0; i < D; ++i) {
-        const float* row = S + size_t(i) * D;
-        float* rowo = So + size_t(i) * D;
-        const float32x4_t ki = vdupq_n_f32(kv[i]);
-        for (int j = 0; j < D; j += 4)
-          vst1q_f32(rowo + j, vfmaq_f32(vmulq_f32(vld1q_f32(row + j), dv), ki, vld1q_f32(delta + j)));
+        const float* ri = Si + size_t(i) * D;
+        float* ro = So + size_t(i) * D;
+        const float32x4_t ki = vdupq_n_f32(k[i]);
+        for (int j = 0; j < D; j += 4) vst1q_f32(ro + j, vfmaq_f32(vmulq_f32(vld1q_f32(ri + j), dv), ki, vld1q_f32(delta + j)));
       }
-      const float rf = rmsFactor(o, D, eps);
-      const float* z = pr + gQkv + hd * D;
-      for (int j = 0; j < D; ++j) out[hd * D + j] = o[j] * rf * L.gnorm[j] * silu(z[j]);
+      return;
+    }
+    for (int j = 0; j < D; j += 16) {
+      float32x4_t a[4], b[4], dl[4];
+      for (int u = 0; u < 4; ++u) a[u] = b[u] = vdupq_n_f32(0.f), dl[u] = vld1q_f32(delta + j + 4 * u);
+      for (int i = 0; i < D; ++i) {
+        const float* ri = Si + size_t(i) * D + j;
+        float* ro = So + size_t(i) * D + j;
+        const float32x4_t ki = vdupq_n_f32(k[i]), kni = vdupq_n_f32(kn[i]), qni = vdupq_n_f32(qn[i]);
+        for (int u = 0; u < 4; ++u) {
+          const float32x4_t x = vfmaq_f32(vmulq_f32(vld1q_f32(ri + 4 * u), dv), ki, dl[u]);
+          vst1q_f32(ro + 4 * u, x);
+          a[u] = vfmaq_f32(a[u], kni, x);
+          b[u] = vfmaq_f32(b[u], qni, x);
+        }
+      }
+      for (int u = 0; u < 4; ++u) vst1q_f32(kS + j + 4 * u, a[u]), vst1q_f32(qS + j + 4 * u, b[u]);
+    }
+  }
+
+  /// `rows` tokens through key head kh and the value heads it serves: the causal convolution of
+  /// their channels and the norms, then each value head's recurrence over the tokens, then the
+  /// gated output norm into mix. A token's state update and the next token's row sums share one
+  /// pass over the state; every sum runs in the same order however many tokens come at once, so
+  /// a block and a token at a time give the same bits. With `spec` (two tokens): the first reads
+  /// the live copies and writes the spare ones, the second reads those and writes the live ones.
+  /// A task owns its channels and states, so the key heads run in parallel.
+  void gdnHead(Layer& L, int kh, int rows, bool spec, int w) {
+    const int D = gDim, R = gHeads / gKHeads, PN = gProj, MX = gHeads * gDim;
+    const int cur = L.cur, alt = 1 - cur;
+    GdnScratch& g = gdn_ws[size_t(w)];
+    auto fromOf = [&](int t) { return spec && t == 1 ? alt : cur; };
+    auto toOf = [&](int t) { return spec && t == 0 ? alt : cur; };
+    for (int t = 0; t < rows; ++t) {
+      const float* pr = &proj[size_t(t) * PN];
+      float* qv = &g.q[size_t(t) * D];
+      float* kv = &g.k[size_t(t) * D];
+      convChannels(L, pr, kh * D, D, fromOf(t), toOf(t), qv);
+      convChannels(L, pr, gKHeads * D + kh * D, D, fromOf(t), toOf(t), kv);
+      const float nq = dotF32(qv, qv, D), nk = dotF32(kv, kv, D);
+      const float sq = 1.f / std::sqrt(nq + 1e-6f) / std::sqrt(float(D)), sk = 1.f / std::sqrt(nk + 1e-6f);
+      const float32x4_t sqv = vdupq_n_f32(sq), skv = vdupq_n_f32(sk);
+      for (int i = 0; i < D; i += 4)
+        vst1q_f32(qv + i, vmulq_f32(vld1q_f32(qv + i), sqv)), vst1q_f32(kv + i, vmulq_f32(vld1q_f32(kv + i), skv));
+      g.qk[size_t(t)] = dotF32(qv, kv, D);
+      for (int r = 0; r < R; ++r) {
+        const int hd = kh * R + r;
+        convChannels(L, pr, 2 * gKHeads * D + hd * D, D, fromOf(t), toOf(t), &g.v[(size_t(r) * rows + t) * D]);
+        const float a = pr[gQkv + gHeads * D + hd] + L.dt_bias[hd], b = pr[gQkv + gHeads * D + gHeads + hd];
+        const float sp = a > 20.f ? a : std::log1p(std::exp(a));
+        g.decay[size_t(r) * rows + t] = std::exp(L.neg_a[hd] * sp);
+        g.beta[size_t(r) * rows + t] = sigmoid(b);
+      }
+    }
+    for (int r = 0; r < R; ++r) {
+      const int hd = kh * R + r;
+      float kS[256], qS[256], delta[256];
+      stateSums(&L.state[cur][size_t(hd) * D * D], D, &g.k[0], &g.q[0], kS, qS);
+      for (int t = 0; t < rows; ++t) {
+        // S' = decay S + k (beta (v - decay k^T S))^T; the output q^T S' = decay q^T S + (q . k) delta
+        const float decay = g.decay[size_t(r) * rows + t], beta = g.beta[size_t(r) * rows + t], qk = g.qk[size_t(t)];
+        const float* vv = &g.v[(size_t(r) * rows + t) * D];
+        float* o = &g.o[size_t(t) * D];
+        const float32x4_t bv = vdupq_n_f32(beta), dv = vdupq_n_f32(decay), qkv = vdupq_n_f32(qk);
+        for (int j = 0; j < D; j += 4) {
+          const float32x4_t dl = vmulq_f32(bv, vsubq_f32(vld1q_f32(vv + j), vmulq_f32(dv, vld1q_f32(kS + j))));
+          vst1q_f32(delta + j, dl);
+          vst1q_f32(o + j, vaddq_f32(vmulq_f32(dv, vld1q_f32(qS + j)), vmulq_f32(qkv, dl)));
+        }
+        const bool next = t + 1 < rows;
+        stateUpdate(&L.state[fromOf(t)][size_t(hd) * D * D], &L.state[toOf(t)][size_t(hd) * D * D], D,
+                    &g.k[size_t(t) * D], delta, decay, next ? &g.k[size_t(t + 1) * D] : nullptr,
+                    next ? &g.q[size_t(t + 1) * D] : nullptr, kS, qS);
+      }
+      for (int t = 0; t < rows; ++t) {
+        const float* o = &g.o[size_t(t) * D];
+        const float rf = rmsFactor(o, D, eps);
+        const float* z = &proj[size_t(t) * PN + gQkv + size_t(hd) * D];
+        float sz[256];
+        siluN(z, sz, D);
+        float* out = &mix[size_t(t) * MX + size_t(hd) * D];
+        const float32x4_t rv = vdupq_n_f32(rf);
+        for (int j = 0; j < D; j += 4)
+          vst1q_f32(out + j, vmulq_f32(vmulq_f32(vmulq_f32(vld1q_f32(o + j), rv), vld1q_f32(L.gnorm + j)), vld1q_f32(sz + j)));
+      }
     }
   }
 
@@ -1379,10 +1500,11 @@ struct Model::Impl {
         const int kvh = hh / group, m = t * group + hh % group;
         const float inv = 1.f / attn_sum[size_t(kvh) * M + size_t(m)];
         float* out = &mix[size_t(t) * QH + size_t(hh) * D];
-        const float* gate = gated ? &proj[size_t(t) * P + QH + size_t(hh) * D] : nullptr;
+        float sg[512];
+        if (gated) sigmoidN(&proj[size_t(t) * P + QH + size_t(hh) * D], sg, D);
         for (int d = 0; d < D; ++d) {
           const float o = attn_acc[((size_t(kvh) * ndg + size_t(d / 8)) * M + size_t(m)) * 8 + size_t(d % 8)] * inv;
-          out[d] = gate ? o * sigmoid(gate[d]) : o;
+          out[d] = gated ? o * sg[d] : o;
         }
       }
     });
@@ -1554,7 +1676,9 @@ struct Model::Impl {
           float* out = &mix[size_t(t) * QH + hh * D];
           if (gated) {
             const float* gate = &proj[size_t(t) * P + QH + hh * D];
-            for (int i = 0; i < D; ++i) out[i] = o[i] * inv * sigmoid(gate[i]);
+            float sg[512];
+          sigmoidN(gate, sg, D);
+          for (int i = 0; i < D; ++i) out[i] = o[i] * inv * sg[i];
           } else {
             for (int i = 0; i < D; ++i) out[i] = o[i] * inv;
           }
@@ -1734,16 +1858,11 @@ struct Model::Impl {
     getOut(P, L.in_proj, *P.proj, rows, proj.data(), PN, L.ab.N ? &L.ab : nullptr);
     const auto c0 = Clock::now();
     if (L.attn) {
+      HoldCpu hold;  // (its scratch and the NPU attention buffers are shared)
       attention(L, rows, pos0);
       tm.attention_ms += msSince(c0);
     } else {
-      const int cur = L.cur, alt = 1 - cur;
-      pool->run(gKHeads, [&](int kh, int) {
-        for (int t = 0; t < rows; ++t) {
-          const int from = spec && t == 1 ? alt : cur, to = spec && t == 0 ? alt : cur;
-          gdnStep(L, &proj[size_t(t) * PN], &mix[size_t(t) * MX], kh, from, to);
-        }
-      });
+      pool->run(gKHeads, [&](int kh, int w) { gdnHead(L, kh, rows, spec, w); });
       tm.gdn_ms += msSince(c0);
     }
     if (rotated)
@@ -1759,16 +1878,57 @@ struct Model::Impl {
     });
     putIn(P, L.gate_up, *P.x, P.x4.get(), xn.data(), H, rows, H, false);
     runProg(*L.prog[k][2]);
-    getOut(P, L.gate_up, *P.gu, rows, gu.data(), 2 * I, nullptr);
-    forRows(rows, [&](int t0, int t1, int w) {
-      for (int t = t0; t < t1; ++t) {
-        const float* g = &gu[size_t(t) * 2 * I];
-        float* o = &mid[size_t(t) * I];
-        for (int i = 0; i < I; ++i) o[i] = silu(g[i]) * g[I + i];
-        if (rotated) rotateDown(o, tmp_down.data() + size_t(w) * I);
-      }
-    });
-    putIn(P, L.down, *P.mid, P.mid4.get(), mid.data(), I, rows, I, false);
+    if (!L.gate_up.w4 && !L.down.w4) {
+      // gate_up's output read row by row where the NPU wrote it, then SwiGLU, the rotation and the
+      // down projection's input at once: the arithmetic of converting it first, without the round
+      // trip through memory
+      const auto c1 = Clock::now();
+      P.gu->syncFromDevice(0, size_t(P.M) * 2 * I * oeb());
+      forRows(P.M, [&](int t0, int t1, int w) {
+        for (int t = t0; t < t1; ++t) {
+          float* o = &mid[size_t(t) * I];
+          if (t < rows) {
+            if (w8) {
+              const float* acc = P.gu->as<const float>();
+              const float xs = P.xs[size_t(t)];
+              for (int i = 0; i < I; i += 4) {
+                const float32x4_t gv = vmulq_f32(vmulq_n_f32(vld1q_f32(acc + (size_t(i / 4) * P.M + t) * 4), xs),
+                                                 vld1q_f32(L.gate_up.ws + i));
+                const float32x4_t uv = vmulq_f32(vmulq_n_f32(vld1q_f32(acc + (size_t((I + i) / 4) * P.M + t) * 4), xs),
+                                                 vld1q_f32(L.gate_up.ws + I + i));
+                vst1q_f32(o + i, vmulq_f32(vsiluq(gv), uv));
+              }
+            } else {
+              const half* acc = P.gu->as<const half>();
+              for (int i = 0; i < I; i += 8) {
+                const float16x8_t gh = vld1q_f16(acc + (size_t(i / 8) * P.M + t) * 8);
+                const float16x8_t uh = vld1q_f16(acc + (size_t((I + i) / 8) * P.M + t) * 8);
+                vst1q_f32(o + i, vmulq_f32(vsiluq(vcvt_f32_f16(vget_low_f16(gh))), vcvt_f32_f16(vget_low_f16(uh))));
+                vst1q_f32(o + i + 4, vmulq_f32(vsiluq(vcvt_high_f32_f16(gh)), vcvt_high_f32_f16(uh)));
+              }
+            }
+            if (rotated) rotateDown(o, tmp_down.data() + size_t(w) * I);
+          }
+          if (w8)
+            toNpu8(mid.data(), I, rows, P.M, I, P.mid->as<int8_t>(), P.xs.data(), t, t + 1);
+          else
+            toNpu(mid.data(), I, rows, P.M, I, P.mid->as<half>(), t, t + 1);
+        }
+      });
+      P.mid->syncToDevice(0, size_t(P.M) * I * ieb());
+      tm.io_ms += msSince(c1);
+    } else {
+      getOut(P, L.gate_up, *P.gu, rows, gu.data(), 2 * I, nullptr);
+      forRows(rows, [&](int t0, int t1, int w) {
+        for (int t = t0; t < t1; ++t) {
+          const float* g = &gu[size_t(t) * 2 * I];
+          float* o = &mid[size_t(t) * I];
+          for (int i = 0; i < I; i += 4) vst1q_f32(o + i, vmulq_f32(vsiluq(vld1q_f32(g + i)), vld1q_f32(g + I + i)));
+          if (rotated) rotateDown(o, tmp_down.data() + size_t(w) * I);
+        }
+      });
+      putIn(P, L.down, *P.mid, P.mid4.get(), mid.data(), I, rows, I, false);
+    }
     runProg(*L.prog[k][3]);
     getOut(P, L.down, *P.d, rows, tmp.data(), H, nullptr);
     forRows(rows, [&](int t0, int t1, int) {
@@ -1819,17 +1979,17 @@ struct Model::Impl {
 
   /// `rows` positions through the model: token ids, or (emb) rows given in
   /// the model's input space at the rotary positions pos3 ([rows][3]).
-  void block(const int32_t* ids, int rows, float* all_logits, bool spec, const float* emb = nullptr,
-             const int32_t* pos3 = nullptr) {
-    const int k = spec ? kTwo : passFor(rows);
+  /// A block's rows into the residual stream hr: their embeddings (or the given rows), and
+  /// their rotary positions from pos0.
+  void embedBlock(const int32_t* ids, int rows, int pos0, const float* emb, const int32_t* pos3, float* hr) {
     for (int t = 0; t < rows; ++t) {
-      int32_t* r = &rpos[size_t(pos + t) * 3];
+      int32_t* r = &rpos[size_t(pos0 + t) * 3];
       if (pos3) {
         std::copy(pos3 + size_t(t) * 3, pos3 + size_t(t) * 3 + 3, r);
       } else {
-        r[0] = r[1] = r[2] = pos + t + rope_delta;
+        r[0] = r[1] = r[2] = pos0 + t + rope_delta;
       }
-      float* x = &h[size_t(t) * H];
+      float* x = &hr[size_t(t) * H];
       if (emb) {
         std::copy(emb + size_t(t) * H, emb + size_t(t + 1) * H, x);
         if (rotated) rotateResidual(x);
@@ -1837,16 +1997,15 @@ struct Model::Impl {
         embedRow(ids[t], x);
       }
     }
-    for (int l = 0; l < NL; ++l) {
-      layerForward(layers[size_t(l)], k, rows, pos, h.data(), spec);
-      if (capture) cap[size_t(l)].insert(cap[size_t(l)].end(), h.begin(), h.begin() + size_t(rows) * H);
-    }
-    if (capture) cap_tokens += rows;
-    pos += rows;
-    const bool every = (all_logits && k == kBlock) || spec;
-    // After the final norm: the head's input, and (mtp) the next layer's.
+  }
+  /// After a block's layers: the final norm (of every row when the MTP layer or all_logits needs
+  /// them, else the last), then the head: every row's logits into all_logits (a block) or
+  /// logits2 (spec), else the last row's into logits -- unless `want` is false (a prompt's
+  /// block before its last: nobody reads them).
+  void finishBlock(int rows, int k, const float* hr, float* all_logits, bool spec, bool want) {
+    const bool every = (all_logits && (k == kBlock || k == kBlock2)) || spec;
     for (int t = mtp || every ? 0 : rows - 1; t < rows; ++t)
-      finalNorm(&h[size_t(t) * H], mtp ? &hfin[size_t(t) * H] : &xn[size_t(t) * H], final_norm);
+      finalNorm(&hr[size_t(t) * H], mtp ? &hfin[size_t(t) * H] : &xn[size_t(t) * H], final_norm);
     const float* fin = mtp ? hfin.data() : xn.data();
     if (every) {
       Pass& P = pass[k];
@@ -1857,22 +2016,89 @@ struct Model::Impl {
       std::copy(out + size_t(rows - 1) * V, out + size_t(rows) * V, logits.begin());
       return;
     }
+    if (!want) return;
     Pass& P0 = pass[kOne];
     put(P0, *P0.x, fin + size_t(rows - 1) * H, H, 1, H);
     runProg(*head_prog[kOne]);
     get(P0, *P0.logits, 1, V, embed_s, logits.data(), V);
     if (all_logits) std::copy(logits.begin(), logits.end(), all_logits);
   }
+  void block(const int32_t* ids, int rows, float* all_logits, bool spec, const float* emb = nullptr,
+             const int32_t* pos3 = nullptr, bool want = true) {
+    const int k = spec ? kTwo : passFor(rows);
+    embedBlock(ids, rows, pos, emb, pos3, h.data());
+    for (int l = 0; l < NL; ++l) {
+      layerForward(layers[size_t(l)], k, rows, pos, h.data(), spec);
+      if (capture) cap[size_t(l)].insert(cap[size_t(l)].end(), h.begin(), h.begin() + size_t(rows) * H);
+    }
+    if (capture) cap_tokens += rows;
+    pos += rows;
+    finishBlock(rows, k, h.data(), all_logits, spec, want);
+  }
+
+  /// A prompt of several blocks with two blocks in flight, a layer apart: even blocks on the
+  /// caller's thread, odd ones on a helper. The CPU work of both runs under one lock, which a
+  /// thread lets go while its NPU programs run (runProg), so one block's CPU work (the
+  /// recurrences, attention, norms, the NPU's inputs and outputs) overlaps the other's NPU work.
+  /// Block b's layer l waits for block b-1's layer l (the recurrent states and the caches are
+  /// written in order), its end (final norm, head, the MTP layer) for block b-1's end. Every
+  /// block computes what it would one at a time: the same bits.
+  void feedOverlap(const int32_t* ids, int n, float* all_logits, const float* emb, const int32_t* pos3) {
+    const int C = pass[kBlock].M, nb = (n + C - 1) / C, pos_start = pos;
+    std::vector<int> done(size_t(nb), 0);  // per block: its layers done, NL + 1 once it has ended
+    std::mutex mu;
+    std::condition_variable cv;
+    std::exception_ptr err;
+    auto lane = [&](int which) {
+      std::unique_lock<std::mutex> cpu(mu);
+      lane_cpu = &cpu;
+      try {
+        for (int b = which; b < nb && !err; b += 2) {
+          const int d0 = b * C, rows = std::min(C, n - d0), pos0 = pos_start + d0;
+          const int k = rows > 2 ? (which ? kBlock2 : kBlock) : passFor(rows);
+          float* hr = which ? h2.data() : h.data();
+          embedBlock(ids + d0, rows, pos0, emb ? emb + size_t(d0) * H : nullptr, pos3 ? pos3 + size_t(d0) * 3 : nullptr,
+                     hr);
+          for (int l = 0; l <= NL; ++l) {
+            cv.wait(cpu, [&] { return err || b == 0 || done[size_t(b - 1)] > l; });
+            if (err) break;
+            if (l < NL) {
+              layerForward(layers[size_t(l)], k, rows, pos0, hr, false);
+            } else {
+              HoldCpu hold;  // (the head's and the MTP layer's buffers are shared)
+              finishBlock(rows, k, hr, all_logits ? all_logits + size_t(d0) * V : nullptr, false,
+                          b == nb - 1 || all_logits);
+              if (mtp) mtpAfterBlock(ids + d0, rows, k == kBlock2 ? kBlock2 : kBlock);
+            }
+            done[size_t(b)] = l + 1;
+            cv.notify_all();
+          }
+        }
+      } catch (...) {
+        if (!err) err = std::current_exception();
+        cv.notify_all();
+      }
+      lane_cpu = nullptr;
+    };
+    std::thread other([&] {
+      if (first_cpu >= 0) pinTo(first_cpu);
+      lane(1);
+    });
+    lane(0);
+    other.join();
+    if (err) std::rethrow_exception(err);
+    pos = pos_start + n;
+  }
 
   // ---- the multi-token-prediction layer --------------------------------------
   /// `n` pairs (hidden row after the final norm, the token after it) through
   /// the layer at positions mtp_pos..; with `draft`, the argmax of the last
   /// row's logits.
-  int mtpRun(const float* hrows, const int32_t* toks, int n, bool draft) {
+  int mtpRun(const float* hrows, const int32_t* toks, int n, bool draft, int kb = kBlock) {
     const int C = pass[kBlock].M;
     int out = -1;
     for (int done = 0; done < n;) {
-      const int rows = std::min(C, n - done), k = passFor(rows);
+      const int rows = std::min(C, n - done), k = rows > 2 ? kb : passFor(rows);
       for (int t = 0; t < rows; ++t) {
         float* x = &xcat[size_t(t) * 2 * H];
         embedRow(toks[done + t], tmp.data());
@@ -1913,7 +2139,7 @@ struct Model::Impl {
   /// After a block of `rows` fed tokens (ids), the pairs it completes: the
   /// waiting row with ids[0], the block's rows but its last with the next
   /// id; its last row waits for the next token.
-  void mtpAfterBlock(const int32_t* ids, int rows) {
+  void mtpAfterBlock(const int32_t* ids, int rows, int kb = kBlock) {
     std::vector<float> hr;
     std::vector<int32_t> tk;
     if (!mtp_h.empty()) {
@@ -1925,7 +2151,7 @@ struct Model::Impl {
       hr.insert(hr.end(), &hfin[size_t(t) * H], &hfin[size_t(t + 1) * H]);
       tk.push_back(ids[t + 1]);
     }
-    if (!tk.empty()) mtpRun(hr.data(), tk.data(), int(tk.size()), false);
+    if (!tk.empty()) mtpRun(hr.data(), tk.data(), int(tk.size()), false, kb);
     mtp_h.assign(&hfin[size_t(rows - 1) * H], &hfin[size_t(rows) * H]);
     mtp_t.clear();
   }
@@ -1942,12 +2168,17 @@ struct Model::Impl {
                         pinTo(first_cpu);
     const auto t0 = Clock::now();
     const int C = pass[kBlock].M;
-    for (int done = 0; done < n;) {
-      const int rows = std::min(C, n - done);
-      block(ids + done, rows, all_logits ? all_logits + size_t(done) * V : nullptr, false,
-            emb ? emb + size_t(done) * H : nullptr, pos3 ? pos3 + size_t(done) * 3 : nullptr);
-      if (mtp) mtpAfterBlock(ids + done, rows);
-      done += rows;
+    if (opt.overlap && !capture && n > C) {
+      feedOverlap(ids, n, all_logits, emb, pos3);
+    } else {
+      for (int done = 0; done < n;) {
+        const int rows = std::min(C, n - done);
+        block(ids + done, rows, all_logits ? all_logits + size_t(done) * V : nullptr, false,
+              emb ? emb + size_t(done) * H : nullptr, pos3 ? pos3 + size_t(done) * 3 : nullptr,
+              done + rows == n || all_logits);
+        if (mtp) mtpAfterBlock(ids + done, rows);
+        done += rows;
+      }
     }
     const double t = msSince(t0);
     if (n == 1) {

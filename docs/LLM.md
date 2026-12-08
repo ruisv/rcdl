@@ -260,11 +260,11 @@ What a larger context costs on this board (RK3588S, default governors):
 
 | prompt fed at once | before the reply starts | decoding after it, a token at a time | key / value cache |
 |---|---:|---:|---:|
-| a chat prompt (64 tokens) | 0.2 s | 28.7 tokens/s | |
-| 4,096 tokens | 13 s | 26.1 tokens/s | 56 MB |
-| 8,192 tokens (the default context) | 27 s | 24.4 tokens/s | 112 MB |
-| 16,384 tokens | 59 s | 20.8 tokens/s | 224 MB |
-| 32,768 tokens | 2.3 min | 16.7 tokens/s | 448 MB |
+| a chat prompt (64 tokens) | 0.13 s | 29.2 tokens/s | |
+| 4,096 tokens | 8.5 s | 26.6 tokens/s | 56 MB |
+| 8,192 tokens (the default context) | 18 s | 24.4 tokens/s | 112 MB |
+| 16,384 tokens | 42 s | 21.3 tokens/s | 224 MB |
+| 32,768 tokens | 1.8 min | 16.6 tokens/s | 448 MB |
 
 The key / value cache column is the context's memory at that `max_context`, taken when the model
 loads. Once a context passes 1024 tokens, a prompt's attention runs on the NPU (`npu_attention`,
@@ -276,7 +276,7 @@ for the part in use. Speculative decoding, the default, is faster than the decod
 - **The default, 8192,** holds a long conversation, a few pages of text, or most thinking
   replies (six of the seven in [Thinking](#thinking)).
 - **A larger context is just as accurate** (see [Accuracy](#accuracy)), but it is slow to fill
-  on this board: a 16,384-token document waits about a minute before the reply starts. Raise it
+  on this board: a 16,384-token document waits about 40 seconds before the reply starts. Raise it
   for thinking replies (`max_context=16384`), or for work that can wait.
 - **To save memory, lower it.** The voice assistant uses 2048.
 
@@ -292,6 +292,7 @@ keeps at most two of its own, besides the one at its system prompt.
 | `max_context` | 8192 | the context's size in tokens ([The context](#the-context)) |
 | `speculative` | True | decode with the model's multi-token-prediction layer: the same tokens, faster |
 | `npu_core` | −1 | −1 uses all three NPU cores; 0, 1 or 2 runs on that core alone ([sharing the NPU](#sharing-the-npu-with-vision-models)) |
+| `overlap` | True | a prompt of more than one block runs two blocks at once, a layer apart ([How it works](#how-it-works)): the same results, faster; False feeds one block at a time |
 | `npu_attention` | True | a prompt over a context of 1024 tokens or more computes its attention's matrix products on the NPU, in float16 ([How it works](#how-it-works)); False keeps all of it on the CPU, and the NPU memory for the cache's copy |
 | `prefix_cache` | 4 | how many contexts are saved to continue from (0 saves none) |
 | `threads` | 4 | the CPU worker threads, pinned to the big cores (`pin_threads=True`) |
@@ -590,7 +591,13 @@ matrix products of its attention move to the NPU, in float16: the scores, querie
 the values weighted by the softmax's numerators. The CPU still masks the scores, takes their
 softmax and adds up the parts. The NPU reads the keys and values from a copy of the cache in its
 own layout, brought up to date when a block needs it. Decoding stays on the CPU, a token's
-attention being small. On a 32K-token window this changes the perplexity by 0.001% in `fp16`
+attention being small.
+
+**Two blocks in flight.** A prompt of more than one block runs two blocks at once, a layer apart:
+while the NPU computes one block's linear layers, the CPU computes the other's recurrences,
+attention and norms. Block b's layer l waits for block b−1's layer l, which wrote the recurrent
+states and the caches it reads, so every block computes exactly what it would alone: the same
+bits. `overlap=False` feeds one block at a time. On a 32K-token window this changes the perplexity by 0.001% in `fp16`
 (see [Accuracy](#accuracy)); `npu_attention=False` keeps it all on the CPU.
 
 There are two precisions:
@@ -710,8 +717,8 @@ how often the model's most likely next token agrees with the float32 model's.
 | | perplexity | vs float32 | top-1 |
 |---|---:|---:|---:|
 | Hugging Face, float32 | 15.2279 | | |
-| RCDL `fp16` | 15.2283 | +0.003% | 99.8% |
-| RCDL `w8` | 15.2475 | +0.13% | 97.6% |
+| RCDL `fp16` | 15.2280 | +0.001% | 99.8% |
+| RCDL `w8` | 15.2626 | +0.23% | 97.6% |
 | RCDL `w8 --no-rotate` | 15.5085 | +1.84% | 93.6% |
 | rkllm 1.3.1 W8A8 (its body with a float32 head)¹ | 15.6756 | +2.94% | |
 
@@ -721,16 +728,16 @@ head. Its full number, with its own int8 head, would be higher, not lower.
 
 In this near-lossless range, the perplexity moves by a few tenths of a percent with details that
 make a model neither better nor worse, such as the rotations' random signs or the order of a sum.
-The top-1 agreement is the steadier measure.
+The top-1 agreement is the steadier measure. RCDL 0.4.0 measured 15.2480 (+0.13%) for `w8`: a
+faster exponential and a reordered sum on the CPU moved it by a tenth of a percent here and the
+other way on the long windows below (+0.11% to +0.07%), while `fp16`, which has no int8
+activations to round, stayed within 0.001%.
 
 On long text, both precisions stay close to float32 and do not drift with position:
 
-- 2 windows of 32,768 tokens: `w8` +0.12% against float32, with a top-1 agreement of 97.6%. Each
-  4,096-token stretch is within −0.02% to +0.43%, with no trend along the window.
-- The first of those windows in `fp16`: +0.001% against float32 (+0.004% with the attention all on
-  the CPU).
-- Decoding a token at a time at position 32,704 gives the same logits, bit for bit, as feeding
-  those tokens as a block.
+- 2 windows of 32,768 tokens: `w8` +0.07% against float32, with a top-1 agreement of 97.7%. Each
+  4,096-token stretch is within −0.07% to +0.24%, with no trend along the window.
+- The first of those windows in `fp16`: +0.001% against float32.
 
 Over 8 chat prompts of 128 tokens:
 
@@ -745,11 +752,12 @@ questions each from MMLU (test) and C-Eval (validation):
 | | MMLU | C-Eval |
 |---|---:|---:|
 | Hugging Face, float32 | 43.4% | 51.6% |
-| RCDL `fp16` | 43.0% | 52.0% |
-| RCDL `w8` | 45.0% | 51.2% |
+| RCDL `fp16` | 43.8% | 51.6% |
+| RCDL `w8` | 43.2% | 50.6% |
 | rkllm 1.3.1 W8A8 (its body with a float32 head)¹ | 39.0% | 47.6% |
 
-With 500 questions, one standard error is about 2.2 points.
+With 500 questions, one standard error is about 2.2 points. RCDL 0.4.0 scored 45.0% / 51.2% with
+`w8` and 43.0% / 52.0% with `fp16`: the same reordering as above, within a standard error.
 
 **Images.** On five photos, the model was compared with Hugging Face's float32 model given the
 same pixels. The photos were square, 16:9, 3:4, 5:4, and a small one enlarged.
@@ -760,8 +768,11 @@ same pixels. The photos were square, 16:9, 3:4, 5:4, and a small one enlarged.
   the photos. On the other two they part where float32's top two logits are 0.006 and 0.021 apart.
 
 **Paths and boards.** Feeding a prompt in blocks and feeding it a token at a time give
-bit-identical results, in `fp16` and in `w8`. The two boards the engine was tested on, an RK3588S
-and an RK3588, give bit-identical perplexity targets.
+bit-identical results, in `fp16` and in `w8`, within 1024 tokens of context. Past that, a block's
+attention runs on the NPU in float16 while a token at a time stays on the CPU: they agree within
+float16's rounding (on a 1500-token prompt in the tests, the same next token and logits within
+0.5 of each other). Two blocks in flight and one at a time give bit-identical results. The two
+boards the engine was tested on, an RK3588S and an RK3588, give bit-identical perplexity targets.
 
 ## Speed
 
@@ -775,9 +786,9 @@ On an RK3588S, in tokens per second: 64 tokens generated after a prompt of 64, 5
 |---|---|---|
 | RCDL `w8` + speculative, pinned³ | **38.2 / 42.7 / 34.1** | |
 | RCDL `w8` + speculative, default³ | 35.6 / — / — | |
-| RCDL `w8`, pinned | 28.8 / 28.4 / 27.5 | 339 / 330 / 331 |
-| RCDL `w8`, default | 28.7 / 28.0 / 27.6 | 351 / 338 / 314 |
-| RCDL `fp16`, pinned | 17.7 / 17.2 / 17.2 | 315 / 305 / 288 |
+| RCDL `w8`, pinned | 29.3 / 28.9 / 28.4 | 494 / 510 / 521 |
+| RCDL `w8`, default | 29.2 / 28.8 / 28.1 | 497 / 538 / 509 |
+| RCDL `fp16`, pinned | 17.4 / 16.8 / 16.9 | 415 / 466 / 446 |
 | rkllm 1.3.1 W8A8, pinned² | 23.4 / 23.3 / 22.2 | 137 / 178 / 200 |
 | rkllm 1.3.1 W8A8, default² | 12.4 / 12.9 / 13.2 | 105 / 150 / 168 |
 
@@ -804,19 +815,19 @@ speed hardly changes: its load keeps the DDR governor at the top clock.
 the page cache. The memory used is the weights (1.5 GB `fp16`, 0.75 GB `w8`) plus the key /
 value cache.
 
-**Where a prompt's time goes.** A prompt costs the NPU little: 0.36 s of a 512-token prompt's
-1.55 s (pinned clocks). The rest is the CPU's, on its four big cores:
+**Where a prompt's time goes.** Most of a prompt's work is the CPU's, on its four big cores. For
+an 8192-token prompt, one block at a time (default governors):
 
-| CPU work, 512-token prompt | time |
+| work | time |
 |---|---:|
-| the Gated DeltaNet's recurrence | 0.59 s |
-| getting the NPU's inputs and outputs ready | 0.26 s |
-| attention | 0.16 s |
+| the NPU: the linear layers, and attention's matrix products past 1024 tokens | 7.4 s |
+| the Gated DeltaNet's recurrence (CPU) | 5.4 s |
+| getting the NPU's inputs and outputs ready (CPU) | 3.7 s |
+| the rest of attention: masks, softmax, sums (CPU) | 3.0 s |
 
-The norms and activations between them take the remainder. Attention grows with the square of
-the length. Past 1024 tokens of context its matrix products run on the NPU, and the attention of
-an 8192-token prompt takes about 4 s instead of 23 s on the CPU; the Gated DeltaNet's recurrence,
-which grows with the length alone, then takes the largest part (9.5 s).
+With two blocks in flight the NPU's share runs while the CPU works on the other block, and the
+prompt takes 18.5 s instead of 19.8 s; the CPU's work is then the limit. Attention grows with the
+square of the length, which is why its matrix products move to the NPU past 1024 tokens.
 
 ## Limits
 

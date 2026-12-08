@@ -144,7 +144,7 @@ def test_penalties_are_applied_as_openai_defines_them(llm):
     """Greedy with presence and frequency penalties: the argmax of the logits less the presence
     penalty once and the frequency penalty per occurrence, for every token the reply already has
     (speculative steps included)."""
-    pres, freq = 4.0, 2.0  # (large enough to change this reply; exact in float32)
+    pres, freq = 10.0, 5.0  # (large enough to change this reply for sure; exact in float32)
     m = llm.native
     m.reset()
     logits = m.feed(PROMPT_IDS)

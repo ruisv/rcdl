@@ -49,6 +49,11 @@ struct LoadOptions {
   /// of the key / value cache in the NPU's layout (14 KiB per token of context
   /// used). Off: every attention on the CPU, as a token at a time.
   bool npu_attention = true;
+  /// A prompt of more than one block runs two blocks at once, a layer apart,
+  /// so that the CPU's work on one overlaps the NPU's on the other: the same
+  /// results, faster for long prompts, for a second block's NPU buffers. Off:
+  /// one block at a time.
+  bool overlap = true;
 };
 
 struct ModelInfo {

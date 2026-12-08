@@ -1,4 +1,5 @@
-"""rcdl.llm on the board: attention on the NPU (LoadOptions::npu_attention) against the CPU's.
+"""rcdl.llm on the board: long prompts -- attention on the NPU (LoadOptions::npu_attention) against
+the CPU's, and two blocks in flight (LoadOptions::overlap) against one at a time.
 
 A prompt block over a context of 1024 tokens or more computes its attention's products in float16
 on the NPU. Needs the model directory in RCDL_LLM_MODEL, or models/qwen3.5-0.8b-w8; skips without
@@ -40,7 +41,16 @@ def npu_runs():
     out["first"] = np.array(m.feed(ids[1400:1464]))  # a block on the NPU
     m.restore(st)
     out["again"] = np.array(m.feed(ids[1400:1464]))  # the copies rebuilt from the cache
+    m.reset()
+    out["overlap_tokens"] = list(a.generate_ids(ids, max_new_tokens=8, stop_ids=[]))
+    a.reset()
     del m, st, a
+    gc.collect()
+    c = mod.load(MODEL, max_context=2048, overlap=False)
+    out["one_block"] = np.array(c.native.feed(ids), dtype=np.float64)
+    c.native.reset()
+    out["one_block_tokens"] = list(c.generate_ids(ids, max_new_tokens=8, stop_ids=[]))
+    del c
     gc.collect()
     b = mod.load(MODEL, max_context=2048, npu_attention=False)
     out["cpu"] = np.array(b.native.feed(ids), dtype=np.float64)
@@ -60,3 +70,8 @@ def test_a_long_prompt_on_the_npu_agrees_with_the_cpu(npu_runs):
 
 def test_a_restored_context_feeds_the_npu_the_same(npu_runs):
     np.testing.assert_array_equal(npu_runs["first"], npu_runs["again"])
+
+
+def test_two_blocks_in_flight_give_the_same_bits(npu_runs):
+    np.testing.assert_array_equal(npu_runs["npu"], npu_runs["one_block"])
+    assert npu_runs["overlap_tokens"] == npu_runs["one_block_tokens"]

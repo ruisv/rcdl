@@ -9,22 +9,35 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Changed
-- **Language models: long prompts 1.4-8x faster, decoding in a long context 7-59% faster.**
-  A prompt of 2048 / 8192 / 16384 / 32768 tokens fed in one go takes 6.5 s / 27 s / 59 s /
-  2.3 min instead of 9.2 s / 70 s / 238 s / 19 min, and decoding after it runs at 27.6 / 24.4 /
-  20.8 / 16.7 tokens/s instead of 26.8 / 19.8 / 17.1 / 10.5 (RK3588S, default governors); short
-  prompts are as fast as before. Two changes. Attention on the CPU runs as small matrix products:
-  the key / value cache in tiles of 16 positions (keys transposed), 4 query vectors x 16 keys (or
-  16 dims) accumulated in registers, a vectorised exp; a prompt block converts each span to
-  float32 once for 16 rows, and a decode step reads the float16 tiles directly. Decoding and
-  prompts within 1024 tokens use it, and a block and a token at a time still give bit-identical
-  results. Once a prompt block's context reaches 1024 tokens, its attention's two matrix products
-  (the scores and the weighted values) run on the NPU in float16, the softmax staying on the CPU;
-  the NPU reads a copy of the key / value cache kept in its own layout
-  (`LoadOptions::npu_attention`; Python `load(..., npu_attention=False)` turns it off and saves
-  the copy's NPU memory, about 14 KiB per token in use). On a 32K-token window `fp16` stays
-  +0.001% from float32's perplexity (+0.004% with all the attention on the CPU), `w8` +0.12%
-  (+0.11% before).
+- **Language models: long prompts 2.3-11x faster, short ones about 1.5x, decoding 2-57% faster.**
+  A prompt of 64 / 512 / 2048 / 8192 / 16384 / 32768 tokens fed in one go takes 0.13 s / 0.95 s /
+  4.0 s / 18.5 s / 42 s / 1.75 min instead of 0.19 s / 1.59 s / 9.2 s / 70 s / 238 s / 19 min, and
+  decoding after it runs at 29.2 / 28.1 / 24.4 / 21.3 / 16.6 tokens/s instead of 28.7 / 26.8 /
+  19.8 / 17.1 / 10.5 (RK3588S, default governors; after 64 and 2048 tokens one figure each). The
+  changes:
+  - Attention on the CPU runs as small matrix products: the key / value cache in tiles of 16
+    positions (keys transposed), 4 query vectors x 16 keys (or 16 dims) accumulated in registers;
+    a prompt block converts each span to float32 once for 16 rows, and a decode step reads the
+    float16 tiles directly. Once a prompt block's context reaches 1024 tokens, its attention's two
+    matrix products (the scores and the weighted values) run on the NPU in float16, the softmax
+    staying on the CPU; the NPU reads a copy of the key / value cache kept in its own layout
+    (`LoadOptions::npu_attention`; Python `load(..., npu_attention=False)` turns it off and saves
+    the copy's NPU memory, about 14 KiB per token in use).
+  - A prompt of more than one block runs two blocks at once, a layer apart, so that one block's
+    CPU work overlaps the other's NPU work, with bit-identical results (`LoadOptions::overlap`;
+    Python `load(..., overlap=False)` feeds one block at a time).
+  - The Gated DeltaNet's convolution is vectorised across channels, and a token's state update
+    and the next token's row sums share one pass (the sums in the same order); silu and sigmoid
+    (the recurrence, SwiGLU, attention's gate) use a vectorised exponential; the NPU's inputs and
+    outputs are converted with NEON, SwiGLU and the down projection's input quantisation in one
+    pass; a prompt's blocks before its last no longer compute the head.
+  - Accuracy: a block and a token at a time still give bit-identical results within 1024 tokens of
+    context, and agree within float16's rounding beyond. `fp16` stays +0.001% from float32's
+    perplexity on the 512- and the 32K-token windows; `w8` is +0.07% on the 32K windows (+0.11%
+    before) and +0.23% on the 512-token windows (+0.13% before): a tenth of a percent either way
+    from the faster exponential and the order of the sums, which `w8`'s int8 activations turn into
+    rounding flips. MMLU / C-Eval (500 questions each): `w8` 43.2% / 50.6% (45.0% / 51.2% before),
+    `fp16` 43.8% / 51.6% (43.0% / 52.0%), each within a standard error (2.2 points).
 
 ## [0.4.0] - 2026-12-06
 

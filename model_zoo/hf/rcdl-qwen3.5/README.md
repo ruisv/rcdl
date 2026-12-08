@@ -62,10 +62,10 @@ Made from the checkpoint by `python -m rcdl.llm.convert ... --precision w8`,
 |---|---|
 | reply speed, speculative (the default) | **38.2 tokens/s** (35.6 under the default governor) |
 | reply speed, a token at a time | 28.6 tokens/s |
-| prompt speed (512 tokens) | 330 tokens/s |
+| prompt speed (512 tokens) | 510 tokens/s |
 | an image | 277 ms on the NPU, about 25 ms on the CPU |
-| perplexity, WikiText-2, against float32 | **+0.13%** (15.248 against 15.228); next-token agreement 97.6% |
-| MMLU / C-Eval, 500 questions each, 0-shot | 45.0% / 51.2% (float32: 43.4% / 51.6%) |
+| perplexity, WikiText-2, against float32 | **+0.23%** (15.263 against 15.228); next-token agreement 97.6% |
+| MMLU / C-Eval, 500 questions each, 0-shot | 43.2% / 50.6% (float32: 43.4% / 51.6%) |
 | images: the encoder's rows against float32 | mean cosine 0.9995 to 0.9997 over five photos of four shapes |
 
 For comparison, Rockchip's rkllm 1.3.1 (W8A8) on the same board and clocks: 23.4
@@ -159,17 +159,17 @@ every parameter, curl examples, running the server as a service, and troubleshoo
 when the model loads. A later turn of the same conversation, or a new conversation with the same
 system prompt, feeds only the new tokens.
 
-A longer context is just as accurate (two windows of 32,768 tokens: +0.12% perplexity against
-float32, top-1 agreement 97.6%), but a long prompt still takes a while to feed on this board:
+A longer context is just as accurate (two windows of 32,768 tokens: +0.07% perplexity against
+float32, top-1 agreement 97.7%), but a long prompt still takes a while to feed on this board:
 the CPU computes the Gated DeltaNet's recurrence and the attention's softmax for every token. Fed in one go (RK3588S, the board's default governors), with decoding a
 token at a time after it:
 
 | prompt | before the reply starts | decoding after it |
 |---|---:|---:|
-| 4,096 tokens | 13 s | 26.1 tokens/s |
-| 8,192 tokens | 27 s | 24.4 tokens/s |
-| 16,384 tokens | 59 s | 20.8 tokens/s |
-| 32,768 tokens | 2.3 min | 16.7 tokens/s |
+| 4,096 tokens | 8.5 s | 26.6 tokens/s |
+| 8,192 tokens | 18 s | 24.4 tokens/s |
+| 16,384 tokens | 42 s | 21.3 tokens/s |
+| 32,768 tokens | 1.8 min | 16.6 tokens/s |
 
 A conversation does not pay this, since each turn feeds only its new tokens. A thinking reply
 runs from 1,000 to 9,500 tokens, so load the model with `max_context=16384` for thinking.
@@ -230,9 +230,9 @@ Qwen3.5-0.8B 由 Gated DeltaNet 层和门控注意力层混合而成，带视觉
 ### 实测
 
 - 回复速度：投机解码（默认）**38.2 token/s**（默认调频下 35.6），逐 token 28.6 token/s；
-  prompt 512 个 token 时 330 token/s；一张图在 NPU 上 277 ms，CPU 约 25 ms。
-- 精度：WikiText-2 困惑度比 float32 高 **0.13%**（15.248 对 15.228），下一个 token 与 float32 一致
-  97.6%；MMLU / C-Eval（各 500 题，0-shot）45.0% / 51.2%（float32 为 43.4% / 51.6%）；图像编码器
+  prompt 512 个 token 时 510 token/s；一张图在 NPU 上 277 ms，CPU 约 25 ms。
+- 精度：WikiText-2 困惑度比 float32 高 **0.23%**（15.263 对 15.228），下一个 token 与 float32 一致
+  97.6%；MMLU / C-Eval（各 500 题，0-shot）43.2% / 50.6%（float32 为 43.4% / 51.6%）；图像编码器
   输出与 float32 的平均余弦相似度 0.9995–0.9997（四种形状的五张照片）。
 - 对比：同板同频率下瑞芯微的 rkllm 1.3.1（W8A8）为 23.4 token/s，困惑度 +2.94%，MMLU / C-Eval
   39.0% / 47.6%。
@@ -315,9 +315,9 @@ print(r.choices[0].message.content)
 ### 部署前须知
 
 - **上下文。**引擎保存一个 `max_context` 个 token 的上下文，默认 8192，在加载时设定。同一段对话的下一轮、或系统提示相同的新对话，只喂新增的 token。
-  更长的上下文精度一样（2 个 32,768 token 的窗口：困惑度比 float32 高 0.12%，top-1 一致率 97.6%），但在这块板子上喂入长 prompt 仍要一些时间：
-  每个 token 的 Gated DeltaNet 递推和注意力的 softmax 都在 CPU 上算。一次喂入时（RK3588S，板子默认调频），回复开始前的等待和之后的逐 token 生成速度：4,096 个 token 13 秒、26.1 token/s；
-  8,192 个 27 秒、24.4 token/s；16,384 个 59 秒、20.8 token/s；32,768 个 2.3 分钟、16.7 token/s。多轮对话不付这个代价，因为每轮只喂新增的
+  更长的上下文精度一样（2 个 32,768 token 的窗口：困惑度比 float32 高 0.07%，top-1 一致率 97.7%），但在这块板子上喂入长 prompt 仍要一些时间：
+  每个 token 的 Gated DeltaNet 递推和注意力的 softmax 都在 CPU 上算。一次喂入时（RK3588S，板子默认调频），回复开始前的等待和之后的逐 token 生成速度：4,096 个 token 8.5 秒、26.6 token/s；
+  8,192 个 18 秒、24.4 token/s；16,384 个 42 秒、21.3 token/s；32,768 个 1.8 分钟、16.6 token/s。多轮对话不付这个代价，因为每轮只喂新增的
   token。思考模式的回复有 1,000 到 9,500 个 token，用思考模式时以 `max_context=16384` 加载。
 - **一次一段对话。**服务端会排队。
 - **默认关闭思考。**`enable_thinking=True` 让模型先推理（Qwen3.5 的做法），回复会更慢。

@@ -25,7 +25,8 @@
 //
 // Common: --chunk C (prefill block), --ctx N (max context), --threads N,
 // --core C (the NPU core it runs on, 0..2; default all three), --cpu-attention
-// (every attention on the CPU, LoadOptions::npu_attention off).
+// (every attention on the CPU, LoadOptions::npu_attention off), --no-overlap (a prompt one
+// block at a time, LoadOptions::overlap off).
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -154,6 +155,7 @@ int main(int argc, char** argv) {
     else if (a == "--threads") o.threads = std::atoi(val().c_str());
     else if (a == "--core") o.npu_core = std::atoi(val().c_str());
     else if (a == "--cpu-attention") o.npu_attention = false;
+    else if (a == "--no-overlap") o.overlap = false;
     else if (a == "--from") from = std::atoi(val().c_str());
     else if (a == "--windows") nwin = std::atoi(val().c_str());
     else if (a == "--out") out = val();

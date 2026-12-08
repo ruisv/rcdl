@@ -5640,11 +5640,12 @@ NB_MODULE(rcdl_py, m) {
       .def_static(
           "load",
           [](const std::string& dir, int max_context, int prefill_chunk, int threads, bool pin_threads,
-             bool all_logits, bool speculative, int npu_core, bool npu_attention) {
+             bool all_logits, bool speculative, int npu_core, bool npu_attention, bool overlap) {
             rcdl::llm::LoadOptions o;
             o.speculative = speculative;
             o.npu_core = npu_core;
             o.npu_attention = npu_attention;
+            o.overlap = overlap;
             o.max_context = max_context;
             o.prefill_chunk = prefill_chunk;
             o.threads = threads;
@@ -5654,7 +5655,7 @@ NB_MODULE(rcdl_py, m) {
             return std::make_unique<rcdl::llm::Model>(rcdl::llm::Model::load(dir, o));
           },
           "dir"_a, "max_context"_a = 8192, "prefill_chunk"_a = 64, "threads"_a = 4, "pin_threads"_a = true,
-          "all_logits"_a = false, "speculative"_a = true, "npu_core"_a = -1, "npu_attention"_a = true,
+          "all_logits"_a = false, "speculative"_a = true, "npu_core"_a = -1, "npu_attention"_a = true, "overlap"_a = true,
           "A converted model directory (python -m rcdl.llm.convert).")
       .def_prop_ro("speculative", [](const rcdl::llm::Model& x) { return x.info().speculative; })
       .def_prop_ro("vocab", [](const rcdl::llm::Model& x) { return x.info().vocab; })
