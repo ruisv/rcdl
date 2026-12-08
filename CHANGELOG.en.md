@@ -8,6 +8,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-07
+
 ### Changed
 - **Language models: long prompts 2.3-11x faster, short ones about 1.5x, decoding 2-57% faster.**
   A prompt of 64 / 512 / 2048 / 8192 / 16384 / 32768 tokens fed in one go takes 0.13 s / 0.95 s /
