@@ -1797,6 +1797,12 @@ struct Conv2d::Impl {
          << " bytes past the offset, the convolution needs " << need;
       fail(os.str());
     }
+    if (buffer && buffer->domain() != dev.domain()) {
+      std::ostringstream os;
+      os << "bound " << what << " lives in NPU address space " << buffer->domain() << ", the convolution in "
+         << dev.domain() << " (one Device for a program and its buffers)";
+      fail(os.str());
+    }
     b.buffer = buffer;
     b.offset = buffer ? offset : 0;
     patchAddresses();

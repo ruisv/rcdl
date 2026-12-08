@@ -542,6 +542,7 @@ static void rknpu_job_schedule(struct rknpu_job *job)
 		job->ret = -EINVAL;
 		return;
 	}
+	job->domain_held = true; /* rcdl */
 
 	spin_lock_irqsave(&rknpu_dev->irq_lock, flags);
 	for (i = 0; i < rknpu_dev->config->num_irqs; i++) {
@@ -566,7 +567,14 @@ static void rknpu_job_abort(struct rknpu_job *job)
 	unsigned long flags;
 	int i = 0;
 
-	rknpu_iommu_domain_put(rknpu_dev);
+	/*
+	 * rcdl: only a job the scheduler queued holds its IOMMU domain. One it
+	 * refused (a domain that does not exist) took nothing: the put counted
+	 * the domain's users below zero, and every later switch then waited
+	 * out its six seconds.
+	 */
+	if (job->domain_held)
+		rknpu_iommu_domain_put(rknpu_dev);
 
 	msleep(100);
 
@@ -828,6 +836,33 @@ static int rknpu_submit(struct rknpu_device *rknpu_dev,
 		return -EINVAL;
 	}
 
+#if defined(RKNPU_RCDL_MODULE) && defined(CONFIG_ROCKCHIP_RKNPU_DRM_GEM)
+	{
+		/*
+		 * rcdl: the task array is read through its kernel mapping, by
+		 * index. An object made without one (RKNPU_MEM_KERNEL_MAPPING)
+		 * was a NULL dereference in the commit, and an index past its
+		 * end a read of whatever lies behind it.
+		 */
+		struct rknpu_gem_object *task_obj =
+			(struct rknpu_gem_object *)(uintptr_t)args->task_obj_addr;
+		u64 slots;
+		int i;
+
+		if (!task_obj || !task_obj->kv_addr) {
+			LOG_ERROR("task object without a kernel mapping\n");
+			return -EINVAL;
+		}
+		slots = task_obj->size / sizeof(struct rknpu_task);
+		if ((u64)args->task_start + args->task_number > slots)
+			return -EINVAL;
+		for (i = 0; i < ARRAY_SIZE(args->subcore_task); i++)
+			if ((u64)args->subcore_task[i].task_start +
+				    args->subcore_task[i].task_number > slots)
+				return -EINVAL;
+	}
+#endif
+
 	job = rknpu_job_alloc(rknpu_dev, args);
 	if (!job) {
 		LOG_ERROR("failed to allocate rknpu job!\n");
@@ -900,7 +935,12 @@ static int rknpu_submit(struct rknpu_device *rknpu_dev,
 		}
 	} else {
 		rknpu_job_schedule(job);
-		if (args->flags & RKNPU_JOB_PC)
+		/*
+		 * rcdl: a job the scheduler refused was never queued. Waiting
+		 * for it slept, uninterruptibly, three times the caller's
+		 * timeout before the error came back.
+		 */
+		if (!job->ret && (args->flags & RKNPU_JOB_PC))
 			job->ret = rknpu_job_wait(job);
 
 		args->task_counter = job->args->task_counter;

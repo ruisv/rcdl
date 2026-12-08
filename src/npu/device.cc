@@ -29,8 +29,16 @@ struct Fd {
   std::mutex small_mutex;
   std::weak_ptr<Buffer> small_block;
   size_t small_used = 0;
+  int domain = 0;  // the NPU address space its Device works in
   ~Fd() {
-    if (fd >= 0) ::close(fd);
+    if (fd < 0) return;
+    if (domain) {
+      // Leave the NPU in address space 0, where a process that knows of no other expects it
+      // (the driver keeps the last job's).
+      abi::Action a{abi::kActSetIommuDomainId, 0};
+      ::ioctl(fd, abi::kIoctlAction, &a);
+    }
+    ::close(fd);
   }
 };
 }  // namespace detail
@@ -84,7 +92,8 @@ void fieldOverflow(const char* field, uint32_t value) {
 
 // ---------------------------------------------------------------- Device ----
 
-Device Device::open(const std::string& path) {
+Device Device::open(const std::string& path, int domain) {
+  if (domain < 0 || domain > 15) throw Error(-1, "RCDL npu: an address space is 0..15");
   std::vector<std::string> candidates;
   if (!path.empty()) {
     candidates.push_back(path);
@@ -106,8 +115,15 @@ Device Device::open(const std::string& path) {
     Device d;
     d.fd_ = std::make_shared<detail::Fd>(fd);
     d.path_ = p;
-    d.drv_version_ = d.action(abi::kActGetDrvVersion);
-    d.iommu_ = d.action(abi::kActGetIommuEn) != 0;
+    try {
+      d.drv_version_ = d.action(abi::kActGetDrvVersion);
+      d.iommu_ = d.action(abi::kActGetIommuEn) != 0;
+    } catch (const Error&) {
+      if (!path.empty()) throw;
+      continue;  // (a node that does not answer: the next candidate)
+    }
+    d.domain_ = domain;
+    d.fd_->domain = domain;
     return d;
   }
   throw Error(-1,
@@ -130,6 +146,8 @@ int64_t Device::submit(const Buffer& tasks, uint32_t task_count, uint32_t core_m
     throw Error(-1, "RCDL npu: submit runs on one core (mask 1, 2 or 4)");
   if (tasks.size() < task_count * sizeof(abi::Task))
     throw Error(-1, "RCDL npu: task buffer smaller than task_count descriptors");
+  if (!(tasks.flags() & Buffer::kKernelMapping))  // (the driver reads it through that mapping, unchecked)
+    throw Error(-1, "RCDL npu: a task buffer needs Buffer::kKernelMapping");
 
   abi::Submit s{};
   // Without the driver's ping-pong mode, as the vendor runtime submits: the
@@ -146,6 +164,7 @@ int64_t Device::submit(const Buffer& tasks, uint32_t task_count, uint32_t core_m
   s.task_obj_addr = tasks.objAddr();
   s.core_mask = core_mask;
   s.fence_fd = -1;
+  s.iommu_domain_id = uint32_t(domain_);
   // One core runs everything: its slot is its own index (0, 1 or 2).
   const int core = core_mask == 1 ? 0 : core_mask == 2 ? 1 : 2;
   s.subcore_task[core] = {0, task_count};
@@ -169,6 +188,8 @@ int64_t Device::submitAllCores(const Buffer& tasks, const uint32_t starts[3], co
       throw Error(-1, "RCDL npu: task buffer smaller than the descriptors a core runs");
     total += counts[c];
   }
+  if (!(tasks.flags() & Buffer::kKernelMapping))
+    throw Error(-1, "RCDL npu: a task buffer needs Buffer::kKernelMapping");
   abi::Submit s{};
   s.flags = abi::kJobPc | (wait ? 0u : abi::kJobNonBlock);  // no ping-pong: see submit()
   // When a job is queued, the driver soft-resets the NPU if a job running
@@ -181,6 +202,7 @@ int64_t Device::submitAllCores(const Buffer& tasks, const uint32_t starts[3], co
   s.task_obj_addr = tasks.objAddr();
   s.core_mask = 7;
   s.fence_fd = -1;
+  s.iommu_domain_id = uint32_t(domain_);
   // With all three cores the driver reads slots 2, 3 and 4.
   for (int c = 0; c < 3; ++c) s.subcore_task[2 + c] = {starts[c], counts[c]};
   if (xioctl(fd(), abi::kIoctlSubmit, &s) < 0) {
@@ -205,11 +227,19 @@ Buffer::Buffer(const Device& dev, size_t size, uint32_t flags, uint32_t core_mas
   // Past the ranges the kernel keeps after they are freed: see small().
   c.size = std::max(pages, dev.iommu() ? kKeptPages + 1 : pages) * kPage;
   c.core_mask = core_mask;
+  c.iommu_domain_id = dev.domain();
   if (xioctl(fd_->fd, abi::kIoctlMemCreate, &c) < 0)
     sysFail("allocate " + std::to_string(size) + " bytes of NPU memory (" +
             std::to_string(g_npu_bytes.load() >> 20) + " MB in " + std::to_string(g_npu_buffers.load()) +
-            " buffers held already)");
-  g_npu_bytes += heldBytes(pages * kPage);
+            " buffers held already" +
+            (dev.domain() ? "; address space " + std::to_string(dev.domain()) +
+                                ": the NPU driver must create address spaces on demand, which the board's own "
+                                "driver does and RCDL's driver module does not"
+                          : std::string()) +
+            ")");
+  domain_ = dev.domain();
+  counted_ = heldBytes(pages * kPage);
+  g_npu_bytes += counted_;
   ++g_npu_buffers;
   handle_ = c.handle;
   obj_addr_ = c.obj_addr;
@@ -252,6 +282,7 @@ Buffer Buffer::small(const Device& dev, size_t size, uint32_t core_mask) {
   Buffer b;
   b.fd_ = dev.fd_;
   b.flags_ = kCacheable;
+  b.domain_ = dev.domain();
   b.base_ = dev.fd_->small_used;
   b.dma_addr_ = block->dma_addr_ + b.base_;
   b.size_ = bytes;
@@ -263,6 +294,16 @@ Buffer Buffer::small(const Device& dev, size_t size, uint32_t core_mask) {
 
 Buffer Buffer::import(const Device& dev, int dmabuf_fd) {
   if (dmabuf_fd < 0) throw Error(-1, "RCDL npu: import of an invalid dma-buf fd");
+  // The driver maps an imported dma-buf into whichever address space the NPU
+  // is in at that moment, and unmaps it from space 0.
+  if (dev.domain() != 0) throw Error(-1, "RCDL npu: a dma-buf is imported into address space 0 only");
+  {
+    // The NPU stays in the address space of the last job, this process's or one that has
+    // ended: put it in 0 first (waits for jobs running in another; a driver without
+    // address spaces refuses the action, and has only the one).
+    abi::Action a{abi::kActSetIommuDomainId, 0};
+    xioctl(dev.fd(), abi::kIoctlAction, &a);
+  }
   Buffer b;
   b.fd_ = dev.fd_;
   b.flags_ = kCacheable;
@@ -270,6 +311,9 @@ Buffer Buffer::import(const Device& dev, int dmabuf_fd) {
   ph.fd = dmabuf_fd;
   if (xioctl(b.fd_->fd, abi::kDrmIoctlPrimeFdToHandle, &ph) < 0) sysFail("import dma-buf into the NPU");
   b.handle_ = ph.handle;
+  b.counted_ = kPage;  // (counted as a buffer; its pages are the exporter's)
+  g_npu_bytes += b.counted_;
+  ++g_npu_buffers;
   // MEM_CREATE on an existing handle only reports the object: its size and
   // the address the NPU's IOMMU mapped it at.
   abi::MemCreate c{};
@@ -318,6 +362,8 @@ Buffer& Buffer::operator=(Buffer&& o) noexcept {
     dmabuf_fd_ = std::exchange(o.dmabuf_fd_, -1);
     block_ = std::move(o.block_);
     base_ = std::exchange(o.base_, 0);
+    domain_ = o.domain_;
+    counted_ = std::exchange(o.counted_, 0);
   }
   return *this;
 }
@@ -326,8 +372,11 @@ void Buffer::release() noexcept {
   if (map_ && !block_) ::munmap(map_, size_);
   map_ = nullptr;
   if (fd_ && handle_) {
-    g_npu_bytes -= heldBytes(size_);
-    --g_npu_buffers;
+    if (counted_) {
+      g_npu_bytes -= counted_;
+      --g_npu_buffers;
+      counted_ = 0;
+    }
     abi::MemDestroy d{};
     d.handle = handle_;
     d.obj_addr = obj_addr_;

@@ -547,6 +547,20 @@ int rknpu_iommu_domain_get_and_switch(struct rknpu_device *rknpu_dev,
 			break;
 		}
 
+#ifdef RKNPU_RCDL_MODULE
+		/*
+		 * rcdl: this build does not create domains
+		 * (rknpu_iommu_switch_domain), so one that is not there never
+		 * will be: say so now, not after waiting for the jobs on the
+		 * current one.
+		 */
+		if (domain_id < 0 || domain_id >= RKNPU_MAX_IOMMU_DOMAIN_NUM ||
+		    !rknpu_dev->iommu_domains[domain_id]) {
+			mutex_unlock(&rknpu_dev->domain_lock);
+			return -EOPNOTSUPP;
+		}
+#endif
+
 		if (atomic_read(&rknpu_dev->iommu_domain_refcount) == 0) {
 			ret = rknpu_iommu_switch_domain(rknpu_dev, domain_id);
 			if (ret) {

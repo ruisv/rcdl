@@ -23,7 +23,16 @@ class Device {
  public:
   /// Opens the NPU. `path` = a /dev/dri node; empty = find the node whose DRM
   /// driver is "rknpu" (render nodes first, then primary nodes).
-  static Device open(const std::string& path = "");
+  /// `domain`: the NPU address space (0..15) this handle's buffers live in
+  /// and its jobs run in. The NPU addresses 4 GB at a time; the driver keeps
+  /// several such spaces and switches to a job's before running it, so a
+  /// program and every buffer it touches must come from one Device. A driver
+  /// build that does not create address spaces on demand refuses a new one
+  /// at the first allocation. Work in two address spaces takes turns: a call
+  /// for one waits for the jobs running in the other (the driver gives up
+  /// after six seconds), so keep each space's jobs short or on one thread.
+  static Device open(const std::string& path = "", int domain = 0);
+  int domain() const { return domain_; }
 
   const std::string& path() const { return path_; }
   /// Driver version as MAJOR*10000 + MINOR*100 + PATCH (0.9.8 -> 908).
@@ -62,6 +71,7 @@ class Device {
   std::string path_;
   uint32_t drv_version_ = 0;
   bool iommu_ = false;
+  int domain_ = 0;
   friend class Buffer;
 };
 
@@ -96,7 +106,10 @@ class Buffer {
   /// (data() is null otherwise), and syncs through DMA_BUF_IOCTL_SYNC, whole
   /// buffer only. Import a given dma-buf once per Device, and never one this
   /// Device exported: the driver hands out one handle per dma-buf, so the two
-  /// Buffers would share it.
+  /// Buffers would share it. Only into address space 0 (Device::open's
+  /// `domain`): the driver maps an imported dma-buf where the NPU happens to
+  /// be and accounts it to space 0. With Devices of other address spaces in
+  /// the process, import while no other thread runs NPU work on them.
   ///
   /// Whether this works depends on the driver build. The vendor kernel's
   /// rknpu maps foreign pages through the NPU's IOMMU and imports a dma-heap
@@ -128,6 +141,10 @@ class Buffer {
   template <typename T>
   T* as() const { return static_cast<T*>(map_); }
   size_t size() const { return size_; }
+  uint32_t flags() const { return flags_; }
+  /// The NPU address space it is mapped in (its Device's): a program and all
+  /// the buffers it touches must share one.
+  int domain() const { return domain_; }
   /// Address the NPU sees (IOVA when the IOMMU is on). Always < 4 GiB.
   uint32_t dmaAddr() const { return static_cast<uint32_t>(dma_addr_); }
   uint64_t objAddr() const { return obj_addr_; }
@@ -148,6 +165,8 @@ class Buffer {
   size_t size_ = 0;
   void* map_ = nullptr;
   int dmabuf_fd_ = -1;  // imported: our reference to the dma-buf
+  int domain_ = 0;
+  size_t counted_ = 0;  // what it added to the process's count of NPU memory
   std::shared_ptr<Buffer> block_;  // small(): the block it is cut from, at base_
   size_t base_ = 0;
 };

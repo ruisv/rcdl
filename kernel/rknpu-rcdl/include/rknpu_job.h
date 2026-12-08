@@ -49,6 +49,7 @@ struct rknpu_job {
 	ktime_t hw_elapse_time;
 	atomic_t submit_count[RKNPU_MAX_CORES];
 	int iommu_domain_id;
+	bool domain_held; /* rcdl: the scheduler took its IOMMU domain (rknpu_job_schedule) */
 };
 
 irqreturn_t rknpu_core0_irq_handler(int irq, void *data);

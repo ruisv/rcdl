@@ -38,6 +38,8 @@ enum : uint32_t {
   kActGetIommuEn = 18,
   kActPowerOn = 20,
   kActPowerOff = 21,
+  kActGetIommuDomainId = 24,
+  kActSetIommuDomainId = 25,
 };
 
 struct MemCreate {
