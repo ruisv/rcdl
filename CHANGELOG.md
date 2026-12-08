@@ -6,6 +6,25 @@ RCDL 的所有重要变更都记录在这里。格式遵循 [Keep a Changelog](h
 
 ## [未发布]
 
+### 新增
+- **ROS 2 支持：`ros/` 下的三个包**（Jazzy，说明见 `docs/ROS2.zh.md`）。把硬件解码 / 编码（MPP）、RGA 和 NPU 做成标准的 ROS 2 节点，帧在节点之间不拷贝：它留在解码器写入的 dma-buf 里，同一进程和**同一块板上的不同进程**拿到的都是同一块缓冲。
+  - **`rcdl_transport`**：`FramePublisher` / `FrameSubscriber` / `FramePool`（C++）。话题 `<名字>/rcdl` 上发一条很小的 `rcdl_msgs/FrameRef`；缓冲本身给同进程的订阅者直接交帧对象，给其他进程的订阅者经发布端的 Unix 套接字传 dma-buf 的文件描述符（`SCM_RIGHTS`），订阅者放手时归还。同时提供普通的 `sensor_msgs/Image` 话题（只在有人订阅时才拷贝），订阅端在没有本机的 RCDL 发布者时自动改收普通图像，所以 rviz、rosbag、任何相机驱动都不用改。
+  - **`rcdl_ros`** 的节点（都是可组合节点）：`video_source`（码流文件硬解）、`video_decoder`（压缩视频话题硬解）、`video_encoder`（硬编码成 `sensor_msgs/CompressedImage` 和文件）、`detector`（NPU 检测，输出 `vision_msgs/Detection2DArray`，逐帧与库的结果相同）、`image_converter`（RGA 缩放 / 转色）、`overlay`（画检测框）；`detect.launch.py`（解码 → 检测 → 画框 → 编码，一个进程或每节点一个进程）；工具 `frame_bench`；Python 的 `rcdl_ros.frames.FrameSubscriber`（rclpy 节点里把帧映射成 numpy 数组，不拷贝）和示例节点 `frame_info.py`。
+  - 实测（RK3588S，默认调频）：一帧跨进程一跳 0.8 ms，640 × 640、1080p、4K 都一样，发布端每帧 0.2 ms；标准 `sensor_msgs/Image` 在 Fast DDS 上是 22 / 24 / 101 ms 与每帧 7.7 ms（1080p）。H.264 1080p 解码加 YOLO11n：节点在一个进程里 55 帧/s，各占一个进程 54 帧/s，不经 ROS 的库内流水线 51.5 帧/s。
+  - conda 包拆成 `ros-jazzy-rcdl-msgs`、`ros-jazzy-rcdl-transport`、`ros-jazzy-rcdl-ros` 和合集 `ros-jazzy-rcdl`，与 RoboStack 的 ROS 2 装在同一个环境；`librcdl` 与 `rcdl` 不依赖 ROS，不用 ROS 时安装方式不变。
+- **大语言模型：多块板。**三种用法，说明与数字见 `docs/LLM.zh.md` 的"多块板"一节（实测：一块 RK3588S 与一块 RK3588，千兆以太网，Qwen3.5-0.8B `w8`，固定频率）。
+  - **`python -m rcdl.llm.router`：几块板前面的分发服务**（只用标准库）。每块板各跑一个 `rcdl.llm.serve`，分发服务对外是同样的 OpenAI 兼容端点：一段对话的下一轮回到回答上一轮的那块板（上下文还在那里），新对话交给手头请求最少的板子，连不上的板子跳过一段时间并把请求改发给别的，`/health` 报告每块板。两块板同时回答两段对话，总速度 65.3 token/s（一块板 32.9）。
+  - **`rcdl.llm.client`：OpenAI 兼容服务的小客户端**（`stream_chat` / `chat`，只用标准库）；`examples/voice_assistant.py --llm http://主机:端口` 用它把语言模型放到另一块板上。语音模型在同一块板上不停运行时生成速度从 29.7 降到 18.3 token/s，分到两块板后不受影响。
+  - **一个模型跑在两块板上**：前段板运行前几层（`python -m rcdl.llm.front MODEL_DIR`，C++ `LoadOptions::front_layers` + `Model::serveFront()`，`llm_run MODEL_DIR front`），另一块板运行其余各层、输出头、采样、草稿层和保存的上下文（`load(..., front="主机:端口")`、`serve --front`、`LoadOptions::front`），两者之间经 TCP 只传每一块在前段各层之后的行。结果与一块板逐位相同（logits、投机解码的 token、同种子的采样文本；保存 / 恢复上下文时前段板保存它那几层的部分）。prompt 的各块同时在两块板上运行：2048 / 8000 个 token 的 prompt 从 3.9 s / 17.3 s 降到 2.1 s / 8.9 s；生成速度不变（逐 token 28.7 对 29.3 token/s，投机解码 40.9 对 40.9），每个 token 在网络上约 0.25 ms。每块板只把自己那几层的权重放进 NPU 内存。前段板断开时请求报错并写明原因，下一个请求重新连接。
+  - **默认调频下的时钟教程。**一个模型在两块板上生成时，每块板约一半时间在等对方，默认的调频策略会降频：逐 token 19.1 token/s（一块板 29.2），投机解码 26.8（一块板 36.1）；两块板都保持 CPU、内存和 NPU 时钟后为 28.7 / 40.9。RCDL 不改板子的调频设置；文档给出查看、保持与恢复的命令和 systemd 单元的写法，由用户决定。读 prompt 不受影响。
+- **开放 NPU 后端：第二个 NPU 地址空间。**NPU 一次寻址 4 GB，内核驱动可以在作业之间切换地址空间。`npu::Device::open(path, domain)` 打开一个在指定地址空间里分配缓冲、提交作业的句柄；`LoadOptions::address_space_split`（`llm_run --space-split L`）让语言模型从第 L 层起的权重放进第二个地址空间，结果逐位相同，生成速度不变，长 prompt 慢约 2%。需要内核驱动按需创建地址空间（板子自带的驱动可以；本仓库的驱动模块目前不行，会在第一次分配时报错）。
+
+### 修复
+- **大语言模型：多轮对话的下一轮不再重读整段对话。**对话模板把上一轮的回复写进下一轮 prompt 时不带思考块（关闭思考时是一个空的思考块），所以回复结束后的上下文并不是下一轮 prompt 的开头，而递推状态无法回退，下一轮实际上从头读入。现在在每次回复开始之前保存上下文（`generate_ids(keep_at=...)`，`Model.turn_length()`；`chat` / `stream_chat` / 服务自动使用），下一轮只读入上一轮的回复和新消息：一段 950 个 token 的对话，下一轮开始回答的时间从 2.0 s 降到 0.25 s。
+- **大语言模型：Qwen3.5 的系统提示现在会被单独缓存。**它的模板要求系统消息后面必须有一个问题，单独渲染系统消息会失败，`system_length()` 因而一直返回 0；现在取两个不同问题的 prompt 的公共开头。系统提示相同的新对话不再重读它。
+- **NPU 内核驱动模块：两种提交不再拖住或打崩内核。**（1）任务缓冲没有内核映射（创建时未带 `RKNPU_MEM_KERNEL_MAPPING`）或任务下标超出缓冲时，提交现在返回 `EINVAL`；原先前者是内核空指针解引用（板子自带的驱动仍是这样），后者越界读内核内存。（2）提交到驱动没有的地址空间时约 0.1 s 返回 `EINVAL`；原先不可中断地等满三倍超时，并把地址空间的使用计数减成负数，此后每次切换都要等满 6 秒。
+- **开放 NPU 后端：运行时的几处防护。**`Device::submit()` 拒绝没有内核映射的任务缓冲（`Buffer::kKernelMapping`），不再把它交给驱动；`Buffer::import()` 先让 NPU 回到地址空间 0 再导入（驱动把导入的 dma-buf 映射到 NPU 当时所在的地址空间，而那可能是上一个进程留下的另一个），并拒绝导入到其他地址空间；使用第二个地址空间的 `Device` 关闭时让 NPU 回到 0；`Conv2d` 绑定缓冲时检查它与卷积在同一个地址空间；导入的缓冲销毁时不再把进程的 NPU 内存计数减成负数；自动查找 NPU 节点时，一个不应答的节点不再让整个查找失败。
+
 ## [0.4.1] - 2026-12-07
 
 ### 变更

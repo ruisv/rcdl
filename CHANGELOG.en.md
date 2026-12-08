@@ -8,6 +8,105 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- **ROS 2 support: three packages in `ros/`** (Jazzy; the guide is `docs/ROS2.md`). The hardware
+  video decoder and encoder (MPP), RGA and the NPU as standard ROS 2 nodes, with frames that are
+  not copied between them: a frame stays in the dma-buf the decoder wrote, and nodes in one
+  process and **in different processes on one board** are handed that same buffer.
+  - **`rcdl_transport`**: `FramePublisher` / `FrameSubscriber` / `FramePool` (C++). A small
+    `rcdl_msgs/FrameRef` goes out on `<topic>/rcdl`; the buffer itself reaches a subscriber in the
+    same process as the frame object, and one in another process as the dma-buf's file descriptor
+    over a Unix socket of the publisher's (`SCM_RIGHTS`), given back when the subscriber lets go.
+    The plain `sensor_msgs/Image` topic is there as well (pixels copied only while somebody
+    subscribes), and a subscriber falls back to it when no RCDL publisher on its board offers the
+    frames: rviz, rosbag and any camera driver work unchanged.
+  - **`rcdl_ros`**'s nodes, all components: `video_source` (a stream file through the hardware
+    decoder), `video_decoder` (a compressed video topic), `video_encoder` (to
+    `sensor_msgs/CompressedImage` and a file), `detector` (NPU detection as
+    `vision_msgs/Detection2DArray`, the library's own results on every frame), `image_converter`
+    (RGA resize and colour conversion), `overlay` (detection boxes drawn); `detect.launch.py`
+    (decode, detect, overlay, encode, in one process or one per node); the tool `frame_bench`;
+    in Python, `rcdl_ros.frames.FrameSubscriber` (frames as numpy arrays in an rclpy node,
+    without a copy) and the example node `frame_info.py`.
+  - Measured (RK3588S, default governors): a frame's hop between two processes takes 0.8 ms at
+    640 x 640, 1080p and 4K alike, and 0.2 ms of the publisher's CPU; a standard
+    `sensor_msgs/Image` over Fast DDS takes 22 / 24 / 101 ms and 7.7 ms (1080p). H.264 1080p
+    decoded with YOLO11n on every frame: 55 frames/s with the nodes in one process, 54 with one
+    process each, 51.5 for the library's own pipeline without ROS.
+  - conda packages: `ros-jazzy-rcdl-msgs`, `ros-jazzy-rcdl-transport`, `ros-jazzy-rcdl-ros` and
+    the collection `ros-jazzy-rcdl`, beside RoboStack's ROS 2 in one environment. `librcdl` and
+    `rcdl` do not depend on ROS: without ROS, installing is what it was.
+- **Language models: several boards.** Three ways to use them, described with their numbers in
+  the "Several boards" section of `docs/LLM.md` (measured on an RK3588S and an RK3588 on gigabit
+  Ethernet, Qwen3.5-0.8B `w8`, pinned clocks).
+  - **`python -m rcdl.llm.router`: one address in front of several boards** (the standard library
+    only). Every board runs `rcdl.llm.serve`; the router offers the same OpenAI-compatible
+    endpoints. A conversation's next turn goes to the board that answered its last one (which
+    holds its context), a new conversation to the board with the fewest requests in flight, a
+    board that cannot be reached is left out for a while and its requests go to the others, and
+    `/health` reports every board. Two boards answer two conversations at once at 65.3 tokens/s
+    in all (one board: 32.9).
+  - **`rcdl.llm.client`: a small client for an OpenAI-compatible server** (`stream_chat` /
+    `chat`, the standard library only); `examples/voice_assistant.py --llm http://host:port` uses
+    it to keep the language model on another board. With speech models running without pause on
+    the same board, generation fell from 29.7 to 18.3 tokens/s; on two boards it keeps its speed.
+  - **One model over two boards.** A front board runs the first layers (`python -m
+    rcdl.llm.front MODEL_DIR`; in C++ `LoadOptions::front_layers` and `Model::serveFront()`;
+    `llm_run MODEL_DIR front`); the other runs the rest, the head, sampling, the draft layer and
+    the saved contexts (`load(..., front="host:port")`, `serve --front`, `LoadOptions::front`),
+    and gets from the front board, over TCP, each block's rows after its layers. The results are
+    those of one board, bit for bit (logits, speculative decoding's tokens, sampled text for a
+    seed; a saved context's front part is kept on the front board). A prompt's blocks are in
+    flight on both boards at once: a prompt of 2048 / 8000 tokens takes 2.1 s / 8.9 s instead of
+    3.9 s / 17.3 s. Generation keeps its speed (28.7 against 29.3 tokens/s a token at a time,
+    40.9 against 40.9 speculative), a token spending about 0.25 ms on the network. Each board
+    holds only its own layers' weights in NPU memory. When the front board goes away, the request
+    fails with a message that says so, and the next request connects again.
+  - **A how-to for the clocks under the default governors.** When one model generates over two
+    boards, each board waits for the other about half of the time and the default governors
+    clock it down: 19.1 tokens/s a token at a time (one board: 29.2), 26.8 speculative (one
+    board: 36.1); with the CPU, memory and NPU clocks held on both boards, 28.7 / 40.9. RCDL does
+    not change a board's governors; the guide gives the commands to look at, hold and restore
+    them, and a systemd unit that does it, for the user to decide. Reading a prompt is not
+    affected.
+- **Open NPU backend: a second NPU address space.** The NPU addresses 4 GB at a time, and the
+  kernel driver can switch address spaces between jobs. `npu::Device::open(path, domain)` opens a
+  handle whose buffers and jobs live in the given address space; `LoadOptions::
+  address_space_split` (`llm_run --space-split L`) puts a language model's weights from layer L
+  on in a second one, with the same results bit for bit, the same generation speed and long
+  prompts about 2% slower. It needs a kernel driver that creates address spaces on demand (the
+  board's own does; this repository's driver module does not yet, and says so at the first
+  allocation).
+
+### Fixed
+- **Language models: a conversation's next turn no longer reads the conversation again.** The
+  chat template writes the last reply into the next prompt without its thinking block (an empty
+  one when thinking is off), so the context after a reply is not a start of the next prompt, and
+  a recurrent state cannot be cut back: the next turn was fed from its beginning. The context is
+  now saved just before each reply starts (`generate_ids(keep_at=...)`, `Model.turn_length()`;
+  `chat`, `stream_chat` and the server use it), and the next turn reads only the last reply and
+  the new message: for a 950-token conversation, the next turn starts answering after 0.25 s
+  instead of 2.0 s.
+- **Language models: Qwen3.5's system prompt is now cached on its own.** Its template requires a
+  question after the system message, so rendering the system message alone failed and
+  `system_length()` always returned 0; it now takes what two prompts with different questions
+  share. A new conversation with the same system prompt no longer reads it again.
+- **The NPU kernel driver module: two kinds of submit no longer stall or crash the kernel.**
+  (1) A submit whose task buffer has no kernel mapping (made without `RKNPU_MEM_KERNEL_MAPPING`),
+  or whose task index lies past the buffer, now returns `EINVAL`; the first was a NULL
+  dereference in the kernel (it still is in the board's own driver), the second a read past the
+  buffer. (2) A submit into an address space the driver does not have returns `EINVAL` in about
+  0.1 s; it used to sleep, uninterruptibly, three times its timeout, and counted the address
+  space's users below zero, after which every switch waited out its six seconds.
+- **Open NPU backend: guards in the runtime.** `Device::submit()` refuses a task buffer without a
+  kernel mapping (`Buffer::kKernelMapping`) instead of handing it to the driver. `Buffer::import()`
+  puts the NPU in address space 0 before importing (the driver maps an imported dma-buf where the
+  NPU happens to be, which may be another space that an earlier process left), and refuses to
+  import into any other. A `Device` of a second address space leaves the NPU in space 0 when it
+  closes. `Conv2d` checks that a bound buffer lives in its own address space. Destroying an
+  imported buffer no longer counts the process's NPU memory below zero. When the NPU's node is
+  looked for, a node that does not answer no longer fails the search.
+
 ## [0.4.1] - 2026-12-07
 
 ### Changed
