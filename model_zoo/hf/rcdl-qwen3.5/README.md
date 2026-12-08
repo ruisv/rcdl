@@ -27,7 +27,8 @@ for vision, speech and language models on these boards. RCDL's engine drives the
 board's rknpu kernel driver directly, so librknnrt, rkllm and rknn-toolkit2 are
 not needed ([how the stack works](https://github.com/ruisv/rcdl/blob/main/docs/OPEN_NPU.md),
 [the language-model guide](https://github.com/ruisv/rcdl/blob/main/docs/LLM.md)).
-It needs RCDL 0.4.0 or newer.
+It needs RCDL 0.4.0 or newer; the speeds below are RCDL 0.4.1's, which feeds long prompts
+several times faster.
 
 Qwen3.5-0.8B is a hybrid of Gated DeltaNet and gated-attention layers with a
 vision encoder. In this build every linear layer runs on the NPU in int8 (weights
@@ -203,7 +204,7 @@ made is in its
 transformers，不用自己转换，也不用跑编译器。它运行在 [RCDL](https://github.com/ruisv/rcdl)
 的自研 NPU 栈上：RCDL 的引擎直接驱动板子上的 rknpu 内核驱动，不需要 librknnrt、rkllm，也不需要
 rknn-toolkit2（[自研栈介绍](https://github.com/ruisv/rcdl/blob/main/docs/OPEN_NPU.zh.md)、
-[大模型说明](https://github.com/ruisv/rcdl/blob/main/docs/LLM.zh.md)）。需要 RCDL 0.4.0 或更新版本。
+[大模型说明](https://github.com/ruisv/rcdl/blob/main/docs/LLM.zh.md)）。需要 RCDL 0.4.0 或更新版本；下面的速度是 RCDL 0.4.1 的，它喂入长 prompt 快了几倍。
 
 Qwen3.5-0.8B 由 Gated DeltaNet 层和门控注意力层混合而成，带视觉编码器。这个构建里所有线性层在 NPU
 上以 int8 运行（权重按通道量化，激活按 token 动态量化）；递推、注意力和 norm 在 CPU 上以 float32
