@@ -233,6 +233,20 @@ struct VideoDecoder::Impl {
     // Step 2 of the ownership rule: tear the context down before the memory it
     // was decoding into.
     if (ctx != nullptr) {
+      // A decoder closed half way through a stream (a node shut down, a file abandoned) has
+      // pictures decoded and not fetched, and one perhaps still decoding: destroyed as it is,
+      // MPP's slot bookkeeping asserted now and then. So what it has ready is taken and let go,
+      // and reset() waits for its threads to drop the rest, before it is destroyed.
+      if (mpi != nullptr) {
+        RK_S64 poll = MPP_POLL_NON_BLOCK;  // (the control takes an RK_S64)
+        mpi->control(ctx, MPP_SET_OUTPUT_TIMEOUT, &poll);
+        for (int i = 0; i < 64; ++i) {
+          MppFrame f = nullptr;
+          if (mpi->decode_get_frame(ctx, &f) != MPP_OK || f == nullptr) break;
+          mpp_frame_deinit(&f);
+        }
+        mpi->reset(ctx);
+      }
       mpp_destroy(ctx);
       ctx = nullptr;
       mpi = nullptr;

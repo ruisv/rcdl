@@ -23,6 +23,8 @@ std::size_t FramePublisher::subscribers() const {
 
 std::size_t FramePublisher::held() const { return server_->held(); }
 
+void FramePublisher::forget() { server_->forget(); }
+
 void FramePublisher::publish(const FramePtr& frame) {
   const std::uint64_t token = ++token_;
   if (ref_pub_->get_subscription_count() > 0) {

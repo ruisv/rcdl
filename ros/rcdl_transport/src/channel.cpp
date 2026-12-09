@@ -132,6 +132,14 @@ std::size_t Server::send(std::uint64_t token, const FramePtr& frame) {
   return reached;
 }
 
+void Server::forget() {
+  std::lock_guard<std::mutex> g(mu_);
+  frames_.clear();
+  for (auto& c : clients_) c.second.held.clear();
+  for (auto& w : local_)
+    if (auto sink = w.lock()) sink->clear();
+}
+
 void Server::dropClient(int fd) {
   const auto it = clients_.find(fd);
   if (it == clients_.end()) return;

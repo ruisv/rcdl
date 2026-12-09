@@ -43,9 +43,12 @@ class VideoEncoder : public rclcpp::Node {
   }
   ~VideoEncoder() override {
     if (enc_) {
-      std::vector<std::uint8_t> pkt;
-      enc_->feedEndOfStream();
-      while (enc_->flush(pkt)) emit(pkt, last_);
+      try {  // (the last pictures into the file; the node may be past publishing anything)
+        std::vector<std::uint8_t> pkt;
+        enc_->feedEndOfStream();
+        while (enc_->flush(pkt)) emit(pkt, last_);
+      } catch (const std::exception&) {
+      }
     }
     if (file_) std::fclose(file_);
     RCLCPP_INFO(get_logger(), "%llu frames encoded", static_cast<unsigned long long>(frames_));
@@ -78,7 +81,7 @@ class VideoEncoder : public rclcpp::Node {
       wrote_header_ = true;
       std::fwrite(pkt.data(), 1, pkt.size(), file_);
     }
-    if (pub_->get_subscription_count() == 0) return;
+    if (!rclcpp::ok() || pub_->get_subscription_count() == 0) return;
     auto m = std::make_unique<sensor_msgs::msg::CompressedImage>();
     m->header = header;
     m->format = codec_;

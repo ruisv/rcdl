@@ -41,6 +41,11 @@ class FramePublisher {
   std::size_t subscribers() const;
   /// Frames kept right now for subscribers in other processes.
   std::size_t held() const;
+  /// Lets go of every frame this publisher still keeps for its subscribers.
+  /// For a source about to give up the buffers its frames are in (a decoder
+  /// it is closing): a subscriber that still holds one keeps its memory, but
+  /// no longer the promise that nothing writes to it.
+  void forget();
 
  private:
   rclcpp::Node* node_;

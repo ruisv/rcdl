@@ -16,6 +16,8 @@
 #include <sched.h>
 
 #include <atomic>
+#include <condition_variable>
+#include <mutex>
 #include <chrono>
 #include <cstdio>
 #include <thread>
@@ -127,11 +129,50 @@ class VideoSource : public rclcpp::Node {
       std_msgs::msg::Header hd;
       hd.stamp = this->now();
       hd.frame_id = frame_id_;
-      pub_->publish(rcdl_transport::makeFrame(hd, std::move(frame)));
+      pub_->publish(counted(hd, std::move(frame)));
       ++count_;
     }
     std::fclose(fp);
+    // The decoder goes next, and with it the buffers its frames are in: not while somebody
+    // still holds one. Subscribers give a frame back within a frame's time or so; what the
+    // publisher keeps for one that does not (it is shutting down too, or stuck) is let go.
+    if (!drained(stop_ || !rclcpp::ok() ? 300 : 1000)) {
+      pub_->forget();
+      drained(300);
+    }
   }
+
+  // A decoder's frame as a published frame, counted until its last holder lets go of it.
+  struct Out {
+    std::mutex mu;
+    std::condition_variable cv;
+    int frames = 0;
+  };
+  rcdl_transport::FramePtr counted(const std_msgs::msg::Header& hd, rcdl::VideoFrame&& frame) {
+    auto f = std::make_shared<rcdl_transport::Frame>();
+    f->header = hd;
+    f->view = frame.view();
+    f->view.data = nullptr;
+    std::shared_ptr<Out> out = out_;
+    {
+      std::lock_guard<std::mutex> g(out->mu);
+      ++out->frames;
+    }
+    f->owner = std::shared_ptr<rcdl::VideoFrame>(new rcdl::VideoFrame(std::move(frame)), [out](rcdl::VideoFrame* p) {
+      delete p;
+      {
+        std::lock_guard<std::mutex> g(out->mu);
+        --out->frames;
+      }
+      out->cv.notify_all();
+    });
+    return f;
+  }
+  bool drained(int wait_ms) {
+    std::unique_lock<std::mutex> g(out_->mu);
+    return out_->cv.wait_for(g, std::chrono::milliseconds(wait_ms), [this] { return out_->frames == 0; });
+  }
+  std::shared_ptr<Out> out_ = std::make_shared<Out>();
 
   std::string path_, frame_id_;
   double fps_ = 30.0;

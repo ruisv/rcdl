@@ -50,8 +50,14 @@ FrameSubscriber::~FrameSubscriber() = default;
 // frames themselves: a publisher copies pixels into it for as long as anybody listens.
 void FrameSubscriber::choose() {
   bool want_plain = mode_ == Mode::kPlain;
-  if (mode_ == Mode::kAuto)
-    want_plain = remote_only_ || (node_->count_publishers(topic_ + "/rcdl") == 0 && node_->count_publishers(topic_) > 0);
+  if (mode_ == Mode::kAuto) {
+    try {
+      want_plain =
+          remote_only_ || (node_->count_publishers(topic_ + "/rcdl") == 0 && node_->count_publishers(topic_) > 0);
+    } catch (const std::exception&) {
+      return;  // (the node is shutting down: its graph can no longer be asked, and nothing is left to choose)
+    }
+  }
   if (want_plain && !plain_sub_) {
     rclcpp::SubscriptionOptions so;
     so.callback_group = group_;

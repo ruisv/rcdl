@@ -9,6 +9,10 @@ import time
 
 import pytest
 
+# The graphs these tests start talk to this machine only: another machine on the network that runs the
+# same tests (or any node on these topics) would otherwise be counted as a publisher or a subscriber here.
+os.environ.setdefault("ROS_AUTOMATIC_DISCOVERY_RANGE", "LOCALHOST")
+
 VIDEO = os.environ.get("RCDL_ROS_VIDEO", "")
 MODEL = os.environ.get("RCDL_ROS_MODEL", "")
 needs_assets = pytest.mark.skipif(not (os.path.isfile(VIDEO) and os.path.isfile(MODEL)),
@@ -31,12 +35,14 @@ def _start(args, log):
 
 
 def _stop(*procs):
+    # One SIGINT, to the process itself: `ros2 launch` and `ros2 run` pass it on to their nodes. (Sent to
+    # the whole group as well, a node gets it twice, and the second, after its handler is gone, kills it.)
     for p in procs:
         if p.poll() is None:
-            os.killpg(p.pid, signal.SIGINT)
+            p.send_signal(signal.SIGINT)
     for p in procs:
         try:
-            p.wait(timeout=8)
+            p.wait(timeout=15)
         except subprocess.TimeoutExpired:
             os.killpg(p.pid, signal.SIGKILL)
             p.wait()
@@ -183,7 +189,10 @@ def test_the_launch_files_graph_runs_in_one_process_and_in_four(separate, tmp_pa
         _stop(p)
         log.seek(0)
         text = log.read()
-    assert "process has died" not in text and "what()" not in text, text[-2000:]
+    # No node may crash, at work or on its way out (an exit by the interrupt itself is not a crash).
+    crashed = [l for l in text.splitlines() if "what()" in l or "Assertion" in l or
+               ("process has died" in l and "exit code -2," not in l)]
+    assert not crashed, "\n".join(crashed) + "\n" + text[-1500:]
     assert out.stat().st_size > 100_000  # several seconds of encoded video
     check = subprocess.run([sys.executable, "-c", "import sys, rcdl\nprint(sum(1 for _ in rcdl.decode_video(sys.argv[1])))",
                             str(out)], capture_output=True, text=True, timeout=120)

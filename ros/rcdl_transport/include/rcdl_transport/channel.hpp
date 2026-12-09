@@ -98,6 +98,9 @@ class Server {
   std::size_t subscribers() const;
   /// Frames kept for subscribers in other processes right now.
   std::size_t held() const;
+  /// Lets go of every frame kept here or waiting, unclaimed, at a subscriber
+  /// in this process (the frames' maker is about to give their buffers up).
+  void forget();
 
   /// A subscriber in this process: frames go to `sink` while it lives.
   void attach(const std::shared_ptr<LocalSink>& sink);
