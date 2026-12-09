@@ -214,9 +214,9 @@ sudo cat /sys/kernel/debug/pm_genpd/pm_genpd_summary | grep ^npu   # npu、nputo
   或温度调频。
 - **还不是开机时的驱动。** 在 rknpu 编进内核的系统上，模块只能在运行中接管。
 - **没有 NPU SRAM，没有流量计数**（RK3588 上厂商的偏移未经核实；SRAM 需要改设备树）。
-- **系统休眠只在一块板上实测过。** 在 RK3588S 板上，模块经历了 suspend-to-idle 和 suspend-to-RAM
-  （由 RTC 唤醒），之后 NPU 的结果不变；在 RK3588 板上只跑了设备的挂起与恢复（内核的 `pm_test`），
-  没有真正休眠。请先在断电重启代价不大的地方在你的板子上试一次。
+- **系统休眠在两块板上实测过，都只用 RTC 唤醒。** 两块板加载模块后都经历了 suspend-to-idle 和
+  suspend-to-RAM，NPU 的结果不变（见下面的验证情况）。别的板子、内核或唤醒源没有覆盖：请先在断电
+  重启代价不大的地方在你的板子上试一次，先用内核的 `pm_test`（`devices`，再 `platform`）。
 - **模块自己创建的地址空间只接受非连续的对象**，也不支持 SRAM / NBUF 缓存（改动 11）。导入的
   dma-buf 始终属于地址空间 0。
 
@@ -249,6 +249,10 @@ sudo cat /sys/kernel/debug/pm_genpd/pm_genpd_summary | grep ^npu   # npu、nputo
   权重 4.2 GB、一个地址空间放不下的模型在 RK3588S 板上运行。
 - RK3588S 板上的系统休眠：加载模块后 3 次 suspend-to-idle、2 次 suspend-to-RAM，每次醒来 NPU 的
   输出都不变，单地址空间和双地址空间都测了。
+- 两块板上、程序保持加载着的系统休眠：两个进程（一个用 RCDL 的运行时，一个用厂商的）各加载一个
+  视觉模型和一个语言模型，每秒运行约三次，跨过一次 suspend-to-idle 和一次 suspend-to-RAM。每个进程
+  约 180 轮，每一轮的输出都与第一轮逐位相同；语言模型拆到两个地址空间时一样，换回板子自带的驱动
+  也一样。RK3588 板上加载模块经历 6 次休眠后，全套测试在两种运行时下通过。
 
 ## 许可证
 

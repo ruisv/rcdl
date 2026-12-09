@@ -282,11 +282,11 @@ DVFS code; rknpu-rcdl does the same in its own power-on and power-off
   module can only take over at run time.
 - **No NPU SRAM, no traffic counters** for RK3588 (the vendor's offsets are
   unverified; SRAM needs a device tree change).
-- **System sleep was tried on one board.** On the RK3588S board the module
-  went through suspend-to-idle and suspend-to-RAM (woken by the RTC) with the
-  NPU's results unchanged afterwards; on the RK3588 board only the suspend
-  and resume of the devices was run (the kernel's `pm_test`), not a real
-  sleep. Try it on your board where a power cycle is cheap.
+- **System sleep was tried on two boards, woken by the RTC only.** Both went
+  through suspend-to-idle and suspend-to-RAM with the module loaded and the
+  NPU's results unchanged (see the validation below). Another board, kernel
+  or wake source is not covered: try it on yours where a power cycle is
+  cheap, first with the kernel's `pm_test` (`devices`, then `platform`).
 - **Address spaces the module makes take non-contiguous objects only**, and
   no SRAM or NBUF caches (change 11). An imported dma-buf always belongs to
   address space 0.
@@ -328,6 +328,14 @@ source, built against each kernel).
 - System sleep on the RK3588S board: three suspends to idle and two to RAM
   with the module loaded, the NPU's outputs unchanged after each, with one
   and with two address spaces.
+- System sleep on both boards, with programs that stay loaded: two processes
+  (one on RCDL's runtime, one on the vendor's) keep a vision model and a
+  language model loaded and run them about three times a second, across a
+  suspend to idle and a suspend to RAM. Every round's outputs, some 180 a
+  process, are the bits of the first round; the same with the language model
+  split over two address spaces, and the same under the board's own driver.
+  On the RK3588 board the full test suite passes on both runtimes after six
+  sleeps with the module loaded.
 
 ## Licence
 

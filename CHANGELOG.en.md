@@ -8,6 +8,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+- **`docs/NPU_DRIVER.md`: system sleep measured on the second board.** The RK3588 board went through a real suspend to idle and a real suspend to RAM with the module loaded (only `pm_test` before); on both boards programs that keep their models loaded were run across the sleeps (both runtimes, one and two address spaces, the module and the board's own driver), their outputs unchanged to the bit. No code had to change.
+
 ## [0.5.2] - 2026-12-09
 
 ### Fixed
