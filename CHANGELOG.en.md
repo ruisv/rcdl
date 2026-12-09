@@ -8,6 +8,12 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.5.3] - 2026-12-09
+
+### Added
+- **NPU kernel driver module: from boot on.** `kernel/rknpu-rcdl/npu-install.sh install` installs the module for the running kernel and a systemd service that takes the NPU from the kernel's own driver before every ordinary service; `status`, `disable` / `enable`, `rearm` and `uninstall` manage it. The service never fails the boot; a take that did not finish (the kernel went down, the board hung and was power cycled) is not tried again at the next boot until `rearm`; on a kernel with rknpu as a module it waits for that driver to bind first (otherwise the NPU stays at 200 MHz and never powers down: measured). Several reboots on each of two boards, then the full test suite and the tests across system sleep with the NPU taken at boot. See "From boot on" in `docs/NPU_DRIVER.md`.
+- **The open runtime as a machine's default: `/etc/rcdl/rcdl.conf`.** With `open_npu = 1` there, programs on the machine load the `.rnpu` beside an `.rknn` path without `RCDL_OPEN_NPU`; the variable, when set, decides. `RCDL_CONFIG` names another file.
+
 ### Changed
 - **`docs/NPU_DRIVER.md`: system sleep measured on the second board.** The RK3588 board went through a real suspend to idle and a real suspend to RAM with the module loaded (only `pm_test` before); on both boards programs that keep their models loaded were run across the sleeps (both runtimes, one and two address spaces, the module and the board's own driver), their outputs unchanged to the bit. No code had to change.
 

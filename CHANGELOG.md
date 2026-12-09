@@ -6,6 +6,12 @@ RCDL 的所有重要变更都记录在这里。格式遵循 [Keep a Changelog](h
 
 ## [未发布]
 
+## [0.5.3] - 2026-12-09
+
+### 新增
+- **NPU 内核驱动模块：开机即用。**`kernel/rknpu-rcdl/npu-install.sh install` 把模块装到当前内核下，并装一个 systemd 服务，在所有普通服务之前从内核自带的驱动手里接管 NPU；`status`、`disable` / `enable`、`rearm`、`uninstall` 管理它。服务绝不让开机失败；接管没完成（内核挂了、板子卡死被断电）时下次开机不再尝试，直到 `rearm`；rknpu 是模块的内核上先等原驱动绑定再接管（否则 NPU 停在 200 MHz 且不下电，实测）。两块板上各重启多次、开机接管后全套测试和跨休眠测试通过。说明见 `docs/NPU_DRIVER.zh.md` 的“开机即用”。
+- **全机默认使用开放运行时：`/etc/rcdl/rcdl.conf`。**写 `open_npu = 1` 后，这台机器上的程序不设 `RCDL_OPEN_NPU` 也会把 `.rknn` 路径换成旁边的 `.rnpu`；环境变量设了就以它为准。`RCDL_CONFIG` 可以指向另一个文件。
+
 ### 变更
 - **`docs/NPU_DRIVER.zh.md`：系统休眠在第二块板上实测。**RK3588 板上加载模块后做了真实的 suspend-to-idle 和 suspend-to-RAM（此前只跑过 `pm_test`）；两块板上都测了程序加载着模型跨过休眠继续推理（两种运行时、单 / 双地址空间、模块与板子自带的驱动），输出逐位不变。没有发现需要修改的代码。
 
