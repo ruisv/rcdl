@@ -112,7 +112,10 @@ construction instead of quietly decoding garbage.
 (`rcdl.Engine("yolov8n.rnpu")`), with the same interface and the same results
 as Rockchip's runtime. An `.rnpu` is compiled from ONNX with RCDL's own
 compiler ([NPU_COMPILER.md](docs/NPU_COMPILER.md)); a program written for an
-`.rknn` loads the `.rnpu` of the same name beside it when `RCDL_OPEN_NPU=1`.
+`.rknn` loads the `.rnpu` of the same name beside it when `RCDL_OPEN_NPU=1`
+(or, for the whole machine, `open_npu = 1` in `/etc/rcdl/rcdl.conf`). RCDL's
+kernel driver can be installed to drive the NPU from boot
+([NPU_DRIVER.md](docs/NPU_DRIVER.md#from-boot-on)).
 
 **Video in, annotated video out, and the frame never leaves the hardware**
 

@@ -20,6 +20,9 @@ runtime and Rockchip's librknnrt both run on it unchanged.
 make -f Makefile.rcdl [KDIR=<the running kernel's headers>]
 ./npu-swap.sh take        # this module drives the NPU (once per boot)
 ./npu-swap.sh back        # the kernel's driver again
+
+./npu-install.sh install  # or: this module drives the NPU from every boot on
+./npu-install.sh status   # uninstall | disable | enable | rearm
 ```
 
 Never unbind or bind the NPU through sysfs. The full guide — building,

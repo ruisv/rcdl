@@ -132,6 +132,48 @@ modinfo rknpu_rcdl.ko | grep vermagic       # 必须与内核一致：uname -r�
   `Kbuild` 驱动，`rcdl_module.h` 会在每个文件之前被包含（它为本构建关掉
   `CONFIG_PM_DEVFREQ`）。
 
+## 开机即用
+
+`npu-install.sh` 让 rknpu-rcdl 在每次开机时就成为板子的 NPU 驱动：它把模块装到当前内核下，并装一个
+systemd 服务（`rcdl-npu.service`），在 `basic.target` 之前加载模块，也就是在所有普通服务和登录之前。
+程序启动时 NPU 已经由 rknpu-rcdl 驱动，程序本身不用改。
+
+```bash
+cd kernel/rknpu-rcdl
+./npu-install.sh install                      # 为当前内核编译、安装、启用服务
+./npu-install.sh install KDIR=/path/to/headers
+./npu-install.sh install KO=/path/to/rknpu_rcdl.ko   # 在别处为这个内核编好的模块
+./npu-install.sh install opp_log=1            # 模块参数，每次开机都带上
+sudo reboot
+./npu-install.sh status                       # 现在谁在驱动 NPU、装了什么、开机时记了什么
+./npu-install.sh disable | enable             # 开机时跳过 / 恢复使用（保持安装）
+./npu-install.sh uninstall                    # 下次开机起恢复内核自带的驱动
+```
+
+用能 `sudo` 的普通用户运行。它只写这几处：`/lib/modules/<内核>/extra/rknpu_rcdl.ko`、
+`/usr/local/lib/rcdl/npu-boot.sh`、`/etc/systemd/system/rcdl-npu.service`、`/etc/default/rcdl-npu`
+（`ENABLE`、`PARAMS`）；`uninstall` 把它们全部删掉。
+
+这个服务做什么、绝不做什么：
+
+- **绝不让开机失败。** 模块不存在、拒绝接管或加载不了时，NPU 仍由内核自带的驱动管，内核日志里有一行
+  说明原因（`journalctl -k | grep rcdl-npu`）。
+- **没完成的接管不会再试。** 加载模块之前先写下一个标记并落盘，加载完再删掉。中间内核挂了，或者板子
+  卡死后被断电重启，下次开机看到标记就把 NPU 留给内核驱动并说明情况。先看 `journalctl -k -b -1`，再
+  `./npu-install.sh rearm`。所以一个不适合某块板子的模块不会让它开不了机。
+- **NPU 换手期间出现 oops 会重启板子**（`kernel.panic`、`panic_on_oops`）；换手一结束，两个设置就恢复
+  原值。
+- **只从内核自带的驱动手里接管，不会凭空接管。** rknpu-rcdl 的工作频率和电压是从那个驱动学来的。在
+  rknpu 是模块（`=m`）的内核上，服务会先加载它并等它绑定。（NPU 上没有驱动时加载 rknpu-rcdl 也能用，
+  但停在开机时的 200 MHz，而且不下电：这是实测结果，也是不直接屏蔽原模块的原因。）
+- **换了内核要重新安装**：模块按当前内核版本查找。在那之前服务会说找不到模块，NPU 留给内核驱动。
+
+这种方式下，下面“每次开机只接管一次”的规则不再碍事：NPU 在开机时接管一次并一直持有。
+`npu-swap.sh back` 仍然可以在这次开机余下的时间里把它交还。
+
+实测：这个服务在 RK3588S 板上（rknpu 编进内核）占开机时间 0.26 秒，在 RK3588 板上（rknpu 是模块）
+0.54 秒。
+
 ## 接管与交还
 
 `npu-swap.sh` 负责加载和卸载模块。它会先把内核设成出 oops 就重启（`kernel.panic=10`、
@@ -158,8 +200,7 @@ cd kernel/rknpu-rcdl
 - 每一步都会在内核日志里留下标记（`rcdl-step: ...`）：出问题后，
   `journalctl -k -b -1 | grep rcdl` 能看出进行到了哪一步。
 
-在 rknpu 是模块（`=m`）的内核上，也可以不让原模块加载、开机就加载 rknpu-rcdl；这条路径
-还没有验证过。
+想让模块在每次开机时就驱动 NPU，见上面的[开机即用](#开机即用)。
 
 ## 模块参数
 
@@ -212,7 +253,8 @@ sudo cat /sys/kernel/debug/pm_genpd/pm_genpd_summary | grep ^npu   # npu、nputo
   无法让 NPU 下电，所以模块会拒绝接管。这是厂商驱动的行为；本模块自己不会这样（改动 9）。
 - **没有调频。** NPU 运行在内核驱动设好的那一个工作点上（测试过的板子上是 1 GHz）；不随负载
   或温度调频。
-- **还不是开机时的驱动。** 在 rknpu 编进内核的系统上，模块只能在运行中接管。
+- **开机时仍是内核自带的驱动先起来。** 模块不替代它，而是在开机早期从它手里接管
+  （[开机即用](#开机即用)）；在那之前的约 5 秒里（initramfs、最早的几个单元）NPU 归内核驱动。
 - **没有 NPU SRAM，没有流量计数**（RK3588 上厂商的偏移未经核实；SRAM 需要改设备树）。
 - **系统休眠在两块板上实测过，都只用 RTC 唤醒。** 两块板加载模块后都经历了 suspend-to-idle 和
   suspend-to-RAM，NPU 的结果不变（见下面的验证情况）。别的板子、内核或唤醒源没有覆盖：请先在断电
@@ -234,6 +276,11 @@ sudo cat /sys/kernel/debug/pm_genpd/pm_genpd_summary | grep ^npu   # npu、nputo
 | 测试中板子没了响应 | 出 oops 或 RCU stall 时，panic 设置会让它重启；两者都没有的总线挂死需要断电重启。看 `journalctl -k -b -1 | grep rcdl`。 |
 
 ## 验证情况
+
+- 开机即用：RK3588S 板重启 5 次、RK3588 板重启 4 次，每次都由模块接管，频率和电压与内核驱动的一致，
+  空闲时下电，内核日志无告警；留下“未完成”标记后重启，服务按设计跳过并在 `rearm` 后恢复。开机接管
+  的状态下，两块板的全套测试在两种运行时下通过，程序加载着模型跨 suspend-to-idle 和
+  suspend-to-RAM 输出逐位不变。
 
 在两块板子上：一块 RK3588S，厂商驱动编进 6.1.118 内核；一块 RK3588，厂商驱动是 6.1.141 内核
 的模块（同一份源码，分别对各自的内核编译）。

@@ -64,10 +64,35 @@ bool fileExists(const std::string& p) {
   return ::stat(p.c_str(), &st) == 0;
 }
 
-/// The model to load for `path`: its .rnpu sibling under RCDL_OPEN_NPU=1.
+/// Whether an `.rknn` path should load the `.rnpu` beside it: RCDL_OPEN_NPU in the
+/// environment, or, when that is not set at all, `open_npu` in the machine's
+/// configuration file (/etc/rcdl/rcdl.conf, or the file RCDL_CONFIG names). The file
+/// is `key = value` lines with `#` comments, read once a process.
+bool openNpuWanted() {
+  if (const char* e = std::getenv("RCDL_OPEN_NPU")) return *e && std::string(e) != "0";
+  static const bool from_file = [] {
+    const char* named = std::getenv("RCDL_CONFIG");
+    std::ifstream f(named && *named ? named : "/etc/rcdl/rcdl.conf");
+    bool on = false;
+    for (std::string line; std::getline(f, line);) {
+      const auto strip = [](std::string v) {
+        const auto b = v.find_first_not_of(" \t\r"), e = v.find_last_not_of(" \t\r");
+        return b == std::string::npos ? std::string() : v.substr(b, e - b + 1);
+      };
+      line = line.substr(0, line.find('#'));
+      const auto eq = line.find('=');
+      if (eq == std::string::npos || strip(line.substr(0, eq)) != "open_npu") continue;
+      const std::string v = strip(line.substr(eq + 1));
+      on = !v.empty() && v != "0" && v != "false" && v != "off" && v != "no";
+    }
+    return on;
+  }();
+  return from_file;
+}
+
+/// The model to load for `path`: its .rnpu sibling when the open runtime is wanted.
 std::string resolveModel(const std::string& path) {
-  const char* e = std::getenv("RCDL_OPEN_NPU");
-  if (e && *e && std::string(e) != "0" && endsWith(path, ".rknn")) {
+  if (openNpuWanted() && endsWith(path, ".rknn")) {
     const std::string alt = path.substr(0, path.size() - 5) + ".rnpu";
     if (fileExists(alt)) return alt;
   }

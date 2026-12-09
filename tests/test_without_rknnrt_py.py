@@ -63,3 +63,28 @@ except Exception as e:
         assert "librknnrt" in p.stdout and "RCDL_RKNNRT" in p.stdout, p.stdout[-500:]
     else:
         assert "without the .rknn path" in p.stdout and "scripts/rnpu" in p.stdout, p.stdout[-500:]
+
+
+@pytest.mark.skipif(not (os.path.exists(_RNPU) and os.path.exists(_RKNN)), reason="resnet18 builds missing")
+def test_the_machines_configuration_file_chooses_the_runtime(tmp_path):
+    """open_npu in the configuration file stands in for RCDL_OPEN_NPU when the variable is not set at all;
+    the variable, set, decides. (Without librknnrt an .rknn path loads only as the .rnpu beside it.)"""
+    code = f"import numpy as np, rcdl; rcdl.Engine({_RKNN!r}).infer(np.zeros((1, 224, 224, 3), np.uint8)); print('ok')"
+
+    def run(text, variable=None):
+        conf = tmp_path / "rcdl.conf"
+        conf.write_text(text)
+        env = {k: v for k, v in os.environ.items() if k != "RCDL_OPEN_NPU"}
+        env.update(RCDL_RKNNRT="/nonexistent/librknnrt.so", RCDL_CONFIG=str(conf))
+        if variable is not None:
+            env["RCDL_OPEN_NPU"] = variable
+        p = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=120)
+        return p.returncode == 0 and "ok" in p.stdout
+
+    assert run("# the open runtime for every program\nopen_npu = 1\n")
+    assert run("other = 3\n  open_npu=yes  # on\n")
+    assert not run("open_npu = 0\n")
+    assert not run("# open_npu = 1\n")
+    assert not run("")
+    assert not run("open_npu = 1\n", variable="0")   # the variable decides
+    assert run("open_npu = 0\n", variable="1")

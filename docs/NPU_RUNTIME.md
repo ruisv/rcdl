@@ -830,6 +830,15 @@ path:
   sibling `.rnpu` exists (the same name, extension changed) loads that file
   instead. A program, or the test suite, then runs on the open backend
   unchanged. `Engine::path()` says which file was loaded.
+- **For every program on a machine**, without touching their environment:
+  `open_npu = 1` in `/etc/rcdl/rcdl.conf` (`key = value` lines, `#`
+  comments; `RCDL_CONFIG` names another file). It is read once a process and
+  only when `RCDL_OPEN_NPU` is not set at all: the variable, set to anything,
+  decides (`RCDL_OPEN_NPU=0` turns it off for one program).
+
+  ```bash
+  sudo mkdir -p /etc/rcdl && echo 'open_npu = 1' | sudo tee /etc/rcdl/rcdl.conf
+  ```
 
 ```c++
 #include <cstdint>
@@ -1118,6 +1127,7 @@ including `0`; the others say which values count.
 | Variable | Default | Effect | Read | Use |
 |---|---|---|---|---|
 | `RCDL_OPEN_NPU` | off | Any non-empty value other than `0`: an `.rknn` path given to `Engine` loads the `.rnpu` beside it, if there is one | Each `Engine` | Normal use |
+| `RCDL_CONFIG` | `/etc/rcdl/rcdl.conf` | The machine's configuration file; its `open_npu` stands in for `RCDL_OPEN_NPU` when that is not set | Once a process | A machine-wide default |
 | `RCDL_RKNNRT` | `librknnrt.so`, through the loader's search | The path of librknnrt, for `.rknn` models only | First `.rknn` load | Normal use |
 | `RCDL_NPU_POISON` | off | Set: fills the CPU arena with NaN before each run, and fails at the first CPU step whose input holds NaN, or whose output holds NaN that its inputs did not. `warn`: prints the same and goes on. Also turns off the load-time rewrites. | Model load and first run | Debugging only |
 | `RCDL_NPU_DUMP` | off | A directory, which must exist: after every run, writes every tensor there as float32 `.npy` (NPU tensors dequantized, NCHW). Also turns off the load-time rewrites. | Model load and every run | Debugging only |

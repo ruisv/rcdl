@@ -1,0 +1,18 @@
+# Installed by npu-install.sh. rknpu-rcdl takes the NPU before basic.target, so before every ordinary service.
+[Unit]
+Description=RCDL NPU driver (rknpu-rcdl) takes the NPU at boot
+Documentation=https://github.com/ruisv/rcdl/blob/main/docs/NPU_DRIVER.md
+DefaultDependencies=no
+After=local-fs.target systemd-udev-trigger.service systemd-modules-load.service
+Before=basic.target shutdown.target
+Conflicts=shutdown.target
+ConditionPathExists=/sys/devices/platform/fdab0000.npu
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/lib/rcdl/npu-boot.sh
+TimeoutStartSec=90
+
+[Install]
+WantedBy=basic.target

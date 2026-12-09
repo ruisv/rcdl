@@ -697,6 +697,14 @@ print(collections.Counter(n["op"] for n in m["nodes"]))
 - 环境中设置了 **`RCDL_OPEN_NPU=1`** 时，如果 `.rknn` 路径旁边存在同名的 `.rnpu`（只换扩展名），
   就改为加载它。这样程序或测试集不用改动就能跑在开放后端上。`Engine::path()` 给出实际加载的
   文件。
+- **对一台机器上的所有程序生效**，不用动它们的环境：在 `/etc/rcdl/rcdl.conf` 里写 `open_npu = 1`
+  （`key = value` 的行，`#` 是注释；`RCDL_CONFIG` 可以指向另一个文件）。每个进程读一次，而且只在
+  完全没有设置 `RCDL_OPEN_NPU` 时才读：这个变量只要设了，就以它为准（`RCDL_OPEN_NPU=0` 可以为
+  某一个程序关掉）。
+
+  ```bash
+  sudo mkdir -p /etc/rcdl && echo 'open_npu = 1' | sudo tee /etc/rcdl/rcdl.conf
+  ```
 
 ```c++
 #include <cstdint>
@@ -967,6 +975,7 @@ onnxruntime 对比（见[调试与性能分析](#调试与性能分析)）。`sc
 | 变量 | 默认 | 作用 | 读取时机 | 用途 |
 |---|---|---|---|---|
 | `RCDL_OPEN_NPU` | 关 | 任何非空且不为 `0` 的值：传给 `Engine` 的 `.rknn` 路径旁边如果有 `.rnpu`，就加载它 | 每个 `Engine` | 正常使用 |
+| `RCDL_CONFIG` | `/etc/rcdl/rcdl.conf` | 机器的配置文件；没有设置 `RCDL_OPEN_NPU` 时，其中的 `open_npu` 起同样的作用 | 每个进程一次 | 全机默认值 |
 | `RCDL_RKNNRT` | `librknnrt.so`，按加载器的搜索路径 | librknnrt 的路径，只用于 `.rknn` 模型 | 第一次加载 `.rknn` 时 | 正常使用 |
 | `RCDL_NPU_POISON` | 关 | 设置：每次运行前用 NaN 填满 CPU arena，遇到第一个输入含 NaN 的 CPU 步骤，或输出含有输入中没有的 NaN 的 CPU 步骤，就失败。`warn`：打印同样的信息并继续。同时关闭加载时的改写。 | 加载模型时和第一次运行时 | 仅用于调试 |
 | `RCDL_NPU_DUMP` | 关 | 一个已存在的目录：每次运行后把每个张量以 float32 `.npy` 写进去（NPU 张量已反量化，NCHW）。同时关闭加载时的改写。 | 加载模型时和每次运行后 | 仅用于调试 |

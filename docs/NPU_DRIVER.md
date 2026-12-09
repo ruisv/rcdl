@@ -180,6 +180,61 @@ modinfo rknpu_rcdl.ko | grep vermagic       # must match: uname -r, SMP, modvers
   `rcdl_module.h` is included before every file (it turns `CONFIG_PM_DEVFREQ`
   off for this build).
 
+## From boot on
+
+`npu-install.sh` makes rknpu-rcdl the board's NPU driver at every boot: it
+installs the module for the running kernel and a systemd service
+(`rcdl-npu.service`) that loads it before `basic.target`, so before every
+ordinary service and login. Programs then find the NPU already driven by
+rknpu-rcdl; nothing in them changes.
+
+```bash
+cd kernel/rknpu-rcdl
+./npu-install.sh install                      # builds for the running kernel, installs, enables the service
+./npu-install.sh install KDIR=/path/to/headers
+./npu-install.sh install KO=/path/to/rknpu_rcdl.ko   # a module built elsewhere for this kernel
+./npu-install.sh install opp_log=1            # module parameters, kept for every boot
+sudo reboot
+./npu-install.sh status                       # what drives the NPU, what is installed, what the boot logged
+./npu-install.sh disable | enable             # skip it at boot, or use it again (stays installed)
+./npu-install.sh uninstall                    # the kernel's driver again from the next boot
+```
+
+Run it as a normal user who may use `sudo`. It writes
+`/lib/modules/<kernel>/extra/rknpu_rcdl.ko`, `/usr/local/lib/rcdl/npu-boot.sh`,
+`/etc/systemd/system/rcdl-npu.service` and `/etc/default/rcdl-npu` (`ENABLE`,
+`PARAMS`), and nothing else; `uninstall` removes them.
+
+What the service does, and what it never does:
+
+- **It never fails the boot.** If the module is missing, refuses or does not
+  load, the kernel's own driver keeps the NPU and one line in the kernel log
+  says why (`journalctl -k | grep rcdl-npu`).
+- **A take that did not finish is not tried again.** A mark is written and
+  synced before the module is loaded and removed after. If the kernel goes
+  down in between, or the board hangs and is power cycled, the next boot finds
+  the mark, leaves the NPU to the kernel's driver and says so. Look at
+  `journalctl -k -b -1`, then `./npu-install.sh rearm`. So a module that does
+  not suit a board cannot keep it from booting.
+- **While the NPU changes hands an oops reboots the board** (`kernel.panic`,
+  `panic_on_oops`); both settings go back to what they were right after.
+- **It takes the NPU from the kernel's own driver, never from nothing.** That
+  driver's clock rate and voltage are where rknpu-rcdl learns the working
+  point. On a kernel with rknpu as a module (`=m`) the service loads it first
+  and waits for it to bind. (Loaded with no driver on the NPU, rknpu-rcdl
+  works but stays at the 200 MHz boot clock and never powers down: measured,
+  and the reason the stock module is not simply blacklisted.)
+- **A new kernel needs a new install**: the module is found by the running
+  kernel's version. Until then the service says there is none and the
+  kernel's driver stays.
+
+The "take once per boot" rule below no longer matters in this mode: the NPU
+is taken once, at boot, and kept. `npu-swap.sh back` still gives it back for
+the rest of that boot.
+
+Measured: the service takes 0.26 s of the boot on the RK3588S board (rknpu
+built in) and 0.54 s on the RK3588 board (rknpu a module).
+
 ## Loading and giving back
 
 `npu-swap.sh` loads and unloads the module, after setting the kernel to
@@ -209,9 +264,8 @@ Rules:
 - Every step is marked in the kernel log (`rcdl-step: ...`): after a
   problem, `journalctl -k -b -1 | grep rcdl` shows how far it got.
 
-On a kernel where rknpu is a module (`=m`) you could instead keep the stock
-module from loading and load rknpu-rcdl at boot; that path has not been
-validated yet.
+To have the module drive the NPU at every boot, see [From boot
+on](#from-boot-on) above.
 
 ## Module parameters
 
@@ -278,8 +332,10 @@ DVFS code; rknpu-rcdl does the same in its own power-on and power-off
 - **No DVFS.** The NPU runs at the one operating point the kernel's driver
   had set (1 GHz on the boards tested); there is no frequency scaling under
   load or temperature.
-- **Not the boot-time driver yet.** On kernels with rknpu built in, the
-  module can only take over at run time.
+- **The kernel's own driver still comes up first.** The module does not
+  replace it: it takes the NPU from it early in the boot ([From boot
+  on](#from-boot-on)). For the first 5 s or so (the initramfs, the earliest
+  units) the NPU is the kernel driver's.
 - **No NPU SRAM, no traffic counters** for RK3588 (the vendor's offsets are
   unverified; SRAM needs a device tree change).
 - **System sleep was tried on two boards, woken by the RTC only.** Both went
@@ -305,6 +361,15 @@ DVFS code; rknpu-rcdl does the same in its own power-on and power-off
 | The board stops responding during a test | The panic settings reboot it after an oops or RCU stall; a bus hang without either needs a power cycle. Read `journalctl -k -b -1 | grep rcdl`. |
 
 ## How it was validated
+
+- From boot on: five reboots of the RK3588S board and four of the RK3588
+  board, the module driving the NPU after each at the kernel driver's rate
+  and voltage, powered down when idle, no warning in the kernel log; with the
+  "not finished" mark left behind, the service skipped the take as designed
+  and took again after `rearm`. With the NPU taken at boot, the full test
+  suite passes on both runtimes on both boards, and programs that keep their
+  models loaded across a suspend to idle and a suspend to RAM give unchanged
+  bits.
 
 On two boards: an RK3588S board with the vendor driver built into a 6.1.118
 kernel, and an RK3588 board with it as a module of a 6.1.141 kernel (the same

@@ -94,7 +94,7 @@ for d in rcdl.detect(det, cv2.imread("bus.jpg")):
 
 **同一个程序跑在自研 NPU 栈上：** `Engine` 也接受 `.rnpu`（`rcdl.Engine("yolov8n.rnpu")`），接口不变，
 结果与官方运行时一致。`.rnpu` 用 RCDL 自带的编译器从 ONNX 生成（[NPU_COMPILER.zh.md](docs/NPU_COMPILER.zh.md)）；
-已经用 `.rknn` 写好的程序，设 `RCDL_OPEN_NPU=1` 就会改为加载同目录下同名的 `.rnpu`。
+已经用 `.rknn` 写好的程序，设 `RCDL_OPEN_NPU=1`（或在 `/etc/rcdl/rcdl.conf` 里写 `open_npu = 1`，对整台机器生效）就会改为加载同目录下同名的 `.rnpu`。自研的内核驱动可以装成开机即用（[NPU_DRIVER.zh.md](docs/NPU_DRIVER.zh.md#开机即用)）。
 
 **视频进，带框视频出，帧数据全程不离开硬件**
 

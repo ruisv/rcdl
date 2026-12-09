@@ -16,6 +16,9 @@ librknnrt 都能不经修改地跑在它上面。
 make -f Makefile.rcdl [KDIR=<正在运行的内核的头文件>]
 ./npu-swap.sh take        # 由本模块驱动 NPU（每次开机一次）
 ./npu-swap.sh back        # 交还给内核驱动
+
+./npu-install.sh install  # 或者：每次开机都由本模块驱动 NPU
+./npu-install.sh status   # uninstall | disable | enable | rearm
 ```
 
 绝不要通过 sysfs 去 unbind / bind NPU。完整指南——编译、加载规则、参数、上电原理、局限、
