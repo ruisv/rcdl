@@ -8,6 +8,19 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-12-09
+
+### Fixed
+- **Video decoder: an MPP assertion when a stream is closed half way.** A `VideoDecoder` destroyed in the middle of a stream (a node shut down, a file abandoned) still has pictures decoded and not fetched, and one perhaps being decoded; MPP's slot bookkeeping then asserted (`mpp_buf_slot: Assertion ...`), and sometimes the process aborted. The decoder now takes and releases the pictures it has ready, then waits for the decoder's threads to drop the rest, before it is destroyed. Met in the package validation of 0.5.1, in the ROS graph test (now and then, at shutdown).
+- **ROS 2: two exceptions at node shutdown.** The timer of `FrameSubscriber` asked the graph for the topic's publishers after the node was shut down, and the `rcl node's context is invalid` exception aborted the process; the last flush of `video_encoder` could throw too once the node could no longer publish. Both now end quietly.
+- **ROS 2: `video_source` waits for its frames before it closes the decoder.** The decoder is no longer destroyed while subscribers hold frames from it: the source waits for them to come back (up to 1 s after a stream played to its end, 0.3 s at shutdown), and what still is not back the publisher lets go of.
+
+### Added
+- **`rcdl_transport::FramePublisher::forget()`**: lets go of every frame the publisher keeps for its subscribers, for a source about to take its frames' buffers back (a decoder it is closing).
+
+### Changed
+- The ROS board tests discover on the local machine only (`ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST`), so another machine on the network running the same graph no longer disturbs them; they interrupt the launcher once at shutdown, and check that no node crashed or asserted.
+
 ## [0.5.1] - 2026-12-09
 
 ### Added

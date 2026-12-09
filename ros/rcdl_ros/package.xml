@@ -2,7 +2,7 @@
 <?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
 <package format="3">
   <name>rcdl_ros</name>
-  <version>0.5.1</version>
+  <version>0.5.2</version>
   <description>RCDL's ROS 2 nodes for Rockchip boards: hardware video decoding and encoding, NPU inference, with frames passed between nodes without copies.</description>
   <maintainer email="noreply@github.com">RCDL contributors</maintainer>
   <license>Apache-2.0</license>
