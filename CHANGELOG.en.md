@@ -8,6 +8,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-09
+
 ### Added
 - **The NPU kernel driver module makes address spaces of its own.** The NPU addresses 4 GB at a
   time and the driver switches address spaces between jobs. The vendor's code makes a new one with
