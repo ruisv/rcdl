@@ -12,11 +12,46 @@
 
 #define RKNPU_SWITCH_DOMAIN_WAIT_TIME_MS 6000
 
+#ifdef RKNPU_RCDL_MODULE
+#include <linux/iova.h>
+#include <linux/slab.h>
+
+/*
+ * rcdl: the domains this module made, by id, each with an IOVA allocator of
+ * the module's own. The vendor's code makes a new domain a DMA-API domain
+ * with iommu_get_dma_cookie() and iommu_setup_dma_ops(), which a module
+ * cannot call (they are not exported). So such a domain stays unmanaged: its
+ * objects are mapped with the IOVA allocator kept here (the vendor's own
+ * non-aligned path), never through the DMA API, and everything that does go
+ * through the DMA API (contiguous objects, imported dma-bufs) is domain 0's.
+ */
+static struct {
+	struct iommu_domain *domain;
+	struct rknpu_iommu_dma_cookie *cookie;
+} rcdl_own[RKNPU_MAX_IOMMU_DOMAIN_NUM];
+
+struct rknpu_iommu_dma_cookie *rknpu_iommu_cookie(struct iommu_domain *domain)
+{
+	int i;
+
+	for (i = 1; i < RKNPU_MAX_IOMMU_DOMAIN_NUM; i++)
+		if (rcdl_own[i].domain == domain)
+			return rcdl_own[i].cookie;
+	return (struct rknpu_iommu_dma_cookie *)domain->iova_cookie;
+}
+
+bool rknpu_iommu_own_domain(int domain_id)
+{
+	return domain_id > 0 && domain_id < RKNPU_MAX_IOMMU_DOMAIN_NUM &&
+	       rcdl_own[domain_id].domain;
+}
+#endif
+
 dma_addr_t rknpu_iommu_dma_alloc_iova(struct iommu_domain *domain, size_t size,
 				      u64 dma_limit, struct device *dev,
 				      bool size_aligned)
 {
-	struct rknpu_iommu_dma_cookie *cookie = (void *)domain->iova_cookie;
+	struct rknpu_iommu_dma_cookie *cookie = rknpu_iommu_cookie(domain);
 	struct iova_domain *iovad = &cookie->iovad;
 	unsigned long shift, iova_len, iova = 0;
 	unsigned long limit_pfn;
@@ -224,7 +259,7 @@ int rknpu_iommu_dma_map_sg(struct device *dev, struct scatterlist *sg,
 			   bool iova_aligned)
 {
 	struct iommu_domain *domain = iommu_get_domain_for_dev(dev);
-	struct rknpu_iommu_dma_cookie *cookie = (void *)domain->iova_cookie;
+	struct rknpu_iommu_dma_cookie *cookie = rknpu_iommu_cookie(domain);
 	struct iova_domain *iovad = &cookie->iovad;
 	struct scatterlist *s = NULL, *prev = NULL;
 	int prot = rknpu_dma_info_to_prot(dir, dev_is_dma_coherent(dev));
@@ -314,7 +349,7 @@ void rknpu_iommu_dma_unmap_sg(struct device *dev, struct scatterlist *sg,
 			      bool iova_aligned)
 {
 	struct iommu_domain *domain = iommu_get_domain_for_dev(dev);
-	struct rknpu_iommu_dma_cookie *cookie = (void *)domain->iova_cookie;
+	struct rknpu_iommu_dma_cookie *cookie = rknpu_iommu_cookie(domain);
 	struct iova_domain *iovad = &cookie->iovad;
 	size_t iova_off = 0;
 	dma_addr_t end = 0, start = 0;
@@ -486,7 +521,43 @@ int rknpu_iommu_switch_domain(struct rknpu_device *rknpu_dev, int domain_id)
 		rknpu_dev->iommu_domain_id = domain_id;
 	} else {
 #ifdef RKNPU_RCDL_MODULE
-		return -EOPNOTSUPP;
+		/* rcdl: an unmanaged domain with an IOVA allocator of the module's own (see rcdl_own) */
+		struct rknpu_iommu_dma_cookie *cookie;
+
+		dst_domain = iommu_domain_alloc(bus);
+		if (!dst_domain) {
+			LOG_DEV_ERROR(rknpu_dev->dev,
+				      "failed to allocate iommu domain\n");
+			return -EIO;
+		}
+		cookie = kzalloc(sizeof(*cookie), GFP_KERNEL);
+		if (!cookie) {
+			iommu_domain_free(dst_domain);
+			return -ENOMEM;
+		}
+		/* (from the first page up: address 0 is never handed out) */
+		init_iova_domain(&cookie->iovad,
+				 1UL << __ffs(dst_domain->pgsize_bitmap), 1);
+		ret = iova_domain_init_rcaches(&cookie->iovad);
+		if (!ret) {
+			iommu_detach_device(src_domain, rknpu_dev->dev);
+			ret = iommu_attach_device(dst_domain, rknpu_dev->dev);
+		}
+		if (ret) {
+			LOG_DEV_ERROR(
+				rknpu_dev->dev,
+				"failed to attach iommu domain, id: %d, ret: %d\n",
+				domain_id, ret);
+			put_iova_domain(&cookie->iovad);
+			kfree(cookie);
+			iommu_domain_free(dst_domain);
+			return ret;
+		}
+		rcdl_own[domain_id].domain = dst_domain;
+		rcdl_own[domain_id].cookie = cookie;
+		rknpu_dev->iommu_domain_id = domain_id;
+		rknpu_dev->iommu_domains[domain_id] = dst_domain;
+		rknpu_dev->iommu_domain_num++;
 #else
 		uint64_t dma_limit = 1ULL << 32;
 
@@ -524,8 +595,14 @@ int rknpu_iommu_switch_domain(struct rknpu_device *rknpu_dev, int domain_id)
 	// reset default iommu domain
 	rknpu_dev->iommu_group->default_domain = dst_domain;
 
+#ifdef RKNPU_RCDL_MODULE
+	/* rcdl: a model in two domains switches twice a token: not a line each in the log */
+	LOG_DEBUG("switch iommu domain from %d to %d\n", src_domain_id,
+		  domain_id);
+#else
 	LOG_INFO("switch iommu domain from %d to %d\n", src_domain_id,
 		 domain_id);
+#endif
 
 	return ret;
 }
@@ -549,15 +626,12 @@ int rknpu_iommu_domain_get_and_switch(struct rknpu_device *rknpu_dev,
 
 #ifdef RKNPU_RCDL_MODULE
 		/*
-		 * rcdl: this build does not create domains
-		 * (rknpu_iommu_switch_domain), so one that is not there never
-		 * will be: say so now, not after waiting for the jobs on the
-		 * current one.
+		 * rcdl: an id that is no domain's never will be one: say so
+		 * now, not after waiting for the jobs on the current one.
 		 */
-		if (domain_id < 0 || domain_id >= RKNPU_MAX_IOMMU_DOMAIN_NUM ||
-		    !rknpu_dev->iommu_domains[domain_id]) {
+		if (domain_id < 0 || domain_id >= RKNPU_MAX_IOMMU_DOMAIN_NUM) {
 			mutex_unlock(&rknpu_dev->domain_lock);
-			return -EOPNOTSUPP;
+			return -EINVAL;
 		}
 #endif
 
@@ -613,8 +687,23 @@ void rknpu_iommu_free_domains(struct rknpu_device *rknpu_dev)
 		if (domain == NULL)
 			continue;
 
+#ifndef RKNPU_RCDL_MODULE
 		iommu_detach_device(domain, rknpu_dev->dev);
+#endif
+		/*
+		 * rcdl: no detach. The device is in domain 0 by now (the switch
+		 * above), and detaching a domain it is not in is a kernel
+		 * warning and nothing else.
+		 */
 		iommu_domain_free(domain);
+#ifdef RKNPU_RCDL_MODULE
+		if (rcdl_own[i].cookie) { /* rcdl: its allocator, with it */
+			put_iova_domain(&rcdl_own[i].cookie->iovad);
+			kfree(rcdl_own[i].cookie);
+		}
+		rcdl_own[i].domain = NULL;
+		rcdl_own[i].cookie = NULL;
+#endif
 
 		rknpu_dev->iommu_domains[i] = NULL;
 	}

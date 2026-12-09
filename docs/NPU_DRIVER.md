@@ -101,6 +101,58 @@ Every change is marked `rcdl:` in the source.
     ranges; after hundreds of small buffers there was no room for a large one
     until a reboot. When `alloc_iova()` finds nothing, the module now calls
     `alloc_iova_fast()` (which flushes the cache) and tries again.
+11. **Address spaces of its own making.** The NPU addresses 4 GB at a time,
+    and the driver keeps up to 16 address spaces (IOMMU domains), switching to
+    a job's before it runs: how a model whose weights exceed 4 GB runs on one
+    board. The vendor's code makes a new one with two kernel functions a module
+    cannot call (`iommu_get_dma_cookie`, `iommu_setup_dma_ops`: not exported).
+    The module makes an unmanaged domain instead, with an IOVA allocator of its
+    own, and maps that domain's objects through the driver's own allocation
+    path, never through the DMA API. Such a domain takes non-contiguous objects
+    only (what RCDL's runtime and librknnrt allocate with an IOMMU). The log
+    line the vendor's code writes at every switch (two a token, for a model in
+    two address spaces) is a debug message here.
+12. **Imported dma-bufs go to address space 0.** The exporter maps an imported
+    buffer through the DMA API, into whichever address space the NPU was left
+    in by the last job, while the driver counts the object as space 0's and
+    unmaps it there. The module puts the NPU in space 0 for the import.
+13. **Submits that are refused, not run into the ground.** A submit whose task
+    buffer has no kernel mapping was a NULL dereference in the kernel (it still
+    is in the vendor driver); one whose task index lies past the buffer read
+    whatever lay behind it; one into an address space id out of range slept,
+    uninterruptibly, three times its timeout and then counted that space's
+    users below zero. All three return `EINVAL` at once.
+14. **The timeout check counts from when the NPU got the job**, and reads the
+    running job under the lock the interrupt takes to replace it. Counted from
+    the job's creation, as the vendor's is, a job that had queued behind others
+    was reset as soon as it started. A blocking job found timed out is left to
+    its submitter, whom the reset wakes: the vendor's code queued its cleanup
+    work, which is only initialised for non-blocking jobs.
+15. **More care in the hand-over.**
+    - The module refuses to take the NPU while a program has the kernel
+      driver's device node open (the script checked this from user space
+      only; a file opened between the check and the release is still not
+      caught: load the module when nothing uses the NPU).
+    - The hold on the power domains also enables the NPU's supplies
+      (`rknpu`, `mem`) first, as both drivers do.
+    - If the hold cannot be taken at unload, the NPU is neither powered down
+      nor given back: it is left without a driver until a reboot, instead of
+      letting the kernel's driver probe over domains that are off.
+16. **No power-down without a rate to come back to.** When the module found no
+    working clock rate at load (the kernel's driver was not running the NPU,
+    or its clock was not found), it keeps the NPU powered, as with
+    `stay_on=1`: a power-up it could not finish is the state the first job
+    took a board down in.
+17. **The probe's error path** powers off without waiting for the IOMMU (the
+    wait can only time out inside a probe, and what followed it left the
+    regulator and clocks on), and gives the IOMMU group's reference back.
+18. **System sleep.** The system's sleep turns the NPU's power domains off
+    and on again by itself, late, without the driver's power-off and power-on.
+    So the suspend lowers the clock as before any power-down, and the resume
+    sets the read margin and the clock again as at any power-up. Without the
+    first, the power-domain code's own register accesses in the NPU took the
+    kernel down while the domains came back (the vendor's devfreq did it in a
+    runtime-suspend callback, which is empty here).
 
 ## Building
 
@@ -230,6 +282,14 @@ DVFS code; rknpu-rcdl does the same in its own power-on and power-off
   module can only take over at run time.
 - **No NPU SRAM, no traffic counters** for RK3588 (the vendor's offsets are
   unverified; SRAM needs a device tree change).
+- **System sleep was tried on one board.** On the RK3588S board the module
+  went through suspend-to-idle and suspend-to-RAM (woken by the RTC) with the
+  NPU's results unchanged afterwards; on the RK3588 board only the suspend
+  and resume of the devices was run (the kernel's `pm_test`), not a real
+  sleep. Try it on your board where a power cycle is cheap.
+- **Address spaces the module makes take non-contiguous objects only**, and
+  no SRAM or NBUF caches (change 11). An imported dma-buf always belongs to
+  address space 0.
 
 ## Troubleshooting
 
@@ -237,7 +297,9 @@ DVFS code; rknpu-rcdl does the same in its own power-on and power-off
 |---|---|
 | `insmod: ... Invalid module format` or `disagrees about version of symbol` | Built against another kernel. Rebuild against the running kernel's headers (`vermagic`, modversions CRCs). |
 | `not loaded (... keeps the NPU powered ...)`, `reboot first` in dmesg | The kernel's driver was bound again after a `back` (or a job is still running). Reboot, then `take`. |
-| `something has the NPU's DRM node open` | Stop the program using the NPU (`sudo fuser /dev/dri/*`). |
+| `something has the NPU's DRM node open`, or `a program has the NPU's device node open: not taken` in dmesg | Stop the program using the NPU (`sudo fuser /dev/dri/*`). |
+| `no working clock rate known: the NPU stays powered` | The kernel's driver was not running the NPU when the module loaded. It works, without power-down; to have power-down, load the module after a boot in which the kernel's driver had the NPU. |
+| `power domains not held ...: the NPU is left without a driver` at unload | The module could not keep the domains on for the give-back and did not attempt it. Reboot to get the kernel's driver back. |
 | `iommu still enabled` every 3 s and the NPU never suspends | A runtime-PM reference was leaked to the device (an older build, or a take from a busy driver). Reboot. |
 | `rcdl: ... below the ... uV it ran at: clock left at 200000000 Hz` | The supply voltage dropped below the working point; the NPU is kept at the safe 200 MHz. Check the regulator. |
 | The board stops responding during a test | The panic settings reboot it after an oops or RCU stall; a bus hang without either needs a power cycle. Read `journalctl -k -b -1 | grep rcdl`. |
@@ -259,6 +321,13 @@ source, built against each kernel).
   librknnrt): the same results as under the vendor driver.
 - No kernel warning, oops, NPU timeout or reset; after `back`, the vendor
   driver's outputs were unchanged.
+- A model split over two address spaces (the second made by the module): the
+  same outputs, bit for bit, as in one address space and as under the vendor
+  driver, on both boards; a model of 4.2 GB of weights, which one address
+  space cannot hold, on the RK3588S board.
+- System sleep on the RK3588S board: three suspends to idle and two to RAM
+  with the module loaded, the NPU's outputs unchanged after each, with one
+  and with two address spaces.
 
 ## Licence
 

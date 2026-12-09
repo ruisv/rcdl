@@ -716,10 +716,39 @@ static void rknpu_job_timeout_clean(struct rknpu_device *rknpu_dev,
 	for (i = 0; i < rknpu_dev->config->num_irqs; i++) {
 		if (core_mask & rknpu_core_mask(i)) {
 			subcore_data = &rknpu_dev->subcore_datas[i];
+#ifdef RKNPU_RCDL_MODULE
+			{
+				/*
+				 * rcdl: the running job, read under the lock
+				 * the interrupt takes to replace it, and its
+				 * age counted from when the NPU got it. The
+				 * vendor's count from the job's creation also
+				 * ran while it waited behind other jobs, and
+				 * a job that had queued long was reset as
+				 * soon as it started.
+				 */
+				ktime_t since = 0;
+
+				spin_lock_irqsave(&rknpu_dev->irq_lock, flags);
+				job = subcore_data->job;
+				if (job)
+					since = job->hw_commit_time ?
+							job->hw_commit_time :
+							job->timestamp;
+				spin_unlock_irqrestore(&rknpu_dev->irq_lock,
+						       flags);
+				if (job &&
+				    ktime_us_delta(ktime_get(), since) <
+					    (s64)job->args->timeout * 1000)
+					job = NULL;
+			}
+			if (job) {
+#else
 			job = subcore_data->job;
 			if (job &&
 			    ktime_us_delta(ktime_get(), job->timestamp) >=
 				    (s64)job->args->timeout * 1000) {
+#endif
 				rknpu_soft_reset(rknpu_dev);
 
 				spin_lock_irqsave(&rknpu_dev->irq_lock, flags);
@@ -728,7 +757,20 @@ static void rknpu_job_timeout_clean(struct rknpu_device *rknpu_dev,
 						       flags);
 
 				do {
+#ifdef RKNPU_RCDL_MODULE
+					/*
+					 * rcdl: only a job nobody waits for is
+					 * cleaned up here. A blocking one is
+					 * its submitter's, who is woken by the
+					 * reset and cleans it up (its work
+					 * item was never initialised: queueing
+					 * it was a crash, and a second free).
+					 */
+					if (job->flags & RKNPU_JOB_ASYNC)
+						schedule_work(&job->cleanup_work);
+#else
 					schedule_work(&job->cleanup_work);
+#endif
 
 					spin_lock_irqsave(&rknpu_dev->irq_lock,
 							  flags);

@@ -30,6 +30,16 @@
 
 #define RKNPU_GEM_ALLOC_FROM_PAGES 1
 
+/*
+ * rcdl: an object of a domain this module made takes the driver's own IOVA
+ * allocator (the path RKNPU_MEM_IOMMU_LIMIT_IOVA_ALIGNMENT selects): the
+ * other path is the DMA API's, which maps into the device's DMA domain and
+ * knows nothing of that one (rknpu_iommu.c).
+ */
+#define RKNPU_OBJ_IOVA_ALIGNED(obj)                                           \
+	(!((obj)->flags & RKNPU_MEM_IOMMU_LIMIT_IOVA_ALIGNMENT) &&            \
+	 !rknpu_iommu_own_domain((obj)->iommu_domain_id))
+
 #if RKNPU_GEM_ALLOC_FROM_PAGES
 static int rknpu_gem_get_pages(struct rknpu_gem_object *rknpu_obj)
 {
@@ -38,8 +48,7 @@ static int rknpu_gem_get_pages(struct rknpu_gem_object *rknpu_obj)
 	dma_addr_t dma_addr = 0;
 	dma_addr_t phys = 0;
 	int ret = -EINVAL, i = 0;
-	bool iova_aligned =
-		!(rknpu_obj->flags & RKNPU_MEM_IOMMU_LIMIT_IOVA_ALIGNMENT);
+	bool iova_aligned = RKNPU_OBJ_IOVA_ALIGNED(rknpu_obj);
 
 	rknpu_obj->pages = drm_gem_get_pages(&rknpu_obj->base);
 	if (IS_ERR(rknpu_obj->pages)) {
@@ -116,8 +125,7 @@ put_pages:
 static void rknpu_gem_put_pages(struct rknpu_gem_object *rknpu_obj)
 {
 	struct drm_device *drm = rknpu_obj->base.dev;
-	bool iova_aligned =
-		!(rknpu_obj->flags & RKNPU_MEM_IOMMU_LIMIT_IOVA_ALIGNMENT);
+	bool iova_aligned = RKNPU_OBJ_IOVA_ALIGNED(rknpu_obj);
 
 	if (rknpu_obj->flags & RKNPU_MEM_KERNEL_MAPPING) {
 		vunmap(rknpu_obj->kv_addr);
@@ -480,8 +488,7 @@ static int rknpu_gem_alloc_buf_with_cache(struct rknpu_gem_object *rknpu_obj,
 	phys_addr_t cache_start = 0;
 	unsigned long cache_offset = 0;
 	unsigned long cache_size = 0;
-	bool iova_aligned =
-		!(rknpu_obj->flags & RKNPU_MEM_IOMMU_LIMIT_IOVA_ALIGNMENT);
+	bool iova_aligned = RKNPU_OBJ_IOVA_ALIGNED(rknpu_obj);
 
 	switch (cache_type) {
 	case RKNPU_CACHE_SRAM:
@@ -507,7 +514,7 @@ static int rknpu_gem_alloc_buf_with_cache(struct rknpu_gem_object *rknpu_obj,
 		return -EINVAL;
 	}
 
-	cookie = (void *)domain->iova_cookie;
+	cookie = rknpu_iommu_cookie(domain);
 	iovad = &cookie->iovad;
 	rknpu_obj->iova_size = iova_align(iovad, cache_size + rknpu_obj->size);
 	rknpu_obj->iova_start = rknpu_iommu_dma_alloc_iova(
@@ -625,7 +632,7 @@ cache_unmap:
 	iommu_unmap(domain, rknpu_obj->iova_start, cache_size);
 
 free_iova:
-	rknpu_iommu_dma_free_iova((void *)domain->iova_cookie,
+	rknpu_iommu_dma_free_iova(rknpu_iommu_cookie(domain),
 				  rknpu_obj->iova_start, rknpu_obj->iova_size,
 				  iova_aligned);
 
@@ -639,8 +646,7 @@ static void rknpu_gem_free_buf_with_cache(struct rknpu_gem_object *rknpu_obj,
 	struct rknpu_device *rknpu_dev = drm->dev_private;
 	struct iommu_domain *domain = NULL;
 	unsigned long cache_size = 0;
-	bool iova_aligned =
-		!(rknpu_obj->flags & RKNPU_MEM_IOMMU_LIMIT_IOVA_ALIGNMENT);
+	bool iova_aligned = RKNPU_OBJ_IOVA_ALIGNED(rknpu_obj);
 
 	switch (cache_type) {
 	case RKNPU_CACHE_SRAM:
@@ -660,7 +666,7 @@ static void rknpu_gem_free_buf_with_cache(struct rknpu_gem_object *rknpu_obj,
 		if (rknpu_obj->size > 0)
 			iommu_unmap(domain, rknpu_obj->iova_start + cache_size,
 				    rknpu_obj->size);
-		rknpu_iommu_dma_free_iova((void *)domain->iova_cookie,
+		rknpu_iommu_dma_free_iova(rknpu_iommu_cookie(domain),
 					  rknpu_obj->iova_start,
 					  rknpu_obj->iova_size, iova_aligned);
 	}
@@ -716,6 +722,23 @@ rknpu_gem_object_create(struct drm_device *drm, unsigned int flags,
 
 	/* set memory type and cache attribute from user side. */
 	rknpu_obj->flags = flags;
+
+#ifdef RKNPU_RCDL_MODULE
+	/*
+	 * rcdl: in a domain this module made, only what its own allocator
+	 * maps: pages, not contiguous memory from the DMA API, and not the
+	 * SRAM / NBUF caches (they are mapped for domain 0).
+	 */
+	if (rknpu_iommu_own_domain(iommu_domain_id) &&
+	    (!(flags & RKNPU_MEM_NON_CONTIGUOUS) ||
+	     (flags & (RKNPU_MEM_TRY_ALLOC_SRAM | RKNPU_MEM_TRY_ALLOC_NBUF)))) {
+		LOG_DEV_ERROR(rknpu_dev->dev,
+			      "iommu domain %d takes non-contiguous objects only\n",
+			      iommu_domain_id);
+		ret = -EINVAL;
+		goto gem_release;
+	}
+#endif
 
 	if (IS_ENABLED(CONFIG_ROCKCHIP_RKNPU_SRAM) &&
 	    (flags & RKNPU_MEM_TRY_ALLOC_SRAM) && rknpu_dev->sram_size > 0) {
@@ -1398,7 +1421,26 @@ int rknpu_gem_mmap(struct file *filp, struct vm_area_struct *vma)
 struct drm_gem_object *rknpu_gem_prime_import(struct drm_device *dev,
 					      struct dma_buf *dma_buf)
 {
+#ifdef RKNPU_RCDL_MODULE
+	/*
+	 * rcdl: the exporter maps the buffer through the DMA API, into the
+	 * domain the NPU is in at that moment, and the object counts as
+	 * domain 0's (it is unmapped there). So the NPU is put in domain 0
+	 * for the import: left where the last job ran, the mapping went into
+	 * that job's domain, and into no allocator at all for a domain this
+	 * module made.
+	 */
+	struct rknpu_device *rknpu_dev = dev->dev_private;
+	struct drm_gem_object *obj;
+
+	if (rknpu_iommu_domain_get_and_switch(rknpu_dev, 0))
+		return ERR_PTR(-EBUSY);
+	obj = drm_gem_prime_import_dev(dev, dma_buf, dev->dev);
+	rknpu_iommu_domain_put(rknpu_dev);
+	return obj;
+#else
 	return drm_gem_prime_import_dev(dev, dma_buf, dev->dev);
+#endif
 }
 #endif
 

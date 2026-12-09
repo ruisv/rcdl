@@ -31,6 +31,21 @@ struct rknpu_iommu_dma_cookie {
 	struct iova_domain iovad;
 };
 
+#ifdef RKNPU_RCDL_MODULE
+/*
+ * rcdl: the IOVA allocator of a domain: the kernel's own for the device's
+ * DMA domain (domain 0), this module's for a domain it made
+ * (rknpu_iommu_switch_domain), which the DMA API knows nothing of.
+ */
+struct rknpu_iommu_dma_cookie *rknpu_iommu_cookie(struct iommu_domain *domain);
+/* A domain this module made: its objects are mapped by the module's allocator only. */
+bool rknpu_iommu_own_domain(int domain_id);
+#else
+#define rknpu_iommu_cookie(domain) \
+	((struct rknpu_iommu_dma_cookie *)(domain)->iova_cookie)
+#define rknpu_iommu_own_domain(domain_id) false
+#endif
+
 dma_addr_t rknpu_iommu_dma_alloc_iova(struct iommu_domain *domain, size_t size,
 				      u64 dma_limit, struct device *dev,
 				      bool size_aligned);

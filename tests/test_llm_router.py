@@ -155,7 +155,7 @@ def test_a_conversation_stays_on_its_board(boards):
 
 
 def test_new_conversations_spread_and_run_at_once(boards):
-    url, (a, b) = boards(("a", 0.3), ("b", 0.3))
+    url, (a, b) = boards(("a", 0.6), ("b", 0.6))
     out = []
     ts = [threading.Thread(target=lambda i=i: out.append(_reply(url, [{"role": "user", "content": str(i)}])))
           for i in range(2)]
@@ -165,7 +165,7 @@ def test_new_conversations_spread_and_run_at_once(boards):
     for t in ts:
         t.join()
     assert sorted(o.split(":")[0] for o in out) == ["a", "b"]
-    assert time.monotonic() - t0 < 0.55  # side by side, not one after the other
+    assert time.monotonic() - t0 < 1.1  # side by side (0.6 s), not one after the other (1.2 s)
     assert a.peak == 1 and b.peak == 1
 
 

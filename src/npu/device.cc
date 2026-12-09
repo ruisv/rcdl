@@ -233,8 +233,8 @@ Buffer::Buffer(const Device& dev, size_t size, uint32_t flags, uint32_t core_mas
             std::to_string(g_npu_bytes.load() >> 20) + " MB in " + std::to_string(g_npu_buffers.load()) +
             " buffers held already" +
             (dev.domain() ? "; address space " + std::to_string(dev.domain()) +
-                                ": the NPU driver must create address spaces on demand, which the board's own "
-                                "driver does and RCDL's driver module does not"
+                                ": the NPU driver must create address spaces on demand (the board's own "
+                                "driver does, and RCDL's driver module from 0.5.1 on)"
                           : std::string()) +
             ")");
   domain_ = dev.domain();

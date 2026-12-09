@@ -78,6 +78,38 @@ NPU。在瑞芯微的 BSP 内核上，这个驱动是瑞芯微的 `rknpu`（GPL-
     走这条）调用 `alloc_iova()`，它不会刷新内核里已释放区间的缓存；分配过几百个小缓冲区之后，
     大缓冲区就再也分配不到，直到重启。现在 `alloc_iova()` 找不到空间时，模块会调用会刷新缓存
     的 `alloc_iova_fast()` 再试一次。
+11. **自己创建的地址空间。** NPU 一次寻址 4 GB，驱动最多保留 16 个地址空间（IOMMU 域），在任务
+    运行前切到它所属的那个：权重超过 4 GB 的模型就是这样在一块板上运行的。厂商代码新建地址空间时
+    要调用两个模块调用不到的内核函数（`iommu_get_dma_cookie`、`iommu_setup_dma_ops`，没有导出）。
+    本模块改为创建一个非托管的域，配上模块自己的 IOVA 分配器，这个域里的对象只走驱动自己的分配
+    路径、不经过 DMA API。这样的域只接受非连续的对象（有 IOMMU 时 RCDL 的运行时和 librknnrt 分配的
+    都是这种）。厂商代码每次切换都打一行日志（模型放在两个地址空间时每个 token 两行），这里改成了
+    调试信息。
+12. **导入的 dma-buf 进地址空间 0。** 导出方经 DMA API 映射导入的缓冲，映射到 NPU 当时所在的地址
+    空间——也就是上一个任务留下的那个——而驱动把这个对象算作地址空间 0 的，也在那里解除映射。模块
+    在导入前先让 NPU 回到地址空间 0。
+13. **该拒绝的提交直接拒绝。** 任务缓冲没有内核映射的提交，原先是内核里的空指针解引用（厂商驱动
+    现在仍是）；任务下标超出缓冲的，会读到缓冲后面的内存；地址空间编号越界的，会不可中断地等满
+    三倍超时，再把那个地址空间的使用计数减成负数。现在三种都立即返回 `EINVAL`。
+14. **超时从 NPU 拿到任务时算起**，并且在中断更换任务所用的那把锁下读取正在运行的任务。厂商从任务
+    创建时算起，排在别的任务后面等了很久的任务一开始运行就会被复位。发现超时的阻塞任务留给它的
+    提交者处理（复位会唤醒它）：厂商代码把它的清理工作项排进队列，而这个工作项只为非阻塞任务
+    初始化过。
+15. **交接时更谨慎。**
+    - 有程序打开着内核驱动的设备节点时，模块拒绝接管（原先只有脚本在用户态检查；检查与释放之间
+      新打开的文件仍然防不住：请在没有程序使用 NPU 时加载模块）。
+    - 保持电源域时，先把 NPU 的供电（`rknpu`、`mem`）也打开，与两个驱动的做法一致。
+    - 卸载时如果保持不住电源域，就既不给 NPU 下电也不交还：NPU 留在没有驱动的状态直到重启，而
+      不是让内核驱动在电源域关着的情况下 probe。
+16. **没有可恢复的时钟频率就不下电。** 加载时没有得到工作频率（当时内核驱动没有在运行 NPU，或找
+    不到它的时钟）的话，模块让 NPU 保持上电，等同于 `stay_on=1`：一次完成不了的上电，正是第一个
+    任务让板子崩溃的那种状态。
+17. **probe 的出错路径**下电时不再等 IOMMU（在 probe 里这个等待只会超时，超时之后的处理会让稳压器
+    和时钟一直开着），并归还 IOMMU 组的引用。
+18. **系统休眠。** 系统休眠会在后期自己把 NPU 的电源域关掉再打开，不经过驱动的下电和上电。所以
+    挂起时像任何一次下电前那样先降时钟，唤醒时像任何一次上电那样重新写读裕量、重设时钟。少了前
+    一步，电源域恢复时电源域代码自己对 NPU 寄存器的访问就会让内核崩溃（厂商的 devfreq 是在
+    runtime-suspend 回调里做这件事的，而那个回调在这里是空的）。
 
 ## 编译
 
@@ -182,6 +214,11 @@ sudo cat /sys/kernel/debug/pm_genpd/pm_genpd_summary | grep ^npu   # npu、nputo
   或温度调频。
 - **还不是开机时的驱动。** 在 rknpu 编进内核的系统上，模块只能在运行中接管。
 - **没有 NPU SRAM，没有流量计数**（RK3588 上厂商的偏移未经核实；SRAM 需要改设备树）。
+- **系统休眠只在一块板上实测过。** 在 RK3588S 板上，模块经历了 suspend-to-idle 和 suspend-to-RAM
+  （由 RTC 唤醒），之后 NPU 的结果不变；在 RK3588 板上只跑了设备的挂起与恢复（内核的 `pm_test`），
+  没有真正休眠。请先在断电重启代价不大的地方在你的板子上试一次。
+- **模块自己创建的地址空间只接受非连续的对象**，也不支持 SRAM / NBUF 缓存（改动 11）。导入的
+  dma-buf 始终属于地址空间 0。
 
 ## 排错
 
@@ -189,7 +226,9 @@ sudo cat /sys/kernel/debug/pm_genpd/pm_genpd_summary | grep ^npu   # npu、nputo
 |---|---|
 | `insmod: ... Invalid module format` 或 `disagrees about version of symbol` | 对着别的内核编的。用正在运行的内核的头文件重编（`vermagic`、modversions 的 CRC）。 |
 | `not loaded (... keeps the NPU powered ...)`，dmesg 里有 `reboot first` | `back` 之后内核驱动又绑定过（或还有任务在跑）。重启后再 `take`。 |
-| `something has the NPU's DRM node open` | 先停掉正在用 NPU 的程序（`sudo fuser /dev/dri/*`）。 |
+| `something has the NPU's DRM node open`，或 dmesg 里有 `a program has the NPU's device node open: not taken` | 先停掉正在用 NPU 的程序（`sudo fuser /dev/dri/*`）。 |
+| `no working clock rate known: the NPU stays powered` | 加载模块时内核驱动没有在运行 NPU。能用，只是不下电；想要下电，请在内核驱动持有 NPU 的那次开机里加载模块。 |
+| 卸载时出现 `power domains not held ...: the NPU is left without a driver` | 模块没能在交还期间保持电源域，于是没有交还。重启即可恢复内核驱动。 |
 | 每 3 秒一条 `iommu still enabled`，NPU 一直不休眠 | 设备上泄漏了一个 runtime-PM 引用（旧版本构建，或者从忙碌的驱动手里接管）。重启。 |
 | `rcdl: ... below the ... uV it ran at: clock left at 200000000 Hz` | 供电电压掉到了工作点以下；NPU 被保持在安全的 200 MHz。检查稳压器。 |
 | 测试中板子没了响应 | 出 oops 或 RCU stall 时，panic 设置会让它重启；两者都没有的总线挂死需要断电重启。看 `journalctl -k -b -1 | grep rcdl`。 |
@@ -206,6 +245,10 @@ sudo cat /sys/kernel/debug/pm_genpd/pm_genpd_summary | grep ^npu   # npu、nputo
 - 在 rknpu-rcdl 下跑 RCDL 的测试集，两种运行时（RCDL 自己的和 librknnrt）都与厂商驱动下结果
   相同。
 - 没有内核 WARNING、oops、NPU 超时或复位；`back` 之后厂商驱动的输出不变。
+- 拆到两个地址空间的模型（第二个由模块创建）：输出与单地址空间、与厂商驱动下逐位相同，两块板都是；
+  权重 4.2 GB、一个地址空间放不下的模型在 RK3588S 板上运行。
+- RK3588S 板上的系统休眠：加载模块后 3 次 suspend-to-idle、2 次 suspend-to-RAM，每次醒来 NPU 的
+  输出都不变，单地址空间和双地址空间都测了。
 
 ## 许可证
 

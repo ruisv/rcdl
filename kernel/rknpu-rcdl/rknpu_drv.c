@@ -1080,6 +1080,8 @@ out:
 	return ret;
 }
 
+static bool rcdl_in_probe; /* rcdl: rknpu_power_off() is the probe's error path's */
+
 static int rknpu_power_off(struct rknpu_device *rknpu_dev)
 {
 	struct device *dev = rknpu_dev->dev;
@@ -1105,7 +1107,17 @@ static int rknpu_power_off(struct rknpu_device *rknpu_dev)
 		 * If pm runtime framework can handle this issue in the future, remove
 		 * this.
 		 */
-		ret = readx_poll_timeout(rockchip_iommu_is_enabled, dev, val,
+		/*
+		 * rcdl: not in a probe. There the driver core holds the IOMMU
+		 * awake until the probe returns, so the wait can only time
+		 * out, and what follows a timeout takes the device again and
+		 * leaves the regulator and clocks on behind a probe that
+		 * failed. The module holds the power domains on around its
+		 * probe (rcdl_swap.c), so the IOMMU's own suspend, after the
+		 * probe, still finds its registers.
+		 */
+		ret = rcdl_in_probe ? 0 :
+		      readx_poll_timeout(rockchip_iommu_is_enabled, dev, val,
 					 !val, NPU_MMU_DISABLED_POLL_PERIOD_US,
 					 NPU_MMU_DISABLED_POLL_TIMEOUT_US);
 		if (ret) {
@@ -1316,7 +1328,7 @@ static int rknpu_get_invalid_core_mask(struct device *dev)
 	return (int)invalid_core_mask;
 }
 
-static int rknpu_probe(struct platform_device *pdev)
+static int rknpu_probe_device(struct platform_device *pdev)
 {
 	struct resource *res = NULL;
 	struct rknpu_device *rknpu_dev = NULL;
@@ -1588,6 +1600,17 @@ static int rknpu_probe(struct platform_device *pdev)
 
 	rknpu_debugger_init(rknpu_dev);
 	rknpu_init_timer(rknpu_dev);
+	/*
+	 * rcdl: with no working rate to set again (the built-in driver was not
+	 * running the NPU when the module loaded, or its clock was not found),
+	 * a power-up after a power-down would leave the clock as the firmware
+	 * found it: the state the first job took a board down in. Then the NPU
+	 * is not powered down at all.
+	 */
+	if (!stay_on && !rcdl_hz) {
+		dev_warn(dev, "rcdl: no working clock rate known: the NPU stays powered\n");
+		stay_on = true;
+	}
 	if (!stay_on)
 		rknpu_power_put_delay(rknpu_dev);
 
@@ -1600,7 +1623,9 @@ err_devfreq_remove:
 #ifndef FPGA_PLATFORM
 	rknpu_devfreq_remove(rknpu_dev);
 #endif
+	rcdl_in_probe = true;
 	rknpu_power_off(rknpu_dev); /* rcdl: it was on */
+	rcdl_in_probe = false;
 
 err_detach_domains:
 	/* rcdl: the domains' virtual devices left attached keep the next driver from attaching its own */
@@ -1621,6 +1646,22 @@ err_remove_drv: __maybe_unused; /* rcdl: only the fence's error path still jumps
 	misc_deregister(&(rknpu_dev->miscdev));
 #endif
 
+	return ret;
+}
+
+/* rcdl: a probe that failed gives the IOMMU group back (the vendor's kept its reference) */
+static int rknpu_probe(struct platform_device *pdev)
+{
+	int ret = rknpu_probe_device(pdev);
+
+	if (ret) {
+		struct rknpu_device *rknpu_dev = platform_get_drvdata(pdev);
+
+		if (rknpu_dev && rknpu_dev->iommu_en && rknpu_dev->iommu_group) {
+			iommu_group_put(rknpu_dev->iommu_group);
+			rknpu_dev->iommu_group = NULL;
+		}
+	}
 	return ret;
 }
 
@@ -1698,16 +1739,37 @@ static int rknpu_suspend(struct device *dev)
 
 	rknpu_power_get(rknpu_dev);
 
+	/*
+	 * rcdl: the system's sleep turns the NPU's power domains off and on
+	 * again by itself, late, without rknpu_power_off / _on. So the clock
+	 * is lowered here as before any power-down (rcdl_opp.c): at its
+	 * working rate it comes from a PLL that is not set up again when the
+	 * domain returns, and the power-domain code's own register accesses
+	 * in the NPU then took the kernel down (seen with the suspend's late
+	 * phases alone, pm_test=platform). The vendor's devfreq did this in
+	 * the runtime-suspend callback the next line calls; here that is
+	 * empty.
+	 */
+	rcdl_opp_power_down(dev);
+
 	return pm_runtime_force_suspend(dev);
 }
 
 static int rknpu_resume(struct device *dev)
 {
 	struct rknpu_device *rknpu_dev = dev_get_drvdata(dev);
+	int ret = pm_runtime_force_resume(dev);
+
+	/*
+	 * rcdl: the domains were off and are on again: the read margin and
+	 * the clock, as at any power-up (the suspend lowered the clock, so
+	 * setting it back reaches the firmware).
+	 */
+	rcdl_opp_powered_up(dev);
 
 	rknpu_power_put_delay(rknpu_dev);
 
-	return pm_runtime_force_resume(dev);
+	return ret;
 }
 #endif
 

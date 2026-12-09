@@ -26,6 +26,9 @@
 #include <linux/slab.h>
 #include <linux/string.h>
 
+#include <drm/drm_device.h>
+#include <drm/drm_file.h>
+
 static bool take = true;
 module_param(take, bool, 0444);
 MODULE_PARM_DESC(take,
@@ -34,8 +37,12 @@ MODULE_PARM_DESC(take,
 
 static const char *const rcdl_domain_names[] = { "npu0", "npu1", "npu2" };
 
+/* The NPU's supplies, as both drivers name them: on before the domains, as the drivers do. */
+static const char *const rcdl_supply_names[] = { "rknpu", "mem" };
+
 struct rcdl_hold {
 	struct device anchor;
+	struct regulator *supply[ARRAY_SIZE(rcdl_supply_names)];
 	struct device *pd[ARRAY_SIZE(rcdl_domain_names)];
 };
 
@@ -57,10 +64,16 @@ static void rcdl_hold_off(struct rcdl_hold *h)
 		pm_runtime_put_sync(h->pd[i]);
 		dev_pm_domain_detach(h->pd[i], true);
 	}
+	for (i = ARRAY_SIZE(h->supply) - 1; i >= 0; i--) {
+		if (!h->supply[i])
+			continue;
+		regulator_disable(h->supply[i]);
+		regulator_put(h->supply[i]);
+	}
 	put_device(&h->anchor);
 }
 
-static struct rcdl_hold *rcdl_hold_on(struct device_node *np)
+static struct rcdl_hold *rcdl_hold_on(struct device *npu)
 {
 	struct rcdl_hold *h = kzalloc(sizeof(*h), GFP_KERNEL);
 	int i, ret;
@@ -69,10 +82,33 @@ static struct rcdl_hold *rcdl_hold_on(struct device_node *np)
 		return ERR_PTR(-ENOMEM);
 	device_initialize(&h->anchor);
 	h->anchor.release = rcdl_hold_release;
-	h->anchor.of_node = np;
+	h->anchor.of_node = npu->of_node;
 	ret = dev_set_name(&h->anchor, "rcdl-npu-hold");
 	if (ret)
 		goto fail;
+	/*
+	 * The supplies first: on a board whose NPU rail really switches off,
+	 * domains turned on over a dead rail hold nothing. (A supply the
+	 * device tree does not name is not an error: neither driver needs it.)
+	 */
+	for (i = 0; i < ARRAY_SIZE(rcdl_supply_names); i++) {
+		struct regulator *r =
+			regulator_get_optional(npu, rcdl_supply_names[i]);
+
+		if (IS_ERR(r)) {
+			if (PTR_ERR(r) == -EPROBE_DEFER) {
+				ret = -EPROBE_DEFER;
+				goto fail;
+			}
+			continue;
+		}
+		ret = regulator_enable(r);
+		if (ret) {
+			regulator_put(r);
+			goto fail;
+		}
+		h->supply[i] = r;
+	}
 	for (i = 0; i < ARRAY_SIZE(rcdl_domain_names); i++) {
 		struct device *pd =
 			dev_pm_domain_attach_by_name(&h->anchor, rcdl_domain_names[i]);
@@ -150,6 +186,25 @@ static void rcdl_keep_clock(struct device *dev)
 	clk_put(clk);
 }
 
+/*
+ * A file open on the built-in driver's DRM node. Releasing the driver frees
+ * what that file's next ioctl, or its close, would use. (The script checks
+ * too, from user space; this is the check an insmod by hand gets. Between it
+ * and the release a file can still be opened: load the module when nothing
+ * uses the NPU.)
+ */
+static int rcdl_node_open(struct device *child, void *data)
+{
+	struct drm_minor *minor;
+
+	if (!child->class || strcmp(child->class->name, "drm"))
+		return 0;
+	minor = dev_get_drvdata(child);
+	if (minor && minor->dev && atomic_read(&minor->dev->open_count) > 0)
+		return 1;
+	return 0;
+}
+
 static struct platform_device *rcdl_find_npu(const struct platform_driver *drv)
 {
 	const struct of_device_id *id;
@@ -181,7 +236,7 @@ int rcdl_swap_in(struct platform_driver *drv)
 	if (!rcdl_npu)
 		return platform_driver_register(drv);
 	dev = &rcdl_npu->dev;
-	h = rcdl_hold_on(dev->of_node);
+	h = rcdl_hold_on(dev);
 	if (IS_ERR(h)) {
 		dev_err(dev, "rcdl: power domains not held (%ld), not loading\n",
 			PTR_ERR(h));
@@ -214,6 +269,11 @@ int rcdl_swap_in(struct platform_driver *drv)
 			if (!pm_runtime_suspended(dev)) {
 				dev_err(dev, "rcdl: %s keeps the NPU powered (bound again after a give-back?): not taken; reboot first\n",
 					dev->driver->name);
+				ret = -EBUSY;
+				goto out;
+			}
+			if (device_for_each_child(dev, NULL, rcdl_node_open)) {
+				dev_err(dev, "rcdl: a program has the NPU's device node open: not taken; close it first\n");
 				ret = -EBUSY;
 				goto out;
 			}
@@ -255,18 +315,27 @@ void rcdl_swap_out(struct platform_driver *drv)
 	struct device *dev = rcdl_npu ? &rcdl_npu->dev : NULL;
 	struct rcdl_hold *h = NULL;
 
-	if (dev && rcdl_took && dev->driver && dev->driver == &drv->driver)
-		rcdl_power_down(dev); /* (not inside the release below) */
+	/*
+	 * The hold first. Without it nothing keeps the domains on once this
+	 * driver has let go, and the built-in's probe would wake the IOMMU
+	 * over domains that are off (the abort this file is about). So then
+	 * the NPU is not powered down (this driver's own references keep the
+	 * domains on through its release) and not given back: it is left
+	 * without a driver, and a reboot brings the built-in back.
+	 */
 	if (dev) {
-		h = rcdl_hold_on(dev->of_node);
+		h = rcdl_hold_on(dev);
 		if (IS_ERR(h))
-			dev_err(dev, "rcdl: power domains not held (%ld)\n",
+			dev_err(dev, "rcdl: power domains not held (%ld): the NPU is left without a driver, reboot to get it back\n",
 				PTR_ERR(h));
 	}
+	if (dev && !IS_ERR(h) && rcdl_took && dev->driver &&
+	    dev->driver == &drv->driver)
+		rcdl_power_down(dev); /* (not inside the release below) */
 	platform_driver_unregister(drv);
 	if (!dev)
 		return;
-	if (rcdl_took) {
+	if (rcdl_took && !IS_ERR(h)) {
 		driver_set_override(dev, &rcdl_npu->driver_override, "", 0);
 		dev_info(dev, "rcdl: given back (%d), bound to %s\n",
 			 device_attach(dev),

@@ -8,6 +8,36 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- **The NPU kernel driver module makes address spaces of its own.** The NPU addresses 4 GB at a
+  time and the driver switches address spaces between jobs. The vendor's code makes a new one with
+  two kernel functions that are not exported to modules, so this module could not (in 0.5.0,
+  `LoadOptions::address_space_split` worked with the board's own driver only). It now makes an
+  unmanaged IOMMU domain with an IOVA allocator of its own, and maps that domain's objects through
+  the driver's own allocation path. A model split over two address spaces gives, on both boards,
+  the bits it gives in one and under the vendor driver, at the same speed; a switch no longer
+  writes a log line.
+- **`docs/NPU_DRIVER.md` completed**: changes 11 to 18, limitations, troubleshooting and what was
+  validated.
+
+### Fixed
+- **The NPU kernel driver module: a kernel crash around system sleep.** The system's sleep turns
+  the NPU's power domains off and on by itself, and the module did not lower the clock first as it
+  does before a power-down: the kernel failed while the domains came back (the board did not wake,
+  or rebooted). The suspend now lowers the clock, and the resume sets the read margin and the clock
+  again. Measured on the RK3588S board: three suspends to idle and two to RAM with the module
+  loaded, the NPU's results unchanged after each.
+- **The NPU kernel driver module: the rest of the review.** An imported dma-buf goes to address
+  space 0 in the kernel (it was mapped wherever the last job left the NPU); the timeout counts from
+  when the NPU got the job and reads the running job under its lock, and a blocking job found timed
+  out is no longer cleaned up twice; the module refuses to take the NPU while a program has the
+  kernel driver's device node open; the hold over a hand-over keeps the NPU's supplies on with the
+  domains; when the hold cannot be taken at unload the NPU is not given back (it stays without a
+  driver until a reboot); with no working clock rate known at load the NPU is not powered down;
+  the probe's error path powers off without the wait for the IOMMU that could only time out, and
+  gives the IOMMU group's reference back; unloading no longer detaches domains the device is not
+  in (a kernel warning).
+
 ## [0.5.0] - 2026-12-08
 
 ### Added
