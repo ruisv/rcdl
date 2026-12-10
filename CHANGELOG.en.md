@@ -8,6 +8,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-10
+
 ### Added
 - **ROS 2: segmentation, pose, depth, tracking and classification nodes.** `segmenter`, `pose_estimator`, `depth_estimator`, `tracker`, `classifier` (C++ components). Frames go from their dma-buf through RGA straight into the NPU's input; results are standard messages (`vision_msgs` detections and classifications, `sensor_msgs/Image` masks and depth), poses a new `rcdl_msgs/PoseDetectionArray`. Board tests compare every frame with the library's Python API: the same boxes, joints, tracks, classes and mask pixels, a bit-identical depth map. The segmenter assembles masks only while somebody subscribes to them, and gives boxes alone otherwise.
 - **ROS 2: a V4L2 camera node, `camera`.** The camera's capture buffers are exported as dma-bufs (`VIDIOC_EXPBUF`) and published as the frames themselves: nothing is copied for NV12, NV21, BGR, RGB and grey; MJPEG is decoded by the hardware JPEG decoder into a dma-buf; YUYV is converted to NV12 by the CPU. A frame's stamp is the driver's capture time. Tested with the kernel's virtual test camera (vivid) in every format but MJPEG, with the same picture in each.

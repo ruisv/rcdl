@@ -6,6 +6,8 @@ RCDL 的所有重要变更都记录在这里。格式遵循 [Keep a Changelog](h
 
 ## [未发布]
 
+## [0.6.0] - 2026-12-10
+
 ### 新增
 - **ROS 2：分割、姿态、深度、跟踪、分类节点。**`segmenter`、`pose_estimator`、`depth_estimator`、`tracker`、`classifier`（C++ 组件）。帧从 dma-buf 经 RGA 直接进 NPU 的输入；结果用标准消息（`vision_msgs` 的检测与分类，`sensor_msgs/Image` 的掩码与深度），姿态用新消息 `rcdl_msgs/PoseDetectionArray`。板上测试逐帧对比库的 Python 接口：框、关节点、轨迹、类别、掩码像素都相同，深度图逐位相同。分割节点只在有人订阅掩码时才组装掩码，否则只出框。
 - **ROS 2：V4L2 相机节点 `camera`。**相机的采集缓冲经 `VIDIOC_EXPBUF` 导出为 dma-buf，直接作为帧发出：NV12、NV21、BGR、RGB、灰度不拷贝；MJPEG 由硬件 JPEG 解码器解进 dma-buf；YUYV 由 CPU 转成 NV12。帧的时间戳是驱动记录的采集时刻。用内核的虚拟测试相机（vivid）测过 MJPEG 以外的各格式，各格式取出的画面一致。
