@@ -6,6 +6,33 @@ RCDL 的所有重要变更都记录在这里。格式遵循 [Keep a Changelog](h
 
 ## [未发布]
 
+## [0.7.0] - 2026-12-10
+
+### 新增
+- **ROS 2：所有节点都是受管（生命周期）节点。**C++ 与 Python 节点都实现 configure / activate / deactivate / cleanup / shutdown：configure 读参数、加载模型（或打开相机、文件），activate 开始收帧，deactivate 停止，cleanup 释放模型与设备。默认 `autostart:=true`，启动时自己转到 active，与以前的用法相同；`autostart:=false` 时等生命周期管理器或 `ros2 lifecycle set`。`vision.launch.py` 也有 `autostart` 参数。
+- **ROS 2：更多任务节点。**`semantic_segmenter`（逐像素类别，mono8）、`obb_detector`（旋转框，角度在 `bbox.center.theta`）、`face_detector`（RetinaFace 的框与五点；给身份模型和一个放照片的图库目录时认出人名）、`text_reader`（PP-OCR：检测 → 按四边形裁剪摆正 → 可选方向分类 → 识别，新消息 `rcdl_msgs/TextLineArray`）、`stereo_matcher`（双目视差，给焦距和基线时出深度）；`detector` / `segmenter` 新增 `decoder:=detr`（RF-DETR、RF-DETR-Seg）。板上测试逐帧对比库的结果，全部相同。
+- **ROS 2：JPEG 传输。**`video_encoder codec:=jpeg` 在标准的 `image/compressed` 话题上发 JPEG（rviz、rqt_image_view、Foxglove 能直接看），`video_decoder` 也收这个话题，解出来仍是 dma-buf 帧。
+- **ROS 2：多路流。**`streams.launch.py`：N 路视频各自解码、检测（每路一个进程，检测分散到 NPU 的三个核上）；`benchmark.py --streams N` 测它。RK3588 板上四路 1080p、YOLO11n 合计 155.8 帧/秒，与不经 ROS 的同类流水线（每路一个解码器 + `DetectionPipeline`，159.3）相当；库的异步流水线 `AsyncVideoDetectionPipeline` 是 169.3。
+- **ROS 2：基准测试更新**（`docs/ROS2.zh.md`）：新的几条链路（语义分割、旋转框、人脸、RF-DETR）、多路流、拆成多个进程（与一个进程相同：54.5 对 54.7 帧/秒）；峰值搜索越界后再折半两次。另做了 30 分钟的压力测试：旁边反复启动并杀掉拿着帧不还、或中途崩溃的订阅者，发布端一直每秒 30 帧，内存与描述符数不变。
+- **ROS 2：双目的 `stereo.launch.py`；所有模型节点的 `npu_core` 参数。**
+- **ROS 2 Lyrical。**三个包在 RoboStack 的 ROS 2 Lyrical 上编译、测试通过，conda 包 `ros-lyrical-rcdl-*` 与 Jazzy 的同时发布。
+- **用 apt 装的 ROS 2。**说明里新增从源码编译 RCDL 与这三个包的做法（Ubuntu 24.04 + packages.ros.org 的 Jazzy，全部用系统的编译器与库），板上测试在这样的环境里通过。
+
+### 修复
+- **视频解码器：MJPEG 一帧也解不出来。**`VideoDecoder` 的 MJPEG 模式把字节流交给 MPP 的码流解析器，而 MPP 只在“一个包一张完整图、输出缓冲事先给定”的任务方式下解 JPEG，所以从来没有输出（`video_source` 播放 `.mjpeg` 文件、`decode_video` 都受影响，文档却写着支持）。现在 MJPEG 的字节流先按 JPEG 的段结构切成整张图（EXIF 里缩略图的标记不会误切），每张交给 `JpegDecoder`；帧的 pts 是这张图第一个字节送进来时给的 pts。`JpegDecoder::decode` 新增带 pts 的重载。Python 的 `decode_video` 也认 `.mjpeg` / `.mjpg` 扩展名了。
+- **ROS 2：节点被重映射到另一个节点的普通图像话题时收不到图。**`transport:=auto` 时，节点按未重映射的话题名去查有没有普通图像的发布者，重映射后（例如 `-r image:=/cam/image_raw`）查不到，就一直不订阅。现在按重映射后的名字查。
+- **ROS 2：组件容器在帧已经流动时可能装不上后面的组件。**`component_container_mt` 里一个模型节点满负荷时，它的帧订阅一直就绪却取不走，多线程执行器空转，容器的加载服务得不到处理（实测：4 路流的第二路一直装不上）。launch 文件现在用隔离式容器（见“变更”），并把帧的来源放在最后装；`streams.launch.py` 每路一个容器。
+
+### 变更
+- **ROS 2：launch 文件改用隔离式容器**（每个节点自己的执行器和线程；Jazzy 的 `component_container_isolated`，Lyrical 的 `component_container --isolated`）。多线程容器里，帧已就绪而模型节点还在忙时执行器空转，实测检测链路每秒 39 帧，隔离式容器里 54 帧（RK3588S 板）。`RCDL_ROS_CONTAINER=single|multi` 可换用别的容器。
+- ROS 2：节点在 ROS 关闭时（Ctrl-C）把生命周期走到 `finalized`，Lyrical 不再在每个节点退出时警告 “LifecycleNode is not shut down”。
+- ROS 2：`rcdl_transport` 的 `FramePublisher` / `FrameSubscriber` 接受任意节点（`rclcpp::node_interfaces::NodeInterfaces`：普通节点、生命周期节点都行）；原来接受 `rclcpp::Node*` 的构造函数保留。
+- ROS 2：三个包的 CMake 改用目标链接（`rclcpp::rclcpp`、`${msgs_TARGETS}`），不再用 Lyrical 已去掉的 `ament_target_dependencies`。
+- ROS 2：`audio_capture.py` 新增 `wait_for`：播放录音前等这些节点进入 active（`voice.launch.py` 用它等 chat 节点加载完模型，否则录音里的第一个请求可能落空）。
+- ROS 2：`benchmark.py` 新增语义分割、旋转框、人脸、RF-DETR 几张图。
+- ROS 2：`vision.launch.py` 的 `task` 新增 `semantic`、`obb`、`face`、`text`；`overlay` 把旋转框画成包住它的正框。
+- `rcdl/rcdl.h` 现在包含全部任务的头文件（新加 DETR、双目、RTMO、框 + 分数检测、Kokoro、音频标签、说话人、视频跟踪）。
+
 ## [0.6.0] - 2026-12-10
 
 ### 新增

@@ -8,6 +8,33 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-10
+
+### Added
+- **ROS 2: every node is a managed (lifecycle) node.** The C++ and the Python nodes implement configure / activate / deactivate / cleanup / shutdown: configure reads the parameters and loads the model (or opens the camera, the file), activate starts taking frames, deactivate stops, cleanup lets go of the model and the device. With `autostart:=true` (the default) a node moves itself to active as it starts, as before; with `autostart:=false` it waits for a lifecycle manager or `ros2 lifecycle set`. `vision.launch.py` takes `autostart` too.
+- **ROS 2: more task nodes.** `semantic_segmenter` (a class per pixel, mono8), `obb_detector` (rotated boxes, the angle in `bbox.center.theta`), `face_detector` (RetinaFace's boxes and five landmarks; with an identity model and a directory of photos, people's names), `text_reader` (PP-OCR: detect, cut out and turn upright, optionally turn over, read; a new message `rcdl_msgs/TextLineArray`), `stereo_matcher` (disparity from a stereo pair, depth with a focal length and a baseline); `detector` and `segmenter` take `decoder:=detr` (RF-DETR, RF-DETR-Seg). The board tests compare every frame with the library's own results: all the same.
+- **ROS 2: JPEG transport.** `video_encoder codec:=jpeg` publishes JPEG images on the standard `image/compressed` topic (rviz, rqt_image_view and Foxglove show it as it is); `video_decoder` takes that topic too, and gives dma-buf frames again.
+- **ROS 2: several streams.** `streams.launch.py`: N videos, each decoded and detected on (a process a stream, the detectors spread over the NPU's three cores); `benchmark.py --streams N` measures it. Four 1080p streams with YOLO11n on an RK3588 board: 155.8 frames a second together, as the same kind of pipeline without ROS does (a decoder and a `DetectionPipeline` per stream: 159.3); the library's `AsyncVideoDetectionPipeline` does 169.3.
+- **ROS 2: the benchmarks updated** (`docs/ROS2.md`): the new graphs (semantic segmentation, oriented boxes, faces, RF-DETR), several streams, a graph split into processes (as fast as in one: 54.5 against 54.7 frames a second); the search for the peak halves its step twice once it overshoots. A 30-minute stress run, too: with subscribers that hold every frame or crash started and killed over and over beside it, the publisher kept 30 frames a second, its memory and descriptors unchanged.
+- **ROS 2: `stereo.launch.py` for a stereo pair; an `npu_core` parameter on every model node.**
+- **ROS 2 Lyrical.** The three packages build and pass their tests on RoboStack's ROS 2 Lyrical; conda packages `ros-lyrical-rcdl-*` are published beside Jazzy's.
+- **A ROS 2 from apt.** The guide now says how to build RCDL and the three packages from source against Ubuntu 24.04's Jazzy from packages.ros.org, with the system's compiler and libraries throughout; the board tests pass there.
+
+### Fixed
+- **Video decoder: MJPEG decoded not a single frame.** `VideoDecoder`'s MJPEG mode handed the byte stream to MPP's stream parser, and MPP decodes JPEG only one whole image a packet with the output buffer given in advance, so nothing ever came out (`video_source` with an `.mjpeg` file and `decode_video` too, though the docs listed MJPEG). An MJPEG byte stream is now cut into whole images by the JPEG segment structure (an EXIF thumbnail's markers are not taken for the image's), and each goes through `JpegDecoder`; a frame's pts is the one fed with its image's first byte. `JpegDecoder::decode` has an overload with a pts. Python's `decode_video` knows the `.mjpeg` / `.mjpg` extensions.
+- **ROS 2: a node remapped onto another node's plain image topic got no images.** With `transport:=auto` a node looked for plain-image publishers under the topic's name before remapping, so after a remap (`-r image:=/cam/image_raw`) it found none and never subscribed. It looks under the remapped name now.
+- **ROS 2: a component container could fail to load further components once frames flowed.** In `component_container_mt`, with a model node at full load, its frame subscription stays ready but cannot be taken, the multi-threaded executor spins, and the container's load service goes unserved (measured: the second of four streams never loaded). The launch files now use isolated containers (see Changed) and load the frame source last; `streams.launch.py` gives every stream its own container.
+
+### Changed
+- **ROS 2: the launch files use isolated containers** (each node an executor and a thread of its own: Jazzy's `component_container_isolated`, Lyrical's `component_container --isolated`). In a multi-threaded container the executor spins on a frame that is ready while its model node is still busy: a detection graph measured 39 frames a second there, 54 isolated (RK3588S board). `RCDL_ROS_CONTAINER=single|multi` picks another kind.
+- ROS 2: when ROS shuts down (Ctrl-C) a node takes its lifecycle to `finalized`; Lyrical no longer warns "LifecycleNode is not shut down" as each node exits.
+- ROS 2: `rcdl_transport`'s `FramePublisher` and `FrameSubscriber` take any node (`rclcpp::node_interfaces::NodeInterfaces`: a plain node or a lifecycle node); the constructors taking `rclcpp::Node*` stay.
+- ROS 2: the three packages' CMake links targets (`rclcpp::rclcpp`, `${msgs_TARGETS}`) instead of `ament_target_dependencies`, which Lyrical has dropped.
+- ROS 2: `audio_capture.py` takes `wait_for`: nodes to be active before a recording plays (`voice.launch.py` waits for the chat node's model to load; otherwise the recording's first request could go unanswered).
+- ROS 2: `benchmark.py` has graphs for semantic segmentation, oriented boxes, faces and RF-DETR.
+- ROS 2: `vision.launch.py` takes `task:=semantic`, `obb`, `face` and `text`; `overlay` draws a rotated box as the upright rectangle around it.
+- `rcdl/rcdl.h` includes every task's header (DETR, stereo, RTMO, box-and-score detection, Kokoro, audio tagging, speaker and video tracking were missing).
+
 ## [0.6.0] - 2026-12-10
 
 ### Added
