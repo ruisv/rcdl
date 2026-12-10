@@ -10,6 +10,7 @@
 #include "rclcpp/rclcpp.hpp"
 #include "rcdl_msgs/msg/frame_ref.hpp"
 #include "rcdl_transport/frame.hpp"
+#include "rcdl_transport/node.hpp"
 #include "sensor_msgs/msg/image.hpp"
 
 namespace rcdl_transport {
@@ -36,6 +37,9 @@ class FrameSubscriber {
     kRcdl,   ///< only `<topic>/rcdl`
     kPlain,  ///< only the plain image topic (a copy, as any ROS subscriber gets)
   };
+  /// `node`: any node (`*this` in an rclcpp::Node or an rclcpp_lifecycle::LifecycleNode).
+  FrameSubscriber(NodeInterfaces node, const std::string& topic, const rclcpp::QoS& qos, Callback callback,
+                  Mode mode = Mode::kAuto, rclcpp::CallbackGroup::SharedPtr group = nullptr);
   FrameSubscriber(rclcpp::Node* node, const std::string& topic, const rclcpp::QoS& qos, Callback callback,
                   Mode mode = Mode::kAuto, rclcpp::CallbackGroup::SharedPtr group = nullptr);
   ~FrameSubscriber();
@@ -50,8 +54,9 @@ class FrameSubscriber {
   struct Source;
   void onRef(rcdl_msgs::msg::FrameRef::ConstSharedPtr ref);
   void choose();
-  rclcpp::Node* node_;
+  NodeInterfaces node_;
   std::string topic_;
+  std::string ref_name_, plain_name_;  // the two topics' names after remapping
   rclcpp::QoS qos_;
   Callback callback_;
   Mode mode_;

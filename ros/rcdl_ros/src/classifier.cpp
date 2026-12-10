@@ -12,8 +12,8 @@
 //   apply_softmax (bool, true)        false for a model with the softmax inside (yolo26n-cls)
 //   crop_ratio (double, 0.875)        the centre crop's share of the frame's shorter side
 //   labels (string, "")               a text file of class names, one a line; empty: numbers
-//   model_input (string, "rgb888")    transport (string, "auto") report_period (double, 5.0)
-#include <chrono>
+//   model_input (string, "rgb888")    npu_core (int, -1) transport (string, "auto") report_period (double, 5.0)
+//   autostart (bool, true)
 #include <fstream>
 
 #include "common.hpp"
@@ -22,45 +22,44 @@
 
 namespace rcdl_ros {
 
-class Classifier : public rclcpp::Node {
+class Classifier : public ModelNode {
  public:
-  explicit Classifier(const rclcpp::NodeOptions& options) : Node("classifier", options), stats_(this) {
-    const std::string model = declare_parameter<std::string>("model", "");
-    if (model.empty()) throw std::runtime_error("classifier: set the parameter `model` to a classification model");
+  explicit Classifier(const rclcpp::NodeOptions& options)
+      : ModelNode("classifier", options, "a classification model") {
+    declare_parameter<int>("top_k", 5);
+    declare_parameter<bool>("apply_softmax", true);
+    declare_parameter<double>("crop_ratio", 0.875);
+    declare_parameter<std::string>("labels", "");
+    start();
+  }
+
+ private:
+  void load() override {
     rcdl::ClsConfig cfg;
-    cfg.top_k = int(declare_parameter<int>("top_k", 5));
-    cfg.apply_softmax = declare_parameter<bool>("apply_softmax", true);
+    cfg.top_k = int(get_parameter("top_k").as_int());
+    cfg.apply_softmax = get_parameter("apply_softmax").as_bool();
     rcdl::ClsPreproc pre;
-    pre.crop_ratio = float(declare_parameter<double>("crop_ratio", 0.875));
-    pre.model_input = modelInput(declare_parameter<std::string>("model_input", "rgb888"));
-    const std::string labels = declare_parameter<std::string>("labels", "");
+    pre.crop_ratio = float(get_parameter("crop_ratio").as_double());
+    pre.model_input = format();
+    names_.clear();
+    const std::string labels = get_parameter("labels").as_string();
     if (!labels.empty()) {
       std::ifstream f(labels);
       if (!f) throw std::runtime_error("classifier: cannot read " + labels);
       for (std::string line; std::getline(f, line);) names_.push_back(line);
     }
-    const auto mode = transportMode(declare_parameter<std::string>("transport", "auto"));
-    engine_ = std::make_unique<rcdl::Engine>(model);
-    task_ = std::make_unique<rcdl::Classifier>(*engine_, cfg, pre);
-    pub_ = create_publisher<vision_msgs::msg::Classification>("classification", rclcpp::QoS(10).reliable());
-    sub_ = std::make_unique<rcdl_transport::FrameSubscriber>(
-        this, "image", rclcpp::QoS(2).reliable(), [this](rcdl_transport::FramePtr f) { onFrame(std::move(f)); }, mode);
-    stats_.watch(sub_.get());
-    RCLCPP_INFO(get_logger(), "%s: input %dx%d, %d classes", model.c_str(), task_->inputWidth(), task_->inputHeight(),
-                task_->numClasses());
+    task_ = std::make_unique<rcdl::Classifier>(engine(), cfg, pre);
+    pub_ = publisher<vision_msgs::msg::Classification>("classification", rclcpp::QoS(10).reliable());
+    RCLCPP_INFO(get_logger(), "%s: input %dx%d, %d classes", modelPath().c_str(), task_->inputWidth(),
+                task_->inputHeight(), task_->numClasses());
+  }
+  void unload() override {
+    pub_.reset();
+    task_.reset();
   }
 
- private:
-  void onFrame(rcdl_transport::FramePtr frame) {
-    onFastCores();
-    const auto t0 = std::chrono::steady_clock::now();
-    std::vector<rcdl::ClsResult> found;
-    try {
-      found = task_->classify(frame->view);
-    } catch (const std::exception& e) {
-      RCLCPP_ERROR_THROTTLE(get_logger(), *get_clock(), 5000, "%s", e.what());
-      return;
-    }
+  bool process(rcdl_transport::FramePtr frame) override {
+    const std::vector<rcdl::ClsResult> found = task_->classify(frame->view);
     const std_msgs::msg::Header header = frame->header;
     frame.reset();
     auto out = std::make_unique<vision_msgs::msg::Classification>();
@@ -73,15 +72,12 @@ class Classifier : public rclcpp::Node {
       out->results.push_back(std::move(h));
     }
     pub_->publish(std::move(out));
-    stats_.add(t0, header.stamp);
+    return true;
   }
 
-  Stats stats_;
   std::vector<std::string> names_;
-  std::unique_ptr<rcdl::Engine> engine_;
   std::unique_ptr<rcdl::Classifier> task_;
   rclcpp::Publisher<vision_msgs::msg::Classification>::SharedPtr pub_;
-  std::unique_ptr<rcdl_transport::FrameSubscriber> sub_;
 };
 
 }  // namespace rcdl_ros

@@ -362,6 +362,56 @@ def test_jpeg_encode_decode_roundtrip():
         frame.release()
 
 
+def test_an_mjpeg_stream_decodes_through_the_video_decoder():
+    """MJPEG through VideoDecoder: a byte stream of JPEG images (a .mjpeg file, images off a
+    topic) fed in any chunks comes out a frame per image, each with the pts its first bytes
+    were fed with. (MPP decodes JPEG only one whole image a packet, with the output buffer
+    handed in: through its stream parser, as H.264 goes, a JPEG never came out at all.)"""
+    require_bindings("JpegEncoder", "VideoDecoder")
+    w, h = 640, 480
+    enc = rcdl.JpegEncoder(w, h, format="nv12", quality=85)
+    images = []
+    for k in range(6):
+        src = synthetic_nv12(w, h)
+        src[: h // 2, : w // 2] = 40 * k  # (each picture its own)
+        images.append(bytes(enc.encode(src)))
+    # An APP1 segment holding a thumbnail's markers, as an EXIF header does: not an image boundary.
+    app1 = b"\xff\xe1" + (2 + 8).to_bytes(2, "big") + b"\xff\xd8\x00\x01\xff\xd9\x00\x00"
+    images[2] = images[2][:2] + app1 + images[2][2:]
+    stream = b"junk" + b"".join(images)
+
+    for chunk in (len(stream), 1000, 7):
+        dec = rcdl.VideoDecoder(codec="mjpeg")
+        got, pts = [], 0
+        for off in range(0, len(stream), chunk):
+            assert dec.feed(stream[off:off + chunk], pts_us=pts)
+            pts += 1
+            while (f := dec.receive(0)) is not None:
+                got.append((f.width, f.height, f.pts_us, int(luma_of(f)[: h // 4, : w // 4].mean())))
+                f.release()
+        dec.feed_end_of_stream()
+        while (f := dec.receive(0)) is not None:
+            got.append((f.width, f.height, f.pts_us, 0))
+            f.release()
+        assert len(got) == len(images), (chunk, got)
+        assert all(g[0] >= w and g[1] >= h for g in got)
+        corners = [g[3] for g in got]
+        assert corners == sorted(corners) and corners[-1] - corners[0] > 150, corners
+        if chunk == len(stream):
+            assert all(g[2] == 0 for g in got)  # (all fed at once)
+        else:
+            offsets = np.cumsum([4] + [len(img) for img in images[:-1]])  # (after the junk)
+            starts = [int(o) // chunk for o in offsets]
+            assert [g[2] for g in got] == starts, ([g[2] for g in got], starts)
+
+    # The same as a file, through decode_video.
+    import tempfile
+    with tempfile.NamedTemporaryFile(suffix=".mjpeg") as f:
+        f.write(stream)
+        f.flush()
+        assert sum(1 for _ in rcdl.decode_video(f.name)) == len(images)
+
+
 def test_jpeg_quality_trades_size_for_fidelity():
     """A sanity check on the quality knob: lower q must produce a smaller file.
     A binding that silently drops `quality` passes every other test here."""

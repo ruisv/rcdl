@@ -1,16 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // rcdl_ros::VideoDecoder: a compressed video topic, decoded by the board's
-// hardware decoder, as frames. sensor_msgs/CompressedImage in on
-// `image/compressed_video` (format "h264" or "h265", as rcdl_ros::VideoEncoder
-// publishes it), frames out on `image`. With an encoder on one board and this
-// on another, frames cross the network compressed and are dma-buf frames again
-// on arrival.
+// hardware decoder, as frames. sensor_msgs/CompressedImage in, frames out on
+// `image`:
+//   image/compressed_video  format "h264" or "h265" (as rcdl_ros::VideoEncoder publishes it)
+//   image/compressed        JPEG images (format "jpeg", or image_transport's "bgr8; jpeg compressed bgr8")
+// With an encoder on one board and this on another, frames cross the network
+// compressed and are dma-buf frames again on arrival.
 //
 // Parameters:
-//   max_held (int, 4)  frame_id (string, "": the incoming header's)
+//   max_held (int, 4)  frame_id (string, "": the incoming header's)  autostart (bool, true)
 #include <mutex>
 
+#include "node.hpp"
 #include "rcdl/rcdl.h"
 #include "rcdl_transport/publisher.hpp"
 #include "rclcpp/rclcpp.hpp"
@@ -19,29 +21,52 @@
 
 namespace rcdl_ros {
 
-class VideoDecoder : public rclcpp::Node {
+class VideoDecoder : public ManagedNode {
  public:
-  explicit VideoDecoder(const rclcpp::NodeOptions& options) : Node("video_decoder", options) {
-    po_.max_held = std::size_t(std::max<int64_t>(1, declare_parameter<int>("max_held", 4)));
-    frame_id_ = declare_parameter<std::string>("frame_id", "");
-    pub_ = std::make_unique<rcdl_transport::FramePublisher>(this, "image", rclcpp::QoS(4).reliable(), po_);
-    sub_ = create_subscription<sensor_msgs::msg::CompressedImage>(
-        "image/compressed_video", rclcpp::QoS(30).reliable(),
-        [this](sensor_msgs::msg::CompressedImage::ConstSharedPtr m) { onPacket(*m); });
+  explicit VideoDecoder(const rclcpp::NodeOptions& options) : ManagedNode("video_decoder", options) {
+    declare_parameter<int>("max_held", 4);
+    declare_parameter<std::string>("frame_id", "");
+    start();
   }
 
  private:
+  void onConfigure() override {
+    po_.max_held = std::size_t(std::max<int64_t>(1, get_parameter("max_held").as_int()));
+    frame_id_ = get_parameter("frame_id").as_string();
+    pub_ = std::make_unique<rcdl_transport::FramePublisher>(*this, "image", rclcpp::QoS(4).reliable(), po_);
+  }
+  void onActivate() override {
+    auto on = [this](sensor_msgs::msg::CompressedImage::ConstSharedPtr m) { onPacket(*m); };
+    video_sub_ = create_subscription<sensor_msgs::msg::CompressedImage>("image/compressed_video",
+                                                                         rclcpp::QoS(30).reliable(), on);
+    jpeg_sub_ = create_subscription<sensor_msgs::msg::CompressedImage>("image/compressed", rclcpp::QoS(10).reliable(), on);
+  }
+  void onDeactivate() override {
+    video_sub_.reset();
+    jpeg_sub_.reset();
+  }
+  void onCleanup() override {
+    onDeactivate();
+    if (pub_) pub_->forget();
+    dec_.reset();
+    format_.clear();
+    pub_.reset();
+  }
+
   void onPacket(const sensor_msgs::msg::CompressedImage& m) {
     try {
-      if (!dec_ || m.format != format_) {
+      // (image_transport's compressed images say "bgr8; jpeg compressed bgr8"; a PNG is not for this decoder)
+      const std::string format = m.format.find("jpeg") != std::string::npos ? "mjpeg" : m.format;
+      if (!dec_ || format != format_) {
         rcdl::VideoDecConfig cfg;
-        if (!rcdl::codecFromExtension("x." + m.format, &cfg.codec)) {
-          RCLCPP_ERROR_THROTTLE(get_logger(), *get_clock(), 5000, "not a video format: %s", m.format.c_str());
+        if (!rcdl::codecFromExtension("x." + format, &cfg.codec)) {
+          RCLCPP_ERROR_THROTTLE(get_logger(), *get_clock(), 5000, "not a format the decoder takes: %s", m.format.c_str());
           return;
         }
         cfg.extra_buffers = int(po_.max_held) * 2 + 4;
+        if (pub_) pub_->forget();
         dec_ = std::make_unique<rcdl::VideoDecoder>(cfg);
-        format_ = m.format;
+        format_ = format;
       }
       const std::uint64_t pts = std::uint64_t(rclcpp::Time(m.header.stamp).nanoseconds() / 1000);
       for (int tries = 0; !dec_->feed(m.data.data(), m.data.size(), pts, 20) && tries < 50; ++tries) drain(m.header);
@@ -65,7 +90,7 @@ class VideoDecoder : public rclcpp::Node {
   std::string frame_id_, format_;
   std::unique_ptr<rcdl::VideoDecoder> dec_;
   std::unique_ptr<rcdl_transport::FramePublisher> pub_;
-  rclcpp::Subscription<sensor_msgs::msg::CompressedImage>::SharedPtr sub_;
+  rclcpp::Subscription<sensor_msgs::msg::CompressedImage>::SharedPtr video_sub_, jpeg_sub_;
 };
 
 }  // namespace rcdl_ros

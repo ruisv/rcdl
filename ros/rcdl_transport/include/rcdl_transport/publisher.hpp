@@ -7,6 +7,7 @@
 #include "rclcpp/rclcpp.hpp"
 #include "rcdl_msgs/msg/frame_ref.hpp"
 #include "rcdl_transport/frame.hpp"
+#include "rcdl_transport/node.hpp"
 #include "sensor_msgs/msg/image.hpp"
 
 namespace rcdl_transport {
@@ -32,6 +33,9 @@ class FramePublisher {
     /// Also offer the plain image topic.
     bool plain = true;
   };
+  /// `node`: any node (`*this` in an rclcpp::Node or an rclcpp_lifecycle::LifecycleNode).
+  FramePublisher(NodeInterfaces node, const std::string& topic, const rclcpp::QoS& qos);
+  FramePublisher(NodeInterfaces node, const std::string& topic, const rclcpp::QoS& qos, const Options& options);
   FramePublisher(rclcpp::Node* node, const std::string& topic, const rclcpp::QoS& qos);
   FramePublisher(rclcpp::Node* node, const std::string& topic, const rclcpp::QoS& qos, const Options& options);
   ~FramePublisher();
@@ -48,7 +52,8 @@ class FramePublisher {
   void forget();
 
  private:
-  rclcpp::Node* node_;
+  rclcpp::Logger logger_;
+  rclcpp::Clock::SharedPtr clock_;
   std::shared_ptr<detail::Server> server_;
   rclcpp::Publisher<rcdl_msgs::msg::FrameRef>::SharedPtr ref_pub_;
   rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr plain_pub_;

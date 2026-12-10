@@ -6,29 +6,40 @@ words in it). Text in on `say` (std_msgs/String); its sound out on `speech` (rcd
 
 Parameters:
   models (string, "models")   where the model files are (scripts/fetch_models.sh)
+  autostart (bool, true)      false: wait for a lifecycle manager (configure loads the models)
 """
 import time
 
 import rclpy
 from rclpy.executors import ExternalShutdownException
-from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy
 from std_msgs.msg import String
 
 import rcdl
 from rcdl_msgs.msg import Audio
 from rcdl_ros import audio
+from rcdl_ros.managed import ManagedNode
 
 
-class SpeechSynthesizer(Node):
+class SpeechSynthesizer(ManagedNode):
     def __init__(self):
         super().__init__("speech_synthesizer")
-        models = self.declare_parameter("models", "models").value
+        self.declare_parameter("models", "models")
+        self.qos = QoSProfile(depth=50, reliability=ReliabilityPolicy.RELIABLE)
+        self.start()
+
+    def configure(self):
+        models = self.get_parameter("models").value
         self.tts = rcdl.TextToSpeech.from_files(*audio.model_files(models, "tts"))
-        qos = QoSProfile(depth=50, reliability=ReliabilityPolicy.RELIABLE)
-        self.pub = self.create_publisher(Audio, "speech", qos)
-        self.create_subscription(String, "say", self.on_text, qos)
+        self.pub = self.create_publisher(Audio, "speech", self.qos)
         self.get_logger().info("ready")
+
+    def activate(self):
+        self.subscribe(String, "say", self.on_text, self.qos)
+
+    def cleanup(self):
+        self.tts = None
+        self.destroy_publisher(self.pub)
 
     def on_text(self, msg):
         if not msg.data.strip():

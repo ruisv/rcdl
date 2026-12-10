@@ -11,12 +11,14 @@
 //
 // Parameters:
 //   model (string)                 an instance segmentation model, .rnpu or .rknn
+//   decoder (string, "yolo")       yolo: YOLO -seg (letterboxed input, NMS); detr: RF-DETR-Seg (stretched, queries)
 //   score_threshold (double, 0.25) nms_threshold (double, 0.45)
 //   max_detections (int, 100)      at most 255 (the mask's values)
 //   mask_threshold (double, 0.5)   a pixel belongs to an instance above this
 //   masks (bool, true)             false: never compute masks
 //   labels (string, "coco")        coco | ids
-//   model_input (string, "rgb888") transport (string, "auto") report_period (double, 5.0)
+//   model_input (string, "rgb888") npu_core (int, -1) transport (string, "auto") report_period (double, 5.0)
+//   autostart (bool, true)
 #include <algorithm>
 #include <chrono>
 
@@ -26,47 +28,74 @@
 
 namespace rcdl_ros {
 
-class Segmenter : public rclcpp::Node {
+class Segmenter : public ModelNode {
  public:
-  explicit Segmenter(const rclcpp::NodeOptions& options) : Node("segmenter", options), stats_(this) {
-    const std::string model = declare_parameter<std::string>("model", "");
-    if (model.empty()) throw std::runtime_error("segmenter: set the parameter `model` to an instance segmentation model");
-    rcdl::InstanceSegConfig cfg;
-    cfg.conf_thresh = float(declare_parameter<double>("score_threshold", 0.25));
-    cfg.iou_thresh = float(declare_parameter<double>("nms_threshold", 0.45));
-    cfg.max_dets = int(std::clamp<int64_t>(declare_parameter<int>("max_detections", 100), 1, 255));
-    cfg.mask_thresh = float(declare_parameter<double>("mask_threshold", 0.5));
-    cfg.compute_masks = declare_parameter<bool>("masks", true);
-    cfg.full_frame_masks = false;  // (each mask over its own box: all that is ever set)
-    coco_ = declare_parameter<std::string>("labels", "coco") == "coco";
-    const auto format = modelInput(declare_parameter<std::string>("model_input", "rgb888"));
-    const auto mode = transportMode(declare_parameter<std::string>("transport", "auto"));
-    engine_ = std::make_unique<rcdl::Engine>(model);
-    input_ = std::make_unique<ModelInput>(*engine_, format);
-    task_ = std::make_unique<rcdl::InstanceSegmenter>(*engine_, cfg);
-    rcdl::InstanceSegConfig boxes = cfg;
-    boxes.compute_masks = false;
-    boxes_ = std::make_unique<rcdl::InstanceSegmenter>(*engine_, boxes);  // (the same boxes, no masks)
-    det_pub_ = create_publisher<vision_msgs::msg::Detection2DArray>("detections", rclcpp::QoS(10).reliable());
-    mask_pub_ = create_publisher<sensor_msgs::msg::Image>("mask", rclcpp::QoS(2).reliable());
-    sub_ = std::make_unique<rcdl_transport::FrameSubscriber>(
-        this, "image", rclcpp::QoS(2).reliable(), [this](rcdl_transport::FramePtr f) { onFrame(std::move(f)); }, mode);
-    stats_.watch(sub_.get());
-    RCLCPP_INFO(get_logger(), "%s: input %dx%d", model.c_str(), input_->width(), input_->height());
+  explicit Segmenter(const rclcpp::NodeOptions& options)
+      : ModelNode("segmenter", options, "an instance segmentation model") {
+    declare_parameter<std::string>("decoder", "yolo");
+    declare_parameter<double>("score_threshold", 0.25);
+    declare_parameter<double>("nms_threshold", 0.45);
+    declare_parameter<int>("max_detections", 100);
+    declare_parameter<double>("mask_threshold", 0.5);
+    declare_parameter<bool>("masks", true);
+    declare_parameter<std::string>("labels", "coco");
+    start();
   }
 
  private:
-  void onFrame(rcdl_transport::FramePtr frame) {
-    onFastCores();
-    const auto t0 = std::chrono::steady_clock::now();
+  void load() override {
+    const std::string decoder = get_parameter("decoder").as_string();
+    const float score = float(get_parameter("score_threshold").as_double());
+    const int max_dets = int(std::clamp<int64_t>(get_parameter("max_detections").as_int(), 1, 255));
+    masks_ = get_parameter("masks").as_bool();
+    coco_ = get_parameter("labels").as_string() == "coco";
+    if (decoder == "yolo") {
+      rcdl::InstanceSegConfig cfg;
+      cfg.conf_thresh = score;
+      cfg.iou_thresh = float(get_parameter("nms_threshold").as_double());
+      cfg.max_dets = max_dets;
+      cfg.mask_thresh = float(get_parameter("mask_threshold").as_double());
+      cfg.compute_masks = masks_;
+      cfg.full_frame_masks = false;  // (each mask over its own box: all that is ever set)
+      input_ = std::make_unique<ModelInput>(engine(), format());
+      task_ = std::make_unique<rcdl::InstanceSegmenter>(engine(), cfg);
+      rcdl::InstanceSegConfig boxes = cfg;
+      boxes.compute_masks = false;
+      boxes_ = std::make_unique<rcdl::InstanceSegmenter>(engine(), boxes);  // (the same boxes, no masks)
+      RCLCPP_INFO(get_logger(), "%s: input %dx%d", modelPath().c_str(), input_->width(), input_->height());
+    } else if (decoder == "detr") {
+      rcdl::DetrConfig cfg;
+      cfg.conf_thresh = score;
+      cfg.max_dets = max_dets;
+      stretch_ = std::make_unique<StretchInput>(engine(), format());
+      detr_ = std::make_unique<rcdl::DetrSegmenter>(engine(), cfg);
+      RCLCPP_INFO(get_logger(), "%s: input %dx%d, %d queries", modelPath().c_str(), stretch_->width(),
+                  stretch_->height(), detr_->numQueries());
+    } else {
+      throw std::runtime_error("decoder: yolo or detr, not " + decoder);
+    }
+    det_pub_ = publisher<vision_msgs::msg::Detection2DArray>("detections", rclcpp::QoS(10).reliable());
+    mask_pub_ = publisher<sensor_msgs::msg::Image>("mask", rclcpp::QoS(2).reliable());
+  }
+  void unload() override {
+    det_pub_.reset();
+    mask_pub_.reset();
+    task_.reset();
+    boxes_.reset();
+    detr_.reset();
+    input_.reset();
+    stretch_.reset();
+  }
+
+  bool process(rcdl_transport::FramePtr frame) override {
     std::vector<rcdl::InstanceMask> found;
     const int w = frame->view.width, h = frame->view.height;
-    const bool masks = task_->config().compute_masks && mask_pub_->get_subscription_count() > 0;
-    try {
+    const bool masks = masks_ && mask_pub_->get_subscription_count() > 0;
+    if (detr_) {
+      stretch_->run(frame->view);
+      found = detr_->postprocess(w, h);  // (RF-DETR's masks come with the queries: no cost to skip)
+    } else {
       found = (masks ? task_ : boxes_)->postprocess(input_->run(frame->view));
-    } catch (const std::exception& e) {
-      RCLCPP_ERROR_THROTTLE(get_logger(), *get_clock(), 5000, "%s", e.what());
-      return;
     }
     const std_msgs::msg::Header header = frame->header;
     frame.reset();  // (the buffer goes back to its publisher before anything else)
@@ -100,17 +129,16 @@ class Segmenter : public rclcpp::Node {
       mask_pub_->publish(std::move(img));
     }
     det_pub_->publish(std::move(dets));
-    stats_.add(t0, header.stamp);
+    return true;
   }
 
-  Stats stats_;
-  std::unique_ptr<rcdl::Engine> engine_;
   std::unique_ptr<ModelInput> input_;
+  std::unique_ptr<StretchInput> stretch_;
   std::unique_ptr<rcdl::InstanceSegmenter> task_, boxes_;
+  std::unique_ptr<rcdl::DetrSegmenter> detr_;
   rclcpp::Publisher<vision_msgs::msg::Detection2DArray>::SharedPtr det_pub_;
   rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr mask_pub_;
-  std::unique_ptr<rcdl_transport::FrameSubscriber> sub_;
-  bool coco_ = true;
+  bool masks_ = true, coco_ = true;
 };
 
 }  // namespace rcdl_ros

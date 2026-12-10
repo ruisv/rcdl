@@ -31,18 +31,29 @@ struct Remote {
 };
 }  // namespace
 
-FrameSubscriber::FrameSubscriber(rclcpp::Node* node, const std::string& topic, const rclcpp::QoS& qos,
+FrameSubscriber::FrameSubscriber(NodeInterfaces node, const std::string& topic, const rclcpp::QoS& qos,
                                  Callback callback, Mode mode, rclcpp::CallbackGroup::SharedPtr group)
-    : node_(node), topic_(topic), qos_(qos), callback_(std::move(callback)), mode_(mode), group_(std::move(group)) {
+    : node_(std::move(node)), topic_(topic), qos_(qos), callback_(std::move(callback)), mode_(mode),
+      group_(std::move(group)) {
+  // (by these names the graph is asked who publishes: a remapped topic is asked for by its new name)
+  ref_name_ = node_.get_node_topics_interface()->resolve_topic_name(topic_ + "/rcdl");
+  plain_name_ = node_.get_node_topics_interface()->resolve_topic_name(topic_);
   rclcpp::SubscriptionOptions so;
   so.callback_group = group_;
   if (mode_ != Mode::kPlain)
-    ref_sub_ = node_->create_subscription<rcdl_msgs::msg::FrameRef>(
-        topic_ + "/rcdl", qos_, [this](rcdl_msgs::msg::FrameRef::ConstSharedPtr ref) { onRef(std::move(ref)); }, so);
+    ref_sub_ = rclcpp::create_subscription<rcdl_msgs::msg::FrameRef>(
+        node_, topic_ + "/rcdl", qos_, [this](rcdl_msgs::msg::FrameRef::ConstSharedPtr ref) { onRef(std::move(ref)); },
+        so);
   if (mode_ == Mode::kPlain) remote_only_ = true;
   choose();
-  if (mode_ == Mode::kAuto) timer_ = node_->create_wall_timer(500ms, [this] { choose(); }, group_);
+  if (mode_ == Mode::kAuto)
+    timer_ = rclcpp::create_wall_timer(500ms, [this] { choose(); }, group_, node_.get_node_base_interface().get(),
+                                       node_.get_node_timers_interface().get());
 }
+
+FrameSubscriber::FrameSubscriber(rclcpp::Node* node, const std::string& topic, const rclcpp::QoS& qos,
+                                 Callback callback, Mode mode, rclcpp::CallbackGroup::SharedPtr group)
+    : FrameSubscriber(NodeInterfaces(*node), topic, qos, std::move(callback), mode, std::move(group)) {}
 
 FrameSubscriber::~FrameSubscriber() = default;
 
@@ -52,8 +63,8 @@ void FrameSubscriber::choose() {
   bool want_plain = mode_ == Mode::kPlain;
   if (mode_ == Mode::kAuto) {
     try {
-      want_plain =
-          remote_only_ || (node_->count_publishers(topic_ + "/rcdl") == 0 && node_->count_publishers(topic_) > 0);
+      const auto graph = node_.get_node_graph_interface();
+      want_plain = remote_only_ || (graph->count_publishers(ref_name_) == 0 && graph->count_publishers(plain_name_) > 0);
     } catch (const std::exception&) {
       return;  // (the node is shutting down: its graph can no longer be asked, and nothing is left to choose)
     }
@@ -61,8 +72,8 @@ void FrameSubscriber::choose() {
   if (want_plain && !plain_sub_) {
     rclcpp::SubscriptionOptions so;
     so.callback_group = group_;
-    plain_sub_ = node_->create_subscription<sensor_msgs::msg::Image>(
-        topic_, qos_,
+    plain_sub_ = rclcpp::create_subscription<sensor_msgs::msg::Image>(
+        node_, topic_, qos_,
         [this](sensor_msgs::msg::Image::ConstSharedPtr img) {
           if (FramePtr f = makeFrame(std::move(img))) {
             ++plain_;
@@ -103,7 +114,7 @@ void FrameSubscriber::onRef(rcdl_msgs::msg::FrameRef::ConstSharedPtr ref) {
           slot->client = detail::Client::connect(ref->endpoint, depth);
         } catch (const std::exception& e) {
           slot->failed = true;
-          RCLCPP_WARN(node_->get_logger(), "%s", e.what());
+          RCLCPP_WARN(node_.get_node_logging_interface()->get_logger(), "%s", e.what());
         }
       }
       ++missed_;  // (this frame was sent before the channel knew of this subscriber)

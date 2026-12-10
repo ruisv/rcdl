@@ -3,22 +3,25 @@
 [中文](ROS2.zh.md)
 
 RCDL's ROS 2 packages put the board's hardware behind ordinary ROS 2 nodes: cameras, the video
-decoder and encoder (MPP), the 2D accelerator (RGA) and the NPU, with nodes for detection,
-segmentation, pose, depth, tracking and classification, for speech, and for a language model.
+decoder and encoder (MPP), the 2D accelerator (RGA) and the NPU, with nodes for detection
+(YOLO, RF-DETR, oriented boxes), instance and semantic segmentation, pose, depth (one camera or a
+stereo pair), tracking, classification, faces and text, for speech, and for a language model.
 Between those nodes a frame is never copied. It stays in the dma-buf the camera or the decoder
 wrote it to, and every node that needs it is handed that same buffer: inside one process, and
 between processes on one board.
 
 - **Standard interfaces.** Detections are `vision_msgs/Detection2DArray`, classes
   `vision_msgs/Classification`, masks and depth `sensor_msgs/Image`. Every frame topic also exists
-  as a plain `sensor_msgs/Image`, so rviz, rosbag and any other node work unchanged.
+  as a plain `sensor_msgs/Image`, so rviz, rosbag and any other node work unchanged. Every node is
+  a managed (lifecycle) node.
 - **Zero-copy across processes too.** The usual zero-copy schemes for ROS 2 work only between
   nodes loaded into one process; here separate processes share the buffer as well.
-- **One install.** conda packages beside RoboStack's ROS 2 Jazzy; nothing changes in the system.
+- **One install.** conda packages beside RoboStack's ROS 2 Jazzy or Lyrical; nothing changes in
+  the system. With a ROS 2 installed from apt, build from source.
 
 **Contents:** [What it costs](#what-it-costs) · [Install](#install) · [Quick start](#quick-start) ·
-[The nodes](#the-nodes) · [Speech and the language model](#speech-and-the-language-model) ·
-[Benchmarks](#benchmarks) · [How frames travel](#how-frames-travel) · [Viewing frames](#viewing-frames) ·
+[The nodes](#the-nodes) · [Several streams](#several-streams) · [Speech and the language model](#speech-and-the-language-model) ·
+[Managed nodes (lifecycle)](#managed-nodes-lifecycle) · [Benchmarks](#benchmarks) · [How frames travel](#how-frames-travel) · [Viewing frames](#viewing-frames) ·
 [Across boards](#across-boards) · [Your own node in C++](#your-own-node-in-c) ·
 [Your own node in Python](#your-own-node-in-python) · [Tuning](#tuning) ·
 [Troubleshooting](#troubleshooting) · [Limits](#limits) · [Developing the packages](#developing-the-packages)
@@ -40,25 +43,29 @@ frame):
 A plain image costs more with every pixel; an RCDL frame costs the same at any size, because
 only a reference and a file descriptor move.
 
-A whole graph (H.264 1080p decoded, YOLO11n on every frame, as fast as it goes) does 46.8
-frames/s on the RK3588S board, as many as the library's own pipeline without ROS does on the
-same stream in one thread: ROS adds no cost. What each graph sustains, and its latency:
-[Benchmarks](#benchmarks).
+A whole graph (H.264 1080p decoded, YOLO11n on every frame, as fast as it goes) does 54 frames/s
+on the RK3588S board, more than the library's own pipeline without ROS does on the same stream
+in one thread (46.8): in ROS the decoding runs in a thread of its own, beside the model. What each
+graph sustains, and its latency: [Benchmarks](#benchmarks).
 
 ## Install
 
 RCDL's ROS 2 packages are conda packages that sit beside [RoboStack](https://robostack.github.io)'s
-ROS 2 Jazzy. On the board (Miniforge or any conda):
+ROS 2 Jazzy or Lyrical. On the board (Miniforge or any conda):
 
 ```bash
 conda create -n rcdl-ros -c https://mirrors.ruis.ai/conda -c robostack-jazzy -c conda-forge \
     python=3.12 ros-jazzy-rcdl ros-jazzy-ros-base rcdl
 conda activate rcdl-ros
+
+# or ROS 2 Lyrical Luth:
+conda create -n rcdl-ros-lyrical -c https://mirrors.ruis.ai/conda -c robostack-lyrical -c conda-forge \
+    python=3.12 ros-lyrical-rcdl ros-lyrical-ros-base rcdl
 ```
 
 | package | what it holds |
 |---|---|
-| `ros-jazzy-rcdl` | all of the three below |
+| `ros-jazzy-rcdl` (`ros-lyrical-rcdl`) | all of the three below |
 | `ros-jazzy-rcdl-msgs` | the `rcdl_msgs` messages |
 | `ros-jazzy-rcdl-transport` | `rcdl_transport`: frames between nodes without a copy (a C++ library) |
 | `ros-jazzy-rcdl-ros` | `rcdl_ros`: the nodes, the launch files, the Python side |
@@ -69,6 +76,35 @@ codecs for your user. Models come as for RCDL: `scripts/fetch_models.sh` or Hugg
 ([MODELS.md](MODELS.md)).
 
 To build the packages yourself, see [Developing the packages](#developing-the-packages).
+
+### With a ROS 2 from apt
+
+On Ubuntu 24.04 with ROS 2 Jazzy installed the usual way (packages.ros.org, `/opt/ros/jazzy`),
+build RCDL and the packages from source, with the system's compiler and libraries throughout: a
+conda package beside a system ROS would bring a second C++ runtime into the same process.
+
+```bash
+sudo apt install ros-jazzy-ros-base ros-jazzy-vision-msgs ros-jazzy-diagnostic-msgs \
+    ros-jazzy-rclcpp-components ros-jazzy-rclcpp-lifecycle python3-colcon-common-extensions \
+    python3-venv python3-dev libopencv-dev cmake ninja-build g++
+# the board image's librga and librockchip_mpp (and their headers) are used as they are
+
+git clone https://github.com/ruisv/rcdl.git && cd rcdl
+python3 -m venv --system-site-packages ~/rcdl-venv && ~/rcdl-venv/bin/pip install nanobind   # to build the Python module
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DPython_EXECUTABLE=$HOME/rcdl-venv/bin/python
+cmake --build build && cmake --install build --prefix $HOME/rcdl-prefix
+
+source /opt/ros/jazzy/setup.bash
+mkdir -p ~/ros_ws && ln -s $PWD/ros ~/ros_ws/src && cd ~/ros_ws
+colcon build --cmake-args -DCMAKE_PREFIX_PATH=$HOME/rcdl-prefix
+source install/setup.bash
+source ~/rcdl-venv/bin/activate          # (the Python nodes run in it: it sees the system's packages too)
+export LD_LIBRARY_PATH=$HOME/rcdl-prefix/lib:$LD_LIBRARY_PATH
+export PYTHONPATH=<the clone>/build:<the clone>/python:$PYTHONPATH
+```
+
+The Python nodes (speech, the language model) use that Python module; the chat node also needs
+`pip install tokenizers` in the venv.
 
 ## Quick start
 
@@ -112,11 +148,23 @@ ros2 launch rcdl_ros vision.launch.py task:=pose model:=models/yolov8n-pose_rk35
     camera:=/dev/video0 width:=1280 height:=720
 ```
 
-`task` is `detect`, `segment`, `pose`, `depth`, `track` or `classify`; the results go to
-`/detections` (and `/mask`), `/poses`, `/depth`, `/tracks` or `/classification`. `overlay:=true`
-draws the boxes onto the frames (`/overlay/image`), `separate:=true` gives each node its own
-process, and `extra:="key=value,..."` sets the task node's other parameters (for example
-`extra:="keypoint_decode=cell_relative_whole"` for a YOLO26 pose model).
+`task` is `detect`, `segment`, `pose`, `depth`, `track`, `classify`, `semantic`, `obb`, `face`
+or `text`; the results go to `/detections` (and `/mask`), `/poses`, `/depth`, `/tracks`,
+`/classification`, `/labels`, `/faces` or `/text`. `overlay:=true` draws the boxes onto the
+frames (`/overlay/image`), `separate:=true` gives each node its own process, and
+`extra:="key=value,..."` sets the task node's other parameters (for example
+`extra:="keypoint_decode=cell_relative_whole"` for a YOLO26 pose model, `extra:="decoder=detr"`
+for RF-DETR, or the recognizer for text:
+`extra:="recognition_model=models/ppocrv4_rec_rk3588.rnpu,dictionary=data/ppocr_keys_v1_6625.txt"`).
+
+**Several streams, a stereo pair:**
+
+```bash
+ros2 launch rcdl_ros streams.launch.py videos:=cam1.h264,cam2.h264,cam3.h264,cam4.h264 \
+    model:=models/yolo11n_rk3588.rnpu                  # /stream0/detections ... /stream3/detections
+ros2 launch rcdl_ros stereo.launch.py model:=models/las2_s_640x384_fp16.rnpu \
+    left:=/dev/video0 right:=/dev/video2 focal_px:=700.0 baseline:=0.12   # /disparity, /depth
+```
 
 **A voice assistant.** A wake word, one request, an answer spoken back, every model on the NPU:
 
@@ -149,22 +197,28 @@ decoder's own NV12 buffers.
 
 ### `video_decoder` (`rcdl_ros::VideoDecoder`)
 
-A compressed video topic through the hardware decoder: `sensor_msgs/CompressedImage` in on
-`image/compressed_video` (`format` `h264` or `h265`, as `video_encoder` publishes), frames out on
-`image`. Parameters: `max_held` (4), `frame_id` (the incoming one).
+Compressed pictures through the hardware decoder, as frames on `image`. `sensor_msgs/CompressedImage`
+in on `image/compressed_video` (`format` `h264` or `h265`, as `video_encoder` publishes) or on
+`image/compressed` (JPEG images: `format` `jpeg`, or image_transport's `bgr8; jpeg compressed
+bgr8`). Parameters: `max_held` (4), `frame_id` (the incoming one).
 
 ### `video_encoder` (`rcdl_ros::VideoEncoder`)
 
-Frames on `image` through the hardware encoder: `sensor_msgs/CompressedImage` on
-`image/compressed_video`, one access unit a message, and optionally a file.
+Frames on `image` through the hardware encoder, as `sensor_msgs/CompressedImage`, and optionally
+into a file:
+
+- `h264`, `h265`: on `image/compressed_video`, one access unit a message;
+- `jpeg`: on `image/compressed`, every frame a JPEG image. That is the topic of image_transport's
+  `compressed` transport, which rviz, `rqt_image_view`, Foxglove and web viewers read.
 
 | parameter | default | |
 |---|---|---|
-| `codec` | `h264` | or `h265` |
-| `bitrate_kbps` | 4000 | |
-| `fps` | 30 | what the rate control assumes |
-| `gop` | 0 | key-frame distance; 0: the encoder's default (two seconds) |
-| `output` | `""` | also write the stream to this file |
+| `codec` | `h264` | `h264`, `h265` or `jpeg` |
+| `bitrate_kbps` | 4000 | (video) |
+| `fps` | 30 | (video) what the rate control assumes |
+| `gop` | 0 | (video) key-frame distance; 0: the encoder's default (two seconds) |
+| `quality` | 80 | (JPEG) 1 to 100 |
+| `output` | `""` | also write the stream to this file (JPEG: the images one after another, an MJPEG file) |
 
 ### `detector` (`rcdl_ros::Detector`)
 
@@ -175,7 +229,8 @@ frame's own pixels.
 
 | parameter | default | |
 |---|---|---|
-| `model` | | a detection model, `.rnpu` or `.rknn` (the YOLO families RCDL decodes) |
+| `model` | | a detection model, `.rnpu` or `.rknn` |
+| `decoder` | `yolo` | `yolo`: the YOLO families RCDL decodes (the frame letterboxed onto the input, NMS); `detr`: RF-DETR and alike (the frame stretched onto the input, queries, no NMS; the library's own threshold for it is 0.5) |
 | `score_threshold` | 0.25 | |
 | `nms_threshold` | 0.45 | |
 | `max_detections` | 300 | |
@@ -184,7 +239,8 @@ frame's own pixels.
 
 ### `segmenter` (`rcdl_ros::Segmenter`)
 
-Instance segmentation (YOLO `-seg` models). Frames in on `image`; out, with the frame's header:
+Instance segmentation (YOLO `-seg` models; RF-DETR-Seg with `decoder:=detr`). Frames in on
+`image`; out, with the frame's header:
 
 - `detections` (`vision_msgs/Detection2DArray`): the instances' boxes, best first;
 - `mask` (`sensor_msgs/Image`, `mono8`, the frame's size): 0 is background, `i + 1` the pixels of
@@ -196,6 +252,7 @@ subscribes to `mask`: without one the node computes boxes only, at the model's o
 | parameter | default | |
 |---|---|---|
 | `model` | | an instance segmentation model, `.rnpu` or `.rknn` |
+| `decoder` | `yolo` | `yolo` or `detr`, as for `detector` |
 | `score_threshold`, `nms_threshold` | 0.25, 0.45 | |
 | `max_detections` | 100 | at most 255 (the mask's values) |
 | `mask_threshold` | 0.5 | a pixel belongs to an instance above this |
@@ -259,6 +316,103 @@ scaled into the model's input by RGA.
 | `crop_ratio` | 0.875 | the centre crop's share of the frame's shorter side |
 | `labels` | `""` | a text file of class names, one a line; empty: numbers |
 
+### `semantic_segmenter` (`rcdl_ros::SemanticSegmenter`)
+
+A class for every pixel (PP-LiteSeg, YOLO semantic heads, drivable-area heads). Frames in on
+`image`; out on `labels`, a `sensor_msgs/Image` of `mono8` the frame's size: each pixel's class id
+(255 for an id above 254).
+
+| parameter | default | |
+|---|---|---|
+| `model` | | a semantic segmentation model |
+| `num_classes` | 0 | 0: the model's own count |
+| `output_index` | 0 | the model output that holds the class scores |
+
+### `obb_detector` (`rcdl_ros::ObbDetector`)
+
+Oriented (rotated) boxes (YOLO `-obb` models: aerial pictures, parcels on a belt, anything not
+upright). Frames in on `image`; out on `detections`, a `vision_msgs/Detection2DArray` whose boxes
+carry their rotation in `bbox.center.theta` (radians). `overlay` draws the upright rectangle
+around each.
+
+| parameter | default | |
+|---|---|---|
+| `model` | | an oriented-box model |
+| `score_threshold`, `nms_threshold`, `max_detections` | 0.25, 0.4, 300 | the overlap is the rotated boxes' |
+| `labels` | `dota` | `dota`: class ids as the 15 DOTA-v1 names; `ids`: as numbers |
+
+### `face_detector` (`rcdl_ros::FaceDetector`)
+
+Faces (RetinaFace) and, with an identity model and a gallery, whose they are (ArcFace R50,
+LVFace-T). Frames in on `image`; out:
+
+- `faces` (`rcdl_msgs/PoseDetectionArray`): each face's box and five landmarks (the eyes, the nose,
+  the corners of the mouth, the viewer's left first);
+- `detections`: the same boxes, for an overlay or a tracker.
+
+Without a gallery a face's result is (`face`, the detector's score). With one it is (the person's
+name, the cosine similarity of the best match) when the similarity reaches `match_threshold`,
+(`unknown`, that similarity) otherwise; (`face`, the detector's score) follows. The gallery is a
+directory of photos: `<name>.jpg` (or `.png`), or a directory `<name>/` of several photos of one
+person; the biggest face in each photo is taken.
+
+| parameter | default | |
+|---|---|---|
+| `model` | | a face detection model (RetinaFace) |
+| `score_threshold`, `nms_threshold`, `max_detections` | 0.5, 0.4, 100 | |
+| `recognition_model` | `""` | an identity model; the node then converts each frame with faces to BGR (RGA) for the alignment |
+| `recognition_input` | `rgb888` | its channel order |
+| `gallery` | `""` | the directory of known faces |
+| `match_threshold` | 0.4 | (different people score about 0 to 0.1 against each other, one face against itself above 0.9) |
+| `model_input` | `bgr888` | RetinaFace is trained on BGR |
+
+### `text_reader` (`rcdl_ros::TextReader`)
+
+Text in the picture (PP-OCR: a detector finds the lines, a recognizer reads each). Frames in on
+`image`; out on `text`, an `rcdl_msgs/TextLineArray`: each line's quadrilateral (`corners`: x, y of
+the top-left, top-right, bottom-right and bottom-left corners), what it says, and both models'
+confidences, top to bottom. Lines that read as nothing are left out.
+
+The detector takes the frame's dma-buf like every model node. Each line is then cut out of the
+frame and turned upright (RGA converts the frame to BGR once, the CPU warps each line), turned
+the right way up by the direction model if there is one, and fitted to the recognizer's input as
+PP-OCR does (scaled to its height, padded on the right). A page of text is several lines a frame:
+expect a few frames a second.
+
+| parameter | default | |
+|---|---|---|
+| `model` | | a text detection model (`ppocrv4_det`, `ppocrv5_det`, `ppocrv6_medium_det`) |
+| `recognition_model` | | a text recognition model |
+| `dictionary` | | its character list (`ppocr_keys_*.txt`) |
+| `paddle_special` | false | the dictionary is a bare `ppocr_keys` file: add the blank and the space |
+| `recognition_softmax` | false | true for a recognizer exported without its softmax (the `_logits` models) |
+| `recognition_input`, `input_scale`, `input_shift` | `rgb888`, 1/255, 0 | the recognizer's channel order, and its pixels' scaling when its input is float |
+| `angle_model` | `""` | a direction model (`ppocr_cls`): lines upside down are turned over |
+| `angle_threshold` | 0.9 | |
+| `bin_threshold`, `box_threshold`, `unclip_ratio` | 0.3, 0.6, 1.5 | the detector's (PP-OCRv6: 0.2, 0.45, 1.4) |
+
+The models' cards on Hugging Face (`ruisv/rcdl-ppocr`) give each version's settings.
+
+### `stereo_matcher` (`rcdl_ros::StereoMatcher`)
+
+Depth from a stereo pair (Lite Any Stereo). Frames in on `left/image` and `right/image` (a
+rectified pair, one size), paired by their stamps; out, with the left frame's header:
+
+- `disparity` (`32FC1`, the left frame's size): how far each left pixel's match lies in the right
+  frame, in pixels;
+- `depth` (`32FC1`, with `focal_px` and `baseline` set): `focal_px * baseline / disparity`, in the
+  baseline's unit; 0 where the disparity is under `min_disparity`.
+
+Each frame is resized onto the model's input by the CPU by default: RGA's resize can move the
+picture by up to a source pixel, and a disparity is sub-pixel geometry.
+
+| parameter | default | |
+|---|---|---|
+| `model` | | a stereo model (`las2_s_640x384_fp16.rnpu`) |
+| `max_skew` | 0.0 | seconds two stamps may differ by and still pair; 0: equal stamps (one synchronized source) |
+| `focal_px`, `baseline`, `min_disparity` | 0, 0, 0.5 | for `depth` |
+| `preprocess` | `cpu` | `cpu` or `auto` (RGA where it can) |
+
 ### `camera` (`rcdl_ros::Camera`)
 
 A V4L2 camera (USB, MIPI through the ISP, an HDMI input) as frames on `image`. The camera's own
@@ -306,6 +460,8 @@ their detections are awaited).
 |---|---|---|
 | `transport` | `auto` | `auto`: the frame itself from an RCDL node on this board, a plain image from anything else; `rcdl`: frames only; `plain`: plain images only |
 | `report_period` | 5.0 | seconds between timing lines in the log; 0: none |
+| `npu_core` | -1 | (model nodes) the NPU core: -1 any, 0, 1 or 2 that core, 3 all three together. With `.rnpu` models the nodes of one process spread over the cores by themselves; across processes, or with `.rknn` models, set it |
+| `autostart` | true | (every node) false: wait for the lifecycle transitions ([Managed nodes](#managed-nodes-lifecycle)) |
 
 Every inference node logs, and publishes on `/diagnostics` (for `rqt_runtime_monitor` and the
 like), its frames a second, its own time a frame, the time from the frame's stamp to its result,
@@ -318,6 +474,34 @@ and how many frames came without a copy, as plain images, or not at all.
 - `ros2 run rcdl_ros frame_bench pub W H HZ N` with `ros2 run rcdl_ros frame_bench sub N [plain]`,
   or `frame_bench intra W H HZ N`: what one hop costs on your board (the table above).
 - `ros2 run rcdl_ros frame_info.py`: prints what arrives on `image`; a Python example.
+
+## Managed nodes (lifecycle)
+
+Every node, C++ and Python, is a managed node ([ROS 2 lifecycle](https://design.ros2.org/articles/node_lifecycle.html)).
+By default it moves itself to `active` as it starts, so it behaves like a plain node; a failure
+on the way (a model that does not load) ends it with the message. With `autostart:=false` it
+waits in `unconfigured` for a lifecycle manager (Nav2's, `launch_ros` events) or for you:
+
+| transition | what the node does |
+|---|---|
+| `configure` | reads its parameters, loads its model (or opens its camera, its file), makes its publishers |
+| `activate` | subscribes to its input: frames flow through it (a source starts decoding or capturing) |
+| `deactivate` | unsubscribes: no frames, no results; the model stays loaded |
+| `cleanup` | lets go of the model, the device, the publishers: the NPU memory is free again |
+| `shutdown` | all of it, and the node is `finalized` |
+
+```bash
+ros2 run rcdl_ros detector --ros-args -p model:=models/yolo11n_rk3588.rnpu -p autostart:=false
+ros2 lifecycle set /detector configure      # the model is loaded now
+ros2 lifecycle set /detector activate       # detections from the next frame on
+ros2 lifecycle get /detector                # active [3]
+ros2 lifecycle set /detector deactivate     # paused
+ros2 lifecycle set /detector cleanup        # the model unloaded
+```
+
+Parameters are read at `configure`: change them while the node is `unconfigured`, and configure
+again. `vision.launch.py autostart:=false` brings a whole graph up unconfigured. Every model node's
+entry on `/diagnostics` says `inactive` until it is active.
 
 ## Speech and the language model
 
@@ -367,41 +551,72 @@ ros2 action send_goal --feedback /chat rcdl_msgs/action/Chat "{prompt: '你好'}
 Qualcomm's published ROS 2 numbers): frames are played into the graph at a fixed rate, and its
 results are taken at its end, in another process. Each graph runs at 30 frames a second in (a
 camera's rate), and at its **peak throughput**: the highest input rate it keeps up with, losing
-at most 5% of the frames, found by raising the rate a quarter at a time. Latency runs from a
+at most 5% of the frames, found by raising the rate a quarter at a time and then halving the
+step twice. Latency runs from a
 frame's stamp at the source (just decoded by the VPU) to its result arriving at the benchmark;
 CPU is the whole board's, all eight cores.
 
-An RK3588 board without a desktop, ROS 2 Jazzy (RoboStack), RCDL 0.6.0, the default governors
-(CPU `schedutil`, NPU `ondemand`), the kernel's own NPU driver; an H.264 1080p stream; every node
-in one process; `.rnpu` models on RCDL's NPU runtime:
+An RK3588 board (a desktop session open, idle), ROS 2 Jazzy (RoboStack), RCDL 0.7.0, the default
+governors (CPU `schedutil`, NPU `ondemand`), the kernel's own NPU driver; an H.264 1080p stream;
+every node in one process (an isolated container); `.rnpu` models on RCDL's NPU runtime:
 
 | graph (model) | in | out (frames/s) | lost | latency median | p95 | max | CPU |
 |---|---|---:|---:|---:|---:|---:|---:|
-| decode → detect (YOLO11n) | 30 frames/s | 30.0 | 0% | 27.6 ms | 28.7 ms | 31.9 ms | 22% |
-| | **peak: 48** | **48.0** | 0% | 19.5 ms | 20.5 ms | 22.5 ms | 21% |
-| decode → segment (YOLOv8n-seg) | 30 frames/s | 28.3 | 5.5% | 75.6 ms | 102.8 ms | 124.2 ms | 22% |
-| | **peak: 26.9** | **26.9** | 0% | 37.1 ms | 38.1 ms | 40.0 ms | 15% |
-| decode → pose (YOLOv8n-pose) | 30 frames/s | 30.0 | 0% | 29.0 ms | 30.0 ms | 60.1 ms | 21% |
-| | **peak: 38** | **38.0** | 0% | 25.9 ms | 27.4 ms | 38.7 ms | 23% |
-| decode → depth (Depth Anything V2 S, 308) | 30 frames/s | 7.7 | 74% | 177.5 ms | 213.7 ms | 290.7 ms | 45% |
-| | **peak: 7.3** | **7.3** | 0% | 260.0 ms | 322.5 ms | 387.9 ms | 44% |
-| decode → track (YOLO11n + ByteTrack) | 30 frames/s | 30.0 | 0% | 27.9 ms | 28.6 ms | 29.0 ms | 20% |
-| | **peak: 48** | **48.0** | 0% | 19.6 ms | 20.8 ms | 22.2 ms | 20% |
-| decode → classify (YOLO26n-cls) | 30 frames/s | 30.0 | 0% | 6.1 ms | 7.1 ms | 8.6 ms | 7% |
-| | **peak: 185** | **178.7** | 3.4% | 5.4 ms | 9.0 ms | 30.1 ms | 27% |
+| decode → detect (YOLO11n) | 30 frames/s | 30.0 | 0% | 28.1 ms | 29.3 ms | 47.8 ms | 22% |
+| | **peak: 57** | **54.7** | 3.9% | 45.6 ms | 53.7 ms | 55.7 ms | 23% |
+| decode → segment (YOLOv8n-seg) | 30 frames/s | 29.2 | 2.7% | 81.7 ms | 101.3 ms | 104.4 ms | 14% |
+| | **peak: 34** | **32.8** | 3.5% | 76.9 ms | 89.8 ms | 91.5 ms | 14% |
+| decode → pose (YOLOv8n-pose) | 30 frames/s | 30.0 | 0% | 29.1 ms | 29.8 ms | 33.0 ms | 22% |
+| | **peak: 43** | **42.9** | 0.1% | 55.1 ms | 68.7 ms | 75.6 ms | 26% |
+| decode → depth (Depth Anything V2 S, 308) | 30 frames/s | 8.2 | 73% | 173.1 ms | 189.1 ms | 199.7 ms | 41% |
+| | **peak: 7.8** | **7.8** | 0% | 130.1 ms | 144.1 ms | 150.6 ms | 40% |
+| decode → track (YOLO11n + ByteTrack) | 30 frames/s | 30.0 | 0% | 27.5 ms | 28.6 ms | 35.3 ms | 21% |
+| | **peak: 57** | **54.9** | 3.7% | 45.9 ms | 53.7 ms | 54.8 ms | 23% |
+| decode → classify (YOLO26n-cls) | 30 frames/s | 30.0 | 0% | 6.0 ms | 7.5 ms | 9.4 ms | 3% |
+| | **peak: 240** | **230.4** | 4.0% | 4.4 ms | 9.1 ms | 22.3 ms | 28% |
+| decode → semantic (PP-LiteSeg, Cityscapes) | 30 frames/s | 20.2 | 33% | 121.5 ms | 137.5 ms | 141.3 ms | 19% |
+| | **peak: 19.2** | **19.2** | 0% | 73.8 ms | 75.0 ms | 84.2 ms | 18% |
+| decode → oriented boxes (YOLOv8n-obb) | 30 frames/s | 30.0 | 0% | 23.7 ms | 24.9 ms | 36.8 ms | 10% |
+| | **peak: 54** | **54.0** | 0% | 36.7 ms | 54.6 ms | 57.7 ms | 11% |
+| decode → faces (RetinaFace) | 30 frames/s | 30.0 | 0% | 9.6 ms | 11.0 ms | 14.1 ms | 6% |
+| | **peak: 166** | **160.5** | 3.3% | 15.2 ms | 18.6 ms | 26.8 ms | 28% |
+| decode → detect (RF-DETR Nano, fp16) | 30 frames/s | 7.2 | 76% | 189.1 ms | 209.2 ms | 217.5 ms | 41% |
+| | **peak: 6.8** | **6.8** | 0% | 140.2 ms | 159.1 ms | 195.0 ms | 39% |
 
-- At 30 frames a second the clocks come down between frames, and a frame takes longer than at
-  the peak (YOLO11n: 27.6 ms against 19.5 ms).
+- At 30 frames a second the clocks come down between frames, and a frame takes longer than it
+  would at full load. At a peak the node's queue (two frames) is full, which is most of the
+  latency there.
 - The segmentation graph gives boxes: nobody subscribes to `mask`. With masks each instance adds
   about 6 ms on the CPU.
-- Depth Anything takes about 116 ms a frame on the NPU. At its peak the node's queue (two frames)
-  is full, which is the latency there.
-- On an RK3588S board running a desktop session the same graphs peak at 37 (detect), 23
-  (segment), 30 (pose), 7.2 (depth), 37 (track) and 91 (classify) frames a second, with p95
-  latencies up to two or three times the median: the desktop takes CPU time and memory bandwidth.
+- Depth Anything takes about 116 ms a frame on the NPU, RF-DETR in fp16 about 130 ms.
+- The same detection graph with each node in a process of its own (`--separate`) peaks at 54.5
+  frames a second: what crossing processes costs is not visible in the throughput.
+- 0.6.0 published lower peaks for the same graphs (detect 48, segment 26.9, pose 38): it loaded
+  the nodes into a multi-threaded container ([Tuning](#tuning)).
+
+### Several streams
+
+`streams.launch.py` runs a source and a detector per stream, each stream in a process of its own,
+the detectors on the NPU's three cores in turn. Four 1080p H.264 streams with YOLO11n on the board
+above, each stream played at 54 frames a second (more than it can take):
+
+| | frames/s, the four together | each stream |
+|---|---:|---|
+| ROS 2 (`streams.launch.py`) | **155.8** | 31.3, 47.0, 46.4, 31.1 |
+| RCDL without ROS: a decoder and a `DetectionPipeline` per stream, a thread each | 159.3 | |
+| RCDL without ROS: an `AsyncVideoDetectionPipeline` per stream | 169.3 | |
+
+The first and the fourth stream share a core (four streams, three cores), in each case alike. The
+ROS graph does as much as the library's own pipeline of the same kind (98%); the library's
+asynchronous pipeline, which overlaps a stream's letterbox, inference and decoding on frames in
+flight, does 9% more. One stream alone: ROS 56.8 frames a second, the library 43.5 (synchronous)
+and 54.7 (asynchronous); in ROS the decoding runs in a thread of its own. `benchmark.py --streams 4`
+measures it the ros2_benchmark way (every stream at one rate): 131.8 frames a second, the streams
+on the shared core setting the rate.
 
 Run it on your board: `ros2 run rcdl_ros benchmark.py --video your_1080p.h264 --models models`
-(`--separate` puts each node in its own process; `--help` for the rest).
+(`--tasks` picks graphs, `--separate` puts each node in its own process, `--streams 4` runs four
+streams; `--help` for the rest).
 
 ## How frames travel
 
@@ -455,6 +670,11 @@ ros2 run rcdl_ros image_converter --ros-args -p width:=640 -p height:=360 -p for
 The conversion runs on RGA, and only while a viewer is subscribed. The copy into the plain
 message is then of a small image.
 
+From another machine, view JPEG images instead: `ros2 run rcdl_ros video_encoder --ros-args -p
+codec:=jpeg -r image:=/overlay/image -r image/rcdl:=/overlay/image/rcdl` publishes
+`/overlay/image/compressed`, which `rqt_image_view`, rviz (`compressed` transport) and Foxglove
+show as it is.
+
 ## Across boards
 
 Between machines, send compressed video: `video_encoder` on one board, `video_decoder` on the
@@ -472,7 +692,9 @@ ros2 run rcdl_ros detector --ros-args -p model:=models/yolo11n_rk3588.rnpu \
 ```
 
 Both boards need the same `ROS_DOMAIN_ID` and a network DDS discovery works on. 1080p at 6 Mbit/s
-is under 1 MB a second, where the raw frames would be 93 MB.
+is under 1 MB a second, where the raw frames would be 93 MB. `codec:=jpeg` on the encoder sends
+each frame as a JPEG on `image/compressed` instead (more bandwidth, no key-frame wait, and any
+viewer reads it); the decoder takes that topic as well.
 
 ## Your own node in C++
 
@@ -482,8 +704,7 @@ CMake:
 ```cmake
 find_package(rcdl_transport REQUIRED)
 find_package(rcdl REQUIRED)
-ament_target_dependencies(my_node rclcpp rcdl_transport)
-target_link_libraries(my_node rcdl::rcdl)
+target_link_libraries(my_node rclcpp::rclcpp rcdl_transport::rcdl_transport rcdl::rcdl)
 ```
 
 **Receiving frames:**
@@ -503,7 +724,9 @@ sub_ = std::make_unique<rcdl_transport::FrameSubscriber>(
 ```
 
 `frame->view` is RCDL's `ImageView`: every RCDL function that takes an image takes it
-(`rcdl::rgaResize`, `DetectionPipeline::process`, `VideoEncoder::encode`, ...).
+(`rcdl::rgaResize`, `DetectionPipeline::process`, `VideoEncoder::encode`, ...). The first
+argument is any node: `this` in an `rclcpp::Node`, `*this` in an `rclcpp_lifecycle::LifecycleNode`
+(anything `rclcpp::node_interfaces::NodeInterfaces` is made from).
 
 **Publishing frames:**
 
@@ -544,7 +767,8 @@ class Reader(Node):
 - A packed format (`BGR888`, ...) gives `[height, width, channels]`. NV12 gives the buffer as
   rows of `wstride` bytes: the first `height` rows are the luma plane, and the chroma plane starts
   at row `hstride`.
-- `frame.fd` is the dma-buf's descriptor, for APIs that take one.
+- `frame.fd` is the dma-buf's descriptor, for APIs that take one (to run RCDL's models on a frame
+  without copying it, write the node in C++: RCDL's Python API takes images as numpy arrays).
 - Copy what must outlive the frame (`pixels.copy()`), and leave the `with` block soon.
 - Frames from other machines and from nodes that are not RCDL's are not delivered here: subscribe
   to their `sensor_msgs/Image` the usual way.
@@ -559,8 +783,15 @@ class Reader(Node):
 - **`max_held`** on a decoder: raise it when a subscriber legitimately keeps several frames (a
   tracker, a batch); each unit costs decoder buffers (a 1080p NV12 frame is 3 MB).
 - **One process or several.** A hop costs 0.5 ms inside a process and 0.8 ms between two: choose
-  by what you want isolated, not by speed. In a container, use `component_container_mt` when
-  several nodes compute at once.
+  by what you want isolated, not by speed.
+- **The container.** The launch files load the nodes into an isolated container: each node gets an
+  executor and a thread of its own, so nodes compute at the same time and none waits on another.
+  A multi-threaded container (`component_container_mt`) costs a model node a lot: measured, a
+  detection graph did 39 frames a second there against 54 isolated (its executor spins on a frame
+  that is ready but whose node is still busy). `RCDL_ROS_CONTAINER=single` (one thread for all) or
+  `multi` makes the launch files use another kind. In a container of your own, load model nodes
+  into `component_container_isolated` (Lyrical: `component_container --isolated`), or a
+  single-threaded one.
 - **Clocks.** Under the default governors a board clocks down between frames at low frame rates,
   and each frame then takes longer (23 ms instead of 18 ms for YOLO11n at 30 frames a second).
   The frame rate is unaffected; latency-critical graphs can pin the CPU governor to `performance`.
@@ -591,11 +822,11 @@ not ship Rockchip's runtime ([INSTALL.md](INSTALL.md)). `.rnpu` models do not ne
 
 ## Limits
 
-- ROS 2 Jazzy, from conda (RoboStack). A system ROS installed with apt is not supported yet.
-- RCDL's other tasks (faces, text, open-vocabulary detection, promptable segmentation, stereo,
-  super-resolution, ...) have no node yet: use them from a node of your own through RCDL's C++ or
-  Python API, with frames taken as shown above.
-- The nodes are not lifecycle nodes.
+- ROS 2 Jazzy and Lyrical from conda (RoboStack), Python 3.12; a ROS 2 from apt with RCDL built
+  from source (tested: Ubuntu 24.04 and Jazzy).
+- RCDL's other tasks (open-vocabulary detection, promptable segmentation, super-resolution,
+  optical flow, whole-body pose, ...) have no node: use them from a node of your own through
+  RCDL's C++ or Python API, with frames taken as shown above.
 - The camera node has been tested with the kernel's virtual test camera (`vivid`) in every format
   above but MJPEG, which goes through the same hardware JPEG decoder RCDL tests on its own.
 - Speech: the Mandarin models listed above, 16 kHz mono, sound through ALSA's `arecord` and
@@ -608,7 +839,7 @@ not ship Rockchip's runtime ([INSTALL.md](INSTALL.md)). `.rnpu` models do not ne
 The packages are in `ros/` of the repository: a colcon workspace's `src`.
 
 ```
-ros/rcdl_msgs        FrameRef, Audio, Keypoint2D, PoseDetection(Array), the Chat action
+ros/rcdl_msgs        FrameRef, Audio, Keypoint2D, PoseDetection(Array), TextLine(Array), the Chat action
 ros/rcdl_transport   Frame, FramePublisher, FrameSubscriber, FramePool, the frame channel (C++)
 ros/rcdl_ros         the C++ nodes (src/), the Python nodes (scripts/), launch files,
                      rcdl_ros.frames and rcdl_ros.audio (Python), tests
@@ -619,7 +850,9 @@ package:
 
 ```bash
 conda create -n rcdl-ros-dev -c robostack-jazzy -c conda-forge python=3.12 ros-jazzy-ros-base \
-    ros-jazzy-vision-msgs ros-jazzy-rclcpp-components colcon-common-extensions cmake ninja compilers libopencv
+    ros-jazzy-vision-msgs ros-jazzy-diagnostic-msgs ros-jazzy-rclcpp-components ros-jazzy-rclcpp-lifecycle \
+    ros-jazzy-ros2lifecycle colcon-common-extensions cmake ninja compilers libopencv
+# (Lyrical: robostack-lyrical and ros-lyrical-* the same way)
 conda activate rcdl-ros-dev
 
 cmake --install build --prefix $HOME/rcdl-prefix          # RCDL's own build, installed somewhere
@@ -629,25 +862,31 @@ source install/setup.bash
 export LD_LIBRARY_PATH=$HOME/rcdl-prefix/lib:$LD_LIBRARY_PATH
 ```
 
-The C++ nodes do not use OpenCV or `cv_bridge`: RCDL links its own OpenCV, and a second version
-in the same process is asking for trouble.
+The C++ nodes do not use `cv_bridge`. Two of them use OpenCV (the face gallery's photos, the
+text lines' warp), and only the one RCDL itself links: a second version in the same process is
+asking for trouble.
 
 **Tests** (`ros/rcdl_ros/test`) run on the board with a short video and the models:
 
 ```bash
 export RCDL_ROS_VIDEO=people.h264 RCDL_ROS_MODEL=models/yolo11n_rk3588.rnpu   # RCDL_ROS_MODELS: the
-export RCDL_ROS_LLM=qwen3.5-0.8b-w8           # optional: the chat node        # models' directory
+export RCDL_ROS_DATA=data                     # the repository's pictures      # models' directory
+export RCDL_ROS_LLM=qwen3.5-0.8b-w8           # optional: the chat node
 export RCDL_ROS_CAMERA=/dev/video0 RCDL_ROS_CAMERA_FORMATS=nv12,yuyv           # optional: a camera
 python -m pytest ros/rcdl_ros/test -q
 ```
 
-They check that a hop between processes copies nothing; that every vision node's results are the
-library's own on every frame (the same boxes, joints, tracks and classes, the same mask pixels,
-a bit-identical depth map); that the launch files' graphs run (in one process and in several);
-that a Python node receives the frames; that the camera node hands out its capture buffers in
-each format, with the same picture in each; that the voice graph hears the wake word and the
-requests after it (and, with a model, answers them); and that the chat action streams its answer.
-A test without its assets is skipped.
+`RCDL_ROS_DATA` (the repository's `data/`, by default next to the models) holds the pictures the
+tests make their streams of. They check that a hop between processes copies nothing; that every
+vision node's results are the library's own on every frame (the same boxes, joints, tracks,
+classes, faces and text, the same mask and label pixels, bit-identical depth and disparity maps);
+that the face node names the people of its gallery; that a node with `autostart:=false` follows
+its lifecycle transitions; that a remapped node takes another node's plain images; that frames
+cross as JPEG images and come back as frames; that the launch files' graphs run (in one process
+and in several); that a Python node receives the frames; that the camera node hands out its
+capture buffers in each format, with the same picture in each; that the voice graph hears the wake
+word and the requests after it (and, with a model, answers them); and that the chat action streams
+its answer. A test without its assets is skipped.
 
 **The frame channel** (`rcdl_transport/channel.hpp`): a publisher listens on an abstract Unix
 socket (`SOCK_SEQPACKET`). Per frame, each connected subscriber gets one packet, the frame's

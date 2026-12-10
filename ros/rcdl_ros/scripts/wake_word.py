@@ -11,34 +11,48 @@ Parameters:
                               Default: 你好小车 and 小车小车
   reply (string, "")          something to say when a keyword is heard ("我在。"): published on
                               `say` (std_msgs/String) for speech_synthesizer
+  autostart (bool, true)      false: wait for a lifecycle manager (configure loads the model)
 """
 import rclpy
 from rclpy.executors import ExternalShutdownException
-from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy
 from std_msgs.msg import Bool, String
 
 import rcdl
 from rcdl_msgs.msg import Audio
 from rcdl_ros import audio
+from rcdl_ros.managed import ManagedNode
 
 KEYWORDS = "n ǐ h ǎo x iǎo ch ē @你好小车\nx iǎo ch ē x iǎo ch ē @小车小车\n"
 
 
-class WakeWord(Node):
+class WakeWord(ManagedNode):
     def __init__(self):
         super().__init__("wake_word")
-        models = self.declare_parameter("models", "models").value
-        keywords = self.declare_parameter("keywords", KEYWORDS).value
-        self.reply = self.declare_parameter("reply", "").value
-        self.kws = rcdl.KeywordSpotter(*audio.model_files(models, "kws"), keywords)
+        self.declare_parameter("models", "models")
+        self.declare_parameter("keywords", KEYWORDS)
+        self.declare_parameter("reply", "")
+        self.qos = QoSProfile(depth=50, reliability=ReliabilityPolicy.RELIABLE)
+        self.start()
+
+    def configure(self):
+        models = self.get_parameter("models").value
+        self.reply = self.get_parameter("reply").value
+        self.kws = rcdl.KeywordSpotter(*audio.model_files(models, "kws"), self.get_parameter("keywords").value)
         self.muted = False
-        qos = QoSProfile(depth=50, reliability=ReliabilityPolicy.RELIABLE)
-        self.pub = self.create_publisher(String, "wake_word", qos)
-        self.say = self.create_publisher(String, "say", qos)
-        self.create_subscription(Bool, "speaking", self.on_speaking, qos)
-        self.create_subscription(Audio, "audio", self.on_audio, qos)
+        self.pub = self.create_publisher(String, "wake_word", self.qos)
+        self.say = self.create_publisher(String, "say", self.qos)
+
+    def activate(self):
+        self.kws.reset()
+        self.subscribe(Bool, "speaking", self.on_speaking, self.qos)
+        self.subscribe(Audio, "audio", self.on_audio, self.qos)
         self.get_logger().info(f"listening for {', '.join(self.kws.keywords)}")
+
+    def cleanup(self):
+        self.kws = None
+        self.destroy_publisher(self.pub)
+        self.destroy_publisher(self.say)
 
     def on_speaking(self, msg):
         if msg.data and not self.muted:

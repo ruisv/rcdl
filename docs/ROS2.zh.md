@@ -3,17 +3,18 @@
 [English](ROS2.md)
 
 RCDL 的 ROS 2 包把板子上的硬件做成普通的 ROS 2 节点：相机、视频解码器与编码器（MPP）、2D 加速器（RGA）和 NPU，
-并提供检测、分割、姿态、深度、跟踪、分类、语音和语言模型的节点。
+并提供检测（YOLO、RF-DETR、旋转框）、实例与语义分割、姿态、深度（单目或双目）、跟踪、分类、人脸、文字、语音和语言模型的节点。
 帧在这些节点之间从不拷贝：它一直留在相机或解码器写入的那块 dma-buf 里，需要它的节点拿到的都是同一块缓冲——
 同一个进程里如此，同一块板上的不同进程之间也如此。
 
 - **标准接口。**检测结果是 `vision_msgs/Detection2DArray`，分类是 `vision_msgs/Classification`，掩码和深度是
   `sensor_msgs/Image`。每个帧话题同时提供普通的 `sensor_msgs/Image`，rviz、rosbag 和其他节点不用改就能接。
+  所有节点都是受管（生命周期）节点。
 - **跨进程也零拷贝。**ROS 2 常见的零拷贝方案只在同一进程内的节点之间成立；这里不同进程也共用同一块缓冲。
-- **一步安装。**conda 包，与 RoboStack 的 ROS 2 Jazzy 并列，不改动系统。
+- **一步安装。**conda 包，与 RoboStack 的 ROS 2 Jazzy 或 Lyrical 并列，不改动系统。用 apt 装的 ROS 2 则从源码编译。
 
-**目录：**[代价对比](#代价对比) · [安装](#安装) · [快速上手](#快速上手) · [节点](#节点) · [语音与语言模型](#语音与语言模型) ·
-[基准测试](#基准测试) · [帧是怎么传的](#帧是怎么传的) ·
+**目录：**[代价对比](#代价对比) · [安装](#安装) · [快速上手](#快速上手) · [节点](#节点) · [多路流](#多路流) ·
+[受管节点（生命周期）](#受管节点生命周期) · [语音与语言模型](#语音与语言模型) · [基准测试](#基准测试) · [帧是怎么传的](#帧是怎么传的) ·
 [查看图像](#查看图像) · [跨板](#跨板) · [用 C++ 写自己的节点](#用-c-写自己的节点) ·
 [用 Python 写自己的节点](#用-python-写自己的节点) · [调优](#调优) · [常见问题](#常见问题) · [限制](#限制) · [开发这些包](#开发这些包)
 
@@ -31,22 +32,26 @@ RCDL 的 ROS 2 包把板子上的硬件做成普通的 ROS 2 节点：相机、�
 
 普通图像消息的代价随像素数增长；RCDL 的帧在任何分辨率下代价都一样，因为传的只是一个引用和一个文件描述符。
 
-整条链路（H.264 1080p 解码，每帧跑 YOLO11n，不限速）在 RK3588S 板上是 46.8 帧/s，与不经 ROS、单线程的库内流水线在同一码流上相同：
-ROS 没有带来额外开销。各条链路能持续跑多快、延迟多少，见[基准测试](#基准测试)。
+整条链路（H.264 1080p 解码，每帧跑 YOLO11n，不限速）在 RK3588S 板上是 54 帧/s，比不经 ROS、单线程的库内流水线在同一码流上的 46.8 还多：
+在 ROS 里解码在自己的线程里，与模型同时进行。各条链路能持续跑多快、延迟多少，见[基准测试](#基准测试)。
 
 ## 安装
 
-RCDL 的 ROS 2 包是 conda 包，与 [RoboStack](https://robostack.github.io) 的 ROS 2 Jazzy 装在同一个环境里。在板上（Miniforge 或任意 conda）：
+RCDL 的 ROS 2 包是 conda 包，与 [RoboStack](https://robostack.github.io) 的 ROS 2 Jazzy 或 Lyrical 装在同一个环境里。在板上（Miniforge 或任意 conda）：
 
 ```bash
 conda create -n rcdl-ros -c https://mirrors.ruis.ai/conda -c robostack-jazzy -c conda-forge \
     python=3.12 ros-jazzy-rcdl ros-jazzy-ros-base rcdl
 conda activate rcdl-ros
+
+# 或者 ROS 2 Lyrical Luth：
+conda create -n rcdl-ros-lyrical -c https://mirrors.ruis.ai/conda -c robostack-lyrical -c conda-forge \
+    python=3.12 ros-lyrical-rcdl ros-lyrical-ros-base rcdl
 ```
 
 | 包 | 内容 |
 |---|---|
-| `ros-jazzy-rcdl` | 下面三个的合集 |
+| `ros-jazzy-rcdl`（`ros-lyrical-rcdl`） | 下面三个的合集 |
 | `ros-jazzy-rcdl-msgs` | `rcdl_msgs` 的消息 |
 | `ros-jazzy-rcdl-transport` | `rcdl_transport`：节点之间不拷贝地传帧（C++ 库） |
 | `ros-jazzy-rcdl-ros` | `rcdl_ros`：节点、launch 文件、Python 部分 |
@@ -56,6 +61,33 @@ conda activate rcdl-ros
 模型的获取方式也相同：`scripts/fetch_models.sh` 或 Hugging Face（[MODELS.md](MODELS.md)）。
 
 自己编译这些包见[开发这些包](#开发这些包)。
+
+### 用 apt 装的 ROS 2
+
+在 Ubuntu 24.04 上、ROS 2 Jazzy 按常规方式装好（packages.ros.org，`/opt/ros/jazzy`）时，从源码编译 RCDL 和这些包，
+全部用系统的编译器和库：在系统的 ROS 旁边装 conda 包，会让同一个进程里出现两套 C++ 运行库。
+
+```bash
+sudo apt install ros-jazzy-ros-base ros-jazzy-vision-msgs ros-jazzy-diagnostic-msgs \
+    ros-jazzy-rclcpp-components ros-jazzy-rclcpp-lifecycle python3-colcon-common-extensions \
+    python3-venv python3-dev libopencv-dev cmake ninja-build g++
+# 板子镜像里的 librga、librockchip_mpp（及其头文件）直接使用
+
+git clone https://github.com/ruisv/rcdl.git && cd rcdl
+python3 -m venv --system-site-packages ~/rcdl-venv && ~/rcdl-venv/bin/pip install nanobind   # 编译 Python 模块用
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DPython_EXECUTABLE=$HOME/rcdl-venv/bin/python
+cmake --build build && cmake --install build --prefix $HOME/rcdl-prefix
+
+source /opt/ros/jazzy/setup.bash
+mkdir -p ~/ros_ws && ln -s $PWD/ros ~/ros_ws/src && cd ~/ros_ws
+colcon build --cmake-args -DCMAKE_PREFIX_PATH=$HOME/rcdl-prefix
+source install/setup.bash
+source ~/rcdl-venv/bin/activate          # （Python 节点在它里面运行；它也能看到系统的包）
+export LD_LIBRARY_PATH=$HOME/rcdl-prefix/lib:$LD_LIBRARY_PATH
+export PYTHONPATH=<克隆目录>/build:<克隆目录>/python:$PYTHONPATH
+```
+
+Python 节点（语音、语言模型）用这个 Python 模块；chat 节点还要在 venv 里 `pip install tokenizers`。
 
 ## 快速上手
 
@@ -98,10 +130,21 @@ ros2 launch rcdl_ros vision.launch.py task:=pose model:=models/yolov8n-pose_rk35
     camera:=/dev/video0 width:=1280 height:=720
 ```
 
-`task` 为 `detect`、`segment`、`pose`、`depth`、`track` 或 `classify`；结果分别发在 `/detections`（以及 `/mask`）、
-`/poses`、`/depth`、`/tracks`、`/classification`。`overlay:=true` 把框画到帧上（`/overlay/image`），
-`separate:=true` 让每个节点各占一个进程，`extra:="key=value,..."` 设置任务节点的其他参数
-（例如 YOLO26 姿态模型要 `extra:="keypoint_decode=cell_relative_whole"`）。
+`task` 为 `detect`、`segment`、`pose`、`depth`、`track`、`classify`、`semantic`、`obb`、`face` 或 `text`；结果分别发在
+`/detections`（以及 `/mask`）、`/poses`、`/depth`、`/tracks`、`/classification`、`/labels`、`/faces`、`/text`。
+`overlay:=true` 把框画到帧上（`/overlay/image`），`separate:=true` 让每个节点各占一个进程，`extra:="key=value,..."`
+设置任务节点的其他参数（例如 YOLO26 姿态模型要 `extra:="keypoint_decode=cell_relative_whole"`，RF-DETR 要
+`extra:="decoder=detr"`，文字要给识别模型：
+`extra:="recognition_model=models/ppocrv4_rec_rk3588.rnpu,dictionary=data/ppocr_keys_v1_6625.txt"`）。
+
+**多路流、双目：**
+
+```bash
+ros2 launch rcdl_ros streams.launch.py videos:=cam1.h264,cam2.h264,cam3.h264,cam4.h264 \
+    model:=models/yolo11n_rk3588.rnpu                  # /stream0/detections ... /stream3/detections
+ros2 launch rcdl_ros stereo.launch.py model:=models/las2_s_640x384_fp16.rnpu \
+    left:=/dev/video0 right:=/dev/video2 focal_px:=700.0 baseline:=0.12   # /disparity、/depth
+```
 
 **语音助手。**唤醒词、一句请求、语音回答，所有模型都在 NPU 上：
 
@@ -132,21 +175,26 @@ ros2 launch rcdl_ros voice.launch.py models:=models llm:=qwen3.5-0.8b-w8
 
 ### `video_decoder`（`rcdl_ros::VideoDecoder`）
 
-压缩视频话题经硬件解码器：从 `image/compressed_video` 收 `sensor_msgs/CompressedImage`
-（`format` 为 `h264` 或 `h265`，即 `video_encoder` 发布的格式），在 `image` 上发布帧。
-参数：`max_held`（4）、`frame_id`（默认沿用收到的）。
+压缩图像经硬件解码器，在 `image` 上发布帧。收 `sensor_msgs/CompressedImage`：`image/compressed_video` 上的视频
+（`format` 为 `h264` 或 `h265`，即 `video_encoder` 发布的格式），或 `image/compressed` 上的 JPEG 图像（`format` 为 `jpeg`，
+或 image_transport 的 `bgr8; jpeg compressed bgr8`）。参数：`max_held`（4）、`frame_id`（默认沿用收到的）。
 
 ### `video_encoder`（`rcdl_ros::VideoEncoder`）
 
-`image` 上的帧经硬件编码器：在 `image/compressed_video` 上发布 `sensor_msgs/CompressedImage`，一条消息一个访问单元；可同时写文件。
+`image` 上的帧经硬件编码器，发布为 `sensor_msgs/CompressedImage`，可同时写文件：
+
+- `h264`、`h265`：发在 `image/compressed_video` 上，一条消息一个访问单元；
+- `jpeg`：发在 `image/compressed` 上，每帧一张 JPEG。这正是 image_transport 的 `compressed` 传输所用的话题，rviz、
+  `rqt_image_view`、Foxglove 和网页查看器都能直接看。
 
 | 参数 | 默认值 | |
 |---|---|---|
-| `codec` | `h264` | 或 `h265` |
-| `bitrate_kbps` | 4000 | |
-| `fps` | 30 | 码率控制按它计算 |
-| `gop` | 0 | 关键帧间隔；0 用编码器默认值（两秒） |
-| `output` | `""` | 同时把码流写到这个文件 |
+| `codec` | `h264` | `h264`、`h265` 或 `jpeg` |
+| `bitrate_kbps` | 4000 | （视频） |
+| `fps` | 30 | （视频）码率控制按它计算 |
+| `gop` | 0 | （视频）关键帧间隔；0 用编码器默认值（两秒） |
+| `quality` | 80 | （JPEG）1 到 100 |
+| `output` | `""` | 同时把码流写到这个文件（JPEG：一张接一张，即 MJPEG 文件） |
 
 ### `detector`（`rcdl_ros::Detector`）
 
@@ -155,7 +203,8 @@ ros2 launch rcdl_ros voice.launch.py models:=models llm:=qwen3.5-0.8b-w8
 
 | 参数 | 默认值 | |
 |---|---|---|
-| `model` | | 检测模型，`.rnpu` 或 `.rknn`（RCDL 能解码的 YOLO 各系列） |
+| `model` | | 检测模型，`.rnpu` 或 `.rknn` |
+| `decoder` | `yolo` | `yolo`：RCDL 能解码的 YOLO 各系列（帧 letterbox 到输入上，做 NMS）；`detr`：RF-DETR 一类（帧拉伸到输入上，按查询输出，不做 NMS；库对它的默认阈值是 0.5） |
 | `score_threshold` | 0.25 | |
 | `nms_threshold` | 0.45 | |
 | `max_detections` | 300 | |
@@ -164,7 +213,7 @@ ros2 launch rcdl_ros voice.launch.py models:=models llm:=qwen3.5-0.8b-w8
 
 ### `segmenter`（`rcdl_ros::Segmenter`）
 
-实例分割（YOLO `-seg` 模型）。从 `image` 收帧；输出（沿用帧的 header）：
+实例分割（YOLO `-seg` 模型；`decoder:=detr` 时为 RF-DETR-Seg）。从 `image` 收帧；输出（沿用帧的 header）：
 
 - `detections`（`vision_msgs/Detection2DArray`）：各实例的框，按分数从高到低；
 - `mask`（`sensor_msgs/Image`，`mono8`，与帧同尺寸）：0 是背景，`i + 1` 是第 `i` 个检测的像素；两者重叠处归分数高的。
@@ -174,6 +223,7 @@ ros2 launch rcdl_ros voice.launch.py models:=models llm:=qwen3.5-0.8b-w8
 | 参数 | 默认值 | |
 |---|---|---|
 | `model` | | 实例分割模型，`.rnpu` 或 `.rknn` |
+| `decoder` | `yolo` | `yolo` 或 `detr`，同 `detector` |
 | `score_threshold`、`nms_threshold` | 0.25、0.45 | |
 | `max_detections` | 100 | 最多 255（掩码的取值范围） |
 | `mask_threshold` | 0.5 | 超过它的像素属于该实例 |
@@ -233,6 +283,91 @@ ros2 launch rcdl_ros voice.launch.py models:=models llm:=qwen3.5-0.8b-w8
 | `crop_ratio` | 0.875 | 中心裁剪占帧短边的比例 |
 | `labels` | `""` | 类名文本文件，一行一个；留空则用数字 |
 
+### `semantic_segmenter`（`rcdl_ros::SemanticSegmenter`）
+
+逐像素分类（PP-LiteSeg、YOLO 语义分割头、可行驶区域头）。从 `image` 收帧；在 `labels` 上发布与帧同尺寸的 `mono8`
+`sensor_msgs/Image`：每个像素的类别号（大于 254 的记作 255）。
+
+| 参数 | 默认值 | |
+|---|---|---|
+| `model` | | 语义分割模型 |
+| `num_classes` | 0 | 0：用模型自己的类别数 |
+| `output_index` | 0 | 放类别分数的那个模型输出 |
+
+### `obb_detector`（`rcdl_ros::ObbDetector`）
+
+旋转框检测（YOLO `-obb` 模型：航拍图、传送带上的包裹等不正放的东西）。从 `image` 收帧；在 `detections` 上发布
+`vision_msgs/Detection2DArray`，框的旋转角放在 `bbox.center.theta`（弧度）。`overlay` 画的是包住旋转框的正框。
+
+| 参数 | 默认值 | |
+|---|---|---|
+| `model` | | 旋转框模型 |
+| `score_threshold`、`nms_threshold`、`max_detections` | 0.25、0.4、300 | 重叠按旋转框算 |
+| `labels` | `dota` | `dota`：类别号写成 DOTA-v1 的 15 个类名；`ids`：写数字 |
+
+### `face_detector`（`rcdl_ros::FaceDetector`）
+
+人脸（RetinaFace）；配上身份模型和图库时还能认出是谁（ArcFace R50、LVFace-T）。从 `image` 收帧；输出：
+
+- `faces`（`rcdl_msgs/PoseDetectionArray`）：每张脸的框和五个关键点（两眼、鼻尖、两个嘴角，画面左边的在前）；
+- `detections`：同样的框，给 overlay 或跟踪器用。
+
+没有图库时，每张脸的结果是（`face`，检测分数）。有图库时：最相似的那个人的余弦相似度达到 `match_threshold`，结果是
+（人名，相似度），否则是（`unknown`，相似度）；后面再跟（`face`，检测分数）。图库是一个放照片的目录：`<人名>.jpg`
+（或 `.png`），或者一个人一个子目录 `<人名>/`，放这个人的几张照片；每张照片取其中最大的那张脸。
+
+| 参数 | 默认值 | |
+|---|---|---|
+| `model` | | 人脸检测模型（RetinaFace） |
+| `score_threshold`、`nms_threshold`、`max_detections` | 0.5、0.4、100 | |
+| `recognition_model` | `""` | 身份模型；有它时，节点会把有人脸的帧用 RGA 转成 BGR，供对齐使用 |
+| `recognition_input` | `rgb888` | 身份模型的通道顺序 |
+| `gallery` | `""` | 已知人脸的目录 |
+| `match_threshold` | 0.4 | （RCDL 的测试里，不同人之间的相似度在 -0.1 到 0.1，同一张脸在 0.9 以上） |
+| `model_input` | `bgr888` | RetinaFace 是用 BGR 训练的 |
+
+### `text_reader`（`rcdl_ros::TextReader`）
+
+读出画面里的文字（PP-OCR：检测模型找出文字行，识别模型逐行读）。从 `image` 收帧；在 `text` 上发布
+`rcdl_msgs/TextLineArray`：每行的四边形（`corners`：左上、右上、右下、左下四个角的 x、y）、内容和两个模型的置信度，
+从上到下排列。读不出内容的行不发。
+
+检测模型和其他模型节点一样直接吃帧的 dma-buf。随后把每一行从帧里裁出来摆正（RGA 先把整帧转成 BGR 一次，CPU 逐行做透视变换），
+有方向模型时把倒着的行转过来，再按 PP-OCR 的做法放进识别模型的输入（按高度缩放，右边补齐）。一页文字一帧有好几行，
+每秒只能处理几帧。
+
+| 参数 | 默认值 | |
+|---|---|---|
+| `model` | | 文字检测模型（`ppocrv4_det`、`ppocrv5_det`、`ppocrv6_medium_det`） |
+| `recognition_model` | | 文字识别模型 |
+| `dictionary` | | 它的字符表（`ppocr_keys_*.txt`） |
+| `paddle_special` | false | 字符表是原始的 `ppocr_keys` 文件：补上空白符和空格 |
+| `recognition_softmax` | false | 导出时没带 softmax 的识别模型（`_logits` 那些）设为 true |
+| `recognition_input`、`input_scale`、`input_shift` | `rgb888`、1/255、0 | 识别模型的通道顺序；输入是浮点时像素的缩放 |
+| `angle_model` | `""` | 方向模型（`ppocr_cls`）：倒着的行会被转过来 |
+| `angle_threshold` | 0.9 | |
+| `bin_threshold`、`box_threshold`、`unclip_ratio` | 0.3、0.6、1.5 | 检测模型的参数（PP-OCRv6：0.2、0.45、1.4） |
+
+各版本模型该怎么设，见 Hugging Face 上的模型卡（`ruisv/rcdl-ppocr`）。
+
+### `stereo_matcher`（`rcdl_ros::StereoMatcher`）
+
+双目测深（Lite Any Stereo）。从 `left/image` 和 `right/image` 收帧（校正过的一对，尺寸相同），按时间戳配对；输出
+（沿用左帧的 header）：
+
+- `disparity`（`32FC1`，与左帧同尺寸）：左图每个像素在右图里的对应点偏了多少像素；
+- `depth`（`32FC1`，设了 `focal_px` 和 `baseline` 时）：`focal_px * baseline / disparity`，单位同 baseline；视差小于
+  `min_disparity` 处为 0。
+
+默认由 CPU 把帧缩放到模型输入：RGA 的缩放可能让画面错开最多一个源像素，而视差是亚像素级的几何量。
+
+| 参数 | 默认值 | |
+|---|---|---|
+| `model` | | 双目模型（`las2_s_640x384_fp16.rnpu`） |
+| `max_skew` | 0.0 | 两个时间戳相差不超过这么多秒就能配对；0：时间戳必须相同（同一个同步的来源） |
+| `focal_px`、`baseline`、`min_disparity` | 0、0、0.5 | 用于 `depth` |
+| `preprocess` | `cpu` | `cpu` 或 `auto`（能用 RGA 就用） |
+
 ### `camera`（`rcdl_ros::Camera`）
 
 V4L2 相机（USB、经 ISP 的 MIPI、HDMI 输入）在 `image` 上发布帧。相机自己的采集缓冲就是帧：每个缓冲导出为 dma-buf
@@ -275,6 +410,8 @@ V4L2 相机（USB、经 ISP 的 MIPI、HDMI 输入）在 `image` 上发布帧。
 |---|---|---|
 | `transport` | `auto` | `auto`：本板上 RCDL 节点发的帧直接拿帧本身，其他来源收普通图像；`rcdl`：只收帧；`plain`：只收普通图像 |
 | `report_period` | 5.0 | 日志里计时信息的间隔秒数；0 不输出 |
+| `npu_core` | -1 | （模型节点）用哪个 NPU 核：-1 任意，0、1、2 指定一个核，3 三个核一起。`.rnpu` 模型在同一个进程里的节点会自己分散到各个核上；跨进程或用 `.rknn` 模型时请指定 |
+| `autostart` | true | （所有节点）false：等待生命周期转换（见[受管节点](#受管节点生命周期)） |
 
 每个推理节点都在日志里、并在 `/diagnostics` 上（供 `rqt_runtime_monitor` 等工具查看）报告：每秒处理的帧数、它自己每帧的用时、
 从帧的时间戳到结果发出的用时，以及多少帧是不拷贝收到的、多少是普通图像、多少没收到。
@@ -285,6 +422,32 @@ V4L2 相机（USB、经 ISP 的 MIPI、HDMI 输入）在 `image` 上发布帧。
 - `ros2 run rcdl_ros frame_bench pub 宽 高 帧率 帧数` 配合 `ros2 run rcdl_ros frame_bench sub 帧数 [plain]`，
   或 `frame_bench intra 宽 高 帧率 帧数`：测你的板子上一跳的代价（上面那张表）。
 - `ros2 run rcdl_ros frame_info.py`：打印 `image` 上收到的内容；也是 Python 的示例。
+
+## 受管节点（生命周期）
+
+所有节点（C++ 和 Python）都是受管节点（[ROS 2 生命周期](https://design.ros2.org/articles/node_lifecycle.html)）。默认情况下
+它启动时自己转到 `active`，用起来和普通节点一样；途中出错（比如模型加载失败）就带着错误信息退出。`autostart:=false` 时它停在
+`unconfigured`，等生命周期管理器（Nav2 的、`launch_ros` 的事件）或你来操作：
+
+| 转换 | 节点做什么 |
+|---|---|
+| `configure` | 读参数，加载模型（或打开相机、文件），创建发布者 |
+| `activate` | 订阅输入：帧开始流过（来源节点开始解码或采集） |
+| `deactivate` | 取消订阅：没有帧，也没有结果；模型仍在内存里 |
+| `cleanup` | 释放模型、设备、发布者：NPU 内存还回去 |
+| `shutdown` | 以上全部，节点进入 `finalized` |
+
+```bash
+ros2 run rcdl_ros detector --ros-args -p model:=models/yolo11n_rk3588.rnpu -p autostart:=false
+ros2 lifecycle set /detector configure      # 这时模型已加载
+ros2 lifecycle set /detector activate       # 从下一帧起有检测结果
+ros2 lifecycle get /detector                # active [3]
+ros2 lifecycle set /detector deactivate     # 暂停
+ros2 lifecycle set /detector cleanup        # 模型已卸载
+```
+
+参数在 `configure` 时读取：要改参数，在节点处于 `unconfigured` 时改，再重新 configure。`vision.launch.py autostart:=false`
+让整张图都以未配置状态启动。模型节点在 `/diagnostics` 上的条目在激活之前显示 `inactive`。
 
 ## 语音与语言模型
 
@@ -326,33 +489,56 @@ ros2 action send_goal --feedback /chat rcdl_msgs/action/Chat "{prompt: '你好'}
 
 `benchmark.py` 按 ros2_benchmark 的方法测一条链路（NVIDIA 与高通公布的 ROS 2 数字就是这样测的）：以固定帧率把帧送进链路，
 在链路末端、另一个进程里收结果。每条链路测两次：输入每秒 30 帧（相机的帧率），以及它的**峰值吞吐**——丢帧不超过 5% 的最高输入帧率，
-每次把输入帧率提高四分之一来找。延迟从帧在源头的时间戳（VPU 刚解出来）算到结果到达基准进程；CPU 是整块板、八个核的占用。
+每次把输入帧率提高四分之一，越界后再折半两次来找。延迟从帧在源头的时间戳（VPU 刚解出来）算到结果到达基准进程；CPU 是整块板、八个核的占用。
 
-一块没有桌面的 RK3588 板，ROS 2 Jazzy（RoboStack），RCDL 0.6.0，默认调频（CPU `schedutil`，NPU `ondemand`），内核自带的 NPU 驱动；
-H.264 1080p 码流；所有节点在一个进程里；`.rnpu` 模型跑在 RCDL 自己的 NPU 运行时上：
+一块 RK3588 板（开着桌面会话，空闲），ROS 2 Jazzy（RoboStack），RCDL 0.7.0，默认调频（CPU `schedutil`，NPU `ondemand`），内核自带的 NPU 驱动；
+H.264 1080p 码流；所有节点在一个进程里（隔离式容器）；`.rnpu` 模型跑在 RCDL 自己的 NPU 运行时上：
 
 | 链路（模型） | 输入 | 输出（帧/秒） | 丢帧 | 延迟中位数 | p95 | 最大 | CPU |
 |---|---|---:|---:|---:|---:|---:|---:|
-| 解码 → 检测（YOLO11n） | 每秒 30 帧 | 30.0 | 0% | 27.6 ms | 28.7 ms | 31.9 ms | 22% |
-| | **峰值：48** | **48.0** | 0% | 19.5 ms | 20.5 ms | 22.5 ms | 21% |
-| 解码 → 分割（YOLOv8n-seg） | 每秒 30 帧 | 28.3 | 5.5% | 75.6 ms | 102.8 ms | 124.2 ms | 22% |
-| | **峰值：26.9** | **26.9** | 0% | 37.1 ms | 38.1 ms | 40.0 ms | 15% |
-| 解码 → 姿态（YOLOv8n-pose） | 每秒 30 帧 | 30.0 | 0% | 29.0 ms | 30.0 ms | 60.1 ms | 21% |
-| | **峰值：38** | **38.0** | 0% | 25.9 ms | 27.4 ms | 38.7 ms | 23% |
-| 解码 → 深度（Depth Anything V2 S，308） | 每秒 30 帧 | 7.7 | 74% | 177.5 ms | 213.7 ms | 290.7 ms | 45% |
-| | **峰值：7.3** | **7.3** | 0% | 260.0 ms | 322.5 ms | 387.9 ms | 44% |
-| 解码 → 跟踪（YOLO11n + ByteTrack） | 每秒 30 帧 | 30.0 | 0% | 27.9 ms | 28.6 ms | 29.0 ms | 20% |
-| | **峰值：48** | **48.0** | 0% | 19.6 ms | 20.8 ms | 22.2 ms | 20% |
-| 解码 → 分类（YOLO26n-cls） | 每秒 30 帧 | 30.0 | 0% | 6.1 ms | 7.1 ms | 8.6 ms | 7% |
-| | **峰值：185** | **178.7** | 3.4% | 5.4 ms | 9.0 ms | 30.1 ms | 27% |
+| 解码 → 检测（YOLO11n） | 每秒 30 帧 | 30.0 | 0% | 28.1 ms | 29.3 ms | 47.8 ms | 22% |
+| | **峰值：57** | **54.7** | 3.9% | 45.6 ms | 53.7 ms | 55.7 ms | 23% |
+| 解码 → 分割（YOLOv8n-seg） | 每秒 30 帧 | 29.2 | 2.7% | 81.7 ms | 101.3 ms | 104.4 ms | 14% |
+| | **峰值：34** | **32.8** | 3.5% | 76.9 ms | 89.8 ms | 91.5 ms | 14% |
+| 解码 → 姿态（YOLOv8n-pose） | 每秒 30 帧 | 30.0 | 0% | 29.1 ms | 29.8 ms | 33.0 ms | 22% |
+| | **峰值：43** | **42.9** | 0.1% | 55.1 ms | 68.7 ms | 75.6 ms | 26% |
+| 解码 → 深度（Depth Anything V2 S，308） | 每秒 30 帧 | 8.2 | 73% | 173.1 ms | 189.1 ms | 199.7 ms | 41% |
+| | **峰值：7.8** | **7.8** | 0% | 130.1 ms | 144.1 ms | 150.6 ms | 40% |
+| 解码 → 跟踪（YOLO11n + ByteTrack） | 每秒 30 帧 | 30.0 | 0% | 27.5 ms | 28.6 ms | 35.3 ms | 21% |
+| | **峰值：57** | **54.9** | 3.7% | 45.9 ms | 53.7 ms | 54.8 ms | 23% |
+| 解码 → 分类（YOLO26n-cls） | 每秒 30 帧 | 30.0 | 0% | 6.0 ms | 7.5 ms | 9.4 ms | 3% |
+| | **峰值：240** | **230.4** | 4.0% | 4.4 ms | 9.1 ms | 22.3 ms | 28% |
+| 解码 → 语义分割（PP-LiteSeg，Cityscapes） | 每秒 30 帧 | 20.2 | 33% | 121.5 ms | 137.5 ms | 141.3 ms | 19% |
+| | **峰值：19.2** | **19.2** | 0% | 73.8 ms | 75.0 ms | 84.2 ms | 18% |
+| 解码 → 旋转框（YOLOv8n-obb） | 每秒 30 帧 | 30.0 | 0% | 23.7 ms | 24.9 ms | 36.8 ms | 10% |
+| | **峰值：54** | **54.0** | 0% | 36.7 ms | 54.6 ms | 57.7 ms | 11% |
+| 解码 → 人脸（RetinaFace） | 每秒 30 帧 | 30.0 | 0% | 9.6 ms | 11.0 ms | 14.1 ms | 6% |
+| | **峰值：166** | **160.5** | 3.3% | 15.2 ms | 18.6 ms | 26.8 ms | 28% |
+| 解码 → 检测（RF-DETR Nano，fp16） | 每秒 30 帧 | 7.2 | 76% | 189.1 ms | 209.2 ms | 217.5 ms | 41% |
+| | **峰值：6.8** | **6.8** | 0% | 140.2 ms | 159.1 ms | 195.0 ms | 39% |
 
-- 每秒 30 帧时时钟在两帧之间降下来，每帧比峰值时慢（YOLO11n：27.6 ms 对 19.5 ms）。
+- 每秒 30 帧时时钟在两帧之间降下来，每帧比满负荷时慢。峰值时节点的队列（两帧）是满的，那里的延迟大部分是排队。
 - 分割链路只出框：没有人订阅 `mask`。要掩码时每个实例在 CPU 上多约 6 ms。
-- Depth Anything 在 NPU 上每帧约 116 ms。峰值时节点的队列（两帧）是满的，那里的延迟就是排队。
-- 在一块跑着桌面会话的 RK3588S 板上，同样的链路峰值为：检测 37、分割 23、姿态 30、深度 7.2、跟踪 37、分类 91 帧/秒，
-  延迟的 p95 可达中位数的两三倍：桌面占用了 CPU 时间和内存带宽。
+- Depth Anything 在 NPU 上每帧约 116 ms，fp16 的 RF-DETR 约 130 ms。
+- 同一条检测链路每个节点各占一个进程（`--separate`）时峰值 54.5 帧/秒：跨进程的代价在吞吐上看不出来。
+- 0.6.0 公布的同样几条链路峰值更低（检测 48、分割 26.9、姿态 38）：那时节点装在多线程容器里（见[调优](#调优)）。
 
-在你的板上跑：`ros2 run rcdl_ros benchmark.py --video 你的_1080p.h264 --models models`（`--separate` 让每个节点各占一个进程；其余见 `--help`）。
+### 多路流
+
+`streams.launch.py` 每路一个来源、一个检测节点，每路一个进程，检测节点轮流用 NPU 的三个核。同一块板上四路 1080p H.264、YOLO11n，
+每路按每秒 54 帧送（比它能处理的多）：
+
+| | 四路合计（帧/秒） | 每路 |
+|---|---:|---|
+| ROS 2（`streams.launch.py`） | **155.8** | 31.3、47.0、46.4、31.1 |
+| 不经 ROS 的 RCDL：每路一个解码器和一个 `DetectionPipeline`，各一个线程 | 159.3 | |
+| 不经 ROS 的 RCDL：每路一个 `AsyncVideoDetectionPipeline` | 169.3 | |
+
+第一路和第四路共用一个核（四路、三个核），三种情形都一样。ROS 链路与库里同类的流水线持平（98%）；库的异步流水线把一路里
+相继几帧的 letterbox、推理和解码重叠起来，还多 9%。只跑一路时：ROS 56.8 帧/秒，库 43.5（同步）和 54.7（异步）——在 ROS 里解码在自己的线程里。
+`benchmark.py --streams 4` 按 ros2_benchmark 的方法测（各路同一个帧率）：131.8 帧/秒，由共用核的那两路决定。
+
+在你的板上跑：`ros2 run rcdl_ros benchmark.py --video 你的_1080p.h264 --models models`（`--tasks` 选链路，`--separate` 让每个节点各占一个进程，`--streams 4` 跑四路；其余见 `--help`）。
 
 ## 帧是怎么传的
 
@@ -394,6 +580,10 @@ ros2 run rcdl_ros image_converter --ros-args -p width:=640 -p height:=360 -p for
 
 转换在 RGA 上进行，而且只在有查看者订阅时才做。之后拷进普通消息的只是一幅小图。
 
+在另一台机器上看，改发 JPEG：`ros2 run rcdl_ros video_encoder --ros-args -p codec:=jpeg -r image:=/overlay/image
+-r image/rcdl:=/overlay/image/rcdl` 发布 `/overlay/image/compressed`，`rqt_image_view`、rviz（`compressed` 传输）和
+Foxglove 都能直接显示。
+
 ## 跨板
 
 机器之间传压缩视频：一块板上 `video_encoder`，另一块板上 `video_decoder`。到达后又是 dma-buf 帧，后面继续不拷贝。
@@ -410,6 +600,7 @@ ros2 run rcdl_ros detector --ros-args -p model:=models/yolo11n_rk3588.rnpu \
 ```
 
 两块板要用相同的 `ROS_DOMAIN_ID`，网络要能让 DDS 发现对方。1080p 在 6 Mbit/s 下每秒不到 1 MB，原始帧则是每秒 93 MB。
+编码器设 `codec:=jpeg` 则每帧作为一张 JPEG 发在 `image/compressed` 上（带宽更大，但不用等关键帧，任何查看器都能读）；解码器也收这个话题。
 
 ## 用 C++ 写自己的节点
 
@@ -418,8 +609,7 @@ ros2 run rcdl_ros detector --ros-args -p model:=models/yolo11n_rk3588.rnpu \
 ```cmake
 find_package(rcdl_transport REQUIRED)
 find_package(rcdl REQUIRED)
-ament_target_dependencies(my_node rclcpp rcdl_transport)
-target_link_libraries(my_node rcdl::rcdl)
+target_link_libraries(my_node rclcpp::rclcpp rcdl_transport::rcdl_transport rcdl::rcdl)
 ```
 
 **收帧：**
@@ -439,7 +629,8 @@ sub_ = std::make_unique<rcdl_transport::FrameSubscriber>(
 ```
 
 `frame->view` 就是 RCDL 的 `ImageView`：RCDL 里所有接收图像的函数都接收它
-（`rcdl::rgaResize`、`DetectionPipeline::process`、`VideoEncoder::encode` 等）。
+（`rcdl::rgaResize`、`DetectionPipeline::process`、`VideoEncoder::encode` 等）。第一个参数可以是任意节点：`rclcpp::Node`
+里写 `this`，`rclcpp_lifecycle::LifecycleNode` 里写 `*this`（凡是能构造 `rclcpp::node_interfaces::NodeInterfaces` 的都行）。
 
 **发帧：**
 
@@ -479,7 +670,7 @@ class Reader(Node):
 
 - 打包格式（`BGR888` 等）得到 `[高, 宽, 通道]`。NV12 得到按行排列的整块缓冲，每行 `wstride` 字节：
   前 `height` 行是亮度平面，色度平面从第 `hstride` 行开始。
-- `frame.fd` 是 dma-buf 的描述符，可交给接收 fd 的接口。
+- `frame.fd` 是 dma-buf 的描述符，可交给接收 fd 的接口（要不拷贝地在帧上跑 RCDL 的模型，请用 C++ 写节点：RCDL 的 Python 接口收的是 numpy 数组）。
 - 要在帧之后继续用的数据请拷贝（`pixels.copy()`），并尽快离开 `with` 块。
 - 其他机器上的、以及非 RCDL 节点发布的帧不会从这里收到：按通常的方式订阅它们的 `sensor_msgs/Image`。
 
@@ -489,7 +680,10 @@ class Reader(Node):
   要知道一条链路能持续跑多快，就像 `benchmark.py` 那样逐步提高 `fps`，直到开始丢帧（见[基准测试](#基准测试)）。节点的日志行能看出慢的是它自己（每帧用时）还是上游。
 - **解码器的 `max_held`：**订阅者确实需要同时留住几帧（跟踪、攒批）时调大；每加一帧要多占解码器的缓冲（1080p 的 NV12 一帧 3 MB）。
 - **一个进程还是多个。**进程内一跳 0.5 ms，进程间 0.8 ms：按想要的隔离程度来选，不必按速度选。
-  容器里有多个节点同时计算时用 `component_container_mt`。
+- **容器。**launch 文件把节点装进隔离式容器：每个节点有自己的执行器和线程，节点可以同时计算，谁也不等谁。
+  多线程容器（`component_container_mt`）会让模型节点慢很多：实测检测链路在那里每秒 39 帧，隔离式容器里 54 帧
+  （帧已就绪而节点还在忙时，它的执行器在空转）。`RCDL_ROS_CONTAINER=single`（所有节点一个线程）或 `multi` 让 launch 文件换用别的容器。
+  自己写容器时，把模型节点装进 `component_container_isolated`（Lyrical：`component_container --isolated`），或单线程容器。
 - **时钟。**默认调频下，帧率低时板子在两帧之间会降频，每帧的用时变长（YOLO11n 在每秒 30 帧时是 23 ms，而不是 18 ms）。
   帧率不受影响；对延迟敏感的链路可以把 CPU 调频策略设为 `performance`。
 - **QoS。**节点在帧话题上用可靠、小深度的 QoS：引用很小，丢一条就是丢一帧。跟不上的订阅者会跳帧，而不是越积越晚。
@@ -511,10 +705,9 @@ class Reader(Node):
 
 ## 限制
 
-- ROS 2 Jazzy，经 conda（RoboStack）安装。用 apt 装在系统里的 ROS 暂不支持。
-- RCDL 的其他任务（人脸、文字、开放词表检测、可提示分割、双目、超分辨率……）还没有节点：
+- 经 conda（RoboStack）安装的 ROS 2 Jazzy 与 Lyrical，Python 3.12；用 apt 装的 ROS 2 要从源码编译 RCDL（测过：Ubuntu 24.04 与 Jazzy）。
+- RCDL 的其他任务（开放词表检测、可提示分割、超分辨率、光流、全身姿态……）没有节点：
   在自己的节点里通过 RCDL 的 C++ 或 Python 接口调用，帧的收取方式如上文所示。
-- 节点不是 lifecycle 节点。
 - 相机节点用内核的虚拟测试相机（`vivid`）测过除 MJPEG 外的上述各格式；MJPEG 走的是 RCDL 单独测试过的同一个硬件 JPEG 解码器。
 - 语音：上面列出的普通话模型，16 kHz 单声道，声音经 ALSA 的 `arecord` 和 `aplay`（alsa-utils）。
 - 帧在同一用户、同一网络命名空间的进程之间共享。
@@ -525,7 +718,7 @@ class Reader(Node):
 这些包在仓库的 `ros/` 下：它就是一个 colcon 工作区的 `src`。
 
 ```
-ros/rcdl_msgs        FrameRef、Audio、Keypoint2D、PoseDetection(Array)、Chat action
+ros/rcdl_msgs        FrameRef、Audio、Keypoint2D、PoseDetection(Array)、TextLine(Array)、Chat action
 ros/rcdl_transport   Frame、FramePublisher、FrameSubscriber、FramePool、帧通道（C++）
 ros/rcdl_ros         C++ 节点（src/）、Python 节点（scripts/）、launch 文件、
                      rcdl_ros.frames 与 rcdl_ros.audio（Python）、测试
@@ -535,7 +728,9 @@ ros/rcdl_ros         C++ 节点（src/）、Python 节点（scripts/）、launch
 
 ```bash
 conda create -n rcdl-ros-dev -c robostack-jazzy -c conda-forge python=3.12 ros-jazzy-ros-base \
-    ros-jazzy-vision-msgs ros-jazzy-rclcpp-components colcon-common-extensions cmake ninja compilers libopencv
+    ros-jazzy-vision-msgs ros-jazzy-diagnostic-msgs ros-jazzy-rclcpp-components ros-jazzy-rclcpp-lifecycle \
+    ros-jazzy-ros2lifecycle colcon-common-extensions cmake ninja compilers libopencv
+# （Lyrical：同样用 robostack-lyrical 和 ros-lyrical-*）
 conda activate rcdl-ros-dev
 
 cmake --install build --prefix $HOME/rcdl-prefix          # 把 RCDL 自己的构建安装到某处
@@ -545,20 +740,25 @@ source install/setup.bash
 export LD_LIBRARY_PATH=$HOME/rcdl-prefix/lib:$LD_LIBRARY_PATH
 ```
 
-C++ 节点不使用 OpenCV 和 `cv_bridge`：RCDL 链接了它自己的 OpenCV，同一进程里再来一个版本容易出问题。
+C++ 节点不使用 `cv_bridge`。有两个节点用到 OpenCV（人脸图库读照片、文字行的透视变换），用的也只是 RCDL 自己链接的那一份：
+同一进程里再来一个版本容易出问题。
 
 **测试**（`ros/rcdl_ros/test`）在板上运行，需要一段短视频和模型：
 
 ```bash
 export RCDL_ROS_VIDEO=people.h264 RCDL_ROS_MODEL=models/yolo11n_rk3588.rnpu   # RCDL_ROS_MODELS：模型目录
+export RCDL_ROS_DATA=data                     # 仓库里的图片
 export RCDL_ROS_LLM=qwen3.5-0.8b-w8           # 可选：对话节点
 export RCDL_ROS_CAMERA=/dev/video0 RCDL_ROS_CAMERA_FORMATS=nv12,yuyv           # 可选：相机
 python -m pytest ros/rcdl_ros/test -q
 ```
 
-它们检查：进程之间的一跳没有拷贝；每个视觉节点的结果在每一帧上都与库本身的相同（框、关节点、轨迹、类别相同，掩码像素相同，深度图逐位相同）；
-launch 文件里的整条链路能运行（一个进程和多个进程）；Python 节点能收到帧；相机节点在每种格式下都直接交出采集缓冲，且各格式的画面一致；
-语音整图能听到唤醒词和随后的请求（有模型时还能回答）；对话 action 能流式返回回答。缺少资源的测试会跳过。
+`RCDL_ROS_DATA`（仓库的 `data/`，默认在模型目录旁边）里是测试用来生成视频的图片。它们检查：进程之间的一跳没有拷贝；
+每个视觉节点的结果在每一帧上都与库本身的相同（框、关节点、轨迹、类别、人脸、文字相同，掩码与类别图的像素相同，深度图与视差图逐位相同）；
+人脸节点能叫出图库里的人名；`autostart:=false` 的节点按生命周期转换工作；被重映射的节点能收另一个节点的普通图像；
+帧能以 JPEG 发出、再解回帧；launch 文件里的整条链路能运行（一个进程和多个进程）；Python 节点能收到帧；
+相机节点在每种格式下都直接交出采集缓冲，且各格式的画面一致；语音整图能听到唤醒词和随后的请求（有模型时还能回答）；
+对话 action 能流式返回回答。缺少资源的测试会跳过。
 
 **帧通道**（`rcdl_transport/channel.hpp`）：发布端在一个抽象的 Unix 套接字（`SOCK_SEQPACKET`）上监听。每一帧，每个已连接的订阅者收到一个包：
 帧的令牌，附带描述符（`SCM_RIGHTS`）；订阅者放手时把令牌发回来。与发布端同进程的订阅者通过进程内的一张表找到发布端，直接拿到帧对象。

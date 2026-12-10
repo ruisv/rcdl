@@ -78,6 +78,8 @@ class JpegDecoder {
   /// frame (a truncated or unsupported file — notably progressive JPEG, which
   /// the VPU does not do).
   bool decode(const std::uint8_t* data, std::size_t size, VideoFrame& out);
+  /// The same, the frame carrying `pts_us` (VideoFrame::ptsUs), as a video decoder's frames do.
+  bool decode(const std::uint8_t* data, std::size_t size, VideoFrame& out, std::uint64_t pts_us);
   bool decode(const std::vector<std::uint8_t>& data, VideoFrame& out) {
     return decode(data.data(), data.size(), out);
   }

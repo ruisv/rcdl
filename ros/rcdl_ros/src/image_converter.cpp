@@ -9,7 +9,8 @@
 //   width, height (int, 0)   the output size; 0 keeps the input's
 //   format (string, "BGR888")  NV12 | BGR888 | RGB888 | RGBA8888 | BGRA8888 | GRAY8
 //   pool (int, 6)            output buffers; a frame is skipped while all are held
-//   transport (string, "auto")
+//   transport (string, "auto")  autostart (bool, true)
+#include "common.hpp"
 #include "rcdl/rcdl.h"
 #include "rcdl_transport/pool.hpp"
 #include "rcdl_transport/publisher.hpp"
@@ -19,24 +20,40 @@
 
 namespace rcdl_ros {
 
-class ImageConverter : public rclcpp::Node {
+class ImageConverter : public ManagedNode {
  public:
-  explicit ImageConverter(const rclcpp::NodeOptions& options) : Node("image_converter", options) {
-    width_ = int(declare_parameter<int>("width", 0));
-    height_ = int(declare_parameter<int>("height", 0));
-    const std::string format = declare_parameter<std::string>("format", "BGR888");
-    format_ = rcdl_transport::formatFromName(format);
-    if (format_ == rcdl::PixelFormat::Unknown) throw std::runtime_error("image_converter: unknown format " + format);
-    limit_ = std::size_t(std::max<int64_t>(2, declare_parameter<int>("pool", 6)));
-    const std::string transport = declare_parameter<std::string>("transport", "auto");
-    pub_ = std::make_unique<rcdl_transport::FramePublisher>(this, "image_out", rclcpp::QoS(4).reliable());
-    using Mode = rcdl_transport::FrameSubscriber::Mode;
-    const Mode mode = transport == "rcdl" ? Mode::kRcdl : transport == "plain" ? Mode::kPlain : Mode::kAuto;
-    sub_ = std::make_unique<rcdl_transport::FrameSubscriber>(
-        this, "image", rclcpp::QoS(2).reliable(), [this](rcdl_transport::FramePtr f) { onFrame(std::move(f)); }, mode);
+  explicit ImageConverter(const rclcpp::NodeOptions& options) : ManagedNode("image_converter", options) {
+    declare_parameter<int>("width", 0);
+    declare_parameter<int>("height", 0);
+    declare_parameter<std::string>("format", "BGR888");
+    declare_parameter<int>("pool", 6);
+    declare_parameter<std::string>("transport", "auto");
+    start();
   }
 
  private:
+  void onConfigure() override {
+    width_ = int(get_parameter("width").as_int());
+    height_ = int(get_parameter("height").as_int());
+    const std::string format = get_parameter("format").as_string();
+    format_ = rcdl_transport::formatFromName(format);
+    if (format_ == rcdl::PixelFormat::Unknown) throw std::runtime_error("image_converter: unknown format " + format);
+    limit_ = std::size_t(std::max<int64_t>(2, get_parameter("pool").as_int()));
+    mode_ = transportMode(get_parameter("transport").as_string());
+    pub_ = std::make_unique<rcdl_transport::FramePublisher>(*this, "image_out", rclcpp::QoS(4).reliable());
+  }
+  void onActivate() override {
+    sub_ = std::make_unique<rcdl_transport::FrameSubscriber>(
+        *this, "image", rclcpp::QoS(2).reliable(), [this](rcdl_transport::FramePtr f) { onFrame(std::move(f)); },
+        mode_);
+  }
+  void onDeactivate() override { sub_.reset(); }
+  void onCleanup() override {
+    sub_.reset();
+    pub_.reset();
+    pool_.reset();
+  }
+
   void onFrame(rcdl_transport::FramePtr in) {
     if (pub_->subscribers() == 0) return;  // (nobody looks: no work)
     const rcdl::ImageView& v = in->view;
@@ -60,6 +77,7 @@ class ImageConverter : public rclcpp::Node {
   int width_ = 0, height_ = 0;
   rcdl::PixelFormat format_ = rcdl::PixelFormat::BGR888;
   std::size_t limit_ = 6;
+  rcdl_transport::FrameSubscriber::Mode mode_ = rcdl_transport::FrameSubscriber::Mode::kAuto;
   std::shared_ptr<rcdl_transport::FramePool> pool_;
   std::unique_ptr<rcdl_transport::FramePublisher> pub_;
   std::unique_ptr<rcdl_transport::FrameSubscriber> sub_;

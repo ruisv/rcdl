@@ -10,38 +10,52 @@ Parameters:
   after_wake_word (bool, false)   listen only after a wake word (`wake_word`, std_msgs/String, from
                                   wake_word), for one utterance
   listen_timeout (double, 5.0)    (after_wake_word) seconds to wait for it
+  autostart (bool, true)          false: wait for a lifecycle manager (configure loads the models)
 """
 import time
 
 import rclpy
 from rclpy.executors import ExternalShutdownException
-from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy
 from std_msgs.msg import Bool, String
 
 import rcdl
 from rcdl_msgs.msg import Audio
 from rcdl_ros import audio
+from rcdl_ros.managed import ManagedNode
 
 
-class SpeechRecognizer(Node):
+class SpeechRecognizer(ManagedNode):
     def __init__(self):
         super().__init__("speech_recognizer")
-        models = self.declare_parameter("models", "models").value
-        self.after_wake = self.declare_parameter("after_wake_word", False).value
-        self.timeout = self.declare_parameter("listen_timeout", 5.0).value
+        self.declare_parameter("models", "models")
+        self.declare_parameter("after_wake_word", False)
+        self.declare_parameter("listen_timeout", 5.0)
+        self.qos = QoSProfile(depth=50, reliability=ReliabilityPolicy.RELIABLE)
+        self.start()
+
+    def configure(self):
+        models = self.get_parameter("models").value
+        self.after_wake = self.get_parameter("after_wake_word").value
+        self.timeout = self.get_parameter("listen_timeout").value
         self.vad = rcdl.VadSegmenter(*audio.model_files(models, "vad"))
         self.asr = rcdl.ParaformerAsr.from_files(*audio.model_files(models, "asr"))
+        self.pub = self.create_publisher(String, "text", self.qos)
+
+    def activate(self):
         self.awake = not self.after_wake
         self.listen_until = 0.0
         self.muted = False
-        qos = QoSProfile(depth=50, reliability=ReliabilityPolicy.RELIABLE)
-        self.pub = self.create_publisher(String, "text", qos)
-        self.create_subscription(Bool, "speaking", self.on_speaking, qos)
+        self.vad.reset()
+        self.subscribe(Bool, "speaking", self.on_speaking, self.qos)
         if self.after_wake:
-            self.create_subscription(String, "wake_word", self.on_wake, qos)
-        self.create_subscription(Audio, "audio", self.on_audio, qos)
+            self.subscribe(String, "wake_word", self.on_wake, self.qos)
+        self.subscribe(Audio, "audio", self.on_audio, self.qos)
         self.get_logger().info("listening" + (" after a wake word" if self.after_wake else ""))
+
+    def cleanup(self):
+        self.vad = self.asr = None
+        self.destroy_publisher(self.pub)
 
     def on_speaking(self, msg):
         if msg.data and not self.muted:

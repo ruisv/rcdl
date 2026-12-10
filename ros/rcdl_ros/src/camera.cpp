@@ -20,6 +20,8 @@
 //   frame_id (string, "camera")
 //   max_held (int, 2)        frames one subscriber in another process may hold at once
 //   wait_for_subscribers (bool, true)  capture only while somebody listens
+//   autostart (bool, true)   false: wait for a lifecycle manager (configure opens the device,
+//                            activate captures, deactivate stops, cleanup closes it)
 #include <fcntl.h>
 #include <linux/videodev2.h>
 #include <poll.h>
@@ -36,6 +38,7 @@
 #include <thread>
 #include <vector>
 
+#include "node.hpp"
 #include "rcdl/rcdl.h"
 #include "rcdl_transport/pool.hpp"
 #include "rcdl_transport/publisher.hpp"
@@ -107,36 +110,66 @@ struct Device {
 
 }  // namespace
 
-class Camera : public rclcpp::Node {
+class Camera : public ManagedNode {
  public:
-  explicit Camera(const rclcpp::NodeOptions& options) : Node("camera", options) {
-    path_ = declare_parameter<std::string>("device", "/dev/video0");
-    width_ = int(declare_parameter<int>("width", 1280));
-    height_ = int(declare_parameter<int>("height", 720));
-    format_ = declare_parameter<std::string>("format", "auto");
-    fps_ = declare_parameter<double>("fps", 30.0);
-    nbuf_ = int(std::max<int64_t>(2, declare_parameter<int>("buffers", 6)));
-    frame_id_ = declare_parameter<std::string>("frame_id", "camera");
-    wait_ = declare_parameter<bool>("wait_for_subscribers", true);
+  explicit Camera(const rclcpp::NodeOptions& options) : ManagedNode("camera", options) {
+    declare_parameter<std::string>("device", "/dev/video0");
+    declare_parameter<int>("width", 1280);
+    declare_parameter<int>("height", 720);
+    declare_parameter<std::string>("format", "auto");
+    declare_parameter<double>("fps", 30.0);
+    declare_parameter<int>("buffers", 6);
+    declare_parameter<std::string>("frame_id", "camera");
+    declare_parameter<bool>("wait_for_subscribers", true);
+    declare_parameter<int>("max_held", 2);
+    start();
+  }
+  ~Camera() override { stopCapture(); }
+
+ private:
+  // configure: the device opened, its format set, its buffers made; activate: capture
+  // (from the first subscriber on); deactivate: the stream stopped; cleanup: the device closed.
+  void onConfigure() override {
+    path_ = get_parameter("device").as_string();
+    width_ = int(get_parameter("width").as_int());
+    height_ = int(get_parameter("height").as_int());
+    format_ = get_parameter("format").as_string();
+    fps_ = get_parameter("fps").as_double();
+    nbuf_ = int(std::max<int64_t>(2, get_parameter("buffers").as_int()));
+    frame_id_ = get_parameter("frame_id").as_string();
+    wait_ = get_parameter("wait_for_subscribers").as_bool();
     rcdl_transport::FramePublisher::Options po;
-    po.max_held = std::size_t(std::max<int64_t>(1, declare_parameter<int>("max_held", 2)));
+    po.max_held = std::size_t(std::max<int64_t>(1, get_parameter("max_held").as_int()));
+    pixel_ = rcdl::PixelFormat::Unknown;
     open();
-    pub_ = std::make_unique<rcdl_transport::FramePublisher>(this, "image", rclcpp::QoS(4).reliable(), po);
+    pub_ = std::make_unique<rcdl_transport::FramePublisher>(*this, "image", rclcpp::QoS(4).reliable(), po);
+  }
+  void onActivate() override {
+    stop_ = false;
     thread_ = std::thread([this] { run(); });
   }
-  ~Camera() override {
+  void onDeactivate() override { stopCapture(); }
+  void onCleanup() override {
+    stopCapture();
+    pub_.reset();
+    jpeg_.reset();
+    pool_.reset();
+    dev_.reset();  // (closed when the last frame out lets go of it too)
+  }
+  void stopCapture() {
     stop_ = true;
     if (thread_.joinable()) thread_.join();
     if (dev_) {
-      pub_->forget();
+      if (pub_) pub_->forget();
       std::lock_guard<std::mutex> g(dev_->mu);
-      dev_->streaming = false;
-      std::uint32_t type = dev_->type;
-      xioctl(dev_->fd, VIDIOC_STREAMOFF, &type);
+      if (dev_->streaming) {
+        dev_->streaming = false;
+        std::uint32_t type = dev_->type;
+        xioctl(dev_->fd, VIDIOC_STREAMOFF, &type);
+      }
     }
   }
 
- private:
   void fail(const std::string& what) { throw std::runtime_error("camera " + path_ + ": " + what + ": " + std::strerror(errno)); }
 
   void open() {
@@ -262,7 +295,7 @@ class Camera : public rclcpp::Node {
                                                     : "copied into a dma-buf per frame");
   }
 
-  void start() {
+  void startStream() {
     for (std::uint32_t i = 0; i < dev_->buffers.size(); ++i) {
       v4l2_buffer b{};
       v4l2_plane planes[VIDEO_MAX_PLANES]{};
@@ -294,7 +327,7 @@ class Camera : public rclcpp::Node {
           continue;
         }
         if (!started) {
-          start();
+          startStream();
           started = true;
         }
         pollfd p{dev_->fd, POLLIN, 0};

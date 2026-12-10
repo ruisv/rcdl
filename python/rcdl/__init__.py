@@ -1243,7 +1243,7 @@ def decode_video(path: str, codec: str | None = None, max_frames: int | None = N
         ext = os.path.splitext(path)[1].lower().lstrip(".")
         codec = {"264": "h264", "h264": "h264", "avc": "h264",
                  "265": "h265", "h265": "h265", "hevc": "h265",
-                 "vp9": "vp9", "av1": "av1", "ivf": "av1"}.get(ext, "h264")
+                 "vp9": "vp9", "av1": "av1", "ivf": "av1", "mjpeg": "mjpeg", "mjpg": "mjpeg"}.get(ext, "h264")
 
     dec = VideoDecoder(codec=codec, **kwargs)
     n = 0

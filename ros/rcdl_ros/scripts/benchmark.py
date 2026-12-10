@@ -6,14 +6,19 @@ came out, the frames that were lost, the latency (from a frame's stamp at its so
 arriving here: mean, median, 95th percentile, worst) and the CPU (all cores, the whole board) are
 reported. Each graph runs at the source's rate (`--fps`, a camera's 30 by default), and then at
 its peak throughput: the highest rate it keeps up with, losing at most 5% of the frames, found by
-raising the source's rate step by step (or lowering it, for a graph slower than the camera).
+raising the source's rate a quarter at a time and then halving the step twice (or lowering it, for
+a graph slower than the camera).
 
     ros2 run rcdl_ros benchmark.py --video street_1080p.h264 --models models \\
-        [--tasks detect,segment,pose,depth,track,classify] [--seconds 20] [--separate] [--markdown out.md]
+        [--tasks detect,segment,pose,depth,track,classify,semantic,obb,face,detr] [--seconds 20] \\
+        [--separate] [--streams 4] [--markdown out.md]
 
 The graphs are vision.launch.py's (a video_source decoding the stream on the VPU, the task's node
 on the NPU, frames between them without a copy), in one process; --separate runs each node as its
-own process. The models are the defaults below (scripts/fetch_models.sh), found in --models.
+own process. --streams N (detection only) runs streams.launch.py instead: N streams at once, each
+a source and a detector in its own process, the detectors spread over the NPU's cores; the rate
+is each stream's, the frames out all of them together. The models are the defaults below
+(scripts/fetch_models.sh), found in --models.
 
 The measuring takes as little as it can from the graph, as ros2_benchmark's monitor does: this
 process subscribes to the results only, counts the frames that went in from the rate they were
@@ -33,14 +38,21 @@ import rclpy
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy
 
-GRAPHS = {  # task: (model, its result topic, the message type's module and name, extra parameters)
-    "detect": ("yolo11n_rk3588.rnpu", "detections", ("vision_msgs.msg", "Detection2DArray"), ""),
-    "segment": ("yolov8n-seg_rk3588.rnpu", "detections", ("vision_msgs.msg", "Detection2DArray"), ""),
-    "pose": ("yolov8n-pose_rk3588.rnpu", "poses", ("rcdl_msgs.msg", "PoseDetectionArray"), ""),
-    "depth": ("depth_anything_v2_vits_308_rk3588.rnpu", "depth", ("sensor_msgs.msg", "Image"), ""),
-    "track": ("yolo11n_rk3588.rnpu", "tracks", ("vision_msgs.msg", "Detection2DArray"), ""),
-    "classify": ("yolo26n-cls_rk3588.rnpu", "classification", ("vision_msgs.msg", "Classification"),
+DETS = ("vision_msgs.msg", "Detection2DArray")
+POSES = ("rcdl_msgs.msg", "PoseDetectionArray")
+IMAGE = ("sensor_msgs.msg", "Image")
+GRAPHS = {  # graph: (vision.launch.py's task, model, its result topic, the message type, extra parameters)
+    "detect": ("detect", "yolo11n_rk3588.rnpu", "detections", DETS, ""),
+    "segment": ("segment", "yolov8n-seg_rk3588.rnpu", "detections", DETS, ""),
+    "pose": ("pose", "yolov8n-pose_rk3588.rnpu", "poses", POSES, ""),
+    "depth": ("depth", "depth_anything_v2_vits_308_rk3588.rnpu", "depth", IMAGE, ""),
+    "track": ("track", "yolo11n_rk3588.rnpu", "tracks", DETS, ""),
+    "classify": ("classify", "yolo26n-cls_rk3588.rnpu", "classification", ("vision_msgs.msg", "Classification"),
                  "apply_softmax=false"),
+    "semantic": ("semantic", "ppseg_rk3588.rnpu", "labels", IMAGE, ""),
+    "obb": ("obb", "yolov8n-obb_rk3588.rnpu", "detections", DETS, ""),
+    "face": ("face", "retinaface_rk3588.rnpu", "faces", POSES, ""),
+    "detr": ("detect", "rfdetr_nano_384_fp16.rnpu", "detections", DETS, "decoder=detr"),
 }
 
 
@@ -65,11 +77,13 @@ def cpu_times():
 
 
 class Monitor(Node):
-    def __init__(self, topic, msg_type):
+    def __init__(self, topics, msg_type):
         super().__init__("rcdl_benchmark_monitor")
         self.lat = []
         self.recording = False
-        self.create_subscription(msg_type, topic, self.on_result, QoSProfile(depth=100, reliability=ReliabilityPolicy.RELIABLE))
+        for topic in topics:
+            self.create_subscription(msg_type, topic, self.on_result,
+                                     QoSProfile(depth=100, reliability=ReliabilityPolicy.RELIABLE))
 
     def on_result(self, msg):
         if not self.recording:
@@ -80,16 +94,22 @@ class Monitor(Node):
 
 
 def run(task, args, fps, seconds):
-    model, topic, (module, name), extra = GRAPHS[task]
+    launch_task, model, topic, (module, name), extra = GRAPHS[task]
     model = os.path.join(args.models, model)
     msg_type = getattr(__import__(module, fromlist=[name]), name)
-    cmd = ["ros2", "launch", "rcdl_ros", "vision.launch.py", f"task:={task}", f"model:={model}",
-           f"video:={args.video}", f"fps:={fps}", f"separate:={str(args.separate).lower()}"]
+    if args.streams > 1:
+        cmd = ["ros2", "launch", "rcdl_ros", "streams.launch.py", f"videos:={args.video}", f"count:={args.streams}",
+               f"model:={model}", f"fps:={fps}", f"separate:={str(args.separate).lower()}"]
+        topics = [f"/stream{i}/{topic}" for i in range(args.streams)]
+    else:
+        cmd = ["ros2", "launch", "rcdl_ros", "vision.launch.py", f"task:={launch_task}", f"model:={model}",
+               f"video:={args.video}", f"fps:={fps}", f"separate:={str(args.separate).lower()}"]
+        topics = [topic]
     if extra:
         cmd.append(f"extra:={extra}")
     log = tempfile.TemporaryFile("w+")
     proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
-    node = Monitor(topic, msg_type)
+    node = Monitor(topics, msg_type)
     stop = threading.Event()
     def spin():
         if args.small:
@@ -123,10 +143,11 @@ def run(task, args, fps, seconds):
         log.seek(0)
         sys.exit(f"{task}: no results came out of the graph; its log:\n{log.read()[-3000:]}")
     out = len(lat) / elapsed
+    into = fps * max(1, args.streams)
     return {
         "rate": fps,
         "fps": out,
-        "lost": max(0.0, 1 - out / fps) if fps else 0.0,
+        "lost": max(0.0, 1 - out / into) if fps else 0.0,
         "mean": statistics.fmean(lat), "median": lat[len(lat) // 2], "p95": lat[int(0.95 * (len(lat) - 1))],
         "max": lat[-1], "cpu": 100.0 * (busy1 - busy0) / max(1, total1 - total0),
     }
@@ -136,14 +157,26 @@ def peak(task, args, first):
     """The highest source rate the graph keeps up with (at most `--lost` of the frames lost)."""
     tol = args.lost
     rate, good = first["rate"], (first if first["lost"] <= tol else None)
-    if good:  # up, by a quarter at a time, until frames are lost
+    if good:  # up, by a quarter at a time, until frames are lost; then twice halfway between
+        bad = None
         while rate < args.max_fps:
             rate = min(args.max_fps, round(rate * 1.25))
             r = run(task, args, rate, args.search_seconds)
             print(f"  {task}: {rate} fps in, {r['fps']:.1f} out, {r['lost'] * 100:.1f}% lost", flush=True)
             if r["lost"] > tol:
+                bad = rate
                 break
             good = r
+        for _ in range(2 if bad else 0):
+            mid = round((good["rate"] + bad) / 2)
+            if mid in (good["rate"], bad):
+                break
+            r = run(task, args, mid, args.search_seconds)
+            print(f"  {task}: {mid} fps in, {r['fps']:.1f} out, {r['lost'] * 100:.1f}% lost", flush=True)
+            if r["lost"] > tol:
+                bad = mid
+            else:
+                good = r
     else:  # down from what came out, until none are lost
         rate = first["fps"] * 0.95
         while rate > 0.5:
@@ -160,7 +193,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--video", required=True, help="an H.264 / H.265 stream (1080p for the published numbers)")
     ap.add_argument("--models", default="models", help="where the models are")
-    ap.add_argument("--tasks", default=",".join(GRAPHS), help="which graphs, comma-separated")
+    ap.add_argument("--tasks", default="detect,segment,pose,depth,track,classify",
+                    help=f"which graphs, comma-separated: {', '.join(GRAPHS)}")
     ap.add_argument("--fps", type=float, default=30.0, help="the source's rate for the first run")
     ap.add_argument("--seconds", type=float, default=20.0, help="each reported run's measurement")
     ap.add_argument("--search-seconds", type=float, default=10.0, help="each run of the search for the peak")
@@ -168,9 +202,12 @@ def main():
     ap.add_argument("--lost", type=float, default=0.05, help="the share of frames a sustained rate may lose")
     ap.add_argument("--max-fps", type=float, default=240.0, help="where the search for the peak stops")
     ap.add_argument("--separate", action="store_true", help="each node its own process")
+    ap.add_argument("--streams", type=int, default=1, help="(detect) this many streams at once (streams.launch.py)")
     ap.add_argument("--markdown", help="also write the table to this file")
     args = ap.parse_args()
     args.small = small_cores()
+    if args.streams > 1 and any(GRAPHS[t][0] != "detect" for t in args.tasks.split(",")):
+        sys.exit("--streams: the detection graphs only (detect, detr)")
     rclpy.init()
     rows = []
 

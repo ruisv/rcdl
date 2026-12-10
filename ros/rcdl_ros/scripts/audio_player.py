@@ -7,6 +7,7 @@ nodes do not listen then, so a robot does not hear itself.
 Parameters:
   device (string, "default")  the ALSA playback device (`aplay -L` lists them)
   output_dir (string, "")     write speech_001.wav, speech_002.wav ... here instead of playing
+  autostart (bool, true)      false: wait for a lifecycle manager
 """
 import os
 import queue
@@ -16,27 +17,37 @@ import threading
 import numpy as np
 import rclpy
 from rclpy.executors import ExternalShutdownException
-from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy
 from std_msgs.msg import Bool
 
 from rcdl_msgs.msg import Audio
 from rcdl_ros import audio
+from rcdl_ros.managed import ManagedNode
 
 
-class AudioPlayer(Node):
+class AudioPlayer(ManagedNode):
     def __init__(self):
         super().__init__("audio_player")
-        self.device = self.declare_parameter("device", "default").value
-        self.output_dir = self.declare_parameter("output_dir", "").value
-        if self.output_dir:
-            os.makedirs(self.output_dir, exist_ok=True)
+        self.declare_parameter("device", "default")
+        self.declare_parameter("output_dir", "")
         self.count = 0
         self.todo = queue.Queue()
-        qos = QoSProfile(depth=20, reliability=ReliabilityPolicy.RELIABLE)
-        self.speaking = self.create_publisher(Bool, "speaking", qos)
-        self.create_subscription(Audio, "speech", self.todo.put, qos)
+        self.qos = QoSProfile(depth=20, reliability=ReliabilityPolicy.RELIABLE)
         threading.Thread(target=self.run, daemon=True).start()
+        self.start()
+
+    def configure(self):
+        self.device = self.get_parameter("device").value
+        self.output_dir = self.get_parameter("output_dir").value
+        if self.output_dir:
+            os.makedirs(self.output_dir, exist_ok=True)
+        self.speaking = self.create_publisher(Bool, "speaking", self.qos)
+
+    def activate(self):
+        self.subscribe(Audio, "speech", self.todo.put, self.qos)
+
+    def cleanup(self):
+        self.destroy_publisher(self.speaking)
 
     def run(self):
         while rclpy.ok():

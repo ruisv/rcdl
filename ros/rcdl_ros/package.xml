@@ -2,14 +2,16 @@
 <?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
 <package format="3">
   <name>rcdl_ros</name>
-  <version>0.6.0</version>
-  <description>RCDL's ROS 2 nodes for Rockchip boards: cameras, hardware video decoding and encoding, detection, segmentation, pose, depth, tracking and classification on the NPU, speech and a language model, with frames passed between nodes without copies.</description>
+  <version>0.7.0</version>
+  <description>RCDL's ROS 2 nodes for Rockchip boards: cameras, hardware video and JPEG decoding and encoding, detection, instance and semantic segmentation, pose, depth, stereo, tracking, classification, faces and text on the NPU, speech and a language model; managed (lifecycle) nodes, with frames passed between nodes without copies.</description>
   <maintainer email="noreply@github.com">RCDL contributors</maintainer>
   <license>Apache-2.0</license>
   <buildtool_depend>ament_cmake</buildtool_depend>
   <buildtool_depend>ament_cmake_python</buildtool_depend>
   <depend>rclcpp</depend>
   <depend>rclcpp_components</depend>
+  <depend>rclcpp_lifecycle</depend>
+  <depend>lifecycle_msgs</depend>
   <depend>sensor_msgs</depend>
   <depend>std_msgs</depend>
   <depend>vision_msgs</depend>

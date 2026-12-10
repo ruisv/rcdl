@@ -12,6 +12,8 @@ find_package(ament_cmake REQUIRED)
 find_package(ament_cmake_python REQUIRED)
 find_package(rclcpp REQUIRED)
 find_package(rclcpp_components REQUIRED)
+find_package(rclcpp_lifecycle REQUIRED)
+find_package(lifecycle_msgs REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(std_msgs REQUIRED)
 find_package(vision_msgs REQUIRED)
@@ -24,10 +26,12 @@ find_package(rcdl REQUIRED)
 add_library(rcdl_ros_components SHARED
   src/video_source.cpp src/video_decoder.cpp src/video_encoder.cpp src/image_converter.cpp src/detector.cpp
   src/overlay.cpp src/camera.cpp src/segmenter.cpp src/pose_estimator.cpp src/depth_estimator.cpp src/tracker.cpp
-  src/classifier.cpp)
-target_link_libraries(rcdl_ros_components PUBLIC rcdl::rcdl)
-ament_target_dependencies(rcdl_ros_components PUBLIC
-  rclcpp rclcpp_components sensor_msgs std_msgs vision_msgs diagnostic_msgs rcdl_msgs rcdl_transport)
+  src/classifier.cpp src/semantic_segmenter.cpp src/obb_detector.cpp src/face_detector.cpp src/text_reader.cpp
+  src/stereo_matcher.cpp)
+# (targets, not ament_target_dependencies: ROS 2 Lyrical has dropped that)
+target_link_libraries(rcdl_ros_components PUBLIC rcdl::rcdl rclcpp::rclcpp rclcpp_components::component
+  rclcpp_lifecycle::rclcpp_lifecycle ${lifecycle_msgs_TARGETS} ${sensor_msgs_TARGETS} ${std_msgs_TARGETS}
+  ${vision_msgs_TARGETS} ${diagnostic_msgs_TARGETS} ${rcdl_msgs_TARGETS} rcdl_transport::rcdl_transport)
 rclcpp_components_register_node(rcdl_ros_components PLUGIN "rcdl_ros::VideoSource" EXECUTABLE video_source)
 rclcpp_components_register_node(rcdl_ros_components PLUGIN "rcdl_ros::Detector" EXECUTABLE detector)
 rclcpp_components_register_node(rcdl_ros_components PLUGIN "rcdl_ros::VideoEncoder" EXECUTABLE video_encoder)
@@ -40,10 +44,15 @@ rclcpp_components_register_node(rcdl_ros_components PLUGIN "rcdl_ros::PoseEstima
 rclcpp_components_register_node(rcdl_ros_components PLUGIN "rcdl_ros::DepthEstimator" EXECUTABLE depth_estimator)
 rclcpp_components_register_node(rcdl_ros_components PLUGIN "rcdl_ros::Tracker" EXECUTABLE tracker)
 rclcpp_components_register_node(rcdl_ros_components PLUGIN "rcdl_ros::Classifier" EXECUTABLE classifier)
+rclcpp_components_register_node(rcdl_ros_components PLUGIN "rcdl_ros::SemanticSegmenter" EXECUTABLE semantic_segmenter)
+rclcpp_components_register_node(rcdl_ros_components PLUGIN "rcdl_ros::ObbDetector" EXECUTABLE obb_detector)
+rclcpp_components_register_node(rcdl_ros_components PLUGIN "rcdl_ros::FaceDetector" EXECUTABLE face_detector)
+rclcpp_components_register_node(rcdl_ros_components PLUGIN "rcdl_ros::TextReader" EXECUTABLE text_reader)
+rclcpp_components_register_node(rcdl_ros_components PLUGIN "rcdl_ros::StereoMatcher" EXECUTABLE stereo_matcher)
 
 add_executable(frame_bench src/frame_bench.cpp)
-target_link_libraries(frame_bench rcdl::rcdl)
-ament_target_dependencies(frame_bench rclcpp sensor_msgs rcdl_msgs rcdl_transport)
+target_link_libraries(frame_bench rcdl::rcdl rclcpp::rclcpp ${sensor_msgs_TARGETS} ${rcdl_msgs_TARGETS}
+  rcdl_transport::rcdl_transport)
 
 install(TARGETS rcdl_ros_components ARCHIVE DESTINATION lib LIBRARY DESTINATION lib RUNTIME DESTINATION bin)
 install(TARGETS frame_bench DESTINATION lib/${PROJECT_NAME})

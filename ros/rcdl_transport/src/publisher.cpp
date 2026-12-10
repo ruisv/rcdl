@@ -5,15 +5,24 @@
 
 namespace rcdl_transport {
 
+FramePublisher::FramePublisher(NodeInterfaces node, const std::string& topic, const rclcpp::QoS& qos)
+    : FramePublisher(std::move(node), topic, qos, Options()) {}
+
+FramePublisher::FramePublisher(NodeInterfaces node, const std::string& topic, const rclcpp::QoS& qos,
+                               const Options& options)
+    : logger_(node.get_node_logging_interface()->get_logger()),
+      clock_(node.get_node_clock_interface()->get_clock()),
+      server_(detail::Server::create(options.max_held)) {
+  ref_pub_ = rclcpp::create_publisher<rcdl_msgs::msg::FrameRef>(node, topic + "/rcdl", qos);
+  if (options.plain) plain_pub_ = rclcpp::create_publisher<sensor_msgs::msg::Image>(node, topic, qos);
+}
+
 FramePublisher::FramePublisher(rclcpp::Node* node, const std::string& topic, const rclcpp::QoS& qos)
-    : FramePublisher(node, topic, qos, Options()) {}
+    : FramePublisher(NodeInterfaces(*node), topic, qos, Options()) {}
 
 FramePublisher::FramePublisher(rclcpp::Node* node, const std::string& topic, const rclcpp::QoS& qos,
                                const Options& options)
-    : node_(node), server_(detail::Server::create(options.max_held)) {
-  ref_pub_ = node->create_publisher<rcdl_msgs::msg::FrameRef>(topic + "/rcdl", qos);
-  if (options.plain) plain_pub_ = node->create_publisher<sensor_msgs::msg::Image>(topic, qos);
-}
+    : FramePublisher(NodeInterfaces(*node), topic, qos, options) {}
 
 FramePublisher::~FramePublisher() = default;
 
@@ -51,7 +60,7 @@ void FramePublisher::publish(const FramePtr& frame) {
       toImage(frame, *img);
       plain_pub_->publish(std::move(img));
     } catch (const std::exception& e) {
-      RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 5000, "%s", e.what());
+      RCLCPP_WARN_THROTTLE(logger_, *clock_, 5000, "%s", e.what());
     }
   }
 }

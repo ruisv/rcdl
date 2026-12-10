@@ -8,6 +8,7 @@
 #include <cctype>
 #include <chrono>
 #include <cstddef>
+#include <deque>
 #include <exception>
 #include <memory>
 #include <mutex>
@@ -17,6 +18,7 @@
 
 #include "rcdl/core/dma_buf.h"
 #include "rcdl/core/status.h"
+#include "rcdl/media/jpeg_codec.h"
 
 #include "mpp_common.h"
 
@@ -146,6 +148,105 @@ struct FramePool {
 // MPP — decode_put_packet and decode_get_frame both block, and MPP has its own
 // locking, so holding ours across them would serialise the feeder against the
 // drainer for no reason.
+// MJPEG: MPP decodes JPEG only through its task path, one whole image a packet with the output
+// buffer handed in (JpegDecoder); fed to its stream parser like H.264, a JPEG never comes out as
+// a picture. So a byte stream of JPEG images (a .mjpeg file, a camera's or a topic's images in
+// any chunks) is cut into whole images here, and each goes through a JpegDecoder.
+struct MjpegStream {
+  JpegDecoder jpeg;
+  std::vector<std::uint8_t> buf;  // what has come of the next image
+  std::uint64_t buf_pts = 0;      // the pts fed with the image's first bytes
+  std::deque<VideoFrame> ready;
+  bool eos = false;
+  std::uint64_t frames = 0;
+  int width = 0, height = 0, hor_stride = 0, ver_stride = 0;
+
+  explicit MjpegStream(PixelFormat format) : jpeg(format) {}
+
+  // The end of the image buf starts with (just past its EOI marker), or 0 while it is not all
+  // there. The segments are walked by their lengths up to the scan, so an EXIF thumbnail's own
+  // markers inside an APP segment are not taken for the image's.
+  std::size_t imageEnd() const {
+    const std::size_t n = buf.size();
+    if (n < 4) return 0;
+    std::size_t p = 2;  // past SOI
+    for (;;) {
+      while (p < n && buf[p] != 0xFF) ++p;  // (stray bytes between segments)
+      while (p + 1 < n && buf[p + 1] == 0xFF) ++p;  // fill bytes
+      if (p + 1 >= n) return 0;
+      const std::uint8_t m = buf[p + 1];
+      if (m == 0xD9) return p + 2;  // EOI
+      if (m == 0x01 || (m >= 0xD0 && m <= 0xD7)) {  // markers without a length
+        p += 2;
+        continue;
+      }
+      if (p + 4 > n) return 0;
+      const std::size_t len = (std::size_t(buf[p + 2]) << 8) | buf[p + 3];
+      p += 2 + len;
+      if (m != 0xDA) continue;
+      // Entropy-coded data: it ends at the first 0xFF that is neither stuffing (0xFF00) nor a
+      // restart marker.
+      for (; p + 1 < n; ++p) {
+        if (buf[p] != 0xFF) continue;
+        const std::uint8_t q = buf[p + 1];
+        if (q == 0x00 || (q >= 0xD0 && q <= 0xD7) || q == 0xFF) continue;
+        break;
+      }
+      if (p + 1 >= n) return 0;
+    }
+  }
+
+  void decodeOne(std::size_t size) {
+    VideoFrame f;
+    if (jpeg.decode(buf.data(), size, f, buf_pts)) {
+      const ImageView& v = f.view();
+      width = v.width;
+      height = v.height;
+      hor_stride = v.effWStride();
+      ver_stride = v.effHStride();
+      ++frames;
+      ready.push_back(std::move(f));
+    }
+    // (an image the VPU refuses is skipped, as a decoder skips a broken picture)
+  }
+
+  void feed(const std::uint8_t* data, std::size_t size, std::uint64_t pts_us) {
+    if (buf.empty()) buf_pts = pts_us;
+    buf.insert(buf.end(), data, data + size);
+    for (;;) {
+      // An image starts with SOI: what comes before one is not an image.
+      std::size_t start = 0;
+      while (start + 1 < buf.size() && !(buf[start] == 0xFF && buf[start + 1] == 0xD8)) ++start;
+      if (start > 0) buf.erase(buf.begin(), buf.begin() + std::ptrdiff_t(start));
+      const std::size_t end = imageEnd();
+      if (end == 0) break;
+      decodeOne(end);
+      buf.erase(buf.begin(), buf.begin() + std::ptrdiff_t(end));
+      buf_pts = pts_us;
+    }
+  }
+
+  void endOfStream() {
+    // (what is left without its EOI is still offered: a file cut short at its very end)
+    if (buf.size() > 4 && buf[0] == 0xFF && buf[1] == 0xD8) decodeOne(buf.size());
+    buf.clear();
+    eos = true;
+  }
+
+  bool receive(VideoFrame& out) {
+    if (ready.empty()) return false;
+    out = std::move(ready.front());
+    ready.pop_front();
+    return true;
+  }
+
+  void reset() {
+    buf.clear();
+    ready.clear();
+    eos = false;
+  }
+};
+
 struct VideoDecoder::Impl {
   VideoDecConfig cfg;
   MppCtx ctx = nullptr;
@@ -175,7 +276,13 @@ struct VideoDecoder::Impl {
   bool in_ctl_ok = true;
   bool out_ctl_ok = true;
 
+  std::unique_ptr<MjpegStream> mjpeg;  // MJPEG goes this way, not through the MPP context below
+
   explicit Impl(const VideoDecConfig& c) : cfg(c) {
+    if (cfg.codec == VideoCodec::MJPEG) {
+      mjpeg = std::make_unique<MjpegStream>(cfg.format);
+      return;
+    }
     const MppCodingType coding = mpp::codingType(cfg.codec);
     mpp::check(mpp_create(&ctx, &mpi), "mpp_create");
     // From here on the context exists; a throw would leak it (a constructor
@@ -684,29 +791,40 @@ VideoDecoder::~VideoDecoder() = default;
 bool VideoDecoder::feed(const std::uint8_t* data, std::size_t size, std::uint64_t pts_us,
                         int timeout_ms) {
   RCDL_REQUIRE(data != nullptr && size > 0, "VideoDecoder::feed given empty input");
+  if (impl_->mjpeg) {
+    impl_->mjpeg->feed(data, size, pts_us);
+    return true;
+  }
   return impl_->putPacket(data, size, pts_us, /*eos=*/false, std::max(0, timeout_ms));
 }
 
 bool VideoDecoder::receive(VideoFrame& out, int timeout_ms) {
+  if (impl_->mjpeg) return impl_->mjpeg->receive(out);  // (decoded as it was fed: nothing to wait for)
   return impl_->recv(out, std::max(0, timeout_ms));
 }
 
 bool VideoDecoder::decode(const std::uint8_t* data, std::size_t size, VideoFrame& out) {
   if (!feed(data, size)) return false;
+  if (impl_->mjpeg) return impl_->mjpeg->receive(out);
   return impl_->recv(out, kDecodeWaitMs);
 }
 
 bool VideoDecoder::flush(VideoFrame& out) {
   feedEndOfStream();
+  if (impl_->mjpeg) return impl_->mjpeg->receive(out);
   return impl_->recv(out, kFlushWaitMs);
 }
 
-void VideoDecoder::feedEndOfStream() { impl_->feedEos(); }
+void VideoDecoder::feedEndOfStream() {
+  if (impl_->mjpeg) return impl_->mjpeg->endOfStream();
+  impl_->feedEos();
+}
 
 void VideoDecoder::reset() {
   // mpi->reset() blocks until the decoder's threads have dropped everything
   // queued, so it is called without the lock; the flags are only touched
   // afterwards, when there is nothing left in flight to disagree with them.
+  if (impl_->mjpeg) return impl_->mjpeg->reset();
   mpp::check(impl_->mpi->reset(impl_->ctx), "MppApi::reset");
   std::lock_guard<std::mutex> lock(impl_->mu_);
   impl_->eos_fed = false;
@@ -715,21 +833,25 @@ void VideoDecoder::reset() {
 
 int VideoDecoder::width() const noexcept {
   std::lock_guard<std::mutex> lock(impl_->mu_);
+  if (impl_->mjpeg) return impl_->mjpeg->width;
   return impl_->width;
 }
 
 int VideoDecoder::height() const noexcept {
   std::lock_guard<std::mutex> lock(impl_->mu_);
+  if (impl_->mjpeg) return impl_->mjpeg->height;
   return impl_->height;
 }
 
 int VideoDecoder::widthStride() const noexcept {
   std::lock_guard<std::mutex> lock(impl_->mu_);
+  if (impl_->mjpeg) return impl_->mjpeg->hor_stride;
   return impl_->hor_stride;
 }
 
 int VideoDecoder::heightStride() const noexcept {
   std::lock_guard<std::mutex> lock(impl_->mu_);
+  if (impl_->mjpeg) return impl_->mjpeg->ver_stride;
   return impl_->ver_stride;
 }
 
@@ -737,11 +859,13 @@ VideoCodec VideoDecoder::codec() const noexcept { return impl_->cfg.codec; }
 
 std::uint64_t VideoDecoder::framesDecoded() const noexcept {
   std::lock_guard<std::mutex> lock(impl_->mu_);
+  if (impl_->mjpeg) return impl_->mjpeg->frames;
   return impl_->frames;
 }
 
 bool VideoDecoder::endOfStream() const noexcept {
   std::lock_guard<std::mutex> lock(impl_->mu_);
+  if (impl_->mjpeg) return impl_->mjpeg->eos && impl_->mjpeg->ready.empty();
   return impl_->eos_seen;
 }
 

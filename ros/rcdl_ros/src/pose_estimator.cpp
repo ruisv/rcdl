@@ -13,58 +13,57 @@
 //                                   (YOLOv8 / YOLO11 exports), cell_relative_whole (YOLO26)
 //   keypoints (int, 17)             joints a body
 //   labels (string, "coco")         model_input (string, "rgb888")
-//   transport (string, "auto")      report_period (double, 5.0)
-#include <chrono>
-
+//   npu_core (int, -1)              transport (string, "auto") report_period (double, 5.0)
+//   autostart (bool, true)
 #include "common.hpp"
 #include "rcdl_msgs/msg/pose_detection_array.hpp"
 #include "rclcpp_components/register_node_macro.hpp"
 
 namespace rcdl_ros {
 
-class PoseEstimator : public rclcpp::Node {
+class PoseEstimator : public ModelNode {
  public:
-  explicit PoseEstimator(const rclcpp::NodeOptions& options) : Node("pose_estimator", options), stats_(this) {
-    const std::string model = declare_parameter<std::string>("model", "");
-    if (model.empty()) throw std::runtime_error("pose_estimator: set the parameter `model` to a pose model");
+  explicit PoseEstimator(const rclcpp::NodeOptions& options) : ModelNode("pose_estimator", options, "a pose model") {
+    declare_parameter<double>("score_threshold", 0.25);
+    declare_parameter<double>("nms_threshold", 0.45);
+    declare_parameter<int>("max_detections", 300);
+    declare_parameter<int>("keypoints", 17);
+    declare_parameter<std::string>("keypoint_decode", "model_pixels");
+    declare_parameter<std::string>("labels", "coco");
+    start();
+  }
+
+ private:
+  void load() override {
     rcdl::PoseConfig cfg;
     cfg.num_classes = 1;
-    cfg.conf_thresh = float(declare_parameter<double>("score_threshold", 0.25));
-    cfg.iou_thresh = float(declare_parameter<double>("nms_threshold", 0.45));
-    cfg.max_dets = int(declare_parameter<int>("max_detections", 300));
-    cfg.num_keypoints = int(declare_parameter<int>("keypoints", 17));
+    cfg.conf_thresh = float(get_parameter("score_threshold").as_double());
+    cfg.iou_thresh = float(get_parameter("nms_threshold").as_double());
+    cfg.max_dets = int(get_parameter("max_detections").as_int());
+    cfg.num_keypoints = int(get_parameter("keypoints").as_int());
     cfg.apply_sigmoid = true;
     cfg.kpt_apply_sigmoid = false;
-    const std::string decode = declare_parameter<std::string>("keypoint_decode", "model_pixels");
+    const std::string decode = get_parameter("keypoint_decode").as_string();
     if (decode == "model_pixels") cfg.kpt_decode = rcdl::KeypointDecode::kModelPixels;
     else if (decode == "cell_relative") cfg.kpt_decode = rcdl::KeypointDecode::kCellRelative;
     else if (decode == "cell_relative_whole") cfg.kpt_decode = rcdl::KeypointDecode::kCellRelativeWhole;
     else throw std::runtime_error("keypoint_decode: model_pixels, cell_relative or cell_relative_whole, not " + decode);
-    coco_ = declare_parameter<std::string>("labels", "coco") == "coco";
-    const auto format = modelInput(declare_parameter<std::string>("model_input", "rgb888"));
-    const auto mode = transportMode(declare_parameter<std::string>("transport", "auto"));
-    engine_ = std::make_unique<rcdl::Engine>(model);
-    input_ = std::make_unique<ModelInput>(*engine_, format);
-    task_ = std::make_unique<rcdl::PoseEstimator>(*engine_, cfg);
-    pose_pub_ = create_publisher<rcdl_msgs::msg::PoseDetectionArray>("poses", rclcpp::QoS(10).reliable());
-    det_pub_ = create_publisher<vision_msgs::msg::Detection2DArray>("detections", rclcpp::QoS(10).reliable());
-    sub_ = std::make_unique<rcdl_transport::FrameSubscriber>(
-        this, "image", rclcpp::QoS(2).reliable(), [this](rcdl_transport::FramePtr f) { onFrame(std::move(f)); }, mode);
-    stats_.watch(sub_.get());
-    RCLCPP_INFO(get_logger(), "%s: input %dx%d", model.c_str(), input_->width(), input_->height());
+    coco_ = get_parameter("labels").as_string() == "coco";
+    input_ = std::make_unique<ModelInput>(engine(), format());
+    task_ = std::make_unique<rcdl::PoseEstimator>(engine(), cfg);
+    pose_pub_ = publisher<rcdl_msgs::msg::PoseDetectionArray>("poses", rclcpp::QoS(10).reliable());
+    det_pub_ = publisher<vision_msgs::msg::Detection2DArray>("detections", rclcpp::QoS(10).reliable());
+    RCLCPP_INFO(get_logger(), "%s: input %dx%d", modelPath().c_str(), input_->width(), input_->height());
+  }
+  void unload() override {
+    pose_pub_.reset();
+    det_pub_.reset();
+    task_.reset();
+    input_.reset();
   }
 
- private:
-  void onFrame(rcdl_transport::FramePtr frame) {
-    onFastCores();
-    const auto t0 = std::chrono::steady_clock::now();
-    std::vector<rcdl::PoseDetection> found;
-    try {
-      found = task_->postprocess(input_->run(frame->view));
-    } catch (const std::exception& e) {
-      RCLCPP_ERROR_THROTTLE(get_logger(), *get_clock(), 5000, "%s", e.what());
-      return;
-    }
+  bool process(rcdl_transport::FramePtr frame) override {
+    const std::vector<rcdl::PoseDetection> found = task_->postprocess(input_->run(frame->view));
     const std_msgs::msg::Header header = frame->header;
     frame.reset();
     auto poses = std::make_unique<rcdl_msgs::msg::PoseDetectionArray>();
@@ -87,16 +86,13 @@ class PoseEstimator : public rclcpp::Node {
     }
     pose_pub_->publish(std::move(poses));
     det_pub_->publish(std::move(dets));
-    stats_.add(t0, header.stamp);
+    return true;
   }
 
-  Stats stats_;
-  std::unique_ptr<rcdl::Engine> engine_;
   std::unique_ptr<ModelInput> input_;
   std::unique_ptr<rcdl::PoseEstimator> task_;
   rclcpp::Publisher<rcdl_msgs::msg::PoseDetectionArray>::SharedPtr pose_pub_;
   rclcpp::Publisher<vision_msgs::msg::Detection2DArray>::SharedPtr det_pub_;
-  std::unique_ptr<rcdl_transport::FrameSubscriber> sub_;
   bool coco_ = true;
 };
 

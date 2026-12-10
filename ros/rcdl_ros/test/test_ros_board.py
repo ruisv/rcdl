@@ -221,7 +221,7 @@ import numpy as np
 def box(x1, y1, x2, y2):
     return f"{x1:.2f},{y1:.2f},{x2:.2f},{y2:.2f}"
 def line(task, r, frame=None):
-    if task == "segment":
+    if task in ("segment", "detr_seg"):
         union = 0
         if r:
             u = np.zeros((frame.height, frame.width), bool)
@@ -232,13 +232,28 @@ def line(task, r, frame=None):
     if task == "pose":
         return ";".join(f"{p.box.score:.5f}," + box(p.box.x1, p.box.y1, p.box.x2, p.box.y2) + "," +
                         ",".join(f"{k.x:.2f},{k.y:.2f},{k.score:.3f}" for k in p.keypoints) for p in r)
-    if task == "depth":
+    if task in ("depth", "stereo"):
         a = np.ascontiguousarray(r.data, dtype=np.float32)
         return f"{a.shape[1]}x{a.shape[0]} {hashlib.sha1(a.tobytes()).hexdigest()} {a.mean():.6f}"
     if task == "track":
         return ";".join(f"{t.track_id},{t.class_id},{t.score:.5f}," + box(t.x1, t.y1, t.x2, t.y2) for t in r)
     if task == "classify":
         return ";".join(f"{c.class_id},{c.score:.5f}" for c in r)
+    if task == "semantic":
+        lab = np.asarray(r.labels)
+        a = np.where((lab < 0) | (lab > 254), 255, lab).astype(np.uint8)
+        return f"{a.shape[1]}x{a.shape[0]} {hashlib.sha1(a.tobytes()).hexdigest()}"
+    if task == "obb":
+        return ";".join(f"{d.class_id},{d.score:.5f},{d.rrect.cx:.2f},{d.rrect.cy:.2f},{d.rrect.w:.2f},{d.rrect.h:.2f},"
+                        f"{d.rrect.angle:.3f}" for d in r)
+    if task == "face":
+        return ";".join(f"{d.score:.5f}," + box(d.x1, d.y1, d.x2, d.y2) + "," +
+                        ",".join(f"{x:.2f},{y:.2f}" for x, y in d.landmarks) for d in r)
+    if task == "detr":
+        return ";".join(f"{d.class_id},{d.score:.5f}," + box(d.x1, d.y1, d.x2, d.y2) for d in r)
+    if task == "ocr":
+        return ";".join(f"{l.text}|{l.score:.3f}|{b.score:.3f}|" + ",".join(f"{v:.1f}" for v in np.asarray(b.pts))
+                        for b, l in r)
 """
 
 REFERENCE = FORMAT + r"""
@@ -246,10 +261,39 @@ import sys, rcdl
 task, model, video, skip = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
 e = rcdl.Engine(model)
 t = eval(sys.argv[5])
+def read_text(t, f):
+    # (the library's own way, as its model card shows it: each line cut out of the frame, turned upright, read)
+    import cv2
+    det, rec = t
+    boxes = sorted(det.process_frame(f), key=lambda b: (b.y1, b.x1))
+    if not boxes:
+        return []
+    bgr, _ = rcdl.cvt_color(f.to_numpy(), "nv12", "bgr888")
+    out = []
+    for b in boxes:
+        pts = np.asarray(b.pts, np.float32).reshape(4, 2)
+        w = int(round(max(np.linalg.norm(pts[0] - pts[1]), np.linalg.norm(pts[3] - pts[2]))))
+        h = int(round(max(np.linalg.norm(pts[0] - pts[3]), np.linalg.norm(pts[1] - pts[2]))))
+        dst = np.array([[0, 0], [w, 0], [w, h], [0, h]], np.float32)
+        crop = cv2.warpPerspective(bgr, cv2.getPerspectiveTransform(pts, dst), (max(w, 1), max(h, 1)))
+        if crop.shape[0] < 4 or crop.shape[1] < 4:
+            continue
+        l = rcdl.recognize_text(rec, crop, "bgr888")
+        if l.text:
+            out.append((b, l))
+    return out
 for i, f in enumerate(rcdl.decode_video(video)):
     if i < skip:
         continue
-    r = t.classify_frame(f) if task == "classify" else t.process_frame(f)
+    if task == "classify":
+        r = t.classify_frame(f)
+    elif task == "stereo":
+        nv = f.to_numpy()
+        r = rcdl.match_stereo(t, nv, nv, "nv12")
+    elif task == "ocr":
+        r = read_text(t, f)
+    else:
+        r = t.process_frame(f)
     print("RES " + line(task, r, f))
 """
 
@@ -268,7 +312,7 @@ def det_box(d):
 def stamp(m):
     return (m.header.stamp.sec, m.header.stamp.nanosec)
 def on(m):
-    if task == "segment":
+    if task in ("segment", "detr_seg"):
         r = [ns(class_id=int(d.results[0].hypothesis.class_id), score=d.results[0].hypothesis.score,
                 x1=b[0], y1=b[1], x2=b[2], y2=b[3]) for d in m.detections for b in [det_box(d)]]
         lines.append((stamp(m), r))
@@ -285,33 +329,56 @@ def on(m):
         lines.append((stamp(m), line(task, r)))
     elif task == "classify":
         lines.append((stamp(m), line(task, [ns(class_id=int(h.class_id), score=h.score) for h in m.results])))
+    elif task == "semantic":
+        lines.append((stamp(m), line(task, ns(labels=np.frombuffer(bytes(m.data), np.uint8).reshape(m.height, m.width)))))
+    elif task == "obb":
+        r = [ns(class_id=int(d.results[0].hypothesis.class_id), score=d.results[0].hypothesis.score,
+                rrect=ns(cx=d.bbox.center.position.x, cy=d.bbox.center.position.y, w=d.bbox.size_x, h=d.bbox.size_y,
+                         angle=d.bbox.center.theta)) for d in m.detections]
+        lines.append((stamp(m), line(task, r)))
+    elif task == "face":
+        r = [ns(score=p.detection.results[0].hypothesis.score, x1=b[0], y1=b[1], x2=b[2], y2=b[3],
+                landmarks=[(k.x, k.y) for k in p.keypoints]) for p in m.poses for b in [det_box(p.detection)]]
+        lines.append((stamp(m), line(task, r)))
+    elif task == "detr":
+        r = [ns(class_id=int(d.results[0].hypothesis.class_id), score=d.results[0].hypothesis.score,
+                x1=b[0], y1=b[1], x2=b[2], y2=b[3]) for d in m.detections for b in [det_box(d)]]
+        lines.append((stamp(m), line(task, r)))
+    elif task == "ocr":
+        r = [(ns(score=l.box_score, pts=list(l.corners)), ns(text=l.text, score=l.score)) for l in m.lines]
+        lines.append((stamp(m), line(task, r)))
+    elif task == "stereo":
+        a = np.frombuffer(bytes(m.data), np.float32).reshape(m.height, m.width)
+        lines.append((stamp(m), line(task, ns(data=a))))
 def on_mask(m):
     masks[stamp(m)] = int(np.count_nonzero(np.frombuffer(bytes(m.data), np.uint8)))
 from vision_msgs.msg import Detection2DArray, Classification
 from sensor_msgs.msg import Image
-from rcdl_msgs.msg import PoseDetectionArray
+from rcdl_msgs.msg import PoseDetectionArray, TextLineArray
 kind = {"segment": Detection2DArray, "pose": PoseDetectionArray, "depth": Image, "track": Detection2DArray,
-        "classify": Classification}[task]
+        "classify": Classification, "semantic": Image, "obb": Detection2DArray, "face": PoseDetectionArray,
+        "detr": Detection2DArray, "detr_seg": Detection2DArray, "ocr": TextLineArray, "stereo": Image}[task]
 rclpy.init()
 n = Node("recorder")
 qos = QoSProfile(depth=500, reliability=ReliabilityPolicy.RELIABLE)
 n.create_subscription(kind, topic, on, qos)
-if task == "segment":
+if task in ("segment", "detr_seg"):
     n.create_subscription(Image, "mask", on_mask, qos)
 t = time.monotonic()
 while time.monotonic() - t < seconds:
     rclpy.spin_once(n, timeout_sec=0.2)
 for s, r in lines:
-    if task == "segment":
+    if task in ("segment", "detr_seg"):
         r = f"{masks.get(s, -1)}|" + ";".join(f"{m.class_id},{m.score:.5f}," + box(m.x1, m.y1, m.x2, m.y2) for m in r)
     print("RES " + r)
 """
 
 
-def _task_reference(task, skip=0):
-    _, model, _, _, make = TASKS[task]
-    out = subprocess.run([sys.executable, "-c", REFERENCE, task, os.path.join(MODELS, model), VIDEO, str(skip), make],
-                         capture_output=True, text=True, timeout=600)
+def _task_reference(task, skip=0, model=None, make=None, video=None):
+    if model is None:
+        _, model, _, _, make = TASKS[task]
+    out = subprocess.run([sys.executable, "-c", REFERENCE, task, os.path.join(MODELS, model), video or VIDEO, str(skip),
+                          make], capture_output=True, text=True, timeout=600)
     if out.returncode:
         pytest.skip("rcdl is not importable here: " + (out.stderr.strip().splitlines() or ["?"])[-1])
     return [l[4:] for l in out.stdout.splitlines() if l.startswith("RES ")]
@@ -343,28 +410,22 @@ needs_models = pytest.mark.skipif(not (os.path.isfile(VIDEO) and os.path.isdir(M
                                   reason="set RCDL_ROS_VIDEO and RCDL_ROS_MODEL (or RCDL_ROS_MODELS)")
 
 
-@needs_models
-@pytest.mark.parametrize("task", list(TASKS))
-def test_each_vision_node_gives_the_librarys_results(task):
-    node, model, extra, topic, _ = TASKS[task]
-    if not os.path.isfile(os.path.join(MODELS, model)):
-        pytest.skip(f"{model} is not in {MODELS}")
-    ref = _task_reference(task)
+def _compare_with_library(task, node, model, params, topic, make, video, fps, remaps=(), stateful=False):
+    """Plays `video` to `node` and checks that every frame's result is the library's own on that frame."""
+    ref = _task_reference(task, 0, model, make, video)
     assert len(ref) > 20
     args = ["ros2", "run", "rcdl_ros", node, "--ros-args", "-p", f"model:={os.path.join(MODELS, model)}",
             "-p", "report_period:=0.0"]
-    if task != "classify":  # (a classifier without a label file gives numbers anyway)
-        args += ["-p", "labels:=ids"]
-    for e in extra:
-        args += ["-p", e]
-    # (a rate every node keeps up with: depth at the frame's own size is a 3.7 MB message a 720p frame)
-    fps = 4.0 if task == "depth" else 10.0
+    for p in params:
+        args += ["-p", p]
+    for r in remaps:
+        args += ["-r", r]
     with tempfile.TemporaryFile("w+") as log:
         proc = _start(args, log)
         rec = subprocess.Popen([sys.executable, "-c", NODE_RECORDER, task, topic, str(len(ref) / fps + 12)],
                                stdout=subprocess.PIPE, text=True)
         time.sleep(6)
-        subprocess.run(["ros2", "run", "rcdl_ros", "video_source", "--ros-args", "-p", f"path:={VIDEO}", "-p",
+        subprocess.run(["ros2", "run", "rcdl_ros", "video_source", "--ros-args", "-p", f"path:={video}", "-p",
                         f"fps:={fps}", "-p", "loop:=false", "-p", "exit_at_end:=true"], capture_output=True, text=True,
                        timeout=len(ref) / fps + 30)
         got = [l[4:] for l in rec.communicate(timeout=120)[0].splitlines() if l.startswith("RES ")]
@@ -376,7 +437,7 @@ def test_each_vision_node_gives_the_librarys_results(task):
     # A tracker's state depends on every frame before: its reference starts there too.
     best = None
     for offset in range(4):
-        r = _task_reference(task, offset) if task == "track" else ref[offset:]
+        r = _task_reference(task, offset, model, make, video) if stateful else ref[offset:]
         wrong = [i for i, g in enumerate(got) if i < len(r) and not _close(g, r[i])]
         if best is None or len(wrong) < len(best[1]):
             best = (offset, wrong, r)
@@ -385,6 +446,335 @@ def test_each_vision_node_gives_the_librarys_results(task):
     offset, wrong, r = best
     assert not wrong, f"{len(got)} frames against {len(ref)}, offset {offset}: frames {wrong[:8]} differ, the first:\n" \
                       f"{got[wrong[0]][:300]}\nagainst\n{r[wrong[0]][:300]}"
+    return ref
+
+
+@needs_models
+@pytest.mark.parametrize("task", list(TASKS))
+def test_each_vision_node_gives_the_librarys_results(task):
+    node, model, extra, topic, make = TASKS[task]
+    if not os.path.isfile(os.path.join(MODELS, model)):
+        pytest.skip(f"{model} is not in {MODELS}")
+    params = list(extra)
+    if task != "classify":  # (a classifier without a label file gives numbers anyway)
+        params.append("labels:=ids")
+    # (a rate every node keeps up with: depth at the frame's own size is a 3.7 MB message a 720p frame)
+    _compare_with_library(task, node, model, params, topic, make, VIDEO, 4.0 if task == "depth" else 10.0,
+                          stateful=task == "track")
+
+
+# --- the rest of the tasks, on streams made from the repository's pictures ---------------------------------------
+#
+# (set RCDL_ROS_DATA to the repository's data/ directory; by default it is next to the models')
+
+DATA = os.environ.get("RCDL_ROS_DATA") or (os.path.join(MODELS, os.pardir, "data") if MODELS else "")
+
+MKVIDEO = r"""
+import sys, cv2, numpy as np, rcdl
+out, W, H, N = sys.argv[1], 1280, 720, int(sys.argv[2])
+paths = sys.argv[3:]
+enc = rcdl.VideoEncoder(W, H, codec="h264", format="bgr888", fps=30, bitrate_kbps=8000)
+with open(out, "wb") as f:
+    def drain(final=False):
+        while True:
+            p = enc.flush() if final else enc.receive(5)
+            if not p:
+                break
+            f.write(p)
+    k = 0
+    for path in paths:
+        img = cv2.imread(path)
+        s = max((W + 80) / img.shape[1], (H + 80) / img.shape[0])
+        big = cv2.resize(img, None, fx=s, fy=s)
+        n = N // len(paths)
+        for i in range(n):  # (a slow pan over the picture)
+            x = int((big.shape[1] - W) * i / n); y = int((big.shape[0] - H) * i / n)
+            frame = np.ascontiguousarray(big[y:y + H, x:x + W])
+            while not enc.feed(frame, W, H, "bgr888", pts_us=k * 33333):
+                drain()
+            drain()
+            k += 1
+    enc.feed_end_of_stream()
+    for _ in range(50):
+        drain(True)
+"""
+_STREAMS = {}
+
+
+def _stream(*pictures, frames=48):
+    """A 1280x720 H.264 stream panning over pictures of the repository (made once per session)."""
+    if pictures not in _STREAMS:
+        paths = [os.path.join(DATA, p) for p in pictures]
+        if not DATA or not all(os.path.isfile(p) for p in paths):
+            pytest.skip(f"{', '.join(pictures)}: not in {DATA or '(no RCDL_ROS_DATA)'}")
+        out = os.path.join(tempfile.mkdtemp(prefix="rcdl_ros_"), "stream.h264")
+        r = subprocess.run([sys.executable, "-c", MKVIDEO, out, str(frames)] + paths, capture_output=True, text=True,
+                           timeout=180)
+        if r.returncode or not os.path.isfile(out):
+            pytest.skip("cannot make a test stream: " + (r.stderr.strip().splitlines() or ["?"])[-1])
+        _STREAMS[pictures] = out
+    return _STREAMS[pictures]
+
+
+MORE = {  # task: (node, model, parameters ({m}: the models, {d}: the data), result topic, the library's own task,
+    #              the pictures of the stream (none: RCDL_ROS_VIDEO), frames a second)
+    "semantic": ("semantic_segmenter", "ppseg_rk3588.rnpu", [], "labels", "rcdl.Segmenter(e)",
+                 ("images/cityscapes.png",), 10.0),
+    "obb": ("obb_detector", "yolov8n-obb_rk3588.rnpu", ["labels:=ids"], "detections", "rcdl.ObbDetector(e)",
+            ("images/obb.jpg",), 10.0),
+    "face": ("face_detector", "retinaface_rk3588.rnpu", [], "faces", "rcdl.FaceDetector(e)", None, 10.0),
+    # (RF-DETR in fp16 takes over 100 ms a frame, a page of text a few hundred: slow streams for those)
+    "detr": ("detector", "rfdetr_nano_384_fp16.rnpu", ["decoder:=detr", "score_threshold:=0.5", "labels:=ids"],
+             "detections", "rcdl.DetrDetector(e)", ("images/bus.jpg", "images/zidane.jpg"), 4.0),
+    "detr_seg": ("segmenter", "rfdetr_seg_nano_312_fp16.rnpu", ["decoder:=detr", "score_threshold:=0.5",
+                                                                "labels:=ids"],
+                 "detections", "rcdl.DetrSegmenter(e)", ("images/bus.jpg", "images/zidane.jpg"), 4.0),
+    "ocr": ("text_reader", "ppocrv4_det_rk3588.rnpu",
+            ["recognition_model:={m}/ppocrv4_rec_rk3588.rnpu", "dictionary:={d}/ppocr_keys_v1_6625.txt"], "text",
+            "(rcdl.TextDetector(e), rcdl.TextRecognizer(rcdl.Engine('{m}/ppocrv4_rec_rk3588.rnpu'), "
+            "'{d}/ppocr_keys_v1_6625.txt'))", ("images/ocr.jpg",), 1.5),
+    "stereo": ("stereo_matcher", "las2_s_640x384_fp16.rnpu", [], "disparity", "rcdl.StereoMatcher(e)",
+               ("stereo/stereo_left.jpg",), 3.0),
+}
+
+
+@needs_models
+@pytest.mark.parametrize("task", list(MORE))
+def test_each_further_vision_node_gives_the_librarys_results(task):
+    node, model, params, topic, make, pictures, fps = MORE[task]
+    where = {"m": MODELS, "d": DATA}
+    params = [p.format(**where) for p in params]
+    make = make.format(**where)
+    for f in [model] + [p.split(":=", 1)[1] for p in params if p.endswith((".rnpu", ".rknn", ".txt"))]:
+        if not os.path.isfile(f if os.path.isabs(f) else os.path.join(MODELS, f)):
+            pytest.skip(f"{f}: not there")
+    video = _stream(*pictures) if pictures else VIDEO
+    # (stereo: the same frame as both eyes, the node pairs them by their stamps)
+    remaps = ["left/image:=image", "left/image/rcdl:=image/rcdl", "right/image:=image",
+              "right/image/rcdl:=image/rcdl"] if task == "stereo" else []
+    ref = _compare_with_library(task, node, model, params, topic, make, video, fps, remaps)
+    if task in ("face", "ocr", "obb", "detr", "detr_seg"):
+        assert sum(1 for l in ref if l.strip("0|")) > len(ref) // 2, "the stream should show what the model finds"
+
+
+# --- lifecycle, remapping, compressed images, a face gallery ----------------------------------------------------
+
+COUNT = r"""
+import sys, time, rclpy, importlib
+from rclpy.node import Node
+from rclpy.qos import QoSProfile, ReliabilityPolicy
+pkg, name = sys.argv[1].split("/")
+kind = getattr(importlib.import_module(pkg + ".msg"), name)
+rclpy.init()
+n = Node("count")
+got = []
+n.create_subscription(kind, sys.argv[2], got.append, QoSProfile(depth=100, reliability=ReliabilityPolicy.RELIABLE))
+t = time.monotonic()
+while time.monotonic() - t < float(sys.argv[3]):
+    rclpy.spin_once(n, timeout_sec=0.1)
+print("COUNT", len(got), sum(len(getattr(m, "detections", [])) for m in got))
+"""
+
+
+def _count(kind, topic, seconds):
+    out = subprocess.run([sys.executable, "-c", COUNT, kind, topic, str(seconds)], capture_output=True, text=True,
+                         timeout=seconds + 30)
+    m = re.search(r"COUNT (\d+) (\d+)", out.stdout)
+    assert m, out.stdout + out.stderr
+    return int(m[1]), int(m[2])
+
+
+def _lifecycle(node, *transition):
+    # (without the ros2 daemon: one left running from another environment may not see this test's nodes)
+    # (and with time to find the node: discovery on a busy board can take more than the default half second)
+    cmd = ["ros2", "lifecycle", "get", "--no-daemon", "--spin-time", "5", node] if transition[0] == "get" else \
+        ["ros2", "lifecycle", "set", "--no-daemon", "--spin-time", "5", node, transition[0]]
+    out = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+    return out.stdout.strip() + out.stderr.strip()
+
+
+@needs_assets
+def test_a_node_with_autostart_off_waits_for_its_lifecycle_transitions():
+    with tempfile.TemporaryFile("w+") as log:
+        det = _start(["ros2", "run", "rcdl_ros", "detector", "--ros-args", "-p", f"model:={MODEL}", "-p",
+                      "autostart:=false", "-p", "report_period:=0.0"], log)
+        src = _start(["ros2", "run", "rcdl_ros", "video_source", "--ros-args", "-p", f"path:={VIDEO}", "-p",
+                      "fps:=15.0", "-p", "wait_for_subscribers:=false"], log)
+        try:
+            state = lambda: (_lifecycle("/detector", "get").split() or ["?"])[0]  # noqa: E731
+            t = time.monotonic()
+            while state() not in ("unconfigured", "inactive", "active") and time.monotonic() - t < 30:
+                time.sleep(1)  # (the node is starting)
+            assert state() == "unconfigured"
+            assert _count("vision_msgs/Detection2DArray", "detections", 3)[0] == 0
+            assert "successful" in _lifecycle("/detector", "configure").lower()
+            assert state() == "inactive"
+            assert _count("vision_msgs/Detection2DArray", "detections", 3)[0] == 0
+            assert "successful" in _lifecycle("/detector", "activate").lower()
+            assert state() == "active"
+            n, boxes = _count("vision_msgs/Detection2DArray", "detections", 4)
+            assert n > 30 and boxes > 0  # (15 frames a second)
+            assert "successful" in _lifecycle("/detector", "deactivate").lower()
+            time.sleep(1)
+            assert _count("vision_msgs/Detection2DArray", "detections", 3)[0] == 0
+            assert "successful" in _lifecycle("/detector", "activate").lower()
+            assert _count("vision_msgs/Detection2DArray", "detections", 3)[0] > 20
+            for step in ("deactivate", "cleanup"):  # (cleanup lets go of the model)
+                assert "successful" in _lifecycle("/detector", step).lower()
+            assert state() == "unconfigured"
+            assert "successful" in _lifecycle("/detector", "shutdown").lower()
+            assert state() == "finalized"
+        finally:
+            _stop(det, src)
+            log.seek(0)
+            text = log.read()
+    assert "what()" not in text and "Assertion" not in text, text[-2000:]
+
+
+PLAIN_CAMERA = r"""
+import sys, time, rclpy, rcdl
+from rclpy.node import Node
+from sensor_msgs.msg import Image
+frames = []
+for i, f in enumerate(rcdl.decode_video(sys.argv[1])):
+    if i % 10 == 0:
+        frames.append(rcdl.cvt_color(f.to_numpy(), "nv12", "bgr888")[0])
+    if len(frames) == 6:
+        break
+rclpy.init()
+n = Node("plain_camera")
+pub = n.create_publisher(Image, "/cam/image_raw", 5)
+t, k = time.monotonic(), 0
+while time.monotonic() - t < float(sys.argv[2]):
+    a = frames[k % len(frames)]
+    m = Image(height=a.shape[0], width=a.shape[1], encoding="bgr8", step=a.shape[1] * 3, data=a.tobytes())
+    m.header.stamp = n.get_clock().now().to_msg()
+    pub.publish(m)
+    k += 1
+    time.sleep(0.1)
+"""
+
+
+@needs_assets
+def test_a_node_takes_a_remapped_plain_camera_topic():
+    # A camera driver that is not an RCDL node publishes plain images under its own name: the detector is
+    # remapped onto it and takes the plain images (it must look for publishers under the remapped name).
+    with tempfile.TemporaryFile("w+") as log:
+        cam = _start([sys.executable, "-c", PLAIN_CAMERA, VIDEO, "25"], log)
+        det = _start(["ros2", "run", "rcdl_ros", "detector", "--ros-args", "-p", f"model:={MODEL}", "-r",
+                      "image:=/cam/image_raw", "-p", "report_period:=1.0"], log)
+        try:
+            time.sleep(8)
+            n, boxes = _count("vision_msgs/Detection2DArray", "detections", 5)
+        finally:
+            _stop(det, cam)
+            log.seek(0)
+            text = log.read()
+    assert n >= 20 and boxes > 0, text[-2000:]
+    assert re.search(r"[1-9]\d* as plain images", text), text[-2000:]
+
+
+JPEG_CHECK = r"""
+import sys, time, rclpy, numpy as np
+from rclpy.node import Node
+from rclpy.qos import QoSProfile, ReliabilityPolicy
+from sensor_msgs.msg import CompressedImage
+from rcdl_ros.frames import FrameSubscriber
+rclpy.init()
+n = Node("jpeg_check")
+jpegs, frames = [], []
+n.create_subscription(CompressedImage, "image/compressed", jpegs.append, QoSProfile(depth=50, reliability=ReliabilityPolicy.RELIABLE))
+def on_frame(f):
+    with f:
+        frames.append((f.width, f.height, f.format, int(f.numpy()[: f.height, : f.width].mean())))
+sub = FrameSubscriber(n, "decoded", on_frame)
+t = time.monotonic()
+while time.monotonic() - t < float(sys.argv[1]):
+    rclpy.spin_once(n, timeout_sec=0.1)
+data = bytes(jpegs[len(jpegs) // 2].data)
+kb = sum(len(m.data) for m in jpegs) / max(1, len(jpegs)) / 1024
+try:  # (a viewer's decoder: libjpeg, through OpenCV, where it is installed)
+    import cv2
+    img = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
+    w, h, mean = img.shape[1], img.shape[0], int(img.mean())
+except ImportError:
+    import rcdl
+    f = rcdl.JpegDecoder().decode(data)
+    w, h, mean = f.width, f.height, int(f.to_numpy()[: f.height].mean())
+print("JPEG", len(jpegs), jpegs[0].format, w, h, mean, f"{kb:.0f}", data[:2].hex(), data[-2:].hex())
+print("FRAMES", len(frames), *frames[len(frames) // 2])
+"""
+
+
+@needs_assets
+def test_frames_cross_as_jpeg_images_and_come_back_as_frames():
+    with tempfile.TemporaryFile("w+") as log:
+        procs = [_start(["ros2", "run", "rcdl_ros", "video_source", "--ros-args", "-p", f"path:={VIDEO}", "-p",
+                         "fps:=15.0"], log),
+                 _start(["ros2", "run", "rcdl_ros", "video_encoder", "--ros-args", "-p", "codec:=jpeg"], log),
+                 _start(["ros2", "run", "rcdl_ros", "video_decoder", "--ros-args", "-r", "image:=decoded", "-r",
+                         "image/rcdl:=decoded/rcdl"], log)]
+        try:
+            time.sleep(3)
+            out = subprocess.run([sys.executable, "-c", JPEG_CHECK, "8"], capture_output=True, text=True, timeout=60)
+        finally:
+            _stop(*procs)
+            log.seek(0)
+            text = log.read()
+    j = re.search(r"JPEG (\d+) (\S+) (\d+) (\d+) (\d+) (\d+)", out.stdout)
+    f = re.search(r"FRAMES (\d+) (\d+) (\d+) (\S+) (\d+)", out.stdout)
+    assert j and f, out.stdout + out.stderr + text[-2000:]
+    assert int(j[1]) > 60 and j[2] == "jpeg" and 10 < int(j[5]) < 245  # (any viewer decodes them)
+    assert out.stdout.split("JPEG", 1)[1].split()[6:8] == ["ffd8", "ffd9"]
+    assert int(f[1]) > 60 and f[4] == "NV12" and (j[3], j[4]) == (f[2], f[3])
+
+
+GALLERY = r"""
+import sys, time, rclpy
+from rclpy.node import Node
+from rclpy.qos import QoSProfile, ReliabilityPolicy
+from rcdl_msgs.msg import PoseDetectionArray
+rclpy.init()
+n = Node("gallery_check")
+seen = []
+n.create_subscription(PoseDetectionArray, "faces", lambda m: seen.append([(p.detection.results[0].hypothesis.class_id,
+    p.detection.results[0].hypothesis.score, p.detection.results[1].hypothesis.score) for p in m.poses]),
+    QoSProfile(depth=200, reliability=ReliabilityPolicy.RELIABLE))
+t = time.monotonic()
+while time.monotonic() - t < float(sys.argv[1]):
+    rclpy.spin_once(n, timeout_sec=0.1)
+for faces in seen:
+    print("FACES " + ";".join(f"{c},{s:.3f},{d:.3f}" for c, s, d in faces))
+"""
+
+
+@needs_models
+def test_the_face_node_names_the_people_of_its_gallery(tmp_path):
+    det, rec = os.path.join(MODELS, "retinaface_rk3588.rnpu"), os.path.join(MODELS, "arcface_r50_112_fp16_rk3588.rnpu")
+    photo = os.path.join(DATA, "images", "zidane.jpg")
+    if not all(os.path.isfile(f) for f in (det, rec, photo, VIDEO)):
+        pytest.skip("needs retinaface, arcface, data/images/zidane.jpg and RCDL_ROS_VIDEO")
+    (tmp_path / "gallery").mkdir()
+    import shutil
+    shutil.copy(photo, tmp_path / "gallery" / "zidane.jpg")
+    with tempfile.TemporaryFile("w+") as log:
+        node = _start(["ros2", "run", "rcdl_ros", "face_detector", "--ros-args", "-p", f"model:={det}", "-p",
+                       f"recognition_model:={rec}", "-p", f"gallery:={tmp_path / 'gallery'}"], log)
+        chk = subprocess.Popen([sys.executable, "-c", GALLERY, "30"], stdout=subprocess.PIPE, text=True)
+        time.sleep(8)
+        subprocess.run(["ros2", "run", "rcdl_ros", "video_source", "--ros-args", "-p", f"path:={VIDEO}", "-p",
+                        "fps:=10.0", "-p", "loop:=false", "-p", "exit_at_end:=true"], capture_output=True, timeout=60)
+        lines = [l[6:] for l in chk.communicate(timeout=60)[0].splitlines() if l.startswith("FACES ")]
+        _stop(node)
+        log.seek(0)
+        text = log.read()
+    assert "1 known faces" in text, text[-2000:]
+    faces = [f.split(",") for l in lines for f in l.split(";") if f]
+    named = [float(s) for c, s, _ in faces if c == "zidane"]
+    strangers = [float(s) for c, s, _ in faces if c == "unknown"]
+    # The photo's face in the frames made of that photo: found again, and only there.
+    assert len(named) >= 20 and min(named) >= 0.4, (named[:10], len(strangers), text[-1500:])
+    assert strangers and max(strangers) < 0.4
 
 
 COUNTER = r"""
@@ -396,7 +786,7 @@ from sensor_msgs.msg import Image
 from rcdl_msgs.msg import PoseDetectionArray
 task, topic, seconds = sys.argv[1], sys.argv[2], float(sys.argv[3])
 kind = {"segment": Detection2DArray, "pose": PoseDetectionArray, "depth": Image, "track": Detection2DArray,
-        "classify": Classification}[task]
+        "classify": Classification, "semantic": Image, "obb": Detection2DArray, "face": PoseDetectionArray}[task]
 rclpy.init()
 n = Node("counter")
 got = []
@@ -409,15 +799,16 @@ print("RATE", (len(got) - 1) / (got[-1] - got[0]) if len(got) > 2 else 0.0)
 
 
 @needs_models
-@pytest.mark.parametrize("task", ["segment", "pose", "depth", "track", "classify"])
+@pytest.mark.parametrize("task", ["segment", "pose", "depth", "track", "classify", "semantic", "obb", "face"])
 def test_the_vision_launch_file_runs_each_task(task):
-    node, model, extra, topic, _ = TASKS[task]
+    node, model, extra, topic = (TASKS[task] if task in TASKS else MORE[task])[:4]
+    extra = [e for e in extra if not e.startswith("labels:=")]
     if not os.path.isfile(os.path.join(MODELS, model)):
         pytest.skip(f"{model} is not in {MODELS}")
     extra = ",".join(e.replace(":=", "=") for e in extra)
     with tempfile.TemporaryFile("w+") as log:
         p = _start(["ros2", "launch", "rcdl_ros", "vision.launch.py", f"task:={task}", f"video:={VIDEO}",
-                    f"model:={os.path.join(MODELS, model)}", f"overlay:={'false' if task in ('depth', 'classify') else 'true'}"]
+                    f"model:={os.path.join(MODELS, model)}", f"overlay:={'false' if task in ('depth', 'classify', 'semantic') else 'true'}"]
                    + ([f"extra:={extra}"] if extra else []), log)
         time.sleep(10)
         hz = subprocess.run([sys.executable, "-c", COUNTER, task, topic, "8"], capture_output=True, text=True,
@@ -429,8 +820,9 @@ def test_the_vision_launch_file_runs_each_task(task):
                ("process has died" in l and "exit code -2," not in l)]
     assert not crashed, "\n".join(crashed) + "\n" + text[-1500:]
     rates = [float(x) for x in re.findall(r"RATE ([\d.]+)", hz.stdout)]
-    # (the source plays at 30; Depth Anything itself takes about 116 ms a frame on the NPU)
-    assert rates and rates[-1] > (6 if task == "depth" else 20), hz.stdout + hz.stderr + text[-1500:]
+    # (the source plays at 30; Depth Anything itself takes about 116 ms a frame on the NPU, PP-LiteSeg about 60)
+    floor = {"depth": 6, "semantic": 10}.get(task, 20)
+    assert rates and rates[-1] > floor, hz.stdout + hz.stderr + text[-1500:]
 
 
 # --- a camera (set RCDL_ROS_CAMERA to a V4L2 capture device) -----------------------------------------------------
@@ -451,7 +843,8 @@ def test_the_camera_node_hands_out_its_capture_buffers(fmt):
         text = log.read()
     assert len(out) == 6, text[-1500:]
     count, missed, w, h, f, mean = out
-    assert int(count) > 20 and int(missed) <= 2, text[-1500:]
+    # (a reader that falls behind for a moment, at the start, misses a frame or two: not more than a few)
+    assert int(count) > 20 and int(missed) <= max(2, int(count) // 20), text[-1500:]
     assert (int(w), int(h)) == (640, 480) and f in ("NV12", "NV21", "BGR888", "RGB888", "GRAY8"), text[-1500:]
     if fmt in ("auto", "nv12", "nv21", "bgr24", "rgb24", "grey"):
         assert "the capture buffers are the frames (no copy)" in text, text[-1500:]

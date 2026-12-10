@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // What the inference nodes share: how frames are taken, a model's input fed
-// from a frame, and the timing every node reports (in the log, and on
-// /diagnostics for rqt_runtime_monitor and the like).
+// from a frame, the timing every node reports (in the log, and on
+// /diagnostics for rqt_runtime_monitor and the like), and ModelNode, the
+// managed node that runs a model on each frame.
 #pragma once
 
 #include <sched.h>
@@ -16,7 +17,10 @@
 #include <string>
 
 #include "diagnostic_msgs/msg/diagnostic_array.hpp"
+#include "node.hpp"
 #include "rcdl/rcdl.h"
+#include "rcdl/tasks/detr.h"
+#include "rcdl/tasks/stereo.h"
 #include "rcdl_transport/subscriber.hpp"
 #include "rclcpp/rclcpp.hpp"
 #include "vision_msgs/msg/detection2_d_array.hpp"
@@ -30,6 +34,18 @@ inline rcdl_transport::FrameSubscriber::Mode transportMode(const std::string& na
   if (name == "plain") return Mode::kPlain;
   if (name != "auto") throw std::runtime_error("transport: auto, rcdl or plain, not " + name);
   return Mode::kAuto;
+}
+
+/// The `npu_core` parameter: -1 any (the runtime's choice), 0, 1 or 2 one core, 3 all three together.
+inline rcdl::NpuCore npuCore(std::int64_t n) {
+  switch (n) {
+    case -1: return rcdl::NpuCore::Auto;
+    case 0: return rcdl::NpuCore::Core0;
+    case 1: return rcdl::NpuCore::Core1;
+    case 2: return rcdl::NpuCore::Core2;
+    case 3: return rcdl::NpuCore::Core012;
+    default: throw std::runtime_error("npu_core: -1 (any), 0, 1, 2 or 3 (all three), not " + std::to_string(n));
+  }
 }
 
 /// RCDL's name of a pixel format, as a parameter gives it (rgb888, bgr888).
@@ -61,6 +77,25 @@ class ModelInput {
   rcdl::ImageView input_;
   std::uint8_t pad_;
   rcdl::LetterboxInfo lb_;
+};
+
+/// A model trained on whole frames stretched onto its input, no letterbox (RF-DETR, stereo):
+/// RGA resizes the frame straight into the input tensor, as the library's Python tasks do.
+class StretchInput {
+ public:
+  StretchInput(rcdl::Engine& engine, rcdl::PixelFormat format, int index = 0)
+      : engine_(engine), input_(rcdl::engineInputView(engine, index, format)) {}
+  /// Resize `src` into the input (and run the model, with `infer`).
+  void run(const rcdl::ImageView& src, bool infer = true) {
+    rcdl::resize(input_, src, rcdl::PreprocBackend::Auto, rcdl::YuvRange::kStudioToFull);
+    if (infer) engine_.infer();
+  }
+  int width() const { return input_.width; }
+  int height() const { return input_.height; }
+
+ private:
+  rcdl::Engine& engine_;
+  rcdl::ImageView input_;
 };
 
 /// Runs the calling thread on the fast cores (RK3588: the four A76), once per thread. A model
@@ -120,9 +155,9 @@ inline vision_msgs::msg::Detection2D toMessage(const std_msgs::msg::Header& head
 class Stats {
  public:
   /// Declares the parameter `report_period` (seconds; 0: no log lines).
-  explicit Stats(rclcpp::Node* node)
+  explicit Stats(ManagedNode* node)
       : node_(node), period_(node->declare_parameter<double>("report_period", 5.0)) {
-    diag_ = node->create_publisher<diagnostic_msgs::msg::DiagnosticArray>("/diagnostics", 10);
+    diag_ = rclcpp::create_publisher<diagnostic_msgs::msg::DiagnosticArray>(*node, "/diagnostics", 10);
     t0_ = std::chrono::steady_clock::now();
     const double every = period_ > 0 ? period_ : 5.0;
     timer_ = node->create_wall_timer(std::chrono::duration<double>(every), [this] { report(); });
@@ -169,7 +204,10 @@ class Stats {
     st.level = diagnostic_msgs::msg::DiagnosticStatus::OK;
     st.name = node_->get_fully_qualified_name();
     st.hardware_id = "rcdl";
-    st.message = frames ? "running" : "waiting for frames";
+    const auto state = node_->get_current_state().id();
+    st.message = state != lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE ? "inactive"
+                 : frames                                                  ? "running"
+                                                                           : "waiting for frames";
     auto kv = [&](const char* k, const std::string& v) {
       diagnostic_msgs::msg::KeyValue x;
       x.key = k;
@@ -190,7 +228,7 @@ class Stats {
     diag_->publish(a);
   }
 
-  rclcpp::Node* node_;
+  ManagedNode* node_;
   const rcdl_transport::FrameSubscriber* sub_ = nullptr;
   double period_;
   rclcpp::Publisher<diagnostic_msgs::msg::DiagnosticArray>::SharedPtr diag_;
@@ -199,6 +237,80 @@ class Stats {
   std::uint64_t frames_ = 0;
   double work_ms_ = 0, latency_ms_ = 0;
   std::chrono::steady_clock::time_point t0_;
+};
+
+/// A node that runs a model on each frame it takes from `image`. The parameters every such
+/// node has: model, model_input, npu_core, transport, report_period (and autostart). The model
+/// is loaded at configure and let go of at cleanup; frames are taken while the node is active.
+class ModelNode : public ManagedNode {
+ protected:
+  /// `kind`: what `model` must be, for the message when it is not set.
+  ModelNode(const std::string& name, const rclcpp::NodeOptions& options, const std::string& kind,
+            const std::string& model_input = "rgb888")
+      : ManagedNode(name, options), stats_(this), kind_(kind) {
+    declare_parameter<std::string>("model", "");
+    declare_parameter<std::string>("model_input", model_input);
+    declare_parameter<int>("npu_core", -1);
+    declare_parameter<std::string>("transport", "auto");
+  }
+
+  /// At configure, the engine loaded: makes the task and the node's publishers.
+  virtual void load() = 0;
+  /// At cleanup: lets go of them (the engine goes after).
+  virtual void unload() = 0;
+  /// One frame: its results out. Let go of the frame as soon as the hardware is done with it.
+  /// False: nothing went out (not counted).
+  virtual bool process(rcdl_transport::FramePtr frame) = 0;
+
+  rcdl::Engine& engine() { return *engine_; }
+  const std::string& modelPath() const { return model_; }
+  rcdl::PixelFormat format() { return modelInput(get_parameter("model_input").as_string()); }
+  rcdl::Engine::Options engineOptions() {
+    rcdl::Engine::Options o;
+    o.core = npuCore(get_parameter("npu_core").as_int());
+    return o;
+  }
+
+  Stats stats_;
+
+ private:
+  void onConfigure() override {
+    model_ = get_parameter("model").as_string();
+    if (model_.empty()) throw std::runtime_error(std::string(get_name()) + ": set the parameter `model` to " + kind_);
+    transportMode(get_parameter("transport").as_string());  // (a wrong value fails here, not at activate)
+    engine_ = std::make_unique<rcdl::Engine>(model_, engineOptions());
+    load();
+  }
+  void onActivate() override {
+    sub_ = std::make_unique<rcdl_transport::FrameSubscriber>(
+        *this, "image", rclcpp::QoS(2).reliable(), [this](rcdl_transport::FramePtr f) { onFrame(std::move(f)); },
+        transportMode(get_parameter("transport").as_string()));
+    stats_.watch(sub_.get());
+  }
+  void onDeactivate() override {
+    stats_.watch(nullptr);
+    sub_.reset();
+  }
+  void onCleanup() override {
+    stats_.watch(nullptr);
+    sub_.reset();
+    unload();
+    engine_.reset();
+  }
+  void onFrame(rcdl_transport::FramePtr frame) {
+    onFastCores();
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto stamp = frame->header.stamp;
+    try {
+      if (process(std::move(frame))) stats_.add(t0, stamp);
+    } catch (const std::exception& e) {
+      RCLCPP_ERROR_THROTTLE(get_logger(), *get_clock(), 5000, "%s", e.what());
+    }
+  }
+
+  std::string kind_, model_;
+  std::unique_ptr<rcdl::Engine> engine_;
+  std::unique_ptr<rcdl_transport::FrameSubscriber> sub_;
 };
 
 }  // namespace rcdl_ros

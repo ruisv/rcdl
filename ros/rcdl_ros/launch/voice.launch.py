@@ -27,7 +27,9 @@ def _nodes(context):
     models, wav, llm = arg("models"), arg("wav"), arg("llm")
     capture = {"device": arg("device")}
     if wav:
-        capture.update(file=wav, exit_at_end=True, subscribers=2)
+        # (a recording starts once the wake word and the recogniser listen, and the chat node, if
+        # any, takes requests: its model loads for a few seconds)
+        capture.update(file=wav, exit_at_end=True, subscribers=2, wait_for="chat" if llm else "")
     node = lambda exe, params, remaps=(): Node(package="rcdl_ros", executable=exe,  # noqa: E731
                                                name=exe.removesuffix(".py"), parameters=[params],
                                                remappings=list(remaps), output="screen")

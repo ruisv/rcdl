@@ -12,9 +12,9 @@
 //                                     source: scaled to the frame's own size (a 1080p map is 8 MB)
 //   normalize (bool, true)            scale each map to [0, 1]
 //   inverse (bool, false)             1 / value (a model of disparity, as depth)
-//   model_input (string, "rgb888")    transport (string, "auto") report_period (double, 5.0)
+//   model_input (string, "rgb888")    npu_core (int, -1) transport (string, "auto") report_period (double, 5.0)
+//   autostart (bool, true)
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <cstring>
 
@@ -24,53 +24,51 @@
 
 namespace rcdl_ros {
 
-class DepthEstimator : public rclcpp::Node {
+class DepthEstimator : public ModelNode {
  public:
-  explicit DepthEstimator(const rclcpp::NodeOptions& options) : Node("depth_estimator", options), stats_(this) {
-    const std::string model = declare_parameter<std::string>("model", "");
-    if (model.empty()) throw std::runtime_error("depth_estimator: set the parameter `model` to a depth model");
-    const std::string res = declare_parameter<std::string>("resolution", "model");
-    if (res != "model" && res != "source") throw std::runtime_error("resolution: model or source, not " + res);
-    source_ = res == "source";
-    rcdl::DepthConfig cfg;
-    cfg.normalize = declare_parameter<bool>("normalize", true);
-    cfg.inverse = declare_parameter<bool>("inverse", false);
-    const auto format = modelInput(declare_parameter<std::string>("model_input", "rgb888"));
-    const auto mode = transportMode(declare_parameter<std::string>("transport", "auto"));
-    engine_ = std::make_unique<rcdl::Engine>(model);
-    input_ = std::make_unique<ModelInput>(*engine_, format);
-    task_ = std::make_unique<rcdl::DepthEstimator>(*engine_, cfg);
-    pub_ = create_publisher<sensor_msgs::msg::Image>("depth", rclcpp::QoS(2).reliable());
-    sub_ = std::make_unique<rcdl_transport::FrameSubscriber>(
-        this, "image", rclcpp::QoS(2).reliable(), [this](rcdl_transport::FramePtr f) { onFrame(std::move(f)); }, mode);
-    stats_.watch(sub_.get());
-    RCLCPP_INFO(get_logger(), "%s: input %dx%d", model.c_str(), input_->width(), input_->height());
+  explicit DepthEstimator(const rclcpp::NodeOptions& options)
+      : ModelNode("depth_estimator", options, "a depth model") {
+    declare_parameter<std::string>("resolution", "model");
+    declare_parameter<bool>("normalize", true);
+    declare_parameter<bool>("inverse", false);
+    start();
   }
 
  private:
-  void onFrame(rcdl_transport::FramePtr frame) {
-    onFastCores();
-    const auto t0 = std::chrono::steady_clock::now();
+  void load() override {
+    const std::string res = get_parameter("resolution").as_string();
+    if (res != "model" && res != "source") throw std::runtime_error("resolution: model or source, not " + res);
+    source_ = res == "source";
+    rcdl::DepthConfig cfg;
+    cfg.normalize = get_parameter("normalize").as_bool();
+    cfg.inverse = get_parameter("inverse").as_bool();
+    input_ = std::make_unique<ModelInput>(engine(), format());
+    task_ = std::make_unique<rcdl::DepthEstimator>(engine(), cfg);
+    pub_ = publisher<sensor_msgs::msg::Image>("depth", rclcpp::QoS(2).reliable());
+    RCLCPP_INFO(get_logger(), "%s: input %dx%d", modelPath().c_str(), input_->width(), input_->height());
+  }
+  void unload() override {
+    pub_.reset();
+    task_.reset();
+    input_.reset();
+  }
+
+  bool process(rcdl_transport::FramePtr frame) override {
     rcdl::DepthMap map;
     int x0 = 0, y0 = 0, w = 0, h = 0;
-    try {
-      const rcdl::LetterboxInfo lb = input_->run(frame->view);
-      if (source_) {
-        map = task_->postprocess(lb);
-        w = map.width;
-        h = map.height;
-      } else {
-        // The model's own map, cut to where the frame is (the letterbox's border is not the scene).
-        map = task_->postprocess();
-        const float sx = float(map.width) / float(std::max(1, lb.dstW)), sy = float(map.height) / float(std::max(1, lb.dstH));
-        x0 = std::clamp(int(std::lround(lb.padX * sx)), 0, map.width - 1);
-        y0 = std::clamp(int(std::lround(lb.padY * sy)), 0, map.height - 1);
-        w = std::clamp(int(std::lround(lb.srcW * lb.scale * sx)), 1, map.width - x0);
-        h = std::clamp(int(std::lround(lb.srcH * lb.scale * sy)), 1, map.height - y0);
-      }
-    } catch (const std::exception& e) {
-      RCLCPP_ERROR_THROTTLE(get_logger(), *get_clock(), 5000, "%s", e.what());
-      return;
+    const rcdl::LetterboxInfo lb = input_->run(frame->view);
+    if (source_) {
+      map = task_->postprocess(lb);
+      w = map.width;
+      h = map.height;
+    } else {
+      // The model's own map, cut to where the frame is (the letterbox's border is not the scene).
+      map = task_->postprocess();
+      const float sx = float(map.width) / float(std::max(1, lb.dstW)), sy = float(map.height) / float(std::max(1, lb.dstH));
+      x0 = std::clamp(int(std::lround(lb.padX * sx)), 0, map.width - 1);
+      y0 = std::clamp(int(std::lround(lb.padY * sy)), 0, map.height - 1);
+      w = std::clamp(int(std::lround(lb.srcW * lb.scale * sx)), 1, map.width - x0);
+      h = std::clamp(int(std::lround(lb.srcH * lb.scale * sy)), 1, map.height - y0);
     }
     const std_msgs::msg::Header header = frame->header;
     frame.reset();
@@ -85,16 +83,13 @@ class DepthEstimator : public rclcpp::Node {
       std::memcpy(img->data.data() + std::size_t(y) * img->step,
                   map.data.data() + std::size_t(y + y0) * std::size_t(map.width) + std::size_t(x0), img->step);
     pub_->publish(std::move(img));
-    stats_.add(t0, header.stamp);
+    return true;
   }
 
-  Stats stats_;
   bool source_ = false;
-  std::unique_ptr<rcdl::Engine> engine_;
   std::unique_ptr<ModelInput> input_;
   std::unique_ptr<rcdl::DepthEstimator> task_;
   rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr pub_;
-  std::unique_ptr<rcdl_transport::FrameSubscriber> sub_;
 };
 
 }  // namespace rcdl_ros

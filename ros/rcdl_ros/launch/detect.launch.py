@@ -14,8 +14,10 @@ own process instead: the frames still are not copied. Topics: /image (and /image
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, OpaqueFunction
 from launch.substitutions import LaunchConfiguration
-from launch_ros.actions import ComposableNodeContainer, Node
+from launch_ros.actions import Node
 from launch_ros.descriptions import ComposableNode
+
+from rcdl_ros.launching import container
 
 
 def _nodes(context):
@@ -32,13 +34,12 @@ def _nodes(context):
          [("image", "overlay/image"), ("image/rcdl", "overlay/image/rcdl"),
           ("image/compressed_video", "overlay/image/compressed_video")]),
     ]
+    specs = specs[1:] + specs[:1]  # (the source last: see vision.launch.py)
     if separate:
         return [Node(package="rcdl_ros", executable=name, name=name, parameters=[params], remappings=remaps,
                      output="screen") for name, _, params, remaps in specs]
-    return [ComposableNodeContainer(
-        name="rcdl", namespace="", package="rclcpp_components", executable="component_container_mt", output="screen",
-        composable_node_descriptions=[ComposableNode(package="rcdl_ros", plugin=plugin, name=name, parameters=[params],
-                                                     remappings=remaps) for name, plugin, params, remaps in specs])]
+    return [container([ComposableNode(package="rcdl_ros", plugin=plugin, name=name, parameters=[params],
+                                      remappings=remaps) for name, plugin, params, remaps in specs])]
 
 
 def generate_launch_description():

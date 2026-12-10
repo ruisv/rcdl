@@ -10,8 +10,8 @@
 
     sub = FrameSubscriber(node, "image", on_frame)
 
-A frame is the publisher's dma-buf: `frame.fd` is this process's descriptor of it (hand it to
-RCDL: rcdl's Python API takes a dma-buf by its fd), `frame.numpy()` maps it. Close the frame
+A frame is the publisher's dma-buf: `frame.fd` is this process's descriptor of it (for an API
+that takes a dma-buf), `frame.numpy()` maps it. Close the frame
 (or use `with`) as soon as you are done with it: the publisher keeps each frame for the
 subscribers that hold it, and takes the oldest back from one that holds too many. Copy
 (`frame.numpy().copy()`) what must outlive the frame.

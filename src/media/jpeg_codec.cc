@@ -297,7 +297,7 @@ struct JpegDecoder::Impl {
     return false;
   }
 
-  bool decodeOne(const std::uint8_t* data, std::size_t size, VideoFrame& out) {
+  bool decodeOne(const std::uint8_t* data, std::size_t size, VideoFrame& out, std::uint64_t pts_us = 0) {
     std::lock_guard<std::mutex> lock(mu);
     last_error.clear();
 
@@ -381,6 +381,7 @@ struct JpegDecoder::Impl {
     mpp::check(mpp_packet_init_with_buffer(&pkt.p, pkt_buf.b), "mpp_packet_init_with_buffer");
     mpp_packet_set_pos(pkt.p, pkt_ptr);
     mpp_packet_set_length(pkt.p, size);  // the buffer is padded; the file is not
+    mpp_packet_set_pts(pkt.p, static_cast<RK_S64>(pts_us));
     // One packet is one whole file: tell the decoder there is nothing more
     // coming, so it emits the picture instead of waiting for the next image.
     mpp_packet_set_eos(pkt.p);
@@ -450,6 +451,11 @@ bool JpegDecoder::decode(const std::uint8_t* data, std::size_t size, VideoFrame&
   return impl_->decodeOne(data, size, out);
 }
 
+bool JpegDecoder::decode(const std::uint8_t* data, std::size_t size, VideoFrame& out, std::uint64_t pts_us) {
+  RCDL_REQUIRE(data != nullptr && size > 0, "JpegDecoder.decode: empty input");
+  return impl_->decodeOne(data, size, out, pts_us);
+}
+
 const std::string& JpegDecoder::lastError() const noexcept { return impl_->last_error; }
 
 #else  // !RCDL_HAVE_MPP
@@ -477,6 +483,9 @@ JpegDecoder::JpegDecoder(PixelFormat) { throw Error(-1, mpp::kUnavailable); }
 JpegDecoder::~JpegDecoder() = default;
 
 bool JpegDecoder::decode(const std::uint8_t*, std::size_t, VideoFrame&) {
+  throw Error(-1, mpp::kUnavailable);
+}
+bool JpegDecoder::decode(const std::uint8_t*, std::size_t, VideoFrame&, std::uint64_t) {
   throw Error(-1, mpp::kUnavailable);
 }
 const std::string& JpegDecoder::lastError() const noexcept {

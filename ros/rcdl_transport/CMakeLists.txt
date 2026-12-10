@@ -18,8 +18,9 @@ find_package(rcdl REQUIRED)  # RCDL itself: librcdl's CMake package
 add_library(rcdl_transport SHARED src/frame.cpp src/channel.cpp src/publisher.cpp src/subscriber.cpp)
 target_include_directories(rcdl_transport PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include/${PROJECT_NAME}>)
-target_link_libraries(rcdl_transport PUBLIC rcdl::rcdl)
-ament_target_dependencies(rcdl_transport PUBLIC rclcpp sensor_msgs std_msgs rcdl_msgs)
+# (targets, not ament_target_dependencies: ROS 2 Lyrical has dropped that)
+target_link_libraries(rcdl_transport PUBLIC rcdl::rcdl rclcpp::rclcpp ${sensor_msgs_TARGETS} ${std_msgs_TARGETS}
+  ${rcdl_msgs_TARGETS})
 
 install(DIRECTORY include/ DESTINATION include/${PROJECT_NAME})
 install(TARGETS rcdl_transport EXPORT export_rcdl_transport

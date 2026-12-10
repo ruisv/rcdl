@@ -13,6 +13,7 @@
 //   max_held (int, 4)    frames one subscriber in another process may hold at once
 //   wait_for_subscribers (bool, true)  decode only while somebody listens
 //   exit_at_end (bool, false)          with loop off: shut the process down after the last frame
+//   autostart (bool, true)             false: wait for a lifecycle manager (each activation plays from the start)
 #include <sched.h>
 
 #include <atomic>
@@ -23,6 +24,7 @@
 #include <thread>
 #include <vector>
 
+#include "node.hpp"
 #include "rcdl/rcdl.h"
 #include "rcdl_transport/publisher.hpp"
 #include "rclcpp/rclcpp.hpp"
@@ -30,36 +32,64 @@
 
 namespace rcdl_ros {
 
-class VideoSource : public rclcpp::Node {
+class VideoSource : public ManagedNode {
  public:
-  explicit VideoSource(const rclcpp::NodeOptions& options) : Node("video_source", options) {
-    path_ = declare_parameter<std::string>("path", "");
-    const std::string codec = declare_parameter<std::string>("codec", "");
-    fps_ = declare_parameter<double>("fps", 30.0);
-    loop_ = declare_parameter<bool>("loop", true);
-    frame_id_ = declare_parameter<std::string>("frame_id", "camera");
-    wait_ = declare_parameter<bool>("wait_for_subscribers", true);
-    exit_ = declare_parameter<bool>("exit_at_end", false);
+  explicit VideoSource(const rclcpp::NodeOptions& options) : ManagedNode("video_source", options) {
+    declare_parameter<std::string>("path", "");
+    declare_parameter<std::string>("codec", "");
+    declare_parameter<double>("fps", 30.0);
+    declare_parameter<bool>("loop", true);
+    declare_parameter<std::string>("frame_id", "camera");
+    declare_parameter<bool>("wait_for_subscribers", true);
+    declare_parameter<bool>("exit_at_end", false);
+    declare_parameter<int>("max_held", 4);
+    start();
+  }
+  ~VideoSource() override { stopThread(); }
+
+ private:
+  void onConfigure() override {
+    path_ = get_parameter("path").as_string();
+    const std::string codec = get_parameter("codec").as_string();
+    fps_ = get_parameter("fps").as_double();
+    loop_ = get_parameter("loop").as_bool();
+    frame_id_ = get_parameter("frame_id").as_string();
+    wait_ = get_parameter("wait_for_subscribers").as_bool();
+    exit_ = get_parameter("exit_at_end").as_bool();
     rcdl_transport::FramePublisher::Options po;
-    po.max_held = std::size_t(std::max<int64_t>(1, declare_parameter<int>("max_held", 4)));
+    po.max_held = std::size_t(std::max<int64_t>(1, get_parameter("max_held").as_int()));
     if (path_.empty()) throw std::runtime_error("video_source: set the parameter `path` to a video stream file");
+    cfg_ = rcdl::VideoDecConfig();
     if (!codec.empty()) {
       if (!rcdl::codecFromExtension("x." + codec, &cfg_.codec))
         throw std::runtime_error("video_source: unknown codec " + codec);
     } else if (!rcdl::codecFromExtension(path_, &cfg_.codec)) {
       throw std::runtime_error("video_source: cannot tell the codec from " + path_ + ": set `codec`");
     }
+    if (std::FILE* fp = std::fopen(path_.c_str(), "rb")) {
+      std::fclose(fp);
+    } else {
+      throw std::runtime_error("video_source: cannot open " + path_);
+    }
     // Buffers beyond what the decoder needs: those the subscribers hold while it goes on.
     cfg_.extra_buffers = int(po.max_held) * 2 + 4;
-    pub_ = std::make_unique<rcdl_transport::FramePublisher>(this, "image", rclcpp::QoS(4).reliable(), po);
+    pub_ = std::make_unique<rcdl_transport::FramePublisher>(*this, "image", rclcpp::QoS(4).reliable(), po);
+  }
+  // Playing starts at the beginning of the file at each activation.
+  void onActivate() override {
+    stop_ = false;
     thread_ = std::thread([this] { run(); });
   }
-  ~VideoSource() override {
+  void onDeactivate() override { stopThread(); }
+  void onCleanup() override {
+    stopThread();
+    pub_.reset();
+  }
+  void stopThread() {
     stop_ = true;
     if (thread_.joinable()) thread_.join();
   }
 
- private:
   void run() {
     // In a container, this thread starts from whichever thread loaded the component, and takes
     // its CPU affinity: a node that runs a model there pins itself to the big cores for the NPU's

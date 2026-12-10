@@ -8,18 +8,23 @@
     video_source | camera --/image--> <task node> --> its results
                      \\________________________________> overlay --/overlay/image--> (with overlay:=true)
 
-task: detect | segment | pose | depth | track | classify. The results: detect and segment on
-/detections (segment also /mask), pose on /poses and /detections, depth on /depth, track on
-/tracks, classify on /classification. `overlay:=true` draws the boxes onto the frames
-(/overlay/image). `extra` sets the task node's other parameters, e.g.
-extra:="keypoint_decode=cell_relative_whole" for yolo26n-pose. Every node runs in one process;
-`separate:=true` gives each its own. Frames are not copied either way.
+task: detect | segment | pose | depth | track | classify | semantic | obb | face | text. The
+results: detect, segment and obb on /detections (segment also /mask), pose on /poses and
+/detections, face on /faces and /detections, depth on /depth, track on /tracks, classify on
+/classification, semantic on /labels, text on /text. `overlay:=true` draws the boxes onto the
+frames (/overlay/image). `extra` sets the task node's other parameters, e.g.
+extra:="keypoint_decode=cell_relative_whole" for yolo26n-pose, extra:="decoder=detr" for RF-DETR,
+extra:="recognition_model=ppocrv4_rec_rk3588.rnpu,dictionary=ppocr_keys_v1_6625.txt" for text.
+Every node runs in one process; `separate:=true` gives each its own. Frames are not copied
+either way. `autostart:=false` leaves every node unconfigured, for a lifecycle manager.
 """
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, OpaqueFunction
 from launch.substitutions import LaunchConfiguration
-from launch_ros.actions import ComposableNodeContainer, Node
+from launch_ros.actions import Node
 from launch_ros.descriptions import ComposableNode
+
+from rcdl_ros.launching import container
 
 TASKS = {  # task: (executable, plugin, the topic of its boxes, for an overlay)
     "detect": ("detector", "rcdl_ros::Detector", "detections"),
@@ -28,6 +33,10 @@ TASKS = {  # task: (executable, plugin, the topic of its boxes, for an overlay)
     "depth": ("depth_estimator", "rcdl_ros::DepthEstimator", None),
     "track": ("tracker", "rcdl_ros::Tracker", "tracks"),
     "classify": ("classifier", "rcdl_ros::Classifier", None),
+    "semantic": ("semantic_segmenter", "rcdl_ros::SemanticSegmenter", None),
+    "obb": ("obb_detector", "rcdl_ros::ObbDetector", "detections"),
+    "face": ("face_detector", "rcdl_ros::FaceDetector", "detections"),
+    "text": ("text_reader", "rcdl_ros::TextReader", None),
 }
 
 
@@ -62,24 +71,28 @@ def _nodes(context):
     else:
         raise RuntimeError("give video:=<a .h264 / .h265 file> or camera:=/dev/videoN")
     specs = [source, (exe, plugin, params, [])]
+    autostart = arg("autostart").lower() in ("1", "true", "yes")
+    for _, _, p, _ in specs:
+        p["autostart"] = autostart
     if arg("overlay").lower() in ("1", "true", "yes"):
         if not boxes:
             raise RuntimeError(f"overlay:=true: task {task} has no boxes to draw")
-        specs.append(("overlay", "rcdl_ros::Overlay", {}, [("detections", boxes), ("image_out", "overlay/image"),
+        specs.append(("overlay", "rcdl_ros::Overlay", {"autostart": autostart}, [("detections", boxes), ("image_out", "overlay/image"),
                                                            ("image_out/rcdl", "overlay/image/rcdl")]))
+    # The source last: frames flow from the moment it is up, and a container busy with them may not get
+    # round to loading another component.
+    specs = specs[1:] + specs[:1]
     if arg("separate").lower() in ("1", "true", "yes"):
         return [Node(package="rcdl_ros", executable=name, name=name, parameters=[p], remappings=r, output="screen")
                 for name, _, p, r in specs]
-    return [ComposableNodeContainer(
-        name="rcdl", namespace="", package="rclcpp_components", executable="component_container_mt", output="screen",
-        composable_node_descriptions=[ComposableNode(package="rcdl_ros", plugin=plugin, name=name, parameters=[p],
-                                                     remappings=r) for name, plugin, p, r in specs])]
+    return [container([ComposableNode(package="rcdl_ros", plugin=plugin, name=name, parameters=[p], remappings=r)
+                       for name, plugin, p, r in specs])]
 
 
 def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument("task", default_value="detect",
-                              description="detect | segment | pose | depth | track | classify"),
+                              description="detect | segment | pose | depth | track | classify | semantic | obb | face | text"),
         DeclareLaunchArgument("model", description="the task's model (.rnpu / .rknn)"),
         DeclareLaunchArgument("video", default_value="", description="a video stream file (.h264 / .h265)"),
         DeclareLaunchArgument("camera", default_value="", description="a V4L2 device, instead of video"),
@@ -90,5 +103,7 @@ def generate_launch_description():
         DeclareLaunchArgument("overlay", default_value="false", description="draw the boxes on the frames"),
         DeclareLaunchArgument("separate", default_value="false", description="one process per node"),
         DeclareLaunchArgument("extra", default_value="", description="the task node's other parameters: k=v,k=v"),
+        DeclareLaunchArgument("autostart", default_value="true",
+                              description="false: the nodes wait for their lifecycle transitions"),
         OpaqueFunction(function=_nodes),
     ])
