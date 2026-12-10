@@ -1,0 +1,9 @@
+# A request to a language model, answered as it is written.
+
+string prompt               # the user's message
+int32 max_new_tokens        # 0: the node's own limit
+---
+string reply                # the whole answer
+float32 seconds             # from the request to the answer's end
+---
+string text                 # what was written since the last feedback

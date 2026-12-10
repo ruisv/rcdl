@@ -176,14 +176,24 @@ class MaskAssembler {
     //        is the only trace the padding leaves — no intermediate copy.
     int wx0 = 0, wy0 = 0, wx1 = lb_.srcW, wy1 = lb_.srcH;
     if (!cfg_.full_frame_masks) {
-      // Only the instance's own box can be non-zero, so the caller can ask for
-      // just that rectangle. Grow it to whole pixels so nothing is cut off.
-      wx0 = ceilClamped(std::floor(out.x1), 0, lb_.srcW);
-      wy0 = ceilClamped(std::floor(out.y1), 0, lb_.srcH);
-      wx1 = ceilClamped(out.x2, 0, lb_.srcW);
-      wy1 = ceilClamped(out.y2, 0, lb_.srcH);
-      if (wx1 < wx0) wx1 = wx0;
-      if (wy1 < wy0) wy1 = wy0;
+      // Only the source pixels whose taps reach the cropped canvas window can
+      // be non-zero: the box, and the pixel or two past its edges that the
+      // scaling back to the source still samples from inside it. That
+      // rectangle, exactly (the loop below skips every pixel outside it).
+      auto reach = [](const std::vector<Lerp>& taps, int pad, int c0, int c1, int& lo, int& hi) {
+        lo = static_cast<int>(taps.size());
+        hi = 0;
+        for (int d = 0; d < static_cast<int>(taps.size()); ++d) {
+          const Lerp& t = taps[static_cast<std::size_t>(d)];
+          if (pad + t.i1 >= c0 && pad + t.i0 < c1) {
+            lo = std::min(lo, d);
+            hi = d + 1;
+          }
+        }
+        if (hi < lo) hi = lo = 0;
+      };
+      reach(out_x_, px_, cx0, cx1, wx0, wx1);
+      reach(out_y_, py_, cy0, cy1, wy0, wy1);
     }
     const int mw = wx1 - wx0;
     const int mh = wy1 - wy0;

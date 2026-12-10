@@ -38,7 +38,7 @@ Rockchip 官方给的是三套互不相干的 C 库：`librknnrt`（NPU，闭源
 - **大语言模型也在自研栈上。** Qwen3.5-0.8B 对话（`rcdl.llm`），所有线性层在 NPU 三核上；W8 的困惑度与 float32 只差约 0.2%；用模型自带的 MTP 层做无损投机解码，生成约 38 token/s，是同板 rkllm 的 1.6 倍（默认调频下约 2.8 倍），精度也更高。还能用模型自带的视觉编码器（同样在 NPU 上）读图像（保持宽高比），支持工具调用和思考模式，提供 OpenAI 兼容服务；转换好的模型（含视觉编码器）在 Hugging Face 上，下载即用（[说明](docs/LLM.zh.md)）。
 - **硬件各司其职。** 模型在 NPU，缩放和色彩转换在 RGA，编解码在 VPU。CPU 只做后处理，以及硬件做不了时的回退。
 - **真正的零拷贝。** 解码帧、RGA、NPU 输入张量、编码器共用同一块 dma-buf，中间没有 `memcpy`。
-- **ROS 2 里也是零拷贝。** 硬解码、RGA、NPU 检测、硬编码都是标准的 ROS 2 节点；帧在节点之间不拷贝，跨进程也一样：一跳 0.8 ms，与分辨率无关（标准图像消息在 1080p 是 24 ms）。conda 一步安装，与 RoboStack 的 ROS 2 Jazzy 并列（[说明](docs/ROS2.zh.md)）。
+- **ROS 2 里也是零拷贝。** 相机、硬解码 / 硬编码、RGA，以及 NPU 上的检测、分割、姿态、深度、跟踪、分类都是标准的 ROS 2 节点；帧在节点之间不拷贝，跨进程也一样：一跳 0.8 ms，与分辨率无关（标准图像消息在 1080p 是 24 ms）。另有唤醒词、语音识别、语音合成和语言模型节点，一条 launch 就是一个语音助手。conda 一步安装，与 RoboStack 的 ROS 2 Jazzy 并列（[说明](docs/ROS2.zh.md)）。
 - **三个 NPU 核都用上。** 异步流水线让检测吞吐从 99 fps 到 481 fps，结果与同步版逐帧一致且保序。
 - **结果可复现。** 每个解码器都有 numpy 参考测试，板上 866 个测试覆盖完整硬件路径，另有 490 个编译器与运行时测试。RK3588 上那些文档没写的坑（RGA 的 4 GB 限制、两代 RGA 核缩放结果不一致等）已经替你踩过，见 [`docs/RGA.md`](docs/RGA.md)。
 
@@ -285,7 +285,7 @@ librknnrt、不用 rknn-toolkit2，编译也不需要瑞芯微的头文件）：
 | [`docs/NPU_COMPILER.zh.md`](docs/NPU_COMPILER.zh.md) | 编译器与量化工具：全部选项、量化方法、混合精度、验证、完整流程 |
 | [`docs/NPU_RUNTIME.zh.md`](docs/NPU_RUNTIME.zh.md) | 运行时：架构、`.rnpu` 文件格式、C++ / Python 用法、环境变量、调试 |
 | [`docs/NPU_DRIVER.zh.md`](docs/NPU_DRIVER.zh.md) | 内核驱动 rknpu-rcdl：编译、接管与交还、参数、上电原理、排错 |
-| [`docs/ROS2.zh.md`](docs/ROS2.zh.md) | ROS 2：安装、节点（硬解码 / 编码、RGA、NPU 检测）、帧在节点与进程之间的零拷贝传递、跨板、用 C++ / Python 写自己的节点、开发与测试 |
+| [`docs/ROS2.zh.md`](docs/ROS2.zh.md) | ROS 2：安装、节点（相机、硬解码 / 编码、RGA，NPU 上的检测、分割、姿态、深度、跟踪、分类，语音与语言模型）、基准测试、帧在节点与进程之间的零拷贝传递、跨板、用 C++ / Python 写自己的节点、开发与测试 |
 | [`docs/LLM.zh.md`](docs/LLM.zh.md) | 大语言模型：快速上手、多轮对话、采样、思考、工具调用、图像、上下文、OpenAI 兼容服务、语音助手、多块板（分发、一个模型跑在两块板上）、常见问题、精度与速度（与 rkllm 对比） |
 | [`benchmarks/RESULTS.md`](benchmarks/RESULTS.md) | 各任务延迟与结果，可在你的板子上重跑 |
 | [`CHANGELOG.md`](CHANGELOG.md) | 版本记录（英文版：[`CHANGELOG.en.md`](CHANGELOG.en.md)） |

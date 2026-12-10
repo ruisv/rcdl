@@ -86,8 +86,13 @@ class VideoSource : public rclcpp::Node {
     if (!fp) throw std::runtime_error("video_source: cannot open " + path_);
     rcdl::VideoDecoder dec(cfg_);
     std::vector<std::uint8_t> buf(256 * 1024);
-    std::size_t len = 0, fed = 0;
+    std::size_t len = 0, fed = 0, pass = 0;
     bool eof = false;
+    // A byte stream (H.264 / H.265 start codes, MJPEG) plays on in the same decoder when it loops:
+    // the file starts again with its parameter sets and a key frame. (Closing the decoder at each
+    // end waits for every frame out to come back first: a short file would pause at each loop.)
+    const bool seamless = loop_ && (cfg_.codec == rcdl::VideoCodec::H264 || cfg_.codec == rcdl::VideoCodec::H265 ||
+                                    cfg_.codec == rcdl::VideoCodec::MJPEG);
     int stall = 0;
     auto next = std::chrono::steady_clock::now();
     while (!stop_ && rclcpp::ok()) {
@@ -111,7 +116,11 @@ class VideoSource : public rclcpp::Node {
         } else if (!eof) {
           len = std::fread(buf.data(), 1, buf.size(), fp);
           fed = 0;
-          if (len == 0) {
+          pass += len;
+          if (len == 0 && seamless && pass > 0 && !stop_) {
+            std::rewind(fp);
+            pass = 0;
+          } else if (len == 0) {
             eof = true;
             dec.feedEndOfStream();
           }

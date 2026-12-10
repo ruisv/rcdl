@@ -2,8 +2,8 @@
 <?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
 <package format="3">
   <name>rcdl_ros</name>
-  <version>0.5.3</version>
-  <description>RCDL's ROS 2 nodes for Rockchip boards: hardware video decoding and encoding, NPU inference, with frames passed between nodes without copies.</description>
+  <version>0.6.0</version>
+  <description>RCDL's ROS 2 nodes for Rockchip boards: cameras, hardware video decoding and encoding, detection, segmentation, pose, depth, tracking and classification on the NPU, speech and a language model, with frames passed between nodes without copies.</description>
   <maintainer email="noreply@github.com">RCDL contributors</maintainer>
   <license>Apache-2.0</license>
   <buildtool_depend>ament_cmake</buildtool_depend>
@@ -13,6 +13,7 @@
   <depend>sensor_msgs</depend>
   <depend>std_msgs</depend>
   <depend>vision_msgs</depend>
+  <depend>diagnostic_msgs</depend>
   <depend>rcdl_msgs</depend>
   <depend>rcdl_transport</depend>
   <exec_depend>rclpy</exec_depend>

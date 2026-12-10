@@ -60,6 +60,33 @@ def test_instance_seg_finds_the_same_objects_as_detection(rcdl, seg_model):
     assert counts.get("person", 0) == 4, counts
 
 
+def test_windowed_instance_masks_are_the_full_frame_masks(rcdl, seg_model):
+    """full_frame_masks=False keeps only the rectangle that can be non-zero. That
+    rectangle is more than the box: the mask is cropped on the model's canvas and
+    scaled back, and the scaling still reads the canvas's last row and column inside
+    the box for a pixel or two past it. Cut to the box's whole pixels, a 640-wide
+    canvas scaled to a 1280-wide frame lost a column along each right and bottom
+    edge (hundreds of pixels a person). Both forms must set the same pixels."""
+    need(rcdl, "InstanceSegmenter")
+    img = bm.load_bgr("bus.jpg")
+    for scale in (1.0, 1.6):  # (the sample, and upscaled: a scale factor above 1 back to the source)
+        h, w = int(img.shape[0] * scale), int(img.shape[1] * scale)
+        x = np.ascontiguousarray(img if scale == 1.0 else
+                                 img[(np.arange(h) / scale).astype(int)][:, (np.arange(w) / scale).astype(int)])
+        full = rcdl.InstanceSegmenter(rcdl.Engine(seg_model)._e, full_frame_masks=True).process(
+            x.reshape(-1), w, h, "bgr888")
+        win = rcdl.InstanceSegmenter(rcdl.Engine(seg_model)._e, full_frame_masks=False).process(
+            x.reshape(-1), w, h, "bgr888")
+        assert len(full) == len(win) > 0
+        for a, b in zip(full, win):
+            assert (a.mask_x0, a.mask_y0, a.mask_w, a.mask_h) == (0, 0, w, h)
+            placed = np.zeros((h, w), np.uint8)
+            placed[b.mask_y0:b.mask_y0 + b.mask_h, b.mask_x0:b.mask_x0 + b.mask_w] = b.mask
+            assert np.array_equal(placed, a.mask), \
+                f"{int((placed != a.mask).sum())} pixels differ, window {b.mask_x0},{b.mask_y0} {b.mask_w}x{b.mask_h}"
+            assert b.mask_w * b.mask_h < w * h
+
+
 def test_instance_masks_are_inside_their_boxes_and_not_empty(rcdl, seg_model):
     """A mask that is all zeros means the prototype combination or the sigmoid is
     wrong; one that fills its whole box means the crop never happened. Measured
@@ -1056,6 +1083,29 @@ def depth_model():
     # reference than the native 518x518 one (docs/MODELS.md).
     return bm.require_model("depth_anything_v2_vits_308_rk3588.rknn",
                             "depth_anything_v2_vits_rk3588.rknn")
+
+
+def test_depth_takes_a_frame_that_has_only_its_dma_buf(rcdl, depth_model):
+    """RGA does not take the 308-pixel model input, so `auto` letterboxes on the
+    CPU, which reads through a CPU pointer. A decoded frame has none, only its
+    dma-buf's descriptor (the hardware path needs nothing more): the CPU path now
+    maps it for the call. It used to fail with "letterboxCpu: src needs a CPU
+    pointer". The result is the one the same pixels give from host memory."""
+    need(rcdl, "DepthEstimator", "JpegDecoder")
+    if not rcdl.mpp_available():
+        pytest.skip("no MPP")
+    img = bm.load_bgr("bus.jpg")
+    h, w = img.shape[0] // 2 * 2, img.shape[1] // 2 * 2
+    img = np.ascontiguousarray(img[:h, :w])
+    import cv2
+    jpeg = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 95])[1].tobytes()
+    frame = rcdl.JpegDecoder("nv12").decode(jpeg)  # (the VPU's output: a dma-buf, no CPU pointer)
+    assert frame is not None and frame.fd >= 0
+    est = rcdl.DepthEstimator(rcdl.Engine(depth_model)._e)
+    a = np.array(est.process_frame(frame).data)
+    host = np.ascontiguousarray(frame.to_numpy(True)).reshape(-1)
+    b = np.array(est.process(host, frame.width, frame.height, "nv12", frame.width_stride, frame.height_stride).data)
+    assert a.shape == (frame.height, frame.width) and np.array_equal(a, b)
 
 
 def test_depth_puts_the_ground_near_and_the_sky_far(rcdl, depth_model):

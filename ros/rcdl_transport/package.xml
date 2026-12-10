@@ -2,7 +2,7 @@
 <?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
 <package format="3">
   <name>rcdl_transport</name>
-  <version>0.5.3</version>
+  <version>0.6.0</version>
   <description>Frames between ROS 2 nodes without copying their pixels: the dma-buf stays where it is, inside one process and across processes on one machine.</description>
   <maintainer email="noreply@github.com">RCDL contributors</maintainer>
   <license>Apache-2.0</license>

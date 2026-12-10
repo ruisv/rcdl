@@ -6,6 +6,23 @@ RCDL 的所有重要变更都记录在这里。格式遵循 [Keep a Changelog](h
 
 ## [未发布]
 
+### 新增
+- **ROS 2：分割、姿态、深度、跟踪、分类节点。**`segmenter`、`pose_estimator`、`depth_estimator`、`tracker`、`classifier`（C++ 组件）。帧从 dma-buf 经 RGA 直接进 NPU 的输入；结果用标准消息（`vision_msgs` 的检测与分类，`sensor_msgs/Image` 的掩码与深度），姿态用新消息 `rcdl_msgs/PoseDetectionArray`。板上测试逐帧对比库的 Python 接口：框、关节点、轨迹、类别、掩码像素都相同，深度图逐位相同。分割节点只在有人订阅掩码时才组装掩码，否则只出框。
+- **ROS 2：V4L2 相机节点 `camera`。**相机的采集缓冲经 `VIDIOC_EXPBUF` 导出为 dma-buf，直接作为帧发出：NV12、NV21、BGR、RGB、灰度不拷贝；MJPEG 由硬件 JPEG 解码器解进 dma-buf；YUYV 由 CPU 转成 NV12。帧的时间戳是驱动记录的采集时刻。用内核的虚拟测试相机（vivid）测过 MJPEG 以外的各格式，各格式取出的画面一致。
+- **ROS 2：语音与语言模型节点**（Python）：`audio_capture.py`（麦克风或录音）、`audio_player.py`（扬声器或 `.wav`）、`wake_word.py`、`speech_recognizer.py`、`speech_synthesizer.py`、`chat.py`（话题按句流式输出，另有可取消的 action `chat`）；新消息 `rcdl_msgs/Audio` 与 action `rcdl_msgs/action/Chat`。`voice.launch.py` 是一个完整的语音助手：唤醒词 → 识别 → 语言模型 → 按句合成 → 播放，播放期间不听。
+- **ROS 2：`vision.launch.py`**（任意一个视觉任务接在视频文件或相机后面，可选画框、每节点一个进程）与 **`benchmark.py`**（按 ros2_benchmark 的方法测整图：固定帧率输入与峰值吞吐，延迟的均值 / 中位数 / p95 / 最大值，CPU 占用）；两块板上的结果写在 `docs/ROS2.zh.md` 的“基准测试”。
+- **ROS 2：每个推理节点在 `/diagnostics` 上报告**帧率、每帧用时、从时间戳到结果的延迟，以及不拷贝 / 普通图像 / 丢失的帧数。
+
+### 修复
+- **实例分割：`full_frame_masks=False` 的掩码窗口少了边上的一两行、一两列。**掩码先在模型的画布上按框裁剪，再缩放回原图，缩放的采样会越过框边一两个像素；窗口原先按框的整数边界截断，丢了这些像素（720p 视频里每个人几百个）。现在窗口按缩放实际能触及的范围计算，与整帧掩码逐像素相同。
+- **预处理：RGA 不接受时退到 CPU，却要求图有 CPU 指针。**只有 dma-buf 描述符的图（解码出的帧、相机的缓冲）遇到 RGA 不接受的形状（例如 308 × 308 的深度模型输入）时，`auto` 的 CPU 退路报错 “src needs a CPU pointer”。现在 CPU 路径临时映射 dma-buf（带缓存同步）。Python 里 Depth Anything 308 的 `process_frame` 因此也能用了。
+
+- **ROS 2：`video_source` 循环播放时每遍都停顿。**每播完一遍它都关掉解码器再新建一个，而 0.5.2 起关闭前要等发出去的帧归还（最多 1 秒）：2 秒长的码流循环播放时，解码 + 检测的整图从 46.8 帧/秒掉到 36。H.264、H.265、MJPEG 现在循环时不重建解码器，直接从头接着送。
+
+### 变更
+- ROS 2：`detector` 新增参数 `model_input`；`overlay` 对带轨迹编号的检测按编号上色。
+- ROS 2：推理节点把处理帧的线程固定在大核上（RK3588 的四个 A76）。运行时只在 NPU 推理那一段用大核，之后在 CPU 上的解码落在哪个核由调度决定；带桌面会话的板子上，分割节点每帧因此在 40 到 44 ms 之间摆动（全在小核上是 72 ms），固定后稳定在 40 ms。
+
 ## [0.5.3] - 2026-12-09
 
 ### 新增

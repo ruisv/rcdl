@@ -84,7 +84,8 @@ class Overlay : public rclcpp::Node {
         r.x = int(d.bbox.center.position.x - 0.5 * d.bbox.size_x);
         r.y = int(d.bbox.center.position.y - 0.5 * d.bbox.size_y);
         r.thickness = thickness_;
-        r.abgr = colour(d.results.empty() ? std::string() : d.results[0].hypothesis.class_id);
+        // (a tracked object keeps its colour: by its track's number when it has one, else by its class)
+        r.abgr = colour(!d.id.empty() ? "#" + d.id : d.results.empty() ? std::string() : d.results[0].hypothesis.class_id);
         rects.push_back(r);
       }
       if (!rects.empty()) rcdl::rgaDrawRects(out->deviceView(), rects.data(), rects.size());

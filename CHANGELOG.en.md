@@ -8,6 +8,23 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- **ROS 2: segmentation, pose, depth, tracking and classification nodes.** `segmenter`, `pose_estimator`, `depth_estimator`, `tracker`, `classifier` (C++ components). Frames go from their dma-buf through RGA straight into the NPU's input; results are standard messages (`vision_msgs` detections and classifications, `sensor_msgs/Image` masks and depth), poses a new `rcdl_msgs/PoseDetectionArray`. Board tests compare every frame with the library's Python API: the same boxes, joints, tracks, classes and mask pixels, a bit-identical depth map. The segmenter assembles masks only while somebody subscribes to them, and gives boxes alone otherwise.
+- **ROS 2: a V4L2 camera node, `camera`.** The camera's capture buffers are exported as dma-bufs (`VIDIOC_EXPBUF`) and published as the frames themselves: nothing is copied for NV12, NV21, BGR, RGB and grey; MJPEG is decoded by the hardware JPEG decoder into a dma-buf; YUYV is converted to NV12 by the CPU. A frame's stamp is the driver's capture time. Tested with the kernel's virtual test camera (vivid) in every format but MJPEG, with the same picture in each.
+- **ROS 2: speech and language model nodes** (Python): `audio_capture.py` (a microphone or a recording), `audio_player.py` (a loudspeaker or `.wav` files), `wake_word.py`, `speech_recognizer.py`, `speech_synthesizer.py`, `chat.py` (a sentence at a time on a topic, and a cancellable action `chat`); new message `rcdl_msgs/Audio` and action `rcdl_msgs/action/Chat`. `voice.launch.py` is a whole voice assistant: wake word → recognition → language model → synthesis a sentence at a time → playback, not listening while it speaks.
+- **ROS 2: `vision.launch.py`** (any vision task behind a video file or a camera, with boxes drawn, one process per node if wanted) and **`benchmark.py`** (graphs measured the way ros2_benchmark does: a fixed input rate and the peak throughput, latency mean / median / p95 / max, CPU); the two boards' results are in `docs/ROS2.md`, "Benchmarks".
+- **ROS 2: every inference node reports on `/diagnostics`** its frame rate, time a frame, latency from stamp to result, and the frames taken without a copy, as plain images, or lost.
+
+### Fixed
+- **Instance segmentation: `full_frame_masks=False` lost a row or two and a column or two at the edges.** A mask is cropped to its box on the model's canvas and then scaled back to the source, and the scaling still samples from inside the box for a pixel or two past it; the window was cut at the box's whole pixels and dropped those (hundreds of pixels a person in a 720p video). The window now covers what the scaling reaches, the same pixels as the full-frame mask.
+- **Preprocessing: the CPU fallback when RGA refuses needed a CPU pointer.** An image given by its dma-buf descriptor alone (a decoded frame, a camera's buffer) in a shape RGA refuses (a 308 × 308 depth model input, for one) failed under `auto` with "src needs a CPU pointer". The CPU path now maps the dma-buf for the call (its cache synchronised). `process_frame` with Depth Anything 308 works in Python too.
+
+- **ROS 2: `video_source` paused at every loop.** It closed its decoder at the end of the file and made a new one, and since 0.5.2 closing waits for the frames out to come back (up to a second): a 2-second stream played in a loop took a decode-and-detect graph from 46.8 frames a second to 36. H.264, H.265 and MJPEG now loop in the same decoder, fed from the start again.
+
+### Changed
+- ROS 2: `detector` takes a `model_input` parameter; `overlay` colours a tracked detection by its track's number.
+- ROS 2: the model nodes run the thread that handles their frames on the fast cores (RK3588's four A76). The runtime keeps the NPU's part there, and the decoding on the CPU after it went where the scheduler put it: on a board with a desktop session the segmentation node took 40 to 44 ms a frame (72 on the slow cores alone), and a steady 40 now.
+
 ## [0.5.3] - 2026-12-09
 
 ### Added

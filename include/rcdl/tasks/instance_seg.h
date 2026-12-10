@@ -17,9 +17,11 @@ class Engine;  // backend/engine.h — referenced by ref, not owned.
 /// image, row-major, one byte per pixel, 0 or 1.
 ///
 /// The window is the whole source frame by default; set
-/// InstanceSegConfig::full_frame_masks to false to get the instance's bounding
-/// rectangle instead, which is all that is ever non-zero (the decoder crops each
-/// mask to its own box) and is ~an order of magnitude less memory at 1080p.
+/// InstanceSegConfig::full_frame_masks to false to get only the rectangle that
+/// can be non-zero instead: the instance's box (the decoder crops each mask to
+/// it on the model's canvas) and the pixel or two past its edges that scaling
+/// back to the source still reaches. The same pixels either way, and ~an order
+/// of magnitude less memory at 1080p.
 struct InstanceMask {
   float x1;      ///< top-left x  (original-image pixels)
   float y1;      ///< top-left y
@@ -117,7 +119,8 @@ struct InstanceSegConfig {
   /// Useful when the seg model is being used as a plain detector.
   bool compute_masks = true;
   /// true  => `mask` covers the whole source frame (mask_x0/y0 = 0);
-  /// false => `mask` covers only the instance's clipped integer bounding box.
+  /// false => `mask` covers only the rectangle that can be non-zero (the box and
+  ///          the pixel or two past it the scaling reaches); same pixels.
   bool full_frame_masks = true;
 };
 
