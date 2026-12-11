@@ -4,7 +4,7 @@
 
 RCDL 的所有重要变更都记录在这里。格式遵循 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/spec/v2.0.0.html)。
 
-## [未发布]
+## [0.8.0] - 2026-12-11
 
 ### 新增
 - **容器文件与网络流：`MediaReader` / `MediaWriter`。**由 FFmpeg 的 libavformat 解封装、走网络协议（MP4、MKV、MPEG-TS、MOV、FLV、WebM；RTSP、RTMP、HLS、SRT、HTTP、UDP、TCP），视频交给板上的 VPU 解码，帧仍是 dma-buf 里的 `VideoFrame`，经 RGA 直接进 NPU；像素不经过 FFmpeg。直播源低延迟读取（RTSP 走 TCP，探测时读到的第一个关键帧不丢，打开后约 20 ms 出第一帧），断开后自动重连（`reconnect`、`reconnects`、`last_error`），另一线程可用 `stop()` 结束等待，C++ 的 `MediaReaderConfig::interrupt` 还能打断进行中的打开。`read_packet()` 取压缩包（Annex-B，关键帧前带参数集）用于转封装或转发；`MediaWriter` 把 `VideoEncoder` 的包或读到的包写进任意容器或推到网络上；源的时间倒回时（文件循环、直播重连后从零开始）接着上一帧往后写，录下的时间轴不会塌在一起。Python 的 `decode_video` 也接受容器文件和网络地址。URL 里的用户名和密码、查询参数的值（SRT 的 passphrase、token）和 RTMP 的推流码不出现在 `info` 和错误信息里。FFmpeg 私有链接，RCDL 的头文件不含它的类型；没有 libavformat 时类照样存在，构造时报错（`media_io_available()`）。板上测试：MP4、MKV、MPEG-TS 解出的每一帧与原始码流逐字节相同；断流重连；编码写进三种容器再读回；不解码转封装；真实 RTSP 相机（2560×1440 H.264 与 640×360 H.265）。
