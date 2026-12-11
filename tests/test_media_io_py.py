@@ -202,7 +202,8 @@ def test_encoded_video_is_written_to_a_container_and_reads_back(tmp_path, ext):
     if probe:
         c = subprocess.run([probe, "-v", "error", "-count_frames", "-select_streams", "v:0", "-show_entries",
                             "stream=nb_read_frames", "-of", "csv=p=0", out], capture_output=True, text=True, timeout=60)
-        assert c.stdout.strip().split(",")[0] == "60", c.stdout + c.stderr
+        # (an MPEG-TS stream is listed in its program too: some ffprobe versions print it twice)
+        assert set(c.stdout.split()) == {"60"}, c.stdout + c.stderr
 
 
 def test_a_source_that_starts_over_keeps_the_written_time_going(tmp_path):
