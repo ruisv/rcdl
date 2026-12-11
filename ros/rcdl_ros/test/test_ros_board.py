@@ -121,17 +121,29 @@ print("\n".join(lines))
 """
 
 
+def _remux(src, dst):
+    """The same video in another container (the `ffmpeg` program, copying the stream)."""
+    try:
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", src, "-c", "copy", dst], check=True, timeout=120)
+    except (OSError, subprocess.SubprocessError) as e:
+        pytest.skip(f"no ffmpeg program to make a {os.path.splitext(dst)[1]} file: {e}")
+    return dst
+
+
 @needs_assets
-def test_the_detector_node_gives_the_librarys_results():
+@pytest.mark.parametrize("container", ["", ".mp4", ".mkv"])
+def test_the_detector_node_gives_the_librarys_results(container, tmp_path):
+    """From the elementary stream, and from the same video in a container (read by libavformat)."""
     ref = _reference()
     assert len(ref) > 20 and sum(len(f) for f in ref) > 20, "the test stream needs objects in it"
+    video = _remux(VIDEO, str(tmp_path / ("v" + container))) if container else VIDEO
     with tempfile.TemporaryFile("w+") as log:
         det = _start(["ros2", "run", "rcdl_ros", "detector", "--ros-args", "-p", f"model:={MODEL}", "-p", "labels:=ids",
                       "-p", "report_period:=0.0"], log)
         rec = subprocess.Popen([sys.executable, "-c", RECORDER, str(len(ref) / 15.0 + 10)], stdout=subprocess.PIPE,
                                text=True)
         time.sleep(5)
-        src = subprocess.run(["ros2", "run", "rcdl_ros", "video_source", "--ros-args", "-p", f"path:={VIDEO}", "-p",
+        src = subprocess.run(["ros2", "run", "rcdl_ros", "video_source", "--ros-args", "-p", f"path:={video}", "-p",
                               "fps:=15.0", "-p", "loop:=false", "-p", "exit_at_end:=true"], capture_output=True, text=True,
                              timeout=len(ref) / 15.0 + 30)
         got = [[tuple(float(x) for x in d.split(",")) for d in line.split(";") if d]
@@ -165,6 +177,71 @@ while time.monotonic() - t < float(sys.argv[1]):
     rclpy.spin_once(n, timeout_sec=0.2)
 print(len(seen), sub.missed, *seen[len(seen) // 2])
 """
+
+LIVE_READER = r"""
+import sys, time, rclpy
+from rclpy.node import Node
+from rcdl_ros.frames import FrameSubscriber
+rclpy.init()
+n = Node("reader")
+seen = []
+def on_frame(frame):
+    with frame:
+        seen.append((time.monotonic(), frame.width, frame.height, frame.yuv_range, frame.yuv_matrix))
+sub = FrameSubscriber(n, "image", on_frame)
+t = time.monotonic()
+while time.monotonic() - t < float(sys.argv[1]) and len(seen) < int(sys.argv[2]):
+    rclpy.spin_once(n, timeout_sec=0.2)
+rate = (len(seen) - 1) / (seen[-1][0] - seen[0][0]) if len(seen) > 1 else 0
+print(len(seen), sub.missed, "%.1f" % rate, *(seen[-1][1:] if seen else ()))
+"""
+
+
+def _read_live(url, frames, seconds):
+    """video_source on a live URL; a reader in another process counts its frames."""
+    rd = subprocess.Popen([sys.executable, "-c", LIVE_READER, str(seconds), str(frames)], stdout=subprocess.PIPE,
+                          text=True)
+    with tempfile.TemporaryFile("w+") as log:
+        src = _start(["ros2", "run", "rcdl_ros", "video_source", "--ros-args", "-p", f"path:={url}"], log)
+        try:
+            out = rd.communicate(timeout=seconds + 30)[0].split()
+        finally:
+            _stop(src)
+        log.seek(0)
+        return out, log.read()
+
+
+@needs_assets
+def test_a_live_stream_is_published_as_it_arrives(tmp_path):
+    """A network stream (here MPEG-TS over TCP from the ffmpeg program, in real time): its frames
+    reach a subscriber in another process at the stream's own rate, and with them what the stream
+    says of its colours."""
+    ts = _remux(VIDEO, str(tmp_path / "v.ts"))
+    import socket
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    srv = subprocess.Popen(["ffmpeg", "-v", "error", "-re", "-stream_loop", "-1", "-i", ts, "-c", "copy", "-f", "mpegts",
+                            f"tcp://127.0.0.1:{port}?listen=1"], start_new_session=True)
+    try:
+        time.sleep(1)
+        out, log = _read_live(f"tcp://127.0.0.1:{port}", 60, 20)
+    finally:
+        os.killpg(srv.pid, signal.SIGKILL)
+        srv.wait()
+    assert len(out) >= 3 and int(out[0]) >= 60 and int(out[1]) <= 2, log
+    assert 18 < float(out[2]) < 40, out  # (the file's 25-30 fps, as the server sends it)
+    assert out[5] in ("full", "studio", "auto") and out[6] in ("bt601", "bt709", "auto")
+
+
+RTSP = os.environ.get("RCDL_TEST_RTSP", "")
+
+
+@pytest.mark.skipif(not RTSP, reason="set RCDL_TEST_RTSP to an RTSP camera's URL")
+def test_an_rtsp_camera_is_a_video_source():
+    out, log = _read_live(RTSP, 45, 25)
+    assert len(out) >= 3 and int(out[0]) >= 45 and int(out[1]) <= 2, "frames, missed: " + " ".join(out[:2])
+    assert float(out[2]) > 5 and int(out[3]) > 0 and int(out[4]) > 0
 
 
 @needs_assets
@@ -629,6 +706,51 @@ def test_a_node_with_autostart_off_waits_for_its_lifecycle_transitions():
             log.seek(0)
             text = log.read()
     assert "what()" not in text and "Assertion" not in text, text[-2000:]
+
+
+def test_a_video_source_still_opening_its_stream_stops_at_once():
+    """A stream that never answers (a TCP port that takes the connection and sends nothing):
+    video_source waits in the open, up to its timeout (10 s). Neither a deactivation nor Ctrl-C
+    waits it out."""
+    import socket
+    with tempfile.TemporaryFile("w+") as log, socket.socket() as silent:
+        silent.bind(("127.0.0.1", 0))
+        silent.listen(64)
+        args = ["ros2", "run", "rcdl_ros", "video_source", "--ros-args", "-p",
+                f"path:=tcp://127.0.0.1:{silent.getsockname()[1]}", "-p", "wait_for_subscribers:=false"]
+        src = _start(args, log)
+        try:
+            t = time.monotonic()
+            while (_lifecycle("/video_source", "get").split() or ["?"])[0] != "active" and time.monotonic() - t < 60:
+                time.sleep(1)  # (the node is starting)
+            # (the ros2 program itself takes seconds on a busy board: a deactivation against a query)
+            t = time.monotonic()
+            _lifecycle("/video_source", "get")
+            query = time.monotonic() - t
+            t = time.monotonic()
+            assert "successful" in _lifecycle("/video_source", "deactivate").lower()
+            took = time.monotonic() - t
+            assert took < query + 3, (took, query)
+        finally:
+            os.killpg(src.pid, signal.SIGINT)  # (Ctrl-C: `ros2 run` leaves its node to the terminal's signal)
+            try:
+                src.wait(timeout=15)
+            finally:
+                _stop(src)
+        # Ctrl-C (to the process group, as a terminal sends it) while it opens
+        src = _start(args, log)
+        time.sleep(5)
+        t = time.monotonic()
+        os.killpg(src.pid, signal.SIGINT)
+        try:
+            src.wait(timeout=30)
+        finally:
+            _stop(src)
+        took = time.monotonic() - t
+        log.seek(0)
+        text = log.read()
+    assert took < 3, (took, text[-2000:])
+    assert "what()" not in text, text[-2000:]
 
 
 PLAIN_CAMERA = r"""

@@ -68,8 +68,7 @@ std::string nameOf(const std::vector<std::string>& labels, int class_id, int num
 rcdl::LetterboxInfo runOnce(rcdl::Engine& engine, const rcdl::ImageView& input,
                             const rcdl::ImageView& src, rcdl::PreprocBackend* used) {
   const rcdl::LetterboxInfo lb =
-      rcdl::letterbox(input, src, 114, rcdl::PreprocBackend::Auto, rcdl::YuvRange::kStudioToFull,
-                      used);
+      rcdl::letterbox(input, src, 114, rcdl::PreprocBackend::Auto, rcdl::YuvColorSpace(), used);
   engine.infer();
   return lb;
 }

@@ -68,7 +68,7 @@ class LineInput {
       dst.wstride = w_;
     }
     const rcdl::PreprocBackend b = dst.width < kRgaMinBlitWidth ? rcdl::PreprocBackend::Cpu : rcdl::PreprocBackend::Auto;
-    rcdl::resize(dst, src, b, rcdl::YuvRange::kStudioToFull);
+    rcdl::resize(dst, src, b, rcdl::YuvColorSpace());
     if (float_) {
       for (std::size_t i = 0; i < host_.size(); ++i) floats_[i] = float(host_[i]) * scale_ + shift_;
       engine_.setInput(0, floats_.data(), floats_.size() * sizeof(float));
@@ -170,7 +170,7 @@ class TextReader : public ModelNode {
       const rcdl::ImageView& v = frame->view;
       if (bgr_.width() != v.width || bgr_.height() != v.height)
         bgr_ = rcdl::Image::alloc(v.width, v.height, rcdl::PixelFormat::BGR888);
-      rcdl::cvtColor(bgr_.deviceView(), v, rcdl::PreprocBackend::Auto, rcdl::YuvRange::kStudioToFull);
+      rcdl::cvtColor(bgr_.deviceView(), v, rcdl::PreprocBackend::Auto, rcdl::YuvColorSpace());
       frame.reset();  // (the lines come from the copy)
       bgr_.syncStart(true, false);
       const rcdl::ImageView host = bgr_.view();

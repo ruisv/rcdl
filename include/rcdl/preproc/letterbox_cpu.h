@@ -68,8 +68,8 @@ LetterboxInfo resizeCpu(const ImageView& dst, const ImageView& src, YuvColorSpac
 /// (RK_FORMAT_YCbCr_400 to RGA).
 ///
 /// Levels:
-///  - `kStudioToFull` (default) — the YUV side is studio-swing, as a video
-///    decoder produces. YUV -> RGB EXPANDS Y in [16,235] to [0,255]; with the
+///  - `kStudioToFull` — the YUV side is studio-swing, as most video is (and
+///    what `kAuto` means for an image that does not say). YUV -> RGB EXPANDS Y in [16,235] to [0,255]; with the
 ///    BT.601 matrix that is
 ///        R = 1.164*(Y-16) + 1.596*(V-128)
 ///        G = 1.164*(Y-16) - 0.813*(V-128) - 0.391*(U-128)
@@ -84,7 +84,8 @@ LetterboxInfo resizeCpu(const ImageView& dst, const ImageView& src, YuvColorSpac
 ///    Y = 0.299R + 0.587G + 0.114B (cv2's COLOR_BGR2YUV_I420) going in.
 ///
 /// Matrices (the full-range form; kStudioToFull scales it exactly as above):
-///  - `kBt601` (default) — Kr = 0.299, Kb = 0.114, the coefficients above.
+///  - `kBt601` — Kr = 0.299, Kb = 0.114, the coefficients above (what `kAuto`
+///    means for an image that does not say).
 ///  - `kBt709` — Kr = 0.2126, Kb = 0.0722:
 ///        R = Y + 1.5748*(V-128)
 ///        G = Y - 0.1873*(U-128) - 0.4681*(V-128)

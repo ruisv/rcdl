@@ -8,6 +8,10 @@
 #include <string>
 #include <vector>
 
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
 #include "rcdl/core/status.h"
 
 namespace rcdl {
@@ -16,8 +20,15 @@ namespace {
 /// Round-half-away-from-zero to a saturated u8 — the rounding the numpy
 /// reference in tests/ agrees with. Everything here accumulates in float and
 /// converts to u8 once, at the end.
+///
+/// On AArch64 that rounding is one instruction (FCVTAS); std::lround is a call
+/// into libm (it may set errno), three of them for every pixel converted.
 inline std::uint8_t clampU8(float v) {
+#if defined(__aarch64__)
+  const int i = vcvtas_s32_f32(v);
+#else
   const int i = static_cast<int>(std::lround(v));
+#endif
   return static_cast<std::uint8_t>(i < 0 ? 0 : (i > 255 ? 255 : i));
 }
 
@@ -160,44 +171,47 @@ void validate(const ImageView& v, const char* fn, const char* role) {
 /// the plane: `chans` for a packed image, but 2 when resampling one channel of
 /// an interleaved NV12 chroma plane into another. Keeping them independent is
 /// what lets a single function serve packed RGB, luma and chroma.
+/// The bilinear blend of four samples, shared by every resampling loop below so
+/// that they round alike to the last bit.
+inline std::uint8_t blend(float v00, float v01, float v10, float v11, float wx, float wy) {
+  const float top = v00 + (v01 - v00) * wx;
+  const float bot = v10 + (v11 - v10) * wx;
+  return clampU8(top + (bot - top) * wy);
+}
+
+/// Where output column / row `d` samples the source: the two neighbours and the
+/// weight of the second.
+struct Tap {
+  int i0, i1;
+  float w;
+};
+inline Tap tapAt(int d, float inv, int n) {
+  float f = (d + 0.5f) * inv - 0.5f;
+  if (f < 0.0f) f = 0.0f;
+  if (f > static_cast<float>(n - 1)) f = static_cast<float>(n - 1);
+  const int i0 = static_cast<int>(f);
+  return {i0, std::min(i0 + 1, n - 1), f - static_cast<float>(i0)};
+}
+
 void resample(std::uint8_t* dstBase, std::size_t dstStride, int dstStep,
               const std::uint8_t* srcBase, std::size_t srcStride, int srcStep, int chans,
               int outW, int outH, int srcW, int srcH, float invSx, float invSy) {
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static)
+#pragma omp parallel for schedule(dynamic, 8)  // (see yuvResampleToPacked())
 #endif
   for (int dy = 0; dy < outH; ++dy) {
-    float fy = (dy + 0.5f) * invSy - 0.5f;
-    if (fy < 0.0f) fy = 0.0f;
-    if (fy > static_cast<float>(srcH - 1)) fy = static_cast<float>(srcH - 1);
-    const int y0 = static_cast<int>(fy);
-    const int y1 = std::min(y0 + 1, srcH - 1);
-    const float wy = fy - static_cast<float>(y0);
-
-    const std::uint8_t* row0 = srcBase + static_cast<std::size_t>(y0) * srcStride;
-    const std::uint8_t* row1 = srcBase + static_cast<std::size_t>(y1) * srcStride;
+    const Tap ty = tapAt(dy, invSy, srcH);
+    const std::uint8_t* row0 = srcBase + static_cast<std::size_t>(ty.i0) * srcStride;
+    const std::uint8_t* row1 = srcBase + static_cast<std::size_t>(ty.i1) * srcStride;
     std::uint8_t* out = dstBase + static_cast<std::size_t>(dy) * dstStride;
 
     for (int dx = 0; dx < outW; ++dx) {
-      float fx = (dx + 0.5f) * invSx - 0.5f;
-      if (fx < 0.0f) fx = 0.0f;
-      if (fx > static_cast<float>(srcW - 1)) fx = static_cast<float>(srcW - 1);
-      const int x0 = static_cast<int>(fx);
-      const int x1 = std::min(x0 + 1, srcW - 1);
-      const float wx = fx - static_cast<float>(x0);
-
-      const int o0 = x0 * srcStep;
-      const int o1 = x1 * srcStep;
+      const Tap tx = tapAt(dx, invSx, srcW);
+      const int o0 = tx.i0 * srcStep;
+      const int o1 = tx.i1 * srcStep;
       std::uint8_t* p = out + static_cast<std::size_t>(dx) * static_cast<std::size_t>(dstStep);
-      for (int c = 0; c < chans; ++c) {
-        const float v00 = row0[o0 + c];
-        const float v01 = row0[o1 + c];
-        const float v10 = row1[o0 + c];
-        const float v11 = row1[o1 + c];
-        const float top = v00 + (v01 - v00) * wx;
-        const float bot = v10 + (v11 - v10) * wx;
-        p[c] = clampU8(top + (bot - top) * wy);
-      }
+      for (int c = 0; c < chans; ++c)
+        p[c] = blend(row0[o0 + c], row0[o1 + c], row1[o0 + c], row1[o1 + c], tx.w, ty.w);
     }
   }
 }
@@ -289,7 +303,7 @@ void packedToPacked(std::uint8_t* dst, std::size_t dstStride, PixelFormat dstFmt
   const YuvToRgb m = yuvToRgb(yuv);            // luma -> RGB: expand
   const bool fromLuma = S.gray && !D.gray;
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static)
+#pragma omp parallel for schedule(dynamic, 8)  // (see yuvResampleToPacked())
 #endif
   for (int y = 0; y < h; ++y) {
     const std::uint8_t* srow = src + static_cast<std::size_t>(y) * srcStride;
@@ -334,7 +348,7 @@ void yuvToPacked(std::uint8_t* dst, std::size_t dstStride, PixelFormat dstFmt,
   const int w = src.width;
   const int h = src.height;
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static)
+#pragma omp parallel for schedule(dynamic, 8)  // (see yuvResampleToPacked())
 #endif
   for (int y = 0; y < h; ++y) {
     const std::uint8_t* yrow = s.y + static_cast<std::size_t>(y) * s.yStride;
@@ -362,6 +376,57 @@ void yuvToPacked(std::uint8_t* dst, std::size_t dstStride, PixelFormat dstFmt,
   }
 }
 
+/// 4:2:0 -> packed RGB, resampled to (outW, outH) on the way: the numbers that
+/// yuvToPacked() followed by resample() give — each source pixel converted and
+/// saturated to u8 on its own, then the same bilinear blend — but converting
+/// only the four source pixels each output pixel blends, instead of the whole
+/// source into a temporary. A downscale to a model's input (2560x1440 to
+/// 640x360) converts a quarter of the pixels and allocates nothing. Not for
+/// GRAY8, which takes no conversion.
+void yuvResampleToPacked(std::uint8_t* dstBase, std::size_t dstStride, PixelFormat dstFmt,
+                         const ImageView& src, YuvColorSpace yuv, int outW, int outH, float invSx,
+                         float invSy) {
+  const Packed D = packedOf(dstFmt);
+  const Yuv s = yuvPlanes(src);
+  const YuvToRgb m = yuvToRgb(yuv);
+  const int srcW = src.width;
+  const int srcH = src.height;
+  std::vector<Tap> tx(static_cast<std::size_t>(outW));
+  for (int dx = 0; dx < outW; ++dx) tx[static_cast<std::size_t>(dx)] = tapAt(dx, invSx, srcW);
+  // (one source pixel, as yuvToPacked() writes it: R, G, B saturated to u8)
+  auto rgb = [&](int x, int y, std::uint8_t out[3]) {
+    const float Y = m.ky * (static_cast<float>(s.y[static_cast<std::size_t>(y) * s.yStride + x]) - m.yoff);
+    const std::size_t co = static_cast<std::size_t>(y / 2) * s.cStride +
+                           static_cast<std::size_t>(x / 2) * static_cast<std::size_t>(s.cStep);
+    const float U = static_cast<float>(s.u[co]) - 128.0f;
+    const float V = static_cast<float>(s.v[co]) - 128.0f;
+    out[0] = clampU8(Y + m.kr * V);
+    out[1] = clampU8(Y - m.kgu * U - m.kgv * V);
+    out[2] = clampU8(Y + m.kb * U);
+  };
+  const int at[3] = {D.r, D.g, D.b};
+  // (rows in small chunks, taken as threads come free: the RK3588's little cores run at half the
+  // speed of its big ones, and equal shares would leave the big ones waiting for them)
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 8)
+#endif
+  for (int dy = 0; dy < outH; ++dy) {
+    const Tap ty = tapAt(dy, invSy, srcH);
+    std::uint8_t* out = dstBase + static_cast<std::size_t>(dy) * dstStride;
+    for (int dx = 0; dx < outW; ++dx) {
+      const Tap& t = tx[static_cast<std::size_t>(dx)];
+      std::uint8_t c00[3], c01[3], c10[3], c11[3];
+      rgb(t.i0, ty.i0, c00);
+      rgb(t.i1, ty.i0, c01);
+      rgb(t.i0, ty.i1, c10);
+      rgb(t.i1, ty.i1, c11);
+      std::uint8_t* p = out + static_cast<std::size_t>(dx) * D.bpp;
+      for (int c = 0; c < 3; ++c) p[at[c]] = blend(c00[c], c01[c], c10[c], c11[c], t.w, ty.w);
+      if (D.a >= 0) p[D.a] = 255;
+    }
+  }
+}
+
 /// Packed RGB / luma -> the (x0,y0,w,h) region of a 4:2:0 destination. The
 /// region must be even-aligned in both offset and extent so the 2x2 chroma
 /// blocks line up with the destination's own grid.
@@ -382,7 +447,7 @@ void packedToYuvRegion(const ImageView& dst, int x0, int y0, int w, int h,
   const RgbToYuv k = rgbToYuv(yuv.matrix);
 
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static)
+#pragma omp parallel for schedule(dynamic, 8)  // (see yuvResampleToPacked())
 #endif
   for (int y = 0; y < h; ++y) {
     const std::uint8_t* srow = src + static_cast<std::size_t>(y) * srcStride;
@@ -396,7 +461,7 @@ void packedToYuvRegion(const ImageView& dst, int x0, int y0, int w, int h,
 
   // Chroma: average each 2x2 RGB block, then convert once (4:2:0 subsampling).
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static)
+#pragma omp parallel for schedule(dynamic, 8)  // (see yuvResampleToPacked())
 #endif
   for (int cy = 0; cy < h / 2; ++cy) {
     const std::uint8_t* srow0 = src + static_cast<std::size_t>(cy * 2) * srcStride;
@@ -438,7 +503,7 @@ void yuvToYuv(const ImageView& dst, const ImageView& src) {
   const int w = src.width;
   const int h = src.height;
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static)
+#pragma omp parallel for schedule(dynamic, 8)  // (see yuvResampleToPacked())
 #endif
   for (int y = 0; y < h; ++y) {
     const std::uint8_t* srow = s.y + static_cast<std::size_t>(y) * s.yStride;
@@ -446,7 +511,7 @@ void yuvToYuv(const ImageView& dst, const ImageView& src) {
     std::memcpy(drow, srow, static_cast<std::size_t>(w));
   }
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static)
+#pragma omp parallel for schedule(dynamic, 8)  // (see yuvResampleToPacked())
 #endif
   for (int cy = 0; cy < h / 2; ++cy) {
     const std::uint8_t* su = s.u + static_cast<std::size_t>(cy) * s.cStride;
@@ -491,6 +556,7 @@ void yuvWarpRegion(const ImageView& dst, int x0, int y0, int w, int h, const Ima
 /// format dispatch below is identical.
 LetterboxInfo warp(const ImageView& dst, const ImageView& src, std::uint8_t pad, YuvColorSpace yuv,
                    bool stretch) {
+  yuv = resolveYuv(yuv, dst, src);  // (kAuto: what the frame says it is)
   const char* fn = stretch ? "resizeCpu" : "letterboxCpu";
   validate(dst, fn, "dst");
   validate(src, fn, "src");
@@ -592,11 +658,18 @@ LetterboxInfo warp(const ImageView& dst, const ImageView& src, std::uint8_t pad,
       resample(dRoi, dStride, D.bpp, tmp.data(), tStride, D.bpp, D.bpp, ow, oh, sw, sh, invSx,
                invSy);
     }
+  } else if (srcYuv && !dstYuv && !D.gray &&
+             4 * static_cast<std::size_t>(ow) * oh < static_cast<std::size_t>(sw) * sh) {
+    // YUV source, downscaled (the video path into a model): the same numbers as
+    // the branch below, converting only the source pixels the output blends.
+    std::uint8_t* dRoi = dst.bytePtr() + static_cast<std::size_t>(py) * dStride +
+                         static_cast<std::size_t>(px) * D.bpp;
+    yuvResampleToPacked(dRoi, dStride, dst.format, src, yuv, ow, oh, invSx, invSy);
   } else if (srcYuv && !dstYuv) {
-    // YUV source (the video path): convert at FULL source resolution first, then
-    // resample. Resampling the 2x2 subsampled chroma before the matrix would
-    // interpolate colour at half resolution and would not match a
-    // cvtColor-then-resize reference. Temporary: srcW*srcH*dstBpp.
+    // YUV source: convert at FULL source resolution first, then resample.
+    // Resampling the 2x2 subsampled chroma before the matrix would interpolate
+    // colour at half resolution and would not match a cvtColor-then-resize
+    // reference. Temporary: srcW*srcH*dstBpp.
     std::vector<std::uint8_t> tmp(static_cast<std::size_t>(sw) * sh * D.bpp);
     const std::size_t tStride = static_cast<std::size_t>(sw) * D.bpp;
     yuvToPacked(tmp.data(), tStride, dst.format, src, yuv);
@@ -633,6 +706,7 @@ LetterboxInfo resizeCpu(const ImageView& dst, const ImageView& src, YuvColorSpac
 }
 
 void cvtColorCpu(const ImageView& dst, const ImageView& src, YuvColorSpace yuv) {
+  yuv = resolveYuv(yuv, dst, src);
   validate(dst, "cvtColorCpu", "dst");
   validate(src, "cvtColorCpu", "src");
   requireView(dst.width == src.width && dst.height == src.height,

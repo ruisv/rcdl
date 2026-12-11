@@ -7,6 +7,8 @@
 
 #include <nanobind/nanobind.h>
 #include <nanobind/ndarray.h>
+#include <nanobind/stl/map.h>
+#include <nanobind/stl/optional.h>
 #include <nanobind/stl/pair.h>
 #include <nanobind/stl/shared_ptr.h>
 #include <nanobind/stl/string.h>
@@ -32,6 +34,7 @@
 #include "rcdl/llm/model.h"
 #include "rcdl/llm/sampler.h"
 #include "rcdl/media/jpeg_codec.h"
+#include "rcdl/media/media_io.h"
 #include "rcdl/media/video_codec.h"
 #include "rcdl/media/video_frame.h"
 #include "rcdl/pipeline/async_video_detection_pipeline.h"
@@ -234,13 +237,16 @@ rcdl::PreprocBackend backendFromName(const std::string& n) {
   throw std::invalid_argument("unknown preproc backend: " + n);
 }
 
-// The Python layer spells the YUV side as two keyword arguments,
-// `studio_range=True` (the levels) and `matrix="bt601"`.
-rcdl::YuvColorSpace yuvFromArgs(bool studio_range, const std::string& matrix) {
-  const rcdl::YuvRange r = studio_range ? rcdl::YuvRange::kStudioToFull : rcdl::YuvRange::kAsIs;
-  if (matrix == "bt601") return {r, rcdl::YuvMatrix::kBt601};
-  if (matrix == "bt709") return {r, rcdl::YuvMatrix::kBt709};
-  throw std::invalid_argument("unknown YUV matrix: " + matrix + " (expected bt601 or bt709)");
+// The Python layer spells the YUV side as two keyword arguments: `studio_range`
+// (True: studio swing, False: full range, None: what the frame says, studio swing
+// when it says nothing) and `matrix` ("bt601", "bt709", or "auto": the frame's).
+rcdl::YuvColorSpace yuvFromArgs(std::optional<bool> studio_range, const std::string& matrix) {
+  rcdl::YuvColorSpace c;
+  if (studio_range) c.range = *studio_range ? rcdl::YuvRange::kStudioToFull : rcdl::YuvRange::kAsIs;
+  if (matrix == "bt601") c.matrix = rcdl::YuvMatrix::kBt601;
+  else if (matrix == "bt709") c.matrix = rcdl::YuvMatrix::kBt709;
+  else if (matrix != "auto") throw std::invalid_argument("unknown YUV matrix: " + matrix + " (expected bt601, bt709 or auto)");
+  return c;
 }
 
 // `Contig` is dtype-AGNOSTIC (nanobind only constrains contiguity and device),
@@ -279,6 +285,15 @@ rcdl::ImageView viewFromArray(const Contig& a, int width, int height,
                                 v.describe() + " needs " + std::to_string(v.bytes()));
   }
   v.size = bytes;
+  return v;
+}
+// ... and what its YUV is (studio_range= / matrix=, as for a frame's letterbox): an array says
+// nothing of itself, and kAuto takes it as studio-swing BT.601.
+rcdl::ImageView viewFromArray(const Contig& a, int width, int height, const std::string& fmt, int wstride,
+                              int hstride, const rcdl::YuvColorSpace& yuv) {
+  rcdl::ImageView v = viewFromArray(a, width, height, fmt, wstride, hstride);
+  v.yuv_range = yuv.range;
+  v.yuv_matrix = yuv.matrix;
   return v;
 }
 
@@ -637,7 +652,7 @@ struct BoundRecognizer {
     dst.size = host.size();
     last_fit_w = in_w;
     if (fit_mode == Fit::kLetterbox) {
-      rcdl::letterbox(dst, src, pad, backend, rcdl::YuvRange::kStudioToFull, &last_backend);
+      rcdl::letterbox(dst, src, pad, backend, rcdl::YuvColorSpace(), &last_backend);
     } else {
       if (fit_mode == Fit::kPad) {
         // PP-OCR's own rule, shared with the direction head: scale to the input's
@@ -656,7 +671,7 @@ struct BoundRecognizer {
       }
       const rcdl::PreprocBackend b =
           dst.width < kRgaMinBlitWidth ? rcdl::PreprocBackend::Cpu : backend;
-      rcdl::resize(dst, src, b, rcdl::YuvRange::kStudioToFull, &last_backend);
+      rcdl::resize(dst, src, b, rcdl::YuvColorSpace(), &last_backend);
     }
     if (float_input) {
       for (std::size_t i = 0; i < host.size(); ++i) {
@@ -737,7 +752,7 @@ struct BoundAngleClassifier {
     }
     const rcdl::PreprocBackend b =
         dst.width < kRgaMinBlitWidth ? rcdl::PreprocBackend::Cpu : backend;
-    rcdl::resize(dst, src, b, rcdl::YuvRange::kStudioToFull, &last_backend);
+    rcdl::resize(dst, src, b, rcdl::YuvColorSpace(), &last_backend);
     engine->setInput(0, host.data(), host.size());
     engine->infer();
   }
@@ -768,7 +783,7 @@ struct BoundTask {
 
   /// Preproc + infer. Call with the GIL released: this is all hardware.
   void run(const rcdl::ImageView& src) {
-    last_lb = rcdl::letterbox(input, src, pad, backend, rcdl::YuvRange::kStudioToFull,
+    last_lb = rcdl::letterbox(input, src, pad, backend, rcdl::YuvColorSpace(),
                               &last_backend);
     engine->infer();
   }
@@ -795,7 +810,7 @@ struct StretchTask {
 
   /// Preproc + infer. Call with the GIL released.
   void run(const rcdl::ImageView& src) {
-    rcdl::resize(input, src, backend, rcdl::YuvRange::kStudioToFull, &last_backend);
+    rcdl::resize(input, src, backend, rcdl::YuvColorSpace(), &last_backend);
     last_w = src.width;
     last_h = src.height;
     engine->infer();
@@ -821,8 +836,8 @@ struct StereoTask {
 
   /// Preproc + infer. Call with the GIL released.
   void run(const rcdl::ImageView& l, const rcdl::ImageView& r) {
-    rcdl::resize(left, l, backend, rcdl::YuvRange::kStudioToFull, &last_backend);
-    rcdl::resize(right, r, backend, rcdl::YuvRange::kStudioToFull, &last_backend);
+    rcdl::resize(left, l, backend, rcdl::YuvColorSpace(), &last_backend);
+    rcdl::resize(right, r, backend, rcdl::YuvColorSpace(), &last_backend);
     last_w = l.width;
     last_h = l.height;
     engine->infer();
@@ -847,7 +862,7 @@ struct TrackerTask {
 
   /// Preproc + the encoder. Call with the GIL released.
   void encode(const rcdl::ImageView& src) {
-    rcdl::resize(input, src, backend, rcdl::YuvRange::kStudioToFull, &last_backend);
+    rcdl::resize(input, src, backend, rcdl::YuvColorSpace(), &last_backend);
     enc->infer();
   }
 };
@@ -1046,7 +1061,7 @@ NB_MODULE(rcdl_py, m) {
       "letterbox",
       [](const Contig& src, int src_w, int src_h, const std::string& src_fmt, int dst_w,
          int dst_h, const std::string& dst_fmt, std::uint8_t pad, const std::string& backend,
-         bool studio_range, const std::string& matrix, int src_wstride, int src_hstride) {
+         std::optional<bool> studio_range, const std::string& matrix, int src_wstride, int src_hstride) {
         const rcdl::YuvColorSpace color = yuvFromArgs(studio_range, matrix);
         const rcdl::ImageView sv = viewFromArray(src, src_w, src_h, src_fmt, src_wstride, src_hstride);
         const rcdl::PixelFormat df = formatFromName(dst_fmt);
@@ -1067,14 +1082,14 @@ NB_MODULE(rcdl_py, m) {
         return nb::make_tuple(arr, lbToTuple(lb), std::string(rcdl::backendName(used)), dws);
       },
       "src"_a, "src_w"_a, "src_h"_a, "src_fmt"_a, "dst_w"_a, "dst_h"_a, "dst_fmt"_a = "rgb888",
-      "pad"_a = std::uint8_t(114), "backend"_a = "auto", "studio_range"_a = true,
-      "matrix"_a = "bt601", "src_wstride"_a = 0, "src_hstride"_a = 0,
+      "pad"_a = std::uint8_t(114), "backend"_a = "auto", "studio_range"_a = nb::none(),
+      "matrix"_a = "auto", "src_wstride"_a = 0, "src_hstride"_a = 0,
       "Letterbox a uint8 image buffer; returns (flat_dst_bytes, letterbox, backend, dst_wstride)");
 
   m.def(
       "cvt_color",
       [](const Contig& src, int w, int h, const std::string& src_fmt, const std::string& dst_fmt,
-         const std::string& backend, bool studio_range, const std::string& matrix,
+         const std::string& backend, std::optional<bool> studio_range, const std::string& matrix,
          int src_wstride, int src_hstride) {
         const rcdl::YuvColorSpace color = yuvFromArgs(studio_range, matrix);
         const rcdl::ImageView sv = viewFromArray(src, w, h, src_fmt, src_wstride, src_hstride);
@@ -1095,7 +1110,7 @@ NB_MODULE(rcdl_py, m) {
         return nb::make_tuple(arr, std::string(rcdl::backendName(used)), dws);
       },
       "src"_a, "w"_a, "h"_a, "src_fmt"_a, "dst_fmt"_a, "backend"_a = "auto",
-      "studio_range"_a = true, "matrix"_a = "bt601", "src_wstride"_a = 0, "src_hstride"_a = 0,
+      "studio_range"_a = nb::none(), "matrix"_a = "auto", "src_wstride"_a = 0, "src_hstride"_a = 0,
       "Colour-convert a uint8 image; returns (flat_dst_bytes, backend, dst_wstride)");
 
   // --- detection post-processing ----------------------------------------------
@@ -1263,7 +1278,7 @@ NB_MODULE(rcdl_py, m) {
           "__init__",
           [](rcdl::DetectionPipeline* self, nb::handle engine_arg, const std::string& model_input,
              float conf_thresh, float iou_thresh, int max_dets, int num_classes,
-             bool apply_sigmoid, std::uint8_t pad, const std::string& backend, bool studio_range,
+             bool apply_sigmoid, std::uint8_t pad, const std::string& backend, std::optional<bool> studio_range,
              const std::string& matrix) {
             rcdl::Engine& engine = engineFrom(engine_arg);
             rcdl::PipelineConfig cfg;
@@ -1282,17 +1297,18 @@ NB_MODULE(rcdl_py, m) {
           },
           "engine"_a, "model_input"_a = "rgb888", "conf_thresh"_a = 0.25f, "iou_thresh"_a = 0.45f,
           "max_dets"_a = 300, "num_classes"_a = 80, "apply_sigmoid"_a = false,
-          "pad"_a = std::uint8_t(114), "backend"_a = "auto", "studio_range"_a = true,
-          "matrix"_a = "bt601", nb::keep_alive<1, 2>())
+          "pad"_a = std::uint8_t(114), "backend"_a = "auto", "studio_range"_a = nb::none(),
+          "matrix"_a = "auto", nb::keep_alive<1, 2>())
       .def(
           "process",
           [](rcdl::DetectionPipeline& p, const Contig& img, int w, int h,
-             const std::string& fmt, int wstride, int hstride) {
-            const rcdl::ImageView v = viewFromArray(img, w, h, fmt, wstride, hstride);
+             const std::string& fmt, int wstride, int hstride, std::optional<bool> studio_range,
+             const std::string& matrix) {
+            const rcdl::ImageView v = viewFromArray(img, w, h, fmt, wstride, hstride, yuvFromArgs(studio_range, matrix));
             nb::gil_scoped_release nogil;  // preproc + NPU infer + decode
             return p.process(v);
           },
-          "image"_a, "w"_a, "h"_a, "fmt"_a = "bgr888", "wstride"_a = 0, "hstride"_a = 0,
+          "image"_a, "w"_a, "h"_a, "fmt"_a = "bgr888", "wstride"_a = 0, "hstride"_a = 0, "studio_range"_a = nb::none(), "matrix"_a = "auto",
           "Preprocess, infer and decode one frame; returns Detections in source pixels")
       .def(
           "process_frame",
@@ -1346,6 +1362,11 @@ NB_MODULE(rcdl_py, m) {
                    [](const rcdl::VideoFrame& f) { return std::string(pyFormatName(f.format())); })
       .def_prop_ro("width_stride", [](const rcdl::VideoFrame& f) { return f.view().effWStride(); })
       .def_prop_ro("height_stride", [](const rcdl::VideoFrame& f) { return f.view().effHStride(); })
+      .def_prop_ro("yuv_range", [](const rcdl::VideoFrame& f) { return std::string(rcdl::yuvRangeName(f.view().yuv_range)); },
+                   "What the stream says the frame's levels are: \"full\", \"studio\", or \"auto\" (nothing said: "
+                   "taken as studio swing)")
+      .def_prop_ro("yuv_matrix", [](const rcdl::VideoFrame& f) { return std::string(rcdl::yuvMatrixName(f.view().yuv_matrix)); },
+                   "What the stream says the frame's colour matrix is: \"bt601\", \"bt709\", or \"auto\" (taken as BT.601)")
       .def_prop_ro("below_4g", [](const rcdl::VideoFrame& f) { return f.view().below4g; },
                    "The frame's pages are known to be below 4 GB (a system-dma32 pool), so the "
                    "RGA2 core can draw on it")
@@ -1433,7 +1454,7 @@ NB_MODULE(rcdl_py, m) {
       .def(
           "letterbox",
           [](const rcdl::VideoFrame& f, int dst_w, int dst_h, const std::string& dst_fmt,
-             std::uint8_t pad, const std::string& backend, bool studio_range,
+             std::uint8_t pad, const std::string& backend, std::optional<bool> studio_range,
              const std::string& matrix) {
             const rcdl::YuvColorSpace color = yuvFromArgs(studio_range, matrix);
             // Reads the VPU's buffer by fd — the frame is never copied to the
@@ -1481,9 +1502,131 @@ NB_MODULE(rcdl_py, m) {
                                   lbToTuple(lb), std::string(rcdl::backendName(used)));
           },
           "dst_w"_a, "dst_h"_a, "dst_fmt"_a = "rgb888", "pad"_a = std::uint8_t(114),
-          "backend"_a = "auto", "studio_range"_a = true, "matrix"_a = "bt601",
+          "backend"_a = "auto", "studio_range"_a = nb::none(), "matrix"_a = "auto",
           "Letterbox this frame out of the VPU's buffer without copying it first; "
           "returns (image, letterbox, backend)");
+
+  // --- containers and network streams (libavformat demux / mux, MPP decode) ------------
+  m.def("media_io_available", &rcdl::mediaIoAvailable,
+        "Was this build linked against FFmpeg's libavformat (MediaReader / MediaWriter)?");
+  nb::class_<rcdl::MediaReader>(m, "MediaReader")
+      .def(
+          "__init__",
+          [](rcdl::MediaReader* self, const std::string& url, const std::map<std::string, std::string>& options,
+             int timeout_ms, bool low_latency, int reconnect, int reconnect_delay_ms, bool loop, const std::string& fmt,
+             int extra_buffers, const std::string& pool_heap) {
+            rcdl::MediaReaderConfig cfg;
+            cfg.options = options;
+            cfg.timeout_ms = timeout_ms;
+            cfg.low_latency = low_latency;
+            cfg.reconnect = reconnect;
+            cfg.reconnect_delay_ms = reconnect_delay_ms;
+            cfg.loop = loop;
+            cfg.decoder.format = formatFromName(fmt);
+            cfg.decoder.extra_buffers = extra_buffers;
+            cfg.decoder.pool_heap = heapFromName(pool_heap);
+            nb::gil_scoped_release nogil;  // (opening a network source can take seconds)
+            new (self) rcdl::MediaReader(url, cfg);
+          },
+          "url"_a, "options"_a = std::map<std::string, std::string>(), "timeout_ms"_a = 10000, "low_latency"_a = true,
+          "reconnect"_a = -1, "reconnect_delay_ms"_a = 1000, "loop"_a = false, "format"_a = "nv12",
+          "extra_buffers"_a = 4, "pool_heap"_a = "system",
+          "Open a file in any container (MP4, MKV, MPEG-TS, ...) or a network stream (rtsp://, rtmp://, srt://, "
+          "http://, udp://); its video is decoded by the VPU. `options` go to libavformat as they are.")
+      .def(
+          "read",
+          [](rcdl::MediaReader& r) -> std::unique_ptr<rcdl::VideoFrame> {
+            auto f = std::make_unique<rcdl::VideoFrame>();
+            bool got;
+            {
+              nb::gil_scoped_release nogil;
+              got = r.read(*f);
+            }
+            return got ? std::move(f) : nullptr;
+          },
+          nb::keep_alive<0, 1>(),  // the frame's buffer belongs to the reader's decoder (see VideoDecoder.receive)
+          "The next decoded frame (in the VPU's dma-buf), or None at the end")
+      .def(
+          "read_packet",
+          [](rcdl::MediaReader& r) -> nb::object {
+            rcdl::MediaPacket p;
+            bool got;
+            {
+              nb::gil_scoped_release nogil;
+              got = r.readPacket(p);
+            }
+            if (!got) return nb::none();
+            return nb::make_tuple(nb::bytes(reinterpret_cast<const char*>(p.data.data()), p.data.size()), p.pts_us,
+                                  p.key);
+          },
+          "The next compressed access unit, not decoded: (bytes, pts_us, key), or None at the end")
+      .def("stop", &rcdl::MediaReader::stop, "Make a read() in another thread return None soon")
+      .def("__iter__", [](nb::handle self) { return self; })
+      .def("__next__",
+           [](rcdl::MediaReader& r) -> std::unique_ptr<rcdl::VideoFrame> {
+             auto f = std::make_unique<rcdl::VideoFrame>();
+             bool got;
+             {
+               nb::gil_scoped_release nogil;
+               got = r.read(*f);
+             }
+             if (!got) throw nb::stop_iteration();
+             return f;
+           },
+           nb::keep_alive<0, 1>())
+      .def_prop_ro("info",
+                   [](const rcdl::MediaReader& r) {
+                     const rcdl::MediaInfo& i = r.info();
+                     nb::dict d;
+                     d["url"] = i.url;
+                     d["container"] = i.container;
+                     d["codec"] = std::string(rcdl::codecName(i.codec));
+                     d["width"] = i.width;
+                     d["height"] = i.height;
+                     d["fps"] = i.fps;
+                     d["duration_s"] = i.duration_s;
+                     d["live"] = i.live;
+                     d["yuv_range"] = std::string(rcdl::yuvRangeName(i.yuv_range));
+                     d["yuv_matrix"] = std::string(rcdl::yuvMatrixName(i.yuv_matrix));
+                     d["extradata"] = nb::bytes(reinterpret_cast<const char*>(i.extradata.data()), i.extradata.size());
+                     return d;
+                   })
+      .def_prop_ro("reconnects", &rcdl::MediaReader::reconnects)
+      .def_prop_ro("last_error", &rcdl::MediaReader::lastError)
+      .def_prop_ro("packets", &rcdl::MediaReader::packets)
+      .def_prop_ro("frames", &rcdl::MediaReader::frames);
+
+  nb::class_<rcdl::MediaWriter>(m, "MediaWriter")
+      .def(
+          "__init__",
+          [](rcdl::MediaWriter* self, const std::string& url, const std::string& codec, int width, int height,
+             double fps, nb::bytes extradata, const std::string& format,
+             const std::map<std::string, std::string>& options) {
+            rcdl::VideoCodec c;
+            if (!rcdl::codecFromExtension("x." + codec, &c)) throw std::invalid_argument("unknown codec: " + codec);
+            const auto* e = reinterpret_cast<const std::uint8_t*>(extradata.c_str());
+            rcdl::MediaWriterConfig cfg;
+            cfg.format = format;
+            cfg.options = options;
+            new (self) rcdl::MediaWriter(url, c, width, height, fps, std::vector<std::uint8_t>(e, e + extradata.size()), cfg);
+          },
+          "url"_a, "codec"_a = "h264", "width"_a = 0, "height"_a = 0, "fps"_a = 30.0, "extradata"_a = nb::bytes(""),
+          "format"_a = "", "options"_a = std::map<std::string, std::string>(),
+          "Encoded video into a file (.mp4, .mkv, .ts, ...) or onto the network (rtsp://, rtmp://, srt://)")
+      .def(
+          "write",
+          [](rcdl::MediaWriter& w, nb::bytes data, std::int64_t pts_us, bool key) {
+            const auto* p = reinterpret_cast<const std::uint8_t*>(data.c_str());
+            const std::size_t n = data.size();
+            nb::gil_scoped_release nogil;
+            w.write(p, n, pts_us, key);
+          },
+          "data"_a, "pts_us"_a, "key"_a = false, "One access unit (an encoder's packet); pts in microseconds")
+      .def("close", &rcdl::MediaWriter::close, "Finish the file / end the stream")
+      .def("__enter__", [](nb::handle self) { return self; })
+      .def("__exit__", [](rcdl::MediaWriter& w, nb::handle, nb::handle, nb::handle) { w.close(); },
+           "exc_type"_a.none(), "exc"_a.none(), "tb"_a.none())
+      .def_prop_ro("packets", &rcdl::MediaWriter::packets);
 
   nb::class_<rcdl::VideoDecoder>(m, "VideoDecoder")
       .def(
@@ -1555,8 +1698,9 @@ NB_MODULE(rcdl_py, m) {
           "__init__",
           [](rcdl::VideoEncoder* self, int width, int height, const std::string& codec,
              const std::string& fmt, int fps, int bitrate_kbps, int gop, const std::string& rc,
-             int qp, int profile) {
+             int qp, int profile, std::optional<bool> studio_range, const std::string& matrix) {
             rcdl::VideoEncConfig c;
+            c.yuv = yuvFromArgs(studio_range, matrix);
             c.codec = codecFromName(codec);
             c.width = width;
             c.height = height;
@@ -1570,7 +1714,11 @@ NB_MODULE(rcdl_py, m) {
             new (self) rcdl::VideoEncoder(c);
           },
           "width"_a, "height"_a, "codec"_a = "h264", "format"_a = "nv12", "fps"_a = 30,
-          "bitrate_kbps"_a = 4000, "gop"_a = 0, "rc"_a = "cbr", "qp"_a = 0, "profile"_a = 100)
+          "bitrate_kbps"_a = 4000, "gop"_a = 0, "rc"_a = "cbr", "qp"_a = 0, "profile"_a = 100,
+          "studio_range"_a = nb::none(), "matrix"_a = "auto",
+          "studio_range / matrix: what the input's YUV is, written into the stream so that it reads back "
+          "as it was (a decoded frame's own: frame.yuv_range == \"studio\", frame.yuv_matrix); None / "
+          "\"auto\": nothing written")
       .def(
           "feed",
           [](rcdl::VideoEncoder& e, const Contig& img, int w, int h, const std::string& fmt,
@@ -1612,6 +1760,8 @@ NB_MODULE(rcdl_py, m) {
                      return nb::bytes(reinterpret_cast<const char*>(x.data()), x.size());
                    })
       .def_prop_ro("frames_encoded", &rcdl::VideoEncoder::framesEncoded)
+      .def_prop_ro("last_packet_was_keyframe", &rcdl::VideoEncoder::lastPacketWasKeyframe,
+                   "Whether the packet receive() / flush() gave last holds a key frame (MediaWriter's `key`)")
       .def_prop_ro("width", &rcdl::VideoEncoder::width)
       .def_prop_ro("height", &rcdl::VideoEncoder::height)
       .def_prop_ro("codec",
@@ -1889,12 +2039,13 @@ NB_MODULE(rcdl_py, m) {
       .def(
           "process",
           [](rcdl::TrackingPipeline& p, const Contig& img, int w, int h, const std::string& fmt,
-             int wstride, int hstride) {
-            const rcdl::ImageView v = viewFromArray(img, w, h, fmt, wstride, hstride);
+             int wstride, int hstride, std::optional<bool> studio_range,
+             const std::string& matrix) {
+            const rcdl::ImageView v = viewFromArray(img, w, h, fmt, wstride, hstride, yuvFromArgs(studio_range, matrix));
             nb::gil_scoped_release nogil;  // preproc + NPU infer + decode + assoc (+ ReID)
             return p.process(v);
           },
-          "image"_a, "w"_a, "h"_a, "fmt"_a = "bgr888", "wstride"_a = 0, "hstride"_a = 0,
+          "image"_a, "w"_a, "h"_a, "fmt"_a = "bgr888", "wstride"_a = 0, "hstride"_a = 0, "studio_range"_a = nb::none(), "matrix"_a = "auto",
           "Detect and associate one frame; returns this frame's Tracks in source pixels")
       .def(
           "process_frame",
@@ -1941,13 +2092,14 @@ NB_MODULE(rcdl_py, m) {
   m.def(
       "reid_preprocess",
       [](const Contig& img, float x1, float y1, float x2, float y2, const std::string& fmt,
-         int out_w, int out_h) {
+         int out_w, int out_h, std::optional<bool> studio_range,
+             const std::string& matrix) {
         if (img.ndim() != 3 || img.shape(2) != 3) {
           throw std::invalid_argument("reid_preprocess: expected an (H, W, 3) uint8 array");
         }
         const int h = static_cast<int>(img.shape(0));
         const int w = static_cast<int>(img.shape(1));
-        const rcdl::ImageView v = viewFromArray(img, w, h, fmt, 0, 0);
+        const rcdl::ImageView v = viewFromArray(img, w, h, fmt, 0, 0, yuvFromArgs(studio_range, matrix));
         // An empty box means "the whole array" — the usual case when the caller
         // has already cropped, and what makes the box arguments optional.
         if (x2 <= x1 || y2 <= y1) {
@@ -1966,7 +2118,7 @@ NB_MODULE(rcdl_py, m) {
         return nb::ndarray<nb::numpy, float>(buf, 3, shape, owner);
       },
       "image"_a, "x1"_a = 0.0f, "y1"_a = 0.0f, "x2"_a = 0.0f, "y2"_a = 0.0f,
-      "fmt"_a = "bgr888", "out_w"_a = 128, "out_h"_a = 256,
+      "fmt"_a = "bgr888", "out_w"_a = 128, "out_h"_a = 256, "studio_range"_a = nb::none(), "matrix"_a = "auto",
       "Crop and normalize a detection box into a ReID model input (CHW float32)");
 
   // --- classification -----------------------------------------------------------
@@ -2057,12 +2209,13 @@ NB_MODULE(rcdl_py, m) {
       .def(
           "classify",
           [](rcdl::Classifier& c, const Contig& img, int w, int h, const std::string& fmt,
-             int wstride, int hstride) {
-            const rcdl::ImageView v = viewFromArray(img, w, h, fmt, wstride, hstride);
+             int wstride, int hstride, std::optional<bool> studio_range,
+             const std::string& matrix) {
+            const rcdl::ImageView v = viewFromArray(img, w, h, fmt, wstride, hstride, yuvFromArgs(studio_range, matrix));
             nb::gil_scoped_release nogil;  // RGA crop+resize + NPU infer + decode
             return c.classify(v);
           },
-          "image"_a, "w"_a, "h"_a, "fmt"_a = "bgr888", "wstride"_a = 0, "hstride"_a = 0,
+          "image"_a, "w"_a, "h"_a, "fmt"_a = "bgr888", "wstride"_a = 0, "hstride"_a = 0, "studio_range"_a = nb::none(), "matrix"_a = "auto",
           "Centre-crop, resize into the NPU input tensor, infer and decode one frame")
       .def(
           "classify_frame",
@@ -2176,8 +2329,9 @@ NB_MODULE(rcdl_py, m) {
       .def(
           "embed",
           [](rcdl::ImageEmbedder& e, const Contig& img, int w, int h, const std::string& fmt,
-             float x1, float y1, float x2, float y2, int wstride, int hstride) {
-            const rcdl::ImageView v = viewFromArray(img, w, h, fmt, wstride, hstride);
+             float x1, float y1, float x2, float y2, int wstride, int hstride, std::optional<bool> studio_range,
+             const std::string& matrix) {
+            const rcdl::ImageView v = viewFromArray(img, w, h, fmt, wstride, hstride, yuvFromArgs(studio_range, matrix));
             std::vector<float> out;
             {
               nb::gil_scoped_release nogil;  // RGA crop+resize + NPU infer
@@ -2188,7 +2342,7 @@ NB_MODULE(rcdl_py, m) {
             return ownedArray<float>(out.data(), {out.size()});
           },
           "image"_a, "w"_a, "h"_a, "fmt"_a = "bgr888", "x1"_a = 0.0f, "y1"_a = 0.0f,
-          "x2"_a = 0.0f, "y2"_a = 0.0f, "wstride"_a = 0, "hstride"_a = 0,
+          "x2"_a = 0.0f, "y2"_a = 0.0f, "wstride"_a = 0, "hstride"_a = 0, "studio_range"_a = nb::none(), "matrix"_a = "auto",
           "Crop a box (original-image pixels) out of the frame and embed it")
       .def(
           "embed_frame",
@@ -2379,13 +2533,14 @@ NB_MODULE(rcdl_py, m) {
       .def(
           "process",
           [](PyInstanceSegmenter& p, const Contig& img, int w, int h, const std::string& fmt,
-             int wstride, int hstride) {
-            const rcdl::ImageView v = viewFromArray(img, w, h, fmt, wstride, hstride);
+             int wstride, int hstride, std::optional<bool> studio_range,
+             const std::string& matrix) {
+            const rcdl::ImageView v = viewFromArray(img, w, h, fmt, wstride, hstride, yuvFromArgs(studio_range, matrix));
             nb::gil_scoped_release nogil;  // RGA letterbox + NPU infer + decode
             p.run(v);
             return p.task.postprocess(p.last_lb);
           },
-          "image"_a, "w"_a, "h"_a, "fmt"_a = "bgr888", "wstride"_a = 0, "hstride"_a = 0,
+          "image"_a, "w"_a, "h"_a, "fmt"_a = "bgr888", "wstride"_a = 0, "hstride"_a = 0, "studio_range"_a = nb::none(), "matrix"_a = "auto",
           "Preprocess, infer and decode one frame; masks and boxes in source pixels")
       .def(
           "process_frame",
@@ -2517,15 +2672,16 @@ NB_MODULE(rcdl_py, m) {
       .def(
           "process",
           [](PySegmenter& p, const Contig& img, int w, int h, const std::string& fmt, int wstride,
-             int hstride) {
-            const rcdl::ImageView v = viewFromArray(img, w, h, fmt, wstride, hstride);
+             int hstride, std::optional<bool> studio_range,
+             const std::string& matrix) {
+            const rcdl::ImageView v = viewFromArray(img, w, h, fmt, wstride, hstride, yuvFromArgs(studio_range, matrix));
             nb::gil_scoped_release nogil;  // RGA letterbox + NPU infer + argmax
             p.run(v);
             // Projected back onto the frame, so the label map lines up with the
             // image the caller passed in rather than with the model canvas.
             return p.task.postprocess(p.last_lb);
           },
-          "image"_a, "w"_a, "h"_a, "fmt"_a = "bgr888", "wstride"_a = 0, "hstride"_a = 0,
+          "image"_a, "w"_a, "h"_a, "fmt"_a = "bgr888", "wstride"_a = 0, "hstride"_a = 0, "studio_range"_a = nb::none(), "matrix"_a = "auto",
           "Preprocess, infer and decode one frame; the label map is in source pixels")
       .def(
           "process_frame",
@@ -2685,13 +2841,14 @@ NB_MODULE(rcdl_py, m) {
       .def(
           "process",
           [](PyDepthEstimator& p, const Contig& img, int w, int h, const std::string& fmt,
-             int wstride, int hstride) {
-            const rcdl::ImageView v = viewFromArray(img, w, h, fmt, wstride, hstride);
+             int wstride, int hstride, std::optional<bool> studio_range,
+             const std::string& matrix) {
+            const rcdl::ImageView v = viewFromArray(img, w, h, fmt, wstride, hstride, yuvFromArgs(studio_range, matrix));
             nb::gil_scoped_release nogil;  // RGA letterbox + NPU infer + decode
             p.run(v);
             return p.task.postprocess(p.last_lb);
           },
-          "image"_a, "w"_a, "h"_a, "fmt"_a = "bgr888", "wstride"_a = 0, "hstride"_a = 0,
+          "image"_a, "w"_a, "h"_a, "fmt"_a = "bgr888", "wstride"_a = 0, "hstride"_a = 0, "studio_range"_a = nb::none(), "matrix"_a = "auto",
           "Preprocess, infer and decode one frame; the depth map is in source pixels")
       .def(
           "process_frame",
@@ -2869,13 +3026,14 @@ NB_MODULE(rcdl_py, m) {
           nb::keep_alive<1, 3>())
       .def(
           "process",
-          [](PyRtmo& p, const Contig& img, int w, int h, const std::string& fmt, int wstride, int hstride) {
-            const rcdl::ImageView v = viewFromArray(img, w, h, fmt, wstride, hstride);
+          [](PyRtmo& p, const Contig& img, int w, int h, const std::string& fmt, int wstride, int hstride, std::optional<bool> studio_range,
+             const std::string& matrix) {
+            const rcdl::ImageView v = viewFromArray(img, w, h, fmt, wstride, hstride, yuvFromArgs(studio_range, matrix));
             nb::gil_scoped_release nogil;  // letterbox + both NPU builds + NMS
             p.run(v);
             return p.task.postprocess(p.last_lb);
           },
-          "image"_a, "w"_a, "h"_a, "fmt"_a = "bgr888", "wstride"_a = 0, "hstride"_a = 0,
+          "image"_a, "w"_a, "h"_a, "fmt"_a = "bgr888", "wstride"_a = 0, "hstride"_a = 0, "studio_range"_a = nb::none(), "matrix"_a = "auto",
           "Letterbox, run both builds around the NMS; poses in source pixels")
       .def(
           "process_frame",
@@ -2921,13 +3079,14 @@ NB_MODULE(rcdl_py, m) {
       .def(
           "process",
           [](PyPoseEstimator& p, const Contig& img, int w, int h, const std::string& fmt,
-             int wstride, int hstride) {
-            const rcdl::ImageView v = viewFromArray(img, w, h, fmt, wstride, hstride);
+             int wstride, int hstride, std::optional<bool> studio_range,
+             const std::string& matrix) {
+            const rcdl::ImageView v = viewFromArray(img, w, h, fmt, wstride, hstride, yuvFromArgs(studio_range, matrix));
             nb::gil_scoped_release nogil;  // RGA letterbox + NPU infer + decode
             p.run(v);
             return p.task.postprocess(p.last_lb);
           },
-          "image"_a, "w"_a, "h"_a, "fmt"_a = "bgr888", "wstride"_a = 0, "hstride"_a = 0,
+          "image"_a, "w"_a, "h"_a, "fmt"_a = "bgr888", "wstride"_a = 0, "hstride"_a = 0, "studio_range"_a = nb::none(), "matrix"_a = "auto",
           "Preprocess, infer and decode one frame; boxes and joints in source pixels")
       .def(
           "process_frame",
@@ -3145,13 +3304,14 @@ NB_MODULE(rcdl_py, m) {
       .def(
           "process",
           [](PyObbDetector& p, const Contig& img, int w, int h, const std::string& fmt,
-             int wstride, int hstride) {
-            const rcdl::ImageView v = viewFromArray(img, w, h, fmt, wstride, hstride);
+             int wstride, int hstride, std::optional<bool> studio_range,
+             const std::string& matrix) {
+            const rcdl::ImageView v = viewFromArray(img, w, h, fmt, wstride, hstride, yuvFromArgs(studio_range, matrix));
             nb::gil_scoped_release nogil;  // RGA letterbox + NPU infer + decode
             p.run(v);
             return p.task.postprocess(p.last_lb);
           },
-          "image"_a, "w"_a, "h"_a, "fmt"_a = "bgr888", "wstride"_a = 0, "hstride"_a = 0,
+          "image"_a, "w"_a, "h"_a, "fmt"_a = "bgr888", "wstride"_a = 0, "hstride"_a = 0, "studio_range"_a = nb::none(), "matrix"_a = "auto",
           "Preprocess, infer and decode one frame; rotated boxes in source pixels")
       .def(
           "process_frame",
@@ -3224,13 +3384,14 @@ NB_MODULE(rcdl_py, m) {
       .def(
           "process",
           [](PyDetrDetector& p, const Contig& img, int w, int h, const std::string& fmt, int wstride,
-             int hstride) {
-            const rcdl::ImageView v = viewFromArray(img, w, h, fmt, wstride, hstride);
+             int hstride, std::optional<bool> studio_range,
+             const std::string& matrix) {
+            const rcdl::ImageView v = viewFromArray(img, w, h, fmt, wstride, hstride, yuvFromArgs(studio_range, matrix));
             nb::gil_scoped_release nogil;  // resize + NPU infer + decode
             p.run(v);
             return p.task.postprocess(p.last_w, p.last_h);
           },
-          "image"_a, "w"_a, "h"_a, "fmt"_a = "bgr888", "wstride"_a = 0, "hstride"_a = 0,
+          "image"_a, "w"_a, "h"_a, "fmt"_a = "bgr888", "wstride"_a = 0, "hstride"_a = 0, "studio_range"_a = nb::none(), "matrix"_a = "auto",
           "Stretch onto the input, infer and decode one frame; boxes in source pixels")
       .def(
           "process_frame",
@@ -3309,34 +3470,37 @@ NB_MODULE(rcdl_py, m) {
           nb::keep_alive<1, 4>(), nb::keep_alive<1, 5>(), nb::keep_alive<1, 6>())
       .def(
           "start_click",
-          [](TrackerTask& p, const Contig& img, int w, int h, float x, float y, const std::string& fmt) {
-            const rcdl::ImageView v = viewFromArray(img, w, h, fmt, 0, 0);
+          [](TrackerTask& p, const Contig& img, int w, int h, float x, float y, const std::string& fmt, std::optional<bool> studio_range,
+             const std::string& matrix) {
+            const rcdl::ImageView v = viewFromArray(img, w, h, fmt, 0, 0, yuvFromArgs(studio_range, matrix));
             nb::gil_scoped_release nogil;
             p.encode(v);
             return p.task.startClick(w, h, x, y);
           },
-          "image"_a, "w"_a, "h"_a, "x"_a, "y"_a, "fmt"_a = "bgr888",
+          "image"_a, "w"_a, "h"_a, "x"_a, "y"_a, "fmt"_a = "bgr888", "studio_range"_a = nb::none(), "matrix"_a = "auto",
           "Prompt with a click (source pixels) on this frame; its mask")
       .def(
           "start_box",
           [](TrackerTask& p, const Contig& img, int w, int h, float x1, float y1, float x2, float y2,
-             const std::string& fmt) {
-            const rcdl::ImageView v = viewFromArray(img, w, h, fmt, 0, 0);
+             const std::string& fmt, std::optional<bool> studio_range,
+             const std::string& matrix) {
+            const rcdl::ImageView v = viewFromArray(img, w, h, fmt, 0, 0, yuvFromArgs(studio_range, matrix));
             nb::gil_scoped_release nogil;
             p.encode(v);
             return p.task.startBox(w, h, x1, y1, x2, y2);
           },
-          "image"_a, "w"_a, "h"_a, "x1"_a, "y1"_a, "x2"_a, "y2"_a, "fmt"_a = "bgr888",
+          "image"_a, "w"_a, "h"_a, "x1"_a, "y1"_a, "x2"_a, "y2"_a, "fmt"_a = "bgr888", "studio_range"_a = nb::none(), "matrix"_a = "auto",
           "Prompt with a box (source pixels) on this frame; its mask")
       .def(
           "track",
-          [](TrackerTask& p, const Contig& img, int w, int h, const std::string& fmt) {
-            const rcdl::ImageView v = viewFromArray(img, w, h, fmt, 0, 0);
+          [](TrackerTask& p, const Contig& img, int w, int h, const std::string& fmt, std::optional<bool> studio_range,
+             const std::string& matrix) {
+            const rcdl::ImageView v = viewFromArray(img, w, h, fmt, 0, 0, yuvFromArgs(studio_range, matrix));
             nb::gil_scoped_release nogil;
             p.encode(v);
             return p.task.track(w, h);
           },
-          "image"_a, "w"_a, "h"_a, "fmt"_a = "bgr888", "The object's mask in the next frame")
+          "image"_a, "w"_a, "h"_a, "fmt"_a = "bgr888", "studio_range"_a = nb::none(), "matrix"_a = "auto", "The object's mask in the next frame")
       .def_prop_ro("frame_index", [](const TrackerTask& p) { return p.task.frameIndex(); })
       .def_prop_ro("backend", [](const TrackerTask& p) { return std::string(rcdl::backendName(p.last_backend)); });
   m.def(
@@ -3363,14 +3527,15 @@ NB_MODULE(rcdl_py, m) {
           "engine"_a, "model_input"_a = "rgb888", "backend"_a = "cpu", nb::keep_alive<1, 2>())
       .def(
           "process",
-          [](StereoTask& p, const Contig& left, const Contig& right, int w, int h, const std::string& fmt) {
-            const rcdl::ImageView l = viewFromArray(left, w, h, fmt, 0, 0);
-            const rcdl::ImageView r = viewFromArray(right, w, h, fmt, 0, 0);
+          [](StereoTask& p, const Contig& left, const Contig& right, int w, int h, const std::string& fmt, std::optional<bool> studio_range,
+             const std::string& matrix) {
+            const rcdl::ImageView l = viewFromArray(left, w, h, fmt, 0, 0, yuvFromArgs(studio_range, matrix));
+            const rcdl::ImageView r = viewFromArray(right, w, h, fmt, 0, 0, yuvFromArgs(studio_range, matrix));
             nb::gil_scoped_release nogil;  // two resizes + NPU infer + decode
             p.run(l, r);
             return p.task.postprocess(p.last_w, p.last_h);
           },
-          "left"_a, "right"_a, "w"_a, "h"_a, "fmt"_a = "bgr888",
+          "left"_a, "right"_a, "w"_a, "h"_a, "fmt"_a = "bgr888", "studio_range"_a = nb::none(), "matrix"_a = "auto",
           "Stretch a rectified pair (one size) onto the inputs, infer; the left image's disparity in source "
           "pixels, at the source size")
       .def_prop_ro("input_width", [](const StereoTask& p) { return p.task.inputWidth(); })
@@ -3407,13 +3572,14 @@ NB_MODULE(rcdl_py, m) {
           "coco_category_ids"_a = true, "model_input"_a = "rgb888", "backend"_a = "auto", nb::keep_alive<1, 2>())
       .def(
           "process",
-          [](PyDetrSegmenter& p, const Contig& img, int w, int h, const std::string& fmt, int wstride, int hstride) {
-            const rcdl::ImageView v = viewFromArray(img, w, h, fmt, wstride, hstride);
+          [](PyDetrSegmenter& p, const Contig& img, int w, int h, const std::string& fmt, int wstride, int hstride, std::optional<bool> studio_range,
+             const std::string& matrix) {
+            const rcdl::ImageView v = viewFromArray(img, w, h, fmt, wstride, hstride, yuvFromArgs(studio_range, matrix));
             nb::gil_scoped_release nogil;
             p.run(v);
             return p.task.postprocess(p.last_w, p.last_h);
           },
-          "image"_a, "w"_a, "h"_a, "fmt"_a = "bgr888", "wstride"_a = 0, "hstride"_a = 0,
+          "image"_a, "w"_a, "h"_a, "fmt"_a = "bgr888", "wstride"_a = 0, "hstride"_a = 0, "studio_range"_a = nb::none(), "matrix"_a = "auto",
           "Stretch onto the input, infer and decode one frame; boxes and masks in source pixels")
       .def(
           "process_frame",
@@ -3474,13 +3640,14 @@ NB_MODULE(rcdl_py, m) {
       .def(
           "process",
           [](PyBoxScoreDetector& p, const Contig& img, int w, int h, const std::string& fmt, int wstride,
-             int hstride) {
-            const rcdl::ImageView v = viewFromArray(img, w, h, fmt, wstride, hstride);
+             int hstride, std::optional<bool> studio_range,
+             const std::string& matrix) {
+            const rcdl::ImageView v = viewFromArray(img, w, h, fmt, wstride, hstride, yuvFromArgs(studio_range, matrix));
             nb::gil_scoped_release nogil;  // resize + NPU infer + decode
             p.run(v);
             return p.task.postprocess(p.last_w, p.last_h);
           },
-          "image"_a, "w"_a, "h"_a, "fmt"_a = "bgr888", "wstride"_a = 0, "hstride"_a = 0,
+          "image"_a, "w"_a, "h"_a, "fmt"_a = "bgr888", "wstride"_a = 0, "hstride"_a = 0, "studio_range"_a = nb::none(), "matrix"_a = "auto",
           "Stretch onto the input, infer and decode one frame; boxes in source pixels")
       .def(
           "process_frame",
@@ -3649,13 +3816,14 @@ NB_MODULE(rcdl_py, m) {
       .def(
           "process",
           [](PyTextDetector& p, const Contig& img, int w, int h, const std::string& fmt,
-             int wstride, int hstride) {
-            const rcdl::ImageView v = viewFromArray(img, w, h, fmt, wstride, hstride);
+             int wstride, int hstride, std::optional<bool> studio_range,
+             const std::string& matrix) {
+            const rcdl::ImageView v = viewFromArray(img, w, h, fmt, wstride, hstride, yuvFromArgs(studio_range, matrix));
             nb::gil_scoped_release nogil;  // RGA letterbox + NPU infer + decode
             p.run(v);
             return p.task.postprocess(p.last_lb);
           },
-          "image"_a, "w"_a, "h"_a, "fmt"_a = "bgr888", "wstride"_a = 0, "hstride"_a = 0,
+          "image"_a, "w"_a, "h"_a, "fmt"_a = "bgr888", "wstride"_a = 0, "hstride"_a = 0, "studio_range"_a = nb::none(), "matrix"_a = "auto",
           "Preprocess, infer and decode one frame; quadrilaterals in source pixels")
       .def(
           "process_frame",
@@ -3715,13 +3883,14 @@ NB_MODULE(rcdl_py, m) {
       .def(
           "process",
           [](PyTextRecognizer& p, const Contig& img, int w, int h, const std::string& fmt,
-             int wstride, int hstride) {
-            const rcdl::ImageView v = viewFromArray(img, w, h, fmt, wstride, hstride);
+             int wstride, int hstride, std::optional<bool> studio_range,
+             const std::string& matrix) {
+            const rcdl::ImageView v = viewFromArray(img, w, h, fmt, wstride, hstride, yuvFromArgs(studio_range, matrix));
             nb::gil_scoped_release nogil;  // resize + NPU infer + CTC collapse
             p.run(v);
             return p.task.postprocess();
           },
-          "image"_a, "w"_a, "h"_a, "fmt"_a = "bgr888", "wstride"_a = 0, "hstride"_a = 0,
+          "image"_a, "w"_a, "h"_a, "fmt"_a = "bgr888", "wstride"_a = 0, "hstride"_a = 0, "studio_range"_a = nb::none(), "matrix"_a = "auto",
           "Recognize ONE already-cropped, upright text line. The crop-and-warp step between "
           "TextDetector and here is the caller's: a TextBox is a quadrilateral in source pixels, "
           "and warping it upright is a host image operation, not a decode.")
@@ -3800,13 +3969,14 @@ NB_MODULE(rcdl_py, m) {
       .def(
           "process",
           [](PyTextAngleClassifier& p, const Contig& img, int w, int h, const std::string& fmt,
-             int wstride, int hstride) {
-            const rcdl::ImageView v = viewFromArray(img, w, h, fmt, wstride, hstride);
+             int wstride, int hstride, std::optional<bool> studio_range,
+             const std::string& matrix) {
+            const rcdl::ImageView v = viewFromArray(img, w, h, fmt, wstride, hstride, yuvFromArgs(studio_range, matrix));
             nb::gil_scoped_release nogil;  // RGA letterbox -> NPU -> argmax
             p.run(v);
             return p.task.postprocess();
           },
-          "image"_a, "w"_a, "h"_a, "fmt"_a = "bgr888", "wstride"_a = 0, "hstride"_a = 0,
+          "image"_a, "w"_a, "h"_a, "fmt"_a = "bgr888", "wstride"_a = 0, "hstride"_a = 0, "studio_range"_a = nb::none(), "matrix"_a = "auto",
           "Is this cropped text line upright or upside down?")
       .def(
           "process_frame",
@@ -3961,10 +4131,11 @@ NB_MODULE(rcdl_py, m) {
       .def(
           "embed",
           [](rcdl::FaceRecognizer& r, const Contig& img, int w, int h, const std::string& fmt,
-             const Contig& landmarks) {
+             const Contig& landmarks, std::optional<bool> studio_range,
+             const std::string& matrix) {
             float l[10];
             quadOrFive(landmarks, l, "FaceRecognizer.embed landmarks");
-            const rcdl::ImageView v = viewFromArray(img, w, h, fmt, 0, 0);
+            const rcdl::ImageView v = viewFromArray(img, w, h, fmt, 0, 0, yuvFromArgs(studio_range, matrix));
             std::vector<float> e;
             {
               nb::gil_scoped_release nogil;  // CPU warp + NPU
@@ -3972,15 +4143,16 @@ NB_MODULE(rcdl_py, m) {
             }
             return ownedArray<float>(e.data(), {e.size()});
           },
-          "image"_a, "w"_a, "h"_a, "fmt"_a, "landmarks"_a,
+          "image"_a, "w"_a, "h"_a, "fmt"_a, "landmarks"_a, "studio_range"_a = nb::none(), "matrix"_a = "auto",
           "Warp the five landmarks onto the ArcFace template and embed — the entry point to "
           "prefer, because it owns the conventions the warp has to respect")
       .def(
           "run_transform",
           [](rcdl::FaceRecognizer& r, const Contig& img, int w, int h, const std::string& fmt,
-             const std::vector<float>& m) {
+             const std::vector<float>& m, std::optional<bool> studio_range,
+             const std::string& matrix) {
             if (m.size() != 6) throw std::invalid_argument("run_transform: m must have 6 values (2x3)");
-            const rcdl::ImageView v = viewFromArray(img, w, h, fmt, 0, 0);
+            const rcdl::ImageView v = viewFromArray(img, w, h, fmt, 0, 0, yuvFromArgs(studio_range, matrix));
             std::vector<float> e;
             {
               nb::gil_scoped_release nogil;
@@ -3988,12 +4160,13 @@ NB_MODULE(rcdl_py, m) {
             }
             return ownedArray<float>(e.data(), {e.size()});
           },
-          "image"_a, "w"_a, "h"_a, "fmt"_a, "m"_a,
+          "image"_a, "w"_a, "h"_a, "fmt"_a, "m"_a, "studio_range"_a = nb::none(), "matrix"_a = "auto",
           "Run the model on the crop the 2x3 affine m (source to input pixels) takes; raw output")
       .def(
           "embed_aligned",
-          [](rcdl::FaceRecognizer& r, const Contig& img, int w, int h, const std::string& fmt) {
-            const rcdl::ImageView v = viewFromArray(img, w, h, fmt, 0, 0);
+          [](rcdl::FaceRecognizer& r, const Contig& img, int w, int h, const std::string& fmt, std::optional<bool> studio_range,
+             const std::string& matrix) {
+            const rcdl::ImageView v = viewFromArray(img, w, h, fmt, 0, 0, yuvFromArgs(studio_range, matrix));
             std::vector<float> e;
             {
               nb::gil_scoped_release nogil;
@@ -4001,7 +4174,7 @@ NB_MODULE(rcdl_py, m) {
             }
             return ownedArray<float>(e.data(), {e.size()});
           },
-          "image"_a, "w"_a, "h"_a, "fmt"_a,
+          "image"_a, "w"_a, "h"_a, "fmt"_a, "studio_range"_a = nb::none(), "matrix"_a = "auto",
           "Embed a crop ALREADY aligned to the template at the model's input size")
       .def_prop_ro("dim", &rcdl::FaceRecognizer::dim)
       .def_prop_ro("input_width", &rcdl::FaceRecognizer::inputWidth)
@@ -4038,13 +4211,14 @@ NB_MODULE(rcdl_py, m) {
       .def(
           "process",
           [](PyFaceDetector& p, const Contig& img, int w, int h, const std::string& fmt,
-             int wstride, int hstride) {
-            const rcdl::ImageView v = viewFromArray(img, w, h, fmt, wstride, hstride);
+             int wstride, int hstride, std::optional<bool> studio_range,
+             const std::string& matrix) {
+            const rcdl::ImageView v = viewFromArray(img, w, h, fmt, wstride, hstride, yuvFromArgs(studio_range, matrix));
             nb::gil_scoped_release nogil;  // RGA letterbox + NPU infer + decode
             p.run(v);
             return p.task.postprocess(p.last_lb);
           },
-          "image"_a, "w"_a, "h"_a, "fmt"_a = "bgr888", "wstride"_a = 0, "hstride"_a = 0,
+          "image"_a, "w"_a, "h"_a, "fmt"_a = "bgr888", "wstride"_a = 0, "hstride"_a = 0, "studio_range"_a = nb::none(), "matrix"_a = "auto",
           "Preprocess, infer and decode one frame; boxes and landmarks in source pixels")
       .def(
           "process_frame",
@@ -4497,12 +4671,13 @@ NB_MODULE(rcdl_py, m) {
       .def(
           "set_image",
           [](rcdl::PromptableSegmenter& p, const Contig& img, int w, int h,
-             const std::string& fmt, int wstride, int hstride) {
-            const rcdl::ImageView v = viewFromArray(img, w, h, fmt, wstride, hstride);
+             const std::string& fmt, int wstride, int hstride, std::optional<bool> studio_range,
+             const std::string& matrix) {
+            const rcdl::ImageView v = viewFromArray(img, w, h, fmt, wstride, hstride, yuvFromArgs(studio_range, matrix));
             nb::gil_scoped_release nogil;  // letterbox + the ~300 ms encoder pass
             p.setImage(v);
           },
-          "image"_a, "w"_a, "h"_a, "fmt"_a = "bgr888", "wstride"_a = 0, "hstride"_a = 0,
+          "image"_a, "w"_a, "h"_a, "fmt"_a = "bgr888", "wstride"_a = 0, "hstride"_a = 0, "studio_range"_a = nb::none(), "matrix"_a = "auto",
           "Encode one frame. Every prompt after this reuses the embedding")
       .def(
           "box",
@@ -4619,8 +4794,9 @@ NB_MODULE(rcdl_py, m) {
       .def(
           "estimate",
           [](rcdl::WholeBodyEstimator& e, const Contig& img, int w, int h,
-             const std::string& fmt, float x1, float y1, float x2, float y2) {
-            const rcdl::ImageView v = viewFromArray(img, w, h, fmt, 0, 0);
+             const std::string& fmt, float x1, float y1, float x2, float y2, std::optional<bool> studio_range,
+             const std::string& matrix) {
+            const rcdl::ImageView v = viewFromArray(img, w, h, fmt, 0, 0, yuvFromArgs(studio_range, matrix));
             std::vector<rcdl::Keypoint> kp;
             {
               nb::gil_scoped_release nogil;  // CPU crop + NPU
@@ -4634,7 +4810,7 @@ NB_MODULE(rcdl_py, m) {
             }
             return ownedArray<float>(flat.data(), {kp.size(), 3});
           },
-          "image"_a, "w"_a, "h"_a, "fmt"_a, "x1"_a, "y1"_a, "x2"_a, "y2"_a,
+          "image"_a, "w"_a, "h"_a, "fmt"_a, "x1"_a, "y1"_a, "x2"_a, "y2"_a, "studio_range"_a = nb::none(), "matrix"_a = "auto",
           "One person's box -> (K, 3) keypoints in source pixels")
       .def_prop_ro("last_crop", &rcdl::WholeBodyEstimator::lastCrop, nb::rv_policy::copy)
       .def_prop_ro("input_width", &rcdl::WholeBodyEstimator::inputWidth)
@@ -5108,18 +5284,20 @@ NB_MODULE(rcdl_py, m) {
       .def(
           "score",
           [](rcdl::FaceLiveness& l, const Contig& img, int w, int h, const std::string& fmt, float x1, float y1,
-             float x2, float y2) {
-            const rcdl::ImageView v = viewFromArray(img, w, h, fmt, 0, 0);
+             float x2, float y2, std::optional<bool> studio_range,
+             const std::string& matrix) {
+            const rcdl::ImageView v = viewFromArray(img, w, h, fmt, 0, 0, yuvFromArgs(studio_range, matrix));
             nb::gil_scoped_release nogil;
             return l.score(v, x1, y1, x2, y2);
           },
-          "image"_a, "w"_a, "h"_a, "fmt"_a, "x1"_a, "y1"_a, "x2"_a, "y2"_a,
+          "image"_a, "w"_a, "h"_a, "fmt"_a, "x1"_a, "y1"_a, "x2"_a, "y2"_a, "studio_range"_a = nb::none(), "matrix"_a = "auto",
           "Probability that the face in the box is live (the models' mean).")
       .def(
           "probabilities",
           [](rcdl::FaceLiveness& l, const Contig& img, int w, int h, const std::string& fmt, float x1, float y1,
-             float x2, float y2) {
-            const rcdl::ImageView v = viewFromArray(img, w, h, fmt, 0, 0);
+             float x2, float y2, std::optional<bool> studio_range,
+             const std::string& matrix) {
+            const rcdl::ImageView v = viewFromArray(img, w, h, fmt, 0, 0, yuvFromArgs(studio_range, matrix));
             std::vector<std::vector<float>> p;
             {
               nb::gil_scoped_release nogil;
@@ -5127,7 +5305,7 @@ NB_MODULE(rcdl_py, m) {
             }
             return p;
           },
-          "image"_a, "w"_a, "h"_a, "fmt"_a, "x1"_a, "y1"_a, "x2"_a, "y2"_a,
+          "image"_a, "w"_a, "h"_a, "fmt"_a, "x1"_a, "y1"_a, "x2"_a, "y2"_a, "studio_range"_a = nb::none(), "matrix"_a = "auto",
           "Each model's three class probabilities for the box.");
 
   m.def(

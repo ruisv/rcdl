@@ -149,6 +149,13 @@ void FrameSubscriber::onRef(rcdl_msgs::msg::FrameRef::ConstSharedPtr ref) {
   v.wstride = int(ref->wstride);
   v.hstride = int(ref->hstride);
   v.format = formatFromName(ref->format);
+  // (from a publisher that does not say: what the frame's own default says, studio / BT.601)
+  v.yuv_range = ref->yuv_range == "full" ? rcdl::YuvRange::kAsIs
+                : ref->yuv_range == "studio" ? rcdl::YuvRange::kStudioToFull
+                                             : rcdl::YuvRange::kAuto;
+  v.yuv_matrix = ref->yuv_matrix == "bt709" ? rcdl::YuvMatrix::kBt709
+                 : ref->yuv_matrix == "bt601" ? rcdl::YuvMatrix::kBt601
+                                              : rcdl::YuvMatrix::kAuto;
   v.size = ref->size;
   v.below4g = ref->below_4g;
   frame->owner = std::shared_ptr<Remote>(new Remote{fd, ref->token, src->client});

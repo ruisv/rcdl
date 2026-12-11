@@ -12,14 +12,19 @@ export RCDL_ROS_DATA=/path/to/rcdl/data         # the repository's data/: pictur
 export RCDL_ROS_LLM=/path/to/qwen3.5-0.8b-w8    # optional: a converted language model
 export RCDL_ROS_CAMERA=/dev/video0              # optional: a V4L2 camera ...
 export RCDL_ROS_CAMERA_FORMATS=nv12,yuyv        # ... and the formats to try on it
+export RCDL_TEST_RTSP=rtsp://...                # optional: an RTSP camera (its URL is not printed)
 python -m pytest ros/rcdl_ros/test -q
 ```
 
 The tests that make their streams from pictures (and the text reader's reference) use OpenCV's
-Python module (`py-opencv` in conda, `python3-opencv` from apt). A test whose assets are not given
+Python module (`py-opencv` in conda, `python3-opencv` from apt); those of container files and
+live streams use the `ffmpeg` program (conda's `ffmpeg`), to remux the video and to serve it. A test whose assets are not given
 is skipped. What they check:
 
 - a frame's hop between two processes carries no copy and takes a millisecond or two;
+- the video source plays container files (MP4, MKV) with the same results as the elementary
+  stream, publishes a live network stream as it arrives (with its colour signal, across
+  processes), and an RTSP camera;
 - every vision node's results are the library's own on every frame: detection (YOLO and RF-DETR),
   instance segmentation (YOLO and RF-DETR-Seg), semantic segmentation, pose, depth, stereo,
   tracking, classification, oriented boxes, faces and text (the stream's every line read as the

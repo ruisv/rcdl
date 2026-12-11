@@ -205,6 +205,20 @@ ImageView viewOfFrame(MppFrame frame) noexcept {
   } else {
     v.size = mpp_frame_get_buf_size(frame);
   }
+  // What the stream says its YUV is (the VUI's video_full_range_flag and
+  // matrix_coefficients): a camera's full-range stream read as studio swing
+  // loses its blacks and whites. Nothing said: kAuto, studio-swing BT.601.
+  switch (mpp_frame_get_color_range(frame)) {
+    case MPP_FRAME_RANGE_JPEG: v.yuv_range = YuvRange::kAsIs; break;
+    case MPP_FRAME_RANGE_MPEG: v.yuv_range = YuvRange::kStudioToFull; break;
+    default: break;
+  }
+  switch (mpp_frame_get_colorspace(frame)) {
+    case MPP_FRAME_SPC_BT709: v.yuv_matrix = YuvMatrix::kBt709; break;
+    case MPP_FRAME_SPC_BT470BG:
+    case MPP_FRAME_SPC_SMPTE170M: v.yuv_matrix = YuvMatrix::kBt601; break;
+    default: break;
+  }
   // data stays null on purpose — see the header. mapFrame() pays for the mmap
   // only when the CPU actually has to look at the pixels.
   return v;

@@ -30,7 +30,7 @@ const char* codecName(VideoCodec c) noexcept;
 /// A real probe needs a context, so the decoder/encoder constructors are where a
 /// missing or busy /dev/mpp_service surfaces, as an rcdl::Error naming it.
 inline bool mppAvailable() noexcept {
-#if RCDL_HAVE_MPP
+#if defined(RCDL_HAVE_MPP) && RCDL_HAVE_MPP
   return true;
 #else
   return false;
@@ -77,6 +77,11 @@ struct VideoDecConfig {
   DmaBuf::Heap pool_heap = DmaBuf::Heap::System;
   /// Deinterlacing / frame-rate doubling is off; RCDL targets progressive.
   bool immediate_out = true;  ///< emit frames as soon as they are ready
+  /// What a frame's YUV is taken as when the stream itself says nothing (no colour
+  /// description in an H.264 / H.265 VUI): each part left kAuto is the consumer's default,
+  /// studio-swing BT.601, except for MJPEG, which is full-range BT.601 (JFIF). What the stream
+  /// says wins. MediaReader fills this in from the container.
+  YuvColorSpace yuv;
 };
 
 /// Hardware H.264/H.265/VP9/AV1 decoder on the VPU, through MPP's `rk_mpi`.
@@ -183,6 +188,11 @@ struct VideoEncConfig {
   int qp = 0;
   /// H.264 profile: 66 baseline, 77 main, 100 high. Ignored for other codecs.
   int profile = 100;
+  /// What the input's YUV is, written into the stream (H.264 / H.265 VUI: the full-range flag
+  /// and the colour description) so that a player, or MediaReader, reads it back as it was.
+  /// kAuto adds nothing to the encoder's own (studio swing, no matrix). For a decoded frame, its view's
+  /// yuv_range / yuv_matrix. RGB input is converted into this.
+  YuvColorSpace yuv;
 };
 
 /// Hardware H.264 / H.265 / MJPEG encoder on the VPU, through MPP's `rk_mpi`.

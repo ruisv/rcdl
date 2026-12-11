@@ -63,6 +63,7 @@ aligned up, and `strideAlign()` aligns what RCDL allocates — assuming
 | `preproc/rga.h`, `preproc/letterbox_cpu.h` | the two backends, if you want one specifically; `rgaDrawRects()` is the box overlay (CPU by default, RGA2 on a dma32 frame) |
 | `preproc/fbank.h`, `preproc/istft.h` | speech front ends: Kaldi `Fbank` + `lfrStack` + `Cmvn`, and `Istft` |
 | `media/video_codec.h`, `media/video_frame.h`, `media/jpeg_codec.h` | VPU codecs |
+| `media/media_io.h` | `MediaReader` / `MediaWriter`: containers and network streams (FFmpeg's libavformat), decoded and encoded by the VPU |
 | `tasks/*.h` | detection, classification, pose, instance seg, semantic seg, OBB, depth, OCR, embedding; speech: `vad.h`, `kws.h`, `asr.h`, `command.h`, `vocoder.h`, `tts.h` |
 | `tracks/byte_tracker.h`, `tracks/reid.h` | ByteTrack + appearance |
 | `pipeline/detection_pipeline.h`, `pipeline/async_detection_pipeline.h` | streaming |
@@ -264,6 +265,44 @@ const std::uint8_t* y = frame.beginCpuRead();
 ...
 frame.endCpuRead();
 ```
+
+A frame's view says what its stream signals of its colours
+(`view.yuv_range`, `view.yuv_matrix`), and a preprocessing call left at its
+default `YuvColorSpace()` converts by it.
+
+### Containers and network streams
+
+```c++
+rcdl::MediaReader cam("rtsp://user:password@camera/stream");   // or "street.mp4", "srt://...", ...
+rcdl::VideoFrame f;
+while (cam.read(f)) pipe.process(f.view());                      // VPU -> RGA -> NPU, no copy
+```
+
+`MediaReader` lets FFmpeg's libavformat do the demuxing and the network
+protocols (RTSP, RTMP, HLS, SRT, HTTP, UDP, TCP), and the board's VPU the
+decoding: no pixel passes through FFmpeg. A live source is read with low
+latency and opened again when it drops (`MediaReaderConfig::reconnect`;
+`reconnects()`, `lastError()`); `stop()` from another thread ends a waiting
+`read()`, and `MediaReaderConfig::interrupt` (a function the reading thread
+polls) also gives up an open still in progress, which `stop()` cannot reach.
+Frames say what their YUV is: the stream's VUI, else the container's, else
+`VideoDecConfig::yuv`. Let the frames go before the reader. `readPacket()` gives the compressed access units instead, and
+`MediaWriter` writes such packets (or `VideoEncoder`'s) into any container or
+onto the network:
+
+```c++
+rcdl::MediaWriter out("out.mp4", rcdl::VideoCodec::H264, 1920, 1080, 30.0, enc.extraData());
+out.write(packet.data(), packet.size(), pts_us, key);
+out.close();                                                    // (the MP4's index)
+```
+
+`VideoEncConfig::yuv` says what the encoder's input YUV is and is written into
+the stream's VUI (a decoded frame's own: `{f.view().yuv_range,
+f.view().yuv_matrix}`), so the video reads back as it was.
+
+FFmpeg is linked privately: no RCDL header includes one of its, and a build
+without it (`RCDL_WITH_FFMPEG=OFF`, or no libavformat found) has the same
+classes, which throw when constructed (`mediaIoAvailable()`).
 
 ---
 

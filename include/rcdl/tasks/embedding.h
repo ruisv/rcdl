@@ -189,8 +189,8 @@ struct EmbedPreproc {
   /// box is clipped to the frame.
   float box_expand = 1.0f;
   PreprocBackend backend = PreprocBackend::Auto;  ///< RGA, CPU, or pick
-  YuvRange yuv_range = YuvRange::kStudioToFull;   ///< NV12 sources: level handling
-  YuvMatrix yuv_matrix = YuvMatrix::kBt601;       ///< NV12 sources: colour matrix
+  YuvRange yuv_range = YuvRange::kAuto;    ///< NV12 sources: level handling (kAuto: the frame's own)
+  YuvMatrix yuv_matrix = YuvMatrix::kAuto;  ///< NV12 sources: colour matrix (kAuto: the frame's own)
 
   /// The two fields above as the preproc layer takes them.
   YuvColorSpace yuvColorSpace() const noexcept { return {yuv_range, yuv_matrix}; }

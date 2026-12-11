@@ -32,8 +32,12 @@ float iou(const Detection& a, const Detection& b) {
 std::vector<int> nms(const std::vector<Detection>& dets, float iou_thresh, int max_dets) {
   std::vector<int> order(dets.size());
   std::iota(order.begin(), order.end(), 0);
+  // Ties go to the earlier candidate (the model's anchor order): a quantized model gives
+  // neighbouring anchors exactly equal scores, and which of them wins must not depend on what
+  // else passed the score threshold — so the boxes above any threshold are the same at every
+  // lower one.
   std::sort(order.begin(), order.end(), [&](int a, int b) {
-    return dets[a].score > dets[b].score;
+    return dets[a].score > dets[b].score || (dets[a].score == dets[b].score && a < b);
   });
 
   std::vector<int> keep;

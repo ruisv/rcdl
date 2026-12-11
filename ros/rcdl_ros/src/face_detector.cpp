@@ -148,7 +148,7 @@ class FaceDetector : public ModelNode {
       const rcdl::ImageView& v = frame->view;
       if (bgr_.width() != v.width || bgr_.height() != v.height)
         bgr_ = rcdl::Image::alloc(v.width, v.height, rcdl::PixelFormat::BGR888);
-      rcdl::cvtColor(bgr_.deviceView(), v, rcdl::PreprocBackend::Auto, rcdl::YuvRange::kStudioToFull);
+      rcdl::cvtColor(bgr_.deviceView(), v, rcdl::PreprocBackend::Auto, rcdl::YuvColorSpace());
       bgr_.syncStart(true, false);
       const rcdl::ImageView host = bgr_.view();
       try {

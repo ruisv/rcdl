@@ -159,6 +159,7 @@ constexpr int kCscUnsupported = -1;
 //   RGB -> YUV  BT.709 full    no legacy mode; the full-CSC form runs it on
 //               RGA2/dma32 within 0.56 LSB, measured but not wired up
 int cscMode(const ImageView& src, const ImageView& dst, YuvColorSpace yuv) noexcept {
+  yuv = resolveYuv(yuv, dst, src);  // (kAuto: what the frame says it is)
   const bool src_yuv = isYuvSide(src.format);
   const bool dst_yuv = isYuvSide(dst.format);
   if (src_yuv == dst_yuv) return IM_COLOR_SPACE_DEFAULT;
@@ -183,6 +184,7 @@ const char* matrixName(YuvMatrix m) noexcept {
 }
 
 std::string cscUnsupportedWhy(const ImageView& src, const ImageView& dst, YuvColorSpace yuv) {
+  yuv = resolveYuv(yuv, dst, src);
   return std::string("RGA cannot convert ") + formatName(src.format) + " -> " +
          formatName(dst.format) + " as " + matrixName(yuv.matrix) +
          (yuv.range == YuvRange::kStudioToFull ? " limited" : " full") +

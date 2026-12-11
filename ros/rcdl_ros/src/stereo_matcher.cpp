@@ -129,8 +129,8 @@ class StereoMatcher : public ManagedNode {
     try {
       if (left->view.width != right->view.width || left->view.height != right->view.height)
         throw std::runtime_error("stereo_matcher: the left and right frames differ in size");
-      rcdl::resize(left_in_, left->view, backend_, rcdl::YuvRange::kStudioToFull);
-      rcdl::resize(right_in_, right->view, backend_, rcdl::YuvRange::kStudioToFull);
+      rcdl::resize(left_in_, left->view, backend_, rcdl::YuvColorSpace());
+      rcdl::resize(right_in_, right->view, backend_, rcdl::YuvColorSpace());
       const int w = left->view.width, h = left->view.height;
       left.reset();
       right.reset();

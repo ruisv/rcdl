@@ -26,6 +26,7 @@
 #include "rcdl/media/video_frame.h"
 #include "rcdl/media/video_codec.h"
 #include "rcdl/media/jpeg_codec.h"
+#include "rcdl/media/media_io.h"
 #include "rcdl/backend/custom_ops.h"
 #include "rcdl/tasks/detection.h"
 #include "rcdl/tasks/detr.h"

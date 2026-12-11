@@ -25,6 +25,7 @@ option(RCDL_BUILD_EXAMPLES "Build example executables" ON)
 option(RCDL_INSTALL "Generate install + find_package(rcdl) export rules" ON)
 option(RCDL_WITH_RGA "Use the RGA 2-D engine for preprocessing when available" ON)
 option(RCDL_WITH_MPP "Use MPP (VPU) for video/JPEG codecs when available" ON)
+option(RCDL_WITH_FFMPEG "Read and write containers and network streams through FFmpeg's libavformat when available" ON)
 option(RCDL_NPU_ONLY
   "Build only the open NPU backend (rcdl_npu) and its probes: no librknnrt, RGA, MPP or Python" OFF)
 
@@ -181,6 +182,7 @@ add_library(rcdl SHARED
   src/media/video_decoder.cc
   src/media/video_encoder.cc
   src/media/jpeg_codec.cc
+  src/media/media_io.cc
   src/tracks/byte_tracker.cc
   src/tracks/reid.cc
   src/backend/engine_pool.cc
@@ -234,6 +236,33 @@ else()
   message(STATUS "MPP video/JPEG codecs: disabled (librockchip_mpp not found or RCDL_WITH_MPP=OFF)")
 endif()
 
+# --- FFmpeg (containers, network streams) ---------------------------------------
+# libavformat demuxes and muxes; the pixels never pass through FFmpeg (MPP decodes and
+# encodes). Linked privately: RCDL's headers carry no FFmpeg type. The conda environment's
+# FFmpeg comes first, then the system's (libavformat-dev).
+set(RCDL_HAVE_FFMPEG OFF)
+if(RCDL_WITH_FFMPEG)
+  find_package(PkgConfig QUIET)
+  if(PkgConfig_FOUND)
+    foreach(_env PREFIX BUILD_PREFIX CONDA_PREFIX)
+      if(DEFINED ENV{${_env}} AND EXISTS "$ENV{${_env}}/lib/pkgconfig")
+        set(ENV{PKG_CONFIG_PATH} "$ENV{${_env}}/lib/pkgconfig:$ENV{PKG_CONFIG_PATH}")
+        break()
+      endif()
+    endforeach()
+    pkg_check_modules(LIBAV QUIET IMPORTED_TARGET libavformat libavcodec libavutil)
+  endif()
+  if(LIBAV_FOUND)
+    set(RCDL_HAVE_FFMPEG ON)
+    target_link_libraries(rcdl PRIVATE PkgConfig::LIBAV)
+    target_compile_definitions(rcdl PUBLIC RCDL_HAVE_FFMPEG=1)
+    message(STATUS "FFmpeg containers / network streams: enabled (libavformat ${LIBAV_libavformat_VERSION})")
+  endif()
+endif()
+if(NOT RCDL_HAVE_FFMPEG)
+  message(STATUS "FFmpeg containers / network streams: disabled (libavformat not found or RCDL_WITH_FFMPEG=OFF)")
+endif()
+
 if(OpenCV_FOUND)
   target_link_libraries(rcdl PUBLIC ${OpenCV_LIBS})
   target_compile_definitions(rcdl PUBLIC RCDL_HAVE_OPENCV=1)
@@ -268,6 +297,7 @@ if(RCDL_BUILD_EXAMPLES)
   rcdl_example(video_roundtrip)
   rcdl_example(jpeg_roundtrip)
   rcdl_example(video_det_demo)
+  rcdl_example(stream_detect)  # a camera (RTSP ...) or a container file in, detections (and a recording) out
   rcdl_example(video_det_async)
   rcdl_example(async_bench)
   rcdl_example(cls_demo)

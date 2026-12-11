@@ -332,11 +332,20 @@ full-range pixels. Getting this wrong costs about 14% of contrast, which is the
 kind of error that shows up as slightly-low confidence scores rather than as an
 obvious failure.
 
-`YuvRange::kStudioToFull` (the default) selects limited range on the RGA path
+`YuvRange::kStudioToFull` selects limited range on the RGA path
 (`IM_YUV_TO_RGB_BT601_LIMIT`) and the expanding matrix on the CPU path.
 `YuvRange::kAsIs` treats the source as already full-range — correct for a frame
 RCDL itself produced, and what makes an NV12 → RGB → NV12 round-trip
 self-consistent.
+
+Not all video is studio swing. Many cameras send **full range** (an IP camera's
+H.264 usually does, and says so in its stream), and so do Rockchip's own sample
+streams; expanding those again clips the blacks and the whites. So the default
+is `YuvRange::kAuto`: what the image itself says. A decoded frame's `ImageView`
+carries what its stream signals (`yuv_range`, `yuv_matrix`: the H.264 / H.265
+VUI, a container's colour fields, a V4L2 camera's quantization and Y'CbCr
+encoding; a JPEG is full-range BT.601); an image that says nothing (a numpy
+array, a stream without the flags) is studio-swing BT.601, the old default.
 
 ### The colour matrix
 
@@ -346,10 +355,12 @@ The range is half of it; the other half is the matrix. SD video and JPEG are
 contrast — it shifts hue and saturation, by up to ~30 LSB on saturated colour.
 
 Both halves travel together as `YuvColorSpace { YuvRange range; YuvMatrix
-matrix; }`, which every preproc entry point takes. A bare `YuvRange` converts to
-it and means BT.601, so existing code is unchanged. The task configs carry a
-`yuv_matrix` field next to `yuv_range`; in Python it is
-`matrix="bt601" | "bt709"` next to `studio_range=`.
+matrix; }`, which every preproc entry point takes; `YuvMatrix::kAuto` (the
+default) is likewise the image's own, BT.601 when it says nothing. A bare
+`YuvRange` converts to it and means BT.601. The task configs carry a
+`yuv_matrix` field next to `yuv_range`, both `kAuto` by default; in Python it
+is `matrix="auto" | "bt601" | "bt709"` next to `studio_range=None | True |
+False`.
 
 RGA does not cover every combination. Measured on RK3588 (librga 1.10.6)
 against a float reference, over a test image that walks the whole 16×16×16
@@ -366,6 +377,20 @@ the CPU path up front instead of paying a failed ioctl; `PreprocBackend::Rga`
 throws. The CPU path implements all four in both directions. For the
 detection hot path (decoded HD NV12 → RGB888 at studio swing) BT.709 stays on
 the hardware.
+
+A full-range BT.709 camera therefore lands on the CPU. For a downscale (any
+video frame into a model's input) the CPU converts only the source pixels the
+output blends, four per output pixel, rather than the whole frame first, with
+bit-identical results. A 2560×1440 frame letterboxed to 640×640 RGB takes
+4–6 ms that way, against 24–36 ms converting the whole frame and about 6 ms
+on RGA for the modes it has (RK3588S, schedutil governor). Rows are handed to
+the cores in small chunks as they come free, because the four little cores
+run at about half the speed of the four big ones. An RGA pass in
+BT.601 full range followed by a 3×3 BT.601 → BT.709 correction of its output
+would be faster still. Both conversions are linear in full range, so it is
+exact for every colour that stays inside [0, 255] in BT.601. It is wrong where
+BT.601 clips a saturated colour that BT.709 does not, by up to 40 LSB, and
+that is why it is not used.
 
 Four things behind that table are worth knowing before changing it:
 

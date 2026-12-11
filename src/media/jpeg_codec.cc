@@ -422,7 +422,10 @@ struct JpegDecoder::Impl {
         if (got != frame.f) mpp_frame_deinit(&frame.f);
         frame.f = got;
 
-        const ImageView view = mpp::viewOfFrame(got);
+        ImageView view = mpp::viewOfFrame(got);
+        // (JFIF: full-range BT.601, whatever the decoder says or leaves unsaid)
+        view.yuv_range = YuvRange::kAsIs;
+        view.yuv_matrix = YuvMatrix::kBt601;
         if (mpp_frame_get_errinfo(got) || mpp_frame_get_discard(got)) {
           return fail("the VPU reported a decode error for this image (corrupt or truncated)");
         }

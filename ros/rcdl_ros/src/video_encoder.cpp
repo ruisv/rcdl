@@ -112,11 +112,13 @@ class VideoEncoder : public ManagedNode {
         ++frames_;
         return;
       }
-      if (!enc_ || v.width != cfg_.width || v.height != cfg_.height || v.format != cfg_.format) {
+      if (!enc_ || v.width != cfg_.width || v.height != cfg_.height || v.format != cfg_.format ||
+          v.yuv_range != cfg_.yuv.range || v.yuv_matrix != cfg_.yuv.matrix) {
         flush();
         cfg_.width = v.width;
         cfg_.height = v.height;
         cfg_.format = v.format;
+        cfg_.yuv = {v.yuv_range, v.yuv_matrix};  // (what the frames' YUV is, said in the stream)
         enc_ = std::make_unique<rcdl::VideoEncoder>(cfg_);
         RCLCPP_INFO(get_logger(), "%s %dx%d %s, %d kbit/s", codec_.c_str(), v.width, v.height, rcdl::formatName(v.format),
                     cfg_.bitrate_kbps);

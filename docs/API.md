@@ -66,10 +66,17 @@ rcdl.rga_available(), rcdl.rga_version()
 ```
 
 `backend` is `"auto"` (default), `"rga"` (raise if the hardware refuses) or
-`"cpu"`. For a YUV source or destination, `studio_range=True` (default) and
-`matrix="bt601"` (default) or `"bt709"` describe the YUV side — HD video is
-usually `matrix="bt709"`. `"auto"` runs BT.709 full range, and any BT.709
-RGB → YUV, on the CPU. `lb` is the 7-tuple `(scale, pad_x, pad_y, src_w, src_h, dst_w, dst_h)`
+`"cpu"`. For a YUV source or destination, `studio_range` (`True`: studio swing,
+`False`: full range) and `matrix` (`"bt601"` or `"bt709"`) describe the YUV
+side. Left at their defaults (`None`, `"auto"`) they are what the image says: a
+decoded `VideoFrame` carries what its stream signals (`frame.yuv_range`,
+`frame.yuv_matrix`, from the H.264 / H.265 VUI or the container; JPEG and MJPEG
+are full-range BT.601), a numpy array says nothing and is taken as
+studio-swing BT.601. The tasks' entry points for numpy images (`process`,
+`classify`, `embed`, ...) take the same `studio_range=` and `matrix=`, to say
+what such a copy is; their `process_frame` takes the frame's own. `"auto"` runs BT.709 full
+range (what IP cameras send) and any BT.709 RGB → YUV on the CPU: RGA has no
+mode for them. `lb` is the 7-tuple `(scale, pad_x, pad_y, src_w, src_h, dst_w, dst_h)`
 that post-processing inverts. See `docs/RGA.md` for the constraints that decide
 the fallback and for how the two backends differ.
 
@@ -176,16 +183,24 @@ for frame in rcdl.decode_video("clip.h264", max_frames=300):
 
 `decode_video` yields `VideoFrame`s that still live in the decoder's dma-bufs,
 so **each is only valid until the next iteration** — hand it to
-`process_frame`, or copy what you need with `to_numpy()`.
+`process_frame`, or copy what you need with `to_numpy()`. It takes an
+elementary stream (`.h264`, `.h265`, `.mjpeg` ...), a file in a container
+(`.mp4`, `.mkv`, `.ts` ...) or a network stream (`rtsp://` ...); the last two
+through `MediaReader` below.
 
 | | |
 |---|---|
 | `VideoDecoder(codec="h264", format="nv12", external_buffers=True, pool_heap="system")` | `.feed(bytes)` / `.receive(timeout_ms)` / `.flush()`, `.pool_heap` |
-| `VideoFrame` | `.width .height .width_stride .height_stride .fd .format .pts_us .below_4g`, `.to_numpy()`, `.letterbox(w, h)`, `.draw_rects(boxes, color, thickness=2, backend="auto")`, `.release()` |
-| `VideoEncoder(width, height, codec="h264", bitrate_kbps=4000, rc="cbr")` | `.feed_frame(frame)` (zero copy) / `.feed(array, w, h)` / `.receive()` / `.flush()` / `.extra_data` |
+| `VideoFrame` | `.width .height .width_stride .height_stride .fd .format .pts_us .below_4g .yuv_range .yuv_matrix`, `.to_numpy()`, `.letterbox(w, h)`, `.draw_rects(boxes, color, thickness=2, backend="auto")`, `.release()` |
+| `VideoEncoder(width, height, codec="h264", bitrate_kbps=4000, rc="cbr", studio_range=None, matrix="auto")` | `.feed_frame(frame)` (zero copy) / `.feed(array, w, h)` / `.receive()` / `.flush()` / `.extra_data` / `.last_packet_was_keyframe` |
 | `JpegEncoder(w, h, quality=80)` / `JpegDecoder()` | `.encode(array)` / `.encode_frame(frame)` / `.decode(bytes)` |
 
 `feed()` returning `False` is **back-pressure, not an error**: drain and retry.
+
+`VideoEncoder`'s `studio_range` and `matrix` say what its input's YUV is, and
+are written into the stream (the VUI), so the encoded video reads back as it
+was: for a camera's frames, `studio_range=(frame.yuv_range == "studio")`,
+`matrix=frame.yuv_matrix`. Left out, the stream says studio swing.
 
 `frame.draw_rects(boxes, colors)` paints box outlines **in place** on the
 decoded frame — `boxes` are `(x1, y1, x2, y2)` in frame pixels, `colors` one
@@ -208,6 +223,62 @@ Two things the decoder tells you that are worth checking once:
 `frame.width_stride` vs `frame.width` — **the VPU pads rows**, and reading them
 at the width is the classic way to get a sheared picture. `to_numpy()` removes
 the padding unless you pass `keep_stride=True`.
+
+### Containers and network streams
+
+`MediaReader` opens what FFmpeg's libavformat opens — MP4, MKV, MPEG-TS, MOV,
+FLV, WebM, and RTSP, RTMP, HLS, SRT, HTTP, UDP and TCP streams — and gives its
+video to the VPU decoder. libavformat takes the packets out of the container
+or off the network; no pixel goes through FFmpeg, so the frames are the same
+dma-buf `VideoFrame`s as above.
+
+```python
+cam = rcdl.MediaReader("rtsp://user:password@camera/stream")
+print(cam.info)          # codec, size, fps, live, container, yuv_range, yuv_matrix ...
+for frame in cam:        # each frame as it arrives
+    dets = det.process_frame(frame)
+```
+
+A live source is read with low latency (RTSP over TCP, packets handed on as
+they come, the first picture at the first key frame) and is **opened again
+when it drops** (`reconnect=-1`: without end; `cam.reconnects`,
+`cam.last_error` say what happened). `cam.stop()` from another thread ends a
+waiting read. A file plays once, or over and over with `loop=True`. Options
+for libavformat go in `options={"rtsp_transport": "udp", ...}`.
+`read_packet()` gives the compressed access units instead (Annex-B, parameter
+sets in front of key frames): to record or forward a stream without decoding
+it. Do not mix it with frame reads on one reader.
+
+`MediaWriter` is the other way: encoded packets (from `VideoEncoder`, or from
+`read_packet()`) into a file or onto the network.
+
+```python
+enc = rcdl.VideoEncoder(1920, 1080, codec="h264", fps=30)
+with rcdl.MediaWriter("out.mp4", "h264", 1920, 1080, 30.0) as out:
+    ...
+    out.write(packet, pts_us, enc.last_packet_was_keyframe)
+```
+
+The container comes from the extension (`.mp4`, `.mkv`, `.ts`, `.flv` ...)
+or the scheme (`rtsp://`, `rtmp://`, `srt://`), or `format="mpegts"`. Packets
+before the first key frame are dropped; `close()` finishes the file (an MP4's
+index). Packets go in decode order, which is presentation order for
+`VideoEncoder`'s (it makes no B-frames). A key frame whose time goes back (a
+source that started over: a file looping, a camera reconnected) is put a frame
+after the last packet, and the time goes on from there.
+
+A frame from a reader holds on to the reader (its buffer is the reader's
+decoder's): letting the reader go does not invalidate frames still held.
+
+| | |
+|---|---|
+| `MediaReader(url, options={}, timeout_ms=10000, low_latency=True, reconnect=-1, reconnect_delay_ms=1000, loop=False, format="nv12", extra_buffers=4)` | iterate, `.read()`, `.read_packet()`, `.stop()`, `.info`, `.frames .packets .reconnects .last_error` |
+| `MediaWriter(url, codec="h264", width, height, fps=30.0, extradata=b"", format="", options={})` | `.write(bytes, pts_us, key)`, `.close()`, `.packets`, a context manager |
+| `media_io_available()` | whether this build has FFmpeg's libavformat |
+
+What may be secret in a URL is never repeated: `info["url"]` and the error
+messages show `rtsp://***@host/...` for a user and password, `?passphrase=***`
+for the values of the query, and `rtmp://host/app/***` for an RTMP stream key.
 
 ### Compressed video straight to detections
 

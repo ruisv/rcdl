@@ -410,6 +410,8 @@ def test_an_mjpeg_stream_decodes_through_the_video_decoder():
         f.write(stream)
         f.flush()
         assert sum(1 for _ in rcdl.decode_video(f.name)) == len(images)
+        # (JPEG is full-range BT.601, said or not)
+        assert {(g.yuv_range, g.yuv_matrix) for g in rcdl.decode_video(f.name)} == {("full", "bt601")}
 
 
 def test_jpeg_quality_trades_size_for_fidelity():
@@ -459,13 +461,53 @@ def _letterbox_paths(frame, size=640):
     """The same frame letterboxed three ways: RGA from the dma-buf fd, RGA from
     a host copy of the same pixels, and the CPU reference."""
     nv12 = frame.to_numpy()
+    # (a numpy copy no longer says what its stream signals: it is told, so all three convert alike)
+    studio = {"full": False, "studio": True}.get(frame.yuv_range)
     hw_fd, lb_fd, used_fd = frame.letterbox(size, size, dst_fmt="rgb888", backend="rga")
     hw_host, lb_host, used_host = rcdl.letterbox(nv12, size, size, src_fmt="nv12",
-                                                 dst_fmt="rgb888", backend="rga")
+                                                 dst_fmt="rgb888", backend="rga", studio_range=studio)
     cpu, lb_cpu, used_cpu = rcdl.letterbox(nv12, size, size, src_fmt="nv12",
-                                           dst_fmt="rgb888", backend="cpu")
+                                           dst_fmt="rgb888", backend="cpu", studio_range=studio)
     assert (used_fd, used_host, used_cpu) == ("rga", "rga", "cpu")
     return (hw_fd, lb_fd), (hw_host, lb_host), (cpu, lb_cpu)
+
+
+def test_a_decoded_frame_says_what_its_stream_signals_and_is_converted_so():
+    """The VUI's video_full_range_flag travels with the frame (VideoFrame.yuv_range), and a
+    conversion left at its default uses it: Rockchip's own sample streams are full range, and
+    expanding their levels again as studio swing clips the blacks and the whites."""
+    _, out = decode(read_stream(SAMPLE_STREAMS[0][0]), "h264", max_frames=1,
+                    collect=lambda f: (f.yuv_range, f.letterbox(320, 320, dst_fmt="rgb888")[0],
+                                       f.letterbox(320, 320, dst_fmt="rgb888", studio_range=False)[0],
+                                       f.letterbox(320, 320, dst_fmt="rgb888", studio_range=True)[0]))
+    rng, auto, full, studio = out[0]
+    assert rng == "full"
+    assert np.array_equal(auto, full) and not np.array_equal(auto, studio)
+    # (studio swing read into full-range RGB stretches: more pixels pinned at 0 and 255)
+    clipped = lambda a: int(np.count_nonzero((a == 0) | (a == 255)))  # noqa: E731
+    assert clipped(studio) > clipped(full)
+
+
+@pytest.mark.parametrize("studio_range,matrix", [(False, "bt709"), (True, "bt601"), (None, "auto")])
+def test_the_encoder_says_what_its_input_yuv_is(studio_range, matrix):
+    """VideoEncoder(studio_range=, matrix=) writes the input's YUV into the stream (the VUI), and
+    the decoder reads it back: a full-range camera's frames re-encoded stay full range."""
+    require_bindings("VideoEncoder", "VideoDecoder")
+    w, h = 640, 480
+    enc = rcdl.VideoEncoder(w, h, codec="h264", fps=30, studio_range=studio_range, matrix=matrix)
+    src = synthetic_nv12(w, h)
+    stream = b""
+    for i in range(3):
+        while not enc.feed(src, w, h, "nv12", pts_us=i * 33333):
+            stream += enc.receive(10) or b""
+        while (p := enc.receive(5)):
+            stream += p
+    while (p := enc.flush()):
+        stream += p
+    _, out = decode(stream, "h264", collect=lambda f: (f.yuv_range, f.yuv_matrix))
+    # (nothing said: MPP's own VUI, studio swing, or none)
+    want = {False: {"full"}, True: {"studio"}, None: {"studio", "auto"}}[studio_range]
+    assert len(out) == 3 and len(set(out)) == 1 and out[0][0] in want and out[0][1] == matrix, out
 
 
 def _first_frame_paths():

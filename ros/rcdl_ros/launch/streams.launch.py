@@ -7,8 +7,9 @@
 
     stream<i>: video_source --/stream<i>/image--> detector --> /stream<i>/detections
 
-`videos` lists the streams' files (one file `count` times over, when there are fewer files than
-`count`). The detectors spread over the NPU's three cores (stream i on core i % 3); each has its
+`videos` lists the streams' files or URLs (one `count` times over, when there are fewer than
+`count`): elementary streams (.h264 / .h265), container files (.mp4 / .mkv / .ts ...) or network
+streams (rtsp://, rtmp://, srt://, http://). The detectors spread over the NPU's three cores (stream i on core i % 3); each has its
 own model context. Each stream runs in a process of its own (a container holding its source and
 its detector); `separate:=true` gives every node its own. Frames are not copied either way.
 """
@@ -62,7 +63,8 @@ def generate_launch_description():
         DeclareLaunchArgument("videos", description="the streams' files (.h264 / .h265), comma-separated"),
         DeclareLaunchArgument("count", default_value="0", description="streams; 0: one for each file"),
         DeclareLaunchArgument("model", description="a detection model (.rnpu / .rknn)"),
-        DeclareLaunchArgument("fps", default_value="30.0", description="frames a second per stream; 0: as fast as it goes"),
+        DeclareLaunchArgument("fps", default_value="30.0", description="frames a second per stream; 0: as fast as it goes; "
+                              "-1: each file's own rate (a live stream URL: as it arrives)"),
         DeclareLaunchArgument("separate", default_value="false", description="one process per node"),
         DeclareLaunchArgument("extra", default_value="", description="the detectors' other parameters: k=v,k=v"),
         OpaqueFunction(function=_nodes),

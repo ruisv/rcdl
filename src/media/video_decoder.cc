@@ -762,6 +762,13 @@ struct VideoDecoder::Impl {
       }
 
       ImageView view = mpp::viewOfFrame(frame);
+      // What the stream did not say about its YUV: the configuration's, then JFIF's for MJPEG.
+      if (view.yuv_range == YuvRange::kAuto) view.yuv_range = cfg.yuv.range;
+      if (view.yuv_matrix == YuvMatrix::kAuto) view.yuv_matrix = cfg.yuv.matrix;
+      if (cfg.codec == VideoCodec::MJPEG) {
+        if (view.yuv_range == YuvRange::kAuto) view.yuv_range = YuvRange::kAsIs;
+        if (view.yuv_matrix == YuvMatrix::kAuto) view.yuv_matrix = YuvMatrix::kBt601;
+      }
       // Every slot of an external pool came from one heap, so the frame knows
       // whether RGA2 can reach it. MPP's own pool: unknown, hence false.
       if (pool_ && pool_->external) view.below4g = DmaBuf::heapBelow4G(pool_->heap);

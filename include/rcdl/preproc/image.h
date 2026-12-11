@@ -5,6 +5,7 @@
 #include <string>
 
 #include "rcdl/core/dma_buf.h"
+#include "rcdl/preproc/geometry.h"
 
 namespace rcdl {
 
@@ -70,6 +71,13 @@ struct ImageView {
   /// and the video decoder from the heap they allocated from; a foreign fd
   /// stays false unless its owner says otherwise (DmaBuf::below4G()).
   bool below4g = false;
+  /// What the buffer's source says its YUV side is: the levels and the matrix a
+  /// video decoder read from the stream (video_full_range_flag,
+  /// matrix_coefficients), full-range BT.601 for a JPEG, a camera's V4L2
+  /// quantization and encoding. kAuto: it says nothing. A conversion asked for
+  /// YuvRange / YuvMatrix kAuto (the default) uses these; see resolveYuv().
+  YuvRange yuv_range = YuvRange::kAuto;
+  YuvMatrix yuv_matrix = YuvMatrix::kAuto;
 
   int effWStride() const noexcept { return wstride > 0 ? wstride : width; }
   int effHStride() const noexcept { return hstride > 0 ? hstride : height; }
@@ -93,6 +101,15 @@ struct ImageView {
   /// Human-readable "640x640 RGB888 ws=640 hs=640 fd=7" for error messages.
   std::string describe() const;
 };
+
+/// The colour space a conversion between `dst` and `src` uses: `asked`, with a
+/// kAuto range or matrix replaced by what the YUV side (src for YUV -> RGB, dst
+/// for RGB -> YUV) says it is, and by studio swing / BT.601 when it says nothing.
+YuvColorSpace resolveYuv(YuvColorSpace asked, const ImageView& dst, const ImageView& src) noexcept;
+
+/// The names of a YuvRange / YuvMatrix: "studio", "full", "auto"; "bt601", "bt709", "auto".
+const char* yuvRangeName(YuvRange r) noexcept;
+const char* yuvMatrixName(YuvMatrix m) noexcept;
 
 /// Describe a host (CPU) buffer. Strides default to packed.
 ImageView hostView(void* data, int width, int height, PixelFormat format,

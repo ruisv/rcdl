@@ -183,6 +183,9 @@ from rcdl_py import (
     VideoDecoder,
     VideoEncoder,
     VideoFrame,
+    MediaReader,
+    MediaWriter,
+    media_io_available,
     cosine_distance,
     cosine_similarity,
     dequantize,
@@ -223,6 +226,9 @@ __all__ = [
     "VideoDecoder",
     "VideoEncoder",
     "VideoFrame",
+    "MediaReader",
+    "MediaWriter",
+    "media_io_available",
     "JpegEncoder",
     "JpegDecoder",
     "decode_video",
@@ -622,7 +628,7 @@ class Engine:
         ("rgb888"/"bgr888" — the channel order the model was built with),
         ``conf_thresh``, ``iou_thresh``, ``max_dets``, ``num_classes``,
         ``apply_sigmoid``, ``pad``, ``backend``, and for YUV sources
-        ``studio_range`` / ``matrix`` ("bt601" or "bt709", see :func:`letterbox`).
+        ``studio_range`` / ``matrix`` (default: what the frame says, see :func:`letterbox`).
         """
         return DetectionPipeline(self._e, **kwargs)
 
@@ -994,16 +1000,19 @@ def _unpack(buf: np.ndarray, w: int, h: int, wstride: int, fmt: str) -> np.ndarr
 
 
 def letterbox(img, dst_w, dst_h, src_fmt="bgr888", dst_fmt="rgb888", pad=114,
-              backend="auto", studio_range=True, matrix="bt601"):
+              backend="auto", studio_range=None, matrix="auto"):
     """Aspect-preserving letterbox. Returns (image, letterbox_geometry, backend).
 
     ``backend`` is "auto" (RGA when the hardware accepts the request, CPU
     otherwise), "rga" (raise if it cannot) or "cpu".
 
-    ``studio_range`` and ``matrix`` ("bt601" or "bt709") describe the YUV side
-    of any colour conversion the formats imply. RGA does YUV -> RGB in BT.601
-    and BT.709 limited range, and RGB -> YUV in BT.601; "auto" sends the other
-    combinations to the CPU.
+    ``studio_range`` (True: studio swing, False: full range) and ``matrix``
+    ("bt601" or "bt709") describe the YUV side of any colour conversion the
+    formats imply. Left as None / "auto" they are what the image says it is (a
+    decoded frame carries what its stream signals); a numpy buffer says nothing,
+    and is taken as studio-swing BT.601. RGA does YUV -> RGB in BT.601 and BT.709
+    limited range and BT.601 full range, and RGB -> YUV in BT.601; backend "auto"
+    sends the other combinations to the CPU.
     """
     flat, w, h = _as_buffer(img, src_fmt)
     buf, lb, used, wstride = rcdl_py.letterbox(flat, w, h, src_fmt, dst_w, dst_h, dst_fmt,
@@ -1011,7 +1020,7 @@ def letterbox(img, dst_w, dst_h, src_fmt="bgr888", dst_fmt="rgb888", pad=114,
     return _unpack(buf, dst_w, dst_h, wstride, dst_fmt), lb, used
 
 
-def cvt_color(img, src_fmt, dst_fmt, backend="auto", studio_range=True, matrix="bt601"):
+def cvt_color(img, src_fmt, dst_fmt, backend="auto", studio_range=None, matrix="auto"):
     """Colour-space conversion at the same size. Returns (image, backend).
 
     ``studio_range`` / ``matrix`` as in :func:`letterbox`.
@@ -1226,18 +1235,34 @@ def detect_faces(detector: FaceDetector, img, fmt: str = "bgr888"):
     return detector.process(flat, w, h, fmt)
 
 
+_CONTAINERS = {"mp4", "m4v", "mov", "mkv", "webm", "ts", "m2ts", "mts", "flv", "avi", "3gp"}
+
+
 def decode_video(path: str, codec: str | None = None, max_frames: int | None = None,
                  chunk_bytes: int = 1 << 16, **kwargs):
-    """Iterate decoded frames of an elementary stream file.
+    """Iterate decoded frames of a video: an elementary stream file (.h264, .h265, .mjpeg ...),
+    a file in a container (.mp4, .mkv, .ts ...) or a network stream (rtsp://, rtmp://, srt://,
+    http://); the last two go through :class:`MediaReader` (keyword arguments are its own).
 
     Yields :class:`VideoFrame` objects that still live in the VPU's dma-bufs, so
     each one is only valid until the next iteration — copy what you need with
     ``frame.to_numpy()``, or hand ``frame`` straight to
     ``DetectionPipeline.process_frame`` for the zero-copy path.
 
-    ``codec`` defaults to a guess from the file extension.
+    ``codec`` (elementary streams) defaults to a guess from the file extension.
     """
     import os
+
+    if max_frames is not None and max_frames <= 0:
+        return
+    ext = os.path.splitext(path)[1].lower().lstrip(".")
+    if "://" in path or ext in _CONTAINERS:
+        reader = MediaReader(path, **kwargs)
+        for n, f in enumerate(reader, 1):
+            yield f
+            if max_frames is not None and n >= max_frames:
+                return  # (not a frame more: a live source's next one is a frame's time away)
+        return
 
     if codec is None:
         ext = os.path.splitext(path)[1].lower().lstrip(".")

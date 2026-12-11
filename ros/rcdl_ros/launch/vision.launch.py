@@ -94,7 +94,8 @@ def generate_launch_description():
         DeclareLaunchArgument("task", default_value="detect",
                               description="detect | segment | pose | depth | track | classify | semantic | obb | face | text"),
         DeclareLaunchArgument("model", description="the task's model (.rnpu / .rknn)"),
-        DeclareLaunchArgument("video", default_value="", description="a video stream file (.h264 / .h265)"),
+        DeclareLaunchArgument("video", default_value="", description="a video file (.h264 / .h265, .mp4 / .mkv / .ts ...) "
+                              "or a stream URL (rtsp://, rtmp://, srt://, http://)"),
         DeclareLaunchArgument("camera", default_value="", description="a V4L2 device, instead of video"),
         DeclareLaunchArgument("width", default_value="1280", description="(camera) the size to ask for"),
         DeclareLaunchArgument("height", default_value="720"),

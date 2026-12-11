@@ -1,0 +1,232 @@
+diff --git a/configure b/configure
+index f5e1fbb..493603c 100755
+--- a/configure
++++ b/configure
+@@ -291,6 +291,8 @@ External library support:
+   --enable-libtls          enable LibreSSL (via libtls), needed for https support
+                            if openssl, gnutls or mbedtls is not used [no]
+   --enable-libtorch        enable Torch as one DNN backend [no]
++  --enable-librcdl         enable RCDL (Rockchip NPU and RGA): a DNN backend and the
++                           scale_rcdl and drawbox_rcdl filters [no]
+   --enable-libtwolame      enable MP2 encoding via libtwolame [no]
+   --enable-libuavs3d       enable AVS3 decoding via libuavs3d [no]
+   --enable-libv4l2         enable libv4l2/v4l-utils [no]
+@@ -2095,6 +2097,7 @@ EXTERNAL_LIBRARY_LIST="
+     libquirc
+     librabbitmq
+     librav1e
++    librcdl
+     librist
+     librsvg
+     librtmp
+@@ -3029,7 +3032,7 @@ dirac_parse_select="golomb"
+ dovi_rpudec_select="golomb"
+ dovi_rpuenc_select="golomb"
+ dnn_deps="avformat swscale threads"
+-dnn_deps_any="libtensorflow libopenvino libtorch libonnxruntime"
++dnn_deps_any="libtensorflow libopenvino libtorch libonnxruntime librcdl"
+ error_resilience_select="me_cmp"
+ evcparse_select="golomb"
+ faandct_deps="faan"
+@@ -4159,6 +4162,8 @@ deshake_opencl_filter_deps="opencl"
+ dilation_opencl_filter_deps="opencl"
+ dnn_classify_filter_select="dnn"
+ dnn_detect_filter_select="dnn"
++drawbox_rcdl_filter_deps="librcdl libdrm"
++scale_rcdl_filter_deps="librcdl libdrm"
+ dnn_processing_filter_select="dnn"
+ drawtext_filter_deps="libfreetype libharfbuzz"
+ drawtext_filter_suggest="libfontconfig libfribidi"
+@@ -7364,6 +7369,7 @@ enabled libtheora         && { check_pkg_config libtheora theoraenc theora/theor
+ enabled libtls            && require_pkg_config libtls libtls tls.h tls_configure &&
+                              { enabled gpl && ! enabled nonfree && die "ERROR: LibreSSL is incompatible with the gpl"; }
+ enabled libtorch          && check_cxxflags -std=c++17 && require_cxx libtorch torch/torch.h "torch::Tensor" -ltorch -lc10 -ltorch_cpu -lstdc++ -lpthread
++enabled librcdl           && check_cxxflags -std=c++17 && require_cxx librcdl rcdl/rcdl.h "rcdl::Engine" -lrcdl -lstdc++ -lpthread
+ enabled libtwolame        && require libtwolame twolame.h twolame_init -ltwolame &&
+                              { check_lib libtwolame twolame.h twolame_encode_buffer_float32_interleaved -ltwolame ||
+                                die "ERROR: libtwolame must be installed and version must be >= 0.3.10"; }
+diff --git a/libavfilter/Makefile b/libavfilter/Makefile
+index e00652e..ba0a307 100644
+--- a/libavfilter/Makefile
++++ b/libavfilter/Makefile
+@@ -295,6 +295,7 @@ OBJS-$(CONFIG_DISPLACE_FILTER)               += vf_displace.o framesync.o
+ OBJS-$(CONFIG_DNN_CLASSIFY_FILTER)           += vf_dnn_classify.o
+ OBJS-$(CONFIG_DNN_DETECT_FILTER)             += vf_dnn_detect.o
+ OBJS-$(CONFIG_DNN_PROCESSING_FILTER)         += vf_dnn_processing.o
++OBJS-$(CONFIG_DRAWBOX_RCDL_FILTER)           += vf_drawbox_rcdl.o rcdl_glue.o
+ OBJS-$(CONFIG_DOUBLEWEAVE_FILTER)            += vf_weave.o
+ OBJS-$(CONFIG_DRAWBOX_FILTER)                += vf_drawbox.o
+ OBJS-$(CONFIG_DRAWGRAPH_FILTER)              += f_drawgraph.o
+@@ -482,6 +483,7 @@ OBJS-$(CONFIG_SCALE_CUDA_FILTER)             += vf_scale_cuda.o scale_eval.o sca
+ OBJS-$(CONFIG_SCALE_QSV_FILTER)              += vf_vpp_qsv.o
+ OBJS-$(CONFIG_SCALE_VAAPI_FILTER)            += vf_scale_vaapi.o scale_eval.o vaapi_vpp.o
+ OBJS-$(CONFIG_SCALE_VT_FILTER)               += vf_scale_vt.o scale_eval.o
++OBJS-$(CONFIG_SCALE_RCDL_FILTER)             += vf_scale_rcdl.o rcdl_glue.o
+ OBJS-$(CONFIG_SCALE_VULKAN_FILTER)           += vf_scale_vulkan.o vulkan.o vulkan_filter.o
+ OBJS-$(CONFIG_SCALE2REF_FILTER)              += vf_scale.o scale_eval.o framesync.o
+ OBJS-$(CONFIG_SCDET_FILTER)                  += vf_scdet.o
+diff --git a/libavfilter/allfilters.c b/libavfilter/allfilters.c
+index 931ac84..f94600a 100644
+--- a/libavfilter/allfilters.c
++++ b/libavfilter/allfilters.c
+@@ -454,6 +454,8 @@ extern const FFFilter ff_vf_scale_d3d12;
+ extern const FFFilter ff_vf_scale_qsv;
+ extern const FFFilter ff_vf_scale_vaapi;
+ extern const FFFilter ff_vf_scale_vt;
++extern const FFFilter ff_vf_scale_rcdl;
++extern const FFFilter ff_vf_drawbox_rcdl;
+ extern const FFFilter ff_vf_scale_vulkan;
+ extern const FFFilter ff_vf_scale2ref;
+ extern const FFFilter ff_vf_scdet;
+diff --git a/libavfilter/dnn/Makefile b/libavfilter/dnn/Makefile
+index fe86199..5b7725b 100644
+--- a/libavfilter/dnn/Makefile
++++ b/libavfilter/dnn/Makefile
+@@ -8,6 +8,7 @@ DNN-OBJS-$(CONFIG_LIBTENSORFLOW)             += dnn/dnn_backend_tf.o
+ DNN-OBJS-$(CONFIG_LIBOPENVINO)               += dnn/dnn_backend_openvino.o
+ DNN-OBJS-$(CONFIG_LIBTORCH)                  += dnn/dnn_backend_torch.o
+ DNN-OBJS-$(CONFIG_LIBONNXRUNTIME)            += dnn/dnn_backend_onnx.o
++DNN-OBJS-$(CONFIG_LIBRCDL)                   += dnn/dnn_backend_rcdl.o rcdl_glue.o
+ DNN-OBJS-$(CONFIG_DNN_ONNX_D3D12)            += dnn/dnn_onnx_d3d12.o
+ 
+ OBJS-$(CONFIG_DNN)                           += $(DNN-OBJS-yes)
+diff --git a/libavfilter/dnn/dnn_interface.c b/libavfilter/dnn/dnn_interface.c
+index 2cf8179..05ed59a 100644
+--- a/libavfilter/dnn/dnn_interface.c
++++ b/libavfilter/dnn/dnn_interface.c
+@@ -36,6 +36,9 @@ extern const DNNModule ff_dnn_backend_torch;
+ #if CONFIG_LIBONNXRUNTIME
+ extern const DNNModule ff_dnn_backend_onnx;
+ #endif
++#if CONFIG_LIBRCDL
++extern const DNNModule ff_dnn_backend_rcdl;
++#endif
+ 
+ #define OFFSET(x) offsetof(DnnContext, x)
+ #define FLAGS AV_OPT_FLAG_FILTERING_PARAM
+@@ -88,6 +91,9 @@ static const DnnBackendInfo dnn_backend_info_list[] = {
+ #if CONFIG_LIBONNXRUNTIME
+         {offsetof(DnnContext, onnx_option), .module = &ff_dnn_backend_onnx},
+ #endif
++#if CONFIG_LIBRCDL
++        {offsetof(DnnContext, rcdl_option), .module = &ff_dnn_backend_rcdl},
++#endif
+ };
+ 
+ const DNNModule *ff_get_dnn_module(DNNBackendType backend_type, void *log_ctx)
+diff --git a/libavfilter/dnn_filter_common.c b/libavfilter/dnn_filter_common.c
+index f174119..c404b98 100644
+--- a/libavfilter/dnn_filter_common.c
++++ b/libavfilter/dnn_filter_common.c
+@@ -109,6 +109,11 @@ int ff_dnn_init(DnnContext *ctx, DNNFunctionType func_type, AVFilterContext *fil
+             av_log(filter_ctx, AV_LOG_ERROR, "could not parse model output names\n");
+             return AVERROR(EINVAL);
+         }
++    } else if (backend == DNN_RCDL) {
++        if (ctx->model_inputname || ctx->model_outputnames_string)
++            av_log(filter_ctx, AV_LOG_WARNING, "the rcdl backend reads its model's inputs and outputs itself: "
++                                               "input and output names are ignored\n");
++        ctx->nb_outputs = 1;
+     } else if (backend == DNN_ONNX) {
+         /* ONNX: input and output tensor names are optional.
+          * Multiple output names may be specified separated by '&'. */
+diff --git a/libavfilter/dnn_interface.h b/libavfilter/dnn_interface.h
+index 29ba287..b8c8e43 100644
+--- a/libavfilter/dnn_interface.h
++++ b/libavfilter/dnn_interface.h
+@@ -36,7 +36,8 @@ typedef enum {
+     DNN_TF = 1,
+     DNN_OV = 1 << 1,
+     DNN_TH = 1 << 2,
+-    DNN_ONNX = 1 << 3
++    DNN_ONNX = 1 << 3,
++    DNN_RCDL = 1 << 4
+ } DNNBackendType;
+ 
+ typedef enum {DNN_FLOAT = 1, DNN_UINT8 = 4} DNNDataType;
+@@ -145,6 +146,15 @@ typedef struct ONNXOptions {
+ } ONNXOptions;
+ #endif
+ 
++#if CONFIG_LIBRCDL
++typedef struct RCDLOptions {
++    const AVClass *clazz;
++    float score;
++    float iou;
++    int npu_core;
++} RCDLOptions;
++#endif
++
+ typedef struct DNNModule DNNModule;
+ 
+ typedef struct DnnContext {
+@@ -184,6 +194,9 @@ typedef struct DnnContext {
+ #if CONFIG_LIBONNXRUNTIME
+     ONNXOptions onnx_option;
+ #endif
++#if CONFIG_LIBRCDL
++    RCDLOptions rcdl_option;
++#endif
+ } DnnContext;
+ 
+ // Stores pointers to functions for loading, executing, freeing DNN models for one of the backends.
+diff --git a/libavfilter/vf_dnn_detect.c b/libavfilter/vf_dnn_detect.c
+index 99dca85..417a62e 100644
+--- a/libavfilter/vf_dnn_detect.c
++++ b/libavfilter/vf_dnn_detect.c
+@@ -74,6 +74,9 @@ static const AVOption dnn_detect_options[] = {
+ #endif
+ #if (CONFIG_LIBONNXRUNTIME == 1)
+     { "onnx",        "ONNX Runtime backend flag",  0,                        AV_OPT_TYPE_CONST,     { .i64 = DNN_ONNX },  0, 0, FLAGS, .unit = "backend" },
++#endif
++#if (CONFIG_LIBRCDL == 1)
++    { "rcdl",        "RCDL (Rockchip NPU) backend flag", 0,                  AV_OPT_TYPE_CONST,     { .i64 = DNN_RCDL },  0, 0, FLAGS, .unit = "backend" },
+ #endif
+     { "confidence",  "threshold of confidence",    OFFSET2(confidence),      AV_OPT_TYPE_FLOAT,     { .dbl = 0.5 },  0, 1, FLAGS},
+     { "labels",      "path to labels file",        OFFSET2(labels_filename), AV_OPT_TYPE_STRING,    { .str = NULL }, 0, 0, FLAGS },
+@@ -89,7 +92,7 @@ static const AVOption dnn_detect_options[] = {
+     { NULL }
+ };
+ 
+-AVFILTER_DNN_DEFINE_CLASS(dnn_detect, DNN_TF | DNN_OV | DNN_ONNX);
++AVFILTER_DNN_DEFINE_CLASS(dnn_detect, DNN_TF | DNN_OV | DNN_ONNX | DNN_RCDL);
+ 
+ static inline float sigmoid(float x) {
+     return 1.f / (1.f + exp(-x));
+@@ -729,6 +732,7 @@ static int dnn_detect_post_proc(AVFrame *frame, DNNData *output, uint32_t nb, AV
+     case DNN_TF:
+         return dnn_detect_post_proc_tf(frame, output, filter_ctx);
+     case DNN_ONNX:
++    case DNN_RCDL:
+         return dnn_detect_post_proc_anchored(frame, output, nb, filter_ctx);
+     default:
+         avpriv_report_missing_feature(filter_ctx, "Current dnn backend does not support detect filter\n");
+@@ -816,6 +820,7 @@ static int check_output_nb(DnnDetectContext *ctx, DNNBackendType backend_type, i
+     case DNN_OV:
+         return 0;
+     case DNN_ONNX:
++    case DNN_RCDL:
+         return 0;
+     default:
+         avpriv_report_missing_feature(ctx, "Dnn detect filter does not support current backend\n");
+@@ -865,6 +870,9 @@ static const enum AVPixelFormat pix_fmts[] = {
+     AV_PIX_FMT_YUV420P, AV_PIX_FMT_YUV422P,
+     AV_PIX_FMT_YUV444P, AV_PIX_FMT_YUV410P, AV_PIX_FMT_YUV411P,
+     AV_PIX_FMT_NV12,
++#if CONFIG_LIBRCDL
++    AV_PIX_FMT_DRM_PRIME,  // (rcdl: the decoder's dma-buf, straight into the NPU's input)
++#endif
+     AV_PIX_FMT_NONE
+ };
+ 
+@@ -975,6 +983,10 @@ static int config_input(AVFilterLink *inlink)
+     DNNData model_input = { 0 };
+     int ret, width_idx, height_idx;
+ 
++    if (inlink->format == AV_PIX_FMT_DRM_PRIME && ctx->dnnctx.backend_type != DNN_RCDL) {
++        av_log(ctx, AV_LOG_ERROR, "DRM_PRIME frames need dnn_backend=rcdl (or hwdownload first)\n");
++        return AVERROR(EINVAL);
++    }
+     ret = ff_dnn_get_input(&ctx->dnnctx, &model_input);
+     if (ret != 0) {
+         av_log(ctx, AV_LOG_ERROR, "could not get input from the model\n");

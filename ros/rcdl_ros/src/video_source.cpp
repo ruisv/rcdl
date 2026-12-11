@@ -1,14 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// rcdl_ros::VideoSource: a video elementary stream (a .h264 / .h265 file),
-// decoded by the board's hardware decoder, as frames on `image`. The frames
-// are the decoder's own NV12 buffers: nothing is copied.
+// rcdl_ros::VideoSource: a video — an elementary stream (a .h264 / .h265 file),
+// a file in a container (.mp4, .mkv, .ts ...) or a network stream (rtsp://,
+// rtmp://, srt://, http://) — decoded by the board's hardware decoder, as frames
+// on `image`. The frames are the decoder's own NV12 buffers: nothing is copied.
+// Containers and network streams are read by FFmpeg's libavformat (when RCDL
+// was built with it); the pixels never pass through FFmpeg.
 //
 // Parameters:
-//   path (string)        the stream's file (Annex-B H.264 / H.265, or what the extension says)
-//   codec (string, "")   h264 | h265 | vp9 | av1 | mjpeg; empty: by the file's extension
-//   fps (double, 30.0)   frames a second to publish at; 0: as fast as they decode
-//   loop (bool, true)    start over at the end of the file
+//   path (string)        the file, or the stream's URL
+//   codec (string, "")   an elementary stream's: h264 | h265 | vp9 | av1 | mjpeg; empty: by the file's extension
+//   fps (double, -1)     frames a second to publish at; 0: as fast as they decode; < 0: the stream's own
+//                        rate (30 for an elementary stream, which carries none). A live source publishes
+//                        each frame as it arrives.
+//   loop (bool, true)    start over at the end of the file (a live source is reconnected when it drops)
 //   frame_id (string, "camera")
 //   max_held (int, 4)    frames one subscriber in another process may hold at once
 //   wait_for_subscribers (bool, true)  decode only while somebody listens
@@ -21,6 +26,7 @@
 #include <mutex>
 #include <chrono>
 #include <cstdio>
+#include <memory>
 #include <thread>
 #include <vector>
 
@@ -32,12 +38,28 @@
 
 namespace rcdl_ros {
 
+namespace {
+// Runs its function when the scope ends, by return or by exception.
+template <class F>
+struct AtExit {
+  F f;
+  ~AtExit() {
+    try {
+      f();
+    } catch (...) {
+    }
+  }
+};
+template <class F>
+AtExit(F) -> AtExit<F>;
+}  // namespace
+
 class VideoSource : public ManagedNode {
  public:
   explicit VideoSource(const rclcpp::NodeOptions& options) : ManagedNode("video_source", options) {
     declare_parameter<std::string>("path", "");
     declare_parameter<std::string>("codec", "");
-    declare_parameter<double>("fps", 30.0);
+    declare_parameter<double>("fps", -1.0);
     declare_parameter<bool>("loop", true);
     declare_parameter<std::string>("frame_id", "camera");
     declare_parameter<bool>("wait_for_subscribers", true);
@@ -58,18 +80,31 @@ class VideoSource : public ManagedNode {
     exit_ = get_parameter("exit_at_end").as_bool();
     rcdl_transport::FramePublisher::Options po;
     po.max_held = std::size_t(std::max<int64_t>(1, get_parameter("max_held").as_int()));
-    if (path_.empty()) throw std::runtime_error("video_source: set the parameter `path` to a video stream file");
+    if (path_.empty()) throw std::runtime_error("video_source: set the parameter `path` to a video file or stream URL");
     cfg_ = rcdl::VideoDecConfig();
-    if (!codec.empty()) {
+    // Through libavformat: a URL, or a file whose extension names no elementary stream.
+    network_ = path_.find("://") != std::string::npos;
+    media_ = network_ || (codec.empty() && !rcdl::codecFromExtension(path_, &cfg_.codec) && rcdl::mediaIoAvailable());
+    if (media_) {
+      if (!rcdl::mediaIoAvailable())
+        throw std::runtime_error("video_source: a stream URL needs FFmpeg's libavformat, which this build of RCDL lacks");
+      if (!network_) {
+        std::FILE* fp = std::fopen(path_.c_str(), "rb");
+        if (!fp) throw std::runtime_error("video_source: cannot open " + path_);
+        std::fclose(fp);
+      }
+    } else if (!codec.empty()) {
       if (!rcdl::codecFromExtension("x." + codec, &cfg_.codec))
         throw std::runtime_error("video_source: unknown codec " + codec);
     } else if (!rcdl::codecFromExtension(path_, &cfg_.codec)) {
       throw std::runtime_error("video_source: cannot tell the codec from " + path_ + ": set `codec`");
     }
-    if (std::FILE* fp = std::fopen(path_.c_str(), "rb")) {
-      std::fclose(fp);
-    } else {
-      throw std::runtime_error("video_source: cannot open " + path_);
+    if (!media_) {
+      if (std::FILE* fp = std::fopen(path_.c_str(), "rb")) {
+        std::fclose(fp);
+      } else {
+        throw std::runtime_error("video_source: cannot open " + path_);
+      }
     }
     // Buffers beyond what the decoder needs: those the subscribers hold while it goes on.
     cfg_.extra_buffers = int(po.max_held) * 2 + 4;
@@ -87,6 +122,10 @@ class VideoSource : public ManagedNode {
   }
   void stopThread() {
     stop_ = true;
+    {
+      std::lock_guard<std::mutex> g(reader_mu_);
+      if (reader_ != nullptr) reader_->stop();  // (a read waiting on a live source returns)
+    }
     if (thread_.joinable()) thread_.join();
   }
 
@@ -100,8 +139,11 @@ class VideoSource : public ManagedNode {
     sched_setaffinity(0, sizeof all, &all);
     try {
       do {
-        play();
-      } while (loop_ && !stop_ && rclcpp::ok());
+        if (media_)
+          playMedia();
+        else
+          play();
+      } while (loop_ && !media_ && !stop_ && rclcpp::ok());
     } catch (const std::exception& e) {
       RCLCPP_ERROR(get_logger(), "%s", e.what());
     }
@@ -114,7 +156,11 @@ class VideoSource : public ManagedNode {
   void play() {
     std::FILE* fp = std::fopen(path_.c_str(), "rb");
     if (!fp) throw std::runtime_error("video_source: cannot open " + path_);
+    AtExit close_file{[fp] { std::fclose(fp); }};
     rcdl::VideoDecoder dec(cfg_);
+    // The decoder goes at the end, and with it the buffers its frames are in: not while
+    // somebody still holds one (see releaseFrames()). On every way out, an exception's too.
+    AtExit release{[this] { releaseFrames(); }};
     std::vector<std::uint8_t> buf(256 * 1024);
     std::size_t len = 0, fed = 0, pass = 0;
     bool eof = false;
@@ -159,26 +205,97 @@ class VideoSource : public ManagedNode {
         }
       }
       if (!have) continue;
-      if (fps_ > 0) {
-        std::this_thread::sleep_until(next);
-        next += std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(1.0 / fps_));
-        const auto now = std::chrono::steady_clock::now();
-        if (next < now) next = now;  // (behind: do not burst to catch up)
-      }
+      pace(next, fps_ < 0 ? 30.0 : fps_);
       std_msgs::msg::Header hd;
       hd.stamp = this->now();
       hd.frame_id = frame_id_;
       pub_->publish(counted(hd, std::move(frame)));
       ++count_;
     }
-    std::fclose(fp);
-    // The decoder goes next, and with it the buffers its frames are in: not while somebody
-    // still holds one. Subscribers give a frame back within a frame's time or so; what the
-    // publisher keeps for one that does not (it is shutting down too, or stuck) is let go.
+  }
+
+  // Before a decoder goes: the frames out of it back. Subscribers give a frame back within a
+  // frame's time or so; what the publisher keeps for one that does not (it is shutting down
+  // too, or stuck) is let go.
+  void releaseFrames() {
     if (!drained(stop_ || !rclcpp::ok() ? 300 : 1000)) {
       pub_->forget();
       drained(300);
     }
+  }
+
+  void pace(std::chrono::steady_clock::time_point& next, double fps) {
+    if (fps <= 0) return;
+    std::this_thread::sleep_until(next);
+    next += std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(1.0 / fps));
+    const auto now = std::chrono::steady_clock::now();
+    if (next < now) next = now;  // (behind: do not burst to catch up)
+  }
+
+  // A container file or a network stream, through MediaReader. A file loops in the reader
+  // (seeking back); a live source is reconnected by it when it drops, and opened again here
+  // until it answers.
+  void playMedia() {
+    rcdl::MediaReaderConfig mc;
+    mc.decoder = cfg_;
+    mc.loop = loop_;
+    mc.interrupt = [this] { return stop_.load() || !rclcpp::ok(); };  // (an open in progress gives up)
+    std::unique_ptr<rcdl::MediaReader> reader;
+    while (!reader) {
+      try {
+        reader = std::make_unique<rcdl::MediaReader>(path_, mc);
+      } catch (const rcdl::Error& e) {
+        if (stop_ || !rclcpp::ok()) return;
+        if (!network_) throw;
+        RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 10000, "%s; trying again", e.what());
+        for (int i = 0; i < 20 && !stop_ && rclcpp::ok(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        if (stop_ || !rclcpp::ok()) return;
+      }
+    }
+    {
+      std::lock_guard<std::mutex> g(reader_mu_);
+      reader_ = reader.get();
+      if (stop_) reader_->stop();
+    }
+    // On every way out, an exception's too: stopThread() no longer sees this reader, and the
+    // frames out of its decoder come back before it goes (declared after `reader`: runs first).
+    AtExit release{[this] {
+      {
+        std::lock_guard<std::mutex> g(reader_mu_);
+        reader_ = nullptr;
+      }
+      releaseFrames();
+    }};
+    const rcdl::MediaInfo& info = reader->info();
+    const bool live = info.live;
+    RCLCPP_INFO(get_logger(), "%s: %s, %s %dx%d, %.2f fps%s", info.url.c_str(), info.container.c_str(),
+                rcdl::codecName(info.codec), info.width, info.height, info.fps, live ? ", live" : "");
+    const double fps = live ? 0.0 : fps_ >= 0 ? fps_ : info.fps > 0 ? info.fps : 30.0;
+    auto next = std::chrono::steady_clock::now();
+    while (!stop_ && rclcpp::ok()) {
+      const bool idle = wait_ && pub_->subscribers() == 0;
+      if (idle && !live) {  // (a file waits where it is)
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        next = std::chrono::steady_clock::now();
+        continue;
+      }
+      rcdl::VideoFrame frame;
+      if (!reader->read(frame)) break;
+      // A live source is read on while nobody listens: its decoder keeps its reference frames,
+      // and the camera its connection.
+      if (idle) continue;
+      pace(next, fps);
+      std_msgs::msg::Header hd;
+      hd.stamp = this->now();
+      hd.frame_id = frame_id_;
+      pub_->publish(counted(hd, std::move(frame)));
+      ++count_;
+    }
+    if (!stop_ && !reader->lastError().empty() && reader->lastError() != "end of stream")
+      RCLCPP_WARN(get_logger(), "%s: %s", info.url.c_str(), reader->lastError().c_str());
+    if (reader->reconnects() > 0)
+      RCLCPP_INFO(get_logger(), "%s: reconnected %llu times", info.url.c_str(),
+                  static_cast<unsigned long long>(reader->reconnects()));
   }
 
   // A decoder's frame as a published frame, counted until its last holder lets go of it.
@@ -214,8 +331,10 @@ class VideoSource : public ManagedNode {
   std::shared_ptr<Out> out_ = std::make_shared<Out>();
 
   std::string path_, frame_id_;
-  double fps_ = 30.0;
-  bool loop_ = true, wait_ = true, exit_ = false;
+  double fps_ = -1.0;
+  bool loop_ = true, wait_ = true, exit_ = false, media_ = false, network_ = false;
+  std::mutex reader_mu_;
+  rcdl::MediaReader* reader_ = nullptr;  // (the one playing, for stopThread())
   rcdl::VideoDecConfig cfg_;
   std::unique_ptr<rcdl_transport::FramePublisher> pub_;
   std::atomic<bool> stop_{false};

@@ -160,14 +160,24 @@ ros2 launch rcdl_ros voice.launch.py models:=models llm:=qwen3.5-0.8b-w8
 
 ### `video_source`（`rcdl_ros::VideoSource`）
 
-视频基本码流文件经硬件解码器。在 `image` 上发布帧：解码器自己的 NV12 缓冲。
+视频经硬件解码器：基本码流文件、容器文件（MP4、MKV、MPEG-TS、MOV 等）或网络流（IP 相机的
+`rtsp://`，以及 `rtmp://`、`srt://`、`http://` 等）。在 `image` 上发布帧：解码器自己的 NV12
+缓冲，每帧带着码流标明的颜色信息（全范围还是 studio swing、BT.601 还是 BT.709），下游节点按它转换。
+容器和网络流由 FFmpeg 的 libavformat 读取，像素不经过 FFmpeg。
+
+```bash
+ros2 run rcdl_ros video_source --ros-args -p path:="rtsp://user:password@camera/stream"
+```
+
+直播流到一帧发一帧，低延迟读取（RTSP 走 TCP），断开后自动重连；相机没响应时节点会一直重试。
+RTSP 地址里的密码不会写进日志。
 
 | 参数 | 默认值 | |
 |---|---|---|
-| `path` | | 码流文件：Annex-B 的 H.264 / H.265，或 VP9、AV1、MJPEG |
-| `codec` | `""` | `h264`、`h265`、`vp9`、`av1`、`mjpeg`；留空则按文件扩展名判断 |
-| `fps` | 30.0 | 每秒帧数；0 表示订阅者能接多快就解多快 |
-| `loop` | true | 到文件末尾后从头再来 |
+| `path` | | 文件，或流的地址 |
+| `codec` | `""` | 基本码流用：`h264`、`h265`、`vp9`、`av1`、`mjpeg`；留空则按文件扩展名判断 |
+| `fps` | -1 | 每秒帧数；0 表示订阅者能接多快就解多快；-1 按文件自身的帧率（基本码流不带帧率，按 30）。直播流：到一帧发一帧 |
+| `loop` | true | 文件到末尾后从头再来 |
 | `exit_at_end` | false | `loop` 关闭时：最后一帧之后结束进程 |
 | `wait_for_subscribers` | true | 只在有人订阅时解码 |
 | `max_held` | 4 | 另一个进程里的一个订阅者同时最多持有几帧 |
@@ -373,6 +383,7 @@ ros2 launch rcdl_ros voice.launch.py models:=models llm:=qwen3.5-0.8b-w8
 V4L2 相机（USB、经 ISP 的 MIPI、HDMI 输入）在 `image` 上发布帧。相机自己的采集缓冲就是帧：每个缓冲导出为 dma-buf
 交给订阅者，最后一个订阅者放手时还给驱动。NV12、NV21、BGR、RGB、灰度都不拷贝。MJPEG（多数 USB 相机 1080p 下给的格式）
 由板上的 JPEG 解码器解进 dma-buf；YUYV 由 CPU 转成 NV12（一次拷贝）。帧的时间戳是驱动记录的采集时刻。
+YUV 帧带着驱动给出的范围和矩阵（格式里的 quantization 和 Y'CbCr 编码），下游节点按它转换。
 
 | 参数 | 默认值 | |
 |---|---|---|

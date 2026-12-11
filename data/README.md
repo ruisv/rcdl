@@ -125,6 +125,12 @@ RF-DETR-Seg Nano's rows for the five queries that pass 0.5 on
 `images/bus.jpg` stretched to 312 x 312 by OpenCV, its 78 x 78 mask logits
 among them.
 
+## coco_labels.txt
+
+The 80 COCO classes of RCDL's detection models, in index order, one a line
+(`rcdl.coco_class_name()`): the labels file of FFmpeg's `dnn_detect` filter
+(`ffmpeg/README.md`).
+
 ## pp_doclayout_plus_l_labels.txt
 
 PP-DocLayout_plus-L's 20 layout classes in index order, from its published

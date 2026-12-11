@@ -184,10 +184,10 @@ int main(int argc, char** argv) {
     rcdl::Engine engine(model_path);
     rcdl::PipelineConfig pcfg;
     pcfg.detect.conf_thresh = pcfg.ltrb.conf_thresh = conf;
-    // The source is decoder NV12, i.e. studio-swing levels; the default
-    // kStudioToFull is what expands them to the range the model was calibrated
-    // on. Leaving it kAsIs costs accuracy silently.
-    pcfg.yuv_range = rcdl::YuvRange::kStudioToFull;
+    // The source is decoder NV12. Its levels (studio swing, or full range as
+    // many cameras send) and matrix travel with each frame, and the default
+    // YuvRange::kAuto / YuvMatrix::kAuto convert by them; forcing one costs
+    // accuracy silently on a stream that is the other.
     rcdl::DetectionPipeline pipe(engine, pcfg);
     const rcdl::PipelineConfig& rcfg = pipe.config();
 

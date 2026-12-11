@@ -238,6 +238,21 @@ class Camera : public ManagedNode {
       pixfmt_ = f.fmt.pix.pixelformat;
       bpl_ = int(f.fmt.pix.bytesperline);
     }
+    {
+      // What the driver says of a YUV format's levels and matrix; its DEFAULTs resolved the
+      // kernel's way (limited range unless the colour space is JPEG's; BT.709 for Rec. 709).
+      const std::uint32_t cs = dev_->mplane ? f.fmt.pix_mp.colorspace : f.fmt.pix.colorspace;
+      std::uint32_t q = dev_->mplane ? f.fmt.pix_mp.quantization : f.fmt.pix.quantization;
+      std::uint32_t enc = dev_->mplane ? f.fmt.pix_mp.ycbcr_enc : f.fmt.pix.ycbcr_enc;
+      if (q == V4L2_QUANTIZATION_DEFAULT) q = V4L2_MAP_QUANTIZATION_DEFAULT(false, cs, enc);
+      if (enc == V4L2_YCBCR_ENC_DEFAULT) enc = V4L2_MAP_YCBCR_ENC_DEFAULT(cs);
+      yuv_range_ = cs == V4L2_COLORSPACE_DEFAULT && q == V4L2_QUANTIZATION_LIM_RANGE ? rcdl::YuvRange::kAuto
+                   : q == V4L2_QUANTIZATION_FULL_RANGE                               ? rcdl::YuvRange::kAsIs
+                                                                                     : rcdl::YuvRange::kStudioToFull;
+      yuv_matrix_ = enc == V4L2_YCBCR_ENC_709 ? rcdl::YuvMatrix::kBt709
+                    : cs == V4L2_COLORSPACE_DEFAULT ? rcdl::YuvMatrix::kAuto
+                                                    : rcdl::YuvMatrix::kBt601;
+    }
     for (const Wanted& w : kFormats)
       if (w.pixfmt == pixfmt_) pixel_ = w.format;
     if (pixfmt_ != V4L2_PIX_FMT_MJPEG && pixfmt_ != V4L2_PIX_FMT_YUYV && pixel_ == rcdl::PixelFormat::Unknown)
@@ -382,6 +397,8 @@ class Camera : public ManagedNode {
         v.wstride = bpp > 0 ? bpl_ / bpp : bpl_;
         v.hstride = height_;
         v.size = buf.length;
+        v.yuv_range = yuv_range_;
+        v.yuv_matrix = yuv_matrix_;
         // The frame keeps the device and the buffer; letting go of it gives the buffer back to the driver.
         std::shared_ptr<Device> dev = dev_;
         auto keep = std::shared_ptr<rcdl::DmaBuf>(buf.dmabuf.get(), [dev, index, hold = buf.dmabuf](rcdl::DmaBuf*) {
@@ -453,7 +470,7 @@ class Camera : public ManagedNode {
     }
     img->syncEnd(false, true);
     dev_->queue(index);
-    return rcdl_transport::FramePool::frame(hd, std::move(img));
+    return rcdl_transport::FramePool::frame(hd, std::move(img), rcdl::YuvColorSpace(yuv_range_, yuv_matrix_));
   }
 
   std::string path_, format_, frame_id_;
@@ -462,6 +479,8 @@ class Camera : public ManagedNode {
   bool wait_ = true, zero_copy_ = false;
   std::uint32_t pixfmt_ = 0;
   rcdl::PixelFormat pixel_ = rcdl::PixelFormat::Unknown;  // the frames' (Unknown: converted)
+  rcdl::YuvRange yuv_range_ = rcdl::YuvRange::kAuto;      // (what the driver says of them)
+  rcdl::YuvMatrix yuv_matrix_ = rcdl::YuvMatrix::kAuto;
   std::shared_ptr<Device> dev_;
   std::unique_ptr<rcdl::JpegDecoder> jpeg_;
   std::shared_ptr<rcdl_transport::FramePool> pool_;

@@ -22,13 +22,19 @@ namespace rcdl {
 ///
 /// GRAY8 counts as the YUV side: it is a luma plane (RK_FORMAT_YCbCr_400).
 /// Handing the NPU an unexpanded studio-swing frame costs the model ~14% of its
-/// contrast against calibration, which is why kStudioToFull is the default.
+/// contrast against calibration, and expanding a full-range one again clips its
+/// blacks and whites: which is why the default, kAuto, is what the image says.
 ///
 /// The levels are only half of what a YUV buffer needs to say; the colour
 /// matrix is the other half — see YuvMatrix and YuvColorSpace below.
 enum class YuvRange {
   kAsIs,          ///< the YUV side is full-range: colour matrix only, no level shift
   kStudioToFull,  ///< the YUV side is studio-swing: expand coming out, compress going in
+  /// What the YUV side says it is (ImageView::yuv_range: a decoder reads the
+  /// stream's video_full_range_flag; a JPEG is full-range); studio swing when it
+  /// says nothing. The default: a full-range camera stream converted as studio
+  /// swing loses its blacks and whites to clipping.
+  kAuto,
 };
 
 /// The colour matrix of the YUV side: which weights of R, G and B its Y, Cb and
@@ -40,21 +46,27 @@ enum class YuvRange {
 enum class YuvMatrix {
   kBt601,  ///< SD video, JPEG/JFIF, and what cv::cvtColor's YUV codes assume
   kBt709,  ///< HD video: H.264 / H.265 at 720p and above normally signal this
+  /// What the YUV side says (ImageView::yuv_matrix: the stream's
+  /// matrix_coefficients); BT.601 when it says nothing. The default.
+  kAuto,
 };
 
 /// Everything a conversion needs to know about its YUV side: levels and matrix.
 ///
+/// Default-constructed it is {kAuto, kAuto}: whatever the frame says its YUV is,
+/// studio-swing BT.601 when it says nothing (a buffer of the caller's own, a
+/// stream without colour signalling: the behaviour before frames said anything).
 /// Implicitly constructible from a bare YuvRange, which means BT.601 — so a call
 /// written as `letterbox(dst, src, pad, backend, YuvRange::kAsIs)` keeps both
-/// compiling and its meaning.
+/// compiling and its meaning, and overrides what the frame says.
 ///
 /// Not every combination runs on RGA: the hardware converts YUV -> RGB in
 /// BT.601 limited / full and BT.709 limited, and RGB -> YUV in BT.601 only.
 /// rgaCanHandle() says no to the rest, so PreprocBackend::Auto routes them to
 /// the CPU path, which implements all four in both directions.
 struct YuvColorSpace {
-  YuvRange range = YuvRange::kStudioToFull;
-  YuvMatrix matrix = YuvMatrix::kBt601;
+  YuvRange range = YuvRange::kAuto;
+  YuvMatrix matrix = YuvMatrix::kAuto;
 
   constexpr YuvColorSpace() noexcept = default;
   constexpr YuvColorSpace(YuvRange r, YuvMatrix m = YuvMatrix::kBt601) noexcept  // NOLINT: implicit

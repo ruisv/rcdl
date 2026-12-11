@@ -145,7 +145,7 @@ void PromptableSegmenter::setImage(const ImageView& src, PreprocBackend backend)
     RCDL_REQUIRE(stage_.valid(), "setImage: could not allocate the encoder canvas");
   }
   const ImageView dst = stage_.view();
-  lb_ = rcdl::letterbox(dst, src, cfg_.pad, backend, YuvRange::kStudioToFull, &last_backend_);
+  lb_ = rcdl::letterbox(dst, src, cfg_.pad, backend, YuvColorSpace(), &last_backend_);
 
   stage_.syncStart(/*read=*/true, /*write=*/false);
   input_.resize(static_cast<std::size_t>(in_w_) * in_h_ * 3);

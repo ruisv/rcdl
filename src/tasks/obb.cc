@@ -180,8 +180,9 @@ std::vector<int> rotatedNms(const std::vector<ObbDetection>& dets, float iou_thr
                             int max_dets) {
   std::vector<int> order(dets.size());
   std::iota(order.begin(), order.end(), 0);
-  std::sort(order.begin(), order.end(), [&](int a, int b) {
-    return dets[static_cast<std::size_t>(a)].score > dets[static_cast<std::size_t>(b)].score;
+  std::sort(order.begin(), order.end(), [&](int a, int b) {  // (ties: the earlier candidate; see nms())
+    const float sa = dets[static_cast<std::size_t>(a)].score, sb = dets[static_cast<std::size_t>(b)].score;
+    return sa > sb || (sa == sb && a < b);
   });
 
   std::vector<int> keep;

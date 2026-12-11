@@ -65,7 +65,7 @@ class ModelInput {
       : engine_(engine), input_(rcdl::engineInputView(engine, 0, format)), pad_(pad) {}
   /// Letterbox `src` into the input and run the model. The geometry, for the decoder.
   const rcdl::LetterboxInfo& run(const rcdl::ImageView& src) {
-    lb_ = rcdl::letterbox(input_, src, pad_, rcdl::PreprocBackend::Auto, rcdl::YuvRange::kStudioToFull);
+    lb_ = rcdl::letterbox(input_, src, pad_, rcdl::PreprocBackend::Auto, rcdl::YuvColorSpace());
     engine_.infer();
     return lb_;
   }
@@ -87,7 +87,7 @@ class StretchInput {
       : engine_(engine), input_(rcdl::engineInputView(engine, index, format)) {}
   /// Resize `src` into the input (and run the model, with `infer`).
   void run(const rcdl::ImageView& src, bool infer = true) {
-    rcdl::resize(input_, src, rcdl::PreprocBackend::Auto, rcdl::YuvRange::kStudioToFull);
+    rcdl::resize(input_, src, rcdl::PreprocBackend::Auto, rcdl::YuvColorSpace());
     if (infer) engine_.infer();
   }
   int width() const { return input_.width; }

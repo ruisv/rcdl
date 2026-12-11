@@ -1103,9 +1103,20 @@ def test_depth_takes_a_frame_that_has_only_its_dma_buf(rcdl, depth_model):
     assert frame is not None and frame.fd >= 0
     est = rcdl.DepthEstimator(rcdl.Engine(depth_model)._e)
     a = np.array(est.process_frame(frame).data)
+    assert a.shape == (frame.height, frame.width) and np.isfinite(a).all() and a.max() > a.min()
+    # The same as from host memory, the colour told alike (a JPEG is full-range BT.601; a numpy
+    # copy says nothing of itself, and is taken as studio swing unless told).
+    assert frame.yuv_range == "full"
     host = np.ascontiguousarray(frame.to_numpy(True)).reshape(-1)
-    b = np.array(est.process(host, frame.width, frame.height, "nv12", frame.width_stride, frame.height_stride).data)
-    assert a.shape == (frame.height, frame.width) and np.array_equal(a, b)
+    args = (host, frame.width, frame.height, "nv12", frame.width_stride, frame.height_stride)
+    b = np.array(est.process(*args, studio_range=False).data)
+    assert np.array_equal(a, b)
+    assert not np.array_equal(a, np.array(est.process(*args).data))
+    fd_cpu = frame.letterbox(308, 308, dst_fmt="rgb888", backend="cpu")[0]
+    host = frame.to_numpy()
+    host_cpu = rcdl.letterbox(host, 308, 308, src_fmt="nv12", dst_fmt="rgb888", backend="cpu",
+                              studio_range=False)[0]
+    assert np.array_equal(fd_cpu, host_cpu)
 
 
 def test_depth_puts_the_ground_near_and_the_sky_far(rcdl, depth_model):

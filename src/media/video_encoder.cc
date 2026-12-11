@@ -228,6 +228,15 @@ struct VideoEncoder::Impl {
     setCfg(enc_cfg, "prep:hor_stride", hor_stride);
     setCfg(enc_cfg, "prep:ver_stride", ver_stride);
     setCfg(enc_cfg, "prep:format", static_cast<int>(fmt));
+    // The input's YUV, in the stream's VUI (best-effort: an MPP without the keys writes none).
+    if (cfg.yuv.range != YuvRange::kAuto)
+      setCfgOptional(enc_cfg, "prep:range", cfg.yuv.range == YuvRange::kAsIs ? MPP_FRAME_RANGE_JPEG : MPP_FRAME_RANGE_MPEG);
+    if (cfg.yuv.matrix != YuvMatrix::kAuto) {
+      const bool hd = cfg.yuv.matrix == YuvMatrix::kBt709;
+      setCfgOptional(enc_cfg, "prep:colorspace", hd ? MPP_FRAME_SPC_BT709 : MPP_FRAME_SPC_SMPTE170M);
+      setCfgOptional(enc_cfg, "prep:colorprim", hd ? MPP_FRAME_PRI_BT709 : MPP_FRAME_PRI_SMPTE170M);
+      setCfgOptional(enc_cfg, "prep:colortrc", hd ? MPP_FRAME_TRC_BT709 : MPP_FRAME_TRC_SMPTE170M);
+    }
 
     const int fps = cfg.fps > 0 ? cfg.fps : 30;
     const int gop = cfg.gop > 0 ? cfg.gop : fps * 2;

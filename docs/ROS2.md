@@ -181,15 +181,27 @@ container, or run the executable of the same name.
 
 ### `video_source` (`rcdl_ros::VideoSource`)
 
-A video elementary stream file through the hardware decoder. Publishes frames on `image`: the
-decoder's own NV12 buffers.
+A video through the hardware decoder: an elementary stream file, a file in a container (MP4,
+MKV, MPEG-TS, MOV ...) or a network stream (an IP camera's `rtsp://`, `rtmp://`, `srt://`,
+`http://` ...). Publishes frames on `image`: the decoder's own NV12 buffers, each saying what
+its stream signals of its colours (full range or studio swing, BT.601 or BT.709), which the
+nodes downstream convert by. Containers and streams are read by FFmpeg's libavformat; the
+pixels never pass through FFmpeg.
+
+```bash
+ros2 run rcdl_ros video_source --ros-args -p path:="rtsp://user:password@camera/stream"
+```
+
+A live stream is published frame by frame as it arrives, read with low latency (RTSP over TCP),
+and opened again when it drops; the node keeps trying until the camera answers. The password in
+an RTSP URL is not logged.
 
 | parameter | default | |
 |---|---|---|
-| `path` | | the stream's file: Annex-B H.264 / H.265, or VP9, AV1, MJPEG |
-| `codec` | `""` | `h264`, `h265`, `vp9`, `av1`, `mjpeg`; empty: by the file's extension |
-| `fps` | 30.0 | frames a second; 0 decodes as fast as the subscribers take them |
-| `loop` | true | start over at the end |
+| `path` | | the file, or the stream's URL |
+| `codec` | `""` | an elementary stream's: `h264`, `h265`, `vp9`, `av1`, `mjpeg`; empty: by the file's extension |
+| `fps` | -1 | frames a second; 0 decodes as fast as the subscribers take them; -1: the file's own rate (30 for an elementary stream, which carries none). A live stream: as it arrives |
+| `loop` | true | start over at the end of a file |
 | `exit_at_end` | false | with `loop` off: shut the process down after the last frame |
 | `wait_for_subscribers` | true | decode only while somebody listens |
 | `max_held` | 4 | frames one subscriber in another process may hold at once |
@@ -420,7 +432,8 @@ capture buffers are the frames: each is exported as a dma-buf and handed to the 
 goes back to the driver when the last of them lets go of it. Nothing is copied for NV12, NV21,
 BGR, RGB and grey. MJPEG, what most USB cameras give at 1080p, is decoded by the board's JPEG
 decoder into a dma-buf; YUYV is converted to NV12 by the CPU (one copy). The frame's stamp is the
-driver's capture time.
+driver's capture time. A YUV frame carries what the driver says of its levels and matrix (its
+format's quantization and Y'CbCr encoding), which the nodes downstream convert by.
 
 | parameter | default | |
 |---|---|---|

@@ -49,12 +49,15 @@ class FramePool : public std::enable_shared_from_this<FramePool> {
       }
     });
   }
-  /// The written image as a frame.
-  static FramePtr frame(const std_msgs::msg::Header& header, std::shared_ptr<rcdl::Image> image) {
+  /// The written image as a frame; a YUV one with what is known of its levels and matrix.
+  static FramePtr frame(const std_msgs::msg::Header& header, std::shared_ptr<rcdl::Image> image,
+                        rcdl::YuvColorSpace yuv = rcdl::YuvColorSpace()) {
     auto f = std::make_shared<Frame>();
     f->header = header;
     f->view = image->deviceView();
     f->view.data = nullptr;
+    f->view.yuv_range = yuv.range;
+    f->view.yuv_matrix = yuv.matrix;
     f->owner = std::move(image);
     return f;
   }

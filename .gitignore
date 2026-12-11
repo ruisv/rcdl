@@ -67,3 +67,6 @@ docs/private/
 # OS / editor droppings anywhere
 .DS_Store
 *.swp
+
+# ffmpeg-rcdl builds (ffmpeg/build.sh)
+/ffmpeg/build/

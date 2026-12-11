@@ -6,6 +6,21 @@ RCDL 的所有重要变更都记录在这里。格式遵循 [Keep a Changelog](h
 
 ## [未发布]
 
+### 新增
+- **容器文件与网络流：`MediaReader` / `MediaWriter`。**由 FFmpeg 的 libavformat 解封装、走网络协议（MP4、MKV、MPEG-TS、MOV、FLV、WebM；RTSP、RTMP、HLS、SRT、HTTP、UDP、TCP），视频交给板上的 VPU 解码，帧仍是 dma-buf 里的 `VideoFrame`，经 RGA 直接进 NPU；像素不经过 FFmpeg。直播源低延迟读取（RTSP 走 TCP，探测时读到的第一个关键帧不丢，打开后约 20 ms 出第一帧），断开后自动重连（`reconnect`、`reconnects`、`last_error`），另一线程可用 `stop()` 结束等待，C++ 的 `MediaReaderConfig::interrupt` 还能打断进行中的打开。`read_packet()` 取压缩包（Annex-B，关键帧前带参数集）用于转封装或转发；`MediaWriter` 把 `VideoEncoder` 的包或读到的包写进任意容器或推到网络上；源的时间倒回时（文件循环、直播重连后从零开始）接着上一帧往后写，录下的时间轴不会塌在一起。Python 的 `decode_video` 也接受容器文件和网络地址。URL 里的用户名和密码、查询参数的值（SRT 的 passphrase、token）和 RTMP 的推流码不出现在 `info` 和错误信息里。FFmpeg 私有链接，RCDL 的头文件不含它的类型；没有 libavformat 时类照样存在，构造时报错（`media_io_available()`）。板上测试：MP4、MKV、MPEG-TS 解出的每一帧与原始码流逐字节相同；断流重连；编码写进三种容器再读回；不解码转封装；真实 RTSP 相机（2560×1440 H.264 与 640×360 H.265）。
+- **帧带上码流标明的颜色信息。**`ImageView` 新增 `yuv_range`、`yuv_matrix`：解码帧取自 H.264 / H.265 的 VUI，码流没说时取容器的（`VideoFrame.yuv_range`、`.yuv_matrix`；`VideoDecConfig::yuv` 可另给），JPEG 与 MJPEG 为全范围 BT.601，V4L2 相机取自驱动给出的 quantization 与 Y'CbCr 编码。预处理默认按帧自己的信息转换（`YuvRange::kAuto`、`YuvMatrix::kAuto`；Python 为 `studio_range=None`、`matrix="auto"`），不带信息的图像仍按 studio swing、BT.601。Python 里各任务吃 numpy 图像的入口（`process`、`classify`、`embed` 等）也接受 `studio_range=`、`matrix=`，说明一份主机内存里的拷贝是什么颜色；`process_frame` 直接用帧自己的。`VideoEncoder` 把输入的范围与矩阵写进码流的 VUI（`VideoEncConfig::yuv`，Python 的 `studio_range=`、`matrix=`），重新编码的全范围相机画面读回来仍是全范围；`stream_detect` 示例和 ROS 的 `video_encoder` 节点按帧自己的写。
+- **ffmpeg-rcdl：FFmpeg 里用上板子的硬件。**`ffmpeg/`：FFmpeg 9.1 的补丁与源码，conda 包 `ffmpeg-rcdl`（`ffmpeg-rcdl`、`ffprobe-rcdl` 两个程序，FFmpeg 的库静态链接，不与环境里别的 FFmpeg 冲突），也可用 `ffmpeg/build.sh` 在板上自己编。开了 FFmpeg 自带的 rkmpp 解码 / 编码（DRM_PRIME 帧，即 dma-buf），并新增三样：`dnn_detect` 的 `rcdl` 后端（检测模型在 NPU 上，帧经 RGA 直接进模型输入，结果是帧的检测 side data）、`drawbox_rcdl`（在 DRM_PRIME 帧上画框）、`scale_rcdl`（RGA 缩放与颜色转换）。一条命令：相机 RTSP 进 → 硬解 → NPU 检测 → 画框 → 硬编 → MP4，帧不离开硬件的缓冲。板上测试：检测结果与 RCDL 的 `DetectionPipeline` 逐帧相同（硬解的 DRM_PRIME 帧与软解的帧都是）；整链 30 帧每帧都有框；`scale_rcdl` 的输出与 RCDL 的 RGA 转换逐位相同；相机主码流（2560×1440）整链实时。程序是 LGPL v3（FFmpeg 的 rkmpp 需要 version3）。
+- **ROS 2：`video_source` 接受容器文件和网络流**（`path:=rtsp://...`、`.mp4` 等）：直播流到一帧发一帧，断开后重连，相机没响应时一直重试，停用（deactivate）时不等正在进行的打开超时；`fps` 默认 -1，按文件自身的帧率。帧的颜色信息随 `rcdl_msgs/FrameRef` 跨进程传递（新字段 `yuv_range`、`yuv_matrix`），`camera` 节点给出驱动标明的范围与矩阵。
+
+### 变更
+- **预处理的 YUV 默认值改为“按图像自己的信息”**（以前固定为 studio swing、BT.601）。很多相机和 Rockchip 自带的样例码流是全范围的，以前会再扩展一次，暗部和亮部被截断；现在按码流标明的转换。明确传入 `YuvRange` / `studio_range` 的调用不受影响。
+- **CPU 上的预处理快了，结果逐位相同。**YUV → RGB 缩小时只转换输出要混合的源像素，不再先把整帧转成 RGB；取整改用一条 FCVTAS 指令（以前是 libm 的 `lround` 调用，每个像素三次）；行按小块分给空闲的核（RK3588 的小核约是大核一半的速度，平均分配会让大核等小核）。2560×1440 帧 letterbox 到 640×640 从 24–36 ms 降到 4–6 ms（RK3588S，schedutil）。全范围 BT.709（IP 相机常见）RGA 没有对应模式，走的就是这条路：相机主码流上 YOLO11n 的整帧从 57 ms 降到 36 ms。
+- ROS 2：`rcdl_msgs/FrameRef` 新增两个字段，消息的类型哈希随之改变，新旧版本的节点之间不能互通帧。
+- `rcdl/media/video_codec.h` 在没有 RCDL 编译定义的程序里编译时不再触发 `-Wundef` 警告。
+
+### 修复
+- **检测：阈值以上的框会随阈值变。**量化模型里相邻锚点的分数常常完全相等，NMS 遇到平局时谁胜出取决于排序，而排序又受“还有哪些候选过了阈值”影响：同一帧用 0.1 和 0.25 的阈值，0.25 以上的框在约一成的帧里不同（people 样例 150 帧里 16 帧）。现在平局按模型的锚点顺序打破，阈值以上的结果与阈值无关（检测与旋转框）。
+
 ## [0.7.0] - 2026-12-10
 
 ### 新增

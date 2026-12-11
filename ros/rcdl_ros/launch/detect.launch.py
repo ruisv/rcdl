@@ -30,7 +30,8 @@ def _nodes(context):
         ("video_source", "rcdl_ros::VideoSource", {"path": video, "fps": fps}, []),
         ("detector", "rcdl_ros::Detector", {"model": model}, []),
         ("overlay", "rcdl_ros::Overlay", {}, [("image_out", "overlay/image"), ("image_out/rcdl", "overlay/image/rcdl")]),
-        ("video_encoder", "rcdl_ros::VideoEncoder", {"output": output, "fps": int(fps) or 30},
+        # (the encoder's rate is the one the stream says it has: fps when given, 30 otherwise)
+        ("video_encoder", "rcdl_ros::VideoEncoder", {"output": output, "fps": max(1, round(fps)) if fps > 0 else 30},
          [("image", "overlay/image"), ("image/rcdl", "overlay/image/rcdl"),
           ("image/compressed_video", "overlay/image/compressed_video")]),
     ]
@@ -44,10 +45,13 @@ def _nodes(context):
 
 def generate_launch_description():
     return LaunchDescription([
-        DeclareLaunchArgument("video", description="a video elementary stream file (.h264 / .h265)"),
+        DeclareLaunchArgument("video", description="a video file (.h264 / .h265, or .mp4 / .mkv / .ts ...) "
+                              "or a stream URL (rtsp://, rtmp://, srt://, http://)"),
         DeclareLaunchArgument("model", description="a detection model (.rnpu / .rknn)"),
-        DeclareLaunchArgument("output", default_value="", description="write the encoded result to this file"),
-        DeclareLaunchArgument("fps", default_value="30.0", description="frames a second; 0: as fast as they decode"),
+        DeclareLaunchArgument("output", default_value="", description="write the encoded result to this file "
+                              "(its stream says fps frames a second, 30 when fps is not given)"),
+        DeclareLaunchArgument("fps", default_value="-1", description="frames a second; 0: as fast as they decode; "
+                              "-1: the file's own rate (a live stream: as it arrives)"),
         DeclareLaunchArgument("separate", default_value="false", description="one process per node"),
         OpaqueFunction(function=_nodes),
     ])

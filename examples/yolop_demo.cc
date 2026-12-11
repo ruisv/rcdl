@@ -151,7 +151,7 @@ int main(int argc, char** argv) {
     rcdl::PreprocBackend used = rcdl::PreprocBackend::Auto;
     const auto t0 = std::chrono::steady_clock::now();
     const rcdl::LetterboxInfo lb = rcdl::letterbox(input, src, 114, rcdl::PreprocBackend::Auto,
-                                                   rcdl::YuvRange::kStudioToFull, &used);
+                                                   rcdl::YuvColorSpace(), &used);
     const auto t1 = std::chrono::steady_clock::now();
     engine.infer();
     const auto t2 = std::chrono::steady_clock::now();

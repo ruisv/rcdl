@@ -47,6 +47,8 @@ void FramePublisher::publish(const FramePtr& frame) {
     ref->wstride = std::uint32_t(v.effWStride());
     ref->hstride = std::uint32_t(v.effHStride());
     ref->format = rcdl::formatName(v.format);
+    ref->yuv_range = rcdl::yuvRangeName(v.yuv_range);
+    ref->yuv_matrix = rcdl::yuvMatrixName(v.yuv_matrix);
     ref->size = v.bytes();
     ref->below_4g = v.below4g;
     ref->token = token;

@@ -101,7 +101,38 @@ std::string ImageView::describe() const {
   std::ostringstream os;
   os << width << "x" << height << " " << formatName(format) << " ws=" << effWStride()
      << " hs=" << effHStride() << " fd=" << fd;
+  if (yuv_range != YuvRange::kAuto || yuv_matrix != YuvMatrix::kAuto)
+    os << " " << yuvRangeName(yuv_range) << "/" << yuvMatrixName(yuv_matrix);
   return os.str();
+}
+
+const char* yuvRangeName(YuvRange r) noexcept {
+  switch (r) {
+    case YuvRange::kAsIs: return "full";
+    case YuvRange::kStudioToFull: return "studio";
+    case YuvRange::kAuto: break;
+  }
+  return "auto";
+}
+
+const char* yuvMatrixName(YuvMatrix m) noexcept {
+  switch (m) {
+    case YuvMatrix::kBt601: return "bt601";
+    case YuvMatrix::kBt709: return "bt709";
+    case YuvMatrix::kAuto: break;
+  }
+  return "auto";
+}
+
+YuvColorSpace resolveYuv(YuvColorSpace asked, const ImageView& dst, const ImageView& src) noexcept {
+  // The YUV side: what a decoder or a camera produced, or what an encoder will take.
+  const bool src_yuv = isPlanarYuv(src.format) || src.format == PixelFormat::GRAY8;
+  const ImageView& side = src_yuv ? src : dst;
+  if (asked.range == YuvRange::kAuto)
+    asked.range = side.yuv_range != YuvRange::kAuto ? side.yuv_range : YuvRange::kStudioToFull;
+  if (asked.matrix == YuvMatrix::kAuto)
+    asked.matrix = side.yuv_matrix != YuvMatrix::kAuto ? side.yuv_matrix : YuvMatrix::kBt601;
+  return asked;
 }
 
 ImageView hostView(void* data, int width, int height, PixelFormat format, int wstride,

@@ -47,13 +47,16 @@ def _host_id() -> str:
 
 class Frame:
     """One frame: header, width, height, format (RCDL's name: NV12, BGR888, ...), wstride (the
-    row stride in pixels), hstride (the plane height in rows), size (bytes), fd (the dma-buf)."""
+    row stride in pixels), hstride (the plane height in rows), size (bytes), fd (the dma-buf);
+    yuv_range ("full", "studio", "auto": not known) and yuv_matrix ("bt601", "bt709", "auto") of
+    a YUV frame, as its source says them."""
 
     def __init__(self, ref: FrameRef, fd: int, release: Callable[[int], None]):
         self.header = ref.header
         self.width, self.height = ref.width, ref.height
         self.wstride, self.hstride = ref.wstride, ref.hstride
         self.format, self.size, self.fd = ref.format, ref.size, fd
+        self.yuv_range, self.yuv_matrix = ref.yuv_range or "auto", ref.yuv_matrix or "auto"
         self._token, self._release = ref.token, release
         self._map: Optional[mmap.mmap] = None
 
