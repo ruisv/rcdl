@@ -371,6 +371,30 @@ r = client.chat.completions.create(model="qwen3.5-0.8b-w8", max_tokens=256, mess
 - 把这条消息追加到对话里，再把每个结果作为 `tool` 消息追加进去，然后再请求一次。
 - 不支持 `tool_choice`，由模型自己决定。
 
+**结构化输出：**要求 JSON 或任意语法，回复就按它逐个 token 约束：只从能让回复仍可能匹配的 token 里采样，所以回复一定能解析。
+
+```python
+schema = {"type": "object", "properties": {"city": {"type": "string"}, "temp_c": {"type": "number"}},
+          "required": ["city", "temp_c"]}
+r = client.chat.completions.create(model="qwen3.5-0.8b-w8", messages=messages,
+    response_format={"type": "json_schema", "json_schema": {"name": "weather", "schema": schema}})
+json.loads(r.choices[0].message.content)        # {"city": "...", "temp_c": ...}
+```
+
+- `{"type": "json_object"}`：任意 JSON 对象。
+- `{"type": "json_schema", ...}`：schema 规定的结构。schema 里可以用 `type`、`enum`、`const`、`properties` 与 `required`、`items`、`anyOf` / `oneOf`、指向 `$defs` 的 `$ref`；其余关键字不起约束作用。
+- 两处收窄：属性按 schema 里的顺序出现，schema 以外的属性不会出现。
+- `grammar`（llama.cpp 的字段）直接给 GBNF 语法，用于其他格式。
+- 开启思考时，思考部分不受约束，语法只约束思考之后的回复。
+- `max_tokens` 不够写完整个文档时会被截断（`finish_reason` 为 `"length"`）。
+- 约束会让生成慢 10–15%（RK3588S，默认调频：36–38 对 43 token/s）。
+- Python 里：`m.chat(messages, grammar=rcdl.llm.json_grammar(schema))`，或 `rcdl.llm.json_object_grammar()`。
+
+**对数概率：**`"logprobs": true` 加 `"top_logprobs": N`（0–20；`/v1/completions` 上是 `"logprobs": N`，0–5），按 OpenAI 的格式给出回复里每个 token 的对数概率、字节，以及这一步最可能的 N 个 token。
+
+- 这是模型自己的概率：在温度、惩罚、`logit_bias` 和语法之前。采样出来的 token 不一定是最可能的那个。
+- 要对数概率的请求逐个 token 解码，不走投机解码：26 token/s，而不是 43（RK3588S，默认调频）。其他请求不受影响。
+
 **请求的字段：**
 
 | 字段 | |
@@ -381,6 +405,8 @@ r = client.chat.completions.create(model="qwen3.5-0.8b-w8", max_tokens=256, mess
 | `top_k`、`min_p`、`repetition_penalty` | 见[采样](#采样) |
 | `stream`、`stream_options: {"include_usage": true}` | server-sent events；`include_usage` 在最后一个分块里给出 token 数 |
 | `tools` | OpenAI 格式的函数工具 |
+| `response_format`、`grammar` | 结构化输出，见上 |
+| `logprobs`、`top_logprobs` | 对数概率，见上 |
 | `enable_thinking`，或 `chat_template_kwargs: {"enable_thinking": true}` | 开启思考 |
 
 **返回的内容：**
@@ -395,8 +421,10 @@ r = client.chat.completions.create(model="qwen3.5-0.8b-w8", max_tokens=256, mess
 
 - 下面这些请求在回复开始之前就得到 400：
   - `n` 大于 1；
-  - `logprobs`；
-  - 文本以外的 `response_format`（没有 JSON 模式）；
+  - 没有 `logprobs` 却给了 `top_logprobs`，或它大于 20；
+  - `response_format` 不是 text、`json_object` 或带 schema 的 `json_schema`；
+  - 解析不了的 `grammar`，或它和 `response_format` 一起给；
+  - 语法和 `tools` 一起给；
   - prompt 和 `max_tokens` 装不进上下文；
   - `logit_bias` 里有词表以外的 token id；
   - 采样字段不是数字；
@@ -905,4 +933,4 @@ RK3588S，每秒 token 数：在 64、512 或 2048 token 的 prompt 之后生成
 - **模型：**只有 Qwen3.5-0.8B。
 - **图像：**最多 147,456 像素，更大的会缩小。不支持视频。
 - **长 prompt：**受 CPU 限制：每个 token 的 Gated DeltaNet 递推和注意力的 softmax 都在 CPU 上算（见[上下文](#上下文)）。
-- **请求：**一次只处理一个序列；没有 `logprobs`，没有 JSON 模式。
+- **请求：**一次只处理一个序列。

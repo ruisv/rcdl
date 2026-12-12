@@ -7,6 +7,7 @@ RCDL 的所有重要变更都记录在这里。格式遵循 [Keep a Changelog](h
 ## [Unreleased]
 
 ### 新增
+- **大模型服务：结构化输出与对数概率。**`response_format` 支持 `json_object` 和 `json_schema`，另有 llama.cpp 的 `grammar` 字段（GBNF）：回复逐个 token 受语法约束，只从能保持匹配的 token 里采样，所以一定能解析；开启思考时，约束从思考结束后开始。JSON Schema 支持 `type`、`enum`、`const`、`properties` 与 `required`、`items`、`anyOf` / `oneOf`、`$ref`，属性按 schema 的顺序出现。约束让生成慢 10–15%。`logprobs` / `top_logprobs`（`/v1/completions` 上是 `logprobs` 0–5）按 OpenAI 的格式返回每个 token 的对数概率、字节和最可能的候选，是模型自己的分布（温度、惩罚、偏置和语法之前）。要对数概率的请求逐个 token 解码，不走投机解码（26 对 43 token/s）。Python：`generate_ids` / `chat` 的 `grammar=`、`logprobs=`（结果在 `last_logprobs`），`rcdl.llm.json_grammar(schema)`、`json_object_grammar()`。语法引擎移植自 bllm（GBNF，与 llama.cpp 一致，能处理只含半个 UTF-8 字符的 token）。
 - **ffmpeg-rcdl：`dnn_classify` 的 `rcdl` 后端。**接在 `dnn_detect` 后面，对检测到的框（`target=person` 时只对这一类）逐个分类：RGA 把框直接从解码帧裁进分类模型的输入、拉伸到它的尺寸，NPU 推理，最好的类别加到框上（`labels=`、`confidence=`）。模型是一个图像输入、一个分数向量输出（logits 或概率都行，按第一个框判断）。RGA 收不下的框（比如比它的最小尺寸还小）由 CPU 裁剪缩放。碰到画面边缘的框裁到画面内，而不是像 FFmpeg 的 OpenVINO 后端那样整帧跳过。板上测试：公交车与行人的框都分到了类别，非目标框不分类；只要类别不随缩放方式改变，就与同一模型在 RCDL 这边对同样像素给出的类别相同。
 
 ### 修复

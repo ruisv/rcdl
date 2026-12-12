@@ -31,6 +31,7 @@
 #include "rcdl/backend/output_reader.h"
 #include "rcdl/core/dma_buf.h"
 #include "rcdl/core/status.h"
+#include "rcdl/llm/grammar.h"
 #include "rcdl/llm/model.h"
 #include "rcdl/llm/sampler.h"
 #include "rcdl/media/jpeg_codec.h"
@@ -583,6 +584,11 @@ constexpr int kRgaMinBlitWidth = 96;
 /// which is why this code stretched for as long as it did without anyone
 /// noticing; on short crops it is measurably better and the header explains by
 /// how much. `fit="stretch"` keeps the old behaviour.
+
+// A vocabulary's token bytes for grammars (LlmTokenTable), shared by every constraint.
+struct LlmTokenTable {
+  std::shared_ptr<const std::vector<std::string>> text;
+};
 
 struct BoundRecognizer {
   rcdl::Engine* engine;
@@ -5811,7 +5817,9 @@ NB_MODULE(rcdl_py, m) {
       .def_rw("frequency_penalty", &rcdl::llm::SamplingParams::penalty_freq)
       .def_rw("presence_penalty", &rcdl::llm::SamplingParams::penalty_present)
       .def_rw("seed", &rcdl::llm::SamplingParams::seed)
-      .def_rw("logit_bias", &rcdl::llm::SamplingParams::logit_bias);
+      .def_rw("logit_bias", &rcdl::llm::SamplingParams::logit_bias)
+      .def_rw("eos", &rcdl::llm::SamplingParams::eos,
+              "The stop ids: a grammar that is a whole match may end with one of them.");
   nb::class_<rcdl::llm::Model::State>(m, "LlmState", "A saved context (LlmModel.save()).")
       .def_prop_ro("position", &rcdl::llm::Model::State::position)
       .def_prop_ro("bytes", &rcdl::llm::Model::State::bytes);
@@ -5934,6 +5942,20 @@ NB_MODULE(rcdl_py, m) {
           },
           "sampler"_a, "Picks the next token from the logits after the last token fed (feeds nothing).")
       .def(
+          "logprobs",
+          [](const rcdl::llm::Model& x, int id, int top_n) {
+            if (id < 0 || id >= x.info().vocab) throw std::invalid_argument("logprobs: token id outside the vocabulary");
+            rcdl::llm::TokenLogprobs r;
+            {
+              nb::gil_scoped_release nogil;
+              r = x.logprobs(id, top_n);
+            }
+            return nb::make_tuple(r.logprob, r.top);
+          },
+          "id"_a, "top_n"_a = 0,
+          "log p(id) under the logits after the last token fed (the model's own distribution: no "
+          "temperature, penalty or bias), and the top_n most likely (id, logprob), most likely first.")
+      .def(
           "spec_step",
           [](rcdl::llm::Model& x, int32_t cur, rcdl::llm::Sampler& s) {
             int32_t out[2];
@@ -5958,7 +5980,66 @@ NB_MODULE(rcdl_py, m) {
            })
       .def("timing", &rcdl::llm::Model::timing)
       .def("reset_timing", &rcdl::llm::Model::resetTiming);
+  nb::class_<LlmTokenTable>(m, "LlmTokenTable",
+                            "Each token's bytes, for grammars: built once from the tokenizer's raw "
+                            "(byte-level) vocabulary.")
+      .def(
+          "__init__",
+          [](LlmTokenTable* self, const std::vector<std::string>& raw, const std::vector<int>& control) {
+            auto text = std::make_shared<std::vector<std::string>>(raw.size());
+            for (size_t i = 0; i < raw.size(); ++i) {
+              std::string b;
+              if (!raw[i].empty() && !rcdl::llm::isControlTokenText(raw[i]) &&
+                  rcdl::llm::decodeByteLevelToken(raw[i], &b))
+                (*text)[i] = std::move(b);
+            }
+            for (int id : control)
+              if (id >= 0 && size_t(id) < text->size()) (*text)[size_t(id)].clear();
+            new (self) LlmTokenTable{std::move(text)};
+          },
+          "raw"_a, "control"_a,
+          "raw[id]: token id's raw vocabulary string (\"\" for none); control: ids never offered to a "
+          "grammar (stop, chat and thinking markers).")
+      .def_prop_ro("size", [](const LlmTokenTable& t) { return t.text->size(); })
+      .def(
+          "token_bytes",
+          [](const LlmTokenTable& t, int id) {
+            if (id < 0 || size_t(id) >= t.text->size()) return nb::bytes("", 0);
+            const std::string& b = (*t.text)[size_t(id)];
+            return nb::bytes(b.data(), b.size());
+          },
+          "id"_a, "The bytes token id stands for (empty for a control token).");
+  nb::class_<rcdl::llm::GrammarConstraint>(m, "LlmGrammar",
+                                           "A GBNF grammar (llama.cpp's format) over a token table: "
+                                           "constrains a sampler, one generation each.")
+      .def(
+          "__init__",
+          [](rcdl::llm::GrammarConstraint* self, const std::string& gbnf, const LlmTokenTable& table,
+             const std::string& root) {
+            rcdl::llm::Grammar g = [&] {
+              try {
+                return rcdl::llm::Grammar(gbnf, root);
+              } catch (const std::runtime_error& e) {
+                throw std::invalid_argument(e.what());  // (a bad grammar is the caller's)
+              }
+            }();
+            new (self) rcdl::llm::GrammarConstraint(std::move(g), table.text);
+          },
+          "gbnf"_a, "table"_a, "root"_a = "root")
+      .def("can_end", &rcdl::llm::GrammarConstraint::can_end, "Is what was accepted a whole match?")
+      .def("allows", &rcdl::llm::GrammarConstraint::allows, "id"_a, "May token id come next?")
+      .def("accept", &rcdl::llm::GrammarConstraint::accept, "id"_a, "Commits token id.");
   nb::class_<rcdl::llm::Sampler>(m, "LlmSampler")
       .def(nb::init<const rcdl::llm::SamplingParams&>(), "params"_a)
+      .def(
+          "__init__",
+          [](rcdl::llm::Sampler* self, const rcdl::llm::SamplingParams& p, rcdl::llm::GrammarConstraint* grammar) {
+            rcdl::llm::SamplingParams q = p;
+            q.constraint = grammar;
+            new (self) rcdl::llm::Sampler(q);
+          },
+          "params"_a, "grammar"_a.none(), nb::keep_alive<1, 3>(),
+          "A sampler whose tokens a grammar constrains (None: unconstrained). The grammar advances "
+          "with every token the sampler picks; when it allows nothing more, picking returns -1.")
       .def("record", &rcdl::llm::Sampler::record, "id"_a, "A token generated outside the sampler (penalty window).");
 }

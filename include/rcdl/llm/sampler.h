@@ -89,9 +89,9 @@ struct TokenLogprobs {
   std::vector<std::pair<int, float>> top;    // (id, logprob) alternatives, most likely first
 };
 
-// Exact log-softmax of the RAW logits at one position: logit[id] - logsumexp(all logits),
-// accumulated in double over the whole vocab — no candidate truncation, so these are real
-// probabilities and not the sampler's renormalised view of its top 512.
+// Log-softmax of the RAW logits at one position: logit[id] - logsumexp(all logits), over the
+// whole vocab — no candidate truncation, so these are real probabilities and not the
+// sampler's renormalised view of its top 512.
 //
 // "Raw" is deliberate: the report describes what the MODEL believes, so it is unaffected by
 // temperature, the penalties, logit_bias and the top-k/p filters. That keeps it comparable
@@ -100,29 +100,48 @@ struct TokenLogprobs {
 // generated token is not necessarily the highest-logprob entry here — sampling drew it from
 // the adjusted distribution, this reports the unadjusted one.
 //
-// Cost is two full-vocab passes (plus a partial sort for the alternatives) per token, on
-// top of a decode step that already costs tens of ms: a few percent of a token, hence
-// opt-in rather than always-on.
+// Cost is three sequential full-vocab passes per token, on top of a decode step that
+// already costs tens of ms: a few percent of a token, hence opt-in rather than always-on.
+// (Model::logprobs does the same on a model's logits with vector exponentials.)
 template <class LogitFn>
 TokenLogprobs computeLogprobs(LogitFn logit, int n, int chosen, int top_n) {
-  double mx = logit(0);
-  for (int i = 1; i < n; ++i) { const double v = logit(i); if (v > mx) mx = v; }
+  float mx = logit(0);
+  for (int i = 1; i < n; ++i) mx = std::max(mx, (float)logit(i));
+  // exp in float (each term is in (0, 1]), summed in float over blocks of 256 and the blocks
+  // in double: within 1e-7 of the all-double sum, at a third of its cost on a 248K vocab.
   double se = 0.0;
-  for (int i = 0; i < n; ++i) se += std::exp((double)logit(i) - mx);
-  const double logZ = mx + std::log(se);        // max-shifted, so no overflow
+  for (int i = 0; i < n;) {
+    const int e = std::min(n, i + 256);
+    float acc = 0.0f;
+    for (; i < e; ++i) acc += std::exp((float)logit(i) - mx);
+    se += acc;
+  }
+  const double logZ = (double)mx + std::log(se);  // max-shifted, so no overflow
 
   TokenLogprobs out;
   out.id = chosen;
   out.logprob = (float)((double)logit(chosen) - logZ);
   const int k = std::min(std::max(top_n, 0), n);
   if (k > 0) {
-    std::vector<int> idx(n);
-    for (int i = 0; i < n; ++i) idx[i] = i;
-    std::partial_sort(idx.begin(), idx.begin() + k, idx.end(),
-                      [&](int a, int b) { return logit(a) > logit(b); });
+    // The k largest in one sequential scan with a bounded min-heap (ties: the lower id first).
+    using Entry = std::pair<float, int>;
+    auto better = [](const Entry& a, const Entry& b) { return a.first > b.first || (a.first == b.first && a.second < b.second); };
+    std::vector<Entry> heap;
+    heap.reserve(k);
+    for (int i = 0; i < n; ++i) {
+      const Entry x{(float)logit(i), i};
+      if ((int)heap.size() < k) {
+        heap.push_back(x);
+        std::push_heap(heap.begin(), heap.end(), better);
+      } else if (better(x, heap.front())) {
+        std::pop_heap(heap.begin(), heap.end(), better);
+        heap.back() = x;
+        std::push_heap(heap.begin(), heap.end(), better);
+      }
+    }
+    std::sort(heap.begin(), heap.end(), better);
     out.top.reserve(k);
-    for (int i = 0; i < k; ++i)
-      out.top.emplace_back(idx[i], (float)((double)logit(idx[i]) - logZ));
+    for (const Entry& x : heap) out.top.emplace_back(x.second, (float)((double)x.first - logZ));
   }
   return out;
 }

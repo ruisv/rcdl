@@ -135,7 +135,11 @@ def test_a_stream_reports_its_usage_when_asked(server):
     assert last["choices"] == [] and 0 < last["usage"]["completion_tokens"] <= 8
 
 
-@pytest.mark.parametrize("extra", [{"n": 2}, {"logprobs": True}, {"response_format": {"type": "json_object"}},
+@pytest.mark.parametrize("extra", [{"n": 2}, {"top_logprobs": 3}, {"logprobs": True, "top_logprobs": 21},
+                                   {"response_format": {"type": "xml"}},
+                                   {"response_format": {"type": "json_schema", "json_schema": {}}},
+                                   {"grammar": "root ::= ("}, {"grammar": "root ::= \"a\"",
+                                                               "response_format": {"type": "json_object"}},
                                    {"max_tokens": 5000}, {"logit_bias": {"999999999": 1}},
                                    {"temperature": "warm"}])
 @pytest.mark.parametrize("stream", [False, True])
@@ -161,3 +165,98 @@ def test_a_tool_call_through_the_server_is_the_model_s(server):
               if line.startswith("data: {")]
     streamed = [c for d in deltas for c in d.get("tool_calls", [])]
     assert [c["function"] for c in streamed] == [c["function"] for c in ref]
+
+
+SCHEMA = {"type": "object", "properties": {
+    "colours": {"type": "array", "items": {"type": "string", "enum": ["red", "green", "blue", "yellow"]}},
+    "count": {"type": "integer"}}, "required": ["colours", "count"]}
+
+
+@pytest.mark.parametrize("fmt", [{"type": "json_object"}, {"type": "json_schema", "json_schema": {"schema": SCHEMA}}])
+@pytest.mark.parametrize("stream", [False, True])
+def test_a_response_format_gives_json_that_fits_it(server, fmt, stream):
+    """response_format: the reply is JSON (an object; for a schema, the schema's shape), streamed
+    or not, and the server's reply is the model's own under the same grammar."""
+    base, serve = server
+    msgs = [{"role": "user", "content": "List the primary colours of light as JSON, with how many there are."}]
+    body = {"messages": msgs, "max_tokens": 96, "response_format": fmt, "stream": stream}
+    if stream:
+        events = [line[6:] for line in _post(base + "/v1/chat/completions", body).splitlines()
+                  if line.startswith("data: ")]
+        text = "".join(json.loads(e)["choices"][0]["delta"].get("content", "") for e in events[:-1])
+        finish = [json.loads(e)["choices"][0]["finish_reason"] for e in events[:-1]][-1]
+    else:
+        out = json.loads(_post(base + "/v1/chat/completions", body))
+        text, finish = out["choices"][0]["message"]["content"], out["choices"][0]["finish_reason"]
+    assert finish == "stop", text
+    doc = json.loads(text)
+    assert isinstance(doc, dict)
+    if fmt["type"] == "json_schema":
+        assert list(doc) == ["colours", "count"] and isinstance(doc["count"], int)
+        assert all(c in ("red", "green", "blue", "yellow") for c in doc["colours"])
+    gbnf = serve._grammar({"response_format": fmt})
+    assert text == serve.MODEL.chat(msgs, max_new_tokens=96, grammar=gbnf)
+
+
+def test_a_grammar_after_thinking_leaves_the_thinking_free(server):
+    """With thinking on, the grammar starts after the thinking block: the reasoning is prose, the
+    content matches the grammar."""
+    base, _ = server
+    msgs = [{"role": "user", "content": "Is 7 a prime number? Answer yes or no."}]
+    out = json.loads(_post(base + "/v1/chat/completions", {
+        "messages": msgs, "max_tokens": 400, "enable_thinking": True,
+        "grammar": 'root ::= "yes" | "no"'}))
+    msg = out["choices"][0]["message"]
+    if out["choices"][0]["finish_reason"] == "length":
+        pytest.skip("the thinking ran past max_tokens")
+    assert msg["content"].strip() in ("yes", "no")
+    assert msg.get("reasoning_content")
+
+
+def test_logprobs_are_the_model_s_own(server):
+    """logprobs with top_logprobs: one entry a token, each with its bytes; greedy, so each token
+    is the most likely one and its logprob the first alternative's; the probabilities are the
+    softmax of the model's logits after the tokens before it."""
+    base, serve = server
+    import numpy as np
+    out = json.loads(_post(base + "/v1/chat/completions", {"messages": MSGS, "max_tokens": 12,
+                                                         "logprobs": True, "top_logprobs": 3}))
+    choice = out["choices"][0]
+    entries = choice["logprobs"]["content"]
+    assert len(entries) == out["usage"]["completion_tokens"]
+    assert b"".join(bytes(e["bytes"]) for e in entries).decode().strip() == choice["message"]["content"].strip()
+    for e in entries:
+        assert len(e["top_logprobs"]) == 3 and e["logprob"] <= 0
+        assert e["top_logprobs"][0]["token"] == e["token"]
+        assert abs(e["top_logprobs"][0]["logprob"] - e["logprob"]) < 1e-6
+        assert e["top_logprobs"][0]["logprob"] >= e["top_logprobs"][1]["logprob"] >= e["top_logprobs"][2]["logprob"]
+    # the first token's against the logits after the prompt
+    m = serve.MODEL
+    m.reset()
+    logits = m.native.feed(m.chat_ids(MSGS)).astype(np.float64)
+    ref = logits - logits.max() - np.log(np.exp(logits - logits.max()).sum())
+    first = int(np.argmax(ref))
+    assert abs(ref[first] - entries[0]["logprob"]) < 1e-4
+    assert m.token_bytes(first) == bytes(entries[0]["bytes"])
+    # the same text as without logprobs (decoded a token a step instead of speculatively)
+    plain = json.loads(_post(base + "/v1/chat/completions", {"messages": MSGS, "max_tokens": 12}))
+    assert plain["choices"][0]["message"]["content"] == choice["message"]["content"]
+
+
+def test_streamed_logprobs_cover_every_token(server):
+    base, _ = server
+    whole = json.loads(_post(base + "/v1/chat/completions", {"messages": MSGS, "max_tokens": 12, "logprobs": True}))
+    text = _post(base + "/v1/chat/completions", {"messages": MSGS, "max_tokens": 12, "logprobs": True, "stream": True})
+    events = [json.loads(line[6:]) for line in text.splitlines() if line.startswith("data: {")]
+    got = [e["token"] for ev in events for e in (ev["choices"][0].get("logprobs") or {}).get("content", [])]
+    assert got == [e["token"] for e in whole["choices"][0]["logprobs"]["content"]]
+
+
+def test_completion_logprobs(server):
+    base, _ = server
+    out = json.loads(_post(base + "/v1/completions", {"prompt": "The capital of France is", "max_tokens": 6,
+                                                    "logprobs": 2}))
+    lp = out["choices"][0]["logprobs"]
+    assert "".join(lp["tokens"]) == out["choices"][0]["text"]
+    assert len(lp["token_logprobs"]) == len(lp["tokens"]) == len(lp["top_logprobs"]) == len(lp["text_offset"])
+    assert all(len(t) == 2 for t in lp["top_logprobs"]) and lp["text_offset"][0] == 0

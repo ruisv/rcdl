@@ -413,6 +413,40 @@ r = client.chat.completions.create(model="qwen3.5-0.8b-w8", max_tokens=256, mess
 - Append that message to the conversation, then each result as a `tool` message, and ask again.
 - `tool_choice` is not supported; the model decides.
 
+**Structured output:** ask for JSON, or for any grammar, and the reply is constrained to it token
+by token: only tokens that keep it a possible match are sampled, so the reply always parses.
+
+```python
+schema = {"type": "object", "properties": {"city": {"type": "string"}, "temp_c": {"type": "number"}},
+          "required": ["city", "temp_c"]}
+r = client.chat.completions.create(model="qwen3.5-0.8b-w8", messages=messages,
+    response_format={"type": "json_schema", "json_schema": {"name": "weather", "schema": schema}})
+json.loads(r.choices[0].message.content)        # {"city": "...", "temp_c": ...}
+```
+
+- `{"type": "json_object"}` asks for any JSON object.
+- `{"type": "json_schema", ...}` asks for the schema's shape. A schema may use `type`, `enum`,
+  `const`, `properties` with `required`, `items`, `anyOf` / `oneOf` and `$ref` into `$defs`.
+  Anything else in it constrains nothing.
+- Two narrowings: the properties come in the schema's order, and no property outside the
+  schema appears.
+- `grammar` (llama.cpp's field) takes a GBNF grammar instead, for any other format.
+- With thinking on, the thinking block stays free text; the grammar applies to the reply after it.
+- A `max_tokens` too small for the whole document cuts it short (`finish_reason` `"length"`).
+- The constraint costs 10–15% of the generation speed (RK3588S, default clocks: 36–38 tokens/s
+  against 43).
+- In Python: `m.chat(messages, grammar=rcdl.llm.json_grammar(schema))`, or
+  `rcdl.llm.json_object_grammar()`.
+
+**Log probabilities:** `"logprobs": true` with `"top_logprobs": N` (0–20; on `/v1/completions`,
+`"logprobs": N`, 0–5) gives each token of the reply with its log probability, its bytes and the
+N most likely tokens at that step, in OpenAI's shape.
+
+- These are the model's own probabilities: before temperature, penalties, `logit_bias` and any
+  grammar. A sampled token may not be the most likely one.
+- A request that asks for them is decoded one token a step, without the speculative step: 26
+  tokens/s instead of 43 (RK3588S, default clocks). Other requests are not affected.
+
 **The fields of a request:**
 
 | field | |
@@ -423,6 +457,8 @@ r = client.chat.completions.create(model="qwen3.5-0.8b-w8", max_tokens=256, mess
 | `top_k`, `min_p`, `repetition_penalty` | as in [Sampling](#sampling) |
 | `stream`, `stream_options: {"include_usage": true}` | server-sent events; `include_usage` adds the token counts in a last chunk |
 | `tools` | OpenAI-style function tools |
+| `response_format`, `grammar` | structured output, see above |
+| `logprobs`, `top_logprobs` | log probabilities, see above |
 | `enable_thinking`, or `chat_template_kwargs: {"enable_thinking": true}` | thinking on |
 
 **What comes back:**
@@ -437,8 +473,10 @@ r = client.chat.completions.create(model="qwen3.5-0.8b-w8", max_tokens=256, mess
 
 - These requests get a 400 before any reply starts:
   - `n` above 1;
-  - `logprobs`;
-  - a `response_format` other than text (there is no JSON mode);
+  - `top_logprobs` without `logprobs`, or above 20;
+  - a `response_format` that is not text, `json_object` or `json_schema` with a schema;
+  - a `grammar` that does not parse, or one given together with a `response_format`;
+  - a grammar together with `tools`;
   - a prompt and `max_tokens` that do not fit in the context;
   - a `logit_bias` token id outside the vocabulary;
   - a sampling field that is not a number;
@@ -1059,4 +1097,4 @@ square of the length, which is why its matrix products move to the NPU past 1024
 - **Images:** up to 147,456 pixels; larger ones are scaled down. There is no video.
 - **Long prompts:** the CPU limits them: the Gated DeltaNet's recurrence and the attention's
   softmax run there for every token (see [The context](#the-context)).
-- **Requests:** one sequence at a time; no `logprobs`, and no JSON mode.
+- **Requests:** one sequence at a time.

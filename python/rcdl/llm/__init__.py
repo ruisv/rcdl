@@ -30,8 +30,9 @@ import os
 from typing import Iterator, Optional, Sequence
 
 from . import _chatfmt
+from ._grammar import gbnf_literal, json_grammar, json_object_grammar
 
-__all__ = ["load", "Model"]
+__all__ = ["load", "Model", "json_grammar", "json_object_grammar", "gbnf_literal"]
 
 
 def _native():
@@ -65,6 +66,9 @@ class Model:
         self.chat_format = _chatfmt.ChatFormat(dialect=tok.get("chat_dialect", ""))
         self.stop_ids = list(self._m.stop_ids)
         self._ctx: list[int] = []  # the token ids the native context holds, in order
+        self._table = None  # token bytes for grammars (token_table)
+        # generate_ids(logprobs=N): one (id, logprob, [(id, logprob), ...]) per token yielded
+        self.last_logprobs: list = []
         self.prefix_cache = prefix_cache
         self.front = front
         self._saved: "collections.OrderedDict[tuple, object]" = collections.OrderedDict()  # ids -> LlmState
@@ -119,9 +123,10 @@ class Model:
 
     # ── generation ────────────────────────────────────────────────────────────────────
     def _sampler(self, temperature, top_k, top_p, min_p, repetition_penalty, presence_penalty,
-                 frequency_penalty, penalty_last_n, logit_bias, seed):
+                 frequency_penalty, penalty_last_n, logit_bias, seed, grammar=None):
         n = _native()
         p = n.LlmSamplingParams()
+        p.eos = list(self.stop_ids)
         p.temperature = float(temperature)
         p.top_k = int(top_k)
         p.top_p = float(top_p)
@@ -141,7 +146,32 @@ class Model:
             p.logit_bias = bias
         if seed is not None:
             p.seed = int(seed)
-        return n.LlmSampler(p)
+        return n.LlmSampler(p, grammar)
+
+    # ── structured output ─────────────────────────────────────────────────────────────
+    @property
+    def token_table(self):
+        """Each token's bytes, for grammars: built once, from the tokenizer. Stop ids and every
+        added token (chat, thinking, tool and image markers) are never offered to a grammar."""
+        if self._table is None:
+            tok = self.tokenizer
+            raw = [""] * self._m.vocab
+            for text, i in tok.get_vocab(with_added_tokens=False).items():
+                if 0 <= i < len(raw):
+                    raw[i] = text
+            control = list(self.stop_ids) + list(tok.get_added_tokens_decoder())
+            self._table = _native().LlmTokenTable(raw, control)
+        return self._table
+
+    def grammar(self, gbnf: str, root: str = "root"):
+        """A GBNF grammar (llama.cpp's format) for generate_ids(grammar=...). ValueError when it
+        does not parse."""
+        return _native().LlmGrammar(gbnf, self.token_table, root)
+
+    def token_bytes(self, i: int) -> bytes:
+        """The bytes token i stands for: its text even when that is half a character."""
+        b = self.token_table.token_bytes(i)
+        return b if b else self.decode([i]).encode("utf-8")
 
     # ── saved contexts ────────────────────────────────────────────────────────────────
     def save_context(self, *, system: bool = False) -> None:
@@ -200,7 +230,8 @@ class Model:
                      presence_penalty: float = 0.0, frequency_penalty: float = 0.0, penalty_last_n: int = -1,
                      logit_bias: Optional[dict] = None, seed: Optional[int] = None,
                      stop_ids: Optional[Sequence[int]] = None, save_at: int = 0,
-                     keep_at: int = 0) -> Iterator[int]:
+                     keep_at: int = 0, grammar: Optional[str] = None, grammar_after: Optional[int] = None,
+                     logprobs: int = -1) -> Iterator[int]:
         """Yields generated token ids (a stop id ends it and is not yielded).
 
         The penalties look at the tokens this call generates (the last penalty_last_n of them;
@@ -210,18 +241,31 @@ class Model:
         values added to their logits (clamped to -100..100). save_at: also save the context after
         the prompt's first save_at tokens (a system prompt). keep_at: save the context after the
         prompt's first keep_at tokens instead of after the reply: a chat's next prompt agrees with
-        this one up to there (turn_length), not through the reply as the model wrote it."""
+        this one up to there (turn_length), not through the reply as the model wrote it.
+
+        grammar: GBNF (llama.cpp's format; rcdl.llm.json_grammar() writes it from a JSON Schema):
+        only tokens that keep the reply a possible match are sampled, and the reply ends when it
+        is a whole match that cannot go on (or at a stop id, allowed once it is a whole match).
+        grammar_after: a token id after which the grammar starts (a thinking block's end), the
+        tokens up to it unconstrained. logprobs >= 0: last_logprobs gets, for each token yielded,
+        its log probability under the model's own distribution (before temperature, penalties,
+        bias and grammar) and the `logprobs` most likely alternatives; decoding then goes one
+        token a step (no speculative steps), since each step's logits are read."""
         ids = list(prompt_ids)
         if not ids:
             raise ValueError("generate: an empty prompt")
         stops = set(self.stop_ids if stop_ids is None else stop_ids)
-        sampler = self._sampler(temperature, top_k, top_p, min_p, repetition_penalty, presence_penalty,
-                                frequency_penalty, penalty_last_n, logit_bias, seed)
+        knobs = (temperature, top_k, top_p, min_p, repetition_penalty, presence_penalty, frequency_penalty,
+                 penalty_last_n, logit_bias, seed)
+        g = self.grammar(grammar) if grammar else None  # (a bad grammar fails before anything runs)
+        sampler = self._sampler(*knobs, None if grammar_after is not None else g)
+        later = (grammar_after, lambda: self._sampler(*knobs, g)) if g is not None and grammar_after is not None else None
+        self.last_logprobs = []
         if len(ids) + max_new_tokens > self._m.max_context:
             raise ValueError(f"prompt ({len(ids)}) + max_new_tokens ({max_new_tokens}) exceed the context "
                              f"({self._m.max_context})")
         try:
-            yield from self._generate(ids, sampler, stops, max_new_tokens, save_at, keep_at)
+            yield from self._generate(ids, sampler, stops, max_new_tokens, save_at, keep_at, later, logprobs)
         except RuntimeError as e:
             if self.front and "front board" in str(e):
                 # The other board went away: what this one holds no longer matches anything
@@ -231,7 +275,8 @@ class Model:
                 self._system.clear()
             raise
 
-    def _generate(self, ids, sampler, stops, max_new_tokens, save_at, keep_at) -> Iterator[int]:
+    def _generate(self, ids, sampler, stops, max_new_tokens, save_at, keep_at, later=None,
+                  logprobs=-1) -> Iterator[int]:
         todo = self._resume(ids)
         kept = False
         for at, system in sorted({(save_at, True), (keep_at, False)}, key=lambda x: (x[0], not x[1])):
@@ -249,7 +294,7 @@ class Model:
         nxt = self._feed(todo, sampler)
         self._ctx.extend(todo)
         try:
-            yield from self._decode(nxt, sampler, stops, max_new_tokens)
+            yield from self._decode(nxt, sampler, stops, max_new_tokens, later, logprobs)
         finally:
             if not kept:
                 self.save_context()
@@ -286,8 +331,9 @@ class Model:
             i = j
         return self._m.sample(sampler) if sampler is not None else None
 
-    def _decode(self, nxt: int, sampler, stops: set, max_new_tokens: int) -> Iterator[int]:
-        spec = self._m.speculative
+    def _decode(self, nxt: int, sampler, stops: set, max_new_tokens: int, later=None,
+                logprobs: int = -1) -> Iterator[int]:
+        spec = self._m.speculative and logprobs < 0  # (logprobs read every step's logits)
         emitted = 0
         while emitted < max_new_tokens:
             if nxt < 0 or nxt in stops:
@@ -295,10 +341,15 @@ class Model:
                     self._m.feed([nxt])
                     self._ctx.append(nxt)
                 return
+            if logprobs >= 0:  # (the logits after the token before it are still the last ones)
+                lp, top = self._m.logprobs(nxt, logprobs)
+                self.last_logprobs.append((nxt, lp, top))
             yield nxt
             emitted += 1
             if emitted >= max_new_tokens:
                 return
+            if later is not None and nxt == later[0]:  # (the grammar starts here)
+                sampler, later = later[1](), None
             cur = nxt
             if spec:  # one or two tokens a step; all but the last are fed
                 toks = self._m.spec_step(cur, sampler)
@@ -311,6 +362,13 @@ class Model:
                     emitted += 1
                     if emitted >= max_new_tokens:
                         return
+                    if later is not None and toks[0] == later[0]:
+                        # (the grammar starts after the first of the two, which is fed: the
+                        # second was sampled without it, so it is sampled again, with it, from
+                        # the same logits)
+                        sampler, later = later[1](), None
+                        nxt = self._m.sample(sampler)
+                        continue
                 nxt = toks[-1]
             else:
                 nxt = self._m.feed_sample([cur], sampler)
@@ -451,8 +509,15 @@ class Model:
     def stream_chat(self, messages: list, *, enable_thinking: bool = False, tools: Optional[list] = None,
                     **kw) -> Iterator[str]:
         """The reply's raw text as it is generated (thinking and tool calls included, in the
-        model's own syntax: chat_message parses them). tools: OpenAI-style function tools."""
+        model's own syntax: chat_message parses them). tools: OpenAI-style function tools.
+        grammar= (see generate_ids) constrains the reply; with thinking on, from after the
+        thinking block."""
         ids = self.chat_ids(messages, enable_thinking=enable_thinking, tools=tools)
+        if kw.get("grammar") and enable_thinking and "grammar_after" not in kw:
+            end = self.tokenizer.token_to_id("</think>")
+            if end is None:
+                raise ValueError("this model has no </think> token: turn thinking off for a grammar")
+            kw["grammar_after"] = end
         kw.setdefault("save_at", self.system_length(messages, ids, tools=tools))
         kw.setdefault("keep_at", self.turn_length(messages, ids, enable_thinking=enable_thinking, tools=tools))
         return self._text(self.generate_ids(ids, **kw))

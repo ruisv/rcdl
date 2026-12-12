@@ -2852,6 +2852,55 @@ void Model::feedAll(const int32_t* ids, int n, float* logits) {
 int Model::speculativeStep(int32_t cur, Sampler& sampler, int32_t* out) { return p_->specStep(cur, sampler, out); }
 const float* Model::logits() const { return p_->logits.data(); }
 
+TokenLogprobs Model::logprobs(int id, int top_n) const {
+  const float* l = p_->logits.data();
+  const int n = info().vocab;
+  if (id < 0 || id >= n) fail("logprobs: token id outside the vocabulary");
+  const int n4 = n & ~3;
+  float32x4_t m4 = vdupq_n_f32(-INFINITY);
+  for (int i = 0; i < n4; i += 4) m4 = vmaxq_f32(m4, vld1q_f32(l + i));
+  float mx = vmaxvq_f32(m4);
+  for (int i = n4; i < n; ++i) mx = std::max(mx, l[i]);
+  // e^(x - max) four at a time (vexpq: relative error about 2e-7), summed in float over blocks
+  // of 1024 and the blocks in double.
+  const float32x4_t vm = vdupq_n_f32(mx);
+  double se = 0.0;
+  for (int i = 0; i < n4;) {
+    const int e = std::min(n4, i + 1024);
+    float32x4_t acc = vdupq_n_f32(0.f);
+    for (; i < e; i += 4) acc = vaddq_f32(acc, vexpq(vsubq_f32(vld1q_f32(l + i), vm)));
+    se += double(vaddvq_f32(acc));
+  }
+  for (int i = n4; i < n; ++i) se += std::exp(double(l[i]) - mx);
+  const double logZ = double(mx) + std::log(se);
+  TokenLogprobs out;
+  out.id = id;
+  out.logprob = float(double(l[id]) - logZ);
+  const int k = std::min(std::max(top_n, 0), n);
+  if (k > 0) {
+    // The k largest in one sequential scan with a bounded min-heap.
+    using Entry = std::pair<float, int>;
+    auto better = [](const Entry& a, const Entry& b) {
+      return a.first > b.first || (a.first == b.first && a.second < b.second);
+    };
+    std::vector<Entry> heap;
+    heap.reserve(size_t(k));
+    for (int i = 0; i < n; ++i) {
+      if (int(heap.size()) < k) {
+        heap.push_back({l[i], i});
+        std::push_heap(heap.begin(), heap.end(), better);
+      } else if (l[i] > heap.front().first) {
+        std::pop_heap(heap.begin(), heap.end(), better);
+        heap.back() = {l[i], i};
+        std::push_heap(heap.begin(), heap.end(), better);
+      }
+    }
+    std::sort(heap.begin(), heap.end(), better);
+    for (const Entry& x : heap) out.top.emplace_back(x.second, float(double(x.first) - logZ));
+  }
+  return out;
+}
+
 const float* Model::feedEmbeddings(const float* rows, const int32_t* pos3, int n, int32_t placeholder) {
   Impl& m = *p_;
   if (n <= 0) fail("feedEmbeddings: no rows");

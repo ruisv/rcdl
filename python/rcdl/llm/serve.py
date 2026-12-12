@@ -15,8 +15,14 @@ that take turns, do not feed theirs again.
 
 Request fields: messages / prompt, max_tokens (or max_completion_tokens), temperature, top_p,
 top_k, min_p, repetition_penalty, presence_penalty, frequency_penalty, logit_bias, seed, stop (a
-string or a list), stream (with stream_options.include_usage), tools. Refused: n > 1, logprobs,
-a response_format other than text.
+string or a list), stream (with stream_options.include_usage), tools, logprobs (chat: true, with
+top_logprobs 0..20; completions: 0..5), response_format (text, json_object, or json_schema with
+its schema) and grammar (GBNF, llama.cpp's field). Refused: n > 1.
+
+Structured output: the reply is constrained to the grammar token by token, so it is always a
+match (unless max_tokens cuts it short: finish_reason "length"). With thinking on, the grammar
+applies after the thinking block. Logprobs are the model's own (before temperature, penalties,
+bias and grammar); a request that asks for them is decoded one token a step.
 """
 from __future__ import annotations
 
@@ -30,7 +36,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Optional
 
 from . import _chatfmt as chatfmt
-from . import load
+from . import json_grammar, json_object_grammar, load
 
 MODEL = None
 NAME = ""
@@ -38,15 +44,66 @@ API_KEY: Optional[str] = None
 LOCK = threading.Lock()
 
 
-def _sampling(body: dict) -> dict:
+def _logprobs(body: dict, chat: bool) -> int:
+    """-1: none; N >= 0: each token's logprob and N alternatives. Chat: logprobs true with
+    top_logprobs 0..20; completions: logprobs 0..5."""
+    want, top = body.get("logprobs"), body.get("top_logprobs")
+    if chat:
+        if top is not None and not want:
+            raise ValueError("top_logprobs needs logprobs: true")
+        if not want:
+            return -1
+        if top is None:
+            return 0
+        if not isinstance(top, int) or isinstance(top, bool) or not 0 <= top <= 20:
+            raise ValueError("top_logprobs: an integer from 0 to 20")
+        return top
+    if want is None or want is False:
+        return -1
+    if not isinstance(want, int) or isinstance(want, bool) or not 0 <= want <= 5:
+        raise ValueError("logprobs: an integer from 0 to 5")
+    return want
+
+
+def _grammar(body: dict) -> str:
+    """The GBNF a request asks for (response_format, or llama.cpp's grammar field), or ""."""
+    fmt, raw = body.get("response_format"), body.get("grammar")
+    if fmt is not None and raw:
+        raise ValueError("response_format and grammar: one or the other")
+    if raw:
+        if not isinstance(raw, str):
+            raise ValueError("grammar: a GBNF string")
+        return raw
+    if fmt is None:
+        return ""
+    if not isinstance(fmt, dict):
+        raise ValueError("response_format: an object")
+    kind = fmt.get("type", "text")
+    if kind == "text":
+        return ""
+    if kind == "json_object":
+        return json_object_grammar()
+    if kind == "json_schema":
+        spec = fmt.get("json_schema")
+        schema = spec.get("schema") if isinstance(spec, dict) else None
+        if not isinstance(schema, dict):
+            raise ValueError("response_format: json_schema.schema must be an object")
+        try:
+            return json_grammar(schema)
+        except RecursionError:
+            raise ValueError("json_schema: nested too deeply") from None
+    raise ValueError(f"response_format: type {kind!r} is not text, json_object or json_schema")
+
+
+def _sampling(body: dict, chat: bool = True) -> dict:
     if int(body.get("n") or 1) != 1:
         raise ValueError("n: one choice per request")
-    if body.get("logprobs") or body.get("top_logprobs"):
-        raise ValueError("logprobs are not supported")
-    fmt = body.get("response_format")
-    if fmt and (not isinstance(fmt, dict) or fmt.get("type", "text") != "text"):
-        raise ValueError("response_format: only text")
-    out = {"max_new_tokens": int(body.get("max_completion_tokens") or body.get("max_tokens") or 512)}
+    out = {"max_new_tokens": int(body.get("max_completion_tokens") or body.get("max_tokens") or 512),
+           "logprobs": _logprobs(body, chat)}
+    gbnf = _grammar(body)
+    if gbnf:
+        MODEL.grammar(gbnf)  # (a grammar that does not parse is the request's error, before anything runs)
+        out["grammar"] = gbnf
     for key, kind in (("temperature", float), ("top_p", float), ("top_k", int), ("min_p", float),
                       ("repetition_penalty", float), ("presence_penalty", float), ("frequency_penalty", float),
                       ("seed", int)):
@@ -197,29 +254,60 @@ class Handler(BaseHTTPRequestHandler):
 
     # ── shared ──────────────────────────────────────────────────────────────────────
     def _run(self, ids: list, sampling: dict, on_text, stops: list, save_at: int = 0, keep_at: int = 0) -> tuple:
-        """Generates; on_text(piece) for each piece of text. Returns (tokens, finish_reason)."""
+        """Generates; on_text(piece, logprobs) for each piece of text, with the logprob entries of
+        the tokens generated since the last piece (empty unless asked for). Returns
+        (tokens, finish_reason, the logprob entries no piece took)."""
         st = _StopText(stops)
         n = [0]
+        sent = [0]
 
         def counted(it):
             for t in it:
                 n[0] += 1
                 yield t
 
+        def new_logprobs():
+            lp = MODEL.last_logprobs[sent[0]:]
+            sent[0] += len(lp)
+            return lp
+
         finish = "stop"
         for piece in MODEL._text(counted(MODEL.generate_ids(ids, save_at=save_at, keep_at=keep_at, **sampling))):
             out = st.feed(piece)
             if out:
-                on_text(out)
+                on_text(out, new_logprobs())
             if st.done:
                 break
         if not st.done:
             rest = st.flush()
             if rest:
-                on_text(rest)
+                on_text(rest, new_logprobs())
             if n[0] >= sampling["max_new_tokens"]:
                 finish = "length"
-        return n[0], finish
+        return n[0], finish, new_logprobs()
+
+    @staticmethod
+    def _chat_logprobs(entries: list) -> list:
+        """OpenAI's chat logprobs.content entries."""
+        def tok(i):
+            b = MODEL.token_bytes(i)
+            return {"token": b.decode("utf-8", errors="replace"), "bytes": list(b)}
+
+        return [dict(tok(i), logprob=lp, top_logprobs=[dict(tok(j), logprob=lq) for j, lq in top])
+                for i, lp, top in entries]
+
+    @staticmethod
+    def _completion_logprobs(entries: list, offset: int) -> dict:
+        """OpenAI's completions logprobs: tokens, token_logprobs, top_logprobs, text_offset."""
+        out = {"tokens": [], "token_logprobs": [], "top_logprobs": [], "text_offset": []}
+        for i, lp, top in entries:
+            text = MODEL.token_bytes(i).decode("utf-8", errors="replace")
+            out["tokens"].append(text)
+            out["token_logprobs"].append(lp)
+            out["top_logprobs"].append({MODEL.token_bytes(j).decode("utf-8", errors="replace"): lq for j, lq in top})
+            out["text_offset"].append(offset)
+            offset += len(text)
+        return out
 
     def _sse_start(self):
         self.send_response(200)
@@ -242,6 +330,15 @@ class Handler(BaseHTTPRequestHandler):
         tools = body.get("tools") or None
         kw = body.get("chat_template_kwargs") or {}
         thinking = bool(body.get("enable_thinking", kw.get("enable_thinking", False)))
+        if sampling.get("grammar"):
+            if tools:
+                raise ValueError("tools and a response_format or grammar: one or the other")
+            if thinking:  # (the reply's thinking block is free text: the grammar starts after it)
+                end = MODEL.tokenizer.token_to_id("</think>")
+                if end is None:
+                    raise ValueError("this model has no </think> token: turn thinking off for a grammar")
+                sampling["grammar_after"] = end
+        want_lp = sampling["logprobs"] >= 0
         ids = MODEL.chat_ids(messages, enable_thinking=thinking, tools=tools)  # (images: data: URLs)
         _fit(sampling, body, len(ids))
         cid, created = "chatcmpl-" + uuid.uuid4().hex[:24], int(time.time())
@@ -250,66 +347,90 @@ class Handler(BaseHTTPRequestHandler):
         keep_at = MODEL.turn_length(messages, ids, enable_thinking=thinking, tools=tools)
         stream = bool(body.get("stream"))
 
-        def chunk(delta: dict, finish=None):
+        def chunk(delta: dict, finish=None, lps=None):
+            choice = {"index": 0, "delta": delta, "finish_reason": finish}
+            if want_lp:
+                choice["logprobs"] = {"content": self._chat_logprobs(lps or [])}
             return {"id": cid, "object": "chat.completion.chunk", "created": created, "model": NAME,
-                    "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
+                    "choices": [choice]}
 
         if stream:
             self._sse_start()
             self._sse(chunk({"role": "assistant", "content": ""}))
+            held = []  # (the logprobs of tokens whose text has not gone out yet)
 
-            def on_text(piece):
+            def on_text(piece, lps):
+                held.extend(lps)
                 for kind, text in rs.feed(piece):
                     if text:
-                        self._sse(chunk({"reasoning_content" if kind == "reasoning" else "content": text}))
+                        self._sse(chunk({"reasoning_content" if kind == "reasoning" else "content": text},
+                                        lps=held[:]))
+                        held.clear()
 
-            n, finish = self._run(ids, sampling, on_text, _stops(body), save_at, keep_at)
+            n, finish, rest = self._run(ids, sampling, on_text, _stops(body), save_at, keep_at)
+            held.extend(rest)
             for kind, text in rs.finish():
                 if text:
-                    self._sse(chunk({"reasoning_content" if kind == "reasoning" else "content": text}))
+                    self._sse(chunk({"reasoning_content" if kind == "reasoning" else "content": text}, lps=held[:]))
+                    held.clear()
             if rs.tool_calls:
                 self._sse(chunk({"tool_calls": [dict(c, index=i) for i, c in enumerate(rs.tool_calls)]}))
                 finish = "tool_calls"
-            self._sse(chunk({}, finish))
+            self._sse(chunk({}, finish, lps=held))
             if _include_usage(body):
                 self._sse({"id": cid, "object": "chat.completion.chunk", "created": created, "model": NAME,
                            "choices": [], "usage": _usage(len(ids), n)})
             self._sse(b"[DONE]")
             return
         parts = []
-        n, finish = self._run(ids, sampling, parts.append, _stops(body), save_at, keep_at)
+        n, finish, _ = self._run(ids, sampling, lambda t, lps: parts.append(t), _stops(body), save_at, keep_at)
         msg = MODEL.chat_format.parse_reply("".join(parts), enable_thinking=thinking, tools=tools)
         if msg.get("tool_calls"):
             finish = "tool_calls"
+        choice = {"index": 0, "message": msg, "finish_reason": finish}
+        if want_lp:
+            choice["logprobs"] = {"content": self._chat_logprobs(MODEL.last_logprobs)}
         self._json(200, {"id": cid, "object": "chat.completion", "created": created, "model": NAME,
-                         "choices": [{"index": 0, "message": msg, "finish_reason": finish}],
-                         "usage": _usage(len(ids), n)})
+                         "choices": [choice], "usage": _usage(len(ids), n)})
 
     # ── /v1/completions ─────────────────────────────────────────────────────────────
     def _completion(self, body: dict):
-        sampling = _sampling(body)
+        sampling = _sampling(body, chat=False)
         prompt = body.get("prompt")
         if not isinstance(prompt, str):
             raise ValueError("prompt must be a string")
         ids = MODEL.encode(prompt)
         _fit(sampling, body, len(ids))
         cid, created = "cmpl-" + uuid.uuid4().hex[:24], int(time.time())
+        want_lp = sampling["logprobs"] >= 0
+
+        def choice(text, finish, lps, offset):
+            c = {"index": 0, "text": text, "finish_reason": finish}
+            if want_lp:
+                c["logprobs"] = self._completion_logprobs(lps, offset)
+            return c
+
         if body.get("stream"):
             self._sse_start()
-            n, finish = self._run(ids, sampling, lambda t: self._sse(
-                {"id": cid, "object": "text_completion", "created": created, "model": NAME,
-                 "choices": [{"index": 0, "text": t, "finish_reason": None}]}), _stops(body))
+            at = [0]
+
+            def on_text(t, lps):
+                self._sse({"id": cid, "object": "text_completion", "created": created, "model": NAME,
+                           "choices": [choice(t, None, lps, at[0])]})
+                at[0] += len(t)
+
+            n, finish, rest = self._run(ids, sampling, on_text, _stops(body))
             self._sse({"id": cid, "object": "text_completion", "created": created, "model": NAME,
-                       "choices": [{"index": 0, "text": "", "finish_reason": finish}]})
+                       "choices": [choice("", finish, rest, at[0])]})
             if _include_usage(body):
                 self._sse({"id": cid, "object": "text_completion", "created": created, "model": NAME,
                            "choices": [], "usage": _usage(len(ids), n)})
             self._sse(b"[DONE]")
             return
         parts = []
-        n, finish = self._run(ids, sampling, parts.append, _stops(body))
+        n, finish, _ = self._run(ids, sampling, lambda t, lps: parts.append(t), _stops(body))
         self._json(200, {"id": cid, "object": "text_completion", "created": created, "model": NAME,
-                         "choices": [{"index": 0, "text": "".join(parts), "finish_reason": finish}],
+                         "choices": [choice("".join(parts), finish, MODEL.last_logprobs, 0)],
                          "usage": _usage(len(ids), n)})
 
 

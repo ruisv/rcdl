@@ -19,6 +19,7 @@
 namespace rcdl::llm {
 
 class Sampler;
+struct TokenLogprobs;
 
 struct LoadOptions {
   /// Tokens the context (the attention layers' key / value cache) holds.
@@ -128,6 +129,9 @@ class Model {
   void feedAll(const int32_t* ids, int n, float* logits);
   /// The logits after the last token fed (as feed() returned them).
   const float* logits() const;
+  /// log p(id) under those logits (their log-softmax, over the whole vocabulary) and the
+  /// top_n most likely tokens with theirs, most likely first (equal logits: the lower id).
+  TokenLogprobs logprobs(int id, int top_n) const;
 
   /// Appends `n` positions whose input rows are given instead of token ids:
   /// an image's rows from the model's vision encoder, [n][hidden] floats in
