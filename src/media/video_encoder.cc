@@ -587,9 +587,13 @@ struct VideoEncoder::Impl {
         return true;
       }
       // Not an error: the encoder's input queue is full because packets are not
-      // being drained (MPP reports that as BUFFER_FULL, or as a timeout once an
-      // input timeout is programmed). Tell the caller to drain and come back.
-      if (ret != MPP_ERR_BUFFER_FULL && ret != MPP_ERR_TIMEOUT) {
+      // being drained. Tell the caller to drain and come back. MPP says so in
+      // more than one way: put_frame returns MPP_NOK both when a programmed
+      // input timeout runs out with no free task (it logs "poll on set timeout")
+      // and, in non-blocking mode, when its two-deep input list stays full for
+      // 10 ms or is locked by the encoder thread; older runtimes and the decoder
+      // use BUFFER_FULL or TIMEOUT for the same thing.
+      if (ret != MPP_ERR_BUFFER_FULL && ret != MPP_ERR_TIMEOUT && ret != MPP_NOK) {
         mpp::check(ret, "encode_put_frame");
       }
       if (Clock::now() >= deadline) return false;
