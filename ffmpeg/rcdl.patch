@@ -170,6 +170,74 @@ index 29ba287..b8c8e43 100644
  } DnnContext;
  
  // Stores pointers to functions for loading, executing, freeing DNN models for one of the backends.
+diff --git a/libavfilter/vf_dnn_classify.c b/libavfilter/vf_dnn_classify.c
+index 8faf668..7453c81 100644
+--- a/libavfilter/vf_dnn_classify.c
++++ b/libavfilter/vf_dnn_classify.c
+@@ -51,6 +51,9 @@ static const AVOption dnn_classify_options[] = {
+ #endif
+ #if (CONFIG_LIBONNXRUNTIME == 1)
+     { "onnx",        "onnx backend flag",          0,                        AV_OPT_TYPE_CONST,     { .i64 = DNN_ONNX },  0, 0, FLAGS, .unit = "backend" },
++#endif
++#if (CONFIG_LIBRCDL == 1)
++    { "rcdl",        "RCDL (Rockchip NPU) backend flag", 0,                  AV_OPT_TYPE_CONST,     { .i64 = DNN_RCDL },  0, 0, FLAGS, .unit = "backend" },
+ #endif
+     { "confidence",  "threshold of confidence",    OFFSET2(confidence),      AV_OPT_TYPE_FLOAT,     { .dbl = 0.5 },  0, 1, FLAGS},
+     { "labels",      "path to labels file",        OFFSET2(labels_filename), AV_OPT_TYPE_STRING,    { .str = NULL }, 0, 0, FLAGS },
+@@ -58,7 +61,7 @@ static const AVOption dnn_classify_options[] = {
+     { NULL }
+ };
+ 
+-AVFILTER_DNN_DEFINE_CLASS(dnn_classify, DNN_OV | DNN_ONNX);
++AVFILTER_DNN_DEFINE_CLASS(dnn_classify, DNN_OV | DNN_ONNX | DNN_RCDL);
+ 
+ static int dnn_classify_post_proc(AVFrame *frame, DNNData *output, uint32_t bbox_index, AVFilterContext *filter_ctx)
+ {
+@@ -202,6 +205,9 @@ static const enum AVPixelFormat pix_fmts[] = {
+     AV_PIX_FMT_YUV420P, AV_PIX_FMT_YUV422P,
+     AV_PIX_FMT_YUV444P, AV_PIX_FMT_YUV410P, AV_PIX_FMT_YUV411P,
+     AV_PIX_FMT_NV12,
++#if CONFIG_LIBRCDL
++    AV_PIX_FMT_DRM_PRIME,  // (rcdl: the decoder's dma-buf, each box cropped straight into the NPU's input)
++#endif
+     AV_PIX_FMT_NONE
+ };
+ 
+@@ -296,6 +302,25 @@ static av_cold void dnn_classify_uninit(AVFilterContext *context)
+     free_classify_labels(ctx);
+ }
+ 
++static int config_input(AVFilterLink *inlink)
++{
++    DnnClassifyContext *ctx = inlink->dst->priv;
++
++    if (inlink->format == AV_PIX_FMT_DRM_PRIME && ctx->dnnctx.backend_type != DNN_RCDL) {
++        av_log(ctx, AV_LOG_ERROR, "DRM_PRIME frames need dnn_backend=rcdl (or hwdownload first)\n");
++        return AVERROR(EINVAL);
++    }
++    return 0;
++}
++
++static const AVFilterPad dnn_classify_inputs[] = {
++    {
++        .name         = "default",
++        .type         = AVMEDIA_TYPE_VIDEO,
++        .config_props = config_input,
++    },
++};
++
+ const FFFilter ff_vf_dnn_classify = {
+     .p.name        = "dnn_classify",
+     .p.description = NULL_IF_CONFIG_SMALL("Apply DNN classify filter to the input."),
+@@ -304,7 +329,7 @@ const FFFilter ff_vf_dnn_classify = {
+     .preinit       = ff_dnn_filter_init_child_class,
+     .init          = dnn_classify_init,
+     .uninit        = dnn_classify_uninit,
+-    FILTER_INPUTS(ff_video_default_filterpad),
++    FILTER_INPUTS(dnn_classify_inputs),
+     FILTER_OUTPUTS(ff_video_default_filterpad),
+     FILTER_PIXFMTS_ARRAY(pix_fmts),
+     .activate      = dnn_classify_activate,
 diff --git a/libavfilter/vf_dnn_detect.c b/libavfilter/vf_dnn_detect.c
 index 99dca85..417a62e 100644
 --- a/libavfilter/vf_dnn_detect.c

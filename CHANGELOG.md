@@ -6,6 +6,9 @@ RCDL 的所有重要变更都记录在这里。格式遵循 [Keep a Changelog](h
 
 ## [Unreleased]
 
+### 新增
+- **ffmpeg-rcdl：`dnn_classify` 的 `rcdl` 后端。**接在 `dnn_detect` 后面，对检测到的框（`target=person` 时只对这一类）逐个分类：RGA 把框直接从解码帧裁进分类模型的输入、拉伸到它的尺寸，NPU 推理，最好的类别加到框上（`labels=`、`confidence=`）。模型是一个图像输入、一个分数向量输出（logits 或概率都行，按第一个框判断）。RGA 收不下的框（比如比它的最小尺寸还小）由 CPU 裁剪缩放。碰到画面边缘的框裁到画面内，而不是像 FFmpeg 的 OpenVINO 后端那样整帧跳过。板上测试：公交车与行人的框都分到了类别，非目标框不分类；只要类别不随缩放方式改变，就与同一模型在 RCDL 这边对同样像素给出的类别相同。
+
 ### 修复
 - **RGA 写进主机内存时，图像首尾偶尔有几十个字节是旧的。**目标是普通内存（numpy 数组、`new` / `malloc` 出来的缓冲、`cv::Mat`，即没有 dma-buf fd 的 `ImageView`）时，RGA 以前按虚拟地址直接写。这样的缓冲首尾所在的 cache 行和别的数据共用（malloc 按 16 字节对齐，cache 行是 64 字节），RGA 工作期间若有别的线程写了这些数据，驱动在任务结束后的 cache 维护会把 CPU 手里的旧行写回去，盖掉 RGA 的结果。不报任何错，只是偶尔在图像开头或结尾出现一小块旧像素。在旁边另开一个线程不停写邻居字节，letterbox、resize、cvtColor、cropResize、copy 每次都出错（两块板都是）。现在 RGA 只写 dma-buf，再由 CPU 拷进主机缓冲，行尾的填充字节保持不动；修复后每次都与写进 dma-buf 的结果逐字节相同。而且更快，因为省掉了驱动每次导入用户页的开销：从 1280×720 NV12 letterbox 到 640×640 NV12，2.26 → 1.73 ms（RK3588S）、1.91 → 1.44 ms（RK3588）。新增检查程序 `rga_host_dst`。
 - **`VideoEncoder` 偶尔把输入队列满报成错误**（`encode_put_frame failed: MPP_NOK (-1)`）。MPP 的编码器在输入超时用完还没有空位、或非阻塞时两帧的输入队列在 10 ms 内腾不出来时，返回的是 `MPP_NOK`，不是解码器用的 `BUFFER_FULL`。现在它和 `BUFFER_FULL` 一样当作背压：`feed()` 返回 false，调用方取走包再送。

@@ -38,7 +38,7 @@ Rockchip 官方给的是三套互不相干的 C 库：`librknnrt`（NPU，闭源
 - **大语言模型也在自研栈上。** Qwen3.5-0.8B 对话（`rcdl.llm`），所有线性层在 NPU 三核上；W8 的困惑度与 float32 只差约 0.2%；用模型自带的 MTP 层做无损投机解码，生成约 38 token/s，是同板 rkllm 的 1.6 倍（默认调频下约 2.8 倍），精度也更高。还能用模型自带的视觉编码器（同样在 NPU 上）读图像（保持宽高比），支持工具调用和思考模式，提供 OpenAI 兼容服务；转换好的模型（含视觉编码器）在 Hugging Face 上，下载即用（[说明](docs/LLM.zh.md)）。
 - **硬件各司其职。** 模型在 NPU，缩放和色彩转换在 RGA，编解码在 VPU。CPU 只做后处理，以及硬件做不了时的回退。
 - **真正的零拷贝。** 解码帧、RGA、NPU 输入张量、编码器共用同一块 dma-buf，中间没有 `memcpy`。
-- **FFmpeg 里也有。** `ffmpeg-rcdl`：FFmpeg 加上板子的硬解硬编、RGA 和 NPU 检测，一条命令从 RTSP 相机到带框的 MP4，帧不离开硬件缓冲（[说明](ffmpeg/README.md)）。
+- **FFmpeg 里也有。** `ffmpeg-rcdl`：FFmpeg 加上板子的硬解硬编、RGA 和 NPU 检测与分类，一条命令从 RTSP 相机到带框的 MP4，帧不离开硬件缓冲（[说明](ffmpeg/README.md)）。
 - **IP 相机和容器文件直接进来。** RTSP、RTMP、SRT、HLS 网络流和 MP4、MKV、MPEG-TS 等文件由 FFmpeg 的 libavformat 拆包，VPU 解码，帧照样是 dma-buf，直接进 RGA 和 NPU；直播流低延迟、断开自动重连，帧带着码流标明的颜色范围和矩阵（[说明](docs/API.md#containers-and-network-streams)）。
 - **ROS 2 里也是零拷贝。** 相机、硬解码 / 硬编码（含 JPEG）、RGA，以及 NPU 上的检测（YOLO、RF-DETR、旋转框）、实例 / 语义分割、姿态、深度、双目、跟踪、分类、人脸（含按图库认人）、文字识别都是标准的 ROS 2 节点，且都是受管（生命周期）节点；帧在节点之间不拷贝，跨进程也一样：一跳 0.8 ms，与分辨率无关（标准图像消息在 1080p 是 24 ms）。另有唤醒词、语音识别、语音合成和语言模型节点，一条 launch 就是一个语音助手。conda 一步安装，与 RoboStack 的 ROS 2 Jazzy 或 Lyrical 并列；用 apt 装的 ROS 2 也可以从源码编译（[说明](docs/ROS2.zh.md)）。
 - **三个 NPU 核都用上。** 异步流水线让检测吞吐从 99 fps 到 481 fps，结果与同步版逐帧一致且保序。

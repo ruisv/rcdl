@@ -1,7 +1,7 @@
 # ffmpeg-rcdl
 
 FFmpeg with the board's hardware in it: the video decoder and encoder (MPP),
-RGA, and detection on the NPU, through RCDL. One command takes a camera's
+RGA, and detection and classification on the NPU, through RCDL. One command takes a camera's
 stream, detects on every frame, draws the boxes and encodes the result, and no
 frame leaves the hardware's dma-bufs on the way:
 
@@ -15,8 +15,16 @@ ffmpeg-rcdl -c:v h264_rkmpp -i "rtsp://user:password@camera/stream" \
 |---|---|
 | `h264_rkmpp`, `hevc_rkmpp`, `vp8_rkmpp`, `vp9_rkmpp` (decoders), `h264_rkmpp`, `hevc_rkmpp` (encoders) | FFmpeg's own, on the board's MPP; DRM_PRIME frames (dma-bufs) out of the decoders and into the encoders |
 | `dnn_detect=dnn_backend=rcdl:model=...` | detection on the NPU: any detection model RCDL runs (`.rnpu`, or `.rknn` on the vendor runtime). The frame goes into the model's input by RGA, a DRM_PRIME frame by its dma-buf. Boxes become the frame's detection side data (`labels=` a file of class names, one a line, such as `data/coco_labels.txt`; `confidence=` the threshold). Backend options: `score` (the model's own threshold, 0.1), `iou` (NMS, 0.45), `npu_core` (-1 any, 0, 1, 2) |
+| `dnn_classify=dnn_backend=rcdl:model=...` | classification on the NPU, of the boxes a `dnn_detect` before it found (`target=person`: only those with that label): each box is cropped by RGA straight into the model's input, stretched to its size (the CPU takes a box RGA cannot, such as one under its smallest size), and the best class is added to the box (`labels=`, `confidence=` as above, default 0.5). The model: one image input, one score vector out (logits or probabilities). A box at the frame's edge is clipped, not skipped. Backend option: `npu_core` |
 | `drawbox_rcdl=color=lime:thickness=3` | outlines those boxes, on DRM_PRIME frames too (software frames as well) |
 | `scale_rcdl=w=1280:h=-2[:format=rgb24][:letterbox=1]` | DRM_PRIME frames scaled and converted by RGA (the CPU where RGA cannot) |
+
+Detection, then the class of each person:
+
+```bash
+ffmpeg-rcdl -c:v h264_rkmpp -i in.mp4 -vf "dnn_detect=dnn_backend=rcdl:model=yolo11n_rk3588.rnpu:labels=data/coco_labels.txt,\
+dnn_classify=dnn_backend=rcdl:model=resnet18_rk3588.rnpu:target=person:labels=imagenet_labels.txt,showinfo" -f null -
+```
 
 Software filters take DRM_PRIME frames after `hwdownload,format=nv12`. A
 frame's colour range and matrix (`color_range`, `colorspace`) say how RCDL

@@ -92,6 +92,71 @@ def test_dnn_detect_gives_rcdls_own_detections(bus_video, decoder):
             assert abs(a[1] - b[1]) < 2e-4 and max(abs(a[k] - b[k]) for k in range(2, 6)) <= 2.01, (i, a, b)
 
 
+CLASSIFIER = os.path.join(MODELS, "resnet18_rk3588.rnpu")
+
+
+def classified_by_ffmpeg(video, target, frames):
+    err = ff("-c:v", "h264_rkmpp", "-i", video, "-frames:v", str(frames), "-vf",
+             f"dnn_detect=dnn_backend=rcdl:model={MODEL}:labels={LABELS}:confidence=0.4,"
+             f"dnn_classify=dnn_backend=rcdl:model={CLASSIFIER}:confidence=0:target={target},showinfo",
+             "-f", "null", "-").stderr
+    out, cur, box = [], None, None
+    for line in err.splitlines():
+        if re.search(r"\] n: *\d+ ", line):
+            cur = []
+            out.append(cur)
+        m = re.search(r"region: \((-?\d+), (-?\d+)\) -> \((-?\d+), (-?\d+)\), label: (.*?), confidence", line)
+        if m and cur is not None:
+            box = [m.group(5), tuple(map(int, m.group(1, 2, 3, 4)))]
+            cur.append(box)
+        m = re.search(r"classify: +label: (\d+), confidence: (\d+)/(\d+)", line)
+        if m and box is not None:
+            box.append((int(m.group(1)), int(m.group(2)) / int(m.group(3))))
+    return out, err
+
+
+@pytest.mark.skipif(not os.path.isfile(CLASSIFIER), reason="needs resnet18_rk3588.rnpu in RCDL_MODELS")
+@pytest.mark.parametrize("target", ["bus", "person"])
+def test_dnn_classify_labels_the_detected_boxes(bus_video, target):
+    """dnn_detect, then dnn_classify=dnn_backend=rcdl on the boxes labelled `target`, on the
+    board decoder's DRM_PRIME frames: each such box, and only those, gets a class, and it is the
+    class the same model gives the same pixels on RCDL's side (the box cut from the frame
+    converted by RGA and stretched to the input by OpenCV) wherever that answer does not depend on
+    how the box is resampled. A small box can: the 62-pixel-wide person at the frame's edge is
+    class 634 at 0.68 stretched with an area filter and class 98 at 0.13 bilinearly, so a box
+    counts only when both agree with a clear margin. Its probabilities then agree roughly."""
+    cv2 = pytest.importorskip("cv2")
+    got, err = classified_by_ffmpeg(bus_video, target, 5)
+    assert len(got) >= 5, err[-2000:]  # (the filters may see a frame past the output's last)
+    got = got[:5]
+    eng = rcdl.Engine(CLASSIFIER)
+    h, w = eng.input_shape(0)[1:3]
+    checked = 0
+    for boxes, f in zip(got, rcdl.decode_video(bus_video)):
+        rgb = f.letterbox(f.width, f.height, dst_fmt="rgb888", backend="rga")[0]
+        assert any(b[0] == target for b in boxes)
+        for b in boxes:
+            if b[0] != target:
+                assert len(b) == 2, b  # (not classified)
+                continue
+            assert len(b) == 3, b
+            label, conf = b[2]
+            x0, y0, x1, y1 = (v & ~1 for v in (max(b[1][0], 0), max(b[1][1], 0), min(b[1][2], f.width), min(b[1][3], f.height)))
+            refs = []
+            for how in (cv2.INTER_AREA, cv2.INTER_LINEAR):
+                crop = cv2.resize(np.ascontiguousarray(rgb[y0:y1, x0:x1]), (w, h), interpolation=how)
+                logits = eng.infer([crop[None]])[0].ravel()
+                p = np.exp(logits - logits.max())
+                p /= p.sum()
+                top = np.argsort(p)[::-1]
+                refs.append((top[0], p[top[0]], p[top[0]] - p[top[1]]))
+            if refs[0][0] == refs[1][0] and min(r[2] for r in refs) > 0.2:
+                assert label == refs[0][0], (b, refs)
+                assert min(abs(conf - r[1]) for r in refs) < 0.2, (b, refs)
+                checked += 1
+    assert checked >= 3, got
+
+
 def test_detect_draw_and_encode_in_one_command(bus_video, tmp_path):
     """Decoder -> dnn_detect -> drawbox_rcdl -> encoder, every frame on the hardware's dma-bufs:
     the file has every frame, with the boxes on it."""

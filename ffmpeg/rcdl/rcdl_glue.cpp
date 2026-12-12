@@ -19,7 +19,9 @@
  * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
  */
 
+#include <algorithm>
 #include <cerrno>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -223,6 +225,11 @@ rcdl::PreprocBackend backendOf(int b) {
     return b == 1 ? rcdl::PreprocBackend::Rga : b == 2 ? rcdl::PreprocBackend::Cpu : rcdl::PreprocBackend::Auto;
 }
 
+rcdl::NpuCore coreOf(int core) {
+    return core == 0 ? rcdl::NpuCore::Core0 : core == 1 ? rcdl::NpuCore::Core1 : core == 2 ? rcdl::NpuCore::Core2
+                                                                                         : rcdl::NpuCore::Auto;
+}
+
 }  // namespace
 
 struct RcdlDetector {
@@ -230,6 +237,14 @@ struct RcdlDetector {
     std::unique_ptr<rcdl::DetectionPipeline> pipe;
     std::vector<RcdlBox> boxes;
     std::unique_ptr<rcdl::Image> copy;
+};
+
+struct RcdlClassifier {
+    std::unique_ptr<rcdl::Engine> engine;
+    int classes = 0;
+    int softmax = -1;  // (-1: not decided yet; 0: the model gives probabilities; 1: it gives logits)
+    std::vector<float> scores;
+    std::unique_ptr<rcdl::Image> copy, rgb;
 };
 
 extern "C" {
@@ -242,8 +257,7 @@ RcdlDetector *ff_rcdl_detector_open(const char *model, float conf, float iou, in
     try {
         auto d = std::make_unique<RcdlDetector>();
         rcdl::EngineOptions eo;
-        eo.core = core == 0 ? rcdl::NpuCore::Core0 : core == 1 ? rcdl::NpuCore::Core1 : core == 2 ? rcdl::NpuCore::Core2
-                                                                                               : rcdl::NpuCore::Auto;
+        eo.core = coreOf(core);
         d->engine = std::make_unique<rcdl::Engine>(model, eo);
         rcdl::PipelineConfig pc;
         pc.detect.conf_thresh = pc.ltrb.conf_thresh = conf;
@@ -283,6 +297,107 @@ int ff_rcdl_detector_run(RcdlDetector *det, const AVFrame *frame, const RcdlBox 
         *boxes = det->boxes.data();
         *count = int(det->boxes.size());
         if (ran) *ran = det->pipe->lastBackend() == rcdl::PreprocBackend::Rga ? RCDL_RAN_RGA : RCDL_RAN_CPU;
+        return 0;
+    } catch (const std::exception &e) {
+        say(err, err_len, e.what());
+        return AVERROR_EXTERNAL;
+    }
+}
+
+RcdlClassifier *ff_rcdl_classifier_open(const char *model, int core, char *err, size_t err_len) {
+    try {
+        auto c = std::make_unique<RcdlClassifier>();
+        rcdl::EngineOptions eo;
+        eo.core = coreOf(core);
+        c->engine = std::make_unique<rcdl::Engine>(model, eo);
+        if (c->engine->numInputs() != 1 || c->engine->inputType(0) != rcdl::TensorType::Uint8) {
+            say(err, err_len, "dnn_classify takes a classifier with one uint8 image input (a quantized model)");
+            return nullptr;
+        }
+        c->classes = rcdl::classCountFromShape(c->engine->outputShape(0));
+        c->scores.resize(std::size_t(c->classes));
+        rcdl::engineInputView(*c->engine, 0, rcdl::PixelFormat::RGB888);  // (throws unless an image input)
+        return c.release();
+    } catch (const std::exception &e) {
+        say(err, err_len, e.what());
+        return nullptr;
+    }
+}
+
+void ff_rcdl_classifier_close(RcdlClassifier **cls) {
+    if (!cls) return;
+    delete *cls;
+    *cls = nullptr;
+}
+
+void ff_rcdl_classifier_input(const RcdlClassifier *cls, int *width, int *height) {
+    const rcdl::ImageView in = rcdl::engineInputView(*cls->engine, 0, rcdl::PixelFormat::RGB888);
+    *width = in.width;
+    *height = in.height;
+}
+
+int ff_rcdl_classifier_run(RcdlClassifier *c, const AVFrame *frame, int x, int y, int w, int h,
+                           const float **probs, int *count, int *ran, char *err, size_t err_len) {
+    try {
+        *count = 0;
+        rcdl::ImageView v;
+        std::string why;
+        const int r = view(frame, &v, &c->copy, &why);
+        if (r < 0) {
+            say(err, err_len, "RCDL cannot read " + why);
+            return r;
+        }
+        int x0 = std::max(x, 0), y0 = std::max(y, 0);
+        int x1 = std::min(x + w, frame->width), y1 = std::min(y + h, frame->height);
+        if (rcdl::isPlanarYuv(v.format)) {  // (chroma comes in pairs: the box on even pixels)
+            x0 &= ~1;
+            y0 &= ~1;
+            x1 &= ~1;
+            y1 &= ~1;
+        }
+        if (x1 - x0 < 2 || y1 - y0 < 2) return 0;
+        const rcdl::ImageView dst = rcdl::engineInputView(*c->engine, 0, rcdl::PixelFormat::RGB888);
+        bool by_rga = false;
+        try {
+            rcdl::rgaCropResize(dst, v, x0, y0, x1 - x0, y1 - y0);
+            by_rga = true;
+        } catch (const rcdl::Error &) {
+            // (RGA refused this box: below its smallest size, or scaled past 16x. The CPU takes
+            // it from the frame, or from an RGB copy of a frame it cannot address by the box.)
+        }
+        if (!by_rga) {
+            rcdl::ImageView src = v;
+            if (!v.data || rcdl::bytesPerPixel(v.format) <= 0) {
+                if (!c->rgb || c->rgb->width() != v.width || c->rgb->height() != v.height)
+                    c->rgb = std::make_unique<rcdl::Image>(rcdl::Image::alloc(v.width, v.height, rcdl::PixelFormat::RGB888));
+                src = c->rgb->view();
+                rcdl::cvtColor(src, v, rcdl::PreprocBackend::Cpu);
+            }
+            rcdl::ImageView sub = src;
+            sub.fd = -1;  // (the box starts inside the buffer: by its address)
+            sub.data = src.bytePtr() + std::size_t(y0) * src.rowBytes() +
+                       std::size_t(x0) * std::size_t(rcdl::bytesPerPixel(src.format));
+            sub.width = x1 - x0;
+            sub.height = y1 - y0;
+            sub.wstride = src.effWStride();
+            sub.hstride = sub.height;
+            sub.size = 0;
+            rcdl::resize(dst, sub, rcdl::PreprocBackend::Cpu);
+        }
+        c->engine->infer();
+        float *s = c->scores.data();
+        const int n = c->classes;
+        c->engine->outputAsFloat(0, s, std::size_t(n));
+        if (c->softmax < 0) c->softmax = rcdl::looksLikeProbabilities(s, n) ? 0 : 1;
+        if (c->softmax) {
+            const float top = *std::max_element(s, s + n);
+            double sum = 0;
+            for (int i = 0; i < n; ++i) sum += (s[i] = std::exp(s[i] - top));
+            for (int i = 0; i < n; ++i) s[i] = float(s[i] / sum);
+        }
+        *probs = s;
+        *count = n;
+        if (ran) *ran = by_rga ? RCDL_RAN_RGA : RCDL_RAN_CPU;
         return 0;
     } catch (const std::exception &e) {
         say(err, err_len, e.what());

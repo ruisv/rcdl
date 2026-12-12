@@ -73,6 +73,30 @@ void ff_rcdl_detector_input(const RcdlDetector *det, int *width, int *height);
 int ff_rcdl_detector_run(RcdlDetector *det, const AVFrame *frame, const RcdlBox **boxes,
                          int *count, int *ran, char *err, size_t err_len);
 
+/* ---- classification (the DNN backend, dnn_classify) ---------------------- */
+
+typedef struct RcdlClassifier RcdlClassifier;
+
+/**
+ * A classification model (one uint8 image input, one score vector out) on the
+ * NPU. `core`: -1 any, 0..2 that core. NULL on failure, `err` says why.
+ */
+RcdlClassifier *ff_rcdl_classifier_open(const char *model, int core, char *err, size_t err_len);
+void ff_rcdl_classifier_close(RcdlClassifier **cls);
+/** The model's input size. */
+void ff_rcdl_classifier_input(const RcdlClassifier *cls, int *width, int *height);
+/**
+ * Class probabilities for the (x, y, w, h) rectangle of `frame`, cropped and
+ * stretched into the model's input by RGA (or the CPU where RGA cannot). The
+ * rectangle is clipped to the frame; `*count` is 0 when nothing of it is left.
+ * The model's scores are taken as probabilities when they already are
+ * (non-negative, summing to 1, judged on the first box), otherwise passed
+ * through a softmax. `*probs` is owned by the classifier and valid until the
+ * next call. 0, or a negative AVERROR with `err` filled.
+ */
+int ff_rcdl_classifier_run(RcdlClassifier *cls, const AVFrame *frame, int x, int y, int w, int h,
+                           const float **probs, int *count, int *ran, char *err, size_t err_len);
+
 /* ---- RGA: scale, convert, draw ------------------------------------------ */
 
 /**

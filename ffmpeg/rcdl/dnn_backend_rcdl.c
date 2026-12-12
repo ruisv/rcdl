@@ -1,14 +1,21 @@
 /*
- * DNN backend on RCDL: a detection model on the board's NPU (RK3588 and
- * relatives), for the dnn_detect filter.
+ * DNN backend on RCDL: detection and classification models on the board's
+ * NPU (RK3588 and relatives), for the dnn_detect and dnn_classify filters.
  *
- *   dnn_detect=dnn_backend=rcdl:model=yolo11n.rnpu:labels=coco.txt:confidence=0.4
+ *   dnn_detect=dnn_backend=rcdl:model=yolo11n.rnpu:labels=coco.txt:confidence=0.4,
+ *   dnn_classify=dnn_backend=rcdl:model=resnet18.rknn:labels=imagenet.txt:target=person
  *
- * RCDL runs the whole detection: the frame into the model's input by RGA (a
- * DRM_PRIME frame by its dma-buf, without a copy), the model on the NPU, the
- * head decoded and NMS. The boxes go back to the filter in the SSD layout
+ * Detection: RCDL runs the whole of it, the frame into the model's input by
+ * RGA (a DRM_PRIME frame by its dma-buf, without a copy), the model on the NPU,
+ * the head decoded and NMS. The boxes go back to the filter in the SSD layout
  * ([1, 1, N, 7]: image, label, score, x0, y0, x1, y1 in [0, 1]), which turns
  * them into the frame's detection side data.
+ *
+ * Classification: each box of the frame's detection side data (those labelled
+ * `target`, when it is set) is cropped by RGA straight into the model's input,
+ * stretched to its size, and its class probabilities go to the filter, which
+ * adds the best class to the box. A box is clipped to the frame rather than
+ * skipped when it touches the frame's edge.
  *
  * This file is part of FFmpeg.
  *
@@ -28,6 +35,8 @@
  */
 
 #include "dnn_backend_common.h"
+#include "libavutil/avstring.h"
+#include "libavutil/detection_bbox.h"
 #include "libavutil/mem.h"
 #include "libavutil/opt.h"
 #include "../rcdl_glue.h"
@@ -36,10 +45,11 @@ typedef struct RCDLModel {
     DNNModel model;
     DnnContext *ctx;
     RcdlDetector *det;
+    RcdlClassifier *cls;
     Queue *task_queue;
     float *ssd;      // the boxes in the SSD layout
     int ssd_boxes;   // room for this many
-    int64_t frames, cpu_frames;  // (frames run, and those RGA could not take)
+    int64_t frames, cpu_frames;  // (frames or boxes run, and those RGA could not take)
 } RCDLModel;
 
 #define OFFSET(x) offsetof(RCDLOptions, x)
@@ -57,7 +67,10 @@ static int get_input_rcdl(DNNModel *model, DNNData *input, const char *input_nam
     RCDLModel *m = (RCDLModel *)model;
     int w, h;
 
-    ff_rcdl_detector_input(m->det, &w, &h);
+    if (m->cls)
+        ff_rcdl_classifier_input(m->cls, &w, &h);
+    else
+        ff_rcdl_detector_input(m->det, &w, &h);
     input->dt = DNN_UINT8;
     input->order = DCO_RGB;
     input->layout = DL_NHWC;
@@ -78,8 +91,8 @@ static void dnn_free_model_rcdl(DNNModel **model)
         return;
     m = (RCDLModel *)*model;
     if (m->cpu_frames)
-        av_log(m->ctx, AV_LOG_VERBOSE, "%"PRId64" of %"PRId64" frames went into the model's input by the CPU "
-               "(RGA could not take them)\n", m->cpu_frames, m->frames);
+        av_log(m->ctx, AV_LOG_VERBOSE, "%"PRId64" of %"PRId64" %s went into the model's input by the CPU "
+               "(RGA could not take them)\n", m->cpu_frames, m->frames, m->cls ? "boxes" : "frames");
     while (m->task_queue && ff_queue_size(m->task_queue) != 0) {
         TaskItem *item = ff_queue_pop_front(m->task_queue);
         av_frame_free(&item->in_frame);
@@ -88,6 +101,7 @@ static void dnn_free_model_rcdl(DNNModel **model)
     }
     ff_queue_destroy(m->task_queue);
     ff_rcdl_detector_close(&m->det);
+    ff_rcdl_classifier_close(&m->cls);
     av_freep(&m->ssd);
     av_freep(model);
 }
@@ -97,17 +111,21 @@ static DNNModel *dnn_load_model_rcdl(DnnContext *ctx, DNNFunctionType func_type,
     RCDLModel *m;
     char err[512] = "";
 
-    if (func_type != DFT_ANALYTICS_DETECT) {
-        av_log(ctx, AV_LOG_ERROR, "the rcdl backend runs detection models (the dnn_detect filter)\n");
+    if (func_type != DFT_ANALYTICS_DETECT && func_type != DFT_ANALYTICS_CLASSIFY) {
+        av_log(ctx, AV_LOG_ERROR, "the rcdl backend runs detection and classification models "
+               "(the dnn_detect and dnn_classify filters)\n");
         return NULL;
     }
     m = av_mallocz(sizeof(*m));
     if (!m)
         return NULL;
     m->ctx = ctx;
-    m->det = ff_rcdl_detector_open(ctx->model_filename, ctx->rcdl_option.score, ctx->rcdl_option.iou,
-                                   ctx->rcdl_option.npu_core, err, sizeof(err));
-    if (!m->det) {
+    if (func_type == DFT_ANALYTICS_CLASSIFY)
+        m->cls = ff_rcdl_classifier_open(ctx->model_filename, ctx->rcdl_option.npu_core, err, sizeof(err));
+    else
+        m->det = ff_rcdl_detector_open(ctx->model_filename, ctx->rcdl_option.score, ctx->rcdl_option.iou,
+                                       ctx->rcdl_option.npu_core, err, sizeof(err));
+    if (!m->det && !m->cls) {
         av_log(ctx, AV_LOG_ERROR, "%s: %s\n", ctx->model_filename, err);
         av_free(m);
         return NULL;
@@ -122,6 +140,51 @@ static DNNModel *dnn_load_model_rcdl(DnnContext *ctx, DNNFunctionType func_type,
     m->model.filter_ctx = filter_ctx;
     m->model.func_type = func_type;
     return &m->model;
+}
+
+/* Every box of the frame (those labelled `target`, when it is set) through the classifier. */
+static int classify_boxes(RCDLModel *m, const DNNModel *model, AVFrame *frame, const char *target)
+{
+    AVFrameSideData *sd = av_frame_get_side_data(frame, AV_FRAME_DATA_DETECTION_BBOXES);
+    AVDetectionBBoxHeader *header;
+    char err[512] = "";
+
+    if (!sd || !sd->size)
+        return 0;
+    header = (AVDetectionBBoxHeader *)sd->data;
+    for (uint32_t i = 0; i < header->nb_bboxes; i++) {
+        AVDetectionBBox *bbox = av_get_detection_bbox(header, i);
+        const float *probs = NULL;
+        DNNData out = { 0 };
+        int n = 0, ran = RCDL_RAN_RGA, ret;
+
+        if (target && av_strncasecmp(bbox->detect_label, target, sizeof(bbox->detect_label)) != 0)
+            continue;
+        if (bbox->classify_count >= AV_NUM_DETECTION_BBOX_CLASSIFY)
+            continue;
+        ret = ff_rcdl_classifier_run(m->cls, frame, bbox->x, bbox->y, bbox->w, bbox->h, &probs, &n, &ran,
+                                     err, sizeof(err));
+        if (ret < 0) {
+            av_log(m->ctx, AV_LOG_ERROR, "%s\n", err);
+            return ret;
+        }
+        if (n == 0)
+            continue;  // (nothing of the box inside the frame)
+        m->frames++;
+        if (ran == RCDL_RAN_CPU && !m->cpu_frames++)
+            av_log(m->ctx, AV_LOG_VERBOSE, "RGA could not take box %u of a frame: the CPU put it into the model's input\n", i);
+        out.data = (void *)probs;
+        out.dims[0] = 1;
+        out.dims[1] = 1;
+        out.dims[2] = 1;
+        out.dims[3] = n;
+        out.dt = DNN_FLOAT;
+        out.layout = DL_NONE;
+        ret = model->classify_post_proc(frame, &out, i, model->filter_ctx);
+        if (ret < 0)
+            return ret;
+    }
+    return 0;
 }
 
 static int dnn_execute_model_rcdl(const DNNModel *model, DNNExecBaseParams *exec_params)
@@ -155,6 +218,17 @@ static int dnn_execute_model_rcdl(const DNNModel *model, DNNExecBaseParams *exec
         return ret;
     }
 
+    if (m->cls) {
+        if (!model->classify_post_proc) {
+            av_log(ctx, AV_LOG_ERROR, "the classify filter gives no post-processing\n");
+            return AVERROR(EINVAL);
+        }
+        ret = classify_boxes(m, model, task->in_frame, ((DNNExecClassificationParams *)exec_params)->target);
+        if (ret < 0)
+            return ret;
+        task->inference_done++;
+        return 0;
+    }
     ret = ff_rcdl_detector_run(m->det, task->in_frame, &boxes, &n, &ran, err, sizeof(err));
     if (ret < 0) {
         av_log(ctx, AV_LOG_ERROR, "%s\n", err);
