@@ -955,6 +955,17 @@ Chinese, ARPAbet phones for English — then optional `:boost` and
 - **`KwsDetection`** — `keyword`, `index` (its line), `start`, `end`,
   `tokens`.
 
+**Run the encoder on the open runtime when other work shares the board.** On
+librknnrt (the `.rknn`), this model's output changes from run to run while
+other processes stream through memory, even with identical inputs. On RK3588
+with librknnrt 2.3.2, another process copying 64 MB buffers made 18 of 20 runs
+differ. The lowest per-frame cosine against the float model on a test clip
+fell from 0.997 to 0.960. A large language model generating on the same board
+is exactly that kind of load. The open runtime (`RCDL_OPEN_NPU=1` with the
+`.rnpu` beside the `.rknn`, see [`OPEN_NPU.md`](OPEN_NPU.md)) gives identical
+output every run under the same load. Under the same test, the other 46
+`.rknn` builds in the registry gave identical output on librknnrt too.
+
 ### Voice commands (closed set)
 
 A robot taking spoken commands needs to know *which* command was said, not a
