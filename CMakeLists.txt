@@ -292,6 +292,7 @@ if(RCDL_BUILD_EXAMPLES)
   rcdl_example(npu_bench)
   rcdl_example(dma_buf_probe)
   rcdl_example(rga_probe)
+  rcdl_example(rga_host_dst)  # RGA into host memory while the neighbouring bytes are written
   rcdl_example(det_demo)
   rcdl_example(video_decode)
   rcdl_example(video_roundtrip)

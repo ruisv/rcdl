@@ -468,6 +468,49 @@ owns that, via `DmaBuf::syncStart()/syncEnd()` or the free functions
 CPU fill fallback in §3, which flushes what it wrote before the blit that
 follows. The RKNN runtime flushes its own I/O tensors around `rknn_run`.
 
+### 7.1 RGA never writes host memory by address
+
+A destination without a dma-buf fd — a numpy array, a `cv::Mat`, anything from
+`malloc` — is not handed to RGA by its virtual address. RGA writes a dma-buf
+of the same layout and the CPU copies the pixels into the host buffer, row by
+row, leaving each row's padding (or the rest of a larger image the view is a
+window into) alone. A host *source* is still passed by address: RGA only reads
+it.
+
+The reason is a measurement, and like §3.3 the failure is silent. `malloc`
+aligns to 16 bytes and a cache line is 64, so a host buffer shares its first
+and last lines with other data. If the CPU writes that data while the job is
+running, the driver's cache maintenance after the job cleans and invalidates
+the partially-owned line, writing the CPU's old copy of it back over what RGA
+wrote. `./build/rga_host_dst` letterboxes, resizes, converts, crops and copies
+from 1280×720 NV12 into such a buffer while a second thread writes the bytes
+just outside it:
+
+| | RK3588S, kernel 6.1.118 | RK3588, kernel 6.1.141 |
+|---|---|---|
+| by address (0.8.0), neighbours written | every job wrong: 64–72 bytes, at the two ends | every job wrong, same bytes |
+| by address, no neighbour writes | 0 of 2000 | — |
+| by address, both ends on a line boundary | 0 of 3000 | — |
+| through a dma-buf (now) | 0 of 300 per op | 0 of 300 per op |
+
+librga 1.10.6 on both. In a real program the neighbouring data is whatever
+`malloc` put next to the buffer, so the patch of old bytes showed up once in a
+while rather than every time.
+
+The copy costs less than what it replaces — importing the user pages on every
+call — so the staged write is also the faster one:
+
+| from 1280×720 NV12 (schedutil) | RK3588S, by address → staged | RK3588 |
+|---|---|---|
+| letterbox to 360×270 RGB | 1.41 → 1.14 ms | 1.16 → 1.02 ms |
+| letterbox to 640×640 NV12 | 2.26 → 1.73 ms | 1.91 → 1.44 ms |
+| cvtColor to 1280×720 RGB | 2.48 → 1.77 ms | 2.28 → 1.74 ms |
+| copy to a 1280×720 NV12 | 1.53 → 1.04 ms | 1.44 → 1.01 ms |
+
+Each thread keeps its staging buffer (up to 16 MB) for the next call. The
+fastest path is still a dma-buf destination (`rcdl::Image`, an NPU input
+tensor), which needs neither the stage nor the copy.
+
 ## 8. Format map
 
 | `rcdl::PixelFormat` | RGA format | Notes |

@@ -120,12 +120,7 @@ def test_scale_rcdl_converts_as_rcdl_does(bus_video, tmp_path):
     for i, f in enumerate(rcdl.decode_video(bus_video)):
         if i == len(got):
             break
-        # (the reference is RGA writing an ordinary heap buffer, which now and then leaves a patch
-        # of stale bytes behind; one clean conversion out of three is the reference)
-        for _ in range(3):
-            want = f.letterbox(270, 360, dst_fmt="rgb888", backend="rga")[0]
-            if np.array_equal(want, got[i]):
-                break
+        want = f.letterbox(270, 360, dst_fmt="rgb888", backend="rga")[0]
         assert np.array_equal(want, got[i]), (i, np.abs(want.astype(int) - got[i].astype(int)).max())
 
 

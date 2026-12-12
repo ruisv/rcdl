@@ -89,6 +89,130 @@ rga_buffer_t wrap(const ImageView& v, const char* which) {
   return wrapbuffer_virtualaddr_t(v.data, v.width, v.height, v.effWStride(), v.effHStride(), fmt);
 }
 
+// --- host destinations ------------------------------------------------------------
+//
+// RGA never WRITES host memory through its virtual address: it writes a dma-buf
+// and the CPU copies the pixels over. Measured (RK3588S, BSP 6.1.118, librga
+// 1.10.6): a host buffer that shares its first or last cache line with other
+// data — any malloc'd buffer, since malloc aligns to 16 bytes and a line is 64 —
+// comes back with that line's OLD bytes whenever the CPU writes the
+// neighbouring data while the job runs. The driver's cache maintenance after
+// the job cleans and invalidates a partial line, which writes the CPU's stale
+// copy of it back over what RGA wrote. With a second thread writing the bytes
+// just outside the buffer, 2000 of 2000 letterboxes came back wrong (the 16-48
+// bytes of each unaligned end); with no such writer 0 of 2000, and with both
+// ends on a line boundary 0 of 3000. Nothing errors, so in a real program it
+// shows up now and then as a small patch of stale pixels at the start or end of
+// an image.
+//
+// The staged write is also the faster one: importing the user pages costs more
+// than the copy. From 1280x720 NV12 (schedutil, before -> after): letterbox to
+// 640x640 NV12 2.26 -> 1.73 ms on the RK3588S, 1.91 -> 1.44 on the RK3588;
+// cvtColor to 1280x720 RGB 2.48 -> 1.77 and 2.28 -> 1.74; a copy 1.53 -> 1.04
+// and 1.44 -> 1.01 (examples/rga_host_dst.cc). A source in host memory is only
+// read, which the same cache maintenance cannot damage, so it is still handed
+// over by address.
+
+// One thread's stage, kept for its next call (allocating a dma-buf costs more
+// than the copy). A stage bigger than this is allocated per call instead, so
+// one 4K conversion does not pin 25 MB for the life of the thread.
+constexpr std::size_t kKeepStage = std::size_t{16} << 20;
+
+DmaBuf& stageBuffer(std::size_t bytes, DmaBuf* own) {
+  if (bytes > kKeepStage) {
+    *own = DmaBuf::alloc(bytes);
+    return *own;
+  }
+  thread_local DmaBuf kept;
+  if (!kept.valid() || kept.size() < bytes) {
+    kept.release();  // before the new one, so the peak is one stage, not two
+    kept = DmaBuf::alloc(bytes);
+  }
+  return kept;
+}
+
+// Copy the pixels of `from` into `to`, two views of one layout, plane by plane
+// and row by row. The bytes past each row's width are left alone: a host view
+// may be a window into a larger image, whose neighbouring pixels sit there.
+void copyPixels(const ImageView& to, const ImageView& from) {
+  std::uint8_t* d = to.bytePtr();
+  const std::uint8_t* s = from.bytePtr();
+  const auto rows = [&](std::size_t offset, std::size_t stride, std::size_t row, int count) {
+    if (row == stride) {
+      std::memcpy(d + offset, s + offset, stride * static_cast<std::size_t>(count));
+      return;
+    }
+    for (int r = 0; r < count; ++r) {
+      const std::size_t at = offset + static_cast<std::size_t>(r) * stride;
+      std::memcpy(d + at, s + at, row);
+    }
+  };
+  const std::size_t ws = static_cast<std::size_t>(from.effWStride());
+  const int bpp = bytesPerPixel(from.format);
+  if (bpp > 0) {
+    rows(0, ws * static_cast<std::size_t>(bpp),
+         static_cast<std::size_t>(from.width) * static_cast<std::size_t>(bpp), from.height);
+    return;
+  }
+  // 4:2:0: the luma plane, then the chroma at half the rows (see ImageView),
+  // never more rows than the chroma plane holds.
+  const std::size_t w = static_cast<std::size_t>(from.width);
+  const int ch = std::min((from.height + 1) / 2, from.effHStride() / 2);
+  rows(0, ws, w, from.height);
+  if (from.format == PixelFormat::YUV420P) {
+    const std::size_t cs = ws / 2;
+    const std::size_t cw = std::min((w + 1) / 2, cs);
+    const std::size_t quarter = cs * static_cast<std::size_t>(from.effHStride() / 2);
+    rows(from.uvOffset(), cs, cw, ch);
+    rows(from.uvOffset() + quarter, cs, cw, ch);
+  } else {  // NV12 / NV21: one interleaved plane at the luma stride
+    rows(from.uvOffset(), ws, std::min((w + 1) / 2 * 2, ws), ch);
+  }
+}
+
+// The destination an op hands RGA: `dst` itself when it is a dma-buf, else a
+// dma-buf stage of the same layout. commit() copies the result into the host
+// buffer; an op that throws never gets there, so a failure leaves the caller's
+// pixels as they were.
+class HostStage {
+ public:
+  /// `keep`: the op paints only part of `dst`, so the stage starts as its copy.
+  HostStage(const ImageView& dst, bool keep) : view_(dst) {
+    RCDL_REQUIRE(dst.valid(), ("RGA: dst view is not usable: " + dst.describe()).c_str());
+    if (dst.fd >= 0) return;
+    const std::size_t bytes = imageBytes(dst.format, dst.effWStride(), dst.effHStride());
+    RCDL_REQUIRE(bytes > 0, "RGA: cannot size the host destination's stage");
+    host_ = &dst;
+    buf_ = &stageBuffer(bytes, &own_);
+    view_.data = buf_->data();
+    view_.fd = buf_->fd();
+    view_.size = bytes;
+    view_.below4g = buf_->below4G();
+    if (keep) {
+      buf_->syncStart(/*read=*/false, /*write=*/true);
+      copyPixels(view_, dst);
+      buf_->syncEnd(/*read=*/false, /*write=*/true);
+    }
+  }
+  HostStage(const HostStage&) = delete;
+  HostStage& operator=(const HostStage&) = delete;
+
+  const ImageView& view() const noexcept { return view_; }
+
+  void commit() {
+    if (host_ == nullptr) return;
+    buf_->syncStart(/*read=*/true, /*write=*/false);
+    copyPixels(*host_, view_);
+    buf_->syncEnd(/*read=*/true, /*write=*/false);
+  }
+
+ private:
+  const ImageView* host_ = nullptr;  ///< the caller's host buffer; nullptr: no stage
+  ImageView view_;
+  DmaBuf own_;  ///< a stage too big to keep
+  DmaBuf* buf_ = nullptr;
+};
+
 // --- which core ------------------------------------------------------------------
 //
 // RK3588 carries two RGA3 cores and one RGA2 core, and they are not
@@ -806,8 +930,12 @@ LetterboxInfo rgaLetterbox(const ImageView& dst, const ImageView& src, std::uint
   lb.padX = static_cast<float>(padX);
   lb.padY = static_cast<float>(padY);
 
+  // Every pixel of the canvas is written below (border + image), so a host
+  // destination's stage needs no copy of what was there.
+  HostStage stage(dst, /*keep=*/false);
+  const ImageView& out = stage.view();
   rga_buffer_t s = wrap(src, "src");
-  rga_buffer_t d = wrap(dst, "dst");
+  rga_buffer_t d = wrap(out, "dst");
   const im_rect srect{0, 0, src.width, src.height};
   const im_rect drect{padX, padY, newW, newH};
   if (newW <= 0 || newH <= 0) {
@@ -815,7 +943,8 @@ LetterboxInfo rgaLetterbox(const ImageView& dst, const ImageView& src, std::uint
     // there is no rectangle to blit, only the border. letterboxCpu() returns the
     // same all-pad canvas and the same geometry.
     const im_rect whole{0, 0, dst.width, dst.height};
-    if (!tryGreyBlit(dst, whole, pad)) fillRectGrey(d, whole, pad, dst);
+    if (!tryGreyBlit(out, whole, pad)) fillRectGrey(d, whole, pad, out);
+    stage.commit();
     return lb;
   }
   checkPair(s, d, srect, drect, src, dst, "letterbox");
@@ -844,7 +973,7 @@ LetterboxInfo rgaLetterbox(const ImageView& dst, const ImageView& src, std::uint
   //    bandwidth and buys an ordering that is simply not racy: same engine,
   //    same queue, in order. See the comment on greySource() for what the CPU
   //    fill measured before this replaced it.
-  const bool hw_border = has_border && tryGreyBlit(dst, im_rect{0, 0, dst.width, dst.height}, pad);
+  const bool hw_border = has_border && tryGreyBlit(out, im_rect{0, 0, dst.width, dst.height}, pad);
 
   // 2. Crop, scale and colour-convert into the centred rectangle in one pass,
   //    on top of the grey the step above laid down.
@@ -859,18 +988,19 @@ LetterboxInfo rgaLetterbox(const ImageView& dst, const ImageView& src, std::uint
   //    so it is not the NPU-input hot path.
   if (has_border && !hw_border) {
     if (padY > 0) {
-      fillRectGrey(d, im_rect{0, 0, dst.width, padY}, pad, dst);
+      fillRectGrey(d, im_rect{0, 0, dst.width, padY}, pad, out);
     }
     if (bottom < dst.height) {
-      fillRectGrey(d, im_rect{0, bottom, dst.width, dst.height - bottom}, pad, dst);
+      fillRectGrey(d, im_rect{0, bottom, dst.width, dst.height - bottom}, pad, out);
     }
     if (padX > 0) {
-      fillRectGrey(d, im_rect{0, padY, padX, newH}, pad, dst);
+      fillRectGrey(d, im_rect{0, padY, padX, newH}, pad, out);
     }
     if (right < dst.width) {
-      fillRectGrey(d, im_rect{right, padY, dst.width - right, newH}, pad, dst);
+      fillRectGrey(d, im_rect{right, padY, dst.width - right, newH}, pad, out);
     }
   }
+  stage.commit();
   return lb;
 }
 
@@ -878,13 +1008,15 @@ LetterboxInfo rgaResize(const ImageView& dst, const ImageView& src, YuvColorSpac
   requireRga();
   RCDL_REQUIRE(src.valid() && dst.valid(), "rgaResize: src or dst view is not usable");
 
+  HostStage stage(dst, /*keep=*/false);
   rga_buffer_t s = wrap(src, "src");
-  rga_buffer_t d = wrap(dst, "dst");
+  rga_buffer_t d = wrap(stage.view(), "dst");
   const im_rect srect{0, 0, src.width, src.height};
   const im_rect drect{0, 0, dst.width, dst.height};
   checkPair(s, d, srect, drect, src, dst, "resize");
   applyCsc(&d, requireCsc(src, dst, yuv));
   process(s, d, srect, drect, src, dst, "resize", requireCore(src, dst));
+  stage.commit();
 
   LetterboxInfo lb;
   lb.srcW = src.width;
@@ -905,8 +1037,9 @@ void rgaCvtColor(const ImageView& dst, const ImageView& src, YuvColorSpace yuv) 
   RCDL_REQUIRE(src.width == dst.width && src.height == dst.height,
                "rgaCvtColor: src and dst must have the same width and height");
 
+  HostStage stage(dst, /*keep=*/false);
   rga_buffer_t s = wrap(src, "src");
-  rga_buffer_t d = wrap(dst, "dst");
+  rga_buffer_t d = wrap(stage.view(), "dst");
   const im_rect srect{0, 0, src.width, src.height};
   const im_rect drect{0, 0, dst.width, dst.height};
   checkPair(s, d, srect, drect, src, dst, "cvtColor");
@@ -914,6 +1047,7 @@ void rgaCvtColor(const ImageView& dst, const ImageView& src, YuvColorSpace yuv) 
   const int mode = requireCsc(src, dst, yuv);
   pinCore(requireCore(src, dst));
   checkIm(imcvtcolor(s, d, s.format, d.format, mode, /*sync=*/1), "cvtColor", &dst, &src);
+  stage.commit();
 }
 
 void rgaCropResize(const ImageView& dst, const ImageView& src, int x, int y, int w, int h,
@@ -926,8 +1060,9 @@ void rgaCropResize(const ImageView& dst, const ImageView& src, int x, int y, int
                "rgaCropResize: a 4:2:0 source needs an even crop origin and extent — a 2x2 "
                "chroma sample cannot be split");
 
+  HostStage stage(dst, /*keep=*/false);
   rga_buffer_t s = wrap(src, "src");
-  rga_buffer_t d = wrap(dst, "dst");
+  rga_buffer_t d = wrap(stage.view(), "dst");
   const im_rect srect{x, y, w, h};
   const im_rect drect{0, 0, dst.width, dst.height};
   checkPair(s, d, srect, drect, src, dst, "cropResize");
@@ -937,6 +1072,7 @@ void rgaCropResize(const ImageView& dst, const ImageView& src, int x, int y, int
   crop.width = w;
   crop.height = h;
   process(s, d, srect, drect, src, dst, "cropResize", requireCore(crop, dst));
+  stage.commit();
 }
 
 void rgaCopy(const ImageView& dst, const ImageView& src) {
@@ -946,13 +1082,15 @@ void rgaCopy(const ImageView& dst, const ImageView& src) {
   RCDL_REQUIRE(src.format == dst.format,
                "rgaCopy: src and dst must have the same format (use rgaCvtColor to convert)");
 
+  HostStage stage(dst, /*keep=*/false);
   const rga_buffer_t s = wrap(src, "src");
-  const rga_buffer_t d = wrap(dst, "dst");
+  const rga_buffer_t d = wrap(stage.view(), "dst");
   const im_rect srect{0, 0, src.width, src.height};
   const im_rect drect{0, 0, dst.width, dst.height};
   checkPair(s, d, srect, drect, src, dst, "copy");
   pinCore(requireCore(src, dst));
   checkIm(imcopy(s, d, /*sync=*/1), "copy", &dst, &src);
+  stage.commit();
 }
 
 bool rgaHwFillUsable(const ImageView& dst) noexcept {
@@ -964,8 +1102,15 @@ void rgaFill(const ImageView& dst, int x, int y, int w, int h, std::uint32_t abg
   requireRga();
   im_rect rect{};
   if (!clipRect(dst, x, y, w, h, &rect)) return;  // nothing of it lands on the canvas
-  const rga_buffer_t d = wrap(dst, "dst");
-  fillRect(d, rect, abgr, dst);
+  if (dst.fd < 0 && !hwFillUsable(dst)) {
+    // The CPU paints a host buffer in place; only a hardware fill goes through
+    // a stage (see HostStage), which would cost two whole-image copies here.
+    fillRectCpuColor(dst, rect, abgr);
+    return;
+  }
+  HostStage stage(dst, /*keep=*/true);
+  fillRect(wrap(stage.view(), "dst"), rect, abgr, stage.view());
+  stage.commit();
 }
 
 namespace {
@@ -1026,7 +1171,10 @@ void drawRectsHw(const ImageView& dst, const RectSpec* rects, std::size_t count)
   RCDL_REQUIRE(hwFillUsable(dst),
                "RGA: the hardware colour fill cannot reach this destination (RGA2 has a "
                "32-bit MMU; allocate it from the system-dma32 heap, see docs/RGA.md)");
-  const rga_buffer_t d = wrap(dst, "dst");
+  // The outlines cover a fraction of the canvas: a host destination's stage
+  // starts as a copy of it.
+  HostStage stage(dst, /*keep=*/true);
+  const rga_buffer_t d = wrap(stage.view(), "dst");
   struct Item {
     Outline o;
     std::uint32_t abgr;
@@ -1050,6 +1198,7 @@ void drawRectsHw(const ImageView& dst, const RectSpec* rects, std::size_t count)
                              thick > 0 ? thick : -1, /*sync=*/1, /*release_fence_fd=*/nullptr),
             "rectangle overlay", &dst);
   }
+  stage.commit();
 }
 
 // CPU outlines: map once, one coherency window for every box.

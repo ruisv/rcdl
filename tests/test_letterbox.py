@@ -23,6 +23,9 @@ compiled module, and the RGA ones skip when the board has no RGA.
     PYTHONPATH=build:python pytest -s tests/test_letterbox.py
 """
 
+import pathlib
+import subprocess
+
 import numpy as np
 import pytest
 
@@ -232,6 +235,20 @@ def test_rga_matches_cpu_on_band_limited_content(rga, smooth_scene, dst):
           f"p99={np.percentile(d, 99):.0f}")
     assert d.max() <= 8, f"max |diff| = {d.max()}"
     assert d.mean() < 1.0
+
+
+def test_rga_into_host_memory_is_exact_while_its_neighbours_are_written(rga):
+    """A host destination gets exactly what the same op writes into a dma-buf. A malloc'd buffer
+    shares its first and last cache lines with other data; if RGA wrote it by address, a write to
+    that data during the job brought the line's old bytes back over the result (every job, with a
+    second thread writing the neighbours). build/rga_host_dst runs letterbox, resize, cvtColor,
+    cropResize and copy that way, and checks the row padding is left alone."""
+    exe = pathlib.Path(__file__).resolve().parent.parent / "build" / "rga_host_dst"
+    if not exe.exists():
+        pytest.skip("build/rga_host_dst is not built")
+    p = subprocess.run([str(exe), "100"], capture_output=True, text=True, timeout=600)
+    print("\n" + p.stdout)
+    assert p.returncode == 0, p.stdout + p.stderr
 
 
 def test_rga_prefilters_on_downscale_unlike_bilinear(rga, scene):

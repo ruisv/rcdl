@@ -4,6 +4,11 @@
 
 RCDL 的所有重要变更都记录在这里。格式遵循 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/spec/v2.0.0.html)。
 
+## [Unreleased]
+
+### 修复
+- **RGA 写进主机内存时，图像首尾偶尔有几十个字节是旧的。**目标是普通内存（numpy 数组、`new` / `malloc` 出来的缓冲、`cv::Mat`，即没有 dma-buf fd 的 `ImageView`）时，RGA 以前按虚拟地址直接写。这样的缓冲首尾所在的 cache 行和别的数据共用（malloc 按 16 字节对齐，cache 行是 64 字节），RGA 工作期间若有别的线程写了这些数据，驱动在任务结束后的 cache 维护会把 CPU 手里的旧行写回去，盖掉 RGA 的结果。不报任何错，只是偶尔在图像开头或结尾出现一小块旧像素。在旁边另开一个线程不停写邻居字节，letterbox、resize、cvtColor、cropResize、copy 每次都出错（两块板都是）。现在 RGA 只写 dma-buf，再由 CPU 拷进主机缓冲，行尾的填充字节保持不动；修复后每次都与写进 dma-buf 的结果逐字节相同。而且更快，因为省掉了驱动每次导入用户页的开销：从 1280×720 NV12 letterbox 到 640×640 NV12，2.26 → 1.73 ms（RK3588S）、1.91 → 1.44 ms（RK3588）。新增检查程序 `rga_host_dst`。
+
 ## [0.8.0] - 2026-12-11
 
 ### 新增

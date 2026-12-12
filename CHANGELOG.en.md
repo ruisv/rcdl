@@ -6,6 +6,11 @@ All notable changes to RCDL are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres
 to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- **RGA writing host memory now and then left a few dozen stale bytes at the start or end of the image.** A destination in ordinary memory (a numpy array, a buffer from `new` / `malloc`, a `cv::Mat`: an `ImageView` without a dma-buf fd) used to be written by RGA through its virtual address. Such a buffer shares its first and last cache lines with other data (malloc aligns to 16 bytes, a line is 64), and if another thread wrote that data while RGA was working, the driver's cache maintenance after the job wrote the CPU's old copy of the line back over RGA's result. Nothing reported an error; a small patch of old pixels appeared at the start or end of an image once in a while. With a second thread writing the neighbouring bytes, letterbox, resize, cvtColor, cropResize and copy came out wrong on every job (on both boards). RGA now writes only dma-bufs and the CPU copies the pixels into the host buffer, leaving each row's padding alone; every job now matches what the same op writes into a dma-buf, byte for byte. It is also faster, since the driver no longer imports the user pages on every call: letterboxing 1280×720 NV12 into 640×640 NV12 went from 2.26 to 1.73 ms (RK3588S) and 1.91 to 1.44 ms (RK3588). New check program: `rga_host_dst`.
+
 ## [0.8.0] - 2026-12-11
 
 ### Added
