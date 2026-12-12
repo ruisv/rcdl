@@ -159,3 +159,58 @@ def test_max_tokens_caps_the_output():
     assert len(text) > 3
     got = capped.transcribe(pcm).text
     assert len(got) <= 3
+
+
+_SHORT = [_PATHS[k].replace(k, k + "_t100", 1) for k in ("encoder", "predictor", "decoder")]
+_short = pytest.mark.skipif(not all(os.path.exists(p) for p in _SHORT),
+                            reason="no 6 s window build (paraformer_*_t100_fp16_rk3588, scripts/fetch_models.sh)")
+
+
+@_short
+def test_a_short_utterance_runs_on_the_short_window_with_the_same_text(asr):
+    """from_files adds the 6 s build beside the 24 s one; every sample (3-4 s) runs on it, gives
+    the same text as the 24 s window alone, and takes a fraction of its time."""
+    assert asr.windows == [100, 400] and asr.max_frames == 400 and asr.max_tokens == 100
+    one = rcdl.ParaformerAsr.from_files(**_PATHS, windows=False)
+    assert one.windows == [400]
+    for name, pcm, text in _clips():
+        for a in (asr, one):
+            a.transcribe(pcm)  # (warm)
+        t0 = time.perf_counter()
+        got = asr.transcribe(pcm)
+        t1 = time.perf_counter()
+        ref = one.transcribe(pcm)
+        t2 = time.perf_counter()
+        print(f"  {name}: 6 s window {1000 * (t1 - t0):.0f} ms, 24 s window {1000 * (t2 - t1):.0f} ms")
+        assert asr.last_window == 100 and one.last_window == 400
+        assert got.text == ref.text == text and got.token_ids == ref.token_ids
+
+
+@_short
+def test_a_longer_utterance_runs_on_the_long_window(asr):
+    clips = _clips()
+    pcm = np.concatenate([clips[0][1], clips[1][1]])  # 6.7 s: past the short window
+    one = rcdl.ParaformerAsr.from_files(**_PATHS, windows=False)
+    r = asr.transcribe(pcm)
+    assert asr.last_window == 400 and not r.truncated
+    assert r.text == one.transcribe(pcm).text
+
+
+@_short
+def test_a_window_that_fires_all_its_tokens_hands_over_to_the_next():
+    """A count at the short window's capacity may be cut off, so the utterance runs again on the
+    next window; with max_tokens 3 every window is at capacity, and the last one answers."""
+    cfg = rcdl.ParaformerConfig()
+    cif = rcdl.CifConfig()
+    cif.max_tokens = 3
+    cfg.cif = cif
+    capped = rcdl.ParaformerAsr.from_files(**_PATHS, config=cfg)
+    r = capped.transcribe(_clips()[1][1])
+    assert capped.last_window == 400 and len(r.token_ids) == 3
+
+
+def test_the_same_window_twice_is_refused():
+    e, p, d = (rcdl.Engine(_PATHS[k]) for k in ("encoder", "predictor", "decoder"))
+    asr = rcdl.ParaformerAsr(e, p, d, rcdl.load_token_list(_PATHS["tokens"]), rcdl.load_kaldi_cmvn(_PATHS["cmvn"]))
+    with pytest.raises(Exception):
+        asr.add_window(e, p, d)

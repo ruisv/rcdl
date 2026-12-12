@@ -217,6 +217,12 @@ REGISTRY=(
   "paraformer_predictor_fp16_rk3588.rnpu|hf|ruisv/rcdl-paraformer|7ccf8c7716eec50c99cc5cb3d83362ed4470f9e67fae6eb9fe2b945d4cef0af0"
   "paraformer_decoder_fp16_rk3588.rknn|hf|ruisv/rcdl-paraformer|a7a62c578a7f8468c830863e20ff7d23bb478a602474b59cad5372e3ae44e50e"
   "paraformer_decoder_fp16_rk3588.rnpu|hf|ruisv/rcdl-paraformer|19ddedff30b8b8014fbe79d283634ff26de3a71c55964b28f437fecd803143a6"
+  "paraformer_encoder_t100_fp16_rk3588.rknn|hf|ruisv/rcdl-paraformer|c98d2a62f61531e444198f3629ae902a23f474ad0e78ea56ca04a2515f5e611b"
+  "paraformer_encoder_t100_fp16_rk3588.rnpu|hf|ruisv/rcdl-paraformer|c68b1b57a0bff58dfe87eb1f6dc4937017e5fd35dca4edacbfcd320beb34159a"
+  "paraformer_predictor_t100_fp16_rk3588.rknn|hf|ruisv/rcdl-paraformer|ccb879265d353cd48ea23dd7e54428669806389f4bba7499b0a5f6f22b853523"
+  "paraformer_predictor_t100_fp16_rk3588.rnpu|hf|ruisv/rcdl-paraformer|934ad65aec35aded940f4e6fd947c26810ceae44005545ec87f7923541053044"
+  "paraformer_decoder_t100_fp16_rk3588.rknn|hf|ruisv/rcdl-paraformer|dc934f47a5d30e15cbb3bb456afa5d298cbefdfe04ed5816fb068e842dce9965"
+  "paraformer_decoder_t100_fp16_rk3588.rnpu|hf|ruisv/rcdl-paraformer|cac0405c0dced3a75d56fe25e5612cdf2374c696333d6e40ec5fd16b0264414e"
   "paraformer_tokens_8404.json|hf|ruisv/rcdl-paraformer|2b20c2b12572d682afff84ce1c8d560f67b8b32a4c1f21567411d141ed352127"
   "paraformer_am.mvn|hf|ruisv/rcdl-paraformer|29b3c740a2c0cfc6b308126d31d7f265fa2be74f3bb095cd2f143ea970896ae5"
   # SenseVoice-Small (zh / en / yue / ja / ko, with language, emotion and event

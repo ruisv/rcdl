@@ -106,10 +106,23 @@ struct ParaformerConfig {
 /// The decoder's bias input is the contextual (hotword) slot. It is fed zeros:
 /// a fixed-shape build has a single slot, and on it zeros transcribe the same
 /// as the model's own "no hotword" embedding.
+///
+/// A fixed window costs the same for a one-second command as for its whole
+/// length. addWindow() adds the same model built for a shorter window (fewer
+/// frames T and tokens N); each utterance then runs on the smallest window it
+/// fits, and again on the next larger one when it fires all of that window's
+/// tokens (it may have more to say).
 class ParaformerAsr {
  public:
   ParaformerAsr(Engine& encoder, Engine& predictor, Engine& decoder,
                 std::vector<std::string> vocab, Cmvn cmvn, ParaformerConfig cfg = {});
+
+  /// The same model built for another window (export_paraformer.py --frames /
+  /// --tokens): checked against the first one's feature, hidden and vocabulary
+  /// sizes. The Engines must outlive this object.
+  void addWindow(Engine& encoder, Engine& predictor, Engine& decoder);
+  /// Every window's encoder frames, smallest first.
+  std::vector<int> windows() const;
 
   /// One mono 16 kHz utterance (float samples in [-1, 1]) to text.
   AsrResult transcribe(const float* pcm, std::size_t samples);
@@ -121,25 +134,36 @@ class ParaformerAsr {
   /// Run the front end only: PCM -> [frames, featureDim()] normalised features.
   int features(const float* pcm, std::size_t samples, std::vector<float>& out);
 
-  int maxFrames() const noexcept { return frames_; }    ///< encoder window, LFR frames
+  int maxFrames() const noexcept { return frames_; }    ///< largest encoder window, LFR frames
   float maxSeconds() const noexcept;                     ///< same, in seconds of audio
   int featureDim() const noexcept { return feat_dim_; }
-  int maxTokens() const noexcept { return max_tokens_; }
+  int maxTokens() const noexcept { return max_tokens_; }  ///< the largest window's tokens
   int vocabSize() const noexcept { return static_cast<int>(vocab_.size()); }
   const ParaformerConfig& config() const noexcept { return cfg_; }
+  /// The encoder frames of the window the last transcription ran on.
+  int lastWindow() const noexcept { return last_window_; }
 
  private:
-  Engine& enc_;
-  Engine& pred_;
-  Engine& dec_;
+  struct Window {
+    Engine* enc;
+    Engine* pred;
+    Engine* dec;
+    int frames = 0, max_tokens = 0;
+    int pred_alpha = 0, pred_hidden = 0;
+    int dec_ctx = 0, dec_count = 0, dec_bias = 0, dec_acoustic = 0;
+  };
+  Window bind(Engine& encoder, Engine& predictor, Engine& decoder, bool first);
+  AsrResult run(const Window& w, const float* feats, int frames);
+
+  std::vector<Window> windows_;  // smallest first; the constructor's is the largest
   std::vector<std::string> vocab_;
   Cmvn cmvn_;
   ParaformerConfig cfg_;
   Fbank fbank_;
 
   int frames_ = 0, feat_dim_ = 0, hid_dim_ = 0, max_tokens_ = 0;
-  int pred_alpha_ = 0, pred_hidden_ = 0;
-  int dec_ctx_ = 0, dec_count_ = 0, dec_bias_ = 0, dec_acoustic_ = 0;
+  int user_max_tokens_ = 0;  // cfg.cif.max_tokens as given
+  int last_window_ = 0;
 
   std::vector<float> fb_, lfr_, x_, ctx_, embeds_, alphas_, hidden_, bias_;
   std::vector<float> stage_;

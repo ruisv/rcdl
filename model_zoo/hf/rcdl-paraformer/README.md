@@ -51,11 +51,13 @@ Paraformer-large, a non-autoregressive model for Mandarin with a vocabulary of
 | `paraformer_encoder_fp16_rk3588.rnpu` | the same encoder, fp16, for RCDL's own runtime | 356.7 MB |
 | `paraformer_predictor_fp16_rk3588.rnpu` | the same predictor, fp16, for RCDL's own runtime | 1.5 MB |
 | `paraformer_decoder_fp16_rk3588.rnpu` | the same decoder, fp16, for RCDL's own runtime | 135.8 MB |
+| `paraformer_{encoder,predictor,decoder}_t100_fp16_rk3588.{rknn,rnpu}` | the same three stages for a 6 s window: `[1,100,560]` in, `[1,40,8404]` out | 311.1 / 1.7 / 117.4 MB (`.rknn`), 322.8 / 1.5 / 122.1 MB (`.rnpu`) |
 | `paraformer_tokens_8404.json` | the vocabulary | 91 KB |
 | `paraformer_am.mvn` | CMVN statistics for the front end | 11 KB |
 
 One call handles one utterance of up to 24 s (400 LFR frames) and up to 100
-tokens. The pieces between the stages run on the CPU in RCDL: the front end
+tokens. The `_t100` stages are the same model for utterances of up to 6 s (100
+frames, 40 tokens); see [Two windows](#two-windows). The pieces between the stages run on the CPU in RCDL: the front end
 (Kaldi fbank, LFR 7/6, CMVN), continuous integrate-and-fire between predictor
 and decoder, and the argmax decode.
 
@@ -69,7 +71,28 @@ and decoder, and the argmax decode.
 
 librknnrt 2.3.2, NPU driver 0.9.8, measured through RCDL's `ParaformerAsr`.
 The time is the fixed 24 s window's: a short command costs what a long sentence
-costs.
+costs, unless the 6 s window is there too.
+
+## Two windows
+
+A fixed window costs the same for a one-second command as for its whole length.
+The `_t100` stages are the same model exported for a 6 s window. With RCDL 0.9.0
+or newer, `ParaformerAsr.from_files` adds them when they are beside the 24 s
+stages, and each utterance runs on the smallest window it fits. An utterance
+that fires all 40 of the short window's tokens runs again on the long one.
+
+| one 2.7–3.9 s utterance → text, RK3588S | 24 s window | 6 s window |
+|---|---|---|
+| `.rknn`, librknnrt 2.3.2 | 605–656 ms | 153–178 ms |
+| `.rnpu`, RCDL's runtime | 401–436 ms | 109–136 ms |
+
+The four AISHELL-1 clips give the same text on both windows, the same as FunASR's
+own. The encoder sees the zero padding after an utterance as audio, so a shorter
+window can change a transcript where the padding mattered: on a 5.9 s English
+LibriSpeech clip the 6 s window read "we are" where the 24 s window read "we're"
+(the reference says "we are"). In RCDL's voice assistant demo, the time from the
+end of a request to the first audio of the reply went from 1.84 s to 1.23 s
+(`.rknn`) and 1.02 s (`.rnpu`).
 
 ## On RCDL's own NPU runtime
 
@@ -200,7 +223,17 @@ CMVN 统计量，11 KB）。一次调用处理一句不超过 24 s（400 个 LFR
 `ParaformerAsr` 测量）：一句 2.7–3.9 s 的语音转成文字用时 0.76 s，其中编码器 0.50 s；四条
 AISHELL-1 参考音频的转写与 FunASR 自己的结果逐字相同；
 [`rcdl-matcha-tts`](https://huggingface.co/ruisv/rcdl-matcha-tts) 合成的句子能转写回原文。
-耗时取决于固定的 24 s 窗口：一条短指令和一句长句花的时间一样。
+耗时取决于固定的 24 s 窗口：没有 6 s 窗口时，一条短指令和一句长句花的时间一样。
+
+**两个窗口：** `_t100` 三段是同一个模型按 6 s 窗口（100 帧、40 个 token）导出的构建，大小
+`.rknn` 311.1 / 1.7 / 117.4 MB、`.rnpu` 322.8 / 1.5 / 122.1 MB。RCDL 0.9.0 及以上版本的
+`ParaformerAsr.from_files` 发现它们在 24 s 三段旁边时会自动加上，每句话用能装下它的最小窗口；
+用满了短窗口全部 40 个 token 的句子再用长窗口跑一遍。RK3588S 上一句 2.7–3.9 s 的语音：`.rknn`
+从 605–656 ms 降到 153–178 ms，`.rnpu` 从 401–436 ms 降到 109–136 ms；四条 AISHELL-1 音频在两种
+窗口上的转写相同，都与 FunASR 一致。编码器把语音之后的补零也当作音频，所以窗口变短可能改变
+补零有影响的转写：一段 5.9 s 的英文 LibriSpeech 音频，6 s 窗口识别为 "we are"，24 s 窗口为
+"we're"（参考文本是 "we are"）。RCDL 的语音助手演示里，从请求说完到回复的第一段音频从 1.84 s
+降到 1.23 s（`.rknn`）和 1.02 s（`.rnpu`）。
 
 **`.rnpu`，自研运行时：** 这个模型不在 RCDL 的基准测试表里。据 RCDL 的变更日志，在 RK3588S
 的单个 NPU 核上、固定频率下，编码器一次调用 339.8 ms，解码器 51.8 ms。在自研运行时上，

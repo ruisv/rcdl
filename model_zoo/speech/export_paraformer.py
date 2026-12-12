@@ -5,7 +5,9 @@ The split and the tensor contract are the ones RCDL's ParaformerAsr reads:
   predictor  enc [1,T,512]                          -> alphas [1,T+1], hidden [1,T+1,512]
   decoder    context [1,T,512], token_count [1],
              bias [1,1,512], acoustic [1,N,512]     -> logits [1,N,V]
-T = 400 LFR frames (24 s), N = 100 tokens.
+T = 400 LFR frames (24 s), N = 100 tokens by default; --frames / --tokens make a
+shorter window (100 frames and 40 tokens: 6 s, the one RCDL takes for short
+utterances), its files suffixed _t<frames>.
 
 What is NOT in the graphs, on purpose:
 - CIF. The predictor stops at the per-frame weights; the integrate-and-fire loop
@@ -74,10 +76,15 @@ class Decoder(torch.nn.Module):
 
 
 def main():
+    global T, N
     ap = argparse.ArgumentParser()
     ap.add_argument("model_dir")
     ap.add_argument("--out", default=".")
+    ap.add_argument("--frames", type=int, default=T, help="encoder window, LFR frames (60 ms each)")
+    ap.add_argument("--tokens", type=int, default=N, help="the decoder's token slots")
     a = ap.parse_args()
+    T, N = a.frames, a.tokens
+    suffix = "" if (T, N) == (400, 100) else f"_t{T}"
     am = AutoModel(model=a.model_dir, device="cpu", disable_update=True)
     m = am.model.eval()
     enc = tables.encoder_classes.get("SANMEncoderExport")(m.encoder, onnx=True).eval()
@@ -85,10 +92,10 @@ def main():
     dec = tables.decoder_classes.get("ContextualParaformerDecoderExport")(m.decoder, onnx=True).eval()
     vocab = m.decoder.output_layer.out_features
     jobs = [
-        (Encoder(enc), (torch.randn(1, T, 560),), ["speech"], ["enc"], "paraformer_encoder.onnx"),
-        (Predictor(pred), (torch.randn(1, T, D),), ["enc"], ["alphas", "hidden"], "paraformer_predictor.onnx"),
+        (Encoder(enc), (torch.randn(1, T, 560),), ["speech"], ["enc"], f"paraformer_encoder{suffix}.onnx"),
+        (Predictor(pred), (torch.randn(1, T, D),), ["enc"], ["alphas", "hidden"], f"paraformer_predictor{suffix}.onnx"),
         (Decoder(dec), (torch.randn(1, T, D), torch.tensor([7.0]), torch.zeros(1, 1, D), torch.randn(1, N, D)),
-         ["context", "token_count", "bias", "acoustic"], ["logits"], "paraformer_decoder.onnx"),
+         ["context", "token_count", "bias", "acoustic"], ["logits"], f"paraformer_decoder{suffix}.onnx"),
     ]
     with torch.no_grad():
         for mod, args, ins, outs, name in jobs:

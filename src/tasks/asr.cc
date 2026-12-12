@@ -253,14 +253,42 @@ std::string tokensToText(const std::vector<int>& ids, const std::vector<std::str
 
 ParaformerAsr::ParaformerAsr(Engine& encoder, Engine& predictor, Engine& decoder,
                              std::vector<std::string> vocab, Cmvn cmvn, ParaformerConfig cfg)
-    : enc_(encoder),
-      pred_(predictor),
-      dec_(decoder),
-      vocab_(std::move(vocab)),
-      cmvn_(std::move(cmvn)),
-      cfg_(cfg),
-      fbank_(cfg.fbank) {
+    : vocab_(std::move(vocab)), cmvn_(std::move(cmvn)), cfg_(cfg), fbank_(cfg.fbank) {
+  user_max_tokens_ = cfg_.cif.max_tokens;
+  windows_.push_back(bind(encoder, predictor, decoder, true));
+  frames_ = windows_.back().frames;
+  max_tokens_ = windows_.back().max_tokens;
+  cfg_.cif.max_tokens = std::min(user_max_tokens_, max_tokens_);
+  bias_.assign(hid_dim_, 0.0f);
+}
+
+void ParaformerAsr::addWindow(Engine& encoder, Engine& predictor, Engine& decoder) {
+  const Window w = bind(encoder, predictor, decoder, false);
+  for (const Window& o : windows_)
+    if (o.frames == w.frames)
+      throw Error(-1, "RCDL ParaformerAsr: a window of " + std::to_string(w.frames) + " frames is there already");
+  windows_.push_back(w);
+  std::sort(windows_.begin(), windows_.end(), [](const Window& a, const Window& b) { return a.frames < b.frames; });
+  frames_ = windows_.back().frames;
+  max_tokens_ = windows_.back().max_tokens;
+  cfg_.cif.max_tokens = std::min(user_max_tokens_, max_tokens_);
+}
+
+std::vector<int> ParaformerAsr::windows() const {
+  std::vector<int> out;
+  for (const Window& w : windows_) out.push_back(w.frames);
+  return out;
+}
+
+ParaformerAsr::Window ParaformerAsr::bind(Engine& encoder, Engine& predictor, Engine& decoder, bool first) {
   const char* who = "RCDL ParaformerAsr: ";
+  Window w;
+  w.enc = &encoder;
+  w.pred = &predictor;
+  w.dec = &decoder;
+  Engine& enc_ = encoder;
+  Engine& pred_ = predictor;
+  Engine& dec_ = decoder;
   // Encoder: [1,T,F] -> [1,T,D].
   if (enc_.numInputs() != 1 || enc_.numOutputs() < 1) {
     throw Error(-1, std::string(who) + "encoder must have 1 input and an output");
@@ -270,9 +298,16 @@ ParaformerAsr::ParaformerAsr(Engine& encoder, Engine& predictor, Engine& decoder
     throw Error(-1, std::string(who) + "encoder wants [1,T,F] -> [1,T,D], got " +
                         detail::shapeStr(ei) + " -> " + detail::shapeStr(eo));
   }
-  frames_ = ei[1];
-  feat_dim_ = ei[2];
-  hid_dim_ = eo[2];
+  const int frames = ei[1];
+  w.frames = frames;
+  if (first) {
+    feat_dim_ = ei[2];
+    hid_dim_ = eo[2];
+  } else if (ei[2] != feat_dim_ || eo[2] != hid_dim_) {
+    throw Error(-1, std::string(who) + "this window's encoder is [1,T," + std::to_string(ei[2]) + "] -> [1,T," +
+                        std::to_string(eo[2]) + "], the first one's [1,T," + std::to_string(feat_dim_) +
+                        "] -> [1,T," + std::to_string(hid_dim_) + "]: not the same model");
+  }
   if (feat_dim_ != cfg_.fbank.num_mel_bins * cfg_.lfr_m) {
     throw Error(-1, std::string(who) + "encoder feature dim " + std::to_string(feat_dim_) +
                         " != num_mel_bins * lfr_m = " +
@@ -284,50 +319,49 @@ ParaformerAsr::ParaformerAsr(Engine& encoder, Engine& predictor, Engine& decoder
   }
 
   // Predictor: [1,T,D] -> alphas [1,T+1] + hidden [1,T+1,D].
-  if (pred_.numInputs() != 1 || !shapeIs(detail::logicalInputShape(pred_, 0), {1, frames_, hid_dim_})) {
+  if (pred_.numInputs() != 1 || !shapeIs(detail::logicalInputShape(pred_, 0), {1, frames, hid_dim_})) {
     throw Error(-1, std::string(who) + "predictor input must be " +
-                        detail::shapeStr({1, frames_, hid_dim_}));
+                        detail::shapeStr({1, frames, hid_dim_}));
   }
-  pred_alpha_ = pred_hidden_ = -1;
+  w.pred_alpha = w.pred_hidden = -1;
   for (int i = 0; i < pred_.numOutputs(); ++i) {
     const std::vector<int> s = detail::logicalOutputShape(pred_, i);
-    if (shapeIs(s, {1, frames_ + 1})) pred_alpha_ = i;
-    if (shapeIs(s, {1, frames_ + 1, hid_dim_})) pred_hidden_ = i;
+    if (shapeIs(s, {1, frames + 1})) w.pred_alpha = i;
+    if (shapeIs(s, {1, frames + 1, hid_dim_})) w.pred_hidden = i;
   }
-  if (pred_alpha_ < 0 || pred_hidden_ < 0) {
+  if (w.pred_alpha < 0 || w.pred_hidden < 0) {
     throw Error(-1, std::string(who) + "predictor must output alphas " +
-                        detail::shapeStr({1, frames_ + 1}) + " and hidden " +
-                        detail::shapeStr({1, frames_ + 1, hid_dim_}));
+                        detail::shapeStr({1, frames + 1}) + " and hidden " +
+                        detail::shapeStr({1, frames + 1, hid_dim_}));
   }
 
   // Decoder: four inputs told apart by shape.
-  dec_ctx_ = dec_count_ = dec_bias_ = dec_acoustic_ = -1;
+  w.dec_ctx = w.dec_count = w.dec_bias = w.dec_acoustic = -1;
   for (int i = 0; i < dec_.numInputs(); ++i) {
     const std::vector<int> s = detail::logicalInputShape(dec_, i);
-    if (shapeIs(s, {1, frames_, hid_dim_})) dec_ctx_ = i;
-    else if (s.size() == 1 && s[0] == 1) dec_count_ = i;
-    else if (shapeIs(s, {1, 1, hid_dim_})) dec_bias_ = i;
-    else if (s.size() == 3 && s[0] == 1 && s[2] == hid_dim_) dec_acoustic_ = i;
+    if (shapeIs(s, {1, frames, hid_dim_})) w.dec_ctx = i;
+    else if (s.size() == 1 && s[0] == 1) w.dec_count = i;
+    else if (shapeIs(s, {1, 1, hid_dim_})) w.dec_bias = i;
+    else if (s.size() == 3 && s[0] == 1 && s[2] == hid_dim_) w.dec_acoustic = i;
   }
-  if (dec_.numInputs() != 4 || dec_ctx_ < 0 || dec_count_ < 0 || dec_bias_ < 0 ||
-      dec_acoustic_ < 0) {
+  if (dec_.numInputs() != 4 || w.dec_ctx < 0 || w.dec_count < 0 || w.dec_bias < 0 ||
+      w.dec_acoustic < 0) {
     throw Error(-1, std::string(who) +
                         "decoder must take context [1,T,D], token count [1], bias [1,1,D] "
                         "and acoustic embeddings [1,N,D]");
   }
-  max_tokens_ = detail::logicalInputShape(dec_, dec_acoustic_)[1];
+  w.max_tokens = detail::logicalInputShape(dec_, w.dec_acoustic)[1];
   const std::vector<int> lo = detail::logicalOutputShape(dec_, 0);
-  if (lo.size() != 3 || lo[0] != 1 || lo[1] != max_tokens_) {
+  if (lo.size() != 3 || lo[0] != 1 || lo[1] != w.max_tokens) {
     throw Error(-1, std::string(who) + "decoder logits must be [1," +
-                        std::to_string(max_tokens_) + ",V], got " + detail::shapeStr(lo));
+                        std::to_string(w.max_tokens) + ",V], got " + detail::shapeStr(lo));
   }
   if (lo[2] != static_cast<int>(vocab_.size())) {
     throw Error(-1, std::string(who) + "decoder has " + std::to_string(lo[2]) +
                         " classes but the token list has " + std::to_string(vocab_.size()) +
                         " — wrong tokens file for this model");
   }
-  cfg_.cif.max_tokens = std::min(cfg_.cif.max_tokens, max_tokens_);
-  bias_.assign(hid_dim_, 0.0f);
+  return w;
 }
 
 float ParaformerAsr::maxSeconds() const noexcept {
@@ -359,43 +393,65 @@ AsrResult ParaformerAsr::transcribe(const float* pcm, std::size_t samples) {
 }
 
 AsrResult ParaformerAsr::transcribeFeatures(const float* feats, int frames) {
+  if (frames <= 0) {  // shorter than one fbank frame: nothing to say
+    AsrResult r;
+    r.feature_frames = frames;
+    return r;
+  }
+  if (feats == nullptr) throw Error(-1, "RCDL ParaformerAsr: null features");
+  // The smallest window the utterance fits; the next one up when it fired all of a smaller
+  // window's tokens (a cut-off count, not necessarily the utterance's).
+  size_t i = 0;
+  while (i + 1 < windows_.size() && windows_[i].frames < frames) ++i;
+  for (;; ++i) {
+    AsrResult r = run(windows_[i], feats, frames);
+    last_window_ = windows_[i].frames;
+    const int cap = std::min(user_max_tokens_, windows_[i].max_tokens);
+    if (i + 1 == windows_.size() || static_cast<int>(r.token_ids.size()) < cap) return r;
+  }
+}
+
+AsrResult ParaformerAsr::run(const Window& w, const float* feats, int frames) {
   AsrResult r;
   r.feature_frames = frames;
-  if (frames <= 0) return r;  // shorter than one fbank frame: nothing to say
-  if (feats == nullptr) throw Error(-1, "RCDL ParaformerAsr: null features");
-  const int valid = std::min(frames, frames_);
-  r.truncated = frames > frames_;
+  Engine& enc_ = *w.enc;
+  Engine& pred_ = *w.pred;
+  Engine& dec_ = *w.dec;
+  const int T = w.frames;
+  const int valid = std::min(frames, T);
+  r.truncated = frames > T;
 
   // Encoder input: the utterance, zero-padded to the fixed window.
-  x_.assign(static_cast<std::size_t>(frames_) * feat_dim_, 0.0f);
+  x_.assign(static_cast<std::size_t>(T) * feat_dim_, 0.0f);
   std::copy_n(feats, static_cast<std::size_t>(valid) * feat_dim_, x_.data());
   detail::setInputFloat(enc_, 0, x_.data(), x_.size(), stage_, kWho);
   enc_.infer();
   std::vector<int> shape;
   std::vector<float> scratch;
   const float* ctx = detail::outputFloat(enc_, 0, scratch, shape);
-  ctx_.assign(ctx, ctx + static_cast<std::size_t>(frames_) * hid_dim_);
+  ctx_.assign(ctx, ctx + static_cast<std::size_t>(T) * hid_dim_);
 
   detail::setInputFloat(pred_, 0, ctx_.data(), ctx_.size(), stage_, kWho);
   pred_.infer();
-  const float* al = detail::outputFloat(pred_, pred_alpha_, scratch, shape);
-  alphas_.assign(al, al + frames_ + 1);
+  const float* al = detail::outputFloat(pred_, w.pred_alpha, scratch, shape);
+  alphas_.assign(al, al + T + 1);
   std::vector<float> scratch2;
-  const float* hd = detail::outputFloat(pred_, pred_hidden_, scratch2, shape);
-  hidden_.assign(hd, hd + static_cast<std::size_t>(frames_ + 1) * hid_dim_);
+  const float* hd = detail::outputFloat(pred_, w.pred_hidden, scratch2, shape);
+  hidden_.assign(hd, hd + static_cast<std::size_t>(T + 1) * hid_dim_);
 
-  // cfg_.cif.max_tokens is already capped at the decoder's capacity; the
-  // decoder input itself is always the full [max_tokens_, D], zero past count.
-  const int count = cifIntegrate(alphas_.data(), hidden_.data(), frames_ + 1, hid_dim_, valid,
-                                 cfg_.cif, embeds_);
+  // The count is capped at this window's decoder capacity; the decoder input itself is always
+  // the full [max_tokens, D], zero past count.
+  CifConfig cif = cfg_.cif;
+  cif.max_tokens = std::min(user_max_tokens_, w.max_tokens);
+  const int count = cifIntegrate(alphas_.data(), hidden_.data(), T + 1, hid_dim_, valid, cif, embeds_);
   if (count == 0) return r;
-  embeds_.resize(static_cast<std::size_t>(max_tokens_) * hid_dim_, 0.0f);
+  embeds_.resize(static_cast<std::size_t>(w.max_tokens) * hid_dim_, 0.0f);
 
   const float cnt = static_cast<float>(count);
-  detail::setInputFloat(dec_, dec_ctx_, ctx_.data(), ctx_.size(), stage_, kWho);
-  detail::setInputFloat(dec_, dec_count_, &cnt, 1, stage_, kWho);
-  detail::setInputFloat(dec_, dec_bias_, bias_.data(), bias_.size(), stage_, kWho);
-  detail::setInputFloat(dec_, dec_acoustic_, embeds_.data(), embeds_.size(), stage_, kWho);
+  detail::setInputFloat(dec_, w.dec_ctx, ctx_.data(), ctx_.size(), stage_, kWho);
+  detail::setInputFloat(dec_, w.dec_count, &cnt, 1, stage_, kWho);
+  detail::setInputFloat(dec_, w.dec_bias, bias_.data(), bias_.size(), stage_, kWho);
+  detail::setInputFloat(dec_, w.dec_acoustic, embeds_.data(), embeds_.size(), stage_, kWho);
   dec_.infer();
   const float* logits = detail::outputFloat(dec_, 0, scratch, shape);
   r.token_ids = argmaxTokens(logits, count, static_cast<int>(vocab_.size()));

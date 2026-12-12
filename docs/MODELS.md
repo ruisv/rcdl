@@ -1045,6 +1045,7 @@ third-party dependency. How each class is used is in
 | `efficientat_mn10_as_1000_fp16.rnpu` | audio event tagging (EfficientAT mn10_as, AudioSet's 527 classes); open NPU backend only | `[1,1,128,1000]` log-mel (10 s at 32 kHz) → `[1,527]` sigmoid probabilities | 16 kHz upsampled ×2; pre-emphasis 0.97, centred STFT (1024, Hann 800, hop 320), Kaldi mel 0–15 kHz, (log(x + 1e-5) + 4.5) / 5 (`rcdl.AudioTagger`); names from `audioset_labels.csv` |
 | `paraformer_predictor_fp16_rk3588.rknn` | speech recognition, CIF predictor | `[1,400,512]` → alphas `[1,401]` + hidden `[1,401,512]` | continuous integrate-and-fire, tail weight at the true end of speech |
 | `paraformer_decoder_fp16_rk3588.rknn` | speech recognition, decoder (8404 tokens) | context `[1,400,512]`, token count `[1]`, bias `[1,1,512]` (zeros), acoustic embeddings `[1,100,512]` → logits `[1,100,8404]` | argmax; `paraformer_tokens_8404.json` |
+| `paraformer_{encoder,predictor,decoder}_t100_fp16_rk3588.rknn` | the same three stages for a 6 s window | `[1,100,560]` → … → logits `[1,40,8404]` | `ParaformerAsr.from_files` adds them when they are beside the 24 s stages: short utterances run on them, 3–4× faster, same text on the reference clips |
 | `matcha_zh_en_enc_l128_fp16_rk3588.rknn` | speech synthesis, text encoder + duration predictor (Matcha-TTS zh-en) | `x_emb [1,192,128]`, `x_mask [1,1,128]` → `mu_x [1,80,128]`, `logw [1,1,128]` | text front end (`matcha_zh_en_tokens.txt`, `matcha_zh_en_lexicon.txt`), embedding lookup from `matcha_zh_en_embedding.npy`, durations and length regulation, decoder noise |
 | `matcha_zh_en_dec_t512_fp16_rk3588.rknn` | speech synthesis, decoder (three flow-matching steps compiled in) | `mu_y`, `y_mask [1,1,512]`, `z` → `mel [1,80,512]` (8.2 s) | pause shortening (`scale_silence`) |
 | `vocos_16k_t256_fp16_rk3588.rknn` | vocoder (Vocos 16 kHz) | `mels [1,80,256]` → `log_mag`, raw `phase`, each `[1,513,256]` | exp + clip, cos/sin, centred iSTFT (n_fft 1024, hop 256); 32-frame overlap per side makes the chunk seams exact |
@@ -1148,7 +1149,7 @@ RK3588S, single-frame latency unless stated:
 | YOLOP 640, one inference → 18 boxes + two full-frame masks | 160 ms preprocess+infer (126 ms NPU) + 20 ms for the anchor decode and the second mask |
 | Silero VAD, one 32 ms chunk | 0.83 ms (real-time factor 0.026) |
 | Wake word (zipformer KWS), one 160 ms chunk | 34 ms, 25 ms of it NPU (real-time factor 0.21) |
-| Paraformer-large, one 2.7–3.9 s utterance → text | 0.76 s, 0.50 s of it the encoder; the cost is the fixed 24 s window's, not the utterance's |
+| Paraformer-large, one 2.7–3.9 s utterance → text | 0.76 s, 0.50 s of it the encoder, on the 24 s window; 153–178 ms on the 6 s window (`_t100`, see the speech table) |
 | Matcha-TTS zh-en + Vocos, one sentence → 3.3 s of 16 kHz audio | 0.90 s (real-time factor 0.27); the 512-frame decoder is 0.23 s of NPU per call |
 | Vocos alone, 3 s of mel → waveform | 53 ms (26 ms NPU) |
 

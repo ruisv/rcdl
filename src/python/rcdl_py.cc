@@ -5106,6 +5106,12 @@ NB_MODULE(rcdl_py, m) {
                            {static_cast<size_t>(n), static_cast<size_t>(self.featureDim())});
           },
           "pcm"_a, "Front end only: PCM -> (frames, feature_dim) normalised features.")
+      .def("add_window", &rcdl::ParaformerAsr::addWindow, "encoder"_a, "predictor"_a, "decoder"_a,
+           nb::keep_alive<1, 2>(), nb::keep_alive<1, 3>(), nb::keep_alive<1, 4>(),
+           "The same model built for another window: each utterance runs on the smallest window it fits.")
+      .def_prop_ro("windows", &rcdl::ParaformerAsr::windows, "Every window's encoder frames, smallest first.")
+      .def_prop_ro("last_window", &rcdl::ParaformerAsr::lastWindow,
+                   "The encoder frames of the window the last transcription ran on.")
       .def_prop_ro("max_frames", &rcdl::ParaformerAsr::maxFrames)
       .def_prop_ro("max_seconds", &rcdl::ParaformerAsr::maxSeconds)
       .def_prop_ro("feature_dim", &rcdl::ParaformerAsr::featureDim)

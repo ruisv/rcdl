@@ -789,6 +789,17 @@ emb, n = rcdl.cif_integrate(alphas, hidden, valid_frames)
 truncated and `r.truncated` is set — split long audio with a VAD first. There is
 no resampler: resample to 16 kHz before calling.
 
+**A short window for short utterances.** The 24 s window costs the same for a
+one-second command as for a long sentence. `paraformer_*_t100_fp16_rk3588` is
+the same model built for 6 s (100 frames, 40 tokens). `from_files` adds it when
+its files are beside the 24 s ones (`windows=False` leaves it out), and each
+utterance then runs on the smallest window it fits. An utterance that fires all
+40 of the short window's tokens runs again on the long one. On RK3588S a 3 s
+utterance takes 153–178 ms instead of 605–656 (librknnrt), or 109–136 instead of
+401–436 (the open runtime), with the same text on the reference clips.
+`asr.windows` lists the windows' frames, `asr.last_window` says which one the last
+call used, and `asr.add_window(enc, pred, dec)` adds a window from Engines.
+
 The front end reproduces `torchaudio.compliance.kaldi.fbank` (dither 0) — to
 ~1e-5 of a float64 reference, ~2e-4 of torchaudio's own float32 — and FunASR's
 LFR bit for bit, because a model trained on those features transcribes worse,

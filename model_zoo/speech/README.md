@@ -24,7 +24,7 @@ terms are in [`docs/MODELS.md`](../../docs/MODELS.md#speech).
 | `matcha_zh_en_enc_l128_fp16_rk3588` | `matcha_enc_L128_slim.onnx` | — | cosine ≥ 0.999999 |
 | `matcha_zh_en_dec_t512_fp16_rk3588` | `matcha_dec_T512_slim.onnx` | `sin2_rewrite.py` | mel cosine ≥ 0.9997 |
 | `vocos_16k_t256_fp16_rk3588` | `vocos16k_t256_head.onnx` | — | log-magnitude cosine ≥ 0.99999 |
-| `paraformer_{encoder,predictor,decoder}_fp16_rk3588` | `export_paraformer.py` | `rescale_residual.py` (encoder) | transcripts equal FunASR's |
+| `paraformer_{encoder,predictor,decoder}_fp16_rk3588`, and `_t100` (6 s) | `export_paraformer.py` | `rescale_residual.py` (encoder) | transcripts equal FunASR's |
 
 The first five ONNX files come from the public conversion recipes in
 [bcdl-model-zoo](https://github.com/ruisv/bcdl-model-zoo):
@@ -61,6 +61,17 @@ python conv_fp16.py         paraformer_encoder_s32.onnx paraformer_encoder_fp16_
 python conv_fp16.py         paraformer_predictor.onnx   paraformer_predictor_fp16_rk3588.rknn
 python conv_fp16.py         paraformer_decoder.onnx     paraformer_decoder_fp16_rk3588.rknn
 ```
+
+The 6 s window (`_t100`: 100 frames, 40 tokens), which `ParaformerAsr` takes for
+short utterances, is the same recipe with `--frames 100 --tokens 40` on the
+export and the check; every file name gains `_t100` after the stage name
+(`paraformer_encoder_t100_s32.onnx` → `paraformer_encoder_t100_fp16_rk3588.rknn`).
+Its encoder overflows fp16 the same way, and the rescale fixes it the same way.
+The `.rnpu` builds of all six stages come from the same ONNX files
+(`--precision fp16 --plain-inputs --input-type f32`, see
+[`docs/NPU_COMPILER.md`](../../docs/NPU_COMPILER.md)), with `--sample` an `.npz`
+of a real clip's inputs to that stage (`in0`, `in1`, ... in input order), such
+as those `check_paraformer.py` saves.
 
 `<audio dir>` holds 16 kHz WAVs and a `transcripts.tsv`, such as RCDL's own
 `data/audio`. The board tests (`tests/test_*_board_py.py`) are the acceptance

@@ -1570,7 +1570,12 @@ class ParaformerAsr:
     integrate-and-fire on the CPU between the last two. Feed ONE utterance of at
     most :attr:`max_seconds` — longer audio is truncated and flagged on the
     result, so segment it with a VAD first. There is no resampler: the PCM must
-    already be 16 kHz mono float in [-1, 1]."""
+    already be 16 kHz mono float in [-1, 1].
+
+    A fixed window costs the same for a one-second command as for its whole length:
+    :meth:`add_window` adds the same model built for a shorter one, and each
+    utterance then runs on the smallest window it fits (:meth:`from_files` adds the
+    ones it finds beside the given files)."""
 
     def __init__(self, encoder: "Engine", predictor: "Engine", decoder: "Engine",
                  vocab, cmvn: "Cmvn", config: "ParaformerConfig | None" = None):
@@ -1578,13 +1583,60 @@ class ParaformerAsr:
         self.config = config if config is not None else ParaformerConfig()
         self._a = rcdl_py.ParaformerAsr(encoder._e, predictor._e, decoder._e, list(vocab),
                                         cmvn, self.config)
+        self._windows = []
 
     @classmethod
     def from_files(cls, encoder: str, predictor: str, decoder: str, tokens: str,
-                   cmvn: str, config: "ParaformerConfig | None" = None) -> "ParaformerAsr":
-        """Build from the three ``.rknn`` paths, a token list and an ``am.mvn``."""
-        return cls(Engine(encoder), Engine(predictor), Engine(decoder),
-                   load_token_list(tokens), load_kaldi_cmvn(cmvn), config)
+                   cmvn: str, config: "ParaformerConfig | None" = None,
+                   windows: bool = True) -> "ParaformerAsr":
+        """Build from the three ``.rknn`` paths, a token list and an ``am.mvn``. With
+        ``windows``, the same model's builds for shorter windows beside them are added too:
+        ``paraformer_encoder_t100_fp16_rk3588.rknn`` and its predictor and decoder (the
+        stage name followed by ``_t`` and the window's frames)."""
+        asr = cls(Engine(encoder), Engine(predictor), Engine(decoder),
+                  load_token_list(tokens), load_kaldi_cmvn(cmvn), config)
+        if windows:
+            for e, p, d in cls.window_files(encoder, predictor, decoder):
+                asr.add_window(Engine(e), Engine(p), Engine(d))
+        return asr
+
+    @staticmethod
+    def window_files(encoder: str, predictor: str, decoder: str) -> list:
+        """The (encoder, predictor, decoder) paths of the shorter windows beside a build."""
+        import glob
+        import re
+
+        def sibling(path, stage, tag):
+            d, name = os.path.split(path)
+            return os.path.join(d, name.replace(stage, stage + tag, 1))
+
+        out = []
+        d, name = os.path.split(encoder)
+        if "encoder" not in name:
+            return out
+        for e in sorted(glob.glob(os.path.join(glob.escape(d), name.replace("encoder", "encoder_t*", 1)))):
+            m = re.search(r"encoder(_t\d+)", os.path.basename(e))
+            if not m:
+                continue
+            p, dd = sibling(predictor, "predictor", m.group(1)), sibling(decoder, "decoder", m.group(1))
+            if os.path.isfile(p) and os.path.isfile(dd):
+                out.append((e, p, dd))
+        return out
+
+    def add_window(self, encoder: "Engine", predictor: "Engine", decoder: "Engine") -> None:
+        """The same model built for another window (``export_paraformer.py --frames``)."""
+        self._a.add_window(encoder._e, predictor._e, decoder._e)
+        self._windows.append((encoder, predictor, decoder))
+
+    @property
+    def windows(self) -> list:
+        """Every window's encoder frames (60 ms each), smallest first."""
+        return self._a.windows
+
+    @property
+    def last_window(self) -> int:
+        """The encoder frames of the window the last transcription ran on."""
+        return self._a.last_window
 
     def transcribe(self, pcm: np.ndarray) -> "AsrResult":
         """Mono 16 kHz PCM (float in [-1, 1], or int16) -> AsrResult."""

@@ -356,7 +356,8 @@ int frames = fbank.compute(pcm, num_samples, feats);       // [frames, 80]
 | `transcribe(pcm, samples)` | front end + 3 NPU stages + CIF. Longer than the window → truncated, `truncated` set |
 | `transcribeFeatures(feats, frames)` | start from `[frames, featureDim()]` LFR+CMVN features |
 | `features(pcm, samples, out)` | front end only |
-| `maxFrames()` · `maxSeconds()` · `featureDim()` · `maxTokens()` · `vocabSize()` | geometry read from the Engines |
+| `maxFrames()` · `maxSeconds()` · `featureDim()` · `maxTokens()` · `vocabSize()` | geometry read from the Engines (the largest window's) |
+| `addWindow(enc, pred, dec)` · `windows()` · `lastWindow()` | the same model built for another window (`paraformer_*_t100`: 6 s); each utterance runs on the smallest window it fits, and on the next one up when it fires all of a window's tokens |
 
 `ParaformerAsr` matches the stages by tensor shape rather than index, and refuses
 a token list whose size differs from the decoder's class count. `cifIntegrate`
