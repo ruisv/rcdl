@@ -11,6 +11,10 @@ RCDL 的所有重要变更都记录在这里。格式遵循 [Keep a Changelog](h
 - **ffmpeg-rcdl：`dnn_classify` 的 `rcdl` 后端。**接在 `dnn_detect` 后面，对检测到的框（`target=person` 时只对这一类）逐个分类：RGA 把框直接从解码帧裁进分类模型的输入、拉伸到它的尺寸，NPU 推理，最好的类别加到框上（`labels=`、`confidence=`）。模型是一个图像输入、一个分数向量输出（logits 或概率都行，按第一个框判断）。RGA 收不下的框（比如比它的最小尺寸还小）由 CPU 裁剪缩放。碰到画面边缘的框裁到画面内，而不是像 FFmpeg 的 OpenVINO 后端那样整帧跳过。板上测试：公交车与行人的框都分到了类别，非目标框不分类；只要类别不随缩放方式改变，就与同一模型在 RCDL 这边对同样像素给出的类别相同。
 
 - **语音识别：短语音用 6 s 窗口。**Paraformer 固定按 24 s 窗口算，1 秒的指令也付 24 s 的代价。`paraformer_*_t100_fp16_rk3588`（`.rknn` 与 `.rnpu`）是同一个模型按 6 s 窗口（100 帧、40 个 token）的构建；`ParaformerAsr.from_files` 发现它们在 24 s 三段旁边时自动加上（`windows=False` 不加），每句话用能装下它的最小窗口，用满短窗口全部 token 的句子再用长窗口跑一遍。C++：`ParaformerAsr::addWindow`、`windows()`、`lastWindow()`。RK3588S 上一句 3 s 左右的语音：librknnrt 605–656 → 153–178 ms，开放运行时 401–436 → 109–136 ms；参考音频的转写不变（都与 FunASR 一致）。语音助手（带大模型）从说完到回复的第一段音频：1.84 → 1.23 s（librknnrt）、1.02 s（开放运行时），默认调频。新模型文件随 `scripts/fetch_models.sh` 从 Hugging Face 下载；导出与转换见 `model_zoo/speech/`（`export_paraformer.py` / `check_paraformer.py` 新增 `--frames`、`--tokens`）。
+- **ROS 2：检测节点可以同时处理多帧（`contexts`）。**`detector` 新参数 `contexts`（默认 1，`decoder:=yolo`）：节点内部用库的 `AsyncDetectionPipeline`，回调只把帧 letterbox 进一个空闲的 NPU 上下文、随即放手，推理和解码在几个上下文上重叠，结果仍按帧的顺序发出。实测：单路 1080p 峰值 52.5 → 151.2 帧/秒（RK3588S，`contexts:=3`）；四路（RK3588，`contexts:=2`）152.8 → 176.8 帧/秒，比库自己的异步流水线（170.3）还多。`benchmark.py` 新增 `--contexts`。
+
+### 变更
+- `EnginePool`（以及用它的 `AsyncDetectionPipeline`）不固定核时，从现有 Engine 复制出的上下文沿用那个 Engine 的核（以前一律是 `NpuCore::Auto`），与按路径构造时沿用 `base.core` 一致。
 
 ### 修复
 - **RGA 写进主机内存时，图像首尾偶尔有几十个字节是旧的。**目标是普通内存（numpy 数组、`new` / `malloc` 出来的缓冲、`cv::Mat`，即没有 dma-buf fd 的 `ImageView`）时，RGA 以前按虚拟地址直接写。这样的缓冲首尾所在的 cache 行和别的数据共用（malloc 按 16 字节对齐，cache 行是 64 字节），RGA 工作期间若有别的线程写了这些数据，驱动在任务结束后的 cache 维护会把 CPU 手里的旧行写回去，盖掉 RGA 的结果。不报任何错，只是偶尔在图像开头或结尾出现一小块旧像素。在旁边另开一个线程不停写邻居字节，letterbox、resize、cvtColor、cropResize、copy 每次都出错（两块板都是）。现在 RGA 只写 dma-buf，再由 CPU 拷进主机缓冲，行尾的填充字节保持不动；修复后每次都与写进 dma-buf 的结果逐字节相同。而且更快，因为省掉了驱动每次导入用户页的开销：从 1280×720 NV12 letterbox 到 640×640 NV12，2.26 → 1.73 ms（RK3588S）、1.91 → 1.44 ms（RK3588）。新增检查程序 `rga_host_dst`。

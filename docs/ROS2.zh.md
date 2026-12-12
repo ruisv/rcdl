@@ -220,6 +220,7 @@ RTSP 地址里的密码不会写进日志。
 | `max_detections` | 300 | |
 | `labels` | `coco` | `coco`：`hypothesis.class_id` 里写 COCO 类名；`ids`：写数字 |
 | `model_input` | `rgb888` | 模型训练时的通道顺序：`rgb888` 或 `bgr888` |
+| `contexts` | 1 | （`yolo`）同时在飞的帧数，即 NPU 上下文个数。回调里只把帧 letterbox 进一个空闲上下文、随即放手；推理和解码重叠进行，结果仍按帧的顺序发出。`npu_core` 为 -1 时第 i 个上下文用核 i % 3，指定了核时都用那个核。见[多路流](#多路流) |
 
 ### `segmenter`（`rcdl_ros::Segmenter`）
 
@@ -541,13 +542,17 @@ H.264 1080p 码流；所有节点在一个进程里（隔离式容器）；`.rnp
 
 | | 四路合计（帧/秒） | 每路 |
 |---|---:|---|
-| ROS 2（`streams.launch.py`） | **155.8** | 31.3、47.0、46.4、31.1 |
-| 不经 ROS 的 RCDL：每路一个解码器和一个 `DetectionPipeline`，各一个线程 | 159.3 | |
-| 不经 ROS 的 RCDL：每路一个 `AsyncVideoDetectionPipeline` | 169.3 | |
+| ROS 2（`streams.launch.py`），`contexts:=2` | **176.8** | 34.4、54.1、54.0、34.2 |
+| ROS 2（`streams.launch.py`），每个检测节点一个上下文 | 152.8 | 30.8、45.0、45.5、31.5 |
+| 不经 ROS 的 RCDL：每路一个解码器和一个 `DetectionPipeline`，各一个线程 | 161.3 | |
+| 不经 ROS 的 RCDL：每路一个 `AsyncVideoDetectionPipeline` | 170.3 | |
 
-第一路和第四路共用一个核（四路、三个核），三种情形都一样。ROS 链路与库里同类的流水线持平（98%）；库的异步流水线把一路里
-相继几帧的 letterbox、推理和解码重叠起来，还多 9%。只跑一路时：ROS 56.8 帧/秒，库 43.5（同步）和 54.7（异步）——在 ROS 里解码在自己的线程里。
-`benchmark.py --streams 4` 按 ros2_benchmark 的方法测（各路同一个帧率）：131.8 帧/秒，由共用核的那两路决定。
+第一路和第四路共用一个核（四路、三个核），各种情形都一样。一个上下文时，ROS 链路约等于库的同步流水线（95%）；两个上下文
+（`extra:="contexts=2"`）时，检测节点在解码一帧的同时 NPU 上还有下一帧，比库的异步流水线还多 4%，第二、三路跑满了送入的帧率。
+第三个上下文在这里不再增加。`benchmark.py --streams 4 --contexts 2` 按 ros2_benchmark 的方法测（各路同一个帧率）。
+
+只跑一路时（RK3588S 那块板，`benchmark.py --tasks detect` 的峰值）：一个上下文 52.5 帧/秒，`contexts:=3`（三个上下文在三个核上）
+151.2 帧/秒。按相机的每秒 30 帧送时，延迟一个上下文 26 ms、三个 30 ms：需要吞吐时再开多个。
 
 在你的板上跑：`ros2 run rcdl_ros benchmark.py --video 你的_1080p.h264 --models models`（`--tasks` 选链路，`--separate` 让每个节点各占一个进程，`--streams 4` 跑四路；其余见 `--help`）。
 

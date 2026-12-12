@@ -11,13 +11,14 @@ a graph slower than the camera).
 
     ros2 run rcdl_ros benchmark.py --video street_1080p.h264 --models models \\
         [--tasks detect,segment,pose,depth,track,classify,semantic,obb,face,detr] [--seconds 20] \\
-        [--separate] [--streams 4] [--markdown out.md]
+        [--separate] [--streams 4] [--contexts 2] [--markdown out.md]
 
 The graphs are vision.launch.py's (a video_source decoding the stream on the VPU, the task's node
 on the NPU, frames between them without a copy), in one process; --separate runs each node as its
 own process. --streams N (detection only) runs streams.launch.py instead: N streams at once, each
 a source and a detector in its own process, the detectors spread over the NPU's cores; the rate
-is each stream's, the frames out all of them together. The models are the defaults below
+is each stream's, the frames out all of them together. --contexts N gives the detectors (detect)
+N NPU contexts each, frames in flight at once. The models are the defaults below
 (scripts/fetch_models.sh), found in --models.
 
 The measuring takes as little as it can from the graph, as ros2_benchmark's monitor does: this
@@ -105,6 +106,8 @@ def run(task, args, fps, seconds):
         cmd = ["ros2", "launch", "rcdl_ros", "vision.launch.py", f"task:={launch_task}", f"model:={model}",
                f"video:={args.video}", f"fps:={fps}", f"separate:={str(args.separate).lower()}"]
         topics = [topic]
+    if args.contexts > 1 and task == "detect":
+        extra = ",".join(filter(None, [extra, f"contexts={args.contexts}"]))
     if extra:
         cmd.append(f"extra:={extra}")
     log = tempfile.TemporaryFile("w+")
@@ -203,6 +206,7 @@ def main():
     ap.add_argument("--max-fps", type=float, default=240.0, help="where the search for the peak stops")
     ap.add_argument("--separate", action="store_true", help="each node its own process")
     ap.add_argument("--streams", type=int, default=1, help="(detect) this many streams at once (streams.launch.py)")
+    ap.add_argument("--contexts", type=int, default=1, help="(detect) the detector's NPU contexts, frames in flight")
     ap.add_argument("--markdown", help="also write the table to this file")
     args = ap.parse_args()
     args.small = small_cores()

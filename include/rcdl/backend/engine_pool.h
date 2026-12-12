@@ -31,8 +31,8 @@ class EnginePool {
  public:
   /// Load `path` once and duplicate it to `size` contexts. With `pin_cores`,
   /// context i is pinned to NPU core i (wrapping around when size exceeds the
-  /// core count); without it every context runs with NpuCore::Auto and the
-  /// driver schedules them.
+  /// core count); without it every context runs on `base.core` (NpuCore::Auto
+  /// by default: the driver schedules them).
   EnginePool(const std::string& path, int size = 3, bool pin_cores = true,
              EngineOptions base = EngineOptions());
 
@@ -40,7 +40,8 @@ class EnginePool {
   /// never leased — it stays free for its owner's own single thread of use, and
   /// a fully-built Engine cannot be re-pinned to another core anyway — so this
   /// leaves `size + 1` live RKNN contexts in total. Budget NPU I/O memory
-  /// accordingly. `primary` must outlive the pool.
+  /// accordingly. Without `pin_cores` the contexts run on `primary`'s core.
+  /// `primary` must outlive the pool.
   EnginePool(Engine& primary, int size = 3, bool pin_cores = true);
 
   EnginePool(const EnginePool&) = delete;

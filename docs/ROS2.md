@@ -248,6 +248,7 @@ frame's own pixels.
 | `max_detections` | 300 | |
 | `labels` | `coco` | `coco`: class ids as COCO names in `hypothesis.class_id`; `ids`: as numbers |
 | `model_input` | `rgb888` | the channel order the model was built with: `rgb888` or `bgr888` |
+| `contexts` | 1 | (`yolo`) frames in flight on this many NPU contexts. The callback only letterboxes a frame into a free context and lets go of it; inference and decoding overlap, and the results still go out in the frames' order. With `npu_core` -1, context i runs on core i % 3; with a core given, all run on it. See [Several streams](#several-streams) |
 
 ### `segmenter` (`rcdl_ros::Segmenter`)
 
@@ -615,17 +616,22 @@ above, each stream played at 54 frames a second (more than it can take):
 
 | | frames/s, the four together | each stream |
 |---|---:|---|
-| ROS 2 (`streams.launch.py`) | **155.8** | 31.3, 47.0, 46.4, 31.1 |
-| RCDL without ROS: a decoder and a `DetectionPipeline` per stream, a thread each | 159.3 | |
-| RCDL without ROS: an `AsyncVideoDetectionPipeline` per stream | 169.3 | |
+| ROS 2 (`streams.launch.py`), `contexts:=2` | **176.8** | 34.4, 54.1, 54.0, 34.2 |
+| ROS 2 (`streams.launch.py`), one context a detector | 152.8 | 30.8, 45.0, 45.5, 31.5 |
+| RCDL without ROS: a decoder and a `DetectionPipeline` per stream, a thread each | 161.3 | |
+| RCDL without ROS: an `AsyncVideoDetectionPipeline` per stream | 170.3 | |
 
-The first and the fourth stream share a core (four streams, three cores), in each case alike. The
-ROS graph does as much as the library's own pipeline of the same kind (98%); the library's
-asynchronous pipeline, which overlaps a stream's letterbox, inference and decoding on frames in
-flight, does 9% more. One stream alone: ROS 56.8 frames a second, the library 43.5 (synchronous)
-and 54.7 (asynchronous); in ROS the decoding runs in a thread of its own. `benchmark.py --streams 4`
-measures it the ros2_benchmark way (every stream at one rate): 131.8 frames a second, the streams
-on the shared core setting the rate.
+The first and the fourth stream share a core (four streams, three cores), in each case alike. With
+one context, the ROS graph does about what the library's synchronous pipeline does (95%). With two
+(`extra:="contexts=2"`), a detector has a second frame on the NPU while it decodes the first, and the
+graph does 4% more than the library's asynchronous pipeline; the second and third streams then run
+at the rate they are played at. A third context adds nothing here. `benchmark.py --streams 4
+--contexts 2` measures it the ros2_benchmark way (every stream at one rate).
+
+One stream alone, on the RK3588S board (`benchmark.py --tasks detect`, peak): 52.5 frames a second
+with one context, 151.2 with `contexts:=3`, the three contexts on the three cores. At a camera's 30
+frames a second the latency is 26 ms with one context and 30 ms with three: use more than one when
+the throughput is needed.
 
 Run it on your board: `ros2 run rcdl_ros benchmark.py --video your_1080p.h264 --models models`
 (`--tasks` picks graphs, `--separate` puts each node in its own process, `--streams 4` runs four

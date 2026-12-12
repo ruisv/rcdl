@@ -134,12 +134,23 @@ def _remux(src, dst):
 @pytest.mark.parametrize("container", ["", ".mp4", ".mkv"])
 def test_the_detector_node_gives_the_librarys_results(container, tmp_path):
     """From the elementary stream, and from the same video in a container (read by libavformat)."""
+    video = _remux(VIDEO, str(tmp_path / ("v" + container))) if container else VIDEO
+    _detector_matches_the_library(video)
+
+
+@needs_assets
+def test_a_detector_with_frames_in_flight_gives_the_same_results_in_order():
+    """contexts:=3: three NPU contexts, frames overlapping; each frame's detections are still the
+    library's, and they come out in the frames' order."""
+    _detector_matches_the_library(VIDEO, ["-p", "contexts:=3"])
+
+
+def _detector_matches_the_library(video, params=()):
     ref = _reference()
     assert len(ref) > 20 and sum(len(f) for f in ref) > 20, "the test stream needs objects in it"
-    video = _remux(VIDEO, str(tmp_path / ("v" + container))) if container else VIDEO
     with tempfile.TemporaryFile("w+") as log:
         det = _start(["ros2", "run", "rcdl_ros", "detector", "--ros-args", "-p", f"model:={MODEL}", "-p", "labels:=ids",
-                      "-p", "report_period:=0.0"], log)
+                      "-p", "report_period:=0.0", *params], log)
         rec = subprocess.Popen([sys.executable, "-c", RECORDER, str(len(ref) / 15.0 + 10)], stdout=subprocess.PIPE,
                                text=True)
         time.sleep(5)

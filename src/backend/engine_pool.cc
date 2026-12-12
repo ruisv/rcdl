@@ -57,7 +57,9 @@ EnginePool::EnginePool(Engine& primary, int size, bool pin_cores) {
   //     (querying shapes, building a decoder, running a synchronous baseline)
   //     while the pool's workers run, which a shared context would not allow.
   // The duplicate is cheap: it shares the model's weights, only I/O is new.
-  engines_.push_back(primary.dup(pin_cores ? coreForIndex(0) : NpuCore::Auto));
+  // Without pinning, the duplicates keep the primary's core (Auto, or the one it was given), as
+  // the path constructor keeps `base.core`.
+  engines_.push_back(primary.dup(pin_cores ? coreForIndex(0) : primary.core()));
   build(size, pin_cores);
 }
 
@@ -69,7 +71,7 @@ void EnginePool::build(int size, bool pin_cores) {
   // valid parent, so it does not matter that context 0 may be one.)
   Engine& src = *engines_.front();
   for (int i = static_cast<int>(engines_.size()); i < size; ++i) {
-    engines_.push_back(src.dup(pin_cores ? coreForIndex(i) : NpuCore::Auto));
+    engines_.push_back(src.dup(pin_cores ? coreForIndex(i) : src.core()));
   }
   free_.assign(engines_.size(), 1);
   in_use_ = 0;
