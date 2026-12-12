@@ -40,6 +40,11 @@ def _native():
     return rcdl_py
 
 
+class _Generation(collections.namedtuple(
+        "_Generation", "ids sampler stops max_new_tokens save_at keep_at later logprobs")):
+    """A generation's settings and sampler (Model._prepare)."""
+
+
 class Model:
     """A loaded language model: token ids or text in, tokens or text out.
 
@@ -53,19 +58,21 @@ class Model:
     def __init__(self, path: str, *, max_context: int = 8192, prefill_chunk: int = 64, threads: int = 4,
                  pin_threads: bool = True, all_logits: bool = False, speculative: bool = True,
                  prefix_cache: int = 4, npu_core: int = -1, npu_attention: bool = True, overlap: bool = True,
-                 front: str = "", front_layers: int = 0, address_space_split: int = 0):
+                 front: str = "", front_layers: int = 0, address_space_split: int = 0, sequences: int = 1):
         self.path = path
         with open(os.path.join(path, "model.json"), encoding="utf-8") as f:
             self.manifest = json.load(f)
         self._m = _native().LlmModel.load(path, max_context, prefill_chunk, threads, pin_threads, all_logits,
                                           speculative, npu_core, npu_attention, overlap, front, front_layers,
-                                          address_space_split)
+                                          address_space_split, sequences)
         tok = self.manifest.get("tokenizer", {})
         self._tok = None
         self._tok_file = os.path.join(path, tok.get("file", "tokenizer.json"))
         self.chat_format = _chatfmt.ChatFormat(dialect=tok.get("chat_dialect", ""))
         self.stop_ids = list(self._m.stop_ids)
         self._ctx: list[int] = []  # the token ids the native context holds, in order
+        self._seq = 0  # the current sequence; the others' token ids in _ctxs
+        self._ctxs: list = [[] for _ in range(sequences)]
         self._table = None  # token bytes for grammars (token_table)
         # generate_ids(logprobs=N): one (id, logprob, [(id, logprob), ...]) per token yielded
         self.last_logprobs: list = []
@@ -104,6 +111,25 @@ class Model:
 
     def decode(self, ids: Sequence[int], skip_special_tokens: bool = False) -> str:
         return self.tokenizer.decode(list(ids), skip_special_tokens=skip_special_tokens)
+
+    # ── several sequences ─────────────────────────────────────────────────────────────
+    @property
+    def sequences(self) -> int:
+        """Sequences held at once (load(sequences=N)); rcdl.llm.batch.Batcher decodes them together."""
+        return self._m.sequences
+
+    def use(self, i: int) -> None:
+        """Makes sequence i current: generation, saved contexts and reset() work on it."""
+        if i == self._seq:
+            return
+        self._m.use(i)
+        self._ctxs[self._seq] = self._ctx
+        self._ctx = self._ctxs[i]
+        self._seq = i
+
+    def _ctx_of(self, i: int) -> list:
+        """The token ids sequence i's context holds."""
+        return self._ctx if i == self._seq else self._ctxs[i]
 
     @property
     def native(self):
@@ -251,21 +277,16 @@ class Model:
         its log probability under the model's own distribution (before temperature, penalties,
         bias and grammar) and the `logprobs` most likely alternatives; decoding then goes one
         token a step (no speculative steps), since each step's logits are read."""
-        ids = list(prompt_ids)
-        if not ids:
-            raise ValueError("generate: an empty prompt")
-        stops = set(self.stop_ids if stop_ids is None else stop_ids)
-        knobs = (temperature, top_k, top_p, min_p, repetition_penalty, presence_penalty, frequency_penalty,
-                 penalty_last_n, logit_bias, seed)
-        g = self.grammar(grammar) if grammar else None  # (a bad grammar fails before anything runs)
-        sampler = self._sampler(*knobs, None if grammar_after is not None else g)
-        later = (grammar_after, lambda: self._sampler(*knobs, g)) if g is not None and grammar_after is not None else None
+        g = self._prepare(prompt_ids, max_new_tokens=max_new_tokens, temperature=temperature, top_k=top_k,
+                          top_p=top_p, min_p=min_p, repetition_penalty=repetition_penalty,
+                          presence_penalty=presence_penalty, frequency_penalty=frequency_penalty,
+                          penalty_last_n=penalty_last_n, logit_bias=logit_bias, seed=seed, stop_ids=stop_ids,
+                          save_at=save_at, keep_at=keep_at, grammar=grammar, grammar_after=grammar_after,
+                          logprobs=logprobs)
         self.last_logprobs = []
-        if len(ids) + max_new_tokens > self._m.max_context:
-            raise ValueError(f"prompt ({len(ids)}) + max_new_tokens ({max_new_tokens}) exceed the context "
-                             f"({self._m.max_context})")
         try:
-            yield from self._generate(ids, sampler, stops, max_new_tokens, save_at, keep_at, later, logprobs)
+            yield from self._generate(g.ids, g.sampler, g.stops, g.max_new_tokens, g.save_at, g.keep_at, g.later,
+                                      g.logprobs)
         except RuntimeError as e:
             if self.front and "front board" in str(e):
                 # The other board went away: what this one holds no longer matches anything
@@ -275,8 +296,38 @@ class Model:
                 self._system.clear()
             raise
 
+    def _prepare(self, prompt_ids, *, max_new_tokens=256, temperature=0.0, top_k=0, top_p=1.0, min_p=0.0,
+                 repetition_penalty=1.0, presence_penalty=0.0, frequency_penalty=0.0, penalty_last_n=-1,
+                 logit_bias=None, seed=None, stop_ids=None, save_at=0, keep_at=0, grammar=None, grammar_after=None,
+                 logprobs=-1) -> "_Generation":
+        """A generation's settings, checked, and its sampler(s) (generate_ids' arguments)."""
+        ids = list(prompt_ids)
+        if not ids:
+            raise ValueError("generate: an empty prompt")
+        stops = set(self.stop_ids if stop_ids is None else stop_ids)
+        knobs = (temperature, top_k, top_p, min_p, repetition_penalty, presence_penalty, frequency_penalty,
+                 penalty_last_n, logit_bias, seed)
+        g = self.grammar(grammar) if grammar else None  # (a bad grammar fails before anything runs)
+        sampler = self._sampler(*knobs, None if grammar_after is not None else g)
+        later = (grammar_after, lambda: self._sampler(*knobs, g)) if g is not None and grammar_after is not None else None
+        if len(ids) + max_new_tokens > self._m.max_context:
+            raise ValueError(f"prompt ({len(ids)}) + max_new_tokens ({max_new_tokens}) exceed the context "
+                             f"({self._m.max_context})")
+        return _Generation(ids, sampler, stops, max_new_tokens, save_at, keep_at, later, logprobs)
+
     def _generate(self, ids, sampler, stops, max_new_tokens, save_at, keep_at, later=None,
                   logprobs=-1) -> Iterator[int]:
+        nxt, kept = self._prefill(ids, sampler, save_at, keep_at)
+        try:
+            yield from self._decode(nxt, sampler, stops, max_new_tokens, later, logprobs)
+        finally:
+            if not kept:
+                self.save_context()
+
+    def _prefill(self, ids, sampler, save_at, keep_at) -> tuple:
+        """The prompt into the context (from a saved one where it can), saving it at save_at and
+        keep_at on the way: (the token sampled after it, whether the context the next turn wants
+        is saved already)."""
         todo = self._resume(ids)
         kept = False
         for at, system in sorted({(save_at, True), (keep_at, False)}, key=lambda x: (x[0], not x[1])):
@@ -293,11 +344,7 @@ class Model:
                 kept = kept or not system
         nxt = self._feed(todo, sampler)
         self._ctx.extend(todo)
-        try:
-            yield from self._decode(nxt, sampler, stops, max_new_tokens, later, logprobs)
-        finally:
-            if not kept:
-                self.save_context()
+        return nxt, kept
 
     def _feed(self, ids: list, sampler=None):
         """Feeds ids, an image's rows where its negative id stands; with a sampler, returns the

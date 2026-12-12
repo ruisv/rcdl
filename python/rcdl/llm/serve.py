@@ -2,12 +2,14 @@
 """An OpenAI-compatible HTTP server for a converted model (Python standard library only).
 
     python -m rcdl.llm.serve MODEL_DIR [--host 0.0.0.0] [--port 8000] [--api-key KEY]
-                                       [--max-context 8192] [--front HOST:PORT]
+                                       [--max-context 8192] [--front HOST:PORT] [--sequences 4]
 
 Endpoints: GET /health, GET /v1/models, POST /v1/chat/completions (streaming with
 "stream": true; thinking with "enable_thinking": true or chat_template_kwargs; tools, returned as
 tool_calls; images as image_url parts with data: URLs, for a model with a vision encoder),
-POST /v1/completions. One request runs at a time; the others wait. A conversation's
+POST /v1/completions. One request runs at a time and the others wait, unless --sequences N lets N
+generate together (rcdl.llm.batch: each step takes a token of each through the model at once). A
+conversation's
 next turn continues from the context saved before its last reply (it reads that reply and the new
 message, not the conversation again); the last --prefix-cache contexts are kept (a chat's turns
 and system prompt, a completion's end), so conversations that share a system prompt, or several
@@ -39,6 +41,7 @@ from . import _chatfmt as chatfmt
 from . import json_grammar, json_object_grammar, load
 
 MODEL = None
+BATCHER = None  # --sequences > 1: the requests generate together
 NAME = ""
 API_KEY: Optional[str] = None
 LOCK = threading.Lock()
@@ -231,11 +234,16 @@ class Handler(BaseHTTPRequestHandler):
             return self._error(400, "the body is not JSON")
         self._sse_open = False
         try:
-            # One request at a time, from its messages (images included) to the end of its reply.
+            # One request at a time, from its messages (images included) to the end of its reply;
+            # with a batcher, its thread runs the model and the requests only wait for their tokens.
             if self.path == "/v1/chat/completions":
+                if BATCHER:
+                    return self._chat(body)
                 with LOCK:
                     return self._chat(body)
             if self.path == "/v1/completions":
+                if BATCHER:
+                    return self._completion(body)
                 with LOCK:
                     return self._completion(body)
         except chatfmt.ChatError as e:
@@ -266,18 +274,30 @@ class Handler(BaseHTTPRequestHandler):
                 n[0] += 1
                 yield t
 
+        if BATCHER:
+            job = BATCHER.submit(ids, save_at=save_at, keep_at=keep_at, **sampling)
+            tokens, lps = job.tokens(), job.logprobs
+        else:
+            job = None
+            tokens, lps = MODEL.generate_ids(ids, save_at=save_at, keep_at=keep_at, **sampling), None
+
         def new_logprobs():
-            lp = MODEL.last_logprobs[sent[0]:]
+            src = lps if lps is not None else MODEL.last_logprobs
+            lp = src[sent[0]:]
             sent[0] += len(lp)
             return lp
 
         finish = "stop"
-        for piece in MODEL._text(counted(MODEL.generate_ids(ids, save_at=save_at, keep_at=keep_at, **sampling))):
-            out = st.feed(piece)
-            if out:
-                on_text(out, new_logprobs())
-            if st.done:
-                break
+        try:
+            for piece in MODEL._text(counted(tokens)):
+                out = st.feed(piece)
+                if out:
+                    on_text(out, new_logprobs())
+                if st.done:
+                    break
+        finally:
+            if job:
+                job.close()  # (a stop string, or the client gone: the generation ends there)
         if not st.done:
             rest = st.flush()
             if rest:
@@ -285,6 +305,7 @@ class Handler(BaseHTTPRequestHandler):
             if n[0] >= sampling["max_new_tokens"]:
                 finish = "length"
         return n[0], finish, new_logprobs()
+
 
     @staticmethod
     def _chat_logprobs(entries: list) -> list:
@@ -382,14 +403,20 @@ class Handler(BaseHTTPRequestHandler):
                            "choices": [], "usage": _usage(len(ids), n)})
             self._sse(b"[DONE]")
             return
-        parts = []
-        n, finish, _ = self._run(ids, sampling, lambda t, lps: parts.append(t), _stops(body), save_at, keep_at)
+        parts, lp_all = [], []
+
+        def keep(t, lps):
+            parts.append(t)
+            lp_all.extend(lps)
+
+        n, finish, rest = self._run(ids, sampling, keep, _stops(body), save_at, keep_at)
+        lp_all.extend(rest)
         msg = MODEL.chat_format.parse_reply("".join(parts), enable_thinking=thinking, tools=tools)
         if msg.get("tool_calls"):
             finish = "tool_calls"
         choice = {"index": 0, "message": msg, "finish_reason": finish}
         if want_lp:
-            choice["logprobs"] = {"content": self._chat_logprobs(MODEL.last_logprobs)}
+            choice["logprobs"] = {"content": self._chat_logprobs(lp_all)}
         self._json(200, {"id": cid, "object": "chat.completion", "created": created, "model": NAME,
                          "choices": [choice], "usage": _usage(len(ids), n)})
 
@@ -427,15 +454,21 @@ class Handler(BaseHTTPRequestHandler):
                            "choices": [], "usage": _usage(len(ids), n)})
             self._sse(b"[DONE]")
             return
-        parts = []
-        n, finish, _ = self._run(ids, sampling, lambda t, lps: parts.append(t), _stops(body))
+        parts, lp_all = [], []
+
+        def keep(t, lps):
+            parts.append(t)
+            lp_all.extend(lps)
+
+        n, finish, rest = self._run(ids, sampling, keep, _stops(body))
+        lp_all.extend(rest)
         self._json(200, {"id": cid, "object": "text_completion", "created": created, "model": NAME,
-                         "choices": [choice("".join(parts), finish, MODEL.last_logprobs, 0)],
+                         "choices": [choice("".join(parts), finish, lp_all, 0)],
                          "usage": _usage(len(ids), n)})
 
 
 def main(argv=None):
-    global MODEL, NAME, API_KEY
+    global MODEL, NAME, API_KEY, BATCHER
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("model_dir")
     ap.add_argument("--host", default="127.0.0.1")
@@ -446,8 +479,14 @@ def main(argv=None):
     ap.add_argument("--name", default=None, help="the model id to report (default: the directory's name)")
     ap.add_argument("--front", default="", metavar="HOST:PORT",
                     help="the model's first layers run on another board (python -m rcdl.llm.front there)")
+    ap.add_argument("--sequences", type=int, default=1,
+                    help="requests generating together, 1 to 4 (each more: a context's memory)")
     a = ap.parse_args(argv)
-    MODEL = load(a.model_dir, max_context=a.max_context, prefix_cache=a.prefix_cache, front=a.front)
+    MODEL = load(a.model_dir, max_context=a.max_context, prefix_cache=a.prefix_cache, front=a.front,
+                 sequences=a.sequences)
+    if a.sequences > 1:
+        from .batch import Batcher
+        BATCHER = Batcher(MODEL)
     NAME = a.name or os.path.basename(os.path.normpath(a.model_dir))
     API_KEY = a.api_key
     srv = ThreadingHTTPServer((a.host, a.port), Handler)

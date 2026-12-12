@@ -13,6 +13,8 @@ RCDL 的所有重要变更都记录在这里。格式遵循 [Keep a Changelog](h
 - **语音识别：短语音用 6 s 窗口。**Paraformer 固定按 24 s 窗口算，1 秒的指令也付 24 s 的代价。`paraformer_*_t100_fp16_rk3588`（`.rknn` 与 `.rnpu`）是同一个模型按 6 s 窗口（100 帧、40 个 token）的构建；`ParaformerAsr.from_files` 发现它们在 24 s 三段旁边时自动加上（`windows=False` 不加），每句话用能装下它的最小窗口，用满短窗口全部 token 的句子再用长窗口跑一遍。C++：`ParaformerAsr::addWindow`、`windows()`、`lastWindow()`。RK3588S 上一句 3 s 左右的语音：librknnrt 605–656 → 153–178 ms，开放运行时 401–436 → 109–136 ms；参考音频的转写不变（都与 FunASR 一致）。语音助手（带大模型）从说完到回复的第一段音频：1.84 → 1.23 s（librknnrt）、1.02 s（开放运行时），默认调频。新模型文件随 `scripts/fetch_models.sh` 从 Hugging Face 下载；导出与转换见 `model_zoo/speech/`（`export_paraformer.py` / `check_paraformer.py` 新增 `--frames`、`--tokens`）。
 - **ROS 2：检测节点可以同时处理多帧（`contexts`）。**`detector` 新参数 `contexts`（默认 1，`decoder:=yolo`）：节点内部用库的 `AsyncDetectionPipeline`，回调只把帧 letterbox 进一个空闲的 NPU 上下文、随即放手，推理和解码在几个上下文上重叠，结果仍按帧的顺序发出。实测：单路 1080p 峰值 52.5 → 151.2 帧/秒（RK3588S，`contexts:=3`）；四路（RK3588，`contexts:=2`）152.8 → 176.8 帧/秒，比库自己的异步流水线（170.3）还多。`benchmark.py` 新增 `--contexts`。
 
+- **大模型服务：几个请求一起生成。**`rcdl.llm.serve --sequences N`（2–4）：新请求的 prompt 单独读入，之后每一步把各请求的一个 token 一起送进模型（新的 `decode_batch`，权重读一遍），只剩一个请求时仍走投机解码。RK3588S 默认调频、0.8B W8：4 个一起合计 76 token/s，单个不投机 28、投机 36；同时发出的 4 个对话请求合计 57 token/s，逐个请求是 24。每个请求的回复与单独请求时相同（greedy 时逐 token 相同，批量解码的 logits 与逐个解码逐位相同）；单请求速度不变。C++：`LoadOptions::sequences`、`Model::use`、`decodeBatch`、`llm::logprobs`；Python：`load(sequences=)`、`Model.use`、`rcdl.llm.batch.Batcher`、`LlmModel.decode_batch`、`LlmSampler.pick(logits)`。每多一个序列多占一份上下文内存（8192 时约 180 MB）。
+
 ### 变更
 - `EnginePool`（以及用它的 `AsyncDetectionPipeline`）不固定核时，从现有 Engine 复制出的上下文沿用那个 Engine 的核（以前一律是 `NpuCore::Auto`），与按路径构造时沿用 `base.core` 一致。
 

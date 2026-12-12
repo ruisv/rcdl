@@ -76,6 +76,12 @@ struct LoadOptions {
   /// be at least the other board's, its prefill_chunk the same, and
   /// `speculative` on for the other to decode speculatively.
   int front_layers = 0;
+  /// Sequences (independent contexts) held at once, 1 to 4: decodeBatch()
+  /// takes a token of each through the model in one pass, which reads the
+  /// weights once for all of them. Each more costs a context's memory (the
+  /// key / value cache of max_context positions and the recurrent states:
+  /// about 180 MB for Qwen3.5-0.8B at 8192). Not over two boards.
+  int sequences = 1;
 };
 
 struct ModelInfo {
@@ -91,6 +97,8 @@ struct ModelInfo {
   /// The layers this board runs, [first_layer, last_layer): all of them, the
   /// first ones (a front board) or the rest (behind a front board).
   int first_layer = 0, last_layer = 0;
+  /// Sequences held at once (LoadOptions::sequences).
+  int sequences = 1;
 };
 
 /// Where the time went since load() or resetTiming().
@@ -129,6 +137,22 @@ class Model {
   void feedAll(const int32_t* ids, int n, float* logits);
   /// The logits after the last token fed (as feed() returned them).
   const float* logits() const;
+
+  /// Several sequences (LoadOptions::sequences): everything above (feed,
+  /// speculativeStep, logits, save / restore, reset, position) works on the
+  /// current one; use() makes sequence `i` current (its context as it was
+  /// left: switching moves no data).
+  void use(int i);
+  /// The current sequence.
+  int current() const;
+  /// The position (tokens held) of sequence `i`.
+  int position(int i) const;
+  /// One token into each of `n` different sequences (tokens[r] into seqs[r]),
+  /// all through the model at once, without speculation; the logits after
+  /// each into logits[r * vocab ...]. Each sequence's logits() and position
+  /// move on as feed() would have moved them. The tokens' results are the
+  /// ones feeding them one at a time gives.
+  void decodeBatch(const int32_t* tokens, const int* seqs, int n, float* logits);
   /// log p(id) under those logits (their log-softmax, over the whole vocabulary) and the
   /// top_n most likely tokens with theirs, most likely first (equal logits: the lower id).
   TokenLogprobs logprobs(int id, int top_n) const;
@@ -196,5 +220,10 @@ class Model {
   explicit Model(std::unique_ptr<Impl> impl);
   std::unique_ptr<Impl> p_;
 };
+
+/// log p(id) under `logits` (vocab floats: their log-softmax) and the top_n most likely tokens
+/// with theirs, most likely first (equal logits: the lower id). Model::logprobs on any row of
+/// logits, such as one of decodeBatch's.
+TokenLogprobs logprobs(const float* logits, int vocab, int id, int top_n);
 
 }  // namespace rcdl::llm

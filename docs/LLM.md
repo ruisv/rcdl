@@ -484,11 +484,29 @@ N most likely tokens at that step, in OpenAI's shape.
 - The error comes in OpenAI's shape: `{"error": {"message": "...", "type": "invalid_request_error"}}`.
 - A wrong API key gets a 401.
 
-**One request at a time:** the others wait their turn. A conversation's next turn continues from
-the context saved before its last reply: the model reads that reply and the new message, not the
-conversation again. Several conversations taking turns, or sharing a system prompt, continue from
-their saved contexts (`--prefix-cache`). For several people at once, see
-[Several boards](#several-boards).
+**One request at a time, or several together:** by default the others wait their turn. With
+`--sequences N` (2 to 4), up to N requests generate together: a new request's prompt is read on its
+own, then every step takes one token of each request through the model at once, reading the
+weights once for all of them. Generation is limited by the memory bandwidth those reads take, so
+this is nearly free throughput. A request alone still uses the speculative step.
+
+| RK3588S, default clocks, Qwen3.5-0.8B W8 | tokens/s |
+|---|---:|
+| one request, speculative | 36 |
+| one request, one token a step | 28 |
+| 2 / 3 / 4 together, all of them | 45 / 66 / 76 |
+| four chat requests sent at once (prompts, a logprobs request and a JSON schema included) | 57, against 24 one at a time |
+
+- Each request gets the reply it gets alone: greedy, the same tokens.
+- Each sequence more costs a context's memory: about 180 MB at the default 8192.
+- Not with `--front` (one model over two boards).
+- In Python: `rcdl.llm.load(path, sequences=4)`, then `rcdl.llm.batch.Batcher(model)`; its
+  `submit(prompt_ids, **generate_ids' arguments)` returns a job whose `tokens()` yields the reply.
+
+A conversation's next turn continues from the context saved before its last reply: the model reads
+that reply and the new message, not the conversation again. Several conversations taking turns, or
+sharing a system prompt, continue from their saved contexts (`--prefix-cache`). For more people at
+once, see [Several boards](#several-boards).
 
 **As a service** that starts with the board, `/etc/systemd/system/rcdl-llm.service`:
 
@@ -1097,4 +1115,4 @@ square of the length, which is why its matrix products move to the NPU past 1024
 - **Images:** up to 147,456 pixels; larger ones are scaled down. There is no video.
 - **Long prompts:** the CPU limits them: the Gated DeltaNet's recurrence and the attention's
   softmax run there for every token (see [The context](#the-context)).
-- **Requests:** one sequence at a time.
+- **Requests:** up to four generating together (`--sequences`).

@@ -493,7 +493,8 @@ struct Model::Impl {
   // its draft), a block of LoadOptions::prefill_chunk. One set of weights.
   // kBlock2: a second set of a block's NPU buffers and programs, for the prompt's other block in
   // flight (feedOverlap).
-  enum { kOne = 0, kTwo = 1, kBlock = 2, kBlock2 = 3, kPasses = 4 };
+  // kFour: a row of each sequence at once (decodeBatch), M = LoadOptions::sequences.
+  enum { kOne = 0, kTwo = 1, kBlock = 2, kBlock2 = 3, kFour = 4, kPasses = 5 };
   struct Lin {
     std::unique_ptr<Conv2d> conv[kPasses];
     int K = 0, N = 0;
@@ -945,6 +946,7 @@ struct Model::Impl {
     info.max_context = opt.max_context;
     info.prefill_chunk = opt.prefill_chunk;
     info.speculative = mtp;
+    info.sequences = opt.sequences;
 
     if (opt.npu_core < -1 || opt.npu_core > 2) fail("npu_core: -1 (all three) or 0, 1, 2");
     ncore = opt.npu_core < 0 ? npu::kAllCores : opt.npu_core;
@@ -955,6 +957,10 @@ struct Model::Impl {
     pass[kOne].used = pass[kBlock].used = true;
     pass[kTwo].used = two_rows;
     pass[kBlock2].used = opt.overlap;
+    if (opt.sequences < 1 || opt.sequences > 4) fail("sequences: 1 to 4");
+    if (opt.sequences > 1 && (!opt.front.empty() || opt.front_layers)) fail("sequences: not over two boards");
+    pass[kFour].M = std::max(2, opt.sequences);
+    pass[kFour].used = opt.sequences > 1;
     const Tensor& e = wf->get("embed", w8 ? "I8" : "F16", {V, H});
     if (w8) {
       embed8 = e.as<int8_t>();
@@ -1055,7 +1061,7 @@ struct Model::Impl {
     head_blocks = (V + head_block - 1) / head_block;
     const bool has_head = L1 == NL;  // (the front board has none)
     const bool head_on[kPasses] = {has_head, has_head && mtp, has_head && opt.all_logits,
-                                   has_head && opt.all_logits && opt.overlap};
+                                   has_head && opt.all_logits && opt.overlap, has_head && opt.sequences > 1};
     for (int b = 0; has_head && b < head_blocks; ++b) {
       const int n = std::min(head_block, V - b * head_block);
       const size_t wb = size_t(n) * H * ieb();
@@ -1217,6 +1223,153 @@ struct Model::Impl {
       xcat.assign(C * 2 * H, 0.f);
       logits2.assign(2 * size_t(V), 0.f);
     }
+    initSeqs();
+  }
+
+  // ---- several sequences -------------------------------------------------------------
+  // The current sequence's context lives in the members (pos, rpos, the layers' states and
+  // caches, the MTP layer's, logits): everything single-sequence works on it unchanged. The
+  // others wait in `seqs`, the current one's slot there empty; use() swaps the vectors (no
+  // copy). decodeBatch() swaps each row's sequence in for the parts that read its context.
+  struct SeqLayer {
+    std::vector<float> conv_state[2], state[2];
+    int cur = 0;
+    std::vector<half> kc, vc;
+  };
+  struct Seq {
+    int pos = 0, mtp_pos = 0, rope_delta = 0;
+    std::vector<int32_t> rpos, mtp_t;
+    std::vector<float> mtp_h, logits;
+    std::vector<SeqLayer> layers;
+    SeqLayer mtp;
+  };
+  std::vector<Seq> seqs;
+  int live = 0;
+
+  static void swapLayer(Layer& L, SeqLayer& x) {
+    for (int b = 0; b < 2; ++b) {
+      L.conv_state[b].swap(x.conv_state[b]);
+      L.state[b].swap(x.state[b]);
+    }
+    std::swap(L.cur, x.cur);
+    L.kc.swap(x.kc);
+    L.vc.swap(x.vc);
+  }
+  void swapTop(Seq& x) {
+    std::swap(pos, x.pos);
+    std::swap(mtp_pos, x.mtp_pos);
+    std::swap(rope_delta, x.rope_delta);
+    rpos.swap(x.rpos);
+    mtp_t.swap(x.mtp_t);
+    mtp_h.swap(x.mtp_h);
+    logits.swap(x.logits);
+  }
+  void swapAll(Seq& x) {
+    swapTop(x);
+    for (size_t l = 0; l < layers.size(); ++l) swapLayer(layers[l], x.layers[l]);
+    if (mtp) swapLayer(mtp_layer, x.mtp);
+  }
+  void initSeqs() {
+    seqs.assign(size_t(opt.sequences), Seq());
+    for (Seq& x : seqs) x.layers.resize(layers.size());  // (the current one's slot: empty vectors)
+    auto shape = [](const Layer& L, SeqLayer& x) {
+      for (int b = 0; b < 2; ++b) {
+        x.conv_state[b].assign(L.conv_state[b].size(), 0.f);
+        x.state[b].assign(L.state[b].size(), 0.f);
+      }
+      x.kc.assign(L.kc.size(), half(0.f));
+      x.vc.assign(L.vc.size(), half(0.f));
+    };
+    for (int i = 1; i < opt.sequences; ++i) {
+      Seq& x = seqs[size_t(i)];
+      x.rpos.assign(rpos.size(), 0);
+      x.logits.assign(logits.size(), 0.f);
+      for (size_t l = 0; l < layers.size(); ++l) shape(layers[l], x.layers[l]);
+      if (mtp) shape(mtp_layer, x.mtp);
+    }
+    live = 0;
+  }
+  void use(int i) {
+    if (i < 0 || i >= opt.sequences)
+      fail("use: sequence " + std::to_string(i) + " of " + std::to_string(opt.sequences));
+    if (i == live) return;
+    swapAll(seqs[size_t(live)]);  // the current one into its slot (the members get that slot's empty vectors)
+    swapAll(seqs[size_t(i)]);     // and sequence i out of its
+    live = i;
+    for (AttnNpu& A : attn_npu) A.synced = 0;  // (its NPU copies hold another context's keys)
+  }
+  int positionOf(int i) const {
+    if (i < 0 || i >= opt.sequences) fail("position: no sequence " + std::to_string(i));
+    return i == live ? pos : seqs[size_t(i)].pos;
+  }
+
+  /// A row of each of `n` sequences through the model at once: the NPU's linear layers on all
+  /// the rows (pass kFour), each row's recurrence and attention on its own sequence's context.
+  void decodeBatch(const int32_t* toks, const int* sq, int n, float* out) {
+    if (n < 1 || n > opt.sequences)
+      fail("decodeBatch: 1 to " + std::to_string(opt.sequences) + " rows, not " + std::to_string(n));
+    if (L1 != NL || !opt.front.empty()) fail("decodeBatch: not over two boards");
+    for (int r = 0; r < n; ++r) {
+      if (sq[r] < 0 || sq[r] >= opt.sequences) fail("decodeBatch: no sequence " + std::to_string(sq[r]));
+      for (int u = 0; u < r; ++u)
+        if (sq[u] == sq[r]) fail("decodeBatch: sequence " + std::to_string(sq[r]) + " twice");
+      if (toks[r] < 0 || toks[r] >= V) fail("decodeBatch: token id outside the vocabulary");
+      if (positionOf(sq[r]) + 1 > opt.max_context) fail("context full");
+    }
+    cpu_set_t saved;
+    const bool pinned = first_cpu >= 0 && pthread_getaffinity_np(pthread_self(), sizeof(saved), &saved) == 0 &&
+                        pinTo(first_cpu);
+    const auto t0 = Clock::now();
+    auto other = [&](int r) -> Seq* { return sq[r] == live ? nullptr : &seqs[size_t(sq[r])]; };
+    int prow[4];
+    for (int r = 0; r < n; ++r) {
+      Seq* x = other(r);
+      if (x) swapTop(*x);
+      setRpos(1, pos, nullptr);
+      prow[r] = pos;
+      if (x) swapTop(*x);
+      embedRow(toks[r], &h[size_t(r) * H]);
+    }
+    const int k = n == 1 ? kOne : kFour;
+    for (int l = L0; l < L1; ++l) layerForward(layers[size_t(l - L0)], k, n, 0, h.data(), false, sq, prow);
+    for (int r = 0; r < n; ++r) finalNorm(&h[size_t(r) * H], &xn[size_t(r) * H], final_norm);
+    Pass& P = pass[k];
+    put(P, *P.x, xn.data(), H, n, H);
+    runProg(*head_prog[k]);
+    get(P, *P.logits, n, V, embed_s, out, V);
+    for (int r = 0; r < n; ++r) {
+      Seq* x = other(r);
+      if (x) swapTop(*x);
+      ++pos;
+      std::copy(out + size_t(r) * V, out + size_t(r + 1) * V, logits.begin());
+      if (x) swapTop(*x);
+    }
+    tm.decode_ms += msSince(t0);
+    tm.decode_tokens += n;
+    if (pinned) pthread_setaffinity_np(pthread_self(), sizeof(saved), &saved);
+  }
+  /// decodeBatch's recurrences and attention: row by row, each with its own sequence's states,
+  /// caches and positions swapped in.
+  void batchMixer(Layer& L, int rows, const int* sq, const int* prow) {
+    const size_t li = size_t(&L - layers.data());
+    for (int r = 0; r < rows; ++r) {
+      SeqLayer* x = sq[r] == live ? nullptr : &seqs[size_t(sq[r])].layers[li];
+      std::vector<int32_t>* rp = sq[r] == live ? nullptr : &seqs[size_t(sq[r])].rpos;
+      if (x) {
+        swapLayer(L, *x);
+        rpos.swap(*rp);
+      }
+      if (L.attn) {
+        HoldCpu hold;
+        attention(L, 1, prow[r], r);
+      } else {
+        pool->run(gKHeads, [&](int kh, int w) { gdnHead(L, kh, 1, false, w, r); });
+      }
+      if (x) {
+        swapLayer(L, *x);
+        rpos.swap(*rp);
+      }
+    }
   }
 
   // ---- Gated DeltaNet ------------------------------------------------------------
@@ -1298,14 +1451,15 @@ struct Model::Impl {
   /// a block and a token at a time give the same bits. With `spec` (two tokens): the first reads
   /// the live copies and writes the spare ones, the second reads those and writes the live ones.
   /// A task owns its channels and states, so the key heads run in parallel.
-  void gdnHead(Layer& L, int kh, int rows, bool spec, int w) {
+  void gdnHead(Layer& L, int kh, int rows, bool spec, int w, int r0 = 0) {
+    // (r0: the rows' first row in proj and mix, for one sequence's row of a decodeBatch)
     const int D = gDim, R = gHeads / gKHeads, PN = gProj, MX = gHeads * gDim;
     const int cur = L.cur, alt = 1 - cur;
     GdnScratch& g = gdn_ws[size_t(w)];
     auto fromOf = [&](int t) { return spec && t == 1 ? alt : cur; };
     auto toOf = [&](int t) { return spec && t == 0 ? alt : cur; };
     for (int t = 0; t < rows; ++t) {
-      const float* pr = &proj[size_t(t) * PN];
+      const float* pr = &proj[size_t(r0 + t) * PN];
       float* qv = &g.q[size_t(t) * D];
       float* kv = &g.k[size_t(t) * D];
       convChannels(L, pr, kh * D, D, fromOf(t), toOf(t), qv);
@@ -1348,10 +1502,10 @@ struct Model::Impl {
       for (int t = 0; t < rows; ++t) {
         const float* o = &g.o[size_t(t) * D];
         const float rf = rmsFactor(o, D, eps);
-        const float* z = &proj[size_t(t) * PN + gQkv + size_t(hd) * D];
+        const float* z = &proj[size_t(r0 + t) * PN + gQkv + size_t(hd) * D];
         float sz[256];
         siluN(z, sz, D);
-        float* out = &mix[size_t(t) * MX + size_t(hd) * D];
+        float* out = &mix[size_t(r0 + t) * MX + size_t(hd) * D];
         const float32x4_t rv = vdupq_n_f32(rf);
         for (int j = 0; j < D; j += 4)
           vst1q_f32(out + j, vmulq_f32(vmulq_f32(vmulq_f32(vld1q_f32(o + j), rv), vld1q_f32(L.gnorm + j)), vld1q_f32(sz + j)));
@@ -1609,10 +1763,11 @@ struct Model::Impl {
     tm.attention_ms -= tm.npu_ms - npu0;
   }
 
-  void attention(Layer& L, int rows, int pos0) {
+  void attention(Layer& L, int rows, int pos0, int r0 = 0) {
+    // (r0: the rows' first row in proj and mix, for one sequence's row of a decodeBatch)
     const int P = aProj, D = aDim, QH = aHeads * D, KO = gated ? 2 * QH : QH;  // KO: the keys' offset
     for (int t = 0; t < rows; ++t) {
-      const float* pr = &proj[size_t(t) * P];
+      const float* pr = &proj[size_t(r0 + t) * P];
       for (int hh = 0; hh < aHeads; ++hh) {
         float* qq = &q[(size_t(t) * aHeads + hh) * D];
         rmsnorm(pr + hh * D, L.q_norm, qq, D, eps);
@@ -1771,9 +1926,9 @@ struct Model::Impl {
           }
           const int hh = kvh * group + g;
           const float inv = float(1.0 / sum);
-          float* out = &mix[size_t(t) * QH + hh * D];
+          float* out = &mix[size_t(r0 + t) * QH + hh * D];
           if (gated) {
-            const float* gate = &proj[size_t(t) * P + QH + hh * D];
+            const float* gate = &proj[size_t(r0 + t) * P + QH + hh * D];
             float sg[512];
           sigmoidN(gate, sg, D);
           for (int i = 0; i < D; ++i) out[i] = o[i] * inv * sg[i];
@@ -1945,7 +2100,8 @@ struct Model::Impl {
   // ---- one layer over `rows` rows of the residual stream hr ----------------
   /// `spec`: a speculative step's two rows; the Gated DeltaNet writes the
   /// state after the first to the spare copy (and the second's to the live one).
-  void layerForward(Layer& L, int k, int rows, int pos0, float* hr, bool spec) {
+  void layerForward(Layer& L, int k, int rows, int pos0, float* hr, bool spec, const int* sq = nullptr,
+                    const int* prow = nullptr) {
     Pass& P = passOf(L, k);
     const int PN = L.attn ? aProj : gProj, MX = L.attn ? aHeads * aDim : gHeads * gDim;
     forRows(rows, [&](int t0, int t1, int) {
@@ -1955,7 +2111,10 @@ struct Model::Impl {
     runProg(*L.prog[k][0]);
     getOut(P, L.in_proj, *P.proj, rows, proj.data(), PN, L.ab.N ? &L.ab : nullptr);
     const auto c0 = Clock::now();
-    if (L.attn) {
+    if (sq) {  // decodeBatch: each row its own sequence's
+      batchMixer(L, rows, sq, prow);
+      (L.attn ? tm.attention_ms : tm.gdn_ms) += msSince(c0);
+    } else if (L.attn) {
       HoldCpu hold;  // (its scratch and the NPU attention buffers are shared)
       attention(L, rows, pos0);
       tm.attention_ms += msSince(c0);
@@ -2852,9 +3011,16 @@ void Model::feedAll(const int32_t* ids, int n, float* logits) {
 int Model::speculativeStep(int32_t cur, Sampler& sampler, int32_t* out) { return p_->specStep(cur, sampler, out); }
 const float* Model::logits() const { return p_->logits.data(); }
 
-TokenLogprobs Model::logprobs(int id, int top_n) const {
-  const float* l = p_->logits.data();
-  const int n = info().vocab;
+void Model::use(int i) { p_->use(i); }
+int Model::current() const { return p_->live; }
+int Model::position(int i) const { return p_->positionOf(i); }
+void Model::decodeBatch(const int32_t* tokens, const int* seqs, int n, float* logits) {
+  p_->decodeBatch(tokens, seqs, n, logits);
+}
+
+TokenLogprobs Model::logprobs(int id, int top_n) const { return llm::logprobs(p_->logits.data(), info().vocab, id, top_n); }
+
+TokenLogprobs logprobs(const float* l, int n, int id, int top_n) {
   if (id < 0 || id >= n) fail("logprobs: token id outside the vocabulary");
   const int n4 = n & ~3;
   float32x4_t m4 = vdupq_n_f32(-INFINITY);

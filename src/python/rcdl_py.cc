@@ -5834,8 +5834,9 @@ NB_MODULE(rcdl_py, m) {
           "load",
           [](const std::string& dir, int max_context, int prefill_chunk, int threads, bool pin_threads,
              bool all_logits, bool speculative, int npu_core, bool npu_attention, bool overlap,
-             const std::string& front, int front_layers, int address_space_split) {
+             const std::string& front, int front_layers, int address_space_split, int sequences) {
             rcdl::llm::LoadOptions o;
+            o.sequences = sequences;
             o.front = front;
             o.front_layers = front_layers;
             o.address_space_split = address_space_split;
@@ -5853,7 +5854,7 @@ NB_MODULE(rcdl_py, m) {
           },
           "dir"_a, "max_context"_a = 8192, "prefill_chunk"_a = 64, "threads"_a = 4, "pin_threads"_a = true,
           "all_logits"_a = false, "speculative"_a = true, "npu_core"_a = -1, "npu_attention"_a = true, "overlap"_a = true,
-          "front"_a = "", "front_layers"_a = 0, "address_space_split"_a = 0,
+          "front"_a = "", "front_layers"_a = 0, "address_space_split"_a = 0, "sequences"_a = 1,
           "A converted model directory (python -m rcdl.llm.convert).")
       .def_prop_ro("first_layer", [](const rcdl::llm::Model& x) { return x.info().first_layer; })
       .def_prop_ro("last_layer", [](const rcdl::llm::Model& x) { return x.info().last_layer; })
@@ -5875,7 +5876,28 @@ NB_MODULE(rcdl_py, m) {
       .def_prop_ro("arch", [](const rcdl::llm::Model& x) { return x.info().arch; })
       .def_prop_ro("precision", [](const rcdl::llm::Model& x) { return x.info().precision; })
       .def_prop_ro("decode_weight_bytes", [](const rcdl::llm::Model& x) { return x.info().decode_weight_bytes; })
-      .def_prop_ro("position", &rcdl::llm::Model::position)
+      .def_prop_ro("position", nb::overload_cast<>(&rcdl::llm::Model::position, nb::const_))
+      .def_prop_ro("sequences", [](const rcdl::llm::Model& x) { return x.info().sequences; })
+      .def_prop_ro("current", &rcdl::llm::Model::current, "The current sequence.")
+      .def("use", &rcdl::llm::Model::use, "i"_a,
+           "Makes sequence i current: feed, sample, save, restore and reset work on it from now on.")
+      .def("position_of", nb::overload_cast<int>(&rcdl::llm::Model::position, nb::const_), "i"_a,
+           "Tokens sequence i holds.")
+      .def(
+          "decode_batch",
+          [](rcdl::llm::Model& x, const std::vector<int32_t>& tokens, const std::vector<int>& seqs) {
+            if (tokens.size() != seqs.size()) throw std::invalid_argument("decode_batch: a sequence for each token");
+            const size_t V = static_cast<size_t>(x.info().vocab);
+            std::vector<float> out(tokens.size() * V);
+            {
+              nb::gil_scoped_release nogil;
+              x.decodeBatch(tokens.data(), seqs.data(), static_cast<int>(tokens.size()), out.data());
+            }
+            return toNumpy(std::move(out), {tokens.size(), V});
+          },
+          "tokens"_a, "seqs"_a,
+          "One token into each of several sequences (tokens[r] into seqs[r]) at once -> the logits after "
+          "each (float32 [n, vocab]).")
       .def("reset", &rcdl::llm::Model::reset, "Empties the context.")
       .def(
           "save", [](const rcdl::llm::Model& x) { return std::const_pointer_cast<rcdl::llm::Model::State>(x.save()); },
@@ -6047,5 +6069,31 @@ NB_MODULE(rcdl_py, m) {
           "params"_a, "grammar"_a.none(), nb::keep_alive<1, 3>(),
           "A sampler whose tokens a grammar constrains (None: unconstrained). The grammar advances "
           "with every token the sampler picks; when it allows nothing more, picking returns -1.")
-      .def("record", &rcdl::llm::Sampler::record, "id"_a, "A token generated outside the sampler (penalty window).");
+      .def("record", &rcdl::llm::Sampler::record, "id"_a, "A token generated outside the sampler (penalty window).")
+      .def(
+          "pick",
+          [](rcdl::llm::Sampler& s, nb::ndarray<const float, nb::ndim<1>, nb::c_contig, nb::device::cpu> logits) {
+            const float* l = logits.data();
+            const int n = static_cast<int>(logits.shape(0));
+            int id;
+            {
+              nb::gil_scoped_release nogil;
+              id = s.pick([l](int i) { return l[i]; }, n);
+            }
+            if (id >= 0) s.record(id);
+            return id;
+          },
+          "logits"_a, "Picks a token from these logits (and records it); -1 when a grammar allows nothing more.");
+  m.def(
+      "llm_logprobs",
+      [](nb::ndarray<const float, nb::ndim<1>, nb::c_contig, nb::device::cpu> logits, int id, int top_n) {
+        rcdl::llm::TokenLogprobs r;
+        {
+          nb::gil_scoped_release nogil;
+          r = rcdl::llm::logprobs(logits.data(), static_cast<int>(logits.shape(0)), id, top_n);
+        }
+        return nb::make_tuple(r.logprob, r.top);
+      },
+      "logits"_a, "id"_a, "top_n"_a = 0,
+      "log p(id) under these logits and the top_n most likely (id, logprob), most likely first.");
 }
