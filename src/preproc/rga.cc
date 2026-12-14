@@ -89,6 +89,79 @@ rga_buffer_t wrap(const ImageView& v, const char* which) {
   return wrapbuffer_virtualaddr_t(v.data, v.width, v.height, v.effWStride(), v.effHStride(), fmt);
 }
 
+// Paired importbuffer RAII helper. On >4 GB RK3588 boards (observed on Linux
+// 6.18 with RGA driver v1.3.4), passing bare wrapbuffer_virtualaddr_t /
+// wrapbuffer_fd_t into improcess can corrupt mm_struct page accounting
+// (__mmdrop WARNING at kernel/fork.c) and lock up the host after an RGA3
+// hardware timeout + soft reset. Pre-importing both channels via
+// importbuffer_fd / importbuffer_virtualaddr and releasing them via
+// releasebuffer_handle avoids this with negligible overhead (~0.05 ms).
+//
+// librga requires both channels of an op to use the same descriptor type
+// (mixing a handle on one side with a raw fd/va on the other is rejected),
+// so if either import fails, both sides fall back to wrap() together.
+struct ImportedPair {
+  rga_buffer_handle_t sh = 0;
+  rga_buffer_handle_t dh = 0;
+  rga_buffer_t s{};
+  rga_buffer_t d{};
+  bool imported = false;
+
+  ImportedPair(const ImageView& src, const ImageView& dst) {
+    RCDL_REQUIRE(src.valid(),
+                 (std::string("RGA: src view is not usable: ") + src.describe()).c_str());
+    RCDL_REQUIRE(dst.valid(),
+                 (std::string("RGA: dst view is not usable: ") + dst.describe()).c_str());
+    const int sfmt = toRgaFormat(src.format);
+    const int dfmt = toRgaFormat(dst.format);
+    RCDL_REQUIRE(sfmt >= 0, (std::string("RGA: src format ") + formatName(src.format) +
+                             " has no RK_FORMAT_* equivalent").c_str());
+    RCDL_REQUIRE(dfmt >= 0, (std::string("RGA: dst format ") + formatName(dst.format) +
+                             " has no RK_FORMAT_* equivalent").c_str());
+
+    im_handle_param_t shp{};
+    shp.width = static_cast<std::uint32_t>(src.effWStride());
+    shp.height = static_cast<std::uint32_t>(src.effHStride());
+    shp.format = static_cast<std::uint32_t>(sfmt);
+    sh = (src.fd >= 0) ? importbuffer_fd(src.fd, &shp)
+                       : importbuffer_virtualaddr(src.data, &shp);
+
+    im_handle_param_t dhp{};
+    dhp.width = static_cast<std::uint32_t>(dst.effWStride());
+    dhp.height = static_cast<std::uint32_t>(dst.effHStride());
+    dhp.format = static_cast<std::uint32_t>(dfmt);
+    dh = (dst.fd >= 0) ? importbuffer_fd(dst.fd, &dhp)
+                       : importbuffer_virtualaddr(dst.data, &dhp);
+
+    if (sh > 0 && dh > 0) {
+      s = wrapbuffer_handle_t(sh, src.width, src.height, src.effWStride(), src.effHStride(), sfmt);
+      d = wrapbuffer_handle_t(dh, dst.width, dst.height, dst.effWStride(), dst.effHStride(), dfmt);
+      imported = true;
+    } else {
+      release();
+      s = wrap(src, "src");
+      d = wrap(dst, "dst");
+      imported = false;
+    }
+  }
+
+  void release() noexcept {
+    if (dh > 0) {
+      releasebuffer_handle(dh);
+      dh = 0;
+    }
+    if (sh > 0) {
+      releasebuffer_handle(sh);
+      sh = 0;
+    }
+    imported = false;
+  }
+
+  ~ImportedPair() { release(); }
+  ImportedPair(const ImportedPair&) = delete;
+  ImportedPair& operator=(const ImportedPair&) = delete;
+};
+
 // --- which core ------------------------------------------------------------------
 //
 // RK3588 carries two RGA3 cores and one RGA2 core, and they are not
@@ -440,14 +513,13 @@ bool tryGreyBlit(const ImageView& dst, const im_rect& rect, std::uint8_t pad) no
     if (grey == nullptr) return false;
     int core = 0;
     if (!coreFor(*grey, dst, &core, nullptr)) return false;
-    rga_buffer_t s = wrap(*grey, "grey");
-    rga_buffer_t d = wrap(dst, "dst");
+    ImportedPair pair(*grey, dst);
     const im_rect srect{0, 0, grey->width, grey->height};
     rga_buffer_t pat{};
     im_rect prect{};
-    if (!imOk(imcheck_t(s, d, pat, srect, rect, prect, 0))) return false;
+    if (!imOk(imcheck_t(pair.s, pair.d, pat, srect, rect, prect, 0))) return false;
     pinCore(core);
-    return imOk(improcess(s, d, pat, srect, rect, prect, /*acquire_fence_fd=*/-1,
+    return imOk(improcess(pair.s, pair.d, pat, srect, rect, prect, /*acquire_fence_fd=*/-1,
                           /*release_fence_fd=*/nullptr, /*opt_ptr=*/nullptr, IM_SYNC));
   } catch (...) {
     return false;
@@ -847,9 +919,13 @@ LetterboxInfo rgaLetterbox(const ImageView& dst, const ImageView& src, std::uint
   const bool hw_border = has_border && tryGreyBlit(dst, im_rect{0, 0, dst.width, dst.height}, pad);
 
   // 2. Crop, scale and colour-convert into the centred rectangle in one pass,
-  //    on top of the grey the step above laid down.
-  applyCsc(&d, csc);
-  process(s, d, srect, drect, src, dst, "letterbox blit", core);
+  //    on top of the grey the step above laid down. Scoped so the imported
+  //    handles are released before any CPU border fallback touches `dst`.
+  {
+    ImportedPair pair(src, dst);
+    applyCsc(&pair.d, csc);
+    process(pair.s, pair.d, srect, drect, src, dst, "letterbox blit", core);
+  }
 
   // 3. Border, the fallback: the CPU paints only the bands the blit did not
   //    cover, and only AFTER it. That order is the lesser evil — filling first
@@ -878,13 +954,12 @@ LetterboxInfo rgaResize(const ImageView& dst, const ImageView& src, YuvColorSpac
   requireRga();
   RCDL_REQUIRE(src.valid() && dst.valid(), "rgaResize: src or dst view is not usable");
 
-  rga_buffer_t s = wrap(src, "src");
-  rga_buffer_t d = wrap(dst, "dst");
+  ImportedPair pair(src, dst);
   const im_rect srect{0, 0, src.width, src.height};
   const im_rect drect{0, 0, dst.width, dst.height};
-  checkPair(s, d, srect, drect, src, dst, "resize");
-  applyCsc(&d, requireCsc(src, dst, yuv));
-  process(s, d, srect, drect, src, dst, "resize", requireCore(src, dst));
+  checkPair(pair.s, pair.d, srect, drect, src, dst, "resize");
+  applyCsc(&pair.d, requireCsc(src, dst, yuv));
+  process(pair.s, pair.d, srect, drect, src, dst, "resize", requireCore(src, dst));
 
   LetterboxInfo lb;
   lb.srcW = src.width;
@@ -905,15 +980,15 @@ void rgaCvtColor(const ImageView& dst, const ImageView& src, YuvColorSpace yuv) 
   RCDL_REQUIRE(src.width == dst.width && src.height == dst.height,
                "rgaCvtColor: src and dst must have the same width and height");
 
-  rga_buffer_t s = wrap(src, "src");
-  rga_buffer_t d = wrap(dst, "dst");
+  ImportedPair pair(src, dst);
   const im_rect srect{0, 0, src.width, src.height};
   const im_rect drect{0, 0, dst.width, dst.height};
-  checkPair(s, d, srect, drect, src, dst, "cvtColor");
+  checkPair(pair.s, pair.d, srect, drect, src, dst, "cvtColor");
   // imcvtcolor takes the matrix as an argument rather than off the buffers.
   const int mode = requireCsc(src, dst, yuv);
   pinCore(requireCore(src, dst));
-  checkIm(imcvtcolor(s, d, s.format, d.format, mode, /*sync=*/1), "cvtColor", &dst, &src);
+  checkIm(imcvtcolor(pair.s, pair.d, pair.s.format, pair.d.format, mode, /*sync=*/1), "cvtColor",
+          &dst, &src);
 }
 
 void rgaCropResize(const ImageView& dst, const ImageView& src, int x, int y, int w, int h,
@@ -926,17 +1001,16 @@ void rgaCropResize(const ImageView& dst, const ImageView& src, int x, int y, int
                "rgaCropResize: a 4:2:0 source needs an even crop origin and extent — a 2x2 "
                "chroma sample cannot be split");
 
-  rga_buffer_t s = wrap(src, "src");
-  rga_buffer_t d = wrap(dst, "dst");
+  ImportedPair pair(src, dst);
   const im_rect srect{x, y, w, h};
   const im_rect drect{0, 0, dst.width, dst.height};
-  checkPair(s, d, srect, drect, src, dst, "cropResize");
-  applyCsc(&d, requireCsc(src, dst, yuv));
+  checkPair(pair.s, pair.d, srect, drect, src, dst, "cropResize");
+  applyCsc(&pair.d, requireCsc(src, dst, yuv));
   // The ratio is that of the crop, not of the whole source.
   ImageView crop = src;
   crop.width = w;
   crop.height = h;
-  process(s, d, srect, drect, src, dst, "cropResize", requireCore(crop, dst));
+  process(pair.s, pair.d, srect, drect, src, dst, "cropResize", requireCore(crop, dst));
 }
 
 void rgaCopy(const ImageView& dst, const ImageView& src) {
@@ -946,13 +1020,11 @@ void rgaCopy(const ImageView& dst, const ImageView& src) {
   RCDL_REQUIRE(src.format == dst.format,
                "rgaCopy: src and dst must have the same format (use rgaCvtColor to convert)");
 
-  const rga_buffer_t s = wrap(src, "src");
-  const rga_buffer_t d = wrap(dst, "dst");
+  ImportedPair pair(src, dst);
   const im_rect srect{0, 0, src.width, src.height};
   const im_rect drect{0, 0, dst.width, dst.height};
-  checkPair(s, d, srect, drect, src, dst, "copy");
-  pinCore(requireCore(src, dst));
-  checkIm(imcopy(s, d, /*sync=*/1), "copy", &dst, &src);
+  checkPair(pair.s, pair.d, srect, drect, src, dst, "copy");
+  process(pair.s, pair.d, srect, drect, src, dst, "copy", requireCore(src, dst));
 }
 
 bool rgaHwFillUsable(const ImageView& dst) noexcept {
