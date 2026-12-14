@@ -6,7 +6,7 @@ All notable changes to RCDL are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres
 to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.9.0] - 2026-12-14
 
 ### Added
 - **The language-model server: structured output and log probabilities.** `response_format` takes `json_object` and `json_schema`, and llama.cpp's `grammar` field takes a GBNF grammar: the reply is constrained token by token, sampled only from the tokens that keep it a possible match, so it always parses; with thinking on, the constraint starts after the thinking block. A JSON Schema may use `type`, `enum`, `const`, `properties` with `required`, `items`, `anyOf` / `oneOf` and `$ref`; properties come in the schema's order. The constraint costs 10–15% of the generation speed. `logprobs` / `top_logprobs` (on `/v1/completions`, `logprobs` 0–5) return each token's log probability, bytes and most likely alternatives in OpenAI's shape, from the model's own distribution (before temperature, penalties, bias and grammar). A request that asks for them is decoded one token a step, without the speculative step (26 against 43 tokens/s). Python: `grammar=` and `logprobs=` on `generate_ids` / `chat` (the results in `last_logprobs`), `rcdl.llm.json_grammar(schema)` and `json_object_grammar()`. The grammar engine is ported from bllm (GBNF as llama.cpp has it, including tokens that hold half a UTF-8 character).

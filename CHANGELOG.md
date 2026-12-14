@@ -4,7 +4,7 @@
 
 RCDL 的所有重要变更都记录在这里。格式遵循 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/spec/v2.0.0.html)。
 
-## [Unreleased]
+## [0.9.0] - 2026-12-14
 
 ### 新增
 - **大模型服务：结构化输出与对数概率。**`response_format` 支持 `json_object` 和 `json_schema`，另有 llama.cpp 的 `grammar` 字段（GBNF）：回复逐个 token 受语法约束，只从能保持匹配的 token 里采样，所以一定能解析；开启思考时，约束从思考结束后开始。JSON Schema 支持 `type`、`enum`、`const`、`properties` 与 `required`、`items`、`anyOf` / `oneOf`、`$ref`，属性按 schema 的顺序出现。约束让生成慢 10–15%。`logprobs` / `top_logprobs`（`/v1/completions` 上是 `logprobs` 0–5）按 OpenAI 的格式返回每个 token 的对数概率、字节和最可能的候选，是模型自己的分布（温度、惩罚、偏置和语法之前）。要对数概率的请求逐个 token 解码，不走投机解码（26 对 43 token/s）。Python：`generate_ids` / `chat` 的 `grammar=`、`logprobs=`（结果在 `last_logprobs`），`rcdl.llm.json_grammar(schema)`、`json_object_grammar()`。语法引擎移植自 bllm（GBNF，与 llama.cpp 一致，能处理只含半个 UTF-8 字符的 token）。
