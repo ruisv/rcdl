@@ -36,8 +36,9 @@ namespace rcdl {
 /// All wrappers are SYNCHRONOUS (im2d `sync = 1`): the call returns after the
 /// hardware is done, so the destination is immediately readable by the next
 /// stage. Buffers are addressed by dma-buf fd when the ImageView has one (true
-/// zero-copy: VPU frame -> RGA -> NPU input tensor) and by virtual address
-/// otherwise (librga then does its own import, which costs a page-table walk).
+/// zero-copy: VPU frame -> RGA -> NPU input tensor). A host-only one is copied
+/// through a dma-buf the calling thread keeps (up to 16 MB for each side): RGA is
+/// never given a user address, see docs/RGA.md §7.1.
 ///
 /// Cache discipline: RGA reads and writes DRAM through an IOMMU without
 /// snooping the CPU caches, so a buffer the CPU wrote must be flushed before an
@@ -45,7 +46,7 @@ namespace rcdl {
 /// carries a dma-buf fd these wrappers do NOT touch its cache — the caller owns
 /// that (DmaBuf::syncStart / syncEnd), because in the hardware-only path there
 /// is nothing to flush and paying for it every frame is the whole cost. When an
-/// ImageView is host-only (fd < 0), librga's own import handles coherency.
+/// ImageView is host-only (fd < 0), the copy through the dma-buf handles it.
 
 /// Is librga present and usable (built with RCDL_HAVE_RGA and the driver
 /// responds to a version query)? Cached after the first call; never throws.

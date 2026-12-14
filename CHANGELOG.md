@@ -20,6 +20,7 @@ RCDL 的所有重要变更都记录在这里。格式遵循 [Keep a Changelog](h
 
 ### 修复
 - **RGA 写进主机内存时，图像首尾偶尔有几十个字节是旧的。**目标是普通内存（numpy 数组、`new` / `malloc` 出来的缓冲、`cv::Mat`，即没有 dma-buf fd 的 `ImageView`）时，RGA 以前按虚拟地址直接写。这样的缓冲首尾所在的 cache 行和别的数据共用（malloc 按 16 字节对齐，cache 行是 64 字节），RGA 工作期间若有别的线程写了这些数据，驱动在任务结束后的 cache 维护会把 CPU 手里的旧行写回去，盖掉 RGA 的结果。不报任何错，只是偶尔在图像开头或结尾出现一小块旧像素。在旁边另开一个线程不停写邻居字节，letterbox、resize、cvtColor、cropResize、copy 每次都出错（两块板都是）。现在 RGA 只写 dma-buf，再由 CPU 拷进主机缓冲，行尾的填充字节保持不动；修复后每次都与写进 dma-buf 的结果逐字节相同。而且更快，因为省掉了驱动每次导入用户页的开销：从 1280×720 NV12 letterbox 到 640×640 NV12，2.26 → 1.73 ms（RK3588S）、1.91 → 1.44 ms（RK3588）。新增检查程序 `rga_host_dst`。
+- **旧版 RGA 内核驱动上，任务失败或超时可能让内核告警（`__mmdrop`）甚至死机。**任务里带有主机内存的虚拟地址时，驱动会持有进程 `mm_struct` 的一份引用；1.3.7 之前的驱动在同步任务失败或超时后把它释放两次，可能把还在运行的进程的页表释放掉。上面一条让目标图不再走虚拟地址，现在源图也不走了：主机内存里的源图先拷进 dma-buf（`cropResize` 只拷要读的矩形），任何 RGA 任务都不再带用户地址，所以在哪个驱动版本上都不会触发。问题由 [#3](https://github.com/ruisv/rcdl/pull/3) 报告（感谢 mrtian2016）。驱动本身仍建议升级到 1.3.7 以上（`sudo cat /sys/kernel/debug/rkrga/driver_version` 查看），它影响板上所有用 RGA 的程序。主机内存的源图也因此更快：1080p NV12 letterbox 到 640×640 RGB，3.10 → 2.56 ms（RK3588S）、3.10 → 2.55 ms（RK3588）；从 1080p 裁一块到 224×224，1.25 → 0.55 ms、1.20 → 0.49 ms；7 个线程同时处理 1080p 主机帧时，吞吐是原来的 2.4 倍和 2.9 倍。像素结果不变。每个线程为源图多保留一块中转缓冲（最多 16 MB）。新增检查程序 `rga_host_src`。
 - **`VideoEncoder` 偶尔把输入队列满报成错误**（`encode_put_frame failed: MPP_NOK (-1)`）。MPP 的编码器在输入超时用完还没有空位、或非阻塞时两帧的输入队列在 10 ms 内腾不出来时，返回的是 `MPP_NOK`，不是解码器用的 `BUFFER_FULL`。现在它和 `BUFFER_FULL` 一样当作背压：`feed()` 返回 false，调用方取走包再送。
 
 ### 文档

@@ -258,7 +258,7 @@ to re-check on a different kernel or librga.
 
 | lever | what the docs say | measured on this board | verdict |
 |---|---|---|---|
-| **Import once, wrap by handle** (`importbuffer_fd` + `wrapbuffer_handle`, FAQ Q1.10–11) | per-call import is "time-consuming"; keep a buffer pool | 1080p NV12 → 640×640 blit: 2.07 ms by fd, 2.12 ms by handle; 8 outlines: 5.8 vs 5.4 ms | no gain — driver 1.3.x already caches the mapping; per-call fd stays, and no handle lifetime to get wrong |
+| **Import once, wrap by handle** (`importbuffer_fd` + `wrapbuffer_handle`, FAQ Q1.10–11) | per-call import is "time-consuming"; keep a buffer pool | 1080p NV12 → 640×640 blit: 2.07 ms by fd, 2.12 ms by handle; 8 outlines: 5.8 vs 5.4 ms | no gain — driver 1.3.x already caches the mapping; per-call fd stays, and no handle lifetime to get wrong. Importing on every call costs about 0.5 ms an op instead (§7.1) |
 | Skipping `imcheck` before the op | — | 2.11 vs 2.12 ms | free; keep the check, its error names the offending view |
 | Partial cache sync (`DMA_BUF_IOCTL_SYNC_PARTIAL`, a Rockchip kernel extension) | sync only the rows an overlay touched | `ENOTTY` on this kernel | not available; a whole-frame sync is ~0.2 ms anyway |
 | **Encoder OSD** (`MPP_ENC_SET_OSD_DATA_CFG`) | the VPU blends up to 8 regions at encode time, frame untouched | 8 regions, 16-pixel granularity, palette-indexed bitmaps the CPU has to write per box (a 400×300 box is 120 KB against ~6 KB of outline bands) | wrong tool for per-frame boxes; right for a static logo or timestamp |
@@ -468,20 +468,21 @@ owns that, via `DmaBuf::syncStart()/syncEnd()` or the free functions
 CPU fill fallback in §3, which flushes what it wrote before the blit that
 follows. The RKNN runtime flushes its own I/O tensors around `rknn_run`.
 
-### 7.1 RGA never writes host memory by address
+### 7.1 RGA never gets a host address
 
-A destination without a dma-buf fd — a numpy array, a `cv::Mat`, anything from
-`malloc` — is not handed to RGA by its virtual address. RGA writes a dma-buf
-of the same layout and the CPU copies the pixels into the host buffer, row by
-row, leaving each row's padding (or the rest of a larger image the view is a
-window into) alone. A host *source* is still passed by address: RGA only reads
-it.
+An image without a dma-buf fd — a numpy array, a `cv::Mat`, anything from
+`malloc` — is not handed to RGA by its virtual address, on either side. RGA
+reads and writes dma-bufs, and the CPU copies between them and the host buffer.
+A source is copied in first, for a crop only the rectangle that is read. A
+destination is copied out row by row, leaving each row's padding (or the rest of
+a larger image the view is a window into) alone.
 
-The reason is a measurement, and like §3.3 the failure is silent. `malloc`
-aligns to 16 bytes and a cache line is 64, so a host buffer shares its first
-and last lines with other data. If the CPU writes that data while the job is
-running, the driver's cache maintenance after the job cleans and invalidates
-the partially-owned line, writing the CPU's old copy of it back over what RGA
+**The destination: writing by address corrupts it.** This is a measurement, and
+like §3.3 the failure is silent. `malloc` aligns to 16 bytes and a cache line is
+64, so a host buffer shares its first and last lines with other data. If the CPU
+writes that data while the job is running, the driver's cache maintenance after
+the job cleans and invalidates the partially-owned line, writing the CPU's old
+copy of it back over what RGA
 wrote. `./build/rga_host_dst` letterboxes, resizes, converts, crops and copies
 from 1280×720 NV12 into such a buffer while a second thread writes the bytes
 just outside it:
@@ -497,19 +498,56 @@ librga 1.10.6 on both. In a real program the neighbouring data is whatever
 `malloc` put next to the buffer, so the patch of old bytes showed up once in a
 while rather than every time.
 
-The copy costs less than what it replaces — importing the user pages on every
-call — so the staged write is also the faster one:
+**Both sides: a failed job with a user address can take the system down.** A job
+that carries one makes the kernel driver hold a reference to the process's
+`mm_struct`. RGA drivers before 1.3.7 (1.3.3 to 1.3.5 read in source) drop that
+reference twice when a synchronous job fails or times out: once when the request
+ends and once more on the error path of the submit. The kernel can then free the page tables of a
+process that is still running — `WARNING: ... __mmdrop` in the log, usually when
+the program exits, or a hang. The driver fixed it in December 2024
+([`3fd340d98872`](https://github.com/rockchip-linux/kernel/commit/3fd340d98872),
+"avoid multiple drop 'current->mm'"); reported in
+[#3](https://github.com/ruisv/rcdl/pull/3). Check yours with
+`sudo cat /sys/kernel/debug/rkrga/driver_version`, and update the kernel if it is
+older: that protects every program on the board, not only this library. A job
+whose buffers are all dma-bufs takes no such reference, so this library does not
+trigger it on any driver version.
 
-| from 1280×720 NV12 (schedutil) | RK3588S, by address → staged | RK3588 |
+Importing the address as a handle for the length of the call
+(`importbuffer_virtualaddr`) avoids the reference too. It was measured and not
+used: importing and releasing both buffers costs about 0.5 ms an op, dma-bufs
+included, and the driver shares one import between two threads whose views start
+at the same address, so a full image failed while another thread was reading its
+top rows.
+
+**The copy costs less than what it replaces**, importing the user pages on every
+call:
+
+| from 1280×720 NV12 to a host destination (schedutil) | RK3588S, by address → staged | RK3588 |
 |---|---|---|
 | letterbox to 360×270 RGB | 1.41 → 1.14 ms | 1.16 → 1.02 ms |
 | letterbox to 640×640 NV12 | 2.26 → 1.73 ms | 1.91 → 1.44 ms |
 | cvtColor to 1280×720 RGB | 2.48 → 1.77 ms | 2.28 → 1.74 ms |
 | copy to a 1280×720 NV12 | 1.53 → 1.04 ms | 1.44 → 1.01 ms |
 
-Each thread keeps its staging buffer (up to 16 MB) for the next call. The
-fastest path is still a dma-buf destination (`rcdl::Image`, an NPU input
-tensor), which needs neither the stage nor the copy.
+| from a host source to a dma-buf (performance governor, big cores) | RK3588S, by address → staged | RK3588 |
+|---|---|---|
+| letterbox 1920×1080 NV12 to 640×640 RGB | 3.10 → 2.56 ms | 3.10 → 2.55 ms |
+| letterbox 1920×1080 BGR to 640×640 RGB | 4.20 → 3.40 ms | 4.58 → 3.35 ms |
+| letterbox 3840×2160 BGR to 640×640 RGB | 16.65 → 12.73 ms | 17.00 → 10.86 ms |
+| a 600×400 crop of 1920×1080 NV12 to 224×224 RGB | 1.25 → 0.55 ms | 1.20 → 0.49 ms |
+| copy of a 1920×1080 NV12 | 1.76 → 1.27 ms | 1.80 → 1.26 ms |
+
+With seven threads letterboxing and cropping 1080p host frames at once, the
+staged source gives 2.4 times the throughput on the RK3588S and 2.9 times on the
+RK3588.
+
+Each thread keeps its two staging buffers (up to 16 MB each) for the next call.
+The fastest path is still a dma-buf (`rcdl::Image`, a decoded frame, an NPU input
+tensor), which needs neither the stage nor the copy. `./build/rga_host_src`
+checks that a host source gives the same bytes as the same picture in a dma-buf,
+over random formats, sizes, paddings and crops, and prints what the copy costs on
+your board.
 
 ## 8. Format map
 

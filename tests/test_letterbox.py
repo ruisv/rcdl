@@ -251,6 +251,19 @@ def test_rga_into_host_memory_is_exact_while_its_neighbours_are_written(rga):
     assert p.returncode == 0, p.stdout + p.stderr
 
 
+def test_rga_from_host_memory_matches_a_dma_buf_source(rga):
+    """A host source gives exactly what the same picture in a dma-buf gives: over random
+    formats, sizes, row paddings and crops, and with two threads reading views of one picture
+    that start at the same address. The library copies a host source (a crop: its rectangle)
+    into a dma-buf, so no RGA job carries a user address."""
+    exe = pathlib.Path(__file__).resolve().parent.parent / "build" / "rga_host_src"
+    if not exe.exists():
+        pytest.skip("build/rga_host_src is not built")
+    p = subprocess.run([str(exe), "400"], capture_output=True, text=True, timeout=600)
+    print("\n" + p.stdout)
+    assert p.returncode == 0, p.stdout + p.stderr
+
+
 def test_rga_prefilters_on_downscale_unlike_bilinear(rga, scene):
     """Pin the KNOWN divergence so it stays a documented property rather than a
     surprise: on aliasing content (a 32-pixel checkerboard at 0.5x) the two
