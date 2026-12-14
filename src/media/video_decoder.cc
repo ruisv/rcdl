@@ -20,6 +20,7 @@
 #include "rcdl/core/status.h"
 #include "rcdl/media/jpeg_codec.h"
 
+#include "../core/rga_gate.h"
 #include "mpp_common.h"
 
 namespace rcdl {
@@ -364,6 +365,7 @@ struct VideoDecoder::Impl {
 
   static void releasePool(FramePool* p) noexcept {
     if (p == nullptr) return;
+    const detail::RgaPause pause;  // RGA reads decoded frames in place
     if (p->group != nullptr) {
       mpp_buffer_group_put(p->group);
       p->group = nullptr;

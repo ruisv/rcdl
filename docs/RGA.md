@@ -549,6 +549,54 @@ checks that a host source gives the same bytes as the same picture in a dma-buf,
 over random formats, sizes, paddings and crops, and prints what the copy costs on
 your board.
 
+### 7.2 Freeing a buffer RGA has used
+
+Allocate RGA's buffers once and use them again. That is the fast way (allocating,
+clearing and mapping a 1 MB dma-buf costs more than many an RGA job), and on the
+kernels measured here it is also the safe one, because freeing a buffer has a trap.
+
+Freeing a dma-buf removes its mapping, and the Rockchip IOMMU driver then has to
+drop the address translations the RGA core still caches for it. It does so only
+for an IOMMU whose runtime-PM usage count is above zero
+(`pm_runtime_get_if_in_use` in `rk_iommu_zap_iova`). After a job the count goes to
+zero at once, while the IOMMU is powered down, which also clears its cache, by a
+kernel worker: usually within 20 µs, but milliseconds later when that worker's CPU
+is busy, with disk interrupts for one. A buffer freed in between keeps its cached
+translations. If the next job starts before the power-down, they are used: the next
+buffer gets the same I/O address, and RGA reads or writes the pages of the freed one,
+which the kernel may have given to anybody. Nothing reports an error.
+
+`./build/rga_fresh_dst` allocates a new 959 KB destination for every resize and
+frees it afterwards:
+
+| wrong results | RK3588S, kernel 6.1.118 | RK3588, kernel 6.1.141 |
+|---|---|---|
+| freed right away (before) | 55 of 320,000 | 51 of 160,000 |
+| the same, with `power/control` of the two IOMMUs set to `on` | 0 of 120,000 | — |
+| freed by the library (now) | 0 of 360,000 | 0 of 520,000 |
+
+A wrong result had whole 64 KB blocks of the destination untouched. The last row
+includes runs on 1, 4 and 8 threads, with a second process using RGA, and with
+the disk kept busy.
+
+The library now frees a dma-buf only while none of its RGA jobs runs and the IOMMUs
+in front of the RGA cores are down, which it reads from sysfs. This covers `DmaBuf`
+and `Image`, the input buffers of an `Engine` and the pictures of the decoders. With
+jobs in flight on other threads a freed buffer is put aside and freed with others
+when they end, at the latest when 16 of them or 64 MB have gathered. A program that
+allocates a buffer for every job pays up to 5% of its throughput on one thread and
+12% on four. One that reuses its buffers pays nothing.
+
+What the library cannot cover is a buffer freed by other code in the process, or
+another program on the board. If you have those, keep the IOMMUs' usage count above
+zero; as root, and again after every boot:
+
+```bash
+for d in /sys/bus/platform/devices/*.rga/supplier:platform:*.iommu; do
+  echo on > "/sys/bus/platform/devices/${d##*supplier:platform:}/power/control"
+done
+```
+
 ## 8. Format map
 
 | `rcdl::PixelFormat` | RGA format | Notes |

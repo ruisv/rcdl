@@ -16,6 +16,7 @@
 #include "rcdl/core/status.h"
 #include "rcdl/npu/model.h"
 #include "rcdl/npu/program.h"
+#include "../core/rga_gate.h"
 
 namespace rcdl {
 
@@ -161,6 +162,7 @@ struct Engine::Open {
   bool taken = false;  // it was takeCore()'s choice, to give back
   ~Open() {
     if (taken) releaseCore(core);
+    const detail::RgaPause pause;  // RGA writes frames into these
     for (int fd : in_fds)
       if (fd >= 0) ::close(fd);
   }

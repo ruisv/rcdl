@@ -11,6 +11,7 @@
 #include <string>
 #include <vector>
 
+#include "../core/rga_gate.h"
 #include "mpp_common.h"
 #include "rcdl/core/status.h"
 #include "rcdl/media/jpeg_codec.h"
@@ -289,7 +290,10 @@ struct JpegDecoder::Impl {
     // VideoFrame keep the group alive until they are released.
     if (ctx) mpp_destroy(ctx);
     if (pkt_grp) mpp_buffer_group_put(pkt_grp);
-    if (grp) mpp_buffer_group_put(grp);
+    if (grp) {
+      const detail::RgaPause pause;  // RGA reads decoded pictures in place
+      mpp_buffer_group_put(grp);
+    }
   }
 
   bool fail(std::string why) {

@@ -136,6 +136,7 @@ list(REMOVE_DUPLICATES RCDL_RPATH)
 add_library(rcdl SHARED
   src/core/status.cc
   src/core/dma_buf.cc
+  src/core/rga_gate.cc
   src/backend/engine.cc
   src/backend/output_reader.cc
   src/preproc/image.cc
@@ -294,6 +295,7 @@ if(RCDL_BUILD_EXAMPLES)
   rcdl_example(rga_probe)
   rcdl_example(rga_host_dst)  # RGA into host memory while the neighbouring bytes are written
   rcdl_example(rga_host_src)  # RGA from host memory against the same picture in a dma-buf
+  rcdl_example(rga_fresh_dst)  # a new destination dma-buf for every RGA job, the last one freed
   rcdl_example(det_demo)
   rcdl_example(video_decode)
   rcdl_example(video_roundtrip)

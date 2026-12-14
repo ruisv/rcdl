@@ -11,6 +11,7 @@
 #include <utility>
 
 #include "rcdl/core/status.h"
+#include "rga_gate.h"
 
 // The dma-heap / dma-buf UAPI. Present in linux-libc-dev on any distro with a
 // 5.6+ kernel; the fallbacks below only exist so the file also compiles against
@@ -173,7 +174,7 @@ void DmaBuf::release() noexcept {
     map_ = nullptr;
   }
   if (fd_ >= 0) {
-    ::close(fd_);
+    detail::closeDmaBuf(fd_, size_);  // RGA may have it mapped
     fd_ = -1;
   }
   size_ = 0;

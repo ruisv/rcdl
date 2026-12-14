@@ -7,6 +7,7 @@
 
 #include "rcdl/backend/output_reader.h"
 #include "rcdl/core/status.h"
+#include "../core/rga_gate.h"
 #include "rknn_dl.h"
 
 namespace rcdl::detail {
@@ -71,6 +72,7 @@ struct RknnSession::Impl {
   bool custom_ops = true;
 
   ~Impl() {
+    const detail::RgaPause pause;  // RGA writes frames into the input buffers
     for (rknn_tensor_mem* m : mems)
       if (m) rkdl::rknn_destroy_mem(ctx, m);
     if (ctx) rkdl::rknn_destroy(ctx);

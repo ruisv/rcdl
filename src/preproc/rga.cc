@@ -18,6 +18,7 @@
 #include "rcdl/core/dma_buf.h"
 #include "rcdl/core/status.h"
 #include "rcdl/preproc/letterbox_cpu.h"
+#include "../core/rga_gate.h"
 
 #if RCDL_HAVE_RGA
 // im2d's public headers define imcheck()/wrapbuffer_*()/imStrError() as
@@ -68,6 +69,14 @@ void checkIm(IM_STATUS status, const char* what, const ImageView* dst = nullptr,
 }
 
 void requireRga() { RCDL_REQUIRE(rgaAvailable(), kUnavailable); }
+
+// Run an im2d call that submits a job. Buffers are freed only between jobs; see
+// core/rga_gate.h.
+template <typename Call>
+IM_STATUS submit(Call&& call) {
+  const detail::RgaJob job;
+  return call();
+}
 
 // Does this format sit on the YUV side of a colour-space conversion? GRAY8 maps
 // to RK_FORMAT_YCbCr_400, i.e. a luma-only YUV surface, so RGA applies the same
@@ -418,8 +427,10 @@ void process(rga_buffer_t s, rga_buffer_t d, const im_rect& srect, const im_rect
   rga_buffer_t pat{};
   im_rect prect{};
   pinCore(core);
-  checkIm(improcess(s, d, pat, srect, drect, prect, /*acquire_fence_fd=*/-1,
-                    /*release_fence_fd=*/nullptr, /*opt_ptr=*/nullptr, IM_SYNC),
+  checkIm(submit([&] {
+            return improcess(s, d, pat, srect, drect, prect, /*acquire_fence_fd=*/-1,
+                             /*release_fence_fd=*/nullptr, /*opt_ptr=*/nullptr, IM_SYNC);
+          }),
           what, &dst, &src);
 }
 
@@ -469,7 +480,7 @@ bool fillProbe(DmaBuf::Heap heap) noexcept {
     rga_buffer_t d = wrapbuffer_fd_t(scratch.fd(), kW, kH, kW, kH, RK_FORMAT_RGBA_8888);
     const im_rect r{0, 0, kW, kH};
     pinCore(kMaskRga2);
-    ok = imOk(imfill_t(d, r, 0, /*sync=*/1));
+    ok = imOk(submit([&] { return imfill_t(d, r, 0, /*sync=*/1); }));
   } catch (...) {
     ok = false;  // no such heap, or no access to it
   }
@@ -625,8 +636,10 @@ bool tryGreyBlit(const ImageView& dst, const im_rect& rect, std::uint8_t pad) no
     im_rect prect{};
     if (!imOk(imcheck_t(s, d, pat, srect, rect, prect, 0))) return false;
     pinCore(core);
-    return imOk(improcess(s, d, pat, srect, rect, prect, /*acquire_fence_fd=*/-1,
-                          /*release_fence_fd=*/nullptr, /*opt_ptr=*/nullptr, IM_SYNC));
+    return imOk(submit([&] {
+      return improcess(s, d, pat, srect, rect, prect, /*acquire_fence_fd=*/-1,
+                       /*release_fence_fd=*/nullptr, /*opt_ptr=*/nullptr, IM_SYNC);
+    }));
   } catch (...) {
     return false;
   }
@@ -638,7 +651,7 @@ bool tryHwFill(rga_buffer_t d, const im_rect& rect, std::uint32_t abgr,
                const ImageView& dst) noexcept {
   if (!hwFillUsable(dst)) return false;
   pinCore(kMaskRga2);
-  return imOk(imfill_t(d, rect, static_cast<int>(abgr), /*sync=*/1));
+  return imOk(submit([&] { return imfill_t(d, rect, static_cast<int>(abgr), /*sync=*/1); }));
 }
 
 // im2d packs a fill colour as ABGR (0xAABBGGRR), so R is the LOW byte.
@@ -1103,7 +1116,8 @@ void rgaCvtColor(const ImageView& dst, const ImageView& src, YuvColorSpace yuv) 
   // imcvtcolor takes the matrix as an argument rather than off the buffers.
   const int mode = requireCsc(src, dst, yuv);
   pinCore(requireCore(src, dst));
-  checkIm(imcvtcolor(s, d, s.format, d.format, mode, /*sync=*/1), "cvtColor", &dst, &src);
+  checkIm(submit([&] { return imcvtcolor(s, d, s.format, d.format, mode, /*sync=*/1); }),
+          "cvtColor", &dst, &src);
   stage.commit();
 }
 
@@ -1148,7 +1162,7 @@ void rgaCopy(const ImageView& dst, const ImageView& src) {
   const im_rect drect{0, 0, dst.width, dst.height};
   checkPair(s, d, srect, drect, src, dst, "copy");
   pinCore(requireCore(src, dst));
-  checkIm(imcopy(s, d, /*sync=*/1), "copy", &dst, &src);
+  checkIm(submit([&] { return imcopy(s, d, /*sync=*/1); }), "copy", &dst, &src);
   stage.commit();
 }
 
@@ -1253,8 +1267,11 @@ void drawRectsHw(const ImageView& dst, const RectSpec* rects, std::size_t count)
       batch.push_back(items[i].o.rect);
     }
     pinCore(kMaskRga2);
-    checkIm(imrectangleArray(d, batch.data(), static_cast<int>(batch.size()), colour,
-                             thick > 0 ? thick : -1, /*sync=*/1, /*release_fence_fd=*/nullptr),
+    checkIm(submit([&] {
+              return imrectangleArray(d, batch.data(), static_cast<int>(batch.size()), colour,
+                                      thick > 0 ? thick : -1, /*sync=*/1,
+                                      /*release_fence_fd=*/nullptr);
+            }),
             "rectangle overlay", &dst);
   }
   stage.commit();

@@ -25,6 +25,7 @@ compiled module, and the RGA ones skip when the board has no RGA.
 
 import pathlib
 import subprocess
+import sys
 
 import numpy as np
 import pytest
@@ -262,6 +263,54 @@ def test_rga_from_host_memory_matches_a_dma_buf_source(rga):
     p = subprocess.run([str(exe), "400"], capture_output=True, text=True, timeout=600)
     print("\n" + p.stdout)
     assert p.returncode == 0, p.stdout + p.stderr
+
+
+def test_rga_into_a_new_buffer_for_every_job(rga):
+    """A destination allocated for one job and freed after it, 10000 times over. The kernel gives
+    the next buffer the freed one's I/O address; with the old translation still cached, 1 to 10
+    of 10000 jobs wrote into the freed pages and left 64 KB blocks of their own buffer untouched.
+    The library frees a dma-buf only once the RGA cores' IOMMUs are powered down."""
+    exe = pathlib.Path(__file__).resolve().parent.parent / "build" / "rga_fresh_dst"
+    if not exe.exists():
+        pytest.skip("build/rga_fresh_dst is not built")
+    for args in (["10000", "1"], ["10000", "4"]):
+        p = subprocess.run([str(exe), *args], capture_output=True, text=True, timeout=600)
+        print("\n" + p.stdout)
+        assert p.returncode == 0, p.stdout + p.stderr
+
+
+def test_a_forked_child_can_free_buffers_while_rga_runs(rga):
+    """Freeing a buffer waits for the RGA jobs in flight; a forked child has none of the
+    parent's threads, so it must not wait for theirs."""
+    code = """
+import os, threading, time
+import numpy as np, rcdl
+a = np.zeros((720, 1280, 3), np.uint8)
+run = True
+def work():
+    while run: rcdl.letterbox(a, 640, 640, src_fmt="bgr888", dst_fmt="rgb888", backend="rga")
+threads = [threading.Thread(target=work) for _ in range(3)]
+for t in threads: t.start()
+time.sleep(0.3)
+for _ in range(20):
+    bufs = [rcdl.DmaBuf.alloc(1 << 16) for _ in range(40)]
+    pid = os.fork()
+    if pid == 0:
+        del bufs
+        os._exit(0)
+    for _ in range(500):
+        done, status = os.waitpid(pid, os.WNOHANG)
+        if done: break
+        time.sleep(0.01)
+    else:
+        os.kill(pid, 9); print("child hung"); os._exit(1)
+    assert status == 0
+run = False
+for t in threads: t.join()
+print("ok")
+"""
+    p = subprocess.run([sys.executable, "-W", "ignore", "-c", code], capture_output=True, text=True, timeout=180)
+    assert p.returncode == 0 and "ok" in p.stdout, p.stdout + p.stderr
 
 
 def test_rga_prefilters_on_downscale_unlike_bilinear(rga, scene):

@@ -85,7 +85,9 @@ class DmaBuf {
   /// End the CPU access window started by syncStart().
   void syncEnd(bool read = true, bool write = true) const;
 
-  /// Release the mapping + fd now (also done by the destructor).
+  /// Release the mapping + fd now (also done by the destructor). In a process that uses
+  /// RGA the fd is closed only between RGA jobs, which can be a few ms later on another
+  /// thread: see docs/RGA.md §7.2. Reuse buffers rather than allocating one per frame.
   void release() noexcept;
 
  private:
