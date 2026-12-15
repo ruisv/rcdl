@@ -179,6 +179,19 @@ class _StopText:
         return out
 
 
+def _data_urls_only(messages) -> None:
+    """The server takes an image as an image_url part with a data: URL, and only so: a path in an
+    image part would have it read a file of the machine it runs on."""
+    for m in messages if isinstance(messages, list) else ():
+        content = m.get("content") if isinstance(m, dict) else None
+        for p in content if isinstance(content, list) else ():
+            if isinstance(p, dict) and p.get("type") in ("image", "image_url"):
+                url = p.get("image_url")
+                url = url.get("url") if isinstance(url, dict) else url
+                if "image" in p or not (isinstance(url, str) and url.startswith("data:")):
+                    raise ValueError("an image goes in an image_url part, as a data: URL")
+
+
 def _include_usage(body: dict) -> bool:
     opts = body.get("stream_options")
     return isinstance(opts, dict) and bool(opts.get("include_usage"))
@@ -246,16 +259,13 @@ class Handler(BaseHTTPRequestHandler):
                     return self._completion(body)
                 with LOCK:
                     return self._completion(body)
-        except chatfmt.ChatError as e:
-            return self._error(400, str(e))
-        except ValueError as e:
-            return self._error(400, str(e))
-        except RuntimeError as e:
-            # The engine failed (a front board that went away says so): an error the client can
-            # read, in the stream when one has started.
+        except (chatfmt.ChatError, ValueError, RuntimeError) as e:
+            # The request's error (400), or the engine's (500: a front board that went away says
+            # so): one the client can read, in the stream when one has started.
+            kind = "server_error" if isinstance(e, RuntimeError) else "invalid_request_error"
             if not self._sse_open:
-                return self._error(500, str(e), "server_error")
-            self._sse({"error": {"message": str(e), "type": "server_error"}})
+                return self._error(500 if isinstance(e, RuntimeError) else 400, str(e), kind)
+            self._sse({"error": {"message": str(e), "type": kind}})
             self._sse(b"[DONE]")
             return
         self._error(404, f"no route {self.path}")
@@ -360,7 +370,8 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("this model has no </think> token: turn thinking off for a grammar")
                 sampling["grammar_after"] = end
         want_lp = sampling["logprobs"] >= 0
-        ids = MODEL.chat_ids(messages, enable_thinking=thinking, tools=tools)  # (images: data: URLs)
+        _data_urls_only(messages)
+        ids = MODEL.chat_ids(messages, enable_thinking=thinking, tools=tools)
         _fit(sampling, body, len(ids))
         cid, created = "chatcmpl-" + uuid.uuid4().hex[:24], int(time.time())
         rs = MODEL.chat_format.reply_stream(enable_thinking=thinking, tools=tools)

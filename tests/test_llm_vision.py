@@ -434,3 +434,71 @@ def test_the_server_with_a_batcher_takes_many_images_at_once(tmp_path, monkeypat
     assert not errors, errors[:3]
     assert m._m.fed_images == sum(6 + (c + r) % 5 for c in range(6) for r in range(5))
     assert len(m._images) == 16
+
+
+def test_the_server_takes_images_only_as_data_urls(tmp_path, monkeypatch):
+    """A path, in an image part or an image_url, would be a file of the server's machine."""
+    PIL_Image = pytest.importorskip("PIL.Image")
+    llm, _, serve = _import_llm_with_stub(monkeypatch)
+    m = _make_stub_model(llm, tmp_path, sequences=1)
+    path = tmp_path / "local.png"
+    PIL_Image.fromarray(_pictures(0, 1)[0]).save(path)
+    srv = _serve(monkeypatch, serve, m)
+    good = _image_urls(_pictures(0, 1))[0]["content"][0]
+    try:
+        for part in ({"type": "image", "image": str(path)},
+                     {"type": "image_url", "image_url": {"url": str(path)}},
+                     {"type": "image_url", "image_url": {"url": "file://" + str(path)}},
+                     {"type": "image_url", "image_url": str(path)},
+                     dict(good, image=str(path))):
+            status, raw = _request(srv, {"messages": [{"role": "user", "content": [part]}], "max_tokens": 4})
+            assert status == 400 and b"as a data: URL" in raw, (part, raw)
+        assert m._m.fed_images == 0
+        assert _request(srv, {"messages": [{"role": "user", "content": [good]}], "max_tokens": 4})[0] == 200
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_a_data_url_without_an_image_is_the_request_s_error(tmp_path, monkeypatch):
+    import base64
+    pytest.importorskip("PIL")
+    llm, _, serve = _import_llm_with_stub(monkeypatch)
+    m = _make_stub_model(llm, tmp_path, sequences=1)
+    srv = _serve(monkeypatch, serve, m)
+    try:
+        for url in ("data:image/png;base64," + base64.b64encode(b"not an image").decode(),
+                    "data:image/png;base64,iVBORw0KGgo", "data:image/png;base64"):
+            status, raw = _request(srv, {"messages": [{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": url}}]}], "max_tokens": 4})
+            assert status == 400 and b"no image that can be read" in raw, (url, raw)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_an_error_after_a_stream_started_ends_the_stream(tmp_path, monkeypatch):
+    """A request's error that comes once the reply's stream has started (from the batcher's
+    thread) is an event of that stream, as the engine's are, not a second HTTP response."""
+    llm, batch, serve = _import_llm_with_stub(monkeypatch)
+    m = _make_stub_model(llm, tmp_path, sequences=2)
+
+    def fails(ids, sampler=None, images=None):
+        raise ValueError("negative ids stand for images given in chat messages")
+
+    m._feed = fails
+    with batch.Batcher(m) as b:
+        srv = _serve(monkeypatch, serve, m, b)
+        try:
+            msgs = [{"role": "user", "content": "hi"}]
+            status, raw = _request(srv, {"messages": msgs, "max_tokens": 4, "stream": True})
+            assert status == 200 and b"HTTP/1.1" not in raw
+            events = [json.loads(x[6:]) for x in raw.decode().split("\n\n") if x.startswith("data: {")]
+            assert events[-1] == {"error": {"message": "negative ids stand for images given in chat messages",
+                                            "type": "invalid_request_error"}}
+            assert raw.rstrip().endswith(b"data: [DONE]")
+            status, raw = _request(srv, {"messages": msgs, "max_tokens": 4})
+            assert status == 400 and json.loads(raw)["error"]["type"] == "invalid_request_error"
+        finally:
+            srv.shutdown()
+            srv.server_close()

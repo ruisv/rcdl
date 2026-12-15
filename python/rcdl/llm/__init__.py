@@ -41,6 +41,17 @@ def _native():
     return rcdl_py
 
 
+def _data_image(url: str):
+    """A data: URL's image, decoded (PIL). ChatError when it holds none that can be read."""
+    from PIL import Image
+    try:
+        img = Image.open(io.BytesIO(base64.b64decode(url.split(",", 1)[1])))
+        img.load()
+    except Exception as e:  # (the sender's bytes: whatever they make the decoder raise)
+        raise _chatfmt.ChatError(f"a data: URL that holds no image that can be read ({e})") from None
+    return img
+
+
 class _Generation(collections.namedtuple(
         "_Generation", "ids sampler stops max_new_tokens save_at keep_at later logprobs images")):
     """A generation's settings and sampler (Model._prepare); images: its images' pixels by id."""
@@ -548,10 +559,11 @@ class Model:
         with its aspect ratio kept)."""
         img = part.get("image")
         if img is None and isinstance(part.get("image_url"), (dict, str)):
-            url = part["image_url"]["url"] if isinstance(part["image_url"], dict) else part["image_url"]
+            url = part["image_url"].get("url") if isinstance(part["image_url"], dict) else part["image_url"]
+            if not isinstance(url, str):
+                raise _chatfmt.ChatError("an image_url part needs a url")
             if url.startswith("data:"):
-                from PIL import Image
-                img = Image.open(io.BytesIO(base64.b64decode(url.split(",", 1)[1])))
+                img = _data_image(url)
             elif url.startswith(("http://", "https://")):
                 raise _chatfmt.ChatError("images by http(s) URL are not fetched: send a data: URL")
             else:

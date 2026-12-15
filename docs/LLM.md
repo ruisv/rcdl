@@ -480,7 +480,8 @@ N most likely tokens at that step, in OpenAI's shape.
   - a prompt and `max_tokens` that do not fit in the context;
   - a `logit_bias` token id outside the vocabulary;
   - a sampling field that is not a number;
-  - an image given by an http(s) URL.
+  - an image that is not a data: URL (an http(s) URL, a path, or an `image` part), or a data: URL
+    that holds no image that can be read.
 - The error comes in OpenAI's shape: `{"error": {"message": "...", "type": "invalid_request_error"}}`.
 - A wrong API key gets a 401.
 

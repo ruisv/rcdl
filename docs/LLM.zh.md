@@ -428,7 +428,7 @@ json.loads(r.choices[0].message.content)        # {"city": "...", "temp_c": ...}
   - prompt 和 `max_tokens` 装不进上下文；
   - `logit_bias` 里有词表以外的 token id；
   - 采样字段不是数字；
-  - 用 http(s) URL 给出的图像。
+  - 不是 data: URL 的图像（http(s) URL、路径或 `image` 部件），或 data: URL 里没有可读的图像。
 - 错误按 OpenAI 的格式返回：`{"error": {"message": "...", "type": "invalid_request_error"}}`。
 - API key 不对时返回 401。
 
