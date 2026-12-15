@@ -42,8 +42,19 @@ def _native():
 
 
 class _Generation(collections.namedtuple(
-        "_Generation", "ids sampler stops max_new_tokens save_at keep_at later logprobs")):
-    """A generation's settings and sampler (Model._prepare)."""
+        "_Generation", "ids sampler stops max_new_tokens save_at keep_at later logprobs images")):
+    """A generation's settings and sampler (Model._prepare); images: its images' pixels by id."""
+
+
+class _ChatIds(list):
+    """Model.chat_ids' token ids, carrying the images they stand for (images: negative id -> the
+    encoder's view of the image). A generation takes its images from here, so what the model's
+    cache of recent images still holds does not matter to it."""
+    __slots__ = ("images",)
+
+    def __init__(self, ids, images: dict):
+        super().__init__(ids)
+        self.images = images
 
 
 class Model:
@@ -82,11 +93,12 @@ class Model:
         self._saved: "collections.OrderedDict[tuple, object]" = collections.OrderedDict()  # ids -> LlmState
         self._system: set = set()  # the saved contexts that end with a system prompt
         # Images: in a prompt's ids an image is its rows' count of one negative id, made from its
-        # pixels (so contexts with different images never match); its pixels and rows by that id.
-        self._lock = threading.RLock()
+        # pixels (so contexts with different images never match). chat_ids' ids carry the pixels;
+        # the last 16 images are kept here too (for ids that come back as a plain list), and the
+        # rows of the last 8.
+        self._lock = threading.RLock()  # (the lazy members and _images: the server's threads)
         self._vision = None
         self._images: "collections.OrderedDict[int, object]" = collections.OrderedDict()
-        self._image_pins: "collections.Counter[int]" = collections.Counter()
         self._rows: "collections.OrderedDict[int, object]" = collections.OrderedDict()
 
     @property
@@ -295,7 +307,7 @@ class Model:
         self.last_logprobs = []
         try:
             yield from self._generate(g.ids, g.sampler, g.stops, g.max_new_tokens, g.save_at, g.keep_at, g.later,
-                                      g.logprobs)
+                                      g.logprobs, g.images)
         except RuntimeError as e:
             if self.front and "front board" in str(e):
                 # The other board went away: what this one holds no longer matches anything
@@ -322,21 +334,33 @@ class Model:
         if len(ids) + max_new_tokens > self._m.max_context:
             raise ValueError(f"prompt ({len(ids)}) + max_new_tokens ({max_new_tokens}) exceed the context "
                              f"({self._m.max_context})")
-        return _Generation(ids, sampler, stops, max_new_tokens, save_at, keep_at, later, logprobs)
+        return _Generation(ids, sampler, stops, max_new_tokens, save_at, keep_at, later, logprobs,
+                           self._images_of(prompt_ids, ids))
+
+    def _images_of(self, prompt_ids, ids: list) -> dict:
+        """The pixels of the images a prompt's ids stand for, by id: those chat_ids gave the ids,
+        else those the cache of recent images holds now (ids that come as a plain list), so that
+        a generation waiting its turn keeps them."""
+        images = dict(getattr(prompt_ids, "images", None) or {})
+        want = {t for t in ids if t < 0}.difference(images)
+        if want:
+            with self._lock:
+                images.update((k, self._images[k]) for k in want if k in self._images)
+        return images
 
     def _generate(self, ids, sampler, stops, max_new_tokens, save_at, keep_at, later=None,
-                  logprobs=-1) -> Iterator[int]:
-        nxt, kept = self._prefill(ids, sampler, save_at, keep_at)
+                  logprobs=-1, images=None) -> Iterator[int]:
+        nxt, kept = self._prefill(ids, sampler, save_at, keep_at, images)
         try:
             yield from self._decode(nxt, sampler, stops, max_new_tokens, later, logprobs)
         finally:
             if not kept:
                 self.save_context()
 
-    def _prefill(self, ids, sampler, save_at, keep_at) -> tuple:
+    def _prefill(self, ids, sampler, save_at, keep_at, images=None) -> tuple:
         """The prompt into the context (from a saved one where it can), saving it at save_at and
         keep_at on the way: (the token sampled after it, whether the context the next turn wants
-        is saved already)."""
+        is saved already). images: its images' pixels by id (_images_of)."""
         todo = self._resume(ids)
         kept = False
         for at, system in sorted({(save_at, True), (keep_at, False)}, key=lambda x: (x[0], not x[1])):
@@ -346,18 +370,18 @@ class Model:
             if cut == 0 and tuple(self._ctx) in self._saved:
                 kept = kept or not system  # (resumed from that very save)
             elif 0 < cut < len(todo) and todo[cut - 1] >= 0 and todo[cut] >= 0:
-                self._feed(todo[:cut])
+                self._feed(todo[:cut], images=images)
                 self._ctx.extend(todo[:cut])
                 self.save_context(system=system)
                 todo = todo[cut:]
                 kept = kept or not system
-        nxt = self._feed(todo, sampler)
+        nxt = self._feed(todo, sampler, images)
         self._ctx.extend(todo)
         return nxt, kept
 
-    def _feed(self, ids: list, sampler=None):
-        """Feeds ids, an image's rows where its negative id stands; with a sampler, returns the
-        token sampled after them."""
+    def _feed(self, ids: list, sampler=None, images: Optional[dict] = None):
+        """Feeds ids, an image's rows where its negative id stands (its pixels from `images`, else
+        from the cache of recent images); with a sampler, returns the token sampled after them."""
         i, n = 0, len(ids)
         while i < n:
             j = i
@@ -369,8 +393,10 @@ class Model:
                 self._m.feed(ids[i:j])
             else:
                 v = self.vision
-                with self._lock:
-                    rgb = self._images.get(ids[i])
+                rgb = images.get(ids[i]) if images else None
+                if rgb is None:
+                    with self._lock:
+                        rgb = self._images.get(ids[i])
                 if v is None or rgb is None:
                     raise ValueError("negative ids stand for images given in chat messages")
                 count = v.tokens(rgb.shape)
@@ -534,38 +560,10 @@ class Model:
             raise _chatfmt.ChatError("an image part needs 'image' or 'image_url'")
         return self.vision.prepare(img)
 
-    def _evict_images(self, keep: set = ()) -> None:
-        """Trim unpinned entries in `_images` back down to 16 (caller holds `_lock`)."""
-        if len(self._images) <= 16:
-            return
-        for k in list(self._images):
-            if len(self._images) <= 16:
-                break
-            if k not in keep and not self._image_pins.get(k):
-                del self._images[k]
-
-    def _pin_images(self, ids: Sequence[int]) -> set[int]:
-        """Keep the images referenced by `ids` in `_images` until `_unpin_images` releases them."""
-        keys = {t for t in ids if t < 0}
-        if keys:
-            with self._lock:
-                for k in keys:
-                    self._image_pins[k] += 1
-        return keys
-
-    def _unpin_images(self, keys: set[int]) -> None:
-        if not keys:
-            return
-        with self._lock:
-            for k in keys:
-                if self._image_pins[k] <= 1:
-                    self._image_pins.pop(k, None)
-                else:
-                    self._image_pins[k] -= 1
-            self._evict_images()
-
     def chat_ids(self, messages: list, *, enable_thinking: bool = False, tools: Optional[list] = None) -> list:
-        """A chat prompt's token ids, an image's rows standing as negative ids (see _feed)."""
+        """A chat prompt's token ids, an image's rows standing as negative ids (see _feed). With
+        images, the list carries their pixels too (its `images`): a generation from it (generate_ids,
+        rcdl.llm.batch.Batcher.submit) takes them from there, however long it waits its turn."""
         if not any(isinstance(m.get("content"), list) and any(isinstance(p, dict) and p.get("type") in
                    ("image", "image_url") for p in m["content"]) for m in messages):
             return self.encode(self.chat_prompt(messages, enable_thinking=enable_thinking, tools=tools))
@@ -577,7 +575,7 @@ class Model:
         pad, v = self.vision.image_token, self.vision
         if ids.count(pad) != len(images):
             raise _chatfmt.ChatError("the text itself holds <|image_pad|>")
-        out, entries, k = [], [], 0
+        out, pixels, k = [], {}, 0
         for t in ids:
             if t != pad:
                 out.append(t)
@@ -586,15 +584,15 @@ class Model:
             k += 1
             digest = hashlib.sha1(repr(rgb.shape).encode() + rgb.tobytes()).digest()
             key = -1 - int.from_bytes(digest[:4], "little") % (1 << 30)
-            entries.append((key, rgb))
+            pixels[key] = rgb
             out += [key] * v.tokens(rgb.shape)
-        keep = {key for key, _ in entries}
         with self._lock:
-            for key, rgb in entries:
+            for key, rgb in pixels.items():
                 self._images[key] = rgb
                 self._images.move_to_end(key)
-            self._evict_images(keep)
-        return out
+            while len(self._images) > 16:
+                self._images.popitem(last=False)
+        return _ChatIds(out, pixels)
 
     def stream_chat(self, messages: list, *, enable_thinking: bool = False, tools: Optional[list] = None,
                     **kw) -> Iterator[str]:

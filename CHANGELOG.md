@@ -8,7 +8,7 @@ RCDL 的所有重要变更都记录在这里。格式遵循 [Keep a Changelog](h
 
 ### 修复
 - **视觉大模型：长宽比超过约 144:1 的图像报错。**`smart_resize`（Hugging Face 的算法）把短边钳位到 32 之后，面积可能超过 `max_pixels`：50×9000 得到 32×5120，即 640 个 patch，超过编码器的 576 个，请求报 `past the encoder's 576 patches`。现在超出时回缩长边（`max_pixels` 小于 2048 时短边也回缩），50×9000 得到 32×4608，即 144 个 token；放得下的尺寸与 Hugging Face 的结果完全相同（核对了约 413 万种尺寸）。编码器小于 256 个 patch 时，`vision.attach` 也不再写出大于 `max_pixels` 的 `min_pixels`。修复来自 [#4](https://github.com/ruisv/rcdl/pull/4)（感谢 crouchggj）。
-- **视觉大模型：多图请求与 `--sequences > 1` 批量服务下的图像缓存提前驱逐与并发竞争。**`Model._images` 此前固定 16 项 LRU 在 `chat_ids` 循环内立即驱逐，单请求超过 16 张图或多请求在 `Batcher` 排队时会提前丢弃尚未送入 `_feed` 的图像；开启 `Batcher` 时多线程无锁读写 `_images` 与懒加载属性也存在竞争。现在为 `Model` 补充 `RLock` 与在途图像引用计数（pin/unpin），单请求多图不再自驱逐，`Batcher` 与 `serve` 并发请求期间不会互相驱逐且结束后自动回收。
+- **视觉大模型：一个请求超过 16 张图，或 `--sequences` 下几个带图的请求同时排队时，图像在送进模型之前就丢了**，请求报 `negative ids stand for images given in chat messages`。模型只缓存最近 16 张图，而 prompt 里的图要到 prefill 时才从缓存里取。现在 `chat_ids` 返回的 id 自带图像（`images`），生成时从这里取，在 `Batcher` 里排队等待时也一样，不再依赖缓存；缓存仍是 16 张，只给以普通列表传入的 id 兜底（在 `submit` 时取出）。RK3588S、0.8B W8：一个请求 20 张图，以及 4 个各带 6 张图的请求同时发出（`--sequences 2`），以前报错，现在都正常，同时发出的回复与逐个发送时逐字相同。服务端多线程下，`Model` 延迟创建的成员（分词器、语法用的 token 表、视觉编码器）只创建一次。来自 [#4](https://github.com/ruisv/rcdl/pull/4)。
 
 ## [0.9.0] - 2026-12-14
 

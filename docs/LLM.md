@@ -502,6 +502,7 @@ this is nearly free throughput. A request alone still uses the speculative step.
 - Not with `--front` (one model over two boards).
 - In Python: `rcdl.llm.load(path, sequences=4)`, then `rcdl.llm.batch.Batcher(model)`; its
   `submit(prompt_ids, **generate_ids' arguments)` returns a job whose `tokens()` yields the reply.
+  The ids `chat_ids` gives carry their images, so a prompt can be made well before it is submitted.
 
 A conversation's next turn continues from the context saved before its last reply: the model reads
 that reply and the new message, not the conversation again. Several conversations taking turns, or

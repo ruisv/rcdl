@@ -142,3 +142,50 @@ def test_concurrent_requests_get_the_replies_they_get_alone(server):
     assert [e["token"] for e in lp_g] == [e["token"] for e in lp_a]
     assert max(abs(x["logprob"] - y["logprob"]) for x, y in zip(lp_g, lp_a)) < 1e-5
     json.loads(got[2]["choices"][0]["message"]["content"])
+
+
+def _photo_crops(n, seed):
+    """n distinct 200 x 200 crops of the test photos, as data: URLs (each 64 rows of the prompt)."""
+    import base64
+    import io
+    import pathlib
+    from PIL import Image
+    rng = np.random.default_rng(seed)
+    root = pathlib.Path(__file__).resolve().parent.parent / "data" / "images"
+    photos = [np.asarray(Image.open(root / f).convert("RGB")) for f in ("bird.jpg", "bus.jpg", "zidane.jpg")]
+    out = []
+    for i in range(n):
+        a = photos[i % len(photos)]
+        y, x = int(rng.integers(0, a.shape[0] - 200)), int(rng.integers(0, a.shape[1] - 200))
+        buf = io.BytesIO()
+        Image.fromarray(np.ascontiguousarray(a[y:y + 200, x:x + 200])).save(buf, format="PNG")
+        out.append("data:image/png;base64," + base64.b64encode(buf.getvalue()).decode())
+    return out
+
+
+def test_concurrent_requests_with_images_get_the_replies_they_get_alone(server):
+    """Four requests of five images each at once: more images in flight than the model's cache of
+    recent ones keeps (each request's images go with its prompt), against the same requests one
+    at a time."""
+    from rcdl.llm import serve
+    if serve.MODEL.vision is None:
+        pytest.skip("the model has no vision encoder (python -m rcdl.llm.vision attach)")
+    pytest.importorskip("PIL")
+    ask = {"type": "text", "text": "What do these pictures show? One sentence."}
+    bodies = [{"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": u}}
+                                                         for u in _photo_crops(5, seed=r)] + [ask]}],
+               "max_tokens": 24} for r in range(4)]
+    got = [None] * 4
+
+    def send(i):
+        got[i] = _post(server + "/v1/chat/completions", bodies[i])
+
+    threads = [threading.Thread(target=send, args=(i,)) for i in range(4)]  # (first: no saved contexts)
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    alone = [_post(server + "/v1/chat/completions", b) for b in bodies]
+    for a, g in zip(alone, got):
+        assert g is not None and g["choices"][0]["message"] == a["choices"][0]["message"]
+        assert g["usage"] == a["usage"]

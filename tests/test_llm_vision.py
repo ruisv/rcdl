@@ -2,8 +2,9 @@
 smart_resize), the patches the vision tower reads (in the order of Hugging Face's Qwen2-VL image
 processor), the position table and rotary tables for any grid, the padding of the encoder's
 inputs, the rotary positions of an image's rows (those of transformers' get_rope_index for one
-image), and the chat template rendering of an image part (the checkpoint's Jinja template). Runs
-anywhere numpy is installed.
+image), and the chat template rendering of an image part (the checkpoint's Jinja template). With
+a stub model (no NPU): a prompt's images on their way to the model, alone, through the batcher
+and through the server. Runs anywhere numpy is installed.
 """
 import importlib.util
 import json
@@ -183,6 +184,8 @@ def test_smart_resize_extreme_aspect_ratio_and_small_capacity(tmp_path, monkeypa
     assert attached["min_pixels"] <= attached["max_pixels"] == 128 * 256
 
 
+
+
 def test_smart_resize_trims_both_sides_under_twice_factor_squared():
     # max_pixels under 2 * 32 * 32 (not a multiple of 1024: never one attach writes)
     assert vision.smart_resize(40, 40, 65536, 1061) == (32, 32)
@@ -191,6 +194,7 @@ def test_smart_resize_trims_both_sides_under_twice_factor_squared():
         assert H % 32 == 0 and W % 32 == 0 and min(H, W) >= 32 and H * W <= hi
 
 
+# ── a stub model: how a prompt's images reach it, alone, through the batcher and the server ───
 def _import_llm_with_stub(monkeypatch):
     """Import rcdl.llm, rcdl.llm.batch and rcdl.llm.serve without the compiled rcdl_py extension."""
     import types
@@ -203,10 +207,12 @@ def _import_llm_with_stub(monkeypatch):
     return llm, batch, serve
 
 
-def _make_stub_model(llm, tmp_path, sequences=2):
-    """A Model wired to a real Vision instance and a tiny in-memory fake native backend."""
+def _make_stub_model(llm, tmp_path, sequences=2, steps=1, step_s=0.0):
+    """A Model wired to a real Vision instance and a tiny in-memory fake native backend. A
+    generation gives steps - 1 tokens, then the stop id; a batched step takes step_s seconds."""
     import collections
     import threading
+    import time
 
     np.savez(tmp_path / "v.npz", pos_embed=np.ones((48 * 48, 8), np.float32),
              inv_freq=np.asarray([1.0, 0.5], np.float32), patches=np.int64(32))
@@ -216,8 +222,12 @@ def _make_stub_model(llm, tmp_path, sequences=2):
     v.embed = lambda rgb: np.ones((v.tokens(rgb.shape), 4), np.float32)
 
     class FakeSampler:
+        def __init__(self):
+            self.n = 0
+
         def pick(self, row):
-            return 2  # EOS
+            self.n += 1
+            return 2 if self.n >= steps else 5  # 2: the stop id
 
     class FakeNative:
         def __init__(self):
@@ -239,10 +249,10 @@ def _make_stub_model(llm, tmp_path, sequences=2):
 
         def feed_sample(self, ids, sampler):
             self.rope_position += len(ids)
-            return 2  # EOS immediately
+            return sampler.pick(None)
 
         def sample(self, sampler):
-            return 2
+            return sampler.pick(None)
 
         def feed_embeddings(self, rows, pos, image_token):
             self.fed_images += 1
@@ -255,6 +265,7 @@ def _make_stub_model(llm, tmp_path, sequences=2):
             pass
 
         def decode_batch(self, toks, seqs):
+            time.sleep(step_s)  # (as the native step, it lets the other threads run)
             return [np.zeros(4, np.float32) for _ in toks]
 
     m = object.__new__(llm.Model)
@@ -262,7 +273,6 @@ def _make_stub_model(llm, tmp_path, sequences=2):
     m._vision = v
     m._lock = threading.RLock()
     m._images = collections.OrderedDict()
-    m._image_pins = collections.Counter()
     m._rows = collections.OrderedDict()
     m._ctx = []
     m._seq = 0
@@ -291,98 +301,136 @@ def _make_stub_model(llm, tmp_path, sequences=2):
     return m
 
 
-def test_many_images_in_one_request_are_not_evicted_before_feed(tmp_path, monkeypatch):
+def _pictures(base, n):
+    """n distinct 32 x 32 images (one row each in the stub's encoder)."""
+    out = []
+    for i in range(base, base + n):
+        a = np.zeros((32, 32, 3), np.uint8)
+        a[..., 0], a[..., 1] = i % 256, i // 256
+        out.append(a)
+    return out
+
+
+def _asking(images):
+    return [{"role": "user", "content": [{"type": "image", "image": a} for a in images]
+             + [{"type": "text", "text": "hi"}]}]
+
+
+def test_a_prompt_carries_its_images(tmp_path, monkeypatch):
+    """chat_ids' ids carry their images: 20 of them in one prompt are fed, though the model's
+    cache of recent images keeps 16."""
     llm, _, _ = _import_llm_with_stub(monkeypatch)
     m = _make_stub_model(llm, tmp_path, sequences=1)
-    imgs = [np.full((32, 32, 3), i, dtype=np.uint8) for i in range(20)]
-    msgs = [{"role": "user", "content": [{"type": "image", "image": im} for im in imgs] + [{"type": "text", "text": "hi"}]}]
-    ids = m.chat_ids(msgs)
-    assert len(m._images) == 20
-    m._feed(ids)
+    ids = m.chat_ids(_asking(_pictures(0, 20)))
+    assert len(ids.images) == 20 and len(m._images) == 16
+    assert list(m.generate_ids(ids, max_new_tokens=4)) == []
     assert m._m.fed_images == 20
-    # A subsequent smaller request trims unpinned entries back down to 16
-    m.chat_ids([{"role": "user", "content": [{"type": "image", "image": np.full((32, 32, 3), 99, dtype=np.uint8)}]}])
-    assert len(m._images) == 16
 
 
-def test_batcher_pins_queued_images_across_concurrent_requests(tmp_path, monkeypatch):
+def test_a_prompt_keeps_its_images_however_the_cache_moves_on(tmp_path, monkeypatch):
+    llm, _, _ = _import_llm_with_stub(monkeypatch)
+    m = _make_stub_model(llm, tmp_path, sequences=1)
+    ids = m.chat_ids(_asking(_pictures(0, 10)))
+    m.chat_ids(_asking(_pictures(100, 20)))  # (another prompt, made before this one runs)
+    assert not any(t in m._images for t in ids if t < 0)
+    list(m.generate_ids(ids, max_new_tokens=4))
+    assert m._m.fed_images == 10
+    # Ids as a plain list find their images in the cache, while it holds them.
+    plain = list(m.chat_ids(_asking(_pictures(200, 2))))
+    list(m.generate_ids(plain, max_new_tokens=4))
+    assert m._m.fed_images == 12
+    m.chat_ids(_asking(_pictures(300, 16)))
+    with pytest.raises(ValueError, match="negative ids stand for images"):
+        list(m.generate_ids(plain, max_new_tokens=4))
+
+
+def test_queued_prompts_keep_their_images(tmp_path, monkeypatch):
+    """Prompts made first and submitted after, more images than the cache keeps among them, and
+    a plain list whose images leave the cache while it waits its turn."""
     import threading
     llm, batch, _ = _import_llm_with_stub(monkeypatch)
     m = _make_stub_model(llm, tmp_path, sequences=2)
-
-    # Gate the batcher thread so both requests queue before either starts prefill
     gate = threading.Event()
-    orig_prefill = m._prefill
+    prefill = m._prefill
 
-    def gated_prefill(*a, **kw):
-        gate.wait(timeout=5.0)
-        return orig_prefill(*a, **kw)
+    def held_prefill(*a, **kw):
+        gate.wait(timeout=10)
+        return prefill(*a, **kw)
 
-    m._prefill = gated_prefill
-
+    m._prefill = held_prefill
+    prompts = [m.chat_ids(_asking(_pictures(20 * r, 10))) for r in range(3)]
+    plain = list(m.chat_ids(_asking(_pictures(100, 3))))
     with batch.Batcher(m) as b:
-        jobs = []
-        for req in range(3):  # 3 x 10 = 30 distinct images (> 16 LRU limit)
-            imgs = [np.full((32, 32, 3), req * 10 + i, dtype=np.uint8) for i in range(10)]
-            msgs = [{"role": "user", "content": [{"type": "image", "image": im} for im in imgs]}]
-            ids = m.chat_ids(msgs)
-            jobs.append(b.submit(ids, max_new_tokens=4))
-        assert len(m._images) == 30
+        jobs = [b.submit(x, max_new_tokens=4) for x in prompts + [plain]]
+        m.chat_ids(_asking(_pictures(200, 16)))  # (the cache moves on before any prefill)
+        assert not any(t in m._images for t in plain if t < 0)
         gate.set()
         for j in jobs:
             assert list(j.tokens()) == []
-    assert m._m.fed_images == 30
-    assert not m._image_pins
-    assert len(m._images) <= 16
+    assert m._m.fed_images == 33 and len(m._images) == 16
 
 
-def test_serve_batcher_concurrent_multimodal_requests(tmp_path, monkeypatch):
+# ── the server ──────────────────────────────────────────────────────────────────────────
+def _serve(monkeypatch, serve, m, batcher=None):
+    import threading
+    from http.server import ThreadingHTTPServer
+    monkeypatch.setattr(serve, "MODEL", m)
+    monkeypatch.setattr(serve, "BATCHER", batcher)
+    monkeypatch.setattr(serve, "NAME", "test-vlm")
+    monkeypatch.setattr(serve, "API_KEY", None)
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), serve.Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv
+
+
+def _request(srv, body):
+    """(status, the raw reply body) of a POST to /v1/chat/completions."""
+    import http.client
+    c = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=30)
+    c.request("POST", "/v1/chat/completions", json.dumps(body), {"Content-Type": "application/json"})
+    r = c.getresponse()
+    return r.status, r.read()
+
+
+def _data_url(a):
     import base64
     import io
+    from PIL import Image
+    buf = io.BytesIO()
+    Image.fromarray(a).save(buf, format="PNG")
+    return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
+
+
+def _image_urls(images, text="describe"):
+    return [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": _data_url(a)}} for a in images]
+             + [{"type": "text", "text": text}]}]
+
+
+def test_the_server_with_a_batcher_takes_many_images_at_once(tmp_path, monkeypatch):
+    """--sequences 2: six clients send requests of 6 to 10 images each, the generations take a
+    few steps, so more images than the cache keeps are in flight at once; every one is fed."""
     import threading
-    import urllib.request
-    from http.server import ThreadingHTTPServer
-
-    PIL_Image = pytest.importorskip("PIL.Image")
+    pytest.importorskip("PIL")
     llm, batch, serve = _import_llm_with_stub(monkeypatch)
-    m = _make_stub_model(llm, tmp_path, sequences=2)
-
-    def data_url(val):
-        buf = io.BytesIO()
-        PIL_Image.fromarray(np.full((32, 32, 3), val, dtype=np.uint8)).save(buf, format="PNG")
-        return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
-
+    m = _make_stub_model(llm, tmp_path, sequences=2, steps=6, step_s=0.002)
+    errors = []
     with batch.Batcher(m) as b:
-        monkeypatch.setattr(serve, "MODEL", m)
-        monkeypatch.setattr(serve, "BATCHER", b)
-        monkeypatch.setattr(serve, "NAME", "test-vlm")
-        monkeypatch.setattr(serve, "API_KEY", None)
-        srv = ThreadingHTTPServer(("127.0.0.1", 0), serve.Handler)
-        t = threading.Thread(target=srv.serve_forever, daemon=True)
-        t.start()
-        url = f"http://127.0.0.1:{srv.server_address[1]}/v1/chat/completions"
-        errors = []
+        srv = _serve(monkeypatch, serve, m, b)
 
-        def worker(req_idx):
-            try:
-                parts = [{"type": "image_url", "image_url": {"url": data_url(req_idx * 6 + i)}} for i in range(6)]
-                parts.append({"type": "text", "text": "describe"})
-                body = json.dumps({"messages": [{"role": "user", "content": parts}], "max_tokens": 4}).encode()
-                req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
-                with urllib.request.urlopen(req, timeout=15) as r:
-                    assert r.status == 200
-            except Exception as e:
-                errors.append(e)
+        def client(c):
+            for r in range(5):
+                status, raw = _request(srv, {"messages": _image_urls(_pictures((c * 10 + r) * 16, 6 + (c + r) % 5)),
+                                             "max_tokens": 8})
+                if status != 200:
+                    errors.append(raw.decode())
 
-        threads = [threading.Thread(target=worker, args=(i,)) for i in range(4)]  # 4 x 6 = 24 images
-        for th in threads:
-            th.start()
-        for th in threads:
-            th.join()
+        threads = [threading.Thread(target=client, args=(c,)) for c in range(6)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
         srv.shutdown()
         srv.server_close()
-
-    assert not errors, errors
-    assert m._m.fed_images == 24
-    assert not m._image_pins
-    assert len(m._images) <= 16
+    assert not errors, errors[:3]
+    assert m._m.fed_images == sum(6 + (c + r) % 5 for c in range(6) for r in range(5))
+    assert len(m._images) == 16

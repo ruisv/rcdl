@@ -360,74 +360,65 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("this model has no </think> token: turn thinking off for a grammar")
                 sampling["grammar_after"] = end
         want_lp = sampling["logprobs"] >= 0
-        if BATCHER:
-            with LOCK:
-                ids = MODEL.chat_ids(messages, enable_thinking=thinking, tools=tools)  # (images: data: URLs)
-                pinned = MODEL._pin_images(ids)
-        else:
-            ids = MODEL.chat_ids(messages, enable_thinking=thinking, tools=tools)  # (images: data: URLs)
-            pinned = set()
-        try:
-            _fit(sampling, body, len(ids))
-            cid, created = "chatcmpl-" + uuid.uuid4().hex[:24], int(time.time())
-            rs = MODEL.chat_format.reply_stream(enable_thinking=thinking, tools=tools)
-            save_at = MODEL.system_length(messages, ids, tools=tools)
-            keep_at = MODEL.turn_length(messages, ids, enable_thinking=thinking, tools=tools)
-            stream = bool(body.get("stream"))
+        ids = MODEL.chat_ids(messages, enable_thinking=thinking, tools=tools)  # (images: data: URLs)
+        _fit(sampling, body, len(ids))
+        cid, created = "chatcmpl-" + uuid.uuid4().hex[:24], int(time.time())
+        rs = MODEL.chat_format.reply_stream(enable_thinking=thinking, tools=tools)
+        save_at = MODEL.system_length(messages, ids, tools=tools)
+        keep_at = MODEL.turn_length(messages, ids, enable_thinking=thinking, tools=tools)
+        stream = bool(body.get("stream"))
 
-            def chunk(delta: dict, finish=None, lps=None):
-                choice = {"index": 0, "delta": delta, "finish_reason": finish}
-                if want_lp:
-                    choice["logprobs"] = {"content": self._chat_logprobs(lps or [])}
-                return {"id": cid, "object": "chat.completion.chunk", "created": created, "model": NAME,
-                        "choices": [choice]}
-
-            if stream:
-                self._sse_start()
-                self._sse(chunk({"role": "assistant", "content": ""}))
-                held = []  # (the logprobs of tokens whose text has not gone out yet)
-
-                def on_text(piece, lps):
-                    held.extend(lps)
-                    for kind, text in rs.feed(piece):
-                        if text:
-                            self._sse(chunk({"reasoning_content" if kind == "reasoning" else "content": text},
-                                            lps=held[:]))
-                            held.clear()
-
-                n, finish, rest = self._run(ids, sampling, on_text, _stops(body), save_at, keep_at)
-                held.extend(rest)
-                for kind, text in rs.finish():
-                    if text:
-                        self._sse(chunk({"reasoning_content" if kind == "reasoning" else "content": text}, lps=held[:]))
-                        held.clear()
-                if rs.tool_calls:
-                    self._sse(chunk({"tool_calls": [dict(c, index=i) for i, c in enumerate(rs.tool_calls)]}))
-                    finish = "tool_calls"
-                self._sse(chunk({}, finish, lps=held))
-                if _include_usage(body):
-                    self._sse({"id": cid, "object": "chat.completion.chunk", "created": created, "model": NAME,
-                               "choices": [], "usage": _usage(len(ids), n)})
-                self._sse(b"[DONE]")
-                return
-            parts, lp_all = [], []
-
-            def keep(t, lps):
-                parts.append(t)
-                lp_all.extend(lps)
-
-            n, finish, rest = self._run(ids, sampling, keep, _stops(body), save_at, keep_at)
-            lp_all.extend(rest)
-            msg = MODEL.chat_format.parse_reply("".join(parts), enable_thinking=thinking, tools=tools)
-            if msg.get("tool_calls"):
-                finish = "tool_calls"
-            choice = {"index": 0, "message": msg, "finish_reason": finish}
+        def chunk(delta: dict, finish=None, lps=None):
+            choice = {"index": 0, "delta": delta, "finish_reason": finish}
             if want_lp:
-                choice["logprobs"] = {"content": self._chat_logprobs(lp_all)}
-            self._json(200, {"id": cid, "object": "chat.completion", "created": created, "model": NAME,
-                             "choices": [choice], "usage": _usage(len(ids), n)})
-        finally:
-            MODEL._unpin_images(pinned)
+                choice["logprobs"] = {"content": self._chat_logprobs(lps or [])}
+            return {"id": cid, "object": "chat.completion.chunk", "created": created, "model": NAME,
+                    "choices": [choice]}
+
+        if stream:
+            self._sse_start()
+            self._sse(chunk({"role": "assistant", "content": ""}))
+            held = []  # (the logprobs of tokens whose text has not gone out yet)
+
+            def on_text(piece, lps):
+                held.extend(lps)
+                for kind, text in rs.feed(piece):
+                    if text:
+                        self._sse(chunk({"reasoning_content" if kind == "reasoning" else "content": text},
+                                        lps=held[:]))
+                        held.clear()
+
+            n, finish, rest = self._run(ids, sampling, on_text, _stops(body), save_at, keep_at)
+            held.extend(rest)
+            for kind, text in rs.finish():
+                if text:
+                    self._sse(chunk({"reasoning_content" if kind == "reasoning" else "content": text}, lps=held[:]))
+                    held.clear()
+            if rs.tool_calls:
+                self._sse(chunk({"tool_calls": [dict(c, index=i) for i, c in enumerate(rs.tool_calls)]}))
+                finish = "tool_calls"
+            self._sse(chunk({}, finish, lps=held))
+            if _include_usage(body):
+                self._sse({"id": cid, "object": "chat.completion.chunk", "created": created, "model": NAME,
+                           "choices": [], "usage": _usage(len(ids), n)})
+            self._sse(b"[DONE]")
+            return
+        parts, lp_all = [], []
+
+        def keep(t, lps):
+            parts.append(t)
+            lp_all.extend(lps)
+
+        n, finish, rest = self._run(ids, sampling, keep, _stops(body), save_at, keep_at)
+        lp_all.extend(rest)
+        msg = MODEL.chat_format.parse_reply("".join(parts), enable_thinking=thinking, tools=tools)
+        if msg.get("tool_calls"):
+            finish = "tool_calls"
+        choice = {"index": 0, "message": msg, "finish_reason": finish}
+        if want_lp:
+            choice["logprobs"] = {"content": self._chat_logprobs(lp_all)}
+        self._json(200, {"id": cid, "object": "chat.completion", "created": created, "model": NAME,
+                         "choices": [choice], "usage": _usage(len(ids), n)})
 
     # ── /v1/completions ─────────────────────────────────────────────────────────────
     def _completion(self, body: dict):

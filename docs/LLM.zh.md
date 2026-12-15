@@ -445,6 +445,7 @@ json.loads(r.choices[0].message.content)        # {"city": "...", "temp_c": ...}
 - 每多一个序列多占一份上下文的内存：默认 8192 时约 180 MB。
 - 不能与 `--front`（一个模型跨两块板）一起用。
 - Python 里：`rcdl.llm.load(path, sequences=4)`，再 `rcdl.llm.batch.Batcher(model)`；它的 `submit(prompt_ids, **generate_ids 的参数)` 返回一个任务，`tokens()` 逐个给出回复的 token。
+  `chat_ids` 给出的 id 自带图像，所以 prompt 可以提前很久做好再提交。
 
 同一段对话的下一轮从上一轮回复之前保存的上下文接着算：只读入那次回复和新消息，不重读整段对话。几段对话轮流进行，或者共用同一个系统提示时，各自从保存的上下文接着算（`--prefix-cache`）。更多人同时使用见[多块板](#多块板)。
 
