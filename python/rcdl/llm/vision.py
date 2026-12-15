@@ -56,11 +56,11 @@ def smart_resize(height: int, width: int, min_pixels: int, max_pixels: int, fact
         w = math.ceil(width * beta / factor) * factor
     if h * w > max_pixels:
         # Clamping the shorter side up to `factor` (or rounding up to `min_pixels`) can push the
-        # product past `max_pixels` on extreme aspect ratios: trim the longer side to fit.
-        if h >= w:
-            h = max(factor, (max_pixels // (w * factor)) * factor)
-        else:
-            w = max(factor, (max_pixels // (h * factor)) * factor)
+        # product past `max_pixels` on extreme aspect ratios: trim the longer side to fit (and,
+        # with max_pixels under 2 * factor**2, the shorter one too).
+        short = min(h, w, max_pixels // (factor * factor) * factor)
+        long = max(factor, max_pixels // (short * factor) * factor)
+        h, w = (long, short) if h >= w else (short, long)
     return h, w
 
 

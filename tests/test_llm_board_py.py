@@ -293,6 +293,23 @@ def test_an_image_is_described_as_the_float32_model_does(llm, name):
     llm.reset()
 
 
+def test_a_very_wide_image_fits_the_encoder(llm):
+    """A 9000 x 50 strip (180:1): the shorter side, clamped up to 32, would take it past the
+    encoder's 576 patches (32 x 5120); the longer side is trimmed instead (32 x 4608: 144 rows)."""
+    if llm.vision is None:
+        pytest.skip("the model has no vision encoder (python -m rcdl.llm.vision attach)")
+    Image = pytest.importorskip("PIL.Image")
+    import pathlib
+    photo = Image.open(pathlib.Path(__file__).resolve().parent.parent / "data" / "images" / "bus.jpg")
+    strip = np.asarray(photo.convert("RGB").resize((9000, 50)))
+    ids = llm.chat_ids([{"role": "user", "content": [{"type": "image", "image": strip},
+                                                     {"type": "text", "text": "Describe this image."}]}])
+    assert sum(t < 0 for t in ids) == 144
+    llm.reset()
+    assert len(list(llm.generate_ids(ids, max_new_tokens=8, stop_ids=[]))) == 8
+    llm.reset()
+
+
 def test_a_tool_call_comes_back_parsed_and_its_result_is_answered(llm):
     pytest.importorskip("tokenizers")
     if not llm.chat_format.tool_format:

@@ -183,6 +183,14 @@ def test_smart_resize_extreme_aspect_ratio_and_small_capacity(tmp_path, monkeypa
     assert attached["min_pixels"] <= attached["max_pixels"] == 128 * 256
 
 
+def test_smart_resize_trims_both_sides_under_twice_factor_squared():
+    # max_pixels under 2 * 32 * 32 (not a multiple of 1024: never one attach writes)
+    assert vision.smart_resize(40, 40, 65536, 1061) == (32, 32)
+    for hi in range(1024, 2048, 7):
+        H, W = vision.smart_resize(45, 90, 65536, hi)
+        assert H % 32 == 0 and W % 32 == 0 and min(H, W) >= 32 and H * W <= hi
+
+
 def _import_llm_with_stub(monkeypatch):
     """Import rcdl.llm, rcdl.llm.batch and rcdl.llm.serve without the compiled rcdl_py extension."""
     import types
