@@ -383,11 +383,13 @@ minimal reproduction.
 Join the **RCDL tech chat group** to discuss NPU / RGA / VPU deployment on
 Rockchip RK3588 and using this project.
 
-<img src="https://ruisv.oss-cn-beijing.aliyuncs.com/public/rdk/images/rcdl-qrcode.jpg" alt="RCDL chat group QR" width="240">
+<a href="https://ruisv.oss-cn-beijing.aliyuncs.com/public/rdk/images/rcdl-qrcode.jpg"><img src="https://ruisv.oss-cn-beijing.aliyuncs.com/public/rdk/images/rcdl-qrcode.jpg" alt="RCDL chat group QR" width="240"></a>
 
 > WeChat group QR codes expire; the image above is refreshed in place at the same
-> link. If scanning still fails, open an [Issue](../../issues) — you're also
-> welcome to just discuss there.
+> link. GitHub shows its own cached copy of the image, which can lag behind: if scanning
+> fails, open the [original link](https://ruisv.oss-cn-beijing.aliyuncs.com/public/rdk/images/rcdl-qrcode.jpg) for the current code (clicking the image opens it
+> too). If that fails as well, open an [Issue](../../issues) — you're also welcome to just
+> discuss there.
 
 Sister projects on D-Robotics RDK boards: [**BCDL**](https://github.com/ruisv/bcdl)
 (vision) and [**BLLM**](https://github.com/ruisv/bllm) (on-device LLMs).

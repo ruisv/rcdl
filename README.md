@@ -340,10 +340,11 @@ librknnrt、不用 rknn-toolkit2，编译也不需要瑞芯微的头文件）：
 
 欢迎加入 **RCDL 技术交流群**，一起讨论 Rockchip RK3588 上的 NPU / RGA / VPU 部署与本项目的使用。
 
-<img src="https://ruisv.oss-cn-beijing.aliyuncs.com/public/rdk/images/rcdl-qrcode.jpg" alt="RCDL 交流群二维码" width="240">
+<a href="https://ruisv.oss-cn-beijing.aliyuncs.com/public/rdk/images/rcdl-qrcode.jpg"><img src="https://ruisv.oss-cn-beijing.aliyuncs.com/public/rdk/images/rcdl-qrcode.jpg" alt="RCDL 交流群二维码" width="240"></a>
 
-> 微信群二维码有有效期，上面这张会在同一链接上原地更新；若扫码仍失效，
-> 请在 [Issues](../../issues) 留言，也欢迎直接在 Issues 交流。
+> 微信群二维码有有效期，上面这张会在同一链接上原地更新。GitHub 会把页面上的图片转存到自己的镜像，
+> 有时刷新不及时：扫码失效时，请先打开[原始链接](https://ruisv.oss-cn-beijing.aliyuncs.com/public/rdk/images/rcdl-qrcode.jpg)看最新的二维码（点图片也会打开它）；
+> 仍然失效的话，请在 [Issues](../../issues) 留言，也欢迎直接在 Issues 交流。
 
 D-Robotics RDK 板子上的姊妹项目：[**BCDL**](https://github.com/ruisv/bcdl)（视觉）和
 [**BLLM**](https://github.com/ruisv/bllm)（端侧大模型）。
