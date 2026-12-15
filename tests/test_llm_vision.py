@@ -140,3 +140,241 @@ def test_an_image_part_renders_as_the_template_does():
         [{"role": "user", "content": [mark, {"type": "text", "text": "Describe this image."}]}],
         enable_thinking=False)
     assert "".join(ours) == hf
+
+
+def test_smart_resize_extreme_aspect_ratio_and_small_capacity(tmp_path, monkeypatch):
+    lo, hi = 65536, 576 * 256
+    for h, w in ((50, 9000), (9000, 50), (100, 15000), (15000, 100), (50, 9999), (10, 1990)):
+        H, W = vision.smart_resize(h, w, lo, hi)
+        assert H >= 32 and W >= 32 and H % 32 == 0 and W % 32 == 0
+        assert H * W <= hi
+
+    # Vision.prepare + Vision.inputs must never exceed encoder capacity on valid aspect ratios
+    np.savez(tmp_path / "v576.npz", pos_embed=np.ones((48 * 48, 8), np.float32),
+             inv_freq=np.asarray([1.0, 0.5], np.float32), patches=np.int64(576))
+    v576 = vision.Vision(str(tmp_path), {
+        "file": "v576.rnpu", "tables": "v576.npz", "patches": 576,
+        "min_pixels": lo, "max_pixels": hi, "image_token": 7})
+    for shape in ((50, 9000, 3), (9000, 50, 3), (100, 15000, 3)):
+        rgb = v576.prepare(np.zeros(shape, np.uint8))
+        x, *_ = v576.inputs(rgb)
+        assert x.shape[0] == 576
+
+    # Small capacity (32 patches -> 8192 pixels) and min_pixels > max_pixels
+    H, W = vision.smart_resize(64, 64, 65536, 32 * 256)
+    assert H % 32 == 0 and W % 32 == 0 and H * W <= 32 * 256
+    H, W = vision.smart_resize(100, 1500, 1024, 32 * 256)
+    assert H % 32 == 0 and W % 32 == 0 and H * W <= 32 * 256
+
+    # attach() clamps default min_pixels when capacity < 256 patches
+    _import_llm_with_stub(monkeypatch)
+    from rcdl.llm import vision as pkg_vision
+    model_dir = tmp_path / "m"
+    model_dir.mkdir()
+    (model_dir / "model.json").write_text(json.dumps({
+        "config": {"attention": {"mrope_section": [11, 11, 10]}},
+        "tokenizer": {"special": {"<|image_pad|>": 7}},
+    }))
+    rnpu = tmp_path / "vision_128.rnpu"
+    rnpu.write_bytes(b"rnpu")
+    np.savez(tmp_path / "vision_128.npz", pos_embed=np.ones((4, 4), np.float32),
+             inv_freq=np.asarray([1.0], np.float32), patches=np.int64(128))
+    attached = pkg_vision.attach(str(model_dir), str(rnpu))
+    assert attached["min_pixels"] <= attached["max_pixels"] == 128 * 256
+
+
+def _import_llm_with_stub(monkeypatch):
+    """Import rcdl.llm, rcdl.llm.batch and rcdl.llm.serve without the compiled rcdl_py extension."""
+    import types
+    if "rcdl" not in sys.modules:
+        pkg = types.ModuleType("rcdl")
+        pkg.__path__ = [str(ROOT / "python" / "rcdl")]
+        monkeypatch.setitem(sys.modules, "rcdl", pkg)
+    import rcdl.llm as llm
+    from rcdl.llm import batch, serve
+    return llm, batch, serve
+
+
+def _make_stub_model(llm, tmp_path, sequences=2):
+    """A Model wired to a real Vision instance and a tiny in-memory fake native backend."""
+    import collections
+    import threading
+
+    np.savez(tmp_path / "v.npz", pos_embed=np.ones((48 * 48, 8), np.float32),
+             inv_freq=np.asarray([1.0, 0.5], np.float32), patches=np.int64(32))
+    v = vision.Vision(str(tmp_path), {
+        "file": "v.rnpu", "tables": "v.npz", "patches": 32,
+        "min_pixels": 1024, "max_pixels": 32 * 256, "image_token": 999})
+    v.embed = lambda rgb: np.ones((v.tokens(rgb.shape), 4), np.float32)
+
+    class FakeSampler:
+        def pick(self, row):
+            return 2  # EOS
+
+    class FakeNative:
+        def __init__(self):
+            self.sequences = sequences
+            self.max_context = 4096
+            self.vocab = 1024
+            self.speculative = False
+            self.rope_position = 0
+            self.fed_images = 0
+
+        def use(self, i):
+            pass
+
+        def reset(self):
+            self.rope_position = 0
+
+        def feed(self, ids):
+            self.rope_position += len(ids)
+
+        def feed_sample(self, ids, sampler):
+            self.rope_position += len(ids)
+            return 2  # EOS immediately
+
+        def sample(self, sampler):
+            return 2
+
+        def feed_embeddings(self, rows, pos, image_token):
+            self.fed_images += 1
+            self.rope_position += int(rows.shape[0])
+
+        def save(self):
+            return object()
+
+        def restore(self, state):
+            pass
+
+        def decode_batch(self, toks, seqs):
+            return [np.zeros(4, np.float32) for _ in toks]
+
+    m = object.__new__(llm.Model)
+    m._m = FakeNative()
+    m._vision = v
+    m._lock = threading.RLock()
+    m._images = collections.OrderedDict()
+    m._image_pins = collections.Counter()
+    m._rows = collections.OrderedDict()
+    m._ctx = []
+    m._seq = 0
+    m._ctxs = [[] for _ in range(sequences)]
+    m._saved = collections.OrderedDict()
+    m._system = set()
+    m.prefix_cache = 0
+    m.front = ""
+    m.stop_ids = [2]
+    m.last_logprobs = []
+    m.chat_format = llm._chatfmt.ChatFormat(dialect="qwen3.5")
+    m._sampler = lambda *a, **kw: FakeSampler()
+
+    def fake_encode(text):
+        parts = text.split("<|image_pad|>")
+        ids = []
+        for i, p in enumerate(parts):
+            if p:
+                ids.append(1)
+            if i < len(parts) - 1:
+                ids.append(999)
+        return ids
+
+    m.encode = fake_encode
+    m.decode = lambda ids, skip_special_tokens=False: "ok"
+    return m
+
+
+def test_many_images_in_one_request_are_not_evicted_before_feed(tmp_path, monkeypatch):
+    llm, _, _ = _import_llm_with_stub(monkeypatch)
+    m = _make_stub_model(llm, tmp_path, sequences=1)
+    imgs = [np.full((32, 32, 3), i, dtype=np.uint8) for i in range(20)]
+    msgs = [{"role": "user", "content": [{"type": "image", "image": im} for im in imgs] + [{"type": "text", "text": "hi"}]}]
+    ids = m.chat_ids(msgs)
+    assert len(m._images) == 20
+    m._feed(ids)
+    assert m._m.fed_images == 20
+    # A subsequent smaller request trims unpinned entries back down to 16
+    m.chat_ids([{"role": "user", "content": [{"type": "image", "image": np.full((32, 32, 3), 99, dtype=np.uint8)}]}])
+    assert len(m._images) == 16
+
+
+def test_batcher_pins_queued_images_across_concurrent_requests(tmp_path, monkeypatch):
+    import threading
+    llm, batch, _ = _import_llm_with_stub(monkeypatch)
+    m = _make_stub_model(llm, tmp_path, sequences=2)
+
+    # Gate the batcher thread so both requests queue before either starts prefill
+    gate = threading.Event()
+    orig_prefill = m._prefill
+
+    def gated_prefill(*a, **kw):
+        gate.wait(timeout=5.0)
+        return orig_prefill(*a, **kw)
+
+    m._prefill = gated_prefill
+
+    with batch.Batcher(m) as b:
+        jobs = []
+        for req in range(3):  # 3 x 10 = 30 distinct images (> 16 LRU limit)
+            imgs = [np.full((32, 32, 3), req * 10 + i, dtype=np.uint8) for i in range(10)]
+            msgs = [{"role": "user", "content": [{"type": "image", "image": im} for im in imgs]}]
+            ids = m.chat_ids(msgs)
+            jobs.append(b.submit(ids, max_new_tokens=4))
+        assert len(m._images) == 30
+        gate.set()
+        for j in jobs:
+            assert list(j.tokens()) == []
+    assert m._m.fed_images == 30
+    assert not m._image_pins
+    assert len(m._images) <= 16
+
+
+def test_serve_batcher_concurrent_multimodal_requests(tmp_path, monkeypatch):
+    import base64
+    import io
+    import threading
+    import urllib.request
+    from http.server import ThreadingHTTPServer
+
+    PIL_Image = pytest.importorskip("PIL.Image")
+    llm, batch, serve = _import_llm_with_stub(monkeypatch)
+    m = _make_stub_model(llm, tmp_path, sequences=2)
+
+    def data_url(val):
+        buf = io.BytesIO()
+        PIL_Image.fromarray(np.full((32, 32, 3), val, dtype=np.uint8)).save(buf, format="PNG")
+        return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
+
+    with batch.Batcher(m) as b:
+        monkeypatch.setattr(serve, "MODEL", m)
+        monkeypatch.setattr(serve, "BATCHER", b)
+        monkeypatch.setattr(serve, "NAME", "test-vlm")
+        monkeypatch.setattr(serve, "API_KEY", None)
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), serve.Handler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        url = f"http://127.0.0.1:{srv.server_address[1]}/v1/chat/completions"
+        errors = []
+
+        def worker(req_idx):
+            try:
+                parts = [{"type": "image_url", "image_url": {"url": data_url(req_idx * 6 + i)}} for i in range(6)]
+                parts.append({"type": "text", "text": "describe"})
+                body = json.dumps({"messages": [{"role": "user", "content": parts}], "max_tokens": 4}).encode()
+                req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
+                with urllib.request.urlopen(req, timeout=15) as r:
+                    assert r.status == 200
+            except Exception as e:
+                errors.append(e)
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(4)]  # 4 x 6 = 24 images
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join()
+        srv.shutdown()
+        srv.server_close()
+
+    assert not errors, errors
+    assert m._m.fed_images == 24
+    assert not m._image_pins
+    assert len(m._images) <= 16

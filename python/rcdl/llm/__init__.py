@@ -27,6 +27,7 @@ import hashlib
 import io
 import json
 import os
+import threading
 from typing import Iterator, Optional, Sequence
 
 from . import _chatfmt
@@ -82,28 +83,34 @@ class Model:
         self._system: set = set()  # the saved contexts that end with a system prompt
         # Images: in a prompt's ids an image is its rows' count of one negative id, made from its
         # pixels (so contexts with different images never match); its pixels and rows by that id.
+        self._lock = threading.RLock()
         self._vision = None
         self._images: "collections.OrderedDict[int, object]" = collections.OrderedDict()
+        self._image_pins: "collections.Counter[int]" = collections.Counter()
         self._rows: "collections.OrderedDict[int, object]" = collections.OrderedDict()
 
     @property
     def vision(self):
         """The model's vision encoder (rcdl.llm.vision.Vision), or None."""
         if self._vision is None and "vision" in self.manifest:
-            from .vision import Vision
-            self._vision = Vision(self.path, self.manifest["vision"])
+            with self._lock:
+                if self._vision is None and "vision" in self.manifest:
+                    from .vision import Vision
+                    self._vision = Vision(self.path, self.manifest["vision"])
         return self._vision
 
     # ── tokens ────────────────────────────────────────────────────────────────────────
     @property
     def tokenizer(self):
         if self._tok is None:
-            try:
-                from tokenizers import Tokenizer
-            except ImportError as e:
-                raise ImportError("rcdl.llm needs the `tokenizers` package for text: "
-                                  "conda install -c conda-forge tokenizers (or pip install tokenizers)") from e
-            self._tok = Tokenizer.from_file(self._tok_file)
+            with self._lock:
+                if self._tok is None:
+                    try:
+                        from tokenizers import Tokenizer
+                    except ImportError as e:
+                        raise ImportError("rcdl.llm needs the `tokenizers` package for text: "
+                                          "conda install -c conda-forge tokenizers (or pip install tokenizers)") from e
+                    self._tok = Tokenizer.from_file(self._tok_file)
         return self._tok
 
     def encode(self, text: str) -> list[int]:
@@ -180,13 +187,15 @@ class Model:
         """Each token's bytes, for grammars: built once, from the tokenizer. Stop ids and every
         added token (chat, thinking, tool and image markers) are never offered to a grammar."""
         if self._table is None:
-            tok = self.tokenizer
-            raw = [""] * self._m.vocab
-            for text, i in tok.get_vocab(with_added_tokens=False).items():
-                if 0 <= i < len(raw):
-                    raw[i] = text
-            control = list(self.stop_ids) + list(tok.get_added_tokens_decoder())
-            self._table = _native().LlmTokenTable(raw, control)
+            with self._lock:
+                if self._table is None:
+                    tok = self.tokenizer
+                    raw = [""] * self._m.vocab
+                    for text, i in tok.get_vocab(with_added_tokens=False).items():
+                        if 0 <= i < len(raw):
+                            raw[i] = text
+                    control = list(self.stop_ids) + list(tok.get_added_tokens_decoder())
+                    self._table = _native().LlmTokenTable(raw, control)
         return self._table
 
     def grammar(self, gbnf: str, root: str = "root"):
@@ -360,9 +369,10 @@ class Model:
                 self._m.feed(ids[i:j])
             else:
                 v = self.vision
-                if v is None or ids[i] not in self._images:
+                with self._lock:
+                    rgb = self._images.get(ids[i])
+                if v is None or rgb is None:
                     raise ValueError("negative ids stand for images given in chat messages")
-                rgb = self._images[ids[i]]
                 count = v.tokens(rgb.shape)
                 while j < n and ids[j] == ids[i] and j - i < count:
                     j += 1
@@ -524,6 +534,36 @@ class Model:
             raise _chatfmt.ChatError("an image part needs 'image' or 'image_url'")
         return self.vision.prepare(img)
 
+    def _evict_images(self, keep: set = ()) -> None:
+        """Trim unpinned entries in `_images` back down to 16 (caller holds `_lock`)."""
+        if len(self._images) <= 16:
+            return
+        for k in list(self._images):
+            if len(self._images) <= 16:
+                break
+            if k not in keep and not self._image_pins.get(k):
+                del self._images[k]
+
+    def _pin_images(self, ids: Sequence[int]) -> set[int]:
+        """Keep the images referenced by `ids` in `_images` until `_unpin_images` releases them."""
+        keys = {t for t in ids if t < 0}
+        if keys:
+            with self._lock:
+                for k in keys:
+                    self._image_pins[k] += 1
+        return keys
+
+    def _unpin_images(self, keys: set[int]) -> None:
+        if not keys:
+            return
+        with self._lock:
+            for k in keys:
+                if self._image_pins[k] <= 1:
+                    self._image_pins.pop(k, None)
+                else:
+                    self._image_pins[k] -= 1
+            self._evict_images()
+
     def chat_ids(self, messages: list, *, enable_thinking: bool = False, tools: Optional[list] = None) -> list:
         """A chat prompt's token ids, an image's rows standing as negative ids (see _feed)."""
         if not any(isinstance(m.get("content"), list) and any(isinstance(p, dict) and p.get("type") in
@@ -537,7 +577,7 @@ class Model:
         pad, v = self.vision.image_token, self.vision
         if ids.count(pad) != len(images):
             raise _chatfmt.ChatError("the text itself holds <|image_pad|>")
-        out, k = [], 0
+        out, entries, k = [], [], 0
         for t in ids:
             if t != pad:
                 out.append(t)
@@ -546,11 +586,14 @@ class Model:
             k += 1
             digest = hashlib.sha1(repr(rgb.shape).encode() + rgb.tobytes()).digest()
             key = -1 - int.from_bytes(digest[:4], "little") % (1 << 30)
-            self._images[key] = rgb
-            self._images.move_to_end(key)
-            while len(self._images) > 16:
-                self._images.popitem(last=False)
+            entries.append((key, rgb))
             out += [key] * v.tokens(rgb.shape)
+        keep = {key for key, _ in entries}
+        with self._lock:
+            for key, rgb in entries:
+                self._images[key] = rgb
+                self._images.move_to_end(key)
+            self._evict_images(keep)
         return out
 
     def stream_chat(self, messages: list, *, enable_thinking: bool = False, tools: Optional[list] = None,

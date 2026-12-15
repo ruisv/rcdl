@@ -4,6 +4,12 @@
 
 RCDL 的所有重要变更都记录在这里。格式遵循 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/spec/v2.0.0.html)。
 
+## [Unreleased]
+
+### 修复
+- **视觉大模型：`smart_resize` 在高长宽比或小容量编码器下可能超出 patch 上限。**短边钳位到 32 或按 `min_pixels` 向上取整后，`h * w` 可能超过 `max_pixels`（例如默认 576 patches 下长宽比 > 144:1 的图像），导致 `Vision.inputs` 报错；`vision.attach` 在 `capacity < 256` 时默认 `min_pixels` 也大于 `max_pixels`。现在 `smart_resize` 在超限时回缩较长边并保证 `min_pixels <= max_pixels`，`attach` 对小容量编码器同步钳位 `min_pixels`。
+- **视觉大模型：多图请求与 `--sequences > 1` 批量服务下的图像缓存提前驱逐与并发竞争。**`Model._images` 此前固定 16 项 LRU 在 `chat_ids` 循环内立即驱逐，单请求超过 16 张图或多请求在 `Batcher` 排队时会提前丢弃尚未送入 `_feed` 的图像；开启 `Batcher` 时多线程无锁读写 `_images` 与懒加载属性也存在竞争。现在为 `Model` 补充 `RLock` 与在途图像引用计数（pin/unpin），单请求多图不再自驱逐，`Batcher` 与 `serve` 并发请求期间不会互相驱逐且结束后自动回收。
+
 ## [0.9.0] - 2026-12-14
 
 ### 新增

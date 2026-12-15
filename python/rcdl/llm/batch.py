@@ -41,6 +41,7 @@ class Job:
         self.kept = False
         self.sampler = gen.sampler
         self.later = gen.later
+        self._pinned: set = set()
 
     def tokens(self) -> Iterator[int]:
         """The generated token ids (a stop id ends it and is not given), as they come."""
@@ -79,6 +80,7 @@ class Batcher:
         if self._closing:
             raise RuntimeError("Batcher: closed")
         job = Job(self.m._prepare(prompt_ids, **kw))
+        job._pinned = self.m._pin_images(job.gen.ids)
         self._pending.put(job)
         return job
 
@@ -141,6 +143,9 @@ class Batcher:
             self._free.append(seq)
             job._q.put(("error", e))
             return
+        finally:
+            self.m._unpin_images(job._pinned)
+            job._pinned = set()
         self._active.append(job)
 
     def _give(self, job: Job) -> bool:

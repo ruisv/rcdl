@@ -38,17 +38,29 @@ MASKED = -30000.0       # added to the attention scores of padding patches
 def smart_resize(height: int, width: int, min_pixels: int, max_pixels: int, factor: int = FACTOR) -> Tuple[int, int]:
     """The size Hugging Face's Qwen2-VL image processor resizes an image to: sides a multiple of
     factor, the aspect ratio kept as closely as that allows, min_pixels <= H x W <= max_pixels."""
+    if height <= 0 or width <= 0:
+        raise ValueError(f"an image's sides must be positive ({width} x {height})")
+    if max_pixels < factor * factor:
+        raise ValueError(f"max_pixels ({max_pixels}) must be at least {factor * factor}")
     if max(height, width) / min(height, width) > 200:
         raise ValueError(f"an image's aspect ratio must be under 200 ({width} x {height})")
+    lo = min(min_pixels, max_pixels)
     h, w = round(height / factor) * factor, round(width / factor) * factor
     if h * w > max_pixels:
         beta = math.sqrt(height * width / max_pixels)
         h = max(factor, math.floor(height / beta / factor) * factor)
         w = max(factor, math.floor(width / beta / factor) * factor)
-    elif h * w < min_pixels:
-        beta = math.sqrt(min_pixels / (height * width))
+    elif h * w < lo:
+        beta = math.sqrt(lo / (height * width))
         h = math.ceil(height * beta / factor) * factor
         w = math.ceil(width * beta / factor) * factor
+    if h * w > max_pixels:
+        # Clamping the shorter side up to `factor` (or rounding up to `min_pixels`) can push the
+        # product past `max_pixels` on extreme aspect ratios: trim the longer side to fit.
+        if h >= w:
+            h = max(factor, (max_pixels // (w * factor)) * factor)
+        else:
+            w = max(factor, (max_pixels // (h * factor)) * factor)
     return h, w
 
 
@@ -331,8 +343,10 @@ def attach(model_dir: str, rnpu: str, min_pixels: int = 65536, max_pixels: Optio
         dst = os.path.join(model_dir, os.path.basename(src))
         if os.path.abspath(dst) != os.path.abspath(src):
             shutil.copyfile(src, dst)
+    hi = max_pixels or capacity * PATCH * PATCH
+    lo = min(min_pixels, hi)
     m["vision"] = {"file": name, "tables": os.path.basename(tables), "patches": capacity,
-                   "min_pixels": min_pixels, "max_pixels": max_pixels or capacity * PATCH * PATCH,
+                   "min_pixels": lo, "max_pixels": hi,
                    "patch": PATCH, "merge": MERGE, "temporal": TEMPORAL,
                    "image_token": special["<|image_pad|>"], "mean": [0.5] * 3, "std": [0.5] * 3}
     from .convert import sha256

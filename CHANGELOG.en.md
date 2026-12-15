@@ -6,6 +6,12 @@ All notable changes to RCDL are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres
 to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- **Vision language models: `smart_resize` could exceed the encoder's patch capacity on extreme aspect ratios or small encoders.** Clamping the shorter side up to 32 (or rounding up for `min_pixels`) could push `h * w` past `max_pixels` (e.g. aspect ratios > 144:1 on the default 576-patch encoder), causing `Vision.inputs` to fail; `vision.attach` also left default `min_pixels` above `max_pixels` when `capacity < 256`. `smart_resize` now trims the longer side when needed and clamps `min_pixels` to `max_pixels`, and `attach` clamps `min_pixels` for small capacities.
+- **Vision language models: premature image cache eviction and concurrency races with >16 images or `--sequences > 1`.** `Model._images` previously evicted past 16 entries inside `chat_ids`, dropping earlier images from a single >16-image prompt or from queued `Batcher` requests before `_feed` ran, while concurrent `serve` threads mutated `_images` and lazy properties without locking. `Model` now guards shared state with an `RLock`, retains all images of a single `chat_ids` call, and reference-counts pinned images across `Batcher` queuing and concurrent `serve` requests, reclaiming unpinned entries afterward.
+
 ## [0.9.0] - 2026-12-14
 
 ### Added
