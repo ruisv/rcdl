@@ -6,7 +6,7 @@ All notable changes to RCDL are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres
 to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.10.0] - 2026-12-17
 
 ### Added
 - **LiquidAI's LFM3 models (optional, LFM Open License v1.0).** `rcdl.llm.convert` takes LFM3-1.7B and LFM3-VL-2B checkpoints, to `fp16` or `w8` (int8, with Hadamard rotations). The engine gains short convolution layers, sliding-window attention (in a ring buffer, bit for bit what a full-length cache gives), per-head output gates, sandwich norms and per-layer RoPE; the chat format `lfm3` (thinking off by default, XML tool calls). On an RK3588S at pinned clocks, `w8`: 15.3 tokens/s generating and 187 tokens/s on a 512-token prompt (llama.cpp Q8_0 on the same board: 13.2 / 85); it keeps that speed over 10 minutes of generation, where llama.cpp heats the board and drops to 9.5. `w8`'s perplexity is 0.02% lower than float32's; MMLU / C-Eval 52.2% / 43.6% (float32: 52.6% / 44.6%). **The license is not Apache-2.0:** a company with annual revenue over US$10 million needs a license from Liquid AI for commercial use; the converter copies the `LICENSE` into the model directory and writes a `NOTICE.md` of what it changed (`--source` names the checkpoint). Ready-made `w8` models are on Hugging Face: `ruisv/rcdl-lfm3` (LFM3-1.7B, LFM3-VL-2B) and `ruisv/rcdl-d1`; `scripts/fetch_models.sh lfm3-1.7b-w8` fetches and checks one. See `docs/LLM.md`.

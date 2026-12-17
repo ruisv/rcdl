@@ -4,7 +4,7 @@
 
 RCDL 的所有重要变更都记录在这里。格式遵循 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/spec/v2.0.0.html)。
 
-## [Unreleased]
+## [0.10.0] - 2026-12-17
 
 ### 新增
 - **LiquidAI 的 LFM3 模型（可选，LFM Open License v1.0）。**`rcdl.llm.convert` 认 LFM3-1.7B 与 LFM3-VL-2B 的 checkpoint，转成 `fp16` 或 `w8`（int8，带 Hadamard 旋转）。引擎加了短卷积层、滑窗注意力（环形缓冲，与全长缓存逐位相同）、每头的输出门、三明治 norm 和按层的 RoPE；对话格式 `lfm3`（思考默认关，工具调用用 XML）。RK3588S 固定频率、W8：生成 15.3 token/s，512 token 的 prompt 187 token/s（同板 llama.cpp Q8_0 是 13.2 / 85）；连续生成 10 分钟速度不降，llama.cpp 过热降频到 9.5。W8 的困惑度比 float32 低 0.02%，MMLU / C-Eval 52.2% / 43.6%（float32 52.6% / 44.6%）。**许可证不是 Apache-2.0**：年收入超过 1000 万美元的公司商用要向 Liquid AI 另取许可；转换器把 `LICENSE` 一起拷进模型目录，并写一份 `NOTICE.md` 说明改动了什么（`--source` 写明 checkpoint 的来源）。现成的 `w8` 模型在 Hugging Face：`ruisv/rcdl-lfm3`（LFM3-1.7B、LFM3-VL-2B）与 `ruisv/rcdl-d1`，`scripts/fetch_models.sh lfm3-1.7b-w8` 下载并核对。见 `docs/LLM.zh.md`。
