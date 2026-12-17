@@ -281,3 +281,216 @@ def test_fewer_key_heads_and_a_wide_residual_convert(tmp_path):
     assert head["l0.in_proj"]["shape"] == [(2 * 16 + 32) + 32 + 2 + 2, 96]  # q k (one head) v | z | a | b
     assert head["l0.conv"]["shape"] == [64, 4]
     assert m["config"]["quant"]["residual_blocks"] == [3, 32] and head["rot.o0"]["shape"] == [3, 3]
+
+
+def _tiny_lfm3(d):
+    """An LFM3-shaped checkpoint: convolution, global and sliding attention layers, sandwich norms."""
+    rng = np.random.default_rng(7)
+    H, I, V = 64, 96, 80
+    types = ["conv", "full_attention", "conv", "sliding_attention"]
+    text = {"hidden_size": H, "intermediate_size": I, "vocab_size": V, "num_hidden_layers": len(types),
+            "layer_types": types, "norm_eps": 1e-5, "tie_word_embeddings": True, "conv_L_cache": 7,
+            "conv_bias": False, "use_sandwich_norm": True, "num_attention_heads": 4, "num_key_value_heads": 2,
+            "head_dim": 16, "sliding_window": 8, "max_position_embeddings": 4096,
+            "rope_parameters": {"full_attention": {"rope_type": "default", "rope_theta": 1e6,
+                                                   "partial_rotary_factor": 0.5},
+                                "sliding_attention": {"rope_type": "default", "rope_theta": 1e4}}}
+    (d / "config.json").write_text(json.dumps({"architectures": ["Lfm3ForCausalLM"], **text}))
+    t = {"model.embed_tokens.weight": rng.standard_normal((V, H)),
+         "model.embedding_norm.weight": rng.random(H) + 0.5}
+    for i, ty in enumerate(types):
+        p = f"model.layers.{i}."
+        for n in ("operator_norm", "ffn_norm", "post_operator_norm", "post_ffn_norm"):
+            t[p + n + ".weight"] = rng.random(H) + 0.5
+        t[p + "feed_forward.w1.weight"] = rng.standard_normal((I, H))
+        t[p + "feed_forward.w3.weight"] = rng.standard_normal((I, H))
+        t[p + "feed_forward.w2.weight"] = rng.standard_normal((H, I))
+        if ty == "conv":
+            t[p + "conv.in_proj.weight"] = rng.standard_normal((3 * H, H))
+            t[p + "conv.conv.weight"] = rng.standard_normal((H, 1, 7))
+            t[p + "conv.out_proj.weight"] = rng.standard_normal((H, H))
+        else:
+            a = p + "self_attn."
+            t[a + "q_proj.weight"] = rng.standard_normal((4 * 16, H))
+            t[a + "k_proj.weight"] = rng.standard_normal((2 * 16, H))
+            t[a + "v_proj.weight"] = rng.standard_normal((2 * 16, H))
+            t[a + "gate_proj.weight"] = rng.standard_normal((4, H))
+            t[a + "o_proj.weight"] = rng.standard_normal((H, 4 * 16))
+            t[a + "q_norm.weight"] = rng.random(16) + 0.5
+            t[a + "k_norm.weight"] = rng.random(16) + 0.5
+    cv.write_safetensors(str(d / "model.safetensors"), [(k, v.astype(np.float32)) for k, v in t.items()])
+    tok = {"added_tokens": [{"id": 70, "content": "<|startoftext|>"}, {"id": 71, "content": "<|endoftext|>"},
+                            {"id": 72, "content": "<|im_end|>"}]}
+    (d / "tokenizer.json").write_text(json.dumps(tok))
+    (d / "tokenizer_config.json").write_text(json.dumps({"eos_token": "<|im_end|>", "bos_token": "<|startoftext|>"}))
+    (d / "chat_template.jinja").write_text("{{- bos_token -}}")
+    (d / "LICENSE").write_text("a license")
+    (d / "generation_config.json").write_text(json.dumps({"do_sample": True, "temperature": 0.1, "top_k": 50,
+                                                          "repetition_penalty": 1.1}))
+    return t
+
+
+def test_an_lfm3_checkpoint_converts_to_the_engine_layout(tmp_path):
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    src.mkdir()
+    t = _tiny_lfm3(src)
+    m = cv.convert(str(src), str(dst), "fp16")
+    head = _header(dst / "weights.safetensors")
+    assert m["arch"] == "lfm3_hybrid" and m["tokenizer"]["chat_dialect"] == "lfm3"
+    assert m["tokenizer"]["stop_ids"] == [72, 71] and m["tokenizer"]["bos"] == "<|startoftext|>"
+    c = m["config"]
+    assert c["layer_types"] == ["conv", "attention", "conv", "sliding_attention"]
+    assert c["sandwich_norm"] and c["conv"] == {"kernel": 7} and c["rms_eps"] == 1e-5
+    a = c["attention"]
+    assert a["head_gate"] and not a["output_gate"] and a["sliding_window"] == 8
+    # the global layers' partial RoPE keeps the whole head's progression and zeroes the tail
+    assert a["rope"]["attention"] == {"theta": 1e6, "rotary_dim": 16, "freqs": 4}
+    assert a["rope"]["sliding_attention"] == {"theta": 1e4, "rotary_dim": 16, "freqs": 8}
+    assert head["l0.in_proj"]["shape"] == [3 * 64, 64] and head["l0.conv"]["shape"] == [64, 7]
+    assert head["l1.qkv"]["shape"] == [64 + 32 + 32 + 32, 64]  # q | k | v | per-head gate, padded to 32 rows
+    assert head["l1.gate_up"]["shape"] == [2 * 96, 64] and head["l1.down"]["shape"] == [64, 96]
+    for n in ("in_norm", "sand_op", "post_norm", "sand_ffn"):
+        assert head[f"l2.{n}"]["dtype"] == "F32"
+    w = cv.SafeTensors([str(dst / "weights.safetensors")])
+    qkv = w.get("l3.qkv")
+    np.testing.assert_allclose(qkv[128:132], t["model.layers.3.self_attn.gate_proj.weight"], rtol=1e-3, atol=1e-3)
+    assert not qkv[132:].any()
+    np.testing.assert_allclose(w.get("l0.conv"), t["model.layers.0.conv.conv.weight"][:, 0, :], rtol=1e-6)
+    np.testing.assert_allclose(w.get("l2.sand_op"), t["model.layers.2.post_operator_norm.weight"], rtol=1e-6)
+    np.testing.assert_allclose(w.get("l2.post_norm"), t["model.layers.2.ffn_norm.weight"], rtol=1e-6)
+    np.testing.assert_allclose(w.get("final_norm"), t["model.embedding_norm.weight"], rtol=1e-6)
+    assert (dst / "chat_template.jinja").exists() and "chat_template.jinja" in m["files"] and "LICENSE" in m["files"]
+    assert m["generation"] == {"do_sample": True, "temperature": 0.1, "top_k": 50, "repetition_penalty": 1.1}
+
+
+@pytest.mark.parametrize("rotate", [True, False])
+def test_an_lfm3_checkpoint_converts_to_w8(tmp_path, rotate):
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    src.mkdir()
+    t = _tiny_lfm3(src)
+    m = cv.convert(str(src), str(dst), "w8", rotate)
+    head = _header(dst / "weights.safetensors")
+    q = m["config"]["quant"]
+    assert m["precision"] == "w8" and q["rotation"] == rotate and q["norms_folded"] == rotate
+    for n in ("embed", "l0.in_proj", "l0.out_proj", "l1.qkv", "l1.o_proj", "l3.gate_up", "l3.down"):
+        assert head[n]["dtype"] == "I8" and head[n + ".scale"]["dtype"] == "F32"
+    assert head["l1.qkv"]["shape"] == [64 + 32 + 32 + 32, 64]
+    w = cv.SafeTensors([str(dst / "weights.safetensors")])
+    if rotate:
+        assert q["online"] == ["conv.out_proj", "attention.o_proj", "mlp.down"]
+        assert q["down_blocks"] == [3, 32] and q["residual_blocks"] == [1, 64]
+        for n, size in (("rot.s0", 64), ("rot.s_out", 64), ("rot.s_o", 64), ("rot.s_down", 32)):
+            assert head[n]["shape"] == [size]
+        assert head["rot.o_down"]["shape"] == [3, 3] and "rot.o0" not in head
+        np.testing.assert_array_equal(w.get("l1.in_norm"), np.ones(64, np.float32))  # (folded)
+        np.testing.assert_array_equal(w.get("l1.post_norm"), np.ones(64, np.float32))
+    else:
+        assert "rot.s0" not in head and q["online"] == []
+        np.testing.assert_allclose(w.get("l1.in_norm"), t["model.layers.1.operator_norm.weight"], rtol=1e-6)
+    # the sandwich norms stay as published: they run in the original basis
+    np.testing.assert_allclose(w.get("l2.sand_ffn"), t["model.layers.2.post_ffn_norm.weight"], rtol=1e-6)
+    mm, base, meta = w.index["l3.qkv"]  # (int8: the reader converts floats only)
+    a, b = meta["data_offsets"]
+    assert not np.frombuffer(mm[base + a:base + b], dtype=np.int8).reshape(meta["shape"])[132:].any()  # padding
+
+
+def _lfm3_forward(w, ids, rotated):
+    """A numpy LFM3 over the converter's layout (float64): the real short convolution, attention without
+    the rotary turn or the window (both act inside the mixer, the same in either basis), the sandwich
+    norms; rotated, the online transforms and the stream's basis as the engine applies them."""
+    H, eps = w["final_norm"].size, 1e-5
+    rms = lambda x: x / np.sqrt((x * x).mean(-1, keepdims=True) + eps)  # noqa: E731
+    to_stream = lambda y: cv.fwht(y * w["rot.s0"], -1) / np.sqrt(H) if rotated else y  # noqa: E731
+    h = w["embed"][ids].astype(np.float64)
+    T, li = len(ids), 0
+    while f"l{li}.in_norm" in w:
+        p = f"l{li}."
+        proj = (rms(h) * w[p + "in_norm"]) @ w[p + "in_proj" if p + "in_proj" in w else p + "qkv"].T
+        if p + "conv" in w:
+            taps = w[p + "conv"]
+            bx = np.vstack([np.zeros((taps.shape[1] - 1, H)), proj[:, :H] * proj[:, 2 * H:]])
+            mix = proj[:, H:2 * H] * sum(bx[j:j + T] * taps[:, j] for j in range(taps.shape[1]))
+            s_on, out = "rot.s_out", w[p + "out_proj"]
+        else:
+            nh, kv, hd = 4, 2, 16
+            qn, kn = w[p + "q_norm"], w[p + "k_norm"]
+            qq = rms(proj[:, :nh * hd].reshape(T, nh, hd)) * qn
+            kk = rms(proj[:, nh * hd:(nh + kv) * hd].reshape(T, kv, hd)) * kn
+            vv = proj[:, (nh + kv) * hd:(nh + 2 * kv) * hd].reshape(T, kv, hd)
+            gate = 1 / (1 + np.exp(-proj[:, (nh + 2 * kv) * hd:(nh + 2 * kv) * hd + nh]))
+            mix = np.zeros((T, nh, hd))
+            for hh in range(nh):
+                s = qq[:, hh] @ kk[:, hh // (nh // kv)].T / np.sqrt(hd)
+                s = np.where(np.tril(np.ones((T, T))) > 0, s, -np.inf)
+                a = np.exp(s - s.max(1, keepdims=True))
+                mix[:, hh] = (a / a.sum(1, keepdims=True)) @ vv[:, hh // (nh // kv)] * gate[:, hh:hh + 1]
+            mix = mix.reshape(T, nh * hd)
+            s_on, out = "rot.s_o", w[p + "o_proj"]
+        if rotated:
+            mix = cv.fwht(mix * w[s_on], -1) / np.sqrt(mix.shape[1])
+        h = h + to_stream(rms(mix @ out.T) * w[p + "sand_op"])
+        gu = (rms(h) * w[p + "post_norm"]) @ w[p + "gate_up"].T
+        I = gu.shape[1] // 2
+        mid = gu[:, :I] / (1 + np.exp(-gu[:, :I])) * gu[:, I:]
+        if rotated:
+            mid = cv.kron_rotate(mid, 1, w["rot.o_down"], w["rot.s_down"])
+        h = h + to_stream(rms(mid @ w[p + "down"].T) * w[p + "sand_ffn"])
+        li += 1
+    g = w["final_norm"]
+    x = cv.fwht(cv.fwht(rms(h), -1) * g, -1) / H if rotated else rms(h) * g  # x Q^T diag(g) Q
+    return x @ w["embed"].T
+
+
+def test_the_lfm3_rotated_layout_is_an_exact_change_of_basis(tmp_path):
+    """Unquantized, the w8 layout with the rotations gives the logits of the one without (relative
+    difference <= 1e-6): the sandwich norms in the original basis, then turned into the stream's."""
+    src = tmp_path / "src"
+    src.mkdir()
+    _tiny_lfm3(src)
+    cfg = {"text_config": json.loads((src / "config.json").read_text())}
+    st = cv.SafeTensors([str(src / "model.safetensors")])
+    plain, rot = ({k: v.astype(np.float64) for k, v in cv.lfm3(st, cfg, "w8", r, quantize=False)[0]}
+                  for r in (False, True))
+    ids = np.random.default_rng(8).integers(0, 80, 12)
+    a, b = _lfm3_forward(plain, ids, False), _lfm3_forward(rot, ids, True)
+    assert np.abs(b - a).max() / np.abs(a).max() <= 1e-6
+    # and the change is not a no-op: the rotated weights differ from the plain ones
+    assert np.abs(rot["l0.in_proj"] - plain["l0.in_proj"]).max() > 0.1
+
+
+def test_lfm3_w4_takes_the_body_from_the_quantized_export(tmp_path):
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    src.mkdir()
+    _tiny_lfm3(src)
+    rng = np.random.default_rng(9)
+    rows = {"in_proj": 192, "out_proj": 64, "q_proj": 64, "k_proj": 32, "v_proj": 32, "gate_proj": 4, "o_proj": 64,
+            "w1": 96, "w3": 96, "w2": 64}
+    exp = []
+    for i, ty in enumerate(["conv", "full_attention", "conv", "sliding_attention"]):
+        kinds = (["in_proj", "out_proj"] if ty == "conv" else ["q_proj", "k_proj", "v_proj", "gate_proj", "o_proj"])
+        for k in kinds + ["w1", "w3", "w2"]:
+            K = 96 if k == "w2" else 64
+            lim = 127 if k == "gate_proj" else 7
+            exp.append((f"L{i}.{k}", rng.integers(-lim, lim + 1, (rows[k], K)).astype(np.int8)))
+            exp.append((f"L{i}.{k}.scale", rng.random(rows[k]).astype(np.float32) + 0.01))
+    cv.write_safetensors(str(tmp_path / "w4.safetensors"), exp)
+    m = cv.convert(str(src), str(dst), "w4", True, 0, str(tmp_path / "w4.safetensors"))
+    assert m["precision"] == "w4" and m["config"]["quant"]["weights"].startswith("int4")
+    head = _header(dst / "weights.safetensors")
+    e = dict(exp)
+    w = cv.SafeTensors([str(dst / "weights.safetensors")])
+
+    def i8(name):
+        mm, base, meta = w.index[name]
+        a, b = meta["data_offsets"]
+        return np.frombuffer(mm[base + a: base + b], dtype=np.int8).reshape(meta["shape"])
+    # q | k | v in int4, the head gates (int8) a layer of their own, padded to 32 rows
+    np.testing.assert_array_equal(i8("l1.qkv"), np.concatenate([e["L1.q_proj"], e["L1.k_proj"], e["L1.v_proj"]]))
+    np.testing.assert_array_equal(i8("l1.qkv_gate")[:4], e["L1.gate_proj"])
+    assert head["l1.qkv_gate"]["shape"] == [32, 64] and not i8("l1.qkv_gate")[4:].any()
+    np.testing.assert_array_equal(w.get("l1.qkv_gate.scale")[4:], np.ones(28, np.float32))
+    np.testing.assert_array_equal(i8("l0.gate_up"), np.concatenate([e["L0.w1"], e["L0.w3"]]))
+    np.testing.assert_array_equal(i8("l2.down"), e["L2.w2"])
+    assert head["embed"]["dtype"] == "I8" and head["rot.s_out"]["shape"] == [64]  # (w8, computed here)
+    with pytest.raises(ValueError, match="default seed"):
+        cv.convert(str(src), str(tmp_path / "d2"), "w4", True, 1, str(tmp_path / "w4.safetensors"))

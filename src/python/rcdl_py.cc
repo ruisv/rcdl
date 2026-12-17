@@ -24,6 +24,7 @@
 #include <initializer_list>
 #include <memory>
 #include <stdexcept>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -34,6 +35,7 @@
 #include "rcdl/llm/grammar.h"
 #include "rcdl/llm/model.h"
 #include "rcdl/llm/sampler.h"
+#include "rcdl/llm/vision.h"
 #include "rcdl/media/jpeg_codec.h"
 #include "rcdl/media/media_io.h"
 #include "rcdl/media/video_codec.h"
@@ -5826,6 +5828,28 @@ NB_MODULE(rcdl_py, m) {
       .def_rw("logit_bias", &rcdl::llm::SamplingParams::logit_bias)
       .def_rw("eos", &rcdl::llm::SamplingParams::eos,
               "The stop ids: a grammar that is a whole match may end with one of them.");
+  m.def(
+      "llm_vision_conv",
+      [](nb::ndarray<const float, nb::ndim<2>, nb::c_contig, nb::device::cpu> bx,
+         nb::ndarray<const float, nb::ndim<2>, nb::c_contig, nb::device::cpu> c,
+         nb::ndarray<const float, nb::ndim<2>, nb::c_contig, nb::device::cpu> taps, int gh, int gw) {
+        const size_t rows = bx.shape(0), C = bx.shape(1);
+        if (gh <= 0 || gw <= 0 || size_t(gh) * size_t(gw) > rows || c.shape(0) != rows || c.shape(1) != C ||
+            taps.shape(0) != 9 || taps.shape(1) != C)
+          throw std::invalid_argument("llm_vision_conv: bx and c [rows >= gh * gw, channels], taps [9, channels]");
+        float* z = new float[rows * C];
+        nb::capsule owner(z, [](void* p) noexcept { delete[] static_cast<float*>(p); });
+        {
+          nb::gil_scoped_release nogil;
+          rcdl::llm::visionGatedConv(bx.data(), c.data(), taps.data(), gh, gw, int(C), z);
+          std::fill(z + size_t(gh) * size_t(gw) * C, z + rows * C, 0.f);
+        }
+        const size_t shape[2] = {rows, C};
+        return nb::ndarray<nb::numpy, float>(z, 2, shape, owner);
+      },
+      "bx"_a, "c"_a, "taps"_a, "gh"_a, "gw"_a,
+      "LFM3-VL's gated 3 x 3 depthwise convolution over an image's gh x gw patch grid, rows in merge-block "
+      "order: c * conv(bx) for the first gh * gw rows, 0 for the rest (float32 [rows, channels]).");
   nb::class_<rcdl::llm::Model::State>(m, "LlmState", "A saved context (LlmModel.save()).")
       .def_prop_ro("position", &rcdl::llm::Model::State::position)
       .def_prop_ro("bytes", &rcdl::llm::Model::State::bytes);
@@ -5937,7 +5961,83 @@ NB_MODULE(rcdl_py, m) {
           "rows"_a, "pos3"_a, "placeholder"_a,
           "Appends positions given as input rows (an image's, [n, hidden] float32) at rotary positions pos3 "
           "([n, 3] int32) -> the logits after the last.")
+      .def(
+          "feed_mixed",
+          [](rcdl::llm::Model& x, nb::ndarray<const int32_t, nb::ndim<1>, nb::c_contig, nb::device::cpu> ids,
+             nb::ndarray<const float, nb::ndim<2>, nb::c_contig, nb::device::cpu> rows,
+             nb::ndarray<const int32_t, nb::ndim<2>, nb::c_contig, nb::device::cpu> pos3, int32_t placeholder) {
+            const int n = static_cast<int>(ids.shape(0));
+            size_t given = 0;
+            for (int i = 0; i < n; ++i) given += ids.data()[i] < 0;
+            if (rows.shape(0) != given || rows.shape(1) != static_cast<size_t>(x.info().hidden) ||
+                pos3.shape(0) != size_t(n) || pos3.shape(1) != 3)
+              throw std::invalid_argument("feed_mixed: rows [one per negative id, hidden] float32, pos3 [n, 3] int32");
+            const float* l;
+            {
+              nb::gil_scoped_release nogil;
+              l = x.feedMixed(ids.data(), n, rows.data(), pos3.data(), placeholder);
+            }
+            return ownedArray<float>(l, {static_cast<size_t>(x.info().vocab)});
+          },
+          "ids"_a, "rows"_a, "pos3"_a, "placeholder"_a,
+          "Tokens and given rows (an image's: a negative id each, in order) in one prompt, at rotary positions pos3 "
+          "([n, 3] int32) -> the logits after the last.")
       .def_prop_ro("rope_position", &rcdl::llm::Model::ropePosition)
+      .def(
+          "encode",
+          [](rcdl::llm::Model& x, nb::ndarray<const int32_t, nb::ndim<1>, nb::c_contig, nb::device::cpu> ids,
+             std::optional<nb::ndarray<const float, nb::ndim<2>, nb::c_contig, nb::device::cpu>> rows, int state,
+             std::optional<nb::ndarray<const int32_t, nb::ndim<1>, nb::c_contig, nb::device::cpu>> group,
+             nb::ndarray<const int32_t, nb::ndim<1>, nb::c_contig, nb::device::cpu> want) {
+            const int n = static_cast<int>(ids.shape(0));
+            const size_t H = static_cast<size_t>(x.info().hidden);
+            size_t images = 0;
+            for (int i = 0; i < n; ++i) images += ids.data()[i] < 0;
+            if (images && (!rows || rows->shape(0) != images || rows->shape(1) != H))
+              throw std::invalid_argument("encode: rows [one per negative id, hidden] float32");
+            if (state >= 0 && (!group || group->shape(0) != size_t(n)))
+              throw std::invalid_argument("encode: group, one number per id, with a state");
+            const size_t nw = want.shape(0);
+            float* out = new float[nw * H > 0 ? nw * H : 1];
+            nb::capsule owner(out, [](void* p) noexcept { delete[] static_cast<float*>(p); });
+            {
+              nb::gil_scoped_release nogil;
+              x.encode(ids.data(), n, rows ? rows->data() : nullptr, state, group ? group->data() : nullptr,
+                       want.data(), static_cast<int>(nw), out);
+            }
+            const size_t shape[2] = {nw, H};
+            return nb::ndarray<nb::numpy, float>(out, 2, shape, owner);
+          },
+          "ids"_a, "rows"_a = nb::none(), "state"_a = -1, "group"_a = nb::none(), "want"_a,
+          "A whole sequence at once, each layer over all of it (d1): token ids, a negative one for each image row "
+          "of rows ([n, hidden] float32); state -1: causal, else d1's set mask on the global attention layers "
+          "(group: -1 in the state, each question's number after it). Returns the final norm's output at the "
+          "positions want (float32 [len(want), hidden]). Empties the context.")
+      .def(
+          "last_hidden",
+          [](const rcdl::llm::Model& x) {
+            const auto& h = x.lastHidden();
+            return ownedArray<float>(h.data(), {h.size()});
+          },
+          "The final norm's output after the last position fed (float32 [hidden]; empty before any).")
+      .def(
+          "token_logits",
+          [](const rcdl::llm::Model& x, nb::ndarray<const float, nb::ndim<2>, nb::c_contig, nb::device::cpu> hidden,
+             nb::ndarray<const int32_t, nb::ndim<1>, nb::c_contig, nb::device::cpu> tokens) {
+            if (hidden.shape(1) != static_cast<size_t>(x.info().hidden))
+              throw std::invalid_argument("token_logits: hidden [n, hidden] float32");
+            const size_t n = hidden.shape(0), k = tokens.shape(0);
+            float* out = new float[n * k > 0 ? n * k : 1];
+            nb::capsule owner(out, [](void* p) noexcept { delete[] static_cast<float*>(p); });
+            {
+              nb::gil_scoped_release nogil;
+              x.tokenLogits(hidden.data(), static_cast<int>(n), tokens.data(), static_cast<int>(k), out);
+            }
+            const size_t shape[2] = {n, k};
+            return nb::ndarray<nb::numpy, float>(out, 2, shape, owner);
+          },
+          "hidden"_a, "tokens"_a,
+          "The vocabulary head's logits of these tokens for rows of encode()'s output (float32 [n, len(tokens)]).")
       .def(
           "feed_all",
           [](rcdl::llm::Model& x, const std::vector<int32_t>& ids) {

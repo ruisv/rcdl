@@ -6,12 +6,15 @@ transformers sets it up. Pure Python: runs anywhere jinja2 is installed.
 """
 import importlib.util
 import json
+import os
 import pathlib
 import sys
 
 import pytest
 
 jinja2 = pytest.importorskip("jinja2")
+import jinja2.ext  # noqa: E402
+import jinja2.nodes  # noqa: E402
 from jinja2.sandbox import ImmutableSandboxedEnvironment  # noqa: E402
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -123,3 +126,134 @@ def test_thinking_is_split_out_of_the_reply():
 def test_a_reply_without_thinking_is_all_content():
     m = cf.ChatFormat(dialect="qwen3.5").parse_reply("Paris.")
     assert m["content"] == "Paris." and "reasoning_content" not in m
+
+
+# ── LFM3 ──────────────────────────────────────────────────────────────────────────────
+# The template belongs to the model (its own license): read from the converted model directory
+# (RCDL_LLM_LFM3) or the checkpoint's template file (RCDL_LFM3_TEMPLATE); skipped without either.
+def _lfm3_template():
+    path = os.environ.get("RCDL_LFM3_TEMPLATE") or (
+        os.path.join(os.environ["RCDL_LLM_LFM3"], "chat_template.jinja") if os.environ.get("RCDL_LLM_LFM3") else "")
+    if not path or not os.path.isfile(path):
+        pytest.skip("no LFM3 chat template: set RCDL_LLM_LFM3 to a converted LFM3 model directory")
+    return pathlib.Path(path).read_text(encoding="utf-8")
+
+
+class _Generation(jinja2.ext.Extension):
+    """transformers' {% generation %}...{% endgeneration %} block, rendered as its body."""
+    tags = {"generation"}
+
+    def parse(self, parser):
+        lineno = next(parser.stream).lineno
+        body = parser.parse_statements(("name:endgeneration",), drop_needle=True)
+        return jinja2.nodes.CallBlock(self.call_method("_body"), [], [], body).set_lineno(lineno)
+
+    def _body(self, caller):
+        return caller()
+
+
+def _lfm3_env():
+    env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True,
+                                        extensions=["jinja2.ext.loopcontrols", _Generation])
+    env.filters["tojson"] = ENV.filters["tojson"]
+    env.globals["raise_exception"] = ENV.globals["raise_exception"]
+    return env
+
+
+def _args_as_objects(messages):
+    """The template wants tool-call arguments as objects; OpenAI clients send JSON strings."""
+    out = json.loads(json.dumps(messages))
+    for m in out:
+        for tc in m.get("tool_calls") or []:
+            fn = tc.get("function", tc)
+            if isinstance(fn.get("arguments"), str):
+                fn["arguments"] = json.loads(fn["arguments"]) if fn["arguments"].strip() else {}
+    return out
+
+
+SEARCH = {"type": "function", "function": {"name": "search_docs", "description": "Search the manuals.",
+                                           "parameters": {"type": "object", "properties": {"q": {"type": "string"}}},
+                                           "defer_loading": True}}
+LFM3_CASES = dict(CASES)
+LFM3_CASES.update({
+    "reasoning_content after the last question": (
+        [{"role": "user", "content": "2+2?"},
+         {"role": "assistant", "content": "4", "reasoning_content": "Two and two."}], None),
+    "reasoning_content before it": (
+        [{"role": "user", "content": "2+2?"}, {"role": "assistant", "content": "4", "reasoning_content": "Two and two."},
+         {"role": "user", "content": "3+3?"}], None),
+    "reasoning_content null": ([{"role": "user", "content": "Hi"},
+                                {"role": "assistant", "content": "Hello", "reasoning_content": None}], None),
+    "text parts": ([{"role": "user", "content": [{"type": "text", "text": "Part one, "},
+                                                  {"type": "text", "text": "part two."}]}], None),
+    "content before a call": (
+        [{"role": "user", "content": "Weather?"},
+         {"role": "assistant", "content": "Let me check.", "tool_calls": [
+             {"id": "a", "type": "function", "function": {"name": "get_weather", "arguments": "{\"city\": \"Oslo\"}"}}]},
+         {"role": "tool", "tool_call_id": "a", "content": "-3 C"}], [WEATHER]),
+    "arguments of every kind": (
+        [{"role": "user", "content": "Plan it."},
+         {"role": "assistant", "content": None, "tool_calls": [
+             {"type": "function", "function": {"name": "get_weather", "arguments": {
+                 "city": "Rome", "days": 3, "metric": False, "ratio": 0.25, "none": None, "list": [1, "a"],
+                 "obj": {"k": "v"}}}}]}], [WEATHER]),
+    "one call's results merged": (
+        [{"role": "user", "content": "Time?"},
+         {"role": "assistant", "content": "", "tool_calls": [
+             {"id": "t", "type": "function", "function": {"name": "now", "arguments": {}}}]},
+         {"role": "tool", "tool_call_id": "t", "content": "12:00"},
+         {"role": "tool", "tool_call_id": "t", "content": "UTC"}], [CLOCK]),
+    "tool result as parts": (
+        [{"role": "user", "content": "Time?"},
+         {"role": "assistant", "content": "", "tool_calls": [
+             {"id": "t", "type": "function", "function": {"name": "now", "arguments": {}}}]},
+         {"role": "tool", "tool_call_id": "t", "content": [{"type": "text", "text": "12:00"},
+                                                           {"type": "text", "text": "UTC"}]}], [CLOCK]),
+    "tool result as an object": (
+        [{"role": "user", "content": "Time?"},
+         {"role": "assistant", "content": "", "tool_calls": [
+             {"type": "function", "function": {"name": "now", "arguments": {}}}]},
+         {"role": "tool", "content": {"time": "12:00", "zone": "UTC"}}], [CLOCK]),
+    "deferred tools": (
+        [{"role": "user", "content": "How do I reset it?"},
+         {"role": "assistant", "content": "", "tool_calls": [
+             {"id": "s", "type": "function", "function": {"name": "now", "arguments": {}}}]},
+         {"role": "tool", "tool_call_id": "s", "content": [{"type": "tool_reference", "name": "search_docs"}]}],
+        [CLOCK, SEARCH]),
+    "a later turn after tools": (
+        [{"role": "system", "content": "运维助手。"}, {"role": "user", "content": "现在几点？"},
+         {"role": "assistant", "content": "", "tool_calls": [
+             {"id": "n", "type": "function", "function": {"name": "now", "arguments": "{}"}}]},
+         {"role": "tool", "tool_call_id": "n", "content": "08:30"},
+         {"role": "assistant", "content": "现在是 8:30。", "reasoning_content": "工具说 08:30。"},
+         {"role": "user", "content": "谢谢！"}], [CLOCK]),
+})
+
+
+@pytest.mark.parametrize("thinking", [False, True])
+@pytest.mark.parametrize("case", list(LFM3_CASES))
+def test_lfm3_rendering_matches_the_template(case, thinking):
+    template = _lfm3_env().from_string(_lfm3_template())
+    messages, tools = LFM3_CASES[case]
+    kw = {"messages": _args_as_objects(messages), "add_generation_prompt": True, "enable_thinking": thinking,
+          "bos_token": "<|startoftext|>"}
+    if tools is not None:
+        kw["tools"] = tools
+    try:
+        want = template.render(**kw)
+    except jinja2.exceptions.TemplateError:
+        with pytest.raises(cf.ChatError):
+            cf.ChatFormat(dialect="lfm3").render(messages, tools=tools, enable_thinking=thinking)
+        return
+    history, opener = cf.ChatFormat(dialect="lfm3").render(messages, tools=tools, enable_thinking=thinking)
+    assert history + opener == want
+
+
+def test_lfm3_replies_split_thinking_and_parse_calls():
+    fmt = cf.ChatFormat(dialect="lfm3")
+    m = fmt.parse_reply("Two plus two.</think>4", enable_thinking=True)  # the prompt opened the block
+    assert m["reasoning_content"] == "Two plus two." and m["content"] == "4"
+    m = fmt.parse_reply("<tool_call>\n<function=get_weather>\n<parameter=city>\n北京\n</parameter>\n"
+                        "</function>\n</tool_call>", tools=[WEATHER])
+    assert m["content"] is None and m["tool_calls"][0]["function"]["name"] == "get_weather"
+    assert json.loads(m["tool_calls"][0]["function"]["arguments"]) == {"city": "北京"}

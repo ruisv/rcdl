@@ -4,8 +4,9 @@
 // `python -m rcdl.llm.convert` from a Hugging Face checkpoint (model.json,
 // weights.safetensors and the tokenizer files). Every linear layer runs on
 // the NPU, on all three cores; the recurrent and attention parts, the norms
-// and the residual stream run on the CPU in float32. The first family is
-// Qwen3.5's hybrid of Gated DeltaNet and gated attention layers.
+// and the residual stream run on the CPU in float32. The families: Qwen3.5's
+// hybrid of Gated DeltaNet and gated attention layers, dense Qwen3, and
+// LFM3's short convolution, sliding-window and global attention layers.
 //
 // The model works on token ids: tokenizing and the chat template are the
 // caller's (the Python package rcdl.llm does both).
@@ -106,7 +107,7 @@ struct Timing {
   int decode_tokens = 0, prefill_tokens = 0;
   double decode_ms = 0, prefill_ms = 0;  // wall time inside feed() / feedAll()
   double npu_ms = 0;                     // NPU submissions (wall, blocking)
-  double gdn_ms = 0, attention_ms = 0;   // CPU heads
+  double gdn_ms = 0, attention_ms = 0;   // CPU heads (gdn_ms: the Gated DeltaNet's, or the short convolution's)
   double io_ms = 0;  // NPU inputs and outputs: conversion, quantization, cache maintenance
   double front_ms = 0;  // waiting for the front board's rows of single blocks (LoadOptions::front)
   int npu_submissions = 0;
@@ -165,9 +166,36 @@ class Model {
   /// the draft layer sees at these positions). Returns the logits after the
   /// last row.
   const float* feedEmbeddings(const float* rows, const int32_t* pos3, int n, int32_t placeholder);
+  /// Tokens and given rows in one prompt: ids[i] < 0 takes the next row of
+  /// `rows` (as feedEmbeddings() takes them), the others their token; every
+  /// position at its rotary position pos3 ([n][3]). The same as feeding the
+  /// runs one call each, in fewer blocks. Returns the logits after the last.
+  const float* feedMixed(const int32_t* ids, int n, const float* rows, const int32_t* pos3, int32_t placeholder);
   /// The rotary position the next token takes (its index, unless an image
   /// came before it).
   int ropePosition() const;
+
+  /// A whole sequence at once, each layer over all of it before the next
+  /// (d1's one-pass decisions): `n` token ids, each negative one standing for
+  /// the next row of `rows` (an image's, [hidden] floats in the checkpoint's
+  /// own basis). `state` -1: causal attention, feed()'s arithmetic. Else d1's
+  /// "set" mask on the global attention layers: the positions before `state`
+  /// see every position, a later one the state's and those of its own
+  /// question (`group`: one number per position, -1 in the state, each
+  /// question's positions in one run); convolution and sliding-window layers
+  /// stay causal. Writes the final norm's output (the head's input, in the
+  /// residual rotation's basis on a rotated w8 model) at the positions
+  /// want[0..n_want) to out ([n_want][hidden]). Empties the context, before
+  /// and after.
+  void encode(const int32_t* ids, int n, const float* rows, int state, const int32_t* group,
+              const int32_t* want, int n_want, float* out);
+  /// The vocabulary head's logits of `tokens` for `n` rows of encode()'s
+  /// output, out [n][n_tokens]: each token's row of the head (the embedding
+  /// table) dotted with each row, in float32.
+  void tokenLogits(const float* hidden, int n, const int32_t* tokens, int n_tokens, float* out) const;
+  /// The final norm's output (the head's input, as encode() gives it) after the
+  /// last position feed() took; empty before any.
+  const std::vector<float>& lastHidden() const;
 
   /// Speculative decoding with the model's multi-token-prediction layer
   /// (info().speculative). `cur` is the token sampled after the context, not

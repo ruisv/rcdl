@@ -13,6 +13,11 @@ their tool syntax:
   * ``qwen3.5``         XML tool calls, the system prompt after the tool instructions, every
                         message stripped, and a think block on every assistant turn after
                         the last question.
+  * ``lfm3``            (LiquidAI LFM3) a BOS first, the tools as bare function objects in the
+                        system prompt, XML tool calls, tool results under their own ``tool`` role
+                        (consecutive results of one call merged), deferred tools, the thinking of
+                        earlier turns dropped, and a generation prompt that opens the think block
+                        (``<think>``) or closes it at once (``<think></think>``).
 
 The first three call tools in the Hermes format (``<tool_call>{json}</tool_call>``).
 Without a dialect a model gets plain ChatML: no tools, no reasoning split. No Jinja at
@@ -30,7 +35,9 @@ from typing import Optional
 IM_START, IM_END = "<|im_start|>", "<|im_end|>"
 THINK_OPEN, THINK_CLOSE = "<think>", "</think>"
 TOOL_OPEN, TOOL_CLOSE = "<tool_call>", "</tool_call>"
-DIALECTS = ("qwen2.5", "qwen3", "qwen3-instruct", "qwen3.5")
+DIALECTS = ("qwen2.5", "qwen3", "qwen3-instruct", "qwen3.5", "lfm3")
+LFM_BOS = "<|startoftext|>"
+_VISION = {"image": "<|vision_start|><|image|><|vision_end|>", "video": "<|vision_start|><|video|><|vision_end|>"}
 _CLOSED_THINK = "<think>\n\n</think>\n\n"
 
 _HERMES_HEAD = ("# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
@@ -128,17 +135,19 @@ class ChatFormat:
     @property
     def tool_format(self) -> str:
         """"hermes", "xml", or "" when this model has no tool-calling format."""
-        return "xml" if self.dialect == "qwen3.5" else ("hermes" if self.dialect else "")
+        return "xml" if self.dialect in ("qwen3.5", "lfm3") else ("hermes" if self.dialect else "")
 
     @property
     def thinks(self) -> bool:
         """Whether replies may carry a <think> block to split into reasoning_content."""
-        return self.dialect in ("qwen3", "qwen3.5")
+        return self.dialect in ("qwen3", "qwen3.5", "lfm3")
 
     def opener(self, enable_thinking: bool) -> str:
         """The generation prompt: the assistant marker plus the template's think tail."""
         if self.dialect == "qwen3.5":          # the template's own, whatever the manifest says
             tail = "<think>\n" if enable_thinking else _CLOSED_THINK
+        elif self.dialect == "lfm3":
+            tail = THINK_OPEN if enable_thinking else THINK_OPEN + THINK_CLOSE
         else:
             tail = self.think_on if enable_thinking else self.think_off
         return IM_START + "assistant\n" + tail
@@ -153,6 +162,10 @@ class ChatFormat:
         for m in messages:
             if not isinstance(m, dict) or m.get("role") not in ("system", "user", "assistant", "tool"):
                 raise ChatError("each message needs a role of system, user, assistant or tool")
+        if self.dialect == "lfm3":            # (its template takes content parts itself)
+            if tools and not (isinstance(tools, list) and all(isinstance(t, dict) for t in tools)):
+                raise ChatError("tools must be an array of objects")
+            return self._render_lfm3(messages, tools), self.opener(enable_thinking)
         # Content as one string up front, as an inference server hands it to a template: the templates
         # test `content is string`, and a text-parts array would otherwise render empty.
         messages = [dict(m, content=_text(m.get("content"))) for m in messages]
@@ -309,6 +322,79 @@ class ChatFormat:
                     out.append(IM_END + "\n")
         return "".join(out)
 
+    def _render_lfm3(self, messages: list, tools: Optional[list]) -> str:
+        """LFM3's template (see the module docstring), message by message."""
+        out = [LFM_BOS]
+        sys_prompt = ""
+        if messages[0]["role"] == "system":
+            if messages[0].get("content"):
+                sys_prompt = _lfm_content(messages[0]["content"])
+            messages = messages[1:]
+        else:
+            sys_prompt = self.system or ""
+        tools = tools or []
+        lines = [_lfm_tool_json(_fn(t)) for t in tools if not _deferred(t)]
+        if lines:
+            sys_prompt += ("\n\n" if sys_prompt else "") + "<tools>\n" + "\n".join(lines) + "\n</tools>"
+        if sys_prompt:
+            out.append(IM_START + "system\n" + sys_prompt + IM_END + "\n")
+        last_user = max((i for i, m in enumerate(messages) if m["role"] == "user"), default=-1)
+        pending: list = []
+        n = len(messages)
+        for i, m in enumerate(messages):
+            role = m["role"]
+            nxt = messages[i + 1] if i + 1 < n else None
+            merge = (role == "tool" and not m.get("additional_tools") and nxt is not None and nxt["role"] == "tool"
+                     and not nxt.get("additional_tools") and m.get("tool_call_id")
+                     and nxt.get("tool_call_id") == m.get("tool_call_id"))
+            items: list = []
+            if role == "tool" and not m.get("additional_tools"):
+                c = m.get("content")
+                if isinstance(c, str):
+                    items = [{"type": "text", "text": c}] if c else []
+                elif isinstance(c, dict):
+                    items = [c]
+                elif isinstance(c, (list, tuple)):
+                    items = list(c)
+                elif c is not None:
+                    items = [c]
+            if merge:
+                pending += items
+                continue
+            out.append(IM_START + role + "\n")
+            if role == "assistant":
+                keep = i > last_user
+                raw = m.get("content")
+                thinking = next((m[k] for k in ("thinking", "reasoning", "reasoning_content") if k in m), _UNSET)
+                if thinking is not _UNSET and keep:
+                    out.append(THINK_OPEN + (thinking or "") + THINK_CLOSE)
+                elif keep and THINK_CLOSE not in (raw if isinstance(raw, str) else ""):
+                    out.append(THINK_OPEN + THINK_CLOSE)
+                content = _lfm_content(raw) if raw else ""
+                if not keep:
+                    if THINK_CLOSE in content:
+                        content = content.split(THINK_CLOSE)[-1].strip()
+                    content = THINK_OPEN + THINK_CLOSE + content
+                out.append(content)
+                for j, (name, args) in enumerate(_calls(m)):
+                    out.append(("\n\n" if j else "") + "<tool_call>\n<function=" + name + ">\n")
+                    for k, v in args.items():
+                        out.append("<parameter=" + k + ">\n" + _lfm_value(v) + "\n</parameter>\n")
+                    out.append("</function>\n</tool_call>")
+            elif role == "tool":
+                if m.get("additional_tools"):
+                    out.append(_lfm_additional(m))
+                elif pending:
+                    out.append(_lfm_tool_response(pending + items, tools))
+                    pending = []
+                else:
+                    c = m.get("content")
+                    out.append(_lfm_tool_response("" if c is None else c, tools))
+            elif m.get("content"):
+                out.append(_lfm_content(m["content"]))
+            out.append(IM_END + "\n")
+        return "".join(out)
+
     # ── replies ───────────────────────────────────────────────────────────────────────
     def reply_stream(self, *, enable_thinking: bool = False,
                      tools: Optional[list] = None) -> "ReplyStream":
@@ -332,6 +418,116 @@ class ChatFormat:
             if not content.strip():
                 msg["content"] = None
         return msg
+
+
+# ── LFM3's template, piece by piece ───────────────────────────────────────────────────────
+_UNSET = object()
+
+
+def _lfm_content(c) -> str:
+    """The template's parse_content: text as is, image / video parts as their markers, any other
+    object as JSON."""
+    if isinstance(c, str):
+        return c
+    if isinstance(c, dict):
+        kind = c.get("type")
+        if kind in _VISION:
+            return _VISION[kind]
+        if kind == "text":
+            return str(c.get("text") or "")
+        return _tojson(c)
+    if isinstance(c, (list, tuple)):
+        return "".join(x if isinstance(x, str) else _lfm_content(x) if isinstance(x, dict) and x.get("type") in
+                       (*_VISION, "text") else _tojson(x) for x in c)
+    return "" if c is None else _tojson(c)
+
+
+def _fn(tool: dict) -> dict:
+    return tool["function"] if isinstance(tool.get("function"), dict) else tool
+
+
+def _deferred(tool: dict) -> bool:
+    return bool(_fn(tool).get("defer_loading") or tool.get("defer_loading"))
+
+
+def _lfm_tool_json(fn: dict) -> str:
+    """The template's tool_to_json: the function's keys in order, defer_loading left out."""
+    return "{" + ", ".join(_tojson(k) + ": " + _tojson(v) for k, v in fn.items() if k != "defer_loading") + "}"
+
+
+def _lfm_value(v) -> str:
+    """A tool call argument as the template renders it."""
+    if isinstance(v, str):
+        return v
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if v is None:
+        return "null"
+    if isinstance(v, (dict, list, tuple)):
+        return _tojson(v)
+    return str(v)
+
+
+def _lfm_referenced(name, tools: list) -> str:
+    found = None
+    for t in tools:
+        if _fn(t).get("name") == name:
+            found = _fn(t)
+    if found is None:
+        raise ChatError(f"tool reference {name!r} is not among the tools: every tool a tool_reference "
+                        "names must be in `tools` on every request")
+    return _lfm_tool_json(found)
+
+
+def _lfm_tools_block(tl) -> str:
+    if isinstance(tl, str):
+        return tl
+    if isinstance(tl, dict):
+        return _lfm_tool_json(tl)
+    return "\n".join(_lfm_tool_json(t) for t in tl)
+
+
+def _lfm_tool_response(content, tools: list) -> str:
+    """The template's render_tool_response: a tool's result (or the merged results of one call)."""
+    if isinstance(content, str) and "<tool_response>" in content:
+        return content
+    out = ["<tool_response>\n"]
+    if isinstance(content, str):
+        out.append(content)
+    elif isinstance(content, dict):
+        out.append(_lfm_content(content))
+    elif isinstance(content, (list, tuple)):
+        ref = [isinstance(x, dict) and x.get("type") == "tool_reference" for x in content]
+        for j, item in enumerate(content):
+            if j:
+                out.append("\n")
+            if ref[j]:
+                if j == 0 or not ref[j - 1]:
+                    out.append("<additional_tools>\n")
+                out.append(_lfm_referenced(item.get("name"), tools))
+                if j == len(content) - 1 or not ref[j + 1]:
+                    out.append("\n</additional_tools>")
+            elif isinstance(item, dict) and isinstance(item.get("result"), dict) and "tools" in item["result"]:
+                out.append("<additional_tools>\n" + _lfm_tools_block(item["result"]["tools"]) + "\n</additional_tools>")
+            else:
+                out.append(_lfm_content(item))
+    elif content is not None:
+        out.append(_tojson(content))
+    out.append("\n</tool_response>")
+    return "".join(out)
+
+
+def _lfm_additional(m: dict) -> str:
+    """A tool message that hands the model more tools (its additional_tools, or its content)."""
+    at = m["additional_tools"]
+    src = at if isinstance(at, (dict, list, tuple)) else m.get("content")
+    if isinstance(src, str) and "<tool_response>" in src:
+        return src
+    if isinstance(src, str) and "<additional_tools>" in src:
+        return "<tool_response>\n" + src + "\n</tool_response>"
+    if src:
+        return "<tool_response>\n<additional_tools>\n" + _lfm_tools_block(src) + "\n</additional_tools>\n</tool_response>"
+    return ""
 
 
 def _hold(buf: str, tag: str) -> int:
@@ -368,7 +564,8 @@ class ReplyStream:
         self.saw_reasoning = False
         self._buf = ""
         self._tool = ""                       # held tool-call text
-        if fmt.thinks and fmt.opener(enable_thinking).endswith(THINK_OPEN + "\n"):
+        opener = fmt.opener(enable_thinking)
+        if fmt.thinks and (opener.endswith(THINK_OPEN + "\n") or opener.endswith(THINK_OPEN)):
             self._mode = "reasoning"          # the prompt opened the block
             self.saw_reasoning = True
         elif fmt.thinks:

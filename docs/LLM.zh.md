@@ -4,7 +4,8 @@
 
 RCDL 用自研 NPU 栈在 RK3588 的 NPU 上运行大语言模型，不需要 librknnrt，也不需要 rkllm。模型是 **Qwen3.5-0.8B**，提供下载即用的
 `w8`（在 NPU 上以 int8 运行）。它能用中文、英文等语言对话，能看**图像**，能调用**工具**，也能先思考再回答。它还用自带的多 token
-预测层起草 token，让回复更快：在 RK3588S 上每秒 38 个 token。
+预测层起草 token，让回复更快：在 RK3588S 上每秒 38 个 token。RCDL 还能运行 LiquidAI 的 LFM3-1.7B、LFM3-VL-2B 和决策模型
+d1-2B，它们有自己的许可证（[见下文](#liquidai-的-lfm3-模型与-d1)）。
 
 - [快速上手](#快速上手)
 - [Python](#python)：[多轮对话](#多轮对话)、[流式输出](#流式输出)、[采样](#采样)、[思考模式](#思考模式)、[工具调用](#工具调用)、
@@ -13,6 +14,8 @@ RCDL 用自研 NPU 栈在 RK3588 的 NPU 上运行大语言模型，不需要 li
 - [接入语音助手](#接入语音助手)
 - [C++ 与命令行工具](#c-与命令行工具)
 - [与视觉模型共用 NPU](#与视觉模型共用-npu)
+- [LiquidAI 的 LFM3 模型与 d1](#liquidai-的-lfm3-模型与-d1)：[制作模型](#制作模型)、[LFM3](#lfm3-17b-与-lfm3-vl-2b)、
+  [用 d1 做决策](#用-d1-做决策)
 - [常见问题](#常见问题)
 - [工作原理](#工作原理)
 - [自己制作模型](#自己制作模型)
@@ -710,6 +713,155 @@ WantedBy=multi-user.target
 
 如果功耗比生成速度更重要，就不要动调频策略，把两块板用在不受它影响的地方：长 prompt 无论如何都读得快一倍。
 或者每块板各跑完整模型、前面放分发服务：一块板生成时一直在忙，不需要这些设置。
+
+## LiquidAI 的 LFM3 模型与 d1
+
+除了 Qwen3.5，RCDL 还能运行 LiquidAI 的三个模型，作为可选：
+
+| 模型 | 能做什么 | `w8` 的大小 |
+|---|---|---:|
+| **LFM3-1.7B** | 对话、思考、调用工具 | 1.7 GB |
+| **LFM3-VL-2B** | 同上，还能看图 | 1.7 GB，另有 0.4 GB 的视觉编码器 |
+| **d1-2B** | 一次前向回答关于一个状态（文本、JSON 或图片）的具名问题：概率、从状态里读出的值、框 | 1.7 GB，另有 0.4 GB 的视觉编码器 |
+
+> **许可证。**这些模型用的是 **LFM Open License v1.0**，不是 Apache-2.0。它只允许年收入不超过 1000 万美元的公司（连同它控制的、
+> 控制它的、与它同受控制的公司一起算）商用；超过这个门槛，商用要找 Liquid AI 另取许可。非营利组织可以把它们用于研究和其它
+> 非商业用途。转换后的模型是这些权重的衍生作品，沿用它们的许可证：转换器会把 `LICENSE` 拷进模型目录。RCDL 自己的代码仍是
+> Apache-2.0。
+
+### 制作模型
+
+和 Qwen3.5 一样，从 Hugging Face 的 checkpoint 转换（`LiquidAI/LFM3-1.7B`、`LiquidAI/LFM3-VL-2B`、`LiquidAI/d1-2B`）：
+
+```bash
+python -m rcdl.llm.convert LFM3-1.7B lfm3-1.7b-w8 --precision w8   # 在板上约 8 分钟
+python -m rcdl.llm.convert d1-2B d1-2b-w8 --precision w8
+```
+
+- **内存：**转成 `w8` 约需 5.5 GB。
+- **随模型一起的文件：**对话模板和 `LICENSE`；d1 还有它的 `calibration.json`（概率要经过的校准表），它的提示设置记在
+  `model.json` 里。
+- **`fp16`：**它的权重（3.5 GB）放不进一个 NPU 地址空间。加载时传 `address_space_split=12`，从第 12 层起放进第二个地址空间。
+
+**视觉编码器**（LFM3-VL-2B 与 d1-2B 各有一个：d1 的经过了进一步训练）在装有 torch 的 PC 上导出（不需要 transformers），用本仓库的
+NPU 编译器编译，再挂到模型上：
+
+```bash
+python -m rcdl.llm.vision export-lfm3 LFM3-VL-2B out/ --image photo.jpg --patches 576
+for f in out/vision_576_p?.onnx; do
+  PYTHONPATH=scripts python -m rnpu $f ${f%.onnx}.rnpu --precision fp16 --sample ${f%.onnx}_sample.npz
+done
+python -m rcdl.llm.vision attach lfm3-vl-2b-w8 out/vision_576_p0.rnpu
+```
+
+- **为什么是九个文件：**编码器里有在图像 patch 网格上做的 3 × 3 卷积，网格的形状随图片变。编码器分成九段在 NPU 上跑，
+  段与段之间的卷积在 CPU 上做，所以一份编译件能处理 patch 数以内任何形状的图。
+- **`--image`：**一张照片。编译器按这张照片在编码器里产生的数值设定 float16 的范围。
+- **d1 的：**导出时用 `--patches 640`，挂接时加 `--max-pixels 147456`。d1 先把图片缩到 147,456 像素以内，再把边长取整到
+  32 的倍数，可能超过 576 个 patch（3:2 的照片是 600 个）。
+- **更大的预算：**`--patches 2304`（d1 用 `--patches 2560`，挂接时 `--max-pixels 589824`）能读最多 589,824 像素的图，
+  每张图约 2.1 s，而不是 0.4 s。
+
+### LFM3-1.7B 与 LFM3-VL-2B
+
+用法与 Qwen3.5 相同：`rcdl.llm.load`、`chat`、流式输出、工具、图像和服务：
+
+```python
+m = rcdl.llm.load("lfm3-vl-2b-w8")
+print(m.chat([{"role": "user", "content": [
+    {"type": "image", "image": "photo.jpg"},
+    {"type": "text", "text": "描述这张图片。"}]}], max_new_tokens=128))
+```
+
+- **思考默认关闭**，传 `enable_thinking=True` 才打开，与 RCDL 的其它模型一样。（模型自带的对话模板默认是打开的。）
+- **采样：**RCDL 默认 greedy。LiquidAI 建议 temperature 0.1、top_k 50、repetition_penalty 1.1，`model.json` 的 `generation`
+  里有记录。
+- **工具**用与 Qwen3.5 相同的 XML 格式。
+- **图像：**最多 147,456 像素，一张图占 64 到 144 个 token。LiquidAI 的模型卡不建议用 LFM3-VL-2B 做长的多轮对话。
+- **没有草稿模型：**LFM3 没有多 token 预测层，回复逐个 token 生成。
+
+### 用 d1 做决策
+
+d1 一次前向就回答关于一个状态的具名问题，不生成文字：
+
+```python
+from rcdl.llm import load
+from rcdl.llm.d1 import Decider
+
+d1 = Decider(load("d1-2b-w8", max_context=8192))
+out = d1.decide("I was charged twice and my parcel never arrived. Please refund one charge.", {
+    "refund": {"type": "noul", "instructions": "Is the customer asking for a refund?"},
+    "team": {"type": "choice", "instructions": "Which team should handle this?",
+             "criteria": {"billing": "Charges, refunds, invoices", "shipping": "Delivery and parcels"}},
+    "urgency": {"type": "score", "instructions": "How urgent is this ticket?",
+                "criteria": ["low", "medium", "high"]},
+})
+a = out["answers"]
+print(a["refund"]["noul"], a["team"]["choice"], a["urgency"]["score"])   # 0.997 billing 1.0
+```
+
+| `type` | 问题 | 答案 |
+|---|---|---|
+| `noul` | 是或否 | `noul`：P(是) |
+| `choice` | `criteria` 列出的选项之一（`{名字: 描述}`） | `choice`、`confidence`、`probabilities` |
+| `choice` 加 `"multiple": true` | 任意几个选项 | `choices`、`probabilities`（每个选项各自的 P(是)） |
+| `score` | 2 到 10 个有序等级之一，从低到高 | `score`（中位数等级）、`confidence`、`probabilities`、`legend` |
+| `text`、`number`、`date` | 从状态里读出的值 | 值（数字带 `unit`，日期是 ISO 8601）、`span`、`found` |
+| `number` 加 `range`（和 `step`） | 一个估计值 | `number`（中位数）、`interval`（第 10 与第 90 百分位） |
+| `box`、`boxes`（`max`） | 图片里的一个物体，或所有同类物体（最多 16 个） | `box`（`top`、`bottom`、`left`、`right`，图片的比例）、`found`、`confidence`；或 `boxes` 与 `count` |
+
+- **状态：**字符串、任意 JSON 值，或只有图片时传 `None`。
+- **图片：**`media=["photo.jpg"]`（路径、PIL 图像或 RGB 数组），放在状态的开头。`box` 与 `boxes` 问题要求正好一张图片。
+- **一遍最多 16 个问题：**问题放在状态之后一起读；更多的问题要再过一遍状态。`Decider(model, set_size=...)` 可改组的大小。
+- **答案**的形式与 LiquidAI 自己的 `system_one` 相同，概率经过模型的 `calibration.json` 校准。`decide(..., score_readout="mean")`
+  给出 score 的期望等级，而不是中位数。
+- **问题写错**时抛出 `rcdl.llm.d1.DecisionError`，指出是哪个问题、要改什么。
+
+### 精度
+
+同样的输入，对照 Hugging Face 的 float32 模型：
+
+- **LFM3-1.7B `w8`：**困惑度（WikiText-2，32 × 512）比 float32 低 0.02%，top-1 一致 97.8%。MMLU 52.2%、C-Eval 43.6%（各 500 题；
+  float32 是 52.6% 与 44.6%）。20 次工具调用都能解析，调用的函数与参数都与 float32 相同。
+- **LFM3-VL-2B：**五张照片上，视觉编码器输出的行与 float32 的余弦为 0.9996 到 0.9998。同一张图，`fp16` 模型在两档像素预算下
+  写出的 64 个 token 都与 float32 相同，只有一张照片在 589,824 像素时例外：那里 float32 自己的前两名几乎打平。`w8` 的描述
+  同样准确，只是写一段之后措辞与 float32 不同。
+- **d1-2B**，在 51 个请求、177 个各种类型的问题上（我们自己写的中英文内容，12 个带图）：`fp16` 对每个问题的答案都与 float32
+  相同，概率相差不超过 0.01，片段与数量相同，框与 float32 的 IoU 在 0.99 以上。`w8` 的答案也相同，只有一个 score 例外：float32 的分布正落在两个等级的
+  分界上；概率相差不超过 0.03。
+
+### 速度
+
+RK3588S，固定频率，`w8`：
+
+| | RCDL | llama.cpp（4 个大核） |
+|---|---:|---:|
+| LFM3-1.7B 生成（token/s，上下文 64 / 2048 / 8192） | 15.3 / 15.0 / 13.8 | Q8_0：13.2 / 11.3 / 6.5 |
+| LFM3-1.7B 处理 512 token 的 prompt（token/s） | 187 | Q8_0：85 |
+| LFM3-VL-2B 编码一张图（147,456 像素） | 0.38 s | 约 2.3 s（Q8_0 的投影） |
+| LFM3-VL-2B "描述这张图片"的首 token | 1.4 s | Q8_0：3.9 到 4.3 s |
+
+d1-2B，一次决策（状态与它的问题一次前向）：
+
+| 状态 | 1 个问题 | 4 个问题 | 16 个问题 |
+|---|---:|---:|---:|
+| 180 个 token 的文本 | 1.4 s | 2.2 s | 5.1 s |
+| 960 个 token | 6.6 s | 7.5 s | 11.0 s |
+| 3850 个 token | 34.6 s | 35.9 s | 41.7 s |
+| 一张图（147,456 像素），3 个问题 | 1.9 s | | |
+| 一张图（589,824 像素），3 个问题 | 6.9 s | | |
+
+- **时间花在哪里：**一次决策把整个 prompt 读一遍，每秒约 150 个 token；多加问题只多它们自己的 token。超过一千个 token 后，
+  注意力随长度的平方增长：每个状态 token 都要读所有其它 token，在 CPU 上以 float32 计算（用 NPU 的 float16，状态的行偏差太大）。
+
+- **连续生成几分钟：**RCDL 速度不降（默认调频下连续 10 分钟 13.1 token/s，板温 69 °C）。llama.cpp 用满 CPU，板温升到 90 °C
+  后降频，从 12.8 掉到 9.5 token/s。
+
+### 限制
+
+- 不支持视频，也不支持 LiquidAI 的音频模型。
+- 只能一块板：这些模型不能拆到两块板上。
+- 只有 `w8` 与 `fp16`。
 
 ## 常见问题
 

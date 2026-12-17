@@ -431,27 +431,245 @@ def qwen35(src: SafeTensors, cfg: dict, precision: str, rotate: bool = True, see
     return out, config, stats
 
 
+# --------------------------------------------------------------------------- LFM3
+
+def lfm3(src: SafeTensors, cfg: dict, precision: str, rotate: bool = True, seed: int = 0, quantize: bool = True,
+         w4: str = ""):
+    """LiquidAI's LFM3 text model: short gated convolution layers, global and sliding-window attention
+    layers (grouped queries, query / key norms, a sigmoid output gate per head), a SwiGLU MLP, and a
+    sandwich norm on both blocks (each block's output normed again before it joins the residual
+    stream). Every norm multiplies by w. The engine's layout: a convolution layer's in_proj as
+    published (its rows B | C | x), its taps [channel][tap]; an attention layer's q | k | v | per-head
+    gate rows merged; the MLP's w1 | w3 (gate | up) merged.
+
+    w8 with the rotations works as Qwen3.5's (the residual stream in the basis Q, the pre-norms'
+    factors folded into the layers that read it, the inputs of the convolution's and attention's
+    output projections and of the MLP's down projection turned online), except that the three
+    layers writing to the stream keep their outputs in the original basis: the sandwich norm needs
+    them there, and the engine turns its output into the stream's basis (one transform). The
+    embedding table, rotated, is the head too. quantize=False keeps a w8 layout's linear layers as
+    float64 (tests: the rotated layout is an exact change of basis).
+
+    w4: the body's linear layers come from `w4`, an export of GPTQ int4 weights made in this
+    rotation's basis (the default seed), merged as above; the per-head gates (int8 there) become a
+    layer of their own beside qkv; the embedding / head is w8 as above."""
+    t = cfg["text_config"]
+    if precision not in ("fp16", "w8", "w4"):
+        raise ValueError("LFM3: fp16, w8 or w4")
+    if precision == "w4" and (not rotate or seed != 0 or not w4):
+        raise ValueError("LFM3 w4: the weights of a GPTQ export, rotated with the default seed")
+    pre = "model.language_model." if any(k.startswith("model.language_model.") for k in src.index) else "model."
+    H, L = t["hidden_size"], t["num_hidden_layers"]
+    types = t["layer_types"]
+    if len(types) != L or set(types) - {"conv", "full_attention", "sliding_attention"}:
+        raise ValueError(f"LFM3: layer types {sorted(set(types))!r}")
+    nh, kvh = t["num_attention_heads"], t["num_key_value_heads"]
+    hd = t.get("head_dim") or H // nh
+    if t.get("conv_bias"):
+        raise ValueError("LFM3: a convolution with a bias is not handled")
+    if not t.get("use_sandwich_norm", True):
+        raise ValueError("LFM3: only the sandwich-norm layout is handled")
+    I = src.get(pre + "layers.0.feed_forward.w1.weight").shape[0]
+    stats = {"zeroed": 0, "subnormal": 0, "max_w8_scale": 0.0}
+    out = []
+    w8 = precision in ("w8", "w4")
+    w4src = SafeTensors([w4]) if precision == "w4" else None
+    rot = Rotation(H, H, nh * hd, I, seed) if (w8 and rotate) else None
+    if rot and rot.r0 != 1:
+        raise ValueError("LFM3: the rotations need a hidden size that is a power of 2")
+
+    def f32(name, x):
+        out.append((name, np.ascontiguousarray(x, dtype=np.float32)))
+
+    def quantized(name, keys, rows=0):
+        """w4: the export's integer rows of `keys`, merged (and zero rows after them up to `rows`)."""
+        qs, ss = [], []
+        for k in keys:
+            mm, base, meta = w4src.index[k]
+            a, b = meta["data_offsets"]
+            qs.append(np.frombuffer(mm[base + a: base + b], dtype=np.int8).reshape(meta["shape"]))
+            ss.append(w4src.get(k + ".scale"))
+        q, sc = np.concatenate(qs), np.concatenate(ss).astype(np.float32)
+        if rows > q.shape[0]:
+            q = np.concatenate([q, np.zeros((rows - q.shape[0], q.shape[1]), np.int8)])
+            sc = np.concatenate([sc, np.ones(rows - sc.size, np.float32)])
+        out.append((name, np.ascontiguousarray(q)))
+        out.append((name + ".scale", sc))
+
+    def lin(name, x):
+        if not w8:
+            out.append((name, to_f16(name, x, stats)))
+        elif not quantize:
+            out.append((name, np.asarray(x, dtype=np.float64)))
+        else:
+            q, sc = to_w8(x)
+            out.append((name, q))
+            out.append((name + ".scale", sc))
+            live = q.any(axis=1)  # (the gate's zero padding rows have scale 1)
+            if live.any():
+                stats["max_w8_scale"] = max(stats["max_w8_scale"], float(sc[live].max()))
+
+    def get(name):  # (w8: in float64, for the transforms)
+        x = src.get(name)
+        return x.astype(np.float64) if w8 else x
+
+    def reader(W, g):  # a layer reading the normed stream: rotated, the norm's factor folded in
+        return rot.reader(W, g) if rot else W
+
+    def norm(name, g):  # a pre-norm's factor, or 1 once the layers after it took it
+        f32(name, np.ones(H, np.float32) if rot else g)
+
+    E = src.get(pre + "embed_tokens.weight")
+    if w8:  # (in blocks of rows: the table is 262 M values)
+        qs, ss = [], []
+        for r0 in range(0, E.shape[0], 16384):
+            blk = E[r0:r0 + 16384].astype(np.float64)
+            blk = rot.residual(blk, 1) if rot else blk
+            if quantize:
+                q, sc = to_w8(blk)
+                qs.append(q)
+                ss.append(sc)
+            else:
+                qs.append(blk)
+        out.append(("embed", np.concatenate(qs)))
+        if quantize:
+            out.append(("embed.scale", np.concatenate(ss)))
+    else:
+        lin("embed", E)
+    del E
+    kernel = None
+    for i in range(L):
+        p = f"{pre}layers.{i}."
+        g1, g2 = get(p + "operator_norm.weight"), get(p + "ffn_norm.weight")
+        norm(f"l{i}.in_norm", g1)
+        f32(f"l{i}.sand_op", src.get(p + "post_operator_norm.weight"))
+        norm(f"l{i}.post_norm", g2)
+        f32(f"l{i}.sand_ffn", src.get(p + "post_ffn_norm.weight"))
+        if types[i] == "conv":
+            c = p + "conv."
+            if w4src:
+                quantized(f"l{i}.in_proj", [f"L{i}.in_proj"])
+            else:
+                lin(f"l{i}.in_proj", reader(get(c + "in_proj.weight"), g1))  # [3H][H]: B, C, x
+            taps = src.get(c + "conv.weight")[:, 0, :]  # [H][kernel]
+            if kernel not in (None, taps.shape[1]):
+                raise ValueError("LFM3: convolutions of different widths")
+            kernel = taps.shape[1]
+            f32(f"l{i}.conv", taps)
+            if w4src:
+                quantized(f"l{i}.out_proj", [f"L{i}.out_proj"])
+            else:
+                W = get(c + "out_proj.weight")
+                lin(f"l{i}.out_proj", rot.online(W, rot.s_out) if rot else W)
+        elif w4src:
+            gate_rows = (nh + 31) // 32 * 32
+            quantized(f"l{i}.qkv", [f"L{i}.q_proj", f"L{i}.k_proj", f"L{i}.v_proj"])
+            quantized(f"l{i}.qkv_gate", [f"L{i}.gate_proj"], gate_rows)  # (int8)
+            f32(f"l{i}.q_norm", src.get(p + "self_attn.q_norm.weight"))
+            f32(f"l{i}.k_norm", src.get(p + "self_attn.k_norm.weight"))
+            quantized(f"l{i}.o_proj", [f"L{i}.o_proj"])
+        else:
+            a = p + "self_attn."
+            gate = get(a + "gate_proj.weight")  # [heads][H]; zero rows after it up to 32 (whole NPU output groups)
+            gate_rows = (nh + 31) // 32 * 32
+            W = np.concatenate([get(a + "q_proj.weight"), get(a + "k_proj.weight"), get(a + "v_proj.weight"), gate,
+                                np.zeros((gate_rows - nh, H), gate.dtype)])
+            if W.shape[0] != nh * hd + 2 * kvh * hd + gate_rows or gate.shape[0] != nh:
+                raise ValueError("LFM3: unexpected attention projection shapes")
+            lin(f"l{i}.qkv", reader(W, g1))
+            f32(f"l{i}.q_norm", src.get(a + "q_norm.weight"))
+            f32(f"l{i}.k_norm", src.get(a + "k_norm.weight"))
+            W = get(a + "o_proj.weight")
+            lin(f"l{i}.o_proj", rot.online(W, rot.s_o) if rot else W)
+        m = p + "feed_forward."
+        if w4src:
+            quantized(f"l{i}.gate_up", [f"L{i}.w1", f"L{i}.w3"])
+            quantized(f"l{i}.down", [f"L{i}.w2"])
+        else:
+            lin(f"l{i}.gate_up", reader(np.concatenate([get(m + "w1.weight"), get(m + "w3.weight")]), g2))
+            W = get(m + "w2.weight")
+            lin(f"l{i}.down", rot.online_down(W) if rot else W)
+        print(f"\r  layer {i + 1}/{L}", end="", file=sys.stderr, flush=True)
+    print(file=sys.stderr)
+    f32("final_norm", src.get(pre + "embedding_norm.weight"))
+
+    def rope(kind):
+        """A layer type's rotary table: the frequencies of the whole head's progression, the
+        first `freqs` of them turning and the rest zero (LFM3's partial RoPE keeps the progression
+        and zeroes the tail)."""
+        r = (t.get("rope_parameters") or {}).get(kind) or {}
+        if r.get("rope_type", "default") != "default":
+            raise ValueError(f"LFM3: RoPE scaling {r!r} is not handled")
+        return {"theta": float(r.get("rope_theta", 1e6)), "rotary_dim": hd,
+                "freqs": int(float(r.get("partial_rotary_factor", 1.0)) * hd) // 2}
+
+    config = {
+        "hidden": H,
+        "intermediate": I,
+        "vocab": t["vocab_size"],
+        "layers": L,
+        "layer_types": [{"conv": "conv", "full_attention": "attention", "sliding_attention": "sliding_attention"}[x]
+                        for x in types],
+        "rms_eps": t["norm_eps"],
+        "tie_embeddings": bool(t.get("tie_word_embeddings", True)),
+        "sandwich_norm": True,
+        "conv": {"kernel": kernel},
+        "attention": {"heads": nh, "kv_heads": kvh, "head_dim": hd, "output_gate": False, "head_gate": True,
+                      "sliding_window": t.get("sliding_window") or 0,
+                      "rope": {"attention": rope("full_attention"), "sliding_attention": rope("sliding_attention")}},
+        "max_position_embeddings": t["max_position_embeddings"],
+    }
+    if w8:
+        config["quant"] = {"weights": "int8 symmetric per output channel" if not w4src else
+                           "int4 symmetric per output channel (GPTQ); embedding, head and the per-head gates int8",
+                           "activations": "int8 symmetric per token",
+                           "rotation": bool(rot), "seed": seed,
+                           "online": ["conv.out_proj", "attention.o_proj", "mlp.down"] if rot else [],
+                           "down_blocks": [rot.m, rot.block] if rot else None,
+                           "residual_blocks": [rot.r0, rot.s0.size] if rot else None,
+                           "norms_folded": bool(rot)}
+    if rot:
+        for name, v in rot.tensors():
+            f32(name, v)
+    if not config["tie_embeddings"]:
+        raise ValueError("untied embeddings: not handled yet")
+    return out, config, stats
+
+
 def convert(src_dir, dst_dir, precision="fp16", rotate=True, seed=0, w4=""):
     t0 = time.time()
     cfg = json.load(open(os.path.join(src_dir, "config.json")))
     arch = (cfg.get("architectures") or [""])[0]
-    if arch not in ("Qwen3_5ForConditionalGeneration", "Qwen3_5ForCausalLM", "Qwen3ForCausalLM"):
-        raise ValueError(f"architecture {arch!r}: Qwen3.5 (hybrid) and dense Qwen3 so far")
+    if arch not in ("Qwen3_5ForConditionalGeneration", "Qwen3_5ForCausalLM", "Qwen3ForCausalLM", "Lfm3ForCausalLM",
+                    "Lfm3VlForConditionalGeneration", "D1Model"):
+        raise ValueError(f"architecture {arch!r}: Qwen3.5 (hybrid), dense Qwen3, LFM3, LFM3-VL and d1 so far")
     dense = arch == "Qwen3ForCausalLM"
+    # (LFM3-VL and d1: the language model; the vision tower goes through python -m rcdl.llm.vision)
+    liquid = arch in ("Lfm3ForCausalLM", "Lfm3VlForConditionalGeneration", "D1Model")
+    d1 = arch == "D1Model"
     if "text_config" not in cfg:
         cfg = {"text_config": cfg}
     files = sorted(f for f in os.listdir(src_dir) if f.endswith(".safetensors"))
     if not files:
         raise ValueError(f"no .safetensors in {src_dir}")
     src = SafeTensors([os.path.join(src_dir, f) for f in files])
-    tensors, config, stats = qwen35(src, cfg, precision, rotate, seed, w4)
+    if liquid:
+        tensors, config, stats = lfm3(src, cfg, precision, rotate, seed, w4=w4)
+    else:
+        tensors, config, stats = qwen35(src, cfg, precision, rotate, seed, w4)
     os.makedirs(dst_dir, exist_ok=True)
     wpath = os.path.join(dst_dir, "weights.safetensors")
     write_safetensors(wpath, tensors, {"format": "rcdl-llm", "version": FORMAT_VERSION})
-    for f in ("tokenizer.json", "tokenizer_config.json"):
+    copied = ["tokenizer.json", "tokenizer_config.json"]
+    for f in copied:
         if not os.path.exists(os.path.join(src_dir, f)):
             raise ValueError(f"{f} missing in {src_dir}")
         shutil.copyfile(os.path.join(src_dir, f), os.path.join(dst_dir, f))
+    if liquid:  # the chat template and the license (d1: its calibration) travel with the model
+        for f in ("chat_template.jinja", "LICENSE") + (("calibration.json",) if d1 else ()):
+            if os.path.exists(os.path.join(src_dir, f)):
+                shutil.copyfile(os.path.join(src_dir, f), os.path.join(dst_dir, f))
+                copied.append(f)
     tok = json.load(open(os.path.join(src_dir, "tokenizer.json")))
     special = {a["content"]: a["id"] for a in tok.get("added_tokens", [])}
     tcfg = json.load(open(os.path.join(src_dir, "tokenizer_config.json")))
@@ -459,16 +677,40 @@ def convert(src_dir, dst_dir, precision="fp16", rotate=True, seed=0, w4=""):
     manifest = {
         "format": "rcdl-llm",
         "version": FORMAT_VERSION,
-        "arch": "qwen3_dense" if dense else "qwen35_hybrid",
+        "arch": "lfm3_hybrid" if liquid else "qwen3_dense" if dense else "qwen35_hybrid",
         "precision": precision,
         "config": config,
-        "tokenizer": {"file": "tokenizer.json", "chat_dialect": "qwen3" if dense else "qwen3.5", "stop_ids": stops,
-                      "eos": tcfg.get("eos_token"), "special": {k: v for k, v in special.items() if k.startswith("<")}},
-        "files": {f: sha256(os.path.join(dst_dir, f)) for f in ("weights.safetensors", "tokenizer.json", "tokenizer_config.json")},
+        "tokenizer": {"file": "tokenizer.json", "chat_dialect": "lfm3" if liquid else "qwen3" if dense else "qwen3.5",
+                      "stop_ids": stops, "eos": tcfg.get("eos_token"),
+                      "special": {k: v for k, v in special.items() if k.startswith("<")}},
+        "files": {f: sha256(os.path.join(dst_dir, f)) for f in ["weights.safetensors"] + copied},
         "source": {"files": {f: os.path.getsize(os.path.join(src_dir, f)) for f in files}},
         "converter": {"fp16_rounded_to_zero": stats["zeroed"], "fp16_subnormal": stats["subnormal"]}
         if precision == "fp16" else {"largest_weight_scale": stats["max_w8_scale"]},
     }
+    if d1:
+        if "calibration.json" not in copied:
+            raise ValueError(f"calibration.json missing in {src_dir}: d1's answers need its calibration")
+        # what d1's prompt takes: its option codes, numbers as single tokens, questions read together, the
+        # picture budget it trained with, and the special tokens a state's text must never become
+        names = {a["content"] for a in tok.get("added_tokens", []) if a.get("special")}
+        names |= {v for k, v in tcfg.items() if k.endswith("_token") and isinstance(v, str)}
+        names |= {v for v in tcfg.get("model_specific_special_tokens", {}).values() if isinstance(v, str)}
+        if cfg.get("d1_attention", "set") != "set" or cfg.get("d1_prompt", 1) != 1 or \
+                cfg.get("d1_box_edges", "median") != "median":
+            raise ValueError("d1: set attention, prompt 1 and box edges at the median only (what d1-2B records)")
+        manifest["d1"] = {"codes": int(cfg.get("d1_codes", 1)), "numbers": bool(cfg.get("d1_numbers", False)),
+                          "set_size": int(cfg.get("d1_set_size", 4)), "attention": "set", "prompt": 1,
+                          "vision_max_pixels": int(cfg.get("d1_vision_max_pixels", 1024 * 1024)),
+                          "box_edges": cfg.get("d1_box_edges", "median"), "bos": tcfg.get("bos_token"),
+                          "calibration": "calibration.json", "specials": sorted(names)}
+    if liquid:
+        manifest["tokenizer"]["bos"] = tcfg.get("bos_token")
+        gpath = os.path.join(src_dir, "generation_config.json")
+        if os.path.exists(gpath):  # the publisher's sampling settings, for reference (rcdl defaults to greedy)
+            g = json.load(open(gpath))
+            manifest["generation"] = {k: g[k] for k in ("do_sample", "temperature", "top_k", "top_p",
+                                                        "repetition_penalty") if k in g}
     with open(os.path.join(dst_dir, "model.json"), "w") as f:
         json.dump(manifest, f, indent=1, ensure_ascii=False)
     what = (f"{stats['zeroed']} weights rounded to 0 in fp16" if precision == "fp16"

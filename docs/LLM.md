@@ -6,7 +6,8 @@ RCDL runs large language models on the RK3588 NPU with its own NPU stack: no lib
 rkllm. The model is **Qwen3.5-0.8B**, ready to download in `w8` (int8 on the NPU). It chats in
 Chinese, English and other languages, reads **images**, calls **tools** and can think before it
 answers. It also drafts tokens with its own multi-token-prediction layer, which makes replies
-faster: 38 tokens/s on an RK3588S.
+faster: 38 tokens/s on an RK3588S. RCDL also runs LiquidAI's LFM3-1.7B, LFM3-VL-2B and the
+decision model d1-2B, under their own license ([see below](#liquidais-lfm3-models-and-d1)).
 
 - [Quick start](#quick-start)
 - [Python](#python): [a conversation](#a-conversation), [streaming](#streaming),
@@ -16,6 +17,8 @@ faster: 38 tokens/s on an RK3588S.
 - [In the voice assistant](#in-the-voice-assistant)
 - [C++ and the command-line tool](#c-and-the-command-line-tool)
 - [Sharing the NPU with vision models](#sharing-the-npu-with-vision-models)
+- [LiquidAI's LFM3 models and d1](#liquidais-lfm3-models-and-d1): [making them](#making-the-models),
+  [LFM3](#lfm3-17b-and-lfm3-vl-2b), [decisions with d1](#decisions-with-d1)
 - [Troubleshooting](#troubleshooting)
 - [How it works](#how-it-works)
 - [Making the model yourself](#making-the-model-yourself)
@@ -815,6 +818,175 @@ If power matters more than generation speed, leave the governors alone and use t
 for what does not depend on them: long prompts are read twice as fast either way. Or keep the
 whole model on each board behind a router: one board alone is busy all the time while it
 generates, and needs none of this.
+
+## LiquidAI's LFM3 models and d1
+
+RCDL also runs three of LiquidAI's models, as an option beside Qwen3.5:
+
+| model | what it does | size in `w8` |
+|---|---|---:|
+| **LFM3-1.7B** | chats, thinks, calls tools | 1.7 GB |
+| **LFM3-VL-2B** | the same, and reads images | 1.7 GB + a 0.4 GB vision encoder |
+| **d1-2B** | answers named questions about a state (text, JSON or pictures) in one pass: probabilities, values read from the state, boxes | 1.7 GB + a 0.4 GB vision encoder |
+
+> **License.** These models are under the **LFM Open License v1.0**, not Apache-2.0. It allows
+> commercial use only to a company (counting the companies it controls, is controlled by or shares
+> control with) whose annual revenue is at most US$10 million; above that, commercial use needs a
+> license from Liquid AI. Non-profit organisations may use them for research and other
+> non-commercial work. A converted model is a derivative of the weights and keeps their license:
+> the converter copies the `LICENSE` into the model directory. RCDL's own code stays Apache-2.0.
+
+### Making the models
+
+Convert each from its Hugging Face checkpoint (`LiquidAI/LFM3-1.7B`, `LiquidAI/LFM3-VL-2B`,
+`LiquidAI/d1-2B`), as for Qwen3.5:
+
+```bash
+python -m rcdl.llm.convert LFM3-1.7B lfm3-1.7b-w8 --precision w8   # about 8 minutes on the board
+python -m rcdl.llm.convert d1-2B d1-2b-w8 --precision w8
+```
+
+- **Memory:** converting to `w8` takes about 5.5 GB.
+- **What travels with the model:** the chat template and the `LICENSE`; for d1 also its
+  `calibration.json` (the tables its probabilities go through) and its prompt settings, in
+  `model.json`.
+- **`fp16`:** its weights (3.5 GB) do not fit one NPU address space. Load it with
+  `address_space_split=12`, which puts the layers from the 12th on into a second one.
+
+**The vision encoder** of LFM3-VL-2B and of d1-2B (d1's is trained further, so it has its own) is
+made on a PC with torch (transformers is not needed), compiled with this repository's NPU compiler
+and attached to the model:
+
+```bash
+python -m rcdl.llm.vision export-lfm3 LFM3-VL-2B out/ --image photo.jpg --patches 576
+for f in out/vision_576_p?.onnx; do
+  PYTHONPATH=scripts python -m rnpu $f ${f%.onnx}.rnpu --precision fp16 --sample ${f%.onnx}_sample.npz
+done
+python -m rcdl.llm.vision attach lfm3-vl-2b-w8 out/vision_576_p0.rnpu
+```
+
+- **Why nine files:** the encoder has 3 x 3 convolutions over the image's grid of patches, whose
+  shape changes with the image. It runs on the NPU in nine pieces, and the convolutions run on the
+  CPU between them, so one compiled encoder takes images of any shape up to its patches.
+- **`--image`:** a photo. The compiler sets the float16 ranges from what this photo makes inside
+  the encoder.
+- **For d1:** export with `--patches 640` and attach with `--max-pixels 147456`. d1 first bounds a
+  picture to 147,456 pixels and then rounds its sides to multiples of 32, which can take it past
+  576 patches (a 3:2 photo takes 600).
+- **A larger budget:** `--patches 2304` (and for d1 `--patches 2560 ... --max-pixels 589824`)
+  reads images of up to 589,824 pixels, at about 2.1 s per image instead of 0.4 s.
+
+### LFM3-1.7B and LFM3-VL-2B
+
+They work as Qwen3.5 does, with `rcdl.llm.load`, `chat`, streaming, tools, images and the server:
+
+```python
+m = rcdl.llm.load("lfm3-vl-2b-w8")
+print(m.chat([{"role": "user", "content": [
+    {"type": "image", "image": "photo.jpg"},
+    {"type": "text", "text": "Describe this image."}]}], max_new_tokens=128))
+```
+
+- **Thinking is off** unless you pass `enable_thinking=True`, as for every RCDL model. (The
+  model's own chat template defaults to on.)
+- **Sampling:** RCDL defaults to greedy. LiquidAI suggests temperature 0.1, top_k 50 and
+  repetition_penalty 1.1; `model.json` records them under `generation`.
+- **Tools** use the same XML format as Qwen3.5's.
+- **Images:** up to 147,456 pixels; an image takes 64 to 144 tokens. LiquidAI's card advises
+  against long multi-turn conversations with LFM3-VL-2B.
+- **No draft model:** LFM3 has no multi-token-prediction layer, so replies come one token at a time.
+
+### Decisions with d1
+
+d1 answers named questions about a state in one forward pass, with no generated text:
+
+```python
+from rcdl.llm import load
+from rcdl.llm.d1 import Decider
+
+d1 = Decider(load("d1-2b-w8", max_context=8192))
+out = d1.decide("I was charged twice and my parcel never arrived. Please refund one charge.", {
+    "refund": {"type": "noul", "instructions": "Is the customer asking for a refund?"},
+    "team": {"type": "choice", "instructions": "Which team should handle this?",
+             "criteria": {"billing": "Charges, refunds, invoices", "shipping": "Delivery and parcels"}},
+    "urgency": {"type": "score", "instructions": "How urgent is this ticket?",
+                "criteria": ["low", "medium", "high"]},
+})
+a = out["answers"]
+print(a["refund"]["noul"], a["team"]["choice"], a["urgency"]["score"])   # 0.997 billing 1.0
+```
+
+| `type` | the question | the answer |
+|---|---|---|
+| `noul` | yes or no | `noul`: P(yes) |
+| `choice` | one of the options `criteria` names (`{name: description}`) | `choice`, `confidence`, `probabilities` |
+| `choice` with `"multiple": true` | any of the options | `choices`, `probabilities` (each option's own P(yes)) |
+| `score` | one of 2 to 10 levels, lowest first | `score` (the median level), `confidence`, `probabilities`, `legend` |
+| `text`, `number`, `date` | a value to read from the state | the value (a number with its `unit`, a date in ISO 8601), `span`, `found` |
+| `number` with `range` (and `step`) | an estimate | `number` (the median), `interval` (10th and 90th percentiles) |
+| `box`, `boxes` (`max`) | one object, or every one (16 at most), in the picture | `box` (`top`, `bottom`, `left`, `right` as fractions of the picture), `found`, `confidence`; or `boxes` and `count` |
+
+- **The state:** a string, any JSON value, or `None` when the pictures are the whole state.
+- **Pictures:** `media=["photo.jpg"]` (paths, PIL images or RGB arrays), at the head of the state.
+  A `box` or `boxes` question reads exactly one picture.
+- **One pass for up to 16 questions:** questions are read together after the state; more take
+  another pass over the state. `Decider(model, set_size=...)` changes the group size.
+- **The answers** take the shapes LiquidAI's own `system_one` gives them, with the probabilities
+  calibrated by the model's `calibration.json`. `decide(..., score_readout="mean")` gives a
+  score's expected level instead of its median.
+- **Wrong questions** raise `rcdl.llm.d1.DecisionError`, naming the question and what to change.
+
+### Accuracy
+
+Against Hugging Face's models in float32 on the same inputs:
+
+- **LFM3-1.7B `w8`:** perplexity (WikiText-2, 32 x 512) 0.02% lower than float32's; top-1
+  agreement 97.8%. MMLU 52.2% and C-Eval 43.6% on 500 questions each (float32: 52.6% and 44.6%).
+  20 of 20 tool calls parse and call what float32 calls.
+- **LFM3-VL-2B:** the vision encoder's rows have a cosine of 0.9996 to 0.9998 with float32's, on
+  five photos. Given the same image, the `fp16` model writes the same 64 tokens as float32 at
+  either pixel budget, except one photo at 589,824 pixels, where float32 itself nearly tied. `w8`
+  describes the photos as well, in words that drift from float32's after a while.
+- **d1-2B**, on 51 requests with 177 questions of every type (our own, in English and Chinese; 12
+  with pictures): `fp16` gives float32's answers to every question, its probabilities within 0.01,
+  the same spans and counts, and boxes that overlap float32's at an IoU of 0.99 or more. `w8` gives the same answers too, but for one score whose
+  float32 distribution sat on the edge between two levels; its probabilities are within 0.03.
+
+### Speed
+
+On the RK3588S at pinned clocks, `w8`:
+
+| | RCDL | llama.cpp (4 big cores) |
+|---|---:|---:|
+| LFM3-1.7B, generating (tokens/s, 64 / 2048 / 8192 tokens of context) | 15.3 / 15.0 / 13.8 | Q8_0: 13.2 / 11.3 / 6.5 |
+| LFM3-1.7B, a 512-token prompt (tokens/s) | 187 | Q8_0: 85 |
+| LFM3-VL-2B, encoding an image (147,456 pixels) | 0.38 s | about 2.3 s (Q8_0 projector) |
+| LFM3-VL-2B, first token after "Describe this image." | 1.4 s | Q8_0: 3.9 to 4.3 s |
+
+d1-2B, one decision (the state and its questions in one pass):
+
+| state | 1 question | 4 questions | 16 questions |
+|---|---:|---:|---:|
+| 180 tokens of text | 1.4 s | 2.2 s | 5.1 s |
+| 960 tokens | 6.6 s | 7.5 s | 11.0 s |
+| 3850 tokens | 34.6 s | 35.9 s | 41.7 s |
+| a picture (147,456 pixels), 3 questions | 1.9 s | | |
+| a picture (589,824 pixels), 3 questions | 6.9 s | | |
+
+- **Where the time goes:** a decision reads its whole prompt once, about 150 tokens a second, and
+  more questions add only their own tokens. Past a thousand tokens the attention grows with the
+  square of the length: every state token reads every other one, in float32 on the CPU (on the
+  NPU's float16 the state's rows drift too far).
+
+- **Generating for minutes:** RCDL keeps its speed (13.1 tokens/s for 10 minutes at default
+  clocks, the board at 69 °C). llama.cpp's CPU heats the board to 90 °C and slows down, from 12.8
+  to 9.5 tokens/s.
+
+### Limits
+
+- No video, and none of LiquidAI's audio models.
+- One board: these models do not split across two boards.
+- `w8` and `fp16` only.
 
 ## Troubleshooting
 

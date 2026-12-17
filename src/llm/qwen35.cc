@@ -11,6 +11,12 @@
 // the SwiGLU product. A layer is four NPU submissions: the input projection,
 // the output projection, the MLP's gate and up projection, its down
 // projection, with the CPU work between them.
+//
+// The same engine runs dense Qwen3 (attention layers only) and LiquidAI's
+// LFM3: short gated convolution layers (B x through a causal depthwise
+// convolution, times C) beside global and sliding-window attention layers
+// with a sigmoid gate per head, a rotary table per layer type, and each
+// block's output normed again before it joins the residual stream.
 #include <poll.h>
 #include <pthread.h>
 #include <sched.h>
@@ -283,6 +289,58 @@ inline float spanSoftmax(const float* s, int n, int jn, float scale, float* p, f
   return vaddvq_f32(sum);
 }
 
+/// spanSoftmax for the keys [a, b) of a span of jn (a sliding window's): s[j] * scale for those,
+/// the rest out; their max, e^(x - max) into p[j * 4] for j < jn (0 outside), and the sum.
+inline float windowSoftmax(const float* s, int a, int b, int jn, float scale, float* p, float& mx) {
+  const float32x4_t sc = vdupq_n_f32(scale), ninf = vdupq_n_f32(-INFINITY), step = {0.f, 1.f, 2.f, 3.f};
+  const float32x4_t av = vdupq_n_f32(float(a)), bv = vdupq_n_f32(float(b));
+  float32x4_t m4 = ninf;
+  for (int j = 0; j < jn; j += 4) {
+    const float32x4_t jj = vaddq_f32(vdupq_n_f32(float(j)), step);
+    const uint32x4_t live = vandq_u32(vcgeq_f32(jj, av), vcltq_f32(jj, bv));
+    m4 = vmaxq_f32(m4, vbslq_f32(live, vmulq_f32(vld1q_f32(s + j), sc), ninf));
+  }
+  mx = vmaxvq_f32(m4);
+  const float32x4_t mv = vdupq_n_f32(mx);
+  float32x4_t sum = vdupq_n_f32(0.f);
+  for (int j = 0; j < jn; j += 4) {
+    const float32x4_t jj = vaddq_f32(vdupq_n_f32(float(j)), step);
+    const uint32x4_t live = vandq_u32(vcgeq_f32(jj, av), vcltq_f32(jj, bv));
+    const float32x4_t e = vbslq_f32(live, vexpq(vsubq_f32(vmulq_f32(vld1q_f32(s + j), sc), mv)), vdupq_n_f32(0.f));
+    sum = vaddq_f32(sum, e);
+    p[size_t(j) * 4] = vgetq_lane_f32(e, 0);
+    p[size_t(j + 1) * 4] = vgetq_lane_f32(e, 1);
+    p[size_t(j + 2) * 4] = vgetq_lane_f32(e, 2);
+    p[size_t(j + 3) * 4] = vgetq_lane_f32(e, 3);
+  }
+  return vaddvq_f32(sum);
+}
+
+/// spanSoftmax for the keys [0, end) but [lo, hi) (d1's set mask, keys from position 0): s[j] *
+/// scale for those, the rest out; their max, e^(x - max) into p[j * 4] for j < jn (0 outside), and
+/// the sum.
+inline float maskedSoftmax(const float* s, int end, int lo, int hi, int jn, float scale, float* p) {
+  const float32x4_t sc = vdupq_n_f32(scale), ninf = vdupq_n_f32(-INFINITY), step = {0.f, 1.f, 2.f, 3.f};
+  const float32x4_t ev = vdupq_n_f32(float(end)), lv = vdupq_n_f32(float(lo)), hv = vdupq_n_f32(float(hi));
+  auto live = [&](int j) {
+    const float32x4_t jj = vaddq_f32(vdupq_n_f32(float(j)), step);
+    return vandq_u32(vcltq_f32(jj, ev), vmvnq_u32(vandq_u32(vcgeq_f32(jj, lv), vcltq_f32(jj, hv))));
+  };
+  float32x4_t m4 = ninf;
+  for (int j = 0; j < jn; j += 4) m4 = vmaxq_f32(m4, vbslq_f32(live(j), vmulq_f32(vld1q_f32(s + j), sc), ninf));
+  const float32x4_t mv = vdupq_n_f32(vmaxvq_f32(m4));
+  float32x4_t sum = vdupq_n_f32(0.f);
+  for (int j = 0; j < jn; j += 4) {
+    const float32x4_t e = vbslq_f32(live(j), vexpq(vsubq_f32(vmulq_f32(vld1q_f32(s + j), sc), mv)), vdupq_n_f32(0.f));
+    sum = vaddq_f32(sum, e);
+    p[size_t(j) * 4] = vgetq_lane_f32(e, 0);
+    p[size_t(j + 1) * 4] = vgetq_lane_f32(e, 1);
+    p[size_t(j + 2) * 4] = vgetq_lane_f32(e, 2);
+    p[size_t(j + 3) * 4] = vgetq_lane_f32(e, 3);
+  }
+  return vaddvq_f32(sum);
+}
+
 /// sum a[i] * b[i] (n a multiple of 8).
 inline float dotF32(const float* a, const float* b, int n) {
   float32x4_t s0 = vdupq_n_f32(0.f), s1 = s0;
@@ -517,10 +575,17 @@ struct Model::Impl {
   };
   struct Layer {
     bool attn = false;
+    // A short gated convolution layer (LFM3): in_proj's rows B | C | x, (B x) through a causal
+    // depthwise convolution without activation, times C, then out_proj. Its state is the last
+    // inputs of the convolution, in conv_state as a Gated DeltaNet layer keeps its own.
+    bool sconv = false;
     int dom = 0;  // the NPU address space its weights and programs live in (LoadOptions::address_space_split)
     const float *in_norm = nullptr, *post_norm = nullptr;
+    // The sandwich norms (LFM3): the mixer's and the MLP's outputs normed again before they join
+    // the residual stream (null: added as they are).
+    const float *sand_op = nullptr, *sand_ffn = nullptr;
     Lin in_proj, out_proj, gate_up, down;
-    Lin ab;  // w4, Gated DeltaNet: the a and b gates, int8, beside the int4 rest of in_proj
+    Lin ab;  // w4: int8 rows beside the int4 rest of in_proj (Gated DeltaNet: the a and b gates; LFM3: the head gates)
     std::unique_ptr<Program> prog[kPasses][4];
     // Gated DeltaNet: two copies of the state, `cur` the live one (a
     // speculative step writes its first token's state to the other, kept
@@ -534,7 +599,21 @@ struct Model::Impl {
     // In tiles of 16 positions (see qkTile / pvTile): keys [kv head][j/16][dim][16], values
     // [kv head][dim/16][j][16], j over ctx_pad positions.
     std::vector<half> kc, vc;
-    int attn_index = -1;  // its slot in attn_npu
+    int attn_index = -1;  // its slot in attn_npu (none: every attention of it on the CPU)
+    int window = 0;       // a sliding window: a position sees itself and the window - 1 before it (0: all)
+    // A sliding window's cache: a ring of `ring` positions, each written to two slots (p % ring and
+    // p % ring + ring), so that a window's keys are always one run of slots (rkAt / rvAt); kc / vc
+    // hold 2 ring slots. 0: the whole context, at its position (kAt / vAt).
+    int ring = 0;
+    int rope = 0;  // its rotary table (ropes)
+  };
+  // A rotary table: the angle of pair i (i, i + dim / 2) is position x inv_freq[i]; pairs whose
+  // frequency is 0 stay as they are (cos 1, sin 0). sel: which of a position's three rotary
+  // numbers each pair turns by (Qwen3.5's multimodal RoPE; all the first for text).
+  struct Rope {
+    int dim = 0;
+    std::vector<float> inv_freq;
+    std::vector<uint8_t> sel;
   };
 
   explicit Impl(const npu::Device& d) : dev(d) {}
@@ -564,14 +643,17 @@ struct Model::Impl {
   float eps = 1e-6f;
   int gHeads = 0, gDim = 0, convK = 0, gQkv = 0, gProj = 0;  // Gated DeltaNet (gHeads: value heads)
   int gKHeads = 0;  // its key heads: each serves gHeads / gKHeads value heads
-  int aHeads = 0, aKv = 0, aDim = 0, rotDim = 0, aProj = 0;  // attention
+  int aHeads = 0, aKv = 0, aDim = 0, aProj = 0;  // attention
   bool gated = true;  // attention: an output gate (q_proj's second half per head)
-  std::vector<float> inv_freq;
-  // Rotary positions: three per position (temporal, height, width; one
-  // number for text), and for each frequency which of the three it turns by
-  // (Qwen3.5's interleaved multimodal RoPE; all the first for plain RoPE).
+  // attention: a sigmoid gate per head instead (LFM3), its rows after the values in the merged
+  // projection, gate_rows of them (the heads, padded to whole NPU output groups)
+  bool head_gate = false;
+  int gate_rows = 0;
+  int scK = 0;  // the short convolution layers' taps (LFM3)
+  // Rotary tables (each attention layer names one), and the rotary positions: three per
+  // position (temporal, height, width; one number for text).
+  std::vector<Rope> ropes;
   std::vector<int32_t> rpos;  // [max_context][3]
-  std::vector<uint8_t> rsel;  // [rotary_dim / 2]
   int rope_delta = 0;         // text's rotary position minus its index (past an image)
   const float* s0 = nullptr;  // the residual rotation's signs (an image's rows are rotated in)
   const half* embed = nullptr;
@@ -589,6 +671,10 @@ struct Model::Impl {
   const float* o_res = nullptr;
   int rm = 1, rblock = 0;
   mutable std::vector<float> fn_u;  // finalNorm's scratch
+  /// The widest input projection's output and the widest mixer output (out_proj's input) of a
+  /// row, over the layer kinds the model has.
+  int projWidth() const { return std::max({gProj, aProj, scK ? 3 * H : 0}); }
+  int mixWidth() const { return std::max({gHeads * gDim, aHeads * aDim, scK ? H : 0}); }
   size_t ieb() const { return w8 ? 1 : 2; }  // NPU input element bytes
   size_t oeb() const { return w8 ? 4 : 2; }  // NPU output element bytes
 
@@ -806,21 +892,49 @@ struct Model::Impl {
     return wf->get(name, "F32", shape).as<float>();
   }
 
-  void loadAttention(Layer& L, const std::string& p, bool main) {
+  void loadAttention(Layer& L, const std::string& p, bool main, int window = 0, int rope = 0) {
     L.attn = true;
+    L.window = window;
+    L.rope = rope;
     L.in_norm = f32(p + "in_norm", {H});
     L.post_norm = f32(p + "post_norm", {H});
     auto lin = [&](const std::string& n, int K, int N) { return main ? body(n, K, N) : linear(n, K, N); };
-    L.in_proj = lin(p + "qkv", H, aProj);
+    if (main && w4 && head_gate) {  // w4: q | k | v in int4, the per-head gates' rows in int8 beside them
+      L.in_proj = linear4(p + "qkv", H, aProj - gate_rows);
+      L.ab = linear(p + "qkv_gate", H, gate_rows);
+    } else {
+      L.in_proj = lin(p + "qkv", H, aProj);
+    }
     L.out_proj = lin(p + "o_proj", aHeads * aDim, H);
     L.q_norm = f32(p + "q_norm", {aDim});
     L.k_norm = f32(p + "k_norm", {aDim});
-    L.attn_index = n_attn++;
+    if (!window) L.attn_index = n_attn++;  // (a sliding window's few keys stay on the CPU)
     ctx_pad = (opt.max_context + 15) / 16 * 16;
-    L.kc.assign(size_t(ctx_pad) * aKv * aDim, half(0.f));
+    // A row at p reads the key tiles from (p - window + 1) / 16 * 16 (>= p - window - 14) while the
+    // newest key written is its block's last row (< p + rows): the ring holds every position in
+    // between, rows up to a prompt block.
+    if (window) L.ring = (std::max(opt.prefill_chunk, 4) + window + 14 + 15) / 16 * 16;
+    L.kc.assign(size_t(window ? 2 * L.ring : ctx_pad) * aKv * aDim, half(0.f));
     L.vc.assign(L.kc.size(), half(0.f));
     L.gate_up = lin(p + "gate_up", H, 2 * I);
     L.down = lin(p + "down", I, H);
+  }
+
+  /// A short gated convolution layer: in_proj H -> 3H (B, C, x), the taps [channel][tap] stored
+  /// here as [tap][channel], out_proj H -> H.
+  void loadConv(Layer& L, const std::string& p) {
+    L.sconv = true;
+    L.in_norm = f32(p + "in_norm", {H});
+    L.post_norm = f32(p + "post_norm", {H});
+    L.in_proj = body(p + "in_proj", H, 3 * H);
+    L.out_proj = body(p + "out_proj", H, H);
+    const float* cw = f32(p + "conv", {H, scK});
+    L.conv_wt.resize(size_t(H) * scK);
+    for (int c = 0; c < H; ++c)
+      for (int j = 0; j < scK; ++j) L.conv_wt[size_t(j) * H + c] = cw[size_t(c) * scK + j];
+    for (int b = 0; b < 2; ++b) L.conv_state[b].assign(size_t(H) * (scK - 1), 0.f);
+    L.gate_up = body(p + "gate_up", H, 2 * I);
+    L.down = body(p + "down", I, H);
   }
 
   /// Binds a layer's four linear layers to a pass's buffers and builds their programs.
@@ -873,12 +987,15 @@ struct Model::Impl {
                                              " (this build reads 1): convert the model again");
     info.arch = m.at("arch").string();
     info.precision = m.at("precision").string();
-    if (info.arch != "qwen35_hybrid" && info.arch != "qwen3_dense")
+    if (info.arch != "qwen35_hybrid" && info.arch != "qwen3_dense" && info.arch != "lfm3_hybrid")
       fail("architecture " + info.arch + " is not supported");
     if (info.precision != "fp16" && info.precision != "w8" && info.precision != "w4")
       fail("precision " + info.precision + " is not supported");
     w4 = info.precision == "w4";
     w8 = info.precision == "w8" || w4;  // (w4: the embedding, head, a/b gates and MTP layer int8)
+    if (info.arch == "lfm3_hybrid") {
+      if (!opt.front.empty() || opt.front_layers) fail("LFM3: one board so far");
+    }
     const json::Value& c = m.at("config");
     H = c.at("hidden").integer();
     I = c.at("intermediate").integer();
@@ -900,22 +1017,55 @@ struct Model::Impl {
     aHeads = a.at("heads").integer();
     aKv = a.at("kv_heads").integer();
     aDim = a.at("head_dim").integer();
-    rotDim = a.at("rotary_dim").integer();
     const json::Value* og = a.find("output_gate");
     gated = !og || og->b;
-    aProj = (gated ? 2 : 1) * aHeads * aDim + 2 * aKv * aDim;
-    if (rotDim < 2 || rotDim > aDim || rotDim % 2) fail("attention: bad rotary_dim");
-    const double theta = a.at("rope_theta").number();
-    for (int i = 0; i < rotDim / 2; ++i) inv_freq.push_back(float(1.0 / std::pow(theta, 2.0 * i / rotDim)));
-    rsel.assign(size_t(rotDim / 2), 0);
-    if (const json::Value* ms = a.find("mrope_section"); ms && ms->arr.size() == 3) {
-      // interleaved: frequency i turns by the height for i = 1, 4, 7, .. below
-      // 3 x section[1], by the width for i = 2, 5, .. below 3 x section[2]
-      const json::Value* il = a.find("mrope_interleaved");
-      if (!il || !il->b) fail("multimodal RoPE: only the interleaved layout is supported");
-      for (int i = 0; i < rotDim / 2; ++i)
-        rsel[size_t(i)] = i % 3 == 1 && i < 3 * (*ms)[1].integer() ? 1 : i % 3 == 2 && i < 3 * (*ms)[2].integer() ? 2 : 0;
+    const json::Value* hg = a.find("head_gate");
+    head_gate = hg && hg->b;
+    if (gated && head_gate) fail("attention: an output gate per channel or per head, not both");
+    gate_rows = head_gate ? (aHeads + 31) / 32 * 32 : 0;
+    aProj = (gated ? 2 : 1) * aHeads * aDim + 2 * aKv * aDim + gate_rows;
+    // Rotary tables: Qwen's one (rope_theta, rotary_dim, maybe the multimodal sections), or one per
+    // attention layer type (LFM3: "rope": {type: {theta, rotary_dim, freqs}}, the frequencies of the
+    // whole rotary width's progression, the first `freqs` turning and the rest 0).
+    auto table = [&](double theta, int dim, int freqs) {
+      if (dim < 2 || dim > aDim || dim % 2 || freqs < 0 || freqs > dim / 2) fail("attention: bad rotary table");
+      Rope r;
+      r.dim = dim;
+      for (int i = 0; i < dim / 2; ++i)
+        r.inv_freq.push_back(i < freqs ? float(1.0 / std::pow(theta, 2.0 * i / dim)) : 0.f);
+      r.sel.assign(size_t(dim / 2), 0);
+      return r;
+    };
+    std::map<std::string, int> rope_of;  // layer type -> its table
+    if (const json::Value* rt = a.find("rope")) {
+      for (const char* kind : {"attention", "sliding_attention"})
+        if (const json::Value* r = rt->find(kind)) {
+          rope_of[kind] = int(ropes.size());
+          ropes.push_back(table(r->at("theta").number(), r->at("rotary_dim").integer(), r->at("freqs").integer()));
+        }
+    } else {
+      const int dim = a.at("rotary_dim").integer();
+      ropes.push_back(table(a.at("rope_theta").number(), dim, dim / 2));
+      rope_of["attention"] = 0;
+      if (const json::Value* ms = a.find("mrope_section"); ms && ms->arr.size() == 3) {
+        // interleaved: frequency i turns by the height for i = 1, 4, 7, .. below
+        // 3 x section[1], by the width for i = 2, 5, .. below 3 x section[2]
+        const json::Value* il = a.find("mrope_interleaved");
+        if (!il || !il->b) fail("multimodal RoPE: only the interleaved layout is supported");
+        for (int i = 0; i < dim / 2; ++i)
+          ropes[0].sel[size_t(i)] =
+              i % 3 == 1 && i < 3 * (*ms)[1].integer() ? 1 : i % 3 == 2 && i < 3 * (*ms)[2].integer() ? 2 : 0;
+      }
     }
+    int window = 0;
+    if (const json::Value* sw = a.find("sliding_window")) window = sw->integer();
+    if (const json::Value* sc = c.find("conv")) {
+      scK = sc->at("kernel").integer();
+      if (scK < 2 || scK > 9) fail("short convolution: 2 to 9 taps");
+      if (H % 64) fail("short convolution: a hidden size that is a multiple of 64");
+    }
+    const json::Value* sn = c.find("sandwich_norm");
+    const bool sandwich = sn && sn->b;
     rpos.assign(size_t(opt.max_context) * 3, 0);
     if (H % 8 || I % 8 || gHeads * gDim % 8 || aHeads * aDim % 8) fail("channel counts must be multiples of 8");
     if (aHeads % aKv || aHeads / aKv > 16) fail("attention: query heads must be a multiple (up to 16) of key heads");
@@ -976,13 +1126,14 @@ struct Model::Impl {
         if (rm * rblock != H || rblock & (rblock - 1) || (gHeads * gDim) & (gHeads * gDim - 1) ||
             (aHeads * aDim) & (aHeads * aDim - 1))
           fail("rotations need power-of-2 widths (the residual one in blocks)");
+        if (sandwich && rm != 1) fail("sandwich norms with a residual rotation in blocks: not handled");
         if (rm > 1) o_res = f32("rot.o0", {rm, rm});
         s0 = f32("rot.s0", {rblock});
         fn_u.assign(size_t(H), 0.f);
         dm = q->at("down_blocks")[0].integer();
         dblock = q->at("down_blocks")[1].integer();
         if (dm * dblock != I || dblock & (dblock - 1)) fail("bad down-projection rotation blocks");
-        if (gHeads) s_out = f32("rot.s_out", {gHeads * gDim});
+        if (gHeads || scK) s_out = f32("rot.s_out", {gHeads ? gHeads * gDim : H});  // (LFM3: conv's out_proj)
         s_o = f32("rot.s_o", {aHeads * aDim});
         s_down = f32("rot.s_down", {dblock});
         o_down = f32("rot.o_down", {dm, dm});
@@ -1003,10 +1154,17 @@ struct Model::Impl {
       L.dom = dev1 && l >= opt.address_space_split;
       bdev = L.dom ? dev1.get() : &dev;
       const std::string p = "l" + std::to_string(l) + ".";
-      if (types[size_t(l)].string() == "attention") {
-        loadAttention(L, p, true);
+      const std::string& ty = types[size_t(l)].string();
+      if (ty == "attention" || ty == "sliding_attention") {
+        const auto r = rope_of.find(ty);
+        if (r == rope_of.end()) fail("layer " + std::to_string(l) + ": no rotary table for " + ty);
+        if (ty == "sliding_attention" && window < 1) fail("sliding_attention layers without a sliding_window");
+        loadAttention(L, p, true, ty == "sliding_attention" ? window : 0, r->second);
+      } else if (ty == "conv") {
+        if (!scK) fail("layer " + std::to_string(l) + ": a convolution layer, but no conv.kernel");
+        loadConv(L, p);
       } else {
-        if (!gHeads || types[size_t(l)].string() != "gdn") fail("layer " + std::to_string(l) + ": unknown type");
+        if (!gHeads || ty != "gdn") fail("layer " + std::to_string(l) + ": unknown type");
         L.in_norm = f32(p + "in_norm", {H});
         L.post_norm = f32(p + "post_norm", {H});
         if (w4) {
@@ -1031,6 +1189,10 @@ struct Model::Impl {
         }
         L.gate_up = body(p + "gate_up", H, 2 * I);
         L.down = body(p + "down", I, H);
+      }
+      if (sandwich) {
+        L.sand_op = f32(p + "sand_op", {H});
+        L.sand_ffn = f32(p + "sand_ffn", {H});
       }
       for (const Lin* x : {&L.in_proj, &L.out_proj, &L.gate_up, &L.down, &L.ab})
         bytes += x->w4 ? size_t(x->K) * x->N / 2 : size_t(x->K) * x->N * ieb();
@@ -1108,8 +1270,8 @@ struct Model::Impl {
         P.M = int(M);
         P.used = true;
         P.x = npuBuffer(M * size_t(std::max(H, I)) * ie);
-        P.proj = npuBuffer(M * size_t(std::max(gProj, aProj)) * oe);
-        P.mix = npuBuffer(M * size_t(std::max(gHeads * gDim, aHeads * aDim)) * ie);
+        P.proj = npuBuffer(M * size_t(projWidth()) * oe);
+        P.mix = npuBuffer(M * size_t(mixWidth()) * ie);
         P.o = npuBuffer(M * size_t(H) * oe);
         P.gu = npuBuffer(M * size_t(2 * I) * oe);
         P.mid = npuBuffer(M * size_t(I) * ie);
@@ -1117,9 +1279,10 @@ struct Model::Impl {
         P.xs.assign(M, 1.f);
         if (w4) {  // (int4: the NPU reads past a tensor; mapped guards after them)
           P.x4 = npuBuffer(M * size_t(std::max(H, I)) + 256 * 1024);
-          P.mix4 = npuBuffer(M * size_t(std::max(gHeads * gDim, aHeads * aDim)) + 256 * 1024);
+          P.mix4 = npuBuffer(M * size_t(mixWidth()) + 256 * 1024);
           P.mid4 = npuBuffer(M * size_t(I) + 256 * 1024);
-          if (gHeads) P.ab = npuBuffer(M * size_t(2 * gHeads) * 4);
+          // the int8 layer beside an int4 in_proj: a Gated DeltaNet's a / b gates, or the per-head gates
+          if (const int ab = gHeads ? 2 * gHeads : head_gate ? gate_rows : 0) P.ab = npuBuffer(M * size_t(ab) * 4);
           size_t most = 0;  // (the layers run one after another: one output buffer serves them all)
           for (const Layer& L : layers)
             for (const Lin* x : {&L.in_proj, &L.out_proj, &L.gate_up, &L.down})
@@ -1172,8 +1335,8 @@ struct Model::Impl {
     h.assign(C * H, 0.f);
     if (opt.overlap) h2.assign(C * H, 0.f);
     xn.assign(C * H, 0.f);
-    proj.assign(C * std::max(gProj, aProj), 0.f);
-    mix.assign(C * std::max(gHeads * gDim, aHeads * aDim), 0.f);
+    proj.assign(C * size_t(projWidth()), 0.f);
+    mix.assign(C * size_t(mixWidth()), 0.f);
     tmp.assign(C * H, 0.f);
     gu.assign(C * 2 * I, 0.f);
     mid.assign(C * I, 0.f);
@@ -1362,6 +1525,8 @@ struct Model::Impl {
       if (L.attn) {
         HoldCpu hold;
         attention(L, 1, prow[r], r);
+      } else if (L.sconv) {
+        shortConv(L, 1, false, r);
       } else {
         pool->run(gKHeads, [&](int kh, int w) { gdnHead(L, kh, 1, false, w, r); });
       }
@@ -1370,6 +1535,41 @@ struct Model::Impl {
         rpos.swap(*rp);
       }
     }
+  }
+
+  // ---- short gated convolution (LFM3) -------------------------------------------------
+  /// `rows` tokens through a short convolution layer, channels c0 .. c0+n-1 (n a multiple of 4):
+  /// B x into the causal depthwise convolution (no activation), times C, into mix. The state
+  /// copies as convChannels has them (a speculative step's first token writes the spare one, the
+  /// second reads it). Every token's sums run in one order: a block and a token at a time give
+  /// the same bits.
+  void shortConvChannels(Layer& L, int rows, bool spec, int c0, int n, int r0) {
+    const int K1 = scK - 1;
+    const size_t Hs = size_t(H), PN = 3 * Hs;
+    const float* w = L.conv_wt.data();
+    for (int t = 0; t < rows; ++t) {
+      const int from = spec && t == 1 ? 1 - L.cur : L.cur, to = spec && t == 0 ? 1 - L.cur : L.cur;
+      const float* sf = L.conv_state[from].data();
+      float* st = L.conv_state[to].data();
+      const float* pr = &proj[size_t(r0 + t) * PN];  // B | C | x
+      float* out = &mix[size_t(r0 + t) * Hs];
+      for (int i = 0; i < n; i += 4) {
+        const size_t c = size_t(c0 + i);
+        const float32x4_t bx = vmulq_f32(vld1q_f32(pr + c), vld1q_f32(pr + 2 * Hs + c));
+        float32x4_t y = vmulq_f32(vld1q_f32(w + size_t(K1) * Hs + c), bx);
+        float32x4_t sv[8];
+        for (int j = 0; j < K1; ++j) sv[j] = vld1q_f32(sf + size_t(j) * Hs + c);
+        for (int j = 0; j < K1; ++j) y = vfmaq_f32(y, vld1q_f32(w + size_t(j) * Hs + c), sv[j]);
+        for (int j = 0; j + 1 < K1; ++j) vst1q_f32(st + size_t(j) * Hs + c, sv[j + 1]);
+        vst1q_f32(st + size_t(K1 - 1) * Hs + c, bx);
+        vst1q_f32(out + c, vmulq_f32(vld1q_f32(pr + Hs + c), y));
+      }
+    }
+  }
+  /// A short convolution layer's mixer on the threads, its channels in 16 independent ranges.
+  void shortConv(Layer& L, int rows, bool spec, int r0 = 0) {
+    const int per = H / 16;
+    pool->run(16, [&](int b, int) { shortConvChannels(L, rows, spec, b * per, per, r0); });
   }
 
   // ---- Gated DeltaNet ------------------------------------------------------------
@@ -1514,10 +1714,10 @@ struct Model::Impl {
   }
 
   // ---- attention: norms, RoPE, cache, then each (head, token) --------------
-  void rope(float* x, const int32_t* p3) const {
-    const int R = rotDim / 2;
+  void rope(float* x, const int32_t* p3, const Rope& rt) const {
+    const int R = rt.dim / 2;
     for (int i = 0; i < R; ++i) {
-      const float f = float(p3[rsel[size_t(i)]]) * inv_freq[size_t(i)];
+      const float f = float(p3[rt.sel[size_t(i)]]) * rt.inv_freq[size_t(i)];
       const float c = std::cos(f), s = std::sin(f), a = x[i], b = x[i + R];
       x[i] = a * c - b * s;
       x[i + R] = b * c + a * s;
@@ -1530,6 +1730,13 @@ struct Model::Impl {
   }
   size_t vAt(int j, int kvh, int d) const {
     return ((size_t(kvh) * (aDim / 16) + size_t(d / 16)) * ctx_pad + size_t(j)) * 16 + size_t(d % 16);
+  }
+  /// A sliding window's ring (Layer::ring): the same layouts over its 2 ring slots, at slot s.
+  size_t rkAt(const Layer& L, int s, int kvh, int d) const {
+    return ((size_t(kvh) * (2 * L.ring / 16) + size_t(s / 16)) * aDim + size_t(d)) * 16 + size_t(s % 16);
+  }
+  size_t rvAt(const Layer& L, int s, int kvh, int d) const {
+    return ((size_t(kvh) * (aDim / 16) + size_t(d / 16)) * 2 * L.ring + size_t(s)) * 16 + size_t(d % 16);
   }
 
   // ---- attention on the NPU ----------------------------------------------------
@@ -1754,36 +1961,116 @@ struct Model::Impl {
         float* out = &mix[size_t(t) * QH + size_t(hh) * D];
         float sg[512];
         if (gated) sigmoidN(&proj[size_t(t) * P + QH + size_t(hh) * D], sg, D);
+        const float hg = head_gate ? headGate(t, hh) : 1.f;
         for (int d = 0; d < D; ++d) {
           const float o = attn_acc[((size_t(kvh) * ndg + size_t(d / 8)) * M + size_t(m)) * 8 + size_t(d % 8)] * inv;
-          out[d] = gated ? o * sg[d] : o;
+          out[d] = gated ? o * sg[d] : head_gate ? o * hg : o;
         }
       }
     });
     tm.attention_ms -= tm.npu_ms - npu0;
   }
 
+  /// Row r's gate for head hh, a per-head output gate (LFM3): sigmoid of its gate row.
+  float headGate(int r, int hh) const {
+    return sigmoid(proj[size_t(r) * aProj + size_t((gated ? 2 : 1) * aHeads * aDim + 2 * aKv * aDim + hh)]);
+  }
+
+  /// A sliding-window layer's attention, rows pos0 .. pos0+rows-1 (their keys and values already in
+  /// the cache): each (row, kv head) a task of its own over the key tiles holding its window (the
+  /// window's keys and at most 15 on each side, masked), so a token gives the same bits fed alone
+  /// or in a block. The group's query vectors in fours (qkTile / pvTile, as attention()).
+  void attentionLocal(Layer& L, int rows, int pos0, int r0) {
+    const int D = aDim, QH = aHeads * D, group = aHeads / aKv, nv4 = (group + 3) / 4 * 4, W = L.window;
+    const float scale = 1.f / std::sqrt(float(D));
+    pool->run(rows * aKv, [&](int task, int w) {
+      const int t = task / aKv, kvh = task % aKv, p = pos0 + t;
+      const int lo = std::max(0, p - W + 1), j0 = lo / 16 * 16, jn = (p / 16 + 1) * 16 - j0;  // keys j0 ..
+      AttnScratch& ws = attn_ws[size_t(w)];
+      std::memcpy(ws.q.data(), &q[(size_t(t) * aHeads + size_t(kvh) * group) * D], sizeof(float) * size_t(group) * D);
+      std::fill(ws.q.begin() + long(group) * D, ws.q.begin() + long(nv4) * D, 0.f);
+      const int s0 = j0 % L.ring;                 // the keys j0 .. j0+jn-1 in slots s0 .. s0+jn-1
+      const half* kt = &L.kc[rkAt(L, s0, kvh, 0)];  // the tiles, [jn/16][D][16]
+      for (int j = 0; j < jn; j += 16)
+        for (int m = 0; m < nv4; m += 4)
+          qkTile(&ws.q[size_t(m) * D], D, kt + size_t(j / 16) * D * 16, &ws.s[size_t(m) * kAttnSpan + size_t(j)],
+                 kAttnSpan);
+      float sum[16];
+      for (int m = 0; m < nv4; ++m) {
+        float* pm = &ws.p[size_t(m / 4) * kAttnSpan * 4 + size_t(m % 4)];
+        if (m < group) {
+          float mx;
+          sum[m] = windowSoftmax(&ws.s[size_t(m) * kAttnSpan], lo - j0, p - j0 + 1, jn, scale, pm, mx);
+        } else {
+          for (int j = 0; j < jn; ++j) pm[size_t(j) * 4] = 0.f;  // the padding vectors: no weight
+        }
+      }
+      float o[4 * 16];
+      for (int d = 0; d < D; d += 16) {
+        const half* vt = &L.vc[rvAt(L, s0, kvh, d)];  // dims d .. d+15 over the keys, [jn][16]
+        for (int m = 0; m < nv4; m += 4) {
+          pvTile(&ws.p[size_t(m / 4) * kAttnSpan * 4], vt, jn, o, 16);
+          for (int u = 0; u < 4 && m + u < group; ++u) {
+            const int hh = kvh * group + m + u;
+            const float inv = 1.f / sum[m + u];
+            float* out = &mix[size_t(r0 + t) * QH + size_t(hh) * D + d];
+            if (gated) {
+              float sg[16];
+              sigmoidN(&proj[size_t(r0 + t) * aProj + QH + size_t(hh) * D + d], sg, 16);
+              for (int i = 0; i < 16; ++i) out[i] = o[u * 16 + i] * inv * sg[i];
+            } else {
+              const float hg = head_gate ? headGate(r0 + t, hh) : 1.f;
+              for (int i = 0; i < 16; ++i) out[i] = o[u * 16 + i] * inv * hg;
+            }
+          }
+        }
+      }
+    });
+  }
+
   void attention(Layer& L, int rows, int pos0, int r0 = 0) {
     // (r0: the rows' first row in proj and mix, for one sequence's row of a decodeBatch)
+    attentionKV(L, rows, pos0, r0);
+    if (L.window) {
+      attentionLocal(L, rows, pos0, r0);
+      return;
+    }
+    attentionGlobal(L, rows, pos0, r0);
+  }
+  /// The rows' queries (normed, rotated: into q) and their keys and values into the cache.
+  void attentionKV(Layer& L, int rows, int pos0, int r0) {
     const int P = aProj, D = aDim, QH = aHeads * D, KO = gated ? 2 * QH : QH;  // KO: the keys' offset
     for (int t = 0; t < rows; ++t) {
       const float* pr = &proj[size_t(r0 + t) * P];
       for (int hh = 0; hh < aHeads; ++hh) {
         float* qq = &q[(size_t(t) * aHeads + hh) * D];
         rmsnorm(pr + hh * D, L.q_norm, qq, D, eps);
-        rope(qq, &rpos[size_t(pos0 + t) * 3]);
+        rope(qq, &rpos[size_t(pos0 + t) * 3], ropes[size_t(L.rope)]);
       }
       for (int kvh = 0; kvh < aKv; ++kvh) {
         float k[512];
         rmsnorm(pr + KO + kvh * D, L.k_norm, k, D, eps);
-        rope(k, &rpos[size_t(pos0 + t) * 3]);
+        rope(k, &rpos[size_t(pos0 + t) * 3], ropes[size_t(L.rope)]);
         const float* v = pr + KO + aKv * D + kvh * D;
+        if (L.ring) {  // both of its slots
+          const int s = (pos0 + t) % L.ring;
+          for (const int sl : {s, s + L.ring}) {
+            half* kd = &L.kc[rkAt(L, sl, kvh, 0)];
+            for (int i = 0; i < D; ++i) kd[size_t(i) * 16] = half(k[i]);
+            for (int i = 0; i < D; ++i) L.vc[rvAt(L, sl, kvh, i)] = half(v[i]);
+          }
+          continue;
+        }
         half* kd = &L.kc[kAt(pos0 + t, kvh, 0)];  // dim d at kd[d * 16]
         for (int i = 0; i < D; ++i) kd[size_t(i) * 16] = half(k[i]);
         for (int i = 0; i < D; ++i) L.vc[vAt(pos0 + t, kvh, i)] = half(v[i]);
       }
     }
-    if (!attn_npu.empty()) {
+  }
+  /// A global layer's attention over the cache, causal (the rows' keys and values written).
+  void attentionGlobal(Layer& L, int rows, int pos0, int r0) {
+    const int P = aProj, D = aDim, QH = aHeads * D;
+    if (!attn_npu.empty() && L.attn_index >= 0) {
       AttnNpu& A = attn_npu[size_t(L.attn_index)];
       A.synced = std::min(A.synced, pos0);  // these positions were just (re)written
       if (rows > 2 && pos0 + rows >= kNpuAttnFrom) {
@@ -1932,10 +2219,213 @@ struct Model::Impl {
             float sg[512];
           sigmoidN(gate, sg, D);
           for (int i = 0; i < D; ++i) out[i] = o[i] * inv * sg[i];
+          } else if (head_gate) {
+            const float hg = headGate(r0 + t, hh);
+            for (int i = 0; i < D; ++i) out[i] = o[i] * inv * hg;
           } else {
             for (int i = 0; i < D; ++i) out[i] = o[i] * inv;
           }
         }
+    }
+  }
+
+  // ---- d1: a whole sequence through each layer before the next ---------------------
+  /// encode()'s per-worker scratch: scores [vectors][keys], numerators [vectors/4][keys][4],
+  /// query vectors [vectors][dim] (vectors: a kv head's group rounded up to 4).
+  struct EncScratch {
+    std::vector<float> s, p, q;
+  };
+  std::vector<EncScratch> enc_ws;
+  std::vector<float> enc_q, enc_proj;  // every position's queries (normed, rotated) and input projections
+  std::vector<float> last_h;           // the final norm's output after the last position fed
+  // feedMixed: per position from emb_from_base, whether its row is the one given (else its token's embedding)
+  const uint8_t* emb_from = nullptr;
+  int emb_from_base = 0;
+
+  /// Model::feedMixed: one prompt of tokens and given rows (an image's), in blocks as feed() takes a
+  /// prompt, each row as feeding it alone gives.
+  void feedMixed(const int32_t* ids, int n, const float* rows, const int32_t* pos3, int32_t placeholder) {
+    if (n <= 0) fail("feedMixed: no positions");
+    if (!opt.front.empty()) fail("feedMixed: every layer on this board (feedEmbeddings across two)");
+    if (rotated && !s0) fail("feedMixed: the model's residual rotation signs are missing (convert it again)");
+    std::vector<int32_t> tok(static_cast<size_t>(n));
+    std::vector<float> emb(size_t(n) * H, 0.f);
+    std::vector<uint8_t> from(size_t(n), 0);
+    int top = 0;
+    for (int i = 0, e = 0; i < n; ++i) {
+      tok[size_t(i)] = ids[i] < 0 ? placeholder : ids[i];  // (the draft layer's view of an image row)
+      if (ids[i] < 0) {
+        std::copy(rows + size_t(e) * H, rows + size_t(e + 1) * H, emb.begin() + long(i) * H);
+        from[size_t(i)] = 1;
+        ++e;
+      }
+    }
+    for (int i = 0; i < 3 * n; ++i) top = std::max(top, pos3[i]);
+    emb_from = from.data();
+    emb_from_base = pos;
+    try {
+      feed(tok.data(), n, nullptr, emb.data(), pos3);
+    } catch (...) {
+      emb_from = nullptr;
+      throw;
+    }
+    emb_from = nullptr;
+    rope_delta = top + 1 - pos;  // the next position after the largest given
+  }
+
+  /// A global layer's attention under d1's set mask, rows pos0.. of a sequence of n positions whose
+  /// keys and values are all in the cache, the rows' queries in q and projections in proj: position p
+  /// sees the keys [0, end) but [lo, hi): a state position (p < state) all n, a question's the state
+  /// and its own question (the keys [state, its start) are the questions before it). Sums in one
+  /// order per vector (qkTile, pvTile), the masked keys' numerators zero.
+  void attentionMasked(Layer& L, int rows, int pos0, int n, int state, const int32_t* qlo, const int32_t* qhi) {
+    // (On the CPU at any length: the NPU's float16 scores and numerators, which a long causal prompt
+    // takes, cost a state row reading thousands of keys both ways up to 1% of its output.)
+    const int D = aDim, QH = aHeads * D, group = aHeads / aKv, nv4 = (group + 3) / 4 * 4;
+    const int npad = (n + 15) / 16 * 16;
+    const float scale = 1.f / std::sqrt(float(D));
+    if (enc_ws.size() < size_t(pool->size())) enc_ws.resize(size_t(pool->size()));
+    for (EncScratch& ws : enc_ws) {
+      if (ws.s.size() < size_t(nv4) * npad) ws.s.resize(size_t(nv4) * npad), ws.p.resize(size_t(nv4) * npad);
+      if (ws.q.size() < size_t(nv4) * D) ws.q.resize(size_t(nv4) * D);
+    }
+    pool->run(rows * aKv, [&](int task, int w) {
+      const int t = task / aKv, kvh = task % aKv, p = pos0 + t;
+      const int end = p < state ? n : qhi[p], lo = p < state ? n : state, hi = p < state ? n : qlo[p];
+      const int jn = (end + 15) / 16 * 16;
+      EncScratch& ws = enc_ws[size_t(w)];
+      std::memcpy(ws.q.data(), &q[(size_t(t) * aHeads + size_t(kvh) * group) * D], sizeof(float) * size_t(group) * D);
+      std::fill(ws.q.begin() + long(group) * D, ws.q.begin() + long(nv4) * D, 0.f);
+      for (int j = 0; j < jn; j += 16)
+        for (int m = 0; m < nv4; m += 4)
+          qkTile(&ws.q[size_t(m) * D], D, &L.kc[kAt(j, kvh, 0)], &ws.s[size_t(m) * npad + size_t(j)], size_t(npad));
+      float sum[16];
+      for (int m = 0; m < nv4; ++m) {
+        float* pm = &ws.p[size_t(m / 4) * npad * 4 + size_t(m % 4)];
+        if (m < group)
+          sum[m] = maskedSoftmax(&ws.s[size_t(m) * npad], end, lo, hi, jn, scale, pm);
+        else
+          for (int j = 0; j < jn; ++j) pm[size_t(j) * 4] = 0.f;  // the padding vectors: no weight
+      }
+      float o[4 * 16];
+      for (int d = 0; d < D; d += 16) {
+        const half* vt = &L.vc[vAt(0, kvh, d)];  // dims d .. d+15 over the keys, [j][16]
+        for (int m = 0; m < nv4; m += 4) {
+          pvTile(&ws.p[size_t(m / 4) * npad * 4], vt, jn, o, 16);
+          for (int u = 0; u < 4 && m + u < group; ++u) {
+            const int hh = kvh * group + m + u;
+            const float inv = 1.f / sum[m + u];
+            float* out = &mix[size_t(t) * QH + size_t(hh) * D + d];
+            if (gated) {
+              float sg[16];
+              sigmoidN(&proj[size_t(t) * aProj + QH + size_t(hh) * D + d], sg, 16);
+              for (int i = 0; i < 16; ++i) out[i] = o[u * 16 + i] * inv * sg[i];
+            } else {
+              const float hg = head_gate ? headGate(t, hh) : 1.f;
+              for (int i = 0; i < 16; ++i) out[i] = o[u * 16 + i] * inv * hg;
+            }
+          }
+        }
+      }
+    });
+  }
+
+  /// Model::encode: every position's residual stream (its token's embedding, or the next given row),
+  /// then layer by layer every block of positions (layerForward: feed()'s arithmetic for a block);
+  /// under the set mask (state >= 0) a global attention layer's keys and values for every position
+  /// first, then its attention (attentionMasked) and the rest of it. The final norm of the wanted
+  /// positions into out. The context is emptied before and after.
+  void encode(const int32_t* ids, int n, const float* emb, int state, const int32_t* group, const int32_t* want,
+              int n_want, float* out) {
+    if (n <= 0) fail("encode: no tokens");
+    if (L0 != 0 || L1 != NL || !opt.front.empty()) fail("encode: every layer on this board");
+    if (n > opt.max_context)
+      fail("encode: " + std::to_string(n) + " tokens past max_context " + std::to_string(opt.max_context));
+    if (state > n) fail("encode: a state past the sequence");
+    std::vector<int32_t> qlo, qhi;  // each question position's question: [start, end)
+    if (state >= 0) {
+      qlo.assign(size_t(n), 0), qhi.assign(size_t(n), 0);
+      for (int p = state; p < n;) {
+        int e = p;
+        while (e < n && group[e] == group[p]) ++e;
+        for (int i = p; i < e; ++i) qlo[size_t(i)] = p, qhi[size_t(i)] = e;
+        p = e;
+      }
+      for (int p = 0; p < state; ++p)
+        if (group[p] >= 0) fail("encode: a question number in the state (the state takes -1)");
+      for (int p = state; p < n; ++p) {
+        if (group[p] < 0) fail("encode: every position after the state in a question (its number, 0 or more)");
+        if (p > state && group[p] != group[p - 1] && std::find(group + state, group + p, group[p]) != group + p)
+          fail("encode: each question's positions in one run");
+      }
+    }
+    for (int i = 0; i < n_want; ++i)
+      if (want[i] < 0 || want[i] >= n) fail("encode: a wanted position past the sequence");
+    cpu_set_t saved;
+    const bool pinned = first_cpu >= 0 && pthread_getaffinity_np(pthread_self(), sizeof(saved), &saved) == 0 &&
+                        pinTo(first_cpu);
+    const auto t0 = Clock::now();
+    reset();
+    for (AttnNpu& A : attn_npu) A.synced = 0;  // (the caches are rewritten)
+    std::vector<float> hs(size_t(n) * H);
+    for (int i = 0, e = 0; i < n; ++i) {
+      float* x = &hs[size_t(i) * H];
+      if (ids[i] >= 0) {
+        embedRow(ids[i], x);
+      } else {
+        if (!emb) fail("encode: a negative id with no row given for it");
+        std::copy(emb + size_t(e) * H, emb + size_t(e + 1) * H, x);
+        ++e;
+        if (rotated) rotateResidual(x);
+      }
+      int32_t* r = &rpos[size_t(i) * 3];
+      r[0] = r[1] = r[2] = i;
+    }
+    const int C = pass[kBlock].M, QH = aHeads * aDim;
+    for (int l = L0; l < L1; ++l) {
+      Layer& L = layers[size_t(l)];
+      if (state < 0 || !L.attn || L.window) {
+        for (int p0 = 0; p0 < n; p0 += C) {
+          const int rows = std::min(C, n - p0);
+          layerForward(L, passFor(rows), rows, p0, &hs[size_t(p0) * H], false);
+        }
+        continue;
+      }
+      enc_q.resize(size_t(n) * QH);
+      enc_proj.resize(size_t(n) * aProj);
+      for (int p0 = 0; p0 < n; p0 += C) {
+        const int rows = std::min(C, n - p0);
+        layerIn(L, passFor(rows), rows, &hs[size_t(p0) * H]);
+        attentionKV(L, rows, p0, 0);
+        std::copy(q.begin(), q.begin() + long(rows) * QH, enc_q.begin() + long(p0) * QH);
+        std::copy(proj.begin(), proj.begin() + long(rows) * aProj, enc_proj.begin() + long(p0) * aProj);
+      }
+      for (int p0 = 0; p0 < n; p0 += C) {
+        const int rows = std::min(C, n - p0), k = passFor(rows);
+        std::copy(enc_q.begin() + long(p0) * QH, enc_q.begin() + long(p0 + rows) * QH, q.begin());
+        std::copy(enc_proj.begin() + long(p0) * aProj, enc_proj.begin() + long(p0 + rows) * aProj, proj.begin());
+        const auto c0 = Clock::now();
+        {
+          HoldCpu hold;
+          attentionMasked(L, rows, p0, n, state, qlo.data(), qhi.data());
+        }
+        tm.attention_ms += msSince(c0);
+        layerOut(L, k, rows, &hs[size_t(p0) * H]);
+      }
+    }
+    for (int i = 0; i < n_want; ++i) finalNorm(&hs[size_t(want[i]) * H], out + size_t(i) * H, final_norm);
+    reset();
+    for (AttnNpu& A : attn_npu) A.synced = 0;
+    tm.prefill_ms += msSince(t0);
+    tm.prefill_tokens += n;
+    if (pinned) pthread_setaffinity_np(pthread_self(), sizeof(saved), &saved);
+  }
+
+  void tokenLogits(const float* hidden, int n, const int32_t* tokens, int n_tokens, float* out) const {
+    std::vector<float> e(static_cast<size_t>(H));
+    for (int j = 0; j < n_tokens; ++j) {
+      embedRow(tokens[j], e.data());
+      for (int i = 0; i < n; ++i) out[size_t(i) * n_tokens + size_t(j)] = dotF32(e.data(), hidden + size_t(i) * H, H);
     }
   }
 
@@ -2102,14 +2592,7 @@ struct Model::Impl {
   /// state after the first to the spare copy (and the second's to the live one).
   void layerForward(Layer& L, int k, int rows, int pos0, float* hr, bool spec, const int* sq = nullptr,
                     const int* prow = nullptr) {
-    Pass& P = passOf(L, k);
-    const int PN = L.attn ? aProj : gProj, MX = L.attn ? aHeads * aDim : gHeads * gDim;
-    forRows(rows, [&](int t0, int t1, int) {
-      for (int t = t0; t < t1; ++t) rmsnorm(&hr[size_t(t) * H], L.in_norm, &xn[size_t(t) * H], H, eps);
-    });
-    putIn(P, L.in_proj, *P.x, P.x4.get(), xn.data(), H, rows, H, L.ab.N > 0);
-    runProg(*L.prog[k][0]);
-    getOut(P, L.in_proj, *P.proj, rows, proj.data(), PN, L.ab.N ? &L.ab : nullptr);
+    layerIn(L, k, rows, hr);
     const auto c0 = Clock::now();
     if (sq) {  // decodeBatch: each row its own sequence's
       batchMixer(L, rows, sq, prow);
@@ -2118,10 +2601,30 @@ struct Model::Impl {
       HoldCpu hold;  // (its scratch and the NPU attention buffers are shared)
       attention(L, rows, pos0);
       tm.attention_ms += msSince(c0);
+    } else if (L.sconv) {
+      shortConv(L, rows, spec);
+      tm.gdn_ms += msSince(c0);
     } else {
       pool->run(gKHeads, [&](int kh, int w) { gdnHead(L, kh, rows, spec, w); });
       tm.gdn_ms += msSince(c0);
     }
+    layerOut(L, k, rows, hr);
+  }
+  /// A layer's first part over `rows` rows of hr: the norm and the input projection (into proj).
+  void layerIn(Layer& L, int k, int rows, const float* hr) {
+    Pass& P = passOf(L, k);
+    const int PN = L.attn ? aProj : L.sconv ? 3 * H : gProj;
+    forRows(rows, [&](int t0, int t1, int) {
+      for (int t = t0; t < t1; ++t) rmsnorm(&hr[size_t(t) * H], L.in_norm, &xn[size_t(t) * H], H, eps);
+    });
+    putIn(P, L.in_proj, *P.x, P.x4.get(), xn.data(), H, rows, H, L.ab.N > 0);
+    runProg(*L.prog[k][0]);
+    getOut(P, L.in_proj, *P.proj, rows, proj.data(), PN, L.ab.N ? &L.ab : nullptr);
+  }
+  /// A layer's last part, after its mixer wrote mix: the output projection into the stream, the MLP.
+  void layerOut(Layer& L, int k, int rows, float* hr) {
+    Pass& P = passOf(L, k);
+    const int MX = L.attn ? aHeads * aDim : L.sconv ? H : gHeads * gDim;
     if (rotated)
       forRows(rows, [&](int t0, int t1, int) {
         for (int t = t0; t < t1; ++t) rotate(&mix[size_t(t) * MX], L.attn ? s_o : s_out, MX);
@@ -2130,7 +2633,11 @@ struct Model::Impl {
     runProg(*L.prog[k][1]);
     getOut(P, L.out_proj, *P.o, rows, tmp.data(), H, nullptr);
     forRows(rows, [&](int t0, int t1, int) {
-      for (size_t i = size_t(t0) * H; i < size_t(t1) * H; ++i) hr[i] += tmp[i];
+      if (L.sand_op) {
+        for (int t = t0; t < t1; ++t) addNormed(&hr[size_t(t) * H], &tmp[size_t(t) * H], L.sand_op);
+      } else {
+        for (size_t i = size_t(t0) * H; i < size_t(t1) * H; ++i) hr[i] += tmp[i];
+      }
       for (int t = t0; t < t1; ++t) rmsnorm(&hr[size_t(t) * H], L.post_norm, &xn[size_t(t) * H], H, eps);
     });
     putIn(P, L.gate_up, *P.x, P.x4.get(), xn.data(), H, rows, H, false);
@@ -2189,8 +2696,26 @@ struct Model::Impl {
     runProg(*L.prog[k][3]);
     getOut(P, L.down, *P.d, rows, tmp.data(), H, nullptr);
     forRows(rows, [&](int t0, int t1, int) {
-      for (size_t i = size_t(t0) * H; i < size_t(t1) * H; ++i) hr[i] += tmp[i];
+      if (L.sand_ffn) {
+        for (int t = t0; t < t1; ++t) addNormed(&hr[size_t(t) * H], &tmp[size_t(t) * H], L.sand_ffn);
+      } else {
+        for (size_t i = size_t(t0) * H; i < size_t(t1) * H; ++i) hr[i] += tmp[i];
+      }
     });
+  }
+  /// A sandwich norm: h += rmsnorm(x) g (a block's output normed before it joins the stream). With
+  /// the rotations x comes in the original basis (its layer's weights are not rotated on the output
+  /// side: the norm needs that basis) and its normed form joins the stream's, (rmsnorm(x) g) Q; x is
+  /// overwritten then.
+  void addNormed(float* h, float* x, const float* g) const {
+    const float r = rmsFactor(x, H, eps);
+    if (rotated) {
+      for (int i = 0; i < H; ++i) x[i] = x[i] * r * g[i];
+      rotate(x, s0, H);  // (rm == 1: load() checked)
+      for (int i = 0; i < H; ++i) h[i] += x[i];
+      return;
+    }
+    for (int i = 0; i < H; ++i) h[i] += x[i] * r * g[i];
   }
 
   /// fn(t0, t1, worker) over rows 0..rows in ranges, on the threads when there are
@@ -2253,7 +2778,7 @@ struct Model::Impl {
     setRpos(rows, pos0, pos3);
     for (int t = 0; t < rows; ++t) {
       float* x = &hr[size_t(t) * H];
-      if (emb) {
+      if (emb && (!emb_from || emb_from[pos0 + t - emb_from_base])) {
         std::copy(emb + size_t(t) * H, emb + size_t(t + 1) * H, x);
         if (rotated) rotateResidual(x);
       } else {
@@ -2270,6 +2795,7 @@ struct Model::Impl {
     for (int t = mtp || every ? 0 : rows - 1; t < rows; ++t)
       finalNorm(&hr[size_t(t) * H], mtp ? &hfin[size_t(t) * H] : &xn[size_t(t) * H], final_norm);
     const float* fin = mtp ? hfin.data() : xn.data();
+    last_h.assign(fin + size_t(rows - 1) * H, fin + size_t(rows) * H);
     if (every) {
       Pass& P = pass[k];
       put(P, *P.x, fin, H, rows, H);
@@ -2870,7 +3396,10 @@ struct Model::Impl {
     s.f.clear();
     s.kv.clear();
     auto keep = [&](const Layer& L, int n) {
-      if (L.attn) {  // the key tiles of the first n positions, and each value tile's first n rows
+      if (L.ring) {  // a sliding window's ring, as it is
+        s.kv.insert(s.kv.end(), L.kc.begin(), L.kc.end());
+        s.kv.insert(s.kv.end(), L.vc.begin(), L.vc.end());
+      } else if (L.attn) {  // the key tiles of the first n positions, and each value tile's first n rows
         const size_t ke = size_t((n + 15) / 16) * 16 * aDim;
         for (int kvh = 0; kvh < aKv; ++kvh) {
           const long k0 = long(kAt(0, kvh, 0));
@@ -2901,6 +3430,20 @@ struct Model::Impl {
   void restore(const Model::State::Data& s) {
     for (AttnNpu& A : attn_npu) A.synced = 0;  // the cache is another context's now
     if (s.vocab != V || s.layers != NL || s.pos > opt.max_context) fail("restore: a state of another model");
+    {  // the sizes save() gives this model (a sliding window's ring depends on prefill_chunk), before any copy
+      size_t nf = 0, nkv = 0;
+      auto need = [&](const Layer& L, int n) {
+        if (L.ring)
+          nkv += L.kc.size() + L.vc.size();
+        else if (L.attn)
+          nkv += size_t(aKv) * aDim * (size_t((n + 15) / 16) * 16 + size_t(n));
+        else
+          nf += L.conv_state[0].size() + L.state[0].size();
+      };
+      for (const Layer& L : layers) need(L, s.pos);
+      if (mtp) need(mtp_layer, s.mtp_pos);
+      if (nf != s.f.size() || nkv != s.kv.size()) fail("restore: a state of another model");
+    }
     if (!opt.front.empty()) {
       frontNeed();
       if (!s.front_id || s.front_epoch != front_epoch)
@@ -2916,7 +3459,12 @@ struct Model::Impl {
     std::copy(s.logits.begin(), s.logits.end(), logits.begin());
     size_t f = 0, kv = 0;
     auto put = [&](Layer& L, int n) {
-      if (L.attn) {  // as save() laid them out
+      if (L.ring) {
+        std::copy(s.kv.begin() + long(kv), s.kv.begin() + long(kv + L.kc.size()), L.kc.begin());
+        kv += L.kc.size();
+        std::copy(s.kv.begin() + long(kv), s.kv.begin() + long(kv + L.vc.size()), L.vc.begin());
+        kv += L.vc.size();
+      } else if (L.attn) {  // as save() laid them out
         const size_t ke = size_t((n + 15) / 16) * 16 * aDim;
         for (int kvh = 0; kvh < aKv; ++kvh, kv += ke)
           std::copy(s.kv.begin() + long(kv), s.kv.begin() + long(kv + ke), L.kc.begin() + long(kAt(0, kvh, 0)));
@@ -3079,6 +3627,19 @@ const float* Model::feedEmbeddings(const float* rows, const int32_t* pos3, int n
   return m.logits.data();
 }
 int Model::ropePosition() const { return p_->pos + p_->rope_delta; }
+
+void Model::encode(const int32_t* ids, int n, const float* rows, int state, const int32_t* group,
+                   const int32_t* want, int n_want, float* out) {
+  p_->encode(ids, n, rows, state, group, want, n_want, out);
+}
+void Model::tokenLogits(const float* hidden, int n, const int32_t* tokens, int n_tokens, float* out) const {
+  p_->tokenLogits(hidden, n, tokens, n_tokens, out);
+}
+const std::vector<float>& Model::lastHidden() const { return p_->last_h; }
+const float* Model::feedMixed(const int32_t* ids, int n, const float* rows, const int32_t* pos3, int32_t placeholder) {
+  p_->feedMixed(ids, n, rows, pos3, placeholder);
+  return p_->logits.data();
+}
 
 void Model::serveFront(const std::string& host, int port) { p_->serveFront(host, port); }
 

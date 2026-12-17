@@ -30,6 +30,8 @@ import os
 import threading
 from typing import Iterator, Optional, Sequence
 
+import numpy as np
+
 from . import _chatfmt
 from ._grammar import gbnf_literal, json_grammar, json_object_grammar
 
@@ -88,6 +90,7 @@ class Model:
         self._m = _native().LlmModel.load(path, max_context, prefill_chunk, threads, pin_threads, all_logits,
                                           speculative, npu_core, npu_attention, overlap, front, front_layers,
                                           address_space_split, sequences)
+        self._front = bool(front)
         tok = self.manifest.get("tokenizer", {})
         self._tok = None
         self._tok_file = os.path.join(path, tok.get("file", "tokenizer.json"))
@@ -118,8 +121,8 @@ class Model:
         if self._vision is None and "vision" in self.manifest:
             with self._lock:
                 if self._vision is None and "vision" in self.manifest:
-                    from .vision import Vision
-                    self._vision = Vision(self.path, self.manifest["vision"])
+                    from .vision import open_vision
+                    self._vision = open_vision(self.path, self.manifest["vision"])
         return self._vision
 
     # ── tokens ────────────────────────────────────────────────────────────────────────
@@ -390,9 +393,52 @@ class Model:
         self._ctx.extend(todo)
         return nxt, kept
 
+    def _image_rows(self, ids: list, i: int, images: Optional[dict]) -> tuple:
+        """The image whose negative id starts at ids[i]: its rows (encoded once, then cached), its
+        prepared shape and the index past its run."""
+        v = self.vision
+        rgb = images.get(ids[i]) if images else None
+        if rgb is None:
+            with self._lock:
+                rgb = self._images.get(ids[i])
+        if v is None or rgb is None:
+            raise ValueError("negative ids stand for images given in chat messages")
+        count = v.tokens(rgb.shape)
+        j, n = i, len(ids)
+        while j < n and ids[j] == ids[i] and j - i < count:
+            j += 1
+        if j - i != count:
+            raise ValueError("an image's rows are fed whole")
+        rows = self._rows.get(ids[i])
+        if rows is None:
+            rows = v.embed(rgb)
+            self._rows[ids[i]] = rows
+            while len(self._rows) > 8:
+                self._rows.popitem(last=False)
+        return rows, rgb.shape, j
+
     def _feed(self, ids: list, sampler=None, images: Optional[dict] = None):
         """Feeds ids, an image's rows where its negative id stands (its pixels from `images`, else
-        from the cache of recent images); with a sampler, returns the token sampled after them."""
+        from the cache of recent images); with a sampler, returns the token sampled after them.
+        Tokens and images go in as one prompt (in blocks across them), each row's numbers what
+        feeding the runs one by one gives."""
+        if any(t < 0 for t in ids) and not self._front:
+            v = self.vision
+            rows, pos3, cur, i = [], [], self._m.rope_position, 0
+            while i < len(ids):
+                if ids[i] >= 0:
+                    pos3.append((cur, cur, cur))
+                    cur, i = cur + 1, i + 1
+                    continue
+                r, shape, i = self._image_rows(ids, i, images)
+                p = v.positions(shape, cur)
+                rows.append(r)
+                pos3.extend(map(tuple, p))
+                cur = int(p.max()) + 1
+            self._m.feed_mixed(np.array(ids, np.int32),
+                               np.ascontiguousarray(np.concatenate(rows), dtype=np.float32),
+                               np.ascontiguousarray(pos3, dtype=np.int32), v.image_token)
+            return self._m.sample(sampler) if sampler is not None else None
         i, n = 0, len(ids)
         while i < n:
             j = i
@@ -404,24 +450,8 @@ class Model:
                 self._m.feed(ids[i:j])
             else:
                 v = self.vision
-                rgb = images.get(ids[i]) if images else None
-                if rgb is None:
-                    with self._lock:
-                        rgb = self._images.get(ids[i])
-                if v is None or rgb is None:
-                    raise ValueError("negative ids stand for images given in chat messages")
-                count = v.tokens(rgb.shape)
-                while j < n and ids[j] == ids[i] and j - i < count:
-                    j += 1
-                if j - i != count:
-                    raise ValueError("an image's rows are fed whole")
-                rows = self._rows.get(ids[i])
-                if rows is None:
-                    rows = v.embed(rgb)
-                    self._rows[ids[i]] = rows
-                    while len(self._rows) > 8:
-                        self._rows.popitem(last=False)
-                self._m.feed_embeddings(rows, v.positions(rgb.shape, self._m.rope_position), v.image_token)
+                rows, shape, j = self._image_rows(ids, i, images)
+                self._m.feed_embeddings(rows, v.positions(shape, self._m.rope_position), v.image_token)
             i = j
         return self._m.sample(sampler) if sampler is not None else None
 
@@ -535,11 +565,11 @@ class Model:
         n = len(whole) - len(head)
         return len(ids) - n if 0 < n < len(ids) and whole[:len(head)] == head else 0
 
-    @staticmethod
-    def _marked(messages: list) -> tuple:
+    def _marked(self, messages: list) -> tuple:
         """The messages with every image part replaced by its placeholder text, and the parts."""
         parts_out, msgs = [], []
-        mark = {"type": "text", "text": "<|vision_start|><|image_pad|><|vision_end|>"}
+        mark = {"type": "text", "text": getattr(self.vision, "placeholder", None) or
+                "<|vision_start|><|image_pad|><|vision_end|>"}
         for m in messages:
             c = m.get("content")
             if isinstance(c, list):
@@ -586,7 +616,7 @@ class Model:
         ids = self.encode(self.chat_prompt(msgs, enable_thinking=enable_thinking, tools=tools))
         pad, v = self.vision.image_token, self.vision
         if ids.count(pad) != len(images):
-            raise _chatfmt.ChatError("the text itself holds <|image_pad|>")
+            raise _chatfmt.ChatError(f"the text itself holds {self.tokenizer.id_to_token(pad)}")
         out, pixels, k = [], {}, 0
         for t in ids:
             if t != pad:

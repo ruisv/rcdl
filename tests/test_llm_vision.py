@@ -258,6 +258,12 @@ def _make_stub_model(llm, tmp_path, sequences=2, steps=1, step_s=0.0):
             self.fed_images += 1
             self.rope_position += int(rows.shape[0])
 
+        def feed_mixed(self, ids, rows, pos3, image_token):
+            ids = [int(t) for t in ids]
+            assert sum(t < 0 for t in ids) == rows.shape[0] and len(pos3) == len(ids)
+            self.fed_images += sum(t < 0 and (i == 0 or ids[i - 1] != t) for i, t in enumerate(ids))
+            self.rope_position = int(np.max(pos3)) + 1
+
         def save(self):
             return object()
 
@@ -281,6 +287,7 @@ def _make_stub_model(llm, tmp_path, sequences=2, steps=1, step_s=0.0):
     m._system = set()
     m.prefix_cache = 0
     m.front = ""
+    m._front = False
     m.stop_ids = [2]
     m.last_logprobs = []
     m.chat_format = llm._chatfmt.ChatFormat(dialect="qwen3.5")
@@ -502,3 +509,112 @@ def test_an_error_after_a_stream_started_ends_the_stream(tmp_path, monkeypatch):
         finally:
             srv.shutdown()
             srv.server_close()
+
+
+# ── LFM3-VL: a tower in pieces, its convolutions on the CPU between them ────────────────────
+def _raster_conv(x, taps):
+    """A 3 x 3 depthwise convolution (zero padding) over a raster grid [gh, gw, C]."""
+    gh, gw, _ = x.shape
+    p = np.zeros((gh + 2, gw + 2, x.shape[2]), np.float64)
+    p[1:-1, 1:-1] = x
+    return sum(taps[t] * p[t // 3:t // 3 + gh, t % 3:t % 3 + gw] for t in range(9))
+
+
+@pytest.mark.parametrize("gh,gw", [(2, 2), (4, 6), (6, 4), (18, 32), (26, 20)])
+def test_the_gated_convolution_runs_on_the_grid_of_merge_ordered_rows(gh, gw):
+    rng = np.random.default_rng(gh * 100 + gw)
+    C, n = 8, gh * gw
+    bx = rng.standard_normal((n + 12, C)).astype(np.float32)  # (12 rows of padding)
+    c = rng.standard_normal((n + 12, C)).astype(np.float32)
+    taps = rng.standard_normal((9, C)).astype(np.float32)
+    rows, cols = vision.patch_rows_cols(gh, gw)
+    raster = np.zeros((gh, gw, C))
+    raster[rows, cols] = bx[:n]
+    want = c[:n] * _raster_conv(raster, taps)[rows, cols]
+    z = vision.gated_conv_reference(bx, c, taps, gh, gw)
+    np.testing.assert_allclose(z[:n], want, rtol=1e-5, atol=1e-5)
+    assert (z[n:] == 0).all()
+    nb = vision.conv_grid(gh, gw)
+    assert (nb[:, 4] == np.arange(n)).all()  # the centre tap is the patch itself
+    assert ((nb >= 0).sum(1) == 9).sum() == (gh - 2) * (gw - 2)  # inner patches see all nine
+
+
+def test_the_native_gated_convolution_matches_numpy():
+    rcdl_py = pytest.importorskip("rcdl_py")
+    rng = np.random.default_rng(1)
+    for gh, gw, C in ((2, 2, 8), (18, 32, 1024), (26, 20, 1024), (48, 48, 64)):
+        n = gh * gw
+        bx, c = (rng.standard_normal((n + 4, C)).astype(np.float32) for _ in range(2))
+        taps = rng.standard_normal((9, C)).astype(np.float32)
+        z = rcdl_py.llm_vision_conv(bx, c, taps, gh, gw)
+        np.testing.assert_allclose(z, vision.gated_conv_reference(bx, c, taps, gh, gw), rtol=1e-5, atol=1e-5)
+    with pytest.raises(ValueError):
+        rcdl_py.llm_vision_conv(bx, c, taps, 3, 2)  # odd side
+    with pytest.raises(ValueError):
+        rcdl_py.llm_vision_conv(bx[:10], c[:10], taps, 48, 48)  # fewer rows than patches
+
+
+LFM3_TYPES = ["conv", "conv", "full_attention", "conv", "full_attention", "conv", "full_attention", "conv",
+              "full_attention", "conv", "full_attention", "conv", "full_attention", "conv"]
+
+
+def test_the_lfm3_tower_splits_at_each_convolution():
+    plan = vision.lfm3_plan(LFM3_TYPES)
+    assert len(plan) == 9  # 8 convolutions
+    assert plan[0] == (None, [], 0) and plan[1] == (0, [], 1) and plan[2] == (1, [2], 3)
+    assert plan[-1] == (13, [], None)
+    assert [bool(p[1]) for p in plan] == [False, False] + [True] * 6 + [False]
+    assert sorted(j for p in plan for j in p[1]) == [i for i, t in enumerate(LFM3_TYPES) if t != "conv"]
+    with pytest.raises(ValueError):
+        vision.lfm3_plan(["conv", "sliding_attention"])
+
+
+def _lfm3_model(tmp_path, capacity=64):
+    model = tmp_path / "m"
+    model.mkdir()
+    (model / "model.json").write_text(json.dumps({
+        "arch": "lfm3_hybrid", "config": {}, "tokenizer": {"special": {"<|image|>": 125030}}}))
+    plan = vision.lfm3_plan(LFM3_TYPES)
+    for k in range(len(plan)):
+        (tmp_path / f"vision_{capacity}_p{k}.rnpu").write_bytes(b"rnpu%d" % k)
+    np.savez(tmp_path / f"vision_{capacity}.npz", kind="lfm3", conv_taps=np.ones((8, 9, 4), np.float32),
+             inv_freq=np.asarray([1.0, 0.1], np.float32), patches=np.int64(capacity), pieces=np.int64(len(plan)),
+             attention=np.array([bool(p[1]) for p in plan]), head_dim=np.int64(8))
+    return model
+
+
+def test_an_lfm3_encoder_attaches_with_its_pieces(tmp_path, monkeypatch):
+    _import_llm_with_stub(monkeypatch)
+    from rcdl.llm import vision as pkg_vision
+    model = _lfm3_model(tmp_path)
+    spec = pkg_vision.attach(str(model), str(tmp_path / "vision_64_p0.rnpu"))
+    assert spec["kind"] == "lfm3" and spec["image_token"] == 125030 and spec["patches"] == 64
+    assert spec["pieces"] == [f"vision_64_p{k}.rnpu" for k in range(9)]
+    assert spec["placeholder"] == "<|vision_start|><|image|><|vision_end|>"
+    assert spec["max_pixels"] == 64 * 256 and spec["attention"][2] and not spec["attention"][1]
+    m = json.loads((model / "model.json").read_text())
+    assert set(m["files"]) == set(spec["pieces"]) | {"vision_64.npz"}
+    (tmp_path / "vision_64_p5.rnpu").unlink()
+    with pytest.raises(ValueError, match="p5"):
+        pkg_vision.attach(str(model), str(tmp_path / "vision_64_p0.rnpu"))
+
+
+def test_an_lfm3_image_takes_one_position_per_row_and_padded_inputs(tmp_path, monkeypatch):
+    _import_llm_with_stub(monkeypatch)
+    from rcdl.llm import vision as pkg_vision
+    model = _lfm3_model(tmp_path)
+    spec = pkg_vision.attach(str(model), str(tmp_path / "vision_64_p0.rnpu"))
+    v = pkg_vision.open_vision(str(model), spec)
+    assert isinstance(v, pkg_vision.Lfm3Vision)
+    p = v.positions((128, 64, 3), 10)  # 8 x 4 patches -> 8 rows
+    np.testing.assert_array_equal(p, np.repeat(np.arange(10, 18, dtype=np.int32)[:, None], 3, 1))
+    rgb = np.random.default_rng(0).integers(0, 256, (128, 64, 3), dtype=np.uint8)
+    x, cos, sin, mask = v.inputs(rgb)
+    assert x.shape == (64, 1536) and cos.shape == sin.shape == (64, 1, 8) and mask.shape == (1, 1, 64)
+    np.testing.assert_array_equal(x[:32], vision.patches(rgb))
+    assert (x[32:] == 0).all() and (mask[..., :32] == 0).all() and (mask[..., 32:] == vision.MASKED).all()
+    c, s = vision.rotary(np.asarray([1.0, 0.1], np.float32), 8, 4)
+    np.testing.assert_array_equal(cos[:32, 0], c)
+    assert (cos[32:] == 1).all() and (sin[32:] == 0).all()
+    with pytest.raises(ValueError, match="kind"):
+        pkg_vision.open_vision(str(model), dict(spec, kind="other"))

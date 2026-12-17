@@ -17,6 +17,14 @@ Making the encoder (on a PC with torch and transformers, then the repository's N
 
 `attach` copies the encoder (and the .npz beside it: the learned position table and the rotary
 frequencies) into the model directory and records it in model.json.
+
+An LFM3-VL model's tower (gated convolution and attention layers over the image's patch grid) runs
+in pieces, its 3 x 3 convolutions on the CPU between them, so one build takes every grid:
+
+    python -m rcdl.llm.vision export-lfm3 LFM3-VL-2B out/ --image photo.jpg   # out/vision_576_p*.onnx, ...
+    for f in out/vision_576_p*.onnx; do PYTHONPATH=scripts python -m rnpu $f ${f%.onnx}.rnpu \
+        --precision fp16 --sample ${f%.onnx}_sample.npz; done
+    python -m rcdl.llm.vision attach lfm3-vl-2b-w8 out/vision_576_p0.rnpu
 """
 from __future__ import annotations
 
@@ -205,6 +213,7 @@ class Vision:
         self.capacity = int(spec["patches"])
         self.min_pixels, self.max_pixels = int(spec["min_pixels"]), int(spec["max_pixels"])
         self.image_token = int(spec["image_token"])
+        self.placeholder = spec.get("placeholder", "<|vision_start|><|image_pad|><|vision_end|>")
         self.mean, self.std = spec.get("mean", (0.5,) * 3), spec.get("std", (0.5,) * 3)
         tables = np.load(os.path.join(model_dir, spec["tables"]))
         self._pos, self._inv_freq = tables["pos_embed"].astype(np.float32), tables["inv_freq"]
@@ -254,6 +263,175 @@ class Vision:
 
     def positions(self, shape, start: int) -> np.ndarray:
         return positions(shape, start)
+
+
+# ── LFM3-VL ──────────────────────────────────────────────────────────────────────────
+# LiquidAI's LFM3-VL tower: a linear patchifier and an RMSNorm, then layers of two kinds, each
+# followed by a SwiGLU MLP (pre-norms only): gated convolution layers (in_proj to B, C and x; a
+# 3 x 3 depthwise convolution of B * x over the image's patch grid; C times that; out_proj) and
+# bidirectional attention layers (grouped queries, RMSNorm on each query and key head, the 2D
+# rotary embedding of `rotary`). A projector (LayerNorm, then each 2 x 2 block's four rows side by
+# side through Linear, GELU, Linear) makes the language model's rows. The NPU runs the tower in
+# pieces, because a convolution's grid is the image's own while a compiled piece has one shape:
+# piece k ends with convolution layer k's in_proj (outputs: the residual stream h, B * x and C),
+# the CPU convolves (z = C * conv(B * x), rcdl_py.llm_vision_conv), and piece k + 1 starts with
+# that layer's out_proj. The patches stay in merge-block order (Hugging Face's) throughout; the
+# padding up to the pieces' patch count is masked out of the attention and never convolved.
+
+
+def lfm3_plan(layer_types) -> list:
+    """The pieces of an LFM3-VL tower with these layer types: per piece (finish, layers, start):
+    the convolution layer whose out_proj and MLP it starts with (None: it starts with the
+    patchifier), the attention layers it runs whole, the convolution layer whose norm and in_proj
+    it ends with (None: it ends with the projector)."""
+    convs = [i for i, t in enumerate(layer_types) if t == "conv"]
+    if set(layer_types) - {"conv", "full_attention"}:
+        raise ValueError(f"LFM3-VL tower: layer types {sorted(set(layer_types))!r}")
+    plan, prev = [], None
+    for c in convs + [None]:
+        lo = 0 if prev is None else prev + 1
+        hi = len(layer_types) if c is None else c
+        plan.append((prev, list(range(lo, hi)), c))
+        prev = c
+    return plan
+
+
+def conv_grid(gh: int, gw: int) -> np.ndarray:
+    """Each patch's 3 x 3 neighbourhood, patches in merge-block order: [gh * gw, 9] rows (the
+    kernel's taps row by row), -1 past the grid's edge."""
+    rows, cols = patch_rows_cols(gh, gw)
+    index = np.empty((gh, gw), np.int64)
+    index[rows, cols] = np.arange(gh * gw)
+    nb = np.full((gh * gw, 9), -1, np.int64)
+    for t in range(9):
+        rr, cc = rows + t // 3 - 1, cols + t % 3 - 1
+        ok = (rr >= 0) & (rr < gh) & (cc >= 0) & (cc < gw)
+        nb[ok, t] = index[rr[ok], cc[ok]]
+    return nb
+
+
+def gated_conv_reference(bx: np.ndarray, c: np.ndarray, taps: np.ndarray, gh: int, gw: int) -> np.ndarray:
+    """rcdl_py.llm_vision_conv in numpy: c * conv(bx) over the gh x gw grid for the first gh * gw
+    rows (merge-block order), 0 for the rest. bx, c [rows, channels]; taps [9, channels]."""
+    n = gh * gw
+    nb = conv_grid(gh, gw)
+    acc = np.zeros((n, bx.shape[1]), np.float32)
+    for t in range(9):
+        ok = nb[:, t] >= 0
+        acc[ok] += taps[t].astype(np.float32) * bx[nb[ok, t]].astype(np.float32)
+    z = np.zeros(bx.shape, np.float32)
+    z[:n] = c[:n] * acc
+    return z
+
+
+def gated_conv(bx: np.ndarray, c: np.ndarray, taps: np.ndarray, gh: int, gw: int) -> np.ndarray:
+    """The gated convolution between two pieces (the native one when rcdl is built, else numpy)."""
+    try:
+        import rcdl_py
+    except ImportError:  # pragma: no cover (no build: tests on a PC)
+        return gated_conv_reference(bx, c, taps, gh, gw)
+    f32 = lambda a: np.ascontiguousarray(a, dtype=np.float32)  # noqa: E731
+    return rcdl_py.llm_vision_conv(f32(bx), f32(c), f32(taps), gh, gw)
+
+
+def lfm3_inputs(rgb: np.ndarray, inv_freq: np.ndarray, capacity: int, mean=(0.5, 0.5, 0.5), std=(0.5, 0.5, 0.5),
+                tables: Optional[tuple] = None) -> list:
+    """A prepared image (sides a multiple of 32) -> the LFM3-VL pieces' inputs, padded to
+    `capacity` patches: patches [capacity, 1536], rotary cos and sin ([capacity, 1, head_dim]),
+    attention mask ([1, 1, capacity]: 0 for the image's patches, MASKED for the padding).
+    tables: the grid's rotary(inv_freq, ...), when they are at hand."""
+    gh, gw = grid(rgb.shape)
+    n = gh * gw
+    if n > capacity:
+        raise ValueError(f"{rgb.shape[1]} x {rgb.shape[0]} is past the encoder's {capacity} patches")
+    x = np.zeros((capacity, 3 * TEMPORAL * PATCH * PATCH), np.float32)
+    x[:n] = patches(rgb, mean, std)
+    c, s = tables if tables is not None else rotary(inv_freq, gh, gw)
+    cos = np.ones((capacity, 1, c.shape[1]), np.float32)
+    sin = np.zeros((capacity, 1, s.shape[1]), np.float32)
+    cos[:n, 0], sin[:n, 0] = c, s
+    mask = np.zeros((1, 1, capacity), np.float32)
+    mask[..., n:] = MASKED
+    return [x, cos, sin, mask]
+
+
+class Lfm3Vision:
+    """A model directory's LFM3-VL vision encoder (model.json "vision", kind "lfm3"): its pieces on
+    the NPU, the convolutions between them on the CPU. Rows come at one position each, after the
+    text before them (the language model's positions are one-dimensional)."""
+
+    def __init__(self, model_dir: str, spec: dict, core: Optional[int] = None):
+        """core: the NPU core the pieces run on (None: all three)."""
+        self.spec = spec
+        self.capacity = int(spec["patches"])
+        self.min_pixels, self.max_pixels = int(spec["min_pixels"]), int(spec["max_pixels"])
+        self.image_token = int(spec["image_token"])
+        self.placeholder = spec["placeholder"]
+        self.mean, self.std = spec.get("mean", (0.5,) * 3), spec.get("std", (0.5,) * 3)
+        tables = np.load(os.path.join(model_dir, spec["tables"]))
+        self._taps = np.ascontiguousarray(tables["conv_taps"], dtype=np.float32)  # [convs, 9, channels]
+        self._inv_freq = tables["inv_freq"]
+        self._paths = [os.path.join(model_dir, f) for f in spec["pieces"]]
+        self._attention = [bool(a) for a in spec["attention"]]
+        if len(self._paths) != len(self._attention) or len(self._taps) != len(self._paths) - 1:
+            raise ValueError("model.json's vision pieces do not match their tables: attach the encoder again")
+        self._core = core
+        self._engines = None
+        self._grids = {}  # (rows, columns) -> rotary tables
+
+    @property
+    def engines(self) -> list:
+        if self._engines is None:
+            from .. import Engine, NpuCore
+            core = {None: NpuCore.CORE_0_1_2, 0: NpuCore.CORE_0, 1: NpuCore.CORE_1, 2: NpuCore.CORE_2}[self._core]
+            self._engines = [Engine(p, core) for p in self._paths]
+        return self._engines
+
+    prepare = Vision.prepare
+    tokens = Vision.tokens
+
+    def inputs(self, rgb: np.ndarray) -> list:
+        """A prepared image -> the first piece's patches and the attention's tables (lfm3_inputs)."""
+        g = grid(rgb.shape)
+        t = self._grids.get(g)
+        if t is None:
+            t = self._grids[g] = rotary(self._inv_freq, *g)
+            while len(self._grids) > 8:
+                self._grids.pop(next(iter(self._grids)))
+        return lfm3_inputs(rgb, self._inv_freq, self.capacity, self.mean, self.std, t)
+
+    def embed(self, rgb: np.ndarray) -> np.ndarray:
+        """A prepared image -> its rows, [tokens, hidden] float32."""
+        return self.run(self.inputs(rgb), *grid(rgb.shape))
+
+    def run(self, inputs: list, gh: int, gw: int) -> np.ndarray:
+        """The pieces over a gh x gw grid's inputs (lfm3_inputs) -> its rows, [tokens, hidden]."""
+        x, cos, sin, mask = inputs
+        engines = self.engines
+        h, bx, c = engines[0].infer([x])
+        for k in range(1, len(engines)):
+            z = gated_conv(bx, c, self._taps[k - 1], gh, gw)
+            out = engines[k].infer([np.ascontiguousarray(h, dtype=np.float32), z] +
+                                   ([cos, sin, mask] if self._attention[k] else []))
+            if k + 1 < len(engines):
+                h, bx, c = out
+        rows = np.asarray(out[0]).reshape(self.capacity // (MERGE * MERGE), -1)
+        return np.ascontiguousarray(rows[:gh * gw // (MERGE * MERGE)], dtype=np.float32)
+
+    def positions(self, shape, start: int) -> np.ndarray:
+        """The rows' positions: start, start + 1, ... (each as [p, p, p], the engine's form)."""
+        p = np.arange(start, start + self.tokens(shape), dtype=np.int32)
+        return np.ascontiguousarray(np.stack([p, p, p], 1))
+
+
+def open_vision(model_dir: str, spec: dict, core: Optional[int] = None):
+    """A model directory's vision encoder, by its model.json "vision" entry."""
+    kind = spec.get("kind", "qwen3.5")
+    if kind == "lfm3":
+        return Lfm3Vision(model_dir, spec, core)
+    if kind != "qwen3.5":
+        raise ValueError(f"a vision encoder of kind {kind!r}: this version reads qwen3.5 and lfm3")
+    return Vision(model_dir, spec, core)
 
 
 # ── making the encoder ───────────────────────────────────────────────────────────────
@@ -323,37 +501,255 @@ def export(ckpt: str, out_dir: str, capacity: int = 576) -> str:  # pragma: no c
     return stem + ".onnx"
 
 
+def lfm3_pieces(ckpt: str) -> tuple:  # pragma: no cover (torch)
+    """An LFM3-VL checkpoint's vision tower and projector as the pieces the NPU runs: torch modules
+    (our own code over the checkpoint's weights, float32), and what the CPU needs between them:
+    (pieces, plan, conv_taps [convs, 9, channels], inv_freq). A piece's inputs: the first, the
+    patches; the others h and z, then cos, sin and mask when it has attention layers. Its
+    outputs: h, B * x and C; the last, the language model's rows (2 x 2 patches merged)."""
+    import torch
+    from .convert import SafeTensors
+
+    F = torch.nn.functional
+    cfg = json.load(open(os.path.join(ckpt, "config.json")))
+    v = cfg["vision_config"]
+    files = sorted(f for f in os.listdir(ckpt) if f.endswith(".safetensors"))
+    src = SafeTensors([os.path.join(ckpt, f) for f in files])
+    pre = "model.vision_tower."
+    if v.get("rope_parameters", {}).get("rope_type", "axial") != "axial" or v["spatial_merge_size"] != MERGE or \
+            v["patch_size"] != PATCH or v["temporal_patch_size"] != TEMPORAL or cfg.get("downsample_factor", MERGE) != MERGE:
+        raise ValueError("an LFM3-VL tower of another shape (patch, merge, rotary)")
+    if cfg.get("projector_hidden_act", "gelu") != "gelu" or not cfg.get("projector_bias", True):
+        raise ValueError("an LFM3-VL projector of another kind (activation, bias)")
+    C, nh, kvh = v["hidden_size"], v["num_attention_heads"], v["num_key_value_heads"]
+    hd, eps = C // nh, v["norm_eps"]
+    types = v["layer_types"]
+    plan = lfm3_plan(types)
+
+    def w(name):
+        return torch.from_numpy(np.ascontiguousarray(src.get(name), dtype=np.float32))
+
+    def rms(x, g):
+        return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + eps) * g
+
+    # rotate_half as a product: x @ R = cat(-x[half:], x[:half]) (on the NPU, not a slice and a concat)
+    half = hd // 2
+    R = torch.zeros(hd, hd)
+    R[torch.arange(half) + half, torch.arange(half)] = -1.0
+    R[torch.arange(half), torch.arange(half) + half] = 1.0
+    rep = nh // kvh
+
+    class Piece(torch.nn.Module):
+        def __init__(self, finish, layers, start):
+            super().__init__()
+            self.finish, self.layers, self.start = finish, layers, start
+            self.register_buffer("R", R.clone())
+            used = ([finish] if finish is not None else []) + layers + ([start] if start is not None else [])
+            for j in used:
+                p = f"{pre}layers.{j}."
+                self.register_buffer(f"on{j}", w(p + "operator_norm.weight"))
+                self.register_buffer(f"fn{j}", w(p + "ffn_norm.weight"))
+                for m in ("w1", "w2", "w3"):
+                    self.register_buffer(f"{m}_{j}", w(p + f"feed_forward.{m}.weight"))
+                if types[j] == "conv":
+                    ip = w(p + "conv.in_proj.weight")
+                    self.register_buffer(f"ib{j}", ip[:C].clone())
+                    self.register_buffer(f"ic{j}", ip[C:2 * C].clone())
+                    self.register_buffer(f"ix{j}", ip[2 * C:].clone())
+                    self.register_buffer(f"op{j}", w(p + "conv.out_proj.weight"))
+                else:
+                    a = p + "self_attn."
+                    # each key / value head once per query head of its group: plain multi-head attention
+                    k, val = (w(a + f"{n}_proj.weight").reshape(kvh, hd, C) for n in ("k", "v"))
+                    self.register_buffer(f"q{j}", w(a + "q_proj.weight"))
+                    self.register_buffer(f"k{j}", k.repeat_interleave(rep, 0).reshape(nh * hd, C).clone())
+                    self.register_buffer(f"v{j}", val.repeat_interleave(rep, 0).reshape(nh * hd, C).clone())
+                    self.register_buffer(f"o{j}", w(a + "out_proj.weight"))
+                    self.register_buffer(f"qn{j}", w(a + "q_layernorm.weight"))
+                    self.register_buffer(f"kn{j}", w(a + "k_layernorm.weight"))
+            if finish is None:
+                self.register_buffer("patchify", w(pre + "patchifier.weight"))
+                self.register_buffer("enorm", w(pre + "embedding_norm.weight"))
+            if start is None:
+                q = "model.multi_modal_projector."
+                for n in ("layer_norm.weight", "layer_norm.bias", "linear_1.weight", "linear_1.bias",
+                          "linear_2.weight", "linear_2.bias"):
+                    self.register_buffer("pj_" + n.replace(".", "_"), w(q + n))
+
+        def buf(self, name):
+            return getattr(self, name)
+
+        def mlp(self, j, x):
+            x = rms(x, self.buf(f"fn{j}"))
+            return F.linear(F.silu(F.linear(x, self.buf(f"w1_{j}"))) * F.linear(x, self.buf(f"w3_{j}")),
+                            self.buf(f"w2_{j}"))
+
+        def attention(self, j, x, cos, sin, mask):
+            n = x.shape[0]
+            x = rms(x, self.buf(f"on{j}"))
+            q = rms(F.linear(x, self.buf(f"q{j}")).reshape(n, nh, hd), self.buf(f"qn{j}"))
+            k = rms(F.linear(x, self.buf(f"k{j}")).reshape(n, nh, hd), self.buf(f"kn{j}"))
+            val = F.linear(x, self.buf(f"v{j}")).reshape(n, nh, hd)
+            q = q * cos + (q @ self.R) * sin
+            k = k * cos + (k @ self.R) * sin
+            q, k, val = q.transpose(0, 1), k.transpose(0, 1), val.transpose(0, 1)
+            a = torch.softmax((q @ k.transpose(1, 2)) * (hd ** -0.5) + mask, dim=-1) @ val
+            return F.linear(a.transpose(0, 1).reshape(n, nh * hd), self.buf(f"o{j}"))
+
+        def forward(self, *xs):
+            if self.finish is None:
+                h = rms(F.linear(xs[0], self.patchify), self.enorm)
+            else:
+                h, z = xs[0], xs[1]
+                h = h + F.linear(z, self.buf(f"op{self.finish}"))
+                h = h + self.mlp(self.finish, h)
+            if self.layers:
+                cos, sin, mask = xs[-3:]
+                for j in self.layers:
+                    h = h + self.attention(j, h, cos, sin, mask)
+                    h = h + self.mlp(j, h)
+            if self.start is not None:
+                x = rms(h, self.buf(f"on{self.start}"))
+                b = F.linear(x, self.buf(f"ib{self.start}"))
+                c = F.linear(x, self.buf(f"ic{self.start}"))
+                xx = F.linear(x, self.buf(f"ix{self.start}"))
+                return h, b * xx, c
+            y = F.layer_norm(h, (C,), self.pj_layer_norm_weight, self.pj_layer_norm_bias,
+                             cfg.get("projector_layer_norm_eps", 1e-6))
+            y = y.reshape(h.shape[0] // (MERGE * MERGE), MERGE * MERGE * C)
+            y = F.gelu(F.linear(y, self.pj_linear_1_weight, self.pj_linear_1_bias))
+            return F.linear(y, self.pj_linear_2_weight, self.pj_linear_2_bias)
+
+    pieces = [Piece(*p).eval() for p in plan]
+    taps = np.stack([src.get(f"{pre}layers.{j}.conv.spatial_conv.weight").reshape(C, 9).T
+                     for j in range(len(types)) if types[j] == "conv"]).astype(np.float32)
+    spatial = hd // 2
+    inv_freq = (1.0 / (float(v["rope_parameters"]["rope_theta"]) **
+                       (np.arange(0, spatial, 2, dtype=np.float32) / spatial))).astype(np.float32)
+    return pieces, plan, taps, inv_freq
+
+
+def lfm3_run(pieces, plan, taps, inv_freq, x: np.ndarray, gh: int, gw: int, record=None) -> np.ndarray:  # pragma: no cover
+    """The pieces in torch (float32) on one image's patches (merge-block order, [gh * gw, 1536]),
+    the convolutions as the board does them, exactly (gated_conv_reference) -> the rows.
+    record(k, inputs): each piece's inputs, as numpy (the compiler's samples)."""
+    import torch
+    n = gh * gw
+    c, s = rotary(inv_freq, gh, gw)
+    tabs = [torch.from_numpy(c[:, None].copy()), torch.from_numpy(s[:, None].copy()), torch.zeros(1, 1, n)]
+    with torch.no_grad():
+        ins = [torch.from_numpy(np.ascontiguousarray(x, dtype=np.float32))]
+        for k, piece in enumerate(pieces):
+            if k and plan[k][1]:
+                ins = ins + tabs
+            if record is not None:
+                record(k, [t.numpy() for t in ins])
+            out = piece(*ins)
+            if k + 1 == len(pieces):
+                return out.numpy()
+            h, bx, cc = out
+            z = gated_conv_reference(bx.numpy(), cc.numpy(), taps[k], gh, gw)
+            ins = [h, torch.from_numpy(z)]
+
+
+def export_lfm3(ckpt: str, out_dir: str, image: str, capacity: int = 576) -> list:  # pragma: no cover (torch)
+    """An LFM3-VL checkpoint's tower over `capacity` patches -> out_dir/vision_<capacity>_p<k>.onnx
+    (one per piece), each with a sample for the compiler (_sample.npz: the piece's inputs when
+    `image` goes through the tower, padded as the board pads them), and the tables the board
+    needs -> out_dir/vision_<capacity>.npz."""
+    import torch
+    pieces, plan, taps, inv_freq = lfm3_pieces(ckpt)
+    cfg = json.load(open(os.path.join(ckpt, "config.json")))
+    C = cfg["vision_config"]["hidden_size"]
+    hd = C // cfg["vision_config"]["num_attention_heads"]
+    os.makedirs(out_dir, exist_ok=True)
+    stem = os.path.join(out_dir, f"vision_{capacity}")
+    rgb = load_image(image)
+    h, w = smart_resize(rgb.shape[0], rgb.shape[1], FACTOR * FACTOR, capacity * PATCH * PATCH)
+    rgb = resize(rgb, h, w)
+    gh, gw = grid(rgb.shape)
+    n = gh * gw
+    x, cos, sin, mask = lfm3_inputs(rgb, inv_freq, capacity)
+    samples = {}
+
+    def pad(a):
+        out = np.zeros((capacity,) + a.shape[1:], np.float32)
+        out[:n] = a
+        return out
+
+    def record(k, ins):
+        samples[k] = [pad(ins[0])] if k == 0 else [pad(ins[0]), pad(ins[1])] + ([cos, sin, mask] if plan[k][1] else [])
+    lfm3_run(pieces, plan, taps, inv_freq, x[:n], gh, gw, record)
+    files = []
+    for k, piece in enumerate(pieces):
+        names = ["patches"] if k == 0 else ["h", "z"] + (["cos", "sin", "mask"] if plan[k][1] else [])
+        args = tuple(torch.from_numpy(a) for a in samples[k])
+        outs = ["h", "bx", "c"] if k + 1 < len(pieces) else ["rows"]
+        path = f"{stem}_p{k}.onnx"
+        torch.onnx.export(piece, args, path, input_names=names, output_names=outs, opset_version=17, dynamo=False)
+        np.savez(f"{stem}_p{k}_sample.npz", **{f"in{i}": a for i, a in enumerate(samples[k])})
+        files.append(path)
+    np.savez(stem + ".npz", kind="lfm3", conv_taps=taps, inv_freq=inv_freq, patches=np.int64(capacity),
+             pieces=np.int64(len(pieces)), attention=np.array([bool(p[1]) for p in plan]), head_dim=np.int64(hd))
+    return files
+
+
 def attach(model_dir: str, rnpu: str, min_pixels: int = 65536, max_pixels: Optional[int] = None) -> dict:
     """Copies the compiled encoder and its tables (the .npz beside it) into the model directory
-    and records them in model.json. max_pixels: the encoder's patches' worth by default."""
+    and records them in model.json. max_pixels: the encoder's patches' worth by default. An
+    LFM3-VL encoder is given by its first piece (vision_<patches>_p0.rnpu): the others and the
+    tables (vision_<patches>.npz) sit beside it."""
     mpath = os.path.join(model_dir, "model.json")
     with open(mpath, encoding="utf-8") as f:
         m = json.load(f)
     special = m.get("tokenizer", {}).get("special", {})
-    if "<|image_pad|>" not in special:
-        raise ValueError("this model's tokenizer has no <|image_pad|> token")
-    if "mrope_section" not in m["config"]["attention"]:
-        raise ValueError("this model.json predates images (no mrope_section): convert the model again")
-    tables = os.path.splitext(rnpu)[0] + ".npz"
+    base = os.path.splitext(rnpu)[0]
+    lfm3 = base.endswith("_p0")
+    if lfm3:
+        if m.get("arch") != "lfm3_hybrid" or "<|image|>" not in special:
+            raise ValueError("an LFM3-VL encoder goes with an LFM3-VL language model (converted with its <|image|> token)")
+        tables = base[:-len("_p0")] + ".npz"
+    else:
+        if "<|image_pad|>" not in special:
+            raise ValueError("this model's tokenizer has no <|image_pad|> token")
+        if "mrope_section" not in m["config"]["attention"]:
+            raise ValueError("this model.json predates images (no mrope_section): convert the model again")
+        tables = base + ".npz"
     if not os.path.isfile(tables):
         raise ValueError(f"no {os.path.basename(tables)} beside the encoder (python -m rcdl.llm.vision export)")
-    capacity = int(np.load(tables)["patches"])
-    name = os.path.basename(rnpu)
-    for src in (rnpu, tables):
+    z = np.load(tables)
+    capacity = int(z["patches"])
+    if lfm3:
+        srcs = [f"{base[:-len('_p0')]}_p{k}.rnpu" for k in range(int(z["pieces"]))]
+        missing = [os.path.basename(f) for f in srcs if not os.path.isfile(f)]
+        if missing:
+            raise ValueError(f"pieces missing beside {os.path.basename(rnpu)}: {', '.join(missing)}")
+    else:
+        srcs = [rnpu]
+    for src in srcs + [tables]:
         dst = os.path.join(model_dir, os.path.basename(src))
         if os.path.abspath(dst) != os.path.abspath(src):
             shutil.copyfile(src, dst)
     hi = max_pixels or capacity * PATCH * PATCH
+    if hi > capacity * PATCH * PATCH:
+        raise ValueError(f"max_pixels {hi} is past the encoder's {capacity} patches ({capacity * PATCH * PATCH} pixels)")
     lo = min(min_pixels, hi)
-    m["vision"] = {"file": name, "tables": os.path.basename(tables), "patches": capacity,
-                   "min_pixels": lo, "max_pixels": hi,
-                   "patch": PATCH, "merge": MERGE, "temporal": TEMPORAL,
-                   "image_token": special["<|image_pad|>"], "mean": [0.5] * 3, "std": [0.5] * 3}
+    names = [os.path.basename(f) for f in srcs]
+    if lfm3:
+        m["vision"] = {"kind": "lfm3", "pieces": names, "attention": [bool(a) for a in z["attention"]],
+                       "tables": os.path.basename(tables), "patches": capacity, "min_pixels": lo, "max_pixels": hi,
+                       "patch": PATCH, "merge": MERGE, "temporal": TEMPORAL, "image_token": special["<|image|>"],
+                       "placeholder": "<|vision_start|><|image|><|vision_end|>", "mean": [0.5] * 3, "std": [0.5] * 3}
+    else:
+        m["vision"] = {"file": names[0], "tables": os.path.basename(tables), "patches": capacity,
+                       "min_pixels": lo, "max_pixels": hi,
+                       "patch": PATCH, "merge": MERGE, "temporal": TEMPORAL,
+                       "image_token": special["<|image_pad|>"], "mean": [0.5] * 3, "std": [0.5] * 3}
     from .convert import sha256
     files = m.setdefault("files", {})
     for f in [f for f in files if f.startswith("vision_")]:  # (an encoder attached before)
         del files[f]
-    for f in (name, os.path.basename(tables)):
+    for f in names + [os.path.basename(tables)]:
         files[f] = sha256(os.path.join(model_dir, f))
     with open(mpath, "w", encoding="utf-8") as f:
         json.dump(m, f, indent=1, ensure_ascii=False)
@@ -367,16 +763,26 @@ def main(argv=None):
     e.add_argument("ckpt")
     e.add_argument("out_dir")
     e.add_argument("--patches", type=int, default=576, help="the encoder's patch count (576: 384 x 384)")
+    x = sub.add_parser("export-lfm3", help="an LFM3-VL tower -> ONNX pieces and their tables (torch)")
+    x.add_argument("ckpt")
+    x.add_argument("out_dir")
+    x.add_argument("--image", required=True, help="a photo: the compiler sets the pieces' fp16 ranges by it")
+    x.add_argument("--patches", type=int, default=576, help="the encoder's patch count (576: 147,456 pixels)")
     a = sub.add_parser("attach", help="add a compiled encoder to a converted model")
     a.add_argument("model_dir")
     a.add_argument("rnpu")
+    a.add_argument("--max-pixels", type=int, default=None,
+                   help="the pictures' pixel budget (default: the encoder's patches' worth; a d1 model rounds its "
+                        "pictures' sides up past it, so its encoder takes some patches more)")
     args = ap.parse_args(argv)
+    if args.cmd in ("export", "export-lfm3") and args.patches % (MERGE * MERGE):
+        sys.exit(f"--patches must be a multiple of {MERGE * MERGE}")
     if args.cmd == "export":
-        if args.patches % (MERGE * MERGE):
-            sys.exit(f"--patches must be a multiple of {MERGE * MERGE}")
         print(export(args.ckpt, args.out_dir, args.patches))
+    elif args.cmd == "export-lfm3":
+        print("\n".join(export_lfm3(args.ckpt, args.out_dir, args.image, args.patches)))
     else:
-        print(json.dumps(attach(args.model_dir, args.rnpu)))
+        print(json.dumps(attach(args.model_dir, args.rnpu, max_pixels=args.max_pixels)))
 
 
 if __name__ == "__main__":

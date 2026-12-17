@@ -192,6 +192,7 @@ add_library(rcdl SHARED
   src/pipeline/async_video_detection_pipeline.cc
   src/pipeline/tracking_pipeline.cc
   src/llm/weights.cc
+  src/llm/vision.cc
   src/llm/qwen35.cc)
 target_link_libraries(rcdl PRIVATE $<BUILD_INTERFACE:rcdl_npu>)  # Engine runs .rnpu models on the open backend
 add_library(rcdl::rcdl ALIAS rcdl)

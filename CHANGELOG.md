@@ -6,6 +6,14 @@ RCDL 的所有重要变更都记录在这里。格式遵循 [Keep a Changelog](h
 
 ## [Unreleased]
 
+### 新增
+- **LiquidAI 的 LFM3 模型（可选，LFM Open License v1.0）。**`rcdl.llm.convert` 认 LFM3-1.7B 与 LFM3-VL-2B 的 checkpoint，转成 `fp16` 或 `w8`（int8，带 Hadamard 旋转）。引擎加了短卷积层、滑窗注意力（环形缓冲，与全长缓存逐位相同）、每头的输出门、三明治 norm 和按层的 RoPE；对话格式 `lfm3`（思考默认关，工具调用用 XML）。RK3588S 固定频率、W8：生成 15.3 token/s，512 token 的 prompt 187 token/s（同板 llama.cpp Q8_0 是 13.2 / 85）；连续生成 10 分钟速度不降，llama.cpp 过热降频到 9.5。W8 的困惑度比 float32 低 0.02%，MMLU / C-Eval 52.2% / 43.6%（float32 52.6% / 44.6%）。**许可证不是 Apache-2.0**：年收入超过 1000 万美元的公司商用要向 Liquid AI 另取许可；转换器把 `LICENSE` 一起拷进模型目录。见 `docs/LLM.zh.md`。
+- **LFM3-VL 的视觉编码器在 NPU 上。**`python -m rcdl.llm.vision export-lfm3`（只要 torch）→ NPU 编译器 → `attach`。编码器里的 3 × 3 卷积要看图像的 patch 网格，所以分成九段在 NPU 上以 float16 运行，段间的卷积在 CPU 上按网格现算（C++，`rcdl_py.llm_vision_conv`），一份编译件处理任何宽高比。147,456 像素一张图 0.38 s（llama.cpp 用 CPU 约 2.3 s），输出与 float32 的余弦 0.9996–0.9998，`fp16` 看图写出的 64 个 token 与 float32 相同。
+- **d1：一次前向做决策。**`rcdl.llm.d1.Decider(model).decide(state, questions, media)`：对一个状态（文本、JSON 或图片）问若干具名问题——是否、单选 / 多选、等级、从状态里读文本 / 数字 / 日期、估计值、框——不生成文字，直接得到经校准的概率与值，形式与 LiquidAI 的 `system_one` 相同。提示与 d1 自己的 runner 逐 token 相同；在我们 177 个问题的请求集上 `fp16` 的答案全部同于 float32。引擎新接口 `Model::encode`（整条序列逐层走完，全局注意力层用 d1 的 set 掩码）与 `Model::tokenLogits`；`rcdl.llm.convert` 认 d1-2B。
+
+### 变更
+- **带图对话的首 token 更快。**文字与图像的行一次喂入同一组块（`Model::feedMixed`，Python 的 `LlmModel.feed_mixed`），不再按段分开、每段至少占一整块；每一行的数值与分开喂入时逐位相同。
+
 ### 修复
 - **视觉大模型：长宽比超过约 144:1 的图像报错。**`smart_resize`（Hugging Face 的算法）把短边钳位到 32 之后，面积可能超过 `max_pixels`：50×9000 得到 32×5120，即 640 个 patch，超过编码器的 576 个，请求报 `past the encoder's 576 patches`。现在超出时回缩长边（`max_pixels` 小于 2048 时短边也回缩），50×9000 得到 32×4608，即 144 个 token；放得下的尺寸与 Hugging Face 的结果完全相同（核对了约 413 万种尺寸）。编码器小于 256 个 patch 时，`vision.attach` 也不再写出大于 `max_pixels` 的 `min_pixels`。修复来自 [#4](https://github.com/ruisv/rcdl/pull/4)（感谢 crouchggj）。
 - **视觉大模型：一个请求超过 16 张图，或 `--sequences` 下几个带图的请求同时排队时，图像在送进模型之前就丢了**，请求报 `negative ids stand for images given in chat messages`。模型只缓存最近 16 张图，而 prompt 里的图要到 prefill 时才从缓存里取。现在 `chat_ids` 返回的 id 自带图像（`images`），生成时从这里取，在 `Batcher` 里排队等待时也一样，不再依赖缓存；缓存仍是 16 张，只给以普通列表传入的 id 兜底（在 `submit` 时取出）。RK3588S、0.8B W8：一个请求 20 张图，以及 4 个各带 6 张图的请求同时发出（`--sequences 2`），以前报错，现在都正常，同时发出的回复与逐个发送时逐字相同。服务端多线程下，`Model` 延迟创建的成员（分词器、语法用的 token 表、视觉编码器）只创建一次。来自 [#4](https://github.com/ruisv/rcdl/pull/4)。
