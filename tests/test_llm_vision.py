@@ -594,6 +594,9 @@ def test_an_lfm3_encoder_attaches_with_its_pieces(tmp_path, monkeypatch):
     assert spec["max_pixels"] == 64 * 256 and spec["attention"][2] and not spec["attention"][1]
     m = json.loads((model / "model.json").read_text())
     assert set(m["files"]) == set(spec["pieces"]) | {"vision_64.npz"}
+    notice = " ".join((model / "NOTICE.md").read_text().split())  # (Liquid AI's license: the changed files named)
+    assert "LFM Open License v1.0" in notice and "`vision_64_p0.rnpu` to `vision_64_p8.rnpu`" in notice
+    assert "9 pieces" in notice and "an LFM3-VL checkpoint" in notice
     (tmp_path / "vision_64_p5.rnpu").unlink()
     with pytest.raises(ValueError, match="p5"):
         pkg_vision.attach(str(model), str(tmp_path / "vision_64_p0.rnpu"))

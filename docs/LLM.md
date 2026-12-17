@@ -834,7 +834,19 @@ RCDL also runs three of LiquidAI's models, as an option beside Qwen3.5:
 > control with) whose annual revenue is at most US$10 million; above that, commercial use needs a
 > license from Liquid AI. Non-profit organisations may use them for research and other
 > non-commercial work. A converted model is a derivative of the weights and keeps their license:
-> the converter copies the `LICENSE` into the model directory. RCDL's own code stays Apache-2.0.
+> the converter copies the `LICENSE` into the model directory and writes a `NOTICE.md` of what it
+> changed. RCDL's own code stays Apache-2.0.
+
+**Ready-made `w8` models** are on Hugging Face, in `ruisv/rcdl-lfm3` (LFM3-1.7B and LFM3-VL-2B) and
+`ruisv/rcdl-d1`. They need RCDL 0.10.0 or newer, and about 3.5 GB of free memory.
+
+```bash
+hf download ruisv/rcdl-lfm3 --include "lfm3-vl-2b-w8/*" --local-dir .   # 2.15 GB (lfm3-1.7b-w8: 1.75 GB)
+hf download ruisv/rcdl-d1 --include "d1-2b-w8/*" --local-dir .           # 2.15 GB
+```
+
+In a checkout of this repository, `scripts/fetch_models.sh lfm3-1.7b-w8` (or `lfm3-vl-2b-w8`,
+`d1-2b-w8`) puts one in `models/` and checks every file's SHA-256.
 
 ### Making the models
 
@@ -842,14 +854,17 @@ Convert each from its Hugging Face checkpoint (`LiquidAI/LFM3-1.7B`, `LiquidAI/L
 `LiquidAI/d1-2B`), as for Qwen3.5:
 
 ```bash
-python -m rcdl.llm.convert LFM3-1.7B lfm3-1.7b-w8 --precision w8   # about 8 minutes on the board
-python -m rcdl.llm.convert d1-2B d1-2b-w8 --precision w8
+python -m rcdl.llm.convert LFM3-1.7B lfm3-1.7b-w8 --precision w8 --source LiquidAI/LFM3-1.7B   # about 8 minutes on the board
+python -m rcdl.llm.convert d1-2B d1-2b-w8 --precision w8 --source LiquidAI/d1-2B
 ```
 
 - **Memory:** converting to `w8` takes about 5.5 GB.
 - **What travels with the model:** the chat template and the `LICENSE`; for d1 also its
   `calibration.json` (the tables its probabilities go through) and its prompt settings, in
   `model.json`.
+- **`NOTICE.md`:** what the conversion changed, which the license asks a changed copy to say.
+  `--source` names the checkpoint in it and in `model.json`; the revision is read from the
+  checkpoint's folder when `hf download --local-dir` made it.
 - **`fp16`:** its weights (3.5 GB) do not fit one NPU address space. Load it with
   `address_space_split=12`, which puts the layers from the 12th on into a second one.
 
@@ -967,14 +982,15 @@ d1-2B, one decision (the state and its questions in one pass):
 
 | state | 1 question | 4 questions | 16 questions |
 |---|---:|---:|---:|
-| 180 tokens of text | 1.4 s | 2.2 s | 5.1 s |
-| 960 tokens | 6.6 s | 7.5 s | 11.0 s |
-| 3850 tokens | 34.6 s | 35.9 s | 41.7 s |
+| 180 tokens of text | 1.3 s | 2.0 s | 4.6 s |
+| 960 tokens | 5.9 s | 6.7 s | 9.9 s |
+| 3850 tokens | 33.5 s | 34.9 s | 40.7 s |
 | a picture (147,456 pixels), 3 questions | 1.9 s | | |
-| a picture (589,824 pixels), 3 questions | 6.9 s | | |
+| a picture (589,824 pixels), 3 questions | 6.6 s | | |
 
-- **Where the time goes:** a decision reads its whole prompt once, about 150 tokens a second, and
-  more questions add only their own tokens. Past a thousand tokens the attention grows with the
+- **Where the time goes:** a decision reads its whole prompt once, about 165 tokens a second (the
+  CPU works on one block of 64 tokens while the NPU runs the next), and more questions add only
+  their own tokens. Past a thousand tokens the attention grows with the
   square of the length: every state token reads every other one, in float32 on the CPU (on the
   NPU's float16 the state's rows drift too far).
 

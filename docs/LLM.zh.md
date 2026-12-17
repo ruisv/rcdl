@@ -726,21 +726,34 @@ WantedBy=multi-user.target
 
 > **许可证。**这些模型用的是 **LFM Open License v1.0**，不是 Apache-2.0。它只允许年收入不超过 1000 万美元的公司（连同它控制的、
 > 控制它的、与它同受控制的公司一起算）商用；超过这个门槛，商用要找 Liquid AI 另取许可。非营利组织可以把它们用于研究和其它
-> 非商业用途。转换后的模型是这些权重的衍生作品，沿用它们的许可证：转换器会把 `LICENSE` 拷进模型目录。RCDL 自己的代码仍是
-> Apache-2.0。
+> 非商业用途。转换后的模型是这些权重的衍生作品，沿用它们的许可证：转换器会把 `LICENSE` 拷进模型目录，并写一份 `NOTICE.md`
+> 说明改动了什么。RCDL 自己的代码仍是 Apache-2.0。
+
+**现成的 `w8` 模型**在 Hugging Face 上：`ruisv/rcdl-lfm3`（LFM3-1.7B 与 LFM3-VL-2B）和 `ruisv/rcdl-d1`。需要 RCDL 0.10.0 或更新版本，
+约 3.5 GB 空闲内存。
+
+```bash
+hf download ruisv/rcdl-lfm3 --include "lfm3-vl-2b-w8/*" --local-dir .   # 2.15 GB（lfm3-1.7b-w8：1.75 GB）
+hf download ruisv/rcdl-d1 --include "d1-2b-w8/*" --local-dir .           # 2.15 GB
+```
+
+在本仓库的 checkout 里，`scripts/fetch_models.sh lfm3-1.7b-w8`（或 `lfm3-vl-2b-w8`、`d1-2b-w8`）把它放进 `models/` 并核对每个文件的
+SHA-256。
 
 ### 制作模型
 
 和 Qwen3.5 一样，从 Hugging Face 的 checkpoint 转换（`LiquidAI/LFM3-1.7B`、`LiquidAI/LFM3-VL-2B`、`LiquidAI/d1-2B`）：
 
 ```bash
-python -m rcdl.llm.convert LFM3-1.7B lfm3-1.7b-w8 --precision w8   # 在板上约 8 分钟
-python -m rcdl.llm.convert d1-2B d1-2b-w8 --precision w8
+python -m rcdl.llm.convert LFM3-1.7B lfm3-1.7b-w8 --precision w8 --source LiquidAI/LFM3-1.7B   # 在板上约 8 分钟
+python -m rcdl.llm.convert d1-2B d1-2b-w8 --precision w8 --source LiquidAI/d1-2B
 ```
 
 - **内存：**转成 `w8` 约需 5.5 GB。
 - **随模型一起的文件：**对话模板和 `LICENSE`；d1 还有它的 `calibration.json`（概率要经过的校准表），它的提示设置记在
   `model.json` 里。
+- **`NOTICE.md`：**转换改动了什么（许可证要求改过的副本注明）。`--source` 把 checkpoint 的名字写进它和 `model.json`；checkpoint 的
+  目录若是 `hf download --local-dir` 下载的，revision 会从里面读出来。
 - **`fp16`：**它的权重（3.5 GB）放不进一个 NPU 地址空间。加载时传 `address_space_split=12`，从第 12 层起放进第二个地址空间。
 
 **视觉编码器**（LFM3-VL-2B 与 d1-2B 各有一个：d1 的经过了进一步训练）在装有 torch 的 PC 上导出（不需要 transformers），用本仓库的
@@ -845,13 +858,14 @@ d1-2B，一次决策（状态与它的问题一次前向）：
 
 | 状态 | 1 个问题 | 4 个问题 | 16 个问题 |
 |---|---:|---:|---:|
-| 180 个 token 的文本 | 1.4 s | 2.2 s | 5.1 s |
-| 960 个 token | 6.6 s | 7.5 s | 11.0 s |
-| 3850 个 token | 34.6 s | 35.9 s | 41.7 s |
+| 180 个 token 的文本 | 1.3 s | 2.0 s | 4.6 s |
+| 960 个 token | 5.9 s | 6.7 s | 9.9 s |
+| 3850 个 token | 33.5 s | 34.9 s | 40.7 s |
 | 一张图（147,456 像素），3 个问题 | 1.9 s | | |
-| 一张图（589,824 像素），3 个问题 | 6.9 s | | |
+| 一张图（589,824 像素），3 个问题 | 6.6 s | | |
 
-- **时间花在哪里：**一次决策把整个 prompt 读一遍，每秒约 150 个 token；多加问题只多它们自己的 token。超过一千个 token 后，
+- **时间花在哪里：**一次决策把整个 prompt 读一遍，每秒约 165 个 token（NPU 算一个 64 token 的块时，CPU 处理另一个）；多加问题只多
+  它们自己的 token。超过一千个 token 后，
   注意力随长度的平方增长：每个状态 token 都要读所有其它 token，在 CPU 上以 float32 计算（用 NPU 的 float16，状态的行偏差太大）。
 
 - **连续生成几分钟：**RCDL 速度不降（默认调频下连续 10 分钟 13.1 token/s，板温 69 °C）。llama.cpp 用满 CPU，板温升到 90 °C

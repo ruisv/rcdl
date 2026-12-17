@@ -745,7 +745,7 @@ def attach(model_dir: str, rnpu: str, min_pixels: int = 65536, max_pixels: Optio
                        "min_pixels": lo, "max_pixels": hi,
                        "patch": PATCH, "merge": MERGE, "temporal": TEMPORAL,
                        "image_token": special["<|image_pad|>"], "mean": [0.5] * 3, "std": [0.5] * 3}
-    from .convert import sha256
+    from .convert import liquid_notice, sha256
     files = m.setdefault("files", {})
     for f in [f for f in files if f.startswith("vision_")]:  # (an encoder attached before)
         del files[f]
@@ -753,6 +753,9 @@ def attach(model_dir: str, rnpu: str, min_pixels: int = 65536, max_pixels: Optio
         files[f] = sha256(os.path.join(model_dir, f))
     with open(mpath, "w", encoding="utf-8") as f:
         json.dump(m, f, indent=1, ensure_ascii=False)
+    if lfm3:  # (Liquid AI's license: the notice of what changed names the encoder too)
+        with open(os.path.join(model_dir, "NOTICE.md"), "w", encoding="utf-8") as f:
+            f.write(liquid_notice(m))
     return m["vision"]
 
 

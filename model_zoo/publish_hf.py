@@ -10,6 +10,7 @@ model_zoo/hf/<repo name>/README.md.
     python model_zoo/publish_hf.py rcdl-yolo             # dry run: diff local against the repo
     python model_zoo/publish_hf.py rcdl-yolo --upload    # create/update the repo, then verify
     python model_zoo/publish_hf.py --all --upload
+    python model_zoo/publish_hf.py rcdl-lfm3 --upload --private   # a new repo, visible only to its owner
 
 Files are read from models/ (RCDL_MODELS overrides it), and the OCR dictionaries
 from data/. A file whose SHA-256 differs from the registry is refused before
@@ -139,7 +140,7 @@ def ensure_lfs_rule(api, repo: str) -> None:
                     repo_id=repo, commit_message="Store model files in LFS")
 
 
-def publish(api, repo: str, files, upload: bool) -> bool:
+def publish(api, repo: str, files, upload: bool, private: bool = False) -> bool:
     card = CARDS / repo.split("/")[-1] / "README.md"
     state = remote_state(api, repo)
     plan = []
@@ -153,7 +154,8 @@ def publish(api, repo: str, files, upload: bool) -> bool:
     if not upload:
         return True
 
-    api.create_repo(repo, repo_type="model", exist_ok=True)
+    # (private: only for a repo made now; an existing repo keeps its visibility)
+    api.create_repo(repo, repo_type="model", exist_ok=True, private=private)
     ensure_lfs_rule(api, repo)
     for name, path, _, same in plan:
         if same:
@@ -180,6 +182,7 @@ def main() -> int:
     ap.add_argument("--all", action="store_true", help="every repo in the registry")
     ap.add_argument("--list", action="store_true", help="print the registry's repos and files")
     ap.add_argument("--upload", action="store_true", help="upload; without it, only compare")
+    ap.add_argument("--private", action="store_true", help="make a new repo private (until its release)")
     args = ap.parse_args()
 
     registry = read_registry()
@@ -210,7 +213,7 @@ def main() -> int:
     ok = True
     for repo in wanted:
         print(repo)
-        ok &= publish(api, repo, registry[repo], args.upload)
+        ok &= publish(api, repo, registry[repo], args.upload, args.private)
     return 0 if ok else 1
 
 

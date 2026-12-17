@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Hugging Face checkpoint -> rcdl language-model directory.
 
-    python -m rcdl.llm.convert SRC_DIR DST_DIR [--precision fp16|w8] [--no-rotate]
+    python -m rcdl.llm.convert SRC_DIR DST_DIR [--precision fp16|w8] [--no-rotate] [--source NAME]
 
 SRC_DIR holds the checkpoint as published (config.json, *.safetensors,
 tokenizer.json, tokenizer_config.json). DST_DIR gets:
@@ -9,6 +9,9 @@ tokenizer.json, tokenizer_config.json). DST_DIR gets:
     model.json           architecture, sizes, precision, the files and their SHA-256
     weights.safetensors  the weights in the engine's layout (below)
     tokenizer.json, tokenizer_config.json   as published
+
+and, from one of Liquid AI's checkpoints, its chat template, LICENSE (d1: its
+calibration.json) and a NOTICE.md of what the conversion changed.
 
 The engine's layout: every linear layer [out][in] row-major, the projections
 that read the same input merged into one (a Gated DeltaNet layer's q|k|v, z, a
@@ -26,6 +29,7 @@ import os
 import shutil
 import struct
 import sys
+import textwrap
 import time
 
 import numpy as np
@@ -99,6 +103,53 @@ def sha256(path):
         for blk in iter(lambda: f.read(1 << 22), b""):
             h.update(blk)
     return h.hexdigest()
+
+
+def hf_revision(src_dir):
+    """The commit a checkpoint was downloaded at (`hf download --local-dir` notes it in
+    .cache/huggingface/download/config.json.metadata), or None."""
+    try:
+        with open(os.path.join(src_dir, ".cache", "huggingface", "download", "config.json.metadata")) as f:
+            line = f.readline().strip()
+    except OSError:
+        return None
+    return line if len(line) == 40 and all(c in "0123456789abcdef" for c in line) else None
+
+
+def liquid_notice(m):
+    """NOTICE.md for a model made from one of Liquid AI's checkpoints (model.json's dict m). Their
+    LFM Open License v1.0 asks that changed files carry a notice that they were changed
+    (section 4 (b)): this one says which files RCDL changed, and how."""
+    src = m.get("source", {})
+    kind = "d1" if "d1" in m else "LFM3-VL" if "<|image|>" in m.get("tokenizer", {}).get("special", {}) else "LFM3"
+    name = src.get("name") or ("a d1 checkpoint" if kind == "d1" else f"an {kind} checkpoint")
+    rev = f" (revision {src['revision']})" if src.get("revision") else ""
+    q = m.get("config", {}).get("quant", {})
+    how = {"fp16": "in float16",
+           "w8": "in int8 with a scale per output channel" + (", after Hadamard rotations of the residual stream "
+                                                              "and of some layers' inputs" if q.get("rotation") else ""),
+           "w4": "in int4 and int8 with scales per group and per output channel"}.get(m.get("precision"), "")
+    how = " " + how if how else ""
+    paras = [f"This directory holds a conversion of {name}{rev}, a model by Liquid AI, made by RCDL "
+             "(https://github.com/ruisv/rcdl). It is a Derivative Work of Liquid AI's model and stays under the "
+             "LFM Open License v1.0 in `LICENSE`. Liquid AI did not make or review this conversion.", "Changed:"]
+    items = [f"`weights.safetensors`: the language model's weights{how}, in the layout of RCDL's engine (the "
+             "projections that read the same input merged, norm weights stored as the factors they multiply by).",
+             "`model.json`: written by RCDL: the architecture, sizes, quantization, chat format and each file's "
+             "SHA-256."]
+    v = m.get("vision") or {}
+    if v.get("kind") == "lfm3":
+        p = v["pieces"]
+        items.append(f"`{p[0]}` to `{p[-1]}` and `{v['tables']}`: the model's vision tower and projector, compiled "
+                     f"for the NPU in float16 by RCDL's compiler, in {len(p)} pieces; the 3 x 3 convolutions between "
+                     f"the pieces run on the CPU, their weights in `{v['tables']}`.")
+    same = [f for f in ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja", "calibration.json", "LICENSE")
+            if f in m.get("files", {})]
+    tail = "Copied unchanged from the checkpoint: " + ", ".join(f"`{f}`" for f in same) + "."
+    wrap = lambda t, **kw: textwrap.fill(t, 100, break_long_words=False, break_on_hyphens=False, **kw)  # noqa: E731
+    return "\n\n".join(["# What RCDL changed"] + [wrap(t) for t in paras] +
+                       ["\n".join(wrap(t, initial_indent="- ", subsequent_indent="  ") for t in items),
+                        wrap(tail)]) + "\n"
 
 
 # --------------------------------------------------------------------------- rotations
@@ -636,7 +687,7 @@ def lfm3(src: SafeTensors, cfg: dict, precision: str, rotate: bool = True, seed:
     return out, config, stats
 
 
-def convert(src_dir, dst_dir, precision="fp16", rotate=True, seed=0, w4=""):
+def convert(src_dir, dst_dir, precision="fp16", rotate=True, seed=0, w4="", source=""):
     t0 = time.time()
     cfg = json.load(open(os.path.join(src_dir, "config.json")))
     arch = (cfg.get("architectures") or [""])[0]
@@ -704,7 +755,13 @@ def convert(src_dir, dst_dir, precision="fp16", rotate=True, seed=0, w4=""):
                           "vision_max_pixels": int(cfg.get("d1_vision_max_pixels", 1024 * 1024)),
                           "box_edges": cfg.get("d1_box_edges", "median"), "bos": tcfg.get("bos_token"),
                           "calibration": "calibration.json", "specials": sorted(names)}
+    if source:
+        manifest["source"]["name"] = source
     if liquid:
+        # the commit it came from (Liquid AI's license asks that the changes be noted: NOTICE.md)
+        rev = hf_revision(src_dir)
+        if rev:
+            manifest["source"]["revision"] = rev
         manifest["tokenizer"]["bos"] = tcfg.get("bos_token")
         gpath = os.path.join(src_dir, "generation_config.json")
         if os.path.exists(gpath):  # the publisher's sampling settings, for reference (rcdl defaults to greedy)
@@ -713,6 +770,9 @@ def convert(src_dir, dst_dir, precision="fp16", rotate=True, seed=0, w4=""):
                                                         "repetition_penalty") if k in g}
     with open(os.path.join(dst_dir, "model.json"), "w") as f:
         json.dump(manifest, f, indent=1, ensure_ascii=False)
+    if liquid:
+        with open(os.path.join(dst_dir, "NOTICE.md"), "w", encoding="utf-8") as f:
+            f.write(liquid_notice(manifest))
     what = (f"{stats['zeroed']} weights rounded to 0 in fp16" if precision == "fp16"
             else ("int4/int8" if precision == "w4" else "int8") + " per channel" +
             (", rotated" if config.get("quant", {}).get("rotation") else ""))
@@ -736,8 +796,10 @@ def main(argv=None):
     ap.add_argument("--w4-weights", default="", help=argparse.SUPPRESS)  # (not offered yet)
     ap.add_argument("--no-rotate", action="store_true", help="w8 without the Hadamard rotations")
     ap.add_argument("--seed", type=int, default=0, help="the rotations' random signs")
+    ap.add_argument("--source", default="", help="what the checkpoint is, e.g. LiquidAI/LFM3-1.7B: recorded in "
+                    "model.json, and for Liquid AI's models in the NOTICE.md of the changes")
     a = ap.parse_args(argv)
-    convert(a.src, a.dst, a.precision, not a.no_rotate, a.seed, a.w4_weights)
+    convert(a.src, a.dst, a.precision, not a.no_rotate, a.seed, a.w4_weights, a.source)
 
 
 if __name__ == "__main__":

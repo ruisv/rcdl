@@ -2381,13 +2381,34 @@ struct Model::Impl {
       int32_t* r = &rpos[size_t(i) * 3];
       r[0] = r[1] = r[2] = i;
     }
+    try {
+      if (opt.overlap && n > pass[kBlock].M)
+        encodeLanes(hs.data(), n, state, qlo.data(), qhi.data());
+      else
+        encodeLayers(hs.data(), n, state, qlo.data(), qhi.data());
+    } catch (...) {
+      reset();
+      for (AttnNpu& A : attn_npu) A.synced = 0;
+      if (pinned) pthread_setaffinity_np(pthread_self(), sizeof(saved), &saved);
+      throw;
+    }
+    for (int i = 0; i < n_want; ++i) finalNorm(&hs[size_t(want[i]) * H], out + size_t(i) * H, final_norm);
+    reset();
+    for (AttnNpu& A : attn_npu) A.synced = 0;
+    tm.prefill_ms += msSince(t0);
+    tm.prefill_tokens += n;
+    if (pinned) pthread_setaffinity_np(pthread_self(), sizeof(saved), &saved);
+  }
+
+  /// encode's layers one block after another (LoadOptions::overlap off, or one block).
+  void encodeLayers(float* hs, int n, int state, const int32_t* qlo, const int32_t* qhi) {
     const int C = pass[kBlock].M, QH = aHeads * aDim;
     for (int l = L0; l < L1; ++l) {
       Layer& L = layers[size_t(l)];
       if (state < 0 || !L.attn || L.window) {
         for (int p0 = 0; p0 < n; p0 += C) {
           const int rows = std::min(C, n - p0);
-          layerForward(L, passFor(rows), rows, p0, &hs[size_t(p0) * H], false);
+          layerForward(L, passFor(rows), rows, p0, hs + size_t(p0) * H, false);
         }
         continue;
       }
@@ -2395,7 +2416,7 @@ struct Model::Impl {
       enc_proj.resize(size_t(n) * aProj);
       for (int p0 = 0; p0 < n; p0 += C) {
         const int rows = std::min(C, n - p0);
-        layerIn(L, passFor(rows), rows, &hs[size_t(p0) * H]);
+        layerIn(L, passFor(rows), rows, hs + size_t(p0) * H);
         attentionKV(L, rows, p0, 0);
         std::copy(q.begin(), q.begin() + long(rows) * QH, enc_q.begin() + long(p0) * QH);
         std::copy(proj.begin(), proj.begin() + long(rows) * aProj, enc_proj.begin() + long(p0) * aProj);
@@ -2407,18 +2428,91 @@ struct Model::Impl {
         const auto c0 = Clock::now();
         {
           HoldCpu hold;
-          attentionMasked(L, rows, p0, n, state, qlo.data(), qhi.data());
+          attentionMasked(L, rows, p0, n, state, qlo, qhi);
         }
         tm.attention_ms += msSince(c0);
-        layerOut(L, k, rows, &hs[size_t(p0) * H]);
+        layerOut(L, k, rows, hs + size_t(p0) * H);
       }
     }
-    for (int i = 0; i < n_want; ++i) finalNorm(&hs[size_t(want[i]) * H], out + size_t(i) * H, final_norm);
-    reset();
-    for (AttnNpu& A : attn_npu) A.synced = 0;
-    tm.prefill_ms += msSince(t0);
-    tm.prefill_tokens += n;
-    if (pinned) pthread_setaffinity_np(pthread_self(), sizeof(saved), &saved);
+  }
+  /// encode's layers over two lanes of blocks, the even ones and the odd ones, as feedOverlap
+  /// runs a prompt: the CPU's work on one block goes on while the NPU runs the other's. Each
+  /// lane takes its blocks layer by layer. Within a layer a block's mixer waits for the block
+  /// before it (the causal state: the convolution's inputs, the ring, the keys and values); under
+  /// the set mask a global layer's attention waits for every block's keys and values. Every
+  /// block's arithmetic is encodeLayers', so the results are the same. Shared scratch (proj, q,
+  /// mix, ...) never holds a block's values across a wait or an NPU run, which let the other
+  /// lane in: those wait in the lane's own NPU buffers (kBlock, kBlock2), in hs, or in enc_q and
+  /// enc_proj (each position its own place).
+  void encodeLanes(float* hs, int n, int state, const int32_t* qlo, const int32_t* qhi) {
+    const int C = pass[kBlock].M, nb = (n + C - 1) / C, QH = aHeads * aDim;
+    if (state >= 0) {
+      enc_q.resize(size_t(n) * QH);
+      enc_proj.resize(size_t(n) * aProj);
+    }
+    std::vector<int> mixed(size_t(nb), -1);   // per block: the last layer whose mixer has run on it
+    std::vector<int> kv_in(size_t(NL), 0);    // per layer (set mask): blocks whose keys and values are in
+    std::mutex mu;
+    std::condition_variable cv;
+    std::exception_ptr err;
+    auto lane = [&](int which) {
+      std::unique_lock<std::mutex> cpu(mu);
+      lane_cpu = &cpu;
+      try {
+        for (int l = L0; l < L1 && !err; ++l) {
+          Layer& L = layers[size_t(l)];
+          const bool set = state >= 0 && L.attn && !L.window;
+          for (int b = which; b < nb && !err; b += 2) {
+            const int p0 = b * C, rows = std::min(C, n - p0);
+            const int k = rows > 2 ? (which ? kBlock2 : kBlock) : passFor(rows);
+            float* hr = hs + size_t(p0) * H;
+            if (set) {  // its queries, keys and values (the attention waits for every block's)
+              layerIn(L, k, rows, hr);
+              attentionKV(L, rows, p0, 0);
+              std::copy(q.begin(), q.begin() + long(rows) * QH, enc_q.begin() + long(p0) * QH);
+              std::copy(proj.begin(), proj.begin() + long(rows) * aProj, enc_proj.begin() + long(p0) * aProj);
+              ++kv_in[size_t(l)];
+              cv.notify_all();
+              continue;
+            }
+            layerInRun(L, k, rows, hr);
+            cv.wait(cpu, [&] { return err || b == 0 || mixed[size_t(b - 1)] >= l; });
+            if (err) break;
+            layerInGet(L, k, rows);
+            mixer(L, rows, p0, false);
+            mixed[size_t(b)] = l;
+            cv.notify_all();
+            layerOut(L, k, rows, hr);
+          }
+          if (!set || err) continue;
+          cv.wait(cpu, [&] { return err || kv_in[size_t(l)] == nb; });
+          for (int b = which; b < nb && !err; b += 2) {
+            const int p0 = b * C, rows = std::min(C, n - p0);
+            const int k = rows > 2 ? (which ? kBlock2 : kBlock) : passFor(rows);
+            std::copy(enc_q.begin() + long(p0) * QH, enc_q.begin() + long(p0 + rows) * QH, q.begin());
+            std::copy(enc_proj.begin() + long(p0) * aProj, enc_proj.begin() + long(p0 + rows) * aProj, proj.begin());
+            const auto c0 = Clock::now();
+            {
+              HoldCpu hold;
+              attentionMasked(L, rows, p0, n, state, qlo, qhi);
+            }
+            tm.attention_ms += msSince(c0);
+            layerOut(L, k, rows, hs + size_t(p0) * H);
+          }
+        }
+      } catch (...) {
+        if (!err) err = std::current_exception();
+        cv.notify_all();
+      }
+      lane_cpu = nullptr;
+    };
+    std::thread other([&] {
+      if (first_cpu >= 0) pinTo(first_cpu);
+      lane(1);
+    });
+    lane(0);
+    other.join();
+    if (err) std::rethrow_exception(err);
   }
 
   void tokenLogits(const float* hidden, int n, const int32_t* tokens, int n_tokens, float* out) const {
@@ -2593,11 +2687,20 @@ struct Model::Impl {
   void layerForward(Layer& L, int k, int rows, int pos0, float* hr, bool spec, const int* sq = nullptr,
                     const int* prow = nullptr) {
     layerIn(L, k, rows, hr);
-    const auto c0 = Clock::now();
     if (sq) {  // decodeBatch: each row its own sequence's
+      const auto c0 = Clock::now();
       batchMixer(L, rows, sq, prow);
       (L.attn ? tm.attention_ms : tm.gdn_ms) += msSince(c0);
-    } else if (L.attn) {
+    } else {
+      mixer(L, rows, pos0, spec);
+    }
+    layerOut(L, k, rows, hr);
+  }
+  /// A layer's mixer over the rows layerIn left in proj (into mix): attention, the short
+  /// convolution or the Gated DeltaNet.
+  void mixer(Layer& L, int rows, int pos0, bool spec) {
+    const auto c0 = Clock::now();
+    if (L.attn) {
       HoldCpu hold;  // (its scratch and the NPU attention buffers are shared)
       attention(L, rows, pos0);
       tm.attention_ms += msSince(c0);
@@ -2608,17 +2711,25 @@ struct Model::Impl {
       pool->run(gKHeads, [&](int kh, int w) { gdnHead(L, kh, rows, spec, w); });
       tm.gdn_ms += msSince(c0);
     }
-    layerOut(L, k, rows, hr);
   }
   /// A layer's first part over `rows` rows of hr: the norm and the input projection (into proj).
   void layerIn(Layer& L, int k, int rows, const float* hr) {
+    layerInRun(L, k, rows, hr);
+    layerInGet(L, k, rows);
+  }
+  /// layerIn up to the input projection's NPU run; its output waits in the pass's buffer.
+  void layerInRun(Layer& L, int k, int rows, const float* hr) {
     Pass& P = passOf(L, k);
-    const int PN = L.attn ? aProj : L.sconv ? 3 * H : gProj;
     forRows(rows, [&](int t0, int t1, int) {
       for (int t = t0; t < t1; ++t) rmsnorm(&hr[size_t(t) * H], L.in_norm, &xn[size_t(t) * H], H, eps);
     });
     putIn(P, L.in_proj, *P.x, P.x4.get(), xn.data(), H, rows, H, L.ab.N > 0);
     runProg(*L.prog[k][0]);
+  }
+  /// The rest of layerIn: the input projection's output into proj.
+  void layerInGet(Layer& L, int k, int rows) {
+    Pass& P = passOf(L, k);
+    const int PN = L.attn ? aProj : L.sconv ? 3 * H : gProj;
     getOut(P, L.in_proj, *P.proj, rows, proj.data(), PN, L.ab.N ? &L.ab : nullptr);
   }
   /// A layer's last part, after its mixer wrote mix: the output projection into the stream, the MLP.

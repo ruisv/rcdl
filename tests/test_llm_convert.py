@@ -361,6 +361,27 @@ def test_an_lfm3_checkpoint_converts_to_the_engine_layout(tmp_path):
     np.testing.assert_allclose(w.get("final_norm"), t["model.embedding_norm.weight"], rtol=1e-6)
     assert (dst / "chat_template.jinja").exists() and "chat_template.jinja" in m["files"] and "LICENSE" in m["files"]
     assert m["generation"] == {"do_sample": True, "temperature": 0.1, "top_k": 50, "repetition_penalty": 1.1}
+    # Liquid AI's license: the changed files carry a notice (NOTICE.md, not one of the hashed files)
+    notice = " ".join((dst / "NOTICE.md").read_text().split())  # (the text is wrapped)
+    assert "an LFM3 checkpoint, a model by Liquid AI" in notice and "LFM Open License v1.0" in notice
+    assert "`weights.safetensors`: the language model's weights in float16" in notice
+    assert "`tokenizer.json`, `tokenizer_config.json`, `chat_template.jinja`, `LICENSE`" in notice
+    assert "NOTICE.md" not in m["files"] and "revision" not in m["source"]
+
+
+def test_an_lfm3_conversion_names_its_source_and_revision(tmp_path):
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    src.mkdir()
+    _tiny_lfm3(src)
+    meta = src / ".cache" / "huggingface" / "download"
+    meta.mkdir(parents=True)
+    (meta / "config.json.metadata").write_text("f382538cba9c99c6706a608e91c567c7b530b751\netag\n1797391037.8\n")
+    m = cv.convert(str(src), str(dst), "w8", source="LiquidAI/LFM3-1.7B")
+    assert m["source"]["name"] == "LiquidAI/LFM3-1.7B"
+    assert m["source"]["revision"] == "f382538cba9c99c6706a608e91c567c7b530b751"
+    notice = " ".join((dst / "NOTICE.md").read_text().split())
+    assert "a conversion of LiquidAI/LFM3-1.7B (revision f382538cba9c99c6706a608e91c567c7b530b751)" in notice
+    assert "in int8 with a scale per output channel, after Hadamard rotations" in notice
 
 
 @pytest.mark.parametrize("rotate", [True, False])
