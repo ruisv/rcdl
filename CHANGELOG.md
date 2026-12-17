@@ -15,6 +15,7 @@ RCDL 的所有重要变更都记录在这里。格式遵循 [Keep a Changelog](h
 - **带图对话的首 token 更快。**文字与图像的行一次喂入同一组块（`Model::feedMixed`，Python 的 `LlmModel.feed_mixed`），不再按段分开、每段至少占一整块；每一行的数值与分开喂入时逐位相同。
 
 ### 修复
+- **大模型：装上 tokenizers 1.0 之后文字处理报错。**tokenizers 包的 1.0 把 `encode`、`decode` 与词表移到了编译后的 tokenizer 上，`rcdl.llm` 报 `'tokenizers.Tokenizer' object has no attribute 'encode'`（新建的环境会装到 1.0，0.9.0 也一样）。现在有编译版就用编译版，0.x 与 1.x 都能用。1.0 的编码结果不带字符偏移，而 d1 从状态里读值要用它：改为由 token 的字节算出，在我们请求集的全部提示与 2000 段混合文字的每个 token 上都与 0.x 给的相同。
 - **视觉大模型：长宽比超过约 144:1 的图像报错。**`smart_resize`（Hugging Face 的算法）把短边钳位到 32 之后，面积可能超过 `max_pixels`：50×9000 得到 32×5120，即 640 个 patch，超过编码器的 576 个，请求报 `past the encoder's 576 patches`。现在超出时回缩长边（`max_pixels` 小于 2048 时短边也回缩），50×9000 得到 32×4608，即 144 个 token；放得下的尺寸与 Hugging Face 的结果完全相同（核对了约 413 万种尺寸）。编码器小于 256 个 patch 时，`vision.attach` 也不再写出大于 `max_pixels` 的 `min_pixels`。修复来自 [#4](https://github.com/ruisv/rcdl/pull/4)（感谢 crouchggj）。
 - **视觉大模型：一个请求超过 16 张图，或 `--sequences` 下几个带图的请求同时排队时，图像在送进模型之前就丢了**，请求报 `negative ids stand for images given in chat messages`。模型只缓存最近 16 张图，而 prompt 里的图要到 prefill 时才从缓存里取。现在 `chat_ids` 返回的 id 自带图像（`images`），生成时从这里取，在 `Batcher` 里排队等待时也一样，不再依赖缓存；缓存仍是 16 张，只给以普通列表传入的 id 兜底（在 `submit` 时取出）。RK3588S、0.8B W8：一个请求 20 张图，以及 4 个各带 6 张图的请求同时发出（`--sequences 2`），以前报错，现在都正常，同时发出的回复与逐个发送时逐字相同。服务端多线程下，`Model` 延迟创建的成员（分词器、语法用的 token 表、视觉编码器）只创建一次。来自 [#4](https://github.com/ruisv/rcdl/pull/4)。
 - **大模型服务：流式回复开始之后出现的请求错误**（例如上一条），以前会在已经开始的事件流里再写一个 HTTP 400 响应，客户端收不到 `[DONE]`；现在和引擎的错误一样，作为流里的一个 `error` 事件发出，随后是 `[DONE]`。

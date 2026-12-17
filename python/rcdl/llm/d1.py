@@ -165,6 +165,22 @@ def parse_question(q: Any) -> Question:
 
 
 # ── the tokenizer ────────────────────────────────────────────────────────────────────────
+def _byte_level() -> dict:
+    """The characters a byte-level BPE vocabulary (GPT-2's scheme) writes bytes as, -> the bytes:
+    the printable ones as themselves, the other 68 from U+0100 on, in byte order."""
+    shown = [*range(ord("!"), ord("~") + 1), *range(ord("\u00a1"), ord("\u00ac") + 1),
+             *range(ord("\u00ae"), ord("\u00ff") + 1)]
+    out, n = {chr(b): b for b in shown}, 0
+    for b in range(256):
+        if b not in shown:
+            out[chr(256 + n)] = b
+            n += 1
+    return out
+
+
+BYTE_LEVEL = _byte_level()
+
+
 class _Tokens:
     """What the prompt needs of the model's tokenizer: ids (and character offsets) of text with no
     special tokens added, single-token lookups, and the special tokens' strings."""
@@ -174,13 +190,52 @@ class _Tokens:
         names = sorted({s for s in specials if len(s) > 1 and ZWSP not in s}, key=len, reverse=True)
         self.specials = re.compile("|".join(map(re.escape, names))) if names else None
         self._single = {}
+        self._bytes = {}
+        self._added = None
 
     def ids(self, text: str) -> list:
         return self.tok.encode(text, add_special_tokens=False).ids
 
     def with_offsets(self, text: str):
+        """The ids, and each token's character span in `text`: the tokenizer's (tokenizers 0.x),
+        or worked out from the tokens' bytes when it gives none (1.0)."""
         e = self.tok.encode(text, add_special_tokens=False)
-        return e.ids, e.offsets
+        offsets = getattr(e, "offsets", None)
+        return e.ids, (list(offsets) if offsets is not None else self.offsets(text, e.ids))
+
+    def offsets(self, text: str, ids) -> list:
+        """Each token's character span in `text`, from its first byte's character to its last
+        byte's: a character split over two tokens is in both, as the tokenizers package reported
+        offsets for a byte-level vocabulary it does not trim them for (d1's)."""
+        raw = text.encode("utf-8")
+        char = [k for k, c in enumerate(text) for _ in range(len(c.encode("utf-8")))]
+        out, at = [], 0
+        for i in ids:
+            b = self.token_bytes(i)
+            if not b or raw[at:at + len(b)] != b:
+                raise ValueError(f"token {i} is not the next bytes of the text: no offsets for it")
+            out.append((char[at], char[at + len(b) - 1] + 1))
+            at += len(b)
+        if at != len(raw):
+            raise ValueError("the tokens do not spell out the whole text")
+        return out
+
+    def token_bytes(self, i: int) -> bytes:
+        """The bytes token i stands for: an added token's text, or its byte-level characters'."""
+        b = self._bytes.get(i)
+        if b is None:
+            if self._added is None:
+                added = getattr(self.tok, "added_tokens", None)  # (tokenizers 1.0; 0.x: the decoder)
+                added = added if isinstance(added, dict) else self.tok.get_added_tokens_decoder()
+                self._added = {k: t.content for k, t in added.items()}
+            if i in self._added:
+                b = self._added[i].encode("utf-8")
+            else:
+                s = self.tok.id_to_token(i) or ""
+                b = bytes(BYTE_LEVEL[c] for c in s) if all(c in BYTE_LEVEL for c in s) else \
+                    self.decode([i]).encode("utf-8")
+            self._bytes[i] = b
+        return b
 
     def single(self, text: str) -> Optional[int]:
         """The token id `text` is one token of, else None."""

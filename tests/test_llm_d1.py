@@ -181,3 +181,49 @@ def test_answers_take_d1_s_shapes():
     est = d1.parse_question({"type": "number", "instructions": "How many?", "range": [0, 4], "step": 1})
     assert d1.answer(est, [0.0, 0.1, 0.6, 0.3, 0.0], cal) == {"type": "number", "number": 2.0, "interval": [1.0, 3.0],
                                                              "unit": None}
+
+
+class _Added:
+    def __init__(self, content):
+        self.content = content
+
+
+class _Encoding:
+    def __init__(self, ids):
+        self.ids = ids
+
+
+class _ByteLevelTokens:
+    """A tokenizer as tokenizers 1.0 gives one (an encoding with ids and no offsets), over a
+    byte-level vocabulary: "Hi", the space, 世's first two bytes, its last one with all of 界, and
+    an added token."""
+    vocab = {0: "Hi", 1: "Ġ", 2: "ä¸", 3: "ĸçķĮ"}
+    added_tokens = {9: _Added("<|im_end|>")}
+
+    def encode(self, text, add_special_tokens=False):
+        assert text == "Hi 世界<|im_end|>" and not add_special_tokens
+        return _Encoding([0, 1, 2, 3, 9])
+
+    def id_to_token(self, i):
+        return self.vocab.get(i)
+
+
+def test_without_the_tokenizer_s_offsets_each_token_s_span_comes_from_its_bytes():
+    # the spans tokenizers 0.x gave: from a token's first byte's character to its last byte's,
+    # so the two tokens that 世's bytes are split between both cover it
+    t = d1._Tokens(_ByteLevelTokens(), [])
+    ids, offsets = t.with_offsets("Hi 世界<|im_end|>")
+    assert ids == [0, 1, 2, 3, 9]
+    assert offsets == [(0, 2), (2, 3), (3, 4), (3, 5), (5, 15)]
+    assert t.token_bytes(2) + t.token_bytes(3) == "世界".encode("utf-8")
+    with pytest.raises(ValueError, match="not the next bytes"):
+        t.offsets("Ho 世界<|im_end|>", ids)
+
+
+def test_the_tokenizer_s_own_offsets_are_taken_as_they_are():
+    class WithOffsets(_ByteLevelTokens):
+        def encode(self, text, add_special_tokens=False):
+            e = _Encoding([0, 1, 2, 3, 9])
+            e.offsets = [(0, 2), (2, 3), (3, 4), (3, 5), (5, 15)]
+            return e
+    assert d1._Tokens(WithOffsets(), []).with_offsets("Hi 世界<|im_end|>")[1] == [(0, 2), (2, 3), (3, 4), (3, 5), (5, 15)]

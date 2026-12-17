@@ -43,6 +43,21 @@ def _native():
     return rcdl_py
 
 
+def _tokenizer(path: str):
+    """A tokenizer.json, as an object with encode, decode, get_vocab, id_to_token and token_to_id:
+    tokenizers 0.x's Tokenizer itself; from 1.0 on, its compiled form, where 1.0 moved them."""
+    from tokenizers import Tokenizer
+    tok = Tokenizer.from_file(path)
+    return tok if hasattr(tok, "encode") else tok.compile()
+
+
+def _added_tokens(tok) -> dict:
+    """A tokenizer's added tokens (special or not), id -> AddedToken: tokenizers 1.0's
+    added_tokens, 0.x's get_added_tokens_decoder()."""
+    added = getattr(tok, "added_tokens", None)
+    return added if isinstance(added, dict) else tok.get_added_tokens_decoder()
+
+
 def _data_image(url: str):
     """A data: URL's image, decoded (PIL). ChatError when it holds none that can be read."""
     from PIL import Image
@@ -132,11 +147,11 @@ class Model:
             with self._lock:
                 if self._tok is None:
                     try:
-                        from tokenizers import Tokenizer
+                        import tokenizers  # noqa: F401
                     except ImportError as e:
                         raise ImportError("rcdl.llm needs the `tokenizers` package for text: "
                                           "conda install -c conda-forge tokenizers (or pip install tokenizers)") from e
-                    self._tok = Tokenizer.from_file(self._tok_file)
+                    self._tok = _tokenizer(self._tok_file)
         return self._tok
 
     def encode(self, text: str) -> list[int]:
@@ -220,7 +235,7 @@ class Model:
                     for text, i in tok.get_vocab(with_added_tokens=False).items():
                         if 0 <= i < len(raw):
                             raw[i] = text
-                    control = list(self.stop_ids) + list(tok.get_added_tokens_decoder())
+                    control = list(self.stop_ids) + list(_added_tokens(tok))
                     self._table = _native().LlmTokenTable(raw, control)
         return self._table
 

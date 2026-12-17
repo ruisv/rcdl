@@ -33,16 +33,22 @@ def _start_front(port, layers=12):
     proc = subprocess.Popen([sys.executable, "-m", "rcdl.llm.front", MODEL, "--layers", str(layers), "--host",
                              "127.0.0.1", "--port", str(port), "--max-context", str(CTX)],
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
-    line = proc.stdout.readline()  # printed once the layers are loaded; listening follows at once
-    assert "for the board that connects" in line, line + proc.stdout.read()
-    for _ in range(100):
-        try:
-            socket.create_connection(("127.0.0.1", port), timeout=1).close()
-            return proc
-        except OSError:
-            time.sleep(0.05)
-    proc.kill()
-    raise AssertionError("the front process does not listen")
+    try:
+        line = proc.stdout.readline()  # printed once the layers are loaded; listening follows at once
+        if "for the board that connects" not in line:
+            proc.kill()
+            raise AssertionError(line + proc.stdout.read())
+        for _ in range(100):
+            try:
+                socket.create_connection(("127.0.0.1", port), timeout=1).close()
+                return proc
+            except OSError:
+                time.sleep(0.05)
+        raise AssertionError("the front process does not listen")
+    except BaseException:  # (a front process left running keeps its share of the NPU's memory)
+        proc.kill()
+        proc.wait()
+        raise
 
 
 @pytest.fixture(scope="module")
@@ -53,11 +59,13 @@ def pair():
     mod = pytest.importorskip("rcdl.llm", reason="rcdl not importable (build on the board first)")
     port = _free_port()
     state = {"proc": _start_front(port), "port": port}
-    whole = mod.load(MODEL, max_context=CTX)
-    split = mod.load(MODEL, max_context=CTX, front=f"127.0.0.1:{port}")
-    yield whole, split, state, mod
-    state["proc"].kill()
-    state["proc"].wait()
+    try:  # (stopped however the module ends: a load that fails must not leave it holding the NPU's memory)
+        whole = mod.load(MODEL, max_context=CTX)
+        split = mod.load(MODEL, max_context=CTX, front=f"127.0.0.1:{port}")
+        yield whole, split, state, mod
+    finally:
+        state["proc"].kill()
+        state["proc"].wait()
 
 
 def test_each_board_holds_its_own_layers(pair):
