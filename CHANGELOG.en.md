@@ -6,7 +6,7 @@ All notable changes to RCDL are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres
 to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.10.1] - 2026-12-18
 
 ### Added
 - **Qwen3.5-2B ready to download (text).** `ruisv/rcdl-qwen3.5` has a `qwen3.5-2b-w8/` (W8, with MTP speculative decoding and its draft vocabulary, 1.96 GB), and `scripts/fetch_models.sh qwen3.5-2b-w8` fetches and checks it; 0.10.0 loads it already. It calls tools better than the 0.8B and knows more: 75.0% of BFCL v3's 1240 questions (the 0.8B 63.8%); 71 right calls of 100 when the questions share one list of 14,858 tokens of tools, as an agent's requests do (the 0.8B 63); MMLU / C-Eval 57.6% / 61.0% (the 0.8B 43.2% / 51.4%). W8's perplexity is 0.31% above float32's. On an RK3588S at pinned clocks: 20.4 tokens/s with speculative decoding, 233 tokens/s for a 512-token prompt. Its context is as cheap as the 0.8B's (14 KiB of keys and values a token): 32,768 tokens fed at once take about 3.6 minutes, and later requests with the same system prompt and tools feed only what is new. Its vision encoder (24 layers) compiled in float16 has a cosine of only 0.994 to 0.9995 with float32's and is not included: for images, use the 0.8B. See "Which model" in `docs/LLM.md`.

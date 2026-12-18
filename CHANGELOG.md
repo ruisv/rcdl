@@ -4,7 +4,7 @@
 
 RCDL 的所有重要变更都记录在这里。格式遵循 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/spec/v2.0.0.html)。
 
-## [Unreleased]
+## [0.10.1] - 2026-12-18
 
 ### 新增
 - **Qwen3.5-2B 下载即用（文字）。**`ruisv/rcdl-qwen3.5` 新增 `qwen3.5-2b-w8/`（W8，带 MTP 投机解码与草稿词表，1.96 GB），`scripts/fetch_models.sh qwen3.5-2b-w8` 下载并核对；0.10.0 就能加载。它比 0.8B 更会调用工具，懂得也更多：BFCL v3 的 1240 题 75.0%（0.8B 63.8%）；100 道题共用一份 14,858 个 token 的工具表（agent 的用法）时调对 71 次（0.8B 63 次）；MMLU / C-Eval 57.6% / 61.0%（0.8B 43.2% / 51.4%）。W8 的困惑度比 float32 高 0.31%。RK3588S 固定频率：投机解码 20.4 token/s，512 个 token 的 prompt 233 token/s。上下文和 0.8B 一样便宜（每个 token 的键值缓存 14 KiB）：一次喂入 32,768 个 token 约 3.6 分钟，之后同样的系统提示与工具只喂新增的部分。它的视觉编码器（24 层）以 float16 编译后与 float32 的余弦只有 0.994–0.9995，这次不提供，看图用 0.8B。见 `docs/LLM.zh.md` 的“选哪个模型”。
