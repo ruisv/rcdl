@@ -464,6 +464,15 @@ std::vector<A> accumulate(const Conv2dDesc& d, const std::vector<T>& in,
 
 uint8_t clampQ(int64_t v) { return uint8_t(std::min<int64_t>(127, std::max<int64_t>(-128, v)) + 128); }
 
+// Round x / d to nearest, ties to even (the RK3576 PReLU stage's arithmetic).
+int64_t rdivEven(int64_t x, int64_t d) {
+  const bool neg = x < 0;
+  const uint64_t ax = neg ? uint64_t(-x) : uint64_t(x);
+  uint64_t q = ax / uint64_t(d), r = ax % uint64_t(d);
+  if (2 * r > uint64_t(d) || (2 * r == uint64_t(d) && (q & 1))) ++q;
+  return neg ? -int64_t(q) : int64_t(q);
+}
+
 struct Ref {
   std::string name;
   std::vector<int64_t> acc;
@@ -725,7 +734,7 @@ bool runCase(const Device& dev, const Case& cs, int core, int iters, bool dump, 
       std::memcpy(map, in.data(), conv.inputBytes());
       shared->syncToDevice();
     } else {
-      shared = std::make_unique<rcdl::npu::Buffer>(dev, bytes, rcdl::npu::Buffer::kCacheable, rcdl::npu::coreMaskOf(core));
+      shared = std::make_unique<rcdl::npu::Buffer>(dev, bytes, rcdl::npu::Buffer::kCacheable, rcdl::npu::coreMaskOf(core, dev));
       shared->syncToDevice();
       efd = shared->exportFd();
       // Write through the exported dma-buf, as a foreign producer would.
@@ -970,6 +979,139 @@ bool runCase(const Device& dev, const Case& cs, int core, int iters, bool dump, 
     npu_us /= iters;
   }
 
+  // RK3576: the output stage clamps the requantized value at 0 before adding
+  // its offset, so the backend adds lift_acc to the accumulator and lowers the
+  // offset by lift_out. Model that exactly on the plain path.
+  bool lift_exact = false;
+  if (rq.lift_out != 0 && rq.truncate == 0 && !cs.act && !cs.prelu) {
+    if (cs.add && rq.mul.empty() && rq.lift_acc != 0) {
+      // Fused addend converted into the BS output unit (EW stage rounds half
+      // to even, measured), then the accumulator lift and the output converter.
+      for (int ew_mode = 0; ew_mode < 3 && !lift_exact; ++ew_mode) {
+        size_t bad = 0;
+        for (size_t i = 0; i < n_out; ++i) {
+          const int64_t a = (int64_t(addend[i]) - 128 + rq.add_offset) * int64_t(rq.add_scale);
+          const unsigned sh = rq.add_shift;
+          int64_t qa = a >> sh;
+          if (sh) {
+            const int64_t rem = a - (qa << sh), half = int64_t(1) << (sh - 1);
+            if (ew_mode == 1 && rem >= half) ++qa;
+            if (ew_mode == 2 && (rem > half || (rem == half && (qa & 1)))) ++qa;
+          }
+          const int64_t prod = (acc_raw[i] + rq.lift_acc + qa) * int64_t(rq.scale);
+          int64_t q = (prod + (rq.shift ? (int64_t(1) << (rq.shift - 1)) : 0)) >> rq.shift;
+          if (q < 0) q = 0;
+          if (cs.relu && q < rq.lift_out) q = rq.lift_out;
+          q += rq.offset - rq.lift_out;
+          if (out[i] != clampQ(q)) ++bad;
+        }
+        if (bad == 0) { lift_exact = true; if (diag) std::printf("  hw-lift-add (ew mode %d)\n", ew_mode); }
+        else if (diag && ew_mode == 2) std::printf("  hw-lift-add mismatches %zu / %zu\n", bad, n_out);
+      }
+    } else if (!cs.add && rq.mul.empty() && rq.lift_acc != 0) {
+      size_t bad = 0;
+      for (size_t i = 0; i < n_out; ++i) {
+        const int64_t prod = (acc_raw[i] + rq.lift_acc) * int64_t(rq.scale);
+        int64_t q = (prod + (rq.shift ? (int64_t(1) << (rq.shift - 1)) : 0)) >> rq.shift;
+        if (q < 0) q = 0;
+        if (cs.relu && q < rq.lift_out) q = rq.lift_out;
+        q += rq.offset - rq.lift_out;
+        if (out[i] != clampQ(q)) ++bad;
+      }
+      lift_exact = bad == 0;
+      if (diag && !lift_exact) std::printf("  hw-lift mismatches %zu / %zu\n", bad, n_out);
+    } else if (!cs.add && !rq.set_factor.empty() && rq.set_mul.size() == rq.set_factor.size() &&
+               rq.lift_acc_set.size() == rq.set_factor.size()) {
+      for (int bs_mode = 0; bs_mode < 3 && !lift_exact; ++bs_mode) {
+        size_t bad = 0;
+        for (size_t i = 0; i < n_out; ++i) {
+          const int oc = int(i % size_t(d.out_c));
+          const float f = regionFactor(d, i);
+          const size_t k = size_t(std::find(rq.set_factor.begin(), rq.set_factor.end(), f) - rq.set_factor.begin());
+          if (k >= rq.set_mul.size() || size_t(oc) >= rq.set_mul[k].size() ||
+              size_t(oc) >= rq.lift_acc_set[k].size()) { ++bad; continue; }
+          const int64_t a = acc_raw[i] + rq.lift_acc_set[k][size_t(oc)];
+          const int64_t v0 = a * int64_t(rq.set_mul[k][size_t(oc)]);
+          const unsigned sh = rq.bs_shift;
+          int64_t v;
+          if (bs_mode == 0) v = v0 >> sh;
+          else if (bs_mode == 1) v = (v0 + (sh ? (int64_t(1) << (sh - 1)) : 0)) >> sh;
+          else {
+            int64_t q = v0 >> sh;
+            if (sh) {
+              const int64_t rem = v0 - (q << sh), half = int64_t(1) << (sh - 1);
+              if (rem > half || (rem == half && (q & 1))) ++q;
+            }
+            v = q;
+          }
+          const int64_t prod = v * int64_t(rq.scale);
+          int64_t q = (prod + (rq.shift ? (int64_t(1) << (rq.shift - 1)) : 0)) >> rq.shift;
+          if (q < 0) q = 0;
+          if (cs.relu && q < rq.lift_out) q = rq.lift_out;
+          q += rq.offset - rq.lift_out;
+          if (out[i] != clampQ(q)) ++bad;
+        }
+        if (bad == 0) { lift_exact = true; if (diag) std::printf("  hw-lift-region (bs mode %d)\n", bs_mode); }
+        else if (diag && bs_mode == 0) std::printf("  hw-lift-region mismatches %zu / %zu\n", bad, n_out);
+      }
+    } else if (!cs.add && !rq.mul.empty() && rq.lift_acc_ch.size() == size_t(d.out_c)) {
+      for (int bs_mode = 0; bs_mode < 3; ++bs_mode) {
+        size_t bad = 0;
+        for (size_t i = 0; i < n_out; ++i) {
+          const int oc = int(i % size_t(d.out_c));
+          const int64_t a = acc_raw[i] + rq.lift_acc_ch[size_t(oc)];
+          const int64_t v0 = a * int64_t(rq.mul[size_t(oc)]);
+          const unsigned sh = rq.bs_shift;
+          int64_t v;
+          if (bs_mode == 0) v = v0 >> sh;
+          else if (bs_mode == 1) v = (v0 + (sh ? (int64_t(1) << (sh - 1)) : 0)) >> sh;
+          else {
+            int64_t q = v0 >> sh;
+            if (sh) {
+              const int64_t rem = v0 - (q << sh), half = int64_t(1) << (sh - 1);
+              if (rem > half || (rem == half && (q & 1))) ++q;
+            }
+            v = q;
+          }
+          const int64_t prod = v * int64_t(rq.scale);
+          int64_t q = (prod + (rq.shift ? (int64_t(1) << (rq.shift - 1)) : 0)) >> rq.shift;
+          if (q < 0) q = 0;
+          if (cs.relu && q < rq.lift_out) q = rq.lift_out;
+          q += rq.offset - rq.lift_out;
+          if (out[i] != clampQ(q)) ++bad;
+        }
+        if (bad == 0) { lift_exact = true; if (diag) std::printf("  hw-lift-pc (bs mode %d)\n", bs_mode); break; }
+        if (diag && bs_mode == 0) std::printf("  hw-lift-pc mismatches %zu / %zu\n", bad, n_out);
+      }
+    }
+  }
+  bool prelu_exact = false;
+  if (cs.prelu) {
+    // RK3576 int8 PReLU (BN-stage PReLU with the vendor's fixed-point path):
+    //   P = acc * C (C Q14 per-channel, 1.0 per-tensor)
+    //   P >= 0: a = rdivEven(P, 2^14)
+    //   P <  0: T = rdivEven(P, 2^16); a = rdivEven(T * slope_q14, 2^12)
+    //   out = rdivEven(a * scale, 2^shift) + offset
+    size_t bad = 0;
+    for (size_t i = 0; i < n_out; ++i) {
+      const size_t oc = i % size_t(d.out_c);
+      const int64_t mul = rq.mul.empty() ? 16384 : int64_t(rq.mul[oc]);
+      const int64_t sl = std::max<int64_t>(
+          -32768, std::min<int64_t>(32767, std::lround(std::ldexp(double(d.prelu[oc]), 14))));
+      const int64_t P = acc_raw[i] * mul;
+      int64_t a;
+      if (P >= 0)
+        a = rdivEven(P, int64_t(1) << 14);
+      else {
+        const int64_t T = rdivEven(P, int64_t(1) << 16);
+        a = rdivEven(T * sl, int64_t(1) << 12);
+      }
+      const int64_t q = rdivEven(a * int64_t(rq.scale), int64_t(1) << rq.shift);
+      if (out[i] != clampQ(q + rq.offset)) ++bad;
+    }
+    prelu_exact = bad == 0;
+    if (diag && !prelu_exact) std::printf("  hw-prelu mismatches %zu / %zu\n", bad, n_out);
+  }
   bool exact = false;
   std::string matched;
   for (size_t r = 0; r < refs.size(); ++r)
@@ -980,6 +1122,14 @@ bool runCase(const Device& dev, const Case& cs, int core, int iters, bool dump, 
         static const char* fin[] = {"floor", "round", "even"};
         matched += refs[r].name + (refs[r].name.empty() ? "" : "+") + fin[k];
       }
+  if (!exact && lift_exact) {
+    exact = true;
+    matched = "hw-lift";
+  }
+  if (!exact && prelu_exact) {
+    exact = true;
+    matched = "hw-prelu";
+  }
   const size_t float_tol = cs.pix ? 2 : 1;
   const bool pass = exact && worst_float <= float_tol && deterministic && plain_diff == 0;
   if (cs.act) std::printf("[bn %u>>%u] ", rq.bn_mul, rq.bn_shift);

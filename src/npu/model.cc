@@ -125,6 +125,7 @@ struct Model::Impl {
     std::vector<int> ops;  // an NPU segment: indices into `ops`
     std::vector<cpu::Tensor*> in, out;  // a CPU step's tensors (RCDL_NPU_POISON checks them)
     std::vector<int> dyn;               // an NPU segment's ops with run-time weights
+    std::vector<int> prep;              // an NPU segment's ops needing a CPU input repack first
     std::vector<int> dyn_from;          // ... and the NPU tensors they are read from (directly)
     int from_npu = -1;                  // a NpuToCpu step's NPU tensor, and whether it is whole and in rows
     cpu::Tensor* to_cpu = nullptr;
@@ -675,6 +676,8 @@ struct Model::Impl {
 Model::Model(const Device& dev, const std::string& path, int core, bool fuse_pools, bool pack_rows)
     : p_(std::make_unique<Impl>(dev)) {
   Impl& p = *p_;
+  if (core < 0 || (core != kAllCores && core >= dev.coreCount()))
+    fail("core must be 0 .. " + std::to_string(dev.coreCount() - 1) + " or kAllCores");
   p.core = core;
   std::vector<char> bytes;
   {
@@ -1144,7 +1147,7 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
       for (const mpack::Value& v : (*pd.node)["out"].list) touch(int(v.asInt()), long(i));
     }
   }
-  const uint32_t mask = coreMaskOf(core);
+  const uint32_t mask = coreMaskOf(core, dev);
   p.bufs.assign(nt, nullptr);
   struct Slot {
     size_t bytes = 0;
@@ -1320,14 +1323,21 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
     }
   }
   const bool one_by_one = std::getenv("RCDL_NPU_ONE_BY_ONE") != nullptr;  // debugging: each op its own submission
+  auto needsPrep = [&](int op) {
+    const Impl::NpuOp& o = p.ops[size_t(op)];
+    return o.conv && o.conv->needsPrepare();
+  };
   for (const Pending& pd : order) {
     if (pd.op >= 0) {
-      if (p.steps.empty() || p.steps.back().ops.empty() || one_by_one) {
+      const bool barrier = needsPrep(pd.op) ||
+          (!p.steps.empty() && !p.steps.back().ops.empty() && needsPrep(p.steps.back().ops.back()));
+      if (p.steps.empty() || p.steps.back().ops.empty() || one_by_one || barrier) {
         Impl::Step s;
         s.what = "npu";
         p.steps.push_back(std::move(s));
       }
       p.steps.back().ops.push_back(pd.op);
+      if (needsPrep(pd.op)) p.steps.back().prep.push_back(pd.op);
       continue;
     }
     const mpack::Value& nv = *pd.node;
@@ -1482,6 +1492,8 @@ void Model::run() {
         for (int k : s.dyn) p.loadDynWeights(p.ops[size_t(k)]);
         s.dyn_us = nowUs() - d0;
       }
+      if (!s.prep.empty())
+        for (int k : s.prep) p.ops[size_t(k)].conv->prepare();
       if (s.prog) s.prog->run();
       else s.kernel();
       if (poison && !s.prog && s.what.rfind("NpuToCpu", 0) != 0) {  // (a slice writes part of its tensor)

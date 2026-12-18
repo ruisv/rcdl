@@ -125,13 +125,15 @@ const Case kCases[] = {
 struct EwCase {
   const char* name;
   int h, w, c;
-  bool mul, relu;
+  bool mul, relu, max = false;
 };
 const EwCase kEwCases[] = {
     {"ew_add_32x32x64", 32, 32, 64, false, false}, {"ew_mul_32x32x64", 32, 32, 64, true, false},
     {"ew_add_relu", 20, 20, 48, false, true},      {"ew_mul_c13", 17, 23, 13, true, false},
     {"ew_add_1x400x512", 1, 400, 512, false, false},  {"ew_add_1x1x8192", 1, 1, 8192, false, false},
     {"ew_add_1x2x8192", 1, 2, 8192, false, false},
+    {"ew_max_32x32x64", 32, 32, 64, false, false, true},
+    {"ew_max_c13", 17, 23, 13, false, false, true},
 };
 
 int runEw(const Device& dev, const EwCase& cs, int ncore) {
@@ -143,11 +145,12 @@ int runEw(const Device& dev, const EwCase& cs, int ncore) {
   d.c = cs.c;
   d.fp16 = true;
   d.mul = cs.mul;
+  d.max = cs.max;
   d.relu = cs.relu;
   Add op(dev, d, ncore);
   const size_t bytes = op.tensorBytes(), HW = size_t(cs.h) * cs.w;
-  Buffer a(dev, bytes, Buffer::kCacheable, coreMaskOf(ncore)), b(dev, bytes, Buffer::kCacheable, coreMaskOf(ncore)),
-      y(dev, bytes, Buffer::kCacheable, coreMaskOf(ncore));
+  Buffer a(dev, bytes, Buffer::kCacheable, coreMaskOf(ncore, dev)), b(dev, bytes, Buffer::kCacheable, coreMaskOf(ncore, dev)),
+      y(dev, bytes, Buffer::kCacheable, coreMaskOf(ncore, dev));
   std::vector<float> fa(HW * cs.c), fb(HW * cs.c);
   uint16_t *pa = a.as<uint16_t>(), *pb = b.as<uint16_t>();
   std::fill(pa, pa + bytes / 2, uint16_t(0));
@@ -171,7 +174,9 @@ int runEw(const Device& dev, const EwCase& cs, int ncore) {
   double worst = 0;
   for (int c = 0; c < cs.c; ++c)
     for (size_t k = 0; k < HW; ++k) {
-      double r = cs.mul ? double(fa[c * HW + k]) * fb[c * HW + k] : double(fa[c * HW + k]) + fb[c * HW + k];
+      double r = cs.mul ? double(fa[c * HW + k]) * fb[c * HW + k]
+                        : cs.max ? std::max(double(fa[c * HW + k]), double(fb[c * HW + k]))
+                                 : double(fa[c * HW + k]) + fb[c * HW + k];
       if (cs.relu) r = std::max(r, 0.0);
       const double got = fromHalf(py[(size_t(c / 8) * HW + k) * 8 + c % 8]);
       const double err = std::fabs(got - r);
@@ -179,7 +184,7 @@ int runEw(const Device& dev, const EwCase& cs, int ncore) {
       bad += err > 1e-3 * std::max(1.0, std::fabs(r)) + 1e-3;
     }
   std::printf("%-18s %3dx%-4d c%-4d %s%s  max|err| %.3g  %d off  %s\n", cs.name, cs.h, cs.w, cs.c,
-              cs.mul ? "mul" : "add", cs.relu ? "+relu" : "", worst, bad, bad ? "FAIL" : "PASS");
+              cs.mul ? "mul" : cs.max ? "max" : "add", cs.relu ? "+relu" : "", worst, bad, bad ? "FAIL" : "PASS");
   return bad == 0;
 }
 
@@ -204,8 +209,8 @@ int runPool(const Device& dev, const PoolCase& cs, int ncore) {
   d.fp16 = true;
   Pool2d op(dev, d, ncore);
   const size_t HW = size_t(cs.h) * cs.w, OH = size_t(d.outH()), OW = size_t(d.outW());
-  Buffer in(dev, op.inputBytes(), Buffer::kCacheable, coreMaskOf(ncore));
-  Buffer out(dev, op.outputBytes(), Buffer::kCacheable, coreMaskOf(ncore));
+  Buffer in(dev, op.inputBytes(), Buffer::kCacheable, coreMaskOf(ncore, dev));
+  Buffer out(dev, op.outputBytes(), Buffer::kCacheable, coreMaskOf(ncore, dev));
   uint16_t* pi = in.as<uint16_t>();
   std::fill(pi, pi + op.inputBytes() / 2, uint16_t(0));
   std::vector<float> x(HW * cs.c);
@@ -245,8 +250,8 @@ int runUp(const Device& dev, int h, int w, int c, int ncore) {
   d.c = c;
   d.fp16 = true;
   Upsample op(dev, d, ncore);
-  Buffer in(dev, op.inputBytes(), Buffer::kCacheable, coreMaskOf(ncore));
-  Buffer out(dev, op.outputBytes(), Buffer::kCacheable, coreMaskOf(ncore));
+  Buffer in(dev, op.inputBytes(), Buffer::kCacheable, coreMaskOf(ncore, dev));
+  Buffer out(dev, op.outputBytes(), Buffer::kCacheable, coreMaskOf(ncore, dev));
   uint16_t* pi = in.as<uint16_t>();
   for (size_t k = 0; k < op.inputBytes() / 2; ++k) pi[k] = toHalf(nd(rng));
   in.syncToDevice();
@@ -368,8 +373,8 @@ int main(int argc, char** argv) {
       const int C8 = (C + 7) / 8 * 8;
       std::vector<float> x(size_t(H) * W * C);
       for (float& v : x) v = fromHalf(toHalf(nd(rng)));
-      Buffer in(dev, std::max(conv.inputBytes(), size_t(C8) * H * W * 2) + 4096, Buffer::kCacheable, coreMaskOf(ncore));
-      Buffer out(dev, conv.outputBytes() + 4096, Buffer::kCacheable, coreMaskOf(ncore));
+      Buffer in(dev, std::max(conv.inputBytes(), size_t(C8) * H * W * 2) + 4096, Buffer::kCacheable, coreMaskOf(ncore, dev));
+      Buffer out(dev, conv.outputBytes() + 4096, Buffer::kCacheable, coreMaskOf(ncore, dev));
       uint16_t* ip = in.as<uint16_t>();
       std::fill(ip, ip + in.size() / 2, uint16_t(nan_slack ? 0x7e00 : 0));
       // Padding channels of the last atom are part of the tensor: zero.
@@ -386,7 +391,7 @@ int main(int argc, char** argv) {
       std::unique_ptr<Buffer> addb;
       std::vector<float> av;
       if (cs.add) {
-        addb = std::make_unique<Buffer>(dev, conv.addendBytes() + 4096, Buffer::kCacheable, coreMaskOf(ncore));
+        addb = std::make_unique<Buffer>(dev, conv.addendBytes() + 4096, Buffer::kCacheable, coreMaskOf(ncore, dev));
         uint16_t* ap = addb->as<uint16_t>();
         av.resize(conv.addendBytes() / 2);
         for (size_t k = 0; k < av.size(); ++k) av[k] = fromHalf(ap[k] = toHalf(nd(rng)));

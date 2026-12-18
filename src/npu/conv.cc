@@ -92,6 +92,11 @@ struct Task {
   unsigned x0 = 0, xw = 0, ox0 = 0;
   unsigned oy0 = 0;  // its first output row
   unsigned set = 0;  // which of Requant::set_mul its BS stage reads
+  // RK3576 row-window fields (Mesa rkt_task.c): rows staged by this task,
+  // where they start in the CBUF (rows) and the reuse base row.
+  unsigned staged_rows = 0;
+  unsigned cbuf_input_row_start = 0;
+  unsigned cbuf_reuse_row = 0;
 };
 
 }  // namespace
@@ -147,7 +152,15 @@ struct Conv2d::Impl {
   Binding bound_in, bound_out, bound_add;
   double last_npu_us = 0;
 
-  Impl(const Device& device) : dev(device) {}
+  // RK3576: the NPU's compute registers differ from the RK3588 map (offsets,
+  // field packing, extra registers). When set, the RK3576 paths in
+  // packWeights / writeBiases / emitTask are used.
+  bool rk3576 = false;
+  // RK3576 fp16 packed_input: the bound tensor is packed (2 bytes per
+  // pixel); the tasks read a feature-layout copy expanded on the CPU.
+  bool rkPkIn = false;
+  std::unique_ptr<Buffer> pkIn;
+  Impl(const Device& device) : dev(device), rk3576(device.isRk3576()) {}
 
   // The element: 1 byte (int8) or 2 (fp16). A 16-byte feature atom holds
   // fa() channels; the CORE writes wa() output channels at a time (two
@@ -177,6 +190,7 @@ struct Conv2d::Impl {
   /// takes the table instead.
   bool prelu8() const {
     static const bool lut = std::getenv("RCDL_NPU_LEAKY_LUT") != nullptr;
+    if (rk3576) return false;  // RK3576: LeakyReLU through the DPU lookup table
     return !d.fp16 && !lut && !d.add && d.activation == Activation::kLeakyRelu && d.act_alpha >= 0.f &&
            d.act_alpha < 1.f;
   }
@@ -190,9 +204,13 @@ struct Conv2d::Impl {
   /// One of its slopes outside [0, 1): the BS stage takes the slope's 2^14
   /// off the negative values before BN multiplies them (Requant::slope_shift).
   bool preluSplit() const {
-    return prelu8pc() && std::any_of(d.prelu.begin(), d.prelu.end(), [](float a) { return !(a >= 0.f && a < 1.f); });
+    // RK3588 splits slopes outside [0,1) across the BS stage; RK3576's DPU
+    // PReLU takes signed Q14 slopes in the BN stage directly.
+    return !rk3576 && prelu8pc() &&
+           std::any_of(d.prelu.begin(), d.prelu.end(), [](float a) { return !(a >= 0.f && a < 1.f); });
   }
   detail::ConstSlice slopes;  // PReLU slopes, one per output channel (fp16; int8: int16 multipliers)
+  std::unique_ptr<Buffer> lut_bn;  // RK3576: BN/LUT parameter record read by the DPU_RDMA (0x5030)
 
   bool perChannel() const { return !d.weight_scales.empty(); }
   int lut_id = -1;
@@ -225,8 +243,40 @@ struct Conv2d::Impl {
   // (ownBuffers()): in a Model every tensor is bound, and a 640x640 layer's
   // own pair would be tens of MB of NPU memory never used.
   uint32_t inputBase() const {
+    if (rkPkIn) return pkIn ? pkIn->dmaAddr() : 0;
     return bound_in.buffer ? uint32_t(bound_in.buffer->dmaAddr() + bound_in.offset)
                            : input ? input->dmaAddr() : 0;
+  }
+  size_t featureInBytes() const {
+    const unsigned c = d.depthwise ? std::max(userInAligned(), in_c_aligned) : w_c;
+    return bytesOf(size_t(c) * user.in_h * user.in_w);
+  }
+  // Expands packed fp16 pixels (one 2-byte value per pixel) into the normal
+  // feature layout [C/8][H][W][8] (channel 0 in each pixel's 16-byte atom).
+  void preparePkIn() {
+    if (!rkPkIn || !pkIn) return;
+    const Buffer* srcBuf = bound_in.buffer ? bound_in.buffer : input.get();
+    if (!srcBuf) return;
+    const size_t off = bound_in.buffer ? bound_in.offset : 0;
+    const size_t pkB = size_t(user.in_h) * unsigned(user.in_w) * 2u;
+    srcBuf->syncFromDevice(off, pkB);
+    const uint16_t* src = reinterpret_cast<const uint16_t*>(srcBuf->as<const uint8_t>() + off);
+    uint8_t* dst = pkIn->as<uint8_t>();
+    const unsigned H = unsigned(user.in_h), W = unsigned(user.in_w);
+    std::memset(dst, 0, featureInBytes());
+    for (unsigned y = 0; y < H; ++y)
+      for (unsigned x = 0; x < W; ++x)
+        std::memcpy(dst + (size_t(y) * W + x) * 16u, src + size_t(y) * W + x, 2);
+    pkIn->syncToDevice();
+  }
+  /// RK3576 first-conv pixel input row pitch: rows are read in 16-byte units,
+  /// so the internal input buffer holds each row padded to a multiple of 16
+  /// bytes (the logical width is still programmed into the CNA).
+  size_t fcPitchBytes() const {
+    if (!rk3576 || !pix || pk) return 0;
+    // The vendor's first-conv input buffer pads the row width to a multiple
+    // of 16 pixels (not 16 bytes): 70 RGB pixels -> 80 pixels -> 240 bytes.
+    return size_t(alignUp(unsigned(user.in_w), 16u)) * pbpp();
   }
   uint32_t outputBase() const {
     return bound_out.buffer ? uint32_t(bound_out.buffer->dmaAddr() + bound_out.offset)
@@ -234,7 +284,9 @@ struct Conv2d::Impl {
   }
   void ownBuffers() {
     if (input) return;
-    input = std::make_unique<Buffer>(dev, inputBytes() * 2, Buffer::kCacheable, core_mask);
+    size_t inBytes = inputBytes();
+    if (fcPitchBytes()) inBytes = std::max(inBytes, size_t(user.in_h) * fcPitchBytes());
+    input = std::make_unique<Buffer>(dev, inBytes * 2, Buffer::kCacheable, core_mask);
     output = std::make_unique<Buffer>(dev, outputBytes() * 2, Buffer::kCacheable, core_mask);
     // The driver zeroes new memory through a cached kernel mapping and never
     // cleans it: without this, those dirty zero lines can be written back
@@ -285,8 +337,13 @@ struct Conv2d::Impl {
     return alignUp(std::max<unsigned>(user.in_c, fa()), fa());
   }
   size_t inputBytes() const {
+    if (rkPkIn) return size_t(user.in_h) * unsigned(user.in_w) * 2u;
     // A depthwise convolution reads in_c_aligned channels, past the
     // tensor's own when its last group is padded (they meet zero weights).
+    if (rk3576 && d.fp16 && !pix) {
+      const unsigned c = d.depthwise ? std::max(userInAligned(), in_c_aligned) : w_c;
+      return bytesOf(size_t(c) * user.in_h * user.in_w);
+    }
     const unsigned c = d.depthwise ? std::max(userInAligned(), in_c_aligned) : userInAligned();
     return pix ? size_t(user.in_h) * pix_stride * pbpp() : bytesOf(size_t(c) * user.in_h * user.in_w);
   }
@@ -309,6 +366,7 @@ struct Conv2d::Impl {
   /// (OHWI) and biases. False (d stays `user`) when packing does not apply.
   bool packRows(const uint8_t* w, const int32_t* b, std::vector<uint8_t>& pw, std::vector<int32_t>& pb) {
     const Conv2dDesc& u = user;
+    if (rk3576) return false;
     if (!u.pack_rows || u.float_output || u.int4 || u.depthwise || u.add || u.max_pool.enabled || u.fp16 || u.deconv || !u.prelu.empty() ||
         u.dilation != 1 || u.dilationH() != 1 ||
         !u.row_scale.empty() || !u.col_scale.empty() || (u.in_c == 1 && !u.fp16))
@@ -391,8 +449,10 @@ struct Conv2d::Impl {
     const unsigned frac = (last == 3 || last == 7) ? w : divUp(last * w, atomics_per_entry);
     return whole + frac;
   }
+  unsigned cbufBanks() const { return (rk3576 && d.fp16) ? 16u : kCbufBanks; }
+  unsigned cbufEpb() const { return (rk3576 && d.fp16) ? 512u : kCbufEntriesPerBank; }
   unsigned inputBanks(unsigned width = 0) const {
-    return divUp(entriesPerSlice(width) * d.in_h, kCbufEntriesPerBank);
+    return divUp(entriesPerSlice(width) * d.in_h, cbufEpb());
   }
   /// One input row of `width` pixels in CBUF_CON1's 64-byte units.
   unsigned rowEntries64(unsigned width) const {
@@ -411,15 +471,26 @@ struct Conv2d::Impl {
     // (one row of packed fp16 pixels, a softmax's maxima read back: bands
     // too, each starting on a 16-byte cell, bandStart)
     if ((pix && !(pk && d.in_h == 1)) || pack_in > 1 || pack_out > 1) return 1;
+    if (rk3576 && d.fp16) {
+      // RK3576 fp16: a row window holds 5 * 512 entries; bands only when one
+      // full row does not fit.
+      if (entriesPerSlice(d.in_w) <= 2560u) return 1;
+      for (unsigned n = 1;; ++n) {
+        const unsigned ow = divUp(unsigned(d.outW()), n);
+        const unsigned xw = std::min((ow - 1u) * unsigned(d.stride) + unsigned(d.extentW()), unsigned(d.in_w));
+        if (entriesPerSlice(xw) <= 2560u || ow <= 1) return n;
+      }
+    }
     const unsigned wb = weightBanks(kernels), kgb = kernelGroupBanks();
     const unsigned need = unsigned(d.extentH() + d.strideH());
+    const unsigned banks = cbufBanks(), epb = cbufEpb();
     auto fits = [&](unsigned xw) {
-      bool reuse = wb < kCbufBanks;
-      const auto rows = [&](unsigned banks) { return kCbufEntriesPerBank * banks / entriesPerSlice(xw); };
-      if (reuse && inputBanks(xw) > kCbufBanks - wb && rows(kCbufBanks - wb) < need) reuse = false;
-      const unsigned min_w = reuse ? wb : std::min(2 * kgb, std::max(kgb, kCbufBanks - 1));
-      if (min_w >= kCbufBanks) return true;  // (rowTasksOf says why)
-      return inputBanks(xw) <= kCbufBanks - min_w || rows(kCbufBanks - min_w) >= need;
+      bool reuse = wb < banks;
+      const auto rows = [&](unsigned b) { return epb * b / entriesPerSlice(xw); };
+      if (reuse && inputBanks(xw) > banks - wb && rows(banks - wb) < need) reuse = false;
+      const unsigned min_w = reuse ? wb : std::min(2 * kgb, std::max(kgb, banks - 1));
+      if (min_w >= banks) return true;  // (rowTasksOf says why)
+      return inputBanks(xw) <= banks - min_w || rows(banks - min_w) >= need;
     };
     unsigned n = 1;
     for (;;) {
@@ -437,7 +508,7 @@ struct Conv2d::Impl {
     // Mesa adds a spare bank. The vendor runtime does not (a 3x3x16x16 stem
     // gets one weight bank and eleven data banks), and every probe shape is
     // exact without it; the spare bank only costs data rows per task.
-    return std::max(1u, divUp(divUp(bytes, kCbufEntrySize), kCbufEntriesPerBank));
+    return std::max(1u, divUp(divUp(bytes, kCbufEntrySize), cbufEpb()));
   }
 
   /// Banks one group of kWeightAtomic kernels takes: the least a streamed
@@ -446,7 +517,7 @@ struct Conv2d::Impl {
     const unsigned group = d.depthwise ? 1 : std::min<unsigned>(kernels, wa());
     const unsigned bytes =
         unsigned(bytesOf(d.kernel_w * d.kernel_h * (d.depthwise ? alignUp(in_c_aligned, 64 / eb()) : w_c))) * group;
-    return std::max(1u, divUp(divUp(bytes, kCbufEntrySize), kCbufEntriesPerBank));
+    return std::max(1u, divUp(divUp(bytes, kCbufEntrySize), cbufEpb()));
   }
 
   /// Fills in a task's sizes and offsets from its input rows and padding;
@@ -558,6 +629,14 @@ struct Conv2d::Impl {
                                int padr) const {
     const bool band = xw != unsigned(d.in_w);
     const unsigned eps = entriesPerSlice(xw);
+    // RK3576 column-band tasks stage a row against the full input row pitch
+    // (0x1078/0x118c carry full width), and its single data window holds at
+    // most 5 * 512 128-byte entries (measured), not the RK3588 12-bank
+    // budget. Budget band tasks by the full width and this limit.
+    const unsigned rk_entry_cap = 5u * 512u;
+    const unsigned row_eps = (rk3576 && !pix && band && !d.fp16) ? entriesPerSlice(d.in_w) : eps;
+    const bool rk_split_rows = rk3576 && !pix && band && !d.fp16 && row_eps * unsigned(d.in_h) > rk_entry_cap;
+    const unsigned banks = cbufBanks(), epb = cbufEpb();
     const unsigned in_banks_needed = inputBanks(xw);
     const unsigned w_banks_needed = weightBanks(kn);
     // Weights that do not fit beside at least one data bank are streamed:
@@ -565,30 +644,31 @@ struct Conv2d::Impl {
     // consumes them (the vendor runtime gives a 2.36 MB 3x3x512x512 tensor
     // eleven banks, 352 KB). Streamed weights cannot be kept for the next
     // task of the same convolution.
-    bool reuse = w_banks_needed < kCbufBanks;
+    bool reuse = w_banks_needed < banks;
     // Kept weights must leave room for a task's rows (kh + stride of them),
     // or they are streamed instead (fp16 3x3 stride 2 over 128 channels:
     // 9 banks of weights left 4 rows of a 5-row window).
-    if (reuse && in_banks_needed > kCbufBanks - w_banks_needed &&
-        kCbufEntriesPerBank * (kCbufBanks - w_banks_needed) / eps < unsigned(d.extentH() + d.strideH()))
+    if (reuse && in_banks_needed > banks - w_banks_needed &&
+        epb * (banks - w_banks_needed) / eps < unsigned(d.extentH() + d.strideH()))
       reuse = false;
     // Streamed, the weight banks hold two groups of kernels at least (the
     // engine fetches one while it uses the other: measured, a 1x1
     // 1792->896 given room for one group hangs; the vendor runtime gives it
     // four banks, two groups).
-    const unsigned min_w = reuse ? w_banks_needed : std::min(2 * kernelGroupBanks(), std::max(kernelGroupBanks(), kCbufBanks - 1));
-    if (min_w >= kCbufBanks) {
+    const unsigned min_w = reuse ? w_banks_needed : std::min(2 * kernelGroupBanks(), std::max(kernelGroupBanks(), banks - 1));
+    if (min_w >= banks) {
       std::ostringstream os;
-      os << "one group of " << wa() << " kernels needs " << min_w << " of " << kCbufBanks
+      os << "one group of " << wa() << " kernels needs " << min_w << " of " << banks
          << " convolution-buffer banks";
       fail(os.str());
     }
-    const unsigned avail_in = kCbufBanks - min_w;
+    const unsigned avail_in = banks - min_w;
     const unsigned avail_w = min_w;
     const unsigned kh = d.extentH(), s = d.strideH(), H = d.in_h;
     std::vector<Task> ts;
 
-    if (in_banks_needed <= avail_in) {
+    const bool rk_fp16_need_rows = rk3576 && d.fp16 && d.in_h > 1 && eps * unsigned(d.in_h) > 2048u;
+    if (in_banks_needed <= avail_in && !rk_split_rows && !rk_fp16_need_rows) {
       Task t;
       t.top_slice = 0;
       t.bottom_slice = H - 1;
@@ -597,7 +677,7 @@ struct Conv2d::Impl {
       t.pad_left = unsigned(padl);
       t.pad_right = unsigned(padr);
       t.input_banks = in_banks_needed;
-      t.weights_banks = kCbufBanks - in_banks_needed;
+      t.weights_banks = banks - in_banks_needed;
       ts.push_back(t);
     } else if (const unsigned row_bytes = pix ? pix_stride * pbpp() : 16; row_bytes % 16 != 0 && !fusedPool()) {
       // An image whose rows are not whole 16-byte cells (518 RGB pixels:
@@ -605,7 +685,7 @@ struct Conv2d::Impl {
       // tasks start at input rows that are multiples of 16 / gcd(bytes, 16),
       // each holding whole output rows (measured: a task from row 42 of a
       // 518-wide image read its rows shifted, cosine 0.85).
-      const unsigned avail_slices = kCbufEntriesPerBank * avail_in / eps;
+      const unsigned avail_slices = epb * avail_in / eps;
       const unsigned A = 16 / std::gcd(row_bytes, 16u), OH = unsigned(d.outH());
       const int pt = int(d.pad_top);
       unsigned o0 = 0;
@@ -638,8 +718,11 @@ struct Conv2d::Impl {
         o0 = o1;
       }
     } else {
-      const unsigned avail_slices = kCbufEntriesPerBank * avail_in / eps;
-      if (avail_slices < kh + s) fail("a single input row does not fit the convolution buffer");
+      unsigned avail_slices = epb * avail_in / eps;
+      if (rk_split_rows) avail_slices = std::min(avail_slices, rk_entry_cap / row_eps);
+      if (rk3576 && d.fp16) avail_slices = std::min(avail_slices, 2048u / eps);
+      if (avail_slices < (d.fp16 ? kh : kh + s))
+        fail("a single input row does not fit the convolution buffer");
       Task first;
       first.top_slice = 0;
       first.bottom_slice = avail_slices - 1;
@@ -731,15 +814,19 @@ struct Conv2d::Impl {
     const unsigned eps = entriesPerSlice();
     const unsigned in_banks_needed = inputBanks();
     const unsigned w_banks_needed = weightBanks(kernels);
-    bool reuse = w_banks_needed < kCbufBanks;
-    if (reuse && in_banks_needed > kCbufBanks - w_banks_needed &&
-        kCbufEntriesPerBank * (kCbufBanks - w_banks_needed) / eps < 1)
+    const unsigned cbuf_banks = cbufBanks(), cbuf_epb = cbufEpb();
+    bool reuse = w_banks_needed < cbuf_banks;
+    if (reuse && in_banks_needed > cbuf_banks - w_banks_needed &&
+        cbuf_epb * (cbuf_banks - w_banks_needed) / eps < 1)
       reuse = false;
-    const unsigned min_w = reuse ? w_banks_needed : std::min(2 * kernelGroupBanks(), std::max(kernelGroupBanks(), kCbufBanks - 1));
-    if (min_w >= kCbufBanks) fail("deconvolution: one group of kernels does not fit the convolution buffer");
-    const unsigned avail_in = kCbufBanks - min_w;
+    const unsigned min_w = reuse ? w_banks_needed : std::min(2 * kernelGroupBanks(), std::max(kernelGroupBanks(), cbuf_banks - 1));
+    if (min_w >= cbuf_banks) fail("deconvolution: one group of kernels does not fit the convolution buffer");
+    const unsigned avail_in = cbuf_banks - min_w;
     const bool whole = in_banks_needed <= avail_in;
-    const unsigned max_rows = whole ? H : kCbufEntriesPerBank * avail_in / eps;
+    unsigned max_rows = whole ? H : cbuf_epb * avail_in / eps;
+    // RK3576 fp16: one task's data window holds 2048 entries (the same cap
+    // rowTasksOf applies to ordinary convolutions).
+    if (rk3576 && d.fp16 && eps > 0) max_rows = std::min(max_rows, 2048u / eps);
     if (max_rows < 1) fail("deconvolution: a single input row does not fit the convolution buffer");
     const unsigned np = std::min(parts, H);
     for (unsigned b = 0; b < np; ++b) {
@@ -759,7 +846,7 @@ struct Conv2d::Impl {
         t.input_offset = lineBytes(W) * a;
         t.output_offset = lineBytes(d.outW()) * a * s;
         t.input_banks = whole ? in_banks_needed : avail_in;
-        t.weights_banks = kCbufBanks - t.input_banks;
+        t.weights_banks = cbuf_banks - t.input_banks;
         t.reuse = reuse;
         t.core = int(b);
         t.first_on_core = k == 0;
@@ -769,7 +856,170 @@ struct Conv2d::Impl {
     share = kShareNone;
   }
 
+  /// RK3576 task splitter (Mesa rkt_task.c rkt_split_tasks): 16 banks of 512
+  /// 128-byte entries; row windows of at most 5 banks staged per task (10
+  /// banks of CBUF totals) when a layer does not fit one window or is 112+
+  /// wide; returns false for shapes not handled here (the RK3588 splitter
+  /// runs then, and the RK3576 backend rejects whatever it cannot emit).
+  bool rk3576SplitTasks() {
+    if (d.fp16) return false;
+    if (d.deconv || regions() || d.depthwise || pix || pack_in > 1 || pack_out > 1) return false;
+    if (parts > 1 || columnBands() > 1) return false;
+    if (d.dilation != 1 || d.dilationH() != 1) return false;
+    auto build = [&](unsigned oc_eff, std::vector<Task>& out) -> bool {
+    const unsigned inw = d.in_w, H = d.in_h, OW = d.outW(), OH = d.outH();
+    const unsigned kh = unsigned(d.kernel_h), s = unsigned(d.strideH());
+    const unsigned ic_pad = alignUp(std::max(unsigned(d.in_c), 16u), 16u);
+    const unsigned oc_pad = alignUp(oc_eff, 2u);
+    const unsigned eps = entriesPerSlice();
+    constexpr unsigned kEntries = 512, kBanks = 16;
+    const unsigned wbytes = kh * unsigned(d.kernel_w) * ic_pad * oc_pad;
+    const unsigned w_banks = divUp(divUp(wbytes, 128u), kEntries) + 1;  // (+1 spare, as Mesa)
+    unsigned avail_in = kBanks > w_banks ? kBanks - w_banks : 0;
+    if (w_banks + 1 >= kBanks) avail_in = 7;
+    const unsigned padl = unsigned(d.pad_left), padr = unsigned(d.pad_right);
+    auto setSingle = [&](Task& t, unsigned top, unsigned bot) {
+      t.top_slice = top;
+      t.bottom_slice = bot;
+      t.input_height = bot - top + 1;
+      t.output_width = OW;
+      t.output_height = OH;
+      t.atomic_count = OW * OH;
+      t.input_offset = lineBytes(inw) * top;
+      t.output_offset = 0;
+      t.pad_top = unsigned(d.pad_top);
+      t.pad_bottom = unsigned(d.pad_bottom);
+      t.pad_left = padl;
+      t.pad_right = padr;
+      t.oy0 = 0;
+      t.x0 = t.xw = t.ox0 = 0;
+      t.k0 = 0;
+      t.kn = 0;
+      t.core = 0;
+      t.first_on_core = true;
+      t.reuse = false;
+      t.staged_rows = 0;
+      t.cbuf_input_row_start = 0;
+      t.cbuf_reuse_row = 0;
+    };
+    const unsigned usable_entries = 5 * kEntries;
+    const bool over_budget = eps * H > usable_entries;
+    if (inw >= 112 || over_budget) {
+      const unsigned max_iwin = std::max(usable_entries / eps, 1u);
+      const unsigned total_entries = 10 * kEntries;
+      unsigned out_start = 0, cbuf_rows = 0, staged_end = 0, cbuf_base = 0;
+      while (out_start < OH) {
+        const unsigned base = out_start * s;
+        const unsigned in_lo = base >= unsigned(d.pad_top) ? base - unsigned(d.pad_top) : 0;
+        const unsigned max_hi = in_lo + max_iwin - 1;
+        const unsigned span = max_hi + unsigned(d.pad_top) + 1;
+        unsigned out_end = span >= kh ? (span - kh) / s + 1 : out_start + 1;
+        out_end = std::min(OH, std::max(out_end, out_start + 1));
+        const unsigned win_orows = out_end - out_start;
+        const unsigned hi = (out_end - 1) * s + kh - 1;
+        const unsigned in_hi = std::min(H - 1, hi >= unsigned(d.pad_top) ? hi - unsigned(d.pad_top) : 0);
+        const unsigned win_irows = in_hi - in_lo + 1;
+        const bool last = out_end >= OH;
+        unsigned new_lo = std::max(in_lo, staged_end);
+        unsigned staged = in_hi >= new_lo ? in_hi - new_lo + 1 : 0;
+        if ((cbuf_rows + staged) * eps > total_entries) {
+          cbuf_base = in_lo;
+          cbuf_rows = 0;
+          new_lo = in_lo;
+          staged = win_irows;
+        }
+        Task t;
+        t.top_slice = new_lo;
+        t.bottom_slice = in_hi;
+        t.input_height = win_irows;
+        t.staged_rows = staged;
+        t.cbuf_input_row_start = cbuf_rows;
+        t.cbuf_reuse_row = in_lo - cbuf_base;
+        t.output_width = OW;
+        t.output_height = win_orows;
+        t.atomic_count = OW * win_orows;
+        t.input_offset = lineBytes(inw) * new_lo;
+        t.output_offset = lineBytes(OW) * out_start;
+        t.pad_top = out_start == 0 ? unsigned(d.pad_top) : 0;
+        t.pad_bottom = last ? unsigned(d.pad_bottom) : 0;
+        t.pad_left = padl;
+        t.pad_right = padr;
+        t.oy0 = out_start;
+        t.x0 = t.xw = t.ox0 = 0;
+        t.k0 = 0;
+        t.kn = 0;
+        t.core = 0;
+        t.first_on_core = out_start == 0;
+        t.reuse = false;
+        out.push_back(t);
+        cbuf_rows += staged;
+        staged_end = in_hi + 1;
+        out_start = out_end;
+      }
+      return true;
+    }
+    if (eps * H <= kEntries * avail_in) {
+      Task t;
+      setSingle(t, 0, H - 1);
+      out.push_back(t);
+      return true;
+    }
+    // Generic slice splitter (Mesa rkt_task.c).
+    const unsigned avail_slices = kEntries * avail_in / eps;
+    if (avail_slices == 0) return false;
+    Task first;
+    setSingle(first, 0, (avail_slices - 1 < H ? avail_slices - 1 : H - 1));
+    first.pad_bottom = first.bottom_slice == H - 1 ? unsigned(d.pad_bottom) : 0;
+    out.push_back(first);
+    for (int slice = int(kh) - int(d.pad_top) - 1; slice < int(H) && out.back().bottom_slice < H - 1;) {
+      while (slice <= int(out.back().bottom_slice)) slice += int(s);
+      if (slice > int(out.back().bottom_slice)) slice -= int(s);
+      unsigned top = unsigned(std::min(slice, int(out.back().bottom_slice)) - (int(kh) - 1) + int(s));
+      unsigned bot = std::min(top + avail_slices - 1, H - 1);
+      Task t;
+      setSingle(t, top, bot);
+      t.pad_top = 0;
+      t.pad_bottom = bot == H - 1 ? unsigned(d.pad_bottom) : 0;
+      out.push_back(t);
+    }
+    unsigned rows_done = 0;
+    for (Task& t : out) {
+      t.input_offset = lineBytes(inw) * t.top_slice;
+      t.output_offset = lineBytes(OW) * rows_done;
+      t.oy0 = rows_done;
+      t.first_on_core = rows_done == 0;
+      rows_done += t.output_height;
+    }
+    if (rows_done != OH) { out.clear(); return false; }
+    return true;
+      return true;
+    };
+    const unsigned OC = unsigned(d.out_c);
+    const unsigned n32 = divUp(OC, wa());
+    if (n32 > maxTaskGroups()) {
+      // Channel chunks over 8160 output channels: the DPU's output-channel
+      // count field is 13 bits (8192), so the vendor/RCDL splitter keeps each
+      // task <= maxTaskGroups() groups of 32 and chains them.
+      tasks.clear();
+      for (unsigned c0 = 0; c0 < n32; c0 += maxTaskGroups()) {
+        const unsigned c1 = std::min(n32, c0 + maxTaskGroups());
+        const unsigned k0 = c0 * wa();
+        const unsigned kn = std::min(OC, c1 * wa()) - k0;
+        std::vector<Task> sub;
+        if (!build(kn, sub)) { tasks.clear(); return false; }
+        for (Task& t : sub) {
+          t.k0 = k0;
+          t.kn = kn;
+          tasks.push_back(t);
+        }
+      }
+      return true;
+    }
+    return build(OC, tasks);
+  }
+
   void splitTasks() {
+    if (rk3576 && rk3576SplitTasks()) return;
     if (d.deconv) return deconvTasks();
     if (regions()) {
       parts = 1;
@@ -781,10 +1031,10 @@ struct Conv2d::Impl {
     // Column bands go through rowTasks(): by output channels on all cores,
     // or one core.
     const bool bands = columnBands() > 1;
-    if (parts > 1 && bands && !(d.out_c >= 3 * int(wa()) && !d.depthwise)) {
+    if (parts > 1 && bands && !(d.out_c >= int(parts) * int(wa()) && !d.depthwise)) {
       // Too few kernels to give each core a group of them (a depthwise
       // convolution: a softmax's exponentials over a row of 4096): the
-      // column bands to the cores instead, band b on core b % 3, each its
+      // column bands to the cores instead, band b on core b % parts, each its
       // own columns of input and output and its own weights.
       const std::vector<Task> rows = rowTasks(kernels);
       unsigned band = 0;
@@ -865,19 +1115,23 @@ struct Conv2d::Impl {
       // windows cover, padding only where those reach past the input.
       const unsigned OH = unsigned(d.outH()), H = d.in_h, kh = d.extentH(), s = d.strideH();
       const unsigned eps = entriesPerSlice();
+      const unsigned banks = cbufBanks(), epb = cbufEpb();
       const unsigned in_banks_needed = inputBanks();
       const unsigned w_banks_needed = weightBanks(kernels);
-      bool reuse = w_banks_needed < kCbufBanks;
-      if (reuse && in_banks_needed > kCbufBanks - w_banks_needed &&
-          kCbufEntriesPerBank * (kCbufBanks - w_banks_needed) / eps < kh + s)
+      bool reuse = w_banks_needed < banks;
+      if (reuse && in_banks_needed > banks - w_banks_needed &&
+          epb * (banks - w_banks_needed) / eps < kh + s)
         reuse = false;
-      const unsigned min_w = reuse ? w_banks_needed : std::min(2 * kernelGroupBanks(), std::max(kernelGroupBanks(), kCbufBanks - 1));
-      if (min_w >= kCbufBanks) fail("one group of kernels does not fit the convolution buffer");
-      const unsigned avail_in = kCbufBanks - min_w;
+      const unsigned min_w = reuse ? w_banks_needed : std::min(2 * kernelGroupBanks(), std::max(kernelGroupBanks(), banks - 1));
+      if (min_w >= banks) fail("one group of kernels does not fit the convolution buffer");
+      const unsigned avail_in = banks - min_w;
       const bool whole = in_banks_needed <= avail_in;
-      const unsigned max_slices = whole ? H : kCbufEntriesPerBank * avail_in / eps;
-      if (!whole && max_slices < kh) fail("a single input row does not fit the convolution buffer");
-      const unsigned max_out = whole ? OH : (max_slices - kh) / s + 1;
+      unsigned max_slices = whole ? H : epb * avail_in / eps;
+      // RK3576 fp16: one task's data window holds 2048 entries (the same cap
+      // rowTasksOf applies to a single core's tasks).
+      if (rk3576 && d.fp16 && eps > 0) max_slices = std::min(max_slices, 2048u / eps);
+      if (max_slices < kh) fail("a single input row does not fit the convolution buffer");
+      const unsigned max_out = max_slices >= H ? OH : (max_slices - kh) / s + 1;
       // The same number of tasks in every band, so core 0 can fetch each
       // task's weights for all three (they are the same weights).
       unsigned n = 1;
@@ -904,7 +1158,7 @@ struct Conv2d::Impl {
           t.pad_left = d.pad_left;
           t.pad_right = d.pad_right;
           t.input_banks = whole ? in_banks_needed : avail_in;
-          t.weights_banks = kCbufBanks - t.input_banks;
+          t.weights_banks = banks - t.input_banks;
           t.reuse = reuse;
           t.core = int(b);
           t.first_on_core = k == 0;
@@ -916,7 +1170,10 @@ struct Conv2d::Impl {
       // Streamed weights are not shared (measured: an fp16 1x1 2048->64 over
       // 30x30, 2 rows a task, gets thousands of outputs wrong, differently
       // every run, with core 0 fetching them for all three).
-      share = all_bands && reuse ? kShareWeights : kShareNone;
+      // RK3576: the two cores share the CBUF (each takes its own window, see
+      // the emitter) and the vendor weight-sharing word does not work across
+      // them here; every core fetches the weights itself.
+      share = (!dev.isRk3576() && all_bands && reuse) ? kShareWeights : kShareNone;
       return;
     }
     tasks = rowTasks(kernels);
@@ -965,7 +1222,1053 @@ struct Conv2d::Impl {
     return order;
   }
 
+  // ---- RK3576 backend (subset; grown incrementally) ------------------------
+  bool rk3576Supported() const {
+    if (d.int4 || d.float_output) return false;
+    if (d.fp16) {
+      if (pix) return false;  // pixel / packed input not implemented yet
+      // CNA reads at most 9216 bytes of weights per kernel position.
+      if (size_t(d.kernel_h) * d.kernel_w * w_c * 2u > 9216u) return false;
+      if (d.activation != Activation::kNone && d.activation != Activation::kRelu &&
+          d.activation != Activation::kLeakyRelu && lutFn() == 0)
+        return false;
+    } else {
+      if (d.add && lutFn() != 0) return false;
+      if (d.activation != Activation::kNone && d.activation != Activation::kRelu &&
+          d.activation != Activation::kTable && lutFn() == 0)
+        return false;
+    }
+    if (d.dilation != 1 || d.dilationH() != 1) return false;
+    if (tasks.empty()) return false;
+    for (const Task& t : tasks) {
+      // (column bands handled by the RK3576 emitter)
+      if (t.kn != 0 && (t.k0 % wa() != 0 || t.kn == 0 || t.k0 >= unsigned(d.out_c))) return false;
+    }
+    return true;
+  }
+
+  // RK3576 1x1 (pointwise) weights: oc-major, ic-contiguous, 32x32 tiles
+  // [oc/32][ic/32][oc%32][ic%32] with cut tiles; stored value w - 0x80.
+  void rk3576PackWeights(const uint8_t* w) {
+    if (!rk3576Supported()) fail("RK3576 backend: convolution shape/feature not supported yet");
+    const unsigned IC = d.in_c, OC = d.out_c, kh = d.kernel_h, kw = d.kernel_w;
+    if (d.fp16) {
+      const uint16_t* w16 = reinterpret_cast<const uint16_t*>(w);
+      const unsigned kt = kh * kw;
+      if (d.depthwise) {
+        // [chunk of 32 channels][tap][channel in chunk]; the last chunk is
+        // padded to in_c_aligned (8, 16 or 32 channels, dwLastGroupPad).
+        const unsigned ic_pad = in_c_aligned;
+        const size_t total = size_t(ic_pad) * kt;
+        const size_t size = total * 2;
+        if (!weights || weights->size() < size) weights = detail::constAlloc(dev, size, core_mask);
+        uint16_t* out = weights->as<uint16_t>();
+        size_t n = 0;
+        for (unsigned c0 = 0; c0 < ic_pad; c0 += 32) {
+          const unsigned cw = std::min(32u, ic_pad - c0);
+          for (unsigned tap = 0; tap < kt; ++tap)
+            for (unsigned ci = 0; ci < cw; ++ci) {
+              const unsigned ic = c0 + ci;
+              out[n++] = ic < IC ? w16[size_t(tap) * IC + ic] : uint16_t(0);
+            }
+        }
+        if (n != total) fail("RK3576 weight packing overran its buffer");
+        group_offset.clear();
+        weights->syncToDevice();
+        return;
+      }
+      // [oc_group 16][ic_group 32][ky][kx][oc in group][ic in group],
+      // the last ic group padded to its weight width w_c.
+      const unsigned icw = w_c;
+      const size_t total = size_t(OC) * icw * kt;
+      const size_t size = total * 2;
+      if (!weights || weights->size() < size) weights = detail::constAlloc(dev, size, core_mask);
+      uint16_t* out = weights->as<uint16_t>();
+      std::memset(out, 0, size);
+      size_t n = 0;
+      for (unsigned og = 0; og < OC; og += 16) {
+        const unsigned rows = std::min(16u, OC - og);
+        for (unsigned ic0 = 0; ic0 < icw; ic0 += 32) {
+          const unsigned width = std::min(32u, icw - ic0);
+          for (unsigned ky = 0; ky < kh; ++ky)
+            for (unsigned kx = 0; kx < kw; ++kx)
+              for (unsigned oi = 0; oi < rows; ++oi) {
+                const unsigned oc = og + oi;
+                for (unsigned ii = 0; ii < width; ++ii) {
+                  const unsigned ic = ic0 + ii;
+                  out[n++] = ic < IC ? w16[((size_t(oc) * kh + ky) * kw + kx) * IC + ic] : uint16_t(0);
+                }
+              }
+        }
+      }
+      if (n != total) fail("RK3576 weight packing overran its buffer");
+      group_offset.clear();
+      weights->syncToDevice();
+      return;
+    }
+    if (pix && !pk) {
+      // RK3576 first conv (ARGB pixel input), two layout/mode families:
+      //  * width a multiple of 16 pixels (0x100c bit 2 set): per (ky, oc) a
+      //    unit of ALIGN(kw * 4, 16) bytes, ky-major then oc, kx then [R,G,B,pad].
+      //  * unaligned width (0x100c bit 2 clear): tap-major kh*kw*OC*4 bytes,
+      //    [ky][kx][oc][R,G,B,pad] (verified on hardware at 70x50).
+      const unsigned lanes = std::min(IC, 4u);
+      // Output channels are laid out in groups of 32 (the last group shorter
+      // when OC is not a multiple of 32); both modes below were verified at
+      // OC=16, 48 and 64.
+      auto groupOf = [&](unsigned oc, unsigned& gw, unsigned& local) {
+        const unsigned g = oc / 32u;
+        const unsigned rem = OC - g * 32u;
+        gw = std::min(32u, rem);
+        local = oc - g * 32u;
+        return g;
+      };
+      if (unsigned(d.in_w) % 16u != 0) {
+        // Unaligned width: [ocg][ky][kx][oc_in_group][R,G,B,pad]
+        const size_t size = size_t(kh) * kw * OC * 4;
+        if (!weights || weights->size() < size) weights = detail::constAlloc(dev, size, core_mask);
+        uint8_t* out = reinterpret_cast<uint8_t*>(weights->as<int8_t>());
+        for (unsigned oc = 0; oc < OC; ++oc) {
+          unsigned gw, local;
+          const unsigned g = groupOf(oc, gw, local);
+          const size_t gbase = size_t(g) * 32u * kh * kw * 4u;
+          const int8_t pad = int8_t(wzp(oc) - 0x80);
+          for (unsigned ky = 0; ky < kh; ++ky)
+            for (unsigned kx = 0; kx < kw; ++kx) {
+              uint8_t* u = out + gbase + (((size_t(ky) * kw + kx) * gw + local) * 4);
+              std::memset(u, uint8_t(pad), 4);
+              for (unsigned ic = 0; ic < lanes; ++ic)
+                u[ic] = uint8_t(int(w[((size_t(oc) * kh + ky) * kw + kx) * IC + ic]) - 0x80);
+            }
+        }
+      } else {
+        // Aligned width: [ocg][ky][oc_in_group] unit of ALIGN(kw*4,16) bytes,
+        // [kx][R,G,B,pad] inside the unit. A full 32-channel group has the
+        // group base at ocg * kh * 32 units; the last short group keeps the
+        // full groups' base offset and its own ky stride (measured OC48).
+        const unsigned unit = alignUp(kw * 4u, 16u);
+        const size_t size = size_t(kh) * OC * unit;
+        if (!weights || weights->size() < size) weights = detail::constAlloc(dev, size, core_mask);
+        uint8_t* out = reinterpret_cast<uint8_t*>(weights->as<int8_t>());
+        for (unsigned oc = 0; oc < OC; ++oc) {
+          unsigned gw, local;
+          const unsigned g = groupOf(oc, gw, local);
+          const size_t gbase = size_t(g) * 32u * kh * unit;
+          const int8_t pad = int8_t(wzp(oc) - 0x80);
+          for (unsigned ky = 0; ky < kh; ++ky) {
+            uint8_t* u = out + gbase + (size_t(ky) * gw + local) * unit;
+            std::memset(u, uint8_t(pad), unit);
+            for (unsigned kx = 0; kx < kw; ++kx)
+              for (unsigned ic = 0; ic < lanes; ++ic)
+                u[kx * 4 + ic] = uint8_t(int(w[((size_t(oc) * kh + ky) * kw + kx) * IC + ic]) - 0x80);
+          }
+        }
+      }
+      weights->syncToDevice();
+      return;
+    }
+    if (d.depthwise) {
+      // RK3576 depthwise: channel groups of up to 64, each group tap-major,
+      // each tap a block of channel pairs: [w0-0x80, w1-0x80, 0x80-zp0, 0x80-zp1].
+      const unsigned npos = kh * kw;
+      size_t total = 0;
+      for (unsigned c0 = 0; c0 < IC; c0 += 64) {
+        const unsigned gsz = alignUp(std::min(64u, IC - c0), 16u);
+        total += size_t(npos) * divUp(gsz, 2u) * 4u;
+      }
+      if (!weights || weights->size() < total) weights = detail::constAlloc(dev, total, core_mask);
+      uint8_t* out = reinterpret_cast<uint8_t*>(weights->as<int8_t>());
+      std::memset(out, 0, total);
+      size_t base = 0;
+      for (unsigned c0 = 0; c0 < IC; c0 += 64) {
+        const unsigned gsz = alignUp(std::min(64u, IC - c0), 16u);
+        const unsigned block = divUp(gsz, 2u) * 4u;
+        for (unsigned ky = 0; ky < kh; ++ky)
+          for (unsigned kx = 0; kx < kw; ++kx) {
+            const unsigned pos = ky * kw + kx;
+            uint8_t* blk = out + base + size_t(pos) * block;
+            unsigned n = 0;
+            for (unsigned g = 0; g < divUp(gsz, 2u); ++g) {
+              for (unsigned si = 0; si < 2; ++si) {
+                const unsigned c = c0 + g * 2 + si;
+                const int zp = c < IC ? wzp(c) : d.weight.zero_point;
+                blk[n++] = c < IC ? uint8_t(int(w[size_t(pos) * IC + c]) - 0x80) : uint8_t(zp - 0x80);
+              }
+              for (unsigned si = 0; si < 2; ++si) {
+                const unsigned c = c0 + g * 2 + si;
+                const int zp = c < IC ? wzp(c) : d.weight.zero_point;
+                blk[n++] = uint8_t(0x80 - zp);
+              }
+            }
+          }
+        base += size_t(npos) * block;
+      }
+      group_offset.clear();
+      weights->syncToDevice();
+      return;
+    }
+    const unsigned ic_base = std::max(IC, 16u);
+    const unsigned ic_n = alignUp(ic_base, 16u);          // pointwise: ALIGN(ic, 16)
+    const unsigned oc_n = alignUp(OC, 2u);
+    const int wt_zp = d.weight.zero_point;
+    group_offset.clear();
+    if (kh == 1 && kw == 1) {
+      // RK3576 pointwise: [oc/32][ic/32][oc%32][ic%32] tiles, ic padded to the 16-atom
+      const size_t size = size_t(ic_n) * oc_n;
+      if (!weights || weights->size() < size) weights = detail::constAlloc(dev, size, core_mask);
+      int8_t* out = weights->as<int8_t>();
+      std::memset(out, 0, size);
+      for (unsigned oc = 0; oc < oc_n; ++oc)
+        for (unsigned ic = 0; ic < ic_n; ++ic) {
+          const unsigned og = oc / 32, ig = ic / 32;
+          const unsigned ogsz = std::min(32u, oc_n - og * 32);
+          const unsigned igsz = std::min(32u, ic_n - ig * 32);
+          const size_t n = size_t(og) * 32 * ic_n + size_t(ig) * 32 * ogsz +
+                           size_t(oc % 32) * igsz + (ic % 32);
+          const int v = (oc < OC && ic < IC) ? int(w[size_t(oc) * IC + ic]) - 0x80 : (oc < OC ? wzp(oc) - 0x80 : 0);
+          out[n] = int8_t(v);
+        }
+    } else {
+      // RK3576 general conv: [oc_g][ic_g][ky][kx][oc_in_group][ic_in_group] with
+      // the inner widths trimmed per group (ic groups 32.. + last ic_pad%32,
+      // oc groups 32.. + last oc_pad%32).
+      const unsigned ic_pad = alignUp(std::max(IC, 16u), 16u);
+      const size_t size = size_t(oc_n) * ic_pad * kh * kw;
+      if (!weights || weights->size() < size) weights = detail::constAlloc(dev, size, core_mask);
+      int8_t* out = weights->as<int8_t>();
+      std::memset(out, 0, size);
+      size_t n = 0;
+      for (unsigned oc1 = 0; oc1 < oc_n; oc1 += 32) {
+        const unsigned owid = std::min(32u, oc_n - oc1);
+        for (unsigned ic1 = 0; ic1 < ic_pad; ic1 += 32) {
+          const unsigned iwid = std::min(32u, ic_pad - ic1);
+          for (unsigned ky = 0; ky < kh; ++ky)
+            for (unsigned kx = 0; kx < kw; ++kx)
+              for (unsigned oc2 = 0; oc2 < owid; ++oc2)
+                for (unsigned ic2 = 0; ic2 < iwid; ++ic2) {
+                  const unsigned oc = oc1 + oc2, ic = ic1 + ic2;
+                  int v = 0;
+                  if (ic < IC)
+                    v = int(w[((size_t(oc) * kh + ky) * kw + kx) * IC + ic]) - 0x80;
+                  else
+                    v = wzp(oc) - 0x80;
+                  out[n++] = int8_t(v);
+                }
+        }
+      }
+      if (n != size) fail("RK3576 weight packing overran its buffer");
+    }
+    weights->syncToDevice();
+  }
+
+  // RK3576 SDP "bias" surface at 0x5020:
+  //   [A/B/C record table: 64 B per 8 output channels (A int32 x8, B int16 x8, C int16 x8)]
+  //   [fp16 weight-scale table: ALIGN(oc, 8) entries]
+  //   [0x5024 operand: 0x1004, then zeros]
+  // plus a zeroed tail so the DPU_RDMA's read stays inside the buffer.
+  void rk3576WriteBiases() {
+    const unsigned OC = d.out_c;
+    if (d.fp16) {
+      // fp32 biases at 0x5020; depthwise also names a zeroed second buffer at
+      // 0x5024, 32-channel aligned past the biases.
+      const size_t second_off = d.depthwise ? size_t(alignUp(OC, 32u)) * 4u : 0u;
+      const size_t total = std::max<size_t>(size_t(alignUp(OC, 16u)) * 4u + 0x100u,
+                                            second_off + 0x100u);
+      biases = detail::constAlloc(dev, total, core_mask);
+      uint8_t* b8 = biases->as<uint8_t>();
+      std::memset(b8, 0, total);
+      for (unsigned oc = 0; oc < OC; ++oc) {
+        const uint32_t bits = uint32_t(corrected_bias[oc]);
+        std::memcpy(b8 + size_t(oc) * 4, &bits, 4);
+      }
+      if (preluOn()) {
+        const size_t sl_bytes = size_t(std::max<size_t>(512, alignUp(out_c_aligned, 16) * 2));
+        slopes = detail::constAlloc(dev, sl_bytes, core_mask);
+        uint16_t* sl = slopes->as<uint16_t>();
+        for (unsigned oc = 0; oc < out_c_aligned; ++oc)
+          sl[oc] = toHalf(oc < OC ? (d.prelu.empty() ? d.act_alpha : d.prelu[oc]) : 0.f);
+        slopes->syncToDevice();
+      }
+      rq.lut = lutFn();
+      biases->syncToDevice();
+      return;
+    }
+    // depthwise: 48-byte records [8 x int32 A | 8 x int16 C] padded to
+    // out_c_aligned channels, then a 64-byte aligned fp16 weight-scale table.
+    const unsigned dw_table_unit = d.depthwise ? (out_c_aligned / 8) * 48 : 0;
+    const unsigned reg_table_unit = d.depthwise ? 0 : divUp(OC, 8) * 64;
+    const unsigned sets = std::max<unsigned>(1u, unsigned(rq.set_factor.size()));
+    // Each row/column-factor multiplier set gets its own A/B/C table; keep
+    // the set stride 64-byte aligned (the hardware base address alignment).
+    const unsigned set_stride = alignUp(d.depthwise ? dw_table_unit : reg_table_unit, 64u);
+    const unsigned total_tables = sets * set_stride;
+    const unsigned dw_fp16_bytes = d.depthwise ? alignUp(OC * 2, 64u) : 0;
+    const unsigned table_bytes = total_tables;
+    const unsigned scale_bytes = 0;
+    const unsigned wt_elems = OC * unsigned(d.in_c) * unsigned(d.kernel_h) * unsigned(d.kernel_w);
+    size_t total = size_t(total_tables) + size_t(dw_fp16_bytes) + size_t(std::max(wt_elems, 8192u)) * 4 + 0x100;
+    biases = detail::constAlloc(dev, total, core_mask);
+    uint8_t* b8 = biases->as<uint8_t>();
+    std::memset(b8, 0, total);
+    if (prelu8pc()) {
+      // Per-channel PReLU slopes, signed Q14, one int16 per output channel.
+      // (512 bytes so a channel-chunk task's shifted base still stays mapped.)
+      const size_t sl_bytes = std::max<size_t>(512, alignUp(out_c_aligned, 16) * sizeof(int16_t));
+      slopes = detail::constAlloc(dev, sl_bytes, core_mask);
+      std::memset(slopes->as<uint8_t>(), 0, sl_bytes);
+      int16_t* sl = slopes->as<int16_t>();
+      for (unsigned oc = 0; oc < out_c_aligned; ++oc)
+        sl[oc] = oc < OC ? int16_t(std::max(-32768L, std::min(32767L, std::lround(std::ldexp(double(d.prelu[oc]), 14)))))
+                         : int16_t(0);
+      slopes->syncToDevice();
+      // The DPU_RDMA's PReLU parameter record (0x5030): its first word holds
+      // the positive and negative branch shift offsets (one byte each), 12
+      // neutralising the +12 fixed-point bits the PReLU stage adds.
+      const size_t ptab_bytes = 0x480;
+      lut_bn = std::make_unique<Buffer>(dev, ptab_bytes, Buffer::kCacheable, core_mask);
+      uint8_t* tb = reinterpret_cast<uint8_t*>(lut_bn->data());
+      std::memset(tb, 0, ptab_bytes);
+      tb[0] = 0x0c;
+      tb[1] = 0x0c;
+      lut_bn->syncToDevice();
+    }
+    // per-channel max weight scale for the C ratio (per-tensor: rel = 1)
+    float max_sc = 1.f;
+    if (perChannel()) max_sc = *std::max_element(d.weight_scales.begin(), d.weight_scales.end());
+    const int32_t lift = (!prelu8pc() && d.output.zero_point > 0 && lutFn() == 0) ? d.output.zero_point : 0;
+    rq.lift_out = lift;
+    rq.lift_acc = 0;
+    rq.lift_acc_ch.clear();
+    rq.lift_acc_set.clear();
+    if (regions()) {
+      rq.lift_acc_set.assign(sets, std::vector<int32_t>(OC, 0));
+    } else if (perChannel()) {
+      rq.lift_acc_ch.assign(OC, 0);
+    }
+    for (unsigned k = 0; k < sets; ++k) {
+      uint8_t* set_base = b8 + size_t(k) * set_stride;
+      const float fk = regions() ? rq.set_factor[k] : 1.0f;
+      for (unsigned oc = 0; oc < OC; ++oc) {
+        const unsigned g = oc / 8, i = oc % 8;
+        uint8_t* blk = d.depthwise ? set_base + size_t(g) * 48 : set_base + size_t(g) * 64;
+        float wsc = perChannel() ? d.weight_scales[oc] : d.weight.scale;
+        const float mult = float(d.input.scale) * wsc / float(d.output.scale) * fk;
+        int64_t a = corrected_bias[oc];
+        if (mult > 0.f && lift != 0) {
+          const int64_t la = int64_t(lift / mult + (lift > 0 ? 0.5f : -0.5f));
+          a += la;
+          if (regions()) rq.lift_acc_set[k][oc] = int32_t(la);
+          else if (perChannel()) rq.lift_acc_ch[oc] = int32_t(la);
+          else rq.lift_acc = int32_t(la);
+        }
+        if (a > INT32_MAX) a = INT32_MAX;
+        if (a < INT32_MIN) a = INT32_MIN;
+        const int32_t av = int32_t(a);
+        const float rel = perChannel() ? wsc / max_sc : 1.0f;
+        // Vendor RK3576 convention: C is Q14 (0x4000 = 1.0), and the word at
+        // the 0x5024 second SDP operand (0x0E0E) selects the Q14 BS multiply.
+        int16_t cv;
+        if (regions()) {
+          const long long v = rq.set_mul[k][oc];
+          cv = int16_t(std::max<long long>(0, std::min<long long>(32767, v)));
+        } else {
+          cv = int16_t(std::lround(16384.0f * rel));
+        }
+        std::memcpy(blk + 4 * i, &av, 4);
+        if (d.depthwise) {
+          std::memcpy(blk + 32 + 2 * i, &cv, 2);
+        } else {
+          const int16_t bv = int16_t(0x80 - wzp(oc));
+          std::memcpy(blk + 32 + 2 * i, &bv, 2);
+          std::memcpy(blk + 48 + 2 * i, &cv, 2);
+        }
+      }
+      if (!d.depthwise && OC % 8) {  // carry the last real record across the rest of its group
+        const unsigned last = OC - 1, lg = last / 8, li = last % 8;
+        uint8_t* src = set_base + size_t(lg) * 64;
+        for (unsigned oc = OC; oc < alignUp(OC, 8); ++oc) {
+          if (oc / 8 != lg) break;
+          const unsigned i = oc % 8;
+          uint8_t* dst = set_base + size_t(lg) * 64;
+          std::memcpy(dst + 4 * i, src + 4 * li, 4);
+          std::memcpy(dst + 32 + 2 * i, src + 32 + 2 * li, 2);
+          std::memcpy(dst + 48 + 2 * i, src + 48 + 2 * li, 2);
+        }
+      }
+    }
+    if (d.depthwise) {
+      uint16_t* sc16 = reinterpret_cast<uint16_t*>(b8 + total_tables);
+      for (unsigned oc = 0; oc < OC; ++oc) sc16[oc] = toHalf(float(wscale(oc)));
+    }
+    // second SDP operand (0x5024 target): 0x0E0E, as the vendor runtime
+    // writes (selects the Q14 per-channel BS multiply); zeros after it.
+    (void)scale_bytes;
+    uint32_t* op2 = reinterpret_cast<uint32_t*>(b8 + total_tables + dw_fp16_bytes);
+    op2[0] = prelu8pc() ? 0x1002u : 0x0E0Eu;
+    biases->syncToDevice();
+  }
+
+  // RK3576 fp16 register list (measured on hardware for 1x1, 3x3, depthwise
+  // and non-square convolutions).
+  void rk3576EmitFp16Task(std::vector<uint64_t>& r, const Task& t, size_t wnum) const {
+    auto raw = [&](uint32_t target, uint32_t reg, uint32_t value) {
+      r.push_back((uint64_t(target) << 48) | (uint64_t(value) << 16) | reg);
+    };
+    const uint32_t TCNA = 0x201, TCORE = 0x801, TDPU = 0x1001, TRDMA = 0x2001;
+    auto CNA = [&](uint32_t reg, uint32_t val) { raw(TCNA, reg, val); };
+    auto CORE = [&](uint32_t reg, uint32_t val) { raw(TCORE, reg, val); };
+    auto DPU = [&](uint32_t reg, uint32_t val) { raw(TDPU, reg, val); };
+    auto RDMA = [&](uint32_t reg, uint32_t val) { raw(TRDMA, reg, val); };
+
+    const bool dw = d.depthwise;
+    const unsigned prec = d.bf16 ? 3u : 2u;
+    const unsigned inw = d.in_w, inh = d.in_h, ow = d.outW(), oh = d.outH();
+    const unsigned IC = d.in_c, OC = d.out_c, kh = d.kernel_h, kw = d.kernel_w;
+    const unsigned sx = d.stride, sy = d.strideH();
+    const unsigned kt = kh * kw;
+    const unsigned task_oc = t.kn ? t.kn : OC;
+    const unsigned full_oh = oh, full_inh = inh;
+    const unsigned win_orows = t.output_height, win_irows = t.input_height;
+    const unsigned stg_irows = t.staged_rows ? t.staged_rows : win_irows;
+    const unsigned TW = t.xw ? t.xw : inw;
+    const unsigned ow_t = t.output_width ? t.output_width : ow;
+    const bool band = (TW != inw) || (t.ox0 != 0) || (ow_t != ow);
+    const bool splitv = win_orows < full_oh;
+    const unsigned atom_ch = dw ? in_c_aligned : w_c;  // channels the CNA reads
+    const unsigned total_atomics = atom_ch / 8u;
+    const unsigned last_atomics = total_atomics % 4u;
+    const unsigned surf = (total_atomics / 4u) * TW + (last_atomics ? divUp(last_atomics * TW, 4u) : 0u);
+    auto effPad = [](unsigned base, unsigned winOut, unsigned s_, unsigned k_, unsigned inSize, unsigned nearPad) {
+      const int used = int((winOut - 1u) * s_) - int(nearPad) + int(k_) - int(inSize);
+      const unsigned e = used > 0 ? unsigned(used) : 0u;
+      return std::min(base, e);
+    };
+    const uint32_t pad_reg = d.deconv
+                                 ? (uint32_t(kw - 1u) << 24) | (uint32_t(kh - 1u) << 16) |
+                                       (uint32_t(t.pad_left) << 8) | uint32_t(t.pad_top)
+                                 : (uint32_t(effPad(t.pad_right, ow_t, sx, kw, TW, t.pad_left)) << 24) |
+                                       (uint32_t(effPad(t.pad_bottom, win_orows, sy, kh, win_irows, t.pad_top)) << 16) |
+                                       (uint32_t(t.pad_left) << 8) | uint32_t(t.pad_top);
+    (void)wnum;
+    const uint32_t reuse = 0u;
+    const uint32_t cbuf_in_row = 0u;
+    const bool split_pair = (surf * stg_irows > 4096u);
+    const size_t w_off = t.k0 ? size_t(t.k0) * kt * w_c * 2u : 0u;
+    const uint32_t feature_addr = uint32_t(inputBase() + t.input_offset);
+    const uint32_t weight_addr = weights.dmaAddr() + uint32_t(w_off);
+    const uint32_t ch_off = t.k0 ? uint32_t(t.k0) * uint32_t(ow * full_oh) * 2u : 0u;
+    const uint32_t output_addr =
+        uint32_t(outputBase() + (fusedPool() ? 0 : t.output_offset + ch_off));
+    const uint32_t bias_addr = biases.dmaAddr();
+    const uint32_t task_bias_addr = bias_addr + (dw ? 0u : uint32_t(t.k0) * 4u);
+    const uint32_t task_bias2_addr = dw ? bias_addr + uint32_t(alignUp(OC, 32u) * 4u) : 0u;
+    const uint32_t wbytes_per_kernel = uint32_t(kt * (dw ? in_c_aligned : w_c) * 2u);
+    const uint32_t wbytes_total = dw ? wbytes_per_kernel : uint32_t(task_oc) * wbytes_per_kernel;
+    const uint32_t k_word = ((kw - 1u) << 8) | (kh - 1u);
+    const uint32_t dsurf = uint32_t(ow * full_oh);
+
+    // RK3576: the two cores share the CBUF. Core 1 takes window 1 (banks
+    // 7..13, data base 0x1c00, size 0x1000) so concurrent tasks do not
+    // collide.
+    const bool win1 = t.core == 1;
+    const uint32_t winBank = win1 ? 7u : 0u;
+    const uint32_t winD = winBank * 0x400u;
+    const uint32_t winEnd = win1 ? (0x100u | 14u) : 7u;
+
+    CNA(0x1004, 0x0000000e);
+    CORE(0x3004, 0x0000000e);
+    CNA(0x1038, winEnd);
+    DPU(0x4004, 0x0000000e);
+    RDMA(0x5004, 0x0000000e);
+
+    // CNA
+    CNA(0x100c, 0x00200000u | (prec << 7) | (prec << 4) | (band ? 0x20000000u : 0u) | (dw ? 1u : 0u));
+    CNA(0x1010, 0x00000fff);
+    CNA(0x1014, d.deconv ? (uint32_t((((d.deconvH() - 1) & 7) << 3) | ((d.deconv - 1) & 7)) << 8) |
+                                uint32_t((sy << 3) | sx)
+                          : uint32_t((sy << 3) | sx));
+    CNA(0x1018, (split_pair ? 0x40000505u : 0x40000404u) + winBank);
+    CNA(0x101c, wbytes_total);
+    CNA(0x1020, wbytes_per_kernel);
+    CNA(0x1024, (k_word << 16) | (dw ? 0u : (task_oc - 1u)));
+    CNA(0x1028, ((surf * stg_irows) << 16) | (IC - 1u));
+    CNA(0x102c, ((TW - 1u) << 16) | (win_irows - 1u));
+    CNA(0x1030, ((dw ? wbytes_per_kernel / 16u : wbytes_per_kernel) << 16) | (ow_t - 1u));
+    CNA(0x1034, ow_t * win_orows - 1u);
+    CNA(0x1038, winEnd);
+    CNA(0x103c, (surf << 16) | (winD + reuse));
+    CNA(0x1040, (((winD + 0x1000u) << 16) | (winD + cbuf_in_row)) + (split_pair ? 0x04000000u : 0u));
+    raw(0x0401u, 0x2810u, 0x00000000u);
+    raw(0x0401u, 0x2814u, 0x00000000u);
+    raw(0x0401u, 0x2818u, winD << 16);
+    raw(0x0401u, 0x281cu, 0x00000000u);
+    raw(0x0401u, 0x2820u, winBank * 8u);
+    CNA(0x1044, (TW << 16) | surf);
+    CNA(0x1048, 0x0000000b);
+    CNA(0x104c, 0x00010001);
+    CNA(0x1050, 0x00010001);
+    for (uint32_t reg : {0x1054u, 0x1058u, 0x105cu, 0x1060u, 0x1064u, 0x1068u, 0x106cu, 0x1070u, 0x1074u})
+      CNA(reg, 0x00000000u);
+    CNA(0x1078, ((TW - 1u) << 16) | (stg_irows - 1u));
+    CNA(0x107c, IC - 1u);
+    CNA(0x1080, pad_reg);
+    CNA(0x1084, 0x00000000u);
+    CNA(0x1088, feature_addr);
+    CNA(0x108c, 0x000f000fu);
+    CNA(0x1090, band ? inw : inw * 4u);
+    CNA(0x1094, inw * full_inh);
+    CNA(0x1098, (TW * stg_irows + 3u) & ~3u);
+    CNA(0x109c, 0x00000000u);
+    CNA(0x1100, 0x00000000u);
+    CNA(0x1104, 0x00000000u);
+    CNA(0x1110, weight_addr);
+    CNA(0x1140, 0x00000000u);
+    CNA(0x1144, 0x00000000u);
+    CNA(0x118c, ((TW - 1u) << 16) | (TW - 1u));
+
+    // CORE
+    CORE(0x3018, 0x10000000u | (prec << 8) | (dw ? 0x0au : 0u));
+    CORE(0x301c, ((win_orows - 1u) << 16) | (ow_t - 1u));
+    CORE(0x3020, task_oc - 1u);
+    CORE(0x3024, 0x00000000u);
+
+    // DPU
+    DPU(0x400c, 0x40000004u | (dw ? 0x08u : 0u));
+    DPU(0x4010, (prec << 29) | prec);
+    DPU(0x4014, 0x00000000u);
+    DPU(0x4018, output_addr);
+    DPU(0x401c, dsurf);
+    DPU(0x4020, ow_t - 1u);
+    DPU(0x4024, win_orows - 1u);
+    DPU(0x4028, ow - ow_t);
+    DPU(0x402c, task_oc - 1u);
+    DPU(0x4030, ((task_oc - 1u) << 16) | (dw ? 0x0310u : 0x0710u));
+    DPU(0x4034, ((win_orows - 1u) << 16) | (ow_t - 1u));
+    DPU(0x4038, 0x00100092u);
+    DPU(0x403c, 0x00000000u);
+    DPU(0x4044, dw ? 0x00000000u : 0x00000002u);
+    DPU(0x4048, 0x80000000u);
+    DPU(0x404c, 0x7fffffffu);
+    uint32_t ow_cfg;
+    if (dw)
+      ow_cfg = 0x00023033u | (((alignUp(task_oc, 8u) / 8u - 1u) & 3u) << 8);
+    else
+      ow_cfg = 0x00021011u | (((divUp(task_oc, 8u) & 1u) == 0u) ? 0x100u : 0u);
+    DPU(0x4050, ow_cfg);
+    DPU(0x4058, 0x80000000u);
+    DPU(0x405c, 0x7fffffffu);
+    const bool add_on = d.add;
+    const bool lut_on = lutFn() != 0;
+    const bool bn_relu = reluOn() && !preluOn() && !add_on;
+    DPU(0x4060, lut_on ? 0x00000020u
+                       : (preluOn() ? 0x00000e02u : (reluOn() && !add_on ? 0x00000902u : 0x00000903u)));
+    DPU(0x406c, bn_relu ? 0u : 0x80000000u);
+    DPU(0x4070, 0x7fffffffu);
+    DPU(0x4074, bn_relu ? 0u : 0x80000000u);
+    DPU(0x4078, 0x7fffffffu);
+    const uint32_t ew_cfg = add_on   ? (d.add_mul ? 0x010f4194u : (d.add_min ? 0x0000c0c0u : 0x0002c0c0u))
+                            : lut_on ? 0x01004140u
+                                     : 0x010041c1u;
+    DPU(0x407c, ew_cfg);
+    DPU(0x4080, 0x00000000u);
+    DPU(0x4084, 0x00000001u);
+    const bool ew_relu = add_on && reluOn();
+    DPU(0x4088, ew_relu ? 0u : 0x80000000u);
+    DPU(0x408c, 0x7fffffffu);
+    DPU(0x4090, 0x00000000u);
+    DPU(0x4094, 0x00000000u);
+    DPU(0x409c, 0x00000000u);
+    DPU(0x40a4, ew_relu ? 0u : 0x80000000u);
+    DPU(0x40a8, 0x7fffffffu);
+    DPU(0x40ac, 0x00000000u);
+    DPU(0x40b0, 0x00010001u);
+    DPU(0x40b4, 0x00000000u);
+    const unsigned chunk_advance = (win_orows - 1u) * ow + ow_t;
+    DPU(0x40b8, (dw ? 4u : 2u) * dsurf - chunk_advance);
+    DPU(0x40bc, 0x00000000u);
+    DPU(0x40c0, 0x04440100u);
+    DPU(0x40c8, 0x00000000u);
+    DPU(0x40cc, 0x00000000u);
+    DPU(0x40d0, 0x0040ffffu);
+    if (lut_on) {
+      const detail::LutSpec& L = detail::lutSpec(lutFn());
+      const uint32_t le0 = uint32_t(uint16_t(int16_t(L.le[0])));
+      const uint32_t loEnd = uint32_t(uint16_t(int16_t(L.lo[512])));
+      const uint32_t scLe = L.le_uflow_scale, scLo = L.lo_oflow_scale;
+      const uint32_t shLe = L.le_uflow_shift, shLo = L.lo_oflow_shift;
+      const uint32_t sLo = scLe & 0xffffu, sHi = scLo & 0xffffu;
+      const uint32_t sc0w = (sHi << 16) | sHi, sc1w = (sHi << 16) | sHi;
+      const uint32_t shword = shLo ? ((shLo & 0xffu) * 0x01010101u) : 0u;
+      DPU(0x4100, 0);
+      DPU(0x4104, 0);
+      DPU(0x4108, 0x02000006u);
+      DPU(0x410c, 0x00050500u);
+      for (uint32_t reg = 0x4110; reg <= 0x411cu; reg += 4) DPU(reg, 0xffffc000u);
+      DPU(0x4120, 0);
+      DPU(0x4130, 0);
+      for (uint32_t reg = 0x4140; reg <= 0x414cu; reg += 4) DPU(reg, 0x00004000u);
+      DPU(0x4150, 0);
+      DPU(0x4154, sLo << 16);
+      DPU(0x4160, shLe ? ((shLe & 0xffu) * 0x01010101u) : 0u);
+      DPU(0x4170, sc0w);
+      DPU(0x4174, sc1w);
+      DPU(0x4184, shword);
+      DPU(0x4188, le0 << 16);
+      DPU(0x418c, (le0 << 16) | le0);
+      DPU(0x4190, loEnd << 16);
+      DPU(0x4194, (loEnd << 16) | loEnd);
+    } else {
+      for (uint32_t reg = 0x4100; reg <= 0x4120; reg += 4) DPU(reg, 0);
+      DPU(0x4130, 0);
+      for (uint32_t reg = 0x4140; reg <= 0x4154; reg += 4) DPU(reg, 0);
+      DPU(0x4160, 0);
+      DPU(0x4170, 0);
+      DPU(0x4174, 0);
+      for (uint32_t reg = 0x4184; reg <= 0x4194; reg += 4) DPU(reg, 0);
+    }
+
+    // DPU_RDMA
+    RDMA(0x500c, ow_t - 1u);
+    RDMA(0x5010, win_orows - 1u);
+    RDMA(0x5014, task_oc - 1u);
+    RDMA(0x5018, 0x00000000u);
+    RDMA(0x501c, dw ? 0x00000110u : 0x00000100u);
+    RDMA(0x5020, task_bias_addr);
+    RDMA(0x5024, task_bias2_addr);
+    RDMA(0x5028, preluOn() ? 0x00000400u : (lut_on && lut_bn ? 0x0000001au : 0x00000000u));
+    RDMA(0x502c, preluOn() && slopes ? (slopes->dmaAddr() + uint32_t(t.k0) * 2u) : 0x00000000u);
+    RDMA(0x5030, lut_on && lut_bn ? lut_bn->dmaAddr() : 0x00000000u);
+    const unsigned out_plane = ow * full_oh;
+    const unsigned add_notch = out_plane + ow * (full_oh - win_orows);
+    RDMA(0x5034, add_on ? 0x50000048u : (dw ? 0x00000041u : 0x00000001u));
+    RDMA(0x5038, add_on ? uint32_t(addendBase() + t.output_offset + ch_off) : 0x00000000u);
+    RDMA(0x5040, add_on ? out_plane : 0x00000000u);
+    RDMA(0x5044, 0x40000010u | (prec << 15) | (prec << 5) | (add_on ? 0x8u : (dw ? 0x2u : 0u)));
+    RDMA(0x5048, 0x00000000u);
+    RDMA(0x504c, add_on ? add_notch : 0x00000000u);
+    RDMA(0x5064, 0x00000000u);
+    RDMA(0x506c, add_on ? add_notch : 0x00000000u);
+    RDMA(0x5078, 0x00000000u);
+    RDMA(0x507c, 0x00000000u);
+
+    r.push_back(0x0101000000000010ULL);
+    r.push_back(0x0101000000000014ULL);
+    r.push_back(0x0041000000000000ULL);
+    r.push_back(0x00810000001d0008ULL);
+  }
+
+  // RK3576 register command list for the basic int8 1x1 convolution (non-depthwise,
+  // stride 1, no padding, single task). Offsets/values follow the RK3576 register
+  // map measured on this hardware (matches Mesa rocket's rkt_regcmd.c,
+  // fill_regcmd_rk3576_normal).
+  void rk3576EmitTask(std::vector<uint64_t>& r, const Task& t, size_t wnum) const {
+    if (!rk3576Supported()) fail("RK3576 backend: convolution shape/feature not supported yet");
+    if (d.fp16) { rk3576EmitFp16Task(r, t, wnum); return; }
+    if (rq.truncate != 0) fail("RK3576 backend: accumulator truncation not supported");
+    auto raw = [&](uint32_t target, uint32_t reg, uint32_t value) {
+      r.push_back((uint64_t(target) << 48) | (uint64_t(value) << 16) | reg);
+    };
+    const uint32_t TCNA = 0x201, TCORE = 0x801, TDPU = 0x1001, TRDMA = 0x2001;
+    auto CNA = [&](uint32_t reg, uint32_t val) { raw(TCNA, reg, val); };
+    auto CORE = [&](uint32_t reg, uint32_t val) { raw(TCORE, reg, val); };
+    auto DPU = [&](uint32_t reg, uint32_t val) { raw(TDPU, reg, val); };
+    auto RDMA = [&](uint32_t reg, uint32_t val) { raw(TRDMA, reg, val); };
+
+    const bool dw = d.depthwise;
+    const unsigned inw = d.in_w, inh = d.in_h, ow = d.outW(), oh = d.outH();
+    const unsigned IC = d.in_c, OC = d.out_c, kh = d.kernel_h, kw = d.kernel_w;
+    const unsigned sx = d.stride, sy = d.strideH();
+    const unsigned ic_pad = alignUp(std::max(IC, 16u), 16u);
+    // A channel-chunk task computes t.kn output channels starting at t.k0
+    // (multiples of 32, the 32-channel group atom of the weight packing).
+    const unsigned task_oc = t.kn ? alignUp(t.kn, 2u) : OC;
+    const unsigned oc_pad = alignUp(task_oc, 2u);
+    const unsigned full_oh = oh, full_inh = inh;
+    const unsigned win_orows = t.output_height, win_irows = t.input_height;
+    const unsigned stg_irows = t.staged_rows ? t.staged_rows : win_irows;
+    // Column-band tasks: input columns [x0, x0+xw) (full width if xw 0) and
+    // output columns from ox0, output_width wide. TW/ow_t collapse to the
+    // layer's in_w/outW() for an ordinary full-width task.
+    const unsigned TW = t.xw ? t.xw : inw;
+    const unsigned ow_t = t.output_width ? t.output_width : ow;
+    const bool band = (TW != inw) || (t.ox0 != 0) || (ow_t != ow);
+    const bool splitv = win_orows < full_oh;
+    const unsigned atomics_per_unit = 4;
+    const bool fc = pix && !pk;  // RK3576 first conv (ARGB pixel input)
+    const bool fc_n16 = fc && (inw % 16u == 0);
+    const unsigned fc_wpad = fc ? alignUp(inw, 16u) : inw;
+    const unsigned fc_unit = fc_n16 ? alignUp(kw * 4u, 16u) : kw * 4u;
+    const unsigned fc_row_units = fc ? divUp(fc_wpad * pbpp(), 16u) : 0;
+    const unsigned fc_span = (ow - 1u) * sx + kw - 1u;
+    const unsigned fc_surf = 1u + (fc_span >> 4);
+    const unsigned total_atomics = divUp(ic_pad, kFeatureAtomic);
+    const unsigned last_atomics = total_atomics % atomics_per_unit;
+    const unsigned surf = fc ? fc_surf
+                             : (total_atomics / atomics_per_unit) * inw +
+                                   (last_atomics == 3 ? inw : divUp(last_atomics * inw, atomics_per_unit));
+    const unsigned wbpk = fc ? (2u * kh * fc_unit) : (dw ? (kh * kw * ic_pad / 8u) : (ic_pad * kh * kw * 2u));
+    const unsigned k_word = ((kw - 1u) << 8) | (kh - 1u);
+    const uint32_t pad_reg = d.deconv
+                                 ? (uint32_t(kw - 1) << 24) | (uint32_t(kh - 1) << 16) |
+                                       (uint32_t(t.pad_left) << 8) | uint32_t(t.pad_top)
+                                 : (uint32_t(t.pad_right) << 24) | (uint32_t(t.pad_bottom) << 16) |
+                                       (uint32_t(t.pad_left) << 8) | uint32_t(t.pad_top);
+    uint32_t pad_reg_use = pad_reg;
+    uint32_t pad_val = uint32_t(int32_t(d.input.zero_point) - 0x80);
+    if (fc) {
+      auto effPad = [](unsigned base, unsigned winOut, unsigned s_, unsigned k_, unsigned inSize, unsigned nearPad) {
+        const int excess = int((winOut - 1u) * s_) - int(nearPad) + int(k_) - int(inSize);
+        const unsigned e = excess > 0 ? unsigned(excess) : 0u;
+        return std::min(base, e);
+      };
+      const unsigned pr = effPad(t.pad_right, ow, sx, kw, inw, t.pad_left);
+      const unsigned pb = effPad(t.pad_bottom, win_orows, sy, kh, win_irows, t.pad_top);
+      pad_reg_use = (pr << 24) | (pb << 16) | (uint32_t(t.pad_left) << 8) | uint32_t(t.pad_top);
+      // Converted pixel domain: a padded pixel reads as the input zero point
+      // minus 0x80 (the signed-domain byte, replicated per active lane).
+      const uint32_t pv = uint32_t(int32_t(d.input.zero_point) - 0x80) & 0xffu;
+      pad_val = 0;
+      for (unsigned c = 0; c < std::min(pix_channels, 4u); ++c) pad_val |= pv << (8 * c);
+    }
+    const uint32_t reuse = wnum > 0 ? uint32_t(t.cbuf_reuse_row) * surf : 0u;
+    const uint32_t cbuf_in_row = wnum > 0 ? uint32_t(t.cbuf_input_row_start) * surf : 0u;
+    const size_t fc_pitch = fc ? size_t(fc_row_units) * 16u : 0;
+    const uint32_t feature_addr =
+        uint32_t(inputBase() + (fc ? size_t(t.top_slice) * fc_pitch + size_t(t.x0) * pbpp() : t.input_offset));
+    const size_t w_off = t.k0
+                             ? (kh == 1 && kw == 1
+                                    ? size_t(t.k0) * alignUp(std::max(IC, 16u), 16u)
+                                    : size_t(t.k0) * ic_pad * kh * kw)
+                             : 0;
+    const uint32_t weight_addr = weights.dmaAddr() + uint32_t(w_off);
+    const uint32_t ch_off = t.k0 ? uint32_t(t.k0) * uint32_t(ow * full_oh) : 0u;
+    const uint32_t output_addr =
+        uint32_t(outputBase() + (fusedPool() ? 0 : t.output_offset + ch_off));
+    const uint32_t bias_addr = biases.dmaAddr();
+    const unsigned sets = std::max<unsigned>(1u, unsigned(rq.set_factor.size()));
+    const unsigned set_unit = dw ? (out_c_aligned / 8) * 48 : divUp(OC, 8) * 64;
+    const unsigned set_stride = alignUp(set_unit, 64u);
+    const unsigned total_tables = sets * set_stride;
+    const unsigned dw_fp16_bytes = dw ? alignUp(OC * 2, 64u) : 0;
+    const uint32_t task_bias_addr =
+        bias_addr + uint32_t(t.set) * set_stride + uint32_t((!dw ? t.k0 / 8u * 64u : 0u));
+    const bool lut = lutFn() != 0;
+    const uint32_t sptr = lut ? 0x00000030u : 0x0000000eu;
+    // (lift_out is set by rk3576WriteBiases: it also covers the PReLU path,
+    // where there is no accumulator lift.)
+    const int32_t lift = rq.lift_out;
+
+    // RK3576: the two cores share the CBUF. Core 1 takes window 1 (banks
+    // 7..13, data base 0x1c00, size 0x1000) so concurrent tasks do not
+    // collide.
+    const bool win1 = t.core == 1;
+    const uint32_t winBank = win1 ? 7u : 0u;
+    const uint32_t winD = winBank * 0x400u;
+    const uint32_t winEnd = win1 ? (0x100u | 14u) : 7u;
+
+    // Arm S_POINTER for all four units at the start of every task.
+    CNA(0x1004, sptr);
+    CORE(0x3004, sptr);
+    CNA(0x1038, winEnd);
+    DPU(0x4004, sptr);
+    RDMA(0x5004, sptr);
+
+    // CNA
+    CNA(0x100c, fc ? (0x20000000u | (uint32_t(pix_channels == 4 ? 11 : 10) << 12) | (fc_n16 ? 0x6u : 0x2u))
+                   : (dw ? 0x00000001u : 0x00000000u));
+    CNA(0x1010, 0x00000fff);
+    // CONV_CON3-like stride word: low byte = conv stride (x in bits 0..2, y in
+    // 3..5); high byte = deconv stride-1 (x bits 8..10, y 11..13), measured
+    // 0x0909 for 2x2 and 0x1b09 for 4x4.
+    const uint32_t stride_word = d.deconv
+                                     ? (uint32_t((((d.deconvH() - 1) & 7) << 3) | ((d.deconv - 1) & 7)) << 8) |
+                                           uint32_t((sy << 3) | sx)
+                                     : uint32_t((sy << 3) | sx);
+    CNA(0x1014, stride_word);
+    // 0x1018 bit31: the data rows of this task reuse rows staged by an earlier
+    // task (cbuf_reuse_row / cbuf_input_row_start). 0x1038 bit31 would tell
+    // the hardware to reuse weights kept in the CBUF, but weights larger than
+    // the CBUF are streamed and only their tail stays resident; a later task
+    // then reads stale weight banks for every earlier output-channel group
+    // (measured). Reload the weights per task: leave 0x1038 bit31 clear.
+    // The split pair (0x0505 / 0x14000000) is needed both when this task is
+    // a vertical window of a taller layer and when its input window exceeds
+    // 256 KiB (surf * stg_irows counts 64-byte units; 4096 = 256 KiB).
+    // Measured: full-height 288-row/64-wide C3/C16 tasks are all-255 wrong
+    // with 0x0404/0x10000000 and exact with the split pair, while full
+    // windows at <= 4096 units accept either (vendor plain 288x64 uses it).
+    const bool split_pair = splitv || band || (surf * stg_irows > 4096u);
+    CNA(0x1018, (split_pair ? (0x40000505u + winBank) : (0x40000404u + winBank)) |
+                    (wnum > 0 ? 0x80000000u : 0u));
+    CNA(0x101c, fc ? (kh * task_oc * fc_unit)
+                   : (dw ? (ic_pad * kh * kw * 2u) : (ic_pad * oc_pad * kh * kw)));
+    CNA(0x1020, fc ? (kh * fc_unit) : (ic_pad * kh * kw));
+    CNA(0x1024, (k_word << 16) | (dw ? 1u : (oc_pad - 1)));
+    CNA(0x1028, ((surf * stg_irows) << 16) |
+                    (fc ? (fc_n16 ? (4u * kw - 1u) : (kw - 1u)) : (ic_pad - 1)));
+    CNA(0x102c, fc ? (((TW - 1) << 16) | (win_irows - 1))
+                   : (((TW - 1) << 16) | (win_irows - 1)));
+    CNA(0x1030, (wbpk << 16) | (ow_t - 1));
+    CNA(0x1034, ow_t * win_orows - 1);
+    CNA(0x1038, winEnd);
+    CNA(0x103c, (surf << 16) | (winD + reuse));
+    CNA(0x1040, (((winD + 0x1000u) << 16) | (winD + cbuf_in_row)) + (split_pair ? 0x04000000u : 0u));
+    raw(0x0401u, 0x2810u, 0x00000000u);
+    raw(0x0401u, 0x2814u, 0x00000000u);
+    raw(0x0401u, 0x2818u, winD << 16);
+    raw(0x0401u, 0x281cu, 0x00000000u);
+    raw(0x0401u, 0x2820u, winBank * 8u);
+    CNA(0x1044, fc ? (fc_n16 ? ((inw << 16) | surf) : ((fc_wpad << 16) | fc_wpad))
+                   : ((TW << 16) | surf));
+    if (fc) {
+      // Pixel converter: per-lane shift word at 0x1048 (6-bit fields at
+      // 4/10/16/22), scales packed two per word at 0x104c/0x1050, 32-bit
+      // signed offsets at 0x1054..0x1060, lane mask at 0x1064. (Matches the
+      // vendor first-conv capture and Mesa's fill_first_regcmd_rk3576_firstconv.)
+      auto sh = [&](unsigned c) { return c < pix_channels ? (pc.shift[c] & 0x3fu) : 0u; };
+      auto sc = [&](unsigned c) { return c < pix_channels ? (pc.scale[c] & 0xffffu) : 1u; };
+      auto of = [&](unsigned c) { return c < pix_channels ? uint32_t(int32_t(pc.offset[c])) : 0u; };
+      const uint32_t cvt0 = (sh(0) << 4) | (sh(1) << 10) | (sh(2) << 16) | (sh(3) << 22);
+      const uint32_t lanes = std::min(unsigned(IC), 4u);
+      const uint32_t nib = (1u << lanes) - 1u;
+      uint32_t mask = 0;
+      if (fc_n16)
+        for (unsigned kx = 0; kx < kw; ++kx) mask |= nib << (4 * kx);
+      else
+        mask = nib;
+      CNA(0x1048, cvt0);
+      CNA(0x104c, (sc(1) << 16) | sc(0));
+      CNA(0x1050, (sc(3) << 16) | sc(2));
+      CNA(0x1054, of(0));
+      CNA(0x1058, of(1));
+      CNA(0x105c, of(2));
+      CNA(0x1060, of(3));
+      CNA(0x1064, mask);
+      CNA(0x1068, 0);
+      CNA(0x106c, 0);
+      // 0x1070: the raw pixel bytes the hardware pads each lane with before
+      // the converter. Padding must normalise to zero, i.e. read the mean
+      // value (measured: 0x0067747b = 123,116,103).
+      uint32_t pad_raw = 0;
+      for (unsigned c = 0; c < std::min(pix_channels, 4u); ++c) {
+        int m = 0;
+        if (c < unsigned(d.in_c)) {
+          double mean = double(d.pixels.mean[c]);
+          m = int(std::floor(mean + 0.5));
+          m = std::max(0, std::min(255, m));
+        }
+        pad_raw |= uint32_t(m) << (8 * c);
+      }
+      CNA(0x1070, pad_raw);
+      CNA(0x1074, 0);
+      CNA(0x1078, ((fc_row_units - 1u) << 16) | (stg_irows - 1u));
+      CNA(0x107c, pix_channels - 1u);
+      CNA(0x1080, pad_reg_use);
+      CNA(0x1084, pad_val);
+      CNA(0x1088, feature_addr);
+      CNA(0x108c, 0x000f000fu);
+      CNA(0x1090, fc_row_units);
+      CNA(0x1094, fc_row_units * full_inh);
+      CNA(0x1098, fc_row_units * stg_irows);
+    } else {
+      CNA(0x1048, 0x0000000b);
+      CNA(0x104c, 0x00010001);
+      CNA(0x1050, 0x00010001);
+      for (uint32_t reg : {0x1054u, 0x1058u, 0x105cu, 0x1060u, 0x1064u, 0x1068u, 0x106cu, 0x1070u, 0x1074u})
+        CNA(reg, 0x00000000u);
+      CNA(0x1078, ((inw - 1) << 16) | (stg_irows - 1));
+      CNA(0x107c, ic_pad - 1);
+      CNA(0x1080, pad_reg_use);
+      CNA(0x1084, pad_val);
+      CNA(0x1088, feature_addr);
+      CNA(0x108c, 0x000f000fu);
+      CNA(0x1090, inw * 4);
+      CNA(0x1094, inw * full_inh);
+      CNA(0x1098, (inw * stg_irows + 3) & ~3u);
+    }
+    CNA(0x109c, 0x00000000u);
+    CNA(0x1100, 0x00000000u);
+    CNA(0x1104, 0x00000000u);
+    CNA(0x1110, weight_addr);
+    CNA(0x1140, 0x00000000u);
+    CNA(0x1144, 0x00000000u);
+    CNA(0x118c, fc ? (((fc_span >> 4) << 16) | ((inw - 1u) >> 4))
+                   : (((inw - 1) << 16) | (inw - 1)));
+
+    // CORE
+    CORE(0x3018, fc ? 0x10000081u : (0x10000000u | (dw ? 0x0au : 0x01u)));
+    CORE(0x301c, ((win_orows - 1) << 16) | (ow_t - 1));
+    CORE(0x3020, task_oc - 1);
+    CORE(0x3024, 0x00000000u);
+
+    // DPU
+    DPU(0x400c, (fusedPool() ? 0x40000002u : 0x40000004u) | (dw ? 0x08u : 0u));
+    DPU(0x4010, 0x00000000u);
+    DPU(0x4014, 0x00000000u);
+    DPU(0x4018, output_addr);
+    DPU(0x401c, ow * full_oh);
+    DPU(0x4020, ow_t - 1);
+    DPU(0x4024, win_orows - 1);
+    DPU(0x4028, ow - ow_t);
+    DPU(0x402c, task_oc - 1);
+    DPU(0x4030, ((task_oc - 1) << 16) | (dw ? 0x0310u : 0x0710u));
+    DPU(0x4034, ((win_orows - 1) << 16) | (ow_t - 1));
+    DPU(0x4038, dw ? 0x00100092u : 0x00120080u);
+    DPU(0x403c, 0x00000000u);
+    DPU(0x4044, dw ? 0x00000000u : 0x00000001u);
+    DPU(0x4048, 0x80000000u);
+    DPU(0x404c, 0x7fffffffu);
+    const uint32_t ow_cfg = dw ? (0x00013033u | (((divUp(task_oc, 16u) - 1u) & 3u) << 8))
+                               : ((divUp(task_oc, kFeatureAtomic) & 1u) == 0 ? 0x80011111u : 0x80011011u);
+    DPU(0x4050, ow_cfg);
+    DPU(0x4058, 0x80000000u);
+    DPU(0x405c, 0x7fffffffu);
+    const bool lut_bn_on = lut;
+    // Fused add: the EW stage reads the addend (EREAD) and adds it into the
+    // BS output unit; ReLU (when fused) is the EW stage's min clamp
+    // (0x4088/0x40a4=0), not the BS clamp at 0x406c/0x4074 (measured from
+    // the vendor Conv+Conv+Add / +Relu captures: 0x407c=0x8002c0c0, EW
+    // converter at 0x4080/0x4084, RDMA 0x5034=0x50000044, EW base/stride/
+    // notch at 0x5038/0x5040/0x504c+0x506c).
+    if (prelu8pc())
+      DPU(0x4060, 0x00000602u);
+    else if (d.add)
+      DPU(0x4060, 0x00000903u);
+    else
+      DPU(0x4060, lut_bn_on ? 0x00000020u : (reluOn() ? 0x00000902u : 0x00000903u));
+    // ReLU's clamp at zero sits before the output offset; with the lift the
+    // zero level in the requant domain is `lift`, so clamp there.
+    // The clamp runs in the BS output domain (before the OUT_CVT multiply),
+    // so the zero level there is lift / (scale / 2^shift).
+    const uint32_t relu_min = lift > 0 && rq.scale > 0
+                                  ? uint32_t(std::llround(double(lift) * std::ldexp(1.0, int(rq.shift)) / double(rq.scale)))
+                                  : 0u;
+    const bool bs_relu = reluOn() && !d.add;
+    DPU(0x406c, bs_relu ? relu_min : 0x80000000u);
+    DPU(0x4070, 0x7fffffffu);
+    DPU(0x4074, bs_relu ? relu_min : 0x80000000u);
+    DPU(0x4078, 0x7fffffffu);
+    DPU(0x407c, d.add ? 0x8002c0c0u : (lut_bn_on ? 0x01004140u : 0x010041c1u));
+    DPU(0x4080, d.add ? uint32_t(rq.add_offset) : 0x00000000u);
+    DPU(0x4084, d.add ? (((rq.add_shift & 0x3fu) << 16) | (rq.add_scale & 0xffffu)) : 0x00000001u);
+    DPU(0x4088, (d.add && reluOn()) ? 0x00000000u : 0x80000000u);
+    DPU(0x408c, 0x7fffffffu);
+    DPU(0x4090, 0x00000000u);
+    DPU(0x4094, 0x00000000u);
+    DPU(0x409c, 0x00000000u);
+    DPU(0x40a4, (d.add && reluOn()) ? 0x00000000u : 0x80000000u);
+    DPU(0x40a8, 0x7fffffffu);
+    DPU(0x40ac, uint32_t(int32_t(rq.offset) - lift));
+    DPU(0x40b0, rq.scale);
+    DPU(0x40b4, rq.shift);
+    // Output pointer advance over the task's rows: each of the first
+    // win_orows-1 lines ends with the band's horizontal skip (ow - ow_t),
+    // the last line ends after ow_t cells; full width reduces to
+    // win_orows * ow.
+    const unsigned chunk_advance = (win_orows - 1u) * ow + ow_t;
+    DPU(0x40b8, (dw ? 4u : 2u) * (ow * full_oh) - chunk_advance);
+    DPU(0x40bc, 0x00000000u);
+    DPU(0x40c0, 0x04440100u);
+    DPU(0x40c8, 0x00000000u);
+    DPU(0x40cc, 0x00000000u);
+    DPU(0x40d0, 0x0040ffffu);
+    if (lut) {
+      const detail::LutSpec& L = detail::lutSpec(lutFn());
+      const uint32_t le0 = uint32_t(uint16_t(int16_t(L.le[0])));
+      const uint32_t loEnd = uint32_t(uint16_t(int16_t(L.lo[512])));
+      const uint32_t scLe = L.le_uflow_scale, scLo = L.lo_oflow_scale;
+      const uint32_t shLe = L.le_uflow_shift, shLo = L.lo_oflow_shift;
+      // RK3576 slope registers:
+      //   overflow (LO table, x > +8): 0x4170/0x4174 (16-bit scale in the high
+      //   half) and 0x4184 (four 8-bit shifts); measured with SiLU/HardSwish.
+      //   underflow (LE table, x < -8): 0x4154 bits 31:16 (scale) and 0x4160
+      //   (four 8-bit shifts); measured with LeakyReLU (scale Q14 0x666 in
+      //   0x4154, shift 13 in 0x4160 reproduces slope 0.1).
+      const uint32_t sLo = scLe & 0xffffu, sHi = scLo & 0xffffu;
+      const uint32_t sc0w = (sHi << 16) | sHi, sc1w = (sHi << 16) | sHi;
+      const uint32_t shHi = shLo;
+      const uint32_t shword = shHi ? ((shHi & 0xffu) * 0x01010101u) : 0u;
+      DPU(0x4100, 0);
+      DPU(0x4104, 0);
+      DPU(0x4108, 0x02000006u);
+      DPU(0x410c, 0x00050500u);
+      for (uint32_t reg = 0x4110; reg <= 0x411cu; reg += 4) DPU(reg, 0xffffc000u);
+      DPU(0x4120, 0);
+      DPU(0x4130, 0);
+      for (uint32_t reg = 0x4140; reg <= 0x414cu; reg += 4) DPU(reg, 0x00004000u);
+      DPU(0x4150, 0);
+      DPU(0x4154, sLo << 16);
+      DPU(0x4160, shLe ? ((shLe & 0xffu) * 0x01010101u) : 0u);
+      DPU(0x4170, sc0w);
+      DPU(0x4174, sc1w);
+      DPU(0x4184, shword);
+      DPU(0x4188, le0 << 16);
+      DPU(0x418c, (le0 << 16) | le0);
+      DPU(0x4190, loEnd << 16);
+      DPU(0x4194, (loEnd << 16) | loEnd);
+    } else {
+      for (uint32_t reg = 0x4100; reg <= 0x4120; reg += 4) DPU(reg, 0);
+      DPU(0x4130, 0);
+      for (uint32_t reg = 0x4140; reg <= 0x4154; reg += 4) DPU(reg, 0);
+      for (uint32_t reg : {0x4160u, 0x4170u, 0x4174u, 0x4184u, 0x4188u, 0x418cu, 0x4190u, 0x4194u})
+        DPU(reg, 0);
+    }
+
+    // DPU_RDMA
+    RDMA(0x500c, ow_t - 1);
+    RDMA(0x5010, win_orows - 1);
+    RDMA(0x5014, task_oc - 1);
+    RDMA(0x5018, 0x00000000u);
+    RDMA(0x501c, dw ? 0x00000510u : 0x00000710u);
+    RDMA(0x5020, task_bias_addr);
+    RDMA(0x5024, bias_addr + total_tables + dw_fp16_bytes);
+    RDMA(0x5028, prelu8pc() ? 0x00000410u : (lut_bn_on ? 0x0000001au : 0x00000000u));
+    RDMA(0x502c, prelu8pc() && slopes ? (slopes->dmaAddr() + t.k0 * 2u) : 0x00000000u);
+    RDMA(0x5030, prelu8pc() && lut_bn ? lut_bn->dmaAddr()
+                     : (lut_bn_on && lut_bn ? lut_bn->dmaAddr() : 0x00000000u));
+    const unsigned out_plane = ow * full_oh;
+    const unsigned add_notch = out_plane + ow * (full_oh - win_orows);
+    RDMA(0x5034, d.add ? 0x50000044u : 0x00000041u);
+    RDMA(0x5038, d.add ? uint32_t(addendBase() + t.output_offset + ch_off) : 0x00000000u);
+    RDMA(0x5040, d.add ? out_plane : 0x00000000u);
+    RDMA(0x5044, d.add ? 0x40000018u : (dw ? 0x40000012u : 0x40000010u));
+    RDMA(0x5048, 0x00000000u);
+    RDMA(0x504c, d.add ? add_notch : 0x00000000u);
+    RDMA(0x5064, 0x00000000u);
+    RDMA(0x506c, d.add ? add_notch : 0x00000000u);
+    RDMA(0x5078, 0x00000000u);
+    RDMA(0x507c, 0x00000000u);
+
+    if (fusedPool()) {
+      const FusedMaxPool& m = d.max_pool;
+      detail::PpuJob j;
+      j.in_w = ow;
+      j.in_h = oh;
+      j.channels = out_c_aligned;
+      j.out_w = unsigned(poolW());
+      j.out_h = unsigned(poolH());
+      j.kernel_w = j.kernel_h = unsigned(m.kernel);
+      j.stride = unsigned(m.stride);
+      j.pad_top = unsigned(m.pad_top);
+      j.pad_left = unsigned(m.pad_left);
+      j.pad_bottom = detail::reachedPad(oh, poolH(), m.kernel, m.stride, m.pad_top);
+      j.pad_right = detail::reachedPad(ow, poolW(), m.kernel, m.stride, m.pad_left);
+      j.out_addr = outputBase();
+      j.flying_in = true;
+      j.rk3576 = true;
+      detail::emitPpu(r, j);
+    }
+
+    // PC trailer: next-task pointer/amount (0 for a single task), SYNC, broadcast OP_EN.
+    r.push_back(0x0101000000000010ULL);  // PC_BASE_ADDRESS = 0
+    r.push_back(0x0101000000000014ULL);  // PC_REGISTER_AMOUNTS = 0
+    r.push_back(0x0041000000000000ULL);  // SYNC
+    r.push_back((uint64_t(0x81) << 48) | (uint64_t(fusedPool() ? 0x3du : 0x1du) << 16) |
+                REG_PC_OPERATION_ENABLE);  // broadcast OP_EN = 0x1d (+ PPU 0x20 when fused)
+  }
+
   void packWeights(const uint8_t* w) {
+    if (rk3576) { rk3576PackWeights(w); return; }
     const unsigned kh = d.kernel_h, kw = d.kernel_w, IC = d.in_c;
     const unsigned oc_count = d.depthwise ? 1 : alignUp(d.out_c, 2);
     // Channels per group: 32 (64 when depthwise, int8); kernels per group wa().
@@ -1074,7 +2377,7 @@ struct Conv2d::Impl {
     if (pcMul()) worst *= 2;
     unsigned t = 0;
     while ((worst >> t) > 0x7fffffff) ++t;
-    rq.truncate = t;
+    rq.truncate = rk3576 ? 0 : t;
   }
 
   /// The bias / scale operands the DPU's BS stage reads. Per tensor: one
@@ -1083,6 +2386,7 @@ struct Conv2d::Impl {
   /// offsets (128 - w_zp, multiplied by the input sum: the weight zero point
   /// of that channel) and 8 int16 multipliers.
   void writeBiases() {
+    if (rk3576) { rk3576WriteBiases(); return; }
     const unsigned OC = d.out_c, t = rq.truncate;
     if (d.fp16) {
       biases = detail::constAlloc(dev, alignUp(out_c_aligned, 16) * sizeof(uint32_t), core_mask);
@@ -1143,6 +2447,35 @@ struct Conv2d::Impl {
   void computeLutRequant() {
     const detail::LutSpec& L = detail::lutSpec(lutFn());
     const unsigned OC = d.out_c;
+    if (rk3576) {
+      const double maxw = perChannel() ? *std::max_element(d.weight_scales.begin(), d.weight_scales.end())
+                                       : double(d.weight.scale);
+      const double M = double(d.input.scale) * (perChannel() ? maxw : double(d.weight.scale)) / L.in_step *
+                       std::ldexp(1.0, int(rq.truncate));
+      if (!(M > 0) || !std::isfinite(M)) fail("non-positive or non-finite requantization scale");
+      int sb = 14 - int(std::floor(std::log2(M)));
+      long long bm = std::llround(std::ldexp(M, sb));
+      if (bm >= (1 << 15)) { --sb; bm = std::llround(std::ldexp(M, sb)); }
+      if (bm < 1) fail("LUT BN multiplier too small");
+      rq.bn_mul = uint32_t(std::min<long long>(32767, bm));
+      rq.bn_shift = uint32_t(std::max(0, sb));
+      rq.mul.assign(OC, 16384);
+      if (perChannel())
+        for (unsigned oc = 0; oc < OC; ++oc)
+          rq.mul[oc] = uint32_t(std::min<long long>(32767, std::llround(16384.0 * double(d.weight_scales[oc]) / maxw)));
+      rq.set_mul.clear();
+      rq.bs_shift = rq.bs_neg_shift = 14;
+      const double mo = L.out_step * double(d.post_mul) / d.output.scale;
+      int s = 14 - int(std::floor(std::log2(mo)));
+      long long scale = std::llround(std::ldexp(mo, s));
+      if (scale >= (1 << 15)) { --s; scale = std::llround(std::ldexp(mo, s)); }
+      if (s < 0 || s > 0xfff) fail("output converter shift out of range");
+      rq.scale = uint32_t(scale);
+      rq.shift = uint32_t(s);
+      rq.offset = d.output.zero_point - 0x80 + int32_t(std::lround(double(d.post_add) / d.output.scale));
+      rq.lut = lutFn();
+      return;
+    }
     std::vector<double> mc(OC);
     double m = 0;
     for (unsigned oc = 0; oc < OC; ++oc) {
@@ -1211,6 +2544,29 @@ struct Conv2d::Impl {
     const std::vector<float> fs = regions() ? regionFactors() : std::vector<float>{1.f};
     const double fmax = *std::max_element(fs.begin(), fs.end());
     if (!(fmax > 0) || !std::isfinite(fmax)) fail("row / column factors: positive and finite");
+    if (rk3576 && perChannel() && !regions()) {
+      // RK3576: the BS stage applies a per-channel ratio C (Q4, 16*rel) and
+      // the shared output converter carries the largest channel's full
+      // multiplier.
+      if (!(m > 0) || !std::isfinite(m)) fail("non-positive or non-finite requantization scale");
+      int s = 14 - int(std::floor(std::log2(m)));
+      long long scale = std::llround(std::ldexp(m, s));
+      if (scale >= (1 << 15)) { --s; scale = std::llround(std::ldexp(m, s)); }
+      const double maxw = *std::max_element(d.weight_scales.begin(), d.weight_scales.end());
+      rq.mul.assign(OC, 0);
+      for (unsigned oc = 0; oc < OC; ++oc) {
+        double c = std::llround(16384.0 * double(d.weight_scales[oc]) / maxw);
+        rq.mul[oc] = uint32_t(std::min(32767.0, c));
+      }
+      rq.set_mul.clear();
+      rq.bs_shift = rq.bs_neg_shift = 14;
+      if (s < 0 || s > 0xfff) fail("requantization shift out of range");
+      rq.scale = uint32_t(scale);
+      rq.shift = uint32_t(s);
+      rq.offset = d.output.zero_point - 0x80;
+      if (d.add && !d.fp16) computeAddendConvert();
+      return;
+    }
     if (perChannel() || regions()) m *= fmax * 16384.0 / 32767.0;
     if (!(m > 0) || !std::isfinite(m)) fail("non-positive or non-finite requantization scale");
     // scale in [2^14, 2^15): 15 significant bits.
@@ -1319,7 +2675,8 @@ struct Conv2d::Impl {
   }
 
   // ---- register commands (rkt_regcmd.c) -----------------------------------
-  void emitTask(std::vector<uint64_t>& r, const Task& t) const {
+  void emitTask(std::vector<uint64_t>& r, const Task& t, size_t wnum = 0) const {
+    if (rk3576) { rk3576EmitTask(r, t, wnum); return; }
     auto raw = [&](uint32_t target, uint32_t reg, uint32_t value) {
       r.push_back((uint64_t(target) << 48) | (uint64_t(value) << 16) | reg);
     };
@@ -1732,10 +3089,12 @@ struct Conv2d::Impl {
 
   std::vector<TaskCommands> commands() const {
     std::vector<TaskCommands> out(tasks.size());
+    unsigned core_task[3] = {0, 0, 0};
     for (size_t i = 0; i < tasks.size(); ++i) {
-      emitTask(out[i].words, tasks[i]);
+      const int tc = tasks[i].core >= 0 && tasks[i].core < 3 ? tasks[i].core : 0;
+      emitTask(out[i].words, tasks[i], core_task[tc]++);
       // A fused pool adds the PPU (0x20, not its RDMA) and finishes last.
-      out[i].enable_mask = 0xd | (fusedPool() ? 0x20u : 0u);
+      out[i].enable_mask = (rk3576 ? 0x1du : 0xdu) | (fusedPool() ? 0x20u : 0u);
       out[i].int_mask = fusedPool() ? abi::kIntPpu : abi::kIntDpu;
       out[i].lut = rq.lut;
       out[i].core = tasks[i].core;
@@ -1759,10 +3118,11 @@ struct Conv2d::Impl {
         const uint32_t reg = uint32_t(words[k] & 0xffff);
         const uint32_t value = uint32_t(words[k] >> 16);
         Role role;
-        if (reg == REG_CNA_FEATURE_DATA_ADDR) {
+        if ((!rk3576 && reg == REG_CNA_FEATURE_DATA_ADDR) || (rk3576 && reg == 0x1088)) {
           role = kInput;
           ++feature_words;
-        } else if (reg == REG_DPU_DST_BASE_ADDR || (fusedPool() && reg == REG_PPU_DST_BASE_ADDR)) {
+        } else if ((!rk3576 && reg == REG_DPU_DST_BASE_ADDR) || (rk3576 && reg == 0x4018) ||
+                   (fusedPool() && reg == REG_PPU_DST_BASE_ADDR)) {
           // With a fused pool the DPU writes nothing, but its address must
           // still be a valid one: the pool's output, patched with it.
           role = kOutput;
@@ -1873,10 +3233,11 @@ Conv2d::Conv2d(const Device& dev, const Conv2dDesc& desc, const uint8_t* weights
     e.in_c = 2;
     weights = w_two.data();
   }
-  if (core < 0 || core > kAllCores) fail("core must be 0, 1, 2 or kAllCores");
+  if (core < 0 || (core != kAllCores && core >= dev.coreCount()))
+    fail("core must be 0 .. " + std::to_string(dev.coreCount() - 1) + " or kAllCores");
   p.core = core;
-  p.core_mask = coreMaskOf(core);
-  p.parts = core == kAllCores ? 3 : 1;
+  p.core_mask = coreMaskOf(core, dev);
+  p.parts = core == kAllCores ? unsigned(dev.coreCount()) : 1u;
   if (d.in_h <= 0 || d.in_w <= 0 || d.in_c <= 0 || d.out_c <= 0) fail("empty shape");
   if (d.max_pool.enabled && core == kAllCores) fail("a fused max pool runs on one core");
   p.pix = d.pixels.enabled;
@@ -1997,6 +3358,14 @@ Conv2d::Conv2d(const Device& dev, const Conv2dDesc& desc, const uint8_t* weights
   if (d.add && (d.addend.zero_point < 0 || d.addend.zero_point > 255 || !(d.addend.scale > 0)))
     fail("the addend's zero point must be 0..255 and its scale positive");
 
+  if (p.rk3576 && d.fp16 && d.packed_input) {
+    p.rkPkIn = true;
+    p.pix = false;
+    p.pk = false;
+    p.pix_channels = 0;
+    p.pix_stride = 0;
+    p.d.packed_input = false;
+  }
   // From here on the convolution the NPU runs (packed or not).
   std::vector<uint8_t> packed_w;
   std::vector<int32_t> packed_b;
@@ -2024,6 +3393,8 @@ Conv2d::Conv2d(const Device& dev, const Conv2dDesc& desc, const uint8_t* weights
     p.out_c_aligned = alignUp(p.out_c_aligned, 2 * p.wa());
   }
   p.kernels = n.depthwise ? 1 : alignUp(n.out_c, 2);
+  if (p.rkPkIn)
+    p.pkIn = std::make_unique<Buffer>(p.dev, p.featureInBytes(), Buffer::kCacheable, p.core_mask);
 
   if (d.max_pool.enabled) {
     const FusedMaxPool& m = d.max_pool;
@@ -2056,6 +3427,22 @@ Conv2d::Conv2d(const Device& dev, const Conv2dDesc& desc, const uint8_t* weights
   p.computeBiases(weights, bias);
   p.computeRequant();
   p.writeBiases();
+  if (p.rk3576 && p.lutFn() != 0) {
+    p.lut_bn = std::make_unique<Buffer>(p.dev, 256, Buffer::kCacheable, p.core_mask);
+    uint8_t* b = p.lut_bn->as<uint8_t>();
+    std::memset(b, 0, 256);
+    uint32_t* w = reinterpret_cast<uint32_t*>(b);
+    if (p.d.fp16) {
+      const detail::LutSpec& L = detail::lutSpec(p.lutFn());
+      const uint16_t h = toHalf(float(1.0 / L.in_step));
+      std::memcpy(b + 0x20, &h, 2);
+    } else {
+      w[32 / 4] = p.rq.bn_mul;
+      const uint32_t sh = p.rq.bn_shift & 0xffu;
+      w[48 / 4] = (sh << 8) | sh;
+    }
+    p.lut_bn->syncToDevice();
+  }
   if (p.pix && !p.pk) p.computePixelConvert();
 }
 
@@ -2069,9 +3456,26 @@ void Conv2d::run(const uint8_t* in, uint8_t* out) {
   p.ownBuffers();
   if (p.bound_in.buffer) bindInput(nullptr);
   const unsigned H = d.in_h, W = d.in_w, C = d.in_c;
-  if (p.pix) {
-    // The image goes in as it is: the NPU converts it.
+  if (p.rkPkIn) {
+    // Packed fp16 pixels (one 2-byte value per pixel) go in as they are;
+    // preparePkIn() expands them for the tasks.
     std::memcpy(p.input->data(), in, p.inputBytes());
+  } else if (p.pix) {
+    // The image goes in as it is: the NPU converts it. RK3576's first conv
+    // reads rows in 16-byte units, so an unaligned/stride input is repacked
+    // into rows padded to fcPitchBytes().
+    const size_t pitch = p.fcPitchBytes();
+    const size_t raw_row = size_t(p.pix_stride) * p.pbpp();
+    if (p.rk3576 && !p.pk && pitch && !p.bound_in.buffer &&
+        (pitch != raw_row || p.pix_stride != unsigned(p.user.in_w))) {
+      uint8_t* dst = reinterpret_cast<uint8_t*>(p.input->data());
+      std::memset(dst, 0, size_t(H) * pitch);
+      const size_t copy = size_t(W) * p.pbpp();
+      for (unsigned y = 0; y < H; ++y)
+        std::memcpy(dst + size_t(y) * pitch, in + size_t(y) * raw_row, copy);
+    } else {
+      std::memcpy(p.input->data(), in, p.inputBytes());
+    }
   } else {
     // NHWC uint8 -> [C/16][H][W][16] int8 (x - 128); padding channels hold
     // the zero point so they contribute nothing.
@@ -2089,6 +3493,7 @@ void Conv2d::run(const uint8_t* in, uint8_t* out) {
         }
   }
   p.input->syncToDevice();
+  p.preparePkIn();
   p.submit();
   readOutput(out);
 }
@@ -2166,8 +3571,11 @@ std::vector<TaskCommands> Conv2d::commands() const {
 
 void Conv2d::run() {
   if (p_->unbound()) p_->ownBuffers();
+  p_->preparePkIn();
   p_->submit();
 }
+bool Conv2d::needsPrepare() const { return p_->rkPkIn; }
+void Conv2d::prepare() { p_->preparePkIn(); }
 
 size_t Conv2d::inputBytes() const { return p_->inputBytes(); }
 

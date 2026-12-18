@@ -119,7 +119,7 @@ std::unique_ptr<Layer> build(const Device& dev, bool fp16, bool f32, bool i4, in
     }
     L->conv = std::make_unique<Conv2d>(dev, d, wq.data(), nullptr, core);
   }
-  const uint32_t mask = coreMaskOf(core);
+  const uint32_t mask = coreMaskOf(core, dev);
   L->in = std::make_unique<Buffer>(dev, L->conv->inputBytes() + 4096, Buffer::kCacheable, mask);
   // (int4: the NPU reads past the tensor; a mapped guard after the output)
   L->out = std::make_unique<Buffer>(dev, L->conv->outputBytes() + (i4 ? 256 * 1024 : 4096), Buffer::kCacheable, mask);

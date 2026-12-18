@@ -2,7 +2,7 @@
 
 [English](OPEN_NPU.md)
 
-RCDL 可以在 RK3588 的 NPU 上运行模型，**不需要瑞芯微的任何用户态软件**：不用
+RCDL 可以在 RK3588 / RK3576 的 NPU 上运行模型，**不需要瑞芯微的任何用户态软件**：不用
 librknnrt，不用 rknn-toolkit2，编译时也不需要瑞芯微的头文件。它自己的运行时直接驱动
 rknpu 内核驱动，自己的编译器和量化工具把 ONNX 模型转成 `.rnpu` 文件。
 `scripts/fetch_models.sh` 里的每个模型都能这样编译和运行，走的是 `.rknn` 构建所用的
@@ -38,7 +38,8 @@ rknpu 内核驱动，自己的编译器和量化工具把 ONNX 模型转成 `.rn
   和 C++ API（`include/rcdl/npu/`）都可能还会改变。
 - **芯片：** RK3588 / RK3588S，通过厂商 BSP 内核的 rknpu DRM 驱动（rknpu 0.9.8：厂商
   自己的构建或 `kernel/rknpu-rcdl`），已在两块板子、两种内核（6.1.118、6.1.141）上验证。
-  单核或三核全用。RK3576 和 RK356x：未验证。主线内核（`rocket` 驱动）：不支持。
+  单核或三核全用。RK3576（双核）已在 Android 14（NDK 交叉编译，rknpu 0.9.8）上验证；
+  RK356x：未验证。主线内核（`rocket` 驱动）：不支持。
 - **编译：** RCDL 不需要瑞芯微的 `rknn_api.h` 就能编译并运行 `.rnpu` 模型
   （`RCDL_WITH_RKNN` 关闭）；只有经 librknnrt 走 `.rknn` 路径时才需要这个头文件。
 - **精度：**
@@ -414,7 +415,7 @@ PYTHONPATH=scripts python3 -m rnpu.check model.rnpu model.npz --repeat 5
 
 1. 先在 probe 中复现该配置：int8 用 `examples/npu_conv_probe`，fp16 用 `npu_f16_probe`，
    池化和链用 `npu_layer_probe`。probe 把每个输出与这套运算的 CPU 模型对比，并运行两次，以
-   发现不确定性。在单核和三核上都要运行。
+   发现不确定性。在单核和全核上都要运行（RK3588 三核、RK3576 双核）。
 2. 如果 librknnrt 也运行同样的层，就把它的寄存器流与你的对比。用 `LD_PRELOAD` shim 跟踪它的
    提交，再用 `scripts/npu_regcmd_decode.py` 解码。
 3. 在 `npu.plan()`（`scripts/rnpu/npu.py`）中添加放置规则，在 emitter 中添加节点的属性，在
@@ -425,17 +426,19 @@ PYTHONPATH=scripts python3 -m rnpu.check model.rnpu model.npz --repeat 5
 在板上编译好 RCDL 之后：
 
 ```bash
-./build/npu_conv_probe [--core 3]     # int8 convolutions: 158 cases, bit-exact
+./build/npu_conv_probe [--core 3]     # int8 convolutions: 208 cases, bit-exact
 ./build/npu_f16_probe  [--core 3]     # fp16 convolutions (with an addend, transposed), linear layers,
-                                      # lookup tables, add / multiply, pools, upsampling: 61 cases
+                                      # lookup tables, add / multiply / max, pools, upsampling: 92 cases
 ./build/npu_ln_probe   [--core 3]     # LayerNorm on the NPU, stage by stage: both recipes, 9 cases
 ./build/npu_softmax_probe --softmax  # softmax on the NPU, stage by stage: 5 shapes
-./build/npu_cvt_probe  [--core 3]     # int8 <-> fp16 on the DPU, the per-channel multiply: 20 cases
-./build/npu_layer_probe [--core 3]    # pools, chains, fused pools: 35 (37 on three cores)
+./build/npu_cvt_probe  [--core 3]     # int8 <-> fp16 on the DPU, the per-channel multiply: 24 cases
+./build/npu_layer_probe [--core 3]    # pools, chains, fused pools: 39 single-core (41 on all cores of an RK3588; 36 on an RK3576)
 ./build/npu_dpu_raw IN OUT 0xREG=0xVAL ...  # one DPU task, every register given, its input
                                       # filled with element indices: what a setting does to the data
 RCDL_OPEN_NPU=1 PYTHONPATH=build:python python -m pytest tests/
 ```
+
+在 RK3576（Android 14，rknpu 0.9.8，双核）上：`npu_conv_probe --iters 0` 208/208、`npu_cvt_probe` 24/24、`npu_ln_probe` 9/9、`npu_layer_probe` 单核 39/39 / 全核 36/36、`npu_softmax_probe --softmax` 5/5、`npu_f16_probe` 91/92（`band_6x6s2_192_128` 每核权重超过 9216 字节上限，未支持）。`--core 3` 表示全核：RK3588 是三核，RK3576 是两核。
 
 如果某个板上测试依赖某个 librknnrt 构建的量化噪声，或依赖 librknnrt 的某个限制，测试会写明
 对任何忠实还原模型的构建都成立的结论。`tests/board_models.open_backend()` 可以判断一个模型

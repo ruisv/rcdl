@@ -27,6 +27,7 @@ struct PpuJob {
   unsigned src_rows = 0;
   bool flying_in = false;  // the input streams from the DPU of the same task
   bool fp16 = false;       // fp16 data (PROC / IN precision 2, the vendor runtime's)
+  bool rk3576 = false;     // RK3576 PPU: extra padding-value regs, data-format word
 };
 
 /// Appends the PPU (and, reading from memory, PPU_RDMA) registers of a max
@@ -64,14 +65,26 @@ inline void emitPpu(std::vector<uint64_t>& r, const PpuJob& j) {
        PPU_POOLING_PADDING_CFG_PAD_TOP(j.pad_top) | PPU_POOLING_PADDING_CFG_PAD_LEFT(j.pad_left) |
            PPU_POOLING_PADDING_CFG_PAD_BOTTOM(j.pad_bottom) |
            PPU_POOLING_PADDING_CFG_PAD_RIGHT(j.pad_right));
-  emit(REG_PPU_PADDING_VALUE_1_CFG, 0);
-  emit(REG_PPU_PADDING_VALUE_2_CFG, 0);
+  if (j.rk3576) {
+    // RK3576 writes four padding-value words (all -128, the max-pool identity
+    // in the signed int8 domain) and three zero words after PADDING_CFG.
+    emit(0x6044, 0x0007ff80u);
+    emit(0x6048, 0x0007ff80u);
+    emit(0x604c, 0x0007ff80u);
+    emit(0x6050, 0x0007ff80u);
+    emit(0x6054, 0);
+    emit(0x6058, 0);
+    emit(0x605c, 0);
+  } else {
+    emit(REG_PPU_PADDING_VALUE_1_CFG, 0);
+    emit(REG_PPU_PADDING_VALUE_2_CFG, 0);
+  }
   emit(REG_PPU_DST_BASE_ADDR, j.out_addr);
   emit(REG_PPU_DST_SURF_STRIDE, dst_line * j.out_h * kAtom);
   // INDEX_ADD (the vendor runtime's value). DPU_FLYIN stays 0 even when the
   // input flies in from the DPU: setting it corrupts the result (measured).
   emit(REG_PPU_DATA_FORMAT, dst_line * j.out_h * kAtom | (j.fp16 ? PPU_DATA_FORMAT_PROC_PRECISION(2) : 0u));
-  emit(REG_PPU_MISC_CTRL, PPU_MISC_CTRL_BURST_LEN(3));
+  emit(REG_PPU_MISC_CTRL, j.rk3576 ? 0u : PPU_MISC_CTRL_BURST_LEN(3));
   if (!j.flying_in) {
     emit(REG_PPU_RDMA_RDMA_CUBE_IN_WIDTH, j.in_w - 1);
     emit(REG_PPU_RDMA_RDMA_CUBE_IN_HEIGHT, j.in_h - 1);
@@ -79,7 +92,9 @@ inline void emitPpu(std::vector<uint64_t>& r, const PpuJob& j) {
     emit(REG_PPU_RDMA_RDMA_SRC_BASE_ADDR, j.in_addr);
     emit(REG_PPU_RDMA_RDMA_SRC_LINE_STRIDE, src_line * kAtom);
     emit(REG_PPU_RDMA_RDMA_SRC_SURF_STRIDE, src_line * (j.src_rows ? j.src_rows : j.in_h) * kAtom);
-    emit(REG_PPU_RDMA_RDMA_DATA_FORMAT, PPU_RDMA_RDMA_DATA_FORMAT_IN_PRECISION(j.fp16 ? 2 : 1));
+    emit(REG_PPU_RDMA_RDMA_DATA_FORMAT,
+         j.rk3576 ? (0x40u | (j.fp16 ? 2u : 0u))
+                  : PPU_RDMA_RDMA_DATA_FORMAT_IN_PRECISION(j.fp16 ? 2 : 1));
   }
 }
 
@@ -92,6 +107,7 @@ inline void emitPpu(std::vector<uint64_t>& r, const PpuJob& j) {
 /// 2x2 passes 64 and is wrong at 129; 4x4 passes 64, 7x7 32): 32, which
 /// every kernel measured passes.
 inline unsigned maxPoolTaskWidth(unsigned kernel_h, unsigned stride) {
+  if (stride >= 2 && kernel_h == 3) return 60u;  // (measured: 3x3/2 passes 60, hangs at 80)
   return stride >= 2 ? 32u : 80u / kernel_h;
 }
 

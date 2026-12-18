@@ -18,9 +18,9 @@ namespace {
 size_t alignUp(size_t v, size_t a) { return (v + a - 1) / a * a; }
 
 /// A DPU-only task that writes table `fn` (kLutNone: none, a no-op).
-TaskCommands auxTask(int fn, const Buffer& scratch) {
+TaskCommands auxTask(int fn, const Buffer& scratch, bool rk3576) {
   TaskCommands t;
-  t.words = lutUploadWords(fn, scratch.dmaAddr());
+  t.words = lutUploadWords(fn, scratch.dmaAddr(), rk3576);
   t.enable_mask = 0x18;
   t.int_mask = abi::kIntDpu;
   return t;
@@ -41,7 +41,7 @@ std::vector<TaskCommands> barrierTasks(const Device& dev, Chain& c, std::vector<
   d.pack_rows = false;  // the same plain task on every core
   const std::vector<uint8_t> w(16 * 16, 128);
   std::vector<TaskCommands> out;
-  for (int core = 0; core < 3; ++core) {
+  for (int core = 0; core < dev.coreCount(); ++core) {
     auto conv = std::make_shared<Conv2d>(dev, d, w.data(), nullptr, 0);
     TaskCommands t = conv->commands().at(0);
     c.keep.push_back(conv);
@@ -54,25 +54,29 @@ std::vector<TaskCommands> barrierTasks(const Device& dev, Chain& c, std::vector<
 }
 
 /// Whether every core runs shared tasks in the step, and nothing else.
-bool sharedStep(const std::vector<TaskCommands>& step) {
+bool sharedStep(const Device& dev, const std::vector<TaskCommands>& step) {
+  const int nc = dev.coreCount();
   bool core_has[3] = {false, false, false};
   for (const TaskCommands& t : step) {
     if (t.share == kShareNone || t.dpu_operand) return false;
+    if (t.core < 0 || t.core >= nc) return false;
     core_has[t.core] = true;
   }
-  return core_has[0] && core_has[1] && core_has[2];
+  for (int c = 0; c < nc; ++c)
+    if (!core_has[c]) return false;
+  return true;
 }
 
 /// One core's list: the tasks, a table load before every task that needs
 /// a table other than the one the core holds (`loaded`, updated). Anywhere
 /// in a chain is fine: a submission runs one task at a time
 /// (Device::submit, lut.h). `given` receives each task's position.
-std::vector<TaskCommands> withLoads(const std::vector<const TaskCommands*>& tasks, int& loaded,
+std::vector<TaskCommands> withLoads(const Device& dev, const std::vector<const TaskCommands*>& tasks, int& loaded,
                                     const Buffer& scratch, std::vector<size_t>& given) {
   std::vector<TaskCommands> out;
   for (const TaskCommands* t : tasks) {
     if (t->lut != 0 && t->lut != loaded) {
-      out.push_back(auxTask(t->lut, scratch));
+      out.push_back(auxTask(t->lut, scratch, dev.isRk3576()));
       loaded = t->lut;
     }
     given.push_back(out.size());
@@ -162,7 +166,7 @@ Chain buildChain(const Device& dev, uint32_t core_mask, const std::vector<TaskCo
   for (const TaskCommands& t : given) ptrs.push_back(&t);
   int loaded = 0;
   std::vector<size_t> given_index;
-  std::vector<std::vector<TaskCommands>> chains{withLoads(ptrs, loaded, *c.scratch[0], given_index)};
+  std::vector<std::vector<TaskCommands>> chains{withLoads(dev, ptrs, loaded, *c.scratch[0], given_index)};
   std::vector<uint32_t> first;
   std::vector<std::vector<size_t>> offsets;
   layout(dev, core_mask, chains, c, first, offsets);
@@ -170,11 +174,27 @@ Chain buildChain(const Device& dev, uint32_t core_mask, const std::vector<TaskCo
   return c;
 }
 
+std::vector<Chain> buildChains(const Device& dev, uint32_t core_mask, const std::vector<TaskCommands>& given) {
+  std::vector<Chain> out;
+  std::vector<TaskCommands> group;
+  for (const TaskCommands& t : given) {
+    if (t.fence && !group.empty()) {
+      out.push_back(buildChain(dev, core_mask, group));
+      group.clear();
+    }
+    group.push_back(t);
+  }
+  if (!group.empty()) out.push_back(buildChain(dev, core_mask, group));
+  return out;
+}
+
 Chain buildSteps(const Device& dev, const std::vector<std::vector<TaskCommands>>& steps, bool one_job) {
   if (steps.empty()) throw Error(-1, "RCDL npu: a program needs at least one step");
+  const int nc = dev.coreCount();
+  const uint32_t all_mask = coreMaskOf(kAllCores, dev);
   Chain c;
-  for (int core = 0; core < 3; ++core) {
-    c.scratch.push_back(std::make_unique<Buffer>(Buffer::small(dev, 4096, 7)));
+  for (int core = 0; core < nc; ++core) {
+    c.scratch.push_back(std::make_unique<Buffer>(Buffer::small(dev, 4096, all_mask)));
     c.scratch.back()->syncToDevice();
   }
   // Each core starts a run with no table it can count on (an idle NPU
@@ -186,63 +206,67 @@ Chain buildSteps(const Device& dev, const std::vector<std::vector<TaskCommands>>
   std::vector<TaskCommands> barrier_tasks;  // (built at the first barrier)
   for (size_t si = 0; si < steps.size(); ++si) {
     const auto& step = steps[si];
-    std::vector<const TaskCommands*> per[3];
+    std::vector<std::vector<const TaskCommands*>> per;
+    per.resize(size_t(nc));
     for (const TaskCommands& t : step) {
-      if (t.core < 0 || t.core > 2) throw Error(-1, "RCDL npu: a task's core must be 0, 1 or 2");
-      per[t.core].push_back(&t);
+      if (t.core < 0 || t.core >= nc)
+        throw Error(-1, "RCDL npu: a task's core must be 0 .. " + std::to_string(nc - 1));
+      per[size_t(t.core)].push_back(&t);
     }
     // In one job, a step that is not shared convolutions on every core
     // waits behind a barrier for what the cores did before (the first step
     // has nothing before it).
     std::vector<TaskCommands> barrier;
-    if (one_job && si > 0 && !sharedStep(step)) barrier = barrierTasks(dev, c, barrier_tasks);
-    std::vector<std::pair<size_t, size_t>> pos[3];
-    for (int core = 0; core < 3; ++core) {
+    if (one_job && si > 0 && !sharedStep(dev, step)) barrier = barrierTasks(dev, c, barrier_tasks);
+    std::vector<std::vector<std::pair<size_t, size_t>>> pos;
+    pos.resize(size_t(nc));
+    for (int core = 0; core < nc; ++core) {
       std::vector<size_t> given;
       std::vector<TaskCommands> chain;
       if (!barrier.empty()) chain.push_back(barrier[size_t(core)]);
-      std::vector<TaskCommands> rest = withLoads(per[core], loaded[core], *c.scratch[size_t(core)], given);
+      std::vector<TaskCommands> rest = withLoads(dev, per[size_t(core)], loaded[core], *c.scratch[size_t(core)], given);
       for (size_t& g : given) g += chain.size();
       chain.insert(chain.end(), rest.begin(), rest.end());
-      if (chain.empty() && !one_job) chain.push_back(auxTask(kLutNone, *c.scratch[size_t(core)]));
-      for (size_t g : given) pos[core].push_back({chains.size(), g});
+      if (chain.empty() && !one_job) chain.push_back(auxTask(kLutNone, *c.scratch[size_t(core)], dev.isRk3576()));
+      for (size_t g : given) pos[size_t(core)].push_back({chains.size(), g});
       chains.push_back(std::move(chain));
     }
     size_t next[3] = {0, 0, 0};
-    for (const TaskCommands& t : step) where.push_back(pos[t.core][next[t.core]++]);
+    for (const TaskCommands& t : step) where.push_back(pos[size_t(t.core)][next[t.core]++]);
   }
   if (one_job) {
     // One chain per core: the steps back to back.
-    std::vector<std::vector<TaskCommands>> joined(3);
+    std::vector<std::vector<TaskCommands>> joined;
+    joined.resize(size_t(nc));
     std::vector<size_t> base(chains.size());
     for (size_t k = 0; k < chains.size(); ++k) {
-      auto& j = joined[k % 3];
+      auto& j = joined[k % size_t(nc)];
       base[k] = j.size();
       j.insert(j.end(), chains[k].begin(), chains[k].end());
     }
-    for (int core = 0; core < 3; ++core) {
-      if (joined[size_t(core)].empty()) joined[size_t(core)].push_back(auxTask(kLutNone, *c.scratch[size_t(core)]));
+    for (int core = 0; core < nc; ++core) {
+      if (joined[size_t(core)].empty()) joined[size_t(core)].push_back(auxTask(kLutNone, *c.scratch[size_t(core)], dev.isRk3576()));
       if (joined[size_t(core)].size() > 4095) throw Error(-1, "RCDL npu: more than 4095 tasks on one core in a job");
     }
     std::vector<uint32_t> first;
     std::vector<std::vector<size_t>> offsets;
-    layout(dev, 7, joined, c, first, offsets);
-    Chain::Job j;
-    for (int core = 0; core < 3; ++core) {
+    layout(dev, all_mask, joined, c, first, offsets);
+    Chain::Job j{};
+    for (int core = 0; core < nc; ++core) {
       j.start[core] = first[size_t(core)];
       j.count[core] = uint32_t(joined[size_t(core)].size());
     }
     c.jobs.push_back(j);
-    for (const auto& [chain, i] : where) c.list_offset.push_back(offsets[chain % 3][base[chain] + i]);
+    for (const auto& [chain, i] : where) c.list_offset.push_back(offsets[chain % size_t(nc)][base[chain] + i]);
     return c;
   }
   std::vector<uint32_t> first;
   std::vector<std::vector<size_t>> offsets;
-  layout(dev, 7, chains, c, first, offsets);
+  layout(dev, all_mask, chains, c, first, offsets);
   for (size_t s = 0; s < steps.size(); ++s) {
-    Chain::Job j;
-    for (int core = 0; core < 3; ++core) {
-      const size_t k = s * 3 + size_t(core);
+    Chain::Job j{};
+    for (int core = 0; core < nc; ++core) {
+      const size_t k = s * size_t(nc) + size_t(core);
       j.start[core] = first[k];
       j.count[core] = uint32_t(chains[k].size());
     }
@@ -253,12 +277,14 @@ Chain buildSteps(const Device& dev, const std::vector<std::vector<TaskCommands>>
 }
 
 int64_t runChain(const Device& dev, const Chain& c, int core) {
-  if (core != kAllCores) return dev.submit(*c.taskbuf, c.count, coreMaskOf(core));
+  if (core != kAllCores) return dev.submit(*c.taskbuf, c.count, coreMaskOf(core, dev));
   int64_t hw = 0;
-  for (size_t k = 0; k < c.jobs.size(); ++k) {
-    const bool last = k + 1 == c.jobs.size();
-    hw = dev.submitAllCores(*c.taskbuf, c.jobs[k].start, c.jobs[k].count, last);
-  }
+  // On RK3576 a multi-step all-core program runs as separate jobs, and a queued job
+  // waits only behind the job before it on the same core: if the cores take different
+  // times, the faster one starts the next step while the other still writes its part.
+  // Wait for every job to finish on both cores.
+  for (size_t k = 0; k < c.jobs.size(); ++k)
+    hw += dev.submitAllCores(*c.taskbuf, c.jobs[k].start, c.jobs[k].count, true);
   return hw;
 }
 
@@ -268,14 +294,16 @@ struct Program::Impl {
   Device dev;
   int core = 0;
   std::vector<std::vector<TaskCommands>> steps;  // one per append() on all cores; one in all on one
-  detail::Chain chain;
+  detail::Chain chain;                           // all cores
+  std::vector<detail::Chain> parts;              // one core: split at fence tasks (empty: plain chain)
   bool compiled = false;
   double last_npu_us = 0, last_hw_us = 0;
   explicit Impl(const Device& d) : dev(d) {}
 };
 
 Program::Program(const Device& dev, int core) : p_(std::make_unique<Impl>(dev)) {
-  if (core < 0 || core > kAllCores) throw Error(-1, "RCDL npu: core must be 0, 1, 2 or kAllCores");
+  if (core < 0 || (core != kAllCores && core >= dev.coreCount()))
+    throw Error(-1, "RCDL npu: core must be 0 .. " + std::to_string(dev.coreCount() - 1) + " or kAllCores");
   p_->core = core;
 }
 
@@ -291,21 +319,43 @@ void Program::append(const std::vector<TaskCommands>& tasks) {
 
 void Program::compile() {
   if (p_->steps.empty()) throw Error(-1, "RCDL npu: an empty program");
-  p_->chain = p_->core == kAllCores ? detail::buildSteps(p_->dev, p_->steps, true)
-                                    : detail::buildChain(p_->dev, coreMaskOf(p_->core), p_->steps[0]);
+  // RK3576 has no working cross-core shared-task barrier in this backend:
+  // steps run as queued all-core jobs, the driver serialising each core's
+  // job behind the one before it.
+  p_->parts.clear();
+  if (p_->core == kAllCores) {
+    p_->chain = detail::buildSteps(p_->dev, p_->steps, !p_->dev.isRk3576());
+  } else {
+    const uint32_t mask = coreMaskOf(p_->core, p_->dev);
+    p_->parts = detail::buildChains(p_->dev, mask, p_->steps[0]);
+    if (p_->parts.size() == 1) {
+      p_->chain = std::move(p_->parts[0]);
+      p_->parts.clear();
+    }
+  }
   p_->compiled = true;
 }
 
 void Program::run() {
   if (!p_->compiled) compile();
   const auto t0 = std::chrono::steady_clock::now();
-  p_->last_hw_us = double(detail::runChain(p_->dev, p_->chain, p_->core)) / 1000.0;
+  if (p_->parts.empty()) {
+    p_->last_hw_us = double(detail::runChain(p_->dev, p_->chain, p_->core)) / 1000.0;
+  } else {
+    int64_t hw = 0;
+    for (const detail::Chain& c : p_->parts) hw += detail::runChain(p_->dev, c, p_->core);
+    p_->last_hw_us = double(hw) / 1000.0;
+  }
   p_->last_npu_us =
       std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
 }
 
 int Program::taskCount() const {
-  if (p_->compiled) return int(p_->chain.count);
+  if (p_->compiled) {
+    size_t n = p_->parts.empty() ? size_t(p_->chain.count) : 0;
+    for (const detail::Chain& c : p_->parts) n += c.count;
+    return int(n);
+  }
   size_t n = 0;
   for (const auto& s : p_->steps) n += s.size();
   return int(n);

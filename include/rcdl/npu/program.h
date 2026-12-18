@@ -16,12 +16,15 @@
 namespace rcdl::npu {
 
 /// The `core` argument of a layer, Program or Network that splits every
-/// layer across all three NPU cores (each core takes a band of the output
-/// rows) instead of running on one.
+/// layer across all NPU cores (each core takes a band of the output rows)
+/// instead of running on one (3 cores on an RK3588, 2 on an RK3576).
 inline constexpr int kAllCores = 3;
 
-/// The core mask a layer built for `core` (0, 1, 2 or kAllCores) uses.
-inline uint32_t coreMaskOf(int core) { return core == kAllCores ? 7u : 1u << core; }
+/// The core mask a layer built for `core` (0 .. coreCount()-1, or kAllCores)
+/// uses on `dev`.
+inline uint32_t coreMaskOf(int core, const Device& dev) {
+  return core == kAllCores ? (dev.isRk3576() ? 3u : 7u) : 1u << core;
+}
 
 /// TaskCommands::share.
 enum : int { kShareNone = 0, kShareWeights = 1, kShareInput = 2 };
@@ -36,8 +39,8 @@ struct TaskCommands {
   /// The DPU lookup table the task needs loaded (0: none). A chain loads it
   /// with a task of its own before the first task that needs it.
   int lut = 0;
-  /// The core that runs the task when its layer is split across all three
-  /// (0, 1 or 2; ignored on one core).
+  /// The core that runs the task when its layer is split across all cores
+  /// (0 .. coreCount()-1; ignored on one core).
   int core = 0;
   /// A convolution task whose operand core 0 fetches for all three cores
   /// (CNA_CONV_CON2 bits 28..30, measured): kShareWeights (0x20) gives
@@ -54,14 +57,20 @@ struct TaskCommands {
   /// addend rows another core had not yet written), so in one job such a
   /// task waits behind a barrier of its own.
   bool dpu_operand = false;
+  /// On RK3576, a task that must not be chained behind the tasks before it:
+  /// it starts a new submission of its own (the ones before must finish
+  /// first). Used by the multi-stage reductions, whose later tasks read
+  /// scratch memory the earlier ones write (DPU-only chains did not order
+  /// those writes reliably).
+  bool fence = false;
 };
 
 class Program {
  public:
-  /// Runs on NPU core `core` (0, 1 or 2), every task in one submission; or,
-  /// with kAllCores, on all three: each append() is one job of the three
-  /// cores, run once every core has finished the one before. Every layer
-  /// appended must have been built for the same `core`.
+  /// Runs on NPU core `core`, every task in one submission; or, with
+  /// kAllCores, on every core: each append() is one job of all the cores, run
+  /// once every core has finished the one before. Every layer appended must
+  /// have been built for the same `core`.
   Program(const Device& dev, int core = 0);
   ~Program();
   Program(Program&&) noexcept;
@@ -104,7 +113,10 @@ struct Chain {
 };
 /// One core: the tasks as one chain.
 Chain buildChain(const Device& dev, uint32_t core_mask, const std::vector<TaskCommands>& tasks);
-/// All three cores: core c runs each step's tasks whose `core` is c. With
+/// One core: the tasks split into separate chains (and so separate submissions,
+/// each with buffers of its own) at TaskCommands::fence tasks.
+std::vector<Chain> buildChains(const Device& dev, uint32_t core_mask, const std::vector<TaskCommands>& tasks);
+/// All cores: core c runs each step's tasks whose `core` is c. With
 /// `one_job`, every step in one job: a step of shared convolutions
 /// (TaskCommands::share) on every core waits for the step before by
 /// itself, any other step behind a barrier of its own (a tiny shared

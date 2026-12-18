@@ -75,7 +75,8 @@ bash Miniforge3-Linux-aarch64.sh -b -p ~/miniforge3 && ~/miniforge3/bin/conda in
 
 **Supported SoCs:**
 - **RCDL's NPU stack (`.rnpu`):** RK3588 / RK3588S, verified on two boards and
-  two BSP kernels (6.1.118, 6.1.141).
+  two BSP kernels (6.1.118, 6.1.141); RK3576 (two NPU cores) verified on
+  Android 14 (rknpu 0.9.8).
 - **Rockchip's runtime (`.rknn`):** the platforms RKNPU2 supports, RK3576 and
   RK356x included, **but tested so far on RK3588 / RK3588S only**. On another
   SoC, use a `.rknn` compiled for it (a different `target_platform`); the

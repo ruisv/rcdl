@@ -36,7 +36,7 @@ int runSoftmax(const Device& dev, int K, int M, int core) {
   std::normal_distribution<float> nd(0.f, 3.f);
   const int G = (K + 7) / 8;
   auto buf = [&](size_t n) {
-    Buffer b(dev, n + 4096, Buffer::kCacheable, coreMaskOf(core));
+    Buffer b(dev, n + 4096, Buffer::kCacheable, coreMaskOf(core, dev));
     b.syncToDevice();
     return b;
   };
@@ -202,8 +202,8 @@ int main(int argc, char** argv) {
     d.out_scale = 1;
     d.reduce = true;
     DpuOp op(dev, d, core);
-    Buffer in(dev, op.tensorBytes() + 4096, Buffer::kCacheable, coreMaskOf(core));
-    Buffer out(dev, op.outputBytes() + 4096, Buffer::kCacheable, coreMaskOf(core));
+    Buffer in(dev, op.tensorBytes() + 4096, Buffer::kCacheable, coreMaskOf(core, dev));
+    Buffer out(dev, op.outputBytes() + 4096, Buffer::kCacheable, coreMaskOf(core, dev));
     std::mt19937 rng(3);
     std::normal_distribution<float> nd(0.f, 3.f);
     uint16_t* ip = in.as<uint16_t>();
@@ -272,7 +272,7 @@ int main(int argc, char** argv) {
       e.packed_operand = true;
       e.erdma_cfg = uint32_t(std::strtoul(ecfg, nullptr, 0));
       DpuOp add(dev, e, core);
-      Buffer y(dev, add.tensorBytes() + 4096, Buffer::kCacheable, coreMaskOf(core));
+      Buffer y(dev, add.tensorBytes() + 4096, Buffer::kCacheable, coreMaskOf(core, dev));
       y.syncToDevice();
       add.bindInput(&in);
       add.bindOperand(&out);
