@@ -6,6 +6,11 @@ All notable changes to RCDL are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres
 to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- **Language models: generating after a long context was slower than before 0.10.0.** The attention's inner function that scores a tile of 16 keys is called from three attention paths since 0.10.0 (global, sliding-window and d1's masked attention), and the compiler stopped inlining it: at 16K positions each generated token spent about 8% longer in attention (about 15.3 → 16.6 ms at pinned clocks), and generating after a 16K–32K context took 2–4% longer overall; short contexts were not affected. It is now always inlined: the speed is back, the results bit for bit the same.
+
 ## [0.10.0] - 2026-12-17
 
 ### Added

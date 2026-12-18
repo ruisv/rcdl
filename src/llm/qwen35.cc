@@ -213,9 +213,11 @@ inline void lanes16(const float* p, float32x4_t& c0, float32x4_t& c1, float32x4_
 }
 
 /// Scores of 4 query vectors (q, `D` apart) against the 16 keys of a key tile kt ([D][16]):
-/// s[m][0..15] (`lds` apart), each a sequential sum over d.
+/// s[m][0..15] (`lds` apart), each a sequential sum over d. (qkTile, pvTile and spanSoftmax are
+/// always inlined: with three attention paths calling them, GCC stopped inlining qkTile, and a
+/// decode step's attention over 16K positions took 8% longer.)
 template <class T>
-inline void qkTile(const float* q, int D, const T* kt, float* s, size_t lds) {
+[[gnu::always_inline]] inline void qkTile(const float* q, int D, const T* kt, float* s, size_t lds) {
   float32x4_t a[4][4];
   for (int m = 0; m < 4; ++m)
     for (int u = 0; u < 4; ++u) a[m][u] = vdupq_n_f32(0.f);
@@ -243,7 +245,7 @@ inline void qkTile(const float* q, int D, const T* kt, float* s, size_t lds) {
 /// o[m][0..15] = sum over j < jn of p[j][m] * vt[j][0..15] for 4 query vectors (p [jn][4], vt a
 /// value tile's 16 dims over the span), each a sequential sum over j; o rows `ldo` apart.
 template <class T>
-inline void pvTile(const float* p, const T* vt, int jn, float* o, size_t ldo) {
+[[gnu::always_inline]] inline void pvTile(const float* p, const T* vt, int jn, float* o, size_t ldo) {
   float32x4_t a[4][4];
   for (int m = 0; m < 4; ++m)
     for (int u = 0; u < 4; ++u) a[m][u] = vdupq_n_f32(0.f);
@@ -266,7 +268,7 @@ inline void pvTile(const float* p, const T* vt, int jn, float* o, size_t ldo) {
 /// The softmax numerators of one query vector's scores over a span: s[j] * scale for j < n (the
 /// keys it sees), the rest out; their max, and e^(x - max) into p[j * 4] for j < jn (0 past n).
 /// Returns the sum of p, accumulated in 4 lanes over j in order.
-inline float spanSoftmax(const float* s, int n, int jn, float scale, float* p, float& mx) {
+[[gnu::always_inline]] inline float spanSoftmax(const float* s, int n, int jn, float scale, float* p, float& mx) {
   const float32x4_t sc = vdupq_n_f32(scale), ninf = vdupq_n_f32(-INFINITY), step = {0.f, 1.f, 2.f, 3.f};
   const float32x4_t nv = vdupq_n_f32(float(n));
   float32x4_t m4 = ninf;
