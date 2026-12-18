@@ -38,7 +38,8 @@ conversion, no compiler run on your side. They run on the own NPU stack of
 models on these boards. RCDL's engine drives the board's rknpu kernel driver directly, so librknnrt,
 rkllm and rknn-toolkit2 are not needed
 ([the language-model guide](https://github.com/ruisv/rcdl/blob/main/docs/LLM.md#liquidais-lfm3-models-and-d1)).
-They need RCDL 0.10.0 or newer.
+They need RCDL 0.10.1 or newer: 0.10.0 gets prompts of 66, 194, 322 … tokens (an odd multiple of
+64, plus 2) wrong with these models.
 
 | directory | the model | download |
 |---|---|---:|
@@ -100,7 +101,7 @@ You need an RK3588 or RK3588S board with a Rockchip BSP kernel's NPU driver (RKN
 in the `video` and `render` groups, and about 3.5 GB of free memory.
 
 ```bash
-conda create -n rcdl -c https://mirrors.ruis.ai/conda -c conda-forge "rcdl>=0.10" tokenizers huggingface_hub pillow
+conda create -n rcdl -c https://mirrors.ruis.ai/conda -c conda-forge "rcdl>=0.10.1" tokenizers huggingface_hub pillow
 conda activate rcdl
 hf download ruisv/rcdl-lfm3 --include "lfm3-vl-2b-w8/*" --local-dir .
 ```
@@ -185,7 +186,7 @@ and describe where the models come from.
 这是 LFM3-1.7B 与 LFM3-VL-2B 面向**瑞芯微 RK3588 / RK3588S** NPU 的转换模型，下载即可加载：不需要 transformers，不用自己转换，
 也不用跑编译器。它们运行在 [RCDL](https://github.com/ruisv/rcdl) 的自研 NPU 栈上：RCDL 的引擎直接驱动板子上的 rknpu 内核驱动，
 不需要 librknnrt、rkllm，也不需要 rknn-toolkit2
-（[大模型说明](https://github.com/ruisv/rcdl/blob/main/docs/LLM.zh.md#liquidai-的-lfm3-模型与-d1)）。需要 RCDL 0.10.0 或更新版本。
+（[大模型说明](https://github.com/ruisv/rcdl/blob/main/docs/LLM.zh.md#liquidai-的-lfm3-模型与-d1)）。需要 RCDL 0.10.1 或更新版本：0.10.0 用这两个模型时，长度为 66、194、322……个 token（64 的奇数倍加 2）的 prompt 会算错。
 
 | 目录 | 模型 | 下载大小 |
 |---|---|---:|
@@ -231,7 +232,7 @@ Hadamard 旋转后按输出通道量化，激活按 token 动态量化）；卷�
 需要一块 RK3588 或 RK3588S 板子，带瑞芯微 BSP 内核的 NPU 驱动（RKNPU 0.9.x），当前用户在 `video` 和 `render` 组里，约 3.5 GB 空闲内存。
 
 ```bash
-conda create -n rcdl -c https://mirrors.ruis.ai/conda -c conda-forge "rcdl>=0.10" tokenizers huggingface_hub pillow
+conda create -n rcdl -c https://mirrors.ruis.ai/conda -c conda-forge "rcdl>=0.10.1" tokenizers huggingface_hub pillow
 conda activate rcdl
 export HF_ENDPOINT=https://hf-mirror.com      # 国内网络
 hf download ruisv/rcdl-lfm3 --include "lfm3-vl-2b-w8/*" --local-dir .

@@ -911,7 +911,8 @@ RCDL also runs three of LiquidAI's models, as an option beside Qwen3.5:
 > changed. RCDL's own code stays Apache-2.0.
 
 **Ready-made `w8` models** are on Hugging Face, in `ruisv/rcdl-lfm3` (LFM3-1.7B and LFM3-VL-2B) and
-`ruisv/rcdl-d1`. They need RCDL 0.10.0 or newer, and about 3.5 GB of free memory.
+`ruisv/rcdl-d1`. They need RCDL 0.10.1 or newer (0.10.0 gets prompts of 66, 194, 322 … tokens wrong
+with them), and about 3.5 GB of free memory.
 
 ```bash
 hf download ruisv/rcdl-lfm3 --include "lfm3-vl-2b-w8/*" --local-dir .   # 2.15 GB (lfm3-1.7b-w8: 1.75 GB)

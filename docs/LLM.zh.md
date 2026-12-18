@@ -785,8 +785,8 @@ WantedBy=multi-user.target
 > 非商业用途。转换后的模型是这些权重的衍生作品，沿用它们的许可证：转换器会把 `LICENSE` 拷进模型目录，并写一份 `NOTICE.md`
 > 说明改动了什么。RCDL 自己的代码仍是 Apache-2.0。
 
-**现成的 `w8` 模型**在 Hugging Face 上：`ruisv/rcdl-lfm3`（LFM3-1.7B 与 LFM3-VL-2B）和 `ruisv/rcdl-d1`。需要 RCDL 0.10.0 或更新版本，
-约 3.5 GB 空闲内存。
+**现成的 `w8` 模型**在 Hugging Face 上：`ruisv/rcdl-lfm3`（LFM3-1.7B 与 LFM3-VL-2B）和 `ruisv/rcdl-d1`。需要 RCDL 0.10.1 或更新版本
+（0.10.0 用它们时，长为 66、194、322……个 token 的 prompt 会算错），约 3.5 GB 空闲内存。
 
 ```bash
 hf download ruisv/rcdl-lfm3 --include "lfm3-vl-2b-w8/*" --local-dir .   # 2.15 GB（lfm3-1.7b-w8：1.75 GB）

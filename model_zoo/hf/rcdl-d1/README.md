@@ -39,7 +39,8 @@ token for token as Liquid AI's own runner does, reads the answers and calibrates
 of Liquid AI's `system_one`. RCDL's engine drives the board's rknpu kernel driver directly, so
 librknnrt, rkllm and rknn-toolkit2 are not needed
 ([the guide](https://github.com/ruisv/rcdl/blob/main/docs/LLM.md#decisions-with-d1)). It needs
-RCDL 0.10.0 or newer.
+RCDL 0.10.1 or newer: 0.10.0 gets d1's prompt wrong when it is 66, 194, 322 … tokens long (an odd
+multiple of 64, plus 2).
 
 d1-2B is LFM3-VL-2B trained further for decisions. In this build every linear layer of its language
 model runs on the NPU in int8 (weights per output channel after Hadamard rotations, activations
@@ -101,7 +102,7 @@ You need an RK3588 or RK3588S board with a Rockchip BSP kernel's NPU driver (RKN
 in the `video` and `render` groups, and about 3.5 GB of free memory.
 
 ```bash
-conda create -n rcdl -c https://mirrors.ruis.ai/conda -c conda-forge "rcdl>=0.10" tokenizers huggingface_hub pillow
+conda create -n rcdl -c https://mirrors.ruis.ai/conda -c conda-forge "rcdl>=0.10.1" tokenizers huggingface_hub pillow
 conda activate rcdl
 hf download ruisv/rcdl-d1 --include "d1-2b-w8/*" --local-dir .
 ```
@@ -180,7 +181,7 @@ d1-2B 一次前向就回答关于一个状态（文本、任意 JSON 值或图�
 文本 / 数字 / 日期、估计值、图里物体的框。这是它面向**瑞芯微 RK3588 / RK3588S** NPU 的转换模型，下载即可加载，提问的宿主侧代码
 在 [RCDL](https://github.com/ruisv/rcdl) 的 `rcdl.llm.d1` 里：它按 Liquid AI 自己的 runner 逐 token 地构造 d1 的提示，读出并校准
 答案，答案的形式与 Liquid AI 的 `system_one` 相同。RCDL 的引擎直接驱动板子上的 rknpu 内核驱动，不需要 librknnrt、rkllm，也不需要
-rknn-toolkit2（[说明](https://github.com/ruisv/rcdl/blob/main/docs/LLM.zh.md#用-d1-做决策)）。需要 RCDL 0.10.0 或更新版本。
+rknn-toolkit2（[说明](https://github.com/ruisv/rcdl/blob/main/docs/LLM.zh.md#用-d1-做决策)）。需要 RCDL 0.10.1 或更新版本：d1 的提示长为 66、194、322……个 token（64 的奇数倍加 2）时，0.10.0 会算错。
 
 d1-2B 是在 LFM3-VL-2B 上为决策继续训练的模型。这个构建里语言模型的所有线性层在 NPU 上以 int8 运行（权重经 Hadamard 旋转后按输出
 通道量化，激活按 token 动态量化）；卷积、注意力（全局层用 d1 的掩码：状态看得到所有问题，每个问题看得到状态和它自己）和 norm
@@ -220,7 +221,7 @@ d1-2B 是在 LFM3-VL-2B 上为决策继续训练的模型。这个构建里语�
 需要一块 RK3588 或 RK3588S 板子，带瑞芯微 BSP 内核的 NPU 驱动（RKNPU 0.9.x），当前用户在 `video` 和 `render` 组里，约 3.5 GB 空闲内存。
 
 ```bash
-conda create -n rcdl -c https://mirrors.ruis.ai/conda -c conda-forge "rcdl>=0.10" tokenizers huggingface_hub pillow
+conda create -n rcdl -c https://mirrors.ruis.ai/conda -c conda-forge "rcdl>=0.10.1" tokenizers huggingface_hub pillow
 conda activate rcdl
 export HF_ENDPOINT=https://hf-mirror.com      # 国内网络
 hf download ruisv/rcdl-d1 --include "d1-2b-w8/*" --local-dir .
