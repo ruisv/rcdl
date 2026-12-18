@@ -38,6 +38,8 @@ def test_encode_over_two_lanes_gives_one_lane_s_bits():
         n = m.native
         out = (np.array(n.encode(seq, state=len(ids), group=group, want=want), copy=True),
                np.array(n.encode(seq, want=want), copy=True))
+        # a short last block on either lane (66 and 194: the second lane's; 130: the first's)
+        out += tuple(np.array(n.encode(seq[:k], want=want[:k]), copy=True) for k in (66, 130, 194))
         del n, m
         gc.collect()
         return out
@@ -46,3 +48,5 @@ def test_encode_over_two_lanes_gives_one_lane_s_bits():
     assert len(one[0]) > 300  # every position's row
     assert np.array_equal(one[0], two[0])  # under d1's set mask
     assert np.array_equal(one[1], two[1])  # causal
+    for a, b in zip(one[2:], two[2:]):
+        assert np.array_equal(a, b)

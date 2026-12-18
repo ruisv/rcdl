@@ -2466,7 +2466,7 @@ struct Model::Impl {
           const bool set = state >= 0 && L.attn && !L.window;
           for (int b = which; b < nb && !err; b += 2) {
             const int p0 = b * C, rows = std::min(C, n - p0);
-            const int k = rows > 2 ? (which ? kBlock2 : kBlock) : passFor(rows);
+            const int k = lanePass(rows, which);
             float* hr = hs + size_t(p0) * H;
             if (set) {  // its queries, keys and values (the attention waits for every block's)
               layerIn(L, k, rows, hr);
@@ -2490,7 +2490,7 @@ struct Model::Impl {
           cv.wait(cpu, [&] { return err || kv_in[size_t(l)] == nb; });
           for (int b = which; b < nb && !err; b += 2) {
             const int p0 = b * C, rows = std::min(C, n - p0);
-            const int k = rows > 2 ? (which ? kBlock2 : kBlock) : passFor(rows);
+            const int k = lanePass(rows, which);
             std::copy(enc_q.begin() + long(p0) * QH, enc_q.begin() + long(p0 + rows) * QH, q.begin());
             std::copy(enc_proj.begin() + long(p0) * aProj, enc_proj.begin() + long(p0 + rows) * aProj, proj.begin());
             const auto c0 = Clock::now();
@@ -2848,6 +2848,14 @@ struct Model::Impl {
   }
 
   int passFor(int rows) const { return rows == 1 ? kOne : rows == 2 && pass[kTwo].used ? kTwo : kBlock; }
+  /// A block's pass on one of two lanes (feedOverlap, encodeLanes): the odd lane's blocks use kBlock2,
+  /// since the even lane's block may be using kBlock's buffers on the NPU at the same time -- a short last
+  /// block too, unless the one- or two-row pass takes it. (A two-row block on the odd lane once took kBlock
+  /// when there is no two-row pass, without speculative decoding or an MTP layer: prompts of 66, 194, 322 ...
+  /// tokens came out wrong.)
+  int lanePass(int rows, int which) const {
+    return rows == 1 ? kOne : rows == 2 && pass[kTwo].used ? kTwo : which ? kBlock2 : kBlock;
+  }
 
   // ---- one block of rows through the main model ------------------------------
   /// Logits: every row into all_logits (a block), both rows into logits2
@@ -2993,7 +3001,7 @@ struct Model::Impl {
       try {
         for (int b = which; b < nb && !err; b += 2) {
           const int d0 = b * C, rows = std::min(C, n - d0), pos0 = pos_start + d0;
-          const int k = rows > 2 ? (which ? kBlock2 : kBlock) : passFor(rows);
+          const int k = lanePass(rows, which);
           float* hr = which ? h2.data() : h.data();
           const int32_t* p3 = pos3 ? pos3 + size_t(d0) * 3 : nullptr;
           if (behind) {

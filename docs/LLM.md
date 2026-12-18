@@ -956,7 +956,7 @@ print(a["refund"]["noul"], a["team"]["choice"], a["urgency"]["score"])   # 0.997
 Against Hugging Face's models in float32 on the same inputs:
 
 - **LFM3-1.7B `w8`:** perplexity (WikiText-2, 32 x 512) 0.02% lower than float32's; top-1
-  agreement 97.8%. MMLU 52.2% and C-Eval 43.6% on 500 questions each (float32: 52.6% and 44.6%).
+  agreement 97.8%. MMLU 52.4% and C-Eval 44.0% on 500 questions each (float32: 52.6% and 44.6%).
   20 of 20 tool calls parse and call what float32 calls.
 - **LFM3-VL-2B:** the vision encoder's rows have a cosine of 0.9996 to 0.9998 with float32's, on
   five photos. Given the same image, the `fp16` model writes the same 64 tokens as float32 at
@@ -1222,12 +1222,14 @@ questions each from MMLU (test) and C-Eval (validation):
 | | MMLU | C-Eval |
 |---|---:|---:|
 | Hugging Face, float32 | 43.4% | 51.6% |
-| RCDL `fp16` | 43.8% | 51.6% |
-| RCDL `w8` | 43.2% | 50.6% |
+| RCDL `fp16` | 43.2% | 51.8% |
+| RCDL `w8` | 43.2% | 51.4% |
 | rkllm 1.3.1 W8A8 (its body with a float32 head)¹ | 39.0% | 47.6% |
 
 With 500 questions, one standard error is about 2.2 points. RCDL 0.4.0 scored 45.0% / 51.2% with
-`w8` and 43.0% / 52.0% with `fp16`: the same reordering as above, within a standard error.
+`w8` and 43.0% / 52.0% with `fp16`: the same reordering as above, within a standard error. Earlier
+versions of this page gave 43.2% / 50.6% for `w8` and 43.8% / 51.6% for `fp16`: the command-line tool
+that scored them fed 16 of these prompts (66, 194 or 322 tokens long) wrongly, a bug since fixed.
 
 **Images.** On five photos, the model was compared with Hugging Face's float32 model given the
 same pixels. The photos were square, 16:9, 3:4, 5:4, and a small one enlarged.

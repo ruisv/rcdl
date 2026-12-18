@@ -79,7 +79,7 @@ Made from the checkpoints by `python -m rcdl.llm.convert ... --precision w8` and
 | a 512-token prompt | 187 tokens/s |
 | 10 minutes of generation, default governors | 13.1 tokens/s throughout; the board settles at 69 °C |
 | perplexity, WikiText-2, against float32 | **−0.02%** (13.850 against 13.853); next-token agreement 97.8% |
-| MMLU / C-Eval, 500 questions each, 0-shot | 52.2% / 43.6% (float32: 52.6% / 44.6%) |
+| MMLU / C-Eval, 500 questions each, 0-shot | 52.4% / 44.0% (float32: 52.6% / 44.6%) |
 | tool calls, 20 prompts | all 20 parse and call what float32 calls |
 | an image of 147,456 pixels | encoded in 0.38 s; "Describe this image." answered from 1.4 s |
 | images: the encoder's rows against float32 | mean cosine 0.9996 to 0.9998 over five photos of four shapes |
@@ -218,7 +218,7 @@ Hadamard 旋转后按输出通道量化，激活按 token 动态量化）；卷�
 - 生成：上下文 64 / 2048 / 8192 时 **15.3 / 15.0 / 13.8 token/s**（默认调频下 64 时 13.2）；512 个 token 的 prompt 187 token/s；
   默认调频下连续生成 10 分钟一直是 13.1 token/s，板温稳定在 69 °C。
 - 精度：WikiText-2 困惑度比 float32 **低 0.02%**（13.850 对 13.853），下一个 token 与 float32 一致 97.8%；MMLU / C-Eval
-  （各 500 题，0-shot）52.2% / 43.6%（float32 为 52.6% / 44.6%）；20 条工具调用全部能解析，调用的函数与参数都与 float32 相同。
+  （各 500 题，0-shot）52.4% / 44.0%（float32 为 52.6% / 44.6%）；20 条工具调用全部能解析，调用的函数与参数都与 float32 相同。
 - 图像：147,456 像素的图编码 0.38 s，"描述这张图片"1.4 s 后开始回答；编码器输出与 float32 的平均余弦 0.9996–0.9998（四种形状的
   五张照片）。
 - 对比：同一块板上 llama.cpp 用 Liquid AI 的 Q8_0 GGUF（4 个大核）：生成 13.2 / 11.3 / 6.5 token/s，prompt 85 token/s，带图首 token

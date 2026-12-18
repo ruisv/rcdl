@@ -66,7 +66,7 @@ Made from the checkpoint by `python -m rcdl.llm.convert ... --precision w8`,
 | prompt speed (512 tokens) | 510 tokens/s |
 | an image | 277 ms on the NPU, about 25 ms on the CPU |
 | perplexity, WikiText-2, against float32 | **+0.23%** (15.263 against 15.228); next-token agreement 97.6% |
-| MMLU / C-Eval, 500 questions each, 0-shot | 43.2% / 50.6% (float32: 43.4% / 51.6%) |
+| MMLU / C-Eval, 500 questions each, 0-shot | 43.2% / 51.4% (float32: 43.4% / 51.6%) |
 | images: the encoder's rows against float32 | mean cosine 0.9995 to 0.9997 over five photos of four shapes |
 
 For comparison, Rockchip's rkllm 1.3.1 (W8A8) on the same board and clocks: 23.4
@@ -233,7 +233,7 @@ Qwen3.5-0.8B 由 Gated DeltaNet 层和门控注意力层混合而成，带视觉
 - 回复速度：投机解码（默认）**38.2 token/s**（默认调频下 35.6），逐 token 28.6 token/s；
   prompt 512 个 token 时 510 token/s；一张图在 NPU 上 277 ms，CPU 约 25 ms。
 - 精度：WikiText-2 困惑度比 float32 高 **0.23%**（15.263 对 15.228），下一个 token 与 float32 一致
-  97.6%；MMLU / C-Eval（各 500 题，0-shot）43.2% / 50.6%（float32 为 43.4% / 51.6%）；图像编码器
+  97.6%；MMLU / C-Eval（各 500 题，0-shot）43.2% / 51.4%（float32 为 43.4% / 51.6%）；图像编码器
   输出与 float32 的平均余弦相似度 0.9995–0.9997（四种形状的五张照片）。
 - 对比：同板同频率下瑞芯微的 rkllm 1.3.1（W8A8）为 23.4 token/s，困惑度 +2.94%，MMLU / C-Eval
   39.0% / 47.6%。
