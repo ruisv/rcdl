@@ -389,6 +389,13 @@ REGISTRY=(
   "qwen3.5-0.8b-w8/draft_vocab.txt|hf|ruisv/rcdl-qwen3.5|087c6666d0a35770cfc9982eebda0883423f5be9e171f6fb078e193c45b167bc"
   "qwen3.5-0.8b-w8/vision_576.rnpu|hf|ruisv/rcdl-qwen3.5|cc0f5e81f20e450068219209510ff4b6df3c1f802840bcb94e35c0b82e71ce9c"
   "qwen3.5-0.8b-w8/vision_576.npz|hf|ruisv/rcdl-qwen3.5|d20c42fc63c1a9f53e03c84faa1a88693574899c36d5ad6f0365dc83f1f177e3"
+  # Qwen3.5-2B, made the same way without the vision encoder (text only for now): python -m
+  # rcdl.llm.convert --precision w8 --source Qwen/Qwen3.5-2B, then draft_vocab.
+  "qwen3.5-2b-w8/model.json|hf|ruisv/rcdl-qwen3.5|8045c331a136e73dcca239e97263d473cb018c26cf1c1c1ad6d8aafaa9a3700f"
+  "qwen3.5-2b-w8/weights.safetensors|hf|ruisv/rcdl-qwen3.5|78564384fca83489de661fa87bbf40fb336df8474cb94368090adb11d176a69a"
+  "qwen3.5-2b-w8/tokenizer.json|hf|ruisv/rcdl-qwen3.5|5f9e4d4901a92b997e463c1f46055088b6cca5ca61a6522d1b9f64c4bb81cb42"
+  "qwen3.5-2b-w8/tokenizer_config.json|hf|ruisv/rcdl-qwen3.5|49e2b6e395f959f077f1e992b338919c0d4a9732fc6e613995e06557f843500c"
+  "qwen3.5-2b-w8/draft_vocab.txt|hf|ruisv/rcdl-qwen3.5|4846d40a897ac5e72ec1326426b07e232462eae7632c19a3ce43af2d69f24037"
   # LiquidAI's LFM3-1.7B and LFM3-VL-2B, and d1-2B: language-model directories under the LFM Open
   # License v1.0 (commercial use only below US$10 million in annual revenue), each with the LICENSE
   # and a NOTICE.md of what the conversion changed. python -m rcdl.llm.convert --precision w8

@@ -3,13 +3,16 @@
 [中文](LLM.zh.md)
 
 RCDL runs large language models on the RK3588 NPU with its own NPU stack: no librknnrt and no
-rkllm. The model is **Qwen3.5-0.8B**, ready to download in `w8` (int8 on the NPU). It chats in
-Chinese, English and other languages, reads **images**, calls **tools** and can think before it
-answers. It also drafts tokens with its own multi-token-prediction layer, which makes replies
-faster: 38 tokens/s on an RK3588S. RCDL also runs LiquidAI's LFM3-1.7B, LFM3-VL-2B and the
-decision model d1-2B, under their own license ([see below](#liquidais-lfm3-models-and-d1)).
+rkllm. The models are **Qwen3.5-0.8B** and **Qwen3.5-2B**, ready to download in `w8` (int8 on
+the NPU). They chat in Chinese, English and other languages, call **tools** and can think before
+they answer; the 0.8B also reads **images**. They draft tokens with their own
+multi-token-prediction layer, which makes replies faster: 38 tokens/s for the 0.8B and 20 for
+the 2B on an RK3588S. The 2B is the one for tools and agents ([which model](#which-model)). RCDL
+also runs LiquidAI's LFM3-1.7B, LFM3-VL-2B and the decision model d1-2B, under their own license
+([see below](#liquidais-lfm3-models-and-d1)).
 
 - [Quick start](#quick-start)
+- [Which model](#which-model)
 - [Python](#python): [a conversation](#a-conversation), [streaming](#streaming),
   [sampling](#sampling), [thinking](#thinking), [tools](#tools), [images](#images),
   [the context](#the-context), [reference](#reference)
@@ -33,7 +36,7 @@ decision model d1-2B, under their own license ([see below](#liquidais-lfm3-model
 - an RK3588 or RK3588S board running aarch64 Linux;
 - a Rockchip BSP kernel's NPU driver (RKNPU 0.9.x, which gives a `/dev/dri/renderD*` node);
 - your user in the `video` and `render` groups;
-- about 2.5 GB of free memory and 1 GB of disk.
+- about 2.5 GB of free memory and 1 GB of disk (the 2B: about 5 GB and 2 GB).
 
 [INSTALL.md](INSTALL.md) has the details.
 
@@ -45,14 +48,16 @@ decision model d1-2B, under their own license ([see below](#liquidais-lfm3-model
    conda activate rcdl
    ```
 
-2. Download the model (950 MB). To download through a mirror, set `HF_ENDPOINT` to the mirror's URL.
+2. Download a model: the 0.8B (950 MB), or the 2B (1.96 GB, text only). To download through a
+   mirror, set `HF_ENDPOINT` to the mirror's URL.
 
    ```bash
    hf download ruisv/rcdl-qwen3.5 --include "qwen3.5-0.8b-w8/*" --local-dir .
+   hf download ruisv/rcdl-qwen3.5 --include "qwen3.5-2b-w8/*" --local-dir .
    ```
 
-   In a checkout of this repository, `scripts/fetch_models.sh qwen3.5-0.8b-w8` puts it in
-   `models/qwen3.5-0.8b-w8` and checks every file's SHA-256.
+   In a checkout of this repository, `scripts/fetch_models.sh qwen3.5-0.8b-w8` (or
+   `qwen3.5-2b-w8`) puts it in `models/` and checks every file's SHA-256.
 
 3. Talk to it:
 
@@ -73,6 +78,73 @@ decision model d1-2B, under their own license ([see below](#liquidais-lfm3-model
    curl http://127.0.0.1:8000/v1/chat/completions -H "Content-Type: application/json" \
         -d '{"messages": [{"role": "user", "content": "Hello! Who are you?"}]}'
    ```
+
+## Which model
+
+Both are Qwen3.5, with the same 24 layers of Gated DeltaNet and gated attention, the same tokenizer
+and the same chat format; the 2B is twice as wide (a hidden size of 2048 against 1024).
+
+| RK3588S | `qwen3.5-0.8b-w8` | `qwen3.5-2b-w8` |
+|---|---:|---:|
+| replies, speculative decoding, pinned clocks | 38.2 tokens/s | 20.4 tokens/s |
+| a 512-token prompt | 510 tokens/s | 233 tokens/s |
+| tool calls, BFCL v3 (1240 questions) | 63.8% | 75.0% |
+| the right call among 100 tools | 63 of 100 | 71 of 100 |
+| MMLU / C-Eval, 0-shot | 43.2% / 51.4% | 57.6% / 61.0% |
+| images | yes | not yet |
+| download, free memory | 0.95 GB, 2.5 GB | 1.96 GB, 5 GB |
+
+- **Take the 0.8B** for a chat that should answer fast, a voice assistant, images, or a board that
+  also runs vision models.
+- **Take the 2B** for tool calls and agents, and for questions that need knowledge or reasoning:
+  it calls the right function with the right arguments more often, in a long list of tools too,
+  and knows more. It writes about half as fast.
+
+**Tool calls.** BFCL v3, the Berkeley Function-Calling Leaderboard's sets that run offline
+(Apache-2.0), scored by its own checker: the function's name, every required argument, no unknown
+ones, each value among those the answer accepts. Thinking off, greedy. Float32 is Hugging Face
+transformers' model on the same prompts, read by the same parser.
+
+| | 0.8B `w8` | 0.8B float32 | 2B `w8` | 2B float32 |
+|---|---:|---:|---:|---:|
+| simple (400) | 68.0% | 72.5% | 78.0% | 76.5% |
+| multiple (200): one function among several | 69.0% | 70.0% | 85.5% | 86.5% |
+| parallel (200): one function, several calls | 38.0% | 41.5% | 52.5% | 52.0% |
+| parallel multiple (200): several functions, several calls | 56.5% | 55.5% | 75.5% | 74.5% |
+| irrelevance (240): no function fits, none called | 80.0% | 74.2% | 79.6% | 78.8% |
+| **all 1240** | **63.8%** | 64.7% | **75.0%** | 74.3% |
+
+Half of the 2B's misses and 60% of the 0.8B's are replies in words where a call was due. The
+0.8B's `w8` answers in words more often than its float32 model (simple, parallel), and so also calls
+a function where none fits less often (irrelevance); the 2B's `w8` scores as its float32 model does.
+
+**An agent's tool list.** 100 of the simple questions, each asked with one list of all their 100
+functions: 14,858 tokens of tools, as an agent's requests carry. Through `rcdl.llm.serve`
+(`--max-context 16384`, the board's default governors) the 2B made the right call 71 times and the 0.8B 63 (float32: 75 and 58);
+given only its own function, they answer 82 and 70 of the same questions. The server keeps the
+context at the end of the tools, so only the first request feeds them: 91.5 s on the 2B (44 s on
+the 0.8B), then 6.8 s on average for each request after it (3.2 s). Each saved context holds the
+keys and values up to it, 14 KiB a token: after this tool list about 230 MB each, and the server
+keeps the last 8 (`--prefix-cache`). In this test the 2B's server peaked at 7.1 GB of memory, the
+0.8B's at 4.6 GB; with `--prefix-cache 2` the 2B's kept the tools' context all the same (5 to 10 s a
+request after the first) and peaked at 5.7 GB.
+
+**Long prompts on the 2B** (RK3588S, default governors), fed at once:
+
+| prompt | before the reply starts | decoding after it, a token at a time | process memory |
+|---|---:|---:|---:|
+| 4,096 tokens | 21 s | 11.6 tokens/s | 4.0 GB |
+| 8,192 tokens | 44 s | 11.0 tokens/s | 4.1 GB |
+| 16,384 tokens | 1.5 min | 10.0 tokens/s | 4.3 GB |
+| 32,768 tokens | 3.6 min | 8.7 tokens/s | 4.8 GB |
+
+Its context is as cheap as the 0.8B's: only the six attention layers and the MTP layer keep keys
+and values, 14 KiB a token (448 MB for 32,768 tokens).
+
+**The 2B reads text only, for now.** Its vision encoder is twice as deep as the 0.8B's (24 layers);
+compiled for the NPU in float16, its rows come out at a mean cosine of 0.994 to 0.9995 against
+float32 on five photos, short of the 0.999 the 0.8B's meets on every one. For images, use the
+0.8B.
 
 ## Python
 
@@ -263,7 +335,8 @@ token, and an English word is about 1.3 tokens.
 - **Anything else starts over.** Editing an earlier message, for example, feeds the whole
   conversation again. `m.reset()` empties the context.
 
-What a larger context costs on this board (RK3588S, default governors):
+What a larger context costs on this board (RK3588S, default governors; the 0.8B, and the 2B in
+[Which model](#which-model)):
 
 | prompt fed at once | before the reply starts | decoding after it, a token at a time | key / value cache |
 |---|---:|---:|---:|
@@ -1035,8 +1108,9 @@ settings, which include a `presence_penalty` (see [Sampling](#sampling)).
 - The first load reads 950 MB from disk; later loads take about 7 s.
 - The tables were measured on an RK3588S with the clocks given there.
 
-**The model gets facts wrong**: it is a 0.8B model. It is fluent, but it can be confidently
-wrong about facts, names and numbers. Check what matters, or give it the facts in the prompt.
+**The model gets facts wrong**: these are small models, the 0.8B most of all. They are fluent,
+but they can be confidently wrong about facts, names and numbers. Check what matters, or give the
+model the facts in the prompt; the 2B knows more ([which model](#which-model)).
 
 ## How it works
 
@@ -1128,7 +1202,9 @@ python -m rcdl.llm.convert Qwen3.5-0.8B qwen3.5-0.8b-fp16 --precision fp16
 
 - **Where it runs:** the converter needs only numpy, so it also runs on a machine without RCDL:
   `python path/to/rcdl/llm/convert.py SRC DST --precision w8`.
-- **How long:** about 3 minutes on the board for `w8`, and 1 minute for `fp16`.
+- **How long:** about 3 minutes on the board for `w8`, and 1 minute for `fp16`. The 2B takes about
+  6 minutes and 6.6 GB of memory at its peak (`python -m rcdl.llm.convert Qwen3.5-2B qwen3.5-2b-w8
+  --precision w8`); the same files come out on the board and on a PC.
 - **What it writes:**
   - `model.json`: the architecture, the sizes, the precision and the files' SHA-256;
   - `weights.safetensors`: the weights in the engine's layout, read in place when the model loads;
@@ -1139,14 +1215,14 @@ python -m rcdl.llm.convert Qwen3.5-0.8B qwen3.5-0.8b-fp16 --precision fp16
 **The draft vocabulary:**
 
 ```bash
-python -m rcdl.llm.draft_vocab qwen3.5-0.8b-w8      # about 20 minutes on the board
+python -m rcdl.llm.draft_vocab qwen3.5-0.8b-w8      # about 20 minutes on the board (the 2B: 50)
 ```
 
 It counts the tokens in the model's own replies to built-in prompts, in Chinese and English (add
 your own text with `--text FILE`). It keeps the 65536 most common and fills up with the lowest ids.
 
 **The vision encoder.** The checkpoint's vision encoder (a 12-layer vision transformer) runs on
-the NPU in float16.
+the NPU in float16. (The 2B's, of 24 layers, is not offered yet: see [Which model](#which-model).)
 
 - **How images become input.** Images are resized the way Hugging Face's image processor for this
   model resizes them: the sides become a multiple of 32, and the image keeps its aspect ratio.
@@ -1239,6 +1315,16 @@ same pixels. The photos were square, 16:9, 3:4, 5:4, and a small one enlarged.
 - With `fp16`, the greedy descriptions are the same token for token for 64 tokens on three of
   the photos. On the other two they part where float32's top two logits are 0.006 and 0.021 apart.
 
+**Qwen3.5-2B** (`w8`), against its own float32 model the same way:
+
+- perplexity 10.6652 against 10.6327 (+0.31%), with a top-1 agreement of 97.8%;
+- 2 windows of 32,768 tokens: +0.26%, with a top-1 agreement of 98.0%; each 4,096-token stretch is within
+  +0.04% to +0.71%, the largest at the windows' start, so it does not get worse along the window;
+- MMLU 57.6% and C-Eval 61.0% (float32: 57.8% and 61.0%), with the same answer as float32 on 97.0%
+  and 95.4% of the questions;
+- speculative and plain greedy give the same tokens on the 8 chat prompts;
+- tool calls: see [Which model](#which-model).
+
 **Paths and boards.** Feeding a prompt in blocks and feeding it a token at a time give
 bit-identical results, in `fp16` and in `w8`, within 1024 tokens of context. Past that, a block's
 attention runs on the NPU in float16 while a token at a time stays on the CPU: they agree within
@@ -1261,6 +1347,10 @@ On an RK3588S, in tokens per second: 64 tokens generated after a prompt of 64, 5
 | RCDL `w8`, pinned | 29.3 / 28.9 / 28.4 | 494 / 510 / 521 |
 | RCDL `w8`, default | 29.2 / 28.8 / 28.1 | 497 / 538 / 509 |
 | RCDL `fp16`, pinned | 17.4 / 16.8 / 16.9 | 415 / 466 / 446 |
+| RCDL 2B `w8` + speculative, pinned³ | 20.4 / — / — | |
+| RCDL 2B `w8` + speculative, default³ | 17.0 / — / — | |
+| RCDL 2B `w8`, pinned | 14.0 / 13.9 / 13.7 | 203 / 233 / 222 |
+| RCDL 2B `w8`, default | 12.4 / 12.2 / 12.0 | 153 / 231 / 211 |
 | rkllm 1.3.1 W8A8, pinned² | 23.4 / 23.3 / 22.2 | 137 / 178 / 200 |
 | rkllm 1.3.1 W8A8, default² | 12.4 / 12.9 / 13.2 | 105 / 150 / 168 |
 
@@ -1277,15 +1367,15 @@ For prompts of 4096 tokens and more, see [The context](#the-context).
 
 **Why decoding has this speed.** Decoding reads every weight once per token, so its speed is the
 DDR bandwidth divided by the weight bytes. `w8` reads 752 MB a token at about 29 GB/s, close to
-what the DDR delivers. Speculative decoding gets past that limit by taking more than one token
-from one read of the weights.
+what the DDR delivers; the 2B reads 1881 MB at about 26 GB/s. Speculative decoding gets past that limit by taking
+more than one token from one read of the weights.
 
 **The default governors.** Under them, rkllm decodes at about half its pinned speed, while RCDL's
 speed hardly changes: its load keeps the DDR governor at the top clock.
 
 **Loading and memory.** Loading takes about 5 s (`fp16`) or 7 s (`w8`) when the files are in
-the page cache. The memory used is the weights (1.5 GB `fp16`, 0.75 GB `w8`) plus the key /
-value cache.
+the page cache, the 2B about 20 s. The memory used is the weights (1.5 GB `fp16`, 0.75 GB `w8`, the 2B
+1.9 GB) plus the key / value cache.
 
 **Where a prompt's time goes.** Most of a prompt's work is the CPU's, on its four big cores. For
 an 8192-token prompt, one block at a time (default governors):
@@ -1303,7 +1393,8 @@ square of the length, which is why its matrix products move to the NPU past 1024
 
 ## Limits
 
-- **The model:** Qwen3.5-0.8B only.
+- **The models:** Qwen3.5-0.8B and Qwen3.5-2B, and LiquidAI's ([above](#liquidais-lfm3-models-and-d1)).
+  The 2B reads text only.
 - **Images:** up to 147,456 pixels; larger ones are scaled down. There is no video.
 - **Long prompts:** the CPU limits them: the Gated DeltaNet's recurrence and the attention's
   softmax run there for every token (see [The context](#the-context)).

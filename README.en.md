@@ -37,9 +37,9 @@ an NPU layer of its own:
 - **An NPU stack of its own, under your control.** From ONNX to the board, the compiler, the quantizer, the runtime and the kernel driver are RCDL's, all open source; no librknnrt, rknn-toolkit2 or Rockchip header is needed ([overview](docs/OPEN_NPU.md)). Every model in the registry has an `.rnpu` build for it, and the whole board test suite gives the same results on it as on Rockchip's runtime; Rockchip's `.rknn` models still load.
 - **Ten lines to a result.** An `Engine` plus a task class. Detection, segmentation, pose, OCR, faces, depth, tracking — 28 vision tasks and 10 speech tasks work out of the box.
 - **The whole voice chain is on the board too.** Wake word, voice activity, speech recognition, command matching and speech synthesis use the same `Engine` + task-class model as the vision tasks. The networks run on the NPU; feature extraction, search, decoding and the text front end run on the CPU, with no third-party library.
-- **Language models on the same stack.** Qwen3.5-0.8B chat (`rcdl.llm`), every linear layer on the NPU's three cores: W8 within about 0.2% of float32's perplexity; lossless speculative decoding with the model's own MTP layer at about 38 tokens/s, 1.6× rkllm on the same board (about 2.8× under the default governors), and more accurate. Images (at their
-own aspect ratio) through the model's own vision encoder on the NPU, tool calls, thinking, and an
-OpenAI-compatible server; the converted model, vision encoder included, is on Hugging Face ready to load
+- **Language models on the same stack.** Qwen3.5-0.8B and Qwen3.5-2B chat (`rcdl.llm`), every linear layer on the NPU's three cores: W8 within about 0.3% of float32's perplexity; lossless speculative decoding with the model's own MTP layer, the 0.8B at about 38 tokens/s, 1.6× rkllm on the same board (about 2.8× under the default governors), and more accurate. Images (at their
+own aspect ratio) through the 0.8B's own vision encoder on the NPU, tool calls (the 2B for agents), thinking, and an
+OpenAI-compatible server; the converted models are on Hugging Face ready to load
 ([guide](docs/LLM.md)).
 - **Each block does its own job.** The model runs on the NPU, scaling and colour conversion on RGA, codecs on the VPU. The CPU does post-processing, and the fallback when the hardware cannot.
 - **Actually zero-copy.** The decoded frame, RGA, the NPU input tensor and the encoder share one dma-buf. There is no `memcpy` between them.
@@ -206,7 +206,7 @@ video pipelines.
 | Audio event tagging (AudioSet's 527 classes) | `rcdl.AudioTagger` | EfficientAT mn10_as (own stack only) |
 | Voice commands | `rcdl.CommandMatcher` | pinyin edit distance, CPU only |
 | Speech synthesis | `rcdl.TextToSpeech` | Matcha-TTS zh-en + Vocos |
-| Language model chat (streaming, multi-turn, images, tool calls, thinking) | `rcdl.llm.load()` | Qwen3.5-0.8B W8 (converted, ready to download; or convert it yourself, W8 or fp16; own stack only, [guide](docs/LLM.md)) |
+| Language model chat (streaming, multi-turn, images, tool calls, thinking) | `rcdl.llm.load()` | Qwen3.5-0.8B W8 and Qwen3.5-2B W8 (converted, ready to download; the 2B for tools and agents, text only; or convert them yourself, W8 or fp16; own stack only, [guide](docs/LLM.md)) |
 
 Every model runs on RCDL's own NPU stack; those marked "own stack only" have an
 `.rnpu` build and no `.rknn`. Every task is an engine-free pure decoder, a numpy
