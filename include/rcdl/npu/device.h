@@ -38,18 +38,27 @@ class Device {
   /// Driver version as MAJOR*10000 + MINOR*100 + PATCH (0.9.8 -> 908).
   uint32_t driverVersion() const { return drv_version_; }
   bool iommu() const { return iommu_; }
+  /// True when the NPU is an RK3576 (its compute-register map differs from the RK3588's).
+  bool isRk3576() const { return rk3576_; }
+  /// Compute cores this NPU has: 3 on an RK3588, 2 on an RK3576.
+  int coreCount() const { return rk3576_ ? 2 : 3; }
 
   /// Runs `task_count` descriptors from `tasks` (an array of abi::Task) on the
-  /// core in `core_mask` (1, 2 or 4: one core). Blocks until the last task's
-  /// interrupt. Every buffer the tasks touch must have been created with this
-  /// core in its mask. Returns the hardware time the driver reports, in
-  /// nanoseconds (0 when the driver does not report it).
+  /// core in `core_mask` (one bit: 1, 2 or 4; RK3576 has cores 0 and 1).
+  /// Blocks until the last task's interrupt. Every buffer the tasks touch must
+  /// have been created with this core in its mask. Returns the hardware time
+  /// the driver reports, in nanoseconds (0 when the driver does not report it).
   int64_t submit(const Buffer& tasks, uint32_t task_count, uint32_t core_mask = 1,
                  uint32_t timeout_ms = 2000) const;
 
-  /// One job on all three cores: core c runs counts[c] descriptors from
-  /// index starts[c] of `tasks`, each core's list a closed chain; every core
-  /// needs at least one task. With `wait` false the call returns once the
+  /// Runs descriptors [task_start, task_start + task_count) of `tasks` on one
+  /// core: a closed chain inside a larger descriptor array.
+  int64_t submitRange(const Buffer& tasks, uint32_t task_start, uint32_t task_count,
+                      uint32_t core_mask = 1, uint32_t timeout_ms = 2000) const;
+
+  /// One job on all cores (three on an RK3588, two on an RK3576): core c runs
+  /// counts[c] descriptors from index starts[c] of `tasks`, each core's list
+  /// a closed chain; every core needs at least one task. With `wait` false the call returns once the
   /// driver has queued the job. The driver starts a job of all three cores
   /// only when each of them has finished the job queued before it, so jobs
   /// queued back to back run one after another, layer after layer, with no
@@ -71,6 +80,7 @@ class Device {
   std::string path_;
   uint32_t drv_version_ = 0;
   bool iommu_ = false;
+  bool rk3576_ = false;
   int domain_ = 0;
   friend class Buffer;
 };

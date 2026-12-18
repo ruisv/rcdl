@@ -6,10 +6,14 @@
 // with RCDL's own requantization, and are checked against CPU references.
 #include "rcdl/npu/eltwise.h"
 
+#include "rcdl/npu/conv.h"
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <cstdio>
+#include <cstdlib>
 #include <initializer_list>
 #include <sstream>
 #include <utility>
@@ -59,9 +63,122 @@ struct DpuJob {
   // A row band of a taller tensor: bytes the read DMAs skip after each
   // surface's band (the vendor runtime sets both to the rows left out).
   uint32_t surf_notch = 0;
+  // RK3576 raw fields (used when `rk3576` is set).
+  bool rk3576 = false;
+  uint32_t rk_data_format = 0;
+  uint32_t rk_channel_cfg = 0x0f00;
+  uint32_t rk_bs_cfg = 0x53;
+  uint32_t rk_4044 = 2;
+  uint32_t rk_bs_ow = 0x00020000;
+  uint32_t rk_bn_cfg = 0x903;
+  uint32_t rk_ew_cfg = 0x010041c1;
+  bool rk_relu = false;
+  uint32_t rk_40b8 = 0;
+  uint32_t rk_40c0 = 0x04440000;
+  uint32_t rk_40c8 = 0, rk_40cc = 0;
+  uint32_t rk_40d0 = 0x0040ffff;
+  uint32_t rk_4024 = 0;  // full DATA_CUBE_HEIGHT word (reduce/minmax)
+  uint32_t rk_table = 0;      // 0x5024 per-channel/scalar BS operand table
+  uint32_t rk_brdma = 0;      // 0x501c
+  uint32_t rk_erdma = 1;      // 0x5034
+  uint32_t rk_rdma_mode = 0;  // 0x5044
+  uint32_t rk_bias = 0;       // 0x5020
+  uint32_t rk_nrdma = 0;      // 0x5028
+  uint32_t rk_bn_pc = 0;      // 0x502c
+  uint32_t rk_bn_table = 0;   // 0x5030
+  unsigned rk_rdma_channels = 0;  // 0: use rdma_channels
 };
 
+void emitDpuJobRk3576(std::vector<uint64_t>& r, const DpuJob& j) {
+  auto raw = [&](uint32_t target, uint32_t reg, uint32_t value) {
+    r.push_back((uint64_t(target) << 48) | (uint64_t(value) << 16) | reg);
+  };
+  const uint32_t TDPU = 0x1001, TRDMA = 0x2001;
+  auto DPU = [&](uint32_t reg, uint32_t value) { raw(TDPU, reg, value); };
+  auto RDMA = [&](uint32_t reg, uint32_t value) { raw(TRDMA, reg, value); };
+  DPU(0x4004, 0x0e);
+  RDMA(0x5004, 0x0e);
+  DPU(0x400c, j.feature_mode & ~0x01ffffe0u);
+  DPU(0x4010, j.rk_data_format);
+  DPU(0x4014, j.offset_pend);
+  DPU(0x4018, j.dst);
+  DPU(0x401c, j.dst_surf_stride);
+  DPU(0x4020, j.width - 1);
+  DPU(0x4024, j.rk_4024 ? j.rk_4024 : (j.height - 1));
+  DPU(0x4028, j.notch);
+  DPU(0x402c, j.channels - 1);
+  DPU(0x4030, ((j.orig_channels - 1) << 16) | j.rk_channel_cfg);
+  DPU(0x4034, ((j.height - 1) << 16) | (j.width - 1));
+  DPU(0x4038, j.rk_bs_cfg);
+  DPU(0x403c, 0);
+  DPU(0x4044, j.rk_4044);
+  DPU(0x4048, 0x80000000u);
+  DPU(0x404c, 0x7fffffffu);
+  DPU(0x4050, j.rk_bs_ow);
+  DPU(0x4058, 0x80000000u);
+  DPU(0x405c, 0x7fffffffu);
+  DPU(0x4060, j.rk_bn_cfg);
+  DPU(0x406c, 0x80000000u);
+  DPU(0x4070, 0x7fffffffu);
+  DPU(0x4074, 0x80000000u);
+  DPU(0x4078, 0x7fffffffu);
+  DPU(0x407c, j.rk_ew_cfg);
+  DPU(0x4080, j.ew_cvt_offset);
+  DPU(0x4084, j.ew_cvt_scale);
+  DPU(0x4088, j.rk_relu ? 0u : 0x80000000u);
+  DPU(0x408c, 0x7fffffffu);
+  DPU(0x4090, 0);
+  DPU(0x4094, 0);
+  DPU(0x409c, 0);
+  DPU(0x40a4, j.rk_relu ? 0u : 0x80000000u);
+  DPU(0x40a8, 0x7fffffffu);
+  DPU(0x40ac, j.out_offset);
+  DPU(0x40b0, j.out_scale);
+  DPU(0x40b4, j.out_shift);
+  DPU(0x40b8, j.rk_40b8);
+  DPU(0x40bc, 0);
+  DPU(0x40c0, j.rk_40c0);
+  DPU(0x40c8, j.rk_40c8);
+  DPU(0x40cc, j.rk_40cc);
+  DPU(0x40d0, j.rk_40d0);
+  for (uint32_t reg = 0x4100; reg <= 0x4120; reg += 4) DPU(reg, 0);
+  DPU(0x4130, 0);
+  for (uint32_t reg = 0x4140; reg <= 0x4154; reg += 4) DPU(reg, 0);
+  DPU(0x4160, 0);
+  DPU(0x4170, 0);
+  DPU(0x4174, 0);
+  for (uint32_t reg = 0x4184; reg <= 0x4194; reg += 4) DPU(reg, 0);
+  RDMA(0x500c, j.rdma_width - 1);
+  RDMA(0x5010, j.rdma_height - 1);
+  RDMA(0x5014, (j.rk_rdma_channels ? j.rk_rdma_channels : j.rdma_channels) - 1);
+  RDMA(0x5018, j.src);
+  RDMA(0x501c, j.rk_brdma);
+  RDMA(0x5020, j.rk_bias);
+  RDMA(0x5024, j.rk_table);
+  RDMA(0x5028, j.rk_nrdma);
+  RDMA(0x502c, j.rk_bn_pc);
+  RDMA(0x5030, j.rk_bn_table);
+  RDMA(0x5034, j.rk_erdma);
+  RDMA(0x5038, j.ew_base);
+  RDMA(0x5040, j.ew_surf_stride);
+  RDMA(0x5044, j.rk_rdma_mode);
+  RDMA(0x5048, j.src_dma_cfg);
+  RDMA(0x504c, j.surf_notch / 16);
+  RDMA(0x5064, 0);
+  RDMA(0x506c, j.erdma ? j.surf_notch / 16 : 0);
+  RDMA(0x5078, 0);
+  RDMA(0x507c, 0);
+  r.push_back(0x0101000000000010ull);
+  r.push_back(0x0101000000000014ull);
+  r.push_back(0x0041000000000000ull);
+  r.push_back((uint64_t(0x81) << 48) | (uint64_t(0x18) << 16) | REG_PC_OPERATION_ENABLE);
+}
+
 void emitDpuJob(std::vector<uint64_t>& r, const DpuJob& j) {
+  if (j.rk3576) {
+    emitDpuJobRk3576(r, j);
+    return;
+  }
   auto emit = [&](uint32_t reg, uint32_t value) {
     r.push_back((uint64_t(targetOf(reg) + 1) << 48) | (uint64_t(value) << 16) | reg);
   };
@@ -130,7 +247,7 @@ void emitDpuJob(std::vector<uint64_t>& r, const DpuJob& j) {
 TaskCommands dpuTask(std::vector<uint64_t>&& words) {
   TaskCommands t;
   t.words = std::move(words);
-  t.enable_mask = 0x18;  // DPU and DPU_RDMA
+  t.enable_mask = 0x18u;  // DPU and DPU_RDMA
   t.int_mask = abi::kIntDpu;
   return t;
 }
@@ -191,7 +308,16 @@ double runTimed(const Device& dev, const detail::Chain& chain, int core) {
 }
 
 detail::Chain chainFor(const Device& dev, int core, const std::vector<TaskCommands>& tasks) {
-  return core == kAllCores ? detail::buildSteps(dev, {tasks}) : detail::buildChain(dev, coreMaskOf(core), tasks);
+  return core == kAllCores ? detail::buildSteps(dev, {tasks}) : detail::buildChain(dev, coreMaskOf(core, dev), tasks);
+}
+
+std::vector<detail::Chain> chainsFor(const Device& dev, int core, const std::vector<TaskCommands>& tasks) {
+  if (core == kAllCores) {
+    std::vector<detail::Chain> v;
+    v.push_back(detail::buildSteps(dev, {tasks}));
+    return v;
+  }
+  return detail::buildChains(dev, coreMaskOf(core, dev), tasks);
 }
 
 }  // namespace
@@ -208,16 +334,80 @@ struct Add::Impl {
   Binding ba, bb, bo;
   detail::Chain chain;
   double last_us = 0;
+  detail::ConstSlice rk_table;
+  uint32_t rk_table_addr = 0;
   explicit Impl(const Device& dv) : dev(dv) {}
 
   unsigned cpa() const { return d.fp16 ? 8u : kAtom; }  // channels per 16-byte atom
   size_t bytes() const { return size_t(divUp(unsigned(d.c), cpa())) * 16 * d.h * d.w; }
 
+  // RK3576: the BS stage reads its scalar operands from a 64-byte table at
+  // RDMA 0x5024 (16-byte slots: ALU offset, a duplicate, MUL operand, shift).
+  void buildRk3576Table() {
+    if (d.fp16) return;
+    rk_table = detail::constAlloc(dev, 64, mask);
+    uint8_t* t = rk_table.as<uint8_t>();
+    std::memset(t, 0, 64);
+    auto put32 = [&](size_t off, int32_t v) { std::memcpy(t + off, &v, 4); };
+    put32(0x00, rq.a_offset);
+    put32(0x10, rq.a_offset);
+    put32(0x20, d.mul ? 0 : int32_t(rq.a_mul));
+    const uint32_t sh = rq.a_shift & 0xffu;
+    const uint16_t sw = uint16_t((sh << 8) | sh);
+    std::memcpy(t + 0x30, &sw, 2);
+    rk_table.syncToDevice();
+    rk_table_addr = rk_table.dmaAddr();
+  }
+
+  // Fill the RK3576 raw fields of a DPU-only Add task from the same semantics.
+  void applyRk3576(DpuJob& j) const {
+    j.rk3576 = true;
+    j.rk_channel_cfg = 0x0f00;
+    j.rk_bn_cfg = 0x903;
+    j.rk_relu = d.relu;
+    j.rk_40b8 = 0;
+    j.rk_40c0 = 0x04440000;
+    j.rk_40c8 = j.rk_40cc = 0;
+    j.rk_40d0 = 0x0040ffff;
+    j.rk_rdma_channels = 0;
+    if (d.fp16) {
+      j.rk_data_format = (d.bf16_out ? 0x60000000u : 0x40000000u) | 2u;
+      j.rk_bs_cfg = 0x53;
+      j.rk_4044 = 2;
+      j.rk_bs_ow = 0x00020000;
+      j.rk_ew_cfg = d.mul ? 0x010f4194u : (d.max ? 0x0000c0c0u : 0x0002c0c0u);
+      j.rk_table = 0;
+      j.rk_brdma = 0;
+      j.rk_erdma = 0x40000048u;
+      j.rk_rdma_mode = 0x00010049u;
+      j.out_scale = 0x10001u;
+      j.out_offset = 0;
+      j.out_shift = 0;
+      j.ew_cvt_offset = 0;
+      j.ew_cvt_scale = 1;
+    } else {
+      j.rk_data_format = 0;
+      j.rk_bs_cfg = 0x00100012u;
+      j.rk_4044 = d.mul ? 2u : 0u;
+      j.rk_bs_ow = d.mul ? 0x00020000u : 0u;
+      j.rk_ew_cfg = d.mul ? 0x810f4094u : (d.max ? 0x8000c0c0u : 0x8002c0c0u);
+      j.rk_table = rk_table_addr;
+      j.rk_brdma = d.mul ? 0x02u : 0x1au;
+      j.rk_erdma = 0x40000044u;
+      j.rk_rdma_mode = 0x9u;
+      j.ew_cvt_offset = uint32_t(rq.b_offset) & 0xffffu;
+      j.ew_cvt_scale = (rq.b_shift << 16) | (rq.b_mul & 0xffffu);
+      j.out_offset = rq.offset;
+      j.out_scale = (rq.scale & 0xffffu) | 0x10000u;
+      j.out_shift = rq.shift;
+    }
+  }
+
   std::vector<TaskCommands> commands() const {
     // One task, or on all cores one row band per core. One row past the
     // DPU's 13-bit width (a 1-D sequence: Kokoro's 61441 positions): column
     // bands, each a slice of every surface, on the cores in turn.
-    const unsigned parts = core == kAllCores ? 3 : 1, H = unsigned(d.h), W = unsigned(d.w);
+    const unsigned parts = core == kAllCores ? dev.coreCount() : 1, H = unsigned(d.h), W = unsigned(d.w);
     std::vector<TaskCommands> tasks;
     if (H == 1 && W > kMaxBandW) {
       const unsigned n = std::max(parts, divUp(W, kMaxBandW));
@@ -272,6 +462,13 @@ struct Add::Impl {
       j.ew_base = bb.addr(b) + skip;
       j.ew_surf_stride = plane;
       j.surf_notch = (unsigned(d.h) * unsigned(d.w) - (r1 - r0) * bw) * 16;
+      if (dev.isRk3576()) {
+        applyRk3576(j);
+        // 0x40b8 is the gap after a task's rows before the next channel
+        // surface: with a 16-byte atom per pixel it is the skipped rows.
+        if ((r1 - r0) < unsigned(d.h))
+          j.rk_40b8 = (unsigned(d.h) - (r1 - r0)) * unsigned(d.w);
+      }
       std::vector<uint64_t> w;
       emitDpuJob(w, j);
       return dpuTask(std::move(w));
@@ -307,6 +504,11 @@ struct Add::Impl {
     j.ew_base = bb.addr(b) + skip;
     j.ew_surf_stride = plane;
     j.surf_notch = (unsigned(d.h) * unsigned(d.w) - (r1 - r0) * bw) * kAtom;
+    if (dev.isRk3576()) {
+      applyRk3576(j);
+      if ((r1 - r0) < unsigned(d.h))
+        j.rk_40b8 = (unsigned(d.h) - (r1 - r0)) * unsigned(d.w);
+    }
     std::vector<uint64_t> w;
     emitDpuJob(w, j);
     return dpuTask(std::move(w));
@@ -324,9 +526,10 @@ Add::Add(const Device& dev, const AddDesc& desc, int core) : p_(std::make_unique
   Impl& p = *p_;
   p.d = desc;
   const AddDesc& d = p.d;
-  if (core < 0 || core > kAllCores) fail("core must be 0, 1, 2 or kAllCores");
+  if (core < 0 || (core != kAllCores && core >= dev.coreCount()))
+    fail("core must be 0 .. " + std::to_string(dev.coreCount() - 1) + " or kAllCores");
   p.core = core;
-  p.mask = coreMaskOf(core);
+  p.mask = coreMaskOf(core, dev);
   if (d.h <= 0 || d.w <= 0 || d.c <= 0) fail("empty shape");
   if (d.mul && d.max) fail("a multiply or a maximum, not both");
   if (d.fp16) {
@@ -361,6 +564,7 @@ Add::Add(const Device& dev, const AddDesc& desc, int core) : p_(std::make_unique
   p.rq.scale = uint32_t(scale);
   p.rq.shift = uint32_t(s);
   p.rq.offset = d.output.zero_point - 0x80;
+  if (p.dev.isRk3576()) p.buildRk3576Table();
   p.compile();
 }
 
@@ -446,9 +650,176 @@ struct DpuOp::Impl {
   std::unique_ptr<Buffer> a, b, out;
   Binding ba, bb, bo, bc;  // (bc: the per-channel operand, bn_mul_operand)
   detail::Chain chain;
+  std::vector<detail::Chain> chains;  // RK3576 reduce: one submission per fence task
   detail::ConstSlice pc;  // bn_mul_pc as fp16
+  std::unique_ptr<Buffer> rkS, rkR0, rkR1;  // RK3576 reduce scratch
+  std::unique_ptr<Buffer> rkIn;             // RK3576 int8->fp16: padded input
+  detail::ConstSlice rkBnTab;  // RK3576 scalar BS/BN record (folded into BN)
+  uint32_t rkBnAddr = 0;
+  bool rkBnScalar = false;
   double last_us = 0;
   explicit Impl(const Device& dv) : dev(dv) {}
+
+  bool rkReduce() const { return dev.isRk3576() && d.reduce && !d.int8_in && !d.int8_out; }
+  void allocRkReduceScratch() {
+    if (!rkReduce() || d.h != 1) return;
+    const unsigned M = unsigned(d.w), G = divUp(unsigned(d.c), 8u);
+    auto mk = [&](size_t bytes) {
+      auto b = std::make_unique<Buffer>(dev, bytes, Buffer::kCacheable, mask);
+      b->syncToDevice();
+      return b;
+    };
+    rkS = mk(((size_t(M) * 8 + 15u) / 16u) * 16u);
+    if (G > 1) {
+      rkR0 = mk(size_t(M) * 16);
+      rkR1 = mk(size_t(M) * 16);
+    }
+  }
+
+  TaskCommands rkReduceTask(uint32_t src, uint32_t dst, unsigned P, uint32_t mode) const {
+    DpuJob j;
+    j.data_format = d.data_format;
+    j.bs_cfg = d.bs_cfg, j.bs_alu = d.bs_alu, j.bs_mul = d.bs_mul;
+    j.bn_cfg = d.bn_cfg, j.bn_alu = d.bn_alu, j.bn_mul = d.bn_mul;
+    j.ew_cfg = d.ew_cfg;
+    j.out_scale = d.out_scale, j.out_shift = d.out_shift, j.out_offset = d.out_offset;
+    j.rdma_feature_mode = d.rdma_mode;
+    j.feature_mode = 0x020001e5u | ((P + 7) / 8) << 9;
+    j.minmax = d.minmax;
+    j.offset_pend = d.offset_pend;
+    j.dst = dst;
+    // The output row's length in 16-byte atoms: the mode-0x2b task writes four
+    // fp16 values per pixel (8 bytes), the mode-0x29 task two values per input
+    // unit (4 bytes). Both the stride register (0x401c) and 0x40c8 (the same
+    // SURF_LEN field the vendor's reduce streams carry) must match it, or the
+    // task occasionally writes a partial/whole block wrong.
+    const uint32_t out_atoms = mode == 0x002b0000u ? (P + 1u) / 2u
+                            : mode == 0x00290000u ? (P + 3u) / 4u
+                                                  : (P + 7u) / 8u;
+    j.dst_surf_stride = out_atoms;
+    j.width = P;
+    j.height = 1;
+    j.channels = 8;
+    j.orig_channels = 8;
+    j.surface_add = 0;
+    j.rdma_width = P;
+    j.rdma_height = 1;
+    j.rdma_channels = 8;
+    j.src = src;
+    j.surf_notch = 0;
+    j.rk3576 = true;
+    j.rk_data_format = d.data_format & ~0x1c000000u;
+    j.rk_channel_cfg = 0x0f00;
+    j.rk_bs_cfg = 0x53;
+    j.rk_4044 = 2;
+    j.rk_bs_ow = 0x00120000;
+    j.rk_bn_cfg = 0x903;
+    j.rk_ew_cfg = 0x010041c1;
+    j.rk_relu = false;
+    j.rk_40b8 = 0;
+    j.rk_40c0 = 0x04440100;
+    j.rk_40c8 = out_atoms;
+    j.rk_40cc = 0;
+    j.rk_40d0 = 0x0040ffff;
+    j.rk_4024 = mode;
+    j.rk_table = 0;
+    j.rk_brdma = 0;
+    j.rk_erdma = 1;
+    j.rk_rdma_mode = d.rdma_mode & ~0x7800u;
+    j.rk_rdma_channels = 0;
+    std::vector<uint64_t> w;
+    emitDpuJob(w, j);
+    return dpuTask(std::move(w));
+  }
+
+  TaskCommands rkEwMaxTask(uint32_t src, uint32_t opbase, uint32_t dst, unsigned M) const {
+    DpuJob j;
+    j.rk3576 = true;
+    j.dst = dst;
+    j.dst_surf_stride = M;
+    j.width = M;
+    j.height = 1;
+    j.channels = 8;
+    j.orig_channels = 8;
+    j.surface_add = M;
+    j.rdma_width = M;
+    j.rdma_height = 1;
+    j.rdma_channels = 8;
+    j.src = src;
+    j.erdma = true;
+    j.erdma_size = 2;
+    j.ew_base = opbase;
+    j.ew_surf_stride = M;
+    j.surf_notch = 0;
+    j.feature_mode = 0x1e5;
+    j.offset_pend = 0;
+    j.out_scale = 0x10001;
+    j.out_offset = 0;
+    j.out_shift = 0;
+    j.ew_cvt_offset = 0;
+    j.ew_cvt_scale = 1;
+    j.rk_data_format = 0x40000002;
+    j.rk_channel_cfg = 0x0f00;
+    j.rk_bs_cfg = 0x53;
+    j.rk_4044 = 2;
+    j.rk_bs_ow = 0x00020000;
+    j.rk_bn_cfg = 0x903;
+    j.rk_ew_cfg = 0x0000c0c0;
+    j.rk_relu = false;
+    j.rk_40b8 = 0;
+    j.rk_40c0 = 0x04440000;
+    j.rk_40c8 = 0;
+    j.rk_40cc = 0;
+    j.rk_40d0 = 0x0040ffff;
+    j.rk_4024 = 0;
+    j.rk_table = 0;
+    j.rk_brdma = 0;
+    j.rk_erdma = 0x40000048;
+    j.rk_rdma_mode = 0x00010049;
+    j.rk_rdma_channels = 0;
+    std::vector<uint64_t> w;
+    emitDpuJob(w, j);
+    return dpuTask(std::move(w));
+  }
+
+  std::vector<TaskCommands> rk3576ReduceCommands() const {
+    const unsigned M = unsigned(d.w), G = divUp(unsigned(d.c), 8u);
+    std::vector<TaskCommands> tasks;
+    uint32_t rfinal = ba.addr(a);
+    if (G > 1) {
+      const uint32_t base = ba.addr(a);
+      const size_t sb = size_t(M) * 16;
+      const uint32_t r0 = rkR0->dmaAddr(), r1 = rkR1->dmaAddr();
+      uint32_t cur = r0;
+      bool cur0 = true;
+      tasks.push_back(rkEwMaxTask(base, uint32_t(base + sb), r0, M));
+      for (unsigned g = 2; g < G; ++g) {
+        const uint32_t nxt = cur0 ? r1 : r0;
+        tasks.push_back(rkEwMaxTask(cur, uint32_t(base + size_t(g) * sb), nxt, M));
+        cur = nxt;
+        cur0 = !cur0;
+      }
+      rfinal = cur;
+    }
+    const uint32_t sbase = rkS->dmaAddr();
+    for (unsigned x0 = 0; x0 < M; x0 += 128) {
+      const unsigned P = std::min(128u, M - x0);
+      tasks.push_back(rkReduceTask(uint32_t(rfinal + size_t(x0) * 16),
+                                   uint32_t(sbase + size_t(x0) * 8), P, 0x002b0000u));
+    }
+    const unsigned W2 = divUp(M, 2u);
+    const uint32_t obase = bo.addr(out);
+    for (unsigned x0 = 0; x0 < W2; x0 += 64) {
+      const unsigned P = std::min(64u, W2 - x0);
+      tasks.push_back(rkReduceTask(uint32_t(sbase + size_t(x0) * 16),
+                                   uint32_t(obase + size_t(x0) * 4), P, 0x00290000u));
+    }
+    for (auto& t : tasks) {
+      t.core = 0;
+      t.fence = true;  // each task reads what the one before wrote: one submission each
+    }
+    return tasks;
+  }
 
   unsigned inAtom() const { return d.int8_in ? 16u : 8u; }   // channels per 16-byte atom
   unsigned outAtom() const { return d.int8_out ? 16u : 8u; }
@@ -470,6 +841,7 @@ struct DpuOp::Impl {
   /// two pixels early): the tasks start at multiples of 128 pixels.
   std::vector<TaskCommands> reduceCommands() const {
     if (d.h != 1) fail("DpuOp: a reduction over one row of pixels");
+    if (rkReduce()) return rk3576ReduceCommands();
     const unsigned W = unsigned(d.w), c8 = divUp(unsigned(d.c), 8u) * 8, n = divUp(W, 128u);
     std::vector<TaskCommands> tasks;
     for (unsigned k = 0; k < n; ++k) {
@@ -496,17 +868,242 @@ struct DpuOp::Impl {
       j.rdma_channels = c8;
       j.src = ba.addr(a) + x0 * 16;
       j.surf_notch = (W - P) * 16;
+      if (dev.isRk3576()) {
+        j.rk3576 = true;
+        j.rk_data_format = d.data_format & ~0x1c000000u;  // IN_PRECISION field (bits 26..28)
+        j.rk_channel_cfg = 0x0f00;
+        j.rk_bs_cfg = 0x53;
+        j.rk_4044 = 2;
+        j.rk_bs_ow = 0x00120000;
+        j.rk_bn_cfg = 0x903;
+        j.rk_ew_cfg = 0x010041c1;
+        j.rk_relu = false;
+        j.rk_40b8 = 0;
+        j.rk_40c0 = 0x04440100;
+        j.rk_40c8 = (P + 7) / 8;
+        j.rk_40cc = 0;
+        j.rk_40d0 = 0x0040ffff;
+        j.rk_4024 = 0x00250000u;  // minmax=7 encoding observed for the vendor reduce
+        j.rk_table = 0;
+        j.rk_brdma = 0;
+        j.rk_erdma = 1;
+        j.rk_rdma_mode = d.rdma_mode & ~0x7800u;
+        j.rk_rdma_channels = 0;
+        if (j.dst_surf_stride == 0) j.dst_surf_stride = (P + 7) / 8;
+      }
       std::vector<uint64_t> w;
       emitDpuJob(w, j);
       tasks.push_back(dpuTask(std::move(w)));
-      tasks.back().core = core == kAllCores ? int(k % 3) : 0;
+      tasks.back().core = core == kAllCores ? int(k % unsigned(dev.coreCount())) : 0;
+    }
+    return tasks;
+  }
+
+  void buildRkTables() {
+    if (!dev.isRk3576() || d.reduce) return;
+    const bool bnPc = bool(pc) || d.bn_mul_operand;
+    if (bnPc) return;
+    const uint32_t prec = d.data_format & 7u;  // 0 int8, 1 int16, 2 fp16, 3 bf16
+    const bool isFloat = (prec == 2 || prec == 3);
+    const bool bsBypass = (d.bs_cfg & 1u) != 0;
+    const bool bsAlu = !bsBypass && !(d.bs_cfg & 0x2u);
+    const bool bsMul = !bsBypass && !(d.bs_cfg & 0x10u);
+    const bool bnBypass = (d.bn_cfg & 1u) != 0;
+    const bool bnAlu = !bnBypass && !(d.bn_cfg & 0x2u);
+    const bool bnMul = !bnBypass && !(d.bn_cfg & 0x10u);
+    const bool scalar = bsAlu || bsMul || bnAlu || bnMul;
+    rkBnScalar = scalar;
+    if (!scalar) return;
+    uint16_t mulOp = prec == 2 ? 0x3c00u : (prec == 3 ? 0x3f80u : 0x0001u);
+    uint8_t shift = 0;
+    bool mulSet = false;
+    if (bsMul) { mulOp = uint16_t(d.bs_mul >> 16); shift = uint8_t((d.bs_mul >> 8) & 0x3fu); mulSet = true; }
+    if (bnMul) { mulOp = uint16_t(d.bn_mul >> 16); shift = uint8_t((d.bn_mul >> 8) & 0x3fu); mulSet = true; }
+    uint32_t aluBits = 0;
+    if (isFloat) {
+      auto bitsToF = [](uint32_t b) { float f; std::memcpy(&f, &b, 4); return f; };
+      auto fToBits = [](float f) { uint32_t b; std::memcpy(&b, &f, 4); return b; };
+      const double abs_ = bsAlu ? double(bitsToF(d.bs_alu)) : 0.0;
+      const double abn = bnAlu ? double(bitsToF(d.bn_alu)) : 0.0;
+      double A;
+      if (!mulSet) {
+        A = -(abs_ + abn);
+      } else {
+        double m;
+        if (prec == 2) m = double(fromHalf(mulOp));
+        else { uint32_t u = uint32_t(mulOp) << 16; float f; std::memcpy(&f, &u, 4); m = double(f); }
+        const double scale = std::ldexp(1.0, shift);
+        A = -abs_ - (abn * (shift == 0 ? 1.0 : scale) / m);
+      }
+      aluBits = fToBits(float(A));
+    } else {
+      const int64_t abs_ = bsAlu ? int64_t(int32_t(d.bs_alu)) : 0;
+      const int64_t abn = bnAlu ? int64_t(int32_t(d.bn_alu)) : 0;
+      int64_t A;
+      if (!mulSet) {
+        A = -(abs_ + abn);
+      } else {
+        int64_t m = int64_t(int16_t(mulOp));
+        if (m == 0) m = 1;
+        const int64_t num = abn * (int64_t(1) << shift);
+        A = -abs_ - (num / m);
+      }
+      aluBits = uint32_t(int32_t(A));
+    }
+    rkBnTab = detail::constAlloc(dev, 256, this->mask);
+    uint8_t* t = rkBnTab.as<uint8_t>();
+    std::memset(t, 0, 256);
+    std::memcpy(t + 0x00, &aluBits, 4);
+    std::memcpy(t + 0x10, &aluBits, 4);
+    std::memcpy(t + 0x20, &mulOp, 2);
+    const uint16_t sw = uint16_t((shift << 8) | shift);
+    std::memcpy(t + 0x30, &sw, 2);
+    rkBnTab.syncToDevice();
+    rkBnAddr = rkBnTab.dmaAddr();
+  }
+
+  std::vector<TaskCommands> rk3576Commands() const {
+    const unsigned parts = core == kAllCores ? dev.coreCount() : 1, H = unsigned(d.h);
+    std::vector<TaskCommands> tasks;
+    const bool i8inConv = d.int8_in && !d.int8_out;
+    const bool i8outConv = d.int8_out && !d.int8_in;
+    // Conversions work one 16-channel group per task: fp16 -> int8 turns its
+    // two fp16 surfaces into one int8 surface; int8 -> fp16 turns its two
+    // padded int8 surfaces into two fp16 ones (one task per group avoids the
+    // wide multi-surface hangs measured at large planes).
+    const unsigned convChunks = (i8inConv || i8outConv) ? divUp(unsigned(d.c), 16u) : 1u;
+    for (unsigned p = 0; p < parts; ++p) {
+      const unsigned r0 = H * p / parts, r1 = H * (p + 1) / parts;
+      if (r1 == r0) continue;
+      const unsigned ca = std::max(inAtom(), outAtom());
+      const unsigned c8 = divUp(unsigned(d.c), ca) * ca, plane = unsigned(d.w * d.h);
+      const uint32_t skip = r0 * unsigned(d.w) * 16;
+      const size_t surfBytes = size_t(plane) * 16;
+      for (unsigned g = 0; g < convChunks; ++g) {
+      DpuJob j;
+      j.rk3576 = true;
+      j.feature_mode = d.feature_mode;
+      j.data_format = d.data_format;
+      j.rk_data_format = d.data_format & ~0x1c000000u;
+      j.offset_pend = 0;
+      j.dst = bo.addr(out) + skip;
+      j.dst_surf_stride = plane;
+      j.width = unsigned(d.w);
+      j.height = r1 - r0;
+      j.channels = c8;
+      j.orig_channels = unsigned(d.c);
+      j.rdma_width = unsigned(d.w);
+      j.rdma_height = r1 - r0;
+      j.rdma_channels = c8;
+      j.src = ba.addr(a) + skip;
+      j.ew_base = d.operand ? bb.addr(b) + (d.packed_operand ? r0 * unsigned(d.w) * 2 : skip) : 0;
+      j.ew_surf_stride = d.operand ? (d.packed_operand ? 0 : plane) : 0;
+      j.erdma = d.operand || i8outConv;
+      j.surf_notch = (unsigned(d.h) - (r1 - r0)) * unsigned(d.w) * 16;
+      if (i8inConv) {
+        // 16 input channels in the dense [C/16][H][W][16] layout: the RDMA
+        // channel field 16 (channels - 1) reads the two halves itself and
+        // the task writes exactly its two fp16 output surfaces.
+        j.channels = 16;
+        j.orig_channels = 16;
+        j.rdma_channels = 16;
+        j.rk_rdma_channels = 0;
+        j.src = ba.addr(a) + skip + size_t(g) * surfBytes;
+        j.dst = bo.addr(out) + skip + 2 * size_t(g) * surfBytes;
+      } else if (i8outConv) {
+        j.channels = 16;
+        j.orig_channels = 16;
+        j.rdma_channels = 16;
+        j.src = ba.addr(a) + skip + 2 * size_t(g) * surfBytes;
+        j.dst = bo.addr(out) + skip + size_t(g) * surfBytes;
+        j.surf_notch += plane * 16;
+        j.erdma = true;
+        j.ew_base = j.src + surfBytes;
+        j.ew_surf_stride = 2 * plane;
+      }
+      j.rk_channel_cfg = i8inConv ? 0x0710u : 0x0f00u;
+      j.rk_bn_cfg = 0x903;
+      j.rk_relu = false;
+      j.rk_40b8 = 0;
+      j.rk_40c0 = 0x04440000u;
+      j.rk_40c8 = 0;
+      j.rk_40cc = 0;
+      j.rk_40d0 = 0x0040ffffu;
+      j.rk_4024 = 0;
+      // Precisions: codes 0 int8, 1 int16, 2 fp16, 3 bf16
+      const uint32_t inP = (d.data_format >> 26) & 7u;
+      // EW stage translation (RK3588 EW_CFG fields -> RK3576 encoding)
+      const uint32_t ew = d.ew_cfg;
+      const bool ew_bypass = (ew & 0x1u) != 0 || (ew & 0x2u) != 0;
+      uint32_t rk_ew = 0x010041c1u;
+      if (!ew_bypass) {
+        if (ew & 0x4u)
+          rk_ew = inP == 0 ? 0x810f4094u : 0x010f4194u;
+        else {
+          const uint32_t algo = (ew >> 16) & 0xfu;
+          if (algo == 2u) rk_ew = inP == 0 ? 0x8002c0c0u : 0x0002c0c0u;
+          else if (algo == 4u) rk_ew = inP == 0 ? 0x8004c0c0u : 0x0004c0c0u;
+          else if (algo == 1u) rk_ew = inP == 0 ? 0x8001c0c0u : 0x0001c0c0u;
+          else rk_ew = inP == 0 ? 0x8000c0c0u : 0x0000c0c0u;
+        }
+      }
+      j.rk_ew_cfg = rk_ew;
+      j.rk_relu = ew_bypass ? false : ((ew & 0x200u) == 0u);
+      j.rk_4044 = 2u;
+      uint32_t default_ow = 0x20000u;
+      if (d.int8_in && !d.int8_out)
+        default_ow = 0x00021011u | (((divUp(unsigned(d.c), 8u) & 1u) == 0u) ? 0x100u : 0u);
+      j.rk_bs_ow = default_ow;
+      // BS stage: bypassed on RK3576 (its scalar BS ops are folded into BN)
+      j.rk_bs_cfg = 0x53u;
+      j.rk_table = 0u;
+      j.rk_brdma = 0u;
+      j.rk_bias = 0u;
+      // BN stage: scalar ALU/MUL via table (cfg 0x40, NRDMA mask 0x1a)
+      const bool bnPc = bool(pc) || d.bn_mul_operand;
+      if (bnPc) {
+        j.rk_bn_cfg = 0xa02u;
+        j.rk_nrdma = 0x400u;
+        static const std::unique_ptr<Buffer> none;
+        j.rk_bn_pc = d.bn_mul_operand ? bc.addr(none) : pc.dmaAddr();
+        j.rk_bn_table = 0;
+      } else if (rkBnScalar) {
+        j.rk_bn_cfg = 0x40u;
+        j.rk_nrdma = 0x1au;
+        j.rk_bn_pc = 0;
+        j.rk_bn_table = rkBnAddr;
+      } else {
+        j.rk_bn_cfg = 0x903u;
+        j.rk_nrdma = 0u;
+        j.rk_bn_pc = 0;
+        j.rk_bn_table = 0;
+      }
+      // EW converter / output converter
+      j.ew_cvt_offset = 0;
+      j.ew_cvt_scale = 1;
+      j.out_offset = d.out_offset;
+      j.out_scale = d.out_scale;
+      j.out_shift = d.out_shift;
+      // RDMA
+      j.rk_erdma = j.erdma ? 0x40000048u : 1u;
+      uint32_t default_rdm = d.rdma_mode & ~0x7800u;
+      if (d.int8_in && !d.int8_out) default_rdm |= 8u;  // signed int8 input
+      j.rk_rdma_mode = default_rdm;
+      j.rk_40c0 = 0x04440000u;
+      j.rk_4024 = 0;
+      std::vector<uint64_t> w;
+      emitDpuJob(w, j);
+      tasks.push_back(dpuTask(std::move(w)));
+      tasks.back().core = int(p);
+      }
     }
     return tasks;
   }
 
   std::vector<TaskCommands> commands() const {
     if (d.reduce) return reduceCommands();
-    const unsigned parts = core == kAllCores ? 3 : 1, H = unsigned(d.h);
+    if (dev.isRk3576()) return rk3576Commands();
+    const unsigned parts = core == kAllCores ? dev.coreCount() : 1, H = unsigned(d.h);
     std::vector<TaskCommands> tasks;
     for (unsigned p = 0; p < parts; ++p) {
       const unsigned r0 = H * p / parts, r1 = H * (p + 1) / parts;
@@ -581,7 +1178,7 @@ struct DpuOp::Impl {
   bool dirty = true;  // the own chain, built at the next run (in a Model it is never used)
   void compile() { dirty = true; }
   void build() {
-    chain = chainFor(dev, core, commands());
+    chains = chainsFor(dev, core, commands());
     dirty = false;
   }
 };
@@ -589,10 +1186,12 @@ struct DpuOp::Impl {
 DpuOp::DpuOp(const Device& dev, const DpuOpDesc& desc, int core) : p_(std::make_unique<Impl>(dev)) {
   Impl& p = *p_;
   p.d = desc;
-  if (core < 0 || core > kAllCores) fail("core must be 0, 1, 2 or kAllCores");
+  if (core < 0 || (core != kAllCores && core >= dev.coreCount()))
+    fail("core must be 0 .. " + std::to_string(dev.coreCount() - 1) + " or kAllCores");
   p.core = core;
-  p.mask = coreMaskOf(core);
+  p.mask = coreMaskOf(core, dev);
   if (desc.h <= 0 || desc.w <= 0 || desc.c <= 0) fail("empty shape");
+  if (desc.reduce && desc.h == 1 && desc.w > 0 && desc.c > 0) p.allocRkReduceScratch();
   if (!desc.bn_mul_pc.empty()) {
     if (desc.bn_mul_pc.size() != size_t(desc.c) || desc.int8_in || desc.int8_out || desc.reduce)
       fail("DpuOp: a per-channel multiply needs one value per channel, 16-bit tensors");
@@ -602,6 +1201,7 @@ DpuOp::DpuOp(const Device& dev, const DpuOpDesc& desc, int core) : p_(std::make_
     for (size_t k = 0; k < n; ++k) v[k] = k < desc.bn_mul_pc.size() ? toHalf(desc.bn_mul_pc[k]) : 0;
     p.pc.syncToDevice();
   }
+  p.buildRkTables();
   p.compile();
 }
 DpuOp::~DpuOp() = default;
@@ -634,7 +1234,13 @@ void DpuOp::run() {
   if (!p.ba.buf || (p.d.operand && !p.bb.buf) || (p.d.bn_mul_operand && !p.bc.buf) || !p.bo.buf)
     fail("DpuOp: bind its tensors before running it");
   if (p.dirty) p.build();
-  p.last_us = runTimed(p.dev, p.chain, p.core);
+  if (p.chains.size() == 1) {
+    p.last_us = runTimed(p.dev, p.chains[0], p.core);
+  } else {
+    const auto t0 = std::chrono::steady_clock::now();
+    for (const detail::Chain& c : p.chains) detail::runChain(p.dev, c, p.core);
+    p.last_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+  }
   p.bo.buf->syncFromDevice();
 }
 size_t DpuOp::tensorBytes() const { return p_->bytes(); }
@@ -652,6 +1258,8 @@ struct Upsample::Impl {
   uint32_t mask = 1;
   std::unique_ptr<Buffer> in, out;
   Binding bi, bo;
+  mutable std::unique_ptr<Conv2d> warm;
+  mutable std::vector<TaskCommands> warmCmds;
   detail::Chain chain;
   double last_us = 0;
   explicit Impl(const Device& dv) : dev(dv) {}
@@ -688,11 +1296,59 @@ struct Upsample::Impl {
       j.src_dma_cfg = DPU_RDMA_RDMA_SRC_DMA_CFG_UNPOOLING_EN(1) | DPU_RDMA_RDMA_SRC_DMA_CFG_KERNEL_STRIDE_HEIGHT(1) |
                       DPU_RDMA_RDMA_SRC_DMA_CFG_KERNEL_STRIDE_WIDTH(1) | DPU_RDMA_RDMA_SRC_DMA_CFG_KERNEL_HEIGHT(1) |
                       DPU_RDMA_RDMA_SRC_DMA_CFG_KERNEL_WIDTH(1);
+      if (dev.isRk3576()) {
+        j.rk3576 = true;
+        j.rk_data_format = 0;
+        j.rk_channel_cfg = 0x0700;
+        j.rk_bs_cfg = 0x53;
+        j.rk_4044 = 2;
+        j.rk_bs_ow = 0x00020111;
+        j.rk_bn_cfg = 0x903;
+        j.rk_ew_cfg = 0x010041c1;
+        j.rk_relu = false;
+        j.rk_40b8 = OW;
+        j.rk_40c0 = 0x04440000;
+        j.rk_40c8 = j.rk_40cc = 0;
+        j.rk_40d0 = 0x0040ffff;
+        j.rk_table = 0;
+        j.rk_brdma = 0;
+        j.rk_erdma = 1;
+        j.rk_rdma_mode = 0x00020009;
+        j.rk_rdma_channels = 4;
+        j.out_offset = 0;
+        j.out_scale = 0x10001;
+        j.out_shift = 0;
+        j.ew_cvt_offset = 0;
+        j.ew_cvt_scale = 1;
+      }
       std::vector<uint64_t> w;
       emitDpuJob(w, j);
       tasks.push_back(dpuTask(std::move(w)));
       // On all cores, the surfaces in three contiguous groups.
-      if (core == kAllCores) tasks.back().core = int(s * 3 / surfaces());
+      if (core == kAllCores) tasks.back().core = int(s * unsigned(dev.coreCount()) / surfaces());
+    }
+    // RK3576: a conv task following an int16 DPU-only task writes the tail
+    // bytes of each output surface wrong (and the first conv task after it
+    // absorbs/clears that state). A tiny dummy conv after the real tasks
+    // absorbs it so the next layer's convolution is exact.
+    if (dev.isRk3576()) {
+      if (!warm) {
+        Conv2dDesc wd;
+        wd.in_h = 2;
+        wd.in_w = 16;
+        wd.in_c = 16;
+        wd.out_c = 16;
+        wd.kernel_h = wd.kernel_w = 1;
+        wd.stride = 1;
+        wd.input = {1.0f, 128};
+        wd.weight = {1.0f, 128};
+        wd.output = {1.0f, 128};
+        wd.pack_rows = false;
+        const std::vector<uint8_t> ww(16 * 16, 128);
+        warm = std::make_unique<Conv2d>(dev, wd, ww.data(), nullptr, core);
+        warmCmds = warm->commands();
+      }
+      for (const TaskCommands& t : warmCmds) tasks.push_back(t);
     }
     return tasks;
   }
@@ -708,9 +1364,10 @@ struct Upsample::Impl {
 Upsample::Upsample(const Device& dev, const UpsampleDesc& desc, int core) : p_(std::make_unique<Impl>(dev)) {
   Impl& p = *p_;
   p.d = desc;
-  if (core < 0 || core > kAllCores) fail("core must be 0, 1, 2 or kAllCores");
+  if (core < 0 || (core != kAllCores && core >= dev.coreCount()))
+    fail("core must be 0 .. " + std::to_string(dev.coreCount() - 1) + " or kAllCores");
   p.core = core;
-  p.mask = coreMaskOf(core);
+  p.mask = coreMaskOf(core, dev);
   if (desc.h <= 0 || desc.w <= 0 || desc.c <= 0) fail("empty shape");
   p.compile();
 }

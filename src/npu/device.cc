@@ -4,6 +4,8 @@
 #include "../core/soc.h"
 
 #include <fcntl.h>
+#include <cstdio>
+#include <cstdlib>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -81,6 +83,22 @@ std::string drmDriverName(int fd) {
   return std::string(name, std::min(v.name_len, sizeof(name) - 1));
 }
 
+bool detectRk3576() {
+  const char* paths[] = {"/proc/device-tree/compatible", "/sys/firmware/devicetree/base/compatible"};
+  for (const char* path : paths) {
+    FILE* f = std::fopen(path, "rb");
+    if (!f) continue;
+    char buf[512];
+    const size_t n = std::fread(buf, 1, sizeof(buf) - 1, f);
+    std::fclose(f);
+    buf[n] = 0;
+    for (size_t i = 0; i + 6 <= n; ++i)
+      if (std::memcmp(buf + i, "rk3576", 6) == 0) return true;
+    return false;
+  }
+  return false;
+}
+
 }  // namespace
 
 namespace regs {
@@ -132,6 +150,7 @@ Device Device::open(const std::string& path, int domain) {
     }
     d.domain_ = domain;
     d.fd_->domain = domain;
+    d.rk3576_ = detectRk3576();
     return d;
   }
   throw Error(-1,
@@ -149,11 +168,18 @@ uint32_t Device::action(uint32_t act, uint32_t value) const {
 
 int64_t Device::submit(const Buffer& tasks, uint32_t task_count, uint32_t core_mask,
                        uint32_t timeout_ms) const {
+  return submitRange(tasks, 0, task_count, core_mask, timeout_ms);
+}
+
+int64_t Device::submitRange(const Buffer& tasks, uint32_t task_start, uint32_t task_count,
+                            uint32_t core_mask, uint32_t timeout_ms) const {
   if (task_count == 0) throw Error(-1, "RCDL npu: submit with no tasks");
-  if (core_mask != 1 && core_mask != 2 && core_mask != 4)
+  const int ncores = coreCount();
+  const uint32_t all_bits = (1u << unsigned(ncores)) - 1u;
+  if (core_mask == 0 || (core_mask & (core_mask - 1u)) != 0 || (core_mask & ~all_bits) != 0)
     throw Error(-1, "RCDL npu: submit runs on one core (mask 1, 2 or 4)");
-  if (tasks.size() < task_count * sizeof(abi::Task))
-    throw Error(-1, "RCDL npu: task buffer smaller than task_count descriptors");
+  if (tasks.size() < (size_t(task_start) + task_count) * sizeof(abi::Task))
+    throw Error(-1, "RCDL npu: task buffer smaller than task_start + task_count descriptors");
   if (!(tasks.flags() & Buffer::kKernelMapping))  // (the driver reads it through that mapping, unchecked)
     throw Error(-1, "RCDL npu: a task buffer needs Buffer::kKernelMapping");
 
@@ -167,15 +193,16 @@ int64_t Device::submit(const Buffer& tasks, uint32_t task_count, uint32_t core_m
   // run noise (median 0.3% on YOLOv8n, 0.7% on ResNet18, NPU at 1 GHz).
   s.flags = abi::kJobPc;
   s.timeout = timeout_ms;
-  s.task_start = 0;
+  s.task_start = task_start;
   s.task_number = task_count;
   s.task_obj_addr = tasks.objAddr();
   s.core_mask = core_mask;
   s.fence_fd = -1;
   s.iommu_domain_id = uint32_t(domain_);
-  // One core runs everything: its slot is its own index (0, 1 or 2).
-  const int core = core_mask == 1 ? 0 : core_mask == 2 ? 1 : 2;
-  s.subcore_task[core] = {0, task_count};
+  // One core runs everything: its slot is its own index (0 or 1 on RK3576).
+  int core = 0;
+  while ((1u << unsigned(core)) != core_mask) ++core;
+  s.subcore_task[core] = {task_start, task_count};
   if (xioctl(fd(), abi::kIoctlSubmit, &s) < 0) {
     const int e = errno;
     std::ostringstream os;
@@ -189,8 +216,9 @@ int64_t Device::submit(const Buffer& tasks, uint32_t task_count, uint32_t core_m
 
 int64_t Device::submitAllCores(const Buffer& tasks, const uint32_t starts[3], const uint32_t counts[3], bool wait,
                                uint32_t timeout_ms) const {
+  const int ncores = coreCount();
   uint32_t total = 0;
-  for (int c = 0; c < 3; ++c) {
+  for (int c = 0; c < ncores; ++c) {
     if (counts[c] == 0) throw Error(-1, "RCDL npu: every core of an all-core job needs a task");
     if (tasks.size() < (size_t(starts[c]) + counts[c]) * sizeof(abi::Task))
       throw Error(-1, "RCDL npu: task buffer smaller than the descriptors a core runs");
@@ -208,16 +236,19 @@ int64_t Device::submitAllCores(const Buffer& tasks, const uint32_t starts[3], co
   s.task_start = 0;
   s.task_number = total;
   s.task_obj_addr = tasks.objAddr();
-  s.core_mask = 7;
+  s.core_mask = coreCount() == 2 ? 3u : 7u;
   s.fence_fd = -1;
   s.iommu_domain_id = uint32_t(domain_);
-  // With all three cores the driver reads slots 2, 3 and 4.
-  for (int c = 0; c < 3; ++c) s.subcore_task[2 + c] = {starts[c], counts[c]};
+  // With three cores (RK3588) the driver reads slots 2, 3 and 4; with two
+  // (RK3576) slots 0 and 1.
+  for (int c = 0; c < ncores; ++c)
+    s.subcore_task[(ncores == 3 ? 2 : 0) + c] = {starts[c], counts[c]};
   if (xioctl(fd(), abi::kIoctlSubmit, &s) < 0) {
     const int e = errno;
     std::ostringstream os;
-    os << "RCDL npu: all-core submit of " << counts[0] << "+" << counts[1] << "+" << counts[2]
-       << " task(s) failed: " << std::strerror(e) << " (errno " << e << ")";
+    os << "RCDL npu: all-core submit of " << counts[0] << "+" << counts[1]
+       << (ncores == 3 ? "+" + std::to_string(counts[2]) : std::string()) << " task(s) failed: "
+       << std::strerror(e) << " (errno " << e << ")";
     throw Error(-e, os.str());
   }
   return wait ? s.hw_elapse_time : 0;
@@ -283,7 +314,7 @@ Buffer Buffer::small(const Device& dev, size_t size, uint32_t core_mask) {
   std::lock_guard<std::mutex> lock(dev.fd_->small_mutex);
   std::shared_ptr<Buffer> block = dev.fd_->small_block.lock();
   if (!block || dev.fd_->small_used + bytes > block->size()) {
-    block = std::make_shared<Buffer>(dev, kSmallBlock, kCacheable, 7u);
+    block = std::make_shared<Buffer>(dev, kSmallBlock, kCacheable, dev.isRk3576() ? 3u : 7u);
     dev.fd_->small_block = block;
     dev.fd_->small_used = 0;
   }

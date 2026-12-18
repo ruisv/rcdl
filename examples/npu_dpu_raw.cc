@@ -52,8 +52,8 @@ int main(int argc, char** argv) {
   }
   try {
     Device dev = Device::open();
-    Buffer in(dev, in_bytes + 4096, Buffer::kCacheable, coreMaskOf(core));
-    Buffer out(dev, out_bytes + 4096, Buffer::kCacheable, coreMaskOf(core));
+    Buffer in(dev, in_bytes + 4096, Buffer::kCacheable, coreMaskOf(core, dev));
+    Buffer out(dev, out_bytes + 4096, Buffer::kCacheable, coreMaskOf(core, dev));
     if (fill8)
       for (size_t k = 0; k < in_bytes; ++k) in.as<uint8_t>()[k] = uint8_t(k);
     else

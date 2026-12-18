@@ -57,7 +57,7 @@ struct T {  // a 16-bit tensor [C/8][1][M][8]
   Buffer buf;
   int c, m;
   T(const Device& dev, int c_, int m_, int core)
-      : buf(dev, size_t((c_ + 7) / 8) * 16 * m_ + 4096, Buffer::kCacheable, coreMaskOf(core)), c(c_), m(m_) {}
+      : buf(dev, size_t((c_ + 7) / 8) * 16 * m_ + 4096, Buffer::kCacheable, coreMaskOf(core, dev)), c(c_), m(m_) {}
   uint16_t* p() { return buf.as<uint16_t>(); }
   uint16_t& at(int ch, int k) { return p()[(size_t(ch / 8) * m + k) * 8 + ch % 8]; }
 };
@@ -108,8 +108,8 @@ int runCase(const Device& dev, const Case& cs, int core, bool wide) {
   Conv2d cv = wide ? conv(K, 8, 1.f, true, std::vector<float>(8, float(K) * eps), false, false)
                    : conv(K, 8, float(sc / K), false, std::vector<float>(8, float(eps * sc)), false, false);
   Conv2d cout = conv(1, K, float(wide ? std::sqrt(double(K)) : std::sqrt(sc)), false, {}, true, true);
-  Buffer NM(dev, cmean.outputBytes() + 4096, Buffer::kCacheable, coreMaskOf(core));
-  Buffer V(dev, cv.outputBytes() + 4096, Buffer::kCacheable, coreMaskOf(core));
+  Buffer NM(dev, cmean.outputBytes() + 4096, Buffer::kCacheable, coreMaskOf(core, dev));
+  Buffer V(dev, cv.outputBytes() + 4096, Buffer::kCacheable, coreMaskOf(core, dev));
   T Y0(dev, 8, M, core), Y1(dev, 8, M, core), Y2(dev, 8, M, core), Y(dev, 8, M, core), T1(dev, 8, M, core),
       T2(dev, 8, M, core);
   T* ys[4] = {&Y0, &Y1, &Y2, &Y};

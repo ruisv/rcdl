@@ -123,6 +123,7 @@ struct Pool2d::Impl {
         j.out_addr = outAddr() + s0 * OH * OW * kAtom + o0 * kAtom;
         j.src_line_px = W;
         j.dst_line_px = OW;
+        j.rk3576 = dev.isRk3576();
         detail::emitPpu(r, j);
         // PC tail; op_en for the PPU and its RDMA (0x60, as the vendor runtime).
         auto raw = [&](uint32_t target, uint32_t reg, uint32_t value) {
@@ -163,10 +164,11 @@ Pool2d::Pool2d(const Device& dev, const Pool2dDesc& desc, int core) : p_(std::ma
   Impl& p = *p_;
   p.d = desc;
   const Pool2dDesc& d = p.d;
-  if (core < 0 || core > kAllCores) fail("core must be 0, 1, 2 or kAllCores");
+  if (core < 0 || (core != kAllCores && core >= dev.coreCount()))
+    fail("core must be 0 .. " + std::to_string(dev.coreCount() - 1) + " or kAllCores");
   p.core = core;
-  p.core_mask = coreMaskOf(core);
-  p.parts = core == kAllCores ? 3 : 1;
+  p.core_mask = coreMaskOf(core, dev);
+  p.parts = core == kAllCores ? unsigned(dev.coreCount()) : 1u;
   if (d.in_h <= 0 || d.in_w <= 0 || d.channels <= 0) fail("empty shape");
   if (d.kernel_h < 1 || d.kernel_h > 16 || d.kernel_w < 1 || d.kernel_w > 16)
     fail("kernel must be 1..16");
