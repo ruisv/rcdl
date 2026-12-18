@@ -40,6 +40,16 @@
 #include <sstream>
 #include <thread>
 
+#if defined(__ANDROID__)
+// RCDL-Android: bionic has no pthread_{get,set}affinity_np; on bionic pthread_t is the tid.
+static inline int pthread_getaffinity_np(pthread_t th, size_t sz, cpu_set_t* set) {
+  return sched_getaffinity(static_cast<pid_t>(th), sz, set);
+}
+static inline int pthread_setaffinity_np(pthread_t th, size_t sz, const cpu_set_t* set) {
+  return sched_setaffinity(static_cast<pid_t>(th), sz, set);
+}
+#endif
+
 #include "json.h"
 #include "link.h"
 #include "rcdl/core/status.h"
