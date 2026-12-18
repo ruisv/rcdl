@@ -118,6 +118,8 @@ struct Network::Impl {
 Network::Network(const Device& dev, const std::string& path, int core, bool fuse, bool pack_rows)
     : p_(std::make_unique<Impl>(dev)) {
   Impl& p = *p_;
+  if (core < 0 || (core != kAllCores && core >= dev.coreCount()))
+    fail("core must be 0 .. " + std::to_string(dev.coreCount() - 1) + " or kAllCores");
   p.core = core;
   std::ifstream f(path, std::ios::binary);
   if (!f) fail("cannot open " + path);
@@ -333,7 +335,7 @@ Network::Network(const Device& dev, const std::string& path, int core, bool fuse
     size_t& rb = root_bytes[size_t(p.tensors[t].root)];
     rb = std::max(rb, reach);
   }
-  const uint32_t mask = coreMaskOf(core);
+  const uint32_t mask = coreMaskOf(core, dev);
   p.buffers.resize(n_tensors);
   for (uint32_t t = 0; t < n_tensors; ++t) {
     if (p.tensors[t].root != int(t)) continue;

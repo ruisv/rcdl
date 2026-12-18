@@ -53,8 +53,8 @@ bool toHalfCase(const Device& dev, int C, int H, int W, int core, int zp) {
   d.bs_cfg = 0x20050;  // ALU add (an int32 operand), the multiplier bypassed
   d.bs_alu = uint32_t(int32_t(128 - zp));
   DpuOp op(dev, d, core);
-  Buffer in(dev, op.tensorBytes() + 4096, Buffer::kCacheable, coreMaskOf(core));
-  Buffer out(dev, op.outputBytes() + 4096, Buffer::kCacheable, coreMaskOf(core));
+  Buffer in(dev, op.tensorBytes() + 4096, Buffer::kCacheable, coreMaskOf(core, dev));
+  Buffer out(dev, op.outputBytes() + 4096, Buffer::kCacheable, coreMaskOf(core, dev));
   std::mt19937 rng(C + H * W);
   std::uniform_int_distribution<int> u8(0, 255);
   const size_t HW = size_t(H) * W;
@@ -90,8 +90,8 @@ bool toInt8Case(const Device& dev, int C, int H, int W, int core) {
   d.bn_cfg = 0x20050;           // ALU only: + (zp - 128), an fp32 operand
   d.bn_alu = f32bits(float(zp - 128));
   DpuOp op(dev, d, core);
-  Buffer in(dev, op.tensorBytes() + 4096, Buffer::kCacheable, coreMaskOf(core));
-  Buffer out(dev, op.outputBytes() + 4096, Buffer::kCacheable, coreMaskOf(core));
+  Buffer in(dev, op.tensorBytes() + 4096, Buffer::kCacheable, coreMaskOf(core, dev));
+  Buffer out(dev, op.outputBytes() + 4096, Buffer::kCacheable, coreMaskOf(core, dev));
   std::mt19937 rng(7 + C);
   std::normal_distribution<float> nd(0.f, 3.f);
   const size_t HW = size_t(H) * W;
@@ -135,13 +135,13 @@ bool perChannelCase(const Device& dev, int C, int H, int W, int core, bool bound
   else
     d.bn_mul_pc = m;
   DpuOp op(dev, d, core);
-  Buffer mb(dev, size_t((C + 7) / 8) * 16 + 4096, Buffer::kCacheable, coreMaskOf(core));
+  Buffer mb(dev, size_t((C + 7) / 8) * 16 + 4096, Buffer::kCacheable, coreMaskOf(core, dev));
   for (int c = 0; c < C; ++c) mb.as<uint16_t>()[c] = toHalf(m[size_t(c)]);
   mb.syncToDevice();
   if (bound) op.bindChannelOperand(&mb);
-  Buffer in(dev, op.tensorBytes() + 4096, Buffer::kCacheable, coreMaskOf(core));
-  Buffer e(dev, op.tensorBytes() + 4096, Buffer::kCacheable, coreMaskOf(core));
-  Buffer out(dev, op.outputBytes() + 4096, Buffer::kCacheable, coreMaskOf(core));
+  Buffer in(dev, op.tensorBytes() + 4096, Buffer::kCacheable, coreMaskOf(core, dev));
+  Buffer e(dev, op.tensorBytes() + 4096, Buffer::kCacheable, coreMaskOf(core, dev));
+  Buffer out(dev, op.outputBytes() + 4096, Buffer::kCacheable, coreMaskOf(core, dev));
   const size_t HW = size_t(H) * W;
   uint16_t *xp = in.as<uint16_t>(), *ep = e.as<uint16_t>();
   std::vector<float> want(size_t(C) * HW);
