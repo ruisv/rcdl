@@ -67,7 +67,7 @@ bash Miniforge3-Linux-aarch64.sh -b -p ~/miniforge3 && ~/miniforge3/bin/conda in
 ```
 
 **支持的芯片：**
-- **自研 NPU 栈（`.rnpu`）：** RK3588 / RK3588S，已在两块板子、两种 BSP 内核（6.1.118、6.1.141）上验证。
+- **自研 NPU 栈（`.rnpu`）：** RK3588 / RK3588S，已在两块板子、两种 BSP 内核（6.1.118、6.1.141）上验证；RK3576（双核）已在 Android 14（rknpu 0.9.8）上验证。
 - **官方运行时（`.rknn`）：** RKNPU2 支持的平台都能加载，包括 RK3576、RK356x，**但目前只在 RK3588 / RK3588S 上测试过**；
   在其他芯片上要用为该芯片编译的 `.rknn`（`target_platform` 不同），Hugging Face 上的预编译模型都是 RK3588 版本。
 

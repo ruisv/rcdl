@@ -6,6 +6,9 @@ RCDL 的所有重要变更都记录在这里。格式遵循 [Keep a Changelog](h
 
 ## [Unreleased]
 
+### 新增
+- **自研 NPU 栈（`.rnpu`）支持 RK3576。**运行时自动识别 RK3576（两个 NPU 核、1 MiB CBUF，计算核心寄存器布局与 RK3588 不同）。新增 int8 / fp16 卷积（含像素输入首层、depthwise、反卷积、行/列分区、LUT 与 PReLU）、池化、逐元素运算（Add / Mul / Max）、Upsample、LayerNorm、int8↔fp16 转换与 Softmax，以及双核 all-core 调度；RK3588 路径不变。RK3576（Android 14）板端探针：`npu_conv_probe` 208/208、`npu_cvt_probe` 24/24、`npu_ln_probe` 9/9、`npu_layer_probe` 单核 39/39 / all-core 36/36、`npu_softmax_probe` 5/5、`npu_f16_probe` 91/92（仅 `band_6x6s2_192_128` 每核权重超过 9216 字节上限未支持）。`qwen35.cc` 与 `examples/llm_decode_bench.cc` 的 CPU 线程亲和设置在 Android（bionic）上改用 `sched_getaffinity` / `sched_setaffinity`。
+
 ### 修复
 - **大模型：长上下文之后的生成比 0.10.0 之前慢。**注意力里给一组 16 个 key 打分的内层函数，在 0.10.0 里被三条注意力路径调用（全局、滑窗、d1 的掩码注意力），编译器就不再把它内联：16K 个位置时，每生成一个 token，注意力多花约 8%（固定频率下约 15.3 → 16.6 ms），16K–32K 的上下文整体慢约 2–4%；短上下文不受影响。现在强制内联，速度回到之前的水平，结果逐位不变。
 

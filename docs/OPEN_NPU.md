@@ -2,7 +2,7 @@
 
 [中文](OPEN_NPU.zh.md)
 
-RCDL can run models on the RK3588 NPU **without any Rockchip user-space
+RCDL can run models on the RK3588 / RK3576 NPU **without any Rockchip user-space
 software**: no librknnrt, no rknn-toolkit2, and no Rockchip header to build.
 Its own runtime drives the rknpu kernel driver directly, and its own
 compiler and quantizer turn an ONNX model into an `.rnpu` file. Every model
@@ -46,8 +46,9 @@ in full.
 - **SoC:** RK3588 / RK3588S, through the rknpu DRM driver of the vendor BSP
   kernels (rknpu 0.9.8: the vendor's own build or `kernel/rknpu-rcdl`),
   verified on two boards and two kernels (6.1.118, 6.1.141). One core or all
-  three. RK3576 and RK356x: not verified. Mainline kernels (the `rocket`
-  driver): not supported.
+  three. RK3576 (two cores) is verified on Android 14 (NDK cross-build,
+  rknpu 0.9.8); RK356x: not verified. Mainline kernels (the `rocket` driver):
+  not supported.
 - **Building:** RCDL builds and runs `.rnpu` models without Rockchip's
   `rknn_api.h` (`RCDL_WITH_RKNN` off); the header is needed only for the
   `.rknn` path through librknnrt.
@@ -529,7 +530,7 @@ These are measured on RK3588, and each one has a probe case (see
    for int8, `npu_f16_probe` for fp16, `npu_layer_probe` for pools and
    chains. Probes compare every output against a CPU model of the
    arithmetic and run twice, to catch nondeterminism. Run them on one core
-   and on three.
+   and on all cores (three on an RK3588, two on an RK3576).
 2. If librknnrt runs the same layer, compare its register stream with
    yours. Trace its submissions with an `LD_PRELOAD` shim, then decode them
    with `scripts/npu_regcmd_decode.py`.
@@ -542,17 +543,19 @@ These are measured on RK3588, and each one has a probe case (see
 On the board, with RCDL built:
 
 ```bash
-./build/npu_conv_probe [--core 3]     # int8 convolutions: 158 cases, bit-exact
+./build/npu_conv_probe [--core 3]     # int8 convolutions: 208 cases, bit-exact
 ./build/npu_f16_probe  [--core 3]     # fp16 convolutions (with an addend, transposed), linear layers,
-                                      # lookup tables, add / multiply, pools, upsampling: 61 cases
+                                      # lookup tables, add / multiply / max, pools, upsampling: 92 cases
 ./build/npu_ln_probe   [--core 3]     # LayerNorm on the NPU, stage by stage: both recipes, 9 cases
 ./build/npu_softmax_probe --softmax  # softmax on the NPU, stage by stage: 5 shapes
-./build/npu_cvt_probe  [--core 3]     # int8 <-> fp16 on the DPU, the per-channel multiply: 20 cases
-./build/npu_layer_probe [--core 3]    # pools, chains, fused pools: 35 (37 on three cores)
+./build/npu_cvt_probe  [--core 3]     # int8 <-> fp16 on the DPU, the per-channel multiply: 24 cases
+./build/npu_layer_probe [--core 3]    # pools, chains, fused pools: 39 single-core (41 on all cores of an RK3588; 36 on an RK3576)
 ./build/npu_dpu_raw IN OUT 0xREG=0xVAL ...  # one DPU task, every register given, its input
                                       # filled with element indices: what a setting does to the data
 RCDL_OPEN_NPU=1 PYTHONPATH=build:python python -m pytest tests/
 ```
+
+On RK3576 (Android 14, rknpu 0.9.8, two cores): `npu_conv_probe --iters 0` 208/208, `npu_cvt_probe` 24/24, `npu_ln_probe` 9/9, `npu_layer_probe` 39/39 single-core and 36/36 all-core, `npu_softmax_probe --softmax` 5/5, `npu_f16_probe` 91/92 (only `band_6x6s2_192_128` is unsupported: its per-core weights exceed the 9216-byte limit). `--core 3` means all cores: three on an RK3588, two on an RK3576.
 
 Where a board test depends on one librknnrt build's quantization noise or
 on a librknnrt limitation, it states what holds for any faithful build.

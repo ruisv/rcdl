@@ -8,6 +8,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- **The open NPU backend (`.rnpu`) on RK3576.** The runtime detects an RK3576 automatically (two NPU cores, 1 MiB CBUF, a different compute-core register map). It adds int8 / fp16 convolution (pixel-input first layer, depthwise, transposed, row/column regions, LUT and PReLU), pooling, elementwise ops (Add / Mul / Max), Upsample, LayerNorm, int8↔fp16 conversion and Softmax, plus two-core all-core scheduling; the RK3588 paths are unchanged. Board probes on RK3576 (Android 14): `npu_conv_probe` 208/208, `npu_cvt_probe` 24/24, `npu_ln_probe` 9/9, `npu_layer_probe` 39/39 single-core and 36/36 all-core, `npu_softmax_probe` 5/5, `npu_f16_probe` 91/92 (only `band_6x6s2_192_128` is unsupported: its per-core weights exceed the 9216-byte limit). In `qwen35.cc` and `examples/llm_decode_bench.cc`, CPU thread affinity on Android (bionic) goes through `sched_getaffinity` / `sched_setaffinity`.
+
 ### Fixed
 - **Language models: generating after a long context was slower than before 0.10.0.** The attention's inner function that scores a tile of 16 keys is called from three attention paths since 0.10.0 (global, sliding-window and d1's masked attention), and the compiler stopped inlining it: at 16K positions each generated token spent about 8% longer in attention (about 15.3 → 16.6 ms at pinned clocks), and generating after a 16K–32K context took 2–4% longer overall; short contexts were not affected. It is now always inlined: the speed is back, the results bit for bit the same.
 

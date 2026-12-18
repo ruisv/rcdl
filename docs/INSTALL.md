@@ -7,8 +7,8 @@ drivers, so there is nothing to install on an x86 workstation except an editor.
 
 | | |
 |---|---|
-| SoC | RCDL's own NPU stack (`.rnpu`): RK3588 / RK3588S. Rockchip's runtime (`.rknn`): RK3588 / RK3588S, RK3576, RK356x (the RKNPU2 runtime's platforms), **tested on RK3588 / RK3588S only**; on another SoC, use `.rknn` files compiled for it |
-| OS | Linux, aarch64, glibc ≥ 2.28 |
+| SoC | RCDL's own NPU stack (`.rnpu`): RK3588 / RK3588S, and RK3576 on Android 14 (NDK build, rknpu 0.9.8). Rockchip's runtime (`.rknn`): RK3588 / RK3588S, RK3576, RK356x (the RKNPU2 runtime's platforms), **tested on RK3588 / RK3588S only**; on another SoC, use `.rknn` files compiled for it |
+| OS | Linux, aarch64, glibc ≥ 2.28; the open NPU runtime also builds for Android arm64 (NDK) |
 | Kernel drivers | a Rockchip BSP kernel's RKNPU 0.9.x (a `/dev/dri/renderD*` node; Rockchip's own build or RCDL's [rknpu-rcdl](NPU_DRIVER.md)), RGA (`/dev/rga`), MPP (`/dev/mpp_service`) |
 | NPU runtime | none for `.rnpu` models (RCDL's own); for `.rknn` models, `librknnrt.so` ≥ 2.3.2, in `/usr/lib` on Rockchip's images ([below](#librknnrt)) |
 | dma-heap | `/dev/dma_heap/system` readable and writable by your user |
