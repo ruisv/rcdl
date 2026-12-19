@@ -96,14 +96,23 @@ def _reference():
             for line in out.stdout.splitlines() if line.startswith("DET ")]
 
 
+# The detections, each with its frame's number at the source. The source's frame references
+# (rcdl_msgs/FrameRef on image/rcdl; reading them takes no buffer) number its frames from 1, and
+# the detections carry their frame's header: its stamp says which reference is theirs.
 RECORDER = r"""
 import sys, rclpy
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy
+from rcdl_msgs.msg import FrameRef
 from vision_msgs.msg import Detection2DArray
 rclpy.init()
 n = Node("recorder")
-lines = []
+qos = QoSProfile(depth=500, reliability=ReliabilityPolicy.RELIABLE)
+numbers, lines = {}, []
+def stamp(m):
+    return (m.header.stamp.sec, m.header.stamp.nanosec)
+def on_ref(m):
+    numbers[stamp(m)] = m.token
 def cb(m):
     out = []
     for d in m.detections:
@@ -111,13 +120,23 @@ def cb(m):
         x1 = d.bbox.center.position.x - d.bbox.size_x / 2
         y1 = d.bbox.center.position.y - d.bbox.size_y / 2
         out.append(f"{h.class_id},{h.score:.5f},{x1:.2f},{y1:.2f},{x1 + d.bbox.size_x:.2f},{y1 + d.bbox.size_y:.2f}")
-    lines.append(";".join(out))
-n.create_subscription(Detection2DArray, "detections", cb, QoSProfile(depth=500, reliability=ReliabilityPolicy.RELIABLE))
+    lines.append((stamp(m), ";".join(out)))
+n.create_subscription(FrameRef, "image/rcdl", on_ref, qos)
+n.create_subscription(Detection2DArray, "detections", cb, qos)
 import time
+t = time.monotonic()
+# The source counts this subscription as one that takes its frames, and would start without
+# waiting for the detector: say when the detector is there too (its subscription and its publisher).
+while n.count_subscribers("image/rcdl") < 2 or n.count_publishers("detections") < 1:
+    if time.monotonic() - t > 60:
+        print("not ready", flush=True)
+        sys.exit()
+    rclpy.spin_once(n, timeout_sec=0.1)
+print("ready", flush=True)
 t = time.monotonic()
 while time.monotonic() - t < float(sys.argv[1]):
     rclpy.spin_once(n, timeout_sec=0.2)
-print("\n".join(lines))
+print("\n".join(f"{numbers.get(s, 0)} {l}" for s, l in lines))
 """
 
 
@@ -153,22 +172,36 @@ def _detector_matches_the_library(video, params=()):
                       "-p", "report_period:=0.0", *params], log)
         rec = subprocess.Popen([sys.executable, "-c", RECORDER, str(len(ref) / 15.0 + 10)], stdout=subprocess.PIPE,
                                text=True)
-        time.sleep(5)
-        src = subprocess.run(["ros2", "run", "rcdl_ros", "video_source", "--ros-args", "-p", f"path:={video}", "-p",
-                              "fps:=15.0", "-p", "loop:=false", "-p", "exit_at_end:=true"], capture_output=True, text=True,
-                             timeout=len(ref) / 15.0 + 30)
-        got = [[tuple(float(x) for x in d.split(",")) for d in line.split(";") if d]
-               for line in rec.communicate(timeout=60)[0].splitlines()]
+        said = rec.stdout.readline().strip()
+        ready = said == "ready"
+        if ready:
+            src = subprocess.run(["ros2", "run", "rcdl_ros", "video_source", "--ros-args", "-p", f"path:={video}",
+                                  "-p", "fps:=15.0", "-p", "loop:=false", "-p", "exit_at_end:=true"],
+                                 capture_output=True, text=True, timeout=len(ref) / 15.0 + 30)
+        out = rec.communicate(timeout=60)[0]
         _stop(det)
-    assert len(got) >= len(ref) - 3, src.stdout + src.stderr
-    # The first frame or two went out before the detector's channel was up: find where the rest starts.
+        log.seek(0)
+        assert ready, f"the recorder: {said or 'nothing'}; the detector:\n" + log.read()[-3000:]
+    got = [(int(n) - 1, [tuple(float(x) for x in d.split(",")) for d in dets.split(";") if d])
+           for n, _, dets in (line.partition(" ") for line in out.splitlines() if line)]
+    assert got, "no results came\n" + src.stdout + src.stderr
+    frames = [f for f, _ in got]  # (from 0, as in the reference)
+    assert -1 not in frames, f"results for frames whose reference the recorder did not see: {frames[:10]}"
+    assert frames == sorted(set(frames)), f"results out of the frames' order: {frames}"
+    # A frame that does not come was lost on the way (the transport waits for no subscriber). At the
+    # start the first one or two, sent before the detector's channel was up, or a few more when the
+    # source finds the recorder's subscription before the detector's (up to a second of them pass);
+    # later, now and then one when the board is busy (up to three).
+    lost = len(ref) - frames[0] - len(got)
+    assert frames[0] < 15 and lost <= 3, f"the first result is frame {frames[0]}'s, and {lost} frames after it " \
+                                          "did not come\n" + src.stdout + src.stderr
     def same(a, b):
         return len(a) == len(b) and all(x[0] == y[0] and abs(x[1] - y[1]) < 1e-4 and
                                         max(abs(p - q) for p, q in zip(x[2:], y[2:])) < 0.02 for x, y in zip(a, b))
-    offset = min(range(4), key=lambda o: sum(not same(g, ref[i + o]) for i, g in enumerate(got) if i + o < len(ref)))
-    wrong = [i for i, g in enumerate(got) if i + offset < len(ref) and not same(g, ref[i + offset])]
-    assert not wrong, f"{len(got)} frames against {len(ref)}, offset {offset}: frames {wrong[:8]} differ, the first: " \
-                      f"{got[wrong[0]]} against {ref[wrong[0] + offset]}"
+    result = dict(got)
+    wrong = [f for f in frames if f >= len(ref) or not same(result[f], ref[f])]
+    assert not wrong, f"{len(got)} frames against {len(ref)}: frames {wrong[:8]} differ, the first: " \
+                      f"{result[wrong[0]]} against {ref[wrong[0]] if wrong[0] < len(ref) else 'no frame'}"
 
 
 READER = r"""
