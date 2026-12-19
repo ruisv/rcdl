@@ -3,7 +3,8 @@ board's part runs in a second process on this board, the rest here, and the resu
 those of the whole model in one process, bit for bit.
 
 Needs the model directory in RCDL_LLM_MODEL (python -m rcdl.llm.convert), or the published one in
-models/qwen3.5-0.8b-w8 (scripts/fetch_models.sh); skips without it.
+models/qwen3.5-0.8b-w8 (scripts/fetch_models.sh); skips without it, and with a model too large for
+one board to hold its two parts and the whole model at once (the 2B).
 """
 import os
 import socket
@@ -18,6 +19,10 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MODEL = os.environ.get("RCDL_LLM_MODEL") or os.path.join(os.environ.get("RCDL_MODELS", os.path.join(ROOT, "models")),
                                                          "qwen3.5-0.8b-w8")
 CTX = 1024
+# The two parts and the whole model at once hold about twice the model's weights in NPU memory (the
+# 0.8B: 1.6 GB), and an allocation fails once one board's NPU holds about 2.8 GB (each buffer's
+# addresses are aligned to its size rounded up to a power of two): the 2B's 4 GB do not fit.
+NPU_ROOM = 2 << 30  # (for twice the weights: the caches and the rest take a little more)
 
 
 def _free_port():
@@ -55,15 +60,23 @@ def _start_front(port, layers=12):
 def pair():
     if not MODEL or not os.path.isfile(os.path.join(MODEL, "model.json")):
         pytest.skip("no converted language model: set RCDL_LLM_MODEL to its directory")
+    weights = os.path.getsize(os.path.join(MODEL, "weights.safetensors"))
+    if 2 * weights > NPU_ROOM:
+        pytest.skip(f"the two parts and the whole model at once: twice the model's {weights / 2**30:.1f} GB of "
+                    "weights in NPU memory, more than one board holds")
     pytest.importorskip("tokenizers")
     mod = pytest.importorskip("rcdl.llm", reason="rcdl not importable (build on the board first)")
     port = _free_port()
     state = {"proc": _start_front(port), "port": port}
+    whole = split = None
     try:  # (stopped however the module ends: a load that fails must not leave it holding the NPU's memory)
         whole = mod.load(MODEL, max_context=CTX)
         split = mod.load(MODEL, max_context=CTX, front=f"127.0.0.1:{port}")
         yield whole, split, state, mod
     finally:
+        # A load that fails leaves its traceback with pytest, and this frame in it: the model loaded
+        # already must not stay there, holding its NPU memory while the modules after this one run.
+        whole = split = None
         state["proc"].kill()
         state["proc"].wait()
 
