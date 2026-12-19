@@ -563,6 +563,8 @@ struct Model::Impl {
     // w4: int4 weights, the input channels in blocks of kb (each block's sum
     // provably within int16 for its weights and int4 halves), one int4
     // convolution a block reading the token's two halves as two rows.
+    // Not w4, nb > 1: a wide int8 layer split along K into nb slices of kb
+    // input channels (planKSplit), their partial sums added up in getOut.
     bool w4 = false;
     int kb = 0, nb = 0;
     std::vector<std::unique_ptr<Conv2d>> blk[kPasses];
@@ -837,24 +839,19 @@ struct Model::Impl {
     // CBUF beside streamed 32-kernel weight groups, forcing columnBands() into tiny 4-token
     // bands and re-streaming the weights up to 16x per prompt block. Splitting K into <= 2048
     // slices keeps each slice at 1 column band (shared weights across passes, summed on CPU).
-    const KSplitPlan ks_plan = planKSplit(K, split);
+    // int8 only: its slices write float32 accumulators, summed exactly (the same bits as one
+    // convolution); an fp16 slice would write its partial sums rounded to fp16.
+    const KSplitPlan ks_plan = planKSplit(K, split && w8);
     if (ks_plan.nb > 1) {
       L.kb = ks_plan.kb;
       L.nb = ks_plan.nb;
-      const size_t ie = ieb();
       for (int b = 0; b < L.nb; ++b) {
         const int k0 = ks_plan.sliceOffset(b), kn = ks_plan.sliceWidth(b, K);
-        std::vector<uint8_t> w(size_t(N) * size_t(kn) * ie);
-        if (w8) {
-          for (int n = 0; n < N; ++n) {
-            const uint8_t* src = t.data + size_t(n) * size_t(K) + size_t(k0);
-            uint8_t* dst = w.data() + size_t(n) * size_t(kn);
-            for (int k = 0; k < kn; ++k) dst[k] = uint8_t(int(int8_t(src[k])) + 128);
-          }
-        } else {
-          for (int n = 0; n < N; ++n)
-            std::memcpy(w.data() + size_t(n) * size_t(kn) * 2,
-                        t.data + (size_t(n) * size_t(K) + size_t(k0)) * 2, size_t(kn) * 2);
+        std::vector<uint8_t> w(size_t(N) * size_t(kn));
+        for (int n = 0; n < N; ++n) {
+          const uint8_t* src = t.data + size_t(n) * size_t(K) + size_t(k0);
+          uint8_t* dst = w.data() + size_t(n) * size_t(kn);
+          for (int k = 0; k < kn; ++k) dst[k] = uint8_t(int(int8_t(src[k])) + 128);
         }
         L.blk[kOne].push_back(std::make_unique<Conv2d>(*bdev, linearDesc(kn, N, 1, w8), w.data(), nullptr, ncore));
         for (int k = kTwo; k < kPasses; ++k)
@@ -2628,41 +2625,21 @@ struct Model::Impl {
   /// halves (16 hi + lo) times the scales; then the a/b gates' rows (ab).
   void getOut(Pass& P, const Lin& L, Buffer& b, int rows, float* dst, int ld, const Lin* ab) {
     if (!L.w4) {
-      if (L.nb > 1) {
+      if (L.nb > 1) {  // (an int8 layer split along K: its slices' float32 accumulators added up)
         const auto t0 = Clock::now();
         const size_t stride = size_t(P.M) * size_t(L.N);
         const int nb = L.nb;
         b.syncFromDevice(0, size_t(nb) * stride * oeb());
         forRows(rows, [&](int t0, int t1, int) {
-          if (w8) {
-            const float* src = b.as<const float>();
-            for (int g = 0; g < L.N / 4; ++g) {
-              const float32x4_t w = vld1q_f32(L.ws + g * 4);
-              const size_t off = size_t(g) * size_t(P.M) * 4;
-              for (int t = t0; t < t1; ++t) {
-                float32x4_t acc = vld1q_f32(src + off + size_t(t) * 4);
-                for (int bl = 1; bl < nb; ++bl)
-                  acc = vaddq_f32(acc, vld1q_f32(src + size_t(bl) * stride + off + size_t(t) * 4));
-                vst1q_f32(dst + size_t(t) * ld + g * 4, vmulq_f32(vmulq_n_f32(acc, P.xs[size_t(t)]), w));
-              }
-            }
-          } else {
-            const half* src = b.as<const half>();
-            for (int g = 0; g < L.N / 8; ++g) {
-              const size_t off = size_t(g) * size_t(P.M) * 8;
-              for (int t = t0; t < t1; ++t) {
-                const float16x8_t h0 = vld1q_f16(src + off + size_t(t) * 8);
-                float32x4_t lo = vcvt_f32_f16(vget_low_f16(h0));
-                float32x4_t hi = vcvt_high_f32_f16(h0);
-                for (int bl = 1; bl < nb; ++bl) {
-                  const float16x8_t hb = vld1q_f16(src + size_t(bl) * stride + off + size_t(t) * 8);
-                  lo = vaddq_f32(lo, vcvt_f32_f16(vget_low_f16(hb)));
-                  hi = vaddq_f32(hi, vcvt_high_f32_f16(hb));
-                }
-                float* o = dst + size_t(t) * ld + g * 8;
-                vst1q_f32(o, lo);
-                vst1q_f32(o + 4, hi);
-              }
+          const float* src = b.as<const float>();
+          for (int g = 0; g < L.N / 4; ++g) {
+            const float32x4_t w = vld1q_f32(L.ws + g * 4);
+            const size_t off = size_t(g) * size_t(P.M) * 4;
+            for (int t = t0; t < t1; ++t) {
+              float32x4_t acc = vld1q_f32(src + off + size_t(t) * 4);
+              for (int bl = 1; bl < nb; ++bl)
+                acc = vaddq_f32(acc, vld1q_f32(src + size_t(bl) * stride + off + size_t(t) * 4));
+              vst1q_f32(dst + size_t(t) * ld + g * 4, vmulq_f32(vmulq_n_f32(acc, P.xs[size_t(t)]), w));
             }
           }
         });

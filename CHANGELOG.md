@@ -4,6 +4,11 @@
 
 RCDL 的所有重要变更都记录在这里。格式遵循 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/spec/v2.0.0.html)。
 
+## [Unreleased]
+
+### 变更
+- **大模型：Qwen3.5-2B、LFM3 与 d1 的 prompt 快 1.5–2 倍。**这几个模型的 `mlp.down` 输入通道多（2B 6144，LFM3 / d1 7680），NPU 的卷积缓冲在一组权重之外只剩一个 bank 给输入，64 个 token 的块被切成十几个列带（2B 13 个，LFM3 / d1 16 个），每一带都把这一层的权重重读一遍。现在 `w8` 模型的这一层沿输入通道切成每段不超过 2048 的几段，每段一个列带，各段的 float32 累加和在 CPU 上相加，结果逐位不变。RK3588S 固定频率：2B 的 4,096 / 16,384 token prompt 从 19.2 / 83.7 s 降到 11.7 / 54.0 s；LFM3-1.7B 的 512 / 8,192 token 从 2.7 / 50.3 s 降到 1.4 / 26.7 s；d1 的决策快一倍；0.8B 的 prompt 快 1–3%。逐 token 生成慢约 1%（每层多几个 NPU 任务）。`fp16` 层不切：它的部分和只能以 fp16 写出，结果会变。来自 [#7](https://github.com/ruisv/rcdl/pull/7)（感谢 crouchggj）。
+
 ## [0.10.1] - 2026-12-18
 
 ### 新增

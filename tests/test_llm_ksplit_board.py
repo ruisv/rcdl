@@ -1,4 +1,4 @@
-"""Board tests for P1-1 mlp.down K-split (src/llm/qwen35.cc, src/llm/ksplit.h).
+"""Board tests for the mlp.down split along K (src/llm/qwen35.cc, src/llm/ksplit.h).
 
 Verifies on real RK3588 NPU hardware:
   1. d1-2b-w8 (K=7680 -> 4 x 1920):
@@ -51,11 +51,12 @@ def _require_model(path: str, arch: str):
 def test_d1_ksplit_parity_and_npu_throughput():
     """d1-2b-w8 (K=7680 -> 4x1920): overlap parity, M=1 vs M=64 logit agreement, and NPU speed."""
     man = _require_model(D1_MODEL, "lfm3_hybrid")
+    if man.get("precision") != "w8":
+        pytest.skip("the split is for int8 layers: set RCDL_LLM_D1 to a w8 model")
     llm = pytest.importorskip("rcdl.llm", reason="rcdl not importable (build on the board first)")
-    split = 12 if man.get("precision") == "fp16" else 0
 
     # 1) overlap=False: measure true un-overlapped NPU time per 64-token block + M=1 vs M=64 logits.
-    m0 = llm.load(D1_MODEL, max_context=1024, prefill_chunk=64, address_space_split=split, overlap=False)
+    m0 = llm.load(D1_MODEL, max_context=1024, prefill_chunk=64, overlap=False)
     ids = m0.encode(D1_STATE)
     qs = [m0.encode(q) for q in D1_QS]
     seq = np.array(ids + [t for q in qs for t in q], np.int32)
@@ -89,11 +90,11 @@ def test_d1_ksplit_parity_and_npu_throughput():
 
     assert int(np.argmax(chunked_logits)) == int(np.argmax(step_logits))
     assert float(np.abs(chunked_logits - step_logits).max()) <= 0.05
-    # Pre-P1-1 CBUF thrashing took ~253 ms/blk; K-split takes ~62.5 ms/blk.
+    # Unsplit, CBUF thrashing took ~253 ms/blk; split, ~62.5 ms/blk.
     assert npu_per_block_ms < 120.0, f"NPU per-block time too high ({npu_per_block_ms:.1f} ms/blk): K-split regression?"
 
     # 2) overlap=True: bit-for-bit identical hidden states vs overlap=False.
-    m1 = llm.load(D1_MODEL, max_context=1024, prefill_chunk=64, address_space_split=split, overlap=True)
+    m1 = llm.load(D1_MODEL, max_context=1024, prefill_chunk=64, overlap=True)
     n1 = m1.native
     set_two = np.array(n1.encode(seq, state=len(ids), group=group, want=want), copy=True)
     causal_two = np.array(n1.encode(seq, want=want), copy=True)

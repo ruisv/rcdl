@@ -6,6 +6,11 @@ All notable changes to RCDL are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres
 to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+- **Language models: prompts 1.5 to 2 times faster on Qwen3.5-2B, LFM3 and d1.** Their `mlp.down` has many inputs (6144 on the 2B, 7680 on LFM3 and d1), and beside one group of its weights the NPU's convolution buffer had a single bank left for the inputs: a block of 64 tokens went through in a dozen and more column bands (13 on the 2B, 16 on LFM3 and d1), each reading the layer's weights again. In `w8` models the layer is now split along its inputs into slices of at most 2048, one band each, and the slices' float32 sums are added on the CPU: the results are the same to the bit. On an RK3588S at pinned clocks, the 2B's 4,096- and 16,384-token prompts take 11.7 s and 54.0 s (19.2 s and 83.7 s before), LFM3-1.7B's 512- and 8,192-token prompts 1.4 s and 26.7 s (2.7 s and 50.3 s), d1 decides twice as fast, and the 0.8B's prompts are 1–3% faster. Generating takes about 1% longer a token (a few more NPU tasks a layer). `fp16` layers are not split: their partial sums could only be written in fp16, which would change the results. From [#7](https://github.com/ruisv/rcdl/pull/7) (thanks to crouchggj).
+
 ## [0.10.1] - 2026-12-18
 
 ### Added

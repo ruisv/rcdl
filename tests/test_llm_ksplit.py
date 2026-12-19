@@ -1,7 +1,7 @@
-"""Host-runnable unit tests for P1-1 mlp.down K-split (src/llm/ksplit.h).
+"""Host-runnable unit tests for the mlp.down split along K (src/llm/ksplit.h).
 
 Compiles and runs ``tests/native/ksplit_test.cc`` against the real C++ header
-``src/llm/ksplit.h`` (verifying K-split slice planning edge cases and w8/fp16
+``src/llm/ksplit.h`` (verifying K-split slice planning edge cases and w8
 NPU-layout partial-sum accumulation for M=1 and M=64). Runs anywhere with a
 C++17 compiler, board or host.
 """

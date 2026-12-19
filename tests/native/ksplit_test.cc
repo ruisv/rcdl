@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// Host-runnable unit test for P1-1 mlp.down K-split planning (src/llm/ksplit.h)
-// and split-layout partial-sum accumulation math (w8 int8->f32 and fp16->f32).
+// Host-runnable unit test for the mlp.down split along K: slice planning (src/llm/ksplit.h)
+// and split-layout partial-sum accumulation math (w8: int8 slices, float32 accumulators).
 //
 //   c++ -std=c++17 -O2 -I src/llm tests/native/ksplit_test.cc -o ksplit_test && ./ksplit_test
 #include "ksplit.h"
@@ -159,66 +159,6 @@ static void testW8Accumulation(int K, int N, int M, int rows) {
   for (size_t i = 0; i < ref.size(); ++i) CHECK(got[i] == ref[i]);
 }
 
-// Verify fp16-like K-split layout slicing ([K/8][M][8]) and partial-sum reduction ([nb][N/8][M][8]).
-static void testFp16Accumulation(int K, int N, int M, int rows) {
-  const auto plan = rcdl::llm::planKSplit(K, true);
-  CHECK(plan.nb > 1);
-
-  uint32_t seed = uint32_t(K * 13 + M * 7 + rows + 99);
-  std::vector<float> x_row(size_t(rows) * size_t(K));
-  std::vector<float> w_row(size_t(N) * size_t(K));
-  // Small dyadic values (exact in fp16) to test layout + slice indexing cleanly.
-  for (auto& v : x_row) v = float(int(lcg(seed) % 9) - 4) * 0.25f;
-  for (auto& v : w_row) v = float(int(lcg(seed) % 9) - 4) * 0.25f;
-
-  // Pack x into [K/8][M][8].
-  std::vector<float> x_npu(size_t(K) * size_t(M), 0.f);
-  for (int t = 0; t < rows; ++t)
-    for (int g = 0; g < K / 8; ++g)
-      for (int c = 0; c < 8; ++c)
-        x_npu[(size_t(g) * size_t(M) + size_t(t)) * 8 + size_t(c)] = x_row[size_t(t) * K + g * 8 + c];
-
-  std::vector<float> ref(size_t(rows) * size_t(N), 0.f);
-  for (int t = 0; t < rows; ++t)
-    for (int n = 0; n < N; ++n) {
-      float acc = 0.f;
-      for (int c = 0; c < K; ++c) acc += x_row[size_t(t) * K + c] * w_row[size_t(n) * K + c];
-      ref[size_t(t) * N + n] = acc;
-    }
-
-  const size_t stride = size_t(M) * size_t(N);
-  std::vector<float> pd(size_t(plan.nb) * stride, 0.f);
-  for (int b = 0; b < plan.nb; ++b) {
-    const int k0 = plan.sliceOffset(b), kn = plan.sliceWidth(b, K);
-    const float* x_slice = x_npu.data() + size_t(k0) * size_t(M);
-    float* out_slice = pd.data() + size_t(b) * stride;
-    for (int n = 0; n < N; ++n) {
-      for (int t = 0; t < M; ++t) {
-        float acc = 0.f;
-        for (int g = 0; g < kn / 8; ++g) {
-          const float* xg = x_slice + (size_t(g) * size_t(M) + size_t(t)) * 8;
-          for (int c = 0; c < 8; ++c) acc += xg[c] * w_row[size_t(n) * K + k0 + g * 8 + c];
-        }
-        out_slice[(size_t(n / 8) * size_t(M) + size_t(t)) * 8 + size_t(n % 8)] = acc;
-      }
-    }
-  }
-
-  std::vector<float> got(size_t(rows) * size_t(N), 0.f);
-  for (int g = 0; g < N / 8; ++g) {
-    const size_t off = size_t(g) * size_t(M) * 8;
-    for (int t = 0; t < rows; ++t) {
-      for (int u = 0; u < 8; ++u) {
-        float acc = pd[off + size_t(t) * 8 + size_t(u)];
-        for (int bl = 1; bl < plan.nb; ++bl) acc += pd[size_t(bl) * stride + off + size_t(t) * 8 + size_t(u)];
-        got[size_t(t) * N + g * 8 + u] = acc;
-      }
-    }
-  }
-
-  for (size_t i = 0; i < ref.size(); ++i) CHECK(std::fabs(got[i] - ref[i]) < 1e-4f);
-}
-
 int main() {
   testPlanEdgeCases();
 
@@ -229,11 +169,6 @@ int main() {
   testW8Accumulation(7680, 32, 64, 23);
   testW8Accumulation(5120, 32, 64, 17);
   testW8Accumulation(2064, 32, 64, 5);
-
-  // fp16: M=1 and M=64, even and uneven K splits.
-  testFp16Accumulation(3584, 32, 1, 1);
-  testFp16Accumulation(7680, 32, 64, 19);
-  testFp16Accumulation(2064, 32, 64, 7);
 
   if (failures) {
     std::printf("%d failure(s)\n", failures);
