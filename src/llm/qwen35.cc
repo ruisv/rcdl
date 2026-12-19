@@ -41,6 +41,7 @@
 #include <thread>
 
 #include "json.h"
+#include "ksplit.h"
 #include "link.h"
 #include "rcdl/core/status.h"
 #include "rcdl/llm/model.h"
@@ -826,15 +827,46 @@ struct Model::Impl {
     return u;
   }
 
-  Lin linear(const std::string& name, int K, int N) {
+  Lin linear(const std::string& name, int K, int N, bool split = false) {
     const Tensor& t = wf->get(name, w8 ? "I8" : "F16", {N, K});
     Lin L;
     L.K = K;
     L.N = N;
+    if (w8) L.ws = f32(name + ".scale", {N});
+    // Wide input projections (e.g. LFM3 mlp.down with K = 7680) exceed the NPU's 12-bank
+    // CBUF beside streamed 32-kernel weight groups, forcing columnBands() into tiny 4-token
+    // bands and re-streaming the weights up to 16x per prompt block. Splitting K into <= 2048
+    // slices keeps each slice at 1 column band (shared weights across passes, summed on CPU).
+    const KSplitPlan ks_plan = planKSplit(K, split);
+    if (ks_plan.nb > 1) {
+      L.kb = ks_plan.kb;
+      L.nb = ks_plan.nb;
+      const size_t ie = ieb();
+      for (int b = 0; b < L.nb; ++b) {
+        const int k0 = ks_plan.sliceOffset(b), kn = ks_plan.sliceWidth(b, K);
+        std::vector<uint8_t> w(size_t(N) * size_t(kn) * ie);
+        if (w8) {
+          for (int n = 0; n < N; ++n) {
+            const uint8_t* src = t.data + size_t(n) * size_t(K) + size_t(k0);
+            uint8_t* dst = w.data() + size_t(n) * size_t(kn);
+            for (int k = 0; k < kn; ++k) dst[k] = uint8_t(int(int8_t(src[k])) + 128);
+          }
+        } else {
+          for (int n = 0; n < N; ++n)
+            std::memcpy(w.data() + size_t(n) * size_t(kn) * 2,
+                        t.data + (size_t(n) * size_t(K) + size_t(k0)) * 2, size_t(kn) * 2);
+        }
+        L.blk[kOne].push_back(std::make_unique<Conv2d>(*bdev, linearDesc(kn, N, 1, w8), w.data(), nullptr, ncore));
+        for (int k = kTwo; k < kPasses; ++k)
+          if (pass[k].used)
+            L.blk[k].push_back(std::make_unique<Conv2d>(*bdev, linearDesc(kn, N, pass[k].M, w8), w.data(), nullptr,
+                                                        ncore, *L.blk[kOne][size_t(b)]));
+      }
+      return L;
+    }
     std::vector<uint8_t> u;
     const uint8_t* w = t.data;
     if (w8) {
-      L.ws = f32(name + ".scale", {N});
       u = offset128(t.data, t.bytes);
       w = u.data();
     }
@@ -888,7 +920,9 @@ struct Model::Impl {
     return L;
   }
   /// A body layer's linear layer: int4 in a w4 model, else linear().
-  Lin body(const std::string& name, int K, int N) { return w4 ? linear4(name, K, N) : linear(name, K, N); }
+  Lin body(const std::string& name, int K, int N, bool split = false) {
+    return w4 ? linear4(name, K, N) : linear(name, K, N, split);
+  }
 
   const float* f32(const std::string& name, std::vector<int64_t> shape) {
     return wf->get(name, "F32", shape).as<float>();
@@ -900,7 +934,9 @@ struct Model::Impl {
     L.rope = rope;
     L.in_norm = f32(p + "in_norm", {H});
     L.post_norm = f32(p + "post_norm", {H});
-    auto lin = [&](const std::string& n, int K, int N) { return main ? body(n, K, N) : linear(n, K, N); };
+    auto lin = [&](const std::string& n, int K, int N, bool split = false) {
+      return main ? body(n, K, N, split) : linear(n, K, N, split);
+    };
     if (main && w4 && head_gate) {  // w4: q | k | v in int4, the per-head gates' rows in int8 beside them
       L.in_proj = linear4(p + "qkv", H, aProj - gate_rows);
       L.ab = linear(p + "qkv_gate", H, gate_rows);
@@ -919,7 +955,7 @@ struct Model::Impl {
     L.kc.assign(size_t(window ? 2 * L.ring : ctx_pad) * aKv * aDim, half(0.f));
     L.vc.assign(L.kc.size(), half(0.f));
     L.gate_up = lin(p + "gate_up", H, 2 * I);
-    L.down = lin(p + "down", I, H);
+    L.down = lin(p + "down", I, H, true);
   }
 
   /// A short gated convolution layer: in_proj H -> 3H (B, C, x), the taps [channel][tap] stored
@@ -936,7 +972,7 @@ struct Model::Impl {
       for (int j = 0; j < scK; ++j) L.conv_wt[size_t(j) * H + c] = cw[size_t(c) * scK + j];
     for (int b = 0; b < 2; ++b) L.conv_state[b].assign(size_t(H) * (scK - 1), 0.f);
     L.gate_up = body(p + "gate_up", H, 2 * I);
-    L.down = body(p + "down", I, H);
+    L.down = body(p + "down", I, H, true);
   }
 
   /// Binds a layer's four linear layers to a pass's buffers and builds their programs.
@@ -968,6 +1004,20 @@ struct Model::Impl {
           Conv2d& cv = *L.ab.conv[k];
           cv.bindInput(P.x.get());
           cv.bindOutput(P.ab.get());
+          for (const npu::TaskCommands& t : cv.commands()) all.push_back(t);
+        }
+        L.prog[k][s]->append(all);
+        continue;
+      }
+      if (lin.nb > 1) {
+        std::vector<npu::TaskCommands> all;
+        for (int b = 0; b < lin.nb; ++b) {
+          Conv2d& cv = *lin.blk[k][size_t(b)];
+          const int k0 = b * lin.kb, kn = std::min(lin.kb, lin.K - k0);
+          if (cv.inputBytes() != M * size_t(kn) * ie || cv.outputBytes() != M * size_t(lin.N) * oe)
+            fail("unexpected NPU tensor layout for a split linear layer");
+          cv.bindInput(st[s].in, size_t(k0) * M * ie);
+          cv.bindOutput(st[s].out, size_t(b) * M * size_t(lin.N) * oe);
           for (const npu::TaskCommands& t : cv.commands()) all.push_back(t);
         }
         L.prog[k][s]->append(all);
@@ -1190,7 +1240,7 @@ struct Model::Impl {
           L.state[b].assign(size_t(gHeads) * gDim * gDim, 0.f);
         }
         L.gate_up = body(p + "gate_up", H, 2 * I);
-        L.down = body(p + "down", I, H);
+        L.down = body(p + "down", I, H, true);
       }
       if (sandwich) {
         L.sand_op = f32(p + "sand_op", {H});
@@ -1277,7 +1327,11 @@ struct Model::Impl {
         P.o = npuBuffer(M * size_t(H) * oe);
         P.gu = npuBuffer(M * size_t(2 * I) * oe);
         P.mid = npuBuffer(M * size_t(I) * ie);
-        P.d = npuBuffer(M * size_t(H) * oe);
+        int down_ks = 1;
+        for (const Layer& L : layers)
+          if (!L.down.w4 && L.down.nb > 1) down_ks = std::max(down_ks, L.down.nb);
+        if (mtp && !mtp_layer.down.w4 && mtp_layer.down.nb > 1) down_ks = std::max(down_ks, mtp_layer.down.nb);
+        P.d = npuBuffer(size_t(down_ks) * M * size_t(H) * oe);
         P.xs.assign(M, 1.f);
         if (w4) {  // (int4: the NPU reads past a tensor; mapped guards after them)
           P.x4 = npuBuffer(M * size_t(std::max(H, I)) + 256 * 1024);
@@ -2574,6 +2628,47 @@ struct Model::Impl {
   /// halves (16 hi + lo) times the scales; then the a/b gates' rows (ab).
   void getOut(Pass& P, const Lin& L, Buffer& b, int rows, float* dst, int ld, const Lin* ab) {
     if (!L.w4) {
+      if (L.nb > 1) {
+        const auto t0 = Clock::now();
+        const size_t stride = size_t(P.M) * size_t(L.N);
+        const int nb = L.nb;
+        b.syncFromDevice(0, size_t(nb) * stride * oeb());
+        forRows(rows, [&](int t0, int t1, int) {
+          if (w8) {
+            const float* src = b.as<const float>();
+            for (int g = 0; g < L.N / 4; ++g) {
+              const float32x4_t w = vld1q_f32(L.ws + g * 4);
+              const size_t off = size_t(g) * size_t(P.M) * 4;
+              for (int t = t0; t < t1; ++t) {
+                float32x4_t acc = vld1q_f32(src + off + size_t(t) * 4);
+                for (int bl = 1; bl < nb; ++bl)
+                  acc = vaddq_f32(acc, vld1q_f32(src + size_t(bl) * stride + off + size_t(t) * 4));
+                vst1q_f32(dst + size_t(t) * ld + g * 4, vmulq_f32(vmulq_n_f32(acc, P.xs[size_t(t)]), w));
+              }
+            }
+          } else {
+            const half* src = b.as<const half>();
+            for (int g = 0; g < L.N / 8; ++g) {
+              const size_t off = size_t(g) * size_t(P.M) * 8;
+              for (int t = t0; t < t1; ++t) {
+                const float16x8_t h0 = vld1q_f16(src + off + size_t(t) * 8);
+                float32x4_t lo = vcvt_f32_f16(vget_low_f16(h0));
+                float32x4_t hi = vcvt_high_f32_f16(h0);
+                for (int bl = 1; bl < nb; ++bl) {
+                  const float16x8_t hb = vld1q_f16(src + size_t(bl) * stride + off + size_t(t) * 8);
+                  lo = vaddq_f32(lo, vcvt_f32_f16(vget_low_f16(hb)));
+                  hi = vaddq_f32(hi, vcvt_high_f32_f16(hb));
+                }
+                float* o = dst + size_t(t) * ld + g * 8;
+                vst1q_f32(o, lo);
+                vst1q_f32(o + 4, hi);
+              }
+            }
+          }
+        });
+        tm.io_ms += msSince(t0);
+        return;
+      }
       get(P, b, rows, L.N, L.ws, dst, ld);
       return;
     }
