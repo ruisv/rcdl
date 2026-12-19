@@ -96,23 +96,40 @@ def _reference():
             for line in out.stdout.splitlines() if line.startswith("DET ")]
 
 
-# The detections, each with its frame's number at the source. The source's frame references
-# (rcdl_msgs/FrameRef on image/rcdl; reading them takes no buffer) number its frames from 1, and
-# the detections carry their frame's header: its stamp says which reference is theirs.
-RECORDER = r"""
-import sys, rclpy
-from rclpy.node import Node
+# A recorder's frame numbers. The source's frame references (rcdl_msgs/FrameRef on image/rcdl;
+# reading them takes no buffer) number its frames from 1, and a node's results carry their frame's
+# header: the stamp says which reference is theirs. The source counts the recorder's subscription
+# as one that takes its frames, and would start without waiting for the node: ready() says when the
+# node is there too (`takers`: its subscriptions to the frames; `outputs`: the topics it publishes).
+FRAME_NUMBERS = r"""
+import sys, time, rclpy
 from rclpy.qos import QoSProfile, ReliabilityPolicy
 from rcdl_msgs.msg import FrameRef
+qos = QoSProfile(depth=500, reliability=ReliabilityPolicy.RELIABLE)
+numbers = {}
+def stamp(m):
+    return (m.header.stamp.sec, m.header.stamp.nanosec)
+def number(s):
+    return numbers.get(s, 0)
+def follow_frames(n):
+    n.create_subscription(FrameRef, "image/rcdl", lambda m: numbers.__setitem__(stamp(m), m.token), qos)
+def ready(n, takers, outputs):
+    t = time.monotonic()
+    while n.count_subscribers("image/rcdl") < 1 + takers or min(n.count_publishers(o) for o in outputs) < 1:
+        if time.monotonic() - t > 60:
+            print("not ready", flush=True)
+            sys.exit()
+        rclpy.spin_once(n, timeout_sec=0.1)
+    print("ready", flush=True)
+"""
+
+# The detections, each with its frame's number.
+RECORDER = FRAME_NUMBERS + r"""
+from rclpy.node import Node
 from vision_msgs.msg import Detection2DArray
 rclpy.init()
 n = Node("recorder")
-qos = QoSProfile(depth=500, reliability=ReliabilityPolicy.RELIABLE)
-numbers, lines = {}, []
-def stamp(m):
-    return (m.header.stamp.sec, m.header.stamp.nanosec)
-def on_ref(m):
-    numbers[stamp(m)] = m.token
+lines = []
 def cb(m):
     out = []
     for d in m.detections:
@@ -121,22 +138,13 @@ def cb(m):
         y1 = d.bbox.center.position.y - d.bbox.size_y / 2
         out.append(f"{h.class_id},{h.score:.5f},{x1:.2f},{y1:.2f},{x1 + d.bbox.size_x:.2f},{y1 + d.bbox.size_y:.2f}")
     lines.append((stamp(m), ";".join(out)))
-n.create_subscription(FrameRef, "image/rcdl", on_ref, qos)
+follow_frames(n)
 n.create_subscription(Detection2DArray, "detections", cb, qos)
-import time
-t = time.monotonic()
-# The source counts this subscription as one that takes its frames, and would start without
-# waiting for the detector: say when the detector is there too (its subscription and its publisher).
-while n.count_subscribers("image/rcdl") < 2 or n.count_publishers("detections") < 1:
-    if time.monotonic() - t > 60:
-        print("not ready", flush=True)
-        sys.exit()
-    rclpy.spin_once(n, timeout_sec=0.1)
-print("ready", flush=True)
+ready(n, 1, ["detections"])
 t = time.monotonic()
 while time.monotonic() - t < float(sys.argv[1]):
     rclpy.spin_once(n, timeout_sec=0.2)
-print("\n".join(f"{numbers.get(s, 0)} {l}" for s, l in lines))
+print("\n".join(f"{number(s)} {l}" for s, l in lines))
 """
 
 
@@ -182,26 +190,39 @@ def _detector_matches_the_library(video, params=()):
         _stop(det)
         log.seek(0)
         assert ready, f"the recorder: {said or 'nothing'}; the detector:\n" + log.read()[-3000:]
-    got = [(int(n) - 1, [tuple(float(x) for x in d.split(",")) for d in dets.split(";") if d])
+    got = [(int(n), [tuple(float(x) for x in d.split(",")) for d in dets.split(";") if d])
            for n, _, dets in (line.partition(" ") for line in out.splitlines() if line)]
-    assert got, "no results came\n" + src.stdout + src.stderr
-    frames = [f for f, _ in got]  # (from 0, as in the reference)
-    assert -1 not in frames, f"results for frames whose reference the recorder did not see: {frames[:10]}"
-    assert frames == sorted(set(frames)), f"results out of the frames' order: {frames}"
-    # A frame that does not come was lost on the way (the transport waits for no subscriber). At the
-    # start the first one or two, sent before the detector's channel was up, or a few more when the
-    # source finds the recorder's subscription before the detector's (up to a second of them pass);
-    # later, now and then one when the board is busy (up to three).
-    lost = len(ref) - frames[0] - len(got)
-    assert frames[0] < 15 and lost <= 3, f"the first result is frame {frames[0]}'s, and {lost} frames after it " \
-                                          "did not come\n" + src.stdout + src.stderr
+    result, _ = _by_frame(got, len(ref), 15.0, 3, src.stdout + src.stderr)
     def same(a, b):
         return len(a) == len(b) and all(x[0] == y[0] and abs(x[1] - y[1]) < 1e-4 and
                                         max(abs(p - q) for p, q in zip(x[2:], y[2:])) < 0.02 for x, y in zip(a, b))
-    result = dict(got)
-    wrong = [f for f in frames if f >= len(ref) or not same(result[f], ref[f])]
-    assert not wrong, f"{len(got)} frames against {len(ref)}: frames {wrong[:8]} differ, the first: " \
+    wrong = [f for f in result if f >= len(ref) or not same(result[f], ref[f])]
+    assert not wrong, f"{len(result)} frames against {len(ref)}: frames {wrong[:8]} differ, the first: " \
                       f"{result[wrong[0]]} against {ref[wrong[0]] if wrong[0] < len(ref) else 'no frame'}"
+
+
+def _by_frame(got, total, fps, later, text):
+    """The results by their frame in the video (from 0), from `got`: (number, result) in the order they
+    came, numbered by their frame at the source from 1 (0: none); and how many came before those without
+    a number. They must have come in the frames' order, and few of the video's `total` frames may be
+    missing.
+
+    Frames are lost on the way (the transport waits for no subscriber): at the start the first one or two,
+    sent before the node's channel was up, or a few more when the source finds the recorder's subscription
+    before the node's; later, now and then one when the board is busy (up to `later`). When the source
+    finds the node's first, the recorder misses the first references: the results for those frames come
+    without a number, and are left out. Up to a second of frames may go so at the start (three at least)."""
+    assert got, "no results came\n" + text
+    unnumbered = next((i for i, (k, _) in enumerate(got) if k), len(got))
+    got = got[unnumbered:]
+    assert got, "no result came with its frame's number\n" + text
+    numbers = [k - 1 for k, _ in got]
+    assert -1 not in numbers, f"results without their frame's number after the first with one: {numbers[:10]}"
+    assert numbers == sorted(set(numbers)), f"results out of the frames' order: {numbers}"
+    lost = total - numbers[0] - len(got)
+    assert numbers[0] <= max(3, fps) and lost <= later, \
+        f"the first numbered result is frame {numbers[0]}'s, and {lost} frames after it did not come\n" + text
+    return dict(zip(numbers, (r for _, r in got))), unnumbered
 
 
 READER = r"""
@@ -379,7 +400,8 @@ def line(task, r, frame=None):
 
 REFERENCE = FORMAT + r"""
 import sys, rcdl
-task, model, video, skip = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
+task, model, video, which = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+keep = None if which == "all" else {int(i) for i in which.split(",")}
 e = rcdl.Engine(model)
 t = eval(sys.argv[5])
 def read_text(t, f):
@@ -404,7 +426,7 @@ def read_text(t, f):
             out.append((b, l))
     return out
 for i, f in enumerate(rcdl.decode_video(video)):
-    if i < skip:
+    if keep is not None and i not in keep:
         continue
     if task == "classify":
         r = t.classify_frame(f)
@@ -418,11 +440,10 @@ for i, f in enumerate(rcdl.decode_video(video)):
     print("RES " + line(task, r, f))
 """
 
-# The node's messages, as the library's results would print.
-NODE_RECORDER = FORMAT + r"""
-import sys, time, types, rclpy
+# The node's messages, as the library's results would print, each with its frame's number.
+NODE_RECORDER = FORMAT + FRAME_NUMBERS + r"""
+import types
 from rclpy.node import Node
-from rclpy.qos import QoSProfile, ReliabilityPolicy
 task, topic, seconds = sys.argv[1], sys.argv[2], float(sys.argv[3])
 ns = types.SimpleNamespace
 lines, masks = [], {}
@@ -430,8 +451,6 @@ def det_box(d):
     x1 = d.bbox.center.position.x - d.bbox.size_x / 2
     y1 = d.bbox.center.position.y - d.bbox.size_y / 2
     return x1, y1, x1 + d.bbox.size_x, y1 + d.bbox.size_y
-def stamp(m):
-    return (m.header.stamp.sec, m.header.stamp.nanosec)
 def on(m):
     if task in ("segment", "detr_seg"):
         r = [ns(class_id=int(d.results[0].hypothesis.class_id), score=d.results[0].hypothesis.score,
@@ -481,28 +500,33 @@ kind = {"segment": Detection2DArray, "pose": PoseDetectionArray, "depth": Image,
         "detr": Detection2DArray, "detr_seg": Detection2DArray, "ocr": TextLineArray, "stereo": Image}[task]
 rclpy.init()
 n = Node("recorder")
-qos = QoSProfile(depth=500, reliability=ReliabilityPolicy.RELIABLE)
+follow_frames(n)
 n.create_subscription(kind, topic, on, qos)
+outputs = [topic]
 if task in ("segment", "detr_seg"):
     n.create_subscription(Image, "mask", on_mask, qos)
+    outputs.append("mask")
+ready(n, 2 if task == "stereo" else 1, outputs)  # (stereo: a subscription for each eye)
 t = time.monotonic()
 while time.monotonic() - t < seconds:
     rclpy.spin_once(n, timeout_sec=0.2)
 for s, r in lines:
     if task in ("segment", "detr_seg"):
         r = f"{masks.get(s, -1)}|" + ";".join(f"{m.class_id},{m.score:.5f}," + box(m.x1, m.y1, m.x2, m.y2) for m in r)
-    print("RES " + r)
+    print(f"RES {number(s)} " + r)
 """
 
 
-def _task_reference(task, skip=0, model=None, make=None, video=None):
-    if model is None:
-        _, model, _, _, make = TASKS[task]
-    out = subprocess.run([sys.executable, "-c", REFERENCE, task, os.path.join(MODELS, model), video or VIDEO, str(skip),
-                          make], capture_output=True, text=True, timeout=600)
+def _task_reference(task, model, make, video, frames=None):
+    """The library's result line on each frame of `video`; with `frames`, by frame, on those frames
+    alone, one after another (what a tracker that missed the others saw)."""
+    out = subprocess.run([sys.executable, "-c", REFERENCE, task, os.path.join(MODELS, model), video,
+                          "all" if frames is None else ",".join(map(str, frames)), make],
+                         capture_output=True, text=True, timeout=600)
     if out.returncode:
         pytest.skip("rcdl is not importable here: " + (out.stderr.strip().splitlines() or ["?"])[-1])
-    return [l[4:] for l in out.stdout.splitlines() if l.startswith("RES ")]
+    lines = [l[4:] for l in out.stdout.splitlines() if l.startswith("RES ")]
+    return lines if frames is None else dict(zip(frames, lines))
 
 
 def _close(a, b):
@@ -533,7 +557,7 @@ needs_models = pytest.mark.skipif(not (os.path.isfile(VIDEO) and os.path.isdir(M
 
 def _compare_with_library(task, node, model, params, topic, make, video, fps, remaps=(), stateful=False):
     """Plays `video` to `node` and checks that every frame's result is the library's own on that frame."""
-    ref = _task_reference(task, 0, model, make, video)
+    ref = _task_reference(task, model, make, video)
     assert len(ref) > 20
     args = ["ros2", "run", "rcdl_ros", node, "--ros-args", "-p", f"model:={os.path.join(MODELS, model)}",
             "-p", "report_period:=0.0"]
@@ -545,28 +569,28 @@ def _compare_with_library(task, node, model, params, topic, make, video, fps, re
         proc = _start(args, log)
         rec = subprocess.Popen([sys.executable, "-c", NODE_RECORDER, task, topic, str(len(ref) / fps + 12)],
                                stdout=subprocess.PIPE, text=True)
-        time.sleep(6)
-        subprocess.run(["ros2", "run", "rcdl_ros", "video_source", "--ros-args", "-p", f"path:={video}", "-p",
-                        f"fps:={fps}", "-p", "loop:=false", "-p", "exit_at_end:=true"], capture_output=True, text=True,
-                       timeout=len(ref) / fps + 30)
-        got = [l[4:] for l in rec.communicate(timeout=120)[0].splitlines() if l.startswith("RES ")]
+        said = rec.stdout.readline().strip()
+        if said == "ready":
+            subprocess.run(["ros2", "run", "rcdl_ros", "video_source", "--ros-args", "-p", f"path:={video}", "-p",
+                            f"fps:={fps}", "-p", "loop:=false", "-p", "exit_at_end:=true"], capture_output=True,
+                           text=True, timeout=len(ref) / fps + 30)
+        out = rec.communicate(timeout=120)[0]
         _stop(proc)
         log.seek(0)
         text = log.read()
-    assert len(got) >= len(ref) - 4, text[-2000:]
-    # The first frame or two may go out before the node's channel is up: find where the node's frames start.
-    # A tracker's state depends on every frame before: its reference starts there too.
-    best = None
-    for offset in range(4):
-        r = _task_reference(task, offset, model, make, video) if stateful else ref[offset:]
-        wrong = [i for i, g in enumerate(got) if i < len(r) and not _close(g, r[i])]
-        if best is None or len(wrong) < len(best[1]):
-            best = (offset, wrong, r)
-        if not wrong:
-            break
-    offset, wrong, r = best
-    assert not wrong, f"{len(got)} frames against {len(ref)}, offset {offset}: frames {wrong[:8]} differ, the first:\n" \
-                      f"{got[wrong[0]][:300]}\nagainst\n{r[wrong[0]][:300]}"
+    assert said == "ready", f"the recorder: {said or 'nothing'}; the node:\n" + text[-3000:]
+    got = [(int(k), r) for k, _, r in (l[4:].partition(" ") for l in out.splitlines() if l.startswith("RES "))]
+    result, unnumbered = _by_frame(got, len(ref), fps, 4, text[-2000:])
+    if stateful:  # (a tracker's state depends on every frame it saw: its reference sees the same frames;
+        #            those of the results without a number are the ones right before the first numbered)
+        first = min(result)
+        r = _task_reference(task, model, make, video,
+                            frames=list(range(max(0, first - unnumbered), first)) + list(result))
+    else:
+        r = dict(enumerate(ref))
+    wrong = [f for f in result if f not in r or not _close(result[f], r[f])]
+    assert not wrong, f"{len(result)} frames against {len(ref)}: frames {wrong[:8]} differ, the first:\n" \
+                      f"{result[wrong[0]][:300]}\nagainst\n{r.get(wrong[0], 'no frame')[:300]}"
     return ref
 
 

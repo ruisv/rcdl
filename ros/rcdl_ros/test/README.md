@@ -25,10 +25,11 @@ is skipped. What they check:
 - the video source plays container files (MP4, MKV) with the same results as the elementary
   stream, publishes a live network stream as it arrives (with its colour signal, across
   processes), and an RTSP camera;
-- every vision node's results are the library's own on every frame: detection (YOLO and RF-DETR),
-  instance segmentation (YOLO and RF-DETR-Seg), semantic segmentation, pose, depth, stereo,
-  tracking, classification, oriented boxes, faces and text (the stream's every line read as the
-  library's model card reads it);
+- every vision node's results are the library's own on every frame that reaches it, each matched
+  to its frame by the source's frame numbers (a few frames may be lost on the way): detection (YOLO
+  and RF-DETR), instance segmentation (YOLO and RF-DETR-Seg), semantic segmentation, pose, depth,
+  stereo, tracking, classification, oriented boxes, faces and text (the stream's every line read as
+  the library's model card reads it);
 - the face node names the people of its gallery;
 - a node with `autostart:=false` waits, and follows its lifecycle transitions (no results until
   it is active, none after it is deactivated, the model let go at cleanup);
