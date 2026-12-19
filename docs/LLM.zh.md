@@ -362,6 +362,16 @@ python -m rcdl.llm.serve qwen3.5-0.8b-w8 --host 0.0.0.0 --port 8000 --api-key ch
 | `--prefix-cache` | 8 | 保存多少个可以接着算的上下文 |
 | `--name` | 目录名 | `/v1/models` 报告的模型 id |
 | `--front` | 无 | `主机:端口`：模型的前几层在另一块板上运行（见[一个模型跑在两块板上](#一个模型跑在两块板上)） |
+| `--temperature`、`--top-p`、`--top-k`、`--min-p`、`--presence-penalty`、`--frequency-penalty`、`--repetition-penalty` | 无：greedy，不惩罚 | 请求自己没给这些字段时用的采样参数 |
+
+**客户端不传采样参数时**（有些 agent 框架做不到）走的是 greedy，这对工具调用最好。但较长的 greedy 回复可能陷入复读，同一段话一再重复，
+Qwen 建议的几组参数（见[采样](#采样)）都带 `presence_penalty` 来避免它。这个惩罚会让工具调用变差：第二次调用要重复的那些标记也被压低了。
+在 BFCL v3 的 1240 题上，2B 用 greedy 加 `presence_penalty` 2.0 调对 71.8%，只用 greedy 是 75.0%；一个函数要调用几次的那些题 46.0% 对
+52.5%（RK3588，`w8`）。在服务端设的默认值对所有没给这些字段的请求生效：
+
+```bash
+python -m rcdl.llm.serve qwen3.5-2b-w8 --host 0.0.0.0 --presence-penalty 2.0
+```
 
 除了模型本身要用的包（`tokenizers`，看图还要 `pillow`），服务只用 Python 标准库。它的接口：
 
@@ -458,7 +468,7 @@ json.loads(r.choices[0].message.content)        # {"city": "...", "temp_c": ...}
 
 | 字段 | |
 |---|---|
-| `messages` | system、user、assistant 和 tool 消息；消息的 content 是字符串，或 `text` 与 `image_url` 部分组成的列表 |
+| `messages` | system（或 developer，当作 system）、user、assistant 和 tool 消息；消息的 content 是字符串，或 `text` 与 `image_url` 部分组成的列表 |
 | `max_tokens` 或 `max_completion_tokens` | 回复最多多少个 token；不给时最多 512 个，或上下文剩下的长度 |
 | `temperature`、`top_p`、`presence_penalty`、`frequency_penalty`、`logit_bias`、`seed`、`stop` | 与 OpenAI 的定义相同 |
 | `top_k`、`min_p`、`repetition_penalty` | 见[采样](#采样) |
@@ -467,6 +477,8 @@ json.loads(r.choices[0].message.content)        # {"city": "...", "temp_c": ...}
 | `response_format`、`grammar` | 结构化输出，见上 |
 | `logprobs`、`top_logprobs` | 对数概率，见上 |
 | `enable_thinking`，或 `chat_template_kwargs: {"enable_thinking": true}` | 开启思考 |
+
+请求没给的采样字段（`temperature`、`top_p`、`top_k`、`min_p` 和三种惩罚）用服务端的默认值，即同名的选项。
 
 **返回的内容：**
 

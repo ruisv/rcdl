@@ -128,6 +128,29 @@ def test_a_reply_without_thinking_is_all_content():
     assert m["content"] == "Paris." and "reasoning_content" not in m
 
 
+@pytest.mark.parametrize("dialect", ["", "qwen2.5", "qwen3", "qwen3-instruct", "qwen3.5", "lfm3"])
+def test_a_developer_message_is_the_system_message(dialect):
+    """OpenAI's developer role, which clients written for its newer models send in place of system:
+    the same prompt as a system message, in every dialect; where a system message has to come first,
+    so does a developer message."""
+    fmt = cf.ChatFormat(dialect=dialect)
+    later = [{"role": "user", "content": "Hi"}, {"role": "system", "content": "Be brief."},
+             {"role": "user", "content": "Again?"}]
+    for messages, tools in (CASES["system + user"], CASES["empty system"], CASES["tools + system"], (later, None)):
+        if tools and not fmt.tool_format:
+            continue
+        dev = [dict(m, role="developer") if m["role"] == "system" else m for m in messages]
+        try:
+            want = fmt.render(messages, tools=tools)
+        except cf.ChatError:
+            with pytest.raises(cf.ChatError, match="must come first"):
+                fmt.render(dev, tools=tools)
+            continue
+        assert fmt.render(dev, tools=tools) == want
+    with pytest.raises(cf.ChatError, match="system, developer, user, assistant or tool"):
+        fmt.render([{"role": "critic", "content": "?"}])
+
+
 # ── LFM3 ──────────────────────────────────────────────────────────────────────────────
 # The template belongs to the model (its own license): read from the converted model directory
 # (RCDL_LLM_LFM3) or the checkpoint's template file (RCDL_LFM3_TEMPLATE); skipped without either.

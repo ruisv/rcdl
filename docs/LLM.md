@@ -416,6 +416,20 @@ python -m rcdl.llm.serve qwen3.5-0.8b-w8 --host 0.0.0.0 --port 8000 --api-key ch
 | `--prefix-cache` | 8 | how many contexts are saved to continue from |
 | `--name` | the directory's name | the model id that `/v1/models` reports |
 | `--front` | none | `HOST:PORT`: the model's first layers run on another board ([one model over two boards](#one-model-over-two-boards)) |
+| `--temperature`, `--top-p`, `--top-k`, `--min-p`, `--presence-penalty`, `--frequency-penalty`, `--repetition-penalty` | none: greedy, no penalties | the sampling of a request that does not set these fields itself |
+
+**A client that sends no sampling parameters** (some agent frameworks cannot) gets greedy decoding,
+the best for tool calls. A long greedy reply can fall into a loop, though, the same passage over and
+over, and Qwen's suggested settings ([Sampling](#sampling)) all carry a `presence_penalty` against
+it. The penalty costs tool calls: it also pushes down the markup a second call repeats. On BFCL v3's
+1240 questions the 2B with greedy and `presence_penalty` 2.0 made the right call 71.8% of the time
+against greedy's 75.0%, and on the questions that call one function several times 46.0% against
+52.5% (RK3588, `w8`). Defaults set on the server apply to every request that does not set the
+fields itself:
+
+```bash
+python -m rcdl.llm.serve qwen3.5-2b-w8 --host 0.0.0.0 --presence-penalty 2.0
+```
 
 Besides what the model needs (`tokenizers`, and `pillow` for images), the server uses only
 Python's standard library. Its endpoints:
@@ -527,7 +541,7 @@ N most likely tokens at that step, in OpenAI's shape.
 
 | field | |
 |---|---|
-| `messages` | system, user, assistant and tool messages; a message's content is a string or a list of `text` and `image_url` parts |
+| `messages` | system (or developer, taken as system), user, assistant and tool messages; a message's content is a string or a list of `text` and `image_url` parts |
 | `max_tokens` or `max_completion_tokens` | the most tokens the reply may have; without it, up to 512 tokens or what is left of the context |
 | `temperature`, `top_p`, `presence_penalty`, `frequency_penalty`, `logit_bias`, `seed`, `stop` | as OpenAI defines them |
 | `top_k`, `min_p`, `repetition_penalty` | as in [Sampling](#sampling) |
@@ -536,6 +550,9 @@ N most likely tokens at that step, in OpenAI's shape.
 | `response_format`, `grammar` | structured output, see above |
 | `logprobs`, `top_logprobs` | log probabilities, see above |
 | `enable_thinking`, or `chat_template_kwargs: {"enable_thinking": true}` | thinking on |
+
+A sampling field the request leaves out (`temperature`, `top_p`, `top_k`, `min_p` and the three
+penalties) takes the server's default, set with the option of the same name.
 
 **What comes back:**
 

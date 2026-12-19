@@ -160,8 +160,11 @@ class ChatFormat:
         if not isinstance(messages, list) or not messages:
             raise ChatError("messages[] required")
         for m in messages:
-            if not isinstance(m, dict) or m.get("role") not in ("system", "user", "assistant", "tool"):
-                raise ChatError("each message needs a role of system, user, assistant or tool")
+            if not isinstance(m, dict) or m.get("role") not in ("system", "developer", "user", "assistant", "tool"):
+                raise ChatError("each message needs a role of system, developer, user, assistant or tool")
+        # OpenAI's developer role is the system prompt by another name (clients written for its newer
+        # models send it); the templates know only system.
+        messages = [dict(m, role="system") if m["role"] == "developer" else m for m in messages]
         if self.dialect == "lfm3":            # (its template takes content parts itself)
             if tools and not (isinstance(tools, list) and all(isinstance(t, dict) for t in tools)):
                 raise ChatError("tools must be an array of objects")
@@ -290,7 +293,7 @@ class ChatFormat:
             content = _text(m.get("content")).strip()
             if role == "system":
                 if i > 0:
-                    raise ChatError("a system message must come first")
+                    raise ChatError("a system (or developer) message must come first")
             elif role == "user":
                 out.append(f"{IM_START}user\n{content}{IM_END}\n")
             elif role == "assistant":

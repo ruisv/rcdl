@@ -6,8 +6,15 @@ RCDL 的所有重要变更都记录在这里。格式遵循 [Keep a Changelog](h
 
 ## [Unreleased]
 
+### 新增
+- **大模型服务：服务端的默认采样参数。**`rcdl.llm.serve` 新增 `--temperature`、`--top-p`、`--top-k`、`--min-p`、`--presence-penalty`、`--frequency-penalty` 与 `--repetition-penalty`：请求没给这些字段时用它们，请求自己给的优先；都不设时与以前一样，greedy、不惩罚。适合传不了采样参数的客户端（有些 agent 框架做不到）：greedy 的长回复可能复读，Qwen 建议的参数都带 `presence_penalty`；不过它会让工具调用变差（2B 在 BFCL v3 上 75.0% → 71.8%，见 `docs/LLM.zh.md`）。按 [#5](https://github.com/ruisv/rcdl/issues/5) 的建议加入。
+- **大模型：认 OpenAI 的 `developer` 角色。**为 OpenAI 新模型写的客户端用它代替 `system`。以前服务返回 400（`each message needs a role of system, user, assistant or tool`），现在当作 system 消息处理，Python 的 `chat` 等也一样；和 system 消息一样，Qwen3.5 要求它排在最前面。来自 [#5](https://github.com/ruisv/rcdl/issues/5) 的反馈。
+
 ### 变更
 - **大模型：Qwen3.5-2B、LFM3 与 d1 的 prompt 快 1.5–2 倍。**这几个模型的 `mlp.down` 输入通道多（2B 6144，LFM3 / d1 7680），NPU 的卷积缓冲在一组权重之外只剩一个 bank 给输入，64 个 token 的块被切成十几个列带（2B 13 个，LFM3 / d1 16 个），每一带都把这一层的权重重读一遍。现在 `w8` 模型的这一层沿输入通道切成每段不超过 2048 的几段，每段一个列带，各段的 float32 累加和在 CPU 上相加，结果逐位不变。RK3588S 固定频率：2B 的 4,096 / 16,384 token prompt 从 19.2 / 83.7 s 降到 11.7 / 54.0 s；LFM3-1.7B 的 512 / 8,192 token 从 2.7 / 50.3 s 降到 1.4 / 26.7 s；d1 的决策快一倍；0.8B 的 prompt 快 1–3%。逐 token 生成慢约 1%（每层多几个 NPU 任务）。`fp16` 层不切：它的部分和只能以 fp16 写出，结果会变。来自 [#7](https://github.com/ruisv/rcdl/pull/7)（感谢 crouchggj）。
+
+### 修复
+- **大模型服务：对话请求缺少 `messages`，或者它不是消息对象组成的数组时，连接直接断开。**现在返回 400。
 
 ## [0.10.1] - 2026-12-18
 

@@ -3,6 +3,7 @@
 
     python -m rcdl.llm.serve MODEL_DIR [--host 0.0.0.0] [--port 8000] [--api-key KEY]
                                        [--max-context 8192] [--front HOST:PORT] [--sequences 4]
+                                       [--temperature X] [--top-p X] [--top-k N] [--presence-penalty X] ...
 
 Endpoints: GET /health, GET /v1/models, POST /v1/chat/completions (streaming with
 "stream": true; thinking with "enable_thinking": true or chat_template_kwargs; tools, returned as
@@ -19,7 +20,10 @@ Request fields: messages / prompt, max_tokens (or max_completion_tokens), temper
 top_k, min_p, repetition_penalty, presence_penalty, frequency_penalty, logit_bias, seed, stop (a
 string or a list), stream (with stream_options.include_usage), tools, logprobs (chat: true, with
 top_logprobs 0..20; completions: 0..5), response_format (text, json_object, or json_schema with
-its schema) and grammar (GBNF, llama.cpp's field). Refused: n > 1.
+its schema) and grammar (GBNF, llama.cpp's field). Refused: n > 1. A sampling field a request leaves
+out takes the server's default (--temperature, --top-p, --top-k, --min-p, --repetition-penalty,
+--presence-penalty, --frequency-penalty), and without one is off: greedy, no penalties. A message's
+role is system, developer (OpenAI's newer name for system, taken as one), user, assistant or tool.
 
 Structured output: the reply is constrained to the grammar token by token, so it is always a
 match (unless max_tokens cuts it short: finish_reason "length"). With thinking on, the grammar
@@ -45,6 +49,10 @@ BATCHER = None  # --sequences > 1: the requests generate together
 NAME = ""
 API_KEY: Optional[str] = None
 LOCK = threading.Lock()
+# The server's sampling defaults (--temperature and the like), for the fields a request leaves out.
+DEFAULTS: dict = {}
+_KNOBS = (("temperature", float), ("top_p", float), ("top_k", int), ("min_p", float), ("repetition_penalty", float),
+          ("presence_penalty", float), ("frequency_penalty", float))
 
 
 def _logprobs(body: dict, chat: bool) -> int:
@@ -107,14 +115,14 @@ def _sampling(body: dict, chat: bool = True) -> dict:
     if gbnf:
         MODEL.grammar(gbnf)  # (a grammar that does not parse is the request's error, before anything runs)
         out["grammar"] = gbnf
-    for key, kind in (("temperature", float), ("top_p", float), ("top_k", int), ("min_p", float),
-                      ("repetition_penalty", float), ("presence_penalty", float), ("frequency_penalty", float),
-                      ("seed", int)):
+    for key, kind in _KNOBS + (("seed", int),):
         if body.get(key) is not None:
             try:
                 out[key] = kind(body[key])
             except (TypeError, ValueError):
                 raise ValueError(f"{key}: not a number") from None
+        elif key in DEFAULTS:
+            out[key] = DEFAULTS[key]
     bias = body.get("logit_bias")
     if bias:
         if not isinstance(bias, dict):
@@ -358,6 +366,8 @@ class Handler(BaseHTTPRequestHandler):
     def _chat(self, body: dict):
         sampling = _sampling(body)  # (its errors before a stream starts)
         messages = body.get("messages")
+        if not isinstance(messages, list) or not messages or not all(isinstance(m, dict) for m in messages):
+            raise ValueError("messages: a non-empty array of message objects")
         tools = body.get("tools") or None
         kw = body.get("chat_template_kwargs") or {}
         thinking = bool(body.get("enable_thinking", kw.get("enable_thinking", False)))
@@ -479,7 +489,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main(argv=None):
-    global MODEL, NAME, API_KEY, BATCHER
+    global MODEL, NAME, API_KEY, BATCHER, DEFAULTS
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("model_dir")
     ap.add_argument("--host", default="127.0.0.1")
@@ -492,7 +502,12 @@ def main(argv=None):
                     help="the model's first layers run on another board (python -m rcdl.llm.front there)")
     ap.add_argument("--sequences", type=int, default=1,
                     help="requests generating together, 1 to 4 (each more: a context's memory)")
+    g = ap.add_argument_group("sampling", "defaults for the requests that do not set these fields themselves "
+                                          "(without them: greedy, no penalties)")
+    for key, kind in _KNOBS:
+        g.add_argument("--" + key.replace("_", "-"), type=kind, default=None, metavar="X")
     a = ap.parse_args(argv)
+    DEFAULTS = {key: getattr(a, key) for key, _ in _KNOBS if getattr(a, key) is not None}
     MODEL = load(a.model_dir, max_context=a.max_context, prefix_cache=a.prefix_cache, front=a.front,
                  sequences=a.sequences)
     if a.sequences > 1:
@@ -501,7 +516,9 @@ def main(argv=None):
     NAME = a.name or os.path.basename(os.path.normpath(a.model_dir))
     API_KEY = a.api_key
     srv = ThreadingHTTPServer((a.host, a.port), Handler)
-    print(f"serving {NAME} on http://{a.host}:{a.port}/v1", flush=True)
+    print(f"serving {NAME} on http://{a.host}:{a.port}/v1"
+          + (" (sampling by default: " + ", ".join(f"{k} {v}" for k, v in DEFAULTS.items()) + ")" if DEFAULTS else ""),
+          flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
