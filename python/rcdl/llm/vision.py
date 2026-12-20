@@ -25,6 +25,15 @@ in pieces, its 3 x 3 convolutions on the CPU between them, so one build takes ev
     for f in out/vision_576_p*.onnx; do PYTHONPATH=scripts python -m rnpu $f ${f%.onnx}.rnpu \
         --precision fp16 --sample ${f%.onnx}_sample.npz; done
     python -m rcdl.llm.vision attach lfm3-vl-2b-w8 out/vision_576_p0.rnpu
+
+PaddleOCR-VL's tower (SigLIP's NaViT: 14 x 14 patches, a learned position table resampled to each
+image's grid, a 2D rotary embedding) and its projector compile as one piece per patch count; a model
+directory may hold several, and an image runs on the smallest that takes it:
+
+    python -m rcdl.llm.vision export-pocr PaddleOCR-VL-1.8 out/ --image crop.png --patches 1024
+    PYTHONPATH=scripts python -m rnpu out/pocr_vision_1024.onnx out/pocr_vision_1024.rnpu \
+        --precision fp16 --sample out/pocr_vision_1024_sample.npz
+    python -m rcdl.llm.vision attach paddleocr-vl-1.8-w8 out/pocr_vision_1024.rnpu
 """
 from __future__ import annotations
 
@@ -424,13 +433,211 @@ class Lfm3Vision:
         return np.ascontiguousarray(np.stack([p, p, p], 1))
 
 
+# ── PaddleOCR-VL ─────────────────────────────────────────────────────────────────────
+# PaddleOCR-VL's tower: SigLIP's NaViT over 14 x 14 patches (one frame), the learned 27 x 27 position
+# table resampled to the image's grid (bilinear, corners not aligned), 27 pre-norm layers (LayerNorm,
+# multi-head attention with biases and a 2D rotary embedding, a tanh-GELU MLP), a final LayerNorm;
+# then the projector: a LayerNorm, each 2 x 2 block's four rows side by side through Linear, GELU
+# (erf), Linear. Hugging Face lays the patches out row by row; full attention does not care about the
+# order, so the board keeps them in merge-block order, as for Qwen3.5, and the merge is a reshape.
+POCR_PATCH = 14
+POCR_FACTOR = POCR_PATCH * MERGE
+POCR_PLACEHOLDER = "<|IMAGE_START|><|IMAGE_PLACEHOLDER|><|IMAGE_END|>"
+
+
+def pocr_smart_resize(height: int, width: int, min_pixels: int, max_pixels: int,
+                      factor: int = POCR_FACTOR) -> Tuple[int, int]:
+    """The size PaddleOCR-VL's image processor resizes an image to: a side under `factor` is first
+    brought up to it (the other scaled with it, rounded), then both rounded to multiples of
+    `factor`, scaled down past max_pixels or up below min_pixels (Python's rounding throughout)."""
+    if height <= 0 or width <= 0:
+        raise ValueError(f"an image's sides must be positive ({width} x {height})")
+    if height < factor:
+        width, height = round(width * factor / height), factor
+    if width < factor:
+        height, width = round(height * factor / width), factor
+    if max(height, width) / min(height, width) > 200:
+        raise ValueError(f"an image's aspect ratio must be under 200 ({width} x {height})")
+    h, w = round(height / factor) * factor, round(width / factor) * factor
+    if h * w > max_pixels:
+        beta = math.sqrt(height * width / max_pixels)
+        h, w = math.floor(height / beta / factor) * factor, math.floor(width / beta / factor) * factor
+    elif h * w < min_pixels:
+        beta = math.sqrt(min_pixels / (height * width))
+        h, w = math.ceil(height * beta / factor) * factor, math.ceil(width * beta / factor) * factor
+    return h, w
+
+
+def pocr_grid(shape) -> Tuple[int, int]:
+    """A resized image's (sides a multiple of 28) patch grid, rows x columns."""
+    h, w = shape[0], shape[1]
+    if h % POCR_FACTOR or w % POCR_FACTOR or not h or not w:
+        raise ValueError(f"a PaddleOCR-VL image's sides are a multiple of {POCR_FACTOR} ({w} x {h})")
+    return h // POCR_PATCH, w // POCR_PATCH
+
+
+def pocr_patches(rgb: np.ndarray, mean=(0.5, 0.5, 0.5), std=(0.5, 0.5, 0.5)) -> np.ndarray:
+    """An H x W x 3 uint8 RGB image (sides a multiple of 28) -> the tower's input, [(H/14)(W/14),
+    588] float32 in merge-block order, each patch flattened channel, row, column. The arithmetic is
+    the processor's (x / 255 in float64, then (x - mean) / std in float32): the same bits."""
+    gh, gw = pocr_grid(rgb.shape)
+    x = (rgb.astype(np.float64) * (1 / 255)).astype(np.float32)
+    x = (x - np.asarray(mean, np.float32)) / np.asarray(std, np.float32)
+    x = x.transpose(2, 0, 1).reshape(3, gh // MERGE, MERGE, POCR_PATCH, gw // MERGE, MERGE, POCR_PATCH)
+    x = x.transpose(1, 4, 2, 5, 0, 3, 6)
+    return np.ascontiguousarray(x.reshape(gh * gw, 3 * POCR_PATCH * POCR_PATCH), dtype=np.float32)
+
+
+def pocr_raster(rows: np.ndarray, gh: int, gw: int) -> np.ndarray:
+    """Rows in merge-block order (pocr_patches') -> raster order, Hugging Face's."""
+    r, c = patch_rows_cols(gh, gw)
+    out = np.empty_like(rows)
+    out[r * gw + c] = rows
+    return out
+
+
+def pocr_pos_embed(table: np.ndarray, gh: int, gw: int) -> np.ndarray:
+    """The learned position table (side x side rows) resampled to a gh x gw grid, bilinear with the
+    corners not aligned (torch's interpolate), in merge-block order: [gh * gw, dim] float32."""
+    side = int(round(math.sqrt(table.shape[0])))
+    t = np.asarray(table, np.float32).reshape(side, side, -1)
+
+    def taps(n):
+        src = np.maximum((np.arange(n, dtype=np.float32) + np.float32(0.5)) * np.float32(side / n) - np.float32(0.5),
+                         np.float32(0))
+        i0 = np.minimum(np.floor(src).astype(np.int64), side - 1)
+        i1 = np.minimum(i0 + 1, side - 1)
+        l1 = (src - i0).astype(np.float32)
+        return i0, i1, (np.float32(1) - l1).astype(np.float32), l1
+
+    y0, y1, wy0, wy1 = taps(gh)
+    x0, x1, wx0, wx1 = taps(gw)
+    top = t[y0][:, x0] * wx0[None, :, None] + t[y0][:, x1] * wx1[None, :, None]
+    bot = t[y1][:, x0] * wx0[None, :, None] + t[y1][:, x1] * wx1[None, :, None]
+    grid_rows = (top * wy0[:, None, None] + bot * wy1[:, None, None]).reshape(gh * gw, -1)
+    r, c = patch_rows_cols(gh, gw)
+    return np.ascontiguousarray(grid_rows[r * gw + c], dtype=np.float32)
+
+
+def pocr_inputs(rgb: np.ndarray, table: np.ndarray, inv_freq: np.ndarray, capacity: int, mean=(0.5, 0.5, 0.5),
+                std=(0.5, 0.5, 0.5), tables: Optional[tuple] = None) -> list:
+    """A prepared image (sides a multiple of 28) -> the tower's inputs, padded to `capacity`
+    patches: patches [capacity, 588], position embedding, rotary cos and sin ([capacity, 1, 72]),
+    attention mask ([1, 1, capacity]: 0 for the image's patches, MASKED for the padding). tables:
+    the grid's (position embedding, cos, sin), when they are at hand."""
+    gh, gw = pocr_grid(rgb.shape)
+    n = gh * gw
+    if n > capacity:
+        raise ValueError(f"{rgb.shape[1]} x {rgb.shape[0]} is past the encoder's {capacity} patches")
+    x = np.zeros((capacity, 3 * POCR_PATCH * POCR_PATCH), np.float32)
+    x[:n] = pocr_patches(rgb, mean, std)
+    p, c, s = tables if tables is not None else (pocr_pos_embed(table, gh, gw),) + rotary(inv_freq, gh, gw)
+    pos = np.zeros((capacity, table.shape[1]), np.float32)
+    pos[:n] = p
+    cos = np.ones((capacity, 1, c.shape[1]), np.float32)
+    sin = np.zeros((capacity, 1, s.shape[1]), np.float32)
+    cos[:n, 0], sin[:n, 0] = c, s
+    mask = np.zeros((1, 1, capacity), np.float32)
+    mask[..., n:] = MASKED
+    return [x, pos, cos, sin, mask]
+
+
+def pocr_positions(shape, start: int) -> np.ndarray:
+    """An image's rows' rotary positions in the language model, [(H/28)(W/28), 3] int32: start,
+    start + row, start + column over the merged grid, row by row. Text after the image continues at
+    start + max(H, W) / 28."""
+    gh, gw = pocr_grid(shape)
+    r, c = np.meshgrid(np.arange(gh // MERGE), np.arange(gw // MERGE), indexing="ij")
+    p = np.stack([np.zeros(r.size, np.int64), r.ravel(), c.ravel()], 1) + start
+    return np.ascontiguousarray(p, dtype=np.int32)
+
+
+class PaddleOcrVision:
+    """A model directory's PaddleOCR-VL vision encoder (model.json "vision", kind "paddleocr_vl"):
+    one or more compiled towers, each over a patch count; an image runs on the smallest that takes
+    it (the bigger ones load only when an image needs them)."""
+
+    def __init__(self, model_dir: str, spec: dict, core: Optional[int] = None):
+        """core: the NPU core the towers run on (None: all three)."""
+        self.spec = spec
+        enc = sorted(((int(e["patches"]), e["file"]) for e in spec["encoders"]), key=lambda e: e[0])
+        if not enc:
+            raise ValueError("model.json's vision lists no encoder: attach one (python -m rcdl.llm.vision attach)")
+        self._enc = [(n, os.path.join(model_dir, f)) for n, f in enc]
+        self.capacity = enc[-1][0]
+        self.min_pixels, self.max_pixels = int(spec["min_pixels"]), int(spec["max_pixels"])
+        self.image_token = int(spec["image_token"])
+        self.placeholder = spec.get("placeholder", POCR_PLACEHOLDER)
+        self.mean, self.std = spec.get("mean", (0.5,) * 3), spec.get("std", (0.5,) * 3)
+        tables = np.load(os.path.join(model_dir, spec["tables"]))
+        self._pos, self._inv_freq = tables["pos_embed"].astype(np.float32), tables["inv_freq"].astype(np.float32)
+        self._core = core
+        self._engines: dict = {}
+        self._grids: dict = {}  # (rows, columns) -> (position embedding, cos, sin)
+        self.last_patches = 0   # the patch count of the encoder the last image ran on
+
+    def engine(self, capacity: int):
+        e = self._engines.get(capacity)
+        if e is None:
+            from .. import Engine, NpuCore
+            core = {None: NpuCore.CORE_0_1_2, 0: NpuCore.CORE_0, 1: NpuCore.CORE_1, 2: NpuCore.CORE_2}[self._core]
+            e = self._engines[capacity] = Engine(dict(self._enc)[capacity], core)
+        return e
+
+    def prepare(self, image) -> np.ndarray:
+        """An image (path, PIL image or RGB array) -> the encoder's view of it: resized as the
+        processor does (sides a multiple of 28, aspect ratio kept, within the pixel budget; past
+        the biggest encoder, down to it), HxWx3 uint8 RGB."""
+        rgb = load_image(image)
+        h, w = pocr_smart_resize(rgb.shape[0], rgb.shape[1], self.min_pixels, self.max_pixels)
+        # (rounding a side up to 28 can take an extreme aspect ratio past the budget: then down to the biggest encoder)
+        if (h // POCR_PATCH) * (w // POCR_PATCH) > self.capacity:
+            h, w = pocr_smart_resize(rgb.shape[0], rgb.shape[1], POCR_FACTOR * POCR_FACTOR,
+                                     self.capacity * POCR_PATCH * POCR_PATCH)
+        return resize(rgb, h, w)
+
+    def tokens(self, shape) -> int:
+        gh, gw = pocr_grid(shape)
+        return gh * gw // (MERGE * MERGE)
+
+    def capacity_for(self, shape) -> int:
+        """The patch count of the encoder an image of this (prepared) shape runs on."""
+        gh, gw = pocr_grid(shape)
+        for n, _ in self._enc:
+            if gh * gw <= n:
+                return n
+        raise ValueError(f"{shape[1]} x {shape[0]} is past the biggest encoder's {self.capacity} patches")
+
+    def inputs(self, rgb: np.ndarray, capacity: Optional[int] = None) -> list:
+        g = pocr_grid(rgb.shape)
+        t = self._grids.get(g)
+        if t is None:
+            t = self._grids[g] = (pocr_pos_embed(self._pos, *g),) + rotary(self._inv_freq, *g)
+            while len(self._grids) > 8:
+                self._grids.pop(next(iter(self._grids)))
+        return pocr_inputs(rgb, self._pos, self._inv_freq, capacity or self.capacity_for(rgb.shape), self.mean,
+                           self.std, t)
+
+    def embed(self, rgb: np.ndarray) -> np.ndarray:
+        """A prepared image -> its rows, [tokens, hidden] float32."""
+        cap = self.capacity_for(rgb.shape)
+        out = np.asarray(self.engine(cap).infer(self.inputs(rgb, cap))[0]).reshape(cap // (MERGE * MERGE), -1)
+        self.last_patches = cap
+        return np.ascontiguousarray(out[:self.tokens(rgb.shape)], dtype=np.float32)
+
+    def positions(self, shape, start: int) -> np.ndarray:
+        return pocr_positions(shape, start)
+
+
 def open_vision(model_dir: str, spec: dict, core: Optional[int] = None):
     """A model directory's vision encoder, by its model.json "vision" entry."""
     kind = spec.get("kind", "qwen3.5")
     if kind == "lfm3":
         return Lfm3Vision(model_dir, spec, core)
+    if kind == "paddleocr_vl":
+        return PaddleOcrVision(model_dir, spec, core)
     if kind != "qwen3.5":
-        raise ValueError(f"a vision encoder of kind {kind!r}: this version reads qwen3.5 and lfm3")
+        raise ValueError(f"a vision encoder of kind {kind!r}: this version reads qwen3.5, lfm3 and paddleocr_vl")
     return Vision(model_dir, spec, core)
 
 
@@ -694,6 +901,112 @@ def export_lfm3(ckpt: str, out_dir: str, image: str, capacity: int = 576) -> lis
     return files
 
 
+def pocr_tower(ckpt: str):  # pragma: no cover (torch)
+    """A PaddleOCR-VL checkpoint's vision tower and projector as the graph the NPU runs (our own torch
+    code over the checkpoint's weights, float32): forward(patches, pos, cos, sin, mask) -> rows, the
+    inputs those of pocr_inputs; and the tables the board needs (position table, rotary
+    frequencies). (The rotary products, broadcast over the heads, run on the CPU between the
+    NPU's pieces: about a tenth of the tower's time on the board.)"""
+    import torch
+    from .convert import SafeTensors
+
+    F = torch.nn.functional
+    cfg = json.load(open(os.path.join(ckpt, "config.json")))
+    v = cfg["vision_config"]
+    if v["patch_size"] != POCR_PATCH or v["spatial_merge_size"] != MERGE or v["hidden_act"] != "gelu_pytorch_tanh":
+        raise ValueError("a PaddleOCR-VL tower of another shape (patch, merge, activation)")
+    files = sorted(f for f in os.listdir(ckpt) if f.endswith(".safetensors"))
+    src = SafeTensors([os.path.join(ckpt, f) for f in files])
+    pre = "visual.vision_model."
+    C, nh, L = v["hidden_size"], v["num_attention_heads"], v["num_hidden_layers"]
+    hd, eps = C // nh, v["layer_norm_eps"]
+
+    def w(name):
+        return torch.from_numpy(np.ascontiguousarray(src.get(name), dtype=np.float32))
+
+    # rotate_half as a product: x @ R = cat(-x[half:], x[:half]) (on the NPU, not a slice and a concat)
+    half = hd // 2
+    R = torch.zeros(hd, hd)
+    R[torch.arange(half) + half, torch.arange(half)] = -1.0
+    R[torch.arange(half), torch.arange(half) + half] = 1.0
+
+    class Tower(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("R", R.clone())
+            pw = w(pre + "embeddings.patch_embedding.weight")
+            self.register_buffer("pw", pw.reshape(pw.shape[0], -1).clone())
+            self.register_buffer("pb", w(pre + "embeddings.patch_embedding.bias"))
+            for j in range(L):
+                p = f"{pre}encoder.layers.{j}."
+                for n in ("layer_norm1", "layer_norm2"):
+                    self.register_buffer(f"{n}_w{j}", w(p + n + ".weight"))
+                    self.register_buffer(f"{n}_b{j}", w(p + n + ".bias"))
+                for n in ("q_proj", "k_proj", "v_proj", "out_proj"):
+                    self.register_buffer(f"{n}_w{j}", w(p + "self_attn." + n + ".weight"))
+                    self.register_buffer(f"{n}_b{j}", w(p + "self_attn." + n + ".bias"))
+                for n in ("fc1", "fc2"):
+                    self.register_buffer(f"{n}_w{j}", w(p + "mlp." + n + ".weight"))
+                    self.register_buffer(f"{n}_b{j}", w(p + "mlp." + n + ".bias"))
+            self.register_buffer("post_w", w(pre + "post_layernorm.weight"))
+            self.register_buffer("post_b", w(pre + "post_layernorm.bias"))
+            for n in ("pre_norm.weight", "pre_norm.bias", "linear_1.weight", "linear_1.bias", "linear_2.weight",
+                      "linear_2.bias"):
+                self.register_buffer("pj_" + n.replace(".", "_"), w("mlp_AR." + n))
+
+        def b(self, name):
+            return getattr(self, name)
+
+        def forward(self, x, pos, cos, sin, mask):
+            n = x.shape[0]
+            h = F.linear(x, self.pw, self.pb) + pos
+            for j in range(L):
+                y = F.layer_norm(h, (C,), self.b(f"layer_norm1_w{j}"), self.b(f"layer_norm1_b{j}"), eps)
+                q = F.linear(y, self.b(f"q_proj_w{j}"), self.b(f"q_proj_b{j}")).reshape(n, nh, hd)
+                k = F.linear(y, self.b(f"k_proj_w{j}"), self.b(f"k_proj_b{j}")).reshape(n, nh, hd)
+                val = F.linear(y, self.b(f"v_proj_w{j}"), self.b(f"v_proj_b{j}")).reshape(n, nh, hd)
+                q = q * cos + (q @ self.R) * sin
+                k = k * cos + (k @ self.R) * sin
+                q, k, val = q.transpose(0, 1), k.transpose(0, 1), val.transpose(0, 1)
+                a = torch.softmax((q @ k.transpose(1, 2)) * (hd ** -0.5) + mask, dim=-1) @ val
+                h = h + F.linear(a.transpose(0, 1).reshape(n, C), self.b(f"out_proj_w{j}"), self.b(f"out_proj_b{j}"))
+                y = F.layer_norm(h, (C,), self.b(f"layer_norm2_w{j}"), self.b(f"layer_norm2_b{j}"), eps)
+                y = F.gelu(F.linear(y, self.b(f"fc1_w{j}"), self.b(f"fc1_b{j}")), approximate="tanh")
+                h = h + F.linear(y, self.b(f"fc2_w{j}"), self.b(f"fc2_b{j}"))
+            h = F.layer_norm(h, (C,), self.post_w, self.post_b, eps)
+            y = F.layer_norm(h, (C,), self.pj_pre_norm_weight, self.pj_pre_norm_bias, 1e-5)
+            y = y.reshape(n // (MERGE * MERGE), MERGE * MERGE * C)
+            y = F.gelu(F.linear(y, self.pj_linear_1_weight, self.pj_linear_1_bias))
+            return F.linear(y, self.pj_linear_2_weight, self.pj_linear_2_bias)
+
+    table = src.get(pre + "embeddings.position_embedding.weight").astype(np.float32)
+    dim = hd // 2
+    inv_freq = (1.0 / (10000.0 ** (np.arange(0, dim, 2, dtype=np.float32) / dim))).astype(np.float32)
+    return Tower().eval(), table, inv_freq
+
+
+def export_pocr(ckpt: str, out_dir: str, image: str, capacity: int = 1024,
+                max_pixels: int = 1003520) -> str:  # pragma: no cover (torch)
+    """A PaddleOCR-VL checkpoint's tower over `capacity` patches -> out_dir/pocr_vision_<capacity>.onnx
+    (inputs: patches, position embedding, rotary cos and sin, attention mask), the tables the board
+    needs -> out_dir/pocr_vision_<capacity>.npz, and the compiler's sample (its fp16 ranges):
+    `image` (a document crop, prepared as the board prepares it, within the capacity) ->
+    out_dir/pocr_vision_<capacity>_sample.npz."""
+    import torch
+    tower, table, inv_freq = pocr_tower(ckpt)
+    os.makedirs(out_dir, exist_ok=True)
+    stem = os.path.join(out_dir, f"pocr_vision_{capacity}")
+    rgb = load_image(image)
+    h, w = pocr_smart_resize(rgb.shape[0], rgb.shape[1], 112896, min(max_pixels, capacity * POCR_PATCH * POCR_PATCH))
+    x = pocr_inputs(resize(rgb, h, w), table, inv_freq, capacity)
+    args = tuple(torch.from_numpy(a) for a in x)
+    torch.onnx.export(tower, args, stem + ".onnx", input_names=["patches", "pos", "cos", "sin", "mask"],
+                      output_names=["rows"], opset_version=17, dynamo=False)
+    np.savez(stem + ".npz", kind="paddleocr_vl", pos_embed=table, inv_freq=inv_freq, patches=np.int64(capacity))
+    np.savez(stem + "_sample.npz", **{f"in{k}": a for k, a in enumerate(x)})
+    return stem + ".onnx"
+
+
 def attach(model_dir: str, rnpu: str, min_pixels: int = 65536, max_pixels: Optional[int] = None) -> dict:
     """Copies the compiled encoder and its tables (the .npz beside it) into the model directory
     and records them in model.json. max_pixels: the encoder's patches' worth by default. An
@@ -704,6 +1017,8 @@ def attach(model_dir: str, rnpu: str, min_pixels: int = 65536, max_pixels: Optio
         m = json.load(f)
     special = m.get("tokenizer", {}).get("special", {})
     base = os.path.splitext(rnpu)[0]
+    if os.path.basename(base).startswith("pocr_vision_"):
+        return _attach_pocr(model_dir, m, rnpu, max_pixels)
     lfm3 = base.endswith("_p0")
     if lfm3:
         if m.get("arch") != "lfm3_hybrid" or "<|image|>" not in special:
@@ -759,6 +1074,49 @@ def attach(model_dir: str, rnpu: str, min_pixels: int = 65536, max_pixels: Optio
     return m["vision"]
 
 
+def _attach_pocr(model_dir: str, m: dict, rnpu: str, max_pixels: Optional[int]) -> dict:
+    """attach for a PaddleOCR-VL tower: adds it to the model's encoders (one per patch count; an
+    encoder of the same count is replaced). max_pixels: the pictures' budget, at most the biggest
+    encoder's patches' worth (default: the processor's 1,003,520, or that worth if smaller)."""
+    special = m.get("tokenizer", {}).get("special", {})
+    if m.get("tokenizer", {}).get("chat_dialect") != "paddleocr_vl" or "<|IMAGE_PLACEHOLDER|>" not in special:
+        raise ValueError("a PaddleOCR-VL encoder goes with a PaddleOCR-VL language model (python -m rcdl.llm.convert)")
+    tables = os.path.splitext(rnpu)[0] + ".npz"
+    if not os.path.isfile(tables):
+        raise ValueError(f"no {os.path.basename(tables)} beside the encoder (python -m rcdl.llm.vision export-pocr)")
+    z = np.load(tables)
+    capacity = int(z["patches"])
+    prev = m.get("vision", {}) if m.get("vision", {}).get("kind") == "paddleocr_vl" else {}
+    old_tables = prev.get("tables")
+    if old_tables:  # every encoder of a model shares one table file: the same tables
+        o = np.load(os.path.join(model_dir, old_tables))
+        if not (np.array_equal(o["pos_embed"], z["pos_embed"]) and np.array_equal(o["inv_freq"], z["inv_freq"])):
+            raise ValueError("this encoder's tables differ from the model's other encoders': export them from one checkpoint")
+    for src in (rnpu,) + (() if old_tables else (tables,)):
+        dst = os.path.join(model_dir, os.path.basename(src) if src == rnpu else "pocr_vision_tables.npz")
+        if os.path.abspath(dst) != os.path.abspath(src):
+            shutil.copyfile(src, dst)
+    encoders = [e for e in prev.get("encoders", []) if int(e["patches"]) != capacity]
+    encoders = sorted(encoders + [{"patches": capacity, "file": os.path.basename(rnpu)}], key=lambda e: e["patches"])
+    biggest = encoders[-1]["patches"] * POCR_PATCH * POCR_PATCH
+    hi = max_pixels or min(1003520, biggest)  # (the processor's own budget, or what the encoders take)
+    if hi > biggest:
+        raise ValueError(f"max_pixels {hi} is past the biggest encoder's {encoders[-1]['patches']} patches ({biggest} pixels)")
+    m["vision"] = {"kind": "paddleocr_vl", "encoders": encoders, "tables": "pocr_vision_tables.npz",
+                   "min_pixels": min(112896, hi), "max_pixels": hi, "patch": POCR_PATCH, "merge": MERGE, "temporal": 1,
+                   "image_token": special["<|IMAGE_PLACEHOLDER|>"], "placeholder": POCR_PLACEHOLDER,
+                   "mean": [0.5] * 3, "std": [0.5] * 3}
+    from .convert import sha256
+    files = m.setdefault("files", {})
+    for f in [f for f in files if f.startswith("pocr_vision_")]:
+        del files[f]
+    for f in [e["file"] for e in encoders] + ["pocr_vision_tables.npz"]:
+        files[f] = sha256(os.path.join(model_dir, f))
+    with open(os.path.join(model_dir, "model.json"), "w", encoding="utf-8") as f:
+        json.dump(m, f, indent=1, ensure_ascii=False)
+    return m["vision"]
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -771,6 +1129,11 @@ def main(argv=None):
     x.add_argument("out_dir")
     x.add_argument("--image", required=True, help="a photo: the compiler sets the pieces' fp16 ranges by it")
     x.add_argument("--patches", type=int, default=576, help="the encoder's patch count (576: 147,456 pixels)")
+    pc = sub.add_parser("export-pocr", help="a PaddleOCR-VL tower and projector -> ONNX and its tables (torch)")
+    pc.add_argument("ckpt")
+    pc.add_argument("out_dir")
+    pc.add_argument("--image", required=True, help="a document crop: the compiler sets the fp16 ranges by it")
+    pc.add_argument("--patches", type=int, default=1024, help="the encoder's patch count (1024: 200,704 pixels)")
     a = sub.add_parser("attach", help="add a compiled encoder to a converted model")
     a.add_argument("model_dir")
     a.add_argument("rnpu")
@@ -778,10 +1141,12 @@ def main(argv=None):
                    help="the pictures' pixel budget (default: the encoder's patches' worth; a d1 model rounds its "
                         "pictures' sides up past it, so its encoder takes some patches more)")
     args = ap.parse_args(argv)
-    if args.cmd in ("export", "export-lfm3") and args.patches % (MERGE * MERGE):
+    if args.cmd in ("export", "export-lfm3", "export-pocr") and args.patches % (MERGE * MERGE):
         sys.exit(f"--patches must be a multiple of {MERGE * MERGE}")
     if args.cmd == "export":
         print(export(args.ckpt, args.out_dir, args.patches))
+    elif args.cmd == "export-pocr":
+        print(export_pocr(args.ckpt, args.out_dir, args.image, args.patches))
     elif args.cmd == "export-lfm3":
         print("\n".join(export_lfm3(args.ckpt, args.out_dir, args.image, args.patches)))
     else:

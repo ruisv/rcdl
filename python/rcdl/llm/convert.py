@@ -260,8 +260,10 @@ def to_w8(W):
 
 def qwen35(src: SafeTensors, cfg: dict, precision: str, rotate: bool = True, seed: int = 0, w4: str = ""):
     t = cfg["text_config"]
-    # Qwen3.5 (hybrid: Gated DeltaNet and gated attention, norms scaled by 1 + w) or dense Qwen3
-    # (attention only, no output gate, norms scaled by w); the same engine runs both.
+    # Qwen3.5 (hybrid: Gated DeltaNet and gated attention, norms scaled by 1 + w) or a dense model
+    # (attention only, no output gate, norms scaled by w): Qwen3, or PaddleOCR-VL's ERNIE-4.5
+    # decoder (no query / key norms, a vocabulary head of its own, contiguous multimodal RoPE
+    # sections); the same engine runs them all.
     hybrid = "layer_types" in t and "linear_num_value_heads" in t
     pre = "model.language_model." if any(k.startswith("model.language_model.") for k in src.index) else "model."
     H, L, I = t["hidden_size"], t["num_hidden_layers"], t["intermediate_size"]
@@ -271,6 +273,9 @@ def qwen35(src: SafeTensors, cfg: dict, precision: str, rotate: bool = True, see
     gh, gd = (t["linear_num_value_heads"], t["linear_value_head_dim"]) if hybrid else (0, 0)
     gated = bool(t.get("attn_output_gate", True)) if hybrid else False
     off = 1.0 if hybrid else 0.0  # the norms' factor is off + w
+    qk_norm = f"{pre}layers.{[i for i, x in enumerate(types) if x != 'linear_attention'][0]}.self_attn.q_norm.weight" \
+        in src.index
+    tied = bool(t.get("tie_word_embeddings", cfg.get("tie_word_embeddings", True)))
     stats = {"zeroed": 0, "subnormal": 0, "max_w8_scale": 0.0}
     out = []
     if precision == "w4" and not hybrid:
@@ -348,6 +353,20 @@ def qwen35(src: SafeTensors, cfg: dict, precision: str, rotate: bool = True, see
     else:
         lin("embed", E)
     del E
+    if not tied:  # a head of its own: its rows rotated as the embedding's (the final norm stays apart)
+        Wh = src.get("lm_head.weight")
+        if w8:
+            qs, ss = [], []
+            for r0 in range(0, Wh.shape[0], 16384):
+                blk = Wh[r0:r0 + 16384].astype(np.float64)
+                q, sc = to_w8(rot.reader(blk, np.ones(H)) if rot else blk)
+                qs.append(q)
+                ss.append(sc)
+            out.append(("head", np.concatenate(qs)))
+            out.append(("head.scale", np.concatenate(ss)))
+        else:
+            lin("head", Wh)
+        del Wh
     for i in range(L):
         p = f"{pre}layers.{i}."
         g1 = off + src.get(p + "input_layernorm.weight").astype(np.float64)
@@ -381,8 +400,11 @@ def qwen35(src: SafeTensors, cfg: dict, precision: str, rotate: bool = True, see
                 raise ValueError("attention with biases (Qwen2.5): not handled yet")
             W = np.concatenate(qs + [src.get(a + "k_proj.weight"), src.get(a + "v_proj.weight")]).astype(np.float64)
             lin(f"l{i}.qkv", reader(W, g1) if fold else W)
-            f32(f"l{i}.q_norm", off + src.get(a + "q_norm.weight"))
-            f32(f"l{i}.k_norm", off + src.get(a + "k_norm.weight"))
+            if qk_norm:
+                f32(f"l{i}.q_norm", off + src.get(a + "q_norm.weight"))
+                f32(f"l{i}.k_norm", off + src.get(a + "k_norm.weight"))
+            elif a + "q_norm.weight" in src.index:
+                raise ValueError(f"layer {i}: query / key norms where the first attention layer has none")
             W = src.get(a + "o_proj.weight").astype(np.float64)
             if fold:
                 W = writer(rot.online(W, rot.s_o))
@@ -450,14 +472,18 @@ def qwen35(src: SafeTensors, cfg: dict, precision: str, rotate: bool = True, see
         "layers": L,
         "layer_types": ["gdn" if x == "linear_attention" else "attention" for x in types],
         "rms_eps": t["rms_norm_eps"],
-        "tie_embeddings": bool(t.get("tie_word_embeddings", cfg.get("tie_word_embeddings", True))),
+        "tie_embeddings": tied,
         "attention": {"heads": nh, "kv_heads": kvh, "head_dim": hd, "output_gate": gated,
                       "rope_theta": theta,
                       "rotary_dim": int(hd * rope.get("partial_rotary_factor",
                                                       t.get("partial_rotary_factor", 0.25 if hybrid else 1.0)))},
         "max_position_embeddings": t["max_position_embeddings"],
     }
-    if hybrid and rope.get("mrope_section"):  # (text alone turns by one position; an image's rows by three)
+    if not qk_norm:  # (written only when off: the other models' manifests stay as they were)
+        config["attention"]["qk_norm"] = False
+    if rope.get("mrope_section"):  # (text turns by one position; an image's rows by three)
+        if not hybrid and not t.get("use_3d_rope", True):
+            raise ValueError("multimodal RoPE sections without use_3d_rope")
         config["attention"]["mrope_section"] = list(rope["mrope_section"])
         config["attention"]["mrope_interleaved"] = bool(rope.get("mrope_interleaved", False))
     if hybrid:
@@ -475,8 +501,8 @@ def qwen35(src: SafeTensors, cfg: dict, precision: str, rotate: bool = True, see
                            "down_blocks": [rot.m, rot.block] if rot else None,
                            "residual_blocks": [rot.r0, rot.s0.size] if rot else None,
                            "norms_folded": fold}
-    if not config["tie_embeddings"]:
-        raise ValueError("untied embeddings: not handled yet")
+    if not tied and (hybrid or mtp):
+        raise ValueError("a vocabulary head of its own: dense models without a draft layer only")
     if hybrid and (gh % config["gdn"]["k_heads"] or config["gdn"]["k_dim"] != gd):
         raise ValueError("Gated DeltaNet: value heads a multiple of key heads, of the same size")
     return out, config, stats
@@ -692,9 +718,13 @@ def convert(src_dir, dst_dir, precision="fp16", rotate=True, seed=0, w4="", sour
     cfg = json.load(open(os.path.join(src_dir, "config.json")))
     arch = (cfg.get("architectures") or [""])[0]
     if arch not in ("Qwen3_5ForConditionalGeneration", "Qwen3_5ForCausalLM", "Qwen3ForCausalLM", "Lfm3ForCausalLM",
-                    "Lfm3VlForConditionalGeneration", "D1Model"):
-        raise ValueError(f"architecture {arch!r}: Qwen3.5 (hybrid), dense Qwen3, LFM3, LFM3-VL and d1 so far")
-    dense = arch == "Qwen3ForCausalLM"
+                    "Lfm3VlForConditionalGeneration", "D1Model", "PaddleOCRVLForConditionalGeneration"):
+        raise ValueError(f"architecture {arch!r}: Qwen3.5 (hybrid), dense Qwen3, LFM3, LFM3-VL, d1 and "
+                         "PaddleOCR-VL so far")
+    # (PaddleOCR-VL: its ERNIE-4.5 decoder, a dense model; the vision tower goes through
+    # python -m rcdl.llm.vision)
+    ernie = arch == "PaddleOCRVLForConditionalGeneration"
+    dense = arch == "Qwen3ForCausalLM" or ernie
     # (LFM3-VL and d1: the language model; the vision tower goes through python -m rcdl.llm.vision)
     liquid = arch in ("Lfm3ForCausalLM", "Lfm3VlForConditionalGeneration", "D1Model")
     d1 = arch == "D1Model"
@@ -725,13 +755,16 @@ def convert(src_dir, dst_dir, precision="fp16", rotate=True, seed=0, w4="", sour
     special = {a["content"]: a["id"] for a in tok.get("added_tokens", [])}
     tcfg = json.load(open(os.path.join(src_dir, "tokenizer_config.json")))
     stops = [special[s] for s in ("<|im_end|>", "<|endoftext|>") if s in special]
+    if ernie:  # its replies close with eos (</s>), the template's own end of a turn
+        stops = [special[tcfg["eos_token"]]]
+    dialect = "lfm3" if liquid else "paddleocr_vl" if ernie else "qwen3" if dense else "qwen3.5"
     manifest = {
         "format": "rcdl-llm",
         "version": FORMAT_VERSION,
         "arch": "lfm3_hybrid" if liquid else "qwen3_dense" if dense else "qwen35_hybrid",
         "precision": precision,
         "config": config,
-        "tokenizer": {"file": "tokenizer.json", "chat_dialect": "lfm3" if liquid else "qwen3" if dense else "qwen3.5",
+        "tokenizer": {"file": "tokenizer.json", "chat_dialect": dialect,
                       "stop_ids": stops, "eos": tcfg.get("eos_token"),
                       "special": {k: v for k, v in special.items() if k.startswith("<")}},
         "files": {f: sha256(os.path.join(dst_dir, f)) for f in ["weights.safetensors"] + copied},
@@ -757,11 +790,12 @@ def convert(src_dir, dst_dir, precision="fp16", rotate=True, seed=0, w4="", sour
                           "calibration": "calibration.json", "specials": sorted(names)}
     if source:
         manifest["source"]["name"] = source
-    if liquid:
+    if liquid or ernie:
         # the commit it came from (Liquid AI's license asks that the changes be noted: NOTICE.md)
         rev = hf_revision(src_dir)
         if rev:
             manifest["source"]["revision"] = rev
+    if liquid:
         manifest["tokenizer"]["bos"] = tcfg.get("bos_token")
         gpath = os.path.join(src_dir, "generation_config.json")
         if os.path.exists(gpath):  # the publisher's sampling settings, for reference (rcdl defaults to greedy)

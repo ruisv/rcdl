@@ -583,8 +583,9 @@ class Model:
     def _marked(self, messages: list) -> tuple:
         """The messages with every image part replaced by its placeholder text, and the parts."""
         parts_out, msgs = [], []
+        # (marked image=True: a template that orders a turn's images itself, PaddleOCR-VL's, finds them)
         mark = {"type": "text", "text": getattr(self.vision, "placeholder", None) or
-                "<|vision_start|><|image_pad|><|vision_end|>"}
+                "<|vision_start|><|image_pad|><|vision_end|>", "image": True}
         for m in messages:
             c = m.get("content")
             if isinstance(c, list):

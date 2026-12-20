@@ -183,6 +183,7 @@ target_link_libraries(app PRIVATE rcdl::rcdl)
 | 语音指令匹配 | `rcdl.CommandMatcher` | 拼音编辑距离，纯 CPU |
 | 语音合成 | `rcdl.TextToSpeech` | Matcha-TTS 中英 + Vocos |
 | 大语言模型对话（流式、多轮、图像、工具调用、思考） | `rcdl.llm.load()` | Qwen3.5-0.8B W8 与 Qwen3.5-2B W8（预转换，下载即用；工具调用与 agent 用 2B，只有文字；也可自己转换 W8 或 fp16；仅自研栈，[说明](docs/LLM.zh.md)） |
+| 文档识别（文字、表格、公式、图表，一次一个版面元素） | `rcdl.llm.load()` · `rcdl.llm.ocr` | PaddleOCR-VL-1.8 W8（视觉编码器与解码器都在 NPU 上；预转换，下载即用；也可自己转换 W8 或 fp16；仅自研栈，[说明](docs/LLM.zh.md#文档识别paddleocr-vl)） |
 
 所有模型都能在自研 NPU 栈上运行；标「仅自研栈」的只有 `.rnpu` 构建，没有 `.rknn`。
 每个任务都是「与引擎无关的纯函数解码器 + numpy 测试 + 板上测试」。C++ 里有一一对应的类，见 [`docs/CPP_API.md`](docs/CPP_API.md)。

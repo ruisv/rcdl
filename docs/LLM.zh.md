@@ -6,7 +6,7 @@ RCDL 用自研 NPU 栈在 RK3588 的 NPU 上运行大语言模型，不需要 li
 **Qwen3.5-2B**，都提供下载即用的 `w8`（在 NPU 上以 int8 运行）。它们能用中文、英文等语言对话，能调用**工具**，也能先思考再回答；
 0.8B 还能看**图像**。它们用自带的多 token 预测层起草 token，让回复更快：在 RK3588S 上 0.8B 每秒 38 个 token，2B 每秒 20 个。
 工具调用和 agent 用 2B（[选哪个模型](#选哪个模型)）。RCDL 还能运行 LiquidAI 的 LFM3-1.7B、LFM3-VL-2B 和决策模型 d1-2B，
-它们有自己的许可证（[见下文](#liquidai-的-lfm3-模型与-d1)）。
+它们有自己的许可证（[见下文](#liquidai-的-lfm3-模型与-d1)）；还有读文档的 PaddleOCR-VL-1.8（[文档识别](#文档识别paddleocr-vl)）。
 
 - [快速上手](#快速上手)
 - [选哪个模型](#选哪个模型)
@@ -18,6 +18,7 @@ RCDL 用自研 NPU 栈在 RK3588 的 NPU 上运行大语言模型，不需要 li
 - [与视觉模型共用 NPU](#与视觉模型共用-npu)
 - [LiquidAI 的 LFM3 模型与 d1](#liquidai-的-lfm3-模型与-d1)：[制作模型](#制作模型)、[LFM3](#lfm3-17b-与-lfm3-vl-2b)、
   [用 d1 做决策](#用-d1-做决策)
+- [文档识别：PaddleOCR-VL](#文档识别paddleocr-vl)
 - [常见问题](#常见问题)
 - [工作原理](#工作原理)
 - [自己制作模型](#自己制作模型)
@@ -944,6 +945,113 @@ d1-2B，一次决策（状态与它的问题一次前向）：
 - 不支持视频，也不支持 LiquidAI 的音频模型。
 - 只能一块板：这些模型不能拆到两块板上。
 - 只有 `w8` 与 `fp16`。
+
+## 文档识别：PaddleOCR-VL
+
+RCDL 能运行 **PaddleOCR-VL-1.8** 的 0.9B 识别模型，它是 PaddleOCR 文档解析的核心。它一次读页面上的一个元素：一段文字、一张表、
+一个公式、一张图表或一个印章，以图像切片给它，任务就是 prompt。两部分都在 NPU 上：视觉编码器（SigLIP-400M，float16）与
+ERNIE-4.5-0.3B 解码器（`w8` 或 `fp16`）。
+
+```python
+import rcdl.llm
+from rcdl.llm import ocr
+
+m = rcdl.llm.load("paddleocr-vl-1.8-w8")
+
+def read(image, task):
+    return m.chat([{"role": "user", "content": [{"type": "image", "image": image},
+                                                {"type": "text", "text": ocr.PROMPTS[task]}]}],
+                  max_new_tokens=ocr.MAX_NEW_TOKENS[task])
+
+print(read("paragraph.png", "ocr"))
+print(ocr.otsl_to_html(read("table.png", "table")))
+print(read("equation.png", "formula"))   # LaTeX
+```
+
+- **任务**（`ocr.PROMPTS`）：`OCR:`（文字）、`Table Recognition:`、`Formula Recognition:`、`Chart Recognition:`、`Spotting:`（文字及其在图上的
+  位置）、`Seal Recognition:`。
+- **一次一个元素，不是整页。**先把页面切成元素，可以用版面检测，比如 RCDL 也能运行的 PP-DocLayout（[API.md](API.md)）。每次 `chat`
+  都是一段独立的对话。
+- **表格**以 OTSL 返回，每个格子一个标签：`<fcel>` 开始一个有文字的格，`<ecel>` 是空格，`<lcel>` / `<ucel>` / `<xcel>` 延续左边 / 上面 /
+  两边的格，`<nl>` 结束一行。`ocr.otsl_to_html` 把它转成带 `colspan`、`rowspan` 的 HTML 表格。
+- **公式**以 LaTeX 返回，通常包在 `\[ ... \]` 里。
+- **图像保持宽高比。**缩放方式与模型自己的图像处理器相同：边长取 28 的倍数，用 Pillow 的 bicubic。Pillow 版本相同时像素与处理器
+  逐位相同。Pillow 13 与 12.3 对部分切片的缩放不同，多是缩放约 1% 的（我们 744 次缩放中有 31 次：个别像素差到 29 级，平均 0.1–0.4
+  级）；我们 145 个元素的回复两个版本下完全一样。
+- **最多 200,704 像素**（1,024 个 14 × 14 的 patch；处理器自己的上限是 1,003,520）。更大的切片会缩小。在我们的评测里，这个上限对
+  真值没有可测的损失（见下面的精度）。一张图占 144 到 256 个 token 的上下文。
+- **加载：**`load` 约 4 s，占 0.6 GB 内存。第一张图还要加载视觉编码器：再多约 8 s 和 3 GB。
+- **服务**（`python -m rcdl.llm.serve paddleocr-vl-1.8-w8`）和其它模型一样以 data: URL 接收图像。没有工具调用，也没有思考模式。
+
+**转换好的 `w8` 模型**在 Hugging Face 的 `ruisv/rcdl-paddleocr-vl` 里，带 1,024 patch 一档的编码器（1.40 GB）。需要比 0.10.1
+更新的 RCDL，以及约 4 GB 空闲内存。
+
+```bash
+hf download ruisv/rcdl-paddleocr-vl --include "paddleocr-vl-1.8-w8/*" --local-dir .
+```
+
+在本仓库的检出里，`scripts/fetch_models.sh paddleocr-vl-1.8-w8` 把它放到 `models/` 并核对每个文件的 SHA-256。
+
+### 制作模型
+
+从 checkpoint（`PaddlePaddle/PaddleOCR-VL-1.8`）转换解码器，再导出视觉编码器、编译并挂到模型上：
+
+```bash
+python -m rcdl.llm.convert PaddleOCR-VL-1.8 paddleocr-vl-1.8-w8 --precision w8 \
+    --source PaddlePaddle/PaddleOCR-VL-1.8
+python -m rcdl.llm.vision export-pocr PaddleOCR-VL-1.8 out/ --image crop.png --patches 1024
+PYTHONPATH=scripts python -m rnpu out/pocr_vision_1024.onnx out/pocr_vision_1024.rnpu \
+    --precision fp16 --sample out/pocr_vision_1024_sample.npz
+python -m rcdl.llm.vision attach paddleocr-vl-1.8-w8 out/pocr_vision_1024.rnpu
+```
+
+- **转换器**只转解码器（`w8` 0.47 GB，`fp16` 0.93 GB），只需要 numpy。
+- **`export-pocr`** 需要 torch，不需要 transformers：它是我们自己写的视觉塔与投影，直接读 checkpoint 的权重；在 float32 下输出的行与原
+  模型的余弦为 0.99999997。
+- **`--image`：**一张文档切片，比如一段文字或一张表。编译器按它在编码器里产生的数值设定 float16 的范围。
+- **更大的预算：**再导出并挂上 `--patches 2048`（401,408 像素）。一张图用放得下它的最小一档，`attach --max-pixels` 设定预算。每档
+  编码器 0.92 GB，第一次有图用到时才加载；2048 档每张图 8.4 s。4096 档能编译但加载不了：它要的 NPU 任务超过一个作业能放的 4,095
+  个。
+
+### 精度
+
+在 OmniDocBench 页面上切出的 145 个版面元素（80 段文字、40 个公式、25 张表）与另外 76 张表上，greedy，对 Hugging Face 的 float32
+模型，同样 200,704 像素的预算：
+
+| | `w8` | `fp16` | float32 |
+|---|---:|---:|---:|
+| 文字：对真值的 NED（越低越好） | 0.0537 | 0.0535 | 0.0536 |
+| 公式：对真值的 NED | 0.1785 | 0.1784 | 0.1784 |
+| 表格（101 张）：对真值的 TEDS（1 为完全正确） | 0.9758 | 0.9767 | 0.9769 |
+| 回复与 float32 完全相同（文字 / 公式 / 表格） | 98.8% / 95.0% / 89.1% | 98.8% / 100% / 90.1% | |
+
+- **指标：**NED 是编辑距离除以较长文本的长度，先规整空白（公式还去掉 `$` 或 `\[ \]` 外壳）。TEDS 把两张表的 HTML 当作树比较，包括
+  格子和格子里的文字。
+- **预算：**float32 用处理器自己的 1,003,520 像素时是 0.0537、0.1813 和 0.9754。在这些元素上，较小的预算没有可测的损失，尽管有 43%
+  的表格输出不同。
+- **视觉编码器：**145 张切片上，它的行与 float32 的平均余弦为 0.9998。最差的一张是 0.994，来自细节很少的 patch，GPU 上的 float16
+  读它们也差不多一样差。
+
+### 速度
+
+RK3588S，固定频率（默认调频下一样：快慢由 NPU 决定）：
+
+| | RCDL | llama.cpp（4 个大核） |
+|---|---:|---:|
+| 编码一张图 | 3.2 s（1,024 个 patch） | 23 到 44 s（按切片自己的大小，f16 投影） |
+| 回复的首 token | 3.4 到 3.5 s | 约 24 到 45 s（编码，再加 prompt） |
+| 生成，token/s | `w8`：48 到 54；`fp16`：30 到 34 | Q8_0：60 |
+
+- **每张图的编码时间都一样：**编码器总是按 1,024 个 patch 算，补齐的也算在内。短回复的时间大多花在这里：一行文字约 3.7 s，
+  1,000 个 token 的表格约 22 s。
+- **编码器的时间花在哪里：**NPU 上 float16 的矩阵乘（板上 3.1 s 中的 2.7 s）；CPU 的部分（旋转位置编码、交接）约占十分之一。
+- **在这个小解码器上 llama.cpp 生成得略快**，但要占满四个 CPU 大核；RCDL 的 CPU 几乎空闲，看图快 7 到 14 倍。
+
+### 限制
+
+- 一次一个元素：不做版面分析、阅读顺序，也不拼成 Markdown。
+- `w8` 与 `fp16`（Hugging Face 上是 `w8`）；视觉编码器只有 float16。
+- 许可证：Apache-2.0，依据 PaddleOCR-VL-1.8 模型卡的声明（它的仓库里没有单独的 LICENSE 文件）。
 
 ## 常见问题
 

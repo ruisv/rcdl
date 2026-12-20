@@ -515,3 +515,83 @@ def test_lfm3_w4_takes_the_body_from_the_quantized_export(tmp_path):
     assert head["embed"]["dtype"] == "I8" and head["rot.s_out"]["shape"] == [64]  # (w8, computed here)
     with pytest.raises(ValueError, match="default seed"):
         cv.convert(str(src), str(tmp_path / "d2"), "w4", True, 1, str(tmp_path / "w4.safetensors"))
+
+
+def _tiny_ernie(d):
+    """PaddleOCR-VL's decoder (ERNIE-4.5): dense, no query / key norms, its own vocabulary head,
+    contiguous multimodal RoPE sections; the vision tower beside it (not converted here)."""
+    rng = np.random.default_rng(9)
+    H, I, V, L = 64, 96, 80, 2
+    (d / "config.json").write_text(json.dumps({
+        "architectures": ["PaddleOCRVLForConditionalGeneration"], "hidden_size": H, "intermediate_size": I,
+        "vocab_size": V, "num_hidden_layers": L, "rms_norm_eps": 1e-5, "tie_word_embeddings": False,
+        "num_attention_heads": 4, "num_key_value_heads": 1, "head_dim": 32, "rope_theta": 500000,
+        "rope_scaling": {"mrope_section": [4, 6, 6], "rope_type": "default", "type": "default"},
+        "use_3d_rope": True, "use_bias": False, "max_position_embeddings": 4096,
+        "vision_config": {"hidden_size": 32, "patch_size": 14}}))
+    t = {"model.embed_tokens.weight": rng.standard_normal((V, H)), "model.norm.weight": rng.random(H) + 0.5,
+         "lm_head.weight": rng.standard_normal((V, H)), "visual.vision_model.post_layernorm.weight": np.ones(32),
+         "mlp_AR.linear_2.weight": rng.standard_normal((H, 128))}
+    for i in range(L):
+        q = f"model.layers.{i}."
+        t[q + "input_layernorm.weight"] = rng.random(H) + 0.5
+        t[q + "post_attention_layernorm.weight"] = rng.random(H) + 0.5
+        t[q + "mlp.gate_proj.weight"] = rng.standard_normal((I, H))
+        t[q + "mlp.up_proj.weight"] = rng.standard_normal((I, H))
+        t[q + "mlp.down_proj.weight"] = rng.standard_normal((H, I))
+        a = q + "self_attn."
+        t[a + "q_proj.weight"] = rng.standard_normal((4 * 32, H))
+        t[a + "k_proj.weight"] = rng.standard_normal((32, H))
+        t[a + "v_proj.weight"] = rng.standard_normal((32, H))
+        t[a + "o_proj.weight"] = rng.standard_normal((H, 4 * 32))
+    cv.write_safetensors(str(d / "model.safetensors"), [(k, v.astype(np.float32)) for k, v in t.items()])
+    tok = {"added_tokens": [{"id": 0, "content": "<unk>"}, {"id": 1, "content": "<s>"}, {"id": 2, "content": "</s>"},
+                            {"id": 70, "content": "<|begin_of_sentence|>"}, {"id": 71, "content": "<|IMAGE_PLACEHOLDER|>"}]}
+    (d / "tokenizer.json").write_text(json.dumps(tok))
+    (d / "tokenizer_config.json").write_text(json.dumps({"eos_token": "</s>", "bos_token": "<s>"}))
+    return t
+
+
+@pytest.mark.parametrize("precision", ["fp16", "w8"])
+def test_a_paddleocr_vl_decoder_converts(tmp_path, precision):
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    src.mkdir()
+    t = _tiny_ernie(src)
+    m = cv.convert(str(src), str(dst), precision)
+    head = _header(dst / "weights.safetensors")
+    assert m["arch"] == "qwen3_dense" and m["tokenizer"]["chat_dialect"] == "paddleocr_vl"
+    assert m["tokenizer"]["stop_ids"] == [2] and "bos" not in m["tokenizer"]  # replies close with </s>
+    c = m["config"]
+    a = c["attention"]
+    assert c["tie_embeddings"] is False and a["qk_norm"] is False and a["output_gate"] is False
+    assert a["mrope_section"] == [4, 6, 6] and a["mrope_interleaved"] is False
+    assert a["rotary_dim"] == 32 and a["rope_theta"] == 500000 and c["rms_eps"] == 1e-5
+    assert head["head"]["shape"] == [80, 64] and head["l0.qkv"]["shape"] == [4 * 32 + 32 + 32, 64]
+    assert not [k for k in head if "q_norm" in k or "k_norm" in k or "visual" in k or "mlp_AR" in k]
+    w = cv.SafeTensors([str(dst / "weights.safetensors")])
+    if precision == "fp16":
+        np.testing.assert_allclose(w.get("head"), t["lm_head.weight"], rtol=1e-3, atol=1e-3)
+        np.testing.assert_allclose(w.get("final_norm"), t["model.norm.weight"], rtol=1e-6)
+        return
+    # w8, rotated: the head's rows turned as the embedding's (W Q), the final norm left apart
+    assert c["quant"]["rotation"] and head["head"]["dtype"] == "I8" and head["head.scale"]["dtype"] == "F32"
+    mm, base, meta = w.index["head"]
+    lo, hi = meta["data_offsets"]
+    q8 = np.frombuffer(mm[base + lo:base + hi], dtype=np.int8).reshape(meta["shape"]).astype(np.float64)
+    deq = q8 * w.get("head.scale")[:, None]
+    s0 = w.get("rot.s0").astype(np.float64)
+    back = cv.fwht(deq, 1) / np.sqrt(64) * s0  # (W Q) Q^T, Q = diag(s0) H / sqrt(n)
+    step = np.abs(t["lm_head.weight"]).max(1, keepdims=True) / 127
+    assert np.abs(back - t["lm_head.weight"]).max() <= 8 * step.max()
+    np.testing.assert_allclose(w.get("final_norm"), t["model.norm.weight"], rtol=1e-6)
+
+
+def test_the_converter_writes_no_new_keys_for_models_it_already_converted(tmp_path):
+    """(qk_norm and the head only for a model without norms or with a head of its own: the other
+    manifests stay byte for byte as they were.)"""
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    src.mkdir()
+    _tiny_dense(src)
+    m = cv.convert(str(src), str(dst), "fp16")
+    assert "qk_norm" not in m["config"]["attention"] and m["config"]["tie_embeddings"] is True
+    assert "head" not in _header(dst / "weights.safetensors")

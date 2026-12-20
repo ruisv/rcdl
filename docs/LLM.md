@@ -9,7 +9,8 @@ they answer; the 0.8B also reads **images**. They draft tokens with their own
 multi-token-prediction layer, which makes replies faster: 38 tokens/s for the 0.8B and 20 for
 the 2B on an RK3588S. The 2B is the one for tools and agents ([which model](#which-model)). RCDL
 also runs LiquidAI's LFM3-1.7B, LFM3-VL-2B and the decision model d1-2B, under their own license
-([see below](#liquidais-lfm3-models-and-d1)).
+([see below](#liquidais-lfm3-models-and-d1)), and PaddleOCR-VL-1.8, which reads documents
+([document recognition](#document-recognition-paddleocr-vl)).
 
 - [Quick start](#quick-start)
 - [Which model](#which-model)
@@ -22,6 +23,7 @@ also runs LiquidAI's LFM3-1.7B, LFM3-VL-2B and the decision model d1-2B, under t
 - [Sharing the NPU with vision models](#sharing-the-npu-with-vision-models)
 - [LiquidAI's LFM3 models and d1](#liquidais-lfm3-models-and-d1): [making them](#making-the-models),
   [LFM3](#lfm3-17b-and-lfm3-vl-2b), [decisions with d1](#decisions-with-d1)
+- [Document recognition: PaddleOCR-VL](#document-recognition-paddleocr-vl)
 - [Troubleshooting](#troubleshooting)
 - [How it works](#how-it-works)
 - [Making the model yourself](#making-the-model-yourself)
@@ -1094,6 +1096,132 @@ d1-2B, one decision (the state and its questions in one pass):
 - No video, and none of LiquidAI's audio models.
 - One board: these models do not split across two boards.
 - `w8` and `fp16` only.
+
+## Document recognition: PaddleOCR-VL
+
+RCDL runs **PaddleOCR-VL-1.8**'s 0.9B recognizer, the model at the heart of PaddleOCR's document
+parser. It reads one element of a page at a time, given as an image crop: a block of text, a
+table, a formula, a chart or a seal, with the task as the prompt. Both halves run on the NPU: the
+vision encoder (SigLIP-400M, in float16) and the ERNIE-4.5-0.3B decoder (`w8` or `fp16`).
+
+```python
+import rcdl.llm
+from rcdl.llm import ocr
+
+m = rcdl.llm.load("paddleocr-vl-1.8-w8")
+
+def read(image, task):
+    return m.chat([{"role": "user", "content": [{"type": "image", "image": image},
+                                                {"type": "text", "text": ocr.PROMPTS[task]}]}],
+                  max_new_tokens=ocr.MAX_NEW_TOKENS[task])
+
+print(read("paragraph.png", "ocr"))
+print(ocr.otsl_to_html(read("table.png", "table")))
+print(read("equation.png", "formula"))   # LaTeX
+```
+
+- **The tasks** (`ocr.PROMPTS`): `OCR:` (text), `Table Recognition:`, `Formula Recognition:`,
+  `Chart Recognition:`, `Spotting:` (text with its position on the image) and `Seal Recognition:`.
+- **One element per call, not a whole page.** Cut the page into its elements first, with a layout
+  detector such as PP-DocLayout, which RCDL also runs ([API.md](API.md)). Each `chat` call is a
+  conversation of its own.
+- **Tables** come back in OTSL, a tag per cell: `<fcel>` opens a cell with text, `<ecel>` an empty
+  one, `<lcel>` / `<ucel>` / `<xcel>` continue the cell to the left / above / both, and `<nl>`
+  ends a row. `ocr.otsl_to_html` turns that into an HTML table with `colspan` and `rowspan`.
+- **Formulas** come back in LaTeX, usually inside `\[ ... \]`.
+- **The image keeps its aspect ratio.** It is resized the way the model's own image processor
+  resizes it: the sides become multiples of 28, with Pillow's bicubic filter. With the same Pillow
+  version the pixels are the processor's, bit for bit. Pillow 13 resizes some crops differently
+  from Pillow 12.3, mostly those scaled by about 1% (31 of our 744 resizes: up to 29 levels at a
+  few pixels, 0.1 to 0.4 on average); the replies to our 145 elements come out the same with either.
+- **Up to 200,704 pixels** (1,024 patches of 14 x 14; the processor's own limit is 1,003,520).
+  A larger crop is scaled down. On our evaluation this budget costs nothing against the ground
+  truth (see its accuracy below). An image takes 144 to 256 tokens of the context.
+- **Loading:** `load` takes about 4 s and 0.6 GB of memory. The first image also loads the vision
+  encoder: about 8 s more, and 3 GB.
+- **The server** (`python -m rcdl.llm.serve paddleocr-vl-1.8-w8`) takes images as data: URLs, as
+  for the other models. There are no tools and no thinking.
+
+**A ready-made `w8` model** is on Hugging Face, in `ruisv/rcdl-paddleocr-vl`, with the 1,024-patch
+encoder (1.40 GB). It needs RCDL newer than 0.10.1, and about 4 GB of free memory.
+
+```bash
+hf download ruisv/rcdl-paddleocr-vl --include "paddleocr-vl-1.8-w8/*" --local-dir .
+```
+
+In a checkout of this repository, `scripts/fetch_models.sh paddleocr-vl-1.8-w8` puts it in
+`models/` and checks every file's SHA-256.
+
+### Making the model
+
+Convert the decoder from the checkpoint (`PaddlePaddle/PaddleOCR-VL-1.8`), then export the vision
+encoder, compile it and attach it:
+
+```bash
+python -m rcdl.llm.convert PaddleOCR-VL-1.8 paddleocr-vl-1.8-w8 --precision w8 \
+    --source PaddlePaddle/PaddleOCR-VL-1.8
+python -m rcdl.llm.vision export-pocr PaddleOCR-VL-1.8 out/ --image crop.png --patches 1024
+PYTHONPATH=scripts python -m rnpu out/pocr_vision_1024.onnx out/pocr_vision_1024.rnpu \
+    --precision fp16 --sample out/pocr_vision_1024_sample.npz
+python -m rcdl.llm.vision attach paddleocr-vl-1.8-w8 out/pocr_vision_1024.rnpu
+```
+
+- **The converter** takes the decoder only (`w8`: 0.47 GB, `fp16`: 0.93 GB) and needs only numpy.
+- **`export-pocr`** needs torch, not transformers: it is our own implementation of the tower and
+  its projector over the checkpoint's weights. Its rows match the original model's to a cosine of
+  0.99999997 in float32.
+- **`--image`:** a document crop, such as a paragraph or a table. The compiler sets the float16
+  ranges from what it makes inside the encoder.
+- **A larger budget:** export and attach `--patches 2048` as well (401,408 pixels). An image runs
+  on the smallest encoder that takes it, and `attach --max-pixels` sets the budget. Each encoder is
+  0.92 GB and loads when an image first needs it; the 2048 one takes 8.4 s an image. A 4096-patch
+  encoder compiles but does not load: it needs more than the 4,095 NPU tasks a job can hold.
+
+### Accuracy
+
+On 145 layout elements cut from OmniDocBench pages (80 text blocks, 40 formulas, 25 tables) and
+76 more tables, greedy, against Hugging Face's model in float32 at the same 200,704-pixel budget:
+
+| | `w8` | `fp16` | float32 |
+|---|---:|---:|---:|
+| text: NED against the ground truth (lower is better) | 0.0537 | 0.0535 | 0.0536 |
+| formulas: NED against the ground truth | 0.1785 | 0.1784 | 0.1784 |
+| tables (101): TEDS against the ground truth (1 is a perfect table) | 0.9758 | 0.9767 | 0.9769 |
+| replies identical to float32's (text / formulas / tables) | 98.8% / 95.0% / 89.1% | 98.8% / 100% / 90.1% | |
+
+- **The measures:** NED is the edit distance divided by the longer text's length, after the
+  whitespace is normalised (and a formula's `$` or `\[ \]` wrapper removed). TEDS compares the
+  two tables' HTML as trees, cells and their text.
+- **The budget:** float32 at the processor's own 1,003,520 pixels scores 0.0537, 0.1813 and 0.9754.
+  On these elements the smaller budget loses nothing measurable, although 43% of the tables come
+  out differently.
+- **The vision encoder:** its rows have a mean cosine of 0.9998 with float32's over the 145 crops.
+  The worst crop's is 0.994, from low-detail patches that float16 reads about as badly on a GPU.
+
+### Speed
+
+On the RK3588S at pinned clocks (the default governors give the same: the NPU sets the pace):
+
+| | RCDL | llama.cpp (4 big cores) |
+|---|---:|---:|
+| encoding an image | 3.2 s (1,024 patches) | 23 to 44 s (the crop's own size, f16 projector) |
+| first token of a reply | 3.4 to 3.5 s | about 24 to 45 s (the encoding, then the prompt) |
+| generating, tokens/s | `w8`: 48 to 54; `fp16`: 30 to 34 | Q8_0: 60 |
+
+- **The encoder takes the same time for every image:** it always runs at its 1,024 patches,
+  padding included. That is most of a short reply's time: a line of text takes about 3.7 s, a
+  1,000-token table about 22 s.
+- **Where the encoder's time goes:** its matrix products on the NPU in float16 (2.7 of its 3.1 s on
+  the board); the CPU's part (the rotary embedding, the hand-offs) is about a tenth.
+- **llama.cpp generates a little faster** on this small decoder, with four CPU cores busy; RCDL
+  leaves the CPU nearly idle and reads the image 7 to 14 times as fast.
+
+### Limits
+
+- One element at a time: no layout analysis, no reading order, no assembly into Markdown.
+- `w8` and `fp16` (Hugging Face has the `w8`); the vision encoder in float16 only.
+- The licence: Apache-2.0, as PaddleOCR-VL-1.8's model card states (its repository has no LICENSE
+  file of its own).
 
 ## Troubleshooting
 

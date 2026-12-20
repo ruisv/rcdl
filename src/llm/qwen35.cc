@@ -664,6 +664,13 @@ struct Model::Impl {
   const half* embed = nullptr;
   const int8_t* embed8 = nullptr;  // w8: the table as int8 rows,
   const float* embed_s = nullptr;  // and their scales
+  // The vocabulary head: the embedding table (tied), or a table of its own (PaddleOCR-VL's ERNIE),
+  // in the same form (fp16 rows, or int8 rows and their scales; rotated like the embedding).
+  const uint8_t* head_w = nullptr;
+  size_t head_bytes = 0;
+  const float* head_s = nullptr;
+  bool head_tied = true;
+  bool qk_norm = true;  // attention: an RMSNorm on each query and key head (Qwen3 / 3.5, LFM3; not ERNIE)
   const float* final_norm = nullptr;
   // w8: int8 weights per output channel and int8 inputs per token; with the
   // rotations, the residual stream lives in a rotated basis (the converter
@@ -941,8 +948,10 @@ struct Model::Impl {
       L.in_proj = lin(p + "qkv", H, aProj);
     }
     L.out_proj = lin(p + "o_proj", aHeads * aDim, H);
-    L.q_norm = f32(p + "q_norm", {aDim});
-    L.k_norm = f32(p + "k_norm", {aDim});
+    if (qk_norm) {
+      L.q_norm = f32(p + "q_norm", {aDim});
+      L.k_norm = f32(p + "k_norm", {aDim});
+    }
     if (!window) L.attn_index = n_attn++;  // (a sliding window's few keys stay on the CPU)
     ctx_pad = (opt.max_context + 15) / 16 * 16;
     // A row at p reads the key tiles from (p - window + 1) / 16 * 16 (>= p - window - 14) while the
@@ -1068,6 +1077,7 @@ struct Model::Impl {
     aDim = a.at("head_dim").integer();
     const json::Value* og = a.find("output_gate");
     gated = !og || og->b;
+    if (const json::Value* qn = a.find("qk_norm")) qk_norm = qn->b;
     const json::Value* hg = a.find("head_gate");
     head_gate = hg && hg->b;
     if (gated && head_gate) fail("attention: an output gate per channel or per head, not both");
@@ -1097,13 +1107,20 @@ struct Model::Impl {
       ropes.push_back(table(a.at("rope_theta").number(), dim, dim / 2));
       rope_of["attention"] = 0;
       if (const json::Value* ms = a.find("mrope_section"); ms && ms->arr.size() == 3) {
-        // interleaved: frequency i turns by the height for i = 1, 4, 7, .. below
-        // 3 x section[1], by the width for i = 2, 5, .. below 3 x section[2]
         const json::Value* il = a.find("mrope_interleaved");
-        if (!il || !il->b) fail("multimodal RoPE: only the interleaved layout is supported");
-        for (int i = 0; i < dim / 2; ++i)
-          ropes[0].sel[size_t(i)] =
-              i % 3 == 1 && i < 3 * (*ms)[1].integer() ? 1 : i % 3 == 2 && i < 3 * (*ms)[2].integer() ? 2 : 0;
+        const int s0 = (*ms)[0].integer(), s1 = (*ms)[1].integer(), s2 = (*ms)[2].integer();
+        if (il && il->b) {
+          // interleaved (Qwen3.5): frequency i turns by the height for i = 1, 4, 7, .. below
+          // 3 x section[1], by the width for i = 2, 5, .. below 3 x section[2]
+          for (int i = 0; i < dim / 2; ++i)
+            ropes[0].sel[size_t(i)] = i % 3 == 1 && i < 3 * s1 ? 1 : i % 3 == 2 && i < 3 * s2 ? 2 : 0;
+        } else {
+          // contiguous (ERNIE, as Qwen2-VL): the first section[0] frequencies turn by the temporal
+          // position, the next section[1] by the height, the last section[2] by the width
+          if (s0 < 0 || s1 < 0 || s2 < 0 || s0 + s1 + s2 != dim / 2)
+            fail("multimodal RoPE: contiguous sections must add up to the rotary pairs");
+          for (int i = 0; i < dim / 2; ++i) ropes[0].sel[size_t(i)] = i < s0 ? 0 : i < s0 + s1 ? 1 : 2;
+        }
       }
     }
     int window = 0;
@@ -1189,6 +1206,16 @@ struct Model::Impl {
       }
     } else {
       embed = e.as<half>();
+    }
+    head_w = e.data;
+    head_bytes = e.bytes;
+    head_s = embed_s;
+    if (const json::Value* te = c.find("tie_embeddings"); te && !te->b) {
+      head_tied = false;
+      const Tensor& hd = wf->get("head", w8 ? "I8" : "F16", {V, H});
+      head_w = hd.data;
+      head_bytes = hd.bytes;
+      if (w8) head_s = f32("head.scale", {V});
     }
     final_norm = f32("final_norm", {H});
 
@@ -1277,7 +1304,7 @@ struct Model::Impl {
       const int n = std::min(head_block, V - b * head_block);
       const size_t wb = size_t(n) * H * ieb();
       std::vector<uint8_t> u;
-      const uint8_t* w = e.data + size_t(b) * head_block * H * ieb();
+      const uint8_t* w = head_w + size_t(b) * head_block * H * ieb();
       if (w8) {
         u = offset128(w, wb);
         w = u.data();
@@ -1288,16 +1315,16 @@ struct Model::Impl {
           head[k].push_back(std::make_unique<Conv2d>(dev, linearDesc(H, n, pass[k].M, w8), w, nullptr, ncore,
                                                      *head[kOne][size_t(b)]));
     }
-    info.decode_weight_bytes = bytes + (has_head ? e.bytes : 0);
+    info.decode_weight_bytes = bytes + (has_head ? head_bytes : 0);
     info.first_layer = L0;
     info.last_layer = L1;
     if (!draft_ids.empty()) {
       const size_t K = draft_ids.size(), rb = size_t(H) * ieb();
       draft_w.resize(K * rb);
-      for (size_t i = 0; i < K; ++i) std::memcpy(&draft_w[i * rb], e.data + size_t(draft_ids[i]) * rb, rb);
+      for (size_t i = 0; i < K; ++i) std::memcpy(&draft_w[i * rb], head_w + size_t(draft_ids[i]) * rb, rb);
       if (w8) {
         draft_w = offset128(draft_w.data(), draft_w.size());
-        for (int32_t id : draft_ids) draft_s.push_back(embed_s[id]);
+        for (int32_t id : draft_ids) draft_s.push_back(head_s[id]);
       }
       for (size_t r0 = 0; r0 < K; r0 += kDraftBlock) {
         const int n = int(std::min(K - r0, kDraftBlock));
@@ -1552,7 +1579,7 @@ struct Model::Impl {
     Pass& P = pass[k];
     put(P, *P.x, xn.data(), H, n, H);
     runProg(*head_prog[k]);
-    get(P, *P.logits, n, V, embed_s, out, V);
+    get(P, *P.logits, n, V, head_s, out, V);
     for (int r = 0; r < n; ++r) {
       Seq* x = other(r);
       if (x) swapTop(*x);
@@ -2097,12 +2124,18 @@ struct Model::Impl {
       const float* pr = &proj[size_t(r0 + t) * P];
       for (int hh = 0; hh < aHeads; ++hh) {
         float* qq = &q[(size_t(t) * aHeads + hh) * D];
-        rmsnorm(pr + hh * D, L.q_norm, qq, D, eps);
+        if (L.q_norm)
+          rmsnorm(pr + hh * D, L.q_norm, qq, D, eps);
+        else
+          std::memcpy(qq, pr + hh * D, size_t(D) * sizeof(float));
         rope(qq, &rpos[size_t(pos0 + t) * 3], ropes[size_t(L.rope)]);
       }
       for (int kvh = 0; kvh < aKv; ++kvh) {
         float k[512];
-        rmsnorm(pr + KO + kvh * D, L.k_norm, k, D, eps);
+        if (L.k_norm)
+          rmsnorm(pr + KO + kvh * D, L.k_norm, k, D, eps);
+        else
+          std::memcpy(k, pr + KO + kvh * D, size_t(D) * sizeof(float));
         rope(k, &rpos[size_t(pos0 + t) * 3], ropes[size_t(L.rope)]);
         const float* v = pr + KO + aKv * D + kvh * D;
         if (L.ring) {  // both of its slots
@@ -2571,7 +2604,7 @@ struct Model::Impl {
   void tokenLogits(const float* hidden, int n, const int32_t* tokens, int n_tokens, float* out) const {
     std::vector<float> e(static_cast<size_t>(H));
     for (int j = 0; j < n_tokens; ++j) {
-      embedRow(tokens[j], e.data());
+      headRow(tokens[j], e.data());
       for (int i = 0; i < n; ++i) out[size_t(i) * n_tokens + size_t(j)] = dotF32(e.data(), hidden + size_t(i) * H, H);
     }
   }
@@ -2740,6 +2773,23 @@ struct Model::Impl {
       }
       fwht(yj, b);
       for (int c = 0; c < b; ++c) yj[c] *= k;
+    }
+  }
+
+  /// The vocabulary head's row for a token (the embedding's when the two are tied).
+  void headRow(int id, float* o) const {
+    if (head_tied) {
+      embedRow(id, o);
+      return;
+    }
+    if (id < 0 || id >= V) fail("token id " + std::to_string(id) + " out of range");
+    if (w8) {
+      const int8_t* e = reinterpret_cast<const int8_t*>(head_w) + size_t(id) * H;
+      const float sc = head_s[id];
+      for (int i = 0; i < H; ++i) o[i] = float(e[i]) * sc;
+    } else {
+      const half* e = reinterpret_cast<const half*>(head_w) + size_t(id) * H;
+      for (int i = 0; i < H; ++i) o[i] = float(e[i]);
     }
   }
 
@@ -2994,7 +3044,7 @@ struct Model::Impl {
       put(P, *P.x, fin, H, rows, H);
       runProg(*head_prog[k]);
       float* out = spec ? logits2.data() : all_logits;
-      get(P, *P.logits, rows, V, embed_s, out, V);
+      get(P, *P.logits, rows, V, head_s, out, V);
       std::copy(out + size_t(rows - 1) * V, out + size_t(rows) * V, logits.begin());
       return;
     }
@@ -3002,7 +3052,7 @@ struct Model::Impl {
     Pass& P0 = pass[kOne];
     put(P0, *P0.x, fin + size_t(rows - 1) * H, H, 1, H);
     runProg(*head_prog[kOne]);
-    get(P0, *P0.logits, 1, V, embed_s, logits.data(), V);
+    get(P0, *P0.logits, 1, V, head_s, logits.data(), V);
     if (all_logits) std::copy(logits.begin(), logits.end(), all_logits);
   }
   void block(const int32_t* ids, int rows, float* all_logits, bool spec, const float* emb = nullptr,
@@ -3455,7 +3505,7 @@ struct Model::Impl {
           out = draft_ids[size_t(std::max_element(tmp_logits(), tmp_logits() + K) - tmp_logits())];
         } else {
           runProg(*head_prog[kOne]);
-          get(P0, *P0.logits, 1, V, embed_s, tmp_logits(), V);
+          get(P0, *P0.logits, 1, V, head_s, tmp_logits(), V);
           out = int(std::max_element(tmp_logits(), tmp_logits() + V) - tmp_logits());
         }
       }

@@ -18,6 +18,10 @@ their tool syntax:
                         (consecutive results of one call merged), deferred tools, the thinking of
                         earlier turns dropped, and a generation prompt that opens the think block
                         (``<think>``) or closes it at once (``<think></think>``).
+  * ``paddleocr_vl``    (PaddleOCR-VL's ERNIE template) ``<|begin_of_sentence|>`` first, then
+                        ``User: `` turns with the message's images ahead of its text, ``Assistant:\n``
+                        replies closed by ``</s>``, system text on lines of its own; no tools, no
+                        thinking.
 
 The first three call tools in the Hermes format (``<tool_call>{json}</tool_call>``).
 Without a dialect a model gets plain ChatML: no tools, no reasoning split. No Jinja at
@@ -35,8 +39,9 @@ from typing import Optional
 IM_START, IM_END = "<|im_start|>", "<|im_end|>"
 THINK_OPEN, THINK_CLOSE = "<think>", "</think>"
 TOOL_OPEN, TOOL_CLOSE = "<tool_call>", "</tool_call>"
-DIALECTS = ("qwen2.5", "qwen3", "qwen3-instruct", "qwen3.5", "lfm3")
+DIALECTS = ("qwen2.5", "qwen3", "qwen3-instruct", "qwen3.5", "lfm3", "paddleocr_vl")
 LFM_BOS = "<|startoftext|>"
+ERNIE_CLS, ERNIE_EOS = "<|begin_of_sentence|>", "</s>"
 _VISION = {"image": "<|vision_start|><|image|><|vision_end|>", "video": "<|vision_start|><|video|><|vision_end|>"}
 _CLOSED_THINK = "<think>\n\n</think>\n\n"
 
@@ -135,6 +140,8 @@ class ChatFormat:
     @property
     def tool_format(self) -> str:
         """"hermes", "xml", or "" when this model has no tool-calling format."""
+        if self.dialect == "paddleocr_vl":
+            return ""
         return "xml" if self.dialect in ("qwen3.5", "lfm3") else ("hermes" if self.dialect else "")
 
     @property
@@ -144,6 +151,8 @@ class ChatFormat:
 
     def opener(self, enable_thinking: bool) -> str:
         """The generation prompt: the assistant marker plus the template's think tail."""
+        if self.dialect == "paddleocr_vl":     # (it does not think: enable_thinking changes nothing)
+            return "Assistant:\n"
         if self.dialect == "qwen3.5":          # the template's own, whatever the manifest says
             tail = "<think>\n" if enable_thinking else _CLOSED_THINK
         elif self.dialect == "lfm3":
@@ -169,6 +178,11 @@ class ChatFormat:
             if tools and not (isinstance(tools, list) and all(isinstance(t, dict) for t in tools)):
                 raise ChatError("tools must be an array of objects")
             return self._render_lfm3(messages, tools), self.opener(enable_thinking)
+        if self.dialect == "paddleocr_vl":    # (so does this one: a user turn's images go first)
+            if tools:
+                raise ChatError("this model declares no tool-calling format (chat.dialect), so "
+                                "it cannot be given tools")
+            return self._render_paddleocr_vl(messages), self.opener(enable_thinking)
         # Content as one string up front, as an inference server hands it to a template: the templates
         # test `content is string`, and a text-parts array would otherwise render empty.
         messages = [dict(m, content=_text(m.get("content"))) for m in messages]
@@ -325,6 +339,27 @@ class ChatFormat:
                     out.append(IM_END + "\n")
         return "".join(out)
 
+    def _render_paddleocr_vl(self, messages: list) -> str:
+        """PaddleOCR-VL's template: a user turn is "User: ", its images (placeholder parts marked
+        image=True, in their order), its text parts, a newline; a reply "Assistant:\n", its text and
+        </s>; a system message its text parts, each on a line. Images only in user turns."""
+        out = [ERNIE_CLS]
+        for m in messages:
+            role, parts = m["role"], _ernie_parts(m.get("content"))
+            if role == "tool" or m.get("tool_calls"):
+                raise ChatError("this model has no tool calls or tool results")
+            if role != "user" and any(img for img, _ in parts):
+                raise ChatError("this model takes images in user messages only")
+            if role == "user":
+                out.append("User: ")
+                out += [t for img, t in parts if img] + [t for img, t in parts if not img]
+                out.append("\n")
+            elif role == "assistant":
+                out += ["Assistant:\n"] + [t for _, t in parts] + [ERNIE_EOS]
+            else:
+                out += [t + "\n" for _, t in parts]
+        return "".join(out)
+
     def _render_lfm3(self, messages: list, tools: Optional[list]) -> str:
         """LFM3's template (see the module docstring), message by message."""
         out = [LFM_BOS]
@@ -421,6 +456,23 @@ class ChatFormat:
             if not content.strip():
                 msg["content"] = None
         return msg
+
+
+def _ernie_parts(content) -> list:
+    """A message's content as [(is_image, text)]: a string is one text part; an image part (an
+    image placeholder put in its place: a text part marked image=True) keeps its place."""
+    if content is None:
+        return []
+    if isinstance(content, str):
+        return [(False, content)]
+    if not isinstance(content, list):
+        raise ChatError("message content must be a string, null, or an array of parts")
+    out = []
+    for p in content:
+        if not isinstance(p, dict) or p.get("type", "text") != "text":
+            raise ChatError("only text and image content parts can be rendered here")
+        out.append((bool(p.get("image")), p.get("text", "") or ""))
+    return out
 
 
 # ── LFM3's template, piece by piece ───────────────────────────────────────────────────────
