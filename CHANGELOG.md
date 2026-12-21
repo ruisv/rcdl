@@ -11,6 +11,7 @@ RCDL 的所有重要变更都记录在这里。格式遵循 [Keep a Changelog](h
 
 ### 变更
 - **在不支持的芯片上打开 `.rnpu` 模型会直接说明原因。**自研 NPU 栈只支持 RK3588 / RK3588S。以前在 RK3576 上会把 RK3588 的寄存器发给 NPU，约 2 秒后超时、NPU 被复位，报错看不出是芯片不对；现在立即报错，说明是哪种芯片，并提示改用为它编译的 `.rknn`。
+- **大模型：prompt 与 d1 的决策更快，CPU 上的那部分换成了 NEON。**`w8` 模型每层的 Hadamard 旋转、LFM3 / d1 的三明治 norm、RMS 因子、RoPE（cos / sin 加载时算成表，只转有频率的那几对）都改用 NEON，注意力把各行的 q / k / v 写进缓存时分给多个线程。RK3588S 固定频率：d1 的 39 个文字请求从 25.5 s 降到 20.0 s；LFM3-1.7B 4,096 token 的 prompt 从 12.3 s 降到 9.9 s；Qwen3.5-2B / 0.8B 的 4,096 token prompt 从 11.8 / 8.5 s 降到 10.7 / 7.6 s；逐 token 生成不变或快 1–4%。新内核的每一次舍入都与原来的代码相同（编译器合成的乘加也写明了），所有模型的结果逐位不变。来自 [#8](https://github.com/ruisv/rcdl/pull/8)（感谢 crouchggj）。
 
 ### 修复
 - **RK3576：异步检测流水线的默认设置不能用。**`EnginePool`、`AsyncDetectionPipeline` 与 `video_detector()` 默认三个上下文、每个绑一个 NPU 核，第三个绑到 RK3576 没有的核 2 上，加载时报 `RKNN_ERR_TARGET_PLATFORM_UNMATCH`。现在按芯片的核数轮流分配。ROS 的 `streams.launch.py` 与 `npu_core:=3`、`npu_bench` 的默认参数同样修正。直接选一个芯片没有的核时，报错会说明它有几个核。1080p H.264 → YOLOv8n，默认三个 worker 为 77.9 fps（两个 59.1 fps）。

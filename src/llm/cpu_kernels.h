@@ -1,4 +1,9 @@
 /// Internal CPU kernels (ARM NEON fast paths + portable scalar reference) for the LLM runtime.
+///
+/// The NEON paths give the scalar code's results bit for bit, and the scalar code is the engine's
+/// arithmetic as GCC compiled it before these kernels (-O3, GNU C++: a product feeding a sum is fused).
+/// Where that fusing happened the scalar code says so with std::fma, so the results do not depend on
+/// the compiler's choices.
 #pragma once
 
 #include <algorithm>
@@ -55,7 +60,7 @@ inline void rotateDownScalar(float* x, float* u, const float* s_down, const floa
     for (int i = 0; i < dm; ++i) {
       const float a = o_down[size_t(i) * dm + j];
       const float* ui = u + size_t(i) * dblock;
-      for (int c = 0; c < dblock; ++c) o[c] += a * ui[c];
+      for (int c = 0; c < dblock; ++c) o[c] = std::fma(a, ui[c], o[c]);
     }
   }
 }
@@ -72,40 +77,39 @@ inline void addNormedRotatedScalar(float* h, float* x, const float* g, const flo
 /// Sandwich norm into unrotated residual stream: h += rmsnorm(x) * g.
 inline void addNormedPlainScalar(float* h, const float* x, const float* g, int n, float eps) {
   const float r = rmsFactorScalar(x, n, eps);
-  for (int i = 0; i < n; ++i) h[i] += x[i] * r * g[i];
+  for (int i = 0; i < n; ++i) h[i] = std::fma(x[i] * r, g[i], h[i]);
+}
+
+/// One rotary pair turned by the angle with cosine c and sine s: (a, b) -> (a c - b s, b c + a s),
+/// the first product of each fused and the second rounded.
+inline void ropePair(float& a, float& b, float c, float s) {
+  const float x = std::fma(a, c, -(b * s)), y = std::fma(b, c, a * s);
+  a = x;
+  b = y;
 }
 
 /// Apply 1D RoPE to pairs (x[i], x[i + R]) for i in [0, active) using precomputed cos/sin.
 inline void applyRopeContiguousScalar(float* x, const float* cp, const float* sp, int R, int active) {
-  for (int i = 0; i < active; ++i) {
-    const float c = cp[i], s = sp[i], a = x[i], b = x[i + R];
-    x[i] = a * c - b * s;
-    x[i + R] = b * c + a * s;
-  }
+  for (int i = 0; i < active; ++i) ropePair(x[i], x[i + R], cp[i], sp[i]);
 }
 
 // ---- Active (NEON-accelerated on ARM, scalar fallback elsewhere) --------------
 
 inline float rmsFactor(const float* x, int n, float eps) {
 #if defined(__aarch64__) && defined(__ARM_NEON)
-  float64x2_t s0 = vdupq_n_f64(0.0);
-  float64x2_t s1 = vdupq_n_f64(0.0);
-  float64x2_t s2 = vdupq_n_f64(0.0);
-  float64x2_t s3 = vdupq_n_f64(0.0);
+  // The squares four at a time (exact in double), their sum in order as the scalar loop adds them: a
+  // double sum in another order can round the float factor differently (about one row in five million).
+  double s = 0;
   int i = 0;
-  for (; i + 8 <= n; i += 8) {
-    const float32x4_t v0 = vld1q_f32(x + i);
-    const float32x4_t v1 = vld1q_f32(x + i + 4);
-    const float64x2_t d0 = vcvt_f64_f32(vget_low_f32(v0));
-    const float64x2_t d1 = vcvt_high_f64_f32(v0);
-    const float64x2_t d2 = vcvt_f64_f32(vget_low_f32(v1));
-    const float64x2_t d3 = vcvt_high_f64_f32(v1);
-    s0 = vfmaq_f64(s0, d0, d0);
-    s1 = vfmaq_f64(s1, d1, d1);
-    s2 = vfmaq_f64(s2, d2, d2);
-    s3 = vfmaq_f64(s3, d3, d3);
+  for (; i + 4 <= n; i += 4) {
+    const float32x4_t v = vld1q_f32(x + i);
+    const float64x2_t lo = vcvt_f64_f32(vget_low_f32(v)), hi = vcvt_high_f64_f32(v);
+    const float64x2_t p0 = vmulq_f64(lo, lo), p1 = vmulq_f64(hi, hi);
+    s += vgetq_lane_f64(p0, 0);
+    s += vgetq_lane_f64(p0, 1);
+    s += vgetq_lane_f64(p1, 0);
+    s += vgetq_lane_f64(p1, 1);
   }
-  double s = vaddvq_f64(vaddq_f64(vaddq_f64(s0, s1), vaddq_f64(s2, s3)));
   for (; i < n; ++i) s += double(x[i]) * double(x[i]);
   return 1.f / std::sqrt(float(s / n) + eps);
 #else
@@ -272,10 +276,10 @@ inline void rotateDown(float* x, float* u, const float* s_down, const float* o_d
       for (int i = 0; i < dm; ++i) {
         const float uv = u[size_t(i) * dblock + c];
         const float* od = o_down + size_t(i) * dm + j;
-        s0 += od[0] * uv;
-        s1 += od[1] * uv;
-        s2 += od[2] * uv;
-        s3 += od[3] * uv;
+        s0 = std::fma(od[0], uv, s0);
+        s1 = std::fma(od[1], uv, s1);
+        s2 = std::fma(od[2], uv, s2);
+        s3 = std::fma(od[3], uv, s3);
       }
       o0[c] = s0;
       o1[c] = s1;
@@ -304,7 +308,7 @@ inline void rotateDown(float* x, float* u, const float* s_down, const float* o_d
     }
     for (; c < dblock; ++c) {
       float s = 0.f;
-      for (int i = 0; i < dm; ++i) s += o_down[size_t(i) * dm + j] * u[size_t(i) * dblock + c];
+      for (int i = 0; i < dm; ++i) s = std::fma(o_down[size_t(i) * dm + j], u[size_t(i) * dblock + c], s);
       o[c] = s;
     }
   }
@@ -326,13 +330,22 @@ inline void addNormedRotated(float* h, float* x, const float* g, const float* s0
   }
   for (; i < n; ++i) x[i] = x[i] * r * g[i] * s0[i];
   fwht(x, n);
+  // x / sqrt(n) rounded on its own, then added, in two passes as rotate() and the sum do (one
+  // fused multiply-add would round once and move the residual stream's last bits).
   const float k = 1.f / std::sqrt(float(n));
+  const float32x4_t kv = vdupq_n_f32(k);
   i = 0;
   for (; i + 8 <= n; i += 8) {
-    vst1q_f32(h + i, vfmaq_n_f32(vld1q_f32(h + i), vld1q_f32(x + i), k));
-    vst1q_f32(h + i + 4, vfmaq_n_f32(vld1q_f32(h + i + 4), vld1q_f32(x + i + 4), k));
+    vst1q_f32(x + i, vmulq_f32(vld1q_f32(x + i), kv));
+    vst1q_f32(x + i + 4, vmulq_f32(vld1q_f32(x + i + 4), kv));
   }
-  for (; i < n; ++i) h[i] += x[i] * k;
+  for (; i < n; ++i) x[i] *= k;
+  i = 0;
+  for (; i + 8 <= n; i += 8) {
+    vst1q_f32(h + i, vaddq_f32(vld1q_f32(h + i), vld1q_f32(x + i)));
+    vst1q_f32(h + i + 4, vaddq_f32(vld1q_f32(h + i + 4), vld1q_f32(x + i + 4)));
+  }
+  for (; i < n; ++i) h[i] += x[i];
 #else
   addNormedRotatedScalar(h, x, g, s0, n, eps);
 #endif
@@ -344,12 +357,12 @@ inline void addNormedPlain(float* h, const float* x, const float* g, int n, floa
   const float32x4_t rv = vdupq_n_f32(r);
   int i = 0;
   for (; i + 8 <= n; i += 8) {
-    const float32x4_t m0 = vmulq_f32(vmulq_f32(vld1q_f32(x + i), rv), vld1q_f32(g + i));
-    const float32x4_t m1 = vmulq_f32(vmulq_f32(vld1q_f32(x + i + 4), rv), vld1q_f32(g + i + 4));
-    vst1q_f32(h + i, vaddq_f32(vld1q_f32(h + i), m0));
-    vst1q_f32(h + i + 4, vaddq_f32(vld1q_f32(h + i + 4), m1));
+    const float32x4_t m0 = vmulq_f32(vld1q_f32(x + i), rv);
+    const float32x4_t m1 = vmulq_f32(vld1q_f32(x + i + 4), rv);
+    vst1q_f32(h + i, vfmaq_f32(vld1q_f32(h + i), m0, vld1q_f32(g + i)));
+    vst1q_f32(h + i + 4, vfmaq_f32(vld1q_f32(h + i + 4), m1, vld1q_f32(g + i + 4)));
   }
-  for (; i < n; ++i) h[i] += x[i] * r * g[i];
+  for (; i < n; ++i) h[i] = std::fma(x[i] * r, g[i], h[i]);
 #else
   addNormedPlainScalar(h, x, g, n, eps);
 #endif
@@ -363,14 +376,11 @@ inline void applyRopeContiguous(float* x, const float* cp, const float* sp, int 
     const float32x4_t b = vld1q_f32(x + i + R);
     const float32x4_t c = vld1q_f32(cp + i);
     const float32x4_t s = vld1q_f32(sp + i);
-    vst1q_f32(x + i, vfmsq_f32(vmulq_f32(a, c), b, s));
-    vst1q_f32(x + i + R, vfmaq_f32(vmulq_f32(b, c), a, s));
+    // ropePair()'s arithmetic: a*c - b*s and b*c + a*s, the first product fused, the second rounded.
+    vst1q_f32(x + i, vfmaq_f32(vnegq_f32(vmulq_f32(b, s)), a, c));
+    vst1q_f32(x + i + R, vfmaq_f32(vmulq_f32(a, s), b, c));
   }
-  for (; i < active; ++i) {
-    const float c = cp[i], s = sp[i], a = x[i], b = x[i + R];
-    x[i] = a * c - b * s;
-    x[i + R] = b * c + a * s;
-  }
+  for (; i < active; ++i) ropePair(x[i], x[i + R], cp[i], sp[i]);
 #else
   applyRopeContiguousScalar(x, cp, sp, R, active);
 #endif

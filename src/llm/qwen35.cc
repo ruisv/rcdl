@@ -1822,9 +1822,7 @@ struct Model::Impl {
         c = std::cos(f);
         s = std::sin(f);
       }
-      const float a = x[i], b = x[i + R];
-      x[i] = a * c - b * s;
-      x[i + R] = b * c + a * s;
+      cpu::ropePair(x[i], x[i + R], c, s);
     }
   }
 

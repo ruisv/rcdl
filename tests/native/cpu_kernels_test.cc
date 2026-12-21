@@ -1,5 +1,6 @@
-// Native unit tests for src/llm/cpu_kernels.h (NEON fast paths vs scalar reference).
-// Compiles cleanly on both x86_64 host (scalar fallback) and aarch64 RK3588 (ARM NEON).
+// Native unit tests for src/llm/cpu_kernels.h: the NEON fast paths give the scalar reference's
+// results bit for bit (the scalar code is the engine's arithmetic before the kernels). Compiles on
+// an x86_64 host (scalar fallback) and on aarch64 (NEON).
 #include "cpu_kernels.h"
 
 #include <cmath>
@@ -23,10 +24,8 @@ void check(bool ok, const char* msg) {
   }
 }
 
-float maxAbsDiff(const std::vector<float>& a, const std::vector<float>& b) {
-  float m = 0.f;
-  for (size_t i = 0; i < a.size(); ++i) m = std::max(m, std::fabs(a[i] - b[i]));
-  return m;
+bool same(const std::vector<float>& a, const std::vector<float>& b) {
+  return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
 }
 
 void testFwht() {
@@ -63,7 +62,7 @@ void testRotate() {
     std::vector<float> x_got = x_ref;
     rotateScalar(x_ref.data(), s.data(), n);
     rotate(x_got.data(), s.data(), n);
-    check(maxAbsDiff(x_ref, x_got) == 0.f, "rotate bit-exact parity");
+    check(same(x_ref, x_got), "rotate bit-exact parity");
   }
 }
 
@@ -85,7 +84,7 @@ void testRotateDown() {
     std::vector<float> u_ref(total), u_got(total);
     rotateDownScalar(x_ref.data(), u_ref.data(), s_down.data(), o_down.data(), c.dm, c.dblock);
     rotateDown(x_got.data(), u_got.data(), s_down.data(), o_down.data(), c.dm, c.dblock);
-    check(maxAbsDiff(x_ref, x_got) <= 1e-5f, "rotateDown parity");
+    check(same(x_ref, x_got), "rotateDown bit-exact parity");
   }
 }
 
@@ -101,12 +100,12 @@ void testRmsNorm() {
     }
     const float r_ref = rmsFactorScalar(x.data(), n, eps);
     const float r_got = rmsFactor(x.data(), n, eps);
-    check(std::fabs(r_ref - r_got) <= 1e-6f, "rmsFactor parity");
+    check(std::memcmp(&r_ref, &r_got, sizeof(float)) == 0, "rmsFactor bit-exact parity");
 
     std::vector<float> y_ref(static_cast<size_t>(n)), y_got(static_cast<size_t>(n));
     rmsnormScalar(x.data(), g.data(), y_ref.data(), n, eps);
     rmsnorm(x.data(), g.data(), y_got.data(), n, eps);
-    check(maxAbsDiff(y_ref, y_got) <= 1e-5f, "rmsnorm parity");
+    check(same(y_ref, y_got), "rmsnorm bit-exact parity");
   }
 
   // Double-precision accumulation check: 16 * (1e19)^2 = 1.6e39 overflows float32 sum,
@@ -132,12 +131,12 @@ void testAddNormed() {
     std::vector<float> h_got = h_ref, x_got = x_ref;
     addNormedRotatedScalar(h_ref.data(), x_ref.data(), g.data(), s0.data(), n, eps);
     addNormedRotated(h_got.data(), x_got.data(), g.data(), s0.data(), n, eps);
-    check(maxAbsDiff(h_ref, h_got) <= 1e-5f, "addNormedRotated parity");
+    check(same(h_ref, h_got) && same(x_ref, x_got), "addNormedRotated bit-exact parity");
 
     std::vector<float> hp_ref = h_ref, hp_got = h_ref;
     addNormedPlainScalar(hp_ref.data(), x_ref.data(), g.data(), n, eps);
     addNormedPlain(hp_got.data(), x_ref.data(), g.data(), n, eps);
-    check(maxAbsDiff(hp_ref, hp_got) <= 1e-5f, "addNormedPlain parity");
+    check(same(hp_ref, hp_got), "addNormedPlain bit-exact parity");
   }
 }
 
@@ -160,7 +159,7 @@ void testRopeContiguous() {
     std::vector<float> x_got = x_ref;
     applyRopeContiguousScalar(x_ref.data(), cp.data(), sp.data(), c.R, c.active);
     applyRopeContiguous(x_got.data(), cp.data(), sp.data(), c.R, c.active);
-    check(maxAbsDiff(x_ref, x_got) <= 1e-5f, "applyRopeContiguous parity");
+    check(same(x_ref, x_got), "applyRopeContiguous bit-exact parity");
     // Verify inactive tail [active, R) and [R + active, 2R) is completely untouched.
     for (int i = c.active; i < c.R; ++i) {
       check(x_got[static_cast<size_t>(i)] == x_orig[static_cast<size_t>(i)], "rope inactive lo untouched");
