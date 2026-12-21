@@ -110,6 +110,8 @@ struct Conv2dDesc {
   /// fp16 with `add`: the smaller of the result and the addend, not their
   /// sum (with relu, clip(x, 0, addend): a hard sigmoid in no table).
   bool add_min = false;
+  /// ... or the larger (RK3576).
+  bool add_max = false;
   /// With fp16: the 16-bit elements are bf16 instead (input, weights,
   /// output and processing; precision code 3): fp32's range, for sums of
   /// squares that pass fp16's 65504 (LayerNorm's variance).
@@ -332,10 +334,10 @@ class Conv2d {
   int outputWidth() const;
   /// Runs on the bound input. The result stays in rawOutput().
   void run();
-  /// True when the input must be expanded on the CPU before the tasks run
-  /// (RK3576 packed_input: one fp16 per pixel expanded to one feature atom).
+  /// True when the CPU must copy the input before the tasks run (an RK3576
+  /// and an image whose rows are not whole in 16 pixels).
   bool needsPrepare() const;
-  /// Does that expansion now; run() calls it, a Model calls it before its segment.
+  /// Makes that copy now; run() calls it, a Model calls it before its segment.
   void prepare();
   /// The tasks' register commands for the current bindings, to chain this
   /// convolution with other layers in one Program.

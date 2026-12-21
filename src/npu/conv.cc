@@ -151,10 +151,7 @@ struct Conv2d::Impl {
   // field packing, extra registers). When set, the RK3576 paths in
   // packWeights / writeBiases / emitTask are used.
   bool rk3576 = false;
-  // RK3576 fp16 packed_input: the bound tensor is packed (2 bytes per
-  // pixel); the tasks read a feature-layout copy expanded on the CPU.
-  bool rkPkIn = false;
-  std::unique_ptr<Buffer> pkIn;
+  std::unique_ptr<Buffer> pkIn;  // (RK3576: an image's copy with padded rows, rkPadRows)
   Impl(const Device& device) : dev(device), rk3576(device.isRk3576()) {}
 
   // The element: 1 byte (int8) or 2 (fp16). A 16-byte feature atom holds
@@ -242,41 +239,19 @@ struct Conv2d::Impl {
   // (ownBuffers()): in a Model every tensor is bound, and a 640x640 layer's
   // own pair would be tens of MB of NPU memory never used.
   uint32_t inputBase() const {
-    if (rkPkIn || rkPadRows()) return pkIn ? pkIn->dmaAddr() : 0;
+    if (rkPadRows()) return pkIn ? pkIn->dmaAddr() : 0;
     return bound_in.buffer ? uint32_t(bound_in.buffer->dmaAddr() + bound_in.offset)
                            : input ? input->dmaAddr() : 0;
   }
-  size_t featureInBytes() const {
-    const unsigned c = d.depthwise ? std::max(userInAligned(), in_c_aligned) : w_c;
-    return bytesOf(size_t(c) * user.in_h * user.in_w);
-  }
-  // Expands packed fp16 pixels (one 2-byte value per pixel) into the normal
-  // feature layout [C/8][H][W][8] (channel 0 in each pixel's 16-byte atom).
   void preparePkIn() {
-    if (rkPadRows() && pkIn) {
-      const Buffer* from = bound_in.buffer ? bound_in.buffer : input.get();
-      if (!from) return;
-      const size_t off = bound_in.buffer ? bound_in.offset : 0, row = size_t(pix_stride) * pbpp(), pitch = fcPitchBytes();
-      from->syncFromDevice(off, row * size_t(user.in_h));
-      const uint8_t* a = from->as<const uint8_t>() + off;
-      uint8_t* b = pkIn->as<uint8_t>();
-      for (int y = 0; y < user.in_h; ++y) std::memcpy(b + size_t(y) * pitch, a + size_t(y) * row, size_t(user.in_w) * pbpp());
-      pkIn->syncToDevice();
-      return;
-    }
-    if (!rkPkIn || !pkIn) return;
-    const Buffer* srcBuf = bound_in.buffer ? bound_in.buffer : input.get();
-    if (!srcBuf) return;
-    const size_t off = bound_in.buffer ? bound_in.offset : 0;
-    const size_t pkB = size_t(user.in_h) * unsigned(user.in_w) * 2u;
-    srcBuf->syncFromDevice(off, pkB);
-    const uint16_t* src = reinterpret_cast<const uint16_t*>(srcBuf->as<const uint8_t>() + off);
-    uint8_t* dst = pkIn->as<uint8_t>();
-    const unsigned H = unsigned(user.in_h), W = unsigned(user.in_w);
-    std::memset(dst, 0, featureInBytes());
-    for (unsigned y = 0; y < H; ++y)
-      for (unsigned x = 0; x < W; ++x)
-        std::memcpy(dst + (size_t(y) * W + x) * 16u, src + size_t(y) * W + x, 2);
+    if (!rkPadRows() || !pkIn) return;
+    const Buffer* from = bound_in.buffer ? bound_in.buffer : input.get();
+    if (!from) return;
+    const size_t off = bound_in.buffer ? bound_in.offset : 0, row = size_t(pix_stride) * pbpp(), pitch = fcPitchBytes();
+    from->syncFromDevice(off, row * size_t(user.in_h));
+    const uint8_t* a = from->as<const uint8_t>() + off;
+    uint8_t* b = pkIn->as<uint8_t>();
+    for (int y = 0; y < user.in_h; ++y) std::memcpy(b + size_t(y) * pitch, a + size_t(y) * row, size_t(user.in_w) * pbpp());
     pkIn->syncToDevice();
   }
   /// RK3576 first-conv pixel input row pitch: rows are read in 16-byte units,
@@ -349,7 +324,6 @@ struct Conv2d::Impl {
     return alignUp(std::max<unsigned>(user.in_c, fa()), fa());
   }
   size_t inputBytes() const {
-    if (rkPkIn) return size_t(user.in_h) * unsigned(user.in_w) * 2u;
     // A depthwise convolution reads in_c_aligned channels, past the
     // tensor's own when its last group is padded (they meet zero weights).
     if (rk3576 && d.fp16 && !pix) {
@@ -1536,7 +1510,7 @@ struct Conv2d::Impl {
     DPU(0x4070, 0x7fffffffu);
     DPU(0x4074, bn_relu ? 0u : 0x80000000u);
     DPU(0x4078, 0x7fffffffu);
-    const uint32_t ew_cfg = add_on   ? (d.add_mul ? 0x010f4194u : (d.add_min ? 0x0001c0c0u : 0x0002c0c0u))
+    const uint32_t ew_cfg = add_on   ? (d.add_mul ? 0x010f4194u : (d.add_min ? 0x0001c0c0u : d.add_max ? 0x0000c0c0u : 0x0002c0c0u))
                             : lut_on ? 0x01004140u
                                      : 0x010041c1u;
     DPU(0x407c, ew_cfg);
@@ -3008,6 +2982,8 @@ Conv2d::Conv2d(const Device& dev, const Conv2dDesc& desc, const uint8_t* weights
     fail("dilation: not with a transposed convolution, pixel or packed input, or a fused pool");
   if (d.add_mul && (!d.fp16 || !d.add)) fail("add_mul: an fp16 convolution with an addend");
   if (d.add_min && (!d.fp16 || !d.add || d.add_mul)) fail("add_min: an fp16 convolution with an addend, no product");
+  if (d.add_max && (!d.fp16 || !d.add || d.add_mul || d.add_min || !dev.isRk3576()))
+    fail("add_max: an fp16 convolution with an addend, on an RK3576");
   if (d.bf16 && (!d.fp16 || d.add || d.activation != Activation::kNone || !d.prelu.empty()))
     fail("bf16: an fp16 convolution without an addend or activation");
   // (1-D, along one row: the kernel may pass the stride, with the
@@ -3095,7 +3071,7 @@ Conv2d::Conv2d(const Device& dev, const Conv2dDesc& desc, const uint8_t* weights
     fail("the addend's zero point must be 0..255 and its scale positive");
 
   if (p.rk3576 && d.fp16 && d.packed_input) {
-    p.rkPkIn = true;
+    // (a reduction writes a whole atom a pixel there, DpuOp: a feature input of one channel)
     p.pix = false;
     p.pk = false;
     p.pix_channels = 0;
@@ -3131,9 +3107,7 @@ Conv2d::Conv2d(const Device& dev, const Conv2dDesc& desc, const uint8_t* weights
     p.out_c_aligned = alignUp(p.out_c_aligned, 2 * p.wa());
   }
   p.kernels = n.depthwise ? 1 : alignUp(n.out_c, 2);
-  if (p.rkPkIn)
-    p.pkIn = std::make_unique<Buffer>(p.dev, p.featureInBytes(), Buffer::kCacheable, p.core_mask);
-  else if (p.rkPadRows())
+  if (p.rkPadRows())
     p.pkIn = std::make_unique<Buffer>(p.dev, size_t(p.user.in_h) * p.fcPitchBytes(), Buffer::kCacheable, p.core_mask);
 
   if (d.max_pool.enabled) {
@@ -3197,11 +3171,7 @@ void Conv2d::run(const uint8_t* in, uint8_t* out) {
   p.ownBuffers();
   if (p.bound_in.buffer) bindInput(nullptr);
   const unsigned H = d.in_h, W = d.in_w, C = d.in_c;
-  if (p.rkPkIn) {
-    // Packed fp16 pixels (one 2-byte value per pixel) go in as they are;
-    // preparePkIn() expands them for the tasks.
-    std::memcpy(p.input->data(), in, p.inputBytes());
-  } else if (p.pix) {
+  if (p.pix) {
     // The image goes in as it is: the NPU converts it.
     std::memcpy(p.input->data(), in, p.inputBytes());
   } else {
@@ -3302,7 +3272,7 @@ void Conv2d::run() {
   p_->preparePkIn();
   p_->submit();
 }
-bool Conv2d::needsPrepare() const { return p_->rkPkIn || p_->rkPadRows(); }
+bool Conv2d::needsPrepare() const { return p_->rkPadRows(); }
 void Conv2d::prepare() { p_->preparePkIn(); }
 
 size_t Conv2d::inputBytes() const { return p_->inputBytes(); }

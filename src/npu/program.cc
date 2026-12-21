@@ -2,6 +2,7 @@
 #include "rcdl/npu/program.h"
 
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 
 #include "lut.h"
@@ -46,7 +47,7 @@ std::vector<TaskCommands> barrierTasks(const Device& dev, Chain& c, std::vector<
     TaskCommands t = conv->commands().at(0);
     c.keep.push_back(conv);
     t.core = core;
-    t.share = kShareWeights;
+    t.share = kShareBarrier;
     out.push_back(std::move(t));
   }
   made = out;
@@ -114,13 +115,20 @@ void layout(const Device& dev, uint32_t mask, const std::vector<std::vector<Task
       const size_t sz = words.size();
       if (chain[i].share != kShareNone) {
         bool found = false;
-        const uint32_t bits = chain[i].share == kShareWeights ? 0x20000000u : 0x50000000u;
-        for (uint64_t& w : words)
-          if ((w >> 48) == 0x0201 && (w & 0xffff) == 0x1010) {
+        const bool rk3576 = dev.isRk3576();
+        const uint32_t reg = rk3576 ? 0x1014 : 0x1010;
+        const uint32_t bits = rk3576 ? 0x10000000u : chain[i].share == kShareInput ? 0x50000000u : 0x20000000u;
+        for (uint64_t& w : words) {
+          if ((w >> 48) != 0x0201) continue;
+          if ((w & 0xffff) == reg) {
             w |= uint64_t(bits) << 16;
             found = true;
           }
+          // (RK3576: a barrier's weights and input are the ones in the buffer, on both cores)
+          if (rk3576 && chain[i].share == kShareBarrier && (w & 0xffff) == 0x1038) w |= uint64_t(0xc0000000u) << 16;
+        }
         if (!found) throw Error(-1, "RCDL npu: a shared task must be a convolution");
+        if (rk3576) words[sz - 1] |= uint64_t(0x01000000u) << 16;  // (the operation enable's, the vendor runtime's)
       }
       if (dev.isRk3576() && sz < 1000) {
         // Jobs run without the driver's ping-pong mode (Device::submit), so every unit
@@ -278,10 +286,8 @@ int64_t runChain(const Device& dev, const Chain& c, int core) {
   if (core != kAllCores) return dev.submit(*c.taskbuf, c.count, coreMaskOf(core, dev));
   int64_t hw = 0;
   for (size_t k = 0; k < c.jobs.size(); ++k) {
-    // An RK3576's steps are jobs of their own, and a queued one waits only for the job before
-    // it on its own core: wait here for both.
-    const bool wait = dev.isRk3576() || k + 1 == c.jobs.size();
-    hw = dev.submitAllCores(*c.taskbuf, c.jobs[k].start, c.jobs[k].count, wait);
+    const bool last = k + 1 == c.jobs.size();
+    hw = dev.submitAllCores(*c.taskbuf, c.jobs[k].start, c.jobs[k].count, last);
   }
   return hw;
 }
@@ -316,8 +322,8 @@ void Program::append(const std::vector<TaskCommands>& tasks) {
 
 void Program::compile() {
   if (p_->steps.empty()) throw Error(-1, "RCDL npu: an empty program");
-  // (on an RK3576 a step a job: no convolution whose operand the cores share, and so no barrier)
-  p_->chain = p_->core == kAllCores ? detail::buildSteps(p_->dev, p_->steps, !p_->dev.isRk3576())
+  static const bool steps = std::getenv("RCDL_NPU_STEPS") != nullptr;
+  p_->chain = p_->core == kAllCores ? detail::buildSteps(p_->dev, p_->steps, !steps)
                                     : detail::buildChain(p_->dev, coreMaskOf(p_->core, p_->dev), p_->steps[0]);
   p_->compiled = true;
 }

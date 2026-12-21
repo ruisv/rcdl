@@ -27,7 +27,8 @@ inline uint32_t coreMaskOf(int core, const Device& dev) {
 }
 
 /// TaskCommands::share.
-enum : int { kShareNone = 0, kShareWeights = 1, kShareInput = 2 };
+/// (kShareBarrier: a chain's own tiny convolution, the same on every core.)
+enum : int { kShareNone = 0, kShareWeights = 1, kShareInput = 2, kShareBarrier = 3 };
 
 /// One NPU task: its register-command words, ending in the 4-word PC tail
 /// (next-task address, fetch amount, version word, operation enable), and

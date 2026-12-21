@@ -31,7 +31,8 @@ using namespace rcdl::npu;
 //   z  = conv(e; 2^-14)          the sums (16 channels)
 //   r  = 1 / z: 0x7800 - bits(z) (int16), then three Newton steps r (2 - z r)
 //   p  = conv(r; 2^-14 / 8 on each of its 8 equal lanes) * e
-int runSoftmax(const Device& dev, int K, int M, int core) {
+// With `masked`, every third channel is -inf: an attention's mask.
+int runSoftmax(const Device& dev, int K, int M, int core, bool masked) {
   std::mt19937 rng(11 + K + M);
   std::normal_distribution<float> nd(0.f, 3.f);
   const int G = (K + 7) / 8;
@@ -45,7 +46,8 @@ int runSoftmax(const Device& dev, int K, int M, int core) {
   uint16_t* xp = X.as<uint16_t>();
   for (int c = 0; c < G * 8; ++c)
     for (int m = 0; m < M; ++m) {
-      const float v = c < K ? fromHalf(toHalf(nd(rng) + (m % 5) * 4.f - 8.f)) : 0.f;  // (what a layer leaves in a last group's other lanes)
+      const float n = fromHalf(toHalf(nd(rng) + (m % 5) * 4.f - 8.f));
+      const float v = c >= K ? 0.f : masked && c % 3 == 1 ? -INFINITY : n;  // (what a layer leaves in a last group's other lanes)
       xp[(size_t(c / 8) * M + m) * 8 + c % 8] = toHalf(v);
       if (c < K) x[size_t(c) * M + m] = v;
     }
@@ -122,16 +124,17 @@ int runSoftmax(const Device& dev, int K, int M, int core) {
   const uint16_t *r0 = R[0].as<const uint16_t>(), *r3 = R[3].as<const uint16_t>(), *pp = Pb.as<const uint16_t>();
   double e_mx = 0, e_d = 0, e_e = 0, e_z = 0, e_r0 = 0, e_r = 0, e_p = 0, dot = 0, na = 0, nb = 0;
   auto at = [&](int c, int m) { return (size_t(c / 8) * M + m) * 8 + c % 8; };
+  // (the maxima packed, one value a pixel; on an RK3576 one atom)
+  const auto maxAt = [&](int m) { return double(fromHalf(mx[dev.isRk3576() ? m * 8 : m])); };
   for (int m = 0; m < M; ++m) {
     double mxv = -1e30, z = 0;
     for (int c = 0; c < K; ++c) mxv = std::max(mxv, double(x[size_t(c) * M + m]));
-    if (std::fabs(fromHalf(mx[m]) - mxv) > e_mx && std::getenv("SM_DIAG"))
-      std::printf("  max: m %d got %g want %g\n", m, fromHalf(mx[m]), mxv);
-    e_mx = std::max(e_mx, std::fabs(fromHalf(mx[m]) - mxv));
+    if (std::fabs(maxAt(m) - mxv) > e_mx && std::getenv("SM_DIAG")) std::printf("  max: m %d got %g want %g\n", m, maxAt(m), mxv);
+    e_mx = std::max(e_mx, std::fabs(maxAt(m) - mxv));
     double zn = 0;
     for (int c = 0; c < K; ++c) {
       const double dv = fromHalf(dp[at(c, m)]);
-      e_d = std::max(e_d, std::fabs(dv - (x[size_t(c) * M + m] - fromHalf(mx[m]))));
+      if (std::isfinite(x[size_t(c) * M + m])) e_d = std::max(e_d, std::fabs(dv - (x[size_t(c) * M + m] - maxAt(m))));
       e_e = std::max(e_e, std::fabs(fromHalf(ep[at(c, m)]) / 16384.0 - std::exp(dv)));
       zn += fromHalf(ep[at(c, m)]) / 16384.0;
       z += std::exp(x[size_t(c) * M + m] - mxv);
@@ -150,9 +153,9 @@ int runSoftmax(const Device& dev, int K, int M, int core) {
     }
   }
   const double cs = dot / std::sqrt(na * nb + 1e-300);
-  const bool ok = cs > 0.9999 && e_p < 0.01;
-  std::printf("softmax K %3d M %4d | max %.1e  x-max %.1e  exp %.1e  sum %.1e  1/z %.3f -> %.1e | p max|err| %.2e "
-              "cos %.7f  %s\n", K, M, e_mx, e_d, e_e, e_z, e_r0, e_r, e_p, cs, ok ? "PASS" : "FAIL");
+  const bool ok = cs > 0.9999 && e_p < 0.01;  // (false for a NaN as well)
+  std::printf("softmax K %3d M %4d%s | max %.1e  x-max %.1e  exp %.1e  sum %.1e  1/z %.3f -> %.1e | p max|err| %.2e "
+              "cos %.7f  %s\n", K, M, masked ? " masked" : "", e_mx, e_d, e_e, e_z, e_r0, e_r, e_p, cs, ok ? "PASS" : "FAIL");
   return ok;
 }
 
@@ -161,12 +164,16 @@ int main(int argc, char** argv) {
     const int core = argc > 2 ? std::atoi(argv[2]) : 0;
     Device dev = Device::open();
     int ok = 0, n = 0;
-    std::vector<std::pair<int, int>> sizes = {{196, 128}, {196, 196}, {64, 400}, {400, 50}, {13, 7}, {145, 145}, {5, 40}, {625, 300}, {64, 3000}};
-    if (argc > 4) sizes = {{std::atoi(argv[3]), std::atoi(argv[4])}};
-    for (auto [K, M] : sizes) {
+    struct Shape {
+      int K, M;
+      bool masked = false;
+    };
+    std::vector<Shape> shapes = {{196, 128}, {196, 196}, {64, 400}, {400, 50}, {13, 7}, {145, 145}, {5, 40}, {8, 30}, {625, 300}, {64, 3000}, {196, 196, true}, {13, 7, true}, {8, 30, true}};
+    if (argc > 4) shapes = {{std::atoi(argv[3]), std::atoi(argv[4]), argc > 5}};
+    for (const auto& [K, M, masked] : shapes) {
       ++n;
       try {
-        ok += runSoftmax(dev, K, M, core);
+        ok += runSoftmax(dev, K, M, core, masked);
       } catch (const std::exception& e) {
         std::printf("softmax K %d M %d ERROR %s\n", K, M, e.what());
       }
