@@ -446,7 +446,8 @@ def emit(em, g, inputs, P=None, args_=None):
                 em.node(opn, [names[i] for i in ins], [names[out]], **attrs)
         elif op.kind == "ksplit":
             # A convolution over slices of its input channels (its weights
-            # past the convolution buffer whole), each adding the last.
+            # past the convolution buffer whole, or --ksplit-linear), each
+            # adding the last.
             x = need_npu(op.ins[0])
             root, off = P.views.find(P.resolve(op.ins[0]))
             root_id = em.ids[npu_entry(root)]
@@ -463,6 +464,8 @@ def emit(em, g, inputs, P=None, args_=None):
                 pout = op.out if last else f"{op.out}:kp{k}"
                 if not last:
                     g.shape[pout] = list(g.shape[op.out])
+                    if op.out in P.rows:  # (a linear layer's token rows)
+                        P.rows.add(pout)
                 sub = npum.Op("conv", None, [], [vin], pout, w=op.w[:, c0:c1], wname=None,
                               b=op.b if k == 0 else None, kh=op.kh, kw=op.kw, sh=op.sh, sw=op.sw, pads=op.pads,
                               dw=False, pix=False, act=npum.ACT_NONE, relu=False, add=prev, prelu=None, lut_step=None)
@@ -909,6 +912,10 @@ def main(argv=None):
                          "operators would split it: Lite Any Stereo's InstanceNorm before its correlation)")
     ap.add_argument("--cpu-attention", action="store_true",
                     help="fp16: products of two activations (attention) stay on the CPU")
+    ap.add_argument("--ksplit-linear", type=int, default=0, metavar="K",
+                    help="fp16: a linear layer over more than K input channels runs over slices of K / 2 or fewer, "
+                         "each adding the last (a ViT MLP's 4304 -> 1152 with 2048: five slices, 6.8x faster over "
+                         "1024 tokens; the partial sums are rounded to fp16, so the outputs change slightly)")
     ap.add_argument("--float-outputs", action="store_true",
                     help="int8: the convolutions that make the graph's outputs run on the CPU in float32")
     ap.add_argument("--pc-outputs", action="store_true",
@@ -1088,7 +1095,7 @@ def main(argv=None):
             del vals
             return g, npu.plan(g, {}, {}, {}, pixel_input=None, fp16=True, big=big, npu_attention=not args.cpu_attention,
                                lut_once=args.lut_once, npu_until=args.npu_until,
-                               amax=amax, gate_step_max=args.gate_step_max)
+                               amax=amax, gate_step_max=args.gate_step_max, ksplit_linear=args.ksplit_linear)
         # (operators the NPU has no unit for, written with the ones it has)
         g = legal.legalize(g, planned, log=lambda m: print("rnpu: " + m), mode=args.legal)
         g, P = planned(g)

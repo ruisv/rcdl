@@ -483,7 +483,7 @@ def _matmul_dyn(g, n):
 
 def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False, big=(), npu_attention=True,
          amax=None, int8_linear=False, pc_outputs=False, int8_gates=False, lut_once=False, npu_until=None,
-         int8_se16=False, gate_step_max=None):
+         int8_se16=False, gate_step_max=None, ksplit_linear=0):
     """Decides which ONNX nodes become NPU nodes. Returns the Plan. With
     fp16, the float path: convolutions with ReLU, LeakyReLU or PReLU (the
     lookup table, the fused addend and the DPU-only operators are int8 only
@@ -1320,6 +1320,35 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
                     P.f16s[out] = step
         conv = dict(w=w.reshape(N, K, 1, 1), wname=None, b=b, kh=1, kw=1, sh=1, sw=1, pads=[0, 0, 0, 0],
                     dw=False, pix=False, act_a=la_a, act_b=la_b)
+        # fp16, ksplit_linear: a linear layer over more input channels than
+        # that (a ViT MLP's second layer, 4304 -> 1152) over slices of half
+        # as many or fewer, each convolution adding the one before in its EW
+        # stage. Whole, its weights are streamed through the convolution
+        # buffer again for each narrow column band the inputs leave room for
+        # (SigLIP's 4304 over 1024 tokens: 441 tasks, 51.5 ms; in five slices
+        # 7.6 ms), the partial sums rounded to fp16 on the way (relative error
+        # 2.1e-4 -> 3.6e-4). An activation after it (the EW stage is the
+        # last slice's addition) is a depthwise convolution of its own.
+        if fp16 and ksplit_linear and K > ksplit_linear and N <= 8191:
+            al = 32 if K % 32 == 0 else 16
+            ns = -(-K // max(al, ksplit_linear // 2))
+            kb = -(-(K // al) // ns) * al
+            if K % al == 0 and kb >= 32 and all(fits_cbuf(min(kb, K - c0), tokens_hw(M)[1], 1, 1, 1, min(N, 8176), True,
+                                                          False, H=tokens_hw(M)[0]) for c0 in range(0, K, kb)):
+                then = act != ACT_NONE or relu
+                pre = f"{out}:pre" if then else out
+                if then:
+                    g.shape[pre] = list(g.shape[out])
+                    P.rows.add(pre)
+                take(Op("ksplit", members[-2] if then else members[-1], members[:-1] if then else members, [x], pre,
+                        w=np.asarray(conv["w"]), b=b, kh=1, kw=1, sh=1, sw=1, pads=[0, 0, 0, 0],
+                        parts=[(c0, min(K, c0 + kb)) for c0 in range(0, K, kb)]))
+                if then:
+                    take(Op("conv", members[-1], members[-1:], [pre], out, act=act, relu=relu, add=None, prelu=None,
+                            lut_step=step, w=np.ones((N, 1, 1, 1), np.float32), wname=None, b=None, kh=1, kw=1, sh=1,
+                            sw=1, pads=[0, 0, 0, 0], dw=True, pix=False, act_a=la_a, act_b=la_b))
+                P.rows.update((x, out))
+                continue
         if N <= 8191:
             take(Op("conv", members[-1], members, [x], out, act=act, relu=relu, add=None, prelu=None, lut_step=step,
                     **conv))
