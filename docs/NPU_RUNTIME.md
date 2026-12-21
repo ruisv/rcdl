@@ -1148,6 +1148,8 @@ including `0`; the others say which values count.
 | `RCDL_NPU_DUMP` | off | A directory, which must exist: after every run, writes every tensor there as float32 `.npy` (NPU tensors dequantized, NCHW). Also turns off the load-time rewrites. | Model load and every run | Debugging only |
 | `RCDL_NPU_NO_REUSE` | off | Set: no memory sharing. Every NPU root tensor gets a buffer of its own, every CPU tensor a block of its own. Use it with `RCDL_NPU_DUMP`. | Model load | Debugging only |
 | `RCDL_NPU_ONE_BY_ONE` | off | Set: every NPU operator is a segment and a submission of its own | Model load | Debugging only |
+| `RCDL_NPU_STEPS` | off | Set: on all cores every step of a segment is a job of its own, without the barriers of one job | Model load | Debugging only |
+| `RCDL_NPU_FILL` | off | A byte's value: every NPU tensor but the inputs is filled with it before each run. Results that depend on it come from an operator that reads what none has written | Every run | Debugging only |
 | `RCDL_NPU_NO_TABLE` | off | Set: no int8 tables on the CPU side ([Loading a model](#loading-a-model)) | Model load | Comparison, debugging |
 | `RCDL_NPU_NO_DIRECT` | off | Set: run-time weights go through the CPU's float copy instead of straight from the NPU tensor | Model load | Comparison, debugging |
 | `RCDL_NPU_NO_FUSE` | off | Set: RMSNorm chains and fp16 conversions followed by an addition or multiplication run step by step ([Loading a model](#loading-a-model)) | Model load | Comparison, debugging |
