@@ -167,6 +167,7 @@ inline void floatToHalf(const float* src, uint16_t* dst, size_t HW, int n, size_
 // [m0, m1), a group of channels at a time, so a block of tokens reads each
 // group's atoms contiguously and writes its rows at one offset.
 inline void rowsHalfToFloat(const uint16_t* src, float* Y, size_t HW, size_t C, size_t m0, size_t m1, float s) {
+  const bool unit = s == 1.f;
   for (size_t g = 0; g * 8 < C; ++g) {
     const size_t n = std::min<size_t>(8, C - g * 8);
     for (size_t m = m0; m < m1; ++m) {
@@ -175,12 +176,17 @@ inline void rowsHalfToFloat(const uint16_t* src, float* Y, size_t HW, size_t C, 
 #if defined(__aarch64__)
       if (n == 8) {
         const uint16x8_t h = vld1q_u16(a);
-        vst1q_f32(d, vmulq_n_f32(vcvt_f32_f16(vreinterpret_f16_u16(vget_low_u16(h))), s));
-        vst1q_f32(d + 4, vmulq_n_f32(vcvt_f32_f16(vreinterpret_f16_u16(vget_high_u16(h))), s));
+        if (unit) {
+          vst1q_f32(d, vcvt_f32_f16(vreinterpret_f16_u16(vget_low_u16(h))));
+          vst1q_f32(d + 4, vcvt_f32_f16(vreinterpret_f16_u16(vget_high_u16(h))));
+        } else {
+          vst1q_f32(d, vmulq_n_f32(vcvt_f32_f16(vreinterpret_f16_u16(vget_low_u16(h))), s));
+          vst1q_f32(d + 4, vmulq_n_f32(vcvt_f32_f16(vreinterpret_f16_u16(vget_high_u16(h))), s));
+        }
         continue;
       }
 #endif
-      for (size_t j = 0; j < n; ++j) d[j] = fromHalf(a[j]) * s;
+      for (size_t j = 0; j < n; ++j) d[j] = unit ? fromHalf(a[j]) : fromHalf(a[j]) * s;
     }
   }
 }
@@ -210,22 +216,77 @@ inline void rowsInt8ToFloat(const int8_t* src, float* Y, size_t HW, size_t C, si
 }
 
 inline void rowsFloatToHalf(const float* X, uint16_t* dst, size_t HW, size_t C, size_t m0, size_t m1, float inv) {
+#if defined(__aarch64__)
+  const bool unit = inv == 1.f;
+  size_t m = m0;
+  for (; m + 4 <= m1; m += 4) {
+    const float* x0 = X + (m + 0) * C;
+    const float* x1 = X + (m + 1) * C;
+    const float* x2 = X + (m + 2) * C;
+    const float* x3 = X + (m + 3) * C;
+    for (size_t g = 0; g * 8 < C; ++g) {
+      const size_t n = std::min<size_t>(8, C - g * 8);
+      uint16_t* d = dst + (g * HW + m) * 8;
+      if (n == 8) {
+        const size_t o = g * 8;
+        if (unit) {
+          vst1q_u16(d, vcombine_u16(vreinterpret_u16_f16(vcvt_f16_f32(vld1q_f32(x0 + o))),
+                                    vreinterpret_u16_f16(vcvt_f16_f32(vld1q_f32(x0 + o + 4)))));
+          vst1q_u16(d + 8, vcombine_u16(vreinterpret_u16_f16(vcvt_f16_f32(vld1q_f32(x1 + o))),
+                                        vreinterpret_u16_f16(vcvt_f16_f32(vld1q_f32(x1 + o + 4)))));
+          vst1q_u16(d + 16, vcombine_u16(vreinterpret_u16_f16(vcvt_f16_f32(vld1q_f32(x2 + o))),
+                                         vreinterpret_u16_f16(vcvt_f16_f32(vld1q_f32(x2 + o + 4)))));
+          vst1q_u16(d + 24, vcombine_u16(vreinterpret_u16_f16(vcvt_f16_f32(vld1q_f32(x3 + o))),
+                                         vreinterpret_u16_f16(vcvt_f16_f32(vld1q_f32(x3 + o + 4)))));
+        } else {
+          vst1q_u16(d, vcombine_u16(vreinterpret_u16_f16(vcvt_f16_f32(vmulq_n_f32(vld1q_f32(x0 + o), inv))),
+                                    vreinterpret_u16_f16(vcvt_f16_f32(vmulq_n_f32(vld1q_f32(x0 + o + 4), inv)))));
+          vst1q_u16(d + 8, vcombine_u16(vreinterpret_u16_f16(vcvt_f16_f32(vmulq_n_f32(vld1q_f32(x1 + o), inv))),
+                                        vreinterpret_u16_f16(vcvt_f16_f32(vmulq_n_f32(vld1q_f32(x1 + o + 4), inv)))));
+          vst1q_u16(d + 16, vcombine_u16(vreinterpret_u16_f16(vcvt_f16_f32(vmulq_n_f32(vld1q_f32(x2 + o), inv))),
+                                         vreinterpret_u16_f16(vcvt_f16_f32(vmulq_n_f32(vld1q_f32(x2 + o + 4), inv)))));
+          vst1q_u16(d + 24, vcombine_u16(vreinterpret_u16_f16(vcvt_f16_f32(vmulq_n_f32(vld1q_f32(x3 + o), inv))),
+                                         vreinterpret_u16_f16(vcvt_f16_f32(vmulq_n_f32(vld1q_f32(x3 + o + 4), inv)))));
+        }
+        continue;
+      }
+      for (size_t r = 0; r < 4; ++r) {
+        const float* xr = X + (m + r) * C + g * 8;
+        for (size_t j = 0; j < n; ++j) d[r * 8 + j] = toHalf(xr[j] * inv);
+        for (size_t j = n; j < 8; ++j) d[r * 8 + j] = 0;
+      }
+    }
+  }
+  for (; m < m1; ++m) {
+    const float* xm = X + m * C;
+    for (size_t g = 0; g * 8 < C; ++g) {
+      const size_t n = std::min<size_t>(8, C - g * 8);
+      uint16_t* d = dst + (g * HW + m) * 8;
+      if (n == 8) {
+        if (unit) {
+          vst1q_u16(d, vcombine_u16(vreinterpret_u16_f16(vcvt_f16_f32(vld1q_f32(xm + g * 8))),
+                                    vreinterpret_u16_f16(vcvt_f16_f32(vld1q_f32(xm + g * 8 + 4)))));
+        } else {
+          vst1q_u16(d, vcombine_u16(vreinterpret_u16_f16(vcvt_f16_f32(vmulq_n_f32(vld1q_f32(xm + g * 8), inv))),
+                                    vreinterpret_u16_f16(vcvt_f16_f32(vmulq_n_f32(vld1q_f32(xm + g * 8 + 4), inv)))));
+        }
+        continue;
+      }
+      for (size_t j = 0; j < n; ++j) d[j] = toHalf(xm[g * 8 + j] * inv);
+      for (size_t j = n; j < 8; ++j) d[j] = 0;
+    }
+  }
+#else
   for (size_t g = 0; g * 8 < C; ++g) {
     const size_t n = std::min<size_t>(8, C - g * 8);
     for (size_t m = m0; m < m1; ++m) {
       const float* x = X + m * C + g * 8;
       uint16_t* d = dst + (g * HW + m) * 8;
-#if defined(__aarch64__)
-      if (n == 8) {
-        vst1q_u16(d, vcombine_u16(vreinterpret_u16_f16(vcvt_f16_f32(vmulq_n_f32(vld1q_f32(x), inv))),
-                                  vreinterpret_u16_f16(vcvt_f16_f32(vmulq_n_f32(vld1q_f32(x + 4), inv)))));
-        continue;
-      }
-#endif
       for (size_t j = 0; j < n; ++j) d[j] = toHalf(x[j] * inv);
       for (size_t j = n; j < 8; ++j) d[j] = 0;
     }
   }
+#endif
 }
 
 inline void rowsFloatToInt8(const float* X, int8_t* dst, size_t HW, size_t C, size_t m0, size_t m1, float inv, int zp) {

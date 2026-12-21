@@ -27,6 +27,7 @@
 #endif
 
 #include "cpu_ops.h"
+#include "cpu_opt.h"
 #include "half.h"
 #include "layout.h"
 #include "mpack.h"
@@ -633,6 +634,238 @@ struct Model::Impl {
     }
   }
 
+  // Fuses decomposed RMSNorm subgraphs:
+  //   Pow(x, 2) -> ReduceMean(last) -> Add(eps) -> Sqrt -> Div(num, .)
+  //     -> [Mul(x, r) -> Mul(., w) [-> CpuToNpu(rows, f16)]]
+  // into a single NEON + multithreaded kernel placed at the last step of the
+  // matched chain (so all preceding steps become no-ops and the final output's
+  // arena/NPU lifetime is preserved identically).
+  void fuseRmsNorm() {
+    if (std::getenv("RCDL_NPU_NO_FUSE") || std::getenv("RCDL_NPU_DUMP") || std::getenv("RCDL_NPU_POISON")) return;
+    auto readersOf = [&](cpu::Tensor* t) {
+      int r = 0;
+      for (const Step& s : steps) r += int(std::count(s.in.begin(), s.in.end(), t));
+      const int ti = int(t - cpu.data());
+      for (const NpuOp& o : ops) r += (o.dyn_w == ti) + (o.dyn_b == ti);
+      return r + int(std::find(outs.begin(), outs.end(), ti) != outs.end());
+    };
+    auto isConstScalar = [&](cpu::Tensor* t, float* val) {
+      if (!t || t->numel() != 1) return false;
+      const int ti = int(t - cpu.data());
+      if (const_tensors.count(ti) == 0) return false;
+      if (val) *val = t->ptr()[0];
+      return true;
+    };
+    auto opOf = [](const Step& s) -> std::string {
+      return (s.node && s.ops.empty()) ? (*s.node)["op"].asStr() : std::string();
+    };
+
+    for (size_t i = 0; i + 4 < steps.size(); ++i) {
+      Step& s0 = steps[i];      // Pow(x, 2)
+      Step& s1 = steps[i + 1];  // ReduceMean(last)
+      Step& s2 = steps[i + 2];  // Add(eps)
+      Step& s3 = steps[i + 3];  // Sqrt
+      Step& s4 = steps[i + 4];  // Div(num, sqrt)
+      if (opOf(s0) != "Pow" || opOf(s1) != "ReduceMean" || opOf(s2) != "Add" || opOf(s3) != "Sqrt" || opOf(s4) != "Div")
+        continue;
+      if (s0.in.size() != 2 || s0.out.size() != 1 || s1.in.size() != 1 || s1.out.size() != 1 ||
+          s2.in.size() != 2 || s2.out.size() != 1 || s3.in.size() != 1 || s3.out.size() != 1 ||
+          s4.in.size() != 2 || s4.out.size() != 1)
+        continue;
+      float exp_v = 0.f;
+      if (!isConstScalar(s0.in[1], &exp_v) || exp_v != 2.f) continue;
+      cpu::Tensor* x = s0.in[0];
+      cpu::Tensor* t0 = s0.out[0];
+      if (!x || x->shape.empty() || x->shape.back() <= 0 || t0->numel() != x->numel()) continue;
+      const size_t D = size_t(x->shape.back());
+      const size_t M = x->numel() / D;
+      if (M == 0 || M * D != x->numel()) continue;
+
+      // ReduceMean on last axis only.
+      const auto axes = (*s1.node)["axes"].ints();
+      const int64_t last_ax = int64_t(x->shape.size()) - 1;
+      if (s1.in[0] != t0 || axes.size() != 1 || (axes[0] != last_ax && axes[0] != -1)) continue;
+      cpu::Tensor* t1 = s1.out[0];
+      if (t1->numel() != M) continue;
+
+      // Add(t1, eps) in either order.
+      float eps = 0.f;
+      bool add_ok = false;
+      if (s2.in[0] == t1 && isConstScalar(s2.in[1], &eps)) add_ok = true;
+      else if (s2.in[1] == t1 && isConstScalar(s2.in[0], &eps)) add_ok = true;
+      if (!add_ok || eps <= 0.f) continue;
+      cpu::Tensor* t2 = s2.out[0];
+      if (t2->numel() != M) continue;
+
+      // Sqrt(t2)
+      if (s3.in[0] != t2) continue;
+      cpu::Tensor* t3 = s3.out[0];
+      if (t3->numel() != M) continue;
+
+      // Div(num, t3)
+      float num = 0.f;
+      if (!isConstScalar(s4.in[0], &num) || s4.in[1] != t3) continue;
+      cpu::Tensor* t4 = s4.out[0];
+      if (t4->numel() != M) continue;
+
+      // All intermediates t0..t3 must have a single reader (the next step).
+      if (readersOf(t0) != 1 || readersOf(t1) != 1 || readersOf(t2) != 1 || readersOf(t3) != 1) continue;
+
+      // Check optional extension: Mul(x, t4) -> Mul(., w)
+      bool has_norm = false;
+      cpu::Tensor* w = nullptr;
+      cpu::Tensor* t6 = nullptr;
+      if (i + 6 < steps.size() && opOf(steps[i + 5]) == "Mul" && opOf(steps[i + 6]) == "Mul") {
+        Step& s5 = steps[i + 5];
+        Step& s6 = steps[i + 6];
+        if (s5.in.size() == 2 && s5.out.size() == 1 && s6.in.size() == 2 && s6.out.size() == 1 && readersOf(t4) == 1) {
+          const bool m1_ok = ((s5.in[0] == x && s5.in[1] == t4) || (s5.in[1] == x && s5.in[0] == t4)) &&
+                             s5.out[0]->numel() == x->numel();
+          cpu::Tensor* t5 = s5.out[0];
+          if (m1_ok && readersOf(t5) == 1) {
+            cpu::Tensor* cand_w = s6.in[0] == t5 ? s6.in[1] : (s6.in[1] == t5 ? s6.in[0] : nullptr);
+            if (cand_w && cand_w != t5 && cand_w->numel() == D && !cand_w->shape.empty() &&
+                cand_w->shape.back() == int64_t(D) && s6.out[0]->numel() == x->numel()) {
+              has_norm = true;
+              w = cand_w;
+              t6 = s6.out[0];
+            }
+          }
+        }
+      }
+
+      // Check optional extension: CpuToNpu(t6 -> @npu, rows=1, f16=true, at<0)
+      if (has_norm && i + 7 < steps.size() && opOf(steps[i + 7]) == "CpuToNpu" && readersOf(t6) == 1) {
+        Step& s7 = steps[i + 7];
+        const mpack::Value& n7 = *s7.node;
+        const int out_t = int(n7["out"][0].asInt());
+        const NpuTensor T = npu[size_t(out_t)];
+        if (s7.in.size() == 1 && s7.in[0] == t6 && n7.getInt("rows", 0) != 0 && n7.getInt("at", -1) < 0 &&
+            T.f16 && size_t(T.c) == D && size_t(T.h) * size_t(T.w) == M) {
+          Buffer* b = buf(out_t);
+          const size_t off = offsetBytes(out_t);
+          const size_t bytes = plainBytes(out_t);
+          const float inv_s = 1.f / T.q.scale;
+          s7.kernel = [=] {
+            const float* X = x->ptr();
+            const float* W = w->ptr();
+            uint16_t* dst = reinterpret_cast<uint16_t*>(b->as<uint8_t>() + off);
+            cpu::parallelFor(int64_t((M + 31) / 32), [&](int64_t a, int64_t e) {
+              const size_t m0 = size_t(a) * 32, m1 = std::min(M, size_t(e) * 32);
+              cpu_opt::rmsNormToNpuF16Rows(X, W, dst, M, D, m0, m1, eps, num, inv_s);
+            }, 1);
+            b->syncToDevice(off, bytes);
+          };
+          s7.what = "RmsNormToNpu -> " + s7.what.substr(s7.what.find("-> ") + 3);
+          for (size_t k = i; k < i + 7; ++k) {
+            steps[k].kernel = [] {};
+            steps[k].what += " (fused RmsNormToNpu)";
+          }
+          i += 7;
+          continue;
+        }
+      }
+
+      if (has_norm) {
+        Step& s6 = steps[i + 6];
+        s6.kernel = [=] {
+          const float* X = x->ptr();
+          const float* W = w->ptr();
+          float* Y = t6->ptr();
+          cpu::parallelFor(int64_t(M), [&](int64_t a, int64_t e) {
+            cpu_opt::rmsNormRows(X, W, Y, D, size_t(a), size_t(e), eps, num);
+          }, std::max<int64_t>(1, 32768 / int64_t(D)));
+        };
+        s6.what = "RmsNorm -> " + s6.what.substr(s6.what.find("-> ") + 3);
+        for (size_t k = i; k < i + 6; ++k) {
+          steps[k].kernel = [] {};
+          steps[k].what += " (fused RmsNorm)";
+        }
+        i += 6;
+        continue;
+      }
+
+      // 5-step RmsScale: r = num / sqrt(mean(x^2) + eps)
+      s4.kernel = [=] {
+        const float* X = x->ptr();
+        float* R = t4->ptr();
+        if (R == X) {
+          std::vector<float> tmp(M);
+          cpu::parallelFor(int64_t(M), [&](int64_t a, int64_t e) {
+            cpu_opt::rmsScaleRows(X, tmp.data(), D, size_t(a), size_t(e), eps, num);
+          }, std::max<int64_t>(1, 32768 / int64_t(D)));
+          std::memcpy(R, tmp.data(), M * sizeof(float));
+        } else {
+          cpu::parallelFor(int64_t(M), [&](int64_t a, int64_t e) {
+            cpu_opt::rmsScaleRows(X, R, D, size_t(a), size_t(e), eps, num);
+          }, std::max<int64_t>(1, 32768 / int64_t(D)));
+        }
+      };
+      s4.what = "RmsScale -> " + s4.what.substr(s4.what.find("-> ") + 3);
+      for (size_t k = i; k < i + 4; ++k) {
+        steps[k].kernel = [] {};
+        steps[k].what += " (fused RmsScale)";
+      }
+      i += 4;
+    }
+  }
+
+  // Fuses NpuToCpu(rows, f16, whole) immediately followed by elementwise Add/Mul
+  // with a same-shape CPU tensor (e.g. residual h + MatMul_out, SwiGLU gate * up),
+  // eliminating the intermediate fp32 write and re-read.
+  void fuseNpuToCpuBinary() {
+    if (std::getenv("RCDL_NPU_NO_FUSE") || std::getenv("RCDL_NPU_DUMP") || std::getenv("RCDL_NPU_POISON")) return;
+    auto readersOf = [&](cpu::Tensor* t) {
+      int r = 0;
+      for (const Step& s : steps) r += int(std::count(s.in.begin(), s.in.end(), t));
+      const int ti = int(t - cpu.data());
+      for (const NpuOp& o : ops) r += (o.dyn_w == ti) + (o.dyn_b == ti);
+      return r + int(std::find(outs.begin(), outs.end(), ti) != outs.end());
+    };
+    for (size_t i = 0; i + 1 < steps.size(); ++i) {
+      Step& c = steps[i];
+      Step& u = steps[i + 1];
+      if (c.from_npu < 0 || !c.to_cpu || !u.node || !u.ops.empty()) continue;
+      if (c.what.find("(read by its") != std::string::npos) continue;
+      const NpuTensor T = npu[size_t(c.from_npu)];
+      if (!T.f16) continue;
+      const std::string op = (*u.node)["op"].asStr();
+      if (op != "Add" && op != "Mul") continue;
+      if (u.in.size() != 2 || u.out.size() != 1) continue;
+      cpu::Tensor* tmp = c.to_cpu;
+      cpu::Tensor* other = u.in[0] == tmp ? u.in[1] : (u.in[1] == tmp ? u.in[0] : nullptr);
+      cpu::Tensor* dst = u.out[0];
+      if (!other || other == tmp || other->numel() != tmp->numel() || dst->numel() != tmp->numel()) continue;
+      if (readersOf(tmp) != 1) continue;
+      Buffer* b = buf(c.from_npu);
+      const size_t off = offsetBytes(c.from_npu);
+      const size_t sync_bytes = plainBytes(c.from_npu);
+      const size_t HW = size_t(T.h) * size_t(T.w), C = size_t(T.c);
+      const float s = T.q.scale;
+      const int64_t min_blk = std::max<int64_t>(1, int64_t(8192 / std::max<size_t>(1, 32 * C)));
+      const bool is_add = (op == "Add");
+      u.kernel = [=] {
+        b->syncFromDevice(off, sync_bytes);
+        const uint16_t* raw = reinterpret_cast<const uint16_t*>(b->as<const uint8_t>() + off);
+        const float* A = other->ptr();
+        float* Y = dst->ptr();
+        cpu::parallelFor(int64_t((HW + 31) / 32), [&](int64_t a, int64_t e) {
+          for (int64_t k = a; k < e; ++k) {
+            const size_t m0 = size_t(k) * 32, m1 = std::min(HW, m0 + 32);
+            if (is_add) cpu_opt::rowsHalfToFloatBinOp<cpu_opt::BinOp::kAdd>(raw, A, Y, HW, C, m0, m1, s);
+            else cpu_opt::rowsHalfToFloatBinOp<cpu_opt::BinOp::kMul>(raw, A, Y, HW, C, m0, m1, s);
+          }
+        }, min_blk);
+      };
+      u.what = (is_add ? "NpuToCpuAdd -> " : "NpuToCpuMul -> ") + u.what.substr(u.what.find("-> ") + 3);
+      c.kernel = [] {};
+      c.from_npu = -1;
+      c.to_cpu = nullptr;
+      c.what += is_add ? " (fused NpuToCpuAdd)" : " (fused NpuToCpuMul)";
+      ++i;
+    }
+  }
+
   // The rows layout (a linear layer's tokens): the CPU tensor is [h*w][c]
   // row-major, channels innermost, instead of [c][h][w].
   // `at`: the rows go to elements [at, at + c*h*w) of the CPU tensor (one
@@ -646,6 +879,7 @@ struct Model::Impl {
   const NpuTensor T = p.npu[size_t(t)];
   Buffer* b = p.buf(t);
   const size_t off = p.offsetBytes(t);
+  const size_t sync_bytes = p.plainBytes(t);
   if (slice >= 0 ? y->numel() < at + size_t(T.c) * T.h * T.w : y->numel() != size_t(T.c) * T.h * T.w)
     fail("NpuToCpu: element counts differ");
   if (slice >= 0 && !rows) fail("NpuToCpu: a slice needs the rows layout");
@@ -654,7 +888,7 @@ struct Model::Impl {
       fail("NpuToCpu: a step per channel is for int8 channel tensors");
     for (float& z : pc_zp) z -= 128.f;  // as stored
     return [=] {
-      b->syncFromDevice();
+      b->syncFromDevice(off, sync_bytes);
       const int8_t* raw = b->as<const int8_t>() + off;
       float* Y = y->ptr();
       const size_t HW = size_t(T.h) * T.w, G = size_t(T.c + 15) / 16, nb = (HW + 1023) / 1024;
@@ -669,7 +903,7 @@ struct Model::Impl {
   }
   if (rows)
     return [=] {
-      b->syncFromDevice();
+      b->syncFromDevice(off, sync_bytes);
       const size_t HW = size_t(T.h) * T.w, C = size_t(T.c);
       const uint8_t* base = b->as<const uint8_t>() + off;
       float* Y = y->ptr() + at;
@@ -677,17 +911,18 @@ struct Model::Impl {
       const int zp = T.q.zero_point - 128;
       // Token m's channels sit in G atoms, one per channel group, HW atoms
       // apart: a block of 32 tokens, group by group.
+      const int64_t min_blk = std::max<int64_t>(1, int64_t(8192 / std::max<size_t>(1, 32 * C)));
       cpu::parallelFor(int64_t((HW + 31) / 32), [&](int64_t a, int64_t e) {
         for (int64_t i = a; i < e; ++i) {
           const size_t m0 = size_t(i) * 32, m1 = std::min(HW, m0 + 32);
           if (T.f16) layout::rowsHalfToFloat(reinterpret_cast<const uint16_t*>(base), Y, HW, C, m0, m1, s);
           else layout::rowsInt8ToFloat(reinterpret_cast<const int8_t*>(base), Y, HW, C, m0, m1, s, zp);
         }
-      }, 1);
+      }, min_blk);
     };
   if (T.f16)
     return [=] {
-      b->syncFromDevice();
+      b->syncFromDevice(off, sync_bytes);
       const uint16_t* raw = reinterpret_cast<const uint16_t*>(b->as<const uint8_t>() + off);
       float* Y = y->ptr();
       const size_t HW = size_t(T.h) * T.w;
@@ -702,7 +937,7 @@ struct Model::Impl {
       }, 4);
     };
   return [=] {
-    b->syncFromDevice();
+    b->syncFromDevice(off, sync_bytes);
     const int8_t* raw = b->as<const int8_t>() + off;
     float* Y = y->ptr();
     const size_t HW = size_t(T.h) * T.w;
@@ -726,6 +961,7 @@ struct Model::Impl {
   const NpuTensor T = p.npu[size_t(t)];
   Buffer* b = p.buf(t);
   const size_t off = p.offsetBytes(t);
+  const size_t sync_bytes = p.plainBytes(t);
   if (slice >= 0 ? x->numel() < at + size_t(T.c) * T.h * T.w : x->numel() != size_t(T.c) * T.h * T.w)
     fail("CpuToNpu: element counts differ");
   if (slice >= 0 && !rows) fail("CpuToNpu: a slice needs the rows layout");
@@ -736,14 +972,15 @@ struct Model::Impl {
       const float* X = x->ptr() + at;
       const float inv = 1.f / T.q.scale;
       const int zp = T.q.zero_point;
+      const int64_t min_blk = std::max<int64_t>(1, int64_t(8192 / std::max<size_t>(1, 32 * C)));
       cpu::parallelFor(int64_t((HW + 31) / 32), [&](int64_t a, int64_t e) {
         for (int64_t i = a; i < e; ++i) {
           const size_t m0 = size_t(i) * 32, m1 = std::min(HW, m0 + 32);
           if (T.f16) layout::rowsFloatToHalf(X, reinterpret_cast<uint16_t*>(base), HW, C, m0, m1, inv);
           else layout::rowsFloatToInt8(X, reinterpret_cast<int8_t*>(base), HW, C, m0, m1, inv, zp);
         }
-      }, 1);
-      b->syncToDevice();
+      }, min_blk);
+      b->syncToDevice(off, sync_bytes);
     };
   if (T.f16)
     return [=] {
@@ -759,7 +996,7 @@ struct Model::Impl {
           layout::floatToHalf(X + g * 8 * HW, raw + g * HW * 8, HW, std::min(8, T.c - int(g) * 8), k0, k1, T.q.scale);
         }
       }, 4);
-      b->syncToDevice();
+      b->syncToDevice(off, sync_bytes);
     };
   return [=] {
     int8_t* raw = b->as<int8_t>() + off;
@@ -776,7 +1013,7 @@ struct Model::Impl {
         layout::floatToInt8(X + g * 16 * HW, raw + g * HW * 16, HW, std::min(16, T.c - int(g) * 16), k0, k1, inv, zp);
       }
     }, 4);
-    b->syncToDevice();
+    b->syncToDevice(off, sync_bytes);
   };
 }
 
@@ -1491,6 +1728,8 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
   p.directDynWeights();
   p.tabulateInt8();
   p.tabulateUnary();
+  p.fuseRmsNorm();
+  p.fuseNpuToCpuBinary();
   for (Impl::Step& s : p.steps) s.node = nullptr;  // (the tree goes now)
 }
 

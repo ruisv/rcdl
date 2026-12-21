@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "cpu_ops.h"
+#include "cpu_opt.h"
 #include "transpose.h"
 
 #include <algorithm>
@@ -669,13 +670,56 @@ Kernel buildUnary(const std::string& op, const Value& n, Tensor* x, Tensor* y) {
   return nullptr;
 }
 
+template <cpu_opt::BinOp Op>
+Kernel binaryFast(Tensor* a, Tensor* b, Tensor* y) {
+  const Shape out = y->shape;
+  const std::array<Shape, 2> st{bcastStrides(a->shape, out), bcastStrides(b->shape, out)};
+  const bool same = a->numel() == y->numel() && b->numel() == y->numel();
+  return [a, b, y, out, st, same] {
+    const float* A = a->ptr();
+    const float* B = b->ptr();
+    float* O = y->ptr();
+    if (same) {
+      parallelFor(int64_t(y->numel()), [&](int64_t b0, int64_t e0) {
+        cpu_opt::vecBinary<Op>(A + b0, B + b0, O + b0, e0 - b0);
+      }, 32768);
+      return;
+    }
+    const int64_t inner = out.empty() ? 1 : std::max<int64_t>(1, out.back());
+    const int64_t rows = int64_t(y->numel()) / inner;
+    parallelFor(rows, [&](int64_t r0, int64_t r1) {
+      forEachBroadcastRows<2>(out, st, r0, r1, [&](int64_t dst, const std::array<int64_t, 2>& off, int64_t n,
+                                                   const std::array<int64_t, 2>& is) {
+        const float* pa = A + off[0];
+        const float* pb = B + off[1];
+        float* po = O + dst;
+        if (is[0] == 1 && is[1] == 1) {
+          cpu_opt::vecBinary<Op>(pa, pb, po, n);
+        } else if (is[0] == 1 && is[1] == 0) {
+          cpu_opt::vecBinaryScalarR<Op>(pa, *pb, po, n);
+        } else if (is[0] == 0 && is[1] == 1) {
+          cpu_opt::vecBinaryScalarL<Op>(*pa, pb, po, n);
+        } else {
+          for (int64_t j = 0; j < n; ++j) {
+            const float u = pa[j * is[0]], v = pb[j * is[1]];
+            if constexpr (Op == cpu_opt::BinOp::kAdd) po[j] = u + v;
+            else if constexpr (Op == cpu_opt::BinOp::kSub) po[j] = u - v;
+            else if constexpr (Op == cpu_opt::BinOp::kMul) po[j] = u * v;
+            else po[j] = u / v;
+          }
+        }
+      });
+    }, std::max<int64_t>(1, 32768 / inner));
+  };
+}
+
 Kernel buildBinary(const std::string& op, const Value& n, Tensor* a, Tensor* b, Tensor* y) {
-  if (op == "Add" || op == "Sum") return binary(a, b, y, [](float u, float v) { return u + v; });
-  if (op == "Sub") return binary(a, b, y, [](float u, float v) { return u - v; });
-  if (op == "Mul") return binary(a, b, y, [](float u, float v) { return u * v; });
+  if (op == "Add" || op == "Sum") return binaryFast<cpu_opt::BinOp::kAdd>(a, b, y);
+  if (op == "Sub") return binaryFast<cpu_opt::BinOp::kSub>(a, b, y);
+  if (op == "Mul") return binaryFast<cpu_opt::BinOp::kMul>(a, b, y);
   if (op == "Div" && n.getInt("integer", 0))  // (ONNX truncates)
     return binary(a, b, y, [](float u, float v) { return std::trunc(u / v); });
-  if (op == "Div") return binary(a, b, y, [](float u, float v) { return u / v; });
+  if (op == "Div") return binaryFast<cpu_opt::BinOp::kDiv>(a, b, y);
   if (op == "Mean") return binary(a, b, y, [](float u, float v) { return 0.5f * (u + v); });
   if (op == "Pow")
     return binary(a, b, y, [](float u, float v) {
@@ -1574,6 +1618,46 @@ Kernel buildTranspose(const Value& n, Tensor* x, Tensor* y) {
       parallelFor(t.units(), [&](int64_t a, int64_t e) { t.run(X, Y, a, e); },
                   std::max<int64_t>(1, 8192 / t.unitElements()));
     };
+  // Fast path: swap two adjacent axes while keeping the trailing axis(es) contiguous,
+  // e.g. [outer..., A, B, D...] -> [outer..., B, A, D...] (attention head transposes).
+  const size_t r = perm.size();
+  if (r >= 3 && perm[r - 1] == int64_t(r - 1)) {
+    size_t swap_at = r;
+    bool ok = true;
+    for (size_t d = 0; d + 1 < r; ++d) {
+      if (perm[d] == int64_t(d)) continue;
+      if (swap_at == r && d + 2 < r && perm[d] == int64_t(d + 1) && perm[d + 1] == int64_t(d)) {
+        swap_at = d;
+        ++d;
+      } else {
+        ok = false;
+        break;
+      }
+    }
+    if (ok && swap_at < r) {
+      int64_t outer = 1, D = 1;
+      for (size_t d = 0; d < swap_at; ++d) outer *= x->shape[d];
+      const int64_t A = x->shape[swap_at], B = x->shape[swap_at + 1];
+      for (size_t d = swap_at + 2; d < r; ++d) D *= x->shape[d];
+      if (A > 1 && B > 1 && D >= 8) {
+        return [=] {
+          const float* X = x->ptr();
+          float* Y = y->ptr();
+          if (outer == 1) {
+            parallelFor(B, [&](int64_t b0, int64_t b1) {
+              cpu_opt::transposeSwap2DBlocks(X, Y, A, B, D, b0, b1);
+            }, std::max<int64_t>(1, 16384 / std::max<int64_t>(1, A * D)));
+          } else {
+            const int64_t stride = A * B * D;
+            parallelFor(outer, [&](int64_t o0, int64_t o1) {
+              for (int64_t o = o0; o < o1; ++o)
+                cpu_opt::transposeSwap2DBlocks(X + o * stride, Y + o * stride, A, B, D, 0, B);
+            }, std::max<int64_t>(1, 16384 / std::max<int64_t>(1, stride)));
+          }
+        };
+      }
+    }
+  }
   return strided(x, y, 0, st);
 }
 
