@@ -60,28 +60,37 @@ struct BlockedTranspose {
         yo += i * yst[size_t(d)];
       }
       const int64_t i0 = (u % nb) * 16, i1 = std::min(nk, i0 + 16);
-      for (int64_t j0 = 0; j0 < nl; j0 += 16) {
-        const int64_t j1 = std::min(nl, j0 + 16);
-        int64_t i = i0;
+      int64_t j0 = 0;
 #if defined(__aarch64__)
-        for (; i + 4 <= i1; i += 4) {
-          int64_t j = j0;
-          for (; j + 4 <= j1; j += 4) {
-            // X rows j..j+3 (sl apart), elements i..i+3: the 4 x 4 transpose
-            const float* x = X + xo + i + j * sl;
-            const float32x4_t r0 = vld1q_f32(x), r1 = vld1q_f32(x + sl), r2 = vld1q_f32(x + 2 * sl), r3 = vld1q_f32(x + 3 * sl);
-            const float32x4x2_t t0 = vtrnq_f32(r0, r1), t1 = vtrnq_f32(r2, r3);
-            float* y = Y + yo + i * sk + j;
-            vst1q_f32(y, vcombine_f32(vget_low_f32(t0.val[0]), vget_low_f32(t1.val[0])));
-            vst1q_f32(y + sk, vcombine_f32(vget_low_f32(t0.val[1]), vget_low_f32(t1.val[1])));
-            vst1q_f32(y + 2 * sk, vcombine_f32(vget_high_f32(t0.val[0]), vget_high_f32(t1.val[0])));
-            vst1q_f32(y + 3 * sk, vcombine_f32(vget_high_f32(t0.val[1]), vget_high_f32(t1.val[1])));
-          }
-          for (; j < j1; ++j)
-            for (int64_t q = 0; q < 4; ++q) Y[yo + (i + q) * sk + j] = X[xo + i + q + j * sl];
+      // 16 rows of X, a line of each read once: rows a multiple of a cache way apart (an image's
+      // planes: [64][128 x 128]) push each other out between one 4 x 4 block and the next.
+      for (; i1 - i0 == 16 && j0 + 16 <= nl; j0 += 16) {
+        alignas(64) float t[16][16];
+        for (int64_t j = 0; j < 16; ++j) {
+          const float* x = X + xo + i0 + (j0 + j) * sl;
+          __builtin_prefetch(x + 16);
+          for (int64_t q = 0; q < 16; q += 4) vst1q_f32(t[j] + q, vld1q_f32(x + q));
         }
+        for (int64_t i = 0; i < 16; i += 4) {
+          float32x4_t c[4][4];
+          for (int64_t j = 0; j < 4; ++j) {
+            const float32x4x2_t t0 = vtrnq_f32(vld1q_f32(t[4 * j] + i), vld1q_f32(t[4 * j + 1] + i));
+            const float32x4x2_t t1 = vtrnq_f32(vld1q_f32(t[4 * j + 2] + i), vld1q_f32(t[4 * j + 3] + i));
+            c[0][j] = vcombine_f32(vget_low_f32(t0.val[0]), vget_low_f32(t1.val[0]));
+            c[1][j] = vcombine_f32(vget_low_f32(t0.val[1]), vget_low_f32(t1.val[1]));
+            c[2][j] = vcombine_f32(vget_high_f32(t0.val[0]), vget_high_f32(t1.val[0]));
+            c[3][j] = vcombine_f32(vget_high_f32(t0.val[1]), vget_high_f32(t1.val[1]));
+          }
+          for (int64_t r = 0; r < 4; ++r) {
+            float* y = Y + yo + (i0 + i + r) * sk + j0;
+            for (int64_t j = 0; j < 4; ++j) vst1q_f32(y + 4 * j, c[r][j]);
+          }
+        }
+      }
 #endif
-        for (; i < i1; ++i)
+      for (; j0 < nl; j0 += 16) {
+        const int64_t j1 = std::min(nl, j0 + 16);
+        for (int64_t i = i0; i < i1; ++i)
           for (int64_t j = j0; j < j1; ++j) Y[yo + i * sk + j] = X[xo + i + j * sl];
       }
     }

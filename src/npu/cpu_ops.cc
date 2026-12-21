@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "cpu_ops.h"
+#include "gemm.h"
 #include "cpu_opt.h"
 #include "transpose.h"
 
@@ -566,9 +567,9 @@ void sgemm(int64_t M, int64_t N, int64_t K, const float* A, int64_t lda, const f
     return;
   }
   const int64_t work = M * N * K;
-  if (work < (1 << 18) || M < 8) {
-    // Small, or a matrix-vector product: split over columns instead.
-    if (M < 8 && work >= (1 << 18) && N >= 64) {
+  if (M < 4 || N < gemm::kCols || work < (1 << 14)) {
+    // A row or two, or small: split over columns when there is enough of it.
+    if (work >= (1 << 18) && N >= 64) {
       parallelFor(N, [&](int64_t b, int64_t e) {
         gemmBlock(0, M, e - b, K, A, lda, B + b, ldb, C + b, ldc, accumulate);
       }, 32);
@@ -577,7 +578,40 @@ void sgemm(int64_t M, int64_t N, int64_t K, const float* A, int64_t lda, const f
     gemmBlock(0, M, N, K, A, lda, B, ldb, C, ldc, accumulate);
     return;
   }
-  parallelFor(M, [&](int64_t b, int64_t e) { gemmBlock(b, e, N, K, A, lda, B, ldb, C, ldc, accumulate); }, 4);
+  const int64_t P = (N + gemm::kCols - 1) / gemm::kCols, S = (M + gemm::kRows - 1) / gemm::kRows;
+  static thread_local Floats packed;
+  const size_t need = size_t(P * gemm::kCols * std::min(K, gemm::kDepth));
+  if (packed.size() < need) packed.resize(need);
+  float* const pb = packed.data();
+  const bool wide = work >= (1 << 18);
+  for (int64_t k0 = 0; k0 < K; k0 += gemm::kDepth) {
+    const int64_t kn = std::min(gemm::kDepth, K - k0);
+    const bool from_zero = k0 == 0 && !accumulate;
+    const auto columns = [&](int64_t b, int64_t e) {
+      for (int64_t p = b; p < e; ++p) gemm::packB(B, ldb, N, p, k0, kn, pb + p * gemm::kCols * kn);
+    };
+    // A strip of rows by some of the panels: by strips, or by panels when the rows are few.
+    const auto part = [&](int64_t s0, int64_t s1, int64_t p0, int64_t p1) {
+      alignas(64) float pa[size_t(gemm::kRows * gemm::kDepth)];
+      for (int64_t s = s0; s < s1; ++s) {
+        const int64_t i = s * gemm::kRows, j = p0 * gemm::kCols;
+        gemm::packA(A, lda, i, std::min(gemm::kRows, M - i), k0, kn, pa);
+        gemm::strip(std::min(gemm::kRows, M - i), std::min(N, p1 * gemm::kCols) - j, kn, pa, pb + j * kn, C + i * ldc + j, ldc, from_zero);
+      }
+    };
+    if (!wide) {
+      columns(0, P);
+      part(0, S, 0, P);
+    } else if (S >= 8) {
+      parallelFor(P, columns, 8);
+      parallelFor(S, [&](int64_t b, int64_t e) { part(b, e, 0, P); }, 1);
+    } else {
+      parallelFor(P, [&](int64_t b, int64_t e) {
+        columns(b, e);
+        part(0, S, b, e);
+      }, 4);
+    }
+  }
 }
 
 namespace {

@@ -28,6 +28,7 @@
 
 #include "cpu_ops.h"
 #include "cpu_opt.h"
+#include "dyn_weights.h"
 #include "half.h"
 #include "layout.h"
 #include "mpack.h"
@@ -179,8 +180,9 @@ struct Model::Impl {
     // floats between): that tensor, its scale, and each weight's place in it
     // as a 16-bit index, -1 for padding. Empty: through the CPU tensor.
     int dyn_npu = -1;
-    float dyn_npu_scale = 1.f;
     std::vector<int32_t> dyn_at;
+    std::vector<detail::WeightPiece> dyn_pieces;  // (dyn_at in blocks)
+    size_t dyn_lo = 0, dyn_hi = 0;                // ... and the elements it reads lie in
     std::vector<TaskCommands> commands() const {
       if (conv) return conv->commands();
       if (pool) return pool->commands();
@@ -200,6 +202,8 @@ struct Model::Impl {
     std::vector<int> dyn_from;          // ... and the NPU tensors they are read from (directly)
     int from_npu = -1;                  // a NpuToCpu step's NPU tensor, and whether it is whole and in rows
     cpu::Tensor* to_cpu = nullptr;
+    int whole_npu = -1;                 // the NPU tensor of a NpuToCpu step that brings all of it over in its own scale
+    bool whole_rows = false;            // ... in rows ([H W][C], else [C][H W])
     int int8_npu = -1;                  // a NpuToCpu step of a whole int8 tensor, one step for all channels
     const mpack::Value* node = nullptr;  // a CPU step's node (while the model loads, null after)
     std::unique_ptr<Program> prog;
@@ -208,7 +212,7 @@ struct Model::Impl {
     std::array<float, kProfileRuns> us_runs{}, dyn_runs{};  // the last runs', a ring
   };
   std::vector<Step> steps;
-  std::vector<float> arena;  // the CPU tensors that share storage
+  cpu::Floats arena;  // the CPU tensors that share storage
   size_t arena_bytes = 0;
   double run_us = 0, npu_us = 0;
   uint64_t runs = 0;  // how many the rings hold (past kProfileRuns they wrap)
@@ -229,32 +233,23 @@ struct Model::Impl {
   /// A run-time-weight convolution's weights from its CPU tensor: [K][N]
   /// there (or [N][K], dyn_t), rows dyn_stride apart, [N][K] fp16 (OHWI of a
   /// 1x1) for the convolution.
-  // loadDynWeights() from the NPU's fp16 tensor itself.
+  // loadDynWeights() from the NPU's tensor itself.
   void loadDynDirect(NpuOp& L) {
+    const NpuTensor& T = npu[size_t(L.dyn_npu)];
+    const uint8_t* base = buf(L.dyn_npu)->as<const uint8_t>() + offsetBytes(L.dyn_npu);
+    const size_t each = T.f16 ? 2 : 1;
+    // (when it lies together, and fits the cache)
+    if (L.dyn_hi - L.dyn_lo <= 2 * L.dyn_at.size() && (L.dyn_hi - L.dyn_lo) * each <= (256u << 10)) detail::readAhead(base + L.dyn_lo * each, (L.dyn_hi - L.dyn_lo) * each);
     uint16_t* w = L.conv->weights16();
-    const uint16_t* base = reinterpret_cast<const uint16_t*>(buf(L.dyn_npu)->as<const uint8_t>() + offsetBytes(L.dyn_npu));
-    const int32_t* at = L.dyn_at.data();
-    const float s = L.dyn_scale * L.dyn_npu_scale;
-    const bool copy = s == 1.f;
-    cpu::parallelFor(int64_t(L.dyn_at.size()), [&](int64_t a, int64_t e) {
-      int64_t k = a;
-      for (; k + 8 <= e; k += 8) {
-        uint16_t v[8];
-        for (int j = 0; j < 8; ++j) v[j] = at[k + j] < 0 ? 0 : base[at[k + j]];
-#if defined(__aarch64__)
-        if (!copy) {
-          const float16x8_t h = vreinterpretq_f16_u16(vld1q_u16(v));
-          const float32x4_t l0 = vmulq_n_f32(vcvt_f32_f16(vget_low_f16(h)), s), l1 = vmulq_n_f32(vcvt_f32_f16(vget_high_f16(h)), s);
-          vst1q_u16(w + k, vreinterpretq_u16_f16(vcombine_f16(vcvt_f16_f32(l0), vcvt_f16_f32(l1))));
-          continue;
-        }
-#endif
-        if (copy) std::memcpy(w + k, v, sizeof(v));
-        else
-          for (int j = 0; j < 8; ++j) w[k + j] = toHalf(fromHalf(v[j]) * s);
-      }
-      for (; k < e; ++k) w[k] = at[k] < 0 ? 0 : copy ? base[at[k]] : toHalf(fromHalf(base[at[k]]) * s);
-    }, 4096);
+    // (split over the threads only when it is the segment's one operator: else each has a head)
+    cpu::parallelFor(int64_t(L.dyn_pieces.size()), [&](int64_t a, int64_t e) {
+      const detail::WeightPiece* p = L.dyn_pieces.data() + a;
+      if (T.f16)
+        detail::fillWeights(p, size_t(e - a), L.dyn_at.data(), detail::HalfSource{reinterpret_cast<const uint16_t*>(base), L.dyn_scale * T.q.scale}, w);
+      else
+        detail::fillWeights(p, size_t(e - a), L.dyn_at.data(),
+                            detail::Int8Source{reinterpret_cast<const int8_t*>(base), T.q.scale, L.dyn_scale, T.q.zero_point - 128}, w);
+    }, 2048);
     L.conv->syncWeights();
     if (L.dyn_b >= 0) loadDynBias(L);
   }
@@ -544,7 +539,7 @@ struct Model::Impl {
         tx.data = ty.data;
       }
       cpu::build(*u->node, {&tx}, {&ty})();
-      const std::vector<float> tab = ty.data;
+      const std::vector<float> tab(ty.data.begin(), ty.data.end());
       Buffer* b = buf(c.int8_npu);
       const size_t off = offsetBytes(c.int8_npu);
       const size_t HW = size_t(T.h) * T.w, C = size_t(T.c), G = (C + 15) / 16, nb = (HW + 1023) / 1024;
@@ -574,65 +569,106 @@ struct Model::Impl {
     }
   }
 
-  // Which run-time weights read the NPU's tensor itself: those whose CPU tensor
-  // is one NPU fp16 tensor converted whole, in rows, and read by nothing else.
-  // Called with every step built and the run-time weights known.
-  void directDynWeights() {
-    if (std::getenv("RCDL_NPU_NO_DIRECT") || std::getenv("RCDL_NPU_DUMP") || std::getenv("RCDL_NPU_POISON")) return;
-    for (Step& c : steps) {
-      if (c.from_npu < 0 || !c.to_cpu) continue;
-      const NpuTensor& T = npu[size_t(c.from_npu)];
-      const int y = int(c.to_cpu - cpu.data());
-      if (!T.f16 || std::find(outs.begin(), outs.end(), y) != outs.end()) continue;
-      // (another CPU step, or a bias, reads it: the floats are needed)
-      bool others = false;
-      for (const Step& s : steps)
-        if (&s != &c && std::find(s.in.begin(), s.in.end(), c.to_cpu) != s.in.end()) others = true;
-      std::vector<int> users;
-      for (size_t k = 0; k < ops.size(); ++k) {
-        others = others || ops[k].dyn_b == y;
-        if (ops[k].dyn_w == y) users.push_back(int(k));
+  /// Operators that only move values about.
+  static bool moves(const std::string& op) {
+    static const char* const kMoves[] = {"Reshape", "Identity", "Transpose", "Gather", "Slice", "Split", "Squeeze", "Unsqueeze", "Flatten"};
+    return std::any_of(std::begin(kMoves), std::end(kMoves), [&](const char* k) { return op == k; });
+  }
+  static bool noDirect() {
+    return std::getenv("RCDL_NPU_NO_DIRECT") || std::getenv("RCDL_NPU_DUMP") || std::getenv("RCDL_NPU_POISON");
+  }
+
+  // Which run-time weights read the NPU's tensor itself: those whose CPU tensor is an NPU tensor
+  // brought over whole (dyn_source: which), with nothing but moves in between (a transposition,
+  // a slice of queries, keys and values computed together). Where each value comes from is found
+  // by sending the numbers of the elements down the same steps, once. Steps nothing else reads
+  // then go. Called with every step built and the run-time weights known.
+  void directDynWeights(const std::vector<int>& dyn_source) {
+    std::map<const cpu::Tensor*, size_t> made;  // (which step writes a CPU tensor)
+    for (size_t i = 0; i < steps.size(); ++i)
+      for (const cpu::Tensor* t : steps[i].out) made[t] = i;
+    std::set<size_t> candidates;  // steps that may have lost their readers
+    std::map<int, std::vector<int>> users;
+    for (size_t k = 0; k < ops.size(); ++k)
+      if (ops[k].dyn_w >= 0 && !ops[k].dyn_dw && dyn_source[size_t(ops[k].dyn_w)] >= 0) users[ops[k].dyn_w].push_back(int(k));
+    for (const auto& [y, us] : users) {
+      const int src = dyn_source[size_t(y)];
+      const NpuTensor& T = npu[size_t(src)];
+      std::vector<size_t> chain;  // from the conversion on
+      for (const cpu::Tensor* t = &cpu[size_t(y)];;) {
+        const auto it = made.find(t);
+        if (it == made.end()) break;
+        chain.insert(chain.begin(), it->second);
+        const Step& s = steps[it->second];
+        if (s.whole_npu == src) break;
+        t = s.in.at(0);
       }
-      if (others || users.empty()) continue;
-      const size_t M = size_t(T.h) * T.w, C = size_t(T.c), st8 = M * 8;
+      if (chain.empty() || steps[chain[0]].whole_npu != src) continue;
+      cpu::Tensor* first = steps[chain[0]].out.at(0);
+      const size_t N = first->numel(), M = size_t(T.h) * T.w, C = size_t(T.c), A = size_t(T.ca());
+      if (N != M * C || N >= (size_t(1) << 24)) continue;  // (a float holds every number below 2^24)
+      for (size_t e = 0; e < N; ++e) first->ptr()[e] = float(e);
+      for (size_t i = 1; i < chain.size(); ++i) steps[chain[i]].kernel();
+      const float* from = cpu[size_t(y)].ptr();
+      const size_t ny = cpu[size_t(y)].numel();
+      const bool rows = steps[chain[0]].whole_rows;
+      std::vector<std::vector<int32_t>> tables;
       bool ok = true;
-      for (int k : users) ok = ok && !ops[size_t(k)].dyn_dw;
-      for (int k : users) {
-        if (!ok) break;
-        NpuOp& L = ops[size_t(k)];
+      for (int k : us) {
+        const NpuOp& L = ops[size_t(k)];
         const std::vector<int32_t> order = L.conv->weightOrder16();
         const size_t K = size_t(L.dyn_k), st = L.dyn_stride ? L.dyn_stride : (L.dyn_t ? K : size_t(L.dyn_n));
         std::vector<int32_t> at(order.size(), -1);
-        for (size_t i = 0; i < order.size(); ++i) {
+        for (size_t i = 0; i < order.size() && ok; ++i) {
           if (order[i] < 0) continue;
-          const size_t n = size_t(order[i]) / K, c2 = size_t(order[i]) % K;
-          const size_t pos = L.dyn_off + (L.dyn_t ? n * st + c2 : c2 * st + n);
-          const size_t tok = pos / C, ch = pos % C;
-          if (tok >= M) {
+          const size_t n = size_t(order[i]) / K, c = size_t(order[i]) % K;
+          const size_t pos = L.dyn_off + (L.dyn_t ? n * st + c : c * st + n);
+          if (pos >= ny) {
             ok = false;
             break;
           }
-          at[i] = int32_t((ch / 8) * st8 + tok * 8 + ch % 8);
+          const size_t e = size_t(from[pos]), pixel = rows ? e / C : e % M, ch = rows ? e % C : e / M;
+          at[i] = int32_t((ch / A) * M * A + pixel * A + ch % A);
         }
-        if (!ok) break;
-        L.dyn_at = std::move(at);
+        tables.push_back(std::move(at));
       }
-      if (!ok) {
-        for (int k : users) ops[size_t(k)].dyn_at.clear();
-        continue;
+      if (!ok) continue;
+      for (size_t i = 0; i < us.size(); ++i) {
+        NpuOp& L = ops[size_t(us[i])];
+        L.dyn_at = std::move(tables[i]);
+        L.dyn_pieces = detail::weightPieces(L.dyn_at, int32_t(A));
+        L.dyn_npu = src;
+        L.dyn_lo = size_t(-1);
+        for (int32_t a : L.dyn_at)
+          if (a >= 0) L.dyn_lo = std::min(L.dyn_lo, size_t(a)), L.dyn_hi = std::max(L.dyn_hi, size_t(a) + 1);
+        if (L.dyn_hi == 0) L.dyn_lo = 0;
       }
-      for (int k : users) {
-        ops[size_t(k)].dyn_npu = c.from_npu;
-        ops[size_t(k)].dyn_npu_scale = T.q.scale;
-      }
-      c.kernel = [] {};
-      c.what += " (read by its run-time weights)";
+      candidates.insert(chain.begin(), chain.end());
       for (Step& s : steps) {
         bool uses = false;
-        for (int k : s.dyn) uses = uses || ops[size_t(k)].dyn_npu == c.from_npu;
-        if (uses && std::find(s.dyn_from.begin(), s.dyn_from.end(), c.from_npu) == s.dyn_from.end()) s.dyn_from.push_back(c.from_npu);
+        for (int k : s.dyn) uses = uses || (ops[size_t(k)].dyn_npu == src && !ops[size_t(k)].dyn_at.empty());
+        if (uses && std::find(s.dyn_from.begin(), s.dyn_from.end(), src) == s.dyn_from.end()) s.dyn_from.push_back(src);
       }
     }
+    // The steps left without a reader, the last first.
+    std::set<const cpu::Tensor*> read;
+    for (int o : outs) read.insert(&cpu[size_t(o)]);
+    for (const NpuOp& L : ops) {
+      if (L.dyn_w >= 0 && L.dyn_at.empty()) read.insert(&cpu[size_t(L.dyn_w)]);
+      if (L.dyn_b >= 0) read.insert(&cpu[size_t(L.dyn_b)]);
+    }
+    std::vector<char> gone(steps.size(), 0);
+    for (size_t i = steps.size(); i-- > 0;) {
+      const Step& s = steps[i];
+      if (candidates.count(i) && std::none_of(s.out.begin(), s.out.end(), [&](const cpu::Tensor* t) { return read.count(t) != 0; }))
+        gone[i] = 1;
+      else read.insert(s.in.begin(), s.in.end());
+    }
+    size_t at = 0;
+    std::vector<Step> left;
+    for (Step& s : steps)
+      if (!gone[at++]) left.push_back(std::move(s));
+    steps = std::move(left);
   }
 
   // Fuses decomposed RMSNorm subgraphs:
@@ -1482,13 +1518,36 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
       const size_t r = size_t(p.rootOf(int((*pd.node)["out"][0].asInt())));
       once[r] = root_writers[r] == 1;
     }
-  // (run-time weights may be read from the NPU tensor their CPU tensor was
-  // converted from, so it lives until then)
-  std::vector<int> converted(nt, -1);
-  for (const Pending& pd : order)
-    if (pd.op < 0 && (*pd.node)["op"].asStr() == "NpuToCpu" && (*pd.node).getInt("rows", 0) != 0 &&
-        (*pd.node).getInt("at", -1) < 0)
-      converted[size_t((*pd.node)["out"][0].asInt())] = int((*pd.node)["in"][0].asInt());
+  // (run-time weights may be read from the NPU tensor their CPU tensor was brought over from,
+  // directDynWeights: which one, and it lives until then)
+  std::vector<int> dyn_source(nt, -1);
+  if (!Impl::noDirect()) {
+    std::vector<const mpack::Value*> maker(nt, nullptr);
+    std::vector<int> writers(nt, 0);
+    for (const Pending& pd : order)
+      if (pd.op < 0)
+        for (const mpack::Value& v : (*pd.node)["out"].list)
+          if (v.asInt() >= 0) maker[size_t(v.asInt())] = pd.node, ++writers[size_t(v.asInt())];
+    for (const Impl::NpuOp& L : p.ops) {
+      if (L.dyn_w < 0) continue;
+      for (int t = L.dyn_w; t >= 0 && writers[size_t(t)] == 1;) {
+        const mpack::Value& nv = *maker[size_t(t)];
+        const std::string op = nv["op"].asStr();
+        if (op == "NpuToCpu") {
+          if (nv.getInt("at", -1) < 0 && !nv.has("pc_scale")) dyn_source[size_t(L.dyn_w)] = int(nv["in"][0].asInt());
+          break;
+        }
+        if (!Impl::moves(op)) break;
+        bool constant = true;  // (a Gather's indices)
+        for (size_t k = 1; k < nv["in"].list.size(); ++k) {
+          const int64_t c = nv["in"][k].asInt();
+          constant = constant && (c < 0 || p.const_tensors.count(int(c)) != 0);
+        }
+        if (!constant) break;
+        t = int(nv["in"][0].asInt());
+      }
+    }
+  }
   for (size_t i = 0; i < order.size(); ++i) {
     const Pending& pd = order[i];
     if (pd.op >= 0) {
@@ -1496,7 +1555,7 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
       touch(L.in, long(i));
       touch(L.in2, long(i));
       touch(L.out, long(i));
-      if (L.dyn_w >= 0) touch(converted[size_t(L.dyn_w)], long(i));
+      if (L.dyn_w >= 0) touch(dyn_source[size_t(L.dyn_w)], long(i));
     } else {
       for (const mpack::Value& v : (*pd.node)["in"].list) touch(int(v.asInt()), long(i));
       for (const mpack::Value& v : (*pd.node)["out"].list) touch(int(v.asInt()), long(i));
@@ -1713,6 +1772,10 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
           s.kernel = p.npuToCpu(int(nv["in"][0].asInt()), out.at(0), nv.getInt("rows", 0) != 0, long(nv.getInt("at", -1)),
                                 nv.has("pc_scale") ? nv["pc_scale"].floats() : std::vector<float>(),
                                 nv.has("pc_zp") ? nv["pc_zp"].floats() : std::vector<float>());
+          if (nv.getInt("at", -1) < 0 && !nv.has("pc_scale")) {
+            s.whole_npu = int(nv["in"][0].asInt());
+            s.whole_rows = nv.getInt("rows", 0) != 0;
+          }
           if (nv.getInt("rows", 0) != 0 && nv.getInt("at", -1) < 0) {
             s.from_npu = int(nv["in"][0].asInt());
             s.to_cpu = out.at(0);
@@ -1745,7 +1808,7 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
              std::to_string(s.prog->taskCount()) + " tasks)";
     if (s.ops.size() == 1) s.what += ": " + p.ops[size_t(s.ops[0])].what;
   }
-  p.directDynWeights();
+  p.directDynWeights(dyn_source);
   p.tabulateInt8();
   p.tabulateUnary();
   p.fuseRmsNorm();
@@ -1858,8 +1921,11 @@ void Model::run() {
         }
       if (!s.dyn.empty()) {
         const double d0 = nowUs();
-        for (int t : s.dyn_from) p.buf(t)->syncFromDevice(p.offsetBytes(t), size_t((p.npu[size_t(t)].c + 7) / 8) * p.npu[size_t(t)].h * p.npu[size_t(t)].w * 16);
-        for (int k : s.dyn) p.loadDynWeights(p.ops[size_t(k)]);
+        for (int t : s.dyn_from) p.buf(t)->syncFromDevice(p.offsetBytes(t), p.plainBytes(t));
+        // (one operator, a head of an attention, to a thread)
+        cpu::parallelFor(int64_t(s.dyn.size()), [&](int64_t a, int64_t e) {
+          for (int64_t k = a; k < e; ++k) p.loadDynWeights(p.ops[size_t(s.dyn[size_t(k)])]);
+        }, 1);
         s.dyn_us = nowUs() - d0;
       }
       if (!s.prep.empty())

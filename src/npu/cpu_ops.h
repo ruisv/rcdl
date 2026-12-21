@@ -7,6 +7,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <new>
 #include <string>
 #include <vector>
 
@@ -16,12 +17,31 @@ namespace rcdl::npu::cpu {
 
 using Shape = std::vector<int64_t>;
 
+/// Whole cache lines: a store that fills a line needs no read of it first, and a tensor 16 bytes
+/// off (where a std::vector's large block starts) has every line written in two halves (int8 to
+/// float of 80 x 80 x 80 values: 783 us against 374 on an RK3576's A72s).
+template <typename T>
+struct LineAllocator {
+  using value_type = T;
+  static constexpr std::align_val_t kLine{64};
+  LineAllocator() = default;
+  template <typename U>
+  LineAllocator(const LineAllocator<U>&) {}
+  T* allocate(size_t n) { return static_cast<T*>(::operator new(n * sizeof(T), kLine)); }
+  void deallocate(T* p, size_t) { ::operator delete(p, kLine); }
+  template <typename U>
+  bool operator==(const LineAllocator<U>&) const { return true; }
+  template <typename U>
+  bool operator!=(const LineAllocator<U>&) const { return false; }
+};
+using Floats = std::vector<float, LineAllocator<float>>;
+
 /// A CPU tensor: float32 values (integers and booleans too: they are exact
 /// in it), row-major in `shape`. A raw model input (`raw` set) holds the
 /// caller's bytes until Preprocess reads them.
 struct Tensor {
   Shape shape;
-  std::vector<float> data;   // its values, held here ...
+  Floats data;               // its values, held here ...
   float* ext = nullptr;      // ... or where they live instead (the model's arena, its file)
   std::vector<uint8_t> raw;  // a model input as fed: u8, or float32 bytes
   const uint8_t* raw_ext = nullptr;  // ... or where it lives instead (an NPU buffer)
