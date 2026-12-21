@@ -7,10 +7,11 @@ RCDL 的所有重要变更都记录在这里。格式遵循 [Keep a Changelog](h
 ## [Unreleased]
 
 ### 新增
-- **自研 NPU 栈支持 RK3576。**RK3588 的 `.rnpu` 文件直接能用，不需要重新编译；单核、双核都可以。在一块板子上用我们编译的 80 个模型（检测、分割、OCR、人脸、语音、深度、视觉 Transformer 等）检查过：每次运行的输出都相同，双核与单核逐位相同；其中 75 个模型的 21,957 个 NPU 算子还按浮点逐个重算，误差与 RK3588 相当。速度与 librknnrt 相近：YOLOv8n 单核 11.7 ms、双核 8.7 ms（librknnrt 为 12.1、8.9 ms），ResNet-18 为 3.7、2.9 ms（3.3、2.7 ms）。Transformer 用单核更快。大语言模型（`rcdl.llm`）还不支持 RK3576，加载时会说明。RK3588 的结果逐位不变。见 `docs/OPEN_NPU.zh.md` 的 RK3576 一节。最初的实现来自 [#6](https://github.com/ruisv/rcdl/pull/6)（感谢 Smaug175）。
+- **自研 NPU 栈支持 RK3576。**RK3588 的 `.rnpu` 文件直接能用，不需要重新编译；单核、双核都可以。在一块板子上用我们编译的 80 个模型（检测、分割、OCR、人脸、语音、深度、视觉 Transformer 等）检查过：每次运行的输出都相同，双核与单核逐位相同；其中 79 个模型的 23,535 个 NPU 算子还按浮点逐个重算，误差与 RK3588 相当。YOLOv8n 单核 10.9 ms、双核 7.1 ms（librknnrt 为 12.3、9.0 ms），ResNet-18 为 3.7、2.3 ms（3.4、2.6 ms），SigLIP 为 86、67 ms。大语言模型（`rcdl.llm`）还不支持 RK3576，加载时会说明。RK3588 的结果逐位不变。见 `docs/OPEN_NPU.zh.md` 的 RK3576 一节。最初的实现来自 [#6](https://github.com/ruisv/rcdl/pull/6)（感谢 Smaug175）。
 - **`npuCoreCount()`（Python：`rcdl.npu_core_count()`）。**这块板的芯片有几个 NPU 核：RK3588 三个、RK3576 两个、RK356x 一个。
 
 ### 变更
+- **`.rnpu`：CPU 上的步骤更省内存带宽，两种芯片都更快。**CPU 张量按缓存行对齐；NPU 与 CPU 之间的布局转换、转置和矩阵乘分小块进行；逐元素运算在输入不再使用时原地写；注意力的运行时权重直接从 NPU 张量读取，中间隔着转置或切片、或张量是 int8 时也可以；Softmax、Sigmoid、Exp 的 `exp` 一次算四个，对每一个浮点数都与 C 库结果相同。所有模型的结果逐位不变。RK3588 单核：SenseVoice 从 314 ms 降到 212 ms，Moonshine 编码器从 340 ms 降到 266 ms，D-FINE 从 76 ms 降到 68 ms，Depth-Anything V2 S（308）从 97 ms 降到 93 ms。
 - **在不支持的芯片上打开 `.rnpu` 模型会直接说明原因。**自研 NPU 栈支持 RK3588 / RK3588S 和 RK3576。以前在 RK356x 上会把 RK3588 的寄存器发给 NPU，约 2 秒后超时、NPU 被复位，报错看不出是芯片不对；现在立即报错，说明是哪种芯片，并提示改用为它编译的 `.rknn`。
 - **大模型：prompt 与 d1 的决策更快，CPU 上的那部分换成了 NEON。**`w8` 模型每层的 Hadamard 旋转、LFM3 / d1 的三明治 norm、RMS 因子、RoPE（cos / sin 加载时算成表，只转有频率的那几对）都改用 NEON，注意力把各行的 q / k / v 写进缓存时分给多个线程。RK3588S 固定频率：d1 的 39 个文字请求从 25.5 s 降到 20.0 s；LFM3-1.7B 4,096 token 的 prompt 从 12.3 s 降到 9.9 s；Qwen3.5-2B / 0.8B 的 4,096 token prompt 从 11.8 / 8.5 s 降到 10.7 / 7.6 s；逐 token 生成不变或快 1–4%。新内核的每一次舍入都与原来的代码相同（编译器合成的乘加也写明了），所有模型的结果逐位不变。来自 [#8](https://github.com/ruisv/rcdl/pull/8)（感谢 crouchggj）。
 - **`.rnpu`：CPU 上的步骤更少、更快。**加载时把导出器生成的 RMSNorm 算子串（`Pow`、`ReduceMean`、`Add`、`Sqrt`、`Div`，以及其后的乘因子、乘权重和给 NPU 的 fp16 转换）合成一步，把整张 fp16 转换与紧跟其后的加法或乘法合成一遍；CPU 上的加减乘除改用 NEON，fp16 的 rows 转换按 4 行一块写，转换前后只同步张量自己那段缓存。融合的内核按原来每一步的顺序做同样的运算，结果逐字节不变（我们编译的 72 个模型，4 个视觉编码器上的 100 张图）。RK3588S 固定频率：d1 与 LFM3-VL 的视觉编码器每张图从 447 / 381 ms 降到 414 / 350 ms。`RCDL_NPU_NO_FUSE=1` 关闭这两种融合。来自 [#9](https://github.com/ruisv/rcdl/pull/9)（感谢 crouchggj）。

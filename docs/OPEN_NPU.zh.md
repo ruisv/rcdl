@@ -66,24 +66,27 @@ RK3576 直接运行 RK3588 的 `.rnpu` 文件，不需要重新编译，Hugging 
 - **核：** 两个（`NpuCore.CORE_0`、`CORE_1`），也可以两个核一起跑一个模型（`NpuCore.ALL`）。
   `AUTO` 会把多个引擎分到两个核上。
 - **结果：** 在一块板子（内核 6.1.141，rknpu 0.9.8）上用 80 个编译好的模型检查过，单核和双核都测了。
-  同一个模型每次运行的输出都相同。其中 75 个模型，NPU 上的每个卷积、加法、池化和上采样
-  （21,957 个算子）还用它自己的输入按浮点重算了一遍，误差与 RK3588 相当。两种芯片的输出不保证
+  同一个模型每次运行的输出都相同。其中 79 个模型，NPU 上的每个卷积、加法、池化和上采样
+  （23,535 个算子）还用它自己的输入按浮点重算了一遍，误差与 RK3588 相当。编译器的算子测试以
+  ONNX Runtime 为参照，在它上面也全部通过。两种芯片的输出不保证
   逐位相同：int8 运算在最后一位的舍入可能不同。
 - **速度**，每次运行的中位耗时，NPU 950 MHz，DDR 2736 MHz，CPU 调频策略 `performance`
   （librknnrt 2.5.0，模型由 toolkit 2.3.2 转换）：
 
   | 毫秒 | 单核 | 双核 | librknnrt 单核 | librknnrt 双核 |
   |---|---|---|---|---|
-  | ResNet-18 (int8) | 3.7 | 2.9 | 3.3 | 2.7 |
-  | YOLOv8n (int8) | 11.7 | 8.7 | 12.1 | 8.9 |
-  | YOLO11n (int8) | 12.7 | 10.9 | – | – |
-  | YOLO26n (int8) | 13.6 | 12.1 | – | – |
-  | ArcFace R50 (fp16) | 25.4 | 18.9 | – | – |
-  | Vocos 16 kHz (fp16) | 13.3 | 12.9 | 13.2 | 11.8 |
-  | SigLIP B/16 (fp16) | 104 | 123 | – | – |
-  | Depth-Anything V2 S, 308 (fp16) | 145 | 167 | – | – |
+  | ResNet-18 (int8) | 3.7 | 2.3 | 3.4 | 2.6 |
+  | YOLOv8n (int8) | 10.9 | 7.1 | 12.3 | 9.0 |
+  | YOLO11n (int8) | 11.8 | 8.0 | – | – |
+  | YOLO26n (int8) | 12.7 | 8.8 | – | – |
+  | PP-OCRv5 detector (int8) | 23 | 20 | – | – |
+  | ArcFace R50 (fp16) | 25.3 | 17.0 | – | – |
+  | Vocos 16 kHz (fp16) | 13.3 | 10.0 | 13.4 | 12.0 |
+  | SigLIP B/16 (fp16) | 86 | 67 | – | – |
+  | Depth-Anything V2 S, 308 (int8) | 117 | 96 | – | – |
 
-  Transformer 用双核比单核还慢：两个核每一步都要互相等待。这类模型请用单核，或者开两个引擎、各占一个核。
+  两个引擎各占一个核，总吞吐比一个引擎用双核更高（YOLOv8n：每秒 177 张对 141 张）。大多数模型的耗时与
+  RK3588 单核相当；CPU 上工作量大的模型是它的 1.2～1.7 倍，因为 A72 读内存的速度只有 A76 的三分之一。
 
 - **不支持：** 大语言模型（`rcdl.llm`）。它的 int8 层需要 float32 输出，这个后端在 RK3576 上还没有。
   加载时会报错并说明原因。
@@ -446,12 +449,16 @@ PYTHONPATH=scripts python3 -m rnpu.check model.rnpu model.npz --repeat 5
 - **只处理一部分行的 DPU 任务：** 0x40b8 是输出的 surface 步长减去这个任务写出的像素数。留 0 时
   两个核会互相覆盖。
 - **没有跨 surface 取最大值的功能。** 改在 EW 阶段比较：先一块一块比，再把这一块对半比，最后一个
-  surface 的 8 个通道用两个 DPU 任务比出来。末尾不满 8 个通道时，多出来的位置是 0：要先压到最小值，
+  surface 的 8 个通道用三个交换通道的 1x1 卷积比出来。末尾不满 8 个通道时，多出来的位置是 0：要先压到最小值，
   否则所有通道都为负的像素会得到 0。
 - **int8 → fp16 转换**每个任务写两个 surface，`BS_OW_CFG` 为 0x21111。按一个 surface 设置时，
   24 通道的张量会卡死。
 - **图像行**按 16 像素为单位读取，不满的会先复制到补齐的行里。
-- **双核运行时每一步是单独的作业**，要等两个核都完成。
+- **双核可以合成一个作业。** 一个像素的 1x1 卷积，置 0x1014 的第 28 位、0x1038 的第 30 和 31 位、
+  启动字的第 24 位，就是一道栅栏：两个核都到了才会继续。两个核的任务首尾相接，每一步之前放一道栅栏。
+- **DPU 会把末尾多出来的通道写成 0**，前提是 0x402c（和 0x4030）写实际通道数。写成补齐后的通道数时，
+  1 / 0 会留在里面，后面的卷积只要读到 NaN，不管权重是不是 0，输出全为 0。
+- **逐元素运算**的编号与 RK3588 相同，只有 |a|（5）例外，这里用 max(−a, a) 代替。
 
 ## 扩展后端
 
@@ -486,7 +493,7 @@ PYTHONPATH=scripts python3 -m rnpu.check model.rnpu model.npz --repeat 5
                                       # lookup tables, add / multiply, pools, upsampling: 92 cases
 ./build/npu_ln_probe   [--core 3]     # LayerNorm on the NPU, stage by stage: both recipes, 9 cases
 ./build/npu_softmax_probe --softmax  # softmax on the NPU, stage by stage: 9 shapes
-./build/npu_cvt_probe  [--core 3]     # int8 <-> fp16 on the DPU, the per-channel multiply: 48 cases
+./build/npu_cvt_probe  [--core 3]     # int8 <-> fp16 on the DPU, the per-channel multiply, element-wise operations: 70 cases
 ./build/npu_layer_probe [--core 3]    # pools, chains, fused pools: 39 (41 on three cores)
 ./build/npu_dpu_raw IN OUT 0xREG=0xVAL ...  # one DPU task, every register given, its input
                                       # filled with element indices: what a setting does to the data

@@ -84,27 +84,30 @@ tree and writes the registers that NPU has.
 - **Cores:** two (`NpuCore.CORE_0`, `CORE_1`), or both on one model (`NpuCore.ALL`).
   `AUTO` spreads engines over the two.
 - **Results:** checked on one board (kernel 6.1.141, rknpu 0.9.8) with 80 compiled
-  models, on one core and on both. Every run of a model gives the same output. In 75
+  models, on one core and on both. Every run of a model gives the same output. In 79
   of them each NPU convolution, addition, pool and upsampling was also recomputed in
-  floating point from its own input (21,957 operators): the RK3576 comes as close as
-  the RK3588 does. The two chips' outputs are not always the same to the bit: their
+  floating point from its own input (23,535 operators): the RK3576 comes as close as
+  the RK3588 does. The compiler's operator tests pass there too, against ONNX Runtime. The two chips' outputs are not always the same to the bit: their
   int8 stages can round differently in the last place.
 - **Speed**, the median time of a run with the NPU at 950 MHz, DDR at 2736 MHz and
   the `performance` CPU governor (librknnrt 2.5.0, models converted by toolkit 2.3.2):
 
   | ms | one core | two cores | librknnrt, one core | librknnrt, two cores |
   |---|---|---|---|---|
-  | ResNet-18 (int8) | 3.7 | 2.9 | 3.3 | 2.7 |
-  | YOLOv8n (int8) | 11.7 | 8.7 | 12.1 | 8.9 |
-  | YOLO11n (int8) | 12.7 | 10.9 | – | – |
-  | YOLO26n (int8) | 13.6 | 12.1 | – | – |
-  | ArcFace R50 (fp16) | 25.4 | 18.9 | – | – |
-  | Vocos 16 kHz (fp16) | 13.3 | 12.9 | 13.2 | 11.8 |
-  | SigLIP B/16 (fp16) | 104 | 123 | – | – |
-  | Depth-Anything V2 S, 308 (fp16) | 145 | 167 | – | – |
+  | ResNet-18 (int8) | 3.7 | 2.3 | 3.4 | 2.6 |
+  | YOLOv8n (int8) | 10.9 | 7.1 | 12.3 | 9.0 |
+  | YOLO11n (int8) | 11.8 | 8.0 | – | – |
+  | YOLO26n (int8) | 12.7 | 8.8 | – | – |
+  | PP-OCRv5 detector (int8) | 23 | 20 | – | – |
+  | ArcFace R50 (fp16) | 25.3 | 17.0 | – | – |
+  | Vocos 16 kHz (fp16) | 13.3 | 10.0 | 13.4 | 12.0 |
+  | SigLIP B/16 (fp16) | 86 | 67 | – | – |
+  | Depth-Anything V2 S, 308 (int8) | 117 | 96 | – | – |
 
-  A transformer is slower on both cores than on one: the two wait for each other after
-  every step. Give it one core, or run two engines, one on each.
+  Two engines, one on each core, do more work in all than one engine on both (YOLOv8n: 177
+  images a second against 141). Of our models most take as long as on one core of an RK3588;
+  those with much of their work on the CPU take 1.2 to 1.7 times as long, since the A72 cores
+  read memory at a third of the A76s' rate.
 
 - **Not supported:** language models (`rcdl.llm`): their int8 layers need float32
   outputs, which this backend does not have on the RK3576. Loading one fails with a
@@ -566,13 +569,21 @@ an RK3576:
 - **DPU tasks over part of the rows:** 0x40b8 is the output's surface stride less the
   pixels the task writes. Left at 0, two cores write over each other.
 - **There is no maximum across the surfaces.** They are compared in the EW stage, a
-  block at a time and then the block's halves, and the last one's 8 lanes in two DPU
-  tasks. The lanes past the last channel hold zeros: they are brought down to the
+  block at a time and then the block's halves, and the last one's 8 lanes by three 1x1
+  convolutions that swap them. The lanes past the last channel hold zeros: they are brought down to the
   lowest value first, or a pixel whose channels are all negative gives 0.
 - **An int8 to fp16 conversion** writes two surfaces a task; `BS_OW_CFG` 0x21111. Set
   for one surface, a tensor of 24 channels hangs.
 - **Image rows** are read in units of 16 pixels: others are copied to padded rows.
-- **Steps on both cores** are jobs of their own, each waited for on both cores.
+- **Both cores in one job.** A 1x1 convolution of one pixel with bit 28 of 0x1014, bits 30
+  and 31 of 0x1038 and bit 24 of the operation enable is a barrier: neither core goes past
+  its own before the other has reached its. Both cores' tasks run back to back, a barrier
+  before each step.
+- **The DPU writes lanes past the last channel as 0** when 0x402c holds the real count (and
+  0x4030 too); with the padded count there, 1 / 0 stays in them, and a convolution that reads
+  a NaN, weight 0 or not, gives 0 everywhere.
+- **Element-wise operations** have the RK3588's numbers but for |a| (5), which is max(-a, a)
+  here.
 
 ## Extending the backend
 
@@ -614,7 +625,7 @@ On the board, with RCDL built:
                                       # lookup tables, add / multiply, pools, upsampling: 92 cases
 ./build/npu_ln_probe   [--core 3]     # LayerNorm on the NPU, stage by stage: both recipes, 9 cases
 ./build/npu_softmax_probe --softmax  # softmax on the NPU, stage by stage: 9 shapes
-./build/npu_cvt_probe  [--core 3]     # int8 <-> fp16 on the DPU, the per-channel multiply: 48 cases
+./build/npu_cvt_probe  [--core 3]     # int8 <-> fp16 on the DPU, the per-channel multiply, element-wise operations: 70 cases
 ./build/npu_layer_probe [--core 3]    # pools, chains, fused pools: 39 (41 on three cores)
 ./build/npu_dpu_raw IN OUT 0xREG=0xVAL ...  # one DPU task, every register given, its input
                                       # filled with element indices: what a setting does to the data
