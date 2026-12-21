@@ -17,7 +17,14 @@
 #include <set>
 #include <sstream>
 
+#include <fcntl.h>
 #include <sched.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 
 #include "cpu_ops.h"
 #include "half.h"
@@ -48,12 +55,69 @@ QuantParam quantOf(const mpack::Value& v) {
   return q;
 }
 
+// What loading freed (the tree, the indices built on the way) goes back to
+// the system when the loader returns: glibc keeps freed allocations under
+// its mmap threshold, a heap full of holes the model never fills again.
+struct TrimOnExit {
+#if defined(__GLIBC__)
+  ~TrimOnExit() { ::malloc_trim(0); }
+#endif
+};
+
+// A model file's bytes while the model loads: mapped (else read). The parsed
+// tree's large blobs (the weights) point into them, and nothing needs them
+// once the model has loaded (the NPU holds its weights, the CPU its own copy
+// of the constants), so a model costs its NPU buffers and no second copy.
+class FileBytes {
+ public:
+  explicit FileBytes(const std::string& path) {
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) fail("cannot open " + path);
+    struct stat st {};
+    if (::fstat(fd, &st) != 0 || st.st_size < 0) {
+      ::close(fd);
+      fail("cannot read " + path);
+    }
+    size_ = size_t(st.st_size);
+    if (size_) {
+      void* m = ::mmap(nullptr, size_, PROT_READ, MAP_PRIVATE, fd, 0);
+      if (m != MAP_FAILED) {
+        map_ = m;
+      } else {  // (a file system that cannot map it)
+        copy_.resize(size_);
+        size_t got = 0;
+        while (got < size_) {
+          const ssize_t r = ::read(fd, copy_.data() + got, size_ - got);
+          if (r <= 0) {
+            ::close(fd);
+            fail("cannot read " + path);
+          }
+          got += size_t(r);
+        }
+      }
+    }
+    ::close(fd);
+  }
+  ~FileBytes() {
+    if (map_) ::munmap(map_, size_);
+  }
+  FileBytes(const FileBytes&) = delete;
+  FileBytes& operator=(const FileBytes&) = delete;
+  const char* data() const { return map_ ? static_cast<const char*>(map_) : copy_.data(); }
+  size_t size() const { return size_; }
+
+ private:
+  void* map_ = nullptr;
+  size_t size_ = 0;
+  std::vector<char> copy_;
+};
+
 }  // namespace
 
 struct Model::Impl {
   Device dev;
   int core = 0;
-  mpack::Value file;
+  std::vector<std::string> names;  // each file tensor's (dumpTensors)
   std::vector<cpu::Tensor> cpu;  // one per file tensor (the CPU ones)
   // NPU tensors: [C/16][H][W][16] int8 in the buffer of `root`, from
   // channel `off`; a raw one holds an input image as fed.
@@ -101,9 +165,15 @@ struct Model::Impl {
     // Run-time bias: [off, off + out_c) of CPU tensor dyn_b (-1: none).
     int dyn_b = -1;
     size_t dyn_b_off = 0;
-    // For each 16-bit weight in the NPU's layout, where in the CPU tensor
-    // (past dyn_off) it comes from, -1 for padding: one parallel pass per run.
-    std::vector<int64_t> dyn_src;
+    // Where the NPU's layout takes its weights from in the CPU tensor (past
+    // dyn_off): runs of consecutive 16-bit weights whose sources are evenly
+    // spaced (a row of a group of input channels), a negative source for
+    // padding. One parallel pass per run of the model.
+    struct DynRun {
+      uint32_t dst = 0, len = 0;
+      int64_t src = -1, stride = 1;
+    };
+    std::vector<DynRun> dyn_runs;
     // Run-time weights read from the NPU's own fp16 tensor (no conversion to
     // floats between): that tensor, its scale, and each weight's place in it
     // as a 16-bit index, -1 for padding. Empty: through the CPU tensor.
@@ -129,7 +199,7 @@ struct Model::Impl {
     int from_npu = -1;                  // a NpuToCpu step's NPU tensor, and whether it is whole and in rows
     cpu::Tensor* to_cpu = nullptr;
     int int8_npu = -1;                  // a NpuToCpu step of a whole int8 tensor, one step for all channels
-    const mpack::Value* node = nullptr;  // a CPU step's node (while the model loads)
+    const mpack::Value* node = nullptr;  // a CPU step's node (while the model loads, null after)
     std::unique_ptr<Program> prog;
     double us = 0;
     double dyn_us = 0;  // of `us`: repacking the run-time weights on the CPU
@@ -195,35 +265,75 @@ struct Model::Impl {
     L.conv->syncBiases();
   }
 
-  void loadDynWeights(NpuOp& L) {
-    const float* B = cpu[size_t(L.dyn_w)].ptr() + L.dyn_off;
-    if (L.dyn_src.empty()) {
-      // (once) each NPU-layout weight's source: weight (n, k) of [N][K] is
-      // B[n * st + k] stored as [N][K] (dyn_t), else B[k * st + n]
-      const std::vector<int32_t> order = L.conv->weightOrder16();
-      const size_t K = size_t(L.dyn_k);
-      const size_t st = L.dyn_stride ? L.dyn_stride : (L.dyn_t ? K : size_t(L.dyn_n));
-      L.dyn_src.resize(order.size());
-      for (size_t k = 0; k < order.size(); ++k) {
-        if (order[k] < 0) {
-          L.dyn_src[k] = -1;
-          continue;
-        }
+  /// (once) each NPU-layout weight's source, as runs: weight (n, k) of
+  /// [N][K] is B[n * st + k] stored as [N][K] (dyn_t), else B[k * st + n].
+  static std::vector<NpuOp::DynRun> dynRuns(const NpuOp& L) {
+    const std::vector<int32_t> order = L.conv->weightOrder16();
+    const size_t K = size_t(L.dyn_k);
+    const size_t st = L.dyn_stride ? L.dyn_stride : (L.dyn_t ? K : size_t(L.dyn_n));
+    std::vector<NpuOp::DynRun> runs;
+    if (order.size() > size_t(UINT32_MAX)) fail("run-time weights: too many");
+    for (size_t k = 0; k < order.size(); ++k) {
+      int64_t src = -1;
+      if (order[k] >= 0) {
         if (L.dyn_dw) {  // (depthwise 1x1: the index is the channel)
-          L.dyn_src[k] = order[k];
+          src = order[k];
+        } else {
+          const size_t n = size_t(order[k]) / K, c = size_t(order[k]) % K;
+          src = int64_t(L.dyn_t ? n * st + c : c * st + n);
+        }
+      }
+      if (!runs.empty()) {
+        NpuOp::DynRun& r = runs.back();
+        const bool pad = src < 0, rpad = r.src < 0;
+        if (pad && rpad) {
+          ++r.len;
           continue;
         }
-        const size_t n = size_t(order[k]) / K, c = size_t(order[k]) % K;
-        L.dyn_src[k] = int64_t(L.dyn_t ? n * st + c : c * st + n);
+        if (!pad && !rpad) {
+          if (r.len == 1) {  // (the second weight sets the spacing)
+            r.stride = src - r.src;
+            ++r.len;
+            continue;
+          }
+          if (src == r.src + r.stride * int64_t(r.len)) {
+            ++r.len;
+            continue;
+          }
+        }
       }
+      NpuOp::DynRun n;
+      n.dst = uint32_t(k);
+      n.len = 1;
+      n.src = src;
+      runs.push_back(n);
     }
-    if (!L.dyn_at.empty()) return loadDynDirect(L);
+    runs.shrink_to_fit();
+    return runs;
+  }
+
+  void loadDynWeights(NpuOp& L) {
+    if (!L.dyn_at.empty()) return loadDynDirect(L);  // (read from the NPU's tensor: no floats)
+    const float* B = cpu[size_t(L.dyn_w)].ptr() + L.dyn_off;
+    if (L.dyn_runs.empty()) L.dyn_runs = dynRuns(L);
     uint16_t* w = L.conv->weights16();
-    const int64_t* src = L.dyn_src.data();
+    const NpuOp::DynRun* runs = L.dyn_runs.data();
     const float s = L.dyn_scale;
-    cpu::parallelFor(int64_t(L.dyn_src.size()), [&](int64_t a, int64_t e) {
-      for (int64_t k = a; k < e; ++k) w[k] = src[k] < 0 ? 0 : toHalf(B[src[k]] * s);
-    }, 4096);
+    cpu::parallelFor(int64_t(L.dyn_runs.size()), [&](int64_t a, int64_t e) {
+      for (int64_t k = a; k < e; ++k) {
+        const NpuOp::DynRun& r = runs[k];
+        uint16_t* o = w + r.dst;
+        if (r.src < 0) {
+          std::memset(o, 0, size_t(r.len) * sizeof(uint16_t));
+          continue;
+        }
+        const float* b = B + r.src;
+        if (r.stride == 1)
+          for (uint32_t j = 0; j < r.len; ++j) o[j] = toHalf(b[j] * s);
+        else
+          for (uint32_t j = 0; j < r.len; ++j) o[j] = toHalf(b[int64_t(j) * r.stride] * s);
+      }
+    }, 128);
     L.conv->syncWeights();
     if (L.dyn_b >= 0) loadDynBias(L);
   }
@@ -676,28 +786,26 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
     : p_(std::make_unique<Impl>(dev)) {
   Impl& p = *p_;
   p.core = core;
-  std::vector<char> bytes;
-  {
-    std::ifstream f(path, std::ios::binary | std::ios::ate);
-    if (!f) fail("cannot open " + path);
-    bytes.resize(size_t(f.tellg()));
-    f.seekg(0);
-    if (!f.read(bytes.data(), std::streamsize(bytes.size()))) fail("cannot read " + path);
-  }
+  const TrimOnExit trim;  // (destroyed last: after the tree and the file's bytes)
+  // The file's bytes and its tree live while the model loads: the weights go
+  // to NPU buffers, the CPU's constants to its own memory, straight from the
+  // file (Value::at), and both are gone when the constructor returns.
+  const FileBytes bytes(path);
   if (bytes.size() < 8 || std::memcmp(bytes.data(), "RNPU", 4) != 0) fail(path + " is not an .rnpu file");
   uint32_t ver;
   std::memcpy(&ver, bytes.data() + 4, 4);
   if (ver != 3 && ver != 4) fail(path + ": .rnpu format " + std::to_string(ver) + " (this runtime reads formats 3 and 4)");
-  p.file = mpack::Parser(bytes.data() + 8, bytes.size() - 8, ver == 4).parse();
-  std::vector<char>().swap(bytes);  // the parsed tree holds what is needed
-  const mpack::Value& F = p.file;
+  const mpack::Value file = mpack::Parser(bytes.data() + 8, bytes.size() - 8, ver == 4).parse();
+  const mpack::Value& F = file;
   const mpack::Value& T = F["tensors"];
   const size_t nt = T.size();
   p.cpu.resize(nt);
   p.npu.resize(nt);
+  p.names.resize(nt);
   for (size_t t = 0; t < nt; ++t) {
     const mpack::Value& tv = T[t];
     cpu::Tensor& ct = p.cpu[t];
+    p.names[t] = tv["name"].asStr();
     ct.shape = tv["shape"].ints();
     if (tv["where"].asStr() == "npu") {
       Impl::NpuTensor& nt_ = p.npu[t];
@@ -713,17 +821,13 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
       continue;
     }
     if (tv.has("data")) {
-      // A constant stays where the parsed file holds it (the string's
-      // storage is heap memory, aligned for floats).
-      const std::string& d = tv["data"].asStr();
+      // A constant: its own copy (the file's bytes are gone once the model
+      // has loaded).
+      const mpack::Value::Span d = tv["data"].bytes();
       p.const_tensors.insert(int(t));
-      if (d.size() != ct.numel() * sizeof(float)) fail("tensor " + tv["name"].asStr() + ": data size");
-      ct.ext = const_cast<float*>(reinterpret_cast<const float*>(d.data()));
-      if (reinterpret_cast<uintptr_t>(ct.ext) % alignof(float)) {
-        ct.ext = nullptr;
-        ct.data.resize(ct.numel());
-        std::memcpy(ct.data.data(), d.data(), d.size());
-      }
+      if (d.size != ct.numel() * sizeof(float)) fail("tensor " + p.names[t] + ": data size");
+      ct.data.resize(ct.numel());
+      if (d.size) std::memcpy(ct.data.data(), d.data, d.size);
     }
     // Every other CPU tensor gets its storage below: the inputs and outputs
     // their own, the rest a place in the arena.
@@ -912,11 +1016,15 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
               fail("NpuConv: run-time bias past the end of its tensor");
           }
         }
-        const std::string& w = nv["weights"].asStr();
-        const std::string& b = nv["bias"].asStr();
-        if (b.size() != size_t(d.out_c) * 4) fail("NpuConv: bias size");
+        // (read in place from the file: the sizes say how far)
+        const mpack::Value::Span w = nv["weights"].bytes();
+        const mpack::Value::Span b = nv["bias"].bytes();
+        if (b.size != size_t(d.out_c) * 4) fail("NpuConv: bias size");
+        const size_t w_need = size_t(d.out_c) * size_t(d.kernel_h) * size_t(d.kernel_w) *
+                              size_t(d.depthwise ? 1 : d.in_c) * (d.fp16 ? 2 : 1);
+        if (w.size != w_need) fail("NpuConv: weights size");
         std::vector<int32_t> bias(size_t(d.out_c));
-        std::memcpy(bias.data(), b.data(), b.size());
+        std::memcpy(bias.data(), b.data, b.size);
         // A max pool right after, alone in reading the output, runs in the
         // convolution's task when the convolution fits one task on one core.
         if (ni + 1 < nodes.size() && core != kAllCores && fuse_pools) {
@@ -944,7 +1052,7 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
             fd.max_pool.pad_right = int(pp[3]);
             const int pool_out = check(nx["out"][0].asInt());
             try {
-              L.conv = std::make_unique<Conv2d>(dev, fd, reinterpret_cast<const uint8_t*>(w.data()), bias.data(), core);
+              L.conv = std::make_unique<Conv2d>(dev, fd, reinterpret_cast<const uint8_t*>(w.data), bias.data(), core);
               L.out = pool_out;
               ++ni;  // the pool is done
             } catch (const Error&) {
@@ -953,7 +1061,7 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
           }
         }
         if (!L.conv)
-          L.conv = std::make_unique<Conv2d>(dev, d, reinterpret_cast<const uint8_t*>(w.data()), bias.data(), core);
+          L.conv = std::make_unique<Conv2d>(dev, d, reinterpret_cast<const uint8_t*>(w.data), bias.data(), core);
         // fp16 through the table: the output holds its integers, the tensor's
         // scale says in what unit.
         if (d.fp16 && L.conv->lutTable().out_step > 0 &&
@@ -1383,6 +1491,7 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
   p.directDynWeights();
   p.tabulateInt8();
   p.tabulateUnary();
+  for (Impl::Step& s : p.steps) s.node = nullptr;  // (the tree goes now)
 }
 
 Model::~Model() = default;
@@ -1526,9 +1635,8 @@ void Model::dumpTensors(const std::string& dir) const {
   // Every tensor of the last run as float32 .npy (NPU ones dequantized,
   // NCHW), named after the ONNX tensor ("/" and ":" replaced by "_").
   const Impl& p = *p_;
-  const mpack::Value& T = p.file["tensors"];
   for (size_t t = 0; t < p.cpu.size(); ++t) {
-    std::string name = T[t]["name"].asStr();
+    std::string name = p.names[t];
     std::vector<float> v;
     std::vector<int64_t> shape;
     if (p.npu[t].on && p.buf(int(t))) {

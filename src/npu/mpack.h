@@ -19,9 +19,18 @@ struct Value {
   enum Kind : uint8_t { kNil = 0, kInt = 1, kFloat = 2, kStr = 3, kBytes = 4, kList = 5, kMap = 6 } kind = kNil;
   int64_t i = 0;
   double f = 0;
-  std::string s;             // kStr; kBytes: the bytes
+  std::string s;             // kStr; kBytes: the bytes (a short value)
+  // kBytes of Parser::kInPlace bytes or more: where they are in the file's
+  // bytes, which the tree does not own (Model maps the file while it loads).
+  const char* at = nullptr;
+  size_t at_n = 0;
   std::vector<Value> list;   // kList
   std::map<std::string, Value> map;
+
+  struct Span {
+    const char* data;
+    size_t size;
+  };
 
   [[noreturn]] static void fail(const std::string& m) { throw Error(-1, "RCDL npu model: " + m); }
 
@@ -47,10 +56,18 @@ struct Value {
     if (kind == kInt) return double(i);
     fail("expected a number");
   }
+  /// A string, or a short bytes value (a large one: bytes()).
   const std::string& asStr() const {
     if (kind != kStr && kind != kBytes) fail("expected a string");
+    if (at) fail("expected a string, not a large blob");
     return s;
   }
+  /// A bytes (or string) value's bytes, wherever they are.
+  Span bytes() const {
+    if (kind != kStr && kind != kBytes) fail("expected bytes");
+    return at ? Span{at, at_n} : Span{s.data(), s.size()};
+  }
+  bool inFile() const { return at != nullptr; }
   std::vector<int64_t> ints() const {
     std::vector<int64_t> v;
     for (const Value& x : list) v.push_back(x.asInt());
@@ -69,6 +86,8 @@ struct Value {
 
 class Parser {
  public:
+  /// The tree of [p, p + n). Bytes values of kInPlace bytes or more stay
+  /// where they are (Value::at): the bytes must outlive every read of them.
   /// `refs`: the file is format 4 (a large blob may be named again by reference).
   Parser(const char* p, size_t n, bool refs = false) : refs_(refs), p_(p), n_(n) {}
   Value parse() {
@@ -80,15 +99,23 @@ class Parser {
       case Value::kInt: v.i = get<int64_t>(); break;
       case Value::kFloat: v.f = get<double>(); break;
       case Value::kStr: v.s = bytes(get<uint32_t>()); break;
-      case Value::kBytes:
-        v.s = bytes(size_t(get<uint64_t>()));
-        if (refs_ && v.s.size() >= kShared) shared_.push_back(v.s);
+      case Value::kBytes: {
+        const size_t n = size_t(get<uint64_t>());
+        if (n < kInPlace) {
+          v.s = bytes(n);
+          break;
+        }
+        v.at = take(n);
+        v.at_n = n;
+        if (refs_ && n >= kShared) shared_.push_back({v.at, n});
         break;
+      }
       case kRef: {  // (format 4: the same bytes as an earlier large blob)
         const uint32_t k = get<uint32_t>();
         if (!refs_ || k >= shared_.size()) Value::fail("corrupt model file (bad reference)");
         v.kind = Value::kBytes;
-        v.s = shared_[k];
+        v.at = shared_[k].data;
+        v.at_n = shared_[k].size;
         break;
       }
       case Value::kList: {
@@ -111,13 +138,13 @@ class Parser {
   }
 
   static constexpr size_t kShared = size_t(1) << 16;  // (mpack.py's SHARED)
+  static constexpr size_t kInPlace = kShared;          // (every blob a reference may name is in place)
   static constexpr uint8_t kRef = 7;
 
  private:
-  // Format 4 (refs): the blobs a reference may name, in file order, copied
-  // (the tree's own strings move as it grows).
+  // Format 4 (refs): the blobs a reference may name, in file order.
   bool refs_ = false;
-  std::vector<std::string> shared_;
+  std::vector<Value::Span> shared_;
   template <typename T>
   T get() {
     if (pos_ + sizeof(T) > n_) Value::fail("truncated model file");
@@ -126,11 +153,15 @@ class Parser {
     pos_ += sizeof(T);
     return v;
   }
-  std::string bytes(size_t n) {
-    if (pos_ + n > n_) Value::fail("truncated model file");
-    std::string s(p_ + pos_, n);
+  const char* take(size_t n) {
+    if (n > n_ - pos_) Value::fail("truncated model file");
+    const char* at = p_ + pos_;
     pos_ += n;
-    return s;
+    return at;
+  }
+  std::string bytes(size_t n) {
+    const char* at = take(n);
+    return std::string(at, n);
   }
   const char* p_;
   size_t n_;

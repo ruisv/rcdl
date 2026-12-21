@@ -12,6 +12,7 @@ RCDL 的所有重要变更都记录在这里。格式遵循 [Keep a Changelog](h
 - **大模型：认 OpenAI 的 `developer` 角色。**为 OpenAI 新模型写的客户端用它代替 `system`。以前服务返回 400（`each message needs a role of system, user, assistant or tool`），现在当作 system 消息处理，Python 的 `chat` 等也一样；和 system 消息一样，Qwen3.5 要求它排在最前面。来自 [#5](https://github.com/ruisv/rcdl/issues/5) 的反馈。
 
 ### 变更
+- **`.rnpu` 模型加载后少占内存，加载时的峰值也低了。**以前加载器把整个文件读进内存、解析成树，整棵树（含所有权重）一直留着；格式 4 的文件解析时还把每个大块再复制一份；NPU 上直接读运行时权重的索引按每个权重 8 字节存着。现在文件映射进来，权重从映射里直接写进 NPU 缓冲，CPU 上的常量拷一份自己的，解析树加载完就扔掉，空出来的内存还给系统；运行时权重的索引改成按段记录。所有 `.rnpu` 模型都受益，省下的约等于文件大小。PaddleOCR-VL 的视觉编码器（0.92 GB）：加载并读过一张图后，进程占用从 2.94 GB 降到 1.44 GB，加载快约 1 s。结果逐位不变。
 - **大模型：Qwen3.5-2B、LFM3 与 d1 的 prompt 快 1.5–2 倍。**这几个模型的 `mlp.down` 输入通道多（2B 6144，LFM3 / d1 7680），NPU 的卷积缓冲在一组权重之外只剩一个 bank 给输入，64 个 token 的块被切成十几个列带（2B 13 个，LFM3 / d1 16 个），每一带都把这一层的权重重读一遍。现在 `w8` 模型的这一层沿输入通道切成每段不超过 2048 的几段，每段一个列带，各段的 float32 累加和在 CPU 上相加，结果逐位不变。RK3588S 固定频率：2B 的 4,096 / 16,384 token prompt 从 19.2 / 83.7 s 降到 11.7 / 54.0 s；LFM3-1.7B 的 512 / 8,192 token 从 2.7 / 50.3 s 降到 1.4 / 26.7 s；d1 的决策快一倍；0.8B 的 prompt 快 1–3%。逐 token 生成慢约 1%（每层多几个 NPU 任务）。`fp16` 层不切：它的部分和只能以 fp16 写出，结果会变。来自 [#7](https://github.com/ruisv/rcdl/pull/7)（感谢 crouchggj）。
 
 ### 修复
