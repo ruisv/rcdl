@@ -988,9 +988,10 @@ struct Conv2d::Impl {
       // Streamed weights are not shared (measured: an fp16 1x1 2048->64 over
       // 30x30, 2 rows a task, gets thousands of outputs wrong, differently
       // every run, with core 0 fetching them for all three).
-      // RK3576: the two cores share the CBUF (each takes its own window, see
-      // the emitter) and the vendor weight-sharing word does not work across
-      // them here; every core fetches the weights itself.
+      // Nor on an RK3576 (6 banks of data for each core and 4 of weights core 0 fetches, as the
+      // vendor runtime does it: no faster on 21 models, 9 of them no longer the same every run).
+      // Keeping them from one task to the next (0x1038 bit 31) gains nothing there either, and
+      // changed the results of 5 models of 7.
       share = (!dev.isRk3576() && all_bands && reuse) ? kShareWeights : kShareNone;
       return;
     }

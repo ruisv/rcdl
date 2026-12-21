@@ -288,7 +288,32 @@ inline void rowsHalfToFloatBinOp(const uint16_t* src, const float* A, float* Y, 
                                  size_t m1, float s) {
   static_assert(Op == BinOp::kAdd || Op == BinOp::kMul, "only commutative Add/Mul supported");
   const bool unit = s == 1.f;
-  for (size_t g = 0; g * 8 < C; ++g) {
+  size_t g0 = 0;
+#if defined(__aarch64__)
+  const auto put = [&](const uint16_t* p, const float* a, float* y) {
+    const float16x8_t h = vreinterpretq_f16_u16(vld1q_u16(p));
+    float32x4_t f0 = vcvt_f32_f16(vget_low_f16(h)), f1 = vcvt_f32_f16(vget_high_f16(h));
+    if (!unit) f0 = vmulq_n_f32(f0, s), f1 = vmulq_n_f32(f1, s);
+    if constexpr (Op == BinOp::kAdd) f0 = vaddq_f32(vld1q_f32(a), f0), f1 = vaddq_f32(vld1q_f32(a + 4), f1);
+    else f0 = vmulq_f32(vld1q_f32(a), f0), f1 = vmulq_f32(vld1q_f32(a + 4), f1);
+    vst1q_f32(y, f0);
+    vst1q_f32(y + 4, f1);
+  };
+  // (two groups fill a cache line of each row, four rows at once: layout::rowsHalfToFloat)
+  g0 = C / 16 * 2;
+  for (size_t m = m0; m < m1; m += 4)
+    for (size_t g = 0; g < g0; g += 2) {
+      const uint16_t *p = src + (g * HW + m) * 8, *q = p + HW * 8;
+      __builtin_prefetch(p + 64);
+      __builtin_prefetch(q + 64);
+      for (size_t i = 0; i < std::min<size_t>(4, m1 - m); ++i) {
+        const size_t at = (m + i) * C + g * 8;
+        put(p + i * 8, A + at, Y + at);
+        put(q + i * 8, A + at + 8, Y + at + 8);
+      }
+    }
+#endif
+  for (size_t g = g0; g * 8 < C; ++g) {
     const size_t n = std::min<size_t>(8, C - g * 8);
     for (size_t m = m0; m < m1; ++m) {
       const uint16_t* p = src + (g * HW + m) * 8;
@@ -296,21 +321,7 @@ inline void rowsHalfToFloatBinOp(const uint16_t* src, const float* A, float* Y, 
       float* ym = Y + m * C + g * 8;
 #if defined(__aarch64__)
       if (n == 8) {
-        const uint16x8_t h = vld1q_u16(p);
-        float32x4_t f0 = vcvt_f32_f16(vreinterpret_f16_u16(vget_low_u16(h)));
-        float32x4_t f1 = vcvt_f32_f16(vreinterpret_f16_u16(vget_high_u16(h)));
-        if (!unit) {
-          f0 = vmulq_n_f32(f0, s);
-          f1 = vmulq_n_f32(f1, s);
-        }
-        const float32x4_t a0 = vld1q_f32(am), a1 = vld1q_f32(am + 4);
-        if constexpr (Op == BinOp::kAdd) {
-          vst1q_f32(ym, vaddq_f32(a0, f0));
-          vst1q_f32(ym + 4, vaddq_f32(a1, f1));
-        } else {
-          vst1q_f32(ym, vmulq_f32(a0, f0));
-          vst1q_f32(ym + 4, vmulq_f32(a1, f1));
-        }
+        put(p, am, ym);
         continue;
       }
 #endif

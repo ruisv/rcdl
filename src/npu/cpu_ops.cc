@@ -3,6 +3,7 @@
 #include "gemm.h"
 #include "cpu_opt.h"
 #include "transpose.h"
+#include "vexp.h"
 
 #include <algorithm>
 #include <array>
@@ -361,6 +362,16 @@ Kernel unary(Tensor* x, Tensor* y, F f) {
   };
 }
 
+/// unary() for a kernel that takes a run of values.
+template <typename F>
+Kernel runs(Tensor* x, Tensor* y, F f) {
+  return [x, y, f] {
+    const float* a = x->ptr();
+    float* o = y->ptr();
+    parallelFor(int64_t(y->numel()), [&](int64_t b, int64_t e) { f(a + b, o + b, e - b); }, 8192);
+  };
+}
+
 template <typename F>
 Kernel binary(Tensor* a, Tensor* b, Tensor* y, F f) {
   const Shape out = y->shape;
@@ -620,9 +631,9 @@ namespace {
 
 Kernel buildUnary(const std::string& op, const Value& n, Tensor* x, Tensor* y) {
   if (op == "Relu") return unary(x, y, [](float v) { return v > 0 ? v : 0.f; });
-  if (op == "Sigmoid") return unary(x, y, sigmoidf);
+  if (op == "Sigmoid") return runs(x, y, sigmoidRun);
   if (op == "Tanh") return unary(x, y, [](float v) { return std::tanh(v); });
-  if (op == "Exp") return unary(x, y, [](float v) { return std::exp(v); });
+  if (op == "Exp") return runs(x, y, [](const float* a, float* o, int64_t n) { expRun(a, 0.f, o, n); });
   if (op == "Log") return unary(x, y, [](float v) { return std::log(v); });
   if (op == "Sqrt") return unary(x, y, [](float v) { return std::sqrt(v); });
   if (op == "Abs") return unary(x, y, [](float v) { return std::fabs(v); });
@@ -699,7 +710,10 @@ Kernel buildUnary(const std::string& op, const Value& n, Tensor* x, Tensor* y) {
     const std::string to = n["to"].asStr();
     if (to == "int") return unary(x, y, [](float v) { return std::trunc(v); });
     if (to == "bool") return unary(x, y, [](float v) { return v != 0 ? 1.f : 0.f; });
-    return unary(x, y, [](float v) { return v; });
+    Kernel copy = unary(x, y, [](float v) { return v; });
+    return [=] {  // (one float width to another: in one block, as a Reshape)
+      if (x->ptr() != y->ptr()) copy();
+    };
   }
   return nullptr;
 }
@@ -791,11 +805,23 @@ Kernel buildWhere(Tensor* c, Tensor* a, Tensor* b, Tensor* y) {
   return [=] {
     const float *C = c->ptr(), *A = a->ptr(), *B = b->ptr();
     float* O = y->ptr();
-    forEachBroadcast<3>(out, st, [&](int64_t dst, const std::array<int64_t, 3>& off, int64_t n,
-                                     const std::array<int64_t, 3>& is) {
-      for (int64_t j = 0; j < n; ++j)
-        O[dst + j] = C[off[0] + j * is[0]] != 0 ? A[off[1] + j * is[1]] : B[off[2] + j * is[2]];
-    });
+    const int64_t inner = out.empty() ? 1 : std::max<int64_t>(1, out.back());
+    parallelFor(int64_t(y->numel()) / inner, [&](int64_t r0, int64_t r1) {
+      forEachBroadcastRows<3>(out, st, r0, r1, [&](int64_t dst, const std::array<int64_t, 3>& off, int64_t n,
+                                                   const std::array<int64_t, 3>& is) {
+        const float *pc = C + off[0], *pa = A + off[1], *pb = B + off[2];
+        float* o = O + dst;
+        // (a loop for each kind the compiler turns into vectors: a scalar or a run)
+        if (is[0] == 1 && is[1] == 1 && is[2] == 1)
+          for (int64_t j = 0; j < n; ++j) o[j] = pc[j] != 0 ? pa[j] : pb[j];
+        else if (is[0] == 1 && is[1] == 0 && is[2] == 1)
+          for (int64_t j = 0; j < n; ++j) o[j] = pc[j] != 0 ? *pa : pb[j];
+        else if (is[0] == 1 && is[1] == 1 && is[2] == 0)
+          for (int64_t j = 0; j < n; ++j) o[j] = pc[j] != 0 ? pa[j] : *pb;
+        else
+          for (int64_t j = 0; j < n; ++j) o[j] = pc[j * is[0]] != 0 ? pa[j * is[1]] : pb[j * is[2]];
+      });
+    }, std::max<int64_t>(1, 32768 / inner));
   };
 }
 
@@ -964,6 +990,14 @@ Kernel buildSoftmax(const std::string& op, const Value& n, Tensor* x, Tensor* y)
         const int64_t o = u / inner, i = u % inner;
         const float* p = X + o * len * inner + i;
         float* q = Y + o * len * inner + i;
+        if (kind == 0 && inner == 1) {  // (the same values: vexp.h)
+          expRun(p, maxRun(p, len), tmp.data(), len);
+          double s = 0;
+          for (int64_t k = 0; k < len; ++k) s += tmp[size_t(k)];
+          const float r = float(1.0 / s);
+          for (int64_t k = 0; k < len; ++k) q[k] = tmp[size_t(k)] * r;
+          continue;
+        }
         float m = -std::numeric_limits<float>::infinity();
         int64_t am = 0;
         for (int64_t k = 0; k < len; ++k)
@@ -1771,42 +1805,65 @@ Kernel buildPad(const Value& n, Tensor* x, Tensor* y) {
   const float val = float(n["value"].asFloat());
   const Shape in = x->shape, out = y->shape, ist = stridesOf(in);
   const size_t r = in.size();
+  // Where each output index of an axis reads, in elements of the input; -1: outside (constant).
+  std::vector<std::vector<int64_t>> from(r);
+  for (size_t d = 0; d < r; ++d)
+    for (int64_t o = 0; o < out[d]; ++o) {
+      int64_t i = o - pads[d];
+      const int64_t D = in[d];
+      if (i < 0 || i >= D) {
+        if (mode == "constant") {
+          from[d].push_back(-1);
+          continue;
+        }
+        if (mode == "edge") i = std::min(std::max<int64_t>(i, 0), D - 1);
+        else if (mode == "reflect") {
+          if (D == 1) i = 0;
+          else {
+            const int64_t per = 2 * (D - 1);
+            i = ((i % per) + per) % per;
+            if (i >= D) i = per - i;
+          }
+        } else {  // wrap
+          i = ((i % D) + D) % D;
+        }
+      }
+      from[d].push_back(i * ist[d]);
+    }
   return [=] {
     const float* X = x->ptr();
     float* Y = y->ptr();
-    std::vector<int64_t> idx(r, 0);
-    const size_t total = y->numel();
-    for (size_t q = 0; q < total; ++q) {
-      int64_t off = 0;
-      bool outside = false;
-      for (size_t d = 0; d < r; ++d) {
-        int64_t i = idx[d] - pads[d];
-        const int64_t D = in[d];
-        if (i < 0 || i >= D) {
-          if (mode == "constant") {
-            outside = true;
-            break;
-          }
-          if (mode == "edge") i = std::min(std::max<int64_t>(i, 0), D - 1);
-          else if (mode == "reflect") {
-            if (D == 1) i = 0;
-            else {
-              const int64_t per = 2 * (D - 1);
-              i = ((i % per) + per) % per;
-              if (i >= D) i = per - i;
-            }
-          } else {  // wrap
-            i = ((i % D) + D) % D;
-          }
-        }
-        off += i * ist[d];
-      }
-      Y[q] = outside ? val : X[off];
-      for (int d = int(r) - 1; d >= 0; --d) {
-        if (++idx[size_t(d)] < out[size_t(d)]) break;
-        idx[size_t(d)] = 0;
-      }
+    if (r == 0) {
+      Y[0] = X[0];
+      return;
     }
+    const int64_t inner = out[r - 1], rows = int64_t(y->numel()) / std::max<int64_t>(1, inner);
+    // (the last axis: ends worked out one by one about the input's own run)
+    const int64_t lo = std::min(inner, std::max<int64_t>(0, pads[r - 1])), hi = std::max(lo, std::min(inner, pads[r - 1] + in[r - 1]));
+    parallelFor(rows, [&](int64_t a, int64_t e) {
+      for (int64_t row = a; row < e; ++row) {
+        float* o = Y + row * inner;
+        int64_t off = 0, rem = row;
+        bool outside = false;
+        for (size_t d = r - 1; d-- > 0;) {
+          const int64_t f = from[d][size_t(rem % out[d])];
+          rem /= out[d];
+          outside = outside || f < 0;
+          off += f;
+        }
+        if (outside) {
+          std::fill(o, o + inner, val);
+          continue;
+        }
+        const auto end = [&](int64_t k) {
+          const int64_t f = from[r - 1][size_t(k)];
+          return f < 0 ? val : X[off + f];
+        };
+        for (int64_t k = 0; k < lo; ++k) o[k] = end(k);
+        if (hi > lo) std::memcpy(o + lo, X + off + (lo - pads[r - 1]), size_t(hi - lo) * sizeof(float));
+        for (int64_t k = hi; k < inner; ++k) o[k] = end(k);
+      }
+    }, std::max<int64_t>(1, 32768 / std::max<int64_t>(1, inner)));
   };
 }
 

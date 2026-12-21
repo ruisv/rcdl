@@ -1653,7 +1653,8 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
     for (const Pending& pd : order) {
       if (pd.op >= 0 || !reuse || pd.node == nullptr) continue;
       const std::string op = (*pd.node)["op"].asStr();
-      if (op != "Reshape" && op != "Identity") continue;
+      const bool cast = op == "Cast" && (*pd.node)["to"].asStr() != "int" && (*pd.node)["to"].asStr() != "bool";
+      if (op != "Reshape" && op != "Identity" && !cast) continue;
       const int64_t a = (*pd.node)["in"][0].asInt(), b = (*pd.node)["out"][0].asInt();
       if (a < 0 || b < 0 || !in_pool[size_t(a)] || !in_pool[size_t(b)] ||
           p.cpu[size_t(a)].numel() != p.cpu[size_t(b)].numel())
@@ -1666,6 +1667,30 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
       if (r == t) continue;
       cf[r] = std::min(cf[r], cf[t]);
       cl[r] = std::max(cl[r], cl[t]);
+    }
+    // An element-wise operator writes over an operand nothing reads after it: each result comes
+    // from the values at its own place, and memory is read and written once, not read twice.
+    static const char* const kElementwise[] = {"Add", "Sub", "Mul", "Div", "Max", "Min", "Pow", "Where", "Softmax", "Relu", "LeakyRelu",
+                                               "Sigmoid", "HardSigmoid", "HardSwish", "Tanh", "Exp", "Log", "Sqrt", "Abs", "Neg", "Erf",
+                                               "Sin", "Cos", "Gelu", "Clip", "Elu", "Mish", "Softplus", "Reciprocal"};
+    for (size_t i = 0; i < order.size(); ++i) {
+      if (order[i].op >= 0 || !reuse || order[i].node == nullptr) continue;
+      const mpack::Value& nv = *order[i].node;
+      const std::string op = nv["op"].asStr();
+      if (std::none_of(std::begin(kElementwise), std::end(kElementwise), [&](const char* k) { return op == k; })) continue;
+      const int64_t b = nv["out"][0].asInt();
+      if (nv["out"].list.size() != 1 || b < 0 || !in_pool[size_t(b)]) continue;
+      const size_t rb = root(size_t(b));
+      if (cf[rb] != long(i)) continue;
+      for (const mpack::Value& v : nv["in"].list) {
+        const int64_t a = v.asInt();
+        if (a < 0 || !in_pool[size_t(a)] || p.cpu[size_t(a)].numel() != p.cpu[size_t(b)].numel()) continue;
+        const size_t ra = root(size_t(a));
+        if (ra == rb || cl[ra] != long(i)) continue;
+        rep[rb] = ra;
+        cl[ra] = std::max(cl[ra], cl[rb]);
+        break;
+      }
     }
     std::vector<size_t> kept;
     for (size_t t : pooled)

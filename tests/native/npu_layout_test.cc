@@ -1,6 +1,8 @@
 // Host unit test of the CPU operators' block-wise kernels: src/npu/layout.h's conversions between
 // planes and atoms, src/npu/transpose.h and src/npu/gemm.h give what one element at a time gives,
 // to the bit, for sizes whole in their blocks and not.
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -10,6 +12,7 @@
 #include "gemm.h"
 #include "layout.h"
 #include "transpose.h"
+#include "vexp.h"
 
 using namespace rcdl::npu;
 
@@ -95,6 +98,23 @@ int main() {
     t.run(x.data(), got.data(), 0, t.units() / 2);
     t.run(x.data(), got.data(), t.units() / 2, t.units());
     same("transpose", got, want, size_t(K), size_t(L));
+  }
+  {
+    // exp in runs: the library's own, to one unit in the last place (none on glibc 2.28 and later)
+    std::vector<float> x, got;
+    for (float v = -120.f; v < 95.f; v += 0.0137f) x.push_back(v);
+    for (float v : {0.f, -0.f, -INFINITY, INFINITY, -1e9f, -104.f, -103.9f, -87.f, 87.f, 1e-30f}) x.push_back(v);
+    std::shuffle(x.begin(), x.end(), rng);
+    got.resize(x.size());
+    expRun(x.data(), 0.f, got.data(), int64_t(x.size()));
+    for (size_t i = 0; i < x.size(); ++i) {
+      const float want = std::exp(x[i]);
+      if (got[i] != want && got[i] != std::nextafterf(want, 0.f) && got[i] != std::nextafterf(want, INFINITY)) {
+        ++bad;
+        std::printf("exp(%a): %a, want %a\n", x[i], got[i], want);
+      }
+    }
+    if (maxRun(x.data(), int64_t(x.size())) != INFINITY) ++bad, std::printf("maxRun\n");
   }
   for (const auto& [M, N, K] : {std::array<int64_t, 3>{8, 12, 1}, {16, 24, 300}, {13, 31, 256}, {5, 100, 513}, {30, 13, 40}})
     for (bool from_zero : {true, false}) {
