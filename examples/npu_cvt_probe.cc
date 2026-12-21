@@ -171,6 +171,64 @@ bool perChannelCase(const Device& dev, int C, int H, int W, int core, bool bound
   return bad == 0;
 }
 
+// fp16, the element-wise stage: each operation by its number, and the lanes past the last channel
+// left at 0 (one with a NaN in it, 1 / 0 say, spoils every output of a convolution that reads it).
+bool elementwiseCase(const Device& dev, int algo, const char* name, int C, int W, int core) {
+  DpuOpDesc d;
+  d.c = C, d.h = 1, d.w = W;
+  d.ew_cfg = 0x108002c0u | uint32_t(algo) << 16;
+  d.operand = true;
+  DpuOp op(dev, d, core);
+  const uint32_t mask = coreMaskOf(core, dev);
+  Buffer in(dev, op.tensorBytes() + 4096, Buffer::kCacheable, mask), e(dev, op.tensorBytes() + 4096, Buffer::kCacheable, mask);
+  Buffer out(dev, op.outputBytes() + 4096, Buffer::kCacheable, mask);
+  std::mt19937 rng(7 + algo);
+  std::normal_distribution<float> nd(0.f, 3.f);
+  const int G = (C + 7) / 8;
+  for (int k = 0; k < G * W * 8; ++k) in.as<uint16_t>()[k] = toHalf(nd(rng)), e.as<uint16_t>()[k] = toHalf(nd(rng)), out.as<uint16_t>()[k] = 0x7e00;
+  for (Buffer* b : {&in, &e, &out}) b->syncToDevice();
+  op.bindInput(&in), op.bindOperand(&e), op.bindOutput(&out);
+  op.run();
+  int bad = 0;
+  for (int g = 0; g < G; ++g)
+    for (int x = 0; x < W; ++x)
+      for (int l = 0; l < 8; ++l) {
+        const size_t at = (size_t(g) * W + x) * 8 + l;
+        const float a = fromHalf(in.as<uint16_t>()[at]), b = fromHalf(e.as<uint16_t>()[at]), got = fromHalf(out.as<uint16_t>()[at]);
+        const float want = g * 8 + l >= C ? 0.f : algo == 0 ? std::fmax(a, b) : algo == 1 ? std::fmin(a, b) : algo == 2 ? a + b : algo == 4 ? a - b
+                           : algo == 5 ? std::fabs(a) : algo == 7 ? std::floor(a) : std::ceil(a);
+        bad += !(std::fabs(got - want) <= 1e-3f * (1.f + std::fabs(want)));
+      }
+  std::printf("%-6s         C %4d   1x%-4d: %d off  %s\n", name, C, W, bad, bad ? "FAIL" : "PASS");
+  return bad == 0;
+}
+
+// fp16 a + b over one row wider than a task takes: column bands.
+bool longSumCase(const Device& dev, int C, int W, int core) {
+  AddDesc d;
+  d.c = C, d.h = 1, d.w = W, d.fp16 = true;
+  d.a = d.b = d.output = {1.f, 0};
+  Add op(dev, d, core);
+  const uint32_t mask = coreMaskOf(core, dev);
+  Buffer a(dev, op.tensorBytes(), Buffer::kCacheable, mask), b(dev, op.tensorBytes(), Buffer::kCacheable, mask), o(dev, op.tensorBytes(), Buffer::kCacheable, mask);
+  const size_t n = size_t(C) * size_t(W);
+  std::mt19937 rng(3);
+  std::normal_distribution<float> nd(0.f, 3.f);
+  for (size_t k = 0; k < n; ++k) a.as<uint16_t>()[k] = toHalf(nd(rng)), b.as<uint16_t>()[k] = toHalf(nd(rng)), o.as<uint16_t>()[k] = 0x7e00;
+  for (Buffer* q : {&a, &b, &o}) q->syncToDevice();
+  op.bindA(&a), op.bindB(&b);
+  op.bindOutput(&o);
+  op.run();
+  o.syncFromDevice();
+  size_t bad = 0;
+  for (size_t k = 0; k < n; ++k) {
+    const float want = fromHalf(a.as<uint16_t>()[k]) + fromHalf(b.as<uint16_t>()[k]);
+    bad += !(std::fabs(fromHalf(o.as<uint16_t>()[k]) - want) <= 1e-3f * (1.f + std::fabs(want)));
+  }
+  std::printf("a + b, bands   C %4d   1x%-5d: %zu off  %s\n", C, W, bad, bad ? "FAIL" : "PASS");
+  return bad == 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -203,6 +261,24 @@ int main(int argc, char** argv) {
         } catch (const std::exception& e) {
           std::printf("x * m[c]  C %d ERROR %s\n", C, e.what());
         }
+      }
+    }
+    if (!gc) {
+      static const std::pair<int, const char*> kOps[] = {{0, "max"}, {1, "min"}, {2, "a + b"}, {4, "a - b"}, {5, "|a|"}, {7, "floor"}, {8, "ceil"}};
+      for (const auto& [algo, name] : kOps)
+        for (int C : {1, 13, 64}) {
+          ++n;
+          try {
+            ok += elementwiseCase(dev, algo, name, C, 50, core);
+          } catch (const std::exception& e) {
+            std::printf("%s C %d ERROR %s\n", name, C, e.what());
+          }
+        }
+      ++n;
+      try {
+        ok += longSumCase(dev, 64, 20000, core);
+      } catch (const std::exception& e) {
+        std::printf("a + b, bands ERROR %s\n", e.what());
       }
     }
     std::printf("%d/%d passed\n", ok, n);

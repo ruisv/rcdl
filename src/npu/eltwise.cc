@@ -106,7 +106,7 @@ void emitDpuJobRk3576(std::vector<uint64_t>& r, const DpuJob& j) {
   DPU(0x4020, j.width - 1);
   DPU(0x4024, j.rk_4024 ? j.rk_4024 : (j.height - 1));
   DPU(0x4028, j.notch);
-  DPU(0x402c, j.channels - 1);
+  DPU(0x402c, j.orig_channels - 1);  // (the lanes past them are written as 0)
   DPU(0x4030, ((j.orig_channels - 1) << 16) | j.rk_channel_cfg);
   DPU(0x4034, ((j.height - 1) << 16) | (j.width - 1));
   DPU(0x4038, j.rk_bs_cfg);
@@ -455,10 +455,8 @@ struct Add::Impl {
       j.surf_notch = (unsigned(d.h) * unsigned(d.w) - (r1 - r0) * bw) * 16;
       if (dev.isRk3576()) {
         applyRk3576(j);
-        // 0x40b8 is the gap after a task's rows before the next channel
-        // surface: with a 16-byte atom per pixel it is the skipped rows.
-        if ((r1 - r0) < unsigned(d.h))
-          j.rk_40b8 = (unsigned(d.h) - (r1 - r0)) * unsigned(d.w);
+        // (0x40b8: from the end of the band in one surface to its start in the next)
+        j.rk_40b8 = plane - (r1 - r0) * bw;
       }
       std::vector<uint64_t> w;
       emitDpuJob(w, j);
@@ -497,8 +495,7 @@ struct Add::Impl {
     j.surf_notch = (unsigned(d.h) * unsigned(d.w) - (r1 - r0) * bw) * kAtom;
     if (dev.isRk3576()) {
       applyRk3576(j);
-      if ((r1 - r0) < unsigned(d.h))
-        j.rk_40b8 = (unsigned(d.h) - (r1 - r0)) * unsigned(d.w);
+      j.rk_40b8 = plane - (r1 - r0) * bw;
     }
     std::vector<uint64_t> w;
     emitDpuJob(w, j);
@@ -650,6 +647,7 @@ struct DpuOp::Impl {
   detail::ConstSlice rkBsTab;  // RK3576: the scalar beside a per-channel multiply (BS stage)
   uint32_t rkBnAddr = 0;
   bool rkBnScalar = false;
+  bool rkAbs = false;  // RK3576's |a|: max(-a, a), a the operand too
   double last_us = 0;
   explicit Impl(const Device& dv) : dev(dv) {}
 
@@ -973,7 +971,7 @@ struct DpuOp::Impl {
       j.rdma_height = r1 - r0;
       j.rdma_channels = c8;
       j.src = ba.addr(a) + skip;
-      j.ew_base = d.operand ? bb.addr(b) + (d.packed_operand ? r0 * unsigned(d.w) * 2 : skip) : 0;
+      j.ew_base = rkAbs ? j.src : d.operand ? bb.addr(b) + (d.packed_operand ? r0 * unsigned(d.w) * 2 : skip) : 0;
       j.ew_surf_stride = d.operand ? (d.packed_operand ? 0 : plane) : 0;
       j.erdma = d.operand || i8outConv;
       j.surf_notch = (unsigned(d.h) - (r1 - r0)) * unsigned(d.w) * 16;
@@ -1018,11 +1016,10 @@ struct DpuOp::Impl {
         if (ew & 0x4u)
           rk_ew = inP == 0 ? 0x810f4094u : 0x010f4194u;
         else {
+          // (the same operations by the same numbers: 0 max, 1 min, 2 add, 4 minus, 7 floor, 8 ceil; 5, |a|
+          // on an RK3588, gives a as it is, 3 and 6 are others: the constructor's)
           const uint32_t algo = (ew >> 16) & 0xfu;
-          if (algo == 2u) rk_ew = inP == 0 ? 0x8002c0c0u : 0x0002c0c0u;
-          else if (algo == 4u) rk_ew = inP == 0 ? 0x8004c0c0u : 0x0004c0c0u;
-          else if (algo == 1u) rk_ew = inP == 0 ? 0x8001c0c0u : 0x0001c0c0u;
-          else rk_ew = inP == 0 ? 0x8000c0c0u : 0x0000c0c0u;
+          rk_ew = (inP == 0 ? 0x8000c0c0u : 0x0000c0c0u) | (algo << 16);
         }
       }
       j.rk_ew_cfg = rk_ew;
@@ -1176,6 +1173,16 @@ DpuOp::DpuOp(const Device& dev, const DpuOpDesc& desc, int core) : p_(std::make_
   p.core = core;
   p.mask = coreMaskOf(core, dev);
   if (desc.h <= 0 || desc.w <= 0 || desc.c <= 0) fail("empty shape");
+  if (dev.isRk3576() && desc.operand && (desc.ew_cfg & 0x7u) == 0) {
+    const uint32_t algo = (desc.ew_cfg >> 16) & 0xfu;
+    if (algo == 5 && desc.bs_cfg == 0x53 && desc.bn_cfg == 0x53 && !desc.int8_in && !desc.int8_out) {
+      p.rkAbs = true;
+      p.d.bs_cfg = 0x42, p.d.bs_mul = 0xbc000000u;  // times -1
+      p.d.ew_cfg &= ~0xf0000u;
+    } else if (algo == 3 || algo == 5 || algo == 6 || algo > 8) {
+      fail("RK3576: element-wise operation " + std::to_string(algo) + " has no counterpart there");
+    }
+  }
   if (desc.reduce && desc.h == 1 && desc.w > 0 && desc.c > 0) p.allocRkReduceScratch();
   if (!desc.bn_mul_pc.empty()) {
     if (desc.bn_mul_pc.size() != size_t(desc.c) || desc.int8_in || desc.int8_out || desc.reduce)
