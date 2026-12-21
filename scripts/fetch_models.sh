@@ -445,12 +445,12 @@ REGISTRY=(
   "d1-2b-w8/vision_640_p8.rnpu|hf|ruisv/rcdl-d1|2583f124b3e8ec87dfc46eadcb6cf5e25df67a1684945b0f8beb3f8ba4807194"
   # PaddleOCR-VL-1.8, a document-recognition directory: python -m rcdl.llm.convert --precision w8
   # --source PaddlePaddle/PaddleOCR-VL-1.8, then the vision encoder (rcdl.llm.vision export-pocr
-  # --patches 1024, scripts/rnpu --precision fp16 --sample, attach).
-  "paddleocr-vl-1.8-w8/model.json|hf|ruisv/rcdl-paddleocr-vl|506c64e2d2123b3dfdd0b40fb007a0219e87ff52069cd0baa1f3eb48ba61f672"
+  # --patches 1024, scripts/rnpu --precision fp16 --ksplit-linear 2048 --sample, attach).
+  "paddleocr-vl-1.8-w8/model.json|hf|ruisv/rcdl-paddleocr-vl|d660da60d2fdae887a5879dc2d20500d65b8501379a7ed48a0a58dd4c465de0f"
   "paddleocr-vl-1.8-w8/weights.safetensors|hf|ruisv/rcdl-paddleocr-vl|88e9752794715d0e57ebc105bea7d893dab813c339e7e146fadd245eec987ed4"
   "paddleocr-vl-1.8-w8/tokenizer.json|hf|ruisv/rcdl-paddleocr-vl|c8a215a59183d0d0781adc33bacd3ce6162716f7fd568fb30234a74d69803a7d"
   "paddleocr-vl-1.8-w8/tokenizer_config.json|hf|ruisv/rcdl-paddleocr-vl|60a639c9e6933f4b4f14fa53a57bc15eb3d14ea6909637577582c27975d37c23"
-  "paddleocr-vl-1.8-w8/pocr_vision_1024.rnpu|hf|ruisv/rcdl-paddleocr-vl|29f06064233b08209b576e8cdc8979a42f8ea942673f145c741eb65c24a9caad"
+  "paddleocr-vl-1.8-w8/pocr_vision_1024.rnpu|hf|ruisv/rcdl-paddleocr-vl|bb60ac8e289cf4daaaa46aafbc792fad70abf232785751062ec9a4f9bc6e98a1"
   "paddleocr-vl-1.8-w8/pocr_vision_tables.npz|hf|ruisv/rcdl-paddleocr-vl|5f2fd19a80805b219a7f5defe0e33a65ccbe31053d31131efdb68370ede284cf"
 )
 

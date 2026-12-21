@@ -194,3 +194,105 @@ def test_an_otsl_table_becomes_html_with_its_spans():
                                                              [("<fcel>", "y"), ("<fcel>", "z")]]  # ragged: padded
     assert ocr.otsl_to_html("") == "<table></table>"
     assert set(ocr.PROMPTS) == set(ocr.MAX_NEW_TOKENS) and ocr.PROMPTS["table"] == "Table Recognition:"
+
+
+# ── a whole page: layout elements, reading order, Markdown ──────────────────────────
+def _lab(name):
+    return ocr.LAYOUT_LABELS.index(name)
+
+
+def test_layout_keeps_each_class_past_its_score_and_the_better_of_two_overlapping():
+    dets = [(_lab("text"), 0.45, 0, 0, 100, 50),             # text: past its 0.4
+            (_lab("table"), 0.45, 0, 100, 100, 200),         # table: under its 0.5
+            (_lab("paragraph_title"), 0.35, 0, 300, 100, 320),  # a title: past its 0.3
+            (_lab("text"), 0.9, 0, 400, 100, 500), (_lab("text"), 0.8, 2, 402, 100, 500),  # one element twice
+            (_lab("image"), 0.7, 0, 600, 100, 700), (_lab("chart"), 0.6, 10, 610, 110, 710)]  # two classes: both
+    got = ocr.filter_layout(dets)
+    assert [(b.label, b.score) for b in got] == [("text", 0.9), ("image", 0.7), ("chart", 0.6), ("text", 0.45),
+                                                 ("paragraph_title", 0.35)]
+    assert got[0].box == (0.0, 400.0, 100.0, 500.0)
+
+
+def test_layout_reads_an_element_inside_a_larger_one_with_it():
+    dets = [(_lab("table"), 0.9, 0, 0, 400, 300), (_lab("text"), 0.95, 10, 10, 100, 40),  # a cell's text
+            (_lab("text"), 0.8, 0, 320, 400, 360), (_lab("formula_number"), 0.7, 380, 330, 398, 350)]
+    assert [b.label for b in ocr.filter_layout(dets)] == ["table", "text"]
+
+
+def test_columns_are_read_before_bands():
+    # A title across the page, two columns whose gaps line up (a band cut first would read across them),
+    # then a full-width paragraph.
+    boxes = {"title": (100, 50, 900, 100),
+             "l1": (100, 150, 480, 300), "l2": (100, 320, 480, 500),
+             "r1": (520, 150, 900, 300), "r2": (520, 320, 900, 500),
+             "end": (100, 550, 900, 650)}
+    names = list(boxes)
+    order = ocr.xy_cut([boxes[n] for n in names])
+    assert [names[i] for i in order] == ["title", "l1", "l2", "r1", "r2", "end"]
+
+
+def test_a_figure_across_two_columns_splits_them_into_bands():
+    boxes = {"l1": (100, 100, 480, 300), "r1": (520, 100, 900, 300), "fig": (100, 320, 900, 600),
+             "l2": (100, 620, 480, 800), "r2": (520, 620, 900, 800)}
+    names = list(boxes)
+    assert [names[i] for i in ocr.xy_cut([boxes[n] for n in names])] == ["l1", "r1", "fig", "l2", "r2"]
+
+
+def test_a_slight_overlap_still_counts_as_a_gap():
+    # the left column's last line reaches 4 px past the right column's start (1% of 800 is 8)
+    boxes = [(100, 100, 524, 200), (520, 100, 900, 200), (100, 220, 480, 400), (520, 220, 900, 400)]
+    assert ocr.xy_cut(boxes) == [0, 2, 1, 3]
+    assert ocr.xy_cut([]) == [] and ocr.xy_cut([(0, 0, 1, 1)]) == [0]
+
+
+def test_a_grid_of_pictures_and_captions_is_read_row_by_row():
+    names = ["pic1", "cap1", "pic2", "cap2", "pic3", "cap3", "pic4", "cap4"]
+    boxes = [(100, 100, 300, 300), (320, 100, 600, 300), (650, 100, 850, 300), (870, 100, 1150, 300),
+             (100, 350, 300, 550), (320, 350, 600, 550), (650, 350, 850, 550), (870, 350, 1150, 550)]
+    text = [n.startswith("cap") for n in names]
+    assert [names[i] for i in ocr.xy_cut(boxes, text=text)] == names
+    # every column holding text: column by column
+    assert [names[i] for i in ocr.xy_cut(boxes)] == ["pic1", "pic3", "cap1", "cap3", "pic2", "pic4", "cap2", "cap4"]
+
+
+def test_vertical_writing_reads_right_to_left_page_by_page():
+    # A spread of two pages, each in two bands of three columns (old Chinese), the right page first.
+    B = ocr.Block
+    cols = lambda x0, y0, y1: [(x0 - 120 * k, y0, x0 - 120 * k + 80, y1) for k in range(3)]
+    right = cols(1800, 100, 900) + cols(1800, 1000, 1800)
+    left = cols(800, 100, 900) + cols(800, 1000, 1800)
+    blocks = [B("text", 0.9, box, f"r{k}") for k, box in enumerate(right)] + \
+             [B("text", 0.9, box, f"l{k}") for k, box in enumerate(left)]
+    assert ocr.is_vertical(blocks) and not ocr.is_vertical([B("text", 0.9, (0, 0, 500, 100))] * 4)
+    got = [b.text for b in ocr.reading_order(blocks[::-1])]
+    assert got == [f"r{k}" for k in range(6)] + [f"l{k}" for k in range(6)]
+
+
+def test_page_furniture_goes_around_the_body():
+    B = ocr.Block
+    blocks = [B("footer", 0.9, (100, 950, 500, 980)), B("text", 0.9, (100, 300, 900, 400)),
+              B("number", 0.9, (850, 950, 900, 980)), B("header", 0.9, (600, 10, 900, 40)),
+              B("doc_title", 0.9, (100, 100, 900, 200)), B("header", 0.9, (100, 10, 400, 40))]
+    got = [(b.label, b.box[0]) for b in ocr.reading_order(blocks)]
+    assert got == [("header", 100), ("header", 600), ("doc_title", 100), ("text", 100), ("footer", 100),
+                   ("number", 850)]
+
+
+def test_a_read_page_becomes_markdown():
+    B = ocr.Block
+    blocks = [B("header", 0.9, (0, 0, 100, 10), "Journal of Things"),
+              B("doc_title", 0.9, (0, 20, 500, 60), "On  Things"),
+              B("paragraph_title", 0.9, (0, 70, 500, 90), "1 Introduction"),
+              B("text", 0.9, (0, 100, 500, 200), "Some text."),
+              B("formula", 0.9, (50, 210, 400, 250), "$$E = mc^2$$"),
+              B("formula_number", 0.9, (450, 215, 490, 245), "(1)"),
+              B("image", 0.9, (0, 260, 500, 400)),
+              B("table", 0.9, (0, 410, 500, 500), "<fcel>a<fcel>b<nl>"),
+              B("number", 0.9, (240, 990, 260, 1000), "7")]
+    assert ocr.to_markdown(blocks) == ("# On Things\n\n## 1 Introduction\n\nSome text.\n\n$$\nE = mc^2 \\tag{1}\n$$\n\n"
+                                       "<table><tr><td>a</td><td>b</td></tr></table>")
+    # a formula number with no formula level with it stays text; a formula already in \[ \] loses them
+    alone = [B("formula", 0.9, (0, 0, 100, 20), "\\[x\\]"), B("formula_number", 0.9, (0, 100, 50, 120), "(2)")]
+    assert ocr.to_markdown(alone) == "$$\nx\n$$\n\n(2)"
+    assert ocr.task_of("table") == "table" and ocr.task_of("image") is None and ocr.task_of("doc_title") == "ocr"
+    assert len(ocr.LAYOUT_LABELS) == 20 and set(ocr.FURNITURE) <= set(ocr.LAYOUT_LABELS)

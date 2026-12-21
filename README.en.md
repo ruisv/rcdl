@@ -207,7 +207,7 @@ video pipelines.
 | Voice commands | `rcdl.CommandMatcher` | pinyin edit distance, CPU only |
 | Speech synthesis | `rcdl.TextToSpeech` | Matcha-TTS zh-en + Vocos |
 | Language model chat (streaming, multi-turn, images, tool calls, thinking) | `rcdl.llm.load()` | Qwen3.5-0.8B W8 and Qwen3.5-2B W8 (converted, ready to download; the 2B for tools and agents, text only; or convert them yourself, W8 or fp16; own stack only, [guide](docs/LLM.md)) |
-| Document recognition (text, tables, formulas, charts; one layout element at a time) | `rcdl.llm.load()` · `rcdl.llm.ocr` | PaddleOCR-VL-1.8 W8 (its vision encoder and decoder on the NPU; converted, ready to download; or convert it yourself, W8 or fp16; own stack only, [guide](docs/LLM.md#document-recognition-paddleocr-vl)) |
+| Document recognition (whole pages or single layout elements: text, tables, formulas) | `rcdl.llm.load()` · `rcdl.llm.ocr` | PaddleOCR-VL-1.8 W8 (its vision encoder and decoder on the NPU; whole pages through PP-DocLayout_plus-L, in reading order, as Markdown; converted, ready to download; or convert it yourself, W8 or fp16; own stack only, [guide](docs/LLM.md#document-recognition-paddleocr-vl)) |
 
 Every model runs on RCDL's own NPU stack; those marked "own stack only" have an
 `.rnpu` build and no `.rknn`. Every task is an engine-free pure decoder, a numpy

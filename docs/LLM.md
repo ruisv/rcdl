@@ -1103,6 +1103,8 @@ RCDL runs **PaddleOCR-VL-1.8**'s 0.9B recognizer, the model at the heart of Padd
 parser. It reads one element of a page at a time, given as an image crop: a block of text, a
 table, a formula, a chart or a seal, with the task as the prompt. Both halves run on the NPU: the
 vision encoder (SigLIP-400M, in float16) and the ERNIE-4.5-0.3B decoder (`w8` or `fp16`).
+`ocr.DocParser` reads [whole pages](#whole-pages): it finds their elements with a layout model,
+reads them in reading order and joins them as Markdown.
 
 ```python
 import rcdl.llm
@@ -1122,9 +1124,8 @@ print(read("equation.png", "formula"))   # LaTeX
 
 - **The tasks** (`ocr.PROMPTS`): `OCR:` (text), `Table Recognition:`, `Formula Recognition:`,
   `Chart Recognition:`, `Spotting:` (text with its position on the image) and `Seal Recognition:`.
-- **One element per call, not a whole page.** Cut the page into its elements first, with a layout
-  detector such as PP-DocLayout, which RCDL also runs ([API.md](API.md)). Each `chat` call is a
-  conversation of its own.
+- **One element per call.** For a whole page, see [Whole pages](#whole-pages). Each `chat` call is
+  a conversation of its own.
 - **Tables** come back in OTSL, a tag per cell: `<fcel>` opens a cell with text, `<ecel>` an empty
   one, `<lcel>` / `<ucel>` / `<xcel>` continue the cell to the left / above / both, and `<nl>`
   ends a row. `ocr.otsl_to_html` turns that into an HTML table with `colspan` and `rowspan`.
@@ -1138,12 +1139,12 @@ print(read("equation.png", "formula"))   # LaTeX
   A larger crop is scaled down. On our evaluation this budget costs nothing against the ground
   truth (see its accuracy below). An image takes 144 to 256 tokens of the context.
 - **Loading:** `load` takes about 4 s and 0.6 GB of memory. The first image also loads the vision
-  encoder: about 8 s more, and 3 GB.
+  encoder: about 6 s more, and 1.5 GB.
 - **The server** (`python -m rcdl.llm.serve paddleocr-vl-1.8-w8`) takes images as data: URLs, as
   for the other models. There are no tools and no thinking.
 
 **A ready-made `w8` model** is on Hugging Face, in `ruisv/rcdl-paddleocr-vl`, with the 1,024-patch
-encoder (1.40 GB). It needs RCDL newer than 0.10.1, and about 4 GB of free memory.
+encoder (1.40 GB). It needs RCDL 0.11.0 or newer, and about 2.5 GB of free memory.
 
 ```bash
 hf download ruisv/rcdl-paddleocr-vl --include "paddleocr-vl-1.8-w8/*" --local-dir .
@@ -1162,7 +1163,7 @@ python -m rcdl.llm.convert PaddleOCR-VL-1.8 paddleocr-vl-1.8-w8 --precision w8 \
     --source PaddlePaddle/PaddleOCR-VL-1.8
 python -m rcdl.llm.vision export-pocr PaddleOCR-VL-1.8 out/ --image crop.png --patches 1024
 PYTHONPATH=scripts python -m rnpu out/pocr_vision_1024.onnx out/pocr_vision_1024.rnpu \
-    --precision fp16 --sample out/pocr_vision_1024_sample.npz
+    --precision fp16 --ksplit-linear 2048 --sample out/pocr_vision_1024_sample.npz
 python -m rcdl.llm.vision attach paddleocr-vl-1.8-w8 out/pocr_vision_1024.rnpu
 ```
 
@@ -1172,9 +1173,15 @@ python -m rcdl.llm.vision attach paddleocr-vl-1.8-w8 out/pocr_vision_1024.rnpu
   0.99999997 in float32.
 - **`--image`:** a document crop, such as a paragraph or a table. The compiler sets the float16
   ranges from what it makes inside the encoder.
+- **`--ksplit-linear 2048`:** the encoder's widest layers (each MLP's 4,304 → 1,152, and two of
+  the projector's, from 4,608) run in slices of their inputs, each adding the one before, which
+  takes the encoder from 3.2 s to 2.0 s an image. The partial sums are rounded to float16 between
+  slices: the replies stay as accurate (see the table below), but a few more of them differ from
+  float32's. Without the option the encoder is the slower one, bit for bit as before.
+  [NPU_COMPILER.md](NPU_COMPILER.md#fp16-options) explains it.
 - **A larger budget:** export and attach `--patches 2048` as well (401,408 pixels). An image runs
   on the smallest encoder that takes it, and `attach --max-pixels` sets the budget. Each encoder is
-  0.92 GB and loads when an image first needs it; the 2048 one takes 8.4 s an image. A 4096-patch
+  0.92 GB and loads when an image first needs it; the 2048 one takes 5.3 s an image. A 4096-patch
   encoder compiles but does not load: it needs more than the 4,095 NPU tasks a job can hold.
 
 ### Accuracy
@@ -1184,10 +1191,10 @@ On 145 layout elements cut from OmniDocBench pages (80 text blocks, 40 formulas,
 
 | | `w8` | `fp16` | float32 |
 |---|---:|---:|---:|
-| text: NED against the ground truth (lower is better) | 0.0537 | 0.0535 | 0.0536 |
-| formulas: NED against the ground truth | 0.1785 | 0.1784 | 0.1784 |
-| tables (101): TEDS against the ground truth (1 is a perfect table) | 0.9758 | 0.9767 | 0.9769 |
-| replies identical to float32's (text / formulas / tables) | 98.8% / 95.0% / 89.1% | 98.8% / 100% / 90.1% | |
+| text: NED against the ground truth (lower is better) | 0.0524 | 0.0536 | 0.0536 |
+| formulas: NED against the ground truth | 0.1758 | 0.1784 | 0.1784 |
+| tables (101): TEDS against the ground truth (1 is a perfect table) | 0.9750 | 0.9769 | 0.9769 |
+| replies identical to float32's (text / formulas / tables) | 96.3% / 95.0% / 86.1% | 97.5% / 100% / 91.1% | |
 
 - **The measures:** NED is the edit distance divided by the longer text's length, after the
   whitespace is normalised (and a formula's `$` or `\[ \]` wrapper removed). TEDS compares the
@@ -1196,7 +1203,11 @@ On 145 layout elements cut from OmniDocBench pages (80 text blocks, 40 formulas,
   On these elements the smaller budget loses nothing measurable, although 43% of the tables come
   out differently.
 - **The vision encoder:** its rows have a mean cosine of 0.9998 with float32's over the 145 crops.
-  The worst crop's is 0.994, from low-detail patches that float16 reads about as badly on a GPU.
+  The worst crop's is 0.993, from low-detail patches that float16 reads about as badly on a GPU.
+- **The encoder's slices** (`--ksplit-linear`): compiled without them, the encoder gave `w8`
+  0.0537, 0.1785 and 0.9758 (98.8% / 95.0% / 89.1% identical) and `fp16` 0.0535, 0.1784 and
+  0.9767 (98.8% / 100% / 90.1%). Against the ground truth that is the same; a few more replies
+  differ from float32's.
 
 ### Speed
 
@@ -1204,21 +1215,76 @@ On the RK3588S at pinned clocks (the default governors give the same: the NPU se
 
 | | RCDL | llama.cpp (4 big cores) |
 |---|---:|---:|
-| encoding an image | 3.2 s (1,024 patches) | 23 to 44 s (the crop's own size, f16 projector) |
-| first token of a reply | 3.4 to 3.5 s | about 24 to 45 s (the encoding, then the prompt) |
-| generating, tokens/s | `w8`: 48 to 54; `fp16`: 30 to 34 | Q8_0: 60 |
+| encoding an image | 2.0 s (1,024 patches) | 23 to 44 s (the crop's own size, f16 projector) |
+| first token of a reply | 2.2 to 2.3 s | about 24 to 45 s (the encoding, then the prompt) |
+| generating, tokens/s | `w8`: 49 to 54; `fp16`: 30 to 34 | Q8_0: 60 |
 
 - **The encoder takes the same time for every image:** it always runs at its 1,024 patches,
-  padding included. That is most of a short reply's time: a line of text takes about 3.7 s, a
-  1,000-token table about 22 s.
-- **Where the encoder's time goes:** its matrix products on the NPU in float16 (2.7 of its 3.1 s on
-  the board); the CPU's part (the rotary embedding, the hand-offs) is about a tenth.
+  padding included. That is most of a short reply's time: a line of text takes about 2.4 s, a
+  1,000-token table about 21 s.
+- **Where the encoder's time goes:** its matrix products on the NPU in float16 (1.6 of its 2.0 s);
+  the CPU's part (the rotary embedding, the hand-offs) is about a fifth.
 - **llama.cpp generates a little faster** on this small decoder, with four CPU cores busy; RCDL
-  leaves the CPU nearly idle and reads the image 7 to 14 times as fast.
+  leaves the CPU nearly idle and reads the image 11 to 22 times as fast.
+
+### Whole pages
+
+`ocr.DocParser` reads a whole page. PP-DocLayout_plus-L, which RCDL runs on the NPU too
+([API.md](API.md)), finds the page's elements; an XY cut puts them in reading order; each is read
+with the prompt its class needs, and the results are joined as Markdown.
+
+```python
+from rcdl.llm import ocr
+
+parser = ocr.DocParser(m, "models/pp_doclayout_plus_l_800_fp16.rnpu")
+page = parser.parse("page.png")
+print(page.markdown)
+for b in page.blocks:          # every element, in reading order
+    print(b.label, b.score, b.box, b.text[:40])
+```
+
+- **The layout model** is in `ruisv/rcdl-pp-doc` (`scripts/fetch_models.sh
+  pp_doclayout_plus_l_800_fp16.rnpu`). It takes about 0.6 s a page. Its 20 classes are in
+  `ocr.LAYOUT_LABELS`. Each class needs its own score (`ocr.LAYOUT_THRESHOLDS`, PP-StructureV3's
+  values). Of two boxes that overlap, the better one stays, and an element inside a larger one is
+  read with it.
+- **Reading order** (`ocr.xy_cut`): columns of text left to right, then bands top to bottom.
+  Two columns whose gaps happen to line up are still read column by column, and a grid of pictures
+  and captions row by row. A page in vertical writing (old Chinese books) is read right to left,
+  page by page in a spread. Headers come first; footers and page numbers come last.
+- **What is read with which prompt** (`ocr.task_of`): tables with `Table Recognition:`, formulas
+  with `Formula Recognition:`, everything else with `OCR:`. Images are kept as boxes. So are charts
+  and seals, unless you pass `parse(page, unread=())`: PaddleOCR-VL's own pipeline leaves them
+  unread too. Page furniture (headers, footers, page numbers, notes in the margin) is read only
+  with `read_furniture=True`, and stays out of the Markdown.
+- **The Markdown:** `#` for the document's title and `##` for section titles. Formulas go
+  between `$$`, and a formula number beside a formula becomes its `\tag`. Tables are HTML.
+- **Speed:** a page takes as long as its elements: about 2.3 s each for the encoder and the
+  prompt, plus the reply. On 50 pages of OmniDocBench (below), a page held 16 elements on average
+  and took 60 s (median 49 s; a full newspaper page up to 4 minutes).
+
+**Accuracy** on 50 pages of OmniDocBench v1.6, five from each of its ten sources (books, papers,
+slides, exam papers, newspapers, magazines, notes, reports, textbooks, old Chinese books), scored
+with OmniDocBench's own end-to-end evaluation (`quick_match`; lower is better except for TEDS):
+
+| | `w8` |
+|---|---:|
+| text: edit distance | 0.071 |
+| formulas: edit distance | 0.053 |
+| tables: TEDS | 0.864 |
+| reading order: edit distance | 0.191 |
+
+The text was worst on the magazines (0.26) and the old Chinese books (0.20), the reading order on
+the magazines (0.39), the old Chinese books (0.33) and the reports (0.31); on books, papers and
+exam papers both were 0.02 to 0.12. The pages are a small sample, picked with a fixed seed: the
+numbers say how the pipeline does, not where it would rank on the full benchmark.
 
 ### Limits
 
-- One element at a time: no layout analysis, no reading order, no assembly into Markdown.
+- Whole pages go through PP-DocLayout_plus-L and an XY cut, not through PaddleOCR-VL-1.8's own
+  layout model (PP-DocLayoutV4, which learns the reading order, gives four-cornered boxes and
+  straightens photographed pages). RCDL does not run that model. Its reading order is better on
+  complex layouts, and its OmniDocBench scores are not ours.
 - `w8` and `fp16` (Hugging Face has the `w8`); the vision encoder in float16 only.
 - The licence: Apache-2.0, as PaddleOCR-VL-1.8's model card states (its repository has no LICENSE
   file of its own).

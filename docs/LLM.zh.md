@@ -950,7 +950,8 @@ d1-2B，一次决策（状态与它的问题一次前向）：
 
 RCDL 能运行 **PaddleOCR-VL-1.8** 的 0.9B 识别模型，它是 PaddleOCR 文档解析的核心。它一次读页面上的一个元素：一段文字、一张表、
 一个公式、一张图表或一个印章，以图像切片给它，任务就是 prompt。两部分都在 NPU 上：视觉编码器（SigLIP-400M，float16）与
-ERNIE-4.5-0.3B 解码器（`w8` 或 `fp16`）。
+ERNIE-4.5-0.3B 解码器（`w8` 或 `fp16`）。`ocr.DocParser` 能读[整页](#整页)：用版面模型找出页面上的元素，按阅读顺序逐个读，
+再拼成 Markdown。
 
 ```python
 import rcdl.llm
@@ -970,8 +971,7 @@ print(read("equation.png", "formula"))   # LaTeX
 
 - **任务**（`ocr.PROMPTS`）：`OCR:`（文字）、`Table Recognition:`、`Formula Recognition:`、`Chart Recognition:`、`Spotting:`（文字及其在图上的
   位置）、`Seal Recognition:`。
-- **一次一个元素，不是整页。**先把页面切成元素，可以用版面检测，比如 RCDL 也能运行的 PP-DocLayout（[API.md](API.md)）。每次 `chat`
-  都是一段独立的对话。
+- **一次一个元素。**整页见[整页](#整页)。每次 `chat` 都是一段独立的对话。
 - **表格**以 OTSL 返回，每个格子一个标签：`<fcel>` 开始一个有文字的格，`<ecel>` 是空格，`<lcel>` / `<ucel>` / `<xcel>` 延续左边 / 上面 /
   两边的格，`<nl>` 结束一行。`ocr.otsl_to_html` 把它转成带 `colspan`、`rowspan` 的 HTML 表格。
 - **公式**以 LaTeX 返回，通常包在 `\[ ... \]` 里。
@@ -980,11 +980,11 @@ print(read("equation.png", "formula"))   # LaTeX
   级）；我们 145 个元素的回复两个版本下完全一样。
 - **最多 200,704 像素**（1,024 个 14 × 14 的 patch；处理器自己的上限是 1,003,520）。更大的切片会缩小。在我们的评测里，这个上限对
   真值没有可测的损失（见下面的精度）。一张图占 144 到 256 个 token 的上下文。
-- **加载：**`load` 约 4 s，占 0.6 GB 内存。第一张图还要加载视觉编码器：再多约 8 s 和 3 GB。
+- **加载：**`load` 约 4 s，占 0.6 GB 内存。第一张图还要加载视觉编码器：再多约 6 s 和 1.5 GB。
 - **服务**（`python -m rcdl.llm.serve paddleocr-vl-1.8-w8`）和其它模型一样以 data: URL 接收图像。没有工具调用，也没有思考模式。
 
-**转换好的 `w8` 模型**在 Hugging Face 的 `ruisv/rcdl-paddleocr-vl` 里，带 1,024 patch 一档的编码器（1.40 GB）。需要比 0.10.1
-更新的 RCDL，以及约 4 GB 空闲内存。
+**转换好的 `w8` 模型**在 Hugging Face 的 `ruisv/rcdl-paddleocr-vl` 里，带 1,024 patch 一档的编码器（1.40 GB）。需要 RCDL 0.11.0
+或更新版本，以及约 2.5 GB 空闲内存。
 
 ```bash
 hf download ruisv/rcdl-paddleocr-vl --include "paddleocr-vl-1.8-w8/*" --local-dir .
@@ -1001,7 +1001,7 @@ python -m rcdl.llm.convert PaddleOCR-VL-1.8 paddleocr-vl-1.8-w8 --precision w8 \
     --source PaddlePaddle/PaddleOCR-VL-1.8
 python -m rcdl.llm.vision export-pocr PaddleOCR-VL-1.8 out/ --image crop.png --patches 1024
 PYTHONPATH=scripts python -m rnpu out/pocr_vision_1024.onnx out/pocr_vision_1024.rnpu \
-    --precision fp16 --sample out/pocr_vision_1024_sample.npz
+    --precision fp16 --ksplit-linear 2048 --sample out/pocr_vision_1024_sample.npz
 python -m rcdl.llm.vision attach paddleocr-vl-1.8-w8 out/pocr_vision_1024.rnpu
 ```
 
@@ -1009,8 +1009,12 @@ python -m rcdl.llm.vision attach paddleocr-vl-1.8-w8 out/pocr_vision_1024.rnpu
 - **`export-pocr`** 需要 torch，不需要 transformers：它是我们自己写的视觉塔与投影，直接读 checkpoint 的权重；在 float32 下输出的行与原
   模型的余弦为 0.99999997。
 - **`--image`：**一张文档切片，比如一段文字或一张表。编译器按它在编码器里产生的数值设定 float16 的范围。
+- **`--ksplit-linear 2048`：**编码器里最宽的几层（每层 MLP 的 4,304 → 1,152，以及投影里两层从 4,608 出发的）按输入切成几段计算，
+  后一段加上前一段的结果，编码器每张图从 3.2 s 降到 2.0 s。各段之间的部分和舍入到 float16：回复的精度不变（见下面的表），只是与
+  float32 完全相同的回复少了几个。不加这个选项时编码器就是原来较慢的那个，逐位不变。说明见
+  [NPU_COMPILER.zh.md](NPU_COMPILER.zh.md#fp16-选项)。
 - **更大的预算：**再导出并挂上 `--patches 2048`（401,408 像素）。一张图用放得下它的最小一档，`attach --max-pixels` 设定预算。每档
-  编码器 0.92 GB，第一次有图用到时才加载；2048 档每张图 8.4 s。4096 档能编译但加载不了：它要的 NPU 任务超过一个作业能放的 4,095
+  编码器 0.92 GB，第一次有图用到时才加载；2048 档每张图 5.3 s。4096 档能编译但加载不了：它要的 NPU 任务超过一个作业能放的 4,095
   个。
 
 ### 精度
@@ -1020,17 +1024,19 @@ python -m rcdl.llm.vision attach paddleocr-vl-1.8-w8 out/pocr_vision_1024.rnpu
 
 | | `w8` | `fp16` | float32 |
 |---|---:|---:|---:|
-| 文字：对真值的 NED（越低越好） | 0.0537 | 0.0535 | 0.0536 |
-| 公式：对真值的 NED | 0.1785 | 0.1784 | 0.1784 |
-| 表格（101 张）：对真值的 TEDS（1 为完全正确） | 0.9758 | 0.9767 | 0.9769 |
-| 回复与 float32 完全相同（文字 / 公式 / 表格） | 98.8% / 95.0% / 89.1% | 98.8% / 100% / 90.1% | |
+| 文字：对真值的 NED（越低越好） | 0.0524 | 0.0536 | 0.0536 |
+| 公式：对真值的 NED | 0.1758 | 0.1784 | 0.1784 |
+| 表格（101 张）：对真值的 TEDS（1 为完全正确） | 0.9750 | 0.9769 | 0.9769 |
+| 回复与 float32 完全相同（文字 / 公式 / 表格） | 96.3% / 95.0% / 86.1% | 97.5% / 100% / 91.1% | |
 
 - **指标：**NED 是编辑距离除以较长文本的长度，先规整空白（公式还去掉 `$` 或 `\[ \]` 外壳）。TEDS 把两张表的 HTML 当作树比较，包括
   格子和格子里的文字。
 - **预算：**float32 用处理器自己的 1,003,520 像素时是 0.0537、0.1813 和 0.9754。在这些元素上，较小的预算没有可测的损失，尽管有 43%
   的表格输出不同。
-- **视觉编码器：**145 张切片上，它的行与 float32 的平均余弦为 0.9998。最差的一张是 0.994，来自细节很少的 patch，GPU 上的 float16
+- **视觉编码器：**145 张切片上，它的行与 float32 的平均余弦为 0.9998。最差的一张是 0.993，来自细节很少的 patch，GPU 上的 float16
   读它们也差不多一样差。
+- **编码器的分段**（`--ksplit-linear`）：不分段编译时，`w8` 是 0.0537、0.1785、0.9758（完全相同 98.8% / 95.0% / 89.1%），`fp16` 是
+  0.0535、0.1784、0.9767（98.8% / 100% / 90.1%）。对真值来说一样；只是与 float32 不同的回复多了几个。
 
 ### 速度
 
@@ -1038,18 +1044,59 @@ RK3588S，固定频率（默认调频下一样：快慢由 NPU 决定）：
 
 | | RCDL | llama.cpp（4 个大核） |
 |---|---:|---:|
-| 编码一张图 | 3.2 s（1,024 个 patch） | 23 到 44 s（按切片自己的大小，f16 投影） |
-| 回复的首 token | 3.4 到 3.5 s | 约 24 到 45 s（编码，再加 prompt） |
-| 生成，token/s | `w8`：48 到 54；`fp16`：30 到 34 | Q8_0：60 |
+| 编码一张图 | 2.0 s（1,024 个 patch） | 23 到 44 s（按切片自己的大小，f16 投影） |
+| 回复的首 token | 2.2 到 2.3 s | 约 24 到 45 s（编码，再加 prompt） |
+| 生成，token/s | `w8`：49 到 54；`fp16`：30 到 34 | Q8_0：60 |
 
-- **每张图的编码时间都一样：**编码器总是按 1,024 个 patch 算，补齐的也算在内。短回复的时间大多花在这里：一行文字约 3.7 s，
-  1,000 个 token 的表格约 22 s。
-- **编码器的时间花在哪里：**NPU 上 float16 的矩阵乘（板上 3.1 s 中的 2.7 s）；CPU 的部分（旋转位置编码、交接）约占十分之一。
-- **在这个小解码器上 llama.cpp 生成得略快**，但要占满四个 CPU 大核；RCDL 的 CPU 几乎空闲，看图快 7 到 14 倍。
+- **每张图的编码时间都一样：**编码器总是按 1,024 个 patch 算，补齐的也算在内。短回复的时间大多花在这里：一行文字约 2.4 s，
+  1,000 个 token 的表格约 21 s。
+- **编码器的时间花在哪里：**NPU 上 float16 的矩阵乘（2.0 s 中的 1.6 s）；CPU 的部分（旋转位置编码、交接）约占五分之一。
+- **在这个小解码器上 llama.cpp 生成得略快**，但要占满四个 CPU 大核；RCDL 的 CPU 几乎空闲，看图快 11 到 22 倍。
+
+### 整页
+
+`ocr.DocParser` 读整页。RCDL 同样在 NPU 上运行的 PP-DocLayout_plus-L（[API.md](API.md)）找出页面上的元素，XY cut 排出阅读
+顺序，每个元素用它的类别对应的 prompt 读，结果拼成 Markdown。
+
+```python
+from rcdl.llm import ocr
+
+parser = ocr.DocParser(m, "models/pp_doclayout_plus_l_800_fp16.rnpu")
+page = parser.parse("page.png")
+print(page.markdown)
+for b in page.blocks:          # 每个元素，按阅读顺序
+    print(b.label, b.score, b.box, b.text[:40])
+```
+
+- **版面模型**在 `ruisv/rcdl-pp-doc` 里（`scripts/fetch_models.sh pp_doclayout_plus_l_800_fp16.rnpu`），每页约 0.6 s。它的 20 个
+  类别在 `ocr.LAYOUT_LABELS`。每个类别有自己的分数门限（`ocr.LAYOUT_THRESHOLDS`，即 PP-StructureV3 的取值）。两个框重叠时留下
+  较好的那个；落在更大元素里面的元素随大元素一起读。
+- **阅读顺序**（`ocr.xy_cut`）：文字栏从左到右，再按横带从上到下。两栏的空隙碰巧对齐时仍按栏读，图片与说明排成的网格按行读。
+  竖排的页面（古籍）从右往左读，两页并排时一页一页读。页眉排最前，页脚与页码排最后。
+- **用什么 prompt 读**（`ocr.task_of`）：表格用 `Table Recognition:`，公式用 `Formula Recognition:`，其余用 `OCR:`。图片只留框。
+  图表与印章也一样，除非传 `parse(page, unread=())`：PaddleOCR-VL 自己的流水线默认也不读它们。页面附属的内容（页眉、页脚、页码、
+  页边的注释）只在 `read_furniture=True` 时才读，也不进 Markdown。
+- **Markdown：**文档标题用 `#`，章节标题用 `##`。公式放在 `$$` 之间，公式旁边的编号成为它的 `\tag`。表格是 HTML。
+- **速度：**一页花的时间取决于它有多少个元素：每个元素的编码器与 prompt 约 2.3 s，再加上回复。下面 OmniDocBench 的 50 页上，
+  平均每页 16 个元素、60 s（中位数 49 s；一整版报纸最多 4 分钟）。
+
+**精度**：OmniDocBench v1.6 的 50 页，十种来源（书、论文、幻灯片、试卷、报纸、杂志、笔记、研报、教材、古籍）各 5 页，用 OmniDocBench
+自己的端到端评测（`quick_match`；除 TEDS 外越低越好）：
+
+| | `w8` |
+|---|---:|
+| 文字：编辑距离 | 0.071 |
+| 公式：编辑距离 | 0.053 |
+| 表格：TEDS | 0.864 |
+| 阅读顺序：编辑距离 | 0.191 |
+
+文字在杂志（0.26）和古籍（0.20）上最差；阅读顺序在杂志（0.39）、古籍（0.33）和研报（0.31）上最差；书、论文和试卷上两项都在
+0.02 到 0.12 之间。这些页是用固定随机种子抽的小样本：数字说明这条流水线做得怎样，不代表它在完整基准上的排名。
 
 ### 限制
 
-- 一次一个元素：不做版面分析、阅读顺序，也不拼成 Markdown。
+- 整页走的是 PP-DocLayout_plus-L 和 XY cut，不是 PaddleOCR-VL-1.8 自己的版面模型 PP-DocLayoutV4（它学出阅读顺序，给出四个角的框，
+  还能把拍歪的页面拉正）。RCDL 不运行那个模型。它在复杂版面上的阅读顺序更好，它的 OmniDocBench 分数也不是我们的。
 - `w8` 与 `fp16`（Hugging Face 上是 `w8`）；视觉编码器只有 float16。
 - 许可证：Apache-2.0，依据 PaddleOCR-VL-1.8 模型卡的声明（它的仓库里没有单独的 LICENSE 文件）。
 

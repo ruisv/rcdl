@@ -1,5 +1,6 @@
 """rcdl.llm on the board with PaddleOCR-VL: python -m rcdl.llm.convert of PaddlePaddle/PaddleOCR-VL-1.8, its
-vision tower attached (python -m rcdl.llm.vision export-pocr, the NPU compiler, attach).
+vision tower attached (python -m rcdl.llm.vision export-pocr, the NPU compiler, attach), and a whole page
+through rcdl.llm.ocr.DocParser (PP-DocLayout_plus-L in RCDL_MODELS, data/images/doc_page.jpg).
 
 Needs the model directory in RCDL_LLM_POCR; skips without it. The images are drawn here (a line of text, a
 small table), so the expected replies are known without a reference run. RCDL_LLM_POCR_REF (optional) holds
@@ -14,6 +15,9 @@ import pytest
 
 MODEL = os.environ.get("RCDL_LLM_POCR", "")
 REF = os.environ.get("RCDL_LLM_POCR_REF", "")
+_REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+LAYOUT = os.path.join(os.environ.get("RCDL_MODELS", os.path.join(_REPO, "models")), "pp_doclayout_plus_l_800_fp16.rnpu")
+PAGE = os.path.join(_REPO, "data", "images", "doc_page.jpg")
 
 
 @pytest.fixture(scope="module")
@@ -116,3 +120,24 @@ def test_replies_match_hugging_face_float32(pocr):
     base = os.path.dirname(os.path.abspath(REF))
     same = sum(_ask(pocr, os.path.join(base, r["image"]), r["task"]) == r["text"] for r in ref)
     assert same >= len(ref) - len(ref) // 8, f"{same} of {len(ref)} replies match"
+
+
+def test_a_page_becomes_markdown_in_reading_order(pocr):
+    """data/images/doc_page.jpg: a header, a title, three numbered sections, an image and its caption, a
+    numbered formula, a page number."""
+    if not os.path.exists(LAYOUT):
+        pytest.skip("PP-DocLayout_plus-L build missing (RCDL_MODELS)")
+    from rcdl.llm import ocr
+    page = ocr.DocParser(pocr, LAYOUT).parse(PAGE)
+    md = page.markdown
+    print(md)
+    titles = [line.lstrip("# ") for line in md.splitlines() if line.startswith("#")]
+    assert titles == ["Was System Accuracy The Section", "2. The Lower Where", "3. Figure Table Over",
+                      "4. Datasets Result Value"]
+    assert md.split("\n", 1)[0] in ("# Was System Accuracy The Section", "## Was System Accuracy The Section")
+    assert "Journal of Embedded Vision" not in md  # (the header: page furniture, not read)
+    assert md.index("Figure 1:") < md.index("3. Figure Table Over") < md.index("$$") < md.index("4. Datasets")
+    assert md.count("$$") == 2
+    labels = [b.label for b in page.blocks]
+    assert labels[0] == "header" and "image" in labels and labels[-1] in ocr.FURNITURE
+    assert page.timing["elements"] == sum(1 for b in page.blocks if b.text)
