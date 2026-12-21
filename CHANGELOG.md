@@ -4,7 +4,7 @@
 
 RCDL 的所有重要变更都记录在这里。格式遵循 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/spec/v2.0.0.html)。
 
-## [Unreleased]
+## [0.11.0] - 2026-12-21
 
 ### 新增
 - **文档识别：PaddleOCR-VL-1.8，视觉编码器与解码器都在 NPU 上。**PaddleOCR 文档解析里的 0.9B 识别模型：一次读页面上的一个元素（一段文字、一张表、一个公式、一张图表、一个印章），任务就是 prompt（`OCR:`、`Table Recognition:` 等，见 `rcdl.llm.ocr.PROMPTS`）。`rcdl.llm.convert` 认它的 checkpoint：ERNIE-4.5-0.3B 解码器走稠密模型的引擎，引擎新增三个开关（不与嵌入共用的词表头、没有 q/k norm 的注意力、连续分段的三维 RoPE），其它模型的结果与转换产物逐位不变。视觉编码器（SigLIP-400M 与投影）由 `python -m rcdl.llm.vision export-pocr`（只要 torch）→ NPU 编译器（fp16，`--ksplit-linear 2048`）→ `attach` 做成。图像按模型自己的处理器缩放（PaddleOCR 的 smart_resize 与 Pillow 的 bicubic；Pillow 版本相同时 pixel_values 与 HF 逐位相同），默认最多 200,704 像素。`rcdl.llm.ocr.otsl_to_html` 把表格的 OTSL 输出转成 HTML。在 OmniDocBench 页面切出的 145 个元素与另外 76 张表上（对 HF float32，同一像素上限）：`w8` 的文字 NED 0.0524（float32 0.0536）、公式 0.1758（0.1784）、表格 TEDS 0.9750（0.9769），回复与 float32 完全相同的有文字 96.3%、公式 95.0%、表格 86.1%。RK3588S 固定频率：视觉编码器每张图 2.0 s（同板 llama.cpp 用 CPU 要 23–44 s），回复的首 token 2.2–2.3 s，`w8` 每秒生成 49–54 个 token。转换好的 `w8` 模型（带 1,024 patch 一档的编码器）在 Hugging Face 的 `ruisv/rcdl-paddleocr-vl`（1.40 GB）。见 `docs/LLM.zh.md` 的“文档识别”。
