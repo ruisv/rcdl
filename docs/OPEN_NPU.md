@@ -29,6 +29,7 @@ relies on, and how to extend the backend. The guides above go into each part
 in full.
 
 - [Status and scope](#status-and-scope)
+- [RK3576](#rk3576)
 - [Architecture](#architecture)
 - [Compiling a model](#compiling-a-model)
 - [Quantization](#quantization)
@@ -46,9 +47,11 @@ in full.
 - **SoC:** RK3588 / RK3588S, through the rknpu DRM driver of the vendor BSP
   kernels (rknpu 0.9.8: the vendor's own build or `kernel/rknpu-rcdl`),
   verified on two boards and two kernels (6.1.118, 6.1.141). One core or all
-  three. RK3576 and RK356x: not supported; opening a model there fails with a
-  message that names the chip. Mainline kernels (the `rocket`
-  driver): not supported.
+  three. RK3576: through the same driver, verified on one board (kernel
+  6.1.141), one core or both; it runs the same `.rnpu` files
+  ([RK3576](#rk3576)). RK356x: not supported; opening a model there fails with
+  a message that names the chip. Mainline kernels (the `rocket` driver): not
+  supported.
 - **Building:** RCDL builds and runs `.rnpu` models without Rockchip's
   `rknn_api.h` (`RCDL_WITH_RKNN` off); the header is needed only for the
   `.rknn` path through librknnrt.
@@ -71,6 +74,41 @@ in full.
   - SigLIP (fp16) takes 0.14 s on one core and 0.095 s on three, against
     1.5 s with its LayerNorms, GELUs and MLP outputs on the CPU (librknnrt's
     build: 0.18 s and 0.12 s).
+
+## RK3576
+
+An RK3576 runs the same `.rnpu` files as an RK3588: nothing is compiled again, and
+the files on Hugging Face work on both. The runtime reads the chip from the device
+tree and writes the registers that NPU has.
+
+- **Cores:** two (`NpuCore.CORE_0`, `CORE_1`), or both on one model (`NpuCore.ALL`).
+  `AUTO` spreads engines over the two.
+- **Results:** checked on one board (kernel 6.1.141, rknpu 0.9.8) with 80 compiled
+  models, on one core and on both. Every run of a model gives the same output. In 75
+  of them each NPU convolution, addition, pool and upsampling was also recomputed in
+  floating point from its own input (21,957 operators): the RK3576 comes as close as
+  the RK3588 does. The two chips' outputs are not always the same to the bit: their
+  int8 stages can round differently in the last place.
+- **Speed**, the median time of a run with the NPU at 950 MHz, DDR at 2736 MHz and
+  the `performance` CPU governor (librknnrt 2.5.0, models converted by toolkit 2.3.2):
+
+  | ms | one core | two cores | librknnrt, one core | librknnrt, two cores |
+  |---|---|---|---|---|
+  | ResNet-18 (int8) | 3.7 | 2.9 | 3.3 | 2.7 |
+  | YOLOv8n (int8) | 11.7 | 8.7 | 12.1 | 8.9 |
+  | YOLO11n (int8) | 12.7 | 10.9 | – | – |
+  | YOLO26n (int8) | 13.6 | 12.1 | – | – |
+  | ArcFace R50 (fp16) | 25.4 | 18.9 | – | – |
+  | Vocos 16 kHz (fp16) | 13.3 | 12.9 | 13.2 | 11.8 |
+  | SigLIP B/16 (fp16) | 104 | 123 | – | – |
+  | Depth-Anything V2 S, 308 (fp16) | 145 | 167 | – | – |
+
+  A transformer is slower on both cores than on one: the two wait for each other after
+  every step. Give it one core, or run two engines, one on each.
+
+- **Not supported:** language models (`rcdl.llm`): their int8 layers need float32
+  outputs, which this backend does not have on the RK3576. Loading one fails with a
+  message that says so.
 
 ## Architecture
 
@@ -508,6 +546,34 @@ These are measured on RK3588, and each one has a probe case (see
 - Shared tasks act as a barrier: every core needs the same number of them,
   with the same shared data.
 
+**RK3576**
+
+The units are the RK3588's, their register maps partly not. What differs, measured on
+an RK3576:
+
+- **Two cores share one convolution buffer** of 1 MB. Core 0 works in banks 0 to 6
+  (64 KB each), core 1 in 7 to 13: the window is in 0x1018, 0x1038, 0x103c and
+  0x1040, and a task with the other core's window corrupts what runs there. Of the
+  7, data takes 5 beside weights whose group of kernels fits one bank, else 4. One
+  row may fill the 5.
+- **Weights are always streamed**, a group of kernels (16 fp16, 32 int8) at a time.
+  A group past 3 banks runs as two halves, one output surface a task, its weights
+  packed in halves.
+- **`S_POINTER` is 0x30** in every task of a job submitted without ping-pong. With
+  0xe, the last pixels of a task sometimes come out with the next task's parameters.
+- **An addend in column bands:** 0x507c is the pixels between its lines; its surface
+  notch (0x504c, 0x506c) counts the skipped columns once more.
+- **DPU tasks over part of the rows:** 0x40b8 is the output's surface stride less the
+  pixels the task writes. Left at 0, two cores write over each other.
+- **There is no maximum across the surfaces.** They are compared in the EW stage, a
+  block at a time and then the block's halves, and the last one's 8 lanes in two DPU
+  tasks. The lanes past the last channel hold zeros: they are brought down to the
+  lowest value first, or a pixel whose channels are all negative gives 0.
+- **An int8 to fp16 conversion** writes two surfaces a task; `BS_OW_CFG` 0x21111. Set
+  for one surface, a tensor of 24 channels hangs.
+- **Image rows** are read in units of 16 pixels: others are copied to padded rows.
+- **Steps on both cores** are jobs of their own, each waited for on both cores.
+
 ## Extending the backend
 
 **A CPU operator:**
@@ -543,13 +609,13 @@ These are measured on RK3588, and each one has a probe case (see
 On the board, with RCDL built:
 
 ```bash
-./build/npu_conv_probe [--core 3]     # int8 convolutions: 158 cases, bit-exact
+./build/npu_conv_probe [--core 3]     # int8 convolutions: 208 cases, bit-exact
 ./build/npu_f16_probe  [--core 3]     # fp16 convolutions (with an addend, transposed), linear layers,
-                                      # lookup tables, add / multiply, pools, upsampling: 61 cases
+                                      # lookup tables, add / multiply, pools, upsampling: 92 cases
 ./build/npu_ln_probe   [--core 3]     # LayerNorm on the NPU, stage by stage: both recipes, 9 cases
-./build/npu_softmax_probe --softmax  # softmax on the NPU, stage by stage: 5 shapes
-./build/npu_cvt_probe  [--core 3]     # int8 <-> fp16 on the DPU, the per-channel multiply: 20 cases
-./build/npu_layer_probe [--core 3]    # pools, chains, fused pools: 35 (37 on three cores)
+./build/npu_softmax_probe --softmax  # softmax on the NPU, stage by stage: 9 shapes
+./build/npu_cvt_probe  [--core 3]     # int8 <-> fp16 on the DPU, the per-channel multiply: 48 cases
+./build/npu_layer_probe [--core 3]    # pools, chains, fused pools: 39 (41 on three cores)
 ./build/npu_dpu_raw IN OUT 0xREG=0xVAL ...  # one DPU task, every register given, its input
                                       # filled with element indices: what a setting does to the data
 RCDL_OPEN_NPU=1 PYTHONPATH=build:python python -m pytest tests/

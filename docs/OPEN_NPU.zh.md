@@ -23,6 +23,7 @@ rknpu 内核驱动，自己的编译器和量化工具把 ONNX 模型转成 `.rn
 如何扩展后端。上面的指南会完整介绍每一部分。
 
 - [现状与范围](#现状与范围)
+- [RK3576](#rk3576)
 - [架构](#架构)
 - [编译模型](#编译模型)
 - [量化](#量化)
@@ -38,7 +39,9 @@ rknpu 内核驱动，自己的编译器和量化工具把 ONNX 模型转成 `.rn
   和 C++ API（`include/rcdl/npu/`）都可能还会改变。
 - **芯片：** RK3588 / RK3588S，通过厂商 BSP 内核的 rknpu DRM 驱动（rknpu 0.9.8：厂商
   自己的构建或 `kernel/rknpu-rcdl`），已在两块板子、两种内核（6.1.118、6.1.141）上验证。
-  单核或三核全用。RK3576 和 RK356x：不支持，在这些芯片上打开模型会报错并说明是哪种芯片。主线内核（`rocket` 驱动）：不支持。
+  单核或三核全用。RK3576：用同一个驱动，已在一块板子（内核 6.1.141）上验证，单核或双核全用，
+  直接运行同一份 `.rnpu` 文件（见 [RK3576](#rk3576)）。RK356x：不支持，打开模型会报错并说明
+  是哪种芯片。主线内核（`rocket` 驱动）：不支持。
 - **编译：** RCDL 不需要瑞芯微的 `rknn_api.h` 就能编译并运行 `.rnpu` 模型
   （`RCDL_WITH_RKNN` 关闭）；只有经 librknnrt 走 `.rknn` 路径时才需要这个头文件。
 - **精度：**
@@ -54,6 +57,36 @@ rknpu 内核驱动，自己的编译器和量化工具把 ONNX 模型转成 `.rn
     CPU 上则是 4.6 s（librknnrt 的构建：0.46 s 和 0.40 s）；
   - SigLIP（fp16）单核 0.14 s、三核 0.095 s，把 LayerNorm、GELU 和 MLP 输出放在 CPU
     上则是 1.5 s（librknnrt 的构建：0.18 s 和 0.12 s）。
+
+## RK3576
+
+RK3576 直接运行 RK3588 的 `.rnpu` 文件，不需要重新编译，Hugging Face 上的文件两种芯片都能用。
+运行时从设备树读出芯片型号，写入对应 NPU 的寄存器。
+
+- **核：** 两个（`NpuCore.CORE_0`、`CORE_1`），也可以两个核一起跑一个模型（`NpuCore.ALL`）。
+  `AUTO` 会把多个引擎分到两个核上。
+- **结果：** 在一块板子（内核 6.1.141，rknpu 0.9.8）上用 80 个编译好的模型检查过，单核和双核都测了。
+  同一个模型每次运行的输出都相同。其中 75 个模型，NPU 上的每个卷积、加法、池化和上采样
+  （21,957 个算子）还用它自己的输入按浮点重算了一遍，误差与 RK3588 相当。两种芯片的输出不保证
+  逐位相同：int8 运算在最后一位的舍入可能不同。
+- **速度**，每次运行的中位耗时，NPU 950 MHz，DDR 2736 MHz，CPU 调频策略 `performance`
+  （librknnrt 2.5.0，模型由 toolkit 2.3.2 转换）：
+
+  | 毫秒 | 单核 | 双核 | librknnrt 单核 | librknnrt 双核 |
+  |---|---|---|---|---|
+  | ResNet-18 (int8) | 3.7 | 2.9 | 3.3 | 2.7 |
+  | YOLOv8n (int8) | 11.7 | 8.7 | 12.1 | 8.9 |
+  | YOLO11n (int8) | 12.7 | 10.9 | – | – |
+  | YOLO26n (int8) | 13.6 | 12.1 | – | – |
+  | ArcFace R50 (fp16) | 25.4 | 18.9 | – | – |
+  | Vocos 16 kHz (fp16) | 13.3 | 12.9 | 13.2 | 11.8 |
+  | SigLIP B/16 (fp16) | 104 | 123 | – | – |
+  | Depth-Anything V2 S, 308 (fp16) | 145 | 167 | – | – |
+
+  Transformer 用双核比单核还慢：两个核每一步都要互相等待。这类模型请用单核，或者开两个引擎、各占一个核。
+
+- **不支持：** 大语言模型（`rcdl.llm`）。它的 int8 层需要 float32 输出，这个后端在 RK3576 上还没有。
+  加载时会报错并说明原因。
 
 ## 架构
 
@@ -397,6 +430,29 @@ PYTHONPATH=scripts python3 -m rnpu.check model.rnpu model.npz --repeat 5
 - 核 0 可以为三个核取权重（`CONV_CON2` 0x20）或取输入（0x50）。
 - 共享任务起屏障作用：每个核需要相同数量的共享任务，共享的数据也要相同。
 
+**RK3576**
+
+各硬件单元与 RK3588 相同，寄存器布局有一部分不同。以下是在 RK3576 上实测的差别：
+
+- **两个核共用一块 1 MB 的卷积缓冲。** 核 0 用 bank 0 到 6（每个 64 KB），核 1 用 7 到 13：窗口写在
+  0x1018、0x1038、0x103c 和 0x1040 里，任务用错窗口会破坏另一个核正在算的东西。这 7 个 bank 中，
+  一组卷积核的权重放得进一个 bank 时，数据用 5 个，否则用 4 个。一行数据可以占满 5 个 bank。
+- **权重总是边读边算**，一次一组卷积核（fp16 16 个，int8 32 个）。一组超过 3 个 bank 时分成两半，
+  每个任务只写一个输出 surface，权重也按半组排布。
+- **`S_POINTER` 要写 0x30**，用于不带 ping-pong 提交的作业里的每个任务。写成 0xe 时，一个任务的最后
+  几个像素有时会用下一个任务的参数算出来。
+- **按列分段时的加数：** 0x507c 是它两行之间跳过的像素数；它的 surface notch（0x504c、0x506c）
+  还要再加一次跳过的列数。
+- **只处理一部分行的 DPU 任务：** 0x40b8 是输出的 surface 步长减去这个任务写出的像素数。留 0 时
+  两个核会互相覆盖。
+- **没有跨 surface 取最大值的功能。** 改在 EW 阶段比较：先一块一块比，再把这一块对半比，最后一个
+  surface 的 8 个通道用两个 DPU 任务比出来。末尾不满 8 个通道时，多出来的位置是 0：要先压到最小值，
+  否则所有通道都为负的像素会得到 0。
+- **int8 → fp16 转换**每个任务写两个 surface，`BS_OW_CFG` 为 0x21111。按一个 surface 设置时，
+  24 通道的张量会卡死。
+- **图像行**按 16 像素为单位读取，不满的会先复制到补齐的行里。
+- **双核运行时每一步是单独的作业**，要等两个核都完成。
+
 ## 扩展后端
 
 **添加 CPU 算子：**
@@ -425,13 +481,13 @@ PYTHONPATH=scripts python3 -m rnpu.check model.rnpu model.npz --repeat 5
 在板上编译好 RCDL 之后：
 
 ```bash
-./build/npu_conv_probe [--core 3]     # int8 convolutions: 158 cases, bit-exact
+./build/npu_conv_probe [--core 3]     # int8 convolutions: 208 cases, bit-exact
 ./build/npu_f16_probe  [--core 3]     # fp16 convolutions (with an addend, transposed), linear layers,
-                                      # lookup tables, add / multiply, pools, upsampling: 61 cases
+                                      # lookup tables, add / multiply, pools, upsampling: 92 cases
 ./build/npu_ln_probe   [--core 3]     # LayerNorm on the NPU, stage by stage: both recipes, 9 cases
-./build/npu_softmax_probe --softmax  # softmax on the NPU, stage by stage: 5 shapes
-./build/npu_cvt_probe  [--core 3]     # int8 <-> fp16 on the DPU, the per-channel multiply: 20 cases
-./build/npu_layer_probe [--core 3]    # pools, chains, fused pools: 35 (37 on three cores)
+./build/npu_softmax_probe --softmax  # softmax on the NPU, stage by stage: 9 shapes
+./build/npu_cvt_probe  [--core 3]     # int8 <-> fp16 on the DPU, the per-channel multiply: 48 cases
+./build/npu_layer_probe [--core 3]    # pools, chains, fused pools: 39 (41 on three cores)
 ./build/npu_dpu_raw IN OUT 0xREG=0xVAL ...  # one DPU task, every register given, its input
                                       # filled with element indices: what a setting does to the data
 RCDL_OPEN_NPU=1 PYTHONPATH=build:python python -m pytest tests/

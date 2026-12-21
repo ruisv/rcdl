@@ -1605,6 +1605,7 @@ square of the length, which is why its matrix products move to the NPU past 1024
 
 ## Limits
 
+- **The chip:** RK3588 / RK3588S. On an RK3576 loading a model fails with a message that says so.
 - **The models:** Qwen3.5-0.8B and Qwen3.5-2B, and LiquidAI's ([above](#liquidais-lfm3-models-and-d1)).
   The 2B reads text only.
 - **Images:** up to 147,456 pixels; larger ones are scaled down. There is no video.

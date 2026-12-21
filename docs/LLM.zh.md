@@ -1349,6 +1349,7 @@ RK3588S，每秒 token 数：在 64、512 或 2048 token 的 prompt 之后生成
 
 ## 限制
 
+- **芯片：**RK3588 / RK3588S。在 RK3576 上加载模型会报错并说明原因。
 - **模型：**Qwen3.5-0.8B 与 Qwen3.5-2B，以及 LiquidAI 的模型（[见上文](#liquidai-的-lfm3-模型与-d1)）。2B 只能处理文字。
 - **图像：**最多 147,456 像素，更大的会缩小。不支持视频。
 - **长 prompt：**受 CPU 限制：每个 token 的 Gated DeltaNet 递推和注意力的 softmax 都在 CPU 上算（见[上下文](#上下文)）。

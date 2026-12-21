@@ -10,7 +10,7 @@ Language models run on the NPU too: chat, images, tool calls and whole-page docu
 <img src="https://img.shields.io/badge/C%2B%2B-17-00599C.svg" alt="C++17">
 <img src="https://img.shields.io/badge/python-3.9%E2%80%933.14-3776AB.svg" alt="python">
 <img src="https://img.shields.io/badge/platform-RK3588%20%C2%B7%20RK3576%20%C2%B7%20RK356x-0A7BBB.svg" alt="platform">
-<img src="https://img.shields.io/badge/tested%20on-RK3588-2ea44f.svg" alt="tested on RK3588">
+<img src="https://img.shields.io/badge/tested%20on-RK3588%20%C2%B7%20RK3576-2ea44f.svg" alt="tested on RK3588 and RK3576">
 <a href="model_zoo/README.md"><img src="https://img.shields.io/badge/%F0%9F%A4%97%20models-Hugging%20Face-FFD21E.svg" alt="models on Hugging Face"></a>
 </p>
 
@@ -81,13 +81,15 @@ bash Miniforge3-Linux-aarch64.sh -b -p ~/miniforge3 && ~/miniforge3/bin/conda in
 
 **Supported SoCs:**
 - **RCDL's NPU stack (`.rnpu`):** RK3588 / RK3588S, verified on two boards and
-  two BSP kernels (6.1.118, 6.1.141).
+  two BSP kernels (6.1.118, 6.1.141); RK3576, verified on one board (kernel
+  6.1.141) with 80 models, [the same `.rnpu` files](docs/OPEN_NPU.md#rk3576).
+  Language models run on the RK3588 only for now.
 - **Rockchip's runtime (`.rknn`):** the platforms RKNPU2 supports, RK3576 and
   RK356x included. Tested mainly on RK3588 / RK3588S; on RK3576 with a few models
   (classification, detection, VAD, a vocoder) and 1080p video, on one board;
   **RK356x is not tested**. On another SoC, use a `.rknn` compiled for it (a
-  different `target_platform`); the prebuilt models on Hugging Face are RK3588
-  builds.
+  different `target_platform`); the prebuilt `.rknn` files on Hugging Face
+  are RK3588 builds (the `.rnpu` files run on both).
 
 **Requirements:** Linux aarch64, a Rockchip BSP kernel (rknpu driver 0.9.x;
 mainline kernels' rocket driver is not supported yet),
