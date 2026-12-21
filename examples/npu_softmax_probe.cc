@@ -45,7 +45,7 @@ int runSoftmax(const Device& dev, int K, int M, int core) {
   uint16_t* xp = X.as<uint16_t>();
   for (int c = 0; c < G * 8; ++c)
     for (int m = 0; m < M; ++m) {
-      const float v = c < K ? fromHalf(toHalf(nd(rng) + (m % 5) * 4.f - 8.f)) : -60000.f;
+      const float v = c < K ? fromHalf(toHalf(nd(rng) + (m % 5) * 4.f - 8.f)) : 0.f;  // (what a layer leaves in a last group's other lanes)
       xp[(size_t(c / 8) * M + m) * 8 + c % 8] = toHalf(v);
       if (c < K) x[size_t(c) * M + m] = v;
     }
@@ -161,7 +161,9 @@ int main(int argc, char** argv) {
     const int core = argc > 2 ? std::atoi(argv[2]) : 0;
     Device dev = Device::open();
     int ok = 0, n = 0;
-    for (auto [K, M] : {std::pair{196, 128}, {196, 196}, {64, 400}, {400, 50}, {13, 7}}) {
+    std::vector<std::pair<int, int>> sizes = {{196, 128}, {196, 196}, {64, 400}, {400, 50}, {13, 7}, {145, 145}, {5, 40}, {625, 300}, {64, 3000}};
+    if (argc > 4) sizes = {{std::atoi(argv[3]), std::atoi(argv[4])}};
+    for (auto [K, M] : sizes) {
       ++n;
       try {
         ok += runSoftmax(dev, K, M, core);
@@ -211,7 +213,7 @@ int main(int argc, char** argv) {
     const int G = (K + 7) / 8;
     for (int c = 0; c < G * 8; ++c)
       for (int m = 0; m < M; ++m) {
-        const float v = c < K ? fromHalf(toHalf(nd(rng) - (m % 3) * 5.f)) : -60000.f;
+        const float v = c < K ? fromHalf(toHalf(nd(rng) - (m % 3) * 5.f)) : 0.f;  // (what a layer leaves in a last group's other lanes)
         ip[(size_t(c / 8) * M + m) * 8 + c % 8] = toHalf(v);
         if (c < K) x[size_t(c) * M + m] = v;
       }

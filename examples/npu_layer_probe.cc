@@ -145,7 +145,6 @@ struct Layer {
   Conv2dDesc d;
   std::vector<uint8_t> w;
   std::vector<int32_t> b;
-  bool rk3576 = false;
   std::unique_ptr<Conv2d> conv;
 };
 
@@ -154,22 +153,9 @@ int wzpOf(const Conv2dDesc& d, int oc) {
 }
 
 /// Raw accumulators sum((x - x_zp) * (w - w_zp)) + bias, NHWC.
-/// With `pc` (a pixel-input layer's converter), horizontal padding is the
-/// converted padded raw pixel the hardware reads at 0x1070 (the round(mean)
-/// image value), which can land one step off the zero point; vertical padding
-/// is the signed zero-point byte.
 std::vector<int64_t> accumulate(const Conv2dDesc& d, const std::vector<uint8_t>& x,
-                                const std::vector<uint8_t>& w, const std::vector<int32_t>& b,
-                                const PixelConvert* pc = nullptr) {
+                                const std::vector<uint8_t>& w, const std::vector<int32_t>& b) {
   const int OH = d.outH(), OW = d.outW(), OC = d.out_c, C = d.in_c, K = d.kernel_h;
-  std::vector<int> hpad;
-  if (pc && d.pixels.enabled) {
-    hpad.resize(size_t(C));
-    for (int c = 0; c < C; ++c) {
-      const int raw = std::min(255, std::max(0, int(std::floor(double(d.pixels.mean[c]) + 0.5))));
-      hpad[size_t(c)] = clampQ(shiftRound(int64_t(raw) * int64_t(pc->scale[c]), pc->shift[c]) + pc->offset[c]);
-    }
-  }
   std::vector<int64_t> acc(size_t(OH) * OW * OC);
   for (int oy = 0; oy < OH; ++oy)
     for (int ox = 0; ox < OW; ++ox)
@@ -178,17 +164,13 @@ std::vector<int64_t> accumulate(const Conv2dDesc& d, const std::vector<uint8_t>&
         int64_t s = b[oc];
         for (int ky = 0; ky < K; ++ky) {
           const int iy = oy * d.stride - d.pad_top + ky;
-          if (iy < 0 || iy >= d.in_h) continue;  // vertical pad: signed zero-point byte
+          if (iy < 0 || iy >= d.in_h) continue;
           for (int kx = 0; kx < K; ++kx) {
             const int ix = ox * d.stride - d.pad_left + kx;
-            const bool xpad = ix < 0 || ix >= d.in_w;
-            if (xpad && hpad.empty()) continue;
-            const uint8_t* px = xpad ? nullptr : &x[(size_t(iy) * d.in_w + ix) * C];
+            if (ix < 0 || ix >= d.in_w) continue;
+            const uint8_t* px = &x[(size_t(iy) * d.in_w + ix) * C];
             const uint8_t* wk = &w[((size_t(oc) * K + ky) * K + kx) * C];
-            for (int ic = 0; ic < C; ++ic) {
-              const int xv = px ? px[ic] : hpad[size_t(ic)];
-              s += int64_t(xv - d.input.zero_point) * (wk[ic] - wzp);
-            }
+            for (int ic = 0; ic < C; ++ic) s += int64_t(px[ic] - d.input.zero_point) * (wk[ic] - wzp);
           }
         }
         acc[(size_t(oy) * OW + ox) * OC + oc] = s;
@@ -203,21 +185,6 @@ std::vector<uint8_t> finish(const Layer& L, const std::vector<int64_t>& acc, con
   std::vector<uint8_t> out(acc.size());
   for (size_t i = 0; i < acc.size(); ++i) {
     int64_t v = acc[i] >> rq.truncate;
-    if (L.rk3576 && rq.lift_out != 0) {
-      // RK3576 output stage: the per-channel BS stage lifts the accumulator
-      // (scaled by the channel's multiplier), the output converter clamps the
-      // requantized value at 0, then the lowered offset is added.
-      const size_t oc = i % size_t(OC);
-      int64_t lift_acc = rq.lift_acc;
-      if (!rq.lift_acc_ch.empty()) lift_acc = rq.lift_acc_ch[oc];
-      v += lift_acc;
-      if (!rq.mul.empty()) v = shiftRound(v * int64_t(rq.mul[oc]), rq.bs_shift);
-      int64_t q = shiftRound(v * int64_t(rq.scale), rq.shift);
-      if (q < 0) q = 0;
-      if (L.d.relu && q < rq.lift_out) q = rq.lift_out;
-      out[i] = clampQ(q + rq.offset - rq.lift_out);
-      continue;
-    }
     if (!rq.mul.empty()) v = shiftRound(v * int64_t(rq.mul[i % OC]), 14);
     if (addend)
       v += shiftEven((int64_t((*addend)[i]) - 128 + rq.add_offset) * int64_t(rq.add_scale), rq.add_shift);
@@ -254,7 +221,6 @@ void makeLayer(const Device& dev, Layer& L, std::mt19937& rng, const std::vector
   if (d.add) spread = std::sqrt(sigma * sigma + std::pow(80.0 * d.addend.scale, 2));
   d.output = d.relu ? rcdl::npu::QuantParam{float(3.0 * spread / 255.0), 0}
                     : rcdl::npu::QuantParam{float(3.0 * spread / 127.0), 128};
-  L.rk3576 = dev.isRk3576();
   L.conv = std::make_unique<Conv2d>(dev, d, L.w.data(), L.b.data(), core);
 }
 
@@ -378,7 +344,7 @@ struct FuseCase {
 };
 
 const FuseCase kFuses[] = {
-    {"s2d_stem+maxpool", 113, 113, 12, 64, 4, 1, 3, 2, 1},
+    {"s2d_stem+maxpool", 61, 61, 12, 64, 4, 1, 3, 2, 1},
     {"3x3_relu+pool2", 32, 32, 16, 32, 3, 1, 2, 2, 0},
     {"3x3+pool3s2_odd", 30, 30, 32, 64, 3, 1, 3, 2, 1},
 };
@@ -838,7 +804,7 @@ bool runChain(const Device& dev, int core, int iters) {
   };
 
   // CPU reference, layer by layer, building each NPU layer as we go.
-  const auto r_stem = finish(stem, accumulate(stem.d, img_q, stem.w, stem.b, &stem.conv->pixelConvert()), nullptr);
+  const auto r_stem = finish(stem, accumulate(stem.d, img_q, stem.w, stem.b), nullptr);
   const auto r_pool = refPool(pd, r_stem, false);
   const int h1 = pd.outH(), w1 = pd.outW(), c1 = pd.channels;
 

@@ -235,18 +235,6 @@ struct Requant {
   uint32_t scale = 0;
   uint32_t shift = 0;
   int32_t offset = 0;
-  // RK3576 output stage clamps at 0 before adding the offset, so the backend
-  // lifts the accumulator by lift_acc (accumulator units) and lowers the
-  // emitted offset by lift_out (output units). Both 0 elsewhere.
-  int32_t lift_acc = 0;
-  int32_t lift_out = 0;
-  // Per output channel lift (RK3576 per-channel weights: the BS stage scales
-  // the lift by the channel's multiplier too, so each channel lifts by its
-  // own accumulator count).
-  std::vector<int32_t> lift_acc_ch;
-  // Per multiplier set and channel lift (RK3576 row/column factors: each set
-  // has its own effective multiplier, so its own accumulator lift).
-  std::vector<std::vector<int32_t>> lift_acc_set;
   uint32_t truncate = 0;
   std::vector<uint32_t> mul;  // per output channel; empty when per tensor
   uint32_t add_scale = 0, add_shift = 0;

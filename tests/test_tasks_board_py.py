@@ -178,6 +178,11 @@ def test_both_detectors_agree_on_the_scene(rcdl, name):
 # --------------------------------------------------------------------------- #
 # Pose — yolov8n-pose                                                          #
 # --------------------------------------------------------------------------- #
+# `zidane.jpg` has a third candidate at the right edge, at 0.25 to 0.35 with the resizer (RGA3, RGA2
+# or the CPU): on either side of the default threshold.
+SURE = 0.5
+
+
 def test_pose_finds_two_people_with_joints_inside_their_own_boxes(rcdl):
     """The pose head packs box, class and 17x3 keypoint channels into one fused
     tensor, and reading that layout wrong is the classic silent failure here: the
@@ -198,7 +203,7 @@ def test_pose_finds_two_people_with_joints_inside_their_own_boxes(rcdl):
     model = bm.require_model("yolov8n-pose_rk3588.rknn")
     img = bm.load_bgr("zidane.jpg")
     h, w = img.shape[:2]
-    people = rcdl.estimate_pose(rcdl.Engine(model).pose_estimator(), img, "bgr888")
+    people = rcdl.estimate_pose(rcdl.Engine(model).pose_estimator(conf_thresh=SURE), img, "bgr888")
     print(f"\n{len(people)} people: {[round(p.box.score, 3) for p in people]}")
 
     assert len(people) == 2, f"expected 2 people, got {len(people)}"
@@ -239,9 +244,9 @@ def test_pose_boxes_agree_with_the_plain_detector(rcdl):
         pytest.skip("yolov8n_rk3588.rknn not staged")
     img = bm.load_bgr("zidane.jpg")
 
-    people = rcdl.estimate_pose(rcdl.Engine(pose_model).pose_estimator(), img, "bgr888")
+    people = rcdl.estimate_pose(rcdl.Engine(pose_model).pose_estimator(conf_thresh=SURE), img, "bgr888")
     dets = rcdl.detect(rcdl.Engine(det_model).detector(model_input="rgb888"), img, "bgr888")
-    persons = [d for d in dets if rcdl.coco_class_name(d.class_id) == "person"]
+    persons = [d for d in dets if rcdl.coco_class_name(d.class_id) == "person" and d.score >= SURE]
     print(f"\npose {len(people)} vs detector {len(persons)} people")
     assert len(persons) == len(people), f"{len(persons)} detected vs {len(people)} posed"
 

@@ -119,13 +119,14 @@ bool toInt8Case(const Device& dev, int C, int H, int W, int core) {
 }
 
 // fp16: y = x * m[c] + e, m constant (bn_mul_pc) or a tensor bound at run
-// time (bn_mul_operand: a squeeze-and-excitation's gate, C fp16 in a row).
-bool perChannelCase(const Device& dev, int C, int H, int W, int core, bool bound = false) {
+// time (bn_mul_operand: a squeeze-and-excitation's gate, C fp16 in a row); without `add` the
+// product alone.
+bool perChannelCase(const Device& dev, int C, int H, int W, int core, bool bound, bool add) {
   DpuOpDesc d;
   d.c = C, d.h = H, d.w = W;
   d.bn_cfg = 0x42;  // multiplier only
-  d.ew_cfg = 0x108202c0;
-  d.operand = true;
+  d.ew_cfg = add ? 0x108202c0 : 0x383;
+  d.operand = add;
   std::mt19937 rng(11 + C);
   std::normal_distribution<float> nd(0.f, 2.f);
   std::vector<float> m;
@@ -149,13 +150,13 @@ bool perChannelCase(const Device& dev, int C, int H, int W, int core, bool bound
     for (size_t k = 0; k < HW; ++k) {
       const size_t at = (size_t(c / 8) * HW + k) * 8 + c % 8;
       const float x = fromHalf(xp[at] = toHalf(nd(rng))), v = fromHalf(ep[at] = toHalf(nd(rng)));
-      want[c * HW + k] = x * m[size_t(c)] + v;
+      want[c * HW + k] = x * m[size_t(c)] + (add ? v : 0.f);
     }
   in.syncToDevice();
   e.syncToDevice();
   out.syncToDevice();
   op.bindInput(&in);
-  op.bindOperand(&e);
+  if (add) op.bindOperand(&e);
   op.bindOutput(&out);
   op.run();
   const uint16_t* o = out.as<const uint16_t>();
@@ -165,7 +166,7 @@ bool perChannelCase(const Device& dev, int C, int H, int W, int core, bool bound
       const float got = fromHalf(o[(size_t(c / 8) * HW + k) * 8 + c % 8]), w = want[c * HW + k];
       bad += std::fabs(got - w) > 2e-3f * (1.f + std::fabs(w));
     }
-  std::printf("x * m[c] + e  C %4d %3dx%-4d %s: %d off  %s\n", C, H, W, bound ? "bound" : "const", bad,
+  std::printf("x * m[c]%s  C %4d %3dx%-4d %s: %d off  %s\n", add ? " + e" : "    ", C, H, W, bound ? "bound" : "const", bad,
               bad ? "FAIL" : "PASS");
   return bad == 0;
 }
@@ -178,7 +179,7 @@ int main(int argc, char** argv) {
     Device dev = Device::open();
     int ok = 0, n = 0;
     const int gc = int(opt(argc, argv, "--c", 0)), gh = int(opt(argc, argv, "--h", 1)), gw = int(opt(argc, argv, "--w", 1));
-    std::vector<std::array<int, 3>> shapes = {{48, 1, 196}, {384, 1, 1370}, {64, 8, 8}, {13, 5, 7}};
+    std::vector<std::array<int, 3>> shapes = {{48, 1, 196}, {384, 1, 1370}, {64, 8, 8}, {13, 5, 7}, {24, 15, 15}, {8, 16, 16}};
     if (gc) shapes = {{gc, gh, gw}};
     for (auto [C, H, W] : shapes) {
       for (int zp : {128, 131, 3}) {
@@ -189,18 +190,18 @@ int main(int argc, char** argv) {
           std::printf("int8 -> fp16  C %d ERROR %s\n", C, e.what());
         }
       }
-      n += 2;
+      ++n;
       try {
         ok += toInt8Case(dev, C, H, W, core);
       } catch (const std::exception& e) {
         std::printf("fp16 -> int8  C %d ERROR %s\n", C, e.what());
       }
-      for (bool bound : {false, true}) {
-        n += bound;
+      for (int form = 0; form < 4; ++form) {
+        ++n;
         try {
-          ok += perChannelCase(dev, C, H, W, core, bound);
+          ok += perChannelCase(dev, C, H, W, core, form & 1, form < 2);
         } catch (const std::exception& e) {
-          std::printf("x * m[c] + e  C %d ERROR %s\n", C, e.what());
+          std::printf("x * m[c]  C %d ERROR %s\n", C, e.what());
         }
       }
     }

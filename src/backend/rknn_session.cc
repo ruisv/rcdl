@@ -45,14 +45,11 @@ bool rknnBuilt() noexcept { return true; }
 
 namespace {
 
-/// Pins a context to its cores. A core the chip does not have is named here:
-/// librknnrt answers only "target platform unmatch".
+/// Pins a context to its cores. (For one the chip does not have librknnrt
+/// answers only "target platform unmatch": requireCores says more.)
 void setCores(rknn_context ctx, NpuCore core) {
+  requireCores(core);
   if (core == NpuCore::Auto) return;
-  const int n = npuCoreCount();
-  if (core != NpuCore::All && (int(core) >> n) != 0)
-    throw Error(-1, "RCDL: NpuCore mask " + std::to_string(int(core)) + " names a core this chip does not have (its NPU has " +
-                        std::to_string(n) + (n == 1 ? " core)" : " cores)"));
   RCDL_CHECK(rkdl::rknn_set_core_mask(ctx, static_cast<rknn_core_mask>(core)));
 }
 

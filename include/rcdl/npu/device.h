@@ -51,15 +51,10 @@ class Device {
   int64_t submit(const Buffer& tasks, uint32_t task_count, uint32_t core_mask = 1,
                  uint32_t timeout_ms = 2000) const;
 
-  /// Runs descriptors [task_start, task_start + task_count) of `tasks` on one
-  /// core: a closed chain inside a larger descriptor array.
-  int64_t submitRange(const Buffer& tasks, uint32_t task_start, uint32_t task_count,
-                      uint32_t core_mask = 1, uint32_t timeout_ms = 2000) const;
-
   /// One job on all cores (three on an RK3588, two on an RK3576): core c runs
   /// counts[c] descriptors from index starts[c] of `tasks`, each core's list
-  /// a closed chain; every core needs at least one task. With `wait` false the call returns once the
-  /// driver has queued the job. The driver starts a job of all three cores
+  /// a closed chain; every core needs at least one task. With `wait` false
+  /// the call returns once the driver has queued the job. The driver starts a job of all cores
   /// only when each of them has finished the job queued before it, so jobs
   /// queued back to back run one after another, layer after layer, with no
   /// return to the CPU in between; waiting on the last waits for all.

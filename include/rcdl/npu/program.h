@@ -57,12 +57,6 @@ struct TaskCommands {
   /// addend rows another core had not yet written), so in one job such a
   /// task waits behind a barrier of its own.
   bool dpu_operand = false;
-  /// On RK3576, a task that must not be chained behind the tasks before it:
-  /// it starts a new submission of its own (the ones before must finish
-  /// first). Used by the multi-stage reductions, whose later tasks read
-  /// scratch memory the earlier ones write (DPU-only chains did not order
-  /// those writes reliably).
-  bool fence = false;
 };
 
 class Program {
@@ -113,9 +107,6 @@ struct Chain {
 };
 /// One core: the tasks as one chain.
 Chain buildChain(const Device& dev, uint32_t core_mask, const std::vector<TaskCommands>& tasks);
-/// One core: the tasks split into separate chains (and so separate submissions,
-/// each with buffers of its own) at TaskCommands::fence tasks.
-std::vector<Chain> buildChains(const Device& dev, uint32_t core_mask, const std::vector<TaskCommands>& tasks);
 /// All cores: core c runs each step's tasks whose `core` is c. With
 /// `one_job`, every step in one job: a step of shared convolutions
 /// (TaskCommands::share) on every core waits for the step before by

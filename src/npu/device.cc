@@ -4,8 +4,6 @@
 #include "../core/soc.h"
 
 #include <fcntl.h>
-#include <cstdio>
-#include <cstdlib>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -83,22 +81,6 @@ std::string drmDriverName(int fd) {
   return std::string(name, std::min(v.name_len, sizeof(name) - 1));
 }
 
-bool detectRk3576() {
-  const char* paths[] = {"/proc/device-tree/compatible", "/sys/firmware/devicetree/base/compatible"};
-  for (const char* path : paths) {
-    FILE* f = std::fopen(path, "rb");
-    if (!f) continue;
-    char buf[512];
-    const size_t n = std::fread(buf, 1, sizeof(buf) - 1, f);
-    std::fclose(f);
-    buf[n] = 0;
-    for (size_t i = 0; i + 6 <= n; ++i)
-      if (std::memcmp(buf + i, "rk3576", 6) == 0) return true;
-    return false;
-  }
-  return false;
-}
-
 }  // namespace
 
 namespace regs {
@@ -114,11 +96,11 @@ void fieldOverflow(const char* field, uint32_t value) {
 
 Device Device::open(const std::string& path, int domain) {
   if (domain < 0 || domain > 15) throw Error(-1, "RCDL npu: an address space is 0..15");
-  // The register map and the buffer sizes are the RK3588's. On another chip every
-  // job times out and the driver resets the NPU, so say what is wrong instead.
+  // The register maps are the RK3588's and the RK3576's. On another chip every job
+  // times out and the driver resets the NPU, so say what is wrong instead.
   const rcdl::detail::Soc chip = rcdl::detail::soc();
-  if (chip != rcdl::detail::Soc::Rk3588 && chip != rcdl::detail::Soc::Unknown)
-    throw Error(-1, std::string("RCDL npu: RCDL's own NPU stack (.rnpu models) runs on the RK3588 / RK3588S only, and this is an ") +
+  if (chip == rcdl::detail::Soc::Rk356x)
+    throw Error(-1, std::string("RCDL npu: RCDL's own NPU stack (.rnpu models) runs on the RK3588 and the RK3576 only, and this is an ") +
                         rcdl::detail::socName(chip) + ". Use an .rknn model compiled for this chip.");
   std::vector<std::string> candidates;
   if (!path.empty()) {
@@ -150,7 +132,7 @@ Device Device::open(const std::string& path, int domain) {
     }
     d.domain_ = domain;
     d.fd_->domain = domain;
-    d.rk3576_ = detectRk3576();
+    d.rk3576_ = chip == rcdl::detail::Soc::Rk3576;
     return d;
   }
   throw Error(-1,
@@ -168,18 +150,13 @@ uint32_t Device::action(uint32_t act, uint32_t value) const {
 
 int64_t Device::submit(const Buffer& tasks, uint32_t task_count, uint32_t core_mask,
                        uint32_t timeout_ms) const {
-  return submitRange(tasks, 0, task_count, core_mask, timeout_ms);
-}
-
-int64_t Device::submitRange(const Buffer& tasks, uint32_t task_start, uint32_t task_count,
-                            uint32_t core_mask, uint32_t timeout_ms) const {
   if (task_count == 0) throw Error(-1, "RCDL npu: submit with no tasks");
-  const int ncores = coreCount();
-  const uint32_t all_bits = (1u << unsigned(ncores)) - 1u;
-  if (core_mask == 0 || (core_mask & (core_mask - 1u)) != 0 || (core_mask & ~all_bits) != 0)
-    throw Error(-1, "RCDL npu: submit runs on one core (mask 1, 2 or 4)");
-  if (tasks.size() < (size_t(task_start) + task_count) * sizeof(abi::Task))
-    throw Error(-1, "RCDL npu: task buffer smaller than task_start + task_count descriptors");
+  int core = 0;
+  while (core < coreCount() && core_mask != 1u << core) ++core;
+  if (core == coreCount())
+    throw Error(-1, "RCDL npu: submit runs on one core (a mask of 1 << 0 .. " + std::to_string(coreCount() - 1) + ")");
+  if (tasks.size() < task_count * sizeof(abi::Task))
+    throw Error(-1, "RCDL npu: task buffer smaller than task_count descriptors");
   if (!(tasks.flags() & Buffer::kKernelMapping))  // (the driver reads it through that mapping, unchecked)
     throw Error(-1, "RCDL npu: a task buffer needs Buffer::kKernelMapping");
 
@@ -193,16 +170,14 @@ int64_t Device::submitRange(const Buffer& tasks, uint32_t task_start, uint32_t t
   // run noise (median 0.3% on YOLOv8n, 0.7% on ResNet18, NPU at 1 GHz).
   s.flags = abi::kJobPc;
   s.timeout = timeout_ms;
-  s.task_start = task_start;
+  s.task_start = 0;
   s.task_number = task_count;
   s.task_obj_addr = tasks.objAddr();
   s.core_mask = core_mask;
   s.fence_fd = -1;
   s.iommu_domain_id = uint32_t(domain_);
-  // One core runs everything: its slot is its own index (0 or 1 on RK3576).
-  int core = 0;
-  while ((1u << unsigned(core)) != core_mask) ++core;
-  s.subcore_task[core] = {task_start, task_count};
+  // One core runs everything: its slot is its own index.
+  s.subcore_task[core] = {0, task_count};
   if (xioctl(fd(), abi::kIoctlSubmit, &s) < 0) {
     const int e = errno;
     std::ostringstream os;

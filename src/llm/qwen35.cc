@@ -3777,6 +3777,7 @@ Model Model::load(const std::string& dir, const LoadOptions& options) {
   if (options.max_context < 1) fail("max_context must be positive");
   if (options.prefill_chunk < 3 || options.prefill_chunk > 512) fail("prefill_chunk must be 3..512");
   auto p = std::make_unique<Impl>(npu::Device::open());
+  if (p->dev.isRk3576()) fail("language models run on the RK3588 only (this is an RK3576)");
   p->opt = options;
   p->load(dir);
   return Model(std::move(p));

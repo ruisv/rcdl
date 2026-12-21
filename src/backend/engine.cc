@@ -105,6 +105,7 @@ int openCore(NpuCore c) {
   switch (c) {
     case NpuCore::Core1: return 1;
     case NpuCore::Core2: return 2;
+    case NpuCore::Core01: return npu::kAllCores;  // (both of an RK3576's cores; see initOpen)
     case NpuCore::Core012:
     case NpuCore::All: return npu::kAllCores;
     default: return 0;
@@ -117,8 +118,8 @@ int openCore(NpuCore c) {
 /// here is compiled for one core, so it picks when the engine is made. All
 /// of them on core 0 left the other two idle however many engines ran at
 /// once (YOLOv8n, three engines: 81 frames a second against 218 on a core
-/// each). Core01, which the open backend cannot split a model over, takes
-/// one of the two the same way.
+/// each). Core01, which on an RK3588 the open backend cannot split a model over,
+/// takes one of the two the same way.
 struct CoreLoad {
   std::mutex m;
   int live[3] = {0, 0, 0};
@@ -177,10 +178,12 @@ struct Engine::Open {
 };
 
 void Engine::initOpen(const std::string& path) {
+  detail::requireCores(core_);
   open_ = std::make_unique<Open>();
   open_->core = openCore(core_);
-  if (core_ == NpuCore::Auto || core_ == NpuCore::Core01) {
-    open_->core = takeCore(core_ == NpuCore::Auto ? 3 : 2);
+  const int cores = open_->dev.coreCount();
+  if (core_ == NpuCore::Auto || (core_ == NpuCore::Core01 && cores > 2)) {
+    open_->core = takeCore(core_ == NpuCore::Auto ? cores : 2);
     open_->taken = true;
   }
   open_->model = std::make_unique<npu::Model>(open_->dev, path, open_->core);
@@ -283,6 +286,14 @@ std::uint64_t Engine::handle() const noexcept { return rk_ ? rk_->handle() : 0; 
 bool Engine::rknnSupported() noexcept { return detail::rknnBuilt(); }
 
 int npuCoreCount() noexcept { return detail::npuCores(detail::soc()); }
+
+void detail::requireCores(NpuCore core) {
+  if (core == NpuCore::Auto || core == NpuCore::All) return;
+  const int n = npuCoreCount();
+  if ((int(core) >> n) != 0)
+    throw Error(-1, "RCDL: NpuCore mask " + std::to_string(int(core)) + " names a core this chip does not have (its NPU has " +
+                        std::to_string(n) + (n == 1 ? " core)" : " cores)"));
+}
 
 // --- introspection ------------------------------------------------------------
 

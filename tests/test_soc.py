@@ -71,8 +71,8 @@ def test_a_pool_of_three_loads_on_every_chip(rcdl_mod):
 
 
 def test_a_core_the_chip_lacks_is_named(rcdl_mod, model_path):
-    if rcdl_mod.npu_core_count() != 2 or model_path.endswith(".rnpu"):
-        pytest.skip("needs a chip with two NPU cores and an .rknn model")
+    if rcdl_mod.npu_core_count() != 2:
+        pytest.skip("needs a chip with two NPU cores")
     with pytest.raises(RuntimeError, match="2 cores"):
         rcdl_mod.Engine(model_path, core=rcdl_mod.NpuCore.CORE_2)
     # ... and ALL is whatever the chip has
@@ -82,8 +82,8 @@ def test_a_core_the_chip_lacks_is_named(rcdl_mod, model_path):
 
 def test_the_open_backend_names_a_chip_it_does_not_support(rcdl_mod, tmp_path):
     chip = _chip()
-    if chip in ("", "rk3588"):
-        pytest.skip("needs a Rockchip chip other than the RK3588")
+    if chip in ("", "rk3588", "rk3576"):
+        pytest.skip("needs a Rockchip chip other than the RK3588 and the RK3576")
     path = tmp_path / "model.rnpu"  # (refused before the file is read)
     path.write_bytes(b"\0" * 64)
     with pytest.raises(RuntimeError, match=f"(?i){chip[:5]}"):

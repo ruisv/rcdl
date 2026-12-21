@@ -16,6 +16,9 @@
 
 namespace rcdl::detail {
 
+/// Refuses an NpuCore this board's chip does not have, and says how many it has.
+void requireCores(NpuCore core);
+
 class RknnSession {
  public:
   /// Load an .rknn image and bind one buffer per input and output, filling

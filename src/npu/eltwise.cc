@@ -311,15 +311,6 @@ detail::Chain chainFor(const Device& dev, int core, const std::vector<TaskComman
   return core == kAllCores ? detail::buildSteps(dev, {tasks}) : detail::buildChain(dev, coreMaskOf(core, dev), tasks);
 }
 
-std::vector<detail::Chain> chainsFor(const Device& dev, int core, const std::vector<TaskCommands>& tasks) {
-  if (core == kAllCores) {
-    std::vector<detail::Chain> v;
-    v.push_back(detail::buildSteps(dev, {tasks}));
-    return v;
-  }
-  return detail::buildChains(dev, coreMaskOf(core, dev), tasks);
-}
-
 }  // namespace
 
 // -------------------------------------------------------------------- Add --
@@ -443,7 +434,7 @@ struct Add::Impl {
                       DPU_DATA_FORMAT_PROC_PRECISION(2);
       j.ew_cfg = DPU_EW_CFG_EW_DATA_MODE(1) | DPU_EW_CFG_EDATA_SIZE(2) | DPU_EW_CFG_EW_LUT_BYPASS(1) |
                  DPU_EW_CFG_EW_OP_SRC(1) | (d.relu ? 0 : DPU_EW_CFG_EW_RELU_BYPASS(1)) |
-                 (d.mul ? DPU_EW_CFG_EW_OP_TYPE(1) | DPU_EW_CFG_EW_OP_CVT_BYPASS(1) : DPU_EW_CFG_EW_ALU_ALGO(2));
+                 (d.mul ? DPU_EW_CFG_EW_OP_TYPE(1) | DPU_EW_CFG_EW_OP_CVT_BYPASS(1) : DPU_EW_CFG_EW_ALU_ALGO(d.max ? 0 : 2));
       j.out_scale = DPU_OUT_CVT_SCALE_FP32TOFP16_EN(1) | DPU_OUT_CVT_SCALE_OUT_CVT_SCALE(1);
       j.erdma_size = 2;
       j.rdma_feature_mode = 0x17849;  // fp16 in and processing, MRDMA fp16 -> fp32, from memory
@@ -650,29 +641,39 @@ struct DpuOp::Impl {
   std::unique_ptr<Buffer> a, b, out;
   Binding ba, bb, bo, bc;  // (bc: the per-channel operand, bn_mul_operand)
   detail::Chain chain;
-  std::vector<detail::Chain> chains;  // RK3576 reduce: one submission per fence task
   detail::ConstSlice pc;  // bn_mul_pc as fp16
-  std::unique_ptr<Buffer> rkS, rkR0, rkR1;  // RK3576 reduce scratch
+  std::unique_ptr<Buffer> rkS, rkR0, rkR1, rkP;  // RK3576 reduce scratch
+  detail::ConstSlice rkPad;                       // (and the limits of a last group's lanes)
   std::unique_ptr<Buffer> rkIn;             // RK3576 int8->fp16: padded input
   detail::ConstSlice rkBnTab;  // RK3576 scalar BS/BN record (folded into BN)
+  detail::ConstSlice rkBsTab;  // RK3576: the scalar beside a per-channel multiply (BS stage)
   uint32_t rkBnAddr = 0;
   bool rkBnScalar = false;
   double last_us = 0;
   explicit Impl(const Device& dv) : dev(dv) {}
 
   bool rkReduce() const { return dev.isRk3576() && d.reduce && !d.int8_in && !d.int8_out; }
+  /// The surfaces of 8 channels the maxima are taken of at a time.
+  unsigned rkReduceBlock() const { return std::clamp(divUp(unsigned(d.c) / 8, 2u), 1u, 16u); }
   void allocRkReduceScratch() {
     if (!rkReduce() || d.h != 1) return;
-    const unsigned M = unsigned(d.w), G = divUp(unsigned(d.c), 8u);
-    auto mk = [&](size_t bytes) {
+    const size_t surf = size_t(d.w) * 16;
+    const auto mk = [&](size_t bytes) {
       auto b = std::make_unique<Buffer>(dev, bytes, Buffer::kCacheable, mask);
       b->syncToDevice();
       return b;
     };
-    rkS = mk(((size_t(M) * 8 + 15u) / 16u) * 16u);
-    if (G > 1) {
-      rkR0 = mk(size_t(M) * 16);
-      rkR1 = mk(size_t(M) * 16);
+    rkS = mk((size_t(d.w) * 8 + 15) / 16 * 16);
+    if (d.c > 8) {
+      rkR0 = mk(surf * rkReduceBlock());
+      rkR1 = mk(surf * rkReduceBlock());
+    }
+    if (d.c % 8 != 0) {
+      rkP = mk(surf);
+      rkPad = detail::constAlloc(dev, surf, mask);
+      uint16_t* v = rkPad.as<uint16_t>();
+      for (size_t k = 0; k < size_t(d.w) * 8; ++k) v[k] = int(k % 8) < d.c % 8 ? 0x7bff : 0xfbff;
+      rkPad.syncToDevice();
     }
   }
 
@@ -732,19 +733,21 @@ struct DpuOp::Impl {
     return dpuTask(std::move(w));
   }
 
-  TaskCommands rkEwMaxTask(uint32_t src, uint32_t opbase, uint32_t dst, unsigned M) const {
+  /// The larger (`min`: the smaller) of n surfaces' values at src and at opbase, to dst.
+  TaskCommands rkEwTask(uint32_t src, uint32_t opbase, uint32_t dst, unsigned n, bool min = false) const {
+    const unsigned M = unsigned(d.w);
     DpuJob j;
     j.rk3576 = true;
     j.dst = dst;
     j.dst_surf_stride = M;
     j.width = M;
     j.height = 1;
-    j.channels = 8;
-    j.orig_channels = 8;
+    j.channels = 8 * n;
+    j.orig_channels = 8 * n;
     j.surface_add = M;
     j.rdma_width = M;
     j.rdma_height = 1;
-    j.rdma_channels = 8;
+    j.rdma_channels = 8 * n;
     j.src = src;
     j.erdma = true;
     j.erdma_size = 2;
@@ -764,7 +767,7 @@ struct DpuOp::Impl {
     j.rk_4044 = 2;
     j.rk_bs_ow = 0x00020000;
     j.rk_bn_cfg = 0x903;
-    j.rk_ew_cfg = 0x0000c0c0;
+    j.rk_ew_cfg = min ? 0x0001c0c0 : 0x0000c0c0;
     j.rk_relu = false;
     j.rk_40b8 = 0;
     j.rk_40c0 = 0x04440000;
@@ -782,42 +785,39 @@ struct DpuOp::Impl {
     return dpuTask(std::move(w));
   }
 
+  /// The RK3576's DPU has no maximum over the surfaces: they are compared with each other in
+  /// the element-wise stage, a block at a time and then the block's halves (an odd middle one
+  /// twice), and the last surface's 8 lanes in two tasks of the DPU's own modes, 8 to 4 to 1.
+  /// A last group of fewer than 8 channels has zeros in its other lanes: brought down to the
+  /// lowest value first, or a pixel whose channels are all negative came out 0.
   std::vector<TaskCommands> rk3576ReduceCommands() const {
-    const unsigned M = unsigned(d.w), G = divUp(unsigned(d.c), 8u);
+    const unsigned M = unsigned(d.w), full = unsigned(d.c) / 8, K = rkReduceBlock();
+    const uint32_t surf = M * 16, in = ba.addr(a);
     std::vector<TaskCommands> tasks;
-    uint32_t rfinal = ba.addr(a);
-    if (G > 1) {
-      const uint32_t base = ba.addr(a);
-      const size_t sb = size_t(M) * 16;
-      const uint32_t r0 = rkR0->dmaAddr(), r1 = rkR1->dmaAddr();
-      uint32_t cur = r0;
-      bool cur0 = true;
-      tasks.push_back(rkEwMaxTask(base, uint32_t(base + sb), r0, M));
-      for (unsigned g = 2; g < G; ++g) {
-        const uint32_t nxt = cur0 ? r1 : r0;
-        tasks.push_back(rkEwMaxTask(cur, uint32_t(base + size_t(g) * sb), nxt, M));
-        cur = nxt;
-        cur0 = !cur0;
-      }
-      rfinal = cur;
+    uint32_t cur = in;
+    const auto next = [&] { return cur == rkR0->dmaAddr() ? rkR1->dmaAddr() : rkR0->dmaAddr(); };
+    const auto larger = [&](uint32_t other, unsigned n) {
+      const uint32_t to = next();
+      tasks.push_back(rkEwTask(cur, other, to, n));
+      cur = to;
+    };
+    if (full > 1) {
+      for (unsigned g = K; g < full; g += K) larger(in + std::min(g, full - K) * surf, K);
+      for (unsigned n = K; n > 1; n = divUp(n, 2u)) larger(cur + (n - divUp(n, 2u)) * surf, divUp(n, 2u));
     }
-    const uint32_t sbase = rkS->dmaAddr();
-    for (unsigned x0 = 0; x0 < M; x0 += 128) {
-      const unsigned P = std::min(128u, M - x0);
-      tasks.push_back(rkReduceTask(uint32_t(rfinal + size_t(x0) * 16),
-                                   uint32_t(sbase + size_t(x0) * 8), P, 0x002b0000u));
+    if (d.c % 8 != 0) {
+      tasks.push_back(rkEwTask(in + full * surf, rkPad.dmaAddr(), rkP->dmaAddr(), 1, true));
+      if (full == 0)
+        cur = rkP->dmaAddr();
+      else
+        larger(rkP->dmaAddr(), 1);
     }
-    const unsigned W2 = divUp(M, 2u);
-    const uint32_t obase = bo.addr(out);
-    for (unsigned x0 = 0; x0 < W2; x0 += 64) {
-      const unsigned P = std::min(64u, W2 - x0);
-      tasks.push_back(rkReduceTask(uint32_t(sbase + size_t(x0) * 16),
-                                   uint32_t(obase + size_t(x0) * 4), P, 0x00290000u));
-    }
-    for (auto& t : tasks) {
-      t.core = 0;
-      t.fence = true;  // each task reads what the one before wrote: one submission each
-    }
+    const uint32_t lanes = rkS->dmaAddr(), to = bo.addr(out);
+    for (unsigned x0 = 0; x0 < M; x0 += 128)
+      tasks.push_back(rkReduceTask(cur + x0 * 16, lanes + x0 * 8, std::min(128u, M - x0), 0x002b0000u));
+    for (unsigned x0 = 0; x0 < divUp(M, 2u); x0 += 64)
+      tasks.push_back(rkReduceTask(lanes + x0 * 16, to + x0 * 4, std::min(64u, divUp(M, 2u) - x0), 0x00290000u));
+    for (auto& t : tasks) t.core = 0;
     return tasks;
   }
 
@@ -901,8 +901,6 @@ struct DpuOp::Impl {
 
   void buildRkTables() {
     if (!dev.isRk3576() || d.reduce) return;
-    const bool bnPc = bool(pc) || d.bn_mul_operand;
-    if (bnPc) return;
     const uint32_t prec = d.data_format & 7u;  // 0 int8, 1 int16, 2 fp16, 3 bf16
     const bool isFloat = (prec == 2 || prec == 3);
     const bool bsBypass = (d.bs_cfg & 1u) != 0;
@@ -911,6 +909,18 @@ struct DpuOp::Impl {
     const bool bnBypass = (d.bn_cfg & 1u) != 0;
     const bool bnAlu = !bnBypass && !(d.bn_cfg & 0x2u);
     const bool bnMul = !bnBypass && !(d.bn_cfg & 0x10u);
+    if (bool(pc) || d.bn_mul_operand) {
+      // The BN stage takes the channels' factors; one number for all of them goes to the BS
+      // stage, an fp16 operand from memory (what the vendor runtime does for x * constant).
+      if (bsAlu || bnAlu || (bsMul && prec != 2)) fail("RK3576 backend: a per-channel multiply takes only an fp16 factor beside it");
+      if (!bsMul) return;
+      if ((d.bs_mul >> 8) & 0x3fu) fail("RK3576 backend: a per-channel multiply takes no shift beside it");
+      rkBsTab = detail::constAlloc(dev, 64, this->mask);
+      std::memset(rkBsTab.as<uint8_t>(), 0, 64);
+      rkBsTab.as<uint16_t>()[0] = uint16_t(d.bs_mul >> 16);
+      rkBsTab.syncToDevice();
+      return;
+    }
     const bool scalar = bsAlu || bsMul || bnAlu || bnMul;
     rkBnScalar = scalar;
     if (!scalar) return;
@@ -1024,7 +1034,8 @@ struct DpuOp::Impl {
       j.rk_channel_cfg = i8inConv ? 0x0710u : 0x0f00u;
       j.rk_bn_cfg = 0x903;
       j.rk_relu = false;
-      j.rk_40b8 = 0;
+      // From the end of one output surface to the next: what the other core writes of it.
+      j.rk_40b8 = plane - (r1 - r0) * unsigned(d.w);
       j.rk_40c0 = 0x04440000u;
       j.rk_40c8 = 0;
       j.rk_40cc = 0;
@@ -1051,8 +1062,9 @@ struct DpuOp::Impl {
       j.rk_relu = ew_bypass ? false : ((ew & 0x200u) == 0u);
       j.rk_4044 = 2u;
       uint32_t default_ow = 0x20000u;
-      if (d.int8_in && !d.int8_out)
-        default_ow = 0x00021011u | (((divUp(unsigned(d.c), 8u) & 1u) == 0u) ? 0x100u : 0u);
+      // (a task moves 16 channels, two output surfaces, however many of them are the tensor's:
+      // set for one, 24 channels hang in the second task)
+      if (i8inConv) default_ow = 0x00021111u;
       j.rk_bs_ow = default_ow;
       // BS stage: bypassed on RK3576 (its scalar BS ops are folded into BN)
       j.rk_bs_cfg = 0x53u;
@@ -1067,6 +1079,12 @@ struct DpuOp::Impl {
         static const std::unique_ptr<Buffer> none;
         j.rk_bn_pc = d.bn_mul_operand ? bc.addr(none) : pc.dmaAddr();
         j.rk_bn_table = 0;
+        if (rkBsTab) {
+          j.rk_bs_cfg = 0x52u;
+          j.rk_bs_ow = 0u;
+          j.rk_table = rkBsTab.dmaAddr();
+          j.rk_brdma = 0x8u;
+        }
       } else if (rkBnScalar) {
         j.rk_bn_cfg = 0x40u;
         j.rk_nrdma = 0x1au;
@@ -1085,7 +1103,7 @@ struct DpuOp::Impl {
       j.out_scale = d.out_scale;
       j.out_shift = d.out_shift;
       // RDMA
-      j.rk_erdma = j.erdma ? 0x40000048u : 1u;
+      j.rk_erdma = (j.erdma ? 0x40000048u : 1u) | (rkBsTab ? 0x40u : 0u);
       uint32_t default_rdm = d.rdma_mode & ~0x7800u;
       if (d.int8_in && !d.int8_out) default_rdm |= 8u;  // signed int8 input
       j.rk_rdma_mode = default_rdm;
@@ -1178,7 +1196,7 @@ struct DpuOp::Impl {
   bool dirty = true;  // the own chain, built at the next run (in a Model it is never used)
   void compile() { dirty = true; }
   void build() {
-    chains = chainsFor(dev, core, commands());
+    chain = chainFor(dev, core, commands());
     dirty = false;
   }
 };
@@ -1234,13 +1252,7 @@ void DpuOp::run() {
   if (!p.ba.buf || (p.d.operand && !p.bb.buf) || (p.d.bn_mul_operand && !p.bc.buf) || !p.bo.buf)
     fail("DpuOp: bind its tensors before running it");
   if (p.dirty) p.build();
-  if (p.chains.size() == 1) {
-    p.last_us = runTimed(p.dev, p.chains[0], p.core);
-  } else {
-    const auto t0 = std::chrono::steady_clock::now();
-    for (const detail::Chain& c : p.chains) detail::runChain(p.dev, c, p.core);
-    p.last_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
-  }
+  p.last_us = runTimed(p.dev, p.chain, p.core);
   p.bo.buf->syncFromDevice();
 }
 size_t DpuOp::tensorBytes() const { return p_->bytes(); }

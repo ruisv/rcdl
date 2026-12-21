@@ -27,15 +27,24 @@ def fresh(rcdl):
     gc.collect()
 
 
+def pinned(rcdl):
+    """The chip's own choices of core, and what assigned_core says for each (3: all of them)."""
+    C = rcdl.NpuCore
+    if rcdl.npu_core_count() == 2:
+        return [(C.CORE_0, 0), (C.CORE_1, 1), (C.CORE_0_1, 3), (C.ALL, 3)]
+    return [(C.CORE_0, 0), (C.CORE_1, 1), (C.CORE_2, 2), (C.CORE_0_1_2, 3), (C.ALL, 3)]
+
+
 def test_auto_engines_take_a_core_each(rcdl, model):
     fresh(rcdl)
-    a, b, c = (rcdl.Engine(model) for _ in range(3))
-    assert sorted(e.assigned_core for e in (a, b, c)) == [0, 1, 2]
+    n = rcdl.npu_core_count()
+    es = [rcdl.Engine(model) for _ in range(n)]
+    assert sorted(e.assigned_core for e in es) == list(range(n))
 
 
 def test_a_released_core_is_taken_again(rcdl, model):
     fresh(rcdl)
-    es = [rcdl.Engine(model) for _ in range(3)]
+    es = [rcdl.Engine(model) for _ in range(rcdl.npu_core_count())]
     freed = es[1].assigned_core
     del es[1]
     gc.collect()
@@ -43,15 +52,14 @@ def test_a_released_core_is_taken_again(rcdl, model):
 
 
 def test_pinned_engines_stay_where_they_are_put(rcdl, model):
-    C = rcdl.NpuCore
-    for core, want in ((C.CORE_0, 0), (C.CORE_1, 1), (C.CORE_2, 2), (C.CORE_0_1_2, 3), (C.ALL, 3)):
+    for core, want in pinned(rcdl):
         assert rcdl.Engine(model, core=core).assigned_core == want
 
 
 def test_every_core_gives_the_same_bytes(rcdl, model):
     C = rcdl.NpuCore
     out = []
-    for core in (C.AUTO, C.CORE_0, C.CORE_1, C.CORE_2, C.CORE_0_1_2):
+    for core in (C.AUTO, *(core for core, _ in pinned(rcdl))):
         e = rcdl.Engine(model, core=core)
         rng = np.random.default_rng(5)
         for i in range(e.num_inputs):

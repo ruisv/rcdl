@@ -107,7 +107,6 @@ inline void emitPpu(std::vector<uint64_t>& r, const PpuJob& j) {
 /// 2x2 passes 64 and is wrong at 129; 4x4 passes 64, 7x7 32): 32, which
 /// every kernel measured passes.
 inline unsigned maxPoolTaskWidth(unsigned kernel_h, unsigned stride) {
-  if (stride >= 2 && kernel_h == 3) return 60u;  // (measured: 3x3/2 passes 60, hangs at 80)
   return stride >= 2 ? 32u : 80u / kernel_h;
 }
 

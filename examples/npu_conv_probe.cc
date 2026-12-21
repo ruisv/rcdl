@@ -979,112 +979,6 @@ bool runCase(const Device& dev, const Case& cs, int core, int iters, bool dump, 
     npu_us /= iters;
   }
 
-  // RK3576: the output stage clamps the requantized value at 0 before adding
-  // its offset, so the backend adds lift_acc to the accumulator and lowers the
-  // offset by lift_out. Model that exactly on the plain path.
-  bool lift_exact = false;
-  if (rq.lift_out != 0 && rq.truncate == 0 && !cs.act && !cs.prelu) {
-    if (cs.add && rq.mul.empty() && rq.lift_acc != 0) {
-      // Fused addend converted into the BS output unit (EW stage rounds half
-      // to even, measured), then the accumulator lift and the output converter.
-      for (int ew_mode = 0; ew_mode < 3 && !lift_exact; ++ew_mode) {
-        size_t bad = 0;
-        for (size_t i = 0; i < n_out; ++i) {
-          const int64_t a = (int64_t(addend[i]) - 128 + rq.add_offset) * int64_t(rq.add_scale);
-          const unsigned sh = rq.add_shift;
-          int64_t qa = a >> sh;
-          if (sh) {
-            const int64_t rem = a - (qa << sh), half = int64_t(1) << (sh - 1);
-            if (ew_mode == 1 && rem >= half) ++qa;
-            if (ew_mode == 2 && (rem > half || (rem == half && (qa & 1)))) ++qa;
-          }
-          const int64_t prod = (acc_raw[i] + rq.lift_acc + qa) * int64_t(rq.scale);
-          int64_t q = (prod + (rq.shift ? (int64_t(1) << (rq.shift - 1)) : 0)) >> rq.shift;
-          if (q < 0) q = 0;
-          if (cs.relu && q < rq.lift_out) q = rq.lift_out;
-          q += rq.offset - rq.lift_out;
-          if (out[i] != clampQ(q)) ++bad;
-        }
-        if (bad == 0) { lift_exact = true; if (diag) std::printf("  hw-lift-add (ew mode %d)\n", ew_mode); }
-        else if (diag && ew_mode == 2) std::printf("  hw-lift-add mismatches %zu / %zu\n", bad, n_out);
-      }
-    } else if (!cs.add && rq.mul.empty() && rq.lift_acc != 0) {
-      size_t bad = 0;
-      for (size_t i = 0; i < n_out; ++i) {
-        const int64_t prod = (acc_raw[i] + rq.lift_acc) * int64_t(rq.scale);
-        int64_t q = (prod + (rq.shift ? (int64_t(1) << (rq.shift - 1)) : 0)) >> rq.shift;
-        if (q < 0) q = 0;
-        if (cs.relu && q < rq.lift_out) q = rq.lift_out;
-        q += rq.offset - rq.lift_out;
-        if (out[i] != clampQ(q)) ++bad;
-      }
-      lift_exact = bad == 0;
-      if (diag && !lift_exact) std::printf("  hw-lift mismatches %zu / %zu\n", bad, n_out);
-    } else if (!cs.add && !rq.set_factor.empty() && rq.set_mul.size() == rq.set_factor.size() &&
-               rq.lift_acc_set.size() == rq.set_factor.size()) {
-      for (int bs_mode = 0; bs_mode < 3 && !lift_exact; ++bs_mode) {
-        size_t bad = 0;
-        for (size_t i = 0; i < n_out; ++i) {
-          const int oc = int(i % size_t(d.out_c));
-          const float f = regionFactor(d, i);
-          const size_t k = size_t(std::find(rq.set_factor.begin(), rq.set_factor.end(), f) - rq.set_factor.begin());
-          if (k >= rq.set_mul.size() || size_t(oc) >= rq.set_mul[k].size() ||
-              size_t(oc) >= rq.lift_acc_set[k].size()) { ++bad; continue; }
-          const int64_t a = acc_raw[i] + rq.lift_acc_set[k][size_t(oc)];
-          const int64_t v0 = a * int64_t(rq.set_mul[k][size_t(oc)]);
-          const unsigned sh = rq.bs_shift;
-          int64_t v;
-          if (bs_mode == 0) v = v0 >> sh;
-          else if (bs_mode == 1) v = (v0 + (sh ? (int64_t(1) << (sh - 1)) : 0)) >> sh;
-          else {
-            int64_t q = v0 >> sh;
-            if (sh) {
-              const int64_t rem = v0 - (q << sh), half = int64_t(1) << (sh - 1);
-              if (rem > half || (rem == half && (q & 1))) ++q;
-            }
-            v = q;
-          }
-          const int64_t prod = v * int64_t(rq.scale);
-          int64_t q = (prod + (rq.shift ? (int64_t(1) << (rq.shift - 1)) : 0)) >> rq.shift;
-          if (q < 0) q = 0;
-          if (cs.relu && q < rq.lift_out) q = rq.lift_out;
-          q += rq.offset - rq.lift_out;
-          if (out[i] != clampQ(q)) ++bad;
-        }
-        if (bad == 0) { lift_exact = true; if (diag) std::printf("  hw-lift-region (bs mode %d)\n", bs_mode); }
-        else if (diag && bs_mode == 0) std::printf("  hw-lift-region mismatches %zu / %zu\n", bad, n_out);
-      }
-    } else if (!cs.add && !rq.mul.empty() && rq.lift_acc_ch.size() == size_t(d.out_c)) {
-      for (int bs_mode = 0; bs_mode < 3; ++bs_mode) {
-        size_t bad = 0;
-        for (size_t i = 0; i < n_out; ++i) {
-          const int oc = int(i % size_t(d.out_c));
-          const int64_t a = acc_raw[i] + rq.lift_acc_ch[size_t(oc)];
-          const int64_t v0 = a * int64_t(rq.mul[size_t(oc)]);
-          const unsigned sh = rq.bs_shift;
-          int64_t v;
-          if (bs_mode == 0) v = v0 >> sh;
-          else if (bs_mode == 1) v = (v0 + (sh ? (int64_t(1) << (sh - 1)) : 0)) >> sh;
-          else {
-            int64_t q = v0 >> sh;
-            if (sh) {
-              const int64_t rem = v0 - (q << sh), half = int64_t(1) << (sh - 1);
-              if (rem > half || (rem == half && (q & 1))) ++q;
-            }
-            v = q;
-          }
-          const int64_t prod = v * int64_t(rq.scale);
-          int64_t q = (prod + (rq.shift ? (int64_t(1) << (rq.shift - 1)) : 0)) >> rq.shift;
-          if (q < 0) q = 0;
-          if (cs.relu && q < rq.lift_out) q = rq.lift_out;
-          q += rq.offset - rq.lift_out;
-          if (out[i] != clampQ(q)) ++bad;
-        }
-        if (bad == 0) { lift_exact = true; if (diag) std::printf("  hw-lift-pc (bs mode %d)\n", bs_mode); break; }
-        if (diag && bs_mode == 0) std::printf("  hw-lift-pc mismatches %zu / %zu\n", bad, n_out);
-      }
-    }
-  }
   bool prelu_exact = false;
   if (cs.prelu) {
     // RK3576 int8 PReLU (BN-stage PReLU with the vendor's fixed-point path):
@@ -1122,10 +1016,6 @@ bool runCase(const Device& dev, const Case& cs, int core, int iters, bool dump, 
         static const char* fin[] = {"floor", "round", "even"};
         matched += refs[r].name + (refs[r].name.empty() ? "" : "+") + fin[k];
       }
-  if (!exact && lift_exact) {
-    exact = true;
-    matched = "hw-lift";
-  }
   if (!exact && prelu_exact) {
     exact = true;
     matched = "hw-prelu";

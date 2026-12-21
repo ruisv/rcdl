@@ -1828,6 +1828,18 @@ void Model::run() {
   static const bool poison = std::getenv("RCDL_NPU_POISON") != nullptr;
   static const bool poison_warn = poison && std::string(std::getenv("RCDL_NPU_POISON")) == "warn";
   if (poison) std::fill(p.arena.begin(), p.arena.end(), std::numeric_limits<float>::quiet_NaN());
+  // Debugging: every NPU tensor but the inputs filled with a byte before the run. An operator
+  // that reads what no other has written then gives results that depend on the byte.
+  static const char* const fill = std::getenv("RCDL_NPU_FILL");
+  if (fill) {
+    std::vector<const Buffer*> keep;
+    for (const Impl::In& in : p.ins) keep.push_back(p.buf(in.tensor));
+    for (const auto& b : p.pool)
+      if (std::find(keep.begin(), keep.end(), b.get()) == keep.end()) {
+        std::memset(b->data(), std::atoi(fill), b->size());
+        b->syncToDevice();
+      }
+  }
   for (Impl::Step& s : p.steps) {
     const double a = nowUs();
     try {
