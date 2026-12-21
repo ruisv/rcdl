@@ -40,6 +40,7 @@
 #include <sstream>
 #include <thread>
 
+#include "cpu_kernels.h"
 #include "json.h"
 #include "ksplit.h"
 #include "link.h"
@@ -358,16 +359,9 @@ inline float silu(float x) { return x / (1.f + std::exp(-x)); }
 inline float sigmoid(float x) { return 1.f / (1.f + std::exp(-x)); }
 
 /// 1 / sqrt(mean(x^2) + eps), the sum in double.
-inline float rmsFactor(const float* x, int n, float eps) {
-  double s = 0;
-  for (int i = 0; i < n; ++i) s += double(x[i]) * x[i];
-  return 1.f / std::sqrt(float(s / n) + eps);
-}
+inline float rmsFactor(const float* x, int n, float eps) { return cpu::rmsFactor(x, n, eps); }
 
-inline void rmsnorm(const float* x, const float* g, float* y, int n, float eps) {
-  const float r = rmsFactor(x, n, eps);
-  for (int i = 0; i < n; ++i) y[i] = x[i] * r * g[i];
-}
+inline void rmsnorm(const float* x, const float* g, float* y, int n, float eps) { cpu::rmsnorm(x, g, y, n, eps); }
 
 /// Rows of K floats (ld apart) -> the NPU's fp16 layout of a row of M pixels,
 /// [K/8][M][8]; rows past `rows` are zero. Pixels t0..t1 of them (all: t1 < 0).
@@ -476,15 +470,7 @@ void fromNpu32(const float* src, int M, int rows, int N, const float* xs, const 
 
 /// The unnormalised Walsh-Hadamard transform in place (Sylvester order, n a
 /// power of 2): x -> x H, the converter's fwht().
-void fwht(float* x, int n) {
-  for (int h = 1; h < n; h *= 2)
-    for (int i = 0; i < n; i += 2 * h)
-      for (int j = i; j < i + h; ++j) {
-        const float a = x[j], b = x[j + h];
-        x[j] = a + b;
-        x[j + h] = a - b;
-      }
-}
+inline void fwht(float* x, int n) { cpu::fwht(x, n); }
 
 std::string readFile(const std::string& path) {
   std::ifstream f(path, std::ios::binary);
@@ -617,7 +603,11 @@ struct Model::Impl {
   // numbers each pair turns by (Qwen3.5's multimodal RoPE; all the first for text).
   struct Rope {
     int dim = 0;
+    int active = 0;   // leading pairs with non-zero inv_freq (pairs >= active stay unchanged)
+    int lut_len = 0;  // precomputed positions [0, lut_len)
     std::vector<float> inv_freq;
+    std::vector<float> cos_lut;  // [lut_len, active]
+    std::vector<float> sin_lut;  // [lut_len, active]
     std::vector<uint8_t> sel;
   };
 
@@ -1090,9 +1080,24 @@ struct Model::Impl {
       if (dim < 2 || dim > aDim || dim % 2 || freqs < 0 || freqs > dim / 2) fail("attention: bad rotary table");
       Rope r;
       r.dim = dim;
+      r.active = freqs;
       for (int i = 0; i < dim / 2; ++i)
         r.inv_freq.push_back(i < freqs ? float(1.0 / std::pow(theta, 2.0 * i / dim)) : 0.f);
       r.sel.assign(size_t(dim / 2), 0);
+      r.lut_len = std::min(opt.max_context, 8192);
+      if (r.active > 0 && r.lut_len > 0) {
+        r.cos_lut.resize(size_t(r.lut_len) * size_t(r.active));
+        r.sin_lut.resize(size_t(r.lut_len) * size_t(r.active));
+        for (int p = 0; p < r.lut_len; ++p) {
+          float* cp = &r.cos_lut[size_t(p) * size_t(r.active)];
+          float* sp = &r.sin_lut[size_t(p) * size_t(r.active)];
+          for (int i = 0; i < r.active; ++i) {
+            const float f = float(p) * r.inv_freq[size_t(i)];
+            cp[i] = std::cos(f);
+            sp[i] = std::sin(f);
+          }
+        }
+      }
       return r;
     };
     std::map<std::string, int> rope_of;  // layer type -> its table
@@ -1795,10 +1800,29 @@ struct Model::Impl {
 
   // ---- attention: norms, RoPE, cache, then each (head, token) --------------
   void rope(float* x, const int32_t* p3, const Rope& rt) const {
-    const int R = rt.dim / 2;
-    for (int i = 0; i < R; ++i) {
-      const float f = float(p3[rt.sel[size_t(i)]]) * rt.inv_freq[size_t(i)];
-      const float c = std::cos(f), s = std::sin(f), a = x[i], b = x[i + R];
+    const int R = rt.dim / 2, active = rt.active;
+    if (active == 0) return;
+    if (p3[0] == p3[1] && p3[0] == p3[2]) {
+      const int p = p3[0];
+      if (p >= 0 && p < rt.lut_len) {
+        const size_t off = size_t(p) * size_t(active);
+        cpu::applyRopeContiguous(x, rt.cos_lut.data() + off, rt.sin_lut.data() + off, R, active);
+        return;
+      }
+    }
+    for (int i = 0; i < active; ++i) {
+      const int p = p3[rt.sel[size_t(i)]];
+      float c, s;
+      if (p >= 0 && p < rt.lut_len) {
+        const size_t idx = size_t(p) * size_t(active) + size_t(i);
+        c = rt.cos_lut[idx];
+        s = rt.sin_lut[idx];
+      } else {
+        const float f = float(p) * rt.inv_freq[size_t(i)];
+        c = std::cos(f);
+        s = std::sin(f);
+      }
+      const float a = x[i], b = x[i + R];
       x[i] = a * c - b * s;
       x[i + R] = b * c + a * s;
     }
@@ -2120,38 +2144,51 @@ struct Model::Impl {
   /// The rows' queries (normed, rotated: into q) and their keys and values into the cache.
   void attentionKV(Layer& L, int rows, int pos0, int r0) {
     const int P = aProj, D = aDim, QH = aHeads * D, KO = gated ? 2 * QH : QH;  // KO: the keys' offset
-    for (int t = 0; t < rows; ++t) {
-      const float* pr = &proj[size_t(r0 + t) * P];
-      for (int hh = 0; hh < aHeads; ++hh) {
-        float* qq = &q[(size_t(t) * aHeads + hh) * D];
-        if (L.q_norm)
-          rmsnorm(pr + hh * D, L.q_norm, qq, D, eps);
-        else
-          std::memcpy(qq, pr + hh * D, size_t(D) * sizeof(float));
-        rope(qq, &rpos[size_t(pos0 + t) * 3], ropes[size_t(L.rope)]);
-      }
-      for (int kvh = 0; kvh < aKv; ++kvh) {
-        float k[512];
-        if (L.k_norm)
-          rmsnorm(pr + KO + kvh * D, L.k_norm, k, D, eps);
-        else
-          std::memcpy(k, pr + KO + kvh * D, size_t(D) * sizeof(float));
-        rope(k, &rpos[size_t(pos0 + t) * 3], ropes[size_t(L.rope)]);
-        const float* v = pr + KO + aKv * D + kvh * D;
-        if (L.ring) {  // both of its slots
-          const int s = (pos0 + t) % L.ring;
-          for (const int sl : {s, s + L.ring}) {
-            half* kd = &L.kc[rkAt(L, sl, kvh, 0)];
-            for (int i = 0; i < D; ++i) kd[size_t(i) * 16] = half(k[i]);
-            for (int i = 0; i < D; ++i) L.vc[rvAt(L, sl, kvh, i)] = half(v[i]);
-          }
-          continue;
+    const Rope& rt = ropes[size_t(L.rope)];
+    forRows(rows, [&](int t0, int t1, int) {
+      for (int t = t0; t < t1; ++t) {
+        const float* pr = &proj[size_t(r0 + t) * P];
+        const int32_t* p3 = &rpos[size_t(pos0 + t) * 3];
+        for (int hh = 0; hh < aHeads; ++hh) {
+          float* qq = &q[(size_t(t) * aHeads + hh) * D];
+          if (L.q_norm)
+            rmsnorm(pr + hh * D, L.q_norm, qq, D, eps);
+          else
+            std::memcpy(qq, pr + hh * D, size_t(D) * sizeof(float));
+          rope(qq, p3, rt);
         }
-        half* kd = &L.kc[kAt(pos0 + t, kvh, 0)];  // dim d at kd[d * 16]
-        for (int i = 0; i < D; ++i) kd[size_t(i) * 16] = half(k[i]);
-        for (int i = 0; i < D; ++i) L.vc[vAt(pos0 + t, kvh, i)] = half(v[i]);
+        for (int kvh = 0; kvh < aKv; ++kvh) {
+          float k[512];
+          if (L.k_norm)
+            rmsnorm(pr + KO + kvh * D, L.k_norm, k, D, eps);
+          else
+            std::memcpy(k, pr + KO + kvh * D, size_t(D) * sizeof(float));
+          rope(k, p3, rt);
+          const float* v = pr + KO + aKv * D + kvh * D;
+          if (L.ring) {  // both of its slots
+            const int s = (pos0 + t) % L.ring;
+            for (const int sl : {s, s + L.ring}) {
+              half* kd = &L.kc[rkAt(L, sl, kvh, 0)];
+              for (int i = 0; i < D; ++i) kd[size_t(i) * 16] = half(k[i]);
+              for (int b = 0; b < D; b += 16) {
+                half* vd = &L.vc[rvAt(L, sl, kvh, b)];
+                vst1q_f16(vd, vcombine_f16(vcvt_f16_f32(vld1q_f32(v + b)), vcvt_f16_f32(vld1q_f32(v + b + 4))));
+                vst1q_f16(vd + 8,
+                          vcombine_f16(vcvt_f16_f32(vld1q_f32(v + b + 8)), vcvt_f16_f32(vld1q_f32(v + b + 12))));
+              }
+            }
+            continue;
+          }
+          half* kd = &L.kc[kAt(pos0 + t, kvh, 0)];  // dim d at kd[d * 16]
+          for (int i = 0; i < D; ++i) kd[size_t(i) * 16] = half(k[i]);
+          for (int b = 0; b < D; b += 16) {
+            half* vd = &L.vc[vAt(pos0 + t, kvh, b)];
+            vst1q_f16(vd, vcombine_f16(vcvt_f16_f32(vld1q_f32(v + b)), vcvt_f16_f32(vld1q_f32(v + b + 4))));
+            vst1q_f16(vd + 8, vcombine_f16(vcvt_f16_f32(vld1q_f32(v + b + 8)), vcvt_f16_f32(vld1q_f32(v + b + 12))));
+          }
+        }
       }
-    }
+    });
   }
   /// A global layer's attention over the cache, causal (the rows' keys and values written).
   void attentionGlobal(Layer& L, int rows, int pos0, int r0) {
@@ -2709,26 +2746,9 @@ struct Model::Impl {
   }
 
   /// x -> x R for R = diag(s) H_n / sqrt(n), in place.
-  static void rotate(float* x, const float* s, int n) {
-    for (int i = 0; i < n; ++i) x[i] *= s[i];
-    fwht(x, n);
-    const float k = 1.f / std::sqrt(float(n));
-    for (int i = 0; i < n; ++i) x[i] *= k;
-  }
+  static void rotate(float* x, const float* s, int n) { cpu::rotate(x, s, n); }
   /// x -> x kron(O, diag(s) H_b / sqrt(b)): the down projection's input.
-  void rotateDown(float* x, float* u) const {
-    for (int i = 0; i < dm; ++i) rotate(x + size_t(i) * dblock, s_down, dblock);
-    std::copy(x, x + size_t(dm) * dblock, u);
-    for (int j = 0; j < dm; ++j) {
-      float* o = x + size_t(j) * dblock;
-      std::fill(o, o + dblock, 0.f);
-      for (int i = 0; i < dm; ++i) {
-        const float a = o_down[i * dm + j];
-        const float* ui = u + size_t(i) * dblock;
-        for (int c = 0; c < dblock; ++c) o[c] += a * ui[c];
-      }
-    }
-  }
+  void rotateDown(float* x, float* u) const { cpu::rotateDown(x, u, s_down, o_down, dm, dblock); }
   /// A final norm, x / rms(x) times its factor g; in the rotated basis the
   /// factor acts as Q^T diag(g) Q, a transform on each side.
   void finalNorm(const float* x, float* y, const float* g) const {
@@ -2943,14 +2963,10 @@ struct Model::Impl {
   /// side: the norm needs that basis) and its normed form joins the stream's, (rmsnorm(x) g) Q; x is
   /// overwritten then.
   void addNormed(float* h, float* x, const float* g) const {
-    const float r = rmsFactor(x, H, eps);
-    if (rotated) {
-      for (int i = 0; i < H; ++i) x[i] = x[i] * r * g[i];
-      rotate(x, s0, H);  // (rm == 1: load() checked)
-      for (int i = 0; i < H; ++i) h[i] += x[i];
-      return;
-    }
-    for (int i = 0; i < H; ++i) h[i] += x[i] * r * g[i];
+    if (rotated)
+      cpu::addNormedRotated(h, x, g, s0, H, eps);
+    else
+      cpu::addNormedPlain(h, x, g, H, eps);
   }
 
   /// fn(t0, t1, worker) over rows 0..rows in ranges, on the threads when there are
