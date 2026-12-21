@@ -4,6 +4,11 @@
 
 RCDL 的所有重要变更都记录在这里。格式遵循 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/spec/v2.0.0.html)。
 
+## [Unreleased]
+
+### 修复
+- **RGA：灰度图转 RGB 或 YUV 时颜色错误。**RGA2 把 GRAY8 源图的亮度同时当成色度用，灰度 64 会变成 RGB (0, 133, 0)，而接口返回成功。RK3588 上，源和目标都低于 4 GB 时会走到这条路径：用 `system-dma32` 分配的缓冲区，或内存不超过 4 GB 的板子上的任何缓冲区。现在这种转换由 CPU 完成；明确要求 `rga` 时会报错。GRAY8 到 GRAY8、RGB 或 NV12 到 GRAY8 不受影响。
+
 ## [0.11.0] - 2026-12-21
 
 ### 新增

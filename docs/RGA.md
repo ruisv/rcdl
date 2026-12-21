@@ -604,7 +604,7 @@ done
 | `RGB888` | `RK_FORMAT_RGB_888` | what an `--input-order rgb` model wants |
 | `BGR888` | `RK_FORMAT_BGR_888` | what `cv::imread` gives you |
 | `RGBA8888` / `BGRA8888` | `RK_FORMAT_RGBA_8888` / `RK_FORMAT_BGRA_8888` | |
-| `GRAY8` | `RK_FORMAT_YCbCr_400` | 8-bit luma; **not** `RK_FORMAT_Y4`, which is 4 bits. RGA2 only — needs both buffers below 4 GB (§3.1) |
+| `GRAY8` | `RK_FORMAT_YCbCr_400` | 8-bit luma; **not** `RK_FORMAT_Y4`, which is 4 bits. As a source only to `GRAY8`: RGA2 takes the luma for the chroma as well (grey 64 → RGB 0, 133, 0; measured on RK3588 and RK3576), so RCDL converts GRAY8 to RGB or YUV with the CPU. RGA2 only — needs both buffers below 4 GB (§3.1) |
 | `NV12` | `RK_FORMAT_YCbCr_420_SP` | the VPU's native output |
 | `NV21` | `RK_FORMAT_YCrCb_420_SP` | |
 | `YUV420P` | `RK_FORMAT_YCbCr_420_P` | |

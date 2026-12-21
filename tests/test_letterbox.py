@@ -447,14 +447,17 @@ def test_rga_stride_alignment_rule(rga, fmt, align):
 
 
 def test_gray8_falls_back_to_cpu(rga):
-    """GRAY8 fails at SUBMIT on this board in every direction (the driver routes
-    RK_FORMAT_YCbCr_400 to the RGA2 core, which cannot address memory above
-    4 GB). Auto must produce a correct image anyway."""
+    """GRAY8 to a colour format is the CPU's on every chip: RGA2 takes the luma for
+    the chroma too and reports success (grey 64 came out as RGB 0, 133, 0). Auto must
+    give a grey image, and asking for RGA must say no rather than give a green one."""
     g = np.tile(np.arange(640, dtype=np.uint8), (480, 1))
     out, _, used = rga.letterbox(g, 320, 320, src_fmt="gray8", dst_fmt="rgb888",
                                  backend="auto")
     assert used == "cpu"
     assert out.shape == (320, 320, 3)
+    assert (out[..., 0] == out[..., 1]).all() and (out[..., 1] == out[..., 2]).all()
+    with pytest.raises(RuntimeError, match="GRAY8"):
+        rga.letterbox(g, 320, 320, src_fmt="gray8", dst_fmt="rgb888", backend="rga")
 
 
 def test_auto_falls_back_when_rga_cannot(rga):

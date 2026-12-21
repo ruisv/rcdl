@@ -526,6 +526,13 @@ bool needsRga2(const ImageView& src, const ImageView& dst, std::string* why) noe
 
 // The core an op runs on, or a reason it cannot run at all (false).
 bool coreFor(const ImageView& src, const ImageView& dst, int* core, std::string* why) noexcept {
+  // RGA2 takes a GRAY8 source's luma for its chroma as well: a grey of 64 comes out
+  // as RGB (0, 133, 0), or as NV12 with U = V = 64 (measured on RK3588 and RK3576;
+  // im2d reports success). Only GRAY8 -> GRAY8 is right.
+  if (src.format == PixelFormat::GRAY8 && dst.format != PixelFormat::GRAY8) {
+    if (why != nullptr) *why = std::string("GRAY8 -> ") + formatName(dst.format) + ": RGA reads the luma as chroma too";
+    return false;
+  }
   std::string feature;
   if (!needsRga2(src, dst, &feature)) {
     *core = kMaskRga3;

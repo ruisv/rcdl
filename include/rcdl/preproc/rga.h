@@ -67,7 +67,8 @@ int toRgaFormat(PixelFormat f) noexcept;
 /// librga has no BT.709 full-range mode, and no core on RK3588 accepts an
 /// RGB -> YUV BT.709 job. Anything else that crosses between RGB and YUV is a
 /// "no" here, and so is an RGA2-only op (GRAY8, a scale ratio beyond 8x) on
-/// buffers RGA2 cannot reach — see the header comment.
+/// buffers RGA2 cannot reach — see the header comment — and GRAY8 to anything but
+/// GRAY8, whose colours come out wrong.
 bool rgaCanHandle(const ImageView& dst, const ImageView& src, std::string* why = nullptr,
                   YuvColorSpace yuv = {}) noexcept;
 

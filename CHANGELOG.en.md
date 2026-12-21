@@ -6,6 +6,11 @@ All notable changes to RCDL are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres
 to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- **RGA: GRAY8 converted to RGB or YUV came out in the wrong colours.** RGA2 takes a GRAY8 source's luma for its chroma as well: a grey of 64 became RGB (0, 133, 0), with success reported. On an RK3588 it happened with both buffers below 4 GB: ones from `system-dma32`, or any buffer on a board with at most 4 GB of memory. The CPU now does these conversions, and asking for `rga` explicitly is an error. GRAY8 to GRAY8 and RGB or NV12 to GRAY8 are not affected.
+
 ## [0.11.0] - 2026-12-21
 
 ### Added
