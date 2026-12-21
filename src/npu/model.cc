@@ -686,7 +686,13 @@ struct Model::Impl {
       const int64_t last_ax = int64_t(x->shape.size()) - 1;
       if (s1.in[0] != t0 || axes.size() != 1 || (axes[0] != last_ax && axes[0] != -1)) continue;
       cpu::Tensor* t1 = s1.out[0];
-      if (t1->numel() != M) continue;
+      // One value per row, in x's shape with its last axis 1 (kept by ReduceMean), so that the
+      // Mul(x, factor) below broadcasts it along each row as the fused kernel does.
+      auto perRow = [&](const cpu::Tensor* t) {
+        return t->shape.size() == x->shape.size() && t->shape.back() == 1 &&
+               std::equal(x->shape.begin(), x->shape.end() - 1, t->shape.begin());
+      };
+      if (t1->numel() != M || !perRow(t1)) continue;
 
       // Add(t1, eps) in either order.
       float eps = 0.f;
@@ -706,7 +712,7 @@ struct Model::Impl {
       float num = 0.f;
       if (!isConstScalar(s4.in[0], &num) || s4.in[1] != t3) continue;
       cpu::Tensor* t4 = s4.out[0];
-      if (t4->numel() != M) continue;
+      if (t4->numel() != M || !perRow(t4)) continue;
 
       // All intermediates t0..t3 must have a single reader (the next step).
       if (readersOf(t0) != 1 || readersOf(t1) != 1 || readersOf(t2) != 1 || readersOf(t3) != 1) continue;
@@ -831,6 +837,10 @@ struct Model::Impl {
       if (!T.f16) continue;
       const std::string op = (*u.node)["op"].asStr();
       if (op != "Add" && op != "Mul") continue;
+      // An addition of the scaled value: with a power-of-two scale (the compiler's fp16 scales) the
+      // product is exact, so whether the compiler fuses the two the sum is the unfused one.
+      int ex = 0;
+      if (op == "Add" && std::frexp(T.q.scale, &ex) != 0.5f) continue;
       if (u.in.size() != 2 || u.out.size() != 1) continue;
       cpu::Tensor* tmp = c.to_cpu;
       cpu::Tensor* other = u.in[0] == tmp ? u.in[1] : (u.in[1] == tmp ? u.in[0] : nullptr);

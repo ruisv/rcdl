@@ -1,5 +1,6 @@
-// Native unit tests for src/npu/cpu_opt.h and src/npu/layout.h (NEON fast paths vs scalar reference).
-// Compiles cleanly on both x86_64 host (scalar fallback) and aarch64 RK3588 (ARM NEON).
+// Native unit tests for src/npu/cpu_opt.h and src/npu/layout.h: the fused kernels give the unfused
+// steps' results bit for bit, and the NEON loops the scalar ones'. Compiles on an x86_64 host (scalar
+// fallback) and on aarch64 (NEON).
 #include "cpu_opt.h"
 #include "layout.h"
 
@@ -29,51 +30,89 @@ float maxAbsDiff(const std::vector<float>& a, const std::vector<float>& b) {
   return m;
 }
 
+// Activations with a few large outliers, as transformer rows have.
+std::vector<float> rows(std::mt19937& rng, size_t n, float scale) {
+  std::normal_distribution<float> d(0.f, scale);
+  std::vector<float> v(n);
+  for (float& x : v) x = d(rng);
+  for (size_t k = 0; k < n / 64 + 1; ++k) v[rng() % n] *= 30.f;
+  return v;
+}
+
+// The unfused chain's factor, step by step as the CPU kernels compute it: Pow(x, 2) in float,
+// ReduceMean in order in double, Add(eps), Sqrt and Div(num, .) in float.
+std::vector<float> chainFactor(const std::vector<float>& x, size_t M, size_t D, float eps, float num) {
+  std::vector<float> sq(M * D), mean(M), f(M);
+  for (size_t i = 0; i < M * D; ++i) sq[i] = x[i] * x[i];
+  for (size_t m = 0; m < M; ++m) {
+    double s = 0.0;
+    for (size_t j = 0; j < D; ++j) s += double(sq[m * D + j]);
+    s /= double(D);
+    mean[m] = float(s);
+  }
+  for (size_t m = 0; m < M; ++m) {
+    const float a = mean[m] + eps;
+    const float q = std::sqrt(a);
+    f[m] = num / q;
+  }
+  return f;
+}
+
+bool same(const void* a, const void* b, size_t bytes) { return std::memcmp(a, b, bytes) == 0; }
+
 void testRmsScaleAndNorm() {
   std::mt19937 rng(42);
-  std::uniform_real_distribution<float> dist(-3.f, 3.f);
-  const float eps = 1e-6f;
-  for (size_t D : {1, 7, 16, 64, 1024, 1029}) {
-    const size_t M = 13;
-    std::vector<float> x(M * D), w(D);
-    for (float& v : x) v = dist(rng);
-    for (float& v : w) v = dist(rng);
+  for (size_t D : {1, 3, 7, 16, 64, 1024, 1029, 1152}) {
+    for (size_t M : {1, 7, 8, 13, 37}) {
+      for (float num : {1.f, 2.f}) {
+        const float eps = 1e-6f;
+        const std::vector<float> x = rows(rng, M * D, 1.f + float(D % 5)), w = rows(rng, D, 1.f);
+        const std::vector<float> f = chainFactor(x, M, D, eps, num);
+        std::vector<float> r(M);
+        cpu_opt::rmsScaleRows(x.data(), r.data(), D, 0, M, eps, num);
+        check(same(f.data(), r.data(), M * sizeof(float)), "rmsScaleRows: the unfused chain's factors");
 
-    std::vector<float> r_ref(M), r_got(M);
-    cpu_opt::rmsScaleRowsScalar(x.data(), r_ref.data(), D, 0, M, eps, 1.f);
-    cpu_opt::rmsScaleRows(x.data(), r_got.data(), D, 0, M, eps, 1.f);
-    check(maxAbsDiff(r_ref, r_got) <= 1e-5f, "rmsScaleRows parity");
-
-    std::vector<float> y_ref(M * D), y_got(M * D);
-    cpu_opt::rmsNormRowsScalar(x.data(), w.data(), y_ref.data(), D, 0, M, eps, 1.f);
-    cpu_opt::rmsNormRows(x.data(), w.data(), y_got.data(), D, 0, M, eps, 1.f);
-    check(maxAbsDiff(y_ref, y_got) <= 1e-5f, "rmsNormRows parity");
-
-    // In-place safety check (y == x).
-    std::vector<float> x_ip = x;
-    cpu_opt::rmsNormRows(x_ip.data(), w.data(), x_ip.data(), D, 0, M, eps, 1.f);
-    check(maxAbsDiff(y_ref, x_ip) <= 1e-5f, "rmsNormRows in-place parity");
+        std::vector<float> ref(M * D), y(M * D);  // Mul(x, factor), then Mul(., w)
+        for (size_t m = 0; m < M; ++m)
+          for (size_t j = 0; j < D; ++j) {
+            const float t = x[m * D + j] * f[m];
+            ref[m * D + j] = t * w[j];
+          }
+        cpu_opt::rmsNormRows(x.data(), w.data(), y.data(), D, 0, M, eps, num);
+        check(same(ref.data(), y.data(), M * D * sizeof(float)), "rmsNormRows: the unfused chain's rows");
+        std::vector<float> ip = x;
+        cpu_opt::rmsNormRows(ip.data(), w.data(), ip.data(), D, 0, M, eps, num);
+        check(same(ref.data(), ip.data(), M * D * sizeof(float)), "rmsNormRows in place");
+        // a range of rows only, as parallelFor hands them out
+        std::vector<float> part(M * D, 0.f);
+        cpu_opt::rmsNormRows(x.data(), w.data(), part.data(), D, M / 3, M, eps, num);
+        check(same(ref.data() + (M / 3) * D, part.data() + (M / 3) * D, (M - M / 3) * D * sizeof(float)),
+              "rmsNormRows over a range of rows");
+      }
+    }
   }
 }
 
 void testRmsNormToNpuF16() {
   std::mt19937 rng(99);
-  std::uniform_real_distribution<float> dist(-2.5f, 2.5f);
   const float eps = 1e-5f;
-  for (size_t C : {1, 8, 13, 64, 1024}) {
-    const size_t HW = 19;
-    const size_t G = (C + 7) / 8;
-    std::vector<float> x(HW * C), w(C);
-    for (float& v : x) v = dist(rng);
-    for (float& v : w) v = dist(rng);
-    for (float inv_s : {1.f, 0.5f}) {
-      std::vector<uint16_t> ref(G * HW * 8, 0xbeef), got(G * HW * 8, 0xbeef);
-      cpu_opt::rmsNormToNpuF16RowsScalar(x.data(), w.data(), ref.data(), HW, C, 0, HW, eps, 1.f, inv_s);
-      cpu_opt::rmsNormToNpuF16Rows(x.data(), w.data(), got.data(), HW, C, 0, HW, eps, 1.f, inv_s);
-      float max_d = 0.f;
-      for (size_t i = 0; i < ref.size(); ++i)
-        max_d = std::max(max_d, std::fabs(fromHalf(ref[i]) - fromHalf(got[i])));
-      check(max_d <= 1e-3f, "rmsNormToNpuF16Rows parity");
+  for (size_t C : {1, 8, 13, 64, 1024, 1152}) {
+    for (size_t HW : {1, 7, 19, 40}) {
+      const size_t G = (C + 7) / 8;
+      const std::vector<float> x = rows(rng, HW * C, 2.f), w = rows(rng, C, 1.f);
+      const std::vector<float> f = chainFactor(x, HW, C, eps, 1.f);
+      for (float inv_s : {1.f, 0.5f, 0.3f}) {
+        // the unfused norm's rows, then CpuToNpu: x 1 / scale, fp16, [C/8][HW][8] with zero padding
+        std::vector<uint16_t> ref(G * HW * 8, 0), got(G * HW * 8, 0xbeef);
+        for (size_t m = 0; m < HW; ++m)
+          for (size_t c = 0; c < C; ++c) {
+            const float t = x[m * C + c] * f[m];
+            const float y = t * w[c];
+            ref[((c / 8) * HW + m) * 8 + c % 8] = toHalf(y * inv_s);
+          }
+        cpu_opt::rmsNormToNpuF16Rows(x.data(), w.data(), got.data(), HW, C, 0, HW, eps, 1.f, inv_s);
+        check(same(ref.data(), got.data(), ref.size() * sizeof(uint16_t)), "rmsNormToNpuF16Rows: the unfused chain's fp16");
+      }
     }
   }
 }
@@ -103,7 +142,7 @@ void testBinaryOps() {
 
     cpu_opt::vecBinary<cpu_opt::BinOp::kDiv>(a.data(), b.data(), got.data(), n);
     for (int64_t i = 0; i < n; ++i) ref[static_cast<size_t>(i)] = a[static_cast<size_t>(i)] / b[static_cast<size_t>(i)];
-    check(maxAbsDiff(ref, got) <= 1e-6f, "vecBinary kDiv");
+    check(maxAbsDiff(ref, got) == 0.f, "vecBinary kDiv");
 
     cpu_opt::vecBinaryScalarR<cpu_opt::BinOp::kMul>(a.data(), 2.25f, got.data(), n);
     for (int64_t i = 0; i < n; ++i) ref[static_cast<size_t>(i)] = a[static_cast<size_t>(i)] * 2.25f;

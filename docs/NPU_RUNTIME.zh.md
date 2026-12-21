@@ -342,8 +342,17 @@ prog.run();                       // 最后一个任务完成时返回
    - *单个算子的表。* 一个逐元素算子如果是某个转到 CPU 的 int8 张量的唯一读者，并且紧跟在
      转换之后（前面可以有若干与常数做的加、减、乘、除），它就变成一张 256 个值的表，在张量
      转过来时查表。
-   - 两种表的改写用 `RCDL_NPU_NO_TABLE` 关闭。设置了 `RCDL_NPU_DUMP` 或 `RCDL_NPU_POISON`
-     时，这三种改写都不做，以便每个中间张量都可见。
+   - 两种表的改写用 `RCDL_NPU_NO_TABLE` 关闭。
+   - *一步完成的 RMSNorm。* 导出器给 RMSNorm 生成的那串算子：`Pow(x, 2)`、沿最后一维的
+     `ReduceMean`、`Add(eps)`、`Sqrt`、`Div(常数, .)`，中间张量都只被下一步读取，就变成放在
+     这串算子最后一步的一个内核；其后乘以因子、乘以每通道一个值的权重，以及把结果以 fp16
+     rows 布局 `CpuToNpu`，也一并并入。内核按原来每一步的顺序做同样的运算（平方按顺序以
+     double 累加），所以数值与不融合时相同。
+   - *转换连同其后的加法或乘法。* 一个整张、rows 布局的 fp16 `NpuToCpu`，后面紧跟与同形张量
+     的 `Add` 或 `Mul`，且这一步是转换结果的唯一读者，就变成一遍读 NPU 张量、直接写出和或积
+     的循环（加法只在张量的 scale 是 2 的幂时这样做：乘以它是精确的）。
+   - 后两种用 `RCDL_NPU_NO_FUSE` 关闭。设置了 `RCDL_NPU_DUMP` 或 `RCDL_NPU_POISON` 时，这些
+     改写都不做，以便每个中间张量都可见。
 
 构造失败时抛出 `rcdl::Error`，消息会以算子和输出张量指明出错的节点，例如
 `NpuConv -> <tensor name>: ...`。
@@ -983,6 +992,7 @@ onnxruntime 对比（见[调试与性能分析](#调试与性能分析)）。`sc
 | `RCDL_NPU_ONE_BY_ONE` | 关 | 设置：每个 NPU 算子单独成段、单独提交 | 加载模型时 | 仅用于调试 |
 | `RCDL_NPU_NO_TABLE` | 关 | 设置：CPU 一侧不使用 int8 查表（见[加载模型](#加载模型)） | 加载模型时 | 对比、调试 |
 | `RCDL_NPU_NO_DIRECT` | 关 | 设置：运行时权重经过 CPU 上的浮点副本，而不是直接从 NPU 张量读取 | 加载模型时 | 对比、调试 |
+| `RCDL_NPU_NO_FUSE` | 关 | 设置：RMSNorm 的算子串、以及后接加法或乘法的 fp16 转换都逐步执行（见[加载模型](#加载模型)） | 加载模型时 | 对比、调试 |
 | `RCDL_NPU_LEAKY_LUT` | 关 | 设置：int8 LeakyReLU 走查找表，而不是 BN 阶段精确的 PReLU | 构建第一个卷积时 | 对比、调试 |
 | `RCDL_NPU_UCLAMP` | 0（关） | 0..1024 之间的 N：调度器的最低利用率（uclamp_min），每次运行期间作用于运行模型的线程，工作线程则从启动起一直生效。内核或权限不允许时静默不生效。 | 每个进程一次 | 调优；默认关闭，因为实测没有更好 |
 | `RCDL_NPU_SPIN` | 开 | `0`：运行期间空闲的工作线程睡眠而不是自旋。占用的 CPU 更少，在 `schedutil` 下运行更慢。 | 每个进程一次 | 调优 |
@@ -1105,7 +1115,7 @@ python3 -c "import numpy as np; r = np.load('model.npz'); np.save('in0.npy', r['
 | 三核出错、单核正确 | 分别用 `--core 0` 和 `--core 3` 运行 `rnpu.check`，然后用 `--core 3` 在 probe 中复现该算子 |
 | 输出中有 NaN | `RCDL_NPU_POISON=1` 会指出第一个读取了从未写入的内存、或从不含 NaN 的输入算出 NaN 的 CPU 步骤 |
 | 输出偏离浮点模型 | `RCDL_NPU_DUMP` 加 `RCDL_NPU_NO_REUSE`，然后用 `rnpu.trace` 和 `rnpu.opcheck` |
-| 怀疑是加载时的改写 | 设 `RCDL_NPU_NO_TABLE=1` 或 `RCDL_NPU_NO_DIRECT=1` 后对比 |
+| 怀疑是加载时的改写 | 设 `RCDL_NPU_NO_TABLE=1`、`RCDL_NPU_NO_DIRECT=1` 或 `RCDL_NPU_NO_FUSE=1` 后对比 |
 | 怀疑某个寄存器配置 | `npu_conv_probe --dump-regcmd` 配合 `scripts/npu_regcmd_decode.py`；DPU 的设置用 `npu_dpu_raw` |
 
 ### 常见错误

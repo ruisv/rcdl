@@ -419,8 +419,23 @@ before the first run:
      conversion (with any additions, subtractions, multiplications or
      divisions by one constant number before it), becomes a table of its 256
      values, looked up as the tensor comes over.
-   - The two table rewrites are off with `RCDL_NPU_NO_TABLE`. None of the
-     three runs with `RCDL_NPU_DUMP` or `RCDL_NPU_POISON` set, so that every
+   - The two table rewrites are off with `RCDL_NPU_NO_TABLE`.
+   - *RMSNorm in one step.* The chain an exporter makes of RMSNorm,
+     `Pow(x, 2)`, `ReduceMean` over the last axis, `Add(eps)`, `Sqrt`,
+     `Div(number, .)`, with its intermediate tensors read by the next step
+     alone, becomes one kernel in the chain's last step; the multiplications
+     by the factor and by a weight of one value per channel after it, and a
+     `CpuToNpu` of the result in fp16 rows, join it. The kernel does each
+     step's arithmetic in the same order (the squares added in order, in
+     double), so the numbers are the unfused chain's.
+   - *A conversion with its addition or multiplication.* A whole fp16
+     `NpuToCpu` in rows followed by an `Add` or `Mul` of a tensor of the same
+     shape, the only reader of the converted tensor, becomes one pass that
+     reads the NPU tensor and writes the sum or product (an addition only
+     when the tensor's scale is a power of two, by which a product is
+     exact).
+   - The last two are off with `RCDL_NPU_NO_FUSE`. None of these rewrites
+     runs with `RCDL_NPU_DUMP` or `RCDL_NPU_POISON` set, so that every
      intermediate tensor stays visible.
 
 Construction throws `rcdl::Error` with a message that names the node by its
@@ -1135,6 +1150,7 @@ including `0`; the others say which values count.
 | `RCDL_NPU_ONE_BY_ONE` | off | Set: every NPU operator is a segment and a submission of its own | Model load | Debugging only |
 | `RCDL_NPU_NO_TABLE` | off | Set: no int8 tables on the CPU side ([Loading a model](#loading-a-model)) | Model load | Comparison, debugging |
 | `RCDL_NPU_NO_DIRECT` | off | Set: run-time weights go through the CPU's float copy instead of straight from the NPU tensor | Model load | Comparison, debugging |
+| `RCDL_NPU_NO_FUSE` | off | Set: RMSNorm chains and fp16 conversions followed by an addition or multiplication run step by step ([Loading a model](#loading-a-model)) | Model load | Comparison, debugging |
 | `RCDL_NPU_LEAKY_LUT` | off | Set: int8 LeakyReLU through the lookup table instead of the BN stage's exact PReLU | First convolution built | Comparison, debugging |
 | `RCDL_NPU_UCLAMP` | 0 (off) | N in 0..1024: the scheduler's minimum utilisation (uclamp_min) for the thread that runs the model, during each run, and for the worker threads from their start. Silently not applied where the kernel or the permissions do not allow it. | Once per process | Tuning; off because it measured no better |
 | `RCDL_NPU_SPIN` | on | `0`: idle worker threads sleep during a run instead of spinning. That uses less CPU and runs slower under `schedutil`. | Once per process | Tuning |
@@ -1274,7 +1290,7 @@ python3 -c "import numpy as np; r = np.load('model.npz'); np.save('in0.npy', r['
 | Wrong on three cores, right on one | Run `rnpu.check` with `--core 0` and with `--core 3`, then reproduce the operator in a probe with `--core 3` |
 | NaN in the outputs | `RCDL_NPU_POISON=1` names the first CPU step that reads memory it never wrote, or makes NaN from inputs without any |
 | Outputs drift from the float model | `RCDL_NPU_DUMP` with `RCDL_NPU_NO_REUSE`, then `rnpu.trace` and `rnpu.opcheck` |
-| A load-time rewrite is suspected | `RCDL_NPU_NO_TABLE=1` or `RCDL_NPU_NO_DIRECT=1`, and compare |
+| A load-time rewrite is suspected | `RCDL_NPU_NO_TABLE=1`, `RCDL_NPU_NO_DIRECT=1` or `RCDL_NPU_NO_FUSE=1`, and compare |
 | One register configuration is suspected | `npu_conv_probe --dump-regcmd` and `scripts/npu_regcmd_decode.py`, or `npu_dpu_raw` for a DPU setting |
 
 ### Common failures

@@ -18,151 +18,123 @@
 
 namespace rcdl::npu::cpu_opt {
 
-// ---- Scalar reference implementations ---------------------------------------
+// ---- RMSNorm ------------------------------------------------------------------
+//
+// The arithmetic of the unfused chain, step for step: Pow(x, 2) squares in float, ReduceMean adds
+// the squares in order in double and divides by D, Add(eps), Sqrt and Div(num, .) work in float; the
+// norm then multiplies by the factor and by the weight, and CpuToNpu by 1 / scale before the fp16
+// conversion. So a fused model computes what the unfused one does, bit for bit.
 
-/// r[m] = num / sqrt(mean_j(x[m, j]^2) + eps) for m in [m0, m1), each row of length D.
-inline void rmsScaleRowsScalar(const float* x, float* r, size_t D, size_t m0, size_t m1, float eps, float num = 1.f) {
-  const double invD = 1.0 / double(D);
-  for (size_t m = m0; m < m1; ++m) {
-    const float* row = x + m * D;
-    double s = 0.0;
-    for (size_t j = 0; j < D; ++j) s += double(row[j]) * double(row[j]);
-    r[m] = num / std::sqrt(float(s * invD) + eps);
-  }
-}
-
-/// y[m, j] = x[m, j] * (num / sqrt(mean_j(x[m, j]^2) + eps)) * w[j] for m in [m0, m1).
-/// Safe when y == x (in-place per row).
-inline void rmsNormRowsScalar(const float* x, const float* w, float* y, size_t D, size_t m0, size_t m1, float eps,
-                              float num = 1.f) {
-  const double invD = 1.0 / double(D);
-  for (size_t m = m0; m < m1; ++m) {
-    const float* xr = x + m * D;
-    float* yr = y + m * D;
-    double s = 0.0;
-    for (size_t j = 0; j < D; ++j) s += double(xr[j]) * double(xr[j]);
-    const float sc = num / std::sqrt(float(s * invD) + eps);
-    for (size_t j = 0; j < D; ++j) yr[j] = xr[j] * sc * w[j];
-  }
-}
-
-/// Fused RMSNorm directly into NPU fp16 rows layout [C/8][HW][8]:
-/// dst[(g * HW + m) * 8 + k] = toHalf((x[m, g*8+k] * sc * w[g*8+k]) * inv_scale)
-/// for m in [m0, m1), where HW is total rows and C == D.
-inline void rmsNormToNpuF16RowsScalar(const float* x, const float* w, uint16_t* dst, size_t HW, size_t C, size_t m0,
-                                      size_t m1, float eps, float num, float inv_scale) {
-  const double invC = 1.0 / double(C);
-  for (size_t m = m0; m < m1; ++m) {
-    const float* xr = x + m * C;
-    double s = 0.0;
-    for (size_t j = 0; j < C; ++j) s += double(xr[j]) * double(xr[j]);
-    const float sc = (num / std::sqrt(float(s * invC) + eps)) * inv_scale;
-    for (size_t g = 0; g * 8 < C; ++g) {
-      const size_t n = std::min<size_t>(8, C - g * 8);
-      uint16_t* d = dst + (g * HW + m) * 8;
-      for (size_t k = 0; k < n; ++k) d[k] = toHalf(xr[g * 8 + k] * sc * w[g * 8 + k]);
-      for (size_t k = n; k < 8; ++k) d[k] = 0;
-    }
-  }
-}
-
-// ---- Active (AArch64 NEON + portable scalar fallback) -----------------------
-
-inline float rowInvRms(const float* row, size_t D, float eps, float num) {
-#if defined(__aarch64__)
-  // Square in float32 first (matching Pow(x, 2) -> ReduceMean) and accumulate in double.
-  float64x2_t s0 = vdupq_n_f64(0.0);
-  float64x2_t s1 = vdupq_n_f64(0.0);
-  float64x2_t s2 = vdupq_n_f64(0.0);
-  float64x2_t s3 = vdupq_n_f64(0.0);
-  size_t j = 0;
-  for (; j + 8 <= D; j += 8) {
-    const float32x4_t v0 = vld1q_f32(row + j);
-    const float32x4_t v1 = vld1q_f32(row + j + 4);
-    const float32x4_t q0 = vmulq_f32(v0, v0);
-    const float32x4_t q1 = vmulq_f32(v1, v1);
-    s0 = vaddq_f64(s0, vcvt_f64_f32(vget_low_f32(q0)));
-    s1 = vaddq_f64(s1, vcvt_high_f64_f32(q0));
-    s2 = vaddq_f64(s2, vcvt_f64_f32(vget_low_f32(q1)));
-    s3 = vaddq_f64(s3, vcvt_high_f64_f32(q1));
-  }
-  double s = vaddvq_f64(vaddq_f64(vaddq_f64(s0, s1), vaddq_f64(s2, s3)));
-  for (; j < D; ++j) s += double(row[j] * row[j]);
-  return num / std::sqrt(float(s / double(D)) + eps);
-#else
+/// num / sqrt(mean_j(row[j]^2) + eps), as the unfused chain computes it.
+inline float invRmsScalar(const float* row, size_t D, float eps, float num) {
   double s = 0.0;
   for (size_t j = 0; j < D; ++j) s += double(row[j] * row[j]);
   return num / std::sqrt(float(s / double(D)) + eps);
+}
+
+/// invRmsScalar() of rows m0 .. m1 of x (D floats each) into f[0 .. m1 - m0). Eight rows at a time,
+/// two to a register: each row's sum still runs in order, which keeps the factors the scalar ones.
+inline void invRmsRows(const float* x, size_t D, size_t m0, size_t m1, float eps, float num, float* f) {
+  size_t m = m0;
+#if defined(__aarch64__)
+  for (; m + 8 <= m1; m += 8) {
+    const float* p = x + m * D;
+    float64x2_t s0 = vdupq_n_f64(0.0), s1 = s0, s2 = s0, s3 = s0;  // rows (0, 1), (2, 3), (4, 5), (6, 7)
+    size_t j = 0;
+    for (; j + 4 <= D; j += 4) {
+      // Rows a and b's squares interleaved, [a0 b0 a1 b1] [a2 b2 a3 b3], added a column at a time.
+      auto add = [&](float64x2_t& acc, const float* a, const float* b) {
+        const float32x4_t qa = vmulq_f32(vld1q_f32(a + j), vld1q_f32(a + j));
+        const float32x4_t qb = vmulq_f32(vld1q_f32(b + j), vld1q_f32(b + j));
+        const float32x4_t lo = vzip1q_f32(qa, qb), hi = vzip2q_f32(qa, qb);
+        acc = vaddq_f64(acc, vcvt_f64_f32(vget_low_f32(lo)));
+        acc = vaddq_f64(acc, vcvt_high_f64_f32(lo));
+        acc = vaddq_f64(acc, vcvt_f64_f32(vget_low_f32(hi)));
+        acc = vaddq_f64(acc, vcvt_high_f64_f32(hi));
+      };
+      add(s0, p, p + D);
+      add(s1, p + 2 * D, p + 3 * D);
+      add(s2, p + 4 * D, p + 5 * D);
+      add(s3, p + 6 * D, p + 7 * D);
+    }
+    double t[8] = {vgetq_lane_f64(s0, 0), vgetq_lane_f64(s0, 1), vgetq_lane_f64(s1, 0), vgetq_lane_f64(s1, 1),
+                   vgetq_lane_f64(s2, 0), vgetq_lane_f64(s2, 1), vgetq_lane_f64(s3, 0), vgetq_lane_f64(s3, 1)};
+    for (; j < D; ++j)
+      for (size_t k = 0; k < 8; ++k) t[k] += double(p[k * D + j] * p[k * D + j]);
+    for (size_t k = 0; k < 8; ++k) f[m - m0 + k] = num / std::sqrt(float(t[k] / double(D)) + eps);
+  }
 #endif
+  for (; m < m1; ++m) f[m - m0] = invRmsScalar(x + m * D, D, eps, num);
 }
 
+/// r[m] = num / sqrt(mean_j(x[m, j]^2) + eps) for m in [m0, m1), each row of length D.
 inline void rmsScaleRows(const float* x, float* r, size_t D, size_t m0, size_t m1, float eps, float num = 1.f) {
-  for (size_t m = m0; m < m1; ++m) r[m] = rowInvRms(x + m * D, D, eps, num);
+  invRmsRows(x, D, m0, m1, eps, num, r + m0);
 }
 
+/// y[m, j] = x[m, j] * (num / sqrt(mean_j(x[m, j]^2) + eps)) * w[j] for m in [m0, m1).
+/// Safe when y == x (a block's factors are found before its rows are written).
 inline void rmsNormRows(const float* x, const float* w, float* y, size_t D, size_t m0, size_t m1, float eps,
                         float num = 1.f) {
+  float sc[8];
+  for (size_t mb = m0; mb < m1; mb += 8) {
+    const size_t me = std::min(m1, mb + 8);
+    invRmsRows(x, D, mb, me, eps, num, sc);
+    for (size_t m = mb; m < me; ++m) {
+      const float* xr = x + m * D;
+      float* yr = y + m * D;
+      const float r = sc[m - mb];
+      size_t j = 0;
 #if defined(__aarch64__)
-  for (size_t m = m0; m < m1; ++m) {
-    const float* xr = x + m * D;
-    float* yr = y + m * D;
-    const float sc = rowInvRms(xr, D, eps, num);
-    const float32x4_t sv = vdupq_n_f32(sc);
-    size_t j = 0;
-    for (; j + 16 <= D; j += 16) {
-      vst1q_f32(yr + j, vmulq_f32(vmulq_f32(vld1q_f32(xr + j), sv), vld1q_f32(w + j)));
-      vst1q_f32(yr + j + 4, vmulq_f32(vmulq_f32(vld1q_f32(xr + j + 4), sv), vld1q_f32(w + j + 4)));
-      vst1q_f32(yr + j + 8, vmulq_f32(vmulq_f32(vld1q_f32(xr + j + 8), sv), vld1q_f32(w + j + 8)));
-      vst1q_f32(yr + j + 12, vmulq_f32(vmulq_f32(vld1q_f32(xr + j + 12), sv), vld1q_f32(w + j + 12)));
-    }
-    for (; j + 4 <= D; j += 4)
-      vst1q_f32(yr + j, vmulq_f32(vmulq_f32(vld1q_f32(xr + j), sv), vld1q_f32(w + j)));
-    for (; j < D; ++j) yr[j] = xr[j] * sc * w[j];
-  }
-#else
-  rmsNormRowsScalar(x, w, y, D, m0, m1, eps, num);
+      const float32x4_t rv = vdupq_n_f32(r);
+      for (; j + 4 <= D; j += 4) vst1q_f32(yr + j, vmulq_f32(vmulq_f32(vld1q_f32(xr + j), rv), vld1q_f32(w + j)));
 #endif
+      for (; j < D; ++j) yr[j] = xr[j] * r * w[j];
+    }
+  }
 }
 
+/// The norm of rows m0 .. m1 straight into the NPU's fp16 rows layout [C/8][HW][8] (C == D):
+/// dst[(g * HW + m) * 8 + k] = toHalf(x[m, c] * r[m] * w[c] * inv_scale), c = g * 8 + k, the channels
+/// past C zero. Eight rows a block: each group of 8 channels is written as 8 consecutive atoms (two
+/// whole cache lines), and only 8 strided rows of x are live in L1D.
 inline void rmsNormToNpuF16Rows(const float* x, const float* w, uint16_t* dst, size_t HW, size_t C, size_t m0,
                                 size_t m1, float eps, float num, float inv_scale) {
-#if defined(__aarch64__)
-  // Tile rows in groups of 4 so 4 x 16B = 64B full cache-line writes to NPU
-  // and only 4 strided rows of X are live in L1D (avoiding 4 KB set aliasing).
-  float sc_buf[4];
-  for (size_t mb = m0; mb < m1; mb += 4) {
-    const size_t me = std::min(m1, mb + 4);
-    for (size_t m = mb; m < me; ++m) sc_buf[m - mb] = rowInvRms(x + m * C, C, eps, num) * inv_scale;
-    const size_t G = (C + 7) / 8;
+  const bool unit = inv_scale == 1.f;
+  const size_t G = (C + 7) / 8;
+  float sc[8];
+  for (size_t mb = m0; mb < m1; mb += 8) {
+    const size_t me = std::min(m1, mb + 8);
+    invRmsRows(x, C, mb, me, eps, num, sc);
     for (size_t g = 0; g < G; ++g) {
       const size_t n = std::min<size_t>(8, C - g * 8);
+      uint16_t* dg = dst + g * HW * 8;
+#if defined(__aarch64__)
       if (n == 8) {
-        const float32x4_t w0 = vld1q_f32(w + g * 8);
-        const float32x4_t w1 = vld1q_f32(w + g * 8 + 4);
-        uint16_t* dg = dst + g * HW * 8;
+        const float32x4_t w0 = vld1q_f32(w + g * 8), w1 = vld1q_f32(w + g * 8 + 4);
+        const float32x4_t iv = vdupq_n_f32(inv_scale);
         for (size_t m = mb; m < me; ++m) {
           const float* xr = x + m * C + g * 8;
-          const float32x4_t sv = vdupq_n_f32(sc_buf[m - mb]);
-          const float32x4_t y0 = vmulq_f32(vmulq_f32(vld1q_f32(xr), sv), w0);
-          const float32x4_t y1 = vmulq_f32(vmulq_f32(vld1q_f32(xr + 4), sv), w1);
-          vst1q_u16(dg + m * 8, vcombine_u16(vreinterpret_u16_f16(vcvt_f16_f32(y0)),
-                                             vreinterpret_u16_f16(vcvt_f16_f32(y1))));
+          const float32x4_t rv = vdupq_n_f32(sc[m - mb]);
+          float32x4_t y0 = vmulq_f32(vmulq_f32(vld1q_f32(xr), rv), w0);
+          float32x4_t y1 = vmulq_f32(vmulq_f32(vld1q_f32(xr + 4), rv), w1);
+          if (!unit) {
+            y0 = vmulq_f32(y0, iv);
+            y1 = vmulq_f32(y1, iv);
+          }
+          vst1q_u16(dg + m * 8, vcombine_u16(vreinterpret_u16_f16(vcvt_f16_f32(y0)), vreinterpret_u16_f16(vcvt_f16_f32(y1))));
         }
-      } else {
-        uint16_t* dg = dst + g * HW * 8;
-        for (size_t m = mb; m < me; ++m) {
-          const float* xr = x + m * C + g * 8;
-          const float sc = sc_buf[m - mb];
-          uint16_t* d = dg + m * 8;
-          for (size_t k = 0; k < n; ++k) d[k] = toHalf(xr[k] * sc * w[g * 8 + k]);
-          for (size_t k = n; k < 8; ++k) d[k] = 0;
-        }
+        continue;
+      }
+#endif
+      for (size_t m = mb; m < me; ++m) {
+        const float* xr = x + m * C + g * 8;
+        uint16_t* d = dg + m * 8;
+        for (size_t k = 0; k < n; ++k) d[k] = toHalf(xr[k] * sc[m - mb] * w[g * 8 + k] * inv_scale);
+        for (size_t k = n; k < 8; ++k) d[k] = 0;
       }
     }
   }
-#else
-  rmsNormToNpuF16RowsScalar(x, w, dst, HW, C, m0, m1, eps, num, inv_scale);
-#endif
 }
 
 // ---- Elementwise binary NEON kernels ----------------------------------------
