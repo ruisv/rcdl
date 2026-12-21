@@ -94,6 +94,9 @@ reported as skipped rather than dropped (put it in `models/`; see
 | tts_kokoro | — | 2495.5 | — | 2480.9 | 320.6 | 5.6 s of speech in 2496 ms (real-time factor 0.44); Moonshine hears 0/12 words wrong; zh: SenseVoice hears 今天天气很好，我们去公园散步吧。 (0/14 wrong) |
 | speaker | 41.65 | 45.5 | 37.55 | 41.2 | 14.8 | same voice, two sentences: >= 0.869; a Kokoro voice against any other voice: <= 0.272 |
 | audio_tag | 26.11 | 111.3 | 25.46 | 108.8 | 9.8 | speech -> Speech 0.81; 1 kHz tone -> Beep, bleep 0.86; white noise -> Static 0.47 |
+| vlm | — | 1840.1 | — | 1733.2 | 1004.9 | 42 tokens in 1.8 s: A man in a beige coat stands beside a large bus ... |
+| llm_tools | — | 6696.8 | — | 6466.0 | 1961.0 | get_weather({"city": "Hangzhou", "date": "tomorrow"}), then 24 tokens, 6.7 s |
+| doc_parse | — | 30161.1 | — | 28431.9 | 1404.1 | 14 elements, 11 read, 30 s; 1 figure_title, 1 formula, 1 formula_number, 1 header, 1 image, 1 number, 4 paragraph_title, 4 text |
 <!-- BENCH:END -->
 
 Reading the table:
@@ -130,9 +133,16 @@ Reading the table:
   read back by the other two: every word, in both languages. `speaker` keeps
   each voice together across sentences (0.87 and above) and apart from the
   others (0.27 at most); `audio_tag` names speech, a pure tone and white noise.
-* Model size is the `.rnpu` on disk. Float builds store their weights as fp16,
-  hence the large speech models (SenseVoice 481 MB, Moonshine's two parts 442 MB,
-  Kokoro's five 321 MB).
+* **The language-model rows** (`vlm`, `llm_tools`, `doc_parse`) were added with
+  RCDL 0.11.0's packages, one run each rather than a median of nine: `e2e` is the
+  time from the question to the reply's last token (for `doc_parse`, from the page
+  to its Markdown), on the NPU's three cores, and there is no single `infer`. The
+  `result` is the reply itself; their figures show it. `doc_parse` reads 11 of
+  the page's 14 elements (not the image, the header and the page number), each
+  with a vision encoder run of about 2 s.
+* Model size is the `.rnpu` on disk (for a language model, its directory). Float
+  builds store their weights as fp16, hence the large speech models (SenseVoice
+  481 MB, Moonshine's two parts 442 MB, Kokoro's five 321 MB).
 
 The accuracy numbers behind the `result` strings — what each build was measured
 against, and why several ship float rather than int8 — are in

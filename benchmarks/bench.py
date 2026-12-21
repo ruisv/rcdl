@@ -1353,6 +1353,127 @@ def bench_audio_tag(name, model, labels):
     return name, run
 
 
+
+# ── language models (rcdl.llm): a model directory, its replies the result ─────────────────
+def _llm(model):
+    """A converted language model by its directory under models/ (its model.json marks it)."""
+    import rcdl.llm
+    path = os.path.dirname(bm.require_model(f"{model}/model.json"))
+    return rcdl.llm.load(path), path
+
+
+def _dir_mb(path):
+    return sum(os.path.getsize(os.path.join(path, f)) for f in os.listdir(path)) / 1e6
+
+
+def _text_figure(lines, width=900):
+    """A transcript on a dark panel: (text, colour) lines, the first one bold."""
+    img = np.full((22 + 24 * len(lines), width, 3), 16, np.uint8)  # (panel's 24-pixel lines, 8 above them)
+    return fg.panel(img, lines, alpha=1.0, bold_first=True)
+
+
+def bench_vlm(name, model, image="bus.jpg", question="Describe this image in two sentences."):
+    """A language model that reads images (Qwen3.5-0.8B, its vision encoder on the NPU too): the
+    reply to a question about a photograph, timed from the question to the reply's last token."""
+    def run():
+        m, path = _llm(model)
+        img = bm.load_bgr(image)
+        ask = lambda bgr, q, n: m.chat([{"role": "user", "content": [  # noqa: E731
+            {"type": "image", "image": np.ascontiguousarray(bgr[:, :, ::-1])}, {"type": "text", "text": q}]}],
+            max_new_tokens=n)
+        ask(bm.load_bgr("space_shuttle_224.jpg"), "What is this?", 4)  # (loads the encoder)
+        t0 = time.perf_counter()
+        reply = ask(img, question, 96).strip()
+        e2e = (time.perf_counter() - t0) * 1000
+        summary = f"{len(m.encode(reply))} tokens in {e2e / 1000:.1f} s: {reply[:48]}..."
+        fig = None
+        if DRAW:
+            lines = [(f"{name}: Qwen3.5-0.8B W8 reads the photo, {e2e / 1000:.1f} s in all", (255, 255, 255)),
+                     ("Q: " + question, (190, 220, 255))]
+            lines += [(("A: " if i == 0 else "   ") + t, (150, 220, 150)) for i, t in enumerate(_wrap(reply, 74))]
+            fig = fg.panel_below(img.copy(), lines)
+        return float("nan"), e2e, _dir_mb(path), summary, fig
+    return name, run
+
+
+def bench_doc_parse(name, model, layout, image="doc_page.jpg"):
+    """A whole page through rcdl.llm.ocr.DocParser: PP-DocLayout_plus-L's elements, numbered in
+    reading order, each read by PaddleOCR-VL, and the Markdown they make."""
+    def run():
+        from rcdl.llm import ocr
+        m, path = _llm(model)
+        parser = ocr.DocParser(m, bm.require_model(layout))
+        img = bm.load_bgr(image)
+        rgb = np.ascontiguousarray(img[:, :, ::-1])
+        m.chat([{"role": "user", "content": [{"type": "image", "image": rgb[:56, :280]},
+                                             {"type": "text", "text": "OCR:"}]}], max_new_tokens=4)  # (the encoder)
+        t0 = time.perf_counter()
+        page = parser.parse(rgb)
+        e2e = (time.perf_counter() - t0) * 1000
+        read = [b for b in page.blocks if b.text]
+        summary = (f"{len(page.blocks)} elements, {len(read)} read, {e2e / 1000:.0f} s; "
+                   + _count(b.label for b in page.blocks))
+        fig = None
+        if DRAW:
+            left = img.copy()
+            for k, b in enumerate(page.blocks):
+                c = fg.class_color(ocr.LAYOUT_LABELS.index(b.label))
+                fg.box(left, *b.box, f"{k + 1} {b.label}", c, 2)
+            md = []
+            for line in page.markdown.splitlines():
+                md += _wrap(line, 46) if line.strip() else [""]
+            h = left.shape[0]
+            rows = max(1, (h - 70) // 24)
+            lines = [(f"{name}: PaddleOCR-VL-1.8 W8, {e2e / 1000:.0f} s a page", (255, 255, 255)),
+                     (f"{len(read)} elements read in reading order, as Markdown:", (190, 220, 255))]
+            lines += [(t, (150, 220, 150) if t.startswith(("#", "$$")) else (235, 235, 235)) for t in md[:rows - 2]]
+            right = np.full((h, 620, 3), 16, np.uint8)
+            right = fg.panel(right, lines, alpha=1.0, bold_first=True)
+            fig = fg.side_by_side(left, right)
+        return float("nan"), e2e, _dir_mb(path), summary, fig
+    return name, run
+
+
+def bench_llm_tools(name, model):
+    """A language model calling a tool (Qwen3.5-2B W8): the call it makes, the result it is given,
+    and its answer, timed from the question to the answer's last token."""
+    def run():
+        m, path = _llm(model)
+        tools = [{"type": "function", "function": {
+            "name": "get_weather", "description": "The weather forecast for a city on a day",
+            "parameters": {"type": "object", "properties": {
+                "city": {"type": "string", "description": "The city, e.g. Beijing"},
+                "date": {"type": "string", "description": "today, tomorrow, or YYYY-MM-DD"}},
+                "required": ["city", "date"]}}}]
+        question = "Do I need an umbrella in Hangzhou tomorrow?"
+        messages = [{"role": "user", "content": question}]
+        t0 = time.perf_counter()
+        reply = m.chat_message(messages, tools=tools, max_new_tokens=128)
+        calls = reply.get("tool_calls") or []
+        if not calls:
+            raise RuntimeError(f"no tool call: {reply.get('content', '')[:60]}")
+        fn = calls[0]["function"]
+        result = {"city": "Hangzhou", "date": "tomorrow", "forecast": "light rain", "rain_mm": 6, "high_c": 9}
+        messages += [reply, {"role": "tool", "content": json.dumps(result)}]
+        answer = (m.chat_message(messages, tools=tools, max_new_tokens=128).get("content") or "").strip()
+        e2e = (time.perf_counter() - t0) * 1000
+        summary = f"{fn['name']}({fn['arguments']}), then {len(m.encode(answer))} tokens, {e2e / 1000:.1f} s"
+        fig = None
+        if DRAW:
+            blue, green, grey = (190, 220, 255), (150, 220, 150), (200, 200, 200)
+            lines = [(f"{name}: Qwen3.5-2B W8, {e2e / 1000:.1f} s in all", (255, 255, 255)),
+                     ("offered: get_weather(city, date)", grey), ("", grey)]
+            for who, text, color in (("user", question, blue),
+                                     ("assistant calls", f"{fn['name']}({fn['arguments']})", green),
+                                     ("tool returns", json.dumps(result), grey),
+                                     ("assistant", answer, green)):
+                lines.append((who + ":", color))
+                lines += [("  " + t, color) for t in _wrap(text, 40)]
+            fig = _text_figure(lines, width=560)
+        return float("nan"), e2e, _dir_mb(path), summary, fig
+    return name, run
+
+
 TASKS = [
     bench_detection("det", "yolov8n_rk3588.rknn"),
     bench_detection("det_yolo11", "yolo11n_rk3588.rknn"),
@@ -1412,6 +1533,9 @@ TASKS = [
     bench_kokoro("tts_kokoro"),
     bench_speaker("speaker", "campplus_zh_en_300_fp16.rnpu"),
     bench_audio_tag("audio_tag", "efficientat_mn10_as_1000_fp16.rnpu", "audioset_labels.csv"),
+    bench_vlm("vlm", "qwen3.5-0.8b-w8"),
+    bench_llm_tools("llm_tools", "qwen3.5-2b-w8"),
+    bench_doc_parse("doc_parse", "paddleocr-vl-1.8-w8", "pp_doclayout_plus_l_800_fp16.rnpu"),
 ]
 
 

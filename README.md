@@ -1,6 +1,7 @@
 <h1 align="center">RCDL — RK3588 NPU 通用 AI 开发框架：视觉 + 语音 + 大模型</h1>
-<p align="center"><b>在 Rockchip RK3588 上，几分钟做出一个跑满硬件的视觉或语音应用。</b><br>
+<p align="center"><b>在 Rockchip RK3588 上，几分钟做出一个跑满硬件的视觉、语音或大模型应用。</b><br>
 统一的 C++ / Python API：VPU 硬件编解码 → RGA 硬件预处理 → NPU 推理 → 后处理，整条链路零拷贝。<br>
+大模型也在 NPU 上：对话、看图、工具调用、整页文档解析，带 OpenAI 兼容服务。<br>
 <b>NPU 这一层是自研的：编译器、量化工具、运行时、内核驱动，全部开源；官方 <code>.rknn</code> 也能直接加载。</b></p>
 
 <p align="center">
@@ -23,8 +24,10 @@
 | 检测 | 实例分割 | 姿态 |
 | <img src="benchmarks/figures/depth.jpg" width="260"> | <img src="benchmarks/figures/ocr.jpg" width="260"> | <img src="benchmarks/figures/open_vocab_prompts.jpg" width="260"> |
 | 单目深度 | OCR | 开放词表检测 |
+| <img src="benchmarks/figures/vlm.jpg" width="260"> | <img src="benchmarks/figures/doc_parse.jpg" width="260"> | <img src="benchmarks/figures/llm_tools.jpg" width="260"> |
+| 看图对话（Qwen3.5-0.8B） | 整页文档解析（PaddleOCR-VL） | 工具调用（Qwen3.5-2B） |
 
-33 类任务（视觉与语音）的效果图见[下方图库](#效果图库)，每一张都是在板上用自研 NPU 运行时实跑生成的。
+36 类任务（视觉、语音与大模型）的效果图见[下方图库](#效果图库)，每一张都是在板上用自研 NPU 运行时实跑生成的。
 
 ## 为什么用 RCDL
 
@@ -35,7 +38,10 @@ Rockchip 官方给的是三套互不相干的 C 库：`librknnrt`（NPU，闭源
 - **自研 NPU 栈，自主可控。** 从 ONNX 到上板运行，编译器、量化工具、运行时和内核驱动都是 RCDL 自己的，全部开源，不需要 librknnrt、rknn-toolkit2 或瑞芯微的头文件（[总览](docs/OPEN_NPU.zh.md)）。注册表里的每个模型都有自研栈的 `.rnpu` 构建，整套板上测试在自研栈和官方运行时上结果相同；官方的 `.rknn` 照样能加载。
 - **十行代码出结果。** `Engine` 加一个任务类，检测、分割、姿态、OCR、人脸、深度、跟踪等 28 类视觉任务和 10 类语音任务开箱即用。
 - **整条语音链也在板上。** 唤醒词、端点检测、语音识别、指令匹配、语音合成，和视觉任务共用同一套 `Engine` + 任务类写法；网络在 NPU，特征提取、搜索、解码和文本前端在 CPU，不引入任何第三方库。
-- **大语言模型也在自研栈上。** Qwen3.5-0.8B 与 Qwen3.5-2B 对话（`rcdl.llm`），所有线性层在 NPU 三核上；W8 的困惑度与 float32 只差约 0.3%；用模型自带的 MTP 层做无损投机解码，0.8B 生成约 38 token/s，是同板 rkllm 的 1.6 倍（默认调频下约 2.8 倍），精度也更高。0.8B 还能用自带的视觉编码器（同样在 NPU 上）读图像（保持宽高比）；支持工具调用（agent 用 2B）和思考模式，提供 OpenAI 兼容服务；转换好的模型在 Hugging Face 上，下载即用（[说明](docs/LLM.zh.md)）。
+- **大模型也在自研栈上。** `rcdl.llm` 有自己的推理引擎，不依赖 rkllm，所有线性层在 NPU 三核上（[说明](docs/LLM.zh.md)）：
+  - **对话：**Qwen3.5-0.8B 与 2B，W8 的困惑度只比 float32 高约 0.3%。0.8B 用模型自带的 MTP 层做无损投机解码，生成约 38 token/s，是同板 rkllm 的 1.6 倍（默认调频下约 2.8 倍），精度也更高；还能用自带的视觉编码器（同样在 NPU 上）看图。2B 擅长工具调用，BFCL v3 答对 75%，适合做 agent。支持流式、多轮和思考模式。
+  - **文档识别：**PaddleOCR-VL-1.8 的视觉编码器与解码器都在 NPU 上，读一个版面元素（文字、表格、公式）首 token 2.2 s，同板 llama.cpp 用 CPU 光编码图像就要 23–44 s；`ocr.DocParser` 用 PP-DocLayout_plus-L 找出页面上的元素，按阅读顺序读完，拼成 Markdown。
+  - **还有：**LiquidAI 的 LFM3-1.7B、LFM3-VL-2B 和做结构化决策的 d1-2B（可选，LFM 许可）。提供 OpenAI 兼容服务和语音助手；一个模型还能跑在两块板上，长 prompt 快一倍。转换好的模型都在 Hugging Face 上，下载即用。
 - **硬件各司其职。** 模型在 NPU，缩放和色彩转换在 RGA，编解码在 VPU。CPU 只做后处理，以及硬件做不了时的回退。
 - **真正的零拷贝。** 解码帧、RGA、NPU 输入张量、编码器共用同一块 dma-buf，中间没有 `memcpy`。
 - **FFmpeg 里也有。** `ffmpeg-rcdl`：FFmpeg 加上板子的硬解硬编、RGA 和 NPU 检测与分类，一条命令从 RTSP 相机到带框的 MP4，帧不离开硬件缓冲（[说明](ffmpeg/README.md)）。
@@ -184,13 +190,15 @@ target_link_libraries(app PRIVATE rcdl::rcdl)
 | 语音合成 | `rcdl.TextToSpeech` | Matcha-TTS 中英 + Vocos |
 | 大语言模型对话（流式、多轮、图像、工具调用、思考） | `rcdl.llm.load()` | Qwen3.5-0.8B W8 与 Qwen3.5-2B W8（预转换，下载即用；工具调用与 agent 用 2B，只有文字；也可自己转换 W8 或 fp16；仅自研栈，[说明](docs/LLM.zh.md)） |
 | 文档识别（整页或单个版面元素：文字、表格、公式） | `rcdl.llm.load()` · `rcdl.llm.ocr` | PaddleOCR-VL-1.8 W8（视觉编码器与解码器都在 NPU 上；整页由 PP-DocLayout_plus-L 找出元素、排好阅读顺序，拼成 Markdown；预转换，下载即用；也可自己转换 W8 或 fp16；仅自研栈，[说明](docs/LLM.zh.md#文档识别paddleocr-vl)） |
+| 大语言模型对话与看图（LiquidAI，可选） | `rcdl.llm.load()` | LFM3-1.7B · LFM3-VL-2B W8（预转换，下载即用；LFM Open License v1.0，年收入超过 1000 万美元的公司商用要另获授权；仅自研栈，[说明](docs/LLM.zh.md#lfm3-17b-与-lfm3-vl-2b)） |
+| 结构化决策（关于一段状态的具名问题，一次前向给出校准过的概率与取值） | `rcdl.llm.d1.Decider` | d1-2B W8（预转换，下载即用；许可同上；仅自研栈，[说明](docs/LLM.zh.md#用-d1-做决策)） |
 
 所有模型都能在自研 NPU 栈上运行；标「仅自研栈」的只有 `.rnpu` 构建，没有 `.rknn`。
 每个任务都是「与引擎无关的纯函数解码器 + numpy 测试 + 板上测试」。C++ 里有一一对应的类，见 [`docs/CPP_API.md`](docs/CPP_API.md)。
 
 ## 性能
 
-下表是 RK3588S 实测（官方运行时 librknnrt 2.3.2，驱动 0.9.8）。全部任务在自研 NPU 运行时上的延迟和结果
+下表是 RK3588S 实测（官方运行时 librknnrt 2.3.2，驱动 0.9.8；大模型的几行在自研栈上，它们只能在自研栈上跑）。全部任务在自研 NPU 运行时上的延迟和结果
 （RK3588S 与 RK3588 两块板）及复现方法见 [`benchmarks/RESULTS.md`](benchmarks/RESULTS.md)；
 自研 NPU 栈上各模型的单独计时见 [`docs/OPEN_NPU.zh.md`](docs/OPEN_NPU.zh.md) 和 [`docs/MODELS.md`](docs/MODELS.md)。
 
@@ -202,10 +210,13 @@ target_link_libraries(app PRIVATE rcdl::rcdl)
 | 1080p H.264 编码（直接读解码帧） | **197 fps** |
 | 压缩视频 → 检测结果（1080p，YOLOv8n） | **72–97 fps** |
 | 语音：唤醒词 / 一句识别 / 一句合成 | 实时率 0.21 · 0.76 s · 实时率 0.27，全部在板上 |
+| 大模型：Qwen3.5-0.8B W8 生成（投机解码） | **38.2 token/s**（同板 rkllm 23.4） |
+| 大模型：Qwen3.5-2B W8 一次读 16,384 个 token | 55 s，之后 10 token/s |
+| 文档识别：PaddleOCR-VL 编码一张图 / 读一整页 | **2.0 s**（llama.cpp 用 CPU 23–44 s）· 平均 60 s |
 
 ## 模型
 
-编译好、在板上验证过的模型发布在 Hugging Face，下载即可加载：前 10 个仓库同时有 `.rknn`（官方运行时）和 `.rnpu`（自研运行时），后 13 个只有 `.rnpu`，只需要 RCDL 和板子自带的 NPU 内核驱动。每个仓库的 model card 写明了实测速度和精度、可运行的示例，以及部署前要知道的事：
+编译好、在板上验证过的模型发布在 Hugging Face，下载即可加载：前 10 个仓库同时有 `.rknn`（官方运行时）和 `.rnpu`（自研运行时），接下来 13 个只有 `.rnpu`，只需要 RCDL 和板子自带的 NPU 内核驱动；最后 4 个是大模型，每个都是一个可以直接 `rcdl.llm.load` 的模型目录。每个仓库的 model card 写明了实测速度和精度、可运行的示例，以及部署前要知道的事：
 
 | 仓库 | 内容 | 许可证 |
 |---|---|---|
@@ -232,6 +243,10 @@ target_link_libraries(app PRIVATE rcdl::rcdl)
 | [`ruisv/rcdl-lite-any-stereo`](https://huggingface.co/ruisv/rcdl-lite-any-stereo) | 双目深度（Lite Any Stereo V2 S） | MIT |
 | [`ruisv/rcdl-minifasnet`](https://huggingface.co/ruisv/rcdl-minifasnet) | 人脸活体（MiniFASNet V2 + V1SE） | Apache-2.0 |
 | [`ruisv/rcdl-edgetam`](https://huggingface.co/ruisv/rcdl-edgetam) | 视频目标跟踪（EdgeTAM）：五个构建 | Apache-2.0 |
+| [`ruisv/rcdl-qwen3.5`](https://huggingface.co/ruisv/rcdl-qwen3.5) | 大语言模型 Qwen3.5-0.8B（带视觉编码器）与 Qwen3.5-2B（文字），W8 | Apache-2.0 |
+| [`ruisv/rcdl-paddleocr-vl`](https://huggingface.co/ruisv/rcdl-paddleocr-vl) | 文档识别 PaddleOCR-VL-1.8，W8，带视觉编码器 | Apache-2.0（按其模型卡的声明） |
+| [`ruisv/rcdl-lfm3`](https://huggingface.co/ruisv/rcdl-lfm3) | LiquidAI 的 LFM3-1.7B 与 LFM3-VL-2B（带视觉编码器），W8 | **LFM Open License v1.0**（年收入超过 1000 万美元的公司商用要另获授权） |
+| [`ruisv/rcdl-d1`](https://huggingface.co/ruisv/rcdl-d1) | LiquidAI 的 d1-2B 决策模型，W8，带视觉编码器 | **LFM Open License v1.0**（同上） |
 
 在源码仓库里，`scripts/fetch_models.sh` 一条命令把它们全部拉到 `models/`，并逐个校验 SHA-256。国内网络可以先 `export HF_ENDPOINT=https://hf-mirror.com`。
 
@@ -246,10 +261,10 @@ target_link_libraries(app PRIVATE rcdl::rcdl)
 ```
                     你的应用（C++ / Python）
                               ↓
-   ┌──────────────────────────────────────────────────────┐
-   │  RCDL                                                 │
-   │  tasks · tracks · pipeline · media · preproc · backend │
-   └──────────────────────────────────────────────────────┘
+   ┌───────────────────────────────────────────────────────────────┐
+   │  RCDL                                                         │
+   │  tasks · tracks · pipeline · llm · media · preproc · backend  │
+   └───────────────────────────────────────────────────────────────┘
                               ↓
    自研 NPU 运行时 (.rnpu) | librknnrt (.rknn)  ·  librga (im2d)  ·  librockchip_mpp (rk_mpi)
                               ↓
@@ -291,14 +306,14 @@ librknnrt、不用 rknn-toolkit2，编译也不需要瑞芯微的头文件）：
 | [`docs/NPU_RUNTIME.zh.md`](docs/NPU_RUNTIME.zh.md) | 运行时：架构、`.rnpu` 文件格式、C++ / Python 用法、环境变量、调试 |
 | [`docs/NPU_DRIVER.zh.md`](docs/NPU_DRIVER.zh.md) | 内核驱动 rknpu-rcdl：编译、接管与交还、参数、上电原理、排错 |
 | [`docs/ROS2.zh.md`](docs/ROS2.zh.md) | ROS 2：安装（conda 的 Jazzy / Lyrical，apt 的 ROS）、节点（相机、硬解码 / 编码、RGA，NPU 上的检测、分割、姿态、深度、双目、跟踪、分类、人脸、文字，语音与语言模型）、生命周期、基准测试（含多路流）、帧在节点与进程之间的零拷贝传递、跨板、用 C++ / Python 写自己的节点、开发与测试 |
-| [`docs/LLM.zh.md`](docs/LLM.zh.md) | 大语言模型：快速上手、多轮对话、采样、思考、工具调用、图像、上下文、OpenAI 兼容服务、语音助手、多块板（分发、一个模型跑在两块板上）、常见问题、精度与速度（与 rkllm 对比） |
+| [`docs/LLM.zh.md`](docs/LLM.zh.md) | 大语言模型：快速上手、多轮对话、采样、思考、工具调用、图像、上下文、OpenAI 兼容服务、语音助手、多块板（分发、一个模型跑在两块板上）、LFM3 与 d1、文档识别（PaddleOCR-VL，整页解析）、常见问题、精度与速度（与 rkllm、llama.cpp 对比） |
 | [`benchmarks/RESULTS.md`](benchmarks/RESULTS.md) | 各任务延迟与结果，可在你的板子上重跑 |
 | [`CHANGELOG.md`](CHANGELOG.md) | 版本记录（英文版：[`CHANGELOG.en.md`](CHANGELOG.en.md)） |
 
 ## 效果图库
 
 <details>
-<summary>展开全部 33 张</summary>
+<summary>展开全部 36 张</summary>
 
 | | | |
 |:--:|:--:|:--:|
@@ -324,11 +339,13 @@ librknnrt、不用 rknn-toolkit2，编译也不需要瑞芯微的头文件）：
 | 人脸活体 | 说话人识别 | 声音事件识别 |
 | <img src="benchmarks/figures/asr_sensevoice.jpg" width="250"> | <img src="benchmarks/figures/asr_moonshine.jpg" width="250"> | <img src="benchmarks/figures/tts_kokoro.jpg" width="250"> |
 | 多语种语音识别（SenseVoice） | 英文语音识别（Moonshine） | 语音合成（Kokoro，板上识别回读） |
+| <img src="benchmarks/figures/vlm.jpg" width="250"> | <img src="benchmarks/figures/doc_parse.jpg" width="250"> | <img src="benchmarks/figures/llm_tools.jpg" width="250"> |
+| 看图对话（Qwen3.5-0.8B） | 整页文档解析（PaddleOCR-VL，按阅读顺序编号） | 工具调用（Qwen3.5-2B） |
 
 这些图由 `benchmarks/bench.py --figures` 在板上用自研 NPU 运行时（`.rnpu`）生成，和
 [`benchmarks/RESULTS.md`](benchmarks/RESULTS.md) 的表格来自同一次运行，所以图和数字描述的是同一个构建。
-语音任务的图是录音的频谱图加上识别或合成的结果；凡是有标准答案的（参考文本、已知的运动、浮点模型的输出），
-图上都写明了对照结果。
+语音任务的图是录音的频谱图加上识别或合成的结果；大模型的图是它实际的回复（看图描述、工具调用的往来、整页解析出的
+Markdown）；凡是有标准答案的（参考文本、已知的运动、浮点模型的输出），图上都写明了对照结果。
 
 </details>
 

@@ -344,6 +344,30 @@
    "model_mb": 9.83,
    "result": "speech -> Speech 0.81; 1 kHz tone -> Beep, bleep 0.86; white noise -> Static 0.47",
    "figure": null
+  },
+  {
+   "task": "vlm",
+   "infer_ms": null,
+   "e2e_ms": 1733.16,
+   "model_mb": 1004.87,
+   "result": "42 tokens in 1.7 s: A man in a beige coat stands beside a large bus ...",
+   "figure": "benchmarks/figures/vlm.jpg"
+  },
+  {
+   "task": "llm_tools",
+   "infer_ms": null,
+   "e2e_ms": 6465.96,
+   "model_mb": 1960.98,
+   "result": "get_weather({\"city\": \"Hangzhou\", \"date\": \"tomorrow\"}), then 24 tokens, 6.5 s",
+   "figure": "benchmarks/figures/llm_tools.jpg"
+  },
+  {
+   "task": "doc_parse",
+   "infer_ms": null,
+   "e2e_ms": 28431.91,
+   "model_mb": 1404.1,
+   "result": "14 elements, 11 read, 28 s; 1 figure_title, 1 formula, 1 formula_number, 1 header, 1 image, 1 number, 4 paragraph_title, 4 text",
+   "figure": "benchmarks/figures/doc_parse.jpg"
   }
  ],
  "skipped": []

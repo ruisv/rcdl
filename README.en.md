@@ -1,6 +1,7 @@
 <h1 align="center">RCDL — a general AI framework for the RK3588 NPU: vision + speech + LLMs</h1>
-<p align="center"><b>A vision or speech application on Rockchip RK3588 in minutes, with every hardware block doing its job.</b><br>
+<p align="center"><b>A vision, speech or LLM application on Rockchip RK3588 in minutes, with every hardware block doing its job.</b><br>
 One C++ / Python API over VPU codecs → RGA preprocessing → NPU inference → post-processing, zero-copy end to end.<br>
+Language models run on the NPU too: chat, images, tool calls and whole-page document parsing, with an OpenAI-compatible server.<br>
 <b>Its NPU layer is its own: compiler, quantizer, runtime and kernel driver, all open source; Rockchip's <code>.rknn</code> models load too.</b></p>
 
 <p align="center">
@@ -23,8 +24,10 @@ One C++ / Python API over VPU codecs → RGA preprocessing → NPU inference →
 | Detection | Instance segmentation | Pose |
 | <img src="benchmarks/figures/depth.jpg" width="260"> | <img src="benchmarks/figures/ocr.jpg" width="260"> | <img src="benchmarks/figures/open_vocab_prompts.jpg" width="260"> |
 | Monocular depth | OCR | Open-vocabulary detection |
+| <img src="benchmarks/figures/vlm.jpg" width="260"> | <img src="benchmarks/figures/doc_parse.jpg" width="260"> | <img src="benchmarks/figures/llm_tools.jpg" width="260"> |
+| A question about a photo (Qwen3.5-0.8B) | A whole page as Markdown (PaddleOCR-VL) | A tool call (Qwen3.5-2B) |
 
-33 tasks, vision and speech, are in the [gallery below](#gallery); every picture was produced on the board, on RCDL's own NPU runtime.
+36 tasks, vision, speech and language models, are in the [gallery below](#gallery); every picture was produced on the board, on RCDL's own NPU runtime.
 
 ## Why RCDL
 
@@ -37,7 +40,10 @@ an NPU layer of its own:
 - **An NPU stack of its own, under your control.** From ONNX to the board, the compiler, the quantizer, the runtime and the kernel driver are RCDL's, all open source; no librknnrt, rknn-toolkit2 or Rockchip header is needed ([overview](docs/OPEN_NPU.md)). Every model in the registry has an `.rnpu` build for it, and the whole board test suite gives the same results on it as on Rockchip's runtime; Rockchip's `.rknn` models still load.
 - **Ten lines to a result.** An `Engine` plus a task class. Detection, segmentation, pose, OCR, faces, depth, tracking — 28 vision tasks and 10 speech tasks work out of the box.
 - **The whole voice chain is on the board too.** Wake word, voice activity, speech recognition, command matching and speech synthesis use the same `Engine` + task-class model as the vision tasks. The networks run on the NPU; feature extraction, search, decoding and the text front end run on the CPU, with no third-party library.
-- **Language models on the same stack.** Qwen3.5-0.8B and Qwen3.5-2B chat (`rcdl.llm`), every linear layer on the NPU's three cores: W8 within about 0.3% of float32's perplexity; lossless speculative decoding with the model's own MTP layer, the 0.8B at about 38 tokens/s, 1.6× rkllm on the same board (about 2.8× under the default governors), and more accurate. Images (at their
+- **Language models on the same stack.** `rcdl.llm` has an inference engine of its own, not rkllm's, with every linear layer on the NPU's three cores ([guide](docs/LLM.md)):
+  - **Chat:** Qwen3.5-0.8B and 2B, W8 within about 0.3% of float32's perplexity. The 0.8B decodes speculatively with the model's own MTP layer, losslessly, at about 38 tokens/s: 1.6× rkllm on the same board (about 2.8× under the default governors), and more accurately; with its own vision encoder (on the NPU too) it reads images. The 2B is the one for tool calls (75% of BFCL v3) and agents. Streaming, conversations and thinking.
+  - **Document recognition:** PaddleOCR-VL-1.8, its vision encoder and decoder both on the NPU, gives the first token for a layout element (text, a table, a formula) after 2.2 s, where llama.cpp on the same board's CPU takes 23 to 44 s to encode the image alone. `ocr.DocParser` finds a page's elements with PP-DocLayout_plus-L, reads them in reading order and joins them as Markdown.
+  - **And more:** LiquidAI's LFM3-1.7B, LFM3-VL-2B and the d1-2B decision model (optional, LFM licence); an OpenAI-compatible server and a voice assistant; one model over two boards, reading long prompts twice as fast. The converted models are on Hugging Face, ready to load.
 own aspect ratio) through the 0.8B's own vision encoder on the NPU, tool calls (the 2B for agents), thinking, and an
 OpenAI-compatible server; the converted models are on Hugging Face ready to load
 ([guide](docs/LLM.md)).
@@ -208,6 +214,8 @@ video pipelines.
 | Speech synthesis | `rcdl.TextToSpeech` | Matcha-TTS zh-en + Vocos |
 | Language model chat (streaming, multi-turn, images, tool calls, thinking) | `rcdl.llm.load()` | Qwen3.5-0.8B W8 and Qwen3.5-2B W8 (converted, ready to download; the 2B for tools and agents, text only; or convert them yourself, W8 or fp16; own stack only, [guide](docs/LLM.md)) |
 | Document recognition (whole pages or single layout elements: text, tables, formulas) | `rcdl.llm.load()` · `rcdl.llm.ocr` | PaddleOCR-VL-1.8 W8 (its vision encoder and decoder on the NPU; whole pages through PP-DocLayout_plus-L, in reading order, as Markdown; converted, ready to download; or convert it yourself, W8 or fp16; own stack only, [guide](docs/LLM.md#document-recognition-paddleocr-vl)) |
+| Language model chat and images (LiquidAI, optional) | `rcdl.llm.load()` | LFM3-1.7B · LFM3-VL-2B W8 (converted, ready to download; LFM Open License v1.0, commercial use only below US$10 million in annual revenue; own stack only, [guide](docs/LLM.md#lfm3-17b-and-lfm3-vl-2b)) |
+| Decisions (named questions about a state, answered in one pass with calibrated probabilities and values) | `rcdl.llm.d1.Decider` | d1-2B W8 (converted, ready to download; licence as above; own stack only, [guide](docs/LLM.md#decisions-with-d1)) |
 
 Every model runs on RCDL's own NPU stack; those marked "own stack only" have an
 `.rnpu` build and no `.rknn`. Every task is an engine-free pure decoder, a numpy
@@ -217,7 +225,7 @@ C++ classes mirror these one to one; see [`docs/CPP_API.md`](docs/CPP_API.md).
 ## Performance
 
 The table below was measured on RK3588S with Rockchip's runtime (librknnrt 2.3.2,
-driver 0.9.8). Every task's latency and result on RCDL's own NPU runtime, on an
+driver 0.9.8); the language-model rows on RCDL's own stack, which they need. Every task's latency and result on RCDL's own NPU runtime, on an
 RK3588S and an RK3588 board, and how to rerun it, are in
 [`benchmarks/RESULTS.md`](benchmarks/RESULTS.md); per-model times on the own NPU
 stack are in [`docs/OPEN_NPU.md`](docs/OPEN_NPU.md) and [`docs/MODELS.md`](docs/MODELS.md).
@@ -230,13 +238,17 @@ stack are in [`docs/OPEN_NPU.md`](docs/OPEN_NPU.md) and [`docs/MODELS.md`](docs/
 | 1080p H.264 encode, reading decoded frames directly | **197 fps** |
 | Compressed video → detections (1080p, YOLOv8n) | **72–97 fps** |
 | Speech: wake word / one utterance recognised / one sentence synthesised | real-time factor 0.21 · 0.76 s · real-time factor 0.27, all on the board |
+| Language model: Qwen3.5-0.8B W8 generating (speculative) | **38.2 tokens/s** (rkllm on the same board: 23.4) |
+| Language model: Qwen3.5-2B W8 reading 16,384 tokens at once | 55 s, then 10 tokens/s |
+| Document recognition: PaddleOCR-VL encoding an image / reading a whole page | **2.0 s** (llama.cpp on the CPU: 23 to 44 s) · 60 s on average |
 
 ## Models
 
 Compiled models, verified on the board, are published on Hugging Face and load as
 downloaded. The first ten repos carry both an `.rknn` (Rockchip's runtime) and an
-`.rnpu` (RCDL's own runtime) of each model; the other thirteen have only `.rnpu`,
-which needs nothing but RCDL and the board's NPU kernel driver. Each repo's model
+`.rnpu` (RCDL's own runtime) of each model; the next thirteen have only `.rnpu`,
+which needs nothing but RCDL and the board's NPU kernel driver; the last four are
+language models, each a directory `rcdl.llm.load` takes as it is. Each repo's model
 card gives the measured speed and accuracy, a working snippet, and what to know
 before deploying:
 
@@ -265,6 +277,10 @@ before deploying:
 | [`ruisv/rcdl-lite-any-stereo`](https://huggingface.co/ruisv/rcdl-lite-any-stereo) | Stereo depth (Lite Any Stereo V2 S) | MIT |
 | [`ruisv/rcdl-minifasnet`](https://huggingface.co/ruisv/rcdl-minifasnet) | Face liveness (MiniFASNet V2 + V1SE) | Apache-2.0 |
 | [`ruisv/rcdl-edgetam`](https://huggingface.co/ruisv/rcdl-edgetam) | Video object tracking (EdgeTAM): five builds | Apache-2.0 |
+| [`ruisv/rcdl-qwen3.5`](https://huggingface.co/ruisv/rcdl-qwen3.5) | Language models Qwen3.5-0.8B (with its vision encoder) and Qwen3.5-2B (text), W8 | Apache-2.0 |
+| [`ruisv/rcdl-paddleocr-vl`](https://huggingface.co/ruisv/rcdl-paddleocr-vl) | Document recognition with PaddleOCR-VL-1.8, W8, with its vision encoder | Apache-2.0 (as its model card states) |
+| [`ruisv/rcdl-lfm3`](https://huggingface.co/ruisv/rcdl-lfm3) | LiquidAI's LFM3-1.7B and LFM3-VL-2B (with its vision encoder), W8 | **LFM Open License v1.0** (commercial use only below US$10 million in annual revenue) |
+| [`ruisv/rcdl-d1`](https://huggingface.co/ruisv/rcdl-d1) | LiquidAI's d1-2B decision model, W8, with its vision encoder | **LFM Open License v1.0** (as above) |
 
 From a checkout, `scripts/fetch_models.sh` fetches all of them into `models/` and
 checks each against its SHA-256. `HF_ENDPOINT` points it at a mirror.
@@ -280,10 +296,10 @@ checks each against its SHA-256. `HF_ENDPOINT` points it at a mirror.
 ```
                     your application (C++ / Python)
                               ↓
-   ┌──────────────────────────────────────────────────────┐
-   │  RCDL                                                 │
-   │  tasks · tracks · pipeline · media · preproc · backend │
-   └──────────────────────────────────────────────────────┘
+   ┌───────────────────────────────────────────────────────────────┐
+   │  RCDL                                                         │
+   │  tasks · tracks · pipeline · llm · media · preproc · backend  │
+   └───────────────────────────────────────────────────────────────┘
                               ↓
    RCDL's NPU runtime (.rnpu) | librknnrt (.rknn)  ·  librga (im2d)  ·  librockchip_mpp (rk_mpi)
                               ↓
@@ -329,14 +345,14 @@ suite gives the same result on both backends. Overview:
 | [`docs/NPU_RUNTIME.md`](docs/NPU_RUNTIME.md) | runtime: architecture, the `.rnpu` file format, C++ / Python use, environment variables, debugging |
 | [`docs/NPU_DRIVER.md`](docs/NPU_DRIVER.md) | the rknpu-rcdl kernel driver: building, take-over and give-back, parameters, how power-up works, troubleshooting |
 | [`docs/ROS2.md`](docs/ROS2.md) | ROS 2: installing (Jazzy or Lyrical from conda, a ROS from apt), the nodes (cameras, hardware decode and encode, RGA; detection, segmentation, pose, depth, stereo, tracking, classification, faces, text on the NPU; speech and a language model), the lifecycle, benchmarks (several streams too), frames between nodes and processes without copies, across boards, your own node in C++ or Python, developing and testing |
-| [`docs/LLM.md`](docs/LLM.md) | language models: a quick start, conversations, sampling, thinking, tool calls, images, the context, an OpenAI-compatible server, the voice assistant, several boards (a router, one model over two boards), troubleshooting, accuracy and speed (against rkllm) |
+| [`docs/LLM.md`](docs/LLM.md) | language models: a quick start, conversations, sampling, thinking, tool calls, images, the context, an OpenAI-compatible server, the voice assistant, several boards (a router, one model over two boards), LFM3 and d1, document recognition (PaddleOCR-VL, whole pages), troubleshooting, accuracy and speed (against rkllm and llama.cpp) |
 | [`benchmarks/RESULTS.md`](benchmarks/RESULTS.md) | per-task latency and results, rerunnable on your board |
 | [`CHANGELOG.en.md`](CHANGELOG.en.md) | release notes (Chinese: [`CHANGELOG.md`](CHANGELOG.md)) |
 
 ## Gallery
 
 <details>
-<summary>All 33 pictures</summary>
+<summary>All 36 pictures</summary>
 
 | | | |
 |:--:|:--:|:--:|
@@ -362,13 +378,16 @@ suite gives the same result on both backends. Overview:
 | Face liveness | Speaker recognition | Sound event tagging |
 | <img src="benchmarks/figures/asr_sensevoice.jpg" width="250"> | <img src="benchmarks/figures/asr_moonshine.jpg" width="250"> | <img src="benchmarks/figures/tts_kokoro.jpg" width="250"> |
 | Multilingual speech recognition (SenseVoice) | English speech recognition (Moonshine) | Speech synthesis (Kokoro, read back on the board) |
+| <img src="benchmarks/figures/vlm.jpg" width="250"> | <img src="benchmarks/figures/doc_parse.jpg" width="250"> | <img src="benchmarks/figures/llm_tools.jpg" width="250"> |
+| A question about a photo (Qwen3.5-0.8B) | A whole page as Markdown (PaddleOCR-VL, numbered in reading order) | A tool call (Qwen3.5-2B) |
 
 Generated on the board by `benchmarks/bench.py --figures` on RCDL's own NPU runtime
 (`.rnpu`), in the same run as the table in [`benchmarks/RESULTS.md`](benchmarks/RESULTS.md),
 so the pictures and the numbers describe the same build. A speech task's picture is
-the recording's spectrogram with what was recognised or synthesised; wherever there is
-a right answer (a reference text, a known motion, the float model's output), the
-picture says how close the result came.
+the recording's spectrogram with what was recognised or synthesised; a language
+model's is its actual reply (a photo described, a tool call and its answer, a page's
+Markdown); wherever there is a right answer (a reference text, a known motion, the
+float model's output), the picture says how close the result came.
 
 </details>
 
