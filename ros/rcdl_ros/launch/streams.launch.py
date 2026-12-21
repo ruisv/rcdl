@@ -9,9 +9,10 @@
 
 `videos` lists the streams' files or URLs (one `count` times over, when there are fewer than
 `count`): elementary streams (.h264 / .h265), container files (.mp4 / .mkv / .ts ...) or network
-streams (rtsp://, rtmp://, srt://, http://). The detectors spread over the NPU's three cores (stream i on core i % 3); each has its
-own model context. Each stream runs in a process of its own (a container holding its source and
-its detector); `separate:=true` gives every node its own. Frames are not copied either way.
+streams (rtsp://, rtmp://, srt://, http://). The detectors spread over the NPU's cores (three on an
+RK3588: stream i on core i % 3); each has its own model context. Each stream runs in a process of
+its own (a container holding its source and its detector); `separate:=true` gives every node its
+own. Frames are not copied either way.
 """
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, OpaqueFunction
@@ -19,7 +20,7 @@ from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 from launch_ros.descriptions import ComposableNode
 
-from rcdl_ros.launching import container
+from rcdl_ros.launching import container, npu_cores
 
 
 def _value(text):
@@ -45,10 +46,12 @@ def _nodes(context):
         key, _, value = item.partition("=")
         extra[key.strip()] = _value(value.strip())
     streams = []
+    cores = npu_cores()
     for i in range(count):
         ns = f"stream{i}"
         # (the detector first, the source last: a container loads nothing more once frames flow through it)
-        streams.append((ns, [("detector", "rcdl_ros::Detector", {"model": arg("model"), "npu_core": i % 3, **extra}),
+        core = i % cores if cores > 1 else -1
+        streams.append((ns, [("detector", "rcdl_ros::Detector", {"model": arg("model"), "npu_core": core, **extra}),
                              ("video_source", "rcdl_ros::VideoSource",
                               {"path": videos[i % len(videos)], "fps": fps, "frame_id": ns})]))
     if arg("separate").lower() in ("1", "true", "yes"):

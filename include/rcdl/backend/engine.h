@@ -25,6 +25,10 @@ enum class NpuCore : int {
   All = 0xffff,
 };
 
+/// How many NPU cores this board's chip has: 3 on an RK3588, 2 on an RK3576, 1
+/// on an RK356x (from the device tree; 3 when it cannot be read).
+int npuCoreCount() noexcept;
+
 namespace detail {
 class RknnSession;  // the librknnrt path of an Engine (src/backend/rknn_session.h)
 

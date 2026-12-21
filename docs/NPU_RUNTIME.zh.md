@@ -85,7 +85,7 @@ RCDL 的 NPU 运行时在 RK3588 的 NPU 上运行 `.rnpu` 模型。`.rnpu` 文�
 
 | | |
 |---|---|
-| SoC | RK3588 和 RK3588S，已验证。RK3576 和 RK356x 未验证。代码是为 RK3588 的 NPU 写的：用的是它的寄存器数据库和它的三个核（0、1、2）。 |
+| SoC | RK3588 和 RK3588S，已验证。不支持 RK3576 和 RK356x：`Device::open` 会拒绝并说明是哪种芯片。代码是为 RK3588 的 NPU 写的：用的是它的寄存器数据库和它的三个核（0、1、2）。 |
 | 内核 | 带 rknpu DRM 驱动的瑞芯微 BSP 6.1 内核。已在 6.1.118 和 6.1.141 内核上用 rknpu 0.9.8 验证，也在 rknpu-rcdl 上验证过。不支持主线内核（`rocket` 驱动）。 |
 | 驱动接口 | `src/npu/rknpu_abi.h` 中的结构体与 rknpu 0.9.x 一致，其大小在编译期检查。运行时会读取驱动版本（`Device::driverVersion()`），但不会拒绝其他版本。 |
 | 设备节点 | rknpu 驱动的一个 DRM 节点，以读写方式打开。不给路径时，运行时依次尝试 `/dev/dri/renderD128` 到 `renderD191`，然后是 `/dev/dri/card0` 到 `card15`。 |

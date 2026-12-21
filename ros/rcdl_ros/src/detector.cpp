@@ -17,7 +17,7 @@
 //   model_input (string, "rgb888") the channel order the model was built with (rgb888 | bgr888)
 //   npu_core (int, -1)             -1: any; 0, 1, 2: that core; 3: all three
 //   contexts (int, 1)              yolo: frames in flight on this many NPU contexts (the library's
-//                                  AsyncDetectionPipeline; with npu_core -1, context i on core i % 3,
+//                                  AsyncDetectionPipeline; with npu_core -1, context i on core i % 3 (RK3588),
 //                                  else all on that core).
 //                                  The callback only letterboxes a frame into a free context and lets
 //                                  go of it; inference and decoding overlap, and the results go out

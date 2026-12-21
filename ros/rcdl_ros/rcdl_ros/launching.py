@@ -11,10 +11,23 @@ import os
 
 from launch_ros.actions import ComposableNodeContainer
 
-__all__ = ["container"]
+__all__ = ["container", "npu_cores"]
 
 # ROS 2 up to Kilted has an executable per kind of container; from Lyrical on, one takes options.
 _OLDER = ("humble", "iron", "jazzy", "kilted")
+
+
+def npu_cores(compatible="/proc/device-tree/compatible"):
+    """NPU cores of this board's chip, as rcdl.npu_core_count() counts them: 2 on an RK3576, 1 on an
+    RK356x, else 3."""
+    try:
+        with open(compatible, "rb") as f:
+            names = f.read().split(b"\0")
+    except OSError:
+        return 3
+    if any(n.startswith(b"rockchip,rk3576") for n in names):
+        return 2
+    return 1 if any(n.startswith((b"rockchip,rk3566", b"rockchip,rk3568", b"rockchip,rk3562")) for n in names) else 3
 
 
 def container(nodes, name="rcdl", namespace=""):

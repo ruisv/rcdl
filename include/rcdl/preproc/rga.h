@@ -33,6 +33,9 @@ namespace rcdl {
 /// from the `system-dma32` dma-heap); otherwise rgaCanHandle() says no and the
 /// `Auto` backend in preproc/letterbox.h takes the CPU path.
 ///
+/// RK3576 has two RGA2 cores, no RGA3, and an IOMMU for both: every op runs there,
+/// on either core (they give the same bytes), from any buffer.
+///
 /// All wrappers are SYNCHRONOUS (im2d `sync = 1`): the call returns after the
 /// hardware is done, so the destination is immediately readable by the next
 /// stage. Buffers are addressed by dma-buf fd when the ImageView has one (true
@@ -114,9 +117,9 @@ void rgaCopy(const ImageView& dst, const ImageView& src);
 /// Can the hardware colour fill reach `dst`? Colour fill is an RGA2-only
 /// feature, and RGA2 can only address memory below 4 GB: the answer is yes
 /// for a buffer flagged `below4g` (or any buffer on a board with at most
-/// 4 GB), decided once per heap on a private scratch buffer, never by trying
-/// a fill on a real destination. When this is false the fill ops below write
-/// with the CPU instead.
+/// 4 GB, or on an RK3576), decided once per heap on a private scratch buffer,
+/// never by trying a fill on a real destination. When this is false the fill
+/// ops below write with the CPU instead.
 bool rgaHwFillUsable(const ImageView& dst) noexcept;
 
 /// Fill the `(x, y, w, h)` rectangle of `dst` with an ABGR-packed colour

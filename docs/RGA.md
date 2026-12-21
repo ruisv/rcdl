@@ -100,7 +100,16 @@ interchangeable. Rockchip's own numbers, confirmed by the driver's
 | Row stride | 16-byte aligned | 4-byte aligned |
 | Only here | AFBC | **colour fill**, ROP, palette, GRAY8 (YCbCr400), YUV planar, mosaic |
 
-Two consequences shape everything below.
+An **RK3576** is different: it has **two RGA2 cores and no RGA3**, and both sit
+behind an IOMMU that maps all memory. Nothing in §3.1 applies there: colour fill,
+GRAY8 output and scale ratios up to 16× run from ordinary `system` buffers (measured on a
+16 GB board, on buffers the driver reports above 4 GB). The two cores give the same
+bytes (six kinds of job, 20 runs each), so RCDL lets a job run on either; from
+several threads, 1080p NV12 → 640×360 RGB goes from about 600 to about 1160 a
+second. RCDL tells the chips apart by the device tree; where that cannot be read (a
+container that hides it), an RK3576 is treated as in §3.1, on one core.
+
+Two consequences shape everything below, on an RK3588.
 
 ### 3.1 What the 4 GB line does
 
@@ -128,8 +137,8 @@ that colour fill and YUV planar "must allocate memory within 4G", from the
   whole decoder pool there, and every frame it hands out is flagged (Python:
   `VideoDecoder(pool_heap="system-dma32")`, `VideoFrame.below_4g`).
 - An op that needs RGA2 runs on the hardware **only when both buffers are
-  flagged** (or the board has no memory above 4 GB at all — the one case where
-  the ordinary heap is probed, once, on a private scratch buffer). Otherwise
+  flagged** (or the board has no memory above 4 GB at all, or is an RK3576 — the
+  cases where the ordinary heap is probed, once, on a private scratch buffer). Otherwise
   `rgaCanHandle()` answers no up front and the `Auto` backend takes the CPU
   path, without a failed ioctl and a page of kernel log per frame. The
   hardware fill goes the same way: `rgaHwFillUsable(dst)` is per buffer, and
@@ -232,7 +241,8 @@ Both backends produce the **same bytes**: the rectangle is clipped to the frame
 first, snapped outward to even pixels on 4:2:0 with the thickness rounded up
 to even, drawn solid when too small for an outline, painted in the order
 given, and the colour is converted with the BT.601 studio-range integer
-matrix the hardware uses (pure red is Y=82 Cb=90 Cr=240).
+matrix the hardware uses (pure red is Y=82 Cb=90 Cr=240). On an RK3576 the hardware's
+colour can be one step off that (pure red is Y=81).
 `tests/test_rga_overlay_py.py` pins this against a numpy reference on both
 backends.
 
@@ -604,7 +614,7 @@ done
 | `RGB888` | `RK_FORMAT_RGB_888` | what an `--input-order rgb` model wants |
 | `BGR888` | `RK_FORMAT_BGR_888` | what `cv::imread` gives you |
 | `RGBA8888` / `BGRA8888` | `RK_FORMAT_RGBA_8888` / `RK_FORMAT_BGRA_8888` | |
-| `GRAY8` | `RK_FORMAT_YCbCr_400` | 8-bit luma; **not** `RK_FORMAT_Y4`, which is 4 bits. As a source only to `GRAY8`: RGA2 takes the luma for the chroma as well (grey 64 → RGB 0, 133, 0; measured on RK3588 and RK3576), so RCDL converts GRAY8 to RGB or YUV with the CPU. RGA2 only — needs both buffers below 4 GB (§3.1) |
+| `GRAY8` | `RK_FORMAT_YCbCr_400` | 8-bit luma; **not** `RK_FORMAT_Y4`, which is 4 bits. As a source only to `GRAY8`: RGA2 takes the luma for the chroma as well (grey 64 → RGB 0, 133, 0; measured on RK3588 and RK3576), so RCDL converts GRAY8 to RGB or YUV with the CPU. RGA2 only — on an RK3588 needs both buffers below 4 GB (§3.1) |
 | `NV12` | `RK_FORMAT_YCbCr_420_SP` | the VPU's native output |
 | `NV21` | `RK_FORMAT_YCrCb_420_SP` | |
 | `YUV420P` | `RK_FORMAT_YCbCr_420_P` | |

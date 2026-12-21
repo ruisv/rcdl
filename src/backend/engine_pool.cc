@@ -9,12 +9,15 @@ namespace rcdl {
 
 namespace {
 
-/// Core mask for context `i`. RK3588 has three NPU cores, so contexts wrap
-/// around when the pool is larger than the core count — two contexts sharing a
+/// Core mask for context `i`. Contexts wrap around the chip's NPU cores (three on
+/// an RK3588, two on an RK3576) when the pool is larger — two contexts sharing a
 /// core still overlap usefully (one decodes its outputs while the other runs),
-/// they just do not multiply throughput any further.
+/// they just do not multiply throughput any further. With a single core there is
+/// nothing to choose, and librknnrt takes no core mask there.
 NpuCore coreForIndex(int i) {
-  switch (i % 3) {
+  const int cores = npuCoreCount();
+  if (cores == 1) return NpuCore::Auto;
+  switch (i % cores) {
     case 0: return NpuCore::Core0;
     case 1: return NpuCore::Core1;
     default: return NpuCore::Core2;

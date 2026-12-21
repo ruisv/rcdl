@@ -19,6 +19,7 @@
 #include "rcdl/core/status.h"
 #include "rcdl/preproc/letterbox_cpu.h"
 #include "../core/rga_gate.h"
+#include "../core/soc.h"
 
 #if RCDL_HAVE_RGA
 // im2d's public headers define imcheck()/wrapbuffer_*()/imStrError() as
@@ -291,8 +292,13 @@ class HostSource {
 //
 // A board without one of the families (RK356x has RGA2 only) gets whichever it
 // has: the mask is derived from the driver's version string once.
+//
+// RK3576 has two RGA2 cores and no RGA3, and there both cores sit behind an IOMMU
+// that maps all memory. The two are the same hardware (measured: byte for byte the
+// same output on six kinds of job), so its jobs may run on either.
 constexpr int kMaskRga3 = IM_SCHEDULER_RGA3_CORE0 | IM_SCHEDULER_RGA3_CORE1;
 constexpr int kMaskRga2 = IM_SCHEDULER_RGA2_CORE0;
+constexpr int kMaskRga2Both = IM_SCHEDULER_RGA2_CORE0 | IM_SCHEDULER_RGA2_CORE1;
 
 struct CoreMasks {
   int rga3 = 0;  ///< 0 when the board has no RGA3
@@ -305,7 +311,7 @@ const CoreMasks& coreMasks() noexcept {
     try {
       const std::string v = rgaVersion();  // "... RGA version : RGA_2_Enhance RGA_3"
       if (v.find("RGA_3") != std::string::npos) c.rga3 = kMaskRga3;
-      if (v.find("RGA_2") != std::string::npos) c.rga2 = kMaskRga2;
+      if (v.find("RGA_2") != std::string::npos) c.rga2 = detail::soc() == detail::Soc::Rk3576 ? kMaskRga2Both : kMaskRga2;
     } catch (...) {
     }
     return c;
@@ -320,7 +326,7 @@ void pinCore(int mask) noexcept {
   const CoreMasks& m = coreMasks();
   int use = mask;
   if (mask == kMaskRga3 && m.rga3 == 0) use = m.rga2;
-  if (mask == kMaskRga2 && m.rga2 == 0) use = m.rga3;
+  if (mask == kMaskRga2) use = m.rga2 != 0 ? m.rga2 : m.rga3;
   if (use != 0) imconfig(IM_CONFIG_SCHEDULER_CORE, static_cast<std::uint64_t>(use));
 }
 
@@ -493,9 +499,10 @@ bool fillProbe(DmaBuf::Heap heap) noexcept {
 // is not probed for the ordinary heap: a `system` allocation there may land
 // anywhere, so "unreachable" is the only answer that is never wrong, and it
 // spares the process the failed job and the page of kernel log the probe
-// would cost.
+// would cost. On an RK3576 the RGA2 cores have an IOMMU and reach every page.
 bool rga2Reaches(const ImageView& v) noexcept {
   if (v.below4g) return fillProbe(DmaBuf::Heap::SystemDma32);
+  if (detail::soc() == detail::Soc::Rk3576) return fillProbe(DmaBuf::Heap::System);
   static const bool small_board = []() noexcept {
     struct sysinfo si {};
     if (::sysinfo(&si) != 0) return false;

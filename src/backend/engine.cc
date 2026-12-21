@@ -17,6 +17,7 @@
 #include "rcdl/npu/model.h"
 #include "rcdl/npu/program.h"
 #include "../core/rga_gate.h"
+#include "../core/soc.h"
 
 namespace rcdl {
 
@@ -280,6 +281,8 @@ std::unique_ptr<Engine> Engine::dup(NpuCore core) const {
 std::uint64_t Engine::handle() const noexcept { return rk_ ? rk_->handle() : 0; }
 
 bool Engine::rknnSupported() noexcept { return detail::rknnBuilt(); }
+
+int npuCoreCount() noexcept { return detail::npuCores(detail::soc()); }
 
 // --- introspection ------------------------------------------------------------
 

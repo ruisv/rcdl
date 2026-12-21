@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <string>
 
 #include "rcdl/backend/output_reader.h"
 #include "rcdl/core/status.h"
@@ -43,6 +44,17 @@ static_assert(RKNN_SUCC == 0 && RKNN_ERR_FAIL == -1 && RKNN_ERR_TIMEOUT == -2 &&
 bool rknnBuilt() noexcept { return true; }
 
 namespace {
+
+/// Pins a context to its cores. A core the chip does not have is named here:
+/// librknnrt answers only "target platform unmatch".
+void setCores(rknn_context ctx, NpuCore core) {
+  if (core == NpuCore::Auto) return;
+  const int n = npuCoreCount();
+  if (core != NpuCore::All && (int(core) >> n) != 0)
+    throw Error(-1, "RCDL: NpuCore mask " + std::to_string(int(core)) + " names a core this chip does not have (its NPU has " +
+                        std::to_string(n) + (n == 1 ? " core)" : " cores)"));
+  RCDL_CHECK(rkdl::rknn_set_core_mask(ctx, static_cast<rknn_core_mask>(core)));
+}
 
 TensorInfo toInfo(const rknn_tensor_attr& a) {
   TensorInfo t;
@@ -175,8 +187,7 @@ RknnSession::RknnSession(const void* model, std::size_t size, const EngineOption
   // so the caller's buffer may go away afterwards.
   RCDL_CHECK(rkdl::rknn_init(&impl_->ctx, const_cast<void*>(model), static_cast<std::uint32_t>(size),
                              opts.init_flags, nullptr));
-  if (opts.core != NpuCore::Auto)
-    RCDL_CHECK(rkdl::rknn_set_core_mask(impl_->ctx, static_cast<rknn_core_mask>(opts.core)));
+  setCores(impl_->ctx, opts.core);
   // After init (the API needs a live context), before any run.
   impl_->custom_ops = opts.custom_ops;
   if (opts.custom_ops) registerCustomOpsOn(impl_->ctx);
@@ -188,7 +199,7 @@ RknnSession::RknnSession(const RknnSession& from, NpuCore core, const std::vecto
     : impl_(std::make_unique<Impl>()) {
   rknn_context src = from.impl_->ctx;
   RCDL_CHECK(rkdl::rknn_dup_context(&src, &impl_->ctx));
-  if (core != NpuCore::Auto) RCDL_CHECK(rkdl::rknn_set_core_mask(impl_->ctx, static_cast<rknn_core_mask>(core)));
+  setCores(impl_->ctx, core);
   // The duplicate is its own context, so it needs its own registration.
   registerCustomOpsOn(impl_->ctx);
   impl_->setupIo(float_inputs, in, out);

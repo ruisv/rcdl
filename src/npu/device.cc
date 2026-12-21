@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "rcdl/npu/device.h"
 
+#include "../core/soc.h"
+
 #include <fcntl.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
@@ -94,6 +96,12 @@ void fieldOverflow(const char* field, uint32_t value) {
 
 Device Device::open(const std::string& path, int domain) {
   if (domain < 0 || domain > 15) throw Error(-1, "RCDL npu: an address space is 0..15");
+  // The register map and the buffer sizes are the RK3588's. On another chip every
+  // job times out and the driver resets the NPU, so say what is wrong instead.
+  const rcdl::detail::Soc chip = rcdl::detail::soc();
+  if (chip != rcdl::detail::Soc::Rk3588 && chip != rcdl::detail::Soc::Unknown)
+    throw Error(-1, std::string("RCDL npu: RCDL's own NPU stack (.rnpu models) runs on the RK3588 / RK3588S only, and this is an ") +
+                        rcdl::detail::socName(chip) + ". Use an .rknn model compiled for this chip.");
   std::vector<std::string> candidates;
   if (!path.empty()) {
     candidates.push_back(path);

@@ -6,7 +6,15 @@ RCDL 的所有重要变更都记录在这里。格式遵循 [Keep a Changelog](h
 
 ## [Unreleased]
 
+### 新增
+- **`npuCoreCount()`（Python：`rcdl.npu_core_count()`）。**这块板的芯片有几个 NPU 核：RK3588 三个、RK3576 两个、RK356x 一个。
+
+### 变更
+- **在不支持的芯片上打开 `.rnpu` 模型会直接说明原因。**自研 NPU 栈只支持 RK3588 / RK3588S。以前在 RK3576 上会把 RK3588 的寄存器发给 NPU，约 2 秒后超时、NPU 被复位，报错看不出是芯片不对；现在立即报错，说明是哪种芯片，并提示改用为它编译的 `.rknn`。
+
 ### 修复
+- **RK3576：异步检测流水线的默认设置不能用。**`EnginePool`、`AsyncDetectionPipeline` 与 `video_detector()` 默认三个上下文、每个绑一个 NPU 核，第三个绑到 RK3576 没有的核 2 上，加载时报 `RKNN_ERR_TARGET_PLATFORM_UNMATCH`。现在按芯片的核数轮流分配。ROS 的 `streams.launch.py` 与 `npu_core:=3`、`npu_bench` 的默认参数同样修正。直接选一个芯片没有的核时，报错会说明它有几个核。1080p H.264 → YOLOv8n，默认三个 worker 为 77.9 fps（两个 59.1 fps）。
+- **RK3576：RGA 只用了两个核中的一个，还拒绝了硬件能做的操作。**RK3576 有两个 RGA2 核、没有 RGA3，且都带 IOMMU。以前任务全部绑在第一个核上；内存超过 4 GB 的板子上，普通缓冲区的硬件填色、GRAY8 与超过 8 倍的缩放按 RK3588 的限制被拒绝。现在两个核都用（输出逐字节相同），四个线程同时把 1080p NV12 缩到 640×360 从每秒约 600 次提高到约 1160 次，上述操作也走硬件。RK3588 不变。见 `docs/RGA.md` 第 3 节。
 - **RGA：灰度图转 RGB 或 YUV 时颜色错误。**RGA2 把 GRAY8 源图的亮度同时当成色度用，灰度 64 会变成 RGB (0, 133, 0)，而接口返回成功。RK3588 上，源和目标都低于 4 GB 时会走到这条路径：用 `system-dma32` 分配的缓冲区，或内存不超过 4 GB 的板子上的任何缓冲区。现在这种转换由 CPU 完成；明确要求 `rga` 时会报错。GRAY8 到 GRAY8、RGB 或 NV12 到 GRAY8 不受影响。
 
 ## [0.11.0] - 2026-12-21

@@ -7,7 +7,7 @@ drivers, so there is nothing to install on an x86 workstation except an editor.
 
 | | |
 |---|---|
-| SoC | RCDL's own NPU stack (`.rnpu`): RK3588 / RK3588S. Rockchip's runtime (`.rknn`): RK3588 / RK3588S, RK3576, RK356x (the RKNPU2 runtime's platforms), **tested on RK3588 / RK3588S only**; on another SoC, use `.rknn` files compiled for it |
+| SoC | RCDL's own NPU stack (`.rnpu`): RK3588 / RK3588S. Rockchip's runtime (`.rknn`): RK3588 / RK3588S, RK3576, RK356x (the RKNPU2 runtime's platforms), tested on RK3588 / RK3588S and, with a few models (ResNet-18, YOLOv8n, Silero VAD, Vocos) and 1080p video, on one RK3576 board; RK356x not tested. On another SoC, use `.rknn` files compiled for it |
 | OS | Linux, aarch64, glibc ≥ 2.28 |
 | Kernel drivers | a Rockchip BSP kernel's RKNPU 0.9.x (a `/dev/dri/renderD*` node; Rockchip's own build or RCDL's [rknpu-rcdl](NPU_DRIVER.md)), RGA (`/dev/rga`), MPP (`/dev/mpp_service`) |
 | NPU runtime | none for `.rnpu` models (RCDL's own); for `.rknn` models, `librknnrt.so` ≥ 2.3.2, in `/usr/lib` on Rockchip's images ([below](#librknnrt)) |
@@ -177,8 +177,8 @@ stream skip cleanly when it is not there.
 **`RGA_MMU unsupported memory larger than 4G` in `dmesg`** — something asked the
 RGA2 core to touch memory above 4 GB, which its 32-bit MMU cannot. RCDL's own
 paths avoid this (it pins each operation to a core that can reach the buffer).
-If you call RGA fills or GRAY8 conversions on your own buffers, allocate them
-from the `system-dma32` heap (`DmaBuf::Heap::SystemDma32`). Details and
+On an RK3588, if you call RGA fills or GRAY8 output on your own buffers, allocate
+them from the `system-dma32` heap (`DmaBuf::Heap::SystemDma32`). Details and
 measurements: [`RGA.md`](RGA.md) §3.
 
 **A model loads but the results are slightly off** — the two properties a

@@ -889,6 +889,7 @@ NB_MODULE(rcdl_py, m) {
       .value("CORE_0_1", rcdl::NpuCore::Core01)
       .value("CORE_0_1_2", rcdl::NpuCore::Core012)
       .value("ALL", rcdl::NpuCore::All);
+  m.def("npu_core_count", &rcdl::npuCoreCount, "NPU cores of this board's chip: 3 (RK3588), 2 (RK3576) or 1 (RK356x)");
 
   nb::class_<rcdl::Engine>(m, "Engine")
       .def(

@@ -1,7 +1,7 @@
 // NPU throughput bench: one model, N contexts (rknn_dup_context) pinned to
 // cores, each thread running back-to-back inferences for a fixed duration.
 //
-//   ./npu_bench model.rknn [seconds=5] [cores=0,1,2]
+//   ./npu_bench model.rknn [seconds=5] [cores: one context a core, 0,1,2 on an RK3588]
 //
 // cores: comma list of per-thread core masks (auto|0|1|2|01|012). One thread per
 // entry. "0,1,2" = three single-core contexts (max throughput on RK3588 for small
@@ -38,7 +38,9 @@ int main(int argc, char** argv) {
   const double seconds = argc > 2 ? std::atof(argv[2]) : 5.0;
   std::vector<rcdl::NpuCore> cores;
   {
-    std::stringstream ss(argc > 3 ? argv[3] : "0,1,2");
+    std::string each = rcdl::npuCoreCount() == 1 ? "auto" : "0";
+    for (int c = 1; c < rcdl::npuCoreCount(); ++c) each += "," + std::to_string(c);
+    std::stringstream ss(argc > 3 ? argv[3] : each);
     std::string item;
     while (std::getline(ss, item, ',')) cores.push_back(parseCore(item));
   }

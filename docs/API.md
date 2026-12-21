@@ -63,6 +63,7 @@ img, lb, backend = rcdl.letterbox(bgr, 640, 640, src_fmt="bgr888", dst_fmt="rgb8
 img, backend     = rcdl.cvt_color(nv12, "nv12", "bgr888")
 lb               = rcdl.compute_letterbox(1280, 720, 640, 640)
 rcdl.rga_available(), rcdl.rga_version()
+rcdl.npu_core_count()          # 3 on an RK3588, 2 on an RK3576, 1 on an RK356x
 ```
 
 `backend` is `"auto"` (default), `"rga"` (raise if the hardware refuses) or

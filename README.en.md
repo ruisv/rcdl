@@ -83,9 +83,11 @@ bash Miniforge3-Linux-aarch64.sh -b -p ~/miniforge3 && ~/miniforge3/bin/conda in
 - **RCDL's NPU stack (`.rnpu`):** RK3588 / RK3588S, verified on two boards and
   two BSP kernels (6.1.118, 6.1.141).
 - **Rockchip's runtime (`.rknn`):** the platforms RKNPU2 supports, RK3576 and
-  RK356x included, **but tested so far on RK3588 / RK3588S only**. On another
-  SoC, use a `.rknn` compiled for it (a different `target_platform`); the
-  prebuilt models on Hugging Face are RK3588 builds.
+  RK356x included. Tested mainly on RK3588 / RK3588S; on RK3576 with a few models
+  (classification, detection, VAD, a vocoder) and 1080p video, on one board;
+  **RK356x is not tested**. On another SoC, use a `.rknn` compiled for it (a
+  different `target_platform`); the prebuilt models on Hugging Face are RK3588
+  builds.
 
 **Requirements:** Linux aarch64, a Rockchip BSP kernel (rknpu driver 0.9.x;
 mainline kernels' rocket driver is not supported yet),

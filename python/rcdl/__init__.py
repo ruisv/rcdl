@@ -196,6 +196,7 @@ from rcdl_py import (
     normalize_embedding,
     reid_preprocess,
     rga_available,
+    npu_core_count,
     rga_version,
 )
 
@@ -221,6 +222,7 @@ __all__ = [
     "float_to_half",
     "nms",
     "rga_available",
+    "npu_core_count",
     "rga_version",
     "mpp_available",
     "VideoDecoder",

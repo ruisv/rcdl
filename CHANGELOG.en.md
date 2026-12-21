@@ -8,7 +8,15 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- **`npuCoreCount()` (Python: `rcdl.npu_core_count()`).** How many NPU cores this board's chip has: three on an RK3588, two on an RK3576, one on an RK356x.
+
+### Changed
+- **Opening an `.rnpu` model on a chip that is not supported says so.** RCDL's own NPU stack supports the RK3588 / RK3588S only. On an RK3576 it used to send the NPU the RK3588's registers; the job timed out after about two seconds, the NPU was reset, and the error did not say that the chip was the problem. It now fails at once, names the chip, and points to an `.rknn` compiled for it.
+
 ### Fixed
+- **RK3576: the async detection pipelines failed with their default settings.** `EnginePool`, `AsyncDetectionPipeline` and `video_detector()` make three contexts by default and pin each to an NPU core, and the third went to core 2, which an RK3576 does not have: loading failed with `RKNN_ERR_TARGET_PLATFORM_UNMATCH`. Contexts now go round the cores the chip has. The ROS `streams.launch.py` and `npu_core:=3`, and `npu_bench`'s defaults, are fixed the same way, and choosing a core the chip lacks now says how many it has. 1080p H.264 → YOLOv8n runs at 77.9 fps with the default three workers (59.1 with two).
+- **RK3576: RGA ran on one of its two cores and refused work the hardware can do.** An RK3576 has two RGA2 cores, no RGA3, and an IOMMU for both. Every job was pinned to the first core, and on a board with more than 4 GB of memory the hardware fill, GRAY8 and scale ratios beyond 8x were refused on ordinary buffers, by the RK3588's limits. Both cores are now used (their output is the same to the byte): four threads scaling 1080p NV12 to 640x360 go from about 600 to about 1160 a second, and those operations run on the hardware. Nothing changes on an RK3588. See section 3 of `docs/RGA.md`.
 - **RGA: GRAY8 converted to RGB or YUV came out in the wrong colours.** RGA2 takes a GRAY8 source's luma for its chroma as well: a grey of 64 became RGB (0, 133, 0), with success reported. On an RK3588 it happened with both buffers below 4 GB: ones from `system-dma32`, or any buffer on a board with at most 4 GB of memory. The CPU now does these conversions, and asking for `rga` explicitly is an error. GRAY8 to GRAY8 and RGB or NV12 to GRAY8 are not affected.
 
 ## [0.11.0] - 2026-12-21

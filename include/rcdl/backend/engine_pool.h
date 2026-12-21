@@ -31,8 +31,8 @@ class EnginePool {
  public:
   /// Load `path` once and duplicate it to `size` contexts. With `pin_cores`,
   /// context i is pinned to NPU core i (wrapping around when size exceeds the
-  /// core count); without it every context runs on `base.core` (NpuCore::Auto
-  /// by default: the driver schedules them).
+  /// chip's core count, npuCoreCount()); without it every context runs on
+  /// `base.core` (NpuCore::Auto by default: the driver schedules them).
   EnginePool(const std::string& path, int size = 3, bool pin_cores = true,
              EngineOptions base = EngineOptions());
 

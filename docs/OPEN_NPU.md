@@ -46,7 +46,8 @@ in full.
 - **SoC:** RK3588 / RK3588S, through the rknpu DRM driver of the vendor BSP
   kernels (rknpu 0.9.8: the vendor's own build or `kernel/rknpu-rcdl`),
   verified on two boards and two kernels (6.1.118, 6.1.141). One core or all
-  three. RK3576 and RK356x: not verified. Mainline kernels (the `rocket`
+  three. RK3576 and RK356x: not supported; opening a model there fails with a
+  message that names the chip. Mainline kernels (the `rocket`
   driver): not supported.
 - **Building:** RCDL builds and runs `.rnpu` models without Rockchip's
   `rknn_api.h` (`RCDL_WITH_RKNN` off); the header is needed only for the

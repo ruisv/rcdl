@@ -36,15 +36,16 @@ inline rcdl_transport::FrameSubscriber::Mode transportMode(const std::string& na
   return Mode::kAuto;
 }
 
-/// The `npu_core` parameter: -1 any (the runtime's choice), 0, 1 or 2 one core, 3 all three together.
+/// The `npu_core` parameter: -1 any (the runtime's choice), 0, 1 or 2 one core, 3 all of them together
+/// (a chip with two cores, the RK3576, has no mask of three).
 inline rcdl::NpuCore npuCore(std::int64_t n) {
   switch (n) {
     case -1: return rcdl::NpuCore::Auto;
     case 0: return rcdl::NpuCore::Core0;
     case 1: return rcdl::NpuCore::Core1;
     case 2: return rcdl::NpuCore::Core2;
-    case 3: return rcdl::NpuCore::Core012;
-    default: throw std::runtime_error("npu_core: -1 (any), 0, 1, 2 or 3 (all three), not " + std::to_string(n));
+    case 3: return rcdl::npuCoreCount() == 3 ? rcdl::NpuCore::Core012 : rcdl::NpuCore::All;
+    default: throw std::runtime_error("npu_core: -1 (any), 0, 1, 2 or 3 (all of them), not " + std::to_string(n));
   }
 }
 

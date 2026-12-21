@@ -474,7 +474,7 @@ their detections are awaited).
 |---|---|---|
 | `transport` | `auto` | `auto`: the frame itself from an RCDL node on this board, a plain image from anything else; `rcdl`: frames only; `plain`: plain images only |
 | `report_period` | 5.0 | seconds between timing lines in the log; 0: none |
-| `npu_core` | -1 | (model nodes) the NPU core: -1 any, 0, 1 or 2 that core, 3 all three together. With `.rnpu` models the nodes of one process spread over the cores by themselves; across processes, or with `.rknn` models, set it |
+| `npu_core` | -1 | (model nodes) the NPU core: -1 any, 0, 1 or 2 that core, 3 all of them together (an RK3576 has cores 0 and 1). With `.rnpu` models the nodes of one process spread over the cores by themselves; across processes, or with `.rknn` models, set it |
 | `autostart` | true | (every node) false: wait for the lifecycle transitions ([Managed nodes](#managed-nodes-lifecycle)) |
 
 Every inference node logs, and publishes on `/diagnostics` (for `rqt_runtime_monitor` and the

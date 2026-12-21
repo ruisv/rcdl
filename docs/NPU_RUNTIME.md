@@ -97,7 +97,7 @@ the rest of RCDL.
 
 | | |
 |---|---|
-| SoC | RK3588 and RK3588S, verified. RK3576 and RK356x are not verified. The code is written for the RK3588 NPU: its register database and its three cores (0, 1, 2). |
+| SoC | RK3588 and RK3588S, verified. RK3576 and RK356x are not supported: `Device::open` refuses them and names the chip. The code is written for the RK3588 NPU: its register database and its three cores (0, 1, 2). |
 | Kernel | A Rockchip BSP 6.1 kernel with the rknpu DRM driver. Verified with rknpu 0.9.8 on 6.1.118 and 6.1.141 kernels, and with rknpu-rcdl. Mainline kernels (the `rocket` driver) are not supported. |
 | Driver interface | The structures in `src/npu/rknpu_abi.h` are rknpu 0.9.x's, and their sizes are checked at compile time. The runtime reads the driver's version (`Device::driverVersion()`) but does not refuse other versions. |
 | Device node | A DRM node of the rknpu driver, opened read-write. Without an explicit path the runtime tries `/dev/dri/renderD128` to `renderD191`, then `/dev/dri/card0` to `card15`. |
