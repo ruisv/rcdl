@@ -71,7 +71,7 @@ Made from the checkpoints by `python -m rcdl.llm.convert ... --precision w8`,
 |---|---:|---:|
 | reply speed, speculative (the default) | **38.2 tokens/s** (35.6 under the default governor) | **20.4 tokens/s** (17.0 under the default governor) |
 | reply speed, a token at a time | 28.6 tokens/s | 14.0 tokens/s |
-| prompt speed (512 tokens) | 510 tokens/s | 233 tokens/s |
+| prompt speed (512 tokens) | 540 tokens/s | 360 tokens/s |
 | an image | 277 ms on the NPU, about 25 ms on the CPU | |
 | perplexity, WikiText-2, against float32 | **+0.23%** (15.263 against 15.228); next-token agreement 97.6% | **+0.31%** (10.665 against 10.633); 97.8% |
 | MMLU / C-Eval, 500 questions each, 0-shot | 43.2% / 51.4% (float32: 43.4% / 51.6%) | 57.6% / 61.0% (float32: 57.8% / 61.0%) |
@@ -104,7 +104,7 @@ prompts, read by the same parser.
 
 The long list: 100 of the simple questions, each asked with all 100 of their functions in one list,
 through `rcdl.llm.serve`; given only its own function, the same questions go right 70 (0.8B) and 82
-(2B) times. The server feeds the tools with the first request (91.5 s on the 2B) and continues from
+(2B) times. The server feeds the tools with the first request (about 49 s on the 2B) and continues from
 there for each one after it (6.8 s on average). The 0.8B's `w8` answers in words where a call was
 due more often than its float32 model, and calls where none fits less often; the 2B's scores as its
 float32 model does.
@@ -209,10 +209,10 @@ time after it:
 
 | prompt | 0.8B: before the reply starts | decoding after it | 2B: before the reply starts | decoding after it |
 |---|---:|---:|---:|---:|
-| 4,096 tokens | 8.5 s | 26.6 tokens/s | 21 s | 11.6 tokens/s |
-| 8,192 tokens | 18 s | 24.4 tokens/s | 44 s | 11.0 tokens/s |
-| 16,384 tokens | 42 s | 21.3 tokens/s | 1.5 min | 10.0 tokens/s |
-| 32,768 tokens | 1.8 min | 16.6 tokens/s | 3.6 min | 8.7 tokens/s |
+| 4,096 tokens | 8.8 s | 26.5 tokens/s | 12 s | 11.7 tokens/s |
+| 8,192 tokens | 18 s | 23.7 tokens/s | 25 s | 11.1 tokens/s |
+| 16,384 tokens | 42 s | 21.2 tokens/s | 55 s | 10.0 tokens/s |
+| 32,768 tokens | 1.8 min | 16.4 tokens/s | 2.2 min | 8.4 tokens/s |
 
 A conversation does not pay this, since each turn feeds only its new tokens. A thinking reply
 runs from 1,000 to 9,500 tokens, so load the model with `max_context=16384` for thinking.
@@ -278,14 +278,14 @@ token、由模型验证，所以回复更快且内容不变。0.8B 的图像保�
 
 ### 实测
 
-- 回复速度：0.8B 投机解码（默认）**38.2 token/s**（默认调频下 35.6），逐 token 28.6 token/s，prompt 512 个 token 时 510 token/s，
-  一张图在 NPU 上 277 ms、CPU 约 25 ms；2B 投机解码 **20.4 token/s**（默认调频下 17.0），逐 token 14.0 token/s，prompt 512 个 token 时 233 token/s。
+- 回复速度：0.8B 投机解码（默认）**38.2 token/s**（默认调频下 35.6），逐 token 28.6 token/s，prompt 512 个 token 时 540 token/s，
+  一张图在 NPU 上 277 ms、CPU 约 25 ms；2B 投机解码 **20.4 token/s**（默认调频下 17.0），逐 token 14.0 token/s，prompt 512 个 token 时 360 token/s。
 - 精度：WikiText-2 困惑度比 float32 高 0.8B **0.23%**（15.263 对 15.228，下一个 token 一致 97.6%）、2B **0.31%**（10.665 对 10.633，97.8%）；
   MMLU / C-Eval（各 500 题，0-shot）0.8B 43.2% / 51.4%（float32 为 43.4% / 51.6%），2B 57.6% / 61.0%（float32 为 57.8% / 61.0%）；
   0.8B 的图像编码器输出与 float32 的平均余弦相似度 0.9995–0.9997（四种形状的五张照片）。
 - 工具调用：BFCL v3（伯克利函数调用榜的离线题集，1240 题，按它自己的判分器）0.8B 63.8%（float32 64.7%），**2B 75.0%**（float32 74.3%）；
   100 道题共用一份含 100 个函数（14,858 个 token）的工具表、经 `rcdl.llm.serve` 发送时，0.8B 调对 63 次（float32 58），**2B 71 次**
-  （float32 75）；同样的题只给自己那个函数时，两者答对 70 和 82 次。服务随第一个请求喂入工具定义（2B 上 91.5 秒），之后每个请求从那里接着算
+  （float32 75）；同样的题只给自己那个函数时，两者答对 70 和 82 次。服务随第一个请求喂入工具定义（2B 上约 49 秒），之后每个请求从那里接着算
   （平均 6.8 秒）。0.8B 的 `w8` 比它的 float32 模型更常在该调用时用文字回答，在没有合适函数时也更少乱调用；2B 的 `w8` 与 float32 得分相当。
 - 对比：同板同频率下瑞芯微的 rkllm 1.3.1（W8A8）跑 0.8B 为 23.4 token/s，困惑度 +2.94%，MMLU / C-Eval 39.0% / 47.6%。
 - 测量条件：RK3588S（BSP 内核 6.1.118，NPU 驱动 0.9.8），NPU 固定 1 GHz、内存最高频率、CPU 调频
@@ -378,7 +378,7 @@ python -m rcdl.llm.serve qwen3.5-2b-w8 --host 0.0.0.0 --port 8000 --api-key chan
 - **上下文。**引擎保存一个 `max_context` 个 token 的上下文，默认 8192，在加载时设定。同一段对话的下一轮、或系统提示与工具相同的新对话，只喂新增的 token。
   更长的上下文精度一样（2 个 32,768 token 的窗口：0.8B 困惑度比 float32 高 0.07%、top-1 一致率 97.7%；2B 高 0.26%、98.0%），但在这块板子上喂入长 prompt
   仍要一些时间：每个 token 的 Gated DeltaNet 递推和注意力的 softmax 都在 CPU 上算。一次喂入时（RK3588S，板子默认调频），回复开始前的等待和之后的逐 token 生成速度：
-  0.8B 4,096 个 token 8.5 秒、26.6 token/s，8,192 个 18 秒、24.4 token/s，16,384 个 42 秒、21.3 token/s，32,768 个 1.8 分钟、16.6 token/s；2B 依次为 21 秒、11.6 token/s，44 秒、11.0 token/s，1.5 分钟、10.0 token/s，3.6 分钟、8.7 token/s。多轮对话不付这个代价，因为每轮只喂新增的 token。思考模式的回复有 1,000 到 9,500 个 token，用思考模式时以 `max_context=16384` 加载。
+  0.8B 4,096 个 token 8.8 秒、26.5 token/s，8,192 个 18 秒、23.7 token/s，16,384 个 42 秒、21.2 token/s，32,768 个 1.8 分钟、16.4 token/s；2B 依次为 12 秒、11.7 token/s，25 秒、11.1 token/s，55 秒、10.0 token/s，2.2 分钟、8.4 token/s。多轮对话不付这个代价，因为每轮只喂新增的 token。思考模式的回复有 1,000 到 9,500 个 token，用思考模式时以 `max_context=16384` 加载。
 - **一次一段对话。**服务端会排队（`--sequences` 最多让四个请求一起生成）。
 - **默认关闭思考。**`enable_thinking=True` 让模型先推理（Qwen3.5 的做法），回复会更慢。
 - **与视觉模型共用 NPU。**和视觉模型跑在同样的核上时，语言模型大量很短的 NPU 作业都要排在视觉模型后面。给它单独一个核：

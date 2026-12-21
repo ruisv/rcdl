@@ -83,12 +83,12 @@ One decision (the state and its questions in one pass), at pinned clocks:
 
 | state | 1 question | 4 questions | 16 questions |
 |---|---:|---:|---:|
-| 180 tokens of text | 1.3 s | 2.0 s | 4.6 s |
-| 960 tokens | 5.9 s | 6.7 s | 9.9 s |
-| 3850 tokens | 33 s | 35 s | 41 s |
-| a picture (147,456 pixels), 3 questions | 1.9 s | | |
+| 180 tokens of text | 0.66 s | 1.0 s | 2.6 s |
+| 960 tokens | 3.5 s | 4.0 s | 6.1 s |
+| 3850 tokens | 22 s | 24 s | 28 s |
+| a picture (147,456 pixels), 3 questions | 1.2 s | | |
 
-A decision reads its whole prompt once, about 165 tokens a second; more questions add only their
+A decision reads its whole prompt once, about 320 tokens a second; more questions add only their
 own tokens. Past a thousand tokens the attention grows with the square of the length: every state
 token reads every other one, in float32 on the CPU.
 
@@ -149,10 +149,10 @@ change. Everything else is in [the guide](https://github.com/ruisv/rcdl/blob/mai
 
 ## What to know before deploying
 
-- **Seconds, not milliseconds.** The board reads the prompt in one pass at about 165 tokens a
+- **Seconds, not milliseconds.** The board reads the prompt in one pass at about 320 tokens a
   second; the millisecond times on Liquid AI's card are a data-centre GPU's.
 - **Long states cost more than their length.** Past about a thousand tokens the attention, in
-  float32 on the CPU, grows with the square of the length: 3850 tokens take about 33 s.
+  float32 on the CPU, grows with the square of the length: 3850 tokens take about 22 s.
 - **Pictures** of up to 147,456 pixels; larger ones are scaled down, keeping their aspect ratio. A
   `box` or `boxes` question reads exactly one picture.
 - **The answers** are calibrated by `calibration.json`, as Liquid AI's runner calibrates them;
@@ -210,9 +210,9 @@ d1-2B 是在 LFM3-VL-2B 上为决策继续训练的模型。这个构建里语�
   运行的结果：这个构建只有一个问题的答案不同，是一个 score，float32 的分布正落在两个等级的分界上（累积概率 float32 是 0.492、这里是 0.503，
   分在中位数 0.5 的两边）；概率相差
   不超过 0.03，片段与数量相同，框与 float32 的 IoU 在 0.97 以上。提示与 runner 的逐 token 相同。
-- 一次决策（状态与它的问题一次前向），固定频率：180 个 token 的文本，1 / 4 / 16 个问题 1.3 / 2.0 / 4.6 s；960 个 token 5.9 / 6.7 /
-  9.9 s；3850 个 token 33 / 35 / 41 s；一张图（147,456 像素）加 3 个问题 1.9 s。一次决策把整个 prompt 读一遍，
-  每秒约 165 个 token，多加问题只多它们自己的 token；超过一千个 token 后注意力随长度的平方增长，在 CPU 上以 float32 计算。
+- 一次决策（状态与它的问题一次前向），固定频率：180 个 token 的文本，1 / 4 / 16 个问题 0.66 / 1.0 / 2.6 s；960 个 token 3.5 / 4.0 /
+  6.1 s；3850 个 token 22 / 24 / 28 s；一张图（147,456 像素）加 3 个问题 1.2 s。一次决策把整个 prompt 读一遍，
+  每秒约 320 个 token，多加问题只多它们自己的 token；超过一千个 token 后注意力随长度的平方增长，在 CPU 上以 float32 计算。
 - 测量条件：RK3588S（BSP 内核 6.1.118，NPU 驱动 0.9.8），NPU 固定 1 GHz、内存最高频率、CPU 调频 `performance`；默认调频下一次决策
   慢 5% 到 16%。RK3588 板（内核 6.1.141）给出的答案逐位相同。
 
@@ -257,8 +257,8 @@ print(out["answers"]["where"]["box"])    # top、bottom、left、right，图片�
 
 ### 部署前须知
 
-- **是秒级，不是毫秒级。**板子每秒约读 165 个 token；Liquid AI 模型卡上的毫秒级时间是数据中心 GPU 的。
-- **长状态的代价高于它的长度。**超过约一千个 token 后，注意力（CPU 上的 float32）随长度的平方增长：3850 个 token 约 33 s。
+- **是秒级，不是毫秒级。**板子每秒约读 320 个 token；Liquid AI 模型卡上的毫秒级时间是数据中心 GPU 的。
+- **长状态的代价高于它的长度。**超过约一千个 token 后，注意力（CPU 上的 float32）随长度的平方增长：3850 个 token 约 22 s。
 - **图片**最多 147,456 像素，更大的保持宽高比缩小。`box` 与 `boxes` 问题要求正好一张图片。
 - **答案**经过 `calibration.json` 校准，与 Liquid AI 的 runner 相同；`decide(..., score_readout="mean")` 给出 score 的期望等级，而不是中位数。
 

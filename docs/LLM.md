@@ -89,7 +89,7 @@ and the same chat format; the 2B is twice as wide (a hidden size of 2048 against
 | RK3588S | `qwen3.5-0.8b-w8` | `qwen3.5-2b-w8` |
 |---|---:|---:|
 | replies, speculative decoding, pinned clocks | 38.2 tokens/s | 20.4 tokens/s |
-| a 512-token prompt | 510 tokens/s | 233 tokens/s |
+| a 512-token prompt | 540 tokens/s | 360 tokens/s |
 | tool calls, BFCL v3 (1240 questions) | 63.8% | 75.0% |
 | the right call among 100 tools | 63 of 100 | 71 of 100 |
 | MMLU / C-Eval, 0-shot | 43.2% / 51.4% | 57.6% / 61.0% |
@@ -124,8 +124,8 @@ a function where none fits less often (irrelevance); the 2B's `w8` scores as its
 functions: 14,858 tokens of tools, as an agent's requests carry. Through `rcdl.llm.serve`
 (`--max-context 16384`, the board's default governors) the 2B made the right call 71 times and the 0.8B 63 (float32: 75 and 58);
 given only its own function, they answer 82 and 70 of the same questions. The server keeps the
-context at the end of the tools, so only the first request feeds them: 91.5 s on the 2B (44 s on
-the 0.8B), then 6.8 s on average for each request after it (3.2 s). Each saved context holds the
+context at the end of the tools, so only the first request feeds them: about 49 s on the 2B (37 s
+on the 0.8B), then 6.8 s on average for each request after it (3.2 s). Each saved context holds the
 keys and values up to it, 14 KiB a token: after this tool list about 230 MB each, and the server
 keeps the last 8 (`--prefix-cache`). In this test the 2B's server peaked at 7.1 GB of memory, the
 0.8B's at 4.6 GB; with `--prefix-cache 2` the 2B's kept the tools' context all the same (5 to 10 s a
@@ -135,10 +135,10 @@ request after the first) and peaked at 5.7 GB.
 
 | prompt | before the reply starts | decoding after it, a token at a time | process memory |
 |---|---:|---:|---:|
-| 4,096 tokens | 21 s | 11.6 tokens/s | 4.0 GB |
-| 8,192 tokens | 44 s | 11.0 tokens/s | 4.1 GB |
-| 16,384 tokens | 1.5 min | 10.0 tokens/s | 4.3 GB |
-| 32,768 tokens | 3.6 min | 8.7 tokens/s | 4.8 GB |
+| 4,096 tokens | 12 s | 11.7 tokens/s | 4.0 GB |
+| 8,192 tokens | 25 s | 11.1 tokens/s | 4.1 GB |
+| 16,384 tokens | 55 s | 10.0 tokens/s | 4.3 GB |
+| 32,768 tokens | 2.2 min | 8.4 tokens/s | 4.8 GB |
 
 Its context is as cheap as the 0.8B's: only the six attention layers and the MTP layer keep keys
 and values, 14 KiB a token (448 MB for 32,768 tokens).
@@ -343,10 +343,10 @@ What a larger context costs on this board (RK3588S, default governors; the 0.8B,
 | prompt fed at once | before the reply starts | decoding after it, a token at a time | key / value cache |
 |---|---:|---:|---:|
 | a chat prompt (64 tokens) | 0.13 s | 29.2 tokens/s | |
-| 4,096 tokens | 8.5 s | 26.6 tokens/s | 56 MB |
-| 8,192 tokens (the default context) | 18 s | 24.4 tokens/s | 112 MB |
-| 16,384 tokens | 42 s | 21.3 tokens/s | 224 MB |
-| 32,768 tokens | 1.8 min | 16.6 tokens/s | 448 MB |
+| 4,096 tokens | 8.8 s | 26.5 tokens/s | 56 MB |
+| 8,192 tokens (the default context) | 18 s | 23.7 tokens/s | 112 MB |
+| 16,384 tokens | 42 s | 21.2 tokens/s | 224 MB |
+| 32,768 tokens | 1.8 min | 16.4 tokens/s | 448 MB |
 
 The key / value cache column is the context's memory at that `max_context`, taken when the model
 loads. Once a context passes 1024 tokens, a prompt's attention runs on the NPU (`npu_attention`,
@@ -1067,7 +1067,7 @@ On the RK3588S at pinned clocks, `w8`:
 | | RCDL | llama.cpp (4 big cores) |
 |---|---:|---:|
 | LFM3-1.7B, generating (tokens/s, 64 / 2048 / 8192 tokens of context) | 15.3 / 15.0 / 13.8 | Q8_0: 13.2 / 11.3 / 6.5 |
-| LFM3-1.7B, a 512-token prompt (tokens/s) | 187 | Q8_0: 85 |
+| LFM3-1.7B, a 512-token prompt (tokens/s) | 363 | Q8_0: 85 |
 | LFM3-VL-2B, encoding an image (147,456 pixels) | 0.38 s | about 2.3 s (Q8_0 projector) |
 | LFM3-VL-2B, first token after "Describe this image." | 1.4 s | Q8_0: 3.9 to 4.3 s |
 
@@ -1075,13 +1075,13 @@ d1-2B, one decision (the state and its questions in one pass):
 
 | state | 1 question | 4 questions | 16 questions |
 |---|---:|---:|---:|
-| 180 tokens of text | 1.3 s | 2.0 s | 4.6 s |
-| 960 tokens | 5.9 s | 6.7 s | 9.9 s |
-| 3850 tokens | 33.5 s | 34.9 s | 40.7 s |
-| a picture (147,456 pixels), 3 questions | 1.9 s | | |
-| a picture (589,824 pixels), 3 questions | 6.6 s | | |
+| 180 tokens of text | 0.66 s | 1.0 s | 2.6 s |
+| 960 tokens | 3.5 s | 4.0 s | 6.1 s |
+| 3850 tokens | 22.4 s | 23.6 s | 28.0 s |
+| a picture (147,456 pixels), 3 questions | 1.2 s | | |
+| a picture (589,824 pixels), 3 questions | 4.8 s | | |
 
-- **Where the time goes:** a decision reads its whole prompt once, about 165 tokens a second (the
+- **Where the time goes:** a decision reads its whole prompt once, about 320 tokens a second (the
   CPU works on one block of 64 tokens while the NPU runs the next), and more questions add only
   their own tokens. Past a thousand tokens the attention grows with the
   square of the length: every state token reads every other one, in float32 on the CPU (on the
@@ -1561,8 +1561,8 @@ On an RK3588S, in tokens per second: 64 tokens generated after a prompt of 64, 5
 | RCDL `fp16`, pinned | 17.4 / 16.8 / 16.9 | 415 / 466 / 446 |
 | RCDL 2B `w8` + speculative, pinned³ | 20.4 / — / — | |
 | RCDL 2B `w8` + speculative, default³ | 17.0 / — / — | |
-| RCDL 2B `w8`, pinned | 14.0 / 13.9 / 13.7 | 203 / 233 / 222 |
-| RCDL 2B `w8`, default | 12.4 / 12.2 / 12.0 | 153 / 231 / 211 |
+| RCDL 2B `w8`, pinned | 14.0 / 13.9 / 13.4 | 302 / 360 / 369 |
+| RCDL 2B `w8`, default | 12.3 / 11.9 / 12.0 | 233 / 363 / 351 |
 | rkllm 1.3.1 W8A8, pinned² | 23.4 / 23.3 / 22.2 | 137 / 178 / 200 |
 | rkllm 1.3.1 W8A8, default² | 12.4 / 12.9 / 13.2 | 105 / 150 / 168 |
 
