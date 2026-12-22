@@ -227,3 +227,227 @@ def test_the_tokenizer_s_own_offsets_are_taken_as_they_are():
             e.offsets = [(0, 2), (2, 3), (3, 4), (3, 5), (5, 15)]
             return e
     assert d1._Tokens(WithOffsets(), []).with_offsets("Hi 世界<|im_end|>")[1] == [(0, 2), (2, 3), (3, 4), (3, 5), (5, 15)]
+
+
+def test_vectorized_box_readout_matches_scalar_reference():
+    import math
+    from bisect import bisect_left
+
+    rng = np.random.default_rng(1234)
+
+    def ref_box_confidence(edges, box):
+        grid = d1._edge_grid(edges[0])
+        values = grid.values
+        cdfs = []
+        for row in edges:
+            total, acc, c = math.fsum(row), 0.0, []
+            for p in row:
+                acc += p / total
+                c.append(acc)
+            cdfs.append(c)
+        hits = 0
+        for point in d1._DRAWS:
+            drawn = [values[min(grid.size - 1, bisect_left(cdf, u))] for cdf, u in zip(cdfs, point)]
+            hits += d1._iou(d1._rectangle(drawn, grid), box) >= 0.5
+        return hits / len(d1._DRAWS)
+
+    def ref_grid_read(grid, probs, level=None):
+        total = math.fsum(probs)
+        values = grid.values
+        out = {"mean": math.fsum(v * p / total for v, p in zip(values, probs))}
+        wanted = [(k, level(q) if level else q) for k, q in (("p10", 0.1), ("median", 0.5), ("p90", 0.9))]
+        mass = 0.0
+        for v, p in zip(values, probs):
+            mass += p / total
+            for k, q in wanted:
+                if k not in out and mass >= q:
+                    out[k] = v
+        for k, _ in wanted:
+            out.setdefault(k, values[-1])
+        return out
+
+    for size in (128, 1000):
+        grid = d1.THOUSANDTHS if size == 1000 else d1.Grid(0.0, 1.0, size)
+        raw = rng.standard_normal((4, size)) * 1.5
+        edges = np.exp(raw - raw.max(axis=1, keepdims=True))
+        edges /= edges.sum(axis=1, keepdims=True)
+        # Include sharp peaked distributions and crossed medians
+        idx_peaked = [int(size * x) for x in (0.1, 0.4, 0.2, 0.6)]
+        idx_crossed = [int(size * x) for x in (0.6, 0.4, 0.5, 0.5)]
+        edges_list = [edges, np.eye(size)[idx_peaked] + 1e-6]
+        edges_list[1] /= edges_list[1].sum(axis=1, keepdims=True)
+        crossed = np.eye(size)[idx_crossed] + 1e-7
+        crossed /= crossed.sum(axis=1, keepdims=True)
+        edges_list.append(crossed)
+        for e in edges_list:
+            ref_meds = d1._rectangle([ref_grid_read(grid, r)["median"] for r in e], grid)
+            got_meds = d1._medians(e)
+            assert got_meds == ref_meds
+            assert d1._box_confidence(e, got_meds) == ref_box_confidence(e, ref_meds)
+            for row in e:
+                gr = grid.read(row)
+                rr = ref_grid_read(grid, row)
+                assert gr["p10"] == rr["p10"] and gr["median"] == rr["median"] and gr["p90"] == rr["p90"]
+                assert gr["mean"] == pytest.approx(rr["mean"], rel=1e-12, abs=1e-12)
+
+
+def test_read_plan_and_run_match_scalar_max_pool_and_preserve_slot_order():
+    class FakeToks:
+        def __init__(self):
+            self.offset_calls = 0
+            self.id_calls = []
+
+        def single(self, s):
+            if s in ("yes", "Yes", "YES"):
+                return {"yes": 1, "Yes": 2, "YES": 3}[s]
+            if s in ("no", "No", "NO"):
+                return {"no": 4, "No": 5, "NO": 6}[s]
+            if s.strip().isdigit():
+                n = int(s.strip())
+                return 100 + n if s == str(n) else 1100 + n
+            return None
+
+        def ids(self, text):
+            self.id_calls.append(text)
+            return [10] * max(1, len(text) // 4)
+
+        def with_offsets(self, text):
+            self.offset_calls += 1
+            ids = self.ids(text)
+            return ids, [(i, i + 1) for i in range(len(ids))]
+
+        def plain(self, text, offsets=False):
+            return (text, list(range(len(text) + 1))) if offsets else text
+
+        def decode(self, ids):
+            return ":"
+
+    class FakeNative:
+        def __init__(self, hidden=8):
+            self.hidden = hidden
+            self.calls = []
+
+        def encode(self, ids, images, state, group, want):
+            rng = np.random.default_rng(7)
+            return rng.standard_normal((len(want), self.hidden)).astype(np.float32)
+
+        def token_logits(self, slot_h, tokens):
+            self.calls.append((slot_h.shape[0], int(tokens.shape[0])))
+            rng = np.random.default_rng(11)
+            emb = rng.standard_normal((2200, slot_h.shape[1])).astype(np.float32)
+            return (slot_h.astype(np.float64) @ emb[tokens].astype(np.float64).T).astype(np.float32)
+
+    class FakeModel:
+        def __init__(self):
+            self._m = FakeNative()
+
+    ft = FakeToks()
+    prompt = d1.Prompt(ft, "<|bos|>", codes=2, numbers=True)
+    dec = object.__new__(d1.Decider)
+    dec.model = FakeModel()
+    dec.toks = ft
+    dec.prompt = prompt
+    dec.calibration = d1.Calibration(1.0, {"noul": 1.7}, {})
+    dec.set_size = 16
+    dec.image_token = -999
+    dec.trace = None
+
+    qs = [
+        d1.parse_question({"type": "noul", "instructions": "Q0?"}),
+        d1.parse_question({"type": "boxes", "instructions": "All?", "max": 2}),
+        d1.parse_question({"type": "score", "instructions": "How?", "criteria": ["lo", "mid", "hi"]}),
+    ]
+    # Use direct suffix/sequence without colon-check failure by testing _run directly
+    slots_q0 = prompt.slots(qs[0])
+    slots_q1 = prompt.slots(qs[1])
+    ends = [[0], list(range(1, 1 + len(slots_q1)))]
+    seq = {"questions": [0, 1], "ids": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11], "state": 1,
+           "group": [-1] + [0] + [1] * 9, "ends": ends, "text": "", "offsets": [], "prefix": ""}
+    got = dec._run(seq, [], qs, "s")
+
+    # Verify grouped calls avoided cross-product (1 noul + 2 yesno = 3x6, 8 edge = 8x2000)
+    assert sorted(dec.model._m.calls) == [(3, 6), (8, 2000)]
+
+    # Reference scalar calculation
+    hidden = FakeNative().encode(None, None, 0, None, list(range(11)))
+    kinds = [(0, slots_q0[0])] + [(1, s) for s in slots_q1]
+    tables = [prompt.read_ids(s) for _, s in kinds]
+    tokens = sorted({i for t in tables for g in t for i in g})
+    at = {t: i for i, t in enumerate(tokens)}
+    logits = FakeNative().token_logits(np.ascontiguousarray(hidden), np.array(tokens, np.int32))
+    ref = {}
+    for r, ((k, _), table) in enumerate(zip(kinds, tables)):
+        scores = [max(float(logits[r, at[i]]) for i in g) for g in table]
+        t = 1.0 if qs[k].typed else dec.calibration.temperature(qs[k])
+        ref.setdefault(k, []).append(d1.softmax(scores, t))
+
+    assert len(got[0]) == 1 and len(got[1]) == 10
+    assert np.allclose(got[0][0], ref[0][0], rtol=0, atol=1e-15)
+    assert isinstance(got[1][0], list) and isinstance(got[1][1], np.ndarray)
+    for idx in range(10):
+        assert np.allclose(got[1][idx], ref[1][idx], rtol=0, atol=1e-15)
+
+
+def test_sequences_skips_with_offsets_without_reads_and_avoids_q0_retokenize():
+    class CountingToks:
+        def __init__(self):
+            self.offset_texts = []
+            self.id_texts = []
+
+        def single(self, s):
+            if s in ("yes", "Yes", "YES"):
+                return {"yes": 1, "Yes": 2, "YES": 3}[s]
+            if s in ("no", "No", "NO"):
+                return {"no": 4, "No": 5, "NO": 6}[s]
+            if s.strip().isdigit():
+                n = int(s.strip())
+                return 100 + n if s == str(n) else 1100 + n
+            return None
+
+        def ids(self, text):
+            self.id_texts.append(text)
+            return list(range(len(text)))
+
+        def with_offsets(self, text):
+            self.offset_texts.append(text)
+            return list(range(len(text))), [(i, i + 1) for i in range(len(text))]
+
+        def plain(self, text, offsets=False):
+            return (text, list(range(len(text) + 1))) if offsets else text
+
+        def decode(self, ids):
+            return ":"
+
+    class DummyVision:
+        def embed(self, rgb):
+            return np.zeros((2, 4), dtype=np.float32)
+
+    class DummyModel:
+        vision = DummyVision()
+
+    ft = CountingToks()
+    dec = object.__new__(d1.Decider)
+    dec.model = DummyModel()
+    dec.toks = ft
+    dec.prompt = d1.Prompt(ft, "<|bos|>", codes=2, numbers=True)
+    dec.set_size = 16
+
+    q_box = d1.parse_question({"type": "box", "instructions": "Where?"})
+    seqs, _ = dec._sequences(None, [q_box], [np.zeros((16, 16, 3), np.uint8)])
+    # with_offsets only ran once inside _suffix_with_len(q_box), NOT on prefix+s0
+    assert len(ft.offset_texts) == 1
+    assert ft.offset_texts[0].startswith("Where?")
+    assert seqs[0]["offsets"] == []
+    # s0 was NOT re-tokenized with ids()
+    assert len(ft.id_texts) == 1 and ft.id_texts[0].startswith("<|bos|>")
+    assert seqs[0]["state"] == len(seqs[0]["ids"]) - len(ft.offset_texts[0])
+
+    # With a read question, with_offsets runs on prefix+s0 too
+    ft.offset_texts.clear()
+    ft.id_texts.clear()
+    q_txt = d1.parse_question({"type": "text", "instructions": "Who?"})
+    seqs2, _ = dec._sequences("Alice", [q_txt], [])
+    assert len(ft.offset_texts) == 2
+    assert seqs2[0]["offsets"]
+
+

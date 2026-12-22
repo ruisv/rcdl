@@ -75,18 +75,16 @@ class Grid:
     def read(self, probs: Sequence[float], level=None) -> dict:
         """The distribution's mean, and the values where its cumulative mass first reaches 0.1, 0.5
         and 0.9 (`level` maps those levels first: a calibration's)."""
-        total = math.fsum(probs)
-        values = self.values
-        out = {"mean": math.fsum(v * p / total for v, p in zip(values, probs))}
-        wanted = [(k, level(q) if level else q) for k, q in (("p10", 0.1), ("median", 0.5), ("p90", 0.9))]
-        mass = 0.0
-        for v, p in zip(values, probs):
-            mass += p / total
-            for k, q in wanted:
-                if k not in out and mass >= q:
-                    out[k] = v
-        for k, _ in wanted:
-            out.setdefault(k, values[-1])
+        p = np.asarray(probs, dtype=np.float64)
+        total = float(p.sum())
+        values = _grid_values(self)
+        out = {"mean": float(np.dot(values, p) / total)}
+        cdf = np.cumsum(p) / total
+        last = self.size - 1
+        for k, q in (("p10", 0.1), ("median", 0.5), ("p90", 0.9)):
+            target = level(q) if level else q
+            idx = int(np.searchsorted(cdf, target, side="left"))
+            out[k] = float(values[idx if idx <= last else last])
         return out
 
 
@@ -383,6 +381,23 @@ class Prompt:
             groups.append([tid] + [i for i in self._forms((f" {code}",)) if i != tid])
         return groups
 
+    @lru_cache(maxsize=256)
+    def read_plan(self, slot: tuple) -> tuple:
+        """Cached (unique_tokens int32 ndarray, max_forms, col_indices) for a code slot's max-pool."""
+        table = self.read_ids(slot)
+        tokens = sorted({i for g in table for i in g})
+        at = {t: i for i, t in enumerate(tokens)}
+        width = max(len(g) for g in table)
+        if width == 1:
+            idx = np.array([at[g[0]] for g in table], dtype=np.int32)
+        elif width == 2:
+            c0 = np.array([at[g[0]] for g in table], dtype=np.int32)
+            c1 = np.array([at[g[1]] if len(g) > 1 else at[g[0]] for g in table], dtype=np.int32)
+            idx = (c0, c1)
+        else:
+            idx = np.array([[at[g[j]] if j < len(g) else at[g[0]] for j in range(width)] for g in table], dtype=np.int32)
+        return np.array(tokens, dtype=np.int32), width, idx
+
     def edge_legend(self) -> str:
         if self.grid_slot(THOUSANDTHS, 1000)[0] == "numbers":
             return ("Each edge is a number from 0 to 999, in thousandths of the picture: top and bottom from its top "
@@ -436,9 +451,8 @@ class Prompt:
         body = "" if state is None else f"{self.t.plain(state_block(state) + chr(10) * 2)}\n{QUESTION}"
         return f"{self.bos}<|im_start|>user\n{media}{body}"
 
-    def suffix(self, q: Question) -> tuple:
-        """A question's text, the assistant's turn up to the answer, and its slots' token offsets from
-        the suffix's last token (0: the last)."""
+    def _suffix_with_len(self, q: Question) -> tuple:
+        """Like suffix(q), also returning the suffix's token count when already tokenized (else None)."""
         head = f"{self.t.plain(self.question_text(q))}<|im_end|>\n<|im_start|>assistant\n{LEAD}"
         if q.kind in ("text", "number", "date"):
             names = ["start", "end"]
@@ -449,7 +463,7 @@ class Prompt:
         elif q.kind == "choice" and q.multiple:
             names = [json.dumps(n, ensure_ascii=False) for n in q.criteria]
         else:
-            return head, [0]
+            return head, [0], None
         if len(set(names)) != len(names) or any(not n or "\n" in n for n in names):
             raise DecisionError("a multiple choice's options are distinct single lines")
         text, ends = head, []
@@ -467,6 +481,12 @@ class Prompt:
             if len(hit) != 1 or text[c:offs[hit[0]][1]].strip() or not self.t.decode([ids[hit[0]]]).rstrip().endswith(":"):
                 raise DecisionError("an answer marker's colon is not a token of its own")
             slots.append(hit[0] - len(ids) + 1)
+        return text, slots, len(ids)
+
+    def suffix(self, q: Question) -> tuple:
+        """A question's text, the assistant's turn up to the answer, and its slots' token offsets from
+        the suffix's last token (0: the last)."""
+        text, slots, _ = self._suffix_with_len(q)
         return text, slots
 
 
@@ -642,6 +662,11 @@ class Calibration:
         return Calibration(tables={"_": [[y, x] for x, y in knots]}).through("_", share)
 
 
+@lru_cache(maxsize=64)
+def _grid_values(grid: Grid) -> np.ndarray:
+    return np.asarray(grid.values, dtype=np.float64)
+
+
 def softmax(scores: Sequence[float], temperature: float = 1.0) -> list:
     s = np.asarray(scores, np.float64) / temperature
     e = np.exp(s - s.max())
@@ -659,6 +684,12 @@ def _halton(i: int, base: int) -> float:
 
 
 _DRAWS = [tuple(_halton(i, b) for b in (2, 3, 5, 7)) for i in range(1, 513)]  # the same 512 points every call
+_DRAWS_ARR = np.asarray(_DRAWS, dtype=np.float64)
+
+
+def _ordered_vec(a: np.ndarray, b: np.ndarray, half: float) -> tuple:
+    mid = np.clip((a + b) * 0.5, half, 1.0 - half)
+    return np.where(a < b, a, mid - half), np.where(a < b, b, mid + half)
 
 
 def _edge_grid(row) -> Grid:
@@ -689,26 +720,35 @@ def _iou(a: dict, b: dict) -> float:
 
 def _medians(edges: Sequence[Sequence[float]]) -> dict:
     grid = _edge_grid(edges[0])
-    return _rectangle([grid.read(row)["median"] for row in edges], grid)
+    arr = np.asarray(edges, dtype=np.float64)
+    cdfs = np.cumsum(arr, axis=1) / arr.sum(axis=1, keepdims=True)
+    values = _grid_values(grid)
+    last = grid.size - 1
+    meds = [float(values[min(last, int(np.searchsorted(cdfs[i], 0.5, side="left")))]) for i in range(4)]
+    return _rectangle(meds, grid)
 
 
 def _box_confidence(edges: Sequence[Sequence[float]], box: dict) -> float:
     """The share of 512 boxes drawn from the four edges' distributions (fixed quasi-random draws,
     through each CDF) that overlap `box` at IoU 0.5 or more."""
     grid = _edge_grid(edges[0])
-    values = grid.values
-    cdfs = []
-    for row in edges:
-        total, acc, c = math.fsum(row), 0.0, []
-        for p in row:
-            acc += p / total
-            c.append(acc)
-        cdfs.append(c)
-    hits = 0
-    for point in _DRAWS:
-        drawn = [values[min(grid.size - 1, bisect_left(cdf, u))] for cdf, u in zip(cdfs, point)]
-        hits += _iou(_rectangle(drawn, grid), box) >= 0.5
-    return hits / len(_DRAWS)
+    values = _grid_values(grid)
+    arr = np.asarray(edges, dtype=np.float64)
+    cdfs = np.cumsum(arr, axis=1) / arr.sum(axis=1, keepdims=True)
+    last = grid.size - 1
+    drawn = np.empty_like(_DRAWS_ARR)
+    for e in range(4):
+        idx = np.searchsorted(cdfs[e], _DRAWS_ARR[:, e], side="left")
+        drawn[:, e] = values[np.minimum(idx, last)]
+    half = grid.step * 0.5
+    top, bottom = _ordered_vec(drawn[:, 0], drawn[:, 1], half)
+    left, right = _ordered_vec(drawn[:, 2], drawn[:, 3], half)
+    w = np.maximum(0.0, np.minimum(right, box["right"]) - np.maximum(left, box["left"]))
+    h = np.maximum(0.0, np.minimum(bottom, box["bottom"]) - np.maximum(top, box["top"]))
+    inter = w * h
+    area_d = (bottom - top) * (right - left)
+    area_b = (box["bottom"] - box["top"]) * (box["right"] - box["left"])
+    return float(np.count_nonzero(inter / (area_d + area_b - inter) >= 0.5)) / len(_DRAWS_ARR)
 
 
 # ── written values: numbers and dates ────────────────────────────────────────────────────
@@ -1155,22 +1195,30 @@ class Decider:
         rows = [v.embed(rgb) for rgb in pictures]
         markup = "".join("<|vision_start|>" + "<|image|>" * len(r) + "<|vision_end|>" for r in rows)
         prefix = self.prompt.prefix(state, markup)
-        suffixes = [self.prompt.suffix(q) for q in qs]
+        suffix_info = [self.prompt._suffix_with_len(q) for q in qs]
         out = []
         for g0 in range(0, len(qs), self.set_size):
             part = list(range(g0, min(len(qs), g0 + self.set_size)))
-            text = prefix + suffixes[part[0]][0]
-            ids, offsets = self.toks.with_offsets(text)
-            state_len = len(ids) - len(self.toks.ids(suffixes[part[0]][0]))
+            reads = any(qs[k].kind in ("text", "number", "date") for k in part)
+            s0_text, s0_slots, s0_len = suffix_info[part[0]]
+            text = prefix + s0_text
+            if reads:
+                ids, offsets = self.toks.with_offsets(text)
+            else:
+                ids, offsets = self.toks.ids(text), []
+            if s0_len is None:
+                s0_len = len(self.toks.ids(s0_text))
+            state_len = len(ids) - s0_len
             group = [-1] * state_len + [part[0]] * (len(ids) - state_len)
-            ends = [[len(ids) - 1 + o for o in suffixes[part[0]][1]]]
+            ends = [[len(ids) - 1 + o for o in s0_slots]]
             header = QUESTION if state is not None else ""  # (pictures alone: no question header)
             for k in part[1:]:
-                own = self.toks.ids(header + suffixes[k][0])
+                sk_text, sk_slots, _ = suffix_info[k]
+                own = self.toks.ids(header + sk_text)
                 ids, group = ids + own, group + [k] * len(own)
-                ends.append([len(ids) - 1 + o for o in suffixes[k][1]])
+                ends.append([len(ids) - 1 + o for o in sk_slots])
             out.append(dict(questions=part, ids=ids, state=state_len, group=group, ends=ends, text=text,
-                            offsets=offsets[:state_len + 1], prefix=prefix))
+                            offsets=offsets[:state_len + 1] if reads else [], prefix=prefix))
         return out, rows
 
     def _run(self, seq: dict, rows: list, qs: list, state: Any) -> dict:
@@ -1198,16 +1246,28 @@ class Decider:
         out: dict = {}
         code = [j for j, (_, s) in enumerate(kinds) if s[0] not in ("start", "end")]
         if code:
-            tables = [self.prompt.read_ids(kinds[j][1]) for j in code]
-            tokens = sorted({i for t in tables for g in t for i in g})
-            at = {t: i for i, t in enumerate(tokens)}
-            logits = self.model._m.token_logits(np.ascontiguousarray(slot_h[code]), np.array(tokens, np.int32))
-            for r, (j, table) in enumerate(zip(code, tables)):
-                k, s = kinds[j]
-                scores = [max(float(logits[r, at[i]]) for i in g) for g in table]
-                q = qs[k]
-                t = 1.0 if q.typed else self.calibration.temperature(q)
-                out.setdefault(k, []).append(softmax(scores, t))
+            by_slot: dict = {}
+            for j in code:
+                by_slot.setdefault(kinds[j][1], []).append(j)
+            slot_probs: list = [None] * len(slots)
+            for s, js in by_slot.items():
+                tok_arr, width, idx = self.prompt.read_plan(s)
+                logits = self.model._m.token_logits(np.ascontiguousarray(slot_h[js]), tok_arr)
+                if width == 1:
+                    scores = logits[:, idx]
+                elif width == 2:
+                    scores = np.maximum(logits[:, idx[0]], logits[:, idx[1]])
+                else:
+                    scores = logits[:, idx].max(axis=2)
+                temps = np.array([1.0 if qs[kinds[j][0]].typed else self.calibration.temperature(qs[kinds[j][0]])
+                                  for j in js], dtype=np.float64)
+                scaled = scores.astype(np.float64) / temps[:, None]
+                e = np.exp(scaled - scaled.max(axis=1, keepdims=True))
+                probs = e / e.sum(axis=1, keepdims=True)
+                for r, j in enumerate(js):  # (the edges' long rows stay arrays; an answer's own are plain floats)
+                    slot_probs[j] = probs[r] if qs[kinds[j][0]].kind in ("box", "boxes") and s[0] != "yesno" else probs[r].tolist()
+            for j in code:
+                out.setdefault(kinds[j][0], []).append(slot_probs[j])
         if reads:
             keys = hidden[len(slots):]
             mask = spans.mask

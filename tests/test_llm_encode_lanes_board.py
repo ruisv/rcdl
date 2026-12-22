@@ -38,8 +38,8 @@ def test_encode_over_two_lanes_gives_one_lane_s_bits():
         n = m.native
         out = (np.array(n.encode(seq, state=len(ids), group=group, want=want), copy=True),
                np.array(n.encode(seq, want=want), copy=True))
-        # a short last block on either lane (66 and 194: the second lane's; 130: the first's)
-        out += tuple(np.array(n.encode(seq[:k], want=want[:k]), copy=True) for k in (66, 130, 194))
+        # short / tail / rows==2 last blocks on either lane (66, 194: odd lane; 130: even lane)
+        out += tuple(np.array(n.encode(seq[:k], want=want[:k]), copy=True) for k in (66, 80, 96, 112, 130, 175, 194, 250))
         del n, m
         gc.collect()
         return out
@@ -49,4 +49,31 @@ def test_encode_over_two_lanes_gives_one_lane_s_bits():
     assert np.array_equal(one[0], two[0])  # under d1's set mask
     assert np.array_equal(one[1], two[1])  # causal
     for a, b in zip(one[2:], two[2:]):
+        assert np.array_equal(a, b)
+
+
+def test_token_logits_parallel_matches_single_thread():
+    if not MODEL or not os.path.isfile(os.path.join(MODEL, "model.json")):
+        pytest.skip("no converted LFM3 model: set RCDL_LLM_LFM3 to its directory")
+    with open(os.path.join(MODEL, "model.json"), encoding="utf-8") as f:
+        man = json.load(f)
+    if man.get("arch") != "lfm3_hybrid":
+        pytest.skip("RCDL_LLM_LFM3 is not an LFM3 model")
+    llm = pytest.importorskip("rcdl.llm", reason="rcdl not importable (build on the board first)")
+    split = 12 if man.get("precision") == "fp16" else 0
+    rng = np.random.default_rng(7)
+    h_dim = man["config"]["hidden"]
+    cases = [
+        (rng.standard_normal((n, h_dim)).astype(np.float32), np.arange(100, 100 + nt, dtype=np.int32))
+        for n, nt in ((3, 5), (64, 1000))
+    ]
+
+    def run(threads):
+        m = llm.load(MODEL, max_context=512, address_space_split=split, threads=threads)
+        res = [np.array(m.native.token_logits(h, tk), copy=True) for h, tk in cases]
+        del m
+        gc.collect()
+        return res
+
+    for a, b in zip(run(1), run(4)):
         assert np.array_equal(a, b)
