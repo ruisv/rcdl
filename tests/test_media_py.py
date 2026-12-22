@@ -59,6 +59,7 @@ already uses ("nv12", "rgb888", "h264", "rga"/"cpu"/"auto").
 """
 
 import os
+import time
 
 import numpy as np
 import pytest
@@ -508,6 +509,47 @@ def test_the_encoder_says_what_its_input_yuv_is(studio_range, matrix):
     # (nothing said: MPP's own VUI, studio swing, or none)
     want = {False: {"full"}, True: {"studio"}, None: {"studio", "auto"}}[studio_range]
     assert len(out) == 3 and len(set(out)) == 1 and out[0][0] in want and out[0][1] == matrix, out
+
+
+@pytest.mark.parametrize("codec", ["h264", "h265"])
+@pytest.mark.parametrize("timeout_ms", [0, 1, 4, 20])
+def test_a_frame_that_outlasts_the_feed_timeout_is_encoded_once(codec, timeout_ms):
+    """feed() returning after its timeout must not lose the frame or make the caller send it twice."""
+    require_bindings("VideoEncoder", "VideoDecoder")
+    w, h, n = 3840, 2160, 12
+    enc = rcdl.VideoEncoder(w, h, codec=codec, fps=30)
+    src = synthetic_nv12(w, h)
+    packets, deadline = [], time.monotonic() + 20
+    for i in range(n):
+        while not enc.feed(src, w, h, "nv12", pts_us=i * 33333, timeout_ms=timeout_ms):
+            assert time.monotonic() < deadline, f"no frame accepted after {i}"
+            if (p := enc.receive(1)):
+                packets.append(p)
+    while (p := enc.flush()):
+        packets.append(p)
+    assert len(packets) == n and enc.frames_encoded == n
+    _, out = decode(b"".join(packets), codec, collect=lambda f: f.width)
+    assert len(out) == n
+
+
+def test_an_encoder_nobody_drains_refuses_frames_and_goes_away_cleanly():
+    """With its packet queue full the encoder says so, loses nothing, and can be destroyed."""
+    require_bindings("VideoEncoder")
+    w, h = 640, 480
+    src = synthetic_nv12(w, h)
+    for drain in (True, False, False, False):
+        enc = rcdl.VideoEncoder(w, h, codec="h264", fps=30)
+        fed = 0
+        while fed < 64 and enc.feed(src, w, h, "nv12", pts_us=fed * 33333, timeout_ms=5):
+            fed += 1
+        assert 0 < fed < 64
+        assert not enc.feed(src, w, h, "nv12", timeout_ms=5)
+        if drain:
+            got = 0
+            while enc.flush():
+                got += 1
+            assert got == fed
+        del enc
 
 
 def _first_frame_paths():

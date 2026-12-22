@@ -222,7 +222,10 @@ class VideoEncoder {
   VideoEncoder& operator=(const VideoEncoder&) = delete;
 
   /// Queue one frame. Returns false when the encoder's input queue is full —
-  /// back-pressure, not an error: drain packets and retry.
+  /// back-pressure, not an error: drain packets and retry. `timeout_ms` is the wait for room;
+  /// true means that the frame was taken and will be encoded once, and that its pixels may be
+  /// reused, except when nobody drains: with 8 packets waiting, one more frame is taken and
+  /// is read only after a packet was received.
   bool feed(const ImageView& frame, std::uint64_t pts_us = 0, int timeout_ms = 20);
   /// Drain one compressed packet. `timeout_ms == 0` is non-blocking.
   bool receive(std::vector<std::uint8_t>& out, int timeout_ms = 0);

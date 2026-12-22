@@ -6,6 +6,11 @@ All notable changes to RCDL are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres
 to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- **Video encoding: a frame that was not finished within `feed()`'s timeout was encoded twice, or freed while MPP still read it.** MPP gives the same error for "input full" and for "taken, not finished yet", and RCDL took both for the first. With the default 20 ms, 4K streams now and then got a frame too many; with shorter timeouts no frame got in at all, and `timeout_ms=0` hung. True now means that the frame was taken and is encoded once, and `flush()` no longer loses the end-of-stream marker when the output queue is full. Streams are otherwise unchanged.
+
 ## [0.12.0] - 2026-12-21
 
 ### Added

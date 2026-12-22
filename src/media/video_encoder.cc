@@ -5,11 +5,9 @@
 
 #include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <cstring>
 #include <mutex>
 #include <string>
-#include <thread>
 #include <vector>
 
 #include "mpp_common.h"
@@ -22,11 +20,11 @@ namespace rcdl {
 
 namespace {
 
-using Clock = std::chrono::steady_clock;
-
 constexpr int kEncodeWaitMs = 40;    ///< encode(): wait for one ready packet
 constexpr int kFlushWaitMs = 200;    ///< flush(): drain the rate controller's tail
-constexpr int kRetrySleepUs = 500;   ///< back-off between feed() retries
+constexpr int kFinishWaitMs = 1000;  ///< feed(): a frame MPP has taken is given this long to finish
+constexpr int kEosWaitMs = 1000;     ///< feedEndOfStream(): for the frame before the marker
+constexpr int kPacketQueue = 8;      ///< packets MPP keeps before it stops encoding
 constexpr int kHeaderBytes = 4096;   ///< SPS/PPS (+VPS) never comes near this
 constexpr int kMinDim = 16;
 constexpr int kMaxDim = 8192;
@@ -169,7 +167,13 @@ struct VideoEncoder::Impl {
   std::vector<std::uint8_t> extra;  ///< SPS/PPS (H.264) or VPS/SPS/PPS (H.265)
   bool header_pending = false;      ///< prepend `extra` to the first keyframe
 
+  /// A frame MPP still reads after feedFrame() returned; MPP has one input slot, so there is
+  /// never a second. Freed when MPP hands the slot back. Belongs to the feeder, and to the one
+  /// that claimed `eos_fed` afterwards.
+  MppFrame in_flight = nullptr;
+
   std::atomic<std::uint64_t> frames{0};
+  std::atomic<std::uint64_t> drained{0};  ///< packets taken out, empty ones too
   std::atomic<bool> last_keyframe{false};
   bool eos_received = false;  ///< drainer-only
 
@@ -211,6 +215,8 @@ struct VideoEncoder::Impl {
   }
 
   ~Impl() {
+    // A frame still queued is freed by MPP itself when its threads stop.
+    if (ctx) (void)inputFree(0);
     // Order matters: destroying the context stops MPP's worker threads, so
     // nothing can still be reading the staging pool when it is released.
     if (ctx) mpp_destroy(ctx);
@@ -577,31 +583,49 @@ struct VideoEncoder::Impl {
     mpp_frame_set_eos(frame.f, 0);
     mpp_frame_set_buffer(frame.f, buf.b);  // takes its own reference
 
-    setTimeout(MPP_SET_INPUT_TIMEOUT, in_timeout_ms, timeout_ms);
-
-    const auto deadline = Clock::now() + std::chrono::milliseconds(std::max(timeout_ms, 0));
-    for (;;) {
-      const MPP_RET ret = mpi->encode_put_frame(ctx, frame.f);
-      if (ret == MPP_OK) {
-        frames.fetch_add(1, std::memory_order_relaxed);
-        return true;
-      }
-      // Not an error: the encoder's input queue is full because packets are not
-      // being drained. Tell the caller to drain and come back. MPP says so in
-      // more than one way: put_frame returns MPP_NOK both when a programmed
-      // input timeout runs out with no free task (it logs "poll on set timeout")
-      // and, in non-blocking mode, when its two-deep input list stays full for
-      // 10 ms or is locked by the encoder thread; older runtimes and the decoder
-      // use BUFFER_FULL or TIMEOUT for the same thing.
-      if (ret != MPP_ERR_BUFFER_FULL && ret != MPP_ERR_TIMEOUT && ret != MPP_NOK) {
-        mpp::check(ret, "encode_put_frame");
-      }
-      if (Clock::now() >= deadline) return false;
-      std::this_thread::sleep_for(std::chrono::microseconds(kRetrySleepUs));
+    // Full because packets are not being drained: back-pressure, not an error.
+    if (!inputFree(timeout_ms)) return false;
+    const bool done = put(&frame.f, timeout_ms);
+    const std::uint64_t fed = frames.fetch_add(1, std::memory_order_relaxed) + 1;
+    // The frame is MPP's now, so the answer is yes. The caller takes that as leave to reuse
+    // the pixels: wait for the end, unless the encoder waits for its packets to be drained.
+    if (!done && fed - drained.load(std::memory_order_relaxed) <= kPacketQueue) {
+      (void)inputFree(kFinishWaitMs);
     }
+    return true;
   }
 
-  void feedEos() {
+  /// Waits until MPP's input slot is free, and lets go of the frame that was in it.
+  bool inputFree(int wait_ms) {
+    if (in_flight == nullptr) return true;  // (the slot is ours since the last put)
+    const auto wait = static_cast<MppPollType>(std::max(wait_ms, 0));
+    if (mpi->poll(ctx, MPP_PORT_INPUT, wait) < 0) return false;
+    mpp_frame_deinit(&in_flight);
+    in_flight = nullptr;
+    return true;
+  }
+
+  /// Gives MPP a frame; the slot must be free. False: taken, but not finished in time, and the
+  /// frame was moved to `in_flight`.
+  ///
+  /// encode_put_frame() queues the frame and then waits for its end, for the input timeout at
+  /// most, and answers MPP_NOK both for "no free slot" and for "queued, not finished". Taking
+  /// the second for the first codes the frame twice and frees it while MPP reads it. With a
+  /// free slot only the second is left. The timeout is never "non-blocking": MPP then puts
+  /// frames in a list that only an encoder created that way reads.
+  bool put(MppFrame* frame, int timeout_ms) {
+    setTimeout(MPP_SET_INPUT_TIMEOUT, in_timeout_ms, std::max(timeout_ms, 1));
+    const MPP_RET ret = mpi->encode_put_frame(ctx, *frame);
+    if (ret == MPP_OK) return true;
+    if (ret != MPP_ERR_BUFFER_FULL && ret != MPP_ERR_TIMEOUT && ret != MPP_NOK) {
+      mpp::check(ret, "encode_put_frame");
+    }
+    in_flight = *frame;
+    *frame = nullptr;
+    return false;
+  }
+
+  void feedEos(int wait_ms) {
     {
       std::lock_guard<std::mutex> lock(eos_mu);
       if (eos_fed) return;
@@ -609,8 +633,13 @@ struct VideoEncoder::Impl {
     }
     // A frame with no buffer and the EOS flag set is MPP's end-of-stream marker;
     // the geometry stays so the encoder recognises it as belonging to this
-    // stream. Best effort: a full input queue at end of stream is not worth
-    // throwing over, and the drain loop below terminates on the timeout anyway.
+    // stream. While the frame before it waits for packets to be drained there is no
+    // room for the marker: the next flush() tries again.
+    if (!inputFree(wait_ms)) {
+      std::lock_guard<std::mutex> lock(eos_mu);
+      eos_fed = false;
+      return;
+    }
     FrameGuard frame;
     if (mpp_frame_init(&frame.f) != MPP_OK || !frame.f) return;
     mpp_frame_set_width(frame.f, static_cast<RK_U32>(cfg.width));
@@ -620,7 +649,7 @@ struct VideoEncoder::Impl {
     mpp_frame_set_fmt(frame.f, fmt);
     mpp_frame_set_buffer(frame.f, nullptr);
     mpp_frame_set_eos(frame.f, 1);
-    mpi->encode_put_frame(ctx, frame.f);
+    (void)put(&frame.f, kEncodeWaitMs);
   }
 
   // -------------------------------------------------------------------------
@@ -641,6 +670,7 @@ struct VideoEncoder::Impl {
     if (ret == MPP_ERR_TIMEOUT || ret == MPP_NOK) return false;
     mpp::check(ret, "encode_get_packet");
     if (!pkt.p) return false;
+    drained.fetch_add(1, std::memory_order_relaxed);
 
     if (mpp_packet_get_eos(pkt.p)) eos_received = true;
 
@@ -713,11 +743,11 @@ std::vector<std::uint8_t> VideoEncoder::encode(const ImageView& frame, std::uint
 }
 
 bool VideoEncoder::flush(std::vector<std::uint8_t>& out) {
-  impl_->feedEos();
+  impl_->feedEos(0);
   return impl_->recv(out, kFlushWaitMs);
 }
 
-void VideoEncoder::feedEndOfStream() { impl_->feedEos(); }
+void VideoEncoder::feedEndOfStream() { impl_->feedEos(kEosWaitMs); }
 
 const std::vector<std::uint8_t>& VideoEncoder::extraData() const noexcept { return impl_->extra; }
 
