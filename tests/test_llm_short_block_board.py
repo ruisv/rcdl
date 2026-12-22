@@ -19,7 +19,8 @@ MODEL = os.environ.get("RCDL_LLM_MODEL") or os.path.join(
 
 TEXT = ("The lighthouse stood at the end of a long breakwater, and every evening its keeper climbed the "
         "spiral stairs to light the lamp. Ships passing in the night relied on its beam to find the harbour. ")
-LENGTHS = (65, 66, 129, 130, 194)  # a last block of one or two rows, on either lane
+LENGTHS = (65, 66, 80, 96, 112, 129, 130, 175, 194, 250)  # short / tail / rows==2 last blocks on either lane
+ALL_LOGITS_LENGTHS = (2, 16, 23, 47, 66)
 
 
 @pytest.mark.parametrize("speculative", [False, True])
@@ -29,9 +30,10 @@ def test_a_short_last_block_gives_one_block_s_bits(speculative):
     llm = pytest.importorskip("rcdl.llm", reason="rcdl not importable (build on the board first)")
     pytest.importorskip("tokenizers")
     out = {}
+    all_out = {}
     for overlap in (True, False):
-        m = llm.load(MODEL, max_context=1024, overlap=overlap, speculative=speculative)
-        ids = m.encode(TEXT) * 8
+        m = llm.load(MODEL, max_context=1024, overlap=overlap, speculative=speculative, all_logits=True)
+        ids = m.encode(TEXT) * 10
         assert len(ids) >= max(LENGTHS)
         n = m.native
         res = []
@@ -39,7 +41,14 @@ def test_a_short_last_block_gives_one_block_s_bits(speculative):
             n.reset()
             res.append(np.array(n.feed(ids[:k]), copy=True))
         out[overlap] = res
+        ares = []
+        for k in ALL_LOGITS_LENGTHS:
+            n.reset()
+            ares.append(np.array(n.feed_all(ids[:k]), copy=True))
+        all_out[overlap] = ares
         del n, m
         gc.collect()
     for k, a, b in zip(LENGTHS, out[True], out[False]):
         np.testing.assert_array_equal(a, b, err_msg=f"a prompt of {k} tokens")
+    for k, a, b in zip(ALL_LOGITS_LENGTHS, all_out[True], all_out[False]):
+        np.testing.assert_array_equal(a, b, err_msg=f"feed_all of {k} tokens")

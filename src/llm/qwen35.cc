@@ -543,10 +543,11 @@ struct Model::State::Data {
 struct Model::Impl {
   // The NPU command sets: one token, two (a speculative step: the token and
   // its draft), a block of LoadOptions::prefill_chunk. One set of weights.
+  // kTail16/32/48: smaller passes sharing kOne's weights for short prompt tail blocks.
   // kBlock2: a second set of a block's NPU buffers and programs, for the prompt's other block in
   // flight (feedOverlap).
   // kFour: a row of each sequence at once (decodeBatch), M = LoadOptions::sequences.
-  enum { kOne = 0, kTwo = 1, kBlock = 2, kBlock2 = 3, kFour = 4, kPasses = 5 };
+  enum { kOne = 0, kTwo = 1, kTail16 = 2, kTail32 = 3, kTail48 = 4, kBlock = 5, kBlock2 = 6, kFour = 7, kPasses = 8 };
   struct Lin {
     std::unique_ptr<Conv2d> conv[kPasses];
     int K = 0, N = 0;
@@ -1181,9 +1182,15 @@ struct Model::Impl {
     wf = std::make_unique<WeightFile>(dir + "/weights.safetensors");
     pass[kOne].M = 1;
     pass[kTwo].M = 2;
+    pass[kTail16].M = 16;
+    pass[kTail32].M = 32;
+    pass[kTail48].M = 48;
     pass[kBlock].M = pass[kBlock2].M = opt.prefill_chunk;
     pass[kOne].used = pass[kBlock].used = true;
     pass[kTwo].used = two_rows;
+    pass[kTail16].used = opt.prefill_chunk > pass[kTail16].M;
+    pass[kTail32].used = opt.prefill_chunk > pass[kTail32].M;
+    pass[kTail48].used = opt.prefill_chunk > pass[kTail48].M;
     pass[kBlock2].used = opt.overlap;
     if (opt.sequences < 1 || opt.sequences > 4) fail("sequences: 1 to 4");
     if (opt.sequences > 1 && (!opt.front.empty() || opt.front_layers)) fail("sequences: not over two boards");
@@ -1310,8 +1317,16 @@ struct Model::Impl {
     head_block = (V + 8 * align - 1) / (8 * align) * align;
     head_blocks = (V + head_block - 1) / head_block;
     const bool has_head = L1 == NL;  // (the front board has none)
-    const bool head_on[kPasses] = {has_head, has_head && mtp, has_head && opt.all_logits,
-                                   has_head && opt.all_logits && opt.overlap, has_head && opt.sequences > 1};
+    const bool head_on[kPasses] = {
+        has_head,
+        has_head && mtp,
+        has_head && opt.all_logits,
+        has_head && opt.all_logits,
+        has_head && opt.all_logits,
+        has_head && opt.all_logits,
+        has_head && opt.all_logits && opt.overlap,
+        has_head && opt.sequences > 1,
+    };
     for (int b = 0; has_head && b < head_blocks; ++b) {
       const int n = std::min(head_block, V - b * head_block);
       const size_t wb = size_t(n) * H * ieb();
@@ -1323,7 +1338,7 @@ struct Model::Impl {
       }
       head[kOne].push_back(std::make_unique<Conv2d>(dev, linearDesc(H, n, 1, w8), w, nullptr, ncore));
       for (int k = kTwo; k < kPasses; ++k)
-        if (head_on[k])
+        if (pass[k].used && head_on[k])
           head[k].push_back(std::make_unique<Conv2d>(dev, linearDesc(H, n, pass[k].M, w8), w, nullptr, ncore,
                                                      *head[kOne][size_t(b)]));
     }
@@ -2636,7 +2651,7 @@ struct Model::Impl {
       lane_cpu = nullptr;
     };
     std::thread other([&] {
-      if (first_cpu >= 0) pinTo(first_cpu);
+      pinLane1();
       lane(1);
     });
     lane(0);
@@ -2645,11 +2660,33 @@ struct Model::Impl {
   }
 
   void tokenLogits(const float* hidden, int n, const int32_t* tokens, int n_tokens, float* out) const {
-    std::vector<float> e(static_cast<size_t>(H));
-    for (int j = 0; j < n_tokens; ++j) {
-      headRow(tokens[j], e.data());
-      for (int i = 0; i < n; ++i) out[size_t(i) * n_tokens + size_t(j)] = dotF32(e.data(), hidden + size_t(i) * H, H);
+    if (n <= 0 || n_tokens <= 0) return;
+    for (int j = 0; j < n_tokens; ++j)
+      if (tokens[j] < 0 || tokens[j] >= V) fail("token id " + std::to_string(tokens[j]) + " out of range");
+    const int nt = pool ? pool->size() : 1;
+    if (nt <= 1 || n_tokens < 64 || int64_t(n) * int64_t(n_tokens) < 2048) {
+      std::vector<float> e(static_cast<size_t>(H));
+      for (int j = 0; j < n_tokens; ++j) {
+        headRow(tokens[j], e.data());
+        for (int i = 0; i < n; ++i) out[size_t(i) * n_tokens + size_t(j)] = dotF32(e.data(), hidden + size_t(i) * H, H);
+      }
+      return;
     }
+    cpu_set_t saved;
+    const bool pinned = first_cpu >= 0 && pthread_getaffinity_np(pthread_self(), sizeof(saved), &saved) == 0 &&
+                        pinTo(first_cpu);
+    const int per = ((n_tokens + nt - 1) / nt + 15) / 16 * 16;  // 64-byte aligned column slices
+    std::vector<float> es(static_cast<size_t>(nt) * size_t(H));
+    pool->run(nt, [&](int b, int w) {
+      const int j0 = b * per, j1 = std::min(n_tokens, j0 + per);
+      if (j0 >= j1) return;
+      float* e = es.data() + size_t(w) * size_t(H);
+      for (int j = j0; j < j1; ++j) {
+        headRow(tokens[j], e);
+        for (int i = 0; i < n; ++i) out[size_t(i) * n_tokens + size_t(j)] = dotF32(e, hidden + size_t(i) * H, H);
+      }
+    });
+    if (pinned) pthread_setaffinity_np(pthread_self(), sizeof(saved), &saved);
   }
 
   // ---- NPU inputs and outputs of either precision ----------------------------
@@ -2991,14 +3028,38 @@ struct Model::Impl {
     });
   }
 
-  int passFor(int rows) const { return rows == 1 ? kOne : rows == 2 && pass[kTwo].used ? kTwo : kBlock; }
+  void pinLane1() const {
+    if (first_cpu < 0) return;
+    // lane(0) and lane(1) never enter pool->run() concurrently (both hold lane_cpu), and Pool pins
+    // workers 1..n-1 to first_cpu+1 .. first_cpu+n-1. Pinning lane(1) to first_cpu+1 when n == 4
+    // collides with worker 1 while leaving first_cpu idle (measured +14..74% slower on Qwen3.5 and
+    // +5..35% slower on d1). Use an unused big core when n < 4, and worker 0's slot (first_cpu)
+    // when all 4 big cores are in use.
+    const int n = pool ? pool->size() : 1;
+    pinTo(n < 4 ? first_cpu + n : first_cpu);
+  }
+  int tailPassFor(int rows) const {
+    if (pass[kTail16].used && rows <= pass[kTail16].M) return kTail16;
+    if (pass[kTail32].used && rows <= pass[kTail32].M) return kTail32;
+    if (pass[kTail48].used && rows <= pass[kTail48].M) return kTail48;
+    return -1;
+  }
+  int passFor(int rows) const {
+    if (rows == 1) return kOne;
+    if (rows == 2 && pass[kTwo].used) return kTwo;
+    const int tp = tailPassFor(rows);
+    return tp >= 0 ? tp : kBlock;
+  }
   /// A block's pass on one of two lanes (feedOverlap, encodeLanes): the odd lane's blocks use kBlock2,
   /// since the even lane's block may be using kBlock's buffers on the NPU at the same time -- a short last
-  /// block too, unless the one- or two-row pass takes it. (A two-row block on the odd lane once took kBlock
-  /// when there is no two-row pass, without speculative decoding or an MTP layer: prompts of 66, 194, 322 ...
-  /// tokens came out wrong.)
+  /// block too, unless a smaller pass (kOne, kTwo, or a tail pass) takes it. (A two-row block on the odd lane
+  /// once took kBlock when there is no two-row pass, without speculative decoding or an MTP layer: prompts of
+  /// 66, 194, 322 ... tokens came out wrong.)
   int lanePass(int rows, int which) const {
-    return rows == 1 ? kOne : rows == 2 && pass[kTwo].used ? kTwo : which ? kBlock2 : kBlock;
+    if (rows == 1) return kOne;
+    if (rows == 2 && pass[kTwo].used) return kTwo;
+    const int tp = tailPassFor(rows);
+    return tp >= 0 ? tp : which ? kBlock2 : kBlock;
   }
 
   // ---- one block of rows through the main model ------------------------------
@@ -3056,7 +3117,7 @@ struct Model::Impl {
   /// logits2 (spec), else the last row's into logits -- unless `want` is false (a prompt's
   /// block before its last: nobody reads them).
   void finishBlock(int rows, int k, const float* hr, float* all_logits, bool spec, bool want) {
-    const bool every = (all_logits && (k == kBlock || k == kBlock2)) || spec;
+    const bool every = (all_logits && k != kOne) || spec;
     for (int t = mtp || every ? 0 : rows - 1; t < rows; ++t)
       finalNorm(&hr[size_t(t) * H], mtp ? &hfin[size_t(t) * H] : &xn[size_t(t) * H], final_norm);
     const float* fin = mtp ? hfin.data() : xn.data();
@@ -3189,7 +3250,7 @@ struct Model::Impl {
       lane_cpu = nullptr;
     };
     std::thread other([&] {
-      if (first_cpu >= 0) pinTo(first_cpu);
+      pinLane1();
       lane(1);
     });
     lane(0);
@@ -3502,7 +3563,9 @@ struct Model::Impl {
     const int C = pass[kBlock].M;
     int out = -1;
     for (int done = 0; done < n;) {
-      const int rows = std::min(C, n - done), k = rows > 2 ? kb : passFor(rows);
+      const int rows = std::min(C, n - done);
+      int k = rows > 2 ? kb : passFor(rows);
+      if (const int tp = tailPassFor(rows); rows > 2 && tp >= 0) k = tp;
       for (int t = 0; t < rows; ++t) {
         float* x = &xcat[size_t(t) * 2 * H];
         embedRow(toks[done + t], tmp.data());

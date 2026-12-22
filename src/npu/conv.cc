@@ -114,6 +114,7 @@ struct Conv2d::Impl {
   std::vector<size_t> group_offset;  // byte offset of each group of 32 kernels in the weights
   Requant rq;
   std::vector<int64_t> corrected_bias;  // per output channel, before truncation
+  bool has_bias = false;
   std::vector<Task> tasks;
 
   // Pixel (image) input: bytes per pixel and pixels per row in memory.
@@ -3157,7 +3158,18 @@ Conv2d::Conv2d(const Device& dev, const Conv2dDesc& desc, const uint8_t* weights
   } else {
     p.packWeights(weights);
   }
-  p.computeBiases(weights, bias);
+  p.has_bias = bias != nullptr;
+  const bool same_bias = shared && !bias && !shared->has_bias &&
+                         shared->d.input.zero_point == n.input.zero_point &&
+                         shared->d.weight.zero_point == n.weight.zero_point &&
+                         shared->d.weight_zero_points == n.weight_zero_points &&
+                         shared->pcMul() == p.pcMul() && shared->rk3576 == p.rk3576;
+  if (same_bias) {
+    p.corrected_bias = shared->corrected_bias;
+    p.rq.truncate = shared->rq.truncate;
+  } else {
+    p.computeBiases(weights, bias);
+  }
   p.computeRequant();
   p.writeBiases();
   if (p.rk3576 && p.lutFn() != 0) {
