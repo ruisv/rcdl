@@ -1388,15 +1388,21 @@ NB_MODULE(rcdl_py, m) {
             rcdl::PreprocBackend used = rcdl::PreprocBackend::Cpu;
             {
               nb::gil_scoped_release nogil;
+              if (!rects.empty()) f.makeWritable();  // (the decoder still predicts from its own buffer)
               rcdl::rgaDrawRects(f.view(), rects.data(), rects.size(), want, &used);
             }
             return std::string(rcdl::backendName(used));
           },
           "boxes"_a, "color"_a = nb::make_tuple(0, 255, 0), "thickness"_a = 2,
           "backend"_a = "auto",
-          "Draw box outlines IN PLACE on the frame's dma-buf: boxes are (x1, y1, x2, y2) in "
+          "Draw box outlines on the frame, which first gets a dma-buf of its own (see "
+          "make_writable; its fd changes): boxes are (x1, y1, x2, y2) in "
           "frame pixels, color one (r, g, b) or one per box. Returns the backend that drew "
           "(\"cpu\" — the measured fast path — or \"rga\", which needs a system-dma32 pool)")
+      .def("make_writable", &rcdl::VideoFrame::makeWritable, nb::call_guard<nb::gil_scoped_release>(),
+           "Give the frame a dma-buf of its own, copied by the hardware once, for code that writes to "
+           "its fd: the decoder predicts the next frames from the buffer it handed out, and whatever "
+           "is written there shows up in them. draw_rects does this itself; fd changes")
       .def("release", &rcdl::VideoFrame::reset,
            "Return the buffer to the decoder pool now; holding frames stalls decoding")
       .def("__repr__", [](const rcdl::VideoFrame& f) { return f.describe(); })

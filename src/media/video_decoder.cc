@@ -21,6 +21,7 @@
 #include "rcdl/media/jpeg_codec.h"
 
 #include "../core/rga_gate.h"
+#include "frame_copies.h"
 #include "mpp_common.h"
 
 namespace rcdl {
@@ -255,6 +256,7 @@ struct VideoDecoder::Impl {
 
   std::unique_ptr<FramePool> pool_;
   std::vector<std::unique_ptr<FramePool>> retired_;
+  std::shared_ptr<detail::FrameCopies> copies_ = std::make_shared<detail::FrameCopies>();
 
   mutable std::mutex mu_;
   int width = 0;
@@ -782,7 +784,7 @@ struct VideoDecoder::Impl {
       }
       // Ownership of the MppFrame moves into the VideoFrame here — no pixel
       // copy anywhere on this path; the caller gets the fd the VPU wrote into.
-      out = VideoFrame::adopt(frame, view, pts, index);
+      out = VideoFrame::adopt(frame, view, pts, index, copies_);
       return true;
     }
   }

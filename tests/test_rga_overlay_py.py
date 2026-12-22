@@ -23,6 +23,7 @@ Needs the module, a board with RGA and MPP, and a raw H.264 stream:
 """
 
 import os
+import time
 
 import numpy as np
 import pytest
@@ -187,3 +188,77 @@ def test_overlay_colour_is_studio_range():
     assert (a[h + 40:h + 42, 100:400:2] == 90).all()
     assert (a[h + 40:h + 42, 101:400:2] == 240).all()
     assert ref_yuv((0, 255, 0))[0] == 144
+
+
+def _frames(m, data, n, draw=None, **kw):
+    """The first n frames, copied out as they come; `draw` is called on each after that."""
+    out, dec = [], m.VideoDecoder(codec="h264", **kw)
+
+    def take(timeout):
+        while len(out) < n and (f := dec.receive(timeout)) is not None:
+            out.append(f.to_numpy())
+            if draw:
+                draw(f, len(out) - 1)
+            f.release()
+            timeout = 0
+
+    for i in range(0, len(data), 1 << 16):
+        while not dec.feed(data[i:i + (1 << 16)]):
+            take(5)
+        take(0)
+        if len(out) >= n:
+            return out
+    while len(out) < n and (f := dec.flush()) is not None:
+        out.append(f.to_numpy())
+        if draw:
+            draw(f, len(out) - 1)
+        f.release()
+    return out
+
+
+def test_drawing_does_not_reach_later_frames():
+    """The decoder predicts from the buffers it hands out: a box drawn into one smears into the
+    frames that follow, before anything is drawn on them."""
+    m = _rcdl()
+    data = open(_stream(), "rb").read()
+    clean = _frames(m, data, 40)
+
+    def draw(f, i):
+        f.draw_rects([(40 + 16 * i, 60, 440 + 16 * i, 460), (600, 300, 1200, 660)], thickness=6)
+
+    drawn = _frames(m, data, 40, draw)
+    assert len(clean) == len(drawn) >= 20
+    wrong = [i for i, (a, b) in enumerate(zip(clean, drawn)) if not np.array_equal(a, b)]
+    assert not wrong, f"frames changed by what was drawn on earlier ones: {wrong}"
+
+
+def test_a_writable_frame_is_the_same_picture_in_its_own_buffer():
+    m = _rcdl()
+    data = open(_stream(), "rb").read()
+    dec, f = _first_frame(m, data)
+    before, fd, stride = f.to_numpy(keep_stride=True), f.fd, f.width_stride
+    f.make_writable()
+    assert f.valid and f.fd != fd and f.width_stride == stride
+    assert np.array_equal(f.to_numpy(keep_stride=True), before)
+    fd = f.fd
+    f.make_writable()  # (once is enough)
+    f.draw_rects([(100, 80, 400, 300)])
+    assert f.fd == fd
+    f.release()
+    assert not f.valid
+
+
+def test_frames_drawn_on_and_kept_do_not_share_a_buffer():
+    m = _rcdl()
+    data = open(_stream(), "rb").read()
+    dec, kept, pictures, pos = m.VideoDecoder(codec="h264"), [], [], 0
+    end = time.monotonic() + 20
+    while len(kept) < 12 and pos < len(data) and time.monotonic() < end:  # (more than the decoder's own pool could spare)
+        if dec.feed(data[pos:pos + (1 << 16)]):
+            pos += 1 << 16
+        while len(kept) < 12 and (f := dec.receive(5)) is not None:
+            f.draw_rects([(100 + 20 * len(kept), 80, 400 + 20 * len(kept), 300)])
+            pictures.append(f.to_numpy())
+            kept.append(f)
+    assert len(kept) == 12 and len({f.fd for f in kept}) == 12
+    assert all(np.array_equal(f.to_numpy(), p) for f, p in zip(kept, pictures))

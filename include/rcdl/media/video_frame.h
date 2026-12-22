@@ -1,11 +1,17 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <string>
 
+#include "rcdl/core/dma_buf.h"
 #include "rcdl/preproc/image.h"
 
 namespace rcdl {
+
+namespace detail {
+class FrameCopies;
+}
 
 /// One decoded frame, still living in the buffer the VPU wrote it into.
 ///
@@ -19,6 +25,10 @@ namespace rcdl {
 ///
 /// Move-only, like every other buffer owner in RCDL. The destructor returns the
 /// underlying MPP frame (and with it the buffer) to the decoder's pool.
+///
+/// Read-only as it comes: the decoder predicts the frames that follow from this very
+/// buffer (H.264, H.265, VP8, VP9, AV1), so anything drawn into it shows up in them,
+/// smeared along with the motion. Call `makeWritable()` before writing.
 ///
 /// Cache discipline: the VPU wrote these pixels through an IOMMU without
 /// touching the CPU caches. Reading them with the CPU therefore needs
@@ -34,7 +44,7 @@ class VideoFrame {
   VideoFrame(VideoFrame&& other) noexcept;
   VideoFrame& operator=(VideoFrame&& other) noexcept;
 
-  bool valid() const noexcept { return handle_ != nullptr; }
+  bool valid() const noexcept { return handle_ != nullptr || copy_ != nullptr; }
   /// Descriptor for the preproc / media layers: fd, CPU pointer, strides,
   /// format. The CPU pointer may be null when the buffer was never mapped.
   const ImageView& view() const noexcept { return view_; }
@@ -52,6 +62,12 @@ class VideoFrame {
   const std::uint8_t* beginCpuRead();
   void endCpuRead();
 
+  /// Make the frame's pixels its own, to draw on: the first call copies them (with RGA, or
+  /// the CPU where RGA cannot) into another dma-buf of the same layout and heap and gives the
+  /// decoder's buffer back; later calls, and a JPEG picture, which nothing is predicted
+  /// from, cost nothing. fd() and view() change: take them again afterwards.
+  void makeWritable();
+
   /// Release the frame back to the decoder's pool now, before the destructor.
   void reset() noexcept;
 
@@ -59,11 +75,14 @@ class VideoFrame {
 
   /// Adopt an MppFrame (as `void*`, so this header stays free of MPP's headers).
   /// Used by the decoder; not part of the public data path.
+  /// `copies`: where makeWritable() takes its buffers; null when nothing else reads the frame's.
   static VideoFrame adopt(void* mpp_frame, const ImageView& view, std::uint64_t pts_us,
-                          std::uint64_t index);
+                          std::uint64_t index, std::shared_ptr<detail::FrameCopies> copies = nullptr);
 
  private:
-  void* handle_ = nullptr;  ///< MppFrame, owned
+  void* handle_ = nullptr;  ///< MppFrame, owned; null once the pixels are in copy_
+  std::shared_ptr<detail::FrameCopies> copies_;
+  std::shared_ptr<DmaBuf> copy_;
   ImageView view_;
   std::uint64_t pts_us_ = 0;
   std::uint64_t index_ = 0;

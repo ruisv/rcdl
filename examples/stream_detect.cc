@@ -124,6 +124,7 @@ int main(int argc, char** argv) {
           r.thickness = 3;
           if (r.w >= 4 && r.h >= 4) rects.push_back(r);
         }
+        if (!rects.empty()) frame.makeWritable();  // (the decoder predicts from the buffer it gave)
         rcdl::rgaDrawRects(frame.view(), rects.data(), rects.size(), rcdl::PreprocBackend::Cpu);
         // The frame's time, in microseconds from the first frame: its source's steps. A source
         // that starts over (reconnected, counting from zero again) goes on a frame later.

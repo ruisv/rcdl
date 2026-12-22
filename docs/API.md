@@ -192,7 +192,7 @@ through `MediaReader` below.
 | | |
 |---|---|
 | `VideoDecoder(codec="h264", format="nv12", external_buffers=True, pool_heap="system")` | `.feed(bytes)` / `.receive(timeout_ms)` / `.flush()`, `.pool_heap` |
-| `VideoFrame` | `.width .height .width_stride .height_stride .fd .format .pts_us .below_4g .yuv_range .yuv_matrix`, `.to_numpy()`, `.letterbox(w, h)`, `.draw_rects(boxes, color, thickness=2, backend="auto")`, `.release()` |
+| `VideoFrame` | `.width .height .width_stride .height_stride .fd .format .pts_us .below_4g .yuv_range .yuv_matrix`, `.to_numpy()`, `.letterbox(w, h)`, `.draw_rects(boxes, color, thickness=2, backend="auto")`, `.make_writable()`, `.release()` |
 | `VideoEncoder(width, height, codec="h264", bitrate_kbps=4000, rc="cbr", studio_range=None, matrix="auto")` | `.feed_frame(frame)` (zero copy) / `.feed(array, w, h)` / `.receive()` / `.flush()` / `.extra_data` / `.last_packet_was_keyframe` |
 | `JpegEncoder(w, h, quality=80)` / `JpegDecoder()` | `.encode(array)` / `.encode_frame(frame)` / `.decode(bytes)` |
 
@@ -203,10 +203,17 @@ are written into the stream (the VUI), so the encoded video reads back as it
 was: for a camera's frames, `studio_range=(frame.yuv_range == "studio")`,
 `matrix=frame.yuv_matrix`. Left out, the stream says studio swing.
 
-`frame.draw_rects(boxes, colors)` paints box outlines **in place** on the
+**A decoded frame is read-only until it has a buffer of its own.** The decoder
+predicts the next frames from the very buffer it hands out, so whatever is
+written there is carried along into them, as smears that follow the motion.
+`frame.make_writable()` copies the frame once, with RGA, into another dma-buf
+(`frame.fd` changes); call it before writing to the fd yourself.
+`draw_rects` does it for you.
+
+`frame.draw_rects(boxes, colors)` paints box outlines on the
 decoded frame — `boxes` are `(x1, y1, x2, y2)` in frame pixels, `colors` one
 `(r, g, b)` or one per box — so the annotated frame can go straight to
-`VideoEncoder.feed_frame()` without a copy. The default backend is the CPU
+`VideoEncoder.feed_frame()`, by fd. The default backend is the CPU
 (one map and one cache sync per frame, measured faster than the hardware);
 `backend="rga"` draws on the RGA2 core and needs the frames below 4 GB, i.e.
 `VideoDecoder(pool_heap="system-dma32")`. Either way the bytes are the same;

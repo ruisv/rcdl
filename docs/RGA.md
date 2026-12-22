@@ -232,8 +232,12 @@ which is paid once — the earlier implementation mapped the frame and synced
 the whole buffer *per band*, forty times for ten boxes, and that is what made
 the CPU look slow.
 
+The frame has to be a copy of the decoder's (`VideoFrame::makeWritable()`, which
+`draw_rects` calls): the decoder predicts later frames from its own buffer, and
+boxes drawn there smear into them.
+
 Writing the overlay with the CPU is not the §3.3 hazard: nothing else writes
-the frame after the decoder, the sync window invalidates the lines before the
+the copy meanwhile, the sync window invalidates the lines before the
 CPU touches them and flushes them before the encoder reads. Measured, the same
 clip encoded twice with CPU overlays gives the same bitstream.
 

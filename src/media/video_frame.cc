@@ -4,12 +4,15 @@
 
 #include "rcdl/media/video_frame.h"
 
+#include <cstring>
 #include <sstream>
 #include <utility>
 
 #include "rcdl/core/dma_buf.h"
 #include "rcdl/core/status.h"
+#include "rcdl/preproc/rga.h"
 
+#include "frame_copies.h"
 #include "mpp_common.h"
 
 namespace rcdl {
@@ -29,6 +32,8 @@ VideoFrame::~VideoFrame() { reset(); }
 
 VideoFrame::VideoFrame(VideoFrame&& other) noexcept
     : handle_(other.handle_),
+      copies_(std::move(other.copies_)),
+      copy_(std::move(other.copy_)),
       view_(other.view_),
       pts_us_(other.pts_us_),
       index_(other.index_),
@@ -46,6 +51,8 @@ VideoFrame& VideoFrame::operator=(VideoFrame&& other) noexcept {
   if (this == &other) return *this;
   reset();  // return the frame we currently hold before taking another
   handle_ = other.handle_;
+  copies_ = std::move(other.copies_);
+  copy_ = std::move(other.copy_);
   view_ = other.view_;
   pts_us_ = other.pts_us_;
   index_ = other.index_;
@@ -83,17 +90,20 @@ void VideoFrame::reset() noexcept {
   }
 #endif
   handle_ = nullptr;
+  copies_.reset();
+  copy_.reset();
   view_ = ImageView();
   pts_us_ = 0;
   index_ = 0;
 }
 
 VideoFrame VideoFrame::adopt(void* mpp_frame, const ImageView& view, std::uint64_t pts_us,
-                             std::uint64_t index) {
+                             std::uint64_t index, std::shared_ptr<detail::FrameCopies> copies) {
 #if RCDL_HAVE_MPP
   RCDL_REQUIRE(mpp_frame != nullptr, "VideoFrame::adopt given a null MppFrame");
   VideoFrame f;
   f.handle_ = mpp_frame;
+  f.copies_ = std::move(copies);
   f.view_ = view;
   f.pts_us_ = pts_us;
   f.index_ = index;
@@ -103,18 +113,19 @@ VideoFrame VideoFrame::adopt(void* mpp_frame, const ImageView& view, std::uint64
   (void)view;
   (void)pts_us;
   (void)index;
+  (void)copies;
   throw Error(-1, mpp::kUnavailable);
 #endif
 }
 
 const std::uint8_t* VideoFrame::beginCpuRead() {
 #if RCDL_HAVE_MPP
-  RCDL_REQUIRE(handle_ != nullptr, "VideoFrame::beginCpuRead on an empty frame");
+  RCDL_REQUIRE(valid(), "VideoFrame::beginCpuRead on an empty frame");
   if (view_.data == nullptr) {
     // Map lazily: the hardware path (RGA / NPU / encoder) consumes the fd and
     // never needs a virtual address, so an unconditional mmap in the decode
     // loop would be a page walk per frame for nothing.
-    view_.data = mpp::mapFrame(static_cast<MppFrame>(handle_));
+    view_.data = copy_ ? copy_->data() : mpp::mapFrame(static_cast<MppFrame>(handle_));
     RCDL_REQUIRE(view_.data != nullptr,
                  "VideoFrame::beginCpuRead: MPP could not map the frame buffer");
   }
@@ -140,9 +151,53 @@ void VideoFrame::endCpuRead() {
   cpu_window_ = false;
 }
 
+void VideoFrame::makeWritable() {
+#if RCDL_HAVE_MPP
+  RCDL_REQUIRE(valid(), "VideoFrame::makeWritable on an empty frame");
+  if (copy_ != nullptr || copies_ == nullptr) return;
+  endCpuRead();
+  const std::size_t bytes = view_.bytes();
+  std::shared_ptr<DmaBuf> buf =
+      copies_->get(bytes, view_.below4g ? DmaBuf::Heap::SystemDma32 : DmaBuf::Heap::System);
+  ImageView to = view_;
+  to.fd = buf->fd();
+  to.data = nullptr;
+  to.size = buf->size();
+  to.below4g = buf->below4G();
+  bool copied = false;
+  if (rgaAvailable()) {
+    // The rows and columns of padding too: an encoder reads whole blocks at the edges.
+    ImageView s = view_, d = to;
+    s.width = d.width = view_.effWStride();
+    s.height = d.height = view_.effHStride();
+    try {
+      rgaCopy(d, s);
+      copied = true;
+    } catch (const Error&) {  // (a format or size RGA does not take)
+    }
+  }
+  if (!copied) {
+    const std::uint8_t* src = beginCpuRead();
+    void* dst = buf->data();
+    buf->syncStart(/*read=*/false, /*write=*/true);
+    std::memcpy(dst, src, bytes);
+    buf->syncEnd(/*read=*/false, /*write=*/true);
+    endCpuRead();
+  }
+  MppFrame f = static_cast<MppFrame>(handle_);
+  mpp_frame_deinit(&f);  // the decoder has its buffer back
+  handle_ = nullptr;
+  copies_.reset();
+  copy_ = std::move(buf);
+  view_ = to;
+#else
+  throw Error(-1, mpp::kUnavailable);
+#endif
+}
+
 std::string VideoFrame::describe() const {
   std::ostringstream os;
-  if (handle_ == nullptr) return "VideoFrame(empty)";
+  if (!valid()) return "VideoFrame(empty)";
   os << "VideoFrame#" << index_ << " pts=" << pts_us_ << "us " << view_.describe();
   if (view_.data != nullptr) os << " mapped";
   if (cpu_window_) os << " cpu-window";

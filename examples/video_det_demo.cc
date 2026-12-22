@@ -269,6 +269,7 @@ int main(int argc, char** argv) {
 
       if (can_draw && !dets.empty()) {
         t = std::chrono::steady_clock::now();
+        frame.makeWritable();  // (the decoder predicts from the buffer it gave)
         drew = drawBoxes(frame.view(), dets, 2, overlay);
         draw_ms += msSince(t);
       }

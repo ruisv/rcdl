@@ -137,9 +137,9 @@ enc = None
 with open("annotated.h264", "wb") as out:
     for frame in rcdl.decode_video("clip.h264"):             # VPU decode; the frame is a dma-buf
         dets = det.process_frame(frame)                      # RGA writes straight into the NPU input tensor
-        frame.draw_rects([(d.x1, d.y1, d.x2, d.y2) for d in dets])
+        frame.draw_rects([(d.x1, d.y1, d.x2, d.y2) for d in dets])  # RGA first gives the frame its own dma-buf
         enc = enc or rcdl.VideoEncoder(width=frame.width, height=frame.height)
-        while not enc.feed_frame(frame):                     # VPU encode, reading the same dma-buf
+        while not enc.feed_frame(frame):                     # VPU encode, reading that dma-buf
             out.write(enc.receive(5) or b"")
         while (pkt := enc.receive(0)) is not None:
             out.write(pkt)

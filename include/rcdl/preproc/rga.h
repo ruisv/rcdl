@@ -153,8 +153,10 @@ struct RectSpec {
 /// which one ran.
 ///
 /// Writing an overlay with the CPU is safe where a CPU letterbox border was
-/// not (docs/RGA.md §3.1): nothing else writes the frame after the decoder,
+/// not (docs/RGA.md §3.1): nothing else writes the frame at the same time,
 /// and the sync window flushes the CPU's lines before the encoder reads them.
+/// A decoded frame needs VideoFrame::makeWritable() first: the decoder
+/// predicts later frames from its buffer, and would carry the boxes along.
 void rgaDrawRects(const ImageView& dst, const RectSpec* rects, std::size_t count,
                   PreprocBackend backend = PreprocBackend::Auto, PreprocBackend* used = nullptr);
 

@@ -257,6 +257,17 @@ cannot reuse; holding the whole pool stalls decoding. `VideoFrame` is move-only
 and returns its buffer in the destructor — let it go out of scope, or
 `reset()` it.
 
+**Call `frame.makeWritable()` before drawing on a decoded frame.** The decoder
+predicts the next frames from the buffer it hands out, so anything written there
+smears into them. The call copies the frame once, with RGA, into a dma-buf of
+its own and gives the decoder its buffer back; `fd()` and `view()` change, so
+take them afterwards:
+
+```c++
+frame.makeWritable();
+rcdl::rgaDrawRects(frame.view(), rects.data(), rects.size());
+```
+
 Reading a decoded frame with the CPU needs a coherency window, because the VPU
 wrote it through an IOMMU without touching the caches:
 

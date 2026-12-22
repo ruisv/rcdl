@@ -111,9 +111,9 @@ enc = None
 with open("annotated.h264", "wb") as out:
     for frame in rcdl.decode_video("clip.h264"):             # VPU 解码，帧是 dma-buf
         dets = det.process_frame(frame)                      # RGA 直接写进 NPU 输入张量
-        frame.draw_rects([(d.x1, d.y1, d.x2, d.y2) for d in dets])
+        frame.draw_rects([(d.x1, d.y1, d.x2, d.y2) for d in dets])  # RGA 先给这帧一份自己的 dma-buf
         enc = enc or rcdl.VideoEncoder(width=frame.width, height=frame.height)
-        while not enc.feed_frame(frame):                     # VPU 编码，读同一块 dma-buf
+        while not enc.feed_frame(frame):                     # VPU 编码，直接读这块 dma-buf
             out.write(enc.receive(5) or b"")
         while (pkt := enc.receive(0)) is not None:
             out.write(pkt)
