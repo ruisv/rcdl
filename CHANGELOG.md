@@ -4,7 +4,7 @@
 
 RCDL 的所有重要变更都记录在这里。格式遵循 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/spec/v2.0.0.html)。
 
-## [Unreleased]
+## [0.12.1] - 2026-12-22
 
 ### 修复
 - **视频编码：一帧没能在 `feed()` 的时限内编完时，会被编两次，或在 MPP 还在读时就被释放。**MPP 对“输入满了”和“已收下、还没编完”返回同一个错误，RCDL 都当成前者。4K 在默认的 20 ms 时限下偶尔会多出一帧；时限更短时一帧也送不进去；`timeout_ms=0` 时程序会卡死。现在返回真就表示这一帧已收下、只编一次；`flush()` 在输出积满时也不再丢掉结束标记。正常情况下的码流不变。
