@@ -40,6 +40,16 @@
 #include <sstream>
 #include <thread>
 
+#if defined(__ANDROID__)
+// RCDL-Android: bionic has no pthread_{get,set}affinity_np; on bionic pthread_t is the tid.
+static inline int pthread_getaffinity_np(pthread_t th, size_t sz, cpu_set_t* set) {
+  return sched_getaffinity(static_cast<pid_t>(th), sz, set);
+}
+static inline int pthread_setaffinity_np(pthread_t th, size_t sz, const cpu_set_t* set) {
+  return sched_setaffinity(static_cast<pid_t>(th), sz, set);
+}
+#endif
+
 #include "../npu/cpu_ops.h"
 #include "cpu_kernels.h"
 #include "json.h"
@@ -3805,6 +3815,81 @@ struct Model::Impl {
     if (f != s.f.size() || kv != s.kv.size()) fail("restore: a state of another model");
   }
 
+  // ---- streaming sessions -----------------------------------------------------------
+  /// Rotates x by `delta` positions (the inverse of rope()'s rotation when negative): every
+  /// pair turns by delta * inv_freq[i], whichever of the three position numbers it reads.
+  void ropeDelta(float* x, const Rope& rt, int delta) const {
+    const int R = rt.dim / 2;
+    for (int i = 0; i < rt.active; ++i) {
+      const float f = float(delta) * rt.inv_freq[size_t(i)];
+      const float c = std::cos(f), s = std::sin(f), a = x[i], b = x[i + R];
+      x[i] = a * c - b * s;
+      x[i + R] = a * s + b * c;
+    }
+  }
+  /// Model::deleteKVRange: shifts the attention layers' caches and rewrites their keys'
+  /// rotation; Gated DeltaNet states stay (full-history memory), as does the token history of
+  /// the recurrence. Only global attention layers exist in streaming models (no ring layers).
+  void deleteKVRange(int deleteStart, int deleteLen, int posDelta) {
+    const int deleteEnd = deleteStart + deleteLen;
+    if (deleteStart < 0 || deleteLen <= 0 || deleteEnd > pos)
+      fail("deleteKVRange: range [" + std::to_string(deleteStart) + ", " + std::to_string(deleteEnd) +
+           ") outside the context (" + std::to_string(pos) + " tokens)");
+    if (posDelta < 0) fail("deleteKVRange: negative position delta");
+    for (Layer& L : layers) {
+      if (!L.attn || L.ring) continue;
+      const Rope& rt = ropes[size_t(L.rope)];
+      std::vector<float> kt(static_cast<size_t>(aDim));
+      for (int kvh = 0; kvh < aKv; ++kvh) {
+        for (int j = deleteEnd; j < pos; ++j) {
+          const int jn = j - deleteLen;
+          for (int d = 0; d < aDim; ++d) kt[size_t(d)] = float(L.kc[kAt(j, kvh, d)]);
+          if (posDelta != 0) ropeDelta(kt.data(), rt, -posDelta);
+          for (int d = 0; d < aDim; ++d) L.kc[kAt(jn, kvh, d)] = half(kt[size_t(d)]);
+          for (int d = 0; d < aDim; d += 16)
+            std::memcpy(&L.vc[vAt(jn, kvh, d)], &L.vc[vAt(j, kvh, d)], 16 * sizeof(half));
+        }
+      }
+      if (L.attn_index >= 0 && L.attn_index < int(attn_npu.size()))
+        attn_npu[size_t(L.attn_index)].synced = std::min(attn_npu[size_t(L.attn_index)].synced, deleteStart);
+    }
+    for (int j = deleteEnd; j < pos; ++j) {
+      const int32_t* src = &rpos[size_t(j) * 3];
+      int32_t* dst = &rpos[size_t(j - deleteLen) * 3];
+      dst[0] = src[0] - posDelta, dst[1] = src[1] - posDelta, dst[2] = src[2] - posDelta;
+    }
+    pos -= deleteLen;
+    rope_delta += deleteLen - posDelta;  // the next text rotary position minus its index
+  }
+  std::vector<float> saveRecurrent() const {
+    std::vector<float> s;
+    for (const Layer& L : layers) {
+      if (L.attn || L.sconv) continue;
+      s.insert(s.end(), L.conv_state[size_t(L.cur)].begin(), L.conv_state[size_t(L.cur)].end());
+      s.insert(s.end(), L.state[size_t(L.cur)].begin(), L.state[size_t(L.cur)].end());
+    }
+    return s;
+  }
+  void restoreRecurrent(const std::vector<float>& s) {
+    size_t off = 0;
+    for (Layer& L : layers) {
+      if (L.attn || L.sconv) continue;
+      LineVec& cv = L.conv_state[size_t(L.cur)];
+      LineVec& st = L.state[size_t(L.cur)];
+      if (off + cv.size() + st.size() > s.size()) fail("restoreRecurrent: state of another shape");
+      std::copy(s.begin() + long(off), s.begin() + long(off + cv.size()), cv.begin());
+      off += cv.size();
+      std::copy(s.begin() + long(off), s.begin() + long(off + st.size()), st.begin());
+      off += st.size();
+    }
+    if (off != s.size()) fail("restoreRecurrent: state of another shape");
+  }
+  void truncatePosition(int newPos) {
+    if (newPos < 0 || newPos > pos)
+      fail("truncatePosition: " + std::to_string(newPos) + " outside [0, " + std::to_string(pos) + "]");
+    pos = newPos;  // rope_delta stays: text continues at the rotary position it would have
+  }
+
   void reset() {
     if (!opt.front.empty()) {
       bool ok = false;
@@ -3961,6 +4046,14 @@ const float* Model::feedMixed(const int32_t* ids, int n, const float* rows, cons
   p_->feedMixed(ids, n, rows, pos3, placeholder);
   return p_->logits.data();
 }
+
+void Model::deleteKVRange(int32_t deleteStart, int32_t deleteLen, int32_t posDelta) {
+  if (p_->L1 != p_->NL || !p_->opt.front.empty()) fail("deleteKVRange: every layer on this board");
+  p_->deleteKVRange(deleteStart, deleteLen, posDelta);
+}
+std::vector<float> Model::saveRecurrent() const { return p_->saveRecurrent(); }
+void Model::restoreRecurrent(const std::vector<float>& state) { p_->restoreRecurrent(state); }
+void Model::truncatePosition(int32_t newPos) { p_->truncatePosition(newPos); }
 
 void Model::serveFront(const std::string& host, int port) { p_->serveFront(host, port); }
 

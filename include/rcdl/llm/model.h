@@ -176,6 +176,28 @@ class Model {
   /// position at its rotary position pos3 ([n][3]). The same as feeding the
   /// runs one call each, in fewer blocks. Returns the logits after the last.
   const float* feedMixed(const int32_t* ids, int n, const float* rows, const int32_t* pos3, int32_t placeholder);
+
+  /// Streaming sessions (sliding video window). Deletes the token range
+  /// [deleteStart, deleteStart + deleteLen) from the attention layers' key /
+  /// value cache: the remaining keys and values shift left, cached keys are
+  /// re-rotated by -posDelta (the mRoPE advance over the deleted range), the
+  /// rotary positions of the remaining tokens move down by posDelta, and the
+  /// context shrinks by deleteLen. The Gated DeltaNet layers keep their
+  /// recurrent / convolution states unchanged (a lossy summary of the full
+  /// history, the reference eviction policy).
+  void deleteKVRange(int32_t deleteStart, int32_t deleteLen, int32_t posDelta);
+
+  /// The Gated DeltaNet layers' live convolution and recurrent states, saved
+  /// and put back around a read-only prefill (a decision tail) so the tail's
+  /// mutation does not leak into the next frame; the attention cache is left
+  /// as it is (the next feed overwrites the tail's positions).
+  std::vector<float> saveRecurrent() const;
+  void restoreRecurrent(const std::vector<float>& state);
+
+  /// Moves the position counter back to newPos (a read-only prefill's tokens
+  /// are dropped so the context ends where it did before; the rotary delta is
+  /// kept, so text continues where it would have).
+  void truncatePosition(int32_t newPos);
   /// The rotary position the next token takes (its index, unless an image
   /// came before it).
   int ropePosition() const;
