@@ -98,13 +98,14 @@ class Model:
     def __init__(self, path: str, *, max_context: int = 8192, prefill_chunk: int = 64, threads: int = 4,
                  pin_threads: bool = True, all_logits: bool = False, speculative: bool = True,
                  prefix_cache: int = 4, npu_core: int = -1, npu_attention: bool = True, overlap: bool = True,
-                 front: str = "", front_layers: int = 0, address_space_split: int = 0, sequences: int = 1):
+                 front: str = "", front_layers: int = 0, address_space_split: int = 0, sequences: int = 1,
+                 load_head: bool = True):
         self.path = path
         with open(os.path.join(path, "model.json"), encoding="utf-8") as f:
             self.manifest = json.load(f)
         self._m = _native().LlmModel.load(path, max_context, prefill_chunk, threads, pin_threads, all_logits,
                                           speculative, npu_core, npu_attention, overlap, front, front_layers,
-                                          address_space_split, sequences)
+                                          address_space_split, sequences, load_head)
         self._front = bool(front)
         tok = self.manifest.get("tokenizer", {})
         self._tok = None
@@ -716,5 +717,7 @@ def load(path: str, **kw) -> Model:
     prompt of more than one block runs two blocks at once, a layer apart, the CPU's work on one
     overlapping the NPU's on the other; the same results), front ("": none; "host:port": the
     model's first layers run on another board, which serves them with `python -m rcdl.llm.front`,
-    and this one runs the rest: the same results, a long prompt about twice as fast)."""
+    and this one runs the rest: the same results, a long prompt about twice as fast), load_head (True:
+    set False for encode() / token_logits() callers such as Decider to skip packing the NPU vocabulary
+    head, saving ~262 MB of NPU memory on d1-2b-w8)."""
     return Model(path, **kw)

@@ -811,7 +811,7 @@ struct Model::Impl {
 
   /// The NPU's 1x1 convolution for a [N][K] weight matrix: fp16, or int8
   /// (stored with zero point 128) with the float32 accumulator out.
-  static Conv2dDesc linearDesc(int K, int N, int M, bool int8) {
+  static Conv2dDesc linearDesc(int K, int N, int M, bool int8, size_t row_stride = 0) {
     Conv2dDesc d;
     d.in_h = 1;
     d.in_w = M;
@@ -822,13 +822,10 @@ struct Model::Impl {
     if (int8) {
       d.input = d.weight = d.output = npu::QuantParam{1.f, 128};
       d.float_output = true;
+      d.signed_weights = true;
+      d.weight_row_stride = row_stride;
     }
     return d;
-  }
-  static std::vector<uint8_t> offset128(const uint8_t* q, size_t n) {
-    std::vector<uint8_t> u(n);
-    for (size_t i = 0; i < n; ++i) u[i] = uint8_t(int(int8_t(q[i])) + 128);
-    return u;
   }
 
   Lin linear(const std::string& name, int K, int N, bool split = false) {
@@ -849,26 +846,17 @@ struct Model::Impl {
       L.nb = ks_plan.nb;
       for (int b = 0; b < L.nb; ++b) {
         const int k0 = ks_plan.sliceOffset(b), kn = ks_plan.sliceWidth(b, K);
-        std::vector<uint8_t> w(size_t(N) * size_t(kn));
-        for (int n = 0; n < N; ++n) {
-          const uint8_t* src = t.data + size_t(n) * size_t(K) + size_t(k0);
-          uint8_t* dst = w.data() + size_t(n) * size_t(kn);
-          for (int k = 0; k < kn; ++k) dst[k] = uint8_t(int(int8_t(src[k])) + 128);
-        }
-        L.blk[kOne].push_back(std::make_unique<Conv2d>(*bdev, linearDesc(kn, N, 1, w8), w.data(), nullptr, ncore));
+        const uint8_t* slice = t.data + size_t(k0);
+        L.blk[kOne].push_back(
+            std::make_unique<Conv2d>(*bdev, linearDesc(kn, N, 1, w8, size_t(K)), slice, nullptr, ncore));
         for (int k = kTwo; k < kPasses; ++k)
           if (pass[k].used)
-            L.blk[k].push_back(std::make_unique<Conv2d>(*bdev, linearDesc(kn, N, pass[k].M, w8), w.data(), nullptr,
-                                                        ncore, *L.blk[kOne][size_t(b)]));
+            L.blk[k].push_back(std::make_unique<Conv2d>(*bdev, linearDesc(kn, N, pass[k].M, w8, size_t(K)), slice,
+                                                        nullptr, ncore, *L.blk[kOne][size_t(b)]));
       }
       return L;
     }
-    std::vector<uint8_t> u;
     const uint8_t* w = t.data;
-    if (w8) {
-      u = offset128(t.data, t.bytes);
-      w = u.data();
-    }
     L.conv[kOne] = std::make_unique<Conv2d>(*bdev, linearDesc(K, N, 1, w8), w, nullptr, ncore);
     for (int k = kTwo; k < kPasses; ++k)
       if (pass[k].used)
@@ -911,6 +899,7 @@ struct Model::Impl {
         Conv2dDesc d = linearDesc(kn, N, 2 * pass[k].M, true);
         d.float_output = false;
         d.int4 = true;
+        d.signed_weights = false;
         L.blk[k].push_back(k == kOne ? std::make_unique<Conv2d>(*bdev, d, w.data(), nullptr, ncore)
                                      : std::make_unique<Conv2d>(*bdev, d, w.data(), nullptr, ncore,
                                                                 *L.blk[kOne][size_t(b)]));
@@ -1309,18 +1298,12 @@ struct Model::Impl {
     const int align = w8 ? 32 : 16;
     head_block = (V + 8 * align - 1) / (8 * align) * align;
     head_blocks = (V + head_block - 1) / head_block;
-    const bool has_head = L1 == NL;  // (the front board has none)
+    const bool has_head = opt.load_head && L1 == NL;  // (the front board and load_head=false have none)
     const bool head_on[kPasses] = {has_head, has_head && mtp, has_head && opt.all_logits,
                                    has_head && opt.all_logits && opt.overlap, has_head && opt.sequences > 1};
     for (int b = 0; has_head && b < head_blocks; ++b) {
       const int n = std::min(head_block, V - b * head_block);
-      const size_t wb = size_t(n) * H * ieb();
-      std::vector<uint8_t> u;
       const uint8_t* w = head_w + size_t(b) * head_block * H * ieb();
-      if (w8) {
-        u = offset128(w, wb);
-        w = u.data();
-      }
       head[kOne].push_back(std::make_unique<Conv2d>(dev, linearDesc(H, n, 1, w8), w, nullptr, ncore));
       for (int k = kTwo; k < kPasses; ++k)
         if (head_on[k])
@@ -1335,7 +1318,6 @@ struct Model::Impl {
       draft_w.resize(K * rb);
       for (size_t i = 0; i < K; ++i) std::memcpy(&draft_w[i * rb], head_w + size_t(draft_ids[i]) * rb, rb);
       if (w8) {
-        draft_w = offset128(draft_w.data(), draft_w.size());
         for (int32_t id : draft_ids) draft_s.push_back(head_s[id]);
       }
       for (size_t r0 = 0; r0 < K; r0 += kDraftBlock) {
@@ -1590,6 +1572,7 @@ struct Model::Impl {
     for (int l = L0; l < L1; ++l) layerForward(layers[size_t(l - L0)], k, n, 0, h.data(), false, sq, prow);
     for (int r = 0; r < n; ++r) finalNorm(&h[size_t(r) * H], &xn[size_t(r) * H], final_norm);
     Pass& P = pass[k];
+    if (!head_prog[k]) fail("model loaded without vocabulary head (load_head=false)");
     put(P, *P.x, xn.data(), H, n, H);
     runProg(*head_prog[k]);
     get(P, *P.logits, n, V, head_s, out, V);
@@ -3062,6 +3045,7 @@ struct Model::Impl {
     const float* fin = mtp ? hfin.data() : xn.data();
     last_h.assign(fin + size_t(rows - 1) * H, fin + size_t(rows) * H);
     if (every) {
+      if (!head_prog[k]) fail("model loaded without vocabulary head (load_head=false)");
       Pass& P = pass[k];
       put(P, *P.x, fin, H, rows, H);
       runProg(*head_prog[k]);
@@ -3071,6 +3055,7 @@ struct Model::Impl {
       return;
     }
     if (!want) return;
+    if (!head_prog[kOne]) fail("model loaded without vocabulary head (load_head=false)");
     Pass& P0 = pass[kOne];
     put(P0, *P0.x, fin + size_t(rows - 1) * H, H, 1, H);
     runProg(*head_prog[kOne]);
@@ -3526,6 +3511,7 @@ struct Model::Impl {
           get(P0, *draft_out, 1, K, draft_s.data(), tmp_logits(), K);
           out = draft_ids[size_t(std::max_element(tmp_logits(), tmp_logits() + K) - tmp_logits())];
         } else {
+          if (!head_prog[kOne]) fail("model loaded without vocabulary head (load_head=false)");
           runProg(*head_prog[kOne]);
           get(P0, *P0.logits, 1, V, head_s, tmp_logits(), V);
           out = int(std::max_element(tmp_logits(), tmp_logits() + V) - tmp_logits());

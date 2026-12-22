@@ -178,6 +178,15 @@ struct Conv2dDesc {
   /// channel in the low nibble). A 1x1 convolution, stride 1, no padding,
   /// per-tensor weights, nothing after it.
   bool int4 = false;
+  /// int8: `weights` already holds signed int8 values (uint8 - 128, zero
+  /// point 128) as raw bytes, so packing reads them directly without
+  /// subtracting 128. Requires !fp16, !int4, weight.zero_point == 128 and
+  /// empty weight_zero_points.
+  bool signed_weights = false;
+  /// Row stride in elements between consecutive output channels in `weights`
+  /// for a 1x1 non-depthwise convolution (0 = kh * kw * in_c). Lets a K-split
+  /// slice read directly from a wider [N, K] matrix without copying.
+  size_t weight_row_stride = 0;
 
   /// A transposed convolution (ConvTranspose) of this stride on both axes,
   /// 0 = an ordinary one. The kernel must equal the stride and there is

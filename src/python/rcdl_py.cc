@@ -5865,9 +5865,10 @@ NB_MODULE(rcdl_py, m) {
           "load",
           [](const std::string& dir, int max_context, int prefill_chunk, int threads, bool pin_threads,
              bool all_logits, bool speculative, int npu_core, bool npu_attention, bool overlap,
-             const std::string& front, int front_layers, int address_space_split, int sequences) {
+             const std::string& front, int front_layers, int address_space_split, int sequences, bool load_head) {
             rcdl::llm::LoadOptions o;
             o.sequences = sequences;
+            o.load_head = load_head;
             o.front = front;
             o.front_layers = front_layers;
             o.address_space_split = address_space_split;
@@ -5885,7 +5886,7 @@ NB_MODULE(rcdl_py, m) {
           },
           "dir"_a, "max_context"_a = 8192, "prefill_chunk"_a = 64, "threads"_a = 4, "pin_threads"_a = true,
           "all_logits"_a = false, "speculative"_a = true, "npu_core"_a = -1, "npu_attention"_a = true, "overlap"_a = true,
-          "front"_a = "", "front_layers"_a = 0, "address_space_split"_a = 0, "sequences"_a = 1,
+          "front"_a = "", "front_layers"_a = 0, "address_space_split"_a = 0, "sequences"_a = 1, "load_head"_a = true,
           "A converted model directory (python -m rcdl.llm.convert).")
       .def_prop_ro("first_layer", [](const rcdl::llm::Model& x) { return x.info().first_layer; })
       .def_prop_ro("last_layer", [](const rcdl::llm::Model& x) { return x.info().last_layer; })

@@ -47,6 +47,7 @@
 #include "rcdl/npu/program.h"
 #include "regs.h"
 #include "rknpu_abi.h"
+#include "weight_pack.h"
 
 namespace rcdl::npu {
 
@@ -114,6 +115,8 @@ struct Conv2d::Impl {
   std::vector<size_t> group_offset;  // byte offset of each group of 32 kernels in the weights
   Requant rq;
   std::vector<int64_t> corrected_bias;  // per output channel, before truncation
+  bool zero_bias_ = false;
+  int64_t bias_worst_ = -1;  // max un-doubled worst value; -1 if not computed
   std::vector<Task> tasks;
 
   // Pixel (image) input: bytes per pixel and pixels per row in memory.
@@ -354,7 +357,7 @@ struct Conv2d::Impl {
     const Conv2dDesc& u = user;
     if (rk3576) return false;
     if (!u.pack_rows || u.float_output || u.int4 || u.depthwise || u.add || u.max_pool.enabled || u.fp16 || u.deconv || !u.prelu.empty() ||
-        u.dilation != 1 || u.dilationH() != 1 ||
+        u.dilation != 1 || u.dilationH() != 1 || u.signed_weights || u.weight_row_stride ||
         !u.row_scale.empty() || !u.col_scale.empty() || (u.in_c == 1 && !u.fp16))
       return false;  // (a PReLU's slopes are per output channel; factors per output row and column;
                      // one input channel is two, the constructor's)
@@ -1094,6 +1097,7 @@ struct Conv2d::Impl {
     if (!rk3576Supported()) fail("RK3576 backend: convolution shape/feature not supported yet");
     const unsigned IC = d.in_c, OC = d.out_c, kh = d.kernel_h, kw = d.kernel_w;
     if (d.fp16) {
+      if (d.weight_row_stride) fail("RK3576 backend: fp16 weight_row_stride not supported");
       const uint16_t* w16 = reinterpret_cast<const uint16_t*>(w);
       const std::vector<int32_t> order = rk3576Order16();
       if (!weights || weights->size() < order.size() * 2) weights = detail::constAlloc(dev, order.size() * 2, core_mask);
@@ -1215,14 +1219,46 @@ struct Conv2d::Impl {
     // it: the channels padded to an atom, the kernels to a pair; stored as w - 0x80.
     const size_t size = size_t(oc_n) * ic_n * kh * kw;
     if (!weights || weights->size() < size) weights = detail::constAlloc(dev, size, core_mask);
+    if (oc_n == OC || ic_n % 32u == 0u || ic_n <= 32u) {
+      weight_pack::Spec s;
+      s.fp16 = false;
+      s.signed_int8 = d.signed_weights;
+      s.kh = kh;
+      s.kw = kw;
+      s.in_c = IC;
+      s.out_c = OC;
+      s.w_c = ic_n;
+      s.wa = wa();
+      s.groups = 32u;
+      s.ic1_n = divUp(ic_n, 32u);
+      s.ic2_n = std::min(ic_n, 32u);
+      s.oc_count = oc_n;
+      s.oc2_n = std::min(oc_n, wa());
+      s.row_stride = d.weight_row_stride;
+      s.default_wzp = d.weight.zero_point;
+      s.wzp_per_oc = d.weight_zero_points.empty() ? nullptr : d.weight_zero_points.data();
+      s.wzp_count = d.weight_zero_points.size();
+      s.out_capacity = size;
+      const size_t written = weight_pack::packRegular(s, w, weights->as<uint8_t>(), group_offset);
+      if (written != size) fail("RK3576 weight packing overran its buffer");
+      group_offset.clear();
+      weights->syncToDevice();
+      return;
+    }
+    const size_t row_stride = d.weight_row_stride ? d.weight_row_stride : size_t(kh) * kw * IC;
     int8_t* out = weights->as<int8_t>();
     size_t n = 0;
     for (unsigned o0 = 0; o0 < oc_n; o0 += wa())
       for (unsigned c0 = 0; c0 < ic_n; c0 += 32)
         for (unsigned t = 0; t < kh * kw; ++t)
           for (unsigned oc = o0; oc < std::min(o0 + wa(), oc_n); ++oc)
-            for (unsigned ic = c0; ic < std::min(c0 + 32, ic_n); ++ic)
-              out[n++] = int8_t(oc >= OC ? 0 : (ic < IC ? int(w[(size_t(oc) * kh * kw + t) * IC + ic]) : wzp(oc)) - 0x80);
+            for (unsigned ic = c0; ic < std::min(c0 + 32, ic_n); ++ic) {
+              const int v = oc >= OC ? 0
+                            : (ic < IC ? (d.signed_weights ? int(int8_t(w[size_t(oc) * row_stride + size_t(t) * IC + ic]))
+                                                           : int(w[size_t(oc) * row_stride + size_t(t) * IC + ic]) - 0x80)
+                                       : wzp(oc) - 0x80);
+              out[n++] = int8_t(v);
+            }
     if (n != size) fail("RK3576 weight packing overran its buffer");
     weights->syncToDevice();
   }
@@ -2018,7 +2054,10 @@ struct Conv2d::Impl {
   }
 
   void packWeights(const uint8_t* w) {
-    if (rk3576) { rk3576PackWeights(w); return; }
+    if (rk3576) {
+      rk3576PackWeights(w);
+      return;
+    }
     const unsigned kh = d.kernel_h, kw = d.kernel_w, IC = d.in_c;
     const unsigned oc_count = d.depthwise ? 1 : alignUp(d.out_c, 2);
     // Channels per group: 32 (64 when depthwise, int8); kernels per group wa().
@@ -2035,11 +2074,36 @@ struct Conv2d::Impl {
     // commands point at this buffer.
     // (size(): the allocation, rounded up to whole pages.)
     if (!weights || weights->size() < size) weights = detail::constAlloc(dev, size, core_mask);
+    const bool nib = i4();
+    if (!d.depthwise && !nib) {
+      weight_pack::Spec s;
+      s.fp16 = d.fp16;
+      s.signed_int8 = d.signed_weights;
+      s.kh = kh;
+      s.kw = kw;
+      s.in_c = IC;
+      s.out_c = unsigned(d.out_c);
+      s.w_c = w_c;
+      s.wa = wa();
+      s.groups = groups;
+      s.ic1_n = ic1_n;
+      s.ic2_n = ic2_n;
+      s.oc_count = oc_count;
+      s.oc2_n = oc2_n;
+      s.row_stride = d.weight_row_stride;
+      s.default_wzp = d.weight.zero_point;
+      s.wzp_per_oc = d.weight_zero_points.empty() ? nullptr : d.weight_zero_points.data();
+      s.wzp_count = d.weight_zero_points.size();
+      s.out_capacity = size;
+      const size_t written = weight_pack::packRegular(s, w, weights->as<uint8_t>(), group_offset);
+      if (written > size) fail("weight packing overran its buffer");
+      weights->syncToDevice();
+      return;
+    }
     int8_t* out = weights->as<int8_t>();
     uint16_t* out16 = weights->as<uint16_t>();
     const uint16_t* w16 = reinterpret_cast<const uint16_t*>(w);
     size_t n = 0;
-    const bool nib = i4();
     auto put = [&](int v8, uint16_t v16) {
       if (d.fp16) {
         out16[n++] = v16;
@@ -2079,7 +2143,7 @@ struct Conv2d::Impl {
                 } else {
                   const size_t idx = ((size_t(oc) * kh + y) * kw + x) * IC + ic;
                   if (d.fp16) put(0, w16[idx]);
-                  else put(int(w[idx]) - 0x80, 0);
+                  else put(d.signed_weights ? int(int8_t(w[idx])) : int(w[idx]) - 0x80, 0);
                 }
               }
     }
@@ -2087,7 +2151,9 @@ struct Conv2d::Impl {
     weights->syncToDevice();
   }
 
-  void computeBiases(const uint8_t* w, const int32_t* bias) {
+  void computeBiases(const uint8_t* w, const int32_t* bias, const Impl* shared = nullptr) {
+    zero_bias_ = !bias;
+    bias_worst_ = -1;
     if (d.fp16) {  // float32 bit patterns, as they are
       corrected_bias.assign(size_t(d.out_c), 0);
       for (int oc = 0; oc < d.out_c; ++oc) corrected_bias[size_t(oc)] = bias ? int64_t(uint32_t(bias[oc])) : 0;
@@ -2096,6 +2162,36 @@ struct Conv2d::Impl {
     }
     const unsigned kh = d.kernel_h, kw = d.kernel_w, IC = d.in_c, OC = d.out_c;
     const int izp = d.input.zero_point;
+    // Reuse parent's bias correction and worst-case bound for shared weights when
+    // no bias is provided and quantization zero points match.
+    if (shared && !shared->d.fp16 && !bias && shared->zero_bias_ && shared->bias_worst_ >= 0 &&
+        shared->d.signed_weights == d.signed_weights &&
+        shared->d.input.zero_point == izp && shared->d.weight.zero_point == d.weight.zero_point &&
+        shared->d.weight_zero_points == d.weight_zero_points) {
+      corrected_bias = shared->corrected_bias;
+      bias_worst_ = shared->bias_worst_;
+      int64_t worst = bias_worst_;
+      if (pcMul()) worst *= 2;
+      unsigned t = 0;
+      while ((worst >> t) > 0x7fffffff) ++t;
+      if (rk3576 && t != 0) fail("RK3576 backend: the accumulator could pass 32 bits");
+      rq.truncate = t;
+      return;
+    }
+    // When izp == 128, bias == nullptr and float_output is enabled, corrected_bias
+    // is identically 0; skip the weight scan whenever the worst-case bound proves
+    // the 32-bit accumulator cannot overflow.
+    if (izp == 0x80 && !bias && f32out()) {
+      const uint64_t taps = uint64_t(kh) * uint64_t(kw) * (d.depthwise ? 1ULL : uint64_t(IC));
+      const uint64_t max_w = (d.weight_zero_points.empty() && d.weight.zero_point == 0x80) ? 128ULL : 255ULL;
+      const uint64_t factor = max_w * 255ULL * (pcMul() ? 2ULL : 1ULL);
+      if (taps <= 0x7fffffffULL / factor) {
+        corrected_bias.assign(OC, 0);
+        rq.truncate = 0;
+        return;
+      }
+    }
+    const size_t row_stride = d.weight_row_stride ? d.weight_row_stride : size_t(kh) * kw * IC;
     std::vector<int64_t>& corrected = corrected_bias;
     corrected.assign(OC, 0);
     int64_t worst = 0;
@@ -2105,14 +2201,17 @@ struct Conv2d::Impl {
       int64_t wsum = 0, wabs = 0;
       if (d.depthwise) {
         for (unsigned i = 0; i < kh * kw; ++i) {
-          const int v = int(w[size_t(i) * IC + oc]) - zp;
+          const uint8_t raw = w[size_t(i) * IC + oc];
+          const int v = d.signed_weights ? int(int8_t(raw)) : int(raw) - zp;
           wsum += v;
           wabs += std::abs(v);
         }
       } else {
-        const size_t base = size_t(oc) * kh * kw * IC;
-        for (size_t i = 0; i < size_t(kh) * kw * IC; ++i) {
-          const int v = int(w[base + i]) - zp;
+        const size_t base = size_t(oc) * row_stride;
+        const size_t n = size_t(kh) * kw * IC;
+        for (size_t i = 0; i < n; ++i) {
+          const uint8_t raw = w[base + i];
+          const int v = d.signed_weights ? int(int8_t(raw)) : int(raw) - zp;
           wsum += v;
           wabs += std::abs(v);
         }
@@ -2121,6 +2220,7 @@ struct Conv2d::Impl {
       corrected[oc] = b - wsum * (izp - 0x80);
       worst = std::max(worst, wabs * 255 + std::abs(b));
     }
+    bias_worst_ = worst;
     // The accumulator reaches the DPU as 32 bits: shift it down if it could
     // overflow (CORE_CLIP_TRUNCATE), and the bias with it. A per-channel
     // multiplier can double it (up to 32767 / 2^14).
@@ -3047,6 +3147,14 @@ Conv2d::Conv2d(const Device& dev, const Conv2dDesc& desc, const uint8_t* weights
         (!d.col_scale.empty() && d.col_scale.size() != size_t(d.outW())))
       fail("row / column factors: one per output row / column");
   }
+  if (d.signed_weights &&
+      (d.fp16 || d.int4 || d.weight.zero_point != 0x80 || !d.weight_zero_points.empty() || d.deconv ||
+       d.in_c == 1 || d.pixels.enabled || d.packed_input))
+    fail("signed_weights: an int8 convolution with zero point 128, no per-channel zero points, deconv or pixel input");
+  if (d.weight_row_stride &&
+      (d.depthwise || d.int4 || d.deconv || d.kernel_h != 1 || d.kernel_w != 1 || d.pixels.enabled ||
+       d.packed_input || d.in_c == 1 || d.weight_row_stride < size_t(d.in_c)))
+    fail("weight_row_stride: a 1x1 non-depthwise convolution with stride >= in_c");
   if (d.int4 && (d.fp16 || d.float_output || d.kernel_h != 1 || d.kernel_w != 1 || d.stride != 1 || d.strideH() != 1 ||
                  d.pad_top || d.pad_bottom || d.pad_left || d.pad_right || d.add || d.relu ||
                  d.activation != Activation::kNone || !d.prelu.empty() || d.max_pool.enabled || d.pixels.enabled ||
@@ -3157,7 +3265,7 @@ Conv2d::Conv2d(const Device& dev, const Conv2dDesc& desc, const uint8_t* weights
   } else {
     p.packWeights(weights);
   }
-  p.computeBiases(weights, bias);
+  p.computeBiases(weights, bias, shared);
   p.computeRequant();
   p.writeBiases();
   if (p.rk3576 && p.lutFn() != 0) {
