@@ -334,7 +334,7 @@ reply = m.chat_message([{"role": "user", "content": "北京现在天气怎么样
 print(reply["tool_calls"])
 ```
 
-2B 的加载、对话和工具调用完全一样：`rcdl.llm.load("qwen3.5-2b-w8")`（约 20 秒）。
+2B 的加载、对话和工具调用完全一样：`rcdl.llm.load("qwen3.5-2b-w8")`（文件已缓存时约 2 秒）。
 
 **采样。**默认 greedy。Qwen 对这些模型建议的参数：
 
