@@ -98,7 +98,7 @@ longer. An RK3588 board (kernel 6.1.141) gives the same answers to the last bit.
 
 ## Use it
 
-You need an RK3588 or RK3588S board with a Rockchip BSP kernel's NPU driver (RKNPU 0.9.x), your user
+You need an RK3588, RK3588S or RK3576 (RCDL 0.12.0 or newer) board with a Rockchip BSP kernel's NPU driver (RKNPU 0.9.x), your user
 in the `video` and `render` groups, and about 3.5 GB of free memory.
 
 ```bash
@@ -218,7 +218,7 @@ d1-2B 是在 LFM3-VL-2B 上为决策继续训练的模型。这个构建里语�
 
 ### 用法
 
-需要一块 RK3588 或 RK3588S 板子，带瑞芯微 BSP 内核的 NPU 驱动（RKNPU 0.9.x），当前用户在 `video` 和 `render` 组里，约 3.5 GB 空闲内存。
+需要一块 RK3588、RK3588S 或 RK3576（RCDL 0.12.0 或更新版本）板子，带瑞芯微 BSP 内核的 NPU 驱动（RKNPU 0.9.x），当前用户在 `video` 和 `render` 组里，约 3.5 GB 空闲内存。
 
 ```bash
 conda create -n rcdl -c https://mirrors.ruis.ai/conda -c conda-forge "rcdl>=0.10.1" tokenizers huggingface_hub pillow

@@ -123,7 +123,8 @@ the numbers above, and different ones on every run. The results did not change.
 **`.rnpu` is RCDL's own format, and its NPU stack is marked experimental.**
 The `.rnpu` format may still change. This file runs on RK3588 / RK3588S
 through the rknpu driver of the vendor BSP kernels (rknpu 0.9.8, verified on
-kernels 6.1.118 and 6.1.141). RK3576 and RK356x are not verified, and the
+kernels 6.1.118 and 6.1.141). An RK3576 runs it too, from RCDL 0.12.0
+(kernel 6.1.141). RK356x is not supported, and the
 mainline kernel's `rocket` driver is not supported.
 
 ## Licence
@@ -206,7 +207,7 @@ BSP 内核是 6.1.118，RK3588 是 6.1.141。「推理」是运行时自己计�
   本身不变。
 - **`.rnpu` 是 RCDL 自己的格式，自研 NPU 栈仍标为实验性**，格式以后还可能变。这个
   文件在 RK3588 / RK3588S 上通过厂商 BSP 内核的 rknpu 驱动运行（rknpu 0.9.8，已在
-  6.1.118 和 6.1.141 两个内核上验证）；RK3576、RK356x 未验证，主线内核的 `rocket`
+  6.1.118 和 6.1.141 两个内核上验证）；RK3576 从 RCDL 0.12.0 起也能运行（内核 6.1.141），不支持 RK356x；主线内核的 `rocket`
   驱动不支持。
 
 ### 许可

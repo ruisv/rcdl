@@ -114,7 +114,8 @@ person. Where spoofing matters, pair it with a blink or a head turn.
 scores with V2 only. `rcdl.LivenessConfig` holds the widening factors
 (`scale_a` 2.7, `scale_b` 4.0) and the live class.
 
-**These files need RCDL's NPU stack.** It runs on RK3588 / RK3588S under the
+**These files need RCDL's NPU stack.** It runs on RK3588 / RK3588S, and from
+RCDL 0.12.0 on RK3576, under the
 Rockchip BSP kernels' rknpu driver (0.9.8). It has been verified on two boards
 and two kernels (6.1.118, 6.1.141). The `rocket` driver of mainline kernels is
 not supported. The stack is marked experimental, and the `.rnpu` format may
@@ -181,7 +182,7 @@ RetinaFace 在这张图上找到的人脸。
 - **框会影响分数。** 两个模型看的是放大 2.7 倍和 4.0 倍的框，框不同，裁剪出来的图就不同。同一张照片上，RCDL 基准测试在板上检测出的框得到 0.48 和 0.94，而参考框是 0.57 和 0.98。阈值请用实际部署的检测器来定。
 - **只看一帧，不要求用户配合。** 防伪要求高的场合，请配合眨眼或转头等动作检测。
 - **单个模型也能用。** 只传 V2 的 Engine 给 `rcdl.FaceLiveness`，就只用 V2 打分。`rcdl.LivenessConfig` 可以修改放大倍数（`scale_a` 2.7，`scale_b` 4.0）和真人类别。
-- **这些文件只能在 RCDL 的 NPU 栈上运行。** 支持 RK3588 / RK3588S，使用 Rockchip BSP 内核的 rknpu 驱动（0.9.8），已在两块板子、两个内核（6.1.118、6.1.141）上验证；主线内核的 `rocket` 驱动不支持。这套栈仍处于实验阶段，`.rnpu` 格式以后还可能改变。
+- **这些文件只能在 RCDL 的 NPU 栈上运行。** 支持 RK3588 / RK3588S，从 RCDL 0.12.0 起也支持 RK3576，使用 Rockchip BSP 内核的 rknpu 驱动（0.9.8），已在两块板子、两个内核（6.1.118、6.1.141）上验证；主线内核的 `rocket` 驱动不支持。这套栈仍处于实验阶段，`.rnpu` 格式以后还可能改变。
 
 ### 许可证
 

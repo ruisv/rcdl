@@ -143,7 +143,8 @@ it. A small object's mask agreed with the reference predictor at IoU 0.98
 through the CPU and 0.89 through RGA. `from_files(..., backend="auto")` lets
 RGA do it.
 
-**These files need RCDL's NPU stack.** It runs on RK3588 / RK3588S under the
+**These files need RCDL's NPU stack.** It runs on RK3588 / RK3588S, and from
+RCDL 0.12.0 on RK3576, under the
 Rockchip BSP kernels' rknpu driver (0.9.8). It has been verified on two boards
 and two kernels (6.1.118, 6.1.141). The `rocket` driver of mainline kernels is
 not supported. The stack is marked experimental, and the `.rnpu` format may
@@ -210,7 +211,7 @@ EdgeTAM 原本的预测器会随视频变长不断扩大记忆。这里五个模
 - **框或点击都可以。** 用 `start(frame, box=(x1, y1, x2, y2))` 或 `start(frame, point=(x, y))` 提示，坐标为原图像素。上面的基准测试用的是框；RCDL 的板上测试无论点击还是框，都能跟住一个移动的圆盘，每帧 IoU 都在 0.9 以上。一次提示对应一条轨迹，再次调用 `start()` 就开始新的跟踪。
 - **`.present` 表示目标是否还在。** 模型判断目标消失（被遮挡或出画）时为 false，此时掩码为空。`.iou` 是解码器自己对掩码质量的估计。
 - **帧的缩放默认在 CPU 上做。** RGA 放大时画面会比 OpenCV 的双线性缩放偏移约一个原图像素，掩码边缘也会跟着偏。一个小目标的掩码与参考预测器的 IoU，走 CPU 时是 0.98，走 RGA 时是 0.89。`from_files(..., backend="auto")` 可以让 RGA 来做缩放。
-- **这些文件只能在 RCDL 的 NPU 栈上运行。** 支持 RK3588 / RK3588S，使用 Rockchip BSP 内核的 rknpu 驱动（0.9.8），已在两块板子、两个内核（6.1.118、6.1.141）上验证；主线内核的 `rocket` 驱动不支持。这套栈仍处于实验阶段，`.rnpu` 格式以后还可能改变。
+- **这些文件只能在 RCDL 的 NPU 栈上运行。** 支持 RK3588 / RK3588S，从 RCDL 0.12.0 起也支持 RK3576，使用 Rockchip BSP 内核的 rknpu 驱动（0.9.8），已在两块板子、两个内核（6.1.118、6.1.141）上验证；主线内核的 `rocket` 驱动不支持。这套栈仍处于实验阶段，`.rnpu` 格式以后还可能改变。
 
 ### 许可证
 

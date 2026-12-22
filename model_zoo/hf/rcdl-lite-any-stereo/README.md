@@ -114,7 +114,8 @@ about a source pixel, and a disparity is sub-pixel geometry. On a pair scaled to
 twice the input, the disparity was 0.06 px from the float model's through the
 CPU and 0.10 px through RGA. `stereo_matcher(backend="auto")` lets RGA do it.
 
-**This file needs RCDL's NPU stack.** It runs on RK3588 / RK3588S under the
+**This file needs RCDL's NPU stack.** It runs on RK3588 / RK3588S, and from
+RCDL 0.12.0 on RK3576, under the
 Rockchip BSP kernels' rknpu driver (0.9.8). It has been verified on two boards
 and two kernels (6.1.118, 6.1.141). The `rocket` driver of mainline kernels is
 not supported. The stack is marked experimental, and the `.rnpu` format may
@@ -180,7 +181,7 @@ licence status of every model RCDL has verified is in
 - **任意尺寸输入，按原图像素输出。** 两张图都会被拉伸到 640×384 输入，`match_stereo` 返回原图尺寸、以原图像素计的视差。搜索范围是 640 宽输入上的 192 像素，物体近到视差超出这个范围时就匹配不到。
 - **深度 = f·B/d。** `disparity_to_depth(disp, focal_px, baseline)` 需要以像素计的焦距（来自标定）和基线；深度的单位与基线相同，匹配不到的地方为 0。与单目深度不同，这里不需要猜尺度。
 - **缩放默认在 CPU 上做。** RGA 放大时会让画面偏移约一个原图像素，而视差本身就是亚像素级的几何量。在放大到两倍输入尺寸的图对上，走 CPU 时视差与浮点模型差 0.06 px，走 RGA 时差 0.10 px。`stereo_matcher(backend="auto")` 可以让 RGA 来做缩放。
-- **这个文件只能在 RCDL 的 NPU 栈上运行。** 支持 RK3588 / RK3588S，使用 Rockchip BSP 内核的 rknpu 驱动（0.9.8），已在两块板子、两个内核（6.1.118、6.1.141）上验证；主线内核的 `rocket` 驱动不支持。这套栈仍处于实验阶段，`.rnpu` 格式以后还可能改变。
+- **这个文件只能在 RCDL 的 NPU 栈上运行。** 支持 RK3588 / RK3588S，从 RCDL 0.12.0 起也支持 RK3576，使用 Rockchip BSP 内核的 rknpu 驱动（0.9.8），已在两块板子、两个内核（6.1.118、6.1.141）上验证；主线内核的 `rocket` 驱动不支持。这套栈仍处于实验阶段，`.rnpu` 格式以后还可能改变。
 
 ### 许可证
 

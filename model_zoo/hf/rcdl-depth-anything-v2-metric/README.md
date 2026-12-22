@@ -113,7 +113,8 @@ gets depth from the focal length and baseline instead.
 [Depth-Anything-V2-Small builds](https://huggingface.co/ruisv/rcdl-depth-anything-v2-small)
 give relative inverse depth.
 
-**These files need RCDL's NPU stack.** It runs on RK3588 / RK3588S under the
+**These files need RCDL's NPU stack.** It runs on RK3588 / RK3588S, and from
+RCDL 0.12.0 on RK3576, under the
 Rockchip BSP kernels' rknpu driver (0.9.8). It has been verified on two boards
 and two kernels (6.1.118, 6.1.141). The `rocket` driver of mainline kernels is
 not supported. The stack is marked experimental, and the `.rnpu` format may
@@ -184,7 +185,7 @@ librknnrt，也不需要 rknn-toolkit2，只要板子镜像自带的 rknpu 驱�
 - **精度数据来自室外模型。** RCDL 的参考数据和板上测试覆盖的是室外模型在 `bus.jpg` 上的结果。室内模型的输入输出相同，但仓库里没有它的浮点参考。
 - **单目的米制尺度是学出来的。** 尺度是网络学出来的，不是由几何关系算出来的。如果有标定好、已校正的双目相机，[Lite Any Stereo 构建](https://huggingface.co/ruisv/rcdl-lite-any-stereo)可以用焦距和基线直接算出深度。
 - **只需要相对深度时，** 可以用更小的 [Depth-Anything-V2-Small 构建](https://huggingface.co/ruisv/rcdl-depth-anything-v2-small)，它输出相对逆深度。
-- **这些文件只能在 RCDL 的 NPU 栈上运行。** 支持 RK3588 / RK3588S，使用 Rockchip BSP 内核的 rknpu 驱动（0.9.8），已在两块板子、两个内核（6.1.118、6.1.141）上验证；主线内核的 `rocket` 驱动不支持。这套栈仍处于实验阶段，`.rnpu` 格式以后还可能改变。
+- **这些文件只能在 RCDL 的 NPU 栈上运行。** 支持 RK3588 / RK3588S，从 RCDL 0.12.0 起也支持 RK3576，使用 Rockchip BSP 内核的 rknpu 驱动（0.9.8），已在两块板子、两个内核（6.1.118、6.1.141）上验证；主线内核的 `rocket` 驱动不支持。这套栈仍处于实验阶段，`.rnpu` 格式以后还可能改变。
 
 ### 许可证
 

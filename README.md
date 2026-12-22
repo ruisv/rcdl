@@ -1,5 +1,5 @@
-<h1 align="center">RCDL — RK3588 NPU 通用 AI 开发框架：视觉 + 语音 + 大模型</h1>
-<p align="center"><b>在 Rockchip RK3588 上，几分钟做出一个跑满硬件的视觉、语音或大模型应用。</b><br>
+<h1 align="center">RCDL — RK3588 / RK3576 NPU 通用 AI 开发框架：视觉 + 语音 + 大模型</h1>
+<p align="center"><b>在 Rockchip RK3588 / RK3576 上，几分钟做出一个跑满硬件的视觉、语音或大模型应用。</b><br>
 统一的 C++ / Python API：VPU 硬件编解码 → RGA 硬件预处理 → NPU 推理 → 后处理，整条链路零拷贝。<br>
 大模型也在 NPU 上：对话、看图、工具调用、整页文档解析，带 OpenAI 兼容服务。<br>
 <b>NPU 这一层是自研的：编译器、量化工具、运行时、内核驱动，全部开源；官方 <code>.rknn</code> 也能直接加载。</b></p>

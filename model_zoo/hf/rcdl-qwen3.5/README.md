@@ -111,7 +111,7 @@ float32 model does.
 
 ## Use it
 
-You need an RK3588 or RK3588S board with a Rockchip BSP kernel's NPU driver (RKNPU 0.9.x), your
+You need an RK3588, RK3588S or RK3576 (RCDL 0.12.0 or newer) board with a Rockchip BSP kernel's NPU driver (RKNPU 0.9.x), your
 user in the `video` and `render` groups, and about 2.5 GB of free memory (the 2B: about 5 GB).
 
 ```bash
@@ -293,7 +293,7 @@ token、由模型验证，所以回复更快且内容不变。0.8B 的图像保�
 
 ### 用法
 
-需要一块 RK3588 或 RK3588S 板子，带瑞芯微 BSP 内核的 NPU 驱动（RKNPU 0.9.x），当前用户在 `video` 和 `render` 组里，约 2.5 GB 空闲内存（2B 约 5 GB）。
+需要一块 RK3588、RK3588S 或 RK3576（RCDL 0.12.0 或更新版本）板子，带瑞芯微 BSP 内核的 NPU 驱动（RKNPU 0.9.x），当前用户在 `video` 和 `render` 组里，约 2.5 GB 空闲内存（2B 约 5 GB）。
 
 ```bash
 conda create -n rcdl -c https://mirrors.ruis.ai/conda -c conda-forge "rcdl>=0.10" tokenizers huggingface_hub pillow

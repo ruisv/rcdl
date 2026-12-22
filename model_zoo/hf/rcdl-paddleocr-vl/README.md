@@ -29,7 +29,7 @@ library for vision, speech and language models on these boards. RCDL's engine dr
 rknpu kernel driver directly, so librknnrt, rkllm and rknn-toolkit2 are not needed
 ([how the stack works](https://github.com/ruisv/rcdl/blob/main/docs/OPEN_NPU.md),
 [the guide](https://github.com/ruisv/rcdl/blob/main/docs/LLM.md#document-recognition-paddleocr-vl)).
-It needs RCDL 0.11.0 or newer.
+It needs RCDL 0.11.0 or newer, on an RK3576 0.12.0.
 
 The model reads one element of a page at a time, given as an image crop: a block of text, a
 table, a formula, a chart or a seal, with the task as the prompt. Tables come back in OTSL, a tag
@@ -228,7 +228,7 @@ own.
 PaddlePaddle、transformers，不用自己转换，也不用跑编译器。它运行在 [RCDL](https://github.com/ruisv/rcdl)
 的自研 NPU 栈上。RCDL 的引擎直接驱动板子上的 rknpu 内核驱动，所以不需要 librknnrt、rkllm，也不需要
 rknn-toolkit2（[自研栈介绍](https://github.com/ruisv/rcdl/blob/main/docs/OPEN_NPU.zh.md)、
-[说明文档](https://github.com/ruisv/rcdl/blob/main/docs/LLM.zh.md#文档识别paddleocr-vl)）。需要 RCDL 0.11.0 或更新版本。
+[说明文档](https://github.com/ruisv/rcdl/blob/main/docs/LLM.zh.md#文档识别paddleocr-vl)）。需要 RCDL 0.11.0 或更新版本，在 RK3576 上需要 0.12.0。
 
 模型一次读页面上的一个元素，输入是这个元素的切图：一段文字、一张表、一个公式、一张图表或一个印章，任务就是 prompt。表格以 OTSL
 （每个单元格一个标签）返回，RCDL 可以把它转成 HTML；公式以 LaTeX 返回。RCDL 也能读整页：用版面模型找出页面上的元素，按阅读
