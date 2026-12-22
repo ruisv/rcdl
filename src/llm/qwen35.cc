@@ -1154,7 +1154,7 @@ struct Model::Impl {
       L1 = opt.front_layers;
     }
     if (!opt.front.empty()) frontConnect();  // (L0: the layers the front board runs)
-    two_rows = opt.speculative && c.find("mtp") != nullptr;
+    two_rows = opt.speculative && opt.load_head && c.find("mtp") != nullptr;
     mtp = two_rows && L1 == NL;
     info.vocab = V;
     info.hidden = H;
@@ -1547,6 +1547,7 @@ struct Model::Impl {
     if (n < 1 || n > opt.sequences)
       fail("decodeBatch: 1 to " + std::to_string(opt.sequences) + " rows, not " + std::to_string(n));
     if (L1 != NL || !opt.front.empty()) fail("decodeBatch: not over two boards");
+    needHead();
     for (int r = 0; r < n; ++r) {
       if (sq[r] < 0 || sq[r] >= opt.sequences) fail("decodeBatch: no sequence " + std::to_string(sq[r]));
       for (int u = 0; u < r; ++u)
@@ -1572,7 +1573,6 @@ struct Model::Impl {
     for (int l = L0; l < L1; ++l) layerForward(layers[size_t(l - L0)], k, n, 0, h.data(), false, sq, prow);
     for (int r = 0; r < n; ++r) finalNorm(&h[size_t(r) * H], &xn[size_t(r) * H], final_norm);
     Pass& P = pass[k];
-    if (!head_prog[k]) fail("model loaded without vocabulary head (load_head=false)");
     put(P, *P.x, xn.data(), H, n, H);
     runProg(*head_prog[k]);
     get(P, *P.logits, n, V, head_s, out, V);
@@ -2974,6 +2974,12 @@ struct Model::Impl {
     });
   }
 
+  /// Said before any layer runs: a failure at the head would leave the recurrent state ahead of
+  /// the position.
+  void needHead() const {
+    if (!opt.load_head) fail("the model was loaded without its vocabulary head (load_head=false): encode() only");
+  }
+
   int passFor(int rows) const { return rows == 1 ? kOne : rows == 2 && pass[kTwo].used ? kTwo : kBlock; }
   /// A block's pass on one of two lanes (feedOverlap, encodeLanes): the odd lane's blocks use kBlock2,
   /// since the even lane's block may be using kBlock's buffers on the NPU at the same time -- a short last
@@ -3045,7 +3051,6 @@ struct Model::Impl {
     const float* fin = mtp ? hfin.data() : xn.data();
     last_h.assign(fin + size_t(rows - 1) * H, fin + size_t(rows) * H);
     if (every) {
-      if (!head_prog[k]) fail("model loaded without vocabulary head (load_head=false)");
       Pass& P = pass[k];
       put(P, *P.x, fin, H, rows, H);
       runProg(*head_prog[k]);
@@ -3055,7 +3060,6 @@ struct Model::Impl {
       return;
     }
     if (!want) return;
-    if (!head_prog[kOne]) fail("model loaded without vocabulary head (load_head=false)");
     Pass& P0 = pass[kOne];
     put(P0, *P0.x, fin + size_t(rows - 1) * H, H, 1, H);
     runProg(*head_prog[kOne]);
@@ -3511,7 +3515,6 @@ struct Model::Impl {
           get(P0, *draft_out, 1, K, draft_s.data(), tmp_logits(), K);
           out = draft_ids[size_t(std::max_element(tmp_logits(), tmp_logits() + K) - tmp_logits())];
         } else {
-          if (!head_prog[kOne]) fail("model loaded without vocabulary head (load_head=false)");
           runProg(*head_prog[kOne]);
           get(P0, *P0.logits, 1, V, head_s, tmp_logits(), V);
           out = int(std::max_element(tmp_logits(), tmp_logits() + V) - tmp_logits());
@@ -3548,6 +3551,7 @@ struct Model::Impl {
 
   void feed(const int32_t* ids, int n, float* all_logits, const float* emb = nullptr, const int32_t* pos3 = nullptr) {
     if (n <= 0) fail("feed: no tokens");
+    needHead();
     if (L1 != NL) fail("this board runs the model's first layers for another one (serveFront()), not the model");
     if (pos + n > opt.max_context)
       fail("context full: " + std::to_string(pos) + " + " + std::to_string(n) + " tokens past max_context " +
@@ -3588,6 +3592,7 @@ struct Model::Impl {
   /// one after the draft as well. Writes the new tokens to out (1 or 2;
   /// the last is not fed yet).
   int specStep(int32_t cur, Sampler& s, int32_t* out) {
+    needHead();
     if (!mtp) fail("speculative decoding: the model has no MTP layer (or it was not loaded)");
     if (mtp_h.empty()) fail("speculative decoding: feed the prompt first");
     if (pos + 2 > opt.max_context) fail("context full");

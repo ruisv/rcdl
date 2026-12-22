@@ -66,7 +66,7 @@ also runs LiquidAI's LFM3-1.7B, LFM3-VL-2B and the decision model d1-2B, under t
    ```python
    import rcdl.llm
 
-   m = rcdl.llm.load("qwen3.5-0.8b-w8")        # about 7 s
+   m = rcdl.llm.load("qwen3.5-0.8b-w8")        # about 1 s once its files are cached
    print(m.chat([{"role": "user", "content": "用两句话介绍一下长江。"}]))
    ```
 
@@ -381,6 +381,7 @@ keeps at most two of its own, besides the one at its system prompt.
 | `threads` | 4 | the CPU worker threads, pinned to the big cores (`pin_threads=True`) |
 | `prefill_chunk` | 64 | how many prompt tokens are fed to the NPU at once |
 | `all_logits` | False | keep the logits of every prompt position (for `perplexity`) |
+| `load_head` | True | False leaves out the output layer over the whole vocabulary, about 260 MB of NPU memory, for a program that generates no text (d1's `Decider`): generating fails with a message that says so |
 
 The model's methods:
 
@@ -1012,7 +1013,7 @@ d1 answers named questions about a state in one forward pass, with no generated 
 from rcdl.llm import load
 from rcdl.llm.d1 import Decider
 
-d1 = Decider(load("d1-2b-w8", max_context=8192))
+d1 = Decider(load("d1-2b-w8", max_context=8192, load_head=False))   # (no text is generated)
 out = d1.decide("I was charged twice and my parcel never arrived. Please refund one charge.", {
     "refund": {"type": "noul", "instructions": "Is the customer asking for a refund?"},
     "team": {"type": "choice", "instructions": "Which team should handle this?",
@@ -1138,7 +1139,7 @@ print(read("equation.png", "formula"))   # LaTeX
 - **Up to 200,704 pixels** (1,024 patches of 14 x 14; the processor's own limit is 1,003,520).
   A larger crop is scaled down. On our evaluation this budget costs nothing against the ground
   truth (see its accuracy below). An image takes 144 to 256 tokens of the context.
-- **Loading:** `load` takes about 4 s and 0.6 GB of memory. The first image also loads the vision
+- **Loading:** `load` takes about 1 s once the files are cached, and 0.6 GB of memory. The first image also loads the vision
   encoder: about 6 s more, and 1.5 GB.
 - **The server** (`python -m rcdl.llm.serve paddleocr-vl-1.8-w8`) takes images as data: URLs, as
   for the other models. There are no tools and no thinking.
@@ -1317,7 +1318,7 @@ settings, which include a `presence_penalty` (see [Sampling](#sampling)).
 **Slower than the numbers here**:
 
 - Another program may be using the NPU: see [sharing the NPU](#sharing-the-npu-with-vision-models).
-- The first load reads 950 MB from disk; later loads take about 7 s.
+- The first load reads 950 MB from disk; later loads take about 1 s.
 - The tables were measured on an RK3588S with the clocks given there.
 
 **The model gets facts wrong**: these are small models, the 0.8B most of all. They are fluent,
@@ -1585,8 +1586,8 @@ more than one token from one read of the weights.
 **The default governors.** Under them, rkllm decodes at about half its pinned speed, while RCDL's
 speed hardly changes: its load keeps the DDR governor at the top clock.
 
-**Loading and memory.** Loading takes about 5 s (`fp16`) or 7 s (`w8`) when the files are in
-the page cache, the 2B about 20 s. The memory used is the weights (1.5 GB `fp16`, 0.75 GB `w8`, the 2B
+**Loading and memory.** Loading takes about 2 s (`fp16`) or 1 s (`w8`) when the files are in
+the page cache, the 2B about 2 s (on an RK3576 1.5 s and 3.3 s in `w8`). The memory used is the weights (1.5 GB `fp16`, 0.75 GB `w8`, the 2B
 1.9 GB) plus the key / value cache.
 
 **Where a prompt's time goes.** Most of a prompt's work is the CPU's, on its four big cores. For

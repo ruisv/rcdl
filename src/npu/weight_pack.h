@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // Parallel, NEON-accelerated (with portable scalar fallback) weight packing for
-// RK3588 NPU regular convolutions (int8 and fp16/bf16). Produces the exact
+// regular convolutions (int8 and fp16/bf16; the RK3576's int8 too). Produces the exact
 // byte-for-byte layout of Conv2d::Impl::packWeights() while processing full
 // cache lines per input row and parallelizing across output-channel groups.
 #pragma once
@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -289,7 +290,10 @@ inline size_t packRegular(const Spec& s, const uint8_t* w, uint8_t* out,
   };
   std::vector<std::thread> pool;
   pool.reserve(threads - 1);
-  for (unsigned t = 1; t < threads; ++t) pool.emplace_back(worker);
+  try {
+    for (unsigned t = 1; t < threads; ++t) pool.emplace_back(worker);
+  } catch (const std::system_error&) {  // (no more threads to be had: the ones there are do it all)
+  }
   worker();
   for (std::thread& th : pool) th.join();
   return byte_off;

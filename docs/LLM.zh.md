@@ -58,7 +58,7 @@ RCDL 用自研 NPU 栈在 RK3588 的 NPU 上运行大语言模型，不需要 li
    ```python
    import rcdl.llm
 
-   m = rcdl.llm.load("qwen3.5-0.8b-w8")        # 约 7 秒
+   m = rcdl.llm.load("qwen3.5-0.8b-w8")        # 文件已缓存时约 1 秒
    print(m.chat([{"role": "user", "content": "用两句话介绍一下长江。"}]))
    ```
 
@@ -330,6 +330,7 @@ print(m.chat([{"role": "user", "content": [
 | `threads` | 4 | CPU 工作线程数，绑定在大核上（`pin_threads=True`） |
 | `prefill_chunk` | 64 | prompt 一次送进 NPU 的 token 数 |
 | `all_logits` | False | 保留 prompt 每个位置的 logits（`perplexity` 要用） |
+| `load_head` | True | 设 False 不加载整个词表的输出层，省约 260 MB NPU 内存，给不生成文本的程序用（d1 的 `Decider`）；这时生成会报错并说明原因 |
 
 模型的方法：
 
@@ -870,7 +871,7 @@ d1 一次前向就回答关于一个状态的具名问题，不生成文字：
 from rcdl.llm import load
 from rcdl.llm.d1 import Decider
 
-d1 = Decider(load("d1-2b-w8", max_context=8192))
+d1 = Decider(load("d1-2b-w8", max_context=8192, load_head=False))   # 不生成文本
 out = d1.decide("I was charged twice and my parcel never arrived. Please refund one charge.", {
     "refund": {"type": "noul", "instructions": "Is the customer asking for a refund?"},
     "team": {"type": "choice", "instructions": "Which team should handle this?",
@@ -980,7 +981,7 @@ print(read("equation.png", "formula"))   # LaTeX
   级）；我们 145 个元素的回复两个版本下完全一样。
 - **最多 200,704 像素**（1,024 个 14 × 14 的 patch；处理器自己的上限是 1,003,520）。更大的切片会缩小。在我们的评测里，这个上限对
   真值没有可测的损失（见下面的精度）。一张图占 144 到 256 个 token 的上下文。
-- **加载：**`load` 约 4 s，占 0.6 GB 内存。第一张图还要加载视觉编码器：再多约 6 s 和 1.5 GB。
+- **加载：**文件已缓存时 `load` 约 1 s，占 0.6 GB 内存。第一张图还要加载视觉编码器：再多约 6 s 和 1.5 GB。
 - **服务**（`python -m rcdl.llm.serve paddleocr-vl-1.8-w8`）和其它模型一样以 data: URL 接收图像。没有工具调用，也没有思考模式。
 
 **转换好的 `w8` 模型**在 Hugging Face 的 `ruisv/rcdl-paddleocr-vl` 里，带 1,024 patch 一档的编码器（1.40 GB）。需要 RCDL 0.11.0
@@ -1123,7 +1124,7 @@ for b in page.blocks:          # 每个元素，按阅读顺序
 **比这里的数字慢**：
 
 - 可能有别的程序在用 NPU：见[与视觉模型共用 NPU](#与视觉模型共用-npu)。
-- 第一次加载要从磁盘读 950 MB；之后加载约 7 秒。
+- 第一次加载要从磁盘读 950 MB；之后加载约 1 秒。
 - 表中的数字是在 RK3588S 上、按表中注明的频率测得的。
 
 **模型说错了事实**：这些都是小模型，0.8B 尤其如此。它们说话通顺，但在事实、人名和数字上可能自信地说错。重要的内容请核对，或者把事实写进
@@ -1334,7 +1335,7 @@ RK3588S，每秒 token 数：在 64、512 或 2048 token 的 prompt 之后生成
 
 **默认调频。**在默认调频下，rkllm 的生成速度约为固定频率时的一半，而 RCDL 几乎不变：它的负载让 DDR 调频保持在最高频率。
 
-**加载与内存。**文件在页缓存中时，加载约需 5 秒（`fp16`）或 7 秒（`w8`），2B 约 20 秒。内存占用是权重（`fp16` 1.5 GB，`w8` 0.75 GB，2B 1.9 GB）加上键值缓存。
+**加载与内存。**文件在页缓存中时，加载约需 2 秒（`fp16`）或 1 秒（`w8`），2B 约 2 秒（RK3576 上 `w8` 分别为 1.5 秒和 3.3 秒）。内存占用是权重（`fp16` 1.5 GB，`w8` 0.75 GB，2B 1.9 GB）加上键值缓存。
 
 **prompt 的时间花在哪里。**prompt 的工作大部分在 CPU 的四个大核上。8192 个 token 的 prompt、一次一块（默认调频）：
 

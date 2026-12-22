@@ -126,7 +126,7 @@ A conversation:
 ```python
 import rcdl.llm
 
-m = rcdl.llm.load("qwen3.5-0.8b-w8")                 # about 7 s
+m = rcdl.llm.load("qwen3.5-0.8b-w8")                 # about 1 s once its files are cached (rcdl 0.12)
 messages = [{"role": "user", "content": "用两句话介绍一下长江。"}]
 reply = m.chat_message(messages)                       # {"role": "assistant", "content": "..."}
 print(reply["content"])
@@ -152,7 +152,7 @@ reply = m.chat_message([{"role": "user", "content": "What's the weather like in 
 print(reply["tool_calls"])    # [{"id": ..., "type": "function", "function": {"name": "get_weather", "arguments": "{\"city\": \"Beijing\"}"}}]
 ```
 
-The 2B loads, chats and calls tools the same way: `rcdl.llm.load("qwen3.5-2b-w8")` (about 20 s).
+The 2B loads, chats and calls tools the same way: `rcdl.llm.load("qwen3.5-2b-w8")` (about 2 s once cached).
 
 **Sampling.** Replies are greedy unless you ask for sampling. Qwen's settings for these models:
 
@@ -308,7 +308,7 @@ hf download ruisv/rcdl-qwen3.5 --include "qwen3.5-2b-w8/*" --local-dir .     # 2
 ```python
 import rcdl.llm
 
-m = rcdl.llm.load("qwen3.5-0.8b-w8")                 # 约 7 秒
+m = rcdl.llm.load("qwen3.5-0.8b-w8")                 # 文件已缓存时约 1 秒（rcdl 0.12）
 messages = [{"role": "user", "content": "用两句话介绍一下长江。"}]
 reply = m.chat_message(messages)                       # {"role": "assistant", "content": "..."}
 print(reply["content"])

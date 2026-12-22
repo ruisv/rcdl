@@ -83,10 +83,10 @@ struct LoadOptions {
   /// key / value cache of max_context positions and the recurrent states:
   /// about 180 MB for Qwen3.5-0.8B at 8192). Not over two boards.
   int sequences = 1;
-  /// Build the full vocabulary head on the NPU (lm_head). When false, the
-  /// head's weights (~262 MB for d1-2b-w8) and logits buffers are skipped:
-  /// encode(), tokenLogits() and lastHidden() still work identically, while
-  /// feed(), feedAll(), decodeBatch() and speculativeStep() fail cleanly.
+  /// Build the full vocabulary head on the NPU. When false, its weights
+  /// (about 262 MB for d1-2B) and the MTP layer are left out: encode() and
+  /// tokenLogits() give the same results, while feed(), feedAll(),
+  /// decodeBatch() and speculativeStep() fail before anything runs.
   bool load_head = true;
 };
 

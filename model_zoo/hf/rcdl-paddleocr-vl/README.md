@@ -132,7 +132,7 @@ One element per call, the task as the prompt:
 import rcdl.llm
 from rcdl.llm import ocr
 
-m = rcdl.llm.load("paddleocr-vl-1.8-w8")   # about 4 s; the first image also loads the encoder (about 6 s)
+m = rcdl.llm.load("paddleocr-vl-1.8-w8")   # about 1 s once cached (rcdl 0.12); the first image also loads the encoder (about 6 s)
 
 def read(image, task):
     return m.chat([{"role": "user", "content": [{"type": "image", "image": image},
@@ -317,7 +317,7 @@ hf download ruisv/rcdl-paddleocr-vl --include "paddleocr-vl-1.8-w8/*" --local-di
 import rcdl.llm
 from rcdl.llm import ocr
 
-m = rcdl.llm.load("paddleocr-vl-1.8-w8")   # 约 4 秒；第一张图还要加载编码器（约 6 秒）
+m = rcdl.llm.load("paddleocr-vl-1.8-w8")   # 文件已缓存时约 1 秒（rcdl 0.12）；第一张图还要加载编码器（约 6 秒）
 
 def read(image, task):
     return m.chat([{"role": "user", "content": [{"type": "image", "image": image},
