@@ -109,9 +109,10 @@ tree and writes the registers that NPU has.
   those with much of their work on the CPU take 1.2 to 1.7 times as long, since the A72 cores
   read memory at a third of the A76s' rate.
 
-- **Not supported:** language models (`rcdl.llm`): their int8 layers need float32
-  outputs, which this backend does not have on the RK3576. Loading one fails with a
-  message that says so.
+- **Language models** (`rcdl.llm`) run too, from the same model directories, on both
+  cores or on one: results and speeds in [LLM.md](LLM.md#on-an-rk3576).
+- **Not supported:** int4 convolutions (`Conv2dDesc::int4`), and a bias on an int8
+  convolution with a float32 output (`float_output`).
 
 ## Architecture
 
@@ -582,6 +583,12 @@ an RK3576:
 - **The DPU writes lanes past the last channel as 0** when 0x402c holds the real count (and
   0x4030 too); with the padded count there, 1 / 0 stays in them, and a convolution that reads
   a NaN, weight 0 or not, gives 0 everywhere.
+- **The int8 accumulator out as float32** (`float_output`): precision 5 in bits 29 to 31 of
+  0x4010 (the vendor's int32 is 4), `BS_OW_CFG` 0x27777, and the step at 0x40b8 over 8
+  surfaces. The BS stage is off and the DPU's RDMA left out of the task: with a bias read
+  there the task never ends. Nor does it when the channels are not whole groups of 32, so
+  the last group is filled up, and a group of kernels must fit 3 banks (6144 inputs for a
+  1x1).
 - **Element-wise operations** have the RK3588's numbers but for |a| (5), which is max(-a, a)
   here.
 

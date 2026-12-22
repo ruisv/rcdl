@@ -1061,7 +1061,8 @@ struct Conv2d::Impl {
   }
 
   bool rk3576Supported() const {
-    if (d.int4 || d.float_output) return false;
+    if (d.int4) return false;
+    if (d.float_output && (d.depthwise || d.weight.zero_point != 128)) return false;
     if (d.fp16) {
       if (pix) return false;  // pixel / packed input not implemented yet
       if (d.activation != Activation::kNone && d.activation != Activation::kRelu &&
@@ -1208,7 +1209,7 @@ struct Conv2d::Impl {
     }
     const unsigned ic_base = std::max(IC, 16u);
     const unsigned ic_n = alignUp(ic_base, 16u);          // pointwise: ALIGN(ic, 16)
-    const unsigned oc_n = alignUp(OC, 2u);
+    const unsigned oc_n = alignUp(OC, f32out() ? 32u : 2u);
     group_offset.clear();
     // [kernel group][32 channels][y][x][kernel][channel], every group cut to what there is of
     // it: the channels padded to an atom, the kernels to a pair; stored as w - 0x80.
@@ -1256,6 +1257,12 @@ struct Conv2d::Impl {
       }
       rq.lut = lutFn();
       biases->syncToDevice();
+      return;
+    }
+    if (f32out()) {  // the task reads none (rk3576EmitTask)
+      for (unsigned oc = 0; oc < OC; ++oc)
+        if (corrected_bias[oc]) fail("float_output on an RK3576: no bias, and an input zero point of 128");
+      biases = detail::constAlloc(dev, 64, core_mask);
       return;
     }
     // depthwise: 48-byte records [8 x int32 A | 8 x int16 C] padded to
@@ -1623,13 +1630,19 @@ struct Conv2d::Impl {
     auto RDMA = [&](uint32_t reg, uint32_t val) { raw(TRDMA, reg, val); };
 
     const bool dw = d.depthwise;
+    // float_output: the accumulator out as float32, 8 surfaces of 4 channels a group of 32 (the
+    // vendor runtime's int8 matmul has the same task with int32, precision 4). The BS stage is
+    // off and nothing is read from memory, so no bias and no weight zero point: with a bias
+    // read there the task never ends (measured, six settings of it).
+    const bool f32 = f32out();
     const unsigned inw = d.in_w, inh = d.in_h, ow = d.outW(), oh = d.outH();
     const unsigned IC = d.in_c, OC = d.out_c, kh = d.kernel_h, kw = d.kernel_w;
     const unsigned sx = d.stride, sy = d.strideH();
     const unsigned ic_pad = alignUp(std::max(IC, 16u), 16u);
     // A channel-chunk task computes t.kn output channels starting at t.k0
     // (multiples of 32, the 32-channel group atom of the weight packing).
-    const unsigned task_oc = t.kn ? alignUp(t.kn, 2u) : OC;
+    // (float_output: whole groups of 32, or the task never ends: measured, 7800 channels)
+    const unsigned task_oc = f32 ? alignUp(t.kn ? t.kn : OC, 32u) : t.kn ? alignUp(t.kn, 2u) : OC;
     const unsigned oc_pad = alignUp(task_oc, pix && !pk ? 16u : 2u);
     const unsigned full_oh = oh, full_inh = inh;
     const unsigned win_orows = t.output_height, win_irows = t.input_height;
@@ -1696,7 +1709,7 @@ struct Conv2d::Impl {
                                     : size_t(t.k0) * ic_pad * kh * kw)
                              : 0;
     const uint32_t weight_addr = weights.dmaAddr() + uint32_t(w_off);
-    const uint32_t ch_off = t.k0 ? uint32_t(t.k0) * uint32_t(ow * full_oh) : 0u;
+    const uint32_t ch_off = t.k0 ? uint32_t(t.k0) * uint32_t(ow * full_oh) * oeb() : 0u;
     const uint32_t output_addr =
         uint32_t(outputBase() + (fusedPool() ? 0 : t.output_offset + ch_off));
     const uint32_t bias_addr = biases.dmaAddr();
@@ -1723,7 +1736,7 @@ struct Conv2d::Impl {
     CORE(0x3004, sptr);
     CNA(0x1038, winEnd);
     DPU(0x4004, sptr);
-    RDMA(0x5004, sptr);
+    if (!f32) RDMA(0x5004, sptr);
 
     // CNA
     CNA(0x100c, fc ? (0x20000000u | (uint32_t(pix_channels == 4 ? 11 : 10) << 12) | (fc_n16 ? 0x6u : 0x2u))
@@ -1835,14 +1848,14 @@ struct Conv2d::Impl {
                    : (((UW - 1) << 16) | (UW - 1)));
 
     // CORE
-    CORE(0x3018, fc ? 0x10000081u : (0x10000000u | (dw ? 0x0au : 0x01u)));
+    CORE(0x3018, fc ? 0x10000081u : (0x10000000u | (dw ? 0x0au : f32 ? 0u : 0x01u)));
     CORE(0x301c, ((win_orows - 1) << 16) | (ow_t - 1));
     CORE(0x3020, task_oc - 1);
     CORE(0x3024, 0x00000000u);
 
     // DPU
     DPU(0x400c, (fusedPool() ? 0x40000002u : 0x40000004u) | (dw ? 0x08u : 0u));
-    DPU(0x4010, 0x00000000u);
+    DPU(0x4010, f32 ? 5u << 29 : 0x00000000u);
     DPU(0x4014, 0x00000000u);
     DPU(0x4018, output_addr);
     DPU(0x401c, ow * full_oh);
@@ -1850,14 +1863,15 @@ struct Conv2d::Impl {
     DPU(0x4024, win_orows - 1);
     DPU(0x4028, ow - ow_t);
     DPU(0x402c, task_oc - 1);
-    DPU(0x4030, ((task_oc - 1) << 16) | (dw ? 0x0310u : 0x0710u));
+    DPU(0x4030, ((task_oc - 1) << 16) | (dw ? 0x0310u : f32 ? 0x0110u : 0x0710u));
     DPU(0x4034, ((win_orows - 1) << 16) | (ow_t - 1));
-    DPU(0x4038, dw ? 0x00100092u : 0x00120080u);
+    DPU(0x4038, f32 ? 0x00020041u : dw ? 0x00100092u : 0x00120080u);
     DPU(0x403c, 0x00000000u);
-    DPU(0x4044, dw ? 0x00000000u : 0x00000001u);
+    DPU(0x4044, dw || f32 ? 0x00000000u : 0x00000001u);
     DPU(0x4048, 0x80000000u);
     DPU(0x404c, 0x7fffffffu);
-    const uint32_t ow_cfg = dw ? (0x00013033u | (((divUp(task_oc, 16u) - 1u) & 3u) << 8))
+    const uint32_t ow_cfg = f32  ? 0x00027777u
+                            : dw ? (0x00013033u | (((divUp(task_oc, 16u) - 1u) & 3u) << 8))
                                : ((divUp(task_oc, kFeatureAtomic) & 1u) == 0 ? 0x80011111u : 0x80011011u);
     DPU(0x4050, ow_cfg);
     DPU(0x4058, 0x80000000u);
@@ -1898,7 +1912,7 @@ struct Conv2d::Impl {
     // the last line ends after ow_t cells; full width reduces to
     // win_orows * ow.
     const unsigned chunk_advance = (win_orows - 1u) * ow + ow_t;
-    DPU(0x40b8, (dw ? 4u : 2u) * (ow * full_oh) - chunk_advance);
+    DPU(0x40b8, (f32 ? 8u : dw ? 4u : 2u) * (ow * full_oh) - chunk_advance);
     DPU(0x40bc, 0x00000000u);
     DPU(0x40c0, 0x04440100u);
     DPU(0x40c8, 0x00000000u);
@@ -1946,33 +1960,34 @@ struct Conv2d::Impl {
         DPU(reg, 0);
     }
 
-    // DPU_RDMA
-    RDMA(0x500c, ow_t - 1);
-    RDMA(0x5010, win_orows - 1);
-    RDMA(0x5014, task_oc - 1);
-    RDMA(0x5018, 0x00000000u);
-    RDMA(0x501c, dw ? 0x00000510u : 0x00000710u);
-    RDMA(0x5020, task_bias_addr);
-    RDMA(0x5024, bias_addr + total_tables + dw_fp16_bytes);
-    RDMA(0x5028, prelu8pc() ? 0x00000410u : (lut_bn_on ? 0x0000001au : 0x00000000u));
-    RDMA(0x502c, prelu8pc() && slopes ? (slopes->dmaAddr() + t.k0 * 2u) : 0x00000000u);
-    RDMA(0x5030, prelu8pc() && lut_bn ? lut_bn->dmaAddr()
-                     : (lut_bn_on && lut_bn ? lut_bn->dmaAddr() : 0x00000000u));
-    const unsigned out_plane = ow * full_oh;
-    // The addend: from line to line past the columns outside the band, from surface to
-    // surface past those once more and the rows outside the task.
-    const unsigned add_skip = rk3576AddSkip(ow_t, win_orows);
-    const unsigned add_notch = out_plane + ow * (full_oh - win_orows) + (d.add ? ow - ow_t : 0u);
-    RDMA(0x5034, d.add ? 0x50000044u : 0x00000041u);
-    RDMA(0x5038, d.add ? uint32_t(addendBase() + t.output_offset + ch_off) : 0x00000000u);
-    RDMA(0x5040, d.add ? out_plane : 0x00000000u);
-    RDMA(0x5044, d.add ? 0x40000018u : (dw ? 0x40000012u : 0x40000010u));
-    RDMA(0x5048, 0x00000000u);
-    RDMA(0x504c, d.add ? add_notch : 0x00000000u);
-    RDMA(0x5064, 0x00000000u);
-    RDMA(0x506c, d.add ? add_notch : 0x00000000u);
-    RDMA(0x5078, 0x00000000u);
-    RDMA(0x507c, add_skip);
+    if (!f32) {  // DPU_RDMA
+      RDMA(0x500c, ow_t - 1);
+      RDMA(0x5010, win_orows - 1);
+      RDMA(0x5014, task_oc - 1);
+      RDMA(0x5018, 0x00000000u);
+      RDMA(0x501c, dw ? 0x00000510u : 0x00000710u);
+      RDMA(0x5020, task_bias_addr);
+      RDMA(0x5024, bias_addr + total_tables + dw_fp16_bytes);
+      RDMA(0x5028, prelu8pc() ? 0x00000410u : (lut_bn_on ? 0x0000001au : 0x00000000u));
+      RDMA(0x502c, prelu8pc() && slopes ? (slopes->dmaAddr() + t.k0 * 2u) : 0x00000000u);
+      RDMA(0x5030, prelu8pc() && lut_bn ? lut_bn->dmaAddr()
+                       : (lut_bn_on && lut_bn ? lut_bn->dmaAddr() : 0x00000000u));
+      const unsigned out_plane = ow * full_oh;
+      // The addend: from line to line past the columns outside the band, from surface to
+      // surface past those once more and the rows outside the task.
+      const unsigned add_skip = rk3576AddSkip(ow_t, win_orows);
+      const unsigned add_notch = out_plane + ow * (full_oh - win_orows) + (d.add ? ow - ow_t : 0u);
+      RDMA(0x5034, d.add ? 0x50000044u : 0x00000041u);
+      RDMA(0x5038, d.add ? uint32_t(addendBase() + t.output_offset + ch_off) : 0x00000000u);
+      RDMA(0x5040, d.add ? out_plane : 0x00000000u);
+      RDMA(0x5044, d.add ? 0x40000018u : (dw ? 0x40000012u : 0x40000010u));
+      RDMA(0x5048, 0x00000000u);
+      RDMA(0x504c, d.add ? add_notch : 0x00000000u);
+      RDMA(0x5064, 0x00000000u);
+      RDMA(0x506c, d.add ? add_notch : 0x00000000u);
+      RDMA(0x5078, 0x00000000u);
+      RDMA(0x507c, add_skip);
+    }
 
     if (fusedPool()) {
       const FusedMaxPool& m = d.max_pool;
@@ -1998,7 +2013,7 @@ struct Conv2d::Impl {
     r.push_back(0x0101000000000010ULL);  // PC_BASE_ADDRESS = 0
     r.push_back(0x0101000000000014ULL);  // PC_REGISTER_AMOUNTS = 0
     r.push_back(0x0041000000000000ULL);  // SYNC
-    r.push_back((uint64_t(0x81) << 48) | (uint64_t(fusedPool() ? 0x3du : 0x1du) << 16) |
+    r.push_back((uint64_t(0x81) << 48) | (uint64_t(fusedPool() ? 0x3du : f32 ? 0xdu : 0x1du) << 16) |
                 REG_PC_OPERATION_ENABLE);  // broadcast OP_EN = 0x1d (+ PPU 0x20 when fused)
   }
 
@@ -2805,7 +2820,7 @@ struct Conv2d::Impl {
     for (size_t i = 0; i < tasks.size(); ++i) {
       emitTask(out[i].words, tasks[i]);
       // A fused pool adds the PPU (0x20, not its RDMA) and finishes last.
-      out[i].enable_mask = (rk3576 ? 0x1du : 0xdu) | (fusedPool() ? 0x20u : 0u);
+      out[i].enable_mask = (rk3576 && !f32out() ? 0x1du : 0xdu) | (fusedPool() ? 0x20u : 0u);
       out[i].int_mask = fusedPool() ? abi::kIntPpu : abi::kIntDpu;
       out[i].lut = rq.lut;
       out[i].core = tasks[i].core;
@@ -3122,6 +3137,8 @@ Conv2d::Conv2d(const Device& dev, const Conv2dDesc& desc, const uint8_t* weights
       fail("fused pool: too wide for one pooling task");
   }
   if (p.rk3576 && !d.depthwise && !d.deconv && p.kernelGroupBanks() > 3) p.rk_half = true;
+  if (p.rk_half && d.float_output)
+    fail("float_output on an RK3576: at most 6144 input channels (its kernels go 32 at a time): split the layer");
   p.splitTasks();
   if (d.max_pool.enabled && p.tasks.size() != 1)
     fail("a fused max pool needs the convolution to fit in one task");

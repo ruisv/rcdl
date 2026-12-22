@@ -166,6 +166,8 @@ struct Conv2dDesc {
   /// 4 channels). Per-tensor weights; no addend, activation, PReLU, pool,
   /// row / column factors, image input or transposed convolution. A
   /// language model's linear layer with an input scale of its own every run.
+  /// On an RK3576 also no bias, both zero points 128, and at most 6144 input
+  /// channels for a 1x1.
   bool float_output = false;
   /// int4 x int4: inputs and weights of 4 bits (zero point 128 in the uint8
   /// domain, so values 120..135 for -8..7), the products' sum out as int16
