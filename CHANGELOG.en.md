@@ -8,13 +8,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [0.12.1] - 2026-12-22
 
-### Fixed
-- **Video encoding: a frame that was not finished within `feed()`'s timeout was encoded twice, or freed while MPP still read it.** MPP gives the same error for "input full" and for "taken, not finished yet", and RCDL took both for the first. With the default 20 ms, 4K streams now and then got a frame too many; with shorter timeouts no frame got in at all, and `timeout_ms=0` hung. True now means that the frame was taken and is encoded once, and `flush()` no longer loses the end-of-stream marker when the output queue is full. Streams are otherwise unchanged.
-
-## [Unreleased]
-
 ### Changed
-- **Large language models: short prompts and d1's decisions are faster, with bit-identical results.** The end of a prompt that does not fill a block of 64 tokens now runs as 16, 32 or 48 rows instead of being padded to 64; the weights are shared, and memory grows by about 16–29 MB. Reading several boxes from d1 is vectorized. At fixed clocks, on RK3588S d1 encodes 17 / 80 / 407 tokens in 82 / 193 / 914 ms instead of 107 / 223 / 946, and finds 16 boxes in a picture in 1.85 s instead of 1.99–2.04; on RK3576 Qwen3.5-0.8B reads 16 / 80 tokens in 108 / 397 ms instead of 146 / 430. A last part of 1, 2 or more than 48 tokens takes about as long as before.
+- **Large language models: short prompts and d1's decisions are faster, with bit-identical results.** The end of a prompt that does not fill a block of 64 tokens now runs as 16, 32 or 48 rows instead of being padded to 64; the weights are shared, and memory grows by about 16–29 MB. Reading several boxes from d1 is vectorized. At fixed clocks, on RK3588S d1 encodes 17 / 80 / 407 tokens in 82 / 193 / 914 ms instead of 107 / 223 / 946, and finds 16 boxes in a picture in 1.85 s instead of 1.99–2.04; on RK3576 Qwen3.5-0.8B reads 16 / 80 tokens in 108 / 397 ms instead of 146 / 430. A last part of 1, 2 or more than 48 tokens takes about as long as before. From [#11](https://github.com/ruisv/rcdl/pull/11) (thanks to crouchggj).
+
+### Fixed
+- **Video encoding: a frame that was not finished within `feed()`'s timeout was encoded twice, or freed while MPP still read it.** MPP gives the same error for "input full" and for "taken, not finished yet", and RCDL took both for the first. Encoding 4K could stall at the default 20 ms already: after a few frames `feed()` took no more; or the stream got a frame too many. With shorter timeouts often no frame got in at all, and `timeout_ms=0` hung. True now means that the frame was taken and is encoded once, and `flush()` no longer loses the end-of-stream marker when the output queue is full. Streams are otherwise unchanged.
 
 ## [0.12.0] - 2026-12-21
 
