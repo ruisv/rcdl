@@ -24,7 +24,7 @@
 //       prefill N tokens of a fixed text, then N greedy tokens; times.
 //
 // Common: --chunk C (prefill block), --ctx N (max context), --threads N,
-// --core C (the NPU core it runs on, 0..2; default all three), --cpu-attention
+// --core C (the NPU core it runs on, 0..2; default all of them), --cpu-attention
 // (every attention on the CPU, LoadOptions::npu_attention off), --no-overlap (a prompt one
 // block at a time, LoadOptions::overlap off), --space-split L (the layers from L on in a second
 // NPU address space, LoadOptions::address_space_split), --front HOST:PORT (the first layers run

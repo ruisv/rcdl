@@ -373,7 +373,7 @@ keeps at most two of its own, besides the one at its system prompt.
 |---|---|---|
 | `max_context` | 8192 | the context's size in tokens ([The context](#the-context)) |
 | `speculative` | True | decode with the model's multi-token-prediction layer: the same tokens, faster |
-| `npu_core` | −1 | −1 uses all three NPU cores; 0, 1 or 2 runs on that core alone ([sharing the NPU](#sharing-the-npu-with-vision-models)) |
+| `npu_core` | −1 | −1 uses all the NPU cores; 0, 1 or 2 (an RK3576: 0 or 1) runs on that core alone ([sharing the NPU](#sharing-the-npu-with-vision-models)) |
 | `overlap` | True | a prompt of more than one block runs two blocks at once, a layer apart ([How it works](#how-it-works)): the same results, faster; False feeds one block at a time |
 | `npu_attention` | True | a prompt over a context of 1024 tokens or more computes its attention's matrix products on the NPU, in float16 ([How it works](#how-it-works)); False keeps all of it on the CPU, and the NPU memory for the cache's copy |
 | `prefix_cache` | 4 | how many contexts are saved to continue from (0 saves none) |
@@ -1603,9 +1603,32 @@ With two blocks in flight the NPU's share runs while the CPU works on the other 
 prompt takes 18.5 s instead of 19.8 s; the CPU's work is then the limit. Attention grows with the
 square of the length, which is why its matrix products move to the NPU past 1024 tokens.
 
+### On an RK3576
+
+The same model directories load on an RK3576, on its two NPU cores or on one. Tokens per second
+on one board (kernel 6.1.141, 16 GB), 64 tokens after a prompt of 512, with the NPU at 950 MHz,
+the DDR at 2736 MHz and the CPU governor `performance`:
+
+| `w8` | decode | prompt |
+|---|---:|---:|
+| Qwen3.5-0.8B + speculative, with the draft vocabulary | **26.0** | |
+| Qwen3.5-0.8B | 17.4 | 215 |
+| Qwen3.5-2B | 8.2 | 157 |
+| LFM3-1.7B | 9.1 | 182 |
+| PaddleOCR-VL-1.8's decoder | 34.9 | 290 |
+
+- **The results are the RK3588's:** after prompts of 100 and 1500 tokens the logits of Qwen3.5-0.8B
+  and 2B, LFM3-1.7B, LFM3-VL-2B, d1-2B and PaddleOCR-VL-1.8 are equal to the bit. Replies about an
+  image can differ in wording: the vision encoders' float16 results are not bit-identical on the two
+  chips.
+- **Decoding** has about 60% of the RK3588S's speed: the memory delivers less.
+- **Prompts** are read at about 40% of its speed. The NPU's part takes 1.7 times as long, but most
+  of the time is the CPU's: the Gated DeltaNet's recurrence and the copies to and from the NPU, on
+  A72 cores.
+
 ## Limits
 
-- **The chip:** RK3588 / RK3588S. On an RK3576 loading a model fails with a message that says so.
+- **The chip:** RK3588 / RK3588S and [RK3576](#on-an-rk3576).
 - **The models:** Qwen3.5-0.8B and Qwen3.5-2B, and LiquidAI's ([above](#liquidais-lfm3-models-and-d1)).
   The 2B reads text only.
 - **Images:** up to 147,456 pixels; larger ones are scaled down. There is no video.

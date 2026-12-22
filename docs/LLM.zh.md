@@ -322,7 +322,7 @@ print(m.chat([{"role": "user", "content": [
 |---|---|---|
 | `max_context` | 8192 | 上下文大小，单位 token（见[上下文](#上下文)） |
 | `speculative` | True | 用模型的多 token 预测层解码：token 相同，更快 |
-| `npu_core` | −1 | −1 使用全部三个 NPU 核；0、1 或 2 只用那一个核（见[与视觉模型共用 NPU](#与视觉模型共用-npu)） |
+| `npu_core` | −1 | −1 使用全部 NPU 核；0、1 或 2（RK3576 为 0 或 1）只用那一个核（见[与视觉模型共用 NPU](#与视觉模型共用-npu)） |
 | `overlap` | True | 多于一块的 prompt 同时算两块、相差一层（见[工作原理](#工作原理)）：结果相同，更快；False 一次一块 |
 | `npu_attention` | True | 上下文达到 1024 个 token 后，prompt 的注意力里的矩阵乘在 NPU 上以 float16 计算（见[工作原理](#工作原理)）；False 全部留在 CPU 上，也省下缓存副本占用的 NPU 内存 |
 | `prefix_cache` | 4 | 保存多少个可以接着算的上下文（0 不保存） |
@@ -1347,9 +1347,27 @@ RK3588S，每秒 token 数：在 64、512 或 2048 token 的 prompt 之后生成
 
 两块同时算时，NPU 的那部分在 CPU 算另一块时进行，这个 prompt 从 19.8 秒降到 18.5 秒；这时 CPU 的工作是瓶颈。注意力随长度平方增长，所以超过 1024 个 token 后它的矩阵乘移到 NPU 上。
 
+### 在 RK3576 上
+
+同一份模型目录可以直接在 RK3576 上加载，用两个 NPU 核或其中一个。下表是一块板子（内核 6.1.141，16 GB）上每秒的 token 数：512 个 token
+的 prompt 之后生成 64 个，NPU 950 MHz，DDR 2736 MHz，CPU 用 `performance` 调频。
+
+| `w8` | 生成 | prompt |
+|---|---:|---:|
+| Qwen3.5-0.8B + 投机解码，使用草稿词表 | **26.0** | |
+| Qwen3.5-0.8B | 17.4 | 215 |
+| Qwen3.5-2B | 8.2 | 157 |
+| LFM3-1.7B | 9.1 | 182 |
+| PaddleOCR-VL-1.8 的解码器 | 34.9 | 290 |
+
+- **结果与 RK3588 相同：**在 100 和 1500 个 token 的 prompt 之后，Qwen3.5-0.8B 与 2B、LFM3-1.7B、LFM3-VL-2B、d1-2B、PaddleOCR-VL-1.8 的 logits
+  逐位相同。关于图像的回答措辞可能不同：视觉编码器的 float16 结果在两种芯片上不是逐位相同。
+- **生成**约为 RK3588S 的 60%：内存带宽较低。
+- **读 prompt** 约为它的 40%。NPU 部分的耗时是 1.7 倍，但大部分时间花在 CPU 上：A72 核上的 Gated DeltaNet 递推，以及 NPU 输入输出的搬运。
+
 ## 限制
 
-- **芯片：**RK3588 / RK3588S。在 RK3576 上加载模型会报错并说明原因。
+- **芯片：**RK3588 / RK3588S 和 [RK3576](#在-rk3576-上)。
 - **模型：**Qwen3.5-0.8B 与 Qwen3.5-2B，以及 LiquidAI 的模型（[见上文](#liquidai-的-lfm3-模型与-d1)）。2B 只能处理文字。
 - **图像：**最多 147,456 像素，更大的会缩小。不支持视频。
 - **长 prompt：**受 CPU 限制：每个 token 的 Gated DeltaNet 递推和注意力的 softmax 都在 CPU 上算（见[上下文](#上下文)）。

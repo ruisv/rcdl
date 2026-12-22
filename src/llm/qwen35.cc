@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // Qwen3.5 (text): 24 layers of [Gated DeltaNet x 3, gated attention] on the
-// open NPU backend. Every linear layer is a 1x1 fp16 convolution on all three
+// open NPU backend. Every linear layer is a 1x1 fp16 convolution on all the
 // NPU cores (the token's K channels as one pixel, or a block of tokens as a
 // row of pixels); each has two sets of commands over one copy of its weights,
 // one for a single token and one for a block of LoadOptions::prefill_chunk.
@@ -40,6 +40,7 @@
 #include <sstream>
 #include <thread>
 
+#include "../npu/cpu_ops.h"
 #include "cpu_kernels.h"
 #include "json.h"
 #include "ksplit.h"
@@ -65,6 +66,10 @@ using half = __fp16;
 double msSince(Clock::time_point a) { return std::chrono::duration<double, std::milli>(Clock::now() - a).count(); }
 
 [[noreturn]] void fail(const std::string& what) { throw Error(-1, "RCDL llm: " + what); }
+
+/// Floats on whole cache lines (the working buffers: 16 bytes off one, as a large std::vector
+/// starts, the Gated DeltaNet's recurrence takes 1.4 times as long on an RK3576's A72 cores).
+using LineVec = npu::cpu::Floats;
 
 // ---- worker threads --------------------------------------------------------
 
@@ -583,7 +588,7 @@ struct Model::Impl {
     // when its draft is rejected).
     const float *neg_a = nullptr, *dt_bias = nullptr, *gnorm = nullptr;
     std::vector<float> conv_wt;            // the causal convolution's taps, [tap][channel]
-    std::vector<float> conv_state[2], state[2];  // conv_state [tap][channel]: the last inputs, oldest first
+    LineVec conv_state[2], state[2];  // conv_state [tap][channel]: the last inputs, oldest first
     int cur = 0;
     // attention
     const float *q_norm = nullptr, *k_norm = nullptr;
@@ -719,8 +724,8 @@ struct Model::Impl {
   int pos = 0;
 
   // float32 scratch, a block of rows each
-  std::vector<float> h, xn, proj, mix, tmp, gu, mid, logits, q, tmp_down;
-  std::vector<float> h2;  // feedOverlap: the other block's residual stream
+  LineVec h, xn, proj, mix, tmp, gu, mid, logits, q, tmp_down;
+  LineVec h2;  // feedOverlap: the other block's residual stream
   static constexpr int kAttnSpan = 512;    // positions per attention task
   static constexpr int kAttnRows = 16;     // rows of a prompt block per attention task
   int ctx_pad = 0;                         // max_context rounded up to 16: the cache's positions
@@ -728,7 +733,7 @@ struct Model::Impl {
   /// vectors [vectors][dim] (vectors: a task's query vectors, at most kAttnRows x the group,
   /// rounded up to 4), and a key tile and a value tile in float32.
   struct AttnScratch {
-    std::vector<float> s, p, q, kt, vt;
+    LineVec s, p, q, kt, vt;
     std::vector<int> valid, jn;  // per query vector: the span's keys it sees, and that rounded up to 16
   };
   std::vector<size_t> attn_base;  // per (row, kv head): where its spans' partials start in attn_part
@@ -736,7 +741,7 @@ struct Model::Impl {
   /// Per worker, a Gated DeltaNet task's tokens: queries, keys [rows][dim], values [value head][rows][dim],
   /// outputs [rows][dim], decays and betas [value head][rows], q . k [rows].
   struct GdnScratch {
-    std::vector<float> q, k, v, o, decay, beta, qk;
+    LineVec q, k, v, o, decay, beta, qk;
   };
   std::vector<GdnScratch> gdn_ws;
 
@@ -759,14 +764,14 @@ struct Model::Impl {
   int n_attn = 0, npu_m = 0;  // attention layers (with the MTP layer's); query vectors per kv head in a block
   std::vector<std::unique_ptr<Buffer>> qbuf, sbuf, obuf;  // per kv head: queries, scores / numerators, value sums
   std::vector<int32_t> inv_s, inv_p;  // [key][dim] / [dim][key] -> the weight's place in a chunk's NPU layout
-  std::vector<float> attn_sum;        // per kv head and query vector: the numerators' sum
-  std::vector<float> attn_pmax, attn_gmax, attn_acc;  // the softmax's parts; the value sums [kv][D/8][M][8]
+  LineVec attn_sum;        // per kv head and query vector: the numerators' sum
+  LineVec attn_pmax, attn_gmax, attn_acc;  // the softmax's parts; the value sums [kv][D/8][M][8]
   std::vector<int> attn_valid;        // per query vector of a block: the keys it sees
   struct AttnTask {
     int t, kvh, j0, j1;
   };
   std::vector<AttnTask> attn_tasks;
-  std::vector<float> attn_part;  // per task and head: D partial outputs, the span's max and sum
+  LineVec attn_part;  // per task and head: D partial outputs, the span's max and sum
 
   bool capture = false;
   std::vector<std::vector<float>> cap;  // per layer: [tokens][H]
@@ -798,7 +803,7 @@ struct Model::Impl {
   };
 
   std::unique_ptr<Buffer> npuBuffer(size_t bytes) {
-    auto b = std::make_unique<Buffer>(*bdev, bytes + 64, Buffer::kCacheable, 7u);
+    auto b = std::make_unique<Buffer>(*bdev, bytes + 64, Buffer::kCacheable, npu::coreMaskOf(npu::kAllCores, *bdev));
     std::memset(b->data(), 0, b->size());
     b->syncToDevice();
     return b;
@@ -1040,6 +1045,7 @@ struct Model::Impl {
     if (info.precision != "fp16" && info.precision != "w8" && info.precision != "w4")
       fail("precision " + info.precision + " is not supported");
     w4 = info.precision == "w4";
+    if (w4 && dev.isRk3576()) fail("a w4 model runs on the RK3588 only (no int4 convolutions on the RK3576): use w8");
     w8 = info.precision == "w8" || w4;  // (w4: the embedding, head, a/b gates and MTP layer int8)
     if (info.arch == "lfm3_hybrid") {
       if (!opt.front.empty() || opt.front_layers) fail("LFM3: one board so far");
@@ -1169,7 +1175,8 @@ struct Model::Impl {
     info.speculative = mtp;
     info.sequences = opt.sequences;
 
-    if (opt.npu_core < -1 || opt.npu_core > 2) fail("npu_core: -1 (all three) or 0, 1, 2");
+    if (opt.npu_core < -1 || opt.npu_core >= dev.coreCount())
+      fail("npu_core: -1 (all of them) or 0 to " + std::to_string(dev.coreCount() - 1));
     ncore = opt.npu_core < 0 ? npu::kAllCores : opt.npu_core;
     wf = std::make_unique<WeightFile>(dir + "/weights.safetensors");
     pass[kOne].M = 1;
@@ -1480,14 +1487,15 @@ struct Model::Impl {
   // others wait in `seqs`, the current one's slot there empty; use() swaps the vectors (no
   // copy). decodeBatch() swaps each row's sequence in for the parts that read its context.
   struct SeqLayer {
-    std::vector<float> conv_state[2], state[2];
+    LineVec conv_state[2], state[2];
     int cur = 0;
     std::vector<half> kc, vc;
   };
   struct Seq {
     int pos = 0, mtp_pos = 0, rope_delta = 0;
     std::vector<int32_t> rpos, mtp_t;
-    std::vector<float> mtp_h, logits;
+    std::vector<float> mtp_h;
+    LineVec logits;
     std::vector<SeqLayer> layers;
     SeqLayer mtp;
   };
@@ -2354,10 +2362,10 @@ struct Model::Impl {
   /// encode()'s per-worker scratch: scores [vectors][keys], numerators [vectors/4][keys][4],
   /// query vectors [vectors][dim] (vectors: a kv head's group rounded up to 4).
   struct EncScratch {
-    std::vector<float> s, p, q;
+    LineVec s, p, q;
   };
   std::vector<EncScratch> enc_ws;
-  std::vector<float> enc_q, enc_proj;  // every position's queries (normed, rotated) and input projections
+  LineVec enc_q, enc_proj;  // every position's queries (normed, rotated) and input projections
   std::vector<float> last_h;           // the final norm's output after the last position fed
   // feedMixed: per position from emb_from_base, whether its row is the one given (else its token's embedding)
   const uint8_t* emb_from = nullptr;
@@ -3730,7 +3738,7 @@ struct Model::Impl {
             std::copy(s.kv.begin() + long(kv), s.kv.begin() + long(kv + size_t(n) * 16), L.vc.begin() + long(vAt(0, kvh, d)));
       } else {
         L.cur = 0;
-        for (std::vector<float>* v : {&L.conv_state[0], &L.state[0]}) {
+        for (LineVec* v : {&L.conv_state[0], &L.state[0]}) {
           std::copy(s.f.begin() + long(f), s.f.begin() + long(f + v->size()), v->begin());
           f += v->size();
         }
@@ -3777,7 +3785,6 @@ Model Model::load(const std::string& dir, const LoadOptions& options) {
   if (options.max_context < 1) fail("max_context must be positive");
   if (options.prefill_chunk < 3 || options.prefill_chunk > 512) fail("prefill_chunk must be 3..512");
   auto p = std::make_unique<Impl>(npu::Device::open());
-  if (p->dev.isRk3576()) fail("language models run on the RK3588 only (this is an RK3576)");
   p->opt = options;
   p->load(dir);
   return Model(std::move(p));

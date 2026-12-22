@@ -3,7 +3,7 @@
 // A language model on the open NPU backend. The model is a directory made by
 // `python -m rcdl.llm.convert` from a Hugging Face checkpoint (model.json,
 // weights.safetensors and the tokenizer files). Every linear layer runs on
-// the NPU, on all three cores; the recurrent and attention parts, the norms
+// the NPU, on all its cores; the recurrent and attention parts, the norms
 // and the residual stream run on the CPU in float32. The families: Qwen3.5's
 // hybrid of Gated DeltaNet and gated attention layers, dense Qwen3, and
 // LFM3's short convolution, sliding-window and global attention layers.
@@ -40,8 +40,8 @@ struct LoadOptions {
   /// Load the model's multi-token-prediction layer, when it has one, for
   /// speculative decoding (speculativeStep()): about 20 MB of weights more.
   bool speculative = true;
-  /// The NPU cores it runs on: -1 all three (each linear layer split across
-  /// them, the fastest alone), or one (0, 1, 2), leaving the others to other
+  /// The NPU cores it runs on: -1 all of them (each linear layer split across
+  /// them, the fastest alone), or one (0, 1, 2; an RK3576 has 0 and 1), leaving the others to other
   /// models. A step of the language model is about a hundred short NPU jobs:
   /// sharing a core with another model's long jobs, each waits behind them.
   int npu_core = -1;

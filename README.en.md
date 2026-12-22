@@ -40,7 +40,7 @@ an NPU layer of its own:
 - **An NPU stack of its own, under your control.** From ONNX to the board, the compiler, the quantizer, the runtime and the kernel driver are RCDL's, all open source; no librknnrt, rknn-toolkit2 or Rockchip header is needed ([overview](docs/OPEN_NPU.md)). Every model in the registry has an `.rnpu` build for it, and the whole board test suite gives the same results on it as on Rockchip's runtime; Rockchip's `.rknn` models still load.
 - **Ten lines to a result.** An `Engine` plus a task class. Detection, segmentation, pose, OCR, faces, depth, tracking — 28 vision tasks and 10 speech tasks work out of the box.
 - **The whole voice chain is on the board too.** Wake word, voice activity, speech recognition, command matching and speech synthesis use the same `Engine` + task-class model as the vision tasks. The networks run on the NPU; feature extraction, search, decoding and the text front end run on the CPU, with no third-party library.
-- **Language models on the same stack.** `rcdl.llm` has an inference engine of its own, not rkllm's, with every linear layer on the NPU's three cores ([guide](docs/LLM.md)):
+- **Language models on the same stack.** `rcdl.llm` has an inference engine of its own, not rkllm's, with every linear layer on the NPU, on all its cores ([guide](docs/LLM.md)):
   - **Chat:** Qwen3.5-0.8B and 2B, W8 within about 0.3% of float32's perplexity. The 0.8B decodes speculatively with the model's own MTP layer, losslessly, at about 38 tokens/s: 1.6× rkllm on the same board (about 2.8× under the default governors), and more accurately; with its own vision encoder (on the NPU too) it reads images. The 2B is the one for tool calls (75% of BFCL v3) and agents. Streaming, conversations and thinking.
   - **Document recognition:** PaddleOCR-VL-1.8, its vision encoder and decoder both on the NPU, gives the first token for a layout element (text, a table, a formula) after 2.2 s, where llama.cpp on the same board's CPU takes 23 to 44 s to encode the image alone. `ocr.DocParser` finds a page's elements with PP-DocLayout_plus-L, reads them in reading order and joins them as Markdown.
   - **And more:** LiquidAI's LFM3-1.7B, LFM3-VL-2B and the d1-2B decision model (optional, LFM licence); an OpenAI-compatible server and a voice assistant; one model over two boards, reading long prompts twice as fast. The converted models are on Hugging Face, ready to load.
@@ -83,7 +83,8 @@ bash Miniforge3-Linux-aarch64.sh -b -p ~/miniforge3 && ~/miniforge3/bin/conda in
 - **RCDL's NPU stack (`.rnpu`):** RK3588 / RK3588S, verified on two boards and
   two BSP kernels (6.1.118, 6.1.141); RK3576, verified on one board (kernel
   6.1.141) with 80 models, [the same `.rnpu` files](docs/OPEN_NPU.md#rk3576).
-  Language models run on the RK3588 only for now.
+  Language models run on both from the same model directories
+  ([speeds on the RK3576](docs/LLM.md#on-an-rk3576)).
 - **Rockchip's runtime (`.rknn`):** the platforms RKNPU2 supports, RK3576 and
   RK356x included. Tested mainly on RK3588 / RK3588S; on RK3576 with a few models
   (classification, detection, VAD, a vocoder) and 1080p video, on one board;

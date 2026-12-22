@@ -214,7 +214,7 @@ class Vision:
     """A model directory's vision encoder (model.json "vision")."""
 
     def __init__(self, model_dir: str, spec: dict, core: Optional[int] = None):
-        """core: the NPU core the encoder runs on (None: all three)."""
+        """core: the NPU core the encoder runs on (None: all of them)."""
         if "patches" not in spec:
             raise ValueError("this model's vision encoder is of an older, fixed-size kind: "
                              "export and attach it again (python -m rcdl.llm.vision)")
@@ -235,7 +235,7 @@ class Vision:
     def engine(self):
         if self._engine is None:
             from .. import Engine, NpuCore
-            core = {None: NpuCore.CORE_0_1_2, 0: NpuCore.CORE_0, 1: NpuCore.CORE_1, 2: NpuCore.CORE_2}[self._core]
+            core = {None: NpuCore.ALL, 0: NpuCore.CORE_0, 1: NpuCore.CORE_1, 2: NpuCore.CORE_2}[self._core]
             self._engine = Engine(self._path, core)
         return self._engine
 
@@ -370,7 +370,7 @@ class Lfm3Vision:
     text before them (the language model's positions are one-dimensional)."""
 
     def __init__(self, model_dir: str, spec: dict, core: Optional[int] = None):
-        """core: the NPU core the pieces run on (None: all three)."""
+        """core: the NPU core the pieces run on (None: all of them)."""
         self.spec = spec
         self.capacity = int(spec["patches"])
         self.min_pixels, self.max_pixels = int(spec["min_pixels"]), int(spec["max_pixels"])
@@ -392,7 +392,7 @@ class Lfm3Vision:
     def engines(self) -> list:
         if self._engines is None:
             from .. import Engine, NpuCore
-            core = {None: NpuCore.CORE_0_1_2, 0: NpuCore.CORE_0, 1: NpuCore.CORE_1, 2: NpuCore.CORE_2}[self._core]
+            core = {None: NpuCore.ALL, 0: NpuCore.CORE_0, 1: NpuCore.CORE_1, 2: NpuCore.CORE_2}[self._core]
             self._engines = [Engine(p, core) for p in self._paths]
         return self._engines
 
@@ -558,7 +558,7 @@ class PaddleOcrVision:
     it (the bigger ones load only when an image needs them)."""
 
     def __init__(self, model_dir: str, spec: dict, core: Optional[int] = None):
-        """core: the NPU core the towers run on (None: all three)."""
+        """core: the NPU core the towers run on (None: all of them)."""
         self.spec = spec
         enc = sorted(((int(e["patches"]), e["file"]) for e in spec["encoders"]), key=lambda e: e[0])
         if not enc:
@@ -580,7 +580,7 @@ class PaddleOcrVision:
         e = self._engines.get(capacity)
         if e is None:
             from .. import Engine, NpuCore
-            core = {None: NpuCore.CORE_0_1_2, 0: NpuCore.CORE_0, 1: NpuCore.CORE_1, 2: NpuCore.CORE_2}[self._core]
+            core = {None: NpuCore.ALL, 0: NpuCore.CORE_0, 1: NpuCore.CORE_1, 2: NpuCore.CORE_2}[self._core]
             e = self._engines[capacity] = Engine(dict(self._enc)[capacity], core)
         return e
 
