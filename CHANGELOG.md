@@ -4,7 +4,7 @@
 
 RCDL 的所有重要变更都记录在这里。格式遵循 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/spec/v2.0.0.html)。
 
-## [Unreleased]
+## [0.12.0] - 2026-12-21
 
 ### 新增
 - **自研 NPU 栈支持 RK3576。**RK3588 的 `.rnpu` 文件直接能用，不需要重新编译；单核、双核都可以。在一块板子上用我们编译的 80 个模型（检测、分割、OCR、人脸、语音、深度、视觉 Transformer 等）检查过：每次运行的输出都相同，双核与单核逐位相同；其中 79 个模型的 23,535 个 NPU 算子还按浮点逐个重算，误差与 RK3588 相当。YOLOv8n 单核 10.9 ms、双核 7.1 ms（librknnrt 为 12.3、9.0 ms），ResNet-18 为 3.7、2.3 ms（3.4、2.6 ms），SigLIP 为 86、67 ms。RK3588 的结果逐位不变。见 `docs/OPEN_NPU.zh.md` 的 RK3576 一节。最初的实现来自 [#6](https://github.com/ruisv/rcdl/pull/6)（感谢 Smaug175）。

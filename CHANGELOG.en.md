@@ -6,7 +6,7 @@ All notable changes to RCDL are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres
 to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.12.0] - 2026-12-21
 
 ### Added
 - **RCDL's own NPU stack runs on the RK3576.** The RK3588's `.rnpu` files work as they are, on one core or on both; nothing is compiled again. Checked on one board with the 80 models we compiled (detection, segmentation, OCR, faces, speech, depth, vision transformers and others): every run of a model gives the same output, and both cores the same as one, to the bit; 23,535 NPU operators of 79 of them were also recomputed one by one in floating point, and come as close as on the RK3588. YOLOv8n takes 10.9 ms on one core and 7.1 ms on both (librknnrt 12.3 and 9.0 ms), ResNet-18 3.7 and 2.3 ms (3.4 and 2.6 ms), SigLIP 86 and 67 ms. The RK3588's results are unchanged to the bit. See the RK3576 section of `docs/OPEN_NPU.md`. The first implementation came from [#6](https://github.com/ruisv/rcdl/pull/6) (thanks to Smaug175).
