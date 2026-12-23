@@ -85,6 +85,15 @@ def picture(f, deep=False):
     return a[:h, :w], a[rows:rows + (h + 1) // 2, :(w + 1) // 2 * 2]
 
 
+def until_none(dec):
+    """What most callers do at the end: how many pictures flush() still has."""
+    dec.feed_end_of_stream()
+    n = 0
+    while dec.flush() is not None:
+        n += 1
+    return n
+
+
 def equal(got, want):
     return len(got) == len(want) and all(np.array_equal(g[0], w[0]) and np.array_equal(g[1], w[1]) for g, w in zip(got, want))
 
@@ -207,6 +216,105 @@ def test_the_size_changes_in_the_middle(codec):
     assert dec.uses_software and equal(got, small_want)
 
 
+@pytest.mark.parametrize("codec, pix_fmt", [("av1", "yuv422p"), ("av1", "yuv444p"), ("vp9", "yuv444p")])
+def test_the_format_changes_in_the_middle_to_one_nobody_decodes(codec, pix_fmt):
+    first, want = make(codec, 320, 256)
+    lib, *opts = ENCODER[codec]
+    then = ivf_packets(run("-f", "lavfi", "-i", "testsrc2=s=320x256:r=25", "-frames:v", "10", "-pix_fmt", pix_fmt,
+                           "-strict", "-2", "-c:v", lib, *opts, "-f", "ivf", "-"))
+    dec, got = rcdl.VideoDecoder(codec=codec), []
+    with pytest.raises(RuntimeError, match="4:[24]:[24].*changed in the middle"):
+        for p in first + then:
+            until = time.monotonic() + 10
+            while not dec.feed(p):
+                f = dec.receive(5)
+                got += [picture(f)] if f is not None else []
+                assert time.monotonic() < until, "no error"
+        while (f := dec.flush()) is not None:
+            got.append(picture(f))
+    assert equal(got, want) and not dec.uses_software
+
+
+@small
+@pytest.mark.parametrize("codec", ["av1", "vp9"])
+def test_an_end_before_the_next_key_picture_is_no_damage(codec):
+    packets, want = make(codec, 48, 48)
+    dec = rcdl.VideoDecoder(codec=codec)
+    decode(dec, packets)
+    dec.reset()
+    for p in packets[3:9]:
+        assert dec.feed(p)
+    assert until_none(dec) == 0 and dec.end_of_stream and dec.frames_dropped == 0
+    dec.reset()
+    assert equal(decode(dec, packets[7:])[0], want[10:]) and dec.frames_dropped == 0
+
+
+@small
+def test_the_numbers_go_on_after_the_vpu():
+    large, small_ = make("vp9", 320, 256)[0], make("vp9", 48, 48)[0]
+    dec, numbers = rcdl.VideoDecoder(codec="vp9"), []
+    for packets in (large, small_, small_):
+        for p in packets:
+            while not dec.feed(p):
+                numbers.append(dec.receive(5))
+            numbers.append(dec.receive(5))
+            numbers = [f if f is None or isinstance(f, int) else f.index for f in numbers]
+        while (f := dec.flush()) is not None:
+            numbers.append(f.index)
+        dec.reset()
+    assert [i for i in numbers if i is not None] == list(range(60)) and dec.uses_software and dec.frames_decoded == 60
+
+
+@pytest.mark.parametrize("heap", ["cma", "system-dma32", "system"])
+def test_a_heap_that_is_missing_or_full_is_replaced(heap):
+    packets, want = make("vp8", 4096, 2176, n=12)
+    dec = rcdl.VideoDecoder(codec="vp8", pool_heap=heap)
+    free = int(open("/proc/meminfo").read().split("CmaFree:")[1].split()[0]) if heap == "cma" else 1 << 30
+    assert equal(decode(dec, packets)[0], want) and dec.uses_software
+    if free < 12 << 10 or not os.path.exists("/dev/dma_heap/" + heap):
+        assert dec.pool_heap == "system"
+    else:
+        assert dec.pool_heap in (heap, "system")
+
+
+HOLDS = """
+import sys, time, rcdl
+packets, held, i = eval(open(sys.argv[1]).read()), [], 0
+dec, until = rcdl.VideoDecoder(codec="vp9"), time.monotonic() + 4
+while time.monotonic() < until and i < len(packets):
+    i += dec.feed(packets[i])
+    f = dec.receive(5)
+    held += [f] if f is not None else []
+print("HELD", len(held))
+"""
+
+
+@small
+def test_a_caller_that_holds_too_many_is_told(tmp_path):
+    (tmp_path / "v").write_text(repr(make("vp9", 48, 48)[0]))
+    r = subprocess.run([sys.executable, "-c", HOLDS, str(tmp_path / "v")], capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0 and r.stderr.count("frames are held and extra_buffers is 4") == 1, r.stdout + r.stderr
+
+
+@pytest.mark.parametrize("codec, ext", [("av1", "obu"), ("av1", "ivf"), ("vp9", "ivf"), ("vp8", "ivf")])
+def test_decode_video_reads_whole_pictures(tmp_path, codec, ext):
+    lib, *opts = ENCODER[codec]
+    name = str(tmp_path / f"v.{ext}")
+    # (more data than one of decode_video's blocks, so pictures would be cut)
+    run("-y", "-f", "lavfi", "-i", "testsrc2=s=640x368:r=25,noise=alls=40:allf=t", "-frames:v", "20", "-pix_fmt", "yuv420p",
+        "-c:v", lib, *opts, "-b:v", "20M", name)
+    assert os.path.getsize(name) > 200000
+    raw = np.frombuffer(run("-c:v", lib, "-i", name, "-pix_fmt", "yuv420p", "-fps_mode", "passthrough", "-f", "rawvideo", "-"), np.uint8)
+    want = raw.reshape(-1, 368 * 3 // 2, 640)[:, :368]
+    got = [picture(f)[0] for f in rcdl.decode_video(name)]
+    assert len(got) == 20 == len(want) and all(np.array_equal(g, w) for g, w in zip(got, want))
+    if ext == "ivf":
+        raw_name = tmp_path / "v.vp9"
+        raw_name.write_bytes(b"\x82\x49" * 100)
+        with pytest.raises(ValueError, match="where a picture ends"):
+            list(rcdl.decode_video(str(raw_name)))
+
+
 @small
 def test_the_caller_may_hold_extra_buffers_and_keep_frames_longer_than_the_decoder():
     packets, want = make("av1", 48, 48)
@@ -244,6 +352,36 @@ def test_the_hardware_takes_the_frames():
     back = np.frombuffer(run("-f", "h264", "-i", "-", "-pix_fmt", "yuv420p", "-f", "rawvideo", "-", data=coded), np.uint8)
     back = back.reshape(-1, 368 * 3 // 2, 640)[:, :368].astype(int)
     assert len(back) == n and max(np.abs(b - w[0]).mean() for b, w in zip(back, want)) < 6
+
+
+@pytest.mark.parametrize("model", ["yolo11n_rk3588.rnpu", "yolo11n_rk3588.rknn", "yolo11n_rk3576.rknn"])
+def test_the_npu_takes_the_frames(model):
+    """VP8 larger than either chip's VPU takes, of a photo with a bus and four people."""
+    import board_models as bm
+    chip = "rk3576" if b"rk3576" in CHIP else "rk3588"
+    if model.endswith(".rknn") and chip not in model:
+        pytest.skip("a model for the other chip")
+    path = bm.require_model(model)
+    w, h, lib = 1984, 1088, ENCODER["vp8"][0]
+    ivf = run("-loop", "1", "-i", bm.require_image("bus.jpg"), "-frames:v", "6", "-vf",
+              f"scale=-2:{h},pad={w}:{h}:(ow-iw)/2:0,format=yuv420p", "-c:v", lib, "-deadline", "realtime",
+              "-b:v", "20M", "-f", "ivf", "-")
+    dec, n = rcdl.VideoDecoder(codec="vp8"), 0
+    pipe = rcdl.Engine(path).detector()
+    for p in ivf_packets(ivf):
+        assert dec.feed(p)
+        f = dec.receive(100)
+        assert dec.uses_software and f.format == "nv12"
+        got = pipe.process_frame(f)
+        y, uv = picture(f)  # the same samples from ordinary memory
+        ref = pipe.process(np.concatenate([y, uv]).copy(), w, h, "nv12")
+        names = sorted(rcdl.coco_class_name(d.class_id) for d in got)
+        assert names == ["bus"] + ["person"] * 4 == sorted(rcdl.coco_class_name(d.class_id) for d in ref)
+        for a, b in zip(sorted(got, key=lambda d: d.x1), sorted(ref, key=lambda d: d.x1)):
+            assert abs(a.score - b.score) < 0.02 and max(abs(a.x1 - b.x1), abs(a.y1 - b.y1), abs(a.x2 - b.x2), abs(a.y2 - b.y2)) < 2
+        n += 1
+        f.release()
+    assert n == 6
 
 
 @small

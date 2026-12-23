@@ -4,9 +4,11 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
 #include <cstring>
 #include <deque>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <vector>
 
@@ -14,6 +16,7 @@
 #include "rcdl/core/status.h"
 
 #include "frame_copies.h"
+#include "stream_start.h"
 
 #if RCDL_HAVE_FFMPEG
 extern "C" {
@@ -55,6 +58,7 @@ namespace {
 using Clock = std::chrono::steady_clock;
 
 constexpr std::size_t kReady = 2;  // pictures that wait for receive()
+constexpr auto kSayAfter = std::chrono::seconds(2);  // no room for so long: tell why
 
 const AVCodec* findDecoder(VideoCodec codec) {
   // By name: FFmpeg's own "av1" only drives hardware, and there may be decoders for this VPU too.
@@ -87,6 +91,11 @@ struct SoftDecoder::Impl {
   AVFrame* picture = nullptr;
   FrameCopies pool;
   std::vector<std::uint16_t> row_;
+  KeyPictureSearch key_search;
+  bool key_fed = false;  // before a key picture there is nothing to decode, and nothing is damaged
+
+  std::optional<Clock::time_point> waiting;  // (the thread that feeds) since when it has had no room
+  bool said = false;                         // because of the caller's frames, and that was reported
 
   mutable std::mutex mu_;
   std::condition_variable ready_cv;
@@ -98,7 +107,8 @@ struct SoftDecoder::Impl {
   std::deque<Picture> ready;
   int width = 0, height = 0, hor_stride = 0, ver_stride = 0;
   bool eos_fed = false, eos_seen = false, any_fed = false, any_out = false;
-  std::uint64_t frames = 0;
+  std::uint64_t frames = 0, first_index = 0;
+  DmaBuf::Heap heap = DmaBuf::Heap::System;
   std::atomic<std::uint64_t> dropped{0};
   // Pictures that wait or that the caller holds. Shared: a frame may be let go after the decoder.
   std::shared_ptr<std::atomic<int>> out = std::make_shared<std::atomic<int>>(0);
@@ -111,6 +121,34 @@ struct SoftDecoder::Impl {
 
   bool room() const {
     return ready.size() < kReady && out->load() < int(kReady) + std::max(1, cfg.extra_buffers);
+  }
+
+  // It is no error, the caller may only be slow. But one that never lets go waits for ever.
+  void sayWaiting() {
+    const int held = out->load() - int(ready.size());
+    if (!ready.empty() || said) {
+      waiting.reset();
+      return;
+    }
+    const auto now = Clock::now();
+    if (!waiting) waiting = now;
+    if (now - *waiting < kSayAfter) return;
+    said = true;
+    std::fprintf(stderr, "RCDL VideoDecoder: no free frame buffer: %d frames are held and extra_buffers is %d. "
+                 "Release frames, or set extra_buffers to as many as you keep.\n", held, cfg.extra_buffers);
+  }
+
+  std::shared_ptr<DmaBuf> buffer(std::size_t bytes) {
+    try {
+      return pool.get(bytes, heap);
+    } catch (const Error&) {
+      if (heap == DmaBuf::Heap::System) throw;
+    }
+    // As for the VPU's frames: without that heap, the ordinary one.
+    auto b = pool.get(bytes, DmaBuf::Heap::System);
+    std::lock_guard<std::mutex> lock(mu_);
+    heap = DmaBuf::Heap::System;
+    return b;
   }
 
   // One packet, or null for the end of the stream. Everything it gives is ready afterwards.
@@ -148,7 +186,7 @@ struct SoftDecoder::Impl {
     const int pixels = alignUp(w, 64), rows = alignUp(h, 16);
     const int stride = deep ? pixels / 4 * 5 : pixels;
     const std::size_t luma = std::size_t(stride) * std::size_t(rows);
-    std::shared_ptr<DmaBuf> buf = pool.get(luma + luma / 2, cfg.pool_heap);
+    std::shared_ptr<DmaBuf> buf = buffer(luma + luma / 2);
 
     auto* y = static_cast<std::uint8_t*>(buf->data());
     std::uint8_t* uv = y + luma;
@@ -220,9 +258,11 @@ struct SoftDecoder::Impl {
   }
 };
 
-SoftDecoder::SoftDecoder(const VideoDecConfig& cfg) : impl_(std::make_unique<Impl>()) {
+SoftDecoder::SoftDecoder(const VideoDecConfig& cfg, std::uint64_t first_index) : impl_(std::make_unique<Impl>()) {
   Impl& s = *impl_;
   s.cfg = cfg;
+  s.first_index = first_index;
+  s.heap = cfg.pool_heap;
   const AVCodec* codec = findDecoder(cfg.codec);
   if (codec == nullptr) throw Error(-1, std::string("VideoDecoder: no software decoder for ") + codecName(cfg.codec));
   s.ctx = avcodec_alloc_context3(codec);
@@ -248,11 +288,15 @@ bool SoftDecoder::feed(const std::uint8_t* data, std::size_t size, std::uint64_t
       std::lock_guard<std::mutex> lock(s.mu_);
       if (s.eos_fed) return true;  // after the end, until reset(): of no use to anyone
       if (s.room()) break;
+      s.sayWaiting();
     }
     if (Clock::now() >= deadline) return false;
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
   }
   std::lock_guard<std::mutex> dec(s.dec_mu_);
+  s.waiting.reset();
+  if (!s.key_fed && !s.key_search.found(s.cfg.codec, data, size)) return true;
+  s.key_fed = true;
   const int ret = av_new_packet(s.packet, int(size));
   if (ret < 0) throw Error(ret, "VideoDecoder: no memory for a packet");
   std::memcpy(s.packet->data, data, size);
@@ -287,7 +331,7 @@ bool SoftDecoder::receive(VideoFrame& out, int timeout_ms) {
   Impl::Picture p = std::move(s.ready.front());
   s.ready.pop_front();
   s.any_out = true;
-  const std::uint64_t index = s.frames++;
+  const std::uint64_t index = s.first_index + s.frames++;
   lock.unlock();
   out = VideoFrame::adopt(std::move(p.buf), p.view, p.pts, index);
   return true;
@@ -310,6 +354,7 @@ void SoftDecoder::reset() {
   Impl& s = *impl_;
   std::lock_guard<std::mutex> dec(s.dec_mu_);
   avcodec_flush_buffers(s.ctx);
+  s.key_fed = false;
   std::lock_guard<std::mutex> lock(s.mu_);
   s.ready.clear();
   s.eos_fed = s.eos_seen = s.any_fed = s.any_out = false;
@@ -320,6 +365,7 @@ int SoftDecoder::height() const { std::lock_guard<std::mutex> lock(impl_->mu_); 
 int SoftDecoder::horStride() const { std::lock_guard<std::mutex> lock(impl_->mu_); return impl_->hor_stride; }
 int SoftDecoder::verStride() const { std::lock_guard<std::mutex> lock(impl_->mu_); return impl_->ver_stride; }
 bool SoftDecoder::ended() const { std::lock_guard<std::mutex> lock(impl_->mu_); return impl_->eos_seen; }
+DmaBuf::Heap SoftDecoder::poolHeap() const { std::lock_guard<std::mutex> lock(impl_->mu_); return impl_->heap; }
 std::uint64_t SoftDecoder::frames() const { std::lock_guard<std::mutex> lock(impl_->mu_); return impl_->frames; }
 std::uint64_t SoftDecoder::dropped() const { return impl_->dropped; }
 
@@ -327,7 +373,7 @@ std::uint64_t SoftDecoder::dropped() const { return impl_->dropped; }
 
 std::string softDecoderName(VideoCodec) { return ""; }
 struct SoftDecoder::Impl {};
-SoftDecoder::SoftDecoder(const VideoDecConfig&) { throw Error(-1, "VideoDecoder: built without FFmpeg"); }
+SoftDecoder::SoftDecoder(const VideoDecConfig&, std::uint64_t) { throw Error(-1, "VideoDecoder: built without FFmpeg"); }
 SoftDecoder::~SoftDecoder() = default;
 bool SoftDecoder::feed(const std::uint8_t*, std::size_t, std::uint64_t, int) { return false; }
 bool SoftDecoder::receive(VideoFrame&, int) { return false; }
@@ -338,6 +384,7 @@ int SoftDecoder::height() const { return 0; }
 int SoftDecoder::horStride() const { return 0; }
 int SoftDecoder::verStride() const { return 0; }
 bool SoftDecoder::ended() const { return true; }
+DmaBuf::Heap SoftDecoder::poolHeap() const { return DmaBuf::Heap::System; }
 std::uint64_t SoftDecoder::frames() const { return 0; }
 std::uint64_t SoftDecoder::dropped() const { return 0; }
 

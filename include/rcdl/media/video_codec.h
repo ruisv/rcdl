@@ -51,8 +51,8 @@ struct VideoDecConfig {
   /// one RGA consumes without an extra pass; NV21/YUV420P are converted by MPP.
   PixelFormat format = PixelFormat::NV12;
   /// Let MPP's parser split the fed bytes into access units, so `feed()` accepts
-  /// arbitrary chunks of an elementary stream. With this off the caller must
-  /// feed exactly one access unit per call.
+  /// arbitrary chunks of an H.264 or H.265 stream. With this off, and with VP8,
+  /// VP9 and AV1 always, the caller must feed exactly one access unit per call.
   bool split_parse = true;
   /// Decode frames into dma-bufs RCDL allocated (an MPP *external* buffer
   /// group), rather than MPP's internal pool.
@@ -126,8 +126,8 @@ class VideoDecoder {
   VideoDecoder(const VideoDecoder&) = delete;
   VideoDecoder& operator=(const VideoDecoder&) = delete;
 
-  /// Queue compressed bytes. With `split_parse` these may be any chunk of the
-  /// elementary stream; without it, exactly one access unit. Blocks up to
+  /// Queue compressed bytes. With `split_parse` these may be any chunk of an H.264 or H.265
+  /// stream; without it, and for VP8, VP9 and AV1, exactly one access unit. Blocks up to
   /// `timeout_ms` when the decoder's input queue is full and returns false if it
   /// stays full — that is back-pressure, not an error: drain frames and retry.
   bool feed(const std::uint8_t* data, std::size_t size, std::uint64_t pts_us = 0,

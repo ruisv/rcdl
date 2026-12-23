@@ -1240,6 +1240,38 @@ def detect_faces(detector: FaceDetector, img, fmt: str = "bgr888"):
 _CONTAINERS = {"mp4", "m4v", "mov", "mkv", "webm", "ts", "m2ts", "mts", "flv", "avi", "3gp"}
 
 
+def _ivf_pictures(data: bytes):
+    """The whole pictures of an IVF file."""
+    at = int.from_bytes(data[6:8], "little")
+    while at + 12 <= len(data):
+        n = int.from_bytes(data[at:at + 4], "little")
+        yield data[at + 12:at + 12 + n]
+        at += 12 + n
+
+
+def _obu_pictures(data: bytes):
+    """The temporal units of a raw AV1 stream (.obu): each begins with a temporal delimiter."""
+    at = start = 0
+    while at < len(data):
+        head, begin = data[at], at
+        at += 2 if head & 4 else 1
+        size = shift = 0
+        while head & 2 and at < len(data):
+            size |= (data[at] & 0x7F) << shift
+            shift += 7
+            at += 1
+            if not data[at - 1] & 0x80:
+                break
+        if head & 0x81 or not head & 2 or shift > 56 or at + size > len(data):
+            raise ValueError(f"not a raw AV1 stream with sizes (at byte {begin}); put it into an .ivf or .mkv file")
+        at += size
+        if head >> 3 & 15 == 2 and begin > start:
+            yield data[start:begin]
+            start = begin
+    if len(data) > start:
+        yield data[start:]
+
+
 def decode_video(path: str, codec: str | None = None, max_frames: int | None = None,
                  chunk_bytes: int = 1 << 16, **kwargs):
     """Iterate decoded frames of a video: an elementary stream file (.h264, .h265, .mjpeg ...),
@@ -1251,7 +1283,9 @@ def decode_video(path: str, codec: str | None = None, max_frames: int | None = N
     ``frame.to_numpy()``, or hand ``frame`` straight to
     ``DetectionPipeline.process_frame`` for the zero-copy path.
 
-    ``codec`` (elementary streams) defaults to a guess from the file extension.
+    ``codec`` (elementary streams) defaults to a guess from the file extension. VP8, VP9 and AV1 have
+    no mark between pictures that the decoder could split them at: they are read from ``.ivf``, and
+    AV1 also from a raw ``.obu`` file.
     """
     import os
 
@@ -1270,15 +1304,28 @@ def decode_video(path: str, codec: str | None = None, max_frames: int | None = N
         ext = os.path.splitext(path)[1].lower().lstrip(".")
         codec = {"264": "h264", "h264": "h264", "avc": "h264",
                  "265": "h265", "h265": "h265", "hevc": "h265",
-                 "vp9": "vp9", "av1": "av1", "ivf": "av1", "mjpeg": "mjpeg", "mjpg": "mjpeg"}.get(ext, "h264")
+                 "vp8": "vp8", "vp9": "vp9", "av1": "av1", "obu": "av1", "ivf": "ivf",
+                 "mjpeg": "mjpeg", "mjpg": "mjpeg"}.get(ext, "h264")
 
-    dec = VideoDecoder(codec=codec, **kwargs)
-    n = 0
     with open(path, "rb") as fh:
-        while True:
-            chunk = fh.read(chunk_bytes)
-            if not chunk:
-                break
+        head = fh.read(12)
+        fh.seek(0)
+        if codec in ("vp8", "vp9", "av1", "ivf"):
+            if head[:4] == b"DKIF":
+                held = {b"VP80": "vp8", b"VP90": "vp9", b"AV01": "av1"}.get(head[8:12])
+                if held is None or codec not in ("ivf", held):
+                    raise ValueError(f"{path}: an IVF file with {head[8:12]!r}, not " +
+                                     ("VP8, VP9 or AV1" if codec == "ivf" else codec))
+                codec, chunks = held, _ivf_pictures(fh.read())
+            elif codec == "av1":
+                chunks = _obu_pictures(fh.read())
+            else:
+                raise ValueError(f"{path}: no IVF file, and in a raw {codec} stream nothing says where a picture ends")
+        else:
+            chunks = iter(lambda: fh.read(chunk_bytes), b"")
+        dec = VideoDecoder(codec=codec, **kwargs)
+        n = 0
+        for chunk in chunks:
             while not dec.feed(chunk):
                 f = dec.receive(5)
                 if f is not None:

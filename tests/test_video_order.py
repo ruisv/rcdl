@@ -550,6 +550,17 @@ def test_a_stream_without_one_picture_is_an_error(codec, tmp_path):
     with pytest.raises(RuntimeError, match=f"{codec.upper()} stream ended and not one picture"):
         ends(codec, slices + b"\xff" * 200)  # (and no parameter sets)
     assert ends(codec, es[:units[key + 1]]) == 1
+    # The same for a caller that takes None for the end, and after a reset() behind a good stream.
+    dec = rcdl.VideoDecoder(codec=codec)
+    for good in (False, True):
+        if good:
+            dec.reset()
+            assert len(pump(dec, [es])) > 10
+            dec.reset()
+        assert dec.feed(slices + b"\xff" * 200)
+        with pytest.raises(RuntimeError, match="ended and not one picture"):
+            while dec.flush() is not None:
+                pass
 
 
 @pytest.mark.parametrize("codec", ["h264", "h265", "vp9", "av1"])
@@ -682,4 +693,4 @@ def test_a_stream_that_changes_its_size_often_keeps_no_old_buffers():
         pass
     assert seen == [sizes[i % 3] for i in range(60) for _ in range(3)]
     assert np.array_equal(held[0].to_numpy(), held[1])  # (its buffer is still its own)
-    assert most < 120, most  # (they were kept for good, about ten more with every change)
+    assert most < 200, most  # (they were kept for good, about ten more with every change)

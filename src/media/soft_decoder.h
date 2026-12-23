@@ -7,6 +7,7 @@
 #include <memory>
 #include <string>
 
+#include "rcdl/core/dma_buf.h"
 #include "rcdl/media/video_codec.h"
 #include "rcdl/media/video_frame.h"
 
@@ -21,7 +22,8 @@ std::string softDecoderName(VideoCodec codec);
 /// One thread may feed while another receives.
 class SoftDecoder {
  public:
-  explicit SoftDecoder(const VideoDecConfig& cfg);
+  /// `first_index`: the number of its first picture (VideoFrame::index()).
+  SoftDecoder(const VideoDecConfig& cfg, std::uint64_t first_index);
   ~SoftDecoder();
 
   bool feed(const std::uint8_t* data, std::size_t size, std::uint64_t pts_us, int timeout_ms);
@@ -34,6 +36,7 @@ class SoftDecoder {
   int horStride() const;
   int verStride() const;
   bool ended() const;
+  DmaBuf::Heap poolHeap() const;  ///< where the frames come from: the configuration's, or System without it
   std::uint64_t frames() const;
   std::uint64_t dropped() const;
 

@@ -208,8 +208,9 @@ key frames: on (the default), the first picture comes at once; off, the decoder
 waits there too, for as many pictures as the stream may reorder, which puts
 even a stream in order whose first pictures are shown before its key frame.
 
-`feed()` takes chunks of any size, cut anywhere. A picture is known to be
-complete once the start of the next one has been fed; if you have whole access
+`feed()` takes chunks of H.264, H.265 and MJPEG of any size, cut anywhere; of
+VP8, VP9 and AV1 it takes one whole access unit at a time, as a container or an
+IVF file has them. An H.264 or H.265 picture is known to be complete once the start of the next one has been fed; if you have whole access
 units and want each picture without waiting for the next, use
 `split_parse=False`. `pts_us` belongs to the pictures that begin in the chunk.
 
@@ -220,22 +221,29 @@ needs, `receive()` raises an error. A stream without B-pictures keeps the
 buffers it started with; if you hold several of its frames and decode a file as
 fast as it goes, a larger `buffer_count` makes that much faster.
 
-**What the VPU cannot decode is decoded in software**, by FFmpeg's libavcodec
-on one CPU core:
+**Which streams are decoded, and by what:**
 
 | Stream | RK3588 | RK3576 |
 |---|---|---|
-| VP8 | above 1920 wide or 8160 blocks of 16x16 | all |
-| VP9 | below 64 pixels in width or height | |
-| AV1 | up to 64 pixels in width or height | |
-| AV1, monochrome with 8 or 10 bits | all | all |
+| H.264 and H.265, 4:2:0 with 8 or 10 bits | VPU | VPU |
+| MJPEG | VPU | VPU |
+| VP8 | VPU; **software** above 1920 wide or 8160 blocks of 16x16 | **software** |
+| VP9, 4:2:0 with 8 or 10 bits | VPU; **software** below 64 pixels in width or height | VPU |
+| AV1, 4:2:0 with 8 or 10 bits | VPU; **software** up to 64 pixels in width or height | VPU |
+| AV1, monochrome with 8 or 10 bits | **software** | **software** |
+| VP9 and AV1 in 4:2:2, 4:4:0, 4:4:4 or with 12 bits | refused by `feed()` | refused by `feed()` |
 
+H.264 and H.265 in other formats are not looked at beforehand: 4:4:4 and
+12 bits are not supported, and some 4:2:2 streams come out in a layout that has
+no name here (`format` is `"unknown"`), which RCDL cannot process further. Other
+chips have not been checked.
+
+**Software** means FFmpeg's libavcodec, on one CPU core.
 The choice is made at the first key picture. One line on stderr then says so,
 with the reason, and `uses_software` is true (`MediaReader` has it too). The
 frames are of the same kind: dma-bufs that RGA, the NPU and the encoder take,
 in NV12, or in the VPU's packed layout for 10 bits; a monochrome picture gets
-neutral chroma. Give `feed()` one whole access unit at a time, as `MediaReader`
-does. Only `format="nv12"` is possible. `software_fallback=False` forbids it;
+neutral chroma. Only `format="nv12"` is possible. `software_fallback=False` forbids it;
 such a stream is then an error, as it is in a build without FFmpeg or without a
 decoder for it (AV1 needs libdav1d or libaom in libavcodec; the conda packages
 have them). On an RK3588, VP8 at 3840x2160 ran at about 43 pictures a second
@@ -243,13 +251,14 @@ and monochrome AV1 at 1920x1080 at about 100 (77 with 10 bits), each on one
 core; a stream with more data is slower.
 
 A stream that changes in the middle to one the VPU cannot decode gives all its
-pictures up to there and then an error from `receive()` or `flush()`: a new
-decoder takes over from that key picture, or the same one after `reset()`. A
-stream that began in software stays there.
+pictures up to there and then an error from `receive()` or `flush()`: if
+software can decode it, a new decoder takes over from that key picture, or the
+same one after `reset()`. A stream that began in software stays there.
 
 Any other format the chip cannot decode is an error that names it: from the
 constructor for a codec it lacks, from `feed()` for AV1 and VP9 that are not
-4:2:0 with 8 or 10 bits. A stream that had a key
+4:2:0 with 8 or 10 bits (from `receive()` or `flush()` when the stream only
+changes to that later). A stream that had a key
 picture and ends without giving one picture is an error too, from `flush()`,
 `receive()` or `MediaReader`.
 
