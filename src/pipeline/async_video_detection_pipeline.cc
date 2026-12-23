@@ -31,7 +31,7 @@ constexpr int kFeedSliceMs = 20;
 /// has stopped producing frames without ever signalling end of stream. Each
 /// attempt carries VideoDecoder::flush's own wait, so this is seconds of silence
 /// rather than a spin.
-constexpr int kMaxEmptyFlushes = 20;
+constexpr int kMaxEmptyFlushes = 3;  // (each waits two seconds and more)
 
 /// Size the decoder's pool against what this pipeline holds at once: the frames
 /// parked in the queue, the one the drain thread is receiving into, and the one

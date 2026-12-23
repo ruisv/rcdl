@@ -59,6 +59,7 @@ using Clock = std::chrono::steady_clock;
 
 constexpr std::size_t kReady = 2;  // pictures that wait for receive()
 constexpr auto kSayAfter = std::chrono::seconds(2);  // no room for so long: tell why
+constexpr auto kAskedLately = std::chrono::milliseconds(500);
 
 const AVCodec* findDecoder(VideoCodec codec) {
   // By name: FFmpeg's own "av1" only drives hardware, and there may be decoders for this VPU too.
@@ -94,10 +95,10 @@ struct SoftDecoder::Impl {
   KeyPictureSearch key_search;
   bool key_fed = false;  // before a key picture there is nothing to decode, and nothing is damaged
 
-  std::optional<Clock::time_point> waiting;  // (the thread that feeds) since when it has had no room
-  bool said = false;                         // because of the caller's frames, and that was reported
-
   mutable std::mutex mu_;
+  std::optional<Clock::time_point> waiting;  // since when feed() has had no room
+  Clock::time_point asked{};                 // when it was last called without room
+  bool said = false;                         // it was because of the caller's frames, and that was reported
   std::condition_variable ready_cv;
   struct Picture {
     std::shared_ptr<DmaBuf> buf;
@@ -131,7 +132,8 @@ struct SoftDecoder::Impl {
       return;
     }
     const auto now = Clock::now();
-    if (!waiting) waiting = now;
+    if (!waiting || now - asked > kAskedLately) waiting = now;  // (nobody waited in between)
+    asked = now;
     if (now - *waiting < kSayAfter) return;
     said = true;
     std::fprintf(stderr, "RCDL VideoDecoder: no free frame buffer: %d frames are held and extra_buffers is %d. "
@@ -287,14 +289,16 @@ bool SoftDecoder::feed(const std::uint8_t* data, std::size_t size, std::uint64_t
     {
       std::lock_guard<std::mutex> lock(s.mu_);
       if (s.eos_fed) return true;  // after the end, until reset(): of no use to anyone
-      if (s.room()) break;
+      if (s.room()) {
+        s.waiting.reset();
+        break;
+      }
       s.sayWaiting();
     }
     if (Clock::now() >= deadline) return false;
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
   }
   std::lock_guard<std::mutex> dec(s.dec_mu_);
-  s.waiting.reset();
   if (!s.key_fed && !s.key_search.found(s.cfg.codec, data, size)) return true;
   s.key_fed = true;
   const int ret = av_new_packet(s.packet, int(size));
@@ -357,6 +361,7 @@ void SoftDecoder::reset() {
   s.key_fed = false;
   std::lock_guard<std::mutex> lock(s.mu_);
   s.ready.clear();
+  s.waiting.reset();
   s.eos_fed = s.eos_seen = s.any_fed = s.any_out = false;
 }
 

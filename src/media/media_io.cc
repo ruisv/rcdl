@@ -183,7 +183,7 @@ struct MediaReader::Impl {
   bool need_key = true;   // after opening: skip to the first key frame (a live stream joins mid-GOP)
   int skipped = 0;        // (packets skipped waiting for it)
   bool need_ps = true;    // and put the parameter sets in front of it if it has none
-  bool source_done = false, eos_fed = false;
+  bool source_done = false;
   std::vector<std::uint8_t> au;
   std::int64_t au_pts = -1;
   bool have_au = false;
@@ -448,10 +448,7 @@ bool MediaReader::read(VideoFrame& out) {
       continue;
     }
     if (s.source_done) {
-      if (!s.eos_fed) {
-        s.dec->feedEndOfStream();
-        s.eos_fed = true;
-      }
+      s.dec->feedEndOfStream();  // (once; again only while the decoder's input is full)
       if (s.dec->receive(out, 20)) {
         ++s.n_frames;
         return true;

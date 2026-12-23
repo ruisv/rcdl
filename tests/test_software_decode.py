@@ -277,6 +277,19 @@ def test_a_heap_that_is_missing_or_full_is_replaced(heap):
         assert dec.pool_heap in (heap, "system")
 
 
+HOLDS_NOT_LONG = """
+import sys, time, rcdl
+packets = eval(open(sys.argv[1]).read())
+d, held = rcdl.VideoDecoder(codec="vp9"), []
+def fill(seconds):  # feeds without room for so long
+    i, t = 0, None
+    while t is None or time.monotonic() - t < seconds:
+        if d.feed(packets[i % len(packets)], timeout_ms=20): i += 1
+        elif (p := d.receive(0)) is not None: held.append(p)
+        elif t is None: t = time.monotonic()
+fill(0.1); time.sleep(2.2); fill(0.1)      # away for a while
+fill(1.2); d.reset(); fill(1.2)            # another stream
+"""
 HOLDS = """
 import sys, time, rcdl
 packets, held, i = eval(open(sys.argv[1]).read()), [], 0
@@ -296,6 +309,14 @@ def test_a_caller_that_holds_too_many_is_told(tmp_path):
     assert r.returncode == 0 and r.stderr.count("frames are held and extra_buffers is 4") == 1, r.stdout + r.stderr
 
 
+@small
+def test_a_caller_that_only_came_back_late_is_not_told(tmp_path):
+    code = HOLDS_NOT_LONG
+    (tmp_path / "v").write_text(repr(make("vp9", 48, 48)[0]))
+    r = subprocess.run([sys.executable, "-c", code, str(tmp_path / "v")], capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0 and "frames are held" not in r.stderr, r.stdout + r.stderr
+
+
 @pytest.mark.parametrize("codec, ext", [("av1", "obu"), ("av1", "ivf"), ("vp9", "ivf"), ("vp8", "ivf")])
 def test_decode_video_reads_whole_pictures(tmp_path, codec, ext):
     lib, *opts = ENCODER[codec]
@@ -308,7 +329,16 @@ def test_decode_video_reads_whole_pictures(tmp_path, codec, ext):
     want = raw.reshape(-1, 368 * 3 // 2, 640)[:, :368]
     got = [picture(f)[0] for f in rcdl.decode_video(name)]
     assert len(got) == 20 == len(want) and all(np.array_equal(g, w) for g, w in zip(got, want))
+    data = open(name, "rb").read()
+    cut = str(tmp_path / f"cut.{ext}")
+    open(cut, "wb").write(data[:len(data) * 2 // 3])
+    with pytest.warns(RuntimeWarning, match="cut off"):
+        got = [picture(f)[0] for f in rcdl.decode_video(cut)]
+    assert 8 <= len(got) < 20 and all(np.array_equal(g, w) for g, w in zip(got, want))
     if ext == "ivf":
+        n = 32 + 12 + int.from_bytes(data[32:36], "little")  # (an empty picture after the first)
+        open(cut, "wb").write(data[:n] + bytes(12) + data[n:])
+        assert len([picture(f) for f in rcdl.decode_video(cut)]) == 20
         raw_name = tmp_path / "v.vp9"
         raw_name.write_bytes(b"\x82\x49" * 100)
         with pytest.raises(ValueError, match="where a picture ends"):

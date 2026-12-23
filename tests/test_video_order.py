@@ -696,43 +696,112 @@ def test_a_stream_that_changes_its_size_often_keeps_no_old_buffers():
     assert most < 200, most  # (they were kept for good, about ten more with every change)
 
 
-SLOW_VPU = r"""
+SHIM = r"""
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <stdarg.h>
 #include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
-/* Every job of the VPU 0.4 s late, as when another program's jobs hang in the unit. */
+/* RCDL_TEST_SLOW=vpu:MS, every call to the VPU late, as when another program's jobs hang in the unit;
+   heap:MS, every frame buffer slow to get; noend, MPP does not report the end of a stream. */
+static const char* want(const char* what) {
+  const char* v = getenv("RCDL_TEST_SLOW");
+  return v && !strncmp(v, what, strlen(what)) ? v + strlen(what) : NULL;
+}
 int ioctl(int fd, unsigned long req, ...) {
   static int (*real)(int, unsigned long, void*);
   va_list ap; va_start(ap, req); void* arg = va_arg(ap, void*); va_end(ap);
   if (!real) real = (int (*)(int, unsigned long, void*))dlsym(RTLD_NEXT, "ioctl");
-  if (((req >> 8) & 0xff) == 'v' && getenv("RCDL_TEST_SLOW")) usleep(400000);
+  const char kind = (req >> 8) & 0xff;
+  const char* ms = kind == 'v' ? want("vpu:") : kind == 'H' && (req & 0xff) == 0 ? want("heap:") : NULL;
+  if (ms) usleep(atoi(ms) * 1000);
   return real(fd, req, arg);
 }
+unsigned mpp_frame_get_eos(void* frame) {
+  static unsigned (*real)(void*);
+  if (!real) real = (unsigned (*)(void*))dlsym(dlopen("librockchip_mpp.so.1", RTLD_NOW | RTLD_NOLOAD), "mpp_frame_get_eos");
+  return want("noend") ? 0 : real(frame);
+}
 """
-SLOW_END = """
-import os, sys, rcdl
-d = rcdl.VideoDecoder(codec="h264")
-os.environ["RCDL_TEST_SLOW"] = "1"
-d.feed(sys.stdin.buffer.read())
-n = 0
+
+
+def shimmed(tmp_path, slow, code, bframes=0, frames=6, codec="h264"):
+    """What `code` printed on stdout and stderr, with RCDL_TEST_SLOW=slow. `aus`: the stream's access units."""
+    cc = shutil.which("cc") or shutil.which("gcc")
+    if cc is None or FFMPEG is None:
+        pytest.skip("needs a C compiler and the ffmpeg program")
+    (tmp_path / "slow.c").write_text(SHIM)
+    subprocess.run([cc, "-shared", "-fPIC", "-o", tmp_path / "slow.so", tmp_path / "slow.c", "-ldl"], check=True)
+    params = f"bframes={bframes}:" + ("sliced-threads=0:aud=1" if codec == "h264" else "aud=1:log-level=error")
+    es = run("-f", "lavfi", "-i", "testsrc2=s=320x192:r=25", "-frames:v", str(frames), "-pix_fmt", "yuv420p", "-c:v",
+             LIB[codec], f"-{LIB[codec][3:]}-params", params, "-f", "h264" if codec == "h264" else "hevc", "-")
+    (tmp_path / "v.h264").write_bytes(es)
+    head = ("import os, sys, time, rcdl\nes = open(sys.argv[1], 'rb').read(); "
+            f"A = {AUD[codec]}\n"
+            "aus = [A + a for a in es.split(A)[1:]]\ndef slow(): os.environ['RCDL_TEST_SLOW'] = sys.argv[2]\n")
+    r = subprocess.run([sys.executable, "-c", head + code, str(tmp_path / "v.h264"), slow], capture_output=True, text=True,
+                       timeout=60, env=dict(os.environ, LD_PRELOAD=str(tmp_path / "slow.so")))
+    assert r.returncode == 0, r.stderr[-800:]
+    return r.stdout.split(), r.stderr
+
+
+COUNT = """
+n, t = 0, time.monotonic()
 while (p := d.flush()) is not None:
     n += 1; p.release()
-print(n)
+print(n, time.monotonic() - t, d.end_of_stream)
 """
 
 
 def test_flush_waits_for_a_busy_vpu(tmp_path):
     """None from flush() is the end, not a pause: the pictures of a VPU that others keep busy were lost."""
-    cc = shutil.which("cc") or shutil.which("gcc")
-    if cc is None or FFMPEG is None:
-        pytest.skip("needs a C compiler and the ffmpeg program")
-    (tmp_path / "slow.c").write_text(SLOW_VPU)
-    subprocess.run([cc, "-shared", "-fPIC", "-o", tmp_path / "slow.so", tmp_path / "slow.c", "-ldl"], check=True)
-    es = run("-f", "lavfi", "-i", "testsrc2=s=320x192:r=25", "-frames:v", "6", "-pix_fmt", "yuv420p", "-c:v", "libx264",
-             "-x264-params", "bframes=0:sliced-threads=0", "-f", "h264", "-")
-    r = subprocess.run([sys.executable, "-c", SLOW_END], input=es, capture_output=True, timeout=60,
-                       env=dict(os.environ, LD_PRELOAD=str(tmp_path / "slow.so")))
-    assert r.returncode == 0, r.stderr.decode()[-800:]
-    assert int(r.stdout) == 6
+    out, err = shimmed(tmp_path, "vpu:400", "d = rcdl.VideoDecoder(codec='h264'); slow(); d.feed(es)" + COUNT)
+    assert out[0] == "6" and out[2] == "True" and "did not report" not in err
+
+
+def test_flush_waits_while_the_buffers_are_made(tmp_path):
+    out, _ = shimmed(tmp_path, "heap:120", "d = rcdl.VideoDecoder(codec='h264'); slow(); d.feed(es)" + COUNT)
+    assert out[0] == "6" and out[2] == "True"
+
+
+def test_flush_feeds_the_end_when_the_input_is_full(tmp_path):
+    """The bytes kept back from the last chunk go in first, and then there is no room for the end."""
+    out, _ = shimmed(tmp_path, "vpu:400", """
+d = rcdl.VideoDecoder(codec="h265"); slow(); k = 0
+aus[1:] = [a[4:] for a in aus[1:]]
+for a in aus:  # (every chunk has the next one's start code)
+    if not d.feed(a + b"\\0\\0\\0\\1", timeout_ms=100): break
+    k += 1
+print(k)
+""" + COUNT, frames=30, codec="h265")
+    assert 0 < int(out[0]) < 30 and out[1] == out[0] and out[3] == "True", out
+
+
+@pytest.mark.parametrize("bframes", [0, 3])
+def test_an_end_that_mpp_does_not_report_is_found(tmp_path, bframes):
+    """Two seconds of silence after the last input: for flush(), and for a reader, which has no limit of its own."""
+    out, err = shimmed(tmp_path, "noend", "slow(); d = rcdl.VideoDecoder(codec='h264'); d.feed(es)" + COUNT, bframes, 20)
+    assert out[0] == "20" and out[2] == "True" and 1.9 < float(out[1]) < 4, out
+    assert err.count("did not report the end") == 1
+    if FFMPEG_IN_RCDL:
+        out, err = shimmed(tmp_path, "noend", "slow(); t = time.monotonic()\n"
+                           "print(sum(1 for _ in rcdl.MediaReader(sys.argv[1])), time.monotonic() - t)", bframes, 20)
+        assert out[0] == "20" and float(out[1]) < 6 and err.count("did not report the end") == 1
+
+
+def test_receive_keeps_its_time_when_the_vpu_is_busy(tmp_path):
+    """Only flush() waits longer: receive() is back in its own time, before the end was fed and after it."""
+    out, _ = shimmed(tmp_path, "vpu:400", """
+d = rcdl.VideoDecoder(codec="h264"); slow(); d.feed(es)
+def longest(n):
+    t = []
+    for _ in range(n):
+        t0 = time.monotonic(); p = d.receive(50); t.append(time.monotonic() - t0)
+        if p is not None: p.release()
+    return max(t)
+before = longest(10)
+d.feed_end_of_stream()
+print(before, longest(10))
+""")
+    assert max(map(float, out)) < 0.2, out

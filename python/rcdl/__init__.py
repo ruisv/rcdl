@@ -1240,16 +1240,25 @@ def detect_faces(detector: FaceDetector, img, fmt: str = "bgr888"):
 _CONTAINERS = {"mp4", "m4v", "mov", "mkv", "webm", "ts", "m2ts", "mts", "flv", "avi", "3gp"}
 
 
-def _ivf_pictures(data: bytes):
-    """The whole pictures of an IVF file."""
-    at = int.from_bytes(data[6:8], "little")
-    while at + 12 <= len(data):
-        n = int.from_bytes(data[at:at + 4], "little")
-        yield data[at + 12:at + 12 + n]
-        at += 12 + n
+def _cut(what: str):
+    import warnings
+
+    warnings.warn(f"{what}: the file is cut off or damaged there, and the video ends", RuntimeWarning, stacklevel=3)
 
 
-def _obu_pictures(data: bytes):
+def _ivf_pictures(fh):
+    """The whole pictures of an IVF file, read one at a time."""
+    fh.seek(int.from_bytes(fh.read(8)[6:8], "little"))
+    while head := fh.read(12):
+        n = int.from_bytes(head[:4], "little")
+        data = fh.read(n) if len(head) == 12 else b""
+        if len(head) < 12 or len(data) < n:
+            return _cut(f"{fh.name}, picture at byte {fh.tell() - len(head) - len(data)}")
+        if n:
+            yield data
+
+
+def _obu_pictures(data: bytes, name: str = ""):
     """The temporal units of a raw AV1 stream (.obu): each begins with a temporal delimiter."""
     at = start = 0
     while at < len(data):
@@ -1263,6 +1272,8 @@ def _obu_pictures(data: bytes):
             if not data[at - 1] & 0x80:
                 break
         if head & 0x81 or not head & 2 or shift > 56 or at + size > len(data):
+            if start > 0:  # (pictures came before)
+                return _cut(f"{name}, byte {begin}")
             raise ValueError(f"not a raw AV1 stream with sizes (at byte {begin}); put it into an .ivf or .mkv file")
         at += size
         if head >> 3 & 15 == 2 and begin > start:
@@ -1316,9 +1327,9 @@ def decode_video(path: str, codec: str | None = None, max_frames: int | None = N
                 if held is None or codec not in ("ivf", held):
                     raise ValueError(f"{path}: an IVF file with {head[8:12]!r}, not " +
                                      ("VP8, VP9 or AV1" if codec == "ivf" else codec))
-                codec, chunks = held, _ivf_pictures(fh.read())
+                codec, chunks = held, _ivf_pictures(fh)
             elif codec == "av1":
-                chunks = _obu_pictures(fh.read())
+                chunks = _obu_pictures(fh.read(), path)
             else:
                 raise ValueError(f"{path}: no IVF file, and in a raw {codec} stream nothing says where a picture ends")
         else:

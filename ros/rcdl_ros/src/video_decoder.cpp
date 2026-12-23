@@ -10,6 +10,7 @@
 //
 // Parameters:
 //   max_held (int, 4)  frame_id (string, "": the incoming header's)  autostart (bool, true)
+#include <chrono>
 #include <mutex>
 
 #include "node.hpp"
@@ -92,14 +93,18 @@ class VideoDecoder : public ManagedNode {
   }
   // The stream is over (the node stops, another format comes): the pictures the decoder still
   // holds, for their order or because their end was not seen yet, go out too. Takes a few
-  // milliseconds; 1.5 s at the very most, with a decoder that gives nothing any more.
+  // milliseconds; about 2 s when another program keeps the VPU busy or the decoder gives nothing
+  // any more (it then ends by itself).
   void finish() {
     if (!dec_ || !pub_) return;
     try {
-      dec_->feedEndOfStream();
       std_msgs::msg::Header hd;
       hd.stamp = now();
-      for (int i = 0; i < 50 && !dec_->endOfStream(); ++i) drain(hd, 20);
+      const auto give_up = std::chrono::steady_clock::now() + std::chrono::milliseconds(2300);
+      do {
+        dec_->feedEndOfStream();  // (once; again only while the decoder's input is full)
+        drain(hd, 20);
+      } while (!dec_->endOfStream() && std::chrono::steady_clock::now() < give_up);
       dec_->reset();  // (ready for a stream from its start; the frames out of it stay valid)
     } catch (const std::exception& e) {
       RCLCPP_ERROR(get_logger(), "%s", e.what());
