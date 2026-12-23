@@ -991,6 +991,103 @@ def test_a_decoder_that_is_deactivated_gives_its_last_pictures(tmp_path):
     assert got[:8] == [4, 3, 5, 2, 8, 7, 9, 6], m[0]
 
 
+# The decoder's pool gets no further buffer while the file exists.
+NO_BUFFER = r"""
+#include <dlfcn.h>
+#include <stdlib.h>
+#include <unistd.h>
+int mpp_buffer_import_with_tag(void *g, void *i, void **b, const char *t, const char *c) {
+  static int (*next)(void *, void *, void **, const char *, const char *);
+  if (!next) *(void **)&next = dlsym(dlopen("librockchip_mpp.so.1", RTLD_LAZY), "mpp_buffer_import_with_tag");
+  const char *stop = getenv("NO_BUFFER_FILE");
+  return stop && !access(stop, F_OK) ? -1 : next(g, i, b, t, c);
+}
+"""
+
+BROKEN_END = r"""
+import os, sys, time, rclpy
+from lifecycle_msgs.msg import Transition
+from lifecycle_msgs.srv import ChangeState
+from rclpy.node import Node
+from rclpy.qos import QoSProfile, ReliabilityPolicy
+from sensor_msgs.msg import CompressedImage
+from rcdl_ros.frames import FrameSubscriber
+data, aud, stop = open(sys.argv[1], "rb").read(), bytes([0, 0, 0, 1, 9]), sys.argv[2]
+at = [i for i in range(len(data)) if data.startswith(aud, i)] + [len(data)]
+rclpy.init()
+n = Node("broken_end_check")
+got = []
+def on_frame(f):
+    with f:
+        got.append(f.header.stamp.sec)
+sub = FrameSubscriber(n, "decoded", on_frame, depth=50)
+pub = n.create_publisher(CompressedImage, "image/compressed_video", QoSProfile(depth=60, reliability=ReliabilityPolicy.RELIABLE))
+def spin(secs):
+    t = time.monotonic()
+    while time.monotonic() - t < secs:
+        rclpy.spin_once(n, timeout_sec=0.01)
+def ready():
+    t = time.monotonic()
+    while (pub.get_subscription_count() < 1 or n.count_publishers("decoded/rcdl") < 1) and time.monotonic() - t < 20:
+        spin(0.1)
+    spin(1)
+def send(count, gap):
+    for i in range(count):
+        m = CompressedImage(format="h264", data=data[at[i]:at[i + 1]])
+        m.header.stamp.sec = i + 1
+        pub.publish(m)
+        spin(gap)
+client = n.create_client(ChangeState, "video_decoder/change_state")
+assert client.wait_for_service(timeout_sec=10)
+def change(what):
+    done = client.call_async(ChangeState.Request(transition=Transition(id=what)))
+    rclpy.spin_until_future_complete(n, done, timeout_sec=20)
+    return done.result() is not None and done.result().success
+ready()
+send(28, 0.001)  # (faster than the pool grows)
+open(stop, "w").close()  # no new buffer from now on
+off = change(Transition.TRANSITION_DEACTIVATE)
+os.unlink(stop)
+on = change(Transition.TRANSITION_ACTIVATE)
+got.clear()
+ready()
+send(len(at) - 1, 0.04)
+spin(1)
+print("AGAIN", off, on, len(got))
+"""
+
+
+@needs_assets
+def test_a_decoder_that_fails_at_the_end_works_again(tmp_path):
+    """The last pictures need a buffer and there is no memory for one: the node must not stay at its end."""
+    es = str(tmp_path / "refs.h264")
+    try:
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=640x368:r=25", "-frames:v", "40",
+                        "-pix_fmt", "yuv420p", "-c:v", "libx264", "-preset", "veryfast", "-x264-params",
+                        "aud=1:ref=16:level=51:bframes=3:keyint=250:scenecut=0", es], check=True, capture_output=True, timeout=60)
+    except (OSError, subprocess.SubprocessError) as e:
+        pytest.skip(f"no ffmpeg program with libx264: {e}")
+    (tmp_path / "no_buffer.c").write_text(NO_BUFFER)
+    lib, stop = str(tmp_path / "no_buffer.so"), str(tmp_path / "stop")
+    try:
+        subprocess.run(["gcc", "-shared", "-fPIC", "-o", lib, str(tmp_path / "no_buffer.c"), "-ldl"], check=True, timeout=60)
+    except (OSError, subprocess.SubprocessError) as e:
+        pytest.skip(f"no C compiler: {e}")
+    with tempfile.TemporaryFile("w+") as log:
+        dec = _start(["env", f"LD_PRELOAD={lib}", f"NO_BUFFER_FILE={stop}", "ros2", "run", "rcdl_ros", "video_decoder",
+                      "--ros-args", "-r", "image:=decoded", "-r", "image/rcdl:=decoded/rcdl"], log)
+        try:
+            out = subprocess.run([sys.executable, "-c", BROKEN_END, es, stop], capture_output=True, text=True, timeout=90)
+        finally:
+            _stop(dec)
+            log.seek(0)
+            text = log.read()
+    m = re.search(r"AGAIN (\w+) (\w+) (\d+)", out.stdout)
+    assert m, out.stdout + out.stderr[-2000:] + text[-2000:]
+    assert "frame buffers" in text, "the end went well, so this shows nothing: " + text[-1500:]
+    assert m[1] == m[2] == "True" and int(m[3]) >= 25, m[0] + text[-1500:]
+
+
 GALLERY = r"""
 import sys, time, rclpy
 from rclpy.node import Node

@@ -262,7 +262,11 @@ off for files).
 
 **Release frames promptly.** Every frame you hold is one buffer the decoder
 cannot reuse; holding more than `VideoDecConfig::extra_buffers` can stall
-decoding. `VideoFrame` is move-only
+decoding. The pool grows by what the stream itself needs, up to 26 buffers;
+`VideoDecConfig::buffer_count` is only where it starts. A stream that cannot be
+decoded throws: a codec the chip lacks in the constructor, an AV1 format other
+than 4:2:0 with 8 or 10 bits in `feed()`, one that gave no picture at all at its
+end. `VideoFrame` is move-only
 and returns its buffer in the destructor — let it go out of scope, or
 `reset()` it.
 

@@ -65,7 +65,7 @@ struct VideoDecConfig {
   bool external_buffers = true;
   /// Frames in the pool at the start. 0 => a few, plus extra_buffers. A stream that needs more
   /// (up to 16 reference pictures, and those waiting for their place in display order) gets more
-  /// while it is decoded.
+  /// while it is decoded, also when it only runs slowly for want of them.
   int buffer_count = 0;
   /// How many decoded frames a consumer may hold at once. Holding more can stall the decoder:
   /// the pool grows for the stream's sake, not for frames that are not let go (except after the end of the stream).

@@ -325,7 +325,8 @@ def frame_buffers(frame):
 @pytest.mark.parametrize("hold", [0, 4])
 def test_ordinary_streams_keep_their_buffers(codec, kind, hold):
     """Fed as fast as the decoder takes it, with as many frames held as were asked for. The pool
-    starts with one more than those: too few when pictures wait for others, so there it may grow a little."""
+    starts with one more than those: enough without B-pictures. With them some wait for their turn or are
+    kept for reference, and the pool grows by as many as that takes, and no further."""
     es, want = make(codec, kind)
     dec = rcdl.VideoDecoder(codec=codec, extra_buffers=4)
     held, first, n = [], None, 0
@@ -351,7 +352,9 @@ def test_ordinary_streams_keep_their_buffers(codec, kind, hold):
             break
         last = frame_buffers(f)
         take(f)
-    assert n == 5 * len(want) and len(last) - len(first) <= (4 if kind == "b" else 0)
+    more = len(last) - len(first)  # (a number: a failed test would keep its frames, and the next one count them)
+    held.clear()
+    assert n == 5 * len(want) and more <= (6 + hold if kind == "b" else 0)
 
 
 @pytest.mark.parametrize("codec,kind", [("h264", "b"), ("h265", "b"), ("h264", "16-refs")])
@@ -403,3 +406,101 @@ def test_a_full_pool_is_no_error_while_pictures_come():
     while dec.flush() is not None:
         n += 1
     assert n == len(want)
+
+
+@pytest.mark.parametrize("codec", ["h264", "h265", "vp8", "vp9", "av1"])
+def test_a_format_the_chip_lacks_is_named(codec):
+    chip = open("/proc/device-tree/compatible", "rb").read()
+    if codec == "vp8" and b"rk3576" in chip:
+        with pytest.raises(RuntimeError, match="RK3576's VPU does not decode VP8"):
+            rcdl.VideoDecoder(codec=codec)
+    elif b"rk3576" in chip or b"rk3588" in chip:
+        rcdl.VideoDecoder(codec=codec)
+    else:
+        pytest.skip("neither an RK3588 nor an RK3576")
+
+
+def av1_encoder():
+    out = subprocess.run([FFMPEG, "-hide_banner", "-encoders"], capture_output=True, text=True).stdout
+    if "libaom-av1" not in out:
+        pytest.skip("this ffmpeg has no libaom")
+
+
+@pytest.mark.parametrize("pix_fmt, name", [("gray", "4:0:0"), ("gray10le", "4:0:0"), ("yuv444p", "4:4:4"),
+                                           ("yuv422p10le", "4:2:2"), ("yuv420p12le", "12 bit"),
+                                           ("yuv420p", ""), ("yuv420p10le", "")])
+def test_an_av1_format_that_mpp_refuses_is_named(tmp_path, pix_fmt, name):
+    """MPP gives no picture and no error for these. (The decoder names what it finds in the sequence header.)"""
+    av1_encoder()
+    obu, mkv = str(tmp_path / "v.obu"), str(tmp_path / "v.mkv")
+    run("-y", "-f", "lavfi", "-i", "testsrc2=s=640x368:r=30", "-frames:v", "3", "-pix_fmt", pix_fmt, "-strict", "-2",
+        "-c:v", "libaom-av1", "-cpu-used", "8", mkv)
+    run("-y", "-i", mkv, "-c", "copy", obu)
+    es = open(obu, "rb").read()
+    if name:
+        with pytest.raises(RuntimeError, match=f"AV1 stream is .*{name}.* cannot be decoded on the RK"):
+            rcdl.VideoDecoder(codec="av1").feed(es)
+        with pytest.raises(RuntimeError, match=f"AV1 stream is .*{name}"):
+            list(rcdl.MediaReader(mkv))
+    else:
+        assert rcdl.VideoDecoder(codec="av1").feed(es)
+        assert len(list(rcdl.MediaReader(mkv))) == 3
+
+
+def ends(codec, data):
+    dec, n = rcdl.VideoDecoder(codec=codec), 0
+    if data:
+        while not dec.feed(data):
+            n += dec.receive(5) is not None
+    dec.feed_end_of_stream()
+    until = time.monotonic() + 10
+    while not dec.end_of_stream:
+        assert time.monotonic() < until, "the end never comes"
+        n += dec.flush() is not None
+    return n
+
+
+@pytest.mark.parametrize("codec", ["h264", "h265"])
+def test_a_stream_without_one_picture_is_an_error(codec, tmp_path):
+    es, _ = make(codec, "p")
+    # The first picture's data, all of it overwritten behind the slice header's first bytes; nothing else.
+    units = [i for i in range(len(es) - 4) if es[i:i + 3] == b"\0\0\1"] + [len(es)]
+    key = next(k for k, i in enumerate(units) if (es[i + 3] & 31 == 5 if codec == "h264" else 16 <= es[i + 3] >> 1 & 63 <= 21))
+    slices = es[units[key]:units[key] + 5]
+    with pytest.raises(RuntimeError, match=f"{codec.upper()} stream ended and not one picture"):
+        ends(codec, slices + b"\xff" * 200)  # (and no parameter sets)
+    assert ends(codec, es[:units[key + 1]]) == 1
+
+
+@pytest.mark.parametrize("codec", ["h264", "h265", "vp9", "av1"])
+def test_an_end_with_nothing_to_give_is_none(codec):
+    """No input at all; and an end before the first key picture, as when a live stream is left early."""
+    assert ends(codec, b"") == 0
+    assert ends(codec, b"\x55" * 300) == 0
+    if codec in ("h264", "h265"):
+        es, _ = make(codec, "p")
+        units = [i for i in range(len(es) - 4) if es[i:i + 3] == b"\0\0\1"]
+        later = next(i for i in units[8:] if (es[i + 3] & 31 == 1 if codec == "h264" else es[i + 3] >> 1 & 63 <= 9))
+        sets = next(i for i in units if i > later and (es[i + 3] & 31 == 7 if codec == "h264" else es[i + 3] >> 1 & 63 == 32))
+        assert ends(codec, es[later:sets]) == 0
+
+
+HOLDS = """
+import sys, time, rcdl
+dec, es, held = rcdl.VideoDecoder(codec="h264"), open(sys.argv[1], "rb").read(), []
+until, at = time.monotonic() + 4, 0
+while time.monotonic() < until and at < len(es):
+    at += 4096 if dec.feed(es[at:at + 4096]) else 0
+    f = dec.receive(5)
+    if f is not None:
+        held.append(f)
+print("HELD", len(held))
+"""
+
+
+def test_a_caller_that_holds_too_many_is_told(tmp_path):
+    es, _ = make("h264", "p")
+    (tmp_path / "v.h264").write_bytes(es * 3)
+    r = subprocess.run([sys.executable, "-c", HOLDS, str(tmp_path / "v.h264")], capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0 and "HELD 5" in r.stdout, r.stdout + r.stderr
+    assert r.stderr.count("5 frames are held and extra_buffers is 4") == 1, r.stderr

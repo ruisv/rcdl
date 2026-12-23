@@ -214,8 +214,17 @@ units and want each picture without waiting for the next, use
 `split_parse=False`. `pts_us` belongs to the pictures that begin in the chunk.
 
 The decoder starts with a few buffers and adds more when the stream needs them,
-up to 26 beside the `extra_buffers`, which is how many frames you may hold at
-once. If there is no memory for one it needs, `receive()` raises an error.
+to go on at all or to go on at full speed: up to 26 beside the `extra_buffers`,
+which is how many frames you may hold at once. If there is no memory for one it
+needs, `receive()` raises an error. A stream without B-pictures keeps the
+buffers it started with; if you hold several of its frames and decode a file as
+fast as it goes, a larger `buffer_count` makes that much faster.
+
+Not every chip decodes every codec (the RK3576 has no VP8): the constructor
+then raises an error that names both. AV1 has to be 4:2:0 with 8 or 10 bits;
+`feed()` raises an error that names any other format. A stream that had a key
+picture and ends without giving one picture is an error too, from `flush()`,
+`receive()` or `MediaReader`.
 
 `VideoEncoder`'s `studio_range` and `matrix` say what its input's YUV is, and
 are written into the stream (the VUI), so the encoded video reads back as it

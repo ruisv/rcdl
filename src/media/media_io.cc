@@ -266,7 +266,7 @@ struct MediaReader::Impl {
     VideoCodec codec;
     if (!toCodec(par->codec_id, &codec))
       throw Error(-1, "MediaReader: " + redact(url) + ": its video is " + avcodec_get_name(par->codec_id) +
-                          "; the VPU decodes H.264, H.265, VP8, VP9, AV1 and MJPEG");
+                          "; RCDL decodes H.264, H.265, VP8, VP9, AV1 and MJPEG, each where the chip has it");
     info.url = redact(url);
     info.container = fmt->iformat != nullptr && fmt->iformat->name != nullptr ? fmt->iformat->name : "";
     info.codec = codec;
