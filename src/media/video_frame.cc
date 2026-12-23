@@ -118,6 +118,16 @@ VideoFrame VideoFrame::adopt(void* mpp_frame, const ImageView& view, std::uint64
 #endif
 }
 
+VideoFrame VideoFrame::adopt(std::shared_ptr<DmaBuf> buf, const ImageView& view, std::uint64_t pts_us,
+                             std::uint64_t index) {
+  VideoFrame f;
+  f.copy_ = std::move(buf);
+  f.view_ = view;
+  f.pts_us_ = pts_us;
+  f.index_ = index;
+  return f;
+}
+
 const std::uint8_t* VideoFrame::beginCpuRead() {
 #if RCDL_HAVE_MPP
   RCDL_REQUIRE(valid(), "VideoFrame::beginCpuRead on an empty frame");

@@ -75,6 +75,19 @@ class VideoDecoder : public ManagedNode {
       drain(m.header);
     } catch (const std::exception& e) {
       RCLCPP_ERROR_THROTTLE(get_logger(), *get_clock(), 5000, "%s", e.what());
+      restart(m);
+    }
+  }
+  // A stream that changes to a size only software can decode ends the decoder it began with. The
+  // packet at hand is the key picture of the new part: the decoder goes on from it.
+  void restart(const sensor_msgs::msg::CompressedImage& m) {
+    if (!dec_ || !dec_->endOfStream()) return;
+    try {
+      dec_->reset();
+      dec_->feed(m.data.data(), m.data.size(), std::uint64_t(rclcpp::Time(m.header.stamp).nanoseconds() / 1000), 20);
+      drain(m.header);
+    } catch (const std::exception& e) {
+      RCLCPP_ERROR_THROTTLE(get_logger(), *get_clock(), 5000, "%s", e.what());
     }
   }
   // The stream is over (the node stops, another format comes): the pictures the decoder still

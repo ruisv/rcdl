@@ -78,6 +78,9 @@ class VideoFrame {
   /// `copies`: where makeWritable() takes its buffers; null when nothing else reads the frame's.
   static VideoFrame adopt(void* mpp_frame, const ImageView& view, std::uint64_t pts_us,
                           std::uint64_t index, std::shared_ptr<detail::FrameCopies> copies = nullptr);
+  /// The same for a picture that software wrote into a dma-buf of ours.
+  static VideoFrame adopt(std::shared_ptr<DmaBuf> buf, const ImageView& view, std::uint64_t pts_us,
+                          std::uint64_t index);
 
  private:
   void* handle_ = nullptr;  ///< MppFrame, owned; null once the pixels are in copy_

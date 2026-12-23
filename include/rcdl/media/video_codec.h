@@ -88,6 +88,12 @@ struct VideoDecConfig {
   /// for as many pictures as the stream may reorder, at the start and at every key frame:
   /// one or two when the stream says how many, else up to the size of its reference buffer.
   std::optional<bool> fast_first_frame;
+  /// Decode in software (FFmpeg's libavcodec, on the CPU) what the VPU cannot: monochrome AV1; on
+  /// the RK3588 VP9 below 64 pixels in width or height, AV1 up to 64, and VP8 above 1920 wide or
+  /// 8160 blocks of 16x16; on the RK3576 all VP8. Chosen at the first key picture, with one line on
+  /// stderr; the frames are the same kind (NV12, or the VPU's packed 10 bit) in dma-bufs. Off, or
+  /// in a build without FFmpeg or without a decoder for it, such a stream is an error.
+  bool software_fallback = true;
   /// What a frame's YUV is taken as when the stream itself says nothing (no colour
   /// description in an H.264 / H.265 VUI): each part left kAuto is the consumer's default,
   /// studio-swing BT.601, except for MJPEG, which is full-range BT.601 (JFIF). What the stream
@@ -159,6 +165,9 @@ class VideoDecoder {
   int widthStride() const noexcept;
   int heightStride() const noexcept;
   VideoCodec codec() const noexcept;
+  /// Is this stream decoded in software (VideoDecConfig::software_fallback)? Known once its first
+  /// key picture has been fed.
+  bool usesSoftware() const noexcept;
   std::uint64_t framesDecoded() const noexcept;
   /// Pictures not handed out because the decoder marked them as damaged: their data was broken, or
   /// a picture they refer to is missing. Counted over reset() like framesDecoded(); may be read

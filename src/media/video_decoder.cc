@@ -27,6 +27,7 @@
 #include "../core/soc.h"
 #include "frame_copies.h"
 #include "mpp_common.h"
+#include "soft_decoder.h"
 #include "stream_start.h"
 
 namespace rcdl {
@@ -171,7 +172,8 @@ const char* chipName() noexcept {
 //        groups and frees the dma-bufs.
 //     3. A mid-stream resolution change cannot free the old buffers, because
 //        the caller may still be holding frames from them. The old pool is
-//        moved to `retired_` and released in ~Impl instead.
+//        moved to `retired_` and released as soon as none of its buffers is
+//        with the caller or with MPP (releaseRetired), at the latest in ~Impl.
 //
 // THREADING: `mu_` guards only the small shared state (resolution, eos flags,
 // frame counter, which pool is current). It is never held across a call into
@@ -287,6 +289,7 @@ struct VideoDecoder::Impl {
   std::unique_ptr<FramePool> pool_;
   std::atomic<MppBufferGroup> external_group_{nullptr};  // pool_'s, if it is ours: for the thread that feeds
   std::vector<std::unique_ptr<FramePool>> retired_;
+  std::optional<MppBufferType> external_type_;  // the one that worked last
   std::shared_ptr<detail::FrameCopies> copies_ = std::make_shared<detail::FrameCopies>();
   std::atomic<bool> refused_{false};              // MPP would take no input the last time
   std::atomic<bool> short_{false};                // and had no free buffer after a wait for it
@@ -333,6 +336,13 @@ struct VideoDecoder::Impl {
   std::vector<std::uint8_t> joined_;  // (kept for its storage)
   std::uint64_t tail_pts_ = 0;
 
+  // What the VPU cannot decode (VideoDecConfig::software_fallback). Set by the thread that feeds, at
+  // the first key picture, and then for good.
+  std::unique_ptr<detail::SoftDecoder> soft_owner_;
+  std::atomic<detail::SoftDecoder*> soft{nullptr};
+  std::string turned_;                 // (mu_) why the stream cannot go on, once its pictures are out
+  std::atomic<bool> turning_{false};
+
   std::unique_ptr<MjpegStream> mjpeg;  // MJPEG goes this way, not through the MPP context below
 
   explicit Impl(const VideoDecConfig& c) : cfg(c) {
@@ -342,7 +352,8 @@ struct VideoDecoder::Impl {
     }
     const MppCodingType coding = mpp::codingType(cfg.codec);
     // (MPP's own check lets VP8 pass on the RK3576, which has no decoder for it)
-    const bool lacks = cfg.codec == VideoCodec::VP8 && std::string(chipName()) == "RK3576";
+    const bool lacks = cfg.codec == VideoCodec::VP8 && detail::soc() == detail::Soc::Rk3576;
+    if (lacks && softwareAllowed()) return;  // (no MPP context then: feed() makes the software decoder)
     if (lacks || mpp_check_support_format(MPP_CTX_DEC, coding) != MPP_OK) {
       throw Error(-1, std::string("VideoDecoder: ") + chipName() + "'s VPU does not decode " + codecName(cfg.codec));
     }
@@ -420,6 +431,21 @@ struct VideoDecoder::Impl {
     }
     releasePool(pool_.get());
     for (auto& p : retired_) releasePool(p.get());
+  }
+
+  // Frees the pools of earlier picture sizes that nobody has a buffer of any more. A stream may
+  // change its size with every picture (VP9 with spatial layers, some video calls), so they must
+  // not wait for the end. Called by the thread that receives, which also makes the pools.
+  void releaseRetired() {
+    for (auto it = retired_.begin(); it != retired_.end();) {
+      FramePool* p = it->get();
+      if (p->external && p->group != nullptr && mpp_buffer_group_unused(p->group) >= p->count) {
+        releasePool(p);
+        it = retired_.erase(it);
+      } else {
+        ++it;
+      }
+    }
   }
 
   static void releasePool(FramePool* p) noexcept {
@@ -503,6 +529,16 @@ struct VideoDecoder::Impl {
 
   // One chunk of the caller's. False: nothing was taken, and the same chunk may come again.
   bool feedChunk(const std::uint8_t* data, std::size_t size, std::uint64_t pts_us, int timeout_ms) {
+    if (cfg.codec == VideoCodec::VP8 || cfg.codec == VideoCodec::VP9 || cfg.codec == VideoCodec::AV1) {
+      if (soft.load() == nullptr && !turning_) chooseDecoder(data, size);
+      if (detail::SoftDecoder* s = soft.load()) return s->feed(data, size, pts_us, timeout_ms);
+      if (turning_) {  // receive() says why, after the last picture
+        feedEos();
+        std::this_thread::sleep_for(std::chrono::milliseconds(timeout_ms));
+        return false;
+      }
+      if (ctx == nullptr) return true;  // no key picture yet, so nothing that could be decoded
+    }
     if (!key_fed_) lookAtStart(data, size);
     if (!cfg.split_parse || cfg.codec != VideoCodec::H265)
       return putPacket(data, size, pts_us, /*eos=*/false, timeout_ms);
@@ -583,14 +619,55 @@ struct VideoDecoder::Impl {
     return true;
   }
 
+  bool softwareAllowed() const { return cfg.software_fallback && !detail::softDecoderName(cfg.codec).empty(); }
+
+  // At a key picture: is it one that the VPU cannot decode?
+  void chooseDecoder(const std::uint8_t* data, std::size_t size) {
+    const detail::SoftwareCase c = detail::softwareCase(cfg.codec, detail::soc(), data, size);
+    if (!c) return;
+    const std::string cannot = "VideoDecoder: this stream is " + c.stream + ", which cannot be decoded on " +
+                               chipName() + ": " + c.reason;
+    if (key_fed_) {
+      // The stream has changed. What the VPU has of it comes out first, then the error.
+      std::lock_guard<std::mutex> lock(mu_);
+      turned_ = cannot + ". It changed in the middle; a new VideoDecoder can decode it from here on in software";
+      turning_ = true;
+      return;
+    }
+    if (!softwareAllowed()) {
+      throw Error(-1, cannot + (cfg.software_fallback ? ", and this build has no software decoder for it"
+                                                      : "; software_fallback, which could, is off"));
+    }
+    if (cfg.format != PixelFormat::NV12) {
+      throw Error(-1, cannot + ". Software can, but gives NV12 only: ask for NV12, or set software_fallback to "
+                               "false to do without such streams");
+    }
+    soft_owner_ = std::make_unique<detail::SoftDecoder>(cfg);
+    std::fprintf(stderr, "RCDL VideoDecoder: %s is decoded in software (%s): %s\n", c.stream.c_str(),
+                 detail::softDecoderName(cfg.codec).c_str(), c.reason.c_str());
+    soft = soft_owner_.get();
+  }
+
+  // Throws if the stream has turned into one the VPU cannot decode.
+  void checkTurned() {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!turned_.empty()) throw Error(-1, turned_);
+  }
+
   // MPP drops the pictures of a format it does not take without a word to the caller.
   void lookAtStart(const std::uint8_t* data, std::size_t size) {
-    if (cfg.codec == VideoCodec::AV1) {
-      std::size_t n = 0;
-      const std::uint8_t* header = detail::av1SequenceHeader(data, size, &n);
-      const std::string format = header != nullptr ? detail::av1RefusedFormat(header, n) : "";
+    if (cfg.codec == VideoCodec::AV1 || cfg.codec == VideoCodec::VP9) {
+      std::string format;
+      if (cfg.codec == VideoCodec::VP9) {
+        const detail::Vp9Start v = detail::vp9Start(data, size);
+        if (v.key) format = v.refused;
+      } else {
+        std::size_t n = 0;
+        const std::uint8_t* header = detail::av1SequenceHeader(data, size, &n);
+        if (header != nullptr) format = detail::av1Start(header, n).refused;
+      }
       if (!format.empty()) {
-        throw Error(-1, "VideoDecoder: this AV1 stream is " + format + ", which cannot be decoded on " +
+        throw Error(-1, std::string("VideoDecoder: this ") + codecName(cfg.codec) + " stream is " + format + ", which cannot be decoded on " +
                     chipName() + "; 4:2:0 with 8 or 10 bit can");
       }
     }
@@ -622,6 +699,7 @@ struct VideoDecoder::Impl {
 
   // At the end of the stream. (Without a key picture, or without any input, there was nothing to give.)
   void checkGaveAny() {
+    checkTurned();
     if (frames > 0 || !key_fed_) return;
     throw Error(-1, std::string("VideoDecoder: the ") + codecName(cfg.codec) + " stream ended and not one picture " +
                 "came out: it is damaged, or of a format or size that " + chipName() + "'s VPU does not decode");
@@ -632,7 +710,9 @@ struct VideoDecoder::Impl {
       std::lock_guard<std::mutex> lock(mu_);
       if (eos_fed) return;  // idempotent: a second EOS packet confuses the parser
       eos_fed = true;
+      if (ctx == nullptr) eos_seen = true;
     }
+    if (ctx == nullptr) return;
     // Losing the marker means flush() never terminates, so give it a real
     // budget rather than the caller's usual 20 ms.
     if (!putTail() || !putPacket(nullptr, 0, 0, /*eos=*/true, kEosFeedWaitMs)) {
@@ -714,8 +794,8 @@ struct VideoDecoder::Impl {
     // The `slot_bytes`/`count` test only means anything for a pool WE sized, so
     // an internal pool (either by config or because the external path fell back
     // on this board) qualifies on geometry alone. Leaving it out was retiring
-    // one whole MppBufferGroup per seek into `retired_`, which is not released
-    // until ~Impl — unbounded growth in exactly the long-running case.
+    // one whole MppBufferGroup per seek into `retired_`, and an internal one is
+    // not released until ~Impl — unbounded growth in exactly the long-running case.
     const bool pool_fits = pool_ && (!pool_->external ||
                                      (pool_->slot_bytes >= bytes && pool_->count >= count));
     if (same_geometry && pool_fits) {
@@ -725,8 +805,8 @@ struct VideoDecoder::Impl {
       return;
     }
     // The geometry really changed. The old buffers cannot be freed here — the
-    // caller may still be holding frames backed by them — so the whole pool is
-    // retired and released in ~Impl, after mpp_destroy().
+    // caller may still be holding frames backed by them, and MPP pictures it
+    // refers to — so the whole pool is retired; releaseRetired() frees it.
     external_group_ = nullptr;
     if (pool_) retired_.push_back(std::move(pool_));
 
@@ -735,9 +815,9 @@ struct VideoDecoder::Impl {
       // Start from the type that worked last time — on a re-negotiation there is
       // no point rediscovering that this board rejects ION.
       const MppBufferType first =
-          retired_.empty() || !retired_.back()->external ? kBufferTypes[0]
-                                                         : retired_.back()->type;
+          external_type_ ? *external_type_ : kBufferTypes[0];
       ext = buildExternalPool(first, count, bytes);
+      if (ext) external_type_ = pool_->type;
     }
     if (!ext) buildInternalPool();
 
@@ -988,9 +1068,14 @@ struct VideoDecoder::Impl {
   bool recv(VideoFrame& out, int timeout_ms, bool last = false) {
     {
       std::lock_guard<std::mutex> lock(mu_);
+      if (eos_seen && !turned_.empty()) throw Error(-1, turned_);
       if (eos_seen) return false;  // the stream is over; nothing more will come
     }
     auto deadline = Clock::now() + std::chrono::milliseconds(timeout_ms);
+    if (ctx == nullptr) {  // (until the first key picture is fed)
+      while (soft.load() == nullptr && Clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      return soft.load() != nullptr && soft.load()->receive(out, 0);
+    }
     // Set once for the whole call, not per iteration: an info change or a
     // dropped frame can push a single receive() past its nominal budget, which
     // is a far better trade than a control() ioctl per loop turn.
@@ -998,6 +1083,11 @@ struct VideoDecoder::Impl {
     setOutputTimeout(cfg.external_buffers ? std::min(timeout_ms, kStarvedPollMs) : timeout_ms);
 
     for (;;) {
+      if (detail::SoftDecoder* s = soft.load()) {  // (chosen by the other thread while this one waits)
+        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count();
+        return s->receive(out, int(std::max<long long>(0, left)));
+      }
+      if (!retired_.empty()) releaseRetired();
       MppFrame frame = nullptr;
       const MPP_RET ret = mpi->decode_get_frame(ctx, &frame);
       // A non-OK return WITH a frame is a real failure. A non-OK return with no
@@ -1118,23 +1208,27 @@ bool VideoDecoder::feed(const std::uint8_t* data, std::size_t size, std::uint64_
 
 bool VideoDecoder::receive(VideoFrame& out, int timeout_ms) {
   if (impl_->mjpeg) return impl_->mjpeg->receive(out);  // (decoded as it was fed: nothing to wait for)
+  if (auto* s = impl_->soft.load()) return s->receive(out, std::max(0, timeout_ms));
   return impl_->recv(out, std::max(0, timeout_ms));
 }
 
 bool VideoDecoder::decode(const std::uint8_t* data, std::size_t size, VideoFrame& out) {
   if (!feed(data, size)) return false;
   if (impl_->mjpeg) return impl_->mjpeg->receive(out);
+  if (auto* s = impl_->soft.load()) return s->receive(out, 0);
   return impl_->recv(out, kDecodeWaitMs);
 }
 
 bool VideoDecoder::flush(VideoFrame& out) {
   feedEndOfStream();
   if (impl_->mjpeg) return impl_->mjpeg->receive(out);
+  if (auto* s = impl_->soft.load()) return s->receive(out, 0);
   return impl_->recv(out, kFlushWaitMs, true);
 }
 
 void VideoDecoder::feedEndOfStream() {
   if (impl_->mjpeg) return impl_->mjpeg->endOfStream();
+  if (auto* s = impl_->soft.load()) return s->endOfStream();
   impl_->feedEos();
 }
 
@@ -1143,7 +1237,8 @@ void VideoDecoder::reset() {
   // queued, so it is called without the lock; the flags are only touched
   // afterwards, when there is nothing left in flight to disagree with them.
   if (impl_->mjpeg) return impl_->mjpeg->reset();
-  mpp::check(impl_->mpi->reset(impl_->ctx), "MppApi::reset");
+  if (auto* s = impl_->soft.load()) return s->reset();
+  if (impl_->ctx != nullptr) mpp::check(impl_->mpi->reset(impl_->ctx), "MppApi::reset");
   {
     std::lock_guard<std::mutex> lock(impl_->tail_mu_);
     impl_->tail_.clear();
@@ -1151,6 +1246,8 @@ void VideoDecoder::reset() {
   std::lock_guard<std::mutex> lock(impl_->mu_);
   impl_->eos_fed = false;
   impl_->eos_seen = false;
+  impl_->turned_.clear();
+  impl_->turning_ = false;
   impl_->refused_ = false;
   impl_->short_ = false;
   impl_->short_times_ = 0;
@@ -1168,24 +1265,28 @@ void VideoDecoder::reset() {
 int VideoDecoder::width() const noexcept {
   std::lock_guard<std::mutex> lock(impl_->mu_);
   if (impl_->mjpeg) return impl_->mjpeg->width;
+  if (auto* s = impl_->soft.load()) return s->width();
   return impl_->width;
 }
 
 int VideoDecoder::height() const noexcept {
   std::lock_guard<std::mutex> lock(impl_->mu_);
   if (impl_->mjpeg) return impl_->mjpeg->height;
+  if (auto* s = impl_->soft.load()) return s->height();
   return impl_->height;
 }
 
 int VideoDecoder::widthStride() const noexcept {
   std::lock_guard<std::mutex> lock(impl_->mu_);
   if (impl_->mjpeg) return impl_->mjpeg->hor_stride;
+  if (auto* s = impl_->soft.load()) return s->horStride();
   return impl_->hor_stride;
 }
 
 int VideoDecoder::heightStride() const noexcept {
   std::lock_guard<std::mutex> lock(impl_->mu_);
   if (impl_->mjpeg) return impl_->mjpeg->ver_stride;
+  if (auto* s = impl_->soft.load()) return s->verStride();
   return impl_->ver_stride;
 }
 
@@ -1194,16 +1295,22 @@ VideoCodec VideoDecoder::codec() const noexcept { return impl_->cfg.codec; }
 std::uint64_t VideoDecoder::framesDecoded() const noexcept {
   std::lock_guard<std::mutex> lock(impl_->mu_);
   if (impl_->mjpeg) return impl_->mjpeg->frames;
+  if (auto* s = impl_->soft.load()) return impl_->frames + s->frames();
   return impl_->frames;
 }
 
 std::uint64_t VideoDecoder::framesDropped() const noexcept {
-  return impl_->mjpeg ? impl_->mjpeg->dropped.load() : impl_->dropped.load();
+  if (impl_->mjpeg) return impl_->mjpeg->dropped;
+  const detail::SoftDecoder* s = impl_->soft.load();
+  return impl_->dropped + (s != nullptr ? s->dropped() : 0);
 }
+
+bool VideoDecoder::usesSoftware() const noexcept { return impl_->soft.load() != nullptr; }
 
 bool VideoDecoder::endOfStream() const noexcept {
   std::lock_guard<std::mutex> lock(impl_->mu_);
   if (impl_->mjpeg) return impl_->mjpeg->eos && impl_->mjpeg->ready.empty();
+  if (auto* s = impl_->soft.load()) return s->ended();
   return impl_->eos_seen;
 }
 
@@ -1243,6 +1350,7 @@ int VideoDecoder::heightStride() const noexcept { return 0; }
 VideoCodec VideoDecoder::codec() const noexcept { return VideoCodec::H264; }
 std::uint64_t VideoDecoder::framesDecoded() const noexcept { return 0; }
 std::uint64_t VideoDecoder::framesDropped() const noexcept { return 0; }
+bool VideoDecoder::usesSoftware() const noexcept { return false; }
 bool VideoDecoder::endOfStream() const noexcept { return false; }
 bool VideoDecoder::usingExternalBuffers() const noexcept { return false; }
 

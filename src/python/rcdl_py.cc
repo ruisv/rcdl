@@ -1530,7 +1530,7 @@ NB_MODULE(rcdl_py, m) {
           [](rcdl::MediaReader* self, const std::string& url, const std::map<std::string, std::string>& options,
              int timeout_ms, bool low_latency, int reconnect, int reconnect_delay_ms, bool loop, const std::string& fmt,
              int extra_buffers, const std::string& pool_heap, bool immediate_out,
-             std::optional<bool> fast_first_frame) {
+             std::optional<bool> fast_first_frame, bool software_fallback) {
             rcdl::MediaReaderConfig cfg;
             cfg.options = options;
             cfg.timeout_ms = timeout_ms;
@@ -1543,13 +1543,14 @@ NB_MODULE(rcdl_py, m) {
             cfg.decoder.pool_heap = heapFromName(pool_heap);
             cfg.decoder.immediate_out = immediate_out;
             cfg.decoder.fast_first_frame = fast_first_frame;
+            cfg.decoder.software_fallback = software_fallback;
             nb::gil_scoped_release nogil;  // (opening a network source can take seconds)
             new (self) rcdl::MediaReader(url, cfg);
           },
           "url"_a, "options"_a = std::map<std::string, std::string>(), "timeout_ms"_a = 10000, "low_latency"_a = true,
           "reconnect"_a = -1, "reconnect_delay_ms"_a = 1000, "loop"_a = false, "format"_a = "nv12",
           "extra_buffers"_a = 4, "pool_heap"_a = "system", "immediate_out"_a = false,
-          "fast_first_frame"_a = nb::none(),
+          "fast_first_frame"_a = nb::none(), "software_fallback"_a = true,
           "Open a file in any container (MP4, MKV, MPEG-TS, ...) or a network stream (rtsp://, rtmp://, srt://, "
           "http://, udp://); its video is decoded by the VPU. `options` go to libavformat as they are.")
       .def(
@@ -1614,6 +1615,7 @@ NB_MODULE(rcdl_py, m) {
       .def_prop_ro("last_error", &rcdl::MediaReader::lastError)
       .def_prop_ro("packets", &rcdl::MediaReader::packets)
       .def_prop_ro("frames", &rcdl::MediaReader::frames)
+      .def_prop_ro("uses_software", &rcdl::MediaReader::usesSoftware, "Is the video decoded on the CPU?")
       .def_prop_ro("dropped", &rcdl::MediaReader::dropped,
                    "Pictures left out because the decoder marked them as damaged");
 
@@ -1654,7 +1656,8 @@ NB_MODULE(rcdl_py, m) {
           "__init__",
           [](rcdl::VideoDecoder* self, const std::string& codec, const std::string& fmt,
              bool split_parse, bool external_buffers, int buffer_count, int extra_buffers,
-             const std::string& pool_heap, bool immediate_out, std::optional<bool> fast_first_frame) {
+             const std::string& pool_heap, bool immediate_out, std::optional<bool> fast_first_frame,
+             bool software_fallback) {
             rcdl::VideoDecConfig c;
             c.codec = codecFromName(codec);
             c.format = formatFromName(fmt);
@@ -1665,15 +1668,18 @@ NB_MODULE(rcdl_py, m) {
             c.pool_heap = heapFromName(pool_heap);
             c.immediate_out = immediate_out;
             c.fast_first_frame = fast_first_frame;
+            c.software_fallback = software_fallback;
             new (self) rcdl::VideoDecoder(c);
           },
           "codec"_a = "h264", "format"_a = "nv12", "split_parse"_a = true,
           "external_buffers"_a = true, "buffer_count"_a = 0, "extra_buffers"_a = 4,
           "pool_heap"_a = "system", "immediate_out"_a = false, "fast_first_frame"_a = nb::none(),
+          "software_fallback"_a = true,
           "pool_heap: dma-heap for the frame pool; \"system-dma32\" keeps frames below 4 GB so "
           "the RGA2 core can draw on them (VideoFrame.draw_rects(backend=\"rga\")). "
           "immediate_out: every picture as soon as it is decoded, in decoding order. "
-          "fast_first_frame: the first picture at once (None: on for H.264, off for H.265)")
+          "fast_first_frame: the first picture at once (None: on for H.264, off for H.265). "
+          "software_fallback: decode on the CPU what the VPU cannot (small AV1 / VP9, monochrome AV1, large VP8)")
       .def(
           "feed",
           [](rcdl::VideoDecoder& d, nb::bytes data, std::uint64_t pts_us, int timeout_ms) {
@@ -1712,6 +1718,8 @@ NB_MODULE(rcdl_py, m) {
       .def_prop_ro("pool_heap",
                    [](const rcdl::VideoDecoder& d) { return std::string(rcdl::DmaBuf::heapName(d.poolHeap())); },
                    "The heap the external frame pool came from (after any fallback)")
+      .def_prop_ro("uses_software", &rcdl::VideoDecoder::usesSoftware,
+                   "Is this stream decoded on the CPU? Known once its first key picture has been fed")
       .def_prop_ro("frames_decoded", &rcdl::VideoDecoder::framesDecoded)
       .def_prop_ro("frames_dropped", &rcdl::VideoDecoder::framesDropped,
                    "Pictures not handed out because the decoder marked them as damaged")

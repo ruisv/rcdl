@@ -991,6 +991,71 @@ def test_a_decoder_that_is_deactivated_gives_its_last_pictures(tmp_path):
     assert got[:8] == [4, 3, 5, 2, 8, 7, 9, 6], m[0]
 
 
+SIZES = r"""
+import sys, time, rclpy
+from rclpy.node import Node
+from rclpy.qos import QoSProfile, ReliabilityPolicy
+from sensor_msgs.msg import CompressedImage
+from rcdl_ros.frames import FrameSubscriber
+packets = []
+for name in sys.argv[1:]:
+    ivf, at = open(name, "rb").read(), 32
+    while at < len(ivf):
+        size = int.from_bytes(ivf[at:at + 4], "little")
+        packets.append(ivf[at + 12:at + 12 + size])
+        at += 12 + size
+rclpy.init()
+n = Node("sizes_check")
+got = []
+def on_frame(f):
+    with f:
+        got.append(f"{f.width}x{f.height}:{round((f.header.stamp.sec * 1000 + f.header.stamp.nanosec / 1e6) / 40)}")
+sub = FrameSubscriber(n, "decoded", on_frame, depth=50)
+pub = n.create_publisher(CompressedImage, "image/compressed_video", QoSProfile(depth=30, reliability=ReliabilityPolicy.RELIABLE))
+def spin(secs):
+    t = time.monotonic()
+    while time.monotonic() - t < secs:
+        rclpy.spin_once(n, timeout_sec=0.01)
+t = time.monotonic()
+while (pub.get_subscription_count() < 1 or n.count_publishers("decoded/rcdl") < 1) and time.monotonic() - t < 20:
+    spin(0.1)
+spin(1)
+for i, p in enumerate(packets):
+    m = CompressedImage(format="vp9", data=p)
+    m.header.stamp.sec, m.header.stamp.nanosec = (i + 1) * 40 // 1000, (i + 1) * 40 % 1000 * 1000000
+    pub.publish(m)
+    spin(0.04)
+spin(2)
+print("SIZES", *got)
+"""
+
+
+def test_a_stream_that_becomes_too_small_for_the_vpu_goes_on(tmp_path):
+    """The RK3588's VPU decodes no VP9 below 64 pixels: the node goes on in software, without a gap."""
+    names = []
+    for size in ("320x256", "48x48"):
+        names.append(str(tmp_path / f"{size}.ivf"))
+        try:
+            subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=320x256:r=25", "-frames:v", "10",
+                            "-vf", "scale=" + size.replace("x", ":"), "-pix_fmt", "yuv420p", "-c:v", "libvpx-vp9",
+                            "-deadline", "realtime", names[-1]], check=True, capture_output=True, timeout=60)
+        except (OSError, subprocess.SubprocessError) as e:
+            pytest.skip(f"no ffmpeg program with libvpx-vp9: {e}")
+    with tempfile.TemporaryFile("w+") as log:
+        dec = _start(["ros2", "run", "rcdl_ros", "video_decoder", "--ros-args", "-r", "image:=decoded", "-r",
+                      "image/rcdl:=decoded/rcdl"], log)
+        try:
+            out = subprocess.run([sys.executable, "-c", SIZES, *names], capture_output=True, text=True, timeout=90)
+        finally:
+            _stop(dec)
+            log.seek(0)
+            text = log.read()
+    got = out.stdout.partition("SIZES")[2].split()
+    want = [f"320x256:{i}" for i in range(1, 11)] + [f"48x48:{i}" for i in range(11, 21)]
+    # (the first references only open the channel: those frames are missed)
+    assert len(got) >= 14 and got == want[-len(got):], out.stdout + out.stderr[-2000:] + text[-2000:]
+
+
 # The decoder's pool gets no further buffer while the file exists.
 NO_BUFFER = r"""
 #include <dlfcn.h>

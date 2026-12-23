@@ -264,9 +264,12 @@ off for files).
 cannot reuse; holding more than `VideoDecConfig::extra_buffers` can stall
 decoding. The pool grows by what the stream itself needs, up to 26 buffers;
 `VideoDecConfig::buffer_count` is only where it starts. A stream that cannot be
-decoded throws: a codec the chip lacks in the constructor, an AV1 format other
-than 4:2:0 with 8 or 10 bits in `feed()`, one that gave no picture at all at its
-end. `framesDropped()` counts the pictures left out because the decoder marked
+decoded throws: a codec the chip lacks in the constructor, an AV1 or VP9
+format other than 4:2:0 with 8 or 10 bits in `feed()`, one that gave no picture at all at its
+end. Small AV1 and VP9, monochrome AV1 and the VP8 that the VPU does not take
+are decoded in software instead, into the same kind of frames:
+`usesSoftware()` tells, `VideoDecConfig::software_fallback = false` forbids it
+([which streams](API.md)). `framesDropped()` counts the pictures left out because the decoder marked
 them as damaged; 0 does not prove that all are right (see
 [API.md](API.md)). `VideoFrame` is move-only
 and returns its buffer in the destructor — let it go out of scope, or

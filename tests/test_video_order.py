@@ -10,6 +10,7 @@ import subprocess
 import sys
 import time
 
+import numpy as np
 import pytest
 
 rcdl = pytest.importorskip("rcdl", reason="build the module on the board first")
@@ -17,6 +18,7 @@ if not hasattr(rcdl, "VideoDecoder"):
     pytest.skip("built without MPP", allow_module_level=True)
 
 FFMPEG = shutil.which("ffmpeg")
+FFMPEG_IN_RCDL = getattr(rcdl, "media_io_available", lambda: False)()
 W, H, FRAMES = 640, 368, 60
 LIB = {"h264": "libx264", "h265": "libx265"}
 AUD = {"h264": b"\x00\x00\x00\x01\x09", "h265": b"\x00\x00\x00\x01\x46"}
@@ -457,7 +459,7 @@ def is_key(au, codec):
 
 
 def test_a_reader_counts_damaged_pictures(tmp_path):
-    if not getattr(rcdl, "has_ffmpeg", lambda: hasattr(rcdl, "MediaReader"))():
+    if not FFMPEG_IN_RCDL:
         pytest.skip("built without FFmpeg")
     es, want = make("h264", "p")
     name = tmp_path / "damaged.h264"
@@ -474,7 +476,7 @@ def test_a_format_the_chip_lacks_is_named(codec):
     chip = open("/proc/device-tree/compatible", "rb").read()
     if codec == "vp8" and b"rk3576" in chip:
         with pytest.raises(RuntimeError, match="RK3576's VPU does not decode VP8"):
-            rcdl.VideoDecoder(codec=codec)
+            rcdl.VideoDecoder(codec=codec, software_fallback=False)
     elif b"rk3576" in chip or b"rk3588" in chip:
         rcdl.VideoDecoder(codec=codec)
     else:
@@ -487,8 +489,8 @@ def av1_encoder():
         pytest.skip("this ffmpeg has no libaom")
 
 
-@pytest.mark.parametrize("pix_fmt, name", [("gray", "4:0:0"), ("gray10le", "4:0:0"), ("yuv444p", "4:4:4"),
-                                           ("yuv422p10le", "4:2:2"), ("yuv420p12le", "12 bit"),
+@pytest.mark.parametrize("pix_fmt, name", [("gray", "monochrome"), ("gray10le", "monochrome"), ("yuv444p", "4:4:4"),
+                                           ("yuv422p", "4:2:2"), ("yuv422p10le", "4:2:2"), ("yuv420p12le", "12 bit"),
                                            ("yuv420p", ""), ("yuv420p10le", "")])
 def test_an_av1_format_that_mpp_refuses_is_named(tmp_path, pix_fmt, name):
     """MPP gives no picture and no error for these. (The decoder names what it finds in the sequence header.)"""
@@ -499,13 +501,30 @@ def test_an_av1_format_that_mpp_refuses_is_named(tmp_path, pix_fmt, name):
     run("-y", "-i", mkv, "-c", "copy", obu)
     es = open(obu, "rb").read()
     if name:
-        with pytest.raises(RuntimeError, match=f"AV1 stream is .*{name}.* cannot be decoded on the RK"):
-            rcdl.VideoDecoder(codec="av1").feed(es)
-        with pytest.raises(RuntimeError, match=f"AV1 stream is .*{name}"):
-            list(rcdl.MediaReader(mkv))
+        with pytest.raises(RuntimeError, match=f"stream is .*{name}.* cannot be decoded on the RK"):
+            rcdl.VideoDecoder(codec="av1", software_fallback=False).feed(es)
+        if FFMPEG_IN_RCDL:
+            with pytest.raises(RuntimeError, match=f"stream is .*{name}"):
+                list(rcdl.MediaReader(mkv, software_fallback=False))
     else:
         assert rcdl.VideoDecoder(codec="av1").feed(es)
-        assert len(list(rcdl.MediaReader(mkv))) == 3
+        assert not FFMPEG_IN_RCDL or len(list(rcdl.MediaReader(mkv))) == 3
+
+
+@pytest.mark.parametrize("pix_fmt, name", [("yuv422p", "4:2:2, 8 bit"), ("yuv444p", "4:4:4, 8 bit"), ("yuv440p", "4:4:0, 8 bit"),
+                                           ("gbrp", "4:4:4, 8 bit"), ("yuv422p10le", "4:2:2, 10 bit"),
+                                           ("yuv420p12le", "4:2:0, 12 bit"), ("yuv420p", ""), ("yuv420p10le", "")])
+def test_a_vp9_format_the_vpu_lacks_is_named(pix_fmt, name):
+    if FFMPEG is None or "libvpx-vp9" not in run("-hide_banner", "-encoders").decode():
+        pytest.skip("no ffmpeg program with libvpx-vp9")
+    packets = ivf_packets(run("-f", "lavfi", "-i", "testsrc2=s=640x368:r=30", "-frames:v", "3", "-pix_fmt", pix_fmt,
+                              "-strict", "-2", "-c:v", "libvpx-vp9", "-deadline", "realtime", "-cpu-used", "8", "-f", "ivf", "-"))
+    dec = rcdl.VideoDecoder(codec="vp9")
+    if name:
+        with pytest.raises(RuntimeError, match=f"VP9 stream is {name}, which cannot be decoded on the RK"):
+            dec.feed(packets[0])
+    else:
+        assert dec.feed(packets[0])
 
 
 def ends(codec, data):
@@ -617,3 +636,50 @@ def test_two_threads_with_reset_and_an_early_end(codec, tmp_path):
     pictures, waits = int(r.stdout.split()[3]), int(r.stdout.split()[5])
     assert pictures > 1000 and waits > 50, r.stdout  # (or it has not tried what it is for)
     same(pump(rcdl.VideoDecoder(codec=codec), [es]), want)
+
+
+def test_a_stream_that_changes_its_size_often_keeps_no_old_buffers():
+    """The buffers of a former size are let go when nobody holds a frame in one of them."""
+    if FFMPEG is None or "libvpx-vp9" not in run("-hide_banner", "-encoders").decode():
+        pytest.skip("no ffmpeg program with libvpx-vp9")
+
+    def one(w, h):
+        ivf = run("-f", "lavfi", "-i", f"testsrc2=s={w}x{h}:r=30", "-frames:v", "3", "-pix_fmt", "yuv420p",
+                  "-c:v", "libvpx-vp9", "-deadline", "realtime", "-cpu-used", "8", "-f", "ivf", "-")
+        return ivf_packets(ivf)
+
+    def buffers():
+        n = 0
+        for fd in os.listdir("/proc/self/fd"):
+            try:
+                n += "dmabuf" in os.readlink("/proc/self/fd/" + fd)
+            except OSError:
+                pass
+        return n
+
+    sizes = [(320, 256), (192, 128), (640, 368)]
+    streams = [one(*s) for s in sizes]
+    dec, before, seen, most, held = rcdl.VideoDecoder(codec="vp9"), buffers(), [], 0, []
+
+    def take(f):
+        if f is not None:
+            seen.append((f.width, f.height))
+            if not held:
+                held.extend((f, f.to_numpy().copy()))
+        return f is not None
+
+    for i in range(60):
+        for p in streams[i % 3]:
+            until = time.monotonic() + 5
+            while not dec.feed(p):
+                take(dec.receive(5))
+                assert time.monotonic() < until, f"stands still after {len(seen)} pictures"
+            while take(dec.receive(0)):
+                pass
+        most = max(most, buffers() - before)
+    dec.feed_end_of_stream()
+    while take(dec.flush()):
+        pass
+    assert seen == [sizes[i % 3] for i in range(60) for _ in range(3)]
+    assert np.array_equal(held[0].to_numpy(), held[1])  # (its buffer is still its own)
+    assert most < 120, most  # (they were kept for good, about ten more with every change)

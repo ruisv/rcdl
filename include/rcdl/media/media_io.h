@@ -118,6 +118,8 @@ class MediaReader {
   /// Pictures left out because they came out damaged, see VideoDecoder::framesDropped(). Like the
   /// others it counts over reconnects and loops, and stays readable after the end or an error.
   std::uint64_t dropped() const noexcept;
+  /// Is the video decoded in software, see VideoDecConfig::software_fallback? Known from the first frame on.
+  bool usesSoftware() const noexcept;
 
  private:
   struct Impl;

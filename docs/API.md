@@ -191,7 +191,7 @@ through `MediaReader` below.
 
 | | |
 |---|---|
-| `VideoDecoder(codec="h264", format="nv12", external_buffers=True, buffer_count=0, extra_buffers=4, immediate_out=False, fast_first_frame=None, pool_heap="system")` | `.feed(bytes)` / `.receive(timeout_ms)` / `.flush()`, `.pool_heap`, `.frames_decoded`, `.frames_dropped` |
+| `VideoDecoder(codec="h264", format="nv12", external_buffers=True, buffer_count=0, extra_buffers=4, immediate_out=False, fast_first_frame=None, pool_heap="system", software_fallback=True)` | `.feed(bytes)` / `.receive(timeout_ms)` / `.flush()`, `.pool_heap`, `.frames_decoded`, `.frames_dropped`, `.uses_software` |
 | `VideoFrame` | `.width .height .width_stride .height_stride .fd .format .pts_us .below_4g .yuv_range .yuv_matrix`, `.to_numpy()`, `.letterbox(w, h)`, `.draw_rects(boxes, color, thickness=2, backend="auto")`, `.make_writable()`, `.release()` |
 | `VideoEncoder(width, height, codec="h264", bitrate_kbps=4000, rc="cbr", studio_range=None, matrix="auto")` | `.feed_frame(frame)` (zero copy) / `.feed(array, w, h)` / `.receive()` / `.flush()` / `.extra_data` / `.last_packet_was_keyframe` |
 | `JpegEncoder(w, h, quality=80)` / `JpegDecoder()` | `.encode(array)` / `.encode_frame(frame)` / `.decode(bytes)` |
@@ -220,9 +220,36 @@ needs, `receive()` raises an error. A stream without B-pictures keeps the
 buffers it started with; if you hold several of its frames and decode a file as
 fast as it goes, a larger `buffer_count` makes that much faster.
 
-Not every chip decodes every codec (the RK3576 has no VP8): the constructor
-then raises an error that names both. AV1 has to be 4:2:0 with 8 or 10 bits;
-`feed()` raises an error that names any other format. A stream that had a key
+**What the VPU cannot decode is decoded in software**, by FFmpeg's libavcodec
+on one CPU core:
+
+| Stream | RK3588 | RK3576 |
+|---|---|---|
+| VP8 | above 1920 wide or 8160 blocks of 16x16 | all |
+| VP9 | below 64 pixels in width or height | |
+| AV1 | up to 64 pixels in width or height | |
+| AV1, monochrome with 8 or 10 bits | all | all |
+
+The choice is made at the first key picture. One line on stderr then says so,
+with the reason, and `uses_software` is true (`MediaReader` has it too). The
+frames are of the same kind: dma-bufs that RGA, the NPU and the encoder take,
+in NV12, or in the VPU's packed layout for 10 bits; a monochrome picture gets
+neutral chroma. Give `feed()` one whole access unit at a time, as `MediaReader`
+does. Only `format="nv12"` is possible. `software_fallback=False` forbids it;
+such a stream is then an error, as it is in a build without FFmpeg or without a
+decoder for it (AV1 needs libdav1d or libaom in libavcodec; the conda packages
+have them). On an RK3588, VP8 at 3840x2160 ran at about 43 pictures a second
+and monochrome AV1 at 1920x1080 at about 100 (77 with 10 bits), each on one
+core; a stream with more data is slower.
+
+A stream that changes in the middle to one the VPU cannot decode gives all its
+pictures up to there and then an error from `receive()` or `flush()`: a new
+decoder takes over from that key picture, or the same one after `reset()`. A
+stream that began in software stays there.
+
+Any other format the chip cannot decode is an error that names it: from the
+constructor for a codec it lacks, from `feed()` for AV1 and VP9 that are not
+4:2:0 with 8 or 10 bits. A stream that had a key
 picture and ends without giving one picture is an error too, from `flush()`,
 `receive()` or `MediaReader`.
 
@@ -292,7 +319,8 @@ A live source is read with low latency (RTSP over TCP, packets handed on as
 they come, the first picture at the first key frame) and is **opened again
 when it drops** (`reconnect=-1`: without end; `cam.reconnects`,
 `cam.last_error` say what happened, `cam.dropped` counts damaged pictures that
-were left out, like `frames_dropped` above). `cam.stop()` from another thread ends a
+were left out, like `frames_dropped` above, and `cam.uses_software` says whether
+the CPU decodes). `cam.stop()` from another thread ends a
 waiting read. A file plays once, or over and over with `loop=True`. Options
 for libavformat go in `options={"rtsp_transport": "udp", ...}`.
 `read_packet()` gives the compressed access units instead (Annex-B, parameter

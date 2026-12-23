@@ -488,6 +488,7 @@ std::string MediaReader::lastError() const {
 std::uint64_t MediaReader::packets() const noexcept { return impl_->n_packets; }
 std::uint64_t MediaReader::frames() const noexcept { return impl_->n_frames; }
 std::uint64_t MediaReader::dropped() const noexcept { return impl_->dec ? impl_->dec->framesDropped() : 0; }
+bool MediaReader::usesSoftware() const noexcept { return impl_->dec && impl_->dec->usesSoftware(); }
 
 // ---------------------------------------------------------------------------
 // MediaWriter
@@ -651,6 +652,7 @@ std::string MediaReader::lastError() const { return ""; }
 std::uint64_t MediaReader::packets() const noexcept { return 0; }
 std::uint64_t MediaReader::frames() const noexcept { return 0; }
 std::uint64_t MediaReader::dropped() const noexcept { return 0; }
+bool MediaReader::usesSoftware() const noexcept { return false; }
 struct MediaWriter::Impl {};
 MediaWriter::MediaWriter(const std::string&, VideoCodec, int, int, double, const std::vector<std::uint8_t>&,
                          const MediaWriterConfig&) {

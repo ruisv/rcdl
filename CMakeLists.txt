@@ -181,6 +181,7 @@ add_library(rcdl SHARED
   src/media/mpp_common.cc
   src/media/video_frame.cc
   src/media/video_decoder.cc
+  src/media/soft_decoder.cc
   src/media/video_encoder.cc
   src/media/jpeg_codec.cc
   src/media/media_io.cc
