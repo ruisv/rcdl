@@ -919,6 +919,78 @@ def test_frames_cross_as_jpeg_images_and_come_back_as_frames():
     assert int(f[1]) > 60 and f[4] == "NV12" and (j[3], j[4]) == (f[2], f[3])
 
 
+CLOSING = r"""
+import sys, time, rclpy
+from lifecycle_msgs.msg import Transition
+from lifecycle_msgs.srv import ChangeState
+from rclpy.node import Node
+from rclpy.qos import QoSProfile, ReliabilityPolicy
+from sensor_msgs.msg import CompressedImage
+from rcdl_ros.frames import FrameSubscriber
+data, aud = open(sys.argv[1], "rb").read(), bytes([0, 0, 0, 1, 9])
+at = [i for i in range(len(data)) if data.startswith(aud, i)] + [len(data)]
+rclpy.init()
+n = Node("closing_check")
+got = []
+def on_frame(f):
+    with f:
+        got.append(round((f.header.stamp.sec * 1000 + f.header.stamp.nanosec / 1e6) / 40))
+sub = FrameSubscriber(n, "decoded", on_frame, depth=50)
+pub = n.create_publisher(CompressedImage, "image/compressed_video", QoSProfile(depth=30, reliability=ReliabilityPolicy.RELIABLE))
+def spin(secs):
+    t = time.monotonic()
+    while time.monotonic() - t < secs:
+        rclpy.spin_once(n, timeout_sec=0.01)
+t = time.monotonic()
+while (pub.get_subscription_count() < 1 or n.count_publishers("decoded/rcdl") < 1) and time.monotonic() - t < 20:
+    spin(0.1)
+spin(1)
+for i in range(len(at) - 1):
+    m = CompressedImage(format="h264", data=data[at[i]:at[i + 1]])
+    m.header.stamp.sec, m.header.stamp.nanosec = (i + 1) * 40 // 1000, (i + 1) * 40 % 1000 * 1000000
+    pub.publish(m)
+    spin(0.04)
+spin(1)
+before = len(got)
+client = n.create_client(ChangeState, "video_decoder/change_state")
+assert client.wait_for_service(timeout_sec=10)
+done = client.call_async(ChangeState.Request(transition=Transition(id=Transition.TRANSITION_DEACTIVATE)))
+rclpy.spin_until_future_complete(n, done, timeout_sec=20)
+spin(2)
+# (the first reference only opens the channel: that frame is counted as missed)
+print("CLOSED", done.result() is not None and done.result().success, len(at) - 1, before, sub.missed, *got)
+"""
+
+
+@needs_assets
+def test_a_decoder_that_is_deactivated_gives_its_last_pictures(tmp_path):
+    """With B-pictures the decoder holds some back, for their order: they must not be lost."""
+    es = str(tmp_path / "b.h264")
+    try:
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=640x368:r=25", "-frames:v", "40",
+                        "-pix_fmt", "yuv420p", "-c:v", "libx264", "-preset", "veryfast", "-x264-params",
+                        "aud=1:bframes=3:b-adapt=0:keyint=20:scenecut=0", es], check=True, capture_output=True, timeout=60)
+    except (OSError, subprocess.SubprocessError) as e:
+        pytest.skip(f"no ffmpeg program with libx264: {e}")
+    with tempfile.TemporaryFile("w+") as log:
+        dec = _start(["ros2", "run", "rcdl_ros", "video_decoder", "--ros-args", "-r", "image:=decoded", "-r",
+                      "image/rcdl:=decoded/rcdl"], log)
+        try:
+            out = subprocess.run([sys.executable, "-c", CLOSING, es], capture_output=True, text=True, timeout=90)
+        finally:
+            _stop(dec)
+            log.seek(0)
+            text = log.read()
+    m = re.search(r"CLOSED (\w+) (\d+) (\d+) (\d+) (.*)", out.stdout)
+    assert m, out.stdout + out.stderr[-2000:] + text[-2000:]
+    sent, before, missed = map(int, m.groups()[1:4])
+    got = list(map(int, m[5].split()))
+    assert m[1] == "True" and missed == 1 and before + missed < sent  # (some were held back, or the test shows nothing)
+    assert sorted(got) == list(range(2, sent + 1)) and sent == 40, m[0] + text[-1500:]
+    # The stamps number the packets, that is in decoding order: a group of four is shown as its 4th, 3rd, 5th, 2nd.
+    assert got[:8] == [4, 3, 5, 2, 8, 7, 9, 6], m[0]
+
+
 GALLERY = r"""
 import sys, time, rclpy
 from rclpy.node import Node

@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -62,11 +63,12 @@ struct VideoDecConfig {
   /// against their own queue depth. Falls back to the internal pool, with the
   /// same external API, if the group cannot be committed.
   bool external_buffers = true;
-  /// Frames in the pool. 0 => derive from what the stream reports it needs
-  /// (reference frames + reorder depth) plus headroom for the frames in flight.
+  /// Frames in the pool at the start. 0 => a few, plus extra_buffers. A stream that needs more
+  /// (up to 16 reference pictures, and those waiting for their place in display order) gets more
+  /// while it is decoded.
   int buffer_count = 0;
-  /// Extra frames beyond the stream's own requirement, i.e. how many decoded
-  /// frames a consumer may hold at once. Too few stalls the decoder.
+  /// How many decoded frames a consumer may hold at once. Holding more can stall the decoder:
+  /// the pool grows for the stream's sake, not for frames that are not let go (except after the end of the stream).
   int extra_buffers = 4;
   /// dma-heap the external pool is allocated from. `System` is right for the
   /// hardware path (VPU, RGA3 and NPU all sit behind IOMMUs). `SystemDma32`
@@ -75,8 +77,17 @@ struct VideoDecConfig {
   /// (rgaDrawRects with PreprocBackend::Rga). Frames from that pool carry
   /// ImageView::below4g. Falls back to `System` when the heap is missing.
   DmaBuf::Heap pool_heap = DmaBuf::Heap::System;
-  /// Deinterlacing / frame-rate doubling is off; RCDL targets progressive.
-  bool immediate_out = true;  ///< emit frames as soon as they are ready
+  /// Hand every picture out as soon as it is decoded, i.e. in DECODING order: with B-pictures
+  /// that is not the order they are shown in. Off: display order. A stream without B-pictures
+  /// comes out the same and as early either way.
+  bool immediate_out = false;
+  /// Give the first picture out at once, before the decoder knows that none comes in front of it.
+  /// Not set: on for H.264, off for H.265 (where waiting costs nothing); a MediaReader switches
+  /// it off for files and leaves it on for live sources. On, the start of an unusual H.264
+  /// stream (pictures shown before its first key frame) can come out of order. Off, H.264 waits
+  /// for as many pictures as the stream may reorder, at the start and at every key frame:
+  /// one or two when the stream says how many, else up to the size of its reference buffer.
+  std::optional<bool> fast_first_frame;
   /// What a frame's YUV is taken as when the stream itself says nothing (no colour
   /// description in an H.264 / H.265 VUI): each part left kAuto is the consumer's default,
   /// studio-swing BT.601, except for MJPEG, which is full-range BT.601 (JFIF). What the stream

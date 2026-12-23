@@ -44,6 +44,7 @@ class VideoDecoder : public ManagedNode {
   void onDeactivate() override {
     video_sub_.reset();
     jpeg_sub_.reset();
+    finish();
   }
   void onCleanup() override {
     onDeactivate();
@@ -63,6 +64,7 @@ class VideoDecoder : public ManagedNode {
           RCLCPP_ERROR_THROTTLE(get_logger(), *get_clock(), 5000, "not a format the decoder takes: %s", m.format.c_str());
           return;
         }
+        finish();
         cfg.extra_buffers = int(po_.max_held) * 2 + 4;
         if (pub_) pub_->forget();
         dec_ = std::make_unique<rcdl::VideoDecoder>(cfg);
@@ -75,9 +77,25 @@ class VideoDecoder : public ManagedNode {
       RCLCPP_ERROR_THROTTLE(get_logger(), *get_clock(), 5000, "%s", e.what());
     }
   }
-  void drain(const std_msgs::msg::Header& latest) {
+  // The stream is over (the node stops, another format comes): the pictures the decoder still
+  // holds, for their order or because their end was not seen yet, go out too. Takes a few
+  // milliseconds; 1.5 s at the very most, with a decoder that gives nothing any more.
+  void finish() {
+    if (!dec_ || !pub_) return;
+    try {
+      dec_->feedEndOfStream();
+      std_msgs::msg::Header hd;
+      hd.stamp = now();
+      for (int i = 0; i < 50 && !dec_->endOfStream(); ++i) drain(hd, 20);
+      dec_->reset();  // (ready for a stream from its start; the frames out of it stay valid)
+    } catch (const std::exception& e) {
+      RCLCPP_ERROR(get_logger(), "%s", e.what());
+      dec_.reset();  // (it would stay at its end: the next packet makes a new one)
+    }
+  }
+  void drain(const std_msgs::msg::Header& latest, int timeout_ms = 0) {
     rcdl::VideoFrame f;
-    while (dec_->receive(f, 0)) {
+    while (dec_->receive(f, timeout_ms)) {
       std_msgs::msg::Header hd = latest;
       if (f.ptsUs()) hd.stamp = rclcpp::Time(int64_t(f.ptsUs()) * 1000, RCL_ROS_TIME);  // the stamp its picture came with
       if (!frame_id_.empty()) hd.frame_id = frame_id_;

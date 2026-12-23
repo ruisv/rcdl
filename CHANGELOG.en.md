@@ -6,6 +6,17 @@ All notable changes to RCDL are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres
 to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+- **`VideoDecoder` now gives pictures in display order.** Until now, pictures of H.264 / H.265 streams with B-pictures came out in decoding order, although the documentation said display order: of 125 pictures, 20 (H.264) to 62 (H.265) were earlier than the one before them. That upset tracking, recording and everything that goes by the frame number, and `MediaReader`, `decode_video`, the detection pipelines and the ROS 2 decoder node did the same. A picture now waits for those shown before it, so streams with B-pictures come a little later: with a picture every 20 ms, up to 68 ms (H.264) and 85 ms (H.265). The last one or two come from `flush()` after `feed_end_of_stream()`; a program that only calls `receive()` and never ends the stream does not get them. Streams without B-pictures, as most cameras send, keep their order and their latency. For the old behaviour use `VideoDecoder(immediate_out=True)` (C++: `VideoDecConfig::immediate_out`, whose default was true and is now false) and sort by `pts_us` yourself.
+- **New option `fast_first_frame` (C++ and Python).** Whether an H.264 key frame comes out without waiting for the pictures behind it. On by default for H.264 in `VideoDecoder`; `MediaReader` switches it off for files and leaves it on for live sources. Off for H.265, where that costs no latency.
+
+### Fixed
+- **H.265: a whole picture was lost when a chunk ended inside a start code or in the two bytes behind it.** Reading a file in blocks of a fixed size and passing them to `feed()` was enough; the fault is in how MPP splits the stream (MPP 1.1.0). `feed()` now keeps those last bytes, six at most, for the front of the next chunk, which adds no latency, and hands them over at the end of the stream.
+- **The decoder came to a stand for good on AV1, VP9 and other streams that need many buffers.** The pool was sized by the buffers MPP had in use, not by those the stream needs. With the default settings, the AV1 (libaom, SVT-AV1, rav1e) and VP9 streams we tried stopped after one to five pictures and `feed()` took nothing more, in `VideoDecoder` and `MediaReader` alike; so did H.264 with 16 reference pictures, common at small sizes and with x264's slow presets, and ordinary streams with B-pictures while the caller held as many frames as `extra_buffers` allows. The pool now grows as far as the stream needs, up to 26 buffers beside `extra_buffers`; when there is no memory for one, or the limit does not help either, `receive()` raises a clear error instead of waiting without end. If the decoder is short of a buffer as the stream ends, `flush()` waits for the last pictures and does not report the end too early, however many frames you hold (the last pictures used to be lost without a word). `buffer_count` is only where the pool starts. Ordinary streams without B-pictures take as much memory as before; those with them may take two to four frames more, to wait for the display order.
+- **The ROS 2 decoder node lost the last pictures when it was deactivated or the stream's format changed.** It now takes them out first, in a few milliseconds as a rule and 1.5 s at most, and an error in the decoder at that moment no longer leaves the node without pictures.
+
 ## [0.12.1] - 2026-12-22
 
 ### Changed

@@ -36,6 +36,7 @@ is skipped. What they check:
 - a node remapped onto a plain `sensor_msgs/Image` topic of another node takes its images;
 - frames cross as JPEG images (`video_encoder codec:=jpeg`, readable by any viewer) and come back
   as frames (`video_decoder`);
+- a decoder node that is deactivated first hands out the pictures it still held for their order;
 - the launch files' graphs run, in one process and in several; a Python node receives the frames;
 - the camera node hands out its capture buffers in each format, with the same picture in each (the
   formats test wants a steady picture: the kernel's `vivid` test driver gives one);

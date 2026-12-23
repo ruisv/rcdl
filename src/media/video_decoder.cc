@@ -5,6 +5,7 @@
 #include "rcdl/media/video_codec.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cstddef>
@@ -12,6 +13,7 @@
 #include <exception>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -86,11 +88,25 @@ constexpr int kDecodeWaitMs = 40;   // decode(): wait for one ready frame
 constexpr int kFlushWaitMs = 300;   // flush(): drain the reorder tail
 constexpr int kEosFeedWaitMs = 500; // feedEndOfStream(): the marker must land
 
-// Fallback when the stream does not report how many slots the DPB needs.
+// Fallback when MPP does not say how many slots are in use.
 // Enough for an H.264 level-4 DPB plus reorder.
 constexpr int kDefaultSlots = 8;
 constexpr int kMinSlots = 4;
 constexpr int kMaxSlots = 64;
+// See growPool(): how long no picture must have come while MPP had no free buffer. Longer than
+// a big picture takes to decode on a busy board; once the pool has grown and still nothing
+// came, a short while will do. Longer again when that is no proof: a buffer or two is left, or
+// the caller holds more than it said it would and may let go.
+constexpr auto kStarvedAfter = std::chrono::milliseconds(100);
+constexpr auto kStarvedAgain = std::chrono::milliseconds(25);
+constexpr auto kStarvedPerhaps = std::chrono::milliseconds(200);
+constexpr int kStarvedPollMs = 5;
+constexpr int kGrowBy = 2;
+// The most a stream can ask for: 16 pictures for reference and reordering (H.264 keeps both in
+// one store), the current one and two more in the hardware's queue, four at the deinterlacer,
+// and three that MPP wants to see free before it goes on with that.
+constexpr int kStreamMost = 26;
+constexpr auto kStuckAfter = std::chrono::seconds(2);
 
 // Buffer types tried, in order, for the external frame group. All four end up
 // importing a plain dma-buf fd; which one the runtime accepts depends on how
@@ -257,6 +273,9 @@ struct VideoDecoder::Impl {
   std::unique_ptr<FramePool> pool_;
   std::vector<std::unique_ptr<FramePool>> retired_;
   std::shared_ptr<detail::FrameCopies> copies_ = std::make_shared<detail::FrameCopies>();
+  std::atomic<bool> refused_{false};              // MPP would take no input the last time
+  std::optional<Clock::time_point> starved_;      // since when it has had no free buffer and given no picture
+  bool grown_ = false;                            // and the pool has grown since the last picture
 
   mutable std::mutex mu_;
   int width = 0;
@@ -278,6 +297,11 @@ struct VideoDecoder::Impl {
   int out_timeout_ms = -999;
   bool in_ctl_ok = true;
   bool out_ctl_ok = true;
+
+  std::mutex tail_mu_;                // feed() against reset()
+  std::vector<std::uint8_t> tail_;    // bytes held back for the next chunk, see startCodeTail()
+  std::vector<std::uint8_t> joined_;  // (kept for its storage)
+  std::uint64_t tail_pts_ = 0;
 
   std::unique_ptr<MjpegStream> mjpeg;  // MJPEG goes this way, not through the MPP context below
 
@@ -310,10 +334,8 @@ struct VideoDecoder::Impl {
       applyDecCfg();
 
       if (cfg.immediate_out) {
-        // Emit each picture as soon as the hardware is done with it instead of
-        // holding it back for the display-order queue to fill. Latency, not
-        // throughput — and it does not reorder anything: MPP still outputs in
-        // display order, it just stops adding slack.
+        // Each picture as soon as the hardware is done with it: decoding order,
+        // not display order, once a stream has B-pictures.
         RK_U32 immediate = 1;
         mpp::check(mpi->control(ctx, MPP_DEC_SET_IMMEDIATE_OUT, &immediate),
                    "MPP_DEC_SET_IMMEDIATE_OUT");
@@ -387,7 +409,11 @@ struct VideoDecoder::Impl {
     // defaults over settings the runtime chose for this codec.
     if (mpi->control(ctx, MPP_DEC_GET_CFG, dec_cfg) == MPP_OK) {
       mpp_dec_cfg_set_u32(dec_cfg, "base:split_parse", cfg.split_parse ? 1u : 0u);
-      if (cfg.immediate_out) mpp_dec_cfg_set_u32(dec_cfg, "base:fast_out", 1u);
+      mpp_dec_cfg_set_u32(dec_cfg, "base:fast_out", cfg.immediate_out ? 1u : 0u);
+      // MPP's own default is on for every codec. (An MPP that does not know the key ignores it.)
+      if (cfg.codec == VideoCodec::H264 || cfg.codec == VideoCodec::H265)
+        mpp_dec_cfg_set_u32(dec_cfg, "base:enable_fast_play",
+                            cfg.fast_first_frame.value_or(cfg.codec == VideoCodec::H264) ? 1u : 0u);
       mpi->control(ctx, MPP_DEC_SET_CFG, dec_cfg);
     }
     mpp_dec_cfg_deinit(dec_cfg);
@@ -422,6 +448,42 @@ struct VideoDecoder::Impl {
   // -------------------------------------------------------------------------
   // Feed side
   // -------------------------------------------------------------------------
+
+  // MPP's H.265 splitter loses a whole picture when a chunk ends inside the start code of the
+  // next one or in the two bytes behind it (seen with MPP 1.1.0). So a chunk that ends like that
+  // keeps those bytes, six at most, for the front of the next one. Nothing waits for them: a
+  // picture is only known to be complete once the bytes behind them have come.
+  //
+  // How many bytes at the end of `p` are such a beginning; 0 for none.
+  static std::size_t startCodeTail(const std::uint8_t* p, std::size_t n) noexcept {
+    for (std::size_t k = std::min<std::size_t>(n, 6); k > 0; --k) {
+      const std::uint8_t* t = p + n - k;
+      std::size_t z = 0;
+      while (z < k && t[z] == 0) ++z;
+      if (z == k && z <= 3) return k;                                    // zeros only, so far
+      if ((z == 2 || z == 3) && z < k && t[z] == 1 && k <= z + 3) return k;  // 00 00 01 and up to 2 more
+    }
+    return 0;
+  }
+
+  // One chunk of the caller's. False: nothing was taken, and the same chunk may come again.
+  bool feedChunk(const std::uint8_t* data, std::size_t size, std::uint64_t pts_us, int timeout_ms) {
+    if (!cfg.split_parse || cfg.codec != VideoCodec::H265)
+      return putPacket(data, size, pts_us, /*eos=*/false, timeout_ms);
+    std::lock_guard<std::mutex> lock(tail_mu_);
+    if (!tail_.empty()) {
+      joined_.assign(tail_.begin(), tail_.end());
+      joined_.insert(joined_.end(), data, data + size);
+      data = joined_.data();
+      size = joined_.size();
+    }
+    const std::size_t now = size - startCodeTail(data, size);
+    // The bytes kept are the next picture's first ones, so they go with the next chunk's time.
+    if (now > 0 && !putPacket(data, now, pts_us, /*eos=*/false, timeout_ms)) return false;
+    tail_.assign(data + now, data + size);
+    tail_pts_ = pts_us;
+    return true;
+  }
 
   // Queue one chunk of bitstream. Returns false only for back-pressure.
   bool putPacket(const std::uint8_t* data, std::size_t size, std::uint64_t pts_us,
@@ -467,8 +529,18 @@ struct VideoDecoder::Impl {
     }
 
     mpp_packet_deinit(&pkt);
+    refused_ = !queued;
     if (!queued && ret != MPP_ERR_BUFFER_FULL) mpp::check(ret, "decode_put_packet");
     return queued;
+  }
+
+  // At the end of the stream: what was held back is not the start of anything.
+  bool putTail() {
+    std::lock_guard<std::mutex> lock(tail_mu_);
+    if (tail_.empty()) return true;
+    if (!putPacket(tail_.data(), tail_.size(), tail_pts_, /*eos=*/false, kEosFeedWaitMs)) return false;
+    tail_.clear();
+    return true;
   }
 
   void feedEos() {
@@ -479,7 +551,7 @@ struct VideoDecoder::Impl {
     }
     // Losing the marker means flush() never terminates, so give it a real
     // budget rather than the caller's usual 20 ms.
-    if (!putPacket(nullptr, 0, 0, /*eos=*/true, kEosFeedWaitMs)) {
+    if (!putTail() || !putPacket(nullptr, 0, 0, /*eos=*/true, kEosFeedWaitMs)) {
       std::lock_guard<std::mutex> lock(mu_);
       eos_fed = false;  // it never landed — let the next call try again
     }
@@ -502,9 +574,9 @@ struct VideoDecoder::Impl {
   //   1. read the geometry off the info-change frame;
   //   2. size one slot — mpp_frame_get_buf_size() is what MPP itself wants,
   //      widened to our own computation if that is larger;
-  //   3. count the slots: cfg.buffer_count if pinned, else what the stream says
-  //      it needs (MPP_DEC_GET_VPUMEM_USED_COUNT: reference frames + reorder)
-  //      plus cfg.extra_buffers of headroom for frames in flight downstream;
+  //   3. count the slots: cfg.buffer_count if pinned, else those in use so far
+  //      (MPP_DEC_GET_VPUMEM_USED_COUNT) plus cfg.extra_buffers of headroom for
+  //      frames in flight downstream. Only a beginning: see growPool();
   //   4. allocate them as rcdl::DmaBufs and commit each into an EXTERNAL group,
   //      which is what stops MPP allocating its own and makes the heap ours;
   //   5. hand the group over with MPP_DEC_SET_EXT_BUF_GROUP;
@@ -534,8 +606,8 @@ struct VideoDecoder::Impl {
     int count = cfg.buffer_count;
     if (count <= 0) {
       RK_S32 used = 0;
-      // Best-effort: this is the slot count the parser reserved for references
-      // and reordering. Not every codec/runtime answers, hence the default.
+      // Best-effort: the slots in use now, not what the stream will need.
+      // Not every codec/runtime answers, hence the default.
       if (mpi->control(ctx, MPP_DEC_GET_VPUMEM_USED_COUNT, &used) != MPP_OK || used <= 0) {
         used = kDefaultSlots;
       }
@@ -600,6 +672,89 @@ struct VideoDecoder::Impl {
     pool_heap = ext && pool_ ? pool_->heap : DmaBuf::Heap::System;
   }
 
+  // How many buffers a stream needs is not known beforehand: MPP only says how many are in use.
+  // A stream with 16 reference pictures, or one whose pictures wait for their place in display
+  // order, can therefore take every buffer of the pool and come to a stand. So the pool grows:
+  // when no picture has come and MPP has had no free buffer for a while, although the caller
+  // holds no more frames than it said it would, two more are committed, which wakes MPP up.
+  // A stream that needs more has them after its first pictures, and keeps them. No stream needs
+  // more than kStreamMost beside the caller's; if that is not enough either, or there is no
+  // memory, it is an error, not a wait without end.
+  // Once the stream has ended, the frames the caller holds do not count: what is left to come is
+  // little, and "nothing more" would lose it.
+  // True while a picture may still come because of it.
+  bool growPool() {
+    if (!pool_ || !pool_->external) return false;
+    bool ended = false;
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      ended = eos_fed;
+    }
+    const int unused = mpp_buffer_group_unused(pool_->group);
+    // (With the deinterlacer at work MPP wants three. Then it takes no input either.)
+    const bool stuck = ended || refused_.load();
+    const int allowed = std::max(1, cfg.extra_buffers);
+    // Every frame of the caller's shares copies_ until it is let go.
+    const bool holds_more = copies_.use_count() - 1 > allowed;
+    if (unused >= (stuck ? 3 : 1) || (holds_more && !ended)) {
+      starved_.reset();
+      return false;
+    }
+    const auto now = Clock::now();
+    if (!starved_) starved_ = now;
+    const int most = holds_more ? kMaxSlots : std::min(kStreamMost + allowed, kMaxSlots);
+    if (pool_->count >= most) {
+      if (stuck && unused <= 0 && now - *starved_ >= kStuckAfter) {
+        throw Error(-1, "VideoDecoder: the stream takes all " + std::to_string(pool_->count) +
+                    " frame buffers and gives no picture");
+      }
+      return stuck && unused <= 0;
+    }
+    const auto patience = grown_ ? kStarvedAgain : unused > 0 || holds_more ? kStarvedPerhaps : kStarvedAfter;
+    if (now - *starved_ < patience) return true;
+    starved_.reset();
+    grown_ = true;
+    for (int i = 0; i < kGrowBy && pool_->count < most; ++i) {
+      bool ok = false;
+      std::string why = "MPP refused it";
+      try {
+        ok = commitSlot(*pool_);
+      } catch (const std::exception& e) {
+        why = e.what();
+      }
+      if (!ok) {
+        throw Error(-1, "VideoDecoder: the stream needs more than " + std::to_string(pool_->count) +
+                    " frame buffers of " + std::to_string(pool_->slot_bytes) +
+                    " bytes, and there is no other: " + why);
+      }
+    }
+    return true;
+  }
+
+  static bool commitSlot(FramePool& pool) {
+    // The system dma-heap is the one every unit on this SoC can import:
+    // NPU, RGA and VPU all sit behind an IOMMU, so physical contiguity is
+    // not required and the cached heap keeps CPU inspection affordable.
+    // The dma32 variant is for frames the RGA2 core must write.
+    DmaBuf b = DmaBuf::alloc(pool.slot_bytes, pool.heap);
+    MppBufferInfo info;
+    info.type = pool.type;
+    info.size = pool.slot_bytes;
+    info.ptr = nullptr;  // fd-only import; MPP mmaps on demand
+    info.hnd = nullptr;
+    info.fd = b.fd();
+    info.index = static_cast<int>(pool.slots.size());
+    // commit == "this slot exists and is unused". MPP dup()s the fd, so our
+    // DmaBuf keeps its own descriptor and both sides can close independently.
+    pool.slots.push_back(std::move(b));
+    if (mpp_buffer_commit(pool.group, &info) != MPP_OK) {
+      pool.slots.pop_back();
+      return false;
+    }
+    pool.count = static_cast<int>(pool.slots.size());
+    return true;
+  }
+
   // Try every buffer type in turn; each attempt is all-or-nothing (group +
   // every commit + handover), because a half-committed group is worse than no
   // group at all.
@@ -621,7 +776,6 @@ struct VideoDecoder::Impl {
   bool tryExternalPool(MppBufferType type, int count, std::size_t bytes, DmaBuf::Heap heap) {
     auto pool = std::unique_ptr<FramePool>(new FramePool());
     pool->slot_bytes = bytes;
-    pool->count = count;
     pool->external = true;
     pool->type = type;
     pool->heap = heap;
@@ -633,24 +787,8 @@ struct VideoDecoder::Impl {
     }
     try {
       pool->slots.reserve(static_cast<std::size_t>(count));
-      for (int i = 0; i < count; ++i) {
-        // The system dma-heap is the one every unit on this SoC can import:
-        // NPU, RGA and VPU all sit behind an IOMMU, so physical contiguity is
-        // not required and the cached heap keeps CPU inspection affordable.
-        // The dma32 variant is for frames the RGA2 core must write.
-        DmaBuf b = DmaBuf::alloc(bytes, heap);
-        MppBufferInfo info;
-        info.type = type;
-        info.size = bytes;
-        info.ptr = nullptr;  // fd-only import; MPP mmaps on demand
-        info.hnd = nullptr;
-        info.fd = b.fd();
-        info.index = i;
-        // commit == "this slot exists and is unused". MPP dup()s the fd, so our
-        // DmaBuf keeps its own descriptor and both sides can close independently.
-        if (mpp_buffer_commit(pool->group, &info) != MPP_OK) return releaseAndFail(pool.get());
-        pool->slots.push_back(std::move(b));
-      }
+      for (int i = 0; i < count; ++i)
+        if (!commitSlot(*pool)) return releaseAndFail(pool.get());
       // Handing the group over is what switches the decoder off its internal
       // allocator: from here MPP draws every output frame from our slots.
       if (mpi->control(ctx, MPP_DEC_SET_EXT_BUF_GROUP, pool->group) != MPP_OK) {
@@ -698,16 +836,19 @@ struct VideoDecoder::Impl {
   // Drain side
   // -------------------------------------------------------------------------
 
-  bool recv(VideoFrame& out, int timeout_ms) {
+  // `last`: the caller takes "nothing" for the end of the stream, so a decoder that only waits
+  // for a buffer gets the time it needs.
+  bool recv(VideoFrame& out, int timeout_ms, bool last = false) {
     {
       std::lock_guard<std::mutex> lock(mu_);
       if (eos_seen) return false;  // the stream is over; nothing more will come
     }
-    const auto deadline = Clock::now() + std::chrono::milliseconds(timeout_ms);
+    auto deadline = Clock::now() + std::chrono::milliseconds(timeout_ms);
     // Set once for the whole call, not per iteration: an info change or a
     // dropped frame can push a single receive() past its nominal budget, which
     // is a far better trade than a control() ioctl per loop turn.
-    setOutputTimeout(timeout_ms);
+    // MPP waits in short pieces when the pool is ours: it has to grow in between.
+    setOutputTimeout(cfg.external_buffers ? std::min(timeout_ms, kStarvedPollMs) : timeout_ms);
 
     for (;;) {
       MppFrame frame = nullptr;
@@ -725,11 +866,14 @@ struct VideoDecoder::Impl {
       }
 
       if (frame == nullptr) {
+        if (growPool() && last) deadline = Clock::now() + std::chrono::milliseconds(timeout_ms);
         if (Clock::now() >= deadline) return false;
         std::this_thread::sleep_for(std::chrono::microseconds(kPollSleepUs));
         continue;
       }
 
+      starved_.reset();
+      grown_ = false;
       if (mpp_frame_get_info_change(frame) != 0) {
         // The info-change frame is a description, never a picture; it goes back
         // to MPP whether the renegotiation succeeded or threw.
@@ -806,7 +950,7 @@ bool VideoDecoder::feed(const std::uint8_t* data, std::size_t size, std::uint64_
     impl_->mjpeg->feed(data, size, pts_us);
     return true;
   }
-  return impl_->putPacket(data, size, pts_us, /*eos=*/false, std::max(0, timeout_ms));
+  return impl_->feedChunk(data, size, pts_us, std::max(0, timeout_ms));
 }
 
 bool VideoDecoder::receive(VideoFrame& out, int timeout_ms) {
@@ -823,7 +967,7 @@ bool VideoDecoder::decode(const std::uint8_t* data, std::size_t size, VideoFrame
 bool VideoDecoder::flush(VideoFrame& out) {
   feedEndOfStream();
   if (impl_->mjpeg) return impl_->mjpeg->receive(out);
-  return impl_->recv(out, kFlushWaitMs);
+  return impl_->recv(out, kFlushWaitMs, true);
 }
 
 void VideoDecoder::feedEndOfStream() {
@@ -837,9 +981,16 @@ void VideoDecoder::reset() {
   // afterwards, when there is nothing left in flight to disagree with them.
   if (impl_->mjpeg) return impl_->mjpeg->reset();
   mpp::check(impl_->mpi->reset(impl_->ctx), "MppApi::reset");
+  {
+    std::lock_guard<std::mutex> lock(impl_->tail_mu_);
+    impl_->tail_.clear();
+  }
   std::lock_guard<std::mutex> lock(impl_->mu_);
   impl_->eos_fed = false;
   impl_->eos_seen = false;
+  impl_->refused_ = false;
+  impl_->starved_.reset();
+  impl_->grown_ = false;
 }
 
 int VideoDecoder::width() const noexcept {

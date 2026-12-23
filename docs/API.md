@@ -191,12 +191,31 @@ through `MediaReader` below.
 
 | | |
 |---|---|
-| `VideoDecoder(codec="h264", format="nv12", external_buffers=True, pool_heap="system")` | `.feed(bytes)` / `.receive(timeout_ms)` / `.flush()`, `.pool_heap` |
+| `VideoDecoder(codec="h264", format="nv12", external_buffers=True, buffer_count=0, extra_buffers=4, immediate_out=False, fast_first_frame=None, pool_heap="system")` | `.feed(bytes)` / `.receive(timeout_ms)` / `.flush()`, `.pool_heap` |
 | `VideoFrame` | `.width .height .width_stride .height_stride .fd .format .pts_us .below_4g .yuv_range .yuv_matrix`, `.to_numpy()`, `.letterbox(w, h)`, `.draw_rects(boxes, color, thickness=2, backend="auto")`, `.make_writable()`, `.release()` |
 | `VideoEncoder(width, height, codec="h264", bitrate_kbps=4000, rc="cbr", studio_range=None, matrix="auto")` | `.feed_frame(frame)` (zero copy) / `.feed(array, w, h)` / `.receive()` / `.flush()` / `.extra_data` / `.last_packet_was_keyframe` |
 | `JpegEncoder(w, h, quality=80)` / `JpegDecoder()` | `.encode(array)` / `.encode_frame(frame)` / `.decode(bytes)` |
 
 `feed()` returning `False` is **back-pressure, not an error**: drain and retry.
+
+**Pictures come in display order.** In a stream with B-pictures some therefore
+wait for others that are shown before them, one or two picture times in most
+streams, and the last ones come out only after `feed_end_of_stream()`, from
+`flush()`. A stream without B-pictures, as most cameras send, waits for nothing.
+`immediate_out=True` hands every picture out as soon as it is decoded, in
+decoding order: sort by `pts_us` yourself. `fast_first_frame` is about H.264's
+key frames: on (the default), the first picture comes at once; off, the decoder
+waits there too, for as many pictures as the stream may reorder, which puts
+even a stream in order whose first pictures are shown before its key frame.
+
+`feed()` takes chunks of any size, cut anywhere. A picture is known to be
+complete once the start of the next one has been fed; if you have whole access
+units and want each picture without waiting for the next, use
+`split_parse=False`. `pts_us` belongs to the pictures that begin in the chunk.
+
+The decoder starts with a few buffers and adds more when the stream needs them,
+up to 26 beside the `extra_buffers`, which is how many frames you may hold at
+once. If there is no memory for one it needs, `receive()` raises an error.
 
 `VideoEncoder`'s `studio_range` and `matrix` say what its input's YUV is, and
 are written into the stream (the VUI), so the encoded video reads back as it

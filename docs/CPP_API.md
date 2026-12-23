@@ -252,8 +252,17 @@ while (dec.receive(frame, 0)) {
 }
 ```
 
+**Frames come in display order.** With B-pictures some wait for others that are
+shown before them, and the last ones come out of `flush()` after
+`feedEndOfStream()`; without B-pictures nothing waits.
+`VideoDecConfig::immediate_out` hands each one out as soon as it is decoded, in
+decoding order. `VideoDecConfig::fast_first_frame` says whether H.264 also
+waits at its key frames (off) or not (on, the default; `MediaReader` switches it
+off for files).
+
 **Release frames promptly.** Every frame you hold is one buffer the decoder
-cannot reuse; holding the whole pool stalls decoding. `VideoFrame` is move-only
+cannot reuse; holding more than `VideoDecConfig::extra_buffers` can stall
+decoding. `VideoFrame` is move-only
 and returns its buffer in the destructor — let it go out of scope, or
 `reset()` it.
 

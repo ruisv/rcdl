@@ -420,6 +420,8 @@ MediaReader::MediaReader(const std::string& url, const MediaReaderConfig& cfg) :
   // in the configuration first).
   if (dc.yuv.range == YuvRange::kAuto) dc.yuv.range = impl_->info.yuv_range;
   if (dc.yuv.matrix == YuvMatrix::kAuto) dc.yuv.matrix = impl_->info.yuv_matrix;
+  // A file can wait for its first picture, and is then in order from the start on.
+  if (!dc.fast_first_frame && dc.codec == VideoCodec::H264) dc.fast_first_frame = impl_->info.live;
   impl_->dec = std::make_unique<VideoDecoder>(dc);
 }
 
