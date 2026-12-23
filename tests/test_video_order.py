@@ -694,3 +694,45 @@ def test_a_stream_that_changes_its_size_often_keeps_no_old_buffers():
     assert seen == [sizes[i % 3] for i in range(60) for _ in range(3)]
     assert np.array_equal(held[0].to_numpy(), held[1])  # (its buffer is still its own)
     assert most < 200, most  # (they were kept for good, about ten more with every change)
+
+
+SLOW_VPU = r"""
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <stdarg.h>
+#include <stdlib.h>
+#include <unistd.h>
+/* Every job of the VPU 0.4 s late, as when another program's jobs hang in the unit. */
+int ioctl(int fd, unsigned long req, ...) {
+  static int (*real)(int, unsigned long, void*);
+  va_list ap; va_start(ap, req); void* arg = va_arg(ap, void*); va_end(ap);
+  if (!real) real = (int (*)(int, unsigned long, void*))dlsym(RTLD_NEXT, "ioctl");
+  if (((req >> 8) & 0xff) == 'v' && getenv("RCDL_TEST_SLOW")) usleep(400000);
+  return real(fd, req, arg);
+}
+"""
+SLOW_END = """
+import os, sys, rcdl
+d = rcdl.VideoDecoder(codec="h264")
+os.environ["RCDL_TEST_SLOW"] = "1"
+d.feed(sys.stdin.buffer.read())
+n = 0
+while (p := d.flush()) is not None:
+    n += 1; p.release()
+print(n)
+"""
+
+
+def test_flush_waits_for_a_busy_vpu(tmp_path):
+    """None from flush() is the end, not a pause: the pictures of a VPU that others keep busy were lost."""
+    cc = shutil.which("cc") or shutil.which("gcc")
+    if cc is None or FFMPEG is None:
+        pytest.skip("needs a C compiler and the ffmpeg program")
+    (tmp_path / "slow.c").write_text(SLOW_VPU)
+    subprocess.run([cc, "-shared", "-fPIC", "-o", tmp_path / "slow.so", tmp_path / "slow.c", "-ldl"], check=True)
+    es = run("-f", "lavfi", "-i", "testsrc2=s=320x192:r=25", "-frames:v", "6", "-pix_fmt", "yuv420p", "-c:v", "libx264",
+             "-x264-params", "bframes=0:sliced-threads=0", "-f", "h264", "-")
+    r = subprocess.run([sys.executable, "-c", SLOW_END], input=es, capture_output=True, timeout=60,
+                       env=dict(os.environ, LD_PRELOAD=str(tmp_path / "slow.so")))
+    assert r.returncode == 0, r.stderr.decode()[-800:]
+    assert int(r.stdout) == 6

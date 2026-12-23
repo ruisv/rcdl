@@ -711,13 +711,15 @@ struct VideoDecoder::Impl {
     return frames - frames_before_ <= 1;
   }
 
-  // MPP does not report the end of an H.265 stream in which it found no picture. So when nothing at
-  // all has come out of it for a while after the end was fed, that was the end.
-  // Until then the caller has to wait: `waits`.
+  // Once the end was fed, MPP reports it after the last picture, however long that takes: another
+  // program's job that hangs keeps the unit for half a second. Until then flush()'s caller has to
+  // wait (`waits`), since it takes "nothing" for the end. Two seconds without anything are enough.
+  // MPP does not report the end of an H.265 stream in which it found no picture: when nothing at
+  // all has come out of it in that time, that was the end.
   bool endedInSilence(bool growing, bool* waits) {
     std::lock_guard<std::mutex> lock(mu_);
     *waits = false;
-    if (!eos_fed || any_out_ || growing) {
+    if (!eos_fed || growing) {
       silent_.reset();
       return false;
     }
@@ -727,6 +729,7 @@ struct VideoDecoder::Impl {
       *waits = true;
       return false;
     }
+    if (any_out_) return false;
     eos_seen = true;
     return true;
   }
@@ -1165,6 +1168,7 @@ struct VideoDecoder::Impl {
 
       ++taken_;
       any_out_ = true;
+      silent_.reset();
       waiting_.reset();
       starved_.reset();
       grown_ = false;
