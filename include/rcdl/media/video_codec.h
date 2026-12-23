@@ -147,8 +147,8 @@ class VideoDecoder {
 
   /// Signal end of stream once (idempotent), then drain what is left — call
   /// until it returns false. Waits for each picture as long as the decoder has not reported its
-  /// end, at most 2.3 s without one (another program may keep the VPU busy); longer only while it
-  /// adds buffers or its input is full. To wait less, feedEndOfStream() and receive() with a timeout.
+  /// end, at most about 5 s in which the VPU has done nothing for it (another program may keep the
+  /// VPU busy); longer only while it adds buffers or its input is full. To wait less, feedEndOfStream() and receive() with a timeout.
   bool flush(VideoFrame& out);
   /// Queue the end-of-stream marker without draining, for a split feed/drain
   /// thread pair. Idempotent.

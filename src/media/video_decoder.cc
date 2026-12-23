@@ -115,6 +115,9 @@ constexpr int kGrowBy = 2;
 // and three that MPP wants to see free before it goes on with that.
 constexpr int kStreamMost = 26;
 constexpr auto kStuckAfter = std::chrono::seconds(2);
+// See endedInSilence().
+constexpr auto kLastWait = std::chrono::seconds(5);
+constexpr auto kLookEvery = std::chrono::milliseconds(100);
 constexpr auto kAskedLately = std::chrono::milliseconds(500);
 constexpr auto kIdleBeforeFree = std::chrono::milliseconds(5);  // see releaseRetired()
 
@@ -303,9 +306,12 @@ struct VideoDecoder::Impl {
   detail::KeyPictureSearch key_search_;           // (used by the thread that feeds)
   std::atomic<bool> key_fed_{false};              // the stream has had a picture to give
   std::optional<Clock::time_point> waiting_;      // since when it has waited for the caller's frames
-  Clock::time_point asked_{};                     // and when the caller last came for one
+  std::atomic<Clock::time_point> asked_{Clock::time_point{}};  // and when the caller last waited, here or in feed()
   bool said_ = false;                             // and that was reported
   std::optional<Clock::time_point> silent_;       // see endedInSilence()
+  Clock::time_point looked_{};
+  std::uint32_t jobs_ = 0;
+  std::atomic<bool> eos_asked_{false};            // the end is to be fed, or was
   int short_times_ = 0;                           // pictures that came out of such a wait,
   std::uint64_t short_since_ = 0;                 // since this one
   std::atomic<int> slots_{0};                     // pool_->count, for the thread that feeds
@@ -617,6 +623,7 @@ struct VideoDecoder::Impl {
       short_ = noFreeBuffer() && copies_.use_count() - 1 < slots_ - 1 &&  // (one may be at work)
                picturesReady() + copies_.use_count() - 1 < slots_ - 1;
     refused_ = !queued;
+    if (!queued) asked_ = Clock::now();
     if (!queued && ret != MPP_ERR_BUFFER_FULL) mpp::check(ret, "decode_put_packet");
     return queued;
   }
@@ -713,29 +720,44 @@ struct VideoDecoder::Impl {
   }
 
   // Once the end was fed, MPP reports it after the last picture, however long that takes: another
-  // program's job that hangs keeps the unit for half a second. Until then flush()'s caller has to
-  // wait (`waits`), since it takes "nothing" for the end. Some streams never get there, among them
-  // H.265 in which MPP found no picture. So two seconds without anything are the end as well, unless
-  // the decoder is short of buffers (`growing`).
+  // program's job that hangs keeps the unit for half a second, and of a stream with B-pictures
+  // several must be decoded before the first comes out. Until then flush()'s caller has to wait
+  // (`waits`), since it takes "nothing" for the end. Some streams never get there. So a while
+  // without a picture and without a job done by the VPU is the end as well, unless the decoder is
+  // short of buffers (`growing`); a longer one if the stream has had a picture to give.
   bool endedInSilence(bool growing, bool* waits) {
-    std::lock_guard<std::mutex> lock(mu_);
     *waits = false;
-    if (!eos_fed || growing) {
+    if (!endFed() || growing) {
       silent_.reset();
       return false;
     }
     const auto now = Clock::now();
     if (!silent_) silent_ = now;
-    if (now - *silent_ < kStuckAfter) {
+    if (now - looked_ >= kLookEvery) {
+      looked_ = now;
+      const std::uint32_t done = jobsDone();
+      if (done != jobs_) silent_ = now;
+      jobs_ = done;
+    }
+    if (now - *silent_ < (key_fed_ ? kLastWait : kStuckAfter)) {
       *waits = true;
       return false;
     }
+    std::lock_guard<std::mutex> lock(mu_);
     eos_seen = true;
     if (frames > frames_before_) {
-      std::fprintf(stderr, "RCDL VideoDecoder: the %s decoder did not report the end of the stream; taken for "
-                   "ended after 2 s without a picture\n", codecName(cfg.codec));
+      std::fprintf(stderr, "RCDL VideoDecoder: the %s decoder did not report the end of the stream and the VPU has "
+                   "done nothing for a while: taken for ended. Pictures are missing if another program held the VPU.\n",
+                   codecName(cfg.codec));
     }
     return true;
+  }
+
+  // How many jobs the VPU has done for this decoder. (MPP's parser thread answers.)
+  std::uint32_t jobsDone() noexcept {
+    MppDecQueryCfg q{};
+    q.query_flag = MPP_DEC_QUERY_DEC_WORK;
+    return mpi->control(ctx, MPP_DEC_QUERY, &q) == MPP_OK ? q.dec_hw_run_cnt : 0;
   }
 
   // At the end of the stream. (Without a key picture, or without any input, there was nothing to give.)
@@ -746,7 +768,7 @@ struct VideoDecoder::Impl {
       if (frames > frames_before_ || !key_fed_) return;
     }
     throw Error(-1, std::string("VideoDecoder: the ") + codecName(cfg.codec) + " stream ended and not one picture " +
-                "came out: it is damaged, or of a format or size that " + chipName() + "'s VPU does not decode");
+                "came out: it is damaged, or of a format or size that " + chipName() + "'s VPU does not decode, or another program held the VPU");
   }
 
   bool endFed() {
@@ -759,6 +781,7 @@ struct VideoDecoder::Impl {
       std::lock_guard<std::mutex> lock(mu_);
       if (eos_fed) return;  // idempotent: a second EOS packet confuses the parser
       eos_fed = true;
+      eos_asked_ = true;
       if (ctx == nullptr) eos_seen = true;
     }
     if (ctx == nullptr) return;
@@ -904,11 +927,7 @@ struct VideoDecoder::Impl {
   // True while a picture may still come because of it.
   bool growPool() {
     if (!pool_ || !pool_->external) return false;
-    bool ended = false;
-    {
-      std::lock_guard<std::mutex> lock(mu_);
-      ended = eos_fed;
-    }
+    const bool ended = eos_asked_;  // (it may wait for room, which takes a buffer)
     const int unused = mpp_buffer_group_unused(pool_->group);
     // (With the deinterlacer at work MPP wants three. Then it takes no input either.)
     const bool stuck = ended || refused_.load();
@@ -946,7 +965,7 @@ struct VideoDecoder::Impl {
   // of them waits for ever, so it is told why, once.
   void sayWaiting() {
     const auto now = Clock::now();
-    if (!waiting_ || now - asked_ > kAskedLately) waiting_ = now;  // (nobody waited in between)
+    if (!waiting_ || now - asked_.load() > kAskedLately) waiting_ = now;  // (nobody waited in between)
     asked_ = now;
     if (said_ || now - *waiting_ < kStuckAfter) return;
     said_ = true;
@@ -1323,6 +1342,7 @@ void VideoDecoder::reset() {
   impl_->waiting_.reset();
   impl_->frames_before_ = impl_->frames;
   impl_->silent_.reset();
+  impl_->eos_asked_ = false;
   impl_->starved_.reset();
   impl_->grown_ = false;
 }

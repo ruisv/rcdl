@@ -204,9 +204,10 @@ streams, and the last ones come out only after `feed_end_of_stream()`, from
 `flush()`. A stream without B-pictures, as most cameras send, waits for nothing.
 
 `flush()` returns `None` when the decoder has reported the end of the stream. If
-another program keeps the VPU busy it waits for that, at most 2.3 seconds
-without a picture (longer only while it still adds buffers, or while the
-decoder's input is full); after that the stream counts as ended too. `receive(timeout_ms)` keeps to its own
+another program keeps the VPU busy it waits for that, at most about 5 seconds
+in which the VPU has done nothing for this decoder (longer only while it still
+adds buffers, or while the decoder's input is full); after that the stream
+counts as ended too, with a line on stderr. `receive(timeout_ms)` keeps to its own
 timeout as before, also after the end was fed. Where a program must
 stop quickly, use `feed_end_of_stream()` and `receive()`, as `MediaReader` and
 the ROS 2 decoder node do.

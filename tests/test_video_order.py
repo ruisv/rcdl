@@ -703,8 +703,8 @@ SHIM = r"""
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
-/* RCDL_TEST_SLOW=vpu:MS, every call to the VPU late, as when another program's jobs hang in the unit;
-   heap:MS, every frame buffer slow to get; noend, MPP does not report the end of a stream. */
+/* RCDL_TEST_SLOW=vpu:MS, every wait for a job of the VPU late, as when another program's jobs hang in the
+   unit; once:MS, only the fifth of them; heap:MS, every frame buffer slow to get; noend, MPP does not report the end of a stream. */
 static const char* want(const char* what) {
   const char* v = getenv("RCDL_TEST_SLOW");
   return v && !strncmp(v, what, strlen(what)) ? v + strlen(what) : NULL;
@@ -714,7 +714,9 @@ int ioctl(int fd, unsigned long req, ...) {
   va_list ap; va_start(ap, req); void* arg = va_arg(ap, void*); va_end(ap);
   if (!real) real = (int (*)(int, unsigned long, void*))dlsym(RTLD_NEXT, "ioctl");
   const char kind = (req >> 8) & 0xff;
-  const char* ms = kind == 'v' ? want("vpu:") : kind == 'H' && (req & 0xff) == 0 ? want("heap:") : NULL;
+  static int waits;
+  const int waiting = kind == 'v' && arg && (*(unsigned*)arg & ~0xffu) == 0x300; /* MPP_CMD_POLL_* */
+  const char* ms = waiting ? (want("once:") ? (++waits == 5 ? want("once:") : NULL) : want("vpu:")) : kind == 'H' && (req & 0xff) == 0 ? want("heap:") : NULL;
   if (ms) usleep(atoi(ms) * 1000);
   return real(fd, req, arg);
 }
@@ -736,11 +738,12 @@ def shimmed(tmp_path, slow, code, bframes=0, frames=6, codec="h264"):
     params = f"bframes={bframes}:" + ("sliced-threads=0:aud=1" if codec == "h264" else "aud=1:log-level=error")
     es = run("-f", "lavfi", "-i", "testsrc2=s=320x192:r=25", "-frames:v", str(frames), "-pix_fmt", "yuv420p", "-c:v",
              LIB[codec], f"-{LIB[codec][3:]}-params", params, "-f", "h264" if codec == "h264" else "hevc", "-")
-    (tmp_path / "v.h264").write_bytes(es)
+    name = tmp_path / f"v.{codec}"
+    name.write_bytes(es)
     head = ("import os, sys, time, rcdl\nes = open(sys.argv[1], 'rb').read(); "
             f"A = {AUD[codec]}\n"
             "aus = [A + a for a in es.split(A)[1:]]\ndef slow(): os.environ['RCDL_TEST_SLOW'] = sys.argv[2]\n")
-    r = subprocess.run([sys.executable, "-c", head + code, str(tmp_path / "v.h264"), slow], capture_output=True, text=True,
+    r = subprocess.run([sys.executable, "-c", head + code, str(name), slow], capture_output=True, text=True,
                        timeout=60, env=dict(os.environ, LD_PRELOAD=str(tmp_path / "slow.so")))
     assert r.returncode == 0, r.stderr[-800:]
     return r.stdout.split(), r.stderr
@@ -752,6 +755,19 @@ while (p := d.flush()) is not None:
     n += 1; p.release()
 print(n, time.monotonic() - t, d.end_of_stream)
 """
+
+
+@pytest.mark.parametrize("codec", ["h264", "h265"])
+@pytest.mark.parametrize("slow", ["vpu:800", "once:3000"])
+@pytest.mark.parametrize("reader", [False, True])
+def test_the_end_waits_as_long_as_the_vpu_works(tmp_path, codec, slow, reader):
+    """Of B-pictures several are decoded before one comes out: silence, but no end. Nor is one long stall."""
+    if reader and not FFMPEG_IN_RCDL:
+        pytest.skip("needs a build with FFmpeg")
+    code = ("slow(); print(sum(1 for _ in rcdl.MediaReader(sys.argv[1])))" if reader else
+            f"d = rcdl.VideoDecoder(codec='{codec}'); slow(); d.feed(es)" + COUNT)
+    out, err = shimmed(tmp_path, slow, code, bframes="5:b-adapt=0", frames=10, codec=codec)
+    assert out[0] == "10" and "taken for ended" not in err, (out, err[-600:])
 
 
 def test_flush_waits_for_a_busy_vpu(tmp_path):
@@ -780,14 +796,45 @@ print(k)
 
 @pytest.mark.parametrize("bframes", [0, 3])
 def test_an_end_that_mpp_does_not_report_is_found(tmp_path, bframes):
-    """Two seconds of silence after the last input: for flush(), and for a reader, which has no limit of its own."""
+    """Five seconds of silence after the last input: for flush(), and for a reader, which has no limit of its own."""
     out, err = shimmed(tmp_path, "noend", "slow(); d = rcdl.VideoDecoder(codec='h264'); d.feed(es)" + COUNT, bframes, 20)
-    assert out[0] == "20" and out[2] == "True" and 1.9 < float(out[1]) < 4, out
+    assert out[0] == "20" and out[2] == "True" and 4.9 < float(out[1]) < 7, out
     assert err.count("did not report the end") == 1
     if FFMPEG_IN_RCDL:
         out, err = shimmed(tmp_path, "noend", "slow(); t = time.monotonic()\n"
                            "print(sum(1 for _ in rcdl.MediaReader(sys.argv[1])), time.monotonic() - t)", bframes, 20)
-        assert out[0] == "20" and float(out[1]) < 6 and err.count("did not report the end") == 1
+        assert out[0] == "20" and float(out[1]) < 9 and err.count("did not report the end") == 1
+
+
+def test_the_end_goes_in_though_the_caller_holds_every_buffer(tmp_path):
+    """The bytes kept back from an H.265 stream need a buffer too before the end can be fed."""
+    out, _ = shimmed(tmp_path, "none", """
+d, held, i = rcdl.VideoDecoder(codec="h265", extra_buffers=1), [], 0
+aus[1:] = [a[4:] for a in aus[1:]]
+for a in aus:  # (until it takes no more)
+    for _ in range(8):
+        ok = d.feed(a + b"\\0\\0\\0\\1")
+        while (p := d.receive(0)) is not None: held.append(p)
+        if ok: break
+    if not ok: break
+    i += 1
+before = len(held)
+while (p := d.flush()) is not None: held.append(p)
+print(i, before, len(held), d.end_of_stream)
+""", frames=40, codec="h265")
+    assert int(out[1]) < int(out[0]) == int(out[2]) and out[3] == "True", out
+
+
+def test_the_hint_about_held_frames_comes_with_a_long_feed(tmp_path):
+    _, err = shimmed(tmp_path, "none", """
+d, held, t = rcdl.VideoDecoder(codec="h264", extra_buffers=1), [], time.monotonic()
+i = 0
+while time.monotonic() - t < 5 and i < len(aus):
+    i += d.feed(aus[i], timeout_ms=1000)
+    p = d.receive(0)
+    if p is not None: held.append(p)
+""", frames=60)
+    assert err.count("frames are held and extra_buffers is 1") == 1, err[-600:]
 
 
 def test_receive_keeps_its_time_when_the_vpu_is_busy(tmp_path):
