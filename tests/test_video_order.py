@@ -408,6 +408,67 @@ def test_a_full_pool_is_no_error_while_pictures_come():
     assert n == len(want)
 
 
+def damaged(es, codec, at):
+    """The stream with the data of access unit `at` overwritten from its middle on."""
+    b = starts(es, codec) + [len(es)]
+    mid = (b[at] + b[at + 1]) // 2
+    return es[:mid] + bytes(0x55 ^ (i * 37 & 0x7F) | 1 for i in range(b[at + 1] - mid)) + es[b[at + 1]:]
+
+
+@pytest.mark.parametrize("codec", ["h264", "h265"])
+def test_pictures_without_their_reference_are_counted(codec):
+    es, want = make(codec, "p")
+    b = starts(es, codec)
+    dec = rcdl.VideoDecoder(codec=codec)
+    assert pump(dec, [es]) == want and dec.frames_dropped == 0
+    dec.reset()
+    same(pump(dec, [es[:b[25]] + es[b[26]:]]), want[:25] + want[40:])  # 25 is lost, 40 is the next key picture
+    assert dec.frames_dropped == 14 and dec.frames_decoded == FRAMES + 45
+    dec.reset()
+    assert dec.frames_dropped == 14
+    assert pump(dec, [es]) == want and dec.frames_dropped == 14
+
+
+def test_a_damaged_picture_is_counted():
+    # (H.264: in H.265 the hardware notices few of them)
+    es, want = make("h264", "p")
+    dec = rcdl.VideoDecoder(codec="h264")
+    got = pump(dec, [damaged(es, "h264", 25)])
+    assert dec.frames_dropped > 0 and len(got) + dec.frames_dropped == FRAMES
+
+
+@pytest.mark.parametrize("codec", ["h264", "h265"])
+@pytest.mark.parametrize("first", [0, 15])
+def test_an_intact_stream_drops_nothing(codec, first):
+    """Also one that is joined at a later key picture of open groups, with pictures that need earlier ones."""
+    es, want = make(codec, "open-gop")
+    begin = starts(es, codec) + [len(es)]
+    key = [i for i in range(FRAMES) if is_key(es[begin[i]:begin[i + 1]], codec)]
+    at = min(k for k in key if k >= first)
+    dec = rcdl.VideoDecoder(codec=codec)
+    got = pump(dec, [es[begin[at]:]])
+    assert dec.frames_dropped == 0, (key, at, len(got), dec.frames_dropped)
+    assert set(got) <= set(want)
+
+
+def is_key(au, codec):
+    kinds = [au[m + 3] for m in range(len(au) - 4) if au[m:m + 3] == b"\0\0\1"]
+    return any(k & 31 == 7 for k in kinds) if codec == "h264" else any(16 <= k >> 1 & 63 <= 21 for k in kinds)
+
+
+def test_a_reader_counts_damaged_pictures(tmp_path):
+    if not getattr(rcdl, "has_ffmpeg", lambda: hasattr(rcdl, "MediaReader"))():
+        pytest.skip("built without FFmpeg")
+    es, want = make("h264", "p")
+    name = tmp_path / "damaged.h264"
+    b = starts(es, "h264")
+    name.write_bytes(es[:b[25]] + es[b[26]:])
+    reader = rcdl.MediaReader(str(name))
+    n = sum(1 for _ in reader)
+    assert (n, reader.frames, reader.dropped) == (45, 45, 14)
+    assert reader.read() is None and reader.dropped == 14  # (readable after the end)
+
+
 @pytest.mark.parametrize("codec", ["h264", "h265", "vp8", "vp9", "av1"])
 def test_a_format_the_chip_lacks_is_named(codec):
     chip = open("/proc/device-tree/compatible", "rb").read()
@@ -504,3 +565,55 @@ def test_a_caller_that_holds_too_many_is_told(tmp_path):
     r = subprocess.run([sys.executable, "-c", HOLDS, str(tmp_path / "v.h264")], capture_output=True, text=True, timeout=60)
     assert r.returncode == 0 and "HELD 5" in r.stdout, r.stdout + r.stderr
     assert r.stderr.count("5 frames are held and extra_buffers is 4") == 1, r.stderr
+
+
+TWO_THREADS = """
+import random, sys, threading, rcdl
+es, codec, rounds = open(sys.argv[1], "rb").read(), sys.argv[2], int(sys.argv[3])
+rnd, out, waits, errors = random.Random(1), 0, 0, []
+
+def feed(dec, stop, at, size):
+    global waits
+    try:
+        while not stop.is_set():
+            if dec.feed(es[at:at + size], timeout_ms=20):
+                at = at + size if at + size < len(es) else 0
+            else:
+                waits += 1
+    except Exception as e:
+        errors.append(e)
+
+for i in range(rounds):
+    dec, stop, held = rcdl.VideoDecoder(codec=codec), threading.Event(), []
+    t = threading.Thread(target=feed, args=(dec, stop, 0, rnd.choice((700, 4096, 65536))))
+    t.start()
+    for part in range(3):
+        for _ in range(rnd.randrange(1, 30)):
+            f = dec.receive(5)
+            if f is not None:
+                out += 1
+                held = (held + [f])[-rnd.randrange(1, 5):]
+        if part < 2:
+            dec.reset()  # (while the other thread feeds, or waits in feed())
+    if i % 2:
+        del dec          # the thread that feeds has the last hold of it now
+    stop.set()
+    t.join(5)
+    assert not t.is_alive(), "feed() never came back"
+    dec = f = None
+assert not errors, errors[0]
+print("ROUNDS", rounds, "PICTURES", out, "WAITS", waits)
+"""
+
+
+@pytest.mark.parametrize("codec", ["h264", "h265"])
+def test_two_threads_with_reset_and_an_early_end(codec, tmp_path):
+    """One thread feeds and one receives, a stream with B-pictures; then the decoder still works as ever."""
+    es, want = make(codec, "b")
+    (tmp_path / "v").write_bytes(es)
+    r = subprocess.run([sys.executable, "-c", TWO_THREADS, str(tmp_path / "v"), codec, "200"], capture_output=True, text=True,
+                       timeout=150)
+    assert r.returncode == 0 and "ROUNDS 200" in r.stdout, r.stdout + r.stderr[-3000:]
+    pictures, waits = int(r.stdout.split()[3]), int(r.stdout.split()[5])
+    assert pictures > 1000 and waits > 50, r.stdout  # (or it has not tried what it is for)
+    same(pump(rcdl.VideoDecoder(codec=codec), [es]), want)

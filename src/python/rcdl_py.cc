@@ -1613,7 +1613,9 @@ NB_MODULE(rcdl_py, m) {
       .def_prop_ro("reconnects", &rcdl::MediaReader::reconnects)
       .def_prop_ro("last_error", &rcdl::MediaReader::lastError)
       .def_prop_ro("packets", &rcdl::MediaReader::packets)
-      .def_prop_ro("frames", &rcdl::MediaReader::frames);
+      .def_prop_ro("frames", &rcdl::MediaReader::frames)
+      .def_prop_ro("dropped", &rcdl::MediaReader::dropped,
+                   "Pictures left out because the decoder marked them as damaged");
 
   nb::class_<rcdl::MediaWriter>(m, "MediaWriter")
       .def(
@@ -1711,6 +1713,8 @@ NB_MODULE(rcdl_py, m) {
                    [](const rcdl::VideoDecoder& d) { return std::string(rcdl::DmaBuf::heapName(d.poolHeap())); },
                    "The heap the external frame pool came from (after any fallback)")
       .def_prop_ro("frames_decoded", &rcdl::VideoDecoder::framesDecoded)
+      .def_prop_ro("frames_dropped", &rcdl::VideoDecoder::framesDropped,
+                   "Pictures not handed out because the decoder marked them as damaged")
       .def_prop_ro("end_of_stream", &rcdl::VideoDecoder::endOfStream)
       .def_prop_ro("using_external_buffers", &rcdl::VideoDecoder::usingExternalBuffers)
       .def_prop_ro("codec",

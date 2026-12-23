@@ -6,6 +6,9 @@ RCDL 的所有重要变更都记录在这里。格式遵循 [Keep a Changelog](h
 
 ## [Unreleased]
 
+### 新增
+- **读得到有多少帧因为损坏没有交出来。**`VideoDecoder.frames_dropped`（C++：`framesDropped()`）和 `MediaReader.dropped`（`dropped()`）：数据损坏或缺了参考帧、被解码器标错的画面，一直是悄悄丢掉的，现在有计数，默认行为不变。计数跨 `reset()`、重连和循环累加，结束或出错后仍可读，别的线程也可以读。大于 0 说明丢过数据，不说明有多少画面受影响；等于 0 也不证明每一帧都对：硬件不是每种损坏都看得出来（H.265 尤其如此），引用了坏帧的后续帧常常照样交出来，直到下一个关键帧。
+
 ### 变更
 - **`VideoDecoder` 现在按显示顺序输出。**以前带 B 帧的 H.264 / H.265 码流是按解码顺序出来的，文档却说是显示顺序：125 帧里有 20 帧（H.264）到 62 帧（H.265）比前一帧更早，影响跟踪、录像和按帧号对齐的程序；`MediaReader`、`decode_video`、检测流水线和 ROS 2 的解码节点也一样。现在要等显示在它前面的帧，所以带 B 帧的码流会晚一点：每帧间隔 20 ms 时最多晚 68 ms（H.264）和 85 ms（H.265），最后一两帧在 `feed_end_of_stream()` 之后由 `flush()` 给出，只调用 `receive()` 而不收尾的程序会少拿到它们。没有 B 帧的码流（多数摄像头）顺序和延迟都不变。要恢复以前的行为：`VideoDecoder(immediate_out=True)`（C++：`VideoDecConfig::immediate_out`，默认值由 true 改为 false），自己按 `pts_us` 排序。
 - **新选项 `fast_first_frame`（C++ 与 Python）。**H.264 的关键帧是否不等后面的帧就输出。`VideoDecoder` 对 H.264 默认打开；`MediaReader` 读文件时关闭，读直播源时打开。H.265 默认关闭，不增加延迟。

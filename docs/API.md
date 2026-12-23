@@ -191,7 +191,7 @@ through `MediaReader` below.
 
 | | |
 |---|---|
-| `VideoDecoder(codec="h264", format="nv12", external_buffers=True, buffer_count=0, extra_buffers=4, immediate_out=False, fast_first_frame=None, pool_heap="system")` | `.feed(bytes)` / `.receive(timeout_ms)` / `.flush()`, `.pool_heap` |
+| `VideoDecoder(codec="h264", format="nv12", external_buffers=True, buffer_count=0, extra_buffers=4, immediate_out=False, fast_first_frame=None, pool_heap="system")` | `.feed(bytes)` / `.receive(timeout_ms)` / `.flush()`, `.pool_heap`, `.frames_decoded`, `.frames_dropped` |
 | `VideoFrame` | `.width .height .width_stride .height_stride .fd .format .pts_us .below_4g .yuv_range .yuv_matrix`, `.to_numpy()`, `.letterbox(w, h)`, `.draw_rects(boxes, color, thickness=2, backend="auto")`, `.make_writable()`, `.release()` |
 | `VideoEncoder(width, height, codec="h264", bitrate_kbps=4000, rc="cbr", studio_range=None, matrix="auto")` | `.feed_frame(frame)` (zero copy) / `.feed(array, w, h)` / `.receive()` / `.flush()` / `.extra_data` / `.last_packet_was_keyframe` |
 | `JpegEncoder(w, h, quality=80)` / `JpegDecoder()` | `.encode(array)` / `.encode_frame(frame)` / `.decode(bytes)` |
@@ -225,6 +225,19 @@ then raises an error that names both. AV1 has to be 4:2:0 with 8 or 10 bits;
 `feed()` raises an error that names any other format. A stream that had a key
 picture and ends without giving one picture is an error too, from `flush()`,
 `receive()` or `MediaReader`.
+
+`frames_dropped` counts the pictures that were not handed out because the
+decoder marked them as damaged: their data was broken, or a picture they refer
+to is missing. It goes on counting over `reset()`, like `frames_decoded`, and
+may be read from any thread. More than 0 says that data was lost, not how much
+of the video suffered; and 0 does not prove that every picture is right. The
+hardware does not notice all broken data, least of all in H.265; pictures that
+refer to a broken one are often handed out, wrong, until the next key picture;
+and a picture that never arrived is not counted itself. Pictures that are left
+out at the very start of a stream, because they need earlier ones or are shown
+before its first key picture, are no damage and are not counted. An intact
+stream can give a count when it uses something the chip cannot decode, or has
+single fields without their partner.
 
 `VideoEncoder`'s `studio_range` and `matrix` say what its input's YUV is, and
 are written into the stream (the VUI), so the encoded video reads back as it
@@ -278,7 +291,8 @@ for frame in cam:        # each frame as it arrives
 A live source is read with low latency (RTSP over TCP, packets handed on as
 they come, the first picture at the first key frame) and is **opened again
 when it drops** (`reconnect=-1`: without end; `cam.reconnects`,
-`cam.last_error` say what happened). `cam.stop()` from another thread ends a
+`cam.last_error` say what happened, `cam.dropped` counts damaged pictures that
+were left out, like `frames_dropped` above). `cam.stop()` from another thread ends a
 waiting read. A file plays once, or over and over with `loop=True`. Options
 for libavformat go in `options={"rtsp_transport": "udp", ...}`.
 `read_packet()` gives the compressed access units instead (Annex-B, parameter

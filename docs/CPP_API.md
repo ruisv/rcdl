@@ -266,7 +266,9 @@ decoding. The pool grows by what the stream itself needs, up to 26 buffers;
 `VideoDecConfig::buffer_count` is only where it starts. A stream that cannot be
 decoded throws: a codec the chip lacks in the constructor, an AV1 format other
 than 4:2:0 with 8 or 10 bits in `feed()`, one that gave no picture at all at its
-end. `VideoFrame` is move-only
+end. `framesDropped()` counts the pictures left out because the decoder marked
+them as damaged; 0 does not prove that all are right (see
+[API.md](API.md)). `VideoFrame` is move-only
 and returns its buffer in the destructor — let it go out of scope, or
 `reset()` it.
 
@@ -306,7 +308,7 @@ while (cam.read(f)) pipe.process(f.view());                      // VPU -> RGA -
 protocols (RTSP, RTMP, HLS, SRT, HTTP, UDP, TCP), and the board's VPU the
 decoding: no pixel passes through FFmpeg. A live source is read with low
 latency and opened again when it drops (`MediaReaderConfig::reconnect`;
-`reconnects()`, `lastError()`); `stop()` from another thread ends a waiting
+`reconnects()`, `lastError()`, `dropped()`); `stop()` from another thread ends a waiting
 `read()`, and `MediaReaderConfig::interrupt` (a function the reading thread
 polls) also gives up an open still in progress, which `stop()` cannot reach.
 Frames say what their YUV is: the stream's VUI, else the container's, else

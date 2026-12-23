@@ -115,6 +115,9 @@ class MediaReader {
   /// Video packets taken from the source, and frames decoded from them.
   std::uint64_t packets() const noexcept;
   std::uint64_t frames() const noexcept;
+  /// Pictures left out because they came out damaged, see VideoDecoder::framesDropped(). Like the
+  /// others it counts over reconnects and loops, and stays readable after the end or an error.
+  std::uint64_t dropped() const noexcept;
 
  private:
   struct Impl;

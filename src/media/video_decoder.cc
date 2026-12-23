@@ -189,6 +189,7 @@ struct MjpegStream {
   std::deque<VideoFrame> ready;
   bool eos = false;
   std::uint64_t frames = 0;
+  std::atomic<std::uint64_t> dropped{0};
   int width = 0, height = 0, hor_stride = 0, ver_stride = 0;
 
   explicit MjpegStream(PixelFormat format) : jpeg(format) {}
@@ -236,8 +237,9 @@ struct MjpegStream {
       ver_stride = v.effHStride();
       ++frames;
       ready.push_back(std::move(f));
+    } else {
+      ++dropped;  // (an image the VPU refuses is skipped, as a decoder skips a broken picture)
     }
-    // (an image the VPU refuses is skipped, as a decoder skips a broken picture)
   }
 
   void feed(const std::uint8_t* data, std::size_t size, std::uint64_t pts_us) {
@@ -314,6 +316,8 @@ struct VideoDecoder::Impl {
   bool eos_fed = false;
   bool eos_seen = false;
   std::uint64_t frames = 0;
+  std::uint64_t frames_before_ = 0;       // `frames` at the last reset()
+  std::atomic<std::uint64_t> dropped{0};  // pictures not handed out because they were marked bad
 
   // Cached MPP timeout settings. The feeder only touches the input pair and the
   // drainer only the output pair, so these need no lock. `*_ctl_ok` goes false
@@ -337,7 +341,9 @@ struct VideoDecoder::Impl {
       return;
     }
     const MppCodingType coding = mpp::codingType(cfg.codec);
-    if (mpp_check_support_format(MPP_CTX_DEC, coding) != MPP_OK) {
+    // (MPP's own check lets VP8 pass on the RK3576, which has no decoder for it)
+    const bool lacks = cfg.codec == VideoCodec::VP8 && std::string(chipName()) == "RK3576";
+    if (lacks || mpp_check_support_format(MPP_CTX_DEC, coding) != MPP_OK) {
       throw Error(-1, std::string("VideoDecoder: ") + chipName() + "'s VPU does not decode " + codecName(cfg.codec));
     }
     mpp::check(mpp_create(&ctx, &mpi), "mpp_create");
@@ -589,6 +595,14 @@ struct VideoDecoder::Impl {
       }
     }
     if (key_search_.found(cfg.codec, data, size)) key_fed_ = true;
+  }
+
+  // Where a stream begins with an open group, MPP leaves out the pictures that need earlier ones,
+  // with the same mark that a broken picture nothing refers to gets. They come before the second
+  // picture that is handed out, and they are no damage.
+  bool atStart() {
+    std::lock_guard<std::mutex> lock(mu_);
+    return frames - frames_before_ <= 1;
   }
 
   // MPP does not report the end of an H.265 stream in which it found no picture. So when nothing at
@@ -1044,11 +1058,13 @@ struct VideoDecoder::Impl {
       // parser asking for it to be thrown away. Either way the pixels are not
       // the picture the stream describes, so hand back the slot rather than
       // pass a corrupt frame down a detection pipeline.
-      const bool bad = mpp_frame_get_errinfo(frame) != 0 || mpp_frame_get_discard(frame) != 0;
+      const bool damaged = mpp_frame_get_errinfo(frame) != 0;
+      const bool bad = damaged || mpp_frame_get_discard(frame) != 0;
       MppBuffer buf = mpp_frame_get_buffer(frame);
       if (bad || buf == nullptr) {
         // A buffer-less frame is normal: it is how MPP delivers the end-of-
         // stream marker once the reorder queue has drained.
+        if (buf != nullptr && (damaged || !atStart())) ++dropped;
         mpp_frame_deinit(&frame);
         if (eos) checkGaveAny();
         if (eos || Clock::now() >= deadline) return false;
@@ -1143,6 +1159,7 @@ void VideoDecoder::reset() {
   impl_->key_search_.reset();
   impl_->waiting_.reset();
   impl_->any_out_ = false;
+  impl_->frames_before_ = impl_->frames;
   impl_->silent_.reset();
   impl_->starved_.reset();
   impl_->grown_ = false;
@@ -1178,6 +1195,10 @@ std::uint64_t VideoDecoder::framesDecoded() const noexcept {
   std::lock_guard<std::mutex> lock(impl_->mu_);
   if (impl_->mjpeg) return impl_->mjpeg->frames;
   return impl_->frames;
+}
+
+std::uint64_t VideoDecoder::framesDropped() const noexcept {
+  return impl_->mjpeg ? impl_->mjpeg->dropped.load() : impl_->dropped.load();
 }
 
 bool VideoDecoder::endOfStream() const noexcept {
@@ -1221,6 +1242,7 @@ int VideoDecoder::widthStride() const noexcept { return 0; }
 int VideoDecoder::heightStride() const noexcept { return 0; }
 VideoCodec VideoDecoder::codec() const noexcept { return VideoCodec::H264; }
 std::uint64_t VideoDecoder::framesDecoded() const noexcept { return 0; }
+std::uint64_t VideoDecoder::framesDropped() const noexcept { return 0; }
 bool VideoDecoder::endOfStream() const noexcept { return false; }
 bool VideoDecoder::usingExternalBuffers() const noexcept { return false; }
 

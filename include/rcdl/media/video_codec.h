@@ -160,6 +160,13 @@ class VideoDecoder {
   int heightStride() const noexcept;
   VideoCodec codec() const noexcept;
   std::uint64_t framesDecoded() const noexcept;
+  /// Pictures not handed out because the decoder marked them as damaged: their data was broken, or
+  /// a picture they refer to is missing. Counted over reset() like framesDecoded(); may be read
+  /// from any thread. More than 0 says that data was lost, not how many pictures suffered, and 0
+  /// does not prove that every picture is right: the hardware does not notice all broken data,
+  /// least of all in H.265, and pictures that refer to a broken one are often handed out, wrong,
+  /// until the next key picture. A picture that never arrived is not counted itself.
+  std::uint64_t framesDropped() const noexcept;
   bool endOfStream() const noexcept;
   /// True when frames come from an RCDL-allocated buffer group (see
   /// VideoDecConfig::external_buffers) — false if it fell back to MPP's pool.
