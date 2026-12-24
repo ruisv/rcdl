@@ -758,6 +758,19 @@ def convert(src_dir, dst_dir, precision="fp16", rotate=True, seed=0, w4="", sour
     if ernie:  # its replies close with eos (</s>), the template's own end of a turn
         stops = [special[tcfg["eos_token"]]]
     dialect = "lfm3" if liquid else "paddleocr_vl" if ernie else "qwen3" if dense else "qwen3.5"
+    # StartLux-Decision folders: the typed-question read-out config travels with the weights, and
+    # model.json records how the prompt is read (Instant folders read it bidirectionally).
+    decision = None
+    if os.path.exists(os.path.join(src_dir, "decision_config.json")):
+        shutil.copyfile(os.path.join(src_dir, "decision_config.json"),
+                        os.path.join(dst_dir, "decision_config.json"))
+        copied.append("decision_config.json")
+        dcfg = json.load(open(os.path.join(src_dir, "decision_config.json")))
+        mode = cfg.get("jev_prompt_attention") or dcfg.get("prompt_attention") or "causal"
+        if mode not in ("causal", "bidirectional"):
+            raise ValueError(f"decision_config.json: unknown prompt_attention {mode!r}")
+        decision = {"config": "decision_config.json", "prompt_attention": mode,
+                    "format": dcfg.get("format"), "auto_think": dcfg.get("auto_think")}
     manifest = {
         "format": "rcdl-llm",
         "version": FORMAT_VERSION,
@@ -772,6 +785,8 @@ def convert(src_dir, dst_dir, precision="fp16", rotate=True, seed=0, w4="", sour
         "converter": {"fp16_rounded_to_zero": stats["zeroed"], "fp16_subnormal": stats["subnormal"]}
         if precision == "fp16" else {"largest_weight_scale": stats["max_w8_scale"]},
     }
+    if decision is not None:
+        manifest["decision"] = decision
     if d1:
         if "calibration.json" not in copied:
             raise ValueError(f"calibration.json missing in {src_dir}: d1's answers need its calibration")

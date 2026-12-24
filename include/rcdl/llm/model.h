@@ -203,14 +203,17 @@ class Model {
   int ropePosition() const;
 
   /// A whole sequence at once, each layer over all of it before the next
-  /// (d1's one-pass decisions): `n` token ids, each negative one standing for
+  /// (one-pass decisions): `n` token ids, each negative one standing for
   /// the next row of `rows` (an image's, [hidden] floats in the checkpoint's
-  /// own basis). `state` -1: causal attention, feed()'s arithmetic. Else d1's
-  /// "set" mask on the global attention layers: the positions before `state`
-  /// see every position, a later one the state's and those of its own
-  /// question (`group`: one number per position, -1 in the state, each
-  /// question's positions in one run); convolution and sliding-window layers
-  /// stay causal. Writes the final norm's output (the head's input, in the
+  /// own basis). `state` -1: causal attention, feed()'s arithmetic.
+  /// `state` -2: StartLux Instant's prompt-bidirectional attention — every
+  /// position sees the whole sequence in the global attention layers;
+  /// convolution and sliding-window layers stay causal. Else d1's "set" mask
+  /// on the global attention layers: the positions before `state` see every
+  /// position, a later one the state's and those of its own question
+  /// (`group`: one number per position, -1 in the state, each question's
+  /// positions in one run); convolution and sliding-window layers stay
+  /// causal. Writes the final norm's output (the head's input, in the
   /// residual rotation's basis on a rotated w8 model) at the positions
   /// want[0..n_want) to out ([n_want][hidden]). Empties the context, before
   /// and after.

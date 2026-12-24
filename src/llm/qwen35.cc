@@ -2591,6 +2591,10 @@ struct Model::Impl {
     const float scale = 1.f / std::sqrt(float(D));
     const int gstride = encGateStride();
     auto posOf = [&](int t) { return row_pos ? row_pos[t] : pos0 + t; };
+    // state == -2: StartLux's prompt-bidirectional attention (every position sees the whole
+    // sequence); state >= 0: d1's set mask (a state position sees all, a question its state
+    // and itself).
+    auto seesAll = [&](int p) { return state == -2 || p < state; };
     struct Batch {
       int t0, br, end, lo, hi, skip0, skip1, jn, j_eff;
     };
@@ -2598,12 +2602,12 @@ struct Model::Impl {
     int nb = 0;
     for (int t = 0; t < rows;) {
       const int p0 = posOf(t);
-      const bool is_st = p0 < state;
+      const bool is_st = seesAll(p0);
       const int end = is_st ? n : qhi[p0], lo = is_st ? n : state, hi = is_st ? n : qlo[p0];
       int e = t + 1;
       while (e < rows && e - t < max_br) {
         const int pe = posOf(e);
-        if (is_st ? (pe >= state) : (pe < state || qlo[pe] != hi)) break;
+        if (is_st ? !seesAll(pe) : (seesAll(pe) || qlo[pe] != hi)) break;
         ++e;
       }
       const int jn = (end + 15) / 16 * 16;
@@ -2741,7 +2745,7 @@ struct Model::Impl {
     pr.u_last.reserve(size_t(n));
     for (int p = 0; p < n; ++p)
       if (pr.need_u[size_t(p)]) pr.u_last.push_back(int32_t(p));
-    if (NL >= 2 && state >= 0 && layers[size_t(NL - 2)].attn && !layers[size_t(NL - 2)].window &&
+    if (NL >= 2 && (state >= 0 || state == -2) && layers[size_t(NL - 2)].attn && !layers[size_t(NL - 2)].window &&
         int(pr.u_last.size()) < n) {
       pr.prev_glob = true;
     }
@@ -2813,9 +2817,10 @@ struct Model::Impl {
 
   /// Model::encode: every position's residual stream (its token's embedding, or the next given row),
   /// then layer by layer every block of positions (layerForward: feed()'s arithmetic for a block);
-  /// under the set mask (state >= 0) a global attention layer's keys and values for every position
-  /// first, then its attention (attentionMasked) and the rest of it. The final norm of the wanted
-  /// positions into out. The context is emptied before and after.
+  /// under the set mask (state >= 0) or StartLux's bidirectional prompt mask (state == -2) a global
+  /// attention layer's keys and values for every position first, then its attention
+  /// (attentionMasked) and the rest of it. The final norm of the wanted positions into out. The
+  /// context is emptied before and after.
   void encode(const int32_t* ids, int n, const float* emb, int state, const int32_t* group, const int32_t* want,
               int n_want, float* out) {
     if (n <= 0) fail("encode: no tokens");
@@ -2823,6 +2828,8 @@ struct Model::Impl {
     if (n > opt.max_context)
       fail("encode: " + std::to_string(n) + " tokens past max_context " + std::to_string(opt.max_context));
     if (state > n) fail("encode: a state past the sequence");
+    // state -2: StartLux's bidirectional prompt attention on the global attention layers (every
+    // position sees every position), linear and sliding-window layers causal, as in state -1.
     std::vector<int32_t> qlo, qhi;  // each question position's question: [start, end)
     if (state >= 0) {
       qlo.assign(size_t(n), 0), qhi.assign(size_t(n), 0);
@@ -2882,10 +2889,11 @@ struct Model::Impl {
   /// encode's layers one block after another (LoadOptions::overlap off, or one block).
   void encodeLayers(float* hs, int n, int state, const int32_t* qlo, const int32_t* qhi, const EncodePrune& pr) {
     const int C = pass[kBlock].M, QH = aHeads * aDim, gstride = encGateStride();
+    const bool masked = state >= 0 || state == -2;
     const int loop_end = pr.last_sconv ? NL - 1 : L1;
     for (int l = L0; l < loop_end; ++l) {
       Layer& L = layers[size_t(l)];
-      if (state < 0 || !L.attn || L.window) {
+      if (!masked || !L.attn || L.window) {
         for (int p0 = 0; p0 < n; p0 += C) {
           const int rows = std::min(C, n - p0);
           layerForward(L, passFor(rows), rows, p0, hs + size_t(p0) * H, false);
@@ -2930,7 +2938,8 @@ struct Model::Impl {
   /// enc_gate (each position its own place).
   void encodeLanes(float* hs, int n, int state, const int32_t* qlo, const int32_t* qhi, const EncodePrune& pr) {
     const int C = pass[kBlock].M, nb = (n + C - 1) / C, QH = aHeads * aDim, gstride = encGateStride();
-    if (state >= 0) {
+    const bool masked = state >= 0 || state == -2;
+    if (masked) {
       if (enc_q.size() < size_t(n) * QH) enc_q.resize(size_t(n) * QH);
       if (gstride && enc_gate.size() < size_t(n) * gstride) enc_gate.resize(size_t(n) * gstride);
     }
@@ -2946,7 +2955,7 @@ struct Model::Impl {
       try {
         for (int l = L0; l < loop_end && !err; ++l) {
           Layer& L = layers[size_t(l)];
-          const bool set = state >= 0 && L.attn && !L.window;
+          const bool set = masked && L.attn && !L.window;
           const bool prune_this = pr.prev_glob && l == NL - 2;
           const uint8_t* need_q = prune_this ? pr.need_u.data() : nullptr;
           for (int b = which; b < nb && !err; b += 2) {
