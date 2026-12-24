@@ -352,6 +352,8 @@ if(RCDL_BUILD_EXAMPLES)
   if(RCDL_HAVE_RGA AND RCDL_HAVE_MPP)
     rcdl_example(rga_cpu_cache)  # the CPU and RGA one after the other on the same dma-buf
     target_link_libraries(rga_cpu_cache PRIVATE rcdl_npu ${CMAKE_DL_LIBS})
+    rcdl_example(rga_failure)  # RGA made to fail: an error when it was asked for, the CPU with Auto
+    target_link_libraries(rga_failure PRIVATE ${CMAKE_DL_LIBS})
   endif()
   rcdl_example(det_demo)
   rcdl_example(video_decode)

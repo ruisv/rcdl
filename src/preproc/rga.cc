@@ -1062,14 +1062,16 @@ LetterboxInfo rgaLetterbox(const ImageView& dst, const ImageView& src, std::uint
   //    same queue, in order. See the comment on greySource() for what the CPU
   //    fill measured before this replaced it.
   const bool hw_border = has_border && tryGreyBlit(out, im_rect{0, 0, dst.width, dst.height}, pad);
-  // The CPU would have to paint the border next to the picture, in cache lines the two share, and
-  // on this buffer nothing can bring those lines up to date first: the CPU does all of it.
-  if (has_border && !hw_border && out.no_fd_sync) return detail::letterboxOnCpu(dst, src, pad, yuv);
 
   // 2. Crop, scale and colour-convert into the centred rectangle in one pass,
   //    on top of the grey the step above laid down.
   applyCsc(&d, csc);
   process(s, d, srect, drect, src, dst, "letterbox blit", core);
+
+  // The CPU would have to paint the border next to the picture, in cache lines the two share, and
+  // on this buffer nothing can bring those lines up to date first: the CPU does all of it. After
+  // the blit, so that an RGA that does not work at all is still an error, not a slow success.
+  if (has_border && !hw_border && out.no_fd_sync) return detail::letterboxOnCpu(dst, src, pad, yuv);
 
   // 3. Border, the fallback: the CPU paints only the bands the blit did not
   //    cover, and only AFTER it. That order is the lesser evil — filling first

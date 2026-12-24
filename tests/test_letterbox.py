@@ -31,6 +31,8 @@ import sys
 import numpy as np
 import pytest
 
+import board_models as bm
+
 
 # --------------------------------------------------------------------------- #
 # numpy reference                                                              #
@@ -293,6 +295,29 @@ def test_the_cpu_and_rga_see_what_the_other_wrote(rga, request):
     p = subprocess.run([str(exe), *args], capture_output=True, text=True, timeout=600)
     print("\n" + p.stdout)
     assert p.returncode == 0, p.stdout + p.stderr
+
+
+def test_an_rga_that_fails_is_reported_or_replaced(rga):
+    """Every RGA job of a process made to fail, or only the border's: backend "rga" raises, "auto"
+    gives the CPU's picture and says so. Letterbox, resize, colour conversion, the crops of
+    Classifier and ImageEmbedder, PromptableSegmenter, reidPreprocess(), fills and outlines."""
+    exe = pathlib.Path(__file__).resolve().parent.parent / "build" / "rga_failure"
+    if not exe.exists():
+        pytest.skip("build/rga_failure is not built")
+    chip = "rk3576" if rga.npu_core_count() == 2 else "rk3588"
+    ran = 0
+    for ext in ("rknn", "rnpu"):
+        cls, enc, dec = (bm.find_model(f"{n}_{chip}.{ext}") for n in (
+            "resnet18", "edge_sam_3x_encoder_fp16", "edge_sam_3x_decoder_fp16"))
+        if ext == "rnpu" and cls is None:
+            continue
+        p = subprocess.run([str(exe), cls or ""] + ([enc, dec] if enc and dec else []), capture_output=True,
+                           text=True, errors="replace", timeout=300)
+        table = "\n".join(x for x in p.stdout.splitlines() if x.endswith((" ok", " WRONG", "documented")))
+        print(f"\n{ext}\n{table}")
+        assert p.returncode == 0, table + p.stdout[-1500:] + p.stderr[-1500:]
+        ran += 1
+    assert ran
 
 
 def test_a_forked_child_can_free_buffers_while_rga_runs(rga):
