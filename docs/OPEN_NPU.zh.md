@@ -22,6 +22,7 @@ rknpu 内核驱动，自己的编译器和量化工具把 ONNX 模型转成 `.rn
 本页是总览：后端如何构成，如何编译和检查模型，如何调试模型，代码依赖哪些硬件行为，以及
 如何扩展后端。上面的指南会完整介绍每一部分。
 
+- [选哪种模型文件：`.rnpu` 还是 `.rknn`](#which-model-file)
 - [现状与范围](#现状与范围)
 - [RK3576](#rk3576)
 - [架构](#架构)
@@ -32,6 +33,91 @@ rknpu 内核驱动，自己的编译器和量化工具把 ONNX 模型转成 `.rn
 - [硬件规律](#硬件规律)
 - [扩展后端](#扩展后端)
 - [测试](#测试)
+
+<a id="which-model-file"></a>
+## 选哪种模型文件：`.rnpu` 还是 `.rknn`
+
+`.rnpu` 由 RCDL 自带的运行时执行，`.rknn` 由瑞芯微的 librknnrt 执行。两种文件用同一个 `Engine`
+打开，检测、分割、语音等任务接口也相同。
+
+| 你的情况 | 建议 | 原因 |
+|---|---|---|
+| RK3576 | **`.rnpu`** | `.rknn` 在 0.12.1 及以前可能返回旧数据，之后的版本已修复，但要慢一些（[见下](#rknn-on-rk3576)） |
+| RK3588 / RK3588S | 两种都可以 | 主要在 NPU 上运行的 CNN，`.rnpu` 更快（[测量结果](#现状与范围)） |
+| RK3588 / RK3588S，唤醒词编码器 | **`.rnpu`** | 板上有别的程序大量读写内存，或同时开几个这个模型的 `Engine` 时，它在 librknnrt 上每次的输出会变（[测量结果](API.md#keyword-spotting-wake-word)） |
+| RK356x | `.rknn` | RCDL 自带的运行时不支持这些芯片；RCDL 在 RK356x 上也没有测试过 |
+| 只有 `.rknn`，没有 ONNX | `.rknn` | `.rnpu` 要从 ONNX 编译 |
+| 大语言模型 | RCDL 的模型目录 | 只由 RCDL 自带的引擎运行，不经过 librknnrt（[LLM.zh.md](LLM.zh.md)） |
+
+不是每个模型都是 `.rnpu` 更快：在 RK3576 单核上，ResNet-18（int8）用 `.rnpu` 要 3.7 ms，
+用 librknnrt 是 3.4 ms（[条件和其他模型](#rk3576)）。在意速度时，请用自己的模型在自己的板子上测一次。
+
+### 换成 `.rnpu`
+
+Hugging Face 上的 `.rnpu` 和 `.rknn` 放在同一个仓库里，文件名只差后缀（少数模型只有 `.rnpu`）。
+文件名里的 `rk3588` 不用管：同一份 `.rnpu` 也能在 RK3576 上运行。
+
+```bash
+curl -LO https://huggingface.co/ruisv/rcdl-yolo/resolve/main/yolov8n_rk3588.rnpu
+```
+
+**直接打开它，** 程序其余部分不变：
+
+```python
+engine = rcdl.Engine("yolov8n_rk3588.rnpu")
+```
+
+在 C++ 里自己读 `outputData()` 的程序要注意：`.rnpu` 的输出都是 FLOAT32、NCHW；`.rknn` 的输出
+保持模型自己的编码。
+
+**不改程序，** 把 `.rnpu` 放在 `.rknn` 旁边，文件名相同，然后设环境变量：
+
+```bash
+RCDL_OPEN_NPU=1 python my_app.py
+```
+
+要对整台机器生效，就在 `/etc/rcdl/rcdl.conf` 里写一行 `open_npu = 1`。环境变量优先：
+`RCDL_OPEN_NPU=0` 会让这个程序仍用 `.rknn`。旁边没有同名的 `.rnpu` 时，照常加载 `.rknn`，
+**没有任何提示**。RK356x 上不要设这一项：找到 `.rnpu` 就会加载它，然后报错。
+
+**确认实际用的是哪一个：**
+
+```python
+print(engine.sdk_version())   # .rnpu 显示 "rcdl open npu"，.rknn 显示 librknnrt 的版本
+```
+
+自己的模型从 ONNX 编译，见 [NPU_COMPILER.zh.md](NPU_COMPILER.zh.md)。
+
+<a id="rknn-on-rk3576"></a>
+### RK3576 上的 `.rknn`
+
+**0.12.1 及以前的版本请升级，或者改用 `.rnpu`。** 这些版本里，`.rknn` 模型偶尔返回一部分上一次
+推理的结果，不报任何错；我们在 RK3576 上测 YOLOv8n，每千次推理出现 0.5 到 6 次。原因在 librknnrt：
+它用 CPU 写出一部分输出，运行结束时又直接丢弃缓存，还没写进内存的部分就丢了。不经过 RCDL、直接用
+librknnrt 的程序也会遇到。`.rnpu` 不使用 librknnrt，没有这个问题。同样的测试在 RK3588S 上没有出错。
+
+之后的版本由 `Engine` 先写回、再丢弃缓存，结果不再出错。代价是 YOLOv8n 单个 `Engine` 每秒的推理
+次数少 3 % 到 6 %：两次测量分别少 3.0 % ± 1.1 和 5.6 % ± 2.1。
+`dup()` 也慢一些：它要再读一次模型文件，YOLOv8n 从约 25 ms 变为 45 ms。
+
+**自己调用 `rknn_run` 的程序**在 RK3576 上要自己做这一步，直接用 librknnrt 或通过
+`Engine::handle()` 都一样。`Engine` 建立的上下文已经带有这个标志；自己建立上下文时，要在
+`rknn_init` 里加上：
+
+```cpp
+rknn_init(&ctx, model, size, RKNN_FLAG_DISABLE_FLUSH_OUTPUT_MEM_CACHE, nullptr);
+// ... 输入和输出照常用 rknn_create_mem() 和 rknn_set_io_mem()
+for (rknn_tensor_mem* out : outputs)  // 只做一次，在第一次运行之前
+  rknn_mem_sync(ctx, out, RKNN_MEMORY_SYNC_TO_DEVICE);  // 新内存清零时留在缓存里的内容，先写出去
+
+rknn_run(ctx, nullptr);
+for (rknn_tensor_mem* out : outputs) {
+  rknn_mem_sync(ctx, out, RKNN_MEMORY_SYNC_TO_DEVICE);    // 先把 CPU 缓存写进内存
+  rknn_mem_sync(ctx, out, RKNN_MEMORY_SYNC_FROM_DEVICE);  // 再丢弃缓存，之后才读输出
+}
+```
+
+不要用 `rknn_dup_context` 复制这样的上下文，它不带过去这个标志；请用 `Engine::dup()`。
 
 ## 现状与范围
 

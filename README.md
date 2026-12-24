@@ -76,6 +76,7 @@ bash Miniforge3-Linux-aarch64.sh -b -p ~/miniforge3 && ~/miniforge3/bin/conda in
 - **自研 NPU 栈（`.rnpu`）：** RK3588 / RK3588S，已在两块板子、两种 BSP 内核（6.1.118、6.1.141）上验证；RK3576，已在一块板子（内核 6.1.141）上用 80 个模型验证，[直接用同一份 `.rnpu` 文件](docs/OPEN_NPU.zh.md#rk3576)；大语言模型也用同一份模型目录（[速度](docs/LLM.zh.md#在-rk3576-上)）。
 - **官方运行时（`.rknn`）：** RKNPU2 支持的平台都能加载，包括 RK3576、RK356x。主要在 RK3588 / RK3588S 上测试；RK3576 在一块板子上用少量模型（分类、检测、VAD、声码器）和 1080p 视频测过，**RK356x 未测试**；
   在其他芯片上要用为该芯片编译的 `.rknn`（`target_platform` 不同），Hugging Face 上的 `.rknn` 都是 RK3588 版本（`.rnpu` 两种芯片都能用）。
+- **选哪种文件：** RK3576 上建议用 `.rnpu`，RK3588 / RK3588S 上两种都可以。原因和切换方法见[选哪种模型文件](docs/OPEN_NPU.zh.md#which-model-file)。
 
 **要求：** Linux aarch64，瑞芯微 BSP 内核（rknpu 驱动 0.9.x；主线内核的 rocket 驱动暂不支持），当前用户在 `video` 和 `render` 组里。源码构建、权限设置和常见问题见 [`docs/INSTALL.md`](docs/INSTALL.md)。
 

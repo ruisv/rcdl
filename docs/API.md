@@ -55,11 +55,9 @@ engine.swap_input(0)             # the next run() reads fd[0], and fd[1] is free
 Never call `.set_input()` during `.run()`: it writes into the picture being read, and the result is a
 mixture of two, without an error. The detection pipelines do all this by themselves.
 
-**`.rknn` models on the RK3576: use a version after 0.12.1.** Up to 0.12.1 an `.rknn` could now and then
-return part of the previous run's output there, without an error (in our tests 0.5 to 6 times in a
-thousand runs of YOLOv8n). The cause is in librknnrt, so programs that use it without RCDL can see it too. RCDL now
-works around it, which costs YOLOv8n on one `Engine` 3 to 6 % of its
-speed (two measurements: 3.0 % ± 1.1 and 5.6 % ± 2.1). `.rnpu` models were never affected, and tests on an RK3588S did not show it.
+**`.rnpu` or `.rknn`?** On an RK3576 take the `.rnpu`; an `.rknn` needs a version after 0.12.1 there,
+since older ones could return part of the previous run's output. Reasons, cost and how to change over:
+[Which model file](OPEN_NPU.md#which-model-file) ([中文](OPEN_NPU.zh.md#which-model-file)).
 
 `float_inputs` names inputs whose tensor is a normalised **map** rather than
 image bytes — XFeat's InstanceNorm output is the case in this repo. Those are
@@ -1126,7 +1124,7 @@ With nothing else running, on random inputs, runs that differed out of 2400:
 | 4 | 467 | 0 |
 
 The open runtime (`RCDL_OPEN_NPU=1` with the `.rnpu` beside the `.rknn`, see
-[`OPEN_NPU.md`](OPEN_NPU.md)) also gave the same output in all of 4800 runs
+[Which model file](OPEN_NPU.md#which-model-file)) also gave the same output in all of 4800 runs
 under memory load.
 
 *What it does to the wake word.* In a small test (900 clips heard: two
@@ -1138,7 +1136,8 @@ Phrases close to the threshold were not tested.
 *Other models on librknnrt.* Always the same output: the other 46 `.rknn` builds
 in the registry under memory load, 20 runs each; and with four engines at once,
 2400 runs each, ResNet-18, YOLO11n, ArcFace R50, Silero VAD and the three parts of
-Paraformer (`t100`). This is about the RK3588.
+Paraformer (`t100`). This is about the RK3588; for the
+RK3576 see [Which model file](OPEN_NPU.md#which-model-file).
 
 ### Voice commands (closed set)
 

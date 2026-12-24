@@ -91,6 +91,9 @@ bash Miniforge3-Linux-aarch64.sh -b -p ~/miniforge3 && ~/miniforge3/bin/conda in
   **RK356x is not tested**. On another SoC, use a `.rknn` compiled for it (a
   different `target_platform`); the prebuilt `.rknn` files on Hugging Face
   are RK3588 builds (the `.rnpu` files run on both).
+- **Which file to take:** `.rnpu` on an RK3576; on an RK3588 / RK3588S either is
+  fine. The reasons, and how to change over, are in
+  [Which model file](docs/OPEN_NPU.md#which-model-file).
 
 **Requirements:** Linux aarch64, a Rockchip BSP kernel (rknpu driver 0.9.x;
 mainline kernels' rocket driver is not supported yet),

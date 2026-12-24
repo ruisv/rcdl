@@ -28,6 +28,7 @@ and check a model, how to debug one, what the hardware does that the code
 relies on, and how to extend the backend. The guides above go into each part
 in full.
 
+- [Which model file: `.rnpu` or `.rknn`](#which-model-file)
 - [Status and scope](#status-and-scope)
 - [RK3576](#rk3576)
 - [Architecture](#architecture)
@@ -38,6 +39,101 @@ in full.
 - [Hardware notes](#hardware-notes)
 - [Extending the backend](#extending-the-backend)
 - [Tests](#tests)
+
+<a id="which-model-file"></a>
+## Which model file: `.rnpu` or `.rknn`
+
+RCDL's own runtime runs an `.rnpu`, Rockchip's librknnrt an `.rknn`. The same `Engine`
+opens both, and the task interfaces (detection, segmentation, speech and the rest) are
+the same.
+
+| Your case | Take | Why |
+|---|---|---|
+| RK3576 | **`.rnpu`** | an `.rknn` could return old data up to version 0.12.1; later versions cure that, at some cost in speed ([below](#rknn-on-rk3576)) |
+| RK3588 / RK3588S | either | `.rnpu` is faster for CNNs that run mainly on the NPU ([measurements](#status-and-scope)) |
+| RK3588 / RK3588S, the wake-word encoder | **`.rnpu`** | on librknnrt this model's output changes from run to run while other programs read and write much memory, or with several engines of it at once ([measurements](API.md#keyword-spotting-wake-word)) |
+| RK356x | `.rknn` | RCDL's own runtime does not support these chips; RCDL is not tested on RK356x at all |
+| you have only an `.rknn`, no ONNX | `.rknn` | an `.rnpu` is compiled from ONNX |
+| language models | RCDL's model directories | they run on RCDL's own engine only, not through librknnrt ([LLM.md](LLM.md)) |
+
+`.rnpu` is not faster for every model: on one core of an RK3576, ResNet-18 (int8) takes
+3.7 ms as `.rnpu` and 3.4 ms on librknnrt ([conditions and other models](#rk3576)). If
+speed matters, measure your own model on your own board.
+
+### Changing to `.rnpu`
+
+On Hugging Face the `.rnpu` files are in the same repositories as the `.rknn` files, under
+the same names but for the ending (a few models have only an `.rnpu`). Never mind the
+`rk3588` in the name: the same `.rnpu` runs on an RK3576 too.
+
+```bash
+curl -LO https://huggingface.co/ruisv/rcdl-yolo/resolve/main/yolov8n_rk3588.rnpu
+```
+
+**Open it directly;** the rest of the program stays as it is:
+
+```python
+engine = rcdl.Engine("yolov8n_rk3588.rnpu")
+```
+
+A C++ program that reads `outputData()` itself should know that the outputs of an `.rnpu`
+are always FLOAT32 in NCHW, while those of an `.rknn` keep the model's own encoding.
+
+**Without changing the program,** put the `.rnpu` beside the `.rknn`, under the same name,
+and set an environment variable:
+
+```bash
+RCDL_OPEN_NPU=1 python my_app.py
+```
+
+For the whole machine, write the line `open_npu = 1` into `/etc/rcdl/rcdl.conf`. The
+environment variable goes first: with `RCDL_OPEN_NPU=0` a program still takes the `.rknn`.
+If there is no `.rnpu` of that name beside it, the `.rknn` is loaded as usual, **without
+any message**. Do not set this on an RK356x: an `.rnpu` that is found is loaded, and fails.
+
+**To see which one is really in use:**
+
+```python
+print(engine.sdk_version())   # "rcdl open npu" for an .rnpu, librknnrt's version for an .rknn
+```
+
+Your own model is compiled from ONNX: see [NPU_COMPILER.md](NPU_COMPILER.md).
+
+<a id="rknn-on-rk3576"></a>
+### `.rknn` on the RK3576
+
+**On version 0.12.1 or older, update, or use the `.rnpu`.** In those versions an `.rknn`
+model now and then returns part of the previous run's result, without an error: 0.5 to 6
+times in a thousand runs of YOLOv8n in our tests on an RK3576. The cause is in librknnrt.
+It writes some of the outputs with the CPU and at the end of a run drops the cache; what
+had not reached the memory yet is lost. Programs that use librknnrt without RCDL can see
+it too. An `.rnpu` does not use librknnrt and does not have this fault. The same tests on an
+RK3588S showed no error.
+
+In later versions `Engine` writes the cache out first and drops it then, and the results
+are right. The price is 3 to 6 % fewer runs a second for YOLOv8n on one `Engine`: two
+measurements gave 3.0 % ± 1.1 and 5.6 % ± 2.1. `dup()` is slower too, since it reads the
+model file again: 45 ms instead of about 25 for YOLOv8n.
+
+**A program that calls `rknn_run` itself** has to do this step itself on the RK3576,
+whether it uses librknnrt directly or through `Engine::handle()`. A context that `Engine`
+made has the flag already; for one of your own, give it to `rknn_init`:
+
+```cpp
+rknn_init(&ctx, model, size, RKNN_FLAG_DISABLE_FLUSH_OUTPUT_MEM_CACHE, nullptr);
+// ... rknn_create_mem() and rknn_set_io_mem() for the inputs and outputs, as usual
+for (rknn_tensor_mem* out : outputs)  // once, before the first run
+  rknn_mem_sync(ctx, out, RKNN_MEMORY_SYNC_TO_DEVICE);  // the zeros of new memory are still in the cache: out first
+
+rknn_run(ctx, nullptr);
+for (rknn_tensor_mem* out : outputs) {
+  rknn_mem_sync(ctx, out, RKNN_MEMORY_SYNC_TO_DEVICE);    // first write the CPU's cache out to memory
+  rknn_mem_sync(ctx, out, RKNN_MEMORY_SYNC_FROM_DEVICE);  // then drop it, and only now read the outputs
+}
+```
+
+Do not copy such a context with `rknn_dup_context`, which does not pass the flag on; use
+`Engine::dup()`.
 
 ## Status and scope
 
