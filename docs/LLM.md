@@ -681,6 +681,9 @@ top-k, top-p, min-p, typical-p, the repetition, frequency and presence penalties
   in the dialect `model.json` names (`tokenizer.chat_dialect`: qwen3.5, qwen3, qwen2.5,
   qwen3-instruct, lfm3, paddleocr_vl; empty is ChatML), with system/developer/user/assistant/tool
   messages, thinking and tools — byte for byte what Python's `_chatfmt.py` renders.
+- `include/rcdl/llm/vision.h`: `rcdl::llm::VisionEncoder::load(model_dir)` reads `model.json`'s
+  `vision` block, prepares an image and runs the `.rnpu` vision encoder through `rcdl::Engine`,
+  returning the rows and rotary positions `Model::feedMixed` takes (Qwen3.5's ViT so far).
 
 The model itself works on token ids; use these two classes for the text side in your own C++.
 CMake finds the library with `find_package(rcdl)` ([INSTALL.md](INSTALL.md)).
@@ -694,7 +697,16 @@ rcdl-cli -m qwen3.5-0.8b-w8 -i                    # chat on stdin: one message a
 rcdl-cli -m qwen3.5-0.8b-w8 -s "You are a poet." -p "Write a poem" -n 128 --temp 0.7 --top-p 0.9
 rcdl-cli -m qwen3.5-0.8b-w8 --raw -p "The capital of France is"   # completion, no chat template
 rcdl-cli -m qwen3.5-0.8b-w8 -p "Hello" --show-prompt --tokenize   # rendered prompt / token ids, no model load
+rcdl-cli -m qwen3.5-0.8b-w8 --image data/images/bus.jpg -p "Describe this image."  # vision (Qwen3.5)
 ```
+
+`--image PATH` (repeatable, before `-p`; single-turn) feeds images to a vision model: images go through
+`VisionEncoder` (`include/rcdl/llm/vision.h`: smart_resize, the same bicubic resize as PIL, the
+patches / position / rotary tables, the NPU `.rnpu` encoder) into the language model's rows, fed with
+the text through `Model::feedMixed`. JPEG is decoded on the VPU (`rcdl::JpegDecoder`, a build with
+MPP); PPM P6 always works. `VisionEncoder` currently implements Qwen3.5's ViT; LFM3-VL and
+PaddleOCR-VL's multi-piece towers remain in Python's `rcdl.llm.vision`. `data/images/` holds the
+test pictures (`bus.jpg`, `bird.jpg`, `zidane.jpg`, `doc_page.jpg`, ...).
 
 Greedy by default (`--temp 0`), thinking off (`--think` turns it on); `-n/--predict -1` generates
 until EOS or the context is full; `--top-k`, `--min-p`, `--repeat-penalty`, `--repeat-last-n`,
