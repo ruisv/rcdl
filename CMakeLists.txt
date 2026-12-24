@@ -113,7 +113,6 @@ find_package(RockchipMedia QUIET)
 # libopencv-dev). Optional: code guards on RCDL_HAVE_OPENCV.
 if(DEFINED ENV{CONDA_PREFIX})
   list(APPEND CMAKE_PREFIX_PATH "$ENV{CONDA_PREFIX}")
-  set(RCDL_CONDA_LIB "$ENV{CONDA_PREFIX}/lib")
 endif()
 find_package(OpenCV CONFIG QUIET)
 if(OpenCV_FOUND)
@@ -122,19 +121,49 @@ else()
   message(STATUS "OpenCV not found — image helpers use hand-written fallbacks")
 endif()
 
-# Runtime rpath, searched in this order: where MPP and librga were linked from,
-# the conda lib dir when OpenCV comes from conda (it needs conda's libstdc++),
-# and where librknnrt is, for its run-time load. On a board that last one is
-# /usr/lib: before the others it would bring in the image's own MPP and librga.
-# A system directory of MPP or librga is left out: the loader looks there anyway,
-# and before the conda one it would bring in the image's libstdc++.
+# FFmpeg, see below. (Here because the rpath depends on where it is.)
+if(RCDL_WITH_FFMPEG)
+  find_package(PkgConfig QUIET)
+  if(PkgConfig_FOUND)
+    foreach(_env PREFIX BUILD_PREFIX CONDA_PREFIX)
+      if(DEFINED ENV{${_env}} AND EXISTS "$ENV{${_env}}/lib/pkgconfig")
+        set(ENV{PKG_CONFIG_PATH} "$ENV{${_env}}/lib/pkgconfig:$ENV{PKG_CONFIG_PATH}")
+        break()
+      endif()
+    endforeach()
+    pkg_check_modules(LIBAV QUIET IMPORTED_TARGET libavformat libavcodec libavutil)
+  endif()
+endif()
+
+# Runtime rpath, searched in this order: where MPP, librga, OpenCV and FFmpeg were linked from
+# (one from conda needs conda's libstdc++ too), and where librknnrt is, for its run-time load.
+# On a board that last one is /usr/lib: before the others it would bring in the image's own MPP
+# and librga. A system directory of the others is left out: the loader looks there anyway, and
+# before the conda one it would bring in the image's libstdc++.
 # (Not by CMake's list of implicit directories: conda's compiler has conda's lib in it.)
 # The libraries get their install path at once (BUILD_WITH_INSTALL_RPATH): a path that CMake is to
 # rewrite later ends with an empty entry, which the loader takes for the current directory.
-set(RCDL_RPATH "")
+set(_libs "")
 foreach(_lib MPP RGA)
   if(${_lib}_FOUND)
-    get_filename_component(_dir "${${_lib}_LIBRARY}" DIRECTORY)
+    list(APPEND _libs "${${_lib}_LIBRARY}")
+  endif()
+endforeach()
+if(OpenCV_FOUND)
+  foreach(_lib ${OpenCV_LIBS})
+    if(TARGET ${_lib})
+      get_target_property(_lib ${_lib} LOCATION)
+    endif()
+    list(APPEND _libs "${_lib}")
+  endforeach()
+endif()
+if(LIBAV_FOUND)
+  list(APPEND _libs ${LIBAV_LINK_LIBRARIES})
+endif()
+set(RCDL_RPATH "")
+foreach(_lib ${_libs})
+  if(IS_ABSOLUTE "${_lib}")
+    get_filename_component(_dir "${_lib}" DIRECTORY)
     foreach(_root "${CMAKE_SYSROOT}" "$ENV{CONDA_BUILD_SYSROOT}")  # nothing below it is there at run time
       string(FIND "${_dir}/" "${_root}/" _at)
       if(_root AND _at EQUAL 0)
@@ -146,11 +175,19 @@ foreach(_lib MPP RGA)
     endif()
   endif()
 endforeach()
-if(OpenCV_FOUND AND DEFINED RCDL_CONDA_LIB)
-  list(APPEND RCDL_RPATH "${RCDL_CONDA_LIB}")
-  link_directories("${RCDL_CONDA_LIB}")
-  add_link_options("-Wl,--disable-new-dtags")
-endif()
+list(REMOVE_DUPLICATES RCDL_RPATH)
+foreach(_env PREFIX CONDA_PREFIX)  # conda's libraries need others from there
+  if(DEFINED ENV{${_env}})
+    get_filename_component(_conda "$ENV{${_env}}/lib" REALPATH)
+    foreach(_dir ${RCDL_RPATH})
+      get_filename_component(_real "${_dir}" REALPATH)
+      if(_real STREQUAL _conda)
+        link_directories("${_dir}")
+        add_link_options("-Wl,--disable-new-dtags")
+      endif()
+    endforeach()
+  endif()
+endforeach()
 list(APPEND RCDL_RPATH "${RKNN_RUNTIME_LIB_DIR}")
 list(REMOVE_DUPLICATES RCDL_RPATH)
 
@@ -264,19 +301,9 @@ endif()
 # --- FFmpeg (containers, network streams) ---------------------------------------
 # libavformat demuxes and muxes; the pixels never pass through FFmpeg (MPP decodes and
 # encodes). Linked privately: RCDL's headers carry no FFmpeg type. The conda environment's
-# FFmpeg comes first, then the system's (libavformat-dev).
+# FFmpeg comes first, then the system's (libavformat-dev). Looked for above.
 set(RCDL_HAVE_FFMPEG OFF)
 if(RCDL_WITH_FFMPEG)
-  find_package(PkgConfig QUIET)
-  if(PkgConfig_FOUND)
-    foreach(_env PREFIX BUILD_PREFIX CONDA_PREFIX)
-      if(DEFINED ENV{${_env}} AND EXISTS "$ENV{${_env}}/lib/pkgconfig")
-        set(ENV{PKG_CONFIG_PATH} "$ENV{${_env}}/lib/pkgconfig:$ENV{PKG_CONFIG_PATH}")
-        break()
-      endif()
-    endforeach()
-    pkg_check_modules(LIBAV QUIET IMPORTED_TARGET libavformat libavcodec libavutil)
-  endif()
   if(LIBAV_FOUND)
     set(RCDL_HAVE_FFMPEG ON)
     target_link_libraries(rcdl PRIVATE PkgConfig::LIBAV)

@@ -885,8 +885,8 @@ def test_the_pool_grows_for_a_feeder_that_only_waits(tmp_path, codec, kind):
 @pytest.mark.parametrize("slow, grows", [("none", False), ("vpu:25", True)])
 def test_a_pipeline_adds_buffers_only_if_the_decoder_is_the_slower_part(tmp_path, slow, grows):
     """Buffers that let the VPU run ahead of the NPU made the letterbox, and with it everything, about 1 % slower."""
-    chip = "rk3576" if b"rk3576" in open("/proc/device-tree/compatible", "rb").read() else "rk3588"
-    code = f"model = {bm.require_model(f'yolo11n_{chip}.rknn')!r}" + """
+    rk3576 = b"rk3576" in open("/proc/device-tree/compatible", "rb").read()
+    code = f"model = {bm.require_model('yolov8n_rk3576.rknn' if rk3576 else 'yolo11n_rk3588.rknn')!r}" + """
 d = rcdl.VideoDecoder(codec="h264"); d.feed(es, timeout_ms=1000); f = d.receive(1000); size = os.lseek(f.fd, 0, 2); f.release(); del d, f
 def link(x):
     try: return os.readlink("/proc/self/fd/" + x)
@@ -915,6 +915,17 @@ def test_what_a_stream_cannot_go_on_without_is_added_all_the_same(tmp_path, kind
         "print(", "while (f := d.flush()) is not None: sizes.append(sizes[-1]); f.release()\nprint(len(sizes), ")
     on, off = (list(map(int, shimmed(tmp_path, "none", code.replace("GROW", g), kind, 60)[0])) for g in ("True", "False"))
     assert on[0] == off[0] >= 60 and off[2] > off[1], (on, off)
+
+
+def test_buffers_for_speed_stop_coming_when_they_are_no_longer_wanted(tmp_path):
+    """The stream declares 16 reference pictures and keeps four at most. The pool begins to grow to 21, one buffer
+    with every picture; grow_for_speed(False) then ends that, though the rest had been decided on."""
+    kind = "3:b-adapt=0:ref=16:level=51:keyint=4:min-keyint=1:scenecut=0"
+    code = POOL.replace("CODEC", "'h264'")
+    on = list(map(int, shimmed(tmp_path, "vpu:8", code, kind, 90)[0]))
+    code = code.replace("f.release()", "f.release()\n            if sizes[-1] > sizes[0]: d.grow_for_speed(False)", 1)
+    off = list(map(int, shimmed(tmp_path, "vpu:8", code, kind, 90)[0]))
+    assert on[1] - on[0] > 8 and 1 <= off[1] - off[0] <= 4, (on, off)
 
 
 def test_a_vpu_that_others_hold_does_not_fill_the_memory(tmp_path):

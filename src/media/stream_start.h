@@ -302,6 +302,8 @@ inline int picturesKept(VideoCodec codec, const std::uint8_t* p, std::size_t siz
 /// The most of them that the level tables of H.264 (A.3.1) and H.265 (A.4.1) allow a picture of this size
 /// at the highest level, 6.2: 16 up to 4096x2176, fewer beyond. Streams declare more, but hardly keep them.
 inline int mostKept(VideoCodec codec, int width, int height) {
+  if (codec == VideoCodec::VP9 || codec == VideoCodec::AV1) return 8;
+  if (codec == VideoCodec::VP8) return 3;
   const long long pixels = 1LL * width * height;
   if (pixels <= 0) return 16;
   if (codec == VideoCodec::H264) {

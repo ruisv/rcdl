@@ -329,11 +329,13 @@ struct VideoDecoder::Impl {
   std::atomic<int> slots_{0};                     // pool_->count, for the thread that feeds,
   std::atomic<int> first_slots_{0};               // and what it was at first
   std::atomic<int> kept_{0};                      // how many pictures the stream may keep, if it says so
+  std::atomic<int> most_kept_{0};                 // and how many one of its kind and size can keep
   std::atomic<std::uint32_t> sizes_{0};           // how often MPP has told a size since the stream began
   std::atomic<int> looks_{kMostLooks};            // see kMostLooks
   std::atomic<int> interlaced_{-1};               // was there such a picture? -1: there was none at all
   std::atomic<bool> for_speed_{true};             // see growForSpeed()
   int owed_ = 0;                                  // buffers still to be added, see payOne()
+  bool owed_for_speed_ = false;                   // and the stream can go on without them
   Silence starved_;                               // since when it has had no free buffer and given no picture
   bool grown_ = false;                            // and the pool has grown since the last picture
 
@@ -639,10 +641,11 @@ struct VideoDecoder::Impl {
     }
 
     mpp_packet_deinit(&pkt);
-    const bool may_grow = for_speed_ && slots_ < std::max(first_slots_ + kMostForWaits, slotsWanted());
+    const int most = std::max(first_slots_ + kMostForWaits, slotsWanted());
     if (!queued && ret == MPP_ERR_BUFFER_FULL && timeout_ms >= kLongFeedMs)
-      short_ = may_grow && keepsMoreThan(1);  // (one may be at work)
-    else if (queued && !short_ && may_grow &&
+      // (One may be at work. A stream that does not say what it keeps may keep all it is allowed to.)
+      short_ = for_speed_ && slots_ < (kept_ > 0 ? most : std::max(most, slotsFor(most_kept_))) && keepsMoreThan(1);
+    else if (queued && !short_ && for_speed_ && slots_ < most &&
              Clock::now() - began >= std::chrono::milliseconds(kLongFeedMs) && noFreeBuffer() && looks_ > 0) {
       --looks_;
       // One at work and one for reference: that is every stream. An interlaced H.264 picture may be two
@@ -924,7 +927,8 @@ struct VideoDecoder::Impl {
       kept_ = 0;
       looks_ = kMostLooks;
     }
-    kept_ = std::min<int>(kept_, detail::mostKept(cfg.codec, w, h));
+    most_kept_ = detail::mostKept(cfg.codec, w, h);
+    kept_ = std::min<int>(kept_, most_kept_);
     // Reuse the existing pool when the geometry has not actually changed —
     // MPP re-raises an info change after every reset(), i.e. after every seek.
     // The `slot_bytes`/`count` test only means anything for a pool WE sized, so
@@ -1025,6 +1029,7 @@ struct VideoDecoder::Impl {
     grown_ = true;
     owed_ = std::max(kGrowBy, unused <= 0 ? slotsWanted() - pool_->count : 0);
     owed_ = std::min(owed_, most - pool_->count);
+    owed_for_speed_ = false;
     for (int i = 0; i < kGrowBy && owed_ > 0; ++i) {
       std::string why;
       if (payOne(&why) || i > 0) continue;  // (one more may do; if not, the next call says so)
@@ -1064,7 +1069,8 @@ struct VideoDecoder::Impl {
   }
 
   // As many buffers as the stream keeps pictures, one to decode into and the caller's; 0 if the stream does not say.
-  int slotsWanted() const { return kept_ > 0 ? kept_ + 1 + std::max(1, cfg.extra_buffers) : 0; }
+  int slotsWanted() const { return kept_ > 0 ? slotsFor(kept_) : 0; }
+  int slotsFor(int kept) const { return kept + 1 + std::max(1, cfg.extra_buffers); }
 
   // Adds one of the buffers that are still to come. Many big ones together take longer to make than
   // a picture to decode, so receive() makes one at a time and hands out the pictures in between.
@@ -1085,7 +1091,7 @@ struct VideoDecoder::Impl {
   }
 
   void payNext() {
-    if (eos_asked_) owed_ = 0;  // (what is left to come is little)
+    if (eos_asked_ || (owed_for_speed_ && !for_speed_)) owed_ = 0;  // (what is left to come is little)
     payOne();
   }
 
@@ -1096,7 +1102,8 @@ struct VideoDecoder::Impl {
   // pool stays as it is; so it does when the decoder is simply busy, for then it takes its next
   // input in that time. Called with every picture, before the caller has it.
   void shortOfBuffers() {
-    if (!short_.exchange(false) || !pool_ || !pool_->external || owed_ > 0) return;
+    if (!for_speed_) short_times_ = 0;  // (what was asked for before that does not count either)
+    if (!short_.exchange(false) || !for_speed_ || !pool_ || !pool_->external || owed_ > 0) return;
     const std::uint64_t now = frames;  // (written by this thread only)
     if (short_times_ == 0 || now - short_since_ > kShortWithin) {
       short_times_ = 0;
@@ -1106,6 +1113,7 @@ struct VideoDecoder::Impl {
     short_times_ = 0;
     const int most = std::min(kStreamMost + std::max(1, cfg.extra_buffers), kMaxSlots);
     owed_ = std::min(std::max(kGrowBy, slotsWanted() - pool_->count), most - pool_->count);
+    owed_for_speed_ = true;
   }
 
   static bool commitSlot(FramePool& pool) {

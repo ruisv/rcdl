@@ -1,5 +1,6 @@
 #include "rcdl/pipeline/async_video_detection_pipeline.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -31,6 +32,8 @@ constexpr int kFeedSliceMs = 20;
 /// time in which so many frames pass. (Not frame by frame: B-pictures come in bursts.)
 constexpr double kSlotsEmpty = 0.15;
 constexpr int kLookAt = 8;
+/// So many looks in a row must say so before the decoder may add buffers; one is enough to stop it.
+constexpr int kLooks = 3;
 
 /// Consecutive empty flush attempts before the drain gives up on a decoder that
 /// has stopped producing frames without ever signalling end of stream. Each
@@ -253,6 +256,7 @@ struct AsyncVideoDetectionPipeline::Impl {
   void letterboxLoop() {
     using Clock = std::chrono::steady_clock;
     int looked = -kLookAt;  // frames of the present look (the first ones only fill the pipeline)
+    int slow = 0;  // looks in a row that found the decoder the slower part
     double waited = 0;
     Clock::time_point since = Clock::now();
     try {
@@ -268,7 +272,10 @@ struct AsyncVideoDetectionPipeline::Impl {
         const auto t1 = Clock::now();
         waited += msBetween(t0, t1);
         if (++looked == 0 || looked == kLookAt) {
-          if (looked == kLookAt) dec.growForSpeed(waited > kSlotsEmpty * msBetween(since, t1));
+          if (looked == kLookAt) {
+            slow = waited > kSlotsEmpty * msBetween(since, t1) ? std::min(slow + 1, kLooks) : 0;
+            dec.growForSpeed(slow == kLooks);
+          }
           looked = 0;
           waited = 0;
           since = t1;

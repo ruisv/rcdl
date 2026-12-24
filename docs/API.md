@@ -191,7 +191,7 @@ through `MediaReader` below.
 
 | | |
 |---|---|
-| `VideoDecoder(codec="h264", format="nv12", external_buffers=True, buffer_count=0, extra_buffers=4, immediate_out=False, fast_first_frame=None, pool_heap="system", software_fallback=True)` | `.feed(bytes)` / `.receive(timeout_ms)` / `.flush()`, `.pool_heap`, `.frames_decoded`, `.frames_dropped`, `.uses_software` |
+| `VideoDecoder(codec="h264", format="nv12", external_buffers=True, buffer_count=0, extra_buffers=4, immediate_out=False, fast_first_frame=None, pool_heap="system", software_fallback=True)` | `.feed(bytes)` / `.receive(timeout_ms)` / `.flush()` / `.reset()`, `.grow_for_speed(on)`, `.pool_heap`, `.frames_decoded`, `.frames_dropped`, `.uses_software` |
 | `VideoFrame` | `.width .height .width_stride .height_stride .fd .format .pts_us .below_4g .yuv_range .yuv_matrix`, `.to_numpy()`, `.letterbox(w, h)`, `.draw_rects(boxes, color, thickness=2, backend="auto")`, `.make_writable()`, `.release()` |
 | `VideoEncoder(width, height, codec="h264", bitrate_kbps=4000, rc="cbr", studio_range=None, matrix="auto")` | `.feed_frame(frame)` (zero copy) / `.feed(array, w, h)` / `.receive()` / `.flush()` / `.extra_data` / `.last_packet_was_keyframe` |
 | `JpegEncoder(w, h, quality=80)` / `JpegDecoder()` | `.encode(array)` / `.encode_frame(frame)` / `.decode(bytes)` |
@@ -229,10 +229,13 @@ to go on at all or to go on at full speed: up to 26 beside the `extra_buffers`,
 which is how many frames you may hold at once. If there is no memory for one it
 needs, `receive()` raises an error. A progressive stream without B-pictures
 usually keeps the buffers it started with; if you hold several of its frames and decode a file as
-fast as it goes, a larger `buffer_count` makes that much faster. If you take
+fast as it goes, a larger `buffer_count` makes that much faster. So it does for VP9 and
+AV1, which do not say how many pictures they keep: with `buffer_count=24` an RK3588S (CPU
+at its highest clock) decoded a 1080p VP9 file at about 1380 instead of 1010 pictures per
+second, an AV1 file at about 280 instead of 260. If you take
 pictures more slowly than the VPU makes them, `grow_for_speed(False)` (C++: `growForSpeed`; on
-by default) keeps the decoder from adding buffers that only make it faster; the
-detection pipeline sets it by itself.
+by default) keeps the decoder from adding buffers that only make it faster; `reset()` keeps
+the setting. The detection pipeline sets it by itself.
 
 **Which streams are decoded, and by what:**
 

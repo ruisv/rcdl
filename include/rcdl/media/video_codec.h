@@ -158,6 +158,7 @@ class VideoDecoder {
   /// takes pictures more slowly than the VPU can make them gains nothing from it, and pays with
   /// memory and memory bandwidth; it can say so here, at any time and from any thread. Buffers
   /// that the stream cannot go on without are added all the same, and none is given back.
+  /// reset() keeps the setting.
   void growForSpeed(bool on) noexcept;
 
   /// Discard queued input and buffered frames without ending the stream — for
