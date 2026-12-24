@@ -113,8 +113,11 @@ constexpr int kGrowBy = 2;
 // How many more it gets at most for waits that were not in vain: more make nothing faster.
 constexpr int kMostForWaits = 4;
 // And how many such waits are looked into: each costs up to three questions to MPP, and a stream
-// that never needs a buffer would have them asked as long as it runs.
+// that never needs a buffer would have them asked as long as it runs. A few more every so many
+// pictures: a camera's stream may turn to B-pictures later.
 constexpr int kMostLooks = 64;
+constexpr int kLooksAgain = 8;
+constexpr std::uint64_t kLooksEvery = 512;
 // The most a stream can ask for: 16 pictures for reference and reordering (H.264 keeps both in
 // one store), the current one and two more in the hardware's queue, four at the deinterlacer,
 // and three that MPP wants to see free before it goes on with that.
@@ -328,7 +331,8 @@ struct VideoDecoder::Impl {
   std::atomic<int> kept_{0};                      // how many pictures the stream may keep, if it says so
   std::atomic<std::uint32_t> sizes_{0};           // how often MPP has told a size since the stream began
   std::atomic<int> looks_{kMostLooks};            // see kMostLooks
-  std::atomic<int> interlaced_{-1};               // is the last picture? -1: there was none yet
+  std::atomic<int> interlaced_{-1};               // was there such a picture? -1: there was none at all
+  std::atomic<bool> for_speed_{true};             // see growForSpeed()
   int owed_ = 0;                                  // buffers still to be added, see payOne()
   Silence starved_;                               // since when it has had no free buffer and given no picture
   bool grown_ = false;                            // and the pool has grown since the last picture
@@ -635,9 +639,10 @@ struct VideoDecoder::Impl {
     }
 
     mpp_packet_deinit(&pkt);
+    const bool may_grow = for_speed_ && slots_ < std::max(first_slots_ + kMostForWaits, slotsWanted());
     if (!queued && ret == MPP_ERR_BUFFER_FULL && timeout_ms >= kLongFeedMs)
-      short_ = keepsMoreThan(1);  // (one may be at work)
-    else if (queued && !short_ && slots_ < std::max(first_slots_ + kMostForWaits, slotsWanted()) &&
+      short_ = may_grow && keepsMoreThan(1);  // (one may be at work)
+    else if (queued && !short_ && may_grow &&
              Clock::now() - began >= std::chrono::milliseconds(kLongFeedMs) && noFreeBuffer() && looks_ > 0) {
       --looks_;
       // One at work and one for reference: that is every stream. An interlaced H.264 picture may be two
@@ -666,10 +671,11 @@ struct VideoDecoder::Impl {
     return wait >= 1 && wait <= 16;
   }
 
-  // For the thread that feeds: has our pool no buffer left?
+  // For the thread that feeds: has our pool no buffer left to go on with? With the deinterlacer at
+  // work MPP stops when fewer than three are free.
   bool noFreeBuffer() {
     std::lock_guard<std::mutex> lock(group_mu_);
-    return external_group_ != nullptr && mpp_buffer_group_unused(external_group_) <= 0;
+    return external_group_ != nullptr && mpp_buffer_group_unused(external_group_) < (interlaced_ > 0 ? 3 : 1);
   }
 
   // At the end of the stream: what was held back is not the start of anything.
@@ -1078,6 +1084,11 @@ struct VideoDecoder::Impl {
     return ok;
   }
 
+  void payNext() {
+    if (eos_asked_) owed_ = 0;  // (what is left to come is little)
+    payOne();
+  }
+
   // Pictures come, but the decoder keeps running out of buffers: feed() waited, in vain or not, because
   // MPP had none to go on with, and some of them held neither a picture to be fetched nor one of
   // the caller's, but one kept for reference or for its turn. That costs most of the speed, so
@@ -1248,8 +1259,7 @@ struct VideoDecoder::Impl {
           none_at_ = putOut();
           taken_ = 0;
         }
-        if (eos_asked_) owed_ = 0;  // (what is left to come is little)
-        payOne();
+        payNext();
         const bool growing = growPool();
         bool waits = false;
         const bool ended = endedInSilence(growing, &waits);
@@ -1309,9 +1319,13 @@ struct VideoDecoder::Impl {
         continue;
       }
 
-      interlaced_ = (mpp_frame_get_mode(frame) & (MPP_FRAME_FLAG_PAIRED_FIELD | MPP_FRAME_FLAG_FIELD_ORDER_MASK)) != 0;
+      if ((mpp_frame_get_mode(frame) & (MPP_FRAME_FLAG_PAIRED_FIELD | MPP_FRAME_FLAG_FIELD_ORDER_MASK)) != 0)
+        interlaced_ = 1;  // (and so it stays: MPP keeps the deinterlacer)
+      else if (interlaced_ < 0)
+        interlaced_ = 0;
       shortOfBuffers();
-      payOne();
+      payNext();
+      if (frames % kLooksEvery == 0 && looks_ < kLooksAgain) looks_ = kLooksAgain;  // (this thread writes `frames`)
       ImageView view = mpp::viewOfFrame(frame);
       // What the stream did not say about its YUV: the configuration's, then JFIF's for MJPEG.
       if (view.yuv_range == YuvRange::kAuto) view.yuv_range = cfg.yuv.range;
@@ -1471,6 +1485,8 @@ std::uint64_t VideoDecoder::framesDropped() const noexcept {
 
 bool VideoDecoder::usesSoftware() const noexcept { return impl_->soft.load() != nullptr; }
 
+void VideoDecoder::growForSpeed(bool on) noexcept { impl_->for_speed_ = on; }
+
 bool VideoDecoder::endOfStream() const noexcept {
   std::lock_guard<std::mutex> lock(impl_->mu_);
   if (impl_->mjpeg) return impl_->mjpeg->eos && impl_->mjpeg->ready.empty();
@@ -1508,6 +1524,7 @@ bool VideoDecoder::decode(const std::uint8_t*, std::size_t, VideoFrame&) {
 bool VideoDecoder::flush(VideoFrame&) { throw Error(-1, mpp::kUnavailable); }
 void VideoDecoder::feedEndOfStream() { throw Error(-1, mpp::kUnavailable); }
 void VideoDecoder::reset() { throw Error(-1, mpp::kUnavailable); }
+void VideoDecoder::growForSpeed(bool) noexcept {}
 int VideoDecoder::width() const noexcept { return 0; }
 int VideoDecoder::height() const noexcept { return 0; }
 int VideoDecoder::widthStride() const noexcept { return 0; }

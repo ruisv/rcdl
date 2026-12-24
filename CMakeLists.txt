@@ -129,11 +129,19 @@ endif()
 # A system directory of MPP or librga is left out: the loader looks there anyway,
 # and before the conda one it would bring in the image's libstdc++.
 # (Not by CMake's list of implicit directories: conda's compiler has conda's lib in it.)
+# The libraries get their install path at once (BUILD_WITH_INSTALL_RPATH): a path that CMake is to
+# rewrite later ends with an empty entry, which the loader takes for the current directory.
 set(RCDL_RPATH "")
 foreach(_lib MPP RGA)
   if(${_lib}_FOUND)
     get_filename_component(_dir "${${_lib}_LIBRARY}" DIRECTORY)
-    if(NOT _dir MATCHES "^/(usr/)?lib(/|$)")
+    foreach(_root "${CMAKE_SYSROOT}" "$ENV{CONDA_BUILD_SYSROOT}")  # nothing below it is there at run time
+      string(FIND "${_dir}/" "${_root}/" _at)
+      if(_root AND _at EQUAL 0)
+        set(_dir "/usr/lib")
+      endif()
+    endforeach()
+    if(NOT _dir MATCHES "^/(usr/)?lib(/|$)" AND NOT _dir MATCHES "/sysroot/")
       list(APPEND RCDL_RPATH "${_dir}")
     endif()
   endif()
@@ -287,7 +295,7 @@ endif()
 target_compile_options(rcdl PRIVATE -Wall -Wextra)
 set_target_properties(rcdl PROPERTIES
   POSITION_INDEPENDENT_CODE ON
-  BUILD_RPATH "${RCDL_RPATH}" INSTALL_RPATH "${RCDL_RPATH}")
+  BUILD_WITH_INSTALL_RPATH ON INSTALL_RPATH "${RCDL_RPATH}")
 
 # --- examples ----------------------------------------------------------------
 if(RCDL_BUILD_EXAMPLES)
@@ -349,8 +357,8 @@ if(RCDL_BUILD_PYTHON)
   nanobind_add_module(rcdl_py src/python/rcdl_py.cc)
   target_link_libraries(rcdl_py PRIVATE rcdl::rcdl)
   set_target_properties(rcdl_py PROPERTIES
-    BUILD_RPATH "${RCDL_RPATH}"
-    INSTALL_RPATH "$ORIGIN/lib;${RCDL_RPATH}")
+    BUILD_WITH_INSTALL_RPATH ON
+    INSTALL_RPATH "$ORIGIN;$ORIGIN/lib;${RCDL_RPATH}")
 
   if(DEFINED SKBUILD)
     install(TARGETS rcdl_py LIBRARY DESTINATION ".")

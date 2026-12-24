@@ -27,6 +27,11 @@ inline double msBetween(std::chrono::steady_clock::time_point a,
 /// waits before looking again at whether the pipeline is shutting down.
 constexpr int kFeedSliceMs = 20;
 
+/// The decoder is the slower part when NPU slots stand empty for a frame during this share of the
+/// time in which so many frames pass. (Not frame by frame: B-pictures come in bursts.)
+constexpr double kSlotsEmpty = 0.15;
+constexpr int kLookAt = 8;
+
 /// Consecutive empty flush attempts before the drain gives up on a decoder that
 /// has stopped producing frames without ever signalling end of stream. Each
 /// attempt carries VideoDecoder::flush's own wait, so this is seconds of silence
@@ -144,6 +149,9 @@ struct AsyncVideoDetectionPipeline::Impl {
         detect(std::move(det)),
         frames(static_cast<std::size_t>(vcfg.queue_depth > 0 ? vcfg.queue_depth : 1)),
         poll_ms(vcfg.drain_poll_ms > 0 ? vcfg.drain_poll_ms : 10) {
+    // With the NPU as the slower part, a decoder that runs ahead only makes the letterbox slower,
+    // and with it everything, by about 1 %. letterboxLoop() says when it is the other way round.
+    dec.growForSpeed(false);
     drain_thr = std::thread([this] { drainLoop(); });
     lb_thr = std::thread([this] { letterboxLoop(); });
   }
@@ -243,14 +251,27 @@ struct AsyncVideoDetectionPipeline::Impl {
   /// nothing is held while waiting for capacity, and gives the frame back to the
   /// decoder the instant the letterbox has read it.
   void letterboxLoop() {
+    using Clock = std::chrono::steady_clock;
+    int looked = -kLookAt;  // frames of the present look (the first ones only fill the pipeline)
+    double waited = 0;
+    Clock::time_point since = Clock::now();
     try {
       for (;;) {
         const int slot = detect->acquireSlot();
         if (slot < 0) break;  // finished or shutting down
         VideoFrame frame;
+        const auto t0 = Clock::now();
         if (!frames.pop(frame)) {  // decoder drained: hand the slot back
           detect->releaseSlot(slot);
           break;
+        }
+        const auto t1 = Clock::now();
+        waited += msBetween(t0, t1);
+        if (++looked == 0 || looked == kLookAt) {
+          if (looked == kLookAt) dec.growForSpeed(waited > kSlotsEmpty * msBetween(since, t1));
+          looked = 0;
+          waited = 0;
+          since = t1;
         }
         LetterboxInfo lb;
         try {

@@ -14,6 +14,8 @@ import time
 import numpy as np
 import pytest
 
+import board_models as bm
+
 rcdl = pytest.importorskip("rcdl", reason="build the module on the board first")
 if not hasattr(rcdl, "VideoDecoder"):
     pytest.skip("built without MPP", allow_module_level=True)
@@ -873,8 +875,46 @@ def test_the_pool_grows_for_a_feeder_that_only_waits(tmp_path, codec, kind):
     kinds = {"p": 0, "b": "3:b-adapt=0", "16-refs": "3:b-adapt=0:ref=16:level=51", "interlaced": "0:tff=1"}
     out, err = shimmed(tmp_path, "vpu:8", POOL.replace("CODEC", repr(codec)), kinds[kind], 90, codec)
     first, last = map(int, out)
-    more = {"p": (0, 0), "b": (2, 6), "16-refs": (21 - first, 23 - first), "interlaced": (0, 4)}[kind]
+    more = {"p": (0, 0), "b": (2, 6), "16-refs": (21 - first, 23 - first), "interlaced": (2, 6)}[kind]
     assert more[0] <= last - first <= more[1], (out, err[-600:])
+    if kind == "b":
+        slow = POOL.replace("CODEC", repr(codec)).replace("slow();", "slow(); d.grow_for_speed(False);")
+        assert len(set(shimmed(tmp_path, "vpu:8", slow, kinds[kind], 90, codec)[0])) == 1
+
+
+@pytest.mark.parametrize("slow, grows", [("none", False), ("vpu:25", True)])
+def test_a_pipeline_adds_buffers_only_if_the_decoder_is_the_slower_part(tmp_path, slow, grows):
+    """Buffers that let the VPU run ahead of the NPU made the letterbox, and with it everything, about 1 % slower."""
+    chip = "rk3576" if b"rk3576" in open("/proc/device-tree/compatible", "rb").read() else "rk3588"
+    code = f"model = {bm.require_model(f'yolo11n_{chip}.rknn')!r}" + """
+d = rcdl.VideoDecoder(codec="h264"); d.feed(es, timeout_ms=1000); f = d.receive(1000); size = os.lseek(f.fd, 0, 2); f.release(); del d, f
+def link(x):
+    try: return os.readlink("/proc/self/fd/" + x)
+    except OSError: return ""
+def buffers():
+    return len({os.fstat(int(x)).st_ino for x in os.listdir("/proc/self/fd") if "dmabuf" in link(x) and os.lseek(int(x), 0, 2) == size})
+p = rcdl.Engine(model).video_detector(codec="h264"); slow(); n = 0; first = None
+for a in aus:
+    while not p.submit(a): n += p.try_next() is not None
+    while p.try_next() is not None: n += 1
+    if first is None and n: first = buffers()
+p.finish()
+while p.next() is not None: n += 1
+print("BUFFERS", first, buffers(), n)
+"""
+    out, err = shimmed(tmp_path, slow, code, "3:b-adapt=0", 160)
+    at = out.index("BUFFERS") + 1  # (librga writes there too)
+    first, last, n = map(int, out[at:at + 3])
+    assert n == 160 and (2 <= last - first <= 6 if grows else last == first), (out, err[-600:])
+
+
+@pytest.mark.parametrize("kind", ["3:b-adapt=0:ref=16:level=51", "0:ref=16:level=51", "0:tff=1:ref=5", "3:b-adapt=0:tff=1:ref=5"])
+def test_what_a_stream_cannot_go_on_without_is_added_all_the_same(tmp_path, kind):
+    """grow_for_speed(False) is about speed only: every picture of these comes out, and the pool grows for them."""
+    code = POOL.replace("CODEC", "'h264'").replace("slow();", "slow(); d.grow_for_speed(GROW);").replace(
+        "print(", "while (f := d.flush()) is not None: sizes.append(sizes[-1]); f.release()\nprint(len(sizes), ")
+    on, off = (list(map(int, shimmed(tmp_path, "none", code.replace("GROW", g), kind, 60)[0])) for g in ("True", "False"))
+    assert on[0] == off[0] >= 60 and off[2] > off[1], (on, off)
 
 
 def test_a_vpu_that_others_hold_does_not_fill_the_memory(tmp_path):

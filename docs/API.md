@@ -229,7 +229,10 @@ to go on at all or to go on at full speed: up to 26 beside the `extra_buffers`,
 which is how many frames you may hold at once. If there is no memory for one it
 needs, `receive()` raises an error. A progressive stream without B-pictures
 usually keeps the buffers it started with; if you hold several of its frames and decode a file as
-fast as it goes, a larger `buffer_count` makes that much faster.
+fast as it goes, a larger `buffer_count` makes that much faster. If you take
+pictures more slowly than the VPU makes them, `grow_for_speed(False)` (C++: `growForSpeed`; on
+by default) keeps the decoder from adding buffers that only make it faster; the
+detection pipeline sets it by itself.
 
 **Which streams are decoded, and by what:**
 

@@ -475,7 +475,7 @@ def test_damaged_input_neither_crashes_nor_takes_the_memory(tmp_path):
     without an error and without an end, so each costs a wait of 5 s twice over: after five the rest of them is left
     out, with a warning. Any other stream that hangs, on any chip, is a failure, and so is the first of these with
     RCDL_TEST_MPP_NEVER_HANGS=1, for an MPP that is mended. A stream of which the VPU did no job at all ends after
-    2 s of silence; those are counted and told."""
+    2 s of silence; those are counted and told, and more than three of a kind are a failure (none, when measured)."""
     allowed = 5 if b"rk3576" in CHIP and not os.environ.get("RCDL_TEST_MPP_NEVER_HANGS") else 0
     names = []
     for codec, w, h, fmt in (("av1", 48, 48, "yuv420p"), ("vp9", 48, 48, "yuv420p"), ("av1", 320, 256, "gray")):
@@ -488,6 +488,7 @@ def test_damaged_input_neither_crashes_nor_takes_the_memory(tmp_path):
     stuck, silent = (r.stdout.split(word)[1].split("\n")[0].strip() for word in ("HUNG", "SILENT"))
     if silent:
         warnings.warn(f"damaged streams ended in silence, with no job of the VPU: {silent}")
+        assert max(int(k.split()[0]) for k in silent.split(";") if k.strip()) <= 3, silent
     if stuck:
         assert allowed and " of input 0," in stuck and stuck.count(";") == 1 and int(stuck.split()[0]) <= allowed, \
             f"the decoder came to a stand: {stuck}"

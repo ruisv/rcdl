@@ -1710,6 +1710,9 @@ NB_MODULE(rcdl_py, m) {
           nb::keep_alive<0, 1>(),
           "End the stream, then drain what is left — call until it returns None")
       .def("feed_end_of_stream", &rcdl::VideoDecoder::feedEndOfStream)
+      .def("grow_for_speed", &rcdl::VideoDecoder::growForSpeed, "on"_a,
+           "May the decoder add frame buffers only to be faster (default: yes)? False saves memory and memory "
+           "bandwidth when you take pictures more slowly than the VPU can make them")
       .def("reset", &rcdl::VideoDecoder::reset)
       .def_prop_ro("width", &rcdl::VideoDecoder::width)
       .def_prop_ro("height", &rcdl::VideoDecoder::height)

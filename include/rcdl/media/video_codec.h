@@ -154,6 +154,12 @@ class VideoDecoder {
   /// thread pair. Idempotent.
   void feedEndOfStream();
 
+  /// May the decoder add frame buffers only to be faster? Yes, unless told otherwise. A program that
+  /// takes pictures more slowly than the VPU can make them gains nothing from it, and pays with
+  /// memory and memory bandwidth; it can say so here, at any time and from any thread. Buffers
+  /// that the stream cannot go on without are added all the same, and none is given back.
+  void growForSpeed(bool on) noexcept;
+
   /// Discard queued input and buffered frames without ending the stream — for
   /// seeking. Frames already handed out stay valid.
   void reset();
