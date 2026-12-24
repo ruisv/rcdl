@@ -76,6 +76,9 @@ class Program {
   void append(const std::vector<TaskCommands>& tasks);
   /// Builds the chained command buffer; run() calls it on first use.
   void compile();
+  /// Convolutions that read their input at or after `from`, below `from + bytes`, read it
+  /// from `to` on instead (NPU addresses). Not while run() runs. Returns how many tasks.
+  int moveInput(uint32_t from, size_t bytes, uint32_t to);
   /// Every task, in order; returns when the last is done.
   void run();
 

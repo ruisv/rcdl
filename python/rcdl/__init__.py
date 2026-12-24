@@ -673,8 +673,10 @@ class Engine:
                 use(d)
 
         Keyword arguments are :meth:`detector`'s, plus ``workers`` /
-        ``pin_cores`` / ``reorder_depth`` (NPU contexts), ``queue_depth``
-        (decoded frames buffered between the VPU and RGA) and the decoder's
+        ``pin_cores`` / ``reorder_depth`` (NPU contexts), ``prepared`` (frames
+        letterboxed ahead while every context is busy: 1 unless you say
+        otherwise, 0 to save the second input buffer of every context),
+        ``queue_depth`` (decoded frames buffered between the VPU and RGA) and the decoder's
         ``external_buffers`` / ``extra_buffers``.
         """
         return AsyncVideoDetectionPipeline(self._e, codec=codec, **kwargs)

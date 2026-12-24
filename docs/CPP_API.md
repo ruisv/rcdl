@@ -196,6 +196,11 @@ a frame while waiting for capacity, use the split form —
 `acquireSlot()` / `letterboxIntoSlot()` / `commitSlot()` — which waits for a slot
 before you take a frame.
 
+`AsyncConfig::prepared = 1` gives every context a second input buffer and lets one
+frame be letterboxed while all of them are busy, so the NPU does not wait for the
+letterbox. `AsyncVideoDetectionPipeline` does this by itself. The buffers are
+changed with `Engine::swapInput()`, which you can use in a loop of your own.
+
 ---
 
 ## Compressed video in, detections out

@@ -41,6 +41,12 @@ constexpr int kLooks = 3;
 /// rather than a spin.
 constexpr int kMaxEmptyFlushes = 3;  // (each waits for seconds by itself)
 
+/// One picture prepared for the next free NPU slot, unless the caller said otherwise.
+AsyncConfig prepareOne(AsyncConfig async) {
+  if (async.prepared < 0) async.prepared = 1;
+  return async;
+}
+
 /// Size the decoder's pool against what this pipeline holds at once: the frames
 /// parked in the queue, the one the drain thread is receiving into, and the one
 /// the letterbox stage is reading. Too few and the decoder stalls on its own
@@ -77,6 +83,13 @@ class Channel {
     q_.pop_front();
     not_full_.notify_one();
     return true;
+  }
+
+  /// Wait until pop() has something to give; false at the end. For the only thread that pops.
+  bool wait() {
+    std::unique_lock<std::mutex> lk(m_);
+    not_empty_.wait(lk, [&] { return !q_.empty() || closed_; });
+    return !q_.empty();
   }
 
   void close() {
@@ -252,7 +265,9 @@ struct AsyncVideoDetectionPipeline::Impl {
 
   /// queue -> RGA -> NPU input tensor. Takes the NPU slot before the frame, so
   /// nothing is held while waiting for capacity, and gives the frame back to the
-  /// decoder the instant the letterbox has read it.
+  /// decoder the instant the letterbox has read it. The slot is only asked for once there is a
+  /// frame: one asked for earlier could be the second input of a busy context, while another
+  /// context gets free before the frame comes.
   void letterboxLoop() {
     using Clock = std::chrono::steady_clock;
     int looked = -kLookAt;  // frames of the present look (the first ones only fill the pipeline)
@@ -261,16 +276,14 @@ struct AsyncVideoDetectionPipeline::Impl {
     Clock::time_point since = Clock::now();
     try {
       for (;;) {
+        const double empty = detect->emptyMs();
+        if (!frames.wait()) break;  // decoder drained
+        waited += detect->emptyMs() - empty;
+        const auto t1 = Clock::now();
         const int slot = detect->acquireSlot();
         if (slot < 0) break;  // finished or shutting down
         VideoFrame frame;
-        const auto t0 = Clock::now();
-        if (!frames.pop(frame)) {  // decoder drained: hand the slot back
-          detect->releaseSlot(slot);
-          break;
-        }
-        const auto t1 = Clock::now();
-        waited += msBetween(t0, t1);
+        frames.pop(frame);
         if (++looked == 0 || looked == kLookAt) {
           if (looked == kLookAt) {
             slow = waited > kSlotsEmpty * msBetween(since, t1) ? std::min(slow + 1, kLooks) : 0;
@@ -340,14 +353,14 @@ struct AsyncVideoDetectionPipeline::Impl {
 AsyncVideoDetectionPipeline::AsyncVideoDetectionPipeline(Engine& engine, PipelineConfig cfg,
                                                          VideoDecConfig dec,
                                                          VideoAsyncConfig vcfg) {
-  auto detect = std::make_unique<AsyncDetectionPipeline>(engine, std::move(cfg), vcfg.async);
+  auto detect = std::make_unique<AsyncDetectionPipeline>(engine, std::move(cfg), prepareOne(vcfg.async));
   impl_ = std::make_unique<Impl>(std::move(detect), sizePool(dec, vcfg), vcfg);
 }
 
 AsyncVideoDetectionPipeline::AsyncVideoDetectionPipeline(const std::string& model_path,
                                                          PipelineConfig cfg, VideoDecConfig dec,
                                                          VideoAsyncConfig vcfg) {
-  auto detect = std::make_unique<AsyncDetectionPipeline>(model_path, std::move(cfg), vcfg.async);
+  auto detect = std::make_unique<AsyncDetectionPipeline>(model_path, std::move(cfg), prepareOne(vcfg.async));
   impl_ = std::make_unique<Impl>(std::move(detect), sizePool(dec, vcfg), vcfg);
 }
 

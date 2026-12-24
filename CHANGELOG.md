@@ -6,7 +6,7 @@ RCDL 的所有重要变更都记录在这里。格式遵循 [Keep a Changelog](h
 
 ## [Unreleased]
 
-**C++ 程序需要重新编译**：`VideoDecConfig` 增加了字段。Python 程序不用改。
+**C++ 程序需要重新编译**：`VideoDecConfig` 和 `AsyncConfig` 增加了字段。Python 程序不用改。
 
 ### 新增
 - **VPU 解不了的码流改由 CPU 解码。**RK3588 上宽或高小于 64 的 VP9、宽或高不超过 64 的 AV1（以前这样的小画面会解错而不报错）、宽超过 1920 或超过 8160 个 16×16 块的 VP8，RK3576 上的全部 VP8，以及两种芯片上的单色 AV1（8 / 10 bit），`VideoDecoder` 和 `MediaReader` 现在用 FFmpeg 的 libavcodec 解。得到的仍是 dma-buf 里的 NV12（10 bit 时是 VPU 的打包格式），RGA、NPU、编码器照常直接用；顺序、时间戳、`reset()`、`flush()` 和丢帧计数都一样。在第一个关键帧时决定，stderr 上提示一行并说明原因，`uses_software`（C++：`usesSoftware()`）可查；`software_fallback=False` 禁止，这时明确报错，没有 FFmpeg 的构建也报错。占一个 CPU 核：RK3588 上 3840×2160 的 VP8 每秒约 43 帧，1080p 单色 AV1 约 100 帧（10 bit 为 77 帧）。VPU 能解的码流走原来的路径。
@@ -14,6 +14,7 @@ RCDL 的所有重要变更都记录在这里。格式遵循 [Keep a Changelog](h
 
 ### 变更
 - **`VideoDecoder` 现在按显示顺序输出。**以前带 B 帧的 H.264 / H.265 码流是按解码顺序出来的，文档却说是显示顺序：125 帧里有 20 帧（H.264）到 62 帧（H.265）比前一帧更早，影响跟踪、录像和按帧号对齐的程序；`MediaReader`、`decode_video`、检测流水线和 ROS 2 的解码节点也一样。现在要等显示在它前面的帧，所以带 B 帧的码流会晚一点：每帧间隔 20 ms 时最多晚 68 ms（H.264）和 85 ms（H.265），最后一两帧在 `feed_end_of_stream()` 之后由 `flush()` 给出，只调用 `receive()` 而不收尾的程序会少拿到它们。没有 B 帧的码流（多数摄像头）顺序和延迟都不变。要恢复以前的行为：`VideoDecoder(immediate_out=True)`（C++：`VideoDecConfig::immediate_out`，默认值由 true 改为 false），自己按 `pts_us` 排序。
+- **视频检测流水线更快：NPU 不再等图片缩放。**每个 NPU 上下文有两个输入缓冲；所有上下文都忙时，先把下一帧缩放好，放进最早空出来的那个上下文。RK3588S 上（CPU 固定在最高频率，3 个 worker）YOLOv8n 处理 1080p H.264 文件从每秒约 196 帧提高到约 233 帧。检测结果不变，摄像头等实时源的延迟不变，因为有空闲的上下文时不提前缩放。每个上下文多用一个输入缓冲（640×640 时 1.2 MB）；`prepared=0`（C++：`AsyncConfig::prepared`）可以关掉。自己写循环时可以用新的 `Engine::swapInput()`。
 - **新选项 `fast_first_frame`（C++ 与 Python）。**H.264 的关键帧是否不等后面的帧就输出。`VideoDecoder` 对 H.264 默认打开；`MediaReader` 读文件时关闭，读直播源时打开。H.265 默认关闭，不增加延迟。
 
 ### 修复

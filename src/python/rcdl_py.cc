@@ -939,6 +939,8 @@ NB_MODULE(rcdl_py, m) {
       .def("input_packed_bytes", &rcdl::Engine::inputPackedBytes, "i"_a)
       .def("input_width_stride", &rcdl::Engine::inputWidthStride, "i"_a)
       .def("input_fd", &rcdl::Engine::inputFd, "i"_a)
+      .def("swap_input", &rcdl::Engine::swapInput, "i"_a, nb::call_guard<nb::gil_scoped_release>(),
+           "Change input i's buffer for a second one, and back the next time; False if the model cannot")
       .def("output_bytes", &rcdl::Engine::outputBytes, "i"_a)
       .def("output_packed_bytes", &rcdl::Engine::outputPackedBytes, "i"_a)
       .def("output_fd", &rcdl::Engine::outputFd, "i"_a)
@@ -1879,7 +1881,7 @@ NB_MODULE(rcdl_py, m) {
              float iou_thresh, int max_dets, int num_classes, bool apply_sigmoid,
              std::uint8_t pad, const std::string& backend, int workers, bool pin_cores,
              int reorder_depth, int queue_depth, bool external_buffers, int extra_buffers,
-             const std::string& pool_heap, bool immediate_out, std::optional<bool> fast_first_frame) {
+             const std::string& pool_heap, bool immediate_out, std::optional<bool> fast_first_frame, int prepared) {
             rcdl::Engine& engine = engineFrom(engine_arg);
             rcdl::PipelineConfig cfg;
             cfg.model_input = formatFromName(model_input);
@@ -1901,6 +1903,7 @@ NB_MODULE(rcdl_py, m) {
             vcfg.async.workers = workers;
             vcfg.async.pin_cores = pin_cores;
             vcfg.async.reorder_depth = reorder_depth;
+            vcfg.async.prepared = prepared;
             vcfg.queue_depth = queue_depth;
             new (self) rcdl::AsyncVideoDetectionPipeline(engine, cfg, dec, vcfg);
           },
@@ -1909,7 +1912,7 @@ NB_MODULE(rcdl_py, m) {
           "apply_sigmoid"_a = false, "pad"_a = std::uint8_t(114), "backend"_a = "auto",
           "workers"_a = 3, "pin_cores"_a = true, "reorder_depth"_a = 0, "queue_depth"_a = 2,
           "external_buffers"_a = true, "extra_buffers"_a = 4, "pool_heap"_a = "system",
-          "immediate_out"_a = false, "fast_first_frame"_a = nb::none(), nb::keep_alive<1, 2>())
+          "immediate_out"_a = false, "fast_first_frame"_a = nb::none(), "prepared"_a = -1, nb::keep_alive<1, 2>())
       .def(
           "submit",
           [](rcdl::AsyncVideoDetectionPipeline& p, nb::bytes data, int timeout_ms) {

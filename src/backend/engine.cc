@@ -160,13 +160,15 @@ struct Engine::Open {
   // exported once and owned here, as librknnrt owns its input memory's fd
   // (RGA then writes the frame into it in place).
   std::vector<int> in_fds;
+  std::vector<int> spare_fds;  // the other buffers' (Engine::swapInput)
   int core = 0;        // the core (kAllCores: all three) the model runs on
   bool taken = false;  // it was takeCore()'s choice, to give back
   ~Open() {
     if (taken) releaseCore(core);
     const detail::RgaPause pause;  // RGA writes frames into these
-    for (int fd : in_fds)
-      if (fd >= 0) ::close(fd);
+    for (const std::vector<int>* fds : {&in_fds, &spare_fds})
+      for (int fd : *fds)
+        if (fd >= 0) ::close(fd);
   }
   void flush(int i) {
     if (u8_stage[size_t(i)].empty() || !stage_dirty[size_t(i)]) return;
@@ -406,6 +408,17 @@ int Engine::inputFd(int i) const {
     return fd;
   }
   return inputs_[i].fd;
+}
+
+bool Engine::swapInput(int i) {
+  checkInput(i);
+  RCDL_REQUIRE(!async_pending_, "swapInput: a run started with inferAsync() has not been waited for");
+  if (!open_) return rk_->swapInput(i, inputs_[size_t(i)]);
+  if (!open_->u8_stage[size_t(i)].empty() || !open_->model->swapInput(i)) return false;
+  for (std::vector<int>* fds : {&open_->in_fds, &open_->spare_fds})
+    if (fds->empty()) fds->assign(inputs_.size(), -2);
+  std::swap(open_->in_fds[size_t(i)], open_->spare_fds[size_t(i)]);
+  return true;
 }
 
 void Engine::infer() {

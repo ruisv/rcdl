@@ -6,6 +6,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <utility>
@@ -49,24 +50,23 @@ int clampWorkers(const AsyncConfig& async) {
 //
 // LOCKING, in one place so it can be checked by reading:
 //
-//   mu       guards every piece of pipeline state: each Slot's state/seq/lb/lease,
+//   mu       guards every piece of pipeline state: each Side's state/seq/lb,
 //            the reorder map, the sequence counters and the finished/stopping
 //            flags. It is NEVER held across an RGA letterbox, an infer() or a
 //            postprocess() — those run on state the holder owns exclusively (a
-//            slot in kHeld belongs to its caller, a slot in kQueued to its
+//            side in kHeld belongs to its caller, one in kQueued to its
 //            worker), so no lock is needed to protect them.
 //   slot->cv worker i sleeps here for work on ITS slot; per-slot rather than
 //            shared so committing a frame wakes exactly one thread.
 //   cv_ready next() sleeps here for the result it is owed.
-//   cv_room  submitters sleep here while the reorder buffer is full (workers
-//            never do — see workerLoop()).
+//   cv_room  submitters sleep here while no input is free or the reorder buffer is
+//            full (workers never do — see workerLoop()).
 //   prof_mu  guards the StageProfile alone — preproc is accumulated by caller
 //            threads, infer/postproc by workers, so it has several writers and a
 //            separate (never contended with the data path) lock.
 //
-// Lock ORDER is always mu -> the pool's own mutex (a worker returns its lease
-// while holding mu). Callers take the pool's mutex first (acquire()) and mu
-// afterwards, never both at once, so the two orders cannot form a cycle.
+// Neither is taken while the other is held. (The pool only keeps the contexts: which is free is
+// decided here, for a picture may be prepared for one that is not.)
 
 struct AsyncDetectionPipeline::Impl {
   enum SlotState { kFree, kHeld, kQueued };
@@ -79,21 +79,28 @@ struct AsyncDetectionPipeline::Impl {
     std::string error;  ///< set when the worker caught an exception
   };
 
-  /// Everything worker i owns: its NPU context (via the lease the caller hands
-  /// over), the letterbox destination inside that context's input tensor, and
-  /// its own decoder.
+  /// One input buffer of a context, and the picture in it.
+  struct Side {
+    ImageView view;  ///< as a letterbox destination
+    LetterboxInfo lb;
+    std::uint64_t seq = 0;
+    int state = kFree;  ///< kQueued until the worker is done with it
+  };
+
+  /// Everything worker i owns: its NPU context, the input buffers of that context, and its own
+  /// decoder. With two buffers the next picture can be prepared while the NPU reads the other.
+  /// What callers know as a slot is a side: number side * contexts + context.
   struct Slot {
-    EnginePool::Lease lease;   ///< taken by acquireSlot(), returned by the worker
     Engine* engine = nullptr;  ///< pool context i — this worker's, for its whole life
-    ImageView input_view;      ///< engine i's input tensor as a letterbox destination
+    Side side[2];
+    int sides = 1;
+    int bound = 0;  ///< the side infer() reads (the worker's business alone)
     /// Per-worker, NOT shared: a HeadDecoder binds one Engine& and reads that
     /// engine's output buffers, so worker i must decode through the decoder
     /// built on engine i or it would read another inference's outputs.
     std::unique_ptr<HeadDecoder> decoder;
-    LetterboxInfo lb;
-    std::uint64_t seq = 0;
-    int state = kFree;
     std::condition_variable cv;
+    bool empty() const { return side[0].state == kFree && side[1].state == kFree; }
   };
 
   /// Hand a drained result to the caller, or surface on the caller's thread —
@@ -112,7 +119,7 @@ struct AsyncDetectionPipeline::Impl {
   std::size_t reorder_depth;
 
   // Declaration order is destruction order reversed, and it matters here: the
-  // slots hold leases and decoders that reference the pool's Engines, so slots
+  // slots hold decoders that reference the pool's Engines, so slots
   // must be destroyed BEFORE the pool. (The threads are joined explicitly in the
   // destructor body, before any member is destroyed.)
   std::unique_ptr<EnginePool> pool;
@@ -121,13 +128,16 @@ struct AsyncDetectionPipeline::Impl {
 
   mutable std::mutex mu;
   std::condition_variable cv_ready;  ///< a result was parked / the pipeline finished
-  std::condition_variable cv_room;   ///< a result was drained / finished: room to submit
+  std::condition_variable cv_room;   ///< an input is free / a result was drained / finished
   std::map<std::uint64_t, Result> pending;  ///< reorder buffer, keyed on submission order
   std::uint64_t next_in = 0;   ///< sequence number the next commit will take
   std::uint64_t next_out = 0;  ///< sequence number next() is waiting for
   bool finished = false;       ///< no more frames will be submitted
   bool stopping = false;       ///< destructor: abandon everything and exit
   LetterboxInfo last_lb;       ///< geometry of the last delivered result
+  int most_prepared = 0;       ///< pictures that may be ready while every context is busy
+  double empty_ms = 0;         ///< see emptyMs()
+  std::optional<std::chrono::steady_clock::time_point> empty_since;
 
   mutable std::mutex prof_mu;
   StageProfile prof;
@@ -152,15 +162,22 @@ struct AsyncDetectionPipeline::Impl {
       // Resolved once: the fd + mapping + row stride of this context's input
       // tensor. Every letterbox writes straight into it, so the data path
       // allocates nothing and queries nothing.
-      s->input_view = engineInputView(e, 0, cfg.model_input);
-      RCDL_REQUIRE(s->input_view.width == cfg.input_w && s->input_view.height == cfg.input_h,
+      s->side[0].view = engineInputView(e, 0, cfg.model_input);
+      RCDL_REQUIRE(s->side[0].view.width == cfg.input_w && s->side[0].view.height == cfg.input_h,
                    ("AsyncDetectionPipeline: configured canvas " + std::to_string(cfg.input_w) +
                     "x" + std::to_string(cfg.input_h) + " does not match the model input tensor " +
-                    s->input_view.describe())
+                    s->side[0].view.describe())
                        .c_str());
+      if (async.prepared > 0 && e.swapInput(0)) {
+        s->side[1].view = engineInputView(e, 0, cfg.model_input);
+        s->bound = 1;
+        s->sides = 2;
+      }
       s->decoder = std::make_unique<HeadDecoder>(e, cfg);
       slots.push_back(std::move(s));
     }
+    most_prepared = async.prepared;
+    empty_since = std::chrono::steady_clock::now();
     // Threads start only once every slot is fully built: a worker touches
     // slots[i] the moment it wakes.
     threads.reserve(static_cast<std::size_t>(n));
@@ -174,16 +191,16 @@ struct AsyncDetectionPipeline::Impl {
   /// Range- and state-check a slot handle from the caller, and return the slot.
   /// Both messages are built only when the check fails: this runs on the submit
   /// path, once per frame per call, and must not allocate to say "fine".
-  Slot& checkedSlot(std::unique_lock<std::mutex>& lk, int slot, const char* fn) {
+  Side& checkedSlot(std::unique_lock<std::mutex>& lk, int slot, const char* fn) {
     (void)lk;  // documents that the caller holds mu
-    if (slot < 0 || slot >= workerCount()) {
-      RCDL_REQUIRE(false, (std::string("AsyncDetectionPipeline::") + fn + ": slot " +
-                           std::to_string(slot) + " is out of range [0, " +
-                           std::to_string(workerCount()) +
+    const int n = workerCount();
+    if (slot < 0 || slot >= 2 * n || slot / n >= slots[static_cast<std::size_t>(slot % n)]->sides) {
+      RCDL_REQUIRE(false, (std::string("AsyncDetectionPipeline::") + fn + ": there is no slot " +
+                           std::to_string(slot) + " (" + std::to_string(n) + " contexts" +
                            ") — acquireSlot() returns -1 once the pipeline is finished")
                               .c_str());
     }
-    Slot& s = *slots[static_cast<std::size_t>(slot)];
+    Side& s = slots[static_cast<std::size_t>(slot % n)]->side[slot / n];
     if (s.state != kHeld) {
       RCDL_REQUIRE(false, (std::string("AsyncDetectionPipeline::") + fn + ": slot " +
                            std::to_string(slot) +
@@ -192,6 +209,44 @@ struct AsyncDetectionPipeline::Impl {
                               .c_str());
     }
     return s;
+  }
+
+  /// The slot for the next picture, -1: none now. A context with nothing to do comes first; if
+  /// there is none, the second input of the one that will be done first.
+  int freeSlot() const {
+    const int n = workerCount();
+    int prepared = 0, best = -1;
+    std::uint64_t first = 0;
+    for (int i = 0; i < n; ++i) {
+      const Slot& s = *slots[static_cast<std::size_t>(i)];
+      if (s.empty()) return i;
+      const bool a = s.side[0].state == kQueued, b = s.side[1].state == kQueued;
+      if (!a && !b) continue;  // a caller is still writing its first picture
+      if (s.side[0].state != kFree && s.side[1].state != kFree) {
+        ++prepared;
+        continue;
+      }
+      const std::uint64_t seq = s.side[a ? 0 : 1].seq;
+      if (s.sides == 2 && (best < 0 || seq < first)) {
+        best = a ? i + n : i;
+        first = seq;
+      }
+    }
+    return prepared < most_prepared ? best : -1;
+  }
+
+  /// After every change of a slot, with mu held: is there a context with nothing to do?
+  void countEmpty() {
+    bool any = false;
+    for (const auto& s : slots) any = any || s->empty();
+    if (any == empty_since.has_value()) return;
+    const auto now = std::chrono::steady_clock::now();
+    if (any) {
+      empty_since = now;
+    } else {
+      empty_ms += msBetween(*empty_since, now);
+      empty_since.reset();
+    }
   }
 
   void addPreprocTime(double ms) {
@@ -210,41 +265,36 @@ struct AsyncDetectionPipeline::Impl {
   void workerLoop(int i) {
     Slot& s = *slots[static_cast<std::size_t>(i)];
     for (;;) {
+      int k = -1;
       std::uint64_t seq = 0;
       LetterboxInfo lb;
       {
         std::unique_lock<std::mutex> lk(mu);
-        s.cv.wait(lk, [&] { return s.state == kQueued || stopping; });
-        if (stopping) {
-          // Give the context back even on the way out, so a caller blocked in
-          // acquireSlot() wakes, sees `stopping`, and returns -1 instead of
-          // waiting on a context no worker will ever release.
-          //
-          // Only if the slot is ours, though. A slot in kHeld belongs to a
-          // caller that is between acquireSlot() and commitSlot() — i.e. very
-          // possibly inside letterboxIntoSlot(), writing into that context's
-          // input dma-buf right now. Releasing its lease here would hand the
-          // context back to the pool mid-RGA-op and make the caller's own
-          // commitSlot()/releaseSlot() throw "slot is not held". Leave it and
-          // let its owner unwind.
-          if (s.state != kHeld) {
-            s.state = kFree;
-            s.lease.release();
-          }
-          return;
-        }
-        seq = s.seq;
-        lb = s.lb;
+        s.cv.wait(lk, [&] {
+          k = -1;
+          for (int j = 0; j < 2; ++j)
+            if (s.side[j].state == kQueued && (k < 0 || s.side[j].seq < s.side[k].seq)) k = j;
+          return k >= 0 || stopping;
+        });
+        // A side in kHeld belongs to a caller that is between acquireSlot() and commitSlot(), very
+        // possibly writing into that input right now: it is left for its owner to unwind.
+        if (stopping) return;
+        seq = s.side[k].seq;
+        lb = s.side[k].lb;
       }
 
       // --- no lock held from here to the parking step ---------------------
-      // The context is leased to this worker, so infer() and the decode below
+      // The context is this worker's, so infer() and the decode below
       // touch state nobody else may touch. Holding mu across them would
       // serialise the workers and defeat the whole pipeline.
       Result r;
       r.lb = lb;
       try {
         const auto t0 = std::chrono::steady_clock::now();
+        if (s.bound != k) {
+          RCDL_REQUIRE(s.engine->swapInput(0), "AsyncDetectionPipeline: the input buffers cannot be changed");
+          s.bound = k;
+        }
         s.engine->infer();
         const auto t1 = std::chrono::steady_clock::now();
         r.dets = s.decoder->postprocess(lb);
@@ -258,7 +308,6 @@ struct AsyncDetectionPipeline::Impl {
         r.error = e.what();
       }
 
-      EnginePool::Lease done;
       {
         std::lock_guard<std::mutex> lk(mu);
         // A worker NEVER waits here. Parking is unconditional so that every
@@ -268,13 +317,11 @@ struct AsyncDetectionPipeline::Impl {
         // is inside submit() — from deadlocking against its own workers. The
         // buffer is kept bounded at the other end instead, in acquireSlot().
         pending.emplace(seq, std::move(r));
-        s.state = kFree;
-        done = std::move(s.lease);  // returned below, outside mu
+        s.side[k].state = kFree;
+        countEmpty();
         cv_ready.notify_all();
       }
-      // Returning the context wakes a caller blocked in acquireSlot(); do it
-      // outside mu so that caller does not immediately block on us.
-      done.release();
+      cv_room.notify_all();  // a submitter may be waiting for this input
     }
   }
 
@@ -332,34 +379,22 @@ AsyncDetectionPipeline::~AsyncDetectionPipeline() {
 // ---------------------------------------------------------------------------
 
 int AsyncDetectionPipeline::acquireSlot() {
-  {
-    std::unique_lock<std::mutex> lk(impl_->mu);
-    // Back-pressure #1: undrained results. Waiting HERE, before taking a
-    // context and with no source frame in hand, is what makes the bound safe —
-    // the thread that has to drain is the one we hold up, and no context is
-    // parked out of circulation while we wait. (The check is deliberately
-    // racy-by-a-few when several threads submit: the bound is a memory guard,
-    // not an invariant.)
-    impl_->cv_room.wait(lk, [this] {
-      return impl_->stopping || impl_->finished ||
-             impl_->pending.size() < impl_->reorder_depth;
-    });
-    // Also the cheap pre-check for a finished pipeline, so it does not queue up
-    // behind the contexts still in flight just to be told "no" afterwards.
-    if (impl_->finished || impl_->stopping) return -1;
-  }
-  // Back-pressure #2: contexts. Blocks until a worker returns one, and always
-  // terminates — a leased context is held by a worker that releases it as soon
-  // as its frame is parked, and parking never waits. At shutdown the workers
-  // return their leases on the way out for exactly this reason.
-  EnginePool::Lease lease = impl_->pool->acquire();
-  const int i = lease.index();
-
-  std::lock_guard<std::mutex> lk(impl_->mu);
-  if (impl_->finished || impl_->stopping) return -1;  // ~Lease puts the context back
-  Impl::Slot& s = *impl_->slots[static_cast<std::size_t>(i)];
-  s.state = Impl::kHeld;
-  s.lease = std::move(lease);
+  std::unique_lock<std::mutex> lk(impl_->mu);
+  int i = -1;
+  // Back-pressure: undrained results, and inputs. Waiting for both HERE, with no source frame in
+  // hand, is what makes the bound safe — the thread that has to drain is the one we hold up, and
+  // no context is out of circulation while we wait. (The bound on the results is racy by a few when
+  // several threads submit: it is a memory guard, not an invariant.) It always ends: a worker
+  // frees its input as soon as its frame is parked, and parking never waits.
+  impl_->cv_room.wait(lk, [&] {
+    if (impl_->stopping || impl_->finished) return true;
+    if (impl_->pending.size() >= impl_->reorder_depth) return false;
+    return (i = impl_->freeSlot()) >= 0;
+  });
+  if (impl_->finished || impl_->stopping) return -1;
+  const int n = impl_->workerCount();
+  impl_->slots[static_cast<std::size_t>(i % n)]->side[i / n].state = Impl::kHeld;
+  impl_->countEmpty();
   return i;
 }
 
@@ -373,7 +408,7 @@ LetterboxInfo AsyncDetectionPipeline::letterboxIntoSlot(int slot, const ImageVie
   ImageView dst;
   {
     std::unique_lock<std::mutex> lk(impl_->mu);
-    dst = impl_->checkedSlot(lk, slot, "letterboxIntoSlot").input_view;
+    dst = impl_->checkedSlot(lk, slot, "letterboxIntoSlot").view;
   }
   // The RGA op runs with NO lock held. The slot is held by this caller and the
   // destination is that context's own input tensor, so nothing else can touch
@@ -387,15 +422,14 @@ LetterboxInfo AsyncDetectionPipeline::letterboxIntoSlot(int slot, const ImageVie
 }
 
 bool AsyncDetectionPipeline::commitSlot(int slot, const LetterboxInfo& lb) {
-  EnginePool::Lease dropped;
   {
     std::unique_lock<std::mutex> lk(impl_->mu);
-    Impl::Slot& s = impl_->checkedSlot(lk, slot, "commitSlot");
+    Impl::Side& s = impl_->checkedSlot(lk, slot, "commitSlot");
     if (impl_->finished || impl_->stopping) {
       // finish() won the race: drop the frame rather than extend the stream, and
       // give the context back so the drain can complete.
       s.state = Impl::kFree;
-      dropped = std::move(s.lease);
+      impl_->countEmpty();
       return false;
     }
     // The sequence number is assigned HERE, not in acquireSlot(): a slot that is
@@ -404,20 +438,20 @@ bool AsyncDetectionPipeline::commitSlot(int slot, const LetterboxInfo& lb) {
     s.lb = lb;
     s.seq = impl_->next_in++;
     s.state = Impl::kQueued;
-    s.cv.notify_one();
+    impl_->slots[static_cast<std::size_t>(slot % impl_->workerCount())]->cv.notify_one();
   }
+  // Another submitter may now prepare a picture behind this one.
+  if (impl_->most_prepared > 0) impl_->cv_room.notify_all();
   return true;
 }
 
 void AsyncDetectionPipeline::releaseSlot(int slot) {
-  EnginePool::Lease dropped;
   {
     std::unique_lock<std::mutex> lk(impl_->mu);
-    Impl::Slot& s = impl_->checkedSlot(lk, slot, "releaseSlot");
-    s.state = Impl::kFree;
-    dropped = std::move(s.lease);
+    impl_->checkedSlot(lk, slot, "releaseSlot").state = Impl::kFree;
+    impl_->countEmpty();
   }
-  // ~Lease returns the context outside mu.
+  impl_->cv_room.notify_all();
 }
 
 bool AsyncDetectionPipeline::submit(const ImageView& src) {
@@ -521,6 +555,12 @@ int AsyncDetectionPipeline::workers() const noexcept { return impl_->workerCount
 int AsyncDetectionPipeline::inFlight() const {
   std::lock_guard<std::mutex> lk(impl_->mu);
   return static_cast<int>(impl_->next_in - impl_->next_out);
+}
+
+double AsyncDetectionPipeline::emptyMs() const {
+  std::lock_guard<std::mutex> lk(impl_->mu);
+  return impl_->empty_ms +
+         (impl_->empty_since ? msBetween(*impl_->empty_since, std::chrono::steady_clock::now()) : 0.0);
 }
 
 StageProfile AsyncDetectionPipeline::profile() const {

@@ -52,6 +52,10 @@ class Model {
   /// A dma-buf of input `i` when it lives in NPU memory (an image the first
   /// convolution reads itself), else -1. The caller owns the descriptor.
   int inputFd(int i);
+  /// Changes the buffer of input `i` for a second one, and back the next time: one can be
+  /// written while run() reads the other. False, and nothing changes, when the input is
+  /// not an image that only convolutions of the NPU read. Not while run() runs.
+  bool swapInput(int i);
   void run();
   /// Output `i` of the last run, float32 in outputInfo(i).shape.
   const float* outputData(int i) const;

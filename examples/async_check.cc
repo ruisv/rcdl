@@ -1,7 +1,7 @@
 // M3 correctness gate: the async pipeline must return EXACTLY what the
 // synchronous one returns, for the same frames, in SUBMISSION order.
 //
-//   ./async_check model.rknn image.jpg [--frames N] [--workers N]
+//   ./async_check model.rknn image.jpg [--frames N] [--workers N] [--prepared N]
 //
 // The async pipeline letterboxes on the caller's thread into one of N NPU
 // contexts and decodes on N worker threads, so two things can go wrong that the
@@ -45,6 +45,7 @@ struct Args {
   const char* image = nullptr;
   int frames = 64;
   int workers = 3;
+  int prepared = 0;
 };
 
 bool parseArgs(int argc, char** argv, Args& a) {
@@ -55,6 +56,8 @@ bool parseArgs(int argc, char** argv, Args& a) {
       a.frames = std::atoi(argv[++i]);
     } else if (std::strcmp(v, "--workers") == 0 && i + 1 < argc) {
       a.workers = std::atoi(argv[++i]);
+    } else if (std::strcmp(v, "--prepared") == 0 && i + 1 < argc) {
+      a.prepared = std::atoi(argv[++i]);
     } else if (v[0] == '-') {
       return false;
     } else if (positional == 0) {
@@ -161,9 +164,10 @@ int main(int argc, char** argv) {
   Args args;
   if (!parseArgs(argc, argv, args)) {
     std::fprintf(stderr,
-                 "usage: %s model.rknn image.jpg [--frames N] [--workers N]\n"
+                 "usage: %s model.rknn image.jpg [--frames N] [--workers N] [--prepared N]\n"
                  "  --frames  N  frames pushed through the async pipeline (default 64)\n"
-                 "  --workers N  NPU contexts / worker threads (default 3)\n",
+                 "  --workers N  NPU contexts / worker threads (default 3)\n"
+                 "  --prepared N frames letterboxed ahead while every context is busy (default 0)\n",
                  argv[0]);
     return 1;
   }
@@ -225,6 +229,7 @@ int main(int argc, char** argv) {
     // ---- the pipeline under test -------------------------------------------
     rcdl::AsyncConfig acfg;
     acfg.workers = args.workers;
+    acfg.prepared = args.prepared;
     rcdl::AsyncDetectionPipeline async(engine, base_cfg, acfg);
     const int nv = static_cast<int>(variants.size());
     const int workers = async.workers();

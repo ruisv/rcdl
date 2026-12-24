@@ -8,6 +8,7 @@
 #include "lut.h"
 #include "rcdl/core/status.h"
 #include "rcdl/npu/conv.h"
+#include "regs.h"
 #include "rknpu_abi.h"
 
 namespace rcdl::npu {
@@ -326,6 +327,26 @@ void Program::compile() {
   p_->chain = p_->core == kAllCores ? detail::buildSteps(p_->dev, p_->steps, !steps)
                                     : detail::buildChain(p_->dev, coreMaskOf(p_->core, p_->dev), p_->steps[0]);
   p_->compiled = true;
+}
+
+int Program::moveInput(uint32_t from, size_t bytes, uint32_t to) {
+  const uint32_t reg = p_->dev.isRk3576() ? 0x1088 : regs::REG_CNA_FEATURE_DATA_ADDR;
+  int moved = 0;
+  size_t task = 0;
+  for (auto& step : p_->steps)
+    for (TaskCommands& t : step) {
+      for (size_t k = 0; k < t.words.size(); ++k) {
+        uint64_t& w = t.words[k];
+        const uint32_t at = uint32_t(w >> 16);
+        if (uint32_t(w & 0xffff) != reg || at < from || at - from >= bytes) continue;
+        w = (w & ~(uint64_t(0xffffffffu) << 16)) | (uint64_t(to + (at - from)) << 16);
+        if (p_->compiled) std::memcpy(p_->chain.regcmd->as<uint8_t>() + p_->chain.list_offset[task] + k * 8, &w, 8);
+        ++moved;
+      }
+      ++task;
+    }
+  if (moved > 0 && p_->compiled) p_->chain.regcmd->syncToDevice();
+  return moved;
 }
 
 void Program::run() {

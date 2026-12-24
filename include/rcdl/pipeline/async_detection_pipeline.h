@@ -27,6 +27,12 @@ struct AsyncConfig {
   /// Results buffered while waiting for an out-of-order predecessor. 0 =>
   /// workers * 4. Reached only if one frame is much slower than its neighbours.
   int reorder_depth = 0;
+  /// Pictures that may be made ready while every context is busy, so that the next one to be
+  /// done finds its input there and does not wait for the letterbox. More than 0 gives every
+  /// context a second input buffer, and lets a picture wait in it instead of with the caller.
+  /// (Without effect for a model whose image is not read by the NPU itself.)
+  /// -1: none here, one in AsyncVideoDetectionPipeline.
+  int prepared = -1;
 };
 
 /// Streaming detector that overlaps preprocessing, inference and decoding across
@@ -47,8 +53,10 @@ struct AsyncConfig {
 /// buffer the decoder wants back. So: no copy, no lifetime rule for the caller
 /// to get wrong, and the frame can be recycled immediately.
 ///
-/// Throughput is then bounded by max(letterbox, (infer + decode) / workers),
-/// against (letterbox + infer + decode) for the synchronous pipeline.
+/// Throughput is then bounded by max(letterbox, (letterbox + infer + decode) / workers),
+/// against (letterbox + infer + decode) for the synchronous pipeline. With
+/// AsyncConfig::prepared the second term is without the letterbox: a frame is made ready
+/// while its context still works on the one before.
 ///
 /// Typical use:
 ///
@@ -122,6 +130,9 @@ class AsyncDetectionPipeline {
   int workers() const noexcept;
   /// Frames submitted but not yet drained.
   int inFlight() const;
+
+  /// The time so far in which at least one context had nothing to do, in ms.
+  double emptyMs() const;
 
   /// Per-stage SERVICE timing across the pipeline's lifetime. Each stage is
   /// timed on the thread that ran it, so the fields sum to MORE than wall time —

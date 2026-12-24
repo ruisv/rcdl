@@ -417,6 +417,12 @@ after draining; `.finished` tells you when `False` means "closed" instead.
 | stream | `.width .height .frames_decoded .using_external_buffers .workers .head` |
 | `.profile` | `(decode_ms, preproc_ms, infer_ms, postproc_ms, frames)`, per frame |
 
+While every NPU context is busy, one waiting frame is letterboxed ahead, into a
+second input buffer of the context that will be free first, so the NPU goes on
+without waiting for it. A frame that finds a free context, as from a live camera,
+goes there directly. `prepared=0` turns this off and saves those buffers (1.2 MB for
+each context at 640×640).
+
 A raw elementary stream carries no timestamps, so `.pts_us` is 0 on one —
 `.frame_index` is what identifies a frame there.
 

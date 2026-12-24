@@ -164,25 +164,27 @@ def same_detection(a, b, eps=1e-3):
             and abs(a.x2 - b.x2) <= eps and abs(a.y2 - b.y2) <= eps)
 
 
-def test_async_video_matches_the_synchronous_path_frame_by_frame(rcdl, stream):
+@pytest.mark.parametrize("models", [("yolov8n_rk3588.rknn", "yolov8n_rk3576.rknn"), ("yolov8n_rk3588.rnpu", "yolov8n_rk3576.rnpu")])
+@pytest.mark.parametrize("prepared, workers", [(-1, 3), (0, 3), (2, 3), (1, 1)])
+def test_async_video_matches_the_synchronous_path_frame_by_frame(rcdl, stream, models, prepared, workers):
     """Every frame, every box: the overlapped pipeline must decode to the same thing.
 
     Three stages run concurrently on different frames and three NPU contexts
     take turns, so the ways this can go wrong are all silent ones: a frame
-    letterboxed into the context another frame is inferring on, results returned
+    letterboxed into the buffer another frame is inferring on, results returned
     out of order, a recycled buffer read after it went back to the decoder. Each
     of those still yields plausible boxes. Only a frame-by-frame comparison
     against the synchronous path catches them.
     """
     need(rcdl, "AsyncVideoDetectionPipeline", "VideoDecoder")
-    model = bm.require_model("yolov8n_rk3588.rknn")
+    model = bm.require_model(*models)
     data, w, h = stream
 
     engine = rcdl.Engine(model)
     expected = sync_reference(rcdl, engine, data)
     assert len(expected) >= FRAMES - 2, f"the reference only decoded {len(expected)} frames"
 
-    pipe = engine.video_detector(codec="h264")
+    pipe = engine.video_detector(codec="h264", prepared=prepared, workers=workers)
     got = async_run(pipe, data, max_frames=len(expected))
 
     assert len(got) == len(expected), (
@@ -196,6 +198,33 @@ def test_async_video_matches_the_synchronous_path_frame_by_frame(rcdl, stream):
         for j, (da, de) in enumerate(zip(a, e)):
             assert same_detection(da, de), (
                 f"frame {i} detection {j}: async {da} vs sync {de}")
+
+
+@pytest.mark.parametrize("models", [("yolov8n_rk3588.rknn", "yolov8n_rk3576.rknn"), ("yolov8n_rk3588.rnpu", "yolov8n_rk3576.rnpu")])
+def test_a_second_input_buffer_is_read_and_the_first_one_kept(rcdl, models):
+    """swap_input(): what was written before a swap is still there after two, and each run reads its own."""
+    e, ref = (rcdl.Engine(bm.require_model(*models))._e for _ in range(2))  # (without the copying of the Python class)
+    size = e.input_packed_bytes(0)
+    a, b = (np.random.default_rng(k).integers(0, 256, size, np.uint8) for k in (1, 2))
+
+    def outputs(engine):
+        engine.infer()
+        return [engine.output_float(i).copy() for i in range(engine.num_outputs)]
+    want = []
+    for x in (a, b):
+        ref.set_input(0, x)
+        want.append(outputs(ref))
+    assert any((p != q).any() for p, q in zip(*want))
+    e.set_input(0, a)
+    fds = [e.input_fd(0)]
+    assert e.swap_input(0)
+    fds.append(e.input_fd(0))
+    e.set_input(0, b)
+    for turn in (1, 0, 1, 0):
+        assert e.input_fd(0) == fds[turn]
+        assert all((p == q).all() for p, q in zip(outputs(e), want[turn])), turn
+        assert e.swap_input(0)
+    assert fds[0] != fds[1]
 
 
 def test_async_video_finds_the_bus_scene_in_every_frame(rcdl, stream):

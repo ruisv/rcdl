@@ -3,6 +3,7 @@
 #include "rknn_session.h"
 
 #include <algorithm>
+#include <utility>
 #include <cstring>
 #include <string>
 
@@ -78,6 +79,12 @@ TensorInfo toInfo(const rknn_tensor_attr& a) {
 struct RknnSession::Impl {
   rknn_context ctx = 0;
   std::vector<rknn_tensor_mem*> mems;
+  struct Input {
+    rknn_tensor_attr attr;
+    rknn_tensor_mem* now;
+    rknn_tensor_mem* other;  // made by the first swapInput()
+  };
+  std::vector<Input> inputs;
   bool custom_ops = true;
 
   ~Impl() {
@@ -146,6 +153,7 @@ struct RknnSession::Impl {
       RCDL_REQUIRE(mem != nullptr, "rknn_create_mem (input) failed");
       mems.push_back(mem);
       RCDL_CHECK(rkdl::rknn_set_io_mem(ctx, mem, &io_attr));
+      inputs.push_back({io_attr, mem, nullptr});
       t.virt = mem->virt_addr;
       t.dev_bytes = mem->size;
       t.fd = mem->fd;
@@ -205,6 +213,20 @@ RknnSession::RknnSession(const RknnSession& from, NpuCore core, const std::vecto
 RknnSession::~RknnSession() = default;
 
 std::uint64_t RknnSession::handle() const noexcept { return impl_->ctx; }
+
+bool RknnSession::swapInput(int i, EngineTensor& t) {
+  Impl::Input& in = impl_->inputs.at(static_cast<std::size_t>(i));
+  if (in.other == nullptr) {
+    in.other = rkdl::rknn_create_mem(impl_->ctx, in.now->size);
+    if (in.other == nullptr) return false;
+    impl_->mems.push_back(in.other);
+  }
+  RCDL_CHECK(rkdl::rknn_set_io_mem(impl_->ctx, in.other, &in.attr));
+  std::swap(in.now, in.other);
+  t.virt = in.now->virt_addr;
+  t.fd = in.now->fd;
+  return true;
+}
 
 void RknnSession::run(bool non_block) {
   if (!non_block) {

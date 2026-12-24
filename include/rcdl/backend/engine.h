@@ -151,6 +151,11 @@ class Engine {
   /// The dma-buf fd backing input[i] — hand it to RGA / MPP to write the tensor
   /// directly. -1 if the runtime did not expose one.
   int inputFd(int i) const;
+  /// Change input[i]'s device buffer for a second one, and back the next time: the next
+  /// picture can be written while infer() reads the other. inputData() and inputFd() tell the
+  /// one that the next infer() reads. The second buffer is made by the first call. False, and
+  /// nothing changes, when the model does not read this input in place. Not while infer() runs.
+  bool swapInput(int i);
 
   /// Run one inference (blocking). Outputs are valid until the next infer().
   void infer();

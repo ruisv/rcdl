@@ -139,6 +139,7 @@ struct Model::Impl {
     bool u8, raw;
   };
   std::vector<In> ins;
+  std::map<int, std::unique_ptr<Buffer>> spare;  // swapInput(): the other buffer of an input's tensor
   std::vector<int> outs;
   std::set<int> const_tensors;  // of `cpu`: the file's values, nothing writes them
   std::vector<ModelTensorInfo> in_info, out_info;
@@ -1883,6 +1884,32 @@ int Model::inputFd(int i) {
   const Impl::In& in = p.ins.at(size_t(i));
   if (!p.npu[size_t(in.tensor)].raw) return -1;
   return p.bufs[size_t(in.tensor)]->exportFd();
+}
+
+bool Model::swapInput(int i) {
+  Impl& p = *p_;
+  const int t = p.ins.at(size_t(i)).tensor;
+  if (!p.npu[size_t(t)].raw) return false;
+  Buffer*& now = p.bufs[size_t(t)];
+  const auto own = std::find_if(p.pool.begin(), p.pool.end(), [&](const auto& b) { return b.get() == now; });
+  if (own == p.pool.end()) return false;
+  if (p.spare.count(t) == 0) {
+    for (size_t k = 0; k < p.npu.size(); ++k)
+      if (int(k) != t && p.npu[k].on && p.buf(int(k)) == now) return false;
+    for (const Impl::NpuOp& op : p.ops)
+      if ((op.in == t && !op.conv) || op.in2 == t || op.dyn_npu == t) return false;
+    for (const Impl::Step& s : p.steps)
+      if (!s.prog && std::find(s.in.begin(), s.in.end(), &p.cpu[size_t(t)]) != s.in.end()) return false;
+    p.spare[t] = std::make_unique<Buffer>(p.dev, now->size(), Buffer::kCacheable, coreMaskOf(p.core, p.dev));
+    p.spare[t]->syncToDevice();
+  }
+  std::unique_ptr<Buffer>& other = p.spare[t];
+  for (Impl::Step& s : p.steps)
+    if (s.prog) s.prog->moveInput(now->dmaAddr(), now->size(), other->dmaAddr());
+  std::swap(*own, other);
+  now = own->get();
+  p.cpu[size_t(t)].raw_ext = now->as<const uint8_t>();
+  return true;
 }
 
 void Model::run() {
