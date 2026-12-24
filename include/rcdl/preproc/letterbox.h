@@ -22,7 +22,9 @@ const char* backendName(PreprocBackend b) noexcept;
 ///
 /// `used`, when non-null, receives the backend that actually ran — the
 /// thread-safe way to tell (there is no hidden global state), and what the
-/// examples print so a slow frame is traceable to a CPU fallback.
+/// examples print so a slow frame is traceable to a CPU fallback. It is the
+/// backend that scaled the picture: `Rga` also when the CPU only had to add the
+/// border, `Cpu` when it made the whole picture, even if `Rga` was asked for.
 
 /// Aspect-preserving letterbox of `src` into the pre-allocated `dst`, padding
 /// with `pad`. See rgaLetterbox() / letterboxCpu() for the exact semantics —

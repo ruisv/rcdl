@@ -979,7 +979,7 @@ bool rgaCanHandle(const ImageView& dst, const ImageView& src, std::string* why,
 }
 
 LetterboxInfo rgaLetterbox(const ImageView& dst, const ImageView& src, std::uint8_t pad,
-                           YuvColorSpace yuv) {
+                           YuvColorSpace yuv, PreprocBackend* used) {
   requireRga();
   // Before anything touches the destination: a colour space RGA cannot convert,
   // or a core that cannot reach the buffers, has to fail with the canvas
@@ -1031,7 +1031,10 @@ LetterboxInfo rgaLetterbox(const ImageView& dst, const ImageView& src, std::uint
     // there is no rectangle to blit, only the border. letterboxCpu() returns the
     // same all-pad canvas and the same geometry.
     const im_rect whole{0, 0, dst.width, dst.height};
-    if (!tryGreyBlit(out, whole, pad)) fillRectGrey(d, whole, pad, out);
+    if (!tryGreyBlit(out, whole, pad)) {
+      fillRectGrey(d, whole, pad, out);
+      if (used != nullptr) *used = PreprocBackend::Cpu;
+    }
     stage.commit();
     return lb;
   }
@@ -1071,7 +1074,10 @@ LetterboxInfo rgaLetterbox(const ImageView& dst, const ImageView& src, std::uint
   // The CPU would have to paint the border next to the picture, in cache lines the two share, and
   // on this buffer nothing can bring those lines up to date first: the CPU does all of it. After
   // the blit, so that an RGA that does not work at all is still an error, not a slow success.
-  if (has_border && !hw_border && out.no_fd_sync) return detail::letterboxOnCpu(dst, src, pad, yuv);
+  if (has_border && !hw_border && out.no_fd_sync) {
+    if (used != nullptr) *used = PreprocBackend::Cpu;
+    return detail::letterboxOnCpu(dst, src, pad, yuv);
+  }
 
   // 3. Border, the fallback: the CPU paints only the bands the blit did not
   //    cover, and only AFTER it. That order is the lesser evil — filling first
@@ -1373,7 +1379,7 @@ bool rgaCanHandle(const ImageView&, const ImageView&, std::string* why, YuvColor
   return false;
 }
 
-LetterboxInfo rgaLetterbox(const ImageView&, const ImageView&, std::uint8_t, YuvColorSpace) {
+LetterboxInfo rgaLetterbox(const ImageView&, const ImageView&, std::uint8_t, YuvColorSpace, PreprocBackend*) {
   noRga();
 }
 

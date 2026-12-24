@@ -93,8 +93,11 @@ bool rgaCanHandle(const ImageView& dst, const ImageView& src, std::string* why =
 /// Throws rcdl::Error when RGA is unavailable, imcheck rejects the pair, or the
 /// colour space is one RGA cannot convert (see rgaCanHandle()) — use
 /// rcdl::letterbox() (preproc/letterbox.h) for the fallback-aware version.
+///
+/// `used`, when non-null, is set to PreprocBackend::Cpu when RGA could not paint the border and
+/// the CPU therefore made the whole picture (on the NPU's input). Otherwise it is left alone.
 LetterboxInfo rgaLetterbox(const ImageView& dst, const ImageView& src, std::uint8_t pad = 114,
-                           YuvColorSpace yuv = {});
+                           YuvColorSpace yuv = {}, PreprocBackend* used = nullptr);
 
 /// Stretch `src` to fill `dst` (NO aspect preservation, no padding), converting
 /// the colour format if they differ. Returns the geometry with the X scale and

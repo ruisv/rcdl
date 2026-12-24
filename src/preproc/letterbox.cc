@@ -93,7 +93,7 @@ LetterboxInfo letterbox(const ImageView& dst, const ImageView& src, std::uint8_t
   if (used != nullptr) *used = rga ? PreprocBackend::Rga : PreprocBackend::Cpu;
   if (!rga) return letterboxOnCpu(dst, src, pad, yuv);
   return runWithFallback(
-      backend, used, [&] { return rgaLetterbox(dst, src, pad, yuv); },
+      backend, used, [&] { return rgaLetterbox(dst, src, pad, yuv, used); },
       [&] { return letterboxOnCpu(dst, src, pad, yuv); });
 }
 

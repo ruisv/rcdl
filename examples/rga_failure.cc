@@ -6,7 +6,7 @@
 //   PreprocBackend::Rga   raises rcdl::Error; the CPU must not do the work without a word;
 //   PreprocBackend::Auto  the CPU does it, the picture is the CPU path's, and `used` says so.
 // With only the grey border's job failing, both give a right picture: the CPU adds the border, or
-// does the whole picture where it cannot (the NPU's input).
+// does the whole picture where it cannot (the NPU's input). `used` is then who scaled the picture.
 
 #include <sys/ioctl.h>
 
@@ -80,7 +80,7 @@ void line(const std::string& name, const char* fails, const char* backend, const
   g_wrong += !good;
 }
 
-enum class Want { Error, Cpu, Works };
+enum class Want { Error, Cpu, BorderByCpu };
 
 /// `op(backend, &used)` does the operation and returns its result.
 using Op = std::function<Bytes(PreprocBackend, PreprocBackend*)>;
@@ -96,15 +96,15 @@ void check(const std::string& name, const char* fails, PreprocBackend backend, c
   try {
     const Bytes r = op(backend, &used);
     g_fail_all = g_fail_grey = false;
-    const bool right = r == cpu || (want == Want::Works && r == hw);
+    const bool right = r == cpu || (want == Want::BorderByCpu && r == hw);
     got = std::string(right ? "right picture" : "OTHER PICTURE") + ", used " + rcdl::backendName(used);
-    good = right && (want == Want::Works || (want == Want::Cpu && used == PreprocBackend::Cpu));
+    good = right && used == (want == Want::BorderByCpu ? PreprocBackend::Rga : PreprocBackend::Cpu) && want != Want::Error;
   } catch (const rcdl::Error&) {
     got = "rcdl::Error";
     good = want == Want::Error;
   }
   g_fail_all = g_fail_grey = false;
-  if (g_failed == before) got += ", no job failed", good = false;
+  if (g_failed == before && fails[0] != '-') got += ", no job failed", good = false;
   line(name, fails, rcdl::backendName(backend), got, good);
 }
 
@@ -117,11 +117,11 @@ void broken(const std::string& name, const Op& op, bool no_cpu = false) {
   op(PreprocBackend::Rga, &used);  // (and it works again; throws if not)
 }
 
-/// Only the border's job failing.
-void borderless(const std::string& name, const Op& op) {
+/// Only the border's job failing. `whole`: the CPU has to make the whole picture then.
+void borderless(const std::string& name, const Op& op, bool whole = false) {
   PreprocBackend used;
   const Bytes cpu = op(PreprocBackend::Cpu, &used), hw = op(PreprocBackend::Rga, &used);
-  for (PreprocBackend b : {PreprocBackend::Rga, PreprocBackend::Auto}) check(name, "border", b, op, Want::Works, cpu, hw);
+  for (PreprocBackend b : {PreprocBackend::Rga, PreprocBackend::Auto}) check(name, "border", b, op, whole ? Want::Cpu : Want::BorderByCpu, cpu, hw);
 }
 
 /// What is in memory, copied out by RGA.
@@ -186,13 +186,25 @@ int main(int argc, char** argv) {
           return out();
         };
         broken("letterbox" + to, letterbox);
-        borderless("letterbox" + to, letterbox);
+        borderless("letterbox" + to, letterbox, engine && d.view.fd >= 0 && d.view.fd == engine->inputFd(0));
         broken("resize" + to, [&](PreprocBackend b, PreprocBackend* used) {
           rcdl::resize(d.view, src->deviceView(), b, {}, used);
           flush();
           return out();
         });
       }
+    }
+    {  // so flat that nothing of it is left: the border is all there is, and too low for RGA to paint
+      Image flat = Image::alloc(2720, 2, PixelFormat::RGB888);
+      picture(flat);
+      Image low = Image::alloc(640, 16, PixelFormat::RGB888);
+      const Op op = [&](PreprocBackend b, PreprocBackend* used) {
+        rcdl::letterbox(low.view(), flat.deviceView(), kPad, b, {}, used);
+        return inMemory(low.view());
+      };
+      PreprocBackend used;
+      const Bytes cpu = op(PreprocBackend::Cpu, &used);
+      check("letterbox, nothing but border", "-", PreprocBackend::Rga, op, Want::Cpu, cpu, cpu);
     }
     Image same = Image::alloc(1088, 612, PixelFormat::RGB888);
     broken("cvtColor NV12 -> RGB", [&](PreprocBackend b, PreprocBackend* used) {

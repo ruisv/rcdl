@@ -86,6 +86,10 @@ rcdl::PreprocBackend used;
 rcdl::letterbox(dst, src, 114, rcdl::PreprocBackend::Auto, range, &used);
 ```
 
+It names the backend that scaled the picture: RGA also when the CPU only had to
+add the grey border, the CPU when it made the whole picture, which on the NPU's
+input it does whenever RGA cannot paint the border (§7).
+
 ## 3. Two generations of core, and the 4 GB line
 
 RK3588 has **two RGA3 cores and one RGA2 core**, and they are not
