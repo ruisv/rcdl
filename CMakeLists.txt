@@ -188,7 +188,9 @@ foreach(_env PREFIX CONDA_PREFIX)  # conda's libraries need others from there
     endforeach()
   endif()
 endforeach()
-list(APPEND RCDL_RPATH "${RKNN_RUNTIME_LIB_DIR}")
+if(RKNN_RUNTIME_LIB_DIR)
+  list(APPEND RCDL_RPATH "${RKNN_RUNTIME_LIB_DIR}")
+endif()
 list(REMOVE_DUPLICATES RCDL_RPATH)
 
 # --- core library ------------------------------------------------------------

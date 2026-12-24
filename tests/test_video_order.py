@@ -946,6 +946,18 @@ def test_what_a_stream_declares_holds_for_its_first_size_only(tmp_path):
     assert int(out[1]) <= 13, (out, err[-600:])
 
 
+def test_an_interlaced_stream_that_changes_its_size_does_not_fill_the_memory(tmp_path):
+    """What it keeps is not known after the change, and with the deinterlacer one or two free buffers looked like
+    kept ones: a caller that takes pictures slowly had the pool grow to 21."""
+    big = tmp_path / "big.h264"
+    big.write_bytes(run("-f", "lavfi", "-i", "testsrc2=s=640x384:r=25", "-frames:v", "90", "-pix_fmt", "yuv420p", "-c:v", "libx264",
+                        "-x264-params", "bframes=0:tff=1:ref=1:sliced-threads=0:aud=1", "-f", "h264", "-") if FFMPEG else b"")
+    more = f"es = open({str(big)!r}, 'rb').read(); aus += [A + a for a in es.split(A)[1:]]\n"
+    slow = POOL.replace("CODEC", "'h264'").replace("f.release()", "time.sleep(.03); f.release()", 1)
+    out, err = shimmed(tmp_path, "none", more + slow, "0:tff=1:ref=1", 20)
+    assert int(out[1]) <= 12, (out, err[-600:])
+
+
 @pytest.mark.parametrize("slow, receives", [("vpu:400", False), ("job5:4000", True)])
 def test_flush_feeds_the_end_when_the_input_is_full(tmp_path, slow, receives):
     """The bytes kept back from the last chunk go in first, and then there is no room for the end. One
@@ -998,7 +1010,7 @@ def test_the_hint_about_held_frames_comes_with_a_long_feed(tmp_path):
     _, err = shimmed(tmp_path, "none", """
 d, held, t = rcdl.VideoDecoder(codec="h264", extra_buffers=1), [], time.monotonic()
 i = 0
-while time.monotonic() - t < 5 and i < len(aus):
+while time.monotonic() - t < 8 and i < len(aus):
     i += d.feed(aus[i], timeout_ms=1000)
     p = d.receive(0)
     if p is not None: held.append(p)

@@ -643,8 +643,10 @@ struct VideoDecoder::Impl {
     mpp_packet_deinit(&pkt);
     const int most = std::max(first_slots_ + kMostForWaits, slotsWanted());
     if (!queued && ret == MPP_ERR_BUFFER_FULL && timeout_ms >= kLongFeedMs)
-      // (One may be at work. A stream that does not say what it keeps may keep all it is allowed to.)
-      short_ = for_speed_ && slots_ < (kept_ > 0 ? most : std::max(most, slotsFor(most_kept_))) && keepsMoreThan(1);
+      // (One may be at work. A stream that does not say what it keeps may keep all it is allowed to;
+      // but with the deinterlacer one or two free buffers look like kept ones.)
+      short_ = for_speed_ && keepsMoreThan(1) &&
+               slots_ < (kept_ > 0 || interlaced_ > 0 ? most : std::max(most, slotsFor(most_kept_)));
     else if (queued && !short_ && for_speed_ && slots_ < most &&
              Clock::now() - began >= std::chrono::milliseconds(kLongFeedMs) && noFreeBuffer() && looks_ > 0) {
       --looks_;
