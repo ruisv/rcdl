@@ -11,7 +11,7 @@ drivers, so there is nothing to install on an x86 workstation except an editor.
 | OS | Linux, aarch64, glibc ≥ 2.28 |
 | Kernel drivers | a Rockchip BSP kernel's RKNPU 0.9.x (a `/dev/dri/renderD*` node; Rockchip's own build or RCDL's [rknpu-rcdl](NPU_DRIVER.md)), RGA (`/dev/rga`), MPP (`/dev/mpp_service`) |
 | NPU runtime | none for `.rnpu` models (RCDL's own); for `.rknn` models, `librknnrt.so` ≥ 2.3.2, in `/usr/lib` on Rockchip's images ([below](#librknnrt)) |
-| dma-heap | `/dev/dma_heap/system` readable and writable by your user |
+| dma-heap | every node in `/dev/dma_heap/` readable and writable by your user ([which ones are used](#permissions)) |
 
 Verified stack: kernel 6.1, RKNPU driver 0.9.8, librga 1.10.6; librknnrt 2.3.2 on
 Ubuntu 24.04 and on a source-built 6.1.141 image, librknnrt 2.5.0 on Ubuntu 24.04
@@ -71,6 +71,17 @@ If your image creates `/dev/dma_heap/*` as `root:root`, add a udev rule:
 echo 'SUBSYSTEM=="dma_heap", GROUP="video", MODE="0660"' | sudo tee /etc/udev/rules.d/99-dma-heap.rules
 sudo udevadm control --reload && sudo udevadm trigger
 ```
+
+The rule covers every dma-heap; open all of them, not `system` alone:
+
+| node in `/dev/dma_heap/` | who uses it | without it |
+|---|---|---|
+| `system` | RCDL: decoded frames, `Image`, `DmaBuf`, buffers for RGA | `open dma-heap failed` |
+| `system-uncached` | the codec library (MPP), for buffers of its own such as the encoder's output | MPP takes the cached `system` heap instead and says nothing; that path is less tested, so do not rely on it |
+| `system-dma32` | RCDL, only when you ask for it (`VideoDecoder(pool_heap="system-dma32")`, `DmaBuf`), to reach RGA2 on an RK3588 with more than 4 GB | the decoder takes `system`, and RGA2-only operations run on the CPU or are refused; `DmaBuf.alloc()` fails |
+
+Not every kernel has all of them. In a container, pass the whole directory
+`/dev/dma_heap`, not `system` alone, beside the other device nodes above.
 
 ## conda (recommended)
 
@@ -171,8 +182,9 @@ stream skip cleanly when it is not there.
 
 ## Troubleshooting
 
-**`open dma-heap failed: Permission denied`** — your user cannot open
-`/dev/dma_heap/system`. See [Permissions](#permissions).
+**`open dma-heap failed: Permission denied`** — your user cannot open the heap
+the message names. Open all of `/dev/dma_heap/`, not that one alone: the codec
+library does not report one it cannot open. See [Permissions](#permissions).
 
 **`RGA_MMU unsupported memory larger than 4G` in `dmesg`** — something asked the
 RGA2 core to touch memory above 4 GB, which its 32-bit MMU cannot. RCDL's own

@@ -1110,10 +1110,29 @@ other processes stream through memory, even with identical inputs. On RK3588
 with librknnrt 2.3.2, another process copying 64 MB buffers made 18 of 20 runs
 differ. The lowest per-frame cosine against the float model on a test clip
 fell from 0.997 to 0.960. A large language model generating on the same board
-is exactly that kind of load. The open runtime (`RCDL_OPEN_NPU=1` with the
-`.rnpu` beside the `.rknn`, see [`OPEN_NPU.md`](OPEN_NPU.md)) gives identical
-output every run under the same load. Under the same test, the other 46
-`.rknn` builds in the registry gave identical output on librknnrt too.
+is exactly that kind of load, and so are several engines of this model at once.
+With nothing else running, on random inputs, runs that differed out of 2400:
+
+| Engines of this model at once | librknnrt (`.rknn`) | open runtime (`.rnpu`) |
+|---|---|---|
+| 1 | 2 | 0 |
+| 3 | 93 | 0 |
+| 4 | 467 | 0 |
+
+The open runtime (`RCDL_OPEN_NPU=1` with the `.rnpu` beside the `.rknn`, see
+[`OPEN_NPU.md`](OPEN_NPU.md)) also gave the same output in all of 4800 runs
+under memory load.
+
+*What it does to the wake word.* In a small test (900 clips heard: two
+synthesised phrases, clean and with noise, and ordinary speech; under memory
+load, or four spotters at once) librknnrt's encoder output differed in 866, and
+the same keywords were reported in all of them; 4 times the reported times moved.
+Phrases close to the threshold were not tested.
+
+*Other models on librknnrt.* Always the same output: the other 46 `.rknn` builds
+in the registry under memory load, 20 runs each; and with four engines at once,
+2400 runs each, ResNet-18, YOLO11n, ArcFace R50, Silero VAD and the three parts of
+Paraformer (`t100`). This is about the RK3588.
 
 ### Voice commands (closed set)
 

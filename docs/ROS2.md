@@ -71,8 +71,9 @@ conda create -n rcdl-ros-lyrical -c https://mirrors.ruis.ai/conda -c robostack-l
 | `ros-jazzy-rcdl-ros` | `rcdl_ros`: the nodes, the launch files, the Python side |
 | `librcdl`, `rcdl` | RCDL itself (the C++ library, the Python package): what the nodes are built on, and all you need without ROS |
 
-The board needs what RCDL needs ([INSTALL.md](INSTALL.md)): access to the NPU, RGA and the video
-codecs for your user. Models come as for RCDL: `scripts/fetch_models.sh` or Hugging Face
+The board needs what RCDL needs ([INSTALL.md](INSTALL.md)): access to the NPU, RGA, the video
+codecs and every node in `/dev/dma_heap/`, not `system` alone, for your user
+([permissions](INSTALL.md#permissions)). Models come as for RCDL: `scripts/fetch_models.sh` or Hugging Face
 ([MODELS.md](MODELS.md)).
 
 To build the packages yourself, see [Developing the packages](#developing-the-packages).

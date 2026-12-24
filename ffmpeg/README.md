@@ -19,6 +19,9 @@ ffmpeg-rcdl -c:v h264_rkmpp -i "rtsp://user:password@camera/stream" \
 | `drawbox_rcdl=color=lime:thickness=3` | outlines those boxes, on DRM_PRIME frames too (software frames as well) |
 | `scale_rcdl=w=1280:h=-2[:format=rgb24][:letterbox=1]` | DRM_PRIME frames scaled and converted by RGA (the CPU where RGA cannot) |
 
+Your user needs access to the NPU, RGA, the codecs and every node in
+`/dev/dma_heap/` ([permissions](../docs/INSTALL.md#permissions)).
+
 Detection, then the class of each person:
 
 ```bash

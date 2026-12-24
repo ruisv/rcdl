@@ -91,7 +91,7 @@ RCDL 的 NPU 运行时在 RK3588 的 NPU 上运行 `.rnpu` 模型。`.rnpu` 文�
 | 设备节点 | rknpu 驱动的一个 DRM 节点，以读写方式打开。不给路径时，运行时依次尝试 `/dev/dri/renderD128` 到 `renderD191`，然后是 `/dev/dri/card0` 到 `card15`。 |
 | 权限 | 用户必须能以读写方式打开该节点。瑞芯微镜像上 render 节点通常属于 `render` 组：`sudo usermod -aG video,render $USER`，然后重新登录。 |
 | NPU 内存 | 所有 NPU 缓冲区都来自 rknpu 驱动，其 NPU 地址必须低于 4 GiB（NPU 的地址是 32 位的）；运行时会检查每个缓冲区。 |
-| dma-buf heap | 运行时本身不需要。导入其他设备的帧时（`Buffer::import()`，例如 RGA 输出到 `/dev/dma_heap/system` 缓冲区的帧）才需要，RCDL 的其他部分也需要（见 [INSTALL.md](INSTALL.md)）。 |
+| dma-buf heap | 运行时本身不需要。导入其他设备的帧时（`Buffer::import()`，例如 RGA 输出到 `/dev/dma_heap/system` 缓冲区的帧）才需要，RCDL 的其他部分也需要，而且不只用 `system`（见 [INSTALL.md](INSTALL.md#permissions)）。 |
 | CPU | aarch64；其他架构上构建会直接报错。CPU 内核使用 NEON。快核根据 `/sys/devices/system/cpu/cpu*/cpu_capacity` 确定。 |
 | 库 | C 和 C++ 标准库以及 POSIX 线程。不需要 librknnrt、librga 或 MPP。 |
 

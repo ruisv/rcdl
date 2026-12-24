@@ -103,7 +103,7 @@ the rest of RCDL.
 | Device node | A DRM node of the rknpu driver, opened read-write. Without an explicit path the runtime tries `/dev/dri/renderD128` to `renderD191`, then `/dev/dri/card0` to `card15`. |
 | Permissions | The user must be able to open that node read-write. On Rockchip images the render node usually belongs to the `render` group: `sudo usermod -aG video,render $USER`, then log in again. |
 | NPU memory | Every NPU buffer comes from the rknpu driver. Its NPU address must be below 4 GiB (the NPU's addresses are 32-bit); the runtime checks every buffer. |
-| dma-buf heaps | Not needed by the runtime itself. They matter when a frame from another device is imported (`Buffer::import()`, for example an RGA output in a `/dev/dma_heap/system` buffer), and for the rest of RCDL ([INSTALL.md](INSTALL.md)). |
+| dma-buf heaps | Not needed by the runtime itself. They matter when a frame from another device is imported (`Buffer::import()`, for example an RGA output in a `/dev/dma_heap/system` buffer), and for the rest of RCDL, which uses more than `system` ([INSTALL.md](INSTALL.md#permissions)). |
 | CPU | aarch64; the build refuses any other architecture. The CPU kernels use NEON. The fast cores are found from `/sys/devices/system/cpu/cpu*/cpu_capacity`. |
 | Libraries | The C and C++ standard libraries and POSIX threads. No librknnrt, librga or MPP. |
 

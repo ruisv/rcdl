@@ -57,7 +57,7 @@ conda create -n rcdl-ros-lyrical -c https://mirrors.ruis.ai/conda -c robostack-l
 | `ros-jazzy-rcdl-ros` | `rcdl_ros`：节点、launch 文件、Python 部分 |
 | `librcdl`、`rcdl` | RCDL 本身（C++ 库、Python 包）：节点建立在它之上；不用 ROS 时只需要它们 |
 
-板子的要求与 RCDL 相同（[INSTALL.md](INSTALL.md)）：当前用户能访问 NPU、RGA 和视频编解码器。
+板子的要求与 RCDL 相同（[INSTALL.md](INSTALL.md)）：当前用户能访问 NPU、RGA、视频编解码器和 `/dev/dma_heap/` 下的所有节点（不只是 `system`，见[权限](INSTALL.md#permissions)）。
 模型的获取方式也相同：`scripts/fetch_models.sh` 或 Hugging Face（[MODELS.md](MODELS.md)）。
 
 自己编译这些包见[开发这些包](#开发这些包)。
