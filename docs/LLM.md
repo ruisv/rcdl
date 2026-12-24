@@ -716,6 +716,42 @@ until EOS or the context is full; `--top-k`, `--min-p`, `--repeat-penalty`, `--r
 load info, timings (`--no-stats` off) and the prompt preview of `-v` go to stderr. `rcdl-cli
 --help` lists everything.
 
+**StartLux-Decision models** (`include/rcdl/llm/startlux.h`): `rcdl::llm::StartLuxDecider::load(dir, options)`
+loads a converted StartLux folder and its `decide(request_json)` answers one `/v1/systemone` request — a
+state, named `choice` / `noul` (yes-no) / `score` questions, and controls such as `allow_none`, `none_check`,
+`think_mode`, `gate`, `mix` and `think_budget` — with the same prompt, letter read-out, knock-out (>26 options)
+and answer JSON as StartLuxLabs' reference package. The answer comes from the option letters' logits right
+after the prompt (`Model::encode` + `Model::tokenLogits`), not from generated text. Instant folders (0.8B, 2B)
+read the prompt with bidirectional attention in the global attention layers (`Model::encode`'s state `-2`:
+linear-attention and short-convolution layers stay causal); AutoThink folders (4B) read it causally and, when
+the first read-out is unsure, write a thought and read the letters again after it, mixing the two read-outs.
+`convert.py` copies `decision_config.json` into the converted folder and records the prompt attention in
+`model.json`'s `decision` block. The converted folders are text-only (no vision encoder is attached) and follow
+StartLuxAI's CC BY-NC 4.0 license (non-commercial).
+
+```bash
+rcdl-cli -m startlux-decision-v1.1-0.8b-instant-w8 --decide request.json
+rcdl-cli -m startlux-decision-v1.1-4b-autothink-w8 --decide request.json --space-split 12
+```
+
+`--decide FILE` reads a request JSON (`FILE` or `-` for stdin) and prints the response JSON
+(`answers`, `usage`, `model`); it cannot be combined with `-p` / `-i` / `--image` / `--raw` /
+`--show-prompt`. `--space-split L` puts the layers from `L` on in a second NPU address space, which the 4B
+model needs on an RK3588 (without it loading fails with an allocation `Bad address`). A request:
+
+```json
+{
+  "state": {"ticket": "I was charged twice for order #4411 and the app still shows it as unpaid."},
+  "questions": {
+    "team": {"type": "choice", "instructions": "Which team should handle this ticket?",
+             "criteria": {"billing": "Payments and refunds", "shipping": "Delivery", "technical": "App and login"}},
+    "urgent": {"type": "noul", "instructions": "Should this ticket be answered today?"},
+    "severity": {"type": "score", "instructions": "How severe is the impact?",
+                 "criteria": ["cosmetic", "annoying", "blocks the customer"]}
+  }
+}
+```
+
 `llm_run` (built with the examples) runs a converted model on token ids, for evaluation:
 
 ```bash

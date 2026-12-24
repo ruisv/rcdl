@@ -620,6 +620,39 @@ Qwen3.5 的 ViT；LFM3-VL 与 PaddleOCR-VL 的多段编码器暂时仍只能用 
 stdout，加载信息、耗时统计（`--no-stats` 关闭）和 `-v` 的 prompt 预览写到 stderr。`rcdl-cli --help`
 列出全部选项。
 
+**StartLux-Decision 模型**（`include/rcdl/llm/startlux.h`）：`rcdl::llm::StartLuxDecider::load(dir, options)`
+加载转换好的 StartLux 目录，`decide(request_json)` 回答一个 `/v1/systemone` 请求 —— 一段 state、若干个有名字
+的 `choice` / `noul`（是/否）/ `score` 问题，以及 `allow_none`、`none_check`、`think_mode`、`gate`、`mix`、
+`think_budget` 等控制项 —— 提示格式、字母读出、超过 26 个选项的淘汰赛和回答 JSON 都与 StartLuxLabs 的
+参考实现一致。答案取自提示后面选项字母的 logits（`Model::encode` + `Model::tokenLogits`），不是生成出来的
+文本。Instant 目录（0.8B、2B）的全局注意力层以双向注意力读 prompt（`Model::encode` 的 state `-2`；线性
+注意力与短卷积层仍保持因果）；AutoThink 目录（4B）因果读取，第一次读出不确信时先写一段思考、再读一次字母，
+并把两次读出混合。`convert.py` 会把 `decision_config.json` 复制到转换目录，并在 `model.json` 的 `decision`
+块里记录 prompt 注意力方式。转换后的模型目前只支持文本（未附带视觉编码器），模型遵循 StartLuxAI 的
+CC BY-NC 4.0 许可（非商用）。
+
+```bash
+rcdl-cli -m startlux-decision-v1.1-0.8b-instant-w8 --decide request.json
+rcdl-cli -m startlux-decision-v1.1-4b-autothink-w8 --decide request.json --space-split 12
+```
+
+`--decide FILE` 读入请求 JSON（`FILE`，或 `-` 表示 stdin），输出回答 JSON（`answers`、`usage`、`model`）；
+不能与 `-p` / `-i` / `--image` / `--raw` / `--show-prompt` 同时使用。`--space-split L` 把第 L 层及之后的层放到
+第二个 NPU 地址空间，4B 在 RK3588 上需要它（不加会因地址空间不足报分配 `Bad address`）。请求示例：
+
+```json
+{
+  "state": {"ticket": "I was charged twice for order #4411 and the app still shows it as unpaid."},
+  "questions": {
+    "team": {"type": "choice", "instructions": "Which team should handle this ticket?",
+             "criteria": {"billing": "Payments and refunds", "shipping": "Delivery", "technical": "App and login"}},
+    "urgent": {"type": "noul", "instructions": "Should this ticket be answered today?"},
+    "severity": {"type": "score", "instructions": "How severe is the impact?",
+                 "criteria": ["cosmetic", "annoying", "blocks the customer"]}
+  }
+}
+```
+
 `llm_run`（随示例程序一起构建）在 token id 上运行转换好的模型，用于评测：
 
 ```bash

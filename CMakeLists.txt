@@ -194,6 +194,7 @@ add_library(rcdl SHARED
   src/llm/weights.cc
   src/llm/vision.cc
   src/llm/vision_encoder.cc
+  src/llm/startlux.cc
   src/llm/tokenizer.cc
   src/llm/chat_format.cc
   src/llm/qwen35.cc)

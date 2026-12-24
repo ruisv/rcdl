@@ -6017,10 +6017,11 @@ NB_MODULE(rcdl_py, m) {
             return nb::ndarray<nb::numpy, float>(out, 2, shape, owner);
           },
           "ids"_a, "rows"_a = nb::none(), "state"_a = -1, "group"_a = nb::none(), "want"_a,
-          "A whole sequence at once, each layer over all of it (d1): token ids, a negative one for each image row "
-          "of rows ([n, hidden] float32); state -1: causal, else d1's set mask on the global attention layers "
-          "(group: -1 in the state, each question's number after it). Returns the final norm's output at the "
-          "positions want (float32 [len(want), hidden]). Empties the context.")
+          "A whole sequence at once, each layer over all of it (one-pass decisions): token ids, a negative one for "
+          "each image row of rows ([n, hidden] float32); state -1: causal; -2: StartLux prompt-bidirectional "
+          "attention (every position sees the whole sequence in the global attention layers); else d1's set mask "
+          "on the global attention layers (group: -1 in the state, each question's number after it). Returns the "
+          "final norm's output at the positions want (float32 [len(want), hidden]). Empties the context.")
       .def(
           "last_hidden",
           [](const rcdl::llm::Model& x) {

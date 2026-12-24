@@ -2430,7 +2430,11 @@ struct Model::Impl {
     }
     pool->run(rows * aKv, [&](int task, int w) {
       const int t = task / aKv, kvh = task % aKv, p = pos0 + t;
-      const int end = p < state ? n : qhi[p], lo = p < state ? n : state, hi = p < state ? n : qlo[p];
+      // state == -2: StartLux's prompt-bidirectional attention (every position sees the whole
+      // sequence); state >= 0: d1's set mask (a state position sees all, a question its state
+      // and itself).
+      const bool all = state == -2 || p < state;
+      const int end = all ? n : qhi[p], lo = all ? n : state, hi = all ? n : qlo[p];
       const int jn = (end + 15) / 16 * 16;
       EncScratch& ws = enc_ws[size_t(w)];
       std::memcpy(ws.q.data(), &q[(size_t(t) * aHeads + size_t(kvh) * group) * D], sizeof(float) * size_t(group) * D);
@@ -2471,9 +2475,10 @@ struct Model::Impl {
 
   /// Model::encode: every position's residual stream (its token's embedding, or the next given row),
   /// then layer by layer every block of positions (layerForward: feed()'s arithmetic for a block);
-  /// under the set mask (state >= 0) a global attention layer's keys and values for every position
-  /// first, then its attention (attentionMasked) and the rest of it. The final norm of the wanted
-  /// positions into out. The context is emptied before and after.
+  /// under the set mask (state >= 0) or StartLux's bidirectional prompt mask (state == -2) a global
+  /// attention layer's keys and values for every position first, then its attention
+  /// (attentionMasked) and the rest of it. The final norm of the wanted positions into out. The
+  /// context is emptied before and after.
   void encode(const int32_t* ids, int n, const float* emb, int state, const int32_t* group, const int32_t* want,
               int n_want, float* out) {
     if (n <= 0) fail("encode: no tokens");
@@ -2481,6 +2486,8 @@ struct Model::Impl {
     if (n > opt.max_context)
       fail("encode: " + std::to_string(n) + " tokens past max_context " + std::to_string(opt.max_context));
     if (state > n) fail("encode: a state past the sequence");
+    // state -2: StartLux's bidirectional prompt attention on the global attention layers (every
+    // position sees every position), linear and sliding-window layers causal, as in state -1.
     std::vector<int32_t> qlo, qhi;  // each question position's question: [start, end)
     if (state >= 0) {
       qlo.assign(size_t(n), 0), qhi.assign(size_t(n), 0);
@@ -2542,9 +2549,10 @@ struct Model::Impl {
   /// encode's layers one block after another (LoadOptions::overlap off, or one block).
   void encodeLayers(float* hs, int n, int state, const int32_t* qlo, const int32_t* qhi) {
     const int C = pass[kBlock].M, QH = aHeads * aDim;
+    const bool masked = state >= 0 || state == -2;
     for (int l = L0; l < L1; ++l) {
       Layer& L = layers[size_t(l)];
-      if (state < 0 || !L.attn || L.window) {
+      if (!masked || !L.attn || L.window) {
         for (int p0 = 0; p0 < n; p0 += C) {
           const int rows = std::min(C, n - p0);
           layerForward(L, passFor(rows), rows, p0, hs + size_t(p0) * H, false);
@@ -2585,7 +2593,8 @@ struct Model::Impl {
   /// enc_proj (each position its own place).
   void encodeLanes(float* hs, int n, int state, const int32_t* qlo, const int32_t* qhi) {
     const int C = pass[kBlock].M, nb = (n + C - 1) / C, QH = aHeads * aDim;
-    if (state >= 0) {
+    const bool masked = state >= 0 || state == -2;
+    if (masked) {
       enc_q.resize(size_t(n) * QH);
       enc_proj.resize(size_t(n) * aProj);
     }
@@ -2600,7 +2609,7 @@ struct Model::Impl {
       try {
         for (int l = L0; l < L1 && !err; ++l) {
           Layer& L = layers[size_t(l)];
-          const bool set = state >= 0 && L.attn && !L.window;
+          const bool set = masked && L.attn && !L.window;
           for (int b = which; b < nb && !err; b += 2) {
             const int p0 = b * C, rows = std::min(C, n - p0);
             const int k = lanePass(rows, which);

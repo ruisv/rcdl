@@ -30,6 +30,7 @@
 #include "rcdl/llm/chat_format.h"
 #include "rcdl/llm/model.h"
 #include "rcdl/llm/sampler.h"
+#include "rcdl/llm/startlux.h"
 #include "rcdl/llm/tokenizer.h"
 #include "rcdl/llm/vision.h"
 
@@ -44,6 +45,7 @@ using rcdl::llm::LoadOptions;
 using rcdl::llm::Model;
 using rcdl::llm::Sampler;
 using rcdl::llm::SamplingParams;
+using rcdl::llm::StartLuxDecider;
 using rcdl::llm::Tokenizer;
 using rcdl::llm::VisionEncoder;
 
@@ -216,12 +218,12 @@ RgbImage resize_bicubic(const RgbImage& src, int out_h, int out_w) {
 
 
 struct Options {
-  std::string model, prompt, system, front;
+  std::string model, prompt, system, front, decide;
   std::vector<std::string> images;
   bool has_prompt = false, interactive = false, raw = false;
   bool think = false, no_spec = false, no_overlap = false, cpu_attention = false;
   bool no_stats = false, verbose = false, tokenize = false, show_prompt = false;
-  int max_new = 256, ctx = 8192, threads = 4, chunk = 64, core = -1;
+  int max_new = 256, ctx = 8192, threads = 4, chunk = 64, core = -1, space_split = 0;
   int top_k = 0, repeat_last_n = -1;
   float temp = 0.0f, top_p = 1.0f, min_p = 0.0f, typ_p = 1.0f;
   float repeat_penalty = 1.0f, presence_penalty = 0.0f, frequency_penalty = 0.0f;
@@ -264,6 +266,8 @@ void print_help() {
       "  --image PATH           image for a vision model (repeatable, before the prompt;\n"
       "                         needs --prompt; Qwen3.5's image encoder in this build)\n"
       "  --raw                  completion mode: the prompt as written, no chat template\n"
+      "  --decide FILE          StartLux-Decision model: a /v1/systemone request JSON in FILE\n"
+      "                         (or - for stdin); prints the response JSON and exits\n"
       "  --think                let a thinking model think (default: off, like rcdl.llm)\n"
       "  --no-think             thinking off (the default)\n"
       "  --show-prompt          print the rendered prompt (stdout) and exit; no model load\n"
@@ -290,6 +294,7 @@ void print_help() {
       "  --core N               NPU core to use: 0..2 (default: all)\n"
       "  --cpu-attention        compute every attention on the CPU\n"
       "  --no-overlap           prefill one block at a time\n"
+      "  --space-split L        layers from L on in a second NPU address space (big models)\n"
       "  --front HOST:PORT      the model's first layers run on another board\n"
       "                         (rcdl-cli -m DIR --front HOST:PORT ... there)\n"
       "  --no-stats             do not print the timing line on stderr\n"
@@ -324,6 +329,7 @@ Options parse_args(int argc, char** argv) {
     else if (key == "-s" || key == "--system" || key == "--system-prompt") o.system = val();
     else if (key == "-i" || key == "--interactive") o.interactive = true;
     else if (key == "--image") o.images.push_back(val());
+    else if (key == "--decide") o.decide = val();
     else if (key == "--raw" || key == "-r") o.raw = true;
     else if (key == "--think") o.think = true;
     else if (key == "--no-think") o.think = false;
@@ -342,6 +348,7 @@ Options parse_args(int argc, char** argv) {
     else if (key == "-t" || key == "--threads") o.threads = int(parse_long(val(), key));
     else if (key == "--chunk" || key == "--prefill-chunk") o.chunk = int(parse_long(val(), key));
     else if (key == "--core") o.core = int(parse_long(val(), key));
+    else if (key == "--space-split") o.space_split = int(parse_long(val(), key));
     else if (key == "--temp" || key == "--temperature") o.temp = float(parse_double(val(), key));
     else if (key == "--top-k") o.top_k = int(parse_long(val(), key));
     else if (key == "--top-p") o.top_p = float(parse_double(val(), key));
@@ -363,6 +370,10 @@ Options parse_args(int argc, char** argv) {
   if (!o.images.empty()) {
     if (o.interactive || !o.has_prompt) usage_error("--image needs --prompt (single-turn)");
     if (o.raw) usage_error("--image cannot be combined with --raw");
+  }
+  if (!o.decide.empty()) {
+    if (o.has_prompt || o.interactive || !o.images.empty() || o.tokenize || o.show_prompt || o.raw)
+      usage_error("--decide takes a request file; it cannot be combined with prompt / chat options");
   }
   return o;
 }
@@ -593,11 +604,40 @@ std::string generate(Model& m, const Tokenizer& tok, const PreparedPrompt& p, co
   return full;
 }
 
+LoadOptions make_load_options(const Options& o) {
+  LoadOptions lo;
+  lo.max_context = o.ctx;
+  lo.prefill_chunk = o.chunk;
+  lo.threads = o.threads;
+  lo.speculative = !o.no_spec;
+  lo.npu_core = o.core;
+  lo.npu_attention = !o.cpu_attention;
+  lo.overlap = !o.no_overlap;
+  lo.address_space_split = o.space_split;
+  lo.front = o.front;
+  return lo;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
   try {
     const Options o = parse_args(argc, argv);
+    if (!o.decide.empty()) {
+      const StartLuxDecider dec = StartLuxDecider::load(o.model, make_load_options(o));
+      std::string req;
+      if (o.decide == "-") {
+        req.assign(std::istreambuf_iterator<char>(std::cin), std::istreambuf_iterator<char>());
+      } else {
+        std::ifstream f(o.decide, std::ios::binary);
+        if (!f) throw std::runtime_error("cannot open request file " + o.decide);
+        req.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+      }
+      const std::string resp = dec.decide(req);
+      std::fwrite(resp.data(), 1, resp.size(), stdout);
+      std::fputc('\n', stdout);
+      return 0;
+    }
     const Tokenizer tok = Tokenizer::load_model(o.model);
     const ChatFormat fmt = ChatFormat::load_model(o.model);
 
@@ -627,15 +667,7 @@ int main(int argc, char** argv) {
       return 0;
     }
 
-    LoadOptions lo;
-    lo.max_context = o.ctx;
-    lo.prefill_chunk = o.chunk;
-    lo.threads = o.threads;
-    lo.speculative = !o.no_spec;
-    lo.npu_core = o.core;
-    lo.npu_attention = !o.cpu_attention;
-    lo.overlap = !o.no_overlap;
-    lo.front = o.front;
+    const LoadOptions lo = make_load_options(o);
     const auto t_load = std::chrono::steady_clock::now();
     Model m = Model::load(o.model, lo);
     const double load_s =
