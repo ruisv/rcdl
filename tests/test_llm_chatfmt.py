@@ -128,7 +128,7 @@ def test_a_reply_without_thinking_is_all_content():
     assert m["content"] == "Paris." and "reasoning_content" not in m
 
 
-@pytest.mark.parametrize("dialect", ["", "qwen2.5", "qwen3", "qwen3-instruct", "qwen3.5", "lfm3"])
+@pytest.mark.parametrize("dialect", ["", "qwen2.5", "qwen3", "qwen3-instruct", "qwen3.5", "lfm3", "minicpm", "nanbeige", "spark"])
 def test_a_developer_message_is_the_system_message(dialect):
     """OpenAI's developer role, which clients written for its newer models send in place of system:
     the same prompt as a system message, in every dialect; where a system message has to come first,

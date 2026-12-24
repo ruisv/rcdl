@@ -92,7 +92,7 @@ CASES = [
       {"role": "assistant", "content": "", "tool_calls": [
           {"type": "function", "function": {"name": "now", "arguments": ""}}]}], [CLOCK]),
 ]
-DIALECTS = ["", "qwen2.5", "qwen3", "qwen3-instruct", "qwen3.5", "lfm3", "paddleocr_vl"]
+DIALECTS = ["", "qwen2.5", "qwen3", "qwen3-instruct", "qwen3.5", "lfm3", "paddleocr_vl", "minicpm", "nanbeige", "spark"]
 
 
 def _requests():
@@ -101,7 +101,7 @@ def _requests():
         for msgs, tools in CASES:
             if dialect == "paddleocr_vl":
                 tools = None    # its template has no tools; the tool cases test that
-            for thinking in ([False, True] if dialect in ("qwen3", "qwen3.5", "lfm3") else [False]):
+            for thinking in ([False, True] if dialect in ("qwen3", "qwen3.5", "lfm3", "minicpm", "nanbeige", "spark") else [False]):
                 msgs_for_driver = json.loads(json.dumps(msgs))
                 for m in msgs_for_driver:
                     for tc in m.get("tool_calls", []):
