@@ -2,14 +2,23 @@
 // rknn_dl.cc). Built only with Rockchip's rknn_api.h (RCDL_WITH_RKNN).
 #include "rknn_session.h"
 
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
 #include <algorithm>
-#include <utility>
+#include <cerrno>
 #include <cstring>
+#include <functional>
+#include <memory>
 #include <string>
+#include <string_view>
+#include <utility>
 
 #include "rcdl/backend/output_reader.h"
 #include "rcdl/core/status.h"
 #include "../core/rga_gate.h"
+#include "../core/soc.h"
 #include "rknn_dl.h"
 
 namespace rcdl::detail {
@@ -74,10 +83,76 @@ TensorInfo toInfo(const rknn_tensor_attr& a) {
   return t;
 }
 
+/// Whether the outputs are synced here instead of by librknnrt: see syncOutputs().
+bool ownSync() { return soc() == Soc::Rk3576; }
+
+/// The model again, for a further context: librknnrt wants it also when the weights are shared.
+class ModelSource {
+ public:
+  ModelSource(const void* model, std::size_t size, const std::string& path) : size_(size), hash_(hashOf(model, size)) {
+    // (held open, so the file may be renamed or deleted)
+    if (!path.empty()) fd_ = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd_ < 0) bytes_.assign(static_cast<const char*>(model), size);
+  }
+  ~ModelSource() {
+    if (fd_ >= 0) ::close(fd_);
+  }
+  ModelSource(const ModelSource&) = delete;
+  ModelSource& operator=(const ModelSource&) = delete;
+
+  /// Calls f(data, size). Throws when the file no longer holds the model: its weights would be
+  /// taken from the first context, and its layers from the file.
+  template <typename F>
+  void with(F&& f) const {
+    if (fd_ < 0) return f(bytes_.data(), bytes_.size());
+    // Pages of its own, given back at once: from malloc, the size of a model stays with the process.
+    // (Not the file mapped: cut short by somebody, it would end the process.)
+    void* pages = ::mmap(nullptr, size_, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    RCDL_REQUIRE(pages != MAP_FAILED, "Engine::dup: no memory to read the model again");
+    const std::size_t size = size_;
+    const auto unmap = [size](char* p) { ::munmap(p, size); };
+    const std::unique_ptr<char, decltype(unmap)> now(static_cast<char*>(pages), unmap);
+    std::size_t have = 0;
+    while (have < size_) {
+      const ssize_t n = ::pread(fd_, now.get() + have, size_ - have, static_cast<off_t>(have));
+      if (n < 0 && errno == EINTR) continue;
+      if (n <= 0) break;
+      have += static_cast<std::size_t>(n);
+    }
+    RCDL_REQUIRE(have == size_ && hashOf(now.get(), size_) == hash_,
+                 "Engine::dup: the model file has changed since it was loaded; load it as a new Engine");
+    f(now.get(), size_);
+  }
+
+ private:
+  static std::size_t hashOf(const void* p, std::size_t n) {
+    return std::hash<std::string_view>{}(std::string_view(static_cast<const char*>(p), n));
+  }
+  std::size_t size_, hash_;
+  int fd_ = -1;
+  std::string bytes_;
+};
+
+/// A librknnrt context. One that shares another's weights keeps that one alive: destroyed first,
+/// it takes the weights along, and the next run of the other never ends on the NPU.
+struct Context {
+  rknn_context ctx = 0;
+  std::shared_ptr<const Context> weights;     // whose weights these are; null: its own
+  std::shared_ptr<const ModelSource> source;  // for further ones; null: rknn_dup_context makes them
+  std::uint32_t flags = 0;                    // as given to rknn_init
+  Context() = default;
+  Context(const Context&) = delete;
+  Context& operator=(const Context&) = delete;
+  ~Context() {
+    if (ctx) rkdl::rknn_destroy(ctx);
+  }
+};
+
 }  // namespace
 
 struct RknnSession::Impl {
-  rknn_context ctx = 0;
+  std::shared_ptr<Context> held = std::make_shared<Context>();
+  rknn_context& ctx = held->ctx;
   std::vector<rknn_tensor_mem*> mems;
   struct Input {
     rknn_tensor_attr attr;
@@ -85,13 +160,27 @@ struct RknnSession::Impl {
     rknn_tensor_mem* other;  // made by the first swapInput()
   };
   std::vector<Input> inputs;
+  std::vector<rknn_tensor_mem*> outputs;
   bool custom_ops = true;
 
   ~Impl() {
     const detail::RgaPause pause;  // RGA writes frames into the input buffers
     for (rknn_tensor_mem* m : mems)
       if (m) rkdl::rknn_destroy_mem(ctx, m);
-    if (ctx) rkdl::rknn_destroy(ctx);
+    held.reset();  // (inside the pause; `ctx` is gone with it)
+  }
+
+  /// After every run: the outputs, whoever wrote them, right for the CPU and in memory (outputFd()).
+  /// librknnrt writes some of them with the CPU, and its own sync at the end of a run drops cache
+  /// lines that have not reached the memory yet: now and then an output kept lines of the run
+  /// before. So it is told not to (ownSync()), and first what is in the cache is written out, then
+  /// the cache is dropped, for what the NPU wrote. Two calls: their order is the point.
+  void syncOutputs() {
+    if (!ownSync()) return;
+    for (rknn_tensor_mem* mem : outputs) {
+      RCDL_CHECK(rkdl::rknn_mem_sync(ctx, mem, RKNN_MEMORY_SYNC_TO_DEVICE));
+      RCDL_CHECK(rkdl::rknn_mem_sync(ctx, mem, RKNN_MEMORY_SYNC_FROM_DEVICE));
+    }
   }
 
   /// Query every input and output, and bind each to a buffer of its own:
@@ -179,6 +268,9 @@ struct RknnSession::Impl {
       RCDL_REQUIRE(mem != nullptr, "rknn_create_mem (output) failed");
       mems.push_back(mem);
       RCDL_CHECK(rkdl::rknn_set_io_mem(ctx, mem, &attr));
+      // New memory was zeroed through the CPU's cache: no line of it may be written out over a result.
+      RCDL_CHECK(rkdl::rknn_mem_sync(ctx, mem, RKNN_MEMORY_SYNC_TO_DEVICE));
+      outputs.push_back(mem);
       t.virt = mem->virt_addr;
       t.dev_bytes = mem->size;
       t.fd = mem->fd;
@@ -186,14 +278,16 @@ struct RknnSession::Impl {
   }
 };
 
-RknnSession::RknnSession(const void* model, std::size_t size, const EngineOptions& opts,
+RknnSession::RknnSession(const void* model, std::size_t size, const std::string& path, const EngineOptions& opts,
                          std::vector<EngineTensor>& in, std::vector<EngineTensor>& out)
     : impl_(std::make_unique<Impl>()) {
   RCDL_REQUIRE(model != nullptr && size > 0, "empty model image");
   // rknn_init copies the model image (unless RKNN_FLAG_MODEL_BUFFER_ZERO_COPY),
   // so the caller's buffer may go away afterwards.
-  RCDL_CHECK(rkdl::rknn_init(&impl_->ctx, const_cast<void*>(model), static_cast<std::uint32_t>(size),
-                             opts.init_flags, nullptr));
+  Context& c = *impl_->held;
+  c.flags = opts.init_flags | (ownSync() ? RKNN_FLAG_DISABLE_FLUSH_OUTPUT_MEM_CACHE : 0u);
+  RCDL_CHECK(rkdl::rknn_init(&c.ctx, const_cast<void*>(model), static_cast<std::uint32_t>(size), c.flags, nullptr));
+  if (ownSync()) c.source = std::make_shared<const ModelSource>(model, size, path);
   setCores(impl_->ctx, opts.core);
   // After init (the API needs a live context), before any run.
   impl_->custom_ops = opts.custom_ops;
@@ -204,8 +298,24 @@ RknnSession::RknnSession(const void* model, std::size_t size, const EngineOption
 RknnSession::RknnSession(const RknnSession& from, NpuCore core, const std::vector<int>& float_inputs,
                          std::vector<EngineTensor>& in, std::vector<EngineTensor>& out)
     : impl_(std::make_unique<Impl>()) {
-  rknn_context src = from.impl_->ctx;
-  RCDL_CHECK(rkdl::rknn_dup_context(&src, &impl_->ctx));
+  Context& c = *impl_->held;
+  const std::shared_ptr<Context>& f = from.impl_->held;
+  if (f->source) {
+    // Not rknn_dup_context: a context made by it does not keep the flags, so librknnrt would sync
+    // the outputs again.
+    c.weights = f->weights ? f->weights : f;
+    c.source = f->source;
+    c.flags = f->flags;
+    rknn_init_extend first{};
+    first.ctx = c.weights->ctx;
+    c.source->with([&](const void* model, std::size_t size) {
+      RCDL_CHECK(rkdl::rknn_init(&c.ctx, const_cast<void*>(model), static_cast<std::uint32_t>(size),
+                                 c.flags | RKNN_FLAG_SHARE_WEIGHT_MEM, &first));
+    });
+  } else {
+    rknn_context src = f->ctx;
+    RCDL_CHECK(rkdl::rknn_dup_context(&src, &c.ctx));
+  }
   setCores(impl_->ctx, core);
   // The duplicate is its own context, so it needs its own registration.
   registerCustomOpsOn(impl_->ctx);
@@ -242,6 +352,7 @@ bool RknnSession::swapInput(int i, EngineTensor& t) {
 void RknnSession::run(bool non_block) {
   if (!non_block) {
     RCDL_CHECK(rkdl::rknn_run(impl_->ctx, nullptr));
+    impl_->syncOutputs();
     return;
   }
   rknn_run_extend ext{};
@@ -254,6 +365,7 @@ void RknnSession::wait(int timeout_ms) {
   ext.non_block = 0;
   ext.timeout_ms = timeout_ms;
   RCDL_CHECK(rkdl::rknn_wait(impl_->ctx, &ext));
+  impl_->syncOutputs();
 }
 
 long RknnSession::lastRunMicros() const {

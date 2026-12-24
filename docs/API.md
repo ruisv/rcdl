@@ -31,7 +31,7 @@ nothing inside the runtime. Outputs come back dequantized.
 | | |
 |---|---|
 | `Engine(path, core=NpuCore.AUTO, init_flags=0, float_inputs=())` | load an `.rnpu` or `.rknn` (`init_flags`: librknnrt's, an `.rknn` only) |
-| `.dup(core)` | a second context sharing the weights, optionally on another core |
+| `.dup(core)` | a second context sharing the weights, optionally on another core. For an `.rknn` on the RK3576 it reads the model file again, and raises if the file has changed since it was loaded |
 | `.infer(inputs)` / `.run()` / `.output(i)` | run; `set_input` + `run` + `output` for the explicit form |
 | `.input_shape(i)` `.output_shape(i)` `.input_dtype(i)` `.output_quant(i)` | introspection |
 | `.input_fd(i)` `.output_fd(i)` | the dma-buf fds, for hardware hand-off. Not for the CPU: the NPU driver's buffers accept `DMA_BUF_IOCTL_SYNC` and do nothing; use `.set_input()` and `.output()` |
@@ -54,6 +54,12 @@ engine.swap_input(0)             # the next run() reads fd[0], and fd[1] is free
 
 Never call `.set_input()` during `.run()`: it writes into the picture being read, and the result is a
 mixture of two, without an error. The detection pipelines do all this by themselves.
+
+**`.rknn` models on the RK3576: use a version after 0.12.1.** Up to 0.12.1 an `.rknn` could now and then
+return part of the previous run's output there, without an error (in our tests 0.5 to 6 times in a
+thousand runs of YOLOv8n). The cause is in librknnrt, so programs that use it without RCDL can see it too. RCDL now
+works around it, which costs YOLOv8n on one `Engine` 3 to 6 % of its
+speed (two measurements: 3.0 % ± 1.1 and 5.6 % ± 2.1). `.rnpu` models were never affected, and tests on an RK3588S did not show it.
 
 `float_inputs` names inputs whose tensor is a normalised **map** rather than
 image bytes — XFeat's InstanceNorm output is the case in this repo. Those are

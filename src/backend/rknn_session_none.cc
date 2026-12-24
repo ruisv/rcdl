@@ -23,7 +23,7 @@ namespace {
 }
 }  // namespace
 
-RknnSession::RknnSession(const void*, std::size_t, const EngineOptions&, std::vector<EngineTensor>&,
+RknnSession::RknnSession(const void*, std::size_t, const std::string&, const EngineOptions&, std::vector<EngineTensor>&,
                          std::vector<EngineTensor>&) {
   unbuilt();
 }

@@ -103,9 +103,10 @@ class Engine {
   Engine(const Engine&) = delete;
   Engine& operator=(const Engine&) = delete;
 
-  /// A second context for this model (an `.rknn`: sharing its weights,
-  /// rknn_dup_context; an `.rnpu`: the file loaded again), with its
-  /// own I/O buffers, optionally pinned to another core. The usual way to run
+  /// A second context for this model (an `.rknn`: sharing its weights; an
+  /// `.rnpu`: the file loaded again), with its own I/O buffers,
+  /// optionally pinned to another core. On the RK3576 an `.rknn` file is read again too, and
+  /// must not have changed since it was loaded (Error). The usual way to run
   /// one model on all three RK3588 cores concurrently.
   std::unique_ptr<Engine> dup(NpuCore core = NpuCore::Auto) const;
 
@@ -189,7 +190,10 @@ class Engine {
   std::string sdkVersion() const;
   std::string driverVersion() const;
 
-  /// librknnrt's context (rknn_context) of an `.rknn` model; 0 on the open backend.
+  /// librknnrt's context (rknn_context) of an `.rknn` model; 0 on the open backend. On the RK3576
+  /// it is made with RKNN_FLAG_DISABLE_FLUSH_OUTPUT_MEM_CACHE, and infer() / wait() sync the outputs
+  /// themselves: after an rknn_run() of your own there, call rknn_mem_sync() on them, TO_DEVICE and
+  /// then FROM_DEVICE. Do not give it to rknn_dup_context(): the flag is not passed on. Use dup().
   std::uint64_t handle() const noexcept;
 
   /// Whether this build has the `.rknn` path (built with Rockchip's

@@ -267,7 +267,8 @@ Engine::Engine(Dup, const Engine& from, NpuCore core)
 }
 
 void Engine::initRknn(const void* model_data, std::size_t model_size, const Options& opts) {
-  rk_ = std::make_unique<detail::RknnSession>(model_data, model_size, opts, inputs_, outputs_);
+  rk_ = std::make_unique<detail::RknnSession>(model_data, model_size, path_ == "<memory>" ? std::string() : path_, opts,
+                                              inputs_, outputs_);
 }
 
 Engine::~Engine() = default;
@@ -415,8 +416,8 @@ bool Engine::swapInput(int i) {
   checkInput(i);
   RCDL_REQUIRE(!async_pending_, "swapInput: a run started with inferAsync() has not been waited for");
   if (!open_) {
-    // librknnrt gives a wrong result now and then on this chip, without this too. As long as it is not
-    // known why, nothing is changed between its runs there.
+    // Not on this chip: librknnrt's outputs lost cache lines there, with and without this (cured in
+    // RknnSession), and changing buffers between its runs has not been measured again since.
     if (detail::soc() == detail::Soc::Rk3576) return false;
     return rk_->swapInput(i, inputs_[size_t(i)]);
   }

@@ -23,9 +23,10 @@ class RknnSession {
  public:
   /// Load an .rknn image and bind one buffer per input and output, filling
   /// `in` and `out` (the model's attributes, the caller's, the buffers).
-  RknnSession(const void* model, std::size_t size, const EngineOptions& opts,
+  /// `path`: the file it came from, empty for a model given as bytes.
+  RknnSession(const void* model, std::size_t size, const std::string& path, const EngineOptions& opts,
               std::vector<EngineTensor>& in, std::vector<EngineTensor>& out);
-  /// A second context on `from`'s weights (rknn_dup_context) with its own buffers.
+  /// A second context on `from`'s weights with its own buffers. `from` may go first.
   RknnSession(const RknnSession& from, NpuCore core, const std::vector<int>& float_inputs,
               std::vector<EngineTensor>& in, std::vector<EngineTensor>& out);
   ~RknnSession();
