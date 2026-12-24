@@ -4,6 +4,7 @@ Needs the VPU and the `ffmpeg` program with libx264 / libx265 (and, for hidden p
 libaom-av1 / libvpx): it makes the streams, and its own decoder says what the pictures must be.
 Decoding is exact in all these formats, so the comparison is too.
 """
+import itertools
 import os
 import shutil
 import subprocess
@@ -391,6 +392,30 @@ def test_the_size_may_change_and_change_back():
     little = [raw[i:i + size] for i in range(0, len(raw), size)]
     dec = rcdl.VideoDecoder(codec="h264", buffer_count=4, extra_buffers=1, fast_first_frame=False)
     same(pump(dec, [es, small, es, small]), want + little + want + little)
+
+
+def test_an_interlaced_stream_may_get_smaller():
+    """Interlaced H.264 goes through the deinterlacer, which holds pictures back. At a change of the
+    size, and above all to a smaller one, those must still come. (It then gives one picture more than
+    at the end of the stream; so the parts are compared with each other, too.)"""
+    if FFMPEG is None or "libx264" not in run("-hide_banner", "-encoders").decode():
+        pytest.skip("needs the ffmpeg program with libx264")
+
+    def part(w, h, frames):
+        return run("-f", "lavfi", "-i", f"testsrc2=s={w}x{h}:r=25", "-frames:v", str(frames), "-pix_fmt", "yuv420p",
+                   "-c:v", "libx264", "-preset", "fast", "-bf", "0", "-flags", "+ilme+ildct", "-x264-params", "tff=1",
+                   "-f", "h264", "-")
+
+    def sizes(chunks):
+        return [len(p) for p in pump(rcdl.VideoDecoder(codec="h264"), chunks)]
+
+    parts = [part(1280, 720, 5), part(640, 368, 4), part(320, 256, 5), part(1280, 720, 3), part(320, 256, 4)]
+    alone = [sizes([p]) for p in parts]
+    assert all(alone)
+    together = [(size, len(list(same_size))) for size, same_size in itertools.groupby(sizes(parts * 3))]
+    assert [size for size, _ in together] == [a[0] for a in alone * 3]
+    more = [n - len(a) for (_, n), a in zip(together, alone * 3)]
+    assert more[-1] == 0 and min(more) >= 0 and len(set(more[:-1])) == 1, f"pictures more than alone: {more}"
 
 
 def test_a_full_pool_is_no_error_while_pictures_come():
