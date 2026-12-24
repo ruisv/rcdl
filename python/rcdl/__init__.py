@@ -600,6 +600,24 @@ class Engine:
             arr = arr.astype(want, copy=False)
         self._e.set_input(i, arr)
 
+    def swap_input(self, i: int) -> bool:
+        """Change input ``i``'s device buffer for a second one, and back the next time.
+
+        The next picture can then be written (:meth:`set_input`, :meth:`input_fd`) while
+        another thread is in :meth:`run` with the other. False, and nothing changes, when the
+        model does not read this input in place or there is no memory for a second buffer,
+        and for an .rknn on the RK3576.
+        Not while :meth:`run` runs."""
+        return self._e.swap_input(i)
+
+    def input_fd(self, i: int) -> int:
+        """The dma-buf of input ``i`` that the next :meth:`run` reads, -1 if it has none."""
+        return self._e.input_fd(i)
+
+    def output_fd(self, i: int) -> int:
+        """The dma-buf of output ``i``, -1 if it has none."""
+        return self._e.output_fd(i)
+
     def run(self) -> None:
         """Run one inference on the inputs set so far (blocking, GIL released)."""
         self._e.infer()

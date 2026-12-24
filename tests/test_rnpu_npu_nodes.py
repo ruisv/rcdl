@@ -439,3 +439,35 @@ def test_int8_mixed_precision_fp16_ops(tmp_path):
     got = np.load(tmp_path / "o0.npy").reshape(want.shape).astype(np.float64)
     assert float((got * want).sum() / (np.linalg.norm(got) * np.linalg.norm(want))) > 0.995
     assert sum(1 for q in mpack.loads((tmp_path / "m.rnpu").read_bytes())["nodes"] if q["op"] == "NpuDpu") == 4
+
+
+@pytest.mark.parametrize("width", [304, 300, 70])
+def test_a_second_input_buffer_is_read_at_any_width(tmp_path, width):
+    """Model::swapInput() with the picture in either buffer, the other one empty: the same result. (The RK3576
+    reads an image whose width is no multiple of 16 from a copy, which has to be made from the right one.)"""
+    rng = np.random.default_rng(3)
+    n = h.make_node
+    init = [nh.from_array((rng.standard_normal(s) * 0.3).astype(np.float32), k) for k, s in (("w0", (16, 3, 3, 3)), ("w1", (8, 16, 1, 1)))]
+    m = h.make_model(h.make_graph([n("Conv", ["x", "w0"], ["a"], strides=[2, 2]), n("Relu", ["a"], ["r"]), n("Conv", ["r", "w1"], ["y"])],
+                                  "g", [h.make_tensor_value_info("x", T.FLOAT, [1, 3, 48, width])],
+                                  [h.make_tensor_value_info("y", T.FLOAT, None)], init), opset_imports=[h.make_opsetid("", 13)])
+    m.ir_version = 8
+    save(m, str(tmp_path / "m.onnx"))
+    cal = []
+    for k in range(4):
+        cal.append(str(tmp_path / f"c{k}.npy"))
+        np.save(cal[-1], rng.integers(0, 256, (1, 3, 48, width)).astype(np.uint8))
+    (tmp_path / "cal.txt").write_text("\n".join(cal))
+    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        compiler.main([str(tmp_path / "m.onnx"), str(tmp_path / "m.rnpu"), "--precision", "int8", "--mean", "127.5,127.5,127.5",
+                       "--std", "64,64,64", "--calib", str(tmp_path / "cal.txt")])
+    np.save(tmp_path / "x.npy", rng.integers(0, 256, (1, 48, width, 3)).astype(np.uint8))
+    out = {}
+    for swaps in (0, 1, 2, 3):
+        p = subprocess.run([str(RUN), str(tmp_path / "m.rnpu"), "--core", "0", "--swap", str(swaps), "--out", str(tmp_path / f"s{swaps}_"),
+                            str(tmp_path / "x.npy")], capture_output=True, text=True, timeout=60)
+        assert p.returncode == 0, p.stderr[-300:]
+        out[swaps] = np.load(tmp_path / f"s{swaps}_0.npy")
+    assert len(np.unique(out[0])) > 20
+    for swaps in (1, 2, 3):
+        assert np.array_equal(out[swaps], out[0]), swaps

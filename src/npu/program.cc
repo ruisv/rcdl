@@ -329,16 +329,36 @@ void Program::compile() {
   p_->compiled = true;
 }
 
+namespace {
+/// Whether the register word `w` has a convolution read its input in [from, from + bytes).
+bool readsAt(const Device& dev, uint64_t w, uint32_t from, size_t bytes) {
+  const uint32_t reg = dev.isRk3576() ? 0x1088 : regs::REG_CNA_FEATURE_DATA_ADDR, at = uint32_t(w >> 16);
+  return uint32_t(w & 0xffff) == reg && at >= from && at - from < bytes;
+}
+}  // namespace
+
+int Program::readsInput(const Device& dev, const std::vector<TaskCommands>& tasks, uint32_t from, size_t bytes) {
+  int n = 0;
+  for (const TaskCommands& t : tasks)
+    for (uint64_t w : t.words) n += readsAt(dev, w, from, bytes);
+  return n;
+}
+
+int Program::readsInput(uint32_t from, size_t bytes) const {
+  int n = 0;
+  for (const auto& step : p_->steps) n += readsInput(p_->dev, step, from, bytes);
+  return n;
+}
+
 int Program::moveInput(uint32_t from, size_t bytes, uint32_t to) {
-  const uint32_t reg = p_->dev.isRk3576() ? 0x1088 : regs::REG_CNA_FEATURE_DATA_ADDR;
   int moved = 0;
   size_t task = 0;
   for (auto& step : p_->steps)
     for (TaskCommands& t : step) {
       for (size_t k = 0; k < t.words.size(); ++k) {
         uint64_t& w = t.words[k];
+        if (!readsAt(p_->dev, w, from, bytes)) continue;
         const uint32_t at = uint32_t(w >> 16);
-        if (uint32_t(w & 0xffff) != reg || at < from || at - from >= bytes) continue;
         w = (w & ~(uint64_t(0xffffffffu) << 16)) | (uint64_t(to + (at - from)) << 16);
         if (p_->compiled) std::memcpy(p_->chain.regcmd->as<uint8_t>() + p_->chain.list_offset[task] + k * 8, &w, 8);
         ++moved;

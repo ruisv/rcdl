@@ -4,9 +4,10 @@
 // outputs as .npy files (scripts/rnpu/check.py drives it against
 // onnxruntime's outputs):
 //
-//   npu_run model.rnpu [--core N] [--repeat N] [--profile | --profile-all] [--no-fuse] [--no-pack] [--out PREFIX] in0.npy ...
+//   npu_run model.rnpu [--core N] [--repeat N] [--profile | --profile-all] [--no-fuse] [--no-pack] [--swap N] [--out PREFIX] in0.npy ...
 //
-// --core 3 runs on all three cores.
+// --core 3 runs on all three cores. --swap N changes the buffers of the first input N times
+// (Model::swapInput), with a run before each; the one not used in the end holds zeros.
 //
 // writes PREFIX0.npy, PREFIX1.npy, ... (float32, the ONNX output shapes).
 #include <algorithm>
@@ -84,7 +85,7 @@ int main(int argc, char** argv) {
                  argv[0]);
     return 2;
   }
-  int core = 0, repeat = 1;
+  int core = 0, repeat = 1, swaps = 0;
   bool profile = false, fuse = true, pack = true;
   int profile_top = 30, segment = -1;
   std::string prefix = "out";
@@ -98,6 +99,7 @@ int main(int argc, char** argv) {
     else if (a == "--profile-segment" && k + 1 < argc) segment = std::atoi(argv[++k]);
     else if (a == "--no-fuse") fuse = false;
     else if (a == "--no-pack") pack = false;
+    else if (a == "--swap" && k + 1 < argc) swaps = std::atoi(argv[++k]);
     else if (a == "--out" && k + 1 < argc) prefix = argv[++k];
     else inputs.push_back(a);
   }
@@ -123,7 +125,16 @@ int main(int argc, char** argv) {
                      n.descr.c_str());
         return 2;
       }
-      m.setInput(i, n.data.data(), n.data.size());
+      const std::vector<decltype(n.data)::value_type> zeros(i == 0 && swaps > 0 ? n.data.size() : 0);
+      for (int k = 0; i == 0 && k < swaps; ++k) {
+        if (k < 2) m.setInput(i, (k + swaps) % 2 ? zeros.data() : n.data.data(), n.data.size());
+        m.run();
+        if (!m.swapInput(i)) {
+          std::fprintf(stderr, "input 0 has no second buffer\n");
+          return 2;
+        }
+      }
+      if (i > 0 || swaps < 2) m.setInput(i, n.data.data(), n.data.size());
     }
     std::vector<double> t;
     for (int r = 0; r < std::max(1, repeat); ++r) {

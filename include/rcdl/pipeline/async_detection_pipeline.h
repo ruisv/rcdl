@@ -30,7 +30,10 @@ struct AsyncConfig {
   /// Pictures that may be made ready while every context is busy, so that the next one to be
   /// done finds its input there and does not wait for the letterbox. More than 0 gives every
   /// context a second input buffer, and lets a picture wait in it instead of with the caller.
-  /// (Without effect for a model whose image is not read by the NPU itself.)
+  /// No picture waits there while a context is free, so a live source loses no time as long as the
+  /// NPU keeps up; when it does not, results come slightly later than with 0.
+  /// (Without effect for a model whose image is not read by the NPU itself, and for an .rknn on the
+  /// RK3576.)
   /// -1: none here, one in AsyncVideoDetectionPipeline.
   int prepared = -1;
 };

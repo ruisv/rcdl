@@ -27,6 +27,11 @@ The binding surface these tests assume
         .profile -> (decode_ms, preproc_ms, infer_ms, postproc_ms, frames)
 """
 
+import os
+import shutil
+import subprocess
+import sys
+
 import numpy as np
 import pytest
 
@@ -203,7 +208,11 @@ def test_async_video_matches_the_synchronous_path_frame_by_frame(rcdl, stream, m
 @pytest.mark.parametrize("models", [("yolov8n_rk3588.rknn", "yolov8n_rk3576.rknn"), ("yolov8n_rk3588.rnpu", "yolov8n_rk3576.rnpu")])
 def test_a_second_input_buffer_is_read_and_the_first_one_kept(rcdl, models):
     """swap_input(): what was written before a swap is still there after two, and each run reads its own."""
-    e, ref = (rcdl.Engine(bm.require_model(*models))._e for _ in range(2))  # (without the copying of the Python class)
+    model = bm.require_model(*models)
+    e, ref = (rcdl.Engine(model)._e for _ in range(2))  # (without the copying of the Python class)
+    if model.endswith("rk3576.rknn"):
+        assert e.swap_input(0) is False  # (not there: see Engine::swapInput)
+        return
     size = e.input_packed_bytes(0)
     a, b = (np.random.default_rng(k).integers(0, 256, size, np.uint8) for k in (1, 2))
 
@@ -236,7 +245,7 @@ def test_async_video_finds_the_bus_scene_in_every_frame(rcdl, stream):
     garbage buffers would agree with nothing.
     """
     need(rcdl, "AsyncVideoDetectionPipeline")
-    model = bm.require_model("yolov8n_rk3588.rknn")
+    model = bm.require_model("yolov8n_rk3588.rknn", "yolov8n_rk3576.rknn")
     data, _, _ = stream
 
     engine = rcdl.Engine(model)
@@ -271,7 +280,7 @@ def test_results_carry_the_decoder_timestamps_in_order(rcdl, stream):
     exactly the kind of pairing that breaks silently under load.
     """
     need(rcdl, "AsyncVideoDetectionPipeline")
-    model = bm.require_model("yolov8n_rk3588.rknn")
+    model = bm.require_model("yolov8n_rk3588.rknn", "yolov8n_rk3576.rknn")
     data, _, _ = stream
 
     engine = rcdl.Engine(model)
@@ -324,7 +333,7 @@ def test_back_pressure_is_a_return_value_not_a_deadlock(rcdl, stream):
     """
     need(rcdl, "AsyncVideoDetectionPipeline")
     import threading
-    model = bm.require_model("yolov8n_rk3588.rknn")
+    model = bm.require_model("yolov8n_rk3588.rknn", "yolov8n_rk3576.rknn")
     data, _, _ = stream
 
     engine = rcdl.Engine(model)
@@ -376,7 +385,7 @@ def test_the_same_stream_detects_identically_on_every_run(rcdl, stream):
     border and never showed the problem.
     """
     need(rcdl, "VideoDecoder")
-    model = bm.require_model("yolov8n_rk3588.rknn")
+    model = bm.require_model("yolov8n_rk3588.rknn", "yolov8n_rk3576.rknn")
     data, _, _ = stream
 
     engine = rcdl.Engine(model)
@@ -394,7 +403,7 @@ def test_the_same_stream_detects_identically_on_every_run(rcdl, stream):
 def test_profile_reports_every_stage(rcdl, stream):
     """The per-stage service times are what say which unit bounds the stream."""
     need(rcdl, "AsyncVideoDetectionPipeline")
-    model = bm.require_model("yolov8n_rk3588.rknn")
+    model = bm.require_model("yolov8n_rk3588.rknn", "yolov8n_rk3576.rknn")
     data, _, _ = stream
 
     engine = rcdl.Engine(model)
@@ -411,3 +420,171 @@ def test_profile_reports_every_stage(rcdl, stream):
         assert v < 1000.0, f"{name} reported {v:.1f} ms/frame"
     assert pipe.workers == 3
     assert pipe.head == "yolo-ltrb"
+
+
+# ---------------------------------------------------------------------------
+# When something fails
+# ---------------------------------------------------------------------------
+
+BOTH = pytest.mark.parametrize("models", [("yolov8n_rk3588.rknn", "yolov8n_rk3576.rknn"),
+                                          ("yolov8n_rk3588.rnpu", "yolov8n_rk3576.rnpu")])
+
+FAIL = r"""
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <stdarg.h>
+#include <string.h>
+/* The calls [first, last] of a kind, counted from 0 by arm(), fail before they reach the driver.
+   Kinds: 1, NPU memory of `size` bytes; 2, a job for the NPU; 3, a job for RGA. */
+static int kind_, first_, last_, seen_;
+static unsigned long size_;
+void arm(int kind, unsigned long size, int first, int last) { seen_ = 0; size_ = size; first_ = first; last_ = last; __sync_synchronize(); kind_ = kind; }
+int seen(void) { return seen_; }
+int ioctl(int fd, unsigned long req, ...) {
+  static int (*real)(int, unsigned long, void*);
+  va_list ap; va_start(ap, req); void* arg = va_arg(ap, void*); va_end(ap);
+  if (!real) real = (int (*)(int, unsigned long, void*))dlsym(RTLD_NEXT, "ioctl");
+  const unsigned type = (req >> 8) & 0xff, nr = req & 0xff;
+  unsigned long bytes = 0;
+  int kind = 0;
+  if (type == 'd' && nr == 0x42) { memcpy(&bytes, (char*)arg + 8, 8); if (bytes == size_) kind = 1; }
+  if (type == 'd' && nr == 0x41) kind = 2;
+  if (req == 0x5017 || req == 0x5018 || (type == 'r' && (nr == 5 || nr == 6))) kind = 3;
+  if (kind && kind == kind_) {
+    const int n = __sync_fetch_and_add(&seen_, 1);
+    if (n >= first_ && n <= last_) { errno = kind == 1 ? ENOMEM : EIO; return -1; }
+  }
+  return real(fd, req, arg);
+}
+"""
+
+HEAD = """
+import ctypes, os, sys, time, numpy as np, rcdl
+shim = ctypes.CDLL(os.environ["LD_PRELOAD"])
+shim.arm.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_int, ctypes.c_int]
+ALL = 1 << 30
+data, engine = open(sys.argv[1], "rb").read(), rcdl.Engine(sys.argv[2])
+def key(dets): return [(d.class_id, d.score, d.x1, d.y1, d.x2, d.y2) for d in dets]
+def feed(p):
+    assert p.submit(data, 5000)
+    p.finish()
+def results(p):
+    feed(p)
+    out = {}
+    while (d := p.next()) is not None: out[p.frame_index] = key(d)
+    return out
+"""
+
+
+def with_failures(tmp_path, stream, models, code):
+    """Runs `code` in a process of its own, in which calls of the kernel can be made to fail."""
+    cc = shutil.which("cc") or shutil.which("gcc")
+    if cc is None:
+        pytest.skip("needs a C compiler")
+    model = bm.require_model(*models)
+    (tmp_path / "fail.c").write_text(FAIL)
+    subprocess.run([cc, "-shared", "-fPIC", "-o", tmp_path / "fail.so", tmp_path / "fail.c", "-ldl"], check=True)
+    (tmp_path / "v.h264").write_bytes(stream[0])
+    r = subprocess.run([sys.executable, "-c", HEAD + code, str(tmp_path / "v.h264"), str(model)], capture_output=True,
+                       text=True, timeout=90, env=dict(os.environ, LD_PRELOAD=str(tmp_path / "fail.so")))
+    assert r.returncode == 0 and "fine" in r.stdout, (r.returncode, r.stdout[-600:], r.stderr[-1500:])
+
+
+@BOTH
+def test_without_memory_for_a_second_input_it_goes_on_with_one(rcdl, stream, models, tmp_path):
+    need(rcdl, "AsyncVideoDetectionPipeline")
+    with_failures(tmp_path, stream, models, """
+size = os.lseek(engine.input_fd(0), 0, 2)
+img = np.random.default_rng(1).integers(0, 256, engine.input_shape(0), np.uint8)
+before = [o.copy() for o in engine.infer(img)]
+shim.arm(1, size, 0, ALL)
+for _ in range(2):
+    fd = engine.input_fd(0)
+    assert engine.swap_input(0) is False and engine.input_fd(0) == fd
+if sys.argv[2].endswith("rk3576.rknn"):   # (no second one is made there)
+    print("fine"); sys.exit()
+assert shim.seen() >= 2, "the call that should have failed was not made"
+assert all((a == b).all() for a, b in zip(before, engine.infer(img)))
+shim.arm(1, size, ALL, ALL)
+want = results(engine.video_detector(codec="h264"))   # the last three of these are the second inputs
+n = shim.seen()
+assert len(want) == 16 and n >= 3
+shim.arm(1, size, n - 3, ALL)
+p = engine.video_detector(codec="h264")
+assert shim.seen() == n
+assert results(p) == want
+print("fine")
+""")
+
+
+@BOTH
+@pytest.mark.parametrize("workers", [1, 3])
+def test_a_picture_that_fails_on_the_npu_takes_no_other_with_it(rcdl, stream, models, workers, tmp_path):
+    """One error, for that picture; the ones prepared behind it come, each with its own number."""
+    need(rcdl, "AsyncVideoDetectionPipeline")
+    with_failures(tmp_path, stream, models, f"""
+want = results(engine.video_detector(codec="h264", prepared=0))
+shim.arm(2, 0, ALL, ALL)
+engine.infer(np.zeros(engine.input_shape(0), np.uint8))
+jobs = shim.seen()   # of one picture
+p = engine.video_detector(codec="h264", workers={workers}, prepared=1)
+shim.arm(2, 0, 5 * jobs, 5 * jobs)
+feed(p)
+got, failed = {{}}, []
+while True:
+    try:
+        d = p.next()
+    except Exception as e:
+        assert "worker failed" in str(e), e
+        failed.append(p.frame_index)
+        continue
+    if d is None: break
+    got[p.frame_index] = key(d)
+assert len(failed) == 1, failed
+assert sorted(list(got) + failed) == sorted(want), (sorted(got), failed)
+assert all(got[i] == want[i] for i in got), [i for i in got if got[i] != want[i]]
+print("fine")
+""")
+
+
+@BOTH
+@pytest.mark.parametrize("workers", [1, 3])
+def test_an_error_of_the_letterbox_is_raised_and_the_engine_still_works(rcdl, stream, models, workers, tmp_path):
+    need(rcdl, "AsyncVideoDetectionPipeline")
+    with_failures(tmp_path, stream, models, f"""
+want = results(engine.video_detector(codec="h264", prepared=0))
+kw = dict(codec="h264", workers={workers}, prepared=1, backend="rga")
+shim.arm(3, 0, ALL, ALL)
+assert results(engine.video_detector(**kw)) == want
+jobs = shim.seen()
+assert jobs >= 16
+shim.arm(3, 0, jobs // 2, ALL)
+p = engine.video_detector(**kw)
+feed(p)
+try:
+    while p.next() is not None: pass
+    raise SystemExit("no error")
+except RuntimeError as e:
+    assert "pipeline thread failed" in str(e), e
+assert p.finished
+del p
+shim.arm(0, 0, ALL, ALL)
+assert results(engine.video_detector(**kw)) == want
+print("fine")
+""")
+
+
+@BOTH
+def test_it_can_be_destroyed_with_pictures_prepared(rcdl, stream, models, tmp_path):
+    need(rcdl, "AsyncVideoDetectionPipeline")
+    with_failures(tmp_path, stream, models, """
+want = results(engine.video_detector(codec="h264", prepared=0))
+for i in range(24):
+    p = engine.video_detector(codec="h264", workers=(1, 3)[i % 2], prepared=2, reorder_depth=64)
+    assert p.submit(data * 3, 5000)
+    time.sleep(0.02 + 0.006 * i)
+    del p
+assert results(engine.video_detector(codec="h264")) == want
+print("fine")
+""")

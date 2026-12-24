@@ -414,7 +414,12 @@ int Engine::inputFd(int i) const {
 bool Engine::swapInput(int i) {
   checkInput(i);
   RCDL_REQUIRE(!async_pending_, "swapInput: a run started with inferAsync() has not been waited for");
-  if (!open_) return rk_->swapInput(i, inputs_[size_t(i)]);
+  if (!open_) {
+    // librknnrt gives a wrong result now and then on this chip, without this too. As long as it is not
+    // known why, nothing is changed between its runs there.
+    if (detail::soc() == detail::Soc::Rk3576) return false;
+    return rk_->swapInput(i, inputs_[size_t(i)]);
+  }
   if (!open_->u8_stage[size_t(i)].empty() || !open_->model->swapInput(i)) return false;
   for (std::vector<int>* fds : {&open_->in_fds, &open_->spare_fds})
     if (fds->empty()) fds->assign(inputs_.size(), -2);

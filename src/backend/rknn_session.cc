@@ -217,11 +217,19 @@ std::uint64_t RknnSession::handle() const noexcept { return impl_->ctx; }
 bool RknnSession::swapInput(int i, EngineTensor& t) {
   Impl::Input& in = impl_->inputs.at(static_cast<std::size_t>(i));
   if (in.other == nullptr) {
-    in.other = rkdl::rknn_create_mem(impl_->ctx, in.now->size);
-    if (in.other == nullptr) return false;
-    impl_->mems.push_back(in.other);
+    rknn_tensor_mem* mem = rkdl::rknn_create_mem(impl_->ctx, in.now->size);
+    if (mem == nullptr) return false;
+    impl_->mems.push_back(mem);  // (freed with the others, also when it cannot be bound)
+    // New memory was zeroed through the CPU's cache: written out now, not over RGA's first picture.
+    RCDL_CHECK(rkdl::rknn_mem_sync(impl_->ctx, mem, RKNN_MEMORY_SYNC_TO_DEVICE));
+    if (rkdl::rknn_set_io_mem(impl_->ctx, mem, &in.attr) != 0) {
+      RCDL_CHECK(rkdl::rknn_set_io_mem(impl_->ctx, in.now, &in.attr));
+      return false;
+    }
+    in.other = mem;
+  } else {
+    RCDL_CHECK(rkdl::rknn_set_io_mem(impl_->ctx, in.other, &in.attr));
   }
-  RCDL_CHECK(rkdl::rknn_set_io_mem(impl_->ctx, in.other, &in.attr));
   std::swap(in.now, in.other);
   t.virt = in.now->virt_addr;
   t.fd = in.now->fd;

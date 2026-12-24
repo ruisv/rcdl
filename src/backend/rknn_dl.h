@@ -28,6 +28,7 @@ int rknn_query(rknn_context context, rknn_query_cmd cmd, void* info, uint32_t si
 int rknn_run(rknn_context context, rknn_run_extend* extend);
 int rknn_wait(rknn_context context, rknn_run_extend* extend);
 int rknn_set_io_mem(rknn_context ctx, rknn_tensor_mem* mem, rknn_tensor_attr* attr);
+int rknn_mem_sync(rknn_context ctx, rknn_tensor_mem* mem, rknn_mem_sync_mode mode);
 rknn_tensor_mem* rknn_create_mem(rknn_context ctx, uint32_t size);
 rknn_tensor_mem* rknn_create_mem_from_fd(rknn_context ctx, int32_t fd, void* virt_addr, uint32_t size, int32_t offset);
 int rknn_destroy_mem(rknn_context ctx, rknn_tensor_mem* mem);

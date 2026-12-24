@@ -1900,10 +1900,32 @@ bool Model::swapInput(int i) {
       if ((op.in == t && !op.conv) || op.in2 == t || op.dyn_npu == t) return false;
     for (const Impl::Step& s : p.steps)
       if (!s.prog && std::find(s.in.begin(), s.in.end(), &p.cpu[size_t(t)]) != s.in.end()) return false;
-    p.spare[t] = std::make_unique<Buffer>(p.dev, now->size(), Buffer::kCacheable, coreMaskOf(p.core, p.dev));
-    p.spare[t]->syncToDevice();
+    // Every reader has to be found where it can be moved. (On the RK3576 a convolution may read
+    // a copy with other rows instead, made from what it is bound to: needsPrepare().)
+    for (const Impl::Step& s : p.steps) {
+      if (!s.prog) continue;
+      int reads = 0;
+      for (int k : s.ops) {
+        const Impl::NpuOp& op = p.ops[size_t(k)];
+        if (op.in != t || op.conv->needsPrepare()) continue;
+        const int n = Program::readsInput(p.dev, op.conv->commands(), now->dmaAddr(), now->size());
+        if (n == 0) return false;
+        reads += n;
+      }
+      if (s.prog->readsInput(now->dmaAddr(), now->size()) != reads) return false;
+    }
+    try {
+      auto b = std::make_unique<Buffer>(p.dev, now->size(), Buffer::kCacheable, coreMaskOf(p.core, p.dev));
+      if (b->domain() != now->domain()) return false;
+      b->syncToDevice();
+      p.spare[t] = std::move(b);
+    } catch (const Error&) {
+      return false;  // no memory for it: the model goes on with the one it has
+    }
   }
   std::unique_ptr<Buffer>& other = p.spare[t];
+  for (Impl::NpuOp& op : p.ops)
+    if (op.in == t) op.conv->bindInput(other.get(), p.offsetBytes(t));
   for (Impl::Step& s : p.steps)
     if (s.prog) s.prog->moveInput(now->dmaAddr(), now->size(), other->dmaAddr());
   std::swap(*own, other);

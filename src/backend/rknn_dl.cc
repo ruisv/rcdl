@@ -22,6 +22,7 @@ struct Lib {
   RCDL_RKDL_FN(rknn_run)
   RCDL_RKDL_FN(rknn_wait)
   RCDL_RKDL_FN(rknn_set_io_mem)
+  RCDL_RKDL_FN(rknn_mem_sync)
   RCDL_RKDL_FN(rknn_create_mem)
   RCDL_RKDL_FN(rknn_create_mem_from_fd)
   RCDL_RKDL_FN(rknn_destroy_mem)
@@ -61,6 +62,7 @@ Lib& lib() {
     RCDL_RKDL_SYM(rknn_run)
     RCDL_RKDL_SYM(rknn_wait)
     RCDL_RKDL_SYM(rknn_set_io_mem)
+    RCDL_RKDL_SYM(rknn_mem_sync)
     RCDL_RKDL_SYM(rknn_create_mem)
     RCDL_RKDL_SYM(rknn_create_mem_from_fd)
     RCDL_RKDL_SYM(rknn_destroy_mem)
@@ -109,6 +111,9 @@ int rknn_query(rknn_context context, rknn_query_cmd cmd, void* info, uint32_t si
 int rknn_run(rknn_context context, rknn_run_extend* extend) { return need(lib().rknn_run, "rknn_run")(context, extend); }
 int rknn_wait(rknn_context context, rknn_run_extend* extend) {
   return need(lib().rknn_wait, "rknn_wait")(context, extend);
+}
+int rknn_mem_sync(rknn_context ctx, rknn_tensor_mem* mem, rknn_mem_sync_mode mode) {
+  return need(lib().rknn_mem_sync, "rknn_mem_sync")(ctx, mem, mode);
 }
 int rknn_set_io_mem(rknn_context ctx, rknn_tensor_mem* mem, rknn_tensor_attr* attr) {
   return need(lib().rknn_set_io_mem, "rknn_set_io_mem")(ctx, mem, attr);

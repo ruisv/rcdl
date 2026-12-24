@@ -35,6 +35,7 @@ nothing inside the runtime. Outputs come back dequantized.
 | `.infer(inputs)` / `.run()` / `.output(i)` | run; `set_input` + `run` + `output` for the explicit form |
 | `.input_shape(i)` `.output_shape(i)` `.input_dtype(i)` `.output_quant(i)` | introspection |
 | `.input_fd(i)` `.output_fd(i)` | the dma-buf fds, for hardware hand-off |
+| `.swap_input(i)` | change input `i`'s buffer for a second one, and back the next time, so that the next picture can be written while `.run()` reads the other; `False` if the model does not read this input in place, there is no memory for it, or it is an `.rknn` on the RK3576. Not during `.run()` |
 | `.last_run_micros()` `.perf_detail()` `.sdk_version()` `.driver_version()` | diagnostics |
 
 `float_inputs` names inputs whose tensor is a normalised **map** rather than
@@ -418,10 +419,12 @@ after draining; `.finished` tells you when `False` means "closed" instead.
 | `.profile` | `(decode_ms, preproc_ms, infer_ms, postproc_ms, frames)`, per frame |
 
 While every NPU context is busy, one waiting frame is letterboxed ahead, into a
-second input buffer of the context that will be free first, so the NPU goes on
-without waiting for it. A frame that finds a free context, as from a live camera,
-goes there directly. `prepared=0` turns this off and saves those buffers (1.2 MB for
-each context at 640×640).
+second input buffer of the context that will probably be free first, so the NPU goes on
+without waiting for it. A frame that finds a free context, as from a live camera
+the NPU keeps up with, goes there directly. When the NPU does not keep up, frames queue
+and results come a little later than without (measured: 147 ms instead of 143, with 20%
+more frames than it could take). `prepared=0` turns this off and saves those buffers
+(1.2 MB for each context at 640×640). An `.rknn` on the RK3576 always runs without.
 
 A raw elementary stream carries no timestamps, so `.pts_us` is 0 on one —
 `.frame_index` is what identifies a frame there.

@@ -330,6 +330,21 @@ struct AsyncVideoDetectionPipeline::Impl {
     meta.pop_front();
   }
 
+  /// One result by `next`, with its metadata. A picture that failed in a worker throws: it has
+  /// left the detector as well, so its entry goes too, and the pictures after it keep their own.
+  template <class Next>
+  bool pull(Next next) {
+    bool got;
+    try {
+      got = next();
+    } catch (...) {
+      popMeta();
+      throw;
+    }
+    if (got) popMeta();
+    return got;
+  }
+
   /// finish() + join, idempotent and safe from the destructor.
   void shutdown() {
     {
@@ -400,19 +415,16 @@ bool AsyncVideoDetectionPipeline::finished() const noexcept {
 
 bool AsyncVideoDetectionPipeline::next(std::vector<Detection>& out) {
   impl_->rethrow();
-  if (!impl_->detect->next(out)) {
+  if (!impl_->pull([&] { return impl_->detect->next(out); })) {
     impl_->rethrow();  // a drain/letterbox failure ends the stream; say why
     return false;
   }
-  impl_->popMeta();
   return true;
 }
 
 bool AsyncVideoDetectionPipeline::tryNext(std::vector<Detection>& out) {
   impl_->rethrow();
-  if (!impl_->detect->tryNext(out)) return false;
-  impl_->popMeta();
-  return true;
+  return impl_->pull([&] { return impl_->detect->tryNext(out); });
 }
 
 std::uint64_t AsyncVideoDetectionPipeline::lastPtsUs() const noexcept {

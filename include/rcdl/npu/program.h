@@ -79,6 +79,9 @@ class Program {
   /// Convolutions that read their input at or after `from`, below `from + bytes`, read it
   /// from `to` on instead (NPU addresses). Not while run() runs. Returns how many tasks.
   int moveInput(uint32_t from, size_t bytes, uint32_t to);
+  /// How many tasks moveInput() would change, here or in `tasks`.
+  int readsInput(uint32_t from, size_t bytes) const;
+  static int readsInput(const Device& dev, const std::vector<TaskCommands>& tasks, uint32_t from, size_t bytes);
   /// Every task, in order; returns when the last is done.
   void run();
 

@@ -198,7 +198,9 @@ before you take a frame.
 
 `AsyncConfig::prepared = 1` gives every context a second input buffer and lets one
 frame be letterboxed while all of them are busy, so the NPU does not wait for the
-letterbox. `AsyncVideoDetectionPipeline` does this by itself. The buffers are
+letterbox. A free context is always preferred, so this adds no latency while the NPU
+keeps up; when it does not, results come slightly later, and 0 turns it off.
+`AsyncVideoDetectionPipeline` does this by itself. Not for an `.rknn` on the RK3576. The buffers are
 changed with `Engine::swapInput()`, which you can use in a loop of your own.
 
 ---

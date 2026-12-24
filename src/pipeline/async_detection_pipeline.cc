@@ -168,10 +168,14 @@ struct AsyncDetectionPipeline::Impl {
                     "x" + std::to_string(cfg.input_h) + " does not match the model input tensor " +
                     s->side[0].view.describe())
                        .c_str());
-      if (async.prepared > 0 && e.swapInput(0)) {
-        s->side[1].view = engineInputView(e, 0, cfg.model_input);
-        s->bound = 1;
-        s->sides = 2;
+      if (async.prepared > 0 && e.swapInput(0)) {  // (without a second one it works as well)
+        try {
+          s->side[1].view = engineInputView(e, 0, cfg.model_input);
+          s->bound = 1;
+          s->sides = 2;
+        } catch (const Error&) {
+          RCDL_REQUIRE(e.swapInput(0), "AsyncDetectionPipeline: the input buffers cannot be changed");
+        }
       }
       s->decoder = std::make_unique<HeadDecoder>(e, cfg);
       slots.push_back(std::move(s));
@@ -212,7 +216,7 @@ struct AsyncDetectionPipeline::Impl {
   }
 
   /// The slot for the next picture, -1: none now. A context with nothing to do comes first; if
-  /// there is none, the second input of the one that will be done first.
+  /// there is none, the second input of the one that will probably be done first.
   int freeSlot() const {
     const int n = workerCount();
     int prepared = 0, best = -1;

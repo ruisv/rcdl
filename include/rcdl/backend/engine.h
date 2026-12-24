@@ -154,7 +154,8 @@ class Engine {
   /// Change input[i]'s device buffer for a second one, and back the next time: the next
   /// picture can be written while infer() reads the other. inputData() and inputFd() tell the
   /// one that the next infer() reads. The second buffer is made by the first call. False, and
-  /// nothing changes, when the model does not read this input in place. Not while infer() runs.
+  /// nothing changes, when the model does not read this input in place or there is no memory for
+  /// a second buffer, and for an .rknn on the RK3576. Not while infer() runs.
   bool swapInput(int i);
 
   /// Run one inference (blocking). Outputs are valid until the next infer().
