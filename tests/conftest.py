@@ -40,12 +40,13 @@ def _process_state():
     out = {"working directory": os.getcwd(), "signal mask": signal.pthread_sigmask(signal.SIG_BLOCK, [])}
     if hasattr(os, "sched_getaffinity"):
         out["CPUs of the main thread"] = os.sched_getaffinity(0)
+        out["nice value"] = os.getpriority(os.PRIO_PROCESS, 0)
     return out
 
 
 @pytest.fixture(autouse=True)
 def process_state_is_left_as_it_was():
-    """A test fails that leaves the main thread on other CPUs, with another signal mask, or in another
+    """A test fails that leaves the main thread on other CPUs, with another priority or signal mask, or in another
     directory. It is put back first, so that only the test that did it fails."""
     before = _process_state()
     yield
@@ -57,4 +58,9 @@ def process_state_is_left_as_it_was():
         signal.pthread_sigmask(signal.SIG_SETMASK, before["signal mask"])
     if "CPUs of the main thread" in changed:
         os.sched_setaffinity(0, before["CPUs of the main thread"])
+    if "nice value" in changed:
+        try:
+            os.setpriority(os.PRIO_PROCESS, 0, before["nice value"])
+        except OSError:
+            pass  # (a lower value than now needs a privilege)
     assert not changed, "left changed (before, after): " + "; ".join(f"{k} {v}" for k, v in changed.items())

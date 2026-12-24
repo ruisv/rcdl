@@ -1,7 +1,9 @@
 #include "rknn_dl.h"
 
 #include <dlfcn.h>
+#include <sys/resource.h>
 
+#include <cerrno>
 #include <cstdlib>
 #include <mutex>
 #include <type_traits>
@@ -101,7 +103,35 @@ std::string describe() {
   return l.handle ? "librknnrt from " + l.where : l.error;
 }
 
+namespace {
+
+/// librknnrt raises the thread that loads or duplicates a model to nice -19 (the driver does it, without
+/// asking for a privilege) and leaves it there, also when the call fails. The thread is the caller's, and
+/// what it starts inherits the value: this puts the old one back.
+class CallerNice {
+ public:
+  CallerNice() {
+    errno = 0;
+    value_ = getpriority(PRIO_PROCESS, 0);
+    known_ = errno == 0;
+  }
+  ~CallerNice() {
+    const int e = errno;
+    if (known_) setpriority(PRIO_PROCESS, 0, value_);
+    errno = e;
+  }
+  CallerNice(const CallerNice&) = delete;
+  CallerNice& operator=(const CallerNice&) = delete;
+
+ private:
+  int value_ = 0;
+  bool known_ = false;
+};
+
+}  // namespace
+
 int rknn_init(rknn_context* context, void* model, uint32_t size, uint32_t flag, rknn_init_extend* extend) {
+  const CallerNice nice;
   return need(lib().rknn_init, "rknn_init")(context, model, size, flag, extend);
 }
 int rknn_destroy(rknn_context context) { return need(lib().rknn_destroy, "rknn_destroy")(context); }
@@ -132,6 +162,7 @@ int rknn_set_core_mask(rknn_context context, rknn_core_mask core_mask) {
   return need(lib().rknn_set_core_mask, "rknn_set_core_mask")(context, core_mask);
 }
 int rknn_dup_context(rknn_context* context_in, rknn_context* context_out) {
+  const CallerNice nice;
   return need(lib().rknn_dup_context, "rknn_dup_context")(context_in, context_out);
 }
 int rknn_register_custom_ops(rknn_context ctx, rknn_custom_op* op, uint32_t custom_op_num) {
