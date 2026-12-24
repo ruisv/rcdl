@@ -80,6 +80,23 @@ bool pinTo(int cpu) {
   return pthread_setaffinity_np(pthread_self(), sizeof(set), &set) == 0;
 }
 
+/// The calling thread on `cpu` (below 0: where it is) while this lives; its own CPUs again after,
+/// also when an error leaves the scope: the thread is the caller's, and what it starts inherits them.
+class CallerPin {
+ public:
+  explicit CallerPin(int cpu)
+      : pinned_(cpu >= 0 && pthread_getaffinity_np(pthread_self(), sizeof(saved_), &saved_) == 0 && pinTo(cpu)) {}
+  ~CallerPin() {
+    if (pinned_) pthread_setaffinity_np(pthread_self(), sizeof(saved_), &saved_);
+  }
+  CallerPin(const CallerPin&) = delete;
+  CallerPin& operator=(const CallerPin&) = delete;
+
+ private:
+  cpu_set_t saved_;
+  bool pinned_;
+};
+
 /// fn(i, worker) for i in [0, count), spread over the workers and the calling
 /// thread. Idle workers spin briefly (a token's CPU sections come a few
 /// hundred microseconds apart), then sleep.
@@ -1572,9 +1589,7 @@ struct Model::Impl {
       if (toks[r] < 0 || toks[r] >= V) fail("decodeBatch: token id outside the vocabulary");
       if (positionOf(sq[r]) + 1 > opt.max_context) fail("context full");
     }
-    cpu_set_t saved;
-    const bool pinned = first_cpu >= 0 && pthread_getaffinity_np(pthread_self(), sizeof(saved), &saved) == 0 &&
-                        pinTo(first_cpu);
+    const CallerPin pin(first_cpu);
     const auto t0 = Clock::now();
     auto other = [&](int r) -> Seq* { return sq[r] == live ? nullptr : &seqs[size_t(sq[r])]; };
     int prow[4];
@@ -1602,7 +1617,6 @@ struct Model::Impl {
     }
     tm.decode_ms += msSince(t0);
     tm.decode_tokens += n;
-    if (pinned) pthread_setaffinity_np(pthread_self(), sizeof(saved), &saved);
   }
   /// decodeBatch's recurrences and attention: row by row, each with its own sequence's states,
   /// caches and positions swapped in.
@@ -2490,9 +2504,7 @@ struct Model::Impl {
     }
     for (int i = 0; i < n_want; ++i)
       if (want[i] < 0 || want[i] >= n) fail("encode: a wanted position past the sequence");
-    cpu_set_t saved;
-    const bool pinned = first_cpu >= 0 && pthread_getaffinity_np(pthread_self(), sizeof(saved), &saved) == 0 &&
-                        pinTo(first_cpu);
+    const CallerPin pin(first_cpu);
     const auto t0 = Clock::now();
     reset();
     for (AttnNpu& A : attn_npu) A.synced = 0;  // (the caches are rewritten)
@@ -2518,7 +2530,6 @@ struct Model::Impl {
     } catch (...) {
       reset();
       for (AttnNpu& A : attn_npu) A.synced = 0;
-      if (pinned) pthread_setaffinity_np(pthread_self(), sizeof(saved), &saved);
       throw;
     }
     for (int i = 0; i < n_want; ++i) finalNorm(&hs[size_t(want[i]) * H], out + size_t(i) * H, final_norm);
@@ -2526,7 +2537,6 @@ struct Model::Impl {
     for (AttnNpu& A : attn_npu) A.synced = 0;
     tm.prefill_ms += msSince(t0);
     tm.prefill_tokens += n;
-    if (pinned) pthread_setaffinity_np(pthread_self(), sizeof(saved), &saved);
   }
 
   /// encode's layers one block after another (LoadOptions::overlap off, or one block).
@@ -2657,9 +2667,7 @@ struct Model::Impl {
       }
       return;
     }
-    cpu_set_t saved;
-    const bool pinned = first_cpu >= 0 && pthread_getaffinity_np(pthread_self(), sizeof(saved), &saved) == 0 &&
-                        pinTo(first_cpu);
+    const CallerPin pin(first_cpu);
     const int per = ((n_tokens + nt - 1) / nt + 15) / 16 * 16;  // 64-byte aligned column slices
     std::vector<float> es(static_cast<size_t>(nt) * size_t(H));
     pool->run(nt, [&](int b, int w) {
@@ -2671,7 +2679,6 @@ struct Model::Impl {
         for (int i = 0; i < n; ++i) out[size_t(i) * n_tokens + size_t(j)] = dotF32(e, hidden + size_t(i) * H, H);
       }
     });
-    if (pinned) pthread_setaffinity_np(pthread_self(), sizeof(saved), &saved);
   }
 
   // ---- NPU inputs and outputs of either precision ----------------------------
@@ -3623,9 +3630,7 @@ struct Model::Impl {
            std::to_string(opt.max_context));
     if (all_logits && !opt.all_logits) fail("feedAll needs LoadOptions::all_logits");
     // The caller's thread does its share of the CPU work on a big core.
-    cpu_set_t saved;
-    const bool pinned = first_cpu >= 0 && pthread_getaffinity_np(pthread_self(), sizeof(saved), &saved) == 0 &&
-                        pinTo(first_cpu);
+    const CallerPin pin(first_cpu);
     const auto t0 = Clock::now();
     const int C = pass[kBlock].M;
     if (opt.overlap && !capture && n > C) {
@@ -3648,7 +3653,6 @@ struct Model::Impl {
       tm.prefill_ms += t;
       tm.prefill_tokens += n;
     }
-    if (pinned) pthread_setaffinity_np(pthread_self(), sizeof(saved), &saved);
   }
 
   /// One speculative step after `cur` (sampled, not fed yet): the draft of
@@ -3661,9 +3665,7 @@ struct Model::Impl {
     if (!mtp) fail("speculative decoding: the model has no MTP layer (or it was not loaded)");
     if (mtp_h.empty()) fail("speculative decoding: feed the prompt first");
     if (pos + 2 > opt.max_context) fail("context full");
-    cpu_set_t saved;
-    const bool pinned = first_cpu >= 0 && pthread_getaffinity_np(pthread_self(), sizeof(saved), &saved) == 0 &&
-                        pinTo(first_cpu);
+    const CallerPin pin(first_cpu);
     const auto t0 = Clock::now();
     std::vector<int32_t> tk = mtp_t;
     tk.push_back(cur);
@@ -3700,7 +3702,6 @@ struct Model::Impl {
     ++tm.spec_steps;
     tm.decode_ms += msSince(t0);
     tm.decode_tokens += n;
-    if (pinned) pthread_setaffinity_np(pthread_self(), sizeof(saved), &saved);
     return n;
   }
 

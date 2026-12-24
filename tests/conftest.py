@@ -10,6 +10,7 @@ Two layers of tests:
 """
 
 import os
+import signal
 
 import pytest
 
@@ -32,3 +33,28 @@ def model_path(request):
 @pytest.fixture(scope="session")
 def rcdl_mod():
     return pytest.importorskip("rcdl", reason="rcdl module not importable (build on the board first)")
+
+
+def _process_state():
+    """What a test may change for everything after it, and for every program that starts from here."""
+    out = {"working directory": os.getcwd(), "signal mask": signal.pthread_sigmask(signal.SIG_BLOCK, [])}
+    if hasattr(os, "sched_getaffinity"):
+        out["CPUs of the main thread"] = os.sched_getaffinity(0)
+    return out
+
+
+@pytest.fixture(autouse=True)
+def process_state_is_left_as_it_was():
+    """A test fails that leaves the main thread on other CPUs, with another signal mask, or in another
+    directory. It is put back first, so that only the test that did it fails."""
+    before = _process_state()
+    yield
+    after = _process_state()
+    changed = {k: (before[k], after[k]) for k in before if before[k] != after[k]}
+    if "working directory" in changed:
+        os.chdir(before["working directory"])
+    if "signal mask" in changed:
+        signal.pthread_sigmask(signal.SIG_SETMASK, before["signal mask"])
+    if "CPUs of the main thread" in changed:
+        os.sched_setaffinity(0, before["CPUs of the main thread"])
+    assert not changed, "left changed (before, after): " + "; ".join(f"{k} {v}" for k, v in changed.items())
