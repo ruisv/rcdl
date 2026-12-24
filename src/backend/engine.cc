@@ -169,6 +169,7 @@ struct Engine::Open {
     for (const std::vector<int>* fds : {&in_fds, &spare_fds})
       for (int fd : *fds)
         if (fd >= 0) ::close(fd);
+    model.reset();  // the buffers live as long as the model's handles, whatever became of the fds
   }
   void flush(int i) {
     if (u8_stage[size_t(i)].empty() || !stage_dirty[size_t(i)]) return;
