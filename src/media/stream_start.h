@@ -25,6 +25,13 @@ class BitReader {
     return v;
   }
   void skip(int n) { while (n > 0) { get(n < 32 ? n : 32); n -= 32; } }
+  /// An Exp-Golomb number of H.264 and H.265. (A signed one is skipped the same way.)
+  std::uint32_t golomb() {
+    int zeros = 0;
+    while (ok && get(1) == 0) ++zeros;
+    if (zeros > 31) ok = false;
+    return ok ? (1u << zeros) - 1 + get(zeros) : 0;
+  }
   /// Is what is left a one and then only zeros, as at the end of an AV1 header?
   bool atTrailingBits() {
     if (!ok || at_ >= bits_ || get(1) != 1) return false;
@@ -202,6 +209,93 @@ inline Vp9Start vp9Start(const std::uint8_t* p, std::size_t size) {
                   (twelve ? ", 12 bit" : deep ? ", 10 bit" : ", 8 bit");
   }
   return out;
+}
+
+/// How many decoded pictures an H.264 or H.265 stream may keep, for reference or for their turn to be
+/// shown, as the first sequence parameter set in these bytes says; 0 if there is none, or it makes no sense.
+inline int picturesKept(VideoCodec codec, const std::uint8_t* p, std::size_t size) {
+  const bool h264 = codec == VideoCodec::H264;
+  if (!h264 && codec != VideoCodec::H265) return 0;
+  std::size_t at = 0;
+  for (;; ++at) {
+    if (at + 5 > size) return 0;
+    if (p[at] == 0 && p[at + 1] == 0 && p[at + 2] == 1 && (h264 ? (p[at + 3] & 31) == 7 : (p[at + 3] >> 1 & 63) == 33)) break;
+  }
+  std::uint8_t set[512];  // without the bytes that only keep start codes out of it
+  std::size_t n = 0;
+  for (at += h264 ? 4 : 5; at < size && n < sizeof set; ++at) {
+    if (n >= 2 && at >= 2 && p[at - 1] == 0 && p[at - 2] == 0) {
+      if (p[at] == 3) continue;
+      if (p[at] <= 1) break;
+    }
+    set[n++] = p[at];
+  }
+  BitReader b(set, n);
+  std::uint32_t kept = 0;
+  if (h264) {
+    const std::uint32_t profile = b.get(8);
+    b.skip(16);
+    b.golomb();
+    bool high = false;
+    for (std::uint32_t with_format : {100u, 110u, 122u, 244u, 44u, 83u, 86u, 118u, 128u, 138u, 139u, 134u, 135u})
+      high = high || profile == with_format;
+    if (high) {
+      const std::uint32_t chroma = b.golomb();
+      if (chroma == 3) b.skip(1);
+      b.golomb();
+      b.golomb();
+      b.skip(1);
+      if (b.get(1) != 0) {  // scaling lists
+        for (int i = 0; i < (chroma == 3 ? 12 : 8); ++i) {
+          if (b.get(1) == 0) continue;
+          int last = 8, next = 8;
+          for (int j = 0; j < (i < 6 ? 16 : 64) && b.ok; ++j) {
+            if (next != 0) {
+              const std::uint32_t k = b.golomb();
+              next = (last + int((k & 1) != 0 ? k / 2 + 1 : 0u - k / 2) + 256) & 255;
+            }
+            last = next == 0 ? last : next;
+          }
+        }
+      }
+    }
+    b.golomb();
+    const std::uint32_t order = b.golomb();
+    if (order == 0) {
+      b.golomb();
+    } else if (order == 1) {
+      b.skip(1);
+      b.golomb();
+      b.golomb();
+      for (std::uint32_t i = b.golomb(); i > 0 && b.ok; --i) b.golomb();
+    }
+    kept = b.golomb();
+  } else {
+    b.skip(4);
+    const int layers = int(b.get(3));
+    b.skip(1 + 96);
+    int bits = 0;
+    for (int i = 0; i < layers; ++i) {
+      if (b.get(1) != 0) bits += 88;
+      if (b.get(1) != 0) bits += 8;
+    }
+    if (layers > 0) b.skip(2 * (8 - layers));
+    b.skip(bits);
+    b.golomb();
+    if (b.golomb() == 3) b.skip(1);
+    b.golomb();
+    b.golomb();
+    if (b.get(1) != 0) {
+      for (int i = 0; i < 4; ++i) b.golomb();
+    }
+    for (int i = 0; i < 3; ++i) b.golomb();
+    for (int i = b.get(1) != 0 ? 0 : layers; i <= layers; ++i) {
+      kept = b.golomb();  // (one less than the buffers it needs: without the picture being decoded)
+      b.golomb();
+      b.golomb();
+    }
+  }
+  return b.ok && kept <= 16 ? int(kept) : 0;
 }
 
 /// Why the VPU cannot decode the stream whose key picture starts here although software can.

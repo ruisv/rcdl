@@ -843,6 +843,34 @@ def test_flush_waits_while_the_buffers_are_made(tmp_path):
     assert out[0] == "6" and out[2] == "True"
 
 
+@pytest.mark.parametrize("codec, kind", [("h264", "p"), ("h265", "p"), ("h264", "b"), ("h265", "b"), ("h264", "16-refs")])
+def test_the_pool_grows_for_a_feeder_that_only_waits(tmp_path, codec, kind):
+    """Fed by one thread and drained by another, as in the detection pipeline, from a VPU that takes 8 ms a
+    picture: every feed() waits, and hardly one in vain. With B-pictures the pool once stayed too small. It
+    grows in one step to what the stream says it keeps, one to decode into and the four a caller may hold."""
+    code = """
+import threading
+d = rcdl.VideoDecoder(codec=CODEC); slow(); sizes = []; done = threading.Event()
+def drain():
+    while not done.is_set():
+        if (f := d.receive(10)) is not None:
+            sizes.append(len({os.fstat(int(x)).st_ino for x in os.listdir("/proc/self/fd") if "dmabuf" in link(x)
+                              and os.lseek(int(x), 0, 2) == os.lseek(f.fd, 0, 2)})); f.release()
+def link(x):
+    try: return os.readlink("/proc/self/fd/" + x)
+    except OSError: return ""
+t = threading.Thread(target=drain); t.start()
+for a in aus:
+    while not d.feed(a, timeout_ms=20): pass
+done.set(); t.join()
+print(sizes[0], sizes[-1])
+""".replace("CODEC", repr(codec))
+    out, err = shimmed(tmp_path, "vpu:8", code, {"p": 0, "b": "3:b-adapt=0", "16-refs": "3:b-adapt=0:ref=16:level=51"}[kind], 90, codec)
+    first, last = map(int, out)
+    more = {"p": (0, 0), "b": (2, 6), "16-refs": (21 - first, 23 - first)}[kind]
+    assert more[0] <= last - first <= more[1], (out, err[-600:])
+
+
 @pytest.mark.parametrize("slow, receives", [("vpu:400", False), ("job5:4000", True)])
 def test_flush_feeds_the_end_when_the_input_is_full(tmp_path, slow, receives):
     """The bytes kept back from the last chunk go in first, and then there is no room for the end. One
