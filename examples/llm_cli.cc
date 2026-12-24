@@ -20,6 +20,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -30,6 +31,12 @@
 #include "rcdl/llm/model.h"
 #include "rcdl/llm/sampler.h"
 #include "rcdl/llm/tokenizer.h"
+#include "rcdl/llm/vision.h"
+
+#if defined(RCDL_HAVE_MPP) && RCDL_HAVE_MPP
+#include "rcdl/media/jpeg_codec.h"
+#include "rcdl/media/video_frame.h"
+#endif
 
 using rcdl::llm::ChatFormat;
 using rcdl::llm::ChatMessage;
@@ -38,11 +45,179 @@ using rcdl::llm::Model;
 using rcdl::llm::Sampler;
 using rcdl::llm::SamplingParams;
 using rcdl::llm::Tokenizer;
+using rcdl::llm::VisionEncoder;
 
 namespace {
 
+// ── images: decode (JPEG on the VPU / PPM), smart-resize, PIL-like bicubic ──────────────
+
+struct RgbImage {
+  int width = 0, height = 0;
+  std::vector<std::uint8_t> rgb;  // H x W x 3
+};
+
+RgbImage load_ppm(const std::string& path, const std::string& data) {
+  size_t p = 2;
+  auto token = [&]() -> std::string {
+    for (;;) {
+      while (p < data.size() && (data[p] == ' ' || data[p] == '\t' || data[p] == '\n' || data[p] == '\r')) ++p;
+      if (p < data.size() && data[p] == '#') {
+        while (p < data.size() && data[p] != '\n') ++p;
+        continue;
+      }
+      break;
+    }
+    const size_t s = p;
+    while (p < data.size() && data[p] != ' ' && data[p] != '\t' && data[p] != '\n' && data[p] != '\r') ++p;
+    return data.substr(s, p - s);
+  };
+  const int w = std::atoi(token().c_str()), h = std::atoi(token().c_str());
+  const int maxv = std::atoi(token().c_str());
+  if (p < data.size()) ++p;  // the single whitespace after maxval
+  if (w <= 0 || h <= 0 || maxv != 255 || data.size() - p < size_t(w) * size_t(h) * 3)
+    throw std::runtime_error("cannot read PPM image " + path);
+  RgbImage img;
+  img.width = w;
+  img.height = h;
+  img.rgb.assign(data.begin() + long(p), data.begin() + long(p + size_t(w) * size_t(h) * 3));
+  return img;
+}
+
+RgbImage load_image(const std::string& path) {
+  std::ifstream f(path, std::ios::binary);
+  if (!f) throw std::runtime_error("cannot open image " + path);
+  const std::string data((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+  if (data.size() >= 2 && data[0] == 'P' && data[1] == '6') return load_ppm(path, data);
+#if defined(RCDL_HAVE_MPP) && RCDL_HAVE_MPP
+  if (data.size() >= 2 && static_cast<unsigned char>(data[0]) == 0xFF &&
+      static_cast<unsigned char>(data[1]) == 0xD8) {
+    rcdl::JpegDecoder dec(rcdl::PixelFormat::RGB888);
+    rcdl::VideoFrame frame;
+    if (!dec.decodeFile(path, frame))
+      throw std::runtime_error("cannot decode JPEG " + path + ": " + dec.lastError());
+    if (frame.format() != rcdl::PixelFormat::RGB888)
+      throw std::runtime_error("JPEG decoder did not give RGB888 for " + path);
+    const int w = frame.width(), h = frame.height();
+    const int stride = frame.view().effWStride();  // pixels
+    RgbImage img;
+    img.width = w;
+    img.height = h;
+    img.rgb.resize(size_t(w) * size_t(h) * 3);
+    const std::uint8_t* px = frame.beginCpuRead();
+    for (int y = 0; y < h; ++y)
+      std::memcpy(img.rgb.data() + size_t(y) * size_t(w) * 3, px + size_t(y) * size_t(stride) * 3, size_t(w) * 3);
+    frame.endCpuRead();
+    return img;
+  }
+#endif
+  throw std::runtime_error("unsupported image format for " + path +
+                           " (JPEG needs a build with MPP; PPM P6 is always readable)");
+}
+
+// PIL's Image.BICUBIC (a = -0.5, support 2.0, antialiased when downscaling, fixed point 22 bits).
+RgbImage resize_bicubic(const RgbImage& src, int out_h, int out_w) {
+  if (src.height == out_h && src.width == out_w) return src;
+  struct Coeff {
+    int start;
+    std::vector<long long> k;
+  };
+  auto build = [](int in_size, int out_size) {
+    std::vector<Coeff> cs;
+    cs.resize(size_t(out_size));
+    const double scale = double(in_size) / out_size;
+    const double filterscale = std::max(scale, 1.0);
+    const double support = 2.0 * filterscale;
+    auto bicubic = [](double x) {
+      const double a = -0.5;
+      x = std::fabs(x);
+      if (x < 1.0) return ((a + 2.0) * x - (a + 3.0)) * x * x + 1.0;
+      if (x < 2.0) return (((x - 5.0) * x + 8.0) * x - 4.0) * a;
+      return 0.0;
+    };
+    for (int xx = 0; xx < out_size; ++xx) {
+      const double center = (xx + 0.5) * scale;
+      int xmin = int(center - support + 0.5);
+      if (xmin < 0) xmin = 0;
+      int xmax = int(center + support + 0.5);
+      if (xmax > in_size) xmax = in_size;
+      std::vector<double> w(size_t(xmax - xmin));
+      double ww = 0.0;
+      for (int x = xmin; x < xmax; ++x) {
+        w[size_t(x - xmin)] = bicubic((x - center + 0.5) / filterscale);
+        ww += w[size_t(x - xmin)];
+      }
+      struct C { int start; std::vector<long long> k; } c;
+      c.start = xmin;
+      c.k.resize(w.size());
+      for (size_t i = 0; i < w.size(); ++i) {
+        const double v = ww != 0.0 ? w[i] / ww * (1 << 22) : 0.0;
+        c.k[i] = v >= 0.0 ? (long long)(v + 0.5) : -(long long)(-v + 0.5);
+      }
+      cs[size_t(xx)] = Coeff{c.start, std::move(c.k)};
+    }
+    return cs;
+  };
+  auto clip8 = [](long long s) -> std::uint8_t {
+    const long long v = (s + (1LL << 21)) >> 22;
+    return std::uint8_t(v <= 0 ? 0 : (v >= 255 ? 255 : v));
+  };
+  RgbImage cur = src;
+  if (cur.width != out_w) {
+    const auto cs = build(cur.width, out_w);
+    RgbImage tmp;
+    tmp.width = out_w;
+    tmp.height = cur.height;
+    tmp.rgb.resize(size_t(out_w) * size_t(cur.height) * 3);
+    for (int y = 0; y < cur.height; ++y) {
+      const std::uint8_t* row = cur.rgb.data() + size_t(y) * size_t(cur.width) * 3;
+      std::uint8_t* dst = tmp.rgb.data() + size_t(y) * size_t(out_w) * 3;
+      for (int x = 0; x < out_w; ++x) {
+        const Coeff& c = cs[size_t(x)];
+        long long s0 = 0, s1 = 0, s2 = 0;
+        for (size_t k = 0; k < c.k.size(); ++k) {
+          const std::uint8_t* px = row + size_t(c.start + int(k)) * 3;
+          s0 += px[0] * c.k[k];
+          s1 += px[1] * c.k[k];
+          s2 += px[2] * c.k[k];
+        }
+        dst[size_t(x) * 3] = clip8(s0);
+        dst[size_t(x) * 3 + 1] = clip8(s1);
+        dst[size_t(x) * 3 + 2] = clip8(s2);
+      }
+    }
+    cur = std::move(tmp);
+  }
+  if (cur.height != out_h) {
+    const auto cs = build(cur.height, out_h);
+    RgbImage tmp;
+    tmp.width = cur.width;
+    tmp.height = out_h;
+    tmp.rgb.resize(size_t(cur.width) * size_t(out_h) * 3);
+    for (int y = 0; y < out_h; ++y) {
+      const Coeff& c = cs[size_t(y)];
+      std::uint8_t* dst = tmp.rgb.data() + size_t(y) * size_t(cur.width) * 3;
+      for (int x = 0; x < cur.width; ++x) {
+        long long s0 = 0, s1 = 0, s2 = 0;
+        for (size_t k = 0; k < c.k.size(); ++k) {
+          const std::uint8_t* px = cur.rgb.data() + (size_t(c.start + int(k)) * size_t(cur.width) + size_t(x)) * 3;
+          s0 += px[0] * c.k[k];
+          s1 += px[1] * c.k[k];
+          s2 += px[2] * c.k[k];
+        }
+        dst[size_t(x) * 3] = clip8(s0);
+        dst[size_t(x) * 3 + 1] = clip8(s1);
+        dst[size_t(x) * 3 + 2] = clip8(s2);
+      }
+    }
+    cur = std::move(tmp);
+  }
+  return cur;
+}
+
+
 struct Options {
   std::string model, prompt, system, front;
+  std::vector<std::string> images;
   bool has_prompt = false, interactive = false, raw = false;
   bool think = false, no_spec = false, no_overlap = false, cpu_attention = false;
   bool no_stats = false, verbose = false, tokenize = false, show_prompt = false;
@@ -86,6 +261,8 @@ void print_help() {
       "  -i, --interactive      chat on stdin, one message per line\n"
       "                         (/exit to quit, /reset to clear the conversation)\n"
       "  -s, --system TEXT      system prompt (chat mode)\n"
+      "  --image PATH           image for a vision model (repeatable, before the prompt;\n"
+      "                         needs --prompt; Qwen3.5's image encoder in this build)\n"
       "  --raw                  completion mode: the prompt as written, no chat template\n"
       "  --think                let a thinking model think (default: off, like rcdl.llm)\n"
       "  --no-think             thinking off (the default)\n"
@@ -146,6 +323,7 @@ Options parse_args(int argc, char** argv) {
     else if (key == "-p" || key == "--prompt") { o.prompt = val(); o.has_prompt = true; }
     else if (key == "-s" || key == "--system" || key == "--system-prompt") o.system = val();
     else if (key == "-i" || key == "--interactive") o.interactive = true;
+    else if (key == "--image") o.images.push_back(val());
     else if (key == "--raw" || key == "-r") o.raw = true;
     else if (key == "--think") o.think = true;
     else if (key == "--no-think") o.think = false;
@@ -182,6 +360,10 @@ Options parse_args(int argc, char** argv) {
   if (o.model.empty()) usage_error("--model MODEL_DIR is required");
   if (o.interactive && o.has_prompt) usage_error("--interactive and --prompt: one or the other");
   if ((o.tokenize || o.show_prompt) && o.interactive) usage_error("--tokenize / --show-prompt need --prompt");
+  if (!o.images.empty()) {
+    if (o.interactive || !o.has_prompt) usage_error("--image needs --prompt (single-turn)");
+    if (o.raw) usage_error("--image cannot be combined with --raw");
+  }
   return o;
 }
 
@@ -198,9 +380,96 @@ bool ends_with_fffd(const std::string& s) {
   return s.size() >= 3 && s.compare(s.size() - 3, 3, "\xEF\xBF\xBD") == 0;
 }
 
+struct PreparedPrompt {
+  std::string text;
+  std::vector<int> ids;
+  std::vector<float> rows;     // image rows, for feedMixed
+  std::vector<int32_t> pos3;   // (t, h, w) per position, for feedMixed
+  bool mixed = false;
+  int32_t placeholder = 0;
+  size_t image_rows = 0;
+};
+
+PreparedPrompt prepare_text(const Tokenizer& tok, std::string text) {
+  PreparedPrompt p;
+  p.text = std::move(text);
+  p.ids = tok.encode(p.text);
+  return p;
+}
+
+struct PreparedImage {
+  int height = 0, width = 0, tokens = 0;
+  std::vector<float> rows;
+};
+
+PreparedImage prepare_image(const VisionEncoder& vis, const std::string& path, bool verbose) {
+  const auto t0 = std::chrono::steady_clock::now();
+  const RgbImage img = load_image(path);
+  int th = 0, tw = 0;
+  vis.target_size(img.height, img.width, &th, &tw);
+  const RgbImage prep = resize_bicubic(img, th, tw);
+  PreparedImage out;
+  out.height = th;
+  out.width = tw;
+  out.tokens = vis.tokens(th, tw);
+  out.rows = vis.embed(prep.rgb.data(), th, tw);
+  if (verbose) {
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    std::fprintf(stderr, "rcdl-cli: image %s: %dx%d -> %dx%d, %d tokens (%.0f ms)\n", path.c_str(), img.width,
+                 img.height, tw, th, out.tokens, ms);
+  }
+  return out;
+}
+
+// The chat prompt's placeholder tokens replaced by one negative id per row of the image's
+// rows (what Python's Model.chat_ids does for the language model's feedMixed).
+PreparedPrompt prepare_with_images(const Tokenizer& tok, const VisionEncoder& vis,
+                                   const std::vector<std::string>& image_paths, std::string prompt_text,
+                                   bool verbose) {
+  PreparedPrompt p;
+  p.text = std::move(prompt_text);
+  if (p.text.empty()) p.text = " ";
+  const int pad = vis.image_token();
+  const std::vector<int> raw = tok.encode(p.text);
+  std::vector<PreparedImage> images;
+  images.reserve(image_paths.size());
+  for (const std::string& path : image_paths) images.push_back(prepare_image(vis, path, verbose));
+  int cur = 0;                // rotary position; the context starts empty (m.reset() per turn)
+  size_t k = 0;               // next image
+  for (const int t : raw) {
+    if (t != pad) {
+      p.ids.push_back(t);
+      p.pos3.push_back(cur);
+      p.pos3.push_back(cur);
+      p.pos3.push_back(cur);
+      ++cur;
+      continue;
+    }
+    if (k >= images.size())
+      throw std::runtime_error("the prompt has more image markers than --image arguments");
+    const PreparedImage& im = images[k];
+    const int32_t key = int32_t(-1 - int(k));
+    for (int i = 0; i < im.tokens; ++i) p.ids.push_back(key);
+    p.rows.insert(p.rows.end(), im.rows.begin(), im.rows.end());
+    const std::vector<int32_t> pos = vis.positions(im.height, im.width, cur);
+    p.pos3.insert(p.pos3.end(), pos.begin(), pos.end());
+    int32_t mx = cur - 1;
+    for (const int32_t v : pos) mx = std::max(mx, v);
+    cur = mx + 1;
+    p.image_rows += size_t(im.tokens);
+    ++k;
+  }
+  if (k != images.size())
+    throw std::runtime_error("the prompt holds " + std::to_string(k) + " image marker(s) for " +
+                             std::to_string(images.size()) + " --image argument(s)");
+  p.mixed = true;
+  p.placeholder = pad;
+  return p;
+}
+
 // One generation: prompt -> streamed text on stdout; returns the reply text.
-std::string generate(Model& m, const Tokenizer& tok, const std::string& prompt_text, const Options& o) {
-  const std::vector<int> ids = tok.encode(prompt_text);
+std::string generate(Model& m, const Tokenizer& tok, const PreparedPrompt& p, const Options& o) {
+  const std::vector<int>& ids = p.ids;
   if (ids.empty()) throw std::runtime_error("empty prompt (no tokens)");
   const int ctx = m.info().max_context;
   int limit;
@@ -216,7 +485,8 @@ std::string generate(Model& m, const Tokenizer& tok, const std::string& prompt_t
                                "): raise --ctx-size");
   }
   if (o.verbose) {
-    std::fprintf(stderr, "--- prompt (%zu tokens) ---\n%s\n--- end prompt ---\n", ids.size(), prompt_text.c_str());
+    std::fprintf(stderr, "--- prompt (%zu tokens%s) ---\n%s\n--- end prompt ---\n", ids.size(),
+                 p.mixed ? (", " + std::to_string(p.image_rows) + " image rows").c_str() : "", p.text.c_str());
   }
   m.reset();
   m.resetTiming();
@@ -238,7 +508,8 @@ std::string generate(Model& m, const Tokenizer& tok, const std::string& prompt_t
   auto is_stop = [&](int id) { return std::find(stops.begin(), stops.end(), id) != stops.end(); };
 
   const auto t0 = std::chrono::steady_clock::now();
-  const float* logits = m.feed(ids.data(), int(ids.size()));
+  const float* logits = p.mixed ? m.feedMixed(ids.data(), int(ids.size()), p.rows.data(), p.pos3.data(), p.placeholder)
+                                : m.feed(ids.data(), int(ids.size()));
   const double prefill_wall =
       std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
   int nxt = sampler.pick([logits](int i) { return logits[i]; }, V);
@@ -332,9 +603,16 @@ int main(int argc, char** argv) {
 
     // --show-prompt / --tokenize: text-level checks, no model load (no NPU needed).
     if (o.show_prompt || o.tokenize) {
+      std::string user_content = o.prompt;
+      if (!o.images.empty()) {
+        const VisionEncoder vis = VisionEncoder::load(o.model, o.core);
+        user_content.clear();
+        for (size_t i = 0; i < o.images.size(); ++i) user_content += vis.placeholder();
+        user_content += o.prompt;
+      }
       std::vector<ChatMessage> msgs;
       if (!o.system.empty()) msgs.push_back({"system", o.system, false, "", {}});
-      msgs.push_back({"user", o.prompt, false, "", {}});
+      msgs.push_back({"user", user_content, false, "", {}});
       const std::string text = render_prompt(o, fmt, msgs);
       if (o.show_prompt) {
         std::fwrite(text.data(), 1, text.size(), stdout);
@@ -392,10 +670,11 @@ int main(int argc, char** argv) {
         if (line.empty()) continue;
         try {
           if (o.raw) {
-            generate(m, tok, line, o);
+            generate(m, tok, prepare_text(tok, line), o);
           } else {
             history.push_back({"user", line, false, "", {}});
-            const std::string reply = generate(m, tok, fmt.render(history, o.think, {}), o);
+            const std::string reply =
+                generate(m, tok, prepare_text(tok, fmt.render(history, o.think, {})), o);
             if (!reply.empty()) history.push_back({"assistant", reply, false, "", {}});
           }
         } catch (const std::exception& e) {
@@ -405,10 +684,21 @@ int main(int argc, char** argv) {
       return 0;
     }
 
+    if (!o.images.empty()) {
+      const VisionEncoder vis = VisionEncoder::load(o.model, o.core);
+      std::string user_content;
+      for (size_t i = 0; i < o.images.size(); ++i) user_content += vis.placeholder();
+      user_content += o.prompt;
+      std::vector<ChatMessage> msgs;
+      if (!o.system.empty()) msgs.push_back({"system", o.system, false, "", {}});
+      msgs.push_back({"user", user_content, false, "", {}});
+      generate(m, tok, prepare_with_images(tok, vis, o.images, render_prompt(o, fmt, msgs), o.verbose), o);
+      return 0;
+    }
     std::vector<ChatMessage> msgs;
     if (!o.system.empty()) msgs.push_back({"system", o.system, false, "", {}});
     msgs.push_back({"user", o.prompt, false, "", {}});
-    generate(m, tok, render_prompt(o, fmt, msgs), o);
+    generate(m, tok, prepare_text(tok, render_prompt(o, fmt, msgs)), o);
     return 0;
   } catch (const std::exception& e) {
     std::fprintf(stderr, "rcdl-cli: %s\n", e.what());

@@ -588,6 +588,9 @@ WantedBy=multi-user.target
   `tokenizer.chat_dialect` 渲染对话（qwen3.5、qwen3、qwen2.5、qwen3-instruct、lfm3、paddleocr_vl，
   空为 ChatML），支持 system/developer/user/assistant/tool 消息、思考模式与工具（回调文本与
   `_chatfmt.py` 逐字节一致）。
+- `include/rcdl/llm/vision.h`：`rcdl::llm::VisionEncoder::load(model_dir)` 读 `model.json` 的
+  `vision` 块，准备图像并用 `rcdl::Engine` 跑 `.rnpu` 视觉编码器，返回 `Model::feedMixed` 所需的
+  图像行与旋转位置（当前支持 Qwen3.5 的 ViT）。
 
 模型本身只处理 token id；构建自己的程序时用上面这两个类做文本接口即可。CMake 用
 `find_package(rcdl)` 找到这个库（见 [INSTALL.md](INSTALL.md)）。
@@ -600,7 +603,15 @@ rcdl-cli -m qwen3.5-0.8b-w8 -i                                # 交互式多轮�
 rcdl-cli -m qwen3.5-0.8b-w8 -s "You are a poet." -p "写一首诗" -n 128 --temp 0.7 --top-p 0.9
 rcdl-cli -m qwen3.5-0.8b-w8 --raw -p "The capital of France is"   # 纯补全，不加对话模板
 rcdl-cli -m qwen3.5-0.8b-w8 -p "你好" --show-prompt --tokenize      # 只看渲染出的 prompt / token id（不加载模型）
+rcdl-cli -m qwen3.5-0.8b-w8 --image data/images/bus.jpg -p "描述这张图片。"  # 看图（Qwen3.5 的视觉编码器）
 ```
+
+`--image PATH`（可重复，放在 `-p` 之前）给视觉模型喂图：图像经 `VisionEncoder`
+（`include/rcdl/llm/vision.h`：smart_resize、PIL 同样的 bicubic 缩放、补丁/位置/旋转表、NPU 视觉编码器
+`.rnpu`，返回语言模型的图像行），再由 `Model::feedMixed` 与文本一起喂入。JPEG 用板子的硬件解码器
+（`rcdl::JpegDecoder`，需要构建时启用 MPP），PPM P6 始终可读。目前 `VisionEncoder` 实现的是
+Qwen3.5 的 ViT；LFM3-VL 与 PaddleOCR-VL 的多段编码器暂时仍只能用 Python 的 `rcdl.llm.vision`。
+仓库的 `data/images/` 有测试图（`bus.jpg`、`bird.jpg`、`zidane.jpg`、`doc_page.jpg` 等）。
 
 默认贪心（`--temp 0`）、关思考（`--think` 打开）；`-n/--predict -1` 生成到 EOS 或上下文满；
 `--top-k`、`--min-p`、`--repeat-penalty`、`--repeat-last-n`、`--presence-penalty`、
