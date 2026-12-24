@@ -27,10 +27,12 @@ The binding surface these tests assume
         .profile -> (decode_ms, preproc_ms, infer_ms, postproc_ms, frames)
 """
 
+import mmap
 import os
 import shutil
 import subprocess
 import sys
+import threading
 
 import numpy as np
 import pytest
@@ -234,6 +236,41 @@ def test_a_second_input_buffer_is_read_and_the_first_one_kept(rcdl, models):
         assert all((p == q).all() for p, q in zip(outputs(e), want[turn])), turn
         assert e.swap_input(0)
     assert fds[0] != fds[1]
+
+
+@pytest.mark.parametrize("models", [("yolov8n_rk3588.rknn", "yolov8n_rk3576.rknn"), ("yolov8n_rk3588.rnpu", "yolov8n_rk3576.rnpu")])
+def test_the_next_picture_written_during_a_run(rcdl, models):
+    """The pattern in the documentation of swap_input(): every run gives its own picture's result."""
+    model = bm.require_model(*models)
+    engine, ref = rcdl.Engine(model), rcdl.Engine(model)
+    size = ref._e.input_packed_bytes(0)
+    pictures = [np.random.default_rng(k).integers(0, 256, size, np.uint8) for k in range(3)]
+
+    def outputs(e):
+        return [e.output_raw(i) for i in range(e.num_outputs)]
+    want = []
+    for x in pictures:
+        ref._e.set_input(0, x)
+        ref.run()
+        want.append(outputs(ref))
+    fd = [engine.input_fd(0)]
+    if not engine.swap_input(0):
+        assert model.endswith("rk3576.rknn")
+        return
+    fd.append(engine.input_fd(0))
+    maps = [mmap.mmap(f, size) for f in fd]  # (the CPU in the place of other hardware)
+    used = 1
+    maps[used][:] = pictures[0].tobytes()
+    for n in range(60):
+        run = threading.Thread(target=engine.run)
+        run.start()
+        for _ in range(4):  # all the time the run takes, and at last the right one
+            maps[1 - used][:] = pictures[(n + 2) % 3].tobytes()
+        maps[1 - used][:] = pictures[(n + 1) % 3].tobytes()
+        run.join()
+        assert outputs(engine) == want[n % 3], n
+        assert engine.swap_input(0)
+        used = 1 - used
 
 
 def test_async_video_finds_the_bus_scene_in_every_frame(rcdl, stream):
@@ -542,6 +579,40 @@ while True:
     if d is None: break
     got[p.frame_index] = key(d)
 assert len(failed) == 1, failed
+assert sorted(list(got) + failed) == sorted(want), (sorted(got), failed)
+assert all(got[i] == want[i] for i in got), [i for i in got if got[i] != want[i]]
+print("fine")
+""")
+
+
+@BOTH
+@pytest.mark.parametrize("call", ["next", "try_next"])
+@pytest.mark.parametrize("workers, which", [(1, "three in a row"), (3, "three in a row"), (1, "the last")])  # (one: its last job is the last picture's)
+def test_several_failures_and_one_at_the_end(rcdl, stream, models, workers, call, which, tmp_path):
+    need(rcdl, "AsyncVideoDetectionPipeline")
+    with_failures(tmp_path, stream, models, f"""
+want = results(engine.video_detector(codec="h264", prepared=0))
+shim.arm(2, 0, ALL, ALL)
+engine.infer(np.zeros(engine.input_shape(0), np.uint8))
+jobs = shim.seen()   # of one picture
+last = {which == "the last"}
+p = engine.video_detector(codec="h264", workers={workers}, prepared=1)
+if last: shim.arm(2, 0, (len(want) - 1) * jobs, ALL)
+else: shim.arm(2, 0, 5 * jobs, 5 * jobs + 2)   # (a picture ends with its first failed job)
+feed(p)
+got, failed, end = {{}}, [], time.time() + 30
+while time.time() < end:
+    try:
+        d = p.{call}()
+    except Exception as e:
+        assert "worker failed" in str(e), e
+        failed.append(p.frame_index)
+        continue
+    if d is not None: got[p.frame_index] = key(d)
+    elif {call == "next"} or len(got) + len(failed) >= len(want): break   # (try_next(): None is "not yet" as well)
+    else: time.sleep(0.001)
+assert p.next() is None
+assert failed == [max(want)] if last else len(failed) == 3, failed
 assert sorted(list(got) + failed) == sorted(want), (sorted(got), failed)
 assert all(got[i] == want[i] for i in got), [i for i in got if got[i] != want[i]]
 print("fine")

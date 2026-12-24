@@ -603,15 +603,27 @@ class Engine:
     def swap_input(self, i: int) -> bool:
         """Change input ``i``'s device buffer for a second one, and back the next time.
 
-        The next picture can then be written (:meth:`set_input`, :meth:`input_fd`) while
-        another thread is in :meth:`run` with the other. False, and nothing changes, when the
-        model does not read this input in place or there is no memory for a second buffer,
-        and for an .rknn on the RK3576.
-        Not while :meth:`run` runs."""
+        The next picture can then be written while another thread is in :meth:`run` with the
+        other one. :meth:`set_input` and :meth:`input_fd` always mean the buffer the next
+        :meth:`run` reads, so take both fds beforehand, and during a run write only through the
+        one that is not in use::
+
+            fd = [engine.input_fd(0)]
+            engine.swap_input(0)
+            fd.append(engine.input_fd(0))   # in use now: fd[1]
+            # thread A: engine.run()        # thread B: hardware writes a picture into fd[0]
+            # both done:
+            engine.swap_input(0)            # the next run() reads fd[0]; fd[1] is free
+
+        Never :meth:`set_input` during :meth:`run`: it writes into the picture being read, and
+        the result is a mixture of two, without an error. Do not swap during a run either.
+        False, and nothing changes, when the model does not read this input in place or there is
+        no memory for a second buffer, and for an .rknn on the RK3576."""
         return self._e.swap_input(i)
 
     def input_fd(self, i: int) -> int:
-        """The dma-buf of input ``i`` that the next :meth:`run` reads, -1 if it has none."""
+        """The dma-buf of input ``i`` that the next :meth:`run` reads, or a run going on is
+        reading now; -1 if it has none. See :meth:`swap_input` for a second one."""
         return self._e.input_fd(i)
 
     def output_fd(self, i: int) -> int:

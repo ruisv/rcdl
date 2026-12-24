@@ -35,8 +35,25 @@ nothing inside the runtime. Outputs come back dequantized.
 | `.infer(inputs)` / `.run()` / `.output(i)` | run; `set_input` + `run` + `output` for the explicit form |
 | `.input_shape(i)` `.output_shape(i)` `.input_dtype(i)` `.output_quant(i)` | introspection |
 | `.input_fd(i)` `.output_fd(i)` | the dma-buf fds, for hardware hand-off |
-| `.swap_input(i)` | change input `i`'s buffer for a second one, and back the next time, so that the next picture can be written while `.run()` reads the other; `False` if the model does not read this input in place, there is no memory for it, or it is an `.rknn` on the RK3576. Not during `.run()` |
+| `.swap_input(i)` | change input `i`'s buffer for a second one, and back the next time, so that hardware can write the next picture while `.run()` reads the other ([how](#two-input-buffers)); `False` if the model does not read this input in place, there is no memory for it, or it is an `.rknn` on the RK3576. Not during `.run()` |
 | `.last_run_micros()` `.perf_detail()` `.sdk_version()` `.driver_version()` | diagnostics |
+
+<a id="two-input-buffers"></a>**Writing the next picture during a run.** `.set_input(i)` and
+`.input_fd(i)` always mean the buffer that the next `.run()` reads, and that a run going on is
+reading now. So take both fds beforehand, and during a run write only through the one that is not in
+use:
+
+```python
+fd = [engine.input_fd(0)]
+engine.swap_input(0)
+fd.append(engine.input_fd(0))    # in use now: fd[1]
+# thread A: engine.run()         # thread B: hardware (RGA, a camera) writes a picture into fd[0]
+# when both are done:
+engine.swap_input(0)             # the next run() reads fd[0], and fd[1] is free
+```
+
+Never call `.set_input()` during `.run()`: it writes into the picture being read, and the result is a
+mixture of two, without an error. The detection pipelines do all this by themselves.
 
 `float_inputs` names inputs whose tensor is a normalised **map** rather than
 image bytes — XFeat's InstanceNorm output is the case in this repo. Those are
@@ -422,8 +439,8 @@ While every NPU context is busy, one waiting frame is letterboxed ahead, into a
 second input buffer of the context that will probably be free first, so the NPU goes on
 without waiting for it. A frame that finds a free context, as from a live camera
 the NPU keeps up with, goes there directly. When the NPU does not keep up, frames queue
-and results come a little later than without (measured: 147 ms instead of 143, with 20%
-more frames than it could take). `prepared=0` turns this off and saves those buffers
+and results come a little later than without (measured with 3 workers: 147 ms instead
+of 143, with 20% more frames than they could take). `prepared=0` turns this off and saves those buffers
 (1.2 MB for each context at 640×640). An `.rknn` on the RK3576 always runs without.
 
 A raw elementary stream carries no timestamps, so `.pts_us` is 0 on one —

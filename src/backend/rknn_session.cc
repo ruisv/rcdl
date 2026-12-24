@@ -152,6 +152,8 @@ struct RknnSession::Impl {
       rknn_tensor_mem* mem = rkdl::rknn_create_mem(ctx, static_cast<std::uint32_t>(bytes));
       RCDL_REQUIRE(mem != nullptr, "rknn_create_mem (input) failed");
       mems.push_back(mem);
+      // New memory was zeroed through the CPU's cache: written out now, not over RGA's first picture.
+      RCDL_CHECK(rkdl::rknn_mem_sync(ctx, mem, RKNN_MEMORY_SYNC_TO_DEVICE));
       RCDL_CHECK(rkdl::rknn_set_io_mem(ctx, mem, &io_attr));
       inputs.push_back({io_attr, mem, nullptr});
       t.virt = mem->virt_addr;
@@ -219,11 +221,12 @@ bool RknnSession::swapInput(int i, EngineTensor& t) {
   if (in.other == nullptr) {
     rknn_tensor_mem* mem = rkdl::rknn_create_mem(impl_->ctx, in.now->size);
     if (mem == nullptr) return false;
-    impl_->mems.push_back(mem);  // (freed with the others, also when it cannot be bound)
-    // New memory was zeroed through the CPU's cache: written out now, not over RGA's first picture.
-    RCDL_CHECK(rkdl::rknn_mem_sync(impl_->ctx, mem, RKNN_MEMORY_SYNC_TO_DEVICE));
+    impl_->mems.push_back(mem);
+    RCDL_CHECK(rkdl::rknn_mem_sync(impl_->ctx, mem, RKNN_MEMORY_SYNC_TO_DEVICE));  // (as the first)
     if (rkdl::rknn_set_io_mem(impl_->ctx, mem, &in.attr) != 0) {
       RCDL_CHECK(rkdl::rknn_set_io_mem(impl_->ctx, in.now, &in.attr));
+      impl_->mems.pop_back();  // (only now: nothing refers to it any more)
+      rkdl::rknn_destroy_mem(impl_->ctx, mem);
       return false;
     }
     in.other = mem;
