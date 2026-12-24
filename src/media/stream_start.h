@@ -2,6 +2,7 @@
 // be expected at all, and whether an AV1 stream is of a kind it refuses. Internal; no MPP.
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -248,11 +249,11 @@ inline int picturesKept(VideoCodec codec, const std::uint8_t* p, std::size_t siz
       if (b.get(1) != 0) {  // scaling lists
         for (int i = 0; i < (chroma == 3 ? 12 : 8); ++i) {
           if (b.get(1) == 0) continue;
-          int last = 8, next = 8;
+          std::uint32_t last = 8, next = 8;
           for (int j = 0; j < (i < 6 ? 16 : 64) && b.ok; ++j) {
             if (next != 0) {
               const std::uint32_t k = b.golomb();
-              next = (last + int((k & 1) != 0 ? k / 2 + 1 : 0u - k / 2) + 256) & 255;
+              next = (last + ((k & 1) != 0 ? k / 2 + 1 : 0u - k / 2)) & 255;
             }
             last = next == 0 ? last : next;
           }
@@ -296,6 +297,19 @@ inline int picturesKept(VideoCodec codec, const std::uint8_t* p, std::size_t siz
     }
   }
   return b.ok && kept <= 16 ? int(kept) : 0;
+}
+
+/// The most of them that the level tables of H.264 (A.3.1) and H.265 (A.4.1) allow a picture of this size
+/// at the highest level, 6.2: 16 up to 4096x2176, fewer beyond. Streams declare more, but hardly keep them.
+inline int mostKept(VideoCodec codec, int width, int height) {
+  const long long pixels = 1LL * width * height;
+  if (pixels <= 0) return 16;
+  if (codec == VideoCodec::H264) {
+    const long long most = 696320 / std::max(1LL, 1LL * ((width + 15) / 16) * ((height + 15) / 16));
+    return int(std::min(16LL, std::max(1LL, most)));
+  }
+  constexpr long long kLargest = 35651584;
+  return pixels <= kLargest / 4 ? 16 : pixels <= kLargest / 2 ? 12 : pixels <= kLargest / 4 * 3 ? 8 : 6;
 }
 
 /// Why the VPU cannot decode the stream whose key picture starts here although software can.

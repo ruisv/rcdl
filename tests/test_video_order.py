@@ -843,12 +843,9 @@ def test_flush_waits_while_the_buffers_are_made(tmp_path):
     assert out[0] == "6" and out[2] == "True"
 
 
-@pytest.mark.parametrize("codec, kind", [("h264", "p"), ("h265", "p"), ("h264", "b"), ("h265", "b"), ("h264", "16-refs")])
-def test_the_pool_grows_for_a_feeder_that_only_waits(tmp_path, codec, kind):
-    """Fed by one thread and drained by another, as in the detection pipeline, from a VPU that takes 8 ms a
-    picture: every feed() waits, and hardly one in vain. With B-pictures the pool once stayed too small. It
-    grows in one step to what the stream says it keeps, one to decode into and the four a caller may hold."""
-    code = """
+# Fed by one thread and drained by another. Prints how many frame buffers of the picture's size there are with the
+# first picture and with the last.
+POOL = """
 import threading
 d = rcdl.VideoDecoder(codec=CODEC); slow(); sizes = []; done = threading.Event()
 def drain():
@@ -864,11 +861,38 @@ for a in aus:
     while not d.feed(a, timeout_ms=20): pass
 done.set(); t.join()
 print(sizes[0], sizes[-1])
-""".replace("CODEC", repr(codec))
-    out, err = shimmed(tmp_path, "vpu:8", code, {"p": 0, "b": "3:b-adapt=0", "16-refs": "3:b-adapt=0:ref=16:level=51"}[kind], 90, codec)
+"""
+
+
+@pytest.mark.parametrize("codec, kind", [("h264", "p"), ("h265", "p"), ("h264", "b"), ("h265", "b"), ("h264", "16-refs"),
+                                         ("h264", "interlaced")])
+def test_the_pool_grows_for_a_feeder_that_only_waits(tmp_path, codec, kind):
+    """As in the detection pipeline, from a VPU that takes 8 ms a picture: every feed() waits, and hardly one
+    in vain. With B-pictures the pool once stayed too small. It grows to what the stream says it keeps, one
+    to decode into and the four a caller may hold."""
+    kinds = {"p": 0, "b": "3:b-adapt=0", "16-refs": "3:b-adapt=0:ref=16:level=51", "interlaced": "0:tff=1"}
+    out, err = shimmed(tmp_path, "vpu:8", POOL.replace("CODEC", repr(codec)), kinds[kind], 90, codec)
     first, last = map(int, out)
-    more = {"p": (0, 0), "b": (2, 6), "16-refs": (21 - first, 23 - first)}[kind]
+    more = {"p": (0, 0), "b": (2, 6), "16-refs": (21 - first, 23 - first), "interlaced": (0, 4)}[kind]
     assert more[0] <= last - first <= more[1], (out, err[-600:])
+
+
+def test_a_vpu_that_others_hold_does_not_fill_the_memory(tmp_path):
+    """The stream declares 16 reference pictures and has a key picture every other one. While another program
+    holds the VPU for half a second the input is full, but not every buffer is taken: two more are enough."""
+    out, err = shimmed(tmp_path, "job12:500", POOL.replace("CODEC", "'h264'"), "0:ref=16:level=51:keyint=2:min-keyint=1:scenecut=0", 60)
+    first, last = map(int, out)
+    assert last - first <= 2, (out, err[-600:])
+
+
+def test_what_a_stream_declares_holds_for_its_first_size_only(tmp_path):
+    """16 reference pictures at first, then a bigger size with B-pictures that keeps four."""
+    big = tmp_path / "big.h264"
+    big.write_bytes(run("-f", "lavfi", "-i", "testsrc2=s=640x384:r=25", "-frames:v", "90", "-pix_fmt", "yuv420p", "-c:v", "libx264",
+                        "-x264-params", "bframes=3:b-adapt=0:ref=3:sliced-threads=0:aud=1", "-f", "h264", "-") if FFMPEG else b"")
+    more = f"es = open({str(big)!r}, 'rb').read(); aus += [A + a for a in es.split(A)[1:]]\n"
+    out, err = shimmed(tmp_path, "vpu:8", more + POOL.replace("CODEC", "'h264'"), "3:b-adapt=0:ref=16:level=51", 60)
+    assert int(out[1]) <= 13, (out, err[-600:])
 
 
 @pytest.mark.parametrize("slow, receives", [("vpu:400", False), ("job5:4000", True)])

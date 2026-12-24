@@ -112,6 +112,9 @@ constexpr std::uint64_t kShortWithin = 64;
 constexpr int kGrowBy = 2;
 // How many more it gets at most for waits that were not in vain: more make nothing faster.
 constexpr int kMostForWaits = 4;
+// And how many such waits are looked into: each costs up to three questions to MPP, and a stream
+// that never needs a buffer would have them asked as long as it runs.
+constexpr int kMostLooks = 64;
 // The most a stream can ask for: 16 pictures for reference and reordering (H.264 keeps both in
 // one store), the current one and two more in the hardware's queue, four at the deinterlacer,
 // and three that MPP wants to see free before it goes on with that.
@@ -324,6 +327,9 @@ struct VideoDecoder::Impl {
   std::atomic<int> first_slots_{0};               // and what it was at first
   std::atomic<int> kept_{0};                      // how many pictures the stream may keep, if it says so
   std::atomic<std::uint32_t> sizes_{0};           // how often MPP has told a size since the stream began
+  std::atomic<int> looks_{kMostLooks};            // see kMostLooks
+  std::atomic<int> interlaced_{-1};               // is the last picture? -1: there was none yet
+  int owed_ = 0;                                  // buffers still to be added, see payOne()
   Silence starved_;                               // since when it has had no free buffer and given no picture
   bool grown_ = false;                            // and the pool has grown since the last picture
 
@@ -632,8 +638,13 @@ struct VideoDecoder::Impl {
     if (!queued && ret == MPP_ERR_BUFFER_FULL && timeout_ms >= kLongFeedMs)
       short_ = keepsMoreThan(1);  // (one may be at work)
     else if (queued && !short_ && slots_ < std::max(first_slots_ + kMostForWaits, slotsWanted()) &&
-             Clock::now() - began >= std::chrono::milliseconds(kLongFeedMs) && keepsMoreThan(2) && ordersPictures())
-      short_ = true;  // (one at work and one for reference: that is every stream)
+             Clock::now() - began >= std::chrono::milliseconds(kLongFeedMs) && noFreeBuffer() && looks_ > 0) {
+      --looks_;
+      // One at work and one for reference: that is every stream. An interlaced H.264 picture may be two
+      // jobs, one for each field, so nothing can be told from their number; and with the deinterlacer
+      // at work it is faster with more buffers. There the wait alone is enough.
+      short_ = keepsMoreThan(2) && ((cfg.codec == VideoCodec::H264 && interlaced_ > 0) || ordersPictures());
+    }
     refused_ = !queued;
     if (!queued) asked_ = Clock::now();
     if (!queued && ret != MPP_ERR_BUFFER_FULL) mpp::check(ret, "decode_put_packet");
@@ -648,9 +659,9 @@ struct VideoDecoder::Impl {
 
   // For the thread that feeds: does a decoded picture wait in MPP for its turn? Then more jobs are
   // done than pictures put out. (A size counts as one put out. A difference of more than 16 is
-  // something else: fields, or damage.)
+  // something else: damage.)
   bool ordersPictures() noexcept {
-    if (cfg.codec != VideoCodec::H264 && cfg.codec != VideoCodec::H265) return false;
+    if ((cfg.codec != VideoCodec::H264 && cfg.codec != VideoCodec::H265) || interlaced_ < 0) return false;
     const auto wait = static_cast<std::int32_t>(jobsDone() + sizes_ - putOut());
     return wait >= 1 && wait <= 16;
   }
@@ -901,6 +912,13 @@ struct VideoDecoder::Impl {
       same_geometry = info_ready && width == w && height == h && hor_stride == hs &&
                       ver_stride == vs;
     }
+    // What the stream said it keeps was said of its first size. (The new header went by long ago, and
+    // looking for it in everything that is fed is not worth it: the pool then grows in steps of two.)
+    if (sizes_ > 1 && !same_geometry) {
+      kept_ = 0;
+      looks_ = kMostLooks;
+    }
+    kept_ = std::min<int>(kept_, detail::mostKept(cfg.codec, w, h));
     // Reuse the existing pool when the geometry has not actually changed —
     // MPP re-raises an info change after every reset(), i.e. after every seek.
     // The `slot_bytes`/`count` test only means anything for a pool WE sized, so
@@ -920,6 +938,7 @@ struct VideoDecoder::Impl {
     // caller may still be holding frames backed by them, and MPP pictures it
     // refers to — so the whole pool is retired; releaseRetired() frees it.
     setExternalGroup(nullptr);
+    owed_ = 0;
     if (pool_) retired_.push_back(std::move(pool_));
 
     bool ext = false;
@@ -958,7 +977,8 @@ struct VideoDecoder::Impl {
   // A stream with 16 reference pictures, or one whose pictures wait for their place in display
   // order, can therefore take every buffer of the pool and come to a stand. So the pool grows:
   // when no picture has come and MPP has had no free buffer for a while, although the caller
-  // holds no more frames than it said it would, two more are committed, which wakes MPP up.
+  // holds no more frames than it said it would, two more are committed, which wakes MPP up. If not
+  // one is free, all that the stream says it keeps will be needed: the rest follows, see payOne().
   // A stream that needs more has them after its first pictures, and keeps them. No stream needs
   // more than kStreamMost beside the caller's; if that is not enough either, or there is no
   // memory, it is an error, not a wait without end.
@@ -997,7 +1017,15 @@ struct VideoDecoder::Impl {
     if (now - *starved_.since < patience) return true;
     starved_.since.reset();
     grown_ = true;
-    addSlots(most);
+    owed_ = std::max(kGrowBy, unused <= 0 ? slotsWanted() - pool_->count : 0);
+    owed_ = std::min(owed_, most - pool_->count);
+    for (int i = 0; i < kGrowBy && owed_ > 0; ++i) {
+      std::string why;
+      if (payOne(&why) || i > 0) continue;  // (one more may do; if not, the next call says so)
+      throw Error(-1, "VideoDecoder: the stream needs more than " + std::to_string(pool_->count) +
+                  " frame buffers of " + std::to_string(pool_->slot_bytes) +
+                  " bytes, and there is no other: " + why);
+    }
     return true;
   }
 
@@ -1032,25 +1060,22 @@ struct VideoDecoder::Impl {
   // As many buffers as the stream keeps pictures, one to decode into and the caller's; 0 if the stream does not say.
   int slotsWanted() const { return kept_ > 0 ? kept_ + 1 + std::max(1, cfg.extra_buffers) : 0; }
 
-  // Two more, or all that the stream wants at once: finding that out in steps of two takes a second.
-  void addSlots(int most) {
-    const int more = std::max(kGrowBy, slotsWanted() - pool_->count);
-    for (int i = 0; i < more && pool_->count < most; ++i) {
-      bool ok = false;
-      std::string why = "MPP refused it";
-      try {
-        ok = commitSlot(*pool_);
-      } catch (const std::exception& e) {
-        why = e.what();
-      }
-      if (!ok && i > 0) break;  // (one more may do; if not, the next call says so)
-      if (!ok) {
-        throw Error(-1, "VideoDecoder: the stream needs more than " + std::to_string(pool_->count) +
-                    " frame buffers of " + std::to_string(pool_->slot_bytes) +
-                    " bytes, and there is no other: " + why);
-      }
+  // Adds one of the buffers that are still to come. Many big ones together take longer to make than
+  // a picture to decode, so receive() makes one at a time and hands out the pictures in between.
+  bool payOne(std::string* why = nullptr) {
+    if (owed_ <= 0 || !pool_ || !pool_->external) return false;
+    --owed_;
+    bool ok = false;
+    std::string error = "MPP refused it";
+    try {
+      ok = commitSlot(*pool_);
+    } catch (const std::exception& e) {
+      error = e.what();
     }
+    if (!ok) owed_ = 0;  // (only slower without them, or growPool() says so)
+    if (!ok && why != nullptr) *why = error;
     slots_ = pool_->count;
+    return ok;
   }
 
   // Pictures come, but the decoder keeps running out of buffers: feed() waited, in vain or not, because
@@ -1060,7 +1085,7 @@ struct VideoDecoder::Impl {
   // pool stays as it is; so it does when the decoder is simply busy, for then it takes its next
   // input in that time. Called with every picture, before the caller has it.
   void shortOfBuffers() {
-    if (!short_.exchange(false) || !pool_ || !pool_->external) return;
+    if (!short_.exchange(false) || !pool_ || !pool_->external || owed_ > 0) return;
     const std::uint64_t now = frames;  // (written by this thread only)
     if (short_times_ == 0 || now - short_since_ > kShortWithin) {
       short_times_ = 0;
@@ -1069,11 +1094,7 @@ struct VideoDecoder::Impl {
     if (++short_times_ < kShortTimes) return;
     short_times_ = 0;
     const int most = std::min(kStreamMost + std::max(1, cfg.extra_buffers), kMaxSlots);
-    try {
-      addSlots(most);
-    } catch (const Error&) {
-      // Only slower without it.
-    }
+    owed_ = std::min(std::max(kGrowBy, slotsWanted() - pool_->count), most - pool_->count);
   }
 
   static bool commitSlot(FramePool& pool) {
@@ -1227,6 +1248,8 @@ struct VideoDecoder::Impl {
           none_at_ = putOut();
           taken_ = 0;
         }
+        if (eos_asked_) owed_ = 0;  // (what is left to come is little)
+        payOne();
         const bool growing = growPool();
         bool waits = false;
         const bool ended = endedInSilence(growing, &waits);
@@ -1286,7 +1309,9 @@ struct VideoDecoder::Impl {
         continue;
       }
 
+      interlaced_ = (mpp_frame_get_mode(frame) & (MPP_FRAME_FLAG_PAIRED_FIELD | MPP_FRAME_FLAG_FIELD_ORDER_MASK)) != 0;
       shortOfBuffers();
+      payOne();
       ImageView view = mpp::viewOfFrame(frame);
       // What the stream did not say about its YUV: the configuration's, then JFIF's for MJPEG.
       if (view.yuv_range == YuvRange::kAuto) view.yuv_range = cfg.yuv.range;
@@ -1386,6 +1411,9 @@ void VideoDecoder::reset() {
   impl_->short_ = false;
   impl_->sizes_ = 0;
   impl_->kept_ = 0;
+  impl_->looks_ = kMostLooks;
+  impl_->interlaced_ = -1;
+  impl_->owed_ = 0;
   impl_->short_times_ = 0;
   impl_->recount_ = true;
   impl_->key_fed_ = false;
