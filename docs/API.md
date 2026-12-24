@@ -34,7 +34,7 @@ nothing inside the runtime. Outputs come back dequantized.
 | `.dup(core)` | a second context sharing the weights, optionally on another core |
 | `.infer(inputs)` / `.run()` / `.output(i)` | run; `set_input` + `run` + `output` for the explicit form |
 | `.input_shape(i)` `.output_shape(i)` `.input_dtype(i)` `.output_quant(i)` | introspection |
-| `.input_fd(i)` `.output_fd(i)` | the dma-buf fds, for hardware hand-off |
+| `.input_fd(i)` `.output_fd(i)` | the dma-buf fds, for hardware hand-off. Not for the CPU: the NPU driver's buffers accept `DMA_BUF_IOCTL_SYNC` and do nothing; use `.set_input()` and `.output()` |
 | `.swap_input(i)` | change input `i`'s buffer for a second one, and back the next time, so that hardware can write the next picture while `.run()` reads the other ([how](#two-input-buffers)); `False` if the model does not read this input in place, there is no memory for it, or it is an `.rknn` on the RK3576. Not during `.run()` |
 | `.last_run_micros()` `.perf_detail()` `.sdk_version()` `.driver_version()` | diagnostics |
 
@@ -100,6 +100,15 @@ that post-processing inverts. See `docs/RGA.md` for the constraints that decide
 the fallback and for how the two backends differ.
 
 ---
+
+### Buffers you share with hardware
+
+`DmaBuf.alloc(size, heap)` is memory the NPU, RGA and the VPU can use directly
+(`.fd`). `.write(data, offset)` and `.read(n, offset)` keep the CPU's cache
+right. If you map `.fd` yourself (`mmap`), or work on a decoded frame's, put
+every CPU access between `sync_start()` and `sync_end()` (for an fd of your own,
+`DMA_BUF_IOCTL_SYNC`): a write that was not ended can be lost when hardware
+reads the buffer, and also when a device only lets go of it.
 
 ## Detection
 

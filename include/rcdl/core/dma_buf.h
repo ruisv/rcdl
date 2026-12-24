@@ -25,8 +25,11 @@ namespace rcdl {
 /// NPU needs none of this; one the CPU touches between hardware stages does.
 /// Cache maintenance on a bare dma-buf fd, for code that holds an ImageView (a
 /// non-owning descriptor) rather than the DmaBuf itself — the RGA and media
-/// layers, which are handed buffers allocated elsewhere (the RKNN runtime, MPP).
+/// layers, which are handed buffers allocated elsewhere (a camera, MPP).
 /// Both are no-ops for fd < 0, so a host-only buffer needs no special case.
+/// They do nothing either, and report no error, for a buffer the NPU driver allocated
+/// (Engine::inputFd() / outputFd(), npu::Buffer::exportFd()): that driver's dma-bufs ignore
+/// DMA_BUF_IOCTL_SYNC. The Engine syncs its own inputs and outputs around a run.
 void dmaBufSyncStart(int fd, bool read = true, bool write = true);
 void dmaBufSyncEnd(int fd, bool read = true, bool write = true);
 

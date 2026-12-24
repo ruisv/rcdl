@@ -5,6 +5,8 @@
 
 #include "rcdl/core/status.h"
 
+#include "../preproc/cpu_view.h"
+
 // The rest of tracks/reid.h is header-only maths; this file exists for the one
 // piece that touches pixels. It is the same bilinear sampler and the same
 // pixel-center convention as the CPU letterbox in preproc/letterbox_cpu, minus
@@ -90,6 +92,7 @@ void reidPreprocess(const ImageView& src, float bx1, float by1, float bx2, float
                "reidPreprocess: the source image has no CPU mapping");
   RCDL_REQUIRE(src.format == PixelFormat::BGR888 || src.format == PixelFormat::RGB888,
                "reidPreprocess: the source must be BGR888 or RGB888");
+  const detail::CpuView cpu(src, /*write=*/false);
   reidPreprocessImpl(src.bytePtr(), src.width, src.height,
                      static_cast<int>(src.rowBytes()),
                      /*swap_rb=*/src.format == PixelFormat::BGR888, bx1, by1, bx2, by2,

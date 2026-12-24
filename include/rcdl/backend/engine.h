@@ -149,7 +149,9 @@ class Engine {
   /// inputWidthStride). For hardware producers (RGA) and hand-rolled preproc.
   void* inputData(int i);
   /// The dma-buf fd backing input[i] — hand it to RGA / MPP to write the tensor
-  /// directly. -1 if the runtime did not expose one.
+  /// directly. -1 if the runtime did not expose one. For hardware only: DMA_BUF_IOCTL_SYNC does
+  /// nothing on it (see dmaBufSyncStart()), so the CPU must not read, or change a part of, what
+  /// other hardware wrote there.
   int inputFd(int i) const;
   /// Change input[i]'s device buffer for a second one, and back the next time: the next
   /// picture can be written while infer() reads the other. inputData() and inputFd() tell the
@@ -170,6 +172,8 @@ class Engine {
   const void* outputData(int i) const;
   std::size_t outputBytes(int i) const;         ///< allocated (with stride)
   std::size_t outputPackedBytes(int i) const;   ///< n_elems * element size
+  /// The dma-buf fd backing output[i], for other hardware to read after infer(); -1 when there is
+  /// none (.rnpu). The CPU reads outputData(): DMA_BUF_IOCTL_SYNC does nothing on this fd.
   int outputFd(int i) const;
   /// Dequantize / convert output[i] into float32 (n_elems values).
   void outputAsFloat(int i, float* dst, std::size_t n_floats) const;

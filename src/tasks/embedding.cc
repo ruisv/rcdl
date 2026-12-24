@@ -12,6 +12,8 @@
 #include "rcdl/core/status.h"
 #include "rcdl/preproc/rga.h"
 
+#include "../preproc/cpu_view.h"
+
 namespace rcdl {
 
 namespace {
@@ -89,6 +91,7 @@ void cropResizeInto(const ImageView& dst, const ImageView& src, int x, int y, in
                 " needs either a dma-buf fd with RGA available or a CPU-mapped packed "
                 "format; convert a planar YUV host frame first")
                    .c_str());
+  const detail::CpuView cpu(src, /*write=*/false);  // (`sub` has no fd to synchronise)
   ImageView sub = src;
   sub.fd = -1;  // the fd addresses the WHOLE buffer; the offset lives in `data`
   sub.data = src.bytePtr() + static_cast<std::size_t>(y) * src.rowBytes() +

@@ -356,8 +356,14 @@ classes, which throw when constructed (`mediaIoAvailable()`).
   the whole point.
 
 `DmaBuf::syncStart/syncEnd` and the free `dmaBufSyncStart/End(fd, ...)` do it.
-The RKNN runtime flushes its own I/O tensors around `rknn_run`, and the preproc
-wrappers leave fd-backed buffers alone for exactly this reason.
+Put **every** CPU write between `syncStart(false, true)` and `syncEnd(false, true)`,
+also when no hardware reads the buffer next: the kernel drops cached lines when a
+device lets go of the buffer (an RGA job ends, a decoder or encoder closes) and
+when the CPU starts a read, and a write that was not ended can be lost there. It
+shows now and then, when the thread has moved to another CPU cluster.
+
+The Engine does this for its own inputs and outputs. The CPU paths of the preproc
+functions do it for the views they are given; the RGA paths leave the cache alone.
 
 ---
 

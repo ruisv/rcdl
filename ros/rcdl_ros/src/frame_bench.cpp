@@ -42,7 +42,9 @@ struct Pub : rclcpp::Node {
     view_.format = rcdl::PixelFormat::BGR888;
     for (int i = 0; i < 8; ++i) {  // a camera's ring of buffers
       pool_.push_back(std::make_shared<rcdl::DmaBuf>(rcdl::DmaBuf::alloc(std::size_t(w) * h * 3)));
+      pool_.back()->syncStart(false, true);
       std::memset(pool_.back()->data(), 100 + i, pool_.back()->size());
+      pool_.back()->syncEnd(false, true);
     }
     timer_ = create_wall_timer(std::chrono::duration<double>(1.0 / hz), [this] { tick(); });
   }

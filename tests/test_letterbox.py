@@ -23,6 +23,7 @@ compiled module, and the RGA ones skip when the board has no RGA.
     PYTHONPATH=build:python pytest -s tests/test_letterbox.py
 """
 
+import os
 import pathlib
 import subprocess
 import sys
@@ -277,6 +278,21 @@ def test_rga_into_a_new_buffer_for_every_job(rga):
         p = subprocess.run([str(exe), *args], capture_output=True, text=True, timeout=600)
         print("\n" + p.stdout)
         assert p.returncode == 0, p.stdout + p.stderr
+
+
+def test_the_cpu_and_rga_see_what_the_other_wrote(rga, request):
+    """The CPU paints the border next to a picture RGA has just written (the border's own blit is
+    made to fail), and the CPU path reads a picture hardware has just written into a buffer whose
+    old content is still cached, or one the CPU wrote without ending its access. With --model the
+    border is also checked on the NPU's input, with RCDL_STREAMS the decoder's frames as well."""
+    exe = pathlib.Path(__file__).resolve().parent.parent / "build" / "rga_cpu_cache"
+    if not exe.exists():
+        pytest.skip("build/rga_cpu_cache is not built")
+    stream = pathlib.Path(os.environ.get("RCDL_STREAMS", "")) / "h264_1080p.h264"
+    args = ["200", request.config.getoption("--model") or ""] + ([str(stream)] if stream.is_file() else [])
+    p = subprocess.run([str(exe), *args], capture_output=True, text=True, timeout=600)
+    print("\n" + p.stdout)
+    assert p.returncode == 0, p.stdout + p.stderr
 
 
 def test_a_forked_child_can_free_buffers_while_rga_runs(rga):

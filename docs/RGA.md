@@ -478,9 +478,16 @@ RGA reads and writes DRAM through an IOMMU without snooping the CPU caches.
 
 The RGA wrappers therefore do not touch caches for fd-backed views — the caller
 owns that, via `DmaBuf::syncStart()/syncEnd()` or the free functions
-`dmaBufSyncStart(fd, ...)` / `dmaBufSyncEnd(fd, ...)`. The one exception is the
-CPU fill fallback in §3, which flushes what it wrote before the blit that
-follows. The RKNN runtime flushes its own I/O tensors around `rknn_run`.
+`dmaBufSyncStart(fd, ...)` / `dmaBufSyncEnd(fd, ...)`. The CPU paths do it
+themselves, since with `Auto` a caller cannot know which side runs: they write
+the cache back, drop it, and only then read. While that runs, no other thread
+may write to the same buffer with the CPU. The Engine syncs its inputs and
+outputs around a run.
+
+The NPU driver's own buffers (`Engine::inputFd()`, `outputFd()`) accept
+`DMA_BUF_IOCTL_SYNC` and do nothing. When the CPU has to paint the border on
+such an input, it therefore does the whole picture instead of adding to RGA's.
+Do not read an input back with the CPU after RGA wrote it.
 
 ### 7.1 RGA never gets a host address
 

@@ -190,6 +190,7 @@ ImageView engineInputView(Engine& engine, int i, PixelFormat format) {
   ImageView v;
   v.data = engine.inputData(i);
   v.fd = engine.inputFd(i);  // -1 when the runtime did not export one; RGA then uses data
+  v.no_fd_sync = v.fd >= 0;
   v.width = width;
   v.height = height;
   // The runtime may pad rows (w_stride > width) so each row starts on the

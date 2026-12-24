@@ -998,14 +998,20 @@ NB_MODULE(rcdl_py, m) {
           "write",
           [](rcdl::DmaBuf& b, nb::bytes data, std::size_t offset) {
             if (offset + data.size() > b.size()) throw std::out_of_range("DmaBuf.write overflow");
+            // READ as well: the ends share cache lines with bytes hardware may have written.
+            b.syncStart(true, true);
             std::memcpy(static_cast<char*>(b.data()) + offset, data.c_str(), data.size());
+            b.syncEnd(true, true);
           },
           "data"_a, "offset"_a = 0)
       .def(
           "read",
           [](rcdl::DmaBuf& b, std::size_t n, std::size_t offset) {
             if (offset + n > b.size()) throw std::out_of_range("DmaBuf.read overflow");
-            return nb::bytes(static_cast<const char*>(b.data()) + offset, n);
+            b.syncStart(true, false);
+            nb::bytes out(static_cast<const char*>(b.data()) + offset, n);
+            b.syncEnd(true, false);
+            return out;
           },
           "n"_a, "offset"_a = 0);
 

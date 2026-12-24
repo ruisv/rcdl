@@ -349,6 +349,10 @@ if(RCDL_BUILD_EXAMPLES)
   rcdl_example(rga_host_dst)  # RGA into host memory while the neighbouring bytes are written
   rcdl_example(rga_host_src)  # RGA from host memory against the same picture in a dma-buf
   rcdl_example(rga_fresh_dst)  # a new destination dma-buf for every RGA job, the last one freed
+  if(RCDL_HAVE_RGA AND RCDL_HAVE_MPP)
+    rcdl_example(rga_cpu_cache)  # the CPU and RGA one after the other on the same dma-buf
+    target_link_libraries(rga_cpu_cache PRIVATE rcdl_npu ${CMAKE_DL_LIBS})
+  endif()
   rcdl_example(det_demo)
   rcdl_example(video_decode)
   rcdl_example(video_roundtrip)

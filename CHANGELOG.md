@@ -6,7 +6,7 @@ RCDL 的所有重要变更都记录在这里。格式遵循 [Keep a Changelog](h
 
 ## [Unreleased]
 
-**C++ 程序需要重新编译**：`VideoDecConfig` 和 `AsyncConfig` 增加了字段。Python 程序不用改。
+**C++ 程序需要重新编译**：`VideoDecConfig`、`AsyncConfig` 和 `ImageView` 增加了字段。Python 程序不用改。
 
 ### 新增
 - **VPU 解不了的码流改由 CPU 解码。**RK3588 上宽或高小于 64 的 VP9、宽或高不超过 64 的 AV1（以前这样的小画面会解错而不报错）、宽超过 1920 或超过 8160 个 16×16 块的 VP8，RK3576 上的全部 VP8，以及两种芯片上的单色 AV1（8 / 10 bit），`VideoDecoder` 和 `MediaReader` 现在用 FFmpeg 的 libavcodec 解。得到的仍是 dma-buf 里的 NV12（10 bit 时是 VPU 的打包格式），RGA、NPU、编码器照常直接用；顺序、时间戳、`reset()`、`flush()` 和丢帧计数都一样。在第一个关键帧时决定，stderr 上提示一行并说明原因，`uses_software`（C++：`usesSoftware()`）可查；`software_fallback=False` 禁止，这时明确报错，没有 FFmpeg 的构建也报错。占一个 CPU 核：RK3588 上 3840×2160 的 VP8 每秒约 43 帧，1080p 单色 AV1 约 100 帧（10 bit 为 77 帧）。VPU 能解的码流走原来的路径。
@@ -18,6 +18,7 @@ RCDL 的所有重要变更都记录在这里。格式遵循 [Keep a Changelog](h
 - **新选项 `fast_first_frame`（C++ 与 Python）。**H.264 的关键帧是否不等后面的帧就输出。`VideoDecoder` 对 H.264 默认打开；`MediaReader` 读文件时关闭，读直播源时打开。H.265 默认关闭，不增加延迟。
 
 ### 修复
+- **CPU 和 RGA 先后处理同一块 dma-buf 时，CPU 可能用到缓存里的旧像素。**三种情况：用 `Auto` 而 RGA 做不了、改由 CPU 缩放时，源图如果是硬件刚写好的，CPU 直接就读（分类、特征和 ReID 的裁剪也一样）；提示式分割的图片改由 CPU 缩放时，刚写好的像素可能又被丢掉；letterbox 的灰边不能由 RGA 画、改由 CPU 补时，灰边与画面共用的缓存行没有先更新。现在 CPU 读之前先把缓存写回、再丢弃，自己写过而没有调用 `syncEnd()` 的内容不会丢；NPU 的输入缓冲没有办法从外部同步，这时整张图都由 CPU 做。普通内存里的图不受影响，还没有 CPU 地址的解码帧（直接交给检测、分类等调用的）也一直是对的；受影响的是同时带着 fd 和 CPU 地址的图，例如 `Image::view()`，或读过像素的解码帧。默认设置下会直接碰到的只有 C++ 的 `reidPreprocess(ImageView)`（总在 CPU 上做）和 `rgaFill()` 的边缘（RGA 不能填色时由 CPU 填，这在 `system` 堆的缓冲上很常见）；其余几种只在 RGA 做不了、出错，或你指定用 CPU 时才会出现。Python 的 `DmaBuf.write()` 和 `read()` 以前要自己调用 `sync_start()` / `sync_end()`，文档没有写，现在它们自己做。
 - **视频检测流水线：某一帧在 NPU 上出错后，后面每一帧的 `pts_us` 和 `frame_index` 都错位一帧。**`next()` / `try_next()` 抛出异常时没有取走这一帧的时间戳和帧号，接着往下读的程序会把检测框对到前一帧上。现在一并取走，抛出异常后 `frame_index` 就是出错的那一帧。
 - **Python 的 `Engine` 没有文档里写的 `input_fd()` 和 `output_fd()`。**现在有了。
 - **RCDL 自带的 NPU 运行时：销毁 `Engine` 时，它的输入缓冲可能在 RGA 还留着旧地址翻译时就被释放。**0.9.0 的修复只在关闭文件描述符时避开 RGA，缓冲其实要到模型销毁才释放，已经晚了一步；同一进程里别的流水线正在用 RGA 时，它的下一个任务就可能访问已释放的内存。现在模型也在避开 RGA 的期间销毁。librknnrt 不受影响。

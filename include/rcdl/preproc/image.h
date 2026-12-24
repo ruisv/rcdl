@@ -78,6 +78,10 @@ struct ImageView {
   /// YuvRange / YuvMatrix kAuto (the default) uses these; see resolveYuv().
   YuvRange yuv_range = YuvRange::kAuto;
   YuvMatrix yuv_matrix = YuvMatrix::kAuto;
+  /// DMA_BUF_IOCTL_SYNC does nothing on this fd, and reports success: the NPU driver's own
+  /// buffers, set by engineInputView(). The CPU then never writes next to what other hardware
+  /// wrote there; an operation that falls back to it does the whole picture.
+  bool no_fd_sync = false;
 
   int effWStride() const noexcept { return wstride > 0 ? wstride : width; }
   int effHStride() const noexcept { return hstride > 0 ? hstride : height; }

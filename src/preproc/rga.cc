@@ -20,6 +20,7 @@
 #include "rcdl/preproc/letterbox_cpu.h"
 #include "../core/rga_gate.h"
 #include "../core/soc.h"
+#include "cpu_view.h"
 
 #if RCDL_HAVE_RGA
 // im2d's public headers define imcheck()/wrapbuffer_*()/imStrError() as
@@ -851,9 +852,12 @@ void fillRect(rga_buffer_t d, const im_rect& rect, std::uint32_t abgr, const Ima
   CpuFillView cpu(dst);
   // The CPU writes; flush those lines to DRAM before RGA reads or writes the
   // same buffer, or the blit that follows could be overwritten at the seam.
-  dmaBufSyncStart(dst.fd, false, true);
-  fillRectCpuColor(cpu.get(), rect, abgr);
+  // READ as well: the rectangle shares cache lines with pixels hardware may have written. What the
+  // caller wrote with the CPU and did not end goes to memory first: READ drops it.
   dmaBufSyncEnd(dst.fd, false, true);
+  dmaBufSyncStart(dst.fd, true, true);
+  fillRectCpuColor(cpu.get(), rect, abgr);
+  dmaBufSyncEnd(dst.fd, true, true);
 }
 
 // Same, for the letterbox border: one grey level with neutral chroma. The
@@ -862,9 +866,11 @@ void fillRect(rga_buffer_t d, const im_rect& rect, std::uint32_t abgr, const Ima
 void fillRectGrey(rga_buffer_t d, const im_rect& rect, std::uint8_t value, const ImageView& dst) {
   if (tryHwFill(d, rect, greyAbgr(value), dst)) return;
   CpuFillView cpu(dst);
-  dmaBufSyncStart(dst.fd, false, true);
+  // READ as well: the border shares cache lines with the picture RGA has just written. Nothing is
+  // written back first: what the cache may still hold here is older than that picture.
+  dmaBufSyncStart(dst.fd, true, true);
   fillRectCpu(cpu.get(), rect.x, rect.y, rect.width, rect.height, value);
-  dmaBufSyncEnd(dst.fd, false, true);
+  dmaBufSyncEnd(dst.fd, true, true);
 }
 
 }  // namespace
@@ -1056,6 +1062,9 @@ LetterboxInfo rgaLetterbox(const ImageView& dst, const ImageView& src, std::uint
   //    same queue, in order. See the comment on greySource() for what the CPU
   //    fill measured before this replaced it.
   const bool hw_border = has_border && tryGreyBlit(out, im_rect{0, 0, dst.width, dst.height}, pad);
+  // The CPU would have to paint the border next to the picture, in cache lines the two share, and
+  // on this buffer nothing can bring those lines up to date first: the CPU does all of it.
+  if (has_border && !hw_border && out.no_fd_sync) return detail::letterboxOnCpu(dst, src, pad, yuv);
 
   // 2. Crop, scale and colour-convert into the centred rectangle in one pass,
   //    on top of the grey the step above laid down.
@@ -1295,7 +1304,9 @@ void drawRectsHw(const ImageView& dst, const RectSpec* rects, std::size_t count)
 void drawRectsCpu(const ImageView& dst, const RectSpec* rects, std::size_t count) {
   CpuFillView cpu(dst);
   // READ as well as write: a band edge shares its cache line with pixels the
-  // decoder wrote, so the line has to come in fresh before the CPU modifies it.
+  // decoder wrote, so the line has to come in fresh before the CPU modifies it; and what the
+  // caller wrote with the CPU and did not end goes to memory before that.
+  dmaBufSyncEnd(dst.fd, /*read=*/false, /*write=*/true);
   dmaBufSyncStart(dst.fd, /*read=*/true, /*write=*/true);
   for (std::size_t i = 0; i < count; ++i) {
     Outline o;
