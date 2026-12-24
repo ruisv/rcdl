@@ -207,14 +207,16 @@ def test_async_video_matches_the_synchronous_path_frame_by_frame(rcdl, stream, m
                 f"frame {i} detection {j}: async {da} vs sync {de}")
 
 
+def one_input_only(rcdl, engine):
+    """An .rknn on the RK3576 has one input buffer (Engine::swapInput). By chip and runtime, not by the file's name."""
+    return rcdl.npu_core_count() == 2 and engine.sdk_version() != "rcdl open npu"
+
+
 @pytest.mark.parametrize("models", [("yolov8n_rk3588.rknn", "yolov8n_rk3576.rknn"), ("yolov8n_rk3588.rnpu", "yolov8n_rk3576.rnpu")])
 def test_a_second_input_buffer_is_read_and_the_first_one_kept(rcdl, models):
     """swap_input(): what was written before a swap is still there after two, and each run reads its own."""
     model = bm.require_model(*models)
     e, ref = (rcdl.Engine(model)._e for _ in range(2))  # (without the copying of the Python class)
-    if model.endswith("rk3576.rknn"):
-        assert e.swap_input(0) is False  # (not there: see Engine::swapInput)
-        return
     size = e.input_packed_bytes(0)
     a, b = (np.random.default_rng(k).integers(0, 256, size, np.uint8) for k in (1, 2))
 
@@ -228,6 +230,12 @@ def test_a_second_input_buffer_is_read_and_the_first_one_kept(rcdl, models):
     assert any((p != q).any() for p, q in zip(*want))
     e.set_input(0, a)
     fds = [e.input_fd(0)]
+    if one_input_only(rcdl, e):  # refused, and nothing has changed: the picture, the buffer, the next ones
+        for turn in (0, 1, 0, 1):
+            assert e.swap_input(0) is False and e.input_fd(0) == fds[0]
+            assert all((p == q).all() for p, q in zip(outputs(e), want[turn])), turn
+            e.set_input(0, (b, a)[turn])
+        return
     assert e.swap_input(0)
     fds.append(e.input_fd(0))
     e.set_input(0, b)
@@ -254,9 +262,14 @@ def test_the_next_picture_written_during_a_run(rcdl, models):
         ref.run()
         want.append(outputs(ref))
     fd = [engine.input_fd(0)]
-    if not engine.swap_input(0):
-        assert model.endswith("rk3576.rknn")
+    if one_input_only(rcdl, engine):  # the pattern stops at the first swap; one picture after the other works
+        assert engine.swap_input(0) is False and engine.input_fd(0) == fd[0]
+        for n in range(60):
+            engine._e.set_input(0, pictures[n % 3])
+            engine.run()
+            assert outputs(engine) == want[n % 3], n
         return
+    assert engine.swap_input(0)
     fd.append(engine.input_fd(0))
     maps = [mmap.mmap(f, size) for f in fd]  # (the CPU in the place of other hardware)
     used = 1
@@ -503,6 +516,7 @@ shim.arm.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_int, ctypes.c_int]
 ALL = 1 << 30
 data, engine = open(sys.argv[1], "rb").read(), rcdl.Engine(sys.argv[2])
 def key(dets): return [(d.class_id, d.score, d.x1, d.y1, d.x2, d.y2) for d in dets]
+def one_input_only(rcdl, engine): return rcdl.npu_core_count() == 2 and engine.sdk_version() != "rcdl open npu"
 def feed(p):
     assert p.submit(data, 5000)
     p.finish()
@@ -539,7 +553,12 @@ shim.arm(1, size, 0, ALL)
 for _ in range(2):
     fd = engine.input_fd(0)
     assert engine.swap_input(0) is False and engine.input_fd(0) == fd
-if sys.argv[2].endswith("rk3576.rknn"):   # (no second one is made there)
+if one_input_only(rcdl, engine):   # no second one is asked for, so none can be missing: the pipeline runs with one
+    assert shim.seen() == 0
+    assert all((a == b).all() for a, b in zip(before, engine.infer(img)))
+    shim.arm(1, size, ALL, ALL)   # (its workers have inputs of their own to make)
+    want = results(engine.video_detector(codec="h264"))
+    assert results(engine.video_detector(codec="h264")) == want and len(want) == 16
     print("fine"); sys.exit()
 assert shim.seen() >= 2, "the call that should have failed was not made"
 assert all((a == b).all() for a, b in zip(before, engine.infer(img)))

@@ -9,6 +9,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 
 import numpy as np
@@ -298,18 +299,44 @@ def test_no_memory_for_another_buffer_is_an_error():
     assert b"frame buffers" in p.stdout, (p.stdout[-300:], p.stderr[-300:])
 
 
+def pictures_of_file(path, codec):
+    """What FFmpeg's own software decoder makes of this very file, in display order as NV12 bytes."""
+    raw = run("-c:v", "h264" if codec == "h264" else "hevc", "-i", path, "-pix_fmt", "nv12", "-fps_mode", "passthrough",
+              "-f", "rawvideo", "-")
+    size = W * H * 3 // 2
+    return [raw[i:i + size] for i in range(0, len(raw), size)]
+
+
+def same_or_keep(got, want, path):
+    """same(), but a failure leaves the file and both sets of pictures behind (in RCDL_TEST_KEEP)."""
+    if got != want:
+        root = os.environ.get("RCDL_TEST_KEEP") or os.path.join(tempfile.gettempdir(), "rcdl-failed-tests")
+        os.makedirs(root, exist_ok=True)
+        kept = tempfile.mkdtemp(prefix="order-", dir=root)
+        shutil.copy(path, kept)
+        for name, pictures in ("got.nv12", got), ("want.nv12", want):
+            with open(os.path.join(kept, name), "wb") as f:
+                f.writelines(pictures)
+        wrong = [i for i, (a, b) in enumerate(zip(got, want)) if a != b]
+        print(f"kept in {kept}; pictures that differ: {wrong}")
+    same(got, want)
+
+
 @pytest.mark.parametrize("codec", ["h264", "h265"])
 def test_a_file_keeps_order_and_times(tmp_path, codec):
+    """The reference is made from the file itself: a second encoding need not be the same video."""
     if not getattr(rcdl, "media_io_available", lambda: False)():
         pytest.skip("built without FFmpeg (libavformat)")
-    es, want = make(codec, "open-gop")
+    make(codec, "open-gop")  # (skips without ffmpeg or the encoder)
     box = str(tmp_path / "v.mkv")
     run("-y", *encode(codec, "open-gop"), box)
+    want = pictures_of_file(box, codec)
+    assert len(want) == FRAMES and len(set(want)) == FRAMES
     got, pts = [], []
     for f in rcdl.MediaReader(box):
         got.append(f.to_numpy().tobytes())
         pts.append(f.pts_us)
-    same(got, want)
+    same_or_keep(got, want, box)
     assert pts == sorted(pts) and len(set(pts)) == len(pts)
 
 

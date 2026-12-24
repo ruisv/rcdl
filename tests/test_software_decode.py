@@ -427,7 +427,7 @@ def test_damaged_pictures_are_counted_not_handed_out():
 
 
 FUZZ = """
-import os, random, resource, sys, time, rcdl
+import os, random, sys, time, rcdl
 rnd, files = random.Random(7), [eval(open(f).read()) for f in sys.argv[1:]]
 given = dropped = 0
 hung, silent = [0] * len(files), [0] * len(files)
@@ -466,7 +466,9 @@ for i in range(300):
 lib = [l.split()[-1] for l in open("/proc/self/maps") if "rockchip_mpp" in l][:1]
 for word, counts in ("HUNG", hung), ("SILENT", silent):
     print(word, *(f"{n} of the {c} streams of input {k}, with {lib};" for k, (n, (c, _)) in enumerate(zip(counts, files)) if n))
-print("FUZZ", given, dropped, resource.getrusage(resource.RUSAGE_SELF).ru_maxrss // 1024)
+# (not ru_maxrss: a child takes that over from the process that started it)
+peak = int(next(l for l in open("/proc/self/status") if l.startswith("VmHWM")).split()[1])
+print("FUZZ", given, dropped, peak // 1024)
 """
 
 
@@ -493,7 +495,9 @@ def test_damaged_input_neither_crashes_nor_takes_the_memory(tmp_path):
         assert allowed and " of input 0," in stuck and stuck.count(";") == 1 and int(stuck.split()[0]) <= allowed, \
             f"the decoder came to a stand: {stuck}"
         warnings.warn(f"the decoder came to a stand on {allowed} damaged streams of a kind, the others were left out: {stuck}")
-    assert given > 500 and dropped > 100 and peak < 1000, r.stdout
+    print(f"{given} pictures, {dropped} dropped, at most {peak} MB")
+    assert given > 500 and dropped > 100 and peak < 1000, \
+        f"{given} pictures, {dropped} dropped, at most {peak} MB; came to a stand: {stuck or 'none'}; silent: {silent or 'none'}"
 
 
 @small
