@@ -122,14 +122,27 @@ else()
   message(STATUS "OpenCV not found — image helpers use hand-written fallbacks")
 endif()
 
-# Runtime rpath: where librknnrt was linked from (conda lib or /usr/lib) plus
-# the conda lib dir when OpenCV comes from conda (it needs conda's libstdc++).
-set(RCDL_RPATH "${RKNN_RUNTIME_LIB_DIR}")
+# Runtime rpath, searched in this order: where MPP and librga were linked from,
+# the conda lib dir when OpenCV comes from conda (it needs conda's libstdc++),
+# and where librknnrt is, for its run-time load. On a board that last one is
+# /usr/lib: before the others it would bring in the image's own MPP and librga.
+# A system directory of MPP or librga is left out: the loader looks there anyway,
+# and before the conda one it would bring in the image's libstdc++.
+set(RCDL_RPATH "")
+foreach(_lib MPP RGA)
+  if(${_lib}_FOUND)
+    get_filename_component(_dir "${${_lib}_LIBRARY}" DIRECTORY)
+    if(NOT _dir IN_LIST CMAKE_CXX_IMPLICIT_LINK_DIRECTORIES AND NOT _dir MATCHES "^/(usr/)?lib(/|$)")
+      list(APPEND RCDL_RPATH "${_dir}")
+    endif()
+  endif()
+endforeach()
 if(OpenCV_FOUND AND DEFINED RCDL_CONDA_LIB)
   list(APPEND RCDL_RPATH "${RCDL_CONDA_LIB}")
   link_directories("${RCDL_CONDA_LIB}")
   add_link_options("-Wl,--disable-new-dtags")
 endif()
+list(APPEND RCDL_RPATH "${RKNN_RUNTIME_LIB_DIR}")
 list(REMOVE_DUPLICATES RCDL_RPATH)
 
 # --- core library ------------------------------------------------------------
