@@ -207,6 +207,15 @@ inline float32x4_t vexpq16(float32x4_t x) {
 
 /// silu(x) = x / (1 + e^-x) and sigmoid(x) = 1 / (1 + e^-x), four at a time (vexpq's precision).
 inline float32x4_t vsiluq(float32x4_t x) { return vdivq_f32(x, vaddq_f32(vdupq_n_f32(1.f), vexpq(vnegq_f32(x)))); }
+/// gelu(x) = x * 0.5 * (1 + erf(x / sqrt(2))) (the exact erf activation of Spark's MLP).
+inline float gelu_f(float x) { return 0.5f * x * (1.f + std::erff(x * 0.7071067811865475244f)); }
+inline float32x4_t vgeluq(float32x4_t x) {
+  alignas(16) float v[4];
+  vst1q_f32(v, x);
+  for (int i = 0; i < 4; ++i) v[i] = gelu_f(v[i]);
+  return vld1q_f32(v);
+}
+inline float32x4_t vmlpact(float32x4_t x, bool gelu) { return gelu ? vgeluq(x) : vsiluq(x); }
 inline float32x4_t vsigmoidq(float32x4_t x) {
   return vdivq_f32(vdupq_n_f32(1.f), vaddq_f32(vdupq_n_f32(1.f), vexpq(vnegq_f32(x))));
 }
@@ -559,7 +568,7 @@ struct Model::Impl {
   // kFour: a row of each sequence at once (decodeBatch), M = LoadOptions::sequences.
   enum { kOne = 0, kTwo = 1, kTail16 = 2, kTail32 = 3, kTail48 = 4, kBlock = 5, kBlock2 = 6, kFour = 7, kPasses = 8 };
   struct Lin {
-    std::unique_ptr<Conv2d> conv[kPasses];
+    std::shared_ptr<Conv2d> conv[kPasses];
     int K = 0, N = 0;
     const float* ws = nullptr;  // w8: the weight scale of each output channel
     // w4: int4 weights, the input channels in blocks of kb (each block's sum
@@ -569,7 +578,7 @@ struct Model::Impl {
     // input channels (planKSplit), their partial sums added up in getOut.
     bool w4 = false;
     int kb = 0, nb = 0;
-    std::vector<std::unique_ptr<Conv2d>> blk[kPasses];
+    std::vector<std::shared_ptr<Conv2d>> blk[kPasses];
   };
   // The NPU buffers of one pass shape.
   struct Pass {
@@ -593,7 +602,7 @@ struct Model::Impl {
     const float *sand_op = nullptr, *sand_ffn = nullptr;
     Lin in_proj, out_proj, gate_up, down;
     Lin ab;  // w4: int8 rows beside the int4 rest of in_proj (Gated DeltaNet: the a and b gates; LFM3: the head gates)
-    std::unique_ptr<Program> prog[kPasses][4];
+    std::shared_ptr<Program> prog[kPasses][4];
     // Gated DeltaNet: two copies of the state, `cur` the live one (a
     // speculative step writes its first token's state to the other, kept
     // when its draft is rejected).
@@ -640,6 +649,7 @@ struct Model::Impl {
   std::unique_ptr<WeightFile> wf;
 
   int H = 0, I = 0, V = 0, NL = 0;
+  int physLayers = 0, loops = 1;  // physical layers and their passes (Nanbeige's looped layers)
   // The layers this board runs, [L0, L1) of the model's NL: `layers` holds those. All of them,
   // or the first ones (the front board: no head), or the rest (behind a front board).
   int L0 = 0, L1 = 0;
@@ -660,6 +670,7 @@ struct Model::Impl {
   // projection, gate_rows of them (the heads, padded to whole NPU output groups)
   bool head_gate = false;
   int gate_rows = 0;
+  bool mlp_gelu = false;  // the MLP's gate activation: gelu (Spark) or silu (the others)
   int scK = 0;  // the short convolution layers' taps (LFM3)
   // Rotary tables (each attention layer names one), and the rotary positions: three per
   // position (temporal, height, width; one number for text).
@@ -859,19 +870,19 @@ struct Model::Impl {
         const int k0 = ks_plan.sliceOffset(b), kn = ks_plan.sliceWidth(b, K);
         const uint8_t* slice = t.data + size_t(k0);
         L.blk[kOne].push_back(
-            std::make_unique<Conv2d>(*bdev, linearDesc(kn, N, 1, w8, size_t(K)), slice, nullptr, ncore));
+            std::make_shared<Conv2d>(*bdev, linearDesc(kn, N, 1, w8, size_t(K)), slice, nullptr, ncore));
         for (int k = kTwo; k < kPasses; ++k)
           if (pass[k].used)
-            L.blk[k].push_back(std::make_unique<Conv2d>(*bdev, linearDesc(kn, N, pass[k].M, w8, size_t(K)), slice,
+            L.blk[k].push_back(std::make_shared<Conv2d>(*bdev, linearDesc(kn, N, pass[k].M, w8, size_t(K)), slice,
                                                         nullptr, ncore, *L.blk[kOne][size_t(b)]));
       }
       return L;
     }
     const uint8_t* w = t.data;
-    L.conv[kOne] = std::make_unique<Conv2d>(*bdev, linearDesc(K, N, 1, w8), w, nullptr, ncore);
+    L.conv[kOne] = std::make_shared<Conv2d>(*bdev, linearDesc(K, N, 1, w8), w, nullptr, ncore);
     for (int k = kTwo; k < kPasses; ++k)
       if (pass[k].used)
-        L.conv[k] = std::make_unique<Conv2d>(*bdev, linearDesc(K, N, pass[k].M, w8), w, nullptr, ncore,
+        L.conv[k] = std::make_shared<Conv2d>(*bdev, linearDesc(K, N, pass[k].M, w8), w, nullptr, ncore,
                                              *L.conv[kOne]);
     return L;
   }
@@ -911,8 +922,8 @@ struct Model::Impl {
         d.float_output = false;
         d.int4 = true;
         d.signed_weights = false;
-        L.blk[k].push_back(k == kOne ? std::make_unique<Conv2d>(*bdev, d, w.data(), nullptr, ncore)
-                                     : std::make_unique<Conv2d>(*bdev, d, w.data(), nullptr, ncore,
+        L.blk[k].push_back(k == kOne ? std::make_shared<Conv2d>(*bdev, d, w.data(), nullptr, ncore)
+                                     : std::make_shared<Conv2d>(*bdev, d, w.data(), nullptr, ncore,
                                                                 *L.blk[kOne][size_t(b)]));
       }
     }
@@ -990,7 +1001,7 @@ struct Model::Impl {
     Buffer* in4[4] = {P.x4.get(), P.mix4.get(), P.x4.get(), P.mid4.get()};
     for (int s = 0; s < 4; ++s) {
       Lin& lin = *st[s].lin;
-      L.prog[k][s] = std::make_unique<Program>(L.dom ? *dev1 : dev, ncore);
+      L.prog[k][s] = std::make_shared<Program>(L.dom ? *dev1 : dev, ncore);
       if (lin.w4) {  // every block (and the a/b gates beside them) in one job
         const size_t W = 2 * M;
 
@@ -1054,7 +1065,17 @@ struct Model::Impl {
     H = c.at("hidden").integer();
     I = c.at("intermediate").integer();
     V = c.at("vocab").integer();
-    NL = c.at("layers").integer();
+    physLayers = c.at("layers").integer();
+    loops = 1;
+    if (const json::Value* lv = c.find("loops")) {
+      if (lv->type != json::Value::kNumber || lv->integer() < 1 || lv->integer() > 4)
+        fail("loops: 1 to 4 passes over the layers expected");
+      loops = lv->integer();
+    }
+    NL = physLayers * loops;
+    if (loops > 1 && c.find("mtp") != nullptr) fail("looped layers with a draft layer: not supported");
+    if (loops > 1 && (!opt.front.empty() || opt.front_layers)) fail("looped layers: one board");
+    if (loops > 1) opt.overlap = false;  // (the norm between passes is a barrier)
     eps = float(c.at("rms_eps").number());
     if (const json::Value* g = c.find("gdn")) {  // (none: a dense model)
       gHeads = g->at("v_heads").integer();
@@ -1143,6 +1164,11 @@ struct Model::Impl {
     }
     const json::Value* sn = c.find("sandwich_norm");
     const bool sandwich = sn && sn->b;
+    if (const json::Value* ma = c.find("mlp_act")) {
+      if (ma->type != json::Value::kString) fail("mlp_act must be a string");
+      if (ma->str == "gelu") mlp_gelu = true;
+      else if (ma->str != "silu") fail("mlp_act: silu or gelu");
+    }
     rpos.assign(size_t(opt.max_context) * 3, 0);
     if (H % 8 || I % 8 || gHeads * gDim % 8 || aHeads * aDim % 8) fail("channel counts must be multiples of 8");
     if (aHeads % aKv || aHeads / aKv > 16) fail("attention: query heads must be a multiple (up to 16) of key heads");
@@ -1209,8 +1235,7 @@ struct Model::Impl {
           rm = (*rb)[0].integer();
           rblock = (*rb)[1].integer();
         }
-        if (rm * rblock != H || rblock & (rblock - 1) || (gHeads * gDim) & (gHeads * gDim - 1) ||
-            (aHeads * aDim) & (aHeads * aDim - 1))
+        if (rm * rblock != H || rblock & (rblock - 1))
           fail("rotations need power-of-2 widths (the residual one in blocks)");
         if (sandwich && rm != 1) fail("sandwich norms with a residual rotation in blocks: not handled");
         if (rm > 1) o_res = f32("rot.o0", {rm, rm});
@@ -1240,17 +1265,19 @@ struct Model::Impl {
     final_norm = f32("final_norm", {H});
 
     const json::Value& types = c.at("layer_types");
-    if (int(types.size()) != NL) fail("layer_types does not match the layer count");
+    if (int(types.size()) != physLayers) fail("layer_types does not match the layer count");
     layers.resize(size_t(L1 - L0));
     size_t bytes = 0;
-    if (opt.address_space_split < 0 || opt.address_space_split >= NL) fail("address_space_split: a layer index");
+    if (opt.address_space_split < 0 || opt.address_space_split >= (loops > 1 ? physLayers : NL))
+      fail("address_space_split: a layer index");
     if (opt.address_space_split > 0) dev1 = std::make_unique<npu::Device>(npu::Device::open(dev.path(), 1));
-    for (int l = L0; l < L1; ++l) {
+    const int loadEnd = loops > 1 ? physLayers : L1;
+    for (int l = L0; l < loadEnd; ++l) {
       Layer& L = layers[size_t(l - L0)];
       L.dom = dev1 && l >= opt.address_space_split;
       bdev = L.dom ? dev1.get() : &dev;
       const std::string p = "l" + std::to_string(l) + ".";
-      const std::string& ty = types[size_t(l)].string();
+      const std::string& ty = types[size_t(l % physLayers)].string();
       if (ty == "attention" || ty == "sliding_attention") {
         const auto r = rope_of.find(ty);
         if (r == rope_of.end()) fail("layer " + std::to_string(l) + ": no rotary table for " + ty);
@@ -1292,6 +1319,17 @@ struct Model::Impl {
       }
       for (const Lin* x : {&L.in_proj, &L.out_proj, &L.gate_up, &L.down, &L.ab})
         bytes += x->w4 ? size_t(x->K) * x->N / 2 : size_t(x->K) * x->N * ieb();
+    }
+    if (loops > 1) {  // logical layers: the physical layers one after another, `loops` times; shared weights
+      for (int q = 1; q < loops; ++q)
+        for (int i = 0; i < physLayers; ++i) {
+          Layer& src = layers[size_t(i)];
+          Layer& dst = layers[size_t(q * physLayers + i)];
+          dst = src;
+          for (int k = 0; k < kPasses; ++k)
+            for (int s4 = 0; s4 < 4; ++s4) dst.prog[k][s4].reset();
+          if (src.attn && !src.window) dst.attn_index = n_attn++;
+        }
     }
     bdev = &dev;
     if (mtp) {
@@ -1597,7 +1635,10 @@ struct Model::Impl {
       embedRow(toks[r], &h[size_t(r) * H]);
     }
     const int k = n == 1 ? kOne : kFour;
-    for (int l = L0; l < L1; ++l) layerForward(layers[size_t(l - L0)], k, n, 0, h.data(), false, sq, prow);
+    for (int l = L0; l < L1; ++l) {
+      if (isLoopBoundary(l)) loopNormRows(h.data(), n);
+      layerForward(layers[size_t(l - L0)], k, n, 0, h.data(), false, sq, prow);
+    }
     for (int r = 0; r < n; ++r) finalNorm(&h[size_t(r) * H], &xn[size_t(r) * H], final_norm);
     Pass& P = pass[k];
     put(P, *P.x, xn.data(), H, n, H);
@@ -2551,6 +2592,7 @@ struct Model::Impl {
     const int C = pass[kBlock].M, QH = aHeads * aDim;
     const bool masked = state >= 0 || state == -2;
     for (int l = L0; l < L1; ++l) {
+      if (isLoopBoundary(l)) loopNormRows(hs, n);
       Layer& L = layers[size_t(l)];
       if (!masked || !L.attn || L.window) {
         for (int p0 = 0; p0 < n; p0 += C) {
@@ -2843,6 +2885,19 @@ struct Model::Impl {
     }
   }
 
+  /// Whether logical layer `l` starts a new pass over the physical layers (looped models).
+  bool isLoopBoundary(int l) const { return loops > 1 && l > 0 && l % physLayers == 0; }
+  /// The final norm applied between two passes over looped layers: each row of hr in place.
+  void loopNormRows(float* hr, int rows) const {
+    if (loops <= 1) return;
+    std::vector<float> tmp(static_cast<size_t>(H));
+    for (int t = 0; t < rows; ++t) {
+      float* row = hr + size_t(t) * H;
+      finalNorm(row, tmp.data(), final_norm);
+      std::memcpy(row, tmp.data(), size_t(H) * sizeof(float));
+    }
+  }
+
   /// The vocabulary head's row for a token (the embedding's when the two are tied).
   void headRow(int id, float* o) const {
     if (head_tied) {
@@ -2962,15 +3017,15 @@ struct Model::Impl {
                                                  vld1q_f32(L.gate_up.ws + i));
                 const float32x4_t uv = vmulq_f32(vmulq_n_f32(vld1q_f32(acc + (size_t((I + i) / 4) * P.M + t) * 4), xs),
                                                  vld1q_f32(L.gate_up.ws + I + i));
-                vst1q_f32(o + i, vmulq_f32(vsiluq(gv), uv));
+                vst1q_f32(o + i, vmulq_f32(vmlpact(gv, mlp_gelu), uv));
               }
             } else {
               const half* acc = P.gu->as<const half>();
               for (int i = 0; i < I; i += 8) {
                 const float16x8_t gh = vld1q_f16(acc + (size_t(i / 8) * P.M + t) * 8);
                 const float16x8_t uh = vld1q_f16(acc + (size_t((I + i) / 8) * P.M + t) * 8);
-                vst1q_f32(o + i, vmulq_f32(vsiluq(vcvt_f32_f16(vget_low_f16(gh))), vcvt_f32_f16(vget_low_f16(uh))));
-                vst1q_f32(o + i + 4, vmulq_f32(vsiluq(vcvt_high_f32_f16(gh)), vcvt_high_f32_f16(uh)));
+                vst1q_f32(o + i, vmulq_f32(vmlpact(vcvt_f32_f16(vget_low_f16(gh)), mlp_gelu), vcvt_f32_f16(vget_low_f16(uh))));
+                vst1q_f32(o + i + 4, vmulq_f32(vmlpact(vcvt_high_f32_f16(gh), mlp_gelu), vcvt_high_f32_f16(uh)));
               }
             }
             if (rotated) rotateDown(o, tmp_down.data() + size_t(w) * I);
@@ -2989,7 +3044,7 @@ struct Model::Impl {
         for (int t = t0; t < t1; ++t) {
           const float* g = &gu[size_t(t) * 2 * I];
           float* o = &mid[size_t(t) * I];
-          for (int i = 0; i < I; i += 4) vst1q_f32(o + i, vmulq_f32(vsiluq(vld1q_f32(g + i)), vld1q_f32(g + I + i)));
+          for (int i = 0; i < I; i += 4) vst1q_f32(o + i, vmulq_f32(vmlpact(vld1q_f32(g + i), mlp_gelu), vld1q_f32(g + I + i)));
           if (rotated) rotateDown(o, tmp_down.data() + size_t(w) * I);
         }
       });
@@ -3158,6 +3213,7 @@ struct Model::Impl {
       embedBlock(ids, rows, pos, emb, pos3, h.data());
     }
     for (int l = L0; l < L1; ++l) {
+      if (isLoopBoundary(l)) loopNormRows(h.data(), rows);
       layerForward(layers[size_t(l - L0)], k, rows, pos, h.data(), spec);
       if (capture) cap[size_t(l)].insert(cap[size_t(l)].end(), h.begin(), h.begin() + size_t(rows) * H);
     }
@@ -3495,7 +3551,10 @@ struct Model::Impl {
             const int k = spec ? kTwo : passFor(n);
             const auto t0 = Clock::now();
             embedBlock(ids.data(), n, pos, e, q, h.data());
-            for (int l = L0; l < L1; ++l) layerForward(layers[size_t(l - L0)], k, n, pos, h.data(), spec);
+            for (int l = L0; l < L1; ++l) {
+              if (isLoopBoundary(l)) loopNormRows(h.data(), n);
+              layerForward(layers[size_t(l - L0)], k, n, pos, h.data(), spec);
+            }
             pos += n;
             msg.assign(4 + size_t(n) * H * 4, 0);
             std::memcpy(msg.data() + 4, h.data(), size_t(n) * H * 4);
@@ -3515,7 +3574,10 @@ struct Model::Impl {
               for (int d0 = 0; d0 < n; d0 += C) {
                 const int rows = std::min(C, n - d0), k = passFor(rows);
                 embedBlock(ids.data() + d0, rows, pos, e ? e + size_t(d0) * H : nullptr, q ? q + size_t(d0) * 3 : nullptr, h.data());
-                for (int l = L0; l < L1; ++l) layerForward(layers[size_t(l - L0)], k, rows, pos, h.data(), false);
+                for (int l = L0; l < L1; ++l) {
+                  if (isLoopBoundary(l)) loopNormRows(h.data(), rows);
+                  layerForward(layers[size_t(l - L0)], k, rows, pos, h.data(), false);
+                }
                 pos += rows;
                 msg.assign(4 + size_t(rows) * H * 4, 0);
                 std::memcpy(msg.data() + 4, h.data(), size_t(rows) * H * 4);

@@ -674,13 +674,15 @@ top-k, top-p, min-p, typical-p, the repetition, frequency and presence penalties
   `tokenizer.json`; `load_model(dir)` loads the one `model.json` names in a converted model
   directory. `encode(text)` (like Python's `Model.encode`: no special tokens added) and
   `decode(ids)`. The pipelines of the model families RCDL converts are supported: ByteLevel BPE
-  (Qwen3.5, Qwen3, LFM3 — the GPT-style Split regex, LFM3's `ignore_merges`), Metaspace and
+  (Qwen3.5, Qwen3, LFM3, MiniCPM5, Spark — the GPT-style Split regex, MiniCPM5's number /
+  Digits splits, Spark's CJK / punctuation splits, LFM3's `ignore_merges`), Metaspace and
   byte-fallback BPE (PaddleOCR-VL's ERNIE, Nanbeige), NFC normalization, added tokens (special
   and not).
 - `include/rcdl/llm/chat_format.h`: `rcdl::llm::ChatFormat::load_model(dir)` renders conversations
   in the dialect `model.json` names (`tokenizer.chat_dialect`: qwen3.5, qwen3, qwen2.5,
-  qwen3-instruct, lfm3, paddleocr_vl; empty is ChatML), with system/developer/user/assistant/tool
-  messages, thinking and tools — byte for byte what Python's `_chatfmt.py` renders.
+  qwen3-instruct, lfm3, paddleocr_vl, minicpm, nanbeige, spark; empty is ChatML), with
+  system/developer/user/assistant/tool messages, thinking and tools — byte for byte what Python's
+  `_chatfmt.py` renders.
 - `include/rcdl/llm/vision.h`: `rcdl::llm::VisionEncoder::load(model_dir)` reads `model.json`'s
   `vision` block, prepares an image and runs the `.rnpu` vision encoder through `rcdl::Engine`,
   returning the rows and rotary positions `Model::feedMixed` takes (Qwen3.5's ViT so far).
@@ -751,6 +753,36 @@ model needs on an RK3588 (without it loading fails with an allocation `Bad addre
   }
 }
 ```
+
+**Other dense families** converted with the same `convert.py` (all text-only):
+
+- **MiniCPM5-2B** (`LlamaForCausalLM`, dialect `minicpm`): a Llama-style dense model (42 layers,
+  GQA, 130,560-token byte-level BPE vocabulary) and MiniCPM5's ChatML-like template with a BOS,
+  empty closed think blocks and `<function name=...><param ...>` tool calls.
+- **Nanbeige4.3-3B** (`NanbeigeForCausalLM`, dialect `nanbeige`): a dense model whose 22 physical
+  layers run `num_loops = 2` times with the final RMSNorm between passes. The converted
+  `model.json` stores `"layers": 22, "loops": 2`; the engine shares the physical layers' weights
+  and keeps a KV cache per logical layer (44 caches total), applying the final norm between
+  passes. Its template adds a default Nanbeige system prompt and an always-present `<think>` block.
+- **Spark-X2.6-4B** (`Spark2_5ForCausalLM`, dialect `spark`): a dense hybrid of 512-token sliding
+  window and full attention layers, per-layer-type RoPE (partial 25% on full-attention layers),
+  a per-head sigmoid output gate and a GELU MLP. Its template uses `<｜start▁of▁sentence｜>` turns
+  with `<|System|>`, `<|User|>`, `<|Bot|>` and `<|Tool|>` markers.
+
+```bash
+python python/rcdl/llm/convert.py MiniCPM5-2B minicpm5-2b-w8 --precision w8
+python python/rcdl/llm/convert.py Nanbeige4.3-3B nanbeige4.3-3b-w8 --precision w8
+python python/rcdl/llm/convert.py Spark-X2.6-4B spark-x2.6-4b-w8 --precision w8
+rcdl-cli -m minicpm5-2b-w8 -p "用两句话介绍一下长江。"
+rcdl-cli -m nanbeige4.3-3b-w8 --space-split 12 -p "用两句话介绍一下长江。"
+rcdl-cli -m spark-x2.6-4b-w8 --space-split 18 -p "用两句话介绍一下长江。"
+```
+
+Large models on an RK3588 may need `--space-split L` when their weights do not fit one NPU
+address space: Nanbeige4.3-3B uses `--space-split 12` and Spark-X2.6-4B `--space-split 18` on an
+RK3588 (a split with too many layers in the second address space fails its allocation). StartLux
+and the other families above are converted from unmodified Hugging Face checkpoints; only Qwen3.5
+has a C++ vision encoder so far ([`VisionEncoder`](#c-and-the-command-line-tool)).
 
 `llm_run` (built with the examples) runs a converted model on token ids, for evaluation:
 
@@ -1505,6 +1537,10 @@ python -m rcdl.llm.convert Qwen3.5-0.8B qwen3.5-0.8b-fp16 --precision fp16
   - the two tokenizer files.
 - **Options:** `--no-rotate` makes a `w8` model without the rotations, for comparison (it loses
   more; see [Accuracy](#accuracy)). `--seed` picks the rotations' random signs.
+- **Architectures:** the converter reads the Hugging Face `config.json` architecture and accepts
+  Qwen3.5 (hybrid and dense Qwen3), LFM3 / LFM3-VL, d1, PaddleOCR-VL's ERNIE-4.5,
+  `LlamaForCausalLM` (MiniCPM5), `NanbeigeForCausalLM` (looped layers, `num_loops`) and
+  `Spark2_5ForCausalLM` (sliding/full attention, partial RoPE, head gates, GELU).
 
 **The draft vocabulary:**
 

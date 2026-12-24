@@ -224,7 +224,14 @@ class Rotation:
     @staticmethod
     def online(W, s):
         n = W.shape[1]
-        return fwht(W * s[None, :], 1) / np.sqrt(n)
+        b = n & -n  # the largest power of 2 dividing n (the whole width for a power of 2)
+        if b == n:
+            return fwht(W * s[None, :], 1) / np.sqrt(n)
+        # block-diagonal Hadamard: each `b`-wide chunk transformed on its own (engine: rotate())
+        m = n // b
+        V = (W * s[None, :]).reshape(W.shape[0], m, b)
+        V = fwht(V, axis=-1)
+        return (V / np.sqrt(b)).reshape(W.shape)
 
     def online_down(self, W):
         b, m = self.block, self.m
@@ -267,7 +274,14 @@ def qwen35(src: SafeTensors, cfg: dict, precision: str, rotate: bool = True, see
     hybrid = "layer_types" in t and "linear_num_value_heads" in t
     pre = "model.language_model." if any(k.startswith("model.language_model.") for k in src.index) else "model."
     H, L, I = t["hidden_size"], t["num_hidden_layers"], t["intermediate_size"]
-    types = t["layer_types"] if hybrid else ["full_attention"] * L
+    loops = len(t["loop_loss_weights"]) + 1 if t.get("loop_loss_weights") else int(t.get("num_loops", 1))
+    if loops < 1 or loops > 4:
+        raise ValueError(f"num_loops {loops}: 1 to 4 passes over the layers so far")
+    if loops > 1 and t.get("skip_loop_final_norm", False):
+        raise ValueError("skip_loop_final_norm: not handled yet")
+    types = t["layer_types"] if "layer_types" in t else ["full_attention"] * L
+    if len(types) != L:
+        raise ValueError(f"layer_types has {len(types)} entries for {L} layers")
     nh, kvh = t["num_attention_heads"], t["num_key_value_heads"]
     hd = t.get("head_dim") or H // nh
     gh, gd = (t["linear_num_value_heads"], t["linear_value_head_dim"]) if hybrid else (0, 0)
@@ -340,7 +354,10 @@ def qwen35(src: SafeTensors, cfg: dict, precision: str, rotate: bool = True, see
     def writer(W):  # one adding to it
         return rot.writer(W) if rot else W
 
-    E = src.get(pre + "embed_tokens.weight")
+    embed_key = pre + "embed_tokens.weight"
+    if embed_key not in src.index and pre + "embedding.weight" in src.index:
+        embed_key = pre + "embedding.weight"  # (Spark)
+    E = src.get(embed_key)
     if w8:  # (in blocks of rows: the table is 254 M values)
         qs, ss = [], []
         for r0 in range(0, E.shape[0], 16384):
@@ -367,6 +384,7 @@ def qwen35(src: SafeTensors, cfg: dict, precision: str, rotate: bool = True, see
         else:
             lin("head", Wh)
         del Wh
+    head_gate_model = False
     for i in range(L):
         p = f"{pre}layers.{i}."
         g1 = off + src.get(p + "input_layernorm.weight").astype(np.float64)
@@ -391,21 +409,42 @@ def qwen35(src: SafeTensors, cfg: dict, precision: str, rotate: bool = True, see
             lin(f"l{i}.out_proj", W)
         else:
             a = p + "self_attn."
-            if gated:
-                q = src.get(a + "q_proj.weight").reshape(nh, 2, hd, H)  # per head [query | gate]
-                qs = [q[:, 0].reshape(nh * hd, H), q[:, 1].reshape(nh * hd, H)]
+            if a + "q_k_v_proj.weight" in src.index:  # Spark: fused q | k | v and a per-head scalar gate
+                if gated:
+                    raise ValueError("fused q_k_v_proj with a per-channel output gate: not handled")
+                if t.get("gate_attn_act_mode", "sigmoid") != "sigmoid":
+                    raise ValueError(f"gate_attn_act_mode {t.get('gate_attn_act_mode')!r}: only sigmoid is handled")
+                qkv = src.get(a + "q_k_v_proj.weight")
+                qkv_rows = (nh + 2 * kvh) * hd
+                if qkv.shape != (qkv_rows, H):
+                    raise ValueError(f"layer {i}: fused q_k_v_proj shape {qkv.shape}, expected ({qkv_rows}, {H})")
+                if a + "g_proj.weight" in src.index:
+                    gate = src.get(a + "g_proj.weight")
+                    gate_rows = (nh + 31) // 32 * 32
+                    if gate.shape != (nh, H):
+                        raise ValueError(f"layer {i}: head gate shape {gate.shape}, expected ({nh}, {H})")
+                    W = np.concatenate([qkv, gate, np.zeros((gate_rows - nh, H), dtype=qkv.dtype)])
+                    head_gate_model = True
+                else:
+                    W = qkv
+                W = W.astype(np.float64)
             else:
-                qs = [src.get(a + "q_proj.weight")]
-            if any(a + x + "_proj.bias" in src.index for x in "qkv"):
-                raise ValueError("attention with biases (Qwen2.5): not handled yet")
-            W = np.concatenate(qs + [src.get(a + "k_proj.weight"), src.get(a + "v_proj.weight")]).astype(np.float64)
+                if gated:
+                    q = src.get(a + "q_proj.weight").reshape(nh, 2, hd, H)  # per head [query | gate]
+                    qs = [q[:, 0].reshape(nh * hd, H), q[:, 1].reshape(nh * hd, H)]
+                else:
+                    qs = [src.get(a + "q_proj.weight")]
+                if any(a + x + "_proj.bias" in src.index for x in "qkv"):
+                    raise ValueError("attention with biases (Qwen2.5): not handled yet")
+                W = np.concatenate(qs + [src.get(a + "k_proj.weight"), src.get(a + "v_proj.weight")]).astype(np.float64)
             lin(f"l{i}.qkv", reader(W, g1) if fold else W)
             if qk_norm:
                 f32(f"l{i}.q_norm", off + src.get(a + "q_norm.weight"))
                 f32(f"l{i}.k_norm", off + src.get(a + "k_norm.weight"))
             elif a + "q_norm.weight" in src.index:
                 raise ValueError(f"layer {i}: query / key norms where the first attention layer has none")
-            W = src.get(a + "o_proj.weight").astype(np.float64)
+            W = src.get(a + ("out_proj.weight" if a + "out_proj.weight" in src.index else "o_proj.weight"))
+            W = W.astype(np.float64)
             if fold:
                 W = writer(rot.online(W, rot.s_o))
             lin(f"l{i}.o_proj", W)
@@ -464,13 +503,35 @@ def qwen35(src: SafeTensors, cfg: dict, precision: str, rotate: bool = True, see
     rope = t.get("rope_parameters") or t.get("rope_scaling") or {}
     if rope.get("rope_type", "default") not in ("default", "mrope") and rope.get("type") not in (None, "default", "mrope"):
         raise ValueError(f"RoPE scaling {rope!r}: not handled yet")
+    rope_by_kind = {}
+    if isinstance(rope.get("full_attention"), dict) or isinstance(rope.get("sliding_attention"), dict):
+        # per layer type (Spark): full_attention / sliding_attention tables
+        for kind, key in (("full_attention", "attention"), ("sliding_attention", "sliding_attention")):
+            r = rope.get(kind)
+            if not isinstance(r, dict):
+                continue
+            if r.get("rope_type", "default") != "default":
+                raise ValueError(f"RoPE scaling {kind}: {r!r} is not handled")
+            rd = int(hd * float(r.get("partial_rotary_factor", 1.0)))
+            rope_by_kind[key] = {"theta": float(r.get("rope_theta", t.get("rope_theta", 1e7))),
+                                 "rotary_dim": rd, "freqs": rd // 2}
     theta = float(rope.get("rope_theta", t.get("rope_theta", 1e7)))
+    engine_types = []
+    for x in types:
+        if x == "linear_attention":
+            engine_types.append("gdn")
+        elif x == "sliding_attention":
+            engine_types.append("sliding_attention")
+        elif x in ("full_attention", "attention"):
+            engine_types.append("attention")
+        else:
+            raise ValueError(f"layer type {x!r}: not handled")
     config = {
         "hidden": H,
         "intermediate": I,
         "vocab": t["vocab_size"],
         "layers": L,
-        "layer_types": ["gdn" if x == "linear_attention" else "attention" for x in types],
+        "layer_types": engine_types,
         "rms_eps": t["rms_norm_eps"],
         "tie_embeddings": tied,
         "attention": {"heads": nh, "kv_heads": kvh, "head_dim": hd, "output_gate": gated,
@@ -479,6 +540,20 @@ def qwen35(src: SafeTensors, cfg: dict, precision: str, rotate: bool = True, see
                                                       t.get("partial_rotary_factor", 0.25 if hybrid else 1.0)))},
         "max_position_embeddings": t["max_position_embeddings"],
     }
+    if head_gate_model:
+        config["attention"]["head_gate"] = True
+    if rope_by_kind:
+        config["attention"]["rope"] = rope_by_kind
+    if any(x == "sliding_attention" for x in types):
+        sw = int(t.get("sliding_window") or 0)
+        if sw < 1:
+            raise ValueError("sliding_attention layers without sliding_window")
+        config["attention"]["sliding_window"] = sw
+    act = t.get("hidden_act")
+    if act == "gelu":
+        config["mlp_act"] = "gelu"
+    elif act not in (None, "silu"):
+        raise ValueError(f"hidden_act {act!r}: not handled yet")
     if not qk_norm:  # (written only when off: the other models' manifests stay as they were)
         config["attention"]["qk_norm"] = False
     if rope.get("mrope_section"):  # (text turns by one position; an image's rows by three)
@@ -489,6 +564,8 @@ def qwen35(src: SafeTensors, cfg: dict, precision: str, rotate: bool = True, see
     if hybrid:
         config["gdn"] = {"k_heads": t["linear_num_key_heads"], "v_heads": gh, "k_dim": t["linear_key_head_dim"],
                          "v_dim": gd, "conv_kernel": t["linear_conv_kernel_dim"]}
+    if loops > 1:
+        config["loops"] = loops
     if mtp:
         config["mtp"] = {"layers": 1, "hidden_input": "after the final norm", "layer_type": "attention"}
     if w8:
@@ -718,13 +795,17 @@ def convert(src_dir, dst_dir, precision="fp16", rotate=True, seed=0, w4="", sour
     cfg = json.load(open(os.path.join(src_dir, "config.json")))
     arch = (cfg.get("architectures") or [""])[0]
     if arch not in ("Qwen3_5ForConditionalGeneration", "Qwen3_5ForCausalLM", "Qwen3ForCausalLM", "Lfm3ForCausalLM",
-                    "Lfm3VlForConditionalGeneration", "D1Model", "PaddleOCRVLForConditionalGeneration"):
-        raise ValueError(f"architecture {arch!r}: Qwen3.5 (hybrid), dense Qwen3, LFM3, LFM3-VL, d1 and "
-                         "PaddleOCR-VL so far")
+                    "Lfm3VlForConditionalGeneration", "D1Model", "PaddleOCRVLForConditionalGeneration",
+                    "LlamaForCausalLM", "NanbeigeForCausalLM", "Spark2_5ForCausalLM"):
+        raise ValueError(f"architecture {arch!r}: Qwen3.5 (hybrid), dense Qwen3, LFM3, LFM3-VL, d1, "
+                         "PaddleOCR-VL, Llama (MiniCPM5), Nanbeige and Spark so far")
     # (PaddleOCR-VL: its ERNIE-4.5 decoder, a dense model; the vision tower goes through
     # python -m rcdl.llm.vision)
     ernie = arch == "PaddleOCRVLForConditionalGeneration"
-    dense = arch == "Qwen3ForCausalLM" or ernie
+    llama = arch == "LlamaForCausalLM"   # MiniCPM5-2B: a dense Llama with MiniCPM's chat template
+    nanbeige = arch == "NanbeigeForCausalLM"  # Nanbeige4.3: a dense looped model
+    spark = arch == "Spark2_5ForCausalLM"     # Spark-X2.6: dense sliding/full attention, GELU, head gates
+    dense = arch == "Qwen3ForCausalLM" or ernie or llama or nanbeige or spark
     # (LFM3-VL and d1: the language model; the vision tower goes through python -m rcdl.llm.vision)
     liquid = arch in ("Lfm3ForCausalLM", "Lfm3VlForConditionalGeneration", "D1Model")
     d1 = arch == "D1Model"
@@ -757,7 +838,17 @@ def convert(src_dir, dst_dir, precision="fp16", rotate=True, seed=0, w4="", sour
     stops = [special[s] for s in ("<|im_end|>", "<|endoftext|>") if s in special]
     if ernie:  # its replies close with eos (</s>), the template's own end of a turn
         stops = [special[tcfg["eos_token"]]]
-    dialect = "lfm3" if liquid else "paddleocr_vl" if ernie else "qwen3" if dense else "qwen3.5"
+    if llama:  # MiniCPM5 closes turns with <|im_end|> or </s> (config eos_token_id [1, 130073])
+        stops = [special[s] for s in ("<|im_end|>", "</s>", "<|endoftext|>") if s in special]
+    if nanbeige:  # its template closes turns with the tokenizer's eos (<|im_end|>)
+        stops = [special[tcfg["eos_token"]]] if tcfg.get("eos_token") in special else stops
+    if spark:  # eos_token in tokenizer_config is an AddedToken object
+        e = tcfg.get("eos_token")
+        e = e.get("content") if isinstance(e, dict) else e
+        if e in special:
+            stops = [special[e]]
+    dialect = ("lfm3" if liquid else "paddleocr_vl" if ernie else "minicpm" if llama else
+               "nanbeige" if nanbeige else "spark" if spark else "qwen3" if dense else "qwen3.5")
     # StartLux-Decision folders: the typed-question read-out config travels with the weights, and
     # model.json records how the prompt is read (Instant folders read it bidirectionally).
     decision = None

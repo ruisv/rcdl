@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "json.h"
+#include "unicode_categories.h"
 #include "unicode_tables.h"
 
 namespace rcdl::llm {
@@ -271,6 +272,8 @@ std::string normalize_nfc(const std::string& s) {
 struct SplitCfg {
   bool marks = false;     // [\p{L}\p{M}]+ and alt4 excluding \p{M} (Qwen3.5)
   int num = 0;            // 0: \p{N}, 1: \p{N}{1,3}, 2: \p{N}+
+  bool cjk = false;       // [一-龥぀-ゟ゠-ヿ]+ (Spark)
+  bool spark = false;     // Spark's letter / punctuation / whitespace split
 };
 
 const char* kContractionHead = "(?i:'s|'t|'re|'ve|'m|'ll|'d)|";
@@ -298,6 +301,16 @@ bool classify_split(const std::string& pat, SplitCfg* gpt, int* numbers_max) {
   if (pat == "\\p{N}{1,3}") { *numbers_max = 3; return true; }
   if (pat == "\\p{N}+") { *numbers_max = -1; return true; }
   if (pat == "\\p{N}") { *numbers_max = 1; return true; }
+  if (pat == "[\xE4\xB8\x80-\xE9\xBE\xA5\xE3\x81\x80-\xE3\x82\x9F\xE3\x82\xA0-\xE3\x83\xBF]+") {
+    gpt->cjk = true;
+    return true;
+  }
+  static const char* kSpark =
+      "[!\"#$%&'()*+,\\-./:;<=>?@\\[\\\\\\]^_`{|}~][A-Za-z]+|[^\r\n\\p{L}\\p{P}\\p{S}]?[\\p{L}\\p{M}]+| ?[\\p{P}\\p{S}]+|[\r\n]|\\s+(?!\\S)|\\s+";
+  if (pat == kSpark) {
+    gpt->spark = true;
+    return true;
+  }
   return false;
 }
 
@@ -422,6 +435,120 @@ void split_numbers(const std::string& s, int max_digits, std::vector<std::string
   if (seg < cps.size()) out.push_back(s.substr(off[seg]));
 }
 
+bool cls_cjk(uint32_t cp) {
+  return (cp >= 0x4E00 && cp <= 0x9FA5) || (cp >= 0x3040 && cp <= 0x309F) || (cp >= 0x30A0 && cp <= 0x30FF);
+}
+
+std::vector<uint32_t> codepoints_of(const std::string& s, std::vector<size_t>* off) {
+  std::vector<uint32_t> cps;
+  for (size_t i = 0; i < s.size();) {
+    size_t n = 0;
+    cps.push_back(decode_one(s, i, &n));
+    if (off) off->push_back(i);
+    i += n;
+  }
+  return cps;
+}
+
+void split_cjk(const std::string& s, std::vector<std::string>& out) {
+  std::vector<size_t> off;
+  const std::vector<uint32_t> cps = codepoints_of(s, &off);
+  size_t i = 0, seg = 0;
+  while (i < cps.size()) {
+    if (cls_cjk(cps[i])) {
+      if (off[i] > off[seg]) out.push_back(s.substr(off[seg], off[i] - off[seg]));
+      size_t j = i;
+      while (j < cps.size() && cls_cjk(cps[j])) ++j;
+      out.push_back(utf8_slice(cps, off, s, i, j));
+      i = seg = j;
+    } else {
+      ++i;
+    }
+  }
+  if (seg < cps.size()) out.push_back(s.substr(off[seg]));
+}
+
+size_t spark_match_at(const std::vector<uint32_t>& c, size_t i) {
+  const size_t n = c.size();
+  const uint32_t ch = c[i];
+  auto is_letter = [](uint32_t x) { return cls_letter(x); };
+  auto is_mark = [](uint32_t x) { return cls_mark(x); };
+  auto is_ps = [](uint32_t x) { return x < kRawByte && unicode::is_punct_or_symbol(x); };
+  auto is_ascii_punct = [](uint32_t x) {
+    return x >= 0x21 && x <= 0x7E && !(x >= '0' && x <= '9') && !(x >= 'A' && x <= 'Z') && !(x >= 'a' && x <= 'z');
+  };
+  // 1. [ASCII punctuation][A-Za-z]+
+  if (is_ascii_punct(ch)) {
+    size_t j = i + 1;
+    while (j < n && ((c[j] >= 'A' && c[j] <= 'Z') || (c[j] >= 'a' && c[j] <= 'z'))) ++j;
+    if (j > i + 1) return j;
+  }
+  // 2. [^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+
+  if (is_letter(ch) || is_mark(ch)) {
+    size_t j = i;
+    while (j < n && (is_letter(c[j]) || is_mark(c[j]))) ++j;
+    return j;
+  }
+  if (ch != '\r' && ch != '\n' && !is_ps(ch) && i + 1 < n && (is_letter(c[i + 1]) || is_mark(c[i + 1]))) {
+    size_t j = i + 1;
+    while (j < n && (is_letter(c[j]) || is_mark(c[j]))) ++j;
+    return j;
+  }
+  // 3.  ?[\p{P}\p{S}]+
+  {
+    size_t j = i;
+    if (c[j] == ' ') ++j;
+    if (j < n && is_ps(c[j])) {
+      while (j < n && is_ps(c[j])) ++j;
+      return j;
+    }
+  }
+  // 4. [\r\n]
+  if (ch == '\r' || ch == '\n') return i + 1;
+  // 5. \s+(?!\S)
+  if (cls_space(ch)) {
+    size_t e = i;
+    while (e < n && cls_space(c[e])) ++e;
+    if (e == n) return e;
+    if (e - i >= 2) return e - 1;
+    return e;  // 6. \s+ (a single whitespace before a non-space)
+  }
+  return 0;
+}
+
+void split_spark(const std::string& s, std::vector<std::string>& out) {
+  std::vector<size_t> off;
+  const std::vector<uint32_t> cps = codepoints_of(s, &off);
+  size_t i = 0, seg = 0;
+  while (i < cps.size()) {
+    const size_t e = spark_match_at(cps, i);
+    if (e > i) {
+      if (off[i] > off[seg]) out.push_back(s.substr(off[seg], off[i] - off[seg]));
+      out.push_back(utf8_slice(cps, off, s, i, e));
+      i = seg = e;
+    } else {
+      ++i;
+    }
+  }
+  if (seg < cps.size()) out.push_back(s.substr(off[seg]));
+}
+
+void split_digits_individual(const std::string& s, std::vector<std::string>& out) {
+  std::vector<size_t> off;
+  const std::vector<uint32_t> cps = codepoints_of(s, &off);
+  size_t i = 0, seg = 0;
+  while (i < cps.size()) {
+    if (cls_number(cps[i])) {
+      if (off[i] > off[seg]) out.push_back(s.substr(off[seg], off[i] - off[seg]));
+      out.push_back(utf8_slice(cps, off, s, i, i + 1));
+      i = seg = i + 1;
+    } else {
+      ++i;
+    }
+  }
+  if (seg < cps.size()) out.push_back(s.substr(off[seg]));
+}
+
 // ── JSON helpers ───────────────────────────────────────────────────────────────────────
 
 using json::Value;
@@ -451,7 +578,7 @@ struct Tokenizer::Impl {
     bool special = false, lstrip = false, rstrip = false, single_word = false;
   };
   struct PreTok {
-    enum Kind { kSplitGpt, kSplitNumbers, kByteLevel, kMetaspace } kind;
+    enum Kind { kSplitGpt, kSplitNumbers, kSplitCjk, kSplitSpark, kDigits, kByteLevel, kMetaspace } kind;
     SplitCfg split;
     int numbers_max = 0;
     bool add_prefix_space = false;
@@ -662,11 +789,19 @@ void Tokenizer::Impl::load_json(const Value& root) {
           if (bool_field(n, "invert", false)) fail("Split with invert: true is not supported");
           PreTok p{};
           if (classify_split(rx->string(), &p.split, &p.numbers_max)) {
-            p.kind = p.numbers_max != 0 ? PreTok::kSplitNumbers : PreTok::kSplitGpt;
+            if (p.split.cjk) p.kind = PreTok::kSplitCjk;
+            else if (p.split.spark) p.kind = PreTok::kSplitSpark;
+            else p.kind = p.numbers_max != 0 ? PreTok::kSplitNumbers : PreTok::kSplitGpt;
             self.pretoks.push_back(p);
           } else {
             fail("unsupported Split regex: " + rx->string());
           }
+        } else if (t == "Digits") {
+          PreTok p{};
+          p.kind = PreTok::kDigits;
+          if (!bool_field(n, "individual_digits", false))
+            fail("Digits pre-tokenizer: only individual_digits: true is supported");
+          self.pretoks.push_back(p);
         } else if (t == "ByteLevel") {
           PreTok p{};
           p.kind = PreTok::kByteLevel;
@@ -792,6 +927,15 @@ void Tokenizer::Impl::apply_pretok(const PreTok& p, const std::string& s, bool a
       break;
     case PreTok::kSplitNumbers:
       split_numbers(s, p.numbers_max, out);
+      break;
+    case PreTok::kSplitCjk:
+      split_cjk(s, out);
+      break;
+    case PreTok::kSplitSpark:
+      split_spark(s, out);
+      break;
+    case PreTok::kDigits:
+      split_digits_individual(s, out);
       break;
     case PreTok::kByteLevel: {
       std::string t = s;

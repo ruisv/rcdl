@@ -194,6 +194,29 @@ std::string dump_json(const json::Value& v) {
   return "null";
 }
 
+// json.dumps with compact separators (',', ':') (the Spark tool definitions).
+std::string dump_json_compact(const json::Value& v) {
+  using T = json::Value;
+  switch (v.type) {
+    case T::kNull: return "null";
+    case T::kBool: return v.b ? "true" : "false";
+    case T::kNumber: return py_number(v);
+    case T::kString: return dump_string(v.str);
+    case T::kArray: {
+      std::string o = "[";
+      for (size_t i = 0; i < v.arr.size(); ++i) o += (i ? "," : "") + dump_json_compact(v.arr[i]);
+      return o + "]";
+    }
+    case T::kObject: {
+      std::string o = "{";
+      for (size_t i = 0; i < v.obj.size(); ++i)
+        o += (i ? "," : "") + dump_string(v.obj[i].first) + ":" + dump_json_compact(v.obj[i].second);
+      return o + "}";
+    }
+  }
+  return "null";
+}
+
 // Python str() of a JSON scalar (what the qwen3.5 XML parameter template uses).
 std::string py_str(const json::Value& v) {
   using T = json::Value;
@@ -580,7 +603,269 @@ std::string render_lfm3(const std::vector<Msg>& all, const std::vector<json::Val
   return out;
 }
 
-const char* kDialects[] = {"qwen2.5", "qwen3", "qwen3-instruct", "qwen3.5", "lfm3", "paddleocr_vl"};
+// ── MiniCPM5 ─────────────────────────────────────────────────────────────────────────────
+
+const char* kMinicpmToolsHead =
+    "# Tools\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>";
+const char* kMinicpmToolsTail =
+    "\n</tools>\n\nTool usage guidelines:\n- You may call zero or more functions. If no function calls are "
+    "needed, just answer normally and do not include any <function ... </function>.\n- When calling a function, "
+    "return an XML object within <function ... </function> using:\n<function "
+    "name=\"function-name\"><param name=\"param-name\">param-value</param></function>\n- param-value may be "
+    "multi-line. If it contains <, & or newline characters, wrap it in a CDATA block: <param "
+    "name=\"param-name\"><![CDATA[...multi-line value...]]></param>";
+
+std::string replace_all(std::string s, const std::string& from, const std::string& to) {
+  if (from.empty()) return s;
+  for (size_t pos = 0; (pos = s.find(from, pos)) != std::string::npos; pos += to.size()) s.replace(pos, from.size(), to);
+  return s;
+}
+
+std::string py_repr_string(const std::string& s) {
+  const bool has_sq = s.find('\'') != std::string::npos;
+  const bool has_dq = s.find('"') != std::string::npos;
+  const char q = (has_sq && !has_dq) ? '"' : '\'';
+  std::string o(1, q);
+  for (const unsigned char c : s) {
+    if (c == '\\') o += "\\\\";
+    else if (c == static_cast<unsigned char>(q)) o += std::string("\\") + char(q);
+    else if (c == '\n') o += "\\n";
+    else if (c == '\r') o += "\\r";
+    else if (c == '\t') o += "\\t";
+    else if (c < 0x20 || c == 0x7f) {
+      char buf[8];
+      std::snprintf(buf, sizeof buf, "\\x%02x", c);
+      o += buf;
+    } else {
+      o += char(c);
+    }
+  }
+  o += q;
+  return o;
+}
+
+// Python str() of a JSON value (what Jinja's {{ value }} prints for non-string values).
+std::string py_repr(const json::Value& v) {
+  using T = json::Value;
+  switch (v.type) {
+    case T::kNull: return "None";
+    case T::kBool: return v.b ? "True" : "False";
+    case T::kNumber: return py_number(v);
+    case T::kString: return py_repr_string(v.str);
+    case T::kArray: {
+      std::string o = "[";
+      for (size_t i = 0; i < v.arr.size(); ++i) o += (i ? ", " : "") + py_repr(v.arr[i]);
+      return o + "]";
+    }
+    case T::kObject: {
+      std::string o = "{";
+      for (size_t i = 0; i < v.obj.size(); ++i)
+        o += (i ? ", " : "") + py_repr_string(v.obj[i].first) + ": " + py_repr(v.obj[i].second);
+      return o + "}";
+    }
+  }
+  return "None";
+}
+
+std::string render_minicpm(const std::vector<Msg>& msgs, const std::vector<json::Value>& tools) {
+  std::string out = "<s>";
+  if (!tools.empty()) {
+    std::string defs = kMinicpmToolsHead;
+    for (const json::Value& t : tools) defs += "\n" + dump_json(t);
+    defs += kMinicpmToolsTail;
+    out += std::string(kImStart) + "system\n";
+    if (msgs[0].role == "system") {
+      const std::string& c = msgs[0].content;
+      if (c.find("<tool_def_sep>") != std::string::npos) out += replace_all(c, "<tool_def_sep>", defs);
+      else out += c + "\n\n" + defs;
+    } else {
+      out += ltrim_ws(defs);
+    }
+    out += std::string(kImEnd) + "\n";
+  } else if (msgs[0].role == "system") {
+    out += std::string(kImStart) + "system\n" + msgs[0].content + kImEnd + "\n";
+  }
+  const size_t n = msgs.size();
+  for (size_t i = 0; i < n; ++i) {
+    const Msg& m = msgs[i];
+    std::string content = m.content;
+    if (m.role == "user" || (m.role == "system" && i > 0)) {
+      out += std::string(kImStart) + m.role + "\n" + content + kImEnd + "\n";
+    } else if (m.role == "assistant") {
+      std::string reasoning;
+      if (m.has_rc) {
+        reasoning = m.rc;
+      } else if (content.find(kThinkClose) != std::string::npos) {
+        split_think(content, &reasoning, &content);
+      }
+      if (!reasoning.empty()) {
+        out += std::string(kImStart) + "assistant\n<think>\n" + strip_nl(reasoning) + "\n</think>\n\n" +
+               lstrip_nl(content);
+      } else if (content.find(kThinkOpen) == std::string::npos && content.find(kThinkClose) == std::string::npos) {
+        out += std::string(kImStart) + "assistant\n<think>\n\n</think>\n\n" + lstrip_nl(content);
+      } else {
+        out += std::string(kImStart) + "assistant\n" + content;
+      }
+      for (size_t j = 0; j < m.calls.size(); ++j) {
+        if ((j == 0 && !content.empty()) || j > 0) out += "\n";
+        out += "<function name=\"" + m.calls[j].first + "\">";
+        for (const auto& kv : m.calls[j].second.obj) {
+          out += "<param name=\"" + kv.first + "\">";
+          const json::Value& v = kv.second;
+          if (v.type == json::Value::kString && (v.str.find('<') != std::string::npos ||
+                                                 v.str.find('&') != std::string::npos ||
+                                                 v.str.find('\n') != std::string::npos))
+            out += "<![CDATA[" + v.str + "]]>";
+          else if (v.type == json::Value::kString)
+            out += v.str;
+          else
+            out += py_repr(v);
+          out += "</param>";
+        }
+        out += "</function>";
+      }
+      out += std::string(kImEnd) + "\n";
+    } else if (m.role == "tool") {
+      if (i == 0 || msgs[i - 1].role != "tool") out += std::string(kImStart) + "user";
+      out += "\n<tool_response>\n" + content + "\n</tool_response>";
+      if (i == n - 1 || msgs[i + 1].role != "tool") out += std::string(kImEnd) + "\n";
+    }
+  }
+  return out;
+}
+
+// ── Nanbeige4.3 ──────────────────────────────────────────────────────────────────────────
+
+const char* kNanbeigeToolsSystem =
+    "你是一位工具函数调用专家，你会得到一个问题和一组可能的工具函数。根据问题，你需要进行一个或多个函数/工具调用以实现目的，"
+    "请尽量尝试探索通过工具解决问题。\n如果没有一个函数可以使用，请直接使用自然语言回复用户。\n如果给定的问题缺少函数所需的参数，"
+    "请使用自然语言进行提问，向用户询问必要信息。\n如果调用结果已经足够回答用户问题，请对历史结果进行总结，使用自然语言回复用户。";
+const char* kNanbeigeDefaultSystem = "你是南北阁，一款由BOSS直聘自主研发并训练的专业大语言模型。";
+const char* kNanbeigeHermesHead =
+    "# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
+    "You are provided with function signatures within <tools></tools> XML tags:\n<tools>";
+const char* kNanbeigeHermesTail =
+    "\n</tools>\n\nFor each function call, output the function name and arguments within the following XML "
+    "format:\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n"
+    "<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n"
+    "</parameter>\n</function>\n</tool_call><|im_end|>\n";
+
+std::string render_nanbeige(const std::vector<Msg>& msgs, const std::vector<json::Value>& tools) {
+  std::string out;
+  if (!tools.empty()) {
+    out += std::string(kImStart) + "system\n";
+    if (msgs[0].role == "system") out += msgs[0].content + "\n\n";
+    else out += kNanbeigeToolsSystem;
+    out += kNanbeigeHermesHead;
+    for (const json::Value& t : tools) out += "\n" + dump_json(t);
+    out += kNanbeigeHermesTail;
+  } else {
+    out += std::string(kImStart) + "system\n" +
+           (msgs[0].role == "system" ? msgs[0].content : std::string(kNanbeigeDefaultSystem)) + kImEnd + "\n";
+  }
+  const size_t n = msgs.size();
+  for (size_t i = 0; i < n; ++i) {
+    const Msg& m = msgs[i];
+    std::string content = m.content;
+    if (m.role == "system") {
+      if (i > 0) fail("a system (or developer) message must come first");
+    } else if (m.role == "assistant") {
+      std::string reasoning;
+      if (m.has_rc) {
+        reasoning = m.rc;
+      } else if (content.find(kThinkClose) != std::string::npos) {
+        split_think(content, &reasoning, &content);
+      }
+      content = trim_ws(content);
+      reasoning = trim_ws(reasoning);
+      out += std::string(kImStart) + "assistant\n<think>\n" + reasoning + "\n</think>\n\n" + content;
+      for (size_t j = 0; j < m.calls.size(); ++j) {
+        if (j == 0) {
+          if (!trim_ws(content).empty())
+            out += "\n\n<tool_call>\n<function=" + m.calls[j].first + ">\n";
+          else
+            out += "<tool_call>\n<function=" + m.calls[j].first + ">\n";
+        } else {
+          out += "\n<tool_call>\n<function=" + m.calls[j].first + ">\n";
+        }
+        for (const auto& kv : m.calls[j].second.obj) {
+          out += "<parameter=" + kv.first + ">\n";
+          if (kv.second.type == json::Value::kString) out += kv.second.str;
+          else out += dump_json(kv.second);
+          out += "\n</parameter>\n";
+        }
+        out += "</function>\n</tool_call>";
+      }
+      out += std::string(kImEnd) + "\n";
+    } else if (m.role == "tool") {
+      if (i > 0 && msgs[i - 1].role != "tool") out += std::string(kImStart) + "user";
+      out += "\n<tool_response>\n" + content + "\n</tool_response>";
+      if (i == n - 1 || msgs[i + 1].role != "tool") out += std::string(kImEnd) + "\n";
+    } else if (!m.role.empty()) {
+      out += std::string(kImStart) + m.role + "\n" + content + kImEnd + "\n";
+    }
+  }
+  return out;
+}
+
+// ── Spark-X2.6 ───────────────────────────────────────────────────────────────────────────
+
+const char* kSparkBos = "<｜start▁of▁sentence｜>";
+const char* kSparkEos = "<｜end▁of▁sentence｜>";
+const char* kSparkReasoningHigh =
+    "\n`thinking_effort` guides on how much to think in your thinking channel (not including the response "
+    "channel), supported values include `low` and `high`.\nNow the system is invoked with `thinking_effort=high`.";
+
+std::string render_spark(const std::vector<Msg>& msgs, const std::vector<json::Value>& tools, bool thinking) {
+  std::string out = std::string(kSparkBos) + "<|System|>\n" + "you are a helpful assistant.";
+  if (thinking) out += kSparkReasoningHigh;
+  const std::string initial = msgs[0].role == "system" ? msgs[0].content : "";
+  if (!tools.empty()) {
+    out += "\n\n## Tools\nYou have access to the following functions:\n<tools>";
+    for (const json::Value& t : tools) {
+      const json::Value* fn = t.find("function");
+      if (!fn || fn->type != json::Value::kObject) fail("a tool needs function");
+      out += "\n" + dump_json_compact(*fn);
+    }
+    out += "\n</tools>";
+  }
+  if (!initial.empty()) out += "\n\n" + initial;
+  out += kSparkEos;
+  const size_t n = msgs.size();
+  for (size_t i = 0; i < n; ++i) {
+    const Msg& m = msgs[i];
+    if (m.role == "system") {
+      if (i > 0) out += std::string(kSparkBos) + "<|System|>\n" + m.content + kSparkEos;
+    } else if (m.role == "user") {
+      out += std::string(kSparkBos) + "<|User|>" + m.content + kSparkEos;
+    } else if (m.role == "assistant") {
+      const std::string rc = m.has_rc ? m.rc : "";
+      out += std::string(kSparkBos) + "<|Bot|>";
+      if (!rc.empty()) out += "<think>" + rc + "</think>";
+      else out += "</think>";
+      if (!m.content.empty()) out += m.content;
+      for (const auto& c : m.calls) {
+        out += "<tool_call>" + c.first;
+        for (const auto& kv : c.second.obj) {
+          out += "<arg_key>" + kv.first + "</arg_key><arg_value>";
+          if (kv.second.type == json::Value::kString) out += kv.second.str;
+          else out += dump_json(kv.second);
+          out += "</arg_value>";
+        }
+        out += "</tool_call>";
+      }
+      out += kSparkEos;
+    } else if (m.role == "tool") {
+      if (i == 0 || msgs[i - 1].role != "tool") out += std::string(kSparkBos) + "<|Tool|>";
+      out += "<tool_response>" + m.content + "</tool_response>";
+      if (i == n - 1 || msgs[i + 1].role != "tool") out += kSparkEos;
+    }
+  }
+  return out;
+}
+
+const char* kDialects[] = {"qwen2.5", "qwen3", "qwen3-instruct", "qwen3.5", "lfm3", "paddleocr_vl", "minicpm",
+                           "nanbeige", "spark"};
 
 }  // namespace
 
@@ -608,13 +893,16 @@ ChatFormat ChatFormat::load_model(const std::string& model_dir) {
 }
 
 bool ChatFormat::thinks() const {
-  return dialect_ == "qwen3" || dialect_ == "qwen3.5" || dialect_ == "lfm3";
+  return dialect_ == "qwen3" || dialect_ == "qwen3.5" || dialect_ == "lfm3" || dialect_ == "minicpm" ||
+         dialect_ == "nanbeige" || dialect_ == "spark";
 }
 
 std::string ChatFormat::opener(bool enable_thinking) const {
   if (dialect_ == "paddleocr_vl") return "Assistant:\n";
+  if (dialect_ == "spark")
+    return std::string(kSparkBos) + "<|Bot|>" + (enable_thinking ? "<think>" : "</think>");
   std::string tail;
-  if (dialect_ == "qwen3.5") {
+  if (dialect_ == "qwen3.5" || dialect_ == "minicpm" || dialect_ == "nanbeige") {
     tail = enable_thinking ? "<think>\n" : kClosedThink;
   } else if (dialect_ == "lfm3") {
     tail = enable_thinking ? kThinkOpen : std::string(kThinkOpen) + kThinkClose;
@@ -626,7 +914,6 @@ std::string ChatFormat::opener(bool enable_thinking) const {
 
 std::string ChatFormat::render_history(const std::vector<ChatMessage>& messages, bool enable_thinking,
                                        const std::vector<std::string>& tools_json) const {
-  (void)enable_thinking;
   std::vector<Msg> msgs = to_msgs(messages);
   std::vector<json::Value> tools = parse_tools(tools_json);
   if (dialect_ == "lfm3") return render_lfm3(msgs, tools, system_);
@@ -638,6 +925,9 @@ std::string ChatFormat::render_history(const std::vector<ChatMessage>& messages,
     fail("this model declares no tool-calling format (chat.dialect), so it cannot be given tools");
   if (dialect_.empty()) return render_plain(msgs);
   if (dialect_ == "qwen3.5") return render_qwen35(msgs, tools, system_);
+  if (dialect_ == "minicpm") return render_minicpm(msgs, tools);
+  if (dialect_ == "nanbeige") return render_nanbeige(msgs, tools);
+  if (dialect_ == "spark") return render_spark(msgs, tools, enable_thinking);
   return render_hermes(dialect_, msgs, tools, system_);
 }
 

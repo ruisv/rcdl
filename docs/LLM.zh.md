@@ -581,13 +581,13 @@ WantedBy=multi-user.target
 - `include/rcdl/llm/tokenizer.h`：`rcdl::llm::Tokenizer::load(path)` 读一个 Hugging Face
   `tokenizer.json`，`load_model(dir)` 读模型目录里 `model.json` 指定的那个。`encode(text)`（与
   Python 的 `Model.encode` 相同，不加特殊 token）、`decode(ids)`。支持 RCDL 转换出的各模型族用到的
-  管线：ByteLevel BPE（Qwen3.5、Qwen3、LFM3 的 GPT 式 Split 正则、LFM3 的 `ignore_merges`）、
-  Metaspace 与 byte-fallback BPE（PaddleOCR-VL 的 ERNIE、Nanbeige）、NFC 归一化、added tokens
-  （特殊与非特殊）。
+  管线：ByteLevel BPE（Qwen3.5、Qwen3、LFM3、MiniCPM5、Spark 的 GPT 式 Split 正则、MiniCPM5 的
+  数字 / Digits 切分、Spark 的中日韩文字 / 标点切分、LFM3 的 `ignore_merges`）、Metaspace 与
+  byte-fallback BPE（PaddleOCR-VL 的 ERNIE、Nanbeige）、NFC 归一化、added tokens（特殊与非特殊）。
 - `include/rcdl/llm/chat_format.h`：`rcdl::llm::ChatFormat::load_model(dir)` 按 `model.json` 的
-  `tokenizer.chat_dialect` 渲染对话（qwen3.5、qwen3、qwen2.5、qwen3-instruct、lfm3、paddleocr_vl，
-  空为 ChatML），支持 system/developer/user/assistant/tool 消息、思考模式与工具（回调文本与
-  `_chatfmt.py` 逐字节一致）。
+  `tokenizer.chat_dialect` 渲染对话（qwen3.5、qwen3、qwen2.5、qwen3-instruct、lfm3、paddleocr_vl、
+  minicpm、nanbeige、spark，空为 ChatML），支持 system/developer/user/assistant/tool 消息、思考模式
+  与工具（回调文本与 `_chatfmt.py` 逐字节一致）。
 - `include/rcdl/llm/vision.h`：`rcdl::llm::VisionEncoder::load(model_dir)` 读 `model.json` 的
   `vision` 块，准备图像并用 `rcdl::Engine` 跑 `.rnpu` 视觉编码器，返回 `Model::feedMixed` 所需的
   图像行与旋转位置（当前支持 Qwen3.5 的 ViT）。
@@ -652,6 +652,34 @@ rcdl-cli -m startlux-decision-v1.1-4b-autothink-w8 --decide request.json --space
   }
 }
 ```
+
+**其他 dense 模型族**（用同一个 `convert.py` 转换，目前均为纯文本）：
+
+- **MiniCPM5-2B**（`LlamaForCausalLM`，方言 `minicpm`）：Llama 式 dense 模型（42 层、GQA、
+  130,560 词表的字节级 BPE），使用 MiniCPM5 的 ChatML 式模板：BOS、空的闭合 think 块和
+  `<function name=...><param ...>` 形式的工具调用。
+- **Nanbeige4.3-3B**（`NanbeigeForCausalLM`，方言 `nanbeige`）：dense 模型，22 个物理层循环执行
+  `num_loops = 2` 次，每轮之间做最终 RMSNorm。转换后的 `model.json` 记录 `"layers": 22,
+  "loops": 2`；引擎共享物理层权重，为每个逻辑层保留独立的 KV cache（共 44 份），并在两轮之间
+  应用最终 norm。模板带有默认的南北阁 system prompt 和始终出现的 `<think>` 块。
+- **Spark-X2.6-4B**（`Spark2_5ForCausalLM`，方言 `spark`）：512 token 滑动窗口注意力与全注意力
+  混合的 dense 模型，按层类型使用不同的 RoPE（全注意力层 25% 部分旋转），每头一个 sigmoid 输出门，
+  MLP 使用 GELU。模板用 `<｜start▁of▁sentence｜>` 包裹对话轮次，角色标记为 `<|System|>`、
+  `<|User|>`、`<|Bot|>` 和 `<|Tool|>`。
+
+```bash
+python python/rcdl/llm/convert.py MiniCPM5-2B minicpm5-2b-w8 --precision w8
+python python/rcdl/llm/convert.py Nanbeige4.3-3B nanbeige4.3-3b-w8 --precision w8
+python python/rcdl/llm/convert.py Spark-X2.6-4B spark-x2.6-4b-w8 --precision w8
+rcdl-cli -m minicpm5-2b-w8 -p "用两句话介绍一下长江。"
+rcdl-cli -m nanbeige4.3-3b-w8 --space-split 12 -p "用两句话介绍一下长江。"
+rcdl-cli -m spark-x2.6-4b-w8 --space-split 18 -p "用两句话介绍一下长江。"
+```
+
+在 RK3588 上，大模型权重放不进单个 NPU 地址空间时可能需要 `--space-split L`：Nanbeige4.3-3B
+使用 `--space-split 12`，Spark-X2.6-4B 使用 `--space-split 18`（第二个地址空间放得太多时会分配
+失败）。上述模型都由原始 Hugging Face checkpoint 直接转换；目前只有 Qwen3.5 带 C++ 视觉编码器
+（[`VisionEncoder`](#c-与命令行工具)）。
 
 `llm_run`（随示例程序一起构建）在 token id 上运行转换好的模型，用于评测：
 
@@ -1281,6 +1309,9 @@ python -m rcdl.llm.convert Qwen3.5-0.8B qwen3.5-0.8b-fp16 --precision fp16
   - `weights.safetensors`：引擎布局的权重，加载时原地读取；
   - 两个分词器文件。
 - **选项：**`--no-rotate` 生成不带旋转的 `w8` 模型，用于对比（损失更大，见[精度](#精度)）；`--seed` 选择旋转的随机符号。
+- **架构：**转换器读取 Hugging Face `config.json` 里的 architecture，支持 Qwen3.5（hybrid 与 dense Qwen3）、
+  LFM3 / LFM3-VL、d1、PaddleOCR-VL 的 ERNIE-4.5、`LlamaForCausalLM`（MiniCPM5）、
+  `NanbeigeForCausalLM`（循环层，`num_loops`）以及 `Spark2_5ForCausalLM`（滑窗/全注意力、部分 RoPE、头门控、GELU）。
 
 **草稿词表：**
 
