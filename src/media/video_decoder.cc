@@ -115,7 +115,7 @@ constexpr int kGrowBy = 2;
 // and three that MPP wants to see free before it goes on with that.
 constexpr int kStreamMost = 26;
 constexpr auto kStuckAfter = std::chrono::seconds(2);
-// See endedInSilence().
+// See silence(): so long without a job done, and the VPU is not only kept busy by another program.
 constexpr auto kLastWait = std::chrono::seconds(5);
 constexpr auto kLookEvery = std::chrono::milliseconds(100);
 constexpr auto kAskedLately = std::chrono::milliseconds(500);
@@ -308,14 +308,17 @@ struct VideoDecoder::Impl {
   std::optional<Clock::time_point> waiting_;      // since when it has waited for the caller's frames
   std::atomic<Clock::time_point> asked_{Clock::time_point{}};  // and when the caller last waited, here or in feed()
   bool said_ = false;                             // and that was reported
-  std::optional<Clock::time_point> silent_;       // see endedInSilence()
-  Clock::time_point looked_{};
-  std::uint32_t jobs_ = 0;
+  struct Silence {                                // see silence()
+    std::optional<Clock::time_point> since;
+    Clock::time_point looked{};
+    std::uint32_t jobs = 0;
+  };
+  Silence silent_;                                // see endedInSilence()
   std::atomic<bool> eos_asked_{false};            // the end is to be fed, or was
   int short_times_ = 0;                           // pictures that came out of such a wait,
   std::uint64_t short_since_ = 0;                 // since this one
   std::atomic<int> slots_{0};                     // pool_->count, for the thread that feeds
-  std::optional<Clock::time_point> starved_;      // since when it has had no free buffer and given no picture
+  Silence starved_;                               // since when it has had no free buffer and given no picture
   bool grown_ = false;                            // and the pool has grown since the last picture
 
   mutable std::mutex mu_;
@@ -719,33 +722,41 @@ struct VideoDecoder::Impl {
     return frames - frames_before_ <= 1;
   }
 
+  // How long the VPU has done nothing for this decoder, since `s` was started at most. (A job of
+  // another program that hangs keeps the unit for seconds: time alone says nothing.)
+  Clock::duration silence(Silence& s) {
+    const auto now = Clock::now();
+    if (!s.since) s.since = now;
+    if (now - s.looked >= kLookEvery) {
+      s.looked = now;
+      const std::uint32_t done = jobsDone();
+      if (done != s.jobs) s.since = now;
+      s.jobs = done;
+    }
+    return now - *s.since;
+  }
+
   // Once the end was fed, MPP reports it after the last picture, however long that takes: another
   // program's job that hangs keeps the unit for half a second, and of a stream with B-pictures
   // several must be decoded before the first comes out. Until then flush()'s caller has to wait
   // (`waits`), since it takes "nothing" for the end. Some streams never get there. So a while
   // without a picture and without a job done by the VPU is the end as well, unless the decoder is
-  // short of buffers (`growing`); a longer one if the stream has had a picture to give.
+  // short of buffers (`growing`); a longer one if the stream has had a picture to give, or gave one
+  // (H.264 can be joined without an IDR picture).
   bool endedInSilence(bool growing, bool* waits) {
     *waits = false;
     if (!endFed() || growing) {
-      silent_.reset();
+      silent_.since.reset();
       return false;
     }
-    const auto now = Clock::now();
-    if (!silent_) silent_ = now;
-    if (now - looked_ >= kLookEvery) {
-      looked_ = now;
-      const std::uint32_t done = jobsDone();
-      if (done != jobs_) silent_ = now;
-      jobs_ = done;
-    }
-    if (now - *silent_ < (key_fed_ ? kLastWait : kStuckAfter)) {
+    const bool gave = gaveAny();
+    if (silence(silent_) < (key_fed_ || gave ? kLastWait : kStuckAfter)) {
       *waits = true;
       return false;
     }
     std::lock_guard<std::mutex> lock(mu_);
     eos_seen = true;
-    if (frames > frames_before_) {
+    if (gave) {
       std::fprintf(stderr, "RCDL VideoDecoder: the %s decoder did not report the end of the stream and the VPU has "
                    "done nothing for a while: taken for ended. Pictures are missing if another program held the VPU.\n",
                    codecName(cfg.codec));
@@ -760,13 +771,15 @@ struct VideoDecoder::Impl {
     return mpi->control(ctx, MPP_DEC_QUERY, &q) == MPP_OK ? q.dec_hw_run_cnt : 0;
   }
 
+  bool gaveAny() {
+    std::lock_guard<std::mutex> lock(mu_);
+    return frames > frames_before_;
+  }
+
   // At the end of the stream. (Without a key picture, or without any input, there was nothing to give.)
   void checkGaveAny() {
     checkTurned();
-    {
-      std::lock_guard<std::mutex> lock(mu_);
-      if (frames > frames_before_ || !key_fed_) return;
-    }
+    if (gaveAny() || !key_fed_) return;
     throw Error(-1, std::string("VideoDecoder: the ") + codecName(cfg.codec) + " stream ended and not one picture " +
                 "came out: it is damaged, or of a format or size that " + chipName() + "'s VPU does not decode, or another program held the VPU");
   }
@@ -940,22 +953,22 @@ struct VideoDecoder::Impl {
       waiting_.reset();
     }
     if (unused >= (stuck ? 3 : 1) || (holds_more && !ended)) {
-      starved_.reset();
+      starved_.since.reset();
       return false;
     }
     const auto now = Clock::now();
-    if (!starved_) starved_ = now;
+    if (!starved_.since) starved_.since = now;
     const int most = holds_more ? kMaxSlots : std::min(kStreamMost + allowed, kMaxSlots);
     if (pool_->count >= most) {
-      if (stuck && unused <= 0 && now - *starved_ >= kStuckAfter) {
+      if (stuck && unused <= 0 && silence(starved_) >= kLastWait) {
         throw Error(-1, "VideoDecoder: the stream takes all " + std::to_string(pool_->count) +
                     " frame buffers and gives no picture");
       }
       return stuck && unused <= 0;
     }
     const auto patience = grown_ ? kStarvedAgain : unused > 0 || holds_more ? kStarvedPerhaps : kStarvedAfter;
-    if (now - *starved_ < patience) return true;
-    starved_.reset();
+    if (now - *starved_.since < patience) return true;
+    starved_.since.reset();
     grown_ = true;
     addSlots(most);
     return true;
@@ -1196,9 +1209,9 @@ struct VideoDecoder::Impl {
       }
 
       ++taken_;
-      silent_.reset();
+      silent_.since.reset();
       waiting_.reset();
-      starved_.reset();
+      starved_.since.reset();
       grown_ = false;
       if (mpp_frame_get_info_change(frame) != 0) {
         // The info-change frame is a description, never a picture; it goes back
@@ -1300,14 +1313,14 @@ bool VideoDecoder::decode(const std::uint8_t* data, std::size_t size, VideoFrame
 
 bool VideoDecoder::flush(VideoFrame& out) {
   // MPP's input may be full when the VPU is busy: then the end is not fed yet, and "nothing" is not
-  // the end either.
-  const auto give_up = Clock::now() + kStuckAfter;
+  // the end either, as long as the VPU works.
+  Impl::Silence before_end;
   do {
     feedEndOfStream();
     if (impl_->mjpeg) return impl_->mjpeg->receive(out);
     if (auto* s = impl_->soft.load()) return s->receive(out, 0);
     if (impl_->recv(out, kFlushWaitMs, true)) return true;
-  } while (!impl_->endFed() && Clock::now() < give_up);
+  } while (!impl_->endFed() && impl_->silence(before_end) < kLastWait);
   return false;
 }
 
@@ -1341,9 +1354,9 @@ void VideoDecoder::reset() {
   impl_->key_search_.reset();
   impl_->waiting_.reset();
   impl_->frames_before_ = impl_->frames;
-  impl_->silent_.reset();
+  impl_->silent_.since.reset();
   impl_->eos_asked_ = false;
-  impl_->starved_.reset();
+  impl_->starved_.since.reset();
   impl_->grown_ = false;
 }
 

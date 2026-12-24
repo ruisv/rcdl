@@ -396,7 +396,8 @@ def test_the_size_may_change_and_change_back():
 
 def test_an_interlaced_stream_may_get_smaller():
     """Interlaced H.264 goes through the deinterlacer, which holds pictures back. At a change of the
-    size, and above all to a smaller one, those must still come. (It then gives one picture more than
+    size, and above all to a smaller one, those must still come: a patched MPP once dropped one at every
+    change to a smaller size, when the buffers are the caller's, as here. (It then gives one picture more than
     at the end of the stream; so the parts are compared with each other, too.)"""
     if FFMPEG is None or "libx264" not in run("-hide_banner", "-encoders").decode():
         pytest.skip("needs the ffmpeg program with libx264")
@@ -729,7 +730,7 @@ SHIM = r"""
 #include <string.h>
 #include <unistd.h>
 /* RCDL_TEST_SLOW=vpu:MS, every wait for a job of the VPU late, as when another program's jobs hang in the
-   unit; once:MS, only the fifth of them; heap:MS, every frame buffer slow to get; noend, MPP does not report the end of a stream. */
+   unit; job<N>:MS, only the N-th of them; heap:MS, every frame buffer slow to get; noend, MPP does not report the end of a stream. */
 static const char* want(const char* what) {
   const char* v = getenv("RCDL_TEST_SLOW");
   return v && !strncmp(v, what, strlen(what)) ? v + strlen(what) : NULL;
@@ -741,7 +742,8 @@ int ioctl(int fd, unsigned long req, ...) {
   const char kind = (req >> 8) & 0xff;
   static int waits;
   const int waiting = kind == 'v' && arg && (*(unsigned*)arg & ~0xffu) == 0x300; /* MPP_CMD_POLL_* */
-  const char* ms = waiting ? (want("once:") ? (++waits == 5 ? want("once:") : NULL) : want("vpu:")) : kind == 'H' && (req & 0xff) == 0 ? want("heap:") : NULL;
+  const char* job = want("job");
+  const char* ms = waiting ? (job ? (++waits == atoi(job) ? strchr(job, ':') + 1 : NULL) : want("vpu:")) : kind == 'H' && (req & 0xff) == 0 ? want("heap:") : NULL;
   if (ms) usleep(atoi(ms) * 1000);
   return real(fd, req, arg);
 }
@@ -783,16 +785,32 @@ print(n, time.monotonic() - t, d.end_of_stream)
 
 
 @pytest.mark.parametrize("codec", ["h264", "h265"])
-@pytest.mark.parametrize("slow", ["vpu:800", "once:3000"])
+@pytest.mark.parametrize("slow", ["vpu:800", "job5:3000", "job9:3000"])
 @pytest.mark.parametrize("reader", [False, True])
 def test_the_end_waits_as_long_as_the_vpu_works(tmp_path, codec, slow, reader):
-    """Of B-pictures several are decoded before one comes out: silence, but no end. Nor is one long stall."""
+    """Of B-pictures several are decoded before one comes out: silence, but no end. Nor is one long stall,
+    also when a reader has fed everything and only the last pictures are missing."""
     if reader and not FFMPEG_IN_RCDL:
         pytest.skip("needs a build with FFmpeg")
     code = ("slow(); print(sum(1 for _ in rcdl.MediaReader(sys.argv[1])))" if reader else
             f"d = rcdl.VideoDecoder(codec='{codec}'); slow(); d.feed(es)" + COUNT)
     out, err = shimmed(tmp_path, slow, code, bframes="5:b-adapt=0", frames=10, codec=codec)
     assert out[0] == "10" and "taken for ended" not in err, (out, err[-600:])
+
+
+def test_a_stream_joined_without_an_idr_picture_waits_as_long(tmp_path):
+    """H.264 with open groups, from its second group on: pictures come, though no IDR picture was ever fed."""
+    code = """
+def types(a):
+    return [a[i + 3] & 31 for i in range(len(a) - 3) if a[i:i + 3] == b"\\0\\0\\1"]
+first = next(i for i, a in enumerate(aus) if i and 6 in types(a) and 7 in types(a))
+assert not any(5 in types(a) for a in aus[first:])
+d = rcdl.VideoDecoder(codec="h264"); slow(); d.feed(b"".join(aus[first:]))
+""" + COUNT
+    kind = "3:b-adapt=0:open-gop=1:keyint=10:min-keyint=10:scenecut=0"
+    calm, _ = shimmed(tmp_path, "none", code, kind, 30)
+    out, err = shimmed(tmp_path, "job9:3000", code, kind, 30)
+    assert int(calm[0]) >= 15 and out[0] == calm[0] and out[2] == "True" and "taken for ended" not in err, (calm, out, err[-600:])
 
 
 def test_flush_waits_for_a_busy_vpu(tmp_path):
@@ -806,17 +824,21 @@ def test_flush_waits_while_the_buffers_are_made(tmp_path):
     assert out[0] == "6" and out[2] == "True"
 
 
-def test_flush_feeds_the_end_when_the_input_is_full(tmp_path):
-    """The bytes kept back from the last chunk go in first, and then there is no room for the end."""
-    out, _ = shimmed(tmp_path, "vpu:400", """
-d = rcdl.VideoDecoder(codec="h265"); slow(); k = 0
+@pytest.mark.parametrize("slow, receives", [("vpu:400", False), ("job5:3000", True)])
+def test_flush_feeds_the_end_when_the_input_is_full(tmp_path, slow, receives):
+    """The bytes kept back from the last chunk go in first, and then there is no room for the end. One
+    job that hangs for 3 s, met by a full input, once made flush() give up with pictures left."""
+    out, _ = shimmed(tmp_path, slow, f"receives = {receives}" + """
+d = rcdl.VideoDecoder(codec="h265"); slow(); k = got = 0
 aus[1:] = [a[4:] for a in aus[1:]]
 for a in aus:  # (every chunk has the next one's start code)
-    if not d.feed(a + b"\\0\\0\\0\\1", timeout_ms=100): break
+    if not d.feed(a + b"\\0\\0\\0\\1", timeout_ms=200): break
     k += 1
-print(k)
-""" + COUNT, frames=30, codec="h265")
-    assert 0 < int(out[0]) < 30 and out[1] == out[0] and out[3] == "True", out
+    while receives and (p := d.receive(20)) is not None: got += 1; p.release()
+print(k, got)
+""" + COUNT, frames=40, codec="h265")
+    fed, got, rest = map(int, out[:3])
+    assert 0 < fed < 40 and got + rest == fed and out[4] == "True", out
 
 
 @pytest.mark.parametrize("bframes", [0, 3])

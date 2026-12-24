@@ -94,7 +94,7 @@ class VideoDecoder : public ManagedNode {
   // The stream is over (the node stops, another format comes): the pictures the decoder still
   // holds, for their order or because their end was not seen yet, go out too. Takes a few
   // milliseconds; about 2 s when another program keeps the VPU busy or the decoder gives nothing
-  // any more (it then ends by itself).
+  // any more. (The decoder itself would wait up to 5 s for a stalled VPU; a node must stop sooner.)
   void finish() {
     if (!dec_ || !pub_) return;
     try {
