@@ -193,6 +193,8 @@ add_library(rcdl SHARED
   src/pipeline/tracking_pipeline.cc
   src/llm/weights.cc
   src/llm/vision.cc
+  src/llm/tokenizer.cc
+  src/llm/chat_format.cc
   src/llm/qwen35.cc)
 target_link_libraries(rcdl PRIVATE $<BUILD_INTERFACE:rcdl_npu>)  # Engine runs .rnpu models on the open backend
 add_library(rcdl::rcdl ALIAS rcdl)
@@ -291,6 +293,11 @@ if(RCDL_BUILD_EXAMPLES)
   endif()
   rcdl_example(model_info)
   rcdl_example(llm_run)  # a converted language model: perplexity, greedy tokens, timing
+  # rcdl-cli: a converted model from the shell — tokenizer, chat template, streaming text
+  add_executable(rcdl-cli examples/llm_cli.cc)
+  target_link_libraries(rcdl-cli PRIVATE rcdl::rcdl)
+  set_target_properties(rcdl-cli PROPERTIES
+    BUILD_RPATH "${RCDL_RPATH}" INSTALL_RPATH "${RCDL_RPATH}")
   rcdl_example(npu_bench)
   rcdl_example(dma_buf_probe)
   rcdl_example(rga_probe)

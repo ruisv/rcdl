@@ -668,10 +668,43 @@ the request.
 **The sampler** (`include/rcdl/llm/sampler.h`) picks the next token. It supports temperature,
 top-k, top-p, min-p, typical-p, the repetition, frequency and presence penalties, and logit bias.
 
-The model works on token ids; tokenizing is the caller's job. CMake finds the library with
-`find_package(rcdl)` ([INSTALL.md](INSTALL.md)).
+**Tokenizer and chat templates** (no Python needed):
 
-`llm_run` (built with the examples) runs a converted model on token ids:
+- `include/rcdl/llm/tokenizer.h`: `rcdl::llm::Tokenizer::load(path)` loads a Hugging Face
+  `tokenizer.json`; `load_model(dir)` loads the one `model.json` names in a converted model
+  directory. `encode(text)` (like Python's `Model.encode`: no special tokens added) and
+  `decode(ids)`. The pipelines of the model families RCDL converts are supported: ByteLevel BPE
+  (Qwen3.5, Qwen3, LFM3 — the GPT-style Split regex, LFM3's `ignore_merges`), Metaspace and
+  byte-fallback BPE (PaddleOCR-VL's ERNIE, Nanbeige), NFC normalization, added tokens (special
+  and not).
+- `include/rcdl/llm/chat_format.h`: `rcdl::llm::ChatFormat::load_model(dir)` renders conversations
+  in the dialect `model.json` names (`tokenizer.chat_dialect`: qwen3.5, qwen3, qwen2.5,
+  qwen3-instruct, lfm3, paddleocr_vl; empty is ChatML), with system/developer/user/assistant/tool
+  messages, thinking and tools — byte for byte what Python's `_chatfmt.py` renders.
+
+The model itself works on token ids; use these two classes for the text side in your own C++.
+CMake finds the library with `find_package(rcdl)` ([INSTALL.md](INSTALL.md)).
+
+`rcdl-cli` (built with the examples, C++ only, no Python) is the command-line tool, like
+llama.cpp's `llama-cli`:
+
+```bash
+rcdl-cli -m qwen3.5-0.8b-w8 -p "Introduce the Yangtze in two sentences."  # one turn, streaming
+rcdl-cli -m qwen3.5-0.8b-w8 -i                    # chat on stdin: one message a line (/exit, /reset)
+rcdl-cli -m qwen3.5-0.8b-w8 -s "You are a poet." -p "Write a poem" -n 128 --temp 0.7 --top-p 0.9
+rcdl-cli -m qwen3.5-0.8b-w8 --raw -p "The capital of France is"   # completion, no chat template
+rcdl-cli -m qwen3.5-0.8b-w8 -p "Hello" --show-prompt --tokenize   # rendered prompt / token ids, no model load
+```
+
+Greedy by default (`--temp 0`), thinking off (`--think` turns it on); `-n/--predict -1` generates
+until EOS or the context is full; `--top-k`, `--min-p`, `--repeat-penalty`, `--repeat-last-n`,
+`--presence-penalty`, `--frequency-penalty` and `--seed` are the sampling knobs;
+`-c/--ctx-size`, `-t/--threads`, `--chunk`, `--core`, `--no-spec`, `--no-overlap`,
+`--cpu-attention` and `--front HOST:PORT` map to `LoadOptions`. The reply goes to stdout;
+load info, timings (`--no-stats` off) and the prompt preview of `-v` go to stderr. `rcdl-cli
+--help` lists everything.
+
+`llm_run` (built with the examples) runs a converted model on token ids, for evaluation:
 
 ```bash
 llm_run qwen3.5-0.8b-w8 bench --prompt 512 --tokens 64      # prompt and decode speed

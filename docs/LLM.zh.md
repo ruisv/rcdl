@@ -576,9 +576,40 @@ WantedBy=multi-user.target
 
 **采样器**（`include/rcdl/llm/sampler.h`）负责选出下一个 token，支持 temperature、top-k、top-p、min-p、typical-p，重复、频率和存在惩罚，以及 logit bias。
 
-模型只处理 token id，分词由调用方负责。CMake 用 `find_package(rcdl)` 找到这个库（见 [INSTALL.md](INSTALL.md)）。
+**分词与对话模板**（不需要 Python）：
 
-`llm_run`（随示例程序一起构建）在 token id 上运行转换好的模型：
+- `include/rcdl/llm/tokenizer.h`：`rcdl::llm::Tokenizer::load(path)` 读一个 Hugging Face
+  `tokenizer.json`，`load_model(dir)` 读模型目录里 `model.json` 指定的那个。`encode(text)`（与
+  Python 的 `Model.encode` 相同，不加特殊 token）、`decode(ids)`。支持 RCDL 转换出的各模型族用到的
+  管线：ByteLevel BPE（Qwen3.5、Qwen3、LFM3 的 GPT 式 Split 正则、LFM3 的 `ignore_merges`）、
+  Metaspace 与 byte-fallback BPE（PaddleOCR-VL 的 ERNIE、Nanbeige）、NFC 归一化、added tokens
+  （特殊与非特殊）。
+- `include/rcdl/llm/chat_format.h`：`rcdl::llm::ChatFormat::load_model(dir)` 按 `model.json` 的
+  `tokenizer.chat_dialect` 渲染对话（qwen3.5、qwen3、qwen2.5、qwen3-instruct、lfm3、paddleocr_vl，
+  空为 ChatML），支持 system/developer/user/assistant/tool 消息、思考模式与工具（回调文本与
+  `_chatfmt.py` 逐字节一致）。
+
+模型本身只处理 token id；构建自己的程序时用上面这两个类做文本接口即可。CMake 用
+`find_package(rcdl)` 找到这个库（见 [INSTALL.md](INSTALL.md)）。
+
+`rcdl-cli`（随示例程序一起构建，纯 C++，不依赖 Python）是类似 llama.cpp `llama-cli` 的命令行：
+
+```bash
+rcdl-cli -m qwen3.5-0.8b-w8 -p "用两句话介绍一下长江。"        # 单轮对话（流式输出）
+rcdl-cli -m qwen3.5-0.8b-w8 -i                                # 交互式多轮（/exit 退出，/reset 清空）
+rcdl-cli -m qwen3.5-0.8b-w8 -s "You are a poet." -p "写一首诗" -n 128 --temp 0.7 --top-p 0.9
+rcdl-cli -m qwen3.5-0.8b-w8 --raw -p "The capital of France is"   # 纯补全，不加对话模板
+rcdl-cli -m qwen3.5-0.8b-w8 -p "你好" --show-prompt --tokenize      # 只看渲染出的 prompt / token id（不加载模型）
+```
+
+默认贪心（`--temp 0`）、关思考（`--think` 打开）；`-n/--predict -1` 生成到 EOS 或上下文满；
+`--top-k`、`--min-p`、`--repeat-penalty`、`--repeat-last-n`、`--presence-penalty`、
+`--frequency-penalty`、`--seed` 是采样参数；`-c/--ctx-size`、`-t/--threads`、`--chunk`、`--core`、
+`--no-spec`、`--no-overlap`、`--cpu-attention`、`--front HOST:PORT` 对应 `LoadOptions`；回复写到
+stdout，加载信息、耗时统计（`--no-stats` 关闭）和 `-v` 的 prompt 预览写到 stderr。`rcdl-cli --help`
+列出全部选项。
+
+`llm_run`（随示例程序一起构建）在 token id 上运行转换好的模型，用于评测：
 
 ```bash
 llm_run qwen3.5-0.8b-w8 bench --prompt 512 --tokens 64      # prompt 与生成速度
