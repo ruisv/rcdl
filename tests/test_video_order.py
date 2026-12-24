@@ -436,6 +436,23 @@ def test_a_full_pool_is_no_error_while_pictures_come():
     assert n == len(want)
 
 
+def test_a_caller_that_keeps_every_picture_is_told_in_the_end():
+    """All buffers there can be, every one with the caller: an error, and only after 5 s without a job of the VPU."""
+    if FFMPEG is None or "libx264" not in run("-hide_banner", "-encoders").decode():
+        pytest.skip("needs the ffmpeg program with libx264")
+    es = run("-f", "lavfi", "-i", "testsrc2=s=320x192:r=25", "-frames:v", "90", "-pix_fmt", "yuv420p", "-c:v", "libx264",
+             "-x264-params", "bframes=0", "-f", "h264", "-")
+    dec, held = rcdl.VideoDecoder(codec="h264", extra_buffers=1), []
+    dec.feed(es)
+    with pytest.raises(RuntimeError, match="takes all 64 frame buffers"):
+        while True:
+            began = time.monotonic()
+            frame = dec.flush()
+            assert frame is not None, f"ended after {len(held)} pictures"
+            held.append(frame)
+    assert 4.9 < time.monotonic() - began < 7 and len(held) > 40
+
+
 def damaged(es, codec, at):
     """The stream with the data of access unit `at` overwritten from its middle on."""
     b = starts(es, codec) + [len(es)]
@@ -798,19 +815,21 @@ def test_the_end_waits_as_long_as_the_vpu_works(tmp_path, codec, slow, reader):
     assert out[0] == "10" and "taken for ended" not in err, (out, err[-600:])
 
 
-def test_a_stream_joined_without_an_idr_picture_waits_as_long(tmp_path):
-    """H.264 with open groups, from its second group on: pictures come, though no IDR picture was ever fed."""
+@pytest.mark.parametrize("slow, length", [("job2:4000", 6), ("job9:3000", 20)])
+def test_a_stream_joined_without_an_idr_picture_waits_as_long(tmp_path, slow, length):
+    """H.264 with open groups, from its second group on: pictures come, though no IDR picture was ever fed.
+    The stall comes right after the first of them, when all of a short stream is in, or later."""
     code = """
 def types(a):
     return [a[i + 3] & 31 for i in range(len(a) - 3) if a[i:i + 3] == b"\\0\\0\\1"]
 first = next(i for i, a in enumerate(aus) if i and 6 in types(a) and 7 in types(a))
 assert not any(5 in types(a) for a in aus[first:])
-d = rcdl.VideoDecoder(codec="h264"); slow(); d.feed(b"".join(aus[first:]))
-""" + COUNT
+d = rcdl.VideoDecoder(codec="h264"); slow(); d.feed(b"".join(aus[first:][:LENGTH]))
+""".replace("LENGTH", str(length)) + COUNT
     kind = "3:b-adapt=0:open-gop=1:keyint=10:min-keyint=10:scenecut=0"
     calm, _ = shimmed(tmp_path, "none", code, kind, 30)
-    out, err = shimmed(tmp_path, "job9:3000", code, kind, 30)
-    assert int(calm[0]) >= 15 and out[0] == calm[0] and out[2] == "True" and "taken for ended" not in err, (calm, out, err[-600:])
+    out, err = shimmed(tmp_path, slow, code, kind, 30)
+    assert int(calm[0]) >= length - 5 and out[0] == calm[0] and out[2] == "True" and "taken for ended" not in err, (calm, out, err[-600:])
 
 
 def test_flush_waits_for_a_busy_vpu(tmp_path):
@@ -824,10 +843,10 @@ def test_flush_waits_while_the_buffers_are_made(tmp_path):
     assert out[0] == "6" and out[2] == "True"
 
 
-@pytest.mark.parametrize("slow, receives", [("vpu:400", False), ("job5:3000", True)])
+@pytest.mark.parametrize("slow, receives", [("vpu:400", False), ("job5:4000", True)])
 def test_flush_feeds_the_end_when_the_input_is_full(tmp_path, slow, receives):
     """The bytes kept back from the last chunk go in first, and then there is no room for the end. One
-    job that hangs for 3 s, met by a full input, once made flush() give up with pictures left."""
+    job that hangs for 4 s, met by a full input, once made flush() give up with pictures left."""
     out, _ = shimmed(tmp_path, slow, f"receives = {receives}" + """
 d = rcdl.VideoDecoder(codec="h265"); slow(); k = got = 0
 aus[1:] = [a[4:] for a in aus[1:]]

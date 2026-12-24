@@ -314,6 +314,7 @@ struct VideoDecoder::Impl {
     std::uint32_t jobs = 0;
   };
   Silence silent_;                                // see endedInSilence()
+  std::uint32_t jobs_before_ = 0;                 // jobsDone() when the stream began
   std::atomic<bool> eos_asked_{false};            // the end is to be fed, or was
   int short_times_ = 0;                           // pictures that came out of such a wait,
   std::uint64_t short_since_ = 0;                 // since this one
@@ -741,8 +742,9 @@ struct VideoDecoder::Impl {
   // several must be decoded before the first comes out. Until then flush()'s caller has to wait
   // (`waits`), since it takes "nothing" for the end. Some streams never get there. So a while
   // without a picture and without a job done by the VPU is the end as well, unless the decoder is
-  // short of buffers (`growing`); a longer one if the stream has had a picture to give, or gave one
-  // (H.264 can be joined without an IDR picture).
+  // short of buffers (`growing`); a longer one if the stream has had a picture to give: a key
+  // picture went in, or one came out, or the VPU has worked on it (H.264 can be joined without an
+  // IDR picture).
   bool endedInSilence(bool growing, bool* waits) {
     *waits = false;
     if (!endFed() || growing) {
@@ -750,7 +752,8 @@ struct VideoDecoder::Impl {
       return false;
     }
     const bool gave = gaveAny();
-    if (silence(silent_) < (key_fed_ || gave ? kLastWait : kStuckAfter)) {
+    const auto quiet = silence(silent_);  // (first: it looks at the jobs)
+    if (quiet < (key_fed_ || gave || silent_.jobs != jobs_before_ ? kLastWait : kStuckAfter)) {
       *waits = true;
       return false;
     }
@@ -1336,7 +1339,10 @@ void VideoDecoder::reset() {
   // afterwards, when there is nothing left in flight to disagree with them.
   if (impl_->mjpeg) return impl_->mjpeg->reset();
   if (auto* s = impl_->soft.load()) return s->reset();
-  if (impl_->ctx != nullptr) mpp::check(impl_->mpi->reset(impl_->ctx), "MppApi::reset");
+  if (impl_->ctx != nullptr) {
+    mpp::check(impl_->mpi->reset(impl_->ctx), "MppApi::reset");
+    impl_->silent_.jobs = impl_->jobs_before_ = impl_->jobsDone();
+  }
   {
     std::lock_guard<std::mutex> lock(impl_->tail_mu_);
     impl_->tail_.clear();
