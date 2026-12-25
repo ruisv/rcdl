@@ -208,3 +208,26 @@ def test_the_runtimes_int8_table(op, c, tmp_path, monkeypatch):
     y = net.layer(y)
     net.end(y, f"{op} {list(c)}", net.shape)
     judge(net, "int8", tmp_path)
+
+
+@pytest.mark.parametrize("left", [False, True], ids=["last", "first"])
+@pytest.mark.parametrize("op", ["Add", "Sub", "Mul", "Div"])
+def test_older_runtimes_read_an_int8_models_constants_right(op, left, tmp_path):
+    """Up to 0.13.0 the runtime's int8 table takes a [C] beside a [1, C, H, C] map for a value per channel, so the
+    compiler writes no such constant: a [1, C] says the same, and is read right."""
+    from rnpu import mpack
+    net = Net((1, 16, 16, 16), 11)
+    y = net.add("MaxPool", [net.layer("x")], kernel_shape=[3, 3], pads=[1] * 4)  # (nothing before it to fold into)
+    if op == "Div":
+        y = net.add("Sigmoid", [y])
+    c = net.k(net.rng.uniform(.5, 3, 16).astype(F))
+    net.end(net.layer(net.add(op, [c, y] if left else [y, c])), op, net.shape)
+    onnx.save(net.model(), str(tmp_path / "m.onnx"))
+    np.save(tmp_path / "x.npy", net.rng.uniform(-1, 1, net.shape).astype(F))
+    (tmp_path / "list").write_text(str(tmp_path / "x.npy") + "\n")
+    with contextlib.redirect_stdout(io.StringIO()):
+        compiler.main([str(tmp_path / "m.onnx"), str(tmp_path / "m.rnpu"), "--precision", "int8", "--plain-input", "--input-type", "f32",
+                       "--calib", str(tmp_path / "list")])
+    m = mpack.loads((tmp_path / "m.rnpu").read_bytes())
+    seen = [list(m["tensors"][i]["shape"]) for n in m["nodes"] if n["op"] == op for i in n["in"] if i >= 0 and "data" in m["tensors"][i]]
+    assert seen == [[1, 16]], seen
