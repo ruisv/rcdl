@@ -29,7 +29,7 @@ for _c in "$HOME/conda" "$HOME/miniforge3" "$HOME/miniconda3" /opt/conda; do
   if [ -f "$_c/etc/profile.d/conda.sh" ]; then
     # shellcheck disable=SC1091
     source "$_c/etc/profile.d/conda.sh"
-    if conda env list | grep -qE '^\s*rcdl\s'; then conda activate rcdl; fi
+    if conda env list | grep -E '^\s*rcdl\s' >/dev/null; then conda activate rcdl; fi
     break
   fi
 done

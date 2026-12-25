@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- `scripts/fetch_models.sh FILE` often refused a file that is in its list with `not in the registry`. Without arguments, or with a directory such as `qwen3.5`, it worked.
+
 ## [0.13.0] - 2026-12-25
 
 **Mostly fixes:** the decoder no longer stops, loses pictures or gives them out of order, and several cases that returned wrong results without a word are cured. The video library `rockchip-mpp` moves to build 2 with it.

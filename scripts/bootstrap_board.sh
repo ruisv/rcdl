@@ -33,7 +33,7 @@ echo ">> using conda at $(dirname "$(dirname "$(dirname "$CONDA_SH")")")"
 source "$CONDA_SH"
 
 spec="$HOME/${DEST}/env/environment.yml"
-if conda env list | grep -qE '^\s*rcdl\s'; then
+if conda env list | grep -E '^\s*rcdl\s' >/dev/null; then
   echo ">> env 'rcdl' exists; updating"
   [ -f "$spec" ] && conda env update -n rcdl -f "$spec" --prune || true
 else

@@ -464,8 +464,15 @@ fi
 # still ships bash 3.2.)
 WANT=" $* "
 known() {  # a name in the registry, or the directory of some
-  printf '%s\n' "${REGISTRY[@]}" | cut -d'|' -f1 | grep -qxF -- "$1" && return 0
-  printf '%s\n' "${REGISTRY[@]}" | cut -d'|' -f1 | grep '/' | cut -d/ -f1 | grep -qxF -- "${1%/}"
+  # No `| grep -q` here: it stops reading at the first match, and pipefail then
+  # reports the writer's SIGPIPE as "not found".
+  local row name
+  for row in "${REGISTRY[@]}"; do
+    name="${row%%|*}"
+    if [ "${name}" = "$1" ]; then return 0; fi
+    case "${name}" in */*) if [ "${name%%/*}" = "${1%/}" ]; then return 0; fi ;; esac
+  done
+  return 1
 }
 for a in "$@"; do
   known "${a}" || { echo "not in the registry: ${a} (see --list)" >&2; exit 2; }

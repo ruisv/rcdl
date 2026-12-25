@@ -6,6 +6,10 @@ RCDL 的所有重要变更都记录在这里。格式遵循 [Keep a Changelog](h
 
 ## [Unreleased]
 
+### 修复
+
+- `scripts/fetch_models.sh 文件名` 时常误报 `not in the registry`，不下载清单里明明有的文件。不带参数或写目录名（例如 `qwen3.5`）时没有这个问题。
+
 ## [0.13.0] - 2026-12-25
 
 **主要是修复：**解码器不再停住、丢帧或打乱顺序，几种会悄悄给出错误结果的情况也修好了。视频库 `rockchip-mpp` 随之更新到第 2 次重编。
