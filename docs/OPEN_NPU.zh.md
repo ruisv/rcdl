@@ -61,6 +61,8 @@ Hugging Face 上的 `.rnpu` 和 `.rknn` 放在同一个仓库里，文件名只�
 curl -LO https://huggingface.co/ruisv/rcdl-yolo/resolve/main/yolov8n_rk3588.rnpu
 ```
 
+连不上 huggingface.co 时，可以把网址里的主机名换成 `hf-mirror.com`（第三方镜像，`-L` 不能省）。
+
 **直接打开它，** 程序其余部分不变：
 
 ```python
@@ -96,8 +98,14 @@ print(engine.sdk_version())   # .rnpu 显示 "rcdl open npu"，.rknn 显示 libr
 它用 CPU 写出一部分输出，运行结束时又直接丢弃缓存，还没写进内存的部分就丢了。不经过 RCDL、直接用
 librknnrt 的程序也会遇到。`.rnpu` 不使用 librknnrt，没有这个问题。同样的测试在 RK3588S 上没有出错。
 
-之后的版本由 `Engine` 先写回、再丢弃缓存，结果不再出错。代价是 YOLOv8n 单个 `Engine` 每秒的推理
-次数少 3 % 到 6 %：两次测量分别少 3.0 % ± 1.1 和 5.6 % ± 2.1。
+之后的版本由 `Engine` 先写回、再丢弃缓存，结果不再出错。代价取决于程序怎样用输入和输出，
+YOLOv8n 在 librknnrt 2.5.0 上测得：
+
+| 条件 | 每秒的推理次数 |
+|---|---|
+| 用 `Engine`，RGA 写输入，CPU 不读输出，时钟固定（约 69 次/秒） | 少约 1 %（每次多约 0.13 ms） |
+| 程序直接调用 rknn API，CPU 写输入并读出全部输出，时钟不固定（约 45 次/秒） | 两次测量分别少 3.0 % ± 1.1 和 5.6 % ± 2.1 |
+
 `dup()` 也慢一些：它要再读一次模型文件，YOLOv8n 从约 25 ms 变为 45 ms。
 
 **自己调用 `rknn_run` 的程序**在 RK3576 上要自己做这一步，直接用 librknnrt 或通过

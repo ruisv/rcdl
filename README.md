@@ -89,6 +89,8 @@ curl -LO https://huggingface.co/ruisv/rcdl-yolo/resolve/main/yolov8n_rk3588.rknn
 curl -LO https://raw.githubusercontent.com/ruisv/rcdl/main/data/images/bus.jpg
 ```
 
+连不上 huggingface.co 时，可以把网址里的主机名换成 `hf-mirror.com`（第三方镜像，`-L` 不能省）。
+
 **一张图片里找目标（Python）**
 
 ```python

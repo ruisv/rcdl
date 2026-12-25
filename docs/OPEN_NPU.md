@@ -111,8 +111,15 @@ it too. An `.rnpu` does not use librknnrt and does not have this fault. The same
 RK3588S showed no error.
 
 In later versions `Engine` writes the cache out first and drops it then, and the results
-are right. The price is 3 to 6 % fewer runs a second for YOLOv8n on one `Engine`: two
-measurements gave 3.0 % ± 1.1 and 5.6 % ± 2.1. `dup()` is slower too, since it reads the
+are right. The price depends on how a program uses the inputs and outputs. For YOLOv8n
+with librknnrt 2.5.0:
+
+| Conditions | Runs a second |
+|---|---|
+| `Engine`, RGA writes the input, the CPU does not read the outputs, fixed clocks (about 69 a second) | about 1 % fewer (0.13 ms more for each) |
+| a program that calls the rknn API directly, the CPU writes the input and reads all outputs, clocks not fixed (about 45 a second) | 3.0 % ± 1.1 and 5.6 % ± 2.1 fewer in two measurements |
+
+`dup()` is slower too, since it reads the
 model file again: 45 ms instead of about 25 for YOLOv8n.
 
 **A program that calls `rknn_run` itself** has to do this step itself on the RK3576,
