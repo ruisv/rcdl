@@ -608,6 +608,89 @@ def test_each_vision_node_gives_the_librarys_results(task):
                           stateful=task == "track")
 
 
+# The tracker's predictions, and the overlay's paths and counts: what the messages and pictures must be like.
+TRACK_EXTRAS = r"""
+import sys, time
+import numpy as np, rclpy
+from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+from rcdl_msgs.msg import TrackCounts
+from sensor_msgs.msg import Image
+from vision_msgs.msg import Detection2DArray
+rclpy.init()
+n = Node("recorder")
+qos = QoSProfile(depth=100, reliability=ReliabilityPolicy.RELIABLE)
+latched = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+us = lambda m: m.header.stamp.sec * 1000000 + m.header.stamp.nanosec // 1000
+tracks, ahead, pictures, plain, counts = {}, {}, {}, {}, []
+def keep(d):
+    def on(m):
+        if len(d) < 25:
+            d[us(m)] = np.frombuffer(bytes(m.data), np.uint8).reshape(m.height, m.step).copy(), m.encoding
+    return on
+n.create_subscription(Detection2DArray, "tracks", lambda m: tracks.__setitem__(us(m), m), qos)
+if sys.argv[1] == "predict":
+    n.create_subscription(Detection2DArray, "predicted_tracks", lambda m: ahead.__setitem__(us(m), m), qos)
+else:
+    n.create_subscription(Image, "overlay/image", keep(pictures), qos)
+    n.create_subscription(Image, "image", keep(plain), qos)
+    n.create_subscription(TrackCounts, "track_counts", counts.append, latched)
+t = time.monotonic()
+while time.monotonic() - t < 60 and not (len(tracks) > 80 and (len(ahead) > 80 or len(pictures) >= 25)):
+    rclpy.spin_once(n, timeout_sec=0.2)
+box = lambda d: np.array([d.bbox.center.position.x, d.bbox.center.position.y, d.bbox.size_x, d.bbox.size_y])
+if sys.argv[1] == "predict":
+    AHEAD = 200000
+    assert len(ahead) > 40, (len(tracks), len(ahead))
+    moved, off = [], []
+    for at, m in ahead.items():
+        now = {d.id: d for d in tracks[min(tracks, key=lambda k: abs(k - (at - AHEAD)))].detections}
+        assert min(abs(k - (at - AHEAD)) for k in tracks) <= 1
+        assert len(m.detections) == len({d.id for d in m.detections}) and {d.id for d in m.detections} <= set(now)
+        later = min(tracks, key=lambda k: abs(k - at))
+        then = {d.id: d for d in tracks[later].detections} if abs(later - at) < 20000 else {}
+        for d in m.detections:
+            assert d.results[0].hypothesis == now[d.id].results[0].hypothesis
+            if d.id in then:
+                a, b, c = box(now[d.id])[:2], box(then[d.id])[:2], box(d)[:2]
+                moved.append(np.linalg.norm(b - a))
+                off.append(np.linalg.norm(b - c))
+    assert len(off) > 50, len(off)
+    print("MOVED", np.mean(moved), "OFF", np.mean(off))
+    assert np.mean(off) < np.mean(moved)       # (nearer to where they go than where they were)
+else:
+    both = sorted(set(pictures) & set(plain))
+    assert both and counts, (len(pictures), len(plain), len(counts))
+    c, = counts[-1].lines
+    assert c.name == "line" and counts[-1].zones[0].name == "zone"
+    for k in both[-3:]:
+        (a, e), (b, f) = pictures[k], plain[k]
+        assert e == f and a.shape == b.shape
+        y, w = int(c.a.y), a.shape[1]
+        changed = (np.abs(a[y].astype(int) - b[y]) > 20)
+        assert changed.mean() > 0.5, changed.mean()   # the line, over the whole width
+        assert (np.abs(a[2:8].astype(int) - b[2:8]) > 20).mean() < 0.2  # and not everything
+print("FINE")
+"""
+
+
+@needs_models
+@pytest.mark.parametrize("what", ["predict", "draw"])
+def test_the_tracker_s_predictions_and_what_the_overlay_draws(what):
+    model = os.path.join(MODELS, TASKS["track"][1])
+    if not os.path.isfile(model):
+        pytest.skip(f"{model} is not there")
+    args = ["ros2", "launch", "rcdl_ros", "vision.launch.py", "task:=track", f"model:={model}", f"video:={VIDEO}", "fps:=10.0"]
+    args += ["extra:=use_stamps=true,predict_ahead=0.2"] if what == "predict" else \
+        ["overlay:=true", "paths:=true", "line:=0,200,10000,200", "zone:=100,100,300,100,300,300"]
+    with tempfile.TemporaryFile("w+") as log:
+        p = _start(args, log)
+        out = subprocess.run([sys.executable, "-c", TRACK_EXTRAS, what], capture_output=True, text=True, timeout=120)
+        _stop(p)
+        log.seek(0)
+        assert "FINE" in out.stdout, out.stdout + out.stderr[-3000:] + log.read()[-3000:]
+
+
 # --- the rest of the tasks, on streams made from the repository's pictures ---------------------------------------
 #
 # (set RCDL_ROS_DATA to the repository's data/ directory; by default it is next to the models')
