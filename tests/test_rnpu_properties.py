@@ -307,6 +307,22 @@ def test_a_table_needs_a_measured_range(tmp_path, monkeypatch):
     assert kinds and kinds[-1][0] is None
 
 
+@pytest.mark.parametrize("build", ["fp16", "int8 linear"])
+@pytest.mark.parametrize("size", [3e-4, 1e-2, 3e-2, 1.0, 50.0])
+def test_a_layer_norm_of_any_size(size, build, tmp_path):
+    """The mean of the squares is scaled into fp16's range: of small values by more than fp16 weights hold."""
+    precision, extra = BUILDS[build]
+    for k in (8, 32, 128):
+        net = Net((1, 32, k), 3)
+        x = net.add("Mul", [linear(net, "x", k), net.k(np.array(size, F))])
+        net.out.append((net.add("LayerNormalization", [x, net.k(net.rng.uniform(.5, 2, k).astype(F)), net.k(net.rng.uniform(-1, 1, k).astype(F))],
+                                axis=-1, epsilon=1e-12), None))
+        net.what.append(f"{k}")
+        d = tmp_path / str(k)
+        d.mkdir()
+        judge(net, precision, d, extra=extra)
+
+
 @pytest.mark.parametrize("behind", ["branch", "end"])
 @pytest.mark.parametrize("factor", [False, True], ids=["", "factor"])
 @pytest.mark.parametrize("act", ["", "Relu", "HardSwish", "Tanh"])

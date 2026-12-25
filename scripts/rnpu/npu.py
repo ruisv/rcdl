@@ -1180,7 +1180,8 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
         s = 4.0 ** int(np.floor(np.log(8192.0 / (4.0 * max(a, 1e-3) ** 2)) / np.log(4.0)))
         if os.environ.get("RNPU_LN_DEBUG"):
             print(f"rnpu: LN {x}: amax {a:.4g} var min {float(vmin):.3g} s {s:g}")
-        return (float(vmin) + eps) * s < 1e-3
+        # (of values this small the mean's weights, s / K, pass fp16's end)
+        return (float(vmin) + eps) * s < 1e-3 or s / g.shape[x][-1] > 32768.0
 
     # A group normalisation exported elementwise (Matcha's decoder: masked):
     # its statistics on the CPU (GroupNormCoef, two passes over the group's
