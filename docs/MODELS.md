@@ -72,7 +72,7 @@ rknn-toolkit2 2.3.2 from the airockchip model zoo.
 | `ppocrv4_det_rk3588.rknn` | text detection | DBNet probability map | — | thresholded map → contours → unclipped quads |
 | `ppocrv4_rec_rk3588.rknn` | text recognition | CRNN | — | CTC greedy decode against `data/ppocr_keys_*.txt` |
 | `ppocr_cls_rk3588.rknn` | text-line direction | 192×48 u8 | **bgr** | `[1,2]` f16, **softmax in-graph**: argmax is the label (0 upright / 1 rotated 180°), its value the score |
-| `ppocrv5_det_rk3588.rknn` | text detection | 480×480 u8 | rgb | as the v4 detector, and measurably the same on the sample page — see below |
+| `ppocrv5_det_rk3588.rknn` | text detection | 480×480 u8 | rgb | as the v4 detector; weaker than v4 on labelled pictures — see [which detector to take](#which-text-detector-to-take) |
 | `ppocrv5_server_rec_logits_rk3588.rknn` | text recognition | 48×320 **f32** | rgb | `[1,40,18385]` f16 **logits** — the softmax is deliberately NOT in the graph. Decode with `apply_softmax=True`, feed raw 0..255. Needs `data/ppocr_keys_v5_18385.txt` |
 | `ppocrv6_medium_rec_logits_rk3588.rknn` | text recognition | 48×320 **f32** | rgb | `[1,40,18710]` f16 logits, same export as v5. The most confident of the three. Needs `data/ppocr_keys_v6_18710.txt` |
 | `ppocrv6_medium_det_rk3588.rknn` | text detection | 480×480 u8 | rgb | as the v4/v5 detectors, from the ONNX upstream **publishes** for v6. Decode with PP-OCRv6's own DB thresholds (`bin_thresh=0.2`, `box_thresh=0.45`, `unclip_ratio=1.4`), not the library defaults — see below |
@@ -176,8 +176,8 @@ from the PaddleOCR 3.x mobile exports with the same recipes used for v4.
 *Detection* is a straight non-regression: 480×480 int8, and on
 `data/images/ocr.jpg` it finds the same 16 regions as the v4 build, which yield
 the same 15 strings at the same mean confidence. No improvement is demonstrable
-on one page, so that is all this claims; the parity is pinned by a test so a
-future divergence surfaces.
+on one page, and on labelled pictures it is weaker than v4, see
+[which detector to take](#which-text-detector-to-take).
 
 *Recognition* is the interesting failure, and it is a hardware one:
 
@@ -938,6 +938,23 @@ registry records v6's next to the model and the board test decodes it both ways.
 The v6 recogniser in the registry predates this route and works as it is, so it
 stays; the published ONNX is the place to start from for both halves next time —
 note that it, too, ends in the softmax that has to come out of the graph.
+
+### Which text detector to take
+
+**PP-OCRv6 medium for quality, PP-OCRv4 for speed.** Measured on the 500 street
+photographs of the ICDAR 2015 test set (2077 readable words, hmean at IoU 0.5,
+the whole detection call on an RK3588 with the performance governor):
+
+| Detector (int8, 480×480) | `.rnpu`: hmean | `.rnpu`: time | `.rknn`: hmean | `.rknn`: time |
+|---|---|---|---|---|
+| **PP-OCRv6 medium** | **0.364** | 55 ms | **0.357** | 58 ms |
+| PP-OCRv4 | 0.233 | 21 ms | 0.224 | 22 ms |
+| PP-OCRv5 mobile | 0.205 | 21 ms | 0.131 | 27 ms |
+
+The values are low because small, distant words are shrunk with the picture to
+480×480. Scanned pages are easier: there all three find the same regions on the
+sample page. Quantisation is not what limits them, an fp16 build is at most
+0.01 better.
 
 ### DETR without NMS: RF-DETR, D-FINE and document layout
 

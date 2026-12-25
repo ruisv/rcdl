@@ -74,8 +74,18 @@ detected line. The direction classifier is shared and goes between the two.
 | mean line confidence on the sample page | 0.661 | 0.928 | 0.930 |
 
 librknnrt 2.3.2, NPU driver 0.9.8, one NPU core. All three detectors find the
-same regions on the sample page, and the v5 detector measures the same as v4.
-The difference is in the recognisers: v5 and v6 agree on the one character v4
+same regions on the sample page. On harder pictures they differ: **take the v6
+detector for quality and v4 for speed.** On the 500 street photographs of the
+ICDAR 2015 test set (hmean at IoU 0.5, whole detection call, RK3588, performance
+governor):
+
+| Detector (int8, 480×480) | `.rnpu`: hmean | `.rnpu`: time | `.rknn`: hmean | `.rknn`: time |
+|---|---|---|---|---|
+| **PP-OCRv6 medium** | **0.364** | 55 ms | **0.357** | 58 ms |
+| PP-OCRv4 | 0.233 | 21 ms | 0.224 | 22 ms |
+| PP-OCRv5 mobile | 0.205 | 21 ms | 0.131 | 27 ms |
+
+On the sample page the difference is in the recognisers: v5 and v6 agree on the one character v4
 reads differently, and v6 is the most confident and close to v4's speed.
 
 ## On RCDL's own NPU runtime
@@ -248,8 +258,17 @@ The licence status of every model RCDL has verified is in
 | 识别，一行 | 36 ms | 88 ms | 40 ms |
 | 示例页面上的平均行置信度 | 0.661 | 0.928 | 0.930 |
 
-三代检测器在示例页面上找到的区域相同，v5 检测器的结果与 v4 一样。差别在识别器：v4 有一个
-字符读得不同，v5 和 v6 在这个字符上一致；v6 置信度最高，速度接近 v4。
+三代检测器在示例页面上找到的区域相同，差别在识别器：v4 有一个字符读得不同，v5 和 v6 在这个
+字符上一致；v6 置信度最高，速度接近 v4。
+
+换成更难的图，检测器就有差别了：**要质量用 v6，要速度用 v4**。用 ICDAR 2015 测试集的 500 张
+街景照片实测（IoU 0.5 的 hmean，时间是一次完整的检测调用，RK3588，CPU 调频策略 `performance`）：
+
+| 检测器（int8，480×480） | `.rnpu`：hmean | `.rnpu`：用时 | `.rknn`：hmean | `.rknn`：用时 |
+|---|---|---|---|---|
+| **PP-OCRv6 medium** | **0.364** | 55 ms | **0.357** | 58 ms |
+| PP-OCRv4 | 0.233 | 21 ms | 0.224 | 22 ms |
+| PP-OCRv5 mobile | 0.205 | 21 ms | 0.131 | 27 ms |
 
 **`.rnpu`，自研运行时**（RCDL 的[基准测试](https://github.com/ruisv/rcdl/blob/main/benchmarks/RESULTS.md)，
 两块板：RK3588S，BSP 内核 6.1.118；RK3588，BSP 内核 6.1.141；NPU 驱动都是 0.9.8，RCDL
