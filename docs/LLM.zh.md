@@ -654,13 +654,13 @@ stdout，加载信息、耗时统计（`--no-stats` 关闭）和 `-v` 的 prompt
 
 ```bash
 rcdl-cli -m startlux-decision-v1.1-0.8b-instant-w8 --decide request.json
-rcdl-cli -m startlux-decision-v1.1-4b-autothink-w8 --decide request.json --space-split 12
+rcdl-cli -m startlux-decision-v1.1-4b-autothink-w8 --decide request.json
 ```
 
 `--decide FILE` 读入请求 JSON（`FILE`，或 `-` 表示 stdin），输出回答 JSON（`answers`、`usage`、`model`）；
 不能与 `-p` / `-i` / `--image` / `--raw` / `--show-prompt` 同时使用（图片放在请求 JSON 里）。`--space-split L`
-把第 L 层及之后的层放到第二个 NPU 地址空间，4B 在 RK3588 上需要它（不加会因地址空间不足报分配
-`Bad address`）。请求示例：
+把第 L 层及之后的层放到第二个 NPU 地址空间，用于权重放不进一个地址空间的模型：加载 4B 时如果报内存分配失败，
+先试层数的一半。请求示例：
 
 ```json
 {
@@ -709,13 +709,13 @@ python python/rcdl/llm/convert.py MiniCPM5-2B minicpm5-2b-w8 --precision w8 --li
 python python/rcdl/llm/convert.py Nanbeige4.3-3B nanbeige4.3-3b-w8 --precision w8 --license LICENSE-2.0.txt
 python python/rcdl/llm/convert.py Spark-X2.6-4B spark-x2.6-4b-w8 --precision w8
 rcdl-cli -m minicpm5-2b-w8 -p "用两句话介绍一下长江。"
-rcdl-cli -m nanbeige4.3-3b-w8 --space-split 12 -p "用两句话介绍一下长江。"
-rcdl-cli -m spark-x2.6-4b-w8 --space-split 18 -p "用两句话介绍一下长江。"
+rcdl-cli -m nanbeige4.3-3b-w8 -p "用两句话介绍一下长江。"
+rcdl-cli -m spark-x2.6-4b-w8 -p "用两句话介绍一下长江。"
 ```
 
-在 RK3588 上，大模型权重放不进单个 NPU 地址空间时可能需要 `--space-split L`：Nanbeige4.3-3B
-使用 `--space-split 12`，Spark-X2.6-4B 使用 `--space-split 18`（第二个地址空间放得太多时会分配
-失败）。这些模型都由原始 Hugging Face checkpoint 直接转换；Qwen3.5 与 StartLux-Decision 带 C++ 视觉编码器
+Nanbeige4.3-3B 与 Spark-X2.6-4B 的权重超过 4 GB，大于一个 NPU 地址空间：加载时如果报内存分配失败，把后面的层放进
+第二个地址空间，这里和 `rcdl.llm.serve` 用 `--space-split L`，Python 里用 `address_space_split=L`。先试层数的一半，
+两边都要放得进各自的地址空间。这些模型都由原始 Hugging Face checkpoint 直接转换；Qwen3.5 与 StartLux-Decision 带 C++ 视觉编码器
 （[`VisionEncoder`](#c-与命令行工具)），上面的其他模型族只支持文本。
 
 `llm_run`（随示例程序一起构建）在 token id 上运行转换好的模型，用于评测：

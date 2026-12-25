@@ -757,14 +757,14 @@ quantization are RCDL's; StartLux Labs did not make or review them. RCDL itself 
 
 ```bash
 rcdl-cli -m startlux-decision-v1.1-0.8b-instant-w8 --decide request.json
-rcdl-cli -m startlux-decision-v1.1-4b-autothink-w8 --decide request.json --space-split 12
+rcdl-cli -m startlux-decision-v1.1-4b-autothink-w8 --decide request.json
 ```
 
 `--decide FILE` reads a request JSON (`FILE` or `-` for stdin) and prints the response JSON
 (`answers`, `usage`, `model`); it cannot be combined with `-p` / `-i` / `--image` / `--raw` /
 `--show-prompt` (images go in the request JSON). `--space-split L` puts the layers from `L` on in a second
-NPU address space, which the 4B model needs on an RK3588 (without it loading fails with an allocation
-`Bad address`). A request:
+NPU address space, for a model whose weights do not fit one: when loading the 4B fails to allocate
+memory, try half of its layers. A request:
 
 ```json
 {
@@ -816,14 +816,14 @@ python python/rcdl/llm/convert.py MiniCPM5-2B minicpm5-2b-w8 --precision w8 --li
 python python/rcdl/llm/convert.py Nanbeige4.3-3B nanbeige4.3-3b-w8 --precision w8 --license LICENSE-2.0.txt
 python python/rcdl/llm/convert.py Spark-X2.6-4B spark-x2.6-4b-w8 --precision w8
 rcdl-cli -m minicpm5-2b-w8 -p "用两句话介绍一下长江。"
-rcdl-cli -m nanbeige4.3-3b-w8 --space-split 12 -p "用两句话介绍一下长江。"
-rcdl-cli -m spark-x2.6-4b-w8 --space-split 18 -p "用两句话介绍一下长江。"
+rcdl-cli -m nanbeige4.3-3b-w8 -p "用两句话介绍一下长江。"
+rcdl-cli -m spark-x2.6-4b-w8 -p "用两句话介绍一下长江。"
 ```
 
-Large models on an RK3588 may need `--space-split L` when their weights do not fit one NPU
-address space: Nanbeige4.3-3B uses `--space-split 12` and Spark-X2.6-4B `--space-split 18` on an
-RK3588 (a split with too many layers in the second address space fails its allocation). These
-families are converted from unmodified Hugging Face checkpoints; Qwen3.5 and StartLux-Decision have
+The weights of Nanbeige4.3-3B and Spark-X2.6-4B are over 4 GB, more than one NPU address space
+holds: when loading fails to allocate memory, put the later layers in a second one, with
+`--space-split L` here and in `rcdl.llm.serve`, or `address_space_split=L` in Python. Start with
+half of the layers; each side has to fit its own space. These families are converted from unmodified Hugging Face checkpoints; Qwen3.5 and StartLux-Decision have
 C++ vision encoders ([`VisionEncoder`](#c-and-the-command-line-tool)), the other families above
 are text-only.
 

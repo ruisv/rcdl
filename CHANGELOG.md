@@ -16,7 +16,7 @@ RCDL 的所有重要变更都记录在这里。格式遵循 [Keep a Changelog](h
 - **MiniCPM5-2B、Nanbeige4.3-3B 与 Spark-X2.6-4B 支持**。`convert.py` 识别 `LlamaForCausalLM`（MiniCPM5）、`NanbeigeForCausalLM`（循环层共享权重，每遍独立的 KV cache）与 `Spark2_5ForCausalLM`（滑窗 / 全注意力混合、部分 RoPE、head gate、GELU）；引擎新增循环层、非 2 的幂宽度的分块 Hadamard 在线旋转、GELU MLP 及所需配置；分词器新增 Spark 的 CJK / 标点 / Digits 切分，Python 与 C++ 的对话模板新增 minicpm、nanbeige、spark 三种 dialect。转换出的目录会带上 checkpoint 的许可证、声明与来源；checkpoint 没有附带许可证时用 `--license FILE` 补上。带循环层或 GELU MLP 的目录格式版本为 2，更早版本的 RCDL 会拒绝加载；其他目录仍是版本 1。本条与上面三条的最初实现来自 [#12](https://github.com/ruisv/rcdl/pull/12)（感谢 Smaug175）。
 
 ### 变更
-- **`Model::encode`（d1）更快，结果逐位不变**。注意力按组处理各行，并跳过所需位置用不到的计算。作者在 RK3588 上用 d1-2B `w8` 测得：170 个 token 耗时少 10%，407 个少 15%，960 个少 19%，3,850 个少 29%。来自 [#13](https://github.com/ruisv/rcdl/pull/13)（感谢 crouchggj）。
+- **`Model::encode`（d1）的 CPU 计算更少，结果逐位不变**。注意力按组处理各行，并跳过所需位置用不到的计算。来自 [#13](https://github.com/ruisv/rcdl/pull/13)（感谢 crouchggj）。
 
 - **运行自己编译的 `.rnpu` 模型时，有几种卷积和池化会算错而不报错，或者让 NPU 超时**。以前的版本都有这个问题。**自己用 0.13.0 或更早的版本编译过 `.rnpu` 的，请更新 RCDL 和仓库里的 `scripts/rnpu`，然后重新编译**。这样最稳妥，不必拿自己的模型逐条对照下面的内容。我们发布的模型不受影响，不用重新下载。下面的卷积和池化问题，只更新 RCDL 就能修好；必须重新编译的，是下面 `Concat`、“两个激活函数相乘”、“激活函数的结果相减或比较”和“互相抵消的 `Transpose`”这四条。
   - **输出通道数是奇数的卷积**（RK3588，`int8` 和 `fp16`，用一个核或多个核都一样）：卷积核大于 1×1、输入通道多于 32 且除以 32 余 1 到 16 时，最后一组（`int8` 最多 32 个，`fp16` 最多 16 个）输出通道是错的。例如 48 个通道输入、55 个通道输出的 3×3 卷积；`fp16` 时只有 1 个输出通道也会错。
@@ -43,7 +43,7 @@ RCDL 的所有重要变更都记录在这里。格式遵循 [Keep a Changelog](h
 - **`ffmpeg-rcdl` 解码可能少掉画面，或中途退出**。硬件超过 0.1 秒没有给出画面时，例如同时有别的程序在用，它在码流末尾会当成已经结束，少掉最后几张，而且没有报错；在中途会以 `Internal bug, should not have happened` 退出。`-stream_loop` 循环播放文件时，只出来第一遍。现在会一直等到硬件给完；硬件 5 秒没有任何动静才报错结束，程序手里还拿着画面时是 60 秒。以前的版本都有这个问题，只影响 `ffmpeg-rcdl` 的 `*_rkmpp` 解码器。
 - **`ffmpeg-rcdl` 解不了用到 16 张参考帧的 H.264**，例如 x264 `veryslow` 预设的 1080p：解到一半就退出。滤镜同时留住十几张画面时（例如 `reverse`）也一样。解码器最多只用 16 个画面缓冲，现在不够用时会增加，内存只在真正需要时才占用。
 ### 修复
-- **Android 10+ SELinux 下识别 SoC**。devicetree 的 `compatible` 节点不可读时，改从 `ro.board.platform` / `ro.soc.model` / `ro.product.board` 判断芯片；RK3576 在 Android 强制模式下仍能识别芯片并使用 RK3576 的 NPU 路径。
+- **Android 10+ SELinux 下识别 SoC**。devicetree 的 `compatible` 节点不可读时，改从 `ro.board.platform` / `ro.soc.model` / `ro.product.board` 判断芯片。来自 [#12](https://github.com/ruisv/rcdl/pull/12) 的贡献；我们测试了它能识别的芯片名，没有在 Android 设备上测试。
 - **Python 读大模型的分词器时，漏掉了只写在 `tokenizer_config.json` 里的 token**。Qwen3.5 有 7 个这样的 token，都是语音用的（如 `<|audio_start|>`），文本里直接写出它们时会被拆成几段；普通文本不受影响。现在与 Hugging Face transformers 和 C++ 分词器一致。
 - **没有权限打开 NPU 时，报错会说明原因**。自研 NPU 运行时原来说找不到设备，现在给出是哪个设备，以及要把用户加进哪些组。
 - `scripts/fetch_models.sh 文件名` 时常误报 `not in the registry`，不下载清单里明明有的文件。不带参数或写目录名（例如 `qwen3.5`）时没有这个问题。
