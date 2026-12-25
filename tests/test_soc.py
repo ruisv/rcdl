@@ -1,13 +1,15 @@
 """Which chip the library thinks it is on, and what follows from it.
 
-The first two run anywhere (the C++ one with a compiler): src/core/soc.h against device-tree
-strings, and the ROS launch files' own reading of the same. The board tests check that a pool of
+The first ones run anywhere (the C++ one with a compiler): src/core/soc.h against made-up device-tree
+and sysfs files, and the ROS launch files' own reading of the same. The board tests check that a pool of
 three contexts loads whatever the number of NPU cores, and that a chip RCDL's NPU stack does not
 support is named instead of timing out.
 """
 from __future__ import annotations
 
 import ast
+import glob
+import os
 import subprocess
 from pathlib import Path
 
@@ -27,23 +29,32 @@ def test_native_soc_unit(tmp_path):
                        check=True, capture_output=True, text=True)
     except OSError as e:
         pytest.skip(f"no usable c++ compiler: {e}")
-    res = subprocess.run([str(exe)], capture_output=True, text=True)
+    res = subprocess.run([str(exe), str(tmp_path / "made_up")], capture_output=True, text=True)
     assert res.returncode == 0, res.stdout + res.stderr
 
 
-@pytest.mark.parametrize("compatible,cores", [
-    (b"friendlyelec,nanopc-t6\0rockchip,rk3588\0", 3), (b"friendlyelec,nanopi-r76s\0rockchip,rk3576\0", 2),
-    (b"vendor,board\0rockchip,rk3568\0", 1), (b"raspberrypi,5-model-b\0brcm,bcm2712\0", 3), (None, 3)])
-def test_the_launch_files_count_the_same_cores(tmp_path, compatible, cores):
+@pytest.mark.parametrize("compatible,npu,cores", [
+    (b"friendlyelec,nanopc-t6\0rockchip,rk3588\0", None, 3), (b"friendlyelec,nanopi-r76s\0rockchip,rk3576\0", None, 2),
+    (b"vendor,board\0rockchip,rk3568\0", None, 1), (b"raspberrypi,5-model-b\0brcm,bcm2712\0", None, 3), (None, None, 3),
+    (None, b"rockchip,rk3588-rknpu", 3), (None, b"rockchip,rk3576-rknpu", 2), (b"", b"rockchip,rk3568-rknpu", 1),
+    (b"vendor,board\0rockchip,rk3576\0", b"rockchip,rk3588-rknpu", 2), (None, b"rockchip,rknpu", 3),
+    (None, b"rockchip,rk3576-rknn-core\nOF_COMPATIBLE_1=rockchip,rk3588-rknn-core", 2), (None, b"vendor,rk3576", 3)])
+def test_the_launch_files_count_the_same_cores(tmp_path, compatible, npu, cores):
     # (the function alone: its module imports launch_ros)
     tree = ast.parse((ROOT / "ros" / "rcdl_ros" / "rcdl_ros" / "launching.py").read_text())
     tree.body = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "npu_cores"]
-    space = {}
+    space = {"glob": glob, "os": os}
     exec(compile(tree, "launching.py", "exec"), space)
     path = tmp_path / "compatible"
     if compatible is not None:
         path.write_bytes(compatible)
-    assert space["npu_cores"](str(path)) == cores
+    if npu is not None:
+        (tmp_path / "devices" / "27700000.npu").mkdir(parents=True)
+        (tmp_path / "devices" / "10000000.npu").mkdir()
+        (tmp_path / "devices" / "10000000.npu" / "uevent").write_bytes(b"OF_COMPATIBLE_0=rockchip,rk3568-other\n")
+        (tmp_path / "devices" / "27700000.npu" / "uevent").write_bytes(
+            b"DRIVER=RKNPU\nOF_NAME=npu\nOF_COMPATIBLE_0=" + npu + b"\nOF_COMPATIBLE_N=1\n")
+    assert space["npu_cores"](str(path), str(tmp_path / "devices")) == cores
 
 
 def _chip():

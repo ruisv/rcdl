@@ -1,5 +1,7 @@
-// Which Rockchip chip this board has, read from the device tree. Internal.
+// Which Rockchip chip this board has, read from the device tree or from the NPU's own entry in sysfs. Internal.
 #pragma once
+
+#include <dirent.h>
 
 #include <cstddef>
 #include <cstdio>
@@ -7,8 +9,8 @@
 
 namespace rcdl::detail {
 
-/// Unknown: a chip not listed here, or no readable device tree (a container may
-/// hide /proc/device-tree). Callers then do what they do on an RK3588.
+/// Unknown: a chip not listed here, or neither a readable device tree nor an NPU
+/// device. Callers then do what they do on an RK3588.
 enum class Soc { Unknown, Rk3588, Rk3576, Rk356x };
 
 /// The chip named in a device tree's root `compatible`: NUL-separated
@@ -30,17 +32,54 @@ inline Soc socFromCompatible(const std::string& compatible) {
   return found;
 }
 
+/// The NPU device's own `compatible` ("rockchip,rk3576-rknpu") out of its uevent file, "" without
+/// one. Docker hides /proc/device-tree unless told otherwise, but not this.
+/// Found by the content, not the device's name; and only the first string counts: a device lists the
+/// most specific one first, a board its chip last. `devices`: /sys/bus/platform/devices.
+inline std::string npuDeviceCompatible(const std::string& devices) {
+  std::string found;
+  DIR* d = ::opendir(devices.c_str());
+  if (d == nullptr) return found;
+  while (const dirent* e = found.empty() ? ::readdir(d) : nullptr) {
+    if (e->d_name[0] == '.') continue;
+    std::FILE* f = std::fopen((devices + "/" + e->d_name + "/uevent").c_str(), "rb");
+    if (f == nullptr) continue;
+    char line[512];
+    while (std::fgets(line, sizeof(line), f) != nullptr) {
+      std::string one = line;
+      if (one.rfind("OF_COMPATIBLE_0=", 0) != 0) continue;
+      one.erase(0, one.find('=') + 1);
+      while (!one.empty() && (one.back() == '\n' || one.back() == '\r')) one.pop_back();
+      const std::string npu = "-rknpu";  // (the vendor's kernel; mainline has "-rknn-core...")
+      if (one.rfind("rockchip,rk", 0) == 0 &&
+          ((one.size() > npu.size() && one.compare(one.size() - npu.size(), npu.size(), npu) == 0) ||
+           one.find("-rknn-core") != std::string::npos))
+        found = one;
+      break;
+    }
+    std::fclose(f);
+  }
+  ::closedir(d);
+  return found;
+}
+
+/// The chip by the device tree's root `compatible` file, or by the NPU device where that says nothing.
+inline Soc socFrom(const std::string& compatible_file, const std::string& devices) {
+  std::string text;
+  if (std::FILE* f = std::fopen(compatible_file.c_str(), "rb")) {
+    char buf[1024];
+    text.assign(buf, std::fread(buf, 1, sizeof(buf), f));
+    std::fclose(f);
+  }
+  const Soc tree = socFromCompatible(text);
+  return tree != Soc::Unknown ? tree : socFromCompatible(npuDeviceCompatible(devices));
+}
+
 /// This board's chip, read once.
 inline Soc soc() noexcept {
   static const Soc s = []() noexcept {
     try {
-      std::string text;
-      if (std::FILE* f = std::fopen("/proc/device-tree/compatible", "rb")) {
-        char buf[1024];
-        text.assign(buf, std::fread(buf, 1, sizeof(buf), f));
-        std::fclose(f);
-      }
-      return socFromCompatible(text);
+      return socFrom("/proc/device-tree/compatible", "/sys/bus/platform/devices");
     } catch (...) {
       return Soc::Unknown;
     }

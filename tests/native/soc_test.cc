@@ -1,6 +1,10 @@
-// Host unit test of src/core/soc.h: the chip named by a device tree's root `compatible`.
+// Host unit test of src/core/soc.h: the chip named by a device tree's root `compatible`, or by the NPU
+// device in sysfs where the tree says nothing (made-up files, in the directory given as argument).
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <string>
+#include <vector>
 
 #include "soc.h"
 
@@ -14,7 +18,32 @@ static void expect(const char* what, const std::string& compatible, Soc want, in
   std::printf("%s: got %s, %d cores\n", what, rcdl::detail::socName(got), rcdl::detail::npuCores(got));
 }
 
-int main() {
+struct Node {
+  const char *name, *first, *second;  // the entry's name and its compatible strings (second: or null)
+};
+// `tree`: the compatible file's content, null: no such file. Beside `nodes` there is always an SD controller.
+static void files(const std::string& dir, const char* what, const std::string* tree, std::vector<Node> nodes, Soc want) {
+  namespace fs = std::filesystem;
+  static int n = 0;
+  const fs::path at = fs::path(dir) / std::to_string(n++);
+  nodes.push_back({"fe2c0000.mmc", "rockchip,rk3568-dw-mshc", "rockchip,rk3288-dw-mshc"});
+  for (const Node& d : nodes) {
+    fs::create_directories(at / "devices" / d.name);
+    std::ofstream u(at / "devices" / d.name / "uevent");
+    u << "DRIVER=x\nOF_NAME=y\nOF_FULLNAME=/y@0\nOF_COMPATIBLE_0=" << d.first << "\n";
+    if (d.second) u << "OF_COMPATIBLE_1=" << d.second << "\n";
+    u << "OF_COMPATIBLE_N=" << (d.second ? 2 : 1) << "\nMODALIAS=of:NyT(null)C" << d.first << "\n";
+  }
+  fs::create_directories(at / "devices" / "rknpu_dev.9.auto");
+  std::ofstream(at / "devices" / "rknpu_dev.9.auto" / "uevent") << "MODALIAS=platform:rknpu_dev\n";
+  if (tree) std::ofstream(at / "compatible", std::ios::binary) << *tree;
+  const Soc got = rcdl::detail::socFrom((at / "compatible").string(), (at / "devices").string());
+  if (got == want) return;
+  ++bad;
+  std::printf("%s: got %s, not %s\n", what, rcdl::detail::socName(got), rcdl::detail::socName(want));
+}
+
+int main(int argc, char** argv) {
   const std::string nul(1, '\0');
   expect("RK3588 board", "friendlyelec,nanopc-t6" + nul + "rockchip,rk3588" + nul, Soc::Rk3588, 3);
   expect("RK3588S named as such", "vendor,board" + nul + "rockchip,rk3588s" + nul, Soc::Rk3588, 3);
@@ -25,5 +54,29 @@ int main() {
   expect("a board whose own name says another chip", "vendor,rk3576-like" + nul + "rockchip,rk3588" + nul, Soc::Rk3588, 3);
   expect("another vendor's chip", "raspberrypi,5-model-b" + nul + "brcm,bcm2712" + nul, Soc::Unknown, 3);
   expect("nothing readable", "", Soc::Unknown, 3);
+  if (argc > 1) {
+    const std::string d = argv[1], t88 = "vendor,board" + nul + "rockchip,rk3588" + nul, t88s = "vendor,board" + nul + "rockchip,rk3588s" + nul,
+                      t76 = "vendor,board" + nul + "rockchip,rk3576" + nul, other = "raspberrypi,5-model-b" + nul + "brcm,bcm2712" + nul, empty;
+    const Node npu88{"fdab0000.npu", "rockchip,rk3588-rknpu", nullptr}, npu76{"27700000.npu", "rockchip,rk3576-rknpu", nullptr};
+    files(d, "tree RK3588", &t88, {npu88}, Soc::Rk3588);
+    files(d, "tree RK3588S, no NPU device", &t88s, {}, Soc::Rk3588);
+    files(d, "tree RK3576, no NPU device", &t76, {}, Soc::Rk3576);
+    files(d, "the tree goes first", &t76, {npu88}, Soc::Rk3576);
+    files(d, "no tree, RK3588 and RK3588S", nullptr, {npu88}, Soc::Rk3588);
+    files(d, "no tree, RK3576", nullptr, {npu76}, Soc::Rk3576);
+    files(d, "empty tree, RK3576", &empty, {npu76}, Soc::Rk3576);
+    files(d, "no tree, a node with another name", nullptr, {{"27700000.accelerator", "rockchip,rk3576-rknpu", nullptr}}, Soc::Rk3576);
+    files(d, "no tree, somebody else's .npu beside it", nullptr,
+          {{"10000000.npu", "vendor,rk3588-rknpu", nullptr}, {"20000000.npu", "rockchip,rk3588-other", nullptr}, npu76}, Soc::Rk3576);
+    files(d, "no tree, only somebody else's .npu", nullptr, {{"10000000.npu", "vendor,npu", nullptr}}, Soc::Unknown);
+    files(d, "no tree, the first of two names", nullptr, {{"27700000.npu", "rockchip,rk3576-rknpu", "rockchip,rk3588-rknpu"}}, Soc::Rk3576);
+    files(d, "no tree, mainline's name", nullptr, {{"fdab0000.npu", "rockchip,rk3588-rknn-core", nullptr}}, Soc::Rk3588);
+    files(d, "no tree, RK3568", nullptr, {{"fde40000.npu", "rockchip,rk3568-rknpu", "rockchip,rknpu"}}, Soc::Rk356x);
+    files(d, "no tree, RK3562", nullptr, {{"ff300000.npu", "rockchip,rk3562-rknpu", nullptr}}, Soc::Rk356x);
+    files(d, "no tree, an NPU that names no chip", nullptr, {{"fde40000.npu", "rockchip,rknpu", nullptr}}, Soc::Unknown);
+    files(d, "nothing at all", nullptr, {}, Soc::Unknown);
+    files(d, "another vendor's board", &other, {}, Soc::Unknown);
+    if (rcdl::detail::socFrom(d + "/none", d + "/none") != Soc::Unknown) ++bad, std::printf("no directories: not unknown\n");
+  }
   return bad != 0;
 }
