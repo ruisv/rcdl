@@ -279,22 +279,25 @@ def test_zone_enter_dwell_leave():
         z = rcdl.ZoneCounter(polygon)
         e = walk(z, [(80, 150), (120, 150), (150, 150)])
         assert kinds(e) == ["entered"] and e[0].time_us == FRAME // 2 and e[0].dwell_s == 0
+        assert (e[0].x, e[0].y) == (100, 150)
         s, = z.inside()
         assert (s.track_id, s.since_us) == (1, FRAME // 2) and s.dwell_s == pytest.approx(0.06)
         e = walk(z, [(190, 150), (210, 150)], t0=3 * FRAME)
         assert kinds(e) == ["left"] and e[0].time_us == FRAME * 7 // 2 and e[0].dwell_s == pytest.approx(0.12)
+        assert (e[0].x, e[0].y) == (200, 150)
         assert z.inside() == [] and str(z.counts) == "ZoneCounts(entered=1, left=1, appeared=0, vanished=0, inside=0)"
         balance(z)
 
 
 def test_zone_appear_and_vanish():
     z = rcdl.ZoneCounter(SQUARE, forget_after_s=1.0)
-    e = walk(z, [(150, 150)] * 11)
-    assert kinds(e) == ["appeared"] and e[0].time_us == 0
-    e = walk(z, [None] * 25, t0=11 * FRAME)  # missing for exactly a second: still there
+    e = walk(z, [(150, 150)] * 10)
+    assert kinds(e) == ["appeared"] and e[0].time_us == 0 and (e[0].x, e[0].y) == (150, 150)
+    e = walk(z, [(160, 140)], t0=10 * FRAME) + walk(z, [None] * 25, t0=11 * FRAME)  # missing for exactly a second: still there
     assert e == [] and z.counts.inside == 1 and z.inside()[0].dwell_s == pytest.approx(0.4)
     e = z.update([], 36 * FRAME)
     assert kinds(e) == ["vanished"] and e[0].time_us == 10 * FRAME and e[0].dwell_s == pytest.approx(0.4)
+    assert (e[0].x, e[0].y) == (160, 140)
     assert z.counts.inside == 0 and z.track_count == 0
     balance(z)
 
@@ -386,6 +389,16 @@ def test_zone_several_at_once():
     balance(z)
 
 
+def border_distance(poly, x, y):
+    """The distance of a point from a polygon's border."""
+    best = float("inf")
+    for (ax, ay), (bx, by) in zip(poly, poly[1:] + poly[:1]):
+        dx, dy = bx - ax, by - ay
+        f = min(1, max(0, ((x - ax) * dx + (y - ay) * dy) / (dx * dx + dy * dy)))
+        best = min(best, np.hypot(x - ax - f * dx, y - ay - f * dy))
+    return best
+
+
 def test_zone_random_walks():
     """Against slow motion: the same paths in 200 small steps give the same final side, and the balance
     and the order of a track's events hold all along."""
@@ -401,6 +414,7 @@ def test_zone_random_walks():
             for e in ev:
                 assert last <= e.time_us <= i * 1000000
                 last = e.time_us
+                assert e.type == "appeared" or border_distance(poly, e.x, e.y) < 1e-3
                 assert e.type in (("entered", "appeared") if state != "in" else ("left",))
                 state = "in" if e.type != "left" else "out"
                 events += 1

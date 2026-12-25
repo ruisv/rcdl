@@ -26,8 +26,13 @@ class Overlay {
   void addPaths(const TrackHistory& history, float thickness = 3);
   /// A counting line, an arrow in its middle for the way that counts as in, and "IN 3 OUT 5".
   void addLine(const LineCounter& line, std::uint32_t abgr = 0xFF00D7FFu, float thickness = 3, int text_scale = 3);
+  /// The same from the line and its counts, without a counter (one that runs elsewhere).
+  void addLine(PointF a, PointF b, const LineCounts& counts, std::uint32_t abgr = 0xFF00D7FFu, float thickness = 3,
+               int text_scale = 3);
   /// A zone's border and the number of tracks inside.
   void addZone(const ZoneCounter& zone, std::uint32_t abgr = 0xFFFFB000u, float thickness = 3, int text_scale = 3);
+  void addZone(const std::vector<PointF>& polygon, std::int64_t inside, std::uint32_t abgr = 0xFFFFB000u,
+               float thickness = 3, int text_scale = 3);
   void addText(const std::string& text, float x, float y, std::uint32_t abgr = 0xFFFFFFFFu, int scale = 2);
 
   bool empty() const noexcept { return lines_.empty() && texts_.empty(); }

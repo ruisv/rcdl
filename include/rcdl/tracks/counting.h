@@ -138,6 +138,7 @@ struct ZoneEvent {
   ZoneEventType type;
   std::int64_t time_us;  ///< when it happened: on the way between two sightings, or the sighting itself
   double dwell_s;        ///< kLeft, kVanished: how long the stay was; 0 for the others
+  float x, y;            ///< where the track was then: on the border, or where it was seen
 };
 
 /// entered + appeared - left - vanished = inside, at any time and for every class.
@@ -188,13 +189,14 @@ class ZoneCounter {
     std::uint64_t update = 0;
     int side = 0;               // the side it is known to be on: 1 inside, -1 outside, 0 not known yet
     bool in = false;            // the side its point is on
-    std::int64_t since_us = 0;  // when its point last changed sides
+    std::int64_t since_us = 0;  // when its point last changed sides, and where
+    PointF since_at;
     std::int64_t entered_us = 0;
     int class_id = -1;  // the stay's
     detail::ClassVote vote;
   };
   void enter(int id, State& s, std::vector<ZoneEvent>& out);
-  void leave(int id, State& s, ZoneEventType type, std::int64_t time_us, std::vector<ZoneEvent>& out);
+  void leave(int id, State& s, ZoneEventType type, std::int64_t time_us, PointF at, std::vector<ZoneEvent>& out);
   void settle(int id, State& s, std::vector<ZoneEvent>& out);
   bool deeper(double ax, double ay, double da, double bx, double by, double db, double margin) const noexcept;
   bool contains(double x, double y) const noexcept;

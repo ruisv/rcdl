@@ -804,7 +804,7 @@ the line.
 |---|---|
 | `TrackHistory(anchor="bottom_center", max_points=64, max_age_s=2.0)` | `.update(tracks, time_us)`, `.path(id)` (`x y time_us gap`, oldest first), `.ids()`, `.now_us`, `.reset()` |
 | `LineCounter(a, b, anchor="bottom_center", margin=0.05, forget_after_s=2.0)` | `.update()` gives crossings (`track_id class_id direction x y time_us`); `.counts` (`in_ out`), `.counts_by_class`, `.reset()` |
-| `ZoneCounter(polygon, anchor="bottom_center", margin=0.05, forget_after_s=2.0)` | `.update()` gives events (`track_id class_id type time_us dwell_s`); `.inside()`, `.counts`, `.counts_by_class`, `.reset()` |
+| `ZoneCounter(polygon, anchor="bottom_center", margin=0.05, forget_after_s=2.0)` | `.update()` gives events (`track_id class_id type time_us dwell_s x y`); `.inside()`, `.counts`, `.counts_by_class`, `.reset()` |
 | `Overlay()` | `.add_paths(history)`, `.add_path(path, color)`, `.add_line(line)`, `.add_zone(zone)`, `.add_text(text, x, y)`, `.clear()` |
 | `frame.draw_overlay(overlay)`, `rcdl.draw_overlay(img, overlay, fmt="bgr888")` | draw it with the CPU, on a decoded frame or in place on a numpy image |
 | `rcdl.track_color(id)` | the `(r, g, b)` a track is drawn in; for `draw_rects` |

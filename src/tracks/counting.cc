@@ -183,22 +183,24 @@ void ZoneCounter::enter(int id, State& s, std::vector<ZoneEvent>& out) {
     ++(seen_outside ? c->entered : c->appeared);
     ++c->inside;
   }
-  out.push_back({id, s.class_id, seen_outside ? ZoneEventType::kEntered : ZoneEventType::kAppeared, s.entered_us, 0.0});
+  out.push_back({id, s.class_id, seen_outside ? ZoneEventType::kEntered : ZoneEventType::kAppeared, s.entered_us, 0.0,
+                 s.since_at.x, s.since_at.y});
 }
 
-void ZoneCounter::leave(int id, State& s, ZoneEventType type, std::int64_t time_us, std::vector<ZoneEvent>& out) {
+void ZoneCounter::leave(int id, State& s, ZoneEventType type, std::int64_t time_us, PointF at,
+                        std::vector<ZoneEvent>& out) {
   s.side = -1;
   for (ZoneCounts* c : {&total_, &by_class_[s.class_id]}) {
     ++(type == ZoneEventType::kLeft ? c->left : c->vanished);
     --c->inside;
   }
-  out.push_back({id, s.class_id, type, time_us, static_cast<double>(time_us - s.entered_us) / 1e6});
+  out.push_back({id, s.class_id, type, time_us, static_cast<double>(time_us - s.entered_us) / 1e6, at.x, at.y});
 }
 
 // The track is known to be on the side its point is on, since `since_us`.
 void ZoneCounter::settle(int id, State& s, std::vector<ZoneEvent>& out) {
   if (s.in) enter(id, s, out);
-  else if (s.side > 0) leave(id, s, ZoneEventType::kLeft, s.since_us, out);
+  else if (s.side > 0) leave(id, s, ZoneEventType::kLeft, s.since_us, s.since_at, out);
   s.side = s.in ? 1 : -1;
 }
 
@@ -223,7 +225,7 @@ std::vector<ZoneEvent> ZoneCounter::update(const std::vector<Track>& tracks, std
       ++it;
       continue;
     }
-    if (s.side > 0) leave(it->first, s, ZoneEventType::kVanished, s.time_us, out);
+    if (s.side > 0) leave(it->first, s, ZoneEventType::kVanished, s.time_us, s.at, out);
     it = tracks_.erase(it);
   }
 
@@ -240,6 +242,7 @@ std::vector<ZoneEvent> ZoneCounter::update(const std::vector<Track>& tracks, std
     if (put.second) {
       s.in = in;
       s.since_us = now;
+      s.since_at = p;
     } else if (p.x != s.at.x || p.y != s.at.y) {
       // The way from the last sighting, cut where it meets the border.
       const double x0 = s.at.x, y0 = s.at.y, dx = p.x - x0, dy = p.y - y0;
@@ -261,6 +264,7 @@ std::vector<ZoneEvent> ZoneCounter::update(const std::vector<Track>& tracks, std
         if (part_in != s.in) {
           s.in = part_in;
           s.since_us = between(s.time_us, now, f0);
+          s.since_at = {static_cast<float>(x0 + f0 * dx), static_cast<float>(y0 + f0 * dy)};
         }
         // Far enough on that side to count?
         if (s.side == (part_in ? 1 : -1)) continue;
@@ -270,6 +274,7 @@ std::vector<ZoneEvent> ZoneCounter::update(const std::vector<Track>& tracks, std
       if (in != s.in) {  // (it ends on the border itself)
         s.in = in;
         s.since_us = now;
+        s.since_at = p;
       }
     }
     s.at = p;

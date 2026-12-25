@@ -2120,7 +2120,9 @@ NB_MODULE(rcdl_py, m) {
       .def_prop_ro("type", [](const rcdl::ZoneEvent& e) { return zoneEventName(e.type); },
                    "\"entered\", \"left\", \"appeared\" (inside when first seen) or \"vanished\" (lost inside)")
       .def_ro("time_us", &rcdl::ZoneEvent::time_us)
-      .def_ro("dwell_s", &rcdl::ZoneEvent::dwell_s, "How long the stay was, for \"left\" and \"vanished\"");
+      .def_ro("dwell_s", &rcdl::ZoneEvent::dwell_s, "How long the stay was, for \"left\" and \"vanished\"")
+      .def_ro("x", &rcdl::ZoneEvent::x, "Where the track was then: on the border, or where it was seen")
+      .def_ro("y", &rcdl::ZoneEvent::y);
   nb::class_<rcdl::ZoneStay>(m, "ZoneStay")
       .def_ro("track_id", &rcdl::ZoneStay::track_id)
       .def_ro("class_id", &rcdl::ZoneStay::class_id)
