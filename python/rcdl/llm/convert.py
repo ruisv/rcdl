@@ -174,12 +174,16 @@ def change_notice(m):
            "w8": "in int8 with a scale per output channel" +
                  (", after Hadamard rotations of the residual stream and of some layers' inputs" if rotated else "")}
     how = how.get(m.get("precision"), "in int4 and int8")
-    same = [f for f in m.get("files", {}) if f not in ("weights.safetensors", "LICENSE")]
+    v = m.get("vision") or {}
+    made = [f for f in (v.get("file"), v.get("tables")) if f]  # (an encoder attached later: made here, not copied)
+    same = [f for f in m.get("files", {}) if f not in ("weights.safetensors", "LICENSE", *made)]
+    encoder = (f" `{made[0]}` is the model's vision encoder, compiled for the NPU in float16 by RCDL's compiler, and "
+               f"`{made[1]}` holds the tables it needs, computed from the model's weights." if len(made) == 2 else "")
     paras = [f"This directory holds a conversion of {name}{rev}, made by RCDL (https://github.com/ruisv/rcdl). It "
              "stays under the original model's license, in `LICENSE`. The model's publisher did not make or review "
              "this conversion.",
              "Changed: `weights.safetensors` holds the model's weights " + how + ", in the layout of RCDL's engine; "
-             "`model.json` was written by RCDL.",
+             "`model.json` was written by RCDL." + encoder,
              "Copied unchanged from the checkpoint: " + ", ".join(f"`{f}`" for f in same) + "."]
     return "# What RCDL changed\n\n" + "\n\n".join(
         textwrap.fill(t, 100, break_long_words=False, break_on_hyphens=False) for t in paras) + "\n"

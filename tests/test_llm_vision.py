@@ -10,6 +10,7 @@ import importlib.util
 import json
 import pathlib
 import sys
+import types
 
 import numpy as np
 import pytest
@@ -621,3 +622,29 @@ def test_an_lfm3_image_takes_one_position_per_row_and_padded_inputs(tmp_path, mo
     assert (cos[32:] == 1).all() and (sin[32:] == 0).all()
     with pytest.raises(ValueError, match="kind"):
         pkg_vision.open_vision(str(model), dict(spec, kind="other"))
+
+
+@pytest.mark.parametrize("noticed", [True, False])
+def test_attaching_an_encoder_states_it_in_the_notice(tmp_path, noticed):
+    """A folder that says what was changed (NOTICE.md) names the encoder made here; others get no notice."""
+    pkg = types.ModuleType("rcdl_llm_t")  # (vision.attach takes its notice from .convert)
+    pkg.__path__ = [str(ROOT / "python" / "rcdl" / "llm")]
+    sys.modules["rcdl_llm_t"] = pkg
+    vis = _load("rcdl_llm_t.vision", ROOT / "python" / "rcdl" / "llm" / "vision.py")
+    d, src = tmp_path / "model", tmp_path / "enc"
+    d.mkdir()
+    src.mkdir()
+    (d / "model.json").write_text(json.dumps({
+        "precision": "w8", "source": {"name": "a/b"}, "config": {"attention": {"mrope_section": [1, 1, 1]}},
+        "tokenizer": {"special": {"<|image_pad|>": 7}}, "files": {"weights.safetensors": "0", "tokenizer.json": "0"}}))
+    if noticed:
+        (d / "NOTICE.md").write_text("old")
+    (src / "vision_2048.rnpu").write_bytes(b"x")
+    np.savez(src / "vision_2048.npz", patches=2048)
+    for _ in range(2):  # (attached again: still not "copied from the checkpoint")
+        vis.attach(str(d), str(src / "vision_2048.rnpu"))
+    assert (d / "NOTICE.md").exists() == noticed
+    if noticed:
+        text = " ".join((d / "NOTICE.md").read_text().split())
+        changed, copied = text.split("Copied unchanged from the checkpoint: ")
+        assert "`vision_2048.rnpu`" in changed and "`vision_2048.npz`" in changed and copied == "`tokenizer.json`."
