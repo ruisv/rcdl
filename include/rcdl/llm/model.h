@@ -176,24 +176,51 @@ class Model {
   /// position at its rotary position pos3 ([n][3]). The same as feeding the
   /// runs one call each, in fewer blocks. Returns the logits after the last.
   const float* feedMixed(const int32_t* ids, int n, const float* rows, const int32_t* pos3, int32_t placeholder);
+
+  /// Streaming sessions (sliding video window). Deletes the token range
+  /// [deleteStart, deleteStart + deleteLen) from the attention layers' key /
+  /// value cache: the remaining keys and values shift left, cached keys are
+  /// re-rotated by -posDelta (the mRoPE advance over the deleted range), the
+  /// rotary positions of the remaining tokens move down by posDelta, and the
+  /// context shrinks by deleteLen. The Gated DeltaNet layers keep their
+  /// recurrent / convolution states unchanged (a lossy summary of the full
+  /// history, the reference eviction policy).
+  void deleteKVRange(int32_t deleteStart, int32_t deleteLen, int32_t posDelta);
+
+  /// The Gated DeltaNet layers' live convolution and recurrent states, saved
+  /// and put back around a read-only prefill (a decision tail) so the tail's
+  /// mutation does not leak into the next frame; the attention cache is left
+  /// as it is (the next feed overwrites the tail's positions).
+  std::vector<float> saveRecurrent() const;
+  void restoreRecurrent(const std::vector<float>& state);
+
+  /// Moves the position counter back to newPos (a read-only prefill's tokens
+  /// are dropped so the context ends where it did before; the rotary delta is
+  /// kept, so text continues where it would have).
+  void truncatePosition(int32_t newPos);
   /// The rotary position the next token takes (its index, unless an image
   /// came before it).
   int ropePosition() const;
 
   /// A whole sequence at once, each layer over all of it before the next
-  /// (d1's one-pass decisions): `n` token ids, each negative one standing for
+  /// (one-pass decisions): `n` token ids, each negative one standing for
   /// the next row of `rows` (an image's, [hidden] floats in the checkpoint's
-  /// own basis). `state` -1: causal attention, feed()'s arithmetic. Else d1's
-  /// "set" mask on the global attention layers: the positions before `state`
-  /// see every position, a later one the state's and those of its own
-  /// question (`group`: one number per position, -1 in the state, each
-  /// question's positions in one run); convolution and sliding-window layers
-  /// stay causal. Writes the final norm's output (the head's input, in the
+  /// own basis). `state` -1: causal attention, feed()'s arithmetic.
+  /// `state` -2: StartLux Instant's prompt-bidirectional attention — every
+  /// position sees the whole sequence in the global attention layers;
+  /// convolution and sliding-window layers stay causal. Else d1's "set" mask
+  /// on the global attention layers: the positions before `state` see every
+  /// position, a later one the state's and those of its own question
+  /// (`group`: one number per position, -1 in the state, each question's
+  /// positions in one run); convolution and sliding-window layers stay
+  /// causal. Writes the final norm's output (the head's input, in the
   /// residual rotation's basis on a rotated w8 model) at the positions
-  /// want[0..n_want) to out ([n_want][hidden]). Empties the context, before
-  /// and after.
+  /// want[0..n_want) to out ([n_want][hidden]). `pos3` ([n][3], optional):
+  /// each position's rotary position (temporal, height, width) — an image's
+  /// rows and the text around them; nullptr: position i takes (i, i, i).
+  /// Empties the context, before and after.
   void encode(const int32_t* ids, int n, const float* rows, int state, const int32_t* group,
-              const int32_t* want, int n_want, float* out);
+              const int32_t* want, int n_want, float* out, const int32_t* pos3 = nullptr);
   /// The vocabulary head's logits of `tokens` for `n` rows of encode()'s
   /// output, out [n][n_tokens]: each token's row of the head (the embedding
   /// table) dotted with each row, in float32.

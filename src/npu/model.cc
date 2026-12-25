@@ -206,6 +206,7 @@ struct Model::Impl {
     bool whole_rows = false;            // ... in rows ([H W][C], else [C][H W])
     int int8_npu = -1;                  // a NpuToCpu step of a whole int8 tensor, one step for all channels
     const mpack::Value* node = nullptr;  // a CPU step's node (while the model loads, null after)
+    int to_npu = -1;                     // (project patch) a CpuToNpu step's NPU tensor
     std::unique_ptr<Program> prog;
     double us = 0;
     double dyn_us = 0;  // of `us`: repacking the run-time weights on the CPU
@@ -216,6 +217,7 @@ struct Model::Impl {
   size_t arena_bytes = 0;
   double run_us = 0, npu_us = 0;
   uint64_t runs = 0;  // how many the rings hold (past kProfileRuns they wrap)
+  bool raw_in = false, raw_out = false;  // (project patch) skip I/O conversions
 
   explicit Impl(const Device& d) : dev(d) {}
 
@@ -1809,9 +1811,10 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
               !p.npu[size_t(nv["in"][0].asInt())].f16)
             s.int8_npu = int(nv["in"][0].asInt());
         }
-      else if (op == "CpuToNpu")
+      else if (op == "CpuToNpu") {
         s.kernel = p.cpuToNpu(in.at(0), int(nv["out"][0].asInt()), nv.getInt("rows", 0) != 0, long(nv.getInt("at", -1)));
-      else s.kernel = cpu::build(nv, in, out);
+        s.to_npu = int(nv["out"][0].asInt());  // (project patch)
+      } else s.kernel = cpu::build(nv, in, out);
     } catch (const Error& e) {
       fail(s.what + ": " + e.what());
     }
@@ -1928,7 +1931,34 @@ void Model::run() {
         b->syncToDevice();
       }
   }
+  const bool raw_in = p.raw_in;
+  auto is_input_cpu = [&](const cpu::Tensor* t) {
+    for (const Impl::In& in : p.ins)
+      if (&p.cpu[size_t(in.tensor)] == t) return true;
+    return false;
+  };
+  if (raw_in)
+    for (const Impl::Step& s : p.steps)
+      if (s.to_npu >= 0 && !s.in.empty() && is_input_cpu(s.in[0]))
+        p.buf(s.to_npu)->syncToDevice(p.offsetBytes(s.to_npu), p.plainBytes(s.to_npu));
+  const bool raw_out = p.raw_out;
   for (Impl::Step& s : p.steps) {
+    if (raw_in && s.to_npu >= 0 && !s.in.empty() && is_input_cpu(s.in[0])) {  // (project patch) input written raw
+      s.us = 0;
+      continue;
+    }
+    if (raw_out && (s.what.rfind("NpuToCpu", 0) == 0) && !s.out.empty()) {  // (project patch) leave outputs on the NPU
+      bool is_out = false;
+      for (int o : p.outs)
+        if (&p.cpu[size_t(o)] == s.out[0]) {
+          is_out = true;
+          break;
+        }
+      if (is_out) {
+        s.us = 0;
+        continue;
+      }
+    }
     const double a = nowUs();
     try {
       if (poison && !s.prog)
@@ -2046,6 +2076,57 @@ const float* Model::outputData(int i) const { return p_->cpu[size_t(p_->outs.at(
 std::vector<float> Model::output(int i) const {
   const cpu::Tensor& t = p_->cpu[size_t(p_->outs.at(size_t(i)))];
   return std::vector<float>(t.ptr(), t.ptr() + t.numel());
+}
+
+void Model::setRawIO(bool rawIn, bool rawOut) {
+  p_->raw_in = rawIn;
+  p_->raw_out = rawOut;
+}
+
+bool Model::rawOutput(int i, RawOutput* out) const {
+  const Impl& p = *p_;
+  const int t = p.outs.at(size_t(i));
+  // The output may be a CPU tensor fed by an NpuToCpu step (its NPU source is
+  // another tensor), or itself an NPU tensor.
+  int src = -1;
+  for (const Impl::Step& s : p.steps)
+    if (s.what.rfind("NpuToCpu", 0) == 0 && !s.out.empty() && s.out[0] == &p.cpu[size_t(t)]) {
+      src = s.whole_npu >= 0 ? s.whole_npu : s.from_npu;
+      break;
+    }
+  if (src < 0 && p.npu[size_t(t)].on) src = t;
+  if (src < 0) return false;
+  const Impl::NpuTensor& N = p.npu[size_t(src)];
+  if (!N.on || N.raw) return false;
+  Buffer* b = p.buf(src);
+  if (!b) return false;
+  const size_t off = p.offsetBytes(src);
+  b->syncFromDevice();
+  out->data = b->as<const uint8_t>() + off;
+  out->C = N.c;
+  out->H = N.h;
+  out->W = N.w;
+  out->f16 = N.f16;
+  out->scale = N.q.scale;
+  return true;
+}
+
+bool Model::rawInput(int i, RawInput* out) const {
+  const Impl& p = *p_;
+  const cpu::Tensor* t = &p.cpu[size_t(p.ins.at(size_t(i)).tensor)];
+  for (const Impl::Step& s : p.steps) {
+    if (s.to_npu < 0 || s.in.empty() || s.in[0] != t) continue;
+    const Impl::NpuTensor& N = p.npu[size_t(s.to_npu)];
+    Buffer* b = p.buf(s.to_npu);
+    if (!N.on || N.raw || !b) return false;
+    out->data = b->as<uint8_t>() + p.offsetBytes(s.to_npu);
+    out->C = N.c;
+    out->H = N.h;
+    out->W = N.w;
+    out->f16 = N.f16;
+    return true;
+  }
+  return false;
 }
 
 double Model::lastRunUs() const { return p_->run_us; }

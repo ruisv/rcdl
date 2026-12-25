@@ -84,12 +84,12 @@ RCDL 用自研 NPU 栈在 RK3588 的 NPU 上运行大语言模型，不需要 li
 | 工具调用，BFCL v3（1240 题） | 63.8% | 75.0% |
 | 100 个工具里调对 | 100 次中 63 次 | 100 次中 71 次 |
 | MMLU / C-Eval，0-shot | 43.2% / 51.4% | 57.6% / 61.0% |
-| 看图 | 能 | 暂时不能 |
+| 看图 | 能（576 patch 编码器） | 挂上 2048 patch 编码器后能 |
 | 下载、空闲内存 | 0.95 GB、2.5 GB | 1.96 GB、5 GB |
 
 - **选 0.8B**：要回答得快的对话、语音助手、看图，或者板子上还要跑视觉模型。
 - **选 2B**：工具调用和 agent，以及需要知识或推理的问题：它调对函数、填对参数的次数更多，工具表很长时也是这样，懂得也更多。
-  生成速度约为 0.8B 的一半。
+  生成速度约为 0.8B 的一半；挂上视觉编码器后也能看图。
 
 **工具调用。**用 BFCL v3（伯克利函数调用榜里离线可跑的几类，Apache-2.0），按它自己的判分器打分：函数名对、必填参数都在、
 没有不认识的参数、每个值都在答案接受的范围里。思考关，greedy。float32 是 Hugging Face transformers 的模型，用同样的 prompt、
@@ -123,8 +123,10 @@ RCDL 用自研 NPU 栈在 RK3588 的 NPU 上运行大语言模型，不需要 li
 
 它的上下文和 0.8B 一样便宜：只有 6 个注意力层和 MTP 层保存键值，每个 token 14 KiB（32,768 个 token 448 MB）。
 
-**2B 暂时只能处理文字。**它的视觉编码器比 0.8B 的深一倍（24 层），在 NPU 上以 float16 编译后，五张照片上输出的行与 float32 的平均
-余弦只有 0.994 到 0.9995，达不到 0.8B 每张都满足的 0.999。看图请用 0.8B。
+**2B 的视觉编码器。**它的视觉塔比 0.8B 的深一倍（24 层），输出 2048 维的行（与文本隐藏维度一致）。在 NPU 上以 float16 编译后，
+五张照片上输出的行与 float32 的平均余弦为 0.994 到 0.9995，达不到 0.8B 每张都满足的 0.999，但在板子上能正确读出照片。
+预转换的 2B 下载包只有文字：按[自己制作模型](#自己制作模型)一节挂上 2048 patch 编码器（最多 524,288 像素）后，
+`--image` 就能像 0.8B 一样使用。
 
 ## Python
 
@@ -276,7 +278,8 @@ print(m.chat([{"role": "user", "content": [
 - **多张图像：**放在同一条消息里，或者分几条消息给出。
 - **也支持 OpenAI 的写法：**`{"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,..."}}`。用 http(s) URL 给出的图像不会去下载：
   请自己打开文件，或者发送 data: URL。
-- **尺寸：**图像保持宽高比，缩放到最多 147,456 像素；小图会放大到 65,536 像素。一张图在上下文里占 130 到 144 个 token。
+- **尺寸：**图像保持宽高比，缩放到视觉编码器 `max_pixels` 以内（0.8B 的 576 patch 为 147,456 像素；2048 patch 为 524,288 像素），
+  小图会放大到 65,536 像素。576 patch 时一张图在上下文里占 130 到 144 个 token；2048 patch 时为 64 到 512 个。
 - **耗时：**一张图约 0.3 秒。之后关于同一张图的对话不会再编码它。
 
 ### 上下文
@@ -576,9 +579,128 @@ WantedBy=multi-user.target
 
 **采样器**（`include/rcdl/llm/sampler.h`）负责选出下一个 token，支持 temperature、top-k、top-p、min-p、typical-p，重复、频率和存在惩罚，以及 logit bias。
 
-模型只处理 token id，分词由调用方负责。CMake 用 `find_package(rcdl)` 找到这个库（见 [INSTALL.md](INSTALL.md)）。
+**分词与对话模板**（不需要 Python）：
 
-`llm_run`（随示例程序一起构建）在 token id 上运行转换好的模型：
+- `include/rcdl/llm/tokenizer.h`：`rcdl::llm::Tokenizer::load(path)` 读一个 Hugging Face
+  `tokenizer.json`，`load_model(dir)` 读模型目录里 `model.json` 指定的那个。`encode(text)`（与
+  Python 的 `Model.encode` 相同，不加特殊 token）、`decode(ids)`。支持 RCDL 转换出的各模型族用到的
+  管线：ByteLevel BPE（Qwen3.5、Qwen3、LFM3、MiniCPM5、Spark 的 GPT 式 Split 正则、MiniCPM5 的
+  数字 / Digits 切分、Spark 的中日韩文字 / 标点切分、LFM3 的 `ignore_merges`）、Metaspace 与
+  byte-fallback BPE（PaddleOCR-VL 的 ERNIE、Nanbeige）、NFC 归一化、added tokens（特殊与非特殊）。
+- `include/rcdl/llm/chat_format.h`：`rcdl::llm::ChatFormat::load_model(dir)` 按 `model.json` 的
+  `tokenizer.chat_dialect` 渲染对话（qwen3.5、qwen3、qwen2.5、qwen3-instruct、lfm3、paddleocr_vl、
+  minicpm、nanbeige、spark，空为 ChatML），支持 system/developer/user/assistant/tool 消息、思考模式
+  与工具（回调文本与 `_chatfmt.py` 逐字节一致）。
+- `include/rcdl/llm/vision.h`：`rcdl::llm::VisionEncoder::load(model_dir)` 读 `model.json` 的
+  `vision` 块，准备图像并用 `rcdl::Engine` 跑 `.rnpu` 视觉编码器，返回 `Model::feedMixed` 与
+  `Model::encode` 所需的图像行与旋转位置（支持 Qwen3.5 与 StartLux-Decision 的 ViT）。
+
+模型本身只处理 token id；构建自己的程序时用上面这两个类做文本接口即可。CMake 用
+`find_package(rcdl)` 找到这个库（见 [INSTALL.md](INSTALL.md)）。
+
+`rcdl-cli`（随示例程序一起构建，纯 C++，不依赖 Python）是类似 llama.cpp `llama-cli` 的命令行：
+
+```bash
+rcdl-cli -m qwen3.5-0.8b-w8 -p "用两句话介绍一下长江。"        # 单轮对话（流式输出）
+rcdl-cli -m qwen3.5-0.8b-w8 -i                                # 交互式多轮（/exit 退出，/reset 清空）
+rcdl-cli -m qwen3.5-0.8b-w8 -s "You are a poet." -p "写一首诗" -n 128 --temp 0.7 --top-p 0.9
+rcdl-cli -m qwen3.5-0.8b-w8 --raw -p "The capital of France is"   # 纯补全，不加对话模板
+rcdl-cli -m qwen3.5-0.8b-w8 -p "你好" --show-prompt --tokenize      # 只看渲染出的 prompt / token id（不加载模型）
+rcdl-cli -m qwen3.5-0.8b-w8 --image data/images/bus.jpg -p "描述这张图片。"  # 看图（Qwen3.5 的视觉编码器）
+```
+
+`--image PATH`（可重复，放在 `-p` 之前）给视觉模型喂图：图像经 `VisionEncoder`
+（`include/rcdl/llm/vision.h`：smart_resize、PIL 同样的 bicubic 缩放、补丁/位置/旋转表、NPU 视觉编码器
+`.rnpu`，返回语言模型的图像行），再由 `Model::feedMixed` 与文本一起喂入。JPEG 用板子的硬件解码器
+（`rcdl::JpegDecoder`，只支持 baseline，需要构建时启用 MPP）；PNG（非隔行；8 位 RGB / 灰度+alpha / RGBA，
+以及 1、2、4、8 位灰度或调色板）与 PPM P6 始终可读（`include/rcdl/llm/image.h`）。`VisionEncoder`
+实现的是 Qwen3.5（以及 StartLux-Decision）的 ViT；LFM3-VL 与 PaddleOCR-VL 的多段编码器暂时仍只能用
+Python 的 `rcdl.llm.vision`。仓库的 `data/images/` 有测试图（`bus.jpg`、`bird.jpg`、`zidane.jpg`、
+`doc_page.jpg` 等）。
+
+默认贪心（`--temp 0`）、关思考（`--think` 打开）；`-n/--predict -1` 生成到 EOS 或上下文满；
+`--top-k`、`--min-p`、`--repeat-penalty`、`--repeat-last-n`、`--presence-penalty`、
+`--frequency-penalty`、`--seed` 是采样参数；`-c/--ctx-size`、`-t/--threads`、`--chunk`、`--core`、
+`--no-spec`、`--no-overlap`、`--cpu-attention`、`--front HOST:PORT` 对应 `LoadOptions`；回复写到
+stdout，加载信息、耗时统计（`--no-stats` 关闭）和 `-v` 的 prompt 预览写到 stderr。`rcdl-cli --help`
+列出全部选项。
+
+**StartLux-Decision 模型**（`include/rcdl/llm/startlux.h`）：`rcdl::llm::StartLuxDecider::load(dir, options)`
+加载转换好的 StartLux 目录，`decide(request_json)` 回答一个 `/v1/systemone` 请求 —— 一段 state、若干个有名字
+的 `choice` / `noul`（是/否）/ `score` 问题，以及 `allow_none`、`none_check`、`think_mode`、`gate`、`mix`、
+`think_budget` 等控制项 —— 提示格式、字母读出、超过 26 个选项的淘汰赛和回答 JSON 都与 StartLuxLabs 的
+参考实现一致。答案取自提示后面选项字母的 logits（`Model::encode` + `Model::tokenLogits`），不是生成出来的
+文本。Instant 目录（0.8B、2B）的全局注意力层以双向注意力读 prompt（`Model::encode` 的 state `-2`；线性
+注意力与短卷积层仍保持因果）；AutoThink 目录（4B）因果读取，第一次读出不确信时先写一段思考、再读一次字母，
+并把两次读出混合。`convert.py` 会把 `decision_config.json` 复制到转换目录，并在 `model.json` 的 `decision`
+块里记录 prompt 注意力方式。转换目录也可以附带视觉编码器（Qwen3.5 的 ViT，用 `python -m rcdl.llm.vision attach`
+挂接）；此时请求可以带图片，见下文。模型遵循 StartLuxAI 的 CC BY-NC 4.0 许可（非商用）。
+
+```bash
+rcdl-cli -m startlux-decision-v1.1-0.8b-instant-w8 --decide request.json
+rcdl-cli -m startlux-decision-v1.1-4b-autothink-w8 --decide request.json --space-split 12
+```
+
+`--decide FILE` 读入请求 JSON（`FILE`，或 `-` 表示 stdin），输出回答 JSON（`answers`、`usage`、`model`）；
+不能与 `-p` / `-i` / `--image` / `--raw` / `--show-prompt` 同时使用（图片放在请求 JSON 里）。`--space-split L`
+把第 L 层及之后的层放到第二个 NPU 地址空间，4B 在 RK3588 上需要它（不加会因地址空间不足报分配
+`Bad address`）。请求示例：
+
+```json
+{
+  "state": {"ticket": "I was charged twice for order #4411 and the app still shows it as unpaid."},
+  "questions": {
+    "team": {"type": "choice", "instructions": "Which team should handle this ticket?",
+             "criteria": {"billing": "Payments and refunds", "shipping": "Delivery", "technical": "App and login"}},
+    "urgent": {"type": "noul", "instructions": "Should this ticket be answered today?"},
+    "severity": {"type": "score", "instructions": "How severe is the impact?",
+                 "criteria": ["cosmetic", "annoying", "blocks the customer"]}
+  }
+}
+```
+
+**图片。**带视觉编码器的目录，请求可在 `"images"` 里带最多 8 张图片：base64 字符串或 data URI，格式支持
+JPEG（baseline；MPP 构建下由 VPU 解码）、PNG（非隔行：8 位 RGB / 灰度+alpha / RGBA，以及 1、2、4、8 位
+灰度或调色板）或 PPM P6。state 里的 `<image>` 标记按顺序放置图片（JSON state 的字符串里也可以有标记）；
+没有标记时图片放在最前面（多张时写成 `Image 1: ...` 各行），空一行后接 state。每个问题都会读全部图片，
+每张图每个请求只编码一次；`usage.input_tokens` 计入图片行。每张图保持宽高比缩放到 65,536 到编码器的
+`max_pixels` 之间（2048 patch 编码器为 524,288，最多 512 行）。没有视觉编码器的目录会拒绝带图的请求
+（`this model folder has no vision tower: it reads text only`）。这里转换的 StartLux 0.8B、2B、4B 目录都带有
+`vision_2048.rnpu`：
+
+```bash
+rcdl-cli -m startlux-decision-v1.1-0.8b-instant-w8 --decide request-with-images.json
+```
+
+**其他 dense 模型族**（用同一个 `convert.py` 转换，目前均为纯文本）：
+
+- **MiniCPM5-2B**（`LlamaForCausalLM`，方言 `minicpm`）：Llama 式 dense 模型（42 层、GQA、
+  130,560 词表的字节级 BPE），使用 MiniCPM5 的 ChatML 式模板：BOS、空的闭合 think 块和
+  `<function name=...><param ...>` 形式的工具调用。
+- **Nanbeige4.3-3B**（`NanbeigeForCausalLM`，方言 `nanbeige`）：dense 模型，22 个物理层循环执行
+  `num_loops = 2` 次，每轮之间做最终 RMSNorm。转换后的 `model.json` 记录 `"layers": 22,
+  "loops": 2`；引擎共享物理层权重，为每个逻辑层保留独立的 KV cache（共 44 份），并在两轮之间
+  应用最终 norm。模板带有默认的南北阁 system prompt 和始终出现的 `<think>` 块。
+- **Spark-X2.6-4B**（`Spark2_5ForCausalLM`，方言 `spark`）：512 token 滑动窗口注意力与全注意力
+  混合的 dense 模型，按层类型使用不同的 RoPE（全注意力层 25% 部分旋转），每头一个 sigmoid 输出门，
+  MLP 使用 GELU。模板用 `<｜start▁of▁sentence｜>` 包裹对话轮次，角色标记为 `<|System|>`、
+  `<|User|>`、`<|Bot|>` 和 `<|Tool|>`。
+
+```bash
+python python/rcdl/llm/convert.py MiniCPM5-2B minicpm5-2b-w8 --precision w8
+python python/rcdl/llm/convert.py Nanbeige4.3-3B nanbeige4.3-3b-w8 --precision w8
+python python/rcdl/llm/convert.py Spark-X2.6-4B spark-x2.6-4b-w8 --precision w8
+rcdl-cli -m minicpm5-2b-w8 -p "用两句话介绍一下长江。"
+rcdl-cli -m nanbeige4.3-3b-w8 --space-split 12 -p "用两句话介绍一下长江。"
+rcdl-cli -m spark-x2.6-4b-w8 --space-split 18 -p "用两句话介绍一下长江。"
+```
+
+在 RK3588 上，大模型权重放不进单个 NPU 地址空间时可能需要 `--space-split L`：Nanbeige4.3-3B
+使用 `--space-split 12`，Spark-X2.6-4B 使用 `--space-split 18`（第二个地址空间放得太多时会分配
+失败）。这些模型都由原始 Hugging Face checkpoint 直接转换；Qwen3.5 与 StartLux-Decision 带 C++ 视觉编码器
+（[`VisionEncoder`](#c-与命令行工具)），上面的其他模型族只支持文本。
+
+`llm_run`（随示例程序一起构建）在 token id 上运行转换好的模型，用于评测：
 
 ```bash
 llm_run qwen3.5-0.8b-w8 bench --prompt 512 --tokens 64      # prompt 与生成速度
@@ -1206,6 +1328,9 @@ python -m rcdl.llm.convert Qwen3.5-0.8B qwen3.5-0.8b-fp16 --precision fp16
   - `weights.safetensors`：引擎布局的权重，加载时原地读取；
   - 两个分词器文件。
 - **选项：**`--no-rotate` 生成不带旋转的 `w8` 模型，用于对比（损失更大，见[精度](#精度)）；`--seed` 选择旋转的随机符号。
+- **架构：**转换器读取 Hugging Face `config.json` 里的 architecture，支持 Qwen3.5（hybrid 与 dense Qwen3）、
+  LFM3 / LFM3-VL、d1、PaddleOCR-VL 的 ERNIE-4.5、`LlamaForCausalLM`（MiniCPM5）、
+  `NanbeigeForCausalLM`（循环层，`num_loops`）以及 `Spark2_5ForCausalLM`（滑窗/全注意力、部分 RoPE、头门控、GELU）。
 
 **草稿词表：**
 
@@ -1215,19 +1340,28 @@ python -m rcdl.llm.draft_vocab qwen3.5-0.8b-w8      # 在板子上约 20 分钟�
 
 它统计模型对内置中英文 prompt 的回复里出现的 token（用 `--text FILE` 可以加入自己的文本），保留最常见的 65536 个，不足时用最小的 id 补齐。
 
-**视觉编码器。**checkpoint 自带的视觉编码器（12 层的视觉 Transformer）在 NPU 上以 float16 运行。（2B 的编码器有 24 层，暂不提供，
-见[选哪个模型](#选哪个模型)。）
+**视觉编码器。**Qwen3.5-0.8B 的视觉塔是 12 层视觉 Transformer（宽 768）；Qwen3.5-2B 的是 24 层（宽 1,024，
+投影到 2,048）。StartLux-Decision 的 0.8B / 2B / 4B 目录各自带同架构的视觉塔（2B 的与 Qwen3.5-2B 的完全一致；
+0.8B 的在位置表和 merger 上不同；4B 的投影到 2,560）。它们在 NPU 上以 float16 运行。
 
 - **图像怎样变成输入：**图像按 Hugging Face 为这个模型做的图像预处理器的方式缩放：边长变成 32 的倍数，保持宽高比。每张图切成 16 × 16 的 patch，
-  每 2 × 2 个 patch 变成语言模型输入的一行：方图或 16:9 的照片 144 行，4:3 的 130 行。
-- **只编译一种尺寸：**编码器只编译一次，按 576 个 patch。小一些的图会补齐，补齐的部分在注意力里被屏蔽，不影响结果。
-- **制作需要：**一台装有 torch 和 transformers 的电脑做导出，再用本仓库的 NPU 编译器。
+  每 2 × 2 个 patch 变成语言模型输入的一行：576 patch 时，方图或 16:9 的照片 144 行，4:3 的 130 行。
+- **编译尺寸：**一个编码器只按一种 patch 预算编译：0.8B 的是 576 个 patch（最多 144 行、147,456 像素）；2B 与
+  StartLux-Decision 目录的是 2,048 个 patch（最多 512 行、524,288 像素）。小一些的图会补齐，补齐的部分在注意力里被屏蔽，
+  不影响结果。`model.json` 的 `vision` 块记录预算（`patches`、`min_pixels`、`max_pixels`）；更大的图会缩小到预算内。
+- **制作需要：**一台装有 torch 和带 Qwen3.5 类（5.8）的 transformers 的电脑做导出（只读取视觉塔的 `model.visual.*`
+  权重，2B / 4B 的 checkpoint 也只需几 GB 内存），再用本仓库的 NPU 编译器。
 
 ```bash
-python -m rcdl.llm.vision export Qwen3.5-0.8B out/   # vision_576.onnx、.npz、_sample.npz
+python -m rcdl.llm.vision export Qwen3.5-0.8B out/                 # vision_576.onnx、.npz、_sample.npz
+python -m rcdl.llm.vision export Qwen3.5-2B out2/ --patches 2048   # vision_2048.*（StartLux 的 checkpoint 同样做法）
 PYTHONPATH=scripts python -m rnpu out/vision_576.onnx out/vision_576.rnpu --precision fp16 \
     --sample out/vision_576_sample.npz
+PYTHONPATH=scripts python -m rnpu out2/vision_2048.onnx out2/vision_2048.rnpu --precision fp16 \
+    --sample out2/vision_2048_sample.npz
 python -m rcdl.llm.vision attach qwen3.5-0.8b-w8 out/vision_576.rnpu
+python -m rcdl.llm.vision attach qwen3.5-2b-w8 out2/vision_2048.rnpu
+python -m rcdl.llm.vision attach startlux-decision-v1.1-0.8b-instant-w8 out3/vision_2048.rnpu  # 由它自己的 checkpoint 导出
 ```
 
 - **`--sample`：**编译器按它设定 float16 的范围。不给它，编码器输出的精度会下降：与 float32 的余弦从 0.9995 降到 0.993。
@@ -1369,7 +1503,9 @@ RK3588S，每秒 token 数：在 64、512 或 2048 token 的 prompt 之后生成
 ## 限制
 
 - **芯片：**RK3588 / RK3588S 和 [RK3576](#在-rk3576-上)。
-- **模型：**Qwen3.5-0.8B 与 Qwen3.5-2B，以及 LiquidAI 的模型（[见上文](#liquidai-的-lfm3-模型与-d1)）。2B 只能处理文字。
-- **图像：**最多 147,456 像素，更大的会缩小。不支持视频。
+- **模型：**Qwen3.5-0.8B 与 Qwen3.5-2B，以及 LiquidAI 的模型（[见上文](#liquidai-的-lfm3-模型与-d1)）。预转换的 2B
+  下载包只有文字；可以自己挂上视觉编码器（[见上文](#自己制作模型)）。
+- **图像：**最多到视觉编码器的 patch 预算：0.8B 的 576 patch 为 147,456 像素，2048 patch 编码器（2B 与
+  StartLux-Decision）为 524,288 像素；更大的会缩小。不支持视频。
 - **长 prompt：**受 CPU 限制：每个 token 的 Gated DeltaNet 递推和注意力的 softmax 都在 CPU 上算（见[上下文](#上下文)）。
 - **请求：**最多四个一起生成（`--sequences`）。

@@ -384,6 +384,34 @@ def test_an_lfm3_conversion_names_its_source_and_revision(tmp_path):
     assert "in int8 with a scale per output channel, after Hadamard rotations" in notice
 
 
+def test_lfm3_notice_is_not_lfm3_vl_just_because_its_tokenizer_has_the_image_token(tmp_path):
+    # LFM3-1.7B's tokenizer carries <|image|> (and the image row tokens) like LFM3-VL's; the
+    # checkpoint's architecture decides the notice, not the vocabulary.
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    src.mkdir()
+    _tiny_lfm3(src)
+    tok = json.loads((src / "tokenizer.json").read_text())
+    tok["added_tokens"].append({"id": 73, "content": "<|image|>"})
+    (src / "tokenizer.json").write_text(json.dumps(tok))
+    m = cv.convert(str(src), str(dst), "fp16")
+    assert m["tokenizer"]["special"]["<|image|>"] == 73
+    notice = " ".join((dst / "NOTICE.md").read_text().split())
+    assert "an LFM3 checkpoint, a model by Liquid AI" in notice
+    assert "LFM3-VL" not in notice
+
+
+def test_an_lfm3_vl_checkpoint_is_named_in_the_notice(tmp_path):
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    src.mkdir()
+    _tiny_lfm3(src)
+    cfg = json.loads((src / "config.json").read_text())
+    cfg["architectures"] = ["Lfm3VlForConditionalGeneration"]
+    (src / "config.json").write_text(json.dumps(cfg))
+    cv.convert(str(src), str(dst), "fp16")
+    notice = " ".join((dst / "NOTICE.md").read_text().split())
+    assert "an LFM3-VL checkpoint, a model by Liquid AI" in notice
+
+
 @pytest.mark.parametrize("rotate", [True, False])
 def test_an_lfm3_checkpoint_converts_to_w8(tmp_path, rotate):
     src, dst = tmp_path / "src", tmp_path / "dst"

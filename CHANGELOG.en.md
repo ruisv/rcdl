@@ -6,6 +6,18 @@ All notable changes to RCDL are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres
 to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **A `rcdl-cli` command line tool without Python, with C++ tokenizers and chat templates.** `rcdl::llm::Tokenizer` (`include/rcdl/llm/tokenizer.h`) reads a Hugging Face `tokenizer.json` — ByteLevel BPE, Metaspace and byte-fallback BPE, NFC normalization (Unicode 16 tables), added tokens — for the model families RCDL converts; `rcdl::llm::ChatFormat` (`include/rcdl/llm/chat_format.h`) renders conversations in the dialect `model.json` names (qwen3.5, qwen3, qwen2.5, qwen3-instruct, lfm3, paddleocr_vl, minicpm, nanbeige, spark), with thinking and tools, byte for byte what `_chatfmt.py` renders. `rcdl-cli` (built with the examples) does single turns, interactive multi-turn chat, raw completion, streaming output, sampling, speculative decoding, and `--show-prompt` / `--tokenize` without loading the model. See `docs/LLM.md`.
+- **Images in `rcdl-cli` and a C++ `VisionEncoder`.** `rcdl::llm::VisionEncoder` (`include/rcdl/llm/vision.h`) prepares an image the way the model's processor does (smart_resize, PIL's bicubic resize, patches, position and rotary tables) and runs the model directory's `.rnpu` vision encoder through the NPU, returning the rows `Model::feedMixed` takes; it implements Qwen3.5's and StartLux-Decision's vision towers. `--image` takes one or more images: JPEG decoded on the VPU (in an MPP build), PNG or PPM. The vision export supports 2,048-patch encoders (Qwen3.5-2B and StartLux-Decision 0.8B / 2B / 4B, at most 524,288 pixels) and reads only the tower's weights.
+- **StartLux-Decision models.** `convert.py` converts a StartLux-Decision folder, copies `decision_config.json` and records the prompt attention in `model.json`; `StartLuxDecider::decide` (`include/rcdl/llm/startlux.h`) answers a `/v1/systemone` request (a state, `choice` / `noul` / `score` questions, letter read-out, knock-out above 26 options) with the reference package's answer JSON. Instant folders (0.8B, 2B) read the prompt with bidirectional attention in the global layers (`Model::encode` state `-2`); AutoThink folders (4B) write a thought when unsure and mix the two read-outs. A request may carry up to 8 images. `rcdl-cli --decide` and `--space-split L` run them.
+- **MiniCPM5-2B, Nanbeige4.3-3B and Spark-X2.6-4B.** `convert.py` accepts `LlamaForCausalLM` (MiniCPM5), `NanbeigeForCausalLM` (looped layers with shared weights and a KV cache per pass) and `Spark2_5ForCausalLM` (sliding and full attention, partial RoPE, head gates, GELU); the engine gains looped layers, blockwise Hadamard online rotation for widths that are not a power of two, GELU MLP and the configurations they need; the tokenizer adds Spark's CJK / punctuation / Digits splits, and the Python and C++ chat templates add the minicpm, nanbeige and spark dialects.
+- **Streaming sessions and raw NPU I/O.** `rcdl::llm::Model` gains `deleteKVRange`, `saveRecurrent` / `restoreRecurrent` and `truncatePosition` for sliding-window streaming sessions; `rcdl::npu::Model` gains `setRawIO`, `rawInput` and `rawOutput` to write NPU inputs and read fp16 outputs in place, skipping the CpuToNpu / NpuToCpu conversions.
+
+### Fixed
+- **SoC detection on Android 10+ with SELinux.** When the device-tree `compatible` node cannot be read, the chip is taken from `ro.board.platform` / `ro.soc.model` / `ro.product.board`; an RK3576 under an enforcing Android still detects its chip and uses the RK3576 NPU paths.
+
 ## [0.12.1] - 2026-12-22
 
 ### Changed

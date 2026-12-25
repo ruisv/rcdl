@@ -22,6 +22,13 @@ their tool syntax:
                         ``User: `` turns with the message's images ahead of its text, ``Assistant:\n``
                         replies closed by ``</s>``, system text on lines of its own; no tools, no
                         thinking.
+  * ``minicpm``         (MiniCPM5) a BOS first, ChatML turns, an empty think block on assistant
+                        turns without one, XML function calls ``<function name=...><param ...>``
+                        and tool results in their own user-shaped turn.
+  * ``nanbeige``        (Nanbeige4.3) a default system turn, every assistant turn with a
+                        ``<think>`` block, XML tool calls, tool results under the user role.
+  * ``spark``           (Spark-X2.6) ``<｜start▁of▁sentence｜>`` turns with <|System|>, <|User|>,
+                        <|Bot|>, <|Tool|> markers, a think channel and Spark's tool-call tags.
 
 The first three call tools in the Hermes format (``<tool_call>{json}</tool_call>``).
 Without a dialect a model gets plain ChatML: no tools, no reasoning split. No Jinja at
@@ -39,7 +46,8 @@ from typing import Optional
 IM_START, IM_END = "<|im_start|>", "<|im_end|>"
 THINK_OPEN, THINK_CLOSE = "<think>", "</think>"
 TOOL_OPEN, TOOL_CLOSE = "<tool_call>", "</tool_call>"
-DIALECTS = ("qwen2.5", "qwen3", "qwen3-instruct", "qwen3.5", "lfm3", "paddleocr_vl")
+DIALECTS = ("qwen2.5", "qwen3", "qwen3-instruct", "qwen3.5", "lfm3", "paddleocr_vl", "minicpm",
+            "nanbeige", "spark")
 LFM_BOS = "<|startoftext|>"
 ERNIE_CLS, ERNIE_EOS = "<|begin_of_sentence|>", "</s>"
 _VISION = {"image": "<|vision_start|><|image|><|vision_end|>", "video": "<|vision_start|><|video|><|vision_end|>"}
@@ -142,18 +150,24 @@ class ChatFormat:
         """"hermes", "xml", or "" when this model has no tool-calling format."""
         if self.dialect == "paddleocr_vl":
             return ""
-        return "xml" if self.dialect in ("qwen3.5", "lfm3") else ("hermes" if self.dialect else "")
+        if self.dialect == "minicpm":
+            return "minicpm"
+        if self.dialect == "spark":
+            return "spark"
+        return "xml" if self.dialect in ("qwen3.5", "lfm3", "nanbeige") else ("hermes" if self.dialect else "")
 
     @property
     def thinks(self) -> bool:
         """Whether replies may carry a <think> block to split into reasoning_content."""
-        return self.dialect in ("qwen3", "qwen3.5", "lfm3")
+        return self.dialect in ("qwen3", "qwen3.5", "lfm3", "minicpm", "nanbeige", "spark")
 
     def opener(self, enable_thinking: bool) -> str:
         """The generation prompt: the assistant marker plus the template's think tail."""
         if self.dialect == "paddleocr_vl":     # (it does not think: enable_thinking changes nothing)
             return "Assistant:\n"
-        if self.dialect == "qwen3.5":          # the template's own, whatever the manifest says
+        if self.dialect == "spark":
+            return "<｜start▁of▁sentence｜><|Bot|>" + ("<think>" if enable_thinking else "</think>")
+        if self.dialect in ("qwen3.5", "minicpm", "nanbeige"):   # the templates' own, whatever the manifest says
             tail = "<think>\n" if enable_thinking else _CLOSED_THINK
         elif self.dialect == "lfm3":
             tail = THINK_OPEN if enable_thinking else THINK_OPEN + THINK_CLOSE
@@ -183,6 +197,10 @@ class ChatFormat:
                 raise ChatError("this model declares no tool-calling format (chat.dialect), so "
                                 "it cannot be given tools")
             return self._render_paddleocr_vl(messages), self.opener(enable_thinking)
+        if self.dialect == "minicpm":
+            if tools and not (isinstance(tools, list) and all(isinstance(t, dict) for t in tools)):
+                raise ChatError("tools must be an array of objects")
+            return self._render_minicpm(messages, tools), self.opener(enable_thinking)
         # Content as one string up front, as an inference server hands it to a template: the templates
         # test `content is string`, and a text-parts array would otherwise render empty.
         messages = [dict(m, content=_text(m.get("content"))) for m in messages]
@@ -196,6 +214,10 @@ class ChatFormat:
             history = self._render_plain(messages)
         elif self.dialect == "qwen3.5":
             history = self._render_qwen35(messages, tools)
+        elif self.dialect == "nanbeige":
+            history = self._render_nanbeige(messages, tools)
+        elif self.dialect == "spark":
+            history = self._render_spark(messages, tools, enable_thinking)
         else:
             history = self._render_hermes(messages, tools)
         return history, self.opener(enable_thinking)
@@ -358,6 +380,215 @@ class ChatFormat:
                 out += ["Assistant:\n"] + [t for _, t in parts] + [ERNIE_EOS]
             else:
                 out += [t + "\n" for _, t in parts]
+        return "".join(out)
+
+    def _render_minicpm(self, messages: list, tools: Optional[list]) -> str:
+        """MiniCPM5's template: BOS, ChatML turns, an empty think block on assistant turns
+        without one, XML function calls and tool results under the user role."""
+        defs = ("# Tools\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>"
+                + "".join("\n" + _tojson(t) for t in (tools or []))
+                + "\n</tools>\n\nTool usage guidelines:\n- You may call zero or more functions. If no "
+                "function calls are needed, just answer normally and do not include any "
+                "<function ... </function>.\n- When calling a function, return an XML object within "
+                "<function ... </function> using:\n<function name=\"function-name\"><param "
+                "name=\"param-name\">param-value</param></function>\n- param-value may be multi-line. If it "
+                "contains <, & or newline characters, wrap it in a CDATA block: <param "
+                "name=\"param-name\"><![CDATA[...multi-line value...]]></param>")
+        out = ["<s>"]
+        if tools:
+            out.append(IM_START + "system\n")
+            first = messages[0]
+            if first["role"] == "system":
+                c = first.get("content")
+                c = c if isinstance(c, str) else ""
+                if "<tool_def_sep>" in c:
+                    out.append(c.replace("<tool_def_sep>", defs))
+                else:
+                    out.append(c + "\n\n" + defs)
+            else:
+                out.append(defs.lstrip())
+            out.append(IM_END + "\n")
+        elif messages[0]["role"] == "system":
+            c = messages[0].get("content")
+            out.append(IM_START + "system\n" + (c if isinstance(c, str) else "") + IM_END + "\n")
+        n = len(messages)
+        for i, m in enumerate(messages):
+            role = m["role"]
+            c = m.get("content")
+            content = c if isinstance(c, str) else ""
+            if role == "user" or (role == "system" and i > 0):
+                out.append(f"{IM_START}{role}\n{content}{IM_END}\n")
+            elif role == "assistant":
+                reasoning = ""
+                rc = m.get("reasoning_content")
+                if isinstance(rc, str):
+                    reasoning = rc
+                elif THINK_CLOSE in content:
+                    reasoning = content.split(THINK_CLOSE)[0].rstrip("\n").split(THINK_OPEN)[-1].lstrip("\n")
+                    content = content.split(THINK_CLOSE)[-1].lstrip("\n")
+                if reasoning:
+                    out.append(IM_START + "assistant\n<think>\n" + reasoning.strip("\n")
+                               + "\n</think>\n\n" + content.lstrip("\n"))
+                elif THINK_OPEN not in content and THINK_CLOSE not in content:
+                    out.append(IM_START + "assistant\n<think>\n\n</think>\n\n" + content.lstrip("\n"))
+                else:
+                    out.append(IM_START + "assistant\n" + content)
+                for j, (name, args) in enumerate(_calls(m)):
+                    if (j == 0 and content) or j > 0:
+                        out.append("\n")
+                    out.append('<function name="' + name + '">')
+                    for k, v in args.items():
+                        out.append('<param name="' + k + '">')
+                        if isinstance(v, str) and ("<" in v or "&" in v or "\n" in v):
+                            out.append("<![CDATA[" + v + "]]>")
+                        else:
+                            out.append(v if isinstance(v, str) else str(v))
+                        out.append("</param>")
+                    out.append("</function>")
+                out.append(IM_END + "\n")
+            elif role == "tool":
+                if i == 0 or messages[i - 1]["role"] != "tool":
+                    out.append(IM_START + "user")
+                out.append("\n<tool_response>\n")
+                out.append(c if isinstance(c, str) else _tojson(c))
+                out.append("\n</tool_response>")
+                if i == n - 1 or messages[i + 1]["role"] != "tool":
+                    out.append(IM_END + "\n")
+        return "".join(out)
+
+    def _render_nanbeige(self, messages: list, tools: Optional[list]) -> str:
+        """Nanbeige4.3's template: a default system turn, every assistant turn with a think block,
+        XML tool calls and tool results under the user role."""
+        nb_tools_system = (
+            "你是一位工具函数调用专家，你会得到一个问题和一组可能的工具函数。根据问题，你需要进行一个或多个函数/工具调用以实现目的，"
+            "请尽量尝试探索通过工具解决问题。\n如果没有一个函数可以使用，请直接使用自然语言回复用户。\n如果给定的问题缺少函数所需的参数，"
+            "请使用自然语言进行提问，向用户询问必要信息。\n如果调用结果已经足够回答用户问题，请对历史结果进行总结，使用自然语言回复用户。")
+        nb_default_system = "你是南北阁，一款由BOSS直聘自主研发并训练的专业大语言模型。"
+        nb_hermes_head = ("# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
+                          "You are provided with function signatures within <tools></tools> XML tags:\n<tools>")
+        nb_hermes_tail = ("\n</tools>\n\nFor each function call, output the function name and arguments within the "
+                          "following XML format:\n<tool_call>\n<function=example_function_name>\n"
+                          "<parameter=example_parameter_1>\nvalue_1\n</parameter>\n"
+                          "<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can "
+                          "span\nmultiple lines\n</parameter>\n</function>\n</tool_call><|im_end|>\n")
+        out = []
+        first = messages[0]
+        if tools:
+            out.append(IM_START + "system\n")
+            if first["role"] == "system":
+                out.append(_text(first.get("content")) + "\n\n")
+            else:
+                out.append(nb_tools_system)
+            out.append(nb_hermes_head)
+            for t in tools:
+                out.append("\n" + _tojson(t))
+            out.append(nb_hermes_tail)
+        else:
+            if first["role"] == "system":
+                out.append(IM_START + "system\n" + _text(first.get("content")) + IM_END + "\n")
+            else:
+                out.append(IM_START + "system\n" + nb_default_system + IM_END + "\n")
+        n = len(messages)
+        for i, m in enumerate(messages):
+            role = m["role"]
+            content = _text(m.get("content"))
+            if role == "system":
+                if i > 0:
+                    raise ChatError("a system (or developer) message must come first")
+            elif role == "assistant":
+                reasoning = ""
+                rc = m.get("reasoning_content")
+                if isinstance(rc, str):
+                    reasoning = rc
+                elif THINK_CLOSE in content:
+                    reasoning = content.split(THINK_CLOSE)[0].rstrip("\n").split(THINK_OPEN)[-1].lstrip("\n")
+                    content = content.split(THINK_CLOSE)[-1].lstrip("\n").rstrip("\n")
+                content = content.strip()
+                reasoning = reasoning.strip()
+                out.append(IM_START + "assistant\n<think>\n" + reasoning + "\n</think>\n\n" + content)
+                for j, (name, args) in enumerate(_calls(m)):
+                    if j == 0:
+                        if content.strip():
+                            out.append("\n\n<tool_call>\n<function=" + name + ">\n")
+                        else:
+                            out.append("<tool_call>\n<function=" + name + ">\n")
+                    else:
+                        out.append("\n<tool_call>\n<function=" + name + ">\n")
+                    for k, v in args.items():
+                        out.append("<parameter=" + k + ">\n")
+                        out.append(v if isinstance(v, str) else _tojson(v))
+                        out.append("\n</parameter>\n")
+                    out.append("</function>\n</tool_call>")
+                out.append(IM_END + "\n")
+            elif role == "tool":
+                if i > 0 and messages[i - 1]["role"] != "tool":
+                    out.append(IM_START + "user")
+                out.append("\n<tool_response>\n" + content + "\n</tool_response>")
+                if i == n - 1 or messages[i + 1]["role"] != "tool":
+                    out.append(IM_END + "\n")
+            elif role != "":
+                out.append(IM_START + role + "\n" + content + IM_END + "\n")
+        return "".join(out)
+
+    def _render_spark(self, messages: list, tools: Optional[list], enable_thinking: bool = False) -> str:
+        """Spark-X2.6's template: a default system block with its think-channel instruction,
+        <|System|>/<|User|>/<|Bot|>/<|Tool|> turns and <tool_call> tags."""
+        bos, eos = "<｜start▁of▁sentence｜>", "<｜end▁of▁sentence｜>"
+        reasoning_instructions = ""
+        if enable_thinking:
+            reasoning_instructions = (
+                "\n`thinking_effort` guides on how much to think in your thinking channel (not including the response "
+                "channel), supported values include `low` and `high`.\nNow the system is invoked with "
+                "`thinking_effort=high`.")
+        default_system = "you are a helpful assistant." + reasoning_instructions
+        initial_system = _text(messages[0].get("content")) if messages[0]["role"] == "system" else ""
+        out = [bos + "<|System|>\n" + default_system]
+        if tools:
+            out.append("\n\n## Tools\nYou have access to the following functions:\n<tools>")
+            for t in tools:
+                fn = t.get("function") if isinstance(t, dict) else None
+                if not isinstance(fn, dict):
+                    raise ChatError("a tool needs function")
+                out.append("\n" + json.dumps(fn, ensure_ascii=False, separators=(",", ":")))
+            out.append("\n</tools>")
+        if initial_system:
+            out.append("\n\n" + initial_system)
+        out.append(eos)
+        n = len(messages)
+        for i, m in enumerate(messages):
+            role = m["role"]
+            if role == "system":
+                if i > 0:
+                    out.append(bos + "<|System|>\n" + _text(m.get("content")) + eos)
+            elif role == "user":
+                out.append(bos + "<|User|>" + _text(m.get("content")) + eos)
+            elif role == "assistant":
+                acontent = _text(m.get("content"))
+                rc = m.get("reasoning_content")
+                out.append(bos + "<|Bot|>")
+                if rc:
+                    out.append("<think>" + rc + "</think>")
+                else:
+                    out.append("</think>")
+                if acontent:
+                    out.append(acontent)
+                if m.get("tool_calls") is not None:
+                    for name, args in _calls(m):
+                        out.append("<tool_call>" + name)
+                        for k, v in args.items():
+                            out.append("<arg_key>" + k + "</arg_key><arg_value>")
+                            out.append(v if isinstance(v, str) else _tojson(v))
+                            out.append("</arg_value>")
+                        out.append("</tool_call>")
+                out.append(eos)
+            elif role == "tool":
+                if i == 0 or messages[i - 1]["role"] != "tool":
+                    out.append(bos + "<|Tool|>")
+                out.append("<tool_response>" + _text(m.get("content")) + "</tool_response>")
+                if i == n - 1 or messages[i + 1]["role"] != "tool":
+                    out.append(eos)
+            else:
+                raise ChatError("Unsupported message role: " + role)
         return "".join(out)
 
     def _render_lfm3(self, messages: list, tools: Optional[list]) -> str:

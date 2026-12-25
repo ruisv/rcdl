@@ -5996,7 +5996,8 @@ NB_MODULE(rcdl_py, m) {
           [](rcdl::llm::Model& x, nb::ndarray<const int32_t, nb::ndim<1>, nb::c_contig, nb::device::cpu> ids,
              std::optional<nb::ndarray<const float, nb::ndim<2>, nb::c_contig, nb::device::cpu>> rows, int state,
              std::optional<nb::ndarray<const int32_t, nb::ndim<1>, nb::c_contig, nb::device::cpu>> group,
-             nb::ndarray<const int32_t, nb::ndim<1>, nb::c_contig, nb::device::cpu> want) {
+             nb::ndarray<const int32_t, nb::ndim<1>, nb::c_contig, nb::device::cpu> want,
+             std::optional<nb::ndarray<const int32_t, nb::ndim<2>, nb::c_contig, nb::device::cpu>> pos3) {
             const int n = static_cast<int>(ids.shape(0));
             const size_t H = static_cast<size_t>(x.info().hidden);
             size_t images = 0;
@@ -6005,22 +6006,27 @@ NB_MODULE(rcdl_py, m) {
               throw std::invalid_argument("encode: rows [one per negative id, hidden] float32");
             if (state >= 0 && (!group || group->shape(0) != size_t(n)))
               throw std::invalid_argument("encode: group, one number per id, with a state");
+            if (pos3 && (pos3->shape(0) != size_t(n) || pos3->shape(1) != 3))
+              throw std::invalid_argument("encode: pos3 [n, 3] int32");
             const size_t nw = want.shape(0);
             float* out = new float[nw * H > 0 ? nw * H : 1];
             nb::capsule owner(out, [](void* p) noexcept { delete[] static_cast<float*>(p); });
             {
               nb::gil_scoped_release nogil;
               x.encode(ids.data(), n, rows ? rows->data() : nullptr, state, group ? group->data() : nullptr,
-                       want.data(), static_cast<int>(nw), out);
+                       want.data(), static_cast<int>(nw), out, pos3 ? pos3->data() : nullptr);
             }
             const size_t shape[2] = {nw, H};
             return nb::ndarray<nb::numpy, float>(out, 2, shape, owner);
           },
-          "ids"_a, "rows"_a = nb::none(), "state"_a = -1, "group"_a = nb::none(), "want"_a,
-          "A whole sequence at once, each layer over all of it (d1): token ids, a negative one for each image row "
-          "of rows ([n, hidden] float32); state -1: causal, else d1's set mask on the global attention layers "
-          "(group: -1 in the state, each question's number after it). Returns the final norm's output at the "
-          "positions want (float32 [len(want), hidden]). Empties the context.")
+          "ids"_a, "rows"_a = nb::none(), "state"_a = -1, "group"_a = nb::none(), "want"_a, "pos3"_a = nb::none(),
+          "A whole sequence at once, each layer over all of it (one-pass decisions): token ids, a negative one for "
+          "each image row of rows ([n, hidden] float32); state -1: causal; -2: StartLux prompt-bidirectional "
+          "attention (every position sees the whole sequence in the global attention layers); else d1's set mask "
+          "on the global attention layers (group: -1 in the state, each question's number after it). pos3 "
+          "([n, 3] int32, optional): each position's rotary position (temporal, height, width) — an image's rows "
+          "and the text around them. Returns the "
+          "final norm's output at the positions want (float32 [len(want), hidden]). Empties the context.")
       .def(
           "last_hidden",
           [](const rcdl::llm::Model& x) {

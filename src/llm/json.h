@@ -17,6 +17,7 @@ struct Value {
   enum Type { kNull, kBool, kNumber, kString, kArray, kObject } type = kNull;
   bool b = false;
   double num = 0;
+  bool is_int = false;  // written without a fraction or exponent
   std::string str;
   std::vector<Value> arr;
   std::vector<std::pair<std::string, Value>> obj;
@@ -164,11 +165,16 @@ class Parser {
     } else if (s_.compare(i_, 4, "null") == 0) {
       i_ += 4;
     } else {
+      const size_t start = i_;
       char* end = nullptr;
       v.num = std::strtod(s_.c_str() + i_, &end);
       if (end == s_.c_str() + i_) fail("unexpected character");
       v.type = Value::kNumber;
       i_ = size_t(end - s_.c_str());
+      bool frac = false;
+      for (size_t k = start; k < i_; ++k)
+        if (s_[k] == '.' || s_[k] == 'e' || s_[k] == 'E') frac = true;
+      v.is_int = !frac;
     }
     return v;
   }

@@ -4,6 +4,9 @@
 #include <cstddef>
 #include <cstdio>
 #include <string>
+#if defined(__ANDROID__)
+#include <sys/system_properties.h>
+#endif
 
 namespace rcdl::detail {
 
@@ -30,6 +33,20 @@ inline Soc socFromCompatible(const std::string& compatible) {
   return found;
 }
 
+/// Chip named by an Android board/SoC property (case-insensitive substring),
+/// e.g. ro.board.platform="rk3576" or ro.soc.model="RK3576".
+inline Soc socFromBoardName(const std::string& name) {
+  std::string lower;
+  lower.reserve(name.size());
+  for (unsigned char c : name) {
+    lower.push_back(static_cast<char>((c >= 'A' && c <= 'Z') ? c + 32 : c));
+  }
+  if (lower.find("rk3576") != std::string::npos) return Soc::Rk3576;
+  if (lower.find("rk3588") != std::string::npos) return Soc::Rk3588;
+  if (lower.find("rk356") != std::string::npos) return Soc::Rk356x;
+  return Soc::Unknown;
+}
+
 /// This board's chip, read once.
 inline Soc soc() noexcept {
   static const Soc s = []() noexcept {
@@ -40,7 +57,22 @@ inline Soc soc() noexcept {
         text.assign(buf, std::fread(buf, 1, sizeof(buf), f));
         std::fclose(f);
       }
-      return socFromCompatible(text);
+      Soc found = socFromCompatible(text);
+      if (found != Soc::Unknown) return found;
+#if defined(__ANDROID__)
+      // Android 10+ SELinux (untrusted_app, enforcing) denies the device-tree
+      // "compatible" node (sysfs_dev). Fall back to exported system properties
+      // (ro.board.platform / ro.soc.model / ro.product.board are readable by
+      // app domains) so unprivileged processes still detect RK3576 vs RK3588.
+      for (const char* key : {"ro.board.platform", "ro.soc.model", "ro.product.board"}) {
+        char value[PROP_VALUE_MAX] = {0};
+        if (__system_property_get(key, value) > 0) {
+          found = socFromBoardName(value);
+          if (found != Soc::Unknown) return found;
+        }
+      }
+#endif
+      return found;
     } catch (...) {
       return Soc::Unknown;
     }

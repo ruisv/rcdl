@@ -57,6 +57,30 @@ class Model {
   const float* outputData(int i) const;
   std::vector<float> output(int i) const;
 
+  /// Raw I/O (added by the orb_sift project): setRawIO(true, true) makes
+  /// run() skip the CpuToNpu / NpuToCpu conversion steps of the model I/O.
+  /// rawInput() then points at the NPU input tensor to fill in place before
+  /// run(); rawOutput() syncs and points at an NPU output tensor after run()
+  /// (fp16 layout [C/8][H][W][8]; int8: [C/16][H][W][16], the value is
+  /// stored*scale).
+  void setRawIO(bool rawIn, bool rawOut);
+  struct RawOutput {
+    const void* data = nullptr;
+    int C = 0, H = 0, W = 0;
+    bool f16 = true;
+    float scale = 1.f;
+  };
+  bool rawOutput(int i, RawOutput* out) const;
+
+  /// Raw access to an NPU input after setRawIO(true, ...): the pointer to the
+  /// NPU tensor itself (fp16 [C/8][H][W][8]); write it before run().
+  struct RawInput {
+    void* data = nullptr;
+    int C = 0, H = 0, W = 0;
+    bool f16 = true;
+  };
+  bool rawInput(int i, RawInput* out) const;
+
   /// Wall time of the last run, and the NPU submissions' share of it, us.
   double lastRunUs() const;
   double lastNpuUs() const;
