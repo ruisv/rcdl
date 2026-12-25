@@ -74,7 +74,7 @@ model.onnx ──► scripts/rnpu (Python) ──► model.rnpu ──► rcdl::
   Python 的机器都能运行，板子本身也可以。生成的 `.rnpu` 文件与生成它的机器无关。
 
 ```bash
-pip install numpy onnx onnxruntime pillow
+pip install numpy "onnx<1.24" onnxruntime pillow
 ```
 
 检查构建（`rnpu.check`）则必须在板子上做：它通过 `build/npu_run` 运行模型，这个程序

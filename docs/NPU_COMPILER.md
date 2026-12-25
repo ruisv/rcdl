@@ -82,7 +82,7 @@ The compiler's modules:
   file it writes does not depend on the machine that wrote it.
 
 ```bash
-pip install numpy onnx onnxruntime pillow
+pip install numpy "onnx<1.24" onnxruntime pillow
 ```
 
 Checking a build (`rnpu.check`) does need the board: it runs the model through
