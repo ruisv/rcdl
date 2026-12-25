@@ -8,6 +8,8 @@
 //   E <hex UTF-8>     -> encoded ids, comma separated ("-" is the empty string)
 //   D <ids>           -> decode(ids, skip_special_tokens=false), lowercase hex UTF-8
 //   S                 -> the tokenizer's size (ids 0..size-1)
+//   --model DIR       -> load a model directory (Tokenizer::load_model: tokenizer.json
+//                        plus tokenizer_config.json's added_tokens_decoder) instead of a file
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
@@ -34,11 +36,14 @@ static std::string tohex(const std::string& s) {
 
 int main(int argc, char** argv) {
   if (argc < 2) {
-    std::fprintf(stderr, "usage: %s TOKENIZER.json < commands\n", argv[0]);
+    std::fprintf(stderr, "usage: %s TOKENIZER.json | --model DIR < commands\n", argv[0]);
     return 2;
   }
   try {
-    const rcdl::llm::Tokenizer tok = rcdl::llm::Tokenizer::load(argv[1]);
+    const bool model = std::string(argv[1]) == "--model";
+    if (model && argc < 3) return 2;
+    const rcdl::llm::Tokenizer tok =
+        model ? rcdl::llm::Tokenizer::load_model(argv[2]) : rcdl::llm::Tokenizer::load(argv[1]);
     std::string line;
     while (std::getline(std::cin, line)) {
       if (line.size() < 1) continue;

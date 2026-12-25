@@ -27,8 +27,10 @@
 #include "json.h"
 #include "rcdl/core/status.h"
 #include "rcdl/llm/chat_format.h"
+#include "rcdl/llm/image.h"
 #include "rcdl/llm/sampler.h"
 #include "rcdl/llm/tokenizer.h"
+#include "rcdl/llm/vision.h"
 
 namespace rcdl::llm {
 namespace {
@@ -519,6 +521,7 @@ struct StartLuxDecider::Impl {
   mutable Model model_;
   Tokenizer tok_;
   ChatFormat fmt_;
+  std::optional<VisionEncoder> vision_;  // model.json's "vision" block, when the folder has one
   bool bidirectional = false;
   bool can_think = false;  // causal folders: AutoThink (auto by default) and v1 (never by default)
   std::vector<int32_t> letters_;
@@ -551,22 +554,148 @@ struct StartLuxDecider::Impl {
     return text;
   }
 
+  // ── images in the request (images.py, /v1/systemone's "images") ───────────────────────
+
+  static constexpr int kMaxImages = 8;  // per request (the API's default --max-images)
+
+  struct PreparedImage {
+    int height = 0, width = 0, tokens = 0;
+    std::vector<float> rows;  // the language model's input rows, as VisionEncoder::embed gives them
+  };
+
+  /// The request's images as the vision encoder's rows: base64 / data URI -> RGB -> resize ->
+  /// embed, once per request (every question of the request reads them).
+  std::vector<PreparedImage> prepare_images(const std::vector<Value>& values) const {
+    if (!vision_) fail("this model folder has no vision tower: it reads text only");
+    if (values.size() > size_t(kMaxImages))
+      fail("at most " + std::to_string(kMaxImages) + " images per request, not " + std::to_string(values.size()));
+    std::vector<PreparedImage> out;
+    out.reserve(values.size());
+    for (size_t k = 0; k < values.size(); ++k) {
+      const Value& v = values[k];
+      if (v.type != Value::kString) fail("an image must be a base64 string or a data URI");
+      std::vector<uint8_t> bytes;
+      try {
+        bytes = decodeBase64(v.str);
+      } catch (const std::exception& e) {
+        fail(e.what());
+      }
+      RgbImage img;
+      try {
+        img = decodeImage(bytes.data(), bytes.size());
+      } catch (const std::exception& e) {
+        fail("image " + std::to_string(k + 1) + " is not a readable image (" + e.what() + ")");
+      }
+      PreparedImage p;
+      vision_->target_size(img.height, img.width, &p.height, &p.width);
+      const RgbImage prep = resizeBicubic(img, p.height, p.width);
+      p.tokens = vision_->tokens(p.height, p.width);
+      p.rows = vision_->embed(prep.rgb.data(), p.height, p.width);
+      out.push_back(std::move(p));
+    }
+    return out;
+  }
+
+  /// The state text with the place of each image: `<image>` marks get the images in order; without
+  /// marks they come first (one alone at the top, several as "Image 1: ..." lines), then a blank
+  /// line and the state.
+  std::string place_images(const std::string& text, size_t n_images) const {
+    const std::string ph = vision_->placeholder();
+    size_t marks = 0;
+    for (size_t p = 0; (p = text.find("<image>", p)) != std::string::npos; p += 7) ++marks;
+    if (marks == n_images) {
+      std::string out;
+      size_t p = 0;
+      for (;;) {
+        const size_t q = text.find("<image>", p);
+        if (q == std::string::npos) {
+          out += text.substr(p);
+          break;
+        }
+        out += text.substr(p, q - p) + ph;
+        p = q + 7;
+      }
+      return out;
+    }
+    if (marks)
+      fail("the state has " + std::to_string(marks) + " <image> marks for " + std::to_string(n_images) + " images");
+    std::string head;
+    if (n_images == 1) {
+      head = ph;
+    } else {
+      for (size_t k = 0; k < n_images; ++k) {
+        if (k) head += "\n";
+        head += "Image " + std::to_string(k + 1) + ": " + ph;
+      }
+    }
+    if (!trim_ws(text).empty()) return head + "\n\n" + text;
+    return head;
+  }
+
+  /// A tokenized prompt with its images: each image token becomes the image's rows (negative ids),
+  /// at the multimodal rotary positions (text continues after the largest image position).
+  struct MixedPrompt {
+    std::vector<int32_t> ids;
+    std::vector<float> rows;
+    std::vector<int32_t> pos3;  // [n][3], only when images came
+    bool mixed = false;
+  };
+
+  MixedPrompt expand_prompt(const std::string& prompt, const std::vector<PreparedImage>& images) const {
+    MixedPrompt m;
+    const std::vector<int> raw = tok_.encode(prompt);
+    if (images.empty()) {
+      m.ids.assign(raw.begin(), raw.end());
+      return m;
+    }
+    const int pad = vision_->image_token();
+    int cur = 0;
+    size_t k = 0;
+    for (const int t : raw) {
+      if (t != pad) {
+        m.ids.push_back(t);
+        m.pos3.push_back(cur);
+        m.pos3.push_back(cur);
+        m.pos3.push_back(cur);
+        ++cur;
+        continue;
+      }
+      if (k >= images.size()) fail("the prompt has more image markers than the request's images");
+      const PreparedImage& im = images[k];
+      const int32_t key = int32_t(-1 - int(k));
+      for (int i = 0; i < im.tokens; ++i) m.ids.push_back(key);
+      m.rows.insert(m.rows.end(), im.rows.begin(), im.rows.end());
+      const std::vector<int32_t> pos = vision_->positions(im.height, im.width, cur);
+      m.pos3.insert(m.pos3.end(), pos.begin(), pos.end());
+      int32_t mx = cur - 1;
+      for (const int32_t v : pos) mx = std::max(mx, v);
+      cur = mx + 1;
+      ++k;
+    }
+    if (k != images.size())
+      fail("the prompt holds " + std::to_string(k) + " image marker(s) for " + std::to_string(images.size()) +
+           " images");
+    m.mixed = true;
+    return m;
+  }
+
   /// The option letters' probabilities after `prompt` (k options: A ..): letters' logits divided
   /// by the question type's temperature and normalised. Bidirectional folders read the prompt
   /// with state -2 (every position sees the whole sequence in the global attention layers).
-  std::vector<double> readout(const std::string& prompt, int k, const std::string& type, int* prompt_tokens) const {
-    const std::vector<int> ids = tok_.encode(prompt);
-    const int n = int(ids.size());
+  std::vector<double> readout(const std::string& prompt, int k, const std::string& type, int* prompt_tokens,
+                              const std::vector<PreparedImage>& images) const {
+    const MixedPrompt m = expand_prompt(prompt, images);
+    const int n = int(m.ids.size());
     if (n <= 0) fail("an empty prompt");
     if (prompt_tokens) *prompt_tokens = n;
     if (n > model_.info().max_context)
       fail("prompt (" + std::to_string(n) + " tokens) past max_context (" +
            std::to_string(model_.info().max_context) + ")");
     if (k < 1 || k > int(letters_.size())) fail("readout: 1 to 26 options");
-    std::vector<int32_t> id32(ids.begin(), ids.end());
     const int32_t want = n - 1;
     std::vector<float> hidden(static_cast<size_t>(model_.info().hidden));
-    model_.encode(id32.data(), n, nullptr, bidirectional ? -2 : -1, nullptr, &want, 1, hidden.data());
+    model_.encode(m.ids.data(), n, m.rows.empty() ? nullptr : m.rows.data(), bidirectional ? -2 : -1, nullptr,
+                  &want, 1, hidden.data(), m.pos3.empty() ? nullptr : m.pos3.data());
     std::vector<float> z(static_cast<size_t>(k));
     model_.tokenLogits(hidden.data(), 1, letters_.data(), k, z.data());
     std::vector<double> zd(static_cast<size_t>(k));
@@ -577,13 +706,13 @@ struct StartLuxDecider::Impl {
   /// A thought after `msgs` (AutoThink): generate from think_prompt + prefix, stop at "</think>"
   /// or the budget; returns (the read-out prompt after the thought, the thought's tokens).
   std::string thought_prompt(const std::vector<ChatMessage>& msgs, int budget, std::string* thought_text,
-                             int* tokens_used) const {
+                             int* tokens_used, const std::vector<PreparedImage>& images) const {
     std::string base = think_prompt(msgs);
     std::string prefix = prefix_;
-    const std::vector<int> prompt_ids = tok_.encode(base + prefix);
+    const MixedPrompt prompt = expand_prompt(base + prefix, images);
+    const int n_prompt = int(prompt.ids.size());
     const int ctx = model_.info().max_context;
-    if (int(prompt_ids.size()) + budget > ctx)
-      budget = std::max(0, ctx - int(prompt_ids.size()) - kContextMargin);
+    if (n_prompt + budget > ctx) budget = std::max(0, ctx - n_prompt - kContextMargin);
     SamplingParams sp;
     sp.temp = float(sample_temp_);
     sp.top_p = float(sample_top_p_);
@@ -596,7 +725,10 @@ struct StartLuxDecider::Impl {
     model_.reset();
     model_.resetTiming();
     const int V = model_.info().vocab;
-    const float* logits = model_.feed(prompt_ids.data(), int(prompt_ids.size()));
+    const float* logits = prompt.mixed
+                              ? model_.feedMixed(prompt.ids.data(), n_prompt, prompt.rows.data(), prompt.pos3.data(),
+                                                 vision_->image_token())
+                              : model_.feed(prompt.ids.data(), n_prompt);
     std::vector<int32_t> gen;
     std::string text;
     bool stopped = false;
@@ -652,11 +784,12 @@ struct StartLuxDecider::Impl {
   };
 
   Solved solve_row(const std::vector<ChatMessage>& msgs, const std::string& type, int k, bool allow_think,
-                   const std::string& think_mode, double gate, double mix, int think_budget) const {
+                   const std::string& think_mode, double gate, double mix, int think_budget,
+                   const std::vector<PreparedImage>& images) const {
     Solved out;
     const std::string plain = plain_prompt(msgs);
     int n_in = 0;
-    std::vector<double> p0 = readout(plain, k, type, &n_in);
+    std::vector<double> p0 = readout(plain, k, type, &n_in, images);
     out.input_tokens = n_in;
     out.p = p0;
     const double top0 = *std::max_element(p0.begin(), p0.end());
@@ -665,9 +798,9 @@ struct StartLuxDecider::Impl {
     if (wants && room > kMinRoom) {
       const int budget = std::min(think_budget, room);
       int used = 0;
-      const std::string read_prompt = thought_prompt(msgs, budget, nullptr, &used);
+      const std::string read_prompt = thought_prompt(msgs, budget, nullptr, &used, images);
       out.output_tokens += used;
-      std::vector<double> p1 = readout(read_prompt, k, type, nullptr);
+      std::vector<double> p1 = readout(read_prompt, k, type, nullptr, images);
       const double tt = think_temp_[type_index(type)];
       if (tt != 1.0) p1 = retemper(p1, temperature(type), tt);
       out.p = mixture(p0, p1, mix);
@@ -772,7 +905,8 @@ struct StartLuxDecider::Impl {
 
   Value solve_question(const Value& state, const Value& spec, bool allow_none, bool none_check,
                        const std::string& think_mode, double gate, double mix, int think_budget,
-                       long long* in_tokens, long long* out_tokens) const {
+                       const std::vector<PreparedImage>& images, long long* in_tokens,
+                       long long* out_tokens) const {
     if (spec.type != Value::kObject) fail("a question must be an object");
     std::string type = "choice";
     if (const Value* tv = spec.find("type")) {
@@ -821,7 +955,7 @@ struct StartLuxDecider::Impl {
           const auto msgs = messages_of(row);
           const std::string plain = plain_prompt(msgs);
           int nt = 0;
-          const auto p = readout(plain, int(g.size()), "choice", &nt);
+          const auto p = readout(plain, int(g.size()), "choice", &nt, images);
           *in_tokens += nt;
           for (size_t j = 0; j < g.size(); ++j) first[g[j]] = p[j];
           std::vector<size_t> order(g.begin(), g.end());
@@ -836,7 +970,8 @@ struct StartLuxDecider::Impl {
         for (const size_t idx : finalists) sub.push_back(all[idx]);
         Row row = build_row(st, spec, &sub, none);
         const auto msgs = messages_of(row);
-        const auto solved = solve_row(msgs, "choice", int(row.options.size()), can_think, tm, gate, mix, think_budget);
+        const auto solved =
+            solve_row(msgs, "choice", int(row.options.size()), can_think, tm, gate, mix, think_budget, images);
         *in_tokens += solved.input_tokens;
         *out_tokens += solved.output_tokens;
         if (none) {
@@ -859,7 +994,8 @@ struct StartLuxDecider::Impl {
 
     Row row = build_row(st, spec, nullptr, none);
     const auto msgs = messages_of(row);
-    const auto solved = solve_row(msgs, row.type, int(row.options.size()), can_think, tm, gate, mix, think_budget);
+    const auto solved =
+        solve_row(msgs, row.type, int(row.options.size()), can_think, tm, gate, mix, think_budget, images);
     *in_tokens += solved.input_tokens;
     *out_tokens += solved.output_tokens;
     if (row.type == "choice" && row.none_option) return answer_with_none(row, solved.p, null_ok);
@@ -891,6 +1027,8 @@ StartLuxDecider StartLuxDecider::load(const std::string& model_dir, const LoadOp
     const size_t slash = model_dir.find_last_of('/');
     impl->name = slash == std::string::npos ? model_dir : model_dir.substr(slash + 1);
   }
+  if (const Value* vis = m.find("vision"); vis && vis->type == Value::kObject)
+    impl->vision_.emplace(VisionEncoder::load(model_dir, options.npu_core));
 
   const Value* pa = dec->find("prompt_attention");
   const std::string mode = pa && pa->type == Value::kString ? pa->str : "causal";
@@ -1094,13 +1232,19 @@ std::string StartLuxDecider::decide(const std::string& request_json) const {
       think_budget = int(tb->number());
     }
   }
-  if (const Value* imgs = req.find("images")) {
-    if (imgs->type == Value::kArray && !imgs->arr.empty())
-      fail("images are not supported: the converted model directory has no vision encoder attached");
-    if (imgs->type != Value::kArray && imgs->type != Value::kNull) fail("images must be an array");
-  }
   const Value* statev = req.find("state");
   const Value state = statev ? *statev : jnull();
+  std::vector<Impl::PreparedImage> images;
+  Value state_for_questions = state;
+  if (const Value* imgs = req.find("images")) {
+    if (imgs->type != Value::kArray && imgs->type != Value::kNull)
+      fail("images must be a list of base64 strings or data URIs");
+    if (imgs->type == Value::kArray && !imgs->arr.empty()) {
+      if (!d.vision_) fail("this model folder has no vision tower: it reads text only");
+      images = d.prepare_images(imgs->arr);
+      state_for_questions = jstr(d.place_images(state_text(state), images.size()));
+    }
+  }
   const Value* qs = req.find("questions");
   if (!qs || qs->type != Value::kObject || qs->obj.empty()) fail("questions must be a non-empty object");
 
@@ -1108,8 +1252,8 @@ std::string StartLuxDecider::decide(const std::string& request_json) const {
   long long in_tokens = 0, out_tokens = 0;
   for (const auto& kv : qs->obj) {
     const Value& spec = kv.second;
-    Value ans = d.solve_question(state, spec, allow_none, none_check, think_mode, gate, mix, think_budget,
-                                 &in_tokens, &out_tokens);
+    Value ans = d.solve_question(state_for_questions, spec, allow_none, none_check, think_mode, gate, mix,
+                                 think_budget, images, &in_tokens, &out_tokens);
     answers.obj.emplace_back(kv.first, std::move(ans));
   }
   Value usage = jobj();

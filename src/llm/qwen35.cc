@@ -2521,7 +2521,7 @@ struct Model::Impl {
   /// (attentionMasked) and the rest of it. The final norm of the wanted positions into out. The
   /// context is emptied before and after.
   void encode(const int32_t* ids, int n, const float* emb, int state, const int32_t* group, const int32_t* want,
-              int n_want, float* out) {
+              int n_want, float* out, const int32_t* pos3) {
     if (n <= 0) fail("encode: no tokens");
     if (L0 != 0 || L1 != NL || !opt.front.empty()) fail("encode: every layer on this board");
     if (n > opt.max_context)
@@ -2566,7 +2566,13 @@ struct Model::Impl {
         if (rotated) rotateResidual(x);
       }
       int32_t* r = &rpos[size_t(i) * 3];
-      r[0] = r[1] = r[2] = i;
+      if (pos3) {
+        r[0] = pos3[size_t(i) * 3 + 0];
+        r[1] = pos3[size_t(i) * 3 + 1];
+        r[2] = pos3[size_t(i) * 3 + 2];
+      } else {
+        r[0] = r[1] = r[2] = i;
+      }
     }
     try {
       if (opt.overlap && n > pass[kBlock].M)
@@ -4106,8 +4112,8 @@ const float* Model::feedEmbeddings(const float* rows, const int32_t* pos3, int n
 int Model::ropePosition() const { return p_->pos + p_->rope_delta; }
 
 void Model::encode(const int32_t* ids, int n, const float* rows, int state, const int32_t* group,
-                   const int32_t* want, int n_want, float* out) {
-  p_->encode(ids, n, rows, state, group, want, n_want, out);
+                   const int32_t* want, int n_want, float* out, const int32_t* pos3) {
+  p_->encode(ids, n, rows, state, group, want, n_want, out, pos3);
 }
 void Model::tokenLogits(const float* hidden, int n, const int32_t* tokens, int n_tokens, float* out) const {
   p_->tokenLogits(hidden, n, tokens, n_tokens, out);

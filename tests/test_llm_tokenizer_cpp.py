@@ -216,3 +216,26 @@ def test_real_tokenizers_from_env(driver):
                      for _ in range(100)]
     for path in paths:
         _run(driver, Path(path), texts, _decodes_for(Path(path)))
+
+
+def test_load_model_adds_tokenizer_config_added_tokens(driver, tmp_path):
+    """Tokenizer::load_model merges tokenizer_config.json's added_tokens_decoder, as Hugging Face's
+    AutoTokenizer does (a real StartLux-Decision 0.8B tokenizer.json lacks <think> / </think> that its
+    tokenizer_config.json lists)."""
+    path = _bytelevel(tmp_path, "tokenizer.json", GPT_QWEN35)
+    spec = json.loads(path.read_text(encoding="utf-8"))
+    think_id = next(a["id"] for a in spec["added_tokens"] if a["content"] == "<think>")
+    spec["added_tokens"] = [a for a in spec["added_tokens"] if a["content"] != "<think>"]
+    path.write_text(json.dumps(spec, ensure_ascii=False), encoding="utf-8")
+    (tmp_path / "model.json").write_text(json.dumps({"tokenizer": {"file": "tokenizer.json"}}))
+    (tmp_path / "tokenizer_config.json").write_text(json.dumps({"added_tokens_decoder": {
+        str(think_id): {"content": "<think>", "lstrip": False, "normalized": False, "rstrip": False,
+                        "single_word": False, "special": False}}}))
+    text = "x<think>y"
+    proc = subprocess.run([str(driver), "--model", str(tmp_path)], input="E " + text.encode().hex() + "\n",
+                          text=True, capture_output=True)
+    assert proc.returncode == 0, proc.stderr
+    assert [int(x) for x in proc.stdout.strip().split(",") if x][1] == think_id
+    raw = subprocess.run([str(driver), str(path)], input="E " + text.encode().hex() + "\n", text=True,
+                         capture_output=True)
+    assert think_id not in [int(x) for x in raw.stdout.strip().split(",") if x]

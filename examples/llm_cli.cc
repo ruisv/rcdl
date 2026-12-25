@@ -32,12 +32,8 @@
 #include "rcdl/llm/sampler.h"
 #include "rcdl/llm/startlux.h"
 #include "rcdl/llm/tokenizer.h"
+#include "rcdl/llm/image.h"
 #include "rcdl/llm/vision.h"
-
-#if defined(RCDL_HAVE_MPP) && RCDL_HAVE_MPP
-#include "rcdl/media/jpeg_codec.h"
-#include "rcdl/media/video_frame.h"
-#endif
 
 using rcdl::llm::ChatFormat;
 using rcdl::llm::ChatMessage;
@@ -48,174 +44,11 @@ using rcdl::llm::SamplingParams;
 using rcdl::llm::StartLuxDecider;
 using rcdl::llm::Tokenizer;
 using rcdl::llm::VisionEncoder;
+using rcdl::llm::RgbImage;
+using rcdl::llm::loadImage;
+using rcdl::llm::resizeBicubic;
 
 namespace {
-
-// ── images: decode (JPEG on the VPU / PPM), smart-resize, PIL-like bicubic ──────────────
-
-struct RgbImage {
-  int width = 0, height = 0;
-  std::vector<std::uint8_t> rgb;  // H x W x 3
-};
-
-RgbImage load_ppm(const std::string& path, const std::string& data) {
-  size_t p = 2;
-  auto token = [&]() -> std::string {
-    for (;;) {
-      while (p < data.size() && (data[p] == ' ' || data[p] == '\t' || data[p] == '\n' || data[p] == '\r')) ++p;
-      if (p < data.size() && data[p] == '#') {
-        while (p < data.size() && data[p] != '\n') ++p;
-        continue;
-      }
-      break;
-    }
-    const size_t s = p;
-    while (p < data.size() && data[p] != ' ' && data[p] != '\t' && data[p] != '\n' && data[p] != '\r') ++p;
-    return data.substr(s, p - s);
-  };
-  const int w = std::atoi(token().c_str()), h = std::atoi(token().c_str());
-  const int maxv = std::atoi(token().c_str());
-  if (p < data.size()) ++p;  // the single whitespace after maxval
-  if (w <= 0 || h <= 0 || maxv != 255 || data.size() - p < size_t(w) * size_t(h) * 3)
-    throw std::runtime_error("cannot read PPM image " + path);
-  RgbImage img;
-  img.width = w;
-  img.height = h;
-  img.rgb.assign(data.begin() + long(p), data.begin() + long(p + size_t(w) * size_t(h) * 3));
-  return img;
-}
-
-RgbImage load_image(const std::string& path) {
-  std::ifstream f(path, std::ios::binary);
-  if (!f) throw std::runtime_error("cannot open image " + path);
-  const std::string data((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-  if (data.size() >= 2 && data[0] == 'P' && data[1] == '6') return load_ppm(path, data);
-#if defined(RCDL_HAVE_MPP) && RCDL_HAVE_MPP
-  if (data.size() >= 2 && static_cast<unsigned char>(data[0]) == 0xFF &&
-      static_cast<unsigned char>(data[1]) == 0xD8) {
-    rcdl::JpegDecoder dec(rcdl::PixelFormat::RGB888);
-    rcdl::VideoFrame frame;
-    if (!dec.decodeFile(path, frame))
-      throw std::runtime_error("cannot decode JPEG " + path + ": " + dec.lastError());
-    if (frame.format() != rcdl::PixelFormat::RGB888)
-      throw std::runtime_error("JPEG decoder did not give RGB888 for " + path);
-    const int w = frame.width(), h = frame.height();
-    const int stride = frame.view().effWStride();  // pixels
-    RgbImage img;
-    img.width = w;
-    img.height = h;
-    img.rgb.resize(size_t(w) * size_t(h) * 3);
-    const std::uint8_t* px = frame.beginCpuRead();
-    for (int y = 0; y < h; ++y)
-      std::memcpy(img.rgb.data() + size_t(y) * size_t(w) * 3, px + size_t(y) * size_t(stride) * 3, size_t(w) * 3);
-    frame.endCpuRead();
-    return img;
-  }
-#endif
-  throw std::runtime_error("unsupported image format for " + path +
-                           " (JPEG needs a build with MPP; PPM P6 is always readable)");
-}
-
-// PIL's Image.BICUBIC (a = -0.5, support 2.0, antialiased when downscaling, fixed point 22 bits).
-RgbImage resize_bicubic(const RgbImage& src, int out_h, int out_w) {
-  if (src.height == out_h && src.width == out_w) return src;
-  struct Coeff {
-    int start;
-    std::vector<long long> k;
-  };
-  auto build = [](int in_size, int out_size) {
-    std::vector<Coeff> cs;
-    cs.resize(size_t(out_size));
-    const double scale = double(in_size) / out_size;
-    const double filterscale = std::max(scale, 1.0);
-    const double support = 2.0 * filterscale;
-    auto bicubic = [](double x) {
-      const double a = -0.5;
-      x = std::fabs(x);
-      if (x < 1.0) return ((a + 2.0) * x - (a + 3.0)) * x * x + 1.0;
-      if (x < 2.0) return (((x - 5.0) * x + 8.0) * x - 4.0) * a;
-      return 0.0;
-    };
-    for (int xx = 0; xx < out_size; ++xx) {
-      const double center = (xx + 0.5) * scale;
-      int xmin = int(center - support + 0.5);
-      if (xmin < 0) xmin = 0;
-      int xmax = int(center + support + 0.5);
-      if (xmax > in_size) xmax = in_size;
-      std::vector<double> w(size_t(xmax - xmin));
-      double ww = 0.0;
-      for (int x = xmin; x < xmax; ++x) {
-        w[size_t(x - xmin)] = bicubic((x - center + 0.5) / filterscale);
-        ww += w[size_t(x - xmin)];
-      }
-      struct C { int start; std::vector<long long> k; } c;
-      c.start = xmin;
-      c.k.resize(w.size());
-      for (size_t i = 0; i < w.size(); ++i) {
-        const double v = ww != 0.0 ? w[i] / ww * (1 << 22) : 0.0;
-        c.k[i] = v >= 0.0 ? (long long)(v + 0.5) : -(long long)(-v + 0.5);
-      }
-      cs[size_t(xx)] = Coeff{c.start, std::move(c.k)};
-    }
-    return cs;
-  };
-  auto clip8 = [](long long s) -> std::uint8_t {
-    const long long v = (s + (1LL << 21)) >> 22;
-    return std::uint8_t(v <= 0 ? 0 : (v >= 255 ? 255 : v));
-  };
-  RgbImage cur = src;
-  if (cur.width != out_w) {
-    const auto cs = build(cur.width, out_w);
-    RgbImage tmp;
-    tmp.width = out_w;
-    tmp.height = cur.height;
-    tmp.rgb.resize(size_t(out_w) * size_t(cur.height) * 3);
-    for (int y = 0; y < cur.height; ++y) {
-      const std::uint8_t* row = cur.rgb.data() + size_t(y) * size_t(cur.width) * 3;
-      std::uint8_t* dst = tmp.rgb.data() + size_t(y) * size_t(out_w) * 3;
-      for (int x = 0; x < out_w; ++x) {
-        const Coeff& c = cs[size_t(x)];
-        long long s0 = 0, s1 = 0, s2 = 0;
-        for (size_t k = 0; k < c.k.size(); ++k) {
-          const std::uint8_t* px = row + size_t(c.start + int(k)) * 3;
-          s0 += px[0] * c.k[k];
-          s1 += px[1] * c.k[k];
-          s2 += px[2] * c.k[k];
-        }
-        dst[size_t(x) * 3] = clip8(s0);
-        dst[size_t(x) * 3 + 1] = clip8(s1);
-        dst[size_t(x) * 3 + 2] = clip8(s2);
-      }
-    }
-    cur = std::move(tmp);
-  }
-  if (cur.height != out_h) {
-    const auto cs = build(cur.height, out_h);
-    RgbImage tmp;
-    tmp.width = cur.width;
-    tmp.height = out_h;
-    tmp.rgb.resize(size_t(cur.width) * size_t(out_h) * 3);
-    for (int y = 0; y < out_h; ++y) {
-      const Coeff& c = cs[size_t(y)];
-      std::uint8_t* dst = tmp.rgb.data() + size_t(y) * size_t(cur.width) * 3;
-      for (int x = 0; x < cur.width; ++x) {
-        long long s0 = 0, s1 = 0, s2 = 0;
-        for (size_t k = 0; k < c.k.size(); ++k) {
-          const std::uint8_t* px = cur.rgb.data() + (size_t(c.start + int(k)) * size_t(cur.width) + size_t(x)) * 3;
-          s0 += px[0] * c.k[k];
-          s1 += px[1] * c.k[k];
-          s2 += px[2] * c.k[k];
-        }
-        dst[size_t(x) * 3] = clip8(s0);
-        dst[size_t(x) * 3 + 1] = clip8(s1);
-        dst[size_t(x) * 3 + 2] = clip8(s2);
-      }
-    }
-    cur = std::move(tmp);
-  }
-  return cur;
-}
-
 
 struct Options {
   std::string model, prompt, system, front, decide;
@@ -264,10 +97,12 @@ void print_help() {
       "                         (/exit to quit, /reset to clear the conversation)\n"
       "  -s, --system TEXT      system prompt (chat mode)\n"
       "  --image PATH           image for a vision model (repeatable, before the prompt;\n"
-      "                         needs --prompt; Qwen3.5's image encoder in this build)\n"
+      "                         needs --prompt; the model folder's vision encoder)\n"
       "  --raw                  completion mode: the prompt as written, no chat template\n"
       "  --decide FILE          StartLux-Decision model: a /v1/systemone request JSON in FILE\n"
-      "                         (or - for stdin); prints the response JSON and exits\n"
+      "                         (or - for stdin); prints the response JSON and exits. A\n"
+      "                         request may carry base64 images (\"images\") when the model\n"
+      "                         folder has a vision encoder\n"
       "  --think                let a thinking model think (default: off, like rcdl.llm)\n"
       "  --no-think             thinking off (the default)\n"
       "  --show-prompt          print the rendered prompt (stdout) and exit; no model load\n"
@@ -415,10 +250,10 @@ struct PreparedImage {
 
 PreparedImage prepare_image(const VisionEncoder& vis, const std::string& path, bool verbose) {
   const auto t0 = std::chrono::steady_clock::now();
-  const RgbImage img = load_image(path);
+  const RgbImage img = loadImage(path);
   int th = 0, tw = 0;
   vis.target_size(img.height, img.width, &th, &tw);
-  const RgbImage prep = resize_bicubic(img, th, tw);
+  const RgbImage prep = resizeBicubic(img, th, tw);
   PreparedImage out;
   out.height = th;
   out.width = tw;

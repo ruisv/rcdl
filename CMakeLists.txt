@@ -105,6 +105,7 @@ message(STATUS "RCDL_WITH_RKNN: ${RCDL_WITH_RKNN}")
 # target's dependencies, so RCDL loads, and runs .rnpu models, without it.
 add_link_options("LINKER:--as-needed")
 find_package(Threads REQUIRED)   # std::thread in the async pipelines
+find_package(ZLIB REQUIRED)      # PNG decode for request images (StartLux-Decision)
 # OpenMP parallelizes the CPU preproc fallbacks. Optional.
 find_package(OpenMP)
 find_package(RockchipMedia QUIET)
@@ -194,6 +195,7 @@ add_library(rcdl SHARED
   src/llm/weights.cc
   src/llm/vision.cc
   src/llm/vision_encoder.cc
+  src/llm/image.cc
   src/llm/startlux.cc
   src/llm/tokenizer.cc
   src/llm/chat_format.cc
@@ -209,7 +211,7 @@ target_include_directories(rcdl PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/include>
   $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
-target_link_libraries(rcdl PUBLIC Threads::Threads ${CMAKE_DL_LIBS})
+target_link_libraries(rcdl PUBLIC Threads::Threads ${CMAKE_DL_LIBS} ZLIB::ZLIB)
 if(RCDL_WITH_RKNN)
   target_sources(rcdl PRIVATE src/backend/rknn_session.cc src/backend/rknn_dl.cc src/backend/custom_ops.cc)
   target_include_directories(rcdl PRIVATE "${RKNN_INCLUDE_DIR}")
