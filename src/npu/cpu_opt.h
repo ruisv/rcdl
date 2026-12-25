@@ -12,6 +12,7 @@
 #include <cstring>
 
 #include "half.h"
+#include "layout.h"
 #if defined(__aarch64__)
 #include <arm_neon.h>
 #endif
@@ -288,12 +289,15 @@ inline void rowsHalfToFloatBinOp(const uint16_t* src, const float* A, float* Y, 
                                  size_t m1, float s) {
   static_assert(Op == BinOp::kAdd || Op == BinOp::kMul, "only commutative Add/Mul supported");
   const bool unit = s == 1.f;
+  const float end = layout::tableEnd(s);
   size_t g0 = 0;
 #if defined(__aarch64__)
+  const float32x4_t end4 = vdupq_n_f32(end);
   const auto put = [&](const uint16_t* p, const float* a, float* y) {
     const float16x8_t h = vreinterpretq_f16_u16(vld1q_u16(p));
-    float32x4_t f0 = vcvt_f32_f16(vget_low_f16(h)), f1 = vcvt_f32_f16(vget_high_f16(h));
-    if (!unit) f0 = vmulq_n_f32(f0, s), f1 = vmulq_n_f32(f1, s);
+    float32x4_t f0, f1;
+    if (unit) f0 = vcvt_f32_f16(vget_low_f16(h)), f1 = vcvt_f32_f16(vget_high_f16(h));
+    else f0 = layout::scaledHalf(vget_low_f16(h), s, end4), f1 = layout::scaledHalf(vget_high_f16(h), s, end4);
     if constexpr (Op == BinOp::kAdd) f0 = vaddq_f32(vld1q_f32(a), f0), f1 = vaddq_f32(vld1q_f32(a + 4), f1);
     else f0 = vmulq_f32(vld1q_f32(a), f0), f1 = vmulq_f32(vld1q_f32(a + 4), f1);
     vst1q_f32(y, f0);
@@ -326,7 +330,7 @@ inline void rowsHalfToFloatBinOp(const uint16_t* src, const float* A, float* Y, 
       }
 #endif
       for (size_t j = 0; j < n; ++j) {
-        const float v = unit ? fromHalf(p[j]) : fromHalf(p[j]) * s;
+        const float v = unit ? fromHalf(p[j]) : layout::scaledHalf(p[j], s, end);
         if constexpr (Op == BinOp::kAdd) ym[j] = am[j] + v;
         else ym[j] = am[j] * v;
       }
