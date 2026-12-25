@@ -316,6 +316,11 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             if job:
                 job.close()  # (a stop string, or the client gone: the generation ends there)
+            else:  # (ended here, while this request has the model: ending it can save the context)
+                try:
+                    tokens.close()
+                except RuntimeError:  # (the reply is out; a context not saved only costs the next turn)
+                    pass
         if not st.done:
             rest = st.flush()
             if rest:

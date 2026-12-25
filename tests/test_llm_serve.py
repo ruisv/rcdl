@@ -1,9 +1,12 @@
 """rcdl.llm.serve's handling of a request, with tests/test_llm_vision.py's stub model (no NPU): the
-server's sampling defaults (--temperature and the like) under the fields a request sets itself, and
-OpenAI's developer role. Runs anywhere numpy is installed.
+server's sampling defaults (--temperature and the like) under the fields a request sets itself, OpenAI's
+developer role, and a client that breaks off. Runs anywhere numpy is installed.
 """
 import http.client
 import json
+import socket
+import threading
+import time
 
 from test_llm_vision import _import_llm_with_stub, _make_stub_model, _serve
 
@@ -109,3 +112,41 @@ def test_a_chat_request_without_messages_is_the_request_s_error(tmp_path, monkey
     m = _make_stub_model(llm, tmp_path, sequences=1)
     for status, raw in _post_all(monkeypatch, serve, m, [{}, {"messages": []}, {"messages": "hi"}, {"messages": ["hi"]}]):
         assert status == 400 and b"messages" in raw, raw
+
+
+def test_a_stream_broken_off_is_ended_while_its_request_has_the_model(tmp_path, monkeypatch):
+    """Ending a generation saves the context. Behind the request's turn, that save would run beside the next
+    request, and could keep that one's state under this one's text."""
+    llm, _, serve = _import_llm_with_stub(monkeypatch)
+    m = _make_stub_model(llm, tmp_path, sequences=1, steps=1000)
+    step, save, lock = m._m.feed_sample, m.save_context, threading.RLock()
+    steps = []
+    m._m.feed_sample = lambda ids, sampler: steps.append(time.sleep(0.002)) or step(ids, sampler)
+    m.decode = lambda ids, skip_special_tokens=False: "x" * len(ids)  # (every token is a piece to send)
+    owned = []  # (per save: does the thread that saves have the model?)
+    m.save_context = lambda **kw: owned.append(lock._is_owned()) or save(**kw)
+    monkeypatch.setattr(serve, "LOCK", lock)
+    srv = _serve(monkeypatch, serve, m)
+    try:
+        body = json.dumps({"prompt": "hi", "max_tokens": 900, "stream": True}).encode()
+        first = socket.create_connection(srv.server_address, timeout=30)
+        first.sendall(b"POST /v1/completions HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
+        got = b""
+        while b"data: " not in got:
+            got += first.recv(1000)
+        second = []
+        t = threading.Thread(target=lambda: second.append(_post(srv, {"prompt": "other", "max_tokens": 4})))
+        t.start()  # (waits for the first one's end)
+        time.sleep(0.05)
+        assert not second and not owned
+        first.close()
+        t.join(30)
+        assert second and second[0][0] == 200, second
+        deadline = time.monotonic() + 5
+        while len(owned) < 2 and time.monotonic() < deadline:
+            time.sleep(0.01)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    assert len(steps) < 800  # (the first one was broken off, not run to its end)
+    assert owned == [True, True]
