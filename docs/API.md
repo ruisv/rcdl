@@ -814,7 +814,9 @@ the line.
   Swap the points to turn it round. Going round the line's end is no crossing.
 - **Boxes shake.** A track has changed sides only when it is `margin` box sizes (the
   square root of the box's area) beyond the border, so one that stands on it is not
-  counted over and over. Keep that much room between a line and the picture's edge.
+  counted over and over. A track starts on the side it is first seen on, however
+  close, so an object first seen standing on a line can count once, when its box shifts
+  beyond the margin. Keep that much room between a line and the picture's edge.
 - **Zones** have four events. "entered" and "left" are crossings of the border;
   "appeared" is a track that was inside when first seen, "vanished" one that was lost
   inside. `entered + appeared - left - vanished` is always `inside`. `dwell_s` comes

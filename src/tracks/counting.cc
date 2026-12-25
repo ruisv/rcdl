@@ -106,6 +106,10 @@ std::vector<LineCrossing> LineCounter::update(const std::vector<Track>& tracks, 
     s.at = p;
     s.time_us = now;
     s.update = updates_;
+    if (s.side == 0 && d != 0) {  // where it starts: the side it is first seen on, however close
+      s.side = d > 0 ? 1 : -1;
+      s.net = 0;
+    }
     if (!(std::abs(d) > marginOf(t, cfg_))) continue;
     const int side = d > 0 ? 1 : -1;
     // From one side to the other, over the segment. (Over it and back round its end, or the other
@@ -280,7 +284,8 @@ std::vector<ZoneEvent> ZoneCounter::update(const std::vector<Track>& tracks, std
     s.at = p;
     s.time_us = now;
     s.update = updates_;
-    if (s.side != (in ? 1 : -1) && borderDistance(p.x, p.y) > margin) settle(t.track_id, s, out);
+    // Its first side is the one it is first seen on, however close to the border; after that the margin holds.
+    if (s.side != (in ? 1 : -1) && borderDistance(p.x, p.y) > (s.side == 0 ? 0.0 : margin)) settle(t.track_id, s, out);
   }
   return out;
 }

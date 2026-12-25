@@ -25,7 +25,9 @@ namespace rcdl {
 // again. So a track changes sides only when its point is farther than `margin` beyond the border.
 // Closer than that, it stays on the side it had.
 //
-// THE FIRST SIDE a track is seen on is where it starts; that is no crossing. A new id is a new
+// THE FIRST SIDE a track is seen on is where it starts, however close to the border (exactly on it: the
+// side it leaves it for); that is no crossing. So an object first seen standing on the border can count
+// once, when its box shifts beyond the margin on the other side. A new id is a new
 // object here: when the tracker loses an object just before the border and finds it behind under
 // another id, that crossing is not counted.
 //
@@ -108,7 +110,7 @@ class LineCounter {
     PointF at;
     std::int64_t time_us = 0;
     std::uint64_t update = 0;
-    int side = 0;  // the side it is known to be on: 1 left of a->b, -1 right, 0 not known yet
+    int side = 0;  // the side it is known to be on: 1 left of a->b, -1 right, 0 none yet
     int net = 0;   // steps over the segment since then, to the left minus to the right
     PointF cross;  // the last of them
     std::int64_t cross_us = 0;

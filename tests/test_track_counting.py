@@ -167,13 +167,47 @@ def test_line_exactly_on_it(margin):
         assert in_out(c) == want, (first, last)
 
 
-def test_line_that_begins_on_it():
-    """The first side known is where a track starts, and no crossing."""
+def test_line_first_seen_close_to_it():
+    """The side of the first sighting is where a track starts, also within the margin (2 pixels)."""
     c = rcdl.LineCounter((0, 100), (200, 100))
-    walk(c, [(50, 101), (50, 80)])
-    assert in_out(c) == (0, 0)
-    walk(c, [(50, 80), (50, 120)], t0=2 * FRAME)
-    assert in_out(c) == (0, 1)
+    e = walk(c, [(50, 101), (50, 99), (50, 80)])  # walks over it
+    assert in_out(c) == (1, 0) and (e[0].x, e[0].y, e[0].time_us) == (50, 100, FRAME // 2)
+    walk(c, [(50, 99), (50, 120)], track_id=2)
+    assert in_out(c) == (1, 1)
+    walk(c, [(50, 101), (50, 120), (50, 140)], track_id=3)  # walks away
+    walk(c, [(50, 101), (50, 99), (50, 101), (50, 120)], track_id=4)  # ... after a step over it
+    walk(c, [(300, 101), (300, 80), (50, 80)], track_id=5)  # over it past its end
+    assert in_out(c) == (1, 1)
+    # exactly on it is no side: that is the one it leaves it for
+    walk(c, [(50, 100), (50, 100), (50, 99), (50, 80)], track_id=6)
+    walk(c, [(50, 100), (50, 101), (50, 120)], track_id=7)
+    assert in_out(c) == (1, 1)
+    walk(c, [(50, 100), (50, 101), (50, 80)], track_id=8)
+    assert in_out(c) == (2, 1)
+
+
+def test_line_standing_on_it_from_the_first():
+    rng = np.random.default_rng(7)
+    pts = [(50 + rng.uniform(-5, 5), 100 + rng.uniform(-1.9, 1.9)) for _ in range(2000)]
+    for k in range(20):
+        c = rcdl.LineCounter((0, 100), (200, 100))
+        walk(c, pts[k:])
+        assert in_out(c) == (0, 0)
+        # its box shifts: at most once, and only to the other side than the first
+        first_below = pts[k][1] > 100
+        walk(c, [(50, 95)] + pts, t0=len(pts) * FRAME)
+        assert in_out(c) == ((1, 0) if first_below else (0, 0))
+
+
+def test_a_used_id_starts_anew():
+    """Forgotten, an id that comes again is another object with a first side of its own."""
+    c, z = rcdl.LineCounter((0, 100), (200, 100), forget_after_s=1.0), rcdl.ZoneCounter(SQUARE, forget_after_s=1.0)
+    path = [(150, 120), (150, 105)] + [None] * 26 + [(150, 99), (150, 80)]
+    assert kinds(walk(z, path)) == ["appeared", "vanished"] and walk(c, path) == []  # (above the line and outside from the start)
+    path = [None] * 26 + [(150, 99), (150, 120)]
+    assert [e.direction for e in walk(c, path, t0=40 * FRAME)] == ["out"]
+    assert kinds(walk(z, path, t0=40 * FRAME)) == ["entered"]
+    balance(z)
 
 
 def test_line_lost_and_found():
@@ -228,7 +262,7 @@ def ref_line(a, b, path, margin):
     a, b = np.array(a, float), np.array(b, float)
     d = b - a
     dist = lambda p: (d[1] * (p[0] - a[0]) - d[0] * (p[1] - a[1])) / np.hypot(*d)
-    side, net, n = 0, 0, [0, 0]
+    side, net, n = 0, 0, [0, 0]  # (side 0: exactly on it since it was first seen)
     for i, p in enumerate(path):
         p = np.array(p, float)
         if i:
@@ -237,6 +271,8 @@ def ref_line(a, b, path, margin):
                 x = q + (p - q) * dist(q) / (dist(q) - dist(p))
                 if 0 <= np.dot(x - a, d) / np.dot(d, d) <= 1:
                     net += 1 if dist(p) > 0 else -1
+        if side == 0 and dist(p) != 0:
+            side, net = 1 if dist(p) > 0 else -1, 0
         if abs(dist(p)) > margin:
             now = 1 if dist(p) > 0 else -1
             if side == -now and net * now > 0:
@@ -286,6 +322,28 @@ def test_zone_enter_dwell_leave():
         assert kinds(e) == ["left"] and e[0].time_us == FRAME * 7 // 2 and e[0].dwell_s == pytest.approx(0.12)
         assert (e[0].x, e[0].y) == (200, 150)
         assert z.inside() == [] and str(z.counts) == "ZoneCounts(entered=1, left=1, appeared=0, vanished=0, inside=0)"
+        balance(z)
+
+
+def test_zone_first_seen_close_to_its_border():
+    """Outside when first seen, then in: entered. Inside: appeared, at once."""
+    z = rcdl.ZoneCounter(SQUARE)
+    e = walk(z, [(99, 150), (101, 150), (150, 150)])
+    assert kinds(e) == ["entered"] and (e[0].x, e[0].y, e[0].time_us) == (100, 150, FRAME // 2)
+    assert walk(z, [(99, 150), (80, 150)], track_id=2) == []
+    e = walk(z, [(101, 150), (99, 150), (80, 150)], track_id=3)
+    assert kinds(e) == ["appeared", "left"] and (e[0].x, e[0].y) == (101, 150)
+    # exactly on it: the side it leaves it for
+    assert kinds(walk(z, [(100, 150), (100, 160), (101, 160)], track_id=4)) == ["appeared"]
+    assert walk(z, [(100, 150), (99, 150), (80, 150)], track_id=5) == []
+    assert kinds(walk(z, [(100, 150), (99, 150), (120, 150)], track_id=6)) == ["entered"]
+    balance(z)
+    # standing on it and shaking
+    rng = np.random.default_rng(8)
+    pts = [(100 + dx, 150 + dy) for dx, dy in rng.uniform(-1.9, 1.9, (2000, 2))]
+    for k in range(20):
+        z = rcdl.ZoneCounter(SQUARE)
+        assert kinds(walk(z, pts[k:])) == (["appeared"] if pts[k][0] > 100 else [])
         balance(z)
 
 
