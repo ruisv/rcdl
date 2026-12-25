@@ -129,6 +129,9 @@ bool rgaHwFillUsable(const ImageView& dst) noexcept;
 /// (0xAABBGGRR, the im2d convention). Hardware when rgaHwFillUsable(dst), CPU
 /// otherwise. On a 4:2:0 destination the colour is converted with the BT.601
 /// studio-range matrix, which is what the hardware fill does too.
+/// On an Engine's input, fill before RGA writes the picture, not after: when the CPU does it, its cache
+/// may still hold old pixels where the two touch, and nothing can refresh it there. The same goes for
+/// rgaDrawRects().
 void rgaFill(const ImageView& dst, int x, int y, int w, int h, std::uint32_t abgr);
 
 /// One rectangle outline for rgaDrawRects(). `abgr` is 0xAABBGGRR.

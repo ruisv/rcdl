@@ -496,6 +496,8 @@ such an input, it therefore does the whole picture instead of adding to RGA's.
 Do not read an input back with the CPU after RGA wrote it. The CPU and other
 hardware may take turns in writing it, with or without a run in between:
 `setInput()` and the preproc functions write the cache out when they are done.
+Fill such an input (`rgaFill()`) before RGA writes the picture into it, not after:
+where the CPU does the filling, it may put back old pixels where the two touch.
 Your own code that writes through `inputData()` does not: use `setInput()`, or run
 the model before hardware writes that input.
 

@@ -836,6 +836,8 @@ class CpuFillView {
     view_.data = map_;
   }
   ~CpuFillView() {
+    // (an NPU input, whose fd knows no sync: as ~CpuView. Which parts were painted is not known here)
+    if (view_.data != nullptr && view_.fd >= 0 && view_.no_fd_sync) detail::writeOutCache(view_.data, view_.bytes(), 1, 0);
     if (map_ != nullptr && map_ != MAP_FAILED) ::munmap(map_, bytes_);
   }
   CpuFillView(const CpuFillView&) = delete;

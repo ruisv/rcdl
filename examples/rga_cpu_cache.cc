@@ -207,8 +207,8 @@ int seamInput(int rounds, const char* model) {
 /// setInput() with one picture, no run, then RGA writes another: the run must read the second. And the
 /// same with a run between the two, whose picture the CPU has read back.
 int filledBefore(int rounds, const char* model) {
-  Count c{"setInput, then RGA"}, d{"run, then RGA"}, f{"CPU preproc, then RGA"};
-  if (rounds < 3) rounds = 3;
+  Count c{"setInput, then RGA"}, d{"run, then RGA"}, f{"CPU preproc, then RGA"}, g{"rgaFill, then RGA"};
+  if (rounds < 4) rounds = 4;
   rcdl::Engine engine(model), ref(model);
   const ImageView in = rcdl::engineInputView(engine, 0, PixelFormat::RGB888);
   if (in.fd < 0) return 0;
@@ -226,16 +226,18 @@ int filledBefore(int rounds, const char* model) {
     Image src = Image::alloc(in.width, in.height, PixelFormat::RGB888);
     fill(src, 40000u + std::uint32_t(r));
     noise(old.data(), old.size(), std::uint32_t(r));
-    if (r % 3 == 2) {
+    if (r % 4 == 3) {  // (as in a letterbox of one's own: all of it grey, then the picture)
+      rcdl::rgaFill(in, 0, 0, in.width, in.height, 0xFF000000u | std::uint32_t(r) * 0x030507u);
+    } else if (r % 4 == 2) {
       Image before = Image::alloc(in.width, in.height, PixelFormat::RGB888);
       fill(before, 50000u + std::uint32_t(r));
       rcdl::cvtColor(in, before.view(), PreprocBackend::Cpu);
     } else {
       engine.setInput(0, old.data(), old.size());
     }
-    if (r % 3 == 1) engine.infer();
+    if (r % 4 == 1) engine.infer();
     const auto* p = static_cast<const std::uint8_t*>(in.data);
-    for (std::size_t k = 0; r % 3 == 1 && k < in.bytes(); k += 64) sink = p[k];
+    for (std::size_t k = 0; r % 4 == 1 && k < in.bytes(); k += 64) sink = p[k];
     ImageView dev = in;
     dev.data = nullptr;
     rcdl::cvtColor(dev, src.deviceView(), PreprocBackend::Rga);
@@ -243,10 +245,11 @@ int filledBefore(int rounds, const char* model) {
     const std::vector<std::uint8_t> want = inMemory(src.deviceView());
     ref.setInput(0, want.data(), want.size());
     ref.infer();
-    (r % 3 == 2 ? f : r % 3 ? d : c).add(results(engine), results(ref));
+    (r % 4 == 3 ? g : r % 4 == 2 ? f : r % 4 ? d : c).add(results(engine), results(ref));
   }
   (void)sink;
-  return c.print() + d.print() + f.print();
+  std::printf("%-22s filled by %s\n", g.name, rcdl::rgaHwFillUsable(in) ? "RGA, which shows nothing about the cache" : "the CPU");
+  return c.print() + d.print() + f.print() + g.print();
 }
 
 /// `filled` for an input of any type: its bytes as an RGBA picture, which RGA copies as they are. librknnrt
