@@ -5,12 +5,17 @@ Pure logic: runs anywhere with a C++17 compiler and zlib."""
 from __future__ import annotations
 
 import base64
+import platform
 import re
+import resource
+import struct
 import subprocess
+import zlib
 from pathlib import Path
 
 import numpy as np
 import pytest
+from _cxx import build
 
 ROOT = Path(__file__).resolve().parents[1]
 PIL = pytest.importorskip("PIL")
@@ -21,14 +26,8 @@ _DATA_URI = re.compile(r"^data:(image/[\w.+-]+)?(;[\w=.+-]+)*;base64,", re.I)
 
 @pytest.fixture(scope="module")
 def driver(tmp_path_factory):
-    out = tmp_path_factory.mktemp("bin") / "image_driver"
-    try:
-        subprocess.run(["c++", "-std=c++17", "-O2", "-I", str(ROOT / "include"), "-I", str(ROOT / "src" / "llm"),
-                        str(ROOT / "src" / "llm" / "image.cc"), str(ROOT / "tests" / "native" / "image_driver.cc"),
-                        "-lz", "-o", str(out)], check=True, capture_output=True)
-    except (OSError, subprocess.CalledProcessError) as e:
-        pytest.skip(f"no usable c++ compiler or zlib: {e}")
-    return out
+    return build(tmp_path_factory.mktemp("bin") / "image_driver",
+                 ["src/llm/image.cc", "tests/native/image_driver.cc", "src/core/status.cc"], "-DRCDL_HAVE_ZLIB=1", "-lz")
 
 
 def run(driver, *args):
@@ -109,6 +108,27 @@ def test_png_truncated_is_refused(driver, tmp_path):
     assert r.stdout.startswith(b"ERR "), r.stdout
 
 
+def _png(w, h, idat, bits=8, color=2):
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, bits, color, 0, 0, 0))
+            + chunk(b"IDAT", idat) + chunk(b"IEND", b""))
+
+
+@pytest.mark.parametrize("data", [
+    _png(30000, 30000, zlib.compress(bytes(1000))), _png(8000, 8000, zlib.compress(bytes(1000))),
+    _png(2**31, 2**31, b""), _png(0, 5, b""), _png(100000, 1, zlib.compress(bytes(300001))),
+    b"P6 4294967297 1 255\n" + bytes(3), b"P6 1431655766 1 255\n" + bytes(99), b"P6 -1 -1 255\n" + bytes(9),
+    b"P6 2 2 65535\n" + bytes(24), b"P6 2 2", b"P6", b"", b"\x89PNG\r\n\x1a\n"], ids=range(13))
+def test_sizes_that_do_not_hold_take_no_memory(driver, tmp_path, data):
+    path = tmp_path / "x"
+    path.write_bytes(data)
+    r = subprocess.run([str(driver), "decode", str(path)], capture_output=True,
+                       preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_AS, (1 << 28,) * 2)
+                       if platform.system() == "Linux" else None)
+    assert r.stdout.startswith(b"ERR "), (r.returncode, r.stdout[:80])
+
+
 def test_ppm_p6(driver, tmp_path):
     rng = np.random.default_rng(11)
     rgb = rng.integers(0, 256, (7, 9, 3), dtype=np.uint8)
@@ -124,10 +144,11 @@ def test_resize_matches_pil_bicubic(driver, tmp_path):
     rgb = rng.integers(0, 256, (80, 120, 3), dtype=np.uint8)
     src = tmp_path / "src.raw"
     src.write_bytes(rgb.tobytes())
-    for oh, ow in ((48, 64), (97, 131), (80, 120), (17, 23)):
+    for oh, ow in ((48, 64), (97, 131), (80, 120), (17, 23), (1, 1), (300, 7), (81, 119), (33, 1000)):
         out = tmp_path / f"out_{oh}_{ow}.raw"
         r = run(driver, "resize", src, out, 80, 120, oh, ow)
         assert r.stdout.startswith(b"OK "), r.stdout
-        want = np.asarray(Image.fromarray(rgb).resize((ow, oh), Image.BICUBIC))
+        # (the width first, as Pillow did in every case before 13)
+        want = np.asarray(Image.fromarray(rgb).resize((ow, 80), Image.BICUBIC).resize((ow, oh), Image.BICUBIC))
         got = np.frombuffer(out.read_bytes(), np.uint8).reshape(oh, ow, 3)
         np.testing.assert_array_equal(got, want)

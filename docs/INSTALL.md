@@ -199,7 +199,7 @@ On the board:
 
 ```bash
 git clone https://github.com/ruisv/rcdl.git && cd rcdl
-conda env create -f env/environment.yml && conda activate rcdl   # cmake, ninja, nanobind, numpy, OpenCV
+conda env create -f env/environment.yml && conda activate rcdl   # cmake, ninja, nanobind, numpy, OpenCV, zlib
 scripts/fetch_sdk.sh      # optional: rknn_api.h, for .rknn models (most board images ship librknnrt.so without it)
 scripts/build.sh          # --no-python, --no-examples, --install PREFIX, --pip
 ```

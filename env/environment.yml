@@ -19,4 +19,5 @@ dependencies:
   - pytest
   - pip
   - libopencv      # cv::resize / findContours / minAreaRect for the task layer (optional in CMake)
+  - zlib           # PNG images for the C++ language model code (optional in CMake)
   - py-opencv      # cv2 for tests and the Python helpers

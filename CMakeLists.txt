@@ -105,7 +105,7 @@ message(STATUS "RCDL_WITH_RKNN: ${RCDL_WITH_RKNN}")
 # target's dependencies, so RCDL loads, and runs .rnpu models, without it.
 add_link_options("LINKER:--as-needed")
 find_package(Threads REQUIRED)   # std::thread in the async pipelines
-find_package(ZLIB REQUIRED)      # PNG decode for request images (StartLux-Decision)
+find_package(ZLIB)               # PNG images for the language models. Optional.
 # OpenMP parallelizes the CPU preproc fallbacks. Optional.
 find_package(OpenMP)
 find_package(RockchipMedia QUIET)
@@ -273,7 +273,14 @@ target_include_directories(rcdl PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/include>
   $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
-target_link_libraries(rcdl PUBLIC Threads::Threads ${CMAKE_DL_LIBS} ZLIB::ZLIB)
+target_link_libraries(rcdl PUBLIC Threads::Threads ${CMAKE_DL_LIBS})
+if(ZLIB_FOUND)  # privately: RCDL's headers carry no zlib type
+  target_link_libraries(rcdl PRIVATE ZLIB::ZLIB)
+  target_compile_definitions(rcdl PRIVATE RCDL_HAVE_ZLIB=1)
+  message(STATUS "PNG images for language models: enabled")
+else()
+  message(STATUS "PNG images for language models: disabled (zlib not found)")
+endif()
 if(RCDL_WITH_RKNN)
   target_sources(rcdl PRIVATE src/backend/rknn_session.cc src/backend/rknn_dl.cc src/backend/custom_ops.cc)
   target_include_directories(rcdl PRIVATE "${RKNN_INCLUDE_DIR}")

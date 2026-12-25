@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// Encoded images (JPEG / PNG / PPM) -> RGB888, PIL-like bicubic resize, and
-// base64 / data-URI decoding for request images.
+// Encoded images (JPEG / PNG / PPM) -> RGB888, a bicubic resize with Pillow's
+// results, and base64 / data-URI decoding for request images. What comes in is
+// not trusted: every size is checked before memory is taken for it.
 #include "rcdl/llm/image.h"
 
 #include <algorithm>
@@ -10,11 +11,14 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
-#include <stdexcept>
 #include <string>
 #include <vector>
 
+#include "rcdl/core/status.h"
+
+#if defined(RCDL_HAVE_ZLIB) && RCDL_HAVE_ZLIB
 #include <zlib.h>
+#endif
 
 #if defined(RCDL_HAVE_MPP) && RCDL_HAVE_MPP
 #include "rcdl/media/jpeg_codec.h"
@@ -24,11 +28,24 @@
 namespace rcdl::llm {
 namespace {
 
-[[noreturn]] void badImage(const std::string& why) { throw std::runtime_error(why); }
+[[noreturn]] void badImage(const std::string& why) { throw Error(-1, "RCDL llm image: " + why); }
 
+/// The largest image read: 64 megapixels, 32768 a side. A PNG of a few hundred kilobytes can
+/// claim gigabytes; every reader's sizes stay within int and its memory within 200 MB.
+constexpr std::uint64_t kMaxPixels = 64u << 20, kMaxSide = 32768;
+
+void checkSize(std::uint64_t w, std::uint64_t h) {
+  if (w == 0 || h == 0) badImage("an image without pixels");
+  if (w > kMaxSide || h > kMaxSide || w * h > kMaxPixels)
+    badImage("an image of " + std::to_string(w) + " x " + std::to_string(h) + " (at most 64 megapixels, 32768 a side)");
+}
+
+#if defined(RCDL_HAVE_ZLIB) && RCDL_HAVE_ZLIB
 std::uint32_t be32(const std::uint8_t* p) {
   return (std::uint32_t(p[0]) << 24) | (std::uint32_t(p[1]) << 16) | (std::uint32_t(p[2]) << 8) | std::uint32_t(p[3]);
 }
+
+#endif
 
 // ── PPM P6 ──────────────────────────────────────────────────────────────────────────────
 
@@ -47,10 +64,17 @@ RgbImage decodePpm(const std::uint8_t* data, std::size_t size) {
     while (p < size && data[p] != ' ' && data[p] != '\t' && data[p] != '\n' && data[p] != '\r') ++p;
     return std::string(reinterpret_cast<const char*>(data + s), p - s);
   };
-  const long w = std::atol(token().c_str()), h = std::atol(token().c_str()), maxv = std::atol(token().c_str());
+  auto number = [&]() -> std::uint64_t {
+    const std::string t = token();
+    if (t.empty() || t.size() > 9 || t.find_first_not_of("0123456789") != std::string::npos)
+      badImage("cannot read PPM image (bad header)");
+    return std::strtoull(t.c_str(), nullptr, 10);
+  };
+  const std::uint64_t w = number(), h = number(), maxv = number();
   if (p < size) ++p;  // the single whitespace after maxval
-  if (w <= 0 || h <= 0 || maxv != 255 || uint64_t(w) * uint64_t(h) * 3 > size - p)
-    badImage("cannot read PPM image");
+  if (maxv != 255) badImage("cannot read PPM image (only 8-bit samples are supported)");
+  checkSize(w, h);
+  if (w * h * 3 > size - p) badImage("cannot read PPM image (truncated)");
   RgbImage img;
   img.width = int(w);
   img.height = int(h);
@@ -59,6 +83,8 @@ RgbImage decodePpm(const std::uint8_t* data, std::size_t size) {
 }
 
 // ── PNG (8-bit, non-interlaced) ─────────────────────────────────────────────────────────
+
+#if defined(RCDL_HAVE_ZLIB) && RCDL_HAVE_ZLIB
 
 RgbImage decodePng(const std::uint8_t* data, std::size_t size) {
   std::uint32_t width = 0, height = 0;
@@ -88,7 +114,8 @@ RgbImage decodePng(const std::uint8_t* data, std::size_t size) {
     }
     p += 12 + std::size_t(len);
   }
-  if (!have_header || width == 0 || height == 0 || idat.empty()) badImage("cannot read PNG image (no header or data)");
+  if (!have_header || idat.empty()) badImage("cannot read PNG image (no header or data)");
+  checkSize(width, height);
   if (interlace != 0) badImage("cannot read PNG image (interlaced PNG is not supported)");
   int channels = 0;
   switch (color_type) {
@@ -110,7 +137,8 @@ RgbImage decodePng(const std::uint8_t* data, std::size_t size) {
   const std::uint64_t stride64 =
       (std::uint64_t(width) * std::uint64_t(channels) * std::uint64_t(bit_depth) + 7) / 8;
   const std::uint64_t need64 = std::uint64_t(height) * (1 + stride64);
-  if (stride64 > (1u << 30) || need64 > (1ull << 32)) badImage("cannot read PNG image (too large)");
+  // (deflate makes at most 1032 bytes of one: data too short for its picture takes no memory)
+  if (need64 / 1032 > idat.size()) badImage("cannot read PNG image (truncated image data)");
   const std::size_t stride = std::size_t(stride64), need = std::size_t(need64);
   const std::size_t bpp = std::max<std::size_t>(1, std::size_t(channels) * std::size_t(bit_depth) / 8);
 
@@ -186,6 +214,8 @@ RgbImage decodePng(const std::uint8_t* data, std::size_t size) {
   return img;
 }
 
+#endif
+
 // ── JPEG (MPP) ──────────────────────────────────────────────────────────────────────────
 
 #if defined(RCDL_HAVE_MPP) && RCDL_HAVE_MPP
@@ -234,8 +264,13 @@ RgbImage decodeImage(const std::uint8_t* data, std::size_t size) {
   if (data == nullptr || size == 0) badImage("an empty image");
   if (size >= 2 && data[0] == 'P' && data[1] == '6') return decodePpm(data, size);
   if (size >= 8 && data[0] == 0x89 && data[1] == 'P' && data[2] == 'N' && data[3] == 'G' && data[4] == 0x0D &&
-      data[5] == 0x0A && data[6] == 0x1A && data[7] == 0x0A)
+      data[5] == 0x0A && data[6] == 0x1A && data[7] == 0x0A) {
+#if defined(RCDL_HAVE_ZLIB) && RCDL_HAVE_ZLIB
     return decodePng(data, size);
+#else
+    badImage("this build of RCDL reads no PNG (it was made without zlib)");
+#endif
+  }
 #if defined(RCDL_HAVE_MPP) && RCDL_HAVE_MPP
   if (size >= 2 && data[0] == 0xFF && data[1] == 0xD8) return decodeJpeg(data, size);
 #endif
@@ -249,8 +284,14 @@ RgbImage loadImage(const std::string& path) {
   return decodeImage(data.data(), data.size());
 }
 
-// PIL's Image.BICUBIC (a = -0.5, support 2.0, antialiased when downscaling, fixed point 22 bits).
+// Pillow's Image.resize with BICUBIC (a = -0.5, support 2.0, antialiased when downscaling, fixed
+// point 22 bits), after its src/libImaging/Resample.c: the language models saw pictures it made.
+// The width first, as Pillow did in every case before version 13.
+// Pillow is under the MIT-CMU (HPND) license: see NOTICE.
 RgbImage resizeBicubic(const RgbImage& src, int out_h, int out_w) {
+  if (src.width <= 0 || src.height <= 0 || src.rgb.size() != std::size_t(src.width) * std::size_t(src.height) * 3)
+    badImage("resize: the image's size and its pixels do not agree");
+  checkSize(std::uint64_t(std::max(out_w, 0)), std::uint64_t(std::max(out_h, 0)));
   if (src.height == out_h && src.width == out_w) return src;
   struct Coeff {
     int start;
@@ -261,7 +302,7 @@ RgbImage resizeBicubic(const RgbImage& src, int out_h, int out_w) {
     cs.resize(size_t(out_size));
     const double scale = double(in_size) / out_size;
     const double filterscale = std::max(scale, 1.0);
-    const double support = 2.0 * filterscale;
+    const double support = 2.0 * filterscale, ss = 1.0 / filterscale;
     auto bicubic = [](double x) {
       const double a = -0.5;
       x = std::fabs(x);
@@ -278,17 +319,16 @@ RgbImage resizeBicubic(const RgbImage& src, int out_h, int out_w) {
       std::vector<double> w(size_t(xmax - xmin));
       double ww = 0.0;
       for (int x = xmin; x < xmax; ++x) {
-        w[size_t(x - xmin)] = bicubic((x - center + 0.5) / filterscale);
+        w[size_t(x - xmin)] = bicubic((x - center + 0.5) * ss);
         ww += w[size_t(x - xmin)];
       }
-      struct C { int start; std::vector<long long> k; } c;
-      c.start = xmin;
+      Coeff c{xmin, {}};
       c.k.resize(w.size());
       for (size_t i = 0; i < w.size(); ++i) {
         const double v = ww != 0.0 ? w[i] / ww * (1 << 22) : 0.0;
         c.k[i] = v >= 0.0 ? (long long)(v + 0.5) : -(long long)(-v + 0.5);
       }
-      cs[size_t(xx)] = Coeff{c.start, std::move(c.k)};
+      cs[size_t(xx)] = std::move(c);
     }
     return cs;
   };
@@ -363,7 +403,7 @@ std::vector<std::uint8_t> decodeBase64(const std::string& text) {
       if (semi == std::string::npos) break;
       p = semi + 1;
     }
-    bool ok = parts.size() >= 2 && ieqPrefix(parts.back(), "base64");
+    bool ok = parts.size() >= 2 && parts.back().size() == 6 && ieqPrefix(parts.back(), "base64");
     const std::string& mime = parts[0];
     if (!mime.empty()) {
       if (!ieqPrefix(mime, "image/") || !headerParamOk(mime.substr(6))) ok = false;

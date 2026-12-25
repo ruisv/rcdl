@@ -1,8 +1,8 @@
 // Test driver for rcdl::llm's image helpers (src/llm/image.cc), used by
 // tests/test_llm_image.py. Pure logic (no NPU), builds anywhere with zlib:
 //
-//   c++ -std=c++17 -O2 -I include -I src/llm src/llm/image.cc \
-//       tests/native/image_driver.cc -lz -o image_driver
+//   c++ -std=c++17 -O2 -I include -I src/llm src/llm/image.cc src/core/status.cc \
+//       -DRCDL_HAVE_ZLIB=1 tests/native/image_driver.cc -lz -o image_driver
 //
 // commands:
 //   b64 FILE          read the text in FILE (data URI or base64) -> "OK <hex>" or "ERR <msg>"
