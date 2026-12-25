@@ -356,7 +356,8 @@ int boxes(int rounds, const Tasks& tasks) {
   Image from = Image::alloc(1280, 720, PixelFormat::BGR888), src = Image::alloc(1280, 720, PixelFormat::BGR888);
   for (const Task& t : tasks.list) {
     const std::string one_name = t.name + ", one", many_name = t.name + ", many";
-    Count one{one_name.c_str()}, many{many_name.c_str()};
+    const std::string own_name = t.name + ", own sync";
+    Count one{one_name.c_str()}, many{many_name.c_str()}, own{own_name.c_str()};
     long most = 0, single = 0;
     for (int r = 0; r < std::max(4, rounds / t.every); ++r) {
       const Held held(src, r % 4 >= 2);
@@ -373,6 +374,15 @@ int boxes(int rounds, const Tasks& tasks) {
       const std::vector<float> got = t.run(src.view(), r % kBoxes);
       single = std::max(single, g_syncs);
       one.add(bytesOf(got), bytesOf(t.run(plain, r % kBoxes)));
+      // A caller that synchronises by itself as well, and writes half of the picture before the call.
+      written(41000u + 4u * std::uint32_t(r));
+      src.syncStart(true, true);
+      const std::size_t half = src.bytes() / 2;
+      noise(plain.bytePtr() + half, half, std::uint32_t(r));
+      std::memcpy(src.view().bytePtr() + half, plain.bytePtr() + half, half);
+      own.add(bytesOf(t.run(src.view(), r % kBoxes)), bytesOf(t.run(plain, r % kBoxes)));
+      src.syncEnd(true, true);
+      own.add(inMemory(src.deviceView()), packed(plain));
       written(40002u + 4u * std::uint32_t(r));
       g_syncs = 0;
       std::vector<std::vector<float>> all;
@@ -386,9 +396,41 @@ int boxes(int rounds, const Tasks& tasks) {
     }
     // Three calls make one: what the CPU wrote goes out, the cache is dropped, the end.
     std::printf("%-22s synchronisation calls: one box %ld, %d boxes %ld\n", t.name.c_str(), single, kBoxes, most);
-    wrong += one.print() + many.print() + (most == 3 && single == 3 ? 0 : 1);
+    wrong += one.print() + many.print() + own.print() + (most == 3 && single == 3 ? 0 : 1);
   }
   return wrong;
+}
+
+/// What TrackingPipeline does with its detections: under one CpuReads, crops RGA makes and crops it
+/// refuses take turns on the same picture. Against the same calls one by one on a clean copy.
+int mixed(int rounds, const char* model) {
+  Count c{"RGA and CPU crops mixed"};
+  rcdl::Engine engine(model);
+  rcdl::ImageEmbedder emb(engine);
+  Image from = Image::alloc(1280, 720, PixelFormat::BGR888), src = Image::alloc(1280, 720, PixelFormat::BGR888);
+  int by_rga = 0, by_cpu = 0;
+  for (int r = 0; r < std::max(4, rounds / 10); ++r) {
+    const Held held(src, r % 4 >= 2);
+    fill(from, 60000u + std::uint32_t(r));
+    Image clean = Image::alloc(1280, 720, PixelFormat::BGR888);
+    rcdl::cvtColor(clean.deviceView(), from.deviceView(), PreprocBackend::Rga);
+    fill(src, std::uint32_t(r));  // (the old picture stays in the cache)
+    rcdl::cvtColor(src.deviceView(), from.deviceView(), PreprocBackend::Rga);
+    const auto run = [&](const ImageView& v, int b) {
+      const float x = 30.0f + 140.0f * float(b), y = 40.0f + 30.0f * float(b);
+      std::vector<float> f = b % 2 ? emb.embed(v, x, y, x + 24, y + 40) : emb.embed(v, x, y, x + 220, y + 400);
+      ++(emb.lastBackend() == PreprocBackend::Rga ? by_rga : by_cpu);
+      return bytesOf(f);
+    };
+    std::vector<std::vector<std::uint8_t>> got;
+    {
+      const rcdl::CpuReads once(src.view());
+      for (int b = 0; b < 6; ++b) got.push_back(run(src.view(), b));
+    }
+    for (int b = 0; b < 6; ++b) c.add(got[std::size_t(b)], run(clean.view(), b));
+  }
+  std::printf("%-22s RGA %d, CPU %d\n", "crops made by", by_rga, by_cpu);
+  return c.print() + (by_rga > 0 && by_cpu > 0 ? 0 : 1);
 }
 
 /// The decoder's buffers go round; each is mapped once here and read after every frame, so its
@@ -505,6 +547,7 @@ int main(int argc, char** argv) {
     wrong += source(rounds);
     const Tasks tasks(argc > 2 && argv[2][0] != '\0' ? argv[2] : nullptr, argv + 4, argc - 4);
     wrong += boxes(rounds, tasks);
+    if (argc > 2 && argv[2][0] != '\0') wrong += mixed(rounds, argv[2]);
     if (argc > 3 && argv[3][0] != '\0') wrong += decoded(rounds, argv[3]);
     cost(tasks);
   } catch (const std::exception& e) {
