@@ -2051,7 +2051,8 @@ def unroll_batch(g):
             # two tensors whose first axis is the batch in both (NeuFlow's
             # cross-attention of its two frames: each element times its own)
             ss = [g.shape.get(i) for i in n.inputs]
-            const_w = len(n.inputs) == 2 and n.inputs[1] in g.consts and np.ndim(g.consts[n.inputs[1]]) == 2
+            const_w = len(n.inputs) == 2 and n.inputs[1] in g.consts and np.ndim(g.consts[n.inputs[1]]) == 2 and \
+                len(ss[0] or []) >= 2  # (a vector's one axis is what the product sums over)
             both = len(n.inputs) == 2 and not any(i in g.consts for i in n.inputs) and all(ss) and \
                 len(ss[0]) == len(ss[1]) == r and r >= 3 and batch_of(n.inputs[1]) == B
             if not (const_w or both):

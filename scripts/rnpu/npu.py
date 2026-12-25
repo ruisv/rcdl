@@ -942,7 +942,7 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
         # the CPU in float32 (PP-OCRv4's recognizer reaches -95272 in its neck).
         if big and any(t in big for t in list(n.inputs) + list(n.outputs) if t):
             continue
-        if n.op == "Conv" and len(g.shape[n.inputs[0]]) in (3, 4) and g.is_const(n.inputs[1]) and \
+        if n.op == "Conv" and len(g.shape[n.inputs[0]]) in (3, 4) and chw(g.shape[n.inputs[0]]) and g.is_const(n.inputs[1]) and \
                 (len(n.inputs) < 3 or not n.inputs[2] or g.is_const(n.inputs[2])):
             w = g.consts[n.inputs[1]]
             one_d = np.ndim(w) == 3  # Conv1d: a 1 x k kernel over a row
