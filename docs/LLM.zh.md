@@ -696,6 +696,8 @@ rcdl-cli -m startlux-decision-v1.1-0.8b-instant-w8 --decide request-with-images.
   `num_loops = 2` 次，每轮之间做最终 RMSNorm。转换后的 `model.json` 记录 `"layers": 22,
   "loops": 2`；引擎共享物理层权重，为每个逻辑层保留独立的 KV cache（共 44 份），并在两轮之间
   应用最终 norm。模板带有默认的南北阁 system prompt 和始终出现的 `<think>` 块。
+  这个模型我们不提供转换好的目录，需要自己转换：我们的 W8 版本没有达到精度要求（下一个 token
+  与 fp32 模型相同的比例为 94.5%，要求 95.8%）。
 - **Spark-X2.6-4B**（`Spark2_5ForCausalLM`，方言 `spark`）：512 token 滑动窗口注意力与全注意力
   混合的 dense 模型，按层类型使用不同的 RoPE（全注意力层 25% 部分旋转），每头一个 sigmoid 输出门，
   MLP 使用 GELU。模板用 `<｜start▁of▁sentence｜>` 包裹对话轮次，角色标记为 `<|System|>`、

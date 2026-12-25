@@ -803,6 +803,8 @@ rcdl-cli -m startlux-decision-v1.1-0.8b-instant-w8 --decide request-with-images.
   `model.json` stores `"layers": 22, "loops": 2`; the engine shares the physical layers' weights
   and keeps a KV cache per logical layer (44 caches total), applying the final norm between
   passes. Its template adds a default Nanbeige system prompt and an always-present `<think>` block.
+  We offer no converted folder for it, you convert it yourself: our W8 build missed our accuracy
+  limit (the same next token as the fp32 model in 94.5% of positions, the limit is 95.8%).
 - **Spark-X2.6-4B** (`Spark2_5ForCausalLM`, dialect `spark`): a dense hybrid of 512-token sliding
   window and full attention layers, per-layer-type RoPE (partial 25% on full-attention layers),
   a per-head sigmoid output gate and a GELU MLP. Its template uses `<｜start▁of▁sentence｜>` turns
