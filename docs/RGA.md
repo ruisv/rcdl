@@ -485,7 +485,9 @@ owns that, via `DmaBuf::syncStart()/syncEnd()` or the free functions
 `dmaBufSyncStart(fd, ...)` / `dmaBufSyncEnd(fd, ...)`. The CPU paths do it
 themselves, since with `Auto` a caller cannot know which side runs: they write
 the cache back, drop it, and only then read. While that runs, no other thread
-may write to the same buffer with the CPU. The Engine syncs its inputs and
+may write to the same buffer with the CPU. In C++, hold a `CpuReads` over a loop
+that crops many boxes from one picture: it synchronises once instead of once per
+box ([C++ API](CPP_API.md#cache-discipline-in-one-rule)). The Engine syncs its inputs and
 outputs around a run.
 
 The NPU driver's own buffers (`Engine::inputFd()`, `outputFd()`) accept

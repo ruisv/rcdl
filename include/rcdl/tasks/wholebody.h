@@ -96,7 +96,9 @@ class WholeBodyEstimator {
  public:
   explicit WholeBodyEstimator(Engine& engine, WholeBodyConfig cfg = {});
 
-  /// Crop `box` out of `src`, run, and decode into SOURCE-image pixels.
+  /// Crop `box` out of `src`, run, and decode into SOURCE-image pixels. `src` needs a CPU address.
+  /// With an fd it is synchronised on every call: for the many people of one picture, hold a
+  /// CpuReads (preproc/image.h) over the loop.
   std::vector<Keypoint> estimate(const ImageView& src, float x1, float y1, float x2, float y2);
 
   /// Decode the Engine's current outputs for a crop you set up yourself.

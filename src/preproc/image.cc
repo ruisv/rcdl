@@ -247,4 +247,42 @@ ImageView Image::view() {
   return view_;
 }
 
+namespace {
+thread_local CpuReads* t_reads = nullptr;  // the innermost of this thread
+}  // namespace
+
+CpuReads::CpuReads(const ImageView& src) : fd_(src.no_fd_sync ? -1 : src.fd), outer_(t_reads) { t_reads = this; }
+
+CpuReads::~CpuReads() {
+  // (they are scopes, so this is the innermost one; if not, only it is taken out)
+  for (CpuReads** p = &t_reads; *p != nullptr; p = &(*p)->outer_)
+    if (*p == this) {
+      *p = outer_;
+      break;
+    }
+  if (!open_) return;
+  try {
+    dmaBufSyncEnd(fd_, /*read=*/true, /*write=*/false);
+  } catch (const Error&) {
+  }
+}
+
+bool CpuReads::cover(int fd) noexcept {
+  if (fd < 0) return false;
+  CpuReads* s = nullptr;  // the outermost for this buffer: a caller's loop over tasks that hold one themselves
+  for (CpuReads* p = t_reads; p != nullptr; p = p->outer_)
+    if (p->fd_ == fd) s = p;
+  if (s == nullptr) return false;
+  if (!s->tried_) {
+    s->tried_ = true;
+    try {  // (as detail::CpuView does it: what the CPU wrote goes to memory, then the cache is dropped)
+      dmaBufSyncEnd(fd, /*read=*/false, /*write=*/true);
+      dmaBufSyncStart(fd, /*read=*/true, /*write=*/false);
+      s->open_ = true;
+    } catch (const Error&) {
+    }
+  }
+  return true;
+}
+
 }  // namespace rcdl

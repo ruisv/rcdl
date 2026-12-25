@@ -48,6 +48,9 @@ void reidPreprocess(const uint8_t* bgr, int width, int height, int stride,
 /// RGB888; the channel order is read from `src.format`, so an RGB source is not
 /// swapped twice. The maths is identical to the raw-pointer form.
 ///
+/// A `src` with an fd is synchronised for the CPU on every call. With many boxes of one picture, hold
+/// a CpuReads (preproc/image.h) over the loop.
+///
 /// Throws Error(-1) when `src` has no CPU mapping or is not BGR888 / RGB888
 /// (a planar YUV frame must be converted first — RGA or the media path does
 /// that on the way out of the decoder).

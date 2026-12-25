@@ -286,12 +286,15 @@ def test_the_cpu_and_rga_see_what_the_other_wrote(rga, request):
     """The CPU paints the border next to a picture RGA has just written (the border's own blit is
     made to fail), and the CPU path reads a picture hardware has just written into a buffer whose
     old content is still cached, or one the CPU wrote without ending its access. With --model the
-    border is also checked on the NPU's input, with RCDL_STREAMS the decoder's frames as well."""
+    border is also checked on the NPU's input, with RCDL_STREAMS the decoder's frames as well, and
+    with the models in RCDL_MODELS the tasks that crop faces and bodies with the CPU."""
     exe = pathlib.Path(__file__).resolve().parent.parent / "build" / "rga_cpu_cache"
     if not exe.exists():
         pytest.skip("build/rga_cpu_cache is not built")
     stream = pathlib.Path(os.environ.get("RCDL_STREAMS", "")) / "h264_1080p.h264"
-    args = ["200", request.config.getoption("--model") or ""] + ([str(stream)] if stream.is_file() else [])
+    models = [bm.find_model(f"{n}.rnpu") or "" for n in (
+        "arcface_r50_112_fp16_rk3588", "minifasnet_v2_80_fp16", "minifasnet_v1se_80_fp16", "rtmw_s_133_256x192_fp16_rk3588")]
+    args = ["200", request.config.getoption("--model") or "", str(stream) if stream.is_file() else "", *models]
     p = subprocess.run([str(exe), *args], capture_output=True, text=True, timeout=600)
     print("\n" + p.stdout)
     assert p.returncode == 0, p.stdout + p.stderr

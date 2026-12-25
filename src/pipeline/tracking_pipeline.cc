@@ -30,6 +30,7 @@ void TrackingPipeline::embedDetections(const ImageView& src) {
                "TrackingPipeline: appearance tracking reads crops with the CPU, so the "
                "source frame needs a CPU mapping (map the VideoFrame, or drop the ReID Engine)");
 
+  const CpuReads once(src);  // (crops RGA refuses, small boxes above all, are read by the CPU)
   // Detections arrive score-descending out of NMS, so taking them in order means
   // the max_crops cap drops the least confident rather than an arbitrary subset.
   for (std::size_t i = 0; i < last_dets_.size(); ++i) {

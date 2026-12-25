@@ -301,6 +301,8 @@ class FaceRecognizer {
   /// Warp `src` onto the ArcFace template through the face's five landmarks
   /// (x0,y0..x4,y4 in SOURCE pixels, the order FaceDetection produces), run the
   /// model, and return the embedding. This is the entry point to prefer.
+  /// `src` needs a CPU address. With an fd it is synchronised on every call: for the many
+  /// faces of one picture, hold a CpuReads (preproc/image.h) over the loop.
   std::vector<float> embed(const ImageView& src, const float landmarks[10]);
 
   /// Embed a crop that is ALREADY aligned to the template at the model's input

@@ -14,6 +14,8 @@
 #include "rcdl/tasks/detection.h"
 #include "rcdl/tracks/reid.h"
 
+#include "../preproc/cpu_view.h"
+
 namespace rcdl {
 
 namespace {
@@ -576,6 +578,7 @@ void FaceRecognizer::feed(const ImageView& src, const float m[6]) {
                "FaceRecognizer: the alignment transform is degenerate (are the five landmarks "
                "distinct?)");
 
+  const detail::CpuView cpu(src, /*write=*/false);  // (hardware may have written it)
   const std::uint8_t* base = static_cast<const std::uint8_t*>(src.data);
   const std::size_t stride = src.rowBytes();
 
@@ -706,6 +709,7 @@ std::vector<std::vector<float>> FaceLiveness::probabilities(const ImageView& src
                                                             float y2) {
   std::vector<std::vector<float>> out;
   float m[6];
+  const CpuReads once(src);  // (two models, two crops)
   cropResizeTransform(livenessCropBox(src.width, src.height, x1, y1, x2, y2, cfg_.scale_a), a_.inputWidth(),
                       a_.inputHeight(), m);
   out.push_back(a_.runTransform(src, m));

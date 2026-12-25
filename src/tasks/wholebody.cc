@@ -8,6 +8,8 @@
 #include "rcdl/backend/output_reader.h"
 #include "rcdl/core/status.h"
 
+#include "../preproc/cpu_view.h"
+
 namespace rcdl {
 
 namespace {
@@ -180,6 +182,7 @@ std::vector<Keypoint> WholeBodyEstimator::estimate(const ImageView& src, float x
   // hardware letterbox cannot express (it centres a whole image), so the resample
   // is done here. It is 192x256 samples — irrelevant next to the inference.
   input_.resize(static_cast<std::size_t>(in_w_) * in_h_ * 3);
+  const detail::CpuView cpu(src, /*write=*/false);  // (hardware may have written it)
   const std::uint8_t* base = static_cast<const std::uint8_t*>(src.data);
   const std::size_t stride = src.rowBytes();
   const float sx = last_crop_.w / static_cast<float>(in_w_);

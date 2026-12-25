@@ -24,12 +24,14 @@ namespace rcdl::detail {
 /// written. The caller may have written the picture with the CPU as well and not ended that, so
 /// what is in the cache goes to memory first and only then is the cache dropped. Host memory
 /// (no fd) is left alone, and so is a buffer whose fd cannot be synchronised
-/// (ImageView::no_fd_sync).
+/// (ImageView::no_fd_sync). A caller with many reads of one picture holds a CpuReads: one
+/// synchronisation for all of them.
 class CpuView {
  public:
   CpuView(const ImageView& v, bool write) : view_(v), write_(write) {
     if (v.fd < 0 || (v.data != nullptr && v.no_fd_sync)) return;
     if (v.data != nullptr) {
+      if (!write && CpuReads::cover(v.fd)) return;
       try {  // (the address is good without it: an fd that knows no sync is no reason to fail)
         dmaBufSyncEnd(v.fd, /*read=*/false, /*write=*/true);
         dmaBufSyncStart(v.fd, /*read=*/true, write);

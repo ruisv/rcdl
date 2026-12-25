@@ -177,4 +177,33 @@ class Image {
   ImageView view_;
 };
 
+/// One cache synchronisation for many reads of the same picture.
+///
+/// Whatever reads a dma-buf with the CPU here (reidPreprocess(), FaceRecognizer, FaceLiveness,
+/// WholeBodyEstimator, a crop RGA refuses) synchronises the cache by itself, and the kernel can do that for the whole buffer only. For the many boxes of
+/// one picture, hold one of these over the loop:
+///
+///     rcdl::CpuReads once(frame);
+///     for (const auto& b : boxes) rcdl::reidPreprocess(frame, b.x1, b.y1, b.x2, b.y2, ...);
+///
+/// The first such read in it synchronises, the others of this thread do not, and without any it
+/// costs nothing. While it lives, nothing may write to the picture: no hardware, no other thread.
+/// Destroy it in the thread that made it, and `src`'s buffer must outlive it. Host memory (no fd):
+/// does nothing. TrackingPipeline has its own.
+class CpuReads {
+ public:
+  explicit CpuReads(const ImageView& src);
+  ~CpuReads();
+  CpuReads(const CpuReads&) = delete;
+  CpuReads& operator=(const CpuReads&) = delete;
+
+  /// For the CPU paths: whether this thread holds one for `fd`; if so its buffer is right for reading now.
+  static bool cover(int fd) noexcept;
+
+ private:
+  int fd_;
+  bool tried_ = false, open_ = false;
+  CpuReads* outer_;
+};
+
 }  // namespace rcdl

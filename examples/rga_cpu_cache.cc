@@ -1,6 +1,7 @@
 // The CPU and RGA one after the other on the same dma-buf: does each see what the other wrote?
 //
-//   ./rga_cpu_cache [rounds] [model] [stream.h264]      exit 0: every picture right
+//   ./rga_cpu_cache [rounds] [model] [stream.h264] [face] [liveness a] [liveness b] [whole body]
+//   exit 0: every picture right; "" leaves an argument out
 //
 // seam   The grey border of a letterbox is a blit of its own. Here that blit is made to fail, so
 //        the CPU paints the border next to the picture RGA has just written, in cache lines the
@@ -10,6 +11,8 @@
 //        old content is still in the CPU's cache, then read by the CPU path.
 // dirty  A picture the CPU wrote without ending its access, read by the CPU path: nothing is lost.
 // result A picture the CPU path wrote, read by RGA.
+// boxes  The tasks that crop with the CPU (ReID, faces, whole bodies) on a picture RGA wrote: one box,
+//        and several under one CpuReads, which make one synchronisation.
 // kept   The same picture read back by the CPU between syncStart() and syncEnd(), before and after
 //        RGA has imported and released the buffer: both can drop what is only in the cache.
 //
@@ -18,19 +21,24 @@
 
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <chrono>
+#include <cstdarg>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <memory>
 #include <string>
 #include <vector>
 
 #include <dlfcn.h>
+#include <linux/dma-buf.h>
 #include <rga/im2d.hpp>
 
 #include "rcdl/npu/device.h"
@@ -39,7 +47,19 @@
 namespace {
 bool g_fail_grey = false;
 long g_failed = 0;
+int g_sync_fd = -1;  // count the synchronisations of this buffer
+long g_syncs = 0;
 }  // namespace
+
+// Takes the place of libc's function for this program and for librcdl.
+extern "C" int ioctl(int fd, unsigned long request, ...) noexcept {
+  std::va_list ap;
+  va_start(ap, request);
+  void* arg = va_arg(ap, void*);
+  va_end(ap);
+  if (fd == g_sync_fd && request == DMA_BUF_IOCTL_SYNC) ++g_syncs;
+  return static_cast<int>(::syscall(SYS_ioctl, fd, request, arg));
+}
 
 // Takes the place of librga's function for this program and for librcdl.
 IM_API IM_STATUS improcess(rga_buffer_t src, rga_buffer_t dst, rga_buffer_t pat, im_rect srect, im_rect drect,
@@ -253,6 +273,124 @@ int source(int rounds) {
   return hw.print() + dirty.print() + kept.print() + res.print() + after.print();
 }
 
+/// A task that crops boxes with the CPU: its result for box `b` of a picture, as floats.
+struct Task {
+  std::string name;
+  int every;  // of how many rounds one is run
+  std::function<std::vector<float>(const ImageView&, int)> run;
+};
+
+/// The engines behind the tasks: "" leaves one out.
+class Tasks {
+ public:
+  Tasks(const char* classifier, char** more, int n) {
+    list.push_back({"reidPreprocess", 1, [](const ImageView& v, int b) {
+                      std::vector<float> f;
+                      const auto [x, y] = at(v, b);
+                      rcdl::reidPreprocess(v, x, y, x + 120, y + 240, 128, 256, rcdl::ReidConfig(), f);
+                      return f;
+                    }});
+    if (classifier != nullptr) {  // (any model of one output; the boxes are narrower than RGA takes)
+      embedder_ = std::make_unique<rcdl::ImageEmbedder>(engine(classifier));
+      list.push_back({"ImageEmbedder", 5, [this](const ImageView& v, int b) {
+                        const auto [x, y] = at(v, b);
+                        return embedder_->embed(v, x, y, x + 24, y + 40);
+                      }});
+    }
+    const auto given = [&](int i) { return i < n && more[i][0] != '\0'; };
+    if (given(0)) {
+      face_ = std::make_unique<rcdl::FaceRecognizer>(engine(more[0]));
+      list.push_back({"FaceRecognizer", 10, [this](const ImageView& v, int b) {
+                        const auto [x, y] = at(v, b);
+                        const float five[10] = {x + 35, y + 50, x + 85, y + 52, x + 60, y + 80, x + 40, y + 105, x + 82, y + 107};
+                        return face_->embed(v, five);
+                      }});
+    }
+    if (given(1) && given(2)) {
+      rcdl::Engine& first = engine(more[1]);
+      live_ = std::make_unique<rcdl::FaceLiveness>(first, &engine(more[2]));
+      list.push_back({"FaceLiveness", 10, [this](const ImageView& v, int b) {
+                        const auto [x, y] = at(v, b);
+                        std::vector<float> all;
+                        for (const auto& p : live_->probabilities(v, x, y, x + 90, y + 110)) all.insert(all.end(), p.begin(), p.end());
+                        return all;
+                      }});
+    }
+    if (given(3)) {
+      body_ = std::make_unique<rcdl::WholeBodyEstimator>(engine(more[3]));
+      list.push_back({"WholeBodyEstimator", 10, [this](const ImageView& v, int b) {
+                        const auto [x, y] = at(v, b);
+                        std::vector<float> all;
+                        for (const rcdl::Keypoint& k : body_->estimate(v, x, y, x + 120, y + 240)) all.insert(all.end(), {k.x, k.y, k.score});
+                        return all;
+                      }});
+    }
+  }
+  std::vector<Task> list;
+
+ private:
+  static std::pair<float, float> at(const ImageView& v, int b) {
+    return {float(40 + b * 150 % (v.width - 200)), float(20 + b * 60 % (v.height - 300))};
+  }
+  rcdl::Engine& engine(const char* path) {
+    engines_.push_back(std::make_unique<rcdl::Engine>(path));
+    return *engines_.back();
+  }
+  std::vector<std::unique_ptr<rcdl::Engine>> engines_;
+  std::unique_ptr<rcdl::ImageEmbedder> embedder_;
+  std::unique_ptr<rcdl::FaceRecognizer> face_;
+  std::unique_ptr<rcdl::FaceLiveness> live_;
+  std::unique_ptr<rcdl::WholeBodyEstimator> body_;
+};
+
+std::vector<std::uint8_t> bytesOf(const std::vector<float>& f) {
+  const auto* p = reinterpret_cast<const std::uint8_t*>(f.data());
+  return std::vector<std::uint8_t>(p, p + f.size() * sizeof(float));
+}
+
+/// Crops of one picture that RGA wrote, against the same picture in plain memory: one box alone, and
+/// several under one CpuReads.
+int boxes(int rounds, const Tasks& tasks) {
+  int wrong = 0;
+  constexpr int kBoxes = 4;
+  Image from = Image::alloc(1280, 720, PixelFormat::BGR888), src = Image::alloc(1280, 720, PixelFormat::BGR888);
+  for (const Task& t : tasks.list) {
+    const std::string one_name = t.name + ", one", many_name = t.name + ", many";
+    Count one{one_name.c_str()}, many{many_name.c_str()};
+    long most = 0, single = 0;
+    for (int r = 0; r < std::max(4, rounds / t.every); ++r) {
+      const Held held(src, r % 4 >= 2);
+      ImageView plain = from.view();
+      plain.fd = -1;
+      const auto written = [&](std::uint32_t seed) {  // `from` anew, and RGA's copy of it in `src`
+        fill(from, seed);
+        fill(src, seed + 1u);  // (the old picture stays in the cache)
+        rcdl::cvtColor(src.deviceView(), from.deviceView(), PreprocBackend::Rga);
+      };
+      written(40000u + 4u * std::uint32_t(r));
+      g_sync_fd = src.fd();
+      g_syncs = 0;
+      const std::vector<float> got = t.run(src.view(), r % kBoxes);
+      single = std::max(single, g_syncs);
+      one.add(bytesOf(got), bytesOf(t.run(plain, r % kBoxes)));
+      written(40002u + 4u * std::uint32_t(r));
+      g_syncs = 0;
+      std::vector<std::vector<float>> all;
+      {
+        const rcdl::CpuReads once(src.view());
+        for (int b = 0; b < kBoxes; ++b) all.push_back(t.run(src.view(), b));
+      }
+      most = std::max(most, g_syncs);
+      g_sync_fd = -1;
+      for (int b = 0; b < kBoxes; ++b) many.add(bytesOf(all[std::size_t(b)]), bytesOf(t.run(plain, b)));
+    }
+    // Three calls make one: what the CPU wrote goes out, the cache is dropped, the end.
+    std::printf("%-22s synchronisation calls: one box %ld, %d boxes %ld\n", t.name.c_str(), single, kBoxes, most);
+    wrong += one.print() + many.print() + (most == 3 && single == 3 ? 0 : 1);
+  }
+  return wrong;
+}
+
 /// The decoder's buffers go round; each is mapped once here and read after every frame, so its
 /// last picture is in the cache when the next one is written.
 int decoded(int rounds, const char* path) {
@@ -307,7 +445,7 @@ int decoded(int rounds, const char* path) {
 }
 
 /// What the synchronisation costs: the CPU path from a dma-buf and from the same bytes as plain memory.
-void cost() {
+void cost(const Tasks& tasks) {
   for (const auto& [w, h] : {std::pair{1920, 1080}, std::pair{3840, 2160}}) {
     Image src = Image::alloc(w, h, PixelFormat::NV12);
     fill(src, 7);
@@ -324,6 +462,32 @@ void cost() {
       }
     std::printf("cost %dx%d NV12        plain memory %.2f ms, dma-buf %.2f ms\n", w, h, ms[0], ms[1]);
   }
+  // Crops from a 1080p picture that a device has mapped, inference included.
+  Image src = Image::alloc(1920, 1080, PixelFormat::BGR888);
+  fill(src, 7);
+  const Held held(src, true);
+  for (const Task& t : tasks.list)
+    for (const int n : {1, 10, 30}) {
+      if (n == 30 && t.every > 1) continue;  // (with a model it takes long, and 10 say the same)
+      std::vector<double> ms[3];
+      const int rounds = std::max(15, 60 / t.every);
+      for (int r = 0; r < rounds; ++r)
+        for (int k = 0; k < 3; ++k) {
+          ImageView v = src.view();
+          if (k == 0) v.fd = -1;
+          const auto start = std::chrono::steady_clock::now();
+          {
+            std::unique_ptr<rcdl::CpuReads> once;
+            if (k == 2) once = std::make_unique<rcdl::CpuReads>(v);
+            for (int b = 0; b < n; ++b) t.run(v, b);
+          }
+          ms[k].push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+        }
+      for (auto& m : ms) std::sort(m.begin(), m.end());
+      const double none = ms[0][std::size_t(rounds / 2)], each = ms[1][std::size_t(rounds / 2)], all = ms[2][std::size_t(rounds / 2)];
+      std::printf("cost %-18s %2d boxes  no sync %.2f ms, one for each box %.2f ms (%+.1f %%), one for all %.2f ms (%+.1f %%)\n",
+                  t.name.c_str(), n, none, each, 100 * (each / none - 1), all, 100 * (all / none - 1));
+    }
 }
 
 }  // namespace
@@ -339,8 +503,10 @@ int main(int argc, char** argv) {
       wrong += firstPicture(std::max(1, rounds / 20), argv[2]);
     }
     wrong += source(rounds);
-    if (argc > 3) wrong += decoded(rounds, argv[3]);
-    cost();
+    const Tasks tasks(argc > 2 && argv[2][0] != '\0' ? argv[2] : nullptr, argv + 4, argc - 4);
+    wrong += boxes(rounds, tasks);
+    if (argc > 3 && argv[3][0] != '\0') wrong += decoded(rounds, argv[3]);
+    cost(tasks);
   } catch (const std::exception& e) {
     std::printf("%s\n", e.what());
     return 1;

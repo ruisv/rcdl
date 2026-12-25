@@ -57,7 +57,7 @@ aligned up, and `strideAlign()` aligns what RCDL allocates — assuming
 | `backend/engine.h` | `Engine`, `EngineOptions`, `NpuCore`, `npuCoreCount()` |
 | `backend/engine_pool.h` | `EnginePool`, `EnginePool::Lease` |
 | `backend/output_reader.h` | `outputAsFloat`, `dequantizeToFloat`, `sigmoid`, `quantParams` |
-| `preproc/image.h` | `PixelFormat`, `ImageView`, `Image`, `engineInputView`, `strideAlign` |
+| `preproc/image.h` | `PixelFormat`, `ImageView`, `Image`, `CpuReads`, `engineInputView`, `strideAlign` |
 | `preproc/geometry.h` | `LetterboxInfo`, `computeLetterbox`, `YuvRange`, `YuvMatrix`, `YuvColorSpace` |
 | `preproc/letterbox.h` | `letterbox` / `resize` / `cvtColor` + `PreprocBackend` |
 | `preproc/rga.h`, `preproc/letterbox_cpu.h` | the two backends, if you want one specifically; `rgaDrawRects()` is the box overlay (CPU by default, RGA2 on a dma32 frame) |
@@ -364,6 +364,33 @@ shows now and then, when the thread has moved to another CPU cluster.
 
 The Engine does this for its own inputs and outputs. The CPU paths of the preproc
 functions do it for the views they are given; the RGA paths leave the cache alone.
+The tasks that crop with the CPU do it as well: `reidPreprocess()`, `FaceRecognizer`,
+`FaceLiveness`, `WholeBodyEstimator`, and `Classifier` and `ImageEmbedder` where RGA
+cannot make the crop.
+
+The kernel synchronises a whole buffer, however small the box. For many boxes of one
+picture, hold a `CpuReads` over the loop, and it happens once:
+
+```cpp
+const rcdl::ImageView v = frame.view();  // an rcdl::Image that RGA has just written
+{
+  const rcdl::CpuReads once(v);
+  for (const rcdl::FaceDetection& f : faces) {
+    float five[10];
+    for (int i = 0; i < 5; ++i) five[2 * i] = f.landmarks[i].first, five[2 * i + 1] = f.landmarks[i].second;
+    embeddings.push_back(recognizer.embed(v, five));
+  }
+}
+```
+
+It works for the calls of its own thread. While it lives, nothing may write to the
+picture. `TrackingPipeline` does this by itself, and pictures in plain memory need
+none of it.
+
+Up to version 0.12.1, `reidPreprocess()`, `FaceRecognizer`, `FaceLiveness` and
+`WholeBodyEstimator` did not synchronise. A `syncStart(true, false)` / `syncEnd(true, false)`
+of your own around these calls is no longer needed. It does no harm, but the cache is
+then synchronised twice.
 
 ---
 
