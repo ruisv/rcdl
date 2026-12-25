@@ -49,25 +49,30 @@ void TrackingPipeline::embedDetections(const ImageView& src) {
   }
 }
 
-std::vector<Track> TrackingPipeline::process(const ImageView& src) {
+std::vector<Track> TrackingPipeline::run(const ImageView& src, const std::int64_t* time_us) {
   last_dets_ = det_.process(src);
   if (reid_ == nullptr) {
     last_embed_count_ = 0;
-    return tracker_.update(last_dets_);
+    return time_us ? tracker_.updateAt(*time_us, last_dets_) : tracker_.update(last_dets_);
   }
   embedDetections(src);
-  return tracker_.update(last_dets_, embeddings_);
+  return time_us ? tracker_.updateAt(*time_us, last_dets_, embeddings_) : tracker_.update(last_dets_, embeddings_);
 }
+
+std::vector<Track> TrackingPipeline::process(const ImageView& src) { return run(src, nullptr); }
+std::vector<Track> TrackingPipeline::process(VideoFrame& frame) { return run(frame, nullptr); }
+std::vector<Track> TrackingPipeline::processAt(std::int64_t time_us, const ImageView& src) { return run(src, &time_us); }
+std::vector<Track> TrackingPipeline::processAt(std::int64_t time_us, VideoFrame& frame) { return run(frame, &time_us); }
 
 std::vector<Track> TrackingPipeline::process(const std::uint8_t* bgr, int width, int height) {
   return process(hostView(const_cast<std::uint8_t*>(bgr), width, height, PixelFormat::BGR888));
 }
 
-std::vector<Track> TrackingPipeline::process(VideoFrame& frame) {
+std::vector<Track> TrackingPipeline::run(VideoFrame& frame, const std::int64_t* time_us) {
   if (reid_ == nullptr) {
     // Pure hardware path: RGA reads the VPU's buffer by fd and the CPU never
     // touches the frame, so no mapping and no cache maintenance.
-    return process(frame.view());
+    return run(frame.view(), time_us);
   }
   // Appearance tracking has to read pixels, so open a CPU window over the frame
   // for the duration — the VPU wrote it through an IOMMU without touching the
@@ -75,7 +80,7 @@ std::vector<Track> TrackingPipeline::process(VideoFrame& frame) {
   frame.beginCpuRead();
   std::vector<Track> tracks;
   try {
-    tracks = process(frame.view());
+    tracks = run(frame.view(), time_us);
   } catch (...) {
     frame.endCpuRead();
     throw;

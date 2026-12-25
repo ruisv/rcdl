@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
 #include <limits>
 #include <memory>
 #include <vector>
@@ -136,6 +137,38 @@ class KalmanFilter {
 
     cov = matmul(matmul(motion_, cov), motion_t_);
     for (int i = 0; i < 8; ++i) at(cov, i, i) += std[i] * std[i];
+  }
+
+  // The same for part of a frame, or a little more than one. The noise is what whole steps add up
+  // to, written for any dt: after n of them the position's variance has grown by
+  // n*qp + qv*(0 + 1 + 4 + ... + (n-1)^2), the velocity's by n*qv, and so on.
+  void predictPart(Vec8& mean, Mat8& cov, double dt) const {
+    const double h = mean[3];
+    const std::array<double, 4> sp = {kStdPos * h, kStdPos * h, 1e-2, kStdPos * h};
+    const std::array<double, 4> sv = {kStdVel * h, kStdVel * h, 1e-5, kStdVel * h};
+    for (int i = 0; i < 4; ++i) mean[i] += dt * mean[i + 4];
+    Mat8 f{};
+    for (int i = 0; i < 8; ++i) at(f, i, i) = 1.0;
+    for (int i = 0; i < 4; ++i) at(f, i, i + 4) = dt;
+    cov = matmul(matmul(f, cov), transpose8(f));
+    for (int i = 0; i < 4; ++i) {
+      const double qp = sp[i] * sp[i], qv = sv[i] * sv[i];
+      at(cov, i, i) += qp * dt + qv * (dt - 1.0) * dt * (2.0 * dt - 1.0) / 6.0;
+      at(cov, i, i + 4) += qv * dt * (dt - 1.0) / 2.0;
+      at(cov, i + 4, i) += qv * dt * (dt - 1.0) / 2.0;
+      at(cov, i + 4, i + 4) += qv * dt;
+    }
+  }
+
+  // Predict `dt` frames ahead: whole steps, then the rest. n frames without a detection and one
+  // step of n frames come to the same state: from the second whole step on the height stands
+  // still, as it does for a track that was not matched.
+  void advance(Vec8& mean, Mat8& cov, double dt) const {
+    for (bool first = true; dt >= 1.0; dt -= 1.0, first = false) {
+      if (!first) mean[7] = 0.0;
+      predict(mean, cov);
+    }
+    if (dt > 0.0) predictPart(mean, cov, dt);
   }
 
   // Project state to measurement space: pmean = H mean (first 4 dims),
@@ -276,10 +309,22 @@ class STrack {
   // --- lifecycle -------------------------------------------------------
   // Zero the height-velocity for non-Tracked tracks before predicting (the
   // reference's multi_predict trick), then advance the Kalman state.
-  void predict(const KalmanFilter& kf) {
+  void predict(const KalmanFilter& kf, double dt) {
     if (state_ != TrackState::Tracked) mean_[7] = 0.0;
-    kf.predict(mean_, cov_);
+    kf.advance(mean_, cov_, dt);
   }
+
+  // The state `frames` after now, this one left as it is.
+  void ahead(const KalmanFilter& kf, double frames, Vec8& mean, Mat8& cov) const {
+    mean = mean_;
+    cov = cov_;
+    if (state_ != TrackState::Tracked) mean[7] = 0.0;
+    kf.advance(mean, cov, frames);
+  }
+
+  // The tracker's clock (in frames) when this track was last matched.
+  double seenAt() const { return seen_at_; }
+  void seen(double clock) { seen_at_ = clock; }
 
   void activate(const KalmanFilter& kf, int frame_id, int new_id) {
     track_id_ = new_id;
@@ -424,6 +469,7 @@ class STrack {
   int tracklet_len_ = 0;
   int frame_id_ = 0;
   int start_frame_ = 0;
+  double seen_at_ = 0.0;
   bool is_activated_ = false;
   TrackState state_ = TrackState::New;
 };
@@ -756,6 +802,9 @@ struct ByteTracker::Impl {
   std::vector<STrackPtr> lost;     // recently lost (in the recovery buffer)
 
   int frame_id = 0;
+  double clock = 0.0;            // time gone by, in frames of cfg.frame_rate; one per update() without a time
+  bool timed = false;            // last_time_us holds a time
+  std::int64_t last_time_us = 0;
   int id_count = 0;  // instance-level track_id counter
   int max_time_lost = 30;
   int embed_dim = 0;  // ReID width, latched on the first embedding ever seen
@@ -771,6 +820,8 @@ struct ByteTracker::Impl {
     tracked.clear();
     lost.clear();
     frame_id = 0;
+    clock = 0.0;
+    timed = false;
     id_count = 0;
     embed_dim = 0;
   }
@@ -789,7 +840,18 @@ struct ByteTracker::Impl {
   }
 
   std::vector<Track> update(const std::vector<Detection>& dets,
-                            const std::vector<std::vector<float>>& embeddings);
+                            const std::vector<std::vector<float>>& embeddings, double dt = 1.0);
+
+  // Frames from the update before to this time. One when it cannot be told: the first time, and a
+  // time that has not advanced (a raw stream without times, a file that starts over, a reconnect).
+  double framesTo(std::int64_t time_us) {
+    double dt = 1.0;
+    if (timed && time_us > last_time_us)
+      dt = (static_cast<double>(time_us) - static_cast<double>(last_time_us)) * cfg.frame_rate / 1e6;
+    timed = true;
+    last_time_us = time_us;
+    return dt;
+  }
 
   // BoostTrack++ pieces (no-ops unless the matching BoostConfig flag is set).
   void boostDetections(const std::vector<Detection>& dets,
@@ -936,8 +998,9 @@ void ByteTracker::Impl::addBoostBonuses(std::vector<double>& cost,
 
 std::vector<Track> ByteTracker::Impl::update(
     const std::vector<Detection>& dets,
-    const std::vector<std::vector<float>>& embeddings) {
+    const std::vector<std::vector<float>>& embeddings, double dt) {
   ++frame_id;
+  clock += dt;
 
   // --- validate the embedding list before it can quietly skew matching -----
   const bool has_embeddings = !embeddings.empty();
@@ -964,6 +1027,14 @@ std::vector<Track> ByteTracker::Impl::update(
   std::vector<STrackPtr> lost_now;   // newly lost this frame
   std::vector<STrackPtr> removed_now;
 
+  // A gap longer than the buffer ends every track, as that many empty frames would. (With a step of
+  // one frame none is that old here: the last update has dropped it.)
+  if (dt != 1.0) {
+    const auto old = [&](const STrackPtr& t) { return clock - t->seenAt() > max_time_lost + 1; };
+    tracked.erase(std::remove_if(tracked.begin(), tracked.end(), old), tracked.end());
+    lost.erase(std::remove_if(lost.begin(), lost.end(), old), lost.end());
+  }
+
   // --- partition existing tracked into confirmed vs unconfirmed ----------
   std::vector<STrackPtr> unconfirmed;
   std::vector<STrackPtr> tracked_stracks;
@@ -979,7 +1050,7 @@ std::vector<Track> ByteTracker::Impl::update(
   // its whole purpose is to change which side of the split a detection lands
   // on. With boosting off this is the same work in a different order.
   std::vector<STrackPtr> strack_pool = jointStracks(tracked_stracks, lost);
-  for (const auto& t : strack_pool) t->predict(kf);  // Kalman predict (multi)
+  for (const auto& t : strack_pool) t->predict(kf, dt);  // Kalman predict (multi)
 
   // --- BoostTrack++: raise scores the tracklets vouch for ----------------
   std::vector<float> scores(dets.size());
@@ -1131,9 +1202,12 @@ std::vector<Track> ByteTracker::Impl::update(
     }
   }
 
+  for (const auto& t : activated) t->seen(clock);
+  for (const auto& t : refind) t->seen(clock);
+
   // --- Step 5: expire lost tracks older than the recovery buffer ---------
   for (const auto& track : lost) {
-    if (frame_id - track->frameId() > max_time_lost) {
+    if (track->state() == TrackState::Lost && clock - track->seenAt() > max_time_lost) {
       track->markRemoved();
       removed_now.push_back(track);
     }
@@ -1188,6 +1262,47 @@ std::vector<Track> ByteTracker::update(
     const std::vector<Detection>& detections,
     const std::vector<std::vector<float>>& embeddings) {
   return impl_->update(detections, embeddings);
+}
+
+std::vector<Track> ByteTracker::updateAt(std::int64_t time_us, const std::vector<Detection>& detections) {
+  return impl_->update(detections, {}, impl_->framesTo(time_us));
+}
+
+std::vector<Track> ByteTracker::updateAt(std::int64_t time_us, const std::vector<Detection>& detections,
+                                         const std::vector<std::vector<float>>& embeddings) {
+  return impl_->update(detections, embeddings, impl_->framesTo(time_us));
+}
+
+std::vector<TrackPrediction> ByteTracker::predict(double ahead_s, bool include_lost) const {
+  if (!(ahead_s >= 0.0 && ahead_s <= 60.0)) throw Error(-1, "ByteTracker::predict: ahead_s must be from 0 to 60");
+  const double rate = cfg_.frame_rate;
+  std::vector<TrackPrediction> out;
+  const auto add = [&](const STrack& t) {
+    Vec8 m;
+    Mat8 c;
+    t.ahead(impl_->kf, ahead_s * rate, m, c);
+    // (a box that shrinks towards nothing stops at a tenth of its height now)
+    const auto now = t.tlwh();
+    const double h = std::max(m[3], 0.1 * now[3]), w = std::max(m[2], 1e-3) * h;
+    TrackPrediction p;
+    p.track_id = t.trackId();
+    p.class_id = t.classId();
+    p.x1 = static_cast<float>(m[0] - w / 2.0);
+    p.y1 = static_cast<float>(m[1] - h / 2.0);
+    p.x2 = static_cast<float>(m[0] + w / 2.0);
+    p.y2 = static_cast<float>(m[1] + h / 2.0);
+    p.vx = static_cast<float>(m[4] * rate);
+    p.vy = static_cast<float>(m[5] * rate);
+    p.spread_x = static_cast<float>(std::sqrt(std::max(0.0, at(c, 0, 0))));
+    p.spread_y = static_cast<float>(std::sqrt(std::max(0.0, at(c, 1, 1))));
+    p.unseen_s = (impl_->clock - t.seenAt()) / rate;
+    out.push_back(p);
+  };
+  for (const auto& t : impl_->tracked)
+    if (t->isActivated()) add(*t);
+  if (include_lost)
+    for (const auto& t : impl_->lost) add(*t);
+  return out;
 }
 
 void ByteTracker::applyCameraMotion(const float affine[6]) {
