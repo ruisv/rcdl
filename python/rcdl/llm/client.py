@@ -43,13 +43,32 @@ def _endpoint(url: str) -> str:
     return url + "/chat/completions"
 
 
-def _open(url: str, body: dict, api_key: Optional[str], timeout: float):
+def _telling(connected):
+    """urllib's opener; connected(socket) is called with each connection made, before anything is sent."""
+    def telling(base):
+        class Connection(base):
+            def connect(self):
+                super().connect()
+                connected(self.sock)
+        return Connection
+
+    class Http(urllib.request.HTTPHandler):
+        def http_open(self, req):
+            return self.do_open(telling(http.client.HTTPConnection), req)
+
+    class Https(urllib.request.HTTPSHandler):
+        def https_open(self, req):
+            return self.do_open(telling(http.client.HTTPSConnection), req, context=self._context)
+    return urllib.request.build_opener(Http, Https).open
+
+
+def _open(url: str, body: dict, api_key: Optional[str], timeout: float, connected=None):
     headers = {"Content-Type": "application/json"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
     req = urllib.request.Request(_endpoint(url), data=json.dumps(body).encode(), headers=headers)
     try:
-        return urllib.request.urlopen(req, timeout=timeout)
+        return (_telling(connected) if connected else urllib.request.urlopen)(req, timeout=timeout)
     except urllib.error.HTTPError as e:
         try:
             msg = json.loads(e.read().decode())["error"]["message"]
@@ -58,7 +77,7 @@ def _open(url: str, body: dict, api_key: Optional[str], timeout: float):
         err = ServerError(f"{_endpoint(url)}: {e.code} {msg}")
         err.status = e.code
         raise err from None
-    except (urllib.error.URLError, OSError) as e:
+    except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
         raise ServerError(f"{_endpoint(url)}: {getattr(e, 'reason', e)}") from None
 
 
@@ -84,14 +103,12 @@ def reply(url: str, messages: list, *, model: str = "", api_key: Optional[str] =
 
 
 def _chunks(url: str, messages: list, model: str, api_key: Optional[str], timeout: float, fields: dict,
-            answer: Optional[list] = None) -> Iterator[dict]:
-    """The objects of a streamed reply; an error among them is raised. answer: gets the connection."""
+            connected=None) -> Iterator[dict]:
+    """The objects of a streamed reply; an error among them is raised. connected: _telling's."""
     body = dict(fields, messages=messages, stream=True)
     if model:
         body["model"] = model
-    with _open(url, body, api_key, timeout) as r:
-        if answer is not None:
-            answer.append(r)
+    with _open(url, body, api_key, timeout, connected) as r:
         lines = iter(r)
         while True:
             try:

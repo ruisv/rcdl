@@ -139,6 +139,57 @@ def test_cancel_from_another_thread(ask, stub):
         assert r.message["content"].startswith(first) and "".join(x for _, x in out) == r.message["content"]
 
 
+def test_cancel_before_the_server_answers(stub, monkeypatch):
+    """The server is busy with another request, or not even connected to: the caller does not wait for it."""
+    import socket
+    import threading
+    import time
+    from rcdl.llm import client
+    monkeypatch.setattr(stub.serve, "DEFAULTS", {})
+    lock = threading.Lock()
+    monkeypatch.setattr(stub.serve, "LOCK", lock)
+    srv = _serve(monkeypatch, stub.serve, stub)
+    url = f"http://127.0.0.1:{srv.server_address[1]}"
+    stub.say("one two three " * 40)
+    fed, pick = [], stub._m.feed_sample
+    stub._m.feed_sample = lambda ids, sampler: fed.append(1) or pick(ids, sampler)
+
+    def cancelled_after(seconds):
+        r, out, errors = client.reply(url, USER), [], []
+
+        def read():
+            try:
+                out.extend(r)
+            except Exception as e:  # noqa: BLE001
+                errors.append(e)
+        t = threading.Thread(target=read)
+        t.start()
+        time.sleep(seconds)
+        assert t.is_alive()
+        r.cancel()
+        t0 = time.monotonic()
+        t.join(10)
+        assert not out and not errors and r.finish_reason == "" and r.message["content"] == ""
+        return time.monotonic() - t0
+
+    try:
+        with lock:
+            assert cancelled_after(0.3) < 0.3
+        connect = socket.create_connection
+        with monkeypatch.context() as slow:
+            slow.setattr(socket, "create_connection", lambda *a, **kw: time.sleep(0.5) or connect(*a, **kw))
+            sent = len(fed)
+            assert cancelled_after(0.1) < 1.0
+            assert len(fed) == sent  # (nothing was asked)
+        r = client.reply(url, USER)
+        r.cancel()
+        assert list(r) == []
+        assert run(client.reply(url, USER))[1].finish_reason == "stop"  # (the server is as good as before)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
 def test_a_prompt_that_does_not_fit(ask, stub):
     from rcdl.llm.client import ServerError
     from rcdl.llm.reply import TooLong

@@ -258,15 +258,23 @@ class ServerReply(Reply):
     def __init__(self, *request):
         super().__init__()
         self._request = request
-        self._answer: list = []  # (the connection, once it answers)
+        self._sock: Optional[socket.socket] = None
 
     def cancel(self) -> None:
+        """Ends it from any thread, at once, also while the server has not begun to answer. (While the
+        connection is being made, as soon as it stands or has failed.)"""
         super().cancel()
-        for r in self._answer:
-            try:  # (wakes the thread that waits for the next piece; the server sees it gone)
-                r.fp.raw._sock.shutdown(socket.SHUT_RDWR)
-            except (OSError, AttributeError):  # (over already)
+        if self._sock is not None:
+            try:  # (wakes the thread that waits for the answer; the server sees it gone. Not an SSLSocket's
+                #   own shutdown: that one takes the TLS state away from under the thread)
+                socket.socket.shutdown(self._sock, socket.SHUT_RDWR)
+            except OSError:  # (over already)
                 pass
+
+    def _connected(self, sock) -> None:
+        self._sock = sock
+        if self._cancelled:  # (while it was connecting)
+            self.cancel()
 
     def _pieces(self):
         from .client import ServerError
@@ -278,8 +286,10 @@ class ServerReply(Reply):
 
     def _read(self):
         from . import client
+        if self._cancelled:
+            return
         ended = False
-        chunks = client._chunks(*self._request, self._answer)
+        chunks = client._chunks(*self._request, self._connected)
         try:
             for obj in chunks:
                 if self._cancelled:
