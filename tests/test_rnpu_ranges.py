@@ -102,3 +102,32 @@ def test_a_large_tensor_stays_large_under_its_new_names(monkeypatch, tmp_path):
         assert set(steps) <= big and {"x", "big"} <= big
         assert "big#b0:0" not in big and amax["big#b0:0"] < 10.0
         assert not [t for t in g.origin if "big#b0:0" in g.origins(t) and t in big]
+
+
+def _same_unrolled(tmp_path, nodes, inputs, out, consts=()):
+    m = _model(nodes, inputs, [("y", out)], consts)
+    save(m, str(tmp_path / "m.onnx"))
+    rng = np.random.default_rng(0)
+    feeds = {n: rng.standard_normal(s).astype(np.float32) for n, s in inputs}
+    g = ir.load(str(tmp_path / "m.onnx"))
+    ir.probe(g, feeds)
+    before = ir.run(g, feeds)["y"]
+    ir.unroll_batch(g)
+    np.testing.assert_array_equal(ir.run(g, feeds)["y"], before)
+    return g
+
+
+@pytest.mark.parametrize("first", [False, True])
+def test_a_constant_in_a_concat_is_taken_apart_with_the_batch(tmp_path, first):
+    """Every element got the whole constant, of which the runtime read the first element's part."""
+    k = np.arange(24, dtype=np.float32).reshape(3, 1, 8)
+    g = _same_unrolled(tmp_path, [h.make_node("Neg", ["x"], ["n"]),
+                                  h.make_node("Concat", ["k", "n"] if first else ["n", "k"], ["y"], axis=1)],
+                       [("x", [3, 4, 8])], [3, 5, 8], [("k", k)])
+    assert sum(n.op == "Concat" for n in g.nodes) == 4  # (three elements and the batch)
+
+
+def test_an_operand_of_fewer_axes_is_not_the_batch(tmp_path):
+    """x [3, 2, 3, 8] * z [3, 8]: z's first axis is x's third, not the batch."""
+    _same_unrolled(tmp_path, [h.make_node("Neg", ["x"], ["n"]), h.make_node("Mul", ["n", "z"], ["y"])],
+                   [("x", [3, 2, 3, 8]), ("z", [3, 8])], [3, 2, 3, 8])

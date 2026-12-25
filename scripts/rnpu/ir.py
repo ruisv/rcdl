@@ -2025,6 +2025,10 @@ def unroll_batch(g):
         for i in n.inputs:
             if i and i not in g.consts and batch_of(i) not in (B, 1):
                 return 0
+            # (an operand of fewer axes is broadcast: its first axis is not the batch, though it may be as long)
+            if n.op in _ELEMENTWISE and i and i not in g.consts and batch_of(i) != 1 and \
+                    len(g.shape[i]) != len(g.shape[n.outputs[0]]):
+                return 0
         # the batch enters through the first input, or for an elementwise
         # operator through any (a Linear's bias first: Add(b, x W), RF-DETR)
         lead = [i for i in n.inputs if i and i not in g.consts] if n.op in _ELEMENTWISE else list(n.inputs[:1])
@@ -2112,10 +2116,11 @@ def unroll_batch(g):
         rank = len(g.shape[n.outputs[0]])
         for b in range(B):
             bins = [p[b] for p in ins]
-            if n.op in _ELEMENTWISE:
+            if n.op in _ELEMENTWISE or n.op == "Concat":
                 # A constant operand along the batch axis itself (the frame
                 # counter [1..6] of shape [6, 1] in Zipformer's running
-                # averages): its element b, not the whole of it.
+                # averages; a class token per element before a Concat): its
+                # element b, not the whole of it.
                 for k, t in enumerate(bins):
                     if t and t in g.consts and np.ndim(g.consts[t]) == rank and np.shape(g.consts[t])[0] == B:
                         nm = g.fresh(f"{t}#b{b}")
