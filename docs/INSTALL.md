@@ -80,8 +80,33 @@ The rule covers every dma-heap; open all of them, not `system` alone:
 | `system-uncached` | the codec library (MPP), for buffers of its own such as the encoder's output | MPP takes the cached `system` heap instead and says nothing; that path is less tested, so do not rely on it |
 | `system-dma32` | RCDL, only when you ask for it (`VideoDecoder(pool_heap="system-dma32")`, `DmaBuf`), to reach RGA2 on an RK3588 with more than 4 GB | the decoder takes `system`, and RGA2-only operations run on the CPU or are refused; `DmaBuf.alloc()` fails |
 
-Not every kernel has all of them. In a container, pass the whole directory
-`/dev/dma_heap`, not `system` alone, beside the other device nodes above.
+Not every kernel has all of them.
+
+### In a Docker container
+
+Models and RGA need the device nodes and the two groups, by their numbers on the
+board. Pass the whole directory `/dev/dma_heap`, not `system` alone:
+
+```bash
+docker run --rm --user 1000:1000 \
+  --group-add $(getent group video | cut -d: -f3) --group-add $(getent group render | cut -d: -f3) \
+  --device /dev/dri --device /dev/rga --device /dev/dma_heap --device /dev/mpp_service IMAGE
+```
+
+Video and JPEG need more. The codec library reads the chip's name from
+`/proc/device-tree`, which Docker hides and its AppArmor profile forbids; without
+it `VideoDecoder`, `VideoEncoder` and the JPEG classes end with `mpp_init failed`.
+Mounting the device tree into the container does not help. Add these options, all
+of them, before `IMAGE`:
+
+```bash
+  --security-opt systempaths=unconfined --security-opt apparmor=unconfined \
+  --cap-drop ALL --security-opt no-new-privileges
+```
+
+The first two also open other parts of `/proc` and `/sys` that Docker hides, so leave
+them out when you do not need video. Tested on an RK3576 with Docker 29.10 and
+Ubuntu 24.04 in the container.
 
 ## conda (recommended)
 
