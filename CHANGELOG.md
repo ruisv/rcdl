@@ -9,6 +9,12 @@ RCDL 的所有重要变更都记录在这里。格式遵循 [Keep a Changelog](h
 ## [0.13.1] - 2026-12-27
 
 ### 修复
+### 新增
+- **不依赖 Python 的 `rcdl-cli`，以及 C++ 分词器与对话模板**。`rcdl::llm::Tokenizer`（`include/rcdl/llm/tokenizer.h`）读 Hugging Face `tokenizer.json`：ByteLevel BPE、Metaspace 与 byte-fallback BPE、NFC 归一化（Unicode 16 表）、added tokens，覆盖 RCDL 转换的各模型族；`rcdl::llm::ChatFormat`（`include/rcdl/llm/chat_format.h`）按 `model.json` 指定的 dialect（qwen3.5、qwen3、qwen2.5、qwen3-instruct、lfm3、paddleocr_vl、minicpm、nanbeige、spark）渲染对话，支持思考模式与工具调用，与 `_chatfmt.py` 逐字节一致。`rcdl-cli`（随示例程序构建）支持单轮、交互式多轮、纯补全、流式输出、采样参数、投机解码，以及不加载模型的 `--show-prompt` / `--tokenize`。见 `docs/LLM.md`。
+- **`rcdl-cli --image` 与 C++ `VisionEncoder`**。`rcdl::llm::VisionEncoder`（`include/rcdl/llm/vision.h`）按模型处理器的方式准备图像（smart_resize、与 PIL 一致的 bicubic 缩放、补丁、位置表与旋转位置表），通过 NPU 运行模型目录里的 `.rnpu` 视觉编码器，返回 `Model::feedMixed` 所需的行；实现 Qwen3.5 与 StartLux-Decision 的视觉塔。`--image` 可传一张或多张图：JPEG 用 VPU 解码（MPP 构建），PNG 与 PPM 始终可读。视觉编码器导出支持 2,048 patch（Qwen3.5-2B 与 StartLux-Decision 0.8B / 2B / 4B，最多 524,288 像素），导出时只读取视觉塔的权重。
+- **StartLux-Decision 支持**。`convert.py` 转换 StartLux-Decision 目录、复制 `decision_config.json` 并在 `model.json` 记录 prompt 注意力；`StartLuxDecider::decide`（`include/rcdl/llm/startlux.h`）按 `/v1/systemone` 请求返回回答 JSON（一段 state，`choice` / `noul` / `score` 问题，字母读出，超过 26 个选项的淘汰赛）。Instant 目录（0.8B、2B）的全局注意力层以双向注意力读 prompt（`Model::encode` 的 state `-2`），AutoThink 目录（4B）在不确信时先写一段思考并混合两次读出。请求可带最多 8 张图片。`rcdl-cli --decide` 与 `--space-split L` 可直接运行。
+- **MiniCPM5-2B、Nanbeige4.3-3B 与 Spark-X2.6-4B 支持**。`convert.py` 识别 `LlamaForCausalLM`（MiniCPM5）、`NanbeigeForCausalLM`（循环层共享权重，每遍独立的 KV cache）与 `Spark2_5ForCausalLM`（滑窗 / 全注意力混合、部分 RoPE、head gate、GELU）；引擎新增循环层、非 2 的幂宽度的分块 Hadamard 在线旋转、GELU MLP 及所需配置；分词器新增 Spark 的 CJK / 标点 / Digits 切分，Python 与 C++ 的对话模板新增 minicpm、nanbeige、spark 三种 dialect。
+- **流式会话与 NPU 原始 I/O**。`rcdl::llm::Model` 新增 `deleteKVRange`、`saveRecurrent` / `restoreRecurrent` 与 `truncatePosition`，用于滑动窗口的流式会话；`rcdl::npu::Model` 新增 `setRawIO`、`rawInput` 与 `rawOutput`，可在原位写入 NPU 输入、读取 fp16 输出，跳过 CpuToNpu / NpuToCpu 转换。
 
 - **运行自己编译的 `.rnpu` 模型时，有几种卷积和池化会算错而不报错，或者让 NPU 超时**。以前的版本都有这个问题。**自己用 0.13.0 或更早的版本编译过 `.rnpu` 的，请更新 RCDL 和仓库里的 `scripts/rnpu`，然后重新编译**。这样最稳妥，不必拿自己的模型逐条对照下面的内容。我们发布的模型不受影响，不用重新下载。下面的卷积和池化问题，只更新 RCDL 就能修好；必须重新编译的，是下面 `Concat`、“两个激活函数相乘”、“激活函数的结果相减或比较”和“互相抵消的 `Transpose`”这四条。
   - **输出通道数是奇数的卷积**（RK3588，`int8` 和 `fp16`，用一个核或多个核都一样）：卷积核大于 1×1、输入通道多于 32 且除以 32 余 1 到 16 时，最后一组（`int8` 最多 32 个，`fp16` 最多 16 个）输出通道是错的。例如 48 个通道输入、55 个通道输出的 3×3 卷积；`fp16` 时只有 1 个输出通道也会错。
@@ -34,6 +40,8 @@ RCDL 的所有重要变更都记录在这里。格式遵循 [Keep a Changelog](h
 - **RK3588 上，带框解码一起导出的 YOLOv8 和 YOLO11，编译成 `int8` 的 `.rnpu` 后无法加载**，报 `does not fit register field` 或 `a single input row does not fit the convolution buffer`。框解码的特征图宽度等于候选位置数（640×640 输入时是 8400），超过 NPU 一次能处理的 2047，而输出通道不超过 16 个的 `int8` 卷积没有按列分段。现在会分段，文件不必重新编译。RK3576 和 `fp16` 没有这个问题。`int8` 仍然建议导出不带框解码的模型，在 CPU 上解码：带框解码时，我们在 640×640 的四张图片上测得个别框的分数偏差达 0.44（RK3588 为 0.41），框的位置偏差在 8 个像素以内（只统计分数高于 0.25 的框）。
 - **`ffmpeg-rcdl` 解码可能少掉画面，或中途退出**。硬件超过 0.1 秒没有给出画面时，例如同时有别的程序在用，它在码流末尾会当成已经结束，少掉最后几张，而且没有报错；在中途会以 `Internal bug, should not have happened` 退出。`-stream_loop` 循环播放文件时，只出来第一遍。现在会一直等到硬件给完；硬件 5 秒没有任何动静才报错结束，程序手里还拿着画面时是 60 秒。以前的版本都有这个问题，只影响 `ffmpeg-rcdl` 的 `*_rkmpp` 解码器。
 - **`ffmpeg-rcdl` 解不了用到 16 张参考帧的 H.264**，例如 x264 `veryslow` 预设的 1080p：解到一半就退出。滤镜同时留住十几张画面时（例如 `reverse`）也一样。解码器最多只用 16 个画面缓冲，现在不够用时会增加，内存只在真正需要时才占用。
+### 修复
+- **Android 10+ SELinux 下识别 SoC**。devicetree 的 `compatible` 节点不可读时，改从 `ro.board.platform` / `ro.soc.model` / `ro.product.board` 判断芯片；RK3576 在 Android 强制模式下仍能识别芯片并使用 RK3576 的 NPU 路径。
 - `scripts/fetch_models.sh 文件名` 时常误报 `not in the registry`，不下载清单里明明有的文件。不带参数或写目录名（例如 `qwen3.5`）时没有这个问题。
 - **自己编译 `.rnpu`（fp16）时，batch 大于 1 的模型可能算错，而且没有提示**。模型里有很大的数值（超过 32768）时，例如视觉 Transformer 的注意力分数，编译器在把 batch 拆成单张后忘了这些张量的数值范围，于是把本该留在 CPU 上的算子放到了 NPU 上。现在拆开后的张量保留原来的范围。batch 为 1 的模型不受影响；已发布的模型不用重新下载。更新仓库里的 `scripts/rnpu` 后重新编译即可。感谢 @SuperSivan（[#14](https://github.com/ruisv/rcdl/pull/14)）。
 - **灰度 JPEG 解出来带有别的颜色，没有提示**。硬件解灰度 JPEG 时只写亮度，RCDL 却把画面当成完整的 NV12 交出来，颜色部分是缓冲里原有的内容：上一张图的颜色，或者偏绿。读灰度 JPEG 文件，或灰度的 MJPEG 视频和相机，就会碰到，`JpegDecoder`、`VideoDecoder("mjpeg")` 和 `MediaReader` 都一样；亮度一直是对的，彩色 JPEG 和 `gray8` 输出不受影响。现在颜色部分填成中性值。以前的版本都有这个问题。
