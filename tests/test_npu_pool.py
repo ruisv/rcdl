@@ -26,7 +26,7 @@ def test_contexts_that_begin_together_start_the_pool_once(tmp_path):
         subprocess.run(
             ["c++", "-std=gnu++17", "-O2", "-I", str(ROOT / "include"), "-I", str(npu),
              "-I", str(ROOT / "src"), str(ROOT / "tests" / "native" / "npu_pool_test.cc"), str(npu / "cpu_ops.cc"),
-             str(npu / "cpu_index.cc"), "-lpthread", "-o", str(exe)],
+             str(npu / "cpu_check.cc"), str(npu / "cpu_index.cc"), "-lpthread", "-o", str(exe)],
             check=True, capture_output=True, text=True,
         )
     except OSError as e:

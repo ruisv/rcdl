@@ -38,6 +38,7 @@
 #include "rcdl/npu/eltwise.h"
 #include "rcdl/npu/pool.h"
 #include "rcdl/npu/program.h"
+#include "pool_node.h"
 #include "shared_buffers.h"
 
 namespace rcdl::npu {
@@ -52,10 +53,21 @@ double nowUs() {
 
 constexpr size_t kProfileRuns = 32;  // profile(): the median of this many runs
 
+constexpr int64_t kMaxSide = int64_t(1) << 26;  // of an NPU tensor or layer: products and sums of them stay in range
+
+/// A number of the file within [lo, hi].
+int64_t within(const mpack::Value& v, int64_t lo, int64_t hi, const char* what) {
+  const int64_t i = v.asInt();
+  if (i < lo || i > hi) fail(std::string(what) + ": " + std::to_string(i) + " is out of range");
+  return i;
+}
+int side(const mpack::Value& v, const char* what) { return int(within(v, 1, kMaxSide, what)); }
+int small(const mpack::Value& v, const char* what) { return int(within(v, -65535, 65535, what)); }
+
 QuantParam quantOf(const mpack::Value& v) {
   QuantParam q;
   q.scale = float(v[0].asFloat());
-  q.zero_point = int(v[1].asInt());
+  q.zero_point = small(v[1], "a zero point");
   return q;
 }
 
@@ -1055,13 +1067,6 @@ struct Model::Impl {
   };
 }
 
-  /// Whether the pooling unit takes a max pool. With a window past 8 or a stride
-  /// larger than the window it never ends or gives wrong values (measured), and
-  /// its registers hold a padding to 7.
-  static bool unitPools(int k, int stride, const std::vector<int64_t>& pads) {
-    return k <= 8 && stride <= k && *std::max_element(pads.begin(), pads.end()) <= 7;
-  }
-
   /// A max pool on the CPU from one NPU tensor to another, in their own layout
   /// and format: the maximum of the stored values is that of the real ones.
   cpu::Kernel npuPoolOnCpu(int in, int out, int k, int stride, int pad_top, int pad_left) {
@@ -1170,7 +1175,7 @@ struct Model::Impl {
 
 };
 
-Model::Model(const Device& dev, const std::string& path, int core, bool fuse_pools, bool pack_rows)
+Model::Model(const Device& dev, const std::string& path, int core, bool fuse_pools, bool pack_rows) try
     : p_(std::make_unique<Impl>(dev)) {
   Impl& p = *p_;
   if (core < 0 || (core != kAllCores && core >= dev.coreCount()))
@@ -1197,15 +1202,22 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
     cpu::Tensor& ct = p.cpu[t];
     p.names[t] = tv["name"].asStr();
     ct.shape = tv["shape"].ints();
+    int64_t elements = 1;
+    for (int64_t d : ct.shape) {
+      if (d < 0 || (d > 0 && elements > cpu::kMaxElements / d) || d > cpu::kMaxElements) fail("tensor " + p.names[t] + ": a shape out of range");
+      elements *= d;
+    }
     if (tv["where"].asStr() == "npu") {
       Impl::NpuTensor& nt_ = p.npu[t];
       nt_.on = true;
-      nt_.c = int(tv["c"].asInt());
-      nt_.h = int(tv["h"].asInt());
-      nt_.w = int(tv["w"].asInt());
-      nt_.root = int(tv["root"].asInt());
-      nt_.off = int(tv["off"].asInt());
+      nt_.c = side(tv["c"], "an NPU tensor's channels");
+      nt_.h = side(tv["h"], "an NPU tensor's height");
+      nt_.w = side(tv["w"], "an NPU tensor's width");
+      nt_.root = int(within(tv["root"], -1, int64_t(nt) - 1, "an NPU tensor's root"));
+      nt_.off = int(within(tv["off"], 0, kMaxSide, "an NPU tensor's offset"));
       nt_.q = quantOf(tv["q"]);
+      if (int64_t(nt_.h) * nt_.w > cpu::kMaxElements / (int64_t(nt_.off) + nt_.c + 15)) fail("tensor " + p.names[t] + ": a shape out of range");
+      if (!(nt_.q.scale > 0) || !std::isfinite(nt_.q.scale)) fail("tensor " + p.names[t] + ": a scale that is not a positive number");
       nt_.f16 = tv.getStr("fmt", "i8") == "f16";
       if (nt_.off % nt_.ca()) fail("an NPU tensor at a channel offset that is not a whole number of atoms");
       continue;
@@ -1230,12 +1242,19 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
     if (p.npu[t].on && p.npu[t].root >= 0 && (!p.npu[size_t(check(p.npu[t].root))].on || p.npu[size_t(p.npu[t].root)].root >= 0))
       fail("a malformed NPU tensor view");
 
+  // Which CPU tensors hold their values already, as the nodes are gone through: 1, or 2 where
+  // conversions have filled a part.
+  std::vector<char> made(nt, 0);
+  for (int t : p.const_tensors) made[size_t(t)] = 1;
+
   // Inputs. An image the NPU reads itself lives in an NPU buffer.
   for (const mpack::Value& iv : F["inputs"].list) {
     Impl::In in;
     in.tensor = check(iv["tensor"].asInt());
     in.u8 = iv["dtype"].asStr() == "u8";
     in.raw = iv["layout"].asStr() == "nhwc";
+    if (made[size_t(in.tensor)] || p.npu[size_t(in.tensor)].on) fail("an input that is a constant, an NPU tensor or an input already");
+    made[size_t(in.tensor)] = 1;
     cpu::Tensor* t = &p.cpu[size_t(in.tensor)];
     if (in.raw) {
       const size_t nb = t->numel() * (in.u8 ? 1 : 4);
@@ -1265,6 +1284,8 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
   for (const mpack::Value& ov : F["outputs"].list) {
     const int id = check(ov.asInt());
     if (p.npu[size_t(id)].on) fail("an output on the NPU (the compiler must convert it)");
+    for (const Impl::In& in : p.ins)
+      if (in.raw && in.tensor == id) fail("an output that is an image input as fed");
     p.outs.push_back(id);
     ModelTensorInfo info;
     info.name = T[size_t(id)]["name"].asStr();
@@ -1298,6 +1319,37 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
     std::vector<int> in, out;
     for (const mpack::Value& v : nv["in"].list) in.push_back(v.asInt() < 0 ? -1 : check(v.asInt()));
     for (const mpack::Value& v : nv["out"].list) out.push_back(check(v.asInt()));
+    // Values are read after they are made, and made once (in parts: by conversions of a slice each).
+    // What follows (lives, shared memory, chains followed backwards) rests on it.
+    auto wants = [&](int t, const char* what) {
+      if (!p.npu[size_t(t)].on && !made[size_t(t)]) fail(op + ": " + what + " " + p.names[size_t(t)] + " is read before it is made");
+    };
+    for (int t : in)
+      if (t >= 0) wants(t, "an input");
+    for (const char* k : {"dyn_w", "dyn_b"})
+      if (nv.has(k)) {
+        const int t = check(nv[k].asInt());
+        if (p.npu[size_t(t)].on || p.npu[size_t(t)].raw || !p.cpu[size_t(t)].raw.empty()) fail(op + ": run-time weights that are not a CPU tensor");
+        wants(t, "the run-time weights");
+        ++readers[size_t(t)];  // these CPU tensors need not appear in the input list
+      }
+    for (int t : out) {
+      if (p.npu[size_t(t)].on) continue;
+      const char how = op == "NpuToCpu" && nv.getInt("at", -1) >= 0 ? 2 : 1;
+      if (made[size_t(t)] && (made[size_t(t)] != 2 || how != 2)) fail(op + ": " + p.names[size_t(t)] + " is made twice");
+      made[size_t(t)] = how;
+    }
+    // (weights a kernel takes over as it is built)
+    if (((op == "LSTM" || op == "GRU" || op == "RNN") || nv.getInt("w16", 0) != 0) && in.size() > 1 && in[1] >= 0 && !p.const_tensors.count(in[1]))
+      fail(op + ": weights that are not constant");
+    if (op == "NpuToCpu" || op == "CpuToNpu") {
+      const bool to = op == "CpuToNpu";
+      if (in.size() != 1 || out.size() != 1 || in[0] < 0) fail(op + ": one input and one output");
+      const int n = to ? out[0] : in[0], c = to ? in[0] : out[0];
+      if (!p.npu[size_t(n)].on || p.npu[size_t(n)].raw) fail(op + ": " + p.names[size_t(n)] + " is not an NPU tensor");
+      if (p.npu[size_t(c)].on || p.npu[size_t(c)].raw || !p.cpu[size_t(c)].raw.empty()) fail(op + ": " + p.names[size_t(c)] + " is not a CPU tensor");
+      if (nv.has("at")) within(nv["at"], -1, cpu::kMaxElements, "at");
+    }
     if (op.rfind("Npu", 0) != 0 || op == "NpuToCpu") {
       Pending pd;
       pd.node = &nv;
@@ -1318,27 +1370,26 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
     try {
       if (op == "NpuConv") {
         Conv2dDesc d;
-        d.in_h = int(nv["in_h"].asInt());
-        d.in_w = int(nv["in_w"].asInt());
-        d.in_c = int(nv["in_c"].asInt());
-        d.out_c = int(nv["out_c"].asInt());
-        d.kernel_h = int(nv["kh"].asInt());
-        d.kernel_w = int(nv["kw"].asInt());
-        d.stride = int(nv["sw"].asInt());
-        d.stride_h = int(nv["sh"].asInt());
-        const auto pads = nv["pads"].ints();
-        d.pad_top = int(pads[0]);
-        d.pad_bottom = int(pads[1]);
-        d.pad_left = int(pads[2]);
-        d.pad_right = int(pads[3]);
+        d.in_h = side(nv["in_h"], "in_h");
+        d.in_w = side(nv["in_w"], "in_w");
+        d.in_c = side(nv["in_c"], "in_c");
+        d.out_c = side(nv["out_c"], "out_c");
+        d.kernel_h = int(within(nv["kh"], 1, 16, "kh"));
+        d.kernel_w = int(within(nv["kw"], 1, 16, "kw"));
+        d.stride = int(within(nv["sw"], 1, 16, "sw"));
+        d.stride_h = int(within(nv["sh"], 0, 16, "sh"));
+        const mpack::Value& pads = nv["pads"];
+        d.pad_top = small(pads[0], "pads");
+        d.pad_bottom = small(pads[1], "pads");
+        d.pad_left = small(pads[2], "pads");
+        d.pad_right = small(pads[3], "pads");
         d.depthwise = nv["depthwise"].asInt() != 0;
-        if (nv.has("deconv")) d.deconv = int(nv["deconv"].asInt());
+        if (nv.has("deconv")) d.deconv = int(within(nv["deconv"], 0, 16, "deconv"));
         if (nv.has("dil")) {
-          const auto dil = nv["dil"].ints();
-          d.dilation_h = int(dil[0]);
-          d.dilation = int(dil[1]);
+          d.dilation_h = small(nv["dil"][0], "dil");
+          d.dilation = small(nv["dil"][1], "dil");
         }
-        if (nv.has("deconv_h")) d.deconv_h = int(nv["deconv_h"].asInt());
+        if (nv.has("deconv_h")) d.deconv_h = int(within(nv["deconv_h"], 0, 16, "deconv_h"));
         d.relu = nv["relu"].asInt() != 0;
         const int act = int(nv["act"].asInt());
         if (act < 0 || act > int(Activation::kTable)) fail("NpuConv: unknown activation");
@@ -1356,6 +1407,7 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
         d.add_min = nv.getInt("add_min", 0) != 0;
         d.bf16 = nv.getInt("bf16", 0) != 0;
         d.packed_input = nv.getInt("packed_input", 0) != 0;
+        if (d.add && L.in2 < 0) fail("NpuConv: no addend");
         // A sum takes its addend as it is (its unit the output's); a product
         // has the addend's scale folded into its weights by the compiler.
         if (d.fp16 && d.add && (L.in2 < 0 || Y.q.scale != 1.f || (!d.add_mul && p.npu[size_t(L.in2)].q.scale != 1.f)))
@@ -1368,16 +1420,17 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
         if (nv.has("row_scale")) d.row_scale = nv["row_scale"].floats();
         if (nv.has("col_scale")) d.col_scale = nv["col_scale"].floats();
         d.weight_scales = nv["w_scales"].floats();
-        for (int64_t v : nv["w_zps"].ints()) d.weight_zero_points.push_back(int(v));
+        for (int64_t v : nv["w_zps"].ints()) d.weight_zero_points.push_back(int(std::clamp<int64_t>(v, -1, 256)));  // (0..255: the layer checks)
         if (nv.has("pixels")) {
           const mpack::Value& px = nv["pixels"];
           d.pixels.enabled = true;
           const auto mean = px["mean"].floats(), sd = px["std"].floats();
+          if (sd.size() < mean.size()) fail("NpuConv: a mean without its std");
           for (size_t k = 0; k < mean.size() && k < 4; ++k) {
             d.pixels.mean[k] = mean[k];
             d.pixels.std[k] = sd[k];
           }
-          d.pixels.channels = int(px["channels"].asInt());
+          d.pixels.channels = small(px["channels"], "pixel channels");
           if (!X.raw) fail("a pixel-input convolution whose input is not an image");
         } else if (X.c != d.in_c || X.h != d.in_h || X.w != d.in_w) {
           fail("NpuConv: the input tensor's shape differs from the convolution's");
@@ -1387,6 +1440,8 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
         d.pack_rows = pack_rows && !nv.has("dyn_w");
         if (nv.has("dyn_w")) {
           L.dyn_w = check(nv["dyn_w"].asInt());
+          for (const char* k : {"dyn_off", "dyn_stride", "dyn_b_off"})
+            if (nv.has(k)) within(nv[k], 0, cpu::kMaxElements, k);
           L.dyn_off = size_t(nv.getInt("dyn_off", 0));
           L.dyn_scale = float(nv.getFloat("dyn_scale", 1.0));
           L.dyn_stride = size_t(nv.getInt("dyn_stride", 0));
@@ -1423,24 +1478,22 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
           // ... and its windows reach the last row and column: the unit cannot
           // be given fewer than the convolution writes, and a row it leaves
           // unread hangs a later pool (Pool2d's comment).
-          const auto reaches = [&](int in, int before, int after) {
-            const int k = int(nx["k"].asInt()), st = int(nx["stride"].asInt());
-            const int out = (in + before + after - k) / st + 1;
-            return (out - 1) * st - before + k >= in;
+          const auto reaches = [](const PoolNode& n, int in, int before, int after) {
+            const int out = (in + before + after - n.k) / n.stride + 1;
+            return (out - 1) * n.stride - before + n.k >= in;
           };
-          const bool whole = nx["op"].asStr() == "NpuPool" && reaches(d.outH(), int(nx["pads"].ints()[0]), int(nx["pads"].ints()[1])) &&
-                             reaches(d.outW(), int(nx["pads"].ints()[2]), int(nx["pads"].ints()[3]));
-          if (nx["op"].asStr() == "NpuPool" && whole && Impl::unitPools(int(nx["k"].asInt()), int(nx["stride"].asInt()), nx["pads"].ints()) && nx["in"][0].asInt() == L.out && readers[size_t(L.out)] == 1 &&
-              slices[size_t(L.out)] == 0 && p.npu[size_t(L.out)].root < 0) {
+          const bool pools = nx["op"].asStr() == "NpuPool" && nx["in"][0].asInt() == L.out && readers[size_t(L.out)] == 1 &&
+                             slices[size_t(L.out)] == 0 && p.npu[size_t(L.out)].root < 0;
+          const PoolNode n = pools ? poolOf(nx) : PoolNode{};
+          if (pools && n.unit() && reaches(n, d.outH(), n.top, n.bottom) && reaches(n, d.outW(), n.left, n.right)) {
             Conv2dDesc fd = d;
-            const auto pp = nx["pads"].ints();
             fd.max_pool.enabled = true;
-            fd.max_pool.kernel = int(nx["k"].asInt());
-            fd.max_pool.stride = int(nx["stride"].asInt());
-            fd.max_pool.pad_top = int(pp[0]);
-            fd.max_pool.pad_bottom = int(pp[1]);
-            fd.max_pool.pad_left = int(pp[2]);
-            fd.max_pool.pad_right = int(pp[3]);
+            fd.max_pool.kernel = n.k;
+            fd.max_pool.stride = n.stride;
+            fd.max_pool.pad_top = n.top;
+            fd.max_pool.pad_bottom = n.bottom;
+            fd.max_pool.pad_left = n.left;
+            fd.max_pool.pad_right = n.right;
             const int pool_out = check(nx["out"][0].asInt());
             try {
               L.conv = std::make_unique<Conv2d>(dev, fd, reinterpret_cast<const uint8_t*>(w.data), bias.data(), core);
@@ -1466,18 +1519,18 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
         d.in_h = X.h;
         d.in_w = X.w;
         d.channels = X.c;
-        d.kernel_h = d.kernel_w = int(nv["k"].asInt());
-        d.stride = int(nv["stride"].asInt());
-        const auto pads = nv["pads"].ints();
-        d.pad_top = int(pads[0]);
-        d.pad_bottom = int(pads[1]);
-        d.pad_left = int(pads[2]);
-        d.pad_right = int(pads[3]);
+        const PoolNode n = poolOf(nv);
+        d.kernel_h = d.kernel_w = n.k;
+        d.stride = n.stride;
+        d.pad_top = n.top;
+        d.pad_bottom = n.bottom;
+        d.pad_left = n.left;
+        d.pad_right = n.right;
         d.quant = quantOf(nv["q"]);
         d.fp16 = X.f16;
         if (X.f16 != Y.f16 || (X.f16 && X.q.scale != Y.q.scale)) fail("NpuPool: input and output formats differ");
         if (Y.c != d.channels || Y.h != d.outH() || Y.w != d.outW()) fail("NpuPool: output shape");
-        if (!Impl::unitPools(d.kernel_h, d.stride, pads)) {
+        if (!n.unit()) {
           Pending pd;
           pd.node = &nv;
           order.push_back(pd);
@@ -1490,6 +1543,9 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
         require(L.out, L.pool->outputBytes());
       } else if (op == "NpuAdd") {
         AddDesc d;
+        if (L.in2 < 0) fail("NpuAdd: two operands");
+        for (int t : {L.in, L.in2})
+          if (p.npu[size_t(t)].c != Y.c || p.npu[size_t(t)].h != Y.h || p.npu[size_t(t)].w != Y.w) fail("NpuAdd: operand and output shapes differ");
         d.h = Y.h;
         d.w = Y.w;
         d.c = Y.c;
@@ -1533,6 +1589,11 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
         d.minmax = uint32_t(nv.getInt("minmax", 0));
         d.offset_pend = uint32_t(nv.getInt("offset_pend", 0));
         d.reduce = nv.getInt("reduce", 0) != 0;
+        // The registers that say how wide a value and how long a surface is written: those the
+        // buffers are sized for (bits 29 .. 31, the output's precision: 0 int8, 1 .. 3 of 16 bits).
+        const uint32_t made_of = d.data_format >> 29;
+        if (Y.f16 ? made_of < 1 || made_of > 3 : made_of != 0) fail("NpuDpu: data_format does not fit the output tensor");
+        if (d.feature_mode != 0x1e5u && d.feature_mode != 0x800001e5u) fail("NpuDpu: an unknown feature_mode");
         if (d.reduce) d.c = X.c;  // (the input's channels, reduced to one atom)
         // The second input: the EW stage's operand, or (bn_mul_operand) the
         // BN stage's multiplier per channel, a [1, C, 1, 1] fp16 tensor.
@@ -1560,6 +1621,7 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
         d.c = X.c;
         d.fp16 = X.f16;
         if (X.f16 != Y.f16 || (X.f16 && X.q.scale != Y.q.scale)) fail("NpuUpsample: input and output formats differ");
+        if (Y.c != X.c || Y.h != 2 * X.h || Y.w != 2 * X.w) fail("NpuUpsample: output shape");
         L.up = std::make_unique<Upsample>(dev, d, core);
         require(L.in, L.up->inputBytes());
         require(L.out, L.up->outputBytes());
@@ -1589,6 +1651,8 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
     p.ops.push_back(std::move(L));
     order.push_back(pd);
   }
+  for (int o : p.outs)
+    if (!made[size_t(o)]) fail("output " + p.names[size_t(o)] + " is made by no operator");
   for (const Pending& pd : order)
     if (pd.node && (*pd.node)["op"].asStr() == "CpuToNpu") require(check((*pd.node)["out"][0].asInt()), p.plainBytes(check((*pd.node)["out"][0].asInt())));
   for (const Impl::In& in : p.ins)
@@ -1847,6 +1911,8 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
   }
   for (size_t r : roots) p.bufs[r] = p.pool[size_t(slot_of[r])].get();
   for (const Impl::In& in : p.ins)
+    if (p.npu[size_t(in.tensor)].raw && !p.bufs[size_t(in.tensor)]) fail("input " + p.names[size_t(in.tensor)] + " is read by no operator");
+  for (const Impl::In& in : p.ins)
     if (p.npu[size_t(in.tensor)].raw) p.cpu[size_t(in.tensor)].raw_ext = p.bufs[size_t(in.tensor)]->as<const uint8_t>();
 
   // CPU tensors the same way: inputs and outputs (and, debugging, every
@@ -1871,12 +1937,14 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
     std::vector<char> own(nt, 0);
     for (const Impl::In& in : p.ins) own[size_t(in.tensor)] = 1;
     for (int o : p.outs) own[size_t(o)] = 1;
-    std::vector<size_t> pooled;
+    std::vector<size_t> pooled, apart;  // (in the arena; with memory of their own)
+    size_t outside = 0;                 // (floats)
     for (size_t t = 0; t < nt; ++t) {
       cpu::Tensor& ct = p.cpu[t];
       if (p.npu[t].on || p.npu[t].raw || ct.ext || !ct.data.empty() || !ct.raw.empty()) continue;
       if (own[t] || cf[t] < 0) {
-        ct.data.assign(ct.numel(), 0.f);
+        apart.push_back(t);
+        outside += ct.numel();
         continue;
       }
       pooled.push_back(t);
@@ -1972,6 +2040,11 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
       base[k] = total;
       total += (blocks[k].floats + 15) / 16 * 16;  // 64-byte aligned blocks
     }
+    // (a damaged shape: an error here, not the system out of memory while the zeros are written)
+    outside += total;
+    if (double(outside) * sizeof(float) > double(sysconf(_SC_PHYS_PAGES)) * double(sysconf(_SC_PAGESIZE)))
+      fail(path + ": its tensors need more memory than this machine has");
+    for (size_t t : apart) p.cpu[t].data.assign(p.cpu[t].numel(), 0.f);
     p.arena.assign(total, 0.f);
     for (size_t t : pooled) p.cpu[t].ext = p.arena.data() + base[size_t(block_of[root(t)])];
     p.arena_bytes = total * sizeof(float);
@@ -2091,6 +2164,12 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
   p.fuseRmsNorm();
   p.fuseNpuToCpuBinary();
   for (Impl::Step& s : p.steps) s.node = nullptr;  // (the tree goes now)
+} catch (const Error&) {
+  throw;
+} catch (const std::bad_alloc&) {
+  fail(path + ": not enough memory to load it");
+} catch (const std::exception& e) {
+  fail(path + ": " + e.what());
 }
 
 Model::~Model() = default;

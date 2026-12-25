@@ -48,7 +48,7 @@ struct Value {
   size_t size() const { return kind == kList ? list.size() : kind == kMap ? map.size() : 0; }
   int64_t asInt() const {
     if (kind == kInt) return i;
-    if (kind == kFloat) return int64_t(f);
+    if (kind == kFloat && f > -9.2e18 && f < 9.2e18) return int64_t(f);
     fail("expected an integer");
   }
   double asFloat() const {
@@ -69,11 +69,13 @@ struct Value {
   }
   bool inFile() const { return at != nullptr; }
   std::vector<int64_t> ints() const {
+    if (kind != kList) fail("expected a list");
     std::vector<int64_t> v;
     for (const Value& x : list) v.push_back(x.asInt());
     return v;
   }
   std::vector<float> floats() const {
+    if (kind != kList) fail("expected a list");
     std::vector<float> v;
     for (const Value& x : list) v.push_back(float(x.asFloat()));
     return v;
@@ -91,6 +93,22 @@ class Parser {
   /// `refs`: the file is format 4 (a large blob may be named again by reference).
   Parser(const char* p, size_t n, bool refs = false) : refs_(refs), p_(p), n_(n) {}
   Value parse() {
+    // (a file's tree is 5 deep: what goes on and on would end the stack)
+    if (depth_ >= kDepth) Value::fail("corrupt model file (nested too deeply)");
+    ++depth_;
+    Value v = one();
+    --depth_;
+    return v;
+  }
+
+  static constexpr int kDepth = 64;
+  static constexpr size_t kShared = size_t(1) << 16;  // (mpack.py's SHARED)
+  static constexpr size_t kInPlace = kShared;          // (every blob a reference may name is in place)
+  static constexpr uint8_t kRef = 7;
+
+ private:
+  int depth_ = 0;
+  Value one() {
     Value v;
     const uint8_t tag = get<uint8_t>();
     v.kind = Value::Kind(tag);
@@ -120,6 +138,7 @@ class Parser {
       }
       case Value::kList: {
         const uint32_t n = get<uint32_t>();
+        if (n > n_ - pos_) Value::fail("truncated model file");  // (a value is a byte at least)
         v.list.reserve(n);
         for (uint32_t k = 0; k < n; ++k) v.list.push_back(parse());
         break;
@@ -137,11 +156,6 @@ class Parser {
     return v;
   }
 
-  static constexpr size_t kShared = size_t(1) << 16;  // (mpack.py's SHARED)
-  static constexpr size_t kInPlace = kShared;          // (every blob a reference may name is in place)
-  static constexpr uint8_t kRef = 7;
-
- private:
   // Format 4 (refs): the blobs a reference may name, in file order.
   bool refs_ = false;
   std::vector<Value::Span> shared_;

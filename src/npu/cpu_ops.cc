@@ -1622,7 +1622,16 @@ Kernel buildConcat(const Value& n, const std::vector<Tensor*>& in, Tensor* y) {
   for (int64_t d = 0; d < axis; ++d) outer *= y->shape[size_t(d)];
   std::vector<int64_t> blk;
   for (Tensor* t : in) blk.push_back(outer ? int64_t(t->numel()) / std::max<int64_t>(1, outer) : 0);
-  const int64_t oblk = std::accumulate(blk.begin(), blk.end(), int64_t(0));
+  int64_t oblk = std::accumulate(blk.begin(), blk.end(), int64_t(0));
+  if (outer * oblk > int64_t(y->numel())) {
+    // A part with more outer rows than the output gives its leading ones (cpu_check.cc: leading()).
+    oblk = 0;
+    for (size_t k = 0; k < in.size(); ++k) {
+      blk[k] = 1;
+      for (size_t d = size_t(axis); d < in[k]->shape.size(); ++d) blk[k] *= in[k]->shape[d];
+      oblk += blk[k];
+    }
+  }
   return [=] {
     float* Y = y->ptr();
     // Outer rows on all cores; a short block (NeuFlow's coordinates: one
@@ -1696,7 +1705,7 @@ Kernel buildSlice(const Value& n, Tensor* x, Tensor* y) {
   int64_t base = 0;
   for (size_t d = 0; d < ist.size(); ++d) {
     base += starts[d] * ist[d];
-    st[d] = steps[d] * ist[d];
+    st[d] = y->shape[d] > 1 ? steps[d] * ist[d] : 0;  // (one element: its step may be anything)
   }
   return strided(x, y, base, st);
 }
@@ -1817,6 +1826,7 @@ Kernel buildGatherElements(const Value& n, Tensor* x, Tensor* ind, Tensor* y) {
         if (int64_t(d) == axis) {
           int64_t v = int64_t(ind->ptr()[q]);
           if (v < 0) v += dim;
+          if (v < 0 || v >= dim) fail("GatherElements: index out of range");
           off += v * ist[d];
         } else {
           off += i * ist[d];
@@ -1935,7 +1945,7 @@ Taps resizeTaps(const std::string& mode, const std::string& ctm, const std::stri
       t.w.push_back(1.f);
     } else if (mode == "linear") {
       const float xc = std::min(std::max(x, 0.f), float(in - 1));
-      const int64_t x0 = int64_t(std::floor(xc));
+      const int64_t x0 = std::min<int64_t>(std::max<int64_t>(int64_t(std::floor(xc)), 0), in - 1);
       const int64_t x1 = std::min(x0 + 1, in - 1);
       const float f = xc - float(x0);
       t.idx.push_back(x0);
@@ -2443,6 +2453,7 @@ Kernel buildPreprocess(const Value& n, Tensor* x, Tensor* y) {
 }  // namespace
 
 Kernel build(const Value& n, const std::vector<Tensor*>& in, const std::vector<Tensor*>& out) {
+  check(n, in, out);
   const std::string op = n["op"].asStr();
   auto I = [&](size_t k) -> Tensor* { return k < in.size() ? in[k] : nullptr; };
   Tensor* y = out.empty() ? nullptr : out[0];

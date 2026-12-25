@@ -171,6 +171,7 @@ Kernel einsum(const Value& n, const std::vector<Tensor*>& in, Tensor* y) {
   size_t dots = 0;
   for (size_t k = 0; k < terms.size(); ++k) {
     const size_t e = terms[k].find("...");
+    if (e != std::string::npos && terms[k].size() > in[k]->shape.size() + 3) fail("Einsum: a subscript per axis");
     if (e != std::string::npos) dots = std::max(dots, in[k]->shape.size() + 3 - terms[k].size());
   }
   auto expand = [&](std::string t, size_t rank) {
@@ -212,6 +213,16 @@ Kernel einsum(const Value& n, const std::vector<Tensor*>& in, Tensor* y) {
       if (in[k]->shape[d] != 1) st[k][names.find(terms[k][d])] += s[d];
   }
   const size_t no = rhs.size();
+  int64_t made = 1, all_ = 1;  // (the output's elements; every index's, summed ones too)
+  for (size_t d = 0; d < dim.size(); ++d) {
+    if (dim[d] < 0 || (dim[d] && all_ > (int64_t(1) << 62) / dim[d])) fail("Einsum: a size out of range");
+    all_ *= dim[d];
+    if (d + 1 == no) made = all_;
+  }
+  for (size_t k = 0; k < terms.size(); ++k)
+    for (size_t d = 0; d < terms[k].size(); ++d)
+      if (in[k]->shape[d] != 1 && in[k]->shape[d] != dim[names.find(terms[k][d])]) fail("Einsum: axes of one name differ");
+  if (int64_t(y->numel()) != made) fail("Einsum: the output's size");
   const int64_t sums = product(dim, no, dim.size());
   return [=] {
     const Shape all = strides(dim);
@@ -366,6 +377,7 @@ Kernel buildIndex(const std::string& op, const Value& n, const std::vector<Tenso
     return [=] {
       for (int64_t k = 0, m = int64_t(x->numel()); k < m; ++k) {
         const int64_t b = k / st[ba] % x->shape[ba], t = k / st[ta] % x->shape[ta], L = int64_t(len->ptr()[b]);
+        if (L > x->shape[ta]) fail("ReverseSequence: a length past the time axis");
         y->ptr()[t < L ? k + (L - 1 - 2 * t) * st[ta] : k] = x->ptr()[k];
       }
     };

@@ -58,10 +58,20 @@ struct Tensor {
 
 using Kernel = std::function<void()>;
 
+/// The most elements a tensor of a model file may have (8 GB of floats), and
+/// the largest size, stride or padding: a product of two fits 64 bits.
+constexpr int64_t kMaxElements = (int64_t(1) << 31) - 1;
+
 /// The kernel for runtime node `node` reading `in` (nullptr where an
 /// optional input is omitted) and writing `out`, every attribute resolved.
-/// Throws rcdl::Error for an operator or attribute it does not support.
+/// Throws rcdl::Error for an operator or attribute it does not support, and
+/// for one that would leave its tensors (check()).
 Kernel build(const mpack::Value& node, const std::vector<Tensor*>& in, const std::vector<Tensor*>& out);
+
+/// Throws rcdl::Error unless the node's shapes and attributes keep its kernel
+/// inside the tensors `in` and `out` (cpu_check.cc). Indices the model itself
+/// computes are checked by the kernels that use them.
+void check(const mpack::Value& node, const std::vector<Tensor*>& in, const std::vector<Tensor*>& out);
 
 /// Those of cpu_index.cc, or nullptr: gathers, scatters, TopK and the less
 /// common arithmetic.
