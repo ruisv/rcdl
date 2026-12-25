@@ -6,6 +6,11 @@ All notable changes to RCDL are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres
 to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- **fp16 compiler: a batch of more than one element lost the range of tensors past fp16's comfortable limit after unrolling, and could run attention on the NPU with wrong results.** `unroll_batch` names each element's tensors `<name>#b<k>:<i>`, but the range map (`amax`, and the `big` set of tensors over 32768 kept on the CPU) stripped only a trailing `#b<k>`, so its entries never reached the unrolled copies. In a batch=2 vision transformer the first attention layer (scores peaking near 65000) was fused into the NPU and its output cosine fell to 0.32, while batch=1 was accurate. The copies now inherit the original's `amax` and `big` entries: batch 2, 3 and 4 match onnxruntime (relative error 0.15–0.29%, cosine 0.999997 or more) on the RK3576 and RK3588.
+
 ## [0.12.1] - 2026-12-22
 
 ### Changed

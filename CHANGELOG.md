@@ -4,6 +4,11 @@
 
 RCDL 的所有重要变更都记录在这里。格式遵循 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/spec/v2.0.0.html)。
 
+## [未发布]
+
+### 修复
+- **fp16 编译器：batch 大于 1 的模型展开后，超出 fp16 舒适范围的张量丢失了范围信息，注意力可能被放到 NPU 上并算错。** `unroll_batch` 给每个元素的张量命名为 `<name>#b<k>:<i>`，而范围表（`amax`，以及留在 CPU 上的 `big` 集合，即大于 32768 的张量）只剥掉结尾的 `#b<k>`，展开后的副本没有继承。一个 batch=2 的视觉 Transformer 的第一层注意力（分数峰值近 65000）被融合进 NPU，输出余弦相似度降到 0.32，而 batch=1 准确。现在副本继承原张量的 `amax` 与 `big`：RK3576 与 RK3588 上 batch=2、3、4 均与 onnxruntime 一致（相对误差 0.15–0.29%，余弦 ≥ 0.999997）。
+
 ## [0.12.1] - 2026-12-22
 
 ### 变更
