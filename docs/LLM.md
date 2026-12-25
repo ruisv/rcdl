@@ -797,8 +797,9 @@ rcdl-cli -m startlux-decision-v1.1-0.8b-instant-w8 --decide request-with-images.
   with `<|System|>`, `<|User|>`, `<|Bot|>` and `<|Tool|>` markers.
 
 ```bash
-python python/rcdl/llm/convert.py MiniCPM5-2B minicpm5-2b-w8 --precision w8
-python python/rcdl/llm/convert.py Nanbeige4.3-3B nanbeige4.3-3b-w8 --precision w8
+# These two state Apache-2.0 without a LICENSE file: give its text (https://www.apache.org/licenses/LICENSE-2.0.txt)
+python python/rcdl/llm/convert.py MiniCPM5-2B minicpm5-2b-w8 --precision w8 --license LICENSE-2.0.txt
+python python/rcdl/llm/convert.py Nanbeige4.3-3B nanbeige4.3-3b-w8 --precision w8 --license LICENSE-2.0.txt
 python python/rcdl/llm/convert.py Spark-X2.6-4B spark-x2.6-4b-w8 --precision w8
 rcdl-cli -m minicpm5-2b-w8 -p "用两句话介绍一下长江。"
 rcdl-cli -m nanbeige4.3-3b-w8 --space-split 12 -p "用两句话介绍一下长江。"
