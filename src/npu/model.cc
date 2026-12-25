@@ -439,7 +439,8 @@ struct Model::Impl {
             if (!t) continue;  // (an input left out)
             const std::vector<int64_t>& s = t->shape;
             const size_t n = t->numel();
-            const bool per = n == 1 || (n == C && (s.size() == 1 || (s.size() >= 3 && s[s.size() - 1] == 1 && s[s.size() - 2] == 1 &&
+            // ([C] is a value per channel to a BatchNormalization alone: the others spread it over the last axis)
+            const bool per = n == 1 || (n == C && ((s.size() == 1 && op == "BatchNormalization") || (s.size() >= 3 && s[s.size() - 1] == 1 && s[s.size() - 2] == 1 &&
                                                                s[s.size() - 3] == int64_t(C))));
             ok = per && const_tensors.count(int(t - cpu.data())) != 0;
           }

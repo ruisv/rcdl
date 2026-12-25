@@ -191,3 +191,20 @@ def test_operators_with_parameters(shape, precision, tmp_path):
         q = net.add("QuantizeLinear", [net.layer("x"), s, z], **a)
         net.end(net.add("DequantizeLinear", [q, s, z], **a), f"QuantizeLinear axis {ax}")
     judge(net, precision, tmp_path)
+
+
+@runs
+@pytest.mark.parametrize("op", ["Sub", "Div"])
+@pytest.mark.parametrize("c", [(16,), (1, 16), (16, 1), (16, 1, 1)], ids=name)
+def test_the_runtimes_int8_table(op, c, tmp_path, monkeypatch):
+    """c - x and c / x between two int8 convolutions, one table a channel in the runtime: only for a value per channel.
+    The file as the compilers up to 0.13.0 wrote it, a [16] along the width as it is."""
+    monkeypatch.setattr(ir, "last_axis_constants", lambda g: None)
+    net = Net((1, 16, 16, 16), 7)
+    y = net.layer("x")
+    if op == "Div":
+        y = net.add("Add", [net.add("Relu", [y]), net.k(np.array(1, F))])
+    y = net.add(op, [net.k(net.rng.uniform(.5, 3, c).astype(F)), y])
+    y = net.layer(y)
+    net.end(y, f"{op} {list(c)}", net.shape)
+    judge(net, "int8", tmp_path)
