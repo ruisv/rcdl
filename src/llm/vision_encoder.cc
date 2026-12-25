@@ -51,17 +51,15 @@ struct Npy {
 Npy parseNpy(const std::string& raw, const std::string& name) {
   RCDL_REQUIRE(raw.size() >= 10 && raw.compare(0, 6, "\x93NUMPY") == 0, (name + ": not a .npy file").c_str());
   const int major = uint8_t(raw[6]);
-  size_t hlen_pos = 8, hstart = 10;
+  size_t hstart = 10;
   uint32_t hlen;
   if (major == 1) {
     hlen = u16le(raw, 8);
   } else {
     RCDL_REQUIRE(raw.size() >= 12, (name + ": short .npy header").c_str());
     hlen = u32le(raw, 8);
-    hlen_pos = 8;
     hstart = 12;
   }
-  (void)hlen_pos;
   RCDL_REQUIRE(hstart + hlen <= raw.size(), (name + ": truncated .npy header").c_str());
   const std::string h = raw.substr(hstart, hlen);
   Npy out;
@@ -87,6 +85,7 @@ Npy parseNpy(const std::string& raw, const std::string& name) {
     char* end = nullptr;
     const long long v = std::strtoll(shape.c_str() + p, &end, 10);
     if (end == shape.c_str() + p) break;
+    RCDL_REQUIRE(v >= 0 && v <= (1 << 24), (name + ": bad shape in .npy header").c_str());
     out.shape.push_back(int64_t(v));
     p = size_t(end - shape.c_str());
   }
@@ -120,7 +119,7 @@ std::vector<std::pair<std::string, Npy>> readNpz(const std::string& path) {
     cd += 46 + size_t(nlen) + elen + clen;
     if (name.size() < 4 || name.compare(name.size() - 4, 4, ".npy") != 0) continue;
     RCDL_REQUIRE(method == 0, ("vision tables: " + name + " is compressed (only stored npz entries are read)").c_str());
-    RCDL_REQUIRE(loff + 30 <= zip.size() && u32le(zip, size_t(loff)) == 0x04034b50u, "vision tables: bad zip local header");
+    RCDL_REQUIRE(size_t(loff) + 30 <= zip.size() && u32le(zip, size_t(loff)) == 0x04034b50u, "vision tables: bad zip local header");
     const size_t lstart = size_t(loff) + 30 + u16le(zip, size_t(loff) + 26) + u16le(zip, size_t(loff) + 28);
     RCDL_REQUIRE(lstart + csize <= zip.size(), "vision tables: truncated zip entry");
     out.emplace_back(name.substr(0, name.size() - 4), parseNpy(zip.substr(lstart, csize), name));
@@ -150,12 +149,13 @@ struct VisionEncoder::Impl {
                  "vision image's sides must be positive multiples of 32");
     *gh = h / patch;
     *gw = w / patch;
-    RCDL_REQUIRE((*gh) * (*gw) <= capacity, "image is past the vision encoder's patch budget");
+    RCDL_REQUIRE(int64_t(*gh) * int64_t(*gw) <= capacity, "image is past the vision encoder's patch budget");
   }
 
   void targetSize(int height, int width, int* oh, int* ow) const {
     const int factor = patch * merge;
-    RCDL_REQUIRE(height > 0 && width > 0, "an image's sides must be positive");
+    RCDL_REQUIRE(height > 0 && width > 0 && height <= 32768 && width <= 32768,
+                 "an image's sides must be 1 to 32768 pixels");  // (h * w below stays within int)
     RCDL_REQUIRE(max_pixels >= factor * factor, "max_pixels must be at least factor * factor");
     RCDL_REQUIRE(double(std::max(height, width)) / double(std::min(height, width)) <= 200.0,
                  "an image's aspect ratio must be under 200");
@@ -204,7 +204,7 @@ struct VisionEncoder::Impl {
         RCDL_REQUIRE(kv.second.shape.size() == 2, "vision tables: pos_embed is not 2-D");
         pos_rows = int(kv.second.shape[0]);
         pos_dim = int(kv.second.shape[1]);
-        RCDL_REQUIRE(kv.second.data.size() == size_t(pos_rows) * size_t(pos_dim) * 4,
+        RCDL_REQUIRE(pos_rows > 0 && pos_dim > 0 && kv.second.data.size() == size_t(pos_rows) * size_t(pos_dim) * 4,
                      "vision tables: pos_embed size mismatch");
         pos_embed.resize(size_t(pos_rows) * size_t(pos_dim));
         std::memcpy(pos_embed.data(), kv.second.data.data(), kv.second.data.size());
@@ -250,23 +250,23 @@ VisionEncoder VisionEncoder::load(const std::string& model_dir, int npu_core) {
     const json::Value* v = vis->find(k);
     return v && v->type == json::Value::kString ? v->str : def;
   };
-  auto num = [&](const char* k, double def = 0) -> double {
+  auto num = [&](const char* k, int def = 0) -> int {
     const json::Value* v = vis->find(k);
-    return v && v->type == json::Value::kNumber ? v->num : def;
+    return v && v->type == json::Value::kNumber ? v->integer() : def;
   };
   impl->file = str("file");
   impl->tables = str("tables");
   RCDL_REQUIRE(!impl->file.empty() && !impl->tables.empty(),
                "model.json's vision block names no encoder file / tables");
-  impl->capacity = int(num("patches", 0));
-  impl->patch = int(num("patch", 16));
-  impl->merge = int(num("merge", 2));
-  impl->temporal = int(num("temporal", 2));
-  impl->min_pixels = int(num("min_pixels", 0));
-  impl->max_pixels = int(num("max_pixels", 0));
-  impl->image_token = int(num("image_token", -1));
+  impl->capacity = num("patches", 0);
+  impl->patch = num("patch", 16);
+  impl->merge = num("merge", 2);
+  impl->temporal = num("temporal", 2);
+  impl->min_pixels = num("min_pixels", 0);
+  impl->max_pixels = num("max_pixels", 0);
+  impl->image_token = num("image_token", -1);
   impl->placeholder = str("placeholder", impl->placeholder);
-  RCDL_REQUIRE(impl->capacity > 0 && impl->image_token >= 0, "model.json's vision block is incomplete");
+  RCDL_REQUIRE(impl->capacity > 0 && impl->capacity <= (1 << 16) && impl->image_token >= 0 && impl->max_pixels <= (1 << 28), "model.json's vision block is incomplete");
   RCDL_REQUIRE(impl->patch == 16 && impl->merge == 2 && impl->temporal == 2,
                "this vision encoder's patch geometry is not supported by rcdl::llm::VisionEncoder");
   if (const json::Value* m = vis->find("mean"))
@@ -279,10 +279,10 @@ VisionEncoder VisionEncoder::load(const std::string& model_dir, int npu_core) {
   return VisionEncoder(std::move(impl));
 }
 
-int VisionEncoder::image_token() const { return p_->image_token; }
+int VisionEncoder::imageToken() const { return p_->image_token; }
 const std::string& VisionEncoder::placeholder() const { return p_->placeholder; }
 int VisionEncoder::factor() const { return p_->patch * p_->merge; }
-void VisionEncoder::target_size(int height, int width, int* out_height, int* out_width) const {
+void VisionEncoder::targetSize(int height, int width, int* out_height, int* out_width) const {
   p_->targetSize(height, width, out_height, out_width);
 }
 int VisionEncoder::tokens(int height, int width) const {

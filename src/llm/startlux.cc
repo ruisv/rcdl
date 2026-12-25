@@ -2,14 +2,14 @@
 //
 // StartLux-Decision models, C++: prompt format, letter read-out, knock-out choice lists,
 // AutoThink thoughts, and the /v1/systemone JSON in and out. The reference is
-// StartLuxLabs/StartLux-Decision (startlux_decide/{prompt,readout,pipeline,modelcfg}.py);
+// StartLuxLabs/StartLux-Decision (startlux_decide/{prompt,readout,pipeline,modelcfg}.py, Apache-2.0,
+// ported here: see NOTICE);
 // the prompt template is the model's qwen3.5 chat template, which ChatFormat renders
 // identically.
 #include "rcdl/llm/startlux.h"
 
 #include <algorithm>
 #include <cctype>
-#include <charconv>
 #include <cstdlib>
 #include <cmath>
 #include <cstdint>
@@ -18,13 +18,14 @@
 #include <fstream>
 #include <limits>
 #include <optional>
-#include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
 #include "json.h"
+#include "json_text.h"
 #include "rcdl/core/status.h"
 #include "rcdl/llm/chat_format.h"
 #include "rcdl/llm/image.h"
@@ -35,7 +36,7 @@
 namespace rcdl::llm {
 namespace {
 
-[[noreturn]] void fail(const std::string& what) { throw std::runtime_error("RCDL startlux: " + what); }
+[[noreturn]] void fail(const std::string& what) { throw Error(-1, "RCDL startlux: " + what); }
 
 std::string read_file(const std::string& path) {
   std::ifstream f(path, std::ios::binary);
@@ -73,73 +74,11 @@ Value jobj() {
   return v;
 }
 
-std::string py_float(double x) {
-  char buf[64];
-  const auto r = std::to_chars(buf, buf + sizeof buf, x);
-  if (r.ec != std::errc()) {
-    std::snprintf(buf, sizeof buf, "%.17g", x);
-    return buf;
-  }
-  std::string s(buf, r.ptr);
-  if (s.find('.') == std::string::npos && s.find('e') == std::string::npos && s.find('E') == std::string::npos &&
-      s.find("inf") == std::string::npos && s.find("nan") == std::string::npos)
-    s += ".0";
-  return s;
-}
-
-std::string py_number(const Value& v) {
-  if (v.is_int && std::fabs(v.num) < 9.0e18) {
-    char buf[32];
-    if (v.num == 0) return "0";
-    std::snprintf(buf, sizeof buf, "%.0f", v.num);
-    return buf;
-  }
-  return py_float(v.num);
-}
-
-std::string dump_string(const std::string& s) {
-  std::string o = "\"";
-  for (const unsigned char c : s) {
-    switch (c) {
-      case '"': o += "\\\""; break;
-      case '\\': o += "\\\\"; break;
-      case '\b': o += "\\b"; break;
-      case '\f': o += "\\f"; break;
-      case '\n': o += "\\n"; break;
-      case '\r': o += "\\r"; break;
-      case '\t': o += "\\t"; break;
-      default:
-        if (c < 0x20) {
-          char buf[8];
-          std::snprintf(buf, sizeof buf, "\\u%04x", c);
-          o += buf;
-        } else {
-          o += char(c);
-        }
-    }
-  }
-  return o + "\"";
-}
-
-std::string dump_json(const Value& v) {
-  switch (v.type) {
-    case Value::kNull: return "null";
-    case Value::kBool: return v.b ? "true" : "false";
-    case Value::kNumber: return py_number(v);
-    case Value::kString: return dump_string(v.str);
-    case Value::kArray: {
-      std::string o = "[";
-      for (size_t i = 0; i < v.arr.size(); ++i) o += (i ? ", " : "") + dump_json(v.arr[i]);
-      return o + "]";
-    }
-    case Value::kObject: {
-      std::string o = "{";
-      for (size_t i = 0; i < v.obj.size(); ++i)
-        o += (i ? ", " : "") + dump_string(v.obj[i].first) + ": " + dump_json(v.obj[i].second);
-      return o + "}";
-    }
-  }
-  return "null";
+/// A whole number of at least lo, cut to 2^30 (a budget or a length no context reaches).
+int whole(const Value& v, int lo, const std::string& what) {
+  if (v.type != Value::kNumber || v.num < lo || v.num != std::floor(v.num))
+    fail(what + " must be an integer >= " + std::to_string(lo));
+  return int(std::min(v.num, double(1 << 30)));
 }
 
 Value parse_json(const std::string& text, const std::string& what) {
@@ -155,33 +94,28 @@ std::string py_scalar_string(const Value& v) {
     case Value::kString: return v.str;
     case Value::kNull: return "None";
     case Value::kBool: return v.b ? "True" : "False";
-    case Value::kNumber: return py_number(v);
-    default: return dump_json(v);
+    case Value::kNumber: return json_text::pyNumber(v);
+    default: return json_text::dumpJson(v);
   }
 }
 
 // ── small text helpers (the reference's str.strip, _norm, _BARE) ─────────────────────────
 
-bool is_ascii_ws(char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v'; }
-
-std::string trim_ws(const std::string& s) {
-  size_t a = 0, b = s.size();
-  while (a < b && is_ascii_ws(s[a])) ++a;
-  while (b > a && is_ascii_ws(s[b - 1])) --b;
-  return s.substr(a, b - a);
-}
+std::string trim_ws(const std::string& s) { return json_text::strip(s); }
 
 std::string norm_id(const std::string& s) {
   std::string o;
   bool pending_space = false;
-  for (const char c : s) {
-    if (c == '_' || c == '-' || is_ascii_ws(c)) {
+  for (size_t i = 0, n = 0; i < s.size(); i += n) {
+    const uint32_t cp = json_text::codePointAt(s, i, &n);
+    if (cp == '_' || cp == '-' || json_text::pySpace(cp)) {
       pending_space = true;
       continue;
     }
     if (pending_space && !o.empty()) o += ' ';
     pending_space = false;
-    o += (c >= 'A' && c <= 'Z') ? char(c - 'A' + 'a') : c;
+    if (cp >= 'A' && cp <= 'Z') o += char(cp - 'A' + 'a');  // (ASCII only: other letters compare as written)
+    else o.append(s, i, n);
   }
   return o;
 }
@@ -266,12 +200,12 @@ std::string state_text(const Value& state) {
   if (state.type == Value::kNull || (state.type == Value::kArray && state.arr.empty()) ||
       (state.type == Value::kObject && state.obj.empty()))
     return "";
-  return dump_json(annotate_indices(state));
+  return json_text::dumpJson(annotate_indices(state));
 }
 
 std::optional<std::string> value_text(const Value& v) {
   if (v.type == Value::kNull) return std::nullopt;
-  const std::string s = trim_ws(v.type == Value::kString ? v.str : dump_json(v));
+  const std::string s = trim_ws(v.type == Value::kString ? v.str : json_text::dumpJson(v));
   if (s.empty()) return std::nullopt;
   return s;
 }
@@ -312,7 +246,9 @@ std::vector<std::pair<std::string, std::optional<std::string>>> choice_pairs(con
   if (crit->type == Value::kObject) {
     for (const auto& kv : crit->obj) out.emplace_back(kv.first, value_text(kv.second));
   } else if (crit->type == Value::kArray) {
-    for (const Value& c : crit->arr) out.emplace_back(py_scalar_string(c), std::nullopt);
+    std::unordered_set<std::string> seen;  // (an option listed twice is one)
+    for (const Value& c : crit->arr)
+      if (std::string id = py_scalar_string(c); seen.insert(id).second) out.emplace_back(std::move(id), std::nullopt);
   } else {
     fail("a choice question needs criteria: {option: description} or a list of options");
   }
@@ -338,7 +274,7 @@ Row build_row(const std::string& state_text_value, const Value& spec,
   if (!insv) insv = spec.find("question");
   std::string ins;
   if (insv && insv->type != Value::kNull) {
-    const std::string raw = insv->type == Value::kString ? insv->str : dump_json(*insv);
+    const std::string raw = insv->type == Value::kString ? insv->str : json_text::dumpJson(*insv);
     ins = trim_ws(raw);
   }
   if (t == "noul" && ins.empty()) ins = kNoulInstructions;
@@ -387,7 +323,7 @@ Row build_row(const std::string& state_text_value, const Value& spec,
     fail("a question needs 2 to 26 options in one pass, got " + std::to_string(row.options.size()));
   std::vector<std::string> ids;
   for (const auto& o : row.options) {
-    if (trim_ws(o.id).empty() || o.id.size() > 200 || o.id.find('\n') != std::string::npos ||
+    if (trim_ws(o.id).empty() || json_text::lengthOf(o.id) > 200 || o.id.find('\n') != std::string::npos ||
         o.id.find('\r') != std::string::npos)
       fail("bad option id \"" + o.id + "\"");
     if (std::find(ids.begin(), ids.end(), o.id) != ids.end()) fail("duplicate option id");
@@ -508,12 +444,6 @@ const char* kClose = "\n</think>\n\n";
 const char* kReleasePrefix = "Let me work through this carefully, step by step.\n";
 constexpr int kContextMargin = 64, kMinRoom = 32;
 
-std::string rtrim(const std::string& s) {
-  size_t b = s.size();
-  while (b > 0 && is_ascii_ws(s[b - 1])) --b;
-  return s.substr(0, b);
-}
-
 }  // namespace
 
 struct StartLuxDecider::Impl {
@@ -549,7 +479,7 @@ struct StartLuxDecider::Impl {
   std::string plain_prompt(const std::vector<ChatMessage>& msgs) const { return render(msgs, false); }
   std::string think_prompt(const std::vector<ChatMessage>& msgs) const {
     std::string text = render(msgs, true);
-    const std::string r = rtrim(text);
+    const std::string r = json_text::rstrip(text);
     if (r.size() < 7 || r.compare(r.size() - 7, 7, "<think>") != 0) text += "<think>\n";
     return text;
   }
@@ -587,10 +517,12 @@ struct StartLuxDecider::Impl {
         fail("image " + std::to_string(k + 1) + " is not a readable image (" + e.what() + ")");
       }
       PreparedImage p;
-      vision_->target_size(img.height, img.width, &p.height, &p.width);
+      vision_->targetSize(img.height, img.width, &p.height, &p.width);
       const RgbImage prep = resizeBicubic(img, p.height, p.width);
       p.tokens = vision_->tokens(p.height, p.width);
       p.rows = vision_->embed(prep.rgb.data(), p.height, p.width);
+      if (p.rows.size() != size_t(p.tokens) * size_t(model_.info().hidden))
+        fail("the vision encoder's rows are not of this language model's width");
       out.push_back(std::move(p));
     }
     return out;
@@ -648,7 +580,7 @@ struct StartLuxDecider::Impl {
       m.ids.assign(raw.begin(), raw.end());
       return m;
     }
-    const int pad = vision_->image_token();
+    const int pad = vision_->imageToken();
     int cur = 0;
     size_t k = 0;
     for (const int t : raw) {
@@ -699,7 +631,10 @@ struct StartLuxDecider::Impl {
     std::vector<float> z(static_cast<size_t>(k));
     model_.tokenLogits(hidden.data(), 1, letters_.data(), k, z.data());
     std::vector<double> zd(static_cast<size_t>(k));
-    for (int i = 0; i < k; ++i) zd[size_t(i)] = z[size_t(i)];
+    for (int i = 0; i < k; ++i) {
+      if (!std::isfinite(z[size_t(i)])) fail("the model gave a logit that is no number");
+      zd[size_t(i)] = z[size_t(i)];
+    }
     return softmax_temp(zd, temperature(type));
   }
 
@@ -712,7 +647,7 @@ struct StartLuxDecider::Impl {
     const MixedPrompt prompt = expand_prompt(base + prefix, images);
     const int n_prompt = int(prompt.ids.size());
     const int ctx = model_.info().max_context;
-    if (n_prompt + budget > ctx) budget = std::max(0, ctx - n_prompt - kContextMargin);
+    if (budget > ctx - n_prompt) budget = std::max(0, ctx - n_prompt - kContextMargin);
     SamplingParams sp;
     sp.temp = float(sample_temp_);
     sp.top_p = float(sample_top_p_);
@@ -727,7 +662,7 @@ struct StartLuxDecider::Impl {
     const int V = model_.info().vocab;
     const float* logits = prompt.mixed
                               ? model_.feedMixed(prompt.ids.data(), n_prompt, prompt.rows.data(), prompt.pos3.data(),
-                                                 vision_->image_token())
+                                                 vision_->imageToken())
                               : model_.feed(prompt.ids.data(), n_prompt);
     std::vector<int32_t> gen;
     std::string text;
@@ -1019,8 +954,8 @@ StartLuxDecider StartLuxDecider::load(const std::string& model_dir, const LoadOp
   const Value dc = parse_json(read_file(dcfg_path), dcfg_path);
 
   auto model = std::make_unique<Model>(Model::load(model_dir, options));
-  Tokenizer tok = Tokenizer::load_model(model_dir);
-  ChatFormat fmt = ChatFormat::load_model(model_dir);
+  Tokenizer tok = Tokenizer::loadModel(model_dir);
+  ChatFormat fmt = ChatFormat::loadModel(model_dir);
   auto impl = std::make_unique<Impl>(std::move(model), std::move(tok), std::move(fmt));
   impl->dir = model_dir;
   {
@@ -1057,9 +992,7 @@ StartLuxDecider StartLuxDecider::load(const std::string& model_dir, const LoadOp
     impl->letters_.resize(26);
     for (int i = 0; i < 26; ++i) {
       const Value& v = letters->arr[size_t(i)];
-      if (v.type != Value::kNumber || v.num != std::floor(v.num))
-        fail("decision_config.json: letter_token_ids must be token ids (integers)");
-      impl->letters_[size_t(i)] = int32_t(v.num);
+      impl->letters_[size_t(i)] = whole(v, 0, "decision_config.json: letter_token_ids");
     }
   }
 
@@ -1082,17 +1015,17 @@ StartLuxDecider StartLuxDecider::load(const std::string& model_dir, const LoadOp
       fail("decision_config.json: wide_choice must be an object");
     if (wc->type == Value::kObject) {
       if (const Value* v = wc->find("group")) {
-        if (v->type != Value::kNumber || v->num < 2 || v->num > double(kMaxOptions)) fail("wide_choice.group out of range");
-        impl->wide_group_ = int(v->num);
+        impl->wide_group_ = whole(*v, 2, "wide_choice.group");
+        if (impl->wide_group_ > kMaxOptions) fail("wide_choice.group out of range");
       }
       if (const Value* v = wc->find("keep")) {
-        if (v->type != Value::kNumber || v->num < 1 || v->num > impl->wide_group_) fail("wide_choice.keep out of range");
-        impl->wide_keep_ = int(v->num);
+        impl->wide_keep_ = whole(*v, 1, "wide_choice.keep");
       }
       if (const Value* v = wc->find("residual")) {
         if (v->type != Value::kNumber || v->num < 0 || v->num >= 1) fail("wide_choice.residual out of range");
         impl->wide_residual_ = v->num;
       }
+      if (impl->wide_keep_ > impl->wide_group_) fail("wide_choice.keep out of range");
     }
   }
   if (!at) {
@@ -1118,16 +1051,14 @@ StartLuxDecider StartLuxDecider::load(const std::string& model_dir, const LoadOp
       impl->default_mix_ = v->num;
     }
     if (const Value* v = at->find("budget")) {
-      if (v->type != Value::kNumber || v->num < 1) fail("auto_think.budget must be an integer >= 1");
-      impl->default_budget_ = int(v->num);
+      impl->default_budget_ = whole(*v, 1, "auto_think.budget");
     }
     if (const Value* v = at->find("prefix")) {
       if (v->type != Value::kString) fail("auto_think.prefix must be a string");
       impl->prefix_ = v->str;
     }
     if (const Value* v = at->find("tail_chars")) {
-      if (v->type != Value::kNumber || v->num < 0) fail("auto_think.tail_chars must be an integer >= 0");
-      impl->tail_chars_ = int(v->num);
+      impl->tail_chars_ = whole(*v, 0, "auto_think.tail_chars");
     }
     if (const Value* tt = at->find("think_temperature")) {
       if (tt->type != Value::kObject) fail("auto_think.think_temperature must be an object");
@@ -1149,8 +1080,7 @@ StartLuxDecider StartLuxDecider::load(const std::string& model_dir, const LoadOp
         impl->sample_top_p_ = v->num;
       }
       if (const Value* v = sm->find("top_k")) {
-        if (v->type != Value::kNumber || v->num < 0) fail("auto_think.sampling.top_k must be >= 0");
-        impl->sample_top_k_ = int(v->num);
+        impl->sample_top_k_ = whole(*v, 0, "auto_think.sampling.top_k");
       }
     }
   }
@@ -1184,7 +1114,7 @@ StartLuxDecider StartLuxDecider::load(const std::string& model_dir, const LoadOp
   return StartLuxDecider(std::move(impl));
 }
 
-std::string StartLuxDecider::decide(const std::string& request_json) const {
+std::string StartLuxDecider::decide(const std::string& request_json) {
   const Impl& d = *p_;
   const Value req = parse_json(request_json, "request");
   if (req.type != Value::kObject) fail("the request must be a JSON object");
@@ -1227,9 +1157,7 @@ std::string StartLuxDecider::decide(const std::string& request_json) const {
   int think_budget = d.default_budget_;
   if (const Value* tb = req.find("think_budget")) {
     if (tb->type != Value::kNull) {
-      if (tb->type != Value::kNumber || tb->number() < 1 || tb->number() != std::floor(tb->number()))
-        fail("think_budget must be an integer >= 1");
-      think_budget = int(tb->number());
+      think_budget = whole(*tb, 1, "think_budget");
     }
   }
   const Value* statev = req.find("state");
@@ -1263,7 +1191,7 @@ std::string StartLuxDecider::decide(const std::string& request_json) const {
   resp.obj.emplace_back("answers", std::move(answers));
   resp.obj.emplace_back("usage", std::move(usage));
   resp.obj.emplace_back("model", jstr(d.name));
-  return dump_json(resp);
+  return json_text::dumpJson(resp);
 }
 
 }  // namespace rcdl::llm

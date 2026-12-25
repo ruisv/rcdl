@@ -36,8 +36,9 @@ class StartLuxDecider {
 
   /// One /v1/systemone request (JSON text: state, questions, optional images, allow_none,
   /// none_check, think_mode, gate, think_budget, mix) -> response JSON text (answers, usage,
-  /// model). Throws std::runtime_error on a request the model cannot answer.
-  std::string decide(const std::string& request_json) const;
+  /// model). Throws rcdl::Error on a request the model cannot answer. One call at a time: it runs
+  /// the one model inside.
+  std::string decide(const std::string& request_json);
 
   struct Impl;
 

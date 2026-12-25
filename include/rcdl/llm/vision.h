@@ -30,6 +30,7 @@ void visionGatedConv(const float* bx, const float* c, const float* taps, int gh,
 
 /// A model directory's vision encoder (model.json's "vision" block). Currently Qwen3.5's ViT;
 /// the multi-piece LFM3-VL and PaddleOCR-VL towers are refused with a clear message.
+/// One thread at a time: it runs one encoder.
 class VisionEncoder {
  public:
   /// Loads `model_dir`'s vision encoder (the .npz tables and model.json; the .rnpu encoder is
@@ -42,15 +43,16 @@ class VisionEncoder {
   VisionEncoder& operator=(const VisionEncoder&) = delete;
 
   /// Token id the image stands for in the tokenized prompt; its rows replace every occurrence.
-  int image_token() const;
+  int imageToken() const;
   /// The prompt text markers an image is written as in the chat template.
   const std::string& placeholder() const;
   /// An image's prepared size (smart_resize: sides a multiple of factor(), aspect ratio kept,
   /// min_pixels <= H * W <= max_pixels and at most `patches` patches).
-  void target_size(int height, int width, int* out_height, int* out_width) const;
+  void targetSize(int height, int width, int* out_height, int* out_width) const;
   /// Sides of a prepared image are multiples of this (32 for Qwen3.5: patch 16 x merge 2).
   int factor() const;
-  /// Whether an image of prepared size height x width fits the encoder's patch budget.
+  /// Rows a prepared image takes in the prompt. Throws for sides that are no multiple of
+  /// factor() and for an image past the encoder's patches.
   int tokens(int height, int width) const;
   /// The language model's input rows for a prepared RGB888 image (height x width x 3, sides
   /// multiples of factor()): [tokens(height, width), hidden] float32, row-major.
