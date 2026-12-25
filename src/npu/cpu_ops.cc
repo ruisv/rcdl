@@ -208,6 +208,8 @@ class Pool {
     }
   }
   void start() {
+    // Two contexts may begin their first run at once, each on its own thread.
+    std::lock_guard<std::mutex> once(start_m_);
     if (!threads_.empty() || want_ <= 1) return;
     quit_ = false;
     quit_a_.store(false, std::memory_order_release);
@@ -235,6 +237,7 @@ class Pool {
       });
   }
   void stop() {
+    std::lock_guard<std::mutex> once(start_m_);
     {
       std::lock_guard<std::mutex> lk(m_);
       quit_ = true;
@@ -246,6 +249,7 @@ class Pool {
   }
   int want_ = 4;
   std::vector<std::thread> threads_;
+  std::mutex start_m_;  // (threads_: taken before m_)
   std::mutex m_;
   std::mutex job_m_;  // (held by the caller whose job the pool runs)
   std::condition_variable cv_, done_cv_;
