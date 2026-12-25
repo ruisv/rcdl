@@ -889,9 +889,9 @@ Device dev = Device::open();
 Conv2d a(dev, desc_a, weights_a.data(), bias_a.data(), /*core=*/0);   // OHWI uint8，int32 偏置
 Conv2d b(dev, desc_b, weights_b.data(), bias_b.data(), 0);
 
-Buffer in(dev, a.inputBytes(), Buffer::kCacheable, coreMaskOf(0));
-Buffer mid(dev, a.outputBytes(), Buffer::kCacheable, coreMaskOf(0));
-Buffer out(dev, b.outputBytes(), Buffer::kCacheable, coreMaskOf(0));
+Buffer in(dev, a.inputBytes(), Buffer::kCacheable, coreMaskOf(0, dev));
+Buffer mid(dev, a.outputBytes(), Buffer::kCacheable, coreMaskOf(0, dev));
+Buffer out(dev, b.outputBytes(), Buffer::kCacheable, coreMaskOf(0, dev));
 mid.syncToDevice();                    // 在 NPU 第一次写入之前做一次
 out.syncToDevice();
 a.bindInput(&in);
