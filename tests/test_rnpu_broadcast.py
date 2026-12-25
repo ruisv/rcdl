@@ -195,6 +195,19 @@ def test_operators_with_parameters(shape, precision, tmp_path):
     judge(net, precision, tmp_path)
 
 
+@pytest.mark.parametrize("precision", PRECISIONS)
+@pytest.mark.parametrize("after", ["BatchNormalization", "Mul"])
+def test_a_convolution_without_kernel_shape(after, precision, tmp_path):
+    """The attribute is optional, the weights have the sizes; also where what follows went into them."""
+    net = Net((1, 8, 8, 8), 29)
+    v = lambda *s: net.k(net.rng.uniform(.5, 2, s).astype(F))  # noqa: E731
+    y = net.add("Conv", ["x", net.k((net.rng.standard_normal((8, 8, 3, 3)) / 9).astype(F))], pads=[1] * 4)
+    y = net.add(after, [y] + ([v(8) for _ in range(4)] if after == "BatchNormalization" else [v(8, 1, 1)]))
+    net.out.append((y, None))
+    net.what.append(f"Conv, {after}")
+    judge(net, precision, tmp_path)
+
+
 @pytest.mark.parametrize("groups", [1, 4])
 @pytest.mark.parametrize("shape", [(1, 16, 16, 16), (1, 16, 16)], ids=name)
 def test_a_group_norm_written_out(shape, groups, tmp_path):
