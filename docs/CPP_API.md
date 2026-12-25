@@ -185,8 +185,8 @@ Three cores, results in submission order:
 rcdl::AsyncDetectionPipeline pipe(engine, cfg, {.workers = 3});
 pipe.submit(frame.view());                       // letterbox on this thread, then hand off
 std::vector<rcdl::Detection> dets;
+pipe.finish();                                   // no more frames; next() ends after the last result
 while (pipe.next(dets)) { ... }
-pipe.finish();
 ```
 
 The letterbox runs on the **calling** thread deliberately: the source frame is

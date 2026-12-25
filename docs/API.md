@@ -324,7 +324,7 @@ single fields without their partner.
 
 `VideoEncoder`'s `studio_range` and `matrix` say what its input's YUV is, and
 are written into the stream (the VUI), so the encoded video reads back as it
-was: for a camera's frames, `studio_range=(frame.yuv_range == "studio")`,
+was: for a camera's frames, `studio_range={"studio": True, "full": False}.get(frame.yuv_range)`,
 `matrix=frame.yuv_matrix`. Left out, the stream says studio swing.
 
 **A decoded frame is read-only until it has a buffer of its own.** The decoder

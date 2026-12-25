@@ -1763,7 +1763,8 @@ NB_MODULE(rcdl_py, m) {
           "bitrate_kbps"_a = 4000, "gop"_a = 0, "rc"_a = "cbr", "qp"_a = 0, "profile"_a = 100,
           "studio_range"_a = nb::none(), "matrix"_a = "auto",
           "studio_range / matrix: what the input's YUV is, written into the stream so that it reads back "
-          "as it was (a decoded frame's own: frame.yuv_range == \"studio\", frame.yuv_matrix); None / "
+          "as it was (a decoded frame's own: {\"studio\": True, \"full\": False}.get(frame.yuv_range), "
+          "frame.yuv_matrix); None / "
           "\"auto\": nothing written")
       .def(
           "feed",
