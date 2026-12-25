@@ -2587,6 +2587,19 @@ def _untake(P, op, taken):
         taken.discard(id(n))
 
 
+def table_room(P, amax):
+    """fp16: how far past the sample's largest value each lookup table's output
+    still is a number, [(factor, tensor)], the least first. Its integers end at
+    65504; an activation that goes further on a real input is infinite, and the
+    model's outputs NaN."""
+    out = []
+    for op in P.ops:
+        s = getattr(op, "lut_step", None)
+        if s and op.act not in (ACT_SIGMOID, ACT_TANH, ACT_HARDSIGMOID, ACT_EXP) and amax.get(op.out):  # (those end at 1)
+            out.append((65504.0 * s / float(amax[op.out]), op.out))
+    return sorted(out)
+
+
 def _f16(a):
     return np.ascontiguousarray(np.asarray(a, np.float32).astype(np.float16)).view(np.uint16).tobytes()
 

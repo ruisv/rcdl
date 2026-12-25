@@ -323,6 +323,34 @@ def test_a_layer_norm_of_any_size(size, build, tmp_path):
         judge(net, precision, d, extra=extra)
 
 
+def test_the_note_on_a_sample_that_is_small(tmp_path, capsys):
+    """An activation's table ends at a few times what the sample showed: said, where it is near."""
+    said = []
+    for size in (1.0, 16.0, 20.0, 25.0, 30.0):  # (a step is a power of two: the room lies between 4.4 and 8.7 times)
+        net = Net((1, C, 8, 16), 1)
+        net.out.append((conv(net, net.add("HardSwish", [conv(net, net.add("Mul", ["x", net.k(np.array(size, F))]), C)]), C), None))
+        net.what.append("")
+        m = net.model(17)
+        x = net.rng.uniform(-1, 1, net.shape).astype(F)
+        onnx.save(m, str(tmp_path / "m.onnx"))
+        np.savez(tmp_path / "s.npz", in0=x)
+        compiler.main([str(tmp_path / "m.onnx"), str(tmp_path / "m.rnpu"), "--precision", "fp16", "--plain-input", "--input-type", "f32",
+                       "--sample", str(tmp_path / "s.npz")])
+        said.append("an input that goes further gives NaN" in capsys.readouterr().out)
+    assert not said[0] and any(said) and not all(said[1:])
+
+
+@pytest.mark.parametrize("change,says", [
+    ({}, None), (dict(kh=17, kw=17), "a kernel of 17 x 17"), (dict(sh=8), "strides of 8"), (dict(dil=[32, 1]), "dilations of 32"),
+    (dict(in_w=4096, in_h=64, in_c=512, kh=15, kw=15), "do not fit the convolution buffer")])
+def test_what_the_runtime_would_refuse(change, says):
+    m = _file()
+    m["nodes"][1].update(dict(kh=1, kw=1, sh=1, sw=1, depthwise=0), **change)
+    m["nodes"] = m["nodes"][:2]
+    got = verify.limits(m)
+    assert not got if says is None else (len(got) == 1 and says in got[0])
+
+
 @pytest.mark.parametrize("behind", ["branch", "end"])
 @pytest.mark.parametrize("factor", [False, True], ids=["", "factor"])
 @pytest.mark.parametrize("act", ["", "Relu", "HardSwish", "Tanh"])

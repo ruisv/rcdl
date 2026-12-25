@@ -1112,12 +1112,19 @@ def main(argv=None, apart=()):
             inherit_ranges(g, amax, big)
             ln_stats(g, vals, amax)
             del vals
-            return g, npu.plan(g, {}, {}, {}, pixel_input=None, fp16=True, big=big, npu_attention=not args.cpu_attention,
-                               lut_once=args.lut_once, npu_until=args.npu_until,
-                               amax=amax, gate_step_max=args.gate_step_max, ksplit_linear=args.ksplit_linear, apart=apart)
+            P = npu.plan(g, {}, {}, {}, pixel_input=None, fp16=True, big=big, npu_attention=not args.cpu_attention,
+                         lut_once=args.lut_once, npu_until=args.npu_until,
+                         amax=amax, gate_step_max=args.gate_step_max, ksplit_linear=args.ksplit_linear, apart=apart)
+            P.amax = amax
+            return g, P
         # (operators the NPU has no unit for, written with the ones it has)
         g = legal.legalize(g, planned, log=lambda m: print("rnpu: " + m), mode=args.legal)
         g, P = planned(g)
+        room = npu.table_room(P, P.amax)
+        if room and room[0][0] < 6.0:
+            print(f"rnpu: note: the ranges come from the one sample. {sum(r < 6.0 for r, _ in room)} of {len(room)} activation tables end at "
+                  f"less than 6 times its largest value (the first: {room[0][1]}, {room[0][0]:.1f} times); an input that goes further gives "
+                  "NaN. Take a sample with the widest range the model will see.")
     else:
         ir.lower_forms(g)
 
@@ -1143,6 +1150,8 @@ def main(argv=None, apart=()):
     if own:
         return main(argv, set(apart) | own)
     verify.verify(model)
+    for m in verify.limits(model):
+        print("rnpu: warning: the runtime will refuse this file: " + m)
     for what, a, b in shared:
         die(f"{a}: {what}, {b} (a fault of this compiler: please report the model)")
     for t, what in faults[:1]:

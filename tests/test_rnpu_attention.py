@@ -3,13 +3,14 @@
 values as the model's own graph, and a form the planner matches."""
 import os
 import pathlib
+import subprocess
 import sys
 
 import numpy as np
 import pytest
 
 pytest.importorskip("onnx")
-pytest.importorskip("onnxruntime")
+ort = pytest.importorskip("onnxruntime")
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "scripts"))
 from onnx import TensorProto, helper, numpy_helper, save  # noqa: E402
 from rnpu import ir  # noqa: E402
@@ -97,3 +98,15 @@ def test_psa_tokens_are_the_map_in_place(tmp_path, scale, H, W):
     names = [t["name"] for t in mpack.loads(pathlib.Path(out).read_bytes())["tensors"]]
     assert any(n.endswith(":s1@npu") for n in names)
     assert not [n for n in names if "::chw@" in n or "::rows@" in n]
+    run = os.environ.get("RCDL_NPU_RUN", str(pathlib.Path(__file__).resolve().parents[1] / "build" / "npu_run"))
+    if not os.path.exists(run):
+        return
+    # The heads' channels are in the order the rewrite put them in: the values say so, and others would not pass.
+    p = subprocess.run([run, out, "--core", "0", "--out", str(tmp_path / "o"), str(tmp_path / "x.npy")], capture_output=True, text=True, timeout=300)
+    assert p.returncode == 0, p.stderr[-400:]
+    want = ort.InferenceSession(f, providers=["CPUExecutionProvider"]).run(None, feeds)[0]
+    got = np.load(tmp_path / "o0.npy").reshape(want.shape)
+    rms = lambda a, b: float(np.sqrt(np.mean((a - b) ** 2))) / float(np.abs(b).max())  # noqa: E731
+    assert rms(got, want) < 0.03
+    half = want.shape[1] // 2
+    assert rms(got, np.concatenate([want[:, half:], want[:, :half]], 1)) > 0.1

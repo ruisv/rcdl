@@ -5,7 +5,7 @@ would load, or be refused on the board, and give other numbers."""
 import numpy as np
 
 from .ir import die
-from .npu import ACT_LEAKY, ACT_NONE, ACT_RELU
+from .npu import ACT_LEAKY, ACT_NONE, ACT_RELU, fits_cbuf
 
 F16, I8 = "f16", "i8"
 REAL = (ACT_NONE, ACT_RELU, ACT_LEAKY)  # activations without a table: their output is in real values
@@ -107,3 +107,25 @@ def verify(model):
             # channels, the others whole groups of channels)
             group = 8 if T[t]["fmt"] == F16 else 16
             write(n, t, group * (4 if n.get("depthwise") else 2) if op == "NpuConv" else group)
+
+
+def limits(model):
+    """What the NPU has no registers or no room for, as the runtime judges it when it loads the file: one line for each
+    such convolution."""
+    out = []
+    for n in model["nodes"]:
+        if n["op"] != "NpuConv":
+            continue
+        T, h, w, dil = model["tensors"], n["kh"], n["kw"], n.get("dil", [1, 1])
+        why = [m for c, m in (
+            (not (1 <= h <= 16 and 1 <= w <= 16), f"a kernel of {h} x {w}, at most 16 x 16"),
+            (not (1 <= n["sh"] <= 7 and 1 <= n["sw"] <= 7), f"strides of {n['sh']} and {n['sw']}, at most 7"),
+            (not all(1 <= d <= 31 for d in dil), f"dilations of {dil[0]} and {dil[1]}, at most 31"),
+            (n["depthwise"] and n["in_c"] > 8191, f"a depthwise convolution of {n['in_c']} channels, at most 8191"),
+            (h <= 16 and w <= 16 and not n.get("deconv") and "pixels" not in n and not n.get("packed_input") and
+             not fits_cbuf(n["in_c"], n["in_w"], h, w, n["sh"], n["out_c"], bool(n.get("fp16")), bool(n["depthwise"]),
+                           H=n["in_h"], ekh=(h - 1) * dil[0] + 1, ekw=(w - 1) * dil[1] + 1),
+             f"{n['in_c']} channels {n['in_w']} wide under a kernel of {h} x {w} do not fit the convolution buffer")) if c]
+        if why:
+            out.append(f"{T[n['out'][0]]['name']}: " + "; ".join(why))
+    return out
