@@ -269,7 +269,7 @@ RTSP 地址里的密码不会写进日志。
 
 检测目标并逐帧跟踪（ByteTrack；配上重识别模型时还按外观）。从 `image` 收帧；在 `tracks` 上发布
 `vision_msgs/Detection2DArray`，每个检测的 `id` 是它的轨迹编号，目标在画面里期间保持不变。
-给 `overlay` 喂轨迹时，它按编号给每个目标上色。
+给 `overlay` 喂轨迹时，它按编号给每个目标上色，颜色与 `rcdl.track_color` 相同。
 
 | 参数 | 默认值 | |
 |---|---|---|
@@ -280,6 +280,48 @@ RTSP 地址里的密码不会写进日志。
 | `match_threshold` | 0.8 | |
 | `track_buffer` | 30 | 丢失的轨迹保留多少帧 |
 | `frame_rate` | 30 | 码流的帧率，配合 `track_buffer` |
+| `use_stamps` | false | 按帧时间戳之间实际经过的时间移动轨迹，而不是每帧算一步。**相机、网络流或者会丢帧时请打开** |
+| `predict_ahead` | 0.0 | 大于 0 时，另在 `predicted_tracks` 上发布（`Detection2DArray`，编号相同）各轨迹在这一帧之后若干秒的位置；消息的时间戳就是那一时刻 |
+
+预测多远还有用，见 [API.md](API.md#prediction)。
+
+### `track_counter`（`rcdl_ros::TrackCounter`）
+
+统计越线和进出区域的目标。从 `tracks` 收轨迹，来自 `tracker` 节点或任何给检测结果编号的节点；不收帧，不用 NPU，
+可以运行在任何机器上。
+
+```bash
+ros2 launch rcdl_ros vision.launch.py task:=track model:=models/yolo11n_rk3588.rnpu video:=street.h264 \
+    line:="0,540,1920,540" zone:="600,600,1300,600,1500,1000,400,1000" overlay:=true paths:=true
+ros2 topic echo /track_events
+```
+
+- `track_events`（`rcdl_msgs/TrackEvent`）：每次越线（`LINE_IN`、`LINE_OUT`）、进入或离开区域、第一次看到时已在区域内
+  （`ZONE_APPEARED`）、在区域内丢失（`ZONE_VANISHED`）各发一条，带时刻、位置、目标的框、停留时间和计数。`header`
+  取自框所在的那条轨迹消息：`frame_id` 是来源，时间戳对应一帧图像；`time` 是事件发生的时刻，在两帧之间。
+- `track_counts`（`rcdl_msgs/TrackCounts`，保留最后一条，后来的订阅者也能收到）：每条线、每个区域的位置、计数以及按类别的计数。
+  计数变化时发布。
+- 服务 `~/reset`（`std_srvs/Trigger`）从零开始计数，激活节点时也是。两种消息里的 `counting_since` 是开始计数的时刻，
+  `seq` 是此后事件的序号：序号不连续说明丢了消息；`counting_since` 变了或者 `seq` 变小，说明重新开始计数了。
+
+| 参数 | 默认值 | |
+|---|---|---|
+| `lines`、`zones` | `[]` | 名字，如 `["gate"]`；至少一个 |
+| `<名字>.points` | | 线：`[x, y, x, y]`，两个端点；区域：三个以上顶点的 `x, y`。单位是图像像素 |
+| `anchor` | `bottom_center` | 用框的哪一点计数：下边中点（目标站立处）或 `center` |
+| `margin` | 0.05 | 要越过边界多远才算，以框的大小为单位，避免抖动的框重复计数 |
+| `forget_after` | 2.0 | 丢失的轨迹等多少秒；应比跟踪器的 `track_buffer` 长 |
+| `publish_period` | 1.0 | 两条 `track_counts` 至少间隔多少秒；0：每次变化都发 |
+| `image_width`、`image_height` | 0 | 图像尺寸，原样写进消息（轨迹消息里没有）；0：未知 |
+
+“进”（in）是从第一个端点看向第二个端点时，从线的右侧到左侧：线从左画到右时就是向上。具体计数规则和目标丢失时的处理见
+[API.md](API.md#paths-lines-and-zones)。
+
+- 轨迹编号只在跟踪器重启之前唯一。节点按发布者识别重启过的跟踪器，把它的轨迹当成新目标。
+- 节点被耽搁的时间超过队列能容纳的（100 条消息）时，会丢失轨迹消息，这段时间里发生的事可能没有计入。日志里会有警告，`track_counts`
+  的 `messages_lost` 是开始计数以来丢失的条数；默认的 Fast DDS 下这个数是准确的；
+  不给消息编号的 ROS 中间件（如 Cyclone DDS）下它是 -1（未知），日志里也会说明。
+- 目标丢失要到下一条轨迹消息才会发现；没有消息时，什么都不变。
 
 ### `classifier`（`rcdl_ros::Classifier`）
 
@@ -415,6 +457,8 @@ YUV 帧带着驱动给出的范围和矩阵（格式里的 quantization 和 Y'Cb
 
 把检测框画在对应的帧上：`image` 与 `detections` 进（按时间戳配对），`image_out` 出。RGA 把帧拷进本节点自己的缓冲再画框，源帧不被改写。
 参数：`thickness`（3）、`pool`（6）、`keep`（4：等待检测结果期间保留的帧数）。
+输入是轨迹时，`draw_paths`（false）还会画出每个目标最近 `path_age`（2.0）秒走过的路径，`draw_counts`（false）画出话题
+`track_counts`（由 `track_counter` 发布）里的线、区域和计数。
 
 ### 所有收帧的节点
 
@@ -734,7 +778,7 @@ class Reader(Node):
 这些包在仓库的 `ros/` 下：它就是一个 colcon 工作区的 `src`。
 
 ```
-ros/rcdl_msgs        FrameRef、Audio、Keypoint2D、PoseDetection(Array)、TextLine(Array)、Chat action
+ros/rcdl_msgs        FrameRef、Audio、Keypoint2D、PoseDetection(Array)、TextLine(Array)、TrackEvent、TrackCounts、Chat action
 ros/rcdl_transport   Frame、FramePublisher、FrameSubscriber、FramePool、帧通道（C++）
 ros/rcdl_ros         C++ 节点（src/）、Python 节点（scripts/）、launch 文件、
                      rcdl_ros.frames 与 rcdl_ros.audio（Python）、测试
@@ -768,6 +812,9 @@ export RCDL_ROS_LLM=qwen3.5-0.8b-w8           # 可选：对话节点
 export RCDL_ROS_CAMERA=/dev/video0 RCDL_ROS_CAMERA_FORMATS=nv12,yuyv           # 可选：相机
 python -m pytest ros/rcdl_ros/test -q
 ```
+
+`test_track_counter.py`（事件和计数与库的结果逐条对照）和 `test_interfaces.py` 不需要板子，只要编译好的工作区和 `rcdl`。后者把
+`rcdl_msgs` 每个类型的类型哈希与 `ros/rcdl_msgs/type_hashes.txt` 对照：字段或名字一变，就是另一个类型，与旧节点和旧 bag 不再匹配。
 
 `RCDL_ROS_DATA`（仓库的 `data/`，默认在模型目录旁边）里是测试用来生成视频的图片。它们检查：进程之间的一跳没有拷贝；
 每个视觉节点的结果在每一帧上都与库本身的相同（框、关节点、轨迹、类别、人脸、文字相同，掩码与类别图的像素相同，深度图与视差图逐位相同）；
