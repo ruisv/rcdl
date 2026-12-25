@@ -52,6 +52,49 @@ def test_encode_over_two_lanes_gives_one_lane_s_bits():
         assert np.array_equal(a, b)
 
 
+def test_encode_pruned_want_matches_full_bits():
+    """Subset `want` (tail-layer pruning on Layer NL-2 / NL-1) matches full `want=arange(n)` bit for bit."""
+    if not MODEL or not os.path.isfile(os.path.join(MODEL, "model.json")):
+        pytest.skip("no converted LFM3 model: set RCDL_LLM_LFM3 to its directory")
+    with open(os.path.join(MODEL, "model.json"), encoding="utf-8") as f:
+        man = json.load(f)
+    if man.get("arch") != "lfm3_hybrid":
+        pytest.skip("RCDL_LLM_LFM3 is not an LFM3 model")
+    llm = pytest.importorskip("rcdl.llm", reason="rcdl not importable (build on the board first)")
+    split = 12 if man.get("precision") == "fp16" else 0
+
+    for overlap in (False, True):
+        m = llm.load(MODEL, max_context=1024, address_space_split=split, overlap=overlap, load_head=False)
+        ids = m.encode(TEXT)
+        qs = [m.encode(q) for q in QUESTIONS]
+        seq = np.array(ids + [t for q in qs for t in q], np.int32)
+        group = np.array([-1] * len(ids) + [k for k, q in enumerate(qs) for _ in q], np.int32)
+        n_tok = len(seq)
+        s_len = len(ids)
+        ends = []
+        off = s_len
+        for q in qs:
+            off += len(q)
+            ends.append(off - 1)
+        nat = m.native
+        full = np.array(nat.encode(seq, state=s_len, group=group, want=np.arange(n_tok, dtype=np.int32)), copy=True)
+        for want in (
+            np.array(ends, dtype=np.int32),                                     # question slots only
+            np.array(ends + list(range(s_len)), dtype=np.int32),                # reads: slots + state span
+            np.array([0], dtype=np.int32),                                      # BOS only
+            np.array([3, 5, 6, 7, s_len - 1, s_len, n_tok - 1], dtype=np.int32),  # overlapping conv windows
+            np.array([ends[-1], ends[0], ends[0], 0], dtype=np.int32),          # unsorted + duplicate
+            np.array([], dtype=np.int32),                                       # empty
+        ):
+            got = np.array(nat.encode(seq, state=s_len, group=group, want=want), copy=True)
+            if len(want) == 0:
+                assert got.shape == (0, nat.hidden) and nat.position == 0
+            else:
+                assert np.array_equal(got, full[want])
+        del nat, m
+        gc.collect()
+
+
 def test_token_logits_parallel_matches_single_thread():
     if not MODEL or not os.path.isfile(os.path.join(MODEL, "model.json")):
         pytest.skip("no converted LFM3 model: set RCDL_LLM_LFM3 to its directory")

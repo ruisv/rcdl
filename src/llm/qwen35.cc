@@ -327,25 +327,88 @@ inline float windowSoftmax(const float* s, int a, int b, int jn, float scale, fl
 
 /// spanSoftmax for the keys [0, end) but [lo, hi) (d1's set mask, keys from position 0): s[j] *
 /// scale for those, the rest out; their max, e^(x - max) into p[j * 4] for j < jn (0 outside), and
-/// the sum.
-inline float maskedSoftmax(const float* s, int end, int lo, int hi, int jn, float scale, float* p) {
+/// the sum. When skip0 < skip1 (both multiples of 16 strictly inside [lo, hi)), `s` and `p` hold
+/// only the compacted active tiles [0, skip0) and [skip1, jn), skipping [skip0, skip1) bit-exactly.
+inline float maskedSoftmaxCompact(const float* s, int end, int lo, int hi, int skip0, int skip1, int jn, float scale,
+                                  float* p) {
   const float32x4_t sc = vdupq_n_f32(scale), ninf = vdupq_n_f32(-INFINITY), step = {0.f, 1.f, 2.f, 3.f};
   const float32x4_t ev = vdupq_n_f32(float(end)), lv = vdupq_n_f32(float(lo)), hv = vdupq_n_f32(float(hi));
+  const float32x4_t zero = vdupq_n_f32(0.f);
   auto live = [&](int j) {
     const float32x4_t jj = vaddq_f32(vdupq_n_f32(float(j)), step);
     return vandq_u32(vcltq_f32(jj, ev), vmvnq_u32(vandq_u32(vcgeq_f32(jj, lv), vcltq_f32(jj, hv))));
   };
   float32x4_t m4 = ninf;
-  for (int j = 0; j < jn; j += 4) m4 = vmaxq_f32(m4, vbslq_f32(live(j), vmulq_f32(vld1q_f32(s + j), sc), ninf));
+  if (lo >= end) {  // state row: contiguous [0, end), no hole
+    const int end4 = end & ~3;
+    for (int j = 0; j < end4; j += 4) m4 = vmaxq_f32(m4, vmulq_f32(vld1q_f32(s + j), sc));
+    for (int j = end4; j < jn; j += 4) {
+      const uint32x4_t lv_e = vcltq_f32(vaddq_f32(vdupq_n_f32(float(j)), step), ev);
+      m4 = vmaxq_f32(m4, vbslq_f32(lv_e, vmulq_f32(vld1q_f32(s + j), sc), ninf));
+    }
+    const float32x4_t mv = vdupq_n_f32(vmaxvq_f32(m4));
+    float32x4_t sum = zero;
+    for (int j = 0; j < end4; j += 4) {
+      const float32x4_t e = vexpq(vsubq_f32(vmulq_f32(vld1q_f32(s + j), sc), mv));
+      sum = vaddq_f32(sum, e);
+      p[size_t(j) * 4] = vgetq_lane_f32(e, 0);
+      p[size_t(j + 1) * 4] = vgetq_lane_f32(e, 1);
+      p[size_t(j + 2) * 4] = vgetq_lane_f32(e, 2);
+      p[size_t(j + 3) * 4] = vgetq_lane_f32(e, 3);
+    }
+    for (int j = end4; j < jn; j += 4) {
+      const uint32x4_t lv_e = vcltq_f32(vaddq_f32(vdupq_n_f32(float(j)), step), ev);
+      const float32x4_t e = vbslq_f32(lv_e, vexpq(vsubq_f32(vmulq_f32(vld1q_f32(s + j), sc), mv)), zero);
+      sum = vaddq_f32(sum, e);
+      p[size_t(j) * 4] = vgetq_lane_f32(e, 0);
+      p[size_t(j + 1) * 4] = vgetq_lane_f32(e, 1);
+      p[size_t(j + 2) * 4] = vgetq_lane_f32(e, 2);
+      p[size_t(j + 3) * 4] = vgetq_lane_f32(e, 3);
+    }
+    return vaddvq_f32(sum);
+  }
+  const int lo4 = lo & ~3;
+  const int seg0_end = skip0 < skip1 ? skip0 : jn;
+  const int hi4 = std::min(jn, (hi + 3) & ~3);
+  const int end4 = end & ~3;
+  // Pass 1: max
+  for (int j = 0; j < std::min(lo4, seg0_end); j += 4) m4 = vmaxq_f32(m4, vmulq_f32(vld1q_f32(s + j), sc));
+  for (int j = std::min(lo4, seg0_end); j < seg0_end; j += 4)
+    m4 = vmaxq_f32(m4, vbslq_f32(live(j), vmulq_f32(vld1q_f32(s + j), sc), ninf));
+  if (skip0 < skip1) {
+    const int d_off = skip0 - skip1;
+    const int mid0 = std::max(skip1, hi4);
+    const int mid1 = std::max(mid0, end4);
+    for (int j = skip1; j < mid0; j += 4)
+      m4 = vmaxq_f32(m4, vbslq_f32(live(j), vmulq_f32(vld1q_f32(s + j + d_off), sc), ninf));
+    for (int j = mid0; j < mid1; j += 4) m4 = vmaxq_f32(m4, vmulq_f32(vld1q_f32(s + j + d_off), sc));
+    for (int j = mid1; j < jn; j += 4)
+      m4 = vmaxq_f32(m4, vbslq_f32(live(j), vmulq_f32(vld1q_f32(s + j + d_off), sc), ninf));
+  }
   const float32x4_t mv = vdupq_n_f32(vmaxvq_f32(m4));
-  float32x4_t sum = vdupq_n_f32(0.f);
-  for (int j = 0; j < jn; j += 4) {
-    const float32x4_t e = vbslq_f32(live(j), vexpq(vsubq_f32(vmulq_f32(vld1q_f32(s + j), sc), mv)), vdupq_n_f32(0.f));
+  float32x4_t sum = zero;
+  auto emit = [&](int c, float32x4_t e) {
     sum = vaddq_f32(sum, e);
-    p[size_t(j) * 4] = vgetq_lane_f32(e, 0);
-    p[size_t(j + 1) * 4] = vgetq_lane_f32(e, 1);
-    p[size_t(j + 2) * 4] = vgetq_lane_f32(e, 2);
-    p[size_t(j + 3) * 4] = vgetq_lane_f32(e, 3);
+    p[size_t(c) * 4] = vgetq_lane_f32(e, 0);
+    p[size_t(c + 1) * 4] = vgetq_lane_f32(e, 1);
+    p[size_t(c + 2) * 4] = vgetq_lane_f32(e, 2);
+    p[size_t(c + 3) * 4] = vgetq_lane_f32(e, 3);
+  };
+  // Pass 2: exp + sum
+  for (int j = 0; j < std::min(lo4, seg0_end); j += 4)
+    emit(j, vexpq(vsubq_f32(vmulq_f32(vld1q_f32(s + j), sc), mv)));
+  for (int j = std::min(lo4, seg0_end); j < seg0_end; j += 4)
+    emit(j, vbslq_f32(live(j), vexpq(vsubq_f32(vmulq_f32(vld1q_f32(s + j), sc), mv)), zero));
+  if (skip0 < skip1) {
+    const int d_off = skip0 - skip1;
+    const int mid0 = std::max(skip1, hi4);
+    const int mid1 = std::max(mid0, end4);
+    for (int j = skip1; j < mid0; j += 4)
+      emit(j + d_off, vbslq_f32(live(j), vexpq(vsubq_f32(vmulq_f32(vld1q_f32(s + j + d_off), sc), mv)), zero));
+    for (int j = mid0; j < mid1; j += 4)
+      emit(j + d_off, vexpq(vsubq_f32(vmulq_f32(vld1q_f32(s + j + d_off), sc), mv)));
+    for (int j = mid1; j < jn; j += 4)
+      emit(j + d_off, vbslq_f32(live(j), vexpq(vsubq_f32(vmulq_f32(vld1q_f32(s + j + d_off), sc), mv)), zero));
   }
   return vaddvq_f32(sum);
 }
@@ -2087,55 +2150,126 @@ struct Model::Impl {
   }
 
   /// A sliding-window layer's attention, rows pos0 .. pos0+rows-1 (their keys and values already in
-  /// the cache): each (row, kv head) a task of its own over the key tiles holding its window (the
-  /// window's keys and at most 15 on each side, masked), so a token gives the same bits fed alone
-  /// or in a block. The group's query vectors in fours (qkTile / pvTile, as attention()).
+  /// the cache): batched up to kAttnRows rows per task so each key/value tile converts fp16 -> fp32
+  /// once across the batch, with kvh-major scheduling for L2/L3 residency. Every query vector's sums
+  /// run in the same order as a single row, so a token gives the same bits fed alone or in a block.
   void attentionLocal(Layer& L, int rows, int pos0, int r0) {
-    const int D = aDim, QH = aHeads * D, group = aHeads / aKv, nv4 = (group + 3) / 4 * 4, W = L.window;
+    const int D = aDim, QH = aHeads * D, group = aHeads / aKv, W = L.window;
     const float scale = 1.f / std::sqrt(float(D));
-    pool->run(rows * aKv, [&](int task, int w) {
-      const int t = task / aKv, kvh = task % aKv, p = pos0 + t;
-      const int lo = std::max(0, p - W + 1), j0 = lo / 16 * 16, jn = (p / 16 + 1) * 16 - j0;  // keys j0 ..
+    const int max_span = std::min(L.ring, kAttnSpan);
+    const int max_br = std::max(1, std::min(kAttnRows, max_span - W - 30));
+    const int nb = (rows + max_br - 1) / max_br;
+    auto runBatch = [&](int kvh, int bi, int w) {
+      const int tb = bi * max_br, br = std::min(max_br, rows - tb);
+      const int nv = br * group, nv4 = (nv + 3) / 4 * 4;
+      const int p_first = pos0 + tb, p_last = p_first + br - 1;
+      const int lo_min = std::max(0, p_first - W + 1);
+      const int j0 = lo_min / 16 * 16, j1 = (p_last / 16 + 1) * 16, jn_all = j1 - j0;
+      const int s0 = j0 % L.ring;
       AttnScratch& ws = attn_ws[size_t(w)];
-      std::memcpy(ws.q.data(), &q[(size_t(t) * aHeads + size_t(kvh) * group) * D], sizeof(float) * size_t(group) * D);
-      std::fill(ws.q.begin() + long(group) * D, ws.q.begin() + long(nv4) * D, 0.f);
-      const int s0 = j0 % L.ring;                 // the keys j0 .. j0+jn-1 in slots s0 .. s0+jn-1
-      const half* kt = &L.kc[rkAt(L, s0, kvh, 0)];  // the tiles, [jn/16][D][16]
-      for (int j = 0; j < jn; j += 16)
-        for (int m = 0; m < nv4; m += 4)
-          qkTile(&ws.q[size_t(m) * D], D, kt + size_t(j / 16) * D * 16, &ws.s[size_t(m) * kAttnSpan + size_t(j)],
-                 kAttnSpan);
-      float sum[16];
+      int row_lo[kAttnRows], row_end[kAttnRows], row_j0[kAttnRows], row_j1[kAttnRows];
+      for (int r = 0; r < br; ++r) {
+        const int p = p_first + r;
+        row_lo[r] = std::max(0, p - W + 1) - j0;
+        row_end[r] = p - j0 + 1;
+        row_j0[r] = row_lo[r] / 16 * 16;
+        row_j1[r] = ((p / 16 + 1) * 16) - j0;
+        std::memcpy(&ws.q[size_t(r) * group * D], &q[(size_t(tb + r) * aHeads + size_t(kvh) * group) * D],
+                    sizeof(float) * size_t(group) * D);
+      }
+      if (nv < nv4) std::fill(&ws.q[size_t(nv) * D], &ws.q[size_t(nv4) * D], 0.f);
+      const bool conv_once = nv4 > 4;
+      const half* kt_base = &L.kc[rkAt(L, s0, kvh, 0)];
+      // Compute active [g_j0, g_j1) per group of 4 vectors
+      int g_j0[kAttnRows * 4], g_j1[kAttnRows * 4];
+      for (int m = 0; m < nv4; m += 4) {
+        int a = jn_all, b = 0;
+        for (int u = 0; u < 4 && m + u < nv; ++u) {
+          const int r = (m + u) / group;
+          a = std::min(a, row_j0[r]);
+          b = std::max(b, row_j1[r]);
+        }
+        g_j0[m / 4] = a;
+        g_j1[m / 4] = b;
+      }
+      for (int j = 0; j < jn_all; j += 16) {
+        const half* kt16 = kt_base + size_t(j / 16) * D * 16;
+        if (conv_once) {
+          for (int i = 0; i < D * 16; i += 8) {
+            const float16x8_t x = vld1q_f16(kt16 + i);
+            vst1q_f32(&ws.kt[size_t(i)], vcvt_f32_f16(vget_low_f16(x)));
+            vst1q_f32(&ws.kt[size_t(i) + 4], vcvt_high_f32_f16(x));
+          }
+        }
+        for (int m = 0; m < nv4; m += 4) {
+          if (j < g_j0[m / 4] || j >= g_j1[m / 4]) continue;
+          float* sm = &ws.s[size_t(m) * kAttnSpan + size_t(j)];
+          if (conv_once)
+            qkTile(&ws.q[size_t(m) * D], D, ws.kt.data(), sm, kAttnSpan);
+          else
+            qkTile(&ws.q[size_t(m) * D], D, kt16, sm, kAttnSpan);
+        }
+      }
+      float sum[kAttnRows * 16];
+      float hg_cache[kAttnRows * 16];
       for (int m = 0; m < nv4; ++m) {
         float* pm = &ws.p[size_t(m / 4) * kAttnSpan * 4 + size_t(m % 4)];
-        if (m < group) {
+        const int ga = g_j0[m / 4], gb = g_j1[m / 4];
+        if (m < nv) {
+          const int r = m / group, rj0 = row_j0[r], rj1 = row_j1[r];
+          for (int j = ga; j < rj0; ++j) pm[size_t(j) * 4] = 0.f;
           float mx;
-          sum[m] = windowSoftmax(&ws.s[size_t(m) * kAttnSpan], lo - j0, p - j0 + 1, jn, scale, pm, mx);
+          sum[m] = windowSoftmax(&ws.s[size_t(m) * kAttnSpan + size_t(rj0)], row_lo[r] - rj0, row_end[r] - rj0,
+                                 rj1 - rj0, scale, pm + size_t(rj0) * 4, mx);
+          for (int j = rj1; j < gb; ++j) pm[size_t(j) * 4] = 0.f;
+          if (!gated) {
+            const int hh = kvh * group + (m % group);
+            hg_cache[m] = head_gate ? headGate(r0 + tb + r, hh) : 1.f;
+          }
         } else {
-          for (int j = 0; j < jn; ++j) pm[size_t(j) * 4] = 0.f;  // the padding vectors: no weight
+          for (int j = ga; j < gb; ++j) pm[size_t(j) * 4] = 0.f;
         }
       }
       float o[4 * 16];
       for (int d = 0; d < D; d += 16) {
-        const half* vt = &L.vc[rvAt(L, s0, kvh, d)];  // dims d .. d+15 over the keys, [jn][16]
+        const half* vt16 = &L.vc[rvAt(L, s0, kvh, d)];
+        if (conv_once) {
+          for (int i = 0; i < jn_all * 16; i += 8) {
+            const float16x8_t x = vld1q_f16(vt16 + i);
+            vst1q_f32(&ws.vt[size_t(i)], vcvt_f32_f16(vget_low_f16(x)));
+            vst1q_f32(&ws.vt[size_t(i) + 4], vcvt_high_f32_f16(x));
+          }
+        }
         for (int m = 0; m < nv4; m += 4) {
-          pvTile(&ws.p[size_t(m / 4) * kAttnSpan * 4], vt, jn, o, 16);
-          for (int u = 0; u < 4 && m + u < group; ++u) {
-            const int hh = kvh * group + m + u;
+          const int ga = g_j0[m / 4], gb = g_j1[m / 4];
+          const float* pg = &ws.p[size_t(m / 4) * kAttnSpan * 4 + size_t(ga) * 4];
+          if (conv_once)
+            pvTile(pg, ws.vt.data() + size_t(ga) * 16, gb - ga, o, 16);
+          else
+            pvTile(pg, vt16 + size_t(ga) * 16, gb - ga, o, 16);
+          for (int u = 0; u < 4 && m + u < nv; ++u) {
+            const int r = (m + u) / group, hh = kvh * group + (m + u) % group;
             const float inv = 1.f / sum[m + u];
-            float* out = &mix[size_t(r0 + t) * QH + size_t(hh) * D + d];
+            float* out = &mix[size_t(r0 + tb + r) * QH + size_t(hh) * D + d];
             if (gated) {
               float sg[16];
-              sigmoidN(&proj[size_t(r0 + t) * aProj + QH + size_t(hh) * D + d], sg, 16);
+              sigmoidN(&proj[size_t(r0 + tb + r) * aProj + QH + size_t(hh) * D + d], sg, 16);
               for (int i = 0; i < 16; ++i) out[i] = o[u * 16 + i] * inv * sg[i];
             } else {
-              const float hg = head_gate ? headGate(r0 + t, hh) : 1.f;
+              const float hg = hg_cache[m + u];
               for (int i = 0; i < 16; ++i) out[i] = o[u * 16 + i] * inv * hg;
             }
           }
         }
       }
-    });
+    };
+    if (aKv >= pool->size()) {
+      pool->run(aKv, [&](int kvh, int w) {
+        for (int bi = 0; bi < nb; ++bi) runBatch(kvh, bi, w);
+      });
+    } else {
+      pool->run(aKv * nb, [&](int task, int w) { runBatch(task / nb, task % nb, w); });
+    }
   }
 
   void attention(Layer& L, int rows, int pos0, int r0 = 0) {
@@ -2147,21 +2281,34 @@ struct Model::Impl {
     }
     attentionGlobal(L, rows, pos0, r0);
   }
-  /// The rows' queries (normed, rotated: into q) and their keys and values into the cache.
-  void attentionKV(Layer& L, int rows, int pos0, int r0) {
+  /// The rows' queries (normed, rotated: into q_dst, default q) and their keys and values into the
+  /// cache; when gate_dst is given, also saves only the output-gate slice (head_gate or gated).
+  /// When need_q is given, skips Q norm/RoPE and gate copy for positions where need_q[p] == 0.
+  void attentionKV(Layer& L, int rows, int pos0, int r0, float* q_dst = nullptr, float* gate_dst = nullptr,
+                   const uint8_t* need_q = nullptr) {
     const int P = aProj, D = aDim, QH = aHeads * D, KO = gated ? 2 * QH : QH;  // KO: the keys' offset
+    const int gate_off = (gated ? 2 : 1) * QH + 2 * aKv * D;
+    float* qout = q_dst ? q_dst : q.data();
     const Rope& rt = ropes[size_t(L.rope)];
     forRows(rows, [&](int t0, int t1, int) {
       for (int t = t0; t < t1; ++t) {
         const float* pr = &proj[size_t(r0 + t) * P];
         const int32_t* p3 = &rpos[size_t(pos0 + t) * 3];
-        for (int hh = 0; hh < aHeads; ++hh) {
-          float* qq = &q[(size_t(t) * aHeads + hh) * D];
-          if (L.q_norm)
-            rmsnorm(pr + hh * D, L.q_norm, qq, D, eps);
-          else
-            std::memcpy(qq, pr + hh * D, size_t(D) * sizeof(float));
-          rope(qq, p3, rt);
+        if (!need_q || need_q[pos0 + t]) {
+          for (int hh = 0; hh < aHeads; ++hh) {
+            float* qq = &qout[(size_t(t) * aHeads + hh) * D];
+            if (L.q_norm)
+              rmsnorm(pr + hh * D, L.q_norm, qq, D, eps);
+            else
+              std::memcpy(qq, pr + hh * D, size_t(D) * sizeof(float));
+            rope(qq, p3, rt);
+          }
+          if (gate_dst) {
+            if (gated)
+              std::memcpy(gate_dst + size_t(t) * QH, pr + QH, size_t(QH) * sizeof(float));
+            else if (head_gate)
+              std::memcpy(gate_dst + size_t(t) * aHeads, pr + gate_off, size_t(aHeads) * sizeof(float));
+          }
         }
         for (int kvh = 0; kvh < aKv; ++kvh) {
           float k[512];
@@ -2360,12 +2507,13 @@ struct Model::Impl {
 
   // ---- d1: a whole sequence through each layer before the next ---------------------
   /// encode()'s per-worker scratch: scores [vectors][keys], numerators [vectors/4][keys][4],
-  /// query vectors [vectors][dim] (vectors: a kv head's group rounded up to 4).
+  /// query vectors [vectors][dim], plus float32 key/value tiles converted once per same-mask batch.
   struct EncScratch {
-    LineVec s, p, q;
+    LineVec s, p, q, kt, vt;
   };
   std::vector<EncScratch> enc_ws;
-  LineVec enc_q, enc_proj;  // every position's queries (normed, rotated) and input projections
+  LineVec enc_q, enc_gate;  // every position's queries (normed, rotated) and output-gate slice
+  int encGateStride() const { return gated ? aHeads * aDim : head_gate ? aHeads : 0; }
   std::vector<float> last_h;           // the final norm's output after the last position fed
   // feedMixed: per position from emb_from_base, whether its row is the one given (else its token's embedding)
   const uint8_t* emb_from = nullptr;
@@ -2402,61 +2550,241 @@ struct Model::Impl {
     rope_delta = top + 1 - pos;  // the next position after the largest given
   }
 
-  /// A global layer's attention under d1's set mask, rows pos0.. of a sequence of n positions whose
-  /// keys and values are all in the cache, the rows' queries in q and projections in proj: position p
-  /// sees the keys [0, end) but [lo, hi): a state position (p < state) all n, a question's the state
-  /// and its own question (the keys [state, its start) are the questions before it). Sums in one
-  /// order per vector (qkTile, pvTile), the masked keys' numerators zero.
-  void attentionMasked(Layer& L, int rows, int pos0, int n, int state, const int32_t* qlo, const int32_t* qhi) {
+  /// A global layer's attention under d1's set mask for `rows` query positions (either contiguous
+  /// pos0 .. pos0+rows-1 when row_pos == nullptr, or arbitrary sorted positions row_pos[0..rows-1]).
+  /// Reads queries directly from enc_q and output gates from enc_gate, writes mix[0..rows*QH).
+  /// Groups consecutive same-mask rows into batches of up to 64 query vectors so each fp16 key/value
+  /// tile converts to fp32 once per batch, skips the masked-out [state, qlo) tiles, and dispatches
+  /// kvh-major for L2/L3 residency. Bit-exact with the per-row scalar/fp16 reference.
+  void attentionMasked(Layer& L, int rows, int pos0, int n, int state, const int32_t* qlo, const int32_t* qhi,
+                       const int32_t* row_pos = nullptr) {
     // (On the CPU at any length: the NPU's float16 scores and numerators, which a long causal prompt
     // takes, cost a state row reading thousands of keys both ways up to 1% of its output.)
-    const int D = aDim, QH = aHeads * D, group = aHeads / aKv, nv4 = (group + 3) / 4 * 4;
+    const int D = aDim, QH = aHeads * D, group = aHeads / aKv;
+    const int max_br = std::max(1, 64 / group);
+    const int nv_max = ((max_br * group + 3) / 4) * 4;
     const int npad = (n + 15) / 16 * 16;
     const float scale = 1.f / std::sqrt(float(D));
+    const int gstride = encGateStride();
+    auto posOf = [&](int t) { return row_pos ? row_pos[t] : pos0 + t; };
+    struct Batch {
+      int t0, br, end, lo, hi, skip0, skip1, jn, j_eff;
+    };
+    Batch batches[512];
+    int nb = 0;
+    for (int t = 0; t < rows;) {
+      const int p0 = posOf(t);
+      const bool is_st = p0 < state;
+      const int end = is_st ? n : qhi[p0], lo = is_st ? n : state, hi = is_st ? n : qlo[p0];
+      int e = t + 1;
+      while (e < rows && e - t < max_br) {
+        const int pe = posOf(e);
+        if (is_st ? (pe >= state) : (pe < state || qlo[pe] != hi)) break;
+        ++e;
+      }
+      const int jn = (end + 15) / 16 * 16;
+      const int s0 = (lo + 15) / 16 * 16, s1 = hi / 16 * 16;
+      const int skip0 = s0 < s1 ? s0 : jn, skip1 = s0 < s1 ? s1 : jn;
+      batches[nb++] = {t, e - t, end, lo, hi, skip0, skip1, jn, skip0 + (jn - skip1)};
+      t = e;
+    }
     if (enc_ws.size() < size_t(pool->size())) enc_ws.resize(size_t(pool->size()));
     for (EncScratch& ws : enc_ws) {
-      if (ws.s.size() < size_t(nv4) * npad) ws.s.resize(size_t(nv4) * npad), ws.p.resize(size_t(nv4) * npad);
-      if (ws.q.size() < size_t(nv4) * D) ws.q.resize(size_t(nv4) * D);
+      if (ws.s.size() < size_t(nv_max) * npad) ws.s.resize(size_t(nv_max) * npad), ws.p.resize(size_t(nv_max) * npad);
+      if (ws.q.size() < size_t(nv_max) * D) ws.q.resize(size_t(nv_max) * D);
+      if (ws.kt.size() < size_t(D) * 16) ws.kt.resize(size_t(D) * 16);
+      if (ws.vt.size() < size_t(npad) * 16) ws.vt.resize(size_t(npad) * 16);
     }
-    pool->run(rows * aKv, [&](int task, int w) {
-      const int t = task / aKv, kvh = task % aKv, p = pos0 + t;
-      const int end = p < state ? n : qhi[p], lo = p < state ? n : state, hi = p < state ? n : qlo[p];
-      const int jn = (end + 15) / 16 * 16;
+    auto runBatch = [&](int kvh, int bi, int w) {
+      const Batch& B = batches[bi];
+      const int nv = B.br * group, nv4 = (nv + 3) / 4 * 4;
+      const int jeff = B.j_eff;
       EncScratch& ws = enc_ws[size_t(w)];
-      std::memcpy(ws.q.data(), &q[(size_t(t) * aHeads + size_t(kvh) * group) * D], sizeof(float) * size_t(group) * D);
-      std::fill(ws.q.begin() + long(group) * D, ws.q.begin() + long(nv4) * D, 0.f);
-      for (int j = 0; j < jn; j += 16)
-        for (int m = 0; m < nv4; m += 4)
-          qkTile(&ws.q[size_t(m) * D], D, &L.kc[kAt(j, kvh, 0)], &ws.s[size_t(m) * npad + size_t(j)], size_t(npad));
-      float sum[16];
+      for (int r = 0; r < B.br; ++r) {
+        const int p = posOf(B.t0 + r);
+        std::memcpy(&ws.q[size_t(r) * group * D], &enc_q[(size_t(p) * aHeads + size_t(kvh) * group) * D],
+                    sizeof(float) * size_t(group) * D);
+      }
+      if (nv < nv4) std::fill(&ws.q[size_t(nv) * D], &ws.q[size_t(nv4) * D], 0.f);
+      const bool conv_once = nv4 > 4;
+      auto doQkRange = [&](int j_start, int j_end, int c_start) {
+        for (int j = j_start, c = c_start; j < j_end; j += 16, c += 16) {
+          const half* kt16 = &L.kc[kAt(j, kvh, 0)];
+          if (conv_once) {
+            for (int i = 0; i < D * 16; i += 8) {
+              const float16x8_t x = vld1q_f16(kt16 + i);
+              vst1q_f32(&ws.kt[size_t(i)], vcvt_f32_f16(vget_low_f16(x)));
+              vst1q_f32(&ws.kt[size_t(i) + 4], vcvt_high_f32_f16(x));
+            }
+            for (int m = 0; m < nv4; m += 4)
+              qkTile(&ws.q[size_t(m) * D], D, ws.kt.data(), &ws.s[size_t(m) * jeff + size_t(c)], size_t(jeff));
+          } else {
+            for (int m = 0; m < nv4; m += 4)
+              qkTile(&ws.q[size_t(m) * D], D, kt16, &ws.s[size_t(m) * jeff + size_t(c)], size_t(jeff));
+          }
+        }
+      };
+      doQkRange(0, B.skip0, 0);
+      if (B.skip1 < B.jn) doQkRange(B.skip1, B.jn, B.skip0);
+      float sum[64];
+      float hg_cache[64];
       for (int m = 0; m < nv4; ++m) {
-        float* pm = &ws.p[size_t(m / 4) * npad * 4 + size_t(m % 4)];
-        if (m < group)
-          sum[m] = maskedSoftmax(&ws.s[size_t(m) * npad], end, lo, hi, jn, scale, pm);
-        else
-          for (int j = 0; j < jn; ++j) pm[size_t(j) * 4] = 0.f;  // the padding vectors: no weight
+        float* pm = &ws.p[size_t(m / 4) * jeff * 4 + size_t(m % 4)];
+        if (m < nv) {
+          sum[m] = maskedSoftmaxCompact(&ws.s[size_t(m) * jeff], B.end, B.lo, B.hi, B.skip0, B.skip1, B.jn, scale, pm);
+          if (!gated) {
+            const int r = m / group, hh = kvh * group + (m % group), p = posOf(B.t0 + r);
+            hg_cache[m] = head_gate ? sigmoid(enc_gate[size_t(p) * gstride + size_t(hh)]) : 1.f;
+          }
+        } else {
+          for (int j = 0; j < jeff; ++j) pm[size_t(j) * 4] = 0.f;  // the padding vectors: no weight
+        }
       }
       float o[4 * 16];
+      const bool has_skip = B.skip0 < B.skip1;
       for (int d = 0; d < D; d += 16) {
-        const half* vt = &L.vc[vAt(0, kvh, d)];  // dims d .. d+15 over the keys, [j][16]
+        const half* vt16 = &L.vc[vAt(0, kvh, d)];  // dims d .. d+15 over the keys, [j][16]
+        if (conv_once || has_skip) {
+          for (int i = 0; i < B.skip0 * 16; i += 8) {
+            const float16x8_t x = vld1q_f16(vt16 + i);
+            vst1q_f32(&ws.vt[size_t(i)], vcvt_f32_f16(vget_low_f16(x)));
+            vst1q_f32(&ws.vt[size_t(i) + 4], vcvt_high_f32_f16(x));
+          }
+          if (has_skip) {
+            const half* vt_hi = vt16 + size_t(B.skip1) * 16;
+            float* dst_hi = &ws.vt[size_t(B.skip0) * 16];
+            for (int i = 0; i < (B.jn - B.skip1) * 16; i += 8) {
+              const float16x8_t x = vld1q_f16(vt_hi + i);
+              vst1q_f32(dst_hi + i, vcvt_f32_f16(vget_low_f16(x)));
+              vst1q_f32(dst_hi + i + 4, vcvt_high_f32_f16(x));
+            }
+          }
+        }
         for (int m = 0; m < nv4; m += 4) {
-          pvTile(&ws.p[size_t(m / 4) * npad * 4], vt, jn, o, 16);
-          for (int u = 0; u < 4 && m + u < group; ++u) {
-            const int hh = kvh * group + m + u;
+          if (conv_once || has_skip)
+            pvTile(&ws.p[size_t(m / 4) * jeff * 4], ws.vt.data(), jeff, o, 16);
+          else
+            pvTile(&ws.p[size_t(m / 4) * jeff * 4], vt16, jeff, o, 16);
+          for (int u = 0; u < 4 && m + u < nv; ++u) {
+            const int r = (m + u) / group, hh = kvh * group + (m + u) % group;
+            const int t = B.t0 + r, p = posOf(t);
             const float inv = 1.f / sum[m + u];
             float* out = &mix[size_t(t) * QH + size_t(hh) * D + d];
             if (gated) {
               float sg[16];
-              sigmoidN(&proj[size_t(t) * aProj + QH + size_t(hh) * D + d], sg, 16);
+              sigmoidN(&enc_gate[size_t(p) * gstride + size_t(hh) * D + d], sg, 16);
               for (int i = 0; i < 16; ++i) out[i] = o[u * 16 + i] * inv * sg[i];
             } else {
-              const float hg = head_gate ? headGate(t, hh) : 1.f;
+              const float hg = hg_cache[m + u];
               for (int i = 0; i < 16; ++i) out[i] = o[u * 16 + i] * inv * hg;
             }
           }
         }
       }
-    });
+    };
+    if (aKv >= pool->size()) {
+      pool->run(aKv, [&](int kvh, int w) {
+        for (int bi = 0; bi < nb; ++bi) runBatch(kvh, bi, w);
+      });
+    } else {
+      pool->run(aKv * nb, [&](int task, int w) { runBatch(task / nb, task % nb, w); });
+    }
+  }
+
+  /// Reverse-dependency pruning plan for encode()'s tail layers (NL-2 global attention + NL-1 sconv):
+  /// only rows in `w_last` (unique want) are read by finalNorm, and sconv at `t` only reads [t-(scK-1), t].
+  struct EncodePrune {
+    bool last_sconv = false;  // prune Layer NL-1 (sconv) to u_last (in/conv) and w_last (out/MLP)
+    bool prev_glob = false;   // prune Layer NL-2 (global set-attn) Pass 2 (attn/out/MLP) to u_last
+    std::vector<int32_t> w_last, u_last;
+    std::vector<uint8_t> need_u;  // [n]: 1 iff position is in u_last
+  };
+
+  EncodePrune planEncodePrune(int n, int state, const int32_t* want, int n_want) const {
+    EncodePrune pr;
+    if (L0 != 0 || L1 != NL || NL < 1 || n_want <= 0) return pr;
+    pr.w_last.assign(want, want + n_want);
+    std::sort(pr.w_last.begin(), pr.w_last.end());
+    pr.w_last.erase(std::unique(pr.w_last.begin(), pr.w_last.end()), pr.w_last.end());
+    if (int(pr.w_last.size()) >= n) return pr;
+    if (!layers[size_t(NL - 1)].sconv) return pr;
+    pr.last_sconv = true;
+    pr.need_u.assign(size_t(n), 0);
+    for (int32_t t : pr.w_last) {
+      const int a = std::max(0, int(t) - (scK - 1));
+      for (int p = a; p <= t; ++p) pr.need_u[size_t(p)] = 1;
+    }
+    pr.u_last.reserve(size_t(n));
+    for (int p = 0; p < n; ++p)
+      if (pr.need_u[size_t(p)]) pr.u_last.push_back(int32_t(p));
+    if (NL >= 2 && state >= 0 && layers[size_t(NL - 2)].attn && !layers[size_t(NL - 2)].window &&
+        int(pr.u_last.size()) < n) {
+      pr.prev_glob = true;
+    }
+    return pr;
+  }
+
+  /// Compacted Pass 2 of Layer NL-2 (global set-attention) over only u_last rows.
+  void encodePrunedPrevGlobal(float* hs, int n, int state, const int32_t* qlo, const int32_t* qhi,
+                              const EncodePrune& pr) {
+    Layer& L = layers[size_t(NL - 2)];
+    const int C = pass[kBlock].M, nu = int(pr.u_last.size());
+    for (int i0 = 0; i0 < nu; i0 += C) {
+      const int rows = std::min(C, nu - i0), k = passFor(rows);
+      const int32_t* pos = pr.u_last.data() + i0;
+      const auto c0 = Clock::now();
+      {
+        HoldCpu hold;
+        attentionMasked(L, rows, 0, n, state, qlo, qhi, pos);
+      }
+      tm.attention_ms += msSince(c0);
+      for (int t = 0; t < rows; ++t)
+        std::memcpy(&h[size_t(t) * H], hs + size_t(pos[t]) * H, size_t(H) * sizeof(float));
+      layerOut(L, k, rows, h.data());
+      for (int t = 0; t < rows; ++t)
+        std::memcpy(hs + size_t(pos[t]) * H, &h[size_t(t) * H], size_t(H) * sizeof(float));
+    }
+  }
+
+  /// Compacted Layer NL-1 (sconv): in_proj + shortConv on u_last, out_proj + MLP on w_last.
+  void encodePrunedLastSconv(float* hs, const EncodePrune& pr) {
+    Layer& L = layers[size_t(NL - 1)];
+    const int C = pass[kBlock].M, nu = int(pr.u_last.size()), nw = int(pr.w_last.size());
+    std::vector<float> compact_mix(size_t(nw) * H);
+    int w_cursor = 0, prev_u = -2;
+    for (int i0 = 0; i0 < nu; i0 += C) {
+      const int rows = std::min(C, nu - i0), k = passFor(rows);
+      const int32_t* up = pr.u_last.data() + i0;
+      for (int t = 0; t < rows; ++t)
+        std::memcpy(&h[size_t(t) * H], hs + size_t(up[t]) * H, size_t(H) * sizeof(float));
+      layerIn(L, k, rows, h.data());
+      const auto c0 = Clock::now();
+      for (int t = 0; t < rows;) {
+        if (up[t] != prev_u + 1) std::fill(L.conv_state[L.cur].begin(), L.conv_state[L.cur].end(), 0.f);
+        int e = t + 1;
+        while (e < rows && up[e] == up[e - 1] + 1) ++e;
+        shortConv(L, e - t, false, t);
+        prev_u = up[e - 1];
+        t = e;
+      }
+      tm.gdn_ms += msSince(c0);
+      for (int t = 0; t < rows && w_cursor < nw; ++t) {
+        if (up[t] == pr.w_last[size_t(w_cursor)]) {
+          std::memcpy(&compact_mix[size_t(w_cursor) * H], &mix[size_t(t) * H], size_t(H) * sizeof(float));
+          ++w_cursor;
+        }
+      }
+    }
+    for (int j0 = 0; j0 < nw; j0 += C) {
+      const int rows = std::min(C, nw - j0), k = passFor(rows);
+      const int32_t* wp = pr.w_last.data() + j0;
+      std::memcpy(mix.data(), &compact_mix[size_t(j0) * H], size_t(rows) * H * sizeof(float));
+      for (int t = 0; t < rows; ++t)
+        std::memcpy(&h[size_t(t) * H], hs + size_t(wp[t]) * H, size_t(H) * sizeof(float));
+      layerOut(L, k, rows, h.data());
+      for (int t = 0; t < rows; ++t)
+        std::memcpy(hs + size_t(wp[t]) * H, &h[size_t(t) * H], size_t(H) * sizeof(float));
+    }
   }
 
   /// Model::encode: every position's residual stream (its token's embedding, or the next given row),
@@ -2490,6 +2818,12 @@ struct Model::Impl {
     }
     for (int i = 0; i < n_want; ++i)
       if (want[i] < 0 || want[i] >= n) fail("encode: a wanted position past the sequence");
+    if (n_want == 0) {
+      reset();
+      for (AttnNpu& A : attn_npu) A.synced = 0;
+      return;
+    }
+    const EncodePrune pr = planEncodePrune(n, state, want, n_want);
     cpu_set_t saved;
     const bool pinned = first_cpu >= 0 && pthread_getaffinity_np(pthread_self(), sizeof(saved), &saved) == 0 &&
                         pinTo(first_cpu);
@@ -2512,9 +2846,9 @@ struct Model::Impl {
     }
     try {
       if (opt.overlap && n > pass[kBlock].M)
-        encodeLanes(hs.data(), n, state, qlo.data(), qhi.data());
+        encodeLanes(hs.data(), n, state, qlo.data(), qhi.data(), pr);
       else
-        encodeLayers(hs.data(), n, state, qlo.data(), qhi.data());
+        encodeLayers(hs.data(), n, state, qlo.data(), qhi.data(), pr);
     } catch (...) {
       reset();
       for (AttnNpu& A : attn_npu) A.synced = 0;
@@ -2530,9 +2864,10 @@ struct Model::Impl {
   }
 
   /// encode's layers one block after another (LoadOptions::overlap off, or one block).
-  void encodeLayers(float* hs, int n, int state, const int32_t* qlo, const int32_t* qhi) {
-    const int C = pass[kBlock].M, QH = aHeads * aDim;
-    for (int l = L0; l < L1; ++l) {
+  void encodeLayers(float* hs, int n, int state, const int32_t* qlo, const int32_t* qhi, const EncodePrune& pr) {
+    const int C = pass[kBlock].M, QH = aHeads * aDim, gstride = encGateStride();
+    const int loop_end = pr.last_sconv ? NL - 1 : L1;
+    for (int l = L0; l < loop_end; ++l) {
       Layer& L = layers[size_t(l)];
       if (state < 0 || !L.attn || L.window) {
         for (int p0 = 0; p0 < n; p0 += C) {
@@ -2541,19 +2876,22 @@ struct Model::Impl {
         }
         continue;
       }
-      enc_q.resize(size_t(n) * QH);
-      enc_proj.resize(size_t(n) * aProj);
+      if (enc_q.size() < size_t(n) * QH) enc_q.resize(size_t(n) * QH);
+      if (gstride && enc_gate.size() < size_t(n) * gstride) enc_gate.resize(size_t(n) * gstride);
+      const bool prune_this = pr.prev_glob && l == NL - 2;
+      const uint8_t* need_q = prune_this ? pr.need_u.data() : nullptr;
       for (int p0 = 0; p0 < n; p0 += C) {
         const int rows = std::min(C, n - p0);
         layerIn(L, passFor(rows), rows, hs + size_t(p0) * H);
-        attentionKV(L, rows, p0, 0);
-        std::copy(q.begin(), q.begin() + long(rows) * QH, enc_q.begin() + long(p0) * QH);
-        std::copy(proj.begin(), proj.begin() + long(rows) * aProj, enc_proj.begin() + long(p0) * aProj);
+        attentionKV(L, rows, p0, 0, &enc_q[size_t(p0) * QH], gstride ? &enc_gate[size_t(p0) * gstride] : nullptr,
+                    need_q);
+      }
+      if (prune_this) {
+        encodePrunedPrevGlobal(hs, n, state, qlo, qhi, pr);
+        continue;
       }
       for (int p0 = 0; p0 < n; p0 += C) {
         const int rows = std::min(C, n - p0), k = passFor(rows);
-        std::copy(enc_q.begin() + long(p0) * QH, enc_q.begin() + long(p0 + rows) * QH, q.begin());
-        std::copy(enc_proj.begin() + long(p0) * aProj, enc_proj.begin() + long(p0 + rows) * aProj, proj.begin());
         const auto c0 = Clock::now();
         {
           HoldCpu hold;
@@ -2563,6 +2901,7 @@ struct Model::Impl {
         layerOut(L, k, rows, hs + size_t(p0) * H);
       }
     }
+    if (pr.last_sconv) encodePrunedLastSconv(hs, pr);
   }
   /// encode's layers over two lanes of blocks, the even ones and the odd ones, as feedOverlap
   /// runs a prompt: the CPU's work on one block goes on while the NPU runs the other's. Each
@@ -2572,13 +2911,14 @@ struct Model::Impl {
   /// block's arithmetic is encodeLayers', so the results are the same. Shared scratch (proj, q,
   /// mix, ...) never holds a block's values across a wait or an NPU run, which let the other
   /// lane in: those wait in the lane's own NPU buffers (kBlock, kBlock2), in hs, or in enc_q and
-  /// enc_proj (each position its own place).
-  void encodeLanes(float* hs, int n, int state, const int32_t* qlo, const int32_t* qhi) {
-    const int C = pass[kBlock].M, nb = (n + C - 1) / C, QH = aHeads * aDim;
+  /// enc_gate (each position its own place).
+  void encodeLanes(float* hs, int n, int state, const int32_t* qlo, const int32_t* qhi, const EncodePrune& pr) {
+    const int C = pass[kBlock].M, nb = (n + C - 1) / C, QH = aHeads * aDim, gstride = encGateStride();
     if (state >= 0) {
-      enc_q.resize(size_t(n) * QH);
-      enc_proj.resize(size_t(n) * aProj);
+      if (enc_q.size() < size_t(n) * QH) enc_q.resize(size_t(n) * QH);
+      if (gstride && enc_gate.size() < size_t(n) * gstride) enc_gate.resize(size_t(n) * gstride);
     }
+    const int loop_end = pr.last_sconv ? NL - 1 : L1;
     std::vector<int> mixed(size_t(nb), -1);   // per block: the last layer whose mixer has run on it
     std::vector<int> kv_in(size_t(NL), 0);    // per layer (set mask): blocks whose keys and values are in
     std::mutex mu;
@@ -2588,18 +2928,19 @@ struct Model::Impl {
       std::unique_lock<std::mutex> cpu(mu);
       lane_cpu = &cpu;
       try {
-        for (int l = L0; l < L1 && !err; ++l) {
+        for (int l = L0; l < loop_end && !err; ++l) {
           Layer& L = layers[size_t(l)];
           const bool set = state >= 0 && L.attn && !L.window;
+          const bool prune_this = pr.prev_glob && l == NL - 2;
+          const uint8_t* need_q = prune_this ? pr.need_u.data() : nullptr;
           for (int b = which; b < nb && !err; b += 2) {
             const int p0 = b * C, rows = std::min(C, n - p0);
             const int k = lanePass(rows, which);
             float* hr = hs + size_t(p0) * H;
             if (set) {  // its queries, keys and values (the attention waits for every block's)
               layerIn(L, k, rows, hr);
-              attentionKV(L, rows, p0, 0);
-              std::copy(q.begin(), q.begin() + long(rows) * QH, enc_q.begin() + long(p0) * QH);
-              std::copy(proj.begin(), proj.begin() + long(rows) * aProj, enc_proj.begin() + long(p0) * aProj);
+              attentionKV(L, rows, p0, 0, &enc_q[size_t(p0) * QH], gstride ? &enc_gate[size_t(p0) * gstride] : nullptr,
+                          need_q);
               ++kv_in[size_t(l)];
               cv.notify_all();
               continue;
@@ -2613,13 +2954,11 @@ struct Model::Impl {
             cv.notify_all();
             layerOut(L, k, rows, hr);
           }
-          if (!set || err) continue;
+          if (!set || prune_this || err) continue;
           cv.wait(cpu, [&] { return err || kv_in[size_t(l)] == nb; });
           for (int b = which; b < nb && !err; b += 2) {
             const int p0 = b * C, rows = std::min(C, n - p0);
             const int k = lanePass(rows, which);
-            std::copy(enc_q.begin() + long(p0) * QH, enc_q.begin() + long(p0 + rows) * QH, q.begin());
-            std::copy(enc_proj.begin() + long(p0) * aProj, enc_proj.begin() + long(p0 + rows) * aProj, proj.begin());
             const auto c0 = Clock::now();
             {
               HoldCpu hold;
@@ -2642,6 +2981,8 @@ struct Model::Impl {
     lane(0);
     other.join();
     if (err) std::rethrow_exception(err);
+    if (pr.prev_glob) encodePrunedPrevGlobal(hs, n, state, qlo, qhi, pr);
+    if (pr.last_sconv) encodePrunedLastSconv(hs, pr);
   }
 
   void tokenLogits(const float* hidden, int n, const int32_t* tokens, int n_tokens, float* out) const {
