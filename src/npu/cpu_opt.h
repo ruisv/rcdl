@@ -352,4 +352,76 @@ inline void transposeSwap2DBlocks(const float* X, float* Y, int64_t A, int64_t B
   }
 }
 
+// ---- group normalisation --------------------------------------------------------
+//
+// The sums behind a group normalisation, up to kStatGroups groups at once:
+// s = sum(x m), v = sum(((x - s / count) m)^2), each group's terms added in
+// the order of the plain loop, so the values are the same bit for bit. One
+// group alone waits for its last addition before the next; side by side the
+// groups fill that time. (fma written out: the same values at every
+// optimisation level.)
+inline constexpr int64_t kStatGroups = 8;
+inline void groupStats(const float* X, int64_t groups, int64_t cg, int64_t S, const float* M, double count, double* s, double* v) {
+  const int64_t len = cg * S;
+#if defined(__aarch64__)
+  if (groups == kStatGroups) {
+    const auto pass = [&](const float64x2_t* mean, double* out) {  // mean: none for the first sum
+      float64x2_t t[4] = {vdupq_n_f64(0), vdupq_n_f64(0), vdupq_n_f64(0), vdupq_n_f64(0)};
+      const auto add = [&](int i, float32x2_t f, float64x2_t m) {
+        const float64x2_t x = vcvt_f64_f32(f);
+        if (!mean) {
+          t[i] = vfmaq_f64(t[i], x, m);
+        } else {
+          float64x2_t d = vsubq_f64(x, mean[i]);
+          if (M) d = vmulq_f64(d, m);
+          t[i] = vfmaq_f64(t[i], d, d);
+        }
+      };
+      for (int64_t c = 0; c < cg; ++c) {
+        int64_t k = 0;
+        for (; k + 4 <= S; k += 4) {
+          float32x4_t lo[4], hi[4];  // [j]: groups 2 j and 2 j + 1, positions k, k + 1 and k + 2, k + 3
+          for (int j = 0; j < 4; ++j) {
+            const float32x4_t p = vld1q_f32(X + 2 * j * len + c * S + k), q = vld1q_f32(X + (2 * j + 1) * len + c * S + k);
+            lo[j] = vzip1q_f32(p, q);
+            hi[j] = vzip2q_f32(p, q);
+          }
+          const auto m = [&](int i) { return vdupq_n_f64(M ? double(M[k + i]) : 1.0); };
+          const float64x2_t m0 = m(0), m1 = m(1), m2 = m(2), m3 = m(3);
+          for (int j = 0; j < 4; ++j) add(j, vget_low_f32(lo[j]), m0);
+          for (int j = 0; j < 4; ++j) add(j, vget_high_f32(lo[j]), m1);
+          for (int j = 0; j < 4; ++j) add(j, vget_low_f32(hi[j]), m2);
+          for (int j = 0; j < 4; ++j) add(j, vget_high_f32(hi[j]), m3);
+        }
+        for (; k < S; ++k)
+          for (int j = 0; j < 4; ++j) {
+            const float pair[2] = {X[2 * j * len + c * S + k], X[(2 * j + 1) * len + c * S + k]};
+            add(j, vld1_f32(pair), vdupq_n_f64(M ? double(M[k]) : 1.0));
+          }
+      }
+      for (int j = 0; j < 4; ++j) vst1q_f64(out + 2 * j, t[j]);
+    };
+    pass(nullptr, s);
+    float64x2_t mean[4];
+    for (int j = 0; j < 4; ++j) mean[j] = count > 0 ? vdivq_f64(vld1q_f64(s + 2 * j), vdupq_n_f64(count)) : vdupq_n_f64(0);
+    pass(mean, v);
+    return;
+  }
+#endif
+  for (int64_t g = 0; g < groups; ++g) {
+    const float* p = X + g * len;
+    double sum = 0, var = 0;
+    for (int64_t c = 0; c < cg; ++c)
+      for (int64_t k = 0; k < S; ++k) sum = std::fma(double(p[c * S + k]), double(M ? M[k] : 1.f), sum);
+    const double mean = count > 0 ? sum / count : 0.0;
+    for (int64_t c = 0; c < cg; ++c)
+      for (int64_t k = 0; k < S; ++k) {
+        const double d = (double(p[c * S + k]) - mean) * (M ? M[k] : 1.f);
+        var = std::fma(d, d, var);
+      }
+    s[g] = sum;
+    v[g] = var;
+  }
+}
+
 }  // namespace rcdl::npu::cpu_opt

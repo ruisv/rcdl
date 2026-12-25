@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+#include "../core/soc.h"
 #include "cpu_ops.h"
 #include "gemm.h"
 #include "cpu_opt.h"
@@ -1132,19 +1133,16 @@ Kernel buildGroupNormCoef(const Value& n, Tensor* x, Tensor* m, Tensor* cnt, Ten
     float* Y = y->ptr();
     const int64_t cg = C / G;
     const double count = cnt ? double(cnt->ptr()[0]) : double(cg * S);
+    // Groups side by side: measured faster on the RK3588's A76 only. The
+    // RK3576's A72 gains little in short groups and loses a third in long
+    // ones (Kokoro's decoder: 128 -> 190 ms), so there one after the other.
+    static const int64_t together = rcdl::detail::soc() == rcdl::detail::Soc::Rk3588 ? cpu_opt::kStatGroups : 1;
     parallelFor(G, [&](int64_t a, int64_t e) {
+      double sums[cpu_opt::kStatGroups], vars[cpu_opt::kStatGroups];
       for (int64_t gi = a; gi < e; ++gi) {
-        const float* p = X + gi * cg * S;
-        double s = 0;
-        for (int64_t c = 0; c < cg; ++c)
-          for (int64_t k = 0; k < S; ++k) s += double(p[c * S + k]) * (M ? M[k] : 1.f);
-        const double mean = count > 0 ? s / count : 0.0;
-        double v = 0;
-        for (int64_t c = 0; c < cg; ++c)
-          for (int64_t k = 0; k < S; ++k) {
-            const double d = (double(p[c * S + k]) - mean) * (M ? M[k] : 1.f);
-            v += d * d;
-          }
+        const int64_t at = (gi - a) % together;
+        if (at == 0) cpu_opt::groupStats(X + gi * cg * S, std::min(together, e - gi), cg, S, M, count, sums, vars);
+        const double mean = count > 0 ? sums[at] / count : 0.0, v = vars[at];
         const double inv = 1.0 / std::sqrt((count > 0 ? v / count : 0.0) + eps);
         for (int64_t c = gi * cg; c < (gi + 1) * cg; ++c) {
           double A = double(gamma[size_t(c)]) * inv, B = double(beta[size_t(c)]) - mean * A;
