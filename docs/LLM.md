@@ -147,7 +147,7 @@ and values, 14 KiB a token (448 MB for 32,768 tokens).
 **The 2B's vision encoder.** Its tower is twice as deep as the 0.8B's (24 layers) and writes
 2,048-wide rows (the text hidden size). Compiled for the NPU in float16, its rows come out at a
 mean cosine of 0.994 to 0.9995 against float32 on five photos, short of the 0.999 the 0.8B's
-meets on every one, but on the board it reads photos correctly. The ready-made 2B download is
+meets on every one: details in an image can be read less well. The ready-made 2B download is
 text-only: attach a 2,048-patch encoder (up to 524,288 pixels) as described under
 [The vision encoder](#making-the-model-yourself), and `--image` uses it like the 0.8B's.
 
@@ -675,14 +675,14 @@ top-k, top-p, min-p, typical-p, the repetition, frequency and presence penalties
 **Tokenizer and chat templates** (no Python needed):
 
 - `include/rcdl/llm/tokenizer.h`: `rcdl::llm::Tokenizer::load(path)` loads a Hugging Face
-  `tokenizer.json`; `load_model(dir)` loads the one `model.json` names in a converted model
+  `tokenizer.json`; `loadModel(dir)` loads the one `model.json` names in a converted model
   directory. `encode(text)` (like Python's `Model.encode`: no special tokens added) and
   `decode(ids)`. The pipelines of the model families RCDL converts are supported: ByteLevel BPE
   (Qwen3.5, Qwen3, LFM3, MiniCPM5, Spark — the GPT-style Split regex, MiniCPM5's number /
   Digits splits, Spark's CJK / punctuation splits, LFM3's `ignore_merges`), Metaspace and
   byte-fallback BPE (PaddleOCR-VL's ERNIE, Nanbeige), NFC normalization, added tokens (special
   and not).
-- `include/rcdl/llm/chat_format.h`: `rcdl::llm::ChatFormat::load_model(dir)` renders conversations
+- `include/rcdl/llm/chat_format.h`: `rcdl::llm::ChatFormat::loadModel(dir)` renders conversations
   in the dialect `model.json` names (`tokenizer.chat_dialect`: qwen3.5, qwen3, qwen2.5,
   qwen3-instruct, lfm3, paddleocr_vl, minicpm, nanbeige, spark; empty is ChatML), with
   system/developer/user/assistant/tool messages, thinking and tools — byte for byte what Python's
@@ -712,7 +712,8 @@ rcdl-cli -m qwen3.5-0.8b-w8 --image data/images/bus.jpg -p "Describe this image.
 patches / position / rotary tables, the NPU `.rnpu` encoder) into the language model's rows, fed with
 the text through `Model::feedMixed`. JPEG is decoded on the VPU (`rcdl::JpegDecoder`; baseline only,
 a build with MPP); PNG (non-interlaced, 8-bit RGB / gray + alpha / RGBA and 1, 2, 4 or 8-bit gray or
-palette) and PPM P6 always work (`include/rcdl/llm/image.h`). `VisionEncoder` implements Qwen3.5's
+palette) needs a build with zlib, PPM P6 always works; an image has at most 64 megapixels
+(`include/rcdl/llm/image.h`). `VisionEncoder` implements Qwen3.5's
 (and StartLux-Decision's) ViT; LFM3-VL and PaddleOCR-VL's multi-piece towers remain in Python's
 `rcdl.llm.vision`. `data/images/` holds the test pictures (`bus.jpg`, `bird.jpg`, `zidane.jpg`,
 `doc_page.jpg`, ...).
@@ -733,11 +734,14 @@ and answer JSON as StartLuxLabs' reference package. The answer comes from the op
 after the prompt (`Model::encode` + `Model::tokenLogits`), not from generated text. Instant folders (0.8B, 2B)
 read the prompt with bidirectional attention in the global attention layers (`Model::encode`'s state `-2`:
 linear-attention and short-convolution layers stay causal); AutoThink folders (4B) read it causally and, when
-the first read-out is unsure, write a thought and read the letters again after it, mixing the two read-outs.
+the first read-out is unsure, write a thought and read the letters again after it, mixing the two read-outs. (The reference also cuts a thought that repeats itself; here it runs to its budget.)
 `convert.py` copies `decision_config.json` into the converted folder and records the prompt attention in
 `model.json`'s `decision` block. A folder may also carry a vision encoder (Qwen3.5's ViT, attached with
-`python -m rcdl.llm.vision attach`); requests then read images, as below. The models follow StartLuxAI's
-CC BY-NC 4.0 license (non-commercial).
+`python -m rcdl.llm.vision attach`); requests then read images, as below.
+
+**License: CC BY-NC 4.0, not Apache-2.0.** The StartLux-Decision models are StartLux Labs' and may be used for
+non-commercial purposes only, with attribution; commercial use needs a license from StartLux Labs. The conversion and
+quantization are RCDL's; StartLux Labs did not make or review them. RCDL itself is Apache-2.0.
 
 ```bash
 rcdl-cli -m startlux-decision-v1.1-0.8b-instant-w8 --decide request.json
@@ -771,8 +775,7 @@ come first, as `Image 1: ...` lines when there are several, then a blank line an
 question reads every image, once embedded per request; `usage.input_tokens` counts the image rows.
 Each image is resized to between 65,536 and the encoder's `max_pixels` (524,288 for the 2,048-patch
 encoders, at most 512 rows) keeping its aspect ratio. A folder without a vision encoder refuses
-images (`this model folder has no vision tower: it reads text only`). The converted 0.8B, 2B and 4B
-StartLux folders here carry `vision_2048.rnpu`:
+images (`this model folder has no vision tower: it reads text only`):
 
 ```bash
 rcdl-cli -m startlux-decision-v1.1-0.8b-instant-w8 --decide request-with-images.json

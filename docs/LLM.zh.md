@@ -124,7 +124,7 @@ RCDL 用自研 NPU 栈在 RK3588 的 NPU 上运行大语言模型，不需要 li
 它的上下文和 0.8B 一样便宜：只有 6 个注意力层和 MTP 层保存键值，每个 token 14 KiB（32,768 个 token 448 MB）。
 
 **2B 的视觉编码器**。它的视觉塔比 0.8B 的深一倍（24 层），输出 2048 维的行（与文本隐藏维度一致）。在 NPU 上以 float16 编译后，
-五张照片上输出的行与 float32 的平均余弦为 0.994 到 0.9995，达不到 0.8B 每张都满足的 0.999，但在板子上能正确读出照片。
+五张照片上输出的行与 float32 的平均余弦为 0.994 到 0.9995，达不到 0.8B 每张都满足的 0.999，图像细节可能读得差一些。
 预转换的 2B 下载包只有文字：按[自己制作模型](#自己制作模型)一节挂上 2048 patch 编码器（最多 524,288 像素）后，
 `--image` 就能像 0.8B 一样使用。
 
@@ -582,15 +582,15 @@ WantedBy=multi-user.target
 **分词与对话模板**（不需要 Python）：
 
 - `include/rcdl/llm/tokenizer.h`：`rcdl::llm::Tokenizer::load(path)` 读一个 Hugging Face
-  `tokenizer.json`，`load_model(dir)` 读模型目录里 `model.json` 指定的那个。`encode(text)`（与
+  `tokenizer.json`，`loadModel(dir)` 读模型目录里 `model.json` 指定的那个。`encode(text)`（与
   Python 的 `Model.encode` 相同，不加特殊 token）、`decode(ids)`。支持 RCDL 转换出的各模型族用到的
   管线：ByteLevel BPE（Qwen3.5、Qwen3、LFM3、MiniCPM5、Spark 的 GPT 式 Split 正则、MiniCPM5 的
   数字 / Digits 切分、Spark 的中日韩文字 / 标点切分、LFM3 的 `ignore_merges`）、Metaspace 与
   byte-fallback BPE（PaddleOCR-VL 的 ERNIE、Nanbeige）、NFC 归一化、added tokens（特殊与非特殊）。
-- `include/rcdl/llm/chat_format.h`：`rcdl::llm::ChatFormat::load_model(dir)` 按 `model.json` 的
+- `include/rcdl/llm/chat_format.h`：`rcdl::llm::ChatFormat::loadModel(dir)` 按 `model.json` 的
   `tokenizer.chat_dialect` 渲染对话（qwen3.5、qwen3、qwen2.5、qwen3-instruct、lfm3、paddleocr_vl、
   minicpm、nanbeige、spark，空为 ChatML），支持 system/developer/user/assistant/tool 消息、思考模式
-  与工具（回调文本与 `_chatfmt.py` 逐字节一致）。
+  与工具（渲染结果与 `_chatfmt.py` 逐字节一致）。
 - `include/rcdl/llm/vision.h`：`rcdl::llm::VisionEncoder::load(model_dir)` 读 `model.json` 的
   `vision` 块，准备图像并用 `rcdl::Engine` 跑 `.rnpu` 视觉编码器，返回 `Model::feedMixed` 与
   `Model::encode` 所需的图像行与旋转位置（支持 Qwen3.5 与 StartLux-Decision 的 ViT）。
@@ -613,7 +613,8 @@ rcdl-cli -m qwen3.5-0.8b-w8 --image data/images/bus.jpg -p "描述这张图片�
 （`include/rcdl/llm/vision.h`：smart_resize、PIL 同样的 bicubic 缩放、补丁/位置/旋转表、NPU 视觉编码器
 `.rnpu`，返回语言模型的图像行），再由 `Model::feedMixed` 与文本一起喂入。JPEG 用板子的硬件解码器
 （`rcdl::JpegDecoder`，只支持 baseline，需要构建时启用 MPP）；PNG（非隔行；8 位 RGB / 灰度+alpha / RGBA，
-以及 1、2、4、8 位灰度或调色板）与 PPM P6 始终可读（`include/rcdl/llm/image.h`）。`VisionEncoder`
+以及 1、2、4、8 位灰度或调色板）需要构建时有 zlib，PPM P6 始终可读；一张图最多 6400 万像素
+（`include/rcdl/llm/image.h`）。`VisionEncoder`
 实现的是 Qwen3.5（以及 StartLux-Decision）的 ViT；LFM3-VL 与 PaddleOCR-VL 的多段编码器暂时仍只能用
 Python 的 `rcdl.llm.vision`。仓库的 `data/images/` 有测试图（`bus.jpg`、`bird.jpg`、`zidane.jpg`、
 `doc_page.jpg` 等）。
@@ -632,9 +633,12 @@ stdout，加载信息、耗时统计（`--no-stats` 关闭）和 `-v` 的 prompt
 参考实现一致。答案取自提示后面选项字母的 logits（`Model::encode` + `Model::tokenLogits`），不是生成出来的
 文本。Instant 目录（0.8B、2B）的全局注意力层以双向注意力读 prompt（`Model::encode` 的 state `-2`；线性
 注意力与短卷积层仍保持因果）；AutoThink 目录（4B）因果读取，第一次读出不确信时先写一段思考、再读一次字母，
-并把两次读出混合。`convert.py` 会把 `decision_config.json` 复制到转换目录，并在 `model.json` 的 `decision`
+并把两次读出混合。（参考实现还会截断自我重复的思考；这里一直写到预算用完。）`convert.py` 会把 `decision_config.json` 复制到转换目录，并在 `model.json` 的 `decision`
 块里记录 prompt 注意力方式。转换目录也可以附带视觉编码器（Qwen3.5 的 ViT，用 `python -m rcdl.llm.vision attach`
-挂接）；此时请求可以带图片，见下文。模型遵循 StartLuxAI 的 CC BY-NC 4.0 许可（非商用）。
+挂接）；此时请求可以带图片，见下文。
+
+**许可证：CC BY-NC 4.0，不是 Apache-2.0。** StartLux-Decision 模型属于 StartLux Labs，只能用于非商业用途，并须署名；
+商用要向 StartLux Labs 另取许可。权重由 RCDL 转换并量化，StartLux Labs 没有参与制作或审核。RCDL 本身是 Apache-2.0。
 
 ```bash
 rcdl-cli -m startlux-decision-v1.1-0.8b-instant-w8 --decide request.json
@@ -665,8 +669,7 @@ JPEG（baseline；MPP 构建下由 VPU 解码）、PNG（非隔行：8 位 RGB /
 没有标记时图片放在最前面（多张时写成 `Image 1: ...` 各行），空一行后接 state。每个问题都会读全部图片，
 每张图每个请求只编码一次；`usage.input_tokens` 计入图片行。每张图保持宽高比缩放到 65,536 到编码器的
 `max_pixels` 之间（2048 patch 编码器为 524,288，最多 512 行）。没有视觉编码器的目录会拒绝带图的请求
-（`this model folder has no vision tower: it reads text only`）。这里转换的 StartLux 0.8B、2B、4B 目录都带有
-`vision_2048.rnpu`：
+（`this model folder has no vision tower: it reads text only`）：
 
 ```bash
 rcdl-cli -m startlux-decision-v1.1-0.8b-instant-w8 --decide request-with-images.json
