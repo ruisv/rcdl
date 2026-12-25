@@ -36,6 +36,8 @@ class RknnSession {
   std::uint64_t handle() const noexcept;
   /// Engine::swapInput(): `t` gets the other buffer.
   bool swapInput(int i, EngineTensor& t);
+  /// Input `i`'s dma-buf goes to the caller, for hardware to write.
+  void inputHandedOut(int i);
   void run();
   long lastRunMicros() const;
   std::string perfDetail() const;

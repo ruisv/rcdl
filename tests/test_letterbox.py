@@ -300,6 +300,20 @@ def test_the_cpu_and_rga_see_what_the_other_wrote(rga, request):
     assert p.returncode == 0, p.stdout + p.stderr
 
 
+@pytest.mark.parametrize("name", ["silero_vad_16k_fp16_{chip}.rknn", "yolov8n_{chip}.rknn"])
+def test_a_model_reads_what_rga_wrote_last(rga, name):
+    """RGA writes a model's input that the CPU has filled, right away and after a run whose input the
+    CPU has read back: the result is that of RGA's content. Without the synchronisation before a run,
+    librknnrt computed about 280 of 300 results of silero_vad (a float input) from the CPU's old cache."""
+    exe = pathlib.Path(__file__).resolve().parent.parent / "build" / "rga_cpu_cache"
+    if not exe.exists():
+        pytest.skip("build/rga_cpu_cache is not built")
+    model = bm.require_model(name.format(chip="rk3576" if rga.npu_core_count() == 2 else "rk3588"))
+    p = subprocess.run([str(exe), "input", "100", str(model)], capture_output=True, text=True, timeout=300)
+    print("\n" + p.stdout)
+    assert p.returncode == 0, p.stdout + p.stderr
+
+
 def test_an_rga_that_fails_is_reported_or_replaced(rga):
     """Every RGA job of a process made to fail, or only the border's: backend "rga" raises, "auto"
     gives the CPU's picture and says so. Letterbox, resize, colour conversion, the crops of

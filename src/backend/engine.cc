@@ -409,6 +409,7 @@ int Engine::inputFd(int i) const {
     if (fd == -2) fd = open_->model->inputFd(i);  // -1: not an NPU buffer
     return fd;
   }
+  rk_->inputHandedOut(i);
   return inputs_[i].fd;
 }
 

@@ -183,6 +183,7 @@ struct RknnSession::Impl {
     rknn_tensor_attr attr;
     rknn_tensor_mem* now;
     rknn_tensor_mem* other;  // made by the first swapInput()
+    bool out = false;        // its fd was asked for: hardware may write it
   };
   std::vector<Input> inputs;
   std::vector<rknn_tensor_mem*> outputs;
@@ -209,6 +210,23 @@ struct RknnSession::Impl {
     for (rknn_tensor_mem* mem : outputs) {
       RCDL_CHECK(rkdl::rknn_mem_sync(ctx, mem, RKNN_MEMORY_SYNC_TO_DEVICE));
       RCDL_CHECK(rkdl::rknn_mem_sync(ctx, mem, RKNN_MEMORY_SYNC_FROM_DEVICE));
+    }
+  }
+
+  /// Before every run, for the inputs hardware may have written: librknnrt reads a float input with
+  /// the CPU to convert it, which must not find an older picture in its cache. Written out first, for
+  /// what the CPU wrote through inputData(). That is right only while no line is left from before the
+  /// hardware wrote, but no worse than without it: librknnrt writes the input out at the start of a
+  /// run anyway. Not for uint8 inputs, which it leaves to the NPU: 8 models on an RK3576 (one with its
+  /// first operator on the CPU) and 7 on an RK3588S were right in every run without this, with the old
+  /// picture still in the cache; and it would cost YOLOv8n about 0.05 ms of
+  /// CPU time a picture and 0.3 to 0.4 % of its throughput.
+  void syncInputs() {
+    for (Input& in : inputs) {
+      if (in.out && in.attr.type != RKNN_TENSOR_UINT8) {
+        RCDL_CHECK(rkdl::rknn_mem_sync(ctx, in.now, RKNN_MEMORY_SYNC_TO_DEVICE));
+        RCDL_CHECK(rkdl::rknn_mem_sync(ctx, in.now, RKNN_MEMORY_SYNC_FROM_DEVICE));
+      }
     }
   }
 
@@ -273,7 +291,7 @@ struct RknnSession::Impl {
       // New memory was zeroed through the CPU's cache: written out now, not over RGA's first picture.
       RCDL_CHECK(rkdl::rknn_mem_sync(ctx, mem, RKNN_MEMORY_SYNC_TO_DEVICE));
       RCDL_CHECK(rkdl::rknn_set_io_mem(ctx, mem, &io_attr));
-      inputs.push_back({io_attr, mem, nullptr});
+      inputs.push_back({io_attr, mem, nullptr, false});
       t.virt = mem->virt_addr;
       t.dev_bytes = mem->size;
       t.fd = mem->fd;
@@ -383,8 +401,13 @@ bool RknnSession::swapInput(int i, EngineTensor& t) {
   return true;
 }
 
+void RknnSession::inputHandedOut(int i) {
+  impl_->inputs.at(static_cast<std::size_t>(i)).out = true;
+}
+
 void RknnSession::run() {
   const std::lock_guard<Turn> alone(impl_->held->turn);
+  impl_->syncInputs();
   RCDL_CHECK(rkdl::rknn_run(impl_->ctx, nullptr));
   impl_->syncOutputs();
 }

@@ -1,11 +1,14 @@
 // The CPU and RGA one after the other on the same dma-buf: does each see what the other wrote?
 //
 //   ./rga_cpu_cache [rounds] [model] [stream.h264] [face] [liveness a] [liveness b] [whole body]
+//   ./rga_cpu_cache input rounds model   (`filled` alone, for any model whose first input has a dma-buf, float too)
 //   exit 0: every picture right; "" leaves an argument out
 //
 // seam   The grey border of a letterbox is a blit of its own. Here that blit is made to fail, so
 //        the CPU paints the border next to the picture RGA has just written, in cache lines the
 //        two share. On a dma-heap buffer, and with a model on its input tensor.
+// filled The CPU fills a model's input, RGA writes another picture into it after a run:
+//        the result is the second picture's.
 // first  The first picture RGA writes into a new context's input buffers, and its result.
 // source A picture written by RGA (or, with a stream, by the video decoder) into a buffer whose
 //        old content is still in the CPU's cache, then read by the CPU path.
@@ -199,6 +202,79 @@ int seamInput(int rounds, const char* model) {
     c.add(inMemory(in), inMemory(ref.deviceView()), &cpu);
   }
   return c.print();
+}
+
+/// `filled` for an input of any type: its bytes as an RGBA picture, which RGA copies as they are. librknnrt
+/// reads a float input with the CPU, so what the CPU has cached must go.
+int anyInput(int rounds, const char* model) {
+  Count d{"run, then RGA"};
+  rcdl::Engine engine(model), ref(model);
+  const std::size_t bytes = engine.inputBytes(0);
+  int w = 0, h = 0;
+  for (int x = 80; x <= 1280; x += 16) {  // (what does not fill a row stays as it is)
+    const int y = static_cast<int>(std::min<std::size_t>(bytes / 4 / std::size_t(x), 4096));
+    if (y >= 2 && x * y > w * h) w = x, h = y;
+  }
+  if (engine.inputFd(0) < 0 || w == 0) return std::printf("the input has no dma-buf, or is too small for RGA\n"), 1;
+  ImageView in = rcdl::hostView(engine.inputData(0), w, h, PixelFormat::RGBA8888);
+  in.data = nullptr;  // (for RGA alone)
+  in.fd = engine.inputFd(0);
+  in.no_fd_sync = true;
+  const auto content = [&](std::uint32_t seed) {
+    std::vector<std::uint8_t> v(bytes);
+    std::uint32_t x = seed * 2654435761u + 1u;
+    const auto next = [&] { return x ^= x << 13, x ^= x >> 17, x ^= x << 5; };
+    const std::size_t n = std::size_t(w) * std::size_t(h) * 4;
+    if (engine.inputType(0) == rcdl::TensorType::Float32) {
+      for (std::size_t k = 0; k < n; k += 4) {
+        const float f = float(int(next() % 2001) - 1000) / 1000.0f;
+        std::memcpy(v.data() + k, &f, 4);
+      }
+    } else {
+      noise(v.data(), n, seed);
+    }
+    return v;
+  };
+  const auto others = [&](rcdl::Engine& e) {
+    for (int i = 1; i < e.numInputs(); ++i) {
+      const std::vector<std::uint8_t> zero(e.inputPackedBytes(i));
+      e.setInput(i, zero.data(), zero.size());
+    }
+  };
+  const auto results = [](rcdl::Engine& e) {
+    std::vector<std::uint8_t> v;
+    for (int i = 0; i < e.numOutputs(); ++i) {
+      const auto* p = static_cast<const std::uint8_t*>(e.outputData(i));
+      v.insert(v.end(), p, p + e.outputPackedBytes(i));
+    }
+    return v;
+  };
+  others(engine);
+  others(ref);
+  volatile std::uint8_t sink = 0;
+  int same = 0;
+  for (int r = 0; r < rounds; ++r) {
+    const std::vector<std::uint8_t> old = content(2u * std::uint32_t(r)), now = content(2u * std::uint32_t(r) + 1u);
+    Image src = Image::alloc(w, h, PixelFormat::RGBA8888);
+    src.syncStart(true, true);
+    std::memcpy(src.view().data, now.data(), src.bytes());
+    src.syncEnd(true, true);
+    engine.setInput(0, old.data(), old.size());
+    engine.infer();
+    const std::vector<std::uint8_t> before = results(engine);
+    const auto* p = static_cast<const std::uint8_t*>(engine.inputData(0));
+    for (std::size_t k = 0; k < bytes; k += 64) sink = p[k];
+    rcdl::cvtColor(in, src.deviceView(), PreprocBackend::Rga);
+    engine.infer();
+    ref.setInput(0, now.data(), now.size());
+    ref.infer();
+    const std::vector<std::uint8_t> want = results(ref);
+    same += before == want;
+    d.add(results(engine), want);
+  }
+  (void)sink;
+  if (same == d.rounds) return std::printf("the result does not depend on the input\n"), 1;
+  return d.print();
 }
 
 /// The first picture RGA writes into a new context's input: the driver zeroes new memory through the
@@ -540,6 +616,13 @@ void cost(const Tasks& tasks) {
 
 int main(int argc, char** argv) {
   if (!rcdl::rgaAvailable()) return std::printf("RGA is not available\n"), 2;
+  if (argc > 3 && std::strcmp(argv[1], "input") == 0) {
+    try {
+      return anyInput(std::max(4, std::atoi(argv[2])), argv[3]) ? 1 : 0;
+    } catch (const std::exception& e) {
+      return std::printf("%s\n", e.what()), 1;
+    }
+  }
   const int rounds = argc > 1 ? std::max(1, std::atoi(argv[1])) : 200;
   int wrong = 0;
   try {
