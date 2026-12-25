@@ -290,8 +290,6 @@ def test_a_call_is_read_back_as_the_template_writes_it(dialect, step):
         "text": {"type": "string"}, "n": {"type": "integer"}, "on": {"type": "boolean"},
         "tags": {"type": "array"}}}}}]
     calls = [{"text": "a <b> & c\nd", "n": 3, "on": True, "tags": ["x"]}, {"text": "北京", "n": -1}]
-    if dialect == "minicpm":  # (its template writes a list as Python does)
-        del calls[0]["tags"]
     fmt = cf.ChatFormat(dialect=dialect)
     ask = [{"role": "user", "content": "q"}]
     h, _ = fmt.render(ask + [{"role": "assistant", "content": "Looking.", "tool_calls": [
@@ -313,3 +311,18 @@ def test_a_call_is_read_back_as_the_template_writes_it(dialect, step):
 def test_a_call_that_is_cut_off_stays_text(dialect, text):
     m = cf.ChatFormat(dialect=dialect).parse_reply(text, tools=[WEATHER])
     assert m["content"] == text and "tool_calls" not in m
+
+
+@pytest.mark.parametrize("text,want", [
+    ("['Santa Barbara', \"L'Aquila\"]", ["Santa Barbara", "L'Aquila"]), ('["a", true]', ["a", True]),
+    ("{'k': [1, None, True], 'o': {'x': -1.5}}", {"k": [1, None, True], "o": {"x": -1.5}}), (" ['a'] ", ["a"]),
+    # what JSON cannot say, or is cut off, or is no literal, stays the text it was
+    ("{'a', 'b'}", None), ("('a', 'b')", None), ("[('a', 1)]", None), ("{1: 'a'}", None), ("[b'a']", None),
+    ("['a', 1e999]", None), ("['a', ", None), ("[" * 3000, None), ("[open('x')]", None), ("Paris", None)])
+def test_minicpm_writes_lists_and_objects_as_python_does(text, want):
+    tools = [{"type": "function", "function": {"name": "f", "parameters": {"type": "object", "properties": {
+        "v": {"type": ["array", "object"]}, "s": {"type": "string"}}}}}]
+    m = cf.ChatFormat(dialect="minicpm").parse_reply(
+        f'<function name="f"><param name="v">{text}</param><param name="s">{text}</param></function>', tools=tools)
+    args = json.loads(m["tool_calls"][0]["function"]["arguments"])
+    assert args == {"v": text if want is None else want, "s": text}  # (a string parameter is never read)

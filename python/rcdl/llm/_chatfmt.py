@@ -37,6 +37,7 @@ requires these renderings to match it byte for byte.
 """
 from __future__ import annotations
 
+import ast
 import json
 import re
 import uuid
@@ -1010,6 +1011,21 @@ def _typed(value: str, kind) -> object:
     return value
 
 
+def _python_value(value: str, kind) -> object:
+    """_typed, and a list or object written as Python prints it (['a', 'b'], {'k': True}): MiniCPM5's template
+    shows such values to the model that way, and it answers in kind. Text when it is neither."""
+    v = _typed(value, kind)
+    kinds = kind if isinstance(kind, list) else [kind]
+    if not isinstance(v, str) or "string" in kinds or not ("object" in kinds or "array" in kinds):
+        return v
+    try:
+        x = ast.literal_eval(value.strip())
+        # (only what JSON can say: no sets, bytes or numbers as keys)
+        return x if isinstance(x, (list, dict)) and json.loads(json.dumps(x, allow_nan=False)) == x else v
+    except (ValueError, SyntaxError, TypeError, MemoryError, RecursionError):
+        return v
+
+
 def _parse_xml(text: str, tools: list) -> tuple[list, str]:
     """Qwen3.5's <tool_call><function=n><parameter=k>v</parameter>…</function></tool_call>."""
     blocks = list(_XML_CALL_RE.finditer(text))
@@ -1047,7 +1063,7 @@ def _parse_minicpm(text: str, tools: list) -> tuple[list, str]:
         for m in _MINICPM_PARAM_RE.finditer(b.group(2)):
             v = m.group(2)
             v = v[len("<![CDATA["):-len("]]>")] if v.startswith("<![CDATA[") else v
-            args[m.group(1)] = _typed(v, types.get(m.group(1)))
+            args[m.group(1)] = _python_value(v, types.get(m.group(1)))
         calls.append(_call(b.group(1), args))
     return calls, rest
 
