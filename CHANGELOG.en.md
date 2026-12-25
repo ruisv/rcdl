@@ -58,6 +58,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Known limits
 - **Very small `.rknn` models run about 1 microsecond slower on one context.** On an RK3588S silero_vad takes about 185 µs a run, 0.6% more than with 0.12.1 (366 paired rounds, 95% interval 0.34% to 0.84%). A small part comes from this version's fixes (a lock, and the check of the input cache); we did not find the rest. Everything else in the same comparison is level or faster, or differs by less than 0.5%.
 - **The NPU driver of the vendor's kernel can restart the whole board when a job times out and it resets the NPU.** The fault is in the kernel driver, and RCDL cannot prevent it. Ordinary inference does not time out.
+- **An `.rnpu` you compile yourself as fp16 with a batch of 2 to 8 can give wrong results or crash the program in two cases:** the graph joins a constant that has its own part for each image (a class token for each, for example) with a Concat; or an input with fewer dimensions has a first one that happens to equal the batch. The compiler gives no warning, and older versions have the fault too. Compile with a batch of 1 for now. None of the models we publish is affected. The fix will come in `scripts/rnpu`: updating the repository is enough, no new package is needed.
 - A stream without a key picture whose first picture hangs in the VPU for more than 2 seconds may end without a picture and without an error.
 - For damaged video streams see the known limits of `rockchip-mpp` below.
 
