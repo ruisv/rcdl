@@ -1192,6 +1192,16 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
   if (ver != 3 && ver != 4) fail(path + ": .rnpu format " + std::to_string(ver) + " (this runtime reads formats 3 and 4)");
   const mpack::Value file = mpack::Parser(bytes.data() + 8, bytes.size() - 8, ver == 4).parse();
   const mpack::Value& F = file;
+  if (F.has("chips")) {  // (what the file was compiled for; without a list, these two)
+    const std::string mine = p.dev.isRk3576() ? "rk3576" : "rk3588";
+    bool listed = false;
+    std::string all;
+    for (const mpack::Value& c : F["chips"].list) {
+      listed = listed || c.asStr() == mine;
+      all += (all.empty() ? "" : ", ") + c.asStr();
+    }
+    if (!listed) fail(path + ": compiled for " + all + ", and this chip is an " + (p.dev.isRk3576() ? "RK3576" : "RK3588"));
+  }
   const mpack::Value& T = F["tensors"];
   const size_t nt = T.size();
   p.cpu.resize(nt);

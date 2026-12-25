@@ -693,6 +693,7 @@ stores each large blob once:
 | `nodes` | list of maps | Every operator, in execution order |
 | `inputs` | list of maps | The model's inputs, in order |
 | `outputs` | list of ints | The output tensors' ids, in order |
+| `chips` | list of strings, optional | The chips the file was compiled for (`rk3588`, `rk3576`); the runtime refuses the file on another. The compiler does not write it: without a list, both |
 
 ### Tensors
 
