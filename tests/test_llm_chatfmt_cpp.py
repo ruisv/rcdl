@@ -16,6 +16,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from _cxx import build
 
 ROOT = Path(__file__).resolve().parents[1]
 _spec = importlib.util.spec_from_file_location("rcdl_llm_chatfmt_cpp_ref", ROOT / "python" / "rcdl" / "llm" / "_chatfmt.py")
@@ -26,15 +27,8 @@ _spec.loader.exec_module(cf)
 
 @pytest.fixture(scope="module")
 def driver(tmp_path_factory):
-    out = tmp_path_factory.mktemp("bin") / "chatfmt_driver"
-    try:
-        subprocess.run(["c++", "-std=c++17", "-O2", "-I", str(ROOT / "include"), "-I", str(ROOT / "src" / "llm"),
-                        str(ROOT / "src" / "llm" / "chat_format.cc"),
-                        str(ROOT / "tests" / "native" / "chatfmt_driver.cc"), "-o", str(out)],
-                       check=True, capture_output=True)
-    except (OSError, subprocess.CalledProcessError) as e:
-        pytest.skip(f"no usable c++ compiler: {e}")
-    return out
+    return build(tmp_path_factory.mktemp("bin") / "chatfmt_driver",
+                 ["src/llm/chat_format.cc", "tests/native/chatfmt_driver.cc", "src/core/status.cc"])
 
 
 WEATHER = {"type": "function", "function": {
@@ -91,6 +85,10 @@ CASES = [
     ([{"role": "user", "content": "tool_call empty arguments"},
       {"role": "assistant", "content": "", "tool_calls": [
           {"type": "function", "function": {"name": "now", "arguments": ""}}]}], [CLOCK]),
+    ([{"role": "user", "content": "\x1c\u3000numbers\x85 "}, {"role": "assistant", "content": "", "tool_calls": [
+        {"type": "function", "function": {"name": "now", "arguments": {
+            "a": 100000.0, "b": 0.0001, "c": 1e16, "d": 1e-05, "e": 12345678901234567890, "f": -0.0, "g": 1.5e300,
+            "h": "\u2028\x7f\x01\"\\\n", "i": {}, "j": [], "k": -3, "l": [[1.0], {"x": None}]}}}]}], [CLOCK]),
 ]
 DIALECTS = ["", "qwen2.5", "qwen3", "qwen3-instruct", "qwen3.5", "lfm3", "paddleocr_vl", "minicpm", "nanbeige", "spark"]
 

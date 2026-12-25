@@ -8,22 +8,20 @@
 // against the Python module).
 #include "rcdl/llm/chat_format.h"
 
-#include <charconv>
-#include <cmath>
 #include <cstdio>
 #include <fstream>
-#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "json.h"
-#include "unicode_tables.h"
+#include "json_text.h"
+#include "rcdl/core/status.h"
 
 namespace rcdl::llm {
 namespace {
 
-[[noreturn]] void fail(const std::string& what) { throw std::runtime_error("RCDL llm chat: " + what); }
+[[noreturn]] void fail(const std::string& what) { throw Error(-1, "RCDL llm chat: " + what); }
 
 const char* kImStart = "<|im_start|>";
 const char* kImEnd = "<|im_end|>";
@@ -57,50 +55,8 @@ const char* kXmlTail =
     "no function call available, answer the question like normal with your current knowledge "
     "and do not tell the user about function calls\n</IMPORTANT>";
 
-// ── UTF-8 / Unicode whitespace trimming (Python str.strip) ─────────────────────────────
-
-size_t cp_len(unsigned char c) {
-  if (c < 0x80) return 1;
-  if ((c & 0xE0) == 0xC0) return 2;
-  if ((c & 0xF0) == 0xE0) return 3;
-  if ((c & 0xF8) == 0xF0) return 4;
-  return 1;
-}
-
-uint32_t cp_at(const std::string& s, size_t i, size_t* n) {
-  const unsigned char c = static_cast<unsigned char>(s[i]);
-  const size_t len = std::min(cp_len(c), s.size() - i);
-  *n = len;
-  uint32_t v = len == 1 ? c : (c & (0xFF >> (len + 1)));
-  for (size_t k = 1; k < len; ++k) v = (v << 6) | (static_cast<unsigned char>(s[i + k]) & 0x3F);
-  return v;
-}
-
-std::string ltrim_ws(const std::string& s) {
-  size_t i = 0;
-  while (i < s.size()) {
-    size_t n = 0;
-    const uint32_t cp = cp_at(s, i, &n);
-    if (!unicode::is_space(cp)) break;
-    i += n;
-  }
-  return s.substr(i);
-}
-
-std::string rtrim_ws(const std::string& s) {
-  size_t e = s.size();
-  while (e > 0) {
-    size_t p = e - 1;
-    while (p > 0 && (static_cast<unsigned char>(s[p]) & 0xC0) == 0x80) --p;
-    size_t n = 0;
-    const uint32_t cp = cp_at(s, p, &n);
-    if (p + n != e || !unicode::is_space(cp)) break;
-    e = p;
-  }
-  return s.substr(0, e);
-}
-
-std::string trim_ws(const std::string& s) { return ltrim_ws(rtrim_ws(s)); }
+std::string ltrim_ws(const std::string& s) { return json_text::lstrip(s); }
+std::string trim_ws(const std::string& s) { return json_text::strip(s); }
 
 std::string rstrip_nl(std::string s) {
   while (!s.empty() && s.back() == '\n') s.pop_back();
@@ -113,119 +69,15 @@ std::string lstrip_nl(std::string s) {
 }
 std::string strip_nl(std::string s) { return lstrip_nl(rstrip_nl(s)); }
 
-// ── Python-compatible JSON serialization (json.dumps(..., ensure_ascii=False)) ───────────
-
-std::string dump_string(const std::string& s) {
-  std::string o = "\"";
-  for (const unsigned char c : s) {
-    switch (c) {
-      case '"': o += "\\\""; break;
-      case '\\': o += "\\\\"; break;
-      case '\b': o += "\\b"; break;
-      case '\f': o += "\\f"; break;
-      case '\n': o += "\\n"; break;
-      case '\r': o += "\\r"; break;
-      case '\t': o += "\\t"; break;
-      default:
-        if (c < 0x20) {
-          char buf[8];
-          std::snprintf(buf, sizeof buf, "\\u%04x", c);
-          o += buf;
-        } else {
-          o += char(c);
-        }
-    }
-  }
-  o += "\"";
-  return o;
-}
-
-std::string py_float(double x) {
-  char buf[64];
-  const auto r = std::to_chars(buf, buf + sizeof buf, x);
-  if (r.ec != std::errc()) {
-    std::snprintf(buf, sizeof buf, "%.17g", x);
-    return buf;
-  }
-  std::string s(buf, r.ptr);
-  if (s.find('.') == std::string::npos && s.find('e') == std::string::npos && s.find('E') == std::string::npos &&
-      s.find("inf") == std::string::npos && s.find("nan") == std::string::npos)
-    s += ".0";
-  return s;
-}
-
-std::string py_number(const json::Value& v) {
-  if (v.is_int) {
-    const double d = v.num;
-    if (std::fabs(d) < 9.0e18) {
-      char buf[32];
-      if (d == 0) return "0";
-      std::snprintf(buf, sizeof buf, "%.0f", d);
-      return buf;
-    }
-  }
-  return py_float(v.num);
-}
-
-std::string dump_json(const json::Value& v) {
-  using T = json::Value;
-  switch (v.type) {
-    case T::kNull: return "null";
-    case T::kBool: return v.b ? "true" : "false";
-    case T::kNumber: return py_number(v);
-    case T::kString: return dump_string(v.str);
-    case T::kArray: {
-      std::string o = "[";
-      for (size_t i = 0; i < v.arr.size(); ++i) {
-        if (i) o += ", ";
-        o += dump_json(v.arr[i]);
-      }
-      return o + "]";
-    }
-    case T::kObject: {
-      std::string o = "{";
-      for (size_t i = 0; i < v.obj.size(); ++i) {
-        if (i) o += ", ";
-        o += dump_string(v.obj[i].first) + ": " + dump_json(v.obj[i].second);
-      }
-      return o + "}";
-    }
-  }
-  return "null";
-}
-
-// json.dumps with compact separators (',', ':') (the Spark tool definitions).
-std::string dump_json_compact(const json::Value& v) {
-  using T = json::Value;
-  switch (v.type) {
-    case T::kNull: return "null";
-    case T::kBool: return v.b ? "true" : "false";
-    case T::kNumber: return py_number(v);
-    case T::kString: return dump_string(v.str);
-    case T::kArray: {
-      std::string o = "[";
-      for (size_t i = 0; i < v.arr.size(); ++i) o += (i ? "," : "") + dump_json_compact(v.arr[i]);
-      return o + "]";
-    }
-    case T::kObject: {
-      std::string o = "{";
-      for (size_t i = 0; i < v.obj.size(); ++i)
-        o += (i ? "," : "") + dump_string(v.obj[i].first) + ":" + dump_json_compact(v.obj[i].second);
-      return o + "}";
-    }
-  }
-  return "null";
-}
-
 // Python str() of a JSON scalar (what the qwen3.5 XML parameter template uses).
 std::string py_str(const json::Value& v) {
   using T = json::Value;
   switch (v.type) {
     case T::kNull: return "None";
     case T::kBool: return v.b ? "True" : "False";
-    case T::kNumber: return py_number(v);
+    case T::kNumber: return json_text::pyNumber(v);
     case T::kString: return v.str;
-    default: return dump_json(v);
+    default: return json_text::dumpJson(v);
   }
 }
 
@@ -334,7 +186,7 @@ void split_think(const std::string& content, std::string* reasoning, std::string
 }
 
 std::string tool_call_hermes(const std::string& name, const json::Value& args) {
-  return std::string(kToolOpen) + "\n{\"name\": \"" + name + "\", \"arguments\": " + dump_json(args) + "}\n" +
+  return std::string(kToolOpen) + "\n{\"name\": \"" + name + "\", \"arguments\": " + json_text::dumpJson(args) + "}\n" +
          kToolClose;
 }
 
@@ -348,7 +200,7 @@ std::string render_hermes(const std::string& dialect, const std::vector<Msg>& ms
     out += std::string(kImStart) + "system\n";
     if (first_system || !sys_text.empty()) out += sys_text + "\n\n";
     out += kHermesHead;
-    for (const json::Value& t : tools) out += "\n" + dump_json(t);
+    for (const json::Value& t : tools) out += "\n" + json_text::dumpJson(t);
     out += kHermesTail;
     out += std::string(kImEnd) + "\n";
   } else if (has_sys && (first_system || !sys_text.empty())) {
@@ -422,7 +274,7 @@ std::string render_qwen35(const std::vector<Msg>& msgs, const std::vector<json::
   const std::string sys_text = first_system ? trim_ws(msgs[0].content) : trim_ws(format_system);
   if (!tools.empty()) {
     out += std::string(kImStart) + "system\n" + kXmlHead;
-    for (const json::Value& t : tools) out += "\n" + dump_json(t);
+    for (const json::Value& t : tools) out += "\n" + json_text::dumpJson(t);
     out += kXmlTail;
     if (!sys_text.empty()) out += "\n\n" + sys_text;
     out += std::string(kImEnd) + "\n";
@@ -470,7 +322,7 @@ std::string render_qwen35(const std::vector<Msg>& msgs, const std::vector<json::
         for (const auto& kv : m.calls[j].second.obj) {
           const json::Value& v = kv.second;
           const std::string val = (v.type == json::Value::kObject || v.type == json::Value::kArray)
-                                      ? dump_json(v)
+                                      ? json_text::dumpJson(v)
                                       : py_str(v);
           out += "<parameter=" + kv.first + ">\n" + val + "\n</parameter>\n";
         }
@@ -523,7 +375,7 @@ std::string lfm_tool_json(const json::Value& fn) {
     if (kv.first == "defer_loading") continue;
     if (!first) o += ", ";
     first = false;
-    o += dump_string(kv.first) + ": " + dump_json(kv.second);
+    o += json_text::dumpString(kv.first) + ": " + json_text::dumpJson(kv.second);
   }
   return o + "}";
 }
@@ -533,8 +385,8 @@ std::string lfm_value(const json::Value& v) {
   if (v.type == T::kString) return v.str;
   if (v.type == T::kBool) return v.b ? "true" : "false";
   if (v.type == T::kNull) return "null";
-  if (v.type == T::kNumber) return py_number(v);
-  return dump_json(v);
+  if (v.type == T::kNumber) return json_text::pyNumber(v);
+  return json_text::dumpJson(v);
 }
 
 std::string lfm_tool_response(const std::string& content) {
@@ -650,7 +502,7 @@ std::string py_repr(const json::Value& v) {
   switch (v.type) {
     case T::kNull: return "None";
     case T::kBool: return v.b ? "True" : "False";
-    case T::kNumber: return py_number(v);
+    case T::kNumber: return json_text::pyNumber(v);
     case T::kString: return py_repr_string(v.str);
     case T::kArray: {
       std::string o = "[";
@@ -671,7 +523,7 @@ std::string render_minicpm(const std::vector<Msg>& msgs, const std::vector<json:
   std::string out = "<s>";
   if (!tools.empty()) {
     std::string defs = kMinicpmToolsHead;
-    for (const json::Value& t : tools) defs += "\n" + dump_json(t);
+    for (const json::Value& t : tools) defs += "\n" + json_text::dumpJson(t);
     defs += kMinicpmToolsTail;
     out += std::string(kImStart) + "system\n";
     if (msgs[0].role == "system") {
@@ -757,7 +609,7 @@ std::string render_nanbeige(const std::vector<Msg>& msgs, const std::vector<json
     if (msgs[0].role == "system") out += msgs[0].content + "\n\n";
     else out += kNanbeigeToolsSystem;
     out += kNanbeigeHermesHead;
-    for (const json::Value& t : tools) out += "\n" + dump_json(t);
+    for (const json::Value& t : tools) out += "\n" + json_text::dumpJson(t);
     out += kNanbeigeHermesTail;
   } else {
     out += std::string(kImStart) + "system\n" +
@@ -791,7 +643,7 @@ std::string render_nanbeige(const std::vector<Msg>& msgs, const std::vector<json
         for (const auto& kv : m.calls[j].second.obj) {
           out += "<parameter=" + kv.first + ">\n";
           if (kv.second.type == json::Value::kString) out += kv.second.str;
-          else out += dump_json(kv.second);
+          else out += json_text::dumpJson(kv.second);
           out += "\n</parameter>\n";
         }
         out += "</function>\n</tool_call>";
@@ -825,7 +677,7 @@ std::string render_spark(const std::vector<Msg>& msgs, const std::vector<json::V
     for (const json::Value& t : tools) {
       const json::Value* fn = t.find("function");
       if (!fn || fn->type != json::Value::kObject) fail("a tool needs function");
-      out += "\n" + dump_json_compact(*fn);
+      out += "\n" + json_text::dumpJson(*fn, true);
     }
     out += "\n</tools>";
   }
@@ -849,7 +701,7 @@ std::string render_spark(const std::vector<Msg>& msgs, const std::vector<json::V
         for (const auto& kv : c.second.obj) {
           out += "<arg_key>" + kv.first + "</arg_key><arg_value>";
           if (kv.second.type == json::Value::kString) out += kv.second.str;
-          else out += dump_json(kv.second);
+          else out += json_text::dumpJson(kv.second);
           out += "</arg_value>";
         }
         out += "</tool_call>";
@@ -879,7 +731,7 @@ ChatFormat::ChatFormat(const std::string& dialect) : dialect_(dialect), think_of
   }
 }
 
-ChatFormat ChatFormat::load_model(const std::string& model_dir) {
+ChatFormat ChatFormat::loadModel(const std::string& model_dir) {
   const std::string path = model_dir + "/model.json";
   std::ifstream f(path, std::ios::binary);
   if (!f) fail("cannot open " + path);
@@ -912,7 +764,7 @@ std::string ChatFormat::opener(bool enable_thinking) const {
   return std::string(kImStart) + "assistant\n" + tail;
 }
 
-std::string ChatFormat::render_history(const std::vector<ChatMessage>& messages, bool enable_thinking,
+std::string ChatFormat::renderHistory(const std::vector<ChatMessage>& messages, bool enable_thinking,
                                        const std::vector<std::string>& tools_json) const {
   std::vector<Msg> msgs = to_msgs(messages);
   std::vector<json::Value> tools = parse_tools(tools_json);
@@ -933,7 +785,7 @@ std::string ChatFormat::render_history(const std::vector<ChatMessage>& messages,
 
 std::string ChatFormat::render(const std::vector<ChatMessage>& messages, bool enable_thinking,
                                const std::vector<std::string>& tools_json) const {
-  return render_history(messages, enable_thinking, tools_json) + opener(enable_thinking);
+  return renderHistory(messages, enable_thinking, tools_json) + opener(enable_thinking);
 }
 
 }  // namespace rcdl::llm

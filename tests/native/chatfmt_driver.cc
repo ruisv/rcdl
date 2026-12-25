@@ -1,7 +1,7 @@
 // Test driver for rcdl::llm::ChatFormat, used by tests/test_llm_chatfmt_cpp.py.
 // Pure logic (no NPU), builds anywhere:
 //
-//   c++ -std=c++17 -O2 -I include -I src/llm src/llm/chat_format.cc \
+//   c++ -std=c++17 -O2 -I include -I src/llm src/llm/chat_format.cc src/core/status.cc \
 //       tests/native/chatfmt_driver.cc -o chatfmt_driver
 //
 // stdin: one JSON request per line:
@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "json.h"
+#include "json_text.h"
 #include "rcdl/llm/chat_format.h"
 
 static std::string tohex(const std::string& s) {
@@ -27,47 +28,6 @@ static std::string tohex(const std::string& s) {
     o += d[c & 15];
   }
   return o;
-}
-
-// Python-compatible dump for an object-valued arguments field (json.dumps,
-// ensure_ascii=False, default separators); the test passes objects as JSON.
-static std::string dump(const rcdl::llm::json::Value& v) {
-  using T = rcdl::llm::json::Value;
-  switch (v.type) {
-    case T::kNull: return "null";
-    case T::kBool: return v.b ? "true" : "false";
-    case T::kNumber: {
-      char buf[64];
-      if (v.is_int) std::snprintf(buf, sizeof buf, "%.0f", v.num);
-      else std::snprintf(buf, sizeof buf, "%.17g", v.num);
-      return buf;
-    }
-    case T::kString: {
-      std::string o = "\"";
-      for (unsigned char c : v.str) {
-        if (c == '"') o += "\\\"";
-        else if (c == '\\') o += "\\\\";
-        else if (c == '\n') o += "\\n";
-        else if (c == '\r') o += "\\r";
-        else if (c == '\t') o += "\\t";
-        else o += char(c);
-      }
-      return o + "\"";
-    }
-    case T::kArray: {
-      std::string o = "[";
-      for (size_t i = 0; i < v.arr.size(); ++i) o += (i ? ", " : "") + dump(v.arr[i]);
-      return o + "]";
-    }
-    case T::kObject: {
-      std::string o = "{";
-      for (size_t i = 0; i < v.obj.size(); ++i)
-        o += (i ? ", " : "") + dump(rcdl::llm::json::Value{T::kString, false, 0, false, v.obj[i].first, {}, {}}) + ": " +
-             dump(v.obj[i].second);
-      return o + "}";
-    }
-  }
-  return "null";
 }
 
 int main() {
@@ -100,7 +60,7 @@ int main() {
               ChatMessage::ToolCall call;
               call.name = fn->find("name")->string();
               const json::Value* args = fn->find("arguments");
-              if (args) call.arguments = args->type == json::Value::kString ? args->str : dump(*args);
+              if (args) call.arguments = args->type == json::Value::kString ? args->str : rcdl::llm::json_text::dumpJson(*args);
               cm.tool_calls.push_back(call);
             }
           }
