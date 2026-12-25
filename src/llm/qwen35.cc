@@ -3376,7 +3376,11 @@ struct Model::Impl {
   [[noreturn]] void serveFront(const std::string& host, int port) {
     if (L1 == NL) fail("serveFront: load the model with LoadOptions::front_layers");
     const int lfd = Link::listenOn(host, port);
-    if (first_cpu >= 0) pinTo(first_cpu);
+    const struct Listening {  // (an error leaves this function: the port is free again)
+      int fd;
+      ~Listening() { ::close(fd); }
+    } listening{lfd};
+    const CallerPin pin(first_cpu);
     for (;;) {
       Link c;
       c.accept(lfd);
