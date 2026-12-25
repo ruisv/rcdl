@@ -116,12 +116,15 @@ def hf_revision(src_dir):
     return line if len(line) == 40 and all(c in "0123456789abcdef" for c in line) else None
 
 
-def liquid_notice(m):
+def liquid_notice(m, kind=None):
     """NOTICE.md for a model made from one of Liquid AI's checkpoints (model.json's dict m). Their
     LFM Open License v1.0 asks that changed files carry a notice that they were changed
-    (section 4 (b)): this one says which files RCDL changed, and how."""
+    (section 4 (b)): this one says which files RCDL changed, and how. `kind` is "d1", "LFM3-VL"
+    or "LFM3"; when omitted it is inferred from the manifest (an attached LFM3 vision tower makes
+    it LFM3-VL). The tokenizer alone cannot tell LFM3 from LFM3-VL: LFM3-1.7B carries <|image|> too."""
     src = m.get("source", {})
-    kind = "d1" if "d1" in m else "LFM3-VL" if "<|image|>" in m.get("tokenizer", {}).get("special", {}) else "LFM3"
+    if kind is None:
+        kind = "d1" if "d1" in m else "LFM3-VL" if (m.get("vision") or {}).get("kind") == "lfm3" else "LFM3"
     name = src.get("name") or ("a d1 checkpoint" if kind == "d1" else f"an {kind} checkpoint")
     rev = f" (revision {src['revision']})" if src.get("revision") else ""
     q = m.get("config", {}).get("quant", {})
@@ -809,6 +812,7 @@ def convert(src_dir, dst_dir, precision="fp16", rotate=True, seed=0, w4="", sour
     # (LFM3-VL and d1: the language model; the vision tower goes through python -m rcdl.llm.vision)
     liquid = arch in ("Lfm3ForCausalLM", "Lfm3VlForConditionalGeneration", "D1Model")
     d1 = arch == "D1Model"
+    lfm3_vl = arch == "Lfm3VlForConditionalGeneration"
     if "text_config" not in cfg:
         cfg = {"text_config": cfg}
     files = sorted(f for f in os.listdir(src_dir) if f.endswith(".safetensors"))
@@ -911,8 +915,9 @@ def convert(src_dir, dst_dir, precision="fp16", rotate=True, seed=0, w4="", sour
     with open(os.path.join(dst_dir, "model.json"), "w") as f:
         json.dump(manifest, f, indent=1, ensure_ascii=False)
     if liquid:
+        kind = "d1" if d1 else "LFM3-VL" if lfm3_vl else "LFM3"
         with open(os.path.join(dst_dir, "NOTICE.md"), "w", encoding="utf-8") as f:
-            f.write(liquid_notice(manifest))
+            f.write(liquid_notice(manifest, kind))
     what = (f"{stats['zeroed']} weights rounded to 0 in fp16" if precision == "fp16"
             else ("int4/int8" if precision == "w4" else "int8") + " per channel" +
             (", rotated" if config.get("quant", {}).get("rotation") else ""))
