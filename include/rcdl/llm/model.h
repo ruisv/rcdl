@@ -177,7 +177,9 @@ class Model {
   /// runs one call each, in fewer blocks. Returns the logits after the last.
   const float* feedMixed(const int32_t* ids, int n, const float* rows, const int32_t* pos3, int32_t placeholder);
 
-  /// Streaming sessions (sliding video window). Deletes the token range
+  /// Internal, as are the three calls after it: a session over a sliding window (video).
+  /// They throw for a model with sliding-window, short-convolution or looped layers, with its
+  /// draft layer loaded, with several sequences or over two boards. Deletes the token range
   /// [deleteStart, deleteStart + deleteLen) from the attention layers' key /
   /// value cache: the remaining keys and values shift left, cached keys are
   /// re-rotated by -posDelta (the mRoPE advance over the deleted range), the
@@ -196,7 +198,7 @@ class Model {
 
   /// Moves the position counter back to newPos (a read-only prefill's tokens
   /// are dropped so the context ends where it did before; the rotary delta is
-  /// kept, so text continues where it would have).
+  /// kept, so text continues where it would have: drop no image this way).
   void truncatePosition(int32_t newPos);
   /// The rotary position the next token takes (its index, unless an image
   /// came before it).

@@ -93,6 +93,7 @@ def test_threads_overlap_and_pruning_change_no_bit(dump, tmp_path, monkeypatch, 
         r = subprocess.run([str(dump), str(dst), str(out), str(threads), str(overlap), "16", "checks"],
                            capture_output=True, text=True)
         assert r.returncode == 0, r.stderr
+        assert r.stdout == f"streaming {'refused' if name in ('lfm3', 'd1', 'looped') else 'works'}\n"
         got.append(out.read_bytes())
     assert len(got[0]) > 100_000
     for i, g in enumerate(got[1:], 1):

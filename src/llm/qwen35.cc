@@ -3352,6 +3352,7 @@ struct Model::Impl {
     });
     putIn(P, L.gate_up, *P.x, P.x4.get(), xn.data(), H, rows, H, false);
     runProg(*L.prog[k][2]);
+    const bool gelu = mlp_gelu;
     if (!L.gate_up.w4 && !L.down.w4) {
       // gate_up's output read row by row where the NPU wrote it, then SwiGLU, the rotation and the
       // down projection's input at once: the arithmetic of converting it first, without the round
@@ -3370,15 +3371,15 @@ struct Model::Impl {
                                                  vld1q_f32(L.gate_up.ws + i));
                 const float32x4_t uv = vmulq_f32(vmulq_n_f32(vld1q_f32(acc + (size_t((I + i) / 4) * P.M + t) * 4), xs),
                                                  vld1q_f32(L.gate_up.ws + I + i));
-                vst1q_f32(o + i, vmulq_f32(vmlpact(gv, mlp_gelu), uv));
+                vst1q_f32(o + i, vmulq_f32(vmlpact(gv, gelu), uv));
               }
             } else {
               const half* acc = P.gu->as<const half>();
               for (int i = 0; i < I; i += 8) {
                 const float16x8_t gh = vld1q_f16(acc + (size_t(i / 8) * P.M + t) * 8);
                 const float16x8_t uh = vld1q_f16(acc + (size_t((I + i) / 8) * P.M + t) * 8);
-                vst1q_f32(o + i, vmulq_f32(vmlpact(vcvt_f32_f16(vget_low_f16(gh)), mlp_gelu), vcvt_f32_f16(vget_low_f16(uh))));
-                vst1q_f32(o + i + 4, vmulq_f32(vmlpact(vcvt_high_f32_f16(gh), mlp_gelu), vcvt_high_f32_f16(uh)));
+                vst1q_f32(o + i, vmulq_f32(vmlpact(vcvt_f32_f16(vget_low_f16(gh)), gelu), vcvt_f32_f16(vget_low_f16(uh))));
+                vst1q_f32(o + i + 4, vmulq_f32(vmlpact(vcvt_high_f32_f16(gh), gelu), vcvt_high_f32_f16(uh)));
               }
             }
             if (rotated) rotateDown(o, tmp_down.data() + size_t(w) * I);
@@ -3397,7 +3398,7 @@ struct Model::Impl {
         for (int t = t0; t < t1; ++t) {
           const float* g = &gu[size_t(t) * 2 * I];
           float* o = &mid[size_t(t) * I];
-          for (int i = 0; i < I; i += 4) vst1q_f32(o + i, vmulq_f32(vmlpact(vld1q_f32(g + i), mlp_gelu), vld1q_f32(g + I + i)));
+          for (int i = 0; i < I; i += 4) vst1q_f32(o + i, vmulq_f32(vmlpact(vld1q_f32(g + i), gelu), vld1q_f32(g + I + i)));
           if (rotated) rotateDown(o, tmp_down.data() + size_t(w) * I);
         }
       });
@@ -4249,12 +4250,26 @@ struct Model::Impl {
       x[i + R] = a * s + b * c;
     }
   }
+  /// The streaming calls know global attention and Gated DeltaNet layers on this board, one
+  /// context, and no draft layer (its cache would be left behind).
+  void streamingModel(const char* call) const {
+    const char* why = nullptr;
+    if (!opt.front.empty() || opt.front_layers || L1 != NL) why = "every layer on this board";
+    else if (opt.sequences > 1) why = "one sequence";
+    else if (loops > 1) why = "layers that run once";
+    else if (mtp) why = "no draft layer (LoadOptions::speculative = false)";
+    for (const Layer& L : layers)
+      if (L.ring || L.sconv) why = "no sliding window and no short convolution";
+    if (why) fail(std::string(call) + " needs " + why);
+  }
   /// Model::deleteKVRange: shifts the attention layers' caches and rewrites their keys'
-  /// rotation; Gated DeltaNet states stay (full-history memory), as does the token history of
-  /// the recurrence. Only global attention layers exist in streaming models (no ring layers).
+  /// rotation; Gated DeltaNet states stay (full-history memory).
   void deleteKVRange(int deleteStart, int deleteLen, int posDelta) {
+    streamingModel("deleteKVRange");
+    if (deleteStart < 0 || deleteStart > pos || deleteLen <= 0 || deleteLen > pos)
+      fail("deleteKVRange: a range outside the context");
     const int deleteEnd = deleteStart + deleteLen;
-    if (deleteStart < 0 || deleteLen <= 0 || deleteEnd > pos)
+    if (deleteEnd > pos)
       fail("deleteKVRange: range [" + std::to_string(deleteStart) + ", " + std::to_string(deleteEnd) +
            ") outside the context (" + std::to_string(pos) + " tokens)");
     if (posDelta < 0) fail("deleteKVRange: negative position delta");
@@ -4284,29 +4299,34 @@ struct Model::Impl {
     rope_delta += deleteLen - posDelta;  // the next text rotary position minus its index
   }
   std::vector<float> saveRecurrent() const {
+    streamingModel("saveRecurrent");
     std::vector<float> s;
     for (const Layer& L : layers) {
-      if (L.attn || L.sconv) continue;
+      if (L.attn) continue;
       s.insert(s.end(), L.conv_state[size_t(L.cur)].begin(), L.conv_state[size_t(L.cur)].end());
       s.insert(s.end(), L.state[size_t(L.cur)].begin(), L.state[size_t(L.cur)].end());
     }
     return s;
   }
   void restoreRecurrent(const std::vector<float>& s) {
+    streamingModel("restoreRecurrent");
+    size_t want = 0;  // (checked before anything is written)
+    for (const Layer& L : layers)
+      if (!L.attn) want += L.conv_state[size_t(L.cur)].size() + L.state[size_t(L.cur)].size();
+    if (s.size() != want) fail("restoreRecurrent: state of another shape");
     size_t off = 0;
     for (Layer& L : layers) {
       if (L.attn || L.sconv) continue;
       LineVec& cv = L.conv_state[size_t(L.cur)];
       LineVec& st = L.state[size_t(L.cur)];
-      if (off + cv.size() + st.size() > s.size()) fail("restoreRecurrent: state of another shape");
       std::copy(s.begin() + long(off), s.begin() + long(off + cv.size()), cv.begin());
       off += cv.size();
       std::copy(s.begin() + long(off), s.begin() + long(off + st.size()), st.begin());
       off += st.size();
     }
-    if (off != s.size()) fail("restoreRecurrent: state of another shape");
   }
   void truncatePosition(int newPos) {
+    streamingModel("truncatePosition");
     if (newPos < 0 || newPos > pos)
       fail("truncatePosition: " + std::to_string(newPos) + " outside [0, " + std::to_string(pos) + "]");
     pos = newPos;  // rope_delta stays: text continues at the rotary position it would have
@@ -4470,7 +4490,6 @@ const float* Model::feedMixed(const int32_t* ids, int n, const float* rows, cons
 }
 
 void Model::deleteKVRange(int32_t deleteStart, int32_t deleteLen, int32_t posDelta) {
-  if (p_->L1 != p_->NL || !p_->opt.front.empty()) fail("deleteKVRange: every layer on this board");
   p_->deleteKVRange(deleteStart, deleteLen, posDelta);
 }
 std::vector<float> Model::saveRecurrent() const { return p_->saveRecurrent(); }

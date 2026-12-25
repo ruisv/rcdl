@@ -151,5 +151,57 @@ int main(int argc, char** argv) {
       return 1;
     }
   }
+  if (argc == 7) {
+    // The calls for a sliding window: a tail read and taken back leaves no trace, whether by
+    // truncatePosition() or by deleting it; a model they do not know refuses them.
+    if (m.info().speculative) {
+      try {
+        m.truncatePosition(0);
+        std::fprintf(stderr, "truncatePosition with a draft layer\n");
+        return 1;
+      } catch (const std::exception&) {
+      }
+    }
+    o.speculative = false;
+    Model w = Model::load(argv[1], o);
+    const auto base = tokens(70), junk = tokens(9), tail = tokens(21);
+    w.feed(base.data(), 70);
+    std::vector<float> state;
+    try {
+      state = w.saveRecurrent();
+    } catch (const std::exception&) {
+      std::puts("streaming refused");
+      return std::fclose(f) == 0 ? 0 : 1;
+    }
+    const float* p = w.feed(tail.data(), 21);
+    const std::vector<float> want(p, p + V);
+    for (int way = 0; way < 2; ++way) {
+      w.reset();
+      w.feed(base.data(), 70);
+      w.feed(junk.data(), 9);
+      w.restoreRecurrent(state);
+      if (way) w.deleteKVRange(70, 9, 9);
+      else w.truncatePosition(70);
+      p = w.feed(tail.data(), 21);
+      if (std::memcmp(p, want.data(), want.size() * sizeof(float))) {
+        std::fprintf(stderr, "streaming: a tail taken back (%d) changes what follows\n", way);
+        return 1;
+      }
+    }
+    w.deleteKVRange(10, 20, 20);
+    if (w.position() != 71 || w.ropePosition() != 71) return 1;
+    p = w.feed(tail.data(), 21);
+    put("window", p, size_t(V));
+    for (const auto& bad : {std::vector<int>{-1, 1, 1}, {0, 0, 0}, {0, 1 << 30, 1}, {1 << 30, 1 << 30, 1}, {0, 5, -1}}) {
+      try {
+        w.deleteKVRange(bad[0], bad[1], bad[2]);
+      } catch (const std::exception&) {
+        continue;
+      }
+      std::fprintf(stderr, "deleteKVRange took %d, %d, %d\n", bad[0], bad[1], bad[2]);
+      return 1;
+    }
+    std::puts("streaming works");
+  }
   return std::fclose(f) == 0 ? 0 : 1;
 }
