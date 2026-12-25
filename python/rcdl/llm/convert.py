@@ -35,6 +35,13 @@ import time
 import numpy as np
 
 FORMAT_VERSION = 1
+FORMAT_VERSION_NEW_LAYERS = 2  # model.json with "loops" or "mlp_act": engines that read 1 only would ignore them
+
+
+def format_version(config):
+    """The model.json version a config needs: engines of RCDL 0.13 and before refuse a 2 instead of
+    leaving out what they do not know (and folders without these keys stay readable by them)."""
+    return FORMAT_VERSION_NEW_LAYERS if "loops" in config or "mlp_act" in config else FORMAT_VERSION
 
 
 # --------------------------------------------------------------------------- safetensors
@@ -153,6 +160,29 @@ def liquid_notice(m, kind=None):
     return "\n\n".join(["# What RCDL changed"] + [wrap(t) for t in paras] +
                        ["\n".join(wrap(t, initial_indent="- ", subsequent_indent="  ") for t in items),
                         wrap(tail)]) + "\n"
+
+
+def change_notice(m):
+    """NOTICE.md for the other model families whose license asks that changes be stated (Apache-2.0
+    section 4 (b), CC BY-NC 4.0 section 3 (a)(1)(B)): what was converted, from where, and which files
+    are the publisher's own. m is model.json's dict."""
+    src = m.get("source", {})
+    name = src.get("name") or "a published checkpoint"
+    rev = f" (revision {src['revision']})" if src.get("revision") else ""
+    rotated = m.get("config", {}).get("quant", {}).get("rotation")
+    how = {"fp16": "in float16",
+           "w8": "in int8 with a scale per output channel" +
+                 (", after Hadamard rotations of the residual stream and of some layers' inputs" if rotated else "")}
+    how = how.get(m.get("precision"), "in int4 and int8")
+    same = [f for f in m.get("files", {}) if f not in ("weights.safetensors", "LICENSE")]
+    paras = [f"This directory holds a conversion of {name}{rev}, made by RCDL (https://github.com/ruisv/rcdl). It "
+             "stays under the original model's license, in `LICENSE`. The model's publisher did not make or review "
+             "this conversion.",
+             "Changed: `weights.safetensors` holds the model's weights " + how + ", in the layout of RCDL's engine; "
+             "`model.json` was written by RCDL.",
+             "Copied unchanged from the checkpoint: " + ", ".join(f"`{f}`" for f in same) + "."]
+    return "# What RCDL changed\n\n" + "\n\n".join(
+        textwrap.fill(t, 100, break_long_words=False, break_on_hyphens=False) for t in paras) + "\n"
 
 
 # --------------------------------------------------------------------------- rotations
@@ -793,9 +823,9 @@ def lfm3(src: SafeTensors, cfg: dict, precision: str, rotate: bool = True, seed:
     return out, config, stats
 
 
-def convert(src_dir, dst_dir, precision="fp16", rotate=True, seed=0, w4="", source=""):
+def convert(src_dir, dst_dir, precision="fp16", rotate=True, seed=0, w4="", source="", license_file=""):
     t0 = time.time()
-    cfg = json.load(open(os.path.join(src_dir, "config.json")))
+    cfg = json.load(open(os.path.join(src_dir, "config.json"), encoding="utf-8"))
     arch = (cfg.get("architectures") or [""])[0]
     if arch not in ("Qwen3_5ForConditionalGeneration", "Qwen3_5ForCausalLM", "Qwen3ForCausalLM", "Lfm3ForCausalLM",
                     "Lfm3VlForConditionalGeneration", "D1Model", "PaddleOCRVLForConditionalGeneration",
@@ -815,6 +845,20 @@ def convert(src_dir, dst_dir, precision="fp16", rotate=True, seed=0, w4="", sour
     lfm3_vl = arch == "Lfm3VlForConditionalGeneration"
     if "text_config" not in cfg:
         cfg = {"text_config": cfg}
+    if llama:  # the architecture name is every Llama's; the chat format and the stops here are MiniCPM5's only
+        with open(os.path.join(src_dir, "tokenizer.json"), encoding="utf-8") as f:
+            have = {a["content"] for a in json.load(f).get("added_tokens", [])}
+        if not {"<|im_end|>", "<function", "<param"} <= have:
+            raise ValueError("LlamaForCausalLM: only MiniCPM5 is handled, and this tokenizer is not MiniCPM5's")
+    # New families: the license, and the publisher's notices and chat template, travel with the weights
+    decides = os.path.exists(os.path.join(src_dir, "decision_config.json"))
+    licensed = llama or nanbeige or spark or decides
+    if license_file and not licensed:
+        raise ValueError(f"--license: not used for {arch} (its folder carries the checkpoint's own LICENSE, or none)")
+    if licensed and not license_file:
+        license_file = os.path.join(src_dir, "LICENSE")
+    if licensed and not os.path.exists(license_file):
+        raise ValueError(f"no LICENSE in {src_dir}: give the text of the model's license with --license FILE")
     files = sorted(f for f in os.listdir(src_dir) if f.endswith(".safetensors"))
     if not files:
         raise ValueError(f"no .safetensors in {src_dir}")
@@ -836,9 +880,16 @@ def convert(src_dir, dst_dir, precision="fp16", rotate=True, seed=0, w4="", sour
             if os.path.exists(os.path.join(src_dir, f)):
                 shutil.copyfile(os.path.join(src_dir, f), os.path.join(dst_dir, f))
                 copied.append(f)
-    tok = json.load(open(os.path.join(src_dir, "tokenizer.json")))
+    if licensed:
+        shutil.copyfile(license_file, os.path.join(dst_dir, "LICENSE"))
+        copied.append("LICENSE")
+        for f in ("NOTICE", "chat_template.jinja"):
+            if os.path.exists(os.path.join(src_dir, f)):
+                shutil.copyfile(os.path.join(src_dir, f), os.path.join(dst_dir, f))
+                copied.append(f)
+    tok = json.load(open(os.path.join(src_dir, "tokenizer.json"), encoding="utf-8"))
     special = {a["content"]: a["id"] for a in tok.get("added_tokens", [])}
-    tcfg = json.load(open(os.path.join(src_dir, "tokenizer_config.json")))
+    tcfg = json.load(open(os.path.join(src_dir, "tokenizer_config.json"), encoding="utf-8"))
     stops = [special[s] for s in ("<|im_end|>", "<|endoftext|>") if s in special]
     if ernie:  # its replies close with eos (</s>), the template's own end of a turn
         stops = [special[tcfg["eos_token"]]]
@@ -856,19 +907,26 @@ def convert(src_dir, dst_dir, precision="fp16", rotate=True, seed=0, w4="", sour
     # StartLux-Decision folders: the typed-question read-out config travels with the weights, and
     # model.json records how the prompt is read (Instant folders read it bidirectionally).
     decision = None
-    if os.path.exists(os.path.join(src_dir, "decision_config.json")):
+    if decides:
         shutil.copyfile(os.path.join(src_dir, "decision_config.json"),
                         os.path.join(dst_dir, "decision_config.json"))
         copied.append("decision_config.json")
-        dcfg = json.load(open(os.path.join(src_dir, "decision_config.json")))
-        mode = cfg.get("jev_prompt_attention") or dcfg.get("prompt_attention") or "causal"
+        dcfg = json.load(open(os.path.join(src_dir, "decision_config.json"), encoding="utf-8"))
+        # as the reference package reads a folder: config.json decides, the other file must agree
+        # (a text-only checkpoint's config was put under "text_config" above)
+        mode = cfg.get("jev_prompt_attention", cfg["text_config"].get("jev_prompt_attention", "causal"))
         if mode not in ("causal", "bidirectional"):
-            raise ValueError(f"decision_config.json: unknown prompt_attention {mode!r}")
+            raise ValueError(f"config.json: unknown jev_prompt_attention {mode!r}")
+        if dcfg.get("prompt_attention", mode) != mode:
+            raise ValueError(f"prompt attention is {mode!r} in config.json (jev_prompt_attention) but "
+                             f"{dcfg['prompt_attention']!r} in decision_config.json")
+        if mode == "bidirectional" and "auto_think" in dcfg:
+            raise ValueError("decision_config.json: a bidirectional (Instant) folder does not think: auto_think")
         decision = {"config": "decision_config.json", "prompt_attention": mode,
                     "format": dcfg.get("format"), "auto_think": dcfg.get("auto_think")}
     manifest = {
         "format": "rcdl-llm",
-        "version": FORMAT_VERSION,
+        "version": format_version(config),
         "arch": "lfm3_hybrid" if liquid else "qwen3_dense" if dense else "qwen35_hybrid",
         "precision": precision,
         "config": config,
@@ -900,7 +958,7 @@ def convert(src_dir, dst_dir, precision="fp16", rotate=True, seed=0, w4="", sour
                           "calibration": "calibration.json", "specials": sorted(names)}
     if source:
         manifest["source"]["name"] = source
-    if liquid or ernie:
+    if liquid or ernie or licensed:
         # the commit it came from (Liquid AI's license asks that the changes be noted: NOTICE.md)
         rev = hf_revision(src_dir)
         if rev:
@@ -912,12 +970,15 @@ def convert(src_dir, dst_dir, precision="fp16", rotate=True, seed=0, w4="", sour
             g = json.load(open(gpath))
             manifest["generation"] = {k: g[k] for k in ("do_sample", "temperature", "top_k", "top_p",
                                                         "repetition_penalty") if k in g}
-    with open(os.path.join(dst_dir, "model.json"), "w") as f:
+    with open(os.path.join(dst_dir, "model.json"), "w", encoding="utf-8") as f:
         json.dump(manifest, f, indent=1, ensure_ascii=False)
     if liquid:
         kind = "d1" if d1 else "LFM3-VL" if lfm3_vl else "LFM3"
         with open(os.path.join(dst_dir, "NOTICE.md"), "w", encoding="utf-8") as f:
             f.write(liquid_notice(manifest, kind))
+    elif licensed:
+        with open(os.path.join(dst_dir, "NOTICE.md"), "w", encoding="utf-8") as f:
+            f.write(change_notice(manifest))
     what = (f"{stats['zeroed']} weights rounded to 0 in fp16" if precision == "fp16"
             else ("int4/int8" if precision == "w4" else "int8") + " per channel" +
             (", rotated" if config.get("quant", {}).get("rotation") else ""))
@@ -943,8 +1004,10 @@ def main(argv=None):
     ap.add_argument("--seed", type=int, default=0, help="the rotations' random signs")
     ap.add_argument("--source", default="", help="what the checkpoint is, e.g. LiquidAI/LFM3-1.7B: recorded in "
                     "model.json, and for Liquid AI's models in the NOTICE.md of the changes")
+    ap.add_argument("--license", default="", metavar="FILE", help="the text of the model's license, for a checkpoint "
+                    "that states its license without a LICENSE file (MiniCPM5, Nanbeige)")
     a = ap.parse_args(argv)
-    convert(a.src, a.dst, a.precision, not a.no_rotate, a.seed, a.w4_weights, a.source)
+    convert(a.src, a.dst, a.precision, not a.no_rotate, a.seed, a.w4_weights, a.source, a.license)
 
 
 if __name__ == "__main__":

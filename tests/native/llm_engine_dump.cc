@@ -112,6 +112,31 @@ int main(int argc, char** argv) {
         return 1;
       }
   }
+  if (argc == 7) {
+    // state -2: every position sees the whole sequence (its blocks, its pruning)
+    for (const int n : {1, 15, 16, 17, 150}) {
+      const auto ids = tokens(n);
+      std::vector<int32_t> every(static_cast<size_t>(n));
+      std::iota(every.begin(), every.end(), 0);
+      std::vector<float> all(size_t(n) * size_t(H)), last(static_cast<size_t>(H));
+      m.encode(ids.data(), n, nullptr, -2, nullptr, every.data(), n, all.data());
+      put("both ways" + std::to_string(n), all.data(), all.size());
+      const int32_t end = n - 1;
+      m.encode(ids.data(), n, nullptr, -2, nullptr, &end, 1, last.data());
+      if (std::memcmp(last.data(), &all[size_t(end) * size_t(H)], size_t(H) * sizeof(float))) {
+        std::fprintf(stderr, "encode both ways: the last of %d rows differs when it alone is wanted\n", n);
+        return 1;
+      }
+      // d1's set mask with every position in the state is the same mask
+      const std::vector<int32_t> none(static_cast<size_t>(n), -1);
+      std::vector<float> set(size_t(n) * size_t(H));
+      m.encode(ids.data(), n, nullptr, n, none.data(), every.data(), n, set.data());
+      if (set != all) {
+        std::fprintf(stderr, "encode both ways: %d positions differ from a state of them all\n", n);
+        return 1;
+      }
+    }
+  }
   if (argc == 7) {  // (the engine under test only: an older one may accept or refuse these differently)
     const std::vector<int32_t> none, group(2, -1);
     m.encode(tokens(2).data(), 2, nullptr, -1, group.data(), none.data(), 0, nullptr);  // no position wanted

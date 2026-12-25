@@ -1127,8 +1127,11 @@ struct Model::Impl {
   void load(const std::string& dir) {
     const json::Value m = json::parse(readFile(dir + "/model.json"));
     if (m.at("format").string() != "rcdl-llm") fail(dir + "/model.json: not an rcdl language model");
-    if (m.at("version").integer() != 1) fail("model format version " + std::to_string(m.at("version").integer()) +
-                                             " (this build reads 1): convert the model again");
+    // 2: the same format with looped layers or another MLP activation in it ("loops", "mlp_act"),
+    // which an engine that reads 1 only would leave out without a word.
+    const int version = m.at("version").integer();
+    if (version != 1 && version != 2)
+      fail("model format version " + std::to_string(version) + " (this build reads 1 and 2): convert the model again");
     info.arch = m.at("arch").string();
     info.precision = m.at("precision").string();
     if (info.arch != "qwen35_hybrid" && info.arch != "qwen3_dense" && info.arch != "lfm3_hybrid")

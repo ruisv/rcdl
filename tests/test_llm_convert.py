@@ -622,3 +622,98 @@ def test_the_converter_writes_no_new_keys_for_models_it_already_converted(tmp_pa
     m = cv.convert(str(src), str(dst), "fp16")
     assert "qk_norm" not in m["config"]["attention"] and m["config"]["tie_embeddings"] is True
     assert "head" not in _header(dst / "weights.safetensors")
+
+
+def _tiny_minicpm(d, tools=True):
+    """A Llama checkpoint: a dense model without query / key norms; with MiniCPM5's tool tokens or without."""
+    t = _tiny_dense(d)
+    cv.write_safetensors(str(d / "model.safetensors"),
+                         [(k, v.astype(np.float32)) for k, v in t.items() if "_norm" not in k.split("self_attn.")[-1]])
+    cfg = json.loads((d / "config.json").read_text())
+    cfg["architectures"] = ["LlamaForCausalLM"]
+    (d / "config.json").write_text(json.dumps(cfg))
+    names = ["</s>", "<|im_end|>"] + (["<function", "</function>", "<param", "</param>"] if tools else [])
+    (d / "tokenizer.json").write_text(json.dumps({"added_tokens": [{"id": 60 + i, "content": n}
+                                                                   for i, n in enumerate(names)]}))
+
+
+def test_a_new_family_carries_its_license_and_a_notice_of_the_changes(tmp_path):
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    src.mkdir()
+    _tiny_minicpm(src)
+    meta = src / ".cache" / "huggingface" / "download"
+    meta.mkdir(parents=True)
+    (meta / "config.json.metadata").write_text("d51d4c66ed6602a87bb6db31e61f0517e04cac22\netag\n1.0\n")
+    (src / "chat_template.jinja").write_text("{{ messages }}")
+    with pytest.raises(ValueError, match="--license"):  # the checkpoint has no LICENSE file
+        cv.convert(str(src), str(dst), "w8")
+    assert not dst.exists()
+    lic = tmp_path / "apache.txt"
+    lic.write_text("Apache License")
+    m = cv.convert(str(src), str(dst), "w8", source="openbmb/MiniCPM5-2B", license_file=str(lic))
+    assert (dst / "LICENSE").read_text() == "Apache License"
+    assert {"LICENSE", "chat_template.jinja"} <= set(m["files"])
+    assert m["source"]["revision"] == "d51d4c66ed6602a87bb6db31e61f0517e04cac22"
+    notice = " ".join((dst / "NOTICE.md").read_text().split())
+    assert "openbmb/MiniCPM5-2B (revision d51d4c66" in notice and "after Hadamard rotations" in notice
+    assert "`LICENSE`, `chat" not in notice and "`chat_template.jinja`" in notice
+
+
+def test_another_llama_is_refused(tmp_path):
+    src = tmp_path / "src"
+    src.mkdir()
+    _tiny_minicpm(src, tools=False)
+    (src / "LICENSE").write_text("x")
+    with pytest.raises(ValueError, match="only MiniCPM5"):
+        cv.convert(str(src), str(tmp_path / "dst"), "fp16")
+
+
+def test_a_model_converted_before_gets_no_license_or_notice_of_its_own(tmp_path):
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    src.mkdir()
+    _tiny_dense(src)
+    (src / "LICENSE").write_text("x")
+    m = cv.convert(str(src), str(dst), "w8")
+    assert set(m["files"]) == {"weights.safetensors", "tokenizer.json", "tokenizer_config.json"}
+    assert sorted(p.name for p in dst.iterdir()) == ["model.json", "tokenizer.json", "tokenizer_config.json",
+                                                     "weights.safetensors"]
+
+
+def test_only_new_layer_kinds_raise_the_format_version(tmp_path):
+    """Engines that read version 1 ignore "loops" and "mlp_act": such folders say 2, all others stay 1."""
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    src.mkdir()
+    _tiny_dense(src)
+    with pytest.raises(ValueError, match="--license"):
+        cv.convert(str(src), str(dst), "w8", license_file=str(src / "config.json"))
+    assert cv.convert(str(src), str(dst), "w8")["version"] == 1
+    cfg = json.loads((src / "config.json").read_text())
+    for key, value in (("num_loops", 2), ("hidden_act", "gelu")):
+        (src / "config.json").write_text(json.dumps({**cfg, key: value}))
+        assert cv.convert(str(src), str(dst), "w8")["version"] == 2
+
+
+def test_a_decision_folder_s_two_files_must_agree_on_the_prompt_s_attention(tmp_path):
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    src.mkdir()
+    _tiny_checkpoint(src)
+    (src / "LICENSE").write_text("x")
+    cfg = json.loads((src / "config.json").read_text())
+    both = {"prompt_attention": "bidirectional"}
+    for said, dec, want in (("bidirectional", both, "bidirectional"), ("bidirectional", {}, "bidirectional"),
+                            (None, {}, "causal"), (None, {"auto_think": {}}, "causal"),
+                            (None, both, "in config.json"), ("bidirectional", {"prompt_attention": "causal"}, "in config.json"),
+                            ("bidirectional", {**both, "auto_think": {}}, "does not think"), ("both", {}, "unknown")):
+        (src / "config.json").write_text(json.dumps({**cfg, **({"jev_prompt_attention": said} if said else {})}))
+        (src / "decision_config.json").write_text(json.dumps(dec))
+        if want in ("causal", "bidirectional"):
+            m = cv.convert(str(src), str(dst), "w8")
+            assert m["decision"]["prompt_attention"] == want and m["version"] == 1
+        else:
+            with pytest.raises(ValueError, match=want):
+                cv.convert(str(src), str(dst), "w8")
+    # a config with no "text_config" level
+    (src / "config.json").write_text(json.dumps({**cfg["text_config"], "architectures": cfg["architectures"],
+                                                 "jev_prompt_attention": "bidirectional"}))
+    (src / "decision_config.json").write_text("{}")
+    assert cv.convert(str(src), str(dst), "w8")["decision"]["prompt_attention"] == "bidirectional"

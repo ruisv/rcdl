@@ -24,6 +24,17 @@ def _checkpoints():
 
 
 ck = _checkpoints()
+
+
+def _dense_with(**keys):
+    """A dense checkpoint with other config keys: looped layers, another activation."""
+    def make(d):
+        ck._tiny_dense(d)
+        cfg = ck.json.loads((d / "config.json").read_text())
+        (d / "config.json").write_text(ck.json.dumps({**cfg, **keys}))
+    return make
+
+
 D1 = ("conv", "full_attention", "sliding_attention", "conv", "full_attention", "conv")  # encode()'s layer order
 MODELS = {
     "qwen35": lambda d: ck._tiny_checkpoint(d, kh=4, vh=4),
@@ -31,6 +42,8 @@ MODELS = {
     "lfm3": ck._tiny_lfm3,
     "d1": lambda d: ck._tiny_lfm3(d, D1),
     "ernie": ck._tiny_ernie,
+    "looped": _dense_with(num_loops=2),
+    "gelu": _dense_with(hidden_act="gelu"),
 }
 
 
