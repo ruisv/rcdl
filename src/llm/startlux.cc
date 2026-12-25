@@ -32,6 +32,7 @@
 #include "rcdl/llm/sampler.h"
 #include "rcdl/llm/tokenizer.h"
 #include "rcdl/llm/vision.h"
+#include "thought_loop.h"
 
 namespace rcdl::llm {
 namespace {
@@ -462,6 +463,7 @@ struct StartLuxDecider::Impl {
   std::string default_think_mode_ = "never";
   double default_gate_ = 0.6, default_mix_ = 0.75;
   int default_budget_ = 4096, tail_chars_ = 4000;
+  int chunk_tokens_ = 1024;  // a thought is looked at for a loop every so many tokens; 0: never
   std::string prefix_ = kReleasePrefix;
   double think_temp_[3] = {1, 1, 1};
   double sample_temp_ = 0.6, sample_top_p_ = 0.95;
@@ -639,7 +641,7 @@ struct StartLuxDecider::Impl {
   }
 
   /// A thought after `msgs` (AutoThink): generate from think_prompt + prefix, stop at "</think>"
-  /// or the budget; returns (the read-out prompt after the thought, the thought's tokens).
+  /// a loop (thought_loop.h) or the budget; returns (the read-out prompt after the thought, the thought's tokens).
   std::string thought_prompt(const std::vector<ChatMessage>& msgs, int budget, std::string* thought_text,
                              int* tokens_used, const std::vector<PreparedImage>& images) const {
     std::string base = think_prompt(msgs);
@@ -683,7 +685,12 @@ struct StartLuxDecider::Impl {
         stopped = true;
         break;
       }
-      if (step + 1 < budget) logits = model_.feed(&nxt, 1);
+      const bool last = step + 1 == budget;
+      if (chunk_tokens_ > 0 && (last || (step + 1) % chunk_tokens_ == 0) && thought_loop::cutLoop(&text)) {
+        stopped = true;
+        break;
+      }
+      if (!last) logits = model_.feed(&nxt, 1);
     }
     *tokens_used = int(gen.size());
     std::string thought = prefix + text;
@@ -708,7 +715,7 @@ struct StartLuxDecider::Impl {
       }
       if (p > 0) seen = "[...]\n" + seen.substr(p);
     }
-    // A thought closed by "</think>" (or EOS) ends with CLOSE; one cut by the budget with CUT.
+    // A thought closed by "</think>" (or EOS) or cut at a loop ends with CLOSE; one cut by the budget with CUT.
     if (stopped) return base + seen + kClose;
     return base + seen + kCut;
   }
@@ -1059,6 +1066,9 @@ StartLuxDecider StartLuxDecider::load(const std::string& model_dir, const LoadOp
     }
     if (const Value* v = at->find("tail_chars")) {
       impl->tail_chars_ = whole(*v, 0, "auto_think.tail_chars");
+    }
+    if (const Value* v = at->find("chunk_tokens")) {
+      impl->chunk_tokens_ = whole(*v, 0, "auto_think.chunk_tokens");
     }
     if (const Value* tt = at->find("think_temperature")) {
       if (tt->type != Value::kObject) fail("auto_think.think_temperature must be an object");

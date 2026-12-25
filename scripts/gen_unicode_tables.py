@@ -7,6 +7,7 @@ What the Hugging Face tokenizers of RCDL's language models ask for:
 
   * the general categories \\p{L}, \\p{N}, \\p{M} and [\\p{P}\\p{S}], and the
     White_Space property, for the pre-tokenizer's split regexes;
+  * the digits, for the loop detector of StartLux-Decision's thoughts;
   * NFC normalization (Qwen3.5's normalizer): canonical decompositions, the
     canonical combining classes, and the primary composition pairs.
 
@@ -92,6 +93,8 @@ def main():
     numbers = ranges(cp for cp in range(MAX_CP) if unicodedata.category(chr(cp)).startswith("N"))
     marks = ranges(cp for cp in range(MAX_CP) if unicodedata.category(chr(cp)).startswith("M"))
     punct_symbols = ranges(cp for cp in range(MAX_CP) if unicodedata.category(chr(cp))[0] in "PS")
+    decimals = ranges(cp for cp in range(MAX_CP) if unicodedata.category(chr(cp)) == "Nd")
+    digits = ranges(cp for cp in range(MAX_CP) if unicodedata.digit(chr(cp), None) is not None)
     ccc = ccc_ranges()
     decomp = canonical_decompositions()
     comps = compositions(decomp)
@@ -128,6 +131,8 @@ def main():
     emit_ranges("kNumbers", numbers)
     emit_ranges("kMarks", marks)
     emit_ranges("kPunctSymbols", punct_symbols)
+    emit_ranges("kDecimals", decimals)
+    emit_ranges("kDigits", digits)
     print()
     print("inline constexpr Range kSpaces[] = {")
     for lo, hi in WHITESPACE:
@@ -195,6 +200,14 @@ def main():
     print("                           [](const detail::Range& r, uint32_t c) { return r.hi < c; });")
     print("}")
     print()
+    for name, table, what in (("is_decimal", "kDecimals", "general category Nd (a regex \\d)"),
+                              ("is_digit", "kDigits", "Numeric_Type Decimal or Digit (Python's str.isdigit)")):
+        print(f"/// Unicode {what}.")
+        print(f"inline bool {name}(uint32_t cp) {{")
+        print(f"  return detail::in_ranges(detail::{table}, detail::{table}Count, cp,")
+        print("                           [](const detail::Range& r, uint32_t c) { return r.hi < c; });")
+        print("}")
+        print()
     print("/// Unicode White_Space (a regex \\s).")
     print("inline bool is_space(uint32_t cp) {")
     print("  return detail::in_ranges(detail::kSpaces, detail::kSpacesCount, cp,")

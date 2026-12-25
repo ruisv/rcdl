@@ -85,3 +85,36 @@ def test_requests_that_are_refused(driver, tmp_path):
 def test_folders_that_are_refused(driver, tmp_path, config):
     r = subprocess.run([str(driver), str(folder(tmp_path, config=config))], input=b"", capture_output=True)
     assert r.returncode == 1, r.stderr
+
+
+def test_a_thought_that_repeats_itself_is_cut_where_the_reference_cuts_it(driver):
+    """startlux_loops.json: texts near the limits of every rule, with what the reference's loops.py keeps."""
+    cases = json.loads((HERE / "startlux_loops.json").read_text(encoding="utf-8"))
+    texts = ["".join(part * times for part, times in c["parts"]) for c in cases]
+    r = subprocess.run([str(driver), "--loops"], input="".join(t.encode().hex() + "\n" for t in texts), text=True,
+                       capture_output=True, check=True)
+    want = [-1 if c["kept"] is None else len(t[:c["kept"]].encode()) for c, t in zip(cases, texts)]
+    assert [int(x) for x in r.stdout.split()] == want
+    assert 50 < sum(w >= 0 for w in want) < len(want) - 50
+
+
+def test_a_looping_thought_ends_as_a_closed_one(driver, tmp_path):
+    start, loop = "Weighing the options one by one, a looks right. ", "So the answer is a. "
+    body = json.dumps({"state": "s", "questions": {"q": {"instructions": "q", "criteria": list("abcdefghijklmnop")}},
+                       "think_mode": "always", "think_budget": 500})
+
+    def answer(thought, chunk):
+        d = tmp_path / f"m{len(list(tmp_path.iterdir()))}"
+        d.mkdir()
+        folder(d, {"config": "decision_config.json", "prompt_attention": "causal"},
+               {**CONFIG, "auto_think": {"chunk_tokens": chunk}})
+        (d / "thought.txt").write_text(thought)
+        (kind, text), = ask(driver, d, [body])
+        assert kind == "OK", text
+        return json.loads(text)
+
+    endless = answer(start + loop * 40, 128)
+    assert endless["usage"]["output_tokens"] == 128  # (a token a byte: seen at the first look)
+    kept = next(n for n in range(500) if answer((start + loop * 40)[:n] + "</think>", 0)["answers"] == endless["answers"])
+    assert len(start) + 60 <= kept <= len(start) + 60 + 28
+    assert answer(start + loop * 40, 0)["usage"]["output_tokens"] == 500  # (0: not looked at)
