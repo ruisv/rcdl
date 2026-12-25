@@ -113,6 +113,8 @@ def judge(net, precision, d, opset=17):
     with contextlib.redirect_stdout(text), contextlib.redirect_stderr(text):
         compiler.main([f, r, "--precision", precision, "--plain-input", "--input-type", "f32", "--sample", str(d / "s.npz")] +
                       (["--calib", str(d / "list")] if precision == "int8" else []))
+    if not os.path.exists(RUN):
+        return
     p = subprocess.run([RUN, r, "--core", "0", "--out", str(d / "o"), str(d / "x.npy")], capture_output=True, text=True, timeout=300)
     assert p.returncode == 0, p.stderr[-400:]
     bad = []
@@ -190,6 +192,48 @@ def test_operators_with_parameters(shape, precision, tmp_path):
         s, z = u(c, .01, .03), net.k(net.rng.integers(100, 156, c).astype(np.uint8))
         q = net.add("QuantizeLinear", [net.layer("x"), s, z], **a)
         net.end(net.add("DequantizeLinear", [q, s, z], **a), f"QuantizeLinear axis {ax}")
+    judge(net, precision, tmp_path)
+
+
+BATCH_OPS = {
+    "Conv": lambda n, x, s: n.layer(x),
+    "Conv 1x1": lambda n, x, s: n.add("Conv", [x, n.k(n.rng.uniform(-1, 1, (8, s[1], 1, 1)).astype(F))], kernel_shape=[1, 1]),
+    "Conv depthwise": lambda n, x, s: n.add("Conv", [x, n.k(n.rng.uniform(-1, 1, (s[1], 1, 3, 3)).astype(F))], kernel_shape=[3, 3], pads=[1] * 4, group=s[1]),
+    "ConvTranspose k2 s2": lambda n, x, s: n.add("ConvTranspose", [x, n.k(n.rng.uniform(-1, 1, (s[1], 8, 2, 2)).astype(F))], kernel_shape=[2, 2], strides=[2, 2]),
+    "ConvTranspose k4 s2": lambda n, x, s: n.add("ConvTranspose", [x, n.k(n.rng.uniform(-1, 1, (s[1], 8, 4, 4)).astype(F))], kernel_shape=[4, 4], strides=[2, 2], pads=[1] * 4),
+    "MaxPool": lambda n, x, s: n.add("MaxPool", [x], kernel_shape=[3, 3], strides=[2, 2], pads=[1] * 4),
+    "AveragePool": lambda n, x, s: n.add("AveragePool", [x], kernel_shape=[2, 2], strides=[2, 2]),
+    "AveragePool padded": lambda n, x, s: n.add("AveragePool", [x], kernel_shape=[3, 3], strides=[2, 2], pads=[1] * 4),
+    "GlobalAveragePool": lambda n, x, s: n.add("GlobalAveragePool", [x]),
+    "ReduceMean": lambda n, x, s: n.add("ReduceMean", [x], axes=[2, 3], keepdims=1),
+    "Resize": lambda n, x, s: n.add("Resize", [x, "", n.k(np.array([1, 1, 2, 2], F))], mode="nearest", coordinate_transformation_mode="asymmetric", nearest_mode="floor"),
+    "Resize linear": lambda n, x, s: n.add("Resize", [x, "", n.k(np.array([1, 1, 2, 2], F))], mode="linear"),
+    "BatchNormalization": lambda n, x, s: n.add("BatchNormalization", [x] + [n.k(n.rng.uniform(.5, 2, s[1]).astype(F)) for _ in range(4)]),
+    "PRelu": lambda n, x, s: n.add("PRelu", [x, n.k(n.rng.uniform(.1, .9, (s[1], 1, 1)).astype(F))]),
+    "Sigmoid": lambda n, x, s: n.add("Sigmoid", [x]),
+    "HardSwish": lambda n, x, s: n.add("HardSwish", [x]),
+    "Add": lambda n, x, s: n.add("Add", [x, n.layer(x)]),
+    "Concat": lambda n, x, s: n.add("Concat", [x, n.layer(x)], axis=1),
+    "Softmax": lambda n, x, s: n.add("Softmax", [x], axis=1),
+    "DepthToSpace": lambda n, x, s: n.add("DepthToSpace", [x], blocksize=2),
+    "Transpose": lambda n, x, s: n.add("Transpose", [x], perm=[0, 2, 3, 1]),
+}
+
+
+@pytest.mark.parametrize("precision", PRECISIONS)
+@pytest.mark.parametrize("batch", [2, 3, 4, 8, 9])
+@pytest.mark.parametrize("op", BATCH_OPS)
+def test_a_batch(op, batch, precision, tmp_path):
+    """Each operator the NPU has a form for, over a batch: on the input, after a layer and before one. It compiles, and
+    is right where the models can run."""
+    s = (batch, 4, 8, 8)
+    net = Net(s, 13 + batch)
+    for x in ("x", net.layer("x")):
+        y = BATCH_OPS[op](net, x, s)
+        net.out.append((y, None))
+        net.what.append(op)
+        net.out.append((net.add("Relu", [y]), None))
+        net.what.append(op + ", Relu")
     judge(net, precision, tmp_path)
 
 

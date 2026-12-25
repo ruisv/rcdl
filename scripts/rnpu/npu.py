@@ -1031,7 +1031,7 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
                 wc = np.ascontiguousarray(w.reshape(Ci, O, 1, k).transpose(1, 0, 2, 3)[:, :, :, ::-1])
                 conv = dict(w=wc, wname=None, b=b, kh=1, kw=k, sh=1, sw=1, pads=[0, int(pads[0]), 0, int(pads[1])],
                             dw=False, pix=False, deconv=int(st[0]), deconv_h=1)
-        elif n.op == "ConvTranspose" and len(g.shape[n.inputs[0]]) == 4 and g.is_const(n.inputs[1]) and \
+        elif n.op == "ConvTranspose" and len(g.shape[n.inputs[0]]) == 4 and g.shape[n.inputs[0]][0] == 1 and g.is_const(n.inputs[1]) and \
                 (len(n.inputs) < 3 or not n.inputs[2] or g.is_const(n.inputs[2])):
             # Kernel == stride, no padding: each input pixel becomes a k x k
             # block of the output (the NPU's DECONV mode). The weights are
