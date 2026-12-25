@@ -1,4 +1,4 @@
-"""RCDL — RKNPU Computational Deep Learning (Python wrapper).
+"""RCDL — Real-Time Compute for Deep Learning (Python wrapper).
 
 Thin numpy-friendly layer over the compiled ``rcdl_py`` extension. The C++ core
 exchanges raw bytes and float32 buffers; this wrapper keeps the Python API

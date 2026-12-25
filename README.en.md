@@ -1,4 +1,5 @@
-<h1 align="center">RCDL — a general AI framework for the RK3588 / RK3576 NPU: vision + speech + LLMs</h1>
+<h1 align="center">RCDL<br><sub><b>R</b>eal-Time <b>C</b>ompute for <b>D</b>eep <b>L</b>earning</sub></h1>
+<h3 align="center">A general AI framework for the RK3588 / RK3576 NPU: vision + speech + LLMs</h3>
 <p align="center"><b>A vision, speech or LLM application on Rockchip RK3588 or RK3576 in minutes, with every hardware block doing its job.</b><br>
 One C++ / Python API over VPU codecs → RGA preprocessing → NPU inference → post-processing, zero-copy end to end.<br>
 Language models run on the NPU too: chat, images, tool calls and whole-page document parsing, with an OpenAI-compatible server.<br>
