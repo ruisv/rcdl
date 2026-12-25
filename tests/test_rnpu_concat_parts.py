@@ -149,6 +149,7 @@ def _as_before(monkeypatch):
     """The compiler up to 0.13.0 did not see what a copy or a depthwise convolution writes past its tensor."""
     monkeypatch.setattr(npu, "_written_over", lambda *a: None)
     monkeypatch.setattr(npu, "clashes", lambda m: [])
+    monkeypatch.setattr(compiler.verify, "verify", lambda m: None)  # (it would refuse the file)
 
 
 @pytest.mark.parametrize("precision", ["int8", "fp16"])
@@ -242,6 +243,19 @@ def test_a_pool_behind_a_cancelled_transpose(tmp_path, op):
     got, _ = forms._compile_run(m, tmp_path, [x], _args(x, tmp_path, "int8"))
     for g, want in zip(got, forms._ort(m, [x])):  # (8 bits for ten times the range: a step is 0.03 of the smaller part's largest value)
         assert np.abs(g.reshape(want.shape) - want).max() < 0.15 * np.abs(want).max()
+
+
+@pytest.mark.parametrize("seed", [5660, 5721])
+def test_two_concats_have_a_slot_in_common(tmp_path, seed):
+    """[a, b] lies inside [c, d, a, b]: the copy of a is made once."""
+    m, x, _ = _graph(seed)
+    save(m, str(tmp_path / "m.onnx"))
+    np.savez(tmp_path / "s.npz", in0=x)
+    with contextlib.redirect_stdout(io.StringIO()):
+        compiler.main([str(tmp_path / "m.onnx"), str(tmp_path / "m.rnpu"), "--sample", str(tmp_path / "s.npz")] + _args(x, tmp_path, "fp16"))
+    model = mpack.loads((tmp_path / "m.rnpu").read_bytes())
+    made = [model["tensors"][t]["name"] for n in model["nodes"] if n["op"] == "NpuConv" for t in n["out"]]
+    assert any(":slot" in t for t in made) and len(set(made)) == len(made)
 
 
 def _plus_constant(how):

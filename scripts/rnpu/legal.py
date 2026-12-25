@@ -849,15 +849,15 @@ def forms(g, n):
     elif op == "Einsum" and len(act) == 2 and len(s) == 3 and n.attr("equation", "").replace(" ", "") == "bnc,bmc->bnm":
         sb = g.shape[n.inputs[1]]
         r = B.add("MatMul", [x, B.add("Transpose", [n.inputs[1]], [sb[0], sb[2], sb[1]], perm=[0, 2, 1])], so, y)
-    elif op == "LogSoftmax" and four and n.attr("axis", -1) % 4 in (1, 2, 3):
-        ax = [n.attr("axis", -1) % 4]
+    elif op == "LogSoftmax" and four and g.softmax_axis(n) in (1, 2, 3):
+        ax = [g.softmax_axis(n)]
         so1 = list(s)
         so1[ax[0]] = 1
         t = _log_sum_exp(B, x, s, ax, so1, None)
         t = None if t is None else _spread(B, B.alone(t, so1), so1, s)
         r = None if t is None else B.add("Sub", [x, t], s, y)
-    elif op == "Softmax" and four and n.attr("axis", -1) % 4 in (2, 3):
-        ax = n.attr("axis", -1) % 4
+    elif op == "Softmax" and four and g.softmax_axis(n) in (2, 3):
+        ax = g.softmax_axis(n)
         so1 = list(s)
         so1[ax] = 1
         m = _axis_max(B, x, s, [ax], None)
@@ -1274,8 +1274,10 @@ def slower(g, n):
     ax = (_ints(g, n, 1, "axes") or []) if n.op.startswith("Reduce") else []  # (input 1 is axes only there)
     if n.op in ("Max", "Min"):  # (with a constant: x + relu(c - x))
         return any(i in g.consts for i in n.inputs)
-    if n.op in ("Softmax", "LogSoftmax", "Concat", "Split"):
-        return n.attr("axis", -1 if n.op in ("Softmax", "LogSoftmax") else 0) % 4 in (2, 3)
+    if n.op in ("Softmax", "LogSoftmax"):
+        return g.softmax_axis(n) in (2, 3)
+    if n.op in ("Concat", "Split"):
+        return n.attr("axis", 0) % 4 in (2, 3)
     if n.op == "ReduceMax":
         return sorted(a % 4 for a in ax) != [2, 3]
     if n.op == "ReduceL2":

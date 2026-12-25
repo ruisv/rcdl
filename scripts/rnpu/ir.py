@@ -64,6 +64,18 @@ class Graph:
         self.origin = {}
         self.ir_version = 8
 
+    def softmax_axis(self, n):
+        """The one axis a Softmax or LogSoftmax runs over, None where it has
+        several or its input's shape is not known: below opset 13 it takes
+        every axis from `axis` (1 where it is not said) on as one."""
+        s = self.shape.get(n.inputs[0])
+        if not s:
+            return None
+        if self.opset >= 13:
+            return int(n.attr("axis", -1)) % len(s)
+        ax = [a for a in range(int(n.attr("axis", 1)) % len(s), len(s)) if s[a] != 1] or [len(s) - 1]
+        return ax[0] if len(ax) == 1 else None
+
     # -- structure ---------------------------------------------------------
     def producers(self):
         return {o: n for n in self.nodes for o in n.outputs if o}
@@ -1143,7 +1155,7 @@ def psa_attention(g):
             return n if n is not None and n.op == op and len(cons.get(t, [])) == 1 and t not in g.outputs else None
 
         s = g.shape.get(sm.inputs[0])
-        if not s or len(s) != 4 or s[0] != 1 or s[2] != s[3] or int(sm.attr("axis", -1)) % 4 != 3:
+        if not s or len(s) != 4 or s[0] != 1 or s[2] != s[3] or g.softmax_axis(sm) != 3:
             continue
         def scaled(t):
             """t = x * scalar or x / scalar: (x, [node], (op, constant))."""

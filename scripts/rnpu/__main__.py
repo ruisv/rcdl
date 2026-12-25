@@ -42,7 +42,7 @@ import sys
 
 import numpy as np
 
-from . import ir, lower, mpack
+from . import ir, lower, mpack, verify
 from .ir import die
 
 
@@ -667,7 +667,8 @@ def emit(em, g, inputs, P=None, args_=None):
             out_entry = made_npu(op.out)
             out_root, out_off = P.views.find(P.resolve(op.out))
             out_root_id = em.ids[npu_entry(out_root)]
-            q_base, att_scale = hd["q"][1], float(op.scale)
+            # (the scale times Q's unit: a table's output holds multiples of its step)
+            q_base, att_scale = hd["q"][1], float(op.scale) * (P.q(hd["q"][0])[0] if P.fp16 else 1.0)
             if not P.fp16:
                 # int8 model: the heads' Q channels converted to fp16 (the
                 # integers q - zp, the scale into the scores'), the heads'
@@ -693,7 +694,8 @@ def emit(em, g, inputs, P=None, args_=None):
 
             def view(nm, c, root_id, off):
                 em.g.shape[nm] = [1, c, th, tw]
-                em.tensor(nm, where="npu", c=c, h=th, w=tw, root=root_id, off=int(off), q=[1.0, 0], fmt="f16")
+                em.tensor(nm, where="npu", c=c, h=th, w=tw, root=root_id, off=int(off),
+                          q=list(em.tensors[root_id]["q"]), fmt="f16")
                 return nm
 
             def npu_t(nm, c, s=1.0):
@@ -816,7 +818,10 @@ def emit(em, g, inputs, P=None, args_=None):
 
             def row(t, nm):  # (the map's pixels as one row: the same memory)
                 em.g.shape[nm] = [1, C, 1, M]
-                em.tensor(nm, where="npu", c=C, h=1, w=M, root=em.ids[t], off=0, q=[1.0, 0], fmt="f16")
+                at = em.tensors[em.ids[t]]  # (itself a slice, after a Split or before a Concat)
+                sliced = at["root"] >= 0
+                em.tensor(nm, where="npu", c=C, h=1, w=M, root=at["root"] if sliced else em.ids[t],
+                          off=at["off"] if sliced else 0, q=[1.0, 0], fmt="f16")
                 return nm
             names = {"x": row(x, f"{op.out}:smx@npu"), "y": row(y, f"{op.out}:smy@npu")}
             for key, c in chans.items():
@@ -862,6 +867,8 @@ def emit(em, g, inputs, P=None, args_=None):
             for t in op.ins:
                 need_npu(t)
             for src, dst in getattr(op, "copies", []):
+                if dst in loc:  # (one concat inside another's buffer: they have the slot in common)
+                    continue
                 em.node("NpuConv", [], [], **npum.copy_attrs(P, src, dst))
                 em.nodes[-1]["in"] = [em.ids[need_npu(src)]]
                 em.nodes[-1]["out"] = [em.ids[made_npu(dst)]]
@@ -1121,20 +1128,23 @@ def main(argv=None, apart=()):
     model = {"inputs": in_specs, "outputs": [em.tensor(o) for o in g.outputs], "tensors": em.tensors,
              "nodes": em.nodes}
     # The finished file is checked as well. What the plan missed is planned
-    # again, without the concats of that buffer.
+    # again, without the concats of that buffer, before any check gives up.
     from . import npu
-    for what, a, b in npu.clashes(model)[:1]:
+    shared = npu.clashes(model)[:1]
+    for what, a, b in shared:
         root = P.views.find(a.rsplit("@npu", 1)[0])[0]
         more = {op.out for op in P.ops if op.kind == "concat" and P.views.find(op.out)[0] == root} - set(apart)
-        if not more:
-            die(f"{a}: {what}, {b} (a fault of this compiler: please report the model)")
-        return main(argv, set(apart) | more)
+        if more:
+            return main(argv, set(apart) | more)
     faults = npu.refused(model)
     # (such an addition is an operator of its own: MobileViTv2)
     own = {n.outputs[0] for t, what in faults if what == npu.TOO_LARGE for op in P.ops
            if op.out and f"{op.out}@npu" == t for n in op.members if n.op == "Add"} - set(apart)
     if own:
         return main(argv, set(apart) | own)
+    verify.verify(model)
+    for what, a, b in shared:
+        die(f"{a}: {what}, {b} (a fault of this compiler: please report the model)")
     for t, what in faults[:1]:
         die(f"{t}: {what}; the runtime would refuse this file (a fault of this compiler: please report the model)")
     with open(args.out, "wb") as f:
