@@ -151,31 +151,48 @@ class Inputs:
         return out
 
 
-def ln_axes(g):
-    """{tensor: (axis,)}: the sample tensors whose variance ln_stats needs,
-    each LayerNorm input over the axis it normalises."""
+def _ln_source(g, n, known):
+    """(sample tensor, axis) a LayerNorm's input takes its values from: itself,
+    or what a rewrite made it of (a batch's element, the channels moved last:
+    then the sample's axis is 1)."""
+    chain = g.origins(n.inputs[0])
+    k = next((k for k, t in enumerate(chain) if t in known), len(chain) - 1)
+    return chain[k], 1 if any(t.endswith(":chlast") for t in chain[:k]) else -1
+
+
+def ln_axes(g, known):
+    """{tensor: (axis,)}: the sample tensors (known: the names the sample run
+    has) whose variance ln_stats needs, each LayerNorm input over the axis it
+    normalises."""
     need = {}
     for n in g.nodes:
         if n.op == "LayerNormalization":
-            x = n.inputs[0]
-            src = x[:-len(":chlast")] if x.endswith(":chlast") else x
-            need.setdefault(src, set()).add(1 if x.endswith(":chlast") else -1)
+            src, ax = _ln_source(g, n, known)
+            need.setdefault(src, set()).add(ax)
     return {k: tuple(sorted(v)) for k, v in need.items()}
 
 
 def ln_stats(g, vals, amax):
-    """Each LayerNorm input's largest magnitude and smallest variance on the
-    sample (over the axis it normalises), into amax as x and x#varmin:
-    whether fp16 holds its sums (npu.layernorm_steps). vals: {tensor: Stat}."""
+    """Each LayerNorm input's smallest variance on the sample (over the axis
+    it normalises), into amax as x#varmin: whether fp16 holds its sums
+    (npu.layernorm_steps). vals: {tensor: Stat}."""
     for n in g.nodes:
         if n.op == "LayerNormalization":
-            x = n.inputs[0]
-            src = x[:-len(":chlast")] if x.endswith(":chlast") else x
-            v = vals.get(src)
-            ax = 1 if x.endswith(":chlast") else -1
-            if v is not None and ax in v.varmin:
-                amax[x + "#varmin"] = v.varmin[ax]
-                amax.setdefault(x, v.amax if src not in amax else amax[src])
+            src, ax = _ln_source(g, n, vals)
+            if src in vals and ax in vals[src].varmin:
+                amax[n.inputs[0] + "#varmin"] = vals[src].varmin[ax]
+
+
+def inherit_ranges(g, amax, big):
+    """The largest magnitude, and the place in `big`, of every tensor a
+    rewrite made (g.origin), from the tensor its values come from."""
+    for t in g.origin:
+        src = next((s for s in g.origins(t) if s in amax), None)
+        if src is not None and src != t:
+            amax[t] = amax[src]
+            if src in big:
+                big.add(t)
+
 
 def emit(em, g, inputs, P=None, args_=None):
     """Every node in graph order: the NPU plan's nodes where it has them,
@@ -1077,20 +1094,16 @@ def main(argv=None, apart=()):
         def planned(g):
             gl = legal._copy(g)
             ir.lower_forms(gl, unroll=True)
-            vals = ir.stats(g, feeds, var_axes=ln_axes(gl))
+            known = set(g.inputs) | {o for n in g.nodes for o in n.outputs if o}
+            vals = ir.stats(g, feeds, var_axes=ln_axes(gl, known))
             amax = {k: v.amax for k, v in vals.items() if v.dtype.kind == "f" and v.size}
+            for k, v in feeds.items():  # (the sample run reports what nodes make, not the inputs)
+                if np.asarray(v).dtype.kind == "f" and np.size(v):
+                    amax[k] = float(np.abs(v).max())
             big = {k for k, m in amax.items() if m > 32768.0}
             big -= ir.large_negative_scores(g, vals, big)
             g = gl
-            # A tensor unrolled per batch element ("t#b<k>") has t's range.
-            import re
-            for t in list(g.shape):
-                src = re.sub(r"#b\d+(:\d+)?$", "", t)
-                if src != t:
-                    if src in amax:
-                        amax.setdefault(t, amax[src])
-                    if src in big:
-                        big.add(t)
+            inherit_ranges(g, amax, big)
             ln_stats(g, vals, amax)
             del vals
             return g, npu.plan(g, {}, {}, {}, pixel_input=None, fp16=True, big=big, npu_attention=not args.cpu_attention,

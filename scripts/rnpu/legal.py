@@ -1296,7 +1296,7 @@ def _copy(g):
     h = copy.copy(g)
     h.nodes = [Node(n.op, n.inputs, n.outputs, n.attrs, n.name, n.domain) for n in g.nodes]
     h.consts, h.shape, h.dtype = dict(g.consts), {k: list(v) for k, v in g.shape.items()}, dict(g.dtype)
-    h.inputs, h.outputs, h.psa = list(g.inputs), list(g.outputs), set(g.psa)
+    h.inputs, h.outputs, h.psa, h.origin = list(g.inputs), list(g.outputs), set(g.psa), dict(g.origin)
     return h
 
 

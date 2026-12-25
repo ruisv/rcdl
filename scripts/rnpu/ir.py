@@ -57,6 +57,11 @@ class Graph:
         self.outputs = []
         self.opset = 17
         self.psa = set()  # psa_attention's views of one map
+        # {tensor a rewrite made: the tensor whose values it holds (all, a part
+        # or means of them)}: its range on the sample is at most that one's.
+        # The sample runs on the graph before those rewrites (lower_forms), so
+        # their tensors have no statistics of their own.
+        self.origin = {}
         self.ir_version = 8
 
     # -- structure ---------------------------------------------------------
@@ -79,6 +84,13 @@ class Graph:
         for n in self.nodes:
             n.inputs = [new if i == old else i for i in n.inputs]
         self.outputs = [new if o == old else o for o in self.outputs]
+
+    def origins(self, t):
+        """t, the tensor it was made from, that one's origin, ..."""
+        out = [t]
+        while (t := self.origin.get(t)) is not None and t not in out:
+            out.append(t)
+        return out
 
     def fresh(self, base):
         k = 0
@@ -946,6 +958,7 @@ def split_pools(g):
         mid = y + "::pool"
         g.shape[mid] = [s[0], s[1], s[2] // a[0], s[3] // a[1]]
         g.dtype[mid] = g.dtype.get(x, np.dtype(np.float32))
+        g.origin[mid] = x
         b = [v // f for v, f in zip(k, a)]
         i = g.nodes.index(n)
         g.nodes[i:i + 1] = [Node("AveragePool", [x], [mid], dict(kernel_shape=a, strides=a), n.name + "/a"),
@@ -984,6 +997,7 @@ def pixel_shuffle(g):
         g.dtype[wr] = g.dtype[wc] = np.dtype(np.float32)
         g.shape[mid] = [1, O * b, H, W * b]
         g.dtype[mid] = g.dtype.get(x, np.dtype(np.float32))
+        g.origin[mid] = x
         k = g.nodes.index(n)
         g.nodes[k:k + 1] = [
             Node("ConvTranspose", [x, wr], [mid], dict(kernel_shape=[1, b], strides=[1, b], rnpu_copy=1),
@@ -1022,6 +1036,7 @@ def patch_convs(g):
             for c in (c0, c1, ca):
                 g.shape[c], g.dtype[c] = [2], np.dtype(np.int64)
             g.shape[xc], g.dtype[xc] = [1, C, Ho * P, Wo * P], dt
+            g.origin[xc] = x
             pre = [Node("Slice", [x, c0, c1, ca], [xc], {}, (n.name or y) + "/patch_crop")]
             x = xc
         x6, t6, x2 = (g.fresh(f"{y}::patch_{t}") for t in ("x6", "t6", "x2"))
@@ -1033,6 +1048,7 @@ def patch_convs(g):
             g.shape[c], g.dtype[c] = list(np.shape(g.consts[c])), np.asarray(g.consts[c]).dtype
         g.shape[x6], g.shape[t6], g.shape[x2] = [1, C, Ho, P, Wo, P], [1, C, P, P, Ho, Wo], [1, C * P * P, Ho, Wo]
         g.dtype[x6] = g.dtype[t6] = g.dtype[x2] = dt
+        g.origin[x6] = g.origin[t6] = g.origin[x2] = x
         at = g.nodes.index(n)
         name = n.name or y
         g.nodes[at:at + 1] = pre + [
@@ -1433,6 +1449,7 @@ def canonical(g):
                     inv = [0, 2, 1] if r == 3 else [0, 3, 1, 2]
                     t1, t2 = f"{x}:chlast", f"{last.outputs[0]}:chlast"
                     g.shape[t1] = g.shape[t2] = [g.shape[x][p] for p in perm]
+                    g.origin[t1], g.origin[t2] = x, last.outputs[0]
                     ins[0] = t1
                     g.nodes[at:at + 1] = [Node("Transpose", [x], [t1], {"perm": perm}, last.name + "/to_last"),
                                           Node("LayerNormalization", ins, [t2], {"axis": -1, "epsilon": eps},
@@ -2059,6 +2076,7 @@ def unroll_batch(g):
             names = [g.fresh(f"{t}#b{b}") for b in range(B)]
             for nm in names:
                 g.shape[nm] = [1] + list(g.shape[t][1:])
+                g.origin[nm] = t
                 if t in g.dtype:
                     g.dtype[nm] = g.dtype[t]
             nodes.append(Node("Split", [t], names, {"axis": 0}, f"{t}/unbatch"))
@@ -2085,6 +2103,7 @@ def unroll_batch(g):
             names = [g.fresh(f"{o}#b{b}") for b in range(B)]
             for nm in names:
                 g.shape[nm] = [1] + list(g.shape[o][1:])
+                g.origin[nm] = o
                 if o in g.dtype:
                     g.dtype[nm] = g.dtype[o]
             per[o] = names
