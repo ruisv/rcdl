@@ -6,7 +6,7 @@
 // counterpart of the Python package's `tokenizers` use, so a caller on the
 // board needs no Python:
 //
-//   auto tok = rcdl::llm::Tokenizer::load_model(model_dir);
+//   auto tok = rcdl::llm::Tokenizer::loadModel(model_dir);
 //   std::vector<int> ids = tok.encode("Hello");   // no special tokens added
 //   std::string text = tok.decode(ids);           // every id, special tokens too
 //
@@ -16,7 +16,8 @@
 // Nanbeige). Normalizers: NFC, Replace, Sequence. Pre-tokenizers: the GPT-style
 // Split regex, \p{N} splits, ByteLevel, Metaspace, Sequence. Decoders: ByteLevel,
 // Replace, ByteFallback, Fuse, Strip, Sequence. Added tokens (special or not)
-// are matched in the input as Hugging Face's tokenizer does. The post-processor
+// are matched in the input as Hugging Face's tokenizer does. What is not in this
+// list is refused when the tokenizer is loaded (rcdl::Error). The post-processor
 // is not applied (encode() is `encode(text, add_special_tokens=False)`, what
 // rcdl.llm.Model.encode uses).
 #pragma once
@@ -33,7 +34,7 @@ class Tokenizer {
   static Tokenizer load(const std::string& path);
   /// Loads the tokenizer a converted model directory names (model.json's
   /// `tokenizer.file`, usually `tokenizer.json`).
-  static Tokenizer load_model(const std::string& model_dir);
+  static Tokenizer loadModel(const std::string& model_dir);
 
   Tokenizer(Tokenizer&&) noexcept;
   Tokenizer& operator=(Tokenizer&&) noexcept;
@@ -53,9 +54,9 @@ class Tokenizer {
   /// Ids 0 .. size()-1 cover the vocabulary and the added tokens.
   int size() const;
   /// The id of a token (vocabulary or added), or -1.
-  int token_to_id(const std::string& token) const;
+  int tokenToId(const std::string& token) const;
   /// The text of a token id, or "" when the id has none.
-  std::string id_to_token(int id) const;
+  std::string idToToken(int id) const;
 
   struct Impl;
 

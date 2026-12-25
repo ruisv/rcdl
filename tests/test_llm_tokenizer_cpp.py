@@ -26,23 +26,22 @@ import tempfile
 from pathlib import Path
 
 import pytest
+from _cxx import build
 
 ROOT = Path(__file__).resolve().parents[1]
 tokenizers = pytest.importorskip("tokenizers")
-from tokenizers import Tokenizer  # noqa: E402
+import tokenizers as _tk  # noqa: E402
 
 
 @pytest.fixture(scope="module")
 def driver(tmp_path_factory):
-    out = tmp_path_factory.mktemp("bin") / "tokenizer_driver"
-    try:
-        subprocess.run(["c++", "-std=c++17", "-O2", "-I", str(ROOT / "include"), "-I", str(ROOT / "src" / "llm"),
-                        str(ROOT / "src" / "llm" / "tokenizer.cc"),
-                        str(ROOT / "tests" / "native" / "tokenizer_driver.cc"), "-o", str(out)],
-                       check=True, capture_output=True)
-    except (OSError, subprocess.CalledProcessError) as e:
-        pytest.skip(f"no usable c++ compiler: {e}")
-    return out
+    return build(tmp_path_factory.mktemp("bin") / "tokenizer_driver",
+                 ["src/llm/tokenizer.cc", "tests/native/tokenizer_driver.cc", "src/core/status.cc"])
+
+
+def _tokenizer(path):
+    tok = _tk.Tokenizer.from_file(str(path))
+    return tok if hasattr(tok, "encode") else tok.compile()  # (tokenizers 1.0 moved them)
 
 
 # ── synthetic tokenizers ──────────────────────────────────────────────────────────────
@@ -156,7 +155,7 @@ def _run(driver: Path, tok_path: Path, texts, decodes):
     assert proc.returncode == 0, proc.stderr
     lines = proc.stdout.splitlines()
     assert len(lines) == len(texts) + len(decodes)
-    tok = Tokenizer.from_file(str(tok_path))
+    tok = _tokenizer(tok_path)
     for t, line in zip(texts, lines):
         want = tok.encode(t, add_special_tokens=False).ids
         got = [int(x) for x in line.split(",") if x]
@@ -168,8 +167,9 @@ def _run(driver: Path, tok_path: Path, texts, decodes):
 
 
 def _decodes_for(tok_path: Path, seed: int = 7):
-    tok = Tokenizer.from_file(str(tok_path))
-    size = tok.get_vocab_size(with_added_tokens=True)
+    tok = _tokenizer(tok_path)
+    size = 1 + max(json.loads(Path(tok_path).read_text(encoding="utf-8"))["model"]["vocab"].values())
+    size = max([size, *(a["id"] + 1 for a in json.loads(Path(tok_path).read_text(encoding="utf-8"))["added_tokens"])])
     rng = random.Random(seed)
     out = [[i] for i in range(size)]
     for _ in range(150):
@@ -219,7 +219,7 @@ def test_real_tokenizers_from_env(driver):
 
 
 def test_load_model_adds_tokenizer_config_added_tokens(driver, tmp_path):
-    """Tokenizer::load_model merges tokenizer_config.json's added_tokens_decoder, as Hugging Face's
+    """Tokenizer::loadModel merges tokenizer_config.json's added_tokens_decoder, as Hugging Face's
     AutoTokenizer does (a real StartLux-Decision 0.8B tokenizer.json lacks <think> / </think> that its
     tokenizer_config.json lists)."""
     path = _bytelevel(tmp_path, "tokenizer.json", GPT_QWEN35)
@@ -239,3 +239,97 @@ def test_load_model_adds_tokenizer_config_added_tokens(driver, tmp_path):
     raw = subprocess.run([str(driver), str(path)], input="E " + text.encode().hex() + "\n", text=True,
                          capture_output=True)
     assert think_id not in [int(x) for x in raw.stdout.strip().split(",") if x]
+
+
+SPARK = ("[!\"#$%&'()*+,\\-./:;<=>?@\\[\\\\\\]^_`{|}~][A-Za-z]+|[^\r\n\\p{L}\\p{P}\\p{S}]?[\\p{L}\\p{M}]+|"
+         " ?[\\p{P}\\p{S}]+|[\r\n]|\\s+(?!\\S)|\\s+")
+CJK = "[\u4e00-\u9fa5\u3040-\u309f\u30a0-\u30ff]+"
+ALPHABET = ("  \n\r\t\'sStTrReEvVlLdDmM019.,!<>|_-\u017f\u00e9e\u0301\u0323\u0327\u00c5\u212b\u1100\u1161\u11a8\uac00\u0660"
+            "\u00b2\u2167\u4e00\u3042\u30a2\uff01\u3000\x85\x1c\u200b\u2028\U0001f600\U00016d40\u0f73\u0958\u2581")
+
+
+def _random_text(rng, extra=(), n=40):
+    return "".join(rng.choice(extra) if extra and rng.random() < 0.1 else rng.choice(ALPHABET)
+                   for _ in range(rng.randint(0, n)))
+
+
+@pytest.mark.parametrize("seed", range(6))
+@pytest.mark.parametrize("pre", [GPT_LFM, GPT_QWEN35, SPARK, CJK, r"\p{N}{1,3}", "digits"], ids=range(6))
+def test_random_bytelevel(driver, tmp_path, pre, seed):
+    """Random merges, added tokens of every kind, all the splits: the ids Hugging Face's library gives."""
+    rng = random.Random(seed)
+    b2u = _byte_to_unicode()
+    vocab, merges = {b2u[b]: b for b in range(256)}, []
+    texts = ["".join(b2u[b] for b in _random_text(rng).encode()) for _ in range(60)]
+    for _ in range(300):
+        t = rng.choice([t for t in texts if len(t) > 3])
+        i = rng.randrange(len(t) - 2)
+        a = next(t[i:i + n] for n in (3, 2, 1) if t[i:i + n] in vocab)
+        rest = t[i + len(a):]
+        b = next((rest[:n] for n in (4, 2, 1) if len(rest) >= n and rest[:n] in vocab), None)
+        if b and a + b not in vocab:
+            vocab[a + b] = len(vocab)
+            merges.append([a, b])
+    words = ["<a>", "<a>b", "\u00e9", "e\u0301", "<|x|>", "word", "\u212b", " <", "01"]
+    words = [w for w in words if w not in vocab]
+    added = [{"id": len(vocab) + i, "content": w, "single_word": False, "lstrip": rng.random() < 0.3,
+              "rstrip": rng.random() < 0.3, "normalized": rng.random() < 0.4, "special": rng.random() < 0.5}
+             for i, w in enumerate(words)]
+    split = ({"type": "Digits", "individual_digits": True} if pre == "digits" else
+             {"type": "Split", "pattern": {"Regex": pre}, "behavior": "Isolated", "invert": False})
+    level = {"type": "ByteLevel", "add_prefix_space": rng.random() < 0.3, "trim_offsets": False, "use_regex": False}
+    p = _write(tmp_path, "r.json", {
+        "version": "1.0", "truncation": None, "padding": None, "added_tokens": added,
+        "normalizer": rng.choice([None, {"type": "NFC"}]), "post_processor": None, "decoder": level,
+        "pre_tokenizer": {"type": "Sequence", "pretokenizers": [split, level]},
+        "model": {"type": "BPE", "dropout": None, "unk_token": None, "continuing_subword_prefix": None,
+                  "end_of_word_suffix": None, "fuse_unk": False, "byte_fallback": False,
+                  "ignore_merges": rng.random() < 0.3, "vocab": vocab, "merges": merges}})
+    _run(driver, p, [_random_text(rng, words) for _ in range(400)], _decodes_for(p, seed))
+
+
+@pytest.mark.parametrize("seed", range(12))
+def test_random_metaspace(driver, tmp_path, seed):
+    rng = random.Random(seed)
+    spec = json.loads(_metaspace(tmp_path, "m.json").read_text(encoding="utf-8"))
+    model = spec["model"]
+    model["fuse_unk"], model["byte_fallback"] = rng.random() < 0.5, rng.random() < 0.6
+    for w in ["<unk>", *rng.sample(list(ALPHABET), 12)]:
+        model["vocab"].setdefault(w, max(model["vocab"].values()) + 1)
+    base = max(model["vocab"].values())
+    for i, a in enumerate(spec["added_tokens"]):  # (<unk> is the first)
+        a["id"] = base + i if i else model["vocab"]["<unk>"]
+    spec["pre_tokenizer"]["prepend_scheme"] = rng.choice(["first", "always", "never"])
+    spec["decoder"] = rng.choice([spec["decoder"], {"type": "Metaspace", "replacement": "\u2581", "split": False,
+                                                    "prepend_scheme": rng.choice(["first", "always", "never"])}, None])
+    p = _write(tmp_path, "r.json", spec)
+    _run(driver, p, [_random_text(rng, ["<think>", "hello", "world", "<s>"]) for _ in range(400)],
+         _decodes_for(p, seed))
+
+
+def test_long_pieces_are_not_quadratic(driver, tmp_path):
+    """A Metaspace tokenizer merges the whole text as one piece; NFC sorts one long run of marks."""
+    text = "hello world " * 20000
+    r = subprocess.run([str(driver), str(_metaspace(tmp_path, "m.json"))], input=f"E {text.encode().hex()}\n",
+                       text=True, capture_output=True, timeout=20)
+    assert r.returncode == 0 and r.stdout.count(",") > 1000
+    marks = "a" + "\u0301\u0323" * 50000
+    p = _bytelevel(tmp_path, "n.json", GPT_QWEN35, normalizer={"type": "NFC"})
+    r = subprocess.run([str(driver), str(p)], input=f"E {marks.encode().hex()}\n", text=True, capture_output=True,
+                       timeout=20)
+    assert r.returncode == 0, r.stderr
+
+
+@pytest.mark.parametrize("change", [
+    lambda s: s["model"]["vocab"].update(x=-1), lambda s: s["model"]["vocab"].update(x=1 << 40),
+    lambda s: s["model"]["vocab"].update(x=1.5), lambda s: s["model"]["merges"].append(["h", "nowhere"]),
+    lambda s: s["model"]["merges"].append("h"), lambda s: s["added_tokens"][0].update(id=1 << 30),
+    lambda s: s["added_tokens"][0].update(id=-5), lambda s: s["added_tokens"][0].update(single_word=True), lambda s: s.update(model=[]),
+    lambda s: s.update(pre_tokenizer={"type": "Whitespace"})], ids=range(10))
+def test_files_that_are_refused(driver, tmp_path, change):
+    path = _bytelevel(tmp_path, "t.json", GPT_LFM)
+    spec = json.loads(path.read_text(encoding="utf-8"))
+    change(spec)
+    r = subprocess.run([str(driver), str(_write(tmp_path, "bad.json", spec))], input="S\n", text=True,
+                       capture_output=True)
+    assert r.returncode == 1 and "ERROR" in r.stderr, (r.returncode, r.stdout, r.stderr)

@@ -1,14 +1,14 @@
 // Test driver for rcdl::llm::Tokenizer, used by tests/test_llm_tokenizer_cpp.py.
 // Pure logic (no NPU): builds anywhere with a C++17 compiler:
 //
-//   c++ -std=c++17 -O2 -I include -I src/llm src/llm/tokenizer.cc \
+//   c++ -std=c++17 -O2 -I include -I src/llm src/llm/tokenizer.cc src/core/status.cc \
 //       tests/native/tokenizer_driver.cc -o tokenizer_driver
 //
 // stdin: one command per line
 //   E <hex UTF-8>     -> encoded ids, comma separated ("-" is the empty string)
 //   D <ids>           -> decode(ids, skip_special_tokens=false), lowercase hex UTF-8
 //   S                 -> the tokenizer's size (ids 0..size-1)
-//   --model DIR       -> load a model directory (Tokenizer::load_model: tokenizer.json
+//   --model DIR       -> load a model directory (Tokenizer::loadModel: tokenizer.json
 //                        plus tokenizer_config.json's added_tokens_decoder) instead of a file
 #include <cstdio>
 #include <cstdlib>
@@ -43,7 +43,7 @@ int main(int argc, char** argv) {
     const bool model = std::string(argv[1]) == "--model";
     if (model && argc < 3) return 2;
     const rcdl::llm::Tokenizer tok =
-        model ? rcdl::llm::Tokenizer::load_model(argv[2]) : rcdl::llm::Tokenizer::load(argv[1]);
+        model ? rcdl::llm::Tokenizer::loadModel(argv[2]) : rcdl::llm::Tokenizer::load(argv[1]);
     std::string line;
     while (std::getline(std::cin, line)) {
       if (line.size() < 1) continue;

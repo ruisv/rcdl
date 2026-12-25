@@ -6,26 +6,26 @@
 
 #include <algorithm>
 #include <array>
-#include <climits>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <memory>
-#include <stdexcept>
+#include <queue>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
 #include "json.h"
-#include "unicode_categories.h"
+#include "rcdl/core/status.h"
 #include "unicode_tables.h"
 
 namespace rcdl::llm {
 namespace {
 
-[[noreturn]] void fail(const std::string& what) { throw std::runtime_error("RCDL llm tokenizer: " + what); }
+[[noreturn]] void fail(const std::string& what) { throw Error(-1, "RCDL llm tokenizer: " + what); }
 
 std::string read_file(const std::string& path) {
   std::ifstream f(path, std::ios::binary);
@@ -103,43 +103,31 @@ std::string utf8_slice(const std::vector<uint32_t>& cps, const std::vector<size_
 // What Rust's String::from_utf8_lossy gives: every ill-formed subsequence
 // replaced by U+FFFD (an incomplete trailing sequence is one U+FFFD).
 std::string lossy_utf8(const std::string& b) {
-  static const char kFffd[] = "\xEF\xBF\xBD";
   std::string out;
   out.reserve(b.size());
   for (size_t i = 0; i < b.size();) {
+    size_t n = 0;
+    if (decode_one(b, i, &n) < kRawByte) {
+      out.append(b, i, n);
+      i += n;
+      continue;
+    }
+    // The longest beginning of a well-formed sequence (Unicode table 3-7) is one U+FFFD.
     const unsigned char c = static_cast<unsigned char>(b[i]);
-    if (c < 0x80) {
-      out += char(c);
-      ++i;
-      continue;
-    }
-    int len;
-    uint32_t cp, minv;
-    if (c >= 0xC2 && c <= 0xDF) { len = 2; cp = c & 0x1F; minv = 0x80; }
-    else if (c >= 0xE0 && c <= 0xEF) { len = 3; cp = c & 0x0F; minv = 0x800; }
-    else if (c >= 0xF0 && c <= 0xF4) { len = 4; cp = c & 0x07; minv = 0x10000; }
-    else { out += kFffd; ++i; continue; }
+    const int len = c >= 0xC2 && c <= 0xDF ? 2 : c >= 0xE0 && c <= 0xEF ? 3 : c >= 0xF0 && c <= 0xF4 ? 4 : 1;
     size_t j = i + 1;
-    bool ok = true;
-    while (j < b.size() && j < i + size_t(len)) {
+    for (int k = 1; k < len && j < b.size(); ++k, ++j) {
       const unsigned char d = static_cast<unsigned char>(b[j]);
-      if ((d & 0xC0) != 0x80) { ok = false; break; }
-      cp = (cp << 6) | (d & 0x3F);
-      ++j;
+      unsigned char lo = 0x80, hi = 0xBF;
+      if (k == 1) {
+        if (c == 0xE0) lo = 0xA0;
+        else if (c == 0xED) hi = 0x9F;
+        else if (c == 0xF0) lo = 0x90;
+        else if (c == 0xF4) hi = 0x8F;
+      }
+      if (d < lo || d > hi) break;
     }
-    if (j < i + size_t(len)) {
-      // Truncated at the end (j == b.size()) or an invalid continuation byte.
-      out += kFffd;
-      (void)ok;
-      i = j;
-      continue;
-    }
-    if (cp < minv || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
-      out += kFffd;
-      i = j;          // consume the whole ill-formed sequence (what from_utf8_lossy does here for these)
-      continue;
-    }
-    append_utf8(out, cp);
+    out += "\xEF\xBF\xBD";
     i = j;
   }
   return out;
@@ -228,17 +216,18 @@ std::string normalize_nfc(const std::string& s) {
     if (cp >= kRawByte) d.push_back(cp);
     else decompose_cp(cp, d);
   }
-  // Canonical ordering: insertion sort each run of non-starters by combining class (stable).
-  for (size_t i = 1; i < d.size(); ++i) {
-    const uint8_t c = unicode::combining_class(d[i]);
-    if (!c) continue;
-    size_t j = i;
-    while (j > 0) {
-      const uint8_t p = unicode::combining_class(d[j - 1]);
-      if (!p || p <= c) break;
-      std::swap(d[j], d[j - 1]);
-      --j;
+  // Canonical ordering: each run of non-starters by combining class, equal ones in their order.
+  for (size_t i = 0; i < d.size();) {
+    if (!unicode::combining_class(d[i])) {
+      ++i;
+      continue;
     }
+    size_t e = i + 1;
+    while (e < d.size() && unicode::combining_class(d[e])) ++e;
+    std::stable_sort(d.begin() + long(i), d.begin() + long(e), [](uint32_t a, uint32_t b) {
+      return unicode::combining_class(a) < unicode::combining_class(b);
+    });
+    i = e;
   }
   // Canonical composition.
   std::vector<uint32_t> out;
@@ -563,6 +552,12 @@ std::string str_field(const Value& v, const char* key, const std::string& def = 
   if (!p || p->type == Value::kNull) return def;
   return p->string();
 }
+constexpr int kMaxId = 1 << 24;  // (a table by id is as long as the largest one)
+int token_id(const Value& v) {
+  const int id = v.integer();
+  if (id < 0 || id >= kMaxId) fail("token id " + std::to_string(id));
+  return id;
+}
 bool bool_field(const Value& v, const char* key, bool def = false) {
   const Value* p = field(v, key);
   if (!p || p->type == Value::kNull) return def;
@@ -576,8 +571,10 @@ struct Tokenizer::Impl {
   struct Added {
     int id = -1;
     std::string content;
-    bool special = false, lstrip = false, rstrip = false, single_word = false;
+    std::string match;  // what the text is searched for: content, normalized when `normalized`
+    bool special = false, lstrip = false, rstrip = false, normalized = false;
   };
+  using AddedIndex = std::unordered_map<unsigned char, std::vector<const Added*>>;  // by first byte
   struct PreTok {
     enum Kind { kSplitGpt, kSplitNumbers, kSplitCjk, kSplitSpark, kDigits, kByteLevel, kMetaspace } kind;
     SplitCfg split;
@@ -603,7 +600,8 @@ struct Tokenizer::Impl {
   std::vector<std::string> id_to_token;        // vocabulary + added tokens
   std::vector<uint8_t> is_special;
   std::vector<Added> added;
-  std::unordered_map<unsigned char, std::vector<const Added*>> added_by_first;
+  std::unordered_map<std::string, int> added_ids;
+  AddedIndex added_raw, added_normalized;
   int unk_id = -1;
   bool byte_fallback = false, fuse_unk = false, ignore_merges = false;
   struct Merge {
@@ -619,22 +617,26 @@ struct Tokenizer::Impl {
   // ── loading ──
   void load_json(const Value& root);
   void rebuild_added_index();
+  void name_added();
+  static Added read_added(const Value& v, int id);
   /// Adds the added tokens tokenizer_config.json's added_tokens_decoder lists that the
   /// tokenizer.json does not (Hugging Face's AutoTokenizer reads both files).
   void merge_config_added(const Value& config);
 
   // ── encode ──
   std::vector<int> encode(const std::string& text) const;
-  void process_segment(std::string seg, bool at_input_start, std::vector<int>& out) const;
+  void process_segment(const std::string& seg, bool at_input_start, std::vector<int>& out) const;
   void bpe_piece(const std::string& piece, std::vector<int>& out) const;
   int any_token_id(const std::string& tok) const {
     const auto it = vocab.find(tok);
     if (it != vocab.end()) return it->second;
-    for (const Added& a : added)
-      if (a.content == tok) return a.id;
-    return -1;
+    const auto ia = added_ids.find(tok);
+    return ia == added_ids.end() ? -1 : ia->second;
   }
-  const Added* added_at(const std::string& text, size_t pos) const;
+  const Added* added_at(const AddedIndex& index, const std::string& text, size_t pos) const;
+  /// `between(part, whether it begins the text)` for the text between added tokens.
+  template <typename F>
+  void split_added(const AddedIndex& index, const std::string& text, const F& between, std::vector<int>& out) const;
   std::string normalize(const std::string& s) const;
   std::vector<std::string> pretokenize(const std::string& s, bool at_input_start) const;
   void apply_pretok(const PreTok& p, const std::string& s, bool at_input_start,
@@ -654,12 +656,9 @@ void Tokenizer::Impl::load_json(const Value& root) {
   if (!vocabv || vocabv->type != Value::kObject) fail("model.vocab missing");
   int max_id = -1;
   vocab.reserve(vocabv->obj.size() * 2);
-  std::unordered_map<int, std::string> id_token;
-  id_token.reserve(vocabv->obj.size() * 2);
   for (const auto& kv : vocabv->obj) {
-    const int id = int(kv.second.number());
+    const int id = token_id(kv.second);
     vocab[kv.first] = id;
-    id_token[id] = kv.first;
     if (id > max_id) max_id = id;
   }
   byte_fallback = bool_field(*model, "byte_fallback");
@@ -684,55 +683,38 @@ void Tokenizer::Impl::load_json(const Value& root) {
       if (m.type == Value::kString) {
         const std::string& s = m.str;
         const size_t sp = s.find(' ');
-        if (sp == std::string::npos) continue;
+        if (sp == std::string::npos) fail("model.merges: \"" + s + "\"");
         a = s.substr(0, sp);
         b = s.substr(sp + 1);
       } else if (m.type == Value::kArray && m.arr.size() == 2) {
         a = m.arr[0].string();
         b = m.arr[1].string();
       } else {
-        continue;
+        fail("model.merges: a pair of tokens expected");
       }
       const auto ia = vocab.find(a), ib = vocab.find(b);
-      if (ia == vocab.end() || ib == vocab.end()) continue;
       const auto im = vocab.find(a + b);
-      if (im == vocab.end()) continue;
+      if (ia == vocab.end() || ib == vocab.end() || im == vocab.end())
+        fail("model.merges: \"" + a + " " + b + "\" is not in the vocabulary");
       const uint64_t key = (uint64_t(uint32_t(ia->second)) << 32) | uint32_t(ib->second);
-      // Hugging Face keeps the first occurrence of a pair.
-      merges.emplace(key, Merge{int(rank), im->second});
+      merges[key] = Merge{int(rank), im->second};
     }
   }
-  // added tokens
+  id_to_token.assign(size_t(max_id + 1), "");
+  is_special.assign(size_t(max_id + 1), 0);
+  for (const auto& kv : vocab) id_to_token[size_t(kv.second)] = kv.first;
+  // added tokens (indexed at the end: matching some of them takes the normalizer)
   const Value* addv = field(root, "added_tokens");
   if (addv && addv->type == Value::kArray) {
     added.reserve(addv->arr.size());
     for (const Value& a : addv->arr) {
-      if (a.type != Value::kObject) continue;
-      Added t;
       const Value* idv = field(a, "id");
-      const Value* cv = field(a, "content");
-      if (!idv || !cv || cv->type != Value::kString) continue;
-      t.id = int(idv->number());
-      t.content = cv->str;
-      t.special = bool_field(a, "special", false);
-      t.lstrip = bool_field(a, "lstrip", false);
-      t.rstrip = bool_field(a, "rstrip", false);
-      t.single_word = bool_field(a, "single_word", false);
-      added.push_back(std::move(t));
+      if (!idv) fail("an added token without an id in " + path);
+      added.push_back(read_added(a, token_id(*idv)));
+      added_ids.emplace(added.back().content, added.back().id);
     }
   }
-  for (const Added& a : added) {
-    if (a.id > max_id) max_id = a.id;
-  }
-  rebuild_added_index();
-  id_to_token.assign(size_t(max_id + 1), "");
-  is_special.assign(size_t(max_id + 1), 0);
-  for (const auto& kv : id_token) id_to_token[size_t(kv.first)] = kv.second;
-  for (const Added& a : added) {
-    if (a.id < 0 || a.id > max_id) continue;
-    id_to_token[size_t(a.id)] = a.content;
-    is_special[size_t(a.id)] = a.special ? 1 : 0;
-  }
+  name_added();
   const std::string unk_tok = str_field(*model, "unk_token");
   if (!unk_tok.empty()) unk_id = any_token_id(unk_tok);
   byte_token_id.assign(256, -1);
@@ -852,10 +834,13 @@ void Tokenizer::Impl::load_json(const Value& root) {
           const Value* stv = field(n, "start");
           const Value* spv = field(n, "stop");
           self.decoders.push_back({Decoder::kStrip, "",
-                                   str_field(n, "content"), stv ? int(stv->number()) : 0,
-                                   spv ? int(spv->number()) : 0});
+                                   str_field(n, "content"), stv ? stv->integer() : 0,
+                                   spv ? spv->integer() : 0});
         } else if (t == "Metaspace") {
-          Decoder d{Decoder::kMetaspace, "", str_field(n, "replacement", "\xE2\x96\x81"), 0, 0};
+          // (start: whether the marks of the first token are the ones encoding put there)
+          Decoder d{Decoder::kMetaspace, "", str_field(n, "replacement", "\xE2\x96\x81"),
+                    str_field(n, "prepend_scheme", "always") != "never", 0};
+          if (d.content.empty()) fail("decoder Metaspace: replacement missing");
           self.decoders.push_back(d);
         } else {
           fail("decoder " + t + " is not supported");
@@ -864,103 +849,81 @@ void Tokenizer::Impl::load_json(const Value& root) {
     };
     Walk::dec(*this, *dec);
   }
+  rebuild_added_index();
 }
 
 void Tokenizer::Impl::rebuild_added_index() {
-  added_by_first.clear();
-  for (const Added& a : added)
-    if (!a.content.empty()) added_by_first[static_cast<unsigned char>(a.content[0])].push_back(&a);
-  for (auto& kv : added_by_first) {
-    std::stable_sort(kv.second.begin(), kv.second.end(),
-                     [](const Added* x, const Added* y) { return x->content.size() > y->content.size(); });
+  added_raw.clear();
+  added_normalized.clear();
+  added_ids.clear();
+  for (Added& a : added) {
+    added_ids.emplace(a.content, a.id);
+    a.match = a.normalized ? normalize(a.content) : a.content;
+    if (!a.match.empty())
+      (a.normalized ? added_normalized : added_raw)[static_cast<unsigned char>(a.match[0])].push_back(&a);
   }
+  for (AddedIndex* index : {&added_raw, &added_normalized})
+    for (auto& kv : *index)
+      std::stable_sort(kv.second.begin(), kv.second.end(),
+                       [](const Added* x, const Added* y) { return x->match.size() > y->match.size(); });
+}
+
+Tokenizer::Impl::Added Tokenizer::Impl::read_added(const Value& v, int id) {
+  Added t;
+  t.id = id;
+  t.content = str_field(v, "content");
+  t.special = bool_field(v, "special", false);
+  t.lstrip = bool_field(v, "lstrip", false);
+  t.rstrip = bool_field(v, "rstrip", false);
+  if (bool_field(v, "single_word", false)) fail("added token \"" + t.content + "\": single_word is not supported");
+  t.normalized = bool_field(v, "normalized", !t.special);
+  return t;
 }
 
 void Tokenizer::Impl::merge_config_added(const Value& config) {
   const Value* dec = field(config, "added_tokens_decoder");
-  if (!dec) return;
+  if (!dec || dec->type != Value::kObject) return;
   std::vector<std::pair<int, const Value*>> entries;
-  if (dec->type == Value::kObject) {
-    for (const auto& kv : dec->obj) {
-      char* end = nullptr;
-      const long id = std::strtol(kv.first.c_str(), &end, 10);
-      if (end == kv.first.c_str() || *end != '\0' || id < 0) continue;
-      entries.emplace_back(int(id), &kv.second);
-    }
-  } else if (dec->type == Value::kArray) {
-    for (size_t k = 0; k < dec->arr.size(); ++k) {
-      const Value* idv = field(dec->arr[k], "id");
-      const int id = idv && idv->type == Value::kNumber ? int(idv->number()) : int(k);
-      entries.emplace_back(id, &dec->arr[k]);
-    }
-  } else {
-    return;
+  for (const auto& kv : dec->obj) {
+    char* end = nullptr;
+    const long id = std::strtol(kv.first.c_str(), &end, 10);
+    if (end == kv.first.c_str() || *end != '\0') continue;
+    if (id < 0 || id >= kMaxId) fail("tokenizer_config.json: token id " + kv.first);
+    entries.emplace_back(int(id), &kv.second);
   }
-  std::stable_sort(entries.begin(), entries.end(),
-                   [](const auto& a, const auto& b) { return a.first < b.first; });
+  std::stable_sort(entries.begin(), entries.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+  std::unordered_set<int> ids;
+  for (const Added& a : added) ids.insert(a.id);
   bool changed = false;
   for (const auto& e : entries) {
-    const Value& ev = *e.second;
-    if (ev.type != Value::kObject) continue;
-    const Value* cv = field(ev, "content");
-    if (!cv || cv->type != Value::kString || cv->str.empty()) continue;
-    const int id = e.first;
-    bool exists = false;
-    for (const Added& a : added)
-      if (a.id == id || a.content == cv->str) {
-        exists = true;
-        break;
-      }
-    if (exists) continue;
-    Added t;
-    t.id = id;
-    t.content = cv->str;
-    t.special = bool_field(ev, "special", false);
-    t.lstrip = bool_field(ev, "lstrip", false);
-    t.rstrip = bool_field(ev, "rstrip", false);
-    t.single_word = bool_field(ev, "single_word", false);
+    Added t = read_added(*e.second, e.first);
+    if (t.content.empty() || added_ids.count(t.content) || !ids.insert(t.id).second) continue;
+    added_ids.emplace(t.content, t.id);
     added.push_back(std::move(t));
     changed = true;
   }
   if (!changed) return;
-  int max_id = -1;
-  for (const Added& a : added) max_id = std::max(max_id, a.id);
-  if (int(id_to_token.size()) <= max_id) {
-    id_to_token.resize(size_t(max_id + 1));
-    is_special.resize(size_t(max_id + 1), 0);
-  }
-  for (const Added& a : added) {
-    if (a.id < 0 || a.id > max_id) continue;
-    id_to_token[size_t(a.id)] = a.content;
-    is_special[size_t(a.id)] = a.special ? 1 : 0;
-  }
+  name_added();
   rebuild_added_index();
 }
 
-const Tokenizer::Impl::Added* Tokenizer::Impl::added_at(const std::string& text, size_t pos) const {
-  const auto it = added_by_first.find(static_cast<unsigned char>(text[pos]));
-  if (it == added_by_first.end()) return nullptr;
-  for (const Added* a : it->second) {
-    if (pos + a->content.size() > text.size()) continue;
-    if (text.compare(pos, a->content.size(), a->content) != 0) continue;
-    if (a->single_word) {
-      bool ok = true;
-      if (pos > 0) {  // previous codepoint: walk back over UTF-8 continuation bytes
-        size_t p = pos - 1;
-        while (p > 0 && (static_cast<unsigned char>(text[p]) & 0xC0) == 0x80) --p;
-        size_t n = 0;
-        const uint32_t cp = decode_one(text, p, &n);
-        if (cls_letter(cp) || cls_number(cp)) ok = false;
-      }
-      const size_t end = pos + a->content.size();
-      if (ok && end < text.size()) {
-        size_t n = 0;
-        const uint32_t cp = decode_one(text, end, &n);
-        if (cls_letter(cp) || cls_number(cp)) ok = false;
-      }
-      if (!ok) continue;
+void Tokenizer::Impl::name_added() {
+  for (const Added& a : added) {
+    if (size_t(a.id) >= id_to_token.size()) {
+      id_to_token.resize(size_t(a.id) + 1);
+      is_special.resize(size_t(a.id) + 1, 0);
     }
-    return a;
+    id_to_token[size_t(a.id)] = a.content;
+    is_special[size_t(a.id)] = a.special ? 1 : 0;
+  }
+}
+
+const Tokenizer::Impl::Added* Tokenizer::Impl::added_at(const AddedIndex& index, const std::string& text,
+                                                       size_t pos) const {
+  const auto it = index.find(static_cast<unsigned char>(text[pos]));
+  if (it == index.end()) return nullptr;
+  for (const Added* a : it->second) {  // (the longest first)
+    if (text.compare(pos, a->match.size(), a->match) == 0) return a;
   }
   return nullptr;
 }
@@ -1029,9 +992,8 @@ void Tokenizer::Impl::apply_pretok(const PreTok& p, const std::string& s, bool a
         else r += c;
       }
       t.swap(r);
-      if (p.prepend_scheme == "always" ||
-          (p.prepend_scheme == "first" && at_input_start &&
-           (t.size() < p.replacement.size() || t.compare(0, p.replacement.size(), p.replacement) != 0))) {
+      if ((p.prepend_scheme == "always" || (p.prepend_scheme == "first" && at_input_start)) &&
+          t.compare(0, p.replacement.size(), p.replacement) != 0) {
         t = p.replacement + t;
       }
       out.push_back(std::move(t));
@@ -1052,7 +1014,6 @@ std::vector<std::string> Tokenizer::Impl::pretokenize(const std::string& s, bool
 
 void Tokenizer::Impl::bpe_piece(const std::string& piece, std::vector<int>& out) const {
   if (piece.empty()) return;
-  std::vector<int> ids;
   if (ignore_merges) {
     const auto it = vocab.find(piece);
     if (it != vocab.end()) {
@@ -1060,104 +1021,126 @@ void Tokenizer::Impl::bpe_piece(const std::string& piece, std::vector<int>& out)
       return;
     }
   }
+  // As Hugging Face's BPE: the characters' tokens, then the merges by rank, the leftmost first.
   struct Sym {
-    int id;
-    std::string s;
+    int id, prev, next;
+    bool gone;
   };
   std::vector<Sym> syms;
+  auto add = [&](int id) {
+    const int k = int(syms.size());
+    if (k) syms.back().next = k;
+    syms.push_back({id, k - 1, -1, false});
+  };
+  bool unknown = false;  // an unknown token to add before the next known one
   for (size_t i = 0; i < piece.size();) {
     size_t n = 0;
     decode_one(piece, i, &n);
-    std::string s = piece.substr(i, n);
+    const auto it = vocab.find(piece.substr(i, n));
+    const size_t at = i;
     i += n;
-    const auto it = vocab.find(s);
-    syms.push_back({it == vocab.end() ? -1 : it->second, std::move(s)});
-  }
-  while (syms.size() >= 2) {
-    int best_rank = INT_MAX, best_pos = -1, best_id = -1;
-    for (size_t i = 0; i + 1 < syms.size(); ++i) {
-      if (syms[i].id < 0 || syms[i + 1].id < 0) continue;
-      const uint64_t key = (uint64_t(uint32_t(syms[i].id)) << 32) | uint32_t(syms[i + 1].id);
-      const auto it = merges.find(key);
-      if (it == merges.end()) continue;
-      if (it->second.rank < best_rank) {
-        best_rank = it->second.rank;
-        best_pos = int(i);
-        best_id = it->second.id;
+    if (it != vocab.end()) {
+      if (unknown) add(unk_id);
+      unknown = false;
+      add(it->second);
+      continue;
+    }
+    if (byte_fallback) {
+      bool all = true;
+      for (size_t k = 0; k < n; ++k) all = all && byte_token_id[static_cast<unsigned char>(piece[at + k])] >= 0;
+      if (all) {
+        for (size_t k = 0; k < n; ++k) add(byte_token_id[static_cast<unsigned char>(piece[at + k])]);
+        continue;
       }
     }
-    if (best_pos < 0) break;
-    Sym m{best_id, id_to_token[size_t(best_id)]};
-    syms[size_t(best_pos)] = std::move(m);
-    syms.erase(syms.begin() + best_pos + 1);
+    if (unk_id < 0) continue;  // (no unknown token: the character is left out, as there)
+    if (unknown && !fuse_unk) add(unk_id);
+    unknown = true;
   }
-  for (const Sym& sym : syms) {
-    if (sym.id >= 0) {
-      ids.push_back(sym.id);
-    } else if (byte_fallback) {
-      for (const unsigned char b : sym.s) {
-        const int id = byte_token_id[size_t(b)];
-        if (id >= 0) ids.push_back(id);
-        else if (unk_id >= 0) ids.push_back(unk_id);
-        else fail("no token for byte 0x" + std::to_string(int(b)));
-      }
-    } else if (unk_id >= 0) {
-      ids.push_back(unk_id);
-    } else {
-      fail("no token for \"" + sym.s + "\" and no unk_token");
-    }
+  if (unknown) add(unk_id);
+
+  struct Cand {
+    int rank, pos, id;
+    bool operator<(const Cand& o) const { return rank != o.rank ? rank > o.rank : pos > o.pos; }
+  };
+  std::priority_queue<Cand> heap;
+  auto merge_of = [&](int k) -> const Merge* {
+    if (k < 0 || syms[size_t(k)].next < 0) return nullptr;
+    const Sym& a = syms[size_t(k)];
+    const auto it = merges.find((uint64_t(uint32_t(a.id)) << 32) | uint32_t(syms[size_t(a.next)].id));
+    return it == merges.end() ? nullptr : &it->second;
+  };
+  auto offer = [&](int k) {
+    if (const Merge* m = merge_of(k)) heap.push({m->rank, k, m->id});
+  };
+  for (int k = 0; k < int(syms.size()); ++k) offer(k);
+  while (!heap.empty()) {
+    const Cand c = heap.top();
+    heap.pop();
+    Sym& a = syms[size_t(c.pos)];
+    if (a.gone) continue;
+    const Merge* m = merge_of(c.pos);
+    if (!m || m->id != c.id) continue;  // a neighbour has merged since
+    Sym& b = syms[size_t(a.next)];
+    b.gone = true;
+    a.id = c.id;
+    a.next = b.next;
+    if (a.next >= 0) syms[size_t(a.next)].prev = c.pos;
+    offer(a.prev);
+    offer(c.pos);
   }
-  if (fuse_unk && unk_id >= 0) {
-    for (const int id : ids) {
-      if (id == unk_id && !out.empty() && out.back() == unk_id) continue;
-      out.push_back(id);
-    }
-  } else {
-    out.insert(out.end(), ids.begin(), ids.end());
-  }
+  for (const Sym& x : syms)
+    if (!x.gone) out.push_back(x.id);
 }
 
-void Tokenizer::Impl::process_segment(std::string seg, bool at_input_start, std::vector<int>& out) const {
+void Tokenizer::Impl::process_segment(const std::string& seg, bool at_input_start, std::vector<int>& out) const {
   if (seg.empty()) return;
-  seg = normalize(seg);
   const std::vector<std::string> pieces = pretokenize(seg, at_input_start);
   for (const std::string& piece : pieces) bpe_piece(piece, out);
 }
 
 std::vector<int> Tokenizer::Impl::encode(const std::string& text) const {
+  // As Hugging Face's: the added tokens that are matched in the text as written first; then,
+  // in what lies between them, normalized, the ones matched there.
   std::vector<int> out;
+  split_added(added_raw, text, [&](const std::string& part, bool first) {
+    const std::string seg = normalize(part);
+    split_added(added_normalized, seg, [&](const std::string& piece, bool f) {
+      process_segment(piece, first && f, out);
+    }, out);
+  }, out);
+  return out;
+}
+
+template <typename F>
+void Tokenizer::Impl::split_added(const AddedIndex& index, const std::string& text, const F& between,
+                                  std::vector<int>& out) const {
   const size_t n = text.size();
   size_t seg_start = 0, pos = 0;
   while (pos < n) {
-    const Added* a = added_at(text, pos);
+    const Added* a = added_at(index, text, pos);
     if (!a) {
       ++pos;
       continue;
     }
-    std::string seg = text.substr(seg_start, pos - seg_start);
-    if (a->lstrip) {
-      while (!seg.empty() && cls_space(utf8_cps(seg).back())) {
-        // trim one trailing whitespace codepoint
-        size_t p = seg.size() - 1;
-        while (p > 0 && (static_cast<unsigned char>(seg[p]) & 0xC0) == 0x80) --p;
-        seg.erase(p);
-      }
+    size_t end = pos;
+    while (a->lstrip && end > seg_start) {  // the white space before the token goes with it
+      size_t p = end - 1, len = 0;
+      while (p > seg_start && (static_cast<unsigned char>(text[p]) & 0xC0) == 0x80) --p;
+      if (!cls_space(decode_one(text, p, &len)) || p + len != end) break;
+      end = p;
     }
-    process_segment(seg, seg_start == 0, out);
+    if (end > seg_start) between(text.substr(seg_start, end - seg_start), seg_start == 0);
     out.push_back(a->id);
-    pos += a->content.size();
-    if (a->rstrip) {
-      while (pos < n) {
-        size_t len = 0;
-        const uint32_t cp = decode_one(text, pos, &len);
-        if (!cls_space(cp)) break;
-        pos += len;
-      }
+    pos += a->match.size();
+    seg_start = pos;  // (the next token may begin in the white space this one takes)
+    while (a->rstrip && seg_start < n) {
+      size_t len = 0;
+      if (!cls_space(decode_one(text, seg_start, &len))) break;
+      seg_start += len;
     }
-    seg_start = pos;
   }
-  if (seg_start < n) process_segment(text.substr(seg_start), seg_start == 0, out);
-  return out;
+  if (seg_start < n) between(seg_start ? text.substr(seg_start) : text, seg_start == 0);
 }
 
 std::string Tokenizer::Impl::decode_ids(const std::vector<int>& ids, bool skip_special) const {
@@ -1173,16 +1156,28 @@ std::string Tokenizer::Impl::decode_ids(const std::vector<int>& ids, bool skip_s
 
 std::string Tokenizer::Impl::run_decoders(const std::vector<std::string>& input) const {
   std::vector<std::string> toks = input;
+  if (decoders.empty()) {  // Hugging Face's way without a decoder
+    std::string out;
+    for (size_t i = 0; i < toks.size(); ++i) out += (i ? " " : "") + toks[i];
+    return out;
+  }
   for (const Decoder& d : decoders) {
     switch (d.kind) {
       case Decoder::kByteLevel: {
         std::string bytes;
         for (const std::string& t : toks)
+        {
+          const size_t before = bytes.size();
           for (const uint32_t cp : utf8_cps(t)) {
             const int b = unicode_to_byte(cp);
-            if (b >= 0) bytes += char(b);
-            else append_utf8(bytes, cp);
+            if (b < 0) {  // not a byte-level token (an added one): its text as it is
+              bytes.resize(before);
+              bytes += t;
+              break;
+            }
+            bytes += char(b);
           }
+        }
         toks.assign(1, lossy_utf8(bytes));
         break;
       }
@@ -1207,7 +1202,7 @@ std::string Tokenizer::Impl::run_decoders(const std::vector<std::string>& input)
         std::string bytes;
         bool pending = false;
         auto is_byte_tok = [](const std::string& t, int* value) {
-          if (t.size() != 6 || t[0] != '<' || t[1] != '0' || (t[2] != 'x' && t[2] != 'X') || t[5] != '>') return false;
+          if (t.size() != 6 || t[0] != '<' || t[1] != '0' || t[2] != 'x' || t[5] != '>') return false;
           auto hv = [](char c) -> int {
             if (c >= '0' && c <= '9') return c - '0';
             if (c >= 'a' && c <= 'f') return c - 'a' + 10;
@@ -1261,11 +1256,15 @@ std::string Tokenizer::Impl::run_decoders(const std::vector<std::string>& input)
           for (int i = 0; i < d.start; ++i) {
             if (t.size() >= d.content.size() && t.compare(0, d.content.size(), d.content) == 0)
               t.erase(0, d.content.size());
+            else
+              break;
           }
           for (int i = 0; i < d.stop; ++i) {
             if (t.size() >= d.content.size() &&
                 t.compare(t.size() - d.content.size(), d.content.size(), d.content) == 0)
               t.erase(t.size() - d.content.size());
+            else
+              break;
           }
         }
         break;
@@ -1278,7 +1277,7 @@ std::string Tokenizer::Impl::run_decoders(const std::vector<std::string>& input)
             const size_t k = t.find(d.content, p);
             if (k == std::string::npos) { o.append(t, p, std::string::npos); break; }
             o.append(t, p, k - p);
-            o += " ";
+            if (!d.start || &t != &toks.front()) o += " ";
             p = k + d.content.size();
           }
           t.swap(o);
@@ -1308,7 +1307,7 @@ Tokenizer Tokenizer::load(const std::string& path) {
   return Tokenizer(std::move(impl));
 }
 
-Tokenizer Tokenizer::load_model(const std::string& model_dir) {
+Tokenizer Tokenizer::loadModel(const std::string& model_dir) {
   const std::string manifest_path = model_dir + "/model.json";
   const std::string text = read_file(manifest_path);
   const Value root = json::parse(text);
@@ -1330,8 +1329,8 @@ std::string Tokenizer::decode(const std::vector<int>& ids, bool skip_special_tok
   return p_->decode_ids(ids, skip_special_tokens);
 }
 int Tokenizer::size() const { return int(p_->id_to_token.size()); }
-int Tokenizer::token_to_id(const std::string& token) const { return p_->any_token_id(token); }
-std::string Tokenizer::id_to_token(int id) const {
+int Tokenizer::tokenToId(const std::string& token) const { return p_->any_token_id(token); }
+std::string Tokenizer::idToToken(int id) const {
   if (id < 0 || size_t(id) >= p_->id_to_token.size()) return "";
   return p_->id_to_token[size_t(id)];
 }
