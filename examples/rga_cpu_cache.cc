@@ -255,7 +255,9 @@ int filledBefore(int rounds, const char* model) {
 /// `filled` for an input of any type: its bytes as an RGBA picture, which RGA copies as they are. librknnrt
 /// reads a float input with the CPU, so what the CPU has cached must go.
 int anyInput(int rounds, const char* model) {
-  Count c{"setInput, then RGA"}, d{"run, then RGA"};
+  Count c{"setInput, then RGA"}, d{"run, then RGA"}, f{"failed run, then RGA"};
+  // (tests/test_letterbox.py puts a library in front of librknnrt whose rknn_run() fails while RKNN_RUN_FAILS is set)
+  const int kinds = std::getenv("RKNN_RUN_CAN_FAIL") != nullptr ? 3 : 2;
   rcdl::Engine engine(model), ref(model);
   const std::size_t bytes = engine.inputBytes(0);
   int w = 0, h = 0;
@@ -307,9 +309,31 @@ int anyInput(int rounds, const char* model) {
     src.syncStart(true, true);
     std::memcpy(src.view().data, now.data(), src.bytes());
     src.syncEnd(true, true);
+    if (r % kinds == 2) {  // a new context, whose fd nobody has asked for before the run fails
+      const std::unique_ptr<rcdl::Engine> e = engine.dup();
+      others(*e);
+      e->setInput(0, old.data(), old.size());
+      ::setenv("RKNN_RUN_FAILS", "1", 1);
+      bool failed = false;
+      try {
+        e->infer();
+      } catch (const std::exception&) {
+        failed = true;
+      }
+      ::unsetenv("RKNN_RUN_FAILS");
+      if (!failed) return std::printf("the run did not fail\n"), 1;
+      ImageView dev = in;
+      dev.fd = e->inputFd(0);
+      rcdl::cvtColor(dev, src.deviceView(), PreprocBackend::Rga);
+      e->infer();
+      ref.setInput(0, now.data(), now.size());
+      ref.infer();
+      f.add(results(*e), results(ref));
+      continue;
+    }
     engine.setInput(0, old.data(), old.size());
     std::vector<std::uint8_t> before;
-    if (r % 2) {
+    if (r % kinds) {
       engine.infer();
       before = results(engine);
       const auto* p = static_cast<const std::uint8_t*>(engine.inputData(0));
@@ -320,12 +344,12 @@ int anyInput(int rounds, const char* model) {
     ref.setInput(0, now.data(), now.size());
     ref.infer();
     const std::vector<std::uint8_t> want = results(ref);
-    same += r % 2 && before == want;
-    (r % 2 ? d : c).add(results(engine), want);
+    same += r % kinds && before == want;
+    (r % kinds ? d : c).add(results(engine), want);
   }
   (void)sink;
   if (same == d.rounds) return std::printf("the result does not depend on the input\n"), 1;
-  return c.print() + d.print();
+  return c.print() + d.print() + (kinds > 2 ? f.print() : 0);
 }
 
 /// The first picture RGA writes into a new context's input: the driver zeroes new memory through the

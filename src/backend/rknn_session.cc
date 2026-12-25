@@ -225,17 +225,18 @@ struct RknnSession::Impl {
   /// the CPU to convert it, which must not find an older picture in its cache. Written out first, for
   /// what the CPU wrote through inputData(). That is right only while no line is left from before the
   /// hardware wrote, but no worse than without it: librknnrt writes the input out at the start of a
-  /// run anyway. Not for uint8 inputs, which it leaves to the NPU: 8 models on an RK3576 (one with its
+  /// run anyway. Not for uint8 pictures, which it leaves to the NPU: 8 models on an RK3576 (one with its
   /// first operator on the CPU) and 7 on an RK3588S were right in every run without this, with the old
-  /// picture still in the cache; and it would cost YOLOv8n about 0.05 ms of
+  /// picture still in the cache. All of them were pictures, so others are synchronised; and it would cost YOLOv8n about 0.05 ms of
   /// CPU time a picture and 0.3 to 0.4 % of its throughput.
   void syncInputs() {
     for (Input& in : inputs) {
-      if (in.out && in.attr.type != RKNN_TENSOR_UINT8) {
-        RCDL_CHECK(rkdl::rknn_mem_sync(ctx, in.now, RKNN_MEMORY_SYNC_TO_DEVICE));
-        RCDL_CHECK(rkdl::rknn_mem_sync(ctx, in.now, RKNN_MEMORY_SYNC_FROM_DEVICE));
-      }
-      in.dirty = false;  // (librknnrt writes out the others)
+      const rknn_tensor_attr& a = in.attr;
+      const bool picture = a.type == RKNN_TENSOR_UINT8 && a.fmt == RKNN_TENSOR_NHWC && a.n_dims == 4 &&
+                           (a.dims[3] == 1 || a.dims[3] == 3 || a.dims[3] == 4);
+      if (!in.out || picture) continue;
+      RCDL_CHECK(rkdl::rknn_mem_sync(ctx, in.now, RKNN_MEMORY_SYNC_TO_DEVICE));
+      RCDL_CHECK(rkdl::rknn_mem_sync(ctx, in.now, RKNN_MEMORY_SYNC_FROM_DEVICE));
     }
   }
 
@@ -414,19 +415,24 @@ bool RknnSession::swapInput(int i, EngineTensor& t) {
 void RknnSession::inputWritten(int i) {
   Impl::Input& in = impl_->inputs.at(static_cast<std::size_t>(i));
   in.dirty = true;
-  if (in.out) impl_->writeOut(in);
+  if (!in.out) return;
+  const std::lock_guard<Turn> alone(impl_->held->turn);  // (not while it is copied)
+  impl_->writeOut(in);
 }
 
 void RknnSession::inputHandedOut(int i) {
   Impl::Input& in = impl_->inputs.at(static_cast<std::size_t>(i));
   in.out = true;
-  if (in.dirty) impl_->writeOut(in);
+  if (!in.dirty) return;
+  const std::lock_guard<Turn> alone(impl_->held->turn);  // (not while it is copied)
+  impl_->writeOut(in);
 }
 
 void RknnSession::run() {
   const std::lock_guard<Turn> alone(impl_->held->turn);
   impl_->syncInputs();
   RCDL_CHECK(rkdl::rknn_run(impl_->ctx, nullptr));
+  for (Impl::Input& in : impl_->inputs) in.dirty = false;  // (librknnrt has written them out)
   impl_->syncOutputs();
 }
 

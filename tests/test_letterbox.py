@@ -25,6 +25,7 @@ compiled module, and the RGA ones skip when the board has no RGA.
 
 import os
 import pathlib
+import shutil
 import subprocess
 import sys
 
@@ -312,6 +313,45 @@ def test_a_model_reads_what_rga_wrote_last(rga, name):
     p = subprocess.run([str(exe), "input", "100", str(model)], capture_output=True, text=True, timeout=300)
     print("\n" + p.stdout)
     assert p.returncode == 0, p.stdout + p.stderr
+
+
+_FAILING_RUN = """
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <stdint.h>
+#include <stdlib.h>
+int rknn_run(uint64_t ctx, void* extend) {
+  static int (*real)(uint64_t, void*);
+  if (!real) real = (int (*)(uint64_t, void*))dlsym(RTLD_NEXT, "rknn_run");
+  if (!real) {  /* (loaded by dlopen: the library behind this one) */
+    void* h = dlopen(getenv("RKNN_BEHIND"), RTLD_NOW);
+    if (h) real = (int (*)(uint64_t, void*))dlsym(h, "rknn_run");
+  }
+  return !real || getenv("RKNN_RUN_FAILS") ? -1 : real(ctx, extend);
+}
+"""
+
+
+def test_what_rga_writes_after_a_failed_run(rga, tmp_path):
+    """The CPU fills an input, the run fails before anything reaches the NPU, and RGA writes the next
+    picture: the CPU's must not come down over it. The run fails in a library of our own in front of
+    librknnrt; nothing is submitted."""
+    exe = pathlib.Path(__file__).resolve().parent.parent / "build" / "rga_cpu_cache"
+    cc = shutil.which("cc") or shutil.which("gcc")
+    if not exe.exists() or cc is None:
+        pytest.skip("needs build/rga_cpu_cache and a C compiler")
+    model = bm.require_model(f"yolov8n_{'rk3576' if rga.npu_core_count() == 2 else 'rk3588'}.rknn")
+    behind = os.environ.get("RCDL_RKNNRT") or "librknnrt.so"
+    (tmp_path / "f.c").write_text(_FAILING_RUN)
+    shim = tmp_path / "librknnrt_fails.so"
+    link = subprocess.run([cc, "-shared", "-fPIC", "-o", str(shim), str(tmp_path / "f.c"), "-Wl,--no-as-needed",
+                           behind if "/" in behind else "-lrknnrt", "-ldl"], capture_output=True, text=True)
+    if link.returncode != 0:
+        pytest.skip("cannot link against librknnrt: " + link.stderr[-300:])
+    p = subprocess.run([str(exe), "input", "60", str(model)], capture_output=True, text=True, timeout=300,
+                       env=dict(os.environ, RCDL_RKNNRT=str(shim), RKNN_BEHIND=behind, RKNN_RUN_CAN_FAIL="1"))
+    print("\n" + p.stdout)
+    assert p.returncode == 0 and "failed run, then RGA   20 rounds" in p.stdout, p.stdout + p.stderr
 
 
 def test_an_rga_that_fails_is_reported_or_replaced(rga):
