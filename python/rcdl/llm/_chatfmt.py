@@ -46,6 +46,7 @@ from typing import Optional
 IM_START, IM_END = "<|im_start|>", "<|im_end|>"
 THINK_OPEN, THINK_CLOSE = "<think>", "</think>"
 TOOL_OPEN, TOOL_CLOSE = "<tool_call>", "</tool_call>"
+MINICPM_OPEN = "<function name="
 DIALECTS = ("qwen2.5", "qwen3", "qwen3-instruct", "qwen3.5", "lfm3", "paddleocr_vl", "minicpm",
             "nanbeige", "spark")
 LFM_BOS = "<|startoftext|>"
@@ -897,12 +898,13 @@ class ReplyStream:
                 return out
             if self._mode == "content":
                 if self.tools and self.fmt.tool_format:
-                    k = self._buf.find(TOOL_OPEN)
+                    opens = MINICPM_OPEN if self.fmt.tool_format == "minicpm" else TOOL_OPEN
+                    k = self._buf.find(opens)
                     if k >= 0:
                         self._emit(out, "content", self._buf[:k].rstrip())
                         self._tool, self._buf, self._mode = self._buf[k:], "", "tool"
                         continue
-                    keep = _keep(self._buf, TOOL_OPEN, None)
+                    keep = _keep(self._buf, opens, None)
                 else:
                     keep = 0
                 self._emit(out, "content", self._buf[:len(self._buf) - keep])
@@ -923,8 +925,8 @@ class ReplyStream:
         elif self._mode == "content":
             self._emit(out, "content", self._buf)
         elif self._mode == "tool":
-            calls, rest = (_parse_hermes if self.fmt.tool_format == "hermes" else _parse_xml)(
-                self._tool + self._buf, self.tools)
+            parse = {"hermes": _parse_hermes, "minicpm": _parse_minicpm, "spark": _parse_spark}
+            calls, rest = parse.get(self.fmt.tool_format, _parse_xml)(self._tool + self._buf, self.tools)
             if calls:
                 self.tool_calls = calls
                 if rest.strip():                # text the model wrote around its calls
@@ -1021,4 +1023,42 @@ def _parse_xml(text: str, tools: list) -> tuple[list, str]:
         args = {m.group(1).strip(): _typed(m.group(2), types.get(m.group(1).strip()))
                 for m in _XML_PARAM_RE.finditer(b.group(2))}
         calls.append(_call(name, args))
+    return calls, rest
+
+
+_CDATA = r"<!\[CDATA\[.*?\]\]>"
+_MINICPM_CALL_RE = re.compile(
+    rf'<function name="([^"\n]+)">((?:{_CDATA}|(?!</function>|<!\[CDATA\[).)*)</function>', re.S)
+_MINICPM_PARAM_RE = re.compile(rf'<param name="([^"\n]+)">({_CDATA}|.*?)</param>', re.S)
+_SPARK_CALL_RE = re.compile(r"<tool_call>\s*([^<>\s]+)\s*((?:<arg_key>.*?</arg_key>\s*<arg_value>.*?</arg_value>\s*)*)"
+                            r"</tool_call>", re.S)
+_SPARK_ARG_RE = re.compile(r"<arg_key>(.*?)</arg_key>\s*<arg_value>(.*?)</arg_value>", re.S)
+
+
+def _parse_minicpm(text: str, tools: list) -> tuple[list, str]:
+    """MiniCPM5's <function name="n"><param name="k">v</param>…</function>; a value may be CDATA."""
+    rest = _MINICPM_CALL_RE.sub("", text)
+    if MINICPM_OPEN in rest:                  # an unclosed call: cut off in it
+        return [], text
+    calls = []
+    for b in _MINICPM_CALL_RE.finditer(text):
+        types = _param_types(tools, b.group(1))
+        args = {}
+        for m in _MINICPM_PARAM_RE.finditer(b.group(2)):
+            v = m.group(2)
+            v = v[len("<![CDATA["):-len("]]>")] if v.startswith("<![CDATA[") else v
+            args[m.group(1)] = _typed(v, types.get(m.group(1)))
+        calls.append(_call(b.group(1), args))
+    return calls, rest
+
+
+def _parse_spark(text: str, tools: list) -> tuple[list, str]:
+    """Spark's <tool_call>n<arg_key>k</arg_key><arg_value>v</arg_value>…</tool_call>."""
+    rest = _SPARK_CALL_RE.sub("", text)
+    if TOOL_OPEN in rest:
+        return [], text
+    calls = []
+    for b in _SPARK_CALL_RE.finditer(text):
+        types = _param_types(tools, b.group(1))
+        calls.append(_call(b.group(1), {k: _typed(v, types.get(k)) for k, v in _SPARK_ARG_RE.findall(b.group(2))}))
     return calls, rest
