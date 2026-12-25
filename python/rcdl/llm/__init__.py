@@ -34,6 +34,7 @@ import numpy as np
 
 from . import _chatfmt
 from ._grammar import gbnf_literal, json_grammar, json_object_grammar
+from ._tokenizer import load_tokenizer
 
 __all__ = ["load", "Model", "json_grammar", "json_object_grammar", "gbnf_literal"]
 
@@ -41,14 +42,6 @@ __all__ = ["load", "Model", "json_grammar", "json_object_grammar", "gbnf_literal
 def _native():
     import rcdl_py
     return rcdl_py
-
-
-def _tokenizer(path: str):
-    """A tokenizer.json, as an object with encode, decode, get_vocab, id_to_token and token_to_id:
-    tokenizers 0.x's Tokenizer itself; from 1.0 on, its compiled form, where 1.0 moved them."""
-    from tokenizers import Tokenizer
-    tok = Tokenizer.from_file(path)
-    return tok if hasattr(tok, "encode") else tok.compile()
 
 
 def _added_tokens(tok) -> dict:
@@ -152,7 +145,7 @@ class Model:
                     except ImportError as e:
                         raise ImportError("rcdl.llm needs the `tokenizers` package for text: "
                                           "conda install -c conda-forge tokenizers (or pip install tokenizers)") from e
-                    self._tok = _tokenizer(self._tok_file)
+                    self._tok = load_tokenizer(self._tok_file)
         return self._tok
 
     def encode(self, text: str) -> list[int]:

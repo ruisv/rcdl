@@ -18,6 +18,7 @@ Pure logic: runs anywhere with a C++17 compiler and the `tokenizers` package.
 """
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import random
@@ -42,6 +43,13 @@ def driver(tmp_path_factory):
 # tokenizers 1.0 refuses some of the files made up here and reads overlapping added tokens that take the space
 # beside them in another way; on the converted models' own tokenizer files it agrees with 0.22 and with ours.
 made_up = pytest.mark.skipif(hasattr(_tk.Tokenizer, "compile"), reason="made-up files are compared with tokenizers 0.x")
+
+
+def _load_module(name):  # (by file: `import rcdl` needs the compiled extension)
+    spec = importlib.util.spec_from_file_location(name, ROOT / "python" / "rcdl" / "llm" / f"{name}.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
 
 
 def _tokenizer(path):
@@ -245,6 +253,14 @@ def test_load_model_adds_tokenizer_config_added_tokens(driver, tmp_path):
     raw = subprocess.run([str(driver), str(path)], input="E " + text.encode().hex() + "\n", text=True,
                          capture_output=True)
     assert think_id not in [int(x) for x in raw.stdout.strip().split(",") if x]
+    # rcdl.llm in Python reads the same tokens
+    ours = _load_module("_tokenizer").load_tokenizer(str(path))
+    assert ours.encode(text, add_special_tokens=False).ids == [int(x) for x in proc.stdout.strip().split(",") if x]
+    listed = json.loads((tmp_path / "tokenizer_config.json").read_text())
+    listed["added_tokens_decoder"] = {"99999": listed["added_tokens_decoder"].pop(str(think_id))}
+    (tmp_path / "tokenizer_config.json").write_text(json.dumps(listed))
+    with pytest.raises(ValueError, match="tokenizer_config.json says 99999"):  # (the library would give it another id)
+        _load_module("_tokenizer").load_tokenizer(str(path))
 
 
 SPARK = ("[!\"#$%&'()*+,\\-./:;<=>?@\\[\\\\\\]^_`{|}~][A-Za-z]+|[^\r\n\\p{L}\\p{P}\\p{S}]?[\\p{L}\\p{M}]+|"
