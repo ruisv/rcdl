@@ -1085,7 +1085,7 @@ def main(argv=None):
             # A tensor unrolled per batch element ("t#b<k>") has t's range.
             import re
             for t in list(g.shape):
-                src = re.sub(r"#b\d+$", "", t)
+                src = re.sub(r"#b\d+(:\d+)?$", "", t)
                 if src != t:
                     if src in amax:
                         amax.setdefault(t, amax[src])

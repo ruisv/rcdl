@@ -11,6 +11,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Fixed
 
 - `scripts/fetch_models.sh FILE` often refused a file that is in its list with `not in the registry`. Without arguments, or with a directory such as `qwen3.5`, it worked.
+- **When you compile an `.rnpu` as fp16 yourself, a model with a batch of more than one could give wrong results, without a warning.** In a model with very large values (above 32768), such as the attention scores of a vision transformer, the compiler lost the range of these tensors when it split the batch into single images, and put operators on the NPU that have to stay on the CPU. The split tensors now keep the range. Models with a batch of 1 are not affected, and the published models need no new download. Update `scripts/rnpu` in the repository and compile again. Thanks to @SuperSivan ([#14](https://github.com/ruisv/rcdl/pull/14)).
 
 ## [0.13.0] - 2026-12-25
 

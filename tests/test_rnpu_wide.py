@@ -2,6 +2,8 @@
 """rnpu's split of a wide MatMul (ir.split_wide_linear): the rewritten graph computes the same
 numbers, the bias goes into the last group, and what does not qualify stays as it is. Runs on
 onnxruntime, so it needs onnx (the compile env), not the board."""
+import contextlib
+import io
 import os
 import sys
 
@@ -14,6 +16,7 @@ pytest.importorskip("onnxruntime")
 from onnx import TensorProto as T, helper as h, numpy_helper as nh  # noqa: E402
 
 from rnpu import ir  # noqa: E402
+import rnpu.__main__ as compiler  # noqa: E402
 
 
 def _model(path, K, D, M, bias=True, const_first=False, output_is_matmul=False, extra_reader=False):
@@ -132,3 +135,32 @@ def test_a_large_tensor_that_feeds_no_softmax_stays_big(tmp_path):
     g.nodes = [n for n in g.nodes if n.op != "Softmax"]
     vals = {"s": ir.Stat.of(np.array([-50000.0, 1.0], np.float32))}
     assert ir.large_negative_scores(g, vals, {"s"}) == set()
+
+@pytest.mark.parametrize("B", [1, 2, 3, 4])
+def test_each_unrolled_element_inherits_the_tensors_range(tmp_path, B):
+    """A batch of 2 through a vision transformer fused its first attention
+    layer (scores up to 65000) into the NPU, and cosine fell to 0.32: the
+    tensors unrolled per element ("s#b0:0") did not inherit s's amax and
+    big entry, so the ranges past 32768 were not kept off the planner. With
+    the range propagated each element's scores stay on the CPU."""
+    rng = np.random.default_rng(0)
+    nodes = [h.make_node("Transpose", ["k"], ["kt"], perm=[0, 1, 3, 2]),
+             h.make_node("MatMul", ["q", "kt"], ["s"]),
+             h.make_node("Softmax", ["s"], ["p"], axis=-1),
+             h.make_node("MatMul", ["p", "v"], ["y"])]
+    shapes = [[B, 2, 4, 8]] * 3
+    m = h.make_model(h.make_graph(nodes, "g",
+                                  [h.make_tensor_value_info(n, T.FLOAT, sh) for n, sh in zip(("q", "k", "v"), shapes)],
+                                  [h.make_tensor_value_info("y", T.FLOAT, shapes[0])]),
+                     opset_imports=[h.make_opsetid("", 13)])
+    m.ir_version = 8
+    f, r, s = tmp_path / "m.onnx", tmp_path / "m.rnpu", tmp_path / "s.npz"
+    onnx.save(m, str(f))
+    np.savez(s, **{f"in{k}": (rng.standard_normal(sh) * (500.0 if k < 2 else 1.0)).astype(np.float32)
+                   for k, sh in enumerate(shapes)})
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+        compiler.main([str(f), str(r), "--precision", "fp16", "--plain-inputs", "--input-type", "f32",
+                       "--sample", str(s)])
+    summary = out.getvalue().strip().splitlines()[-1]
+    assert f"Softmax:{B}" in summary and f"MatMul:{B}" in summary, summary

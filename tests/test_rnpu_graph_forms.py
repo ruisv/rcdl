@@ -181,6 +181,26 @@ def test_an_image_whose_rows_are_not_16_byte_cells(tmp_path):
     assert _cos(got[0], _ort(m, [x.transpose(0, 3, 1, 2)])[0]) > 0.99
 
 
+@board
+@pytest.mark.parametrize("B", [2, 3, 4])
+def test_an_unrolled_batch_keeps_wide_attention_scores_off_the_npu(tmp_path, B):
+    """The tensors unrolled per element ("s#b0:0") did not inherit the
+    pre-unroll big set: a batch=2 vision transformer fused its first
+    attention layer (scores near 65000) into the NPU, and cosine fell to
+    0.32 while batch=1 was accurate."""
+    rng = np.random.default_rng(7)
+    nodes = [h.make_node("Transpose", ["k"], ["kt"], perm=[0, 1, 3, 2]),
+             h.make_node("MatMul", ["q", "kt"], ["s"]),
+             h.make_node("Softmax", ["s"], ["p"], axis=-1),
+             h.make_node("MatMul", ["p", "v"], ["y"])]
+    shapes = [[B, 2, 4, 8]] * 3
+    m = _model(nodes, [h.make_tensor_value_info(n, T.FLOAT, sh) for n, sh in zip(("q", "k", "v"), shapes)],
+               [h.make_tensor_value_info("y", T.FLOAT, shapes[0])])
+    feeds = [rng.standard_normal(sh).astype(np.float32) * s for sh, s in zip(shapes, (500.0, 500.0, 1.0))]
+    got, _ = _compile_run(m, tmp_path, feeds, ["--precision", "fp16", "--plain-inputs", "--input-type", "f32"])
+    assert _cos(got[0], _ort(m, feeds)[0]) > 0.999
+
+
 def test_splitting_a_batch_takes_each_element_of_a_constant():
     """Zipformer's frame counter [1..6] of shape [6, 1] added per element of
     a batch of 6: every element got the counter's first value."""

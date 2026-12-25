@@ -9,6 +9,7 @@ RCDL 的所有重要变更都记录在这里。格式遵循 [Keep a Changelog](h
 ### 修复
 
 - `scripts/fetch_models.sh 文件名` 时常误报 `not in the registry`，不下载清单里明明有的文件。不带参数或写目录名（例如 `qwen3.5`）时没有这个问题。
+- **自己编译 `.rnpu`（fp16）时，batch 大于 1 的模型可能算错，而且没有提示。** 模型里有很大的数值（超过 32768）时，例如视觉 Transformer 的注意力分数，编译器在把 batch 拆成单张后忘了这些张量的数值范围，于是把本该留在 CPU 上的算子放到了 NPU 上。现在拆开后的张量保留原来的范围。batch 为 1 的模型不受影响；已发布的模型不用重新下载。更新仓库里的 `scripts/rnpu` 后重新编译即可。感谢 @SuperSivan（[#14](https://github.com/ruisv/rcdl/pull/14)）。
 
 ## [0.13.0] - 2026-12-25
 
