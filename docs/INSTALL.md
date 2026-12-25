@@ -163,7 +163,15 @@ python -c "import rcdl; print(rcdl.__version__)"
 
 With `ffmpeg-rcdl` installed, `conda update rcdl` can end without an error and stay on
 the old version, because `ffmpeg-rcdl` needs the `librcdl` of its own version. The
-command above moves them together. Whether a C++ program has to be recompiled after an
+command above moves them together. If `ffmpeg-rcdl` was installed with an exact version
+(`ffmpeg-rcdl=0.12.1`, for example), conda says
+`package ffmpeg-rcdl-0.12.1-... requires librcdl ...` and changes nothing. Name both then:
+
+```bash
+conda install -c https://mirrors.ruis.ai/conda -c conda-forge "rcdl>=0.13.0" "ffmpeg-rcdl>=0.13.0"
+```
+
+Whether a C++ program has to be recompiled after an
 update is in the [changelog](../CHANGELOG.en.md).
 
 ### Using the C++ library

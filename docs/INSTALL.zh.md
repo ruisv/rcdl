@@ -151,7 +151,15 @@ python -c "import rcdl; print(rcdl.__version__)"
 ```
 
 装了 `ffmpeg-rcdl` 时，`conda update rcdl` 可能不报错，却停在旧版本：`ffmpeg-rcdl` 要求同一版本的 `librcdl`。
-上面的命令会把它们一起升级。C++ 程序在升级后要不要重新编译，看 [CHANGELOG](../CHANGELOG.md)。
+上面的命令会把它们一起升级。
+如果当初安装时写了确切的版本（例如 `ffmpeg-rcdl=0.12.1`），conda 会报
+`package ffmpeg-rcdl-0.12.1-... requires librcdl ...`，什么也不改。这时把两个包都写上：
+
+```bash
+conda install -c https://mirrors.ruis.ai/conda -c conda-forge "rcdl>=0.13.0" "ffmpeg-rcdl>=0.13.0"
+```
+
+C++ 程序在升级后要不要重新编译，看 [CHANGELOG](../CHANGELOG.md)。
 
 <a id="using-the-c-library"></a>
 ### 使用 C++ 库
