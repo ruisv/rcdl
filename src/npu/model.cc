@@ -209,7 +209,7 @@ struct Model::Impl {
     bool whole_rows = false;            // ... in rows ([H W][C], else [C][H W])
     int int8_npu = -1;                  // a NpuToCpu step of a whole int8 tensor, one step for all channels
     const mpack::Value* node = nullptr;  // a CPU step's node (while the model loads, null after)
-    int to_npu = -1;                     // (project patch) a CpuToNpu step's NPU tensor
+    int to_npu = -1;                     // the NPU tensor of a CpuToNpu step that writes all of it
     std::unique_ptr<Program> prog;
     double us = 0;
     double dyn_us = 0;  // of `us`: repacking the run-time weights on the CPU
@@ -220,7 +220,7 @@ struct Model::Impl {
   size_t arena_bytes = 0;
   double run_us = 0, npu_us = 0;
   uint64_t runs = 0;  // how many the rings hold (past kProfileRuns they wrap)
-  bool raw_in = false, raw_out = false;  // (project patch) skip I/O conversions
+  bool raw_in = false, raw_out = false;  // setRawIO()
 
   explicit Impl(const Device& d) : dev(d) {}
 
@@ -2061,7 +2061,7 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
         }
       else if (op == "CpuToNpu") {
         s.kernel = p.cpuToNpu(in.at(0), int(nv["out"][0].asInt()), nv.getInt("rows", 0) != 0, long(nv.getInt("at", -1)));
-        s.to_npu = int(nv["out"][0].asInt());  // (project patch)
+        if (nv.getInt("at", -1) < 0) s.to_npu = int(nv["out"][0].asInt());
       } else if (op == "NpuPool")
         s.kernel = p.npuPoolOnCpu(int(nv["in"][0].asInt()), int(nv["out"][0].asInt()), int(nv["k"].asInt()), int(nv["stride"].asInt()),
                                   int(nv["pads"].ints()[0]), int(nv["pads"].ints()[2]));
@@ -2242,11 +2242,11 @@ void Model::run() {
         p.buf(s.to_npu)->syncToDevice(p.offsetBytes(s.to_npu), p.plainBytes(s.to_npu));
   const bool raw_out = p.raw_out;
   for (Impl::Step& s : p.steps) {
-    if (raw_in && s.to_npu >= 0 && !s.in.empty() && is_input_cpu(s.in[0])) {  // (project patch) input written raw
+    if (raw_in && s.to_npu >= 0 && !s.in.empty() && is_input_cpu(s.in[0])) {  // (written in place)
       s.us = 0;
       continue;
     }
-    if (raw_out && (s.what.rfind("NpuToCpu", 0) == 0) && !s.out.empty()) {  // (project patch) leave outputs on the NPU
+    if (raw_out && (s.what.rfind("NpuToCpu", 0) == 0) && !s.out.empty()) {  // (read in place)
       bool is_out = false;
       for (int o : p.outs)
         if (&p.cpu[size_t(o)] == s.out[0]) {
@@ -2378,6 +2378,30 @@ std::vector<float> Model::output(int i) const {
 }
 
 void Model::setRawIO(bool rawIn, bool rawOut) {
+  const Impl& p = *p_;
+  // Left out are the conversions between an input or output and its one NPU tensor: with any
+  // other reader or writer of it the run would go on with old values.
+  auto uses = [](const std::vector<cpu::Tensor*>& v, const cpu::Tensor* t) {
+    return std::find(v.begin(), v.end(), t) != v.end();
+  };
+  auto plain = [&p](int t) { return p.npu[size_t(t)].f16 || p.npu[size_t(t)].q.zero_point == 128; };
+  if (rawIn)
+    for (const Impl::In& in : p.ins) {
+      if (p.npu[size_t(in.tensor)].raw) continue;  // (already the NPU's own, inputPointer())
+      int whole = 0, others = 0;
+      for (const Impl::Step& s : p.steps)
+        if (uses(s.in, &p.cpu[size_t(in.tensor)])) ++(s.to_npu >= 0 && plain(s.to_npu) ? whole : others);
+      if (whole != 1 || others) fail("setRawIO: an input is not read by the NPU alone, as one tensor");
+    }
+  if (rawOut)
+    for (const int o : p.outs) {
+      int whole = 0, others = 0;
+      for (const Impl::Step& s : p.steps) {
+        if (uses(s.out, &p.cpu[size_t(o)])) ++(s.whole_npu >= 0 && plain(s.whole_npu) ? whole : others);
+        if (uses(s.in, &p.cpu[size_t(o)])) ++others;
+      }
+      if (whole != 1 || others) fail("setRawIO: an output is not one tensor of the NPU's");
+    }
   p_->raw_in = rawIn;
   p_->raw_out = rawOut;
 }
@@ -2385,16 +2409,10 @@ void Model::setRawIO(bool rawIn, bool rawOut) {
 bool Model::rawOutput(int i, RawOutput* out) const {
   const Impl& p = *p_;
   const int t = p.outs.at(size_t(i));
-  // The output may be a CPU tensor fed by an NpuToCpu step (its NPU source is
-  // another tensor), or itself an NPU tensor.
   int src = -1;
   for (const Impl::Step& s : p.steps)
-    if (s.what.rfind("NpuToCpu", 0) == 0 && !s.out.empty() && s.out[0] == &p.cpu[size_t(t)]) {
-      src = s.whole_npu >= 0 ? s.whole_npu : s.from_npu;
-      break;
-    }
-  if (src < 0 && p.npu[size_t(t)].on) src = t;
-  if (src < 0) return false;
+    if (s.whole_npu >= 0 && !s.out.empty() && s.out[0] == &p.cpu[size_t(t)]) src = s.whole_npu;
+  if (!p.raw_out || src < 0) return false;
   const Impl::NpuTensor& N = p.npu[size_t(src)];
   if (!N.on || N.raw) return false;
   Buffer* b = p.buf(src);
@@ -2417,12 +2435,13 @@ bool Model::rawInput(int i, RawInput* out) const {
     if (s.to_npu < 0 || s.in.empty() || s.in[0] != t) continue;
     const Impl::NpuTensor& N = p.npu[size_t(s.to_npu)];
     Buffer* b = p.buf(s.to_npu);
-    if (!N.on || N.raw || !b) return false;
+    if (!p.raw_in || !N.on || N.raw || !b) return false;
     out->data = b->as<uint8_t>() + p.offsetBytes(s.to_npu);
     out->C = N.c;
     out->H = N.h;
     out->W = N.w;
     out->f16 = N.f16;
+    out->scale = N.q.scale;
     return true;
   }
   return false;
