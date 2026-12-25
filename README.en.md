@@ -71,7 +71,7 @@ That brings the Python bindings, the C++ library, `librga` and `rockchip-mpp`.
 driver. Rockchip's `.rknn` models also need its NPU runtime, `librknnrt.so`
 (2.3.2 or newer; Rockchip's images have it in `/usr/lib`, and
 [`docs/INSTALL.md`](docs/INSTALL.md#librknnrt) says how to get it otherwise). To add RCDL to an environment you already
-have, replace `create -n rcdl` with `install`. For C++ only, install `librcdl`.
+have, replace `create -n rcdl` with `install`. For C++ only, install `librcdl`; it brings `rcdl-cli`, which runs language models without Python.
 
 No conda on the board yet? Install [Miniforge](https://github.com/conda-forge/miniforge) once:
 

@@ -22,6 +22,7 @@ include(GNUInstallDirs)
 
 option(RCDL_BUILD_PYTHON "Build the nanobind Python module" ON)
 option(RCDL_BUILD_EXAMPLES "Build example executables" ON)
+option(RCDL_BUILD_CLI "Build (and install) the rcdl-cli program for language models" ON)
 option(RCDL_INSTALL "Generate install + find_package(rcdl) export rules" ON)
 option(RCDL_WITH_RGA "Use the RGA 2-D engine for preprocessing when available" ON)
 option(RCDL_WITH_MPP "Use MPP (VPU) for video/JPEG codecs when available" ON)
@@ -339,6 +340,15 @@ set_target_properties(rcdl PROPERTIES
   POSITION_INDEPENDENT_CODE ON
   BUILD_WITH_INSTALL_RPATH ON INSTALL_RPATH "${RCDL_RPATH}")
 
+# --- rcdl-cli: a converted language model from the shell, without Python -------
+if(RCDL_BUILD_CLI)
+  add_executable(rcdl-cli src/cli/rcdl_cli.cc)
+  target_link_libraries(rcdl-cli PRIVATE rcdl::rcdl)
+  target_compile_options(rcdl-cli PRIVATE -Wall -Wextra)
+  set_target_properties(rcdl-cli PROPERTIES
+    BUILD_RPATH "${RCDL_RPATH}" INSTALL_RPATH "$ORIGIN/../${CMAKE_INSTALL_LIBDIR};${RCDL_RPATH}")
+endif()
+
 # --- examples ----------------------------------------------------------------
 if(RCDL_BUILD_EXAMPLES)
   function(rcdl_example name)
@@ -356,11 +366,6 @@ if(RCDL_BUILD_EXAMPLES)
   endif()
   rcdl_example(model_info)
   rcdl_example(llm_run)  # a converted language model: perplexity, greedy tokens, timing
-  # rcdl-cli: a converted model from the shell — tokenizer, chat template, streaming text
-  add_executable(rcdl-cli examples/llm_cli.cc)
-  target_link_libraries(rcdl-cli PRIVATE rcdl::rcdl)
-  set_target_properties(rcdl-cli PROPERTIES
-    BUILD_RPATH "${RCDL_RPATH}" INSTALL_RPATH "${RCDL_RPATH}")
   rcdl_example(npu_bench)
   rcdl_example(dma_buf_probe)
   rcdl_example(rga_probe)
@@ -447,6 +452,9 @@ if(RCDL_INSTALL)
     LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
     RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
     INCLUDES DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}")
+  if(RCDL_BUILD_CLI)
+    install(TARGETS rcdl-cli RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
+  endif()
   # include/rcdl/npu belongs to the experimental rcdl_npu, which is not installed.
   install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/include/rcdl"
     DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}"

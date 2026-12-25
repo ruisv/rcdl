@@ -695,12 +695,24 @@ top-k, top-p, min-p, typical-p, the repetition, frequency and presence penalties
 The model itself works on token ids; use these two classes for the text side in your own C++.
 CMake finds the library with `find_package(rcdl)` ([INSTALL.md](INSTALL.md)).
 
-`rcdl-cli` (built with the examples, C++ only, no Python) is the command-line tool, like
-llama.cpp's `llama-cli`:
+#### rcdl-cli: without Python
+
+`rcdl-cli` chats with a model from the shell, like llama.cpp's `llama-cli`. It comes with the C++ package, which
+needs no Python; a build from source installs it too (`cmake --install`; `-DRCDL_BUILD_CLI=OFF` leaves it out).
+
+```bash
+conda install -c https://mirrors.ruis.ai/conda -c conda-forge librcdl
+rcdl-cli --version
+rcdl-cli -m qwen3.5-0.8b-w8                       # a conversation; -p "..." asks one question
+```
+
+`-m` takes the model's directory, the one with `model.json` ([download one](#quick-start) or convert it). It says what is
+wrong when the directory is not a model, an option is out of range or the NPU may not be opened, and exits with 1
+(2 for wrong options). More:
 
 ```bash
 rcdl-cli -m qwen3.5-0.8b-w8 -p "Introduce the Yangtze in two sentences."  # one turn, streaming
-rcdl-cli -m qwen3.5-0.8b-w8 -i                    # chat on stdin: one message a line (/exit, /reset)
+rcdl-cli -m qwen3.5-0.8b-w8 -i                    # a conversation, one message a line (/exit, /reset)
 rcdl-cli -m qwen3.5-0.8b-w8 -s "You are a poet." -p "Write a poem" -n 128 --temp 0.7 --top-p 0.9
 rcdl-cli -m qwen3.5-0.8b-w8 --raw -p "The capital of France is"   # completion, no chat template
 rcdl-cli -m qwen3.5-0.8b-w8 -p "Hello" --show-prompt --tokenize   # rendered prompt / token ids, no model load
@@ -734,7 +746,7 @@ and answer JSON as StartLuxLabs' reference package. The answer comes from the op
 after the prompt (`Model::encode` + `Model::tokenLogits`), not from generated text. Instant folders (0.8B, 2B)
 read the prompt with bidirectional attention in the global attention layers (`Model::encode`'s state `-2`:
 linear-attention and short-convolution layers stay causal); AutoThink folders (4B) read it causally and, when
-the first read-out is unsure, write a thought and read the letters again after it, mixing the two read-outs. (The reference also cuts a thought that repeats itself; here it runs to its budget.)
+the first read-out is unsure, write a thought and read the letters again after it, mixing the two read-outs. A thought that repeats itself is cut where the reference cuts it.
 `convert.py` copies `decision_config.json` into the converted folder and records the prompt attention in
 `model.json`'s `decision` block. A folder may also carry a vision encoder (Qwen3.5's ViT, attached with
 `python -m rcdl.llm.vision attach`); requests then read images, as below.

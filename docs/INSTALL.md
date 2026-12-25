@@ -134,7 +134,7 @@ python -c "import rcdl; print(rcdl.__version__); print(rcdl.rga_version())"
 | package | what it is |
 |---|---|
 | `rcdl` | Python bindings (3.10–3.14); depends on `librcdl` |
-| `librcdl` | `librcdl.so`, headers, `find_package(rcdl)` CMake config |
+| `librcdl` | `librcdl.so`, headers, `find_package(rcdl)` CMake config, and [`rcdl-cli`](LLM.md#rcdl-cli-without-python), a chat with a language model without Python |
 | `librga` · `rockchip-mpp` | Rockchip's 2-D and codec libraries and headers, pulled in automatically |
 | `ffmpeg-rcdl` | optional: the programs `ffmpeg-rcdl` / `ffprobe-rcdl`, FFmpeg with the board's codecs, RGA and NPU detection ([guide](../ffmpeg/README.md)) |
 

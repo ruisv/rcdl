@@ -598,7 +598,19 @@ WantedBy=multi-user.target
 模型本身只处理 token id；构建自己的程序时用上面这两个类做文本接口即可。CMake 用
 `find_package(rcdl)` 找到这个库（见 [INSTALL.zh.md](INSTALL.zh.md)）。
 
-`rcdl-cli`（随示例程序一起构建，纯 C++，不依赖 Python）是类似 llama.cpp `llama-cli` 的命令行：
+#### rcdl-cli：不用 Python
+
+`rcdl-cli` 在命令行里和模型对话，类似 llama.cpp 的 `llama-cli`。它随 C++ 包安装，不需要 Python；从源码构建时
+`cmake --install` 也会装上（`-DRCDL_BUILD_CLI=OFF` 则不构建）。
+
+```bash
+conda install -c https://mirrors.ruis.ai/conda -c conda-forge librcdl
+rcdl-cli --version
+rcdl-cli -m qwen3.5-0.8b-w8                       # 多轮对话；加 -p "……" 只问一个问题
+```
+
+`-m` 后面是模型目录，也就是有 `model.json` 的那个（[下载现成的](#快速上手)或自己转换）。目录不是模型、选项超出范围、
+没有权限打开 NPU 时，它会说明原因，并以 1 退出（选项写错时是 2）。更多用法：
 
 ```bash
 rcdl-cli -m qwen3.5-0.8b-w8 -p "用两句话介绍一下长江。"        # 单轮对话（流式输出）
@@ -633,7 +645,7 @@ stdout，加载信息、耗时统计（`--no-stats` 关闭）和 `-v` 的 prompt
 参考实现一致。答案取自提示后面选项字母的 logits（`Model::encode` + `Model::tokenLogits`），不是生成出来的
 文本。Instant 目录（0.8B、2B）的全局注意力层以双向注意力读 prompt（`Model::encode` 的 state `-2`；线性
 注意力与短卷积层仍保持因果）；AutoThink 目录（4B）因果读取，第一次读出不确信时先写一段思考、再读一次字母，
-并把两次读出混合。（参考实现还会截断自我重复的思考；这里一直写到预算用完。）`convert.py` 会把 `decision_config.json` 复制到转换目录，并在 `model.json` 的 `decision`
+并把两次读出混合。自我重复的思考会在参考实现截断的地方截断。`convert.py` 会把 `decision_config.json` 复制到转换目录，并在 `model.json` 的 `decision`
 块里记录 prompt 注意力方式。转换目录也可以附带视觉编码器（Qwen3.5 的 ViT，用 `python -m rcdl.llm.vision attach`
 挂接）；此时请求可以带图片，见下文。
 

@@ -2,7 +2,7 @@
 //
 // rcdl-cli — run a converted language model from the command line, in C++
 // only (no Python): tokenizer, chat template, NPU inference, streaming text
-// out. The user-facing counterpart of llm_run (which works on token ids):
+// out. Installed with the library; llm_run (an example) works on token ids:
 //
 //   rcdl-cli -m qwen3.5-0.8b-w8 -p "用两句话介绍一下长江。"
 //   rcdl-cli -m qwen3.5-0.8b-w8 -i                  # chat, one line a turn
@@ -14,6 +14,7 @@
 // feeds the prompt text as written (completion mode). Streaming is on; the
 // reply goes to stdout, diagnostics and timings to stderr.
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -25,6 +26,7 @@
 #include <string>
 #include <vector>
 
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "rcdl/llm/chat_format.h"
@@ -34,6 +36,7 @@
 #include "rcdl/llm/tokenizer.h"
 #include "rcdl/llm/image.h"
 #include "rcdl/llm/vision.h"
+#include "rcdl/version.h"
 
 using rcdl::llm::ChatFormat;
 using rcdl::llm::ChatMessage;
@@ -93,13 +96,17 @@ void print_help() {
   std::printf(
       "usage: rcdl-cli -m MODEL_DIR [options]\n"
       "\n"
-      "Runs a converted RCDL language model (a directory made by\n"
-      "`python -m rcdl.llm.convert`) on the board, C++ only.\n"
+      "Chats with a language model on the board's NPU, without Python. MODEL_DIR is a\n"
+      "directory with model.json: a ready one from https://huggingface.co/ruisv, or\n"
+      "one you made with `python -m rcdl.llm.convert`.\n"
+      "\n"
+      "  rcdl-cli -m qwen3.5-0.8b-w8 -p \"Why is the sky blue?\"    one question\n"
+      "  rcdl-cli -m qwen3.5-0.8b-w8                               a conversation\n"
       "\n"
       "Prompt and mode:\n"
       "  -m, --model DIR        converted model directory (required)\n"
       "  -p, --prompt TEXT      the prompt; one turn and exit\n"
-      "  -i, --interactive      chat on stdin, one message per line\n"
+      "  -i, --interactive      chat on stdin, one message per line (without --prompt too)\n"
       "                         (/exit to quit, /reset to clear the conversation)\n"
       "  -s, --system TEXT      system prompt (chat mode)\n"
       "  --image PATH           image for a vision model (repeatable, before the prompt;\n"
@@ -140,7 +147,11 @@ void print_help() {
       "                         (python -m rcdl.llm.front runs there)\n"
       "  --no-stats             do not print the timing line on stderr\n"
       "  -v, --verbose          print the prompt and the time breakdown on stderr\n"
-      "  -h, --help             this help\n");
+      "  --version              print RCDL's version and exit\n"
+      "  -h, --help             this help\n"
+      "\n"
+      "The reply goes to stdout, everything else to stderr. Exit status: 0 fine, 1 an error\n"
+      "while running, 2 wrong options.\n");
 }
 
 Options parse_args(int argc, char** argv) {
@@ -164,6 +175,9 @@ Options parse_args(int argc, char** argv) {
     };
     if (key == "-h" || key == "--help") {
       print_help();
+      std::exit(0);
+    } else if (key == "--version") {
+      std::printf("rcdl-cli %s\n", RCDL_VERSION_STRING);
       std::exit(0);
     } else if (key == "-m" || key == "--model") o.model = val();
     else if (key == "-p" || key == "--prompt") { o.prompt = val(); o.has_prompt = true; }
@@ -206,8 +220,19 @@ Options parse_args(int argc, char** argv) {
     else usage_error("unexpected argument " + a);
   }
   if (o.model.empty()) usage_error("--model MODEL_DIR is required");
+  if (o.max_new == 0) usage_error("--predict: 1 or more tokens, or -1 for no limit");
+  if (o.ctx < 1) usage_error("--ctx-size: 1 or more tokens");
+  if (o.threads < 1) usage_error("--threads: 1 or more");
+  if (o.chunk < 3 || o.chunk > 512) usage_error("--chunk: 3 to 512 tokens");
+  if (o.space_split < 0) usage_error("--space-split: a layer's number");
+  if (o.temp < 0) usage_error("--temp: 0 (greedy) or more");
+  if (o.top_k < 0) usage_error("--top-k: 0 (off) or more");
+  if (o.top_p <= 0 || o.top_p > 1) usage_error("--top-p: above 0, at most 1");
+  if (o.min_p < 0 || o.min_p > 1) usage_error("--min-p: 0 to 1");
+  if (o.typ_p <= 0 || o.typ_p > 1) usage_error("--typical-p: above 0, at most 1");
+  if (o.repeat_penalty <= 0) usage_error("--repeat-penalty: above 0");
   if (o.interactive && o.has_prompt) usage_error("--interactive and --prompt: one or the other");
-  if ((o.tokenize || o.show_prompt) && o.interactive) usage_error("--tokenize / --show-prompt need --prompt");
+  if ((o.tokenize || o.show_prompt) && !o.has_prompt) usage_error("--tokenize / --show-prompt need --prompt");
   if (!o.images.empty()) {
     if (o.interactive || !o.has_prompt) usage_error("--image needs --prompt (single-turn)");
     if (o.raw) usage_error("--image cannot be combined with --raw");
@@ -447,6 +472,19 @@ std::string generate(Model& m, const Tokenizer& tok, const PreparedPrompt& p, co
   return full;
 }
 
+// What people get wrong most, said before the library's own message would be about a file.
+void check_model_dir(const std::string& dir) {
+  struct stat st{};
+  if (::stat(dir.c_str(), &st) != 0)
+    throw std::runtime_error("no model directory " + dir + (errno == ENOENT ? "" : std::string(": ") + std::strerror(errno)) +
+                             " (ready ones: https://huggingface.co/ruisv)");
+  if (!S_ISDIR(st.st_mode))
+    throw std::runtime_error(dir + " is a file: --model takes the directory that holds model.json");
+  if (::access((dir + "/model.json").c_str(), F_OK) != 0)
+    throw std::runtime_error(dir + " has no model.json, so it is not a converted model: take a ready one "
+                             "(https://huggingface.co/ruisv) or convert the checkpoint with python -m rcdl.llm.convert");
+}
+
 LoadOptions make_load_options(const Options& o) {
   LoadOptions lo;
   lo.max_context = o.ctx;
@@ -466,6 +504,7 @@ LoadOptions make_load_options(const Options& o) {
 int main(int argc, char** argv) {
   try {
     const Options o = parse_args(argc, argv);
+    check_model_dir(o.model);
     if (!o.decide.empty()) {
       StartLuxDecider dec = StartLuxDecider::load(o.model, make_load_options(o));
       std::string req;
