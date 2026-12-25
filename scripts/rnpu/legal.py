@@ -994,15 +994,15 @@ def forms(g, n):
     elif op == "Sub" and four and len(act) == 2 and list(g.shape[n.inputs[1]]) == s == so:
         r = B.add("Sub", [x, n.inputs[1]], s, y)
     elif op == "Sub" and len(act) == 1 and x in g.consts and len(so) == 4 and list(g.shape[n.inputs[1]]) == so and so[0] == 1:
-        v = ir._per_channel(g, x, so[1])
+        v = ir._per_channel(g, x, y)
         r = None if v is None else B.shift(B.scale(n.inputs[1], -1.0, so), v, so, y)
     elif op == "Div" and len(so) == 4 and so[0] == 1 and n.inputs[1] in act and list(g.shape[n.inputs[1]]) == so and \
             lower_bound(g, n.inputs[1]) > 0:
         q = B.unary("Reciprocal", n.inputs[1], so)
         if x in act and s == so:
             r = B.add("Mul", [x, B.alone(q, so)], so, y)
-        elif x in g.consts and ir._per_channel(g, x, so[1]) is not None:
-            r = B.scale(q, ir._per_channel(g, x, so[1]), so, y)
+        elif x in g.consts and ir._per_channel(g, x, y) is not None:
+            r = B.scale(q, ir._per_channel(g, x, y), so, y)
     elif op in ("Sum", "Mean") and four and len(act) == len(n.inputs) >= 2 and all(list(g.shape[i]) == so for i in act):
         cur = x
         for k, i in enumerate(n.inputs[1:]):
@@ -1013,7 +1013,7 @@ def forms(g, n):
             r = B.add(op, list(n.inputs), so, y)
         elif len(act) == 1 and list(g.shape[act[0]]) == so:
             c = next(i for i in n.inputs if i in g.consts)
-            v = ir._per_channel(g, c, so[1])
+            v = ir._per_channel(g, c, y)
             if v is not None:
                 sg = 1.0 if op == "Max" else -1.0
                 t = B.add("Relu", [B.shift(B.scale(act[0], sg, so), -sg * np.asarray(v), so)], so)
@@ -1028,7 +1028,7 @@ def forms(g, n):
                 t = B.add("Add", [B.scale(act[0], -sg, so), B.const(sg * m)], so)
                 r = B.add("Add", [act[0], B.scale(B.add("Relu", [t], so), sg, so)], so, y)
     elif op in ("Add", "Mul", "Sub", "Div") and len(act) == 1 and len(so) == 4 and so[0] == 1 and \
-            list(g.shape[act[0]]) == so and ir._per_channel(g, next(i for i in n.inputs if i in g.consts), so[1]) is None:
+            list(g.shape[act[0]]) == so and ir._per_channel(g, next(i for i in n.inputs if i in g.consts), y) is None:
         # A constant map: converted to the NPU once a run, like an input.
         c = next(i for i in n.inputs if i in g.consts)
         v = np.asarray(g.consts[c], np.float32)

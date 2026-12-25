@@ -609,20 +609,77 @@ def fold_batchnorm(g):
     g.nodes = keep
 
 
-def _per_channel(g, name, C):
-    """A constant broadcastable over channel axis 1 of [1, C, ...]: its C
-    values, or None."""
-    if name not in g.consts:
+def along(g, name, x, axis):
+    """A constant that broadcasts over tensor x and differs along `axis`
+    alone: its value for each index there, or None. Broadcasting aligns the
+    last axes: on [1, C, H, W] a [C] lies along the width and a [C, 1] along
+    the height, also where these are as long as there are channels, so the
+    number of its values says nothing."""
+    if name not in g.consts or len(g.shape.get(x) or []) < 2:
         return None
-    v = np.asarray(g.consts[name], np.float64)
+    v, xs = np.asarray(g.consts[name], np.float64), g.shape[x]
+    axis %= len(xs)
     if v.size == 1:
-        return np.full(C, float(v.reshape(-1)[0]))
-    shp = list(v.shape)
-    while shp and shp[0] == 1 and len(shp) > 3:
-        shp = shp[1:]
-    if v.size == C and (shp in ([C], [C, 1, 1], [1, C, 1, 1], [C, 1], [1, C, 1])):
+        return np.full(xs[axis], float(v.reshape(-1)[0]))
+    if v.ndim <= len(xs) and [1] * (len(xs) - v.ndim) + list(v.shape) == [d if k == axis else 1 for k, d in enumerate(xs)]:
         return v.reshape(-1)
     return None
+
+
+def _per_channel(g, name, x):
+    """The constant's value for each channel of x = [1, C, ...], or None."""
+    return along(g, name, x, 1)
+
+
+def last_axis_constants(g):
+    """int8: a [C] added to (multiplied by, ...) a [1, C, H, W] with W = C is
+    written as [1, C]. The same values, along the width; the runtimes up to
+    0.13.0 took a [C] for a value per channel in their int8 tables."""
+    for n in g.nodes:
+        s = g.shape.get(n.outputs[0]) if n.op in ("Add", "Sub", "Mul", "Div") else None
+        for k, t in enumerate(n.inputs if s and len(s) == 4 and s[1] > 1 else []):
+            if t in g.consts and list(np.shape(g.consts[t])) == [s[1]]:
+                n.inputs[k] = _const(g, g.fresh(t + ":last"), np.asarray(g.consts[t]).reshape(1, -1))
+
+
+def layernorm_constants(g):
+    """A LayerNormalization's scale and bias broadcast over its input as a
+    Mul's and an Add's constants do; the runtime and the NPU's form take one
+    value per normalised element. Those that vary in no other axis are
+    spread, the others multiplied and added after it."""
+    nodes = []
+    for n in g.nodes:
+        nodes.append(n)
+        if n.op != "LayerNormalization" or any(o for o in n.outputs[1:]):
+            continue
+        xs, y, ins = list(g.shape[n.inputs[0]]), n.outputs[0], list(n.inputs) + [""] * (3 - len(n.inputs))
+        inner = xs[int(n.attr("axis", -1)) % len(xs):]
+
+        def spread(t):
+            """t's values over `inner`, None where it is no such constant (one that fits as it is: itself)."""
+            if not t or list(g.shape[t]) == inner:
+                return t
+            v = np.asarray(g.consts[t]) if t in g.consts else None
+            if v is None or v.ndim > len(xs) or np.prod(v.shape[:max(0, v.ndim - len(inner))]) != 1:
+                return None
+            c = g.fresh(t + ":ln")
+            _const(g, c, np.broadcast_to(v.reshape(v.shape[max(0, v.ndim - len(inner)):]), inner).copy())
+            return c
+
+        sc, bi = spread(ins[1]), spread(ins[2])
+        if None not in (sc, bi):
+            n.inputs = [ins[0], sc] + ([bi] if bi else [])
+            continue
+        one, t, k = g.fresh(y + ":one"), g.fresh(y + ":norm"), g.fresh(y + ":scaled")
+        _const(g, one, np.ones(inner, np.float32))
+        n.inputs, n.outputs = [ins[0], one], [t]
+        g.shape[t], g.dtype[t] = xs, g.dtype[y]
+        if ins[2]:
+            g.shape[k], g.dtype[k] = xs, g.dtype[y]
+        nodes.append(Node("Mul", [t, ins[1]], [k if ins[2] else y], {}, n.name))
+        if ins[2]:
+            nodes.append(Node("Add", [k, ins[2]], [y], {}, n.name))
+    g.nodes = nodes
 
 
 def fold_affine(g):
@@ -647,7 +704,7 @@ def fold_affine(g):
                 O = w.shape[0]
                 if len(g.shape.get(x, [])) not in (3, 4) or g.shape[x][1] != O or g.shape[n.outputs[0]] != g.shape[x]:
                     continue
-                v = _per_channel(g, c, O)
+                v = _per_channel(g, c, x)
                 if v is None:
                     continue
                 b = np.asarray(g.consts[p.inputs[2]], np.float64).reshape(-1) if len(p.inputs) > 2 and p.inputs[2] \
@@ -1408,7 +1465,7 @@ def canonical(g):
                 rd = cons.get(yd, [])
                 if gamma is None and beta is None and axis == r - 1 and len(rd) >= 2 and yd not in g.outputs and \
                         all(c.op == "Mul" and (gn := next((t for t in c.inputs if t != yd), None)) in g.consts and
-                            np.size(g.consts[gn]) == K for c in rd):
+                            np.size(g.consts[gn]) == K and along(g, gn, yd, -1) is not None for c in rd):
                     lns, gone = [], []
                     for c in rd:
                         gn = next(t for t in c.inputs if t != yd)
@@ -1417,7 +1474,7 @@ def canonical(g):
                         c2 = cons.get(yy, [])
                         if len(c2) == 1 and yy not in g.outputs and c2[0].op == "Add" and \
                                 (b2 := next((t for t in c2[0].inputs if t != yy), None)) in g.consts and \
-                                np.size(g.consts[b2]) == K:
+                                np.size(g.consts[b2]) == K and along(g, b2, yy, -1) is not None:
                             bn, yy = b2, c2[0].outputs[0]
                             gone.append(c2[0])
                         gk = f"{yy}:ln_gamma"
@@ -1599,7 +1656,7 @@ def gemm_on_tokens(g):
                 xs[2] != K or ys[2] != N or g.shape[n.inputs[0]] != [xs[1], K] or g.shape[n.outputs[0]] != [xs[1], N]:
             continue
         b = np.asarray(g.consts[n.inputs[2]]) if len(n.inputs) > 2 and n.inputs[2] else None
-        if b is not None and b.size not in (1, N):
+        if b is not None and (b := along(g, n.inputs[2], n.outputs[0], -1)) is None:
             continue
         wn = y + "::linear_w"
         g.consts[wn] = np.ascontiguousarray(W.T if n.attr("transB", 0) else W)
@@ -1609,7 +1666,7 @@ def gemm_on_tokens(g):
             new.append(Node("MatMul", [x, wn], [y], {}, n.name + "/linear"))
         else:
             bn, t = y + "::linear_b", y + "::linear"
-            g.consts[bn] = np.broadcast_to(b.reshape(-1), (N,)).astype(W.dtype).copy()
+            g.consts[bn] = b.astype(W.dtype)
             g.shape[bn], g.dtype[bn] = [N], W.dtype
             g.shape[t], g.dtype[t] = list(ys), g.dtype.get(y, W.dtype)
             new += [Node("MatMul", [x, wn], [t], {}, n.name + "/linear"), Node("Add", [t, bn], [y], {}, n.name + "/bias")]
@@ -1765,6 +1822,7 @@ def simplify(g):
     fold(g)
     drop_noop_pads(g)
     fold_batchnorm(g)
+    layernorm_constants(g)
     fold_affine(g)
     fold_pad_into_conv(g)
     cascade_maxpools(g)
@@ -1979,17 +2037,15 @@ def _layernorm_chain(g, div, prod, cons, cval, only):
     y = div.outputs[0]
     cs = cons.get(y, [])
     if only(y) and cs[0].op == "Mul" and (gn := next((t for t in cs[0].inputs if t != y), None)) in g.consts and \
-            np.size(g.consts[gn]) == K:
+            np.size(g.consts[gn]) == K and along(g, gn, y, axis) is not None:
         chain.append(cs[0])
         gamma, y = gn, cs[0].outputs[0]
         cs = cons.get(y, [])
     if only(y) and cs[0].op == "Add" and (bn := next((t for t in cs[0].inputs if t != y), None)) in g.consts and \
-            np.size(g.consts[bn]) == K:
+            np.size(g.consts[bn]) == K and along(g, bn, y, axis) is not None:
         chain.append(cs[0])
         beta = bn
-    for t in (gamma, beta):
-        if t is not None:
-            g.consts[t] = np.asarray(g.consts[t], np.float32).reshape(-1)
+    gamma, beta = (None if t is None else _const(g, g.fresh(t + ":ln"), along(g, t, x, axis)) for t in (gamma, beta))
     return chain, x, float(eps), gamma, beta, axis
 
 

@@ -1115,6 +1115,8 @@ def main(argv=None, apart=()):
     else:
         ir.lower_forms(g)
 
+    if args.precision == "int8":
+        ir.last_axis_constants(g)
     em = lower.Emitter(g)
     in_specs = emit(em, g, inputs, P, args)
     model = {"inputs": in_specs, "outputs": [em.tensor(o) for o in g.outputs], "tensors": em.tensors,

@@ -1,0 +1,193 @@
+"""Operators with constants of every shape that broadcasts, on tensors of 1 to 5 axes whose sizes are
+all EQUAL on purpose: there a constant taken for the wrong axis has the right number of values and
+nothing but the result shows it. Right means onnxruntime's result; an int8 or fp16 model is allowed
+its rounding, which is far below what a misplaced constant changes.
+
+Needs onnx and onnxruntime (the compile env). The models run with build/npu_run on the board, or with
+the program RCDL_NPU_RUN names; the first test needs neither."""
+import contextlib
+import io
+import itertools
+import os
+import pathlib
+import subprocess
+import sys
+
+import numpy as np
+import pytest
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+onnx = pytest.importorskip("onnx")
+ort = pytest.importorskip("onnxruntime")
+from onnx import TensorProto as T, helper as h, numpy_helper as nh  # noqa: E402
+
+import rnpu.__main__ as compiler  # noqa: E402
+from rnpu import ir  # noqa: E402
+
+RUN = os.environ.get("RCDL_NPU_RUN", str(ROOT / "build" / "npu_run"))
+runs = pytest.mark.skipif(not os.path.exists(RUN), reason="no build/npu_run")
+F = np.float32
+
+
+def shapes(s, leading=False):
+    """Every shape that broadcasts over `s`: each axis whole or 1, the first ones left out or not."""
+    out = [tuple(d if k else 1 for d, k in zip(s[a:], keep))
+           for a in range(len(s) + 1) for keep in itertools.product((0, 1), repeat=len(s) - a)]
+    if leading:  # (more axes than the tensor: the result has them too)
+        out.append((1,) + tuple(s))
+    return sorted(set(out), key=lambda c: (len(c), c))
+
+
+@pytest.mark.parametrize("rank", [2, 3, 4, 5])
+def test_the_constants_taken_as_one_value_per_channel(rank):
+    """Exactly those that broadcast so: numpy decides."""
+    n = 4
+    for s in ([1] + [n] * (rank - 1), [1, n] + [n + 1] * (rank - 2), [1, n] + [1] * (rank - 2)):
+        g = ir.Graph.__new__(ir.Graph)
+        g.shape = {"x": list(s)}
+        for c in shapes(s) + [(1,) * (rank + 1), (n,) + (1,) * rank]:
+            v = np.arange(1, 1 + int(np.prod(c)), dtype=F).reshape(c)
+            g.consts = {"c": v}
+            got = ir._per_channel(g, "c", "x")
+            if v.size == 1:
+                assert np.array_equal(got, [1.0] * n), (s, c)
+            elif got is not None:
+                assert np.array_equal(np.broadcast_to(v, s), np.broadcast_to(got.reshape([1, n] + [1] * (rank - 2)), s)), (s, c)
+            elif len(c) <= rank:
+                b = np.broadcast_to(v, s)
+                assert any(np.ptp(b[0, k]) for k in range(n)), f"{c} on {s} is one value per channel, and was not taken"
+
+
+class Net:
+    """One input, one branch a constant's shape: a convolution (or a linear layer) of its own, the operator, for some
+    an activation, for some another convolution."""
+
+    def __init__(self, shape, seed):
+        self.shape, self.rng = list(shape), np.random.default_rng(seed)
+        self.nodes, self.init, self.out, self.what = [], [], [], []
+
+    def k(self, a):
+        self.init.append(nh.from_array(np.asarray(a), f"c{len(self.init)}"))
+        return self.init[-1].name
+
+    def add(self, op, ins, **a):
+        self.nodes.append(h.make_node(op, ins, [f"t{len(self.nodes)}"], **a))
+        return self.nodes[-1].output[0]
+
+    def layer(self, x):
+        s, r = self.shape, self.rng
+        if len(s) in (3, 4):
+            c, k = s[1], len(s) - 2
+            w = (r.standard_normal((c, c) + (3,) * k) / np.sqrt(c * 3 ** k)).astype(F)
+            return self.add("Conv", [x, self.k(w), self.k((r.standard_normal(c) * .1).astype(F))], kernel_shape=[3] * k, pads=[1] * 2 * k)
+        w = (r.standard_normal((s[-1], s[-1])) / np.sqrt(s[-1])).astype(F)
+        return self.add("MatMul", [x, self.k(w)])
+
+    def end(self, y, what, shape=None):
+        """The branch's tail, by chance: as it is, an activation, another layer."""
+        t = int(self.rng.integers(3)) if shape is None else 0
+        if t:
+            y = self.add("Relu", [y]) if t == 1 else self.layer(y)
+        self.out.append((y, shape or self.shape))
+        self.what.append(what)
+
+    def model(self, opset=17):
+        g = h.make_graph(self.nodes, "g", [h.make_tensor_value_info("x", T.FLOAT, self.shape)],
+                         [h.make_tensor_value_info(o, T.FLOAT, s) for o, s in self.out], self.init)
+        m = h.make_model(g, opset_imports=[h.make_opsetid("", opset)])
+        m.ir_version = 8
+        return m
+
+
+def judge(net, precision, d, opset=17):
+    m = net.model(opset)
+    x = net.rng.uniform(-1, 1, net.shape).astype(F)
+    want = ort.InferenceSession(m.SerializeToString(), providers=["CPUExecutionProvider"]).run(None, {"x": x})
+    f, r = str(d / "m.onnx"), str(d / "m.rnpu")
+    onnx.save(m, f)
+    np.save(d / "x.npy", x)
+    np.savez(d / "s.npz", in0=x)
+    (d / "list").write_text(str(d / "x.npy") + "\n")
+    text = io.StringIO()
+    with contextlib.redirect_stdout(text), contextlib.redirect_stderr(text):
+        compiler.main([f, r, "--precision", precision, "--plain-input", "--input-type", "f32", "--sample", str(d / "s.npz")] +
+                      (["--calib", str(d / "list")] if precision == "int8" else []))
+    p = subprocess.run([RUN, r, "--core", "0", "--out", str(d / "o"), str(d / "x.npy")], capture_output=True, text=True, timeout=300)
+    assert p.returncode == 0, p.stderr[-400:]
+    bad = []
+    for k, (w, what) in enumerate(zip(want, net.what)):
+        g = np.load(d / f"o{k}.npy").reshape(w.shape).astype(np.float64)
+        amp = max(float(np.abs(w).max()), 1e-6)
+        err = float(np.sqrt(np.mean((g - w) ** 2))) / amp  # (a misplaced constant: 0.1 and more)
+        limit = {"cpu": 1e-5, "fp16": 5e-3, "int8": 3e-2}[precision]
+        if not err <= (max(limit, 3e-2) if what.startswith("Quant") else limit):  # (a value on the edge of a step)
+            bad.append(f"{what}: {err:.4f}")
+    assert not bad, f"{len(bad)} of {len(want)} wrong: {bad[:12]}\n{text.getvalue()[-300:]}"
+
+
+TENSORS = [(8,), (1, 8), (8, 8), (1, 8, 8), (8, 8, 8), (1, 8, 8, 8), (1, 16, 16, 16), (2, 2, 2, 2), (4, 4, 4, 4), (1, 4, 4, 4, 4)]
+PRECISIONS = ["cpu", "fp16", "int8"]
+name = lambda s: "x".join(map(str, s)) if isinstance(s, tuple) else None  # noqa: E731
+
+
+@runs
+@pytest.mark.parametrize("precision", PRECISIONS)
+@pytest.mark.parametrize("shape", TENSORS, ids=name)
+@pytest.mark.parametrize("op", ["Add", "Sub", "Mul", "Div", "Pow", "Max", "Min", "PRelu", "Less", "Where", "Mul Add", "Add Mul", "Div Sub", "Max Min"])
+def test_two_operands(op, shape, precision, tmp_path):
+    if op == "Less" and precision != "cpu":
+        pytest.skip("rounding decides a comparison")
+    net = Net(shape, sum(map(ord, op)) * 31 + sum(shape) + len(shape))
+    for c in shapes(shape):
+        for left in ((False,) if op == "PRelu" else (False, True)):
+            y, what = net.layer("x") if len(shape) > 1 else "x", []
+            for o in op.split():
+                s = c if not what else shapes(shape)[net.rng.integers(len(shapes(shape)))]
+                lo, hi = {"PRelu": (.05, .9), "Pow": (1, 3), "Max": (-.5, .5), "Min": (-.5, .5), "Less": (-.5, .5)}.get(o, (.5, 3))
+                v = net.k(net.rng.uniform(lo, hi, s).astype(F))
+                if o == "Pow" or (o == "Div" and left):  # (a base or divisor away from 0)
+                    y = net.add("Add", [net.add("Abs", [y]), net.k(np.array(.5, F))])
+                if o == "Less":
+                    y = net.add("Cast", [net.add("Less", [v, y] if left else [y, v])], to=T.FLOAT)
+                elif o == "Where":
+                    q = net.k(net.rng.integers(0, 2, shapes(shape)[net.rng.integers(len(shapes(shape)))]).astype(bool))
+                    y = net.add("Where", [q, v, y] if left else [q, y, v])
+                else:
+                    y = net.add(o, [v, y] if left else [y, v])
+                what.append(f"{o} {list(s)}")
+            net.end(y, ("constant first " if left else "") + ", ".join(what))
+    judge(net, precision, tmp_path)
+
+
+@runs
+@pytest.mark.parametrize("precision", PRECISIONS)
+@pytest.mark.parametrize("shape", [s for s in TENSORS if len(s) >= 2], ids=name)
+def test_operators_with_parameters(shape, precision, tmp_path):
+    """Normalisations, bounds, products and quantisers: their scales, biases and steps along each axis they may lie."""
+    net, n, r = Net(shape, 5 + sum(shape)), shape[-1], len(shape)
+
+    def u(s, a=.5, b=2):
+        return net.k(net.rng.uniform(a, b, s).astype(F))
+    for ax in range(1, r):  # (the scale and the bias may be any shape that broadcasts)
+        for c in shapes(shape):
+            net.end(net.add("LayerNormalization", [net.layer("x"), u(c), u(c)], axis=ax - r), f"LayerNormalization axis {ax - r} {list(c)}")
+    if r >= 3:
+        c = shape[1]
+        net.end(net.add("BatchNormalization", [net.layer("x"), u(c), u(c), u(c), u(c)]), "BatchNormalization")
+        net.end(net.add("InstanceNormalization", [net.layer("x"), u(c), u(c)]), "InstanceNormalization")
+    for lo, hi in ((-.2, .3), (-.2, None), (None, .3)):
+        net.end(net.add("Clip", [net.layer("x"), "" if lo is None else net.k(np.array(lo, F)), "" if hi is None else net.k(np.array(hi, F))]), f"Clip {lo} {hi}")
+    if r == 2:
+        for c in shapes(shape):
+            for tb in (0, 1):
+                net.end(net.add("Gemm", [net.layer("x"), u((n, n)), u(c)], transB=tb), f"Gemm transB {tb} C {list(c)}")
+    for c in ((n, n), (n,)) + ((shape[:-1] + (n,),) if r > 2 else ()):
+        net.end(net.add("MatMul", [net.layer("x"), u(c, -1, 1)]), f"MatMul {list(c)}", list(shape[:-1]) if c == (n,) else None)
+    for ax in [None] + list(range(r)) if precision != "int8" else []:  # (a DequantizeLinear makes it a model quantised before)
+        c = () if ax is None else (shape[ax],)
+        a = {} if ax is None else {"axis": ax}
+        s, z = u(c, .01, .03), net.k(net.rng.integers(100, 156, c).astype(np.uint8))
+        q = net.add("QuantizeLinear", [net.layer("x"), s, z], **a)
+        net.end(net.add("DequantizeLinear", [q, s, z], **a), f"QuantizeLinear axis {ax}")
+    judge(net, precision, tmp_path)

@@ -19,7 +19,7 @@ import os
 import numpy as np
 
 from .calib import qparams
-from .ir import _per_channel as ir_per_channel
+from .ir import _per_channel as ir_per_channel, along
 from .ir import die
 
 ACT_NONE, ACT_RELU, ACT_SIGMOID, ACT_SILU = 0, 1, 2, 3
@@ -457,7 +457,9 @@ def _linear(g, n):
         w = w if n.attr("transB", 0) else w.T
         b = None
         if len(n.inputs) > 2 and n.inputs[2]:
-            b = np.broadcast_to(np.asarray(g.consts[n.inputs[2]], np.float64).reshape(-1), (w.shape[0],))
+            b = along(g, n.inputs[2], n.outputs[0], -1)
+            if b is None:  # (it differs between the rows)
+                return None
         return n.inputs[0], w, b
     return None
 
@@ -785,7 +787,7 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
                      not (conv.get("pix") and max(conv["sh"], conv["sw"]) > 1) and
                      P.has_q(cs[0].outputs[0] if len(cs) == 1 else out))) and \
                 out not in outputs and len(cs) == 1 and id(cs[0]) not in taken and cs[0].op == "PRelu" and \
-                cs[0].inputs[0] == out and (v := ir_per_channel(g, cs[0].inputs[1], g.shape[out][1])) is not None and \
+                cs[0].inputs[0] == out and (v := ir_per_channel(g, cs[0].inputs[1], out)) is not None and \
                 (fp16 or prelu8_ok(v, out, cs[0].outputs[0])):
             members.append(cs[0])
             if not fp16 and not all(0.0 <= float(t) < 1.0 for t in v):
@@ -1287,9 +1289,8 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
         cs = cons.get(out, [])
         if out not in outputs and len(cs) == 1 and cs[0].op == "Add" and id(cs[0]) not in taken:
             other = [i for i in cs[0].inputs if i != out]
-            if len(other) == 1 and g.is_const(other[0]) and np.size(g.consts[other[0]]) in (1, N) and \
+            if len(other) == 1 and g.is_const(other[0]) and (bv := along(g, other[0], out, -1)) is not None and \
                     g.shape.get(cs[0].outputs[0]) == g.shape.get(out):
-                bv = np.broadcast_to(np.asarray(g.consts[other[0]], np.float64).reshape(-1), (N,))
                 b = bv if b is None else b + bv
                 members.append(cs[0])
                 out = cs[0].outputs[0]
@@ -1300,8 +1301,7 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
         cs = cons.get(out, [])
         if fp16 and out not in outputs and len(cs) == 1 and cs[0].op == "Mul" and id(cs[0]) not in taken:
             other = [i for i in cs[0].inputs if i != out]
-            ls = np.broadcast_to(np.asarray(g.consts[other[0]], np.float64).reshape(-1), (N,)) \
-                if len(other) == 1 and g.is_const(other[0]) and np.size(g.consts[other[0]]) in (1, N) else None
+            ls = along(g, other[0], out, -1) if len(other) == 1 and g.is_const(other[0]) else None
             # (factors within 2^+-8: the scaled fp16 weights stay clear of its subnormals and its end)
             if ls is not None and g.shape.get(cs[0].outputs[0]) == g.shape.get(out) and \
                     np.all((np.abs(ls) >= 2.0 ** -8) & (np.abs(ls) <= 2.0 ** 8)):
@@ -1410,10 +1410,10 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
                 return None
             u = next((i for i in m.inputs if npu_made(i) and i in P.rows and i not in P.f16t and P.has_q(i)), None)
             c = next((i for i in m.inputs if i != u), None)
-            if u is None or c is None or not g.is_const(c) or np.size(g.consts[c]) not in (1, K) or \
+            if u is None or c is None or not g.is_const(c) or along(g, c, t, -1) is None or \
                     len(cons.get(u, [])) != 1 or g.shape.get(u) != ys:
                 return None
-            return u, np.broadcast_to(np.asarray(g.consts[c], np.float64).reshape(-1), (K,)), [m]
+            return u, along(g, c, t, -1), [m]
 
         bx = [(i, branch(t)) for i, t in enumerate(n.inputs)]
         j, br = next(((i, b) for i, b in bx if b is not None), (None, None))
@@ -1621,12 +1621,12 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
             elif n.op in ("Mul", "Add") and len(n.inputs) == 2 and n.inputs[0] in g.consts and \
                     (is_act4(n.inputs[1], True) or xr is not None):
                 x = n.inputs[1]  # constant first: the same, commuted
-                v = rows_const(n.inputs[0], C) if xr is not None else ir_per_channel(g, n.inputs[0], C)
+                v = rows_const(n.inputs[0], C) if xr is not None else ir_per_channel(g, n.inputs[0], x)
                 if v is None:
                     continue
                 k, b = (v, None) if n.op == "Mul" else (np.ones(C), v)
             elif n.op in ("Mul", "Add", "Sub", "Div") and len(n.inputs) == 2 and n.inputs[1] in g.consts:
-                v = rows_const(n.inputs[1], C) if xr is not None else ir_per_channel(g, n.inputs[1], C)
+                v = rows_const(n.inputs[1], C) if xr is not None else ir_per_channel(g, n.inputs[1], x)
                 if v is None:
                     continue
                 if n.op == "Mul":
@@ -1672,7 +1672,7 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
                         cs[0].op == "Add" and id(cs[0]) not in taken and len(cs[0].inputs) == 2 and \
                         g.shape.get(cs[0].outputs[0]) == g.shape[x]:
                     oth = [i for i in cs[0].inputs if i != out]
-                    v = ir_per_channel(g, oth[0], C) if len(oth) == 1 and g.is_const(oth[0]) else None
+                    v = ir_per_channel(g, oth[0], out) if len(oth) == 1 and g.is_const(oth[0]) else None
                     if v is not None:
                         conv["b"] = np.asarray(v, np.float32)
                         members.append(cs[0])
@@ -2667,7 +2667,7 @@ def _groupnorm(g, prod, cons, sq):
         if c is None or g.shape.get(c.outputs[0]) != xs:
             continue
         o = other(c, out)
-        v = ir_per_channel(g, o, C)
+        v = ir_per_channel(g, o, c.outputs[0])
         if v is None:
             # (made at run time, one per channel: Kokoro's AdaIN, its scale
             # and shift from the style; GroupNormCoef applies them)
