@@ -9,8 +9,10 @@
 // attention layers (Model::encode's state -2); AutoThink models read it causally and, when the
 // first read-out is unsure, write a thought and read the letters again after it. The prompt
 // format, read-out and answer shapes are those of StartLuxLabs/StartLux-Decision's
-// /v1/systemone API (systemone request JSON -> response JSON). Text states only: the converted
-// model directories carry no vision encoder.
+// /v1/systemone API (systemone request JSON -> response JSON). A request may carry images
+// (base64 strings or data URIs in "images", up to 8): when the model folder has a vision
+// encoder (model.json "vision"), every question reads them, placed at the state's <image>
+// marks or first when it has none.
 #pragma once
 
 #include <memory>
@@ -32,9 +34,9 @@ class StartLuxDecider {
   StartLuxDecider(const StartLuxDecider&) = delete;
   StartLuxDecider& operator=(const StartLuxDecider&) = delete;
 
-  /// One /v1/systemone request (JSON text: state, questions, optional allow_none, none_check,
-  /// think_mode, gate, think_budget, mix) -> response JSON text (answers, usage, model).
-  /// Throws std::runtime_error on a request the model cannot answer.
+  /// One /v1/systemone request (JSON text: state, questions, optional images, allow_none,
+  /// none_check, think_mode, gate, think_budget, mix) -> response JSON text (answers, usage,
+  /// model). Throws std::runtime_error on a request the model cannot answer.
   std::string decide(const std::string& request_json) const;
 
   struct Impl;

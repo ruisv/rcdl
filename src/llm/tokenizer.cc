@@ -9,6 +9,7 @@
 #include <climits>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <memory>
 #include <stdexcept>
@@ -617,6 +618,10 @@ struct Tokenizer::Impl {
 
   // ── loading ──
   void load_json(const Value& root);
+  void rebuild_added_index();
+  /// Adds the added tokens tokenizer_config.json's added_tokens_decoder lists that the
+  /// tokenizer.json does not (Hugging Face's AutoTokenizer reads both files).
+  void merge_config_added(const Value& config);
 
   // ── encode ──
   std::vector<int> encode(const std::string& text) const;
@@ -718,12 +723,8 @@ void Tokenizer::Impl::load_json(const Value& root) {
   }
   for (const Added& a : added) {
     if (a.id > max_id) max_id = a.id;
-    if (!a.content.empty()) added_by_first[static_cast<unsigned char>(a.content[0])].push_back(&a);
   }
-  for (auto& kv : added_by_first) {
-    std::sort(kv.second.begin(), kv.second.end(),
-              [](const Added* x, const Added* y) { return x->content.size() > y->content.size(); });
-  }
+  rebuild_added_index();
   id_to_token.assign(size_t(max_id + 1), "");
   is_special.assign(size_t(max_id + 1), 0);
   for (const auto& kv : id_token) id_to_token[size_t(kv.first)] = kv.second;
@@ -863,6 +864,77 @@ void Tokenizer::Impl::load_json(const Value& root) {
     };
     Walk::dec(*this, *dec);
   }
+}
+
+void Tokenizer::Impl::rebuild_added_index() {
+  added_by_first.clear();
+  for (const Added& a : added)
+    if (!a.content.empty()) added_by_first[static_cast<unsigned char>(a.content[0])].push_back(&a);
+  for (auto& kv : added_by_first) {
+    std::stable_sort(kv.second.begin(), kv.second.end(),
+                     [](const Added* x, const Added* y) { return x->content.size() > y->content.size(); });
+  }
+}
+
+void Tokenizer::Impl::merge_config_added(const Value& config) {
+  const Value* dec = field(config, "added_tokens_decoder");
+  if (!dec) return;
+  std::vector<std::pair<int, const Value*>> entries;
+  if (dec->type == Value::kObject) {
+    for (const auto& kv : dec->obj) {
+      char* end = nullptr;
+      const long id = std::strtol(kv.first.c_str(), &end, 10);
+      if (end == kv.first.c_str() || *end != '\0' || id < 0) continue;
+      entries.emplace_back(int(id), &kv.second);
+    }
+  } else if (dec->type == Value::kArray) {
+    for (size_t k = 0; k < dec->arr.size(); ++k) {
+      const Value* idv = field(dec->arr[k], "id");
+      const int id = idv && idv->type == Value::kNumber ? int(idv->number()) : int(k);
+      entries.emplace_back(id, &dec->arr[k]);
+    }
+  } else {
+    return;
+  }
+  std::stable_sort(entries.begin(), entries.end(),
+                   [](const auto& a, const auto& b) { return a.first < b.first; });
+  bool changed = false;
+  for (const auto& e : entries) {
+    const Value& ev = *e.second;
+    if (ev.type != Value::kObject) continue;
+    const Value* cv = field(ev, "content");
+    if (!cv || cv->type != Value::kString || cv->str.empty()) continue;
+    const int id = e.first;
+    bool exists = false;
+    for (const Added& a : added)
+      if (a.id == id || a.content == cv->str) {
+        exists = true;
+        break;
+      }
+    if (exists) continue;
+    Added t;
+    t.id = id;
+    t.content = cv->str;
+    t.special = bool_field(ev, "special", false);
+    t.lstrip = bool_field(ev, "lstrip", false);
+    t.rstrip = bool_field(ev, "rstrip", false);
+    t.single_word = bool_field(ev, "single_word", false);
+    added.push_back(std::move(t));
+    changed = true;
+  }
+  if (!changed) return;
+  int max_id = -1;
+  for (const Added& a : added) max_id = std::max(max_id, a.id);
+  if (int(id_to_token.size()) <= max_id) {
+    id_to_token.resize(size_t(max_id + 1));
+    is_special.resize(size_t(max_id + 1), 0);
+  }
+  for (const Added& a : added) {
+    if (a.id < 0 || a.id > max_id) continue;
+    id_to_token[size_t(a.id)] = a.content;
+    is_special[size_t(a.id)] = a.special ? 1 : 0;
+  }
+  rebuild_added_index();
 }
 
 const Tokenizer::Impl::Added* Tokenizer::Impl::added_at(const std::string& text, size_t pos) const {
@@ -1243,7 +1315,14 @@ Tokenizer Tokenizer::load_model(const std::string& model_dir) {
   const Value* tok = field(root, "tokenizer");
   if (!tok || tok->type != Value::kObject) fail(manifest_path + ": tokenizer block missing");
   const std::string file = str_field(*tok, "file", "tokenizer.json");
-  return load(model_dir + "/" + file);
+  Tokenizer t = load(model_dir + "/" + file);
+  const std::string cfg_path = model_dir + "/tokenizer_config.json";
+  std::ifstream f(cfg_path);
+  if (f) {
+    const std::string ctext((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    if (!ctext.empty()) t.p_->merge_config_added(json::parse(ctext));
+  }
+  return t;
 }
 
 std::vector<int> Tokenizer::encode(const std::string& text) const { return p_->encode(text); }

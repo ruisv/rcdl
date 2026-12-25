@@ -679,22 +679,58 @@ def tower(vis):  # pragma: no cover (torch)
     return Tower().eval()
 
 
+def _vision_tower(ckpt: str):  # pragma: no cover (torch)
+    """A Qwen3.5 checkpoint's vision tower in float32. Loads only the `model.visual.*` tensors
+    when transformers' Qwen3.5 vision class is available (much less memory than the whole model,
+    and works for 2B / StartLux 4B checkpoints whose text model is large); otherwise falls back
+    to loading the full conditional-generation model."""
+    import glob
+    import torch
+    try:
+        from transformers import AutoConfig
+        from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5VisionModel
+        cfg = AutoConfig.from_pretrained(ckpt, local_files_only=True)
+        if not hasattr(cfg, "vision_config"):
+            raise ValueError("the checkpoint has no vision_config")
+        vis = Qwen3_5VisionModel(cfg.vision_config)
+        sd = {}
+        for f in sorted(glob.glob(os.path.join(ckpt, "*.safetensors"))):
+            from safetensors import safe_open
+            with safe_open(f, "pt") as sf:
+                for k in sf.keys():
+                    if k.startswith("model.visual."):
+                        sd[k[len("model.visual."):]] = sf.get_tensor(k).float()
+        missing, unexpected = vis.load_state_dict(sd, strict=False)
+        if missing or unexpected:
+            raise ValueError(f"vision weights do not match the tower: missing {missing[:3]}, extra {unexpected[:3]}")
+        del sd
+        vis = vis.to(dtype=torch.float32).eval()
+        # The Qwen3.5 processor resamples pos_embed bilinearly with aligned corners; the vision
+        # model in transformers does this in fast_pos_embed_interpolate.
+        vis.interpolation_mode = "bilinear"
+        vis.interpolation_align_corners = True
+        return vis
+    except ImportError:
+        from transformers import Qwen3_5ForConditionalGeneration
+        model = Qwen3_5ForConditionalGeneration.from_pretrained(ckpt, dtype=torch.float32).eval()
+        return model.model.visual
+
+
 def export(ckpt: str, out_dir: str, capacity: int = 576) -> str:  # pragma: no cover (torch)
     """The checkpoint's vision tower over `capacity` patches -> out_dir/vision_<capacity>.onnx
     (inputs: patches, position embedding, rotary cos and sin, attention mask) and the tables
     Vision.inputs needs -> out_dir/vision_<capacity>.npz."""
     import torch
-    from transformers import Qwen3_5ForConditionalGeneration
 
-    model = Qwen3_5ForConditionalGeneration.from_pretrained(ckpt, dtype=torch.float32).eval()
-    vis = model.model.visual
+    vis = _vision_tower(ckpt)
     os.makedirs(out_dir, exist_ok=True)
     stem = os.path.join(out_dir, f"vision_{capacity}")
     dim, hd = vis.config.hidden_size, vis.config.hidden_size // vis.config.num_heads
     args = (torch.zeros(capacity, 3 * TEMPORAL * PATCH * PATCH), torch.zeros(capacity, dim),
             torch.ones(capacity, 1, hd), torch.zeros(capacity, 1, hd), torch.zeros(1, 1, capacity))
-    torch.onnx.export(tower(vis), args, stem + ".onnx", input_names=["patches", "pos", "cos", "sin", "mask"],
-                      output_names=["embeds"], opset_version=17, dynamo=False)
+    with torch.no_grad():  # (the exporter traces forward only; kept activations only cost memory)
+        torch.onnx.export(tower(vis), args, stem + ".onnx", input_names=["patches", "pos", "cos", "sin", "mask"],
+                          output_names=["embeds"], opset_version=17, dynamo=False)
     table = vis.pos_embed.weight.detach().float().numpy()
     inv = vis.rotary_pos_emb.inv_freq.detach().float().numpy()
     np.savez(stem + ".npz", pos_embed=table, inv_freq=inv, patches=np.int64(capacity))
