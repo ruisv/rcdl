@@ -301,7 +301,7 @@ def test_the_cpu_and_rga_see_what_the_other_wrote(rga, request):
     assert p.returncode == 0, p.stdout + p.stderr
 
 
-@pytest.mark.parametrize("name", ["silero_vad_16k_fp16_{chip}.rknn", "yolov8n_{chip}.rknn"])
+@pytest.mark.parametrize("name", ["silero_vad_16k_fp16_{chip}.rknn", "yolov8n_{chip}.rknn", "yolov8n_{chip}.rnpu"])
 def test_a_model_reads_what_rga_wrote_last(rga, name):
     """RGA writes a model's input that the CPU has filled, right away and after a run whose input the
     CPU has read back: the result is that of RGA's content. Without the synchronisation before a run,
@@ -310,7 +310,9 @@ def test_a_model_reads_what_rga_wrote_last(rga, name):
     if not exe.exists():
         pytest.skip("build/rga_cpu_cache is not built")
     model = bm.require_model(name.format(chip="rk3576" if rga.npu_core_count() == 2 else "rk3588"))
-    p = subprocess.run([str(exe), "input", "100", str(model)], capture_output=True, text=True, timeout=300)
+    # (RCDL_OPEN_NPU=0: with it set, the .rnpu beside an .rknn would be loaded instead)
+    p = subprocess.run([str(exe), "input", "100", str(model)], capture_output=True, text=True, timeout=300,
+                       env=dict(os.environ, RCDL_OPEN_NPU="0"))
     print("\n" + p.stdout)
     assert p.returncode == 0, p.stdout + p.stderr
 
@@ -349,7 +351,8 @@ def test_what_rga_writes_after_a_failed_run(rga, tmp_path):
     if link.returncode != 0:
         pytest.skip("cannot link against librknnrt: " + link.stderr[-300:])
     p = subprocess.run([str(exe), "input", "60", str(model)], capture_output=True, text=True, timeout=300,
-                       env=dict(os.environ, RCDL_RKNNRT=str(shim), RKNN_BEHIND=behind, RKNN_RUN_CAN_FAIL="1"))
+                       env=dict(os.environ, RCDL_OPEN_NPU="0", RCDL_RKNNRT=str(shim), RKNN_BEHIND=behind,
+                                RKNN_RUN_CAN_FAIL="1"))
     print("\n" + p.stdout)
     assert p.returncode == 0 and "failed run, then RGA   20 rounds" in p.stdout, p.stdout + p.stderr
 
