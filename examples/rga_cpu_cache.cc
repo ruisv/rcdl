@@ -207,8 +207,8 @@ int seamInput(int rounds, const char* model) {
 /// setInput() with one picture, no run, then RGA writes another: the run must read the second. And the
 /// same with a run between the two, whose picture the CPU has read back.
 int filledBefore(int rounds, const char* model) {
-  Count c{"setInput, then RGA"}, d{"run, then RGA"};
-  if (rounds < 2) rounds = 2;
+  Count c{"setInput, then RGA"}, d{"run, then RGA"}, f{"CPU preproc, then RGA"};
+  if (rounds < 3) rounds = 3;
   rcdl::Engine engine(model), ref(model);
   const ImageView in = rcdl::engineInputView(engine, 0, PixelFormat::RGB888);
   if (in.fd < 0) return 0;
@@ -226,10 +226,16 @@ int filledBefore(int rounds, const char* model) {
     Image src = Image::alloc(in.width, in.height, PixelFormat::RGB888);
     fill(src, 40000u + std::uint32_t(r));
     noise(old.data(), old.size(), std::uint32_t(r));
-    engine.setInput(0, old.data(), old.size());
-    if (r % 2) engine.infer();
+    if (r % 3 == 2) {
+      Image before = Image::alloc(in.width, in.height, PixelFormat::RGB888);
+      fill(before, 50000u + std::uint32_t(r));
+      rcdl::cvtColor(in, before.view(), PreprocBackend::Cpu);
+    } else {
+      engine.setInput(0, old.data(), old.size());
+    }
+    if (r % 3 == 1) engine.infer();
     const auto* p = static_cast<const std::uint8_t*>(in.data);
-    for (std::size_t k = 0; r % 2 && k < in.bytes(); k += 64) sink = p[k];
+    for (std::size_t k = 0; r % 3 == 1 && k < in.bytes(); k += 64) sink = p[k];
     ImageView dev = in;
     dev.data = nullptr;
     rcdl::cvtColor(dev, src.deviceView(), PreprocBackend::Rga);
@@ -237,10 +243,10 @@ int filledBefore(int rounds, const char* model) {
     const std::vector<std::uint8_t> want = inMemory(src.deviceView());
     ref.setInput(0, want.data(), want.size());
     ref.infer();
-    (r % 2 ? d : c).add(results(engine), results(ref));
+    (r % 3 == 2 ? f : r % 3 ? d : c).add(results(engine), results(ref));
   }
   (void)sink;
-  return c.print() + d.print();
+  return c.print() + d.print() + f.print();
 }
 
 /// `filled` for an input of any type: its bytes as an RGBA picture, which RGA copies as they are. librknnrt

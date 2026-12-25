@@ -11,6 +11,7 @@
 #include "rcdl/core/status.h"
 #include "rcdl/preproc/image.h"
 #include "rcdl/preproc/letterbox_cpu.h"
+#include "../core/cache.h"
 
 namespace rcdl::detail {
 
@@ -56,6 +57,14 @@ class CpuView {
     synced_ = true;
   }
   ~CpuView() {
+    // An NPU input: its fd knows no sync, and hardware may write the next picture into it without a run
+    // in between. What is still in the cache would then come down over that picture. (By address:
+    // DMA_BUF_IOCTL_SYNC does nothing on this fd, and rknn_mem_sync() wants the context, unknown here.)
+    if (write_ && view_.fd >= 0 && view_.no_fd_sync) {
+      const std::size_t row = std::size_t(view_.width) * std::size_t(bytesPerPixel(view_.format));
+      if (row > 0) writeOutCache(view_.data, row, std::size_t(view_.height), view_.rowBytes());
+      else writeOutCache(view_.data, view_.bytes(), 1, 0);  // (planar)
+    }
     if (synced_) {
       try {
         dmaBufSyncEnd(view_.fd, true, write_);
