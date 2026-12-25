@@ -2832,12 +2832,6 @@ struct Model::Impl {
     }
     for (int i = 0; i < n_want; ++i)
       if (want[i] < 0 || want[i] >= n) fail("encode: a wanted position past the sequence");
-    if (n_want == 0) {
-      reset();
-      for (AttnNpu& A : attn_npu) A.synced = 0;
-      return;
-    }
-    const EncodePrune pr = planEncodePrune(n, state, want, n_want);
     const CallerPin pin(first_cpu);
     const auto t0 = Clock::now();
     reset();
@@ -2856,6 +2850,8 @@ struct Model::Impl {
       int32_t* r = &rpos[size_t(i) * 3];
       r[0] = r[1] = r[2] = i;
     }
+    if (n_want == 0) return;  // (nothing to compute; the ids are checked all the same)
+    const EncodePrune pr = planEncodePrune(n, state, want, n_want);
     try {
       if (opt.overlap && n > pass[kBlock].M)
         encodeLanes(hs.data(), n, state, qlo.data(), qhi.data(), pr);
