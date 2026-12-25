@@ -551,6 +551,12 @@ A `Model` is built for **one core** (`core` 0, 1 or 2) or for **all three**
     - by column bands, band b on core b mod 3, when a row needs column bands
       but there are too few kernels for that (or the convolution is
       depthwise).
+  - On the RK3588, a 1x1 convolution over one row of M pixels (a linear layer
+    over M tokens) is first read as h rows of w pixels, M = h x w, where
+    fewer tasks then fetch the weights: the memory is the same, a long row
+    no longer needs column bands, and the outputs of all published models
+    we tested are identical.
+    Off with `RCDL_NPU_FOLD_ROWS=0`.
   - A transposed convolution is split by input rows. A convolution with
     factors per output row or column runs on core 0.
   - A max pool and an upsample are split by channel groups; `Add` and
@@ -1158,6 +1164,7 @@ including `0`; the others say which values count.
 | `RCDL_NPU_LEAKY_LUT` | off | Set: int8 LeakyReLU through the lookup table instead of the BN stage's exact PReLU | First convolution built | Comparison, debugging |
 | `RCDL_NPU_UCLAMP` | 0 (off) | N in 0..1024: the scheduler's minimum utilisation (uclamp_min) for the thread that runs the model, during each run, and for the worker threads from their start. Silently not applied where the kernel or the permissions do not allow it. | Once per process | Tuning; off because it measured no better |
 | `RCDL_NPU_SPIN` | on | `0`: idle worker threads sleep during a run instead of spinning. That uses less CPU and runs slower under `schedutil`. | Once per process | Tuning |
+| `RCDL_NPU_FOLD_ROWS` | on | RK3588 only. `0`: a linear layer over M tokens always runs as one row of M pixels. By default a layer spread over the cores is read as h rows of w pixels where fewer tasks then fetch the weights. `all`: also in a model that runs on one core, where some models get slightly slower. The outputs of all published models we tested are identical in all three. | First convolution built | Comparison, tuning |
 | `RCDL_NPU_BIG_CORES` | on | `0`: no pinning of the run's thread and the worker threads to the fast cores | Once per process | Tuning |
 | `RCDL_NPU_KEEP_AWAKE` | off | Any non-empty value other than `0`: a thread of idle priority, pinned to the CPU that has served the most NPU interrupts (from the `.npu` lines of `/proc/interrupts`), spins while a model runs and for 2 ms after, so that the next interrupt finds that CPU awake | Once per process | Tuning; see below |
 
