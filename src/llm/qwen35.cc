@@ -4477,6 +4477,10 @@ const float* Model::feedEmbeddings(const float* rows, const int32_t* pos3, int n
 int Model::ropePosition() const { return p_->pos + p_->rope_delta; }
 
 void Model::encode(const int32_t* ids, int n, const float* rows, int state, const int32_t* group,
+                   const int32_t* want, int n_want, float* out) {
+  p_->encode(ids, n, rows, state, group, want, n_want, out, nullptr);
+}
+void Model::encode(const int32_t* ids, int n, const float* rows, int state, const int32_t* group,
                    const int32_t* want, int n_want, float* out, const int32_t* pos3) {
   p_->encode(ids, n, rows, state, group, want, n_want, out, pos3);
 }

@@ -217,12 +217,15 @@ class Model {
   /// positions in one run); convolution and sliding-window layers stay
   /// causal. Writes the final norm's output (the head's input, in the
   /// residual rotation's basis on a rotated w8 model) at the positions
-  /// want[0..n_want) to out ([n_want][hidden]). `pos3` ([n][3], optional):
-  /// each position's rotary position (temporal, height, width) — an image's
-  /// rows and the text around them; nullptr: position i takes (i, i, i).
-  /// Empties the context, before and after.
+  /// want[0..n_want) to out ([n_want][hidden]). Position i takes the rotary
+  /// position (i, i, i). Empties the context, before and after.
   void encode(const int32_t* ids, int n, const float* rows, int state, const int32_t* group,
-              const int32_t* want, int n_want, float* out, const int32_t* pos3 = nullptr);
+              const int32_t* want, int n_want, float* out);
+  /// The same with every position's rotary position in `pos3` ([n][3]:
+  /// temporal, height, width), for an image's rows and the text around them;
+  /// nullptr: as above.
+  void encode(const int32_t* ids, int n, const float* rows, int state, const int32_t* group,
+              const int32_t* want, int n_want, float* out, const int32_t* pos3);
   /// The vocabulary head's logits of `tokens` for `n` rows of encode()'s
   /// output, out [n][n_tokens]: each token's row of the head (the embedding
   /// table) dotted with each row, in float32.
