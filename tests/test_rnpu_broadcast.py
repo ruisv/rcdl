@@ -208,6 +208,44 @@ def test_a_convolution_without_kernel_shape(after, precision, tmp_path):
     judge(net, precision, tmp_path)
 
 
+@runs
+@pytest.mark.parametrize("extra", [(), ("--legal", "all")], ids=["", "legal all"])
+@pytest.mark.parametrize("precision", ["fp16", "int8"])
+@pytest.mark.parametrize("op", ["Max", "Min"])
+def test_a_bound_for_each_element(op, precision, extra, tmp_path):
+    """legal.py's form of it (x + relu(c - x)) takes one value per channel."""
+    for i, shape in enumerate([(1, 16, 16, 16), (1, 8, 8, 8)]):
+        net = Net(shape, 41 + i)
+        for c in shapes(shape):
+            net.out.append((net.add(op, [net.layer("x"), net.k(net.rng.uniform(-.5, .5, c).astype(F))]), None))
+            net.what.append(f"{op} {list(c)}")
+        (tmp_path / str(i)).mkdir()
+        judge(net, precision, tmp_path / str(i), extra=extra)
+
+
+@runs
+@pytest.mark.parametrize("precision", PRECISIONS)
+@pytest.mark.parametrize("two", [False, True], ids=["one scale", "two scales"])
+@pytest.mark.parametrize("shape,axis", [((1, 8, 8), -1), ((1, 16, 16), -1), ((1, 8, 8, 8), -1), ((1, 8, 8), 1), ((1, 16, 16, 16), 1)], ids=str)
+def test_a_layer_norm_written_out(shape, axis, two, precision, tmp_path):
+    """Its scale and bias after it; with two scales one normalisation feeds two products, as in an adaptive one."""
+    for tokens in ((False, True) if axis == -1 else (False,)):
+        for i, c in enumerate(shapes(shape)):
+            net = Net(shape, 23 + i)
+            a, u = net.add, lambda: net.k(net.rng.uniform(.5, 2, c).astype(F))  # noqa: E731
+            K = shape[-1]
+            x = a("MatMul", ["x", net.k((net.rng.standard_normal((K, K)) / np.sqrt(K)).astype(F))]) if tokens else net.layer("x")
+            d = a("Sub", [x, a("ReduceMean", [x], axes=[axis], keepdims=1)])
+            v = a("ReduceMean", [a("Pow", [d, net.k(F(2))])], axes=[axis], keepdims=1)
+            y = a("Div", [d, a("Sqrt", [a("Add", [v, net.k(F(1e-5))])])])
+            y, z = a("Add", [a("Mul", [y, u()]), u()]), a("Mul", [y, u()]) if two else None
+            net.out.append((a("Add", [y, z]) if two else y, None))
+            net.what.append(f"{'tokens' if tokens else 'map'}, constants {list(c)}")
+            e = tmp_path / f"{i}{tokens}"
+            e.mkdir()
+            judge(net, precision, e)
+
+
 @pytest.mark.parametrize("groups", [1, 4])
 @pytest.mark.parametrize("shape", [(1, 16, 16, 16), (1, 16, 16)], ids=name)
 def test_a_group_norm_written_out(shape, groups, tmp_path):
