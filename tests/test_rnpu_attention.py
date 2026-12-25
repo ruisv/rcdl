@@ -79,3 +79,21 @@ def test_psa_leaves_another_reader_alone(tmp_path):
     g.outputs.append("z")
     ir.probe(g, feeds)
     assert ir.psa_attention(g) == 0
+
+
+@pytest.mark.parametrize("scale,H,W", [(True, 20, 20), ("q", 20, 20), (True, 8, 12)])
+def test_psa_tokens_are_the_map_in_place(tmp_path, scale, H, W):
+    """--int8-linear: the attention is on the NPU, and the map's transpose and reshape to its tokens cost nothing:
+    no tensor is held twice, in one layout and the other."""
+    import rnpu.__main__ as compiler
+    from rnpu import mpack
+    f, feeds = _psa(tmp_path, 2, 32, 64, H, W, scale)
+    np.save(tmp_path / "x.npy", feeds["x"])
+    np.savez(tmp_path / "s.npz", in0=feeds["x"])
+    (tmp_path / "list").write_text(str(tmp_path / "x.npy") + "\n")
+    out = str(tmp_path / "psa.rnpu")
+    compiler.main([f, out, "--precision", "int8", "--int8-linear", "--plain-input", "--input-type", "f32", "--sample",
+                   str(tmp_path / "s.npz"), "--calib", str(tmp_path / "list")])
+    names = [t["name"] for t in mpack.loads(pathlib.Path(out).read_bytes())["tensors"]]
+    assert any(n.endswith(":s1@npu") for n in names)
+    assert not [n for n in names if "::chw@" in n or "::rows@" in n]

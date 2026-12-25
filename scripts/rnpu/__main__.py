@@ -233,6 +233,7 @@ def emit(em, g, inputs, P=None, args_=None):
         return name
 
     def need_cpu(t):
+        t = P.relaid.get(t, t) if P else t
         if not t or t in g.consts:
             return t
         if t in lazy and "cpu" not in loc.get(t, ()):
@@ -258,8 +259,7 @@ def emit(em, g, inputs, P=None, args_=None):
         r = P.resolve(t)
         if "npu" in loc.get(r, ()):
             return npu_entry(r)
-        need_cpu(r)
-        em.node("CpuToNpu", [r], [npu_entry(r)], **({"rows": 1} if r in P.rows else {}))
+        em.node("CpuToNpu", [need_cpu(r)], [npu_entry(r)], **({"rows": 1} if r in P.rows else {}))
         loc.setdefault(r, set()).add("npu")
         return npu_name(r)
 
@@ -436,8 +436,7 @@ def emit(em, g, inputs, P=None, args_=None):
                                 bs_ow_cfg=0x126)
                     else:
                         r = P.resolve(op.ins[0])
-                        need_cpu(r)
-                        em.node("CpuToNpu", [r], [nm], rows=1)
+                        em.node("CpuToNpu", [need_cpu(r)], [nm], rows=1)
                 yk = "y" if P.resolve(op.out) in P.f16t else "yf"
                 steps = [(o, ["xf" if i == "x" else i for i in ins], yk if out == "y" else out, a)
                          for o, ins, out, a in steps]
