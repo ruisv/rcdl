@@ -36,8 +36,7 @@ class RknnSession {
   std::uint64_t handle() const noexcept;
   /// Engine::swapInput(): `t` gets the other buffer.
   bool swapInput(int i, EngineTensor& t);
-  void run(bool non_block);
-  void wait(int timeout_ms);
+  void run();
   long lastRunMicros() const;
   std::string perfDetail() const;
   std::string sdkVersion() const;

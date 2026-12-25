@@ -204,8 +204,11 @@ keeps up; when it does not, results come slightly later, and 0 turns it off.
 changed with `Engine::swapInput()`, which you can use in a loop of your own.
 
 `Engine::dup()` may be called while other threads are in `infer()`: where librknnrt needs it, one
-waits for the other. Do not `dup()` an Engine, or any copy of it, while the first one is between
-`inferAsync()` and `wait()`; nothing checks this.
+waits for the other.
+
+An `Engine` cannot run in the background, with `.rknn` and `.rnpu` alike: `inferAsync()` is the same
+as `infer()`, and `wait()` returns at once. To keep working during a run, call `infer()` in a thread of
+its own; to run several at a time, give each thread a `dup()`, or use a pipeline.
 
 ---
 

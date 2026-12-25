@@ -109,8 +109,6 @@ class Engine {
   /// must not have changed since it was loaded (Error). The usual way to run
   /// one model on all three RK3588 cores concurrently.
   /// Other threads may be in infer() meanwhile: where librknnrt needs it, one waits for the other.
-  /// Do not dup() an Engine, or any copy of it, while the first one is between inferAsync() and
-  /// wait(); nothing checks this.
   std::unique_ptr<Engine> dup(NpuCore core = NpuCore::Auto) const;
 
   const std::string& path() const noexcept { return path_; }
@@ -168,7 +166,10 @@ class Engine {
 
   /// Run one inference (blocking). Outputs are valid until the next infer().
   void infer();
-  /// Run asynchronously (non-blocking rknn_run); pair with wait().
+  /// The same as infer(): neither librknnrt nor RCDL's own runtime can run in the background, so this
+  /// returns when the outputs are there, and throws what infer() would. wait() has nothing to wait for
+  /// and returns at once. To keep working during a run, call infer() in a thread of its own; to run
+  /// several at a time, dup() the Engine.
   void inferAsync();
   void wait(int timeout_ms = 0);
 
@@ -221,7 +222,6 @@ class Engine {
   std::vector<int> float_inputs_;  ///< see EngineOptions::float_inputs
   std::vector<Tensor> inputs_;
   std::vector<Tensor> outputs_;
-  bool async_pending_ = false;
 };
 
 }  // namespace rcdl

@@ -414,7 +414,6 @@ int Engine::inputFd(int i) const {
 
 bool Engine::swapInput(int i) {
   checkInput(i);
-  RCDL_REQUIRE(!async_pending_, "swapInput: a run started with inferAsync() has not been waited for");
   if (!open_) {
     // Not on this chip: librknnrt's outputs lost cache lines there, with and without this (cured in
     // RknnSession), and changing buffers between its runs has not been measured again since.
@@ -432,28 +431,17 @@ void Engine::infer() {
   if (open_) {
     for (int k = 0; k < int(inputs_.size()); ++k) open_->flush(k);
     open_->model->run();
-    async_pending_ = false;
     return;
   }
-  rk_->run(false);
-  async_pending_ = false;
+  rk_->run();
 }
 
-void Engine::inferAsync() {
-  if (open_) {  // runs to completion here; wait() then has nothing to wait for
-    for (int k = 0; k < int(inputs_.size()); ++k) open_->flush(k);
-    open_->model->run();
-    return;
-  }
-  rk_->run(true);
-  async_pending_ = true;
-}
+// librknnrt has no asynchronous run: its API reference lists rknn_wait() as supported on no chip. It
+// starts a job for non_block = 1 all the same, and rknn_wait() then fails: nothing says when the
+// buffers are free, and a program that ended while the job ran has left the NPU stuck until a reboot.
+void Engine::inferAsync() { infer(); }
 
-void Engine::wait(int timeout_ms) {
-  if (open_ || !async_pending_) return;
-  rk_->wait(timeout_ms);
-  async_pending_ = false;
-}
+void Engine::wait(int) {}
 
 const void* Engine::outputData(int i) const {
   checkOutput(i);

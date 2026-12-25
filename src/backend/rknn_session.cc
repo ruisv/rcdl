@@ -162,8 +162,8 @@ struct Context {
   std::shared_ptr<const Context> weights;     // whose weights these are, destroyed after this one; null: its own
   std::shared_ptr<const ModelSource> source;  // for further ones; null: rknn_dup_context makes them
   std::uint32_t flags = 0;                    // as given to rknn_init
-  // Held by a blocking run, by freeing its buffers, and by a copy made of this context: nothing says that librknnrt allows both
-  // at once. Never two of these at a time, and never from inferAsync() to wait().
+  // Held by a run, by freeing its buffers, and by a copy made of this context: nothing says that librknnrt allows both
+  // at once. Never two of these at a time.
   mutable Turn turn;
   Context() = default;
   Context(const Context&) = delete;
@@ -383,23 +383,9 @@ bool RknnSession::swapInput(int i, EngineTensor& t) {
   return true;
 }
 
-void RknnSession::run(bool non_block) {
-  if (!non_block) {
-    const std::lock_guard<Turn> alone(impl_->held->turn);
-    RCDL_CHECK(rkdl::rknn_run(impl_->ctx, nullptr));
-    impl_->syncOutputs();
-    return;
-  }
-  rknn_run_extend ext{};
-  ext.non_block = 1;
-  RCDL_CHECK(rkdl::rknn_run(impl_->ctx, &ext));
-}
-
-void RknnSession::wait(int timeout_ms) {
-  rknn_run_extend ext{};
-  ext.non_block = 0;
-  ext.timeout_ms = timeout_ms;
-  RCDL_CHECK(rkdl::rknn_wait(impl_->ctx, &ext));
+void RknnSession::run() {
+  const std::lock_guard<Turn> alone(impl_->held->turn);
+  RCDL_CHECK(rkdl::rknn_run(impl_->ctx, nullptr));
   impl_->syncOutputs();
 }
 

@@ -8,6 +8,8 @@ import gc
 import numpy as np
 import pytest
 
+import board_models as bm
+
 
 def test_load_and_infer(rcdl_mod, model_path):
     rcdl = rcdl_mod
@@ -92,3 +94,40 @@ def test_dup_context_matches(rcdl_mod, model_path):
     b = d.infer(x)
     for u, v in zip(a, b):
         np.testing.assert_allclose(u, v, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("ext", ["rknn", "rnpu"])
+def test_infer_async_is_a_whole_run(rcdl_mod, model_path, ext):
+    """infer_async() and wait(): the result of infer() for every input, several in a row, and an engine
+    that goes away in between leaves the NPU working. (rknn_wait() is not supported by librknnrt: wait()
+    raised for every .rknn, with the job still on the NPU.)"""
+    if not model_path.endswith("." + ext):
+        model_path = bm.require_model(f"yolov8n_{'rk3576' if rcdl_mod.npu_core_count() == 2 else 'rk3588'}.{ext}")
+    first = rcdl_mod.Engine(model_path)
+    rng = np.random.default_rng(3)
+
+    def some():
+        return [rng.integers(0, 256, size=first.input_shape(i), dtype=np.uint8) if first.input_dtype(i) == np.uint8
+                else rng.standard_normal(first.input_shape(i)).astype(np.float32) for i in range(first.num_inputs)]
+
+    xs = [some() for _ in range(4)]
+    want = [[o.copy() for o in first.infer(x)] for x in xs]
+    assert any(not np.array_equal(a, b) for a, b in zip(want[0], want[1]))  # (the input matters)
+    e = first.dup()
+    e._e.wait(0)  # nothing to wait for
+    for _ in range(3):
+        for x, w in zip(xs, want):
+            for i, v in enumerate(x):
+                e._e.set_input(i, v)
+            e._e.infer_async()
+            e._e.wait(1000)
+            e._e.wait(1000)
+            for i, o in enumerate(w):
+                np.testing.assert_array_equal(e._e.output_float(i), o)
+    e._e.infer_async()
+    copy = e.dup()  # (allowed at any time)
+    del e  # not waited for
+    gc.collect()
+    for eng in (copy, first):
+        for a, b in zip(eng.infer(xs[1]), want[1]):
+            np.testing.assert_array_equal(a, b)
