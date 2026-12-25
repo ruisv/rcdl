@@ -85,7 +85,7 @@ RCDL 的 NPU 运行时在 RK3588 的 NPU 上运行 `.rnpu` 模型。`.rnpu` 文�
 
 | | |
 |---|---|
-| SoC | RK3588 和 RK3588S（三个核：0、1、2）以及 RK3576（两个核：0、1），已验证。RK3576 的卷积和 DPU 寄存器与 RK3588 不同，所以有自己的任务生成代码（`src/npu/conv.cc` 和 `src/npu/eltwise.cc` 里的 `rk3576…`）；芯片型号从设备树读取。不支持 RK356x：`Device::open` 会拒绝并说明是哪种芯片。 |
+| SoC | RK3588 和 RK3588S（三个核：0、1、2）以及 RK3576（两个核：0、1），已验证。RK3576 的卷积和 DPU 寄存器与 RK3588 不同，所以有自己的任务生成代码（`src/npu/conv.cc` 和 `src/npu/eltwise.cc` 里的 `rk3576…`）；芯片型号从设备树读取。RK3588S2 / J / M 按 RK3588 处理，RK3576S / J / M 按 RK3576 处理。RK3582 和 RK3583 也按 RK3588 处理；厂商驱动不启用第三个核时（RK3583），RCDL 只用两个核。这些型号都没有实测过。不支持 RK356x 和其他 Rockchip 芯片：`Device::open` 会拒绝并说明是哪种芯片。读不到设备树时（某些容器里）当作 RK3588。 |
 | 内核 | 带 rknpu DRM 驱动的瑞芯微 BSP 6.1 内核。已在 6.1.118 和 6.1.141 内核上用 rknpu 0.9.8 验证，也在 rknpu-rcdl 上验证过。不支持主线内核（`rocket` 驱动）。 |
 | 驱动接口 | `src/npu/rknpu_abi.h` 中的结构体与 rknpu 0.9.x 一致，其大小在编译期检查。运行时会读取驱动版本（`Device::driverVersion()`），但不会拒绝其他版本。 |
 | 设备节点 | rknpu 驱动的一个 DRM 节点，以读写方式打开。不给路径时，运行时依次尝试 `/dev/dri/renderD128` 到 `renderD191`，然后是 `/dev/dri/card0` 到 `card15`。 |
@@ -459,6 +459,7 @@ CPU 内核（`src/npu/cpu_ops.cc`、`src/npu/cpu_index.cc`）都是 float32 的�
 | `Core012`、`All` | 全部三个核（`kAllCores`） |
 | `Auto`（默认） | 本进程中 Engine 最少的那个核（数量相同时取编号最小的），在 Engine 创建时选定 |
 | `Core01` | 核 0 或核 1 中 Engine 较少的那个 |
+| 其他组合，例如核 0 加核 2 | 拒绝 |
 
 `Engine::assignedCore()`（Python 中为 `assigned_core`）给出结果：0、1、2，或者 3 表示三核。
 多个 `Auto` 的 Engine 会分散到各个核上：三个 YOLOv8n Engine 从全部挤在核 0 上的每秒 81 帧，

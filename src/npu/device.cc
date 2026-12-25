@@ -99,9 +99,10 @@ Device Device::open(const std::string& path, int domain) {
   // The register maps are the RK3588's and the RK3576's. On another chip every job
   // times out and the driver resets the NPU, so say what is wrong instead.
   const rcdl::detail::Soc chip = rcdl::detail::soc();
-  if (chip == rcdl::detail::Soc::Rk356x)
-    throw Error(-1, std::string("RCDL npu: RCDL's own NPU stack (.rnpu models) runs on the RK3588 and the RK3576 only, and this is an ") +
-                        rcdl::detail::socName(chip) + ". Use an .rknn model compiled for this chip.");
+  if (chip == rcdl::detail::Soc::Rk356x || chip == rcdl::detail::Soc::Other)
+    throw Error(-1, "RCDL npu: RCDL's own NPU stack (.rnpu models and LLMs) runs on the RK3588 and the RK3576 only, and this chip is \"" +
+                        rcdl::detail::board().name + "\". Use an .rknn model compiled for this chip" +
+                        (chip == rcdl::detail::Soc::Other ? ", or a later version of RCDL if one supports it." : "."));
   std::vector<std::string> candidates;
   if (!path.empty()) {
     candidates.push_back(path);
@@ -135,6 +136,7 @@ Device Device::open(const std::string& path, int domain) {
     d.domain_ = domain;
     d.fd_->domain = domain;
     d.rk3576_ = chip == rcdl::detail::Soc::Rk3576;
+    d.cores_ = rcdl::detail::boardNpuCores();
     return d;
   }
   if (!denied.empty())
@@ -216,11 +218,11 @@ int64_t Device::submitAllCores(const Buffer& tasks, const uint32_t starts[3], co
   s.task_start = 0;
   s.task_number = total;
   s.task_obj_addr = tasks.objAddr();
-  s.core_mask = coreCount() == 2 ? 3u : 7u;
+  s.core_mask = (1u << ncores) - 1u;
   s.fence_fd = -1;
   s.iommu_domain_id = uint32_t(domain_);
   // With three cores (RK3588) the driver reads slots 2, 3 and 4; with two
-  // (RK3576) slots 0 and 1.
+  // (RK3576, RK3583) slots 0 and 1.
   for (int c = 0; c < ncores; ++c)
     s.subcore_task[(ncores == 3 ? 2 : 0) + c] = {starts[c], counts[c]};
   if (xioctl(fd(), abi::kIoctlSubmit, &s) < 0) {
@@ -294,7 +296,7 @@ Buffer Buffer::small(const Device& dev, size_t size, uint32_t core_mask) {
   std::lock_guard<std::mutex> lock(dev.fd_->small_mutex);
   std::shared_ptr<Buffer> block = dev.fd_->small_block.lock();
   if (!block || dev.fd_->small_used + bytes > block->size()) {
-    block = std::make_shared<Buffer>(dev, kSmallBlock, kCacheable, dev.isRk3576() ? 3u : 7u);
+    block = std::make_shared<Buffer>(dev, kSmallBlock, kCacheable, (1u << dev.coreCount()) - 1u);
     dev.fd_->small_block = block;
     dev.fd_->small_used = 0;
   }

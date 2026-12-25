@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 #if defined(__ANDROID__)
 #include <sys/system_properties.h>
@@ -12,24 +13,34 @@
 
 namespace rcdl::detail {
 
-/// Unknown: a chip not listed here, or neither a readable device tree nor an NPU
-/// device. Callers then do what they do on an RK3588.
-enum class Soc { Unknown, Rk3588, Rk3576, Rk356x };
+/// Unknown: neither a readable device tree nor an NPU device, or no Rockchip chip
+/// in them. Callers then do what they do on an RK3588. Other: a Rockchip chip that
+/// is not listed here; RCDL's own NPU stack refuses it.
+enum class Soc { Unknown, Rk3588, Rk3576, Rk356x, Other };
 
 /// The chip named in a device tree's root `compatible`: NUL-separated
 /// "vendor,name" strings, the board's first and the chip's last
 /// ("friendlyelec,nanopc-t6", "rockchip,rk3588"). Only the "rockchip," entries
-/// count, by prefix: an RK3588S board may say rk3588s, rk3588 or both.
-inline Soc socFromCompatible(const std::string& compatible) {
+/// count, by prefix: an RK3588S board may say rk3588s, rk3588 or both, and the
+/// RK3588's J, M and S2 and the RK3576's J, M and S begin with their names too.
+/// The RK3582 and the RK3583 are RK3588s with some cores switched off. A name that
+/// is listed counts before one that is not. `name`: the chip's, without the vendor.
+inline Soc socFromCompatible(const std::string& compatible, std::string* name = nullptr) {
   Soc found = Soc::Unknown;
   for (std::size_t at = 0; at < compatible.size();) {
     std::size_t end = compatible.find('\0', at);
     if (end == std::string::npos) end = compatible.size();
     const std::string one = compatible.substr(at, end - at);
     const auto is = [&](const char* prefix) { return one.rfind(prefix, 0) == 0; };
-    if (is("rockchip,rk3588")) found = Soc::Rk3588;
-    else if (is("rockchip,rk3576")) found = Soc::Rk3576;
-    else if (is("rockchip,rk3566") || is("rockchip,rk3568") || is("rockchip,rk3562")) found = Soc::Rk356x;
+    Soc s = Soc::Unknown;
+    if (is("rockchip,rk3588") || is("rockchip,rk3582") || is("rockchip,rk3583")) s = Soc::Rk3588;
+    else if (is("rockchip,rk3576")) s = Soc::Rk3576;
+    else if (is("rockchip,rk3566") || is("rockchip,rk3567") || is("rockchip,rk3568") || is("rockchip,rk3562")) s = Soc::Rk356x;
+    else if (is("rockchip,") && (found == Soc::Unknown || found == Soc::Other)) s = Soc::Other;
+    if (s != Soc::Unknown) {
+      found = s;
+      if (name) *name = one.substr(9);
+    }
     at = end + 1;
   }
   return found;
@@ -66,16 +77,22 @@ inline std::string npuDeviceCompatible(const std::string& devices) {
   return found;
 }
 
-/// The chip by the device tree's root `compatible` file, or by the NPU device where that says nothing.
-inline Soc socFrom(const std::string& compatible_file, const std::string& devices) {
+/// A device-tree property's bytes ("" when it cannot be read).
+inline std::string readProperty(const std::string& path) {
   std::string text;
-  if (std::FILE* f = std::fopen(compatible_file.c_str(), "rb")) {
+  if (std::FILE* f = std::fopen(path.c_str(), "rb")) {
     char buf[1024];
     text.assign(buf, std::fread(buf, 1, sizeof(buf), f));
     std::fclose(f);
   }
-  const Soc tree = socFromCompatible(text);
-  return tree != Soc::Unknown ? tree : socFromCompatible(npuDeviceCompatible(devices));
+  return text;
+}
+
+/// The chip by the device tree's root `compatible` file, or by the NPU device where that says nothing.
+/// `name`: as in socFromCompatible.
+inline Soc socFrom(const std::string& compatible_file, const std::string& devices, std::string* name = nullptr) {
+  const Soc tree = socFromCompatible(readProperty(compatible_file), name);
+  return tree != Soc::Unknown ? tree : socFromCompatible(npuDeviceCompatible(devices), name);
 }
 
 /// Chip named by an Android board/SoC property (case-insensitive substring),
@@ -92,44 +109,77 @@ inline Soc socFromBoardName(const std::string& name) {
   return Soc::Unknown;
 }
 
-/// This board's chip, read once.
-inline Soc soc() noexcept {
-  static const Soc s = []() noexcept {
+/// This board's chip and its name there, read once. RCDL_SOC names another one
+/// ("rk3588", "rk3576"): for bringing RCDL up on a new chip only, a wrong one
+/// hangs the NPU.
+struct Board {
+  Soc soc = Soc::Unknown;
+  std::string name;
+};
+inline const Board& board() noexcept {
+  static const Board b = []() noexcept {
+    Board r;
     try {
-      const Soc found = socFrom("/proc/device-tree/compatible", "/sys/bus/platform/devices");
-      if (found != Soc::Unknown) return found;
+      const char* e = std::getenv("RCDL_SOC");
+      r.soc = e && *e ? socFromCompatible("rockchip," + std::string(e), &r.name)
+                      : socFrom("/proc/device-tree/compatible", "/sys/bus/platform/devices", &r.name);
 #if defined(__ANDROID__)
-      // Android 10+ SELinux (untrusted_app, enforcing) denies the device-tree
-      // "compatible" node (sysfs_dev). Fall back to exported system properties
-      // (ro.board.platform / ro.soc.model / ro.product.board are readable by
-      // app domains) so unprivileged processes still detect RK3576 vs RK3588.
-      for (const char* key : {"ro.board.platform", "ro.soc.model", "ro.product.board"}) {
-        char value[PROP_VALUE_MAX] = {0};
-        if (__system_property_get(key, value) > 0) {
-          const Soc named = socFromBoardName(value);
-          if (named != Soc::Unknown) return named;
+      if (r.soc == Soc::Unknown && !(e && *e)) {
+        for (const char* key : {"ro.board.platform", "ro.soc.model", "ro.product.board"}) {
+          char value[PROP_VALUE_MAX] = {0};
+          if (__system_property_get(key, value) > 0) {
+            r.soc = socFromBoardName(value);
+            if (r.soc != Soc::Unknown) {
+              r.name = value;
+              break;
+            }
+          }
         }
       }
 #endif
-      return found;
     } catch (...) {
-      return Soc::Unknown;
     }
+    return r;
   }();
-  return s;
+  return b;
 }
+inline Soc soc() noexcept { return board().soc; }
 
 inline const char* socName(Soc s) noexcept {
   switch (s) {
     case Soc::Rk3588: return "RK3588";
     case Soc::Rk3576: return "RK3576";
     case Soc::Rk356x: return "RK356x";
+    case Soc::Other: return "unlisted Rockchip chip";
     default: return "unknown chip";
   }
 }
 
 /// NPU cores: three on an RK3588 (and where the chip is not known), two on an
-/// RK3576, one on an RK356x.
-inline int npuCores(Soc s) noexcept { return s == Soc::Rk3576 ? 2 : s == Soc::Rk356x ? 1 : 3; }
+/// RK3576, one on an RK356x. `cells`: the `nvmem-cell-names` of the NPU's node
+/// (NUL-separated). An RK3588 with a cell "cores" there is one whose third core is
+/// off (RK3583, and any RK3582 like it): the driver then runs cores 0 and 1 only.
+inline int npuCores(Soc s, const std::string& cells = {}) noexcept {
+  if (s != Soc::Rk3588) return s == Soc::Rk3576 ? 2 : s == Soc::Rk356x ? 1 : 3;
+  for (std::size_t at = 0; at < cells.size();) {
+    std::size_t end = cells.find('\0', at);
+    if (end == std::string::npos) end = cells.size();
+    if (cells.compare(at, end - at, "cores") == 0) return 2;
+    at = end + 1;
+  }
+  return 3;
+}
+
+/// The NPU cores of this board, read once.
+inline int boardNpuCores() noexcept {
+  static const int n = []() noexcept {
+    try {
+      return npuCores(soc(), readProperty("/proc/device-tree/npu@fdab0000/nvmem-cell-names"));
+    } catch (...) {
+      return npuCores(soc());
+    }
+  }();
+  return n;
+}
 
 }  // namespace rcdl::detail

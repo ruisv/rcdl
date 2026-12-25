@@ -40,8 +40,8 @@ class Device {
   bool iommu() const { return iommu_; }
   /// True when the NPU is an RK3576 (its compute-register map differs from the RK3588's).
   bool isRk3576() const { return rk3576_; }
-  /// Compute cores this NPU has: 3 on an RK3588, 2 on an RK3576.
-  int coreCount() const { return rk3576_ ? 2 : 3; }
+  /// Compute cores this NPU has: 3 on an RK3588 (2 where the third is off: RK3583), 2 on an RK3576.
+  int coreCount() const { return cores_; }
 
   /// Runs `task_count` descriptors from `tasks` (an array of abi::Task) on the
   /// core in `core_mask` (one bit: 1, 2 or 4; RK3576 has cores 0 and 1).
@@ -76,6 +76,7 @@ class Device {
   uint32_t drv_version_ = 0;
   bool iommu_ = false;
   bool rk3576_ = false;
+  int cores_ = 3;
   int domain_ = 0;
   friend class Buffer;
 };

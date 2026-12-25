@@ -108,8 +108,11 @@ int openCore(NpuCore c) {
     case NpuCore::Core01: return npu::kAllCores;  // (both of an RK3576's cores; see initOpen)
     case NpuCore::Core012:
     case NpuCore::All: return npu::kAllCores;
-    default: return 0;
+    case NpuCore::Auto:
+    case NpuCore::Core0: return 0;
   }
+  throw Error(-1, "RCDL: NpuCore mask " + std::to_string(int(c)) +
+                      " cannot run an .rnpu model: one core, Core012 or All (Core01: one of the two)");
 }
 
 /// How many open engines of this process hold each core. An engine whose
@@ -289,7 +292,7 @@ std::uint64_t Engine::handle() const noexcept { return rk_ ? rk_->handle() : 0; 
 
 bool Engine::rknnSupported() noexcept { return detail::rknnBuilt(); }
 
-int npuCoreCount() noexcept { return detail::npuCores(detail::soc()); }
+int npuCoreCount() noexcept { return detail::boardNpuCores(); }
 
 void detail::requireCores(NpuCore core) {
   if (core == NpuCore::Auto || core == NpuCore::All) return;

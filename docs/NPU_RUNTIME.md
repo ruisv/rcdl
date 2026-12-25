@@ -97,7 +97,7 @@ the rest of RCDL.
 
 | | |
 |---|---|
-| SoC | RK3588 and RK3588S (three cores: 0, 1, 2) and RK3576 (two cores: 0, 1), verified. The RK3576's convolution and DPU registers differ from the RK3588's, so it has task emitters of its own (`rk3576…` in `src/npu/conv.cc` and `src/npu/eltwise.cc`); the chip is read from the device tree. RK356x is not supported: `Device::open` refuses it and names the chip. |
+| SoC | RK3588 and RK3588S (three cores: 0, 1, 2) and RK3576 (two cores: 0, 1), verified. The RK3576's convolution and DPU registers differ from the RK3588's, so it has task emitters of its own (`rk3576…` in `src/npu/conv.cc` and `src/npu/eltwise.cc`); the chip is read from the device tree. The RK3588S2, J and M and the RK3576S, J and M count as the RK3588 and the RK3576. The RK3582 and the RK3583 count as RK3588s; where the vendor driver leaves the third core out (RK3583), RCDL uses two cores. None of these variants has been tested. RK356x and every other Rockchip chip are not supported: `Device::open` refuses them and names the chip. Where the device tree cannot be read (some containers), the chip is taken for an RK3588. |
 | Kernel | A Rockchip BSP 6.1 kernel with the rknpu DRM driver. Verified with rknpu 0.9.8 on 6.1.118 and 6.1.141 kernels, and with rknpu-rcdl. Mainline kernels (the `rocket` driver) are not supported. |
 | Driver interface | The structures in `src/npu/rknpu_abi.h` are rknpu 0.9.x's, and their sizes are checked at compile time. The runtime reads the driver's version (`Device::driverVersion()`) but does not refuse other versions. |
 | Device node | A DRM node of the rknpu driver, opened read-write. Without an explicit path the runtime tries `/dev/dri/renderD128` to `renderD191`, then `/dev/dri/card0` to `card15`. |
@@ -570,6 +570,7 @@ A `Model` is built for **one core** (`core` 0, 1 or 2) or for **all three**
 | `Core012`, `All` | All three (`kAllCores`) |
 | `Auto` (default) | The core with the fewest engines of this process (the lowest of equals), chosen when the engine is made |
 | `Core01` | Core 0 or 1, the one with fewer engines |
+| Any other mask, such as cores 0 and 2 | Refused |
 
 `Engine::assignedCore()` (Python: `assigned_core`) says which: 0, 1, 2, or 3
 for all three. Several engines with `Auto` spread over the cores: three

@@ -54,7 +54,12 @@ def test_the_launch_files_count_the_same_cores(tmp_path, compatible, npu, cores)
         (tmp_path / "devices" / "10000000.npu" / "uevent").write_bytes(b"OF_COMPATIBLE_0=rockchip,rk3568-other\n")
         (tmp_path / "devices" / "27700000.npu" / "uevent").write_bytes(
             b"DRIVER=RKNPU\nOF_NAME=npu\nOF_COMPATIBLE_0=" + npu + b"\nOF_COMPATIBLE_N=1\n")
-    assert space["npu_cores"](str(path), str(tmp_path / "devices")) == cores
+    assert space["npu_cores"](str(path), str(tmp_path / "devices"), str(tmp_path / "none")) == cores
+    # an RK3583: an RK3588 whose NPU node names a cell "cores" has two
+    cells = tmp_path / "cells"
+    cells.write_bytes(b"specification_serial_number\0cores\0")
+    known = b"rk3588" in (compatible or b"") + (npu or b"")
+    assert space["npu_cores"](str(path), str(tmp_path / "devices"), str(cells)) == (2 if known else cores)
 
 
 def _chip():
