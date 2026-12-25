@@ -148,3 +148,20 @@ def test_operator(op, tmp_path):
     assert not wrong, f"{op}: computed and wrong: {wrong}"
     if op in FULL:
         assert all(res.values()), f"{op}: not supported any more: {[n for n, v in res.items() if not v]}"
+
+
+@pytest.mark.parametrize("mode", ["constant", "edge", "reflect", "wrap"])
+@pytest.mark.parametrize("pads", [(2, 1), (-1, 2), (2, -1), (-1, -2), (1, -1, 0, 2), (-1, 2, 2, -2)])
+def test_pad_that_also_cuts(mode, pads, tmp_path):
+    """A negative pad cuts, and the other end is filled from what is left (onnxruntime's results)."""
+    import onnxruntime as ort
+    x = np.arange(6 if len(pads) == 2 else 24, dtype=np.float32).reshape((6,) if len(pads) == 2 else (4, 6)) + 1
+    n = x.ndim
+    out = [s + pads[k] + pads[k + n] for k, s in enumerate(x.shape)]
+    p = np.array(pads, np.int64)
+    m = h.make_model(h.make_graph([h.make_node("Pad", ["x", "p"], ["y"], mode=mode)], "pad", [
+        h.make_tensor_value_info("x", T.FLOAT, x.shape), h.make_tensor_value_info("p", T.INT64, p.shape)],
+        [h.make_tensor_value_info("y", T.FLOAT, out)]), opset_imports=[h.make_opsetid("", 19)])
+    m.ir_version = 10
+    want = ort.InferenceSession(m.SerializeToString(), providers=["CPUExecutionProvider"]).run(None, {"x": x, "p": p})
+    assert _run("pad", m, [x, p], want, str(tmp_path)) is True

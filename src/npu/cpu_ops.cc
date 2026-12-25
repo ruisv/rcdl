@@ -1828,8 +1828,10 @@ Kernel buildPad(const Value& n, Tensor* x, Tensor* y) {
             i = ((i % per) + per) % per;
             if (i >= D) i = per - i;
           }
-        } else {  // wrap
-          i = ((i % D) + D) % D;
+        } else {  // wrap: what a negative pad cuts off is not repeated
+          const int64_t lo = std::min(D - 1, std::max<int64_t>(0, -pads[d])), hi = std::min(D, out[d] - pads[d]);
+          const int64_t kept = std::max<int64_t>(1, hi - lo);
+          i = lo + (((i - lo) % kept) + kept) % kept;
         }
       }
       from[d].push_back(i * ist[d]);
