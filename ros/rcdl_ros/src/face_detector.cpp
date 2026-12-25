@@ -149,18 +149,12 @@ class FaceDetector : public ModelNode {
       if (bgr_.width() != v.width || bgr_.height() != v.height)
         bgr_ = rcdl::Image::alloc(v.width, v.height, rcdl::PixelFormat::BGR888);
       rcdl::cvtColor(bgr_.deviceView(), v, rcdl::PreprocBackend::Auto, rcdl::YuvColorSpace());
-      bgr_.syncStart(true, false);
       const rcdl::ImageView host = bgr_.view();
-      try {
-        for (std::size_t i = 0; i < found.size(); ++i) {
-          const std::vector<rcdl::EmbedMatch> m = bank_->search(recognizer_->embed(host, landmarks(found[i]).data()), 1);
-          if (!m.empty()) who[i] = m[0];
-        }
-      } catch (...) {
-        bgr_.syncEnd(true, false);
-        throw;
+      const rcdl::CpuReads once(host);  // (one cache synchronisation for all the faces)
+      for (std::size_t i = 0; i < found.size(); ++i) {
+        const std::vector<rcdl::EmbedMatch> m = bank_->search(recognizer_->embed(host, landmarks(found[i]).data()), 1);
+        if (!m.empty()) who[i] = m[0];
       }
-      bgr_.syncEnd(true, false);
     }
     auto faces = std::make_unique<rcdl_msgs::msg::PoseDetectionArray>();
     auto dets = std::make_unique<vision_msgs::msg::Detection2DArray>();
