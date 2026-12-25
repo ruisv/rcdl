@@ -352,7 +352,7 @@ print(m.chat([{"role": "user", "content": [
 - `reply(...)` 同样逐段返回，但思考和正文分开，并支持停止文本：迭代得到 `("reasoning" | "content", 文本)`，结束后可读
   `message`（含工具调用）、`finish_reason`、`prompt_tokens`、`cached_tokens`、`new_tokens` 和 `thinking_tokens`。
   `cancel()` 可以从任意线程结束它，在下一个 token 处停下（正在读入的 prompt 会先读完）。`rcdl.llm.client.reply()`
-  对服务端做同样的事，那里 `cancel()` 之后迭代立即结束。
+  对服务端做同样的事，那里 `cancel()` 之后迭代立即结束；连接还在建立时，要等它建立或失败。
 - `generate(prompt, ...)` 和 `stream(prompt, ...)` 接受原始 prompt，不套对话模板。
 - `generate_ids(ids, ...)` 直接处理 token id。
 - `encode(text)` 和 `decode(ids)` 在文本和 token id 之间转换。`chat_prompt(messages)` 返回对话模板渲染出的 prompt。
