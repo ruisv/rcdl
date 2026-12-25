@@ -19,22 +19,17 @@ bcdff6db348bb0dd plain | short
 fd2f8dee37853d96 plain | short, thinking
 d224545b7e06e4ef plain | short, thinking | stream
 249615687501e44c plain | logprobs
-5e66d3e4c712667a plain | logprobs | stream, gathered
 0ae35b5c8bfc3e5f plain | logprobs | stream
 9b15156f1fdb9aae plain | logprobs, stop
-0e05b725cc89a35c plain | logprobs, stop | stream, gathered
 697cfc561cb3700c plain | logprobs, stop | stream
 04fd6c9075b32cbf plain | logprobs, stop at once
-c5724b29bcb69573 plain | logprobs, stop at once | stream, gathered
 1b3fc6a5acbdc110 plain | logprobs, stop at once | stream
 99d23425055b8a0d plain | completion
 ea1fe4f86666663d plain | completion | stream
 5bc7f4d0657b8e53 plain | completion | stream, usage
 890340079b71c7e1 plain | completion, all
-ab4798f2b22b7ef5 plain | completion, all | stream, gathered
 b3cd158ea1ff46f0 plain | completion, all | stream
 6f6d3b47957a6851 plain | completion, short
-f9b7ac5c8c0e90f5 plain | completion, short | stream, gathered
 0ded114246b977f7 plain | completion, short | stream
 38256790dc504b1c chinese | chat
 b43aecb65272cd5c chinese | chat | stream
@@ -57,22 +52,17 @@ e9f8e3322307fa32 chinese | short | stream
 a6546b6f447b7934 chinese | short, thinking
 aa847ef385187c13 chinese | short, thinking | stream
 491e43a3258e688b chinese | logprobs
-a931e14a1a6ee4c5 chinese | logprobs | stream, gathered
 06eee4cb2a17f11e chinese | logprobs | stream
 1d1cdbb37d26a175 chinese | logprobs, stop
-100a12cec4ac77ae chinese | logprobs, stop | stream, gathered
 82ea9b0ca96c2b94 chinese | logprobs, stop | stream
 23dd40e56dc15ec0 chinese | logprobs, stop at once
-081d6e8ca3d7d552 chinese | logprobs, stop at once | stream, gathered
 e637abd61006a4a3 chinese | logprobs, stop at once | stream
 a47052af46a28b13 chinese | completion
 d4d08ec772b7a23e chinese | completion | stream
 6092568db76604f6 chinese | completion | stream, usage
 86119b344db55958 chinese | completion, all
-80cf5e6f029a16e3 chinese | completion, all | stream, gathered
 5f44c2faae74b6f3 chinese | completion, all | stream
 ef8474720f614843 chinese | completion, short
-228beee0cd4f11b7 chinese | completion, short | stream, gathered
 02f28f37eb3bc0ab chinese | completion, short | stream
 1093cac717eef73b thinks | chat
 b699541d39d3e26f thinks | chat | stream
@@ -95,22 +85,17 @@ fdf2e58478dbcd44 thinks | short
 fc2e185d6333d2ca thinks | short, thinking
 f24fc14b9597eb5a thinks | short, thinking | stream
 9c0be58fd36406bd thinks | logprobs
-60e7a832628af711 thinks | logprobs | stream, gathered
 7209258ce724cb93 thinks | logprobs | stream
 a1f4994dcfd3b779 thinks | logprobs, stop
-69ea846d328421f1 thinks | logprobs, stop | stream, gathered
 4821ce069b8d33ec thinks | logprobs, stop | stream
 b91c46af547c6879 thinks | logprobs, stop at once
-393c0624c5b80329 thinks | logprobs, stop at once | stream, gathered
 40f4c16bf35806df thinks | logprobs, stop at once | stream
 52d76ed4966d7b3d thinks | completion
 d91cd1e48a6770dd thinks | completion | stream
 04621b0763fba391 thinks | completion | stream, usage
 b8194d3cb1f9fe91 thinks | completion, all
-f88bd793e84bdb86 thinks | completion, all | stream, gathered
 4619ae294cd79b03 thinks | completion, all | stream
 36d27c0ac225e2e3 thinks | completion, short
-ef18996f4fd43abc thinks | completion, short | stream, gathered
 763cc4670867ab81 thinks | completion, short | stream
 930acf130dc319ef opens | chat
 ecf57b6718bf2548 opens | chat | stream
@@ -133,22 +118,17 @@ b5fcdd8c162495c6 opens | short | stream
 7142075a6c8b81cd opens | short, thinking
 910884ff2504d3e7 opens | short, thinking | stream
 8323aeb23b6f2f3d opens | logprobs
-b113463de4d42ea2 opens | logprobs | stream, gathered
 d3f8572adf367a2e opens | logprobs | stream
 f27745bcbfaecc81 opens | logprobs, stop
-7a4490098608deac opens | logprobs, stop | stream, gathered
 4c150028cfb47805 opens | logprobs, stop | stream
 f27745bcbfaecc81 opens | logprobs, stop at once
-da1643d2b8a461f0 opens | logprobs, stop at once | stream, gathered
 142e44b74f9e1719 opens | logprobs, stop at once | stream
 e70b14515f19e0e7 opens | completion
 b26c74382af95a4f opens | completion | stream
 059ae15fd16b5e9f opens | completion | stream, usage
 a62b447ebca404ef opens | completion, all
-af08eb2cc7692d1e opens | completion, all | stream, gathered
 3f462576a01db0c5 opens | completion, all | stream
 4361890478907eba opens | completion, short
-73606d29c19d34c8 opens | completion, short | stream, gathered
 9f53b493a638b996 opens | completion, short | stream
 60e2319dbef5efd3 only thinks | chat
 f7487c1de0419aae only thinks | chat | stream
@@ -171,22 +151,17 @@ fd4976e66c9778b3 only thinks | short | stream
 c67148b8d4039b63 only thinks | short, thinking
 da14e19f4e19695d only thinks | short, thinking | stream
 826f0636b42fa7f1 only thinks | logprobs
-aa78133280b68c9e only thinks | logprobs | stream, gathered
 c12203aa1299055d only thinks | logprobs | stream
 caea9e40fcd52217 only thinks | logprobs, stop
-cd58dcbdd1dd8089 only thinks | logprobs, stop | stream, gathered
 6ce8e0df2cb7339f only thinks | logprobs, stop | stream
 caea9e40fcd52217 only thinks | logprobs, stop at once
-1da43ae4bc6c90f6 only thinks | logprobs, stop at once | stream, gathered
 aaddcb25f79fb353 only thinks | logprobs, stop at once | stream
 1ef01f545c514ff4 only thinks | completion
 edff0bc9879bde57 only thinks | completion | stream
 e06090b72766e5e9 only thinks | completion | stream, usage
 bdcb6bfc2a1519e3 only thinks | completion, all
-7ec309a17bfc2c17 only thinks | completion, all | stream, gathered
 89edf7e5e4158526 only thinks | completion, all | stream
 8f382b3063abca78 only thinks | completion, short
-2a9c41589ed65f62 only thinks | completion, short | stream, gathered
 5ae13cd0051b4328 only thinks | completion, short | stream
 2699bdd1277907b7 call | chat
 7ae3317166c71a3d call | chat | stream
@@ -209,22 +184,17 @@ f7079864a79c4ba2 call | short | stream
 c7f53129312686b7 call | short, thinking
 bc810cb6a3a6bedd call | short, thinking | stream
 165d60c3ba146106 call | logprobs
-0243f0cf77fabc7e call | logprobs | stream, gathered
 309baba341906ee4 call | logprobs | stream
 52928db9b9b7df69 call | logprobs, stop
-a07e362cbda2bdbd call | logprobs, stop | stream, gathered
 7547109b74b28cd5 call | logprobs, stop | stream
 52928db9b9b7df69 call | logprobs, stop at once
-b77a343b947b472f call | logprobs, stop at once | stream, gathered
 257f136ae7cc5118 call | logprobs, stop at once | stream
 32db4b07070a101a call | completion
 f4a5700f37b85a83 call | completion | stream
 d79ab34b7f0f5a48 call | completion | stream, usage
 a454fa5c3bedc6dd call | completion, all
-97aed3b54c0e63a2 call | completion, all | stream, gathered
 d312239d76b2e1f9 call | completion, all | stream
 d23ba79bcf70ef3f call | completion, short
-acd631f410f0d0c3 call | completion, short | stream, gathered
 f2434749cae222cd call | completion, short | stream
 f3de85ffd6db3d9b two calls | chat
 557c4a8a2096077d two calls | chat | stream
@@ -247,22 +217,17 @@ f3de85ffd6db3d9b two calls | stop
 f44744754f664dc8 two calls | short, thinking
 b1b8a33e2f7782a1 two calls | short, thinking | stream
 5786773ad89fdbf9 two calls | logprobs
-5ec0d503bc91eb07 two calls | logprobs | stream, gathered
 6d96705dc855dca1 two calls | logprobs | stream
 8a2e67a8fb29b6f4 two calls | logprobs, stop
-9a2a4a0010e09fa6 two calls | logprobs, stop | stream, gathered
 91a812899420a256 two calls | logprobs, stop | stream
 8a2e67a8fb29b6f4 two calls | logprobs, stop at once
-c608928191ebfa36 two calls | logprobs, stop at once | stream, gathered
 24ca9361d05229bd two calls | logprobs, stop at once | stream
 8e46f1ccbfc1af44 two calls | completion
 35465debac52378f two calls | completion | stream
 558dae56c1e09417 two calls | completion | stream, usage
 88c76ff385486b01 two calls | completion, all
-70a0b5343c7a93c9 two calls | completion, all | stream, gathered
 7e6b1a62943890c5 two calls | completion, all | stream
 fd66f6af7d66099d two calls | completion, short
-5e36c6b2d8ec503a two calls | completion, short | stream, gathered
 7a6b3af2e0519495 two calls | completion, short | stream
 bbabdc8272b85482 thinks and calls | chat
 a53122f00bec7a7b thinks and calls | chat | stream
@@ -285,22 +250,17 @@ bbabdc8272b85482 thinks and calls | stop
 2fe9fba26108277b thinks and calls | short, thinking
 72a05fcc0e8eed17 thinks and calls | short, thinking | stream
 d94addd3c0a878d2 thinks and calls | logprobs
-250a329e1e78588d thinks and calls | logprobs | stream, gathered
 e01598d191ed0e72 thinks and calls | logprobs | stream
 219fc4197c70efbe thinks and calls | logprobs, stop
-55ff483bacc6f8f0 thinks and calls | logprobs, stop | stream, gathered
 5e9fed303cfdf9b0 thinks and calls | logprobs, stop | stream
 219fc4197c70efbe thinks and calls | logprobs, stop at once
-4a0a5f1a4f192767 thinks and calls | logprobs, stop at once | stream, gathered
 78607cc15962b752 thinks and calls | logprobs, stop at once | stream
 f58b29c545f38f46 thinks and calls | completion
 3e2f201a595cfa6d thinks and calls | completion | stream
 45ac4e63625276ee thinks and calls | completion | stream, usage
 2463f2ab9abb07c7 thinks and calls | completion, all
-f6e696340ca12497 thinks and calls | completion, all | stream, gathered
 77b00b674192aae9 thinks and calls | completion, all | stream
 4a23767bf593ee0a thinks and calls | completion, short
-ae1a4b63a7ae99a5 thinks and calls | completion, short | stream, gathered
 edf5debbf4d6b440 thinks and calls | completion, short | stream
 de7996bb00e2a0ef broken call | chat
 9cc6c42e6be3e3f2 broken call | chat | stream
@@ -323,22 +283,17 @@ b10208718b8fc215 broken call | stops
 623ddac028e55642 broken call | short, thinking
 8106ac4ca5d2ab94 broken call | short, thinking | stream
 5a79de62f90ca6f0 broken call | logprobs
-9a6c73ae0c883271 broken call | logprobs | stream, gathered
 cb59b86613298b81 broken call | logprobs | stream
 f41911f885d09ee5 broken call | logprobs, stop
-b5c0f48a53c6b291 broken call | logprobs, stop | stream, gathered
 6ec94df1346ce668 broken call | logprobs, stop | stream
 f41911f885d09ee5 broken call | logprobs, stop at once
-c1883a2a86a61ebe broken call | logprobs, stop at once | stream, gathered
 75d714df945af72d broken call | logprobs, stop at once | stream
 c046d781d6209430 broken call | completion
 ea3306060149a523 broken call | completion | stream
 7f4c9cfb4b02b835 broken call | completion | stream, usage
 d7c017975576b276 broken call | completion, all
-71d0ef1e8e3dbbe3 broken call | completion, all | stream, gathered
 7073fb084c6f1bd8 broken call | completion, all | stream
 bbb689de088bc5f0 broken call | completion, short
-c74c56af4821076a broken call | completion, short | stream, gathered
 0b3c34e0da6d221c broken call | completion, short | stream
 f8b91f10bd0fa04c almost a call | chat
 32335599ef0438a6 almost a call | chat | stream
@@ -361,22 +316,17 @@ d35e58dd2c9b6a8d almost a call | short | stream
 30e3831de765092d almost a call | short, thinking
 0568871ac5458ca8 almost a call | short, thinking | stream
 20601011c902ef23 almost a call | logprobs
-eef208e0228fd80a almost a call | logprobs | stream, gathered
 d60124cfff217839 almost a call | logprobs | stream
 676f6ed242727eb2 almost a call | logprobs, stop
-92b6571677b03ae0 almost a call | logprobs, stop | stream, gathered
 bbd47ddfb669c9a2 almost a call | logprobs, stop | stream
 34fc99f2b2ff931c almost a call | logprobs, stop at once
-56fed9bfd562db59 almost a call | logprobs, stop at once | stream, gathered
 8ed6b14d2032f966 almost a call | logprobs, stop at once | stream
 4fd0929eafed01ed almost a call | completion
 7c55b86a4a775a8c almost a call | completion | stream
 3ef8417325a8d134 almost a call | completion | stream, usage
 b1ab1d9e8f3aeabd almost a call | completion, all
-1aaa03a63b099867 almost a call | completion, all | stream, gathered
 9b176a5b22a52c9f almost a call | completion, all | stream
 f92652026b1406fd almost a call | completion, short
-d20ac04e9dc78607 almost a call | completion, short | stream, gathered
 fc47967dfee4c1cb almost a call | completion, short | stream
 a72bff89f94c4781 empty | chat
 4e80f46b4319c17d empty | chat | stream
@@ -399,22 +349,17 @@ a72bff89f94c4781 empty | short
 7666cc557a9d64a8 empty | short, thinking
 4e80f46b4319c17d empty | short, thinking | stream
 4cb2843a0339fdee empty | logprobs
-df427672032718a6 empty | logprobs | stream, gathered
 2a0d5e91a9fe22a6 empty | logprobs | stream
 b2caf4defb6d56db empty | logprobs, stop
-df427672032718a6 empty | logprobs, stop | stream, gathered
 2a0d5e91a9fe22a6 empty | logprobs, stop | stream
 b2caf4defb6d56db empty | logprobs, stop at once
-df427672032718a6 empty | logprobs, stop at once | stream, gathered
 2a0d5e91a9fe22a6 empty | logprobs, stop at once | stream
 452f10530dff071f empty | completion
 3730266f3ac50775 empty | completion | stream
 b35a3549f73ee510 empty | completion | stream, usage
 3f925e9079807551 empty | completion, all
-f705b5c31e07fdfc empty | completion, all | stream, gathered
 9fdecad7271d59ca empty | completion, all | stream
 3f925e9079807551 empty | completion, short
-f705b5c31e07fdfc empty | completion, short | stream, gathered
 9fdecad7271d59ca empty | completion, short | stream
 108d05471fc3a894 error 0
 58db4ee27a043994 error 1

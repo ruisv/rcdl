@@ -96,9 +96,9 @@ class TextRun:
             tokens, entries = model.generate_ids(ids, save_at=save_at, keep_at=keep_at, **sampling), None
         sent = 0
 
-        def new_entries():
+        def new_entries():  # (of the tokens read so far: a batcher's are ahead of them, and may run past a stop string)
             nonlocal sent
-            out = (entries if entries is not None else model.last_logprobs)[sent:]
+            out = (entries if entries is not None else model.last_logprobs)[sent:self.tokens]
             sent += len(out)
             return out
 

@@ -1,6 +1,7 @@
 """rcdl.llm.serve's answers, byte for byte, against recorded ones (their hashes, llm_serve_replies.txt): a stub model writes a
 given reply, and every way a reply can go out is asked for: whole and streamed, thinking, tool calls,
-stop strings, cut off, logprobs, errors; one request at a time and with the batcher. Needs numpy only.
+stop strings, cut off, logprobs, errors; one request at a time and with the batcher, whose answers are the
+same ones. Needs numpy only.
 
 After a change of the answers that is meant to be one:  python tests/test_llm_serve_replies.py
 """
@@ -123,21 +124,6 @@ def digest(answer):
     return hashlib.sha256(json.dumps(answer, ensure_ascii=False).encode()).hexdigest()[:16]
 
 
-def gathered(answer):
-    """A streamed answer with its logprobs taken out of the chunks and put together. (With the batcher the
-    model runs ahead of the stream: which chunk an entry goes out with is a matter of timing.)"""
-    chunks, entries = [], []
-    for line in answer[2].split("\n\n"):
-        if line.startswith("data: {"):
-            c = json.loads(line[6:])
-            for choice in c["choices"]:
-                lp = choice.pop("logprobs", None) or {}
-                entries += lp.get("content") or list(zip(lp.get("tokens", []), lp.get("token_logprobs", []),
-                                                         lp.get("top_logprobs", [])))
-            chunks.append(c)
-    return answer[:2] + [chunks, entries]
-
-
 def answers(monkeypatch, tmp_path, batched):
     llm, batch, serve = _import_llm_with_stub(monkeypatch)
     monkeypatch.setattr(serve, "DEFAULTS", {})
@@ -152,14 +138,8 @@ def answers(monkeypatch, tmp_path, batched):
         for reply, text in REPLIES.items():
             m.say(text)
             for name, body in REQUESTS.items():
-                if batched and "logprobs" in body and "stop" in body:
-                    continue  # (entries of tokens past the stop string may be among them: timing again)
                 out[f"{reply} | {name}"] = post(srv, body)
-                streamed = post(srv, dict(body, stream=True))
-                if "logprobs" in body:
-                    out[f"{reply} | {name} | stream, gathered"] = gathered(streamed)
-                if not (batched and "logprobs" in body):
-                    out[f"{reply} | {name} | stream"] = streamed
+                out[f"{reply} | {name} | stream"] = post(srv, dict(body, stream=True))
                 if name in ("chat", "stops", "completion"):
                     out[f"{reply} | {name} | stream, usage"] = post(
                         srv, dict(body, stream=True, stream_options={"include_usage": True}))
@@ -179,7 +159,7 @@ def test_the_answers_are_the_recorded_ones(monkeypatch, tmp_path, batched):
     with open(RECORDED, encoding="utf-8") as f:
         want = dict(reversed(line.rstrip("\n").split(" ", 1)) for line in f)
     got = answers(monkeypatch, tmp_path, batched)
-    assert len(got) > 300 and (batched or set(got) == set(want))
+    assert len(got) > 300 and set(got) == set(want)
     for name in got:
         assert digest(got[name]) == want[name], (name, got[name])
 
