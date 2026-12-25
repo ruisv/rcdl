@@ -186,8 +186,8 @@ A video through the hardware decoder: an elementary stream file, a file in a con
 MKV, MPEG-TS, MOV ...) or a network stream (an IP camera's `rtsp://`, `rtmp://`, `srt://`,
 `http://` ...). Publishes frames on `image`: the decoder's own NV12 buffers, each saying what
 its stream signals of its colours (full range or studio swing, BT.601 or BT.709), which the
-nodes downstream convert by. Containers and streams are read by FFmpeg's libavformat; the
-pixels never pass through FFmpeg.
+nodes downstream convert by. Containers and streams are read by FFmpeg's libavformat and
+decoded by the VPU; only what the VPU cannot decode is decoded by FFmpeg on the CPU.
 
 ```bash
 ros2 run rcdl_ros video_source --ros-args -p path:="rtsp://user:password@camera/stream"
@@ -200,7 +200,7 @@ an RTSP URL is not logged.
 | parameter | default | |
 |---|---|---|
 | `path` | | the file, or the stream's URL |
-| `codec` | `""` | an elementary stream's: `h264`, `h265`, `vp9`, `av1`, `mjpeg`; empty: by the file's extension |
+| `codec` | `""` | an elementary stream's: `h264`, `h265`, `mjpeg`; empty: by the file's extension. VP8, VP9 and AV1 need a container (`.ivf`, `.mkv`, `.webm` ...), with `codec` left empty |
 | `fps` | -1 | frames a second; 0 decodes as fast as the subscribers take them; -1: the file's own rate (30 for an elementary stream, which carries none). A live stream: as it arrives |
 | `loop` | true | start over at the end of a file |
 | `exit_at_end` | false | with `loop` off: shut the process down after the last frame |
@@ -211,7 +211,8 @@ an RTSP URL is not logged.
 ### `video_decoder` (`rcdl_ros::VideoDecoder`)
 
 Compressed pictures through the hardware decoder, as frames on `image`. `sensor_msgs/CompressedImage`
-in on `image/compressed_video` (`format` `h264` or `h265`, as `video_encoder` publishes) or on
+in on `image/compressed_video` (`format` `h264` or `h265`, as
+`video_encoder` publishes, or `vp8`, `vp9`, `av1` with one whole picture a message) or on
 `image/compressed` (JPEG images: `format` `jpeg`, or image_transport's `bgr8; jpeg compressed
 bgr8`). Parameters: `max_held` (4), `frame_id` (the incoming one).
 

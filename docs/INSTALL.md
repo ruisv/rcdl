@@ -1,5 +1,7 @@
 # Installing RCDL
 
+[中文](INSTALL.zh.md)
+
 RCDL runs **on the board**. Its libraries talk to the RKNPU, RGA and MPP kernel
 drivers, so there is nothing to install on an x86 workstation except an editor.
 
@@ -13,13 +15,15 @@ drivers, so there is nothing to install on an x86 workstation except an editor.
 | NPU runtime | none for `.rnpu` models (RCDL's own); for `.rknn` models, `librknnrt.so` ≥ 2.3.2, in `/usr/lib` on Rockchip's images ([below](#librknnrt)) |
 | dma-heap | every node in `/dev/dma_heap/` readable and writable by your user ([which ones are used](#permissions)) |
 
-Verified stack: kernel 6.1, RKNPU driver 0.9.8, librga 1.10.6; librknnrt 2.3.2 on
-Ubuntu 24.04 and on a source-built 6.1.141 image, librknnrt 2.5.0 on Ubuntu 24.04
-only. The full board suite is 866 tests, and 490 more test the NPU compiler and runtime.
+Verified stack: kernel 6.1, RKNPU driver 0.9.8, librga 1.10.6, `rockchip-mpp` 1.1.0
+build 2; librknnrt 2.3.2 and 2.5.0, both on RK3588S and on RK3576. The whole suite is
+about 2,100 tests, those of the NPU compiler and runtime included.
 
 `librga`, `librockchip_mpp` and OpenCV come with the conda packages. A vendor image
 that already ships them in `/usr/lib` is fine too; the conda environment's copies
-take precedence inside the environment.
+take precedence inside the environment. The `rockchip-mpp` package carries fixes for
+video decoding that an image's own MPP lacks, so prefer it for video (the
+[changelog](../CHANGELOG.en.md) lists them).
 
 ### librknnrt
 
@@ -148,6 +152,20 @@ conda config --env --add channels conda-forge
 conda config --env --add channels https://mirrors.ruis.ai/conda
 ```
 
+### Updating
+
+Name the version you want:
+
+```bash
+conda install -c https://mirrors.ruis.ai/conda -c conda-forge "rcdl>=0.13.0"     # C++ only: librcdl>=0.13.0
+python -c "import rcdl; print(rcdl.__version__)"
+```
+
+With `ffmpeg-rcdl` installed, `conda update rcdl` can end without an error and stay on
+the old version, because `ffmpeg-rcdl` needs the `librcdl` of its own version. The
+command above moves them together. Whether a C++ program has to be recompiled after an
+update is in the [changelog](../CHANGELOG.en.md).
+
 ### Using the C++ library
 
 ```cmake
@@ -166,7 +184,6 @@ cmake -S . -B build -G Ninja -DCMAKE_PREFIX_PATH=$CONDA_PREFIX && cmake --build 
 RCDL's headers are its own (`rcdl::TensorInfo` describes a model's
 tensors, whichever runtime runs the model), so an application builds
 without any Rockchip header.
-```
 
 ## Building from source
 
@@ -189,13 +206,19 @@ otherwise from the board image (`/usr/lib`, `/usr/include/rga`,
 `/usr/include/rockchip`). RGA and MPP are
 optional at configure time — check the configure log for
 `RGA hardware preproc: enabled` and `MPP video/JPEG codecs: enabled`, because
-without them RCDL still builds and quietly runs those stages on the CPU.
+without them RCDL still builds: without RGA the CPU quietly does the image
+operations, and without MPP there is no video or JPEG coding.
+
+Containers and network streams (`MediaReader`, `MediaWriter`), and decoding on the CPU
+what the VPU cannot decode, need FFmpeg's libraries. If the configure log says
+`FFmpeg containers / network streams: disabled`, install `ffmpeg` and `pkg-config` in
+the environment and configure again.
 
 Then:
 
 ```bash
 ./build/model_info  model.rknn            # I/O signature, runtime and driver versions, latency
-./build/npu_bench   model.rknn 5 0,1,2    # throughput across the three NPU cores
+./build/npu_bench   model.rknn 5 0,1,2    # throughput across the three NPU cores (an RK3576 has two: 0,1)
 ./build/dma_buf_probe                     # can this user allocate from each dma-heap?
 ./build/rga_probe                         # what each RGA core can reach on this board and kernel
 PYTHONPATH=build:python python -m pytest tests/ --model model.rknn

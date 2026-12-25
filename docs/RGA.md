@@ -491,7 +491,8 @@ box ([C++ API](CPP_API.md#cache-discipline-in-one-rule)). The Engine syncs its i
 outputs around a run.
 
 The NPU driver's own buffers (`Engine::inputFd()`, `outputFd()`) accept
-`DMA_BUF_IOCTL_SYNC` and do nothing. When the CPU has to paint the border on
+`DMA_BUF_IOCTL_SYNC` and do nothing. `engineInputView()` marks them; an `ImageView`
+you build over such an fd yourself needs `no_fd_sync = true`. When the CPU has to paint the border on
 such an input, it therefore does the whole picture instead of adding to RGA's.
 Do not read an input back with the CPU after RGA wrote it. The CPU and other
 hardware may take turns in writing it, with or without a run in between:

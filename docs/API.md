@@ -55,7 +55,7 @@ engine.swap_input(0)             # the next run() reads fd[0], and fd[1] is free
 Never call `.set_input()` during `.run()`: it writes into the picture being read, and the result is a
 mixture of two, without an error. The detection pipelines do all this by themselves.
 
-**`.rnpu` or `.rknn`?** On an RK3576 take the `.rnpu`; an `.rknn` needs a version after 0.12.1 there,
+**`.rnpu` or `.rknn`?** On an RK3576 take the `.rnpu`; an `.rknn` needs version 0.13.0 or newer there,
 since older ones could return part of the previous run's output. Reasons, cost and how to change over:
 [Which model file](OPEN_NPU.md#which-model-file) ([中文](OPEN_NPU.zh.md#which-model-file)).
 
@@ -218,7 +218,9 @@ so **each is only valid until the next iteration** — hand it to
 `process_frame`, or copy what you need with `to_numpy()`. It takes an
 elementary stream (`.h264`, `.h265`, `.mjpeg` ...), a file in a container
 (`.mp4`, `.mkv`, `.ts` ...) or a network stream (`rtsp://` ...); the last two
-through `MediaReader` below.
+through `MediaReader` below. VP8, VP9 and AV1 are read from `.ivf`, and AV1 also
+from `.obu`; a raw VP8 or VP9 file is an error, since nothing in it says where a
+picture ends.
 
 | | |
 |---|---|
@@ -315,7 +317,9 @@ to is missing. It goes on counting over `reset()`, like `frames_decoded`, and
 may be read from any thread. More than 0 says that data was lost, not how much
 of the video suffered; and 0 does not prove that every picture is right. The
 hardware does not notice all broken data, least of all in H.265; pictures that
-refer to a broken one are often handed out, wrong, until the next key picture;
+refer to a broken one are often handed out, wrong, until the next key picture
+(for AV1 and VP9 with `rockchip-mpp` 1.1.0 build 2 those are marked, left out and
+counted too);
 and a picture that never arrived is not counted itself. Pictures that are left
 out at the very start of a stream, because they need earlier ones or are shown
 before its first key picture, are no damage and are not counted. An intact
@@ -360,8 +364,9 @@ the padding unless you pass `keep_stride=True`.
 
 `MediaReader` opens what FFmpeg's libavformat opens — MP4, MKV, MPEG-TS, MOV,
 FLV, WebM, and RTSP, RTMP, HLS, SRT, HTTP, UDP and TCP streams — and gives its
-video to the VPU decoder. libavformat takes the packets out of the container
-or off the network; no pixel goes through FFmpeg, so the frames are the same
+video to `VideoDecoder`. libavformat takes the packets out of the container or
+off the network, and the VPU decodes them; only what the VPU cannot decode is
+decoded by FFmpeg on the CPU (see above). Either way the frames are the same
 dma-buf `VideoFrame`s as above.
 
 ```python
@@ -406,7 +411,7 @@ decoder's): letting the reader go does not invalidate frames still held.
 
 | | |
 |---|---|
-| `MediaReader(url, options={}, timeout_ms=10000, low_latency=True, reconnect=-1, reconnect_delay_ms=1000, loop=False, format="nv12", extra_buffers=4)` | iterate, `.read()`, `.read_packet()`, `.stop()`, `.info`, `.frames .packets .reconnects .last_error` |
+| `MediaReader(url, options={}, timeout_ms=10000, low_latency=True, reconnect=-1, reconnect_delay_ms=1000, loop=False, format="nv12", extra_buffers=4, pool_heap="system", immediate_out=False, fast_first_frame=None, software_fallback=True)` | iterate, `.read()`, `.read_packet()`, `.stop()`, `.info`, `.frames .packets .reconnects .last_error .dropped .uses_software` |
 | `MediaWriter(url, codec="h264", width, height, fps=30.0, extradata=b"", format="", options={})` | `.write(bytes, pts_us, key)`, `.close()`, `.packets`, a context manager |
 | `media_io_available()` | whether this build has FFmpeg's libavformat |
 
@@ -419,12 +424,12 @@ for the values of the query, and `rtmp://host/app/***` for an RTMP stream key.
 `engine.video_detector()` puts the whole path — VPU decode, RGA letterbox, NPU
 inference across three contexts — behind two calls, all of it C++ threads with
 the GIL released. Python never touches a frame, so a driver that only pumps
-bytes runs at the C++ speed (**72–97 fps on 1080p H.264 → YOLOv8n against 23–28
-fps frame-at-a-time, a 3.1–3.7× speed-up over six runs**).
+bytes runs at the C++ speed: **about 233 fps on 1080p H.264 → YOLOv8n** (RK3588S,
+`.rnpu`, 3 workers, CPU at its highest clock).
 
 ```python
 p = engine.video_detector(codec="h264")            # detector kwargs also apply
-for chunk in chunks:                               # any size; MPP splits them
+for chunk in chunks:                               # H.264 / H.265: any size
     while not p.submit(chunk) and not p.finished:
         while (d := p.try_next()) is not None:     # make room, then retry
             use(d, p.frame_index)
@@ -443,7 +448,7 @@ after draining; `.finished` tells you when `False` means "closed" instead.
 
 | | |
 |---|---|
-| `engine.video_detector(codec="h264", workers=3, queue_depth=2, **detector_kwargs)` | `.submit(bytes, timeout_ms=20)` / `.next()` / `.try_next()` / `.finish()` |
+| `engine.video_detector(codec="h264", workers=3, queue_depth=2, prepared=-1, immediate_out=False, fast_first_frame=None, **detector_kwargs)` | `.submit(bytes, timeout_ms=20)` / `.next()` / `.try_next()` / `.finish()` |
 | result metadata | `.frame_index .pts_us .letterbox .finished` |
 | stream | `.width .height .frames_decoded .using_external_buffers .workers .head` |
 | `.profile` | `(decode_ms, preproc_ms, infer_ms, postproc_ms, frames)`, per frame |
@@ -453,7 +458,7 @@ second input buffer of the context that will probably be free first, so the NPU 
 without waiting for it. A frame that finds a free context, as from a live camera
 the NPU keeps up with, goes there directly. When the NPU does not keep up, frames queue
 and results come a little later than without (measured with 3 workers: 147 ms instead
-of 143, with 20% more frames than they could take). `prepared=0` turns this off and saves those buffers
+of 143, with 20% more frames than they could take). `prepared=-1`, the default, means one; `prepared=0` turns this off and saves those buffers
 (1.2 MB for each context at 640×640). An `.rknn` on the RK3576 always runs without.
 
 A raw elementary stream carries no timestamps, so `.pts_us` is 0 on one —

@@ -231,8 +231,9 @@ pipe.finish();
 while (pipe.next(dets)) { /* the reorder tail */ }
 ```
 
-Chunks may be any size — MPP's parser finds the access units — and results come
-back in decode order with `lastPtsUs()` / `lastFrameIndex()` beside them, which
+Chunks of H.264, H.265 and MJPEG may be any size; of VP8, VP9 and AV1, pass one
+whole picture a call. Results come back in display order (in decoding order with
+`VideoDecConfig::immediate_out`) with `lastPtsUs()` / `lastFrameIndex()` beside them, which
 is all that ties a result to its frame once the decoded buffer has gone back to
 the pool.
 
@@ -249,12 +250,9 @@ Destroying the pipeline before its last result can take about 5 s when another
 program keeps the VPU from working: the thread that waits for the last pictures
 has to come back first.
 
-Measured on the board (1080p H.264 → YOLOv8n, three pinned contexts), over six
-runs of a 300-frame clip: **72–97 fps against 23–28 fps for the same stream
-through the synchronous pipeline, a 3.1x to 3.7x speed-up**, with the per-frame
-detections identical to the synchronous path. The spread is the board's, not the
-pipeline's — both figures move together run to run, which is why a range is
-quoted rather than the best single number.
+Measured on an RK3588S (1080p H.264 → YOLOv8n `.rnpu`, 3 workers, CPU at its
+highest clock): **about 233 fps**, with the per-frame detections identical to the
+synchronous pipeline's.
 
 ---
 
@@ -280,8 +278,8 @@ off for files).
 
 **Release frames promptly.** Every frame you hold is one buffer the decoder
 cannot reuse; holding more than `VideoDecConfig::extra_buffers` can stall
-decoding. The pool grows by what the stream itself needs, up to 26 buffers;
-`VideoDecConfig::buffer_count` is only where it starts. `growForSpeed(false)` (on by
+decoding. The pool grows by what the stream itself needs, up to 26 buffers beside
+`extra_buffers`; `VideoDecConfig::buffer_count` is only where it starts. `growForSpeed(false)` (on by
 default; the detection pipeline sets it by itself) keeps the decoder from adding
 buffers that only make it faster. A stream that cannot be
 decoded throws: a codec the chip lacks in the constructor, an AV1 or VP9
@@ -329,7 +327,8 @@ while (cam.read(f)) pipe.process(f.view());                      // VPU -> RGA -
 
 `MediaReader` lets FFmpeg's libavformat do the demuxing and the network
 protocols (RTSP, RTMP, HLS, SRT, HTTP, UDP, TCP), and the board's VPU the
-decoding: no pixel passes through FFmpeg. A live source is read with low
+decoding; only streams the VPU cannot decode are decoded by FFmpeg on the CPU
+(`usesSoftware()`). A live source is read with low
 latency and opened again when it drops (`MediaReaderConfig::reconnect`;
 `reconnects()`, `lastError()`, `dropped()`); `stop()` from another thread ends a waiting
 `read()`, and `MediaReaderConfig::interrupt` (a function the reading thread

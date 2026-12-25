@@ -685,8 +685,9 @@ class Engine:
         Feed raw elementary-stream bytes with ``submit(data)`` and take results
         with ``next()`` / ``try_next()``; the decode, letterbox and inference
         stages run on C++ threads with the GIL released, so a Python driver that
-        only pumps bytes still reaches the C++ throughput. Chunks may be any
-        size — MPP's parser finds the access units.
+        only pumps bytes still reaches the C++ throughput. Chunks of H.264,
+        H.265 and MJPEG may be any size; of VP8, VP9 and AV1, pass one whole
+        picture a call.
 
         ``submit()`` returning False is BACK-PRESSURE, not an error: the same
         bytes must be offered again after draining results (see ``.finished``

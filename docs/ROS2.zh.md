@@ -57,7 +57,7 @@ conda create -n rcdl-ros-lyrical -c https://mirrors.ruis.ai/conda -c robostack-l
 | `ros-jazzy-rcdl-ros` | `rcdl_ros`：节点、launch 文件、Python 部分 |
 | `librcdl`、`rcdl` | RCDL 本身（C++ 库、Python 包）：节点建立在它之上；不用 ROS 时只需要它们 |
 
-板子的要求与 RCDL 相同（[INSTALL.md](INSTALL.md)）：当前用户能访问 NPU、RGA、视频编解码器和 `/dev/dma_heap/` 下的所有节点（不只是 `system`，见[权限](INSTALL.md#permissions)）。
+板子的要求与 RCDL 相同（[INSTALL.zh.md](INSTALL.zh.md)）：当前用户能访问 NPU、RGA、视频编解码器和 `/dev/dma_heap/` 下的所有节点（不只是 `system`，见[权限](INSTALL.zh.md#permissions)）。
 模型的获取方式也相同：`scripts/fetch_models.sh` 或 Hugging Face（[MODELS.md](MODELS.md)）。
 
 自己编译这些包见[开发这些包](#开发这些包)。
@@ -163,7 +163,7 @@ ros2 launch rcdl_ros voice.launch.py models:=models llm:=qwen3.5-0.8b-w8
 视频经硬件解码器：基本码流文件、容器文件（MP4、MKV、MPEG-TS、MOV 等）或网络流（IP 相机的
 `rtsp://`，以及 `rtmp://`、`srt://`、`http://` 等）。在 `image` 上发布帧：解码器自己的 NV12
 缓冲，每帧带着码流标明的颜色信息（全范围还是 studio swing、BT.601 还是 BT.709），下游节点按它转换。
-容器和网络流由 FFmpeg 的 libavformat 读取，像素不经过 FFmpeg。
+容器和网络流由 FFmpeg 的 libavformat 读取，由 VPU 解码；只有 VPU 解不了的码流才由 FFmpeg 在 CPU 上解码。
 
 ```bash
 ros2 run rcdl_ros video_source --ros-args -p path:="rtsp://user:password@camera/stream"
@@ -175,7 +175,7 @@ RTSP 地址里的密码不会写进日志。
 | 参数 | 默认值 | |
 |---|---|---|
 | `path` | | 文件，或流的地址 |
-| `codec` | `""` | 基本码流用：`h264`、`h265`、`vp9`、`av1`、`mjpeg`；留空则按文件扩展名判断 |
+| `codec` | `""` | 基本码流用：`h264`、`h265`、`mjpeg`；留空则按文件扩展名判断。VP8、VP9、AV1 要放在容器里（`.ivf`、`.mkv`、`.webm` 等），`codec` 留空 |
 | `fps` | -1 | 每秒帧数；0 表示订阅者能接多快就解多快；-1 按文件自身的帧率（基本码流不带帧率，按 30）。直播流：到一帧发一帧 |
 | `loop` | true | 文件到末尾后从头再来 |
 | `exit_at_end` | false | `loop` 关闭时：最后一帧之后结束进程 |
@@ -186,7 +186,7 @@ RTSP 地址里的密码不会写进日志。
 ### `video_decoder`（`rcdl_ros::VideoDecoder`）
 
 压缩图像经硬件解码器，在 `image` 上发布帧。收 `sensor_msgs/CompressedImage`：`image/compressed_video` 上的视频
-（`format` 为 `h264` 或 `h265`，即 `video_encoder` 发布的格式），或 `image/compressed` 上的 JPEG 图像（`format` 为 `jpeg`，
+（`format` 为 `h264` 或 `h265`，即 `video_encoder` 发布的格式；也可以是 `vp8`、`vp9`、`av1`，一条消息一帧完整的画面），或 `image/compressed` 上的 JPEG 图像（`format` 为 `jpeg`，
 或 image_transport 的 `bgr8; jpeg compressed bgr8`）。参数：`max_held`（4）、`frame_id`（默认沿用收到的）。
 
 ### `video_encoder`（`rcdl_ros::VideoEncoder`）
@@ -717,7 +717,7 @@ class Reader(Node):
 
 **两块板之间什么都收不到**：帧本身不能跨机器；用 `video_encoder` 和 `video_decoder`（见[跨板](#跨板)），或者用普通话题。
 
-**节点加载 `.rknn` 模型时报 `librknnrt.so: cannot open shared object file`**：RCDL 不附带瑞芯微的运行时（见 [INSTALL.md](INSTALL.md)）。`.rnpu` 模型不需要它。
+**节点加载 `.rknn` 模型时报 `librknnrt.so: cannot open shared object file`**：RCDL 不附带瑞芯微的运行时（见 [INSTALL.zh.md](INSTALL.zh.md)）。`.rnpu` 模型不需要它。
 
 ## 限制
 
@@ -740,7 +740,7 @@ ros/rcdl_ros         C++ 节点（src/）、Python 节点（scripts/）、launch
                      rcdl_ros.frames 与 rcdl_ros.audio（Python）、测试
 ```
 
-在板上编译，依赖你自己编译的 RCDL（[INSTALL.md](INSTALL.md)）或 conda 包：
+在板上编译，依赖你自己编译的 RCDL（[INSTALL.zh.md](INSTALL.zh.md)）或 conda 包：
 
 ```bash
 conda create -n rcdl-ros-dev -c robostack-jazzy -c conda-forge python=3.12 ros-jazzy-ros-base \

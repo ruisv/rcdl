@@ -911,6 +911,7 @@ flushes it to the NPU. For other inputs it returns -1; write them through
 | `setInput(i, data, bytes)` | `bytes` must be `inputPackedBytes(i)` |
 | `inputData(i)` | The input's own storage (or the staging bytes), written in place |
 | `inputFd(i)` | A dma-buf of an NPU-resident image input, exported once and owned by the Engine; -1 otherwise |
+| `swapInput(i)` | Changes an NPU-resident image input's buffer for a second one, and back the next time; `inputFd(i)` and `inputData(i)` then mean that one. False if the model does not read the input in place, or there is no memory |
 | `outputType(i)`, `outputAttr(i)` | `Float32`, NCHW, no quantization, scale 1 |
 | `outputData(i)` | The float32 output; `outputBytes(i)` equals `outputPackedBytes(i)` |
 | `outputFd(i)` | -1 |
@@ -1001,6 +1002,7 @@ int main() {
 | `setInput(i, data, bytes)` | Copies exactly the bytes of `inputInfo(i).shape` in its type |
 | `inputPointer(i)` | Where input `i` lives, to write it in place; `run()` makes it visible to the NPU |
 | `inputFd(i)` | A new dma-buf fd of an NPU-resident image input (the caller closes it), else -1 |
+| `swapInput(i)` | Changes an NPU-resident image input's buffer for a second one, and back the next time; `inputFd(i)` and `inputPointer(i)` then mean that one. False if the model does not read the input in place, or there is no memory |
 | `run()` | One inference ([One inference, step by step](#one-inference-step-by-step)) |
 | `outputData(i)`, `output(i)` | Output `i` of the last run, float32 |
 | `lastRunUs()`, `lastNpuUs()` | Wall time of the last run, and the NPU segments' share of it |

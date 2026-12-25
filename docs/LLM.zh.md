@@ -35,7 +35,7 @@ RCDL 用自研 NPU 栈在 RK3588 的 NPU 上运行大语言模型，不需要 li
 - 当前用户在 `video` 和 `render` 组里；
 - 约 2.5 GB 空闲内存、1 GB 磁盘空间（2B：约 5 GB 和 2 GB）。
 
-详见 [INSTALL.md](INSTALL.md)。
+详见 [INSTALL.zh.md](INSTALL.zh.md)。
 
 1. 安装 RCDL，以及语言模型要用到的包：`tokenizers` 用于文本，`pillow` 用于图像，`huggingface_hub` 用于下载。
 
@@ -576,7 +576,7 @@ WantedBy=multi-user.target
 
 **采样器**（`include/rcdl/llm/sampler.h`）负责选出下一个 token，支持 temperature、top-k、top-p、min-p、typical-p，重复、频率和存在惩罚，以及 logit bias。
 
-模型只处理 token id，分词由调用方负责。CMake 用 `find_package(rcdl)` 找到这个库（见 [INSTALL.md](INSTALL.md)）。
+模型只处理 token id，分词由调用方负责。CMake 用 `find_package(rcdl)` 找到这个库（见 [INSTALL.zh.md](INSTALL.zh.md)）。
 
 `llm_run`（随示例程序一起构建）在 token id 上运行转换好的模型：
 
@@ -1110,7 +1110,7 @@ for b in page.blocks:          # 每个元素，按阅读顺序
 
 - NPU 驱动没有加载：`ls /dev/dri` 里没有 `renderD*`。
 - 当前用户打不开这个节点。用 `ls -l /dev/dri/renderD*` 查看它属于哪个组，然后把用户加进去：
-  `sudo usermod -aG video,render $USER`，再重新登录。见 [INSTALL.md](INSTALL.md#permissions)。
+  `sudo usermod -aG video,render $USER`，再重新登录。见 [INSTALL.zh.md](INSTALL.zh.md#permissions)。
 
 **`ValueError: prompt (…) + max_new_tokens (…) exceed the context (…)`**：对话已经超出了上下文。请删掉早先的轮次、调小
 `max_new_tokens`，或者用更大的 `max_context` 加载模型（见[上下文](#上下文)）。服务对这样的请求返回 400。

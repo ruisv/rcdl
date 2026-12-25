@@ -49,7 +49,7 @@ the same.
 
 | Your case | Take | Why |
 |---|---|---|
-| RK3576 | **`.rnpu`** | an `.rknn` could return old data up to version 0.12.1; later versions cure that, at some cost in speed ([below](#rknn-on-rk3576)) |
+| RK3576 | **`.rnpu`** | an `.rknn` could return old data up to version 0.12.1; 0.13.0 and newer cure that, at some cost in speed ([below](#rknn-on-rk3576)) |
 | RK3588 / RK3588S | either | `.rnpu` is faster for CNNs that run mainly on the NPU ([measurements](#status-and-scope)) |
 | RK3588 / RK3588S, the wake-word encoder | **`.rnpu`** | on librknnrt this model's output changes from run to run while other programs read and write much memory, or with several engines of it at once ([measurements](API.md#keyword-spotting-wake-word)) |
 | RK356x | `.rknn` | RCDL's own runtime does not support these chips; RCDL is not tested on RK356x at all |
@@ -102,7 +102,7 @@ Your own model is compiled from ONNX: see [NPU_COMPILER.md](NPU_COMPILER.md).
 <a id="rknn-on-rk3576"></a>
 ### `.rknn` on the RK3576
 
-**On version 0.12.1 or older, update, or use the `.rnpu`.** In those versions an `.rknn`
+**On version 0.12.1 or older, update to 0.13.0 or newer, or use the `.rnpu`.** In those versions an `.rknn`
 model now and then returns part of the previous run's result, without an error: 0.5 to 6
 times in a thousand runs of YOLOv8n in our tests on an RK3576. The cause is in librknnrt.
 It writes some of the outputs with the CPU and at the end of a run drops the cache; what
@@ -110,7 +110,7 @@ had not reached the memory yet is lost. Programs that use librknnrt without RCDL
 it too. An `.rnpu` does not use librknnrt and does not have this fault. The same tests on an
 RK3588S showed no error.
 
-In later versions `Engine` writes the cache out first and drops it then, and the results
+From 0.13.0 on, `Engine` writes the cache out first and drops it then, and the results
 are right. The price depends on how a program uses the inputs and outputs. For YOLOv8n
 with librknnrt 2.5.0:
 

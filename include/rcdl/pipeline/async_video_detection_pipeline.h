@@ -38,7 +38,7 @@ struct VideoAsyncConfig {
 ///   drain   : VideoDecoder::receive()    -> NV12 in a dma-buf
 ///   preproc : RGA letterbox from that fd -> straight into an NPU input tensor
 ///   workers : rknn_run x N contexts      -> head decode + NMS  (AsyncDetectionPipeline)
-///   caller  : next()                     -> detections, in DECODE order
+///   caller  : next()                     -> detections, in display order
 ///
 /// The four stages run concurrently on different frames, so steady-state
 /// throughput approaches 1 / max(stage) rather than the sum of the stages that
@@ -47,7 +47,8 @@ struct VideoAsyncConfig {
 /// — including a Python one — gets the C++ ceiling instead of being throttled by
 /// its own orchestration.
 ///
-/// Feed granularity: submit() takes ARBITRARY chunks of a raw elementary stream.
+/// Feed granularity: submit() takes ARBITRARY chunks of a raw H.264, H.265 or MJPEG stream; of
+/// VP8, VP9 and AV1, one whole picture a call.
 /// MPP's parser splits them into access units (VideoDecConfig::split_parse), so
 /// the caller never looks for start codes. A container (.mp4/.mkv) must be
 /// demuxed first — `ffmpeg -i in.mp4 -c copy -f h264 -` is the usual source.
@@ -107,7 +108,7 @@ class AsyncVideoDetectionPipeline {
     return submit(data.data(), data.size(), timeout_ms);
   }
 
-  /// Pop the next frame's detections in DECODE order, blocking until ready.
+  /// Pop the next frame's detections in display order, blocking until ready.
   /// Returns false once the pipeline is finished AND fully drained.
   bool next(std::vector<Detection>& out);
   /// Non-blocking next(): false immediately when nothing is ready.

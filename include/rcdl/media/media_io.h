@@ -5,7 +5,8 @@
 //
 // FFmpeg's libavformat does what it is good at — containers (MP4, MKV, MPEG-TS,
 // MOV, FLV, WebM, raw streams), network protocols (RTSP, RTMP, HLS, SRT, HTTP,
-// UDP / TCP), timestamps, muxing — and nothing else: no pixel goes through it.
+// UDP / TCP), timestamps, muxing. Pixels go through FFmpeg only for streams the
+// VPU cannot decode (VideoDecConfig::software_fallback).
 // The compressed packets go to RCDL's own MPP decoder, whose frames land in
 // dma-bufs that RGA and the NPU take as they are (VideoDecoder, VideoFrame). The
 // other way, VideoEncoder's packets go to libavformat to be muxed or streamed.

@@ -5,11 +5,11 @@
 // rtmp://, srt://, http://) — decoded by the board's hardware decoder, as frames
 // on `image`. The frames are the decoder's own NV12 buffers: nothing is copied.
 // Containers and network streams are read by FFmpeg's libavformat (when RCDL
-// was built with it); the pixels never pass through FFmpeg.
+// was built with it); the VPU decodes, and FFmpeg only what the VPU cannot.
 //
 // Parameters:
 //   path (string)        the file, or the stream's URL
-//   codec (string, "")   an elementary stream's: h264 | h265 | vp9 | av1 | mjpeg; empty: by the file's extension
+//   codec (string, "")   an elementary stream's: h264 | h265 | mjpeg; empty: by the file's extension
 //   fps (double, -1)     frames a second to publish at; 0: as fast as they decode; < 0: the stream's own
 //                        rate (30 for an elementary stream, which carries none). A live source publishes
 //                        each frame as it arrives.

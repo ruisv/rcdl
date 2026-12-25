@@ -45,10 +45,10 @@ Rockchip 官方给的是三套互不相干的 C 库：`librknnrt`（NPU，闭源
 - **硬件各司其职。** 模型在 NPU，缩放和色彩转换在 RGA，编解码在 VPU。CPU 只做后处理，以及硬件做不了时的回退。
 - **真正的零拷贝。** 解码帧、RGA、NPU 输入张量、编码器共用同一块 dma-buf，中间没有 `memcpy`。
 - **FFmpeg 里也有。** `ffmpeg-rcdl`：FFmpeg 加上板子的硬解硬编、RGA 和 NPU 检测与分类，一条命令从 RTSP 相机到带框的 MP4，帧不离开硬件缓冲（[说明](ffmpeg/README.md)）。
-- **IP 相机和容器文件直接进来。** RTSP、RTMP、SRT、HLS 网络流和 MP4、MKV、MPEG-TS 等文件由 FFmpeg 的 libavformat 拆包，VPU 解码，帧照样是 dma-buf，直接进 RGA 和 NPU；直播流低延迟、断开自动重连，帧带着码流标明的颜色范围和矩阵（[说明](docs/API.md#containers-and-network-streams)）。
+- **IP 相机和容器文件直接进来。** RTSP、RTMP、SRT、HLS 网络流和 MP4、MKV、MPEG-TS 等文件由 FFmpeg 的 libavformat 拆包，VPU 解码，帧照样是 dma-buf，直接进 RGA 和 NPU；直播流低延迟、断开自动重连，帧带着码流标明的颜色范围和矩阵；画面按显示顺序给出，VPU 解不了的码流（如 RK3576 上的 VP8）自动改用 CPU 解（[说明](docs/API.md#containers-and-network-streams)）。
 - **ROS 2 里也是零拷贝。** 相机、硬解码 / 硬编码（含 JPEG）、RGA，以及 NPU 上的检测（YOLO、RF-DETR、旋转框）、实例 / 语义分割、姿态、深度、双目、跟踪、分类、人脸（含按图库认人）、文字识别都是标准的 ROS 2 节点，且都是受管（生命周期）节点；帧在节点之间不拷贝，跨进程也一样：一跳 0.8 ms，与分辨率无关（标准图像消息在 1080p 是 24 ms）。另有唤醒词、语音识别、语音合成和语言模型节点，一条 launch 就是一个语音助手。conda 一步安装，与 RoboStack 的 ROS 2 Jazzy 或 Lyrical 并列；用 apt 装的 ROS 2 也可以从源码编译（[说明](docs/ROS2.zh.md)）。
 - **三个 NPU 核都用上。** 异步流水线让检测吞吐从 99 fps 到 481 fps，结果与同步版逐帧一致且保序。
-- **结果可复现。** 每个解码器都有 numpy 参考测试，板上 866 个测试覆盖完整硬件路径，另有 490 个编译器与运行时测试。RK3588 上那些文档没写的坑（RGA 的 4 GB 限制、两代 RGA 核缩放结果不一致等）已经替你踩过，见 [`docs/RGA.md`](docs/RGA.md)。
+- **结果可复现。** 每个解码器都有 numpy 参考测试，整套约 2100 个测试，覆盖板上的完整硬件路径、编译器和运行时。RK3588 上那些文档没写的坑（RGA 的 4 GB 限制、两代 RGA 核缩放结果不一致等）已经替你踩过，见 [`docs/RGA.md`](docs/RGA.md)。
 
 ## 安装
 
@@ -62,7 +62,7 @@ python -c "import rcdl; print(rcdl.__version__, rcdl.rga_version())"
 
 Python 绑定、C++ 库、`librga` 和 `rockchip-mpp` 一起装好。跑 `.rnpu` 模型（自研 NPU 栈）只需要
 板子镜像自带的 rknpu 内核驱动；跑官方 `.rknn` 模型还需要 NPU 运行时 `librknnrt.so`（≥ 2.3.2，Rockchip
-的镜像自带在 `/usr/lib`；没有或太旧时的安装方法见 [`docs/INSTALL.md`](docs/INSTALL.md#librknnrt)）。已经有 conda 环境的话，把 `create -n rcdl` 换成 `install` 装进当前环境；
+的镜像自带在 `/usr/lib`；没有或太旧时的安装方法见 [`docs/INSTALL.zh.md`](docs/INSTALL.zh.md#librknnrt)）。已经有 conda 环境的话，把 `create -n rcdl` 换成 `install` 装进当前环境；
 只用 C++ 的话装 `librcdl`。
 
 板子上还没有 conda，就先装一次 [Miniforge](https://github.com/conda-forge/miniforge)：
@@ -78,7 +78,7 @@ bash Miniforge3-Linux-aarch64.sh -b -p ~/miniforge3 && ~/miniforge3/bin/conda in
   在其他芯片上要用为该芯片编译的 `.rknn`（`target_platform` 不同），Hugging Face 上的 `.rknn` 都是 RK3588 版本（`.rnpu` 两种芯片都能用）。
 - **选哪种文件：** RK3576 上建议用 `.rnpu`，RK3588 / RK3588S 上两种都可以。原因和切换方法见[选哪种模型文件](docs/OPEN_NPU.zh.md#which-model-file)。
 
-**要求：** Linux aarch64，瑞芯微 BSP 内核（rknpu 驱动 0.9.x；主线内核的 rocket 驱动暂不支持），当前用户在 `video` 和 `render` 组里。源码构建、权限设置和常见问题见 [`docs/INSTALL.md`](docs/INSTALL.md)。
+**要求：** Linux aarch64，瑞芯微 BSP 内核（rknpu 驱动 0.9.x；主线内核的 rocket 驱动暂不支持），当前用户在 `video` 和 `render` 组里。源码构建、权限设置和常见问题见 [`docs/INSTALL.zh.md`](docs/INSTALL.zh.md)。
 
 ## 快速上手
 
@@ -126,7 +126,7 @@ with open("annotated.h264", "wb") as out:
 
 `decode_video` 也接受 `.mp4` 等容器文件和 `rtsp://` 相机地址。
 
-要吞吐就用 `engine.video_detector()`：解码、预处理、三核推理全在 C++ 线程里，1080p H.264 → YOLOv8n 跑到 72–97 fps。
+要吞吐就用 `engine.video_detector()`：解码、预处理、三核推理全在 C++ 线程里，1080p H.264 → YOLOv8n 约 233 fps（RK3588S，`.rnpu`，CPU 固定在最高频率）。
 
 **C++**
 
@@ -211,7 +211,7 @@ target_link_libraries(app PRIVATE rcdl::rcdl)
 | 检测流水线，同步 / 异步三核 | 99 fps · **481 fps** |
 | 1080p H.264 解码 / 4K H.265 解码 | **324 fps** · **244 fps**，每帧都是 dma-buf |
 | 1080p H.264 编码（直接读解码帧） | **197 fps** |
-| 压缩视频 → 检测结果（1080p，YOLOv8n） | **72–97 fps** |
+| 压缩视频 → 检测结果（1080p H.264，YOLOv8n `.rnpu`，CPU 最高频率） | **约 233 fps** |
 | 语音：唤醒词 / 一句识别 / 一句合成 | 实时率 0.21 · 0.76 s · 实时率 0.27，全部在板上 |
 | 大模型：Qwen3.5-0.8B W8 生成（投机解码） | **38.2 token/s**（同板 rkllm 23.4） |
 | 大模型：Qwen3.5-2B W8 一次读 16,384 个 token | 55 s，之后 10 token/s |
@@ -298,7 +298,7 @@ librknnrt、不用 rknn-toolkit2，编译也不需要瑞芯微的头文件）：
 
 | | |
 |---|---|
-| [`docs/INSTALL.md`](docs/INSTALL.md) | 安装、板子要求、源码构建、常见问题 |
+| [`docs/INSTALL.zh.md`](docs/INSTALL.zh.md) | 安装、板子要求、源码构建、常见问题 |
 | [`docs/API.md`](docs/API.md) | Python API |
 | [`docs/CPP_API.md`](docs/CPP_API.md) | C++ API |
 | [`docs/MODELS.md`](docs/MODELS.md) | 已验证模型、各模型的输入约定、转换注意事项 |

@@ -91,7 +91,7 @@ RCDL 的 NPU 运行时在 RK3588 的 NPU 上运行 `.rnpu` 模型。`.rnpu` 文�
 | 设备节点 | rknpu 驱动的一个 DRM 节点，以读写方式打开。不给路径时，运行时依次尝试 `/dev/dri/renderD128` 到 `renderD191`，然后是 `/dev/dri/card0` 到 `card15`。 |
 | 权限 | 用户必须能以读写方式打开该节点。瑞芯微镜像上 render 节点通常属于 `render` 组：`sudo usermod -aG video,render $USER`，然后重新登录。 |
 | NPU 内存 | 所有 NPU 缓冲区都来自 rknpu 驱动，其 NPU 地址必须低于 4 GiB（NPU 的地址是 32 位的）；运行时会检查每个缓冲区。 |
-| dma-buf heap | 运行时本身不需要。导入其他设备的帧时（`Buffer::import()`，例如 RGA 输出到 `/dev/dma_heap/system` 缓冲区的帧）才需要，RCDL 的其他部分也需要，而且不只用 `system`（见 [INSTALL.md](INSTALL.md#permissions)）。 |
+| dma-buf heap | 运行时本身不需要。导入其他设备的帧时（`Buffer::import()`，例如 RGA 输出到 `/dev/dma_heap/system` 缓冲区的帧）才需要，RCDL 的其他部分也需要，而且不只用 `system`（见 [INSTALL.zh.md](INSTALL.zh.md#permissions)）。 |
 | CPU | aarch64；其他架构上构建会直接报错。CPU 内核使用 NEON。快核根据 `/sys/devices/system/cpu/cpu*/cpu_capacity` 确定。 |
 | 库 | C 和 C++ 标准库以及 POSIX 线程。不需要 librknnrt、librga 或 MPP。 |
 
@@ -767,6 +767,7 @@ const char* path = rcdl::Engine::rknnSupported() ? "model.rknn" : "model.rnpu";
 | `setInput(i, data, bytes)` | `bytes` 必须等于 `inputPackedBytes(i)` |
 | `inputData(i)` | 该输入自己的存储（或暂存字节），可原地写入 |
 | `inputFd(i)` | 放在 NPU 上的图像输入的 dma-buf，只导出一次，由 Engine 持有；否则为 -1 |
+| `swapInput(i)` | 把放在 NPU 上的图像输入换成第二个缓冲，下次再换回来；之后 `inputFd(i)`、`inputData(i)` 指的就是换上的那个。模型不直接读这个输入，或内存不够时返回 false |
 | `outputType(i)`、`outputAttr(i)` | `Float32`，NCHW，无量化，scale 为 1 |
 | `outputData(i)` | float32 输出；`outputBytes(i)` 等于 `outputPackedBytes(i)` |
 | `outputFd(i)` | -1 |
@@ -855,6 +856,7 @@ int main() {
 | `setInput(i, data, bytes)` | 复制 `inputInfo(i).shape` 按其类型对应的全部字节，不多不少 |
 | `inputPointer(i)` | 输入 `i` 所在的位置，可原地写入；`run()` 会让 NPU 看到写入的内容 |
 | `inputFd(i)` | 放在 NPU 上的图像输入的一个新 dma-buf fd（由调用者关闭），否则为 -1 |
+| `swapInput(i)` | 把放在 NPU 上的图像输入换成第二个缓冲，下次再换回来；之后 `inputFd(i)`、`inputPointer(i)` 指的就是换上的那个。模型不直接读这个输入，或内存不够时返回 false |
 | `run()` | 一次推理（见[一次推理的全过程](#一次推理的全过程)） |
 | `outputData(i)`、`output(i)` | 最近一次运行的输出 `i`，float32 |
 | `lastRunUs()`、`lastNpuUs()` | 最近一次运行的墙钟时间，以及其中 NPU 段所占的时间 |
@@ -1154,4 +1156,4 @@ python3 -c "import numpy as np; r = np.load('model.npz'); np.save('in0.npy', r['
 - [NPU_COMPILER.zh.md](NPU_COMPILER.zh.md)：生成 `.rnpu` 文件的编译器。
 - [NPU_DRIVER.zh.md](NPU_DRIVER.zh.md)：内核驱动，以及 RCDL 对它的构建。
 - [CPP_API.md](CPP_API.md) 和 [API.md](API.md)：C++ 和 Python API，包括 `Engine`。
-- [INSTALL.md](INSTALL.md)：安装和构建 RCDL、权限设置。
+- [INSTALL.zh.md](INSTALL.zh.md)：安装和构建 RCDL、权限设置。

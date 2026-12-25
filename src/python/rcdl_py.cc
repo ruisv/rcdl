@@ -1942,7 +1942,7 @@ NB_MODULE(rcdl_py, m) {
             }
             return got ? nb::cast(dets) : nb::none();
           },
-          "Next frame's detections in decode order, blocking; None once drained")
+          "Next frame's detections in display order, blocking; None once drained")
       .def(
           "try_next",
           [](rcdl::AsyncVideoDetectionPipeline& p) -> nb::object {
