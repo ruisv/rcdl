@@ -507,6 +507,8 @@ def main(argv=None):
                     help="the model's first layers run on another board (python -m rcdl.llm.front there)")
     ap.add_argument("--sequences", type=int, default=1,
                     help="requests generating together, 1 to 4 (each more: a context's memory)")
+    ap.add_argument("--space-split", type=int, default=0, metavar="L",
+                    help="the layers from L on in a second NPU address space, for weights that do not fit one")
     g = ap.add_argument_group("sampling", "defaults for the requests that do not set these fields themselves "
                                           "(without them: greedy, no penalties)")
     for key, kind in _KNOBS:
@@ -514,7 +516,7 @@ def main(argv=None):
     a = ap.parse_args(argv)
     DEFAULTS = {key: getattr(a, key) for key, _ in _KNOBS if getattr(a, key) is not None}
     MODEL = load(a.model_dir, max_context=a.max_context, prefix_cache=a.prefix_cache, front=a.front,
-                 sequences=a.sequences)
+                 sequences=a.sequences, address_space_split=a.space_split)
     if a.sequences > 1:
         from .batch import Batcher
         BATCHER = Batcher(MODEL)
