@@ -48,6 +48,7 @@
 #include "rcdl/npu/program.h"
 #include "regs.h"
 #include "rknpu_abi.h"
+#include "tiling.h"
 #include "weight_pack.h"
 
 namespace rcdl::npu {
@@ -463,6 +464,8 @@ struct Conv2d::Impl {
     }
     return b;
   }
+  /// The most input rows one task may read (taskRowLimit, tiling.h).
+  unsigned maxTaskRows() const { return detail::taskRowLimit(unsigned(d.extentH()), bool(pix), rk3576); }
   unsigned inputBanks(unsigned width = 0) const {
     return divUp(entriesPerSlice(width) * d.in_h, cbufEpb());
   }
@@ -681,7 +684,7 @@ struct Conv2d::Impl {
     const unsigned kh = d.extentH(), s = d.strideH(), H = d.in_h;
     std::vector<Task> ts;
 
-    if (in_banks_needed <= avail_in) {
+    if (in_banks_needed <= avail_in && H <= maxTaskRows()) {
       Task t;
       t.top_slice = 0;
       t.bottom_slice = H - 1;
@@ -698,7 +701,7 @@ struct Conv2d::Impl {
       // tasks start at input rows that are multiples of 16 / gcd(bytes, 16),
       // each holding whole output rows (measured: a task from row 42 of a
       // 518-wide image read its rows shifted, cosine 0.85).
-      const unsigned avail_slices = epb * avail_in / eps;
+      const unsigned avail_slices = std::min(epb * avail_in / eps, maxTaskRows());
       const unsigned A = 16 / std::gcd(row_bytes, 16u), OH = unsigned(d.outH());
       const int pt = int(d.pad_top);
       unsigned o0 = 0;
@@ -731,7 +734,7 @@ struct Conv2d::Impl {
         o0 = o1;
       }
     } else {
-      const unsigned avail_slices = epb * avail_in / eps;
+      const unsigned avail_slices = std::min(epb * avail_in / eps, maxTaskRows());
       if (avail_slices < (rk3576 ? kh : kh + s)) fail("a single input row does not fit the convolution buffer");
       Task first;
       first.top_slice = 0;
@@ -835,7 +838,7 @@ struct Conv2d::Impl {
     if (min_w >= cbuf_banks) fail("deconvolution: one group of kernels does not fit the convolution buffer");
     const unsigned avail_in = cbuf_banks - min_w;
     const bool whole = in_banks_needed <= avail_in;
-    const unsigned max_rows = whole ? H : cbuf_epb * avail_in / eps;
+    const unsigned max_rows = std::min(whole ? H : cbuf_epb * avail_in / eps, maxTaskRows());
     if (max_rows < 1) fail("deconvolution: a single input row does not fit the convolution buffer");
     const unsigned np = std::min(parts, H);
     for (unsigned b = 0; b < np; ++b) {
@@ -1024,9 +1027,10 @@ struct Conv2d::Impl {
       if (min_w >= banks) fail("one group of kernels does not fit the convolution buffer");
       const unsigned avail_in = banks - min_w;
       const bool whole = in_banks_needed <= avail_in;
-      const unsigned max_slices = whole ? H : epb * avail_in / eps;
-      if (!whole && max_slices < kh) fail("a single input row does not fit the convolution buffer");
-      const unsigned max_out = whole ? OH : (max_slices - kh) / s + 1;
+      const bool one = whole && H <= maxTaskRows();  // (a core's rows in one task)
+      const unsigned max_slices = one ? H : std::min(whole ? H : epb * avail_in / eps, maxTaskRows());
+      if (!one && max_slices < kh) fail("a single input row does not fit the convolution buffer");
+      const unsigned max_out = one ? OH : (max_slices - kh) / s + 1;
       // The same number of tasks in every band, so core 0 can fetch each
       // task's weights for all three (they are the same weights).
       unsigned n = 1;
@@ -2700,11 +2704,10 @@ struct Conv2d::Impl {
     // (a narrow 16-channel map fits 64 rows in a bank) wraps it, and the
     // first output rows read rows already overwritten, differently each run
     // (measured). The vendor runtime gives a task that fits its rows plus
-    // the kernel's: input_height + kh + 1.
+    // the kernel's: input_height + kh + 1. Its limit: tiling.h.
     emit(REG_CNA_CONV_CON2,
          CNA_CONV_CON2_FEATURE_GRAINS(pix ? t.input_height
-                                          : std::min(1023u, std::max(unsigned(50 + d.strideH() + 1),
-                                                                     t.input_height + unsigned(d.extentH()) + 1))));
+                                          : detail::featureGrains(t.input_height, unsigned(d.extentH()), unsigned(d.strideH()))));
     emit(REG_CNA_CONV_CON3,
          CNA_CONV_CON3_CONV_X_STRIDE(d.stride) | CNA_CONV_CON3_CONV_Y_STRIDE(d.strideH()) |
              (d.deconv ? CNA_CONV_CON3_DECONV_X_STRIDE(unsigned(d.deconv) - 1) |
