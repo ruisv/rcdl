@@ -370,3 +370,18 @@ def test_a_layer_split_over_its_inputs(act, factor, behind, tmp_path):
     judge(net, "fp16", tmp_path, 17, ("--ksplit-linear", "64"))
     ops = [n for n in mpack.loads((tmp_path / "m.rnpu").read_bytes())["nodes"] if n["op"] == "NpuConv" and n["in_c"] <= 32]
     assert len(ops) >= 4, "not split"
+
+
+@pytest.mark.parametrize("shape", [(1, C, 8, 16), (1, C, 32)], ids=["2-D", "1-D"])
+def test_equalize(shape, tmp_path):
+    """--equalize: channels of very different size, balanced between two convolutions."""
+    net = Net(shape, 3)
+    n = len(shape) - 2
+    uneven = np.logspace(-2, 0, C).reshape((-1,) + (1,) * (n + 1))
+    k = lambda w: net.k(w.astype(F))  # noqa: E731
+    w1, w2, w3 = (net.rng.standard_normal((C, c) + (1,) * n) / 4 for c in (C, 1, C))
+    y = net.add("Relu", [net.add("Conv", ["x", k(w1 * uneven)])])
+    y = net.add("Relu", [net.add("Conv", [y, k(w2)], group=C)])
+    net.out.append((net.add("Conv", [y, k(w3 / uneven.swapaxes(0, 1))]), None))
+    net.what.append("the last convolution")
+    judge(net, "int8", tmp_path, 17, ("--equalize",))

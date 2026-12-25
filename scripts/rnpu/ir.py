@@ -1968,7 +1968,7 @@ def equalize(g, iters=4):
             O = w1.shape[0]
             g2 = n2.attr("group", 1)
             if g2 == 1 and w2.shape[1] == O:
-                r2 = np.abs(w2).transpose(1, 0, 2, 3).reshape(O, -1).max(1)
+                r2 = np.abs(w2).swapaxes(0, 1).reshape(O, -1).max(1)
             elif g2 == O and w2.shape[0] == O and w2.shape[1] == 1:
                 r2 = np.abs(w2).reshape(O, -1).max(1)
             else:
@@ -1980,12 +1980,13 @@ def equalize(g, iters=4):
             sc = np.clip(sc, 1e-3, 1e3)
             b1 = np.asarray(g.consts[n1.inputs[2]], np.float64).reshape(-1) if len(n1.inputs) > 2 and n1.inputs[2] \
                 else np.zeros(O)
-            w1n = w1 / sc.reshape(-1, 1, 1, 1)
+            each = lambda w, ax: sc.reshape([-1 if k == ax else 1 for k in range(w.ndim)])  # (1-D convolutions too)
+            w1n = w1 / each(w1, 0)
             b1n = b1 / sc
             if g2 == 1:
-                w2n = w2 * sc.reshape(1, -1, 1, 1)
+                w2n = w2 * each(w2, 1)
             else:
-                w2n = w2 * sc.reshape(-1, 1, 1, 1)
+                w2n = w2 * each(w2, 0)
             k1, kb, k2 = g.fresh(n1.inputs[1] + ":cle"), g.fresh(y + ":cle_b"), g.fresh(n2.inputs[1] + ":cle")
             g.consts[k1], g.consts[kb], g.consts[k2] = w1n.astype(np.float32), b1n.astype(np.float32), w2n.astype(np.float32)
             n1.inputs = [n1.inputs[0], k1, kb]
