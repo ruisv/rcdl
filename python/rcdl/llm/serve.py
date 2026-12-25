@@ -43,6 +43,7 @@ from typing import Optional
 
 from . import _chatfmt as chatfmt
 from . import json_grammar, json_object_grammar, load
+from .reply import TextRun, after_thinking, fit
 
 MODEL = None
 BATCHER = None  # --sequences > 1: the requests generate together
@@ -141,16 +142,8 @@ def _sampling(body: dict, chat: bool = True) -> dict:
 def _fit(sampling: dict, body: dict, prompt_tokens: int) -> None:
     """The reply's room in the context: max_tokens when it fits, else an error; without max_tokens,
     up to 512 tokens or what is left."""
-    room = MODEL.native.max_context - prompt_tokens
-    if room < 1:
-        raise ValueError(f"the prompt ({prompt_tokens} tokens) does not fit the context "
-                         f"({MODEL.native.max_context})")
-    if body.get("max_completion_tokens") or body.get("max_tokens"):
-        if sampling["max_new_tokens"] > room:
-            raise ValueError(f"the prompt ({prompt_tokens} tokens) and max_tokens ({sampling['max_new_tokens']}) "
-                             f"exceed the context ({MODEL.native.max_context})")
-    else:
-        sampling["max_new_tokens"] = min(sampling["max_new_tokens"], room)
+    asked = bool(body.get("max_completion_tokens") or body.get("max_tokens"))
+    sampling["max_new_tokens"] = fit(MODEL.native.max_context, prompt_tokens, sampling["max_new_tokens"], asked)
 
 
 def _stops(body: dict) -> list:
@@ -158,33 +151,6 @@ def _stops(body: dict) -> list:
     if s is None:
         return []
     return [s] if isinstance(s, str) else [x for x in s if isinstance(x, str) and x]
-
-
-class _StopText:
-    """Holds back text that could be the start of a stop string; reports when one appears."""
-
-    def __init__(self, stops: list):
-        self.stops = stops
-        self.buf = ""
-        self.done = False
-
-    def feed(self, piece: str) -> str:
-        if not self.stops:
-            return piece
-        self.buf += piece
-        for s in self.stops:
-            i = self.buf.find(s)
-            if i >= 0:
-                out, self.buf, self.done = self.buf[:i], "", True
-                return out
-        keep = max((len(s) - 1 for s in self.stops), default=0)
-        cut = len(self.buf) - keep
-        out, self.buf = (self.buf[:cut], self.buf[cut:]) if cut > 0 else ("", self.buf)
-        return out
-
-    def flush(self) -> str:
-        out, self.buf = self.buf, ""
-        return out
 
 
 def _data_urls_only(messages) -> None:
@@ -283,52 +249,14 @@ class Handler(BaseHTTPRequestHandler):
         """Generates; on_text(piece, logprobs) for each piece of text, with the logprob entries of
         the tokens generated since the last piece (empty unless asked for). Returns
         (tokens, finish_reason, the logprob entries no piece took)."""
-        st = _StopText(stops)
-        n = [0]
-        sent = [0]
-
-        def counted(it):
-            for t in it:
-                n[0] += 1
-                yield t
-
-        if BATCHER:
-            job = BATCHER.submit(ids, save_at=save_at, keep_at=keep_at, **sampling)
-            tokens, lps = job.tokens(), job.logprobs
-        else:
-            job = None
-            tokens, lps = MODEL.generate_ids(ids, save_at=save_at, keep_at=keep_at, **sampling), None
-
-        def new_logprobs():
-            src = lps if lps is not None else MODEL.last_logprobs
-            lp = src[sent[0]:]
-            sent[0] += len(lp)
-            return lp
-
-        finish = "stop"
+        run = TextRun(MODEL, ids, sampling, stops, save_at, keep_at, BATCHER)
+        pieces = iter(run)
         try:
-            for piece in MODEL._text(counted(tokens)):
-                out = st.feed(piece)
-                if out:
-                    on_text(out, new_logprobs())
-                if st.done:
-                    break
+            for piece, entries in pieces:
+                on_text(piece, entries)
         finally:
-            if job:
-                job.close()  # (a stop string, or the client gone: the generation ends there)
-            else:  # (ended here, while this request has the model: ending it can save the context)
-                try:
-                    tokens.close()
-                except RuntimeError:  # (the reply is out; a context not saved only costs the next turn)
-                    pass
-        if not st.done:
-            rest = st.flush()
-            if rest:
-                on_text(rest, new_logprobs())
-            if n[0] >= sampling["max_new_tokens"]:
-                finish = "length"
-        return n[0], finish, new_logprobs()
-
+            pieces.close()  # (the client may be gone: the generation ends here, while this request has the model)
+        return run.tokens, run.finish, run.rest
 
     @staticmethod
     def _chat_logprobs(entries: list) -> list:
@@ -380,10 +308,7 @@ class Handler(BaseHTTPRequestHandler):
             if tools:
                 raise ValueError("tools and a response_format or grammar: one or the other")
             if thinking:  # (the reply's thinking block is free text: the grammar starts after it)
-                end = MODEL.tokenizer.token_to_id("</think>")
-                if end is None:
-                    raise ValueError("this model has no </think> token: turn thinking off for a grammar")
-                sampling["grammar_after"] = end
+                sampling["grammar_after"] = after_thinking(MODEL)
         want_lp = sampling["logprobs"] >= 0
         _data_urls_only(messages)
         ids = MODEL.chat_ids(messages, enable_thinking=thinking, tools=tools)

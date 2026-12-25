@@ -402,6 +402,9 @@ The model's methods:
 - `chat_message(...)` returns the reply as a message: `content`, plus `reasoning_content` and
   `tool_calls` when the reply has them.
 - `stream_chat(...)` yields the reply's raw text as it is written.
+- `reply(...)` gives it with the thinking apart from the text, and stop texts: iterate for `("reasoning" | "content", text)`,
+  then read `message` (tool calls included), `finish_reason`, `prompt_tokens`, `cached_tokens`, `new_tokens` and
+  `thinking_tokens`. `cancel()` ends it from any thread. `rcdl.llm.client.reply()` does the same with a server.
 - `generate(prompt, ...)` and `stream(prompt, ...)` take a raw prompt, without the chat template.
 - `generate_ids(ids, ...)` works on token ids.
 - `encode(text)` and `decode(ids)` convert between text and token ids. `chat_prompt(messages)`

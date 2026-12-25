@@ -9,6 +9,11 @@ of several.
         print(piece, end="", flush=True)
     text = client.chat("http://board-a:8000/v1", messages, max_tokens=80)
 
+    r = client.reply("http://board-a:8000/v1", messages, enable_thinking=True, tools=tools)
+    for kind, text in r:            # "reasoning" or "content"
+        ...
+    r.message, r.finish_reason, r.prompt_tokens, r.new_tokens      # (rcdl.llm.reply.Reply)
+
 Keywords besides those named go into the request as they are (max_tokens, temperature, top_p,
 stop, enable_thinking, ...).
 """
@@ -20,11 +25,13 @@ import urllib.error
 import urllib.request
 from typing import Iterator, Optional
 
-__all__ = ["stream_chat", "chat", "ServerError"]
+__all__ = ["stream_chat", "chat", "reply", "ServerError"]
 
 
 class ServerError(RuntimeError):
-    """The server refused the request, or could not be reached."""
+    """The server refused the request, or could not be reached. status: its HTTP status, 0 without one."""
+
+    status = 0
 
 
 def _endpoint(url: str) -> str:
@@ -48,7 +55,9 @@ def _open(url: str, body: dict, api_key: Optional[str], timeout: float):
             msg = json.loads(e.read().decode())["error"]["message"]
         except Exception:  # noqa: BLE001 (not the server's own error body)
             msg = e.reason
-        raise ServerError(f"{_endpoint(url)}: {e.code} {msg}") from None
+        err = ServerError(f"{_endpoint(url)}: {e.code} {msg}")
+        err.status = e.code
+        raise err from None
     except (urllib.error.URLError, OSError) as e:
         raise ServerError(f"{_endpoint(url)}: {getattr(e, 'reason', e)}") from None
 
@@ -57,10 +66,32 @@ def stream_chat(url: str, messages: list, *, model: str = "", api_key: Optional[
                 timeout: float = 600.0, reasoning: bool = False, **fields) -> Iterator[str]:
     """The reply's text, piece by piece as the server generates it. reasoning: the thinking text
     too (a server with thinking on sends it apart from the content)."""
+    for obj in _chunks(url, messages, model, api_key, timeout, fields):
+        for choice in obj.get("choices") or []:
+            delta = choice.get("delta") or {}
+            if reasoning and delta.get("reasoning_content"):
+                yield delta["reasoning_content"]
+            if delta.get("content"):
+                yield delta["content"]
+
+
+def reply(url: str, messages: list, *, model: str = "", api_key: Optional[str] = None, timeout: float = 600.0,
+          **fields):
+    """The reply as the server generates it, its thinking apart from its text, with its tool calls, why
+    it ended and its token counts (rcdl.llm.reply.Reply; Model.reply gives the same in process)."""
+    from .reply import ServerReply  # (here: the rest of this file works without the package)
+    return ServerReply(url, messages, model, api_key, timeout, dict(fields, stream_options={"include_usage": True}))
+
+
+def _chunks(url: str, messages: list, model: str, api_key: Optional[str], timeout: float, fields: dict,
+            answer: Optional[list] = None) -> Iterator[dict]:
+    """The objects of a streamed reply; an error among them is raised. answer: gets the connection."""
     body = dict(fields, messages=messages, stream=True)
     if model:
         body["model"] = model
     with _open(url, body, api_key, timeout) as r:
+        if answer is not None:
+            answer.append(r)
         lines = iter(r)
         while True:
             try:
@@ -84,12 +115,7 @@ def stream_chat(url: str, messages: list, *, model: str = "", api_key: Optional[
             if "error" in obj:
                 err = obj["error"]
                 raise ServerError(str(err.get("message", err) if isinstance(err, dict) else err))
-            for choice in obj.get("choices") or []:
-                delta = choice.get("delta") or {}
-                if reasoning and delta.get("reasoning_content"):
-                    yield delta["reasoning_content"]
-                if delta.get("content"):
-                    yield delta["content"]
+            yield obj
 
 
 def chat(url: str, messages: list, **kw) -> str:

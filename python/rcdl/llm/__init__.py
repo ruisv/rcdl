@@ -33,6 +33,7 @@ from typing import Iterator, Optional, Sequence
 import numpy as np
 
 from . import _chatfmt
+from . import reply as _reply
 from ._grammar import gbnf_literal, json_grammar, json_object_grammar
 from ._tokenizer import load_tokenizer
 
@@ -111,6 +112,7 @@ class Model:
         self._table = None  # token bytes for grammars (token_table)
         # generate_ids(logprobs=N): one (id, logprob, [(id, logprob), ...]) per token yielded
         self.last_logprobs: list = []
+        self.last_cached = 0  # how many of the last prompt's tokens a saved context held
         self.prefix_cache = prefix_cache
         self.front = front
         self._saved: "collections.OrderedDict[tuple, object]" = collections.OrderedDict()  # ids -> LlmState
@@ -386,6 +388,7 @@ class Model:
         keep_at on the way: (the token sampled after it, whether the context the next turn wants
         is saved already). images: its images' pixels by id (_images_of)."""
         todo = self._resume(ids)
+        self.last_cached = len(ids) - len(todo)
         kept = False
         for at, system in sorted({(save_at, True), (keep_at, False)}, key=lambda x: (x[0], not x[1])):
             cut = at - len(self._ctx)
@@ -683,13 +686,19 @@ class Model:
         thinking block."""
         ids = self.chat_ids(messages, enable_thinking=enable_thinking, tools=tools)
         if kw.get("grammar") and enable_thinking and "grammar_after" not in kw:
-            end = self.tokenizer.token_to_id("</think>")
-            if end is None:
-                raise ValueError("this model has no </think> token: turn thinking off for a grammar")
-            kw["grammar_after"] = end
+            kw["grammar_after"] = _reply.after_thinking(self)
         kw.setdefault("save_at", self.system_length(messages, ids, tools=tools))
         kw.setdefault("keep_at", self.turn_length(messages, ids, enable_thinking=enable_thinking, tools=tools))
         return self._text(self.generate_ids(ids, **kw))
+
+    def reply(self, messages: list, *, enable_thinking: bool = False, tools: Optional[list] = None,
+              stop: Sequence[str] = (), max_new_tokens: Optional[int] = None, **kw) -> "_reply.Reply":
+        """The reply as it is generated, its thinking apart from its text: iterate for ("reasoning" |
+        "content", text); then its message, tool calls, finish_reason and token counts (rcdl.llm.reply).
+        stop: end it before any of these texts. Without max_new_tokens: up to 512, or what the
+        context has left. A prompt that does not fit raises rcdl.llm.reply.TooLong. kw: generate_ids'."""
+        return _reply.ModelReply(self, messages, enable_thinking=enable_thinking, tools=tools, stop=stop,
+                                 max_new_tokens=max_new_tokens, **kw)
 
     def chat(self, messages: list, *, enable_thinking: bool = False, tools: Optional[list] = None, **kw) -> str:
         """The reply's content (a thinking block, when enabled, is left out: chat_message has it,
