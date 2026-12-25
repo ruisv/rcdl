@@ -4,6 +4,7 @@
 
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -90,8 +91,14 @@ bool ownSync() { return soc() == Soc::Rk3576; }
 class ModelSource {
  public:
   ModelSource(const void* model, std::size_t size, const std::string& path) : size_(size), hash_(hashOf(model, size)) {
-    // (held open, so the file may be renamed or deleted)
-    if (!path.empty()) fd_ = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    // (held open, so the file may be renamed or deleted; what is no plain file, a pipe say, cannot be
+    // read twice. O_NONBLOCK: opening a pipe again must not wait for a writer)
+    if (!path.empty()) fd_ = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    struct stat st{};
+    if (fd_ >= 0 && (::fstat(fd_, &st) != 0 || !S_ISREG(st.st_mode))) {
+      ::close(fd_);
+      fd_ = -1;
+    }
     if (fd_ < 0) bytes_.assign(static_cast<const char*>(model), size);
   }
   ~ModelSource() {
@@ -313,6 +320,7 @@ RknnSession::RknnSession(const RknnSession& from, NpuCore core, const std::vecto
                                  c.flags | RKNN_FLAG_SHARE_WEIGHT_MEM, &first));
     });
   } else {
+    c.weights = f->weights ? f->weights : f;  // (nothing says that librknnrt keeps them for the copy)
     rknn_context src = f->ctx;
     RCDL_CHECK(rkdl::rknn_dup_context(&src, &c.ctx));
   }

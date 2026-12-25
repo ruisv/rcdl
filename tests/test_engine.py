@@ -3,6 +3,8 @@
     PYTHONPATH=build:python pytest -s tests/test_engine.py --model models/resnet18_rk3588.rknn
 """
 
+import gc
+
 import numpy as np
 import pytest
 
@@ -57,6 +59,22 @@ def test_index_out_of_range_raises(rcdl_mod, model_path):
             e.output_shape(bad)
         with pytest.raises(Exception):
             e.output(bad)
+
+
+def test_a_duplicate_outlives_the_engine_it_came_from(rcdl_mod, model_path):
+    rcdl = rcdl_mod
+    e = rcdl.Engine(model_path, rcdl.NpuCore.CORE_0)
+    x = [np.full(e.input_shape(i), 7, dtype=e.input_dtype(i)) for i in range(e.num_inputs)]
+    want = e.infer(x)
+    d = e.dup(rcdl.NpuCore.CORE_1)
+    del e
+    gc.collect()
+    other = rcdl.Engine(model_path, rcdl.NpuCore.CORE_0)  # (takes the memory that has become free)
+    other.infer([255 - a if a.dtype == np.uint8 else a + 1 for a in x])
+    second = d.dup(rcdl.NpuCore.CORE_0)
+    for engine in (d, second):
+        for u, v in zip(want, engine.infer(x)):
+            np.testing.assert_allclose(u, v, rtol=0, atol=0)
 
 
 def test_dup_context_matches(rcdl_mod, model_path):
