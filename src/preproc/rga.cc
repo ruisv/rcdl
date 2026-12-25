@@ -3,7 +3,9 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <fcntl.h>
 #include <sys/mman.h>
+#include <unistd.h>
 #include <cstring>
 #include <exception>
 #include <map>
@@ -39,8 +41,8 @@ namespace {
 
 #if RCDL_HAVE_RGA
 constexpr const char* kUnavailable =
-    "RGA is unavailable: librga is linked but the driver answered no version query "
-    "(is /dev/rga present and readable?)";
+    "RGA is unavailable: /dev/rga is missing, this user may not open it for reading and writing "
+    "(on most systems the group `video` may), or its driver answered no version query";
 #else
 constexpr const char* kUnavailable =
     "RCDL was built without librga (RCDL_HAVE_RGA off) — use the CPU preproc path";
@@ -876,10 +878,15 @@ void fillRectGrey(rga_buffer_t d, const im_rect& rect, std::uint8_t value, const
 }  // namespace
 
 bool rgaAvailable() noexcept {
-  // One driver probe for the process. querystring() opens /dev/rga on its first
-  // call, so a missing device or a denied permission shows up here rather than
-  // as a mystery -2 from the first blit of the first frame.
+  // One driver probe for the process, so that a missing device or a denied
+  // permission shows up here rather than as a mystery -2 from the first blit of
+  // the first frame. Opened here first: librga 1.10.6 opens /dev/rga in its first
+  // call, whichever that is, and crashes when it cannot. (Every other librga call
+  // of ours comes after this function has said yes.)
   static const bool ok = []() noexcept {
+    const int fd = ::open("/dev/rga", O_RDWR | O_CLOEXEC);
+    if (fd < 0) return false;
+    ::close(fd);
     try {
       const char* v = querystring(RGA_VERSION);
       return v != nullptr && v[0] != '\0';
