@@ -76,6 +76,12 @@ long parse_long(const std::string& s, const std::string& opt) {
   return v;
 }
 
+int parse_int(const std::string& s, const std::string& opt) {
+  const long v = parse_long(s, opt);
+  if (v < -1 || v > (1 << 24)) usage_error(opt + ": out of range: " + s);
+  return int(v);
+}
+
 double parse_double(const std::string& s, const std::string& opt) {
   char* end = nullptr;
   const double v = std::strtod(s.c_str(), &end);
@@ -131,7 +137,7 @@ void print_help() {
       "  --no-overlap           prefill one block at a time\n"
       "  --space-split L        layers from L on in a second NPU address space (big models)\n"
       "  --front HOST:PORT      the model's first layers run on another board\n"
-      "                         (rcdl-cli -m DIR --front HOST:PORT ... there)\n"
+      "                         (python -m rcdl.llm.front runs there)\n"
       "  --no-stats             do not print the timing line on stderr\n"
       "  -v, --verbose          print the prompt and the time breakdown on stderr\n"
       "  -h, --help             this help\n");
@@ -177,21 +183,21 @@ Options parse_args(int argc, char** argv) {
     else if (key == "-v" || key == "--verbose") o.verbose = true;
     else if (key == "--front") o.front = val();
     else if (key == "-n" || key == "--predict" || key == "--max-tokens" || key == "--max-new-tokens")
-      o.max_new = int(parse_long(val(), key));
+      o.max_new = parse_int(val(), key);
     else if (key == "-c" || key == "--ctx-size" || key == "--max-context" || key == "--ctx")
-      o.ctx = int(parse_long(val(), key));
-    else if (key == "-t" || key == "--threads") o.threads = int(parse_long(val(), key));
-    else if (key == "--chunk" || key == "--prefill-chunk") o.chunk = int(parse_long(val(), key));
-    else if (key == "--core") o.core = int(parse_long(val(), key));
-    else if (key == "--space-split") o.space_split = int(parse_long(val(), key));
+      o.ctx = parse_int(val(), key);
+    else if (key == "-t" || key == "--threads") o.threads = parse_int(val(), key);
+    else if (key == "--chunk" || key == "--prefill-chunk") o.chunk = parse_int(val(), key);
+    else if (key == "--core") o.core = parse_int(val(), key);
+    else if (key == "--space-split") o.space_split = parse_int(val(), key);
     else if (key == "--temp" || key == "--temperature") o.temp = float(parse_double(val(), key));
-    else if (key == "--top-k") o.top_k = int(parse_long(val(), key));
+    else if (key == "--top-k") o.top_k = parse_int(val(), key);
     else if (key == "--top-p") o.top_p = float(parse_double(val(), key));
     else if (key == "--min-p") o.min_p = float(parse_double(val(), key));
     else if (key == "--typical-p" || key == "--typ-p") o.typ_p = float(parse_double(val(), key));
     else if (key == "--repeat-penalty" || key == "--repetition-penalty")
       o.repeat_penalty = float(parse_double(val(), key));
-    else if (key == "--repeat-last-n" || key == "--penalty-last-n") o.repeat_last_n = int(parse_long(val(), key));
+    else if (key == "--repeat-last-n" || key == "--penalty-last-n") o.repeat_last_n = parse_int(val(), key);
     else if (key == "--presence-penalty") o.presence_penalty = float(parse_double(val(), key));
     else if (key == "--frequency-penalty") o.frequency_penalty = float(parse_double(val(), key));
     else if (key == "--seed") { o.seed = uint64_t(parse_long(val(), key)); o.has_seed = true; }
@@ -248,17 +254,19 @@ struct PreparedImage {
   std::vector<float> rows;
 };
 
-PreparedImage prepare_image(const VisionEncoder& vis, const std::string& path, bool verbose) {
+PreparedImage prepare_image(const VisionEncoder& vis, const std::string& path, int hidden, bool verbose) {
   const auto t0 = std::chrono::steady_clock::now();
   const RgbImage img = loadImage(path);
   int th = 0, tw = 0;
-  vis.target_size(img.height, img.width, &th, &tw);
+  vis.targetSize(img.height, img.width, &th, &tw);
   const RgbImage prep = resizeBicubic(img, th, tw);
   PreparedImage out;
   out.height = th;
   out.width = tw;
   out.tokens = vis.tokens(th, tw);
   out.rows = vis.embed(prep.rgb.data(), th, tw);
+  if (out.rows.size() != size_t(out.tokens) * size_t(hidden))
+    throw std::runtime_error("the vision encoder's rows are not of this language model's width");
   if (verbose) {
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     std::fprintf(stderr, "rcdl-cli: image %s: %dx%d -> %dx%d, %d tokens (%.0f ms)\n", path.c_str(), img.width,
@@ -271,15 +279,15 @@ PreparedImage prepare_image(const VisionEncoder& vis, const std::string& path, b
 // rows (what Python's Model.chat_ids does for the language model's feedMixed).
 PreparedPrompt prepare_with_images(const Tokenizer& tok, const VisionEncoder& vis,
                                    const std::vector<std::string>& image_paths, std::string prompt_text,
-                                   bool verbose) {
+                                   int hidden, bool verbose) {
   PreparedPrompt p;
   p.text = std::move(prompt_text);
   if (p.text.empty()) p.text = " ";
-  const int pad = vis.image_token();
+  const int pad = vis.imageToken();
   const std::vector<int> raw = tok.encode(p.text);
   std::vector<PreparedImage> images;
   images.reserve(image_paths.size());
-  for (const std::string& path : image_paths) images.push_back(prepare_image(vis, path, verbose));
+  for (const std::string& path : image_paths) images.push_back(prepare_image(vis, path, hidden, verbose));
   int cur = 0;                // rotary position; the context starts empty (m.reset() per turn)
   size_t k = 0;               // next image
   for (const int t : raw) {
@@ -325,7 +333,7 @@ std::string generate(Model& m, const Tokenizer& tok, const PreparedPrompt& p, co
                                              std::to_string(ctx) + ")");
   } else {
     limit = o.max_new;
-    if (int(ids.size()) + limit > ctx)
+    if (int64_t(ids.size()) + limit > ctx)
       throw std::runtime_error("prompt (" + std::to_string(ids.size()) + ") + max_new_tokens (" +
                                std::to_string(limit) + ") exceed the context (" + std::to_string(ctx) +
                                "): raise --ctx-size");
@@ -459,7 +467,7 @@ int main(int argc, char** argv) {
   try {
     const Options o = parse_args(argc, argv);
     if (!o.decide.empty()) {
-      const StartLuxDecider dec = StartLuxDecider::load(o.model, make_load_options(o));
+      StartLuxDecider dec = StartLuxDecider::load(o.model, make_load_options(o));
       std::string req;
       if (o.decide == "-") {
         req.assign(std::istreambuf_iterator<char>(std::cin), std::istreambuf_iterator<char>());
@@ -473,8 +481,8 @@ int main(int argc, char** argv) {
       std::fputc('\n', stdout);
       return 0;
     }
-    const Tokenizer tok = Tokenizer::load_model(o.model);
-    const ChatFormat fmt = ChatFormat::load_model(o.model);
+    const Tokenizer tok = Tokenizer::loadModel(o.model);
+    const ChatFormat fmt = ChatFormat::loadModel(o.model);
 
     // --show-prompt / --tokenize: text-level checks, no model load (no NPU needed).
     if (o.show_prompt || o.tokenize) {
@@ -535,6 +543,7 @@ int main(int argc, char** argv) {
           continue;
         }
         if (line.empty()) continue;
+        const size_t turns = history.size();
         try {
           if (o.raw) {
             generate(m, tok, prepare_text(tok, line), o);
@@ -545,6 +554,7 @@ int main(int argc, char** argv) {
             if (!reply.empty()) history.push_back({"assistant", reply, false, "", {}});
           }
         } catch (const std::exception& e) {
+          history.resize(turns);  // the failed turn is not part of the conversation
           std::fprintf(stderr, "rcdl-cli: %s\n", e.what());
         }
       }
@@ -559,7 +569,7 @@ int main(int argc, char** argv) {
       std::vector<ChatMessage> msgs;
       if (!o.system.empty()) msgs.push_back({"system", o.system, false, "", {}});
       msgs.push_back({"user", user_content, false, "", {}});
-      generate(m, tok, prepare_with_images(tok, vis, o.images, render_prompt(o, fmt, msgs), o.verbose), o);
+      generate(m, tok, prepare_with_images(tok, vis, o.images, render_prompt(o, fmt, msgs), info.hidden, o.verbose), o);
       return 0;
     }
     std::vector<ChatMessage> msgs;
