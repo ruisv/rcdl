@@ -22,9 +22,9 @@ ROOT = Path(__file__).resolve().parents[1]
 def test_contexts_that_begin_together_start_the_pool_once(tmp_path):
     exe = tmp_path / "npu_pool_test"
     npu = ROOT / "src" / "npu"
-    try:
+    try:  # (no -march, as the library is built: RK3576's cores are ARMv8.0 and stop at newer instructions)
         subprocess.run(
-            ["c++", "-std=gnu++17", "-O2", "-march=armv8.2-a+fp16+dotprod", "-I", str(ROOT / "include"), "-I", str(npu),
+            ["c++", "-std=gnu++17", "-O2", "-I", str(ROOT / "include"), "-I", str(npu),
              "-I", str(ROOT / "src"), str(ROOT / "tests" / "native" / "npu_pool_test.cc"), str(npu / "cpu_ops.cc"),
              str(npu / "cpu_index.cc"), "-lpthread", "-o", str(exe)],
             check=True, capture_output=True, text=True,
