@@ -172,7 +172,7 @@ model's behaviour, not a copy of Liquid AI's runner.
 
 ## 中文说明
 
-> **许可证：LFM Open License v1.0，不是 Apache-2.0。**这是 Liquid AI 的模型，经过转换。只有年收入低于 1000 万美元的法律实体
+> **许可证：LFM Open License v1.0，不是 Apache-2.0**。这是 Liquid AI 的模型，经过转换。只有年收入低于 1000 万美元的法律实体
 > （连同它控制的、控制它的、与它同受控制的实体一起算）可以商用；超过这个门槛，商用要向 [Liquid AI](https://www.liquid.ai/)
 > 另取许可。非营利组织可以把它用于研究和其它非商业用途。许可证全文在 `d1-2b-w8/LICENSE`，`d1-2b-w8/NOTICE.md` 写明了转换改动了
 > 什么。这份转换由 RCDL 制作，不是 Liquid AI 的发布，Liquid AI 没有参与制作或审核。
@@ -257,8 +257,8 @@ print(out["answers"]["where"]["box"])    # top、bottom、left、right，图片�
 
 ### 部署前须知
 
-- **是秒级，不是毫秒级。**板子每秒约读 320 个 token；Liquid AI 模型卡上的毫秒级时间是数据中心 GPU 的。
-- **长状态的代价高于它的长度。**超过约一千个 token 后，注意力（CPU 上的 float32）随长度的平方增长：3850 个 token 约 22 s。
+- **是秒级，不是毫秒级**。板子每秒约读 320 个 token；Liquid AI 模型卡上的毫秒级时间是数据中心 GPU 的。
+- **长状态的代价高于它的长度**。超过约一千个 token 后，注意力（CPU 上的 float32）随长度的平方增长：3850 个 token 约 22 s。
 - **图片**最多 147,456 像素，更大的保持宽高比缩小。`box` 与 `boxes` 问题要求正好一张图片。
 - **答案**经过 `calibration.json` 校准，与 Liquid AI 的 runner 相同；`decide(..., score_readout="mean")` 给出 score 的期望等级，而不是中位数。
 

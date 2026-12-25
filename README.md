@@ -40,9 +40,9 @@ Rockchip 官方给的是三套互不相干的 C 库：`librknnrt`（NPU，闭源
 - **十行代码出结果。** `Engine` 加一个任务类，检测、分割、姿态、OCR、人脸、深度、跟踪等 28 类视觉任务和 10 类语音任务开箱即用。
 - **整条语音链也在板上。** 唤醒词、端点检测、语音识别、指令匹配、语音合成，和视觉任务共用同一套 `Engine` + 任务类写法；网络在 NPU，特征提取、搜索、解码和文本前端在 CPU，不引入任何第三方库。
 - **大模型也在自研栈上。** `rcdl.llm` 有自己的推理引擎，不依赖 rkllm，所有线性层都在 NPU 上、用满全部核（[说明](docs/LLM.zh.md)）：
-  - **对话：**Qwen3.5-0.8B 与 2B，W8 的困惑度只比 float32 高约 0.3%。0.8B 用模型自带的 MTP 层做无损投机解码，生成约 38 token/s，是同板 rkllm 的 1.6 倍（默认调频下约 2.8 倍），精度也更高；还能用自带的视觉编码器（同样在 NPU 上）看图。2B 擅长工具调用，BFCL v3 答对 75%，适合做 agent。支持流式、多轮和思考模式。
-  - **文档识别：**PaddleOCR-VL-1.8 的视觉编码器与解码器都在 NPU 上，读一个版面元素（文字、表格、公式）首 token 2.2 s，同板 llama.cpp 用 CPU 光编码图像就要 23–44 s；`ocr.DocParser` 用 PP-DocLayout_plus-L 找出页面上的元素，按阅读顺序读完，拼成 Markdown。
-  - **还有：**LiquidAI 的 LFM3-1.7B、LFM3-VL-2B 和做结构化决策的 d1-2B（可选，LFM 许可）。提供 OpenAI 兼容服务和语音助手；一个模型还能跑在两块板上，长 prompt 快一倍。转换好的模型都在 Hugging Face 上，下载即用。
+  - **对话**：Qwen3.5-0.8B 与 2B，W8 的困惑度只比 float32 高约 0.3%。0.8B 用模型自带的 MTP 层做无损投机解码，生成约 38 token/s，是同板 rkllm 的 1.6 倍（默认调频下约 2.8 倍），精度也更高；还能用自带的视觉编码器（同样在 NPU 上）看图。2B 擅长工具调用，BFCL v3 答对 75%，适合做 agent。支持流式、多轮和思考模式。
+  - **文档识别**：PaddleOCR-VL-1.8 的视觉编码器与解码器都在 NPU 上，读一个版面元素（文字、表格、公式）首 token 2.2 s，同板 llama.cpp 用 CPU 光编码图像就要 23–44 s；`ocr.DocParser` 用 PP-DocLayout_plus-L 找出页面上的元素，按阅读顺序读完，拼成 Markdown。
+  - **还有**：LiquidAI 的 LFM3-1.7B、LFM3-VL-2B 和做结构化决策的 d1-2B（可选，LFM 许可）。提供 OpenAI 兼容服务和语音助手；一个模型还能跑在两块板上，长 prompt 快一倍。转换好的模型都在 Hugging Face 上，下载即用。
 - **硬件各司其职。** 模型在 NPU，缩放和色彩转换在 RGA，编解码在 VPU。CPU 只做后处理，以及硬件做不了时的回退。
 - **真正的零拷贝。** 解码帧、RGA、NPU 输入张量、编码器共用同一块 dma-buf，中间没有 `memcpy`。
 - **FFmpeg 里也有。** `ffmpeg-rcdl`：FFmpeg 加上板子的硬解硬编、RGA 和 NPU 检测与分类，一条命令从 RTSP 相机到带框的 MP4，帧不离开硬件缓冲（[说明](ffmpeg/README.md)）。

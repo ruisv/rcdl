@@ -178,7 +178,7 @@ and describe where the models come from.
 
 ## 中文说明
 
-> **许可证：LFM Open License v1.0，不是 Apache-2.0。**这是 Liquid AI 的模型，经过转换。只有年收入低于 1000 万美元的法律实体
+> **许可证：LFM Open License v1.0，不是 Apache-2.0**。这是 Liquid AI 的模型，经过转换。只有年收入低于 1000 万美元的法律实体
 > （连同它控制的、控制它的、与它同受控制的实体一起算）可以商用；超过这个门槛，商用要向 [Liquid AI](https://www.liquid.ai/)
 > 另取许可。非营利组织可以把它们用于研究和其它非商业用途。许可证全文在每个模型目录的 `LICENSE` 里，`NOTICE.md` 写明了转换改动了
 > 什么。这份转换由 RCDL 制作，不是 Liquid AI 的发布，Liquid AI 没有参与制作或审核。
@@ -282,12 +282,12 @@ python -m rcdl.llm.serve lfm3-vl-2b-w8 --host 0.0.0.0 --port 8000 --api-key chan
 ### 部署前须知
 
 - **默认关闭思考**，与 RCDL 的其它模型一样；模型自带的对话模板默认是打开的。
-- **采样。**默认 greedy。Liquid AI 建议 temperature 0.1、top_k 50、repetition_penalty 1.1（`model.json` 的 `generation` 里有记录）；
+- **采样**。默认 greedy。Liquid AI 建议 temperature 0.1、top_k 50、repetition_penalty 1.1（`model.json` 的 `generation` 里有记录）；
   把它们传给 `chat`、`chat_message` 或 `stream_chat`，或者写在服务请求里。
 - **图像**最多 147,456 像素，更大的保持宽高比缩小；一张图占 64 到 144 个 token。Liquid AI 不建议用 LFM3-VL-2B 做长的多轮对话。
-- **逐个 token 生成。**LFM3 没有多 token 预测层，没有投机解码。
+- **逐个 token 生成**。LFM3 没有多 token 预测层，没有投机解码。
 - **上下文**默认 8192 个 token，在加载时设定（`max_context=`）。
-- **只能一块板。**这些模型不能拆到两块板上。
+- **只能一块板**。这些模型不能拆到两块板上。
 
 ### 许可
 
