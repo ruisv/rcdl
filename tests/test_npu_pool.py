@@ -81,7 +81,7 @@ def test_contexts_of_a_model_make_their_first_runs_together():
     crashed on an RK3588S, so a pass here says little about it: the test above is the sure one.)"""
     pytest.importorskip("rcdl")
     import rcdl
-    model = bm.require_model(f"yolov8n_{'rk3576' if rcdl.npu_core_count() == 2 else 'rk3588'}.rnpu")
+    model = bm.require_model("yolov8n_rk3588.rnpu")
     p = subprocess.run([sys.executable, "-c", _TOGETHER, model, "100"], capture_output=True, text=True, timeout=600)
     print("\n" + p.stdout)
     assert p.returncode == 0, p.stdout + p.stderr

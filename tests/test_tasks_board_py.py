@@ -141,9 +141,7 @@ def test_classifier_on_the_space_shuttle(rcdl):
     check that the whole classification path — centre crop, channel order,
     softmax placement — is right, because it pins one exact class index."""
     need(rcdl, "Classifier")
-    model = bm.find_model("resnet18_rk3588.rknn")
-    if model is None:
-        pytest.skip("resnet18_rk3588.rknn not staged")
+    model = bm.require_model("resnet18_rk3588.rknn")
     img = bm.load_bgr("space_shuttle_224.jpg")
     e = rcdl.Engine(model)
     top = rcdl.Classifier(e._e).classify(np.ascontiguousarray(img).reshape(-1),
@@ -161,9 +159,7 @@ def test_both_detectors_agree_on_the_scene(rcdl, name):
     they must independently agree on what is in `bus.jpg`. Running both is what
     distinguishes 'the decoder is right' from 'the decoder happens to suit one
     export'."""
-    model = bm.find_model(name)
-    if model is None:
-        pytest.skip(f"{name} not staged")
+    model = bm.require_model(name)
     img = bm.load_bgr("bus.jpg")
     dets = rcdl.detect(rcdl.Engine(model).detector(model_input="rgb888"), img, "bgr888")
     counts = {}
@@ -239,9 +235,7 @@ def test_pose_boxes_agree_with_the_plain_detector(rcdl):
     'the pose decoder is right' from 'the pose decoder is self-consistent'."""
     need(rcdl, "PoseEstimator")
     pose_model = bm.require_model("yolov8n-pose_rk3588.rknn")
-    det_model = bm.find_model("yolov8n_rk3588.rknn")
-    if det_model is None:
-        pytest.skip("yolov8n_rk3588.rknn not staged")
+    det_model = bm.require_model("yolov8n_rk3588.rknn")
     img = bm.load_bgr("zidane.jpg")
 
     people = rcdl.estimate_pose(rcdl.Engine(pose_model).pose_estimator(conf_thresh=SURE), img, "bgr888")
@@ -597,9 +591,7 @@ def test_yolo26_obb_regresses_radians_where_v8_regressed_a_fraction(rcdl):
     and 0.88 with v8's.
     """
     need(rcdl, "ObbDetector")
-    path = bm.find_model("yolo26n-obb_rk3588.rknn")
-    if path is None:
-        pytest.skip("yolo26n-obb is not staged")
+    path = bm.require_model("yolo26n-obb_rk3588.rknn")
     img = bm.load_bgr("obb.jpg")
     engine = rcdl.Engine(path)
 
@@ -662,9 +654,7 @@ def test_yolo26_classifier_has_its_softmax_in_the_graph(rcdl):
     errors, and a test that only checked the predicted class would pass.
     """
     need(rcdl, "Classifier")
-    path = bm.find_model("yolo26n-cls_rk3588.rknn")
-    if path is None:
-        pytest.skip("yolo26n-cls is not staged")
+    path = bm.require_model("yolo26n-cls_rk3588.rknn")
     img = bm.load_bgr("space_shuttle_224.jpg")
     engine = rcdl.Engine(path)
 
@@ -696,9 +686,7 @@ def test_yolo26_pose_needs_its_own_keypoint_formula(rcdl):
     only 5 of those 16 do.
     """
     need(rcdl, "PoseEstimator")
-    path = bm.find_model("yolo26n-pose_rk3588.rknn")
-    if path is None:
-        pytest.skip("yolo26n-pose is not staged")
+    path = bm.require_model("yolo26n-pose_rk3588.rknn")
     img = bm.load_bgr("bus.jpg")
     engine = rcdl.Engine(path)
 
@@ -741,9 +729,7 @@ def test_instance_seg_generations_segment_the_same_bus(rcdl, model_name, min_peo
     floor each one actually clears, not a number that flatters both.
     """
     need(rcdl, "InstanceSegmenter")
-    path = bm.find_model(model_name)
-    if path is None:
-        pytest.skip(f"{model_name} is not staged")
+    path = bm.require_model(model_name)
     img = bm.load_bgr("bus.jpg")
     seg = rcdl.Engine(path).instance_segmenter()
     inst = seg.process(np.ascontiguousarray(img), img.shape[1], img.shape[0], "bgr888")
@@ -775,9 +761,7 @@ def test_the_v5_detector_agrees_with_the_v4_one(rcdl):
     """
     need(rcdl, "TextDetector", "TextRecognizer")
     import os
-    v5 = bm.find_model("ppocrv5_det_rk3588.rknn")
-    if v5 is None:
-        pytest.skip("PP-OCRv5 detection model not staged")
+    v5 = bm.require_model("ppocrv5_det_rk3588.rknn")
     rec_model = bm.require_model("ppocrv4_rec_rk3588.rknn")
     dict_path = os.path.join(os.path.dirname(bm.IMAGES), "ppocr_keys_v1_6625.txt")
     if not os.path.isfile(dict_path):
@@ -841,9 +825,7 @@ def test_the_v6_detector_matches_v4_under_its_own_thresholds(rcdl):
     """
     need(rcdl, "TextDetector", "TextRecognizer")
     import os
-    v6 = bm.find_model("ppocrv6_medium_det_rk3588.rknn")
-    if v6 is None:
-        pytest.skip("PP-OCRv6 detection model not staged")
+    v6 = bm.require_model("ppocrv6_medium_det_rk3588.rknn")
     rec_model = bm.require_model("ppocrv4_rec_rk3588.rknn")
     dict_path = os.path.join(os.path.dirname(bm.IMAGES), "ppocr_keys_v1_6625.txt")
     if not os.path.isfile(dict_path):
@@ -1260,9 +1242,7 @@ def test_reid_separates_people_and_recognises_the_same_one(rcdl, reid_model):
     a 2x upscaled copy of the frame 0.993.
     """
     need(rcdl, "ImageEmbedder")
-    det_model = bm.find_model("yolov8n_rk3588.rknn")
-    if det_model is None:
-        pytest.skip("yolov8n_rk3588.rknn not staged")
+    det_model = bm.require_model("yolov8n_rk3588.rknn")
     import cv2
 
     img = bm.load_bgr("bus.jpg")
@@ -1313,9 +1293,7 @@ def test_reid_bank_retrieves_the_right_person(rcdl, reid_model):
     person. This is the operation a tracker performs on every association, so it
     is worth running against the real model rather than only against numpy."""
     need(rcdl, "ImageEmbedder", "EmbeddingBank")
-    det_model = bm.find_model("yolov8n_rk3588.rknn")
-    if det_model is None:
-        pytest.skip("yolov8n_rk3588.rknn not staged")
+    det_model = bm.require_model("yolov8n_rk3588.rknn")
 
     img = bm.load_bgr("bus.jpg")
     det = rcdl.Engine(det_model).detector(model_input="rgb888")
@@ -2133,14 +2111,19 @@ YOLOE_COCO = "yoloe_11s_coco80_rk3588.rknn"
 YOLOE_STREET = "yoloe_11s_streetwear_rk3588.rknn"
 
 
-def _labels_for(rcdl, model_path):
-    """The `.labels.txt` staged beside a model. Open-vocabulary class ids mean
-    nothing without it."""
+def _labels_path(model_path):
+    """The `.labels.txt` staged beside a model; the one of the RK3588's build does for every chip."""
     import os
-    p = model_path[: -len(".rknn")] + ".labels.txt"
-    if not os.path.isfile(p):
-        pytest.skip(f"labels file not staged beside the model: {p}")
-    return rcdl.LabelMap.from_file(p)
+    own = model_path[: -len(".rknn")] + ".labels.txt"
+    for p in (own, own.replace(f"_{bm.CHIP}.", "_rk3588.") if bm.CHIP else own):
+        if os.path.isfile(p):
+            return p
+    pytest.skip(f"labels file not staged beside the model: {own}")
+
+
+def _labels_for(rcdl, model_path):
+    """Open-vocabulary class ids mean nothing without the labels."""
+    return rcdl.LabelMap.from_file(_labels_path(model_path))
 
 
 def _detect_with(rcdl, model_name, img, conf=0.25):
@@ -2262,7 +2245,7 @@ def test_the_labels_file_is_checked_against_the_model(rcdl):
         street_labels.require_size(declared(coco))
     # And the pairing the library does for you must fail the same way.
     with pytest.raises(Exception):
-        rcdl.Engine(street).label_map(coco[: -len(".rknn")] + ".labels.txt")
+        rcdl.Engine(street).label_map(_labels_path(coco))
 
 
 def test_open_vocab_default_labels_beside_either_build(rcdl):
@@ -2271,8 +2254,10 @@ def test_open_vocab_default_labels_beside_either_build(rcdl):
     RCDL_OPEN_NPU=1). It used to strip only ".rknn"."""
     import os
     coco = bm.require_model(YOLOE_COCO)
-    _labels_for(rcdl, coco)
-    builds = [coco] + [p for p in (coco[: -len(".rknn")] + ".rnpu",) if os.path.isfile(p)]
+    rnpu = bm.find_model(YOLOE_COCO[: -len(".rknn")] + ".rnpu")
+    builds = [p for p in dict.fromkeys((coco, rnpu)) if p and os.path.isfile(p[: -len(".rknn")] + ".labels.txt")]
+    if not builds:
+        pytest.skip(f"labels file not staged beside the model: {coco}")
     for path in builds:
         try:
             e = rcdl.Engine(path)

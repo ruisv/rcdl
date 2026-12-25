@@ -171,7 +171,7 @@ def same_detection(a, b, eps=1e-3):
             and abs(a.x2 - b.x2) <= eps and abs(a.y2 - b.y2) <= eps)
 
 
-@pytest.mark.parametrize("models", [("yolov8n_rk3588.rknn", "yolov8n_rk3576.rknn"), ("yolov8n_rk3588.rnpu", "yolov8n_rk3576.rnpu")])
+@pytest.mark.parametrize("models", ["yolov8n_rk3588.rknn", "yolov8n_rk3588.rnpu"])
 @pytest.mark.parametrize("prepared, workers", [(-1, 3), (0, 3), (2, 3), (1, 1)])
 def test_async_video_matches_the_synchronous_path_frame_by_frame(rcdl, stream, models, prepared, workers):
     """Every frame, every box: the overlapped pipeline must decode to the same thing.
@@ -184,7 +184,7 @@ def test_async_video_matches_the_synchronous_path_frame_by_frame(rcdl, stream, m
     against the synchronous path catches them.
     """
     need(rcdl, "AsyncVideoDetectionPipeline", "VideoDecoder")
-    model = bm.require_model(*models)
+    model = bm.require_model(models)
     data, w, h = stream
 
     engine = rcdl.Engine(model)
@@ -212,10 +212,10 @@ def one_input_only(rcdl, engine):
     return rcdl.npu_core_count() == 2 and engine.sdk_version() != "rcdl open npu"
 
 
-@pytest.mark.parametrize("models", [("yolov8n_rk3588.rknn", "yolov8n_rk3576.rknn"), ("yolov8n_rk3588.rnpu", "yolov8n_rk3576.rnpu")])
+@pytest.mark.parametrize("models", ["yolov8n_rk3588.rknn", "yolov8n_rk3588.rnpu"])
 def test_a_second_input_buffer_is_read_and_the_first_one_kept(rcdl, models):
     """swap_input(): what was written before a swap is still there after two, and each run reads its own."""
-    model = bm.require_model(*models)
+    model = bm.require_model(models)
     e, ref = (rcdl.Engine(model)._e for _ in range(2))  # (without the copying of the Python class)
     size = e.input_packed_bytes(0)
     a, b = (np.random.default_rng(k).integers(0, 256, size, np.uint8) for k in (1, 2))
@@ -246,10 +246,10 @@ def test_a_second_input_buffer_is_read_and_the_first_one_kept(rcdl, models):
     assert fds[0] != fds[1]
 
 
-@pytest.mark.parametrize("models", [("yolov8n_rk3588.rknn", "yolov8n_rk3576.rknn"), ("yolov8n_rk3588.rnpu", "yolov8n_rk3576.rnpu")])
+@pytest.mark.parametrize("models", ["yolov8n_rk3588.rknn", "yolov8n_rk3588.rnpu"])
 def test_the_next_picture_written_during_a_run(rcdl, models):
     """The pattern in the documentation of swap_input(): every run gives its own picture's result."""
-    model = bm.require_model(*models)
+    model = bm.require_model(models)
     engine, ref = rcdl.Engine(model), rcdl.Engine(model)
     size = ref._e.input_packed_bytes(0)
     pictures = [np.random.default_rng(k).integers(0, 256, size, np.uint8) for k in range(3)]
@@ -295,7 +295,7 @@ def test_async_video_finds_the_bus_scene_in_every_frame(rcdl, stream):
     garbage buffers would agree with nothing.
     """
     need(rcdl, "AsyncVideoDetectionPipeline")
-    model = bm.require_model("yolov8n_rk3588.rknn", "yolov8n_rk3576.rknn")
+    model = bm.require_model("yolov8n_rk3588.rknn")
     data, _, _ = stream
 
     engine = rcdl.Engine(model)
@@ -330,7 +330,7 @@ def test_results_carry_the_decoder_timestamps_in_order(rcdl, stream):
     exactly the kind of pairing that breaks silently under load.
     """
     need(rcdl, "AsyncVideoDetectionPipeline")
-    model = bm.require_model("yolov8n_rk3588.rknn", "yolov8n_rk3576.rknn")
+    model = bm.require_model("yolov8n_rk3588.rknn")
     data, _, _ = stream
 
     engine = rcdl.Engine(model)
@@ -383,7 +383,7 @@ def test_back_pressure_is_a_return_value_not_a_deadlock(rcdl, stream):
     """
     need(rcdl, "AsyncVideoDetectionPipeline")
     import threading
-    model = bm.require_model("yolov8n_rk3588.rknn", "yolov8n_rk3576.rknn")
+    model = bm.require_model("yolov8n_rk3588.rknn")
     data, _, _ = stream
 
     engine = rcdl.Engine(model)
@@ -435,7 +435,7 @@ def test_the_same_stream_detects_identically_on_every_run(rcdl, stream):
     border and never showed the problem.
     """
     need(rcdl, "VideoDecoder")
-    model = bm.require_model("yolov8n_rk3588.rknn", "yolov8n_rk3576.rknn")
+    model = bm.require_model("yolov8n_rk3588.rknn")
     data, _, _ = stream
 
     engine = rcdl.Engine(model)
@@ -453,7 +453,7 @@ def test_the_same_stream_detects_identically_on_every_run(rcdl, stream):
 def test_profile_reports_every_stage(rcdl, stream):
     """The per-stage service times are what say which unit bounds the stream."""
     need(rcdl, "AsyncVideoDetectionPipeline")
-    model = bm.require_model("yolov8n_rk3588.rknn", "yolov8n_rk3576.rknn")
+    model = bm.require_model("yolov8n_rk3588.rknn")
     data, _, _ = stream
 
     engine = rcdl.Engine(model)
@@ -476,8 +476,7 @@ def test_profile_reports_every_stage(rcdl, stream):
 # When something fails
 # ---------------------------------------------------------------------------
 
-BOTH = pytest.mark.parametrize("models", [("yolov8n_rk3588.rknn", "yolov8n_rk3576.rknn"),
-                                          ("yolov8n_rk3588.rnpu", "yolov8n_rk3576.rnpu")])
+BOTH = pytest.mark.parametrize("models", ["yolov8n_rk3588.rknn", "yolov8n_rk3588.rnpu"])
 
 FAIL = r"""
 #define _GNU_SOURCE
@@ -533,7 +532,7 @@ def with_failures(tmp_path, stream, models, code):
     cc = shutil.which("cc") or shutil.which("gcc")
     if cc is None:
         pytest.skip("needs a C compiler")
-    model = bm.require_model(*models)
+    model = bm.require_model(models)
     (tmp_path / "fail.c").write_text(FAIL)
     subprocess.run([cc, "-shared", "-fPIC", "-o", tmp_path / "fail.so", tmp_path / "fail.c", "-ldl"], check=True)
     (tmp_path / "v.h264").write_bytes(stream[0])

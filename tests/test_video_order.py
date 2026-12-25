@@ -920,7 +920,7 @@ def test_the_pool_grows_for_a_feeder_that_only_waits(tmp_path, codec, kind):
 def test_a_pipeline_adds_buffers_only_if_the_decoder_is_the_slower_part(tmp_path, slow, grows):
     """Buffers that let the VPU run ahead of the NPU made the letterbox, and with it everything, about 1 % slower."""
     rk3576 = b"rk3576" in open("/proc/device-tree/compatible", "rb").read()
-    code = f"model = {bm.require_model('yolov8n_rk3576.rknn' if rk3576 else 'yolo11n_rk3588.rknn')!r}" + """
+    code = f"model = {bm.require_model('yolov8n_rk3588.rknn' if rk3576 else 'yolo11n_rk3588.rknn')!r}" + """
 d = rcdl.VideoDecoder(codec="h264"); d.feed(es, timeout_ms=1000); f = d.receive(1000); size = os.lseek(f.fd, 0, 2); f.release(); del d, f
 def link(x):
     try: return os.readlink("/proc/self/fd/" + x)

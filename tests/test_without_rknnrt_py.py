@@ -15,12 +15,12 @@ import sys
 
 import pytest
 
+import board_models as bm
+
 rcdl = pytest.importorskip("rcdl")
 
-_REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-_MODELS = os.environ.get("RCDL_MODELS", os.path.join(_REPO, "models"))
-_RNPU = os.path.join(_MODELS, "resnet18_rk3588.rnpu")
-_RKNN = os.path.join(_MODELS, "resnet18_rk3588.rknn")
+_RNPU = bm.model_path("resnet18_rk3588.rnpu")
+_RKNN = bm.find_model("resnet18_rk3588.rknn", rknn_only=True)
 
 
 def _run(code):
@@ -48,7 +48,7 @@ print("ok")
     assert p.returncode == 0 and "ok" in p.stdout, p.stderr[-500:]
 
 
-@pytest.mark.skipif(not os.path.exists(_RKNN), reason="resnet18 .rknn missing")
+@pytest.mark.skipif(not _RKNN, reason="no resnet18 .rknn for this chip staged")
 def test_an_rknn_model_says_what_it_needs():
     p = _run(f"""
 import rcdl
@@ -65,11 +65,14 @@ except Exception as e:
         assert "without the .rknn path" in p.stdout and "scripts/rnpu" in p.stdout, p.stdout[-500:]
 
 
-@pytest.mark.skipif(not (os.path.exists(_RNPU) and os.path.exists(_RKNN)), reason="resnet18 builds missing")
+@pytest.mark.skipif(not (_RKNN and os.path.exists(_RNPU)), reason="needs a resnet18 .rknn for this chip and the .rnpu")
 def test_the_machines_configuration_file_chooses_the_runtime(tmp_path):
     """open_npu in the configuration file stands in for RCDL_OPEN_NPU when the variable is not set at all;
     the variable, set, decides. (Without librknnrt an .rknn path loads only as the .rnpu beside it.)"""
-    code = f"import numpy as np, rcdl; rcdl.Engine({_RKNN!r}).infer(np.zeros((1, 224, 224, 3), np.uint8)); print('ok')"
+    model = str(tmp_path / "m.rknn")  # (side by side under one name, whatever chips the files are named after)
+    os.symlink(os.path.abspath(_RKNN), model)
+    os.symlink(os.path.abspath(_RNPU), str(tmp_path / "m.rnpu"))
+    code = f"import numpy as np, rcdl; rcdl.Engine({model!r}).infer(np.zeros((1, 224, 224, 3), np.uint8)); print('ok')"
 
     def run(text, variable=None):
         conf = tmp_path / "rcdl.conf"

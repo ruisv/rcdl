@@ -16,10 +16,11 @@ import time
 import numpy as np
 import pytest
 
+import board_models as bm
+
 rcdl = pytest.importorskip("rcdl")
 
 _REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-_MODELS = os.environ.get("RCDL_MODELS", os.path.join(_REPO, "models"))
 _DATA = os.environ.get("RCDL_TTS_DATA", os.path.join(_REPO, "data", "tts"))
 _F = {
     "encoder": "matcha_zh_en_enc_l128_fp16_rk3588.rknn",
@@ -29,7 +30,7 @@ _F = {
     "tokens": "matcha_zh_en_tokens.txt",
     "lexicon": "matcha_zh_en_lexicon.txt",
 }
-_P = {k: os.path.join(_MODELS, v) for k, v in _F.items()}
+_P = {k: bm.model_path(v) for k, v in _F.items()}
 _PARA = {
     "encoder": "paraformer_encoder_fp16_rk3588.rknn",
     "predictor": "paraformer_predictor_fp16_rk3588.rknn",
@@ -39,7 +40,7 @@ _PARA = {
 }
 
 pytestmark = pytest.mark.skipif(not all(os.path.exists(p) for p in _P.values()),
-                                reason="Matcha/Vocos build missing (scripts/fetch_models.sh)")
+                                reason=bm.missing(*_P.values()))
 
 # Per-token mean log-mel, NPU vs float (log-mel spans about -23..5.5 here).
 # The fp16 NPU build measures 0.10 and 0.05 on the two sentences, with no
@@ -134,9 +135,9 @@ def test_empty_and_bad_input(am, tts):
 
 
 def test_text_to_speech_round_trip(tts):
-    paths = {k: os.path.join(_MODELS, v) for k, v in _PARA.items()}
+    paths = {k: bm.model_path(v) for k, v in _PARA.items()}
     if not all(os.path.exists(p) for p in paths.values()):
-        pytest.skip("Paraformer build missing")
+        pytest.skip(bm.missing(*paths.values()))
     asr = rcdl.ParaformerAsr.from_files(paths["encoder"], paths["predictor"], paths["decoder"],
                                         paths["tokens"], paths["cmvn"])
     for text in ("好的，马上出发。", "晚上好，现在是北京时间八点二十分。", "前方三米处有一个纸箱，我会绕开它。"):
