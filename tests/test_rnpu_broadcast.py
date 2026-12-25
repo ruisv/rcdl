@@ -100,7 +100,7 @@ class Net:
         return m
 
 
-def judge(net, precision, d, opset=17):
+def judge(net, precision, d, opset=17, extra=()):
     m = net.model(opset)
     x = net.rng.uniform(-1, 1, net.shape).astype(F)
     want = ort.InferenceSession(m.SerializeToString(), providers=["CPUExecutionProvider"]).run(None, {"x": x})
@@ -112,7 +112,7 @@ def judge(net, precision, d, opset=17):
     text = io.StringIO()
     with contextlib.redirect_stdout(text), contextlib.redirect_stderr(text):
         compiler.main([f, r, "--precision", precision, "--plain-input", "--input-type", "f32", "--sample", str(d / "s.npz")] +
-                      (["--calib", str(d / "list")] if precision == "int8" else []))
+                      (["--calib", str(d / "list")] if precision == "int8" else []) + list(extra))
     if not os.path.exists(RUN):
         return
     p = subprocess.run([RUN, r, "--core", "0", "--out", str(d / "o"), str(d / "x.npy")], capture_output=True, text=True, timeout=300)
@@ -193,6 +193,59 @@ def test_operators_with_parameters(shape, precision, tmp_path):
         q = net.add("QuantizeLinear", [net.layer("x"), s, z], **a)
         net.end(net.add("DequantizeLinear", [q, s, z], **a), f"QuantizeLinear axis {ax}")
     judge(net, precision, tmp_path)
+
+
+@pytest.mark.parametrize("groups", [1, 4])
+@pytest.mark.parametrize("shape", [(1, 16, 16, 16), (1, 16, 16)], ids=name)
+def test_a_group_norm_written_out(shape, groups, tmp_path):
+    """Its scale and bias, where fp16 takes the whole of it as one operator (npu._groupnorm)."""
+    n, k = shape[1], len(shape) - 2
+    for i, c in enumerate(shapes(shape)):
+        net = Net(shape, 11 + i)
+        u, a, ax = lambda: net.k(net.rng.uniform(.5, 2, c).astype(F)), net.add, list(range(2, 3 + k))  # noqa: E731
+        r = a("Reshape", [net.layer("x"), net.k(np.array([1, groups, n // groups] + list(shape[2:]), np.int64))])
+        d = a("Sub", [r, a("ReduceMean", [r], axes=ax, keepdims=1)])
+        v = a("ReduceMean", [a("Pow", [d, net.k(F(2))])], axes=ax, keepdims=1)
+        q = a("Div", [d, a("Sqrt", [a("Add", [v, net.k(F(1e-5))])])])
+        y = a("Add", [a("Mul", [a("Reshape", [q, net.k(np.array(shape, np.int64))]), u()]), u()])
+        net.out.append((net.layer(y), None))
+        net.what.append(f"group norm, scale and bias {list(c)}")
+        (tmp_path / str(i)).mkdir()
+        judge(net, "fp16", tmp_path / str(i))
+
+
+@pytest.mark.parametrize("shape", [(1, 16, 16), (1, 32, 16)], ids=name)
+def test_a_layer_scale_into_a_residual_sum(shape, tmp_path):
+    """--int8-linear: x + scale * f(x) between LayerNorms, the sum kept in fp16 (npu's stream_add)."""
+    K = shape[-1]
+    for i, c in enumerate(shapes(shape)):
+        for left in (False, True):
+            net = Net(shape, 17 + i)
+            a, g = net.add, net.k(net.rng.uniform(.2, 2, c).astype(F))
+            norm = lambda t: a("LayerNormalization", [t, net.k(np.ones(K, F)), net.k(np.zeros(K, F))], axis=-1)  # noqa: E731
+            lin = lambda t, m, n: a("MatMul", [t, net.k((net.rng.standard_normal((m, n)) / np.sqrt(m)).astype(F))])  # noqa: E731
+            f = lin(a("Relu", [lin(norm("x"), K, 2 * K)]), 2 * K, K)
+            s = a("Add", ["x", a("Mul", [g, f] if left else [f, g])])
+            s = a("Add", [s, a("Mul", [lin(norm(s), K, K), g])])
+            net.out.append((lin(norm(s), K, K), None))
+            net.what.append(f"layer scale {list(c)}")
+            (tmp_path / f"{i}{left}").mkdir()
+            judge(net, "int8", tmp_path / f"{i}{left}", extra=["--int8-linear"])
+
+
+@pytest.mark.parametrize("precision", PRECISIONS)
+def test_a_gemm_over_token_rows(precision, tmp_path):
+    """Reshape to [M, K], Gemm, back: one linear layer over the tokens (ir.gemm_on_tokens), if its bias is one a column."""
+    shape = (1, 16, 16)
+    for i, c in enumerate(shapes(shape[1:])):
+        net = Net(shape, 23 + i)
+        w = net.k((net.rng.standard_normal((16, 16)) / 4).astype(F))
+        t = net.add("Reshape", [net.add("MatMul", ["x", w]), net.k(np.array([-1, 16], np.int64))])
+        y = net.add("Gemm", [t, w, net.k(net.rng.uniform(.5, 2, c).astype(F))])
+        net.out.append((net.add("Relu", [net.add("Reshape", [y, net.k(np.array(shape, np.int64))])]), None))
+        net.what.append(f"Gemm over tokens, bias {list(c)}")
+        (tmp_path / str(i)).mkdir()
+        judge(net, precision, tmp_path / str(i))
 
 
 BATCH_OPS = {
