@@ -98,17 +98,22 @@ class Router:
             b.inflight += 1
             return b
 
-    def done(self, b: Backend, messages=None, failed: bool = False) -> None:
+    def done(self, b: Backend, failed: bool = False) -> None:
         with self.lock:
             b.inflight -= 1
             if failed:
                 b.down_until = time.monotonic() + self.retry_after
-            elif isinstance(messages, list) and messages:
-                k = _key(messages)
-                self.affinity[k] = b
-                self.affinity.move_to_end(k)
-                while len(self.affinity) > AFFINITY_SIZE:
-                    self.affinity.popitem(last=False)
+
+    def answers(self, b: Backend, messages) -> None:
+        """`b` has this conversation. Noted before the reply goes out: the next turn can come the moment it is read."""
+        if not isinstance(messages, list) or not messages:
+            return
+        with self.lock:
+            k = _key(messages)
+            self.affinity[k] = b
+            self.affinity.move_to_end(k)
+            while len(self.affinity) > AFFINITY_SIZE:
+                self.affinity.popitem(last=False)
 
     def health(self) -> dict:
         out = []
@@ -161,12 +166,13 @@ class Handler(BaseHTTPRequestHandler):
                     conn.close()
                 self.router.done(b, failed=True)
                 continue
-            ok = False
+            if resp.status == 200:
+                self.router.answers(b, messages)
             try:
-                ok = self._relay(resp)
+                self._relay(resp)
             finally:
                 conn.close()
-                self.router.done(b, messages if ok and resp.status == 200 else None)
+                self.router.done(b)
             return
 
     def _relay(self, resp) -> bool:

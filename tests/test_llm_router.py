@@ -154,6 +154,30 @@ def test_a_conversation_stays_on_its_board(boards):
             assert _reply(url, msgs).split(":")[0] == first
 
 
+@pytest.mark.parametrize("stream", [False, True])
+def test_the_next_turn_may_come_as_soon_as_the_reply_is_read(boards, monkeypatch, stream):
+    # The router's thread is held back after the reply's last byte: a client that is faster than it
+    # must still get the board that has the conversation.
+    relay = router.Handler._relay
+
+    def slow(self, resp):
+        ok = relay(self, resp)
+        time.sleep(0.2)
+        return ok
+
+    monkeypatch.setattr(router.Handler, "_relay", slow)
+    url, _ = boards(("a", 0), ("b", 0))
+
+    def ask(msgs):
+        return ("".join(client.stream_chat(url, msgs)) if stream else client.chat(url, msgs)).split(":")[0]
+
+    msgs = [{"role": "user", "content": "one"}]
+    first = ask(msgs)
+    for turn in range(3):
+        msgs += [{"role": "assistant", "content": f"r{turn}"}, {"role": "user", "content": f"q{turn}"}]
+        assert ask(msgs) == first
+
+
 def test_new_conversations_spread_and_run_at_once(boards):
     url, (a, b) = boards(("a", 0.6), ("b", 0.6))
     out = []
