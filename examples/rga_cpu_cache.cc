@@ -85,6 +85,9 @@ using rcdl::PixelFormat;
 using rcdl::PreprocBackend;
 
 constexpr std::uint8_t kPad = 114;
+/// A crop of this side is the CPU's work on every chip: into a model's input of more than 160 it grows more
+/// than 16 times, beyond every RGA core. (24 x 40 was too narrow for an RK3588's, not for an RK3576's.)
+constexpr int kTiny = 10;
 
 void noise(std::uint8_t* p, std::size_t n, std::uint32_t seed) {
   std::uint32_t x = seed * 2654435761u + 1u;
@@ -290,11 +293,11 @@ class Tasks {
                       rcdl::reidPreprocess(v, x, y, x + 120, y + 240, 128, 256, rcdl::ReidConfig(), f);
                       return f;
                     }});
-    if (classifier != nullptr) {  // (any model of one output; the boxes are narrower than RGA takes)
+    if (classifier != nullptr) {  // (any model of one output; the boxes are too small for RGA, see kTiny)
       embedder_ = std::make_unique<rcdl::ImageEmbedder>(engine(classifier));
       list.push_back({"ImageEmbedder", 5, [this](const ImageView& v, int b) {
                         const auto [x, y] = at(v, b);
-                        return embedder_->embed(v, x, y, x + 24, y + 40);
+                        return embedder_->embed(v, x, y, x + float(kTiny), y + float(kTiny));
                       }});
     }
     const auto given = [&](int i) { return i < n && more[i][0] != '\0'; };
@@ -408,7 +411,7 @@ int mixed(int rounds, const char* model) {
   rcdl::Engine engine(model);
   rcdl::ImageEmbedder emb(engine);
   Image from = Image::alloc(1280, 720, PixelFormat::BGR888), src = Image::alloc(1280, 720, PixelFormat::BGR888);
-  int by_rga = 0, by_cpu = 0;
+  int by_rga[2] = {}, by_cpu[2] = {};  // [1]: the tiny ones
   for (int r = 0; r < std::max(4, rounds / 10); ++r) {
     const Held held(src, r % 4 >= 2);
     fill(from, 60000u + std::uint32_t(r));
@@ -418,8 +421,8 @@ int mixed(int rounds, const char* model) {
     rcdl::cvtColor(src.deviceView(), from.deviceView(), PreprocBackend::Rga);
     const auto run = [&](const ImageView& v, int b) {
       const float x = 30.0f + 140.0f * float(b), y = 40.0f + 30.0f * float(b);
-      std::vector<float> f = b % 2 ? emb.embed(v, x, y, x + 24, y + 40) : emb.embed(v, x, y, x + 220, y + 400);
-      ++(emb.lastBackend() == PreprocBackend::Rga ? by_rga : by_cpu);
+      std::vector<float> f = b % 2 ? emb.embed(v, x, y, x + float(kTiny), y + float(kTiny)) : emb.embed(v, x, y, x + 220, y + 400);
+      ++(emb.lastBackend() == PreprocBackend::Rga ? by_rga : by_cpu)[b % 2];
       return bytesOf(f);
     };
     std::vector<std::vector<std::uint8_t>> got;
@@ -429,8 +432,9 @@ int mixed(int rounds, const char* model) {
     }
     for (int b = 0; b < 6; ++b) c.add(got[std::size_t(b)], run(clean.view(), b));
   }
-  std::printf("%-22s RGA %d, CPU %d\n", "crops made by", by_rga, by_cpu);
-  return c.print() + (by_rga > 0 && by_cpu > 0 ? 0 : 1);
+  std::printf("%-22s 220x400: RGA %d, CPU %d; %dx%d: RGA %d, CPU %d\n", "crops made by", by_rga[0], by_cpu[0], kTiny, kTiny,
+              by_rga[1], by_cpu[1]);
+  return c.print() + (by_rga[0] > 0 && by_cpu[1] > 0 ? 0 : 1);
 }
 
 /// The decoder's buffers go round; each is mapped once here and read after every frame, so its
