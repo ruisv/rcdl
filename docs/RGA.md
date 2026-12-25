@@ -491,7 +491,10 @@ outputs around a run.
 The NPU driver's own buffers (`Engine::inputFd()`, `outputFd()`) accept
 `DMA_BUF_IOCTL_SYNC` and do nothing. When the CPU has to paint the border on
 such an input, it therefore does the whole picture instead of adding to RGA's.
-Do not read an input back with the CPU after RGA wrote it.
+Do not read an input back with the CPU after RGA wrote it. And run the model
+between two pictures: if the CPU letterboxes one into the input and RGA the next
+with no `infer()` in between, lines of the first may still be in the cache and
+end up over the second.
 
 ### 7.1 RGA never gets a host address
 

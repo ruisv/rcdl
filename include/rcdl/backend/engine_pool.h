@@ -19,7 +19,7 @@ namespace rcdl {
 /// independent contexts, one pinned per core: measured on this project's
 /// ResNet-18 int8, one core gives ~248 fps and three pinned contexts give ~707.
 ///
-/// `rknn_dup_context` is what makes that cheap: the duplicates SHARE the model's
+/// `Engine::dup()` is what makes that cheap: the duplicates of an `.rknn` SHARE the model's
 /// weights (no second copy in memory) but get their own I/O tensors, so each
 /// worker has its own input dma-buf to letterbox into and its own outputs to
 /// decode from. That is exactly the per-worker state an async pipeline needs.
