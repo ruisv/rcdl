@@ -52,7 +52,7 @@ OpenAI-compatible server; the converted models are on Hugging Face ready to load
 - **In FFmpeg too.** `ffmpeg-rcdl`: FFmpeg with the board's hardware codecs, RGA, and detection and classification on the NPU; one command from an RTSP camera to an MP4 with the boxes on it, the frames never leaving the hardware's buffers ([guide](ffmpeg/README.md)).
 - **IP cameras and container files, straight in.** RTSP, RTMP, SRT and HLS streams and MP4, MKV, MPEG-TS and other files are demuxed by FFmpeg's libavformat and decoded by the VPU; the frames are still dma-bufs, straight into RGA and the NPU. Live streams with low latency, reconnected when they drop; every frame says what its stream signals of its colour range and matrix. Pictures come in display order, and streams the VPU cannot decode (VP8 on an RK3576, for example) are decoded on the CPU by themselves ([guide](docs/API.md#containers-and-network-streams)).
 - **Zero-copy in ROS 2 as well.** Cameras, hardware decode and encode (JPEG too), RGA, and detection (YOLO, RF-DETR, oriented boxes), instance and semantic segmentation, pose, depth, stereo, tracking, classification, faces (named from a gallery) and text recognition on the NPU as standard ROS 2 nodes, managed (lifecycle) nodes all; frames are not copied between nodes, across processes included: a hop takes 0.8 ms at any resolution (a standard image message takes 24 ms at 1080p). Wake word, speech recognition, speech synthesis and language model nodes too: one launch file is a voice assistant. One conda install beside RoboStack's ROS 2 Jazzy or Lyrical; with a ROS 2 from apt, built from source ([guide](docs/ROS2.md)).
-- **All three NPU cores.** The async pipeline takes detection from 99 fps to 481 fps, with results identical to the synchronous one and in order.
+- **All three NPU cores.** The async pipeline spreads the frames over the cores: about 233 fps on 1080p H.264 → YOLOv8n (RK3588S), with results identical to the synchronous one and in order.
 - **Reproducible.** Every decoder has a numpy reference test, and about 2,100 tests cover the full hardware path on the board, the compiler and the runtime. The things RK3588's documentation does not tell you — RGA's 4 GB line, two RGA generations that resample differently — are already handled, and written up in [`docs/RGA.md`](docs/RGA.md).
 
 ## Install
@@ -242,7 +242,6 @@ stack are in [`docs/OPEN_NPU.md`](docs/OPEN_NPU.md) and [`docs/MODELS.md`](docs/
 | | |
 |---|---|
 | ResNet-18 int8, one core / three cores | 4.0 ms · **707 fps** |
-| Detection pipeline, synchronous / async on three cores | 99 fps · **481 fps** |
 | 1080p H.264 decode / 4K H.265 decode | **324 fps** · **244 fps**, every frame a dma-buf |
 | 1080p H.264 encode, reading decoded frames directly | **197 fps** |
 | Compressed video → detections (1080p H.264, YOLOv8n `.rnpu`, CPU at its highest clock) | **about 233 fps** |
