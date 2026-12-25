@@ -80,7 +80,10 @@
 #include "rcdl/tasks/vad.h"
 #include "rcdl/tasks/vocoder.h"
 #include "rcdl/tracks/byte_tracker.h"
+#include "rcdl/tracks/counting.h"
+#include "rcdl/tracks/overlay.h"
 #include "rcdl/tracks/reid.h"
+#include "rcdl/tracks/track_history.h"
 #include "rcdl/version.h"
 
 namespace nb = nanobind;
@@ -200,6 +203,29 @@ std::vector<rcdl::RectSpec> rectsFrom(nb::handle boxes, nb::handle colour, int t
     out.push_back(r);
   }
   return out;
+}
+
+rcdl::TrackAnchor anchorFrom(const std::string& name) {
+  if (name == "center") return rcdl::TrackAnchor::kCenter;
+  if (name == "bottom_center") return rcdl::TrackAnchor::kBottomCenter;
+  throw std::invalid_argument("anchor: \"bottom_center\" or \"center\", not \"" + name + "\"");
+}
+rcdl::CountingConfig countingConfig(const std::string& anchor, float margin, double forget_after_s) {
+  rcdl::CountingConfig c;
+  c.anchor = anchorFrom(anchor);
+  c.margin = margin;
+  c.forget_after_s = forget_after_s;
+  return c;
+}
+rcdl::PointF pointFrom(const std::pair<float, float>& p) { return {p.first, p.second}; }
+const char* zoneEventName(rcdl::ZoneEventType t) noexcept {
+  switch (t) {
+    case rcdl::ZoneEventType::kEntered: return "entered";
+    case rcdl::ZoneEventType::kLeft: return "left";
+    case rcdl::ZoneEventType::kAppeared: return "appeared";
+    case rcdl::ZoneEventType::kVanished: return "vanished";
+  }
+  return "";
 }
 
 // The Python API names formats and codecs with the lower-case tokens
@@ -1407,6 +1433,17 @@ NB_MODULE(rcdl_py, m) {
           "make_writable; its fd changes): boxes are (x1, y1, x2, y2) in "
           "frame pixels, color one (r, g, b) or one per box. Returns the backend that drew "
           "(\"cpu\" — the measured fast path — or \"rga\", which needs a system-dma32 pool)")
+      .def(
+          "draw_overlay",
+          [](rcdl::VideoFrame& f, const rcdl::Overlay& overlay) {
+            if (overlay.empty()) return;
+            nb::gil_scoped_release nogil;
+            f.makeWritable();  // (the decoder still predicts from its own buffer)
+            rcdl::drawOverlay(f.view(), overlay);
+          },
+          "overlay"_a,
+          "Draw an Overlay on the frame with the CPU. Like draw_rects, it first gives the frame a dma-buf "
+          "of its own; its fd changes")
       .def("make_writable", &rcdl::VideoFrame::makeWritable, nb::call_guard<nb::gil_scoped_release>(),
            "Give the frame a dma-buf of its own, copied by the hardware once, for code that writes to "
            "its fd: the decoder predicts the next frames from the buffer it handed out, and whatever "
@@ -1985,6 +2022,13 @@ NB_MODULE(rcdl_py, m) {
 
   // --- tracking -----------------------------------------------------------------
   nb::class_<rcdl::Track>(m, "Track")
+      .def(
+          "__init__",
+          [](rcdl::Track* self, int id, float x1, float y1, float x2, float y2, float score, int class_id) {
+            new (self) rcdl::Track{id, x1, y1, x2, y2, score, class_id};
+          },
+          "track_id"_a, "x1"_a, "y1"_a, "x2"_a, "y2"_a, "score"_a = 1.0f, "class_id"_a = 0,
+          "A track of another tracker, for TrackHistory, LineCounter and ZoneCounter")
       .def_ro("track_id", &rcdl::Track::track_id)
       .def_ro("x1", &rcdl::Track::x1)
       .def_ro("y1", &rcdl::Track::y1)
@@ -1999,6 +2043,177 @@ NB_MODULE(rcdl_py, m) {
                       t.class_id, t.score, t.x1, t.y1, t.x2, t.y2);
         return std::string(buf);
       });
+
+  nb::class_<rcdl::TrackPrediction>(m, "TrackPrediction")
+      .def_ro("track_id", &rcdl::TrackPrediction::track_id)
+      .def_ro("class_id", &rcdl::TrackPrediction::class_id)
+      .def_ro("x1", &rcdl::TrackPrediction::x1)
+      .def_ro("y1", &rcdl::TrackPrediction::y1)
+      .def_ro("x2", &rcdl::TrackPrediction::x2)
+      .def_ro("y2", &rcdl::TrackPrediction::y2)
+      .def_ro("vx", &rcdl::TrackPrediction::vx, "Of the box's centre, pixels per second")
+      .def_ro("vy", &rcdl::TrackPrediction::vy)
+      .def_ro("spread_x", &rcdl::TrackPrediction::spread_x,
+              "How far off the centre may be, in pixels: the filter's own spread, a wide bound and not a measured error")
+      .def_ro("spread_y", &rcdl::TrackPrediction::spread_y)
+      .def_ro("unseen_s", &rcdl::TrackPrediction::unseen_s,
+              "How long the track had not been matched at the last update; 0: matched in it");
+
+  nb::class_<rcdl::TrackPoint>(m, "TrackPoint")
+      .def_ro("x", &rcdl::TrackPoint::x)
+      .def_ro("y", &rcdl::TrackPoint::y)
+      .def_ro("time_us", &rcdl::TrackPoint::time_us)
+      .def_ro("gap", &rcdl::TrackPoint::gap,
+              "The track was missing in an update between the point before and this one");
+
+  nb::class_<rcdl::TrackHistory>(m, "TrackHistory")
+      .def(
+          "__init__",
+          [](rcdl::TrackHistory* self, const std::string& anchor, int max_points, double max_age_s) {
+            new (self) rcdl::TrackHistory({anchorFrom(anchor), max_points, max_age_s});
+          },
+          "anchor"_a = "bottom_center", "max_points"_a = 64, "max_age_s"_a = 2.0,
+          "The latest points of every track, `max_points` at most and none older than `max_age_s`. `anchor` "
+          "is the point of the box: \"bottom_center\" or \"center\"")
+      .def("update", &rcdl::TrackHistory::update, "tracks"_a, "time_us"_a,
+           "Take a frame's tracks (also when there are none) and its time")
+      .def("path", &rcdl::TrackHistory::path, "track_id"_a, "A track's TrackPoints, oldest first; [] for an unknown id")
+      .def("ids", &rcdl::TrackHistory::ids, "The ids that have a path")
+      .def_prop_ro("now_us", &rcdl::TrackHistory::nowUs, "The last update's time, on the scale of TrackPoint.time_us")
+      .def("reset", &rcdl::TrackHistory::reset);
+
+  nb::class_<rcdl::LineCrossing>(m, "LineCrossing")
+      .def_ro("track_id", &rcdl::LineCrossing::track_id)
+      .def_ro("class_id", &rcdl::LineCrossing::class_id)
+      .def_prop_ro("direction",
+                   [](const rcdl::LineCrossing& c) { return c.direction == rcdl::LineDirection::kIn ? "in" : "out"; })
+      .def_ro("x", &rcdl::LineCrossing::x)
+      .def_ro("y", &rcdl::LineCrossing::y)
+      .def_ro("time_us", &rcdl::LineCrossing::time_us);
+  nb::class_<rcdl::LineCounts>(m, "LineCounts")
+      .def_ro("in_", &rcdl::LineCounts::in)
+      .def_ro("out", &rcdl::LineCounts::out)
+      .def("__repr__", [](const rcdl::LineCounts& c) {
+        return "LineCounts(in_=" + std::to_string(c.in) + ", out=" + std::to_string(c.out) + ")";
+      });
+  nb::class_<rcdl::LineCounter>(m, "LineCounter")
+      .def(
+          "__init__",
+          [](rcdl::LineCounter* self, std::pair<float, float> a, std::pair<float, float> b, const std::string& anchor,
+             float margin, double forget_after_s) {
+            new (self) rcdl::LineCounter(pointFrom(a), pointFrom(b), countingConfig(anchor, margin, forget_after_s));
+          },
+          "a"_a, "b"_a, "anchor"_a = "bottom_center", "margin"_a = 0.05f, "forget_after_s"_a = 2.0,
+          "Count the tracks crossing the segment from `a` to `b`, (x, y) each. \"in\" is from its right side to "
+          "its left, looking from a to b: upwards over a line drawn from left to right. A track has changed "
+          "sides once it is `margin` box sizes beyond the line")
+      .def("update", &rcdl::LineCounter::update, "tracks"_a, "time_us"_a,
+           "Take a frame's tracks (also when there are none) and its time; returns its LineCrossings")
+      .def_prop_ro("counts", &rcdl::LineCounter::counts)
+      .def_prop_ro("counts_by_class", [](const rcdl::LineCounter& c) { return c.countsByClass(); })
+      .def_prop_ro("track_count", &rcdl::LineCounter::trackCount, "Tracks remembered now")
+      .def("reset", &rcdl::LineCounter::reset);
+
+  nb::class_<rcdl::ZoneEvent>(m, "ZoneEvent")
+      .def_ro("track_id", &rcdl::ZoneEvent::track_id)
+      .def_ro("class_id", &rcdl::ZoneEvent::class_id)
+      .def_prop_ro("type", [](const rcdl::ZoneEvent& e) { return zoneEventName(e.type); },
+                   "\"entered\", \"left\", \"appeared\" (inside when first seen) or \"vanished\" (lost inside)")
+      .def_ro("time_us", &rcdl::ZoneEvent::time_us)
+      .def_ro("dwell_s", &rcdl::ZoneEvent::dwell_s, "How long the stay was, for \"left\" and \"vanished\"");
+  nb::class_<rcdl::ZoneStay>(m, "ZoneStay")
+      .def_ro("track_id", &rcdl::ZoneStay::track_id)
+      .def_ro("class_id", &rcdl::ZoneStay::class_id)
+      .def_ro("since_us", &rcdl::ZoneStay::since_us)
+      .def_ro("dwell_s", &rcdl::ZoneStay::dwell_s, "Up to when the track was last seen");
+  nb::class_<rcdl::ZoneCounts>(m, "ZoneCounts")
+      .def_ro("entered", &rcdl::ZoneCounts::entered)
+      .def_ro("left", &rcdl::ZoneCounts::left)
+      .def_ro("appeared", &rcdl::ZoneCounts::appeared)
+      .def_ro("vanished", &rcdl::ZoneCounts::vanished)
+      .def_ro("inside", &rcdl::ZoneCounts::inside)
+      .def("__repr__", [](const rcdl::ZoneCounts& c) {
+        return "ZoneCounts(entered=" + std::to_string(c.entered) + ", left=" + std::to_string(c.left) + ", appeared=" +
+               std::to_string(c.appeared) + ", vanished=" + std::to_string(c.vanished) + ", inside=" +
+               std::to_string(c.inside) + ")";
+      });
+  nb::class_<rcdl::ZoneCounter>(m, "ZoneCounter")
+      .def(
+          "__init__",
+          [](rcdl::ZoneCounter* self, const std::vector<std::pair<float, float>>& polygon, const std::string& anchor,
+             float margin, double forget_after_s) {
+            std::vector<rcdl::PointF> p;
+            for (const auto& c : polygon) p.push_back(pointFrom(c));
+            new (self) rcdl::ZoneCounter(std::move(p), countingConfig(anchor, margin, forget_after_s));
+          },
+          "polygon"_a, "anchor"_a = "bottom_center", "margin"_a = 0.05f, "forget_after_s"_a = 2.0,
+          "Watch a polygon, [(x, y), ...] in order: who enters and leaves, who is inside, for how long. A track "
+          "has changed sides once it is `margin` box sizes beyond the border; one missing for longer than "
+          "`forget_after_s` is forgotten")
+      .def("update", &rcdl::ZoneCounter::update, "tracks"_a, "time_us"_a,
+           "Take a frame's tracks (also when there are none) and its time; returns its ZoneEvents")
+      .def("inside", &rcdl::ZoneCounter::inside, "The ZoneStays going on now")
+      .def_prop_ro("counts", &rcdl::ZoneCounter::counts, "entered + appeared - left - vanished = inside")
+      .def_prop_ro("counts_by_class", [](const rcdl::ZoneCounter& c) { return c.countsByClass(); })
+      .def_prop_ro("track_count", &rcdl::ZoneCounter::trackCount, "Tracks remembered now")
+      .def("reset", &rcdl::ZoneCounter::reset);
+
+  m.def("track_color", [](int id) {
+        const std::uint32_t c = rcdl::trackColor(id);
+        return nb::make_tuple(int(c & 0xFF), int((c >> 8) & 0xFF), int((c >> 16) & 0xFF));
+      }, "track_id"_a, "The (r, g, b) an Overlay draws a track in: always the same for an id");
+  nb::class_<rcdl::Overlay>(m, "Overlay")
+      .def(nb::init<>())
+      .def(
+          "add_path",
+          [](rcdl::Overlay& o, const std::vector<rcdl::TrackPoint>& path, nb::handle color, float thickness,
+             double fade_s, std::int64_t now_us) { o.addPath(path, abgrFrom(color), thickness, fade_s, now_us); },
+          "path"_a, "color"_a, "thickness"_a = 3.0f, "fade_s"_a = 0.0, "now_us"_a = 0,
+          "A path; it fades out over the `fade_s` seconds before `now_us` (0: opaque)")
+      .def("add_paths", &rcdl::Overlay::addPaths, "history"_a, "thickness"_a = 3.0f,
+           "Every path of a TrackHistory in its track's colour, fading out over its max_age_s")
+      .def(
+          "add_line",
+          [](rcdl::Overlay& o, const rcdl::LineCounter& l, nb::handle color, float thickness, int text_scale) {
+            o.addLine(l, abgrFrom(color), thickness, text_scale);
+          },
+          "line"_a, "color"_a = nb::make_tuple(255, 215, 0), "thickness"_a = 3.0f, "text_scale"_a = 3,
+          "A LineCounter's line, an arrow for the way in, and its counts")
+      .def(
+          "add_zone",
+          [](rcdl::Overlay& o, const rcdl::ZoneCounter& z, nb::handle color, float thickness, int text_scale) {
+            o.addZone(z, abgrFrom(color), thickness, text_scale);
+          },
+          "zone"_a, "color"_a = nb::make_tuple(0, 176, 255), "thickness"_a = 3.0f, "text_scale"_a = 3,
+          "A ZoneCounter's border and how many are inside")
+      .def(
+          "add_text",
+          [](rcdl::Overlay& o, const std::string& text, float x, float y, nb::handle color, int scale) {
+            o.addText(text, x, y, abgrFrom(color), scale);
+          },
+          "text"_a, "x"_a, "y"_a, "color"_a = nb::make_tuple(255, 255, 255), "scale"_a = 2,
+          "Text at (x, y), its top left corner; digits, capitals and simple punctuation")
+      .def_prop_ro("empty", &rcdl::Overlay::empty)
+      .def("clear", &rcdl::Overlay::clear)
+      .def("_lines", [](const rcdl::Overlay& o) {
+        nb::list out;
+        for (const auto& l : o.lines()) {
+          nb::list pts;
+          for (const auto& p : l.points) pts.append(nb::make_tuple(p.x, p.y));
+          out.append(nb::make_tuple(pts, l.opacity, l.abgr, l.thickness, l.closed));
+        }
+        return out;
+      });
+  m.def(
+      "draw_overlay",
+      [](nb::ndarray<nb::numpy, std::uint8_t, nb::c_contig, nb::device::cpu> img, int w, int h, const std::string& fmt,
+         const rcdl::Overlay& overlay) {
+        const rcdl::ImageView v = rcdl::hostView(img.data(), w, h, formatFromName(fmt));
+        if (img.size() < v.bytes()) throw std::invalid_argument("draw_overlay: the array is smaller than " + v.describe());
+        nb::gil_scoped_release nogil;
+        rcdl::drawOverlay(v, overlay);
+      },
+      "image"_a, "w"_a, "h"_a, "fmt"_a, "overlay"_a);
 
   nb::class_<rcdl::BoostConfig>(m, "BoostConfig")
       .def(nb::init<>())
@@ -2033,13 +2248,20 @@ NB_MODULE(rcdl_py, m) {
       .def(
           "update",
           [](rcdl::ByteTracker& t, const std::vector<rcdl::Detection>& dets,
-             const std::vector<std::vector<float>>& embeddings) {
+             const std::vector<std::vector<float>>& embeddings, std::optional<std::int64_t> time_us) {
+            if (time_us) return embeddings.empty() ? t.updateAt(*time_us, dets) : t.updateAt(*time_us, dets, embeddings);
             if (embeddings.empty()) return t.update(dets);
             return t.update(dets, embeddings);
           },
-          "detections"_a, "embeddings"_a = std::vector<std::vector<float>>(),
+          "detections"_a, "embeddings"_a = std::vector<std::vector<float>>(), "time_us"_a = nb::none(),
           "Advance one frame; returns the active tracks. `embeddings` runs parallel to "
-          "`detections` (an empty entry means geometry-only for that detection)")
+          "`detections` (an empty entry means geometry-only for that detection). `time_us` is the "
+          "frame's time (VideoFrame.pts_us): tracks then move by the time that has really passed, for "
+          "streams whose frames do not come evenly or are dropped; without it every call is one frame")
+      .def("predict", &rcdl::ByteTracker::predict, "ahead_s"_a, "include_lost"_a = false,
+           "Where the active tracks will be `ahead_s` seconds (0 to 60) after the last update, if they go on "
+           "as they move now: TrackPredictions. n frames are n / frame_rate. With `include_lost` also the "
+           "tracks being kept without a match")
       .def(
           "apply_camera_motion",
           [](rcdl::ByteTracker& t, const std::vector<float>& affine) {
@@ -2092,26 +2314,31 @@ NB_MODULE(rcdl_py, m) {
           "process",
           [](rcdl::TrackingPipeline& p, const Contig& img, int w, int h, const std::string& fmt,
              int wstride, int hstride, std::optional<bool> studio_range,
-             const std::string& matrix) {
+             const std::string& matrix, std::optional<std::int64_t> time_us) {
             const rcdl::ImageView v = viewFromArray(img, w, h, fmt, wstride, hstride, yuvFromArgs(studio_range, matrix));
             nb::gil_scoped_release nogil;  // preproc + NPU infer + decode + assoc (+ ReID)
-            return p.process(v);
+            return time_us ? p.processAt(*time_us, v) : p.process(v);
           },
           "image"_a, "w"_a, "h"_a, "fmt"_a = "bgr888", "wstride"_a = 0, "hstride"_a = 0, "studio_range"_a = nb::none(), "matrix"_a = "auto",
-          "Detect and associate one frame; returns this frame's Tracks in source pixels")
+          "time_us"_a = nb::none(),
+          "Detect and associate one frame; returns this frame's Tracks in source pixels. `time_us` as in "
+          "ByteTracker.update")
       .def(
           "process_frame",
-          [](rcdl::TrackingPipeline& p, rcdl::VideoFrame& f) {
+          [](rcdl::TrackingPipeline& p, rcdl::VideoFrame& f, std::optional<std::int64_t> time_us) {
             nb::gil_scoped_release nogil;
-            return p.process(f);
+            return time_us ? p.processAt(*time_us, f) : p.process(f);
           },
-          "frame"_a,
-          "Track on a decoded VideoFrame. With ReID on, the frame is mapped so the "
+          "frame"_a, "time_us"_a = nb::none(),
+          "Pass `time_us=frame.pts_us` for a camera or whenever frames are left out: without it "
+          "every frame counts as one step, whatever its time. Track on a decoded VideoFrame. With ReID on, the frame is mapped so the "
           "CPU can read the crops; geometry-only tracking never touches it")
       .def("reset", &rcdl::TrackingPipeline::reset,
            "Drop every tracklet and restart ids at 1 (e.g. on a stream cut)")
       .def_prop_ro("last_detections", &rcdl::TrackingPipeline::lastDetections,
                    "This frame's detections BEFORE association")
+      .def_prop_ro("tracker", &rcdl::TrackingPipeline::tracker, nb::rv_policy::reference_internal,
+                   "The ByteTracker inside, for predict()")
       .def_prop_ro("has_reid", &rcdl::TrackingPipeline::hasReid)
       .def_prop_ro("last_embed_count", &rcdl::TrackingPipeline::lastEmbedCount,
                    "Crops embedded on the last frame (0 without ReID) — this is the term "

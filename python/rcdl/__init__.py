@@ -180,6 +180,18 @@ from rcdl_py import (
     JpegDecoder,
     JpegEncoder,
     Track,
+    TrackPrediction,
+    TrackPoint,
+    TrackHistory,
+    LineCounter,
+    LineCounts,
+    LineCrossing,
+    ZoneCounter,
+    ZoneCounts,
+    ZoneEvent,
+    ZoneStay,
+    Overlay,
+    track_color,
     VideoDecoder,
     VideoEncoder,
     VideoFrame,
@@ -240,6 +252,19 @@ __all__ = [
     "ByteTrackConfig",
     "BoostConfig",
     "Track",
+    "TrackPrediction",
+    "TrackPoint",
+    "TrackHistory",
+    "LineCounter",
+    "LineCounts",
+    "LineCrossing",
+    "ZoneCounter",
+    "ZoneCounts",
+    "ZoneEvent",
+    "ZoneStay",
+    "Overlay",
+    "draw_overlay",
+    "track_color",
     "cosine_similarity",
     "normalize_embedding",
     "reid_preprocess",
@@ -1078,11 +1103,21 @@ def detect(pipeline: DetectionPipeline, img, fmt: str = "bgr888"):
 # in HxWxC numpy land, exactly as `detect()` does.
 
 
-def track(pipeline: TrackingPipeline, img, fmt: str = "bgr888"):
+def track(pipeline: TrackingPipeline, img, fmt: str = "bgr888", time_us: "int | None" = None):
     """Detect and associate one numpy frame. Returns this frame's Tracks, each
-    with a stable ``track_id``, in source pixels."""
+    with a stable ``track_id``, in source pixels. ``time_us``: the frame's time, for frames
+    that do not come evenly (see :meth:`ByteTracker.update`)."""
     flat, w, h = _as_buffer(img, fmt)
-    return pipeline.process(flat, w, h, fmt)
+    return pipeline.process(flat, w, h, fmt, time_us=time_us)
+
+
+def draw_overlay(img: np.ndarray, overlay: Overlay, fmt: str = "bgr888") -> None:
+    """Draw an :class:`Overlay` on a numpy image, in place. (On a :class:`VideoFrame`:
+    ``frame.draw_overlay(overlay)``.)"""
+    if not isinstance(img, np.ndarray) or img.dtype != np.uint8 or not img.flags.c_contiguous or not img.flags.writeable:
+        raise ValueError("draw_overlay draws in place: it needs a writable, contiguous uint8 array")
+    flat, w, h = _as_buffer(img, fmt)
+    rcdl_py.draw_overlay(flat, w, h, fmt, overlay)
 
 
 def classify(classifier: Classifier, img, fmt: str = "bgr888"):
