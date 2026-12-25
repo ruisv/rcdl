@@ -366,6 +366,7 @@ void Engine::setInput(int i, const void* data, std::size_t bytes) {
   const std::size_t dev_bytes = t.dev_bytes;
   if (bytes == dev_bytes) {
     std::memcpy(t.virt, data, bytes);
+    rk_->inputWritten(i);
     return;
   }
   RCDL_REQUIRE(bytes == t.packed_bytes,
@@ -377,6 +378,7 @@ void Engine::setInput(int i, const void* data, std::size_t bytes) {
   const std::size_t dst_row = rowElems(t.attr, stride) * elem;
   if (src_row == dst_row) {
     std::memcpy(t.virt, data, bytes);
+    rk_->inputWritten(i);
     return;
   }
   // Scatter packed rows into the padded device layout.
@@ -387,6 +389,7 @@ void Engine::setInput(int i, const void* data, std::size_t bytes) {
   for (std::size_t r = 0; r < rows; ++r) {
     std::memcpy(dst + r * dst_row, src + r * src_row, src_row);
   }
+  rk_->inputWritten(i);
 }
 
 void* Engine::inputData(int i) {

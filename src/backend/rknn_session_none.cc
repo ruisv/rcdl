@@ -34,6 +34,7 @@ RknnSession::RknnSession(const RknnSession&, NpuCore, const std::vector<int>&, s
 RknnSession::~RknnSession() = default;
 std::uint64_t RknnSession::handle() const noexcept { return 0; }
 bool RknnSession::swapInput(int, EngineTensor&) { return false; }
+void RknnSession::inputWritten(int) {}
 void RknnSession::inputHandedOut(int) {}
 void RknnSession::run() { unbuilt(); }
 long RknnSession::lastRunMicros() const { return -1; }

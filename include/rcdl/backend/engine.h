@@ -153,7 +153,10 @@ class Engine {
   /// The dma-buf fd backing input[i] — hand it to RGA / MPP to write the tensor
   /// directly. -1 if the runtime did not expose one. For hardware only: DMA_BUF_IOCTL_SYNC does
   /// nothing on it (see dmaBufSyncStart()), so the CPU must not read, or change a part of, what
-  /// other hardware wrote there.
+  /// other hardware wrote there. Before hardware writes a buffer the CPU has filled, use
+  /// setInput() or a preproc function for the CPU's part, or run infer() in between: what your own
+  /// code wrote through inputData() is still in the cache, and may come down over the hardware's
+  /// picture.
   int inputFd(int i) const;
   /// Change input[i]'s device buffer for a second one, and back the next time: the next
   /// picture can be written while infer() reads the other. inputData() and inputFd() tell the

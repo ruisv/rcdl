@@ -184,6 +184,7 @@ struct RknnSession::Impl {
     rknn_tensor_mem* now;
     rknn_tensor_mem* other;  // made by the first swapInput()
     bool out = false;        // its fd was asked for: hardware may write it
+    bool dirty = false;      // setInput() has filled it, and nothing has written the cache out since
   };
   std::vector<Input> inputs;
   std::vector<rknn_tensor_mem*> outputs;
@@ -213,6 +214,13 @@ struct RknnSession::Impl {
     }
   }
 
+  /// What setInput() wrote goes to memory before hardware can write the same buffer: written out
+  /// later (librknnrt does that at the start of a run), it would come down over the new picture.
+  void writeOut(Input& in) {
+    RCDL_CHECK(rkdl::rknn_mem_sync(ctx, in.now, RKNN_MEMORY_SYNC_TO_DEVICE));
+    in.dirty = false;
+  }
+
   /// Before every run, for the inputs hardware may have written: librknnrt reads a float input with
   /// the CPU to convert it, which must not find an older picture in its cache. Written out first, for
   /// what the CPU wrote through inputData(). That is right only while no line is left from before the
@@ -227,6 +235,7 @@ struct RknnSession::Impl {
         RCDL_CHECK(rkdl::rknn_mem_sync(ctx, in.now, RKNN_MEMORY_SYNC_TO_DEVICE));
         RCDL_CHECK(rkdl::rknn_mem_sync(ctx, in.now, RKNN_MEMORY_SYNC_FROM_DEVICE));
       }
+      in.dirty = false;  // (librknnrt writes out the others)
     }
   }
 
@@ -291,7 +300,7 @@ struct RknnSession::Impl {
       // New memory was zeroed through the CPU's cache: written out now, not over RGA's first picture.
       RCDL_CHECK(rkdl::rknn_mem_sync(ctx, mem, RKNN_MEMORY_SYNC_TO_DEVICE));
       RCDL_CHECK(rkdl::rknn_set_io_mem(ctx, mem, &io_attr));
-      inputs.push_back({io_attr, mem, nullptr, false});
+      inputs.push_back({io_attr, mem, nullptr, false, false});
       t.virt = mem->virt_addr;
       t.dev_bytes = mem->size;
       t.fd = mem->fd;
@@ -380,6 +389,7 @@ std::uint64_t RknnSession::handle() const noexcept { return impl_->ctx; }
 bool RknnSession::swapInput(int i, EngineTensor& t) {
   Impl::Input& in = impl_->inputs.at(static_cast<std::size_t>(i));
   const std::lock_guard<Turn> alone(impl_->held->turn);  // (not while it is copied)
+  if (in.dirty) impl_->writeOut(in);
   if (in.other == nullptr) {
     rknn_tensor_mem* mem = rkdl::rknn_create_mem(impl_->ctx, in.now->size);
     if (mem == nullptr) return false;
@@ -401,8 +411,16 @@ bool RknnSession::swapInput(int i, EngineTensor& t) {
   return true;
 }
 
+void RknnSession::inputWritten(int i) {
+  Impl::Input& in = impl_->inputs.at(static_cast<std::size_t>(i));
+  in.dirty = true;
+  if (in.out) impl_->writeOut(in);
+}
+
 void RknnSession::inputHandedOut(int i) {
-  impl_->inputs.at(static_cast<std::size_t>(i)).out = true;
+  Impl::Input& in = impl_->inputs.at(static_cast<std::size_t>(i));
+  in.out = true;
+  if (in.dirty) impl_->writeOut(in);
 }
 
 void RknnSession::run() {
