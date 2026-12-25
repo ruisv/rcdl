@@ -145,9 +145,10 @@ Its context is as cheap as the 0.8B's: only the six attention layers and the MTP
 and values, 14 KiB a token (448 MB for 32,768 tokens).
 
 **The 2B's vision encoder.** Its tower is twice as deep as the 0.8B's (24 layers) and writes
-2,048-wide rows (the text hidden size). Compiled for the NPU in float16, its rows come out at a
-mean cosine of 0.994 to 0.9995 against float32 on five photos, short of the 0.999 the 0.8B's
-meets on every one: details in an image can be read less well. The ready-made 2B download is
+2,048-wide rows (the text hidden size). In float16, as the NPU runs it, it reads pictures about as
+well as in float32: TextVQA 76.3 against 76.9, DocVQA 87.9 against 87.7, ChartQA 79.7 against 80.1
+(1,000 questions each; the NPU's arithmetic computed on a PC, the language model in float32 on both
+sides). The ready-made 2B download is
 text-only: attach a 2,048-patch encoder (up to 524,288 pixels) as described under
 [The vision encoder](#making-the-model-yourself), and `--image` uses it like the 0.8B's.
 
@@ -1610,8 +1611,8 @@ float16.
   out of the attention, so it changes nothing. `model.json`'s `vision` block records the budget
   (`patches`, `min_pixels`, `max_pixels`); a larger image is scaled down to fit.
 - **What making it takes:** a PC with torch and transformers with Qwen3.5's classes (5.8) for the
-  export (only the tower's `model.visual.*` weights are read, so the 2B / 4B checkpoints fit in a
-  few GB), then this repository's NPU compiler.
+  export (only the tower's `model.visual.*` weights are read, so the 2B and 4B take
+  about 6 GB of memory), then this repository's NPU compiler.
 
 ```bash
 python -m rcdl.llm.vision export Qwen3.5-0.8B out/                 # vision_576.onnx, .npz, _sample.npz

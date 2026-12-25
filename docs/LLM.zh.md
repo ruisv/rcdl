@@ -123,8 +123,9 @@ RCDL 用自研 NPU 栈在 RK3588 的 NPU 上运行大语言模型，不需要 li
 
 它的上下文和 0.8B 一样便宜：只有 6 个注意力层和 MTP 层保存键值，每个 token 14 KiB（32,768 个 token 448 MB）。
 
-**2B 的视觉编码器**。它的视觉塔比 0.8B 的深一倍（24 层），输出 2048 维的行（与文本隐藏维度一致）。在 NPU 上以 float16 编译后，
-五张照片上输出的行与 float32 的平均余弦为 0.994 到 0.9995，达不到 0.8B 每张都满足的 0.999，图像细节可能读得差一些。
+**2B 的视觉编码器**。它的视觉塔比 0.8B 的深一倍（24 层），输出 2048 维的行（与文本隐藏维度一致）。NPU 以 float16 运行它，
+看图的准确度与 float32 差不多：TextVQA 76.3（float32 为 76.9），DocVQA 87.9（87.7），ChartQA 79.7（80.1）。
+每项 1,000 题，NPU 的运算在电脑上模拟，两边的语言模型都用 float32。
 预转换的 2B 下载包只有文字：按[自己制作模型](#自己制作模型)一节挂上 2048 patch 编码器（最多 524,288 像素）后，
 `--image` 就能像 0.8B 一样使用。
 
@@ -1368,7 +1369,7 @@ python -m rcdl.llm.draft_vocab qwen3.5-0.8b-w8      # 在板子上约 20 分钟�
   StartLux-Decision 目录的是 2,048 个 patch（最多 512 行、524,288 像素）。小一些的图会补齐，补齐的部分在注意力里被屏蔽，
   不影响结果。`model.json` 的 `vision` 块记录预算（`patches`、`min_pixels`、`max_pixels`）；更大的图会缩小到预算内。
 - **制作需要**：一台装有 torch 和带 Qwen3.5 类（5.8）的 transformers 的电脑做导出（只读取视觉塔的 `model.visual.*`
-  权重，2B / 4B 的 checkpoint 也只需几 GB 内存），再用本仓库的 NPU 编译器。
+  权重，2B 与 4B 约需 6 GB 内存），再用本仓库的 NPU 编译器。
 
 ```bash
 python -m rcdl.llm.vision export Qwen3.5-0.8B out/                 # vision_576.onnx、.npz、_sample.npz
