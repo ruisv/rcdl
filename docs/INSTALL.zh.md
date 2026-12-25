@@ -120,7 +120,7 @@ python -c "import rcdl; print(rcdl.__version__); print(rcdl.rga_version())"
 
 | 包 | 内容 |
 |---|---|
-| `rcdl` | Python 绑定（3.9–3.14），依赖 `librcdl` |
+| `rcdl` | Python 绑定（3.10–3.14），依赖 `librcdl` |
 | `librcdl` | `librcdl.so`、头文件、`find_package(rcdl)` 用的 CMake 配置 |
 | `librga` · `rockchip-mpp` | 瑞芯微的 2D 加速库和编解码库及头文件，自动装上 |
 | `ffmpeg-rcdl` | 可选：`ffmpeg-rcdl` / `ffprobe-rcdl` 两个程序，即带板上编解码、RGA 和 NPU 检测的 FFmpeg（[说明](../ffmpeg/README.md)） |

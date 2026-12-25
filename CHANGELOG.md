@@ -18,6 +18,7 @@ RCDL 的所有重要变更都记录在这里。格式遵循 [Keep a Changelog](h
 - **安装说明有中文版了：**[`docs/INSTALL.zh.md`](docs/INSTALL.zh.md)，并新增升级方法。
 
 ### 变更
+- **conda 包不再提供 Python 3.9 版**，支持 3.10 到 3.14：conda-forge 已没有与现在的 OpenCV、FFmpeg 配套的 3.9 版 OpenCV，0.12.1 的 3.9 包同样装不上。
 - **`VideoDecoder` 现在按显示顺序输出。**以前带 B 帧的 H.264 / H.265 码流是按解码顺序出来的，文档却说是显示顺序：125 帧里有 20 帧（H.264）到 62 帧（H.265）比前一帧更早，影响跟踪、录像和按帧号对齐的程序；`MediaReader`、`decode_video`、检测流水线和 ROS 2 的解码节点也一样。现在要等显示在它前面的帧，所以带 B 帧的码流会晚一点：每帧间隔 20 ms 时最多晚 68 ms（H.264）和 85 ms（H.265），最后一两帧在 `feed_end_of_stream()` 之后由 `flush()` 给出，只调用 `receive()` 而不收尾的程序会少拿到它们。没有 B 帧的码流（多数摄像头）顺序和延迟都不变。RK3576 上还会少帧：一条 90 帧的 H.265 测试码流，0.12.1 少了 17 帧，现在一帧不少。要恢复以前的行为：`VideoDecoder(immediate_out=True)`（C++：`VideoDecConfig::immediate_out`，默认值由 true 改为 false），自己按 `pts_us` 排序。
 - **视频检测流水线更快：NPU 不再等图片缩放。**每个 NPU 上下文有两个输入缓冲；所有上下文都忙时，先把下一帧缩放好，放进预计最早空出来的那个上下文。RK3588S 上（CPU 固定在最高频率，3 个 worker）YOLOv8n 处理 1080p H.264 文件从每秒约 196 帧提高到约 233 帧。检测结果不变。摄像头等实时源，只要 NPU 跟得上，延迟就不变，因为有空闲的上下文时不提前缩放；NPU 跟不上、画面开始排队时，结果会晚一点：来的帧比能处理的多 20% 时，延迟的中位数从 143 ms 变为 147 ms（3 个 worker）、从 349 ms 变为 355 ms（1 个）。每个上下文多用一个输入缓冲（640×640 时 1.2 MB）；`prepared=0`（C++：`AsyncConfig::prepared`）可以关掉。内存不够时，以及 RK3576 上的 `.rknn` 模型，不提前缩放，照常运行。自己写循环时可以用新的 `Engine::swapInput()`（Python：`swap_input()`）。
 - **新选项 `fast_first_frame`（C++ 与 Python）。**H.264 的关键帧是否不等后面的帧就输出。`VideoDecoder` 对 H.264 默认打开；`MediaReader` 读文件时关闭，读直播源时打开。H.265 默认关闭，不增加延迟。
