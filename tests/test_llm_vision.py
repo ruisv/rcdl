@@ -9,11 +9,13 @@ and through the server. Runs anywhere numpy is installed.
 import importlib.util
 import json
 import pathlib
+import subprocess
 import sys
 import types
 
 import numpy as np
 import pytest
+from _cxx import build
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
@@ -112,6 +114,33 @@ def test_an_image_is_padded_to_the_encoder_s_patches_and_masked(tmp_path):
     assert not x[24:].any() and not pos[24:].any() and (cos[24:] == 1).all() and not sin[24:].any()
     assert (mask[..., :24] == 0).all() and (mask[..., 24:] == vision.MASKED).all()
     np.testing.assert_array_equal(x[:24], vision.patches(rgb))
+
+
+def test_the_cpp_encoder_is_fed_what_python_feeds_it(tmp_path):
+    """rcdl::llm::VisionEncoder against Vision: sizes, positions and the five inputs of the encoder."""
+    exe = build(tmp_path / "vision_driver", ["src/llm/vision_encoder.cc", "src/core/status.cc",
+                                             "tests/native/vision_driver.cc"])
+    rng = np.random.default_rng(1)
+    np.savez(tmp_path / "v.npz", pos_embed=rng.standard_normal((48 * 48, 24), np.float32),
+             inv_freq=(1 / 10000 ** (np.arange(0, 16, 2) / 16)).astype(np.float32), patches=np.int64(576))
+    spec = {"file": "v.rnpu", "tables": "v.npz", "patches": 576, "min_pixels": 65536, "max_pixels": 576 * 256,
+            "image_token": 7, "mean": [0.5, 0.4, 0.45], "std": [0.5, 0.25, 0.3]}
+    (tmp_path / "model.json").write_text(json.dumps({"vision": spec}))
+    v = vision.Vision(str(tmp_path), spec)
+    for h, w in ((480, 640), (1080, 810), (720, 1280), (100, 150), (50, 9000), (9000, 50), (33, 31), (384, 384)):
+        H, W = v.prepare(np.zeros((h, w, 3), np.uint8)).shape[:2]
+        rgb = rng.integers(0, 256, (H, W, 3), np.uint8)
+        (tmp_path / "rgb").write_bytes(rgb.tobytes())
+        r = subprocess.run([str(exe), str(tmp_path), str(h), str(w), str(tmp_path / "rgb"), str(tmp_path / "out")],
+                           capture_output=True, text=True)
+        assert r.returncode == 0, r.stderr
+        assert r.stdout.split() == [str(H), str(W), str(v.tokens(rgb.shape))]
+        got = np.fromfile(tmp_path / "out", np.float32)
+        want = [a.ravel() for a in v.inputs(rgb)] + [vision.positions(rgb.shape, 5).ravel().astype(np.float32)]
+        assert got.size == sum(a.size for a in want)
+        for name, a in zip(("patches", "pos", "cos", "sin", "mask", "positions"), want):
+            np.testing.assert_allclose(got[:a.size], a, rtol=0, atol=6e-7, err_msg=f"{h} x {w} {name}")
+            got = got[a.size:]
 
 
 def test_an_image_s_rows_turn_by_row_and_column():
