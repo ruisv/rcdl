@@ -203,6 +203,10 @@ keeps up; when it does not, results come slightly later, and 0 turns it off.
 `AsyncVideoDetectionPipeline` does this by itself. Not for an `.rknn` on the RK3576. The buffers are
 changed with `Engine::swapInput()`, which you can use in a loop of your own.
 
+`Engine::dup()` may be called while other threads are in `infer()`: where librknnrt needs it, one
+waits for the other. Do not `dup()` an Engine, or any copy of it, while the first one is between
+`inferAsync()` and `wait()`; nothing checks this.
+
 ---
 
 ## Compressed video in, detections out

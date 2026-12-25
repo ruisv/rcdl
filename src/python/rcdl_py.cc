@@ -908,7 +908,7 @@ NB_MODULE(rcdl_py, m) {
           "float_inputs: indices whose input is a normalized MAP rather than image bytes "
           "(XFeat), presented to the runtime as float32 instead of u8. custom_ops: register "
           "RCDL's CPU kernels for operators this runtime lacks (GridSample)")
-      .def("dup", &rcdl::Engine::dup, "core"_a = rcdl::NpuCore::Auto)
+      .def("dup", &rcdl::Engine::dup, "core"_a = rcdl::NpuCore::Auto, nb::call_guard<nb::gil_scoped_release>())
       .def_prop_ro("path", &rcdl::Engine::path)
       .def_prop_ro("core", &rcdl::Engine::core)
       .def_prop_ro("assigned_core", &rcdl::Engine::assignedCore,

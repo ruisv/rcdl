@@ -108,6 +108,9 @@ class Engine {
   /// optionally pinned to another core. On the RK3576 an `.rknn` file is read again too, and
   /// must not have changed since it was loaded (Error). The usual way to run
   /// one model on all three RK3588 cores concurrently.
+  /// Other threads may be in infer() meanwhile: where librknnrt needs it, one waits for the other.
+  /// Do not dup() an Engine, or any copy of it, while the first one is between inferAsync() and
+  /// wait(); nothing checks this.
   std::unique_ptr<Engine> dup(NpuCore core = NpuCore::Auto) const;
 
   const std::string& path() const noexcept { return path_; }

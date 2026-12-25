@@ -31,7 +31,7 @@ nothing inside the runtime. Outputs come back dequantized.
 | | |
 |---|---|
 | `Engine(path, core=NpuCore.AUTO, init_flags=0, float_inputs=())` | load an `.rnpu` or `.rknn` (`init_flags`: librknnrt's, an `.rknn` only) |
-| `.dup(core)` | a second context sharing the weights, optionally on another core. For an `.rknn` on the RK3576 it reads the model file again, and raises if the file has changed since it was loaded |
+| `.dup(core)` | a second context sharing the weights, optionally on another core. For an `.rknn` on the RK3576 it reads the model file again, and raises if the file has changed since it was loaded. Other threads may be in `.infer()` meanwhile. Do not `dup()` an Engine, or any copy of it, while the first one is between the low-level `infer_async()` and `wait()`; nothing checks this |
 | `.infer(inputs)` / `.run()` / `.output(i)` | run; `set_input` + `run` + `output` for the explicit form |
 | `.input_shape(i)` `.output_shape(i)` `.input_dtype(i)` `.output_quant(i)` | introspection |
 | `.input_fd(i)` `.output_fd(i)` | the dma-buf fds, for hardware hand-off. Not for the CPU: the NPU driver's buffers accept `DMA_BUF_IOCTL_SYNC` and do nothing; use `.set_input()` and `.output()` |

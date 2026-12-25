@@ -12,6 +12,7 @@
 #include <cstring>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -140,17 +141,34 @@ class ModelSource {
   std::string bytes_;
 };
 
+/// A lock taken in order of arrival, nearly: whoever waits has `next_`, so a thread that runs one
+/// inference after the other cannot take `now_` again and again before a copy gets it.
+class Turn {
+ public:
+  void lock() {
+    const std::lock_guard<std::mutex> first(next_);
+    now_.lock();
+  }
+  void unlock() { now_.unlock(); }
+
+ private:
+  std::mutex next_, now_;
+};
+
 /// A librknnrt context. One that shares another's weights keeps that one alive: destroyed first,
 /// it takes the weights along, and the next run of the other never ends on the NPU.
 struct Context {
   rknn_context ctx = 0;
-  std::shared_ptr<const Context> weights;     // whose weights these are; null: its own
+  std::shared_ptr<const Context> weights;     // whose weights these are, destroyed after this one; null: its own
   std::shared_ptr<const ModelSource> source;  // for further ones; null: rknn_dup_context makes them
   std::uint32_t flags = 0;                    // as given to rknn_init
+  // Held by a blocking run, by freeing its buffers, and by a copy made of this context: nothing says that librknnrt allows both
+  // at once. Never two of these at a time, and never from inferAsync() to wait().
+  mutable Turn turn;
   Context() = default;
   Context(const Context&) = delete;
   Context& operator=(const Context&) = delete;
-  ~Context() {
+  ~Context() {  // (`weights` goes after this)
     if (ctx) rkdl::rknn_destroy(ctx);
   }
 };
@@ -171,9 +189,13 @@ struct RknnSession::Impl {
   bool custom_ops = true;
 
   ~Impl() {
+    // Another Engine may be copying this context right now: every copy is made of the first.
+    // Taken before the pause, so that RGA does not wait for that; let go before the context goes.
+    std::unique_lock<Turn> alone(held->turn);
     const detail::RgaPause pause;  // RGA writes frames into the input buffers
     for (rknn_tensor_mem* m : mems)
       if (m) rkdl::rknn_destroy_mem(ctx, m);
+    alone.unlock();
     held.reset();  // (inside the pause; `ctx` is gone with it)
   }
 
@@ -307,21 +329,24 @@ RknnSession::RknnSession(const RknnSession& from, NpuCore core, const std::vecto
     : impl_(std::make_unique<Impl>()) {
   Context& c = *impl_->held;
   const std::shared_ptr<Context>& f = from.impl_->held;
+  // Always a copy of the first one, which stays as long as any copy does: nothing says that librknnrt
+  // keeps the weights when what a copy was made of goes.
+  c.weights = f->weights ? f->weights : f;
   if (f->source) {
     // Not rknn_dup_context: a context made by it does not keep the flags, so librknnrt would sync
     // the outputs again.
-    c.weights = f->weights ? f->weights : f;
     c.source = f->source;
     c.flags = f->flags;
     rknn_init_extend first{};
     first.ctx = c.weights->ctx;
     c.source->with([&](const void* model, std::size_t size) {
+      const std::lock_guard<Turn> alone(c.weights->turn);
       RCDL_CHECK(rkdl::rknn_init(&c.ctx, const_cast<void*>(model), static_cast<std::uint32_t>(size),
                                  c.flags | RKNN_FLAG_SHARE_WEIGHT_MEM, &first));
     });
   } else {
-    c.weights = f->weights ? f->weights : f;  // (nothing says that librknnrt keeps them for the copy)
-    rknn_context src = f->ctx;
+    rknn_context src = c.weights->ctx;
+    const std::lock_guard<Turn> alone(c.weights->turn);
     RCDL_CHECK(rkdl::rknn_dup_context(&src, &c.ctx));
   }
   setCores(impl_->ctx, core);
@@ -336,6 +361,7 @@ std::uint64_t RknnSession::handle() const noexcept { return impl_->ctx; }
 
 bool RknnSession::swapInput(int i, EngineTensor& t) {
   Impl::Input& in = impl_->inputs.at(static_cast<std::size_t>(i));
+  const std::lock_guard<Turn> alone(impl_->held->turn);  // (not while it is copied)
   if (in.other == nullptr) {
     rknn_tensor_mem* mem = rkdl::rknn_create_mem(impl_->ctx, in.now->size);
     if (mem == nullptr) return false;
@@ -359,6 +385,7 @@ bool RknnSession::swapInput(int i, EngineTensor& t) {
 
 void RknnSession::run(bool non_block) {
   if (!non_block) {
+    const std::lock_guard<Turn> alone(impl_->held->turn);
     RCDL_CHECK(rkdl::rknn_run(impl_->ctx, nullptr));
     impl_->syncOutputs();
     return;

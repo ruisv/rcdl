@@ -75,6 +75,12 @@ def test_a_duplicate_outlives_the_engine_it_came_from(rcdl_mod, model_path):
     for engine in (d, second):
         for u, v in zip(want, engine.infer(x)):
             np.testing.assert_allclose(u, v, rtol=0, atol=0)
+    del d, engine  # and the duplicate of a duplicate, when both before it are gone
+    gc.collect()
+    third = rcdl.Engine(model_path, rcdl.NpuCore.CORE_1)
+    third.infer([255 - a if a.dtype == np.uint8 else a + 1 for a in x])
+    for u, v in zip(want, second.infer(x)):
+        np.testing.assert_allclose(u, v, rtol=0, atol=0)
 
 
 def test_dup_context_matches(rcdl_mod, model_path):
