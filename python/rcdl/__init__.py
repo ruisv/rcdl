@@ -1069,7 +1069,8 @@ def letterbox(img, dst_w, dst_h, src_fmt="bgr888", dst_fmt="rgb888", pad=114,
     ``backend`` is "auto" (RGA when the hardware accepts the request, CPU
     otherwise), "rga" (raise if it cannot) or "cpu".
 
-    ``studio_range`` (True: studio swing, False: full range) and ``matrix``
+    ``studio_range`` (True: studio swing, False: full range; or a frame's own
+    ``yuv_range``: "studio", "full" or "auto") and ``matrix``
     ("bt601" or "bt709") describe the YUV side of any colour conversion the
     formats imply. Left as None / "auto" they are what the image says it is (a
     decoded frame carries what its stream signals); a numpy buffer says nothing,

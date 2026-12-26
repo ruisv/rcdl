@@ -473,7 +473,7 @@ def _letterbox_paths(frame, size=640):
     a host copy of the same pixels, and the CPU reference."""
     nv12 = frame.to_numpy()
     # (a numpy copy no longer says what its stream signals: it is told, so all three convert alike)
-    studio = {"full": False, "studio": True}.get(frame.yuv_range)
+    studio = frame.yuv_range
     hw_fd, lb_fd, used_fd = frame.letterbox(size, size, dst_fmt="rgb888", backend="rga")
     hw_host, lb_host, used_host = rcdl.letterbox(nv12, size, size, src_fmt="nv12",
                                                  dst_fmt="rgb888", backend="rga", studio_range=studio)

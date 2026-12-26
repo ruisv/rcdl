@@ -1,4 +1,4 @@
-"""Names of pixel formats and codecs are taken in any case. Needs the module, no board.
+"""Names of pixel formats, codecs and YUV ranges as Python takes them. Needs the module, no board.
 
     PYTHONPATH=build:python pytest tests/test_names_py.py
 """
@@ -45,3 +45,20 @@ def test_codec_names_in_any_case(make):
 
 def test_a_frame_has_reset_like_in_cpp():
     assert "release()" in rcdl.VideoFrame.reset.__doc__
+
+
+def test_studio_range_takes_what_a_frame_says():
+    yuv = np.random.default_rng(5).integers(0, 256, (72, 64), dtype=np.uint8)
+
+    def rgb(**kw):
+        return rcdl.cvt_color(yuv, "nv12", "rgb888", backend="cpu", **kw)[0]
+
+    for matrix in ("auto", "bt601", "bt709"):
+        assert np.array_equal(rgb(studio_range="studio", matrix=matrix), rgb(studio_range=True, matrix=matrix))
+        assert np.array_equal(rgb(studio_range="full", matrix=matrix), rgb(studio_range=False, matrix=matrix))
+        assert np.array_equal(rgb(studio_range="auto", matrix=matrix), rgb(studio_range=None, matrix=matrix))
+    assert not np.array_equal(rgb(studio_range="full"), rgb(studio_range="studio"))
+    with pytest.raises(ValueError, match="limited"):
+        rgb(studio_range="limited")
+    with pytest.raises(TypeError):
+        rgb(studio_range=1.5)

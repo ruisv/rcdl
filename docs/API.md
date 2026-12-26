@@ -91,18 +91,19 @@ rcdl.npu_core_count()          # 3 on an RK3588, 2 on an RK3576, 1 on an RK356x
 
 `backend` is `"auto"` (default), `"rga"` (raise if the hardware refuses) or
 `"cpu"`. For a YUV source or destination, `studio_range` (`True`: studio swing,
-`False`: full range) and `matrix` (`"bt601"` or `"bt709"`) describe the YUV
-side. Left at their defaults (`None`, `"auto"`) they are what the image says: a
-decoded `VideoFrame` carries what its stream signals (`frame.yuv_range`,
+`False`: full range; or a frame's own `yuv_range`: `"studio"`, `"full"`,
+`"auto"`) and `matrix` (`"bt601"` or `"bt709"`) describe the YUV side. Left at
+their defaults (`None`, `"auto"`) they are what the image says: a decoded
+`VideoFrame` carries what its stream signals (`frame.yuv_range`,
 `frame.yuv_matrix`, from the H.264 / H.265 VUI or the container; JPEG and MJPEG
-are full-range BT.601), a numpy array says nothing and is taken as
-studio-swing BT.601. The tasks' entry points for numpy images (`process`,
-`classify`, `embed`, ...) take the same `studio_range=` and `matrix=`, to say
-what such a copy is; their `process_frame` takes the frame's own. `"auto"` runs BT.709 full
+are full-range BT.601), a numpy array says nothing and is taken as studio-swing
+BT.601. The tasks' entry points for numpy images (`process`, `classify`,
+`embed`, ...) take the same `studio_range=` and `matrix=`, to say what such a
+copy is; their `process_frame` takes the frame's own. `"auto"` runs BT.709 full
 range (what IP cameras send) and any BT.709 RGB → YUV on the CPU: RGA has no
-mode for them. `lb` is the 7-tuple `(scale, pad_x, pad_y, src_w, src_h, dst_w, dst_h)`
-that post-processing inverts. See `docs/RGA.md` for the constraints that decide
-the fallback and for how the two backends differ.
+mode for them. `lb` is the 7-tuple `(scale, pad_x, pad_y, src_w, src_h, dst_w,
+dst_h)` that post-processing inverts. See `docs/RGA.md` for the constraints that
+decide the fallback and for how the two backends differ.
 
 ---
 
@@ -329,8 +330,8 @@ single fields without their partner.
 
 `VideoEncoder`'s `studio_range` and `matrix` say what its input's YUV is, and
 are written into the stream (the VUI), so the encoded video reads back as it
-was: for a camera's frames, `studio_range={"studio": True, "full": False}.get(frame.yuv_range)`,
-`matrix=frame.yuv_matrix`. Left out, the stream says studio swing.
+was: for a camera's frames, `studio_range=frame.yuv_range, matrix=frame.yuv_matrix`.
+Left out, the stream says studio swing.
 
 **A decoded frame is read-only until it has a buffer of its own.** The decoder
 predicts the next frames from the very buffer it hands out, so whatever is

@@ -16,6 +16,7 @@
 #include <nanobind/stl/tuple.h>
 #include <nanobind/stl/unique_ptr.h>
 #include <nanobind/stl/unordered_map.h>
+#include <nanobind/stl/variant.h>
 #include <nanobind/stl/vector.h>
 
 #include <algorithm>
@@ -29,6 +30,7 @@
 #include <stdexcept>
 #include <optional>
 #include <string>
+#include <variant>
 #include <vector>
 
 #include "rcdl/backend/engine.h"
@@ -279,10 +281,23 @@ rcdl::PreprocBackend backendFromName(const std::string& n) {
 
 // The Python layer spells the YUV side as two keyword arguments: `studio_range`
 // (True: studio swing, False: full range, None: what the frame says, studio swing
-// when it says nothing) and `matrix` ("bt601", "bt709", or "auto": the frame's).
-rcdl::YuvColorSpace yuvFromArgs(std::optional<bool> studio_range, const std::string& matrix) {
+// when it says nothing; or what VideoFrame.yuv_range gives: "studio", "full", "auto") and `matrix`
+// ("bt601", "bt709", or "auto": the frame's).
+using StudioRange = std::optional<std::variant<bool, std::string>>;
+
+rcdl::YuvColorSpace yuvFromArgs(const StudioRange& studio_range, const std::string& matrix) {
   rcdl::YuvColorSpace c;
-  if (studio_range) c.range = *studio_range ? rcdl::YuvRange::kStudioToFull : rcdl::YuvRange::kAsIs;
+  if (studio_range) {
+    if (const bool* b = std::get_if<bool>(&*studio_range)) {
+      c.range = *b ? rcdl::YuvRange::kStudioToFull : rcdl::YuvRange::kAsIs;
+    } else {
+      const std::string& n = std::get<std::string>(*studio_range);
+      if (n == "studio") c.range = rcdl::YuvRange::kStudioToFull;
+      else if (n == "full") c.range = rcdl::YuvRange::kAsIs;
+      else if (n != "auto")
+        throw std::invalid_argument("unknown studio_range: " + n + " (expected True, False, None, studio, full or auto)");
+    }
+  }
   if (matrix == "bt601") c.matrix = rcdl::YuvMatrix::kBt601;
   else if (matrix == "bt709") c.matrix = rcdl::YuvMatrix::kBt709;
   else if (matrix != "auto") throw std::invalid_argument("unknown YUV matrix: " + matrix + " (expected bt601, bt709 or auto)");
@@ -1145,7 +1160,7 @@ NB_MODULE(rcdl_py, m) {
       "letterbox",
       [](const Contig& src, int src_w, int src_h, const std::string& src_fmt, int dst_w,
          int dst_h, const std::string& dst_fmt, std::uint8_t pad, const std::string& backend,
-         std::optional<bool> studio_range, const std::string& matrix, int src_wstride, int src_hstride) {
+         const StudioRange& studio_range, const std::string& matrix, int src_wstride, int src_hstride) {
         const rcdl::YuvColorSpace color = yuvFromArgs(studio_range, matrix);
         const rcdl::ImageView sv = viewFromArray(src, src_w, src_h, src_fmt, src_wstride, src_hstride);
         const rcdl::PixelFormat df = formatFromName(dst_fmt);
@@ -1173,7 +1188,7 @@ NB_MODULE(rcdl_py, m) {
   m.def(
       "cvt_color",
       [](const Contig& src, int w, int h, const std::string& src_fmt, const std::string& dst_fmt,
-         const std::string& backend, std::optional<bool> studio_range, const std::string& matrix,
+         const std::string& backend, const StudioRange& studio_range, const std::string& matrix,
          int src_wstride, int src_hstride) {
         const rcdl::YuvColorSpace color = yuvFromArgs(studio_range, matrix);
         const rcdl::ImageView sv = viewFromArray(src, w, h, src_fmt, src_wstride, src_hstride);
@@ -1362,7 +1377,7 @@ NB_MODULE(rcdl_py, m) {
           "__init__",
           [](rcdl::DetectionPipeline* self, nb::handle engine_arg, const std::string& model_input,
              float conf_thresh, float iou_thresh, int max_dets, int num_classes,
-             bool apply_sigmoid, std::uint8_t pad, const std::string& backend, std::optional<bool> studio_range,
+             bool apply_sigmoid, std::uint8_t pad, const std::string& backend, const StudioRange& studio_range,
              const std::string& matrix) {
             rcdl::Engine& engine = engineFrom(engine_arg);
             rcdl::PipelineConfig cfg;
@@ -1386,7 +1401,7 @@ NB_MODULE(rcdl_py, m) {
       .def(
           "process",
           [](rcdl::DetectionPipeline& p, const Contig& img, int w, int h,
-             const std::string& fmt, int wstride, int hstride, std::optional<bool> studio_range,
+             const std::string& fmt, int wstride, int hstride, const StudioRange& studio_range,
              const std::string& matrix) {
             const rcdl::ImageView v = viewFromArray(img, w, h, fmt, wstride, hstride, yuvFromArgs(studio_range, matrix));
             nb::gil_scoped_release nogil;  // preproc + NPU infer + decode
@@ -1559,7 +1574,7 @@ NB_MODULE(rcdl_py, m) {
       .def(
           "letterbox",
           [](const rcdl::VideoFrame& f, int dst_w, int dst_h, const std::string& dst_fmt,
-             std::uint8_t pad, const std::string& backend, std::optional<bool> studio_range,
+             std::uint8_t pad, const std::string& backend, const StudioRange& studio_range,
              const std::string& matrix) {
             const rcdl::YuvColorSpace color = yuvFromArgs(studio_range, matrix);
             // Reads the VPU's buffer by fd — the frame is never copied to the
@@ -1826,7 +1841,7 @@ NB_MODULE(rcdl_py, m) {
           "__init__",
           [](rcdl::VideoEncoder* self, int width, int height, const std::string& codec,
              const std::string& fmt, int fps, int bitrate_kbps, int gop, const std::string& rc,
-             int qp, int profile, std::optional<bool> studio_range, const std::string& matrix) {
+             int qp, int profile, const StudioRange& studio_range, const std::string& matrix) {
             rcdl::VideoEncConfig c;
             c.yuv = yuvFromArgs(studio_range, matrix);
             c.codec = codecFromName(codec);
@@ -1845,8 +1860,7 @@ NB_MODULE(rcdl_py, m) {
           "bitrate_kbps"_a = 4000, "gop"_a = 0, "rc"_a = "cbr", "qp"_a = 0, "profile"_a = 100,
           "studio_range"_a = nb::none(), "matrix"_a = "auto",
           "studio_range / matrix: what the input's YUV is, written into the stream so that it reads back "
-          "as it was (a decoded frame's own: {\"studio\": True, \"full\": False}.get(frame.yuv_range), "
-          "frame.yuv_matrix); None / "
+          "as it was (a decoded frame's own: frame.yuv_range, frame.yuv_matrix); None / "
           "\"auto\": nothing written")
       .def(
           "feed",
@@ -2358,7 +2372,7 @@ NB_MODULE(rcdl_py, m) {
       .def(
           "process",
           [](rcdl::TrackingPipeline& p, const Contig& img, int w, int h, const std::string& fmt,
-             int wstride, int hstride, std::optional<bool> studio_range,
+             int wstride, int hstride, const StudioRange& studio_range,
              const std::string& matrix, std::optional<std::int64_t> time_us) {
             const rcdl::ImageView v = viewFromArray(img, w, h, fmt, wstride, hstride, yuvFromArgs(studio_range, matrix));
             nb::gil_scoped_release nogil;  // preproc + NPU infer + decode + assoc (+ ReID)
@@ -2416,7 +2430,7 @@ NB_MODULE(rcdl_py, m) {
   m.def(
       "reid_preprocess",
       [](const Contig& img, float x1, float y1, float x2, float y2, const std::string& fmt,
-         int out_w, int out_h, std::optional<bool> studio_range,
+         int out_w, int out_h, const StudioRange& studio_range,
              const std::string& matrix) {
         if (img.ndim() != 3 || img.shape(2) != 3) {
           throw std::invalid_argument("reid_preprocess: expected an (H, W, 3) uint8 array");
@@ -2533,7 +2547,7 @@ NB_MODULE(rcdl_py, m) {
       .def(
           "classify",
           [](rcdl::Classifier& c, const Contig& img, int w, int h, const std::string& fmt,
-             int wstride, int hstride, std::optional<bool> studio_range,
+             int wstride, int hstride, const StudioRange& studio_range,
              const std::string& matrix) {
             const rcdl::ImageView v = viewFromArray(img, w, h, fmt, wstride, hstride, yuvFromArgs(studio_range, matrix));
             nb::gil_scoped_release nogil;  // RGA crop+resize + NPU infer + decode
@@ -2653,7 +2667,7 @@ NB_MODULE(rcdl_py, m) {
       .def(
           "embed",
           [](rcdl::ImageEmbedder& e, const Contig& img, int w, int h, const std::string& fmt,
-             float x1, float y1, float x2, float y2, int wstride, int hstride, std::optional<bool> studio_range,
+             float x1, float y1, float x2, float y2, int wstride, int hstride, const StudioRange& studio_range,
              const std::string& matrix) {
             const rcdl::ImageView v = viewFromArray(img, w, h, fmt, wstride, hstride, yuvFromArgs(studio_range, matrix));
             std::vector<float> out;
@@ -2857,7 +2871,7 @@ NB_MODULE(rcdl_py, m) {
       .def(
           "process",
           [](PyInstanceSegmenter& p, const Contig& img, int w, int h, const std::string& fmt,
-             int wstride, int hstride, std::optional<bool> studio_range,
+             int wstride, int hstride, const StudioRange& studio_range,
              const std::string& matrix) {
             const rcdl::ImageView v = viewFromArray(img, w, h, fmt, wstride, hstride, yuvFromArgs(studio_range, matrix));
             nb::gil_scoped_release nogil;  // RGA letterbox + NPU infer + decode
@@ -2996,7 +3010,7 @@ NB_MODULE(rcdl_py, m) {
       .def(
           "process",
           [](PySegmenter& p, const Contig& img, int w, int h, const std::string& fmt, int wstride,
-             int hstride, std::optional<bool> studio_range,
+             int hstride, const StudioRange& studio_range,
              const std::string& matrix) {
             const rcdl::ImageView v = viewFromArray(img, w, h, fmt, wstride, hstride, yuvFromArgs(studio_range, matrix));
             nb::gil_scoped_release nogil;  // RGA letterbox + NPU infer + argmax
@@ -3165,7 +3179,7 @@ NB_MODULE(rcdl_py, m) {
       .def(
           "process",
           [](PyDepthEstimator& p, const Contig& img, int w, int h, const std::string& fmt,
-             int wstride, int hstride, std::optional<bool> studio_range,
+             int wstride, int hstride, const StudioRange& studio_range,
              const std::string& matrix) {
             const rcdl::ImageView v = viewFromArray(img, w, h, fmt, wstride, hstride, yuvFromArgs(studio_range, matrix));
             nb::gil_scoped_release nogil;  // RGA letterbox + NPU infer + decode
@@ -3350,7 +3364,7 @@ NB_MODULE(rcdl_py, m) {
           nb::keep_alive<1, 3>())
       .def(
           "process",
-          [](PyRtmo& p, const Contig& img, int w, int h, const std::string& fmt, int wstride, int hstride, std::optional<bool> studio_range,
+          [](PyRtmo& p, const Contig& img, int w, int h, const std::string& fmt, int wstride, int hstride, const StudioRange& studio_range,
              const std::string& matrix) {
             const rcdl::ImageView v = viewFromArray(img, w, h, fmt, wstride, hstride, yuvFromArgs(studio_range, matrix));
             nb::gil_scoped_release nogil;  // letterbox + both NPU builds + NMS
@@ -3403,7 +3417,7 @@ NB_MODULE(rcdl_py, m) {
       .def(
           "process",
           [](PyPoseEstimator& p, const Contig& img, int w, int h, const std::string& fmt,
-             int wstride, int hstride, std::optional<bool> studio_range,
+             int wstride, int hstride, const StudioRange& studio_range,
              const std::string& matrix) {
             const rcdl::ImageView v = viewFromArray(img, w, h, fmt, wstride, hstride, yuvFromArgs(studio_range, matrix));
             nb::gil_scoped_release nogil;  // RGA letterbox + NPU infer + decode
@@ -3628,7 +3642,7 @@ NB_MODULE(rcdl_py, m) {
       .def(
           "process",
           [](PyObbDetector& p, const Contig& img, int w, int h, const std::string& fmt,
-             int wstride, int hstride, std::optional<bool> studio_range,
+             int wstride, int hstride, const StudioRange& studio_range,
              const std::string& matrix) {
             const rcdl::ImageView v = viewFromArray(img, w, h, fmt, wstride, hstride, yuvFromArgs(studio_range, matrix));
             nb::gil_scoped_release nogil;  // RGA letterbox + NPU infer + decode
@@ -3708,7 +3722,7 @@ NB_MODULE(rcdl_py, m) {
       .def(
           "process",
           [](PyDetrDetector& p, const Contig& img, int w, int h, const std::string& fmt, int wstride,
-             int hstride, std::optional<bool> studio_range,
+             int hstride, const StudioRange& studio_range,
              const std::string& matrix) {
             const rcdl::ImageView v = viewFromArray(img, w, h, fmt, wstride, hstride, yuvFromArgs(studio_range, matrix));
             nb::gil_scoped_release nogil;  // resize + NPU infer + decode
@@ -3794,7 +3808,7 @@ NB_MODULE(rcdl_py, m) {
           nb::keep_alive<1, 4>(), nb::keep_alive<1, 5>(), nb::keep_alive<1, 6>())
       .def(
           "start_click",
-          [](TrackerTask& p, const Contig& img, int w, int h, float x, float y, const std::string& fmt, std::optional<bool> studio_range,
+          [](TrackerTask& p, const Contig& img, int w, int h, float x, float y, const std::string& fmt, const StudioRange& studio_range,
              const std::string& matrix) {
             const rcdl::ImageView v = viewFromArray(img, w, h, fmt, 0, 0, yuvFromArgs(studio_range, matrix));
             nb::gil_scoped_release nogil;
@@ -3806,7 +3820,7 @@ NB_MODULE(rcdl_py, m) {
       .def(
           "start_box",
           [](TrackerTask& p, const Contig& img, int w, int h, float x1, float y1, float x2, float y2,
-             const std::string& fmt, std::optional<bool> studio_range,
+             const std::string& fmt, const StudioRange& studio_range,
              const std::string& matrix) {
             const rcdl::ImageView v = viewFromArray(img, w, h, fmt, 0, 0, yuvFromArgs(studio_range, matrix));
             nb::gil_scoped_release nogil;
@@ -3817,7 +3831,7 @@ NB_MODULE(rcdl_py, m) {
           "Prompt with a box (source pixels) on this frame; its mask")
       .def(
           "track",
-          [](TrackerTask& p, const Contig& img, int w, int h, const std::string& fmt, std::optional<bool> studio_range,
+          [](TrackerTask& p, const Contig& img, int w, int h, const std::string& fmt, const StudioRange& studio_range,
              const std::string& matrix) {
             const rcdl::ImageView v = viewFromArray(img, w, h, fmt, 0, 0, yuvFromArgs(studio_range, matrix));
             nb::gil_scoped_release nogil;
@@ -3851,7 +3865,7 @@ NB_MODULE(rcdl_py, m) {
           "engine"_a, "model_input"_a = "rgb888", "backend"_a = "cpu", nb::keep_alive<1, 2>())
       .def(
           "process",
-          [](StereoTask& p, const Contig& left, const Contig& right, int w, int h, const std::string& fmt, std::optional<bool> studio_range,
+          [](StereoTask& p, const Contig& left, const Contig& right, int w, int h, const std::string& fmt, const StudioRange& studio_range,
              const std::string& matrix) {
             const rcdl::ImageView l = viewFromArray(left, w, h, fmt, 0, 0, yuvFromArgs(studio_range, matrix));
             const rcdl::ImageView r = viewFromArray(right, w, h, fmt, 0, 0, yuvFromArgs(studio_range, matrix));
@@ -3896,7 +3910,7 @@ NB_MODULE(rcdl_py, m) {
           "coco_category_ids"_a = true, "model_input"_a = "rgb888", "backend"_a = "auto", nb::keep_alive<1, 2>())
       .def(
           "process",
-          [](PyDetrSegmenter& p, const Contig& img, int w, int h, const std::string& fmt, int wstride, int hstride, std::optional<bool> studio_range,
+          [](PyDetrSegmenter& p, const Contig& img, int w, int h, const std::string& fmt, int wstride, int hstride, const StudioRange& studio_range,
              const std::string& matrix) {
             const rcdl::ImageView v = viewFromArray(img, w, h, fmt, wstride, hstride, yuvFromArgs(studio_range, matrix));
             nb::gil_scoped_release nogil;
@@ -3964,7 +3978,7 @@ NB_MODULE(rcdl_py, m) {
       .def(
           "process",
           [](PyBoxScoreDetector& p, const Contig& img, int w, int h, const std::string& fmt, int wstride,
-             int hstride, std::optional<bool> studio_range,
+             int hstride, const StudioRange& studio_range,
              const std::string& matrix) {
             const rcdl::ImageView v = viewFromArray(img, w, h, fmt, wstride, hstride, yuvFromArgs(studio_range, matrix));
             nb::gil_scoped_release nogil;  // resize + NPU infer + decode
@@ -4140,7 +4154,7 @@ NB_MODULE(rcdl_py, m) {
       .def(
           "process",
           [](PyTextDetector& p, const Contig& img, int w, int h, const std::string& fmt,
-             int wstride, int hstride, std::optional<bool> studio_range,
+             int wstride, int hstride, const StudioRange& studio_range,
              const std::string& matrix) {
             const rcdl::ImageView v = viewFromArray(img, w, h, fmt, wstride, hstride, yuvFromArgs(studio_range, matrix));
             nb::gil_scoped_release nogil;  // RGA letterbox + NPU infer + decode
@@ -4207,7 +4221,7 @@ NB_MODULE(rcdl_py, m) {
       .def(
           "process",
           [](PyTextRecognizer& p, const Contig& img, int w, int h, const std::string& fmt,
-             int wstride, int hstride, std::optional<bool> studio_range,
+             int wstride, int hstride, const StudioRange& studio_range,
              const std::string& matrix) {
             const rcdl::ImageView v = viewFromArray(img, w, h, fmt, wstride, hstride, yuvFromArgs(studio_range, matrix));
             nb::gil_scoped_release nogil;  // resize + NPU infer + CTC collapse
@@ -4293,7 +4307,7 @@ NB_MODULE(rcdl_py, m) {
       .def(
           "process",
           [](PyTextAngleClassifier& p, const Contig& img, int w, int h, const std::string& fmt,
-             int wstride, int hstride, std::optional<bool> studio_range,
+             int wstride, int hstride, const StudioRange& studio_range,
              const std::string& matrix) {
             const rcdl::ImageView v = viewFromArray(img, w, h, fmt, wstride, hstride, yuvFromArgs(studio_range, matrix));
             nb::gil_scoped_release nogil;  // RGA letterbox -> NPU -> argmax
@@ -4455,7 +4469,7 @@ NB_MODULE(rcdl_py, m) {
       .def(
           "embed",
           [](rcdl::FaceRecognizer& r, const Contig& img, int w, int h, const std::string& fmt,
-             const Contig& landmarks, std::optional<bool> studio_range,
+             const Contig& landmarks, const StudioRange& studio_range,
              const std::string& matrix) {
             float l[10];
             quadOrFive(landmarks, l, "FaceRecognizer.embed landmarks");
@@ -4473,7 +4487,7 @@ NB_MODULE(rcdl_py, m) {
       .def(
           "run_transform",
           [](rcdl::FaceRecognizer& r, const Contig& img, int w, int h, const std::string& fmt,
-             const std::vector<float>& m, std::optional<bool> studio_range,
+             const std::vector<float>& m, const StudioRange& studio_range,
              const std::string& matrix) {
             if (m.size() != 6) throw std::invalid_argument("run_transform: m must have 6 values (2x3)");
             const rcdl::ImageView v = viewFromArray(img, w, h, fmt, 0, 0, yuvFromArgs(studio_range, matrix));
@@ -4488,7 +4502,7 @@ NB_MODULE(rcdl_py, m) {
           "Run the model on the crop the 2x3 affine m (source to input pixels) takes; raw output")
       .def(
           "embed_aligned",
-          [](rcdl::FaceRecognizer& r, const Contig& img, int w, int h, const std::string& fmt, std::optional<bool> studio_range,
+          [](rcdl::FaceRecognizer& r, const Contig& img, int w, int h, const std::string& fmt, const StudioRange& studio_range,
              const std::string& matrix) {
             const rcdl::ImageView v = viewFromArray(img, w, h, fmt, 0, 0, yuvFromArgs(studio_range, matrix));
             std::vector<float> e;
@@ -4535,7 +4549,7 @@ NB_MODULE(rcdl_py, m) {
       .def(
           "process",
           [](PyFaceDetector& p, const Contig& img, int w, int h, const std::string& fmt,
-             int wstride, int hstride, std::optional<bool> studio_range,
+             int wstride, int hstride, const StudioRange& studio_range,
              const std::string& matrix) {
             const rcdl::ImageView v = viewFromArray(img, w, h, fmt, wstride, hstride, yuvFromArgs(studio_range, matrix));
             nb::gil_scoped_release nogil;  // RGA letterbox + NPU infer + decode
@@ -4995,7 +5009,7 @@ NB_MODULE(rcdl_py, m) {
       .def(
           "set_image",
           [](rcdl::PromptableSegmenter& p, const Contig& img, int w, int h,
-             const std::string& fmt, int wstride, int hstride, std::optional<bool> studio_range,
+             const std::string& fmt, int wstride, int hstride, const StudioRange& studio_range,
              const std::string& matrix) {
             const rcdl::ImageView v = viewFromArray(img, w, h, fmt, wstride, hstride, yuvFromArgs(studio_range, matrix));
             nb::gil_scoped_release nogil;  // letterbox + the ~300 ms encoder pass
@@ -5118,7 +5132,7 @@ NB_MODULE(rcdl_py, m) {
       .def(
           "estimate",
           [](rcdl::WholeBodyEstimator& e, const Contig& img, int w, int h,
-             const std::string& fmt, float x1, float y1, float x2, float y2, std::optional<bool> studio_range,
+             const std::string& fmt, float x1, float y1, float x2, float y2, const StudioRange& studio_range,
              const std::string& matrix) {
             const rcdl::ImageView v = viewFromArray(img, w, h, fmt, 0, 0, yuvFromArgs(studio_range, matrix));
             std::vector<rcdl::Keypoint> kp;
@@ -5614,7 +5628,7 @@ NB_MODULE(rcdl_py, m) {
       .def(
           "score",
           [](rcdl::FaceLiveness& l, const Contig& img, int w, int h, const std::string& fmt, float x1, float y1,
-             float x2, float y2, std::optional<bool> studio_range,
+             float x2, float y2, const StudioRange& studio_range,
              const std::string& matrix) {
             const rcdl::ImageView v = viewFromArray(img, w, h, fmt, 0, 0, yuvFromArgs(studio_range, matrix));
             nb::gil_scoped_release nogil;
@@ -5625,7 +5639,7 @@ NB_MODULE(rcdl_py, m) {
       .def(
           "probabilities",
           [](rcdl::FaceLiveness& l, const Contig& img, int w, int h, const std::string& fmt, float x1, float y1,
-             float x2, float y2, std::optional<bool> studio_range,
+             float x2, float y2, const StudioRange& studio_range,
              const std::string& matrix) {
             const rcdl::ImageView v = viewFromArray(img, w, h, fmt, 0, 0, yuvFromArgs(studio_range, matrix));
             std::vector<std::vector<float>> p;
