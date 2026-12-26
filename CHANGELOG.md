@@ -43,7 +43,7 @@ RCDL 的所有重要变更都记录在这里。格式遵循 [Keep a Changelog](h
 - **`ffmpeg-rcdl` 解码可能少掉画面，或中途退出**。硬件超过 0.1 秒没有给出画面时，例如同时有别的程序在用，它在码流末尾会当成已经结束，少掉最后几张，而且没有报错；在中途会以 `Internal bug, should not have happened` 退出。`-stream_loop` 循环播放文件时，只出来第一遍。现在会一直等到硬件给完；硬件 5 秒没有任何动静才报错结束，程序手里还拿着画面时是 60 秒。以前的版本都有这个问题，只影响 `ffmpeg-rcdl` 的 `*_rkmpp` 解码器。
 - **`ffmpeg-rcdl` 解不了用到 16 张参考帧的 H.264**，例如 x264 `veryslow` 预设的 1080p：解到一半就退出。滤镜同时留住十几张画面时（例如 `reverse`）也一样。解码器最多只用 16 个画面缓冲，现在不够用时会增加，内存只在真正需要时才占用。
 ### 修复
-- **Android 10+ SELinux 下识别 SoC**。devicetree 的 `compatible` 节点不可读时，改从 `ro.board.platform` / `ro.soc.model` / `ro.product.board` 判断芯片。来自 [#12](https://github.com/ruisv/rcdl/pull/12) 的贡献；我们测试了它能识别的芯片名，没有在 Android 设备上测试。
+- **Android 10+ SELinux 下识别 SoC**。devicetree 的 `compatible` 节点不可读时，改从 `ro.board.platform` / `ro.soc.model` / `ro.product.board` 判断芯片。来自 [#12](https://github.com/ruisv/rcdl/pull/12) 的贡献；**我们没有在 Android 上测试过 RCDL**，只在 Linux 上检查了它能识别的芯片名。
 - **Python 读大模型的分词器时，漏掉了只写在 `tokenizer_config.json` 里的 token**。Qwen3.5 有 7 个这样的 token，都是语音用的（如 `<|audio_start|>`），文本里直接写出它们时会被拆成几段；普通文本不受影响。现在与 Hugging Face transformers 和 C++ 分词器一致。
 - **没有权限打开 NPU 时，报错会说明原因**。自研 NPU 运行时原来说找不到设备，现在给出是哪个设备，以及要把用户加进哪些组。
 - `scripts/fetch_models.sh 文件名` 时常误报 `not in the registry`，不下载清单里明明有的文件。不带参数或写目录名（例如 `qwen3.5`）时没有这个问题。
