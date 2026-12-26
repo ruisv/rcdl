@@ -8,6 +8,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.13.1] - 2026-12-27
+
 ### Fixed
 
 - **Some convolutions and poolings in an `.rnpu` model you compiled yourself gave wrong results without an error, or made the NPU time out.** All earlier versions have the fault. **If you compiled `.rnpu` files of your own with 0.13.0 or older, update RCDL and `scripts/rnpu` in the repository, and compile them again.** That is the safest way, and you need not check your models against the list below. The models we publish are not affected and need no new download. For the convolutions and poolings below, updating RCDL is enough; what does need compiling again are the two points about `Concat` and the product of two activations.
