@@ -213,9 +213,11 @@ class ByteTracker {
   /// to the same as n updates without a detection. With evenly spaced times at `frame_rate` this is
   /// update(); the two may be mixed, update() counting as one frame.
   ///
-  /// A time that has not advanced (a raw stream without times, a file that starts over, a
-  /// reconnect) counts as one frame. After a jump forward by more than the time a lost track is
-  /// kept, every track is over and the objects get new ids.
+  /// No time (below zero), or one that has not advanced (a file that starts over, a reconnect),
+  /// counts as one frame; the next time that is known covers the frames without one. A zero after a
+  /// later time is no time either: that is what VideoFrame::ptsUs() gives for a picture that came
+  /// without one. After a jump forward by more than the time a lost track is kept, every track is
+  /// over and the objects get new ids.
   std::vector<Track> updateAt(std::int64_t time_us, const std::vector<Detection>& detections);
   std::vector<Track> updateAt(std::int64_t time_us, const std::vector<Detection>& detections,
                               const std::vector<std::vector<float>>& embeddings);

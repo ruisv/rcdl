@@ -803,8 +803,8 @@ struct ByteTracker::Impl {
 
   int frame_id = 0;
   double clock = 0.0;            // time gone by, in frames of cfg.frame_rate; one per update() without a time
-  bool timed = false;            // last_time_us holds a time
-  std::int64_t last_time_us = 0;
+  std::int64_t last_time_us = -1;  // the last update's that had one
+  double since = 0.0;              // frames counted since then
   int id_count = 0;  // instance-level track_id counter
   int max_time_lost = 30;
   int embed_dim = 0;  // ReID width, latched on the first embedding ever seen
@@ -821,7 +821,8 @@ struct ByteTracker::Impl {
     lost.clear();
     frame_id = 0;
     clock = 0.0;
-    timed = false;
+    last_time_us = -1;
+    since = 0.0;
     id_count = 0;
     embed_dim = 0;
   }
@@ -842,13 +843,23 @@ struct ByteTracker::Impl {
   std::vector<Track> update(const std::vector<Detection>& dets,
                             const std::vector<std::vector<float>>& embeddings, double dt = 1.0);
 
-  // Frames from the update before to this time. One when it cannot be told: the first time, and a
-  // time that has not advanced (a raw stream without times, a file that starts over, a reconnect).
+  // Frames from the update before to this time. One when it cannot be told: no time (below zero, or a
+  // zero after a later time: a decoded picture that came without one), the first one, and one that has
+  // not advanced (a file that starts over, a reconnect). What was counted for updates without a time is
+  // not counted again when the next time covers it.
   double framesTo(std::int64_t time_us) {
+    if (time_us < 0 || (time_us == 0 && last_time_us > 0)) {
+      since += 1.0;
+      return 1.0;
+    }
     double dt = 1.0;
-    if (timed && time_us > last_time_us)
-      dt = (static_cast<double>(time_us) - static_cast<double>(last_time_us)) * cfg.frame_rate / 1e6;
-    timed = true;
+    if (last_time_us >= 0 && time_us > last_time_us) {
+      const double all = (static_cast<double>(time_us) - static_cast<double>(last_time_us)) * cfg.frame_rate / 1e6;
+      dt = std::max(0.0, all - since);
+      since = std::max(0.0, since - all);
+    } else {
+      since = 0.0;
+    }
     last_time_us = time_us;
     return dt;
   }
@@ -1255,13 +1266,13 @@ ByteTracker::ByteTracker(ByteTracker&&) noexcept = default;
 ByteTracker& ByteTracker::operator=(ByteTracker&&) noexcept = default;
 
 std::vector<Track> ByteTracker::update(const std::vector<Detection>& detections) {
-  return impl_->update(detections, {});
+  return impl_->update(detections, {}, impl_->framesTo(-1));
 }
 
 std::vector<Track> ByteTracker::update(
     const std::vector<Detection>& detections,
     const std::vector<std::vector<float>>& embeddings) {
-  return impl_->update(detections, embeddings);
+  return impl_->update(detections, embeddings, impl_->framesTo(-1));
 }
 
 std::vector<Track> ByteTracker::updateAt(std::int64_t time_us, const std::vector<Detection>& detections) {

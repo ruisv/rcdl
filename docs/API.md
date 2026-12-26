@@ -724,10 +724,12 @@ for frame in rcdl.MediaReader("rtsp://camera/stream"):
 
 `rcdl.track(tracks, img, time_us=...)` and `ByteTracker.update(dets, time_us=...)`
 take it too. With even times at `frame_rate` the result is the same as without.
-A time that has not advanced (a raw stream without times, a file that starts
-over, a camera that reconnects) counts as one frame. A lost track is kept for
-`track_buffer / 30` seconds, one second by default; after a hole longer than that,
-or a jump of the clock, the objects get new ids.
+A frame without a time counts as one frame, and so does one whose time has not
+advanced (a file that starts over, a camera that reconnects). No time is a number
+below 0; `frame.pts_us` is 0 for a frame that came without one, so a 0 after later
+times is taken for none as well. A lost track is kept for `track_buffer / 30`
+seconds, one second by default; after a hole longer than that, or a jump of the
+clock, the objects get new ids.
 
 ### Prediction
 

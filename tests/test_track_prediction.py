@@ -40,6 +40,30 @@ def test_even_times_change_nothing():
         assert key(c.update(dets, time_us=t)) == want
 
 
+@pytest.mark.parametrize("none", [None, -1, 0])  # (0: what a decoded frame has that came without a time)
+def test_updates_without_a_time_are_not_counted_twice(none):
+    """Some frames' times are missing: the same as with all of them. And none at all: update()."""
+    a, b, c, d = tracker(), tracker(), tracker(), tracker()
+    for i in range(60):
+        dets = [det(300 + 5 * i, 200 + i)]
+        a.update(dets, time_us=10 ** 9 + i * 40000)
+        b.update(dets, time_us=10 ** 9 + i * 40000 if i % 4 == 0 else none)
+        assert key(c.update(dets, time_us=none)) == key(d.update(dets))
+    np.testing.assert_allclose(key(a.predict(0.4)), key(b.predict(0.4)), rtol=1e-6)
+    # three frames without a time in what the times call one: they wait, then go on together
+    for i in range(3):
+        b.update([det(595, 259)], time_us=none)
+    b.update([det(595, 259)], time_us=10 ** 9 + 60 * 40000)
+    assert [t.track_id for t in b.update([det(600, 260)], time_us=10 ** 9 + 64 * 40000)] == [1]
+
+
+def test_a_first_time_after_none_is_one_frame():
+    a = tracker()
+    for i in range(5):
+        a.update([det(300 + 5 * i, 200)], time_us=-1)
+    assert [t.track_id for t in a.update([det(325, 200)], time_us=10 ** 12)] == [1]
+
+
 def test_frames_left_out_are_empty_frames():
     """A step of n frames is n - 1 updates without a detection and one with."""
     for n in (2, 3, 7, 20):

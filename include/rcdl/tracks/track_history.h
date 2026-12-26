@@ -41,9 +41,9 @@ struct TrackHistoryConfig {
 /// point; so memory depends on `max_points` and on the tracks of the last `max_age_s` seconds, not
 /// on how long the program runs.
 ///
-/// `time_us` is the frame's time (VideoFrame::ptsUs()). One that has not advanced counts as one
-/// frame, see StreamClock. A jump forward makes the older points old: a path does not reach over a
-/// hole longer than `max_age_s`.
+/// `time_us` is the frame's time (VideoFrame::ptsUs()). None (below zero), or one that has not
+/// advanced, counts as one frame, see StreamClock. A jump forward makes the older points old: a
+/// path does not reach over a hole longer than `max_age_s`.
 ///
 /// Points are picture coordinates: with a moving camera a path shows both motions. ByteTracker::
 /// reset() starts ids at 1 again: reset this with it.

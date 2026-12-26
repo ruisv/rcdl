@@ -31,10 +31,10 @@ namespace rcdl {
 // object here: when the tracker loses an object just before the border and finds it behind under
 // another id, that crossing is not counted.
 //
-// TIME. One that has not advanced counts as one frame (StreamClock). A track missing for longer
-// than `forget_after_s` is forgotten; that includes one that is there before and after a hole in
-// the stream, or a jump of its clock, of that length. Its stay in a zone ends where it was last
-// seen, so no dwell time contains such a hole.
+// TIME. None (below zero), or one that has not advanced, counts as one frame (StreamClock). A track
+// missing for longer than `forget_after_s` is forgotten; that includes one that is there before and
+// after a hole in the stream, or a jump of its clock, of that length. Its stay in a zone ends where
+// it was last seen, so no dwell time contains such a hole.
 //
 // CLASSES. A detector may change its mind about an object. A track counts as the class it has
 // been seen as most often so far, and a stay in a zone keeps the class it began with.

@@ -29,6 +29,67 @@ def in_out(c):
     return c.counts.in_, c.counts.out
 
 
+# --- the clock (seen through the history's) --------------------------------
+
+def clock(times):
+    h, out = rcdl.TrackHistory(), []
+    for t in times:
+        h.update([], t)
+        out.append(h.now_us)
+    return out
+
+
+@pytest.mark.parametrize("times, want", [
+    # no times at all: 30 frames a second
+    ([-1] * 4, [0, 33333, 66666, 99999]),
+    # none at first: the first time is one frame, not a jump of an hour
+    ([-1, -1, 3600 * 10**6, 3600 * 10**6 + FRAME], [0, 33333, 66666, 66666 + FRAME]),
+    ([-1, 0, FRAME], [0, 33333, 33333 + FRAME]),
+    # a gap in the middle: what the times say, the frames between not counted on top
+    ([0, FRAME, -1, -1, 4 * FRAME, 5 * FRAME], [i * FRAME for i in range(6)]),
+    # after the gap a longer step was right
+    ([0, FRAME, -1, 10 * FRAME], [0, FRAME, 2 * FRAME, 10 * FRAME]),
+    # more frames in the gap than the times have room for: it waits for them, and never goes back
+    ([0, FRAME, -1, -1, -1, 2 * FRAME, 3 * FRAME, 4 * FRAME, 6 * FRAME],
+     [0, FRAME, 2 * FRAME, 3 * FRAME, 4 * FRAME, 4 * FRAME + 1, 4 * FRAME + 2, 4 * FRAME + 3, 6 * FRAME]),
+    # a gap, and the source starts over: each is a frame, and the time goes on from there
+    ([10**9, 10**9 + FRAME, -1, 0, FRAME, -1, 3 * FRAME], [10**9 + i * FRAME for i in (0, 1, 2, 3, 4, 5, 6)]),
+    # every other frame has a time: the step is learned from them
+    ([0, -1, 2 * FRAME, -1, 4 * FRAME, -1, 6 * FRAME], [0, 33333] + [i * FRAME for i in range(2, 7)]),
+    # a zero after later times is a decoded frame that came without one: no jump of an hour behind it
+    ([3600 * 10**6 + i * FRAME if i % 3 else 0 for i in range(1, 9)], [3600 * 10**6 + i * FRAME for i in range(1, 9)]),
+    # ... or a file that starts over: each is a frame
+    ([0, FRAME, 2 * FRAME, 0, FRAME, 2 * FRAME, 3 * FRAME], [i * FRAME for i in range(7)]),
+    # zeros only, a raw stream
+    ([0] * 4, [0, 33333, 66666, 99999]),
+])
+def test_a_time_below_zero_is_none(times, want):
+    assert clock(times) == want
+
+
+def test_the_clock_never_goes_back_and_comes_to_the_times():
+    rng = np.random.default_rng(3)
+    for _ in range(300):
+        t = np.cumsum(rng.integers(1, 90000, 60)) + int(rng.integers(0, 10**12))
+        known = rng.random(60) > rng.random()
+        known[0] = True
+        got = clock([int(v) if k else -1 for v, k in zip(t, known)] + [int(t[-1]) + 10**8])
+        assert all(b > a for a, b in zip(got, got[1:]))
+        assert got[-1] == t[-1] + 10**8
+
+
+def test_a_stay_is_as_long_with_times_missing():
+    zone = [(0, 0), (100, 0), (100, 100), (0, 100)]
+    stays = []
+    for gap in (False, True):
+        z = rcdl.ZoneCounter(zone, margin=0.0)
+        for i in range(101):
+            t = 7 * 10**9 + i * FRAME
+            z.update([at(50, 50)], -1 if gap and 0 < i < 100 and i % 5 else t)
+        stays.append([s.dwell_s for s in z.inside()])
+    assert stays[0] == stays[1] == [4.0]
+
+
 # --- history ---------------------------------------------------------------
 
 def test_history_points_and_anchor():
