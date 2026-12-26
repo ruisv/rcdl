@@ -119,7 +119,8 @@ def test_an_image_is_padded_to_the_encoder_s_patches_and_masked(tmp_path):
 def test_the_cpp_encoder_is_fed_what_python_feeds_it(tmp_path):
     """rcdl::llm::VisionEncoder against Vision: sizes, positions and the five inputs of the encoder."""
     exe = build(tmp_path / "vision_driver", ["src/llm/vision_encoder.cc", "src/core/status.cc",
-                                             "tests/native/vision_driver.cc"])
+                                             "tests/native/vision_driver.cc"],
+                "-O3", "-ffp-contract=off")  # (as CMakeLists.txt builds the library's)
     rng = np.random.default_rng(1)
     np.savez(tmp_path / "v.npz", pos_embed=rng.standard_normal((48 * 48, 24), np.float32),
              inv_freq=(1 / 10000 ** (np.arange(0, 16, 2) / 16)).astype(np.float32), patches=np.int64(576))
@@ -139,8 +140,11 @@ def test_the_cpp_encoder_is_fed_what_python_feeds_it(tmp_path):
         want = [a.ravel() for a in v.inputs(rgb)] + [vision.positions(rgb.shape, 5).ravel().astype(np.float32)]
         assert got.size == sum(a.size for a in want)
         for name, a in zip(("patches", "pos", "cos", "sin", "mask", "positions"), want):
-            np.testing.assert_allclose(got[:a.size], a, rtol=0, atol=6e-7, err_msg=f"{h} x {w} {name}")
-            got = got[a.size:]
+            x, got = got[:a.size], got[a.size:]
+            if name in ("cos", "sin"):  # (the C library's and NumPy's may differ in the last place)
+                np.testing.assert_allclose(x, a, rtol=0, atol=1.2e-7, err_msg=f"{h} x {w} {name}")
+            else:
+                np.testing.assert_array_equal(x, a, err_msg=f"{h} x {w} {name}")
 
 
 def test_an_image_s_rows_turn_by_row_and_column():

@@ -265,6 +265,9 @@ add_library(rcdl SHARED
   src/llm/qwen35.cc)
 target_link_libraries(rcdl PRIVATE $<BUILD_INTERFACE:rcdl_npu>)  # Engine runs .rnpu models on the open backend
 add_library(rcdl::rcdl ALIAS rcdl)
+# The vision encoder's inputs are Python's to the bit: NumPy rounds after each multiplication; fused
+# with the addition after it, some values of the position embedding end up a step of fp16 away.
+set_source_files_properties(src/llm/vision_encoder.cc PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
 
 configure_file(
   "${CMAKE_CURRENT_SOURCE_DIR}/cmake/version.h.in"
