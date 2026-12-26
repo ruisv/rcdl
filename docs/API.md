@@ -258,9 +258,10 @@ units and want each picture without waiting for the next, use
 `split_parse=False`. `pts_us` belongs to the pictures that begin in the chunk.
 
 The decoder starts with a few buffers and adds more when the stream needs them,
-to go on at all or to go on at full speed: up to 26 beside the `extra_buffers`,
-which is how many frames you may hold at once. If there is no memory for one it
-needs, `receive()` raises an error. A progressive stream without B-pictures
+to go on at all or to go on at full speed: up to 26 for an intact stream, and up to
+40 (H.264) or 30 (the others) for a damaged one that would stand still otherwise.
+The `extra_buffers`, which is how many frames you may hold at once, come on top.
+If there is no memory for one it needs, `receive()` raises an error. A progressive stream without B-pictures
 usually keeps the buffers it started with; if you hold several of its frames and decode a file as
 fast as it goes, a larger `buffer_count` makes that much faster. So it does for VP9 and
 AV1, which do not say how many pictures they keep: with `buffer_count=24` an RK3588S (CPU

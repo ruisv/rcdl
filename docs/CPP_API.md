@@ -279,7 +279,7 @@ off for files).
 **Release frames promptly.** Every frame you hold is one buffer the decoder
 cannot reuse; holding more than `VideoDecConfig::extra_buffers` can stall
 decoding. The pool grows by what the stream itself needs, up to 26 buffers beside
-`extra_buffers`; `VideoDecConfig::buffer_count` is only where it starts. `growForSpeed(false)` (on by
+`extra_buffers`, or 40 (H.264) and 30 (the others) if a damaged stream would stand still otherwise; `VideoDecConfig::buffer_count` is only where it starts. `growForSpeed(false)` (on by
 default; the detection pipeline sets it by itself) keeps the decoder from adding
 buffers that only make it faster. A stream that cannot be
 decoded throws: a codec the chip lacks in the constructor, an AV1 or VP9

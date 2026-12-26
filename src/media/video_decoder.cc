@@ -118,10 +118,16 @@ constexpr int kMostForWaits = 4;
 constexpr int kMostLooks = 64;
 constexpr int kLooksAgain = 8;
 constexpr std::uint64_t kLooksEvery = 512;
-// The most a stream can ask for: 16 pictures for reference and reordering (H.264 keeps both in
-// one store), the current one and two more in the hardware's queue, four at the deinterlacer,
-// and three that MPP wants to see free before it goes on with that.
-constexpr int kStreamMost = 26;
+// The most an intact stream can ask for: 16 pictures for reference and reordering (H.264 keeps both
+// in one store), the current one and two more in the hardware's queue, four at the deinterlacer,
+// and three that MPP wants to see free before it goes on with that. For speed no more are added.
+constexpr int kIntactMost = 26;
+// And the most that any stream can, however damaged: each decoded picture takes one of MPP's slots,
+// 35 for H.264 and 25 for the others; the deinterlacer keeps two outputs beside them, and wants three
+// free. (MPP has it ready for every stream, so it counts for a progressive one too.) A damaged H.264
+// stream was seen to need 26. Only one that would stand still for ever gets there.
+constexpr int kMostH264 = 35 + 2 + 3;
+constexpr int kMostOthers = 25 + 2 + 3;
 constexpr auto kStuckAfter = std::chrono::seconds(2);
 // See silence(): so long without a job done, and the VPU is not only kept busy by another program.
 constexpr auto kLastWait = std::chrono::seconds(5);
@@ -1008,11 +1014,14 @@ struct VideoDecoder::Impl {
   // holds no more frames than it said it would, two more are committed, which wakes MPP up. If not
   // one is free, all that the stream says it keeps will be needed: the rest follows, see payOne().
   // A stream that needs more has them after its first pictures, and keeps them. No stream needs
-  // more than kStreamMost beside the caller's; if that is not enough either, or there is no
+  // more than streamMost(), the caller's among them; if that is not enough either, or there is no
   // memory, it is an error, not a wait without end.
   // Once the stream has ended, the frames the caller holds do not count: what is left to come is
   // little, and "nothing more" would lose it.
   // True while a picture may still come because of it.
+  int streamMost() const {
+    return (cfg.codec == VideoCodec::H264 ? kMostH264 : kMostOthers) + std::max(1, cfg.extra_buffers);
+  }
   bool growPool() {
     if (!pool_ || !pool_->external) return false;
     const bool ended = eos_asked_;  // (it may wait for room, which takes a buffer)
@@ -1033,13 +1042,14 @@ struct VideoDecoder::Impl {
     }
     const auto now = Clock::now();
     if (!starved_.since) starved_.since = now;
-    const int most = holds_more ? kMaxSlots : std::min(kStreamMost + allowed, kMaxSlots);
+    const int most = holds_more ? std::max(kMaxSlots, streamMost()) : streamMost();
     if (pool_->count >= most) {
-      if (stuck && unused <= 0 && silence(starved_) >= kLastWait) {
+      const bool none_left = unused < (interlaced_ > 0 ? 3 : 1);
+      if (stuck && none_left && silence(starved_) >= kLastWait) {
         throw Error(-1, "VideoDecoder: the stream takes all " + std::to_string(pool_->count) +
                     " frame buffers and gives no picture");
       }
-      return stuck && unused <= 0;
+      return stuck && none_left;
     }
     const auto patience = grown_ ? kStarvedAgain : unused > 0 || holds_more ? kStarvedPerhaps : kStarvedAfter;
     if (now - *starved_.since < patience) return true;
@@ -1129,8 +1139,8 @@ struct VideoDecoder::Impl {
     }
     if (++short_times_ < kShortTimes) return;
     short_times_ = 0;
-    const int most = std::min(kStreamMost + std::max(1, cfg.extra_buffers), kMaxSlots);
-    owed_ = std::min(std::max(kGrowBy, slotsWanted() - pool_->count), most - pool_->count);
+    const int most = std::min(kIntactMost + std::max(1, cfg.extra_buffers), kMaxSlots);
+    owed_ = std::max(0, std::min(std::max(kGrowBy, slotsWanted() - pool_->count), most - pool_->count));
     owed_for_speed_ = true;
   }
 
