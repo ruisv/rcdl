@@ -66,8 +66,10 @@ class JpegEncoder {
 /// with no CPU touch — the batch-inference path for a directory of images.
 class JpegDecoder {
  public:
-  /// `format` is the output pixel format (NV12 is native; others cost MPP a
-  /// conversion pass).
+  /// `format` is the output pixel format. The VPU itself writes NV12, NV21,
+  /// GRAY8 and, on an RK3588, RGB888; for YUV420P the CPU takes the chroma
+  /// apart. The others are refused with an error. A grey JPEG has neutral
+  /// chroma (128).
   explicit JpegDecoder(PixelFormat format = PixelFormat::NV12);
   ~JpegDecoder();
 

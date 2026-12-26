@@ -132,6 +132,31 @@ std::string markerName(int m) {
   return std::string("SOF marker ") + buf;
 }
 
+/// What the JPEG core leaves undone in a decoded picture, whose layout is the one the frame states.
+/// It writes no chroma for a grey JPEG: the plane still holds what was in the buffer before. And it
+/// has no planar output: `planar` takes its interleaved chroma apart, in place.
+void finishChroma(MppBuffer buf, const ImageView& v, bool grey, bool planar) {
+  const std::size_t luma = static_cast<std::size_t>(v.wstride) * static_cast<std::size_t>(v.hstride);
+  const std::size_t bytes = luma / 2;
+  RCDL_REQUIRE(luma + bytes <= mpp_buffer_get_size(buf), "JpegDecoder: the picture is larger than its buffer");
+  auto* chroma = static_cast<std::uint8_t*>(mpp_buffer_get_ptr(buf));
+  RCDL_REQUIRE(chroma != nullptr, "JpegDecoder: the picture has no CPU mapping");
+  chroma += luma;
+  mpp::check(mpp_buffer_sync_begin(buf), "mpp_buffer_sync_begin(jpeg output)");
+  if (grey) {
+    std::memset(chroma, 128, bytes);
+  } else if (planar) {
+    const std::vector<std::uint8_t> uv(chroma, chroma + bytes);
+    std::uint8_t* u = chroma;
+    std::uint8_t* w = chroma + bytes / 2;
+    for (std::size_t i = 0; i < bytes / 2; ++i) {
+      u[i] = uv[2 * i];
+      w[i] = uv[2 * i + 1];
+    }
+  }
+  mpp::check(mpp_buffer_sync_end(buf), "mpp_buffer_sync_end(jpeg output)");
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -224,14 +249,17 @@ struct JpegDecoder::Impl {
   MppApi* mpi = nullptr;
   MppBufferGroup grp = nullptr;      ///< decoded pictures
   MppBufferGroup pkt_grp = nullptr;  ///< compressed input
-  MppFrameFormat fmt = MPP_FMT_YUV420SP;
+  MppFrameFormat fmt = MPP_FMT_YUV420SP;  ///< what MPP is asked for
+  bool planar = false;  ///< ... of which finishChroma() then makes YUV420P
   bool stream_ended = false;  ///< an EOS packet has been through this context
   std::uint64_t index = 0;
   std::string last_error;
   std::mutex mu;  ///< decode() is a feed and a drain: one image at a time
 
   explicit Impl(PixelFormat format) {
-    fmt = mpp::frameFormat(format);
+    // MPP takes YUV420P and labels the frame so, but does not convert the data.
+    planar = format == PixelFormat::YUV420P;
+    fmt = mpp::frameFormat(planar ? PixelFormat::NV12 : format);
     mpp::check(mpp_create(&ctx, &mpi), "mpp_create");
     try {
       // Same rk_mpi decoder as H.264, only the coding type differs.
@@ -435,6 +463,14 @@ struct JpegDecoder::Impl {
         }
         if (view.fd < 0 || view.format == PixelFormat::Unknown) {
           return fail("the decoded picture is in a format RCDL has no name for");
+        }
+        const bool grey = info.components == 1;
+        if ((view.format == PixelFormat::NV12 || view.format == PixelFormat::NV21) && (grey || planar)) {
+          finishChroma(mpp_frame_get_buffer(got), view, grey, planar);
+          if (planar) {
+            mpp_frame_set_fmt(got, MPP_FMT_YUV420P);
+            view.format = PixelFormat::YUV420P;
+          }
         }
         out = VideoFrame::adopt(frame.release(), view,
                                 static_cast<std::uint64_t>(mpp_frame_get_pts(got)), index++);
