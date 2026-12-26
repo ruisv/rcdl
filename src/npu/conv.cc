@@ -373,6 +373,9 @@ struct Conv2d::Impl {
     // channels. An input packed on its own does not pay (measured, 16 -> 32
     // stride 2 with SiLU: the DPU's output is the bound either way).
     if (u.out_c > 16 || u.outH() % 2 != 0) return false;
+    // A map past the 11-bit widths runs in column bands, and only unpacked
+    // (columnBands): a detector's box decoding over 2100 or 8400 positions.
+    if (u.in_w > 0x7ff || u.outW() > 0x7ff) return false;
     // An image whose rows are not whole 16-byte cells starts its row tasks
     // at aligned rows only (rowTasksOf): packed, with a top padding the
     // packed tasks' first rows can all be odd.

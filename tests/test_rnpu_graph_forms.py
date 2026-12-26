@@ -1168,3 +1168,31 @@ def test_forms_the_runtime_refused(tmp_path, form):
     got, _ = _compile_run(m, tmp_path, [x], _args_of(x, tmp_path, precision))
     want = _ort(m, [x])[0]
     assert np.abs(got[0].reshape(want.shape) - want).max() < (0.05 if precision == "int8" else 0.01) * np.abs(want).max()
+
+
+@board
+@pytest.mark.parametrize("core", ["0", "3"])
+@pytest.mark.parametrize("precision", ["int8", "fp16"])
+@pytest.mark.parametrize("channels", [1, 16, 24])
+@pytest.mark.parametrize("width", [2047, 2048, 2100, 8400])
+def test_maps_wider_than_the_width_registers(tmp_path, width, channels, precision, core):
+    """The end of a detector with the box decoding in it: a softmax over 16 bins and a 1x1 convolution, 4 rows of as
+    many columns as there are positions (2100 at 320 x 320, 8400 at 640 x 640)."""
+    r = np.random.default_rng(width + channels)
+    w = np.arange(16) if channels == 1 else r.uniform(-1, 1, (channels, 16))
+    inits = [nh.from_array(np.array([1, 4, 16, width], np.int64), "s1"), nh.from_array(np.array([1, 4 * channels, width], np.int64), "s2"),
+             nh.from_array(w.astype(np.float32).reshape(channels, 16, 1, 1), "w")]
+    n = [h.make_node("Reshape", ["x", "s1"], ["a"]), h.make_node("Transpose", ["a"], ["b"], perm=[0, 2, 1, 3]),
+         h.make_node("Softmax", ["b"], ["c"], axis=1), h.make_node("Conv", ["c", "w"], ["d"]), h.make_node("Reshape", ["d", "s2"], ["y"])]
+    m = _model(n, [h.make_tensor_value_info("x", T.FLOAT, [1, 64, width])], [h.make_tensor_value_info("y", T.FLOAT, [1, 4 * channels, width])], inits)
+    x = (3 * r.standard_normal((1, 64, width))).astype(np.float32)
+    args = ["--precision", precision, "--plain-inputs", "--input-type", "f32"]
+    if precision == "int8":
+        np.save(tmp_path / "cal.npy", x)
+        (tmp_path / "cal.txt").write_text(f"{tmp_path}/cal.npy\n")
+        args += ["--calib", str(tmp_path / "cal.txt")]
+    got, _ = _compile_run(m, tmp_path, [x], args, core=core)
+    want = _ort(m, [x])[0]
+    wide = [k["in_w"] for k in mpack.loads((tmp_path / "m.rnpu").read_bytes())["nodes"] if k["op"] == "NpuConv"]
+    assert wide == [width]
+    assert np.abs(got[0].reshape(want.shape) - want).max() < (0.02 if precision == "int8" else 0.002) * np.abs(want).max()
