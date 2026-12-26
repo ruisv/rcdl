@@ -168,6 +168,10 @@ struct Conv2d::Impl {
   size_t bytesOf(size_t n) const { return n * ebits() / 8; }  // n elements
   unsigned fa() const { return 128 / ebits(); }
   unsigned wa() const { return (d.fp16 ? 16 : i4() ? 64 : 32) / (rk_half ? 2 : 1); }
+  /// The kernels come in whole units: two, or with int4 four, zeros after the
+  /// last. A 64-byte entry holds 32 int4 channels of four kernels; with two in
+  /// the last one an RK3588 got the group wrong past 32 input channels.
+  unsigned kernelUnit() const { return i4() ? 4 : 2; }
   // RK3576: a group of kernels past the 3 banks weights can have (3x3 over 1024 int8
   // channels: 288 KB). A task of half a group, one output surface, needs room for that half
   // only: every task computes one, and the weights are packed in halves.
@@ -2083,7 +2087,7 @@ struct Conv2d::Impl {
       return;
     }
     const unsigned kh = d.kernel_h, kw = d.kernel_w, IC = d.in_c;
-    const unsigned oc_count = d.depthwise ? 1 : alignUp(d.out_c, 2);
+    const unsigned oc_count = d.depthwise ? 1 : alignUp(d.out_c, kernelUnit());
     // Channels per group: 32 (64 when depthwise, int8); kernels per group wa().
     const unsigned groups = d.depthwise ? 64 / eb() : 32;
     const unsigned ic1_n = divUp(d.depthwise ? in_c_aligned : w_c, groups);
@@ -2149,7 +2153,7 @@ struct Conv2d::Impl {
               for (unsigned ic2 = 0; ic2 < ic2_n; ++ic2) {
                 const unsigned oc = oc1 * wa() + oc2;
                 const unsigned ic = ic1 * groups + ic2;
-                if (d.out_c > 2 && oc >= alignUp(d.out_c, 2) && !d.depthwise) continue;
+                if (d.out_c > 2 && oc >= oc_count && !d.depthwise) continue;
                 if (!d.depthwise && oc >= unsigned(d.out_c)) {
                   if (ic < w_c) put(0, 0);  // (the kernel that makes the count even, as wide as the others)
                 } else if (ic >= IC) {
@@ -2590,7 +2594,7 @@ struct Conv2d::Impl {
     // A group of the kernels: its own count, its weights and biases, and its
     // channels' surfaces of the output and the addend.
     const unsigned kn = t.kn ? t.kn : unsigned(d.out_c);
-    const unsigned t_kernels = t.kn ? alignUp(kn, 2) : kernels;
+    const unsigned t_kernels = t.kn ? alignUp(kn, kernelUnit()) : kernels;
     const unsigned t_oc_aligned = t.kn ? alignUp(std::max(kn, wa()), wa()) : out_c_aligned;
     const uint32_t ch_off = t.k0 / oc2() * out_plane * 16;
     const uint32_t add_addr = d.add ? addendBase() + t.output_offset + ch_off : 0;
@@ -3254,7 +3258,7 @@ Conv2d::Conv2d(const Device& dev, const Conv2dDesc& desc, const uint8_t* weights
     if (unsigned(n.out_c) <= p.wa()) p.out_c_aligned *= 2;
     p.out_c_aligned = alignUp(p.out_c_aligned, 2 * p.wa());
   }
-  p.kernels = n.depthwise ? 1 : alignUp(n.out_c, 2);
+  p.kernels = n.depthwise ? 1 : alignUp(unsigned(n.out_c), p.kernelUnit());
   if (p.rkPadRows())
     p.pkIn = std::make_unique<Buffer>(p.dev, size_t(p.user.in_h) * p.fcPitchBytes(), Buffer::kCacheable, p.core_mask);
 
