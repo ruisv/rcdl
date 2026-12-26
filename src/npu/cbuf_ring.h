@@ -83,6 +83,8 @@ inline bool groupFits(const Weights& w, unsigned kernels) { return heldBytes(w, 
 /// for ever (measured: 7x7 over 2016 channels, 8x8 over 1552, 14x14 over 512).
 /// Channels go in groups of 64, and what is missing in the last one takes room
 /// too: 7x7 over 2000 ended, with wrong values. So a task has whole groups.
+/// 0 past 1536 positions; Conv2d's constructor refuses kernels beyond 16x16
+/// before it asks (there 384 channels fit).
 inline unsigned depthwiseChannels(size_t positions, unsigned channels) {
   const unsigned group = 64, most = unsigned(kWeightBanks * kBank / (2 * positions * group)) * group;
   return std::min(channels, most);

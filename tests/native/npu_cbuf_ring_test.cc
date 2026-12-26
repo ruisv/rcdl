@@ -137,6 +137,8 @@ int main() {
   const unsigned pairs[][3] = {{49, 1984, 2000}, {49, 1984, 2016}, {64, 1536, 1552}, {196, 448, 512}, {256, 384, 400}};
   for (const auto& p : pairs)
     expect(depthwiseChannels(p[0], p[1]) == p[1] && depthwiseChannels(p[0], p[2]) < p[2], "depthwise, on both sides of 192 KB");
+  expect(depthwiseChannels(16 * 16, 8176) == 384, "the largest kernel an NPU convolution has");
+  expect(depthwiseChannels(40 * 40, 64) == 0, "no group of 64 fits: nothing to compute in one task");
   for (size_t p : {9u, 49u, 121u, 196u, 225u, 256u, 441u, 961u})
     for (unsigned c = 16; c <= 8176; c += 16) {
       const unsigned n = depthwiseChannels(p, c);
