@@ -873,7 +873,7 @@ struct Conv2d::Impl {
     share = kShareNone;
   }
 
-  /// RK3576: the weights as cbuf_ring.h counts them.
+  /// The weights as cbuf_ring.h counts them.
   cbuf::Weights ringWeights() const {
     return {size_t(d.kernel_w) * d.kernel_h, w_c, ebits(), wa(), !rk3576 ? kernelUnit() : d.fp16 ? 1u : f32out() ? 32u : 2u};
   }

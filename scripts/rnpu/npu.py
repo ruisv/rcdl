@@ -1990,15 +1990,25 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
     # two writes there must not overlap (a concat slot over a split slice
     # still read later). A concat input that would make them is copied into
     # its slot instead, by an identity convolution.
+    # So does one the CPU makes: it is brought over whole.
+    gone = set()  # concats and splits that turned out to be no views
+
+    def from_cpu():
+        ops = [op for op in P.ops if id(op) not in gone]
+        made = {op.out for op in ops if op.out} | {o for op in ops if op.kind == "split" for o in op.outs} | \
+            {d for op in ops for _, d in getattr(op, "copies", [])}
+        return {t for op in ops if op.kind in ("concat", "split") for t in getattr(op, "slot_ins", op.ins) if P.resolve(t) not in made}
+
     def writes_overlap(V, extra=()):
         spans = collections.defaultdict(list)
         written = [op.out for op in P.ops if op.kind in ("conv", "pool", "add", "up", "ln") and op.out] + list(extra)
+        written += sorted(from_cpu())
         for op in P.ops:
             if op.kind == "concat":
                 written += [d for _, d in getattr(op, "copies", [])]
-        for t in written:
+        for t in dict.fromkeys(written):
             root, off = V.find(t)
-            spans[root].append((off, off + g.shape[t][1], t))
+            spans[root].append((off, off + (g.shape[t][1] if len(g.shape[t]) >= 2 else 1), t))
         for items in spans.values():
             items.sort()
             for (a0, a1, ta), (b0, b1, tb) in zip(items, items[1:]):
@@ -2041,9 +2051,13 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
                     good = False
             if not good:
                 op.copies = []
+                gone.add(id(op))
                 _untake(P, op, taken)
                 continue
             if op.copies:
+                if fp16:  # (a slot holds its concat's unit)
+                    for _, d in op.copies:
+                        P.f16s[d] = P.q(op.out)[0]
                 rep = dict(op.copies)
                 op.slot_ins = [rep.get(t, t) for t in op.ins]
             else:
@@ -2057,6 +2071,7 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
                 offs.append(off)
                 off += tchw(P, t)[0]  # (a token tensor's channels are its last axis)
             if not all(o % atom == 0 for o in offs):
+                gone.add(id(op))
                 _untake(P, op, taken)
                 continue
             ok = True
@@ -2112,31 +2127,21 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
     # 5. A convolution writes its channels rounded up to 32: in a shared
     #    buffer that runs into the next slice. Harmless if that slice is
     #    written later (it overwrites what spilled); a concat whose slice
-    #    would be clobbered after it was written falls back to the CPU.
+    #    would be clobbered after it was written falls back to the CPU. That
+    #    counts whatever writes: an operator, a concat's copies into its slots
+    #    (made where the concat is, after its other inputs), and the CPU, whose
+    #    tensors come over when they are first needed: at any time.
     while True:
-        written = collections.defaultdict(list)
-        for op in P.ops:
-            if op.kind in ("conv", "pool", "add", "up", "ln"):
-                root, off = P.views.find(op.out)
-                c = g.shape[op.out][1] if len(g.shape[op.out]) >= 2 else 1
-                wa = 16 if fp16 else 32
-                ext = align(max(c, wa), wa) if op.kind in ("conv", "ln") else align(c, atom)
-                written[root].append((off, ext, order[id(op.anchor)], op))
-        bad = None
-        for root, items in written.items():
-            for off, ext, at, op in items:
-                for off2, _, at2, op2 in items:
-                    if op2 is not op and off < off2 < off + ext and at2 < at:
-                        bad = (op, op2)
+        bad = _written_over(P, order, from_cpu())
         if bad is None:
             break
         # Undo the concat that put the two in one buffer.
         victim = None
         for op in P.ops:
-            if op.kind == "concat" and (bad[0].out in op.slot_ins or bad[1].out in op.slot_ins):
+            if op.kind == "concat" and (bad[0] in op.slot_ins or bad[1] in op.slot_ins):
                 victim = op
         if victim is None:
-            die(f"{bad[0].out}: its 32-channel write would overwrite {bad[1].out} in their shared buffer")
+            die(f"{bad[0]}: its write in whole groups of channels would overwrite {bad[1]} in their shared buffer")
         P.ops.remove(victim)
         _untake(P, victim, taken)
         P.views = Views()
@@ -2168,6 +2173,66 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
             P.member_of[id(n)] = op
         P.by_anchor[id(op.anchor)] = op
     return P
+
+
+def _written_over(P, order, from_cpu):
+    """(tensor, other) where the later written tensor spills over the other, or None."""
+    g, atom, group = P.g, 8 if P.fp16 else 16, 16 if P.fp16 else 32
+    written = collections.defaultdict(list)
+
+    def add(t, at, group):
+        root, off = P.views.find(t)
+        c = g.shape[t][1] if len(g.shape[t]) >= 2 else 1
+        written[root].append((off, align(c, group), at, t))
+    for op in P.ops:
+        at = order[id(op.anchor)]
+        if op.kind in ("conv", "pool", "add", "up", "ln") and op.out:
+            # (a depthwise convolution writes twice as many at a time)
+            add(op.out, (at, 0), group * (2 if getattr(op, "dw", False) else 1) if op.kind in ("conv", "ln") else atom)
+        elif op.kind == "concat":
+            for k, (_, d) in enumerate(getattr(op, "copies", [])):
+                add(d, (at, 1 + k), group)
+    for t in sorted(from_cpu):
+        add(t, (-1, 0), atom)
+    bad = None
+    for items in written.values():
+        for off, ext, at, t in items:
+            for off2, _, at2, t2 in items:
+                if t2 != t and off < off2 < off + ext and at2 < at:
+                    bad = (t, t2)
+    return bad
+
+
+def clashes(model):
+    """The rule for tensors that share a buffer, checked in a finished file: of
+    any two nodes that write into one, the later owns every channel it writes,
+    rounding included, and both hold the buffer's unit where it is read as one.
+    [(what is wrong, the writer's tensor, the other tensor)]"""
+    T, out, before = model["tensors"], [], collections.defaultdict(list)
+
+    def place(t):
+        root = T[t].get("root", -1)
+        return (t, 0) if root < 0 else (root, T[t]["off"])
+    for nd in model["nodes"]:
+        if nd["op"] == "NpuToCpu" or not (nd["op"].startswith("Npu") or nd["op"] == "CpuToNpu"):
+            continue
+        for t in nd["out"]:
+            if t < 0 or T[t].get("where") != "npu":
+                continue
+            (root, off), c, f16 = place(t), T[t]["c"], T[t]["fmt"] == "f16"
+            atom = 8 if f16 else 16
+            exact = nd["op"] in ("NpuPool", "NpuAdd", "NpuUpsample", "CpuToNpu")
+            own, end = off + align(c, atom), off + align(c, atom if exact else 4 * atom if nd.get("depthwise") else 2 * atom)
+            for u, o0, o1 in before[root]:
+                if u != t and o0 < own and off < o1:
+                    out.append(("two tensors in one place", T[t]["name"], T[u]["name"]))
+                elif u != t and own <= o0 < end:
+                    out.append(("written over", T[t]["name"], T[u]["name"]))
+            before[root].append((t, off, own))
+    for t, e in enumerate(T):
+        if e.get("where") == "npu" and e["fmt"] == "f16" and e.get("root", -1) >= 0 and e["q"][0] != T[e["root"]]["q"][0]:
+            out.append(("another unit", e["name"], T[e["root"]]["name"]))
+    return out
 
 
 def _untake(P, op, taken):

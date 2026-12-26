@@ -1106,6 +1106,9 @@ def main(argv=None):
     in_specs = emit(em, g, inputs, P, args)
     model = {"inputs": in_specs, "outputs": [em.tensor(o) for o in g.outputs], "tensors": em.tensors,
              "nodes": em.nodes}
+    from . import npu
+    for what, a, b in npu.clashes(model)[:1]:
+        die(f"{a}: {what}, {b} (a fault of this compiler: please report the model)")
     with open(args.out, "wb") as f:
         f.write(mpack.dumps(model))
     ops = {}
