@@ -124,6 +124,22 @@ def test_every_width(width, sampling, fmt):
             assert np.abs(plane - full.reshape(120, 2, width // 2, 2).mean((1, 3))).max() <= 12
 
 
+def test_a_tiny_file_is_never_refused():
+    """The RK3576 refused about one in a thousand of these."""
+    decoder = rcdl.JpegDecoder()
+    options = [cv2.IMWRITE_JPEG_QUALITY, 60, cv2.IMWRITE_JPEG_OPTIMIZE, 1, cv2.IMWRITE_JPEG_RST_INTERVAL, 3]
+    data = cv2.imencode(".jpg", grey(96, 16), options)[1].tobytes()
+    assert len(data) < 400
+    dirty, first = red_and_blue(96, 16), None
+    for _ in range(6000):
+        decoder.decode(dirty).release()
+        frame = decoder.decode(data)
+        assert frame is not None, "refused"
+        first = frame.to_numpy().copy() if first is None else first
+        assert np.array_equal(frame.to_numpy(), first)
+        frame.release()
+
+
 @pytest.mark.parametrize("fmt", ["nv12", "yuv420p"])
 @pytest.mark.parametrize("how", ["VideoDecoder", "MediaReader"])
 def test_a_stream_may_change_between_grey_and_colour(how, fmt, tmp_path):

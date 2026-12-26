@@ -42,9 +42,10 @@ def core(tmp_path_factory):
     subprocess.run([cc, "-O1", "-w", "-shared", "-fPIC", "-I", inc[0], "-o", so, os.path.join(HERE, "native", "jpeg_core_stand_in.c"),
                     "-ldl"], check=True)
 
-    def run(code, *args, **env):
+    def run(code, *args, chip="rk3588", **env):
         r = subprocess.run([sys.executable, "-c", HEAD + code, *map(str, args)], capture_output=True, text=True, timeout=120,
-                           env=dict(os.environ, LD_PRELOAD=f"{so} {os.environ.get('LD_PRELOAD', '')}", **env))
+                           env=dict(os.environ, LD_PRELOAD=f"{so} {os.environ.get('LD_PRELOAD', '')}",
+                                    STAND_IN_CHIP=chip, **env))
         assert r.returncode == 0, r.stdout[-500:] + r.stderr[-2000:]
         return r.stdout
     return run
@@ -61,3 +62,16 @@ for w in (320, 321, 333, 336, 337, 352, 641, 1009):
     wrong = f.to_numpy()[:48] != 16 + (3 * x + 5 * y) % 200
     assert not wrong.any(), f"{w}: {wrong.sum()} pixels wrong, the first at {np.argwhere(wrong)[0]}"
 """, sampling)
+
+
+@pytest.mark.parametrize("chip", ["rk3588", "rk3576"])
+def test_a_whole_file_is_not_refused_for_its_end(core, chip):
+    """The RK3576's core reads on behind a file. One that is cut off is still refused."""
+    core("""
+d = rcdl.JpegDecoder()
+for n in (1, 40, 3000, 4096 - len(file(96, 16, scan=b"")), 9000):  # (the fourth fills a page)
+    assert d.decode(file(96, 16, scan=b"\\x11" * n)) is not None, n
+for cut in (b"", b"\\xff"):
+    assert d.decode(file(96, 16, end=cut)) is None, "a file without its end was taken"
+assert d.decode(file(96, 16)) is not None
+""", chip=chip)

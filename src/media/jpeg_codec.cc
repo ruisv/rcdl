@@ -3,6 +3,7 @@
 // fallback — every translation unit that uses them has to name itself first.
 #define MODULE_TAG "rcdl_jpeg"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -12,6 +13,7 @@
 #include <vector>
 
 #include "../core/rga_gate.h"
+#include "../core/soc.h"
 #include "mpp_common.h"
 #include "rcdl/core/status.h"
 #include "rcdl/media/jpeg_codec.h"
@@ -415,7 +417,12 @@ struct JpegDecoder::Impl {
     // Padded to a page: the bitstream DMA may fetch past the last byte of the
     // file, and the pool reuses one buffer for images of similar size.
     constexpr std::size_t kPktAlign = 4096;
-    const std::size_t pkt_bytes = ((size + kPktAlign - 1) / kPktAlign) * kPktAlign;
+    // The RK3576's core fetches ahead. When a file of a few hundred bytes ends, it now and then says that
+    // its input ran out although the picture is complete, and MPP takes that for an error. With some more
+    // bytes behind the end it does not. A file without its end is left alone: there the error is right.
+    const bool whole = data[size - 2] == 0xFF && data[size - 1] == 0xD9;
+    const std::size_t more = whole && detail::soc() == detail::Soc::Rk3576 ? 256 : 0;
+    const std::size_t pkt_bytes = ((size + more + kPktAlign - 1) / kPktAlign) * kPktAlign;
     mpp::check(mpp_buffer_get(pkt_grp, &pkt_buf.b, pkt_bytes), "mpp_buffer_get(jpeg input)");
     RCDL_REQUIRE(pkt_buf.b != nullptr, "JpegDecoder: MPP returned a null input buffer");
     auto* pkt_ptr = static_cast<std::uint8_t*>(mpp_buffer_get_ptr(pkt_buf.b));
@@ -425,12 +432,13 @@ struct JpegDecoder::Impl {
       pkt_ptr[info.width_at] = static_cast<std::uint8_t>(coded_width >> 8);
       pkt_ptr[info.width_at + 1] = static_cast<std::uint8_t>(coded_width & 0xFF);
     }
+    std::memset(pkt_ptr + size, 0, more);
     mpp_buffer_sync_end(pkt_buf.b);  // CPU wrote it, the VPU will DMA-read it
 
     PacketGuard pkt;
     mpp::check(mpp_packet_init_with_buffer(&pkt.p, pkt_buf.b), "mpp_packet_init_with_buffer");
     mpp_packet_set_pos(pkt.p, pkt_ptr);
-    mpp_packet_set_length(pkt.p, size);  // the buffer is padded; the file is not
+    mpp_packet_set_length(pkt.p, size + more);  // the buffer is padded; the file is not
     mpp_packet_set_pts(pkt.p, static_cast<RK_S64>(pts_us));
     // One packet is one whole file: tell the decoder there is nothing more
     // coming, so it emits the picture instead of waiting for the next image.

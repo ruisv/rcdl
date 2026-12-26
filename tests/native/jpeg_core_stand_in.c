@@ -3,9 +3,13 @@
 //
 // It does not decode: its picture is 16 + (3 x + 5 y) % 200 in luma, and grey. But it is written as the core
 // writes it: whole coded blocks, one after the other, into lines of the file's width aligned to 16.
+// STAND_IN_CHIP=rk3576: a file with nothing behind its end is an error, always. That chip does it now and then.
+// A file without its end is one on both chips.
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <rockchip/rk_mpi.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 // Python loads its modules with RTLD_LOCAL: the library is not in the global scope, only its handle finds it.
@@ -15,6 +19,16 @@ static void* real(const char* name) {
   return lib ? dlsym(lib, name) : NULL;
 }
 #define MPP(name) ((__typeof__(&name))real(#name))
+
+static int is76(void) { const char* c = getenv("STAND_IN_CHIP"); return c && !strcmp(c, "rk3576"); }
+
+// --- the chip's name, where the library looks for it
+FILE* fopen(const char* path, const char* mode) {
+  static FILE* (*real_)(const char*, const char*);
+  if (!real_) real_ = dlsym(RTLD_NEXT, "fopen");
+  if (strcmp(path, "/proc/device-tree/compatible")) return real_(path, mode);
+  return is76() ? fmemopen("rockchip,rk3576", 16, "rb") : fmemopen("rockchip,rk3588", 16, "rb");
+}
 
 static MppFrame ready;
 
@@ -47,6 +61,9 @@ static MPP_RET put_packet(MppCtx ctx, MppPacket pkt) {
   MPP(mpp_frame_set_ver_stride)(frame, rows);
   MPP(mpp_frame_set_fmt)(frame, MPP_FMT_YUV420SP);
   MPP(mpp_frame_set_pts)(frame, MPP(mpp_packet_get_pts)(pkt));
+  size_t end = n;
+  while (end >= 2 && !(d[end - 2] == 0xFF && d[end - 1] == 0xD9)) --end;
+  MPP(mpp_frame_set_errinfo)(frame, end < 2 || (is76() && end == n));
   ready = frame;
   return MPP_OK;
 }
