@@ -1649,18 +1649,20 @@ NB_MODULE(rcdl_py, m) {
           "__init__",
           [](PyMediaWriter* self, const std::string& url, const std::string& codec, int width, int height,
              double fps, nb::bytes extradata, const std::string& format,
-             const std::map<std::string, std::string>& options) {
+             const std::map<std::string, std::string>& options, int timeout_ms) {
             rcdl::VideoCodec c;
             if (!rcdl::codecFromExtension("x." + codec, &c)) throw std::invalid_argument("unknown codec: " + codec);
             const auto* e = reinterpret_cast<const std::uint8_t*>(extradata.c_str());
             rcdl::MediaWriterConfig cfg;
             cfg.format = format;
             cfg.options = options;
+            cfg.timeout_ms = timeout_ms;
             new (self) PyMediaWriter(url, c, width, height, fps, std::vector<std::uint8_t>(e, e + extradata.size()), cfg);
           },
           "url"_a, "codec"_a = "h264", "width"_a = 0, "height"_a = 0, "fps"_a = 30.0, "extradata"_a = nb::bytes(""),
-          "format"_a = "", "options"_a = std::map<std::string, std::string>(),
-          "Encoded video into a file (.mp4, .mkv, .ts, ...) or onto the network (rtsp://, rtmp://, srt://)")
+          "format"_a = "", "options"_a = std::map<std::string, std::string>(), "timeout_ms"_a = 0,
+          "Encoded video into a file (.mp4, .mkv, .ts, ...) or onto the network (rtsp://, rtmp://, srt://). "
+          "timeout_ms: how long opening, a write or close() may wait for the network before it fails; 0: without end")
       .def(
           "write",
           [](PyMediaWriter& w, nb::bytes data, std::int64_t pts_us, bool key) {

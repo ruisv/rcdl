@@ -404,7 +404,9 @@ before the first key frame are dropped; `close()` finishes the file (an MP4's
 index). Packets go in decode order, which is presentation order for
 `VideoEncoder`'s (it makes no B-frames). A key frame whose time goes back (a
 source that started over: a file looping, a camera reconnected) is put a frame
-after the last packet, and the time goes on from there.
+after the last packet, and the time goes on from there. `timeout_ms` limits how
+long opening, one `write()` or `close()` waits for the network (0: without end);
+after that it raises, and the writer is of no more use.
 
 A frame from a reader holds on to the reader (its buffer is the reader's
 decoder's): letting the reader go does not invalidate frames still held.
@@ -412,7 +414,7 @@ decoder's): letting the reader go does not invalidate frames still held.
 | | |
 |---|---|
 | `MediaReader(url, options={}, timeout_ms=10000, low_latency=True, reconnect=-1, reconnect_delay_ms=1000, loop=False, format="nv12", extra_buffers=4, pool_heap="system", immediate_out=False, fast_first_frame=None, software_fallback=True)` | iterate, `.read()`, `.read_packet()`, `.stop()`, `.info`, `.frames .packets .reconnects .last_error .dropped .uses_software` |
-| `MediaWriter(url, codec="h264", width, height, fps=30.0, extradata=b"", format="", options={})` | `.write(bytes, pts_us, key)`, `.close()`, `.packets`, a context manager |
+| `MediaWriter(url, codec="h264", width, height, fps=30.0, extradata=b"", format="", options={}, timeout_ms=0)` | `.write(bytes, pts_us, key)`, `.close()`, `.packets`, a context manager |
 | `media_io_available()` | whether this build has FFmpeg's libavformat |
 
 What may be secret in a URL is never repeated: `info["url"]` and the error

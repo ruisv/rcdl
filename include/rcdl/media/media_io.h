@@ -133,6 +133,9 @@ struct MediaWriterConfig {
   std::string format;
   /// Passed to libavformat as they are ("movflags": "+faststart", "rtsp_transport": "tcp").
   std::map<std::string, std::string> options;
+  /// How long opening, one write() or close() may wait for the network; then it throws, and the
+  /// writer is of no more use. 0: without end. Files are not concerned.
+  int timeout_ms = 0;
 };
 
 /// Encoded video into a file or onto the network: VideoEncoder's packets (or MediaReader's,
