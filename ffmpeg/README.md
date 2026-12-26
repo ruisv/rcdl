@@ -58,7 +58,8 @@ ffmpeg/build/install/bin/ffmpeg-rcdl -hide_banner -filters | grep rcdl
 
 `build.sh` fetches FFmpeg's sources (`FFMPEG_VERSION`, default `n9.1`),
 applies `rcdl.patch` (configure's `--enable-librcdl`, the filter list, the DNN
-interface), copies the sources in `rcdl/` in and builds the programs
+interface, and for the rkmpp codecs that MPP's threads take no signals),
+copies the sources in `rcdl/` in and builds the programs
 `ffmpeg-rcdl` and `ffprobe-rcdl`. FFmpeg's libraries are linked in statically,
 so the programs live beside another FFmpeg (conda's, the system's) without
 conflict. More configure options go after the script's name.

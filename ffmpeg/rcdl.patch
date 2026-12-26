@@ -56,7 +56,15 @@ diff --git a/libavcodec/rkmppdec.c b/libavcodec/rkmppdec.c
  #include <rockchip/mpp_buffer.h>
  #include <rockchip/rk_mpi.h>
  #include <time.h>
-@@ -40,10 +41,31 @@
+@@ -31,6 +32,7 @@
+ #include "decode.h"
+ #include "decode_bsf.h"
+ #include "hwconfig.h"
++#include "rkmpp_signals.h"
+ #include "libavutil/refstruct.h"
+ #include "libavutil/buffer.h"
+ #include "libavutil/common.h"
+@@ -40,10 +42,31 @@
  #include "libavutil/imgutils.h"
  #include "libavutil/log.h"
  #include "libavutil/mem.h"
@@ -89,7 +97,7 @@ diff --git a/libavcodec/rkmppdec.c b/libavcodec/rkmppdec.c
  
  typedef struct {
      MppCtx ctx;
-@@ -51,7 +73,14 @@
+@@ -51,7 +74,14 @@
      MppBufferGroup frame_group;
  
      char first_packet;
@@ -105,7 +113,7 @@ diff --git a/libavcodec/rkmppdec.c b/libavcodec/rkmppdec.c
  
      AVBufferRef *frames_ref;
      AVBufferRef *device_ref;
-@@ -64,7 +93,7 @@
+@@ -64,7 +94,7 @@
  
  typedef struct {
      MppFrame frame;
@@ -114,7 +122,25 @@ diff --git a/libavcodec/rkmppdec.c b/libavcodec/rkmppdec.c
  } RKMPPFrameContext;
  
  static MppCodingType rkmpp_get_codingtype(AVCodecContext *avctx)
-@@ -233,7 +262,8 @@
+@@ -187,7 +217,7 @@
+     }
+ 
+     // Create the MPP context
+-    ret = mpp_create(&decoder->ctx, &decoder->mpi);
++    ret = rkmpp_create_blocked(&decoder->ctx, &decoder->mpi);
+     if (ret != MPP_OK) {
+         av_log(avctx, AV_LOG_ERROR, "Failed to create MPP context (code = %d).\n", ret);
+         ret = AVERROR_UNKNOWN;
+@@ -195,7 +225,7 @@
+     }
+ 
+     // initialize mpp
+-    ret = mpp_init(decoder->ctx, MPP_CTX_DEC, codectype);
++    ret = rkmpp_init_blocked(decoder->ctx, MPP_CTX_DEC, codectype);
+     if (ret != MPP_OK) {
+         av_log(avctx, AV_LOG_ERROR, "Failed to initialize MPP context (code = %d).\n", ret);
+         ret = AVERROR_UNKNOWN;
+@@ -233,7 +263,8 @@
          goto fail;
      }
  
@@ -124,7 +150,7 @@ diff --git a/libavcodec/rkmppdec.c b/libavcodec/rkmppdec.c
      if (ret) {
          av_log(avctx, AV_LOG_ERROR, "Failed to set buffer group limit (code = %d)\n", ret);
          ret = AVERROR_UNKNOWN;
-@@ -269,9 +299,11 @@
+@@ -269,9 +300,11 @@
      // handle EOF
      if (!avpkt->size) {
          av_log(avctx, AV_LOG_DEBUG, "End of stream.\n");
@@ -138,7 +164,7 @@ diff --git a/libavcodec/rkmppdec.c b/libavcodec/rkmppdec.c
              av_log(avctx, AV_LOG_ERROR, "Failed to send EOS to decoder (code = %d)\n", ret);
          return ret;
      }
-@@ -306,6 +338,7 @@
+@@ -306,6 +339,7 @@
      RKMPPFrameContext *framecontext = opaque;
  
      mpp_frame_deinit(&framecontext->frame);
@@ -146,7 +172,7 @@ diff --git a/libavcodec/rkmppdec.c b/libavcodec/rkmppdec.c
      av_refstruct_unref(&framecontext->decoder_ref);
  
      av_free(desc);
-@@ -323,6 +356,9 @@
+@@ -323,6 +357,9 @@
      MppFrameFormat mppformat;
      uint32_t drmformat;
  
@@ -156,7 +182,7 @@ diff --git a/libavcodec/rkmppdec.c b/libavcodec/rkmppdec.c
      ret = decoder->mpi->decode_get_frame(decoder->ctx, &mppframe);
      if (ret != MPP_OK && ret != MPP_ERR_TIMEOUT) {
          av_log(avctx, AV_LOG_ERROR, "Failed to get a frame from MPP (code = %d)\n", ret);
-@@ -330,6 +366,7 @@
+@@ -330,6 +367,7 @@
      }
  
      if (mppframe) {
@@ -164,7 +190,7 @@ diff --git a/libavcodec/rkmppdec.c b/libavcodec/rkmppdec.c
          // Check whether we have a special frame or not
          if (mpp_frame_get_info_change(mppframe)) {
              AVHWFramesContext *hwframes;
-@@ -338,6 +375,7 @@
+@@ -338,6 +376,7 @@
                                          (int)mpp_frame_get_width(mppframe), (int)mpp_frame_get_height(mppframe),
                                          (int)mpp_frame_get_fmt(mppframe));
  
@@ -172,7 +198,7 @@ diff --git a/libavcodec/rkmppdec.c b/libavcodec/rkmppdec.c
              avctx->width = mpp_frame_get_width(mppframe);
              avctx->height = mpp_frame_get_height(mppframe);
  
-@@ -366,12 +404,23 @@
+@@ -366,12 +405,23 @@
              // here decoder is fully initialized, we need to feed it again with data
              ret = AVERROR(EAGAIN);
              goto fail;
@@ -200,7 +226,7 @@ diff --git a/libavcodec/rkmppdec.c b/libavcodec/rkmppdec.c
              av_log(avctx, AV_LOG_DEBUG, "Received a discard frame.\n");
              ret = AVERROR(EAGAIN);
              goto fail;
-@@ -452,6 +501,7 @@
+@@ -452,6 +502,7 @@
                  goto fail;
              }
              framecontext->decoder_ref = av_refstruct_ref(rk_context->decoder);
@@ -208,7 +234,7 @@ diff --git a/libavcodec/rkmppdec.c b/libavcodec/rkmppdec.c
  
              frame->hw_frames_ctx = av_buffer_ref(decoder->frames_ref);
              if (!frame->hw_frames_ctx) {
-@@ -464,8 +514,6 @@
+@@ -464,8 +515,6 @@
              av_log(avctx, AV_LOG_ERROR, "Failed to retrieve the frame buffer, frame is dropped (code = %d)\n", ret);
              mpp_frame_deinit(&mppframe);
          }
@@ -217,7 +243,7 @@ diff --git a/libavcodec/rkmppdec.c b/libavcodec/rkmppdec.c
      } else if (ret == MPP_ERR_TIMEOUT) {
          av_log(avctx, AV_LOG_DEBUG, "Timeout when trying to get a frame from MPP\n");
      }
-@@ -479,13 +527,79 @@
+@@ -479,13 +528,79 @@
      return ret;
  }
  
@@ -297,7 +323,7 @@ diff --git a/libavcodec/rkmppdec.c b/libavcodec/rkmppdec.c
      if (!decoder->eos_reached) {
          // we get the available slots in decoder
          ret = decoder->mpi->control(decoder->ctx, MPP_DEC_GET_STREAM_COUNT, &usedslots);
-@@ -514,18 +628,26 @@
+@@ -514,18 +629,26 @@
                  // Input queue is full, don't queue more packet.
                  freeslots = 0;
              } else {
@@ -327,7 +353,7 @@ diff --git a/libavcodec/rkmppdec.c b/libavcodec/rkmppdec.c
  
      return ret;
  }
-@@ -541,6 +663,9 @@
+@@ -541,6 +664,9 @@
      ret = decoder->mpi->reset(decoder->ctx);
      if (ret == MPP_OK) {
          decoder->first_packet = 1;
@@ -337,6 +363,34 @@ diff --git a/libavcodec/rkmppdec.c b/libavcodec/rkmppdec.c
      } else
          av_log(avctx, AV_LOG_ERROR, "Failed to reset MPI (code = %d)\n", ret);
  }
+diff --git a/libavcodec/rkmppenc.c b/libavcodec/rkmppenc.c
+index 09501f0..ff47f7f 100644
+--- a/libavcodec/rkmppenc.c
++++ b/libavcodec/rkmppenc.c
+@@ -41,6 +41,7 @@
+ #include "codec_internal.h"
+ #include "encode.h"
+ #include "hwconfig.h"
++#include "rkmpp_signals.h"
+ 
+ #define RKMPP_TIME_BASE AV_TIME_BASE_Q
+ #define RKMPP_ALIGN_SIZE 16
+@@ -203,13 +204,13 @@ static av_cold int rkmpp_init_encoder(AVCodecContext *avctx)
+         return AVERROR_EXTERNAL;
+     }
+ 
+-    ret = mpp_create(&ctx->enc, &ctx->mpi);
++    ret = rkmpp_create_blocked(&ctx->enc, &ctx->mpi);
+     if (ret != MPP_OK) {
+         av_log(avctx, AV_LOG_ERROR, "Failed to create MPP context (%d).\n", ret);
+         return AVERROR_EXTERNAL;
+     }
+ 
+-    ret = mpp_init(ctx->enc, MPP_CTX_ENC, codectype);
++    ret = rkmpp_init_blocked(ctx->enc, MPP_CTX_ENC, codectype);
+     if (ret != MPP_OK) {
+         av_log(avctx, AV_LOG_ERROR, "Failed to initialize MPP context (%d).\n", ret);
+         return AVERROR_EXTERNAL;
 diff --git a/libavfilter/Makefile b/libavfilter/Makefile
 index e00652e..ba0a307 100644
 --- a/libavfilter/Makefile
