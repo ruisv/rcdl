@@ -384,14 +384,27 @@ def _two_convs(tmp_path, k, c, size, hw, precision, w, core="0", pads=None, slop
     ("fp16", 40, 273, (3, 3), (47, 40)), ("fp16", 40, 98, (5, 5), (33, 40)), ("fp16", 80, 25, (7, 7), (32, 40)),
     ("fp16", 208, 35, (3, 3), (43, 40)), ("int8", 16, 489, (5, 5), (39, 40)), ("int8", 208, 63, (3, 5), (28, 18)),
     ("int8", 768, 256, (1, 1), (20, 20)), ("fp16", 96, 64, (4, 4), (32, 24)), ("fp16", 104, 210, (3, 3), (52, 15)),
-    ("fp16", 640, 80, (3, 3), (12, 12)), ("int8", 640, 160, (3, 3), (12, 12))])
+    ("fp16", 640, 80, (3, 3), (12, 12)), ("int8", 640, 160, (3, 3), (12, 12)), ("fp16", 48, 325, (5, 5), (90, 11)),
+    ("fp16", 48, 165, (5, 5), (90, 11)), ("fp16", 272, 205, (7, 1), (90, 8)), ("fp16", 192, 109, (3, 5), (80, 13))])
 def test_weights_that_nearly_fill_the_buffer(tmp_path, precision, k, c, size, hw, core):
     """An RK3576's weights pass through its buffer a bank of 64 KB at a time. The
     last group of kernels takes more room there than its size when it is not a
     whole one, and past the end of a bank it overwrote the group in use: wrong
-    values, differently each run. A group in more banks than there are hung."""
+    values, differently each run. A group in more banks than there are hung.
+    An RK3588 stores an even number of kernels: with all cores and an odd
+    share, those kept for the next rows took a bank more than counted."""
     w = np.random.default_rng(k * c).standard_normal((c, k, *size)) / np.sqrt(k * size[0] * size[1])
     _two_convs(tmp_path, k, c, size, hw, precision, w, core=core)
+
+
+@board
+@pytest.mark.parametrize("core", ["0", "3"])
+def test_groups_of_kernels_that_touch_a_bank_too_many_on_an_rk3588(tmp_path, core):
+    """11 banks of 32 KB, two groups of 340 KB: each fits, the second not where it lies."""
+    if pytest.importorskip("rcdl").npu_core_count() != 3:
+        pytest.skip("the RK3588's buffer")
+    w = np.random.default_rng(1552).standard_normal((66, 1552, 7, 1)) / np.sqrt(1552 * 7)
+    _two_convs(tmp_path, 1552, 66, (7, 1), (8, 8), "int8", w, core=core)
 
 
 @board

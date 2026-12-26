@@ -1,4 +1,4 @@
-"""How an RK3576 task's weights pass through the convolution buffer (src/npu/cbuf_ring.h).
+"""The weights of a task in the NPU's convolution buffer (src/npu/cbuf_ring.h), RK3588 and RK3576.
 
 Compiles and runs ``tests/native/npu_cbuf_ring_test.cc`` against the real header.
 Runs anywhere with a C++17 compiler, board or host.

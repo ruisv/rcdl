@@ -502,14 +502,17 @@ struct Conv2d::Impl {
       ++n;
     }
   }
-  /// Banks the weights of `kn` kernels take.
+  /// Banks the weights of `kn` kernels take, all of them (cbuf::heldBytes): what
+  /// is kept for the next task overwrote its own beginning where one was missing
+  /// (a 7x1 272 -> 205 in fp16 on three cores: 77 kernels fit 9 banks, the 78
+  /// that are stored did not, and every row past the first task was wrong).
   unsigned weightBanks(unsigned kn) const {
-    unsigned bytes = unsigned(bytesOf(d.kernel_w * d.kernel_h * (d.depthwise ? alignUp(in_c_aligned, 64 / eb()) : w_c)));
-    if (!d.depthwise) bytes *= kn;
+    const size_t bytes = d.depthwise ? bytesOf(d.kernel_w * d.kernel_h * alignUp(in_c_aligned, 64 / eb()))
+                                     : cbuf::heldBytes(ringWeights(), kn);
     // Mesa adds a spare bank. The vendor runtime does not (a 3x3x16x16 stem
     // gets one weight bank and eleven data banks), and every probe shape is
     // exact without it; the spare bank only costs data rows per task.
-    return std::max(1u, divUp(divUp(bytes, kCbufEntrySize), cbufEpb()));
+    return std::max(1u, divUp(divUp(unsigned(bytes), kCbufEntrySize), cbufEpb()));
   }
 
   /// Banks one group of kWeightAtomic kernels takes: the least a streamed
@@ -872,20 +875,22 @@ struct Conv2d::Impl {
 
   /// RK3576: the weights as cbuf_ring.h counts them.
   cbuf::Weights ringWeights() const {
-    return {size_t(d.kernel_w) * d.kernel_h, w_c, eb(), wa(), d.fp16 ? 1u : f32out() ? 32u : 2u};
+    return {size_t(d.kernel_w) * d.kernel_h, w_c, ebits(), wa(), !rk3576 ? kernelUnit() : d.fp16 ? 1u : f32out() ? 32u : 2u};
   }
-  /// RK3576: whether the weights pass through the buffer as a ring (an image's
+  /// Whether the weights can be more than their banks hold (an image's
   /// convolution has 3 or 4 channels and small groups).
-  bool ringed() const { return rk3576 && !d.depthwise && !(pix && !pk); }
-  /// ... then a task computes as many kernels as cbuf::taskKernels() allows, and
-  /// the ones past them get a task of their own.
+  bool ringed() const { return !d.depthwise && !(pix && !pk); }
+  /// ... then a task computes as many kernels as the rule in cbuf_ring.h allows,
+  /// and the ones past them get a task of their own.
   void cutForBuffer() {
     if (!ringed()) return;
     std::vector<Task> cut;
     for (Task t : tasks) {
       const unsigned k0 = t.k0, end = k0 + (t.kn ? t.kn : unsigned(d.out_c));
       for (unsigned k = k0; k < end;) {
-        const unsigned n = cbuf::taskKernels(ringWeights(), end - k);
+        const unsigned n = rk3576    ? cbuf::taskKernels(ringWeights(), end - k)
+                           : t.reuse ? end - k  // (kept: weightBanks() has room for them all)
+                                     : cbuf::streamedKernels(ringWeights(), end - k, kCbufEntrySize * cbufEpb(), t.weights_banks);
         if (n < end - k0) t.k0 = k, t.kn = n;
         cut.push_back(t);
         k += n;
@@ -3330,10 +3335,10 @@ Conv2d::Conv2d(const Device& dev, const Conv2dDesc& desc, const uint8_t* weights
     if (p.rk3576 && divUp(unsigned(n.out_c), 16u) % 2 != 0)
       fail("fused pool: on an RK3576 after an even number of 16-channel groups only");
   }
-  if (p.ringed() && p.needsHalfGroups()) p.rk_half = true;
+  if (p.rk3576 && p.ringed() && p.needsHalfGroups()) p.rk_half = true;
   if (p.rk_half && d.float_output)
     fail("float_output on an RK3576: at most 6144 input channels (its kernels go 32 at a time): split the layer");
-  if (p.ringed() && !cbuf::groupFits(p.ringWeights(), std::min(p.kernels, p.wa())))
+  if (p.rk3576 && p.ringed() && !cbuf::groupFits(p.ringWeights(), std::min(p.kernels, p.wa())))
     fail("RK3576: the weights of " + std::to_string(std::min(p.kernels, p.wa())) + " kernels need more than the 192 KB of convolution buffer there are: split the layer by its input channels into two and add their outputs");
   p.splitTasks();
   p.cutForBuffer();
