@@ -232,7 +232,15 @@ inline float32x4_t vgeluq(float32x4_t x) {
   for (int i = 0; i < 4; ++i) v[i] = gelu_f(v[i]);
   return vld1q_f32(v);
 }
-inline float32x4_t vmlpact(float32x4_t x, bool gelu) { return gelu ? vgeluq(x) : vsiluq(x); }
+/// f(act) with act the MLP's activation, chosen outside f's loop: a choice inside it, with erff's call on
+/// one side, costs every silu model register spills and reloads for each four values.
+template <typename F>
+inline void withMlpAct(bool gelu, F&& f) {
+  if (gelu)
+    f([](float32x4_t x) { return vgeluq(x); });
+  else
+    f([](float32x4_t x) { return vsiluq(x); });
+}
 inline float32x4_t vsigmoidq(float32x4_t x) {
   return vdivq_f32(vdupq_n_f32(1.f), vaddq_f32(vdupq_n_f32(1.f), vexpq(vnegq_f32(x))));
 }
@@ -3366,21 +3374,25 @@ struct Model::Impl {
             if (w8) {
               const float* acc = P.gu->as<const float>();
               const float xs = P.xs[size_t(t)];
-              for (int i = 0; i < I; i += 4) {
-                const float32x4_t gv = vmulq_f32(vmulq_n_f32(vld1q_f32(acc + (size_t(i / 4) * P.M + t) * 4), xs),
-                                                 vld1q_f32(L.gate_up.ws + i));
-                const float32x4_t uv = vmulq_f32(vmulq_n_f32(vld1q_f32(acc + (size_t((I + i) / 4) * P.M + t) * 4), xs),
-                                                 vld1q_f32(L.gate_up.ws + I + i));
-                vst1q_f32(o + i, vmulq_f32(vmlpact(gv, gelu), uv));
-              }
+              withMlpAct(gelu, [&](auto act) {
+                for (int i = 0; i < I; i += 4) {
+                  const float32x4_t gv = vmulq_f32(vmulq_n_f32(vld1q_f32(acc + (size_t(i / 4) * P.M + t) * 4), xs),
+                                                   vld1q_f32(L.gate_up.ws + i));
+                  const float32x4_t uv = vmulq_f32(vmulq_n_f32(vld1q_f32(acc + (size_t((I + i) / 4) * P.M + t) * 4), xs),
+                                                   vld1q_f32(L.gate_up.ws + I + i));
+                  vst1q_f32(o + i, vmulq_f32(act(gv), uv));
+                }
+              });
             } else {
               const half* acc = P.gu->as<const half>();
-              for (int i = 0; i < I; i += 8) {
-                const float16x8_t gh = vld1q_f16(acc + (size_t(i / 8) * P.M + t) * 8);
-                const float16x8_t uh = vld1q_f16(acc + (size_t((I + i) / 8) * P.M + t) * 8);
-                vst1q_f32(o + i, vmulq_f32(vmlpact(vcvt_f32_f16(vget_low_f16(gh)), gelu), vcvt_f32_f16(vget_low_f16(uh))));
-                vst1q_f32(o + i + 4, vmulq_f32(vmlpact(vcvt_high_f32_f16(gh), gelu), vcvt_high_f32_f16(uh)));
-              }
+              withMlpAct(gelu, [&](auto act) {
+                for (int i = 0; i < I; i += 8) {
+                  const float16x8_t gh = vld1q_f16(acc + (size_t(i / 8) * P.M + t) * 8);
+                  const float16x8_t uh = vld1q_f16(acc + (size_t((I + i) / 8) * P.M + t) * 8);
+                  vst1q_f32(o + i, vmulq_f32(act(vcvt_f32_f16(vget_low_f16(gh))), vcvt_f32_f16(vget_low_f16(uh))));
+                  vst1q_f32(o + i + 4, vmulq_f32(act(vcvt_high_f32_f16(gh)), vcvt_high_f32_f16(uh)));
+                }
+              });
             }
             if (rotated) rotateDown(o, tmp_down.data() + size_t(w) * I);
           }
@@ -3398,7 +3410,9 @@ struct Model::Impl {
         for (int t = t0; t < t1; ++t) {
           const float* g = &gu[size_t(t) * 2 * I];
           float* o = &mid[size_t(t) * I];
-          for (int i = 0; i < I; i += 4) vst1q_f32(o + i, vmulq_f32(vmlpact(vld1q_f32(g + i), gelu), vld1q_f32(g + I + i)));
+          withMlpAct(gelu, [&](auto act) {
+            for (int i = 0; i < I; i += 4) vst1q_f32(o + i, vmulq_f32(act(vld1q_f32(g + i)), vld1q_f32(g + I + i)));
+          });
           if (rotated) rotateDown(o, tmp_down.data() + size_t(w) * I);
         }
       });
