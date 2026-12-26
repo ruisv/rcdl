@@ -260,10 +260,10 @@ struct JpegDecoder::Impl {
     // MPP takes YUV420P and labels the frame so, but does not convert the data.
     planar = format == PixelFormat::YUV420P;
     fmt = mpp::frameFormat(planar ? PixelFormat::NV12 : format);
-    mpp::check(mpp_create(&ctx, &mpi), "mpp_create");
+    mpp::check(mpp::createContext(&ctx, &mpi), "mpp_create");
     try {
       // Same rk_mpi decoder as H.264, only the coding type differs.
-      mpp::checkInit(mpp_init(ctx, MPP_CTX_DEC, MPP_VIDEO_CodingMJPEG), "mpp_init(jpeg decoder)");
+      mpp::checkInit(mpp::initContext(ctx, MPP_CTX_DEC, MPP_VIDEO_CodingMJPEG), "mpp_init(jpeg decoder)");
 
       // One packet is one whole file, so MPP's frame splitter must stay off.
       // This goes through MppDecCfg (read-modify-write) rather than the legacy

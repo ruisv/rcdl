@@ -393,7 +393,7 @@ struct VideoDecoder::Impl {
     if (lacks || mpp_check_support_format(MPP_CTX_DEC, coding) != MPP_OK) {
       throw Error(-1, std::string("VideoDecoder: ") + chipName() + "'s VPU does not decode " + codecName(cfg.codec));
     }
-    mpp::check(mpp_create(&ctx, &mpi), "mpp_create");
+    mpp::check(mpp::createContext(&ctx, &mpi), "mpp_create");
     // From here on the context exists; a throw would leak it (a constructor
     // that throws never runs ~Impl), so everything else goes through a catch.
     try {
@@ -406,7 +406,7 @@ struct VideoDecoder::Impl {
       mpp::check(mpi->control(ctx, MPP_DEC_SET_PARSER_SPLIT_MODE, &split),
                  "MPP_DEC_SET_PARSER_SPLIT_MODE");
 
-      mpp::checkInit(mpp_init(ctx, MPP_CTX_DEC, coding), "mpp_init");
+      mpp::checkInit(mpp::initContext(ctx, MPP_CTX_DEC, coding), "mpp_init");
 
       // Newer MPP prefers the MppDecCfg object over the legacy per-command
       // controls and treats it as authoritative, so restate split_parse there.
