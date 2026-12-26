@@ -61,29 +61,6 @@ class Model {
   const float* outputData(int i) const;
   std::vector<float> output(int i) const;
 
-  /// Internal. The model's inputs and outputs in the NPU's own layout, without the
-  /// conversions run() makes otherwise: with setRawIO(true, true), rawInput() is the tensor
-  /// to fill before every run(), rawOutput() the one to read after it (fp16
-  /// [C/8][H][W][8]; int8 [C/16][H][W][16], the value is stored * scale), and
-  /// inputPointer() / outputData() of these hold nothing. Throws for a model with an input
-  /// or output that a CPU step uses too, or that is converted in parts.
-  void setRawIO(bool rawIn, bool rawOut);
-  struct RawOutput {
-    const void* data = nullptr;
-    int C = 0, H = 0, W = 0;
-    bool f16 = true;
-    float scale = 1.f;
-  };
-  bool rawOutput(int i, RawOutput* out) const;
-
-  struct RawInput {
-    void* data = nullptr;
-    int C = 0, H = 0, W = 0;
-    bool f16 = true;
-    float scale = 1.f;
-  };
-  bool rawInput(int i, RawInput* out) const;
-
   /// Wall time of the last run, and the NPU submissions' share of it, us.
   double lastRunUs() const;
   double lastNpuUs() const;
