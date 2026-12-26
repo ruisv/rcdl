@@ -406,7 +406,7 @@ struct VideoDecoder::Impl {
       mpp::check(mpi->control(ctx, MPP_DEC_SET_PARSER_SPLIT_MODE, &split),
                  "MPP_DEC_SET_PARSER_SPLIT_MODE");
 
-      mpp::check(mpp_init(ctx, MPP_CTX_DEC, coding), "mpp_init");
+      mpp::checkInit(mpp_init(ctx, MPP_CTX_DEC, coding), "mpp_init");
 
       // Newer MPP prefers the MppDecCfg object over the legacy per-command
       // controls and treats it as authoritative, so restate split_parse there.

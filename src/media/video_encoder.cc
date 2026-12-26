@@ -212,7 +212,7 @@ struct VideoEncoder::Impl {
     // ~Impl — so every failure below must tear it down by hand or it leaks one
     // VPU context per attempt.
     try {
-      mpp::check(mpp_init(ctx, MPP_CTX_ENC, coding), "mpp_init(encoder)");
+      mpp::checkInit(mpp_init(ctx, MPP_CTX_ENC, coding), "mpp_init(encoder)");
       mpp::check(mpp_enc_cfg_init(&enc_cfg), "mpp_enc_cfg_init");
       configure();
       captureExtraData(coding);

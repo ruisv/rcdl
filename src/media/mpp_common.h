@@ -20,6 +20,9 @@ namespace mpp {
 
 /// Throw rcdl::Error unless `ret == MPP_OK`, naming the call and the MPP code.
 void check(MPP_RET ret, const char* what);
+/// The same for mpp_init(), which says no more than MPP_NOK when the VPU's device node is missing or
+/// may not be used: this says it.
+void checkInit(MPP_RET ret, const char* what);
 /// Human-readable MPP_RET name ("MPP_ERR_NULL_PTR", ...), or the number.
 const char* retName(MPP_RET ret) noexcept;
 

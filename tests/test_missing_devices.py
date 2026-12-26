@@ -127,3 +127,22 @@ def test_without_rga(deny, errno, first):
 def test_without_another_device(deny, model_path, path, what, errno):
     stream = os.path.join(os.environ.get("RCDL_STREAMS", "streams"), _STREAM)
     deny(path, errno, _ANY, what, model_path, stream if os.path.exists(stream) else "")
+
+
+_SAYS = """
+import sys, rcdl
+make, *words = sys.argv[1:]
+try: {"decoder": lambda: rcdl.VideoDecoder("h264"), "encoder": lambda: rcdl.VideoEncoder(256, 256),
+      "jpeg": lambda: rcdl.JpegDecoder()}[make]()
+except RuntimeError as e: text = str(e)
+else: raise SystemExit("no error")
+if "built without MPP" not in text:  # (a build that has no codec)
+    for w in words: assert w in text, (w, text)
+print("RIGHT", text)
+"""
+
+
+@pytest.mark.parametrize("make", ["decoder", "encoder", "jpeg"])
+def test_the_error_names_the_vpu_and_the_permission(deny, make):
+    deny("/dev/mpp", 13, _SAYS, make, "no permission", "/dev/mpp_service", "video")
+    deny("/dev/mpp", 2, _SAYS, make, "there is no /dev/mpp_service")

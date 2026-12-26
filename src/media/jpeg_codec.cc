@@ -263,7 +263,7 @@ struct JpegDecoder::Impl {
     mpp::check(mpp_create(&ctx, &mpi), "mpp_create");
     try {
       // Same rk_mpi decoder as H.264, only the coding type differs.
-      mpp::check(mpp_init(ctx, MPP_CTX_DEC, MPP_VIDEO_CodingMJPEG), "mpp_init(jpeg decoder)");
+      mpp::checkInit(mpp_init(ctx, MPP_CTX_DEC, MPP_VIDEO_CodingMJPEG), "mpp_init(jpeg decoder)");
 
       // One packet is one whole file, so MPP's frame splitter must stay off.
       // This goes through MppDecCfg (read-modify-write) rather than the legacy
