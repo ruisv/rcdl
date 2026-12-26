@@ -4,6 +4,7 @@
 #include "../core/soc.h"
 
 #include <fcntl.h>
+#include <strings.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -12,6 +13,7 @@
 #include <atomic>
 #include <cerrno>
 #include <cstring>
+#include <fstream>
 #include <mutex>
 #include <sstream>
 #include <utility>
@@ -94,6 +96,18 @@ void fieldOverflow(const char* field, uint32_t value) {
 
 // ---------------------------------------------------------------- Device ----
 
+namespace {
+
+/// Does /dev/dri/`node` belong to the NPU, as far as sysfs says? For a node that may not be opened.
+bool isNpuNode(const std::string& node) {
+  std::ifstream f("/sys/class/drm/" + node.substr(node.rfind('/') + 1) + "/device/uevent");
+  for (std::string line; std::getline(f, line);)
+    if (::strcasecmp(line.c_str(), "DRIVER=rknpu") == 0) return true;
+  return false;
+}
+
+}  // namespace
+
 Device Device::open(const std::string& path, int domain) {
   if (domain < 0 || domain > 15) throw Error(-1, "RCDL npu: an address space is 0..15");
   // The register maps are the RK3588's and the RK3576's. On another chip every job
@@ -109,12 +123,20 @@ Device Device::open(const std::string& path, int domain) {
     for (int i = 128; i < 192; ++i) candidates.push_back("/dev/dri/renderD" + std::to_string(i));
     for (int i = 0; i < 16; ++i) candidates.push_back("/dev/dri/card" + std::to_string(i));
   }
-  std::string denied;
+  std::string denied;  // the NPU's node, or, when no sysfs says which that is, the first one refused
+  bool denied_npu = false;
+  int denied_errno = 0;
   for (const auto& p : candidates) {
     const int fd = ::open(p.c_str(), O_RDWR | O_CLOEXEC);
     if (fd < 0) {
+      const int e = errno;
+      if ((e == EACCES || e == EPERM) && !denied_npu) {
+        denied_npu = isNpuNode(p);
+        if (denied_npu || denied.empty()) denied = p, denied_errno = e;
+      }
+      errno = e;
+      if (!path.empty() && !denied.empty()) break;
       if (!path.empty()) sysFail("open " + p);
-      if ((errno == EACCES || errno == EPERM) && denied.empty()) denied = p;
       continue;
     }
     if (drmDriverName(fd) != "rknpu") {
@@ -138,8 +160,11 @@ Device Device::open(const std::string& path, int domain) {
     return d;
   }
   if (!denied.empty())
-    throw Error(-1, "RCDL npu: no permission to open " + denied + ": add the user to the groups render and video "
-                    "(sudo usermod -aG render,video $USER, then log in again)");
+    throw Error(-denied_errno,
+                "RCDL npu: no permission to open " + denied + (denied_npu || !path.empty() ? ", the NPU" : "") + " (" +
+                    std::strerror(denied_errno) +
+                    "). The user must be in the group that owns it, `render` or `video` on most systems; a container "
+                    "needs the device passed to it");
   throw Error(-1,
               "RCDL npu: no rknpu DRM node found under /dev/dri "
               "(is the rknpu kernel module loaded?)");

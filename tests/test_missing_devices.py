@@ -127,3 +127,28 @@ def test_without_rga(deny, errno, first):
 def test_without_another_device(deny, model_path, path, what, errno):
     stream = os.path.join(os.environ.get("RCDL_STREAMS", "streams"), _STREAM)
     deny(path, errno, _ANY, what, model_path, stream if os.path.exists(stream) else "")
+
+
+_SAYS = """
+import sys, rcdl
+make, *words = sys.argv[1:]
+try: {"decoder": lambda: rcdl.VideoDecoder("h264"), "encoder": lambda: rcdl.VideoEncoder(256, 256),
+      "jpeg": lambda: rcdl.JpegDecoder()}.get(make, lambda: rcdl.Engine(make))()
+except rcdl.Error as e: text = str(e)
+else: raise SystemExit("no error")
+if "built without MPP" not in text and "RK3576 only" not in text:  # (a build or a chip that has none of it)
+    for w in words: assert w in text, (w, text)
+print("RIGHT", text)
+"""
+
+
+def test_the_error_names_the_npu_and_the_permission(deny, tmp_path):
+    model = tmp_path / "m.rnpu"
+    model.write_bytes(b"x")
+    deny("/dev/dri", 13, _SAYS, str(model), "no permission", "/dev/dri/", "render")
+    deny("/dev/dri", 2, _SAYS, str(model), "kernel module")
+
+
+@pytest.mark.parametrize("name", ["none.rnpu", "none.rknn"])
+def test_a_missing_model_is_reported_before_a_missing_device(deny, name):
+    deny("/dev/dri", 2, _SAYS, "/nonexistent/" + name, "cannot open model", "/nonexistent/" + name)

@@ -2,6 +2,7 @@
 #include "rknn_session.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <cstring>
 #include <fstream>
 #include <iterator>
@@ -247,6 +248,8 @@ Engine::Engine(const std::string& path, const Options& opts) : path_(resolveMode
   core_ = opts.core;
   float_inputs_ = opts.float_inputs;
   if (endsWith(path_, ".rnpu")) {
+    // Before the device: on a machine without one, a wrong path is still a wrong path.
+    if (::access(path_.c_str(), R_OK) != 0) throw Error(-1, "RCDL: cannot open model " + path_ + ": " + std::strerror(errno));
     initOpen(path_);
     return;
   }
