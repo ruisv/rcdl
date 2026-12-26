@@ -42,7 +42,7 @@ import sys
 
 import numpy as np
 
-from . import ir, lower, mpack, verify
+from . import ir, lower, mpack, verify, version
 from .ir import die
 
 
@@ -1133,7 +1133,7 @@ def main(argv=None, apart=()):
     em = lower.Emitter(g)
     in_specs = emit(em, g, inputs, P, args)
     model = {"inputs": in_specs, "outputs": [em.tensor(o) for o in g.outputs], "tensors": em.tensors,
-             "nodes": em.nodes}
+             "nodes": em.nodes, "compiler": version()}
     # The finished file is checked as well. What the plan missed is planned
     # again, without the concats of that buffer, before any check gives up.
     from . import npu
@@ -1150,6 +1150,8 @@ def main(argv=None, apart=()):
     if own:
         return main(argv, set(apart) | own)
     verify.verify(model)
+    if os.environ.get("RNPU_STRICT") == "1" and mpack.unknown(model):
+        ir.die(f"names without a rule for older runtimes, see mpack.py: {', '.join(mpack.unknown(model))}")
     for m in verify.limits(model):
         print("rnpu: warning: the runtime will refuse this file: " + m)
     for what, a, b in shared:

@@ -998,3 +998,6 @@ PYTHONPATH=scripts python -m rnpu PP-DocLayout_plus-L.onnx pp_doclayout_plus_l_8
 静态的，NPU 节点带有它们的整数或 fp16 权重及量化参数，CPU 节点保留 ONNX 算子名和已解析
 的属性。在 Python 中，`rnpu.mpack.loads(open(path, "rb").read())` 返回这棵树，便于查看。
 文件格式，以及运行时如何加载和调度它，见 [NPU_RUNTIME.zh.md](NPU_RUNTIME.zh.md)。
+
+文件里的 `compiler` 是生成它的 RCDL 版本。新编译器的文件如果会让旧版 RCDL 算错，
+就会用更高的格式版本号，旧版会拒绝加载并说明原因。

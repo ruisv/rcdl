@@ -512,7 +512,7 @@ CPU 内核（`src/npu/cpu_ops.cc`、`src/npu/cpu_index.cc`）都是 float32 的�
 
 运行时读取格式 3 和格式 4。格式 4 就是格式 3 加上对重复数据块的引用。格式 2 是只有 `Network`
 读取的旧布局。其他任何格式号都会失败，报
-`.rnpu format N (this runtime reads formats 3 and 4)`。
+`.rnpu format N, ... (this version reads formats 3 and 4)`。
 
 ### 带标签的值
 
@@ -1135,7 +1135,7 @@ python3 -c "import numpy as np; r = np.load('model.npz'); np.save('in0.npy', r['
 | `no rknpu DRM node found under /dev/dri (is the rknpu kernel module loaded?)` | 打不开任何 rknpu 驱动的节点：驱动没有加载、内核是主线内核（`rocket`），或者用户无权打开节点（扫描时会跳过打不开的节点）。见[系统要求](#系统要求)。 |
 | `open /dev/dri/renderDN: Permission denied` | 显式给出的路径用户无权打开 |
 | `/dev/dri/cardN is not an rknpu DRM node` | 显式给出的路径属于别的驱动 |
-| `X is not an .rnpu file`、`.rnpu format N (this runtime reads formats 3 and 4)` | 不是这个运行时能读的文件。格式 2 来自 `scripts/npu_compile.py`，由 `Network` 读取；请用 `scripts/rnpu` 重新编译。 |
+| `X is not an .rnpu file`、`.rnpu format N, ... (this version reads formats 3 and 4)` | 不是这个运行时能读的文件。格式 2 来自 `scripts/npu_compile.py`，由 `Network` 读取；请用 `scripts/rnpu` 重新编译。 |
 | `truncated model file`、`corrupt model file (...)`、`missing field 'NAME'` | 文件损坏，或者文件和运行时来自不同版本 |
 | `RCDL npu cpu: operator X is not supported` | 这个运行时没有该 CPU 节点的内核 |
 | `NpuConv -> T: ... does not fit the convolution buffer`、`value V does not fit register field F` | 按编译结果，这个层硬件无法承接，在加载时发现 |

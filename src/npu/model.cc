@@ -1189,7 +1189,8 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
   if (bytes.size() < 8 || std::memcmp(bytes.data(), "RNPU", 4) != 0) fail(path + " is not an .rnpu file");
   uint32_t ver;
   std::memcpy(&ver, bytes.data() + 4, 4);
-  if (ver != 3 && ver != 4) fail(path + ": .rnpu format " + std::to_string(ver) + " (this runtime reads formats 3 and 4)");
+  if (ver > 4) fail(path + ": .rnpu format " + std::to_string(ver) + ", made by a newer compiler: update RCDL (this version reads formats 3 and 4)");
+  if (ver < 3) fail(path + ": .rnpu format " + std::to_string(ver) + ": compile the model with scripts/rnpu (this version reads formats 3 and 4; 2 is Network's)");
   const mpack::Value file = mpack::Parser(bytes.data() + 8, bytes.size() - 8, ver == 4).parse();
   const mpack::Value& F = file;
   if (F.has("chips")) {  // (what the file was compiled for; without a list, these two)

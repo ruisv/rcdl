@@ -637,7 +637,7 @@ in the same Python module.
 The runtime reads formats 3 and 4. Format 4 is format 3 plus references to
 repeated blobs. Format 2 is the older layout read only by `Network`. Any
 other number fails with
-`.rnpu format N (this runtime reads formats 3 and 4)`.
+`.rnpu format N, ... (this version reads formats 3 and 4)`.
 
 ### Tagged values
 
@@ -1313,7 +1313,7 @@ python3 -c "import numpy as np; r = np.load('model.npz'); np.save('in0.npy', r['
 | `no rknpu DRM node found under /dev/dri (is the rknpu kernel module loaded?)` | No node of the rknpu driver could be opened: the driver is not loaded, the kernel is mainline (`rocket`), or the user may not open the node (the scan skips nodes it cannot open). See [Requirements](#requirements). |
 | `open /dev/dri/renderDN: Permission denied` | An explicit path that the user may not open |
 | `/dev/dri/cardN is not an rknpu DRM node` | An explicit path that belongs to another driver |
-| `X is not an .rnpu file`, `.rnpu format N (this runtime reads formats 3 and 4)` | Not a file this runtime reads. Format 2 comes from `scripts/npu_compile.py` and is read by `Network`; recompile with `scripts/rnpu`. |
+| `X is not an .rnpu file`, `.rnpu format N, ... (this version reads formats 3 and 4)` | Not a file this runtime reads. Format 2 comes from `scripts/npu_compile.py` and is read by `Network`; recompile with `scripts/rnpu`. |
 | `truncated model file`, `corrupt model file (...)`, `missing field 'NAME'` | A damaged file, or a file and a runtime from different versions |
 | `RCDL npu cpu: operator X is not supported` | A CPU node this runtime has no kernel for |
 | `NpuConv -> T: ... does not fit the convolution buffer`, `value V does not fit register field F` | A layer the hardware cannot take as compiled, found at load time |

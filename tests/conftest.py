@@ -15,6 +15,9 @@ import signal
 import pytest
 
 
+os.environ.setdefault("RNPU_STRICT", "1")  # the compiler stops at names its format rule does not cover (mpack.py)
+
+
 def pytest_addoption(parser):
     parser.addoption("--model", default=os.environ.get("RCDL_TEST_MODEL", ""),
                      help="path to an .rknn used by the board tests")
