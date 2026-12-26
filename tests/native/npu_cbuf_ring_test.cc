@@ -132,6 +132,16 @@ int main() {
             uncut += groupFits(w, std::min(unsigned(kernels), w.group)) && faults(w, unsigned(kernels), 3) != kNone;
           }
       }
+  // An RK3576's int8 depthwise convolutions: the last sizes that run in one
+  // task, and those past them that never ended (2000: ended, wrong values).
+  const unsigned pairs[][3] = {{49, 1984, 2000}, {49, 1984, 2016}, {64, 1536, 1552}, {196, 448, 512}, {256, 384, 400}};
+  for (const auto& p : pairs)
+    expect(depthwiseChannels(p[0], p[1]) == p[1] && depthwiseChannels(p[0], p[2]) < p[2], "depthwise, on both sides of 192 KB");
+  for (size_t p : {9u, 49u, 121u, 196u, 225u, 256u, 441u, 961u})
+    for (unsigned c = 16; c <= 8176; c += 16) {
+      const unsigned n = depthwiseChannels(p, c);
+      expect(n > 0 && 2 * p * ((n + 63) / 64 * 64) <= kWeightBanks * kBank && (n == c || n % 64 == 0), "a depthwise task's channels");
+    }
   // ... and at random.
   std::mt19937 rng(20);
   for (int i = 0; i < 30000; ++i) {

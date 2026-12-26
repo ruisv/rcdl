@@ -886,8 +886,19 @@ struct Conv2d::Impl {
   /// ... then a task computes as many kernels as the rule in cbuf_ring.h allows,
   /// and the ones past them get a task of their own.
   void cutForBuffer() {
-    if (!ringed()) return;
     std::vector<Task> cut;
+    if (rk3576 && d.depthwise && !d.fp16) {
+      const unsigned C = in_c_aligned, n = cbuf::depthwiseChannels(size_t(d.kernel_w) * d.kernel_h, C);
+      if (n == C) return;
+      for (Task t : tasks)
+        for (t.k0 = 0; t.k0 < unsigned(d.out_c); t.k0 += n) {
+          t.kn = std::min(unsigned(d.out_c) - t.k0, n);
+          cut.push_back(t);
+        }
+      tasks = std::move(cut);
+      return;
+    }
+    if (!ringed()) return;
     for (Task t : tasks) {
       const unsigned k0 = t.k0, end = k0 + (t.kn ? t.kn : unsigned(d.out_c));
       for (unsigned k = k0; k < end;) {
@@ -1738,7 +1749,8 @@ struct Conv2d::Impl {
     const unsigned inw = d.in_w, inh = d.in_h, ow = d.outW(), oh = d.outH();
     const unsigned IC = d.in_c, OC = d.out_c, kh = d.kernel_h, kw = d.kernel_w;
     const unsigned sx = d.stride, sy = d.strideH();
-    const unsigned ic_pad = alignUp(std::max(IC, 16u), 16u);
+    // (a depthwise task of some of the channels reads only those)
+    const unsigned ic_pad = alignUp(std::max(dw && t.kn ? t.kn : IC, 16u), 16u);
     // A channel-chunk task computes t.kn output channels starting at t.k0
     // (multiples of 32, the 32-channel group atom of the weight packing).
     // (float_output: whole groups of 32, or the task never ends: measured, 7800 channels)
@@ -1802,8 +1814,10 @@ struct Conv2d::Impl {
     }
     const size_t fc_pitch = fc ? size_t(fc_row_units) * 16u : 0;
     const uint32_t feature_addr =
-        uint32_t(inputBase() + (fc ? size_t(t.top_slice) * fc_pitch + size_t(t.x0) * pbpp() : t.input_offset));
-    const size_t w_off = t.k0
+        uint32_t(inputBase() + (fc ? size_t(t.top_slice) * fc_pitch + size_t(t.x0) * pbpp() : t.input_offset) +
+                 (dw ? size_t(t.k0) * inw * full_inh : 0));
+    const size_t w_off = dw ? size_t(t.k0) * kh * kw * 2  // (each beside its zero point)
+                         : t.k0
                              ? (kh == 1 && kw == 1
                                     ? size_t(t.k0) * alignUp(std::max(IC, 16u), 16u)
                                     : size_t(t.k0) * ic_pad * kh * kw)
@@ -1819,7 +1833,7 @@ struct Conv2d::Impl {
     const unsigned total_tables = sets * set_stride;
     const unsigned dw_fp16_bytes = dw ? alignUp(OC * 2, 64u) : 0;
     const uint32_t task_bias_addr =
-        bias_addr + uint32_t(t.set) * set_stride + uint32_t((!dw ? t.k0 / 8u * 64u : 0u));
+        bias_addr + uint32_t(t.set) * set_stride + t.k0 / 8u * (dw ? 48u : 64u);
     const bool lut = lutFn() != 0;
     const uint32_t sptr = lut ? 0x00000030u : 0x0000000eu;
 

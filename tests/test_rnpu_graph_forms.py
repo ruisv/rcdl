@@ -1196,3 +1196,50 @@ def test_maps_wider_than_the_width_registers(tmp_path, width, channels, precisio
     wide = [k["in_w"] for k in mpack.loads((tmp_path / "m.rnpu").read_bytes())["nodes"] if k["op"] == "NpuConv"]
     assert wide == [width]
     assert np.abs(got[0].reshape(want.shape) - want).max() < (0.02 if precision == "int8" else 0.002) * np.abs(want).max()
+
+
+def _depthwise(channels, k, size, stride=1, pad=0, act="", tail=True):
+    """A depthwise convolution (with `act` behind it) and, if asked, a 1x1 one after it."""
+    r = np.random.default_rng(channels * k + stride)
+    w = r.uniform(-1, 1, (channels, 1, k, k)).astype(np.float32) * 2 / k
+    b = r.uniform(-1, 1, channels).astype(np.float32)
+    inits = [nh.from_array(w, "w"), nh.from_array(b, "b")]
+    n = [h.make_node("Conv", ["x", "w", "b"], ["d"], group=channels, strides=[stride] * 2, pads=[pad] * 4)]
+    if act == "PRelu":
+        inits.append(nh.from_array(r.uniform(0.1, 0.4, (channels, 1, 1)).astype(np.float32), "s"))
+        n.append(h.make_node("PRelu", ["d", "s"], ["e"]))
+    elif act == "SiLU":
+        n += [h.make_node("Sigmoid", ["d"], ["g"]), h.make_node("Mul", ["d", "g"], ["e"])]
+    elif act:
+        n.append(h.make_node(act, ["d"], ["e"]))
+    out, oc, last = (n[-1].output[0], channels, (size + 2 * pad - k) // stride + 1)
+    if tail:
+        inits.append(nh.from_array((r.standard_normal((28, channels, 1, 1)) / channels ** 0.5).astype(np.float32), "p"))
+        n.append(h.make_node("Conv", [out, "p"], ["y"]))
+        out, oc = "y", 28
+    m = _model(n, [h.make_tensor_value_info("x", T.FLOAT, [1, channels, size, size])],
+               [h.make_tensor_value_info(out, T.FLOAT, [1, oc, last, last])], inits)
+    return m, r.uniform(-1, 1, (1, channels, size, size)).astype(np.float32)
+
+
+@board
+@pytest.mark.parametrize("core", ["0", "3"])
+@pytest.mark.parametrize("precision", ["int8", "fp16"])
+@pytest.mark.parametrize("shape", [  # channels, kernel, size, stride, padding, activation, a 1x1 behind it
+    (496, 14, 14, 1, 0, "", False), (512, 14, 14, 1, 0, "", False), (672, 14, 14, 1, 0, "", True), (960, 14, 14, 1, 0, "", True),
+    (650, 14, 14, 1, 0, "Relu", False), (999, 13, 13, 1, 0, "PRelu", False), (400, 16, 16, 1, 0, "SiLU", True),
+    (1200, 9, 9, 1, 0, "", False), (2000, 7, 7, 1, 0, "", False), (2016, 7, 7, 1, 0, "", True), (1001, 11, 11, 1, 5, "Relu", False),
+    (821, 13, 14, 2, 6, "PRelu", False), (1100, 11, 12, 2, 5, "LeakyRelu", True), (513, 15, 15, 1, 7, "", False)], ids=str)
+def test_large_depthwise(tmp_path, shape, precision, core):
+    """Around 96 K weights in one depthwise convolution (the global average of a squeeze-and-excite stage over 672
+    channels of 14 x 14): past them an int8 one never ended on an RK3576, which holds two bytes for each, and just
+    below them it was wrong if the channels were no multiple of 64."""
+    m, x = _depthwise(*shape)
+    args = ["--precision", precision, "--plain-inputs", "--input-type", "f32"]
+    if precision == "int8":
+        np.save(tmp_path / "cal.npy", x)
+        (tmp_path / "cal.txt").write_text(f"{tmp_path}/cal.npy\n")
+        args += ["--calib", str(tmp_path / "cal.txt")]
+    got, _ = _compile_run(m, tmp_path, [x], args, core=core)
+    want = _ort(m, [x])[0]
+    assert np.abs(got[0].reshape(want.shape) - want).max() < (0.05 if precision == "int8" else 0.005) * np.abs(want).max()

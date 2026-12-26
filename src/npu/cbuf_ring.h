@@ -77,4 +77,15 @@ inline unsigned taskKernels(const Weights& w, unsigned kernels) {
 /// RK3576: whether a group of `kernels` kernels fits the buffer at all.
 inline bool groupFits(const Weights& w, unsigned kernels) { return heldBytes(w, kernels) <= kWeightBanks * kBank; }
 
+/// RK3576: how many of `channels` channels of an int8 depthwise convolution one
+/// task computes. Each weight is stored with its zero point, two bytes, and a
+/// task needs all of its weights at once. One past the banks and the NPU waits
+/// for ever (measured: 7x7 over 2016 channels, 8x8 over 1552, 14x14 over 512).
+/// Channels go in groups of 64, and what is missing in the last one takes room
+/// too: 7x7 over 2000 ended, with wrong values. So a task has whole groups.
+inline unsigned depthwiseChannels(size_t positions, unsigned channels) {
+  const unsigned group = 64, most = unsigned(kWeightBanks * kBank / (2 * positions * group)) * group;
+  return std::min(channels, most);
+}
+
 }  // namespace rcdl::npu::cbuf
