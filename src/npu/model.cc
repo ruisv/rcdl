@@ -151,6 +151,7 @@ struct Model::Impl {
     std::unique_ptr<Upsample> up;
     std::unique_ptr<DpuOp> dpu;
     int in = -1, in2 = -1, out = -1;
+    std::shared_ptr<Buffer> mid_out, mid_in;  // between the two halves of a pool (sparsePool), not a tensor of the model
     bool dpu_channel_operand = false;  // NpuDpu: in2 is BN's per-channel multiplier
     // A product of two activations: the weights are [off, off + K*N) of CPU
     // tensor dyn_w ([K][N]), repacked before every run.
@@ -1373,9 +1374,94 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
         d.fp16 = X.f16;
         if (X.f16 != Y.f16 || (X.f16 && X.q.scale != Y.q.scale)) fail("NpuPool: input and output formats differ");
         if (Y.c != d.channels || Y.h != d.outH() || Y.w != d.outW()) fail("NpuPool: output shape");
-        L.pool = std::make_unique<Pool2d>(dev, d, core);
-        require(L.in, L.pool->inputBytes());
-        require(L.out, L.pool->outputBytes());
+        if (d.stride > d.kernel_h) {
+          // The pooling unit never ends, or gives wrong values, with a stride
+          // larger than the kernel (measured on both chips). So the same windows
+          // at the largest stride it takes that divides the stride, then every
+          // n-th of them: 1x1 depthwise convolutions with weights of one, their
+          // strides 7 at most.
+          int t = d.kernel_h;
+          while (d.stride % t) --t;
+          std::vector<int> picks;
+          for (int left = d.stride / t; left > 1; left /= picks.back()) {
+            int n = 7;
+            while (n > 1 && left % n) --n;
+            if (n == 1) fail("a stride of " + std::to_string(d.stride) + " with a kernel of " + std::to_string(d.kernel_h) + " is not supported");
+            picks.push_back(n);
+          }
+          d.stride = t;
+          std::shared_ptr<Buffer> from;  // (null: the tensor X)
+          // (a depthwise convolution reads and writes whole groups of 64 bytes of channels)
+          const size_t wide = size_t(d.channels + 63) / 64 * 64 * (d.fp16 ? 2 : 1);
+          const auto step = [&](Impl::NpuOp&& op, int h, int w, const std::string& what) {
+            op.in = L.in;
+            op.out = L.out;  // (written by the last step: the tensor only lives a little longer)
+            op.mid_in = from;
+            from = op.mid_out = std::make_shared<Buffer>(dev, wide * size_t(h) * size_t(w), Buffer::kCacheable, coreMaskOf(core, dev));
+            from->syncToDevice();
+            op.what = "NpuPool, " + what;
+            Pending pd;
+            pd.op = int(p.ops.size());
+            p.ops.push_back(std::move(op));
+            order.push_back(pd);
+          };
+          if (d.kernel_h > 1) {
+            Impl::NpuOp op;
+            op.pool = std::make_unique<Pool2d>(dev, d, core);
+            require(L.in, op.pool->inputBytes());
+            step(std::move(op), d.outH(), d.outW(), "at stride " + std::to_string(t));
+          }
+          int h = d.outH(), w = d.outW();
+          std::vector<uint8_t> one(size_t(d.channels) * (d.fp16 ? 2 : 1), 128 + 64);
+          for (size_t c = 0; d.fp16 && c < one.size(); c += 2) one[c] = 0x00, one[c + 1] = 0x3c;
+          for (size_t k = 0; k < picks.size(); ++k) {
+            Conv2dDesc pick;
+            pick.depthwise = true;
+            pick.kernel_h = pick.kernel_w = 1;
+            pick.stride = picks[k];
+            pick.in_h = h;
+            pick.in_w = w;
+            pick.in_c = pick.out_c = d.channels;
+            pick.fp16 = d.fp16;
+            pick.input = pick.output = d.quant;
+            pick.weight.scale = 1.f / 64;
+            pick.weight.zero_point = 128;
+            auto conv = std::make_unique<Conv2d>(dev, pick, one.data(), nullptr, core);
+            h = pick.outH();
+            w = pick.outW();
+            if (!from) require(L.in, conv->inputBytes());
+            else if (from->size() < conv->inputBytes()) fail("NpuPool: the step between is too small");
+            const size_t own = size_t((d.channels + Y.ca() - 1) / Y.ca()) * 16 * size_t(h) * size_t(w);
+            const bool last = k + 1 == picks.size(), spills = p.npu[size_t(L.out)].root >= 0 && conv->outputBytes() > own;
+            if (last && !spills) {
+              require(L.out, conv->outputBytes());
+              L.conv = std::move(conv);
+              L.mid_in = from;
+              break;
+            }
+            if (conv->outputBytes() > wide * size_t(h) * size_t(w)) fail("NpuPool: the step between is too small");
+            Impl::NpuOp op;
+            op.conv = std::move(conv);
+            step(std::move(op), h, w, "every " + std::to_string(picks[k]) + ". value");
+            if (last) {  // into a part of a larger tensor: only its own channels, which the pooling unit keeps to
+              Pool2dDesc copy;
+              copy.in_h = h;
+              copy.in_w = w;
+              copy.channels = d.channels;
+              copy.kernel_h = copy.kernel_w = copy.stride = 1;
+              copy.quant = d.quant;
+              copy.fp16 = d.fp16;
+              L.pool = std::make_unique<Pool2d>(dev, copy, core);
+              L.mid_in = from;
+              require(L.out, L.pool->outputBytes());
+            }
+          }
+          if (h != Y.h || w != Y.w) fail("NpuPool: output shape");
+        } else {
+          L.pool = std::make_unique<Pool2d>(dev, d, core);
+          require(L.in, L.pool->inputBytes());
+          require(L.out, L.pool->outputBytes());
+        }
       } else if (op == "NpuAdd") {
         AddDesc d;
         d.h = Y.h;
@@ -1740,12 +1826,16 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
   // one segment (one submission).
   for (Impl::NpuOp& L : p.ops) {
     if (L.conv) {
-      L.conv->bindInput(p.buf(L.in), p.offsetBytes(L.in));
-      L.conv->bindOutput(p.buf(L.out), p.offsetBytes(L.out));
+      if (L.mid_in) L.conv->bindInput(L.mid_in.get(), 0);
+      else L.conv->bindInput(p.buf(L.in), p.offsetBytes(L.in));
+      if (L.mid_out) L.conv->bindOutput(L.mid_out.get(), 0);
+      else L.conv->bindOutput(p.buf(L.out), p.offsetBytes(L.out));
       if (L.in2 >= 0) L.conv->bindAddend(p.buf(L.in2), p.offsetBytes(L.in2));
     } else if (L.pool) {
-      L.pool->bindInput(p.buf(L.in), p.offsetBytes(L.in));
-      L.pool->bindOutput(p.buf(L.out), p.offsetBytes(L.out));
+      if (L.mid_in) L.pool->bindInput(L.mid_in.get(), 0);
+      else L.pool->bindInput(p.buf(L.in), p.offsetBytes(L.in));
+      if (L.mid_out) L.pool->bindOutput(L.mid_out.get(), 0);
+      else L.pool->bindOutput(p.buf(L.out), p.offsetBytes(L.out));
     } else if (L.add) {
       L.add->bindA(p.buf(L.in), p.offsetBytes(L.in));
       L.add->bindB(p.buf(L.in2), p.offsetBytes(L.in2));
@@ -1897,7 +1987,7 @@ bool Model::swapInput(int i) {
     for (size_t k = 0; k < p.npu.size(); ++k)
       if (int(k) != t && p.npu[k].on && p.buf(int(k)) == now) return false;
     for (const Impl::NpuOp& op : p.ops)
-      if ((op.in == t && !op.conv) || op.in2 == t || op.dyn_npu == t) return false;
+      if ((op.in == t && (!op.conv || op.mid_in)) || op.in2 == t || op.dyn_npu == t) return false;
     for (const Impl::Step& s : p.steps)
       if (!s.prog && std::find(s.in.begin(), s.in.end(), &p.cpu[size_t(t)]) != s.in.end()) return false;
     // Every reader has to be found where it can be moved. (On the RK3576 a convolution may read

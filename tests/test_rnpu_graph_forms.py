@@ -35,8 +35,8 @@ def _model(nodes, inputs, outputs, inits=(), opset=13):
     return m
 
 
-def _compile_run(m, tmp_path, feeds, args, raws=None):
-    """Compiles m with args, runs it on core 0 with raws (default: feeds); (outputs, compiler text)."""
+def _compile_run(m, tmp_path, feeds, args, raws=None, core="0"):
+    """Compiles m with args, runs it on core 0 ("3": on all) with raws (default: feeds); (outputs, compiler text)."""
     save(m, str(tmp_path / "m.onnx"))
     raws = feeds if raws is None else raws
     np.savez(tmp_path / "s.npz", **{f"in{k}": np.ascontiguousarray(r) for k, r in enumerate(raws)})
@@ -49,7 +49,7 @@ def _compile_run(m, tmp_path, feeds, args, raws=None):
         a = np.asarray(r)
         np.save(p, np.ascontiguousarray(a if a.dtype == np.uint8 else a.astype(np.float32)))  # (images stay bytes)
         ins.append(str(p))
-    p = subprocess.run([str(RUN), str(tmp_path / "m.rnpu"), "--core", "0", "--out", str(tmp_path / "o")] + ins,
+    p = subprocess.run([str(RUN), str(tmp_path / "m.rnpu"), "--core", core, "--out", str(tmp_path / "o")] + ins,
                        capture_output=True, text=True, timeout=120)
     assert p.returncode == 0, p.stderr[-300:]
     k, got = 0, []
@@ -339,10 +339,108 @@ def test_a_transposed_convolution_with_large_groups_of_kernels(tmp_path, k, c, s
         (tmp_path / "cal.txt").write_text(str(tmp_path / "cal.npy") + "\n")
         got, _ = _compile_run(m, tmp_path, [x], ["--precision", "int8", "--mean", "128,128,128", "--std", "64,64,64",
                                                  "--calib", str(tmp_path / "cal.txt")])
+    elif k == 1664 and "rk3588" in pathlib.Path("/proc/device-tree/compatible").read_text():
+        # One row of 10 x 1664 fp16 values is more than the bank these weights leave there: refused, never wrong.
+        with pytest.raises(AssertionError, match="a single input row does not fit the convolution buffer"):
+            _compile_run(m, tmp_path, [planar], ["--precision", "fp16", "--plain-inputs", "--input-type", "f32"])
+        return
     else:
         got, _ = _compile_run(m, tmp_path, [planar], ["--precision", "fp16", "--plain-inputs", "--input-type", "f32"])
     want = _ort(m, [planar])[0]
     assert np.abs(got[0].reshape(want.shape) - want).max() < (6e-2 if precision == "int8" else 1e-2) * np.abs(want).max()
+
+
+def _two_convs(tmp_path, k, c, size, hw, precision, w, core="0", pads=None, slopes=None, off=4e-2):
+    """A 1x1 to k channels, then w (c, k, *size) and maybe a PReLU, against onnxruntime."""
+    rng = np.random.default_rng(k + c)
+    f = (rng.standard_normal((k, 3, 1, 1)) / 2).astype(np.float32)
+    pads = [(size[0] - 1) // 2, (size[1] - 1) // 2] * 2 if pads is None else pads
+    H, W = hw[0] + pads[0] + pads[2] - size[0] + 1, hw[1] + pads[1] + pads[3] - size[1] + 1
+    nodes = [h.make_node("Conv", ["x", "f"], ["i"]),
+             h.make_node("Conv", ["i", "w"], ["y" if slopes is None else "a"], kernel_shape=list(size), pads=pads)]
+    inits = [nh.from_array(f, "f"), nh.from_array(w.astype(np.float32), "w")]
+    if slopes is not None:
+        nodes.append(h.make_node("PRelu", ["a", "s"], ["y"]))
+        inits.append(nh.from_array(slopes.astype(np.float32).reshape(-1, 1, 1), "s"))
+    m = _model(nodes, [h.make_tensor_value_info("x", T.FLOAT, [1, 3, *hw])],
+               [h.make_tensor_value_info("y", T.FLOAT, [1, c, H, W])], inits)
+    x = rng.integers(0, 256, (1, *hw, 3), dtype=np.uint8)
+    planar = ((x.astype(np.float32) - 128) / 64).transpose(0, 3, 1, 2)
+    if precision == "int8":
+        np.save(tmp_path / "cal.npy", x)
+        (tmp_path / "cal.txt").write_text(str(tmp_path / "cal.npy") + "\n")
+        got, _ = _compile_run(m, tmp_path, [x], ["--precision", "int8", "--mean", "128,128,128", "--std", "64,64,64",
+                                                 "--calib", str(tmp_path / "cal.txt")], core=core)
+    else:
+        got, _ = _compile_run(m, tmp_path, [planar], ["--precision", "fp16", "--plain-inputs", "--input-type", "f32"], core=core)
+    want = _ort(m, [planar])[0]
+    assert np.abs(got[0].reshape(want.shape) - want).max() < (off if precision == "int8" else 5e-3) * np.abs(want).max()
+
+
+@board
+@pytest.mark.parametrize("core", ["0", "3"])
+@pytest.mark.parametrize("precision,k,c,size,hw", [
+    ("fp16", 104, 63, (3, 5), (28, 18)), ("fp16", 100, 63, (3, 5), (60, 18)), ("fp16", 104, 62, (3, 5), (28, 18)),
+    ("fp16", 40, 273, (3, 3), (47, 40)), ("fp16", 40, 98, (5, 5), (33, 40)), ("fp16", 80, 25, (7, 7), (32, 40)),
+    ("fp16", 208, 35, (3, 3), (43, 40)), ("int8", 16, 489, (5, 5), (39, 40)), ("int8", 208, 63, (3, 5), (28, 18)),
+    ("int8", 768, 256, (1, 1), (20, 20)), ("fp16", 96, 64, (4, 4), (32, 24))])
+def test_weights_that_nearly_fill_the_buffer(tmp_path, precision, k, c, size, hw, core):
+    """An RK3576 keeps weights whose size fits its buffer; the last group of
+    kernels takes more room there than its size when it is not a whole one,
+    and overwrote the first group: wrong values, differently each run."""
+    w = np.random.default_rng(k * c).standard_normal((c, k, *size)) / np.sqrt(k * size[0] * size[1])
+    _two_convs(tmp_path, k, c, size, hw, precision, w, core=core)
+
+
+@board
+@pytest.mark.parametrize("core", ["0", "3"])
+@pytest.mark.parametrize("precision", ["int8", "fp16"])
+@pytest.mark.parametrize("k,s,p", [(1, 2, 0), (1, 7, 0), (2, 3, 0), (2, 3, 1), (2, 5, 0), (2, 8, 1), (3, 4, 1), (3, 7, 0), (4, 6, 0), (4, 7, 2), (5, 8, 2), (7, 8, 3)])
+def test_a_max_pool_that_strides_past_its_kernel(tmp_path, k, s, p, precision, core):
+    """The pooling unit hung with a stride larger than the kernel, or gave
+    wrong values and left the next pool wrong too."""
+    rng = np.random.default_rng(10 * k + s)
+    f = (rng.standard_normal((40, 3, 1, 1)) / 2).astype(np.float32)
+    H, W = (41 + 2 * p - k) // s + 1, (50 + 2 * p - k) // s + 1
+    m = _model([h.make_node("Conv", ["x", "f"], ["i"]), h.make_node("MaxPool", ["i"], ["y"], kernel_shape=[k, k], strides=[s, s], pads=[p] * 4)],
+               [h.make_tensor_value_info("x", T.FLOAT, [1, 3, 41, 50])], [h.make_tensor_value_info("y", T.FLOAT, [1, 40, H, W])],
+               [nh.from_array(f, "f")])
+    x = rng.integers(0, 256, (1, 41, 50, 3), dtype=np.uint8)
+    planar = ((x.astype(np.float32) - 128) / 64).transpose(0, 3, 1, 2)
+    if precision == "int8":
+        np.save(tmp_path / "cal.npy", x)
+        (tmp_path / "cal.txt").write_text(str(tmp_path / "cal.npy") + "\n")
+        got, text = _compile_run(m, tmp_path, [x], ["--precision", "int8", "--mean", "128,128,128", "--std", "64,64,64",
+                                                    "--calib", str(tmp_path / "cal.txt")], core=core)
+    else:
+        got, text = _compile_run(m, tmp_path, [planar], ["--precision", "fp16", "--plain-inputs", "--input-type", "f32"], core=core)
+    assert "NpuPool" in text, text[-200:]
+    want = _ort(m, [planar])[0]
+    assert np.abs(got[0].reshape(want.shape) - want).max() < (3e-2 if precision == "int8" else 3e-3) * np.abs(want).max()
+
+
+@board
+@pytest.mark.parametrize("core", ["0", "3"])
+@pytest.mark.parametrize("precision,k,c", [("int8", 688, 31), ("int8", 688, 17), ("fp16", 688, 15), ("fp16", 688, 9), ("int8", 640, 31)])
+def test_few_kernels_over_a_wide_map_on_all_cores(tmp_path, precision, k, c, core):
+    """With too few kernels for each core, the cores take columns of the map:
+    an RK3576 hung when these tasks held more than half a group of kernels
+    larger than 192 KB."""
+    w = np.random.default_rng(k * c).standard_normal((c, k, 9, 1)) / 80
+    _two_convs(tmp_path, k, c, (9, 1), (28, 40), precision, w, core=core, pads=[0] * 4)
+
+
+@board
+@pytest.mark.parametrize("signs", ["mixed", "one"])
+@pytest.mark.parametrize("k,c,size", [(512, 48, (3, 3)), (2048, 31, (1, 3)), (176, 49, (4, 4)), (64, 32, (3, 3))])
+def test_an_int8_prelu_after_large_sums(tmp_path, k, c, size, signs):
+    """An RK3576's PReLU stage holds the sum times 2^12 in 32 bits: a large
+    kernel over many channels passed that, single values off by up to 35%."""
+    rng = np.random.default_rng(k)
+    w = rng.standard_normal((c, k, *size)) / np.sqrt(k * size[0] * size[1])
+    if signs == "one":  # (the largest sums there are)
+        w = np.abs(w) * np.where(np.arange(c) % 2, 1, -1).reshape(-1, 1, 1, 1) * 0.2
+    _two_convs(tmp_path, k, c, size, (14, 12), "int8", w, pads=[0] * 4, slopes=rng.uniform(0.05, 0.6, c))
 
 
 def test_splitting_a_batch_takes_each_element_of_a_constant():
