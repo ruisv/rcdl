@@ -1033,13 +1033,14 @@ _PACKED_CHANNELS = {"rgb888": 3, "bgr888": 3, "rgba8888": 4, "bgra8888": 4, "gra
 def _as_buffer(img: np.ndarray, fmt: str) -> tuple[np.ndarray, int, int]:
     """Flatten an image array to (bytes, width, height) for the compiled layer."""
     a = np.ascontiguousarray(img, dtype=np.uint8)
-    if fmt in _PACKED_CHANNELS:
+    channels = _PACKED_CHANNELS.get(fmt.lower())
+    if channels:
         if a.ndim == 2:
             h, w = a.shape
         elif a.ndim == 3:
             h, w = a.shape[0], a.shape[1]
-            if a.shape[2] != _PACKED_CHANNELS[fmt]:
-                raise ValueError(f"{fmt} expects {_PACKED_CHANNELS[fmt]} channels, got {a.shape[2]}")
+            if a.shape[2] != channels:
+                raise ValueError(f"{fmt} expects {channels} channels, got {a.shape[2]}")
         else:
             raise ValueError(f"{fmt} expects a 2-D or 3-D array, got {a.ndim}-D")
         return a.reshape(-1), w, h
@@ -1052,8 +1053,8 @@ def _as_buffer(img: np.ndarray, fmt: str) -> tuple[np.ndarray, int, int]:
 
 def _unpack(buf: np.ndarray, w: int, h: int, wstride: int, fmt: str) -> np.ndarray:
     """Shape a flat destination buffer back into a numpy image, dropping padding."""
-    if fmt in _PACKED_CHANNELS:
-        c = _PACKED_CHANNELS[fmt]
+    c = _PACKED_CHANNELS.get(fmt.lower())
+    if c:
         img = buf.reshape(h, wstride, c)[:, :w, :]
         return img[:, :, 0] if c == 1 else img
     return buf.reshape(h * 3 // 2, wstride)[:, :w]

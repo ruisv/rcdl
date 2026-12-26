@@ -7,6 +7,7 @@
 #pragma once
 
 #include <sched.h>
+#include <strings.h>
 
 #include <algorithm>
 #include <chrono>
@@ -49,10 +50,11 @@ inline rcdl::NpuCore npuCore(std::int64_t n) {
   }
 }
 
-/// RCDL's name of a pixel format, as a parameter gives it (rgb888, bgr888).
+/// RCDL's name of a pixel format, as a parameter gives it (rgb888, bgr888), in any case.
 inline rcdl::PixelFormat modelInput(const std::string& name) {
-  if (name == "rgb888" || name == "rgb") return rcdl::PixelFormat::RGB888;
-  if (name == "bgr888" || name == "bgr") return rcdl::PixelFormat::BGR888;
+  const auto is = [&](const char* n) { return ::strcasecmp(name.c_str(), n) == 0; };
+  if (is("rgb888") || is("rgb")) return rcdl::PixelFormat::RGB888;
+  if (is("bgr888") || is("bgr")) return rcdl::PixelFormat::BGR888;
   throw std::runtime_error("model_input: rgb888 or bgr888, not " + name);
 }
 

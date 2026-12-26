@@ -19,6 +19,7 @@
 #include <nanobind/stl/vector.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -131,7 +132,15 @@ LbTuple lbToTuple(const rcdl::LetterboxInfo& lb) {
   return LbTuple(lb.scale, lb.padX, lb.padY, lb.srcW, lb.srcH, lb.dstW, lb.dstH);
 }
 
-rcdl::PixelFormat formatFromName(const std::string& n) {
+// Names of formats, codecs and rate-control modes are taken in any case: C++ and
+// MediaReader.info spell them "H264", "BGR888".
+std::string lower(std::string s) {
+  for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  return s;
+}
+
+rcdl::PixelFormat formatFromName(const std::string& name) {
+  const std::string n = lower(name);
   if (n == "rgb888") return rcdl::PixelFormat::RGB888;
   if (n == "bgr888") return rcdl::PixelFormat::BGR888;
   if (n == "rgba8888") return rcdl::PixelFormat::RGBA8888;
@@ -140,7 +149,7 @@ rcdl::PixelFormat formatFromName(const std::string& n) {
   if (n == "nv12") return rcdl::PixelFormat::NV12;
   if (n == "nv21") return rcdl::PixelFormat::NV21;
   if (n == "yuv420p") return rcdl::PixelFormat::YUV420P;
-  throw std::invalid_argument("unknown pixel format: " + n);
+  throw std::invalid_argument("unknown pixel format: " + name);
 }
 
 // dma-heap names as /dev/dma_heap/ spells them.
@@ -327,22 +336,24 @@ rcdl::ImageView viewFromArray(const Contig& a, int width, int height, const std:
   return v;
 }
 
-rcdl::VideoCodec codecFromName(const std::string& n) {
+rcdl::VideoCodec codecFromName(const std::string& name) {
+  const std::string n = lower(name);
   if (n == "h264") return rcdl::VideoCodec::H264;
   if (n == "h265" || n == "hevc") return rcdl::VideoCodec::H265;
   if (n == "vp8") return rcdl::VideoCodec::VP8;
   if (n == "vp9") return rcdl::VideoCodec::VP9;
   if (n == "av1") return rcdl::VideoCodec::AV1;
   if (n == "mjpeg" || n == "jpeg") return rcdl::VideoCodec::MJPEG;
-  throw std::invalid_argument("unknown video codec: " + n);
+  throw std::invalid_argument("unknown video codec: " + name);
 }
 
-rcdl::RcMode rcFromName(const std::string& n) {
+rcdl::RcMode rcFromName(const std::string& name) {
+  const std::string n = lower(name);
   if (n == "cbr") return rcdl::RcMode::Cbr;
   if (n == "vbr") return rcdl::RcMode::Vbr;
   if (n == "fixqp") return rcdl::RcMode::FixQp;
   if (n == "avbr") return rcdl::RcMode::AvBr;
-  throw std::invalid_argument("unknown rate-control mode: " + n);
+  throw std::invalid_argument("unknown rate-control mode: " + name);
 }
 
 // receive() shapes: None when nothing is ready, so a caller can poll in a loop.

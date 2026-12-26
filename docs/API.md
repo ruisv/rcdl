@@ -13,7 +13,8 @@ Pixel formats and codecs are lower-case tokens — `"rgb888"`, `"bgr888"`,
 `"rgba8888"`, `"bgra8888"`, `"gray8"`, `"nv12"`, `"nv21"`, `"yuv420p"`;
 `"h264"`, `"h265"`, `"vp9"`, `"av1"`, `"mjpeg"` — and they **round-trip**: a
 value read off an object (`frame.format`, `decoder.codec`) can be passed
-straight back in.
+straight back in. They are read in any case, so `reader.info["codec"]`
+(`"H264"`) works as well.
 
 ---
 
