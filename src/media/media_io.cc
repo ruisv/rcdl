@@ -491,11 +491,22 @@ bool MediaReader::usesSoftware() const noexcept { return impl_->dec && impl_->de
 // MediaWriter
 // ---------------------------------------------------------------------------
 
+namespace {
+
+bool isLocalFile(const std::string& url) {
+  const char* protocol = avio_find_protocol_name(url.c_str());
+  return protocol != nullptr && std::strcmp(protocol, "file") == 0;
+}
+
+}  // namespace
+
 struct MediaWriter::Impl {
   std::string url;
   MediaWriterConfig cfg;
   VideoCodec codec;
   std::vector<std::uint8_t> extradata;
+  int width = 0, height = 0;
+  double fps = 0;
   AVFormatContext* oc = nullptr;
   AVStream* st = nullptr;
   bool header = false, closed = false;
@@ -503,6 +514,8 @@ struct MediaWriter::Impl {
   std::int64_t offset_us = 0;    // source time + offset = the file's
   std::int64_t last_in = -1, max_in = -1, last_out = -1, last_dts = -1;
   std::uint64_t n_packets = 0;
+  std::string no_header;  // a file whose first write failed: why
+  std::string not_open;   // a file that could not be opened, so far: why
 
   ~Impl() {
     try {
@@ -511,10 +524,42 @@ struct MediaWriter::Impl {
     }
   }
 
+  void makeContext() {
+    std::string format = cfg.format;
+    if (format.empty()) {
+      const std::string sc = scheme(url);
+      if (sc == "rtsp" || sc == "rtsps") format = "rtsp";
+      else if (sc == "rtmp" || sc == "rtmps") format = "flv";
+      else if (sc == "srt" || sc == "udp" || sc == "tcp") format = "mpegts";
+    }
+    const int r = avformat_alloc_output_context2(&oc, nullptr, format.empty() ? nullptr : format.c_str(), url.c_str());
+    if (r < 0 || oc == nullptr)
+      throw Error(-1, "MediaWriter: no container for " + redact(url) + (format.empty() ? "" : " (" + format + ")") +
+                          ": " + avError(r));
+    st = avformat_new_stream(oc, nullptr);
+    RCDL_REQUIRE(st != nullptr, "MediaWriter: out of memory");
+    st->codecpar->codec_type = AVMEDIA_TYPE_VIDEO;
+    st->codecpar->codec_id = toAvCodec(codec);
+    st->codecpar->width = width;
+    st->codecpar->height = height;
+    st->time_base = kMicros;
+    if (fps > 0) st->avg_frame_rate = st->r_frame_rate = av_d2q(fps, 100000);
+  }
+
+  /// Frees the context. -> what closing the output said.
+  int dropContext() {
+    const int c = oc->pb != nullptr && !(oc->oformat->flags & AVFMT_NOFILE) ? avio_closep(&oc->pb) : 0;
+    avformat_free_context(oc);
+    oc = nullptr;
+    return c;
+  }
+
   void writeHeader(const std::uint8_t* first, std::size_t n) {
+    if (!no_header.empty()) throw Error(-1, no_header);
+    if (oc == nullptr) makeContext();
     if (extradata.empty() && (codec == VideoCodec::H264 || codec == VideoCodec::H265))
       extradata = parameterSets(codec, first, n);
-    if (!extradata.empty()) {
+    if (!extradata.empty() && st->codecpar->extradata == nullptr) {
       st->codecpar->extradata = static_cast<std::uint8_t*>(av_mallocz(extradata.size() + AV_INPUT_BUFFER_PADDING_SIZE));
       RCDL_REQUIRE(st->codecpar->extradata != nullptr, "MediaWriter: out of memory");
       std::memcpy(st->codecpar->extradata, extradata.data(), extradata.size());
@@ -526,24 +571,39 @@ struct MediaWriter::Impl {
       const int r = avio_open2(&oc->pb, url.c_str(), AVIO_FLAG_WRITE, nullptr, &opts);
       if (r < 0) {
         av_dict_free(&opts);
-        throw Error(-1, "MediaWriter: cannot open " + redact(url) + ": " + avError(r));
+        const std::string text = "MediaWriter: cannot open " + redact(url) + ": " + avError(r);
+        if (isLocalFile(url)) not_open = text;
+        throw Error(-1, text);
       }
     }
     const int r = avformat_write_header(oc, &opts);
     av_dict_free(&opts);
-    if (r < 0) throw Error(-1, "MediaWriter: " + redact(url) + ": cannot write the header: " + avError(r));
+    not_open.clear();
+    if (r < 0) {
+      // libavformat cannot use the context again: the next key frame to a network stream begins with
+      // a new one. A file is given up, its error is close()'s too.
+      const std::string text = "MediaWriter: " + redact(url) + ": cannot write the header: " + avError(r);
+      if (isLocalFile(url)) no_header = text;
+      dropContext();
+      throw Error(-1, text);
+    }
     header = true;
   }
 
   void finish() {
     if (closed) return;
     closed = true;
+    if (!no_header.empty()) throw Error(-1, no_header);
     if (oc == nullptr) return;
     int r = 0;
     if (header) r = av_write_trailer(oc);
-    if (oc->pb != nullptr && !(oc->oformat->flags & AVFMT_NOFILE)) avio_closep(&oc->pb);
-    avformat_free_context(oc);
-    oc = nullptr;
+    // A file: any write that failed, and what the system says only at the end (a quota, a network
+    // file system). Of a network stream only what the trailer met: a server may hang up first.
+    const bool file = !(oc->oformat->flags & AVFMT_NOFILE) && isLocalFile(url);
+    if (r >= 0 && file && oc->pb != nullptr) r = std::min(oc->pb->error, 0);
+    const int c = dropContext();
+    if (r >= 0 && file) r = std::min(c, 0);
+    if (!not_open.empty()) throw Error(-1, not_open);
     if (r < 0) throw Error(-1, "MediaWriter: " + redact(url) + ": cannot finish: " + avError(r));
   }
 };
@@ -557,28 +617,11 @@ MediaWriter::MediaWriter(const std::string& url, VideoCodec codec, int width, in
   s.cfg = cfg;
   s.codec = codec;
   s.extradata = extradata;
-  std::string format = cfg.format;
-  if (format.empty()) {
-    const std::string sc = scheme(url);
-    if (sc == "rtsp" || sc == "rtsps") format = "rtsp";
-    else if (sc == "rtmp" || sc == "rtmps") format = "flv";
-    else if (sc == "srt" || sc == "udp" || sc == "tcp") format = "mpegts";
-  }
-  const int r = avformat_alloc_output_context2(&s.oc, nullptr, format.empty() ? nullptr : format.c_str(), url.c_str());
-  if (r < 0 || s.oc == nullptr)
-    throw Error(-1, "MediaWriter: no container for " + redact(url) + (format.empty() ? "" : " (" + format + ")") +
-                        ": " + avError(r));
-  s.st = avformat_new_stream(s.oc, nullptr);
-  RCDL_REQUIRE(s.st != nullptr, "MediaWriter: out of memory");
-  s.st->codecpar->codec_type = AVMEDIA_TYPE_VIDEO;
-  s.st->codecpar->codec_id = toAvCodec(codec);
-  s.st->codecpar->width = width;
-  s.st->codecpar->height = height;
-  s.st->time_base = kMicros;
-  if (fps > 0) {
-    s.st->avg_frame_rate = s.st->r_frame_rate = av_d2q(fps, 100000);
-    s.step_us = std::max<std::int64_t>(1, std::int64_t(1e6 / fps + 0.5));
-  }
+  s.width = width;
+  s.height = height;
+  s.fps = fps;
+  if (fps > 0) s.step_us = std::max<std::int64_t>(1, std::int64_t(1e6 / fps + 0.5));
+  s.makeContext();
 }
 
 MediaWriter::~MediaWriter() = default;
