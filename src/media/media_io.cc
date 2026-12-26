@@ -516,6 +516,7 @@ struct MediaWriter::Impl {
   std::uint64_t n_packets = 0;
   std::string no_header;  // a file whose first write failed: why
   std::string not_open;   // a file that could not be opened, so far: why
+  std::mutex mu;          // write() and close() may come from two threads
 
   ~Impl() {
     try {
@@ -628,6 +629,7 @@ MediaWriter::~MediaWriter() = default;
 
 void MediaWriter::write(const std::uint8_t* data, std::size_t size, std::int64_t pts_us, bool key) {
   Impl& s = *impl_;
+  std::lock_guard<std::mutex> lk(s.mu);
   RCDL_REQUIRE(!s.closed, "MediaWriter::write after close");
   RCDL_REQUIRE(data != nullptr && size > 0, "MediaWriter::write given an empty packet");
   if (!s.header) {
@@ -665,7 +667,10 @@ void MediaWriter::write(const std::uint8_t* data, std::size_t size, std::int64_t
   ++s.n_packets;
 }
 
-void MediaWriter::close() { impl_->finish(); }
+void MediaWriter::close() {
+  std::lock_guard<std::mutex> lk(impl_->mu);
+  impl_->finish();
+}
 std::uint64_t MediaWriter::packets() const noexcept { return impl_->n_packets; }
 
 #else  // !RCDL_HAVE_FFMPEG

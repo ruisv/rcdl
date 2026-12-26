@@ -874,6 +874,20 @@ struct TrackerTask {
     enc->infer();
   }
 };
+
+/// MediaWriter for Python: letting go of one that was not closed ends its file or stream, which
+/// takes a while on a slow network, and other threads go on meanwhile.
+struct PyMediaWriter : rcdl::MediaWriter {
+  using rcdl::MediaWriter::MediaWriter;
+  ~PyMediaWriter() {
+    nb::gil_scoped_release nogil;
+    try {
+      close();
+    } catch (...) {  // (as in C++: only close() itself reports a failure)
+    }
+  }
+};
+
 }  // namespace
 
 NB_MODULE(rcdl_py, m) {
@@ -1630,10 +1644,10 @@ NB_MODULE(rcdl_py, m) {
       .def_prop_ro("dropped", &rcdl::MediaReader::dropped,
                    "Pictures left out because the decoder marked them as damaged");
 
-  nb::class_<rcdl::MediaWriter>(m, "MediaWriter")
+  nb::class_<PyMediaWriter>(m, "MediaWriter")
       .def(
           "__init__",
-          [](rcdl::MediaWriter* self, const std::string& url, const std::string& codec, int width, int height,
+          [](PyMediaWriter* self, const std::string& url, const std::string& codec, int width, int height,
              double fps, nb::bytes extradata, const std::string& format,
              const std::map<std::string, std::string>& options) {
             rcdl::VideoCodec c;
@@ -1642,25 +1656,29 @@ NB_MODULE(rcdl_py, m) {
             rcdl::MediaWriterConfig cfg;
             cfg.format = format;
             cfg.options = options;
-            new (self) rcdl::MediaWriter(url, c, width, height, fps, std::vector<std::uint8_t>(e, e + extradata.size()), cfg);
+            new (self) PyMediaWriter(url, c, width, height, fps, std::vector<std::uint8_t>(e, e + extradata.size()), cfg);
           },
           "url"_a, "codec"_a = "h264", "width"_a = 0, "height"_a = 0, "fps"_a = 30.0, "extradata"_a = nb::bytes(""),
           "format"_a = "", "options"_a = std::map<std::string, std::string>(),
           "Encoded video into a file (.mp4, .mkv, .ts, ...) or onto the network (rtsp://, rtmp://, srt://)")
       .def(
           "write",
-          [](rcdl::MediaWriter& w, nb::bytes data, std::int64_t pts_us, bool key) {
+          [](PyMediaWriter& w, nb::bytes data, std::int64_t pts_us, bool key) {
             const auto* p = reinterpret_cast<const std::uint8_t*>(data.c_str());
             const std::size_t n = data.size();
             nb::gil_scoped_release nogil;
             w.write(p, n, pts_us, key);
           },
           "data"_a, "pts_us"_a, "key"_a = false, "One access unit (an encoder's packet); pts in microseconds")
-      .def("close", &rcdl::MediaWriter::close, "Finish the file / end the stream")
+      .def("close", [](PyMediaWriter& w) { w.close(); }, nb::call_guard<nb::gil_scoped_release>(),
+           "Finish the file / end the stream")
       .def("__enter__", [](nb::handle self) { return self; })
-      .def("__exit__", [](rcdl::MediaWriter& w, nb::handle, nb::handle, nb::handle) { w.close(); },
+      .def("__exit__", [](PyMediaWriter& w, nb::handle, nb::handle, nb::handle) {
+             nb::gil_scoped_release nogil;
+             w.close();
+           },
            "exc_type"_a.none(), "exc"_a.none(), "tb"_a.none())
-      .def_prop_ro("packets", &rcdl::MediaWriter::packets);
+      .def_prop_ro("packets", [](const PyMediaWriter& w) { return w.packets(); });
 
   nb::class_<rcdl::VideoDecoder>(m, "VideoDecoder")
       .def(
@@ -1724,7 +1742,8 @@ NB_MODULE(rcdl_py, m) {
       .def("grow_for_speed", &rcdl::VideoDecoder::growForSpeed, "on"_a,
            "May the decoder add frame buffers only to be faster (default: yes)? False saves memory and memory "
            "bandwidth when you take pictures more slowly than the VPU can make them")
-      .def("reset", &rcdl::VideoDecoder::reset)
+      .def("reset", &rcdl::VideoDecoder::reset, nb::call_guard<nb::gil_scoped_release>(),
+           "Discard what is queued and buffered, for seeking; frames already handed out stay valid")
       .def_prop_ro("width", &rcdl::VideoDecoder::width)
       .def_prop_ro("height", &rcdl::VideoDecoder::height)
       .def_prop_ro("width_stride", &rcdl::VideoDecoder::widthStride)
