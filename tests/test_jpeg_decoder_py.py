@@ -106,6 +106,25 @@ def test_yuv420p_is_planar(sampling, size):
 
 
 @pytest.mark.parametrize("fmt", ["nv12", "yuv420p"])
+@pytest.mark.parametrize("sampling", list(SAMPLING))
+@pytest.mark.parametrize("width", [320, 321, 333, 336, 337, 352, 641, 1000, 1009])
+def test_every_width(width, sampling, fmt):
+    """The blocks of 4:1:1 are 32 pixels wide and the lines a multiple of 16: the first pixels were the end of the
+    line before when the width is 1 to 16 more than a multiple of 32."""
+    data = jpeg(colours(width, 240), sampling)
+    frame = decode(rcdl.JpegDecoder(fmt), data, red_and_blue(width, 240))
+    assert (frame.width, frame.height) == (width, 240)
+    b, g, r = [c.astype(float) for c in np.moveaxis(cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR), -1, 0)]
+    wide = width // 2 * 2
+    y, u, v = planes(frame) if width == wide else (frame.to_numpy()[:240], None, None)
+    want = 0.299 * r + 0.587 * g + 0.114 * b
+    assert np.abs(y[:, :width] - want).max() <= 6
+    if u is not None:
+        for plane, full in ((u, (b - want) / 1.772 + 128), (v, (r - want) / 1.402 + 128)):
+            assert np.abs(plane - full.reshape(120, 2, width // 2, 2).mean((1, 3))).max() <= 12
+
+
+@pytest.mark.parametrize("fmt", ["nv12", "yuv420p"])
 @pytest.mark.parametrize("how", ["VideoDecoder", "MediaReader"])
 def test_a_stream_may_change_between_grey_and_colour(how, fmt, tmp_path):
     w, h = 640, 480

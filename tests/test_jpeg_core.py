@@ -1,0 +1,63 @@
+"""What the JPEG decoder gives the VPU's core and what it makes of its answer, without a VPU: a library in front of
+MPP stands in for the core (native/jpeg_core_stand_in.c). The core itself is test_jpeg_decoder_py.py's subject.
+
+    PYTHONPATH=build:python pytest tests/test_jpeg_core.py
+"""
+
+import os
+import platform
+import shutil
+import subprocess
+import sys
+
+import pytest
+
+rcdl = pytest.importorskip("rcdl", reason="rcdl module not importable (build it first)")
+if not getattr(rcdl, "mpp_available", lambda: False)():
+    pytest.skip("built without MPP", allow_module_level=True)
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+HEAD = """
+import sys
+import numpy as np, rcdl
+def segment(m, body): return bytes([0xFF, m]) + (len(body) + 2).to_bytes(2, "big") + body
+def file(w, h, sampling=0x22, end=b"\\xff\\xd9", scan=bytes(range(1, 60))):
+    # (the core that stands in reads no tables and no coefficients)
+    size = h.to_bytes(2, "big") + w.to_bytes(2, "big")
+    return (b"\\xff\\xd8" + segment(0xC0, b"\\x08" + size + bytes([3, 1, sampling, 0, 2, 0x11, 1, 3, 0x11, 1])) +
+            segment(0xDA, bytes([3, 1, 0, 2, 0x11, 3, 0x11, 0, 63, 0])) + scan + end)
+"""
+
+
+@pytest.fixture(scope="module")
+def core(tmp_path_factory):
+    cc = shutil.which("cc") or shutil.which("gcc")
+    inc = [p for p in (os.path.join(sys.prefix, "include"), "/usr/include") if os.path.exists(p + "/rockchip/rk_mpi.h")]
+    if cc is None or not inc or platform.machine() != "aarch64" or not sys.platform.startswith("linux"):
+        pytest.skip("needs aarch64 Linux, a C compiler and MPP's headers")
+    if not os.access("/dev/dma_heap/system", os.R_OK):
+        pytest.skip("needs /dev/dma_heap, where MPP takes its buffers from")
+    so = tmp_path_factory.mktemp("core") / "core.so"
+    subprocess.run([cc, "-O1", "-w", "-shared", "-fPIC", "-I", inc[0], "-o", so, os.path.join(HERE, "native", "jpeg_core_stand_in.c"),
+                    "-ldl"], check=True)
+
+    def run(code, *args, **env):
+        r = subprocess.run([sys.executable, "-c", HEAD + code, *map(str, args)], capture_output=True, text=True, timeout=120,
+                           env=dict(os.environ, LD_PRELOAD=f"{so} {os.environ.get('LD_PRELOAD', '')}", **env))
+        assert r.returncode == 0, r.stdout[-500:] + r.stderr[-2000:]
+        return r.stdout
+    return run
+
+
+@pytest.mark.parametrize("sampling", [0x41, 0x22, 0x21, 0x11], ids=["4:1:1", "4:2:0", "4:2:2", "4:4:4"])
+def test_every_width(core, sampling):
+    """The blocks of 4:1:1 are 32 pixels wide, the core's lines a multiple of 16."""
+    core("""
+for w in (320, 321, 333, 336, 337, 352, 641, 1009):
+    f = rcdl.JpegDecoder().decode(file(w, 48, int(sys.argv[1])))
+    y, x = np.mgrid[0:48, 0:w]
+    assert (f.width, f.height) == (w, 48), (w, f)
+    wrong = f.to_numpy()[:48] != 16 + (3 * x + 5 * y) % 200
+    assert not wrong.any(), f"{w}: {wrong.sum()} pixels wrong, the first at {np.argwhere(wrong)[0]}"
+""", sampling)
