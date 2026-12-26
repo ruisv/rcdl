@@ -1596,33 +1596,89 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
   // Tensors that share a buffer: what an operator writes past its own tensor
   // must not land on one written before it, and a part must hold the buffer's
   // unit. Files made by rcdl up to 0.13.0 can break both. Such a tensor gets a
-  // buffer of its own, and its values are copied to their place.
+  // buffer of its own, and its values are copied to their place. A file whose
+  // values are lost, or a part of them never written, does not load.
   std::vector<Impl::Place> place(nt);
   {
-    std::vector<shared::Write> writes;
+    std::vector<shared::Write> writes, tensors;
+    std::vector<shared::Read> reads;
+    const auto lies = [&](int t) {
+      shared::Write w;
+      w.tensor = t;
+      w.root = p.rootOf(t);
+      w.begin = p.offsetBytes(t);
+      w.own = w.end = w.begin + p.plainBytes(t);
+      return w;
+    };
+    for (size_t t = 0; t < nt; ++t)
+      if (p.npu[t].on) tensors.push_back(lies(int(t)));
+    const auto reading = [&](int t) {
+      if (t >= 0 && p.npu[size_t(t)].on && !p.npu[size_t(p.rootOf(t))].raw) reads.push_back({lies(t), writes.size()});
+    };
+    // What the CPU joins of maps it took from this very place, and puts back there: the same values.
+    std::map<int, std::pair<shared::Write, size_t>> taken_from;  // CPU tensor -> where, and after how many writes
+    std::map<int, std::vector<int>> joined;                      // CPU tensor -> its parts, along the channels
+    const auto puts_back = [&](const mpack::Value& nv, const shared::Write& w) {
+      std::vector<std::pair<size_t, size_t>> same;
+      const Impl::NpuTensor& N = p.npu[size_t(w.tensor)];
+      const auto parts = joined.find(int(nv["in"][0].asInt()));
+      if (parts == joined.end() || nv.getInt("at", -1) >= 0 || nv.getInt("rows", 0) != 0) return same;
+      const size_t atom = size_t(N.ca()), pixels = size_t(N.h) * size_t(N.w) * 16;
+      size_t c = 0;
+      for (int t : parts->second) {
+        const std::vector<int64_t>& shape = p.cpu[size_t(t)].shape;
+        if (shape.size() != 4) return std::vector<std::pair<size_t, size_t>>{};
+        const auto at = taken_from.find(t);
+        const size_t n = size_t(shape[1]), b = w.begin + c / atom * pixels;
+        if (at != taken_from.end() && c % atom == 0 && at->second.first.root == w.root && at->second.first.begin == b) {
+          const size_t e = b + n / atom * pixels;
+          bool kept = true;
+          for (size_t k = at->second.second; k < writes.size(); ++k)
+            kept = kept && !(writes[k].root == w.root && writes[k].begin < e && b < writes[k].end);
+          if (kept && b < e) same.emplace_back(b, e);
+        }
+        c += n;
+      }
+      return same;
+    };
+    std::vector<int> to_cpu;
     for (const Pending& pd : order) {
+      if (pd.op >= 0) {
+        const Impl::NpuOp& L = p.ops[size_t(pd.op)];
+        reading(L.in);
+        reading(L.in2);
+        if (L.dyn_w >= 0)  // (its weights may come straight from an NPU tensor the CPU took earlier: directDynWeights)
+          for (int t : to_cpu) reading(t);
+      } else if ((*pd.node)["op"].asStr() == "NpuToCpu") {
+        const mpack::Value& nv = *pd.node;
+        to_cpu.push_back(int(nv["in"][0].asInt()));
+        reading(to_cpu.back());
+        if (nv.getInt("at", -1) < 0 && nv.getInt("rows", 0) == 0 && !nv.has("pc_scale") && p.npu[size_t(to_cpu.back())].on)
+          taken_from[int(nv["out"][0].asInt())] = {lies(to_cpu.back()), writes.size()};
+      } else if ((*pd.node)["op"].asStr() == "Concat" && (*pd.node).getInt("axis", 0) == 1) {
+        std::vector<int>& parts = joined[int((*pd.node)["out"][0].asInt())];
+        for (const mpack::Value& v : (*pd.node)["in"].list) parts.push_back(int(v.asInt()));
+      }
       const int t = pd.op >= 0 ? p.ops[size_t(pd.op)].out : (*pd.node)["out"].list.empty() ? -1 : int((*pd.node)["out"][0].asInt());
       if (t < 0 || !p.npu[size_t(t)].on) continue;
       // (an RK3576 writes no more than whole atoms: measured on 112 files that break the rule)
       const Impl::NpuOp* L = pd.op >= 0 && !dev.isRk3576() ? &p.ops[size_t(pd.op)] : nullptr;
       const size_t bytes = !L ? p.plainBytes(t) : L->conv ? L->conv->outputBytes() : L->pool ? L->pool->outputBytes() :
                            L->add ? L->add->tensorBytes() : L->dpu ? L->dpu->outputBytes() : L->up->outputBytes();
-      shared::Write w;
-      w.tensor = t;
-      w.root = p.rootOf(t);
-      w.begin = p.offsetBytes(t);
-      w.own = w.begin + p.plainBytes(t);
+      shared::Write w = lies(t);
       w.end = std::max(w.own, w.begin + bytes);
+      if (pd.node && (*pd.node)["op"].asStr() == "CpuToNpu") w.same = puts_back(*pd.node, w);
       writes.push_back(w);
     }
     std::set<int> move;
     const shared::Write* clash[2];
-    for (size_t k : shared::apart(writes, clash)) move.insert(writes[k].tensor);
+    for (size_t k : shared::apart(writes, reads, tensors, clash)) move.insert(writes[k].tensor);
     const auto again = [&](int t, const std::string& what) {
       fail("tensor " + p.names[size_t(t)] + " " + what + ": a compiler fault of earlier versions; "
            "compile this model again with rcdl 0.13.1 or newer");
     };
     if (clash[0]) again(clash[0]->tensor, "shares its place with " + p.names[size_t(clash[1]->tensor)]);
+    if (const shared::Read* r = shared::unwritten(writes, reads)) again(r->what.tensor, "is read where nothing was written");
     std::vector<char> written(nt, 0);
     for (const shared::Write& w : writes) written[size_t(w.tensor)] = 1;
     for (size_t t = 0; t < nt; ++t) {

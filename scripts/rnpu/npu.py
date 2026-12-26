@@ -483,11 +483,13 @@ def _matmul_dyn(g, n):
 
 def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False, big=(), npu_attention=True,
          amax=None, int8_linear=False, pc_outputs=False, int8_gates=False, lut_once=False, npu_until=None,
-         int8_se16=False, gate_step_max=None, ksplit_linear=0):
+         int8_se16=False, gate_step_max=None, ksplit_linear=0, apart=()):
     """Decides which ONNX nodes become NPU nodes. Returns the Plan. With
     fp16, the float path: convolutions with ReLU, LeakyReLU or PReLU (the
     lookup table, the fused addend and the DPU-only operators are int8 only
-    so far), and views; everything else on the CPU."""
+    so far), and views; everything else on the CPU. apart: by their
+    output, concats whose inputs do not share a buffer, and additions no
+    convolution takes in."""
     P = Plan(g, ranges, act_q, wq, pixel_input, fp16)
     atom = 8 if fp16 else 16  # channels per 16-byte atom
     # --float-outputs: the convolutions that make a graph output (through
@@ -723,7 +725,7 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
         """The table chain after `out` into `conv`'s activation: (out, act
         fields) or None."""
         ch = table_chain(out)
-        if ch is None:
+        if ch is None or lut_step(ACT_TABLE, ch[1]) is None:  # (values past what a table's integers reach)
             return None
         tv = table_values(g, ch[0], out, ch[1], (amax or {}).get(out, 8.0))
         if tv is None:
@@ -764,6 +766,8 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
                     members.append(cs[0])
                     out = cs[0].outputs[0]
                     cs = cons.get(out, [])
+        if (conv.get("row_scale") or conv.get("col_scale")) and not (len(cs) == 1 and (act_ok(cs[0]) or [0])[0] == ACT_RELU):
+            cs = []  # (beside these factors the runtime takes ReLU only)
         prelu = None
         # (a PReLU per channel: fp16, and int8 in the BN stage without an
         # addend, its slopes as int16 round(slope 2^14), so in [-2, 2); one
@@ -1492,6 +1496,8 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
             return None
         x, m = n.inputs
         xs, ms = g.shape.get(x), g.shape.get(m)
+        if n.op == "Add" and P.q(x)[0] != 1.0:  # (the EW stage adds x as it is)
+            return None
         if m not in g.consts or not npu_made(x) or not is_act4(x) or len(xs) != 4 or list(ms[2:]) != list(xs[2:]) or \
                 ms[0] != 1 or ms[1] not in (1, xs[1]) or not fits_cbuf(ms[1], xs[3], 1, 1, 1, xs[1], True, False, H=xs[2]):
             return None
@@ -1567,12 +1573,9 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
             cm = const_map(n)
             if cm is not None:
                 x, m, w = cm
-                sx = P.q(x)[0]
-                take(Op("conv", n, [n], [m], n.outputs[0], w=w if n.op == "Mul" else w / np.float32(sx), wname=None, b=None,
+                take(Op("conv", n, [n], [m], n.outputs[0], w=w, wname=None, b=None,
                         kh=1, kw=1, sh=1, sw=1, pads=[0, 0, 0, 0], dw=False, pix=False, act=ACT_NONE, relu=False,
                         add=x, add_mul=n.op == "Mul", prelu=None, lut_step=None))
-                if n.op == "Add" and sx != 1.0:
-                    P.f16s[n.outputs[0]] = sx
                 continue
             tm = token_mask(n)
             if tm is not None:
@@ -1695,7 +1698,7 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
     # activation and nothing else reads it; else it is an NPU Add of its own.
     conv_by_out = {op.out: op for op in P.ops if op.kind == "conv"}
     for n in g.nodes:
-        if fp16 or id(n) in taken or n.op != "Add" or len(n.inputs) != 2:
+        if fp16 or id(n) in taken or n.op != "Add" or len(n.inputs) != 2 or n.outputs[0] in apart:
             continue
         cands = []
         for t, other in ((n.inputs[0], n.inputs[1]), (n.inputs[1], n.inputs[0])):
@@ -1788,7 +1791,7 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
                 P.f16s[n.outputs[0]] = scales.pop()
             elif len(scales) > 1:
                 op.rescale = {t for t in n.inputs if P.q(t)[0] != 1.0}
-        elif n.op == "Split" and n.attr("axis", 0) in (1, -3) and is_act4(x) and len(g.shape[x]) == 4:
+        elif n.op == "Split" and n.attr("axis", 0) in (1, -3) and is_act4(x) and len(g.shape[x]) == 4 and x not in P.rows:
             take(Op("split", n, [n], [x], None, outs=list(n.outputs)))
             if fp16 and P.q(x)[0] != 1.0:
                 P.f16s.update({o: P.q(x)[0] for o in n.outputs})
@@ -1801,7 +1804,7 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
             P.rows.update(n.outputs)
             if P.q(x)[0] != 1.0:
                 P.f16s.update({o: P.q(x)[0] for o in n.outputs})
-        elif n.op == "Slice" and is_act4(x) and len(g.shape[x]) == 4 and len(n.inputs) >= 3 and \
+        elif n.op == "Slice" and is_act4(x) and len(g.shape[x]) == 4 and x not in P.rows and len(n.inputs) >= 3 and \
                 all(g.is_const(i) for i in n.inputs[1:] if i):
             st = [int(v) for v in np.asarray(g.consts[n.inputs[1]]).reshape(-1)]
             axes = [int(v) for v in np.asarray(g.consts[n.inputs[3]]).reshape(-1)] if len(n.inputs) > 3 and \
@@ -1814,7 +1817,7 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
                 take(Op("split", n, [n], [x], None, outs=[n.outputs[0]], start=start))
                 if fp16 and P.q(x)[0] != 1.0:
                     P.f16s[n.outputs[0]] = P.q(x)[0]
-        elif n.op == "ReduceSum" and is_act4(x) and g.shape[x][1] >= 2 and n.attr("keepdims", 1) == 1 and \
+        elif n.op == "ReduceSum" and is_act4(x) and x not in P.rows and g.shape[x][1] >= 2 and n.attr("keepdims", 1) == 1 and \
                 (fp16 or P.has_q(n.outputs[0])) and \
                 ((len(n.inputs) > 1 and n.inputs[1] and [int(v) % 4 for v in np.asarray(g.consts[n.inputs[1]]).reshape(-1)] == [1])
                  or n.attr("axes") in ([1], [-3])):
@@ -1945,11 +1948,13 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
                 P.f16s.pop(t, None)
         for _ in range(len(P.ops) + 1):
             before = dict(P.f16s)
-            for op in P.ops:
-                if op.kind == "split":
+            for op in list(P.ops):
+                if op.kind == "alias":  # (the same numbers under another name)
+                    put(op.out, P.q(op.ins[0])[0])
+                elif op.kind == "split":
                     for o in op.outs:
                         put(o, P.q(op.ins[0])[0])
-                elif op.kind in ("pool", "up"):
+                elif op.kind in ("pool", "up", "chmul"):
                     for t in list(getattr(op, "mids", [])) + [op.out]:
                         put(t, P.q(op.ins[0])[0])
                 elif op.kind == "concat":
@@ -1958,9 +1963,15 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
                     op.rescale = {t for t in op.ins if P.q(t)[0] != 1.0} if len(scales) > 1 else set()
                 elif op.kind == "add" and len(op.ins) == 2:
                     sa, sb = P.q(op.ins[0])[0], P.q(op.ins[1])[0]
-                    if not op.mul and sa != sb and any(t in P.rows for t in op.ins):
-                        die(f"{op.anchor.name}: a sum of token tensors in two units ({sa:g}, {sb:g})")
-                    put(op.out, sa * sb if op.mul else max(sa, sb))  # (maps: the finer converted, emit)
+                    so = sa * sb if op.mul else max(sa, sb)
+                    if (not op.mul and sa != sb and any(t in P.rows for t in op.ins)) or \
+                            (so != 1.0 and float((amax or {}).get(op.out, 8.0)) / so > 30000.0):
+                        # (tokens in two units, or integers past fp16: the CPU's)
+                        P.ops.remove(op)
+                        _untake(P, op, taken)
+                        put(op.out, 1.0)
+                        continue
+                    put(op.out, so)  # (maps: the finer converted, emit)
             if P.f16s == before:
                 break
 
@@ -1977,6 +1988,20 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
             if not took:
                 break
             elementwise_pass()
+        restep()
+
+    # A LayerNorm or a linear layer holds a 4-D tensor by rows, its last axis
+    # as channels. An operator that takes it channels first, as ONNX has it,
+    # and was planned before it is the CPU's (Swin's shifted windows).
+    by_rows = [op for op in P.ops if op.kind in ("conv", "pool", "up", "add", "split") and not getattr(op, "pix", False) and
+               any(t in P.rows and len(g.shape[t]) == 4 for t in op.ins) and
+               not any(t in P.rows for t in getattr(op, "outs", [op.out]))]
+    for op in by_rows:
+        P.ops.remove(op)
+        _untake(P, op, taken)
+        for t in getattr(op, "outs", [op.out]):
+            P.f16s.pop(t, None)
+    if fp16 and by_rows:
         restep()
 
     # 3. Views: concat inputs and split outputs are slices of one buffer, at
@@ -1997,7 +2022,10 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
         ops = [op for op in P.ops if id(op) not in gone]
         made = {op.out for op in ops if op.out} | {o for op in ops if op.kind == "split" for o in op.outs} | \
             {d for op in ops for _, d in getattr(op, "copies", [])}
-        return {t for op in ops if op.kind in ("concat", "split") for t in getattr(op, "slot_ins", op.ins) if P.resolve(t) not in made}
+        return {P.resolve(t) for op in ops if op.kind in ("concat", "split") for t in getattr(op, "slot_ins", op.ins)} - made
+
+    def channels(t):
+        return (tchw(P, t) or (1,))[0]
 
     def writes_overlap(V, extra=()):
         spans = collections.defaultdict(list)
@@ -2008,7 +2036,7 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
                 written += [d for _, d in getattr(op, "copies", [])]
         for t in dict.fromkeys(written):
             root, off = V.find(t)
-            spans[root].append((off, off + (g.shape[t][1] if len(g.shape[t]) >= 2 else 1), t))
+            spans[root].append((off, off + channels(t), t))
         for items in spans.values():
             items.sort()
             for (a0, a1, ta), (b0, b1, tb) in zip(items, items[1:]):
@@ -2024,7 +2052,7 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
             for t in op.ins:
                 offs.append(off)
                 off += g.shape[t][1]
-            good = all(o % atom == 0 for o in offs) and all(t in npu_out for t in op.ins) and \
+            good = op.out not in apart and all(o % atom == 0 for o in offs) and all(t in npu_out for t in op.ins) and \
                 len(set(op.ins)) == len(op.ins)
             op.copies = []
             if good:
@@ -2033,7 +2061,8 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
                     trial.parent, trial.off = dict(P.views.parent), dict(P.views.off)
                     srcs = []
                     for t, o in zip(op.ins, offs):
-                        if (attempt == 1 and t in split_outs) or t in getattr(op, "rescale", ()):
+                        # (an alias is made in the buffer of the tensor it stands for)
+                        if (attempt == 1 and t in split_outs) or t in getattr(op, "rescale", ()) or t in P.alias:
                             d = t + ":slot"
                             g.shape[d] = g.shape[t]
                             srcs.append((t, d))
@@ -2074,17 +2103,40 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
                 gone.add(id(op))
                 _untake(P, op, taken)
                 continue
-            ok = True
-            for t, o in zip(op.outs, offs):
-                ok = ok and P.views.link(t, op.ins[0], o)
-            if not ok:
-                die(f"{op.anchor.name}: a split whose outputs are already slices elsewhere")
+            trial = Views()
+            trial.parent, trial.off = dict(P.views.parent), dict(P.views.off)
+            if not all([trial.link(t, P.resolve(op.ins[0]), o) for t, o in zip(op.outs, offs)]):
+                gone.add(id(op))  # (slices that already lie elsewhere)
+                _untake(P, op, taken)
+                continue
+            P.views = trial
             op.offs = offs
         keep.append(op)
     P.ops = keep
-    clash = writes_overlap(P.views)
-    if clash:
-        die(f"{clash[0]} and {clash[1]}: two NPU writes into the same buffer region")
+
+    def undo(t):
+        """A concat in t's buffer goes to the CPU: the last that takes one of
+        the two tensors t itself, or else only slices of them. There is one:
+        a split writes nothing, so without a concat a buffer has one writer."""
+        concats = [op for op in P.ops if op.kind == "concat"]
+        root = P.views.find(t[0])[0]
+        victim = ([op for op in concats if t[0] in op.slot_ins or t[1] in op.slot_ins] or
+                  [op for op in concats if P.views.find(op.out)[0] == root])[-1]
+        to_cpu(victim)
+
+    def to_cpu(op):
+        P.ops.remove(op)
+        _untake(P, op, taken)
+        P.views = Views()
+        for op in P.ops:
+            if op.kind == "concat":
+                for s, o in zip(op.slot_ins, op.offs):
+                    P.views.link(s, op.out, o)
+            elif op.kind == "split":
+                for s, o in zip(op.outs, op.offs):
+                    P.views.link(s, P.resolve(op.ins[0]), o)
+    while (clash := writes_overlap(P.views)) is not None:
+        undo(clash)
 
     # 4. One quantization per group of tensors a view, pool or upsample joins.
     uf = UnionFind()
@@ -2130,28 +2182,15 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
     #    would be clobbered after it was written falls back to the CPU. That
     #    counts whatever writes: an operator, a concat's copies into its slots
     #    (made where the concat is, after its other inputs), and the CPU, whose
-    #    tensors come over when they are first needed: at any time.
+    #    tensors come over when they are first needed.
+    #    First of all, a part lies in its buffer as the operators see it.
     while True:
-        bad = _written_over(P, order, from_cpu())
-        if bad is None:
+        if (op := _misplaced(P, from_cpu())) is not None:
+            to_cpu(op)
+        elif (bad := _written_over(P, order, from_cpu())) is not None:
+            undo(bad)
+        else:
             break
-        # Undo the concat that put the two in one buffer.
-        victim = None
-        for op in P.ops:
-            if op.kind == "concat" and (bad[0] in op.slot_ins or bad[1] in op.slot_ins):
-                victim = op
-        if victim is None:
-            die(f"{bad[0]}: its write in whole groups of channels would overwrite {bad[1]} in their shared buffer")
-        P.ops.remove(victim)
-        _untake(P, victim, taken)
-        P.views = Views()
-        for op in P.ops:
-            if op.kind == "concat":
-                for t, o in zip(op.slot_ins, op.offs):
-                    P.views.link(t, op.out, o)
-            elif op.kind == "split":
-                for t, o in zip(op.outs, op.offs):
-                    P.views.link(t, op.ins[0], o)
     # Convolutions the CPU alone reads (no activation, no addend, not a slice
     # of a shared buffer): each output channel can have its own step and zero
     # point (P.pc_out, filled by the caller from a channel-wise calibration),
@@ -2175,6 +2214,29 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
     return P
 
 
+def _misplaced(P, from_cpu):
+    """The rule for a tensor in another's buffer (a Concat's part, a Split's):
+    what writes it, or the CPU's copy, writes it there, under its own name, with
+    the buffer's place, picture size, channels and unit. A concat or split of
+    which that is not true, or None."""
+    made = {op.out for op in P.ops if op.kind != "alias"} | {o for op in P.ops if op.kind == "split" for o in op.outs} | \
+        {d for op in P.ops for _, d in getattr(op, "copies", [])} | set(from_cpu)
+    for op in P.ops:
+        if op.kind not in ("concat", "split"):
+            continue
+        whole = op.out if op.kind == "concat" else P.resolve(op.ins[0])
+        (root, off), (C, H, W) = P.views.find(whole), tchw(P, whole)
+        parts = op.slot_ins if op.kind == "concat" else op.outs
+        for t, o in zip(parts, op.offs):
+            c, h, w = tchw(P, t)
+            if t in P.alias or t not in made or whole not in made or P.views.find(t) != (root, off + o) or (h, w) != (H, W) or \
+                    o + c > C or P.q(t) != P.q(whole) or (t in P.f16t) != (whole in P.f16t):
+                return op
+        if op.kind == "concat" and [o + tchw(P, t)[0] for t, o in zip(parts, op.offs)] != list(op.offs[1:]) + [C]:
+            return op
+    return None
+
+
 def _written_over(P, order, from_cpu):
     """(tensor, other) where the later written tensor spills over the other, or None."""
     g, atom, group = P.g, 8 if P.fp16 else 16, 16 if P.fp16 else 32
@@ -2182,7 +2244,7 @@ def _written_over(P, order, from_cpu):
 
     def add(t, at, group):
         root, off = P.views.find(t)
-        c = g.shape[t][1] if len(g.shape[t]) >= 2 else 1
+        c = (tchw(P, t) or (1,))[0]
         written[root].append((off, align(c, group), at, t))
     for op in P.ops:
         at = order[id(op.anchor)]
@@ -2192,8 +2254,12 @@ def _written_over(P, order, from_cpu):
         elif op.kind == "concat":
             for k, (_, d) in enumerate(getattr(op, "copies", [])):
                 add(d, (at, 1 + k), group)
+    first = {}  # a tensor of the CPU comes over before the first operator that takes it
+    for op in P.ops:
+        for t in map(P.resolve, op.ins):
+            first[t] = min(first.get(t, len(order)), order[id(op.anchor)])
     for t in sorted(from_cpu):
-        add(t, (-1, 0), atom)
+        add(t, (first.get(t, 0), -1), atom)
     bad = None
     for items in written.values():
         for off, ext, at, t in items:
@@ -2206,7 +2272,8 @@ def _written_over(P, order, from_cpu):
 def clashes(model):
     """The rule for tensors that share a buffer, checked in a finished file: of
     any two nodes that write into one, the later owns every channel it writes,
-    rounding included, and both hold the buffer's unit where it is read as one.
+    rounding included, both hold the buffer's unit where it is read as one, and
+    what is read has been written.
     [(what is wrong, the writer's tensor, the other tensor)]"""
     T, out, before = model["tensors"], [], collections.defaultdict(list)
 
@@ -2214,6 +2281,12 @@ def clashes(model):
         root = T[t].get("root", -1)
         return (t, 0) if root < 0 else (root, T[t]["off"])
     for nd in model["nodes"]:
+        for t in nd["in"]:
+            if t < 0 or T[t].get("where") != "npu" or T[t].get("fmt") not in ("f16", "i8"):
+                continue
+            (root, off), c = place(t), T[t]["c"]
+            if len({k for _, o0, o1 in before[root] for k in range(max(o0, off), min(o1, off + c))}) < c:
+                out.append(("a part that nothing writes", T[t]["name"], T[root]["name"]))
         if nd["op"] == "NpuToCpu" or not (nd["op"].startswith("Npu") or nd["op"] == "CpuToNpu"):
             continue
         for t in nd["out"]:
@@ -2226,12 +2299,67 @@ def clashes(model):
             for u, o0, o1 in before[root]:
                 if u != t and o0 < own and off < o1:
                     out.append(("two tensors in one place", T[t]["name"], T[u]["name"]))
-                elif u != t and own <= o0 < end:
+                if u != t and own < o1 and o0 < end and own < end:
                     out.append(("written over", T[t]["name"], T[u]["name"]))
             before[root].append((t, off, own))
     for t, e in enumerate(T):
         if e.get("where") == "npu" and e["fmt"] == "f16" and e.get("root", -1) >= 0 and e["q"][0] != T[e["root"]]["q"][0]:
             out.append(("another unit", e["name"], T[e["root"]]["name"]))
+    return out
+
+
+TOO_LARGE = "an addend too large beside the convolution's own values"
+
+
+def refused(model):
+    """What the runtime would refuse when it loads the finished file (model.cc, conv.cc): shapes, formats and
+    units that do not belong together, and what no register holds. [(the node's output, what is wrong)]"""
+    T, out = model["tensors"], []
+    differs = lambda a, b: abs(float(a) / float(b) - 1.0) > 1e-6  # noqa: E731
+    for nd in model["nodes"]:
+        op = nd["op"]
+        if op not in ("NpuConv", "NpuPool", "NpuUpsample", "NpuAdd"):
+            continue
+        x, y = T[nd["in"][0]], T[nd["out"][0]]
+        second = T[nd["in"][1]] if len(nd["in"]) > 1 and nd["in"][1] >= 0 else None
+        why = []
+        if op == "NpuConv":
+            f16, act, factors = bool(nd.get("fp16")), nd["act"], nd.get("row_scale") or nd.get("col_scale")
+            table = act not in (ACT_NONE, ACT_RELU, ACT_LEAKY)
+            (kh, kw), (dh, dw), p = (nd["kh"], nd["kw"]), nd.get("dil", [1, 1]), nd["pads"]
+            if "pixels" not in nd and [nd["in_c"], nd["in_h"], nd["in_w"]] != [x["c"], x["h"], x["w"]]:
+                why.append("the input's shape")
+            if nd["out_c"] != y["c"]:
+                why.append("the output's channels")
+            if not nd.get("deconv") and "max_pool" not in nd and \
+                    [(nd["in_h"] + p[0] + p[1] - (kh - 1) * dh - 1) // nd["sh"] + 1,
+                     (nd["in_w"] + p[2] + p[3] - (kw - 1) * dw - 1) // nd["sw"] + 1] != [y["h"], y["w"]]:
+                why.append("the output's shape")
+            if ("pixels" not in nd and (x["fmt"] == "f16") != f16) or (y["fmt"] == "f16") != f16:
+                why.append("a tensor in another format")
+            if f16 and table and (not nd.get("lut_step") or differs(y["q"][0], nd["lut_step"])):
+                why.append("a table's output in another unit than its step")
+            if f16 and nd["add"] and (second is None or y["q"][0] != 1.0 or (not nd.get("add_mul") and second["q"][0] != 1.0)):
+                why.append("an addend or its sum in another unit than 1")
+            if not f16 and nd["add"]:  # (computeAddendConvert: 16 bits for the addend's step in the largest channel's)
+                unit = nd["in_q"][0] * max(list(nd.get("w_scales") or []) or [nd["w_q"][0]]) * (0.5 if nd.get("w_scales") else 1.0)
+                if nd["add_q"][0] > 32767 * unit:
+                    why.append(TOO_LARGE)
+            if factors and (f16 or nd["add"] or nd.get("deconv") or nd.get("prelu") or act != ACT_NONE):
+                why.append("factors per row or column beside an activation or an addend")
+            if not (1 <= kh <= 16 and 1 <= kw <= 16 and 1 <= nd["sh"] <= 7 and 1 <= nd["sw"] <= 7 and max(dh, dw) <= 31):
+                why.append("a kernel past 16, a stride past 7 or a dilation past 31")
+        else:
+            if x["fmt"] != y["fmt"] or (second is not None and second["fmt"] != y["fmt"]):
+                why.append("tensors in different formats")
+            if x["c"] != y["c"]:
+                why.append("another number of channels")
+            if y["fmt"] == "f16":
+                both = [float(t["q"][0]) for t in (x, second) if t is not None]
+                want = both[0] * both[1] if nd.get("mul") else both[0]
+                if differs(y["q"][0], want) or (not nd.get("mul") and len(set(both)) > 1):
+                    why.append("units that do not belong together")
+        out += [(y["name"], w) for w in why]
     return out
 
 

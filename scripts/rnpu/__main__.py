@@ -864,7 +864,7 @@ def emit(em, g, inputs, P=None, args_=None):
     return in_specs
 
 
-def main(argv=None):
+def main(argv=None, apart=()):
     ap = argparse.ArgumentParser(prog="rnpu", description=__doc__.split("\n\n")[0])
     ap.add_argument("onnx")
     ap.add_argument("out")
@@ -1031,7 +1031,7 @@ def main(argv=None):
                        int8=os.environ.get("RNPU_FUSION", "1") != "0")
         P = npu.plan(g, ranges, act_q, wq, pixel_input=pix, float_outputs=args.float_outputs, int8_gates=args.int8_gates,
                      npu_until=args.npu_until, int8_se16=args.int8_se16,
-                     int8_linear=args.int8_linear, pc_outputs=args.pc_outputs and bool(cal))
+                     int8_linear=args.int8_linear, pc_outputs=args.pc_outputs and bool(cal), apart=apart)
         if args.pc_outputs and cal:
             names = [op.out for op in P.ops if getattr(op, "pc", False)]
             rng_ch = calib.calibrate_channels(g_ref, cal, names, args.calib_method)
@@ -1095,7 +1095,7 @@ def main(argv=None):
             del vals
             return g, npu.plan(g, {}, {}, {}, pixel_input=None, fp16=True, big=big, npu_attention=not args.cpu_attention,
                                lut_once=args.lut_once, npu_until=args.npu_until,
-                               amax=amax, gate_step_max=args.gate_step_max, ksplit_linear=args.ksplit_linear)
+                               amax=amax, gate_step_max=args.gate_step_max, ksplit_linear=args.ksplit_linear, apart=apart)
         # (operators the NPU has no unit for, written with the ones it has)
         g = legal.legalize(g, planned, log=lambda m: print("rnpu: " + m), mode=args.legal)
         g, P = planned(g)
@@ -1106,9 +1106,23 @@ def main(argv=None):
     in_specs = emit(em, g, inputs, P, args)
     model = {"inputs": in_specs, "outputs": [em.tensor(o) for o in g.outputs], "tensors": em.tensors,
              "nodes": em.nodes}
+    # The finished file is checked as well. What the plan missed is planned
+    # again, without the concats of that buffer.
     from . import npu
     for what, a, b in npu.clashes(model)[:1]:
-        die(f"{a}: {what}, {b} (a fault of this compiler: please report the model)")
+        root = P.views.find(a.rsplit("@npu", 1)[0])[0]
+        more = {op.out for op in P.ops if op.kind == "concat" and P.views.find(op.out)[0] == root} - set(apart)
+        if not more:
+            die(f"{a}: {what}, {b} (a fault of this compiler: please report the model)")
+        return main(argv, set(apart) | more)
+    faults = npu.refused(model)
+    # (such an addition is an operator of its own: MobileViTv2)
+    own = {n.outputs[0] for t, what in faults if what == npu.TOO_LARGE for op in P.ops
+           if op.out and f"{op.out}@npu" == t for n in op.members if n.op == "Add"} - set(apart)
+    if own:
+        return main(argv, set(apart) | own)
+    for t, what in faults[:1]:
+        die(f"{t}: {what}; the runtime would refuse this file (a fault of this compiler: please report the model)")
     with open(args.out, "wb") as f:
         f.write(mpack.dumps(model))
     ops = {}

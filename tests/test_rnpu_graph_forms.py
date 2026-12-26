@@ -22,7 +22,7 @@ ort = pytest.importorskip("onnxruntime")
 from onnx import TensorProto as T, helper as h, numpy_helper as nh, save  # noqa: E402
 
 import rnpu.__main__ as compiler  # noqa: E402
-from rnpu import ir  # noqa: E402
+from rnpu import ir, mpack, npu  # noqa: E402
 
 RUN = ROOT / "build" / "npu_run"
 ON_BOARD = RUN.exists() and platform.machine() == "aarch64" and sys.platform == "linux"
@@ -766,7 +766,6 @@ def test_one_row_against_large_weights_reads_them_in_fp16(tmp_path):
     """A decoder's one token through Linear layers (Moonshine's step): a
     MatMul by constant weights of 256K values or more against a few rows is
     marked, and on the CPU its weights are read in fp16, half the traffic."""
-    from rnpu import mpack
     rng = np.random.default_rng(18)
     w1, w2 = _w(rng, 1024, 512).T.copy(), _w(rng, 2048, 1024).T.copy()  # [512, 1024], [1024, 2048]
     m = _model([h.make_node("MatMul", ["x", "w1"], ["a"]), h.make_node("Relu", ["a"], ["r"]),
@@ -782,7 +781,6 @@ def test_one_row_against_large_weights_reads_them_in_fp16(tmp_path):
 
 
 def _cpu_ops(tmp_path):
-    from rnpu import mpack
     return [n["op"] for n in mpack.loads((tmp_path / "m.rnpu").read_bytes())["nodes"]
             if not n["op"].startswith("Npu") and n["op"] not in ("CpuToNpu", "NpuToCpu", "Preprocess")]
 
@@ -1079,3 +1077,94 @@ def test_a_sum_of_two_long_rows_on_the_npu(tmp_path):
     got, text = _compile_run(m, tmp_path, [x], ["--precision", "fp16", "--plain-inputs", "--input-type", "f32"])
     assert "NpuAdd" in text and " Add:" not in text, text
     assert _cos(got[0], want) > 0.9999
+
+
+def _info(name, shape):
+    return h.make_tensor_value_info(name, T.FLOAT, shape)
+
+
+def _pool_without_its_padding(act):
+    """An average pool that leaves out its padding has factors per row and column; int8, beside no activation but ReLU."""
+    r = np.random.default_rng(5)
+    w = nh.from_array((r.standard_normal((24, 3, 3, 3)) / 5).astype(np.float32), "w")
+    n = [h.make_node("Conv", ["x", "w"], ["y"], pads=[1] * 4),
+         h.make_node("AveragePool", ["y"], ["p"], kernel_shape=[3, 3], pads=[1] * 4), h.make_node(act, ["p"], ["z"])]
+    return _model(n, [_info("x", [1, 3, 20, 20])], [_info("z", [1, 24, 20, 20])], [w], opset=17), \
+        r.uniform(-1, 1, (1, 3, 20, 20)).astype(np.float32)
+
+
+def _past_the_table():
+    """A SiLU with values above a thousand, as in a MobileViTv2: more than a table's integers reach."""
+    r = np.random.default_rng(6)
+    w = nh.from_array((40 * r.standard_normal((16, 8, 3, 3))).astype(np.float32), "w")
+    n = [h.make_node("Conv", ["x", "w"], ["y"], pads=[1] * 4), h.make_node("Sigmoid", ["y"], ["s"]), h.make_node("Mul", ["y", "s"], ["z"])]
+    return _model(n, [_info("x", [1, 8, 12, 14])], [_info("z", [1, 16, 12, 14])], [w], opset=17), \
+        (4 * r.standard_normal((1, 8, 12, 14))).astype(np.float32)
+
+
+def _small_beside_large():
+    """A convolution of hundredths added to values of thousands: more than the int8 addend's 16 bits span."""
+    r = np.random.default_rng(8)
+    ks = [nh.from_array((v * r.standard_normal((16, c, 1, 1))).astype(np.float32), k) for k, v, c in (("w", 900, 8), ("u", 0.01, 8), ("v", 0.01, 16))]
+    n = [h.make_node("Conv", ["x", "w"], ["big"]), h.make_node("Conv", ["x", "u"], ["s"]), h.make_node("Conv", ["s", "v"], ["t"]),
+         h.make_node("Add", ["big", "t"], ["z"])]
+    return _model(n, [_info("x", [1, 8, 12, 14])], [_info("z", [1, 16, 12, 14])], ks, opset=17), \
+        r.uniform(-1, 1, (1, 8, 12, 14)).astype(np.float32)
+
+
+def _part_of_rows(op, C):
+    """A LayerNorm over the last axis, then its rows cut or added up, as in a Swin."""
+    r = np.random.default_rng(7)
+    ks = [nh.from_array(np.ones(C, np.float32), "k")] + \
+        [nh.from_array(np.array(v, np.int64), k) for k, v in (("a", [3]), ("e", [16]), ("c", [1]), ("sp", [4, 12]))]
+    n = [h.make_node("LayerNormalization", ["x", "k"], ["y"], axis=-1)]
+    if op == "Conv":
+        n, H = n + [h.make_node("Conv", ["y", "w"], ["z"], pads=[1] * 4)], 24
+        ks.append(nh.from_array((r.standard_normal((24, 16, 3, 3)) / 12).astype(np.float32), "w"))
+    elif op == "MaxPool":
+        n, H = n + [h.make_node("MaxPool", ["y"], ["z"], kernel_shape=[3, 3], pads=[1] * 4)], 16
+    elif op == "Slice":
+        n, H = n + [h.make_node("Slice", ["y", "a", "e", "c"], ["z"])], 13
+    elif op == "Split":
+        n, H = n + [h.make_node("Split", ["y", "sp"], ["u", "z"], axis=1)], 12
+    else:
+        n, H = n + [h.make_node("ReduceSum", ["y", "c"], ["z"], keepdims=1)], 1
+    return _model(n, [_info("x", [1, 16, 16, C])], [_info("z", [1, H, 16, C])], ks, opset=17), \
+        r.standard_normal((1, 16, 16, C)).astype(np.float32)
+
+
+REFUSED = {f"pool, {a}": (lambda a=a: _pool_without_its_padding(a), "int8") for a in ("Sigmoid", "LeakyRelu", "HardSwish", "Relu")}
+REFUSED["past the table"] = (_past_the_table, "fp16")
+REFUSED["small beside large"] = (_small_beside_large, "int8")
+REFUSED.update({f"rows, {op} {C}": (lambda op=op, C=C: _part_of_rows(op, C), "fp16") for op in ("Slice", "Split", "ReduceSum", "Conv", "MaxPool") for C in (16, 24)})
+
+
+def _args_of(x, tmp_path, precision):
+    args = ["--precision", precision, "--plain-inputs", "--input-type", "f32"]
+    if precision == "int8":
+        np.save(tmp_path / "cal.npy", x)
+        (tmp_path / "cal.txt").write_text(f"{tmp_path}/cal.npy\n")
+        args += ["--calib", str(tmp_path / "cal.txt")]
+    return args
+
+
+@pytest.mark.parametrize("form", REFUSED)
+def test_the_compiler_writes_nothing_the_runtime_refuses(tmp_path, form):
+    """It looks at its own file before it writes it: these forms gave files that did not load, or other numbers."""
+    make, precision = REFUSED[form]
+    m, x = make()
+    save(m, str(tmp_path / "m.onnx"))
+    np.savez(tmp_path / "s.npz", in0=x)
+    with contextlib.redirect_stdout(io.StringIO()):
+        compiler.main([str(tmp_path / "m.onnx"), str(tmp_path / "m.rnpu"), "--sample", str(tmp_path / "s.npz")] + _args_of(x, tmp_path, precision))
+    assert not npu.refused(mpack.loads((tmp_path / "m.rnpu").read_bytes()))
+
+
+@board
+@pytest.mark.parametrize("form", REFUSED)
+def test_forms_the_runtime_refused(tmp_path, form):
+    make, precision = REFUSED[form]
+    m, x = make()
+    got, _ = _compile_run(m, tmp_path, [x], _args_of(x, tmp_path, precision))
+    want = _ort(m, [x])[0]
+    assert np.abs(got[0].reshape(want.shape) - want).max() < (0.05 if precision == "int8" else 0.01) * np.abs(want).max()
