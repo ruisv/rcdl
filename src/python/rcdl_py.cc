@@ -1491,6 +1491,7 @@ NB_MODULE(rcdl_py, m) {
            "is written there shows up in them. draw_rects does this itself; fd changes")
       .def("release", &rcdl::VideoFrame::reset,
            "Return the buffer to the decoder pool now; holding frames stalls decoding")
+      .def("reset", &rcdl::VideoFrame::reset, "The same as release(), under its C++ name")
       .def("__repr__", [](const rcdl::VideoFrame& f) { return f.describe(); })
       .def(
           "to_numpy",
@@ -1903,13 +1904,14 @@ NB_MODULE(rcdl_py, m) {
           "width"_a, "height"_a, "format"_a = "nv12", "quality"_a = 80)
       .def(
           "encode",
-          [](rcdl::JpegEncoder& j, const Contig& img, int w, int h, const std::string& fmt,
+          [](rcdl::JpegEncoder& j, const Contig& img, int w, int h, const std::optional<std::string>& fmt,
              int wstride, int hstride) {
-            // The encoder already knows its size; -1 means "use it", so a caller
-            // does not have to repeat what it passed to the constructor.
+            // The encoder already knows its size and format; -1 and None mean "use them",
+            // so a caller does not have to repeat what it passed to the constructor.
             if (w <= 0) w = j.width();
             if (h <= 0) h = j.height();
-            const rcdl::ImageView v = viewFromArray(img, w, h, fmt, wstride, hstride);
+            const rcdl::ImageView v =
+                viewFromArray(img, w, h, fmt ? *fmt : std::string(pyFormatName(j.format())), wstride, hstride);
             std::vector<std::uint8_t> out;
             {
               nb::gil_scoped_release nogil;
@@ -1917,8 +1919,8 @@ NB_MODULE(rcdl_py, m) {
             }
             return nb::bytes(reinterpret_cast<const char*>(out.data()), out.size());
           },
-          "image"_a, "w"_a = -1, "h"_a = -1, "fmt"_a = "nv12", "wstride"_a = 0,
-          "hstride"_a = 0)
+          "image"_a, "w"_a = -1, "h"_a = -1, "fmt"_a = nb::none(), "wstride"_a = 0,
+          "hstride"_a = 0, "One image as a JPEG file (bytes); fmt: what the encoder was made for")
       .def(
           "encode_frame",
           [](rcdl::JpegEncoder& j, const rcdl::VideoFrame& f) {

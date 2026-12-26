@@ -57,6 +57,8 @@ class JpegEncoder {
 
   int width() const noexcept;
   int height() const noexcept;
+  /// The source format it was made for.
+  PixelFormat format() const noexcept;
 
  private:
   struct Impl;

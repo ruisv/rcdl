@@ -226,9 +226,9 @@ picture ends.
 | | |
 |---|---|
 | `VideoDecoder(codec="h264", format="nv12", external_buffers=True, buffer_count=0, extra_buffers=4, immediate_out=False, fast_first_frame=None, pool_heap="system", software_fallback=True)` | `.feed(bytes)` / `.receive(timeout_ms)` / `.flush()` / `.reset()`, `.grow_for_speed(on)`, `.pool_heap`, `.frames_decoded`, `.frames_dropped`, `.uses_software` |
-| `VideoFrame` | `.width .height .width_stride .height_stride .fd .format .pts_us .below_4g .yuv_range .yuv_matrix`, `.to_numpy()`, `.letterbox(w, h)`, `.draw_rects(boxes, color, thickness=2, backend="auto")`, `.make_writable()`, `.release()` |
+| `VideoFrame` | `.width .height .width_stride .height_stride .fd .format .pts_us .below_4g .yuv_range .yuv_matrix`, `.to_numpy()`, `.letterbox(w, h)`, `.draw_rects(boxes, color, thickness=2, backend="auto")`, `.make_writable()`, `.release()` (the same as `.reset()`) |
 | `VideoEncoder(width, height, codec="h264", bitrate_kbps=4000, rc="cbr", studio_range=None, matrix="auto")` | `.feed_frame(frame)` (zero copy) / `.feed(array, w, h)` / `.receive()` / `.flush()` / `.extra_data` / `.last_packet_was_keyframe` |
-| `JpegEncoder(w, h, quality=80)` / `JpegDecoder()` | `.encode(array)` / `.encode_frame(frame)` / `.decode(bytes)` |
+| `JpegEncoder(w, h, format="nv12", quality=80)` / `JpegDecoder()` | `.encode(array)` / `.encode_frame(frame)` / `.decode(bytes)` |
 
 `feed()` returning `False` is **back-pressure, not an error**: drain and retry.
 

@@ -41,3 +41,7 @@ def test_codec_names_in_any_case(make):
         pytest.fail(str(e))
     except RuntimeError:
         pass
+
+
+def test_a_frame_has_reset_like_in_cpp():
+    assert "release()" in rcdl.VideoFrame.reset.__doc__

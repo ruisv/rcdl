@@ -49,7 +49,7 @@ The binding surface these tests assume
         .extra_data -> bytes   .width .height .frames_encoded -> int  .codec -> str
 
     rcdl.JpegEncoder(width, height, format="nv12", quality=80)
-        .encode(image, fmt="nv12") -> bytes
+        .encode(image, fmt=None) -> bytes   # None: the format it was made for
         .encode_frame(frame: VideoFrame) -> bytes                       # zero copy
     rcdl.JpegDecoder(format="nv12")
         .decode(data: bytes) -> VideoFrame | None
@@ -361,6 +361,16 @@ def test_jpeg_encode_decode_roundtrip():
         assert db > 35.0, f"luma PSNR {db:.2f} dB after a q=90 round trip"
     finally:
         frame.release()
+
+
+def test_the_jpeg_encoder_takes_its_own_format_by_default():
+    require_bindings("JpegEncoder")
+    w, h = 640, 480
+    bgr = np.random.default_rng(1).integers(0, 256, (h, w, 3), dtype=np.uint8)
+    assert rcdl.JpegEncoder(w, h, format="bgr888").encode(bgr) == rcdl.JpegEncoder(w, h, format="bgr888").encode(
+        bgr, fmt="bgr888")
+    with pytest.raises((ValueError, RuntimeError)):
+        rcdl.JpegEncoder(w, h, format="bgr888").encode(synthetic_nv12(w, h), fmt="nv12")
 
 
 def test_an_mjpeg_stream_decodes_through_the_video_decoder():

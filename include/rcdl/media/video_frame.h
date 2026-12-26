@@ -58,7 +58,7 @@ class VideoFrame {
   std::uint64_t index() const noexcept { return index_; }
 
   /// Map the buffer for CPU access and open a coherency window. Returns the
-  /// mapped pointer. Pair with `endCpuAccess()`.
+  /// mapped pointer. Pair with `endCpuRead()`.
   const std::uint8_t* beginCpuRead();
   void endCpuRead();
 
