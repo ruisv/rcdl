@@ -420,34 +420,122 @@ void fromNpu(const half* src, int M, int rows, int N, float* y, int ld, int t0 =
     }
 }
 
+/// Single-row fallback for toNpu8 (used when M < 4, decode M=1/2, and unaligned/tail rows).
+inline void toNpu8Row(const float* x, int ld, int rows, int M, int K, int8_t* dst, float* xs, int t) {
+  if (t >= rows) {
+    for (int g = 0; g < K / 16; ++g) std::memset(dst + (size_t(g) * M + t) * 16, 0, 16);
+    xs[t] = 0.f;
+    return;
+  }
+  const float* s = x + size_t(t) * ld;
+  float32x4_t m4 = vdupq_n_f32(0.f);
+  for (int c = 0; c < K; c += 4) m4 = vmaxq_f32(m4, vabsq_f32(vld1q_f32(s + c)));
+  const float m = vmaxvq_f32(m4);
+  const float sc = m > 0.f ? m / 127.f : 1.f, inv = 1.f / sc;
+  xs[t] = sc;
+  // clamp, then round to nearest even (vcvtnq, as nearbyint): the same as rounding first
+  const float32x4_t iv = vdupq_n_f32(inv), lim = vdupq_n_f32(127.f), nlim = vdupq_n_f32(-127.f);
+  for (int g = 0; g < K / 16; ++g) {
+    const float* sg = s + g * 16;
+    int32x4_t q[4];
+    for (int u = 0; u < 4; ++u)
+      q[u] = vcvtnq_s32_f32(vminq_f32(vmaxq_f32(vmulq_f32(vld1q_f32(sg + 4 * u), iv), nlim), lim));
+    const int16x8_t h0 = vcombine_s16(vmovn_s32(q[0]), vmovn_s32(q[1]));
+    const int16x8_t h1 = vcombine_s16(vmovn_s32(q[2]), vmovn_s32(q[3]));
+    vst1q_s8(dst + (size_t(g) * M + t) * 16, vcombine_s8(vmovn_s16(h0), vmovn_s16(h1)));
+  }
+}
+
 /// Rows of K floats -> int8 per row (symmetric, scale = max|x| / 127, round
 /// half to even) in the NPU's int8 layout, [K/16][M][16]; the scales to `xs`.
-/// Pixels t0..t1 (all: t1 < 0).
+/// Pixels t0..t1 (all: t1 < 0). Tiles 4 aligned rows into full 64B cache-line writes.
 void toNpu8(const float* x, int ld, int rows, int M, int K, int8_t* dst, float* xs, int t0 = 0, int t1 = -1) {
   if (t1 < 0) t1 = M;
-  for (int t = t0; t < t1; ++t) {
+  if (M < 4 || t1 - t0 < 4) {
+    for (int t = t0; t < t1; ++t) toNpu8Row(x, ld, rows, M, K, dst, xs, t);
+    return;
+  }
+  int t = t0;
+  while (t < t1 && (t & 3) != 0) toNpu8Row(x, ld, rows, M, K, dst, xs, t++);
+  const float32x4_t lim = vdupq_n_f32(127.f), nlim = vdupq_n_f32(-127.f);
+  const int ng = K / 16;
+  for (; t + 4 <= t1; t += 4) {
     if (t >= rows) {
-      for (int g = 0; g < K / 16; ++g) std::memset(dst + (size_t(g) * M + t) * 16, 0, 16);
-      xs[t] = 0.f;
+      xs[t] = xs[t + 1] = xs[t + 2] = xs[t + 3] = 0.f;
+      for (int g = 0; g < ng; ++g) std::memset(dst + (size_t(g) * M + t) * 16, 0, 64);
       continue;
     }
-    const float* s = x + size_t(t) * ld;
-    float32x4_t m4 = vdupq_n_f32(0.f);
-    for (int c = 0; c < K; c += 4) m4 = vmaxq_f32(m4, vabsq_f32(vld1q_f32(s + c)));
-    const float m = vmaxvq_f32(m4);
-    const float sc = m > 0.f ? m / 127.f : 1.f, inv = 1.f / sc;
-    xs[t] = sc;
-    // clamp, then round to nearest even (vcvtnq, as nearbyint): the same as rounding first
-    const float32x4_t iv = vdupq_n_f32(inv), lim = vdupq_n_f32(127.f), nlim = vdupq_n_f32(-127.f);
-    for (int g = 0; g < K / 16; ++g) {
-      const float* sg = s + g * 16;
-      int32x4_t q[4];
-      for (int u = 0; u < 4; ++u)
-        q[u] = vcvtnq_s32_f32(vminq_f32(vmaxq_f32(vmulq_f32(vld1q_f32(sg + 4 * u), iv), nlim), lim));
-      const int16x8_t h0 = vcombine_s16(vmovn_s32(q[0]), vmovn_s32(q[1]));
-      const int16x8_t h1 = vcombine_s16(vmovn_s32(q[2]), vmovn_s32(q[3]));
-      vst1q_s8(dst + (size_t(g) * M + t) * 16, vcombine_s8(vmovn_s16(h0), vmovn_s16(h1)));
+    if (t + 4 <= rows) {
+      float32x4_t iv[4];
+      const float* sr[4];
+      for (int r = 0; r < 4; ++r) {
+        const float* s = x + size_t(t + r) * ld;
+        sr[r] = s;
+        float32x4_t m4 = vdupq_n_f32(0.f);
+        for (int c = 0; c < K; c += 4) m4 = vmaxq_f32(m4, vabsq_f32(vld1q_f32(s + c)));
+        const float m = vmaxvq_f32(m4);
+        const float sc = m > 0.f ? m / 127.f : 1.f;
+        xs[t + r] = sc;
+        iv[r] = vdupq_n_f32(1.f / sc);
+      }
+      for (int g = 0; g < ng; ++g) {
+        int8x16_t out[4];
+        for (int r = 0; r < 4; ++r) {
+          const float* sg = sr[r] + g * 16;
+          int32x4_t q[4];
+          for (int u = 0; u < 4; ++u)
+            q[u] = vcvtnq_s32_f32(vminq_f32(vmaxq_f32(vmulq_f32(vld1q_f32(sg + 4 * u), iv[r]), nlim), lim));
+          const int16x8_t h0 = vcombine_s16(vmovn_s32(q[0]), vmovn_s32(q[1]));
+          const int16x8_t h1 = vcombine_s16(vmovn_s32(q[2]), vmovn_s32(q[3]));
+          out[r] = vcombine_s8(vmovn_s16(h0), vmovn_s16(h1));
+        }
+        int8_t* o = dst + (size_t(g) * M + t) * 16;
+        vst1q_s8(o, out[0]);
+        vst1q_s8(o + 16, out[1]);
+        vst1q_s8(o + 32, out[2]);
+        vst1q_s8(o + 48, out[3]);
+      }
+    } else {
+      const int live = rows - t;
+      float32x4_t iv[4];
+      const float* sr[4] = {};
+      for (int r = 0; r < live; ++r) {
+        const float* s = x + size_t(t + r) * ld;
+        sr[r] = s;
+        float32x4_t m4 = vdupq_n_f32(0.f);
+        for (int c = 0; c < K; c += 4) m4 = vmaxq_f32(m4, vabsq_f32(vld1q_f32(s + c)));
+        const float m = vmaxvq_f32(m4);
+        const float sc = m > 0.f ? m / 127.f : 1.f;
+        xs[t + r] = sc;
+        iv[r] = vdupq_n_f32(1.f / sc);
+      }
+      for (int r = live; r < 4; ++r) xs[t + r] = 0.f;
+      const int8x16_t z = vdupq_n_s8(0);
+      for (int g = 0; g < ng; ++g) {
+        int8_t* o = dst + (size_t(g) * M + t) * 16;
+        for (int r = 0; r < live; ++r) {
+          const float* sg = sr[r] + g * 16;
+          int32x4_t q[4];
+          for (int u = 0; u < 4; ++u)
+            q[u] = vcvtnq_s32_f32(vminq_f32(vmaxq_f32(vmulq_f32(vld1q_f32(sg + 4 * u), iv[r]), nlim), lim));
+          const int16x8_t h0 = vcombine_s16(vmovn_s32(q[0]), vmovn_s32(q[1]));
+          const int16x8_t h1 = vcombine_s16(vmovn_s32(q[2]), vmovn_s32(q[3]));
+          vst1q_s8(o + r * 16, vcombine_s8(vmovn_s16(h0), vmovn_s16(h1)));
+        }
+        for (int r = live; r < 4; ++r) vst1q_s8(o + r * 16, z);
+      }
     }
+  }
+  for (; t < t1; ++t) toNpu8Row(x, ld, rows, M, K, dst, xs, t);
+}
+
+inline void zeroNpu8Tail(int8_t* dst, float* xs, int rows, int M, int K) {
+  const int live_pad = std::min(M, (rows + 3) & ~3);
+  if (live_pad < M) {
+    for (int t = live_pad; t < M; ++t) xs[t] = 0.f;
+    const int ng = K / 16;
+    const size_t bytes = size_t(M - live_pad) * 16;
+    for (int g = 0; g < ng; ++g) std::memset(dst + (size_t(g) * M + live_pad) * 16, 0, bytes);
   }
 }
 
@@ -478,16 +566,272 @@ void toNpu4(const float* x, int ld, int rows, int M, int K, uint8_t* dst, int8_t
   for (int t = rows; t < M; ++t) xs[t] = 0.f;
 }
 
+/// Unpack [nb][N/4][M][4] float32 accumulators into [rows][ld] (or add into y when Add=true).
+/// Uses g4-outer x t4-inner tiling for contiguous 64B reads and writes; for nb > 1, stages
+/// 16x16 accumulators in L1 slice-by-slice to avoid 512KB/1MB-stride L1D set conflicts.
+/// Falls back to the original single-row loop when M < 4 or t1 - t0 < 4.
+template <bool Add = false>
+inline void fromNpu32Tile(const float* src, int M, int N, int nb, const float* xs, const float* ws, float* y, int ld,
+                          int t0, int t1) {
+  auto store4 = [](float* p, float32x4_t v) {
+    if constexpr (Add) {
+      // Materialize rounded (a * xs) * ws before adding to the residual stream so -O3 cannot
+      // contract vmulq_f32 + vaddq_f32 into fmla (preserves bit-exactness with hr[i] += tmp[i]).
+      __asm__("" : "+w"(v));
+      vst1q_f32(p, vaddq_f32(vld1q_f32(p), v));
+    } else {
+      vst1q_f32(p, v);
+    }
+  };
+  const int ng = N / 4;
+  const size_t stride = size_t(M) * size_t(N);
+  auto singleRange = [&](int a, int b) {
+    if (a >= b) return;
+    for (int g = 0; g < ng; ++g) {
+      const float32x4_t w = vld1q_f32(ws + g * 4);
+      const size_t off = size_t(g) * size_t(M) * 4;
+      for (int t = a; t < b; ++t) {
+        float32x4_t acc = vld1q_f32(src + off + size_t(t) * 4);
+        for (int bl = 1; bl < nb; ++bl)
+          acc = vaddq_f32(acc, vld1q_f32(src + size_t(bl) * stride + off + size_t(t) * 4));
+        store4(y + size_t(t) * ld + g * 4, vmulq_f32(vmulq_n_f32(acc, xs[t]), w));
+      }
+    }
+  };
+  if (M < 4 || t1 - t0 < 4) {
+    singleRange(t0, t1);
+    return;
+  }
+  int th = t0;
+  while (th < t1 && (th & 3) != 0) ++th;
+  const int te = th + ((t1 - th) & ~3);
+  if (th == te) {
+    singleRange(t0, t1);
+    return;
+  }
+  singleRange(t0, th);
+  int g = 0;
+  if (nb == 1) {
+    for (; g + 4 <= ng; g += 4) {
+      const float32x4_t w0 = vld1q_f32(ws + g * 4);
+      const float32x4_t w1 = vld1q_f32(ws + g * 4 + 4);
+      const float32x4_t w2 = vld1q_f32(ws + g * 4 + 8);
+      const float32x4_t w3 = vld1q_f32(ws + g * 4 + 12);
+      const int c = g * 4;
+      const float* p0 = src + size_t(g) * size_t(M) * 4;
+      const float* p1 = p0 + size_t(M) * 4;
+      const float* p2 = p1 + size_t(M) * 4;
+      const float* p3 = p2 + size_t(M) * 4;
+      for (int t = th; t < te; t += 4) {
+        const size_t to = size_t(t) * 4;
+        const float32x4_t x0 = vdupq_n_f32(xs[t]);
+        const float32x4_t x1 = vdupq_n_f32(xs[t + 1]);
+        const float32x4_t x2 = vdupq_n_f32(xs[t + 2]);
+        const float32x4_t x3 = vdupq_n_f32(xs[t + 3]);
+        float* y0 = y + size_t(t) * ld + c;
+        float* y1 = y0 + ld;
+        float* y2 = y1 + ld;
+        float* y3 = y2 + ld;
+        const float32x4_t a00 = vld1q_f32(p0 + to), a01 = vld1q_f32(p0 + to + 4), a02 = vld1q_f32(p0 + to + 8),
+                          a03 = vld1q_f32(p0 + to + 12);
+        const float32x4_t a10 = vld1q_f32(p1 + to), a11 = vld1q_f32(p1 + to + 4), a12 = vld1q_f32(p1 + to + 8),
+                          a13 = vld1q_f32(p1 + to + 12);
+        const float32x4_t a20 = vld1q_f32(p2 + to), a21 = vld1q_f32(p2 + to + 4), a22 = vld1q_f32(p2 + to + 8),
+                          a23 = vld1q_f32(p2 + to + 12);
+        const float32x4_t a30 = vld1q_f32(p3 + to), a31 = vld1q_f32(p3 + to + 4), a32 = vld1q_f32(p3 + to + 8),
+                          a33 = vld1q_f32(p3 + to + 12);
+        store4(y0, vmulq_f32(vmulq_f32(a00, x0), w0));
+        store4(y0 + 4, vmulq_f32(vmulq_f32(a10, x0), w1));
+        store4(y0 + 8, vmulq_f32(vmulq_f32(a20, x0), w2));
+        store4(y0 + 12, vmulq_f32(vmulq_f32(a30, x0), w3));
+        store4(y1, vmulq_f32(vmulq_f32(a01, x1), w0));
+        store4(y1 + 4, vmulq_f32(vmulq_f32(a11, x1), w1));
+        store4(y1 + 8, vmulq_f32(vmulq_f32(a21, x1), w2));
+        store4(y1 + 12, vmulq_f32(vmulq_f32(a31, x1), w3));
+        store4(y2, vmulq_f32(vmulq_f32(a02, x2), w0));
+        store4(y2 + 4, vmulq_f32(vmulq_f32(a12, x2), w1));
+        store4(y2 + 8, vmulq_f32(vmulq_f32(a22, x2), w2));
+        store4(y2 + 12, vmulq_f32(vmulq_f32(a32, x2), w3));
+        store4(y3, vmulq_f32(vmulq_f32(a03, x3), w0));
+        store4(y3 + 4, vmulq_f32(vmulq_f32(a13, x3), w1));
+        store4(y3 + 8, vmulq_f32(vmulq_f32(a23, x3), w2));
+        store4(y3 + 12, vmulq_f32(vmulq_f32(a33, x3), w3));
+      }
+    }
+  } else {
+    alignas(64) float acc_buf[16][16];
+    for (; g + 4 <= ng; g += 4) {
+      const float32x4_t w0 = vld1q_f32(ws + g * 4);
+      const float32x4_t w1 = vld1q_f32(ws + g * 4 + 4);
+      const float32x4_t w2 = vld1q_f32(ws + g * 4 + 8);
+      const float32x4_t w3 = vld1q_f32(ws + g * 4 + 12);
+      const int c = g * 4;
+      for (int tb = th; tb < te; tb += 16) {
+        const int tc = std::min(16, te - tb);
+        for (int bl = 0; bl < nb; ++bl) {
+          const float* base = src + size_t(bl) * stride + size_t(g) * size_t(M) * 4 + size_t(tb) * 4;
+          const float* p0 = base;
+          const float* p1 = p0 + size_t(M) * 4;
+          const float* p2 = p1 + size_t(M) * 4;
+          const float* p3 = p2 + size_t(M) * 4;
+          if (bl == 0) {
+            for (int r = 0; r < tc; ++r) {
+              const size_t ro = size_t(r) * 4;
+              vst1q_f32(acc_buf[r], vld1q_f32(p0 + ro));
+              vst1q_f32(acc_buf[r] + 4, vld1q_f32(p1 + ro));
+              vst1q_f32(acc_buf[r] + 8, vld1q_f32(p2 + ro));
+              vst1q_f32(acc_buf[r] + 12, vld1q_f32(p3 + ro));
+            }
+          } else {
+            for (int r = 0; r < tc; ++r) {
+              const size_t ro = size_t(r) * 4;
+              vst1q_f32(acc_buf[r], vaddq_f32(vld1q_f32(acc_buf[r]), vld1q_f32(p0 + ro)));
+              vst1q_f32(acc_buf[r] + 4, vaddq_f32(vld1q_f32(acc_buf[r] + 4), vld1q_f32(p1 + ro)));
+              vst1q_f32(acc_buf[r] + 8, vaddq_f32(vld1q_f32(acc_buf[r] + 8), vld1q_f32(p2 + ro)));
+              vst1q_f32(acc_buf[r] + 12, vaddq_f32(vld1q_f32(acc_buf[r] + 12), vld1q_f32(p3 + ro)));
+            }
+          }
+        }
+        for (int r = 0; r < tc; ++r) {
+          const float32x4_t xv = vdupq_n_f32(xs[tb + r]);
+          float* yr = y + size_t(tb + r) * ld + c;
+          store4(yr, vmulq_f32(vmulq_f32(vld1q_f32(acc_buf[r]), xv), w0));
+          store4(yr + 4, vmulq_f32(vmulq_f32(vld1q_f32(acc_buf[r] + 4), xv), w1));
+          store4(yr + 8, vmulq_f32(vmulq_f32(vld1q_f32(acc_buf[r] + 8), xv), w2));
+          store4(yr + 12, vmulq_f32(vmulq_f32(vld1q_f32(acc_buf[r] + 12), xv), w3));
+        }
+      }
+    }
+  }
+  for (; g < ng; ++g) {
+    const float32x4_t w = vld1q_f32(ws + g * 4);
+    const size_t off = size_t(g) * size_t(M) * 4;
+    for (int t = th; t < te; ++t) {
+      float32x4_t acc = vld1q_f32(src + off + size_t(t) * 4);
+      for (int bl = 1; bl < nb; ++bl)
+        acc = vaddq_f32(acc, vld1q_f32(src + size_t(bl) * stride + off + size_t(t) * 4));
+      store4(y + size_t(t) * ld + g * 4, vmulq_f32(vmulq_n_f32(acc, xs[t]), w));
+    }
+  }
+  singleRange(te, t1);
+}
+
+/// Same arithmetic as cpu::addNormedRotated/addNormedPlain using a precomputed rms factor r.
+inline void addNormedWithRms(float* h, float* x, const float* g, const float* s0, int n, float r, bool rotated) {
+  const float32x4_t rv = vdupq_n_f32(r);
+  if (rotated) {
+    int i = 0;
+    for (; i + 8 <= n; i += 8) {
+      const float32x4_t x0 = vmulq_f32(vmulq_f32(vld1q_f32(x + i), rv), vld1q_f32(g + i));
+      const float32x4_t x1 = vmulq_f32(vmulq_f32(vld1q_f32(x + i + 4), rv), vld1q_f32(g + i + 4));
+      vst1q_f32(x + i, vmulq_f32(x0, vld1q_f32(s0 + i)));
+      vst1q_f32(x + i + 4, vmulq_f32(x1, vld1q_f32(s0 + i + 4)));
+    }
+    for (; i < n; ++i) x[i] = x[i] * r * g[i] * s0[i];
+    cpu::fwht(x, n);
+    const float k = 1.f / std::sqrt(float(n));
+    const float32x4_t kv = vdupq_n_f32(k);
+    for (i = 0; i + 8 <= n; i += 8) {
+      vst1q_f32(x + i, vmulq_f32(vld1q_f32(x + i), kv));
+      vst1q_f32(x + i + 4, vmulq_f32(vld1q_f32(x + i + 4), kv));
+    }
+    for (; i < n; ++i) x[i] *= k;
+    for (i = 0; i + 8 <= n; i += 8) {
+      vst1q_f32(h + i, vaddq_f32(vld1q_f32(h + i), vld1q_f32(x + i)));
+      vst1q_f32(h + i + 4, vaddq_f32(vld1q_f32(h + i + 4), vld1q_f32(x + i + 4)));
+    }
+    for (; i < n; ++i) h[i] += x[i];
+  } else {
+    int i = 0;
+    for (; i + 8 <= n; i += 8) {
+      vst1q_f32(h + i, vfmaq_f32(vld1q_f32(h + i), vmulq_f32(vld1q_f32(x + i), rv), vld1q_f32(g + i)));
+      vst1q_f32(h + i + 4, vfmaq_f32(vld1q_f32(h + i + 4), vmulq_f32(vld1q_f32(x + i + 4), rv), vld1q_f32(g + i + 4)));
+    }
+    for (; i < n; ++i) h[i] = std::fma(x[i] * r, g[i], h[i]);
+  }
+}
+
+/// Unpack rows [tb, tb + tc) (tc <= 4) into a contiguous L1/L2 buffer while accumulating the
+/// exact scalar-order double sum of squares so sandwich_norm skips the rmsFactor pass.
+inline void unpack4WithSumSq(const float* src, int M, int N, int nb, const float* xs, const float* ws, float* buf,
+                             int tb, int tc, double ss[4]) {
+  const int ng = N / 4;
+  const size_t stride = size_t(M) * size_t(N);
+  ss[0] = ss[1] = ss[2] = ss[3] = 0.0;
+  auto acc_sq = [](double& s, float32x4_t v) {
+    const float64x2_t lo = vcvt_f64_f32(vget_low_f32(v)), hi = vcvt_high_f64_f32(v);
+    const float64x2_t p0 = vmulq_f64(lo, lo), p1 = vmulq_f64(hi, hi);
+    s += vgetq_lane_f64(p0, 0);
+    s += vgetq_lane_f64(p0, 1);
+    s += vgetq_lane_f64(p1, 0);
+    s += vgetq_lane_f64(p1, 1);
+  };
+  if (nb == 1 && tc == 4) {
+    const float32x4_t x0 = vdupq_n_f32(xs[tb]), x1 = vdupq_n_f32(xs[tb + 1]);
+    const float32x4_t x2 = vdupq_n_f32(xs[tb + 2]), x3 = vdupq_n_f32(xs[tb + 3]);
+    double s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+    for (int g = 0; g < ng; ++g) {
+      const float32x4_t w = vld1q_f32(ws + g * 4);
+      const float* p = src + (size_t(g) * size_t(M) + size_t(tb)) * 4;
+      const float32x4_t v0 = vmulq_f32(vmulq_f32(vld1q_f32(p), x0), w);
+      const float32x4_t v1 = vmulq_f32(vmulq_f32(vld1q_f32(p + 4), x1), w);
+      const float32x4_t v2 = vmulq_f32(vmulq_f32(vld1q_f32(p + 8), x2), w);
+      const float32x4_t v3 = vmulq_f32(vmulq_f32(vld1q_f32(p + 12), x3), w);
+      const int c = g * 4;
+      vst1q_f32(buf + c, v0);
+      vst1q_f32(buf + size_t(N) + c, v1);
+      vst1q_f32(buf + size_t(2) * N + c, v2);
+      vst1q_f32(buf + size_t(3) * N + c, v3);
+      acc_sq(s0, v0);
+      acc_sq(s1, v1);
+      acc_sq(s2, v2);
+      acc_sq(s3, v3);
+    }
+    ss[0] = s0;
+    ss[1] = s1;
+    ss[2] = s2;
+    ss[3] = s3;
+    return;
+  }
+  for (int bl = 0; bl < nb; ++bl) {
+    const float* bsrc = src + size_t(bl) * stride + size_t(tb) * 4;
+    if (bl == 0) {
+      for (int g = 0; g < ng; ++g) {
+        const float* p = bsrc + size_t(g) * size_t(M) * 4;
+        const int c = g * 4;
+        for (int r = 0; r < tc; ++r) vst1q_f32(buf + size_t(r) * N + c, vld1q_f32(p + size_t(r) * 4));
+      }
+    } else {
+      for (int g = 0; g < ng; ++g) {
+        const float* p = bsrc + size_t(g) * size_t(M) * 4;
+        const int c = g * 4;
+        for (int r = 0; r < tc; ++r) {
+          float* dst = buf + size_t(r) * N + c;
+          vst1q_f32(dst, vaddq_f32(vld1q_f32(dst), vld1q_f32(p + size_t(r) * 4)));
+        }
+      }
+    }
+  }
+  for (int r = 0; r < tc; ++r) {
+    float* row = buf + size_t(r) * N;
+    const float32x4_t xv = vdupq_n_f32(xs[tb + r]);
+    double s = 0;
+    for (int g = 0; g < ng; ++g) {
+      const int c = g * 4;
+      const float32x4_t v = vmulq_f32(vmulq_f32(vld1q_f32(row + c), xv), vld1q_f32(ws + c));
+      vst1q_f32(row + c, v);
+      acc_sq(s, v);
+    }
+    ss[r] = s;
+  }
+}
+
 /// The NPU's float32 accumulators, [N/4][M][4], times the row's input scale
 /// and the channel's weight scale. Rows t0..t1 (all: t1 < 0).
 void fromNpu32(const float* src, int M, int rows, int N, const float* xs, const float* ws, float* y, int ld,
                int t0 = 0, int t1 = -1) {
   if (t1 < 0) t1 = rows;
-  for (int g = 0; g < N / 4; ++g) {
-    const float32x4_t w = vld1q_f32(ws + g * 4);
-    for (int t = t0; t < t1; ++t)  // (a x_scale) w_scale, as before
-      vst1q_f32(y + size_t(t) * ld + g * 4, vmulq_f32(vmulq_n_f32(vld1q_f32(src + (size_t(g) * M + t) * 4), xs[t]), w));
-  }
+  fromNpu32Tile(src, M, N, 1, xs, ws, y, ld, t0, t1);
 }
 
 /// The unnormalised Walsh-Hadamard transform in place (Sylvester order, n a
@@ -742,7 +1086,7 @@ struct Model::Impl {
   int pos = 0;
 
   // float32 scratch, a block of rows each
-  LineVec h, xn, proj, mix, tmp, gu, mid, logits, q, tmp_down;
+  LineVec h, xn, proj, mix, tmp, gu, mid, logits, q, tmp_down, io_buf4;
   LineVec h2;  // feedOverlap: the other block's residual stream
   static constexpr int kAttnSpan = 512;    // positions per attention task
   static constexpr int kAttnRows = 16;     // rows of a prompt block per attention task
@@ -1450,6 +1794,7 @@ struct Model::Impl {
     mid.assign(C * I, 0.f);
     q.assign(C * aHeads * aDim, 0.f);
     tmp_down.assign(size_t(threads) * I, 0.f);  // (one per worker: rotateDown's scratch)
+    io_buf4.assign(size_t(threads) * 4 * size_t(H), 0.f);  // (4-row L1/L2 buffer for fused sandwich_norm)
     logits.assign(size_t(V), 0.f);
     if (gHeads) {
       const size_t R = size_t(gHeads / gKHeads), D = size_t(gDim);
@@ -2736,17 +3081,7 @@ struct Model::Impl {
         const int nb = L.nb;
         b.syncFromDevice(0, size_t(nb) * stride * oeb());
         forRows(rows, [&](int t0, int t1, int) {
-          const float* src = b.as<const float>();
-          for (int g = 0; g < L.N / 4; ++g) {
-            const float32x4_t w = vld1q_f32(L.ws + g * 4);
-            const size_t off = size_t(g) * size_t(P.M) * 4;
-            for (int t = t0; t < t1; ++t) {
-              float32x4_t acc = vld1q_f32(src + off + size_t(t) * 4);
-              for (int bl = 1; bl < nb; ++bl)
-                acc = vaddq_f32(acc, vld1q_f32(src + size_t(bl) * stride + off + size_t(t) * 4));
-              vst1q_f32(dst + size_t(t) * ld + g * 4, vmulq_f32(vmulq_n_f32(acc, P.xs[size_t(t)]), w));
-            }
-          }
+          fromNpu32Tile(b.as<const float>(), P.M, L.N, nb, P.xs.data(), L.ws, dst, ld, t0, t1);
         });
         tm.io_ms += msSince(t0);
         return;
@@ -2899,6 +3234,21 @@ struct Model::Impl {
   /// layerIn up to the input projection's NPU run; its output waits in the pass's buffer.
   void layerInRun(Layer& L, int k, int rows, const float* hr) {
     Pass& P = passOf(L, k);
+    if (w8 && !L.in_proj.w4 && P.M >= 4 && rows >= 4) {
+      const auto a0 = Clock::now();
+      int8_t* xdst = P.x->as<int8_t>();
+      const int live_pad = std::min(P.M, (rows + 3) & ~3);
+      forRows(rows, [&](int t0, int t1, int) {
+        for (int t = t0; t < t1; ++t) rmsnorm(&hr[size_t(t) * H], L.in_norm, &xn[size_t(t) * H], H, eps);
+        const int q1 = (t1 == rows && rows < live_pad) ? live_pad : t1;
+        toNpu8(xn.data(), H, rows, P.M, H, xdst, P.xs.data(), t0, q1);
+      });
+      zeroNpu8Tail(xdst, P.xs.data(), rows, P.M, H);
+      P.x->syncToDevice(0, size_t(P.M) * H * ieb());
+      tm.io_ms += msSince(a0);  // (includes fused in_norm on the same pass)
+      runProg(*L.prog[k][0]);
+      return;
+    }
     forRows(rows, [&](int t0, int t1, int) {
       for (int t = t0; t < t1; ++t) rmsnorm(&hr[size_t(t) * H], L.in_norm, &xn[size_t(t) * H], H, eps);
     });
@@ -2915,22 +3265,71 @@ struct Model::Impl {
   void layerOut(Layer& L, int k, int rows, float* hr) {
     Pass& P = passOf(L, k);
     const int MX = L.attn ? aHeads * aDim : L.sconv ? H : gHeads * gDim;
-    if (rotated)
+    if (w8 && !L.out_proj.w4 && P.M >= 4 && rows >= 4) {
+      const auto a0 = Clock::now();
+      int8_t* md = P.mix->as<int8_t>();
+      const int live_pad = std::min(P.M, (rows + 3) & ~3);
       forRows(rows, [&](int t0, int t1, int) {
-        for (int t = t0; t < t1; ++t) rotate(&mix[size_t(t) * MX], L.attn ? s_o : s_out, MX);
+        if (rotated)
+          for (int t = t0; t < t1; ++t) rotate(&mix[size_t(t) * MX], L.attn ? s_o : s_out, MX);
+        const int q1 = (t1 == rows && rows < live_pad) ? live_pad : t1;
+        toNpu8(mix.data(), MX, rows, P.M, MX, md, P.xs.data(), t0, q1);
       });
-    putIn(P, L.out_proj, *P.mix, P.mix4.get(), mix.data(), MX, rows, MX, false);
+      zeroNpu8Tail(md, P.xs.data(), rows, P.M, MX);
+      P.mix->syncToDevice(0, size_t(P.M) * MX * ieb());
+      tm.io_ms += msSince(a0);  // (includes fused output rotation on the same pass)
+    } else {
+      if (rotated)
+        forRows(rows, [&](int t0, int t1, int) {
+          for (int t = t0; t < t1; ++t) rotate(&mix[size_t(t) * MX], L.attn ? s_o : s_out, MX);
+        });
+      putIn(P, L.out_proj, *P.mix, P.mix4.get(), mix.data(), MX, rows, MX, false);
+    }
     runProg(*L.prog[k][1]);
-    getOut(P, L.out_proj, *P.o, rows, tmp.data(), H, nullptr);
-    forRows(rows, [&](int t0, int t1, int) {
-      if (L.sand_op) {
-        for (int t = t0; t < t1; ++t) addNormed(&hr[size_t(t) * H], &tmp[size_t(t) * H], L.sand_op);
-      } else {
-        for (size_t i = size_t(t0) * H; i < size_t(t1) * H; ++i) hr[i] += tmp[i];
-      }
-      for (int t = t0; t < t1; ++t) rmsnorm(&hr[size_t(t) * H], L.post_norm, &xn[size_t(t) * H], H, eps);
-    });
-    putIn(P, L.gate_up, *P.x, P.x4.get(), xn.data(), H, rows, H, false);
+    if (w8 && !L.out_proj.w4 && !L.gate_up.w4 && P.M >= 4 && rows >= 4) {
+      const auto a0 = Clock::now();
+      const int onb = std::max(1, L.out_proj.nb);
+      P.o->syncFromDevice(0, size_t(onb) * size_t(P.M) * size_t(H) * oeb());
+      const float* osrc = P.o->as<const float>();
+      int8_t* xdst = P.x->as<int8_t>();
+      const int live_pad = std::min(P.M, (rows + 3) & ~3);
+      forRows(rows, [&](int t0, int t1, int w) {
+        if (L.sand_op) {
+          float* b4 = io_buf4.data() + size_t(w) * 4 * size_t(H);
+          for (int tb = t0; tb < t1; tb += 4) {
+            const int tc = std::min(4, t1 - tb);
+            double ss[4];
+            unpack4WithSumSq(osrc, P.M, H, onb, P.xs.data(), L.out_proj.ws, b4, tb, tc, ss);
+            for (int r = 0; r < tc; ++r) {
+              const float rf = 1.f / std::sqrt(float(ss[r] / H) + eps);
+              addNormedWithRms(&hr[size_t(tb + r) * H], b4 + size_t(r) * H, L.sand_op, s0, H, rf, rotated);
+              rmsnorm(&hr[size_t(tb + r) * H], L.post_norm, &xn[size_t(tb + r) * H], H, eps);
+            }
+            const int q1 = (tb + tc == rows && rows < live_pad) ? live_pad : tb + tc;
+            toNpu8(xn.data(), H, rows, P.M, H, xdst, P.xs.data(), tb, q1);
+          }
+        } else {
+          fromNpu32Tile<true>(osrc, P.M, H, onb, P.xs.data(), L.out_proj.ws, hr, H, t0, t1);
+          for (int t = t0; t < t1; ++t) rmsnorm(&hr[size_t(t) * H], L.post_norm, &xn[size_t(t) * H], H, eps);
+          const int q1 = (t1 == rows && rows < live_pad) ? live_pad : t1;
+          toNpu8(xn.data(), H, rows, P.M, H, xdst, P.xs.data(), t0, q1);
+        }
+      });
+      zeroNpu8Tail(xdst, P.xs.data(), rows, P.M, H);
+      P.x->syncToDevice(0, size_t(P.M) * H * ieb());
+      tm.io_ms += msSince(a0);  // (includes fused residual/sandwich_norm + post_norm on the same pass)
+    } else {
+      getOut(P, L.out_proj, *P.o, rows, tmp.data(), H, nullptr);
+      forRows(rows, [&](int t0, int t1, int) {
+        if (L.sand_op) {
+          for (int t = t0; t < t1; ++t) addNormed(&hr[size_t(t) * H], &tmp[size_t(t) * H], L.sand_op);
+        } else {
+          for (size_t i = size_t(t0) * H; i < size_t(t1) * H; ++i) hr[i] += tmp[i];
+        }
+        for (int t = t0; t < t1; ++t) rmsnorm(&hr[size_t(t) * H], L.post_norm, &xn[size_t(t) * H], H, eps);
+      });
+      putIn(P, L.gate_up, *P.x, P.x4.get(), xn.data(), H, rows, H, false);
+    }
     runProg(*L.prog[k][2]);
     if (!L.gate_up.w4 && !L.down.w4) {
       // gate_up's output read row by row where the NPU wrote it, then SwiGLU, the rotation and the
@@ -2938,37 +3337,100 @@ struct Model::Impl {
       // trip through memory
       const auto c1 = Clock::now();
       P.gu->syncFromDevice(0, size_t(P.M) * 2 * I * oeb());
-      forRows(P.M, [&](int t0, int t1, int w) {
-        for (int t = t0; t < t1; ++t) {
-          float* o = &mid[size_t(t) * I];
-          if (t < rows) {
-            if (w8) {
-              const float* acc = P.gu->as<const float>();
+      if (w8 && P.M >= 4 && rows >= 4) {
+        const float* acc = P.gu->as<const float>();
+        const float* wsg = L.gate_up.ws;
+        const float* wsu = wsg + I;
+        int8_t* mdst = P.mid->as<int8_t>();
+        const int live_pad = std::min(P.M, (rows + 3) & ~3);
+        forRows(rows, [&](int t0, int t1, int w) {
+          // Pass 1: i+=16 outer, t inner so all cores stream P.gu sequentially and write full 64B lines to mid.
+          int i = 0;
+          for (; i + 16 <= I; i += 16) {
+            const float32x4_t wg0 = vld1q_f32(wsg + i), wg1 = vld1q_f32(wsg + i + 4),
+                              wg2 = vld1q_f32(wsg + i + 8), wg3 = vld1q_f32(wsg + i + 12);
+            const float32x4_t wu0 = vld1q_f32(wsu + i), wu1 = vld1q_f32(wsu + i + 4),
+                              wu2 = vld1q_f32(wsu + i + 8), wu3 = vld1q_f32(wsu + i + 12);
+            const float* pg0 = acc + size_t(i / 4) * P.M * 4;
+            const float* pg1 = pg0 + size_t(P.M) * 4;
+            const float* pg2 = pg1 + size_t(P.M) * 4;
+            const float* pg3 = pg2 + size_t(P.M) * 4;
+            const float* pu0 = acc + size_t((I + i) / 4) * P.M * 4;
+            const float* pu1 = pu0 + size_t(P.M) * 4;
+            const float* pu2 = pu1 + size_t(P.M) * 4;
+            const float* pu3 = pu2 + size_t(P.M) * 4;
+            for (int t = t0; t < t1; ++t) {
               const float xs = P.xs[size_t(t)];
-              for (int i = 0; i < I; i += 4) {
-                const float32x4_t gv = vmulq_f32(vmulq_n_f32(vld1q_f32(acc + (size_t(i / 4) * P.M + t) * 4), xs),
-                                                 vld1q_f32(L.gate_up.ws + i));
-                const float32x4_t uv = vmulq_f32(vmulq_n_f32(vld1q_f32(acc + (size_t((I + i) / 4) * P.M + t) * 4), xs),
-                                                 vld1q_f32(L.gate_up.ws + I + i));
-                vst1q_f32(o + i, vmulq_f32(vsiluq(gv), uv));
-              }
-            } else {
-              const half* acc = P.gu->as<const half>();
-              for (int i = 0; i < I; i += 8) {
-                const float16x8_t gh = vld1q_f16(acc + (size_t(i / 8) * P.M + t) * 8);
-                const float16x8_t uh = vld1q_f16(acc + (size_t((I + i) / 8) * P.M + t) * 8);
-                vst1q_f32(o + i, vmulq_f32(vsiluq(vcvt_f32_f16(vget_low_f16(gh))), vcvt_f32_f16(vget_low_f16(uh))));
-                vst1q_f32(o + i + 4, vmulq_f32(vsiluq(vcvt_high_f32_f16(gh)), vcvt_high_f32_f16(uh)));
-              }
+              const size_t to = size_t(t) * 4;
+              const float32x4_t o0 = vmulq_f32(vsiluq(vmulq_f32(vmulq_n_f32(vld1q_f32(pg0 + to), xs), wg0)),
+                                               vmulq_f32(vmulq_n_f32(vld1q_f32(pu0 + to), xs), wu0));
+              const float32x4_t o1 = vmulq_f32(vsiluq(vmulq_f32(vmulq_n_f32(vld1q_f32(pg1 + to), xs), wg1)),
+                                               vmulq_f32(vmulq_n_f32(vld1q_f32(pu1 + to), xs), wu1));
+              const float32x4_t o2 = vmulq_f32(vsiluq(vmulq_f32(vmulq_n_f32(vld1q_f32(pg2 + to), xs), wg2)),
+                                               vmulq_f32(vmulq_n_f32(vld1q_f32(pu2 + to), xs), wu2));
+              const float32x4_t o3 = vmulq_f32(vsiluq(vmulq_f32(vmulq_n_f32(vld1q_f32(pg3 + to), xs), wg3)),
+                                               vmulq_f32(vmulq_n_f32(vld1q_f32(pu3 + to), xs), wu3));
+              float* o = &mid[size_t(t) * I + i];
+              vst1q_f32(o, o0);
+              vst1q_f32(o + 4, o1);
+              vst1q_f32(o + 8, o2);
+              vst1q_f32(o + 12, o3);
             }
-            if (rotated) rotateDown(o, tmp_down.data() + size_t(w) * I);
           }
-          if (w8)
-            toNpu8(mid.data(), I, rows, P.M, I, P.mid->as<int8_t>(), P.xs.data(), t, t + 1);
-          else
-            toNpu(mid.data(), I, rows, P.M, I, P.mid->as<half>(), t, t + 1);
-        }
-      });
+          for (; i < I; i += 4) {
+            const float32x4_t wg = vld1q_f32(wsg + i), wu = vld1q_f32(wsu + i);
+            const float* pg = acc + size_t(i / 4) * P.M * 4;
+            const float* pu = acc + size_t((I + i) / 4) * P.M * 4;
+            for (int t = t0; t < t1; ++t) {
+              const float xs = P.xs[size_t(t)];
+              const float32x4_t gv = vmulq_f32(vmulq_n_f32(vld1q_f32(pg + size_t(t) * 4), xs), wg);
+              const float32x4_t uv = vmulq_f32(vmulq_n_f32(vld1q_f32(pu + size_t(t) * 4), xs), wu);
+              vst1q_f32(&mid[size_t(t) * I + i], vmulq_f32(vsiluq(gv), uv));
+            }
+          }
+          // Pass 2: 4-row chunks keep mid[tb..tb+3] hot in L2 between rotateDown and 64B-aligned toNpu8.
+          for (int tb = t0; tb < t1; tb += 4) {
+            const int te = std::min(t1, tb + 4);
+            if (rotated)
+              for (int t = tb; t < te; ++t) rotateDown(&mid[size_t(t) * I], tmp_down.data() + size_t(w) * I);
+            const int q1 = (te == rows && rows < live_pad) ? live_pad : te;
+            toNpu8(mid.data(), I, rows, P.M, I, mdst, P.xs.data(), tb, q1);
+          }
+        });
+        zeroNpu8Tail(mdst, P.xs.data(), rows, P.M, I);
+      } else {
+        forRows(P.M, [&](int t0, int t1, int w) {
+          for (int t = t0; t < t1; ++t) {
+            float* o = &mid[size_t(t) * I];
+            if (t < rows) {
+              if (w8) {
+                const float* acc = P.gu->as<const float>();
+                const float xs = P.xs[size_t(t)];
+                for (int i = 0; i < I; i += 4) {
+                  const float32x4_t gv = vmulq_f32(vmulq_n_f32(vld1q_f32(acc + (size_t(i / 4) * P.M + t) * 4), xs),
+                                                   vld1q_f32(L.gate_up.ws + i));
+                  const float32x4_t uv = vmulq_f32(vmulq_n_f32(vld1q_f32(acc + (size_t((I + i) / 4) * P.M + t) * 4), xs),
+                                                   vld1q_f32(L.gate_up.ws + I + i));
+                  vst1q_f32(o + i, vmulq_f32(vsiluq(gv), uv));
+                }
+              } else {
+                const half* acc = P.gu->as<const half>();
+                for (int i = 0; i < I; i += 8) {
+                  const float16x8_t gh = vld1q_f16(acc + (size_t(i / 8) * P.M + t) * 8);
+                  const float16x8_t uh = vld1q_f16(acc + (size_t((I + i) / 8) * P.M + t) * 8);
+                  vst1q_f32(o + i, vmulq_f32(vsiluq(vcvt_f32_f16(vget_low_f16(gh))), vcvt_f32_f16(vget_low_f16(uh))));
+                  vst1q_f32(o + i + 4, vmulq_f32(vsiluq(vcvt_high_f32_f16(gh)), vcvt_high_f32_f16(uh)));
+                }
+              }
+              if (rotated) rotateDown(o, tmp_down.data() + size_t(w) * I);
+            }
+            if (w8)
+              toNpu8(mid.data(), I, rows, P.M, I, P.mid->as<int8_t>(), P.xs.data(), t, t + 1);
+            else
+              toNpu(mid.data(), I, rows, P.M, I, P.mid->as<half>(), t, t + 1);
+          }
+        });
+      }
       P.mid->syncToDevice(0, size_t(P.M) * I * ieb());
       tm.io_ms += msSince(c1);
     } else {
@@ -2984,14 +3446,38 @@ struct Model::Impl {
       putIn(P, L.down, *P.mid, P.mid4.get(), mid.data(), I, rows, I, false);
     }
     runProg(*L.prog[k][3]);
-    getOut(P, L.down, *P.d, rows, tmp.data(), H, nullptr);
-    forRows(rows, [&](int t0, int t1, int) {
-      if (L.sand_ffn) {
-        for (int t = t0; t < t1; ++t) addNormed(&hr[size_t(t) * H], &tmp[size_t(t) * H], L.sand_ffn);
-      } else {
-        for (size_t i = size_t(t0) * H; i < size_t(t1) * H; ++i) hr[i] += tmp[i];
-      }
-    });
+    if (w8 && !L.down.w4 && P.M >= 4 && rows >= 4) {
+      const auto a0 = Clock::now();
+      const int dnb = std::max(1, L.down.nb);
+      P.d->syncFromDevice(0, size_t(dnb) * size_t(P.M) * size_t(H) * oeb());
+      const float* dsrc = P.d->as<const float>();
+      forRows(rows, [&](int t0, int t1, int w) {
+        if (L.sand_ffn) {
+          float* b4 = io_buf4.data() + size_t(w) * 4 * size_t(H);
+          for (int tb = t0; tb < t1; tb += 4) {
+            const int tc = std::min(4, t1 - tb);
+            double ss[4];
+            unpack4WithSumSq(dsrc, P.M, H, dnb, P.xs.data(), L.down.ws, b4, tb, tc, ss);
+            for (int r = 0; r < tc; ++r) {
+              const float rf = 1.f / std::sqrt(float(ss[r] / H) + eps);
+              addNormedWithRms(&hr[size_t(tb + r) * H], b4 + size_t(r) * H, L.sand_ffn, s0, H, rf, rotated);
+            }
+          }
+        } else {
+          fromNpu32Tile<true>(dsrc, P.M, H, dnb, P.xs.data(), L.down.ws, hr, H, t0, t1);
+        }
+      });
+      tm.io_ms += msSince(a0);  // (includes fused residual/sandwich_norm on the same pass)
+    } else {
+      getOut(P, L.down, *P.d, rows, tmp.data(), H, nullptr);
+      forRows(rows, [&](int t0, int t1, int) {
+        if (L.sand_ffn) {
+          for (int t = t0; t < t1; ++t) addNormed(&hr[size_t(t) * H], &tmp[size_t(t) * H], L.sand_ffn);
+        } else {
+          for (size_t i = size_t(t0) * H; i < size_t(t1) * H; ++i) hr[i] += tmp[i];
+        }
+      });
+    }
   }
   /// A sandwich norm: h += rmsnorm(x) g (a block's output normed before it joins the stream). With
   /// the rotations x comes in the original basis (its layer's weights are not rotated on the output
@@ -3011,6 +3497,18 @@ struct Model::Impl {
     const int n = pool->size();
     if (rows < 8 || n == 1) {
       fn(0, rows, 0);
+      return;
+    }
+    if (rows >= 16) {
+      // Align thread ranges to 4-row (64B) boundaries to eliminate false sharing on NPU layouts.
+      const int blocks = (rows + 3) / 4;
+      const int q = blocks / n, rem = blocks % n;
+      pool->run(n, [&](int i, int w) {
+        const int b0 = i * q + std::min(i, rem);
+        const int b1 = b0 + q + (i < rem ? 1 : 0);
+        const int t0 = b0 * 4, t1 = std::min(rows, b1 * 4);
+        if (t0 < t1) fn(t0, t1, w);
+      });
       return;
     }
     const int per = (rows + n - 1) / n;
