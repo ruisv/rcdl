@@ -2127,7 +2127,7 @@ struct Conv2d::Impl {
                 const unsigned ic = ic1 * groups + ic2;
                 if (d.out_c > 2 && oc >= alignUp(d.out_c, 2) && !d.depthwise) continue;
                 if (!d.depthwise && oc >= unsigned(d.out_c)) {
-                  put(0, 0);
+                  if (ic < w_c) put(0, 0);  // (the kernel that makes the count even, as wide as the others)
                 } else if (ic >= IC) {
                   // Padding channels hold the channel's zero point (no
                   // contribution; 0 in fp16), up to in_c_aligned: a regular
@@ -3243,6 +3243,16 @@ Conv2d::Conv2d(const Device& dev, const Conv2dDesc& desc, const uint8_t* weights
     if (p.poolH() <= 0 || p.poolW() <= 0) fail("fused pool: kernel larger than the padded output");
     if (unsigned(p.poolW()) > detail::maxPoolTaskWidth(unsigned(m.kernel), unsigned(m.stride)))
       fail("fused pool: too wide for one pooling task");
+    // The pool is an operator of its own where the pooling unit does not take
+    // the output stage's data right (measured): after a depthwise convolution
+    // (wrong values on an RK3588; no end or wrong values on an RK3576), after
+    // an addend with a lookup table (wrong values on an RK3588), and on an
+    // RK3576 with an odd number of 16-channel surfaces (no end).
+    if (d.depthwise) fail("fused pool: not after a depthwise convolution");
+    if (d.add && d.activation != Activation::kNone && d.activation != Activation::kRelu)
+      fail("fused pool: not after an addend with a lookup-table activation");
+    if (p.rk3576 && divUp(unsigned(n.out_c), 16u) % 2 != 0)
+      fail("fused pool: on an RK3576 after an even number of 16-channel groups only");
   }
   if (p.rk3576 && !d.depthwise && !d.deconv && p.kernelGroupBanks() > 3) p.rk_half = true;
   if (p.rk_half && d.float_output)

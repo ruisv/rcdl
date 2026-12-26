@@ -201,6 +201,98 @@ def test_an_unrolled_batch_keeps_wide_attention_scores_off_the_npu(tmp_path, B):
     assert _cos(got[0], _ort(m, feeds)[0]) > 0.999
 
 
+POOL_FORMS = ["conv", "depthwise", "hard swish", "depthwise hard swish", "addition", "addition hard swish",
+              "transposed", "average pool", "wide window", "to an average pool", "to a global pool"]
+
+
+@board
+@pytest.mark.parametrize("precision", ["int8", "fp16"])
+@pytest.mark.parametrize("form", POOL_FORMS)
+@pytest.mark.parametrize("c", [8, 16, 32, 48, 64, 80, 96, 128])
+def test_a_pool_right_after_a_convolution(tmp_path, c, form, precision):
+    """The runtime runs an int8 max pool in the task of the convolution
+    before it, on one core. That gave wrong values after a depthwise
+    convolution, and on an RK3588 after an addition with a table activation;
+    an RK3576 hung with an odd number of 16-channel groups."""
+    rng = np.random.default_rng(c)
+    dw = form.startswith("depthwise") or form == "average pool"
+    k = c if dw or form.startswith("addition") else 16
+    f32 = lambda *s: rng.standard_normal(s).astype(np.float32)  # noqa: E731
+    inits = [nh.from_array(f32(k, 3, 1, 1) / 2, "f")]
+    nodes = [h.make_node("Conv", ["x", "f"], ["i"], kernel_shape=[1, 1])]
+    size = 16
+    if form == "average pool":  # (a depthwise convolution on the NPU)
+        nodes.append(h.make_node("AveragePool", ["i"], ["b"], kernel_shape=[2, 2], strides=[2, 2]))
+        size = 8
+    elif form == "transposed":
+        inits.append(nh.from_array(f32(k, c, 2, 2) / 2, "w"))
+        nodes.append(h.make_node("ConvTranspose", ["i", "w"], ["b"], kernel_shape=[2, 2], strides=[2, 2]))
+        size = 32
+    else:
+        inits.append(nh.from_array(f32(c, 1 if dw else k, 3, 3) / 4, "w"))
+        nodes.append(h.make_node("Conv", ["i", "w"], ["a"], kernel_shape=[3, 3], pads=[1] * 4, group=c if dw else 1))
+        nodes += {"addition": [h.make_node("Add", ["a", "i"], ["s"]), h.make_node("Relu", ["s"], ["b"])],
+                  "addition hard swish": [h.make_node("Add", ["a", "i"], ["s"]), h.make_node("HardSwish", ["s"], ["b"])],
+                  "hard swish": [h.make_node("HardSwish", ["a"], ["b"])],
+                  "depthwise hard swish": [h.make_node("HardSwish", ["a"], ["b"])]}.get(form, [h.make_node("Relu", ["a"], ["b"])])
+    if form == "to a global pool":
+        nodes.append(h.make_node("GlobalAveragePool", ["b"], ["y"]))
+        size = 1
+    elif form == "wide window":
+        nodes.append(h.make_node("MaxPool", ["b"], ["y"], kernel_shape=[3, 3], strides=[1, 1], pads=[1] * 4))
+    else:
+        nodes.append(h.make_node("AveragePool" if form == "to an average pool" else "MaxPool", ["b"], ["y"],
+                                 kernel_shape=[2, 2], strides=[2, 2]))
+        size //= 2
+    m = _model(nodes, [h.make_tensor_value_info("x", T.FLOAT, [1, 3, 16, 16])],
+               [h.make_tensor_value_info("y", T.FLOAT, [1, c, size, size])], inits, opset=14)
+    x = rng.integers(0, 256, (1, 16, 16, 3), dtype=np.uint8)
+    np.save(tmp_path / "cal.npy", x)
+    (tmp_path / "cal.txt").write_text(str(tmp_path / "cal.npy") + "\n")
+    planar = ((x.astype(np.float32) - 128) / 64).transpose(0, 3, 1, 2)
+    if precision == "int8":
+        got, text = _compile_run(m, tmp_path, [x], ["--precision", "int8", "--mean", "128,128,128", "--std", "64,64,64",
+                                                    "--calib", str(tmp_path / "cal.txt")])
+    else:
+        got, text = _compile_run(m, tmp_path, [planar], ["--precision", "fp16", "--plain-inputs", "--input-type", "f32"])
+    assert "NpuConv" in text, text[-200:]
+    want = _ort(m, [planar])[0]
+    limit = 3e-2 if precision == "int8" else 5e-3
+    assert np.sqrt(np.mean((got[0].reshape(want.shape) - want) ** 2)) < limit * np.abs(want).max()
+    p = subprocess.run([str(RUN), str(tmp_path / "m.rnpu"), "--core", "0", "--no-fuse", "--out", str(tmp_path / "n"),
+                        str(tmp_path / "in0.npy")], capture_output=True, text=True, timeout=120)
+    assert p.returncode == 0, p.stderr[-300:]
+    assert np.array_equal(np.load(tmp_path / "n0.npy"), got[0])
+
+
+@board
+@pytest.mark.parametrize("precision", ["int8", "fp16"])
+@pytest.mark.parametrize("c", [1, 3, 15, 17, 33, 55])
+@pytest.mark.parametrize("k", [16, 24, 40, 48, 56, 72, 75, 88])
+def test_an_odd_number_of_channels_out_of_part_of_a_group(tmp_path, k, c, precision):
+    """The kernel that makes the count even is as wide as the others, also in
+    the last group of input channels when that is not a whole one of 32: a
+    wider one moved every kernel position after the first."""
+    rng = np.random.default_rng(100 * k + c)
+    f32 = lambda *s: rng.standard_normal(s).astype(np.float32)  # noqa: E731
+    m = _model([h.make_node("Conv", ["x", "f"], ["i"]),
+                h.make_node("Conv", ["i", "w"], ["y"], kernel_shape=[3, 3], pads=[1] * 4)],
+               [h.make_tensor_value_info("x", T.FLOAT, [1, 3, 14, 18])],
+               [h.make_tensor_value_info("y", T.FLOAT, [1, c, 14, 18])],
+               [nh.from_array(f32(k, 3, 1, 1) / 2, "f"), nh.from_array(f32(c, k, 3, 3) / 9, "w")])
+    x = rng.integers(0, 256, (1, 14, 18, 3), dtype=np.uint8)
+    planar = ((x.astype(np.float32) - 128) / 64).transpose(0, 3, 1, 2)
+    if precision == "int8":
+        np.save(tmp_path / "cal.npy", x)
+        (tmp_path / "cal.txt").write_text(str(tmp_path / "cal.npy") + "\n")
+        got, _ = _compile_run(m, tmp_path, [x], ["--precision", "int8", "--mean", "128,128,128", "--std", "64,64,64",
+                                                 "--calib", str(tmp_path / "cal.txt")])
+    else:
+        got, _ = _compile_run(m, tmp_path, [planar], ["--precision", "fp16", "--plain-inputs", "--input-type", "f32"])
+    want = _ort(m, [planar])[0]
+    assert np.abs(got[0].reshape(want.shape) - want).max() < (4e-2 if precision == "int8" else 5e-3) * np.abs(want).max()
+
+
 def test_splitting_a_batch_takes_each_element_of_a_constant():
     """Zipformer's frame counter [1..6] of shape [6, 1] added per element of
     a batch of 6: every element got the counter's first value."""
