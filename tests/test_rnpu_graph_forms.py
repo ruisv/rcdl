@@ -320,6 +320,31 @@ def test_a_convolution_with_large_groups_of_kernels(tmp_path, k, c, size, precis
     assert np.abs(got[0].reshape(want.shape) - want).max() < (6e-2 if precision == "int8" else 1e-2) * np.abs(want).max()
 
 
+@board
+@pytest.mark.parametrize("precision", ["int8", "fp16"])
+@pytest.mark.parametrize("k,c,s", [(1152, 64, 2), (1216, 208, 2), (1344, 64, 2), (1472, 33, 2), (1536, 64, 2), (1664, 64, 2), (304, 64, 4),
+                                   (88, 64, 8)])
+def test_a_transposed_convolution_with_large_groups_of_kernels(tmp_path, k, c, s, precision):
+    """The same limit in a transposed convolution whose kernel is its stride."""
+    rng = np.random.default_rng(k + c)
+    f32 = lambda *z: rng.standard_normal(z).astype(np.float32)  # noqa: E731
+    w = (f32(k, c, s, s) / np.sqrt(k)).astype(np.float32)
+    m = _model([h.make_node("Conv", ["x", "f"], ["i"]), h.make_node("ConvTranspose", ["i", "w"], ["y"], kernel_shape=[s, s], strides=[s, s])],
+               [h.make_tensor_value_info("x", T.FLOAT, [1, 3, 11, 10])], [h.make_tensor_value_info("y", T.FLOAT, [1, c, 11 * s, 10 * s])],
+               [nh.from_array(f32(k, 3, 1, 1) / 2, "f"), nh.from_array(w, "w")])
+    x = rng.integers(0, 256, (1, 11, 10, 3), dtype=np.uint8)
+    planar = ((x.astype(np.float32) - 128) / 64).transpose(0, 3, 1, 2)
+    if precision == "int8":
+        np.save(tmp_path / "cal.npy", x)
+        (tmp_path / "cal.txt").write_text(str(tmp_path / "cal.npy") + "\n")
+        got, _ = _compile_run(m, tmp_path, [x], ["--precision", "int8", "--mean", "128,128,128", "--std", "64,64,64",
+                                                 "--calib", str(tmp_path / "cal.txt")])
+    else:
+        got, _ = _compile_run(m, tmp_path, [planar], ["--precision", "fp16", "--plain-inputs", "--input-type", "f32"])
+    want = _ort(m, [planar])[0]
+    assert np.abs(got[0].reshape(want.shape) - want).max() < (6e-2 if precision == "int8" else 1e-2) * np.abs(want).max()
+
+
 def test_splitting_a_batch_takes_each_element_of_a_constant():
     """Zipformer's frame counter [1..6] of shape [6, 1] added per element of
     a batch of 6: every element got the counter's first value."""

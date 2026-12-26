@@ -848,7 +848,18 @@ struct Conv2d::Impl {
         t.reuse = reuse;
         t.core = int(b);
         t.first_on_core = k == 0;
-        tasks.push_back(t);
+        // (as splitTasks: half groups go one to a task)
+        const unsigned groups = divUp(unsigned(d.out_c), wa());
+        if (d.depthwise || groups <= maxTaskGroups()) {
+          tasks.push_back(t);
+          continue;
+        }
+        for (unsigned g = 0; g < groups; g += maxTaskGroups()) {
+          t.k0 = g * wa();
+          t.kn = std::min(unsigned(d.out_c), (g + maxTaskGroups()) * wa()) - t.k0;
+          tasks.push_back(t);
+          t.first_on_core = false;
+        }
       }
     }
     share = kShareNone;
@@ -3259,15 +3270,15 @@ Conv2d::Conv2d(const Device& dev, const Conv2dDesc& desc, const uint8_t* weights
     // The pool is an operator of its own where the pooling unit does not take
     // the output stage's data right (measured): after a depthwise convolution
     // (wrong values on an RK3588; no end or wrong values on an RK3576), after
-    // an addend with a lookup table (wrong values on an RK3588), and on an
-    // RK3576 with an odd number of 16-channel surfaces (no end).
+    // an addend with a lookup table (wrong values; no end), and on an RK3576
+    // with an odd number of 16-channel surfaces (no end).
     if (d.depthwise) fail("fused pool: not after a depthwise convolution");
     if (d.add && d.activation != Activation::kNone && d.activation != Activation::kRelu)
       fail("fused pool: not after an addend with a lookup-table activation");
     if (p.rk3576 && divUp(unsigned(n.out_c), 16u) % 2 != 0)
       fail("fused pool: on an RK3576 after an even number of 16-channel groups only");
   }
-  if (p.rk3576 && !d.depthwise && !d.deconv && p.kernelGroupHangs()) p.rk_half = true;
+  if (p.rk3576 && !d.depthwise && p.kernelGroupHangs()) p.rk_half = true;
   if (p.rk_half && d.float_output)
     fail("float_output on an RK3576: at most 4096 input channels, or 4608, 5120 or 6144 (its kernels go 32 at a time): split the layer");
   p.splitTasks();
