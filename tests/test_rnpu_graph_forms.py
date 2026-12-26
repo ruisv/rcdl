@@ -423,6 +423,66 @@ def test_a_max_pool_the_pooling_unit_does_not_do(tmp_path, k, s, p, precision, c
     assert np.abs(got[0].reshape(want.shape) - want).max() < (3e-2 if precision == "int8" else 3e-3) * np.abs(want).max()
 
 
+def _run_in_turn(m, tmp_path, precision, core, hw, swap=False):
+    """Four images in turn, 12 runs of one Engine, every output against onnxruntime's for that
+    image; with swap, swap_input() before each run. How often it moved to the other buffer."""
+    rcdl = pytest.importorskip("rcdl")
+    rng = np.random.default_rng(1)
+    x = [rng.integers(0, 256, (1, *hw, 3), dtype=np.uint8) for _ in range(4)]
+    want = [_ort(m, [((a.astype(np.float32) - 128) / 64).transpose(0, 3, 1, 2)])[0] for a in x]
+    for k, a in enumerate(x):
+        np.save(tmp_path / f"cal{k}.npy", a)
+    (tmp_path / "cal.txt").write_text("".join(f"{tmp_path}/cal{k}.npy\n" for k in range(4)))
+    calib = ["--calib", str(tmp_path / "cal.txt")] if precision == "int8" else []
+    _, text = _compile_run(m, tmp_path, [x[0]], ["--precision", precision, "--mean", "128,128,128", "--std", "64,64,64"] + calib, core=core)
+    assert "NpuPool" in text, text[-200:]
+    e = rcdl.Engine(str(tmp_path / "m.rnpu"), core=rcdl.NpuCore.ALL if core == "3" else rcdl.NpuCore.CORE_0)
+    swaps, top = 0, max(np.abs(w).max() for w in want)
+    for t in range(12):
+        k = (3 * t + t // 4) % 4
+        swaps += bool(swap and e.swap_input(0))
+        got = e.infer([x[k]])[0].reshape(want[k].shape)
+        assert np.abs(got - want[k]).max() < (5e-2 if precision == "int8" else 2e-2) * top, f"run {t}, image {k}"
+    return swaps
+
+
+@board
+@pytest.mark.parametrize("core", ["0", "3"])
+@pytest.mark.parametrize("precision", ["int8", "fp16"])
+@pytest.mark.parametrize("pool_first", [False, True])
+@pytest.mark.parametrize("hw,c", [((13, 13), 16), ((13, 13), 48), ((7, 5), 16), ((7, 5), 48)])
+def test_a_pool_on_the_cpu_beside_a_convolution_in_a_concat(tmp_path, hw, c, pool_first, precision, core):
+    """The two parts of the Concat are one NPU buffer, and with an odd size they
+    share a cache line. The pool wrote it back with the convolution's values of
+    the run before; only a changing input shows it."""
+    rng = np.random.default_rng(c)
+    f = (rng.standard_normal((c, 3, 1, 1)) / 2).astype(np.float32)
+    w = (rng.standard_normal((c, c, 2, 2)) / np.sqrt(4 * c)).astype(np.float32)
+    size = (3 * hw[0] - 1, 3 * hw[1] - 1)
+    m = _model([h.make_node("Conv", ["x", "f"], ["i"]), h.make_node("Conv", ["i", "w"], ["a"], strides=[3, 3]),
+                h.make_node("MaxPool", ["i"], ["b"], kernel_shape=[2, 2], strides=[3, 3]),
+                h.make_node("Concat", ["b", "a"] if pool_first else ["a", "b"], ["t"], axis=1), h.make_node("Relu", ["t"], ["y"])],
+               [h.make_tensor_value_info("x", T.FLOAT, [1, 3, *size])], [h.make_tensor_value_info("y", T.FLOAT, [1, 2 * c, *hw])],
+               [nh.from_array(f, "f"), nh.from_array(w, "w")])
+    _run_in_turn(m, tmp_path, precision, core, size)
+
+
+@board
+@pytest.mark.parametrize("core", ["0", "3"])
+@pytest.mark.parametrize("precision", ["int8", "fp16"])
+@pytest.mark.parametrize("beside", [False, True])
+def test_a_pool_on_the_cpu_reads_the_input_of_this_run(tmp_path, beside, precision, core):
+    """swap_input() moves the convolutions that read the image to another buffer;
+    a pool on the CPU has to read the new one too, or the swap be refused."""
+    w = (np.random.default_rng(3).standard_normal((16, 3, 2, 2)) / 4).astype(np.float32)
+    pool = h.make_node("MaxPool", ["x"], ["b"], kernel_shape=[2, 2], strides=[3, 3])
+    nodes = [pool, h.make_node("Conv", ["x", "w"], ["a"], strides=[3, 3]), h.make_node("Concat", ["a", "b"], ["y"], axis=1)] if beside else \
+        [pool, h.make_node("Relu", ["b"], ["y"])]
+    m = _model(nodes, [h.make_tensor_value_info("x", T.FLOAT, [1, 3, 38, 38])],
+               [h.make_tensor_value_info("y", T.FLOAT, [1, 19 if beside else 3, 13, 13])], [nh.from_array(w, "w")] if beside else [])
+    _run_in_turn(m, tmp_path, precision, core, (38, 38), swap=True)
+
+
 @board
 @pytest.mark.parametrize("core", ["0", "3"])
 @pytest.mark.parametrize("precision,k,c", [("int8", 688, 31), ("int8", 688, 17), ("fp16", 688, 15), ("fp16", 688, 9), ("int8", 640, 31), ("fp16", 912, 11)])

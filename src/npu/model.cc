@@ -1012,6 +1012,9 @@ struct Model::Impl {
 
   /// A max pool on the CPU from one NPU tensor to another, in their own layout
   /// and format: the maximum of the stored values is that of the real ones.
+  /// The output may be a part of a larger tensor (a Concat) whose other parts the
+  /// NPU writes, and share a cache line with one of them: such a line must come
+  /// from memory before it is written, or an earlier run's values go back with it.
   cpu::Kernel npuPoolOnCpu(int in, int out, int k, int stride, int pad_top, int pad_left) {
     const NpuTensor X = npu[size_t(in)], Y = npu[size_t(out)];
     Buffer *bi = buf(in), *bo = buf(out);
@@ -1042,6 +1045,7 @@ struct Model::Impl {
     };
     return [=] {
       bi->syncFromDevice(oi, ni);
+      bo->syncFromDevice(oo, no);
       if (X.f16) run(__fp16(0));
       else run(int8_t(0));
       bo->syncToDevice(oo, no);
