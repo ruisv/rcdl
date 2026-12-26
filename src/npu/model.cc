@@ -2254,6 +2254,8 @@ bool Model::quantized() const {
 size_t Model::npuBytes() const {
   size_t n = 0;
   for (const auto& b : p_->pool) n += b->size();
+  for (const Impl::NpuOp& op : p_->ops)
+    if (op.mid_out) n += op.mid_out->size();
   return n;
 }
 

@@ -3354,7 +3354,7 @@ Conv2d::Conv2d(const Device& dev, const Conv2dDesc& desc, const uint8_t* weights
   if (p.rk_half && d.float_output)
     fail("float_output on an RK3576: at most 4096 input channels, or 4608, 5120 or 6144 (its kernels go 32 at a time): split the layer");
   if (p.kernels < p.wa() && p.overfillsBuffer(p.kernels))
-    fail("RK3576: the weights of " + std::to_string(p.kernels) + " kernels need more than the 192 KB of convolution buffer there are: split the layer");
+    fail("RK3576: the weights of " + std::to_string(p.kernels) + " kernels need more than the 192 KB of convolution buffer there are: split the layer by its input channels into two and add their outputs");
   p.splitTasks();
   p.cutOverfilling();
   if (d.max_pool.enabled && p.tasks.size() != 1)
