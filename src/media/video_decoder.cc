@@ -125,6 +125,9 @@ constexpr int kStreamMost = 26;
 constexpr auto kStuckAfter = std::chrono::seconds(2);
 // See silence(): so long without a job done, and the VPU is not only kept busy by another program.
 constexpr auto kLastWait = std::chrono::seconds(5);
+// And after a deinterlaced picture that bears the mark of the end: MPP puts out the other picture of
+// that frame and the mark without a picture in one go, without waiting for the hardware in between.
+constexpr auto kAfterMark = std::chrono::milliseconds(500);
 constexpr auto kLookEvery = std::chrono::milliseconds(100);
 constexpr auto kAskedLately = std::chrono::milliseconds(500);
 constexpr auto kIdleBeforeFree = std::chrono::milliseconds(5);  // see releaseRetired()
@@ -322,6 +325,8 @@ struct VideoDecoder::Impl {
     std::uint32_t jobs = 0;
   };
   Silence silent_;                                // see endedInSilence()
+  bool marked_ = false;                           // a deinterlaced picture bore the mark of the end,
+  std::optional<Clock::time_point> marked_quiet_; // and nothing has come since
   std::uint32_t jobs_before_ = 0;                 // jobsDone() when the stream began
   std::atomic<bool> eos_asked_{false};            // the end is to be fed, or was
   int short_times_ = 0;                           // pictures that came out of such a wait,
@@ -795,7 +800,18 @@ struct VideoDecoder::Impl {
     *waits = false;
     if (!endFed() || growing) {
       silent_.since.reset();
+      marked_quiet_.reset();
       return false;
+    }
+    if (marked_) {
+      const auto now = Clock::now();
+      if (!marked_quiet_) marked_quiet_ = now;
+      if (now - *marked_quiet_ < kAfterMark) {
+        *waits = true;
+        return false;
+      }
+      std::lock_guard<std::mutex> lock(mu_);
+      return eos_seen = true;
     }
     const bool gave = gaveAny();
     const auto quiet = silence(silent_);  // (first: it looks at the jobs)
@@ -1305,7 +1321,14 @@ struct VideoDecoder::Impl {
         continue;  // the first real picture follows once the decoder restarts
       }
 
-      const bool eos = mpp_frame_get_eos(frame) != 0;
+      // The deinterlacer makes two pictures of the last frame and marks both as the end. After them
+      // comes a mark without a picture, and that is the end; if it does not come, see endedInSilence().
+      MppBuffer buf = mpp_frame_get_buffer(frame);
+      const bool field = buf != nullptr && (mpp_frame_get_mode(frame) & MPP_FRAME_FLAG_IEP_DEI_MASK) != 0;
+      const bool mark = mpp_frame_get_eos(frame) != 0;
+      const bool eos = mark && !field;
+      if (buf != nullptr) marked_ = mark && field;
+      marked_quiet_.reset();
       if (eos) {
         std::lock_guard<std::mutex> lock(mu_);
         eos_seen = true;
@@ -1318,7 +1341,6 @@ struct VideoDecoder::Impl {
       // pass a corrupt frame down a detection pipeline.
       const bool damaged = mpp_frame_get_errinfo(frame) != 0;
       const bool bad = damaged || mpp_frame_get_discard(frame) != 0;
-      MppBuffer buf = mpp_frame_get_buffer(frame);
       if (bad || buf == nullptr) {
         // A buffer-less frame is normal: it is how MPP delivers the end-of-
         // stream marker once the reorder queue has drained.
@@ -1437,6 +1459,8 @@ void VideoDecoder::reset() {
   impl_->kept_ = 0;
   impl_->looks_ = kMostLooks;
   impl_->interlaced_ = -1;
+  impl_->marked_ = false;
+  impl_->marked_quiet_.reset();
   impl_->owed_ = 0;
   impl_->short_times_ = 0;
   impl_->recount_ = true;
