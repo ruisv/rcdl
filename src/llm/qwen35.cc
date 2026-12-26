@@ -232,14 +232,44 @@ inline float32x4_t vgeluq(float32x4_t x) {
   for (int i = 0; i < 4; ++i) v[i] = gelu_f(v[i]);
   return vld1q_f32(v);
 }
-/// f(act) with act the MLP's activation, chosen outside f's loop: a choice inside it, with erff's call on
-/// one side, costs every silu model register spills and reloads for each four values.
-template <typename F>
-inline void withMlpAct(bool gelu, F&& f) {
-  if (gelu)
-    f([](float32x4_t x) { return vgeluq(x); });
+/// One row of the MLP's gated product, out[i] = act(gate[i]) up[i], act gelu or silu. Functions of their
+/// own on plain pointers, the activation chosen outside the loop: erff's call beside vsiluq, or the
+/// caller's captures, would cost register spills and reloads for each four values.
+template <bool Gelu>
+inline float32x4_t vmlpact(float32x4_t x) {
+  if constexpr (Gelu)
+    return vgeluq(x);
   else
-    f([](float32x4_t x) { return vsiluq(x); });
+    return vsiluq(x);
+}
+/// From the W8 accumulators as the NPU wrote them ([channel / 4][M][4], gate then up; acc at the row):
+/// each times xs and its channel's weight scale.
+template <bool Gelu>
+[[gnu::noinline]] void mlpGateW8(const float* acc, size_t M, float xs, const float* ws, int I, float* out) {
+  const size_t step = M * 4;
+  const float *g = acc, *u = acc + size_t(I / 4) * step, *wu = ws + I;
+  for (int i = 0; i < I; i += 4, g += step, u += step) {
+    const float32x4_t gv = vmulq_f32(vmulq_n_f32(vld1q_f32(g), xs), vld1q_f32(ws + i));
+    const float32x4_t uv = vmulq_f32(vmulq_n_f32(vld1q_f32(u), xs), vld1q_f32(wu + i));
+    vst1q_f32(out + i, vmulq_f32(vmlpact<Gelu>(gv), uv));
+  }
+}
+/// From the fp16 output as the NPU wrote it ([channel / 8][M][8]).
+template <bool Gelu>
+[[gnu::noinline]] void mlpGateF16(const half* acc, size_t M, int I, float* out) {
+  const size_t step = M * 8;
+  const half *g = acc, *u = acc + size_t(I / 8) * step;
+  for (int i = 0; i < I; i += 8, g += step, u += step) {
+    const float16x8_t gh = vld1q_f16(g), uh = vld1q_f16(u);
+    vst1q_f32(out + i, vmulq_f32(vmlpact<Gelu>(vcvt_f32_f16(vget_low_f16(gh))), vcvt_f32_f16(vget_low_f16(uh))));
+    vst1q_f32(out + i + 4, vmulq_f32(vmlpact<Gelu>(vcvt_high_f32_f16(gh)), vcvt_high_f32_f16(uh)));
+  }
+}
+/// From gate and up already in float, one after the other.
+template <bool Gelu>
+[[gnu::noinline]] void mlpGateF32(const float* gu, int I, float* out) {
+  for (int i = 0; i < I; i += 4)
+    vst1q_f32(out + i, vmulq_f32(vmlpact<Gelu>(vld1q_f32(gu + i)), vld1q_f32(gu + I + i)));
 }
 inline float32x4_t vsigmoidq(float32x4_t x) {
   return vdivq_f32(vdupq_n_f32(1.f), vaddq_f32(vdupq_n_f32(1.f), vexpq(vnegq_f32(x))));
@@ -3372,27 +3402,11 @@ struct Model::Impl {
           float* o = &mid[size_t(t) * I];
           if (t < rows) {
             if (w8) {
-              const float* acc = P.gu->as<const float>();
-              const float xs = P.xs[size_t(t)];
-              withMlpAct(gelu, [&](auto act) {
-                for (int i = 0; i < I; i += 4) {
-                  const float32x4_t gv = vmulq_f32(vmulq_n_f32(vld1q_f32(acc + (size_t(i / 4) * P.M + t) * 4), xs),
-                                                   vld1q_f32(L.gate_up.ws + i));
-                  const float32x4_t uv = vmulq_f32(vmulq_n_f32(vld1q_f32(acc + (size_t((I + i) / 4) * P.M + t) * 4), xs),
-                                                   vld1q_f32(L.gate_up.ws + I + i));
-                  vst1q_f32(o + i, vmulq_f32(act(gv), uv));
-                }
-              });
+              const float* acc = P.gu->as<const float>() + size_t(t) * 4;
+              (gelu ? mlpGateW8<true> : mlpGateW8<false>)(acc, size_t(P.M), P.xs[size_t(t)], L.gate_up.ws, I, o);
             } else {
-              const half* acc = P.gu->as<const half>();
-              withMlpAct(gelu, [&](auto act) {
-                for (int i = 0; i < I; i += 8) {
-                  const float16x8_t gh = vld1q_f16(acc + (size_t(i / 8) * P.M + t) * 8);
-                  const float16x8_t uh = vld1q_f16(acc + (size_t((I + i) / 8) * P.M + t) * 8);
-                  vst1q_f32(o + i, vmulq_f32(act(vcvt_f32_f16(vget_low_f16(gh))), vcvt_f32_f16(vget_low_f16(uh))));
-                  vst1q_f32(o + i + 4, vmulq_f32(act(vcvt_high_f32_f16(gh)), vcvt_high_f32_f16(uh)));
-                }
-              });
+              const half* acc = P.gu->as<const half>() + size_t(t) * 8;
+              (gelu ? mlpGateF16<true> : mlpGateF16<false>)(acc, size_t(P.M), I, o);
             }
             if (rotated) rotateDown(o, tmp_down.data() + size_t(w) * I);
           }
@@ -3408,11 +3422,8 @@ struct Model::Impl {
       getOut(P, L.gate_up, *P.gu, rows, gu.data(), 2 * I, nullptr);
       forRows(rows, [&](int t0, int t1, int w) {
         for (int t = t0; t < t1; ++t) {
-          const float* g = &gu[size_t(t) * 2 * I];
           float* o = &mid[size_t(t) * I];
-          withMlpAct(gelu, [&](auto act) {
-            for (int i = 0; i < I; i += 4) vst1q_f32(o + i, vmulq_f32(act(vld1q_f32(g + i)), vld1q_f32(g + I + i)));
-          });
+          (gelu ? mlpGateF32<true> : mlpGateF32<false>)(&gu[size_t(t) * 2 * I], I, o);
           if (rotated) rotateDown(o, tmp_down.data() + size_t(w) * I);
         }
       });
