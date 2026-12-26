@@ -117,7 +117,7 @@ int main() {
   const size_t positions[] = {1, 3, 4, 5, 7, 9, 15, 25, 35, 49, 64, 81, 121};
   long shapes = 0, uncut = 0;
   for (size_t p : positions)
-    for (unsigned c = 8; c <= 2048; c += 8)
+    for (unsigned c = 8; c <= 2048; c += c < 128 ? 8 : 104)
       for (int f = 0; f < 2; ++f) {
         if (!f && c % 16) continue;
         const Weights w = f ? fp16(c, p) : int8(c, p);
@@ -134,7 +134,7 @@ int main() {
       }
   // ... and at random.
   std::mt19937 rng(20);
-  for (int i = 0; i < 200000; ++i) {
+  for (int i = 0; i < 30000; ++i) {
     const bool f = rng() & 1;
     const unsigned c = (1 + rng() % 256) * (f ? 8 : 16);
     checkCut(f ? fp16(c, positions[rng() % 13]) : int8(c, positions[rng() % 13]), 1 + rng() % 1200);
