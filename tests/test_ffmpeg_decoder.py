@@ -32,8 +32,11 @@ X264 = ["-c:v", "libx264", "-preset", "veryfast", "-x264-params"]
 X265 = ["-c:v", "libx265", "-preset", "veryfast", "-x265-params"]
 STREAMS = {
     "h264 4 references": ("h264", 640, X264 + ["ref=4:bframes=3"]),
+    "h264 16 references": ("h264", 640, X264 + ["ref=16:level=51:bframes=3:b-pyramid=normal"]),
+    "h264 veryslow 1080p": ("h264", 1920, ["-c:v", "libx264", "-preset", "veryslow"]),
     "h265 16 references": ("hevc", 640, X265 + ["ref=16:bframes=4:level-idc=62:allow-non-conformance=1:log-level=error"]),
 }
+INTERLACED = ["-flags", "+ildct+ilme"] + X264 + ["ref=16:level=51:tff=1:bframes=2"]
 
 
 @pytest.fixture(scope="module")
@@ -68,6 +71,31 @@ def test_every_picture_comes_and_is_right(make, name):
     assert pictures(FFMPEG, path, "-c:v", f"{codec}_rkmpp", filters="hwdownload,") == want
 
 
+def test_an_interlaced_stream_with_16_references(make):
+    path = make("interlaced", 640, INTERLACED, "h264")
+    # MPP deinterlaces: a picture for each field, but for the first and the last ones
+    assert len(pictures(FFMPEG, path, "-c:v", "h264_rkmpp", filters="hwdownload,")) >= 2 * FRAMES - 4
+
+
+def test_a_filter_may_keep_every_frame(make):
+    """reverse gives none back before the end: the decoder has to have a buffer for each."""
+    path = make("h264 16 references", 640, STREAMS["h264 16 references"][2], "h264")
+    want = pictures(MAKER, path)
+    assert pictures(FFMPEG, path, "-c:v", "h264_rkmpp", filters="reverse,hwdownload,") == want[::-1]
+
+
 def test_a_file_can_be_played_again(make):
     path = make("h264 4 references", 640, STREAMS["h264 4 references"][2], "mp4")
     assert pictures(FFMPEG, path, "-stream_loop", "2", "-c:v", "h264_rkmpp", filters="hwdownload,") == 3 * pictures(MAKER, path)
+
+
+def test_decoding_scaling_and_encoding_in_one(make, tmp_path):
+    """Frames wait in the filter and in the encoder at the same time, and stay in their dma-bufs."""
+    for name in ("h264 16 references", "h264 veryslow 1080p"):
+        codec, width, options = STREAMS[name]
+        out = str(tmp_path / "out.mp4")
+        r = subprocess.run([FFMPEG, "-v", "error", "-nostdin", "-y", "-c:v", "h264_rkmpp",
+                            "-i", make(name, width, options, codec), "-fps_mode", "passthrough",
+                            "-vf", "scale_rcdl=w=320:h=-2", "-c:v", "h264_rkmpp", out], capture_output=True, text=True, timeout=120)
+        assert r.returncode == 0, r.stderr[-600:]
+        assert len(pictures(MAKER, out)) == FRAMES

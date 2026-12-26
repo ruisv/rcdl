@@ -56,14 +56,31 @@ diff --git a/libavcodec/rkmppdec.c b/libavcodec/rkmppdec.c
  #include <rockchip/mpp_buffer.h>
  #include <rockchip/rk_mpi.h>
  #include <time.h>
-@@ -40,10 +41,15 @@
+@@ -40,10 +41,31 @@
  #include "libavutil/imgutils.h"
  #include "libavutil/log.h"
  #include "libavutil/mem.h"
 +#include "libavutil/time.h"
  
  #define RECEIVE_FRAME_TIMEOUT   100
- #define FRAMEGROUP_MAX_FRAMES   16
+-#define FRAMEGROUP_MAX_FRAMES   16
++// Frame buffers are made when they are needed, up to a limit that keeps MPP from
++// decoding far ahead of the caller. How many a stream needs MPP does not say, so
++// the limit is raised when everything waits for a buffer: H.264 with 16 reference
++// frames takes 17, interlaced 20, and the caller holds some as well.
++#define FRAMEGROUP_FRAMES       16
++#define FRAMEGROUP_GROW         4
++// MPP takes a job only with this many free: one to decode into, two to deinterlace
++#define FRAMEGROUP_FREE         3
++// What MPP can hold at most, beside the caller's: every decoded picture has one of
++// its slots, 35 for H.264 and 25 for the others, the deinterlacer keeps two more
++#define FRAMEGROUP_MPP_H264     (35 + 2 + FRAMEGROUP_FREE)
++#define FRAMEGROUP_MPP_OTHERS   (25 + 2 + FRAMEGROUP_FREE)
++// How long everything has to stand still first (us), and the same while the
++// caller holds frames: it may be slow, and about to release one. After the first
++// time it is known to keep them.
++#define STARVED_AFTER           (200 * INT64_C(1000))
++#define STARVED_AFTER_HELD      (1   * INT64_C(1000000))
  #define INPUT_MAX_PACKETS       4
 +// How long MPP may give and take nothing before that is an error (us), and the
 +// same while the caller holds frames, whose buffers MPP may be waiting for
@@ -72,7 +89,7 @@ diff --git a/libavcodec/rkmppdec.c b/libavcodec/rkmppdec.c
  
  typedef struct {
      MppCtx ctx;
-@@ -51,7 +57,11 @@
+@@ -51,7 +73,14 @@
      MppBufferGroup frame_group;
  
      char first_packet;
@@ -82,10 +99,13 @@ diff --git a/libavcodec/rkmppdec.c b/libavcodec/rkmppdec.c
 +    int64_t silent_since;   ///< since when nothing has gone in or come out, 0: it has
 +    int silent_held;        ///< frames_held at that time
 +    atomic_int frames_held; ///< frames the caller has not released yet
++    int frames_limit;       ///< of frame_group
++    size_t frame_size;      ///< bytes in one of its buffers
++    char caller_keeps;      ///< the caller held frames and released none for STARVED_AFTER_HELD
  
      AVBufferRef *frames_ref;
      AVBufferRef *device_ref;
-@@ -64,7 +74,7 @@
+@@ -64,7 +93,7 @@
  
  typedef struct {
      MppFrame frame;
@@ -94,7 +114,17 @@ diff --git a/libavcodec/rkmppdec.c b/libavcodec/rkmppdec.c
  } RKMPPFrameContext;
  
  static MppCodingType rkmpp_get_codingtype(AVCodecContext *avctx)
-@@ -269,9 +279,11 @@
+@@ -233,7 +262,8 @@
+         goto fail;
+     }
+ 
+-    ret = mpp_buffer_group_limit_config(decoder->frame_group, 0, FRAMEGROUP_MAX_FRAMES);
++    decoder->frames_limit = FRAMEGROUP_FRAMES;
++    ret = mpp_buffer_group_limit_config(decoder->frame_group, 0, decoder->frames_limit);
+     if (ret) {
+         av_log(avctx, AV_LOG_ERROR, "Failed to set buffer group limit (code = %d)\n", ret);
+         ret = AVERROR_UNKNOWN;
+@@ -269,9 +299,11 @@
      // handle EOF
      if (!avpkt->size) {
          av_log(avctx, AV_LOG_DEBUG, "End of stream.\n");
@@ -108,7 +138,7 @@ diff --git a/libavcodec/rkmppdec.c b/libavcodec/rkmppdec.c
              av_log(avctx, AV_LOG_ERROR, "Failed to send EOS to decoder (code = %d)\n", ret);
          return ret;
      }
-@@ -306,6 +318,7 @@
+@@ -306,6 +338,7 @@
      RKMPPFrameContext *framecontext = opaque;
  
      mpp_frame_deinit(&framecontext->frame);
@@ -116,7 +146,7 @@ diff --git a/libavcodec/rkmppdec.c b/libavcodec/rkmppdec.c
      av_refstruct_unref(&framecontext->decoder_ref);
  
      av_free(desc);
-@@ -323,6 +336,9 @@
+@@ -323,6 +356,9 @@
      MppFrameFormat mppformat;
      uint32_t drmformat;
  
@@ -126,7 +156,7 @@ diff --git a/libavcodec/rkmppdec.c b/libavcodec/rkmppdec.c
      ret = decoder->mpi->decode_get_frame(decoder->ctx, &mppframe);
      if (ret != MPP_OK && ret != MPP_ERR_TIMEOUT) {
          av_log(avctx, AV_LOG_ERROR, "Failed to get a frame from MPP (code = %d)\n", ret);
-@@ -330,6 +346,7 @@
+@@ -330,6 +366,7 @@
      }
  
      if (mppframe) {
@@ -134,7 +164,15 @@ diff --git a/libavcodec/rkmppdec.c b/libavcodec/rkmppdec.c
          // Check whether we have a special frame or not
          if (mpp_frame_get_info_change(mppframe)) {
              AVHWFramesContext *hwframes;
-@@ -366,12 +383,23 @@
+@@ -338,6 +375,7 @@
+                                         (int)mpp_frame_get_width(mppframe), (int)mpp_frame_get_height(mppframe),
+                                         (int)mpp_frame_get_fmt(mppframe));
+ 
++            decoder->frame_size = mpp_frame_get_buf_size(mppframe);
+             avctx->width = mpp_frame_get_width(mppframe);
+             avctx->height = mpp_frame_get_height(mppframe);
+ 
+@@ -366,12 +404,23 @@
              // here decoder is fully initialized, we need to feed it again with data
              ret = AVERROR(EAGAIN);
              goto fail;
@@ -162,7 +200,7 @@ diff --git a/libavcodec/rkmppdec.c b/libavcodec/rkmppdec.c
              av_log(avctx, AV_LOG_DEBUG, "Received a discard frame.\n");
              ret = AVERROR(EAGAIN);
              goto fail;
-@@ -452,6 +480,7 @@
+@@ -452,6 +501,7 @@
                  goto fail;
              }
              framecontext->decoder_ref = av_refstruct_ref(rk_context->decoder);
@@ -170,7 +208,7 @@ diff --git a/libavcodec/rkmppdec.c b/libavcodec/rkmppdec.c
  
              frame->hw_frames_ctx = av_buffer_ref(decoder->frames_ref);
              if (!frame->hw_frames_ctx) {
-@@ -464,8 +493,6 @@
+@@ -464,8 +514,6 @@
              av_log(avctx, AV_LOG_ERROR, "Failed to retrieve the frame buffer, frame is dropped (code = %d)\n", ret);
              mpp_frame_deinit(&mppframe);
          }
@@ -179,10 +217,43 @@ diff --git a/libavcodec/rkmppdec.c b/libavcodec/rkmppdec.c
      } else if (ret == MPP_ERR_TIMEOUT) {
          av_log(avctx, AV_LOG_DEBUG, "Timeout when trying to get a frame from MPP\n");
      }
-@@ -479,13 +506,40 @@
+@@ -479,13 +527,79 @@
      return ret;
  }
  
++// Nothing has moved for a while. If that is because there is no free buffer, allow
++// more of them.
++static int rkmpp_feed_starved(AVCodecContext *avctx, int64_t silent, int held)
++{
++    RKMPPDecodeContext *rk_context = avctx->priv_data;
++    RKMPPDecoder *decoder = rk_context->decoder;
++    MppBuffer buffer = NULL;
++    int most = held + (avctx->codec_id == AV_CODEC_ID_H264 ? FRAMEGROUP_MPP_H264 : FRAMEGROUP_MPP_OTHERS);
++    int before = decoder->frames_limit, ret;
++
++    if (!decoder->frame_size || silent < (held && !decoder->caller_keeps ? STARVED_AFTER_HELD : STARVED_AFTER) ||
++        mpp_buffer_group_unused(decoder->frame_group) >= FRAMEGROUP_FREE ||
++        before >= most)
++        return 0;
++
++    decoder->caller_keeps |= held > 0;
++    decoder->frames_limit = FFMIN(before + FRAMEGROUP_GROW, most);
++    av_log(avctx, AV_LOG_VERBOSE, "The stream needs more frame buffers: up to %d of %zu bytes, %d are held by the caller\n",
++           decoder->frames_limit, decoder->frame_size, held);
++    mpp_buffer_group_limit_config(decoder->frame_group, 0, decoder->frames_limit);
++    // MPP does not look at the limit again by itself, but it does when a buffer
++    // comes back to the group
++    ret = mpp_buffer_get(decoder->frame_group, &buffer, decoder->frame_size);
++    if (ret != MPP_OK || !buffer) {
++        av_log(avctx, AV_LOG_ERROR, "No memory for another frame buffer of %zu bytes, there are %d\n",
++               decoder->frame_size, before);
++        return AVERROR(ENOMEM);
++    }
++    mpp_buffer_put(buffer);
++    decoder->silent_since = 0;
++    return 0;
++}
++
 +// Nothing came in time. That is no end and no error: the hardware may be busy
 +// with other streams, or MPP may wait for a buffer the caller still holds.
 +static int rkmpp_silent_too_long(AVCodecContext *avctx)
@@ -191,12 +262,18 @@ diff --git a/libavcodec/rkmppdec.c b/libavcodec/rkmppdec.c
 +    RKMPPDecoder *decoder = rk_context->decoder;
 +    int held = atomic_load(&decoder->frames_held);
 +    int64_t now = av_gettime_relative();
++    int ret;
 +
 +    if (!decoder->silent_since || held != decoder->silent_held) {
 +        decoder->silent_since = now;
 +        decoder->silent_held  = held;
 +    }
-+    if (now - decoder->silent_since < (held ? SILENT_MAX_HELD : SILENT_MAX))
++    ret = rkmpp_feed_starved(avctx, now - decoder->silent_since, held);
++    if (ret < 0) {
++        decoder->eos_reached = decoder->eos_received = 1;
++        return ret;
++    }
++    if (!decoder->silent_since || now - decoder->silent_since < (held ? SILENT_MAX_HELD : SILENT_MAX))
 +        return 0;
 +
 +    av_log(avctx, AV_LOG_ERROR, "MPP stands still%s, frames may be missing\n",
@@ -220,7 +297,7 @@ diff --git a/libavcodec/rkmppdec.c b/libavcodec/rkmppdec.c
      if (!decoder->eos_reached) {
          // we get the available slots in decoder
          ret = decoder->mpi->control(decoder->ctx, MPP_DEC_GET_STREAM_COUNT, &usedslots);
-@@ -514,18 +568,26 @@
+@@ -514,18 +628,26 @@
                  // Input queue is full, don't queue more packet.
                  freeslots = 0;
              } else {
@@ -250,7 +327,7 @@ diff --git a/libavcodec/rkmppdec.c b/libavcodec/rkmppdec.c
  
      return ret;
  }
-@@ -541,6 +603,9 @@
+@@ -541,6 +663,9 @@
      ret = decoder->mpi->reset(decoder->ctx);
      if (ret == MPP_OK) {
          decoder->first_packet = 1;
