@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <fstream>
 #include <iterator>
@@ -37,6 +38,7 @@
 #include "rcdl/npu/eltwise.h"
 #include "rcdl/npu/pool.h"
 #include "rcdl/npu/program.h"
+#include "shared_buffers.h"
 
 namespace rcdl::npu {
 
@@ -229,6 +231,51 @@ struct Model::Impl {
   size_t plainBytes(int t) const {
     const NpuTensor& T = npu[size_t(t)];
     return T.raw ? T.raw_bytes : size_t((T.c + T.ca() - 1) / T.ca()) * 16 * size_t(T.h) * size_t(T.w);
+  }
+
+  /// To call before the CPU writes NPU tensor t. A part of a larger tensor (a
+  /// Concat) can share its first and last cache line with parts the NPU writes:
+  /// these lines must come from memory first, or the values of an earlier run
+  /// go back with them. (Everything between is written whole.)
+  std::function<void()> ownLines(int t) const {
+    if (npu[size_t(t)].root < 0) return [] {};
+    return ownLines(buf(t), offsetBytes(t), offsetBytes(t) + plainBytes(t));
+  }
+  static std::function<void()> ownLines(const Buffer* b, size_t a, size_t e) {
+    constexpr size_t line = 64;
+    const bool head = a % line != 0, tail = e % line != 0 && (!head || e / line != a / line);
+    return [=] {
+      if (head) b->syncFromDevice(a / line * line, line);
+      if (tail) b->syncFromDevice(e / line * line, line);
+    };
+  }
+
+  /// Where in a shared buffer the values of a tensor with a buffer of its own go,
+  /// and the factor that turns its unit (fp16) into the shared one.
+  struct Place {
+    int root = -1;
+    size_t off = 0;
+    float gain = 1.f;
+  };
+  cpu::Kernel toPlace(int t, const Place& at) const {
+    const Buffer *from = buf(t), *to = bufs[size_t(at.root)];
+    const size_t bytes = plainBytes(t), off = at.off;
+    const float gain = at.gain;
+    const auto own = ownLines(to, off, off + bytes);
+    return [=] {
+      from->syncFromDevice(0, bytes);
+      own();
+      const uint8_t* s = from->as<const uint8_t>();
+      uint8_t* d = to->as<uint8_t>() + off;
+      if (gain == 1.f) {
+        std::memcpy(d, s, bytes);
+      } else {
+        const __fp16* x = reinterpret_cast<const __fp16*>(s);
+        __fp16* y = reinterpret_cast<__fp16*>(d);
+        for (size_t k = 0; k < bytes / 2; ++k) y[k] = __fp16(float(x[k]) * gain);
+      }
+      to->syncToDevice(off, bytes);
+    };
   }
 
   /// A run-time-weight convolution's weights from its CPU tensor: [K][N]
@@ -436,8 +483,10 @@ struct Model::Impl {
         for (size_t q = 0; q < 256; ++q) tab[ch * 256 + q] = q8[((ch / 16) * 256 + q) * 16 + ch % 16];
       const int8_t pad = int8_t(TO.q.zero_point - 128);
       const size_t G = (C + 15) / 16, nb = (HW + 1023) / 1024;
+      const auto own = ownLines(o);
       c.kernel = [=] {
         bi->syncFromDevice(oi, bytes);
+        own();
         const int8_t* src = bi->as<const int8_t>() + oi;
         int8_t* dst = bo->as<int8_t>() + oo;
         cpu::parallelFor(int64_t(G * nb), [&](int64_t a, int64_t e) {
@@ -790,7 +839,9 @@ struct Model::Impl {
           const size_t off = offsetBytes(out_t);
           const size_t bytes = plainBytes(out_t);
           const float inv_s = 1.f / T.q.scale;
+          const auto own = ownLines(out_t);
           s7.kernel = [=] {
+            own();
             const float* X = x->ptr();
             const float* W = w->ptr();
             uint16_t* dst = reinterpret_cast<uint16_t*>(b->as<uint8_t>() + off);
@@ -1003,6 +1054,53 @@ struct Model::Impl {
   };
 }
 
+  /// Whether the pooling unit takes a max pool. With a window past 8 or a stride
+  /// larger than the window it never ends or gives wrong values (measured), and
+  /// its registers hold a padding to 7.
+  static bool unitPools(int k, int stride, const std::vector<int64_t>& pads) {
+    return k <= 8 && stride <= k && *std::max_element(pads.begin(), pads.end()) <= 7;
+  }
+
+  /// A max pool on the CPU from one NPU tensor to another, in their own layout
+  /// and format: the maximum of the stored values is that of the real ones.
+  cpu::Kernel npuPoolOnCpu(int in, int out, int k, int stride, int pad_top, int pad_left) {
+    const NpuTensor X = npu[size_t(in)], Y = npu[size_t(out)];
+    Buffer *bi = buf(in), *bo = buf(out);
+    const size_t oi = offsetBytes(in), oo = offsetBytes(out), ni = plainBytes(in), no = plainBytes(out);
+    const auto run = [=](auto zero) {
+      using V = decltype(zero);
+      constexpr int kLanes = 16 / int(sizeof(V));
+      const V* x = reinterpret_cast<const V*>(bi->as<const uint8_t>() + oi);
+      V* y = reinterpret_cast<V*>(bo->as<uint8_t>() + oo);
+      const V least = sizeof(V) == 1 ? V(-128) : V(-std::numeric_limits<float>::infinity());
+      cpu::parallelFor(int64_t((X.c + kLanes - 1) / kLanes) * Y.h, [&](int64_t a, int64_t e) {
+        for (int64_t i = a; i < e; ++i) {
+          const int g = int(i / Y.h), oy = int(i % Y.h);
+          const V* s = x + size_t(g) * X.h * X.w * kLanes;
+          V* d = y + (size_t(g) * Y.h + oy) * Y.w * kLanes;
+          const int y0 = std::max(oy * stride - pad_top, 0), y1 = std::min(oy * stride - pad_top + k, X.h);
+          for (int ox = 0; ox < Y.w; ++ox, d += kLanes) {
+            const int x0 = std::max(ox * stride - pad_left, 0), x1 = std::min(ox * stride - pad_left + k, X.w);
+            V m[kLanes];
+            std::fill(m, m + kLanes, least);
+            for (int r = y0; r < y1; ++r)
+              for (const V *v = s + (size_t(r) * X.w + x0) * kLanes, *end = v + (x1 - x0) * kLanes; v < end; v += kLanes)
+                for (int c = 0; c < kLanes; ++c) m[c] = v[c] > m[c] ? v[c] : m[c];
+            std::copy(m, m + kLanes, d);
+          }
+        }
+      }, 4);
+    };
+    const auto own = ownLines(out);
+    return [=] {
+      bi->syncFromDevice(oi, ni);
+      own();
+      if (X.f16) run(__fp16(0));
+      else run(int8_t(0));
+      bo->syncToDevice(oo, no);
+    };
+  }
+
   cpu::Kernel cpuToNpu(const cpu::Tensor* x, int t, bool rows = false, long slice = -1) {
     const size_t at = slice >= 0 ? size_t(slice) : 0;
     Impl& p = *this;
@@ -1013,8 +1111,10 @@ struct Model::Impl {
   if (slice >= 0 ? x->numel() < at + size_t(T.c) * T.h * T.w : x->numel() != size_t(T.c) * T.h * T.w)
     fail("CpuToNpu: element counts differ");
   if (slice >= 0 && !rows) fail("CpuToNpu: a slice needs the rows layout");
+  const auto own = p.ownLines(t);
   if (rows)
     return [=] {
+      own();
       const size_t HW = size_t(T.h) * T.w, C = size_t(T.c);
       uint8_t* base = b->as<uint8_t>() + off;
       const float* X = x->ptr() + at;
@@ -1032,6 +1132,7 @@ struct Model::Impl {
     };
   if (T.f16)
     return [=] {
+      own();
       uint16_t* raw = reinterpret_cast<uint16_t*>(b->as<uint8_t>() + off);
       const float* X = x->ptr();
       const size_t HW = size_t(T.h) * T.w;
@@ -1047,6 +1148,7 @@ struct Model::Impl {
       b->syncToDevice(off, sync_bytes);
     };
   return [=] {
+    own();
     int8_t* raw = b->as<int8_t>() + off;
     const float* X = x->ptr();
     const size_t HW = size_t(T.h) * T.w;
@@ -1184,7 +1286,8 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
   auto require = [&](int t, size_t b) { need[size_t(t)] = std::max(need[size_t(t)], b); };
   struct Pending {
     int op = -1;  // an NPU op, or
-    const mpack::Value* node = nullptr;  // a CPU node / conversion
+    const mpack::Value* node = nullptr;  // a CPU node / conversion, or
+    int part = -1;  // the copy of an NPU tensor to its place in a shared buffer (toPlace)
   };
   std::vector<Pending> order;
   const std::vector<mpack::Value>& nodes = F["nodes"].list;
@@ -1326,7 +1429,7 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
           };
           const bool whole = nx["op"].asStr() == "NpuPool" && reaches(d.outH(), int(nx["pads"].ints()[0]), int(nx["pads"].ints()[1])) &&
                              reaches(d.outW(), int(nx["pads"].ints()[2]), int(nx["pads"].ints()[3]));
-          if (nx["op"].asStr() == "NpuPool" && whole && nx["in"][0].asInt() == L.out && readers[size_t(L.out)] == 1 &&
+          if (nx["op"].asStr() == "NpuPool" && whole && Impl::unitPools(int(nx["k"].asInt()), int(nx["stride"].asInt()), nx["pads"].ints()) && nx["in"][0].asInt() == L.out && readers[size_t(L.out)] == 1 &&
               slices[size_t(L.out)] == 0 && p.npu[size_t(L.out)].root < 0) {
             Conv2dDesc fd = d;
             const auto pp = nx["pads"].ints();
@@ -1373,6 +1476,14 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
         d.fp16 = X.f16;
         if (X.f16 != Y.f16 || (X.f16 && X.q.scale != Y.q.scale)) fail("NpuPool: input and output formats differ");
         if (Y.c != d.channels || Y.h != d.outH() || Y.w != d.outW()) fail("NpuPool: output shape");
+        if (!Impl::unitPools(d.kernel_h, d.stride, pads)) {
+          Pending pd;
+          pd.node = &nv;
+          order.push_back(pd);
+          require(L.in, p.plainBytes(L.in));
+          require(L.out, p.plainBytes(L.out));
+          continue;
+        }
         L.pool = std::make_unique<Pool2d>(dev, d, core);
         require(L.in, L.pool->inputBytes());
         require(L.out, L.pool->outputBytes());
@@ -1482,6 +1593,127 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
   for (const Impl::In& in : p.ins)
     if (p.npu[size_t(in.tensor)].raw) require(in.tensor, p.npu[size_t(in.tensor)].raw_bytes);
 
+  // Tensors that share a buffer: what an operator writes past its own tensor
+  // must not land on one written before it, and a part must hold the buffer's
+  // unit. Files made by rcdl up to 0.13.0 can break both. Such a tensor gets a
+  // buffer of its own, and its values are copied to their place. A file whose
+  // values are lost, or a part of them never written, does not load.
+  std::vector<Impl::Place> place(nt);
+  {
+    std::vector<shared::Write> writes, tensors;
+    std::vector<shared::Read> reads;
+    const auto lies = [&](int t) {
+      shared::Write w;
+      w.tensor = t;
+      w.root = p.rootOf(t);
+      w.begin = p.offsetBytes(t);
+      w.own = w.end = w.begin + p.plainBytes(t);
+      return w;
+    };
+    for (size_t t = 0; t < nt; ++t)
+      if (p.npu[t].on) tensors.push_back(lies(int(t)));
+    const auto reading = [&](int t) {
+      if (t >= 0 && p.npu[size_t(t)].on && !p.npu[size_t(p.rootOf(t))].raw) reads.push_back({lies(t), writes.size()});
+    };
+    // What the CPU joins of maps it took from this very place, and puts back there: the same values.
+    std::map<int, std::pair<shared::Write, size_t>> taken_from;  // CPU tensor -> where, and after how many writes
+    std::map<int, std::vector<int>> joined;                      // CPU tensor -> its parts, along the channels
+    const auto puts_back = [&](const mpack::Value& nv, const shared::Write& w) {
+      std::vector<std::pair<size_t, size_t>> same;
+      const Impl::NpuTensor& N = p.npu[size_t(w.tensor)];
+      const auto parts = joined.find(int(nv["in"][0].asInt()));
+      if (parts == joined.end() || nv.getInt("at", -1) >= 0 || nv.getInt("rows", 0) != 0) return same;
+      const size_t atom = size_t(N.ca()), pixels = size_t(N.h) * size_t(N.w) * 16;
+      size_t c = 0;
+      for (int t : parts->second) {
+        const std::vector<int64_t>& shape = p.cpu[size_t(t)].shape;
+        if (shape.size() != 4) return std::vector<std::pair<size_t, size_t>>{};
+        const auto at = taken_from.find(t);
+        const size_t n = size_t(shape[1]), b = w.begin + c / atom * pixels;
+        if (at != taken_from.end() && c % atom == 0 && at->second.first.root == w.root && at->second.first.begin == b) {
+          const size_t e = b + n / atom * pixels;
+          bool kept = true;
+          for (size_t k = at->second.second; k < writes.size(); ++k)
+            kept = kept && !(writes[k].root == w.root && writes[k].begin < e && b < writes[k].end);
+          if (kept && b < e) same.emplace_back(b, e);
+        }
+        c += n;
+      }
+      return same;
+    };
+    std::vector<int> to_cpu;
+    for (const Pending& pd : order) {
+      if (pd.op >= 0) {
+        const Impl::NpuOp& L = p.ops[size_t(pd.op)];
+        reading(L.in);
+        reading(L.in2);
+        if (L.dyn_w >= 0)  // (its weights may come straight from an NPU tensor the CPU took earlier: directDynWeights)
+          for (int t : to_cpu) reading(t);
+      } else if ((*pd.node)["op"].asStr() == "NpuToCpu") {
+        const mpack::Value& nv = *pd.node;
+        to_cpu.push_back(int(nv["in"][0].asInt()));
+        reading(to_cpu.back());
+        if (nv.getInt("at", -1) < 0 && nv.getInt("rows", 0) == 0 && !nv.has("pc_scale") && p.npu[size_t(to_cpu.back())].on)
+          taken_from[int(nv["out"][0].asInt())] = {lies(to_cpu.back()), writes.size()};
+      } else if ((*pd.node)["op"].asStr() == "Concat" && (*pd.node).getInt("axis", 0) == 1) {
+        std::vector<int>& parts = joined[int((*pd.node)["out"][0].asInt())];
+        for (const mpack::Value& v : (*pd.node)["in"].list) parts.push_back(int(v.asInt()));
+      }
+      const int t = pd.op >= 0 ? p.ops[size_t(pd.op)].out : (*pd.node)["out"].list.empty() ? -1 : int((*pd.node)["out"][0].asInt());
+      if (t < 0 || !p.npu[size_t(t)].on) continue;
+      // (an RK3576 writes no more than whole atoms: measured on 112 files that break the rule)
+      const Impl::NpuOp* L = pd.op >= 0 && !dev.isRk3576() ? &p.ops[size_t(pd.op)] : nullptr;
+      const size_t bytes = !L ? p.plainBytes(t) : L->conv ? L->conv->outputBytes() : L->pool ? L->pool->outputBytes() :
+                           L->add ? L->add->tensorBytes() : L->dpu ? L->dpu->outputBytes() : L->up->outputBytes();
+      shared::Write w = lies(t);
+      w.end = std::max(w.own, w.begin + bytes);
+      if (pd.node && (*pd.node)["op"].asStr() == "CpuToNpu") w.same = puts_back(*pd.node, w);
+      writes.push_back(w);
+    }
+    std::set<int> move;
+    const shared::Write* clash[2];
+    for (size_t k : shared::apart(writes, reads, tensors, clash)) move.insert(writes[k].tensor);
+    const auto again = [&](int t, const std::string& what) {
+      fail("tensor " + p.names[size_t(t)] + " " + what + ": a compiler fault of earlier versions; "
+           "compile this model again with rcdl 0.13.1 or newer");
+    };
+    if (clash[0]) again(clash[0]->tensor, "shares its place with " + p.names[size_t(clash[1]->tensor)]);
+    if (const shared::Read* r = shared::unwritten(writes, reads)) again(r->what.tensor, "is read where nothing was written");
+    std::vector<char> written(nt, 0);
+    for (const shared::Write& w : writes) written[size_t(w.tensor)] = 1;
+    for (size_t t = 0; t < nt; ++t) {
+      const Impl::NpuTensor& N = p.npu[t];
+      if (!N.on || N.root < 0) continue;
+      const Impl::NpuTensor& R = p.npu[size_t(N.root)];
+      if (N.f16 == R.f16 && N.q.scale == R.q.scale && N.q.zero_point == R.q.zero_point) continue;
+      if (!N.f16 || !R.f16 || !written[t]) again(int(t), "has another unit than " + p.names[size_t(N.root)]);
+      move.insert(int(t));
+    }
+    for (int t : move) {
+      Impl::NpuTensor& N = p.npu[size_t(t)];
+      Impl::Place& at = place[size_t(t)];
+      if (N.root < 0) again(t, "is written over parts of itself");
+      at.root = N.root;
+      at.off = p.offsetBytes(t);
+      at.gain = N.q.scale / p.npu[size_t(N.root)].q.scale;
+      require(at.root, at.off + p.plainBytes(t));
+      N.root = -1;
+      N.off = 0;
+    }
+    if (!move.empty()) {
+      std::vector<Pending> with;
+      for (const Pending& pd : order) {
+        with.push_back(pd);
+        const int t = pd.op >= 0 ? p.ops[size_t(pd.op)].out : (*pd.node)["out"].list.empty() ? -1 : int((*pd.node)["out"][0].asInt());
+        if (t < 0 || place[size_t(t)].root < 0) continue;
+        Pending copy;
+        copy.part = t;
+        with.push_back(copy);
+      }
+      order = std::move(with);
+    }
+  }
+
   // Each root NPU tensor needs its buffer from the step that first writes
   // it to the last that reads it (any of its slices): roots whose lives do
   // not overlap share one (steps run strictly in order, an NPU segment's
@@ -1507,14 +1739,19 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
     if (pd.op >= 0) {
       const int o = p.ops[size_t(pd.op)].out;
       if (o >= 0) ++root_writers[size_t(p.rootOf(o))];
+    } else if (pd.part >= 0) {
+      ++root_writers[size_t(place[size_t(pd.part)].root)];
     } else {
       for (const mpack::Value& v : (*pd.node)["out"].list)
         if (v.asInt() >= 0 && p.npu[size_t(v.asInt())].on) ++root_writers[size_t(p.rootOf(int(v.asInt())))];
     }
   }
+  // A constant is brought over once, for all runs, only into a buffer that nothing
+  // else writes: a part beside it could be written over it in every run (toPlace, or
+  // an operator's whole groups), and it would not come back.
   std::vector<char> once(nt, 0);
   for (const Pending& pd : order)
-    if (pd.op < 0 && (*pd.node)["op"].asStr() == "CpuToNpu" && T[size_t((*pd.node)["in"][0].asInt())].has("data") &&
+    if (pd.node && (*pd.node)["op"].asStr() == "CpuToNpu" && T[size_t((*pd.node)["in"][0].asInt())].has("data") &&
         (*pd.node).getInt("at", -1) < 0 && !p.npu[size_t((*pd.node)["out"][0].asInt())].raw) {
       const size_t r = size_t(p.rootOf(int((*pd.node)["out"][0].asInt())));
       once[r] = root_writers[r] == 1;
@@ -1526,7 +1763,7 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
     std::vector<const mpack::Value*> maker(nt, nullptr);
     std::vector<int> writers(nt, 0);
     for (const Pending& pd : order)
-      if (pd.op < 0)
+      if (pd.node)
         for (const mpack::Value& v : (*pd.node)["out"].list)
           if (v.asInt() >= 0) maker[size_t(v.asInt())] = pd.node, ++writers[size_t(v.asInt())];
     for (const Impl::NpuOp& L : p.ops) {
@@ -1557,6 +1794,9 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
       touch(L.in2, long(i));
       touch(L.out, long(i));
       if (L.dyn_w >= 0) touch(dyn_source[size_t(L.dyn_w)], long(i));
+    } else if (pd.part >= 0) {
+      touch(pd.part, long(i));
+      touch(place[size_t(pd.part)].root, long(i));
     } else {
       for (const mpack::Value& v : (*pd.node)["in"].list) touch(int(v.asInt()), long(i));
       for (const mpack::Value& v : (*pd.node)["out"].list) touch(int(v.asInt()), long(i));
@@ -1620,10 +1860,10 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
       cl[size_t(t)] = std::max(cl[size_t(t)], step);
     };
     for (size_t i = 0; i < order.size(); ++i)
-      if (order[i].op < 0) {
+      if (order[i].node) {
         for (const mpack::Value& v : (*order[i].node)["in"].list) ctouch(int(v.asInt()), long(i));
         for (const mpack::Value& v : (*order[i].node)["out"].list) ctouch(int(v.asInt()), long(i));
-      } else if (p.ops[size_t(order[i].op)].dyn_w >= 0) {
+      } else if (order[i].op >= 0 && p.ops[size_t(order[i].op)].dyn_w >= 0) {
         ctouch(p.ops[size_t(order[i].op)].dyn_w, long(i));  // run-time weights: read before its segment
         if (p.ops[size_t(order[i].op)].dyn_b >= 0) ctouch(p.ops[size_t(order[i].op)].dyn_b, long(i));
       }
@@ -1780,6 +2020,13 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
       if (needsPrep(pd.op)) p.steps.back().prep.push_back(pd.op);
       continue;
     }
+    if (pd.part >= 0) {
+      Impl::Step s;
+      s.what = "copy -> " + p.names[size_t(pd.part)];
+      s.kernel = p.toPlace(pd.part, place[size_t(pd.part)]);
+      p.steps.push_back(std::move(s));
+      continue;
+    }
     const mpack::Value& nv = *pd.node;
     const std::string op = nv["op"].asStr();
     std::vector<cpu::Tensor*> in, out;
@@ -1812,6 +2059,9 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
         }
       else if (op == "CpuToNpu")
         s.kernel = p.cpuToNpu(in.at(0), int(nv["out"][0].asInt()), nv.getInt("rows", 0) != 0, long(nv.getInt("at", -1)));
+      else if (op == "NpuPool")
+        s.kernel = p.npuPoolOnCpu(int(nv["in"][0].asInt()), int(nv["out"][0].asInt()), int(nv["k"].asInt()), int(nv["stride"].asInt()),
+                                  int(nv["pads"].ints()[0]), int(nv["pads"].ints()[2]));
       else s.kernel = cpu::build(nv, in, out);
     } catch (const Error& e) {
       fail(s.what + ": " + e.what());

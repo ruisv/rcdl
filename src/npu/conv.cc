@@ -29,6 +29,7 @@
 // RCDL's own, from the vendor runtime's register programming and measurement,
 // as are non-square kernels with separate strides across and down, the
 // splitting across the three cores, and the row packing of narrow layers.
+#include "cbuf_ring.h"
 #include "const_pool.h"
 #include "rcdl/npu/conv.h"
 
@@ -168,10 +169,15 @@ struct Conv2d::Impl {
   size_t bytesOf(size_t n) const { return n * ebits() / 8; }  // n elements
   unsigned fa() const { return 128 / ebits(); }
   unsigned wa() const { return (d.fp16 ? 16 : i4() ? 64 : 32) / (rk_half ? 2 : 1); }
+  /// The kernels come in whole units: two, or with int4 four, zeros after the
+  /// last. A 64-byte entry holds 32 int4 channels of four kernels; with two in
+  /// the last one an RK3588 got the group wrong past 32 input channels.
+  unsigned kernelUnit() const { return i4() ? 4 : 2; }
   // RK3576: a group of kernels past the 3 banks weights can have (3x3 over 1024 int8
   // channels: 288 KB). A task of half a group, one output surface, needs room for that half
   // only: every task computes one, and the weights are packed in halves.
   bool rk_half = false;
+  unsigned prelu_down = 0;  // RK3576: bits its int8 PReLU stage gives up (rk3576PreluDown)
   /// int8 with Conv2dDesc::float_output: 4-byte outputs, 4 channels a
   /// 16-byte cell (the DPU writes 8 such surfaces per group of 32).
   bool f32out() const { return !d.fp16 && d.float_output; }
@@ -367,6 +373,9 @@ struct Conv2d::Impl {
     // channels. An input packed on its own does not pay (measured, 16 -> 32
     // stride 2 with SiLU: the DPU's output is the bound either way).
     if (u.out_c > 16 || u.outH() % 2 != 0) return false;
+    // A map past the 11-bit widths runs in column bands, and only unpacked
+    // (columnBands): a detector's box decoding over 2100 or 8400 positions.
+    if (u.in_w > 0x7ff || u.outW() > 0x7ff) return false;
     // An image whose rows are not whole 16-byte cells starts its row tasks
     // at aligned rows only (rowTasksOf): packed, with a top padding the
     // packed tasks' first rows can all be odd.
@@ -496,14 +505,17 @@ struct Conv2d::Impl {
       ++n;
     }
   }
-  /// Banks the weights of `kn` kernels take.
+  /// Banks the weights of `kn` kernels take, all of them (cbuf::heldBytes): what
+  /// is kept for the next task overwrote its own beginning where one was missing
+  /// (a 7x1 272 -> 205 in fp16 on three cores: 77 kernels fit 9 banks, the 78
+  /// that are stored did not, and every row past the first task was wrong).
   unsigned weightBanks(unsigned kn) const {
-    unsigned bytes = unsigned(bytesOf(d.kernel_w * d.kernel_h * (d.depthwise ? alignUp(in_c_aligned, 64 / eb()) : w_c)));
-    if (!d.depthwise) bytes *= kn;
+    const size_t bytes = d.depthwise ? bytesOf(d.kernel_w * d.kernel_h * alignUp(in_c_aligned, 64 / eb()))
+                                     : cbuf::heldBytes(ringWeights(), kn);
     // Mesa adds a spare bank. The vendor runtime does not (a 3x3x16x16 stem
     // gets one weight bank and eleven data banks), and every probe shape is
     // exact without it; the spare bank only costs data rows per task.
-    return std::max(1u, divUp(divUp(bytes, kCbufEntrySize), cbufEpb()));
+    return std::max(1u, divUp(divUp(unsigned(bytes), kCbufEntrySize), cbufEpb()));
   }
 
   /// Banks one group of kWeightAtomic kernels takes: the least a streamed
@@ -513,6 +525,12 @@ struct Conv2d::Impl {
     const unsigned bytes =
         unsigned(bytesOf(d.kernel_w * d.kernel_h * (d.depthwise ? alignUp(in_c_aligned, 64 / eb()) : w_c))) * group;
     return std::max(1u, divUp(divUp(bytes, kCbufEntrySize), cbufEpb()));
+  }
+
+  /// RK3576: whether the kernels must go in halves of a group: a group is past
+  /// the 3 weight banks (192 KB), or a layer's only one is, as they hold it.
+  bool needsHalfGroups() const {
+    return kernelGroupBanks() > 3 || (kernels < wa() && !cbuf::groupFits(ringWeights(), kernels));
   }
 
   /// Fills in a task's sizes and offsets from its input rows and padding;
@@ -568,25 +586,31 @@ struct Conv2d::Impl {
         const int first = int(o0 * sx) - d.pad_left, last = int((o1 - 1) * sx) - d.pad_left + int(kw) - 1;
         const unsigned x0 = unsigned(std::max(first, 0)), x1 = unsigned(std::min(last, int(W) - 1));
         const int pl = std::max(-first, 0), pr = std::max(last - int(W) + 1, 0);
-        bool first_task = true;
-        for (const Task& t : rowTasksOf(kernels, x0, x1 - x0 + 1, o0, o1 - o0, pl, pr)) {
-          const unsigned a0 = t.oy0, a1 = t.oy0 + t.output_height;
-          for (size_t r = 0; r + 1 < rc.size(); ++r) {
-            const unsigned a = std::max(a0, rc[r]), e = std::min(a1, rc[r + 1]);
-            if (a >= e) continue;
-            Task u = t;
-            const int top = int(a * sy) - int(d.pad_top), bot = int((e - 1) * sy) - int(d.pad_top) + int(kh) - 1;
-            u.top_slice = unsigned(std::max(top, 0));
-            u.pad_top = unsigned(std::max(-top, 0));
-            u.bottom_slice = unsigned(std::min(bot, int(H) - 1));
-            u.pad_bottom = unsigned(std::max(bot - int(H) + 1, 0));
-            u.first_on_core = first_task;
-            if (!first_task && !t.reuse) u.first_on_core = true;  // (streamed weights: fetched again)
-            first_task = false;
-            finishTask(u, a);
-            if (u.output_height != e - a) fail("a region task produced the wrong number of rows");
-            u.set = unsigned(std::find(fs.begin(), fs.end(), rowScale(a) * colScale(o0)) - fs.begin());
-            tasks.push_back(u);
+        // (half groups go one to a task, as in splitTasks)
+        const unsigned step = rk_half ? wa() : kernels;
+        for (unsigned k0 = 0; k0 < kernels; k0 += step) {
+          const unsigned kn = rk_half ? std::min(unsigned(d.out_c) - k0, step) : kernels;
+          bool first_task = true;
+          for (const Task& t : rowTasksOf(kn, x0, x1 - x0 + 1, o0, o1 - o0, pl, pr)) {
+            const unsigned a0 = t.oy0, a1 = t.oy0 + t.output_height;
+            for (size_t r = 0; r + 1 < rc.size(); ++r) {
+              const unsigned a = std::max(a0, rc[r]), e = std::min(a1, rc[r + 1]);
+              if (a >= e) continue;
+              Task u = t;
+              if (rk_half) u.k0 = k0, u.kn = kn;
+              const int top = int(a * sy) - int(d.pad_top), bot = int((e - 1) * sy) - int(d.pad_top) + int(kh) - 1;
+              u.top_slice = unsigned(std::max(top, 0));
+              u.pad_top = unsigned(std::max(-top, 0));
+              u.bottom_slice = unsigned(std::min(bot, int(H) - 1));
+              u.pad_bottom = unsigned(std::max(bot - int(H) + 1, 0));
+              u.first_on_core = first_task;
+              if (!first_task && !t.reuse) u.first_on_core = true;  // (streamed weights: fetched again)
+              first_task = false;
+              finishTask(u, a);
+              if (u.output_height != e - a) fail("a region task produced the wrong number of rows");
+              u.set = unsigned(std::find(fs.begin(), fs.end(), rowScale(a) * colScale(o0)) - fs.begin());
+              tasks.push_back(u);
+            }
           }
         }
       }
@@ -835,10 +859,58 @@ struct Conv2d::Impl {
         t.reuse = reuse;
         t.core = int(b);
         t.first_on_core = k == 0;
-        tasks.push_back(t);
+        // (as splitTasks: half groups go one to a task)
+        const unsigned groups = divUp(unsigned(d.out_c), wa());
+        if (d.depthwise || groups <= maxTaskGroups()) {
+          tasks.push_back(t);
+          continue;
+        }
+        for (unsigned g = 0; g < groups; g += maxTaskGroups()) {
+          t.k0 = g * wa();
+          t.kn = std::min(unsigned(d.out_c), (g + maxTaskGroups()) * wa()) - t.k0;
+          tasks.push_back(t);
+          t.first_on_core = false;
+        }
       }
     }
     share = kShareNone;
+  }
+
+  /// The weights as cbuf_ring.h counts them.
+  cbuf::Weights ringWeights() const {
+    return {size_t(d.kernel_w) * d.kernel_h, w_c, ebits(), wa(), !rk3576 ? kernelUnit() : d.fp16 ? 1u : f32out() ? 32u : 2u};
+  }
+  /// Whether the weights can be more than their banks hold (an image's
+  /// convolution has 3 or 4 channels and small groups).
+  bool ringed() const { return !d.depthwise && !(pix && !pk); }
+  /// ... then a task computes as many kernels as the rule in cbuf_ring.h allows,
+  /// and the ones past them get a task of their own.
+  void cutForBuffer() {
+    std::vector<Task> cut;
+    if (rk3576 && d.depthwise && !d.fp16) {
+      const unsigned C = in_c_aligned, n = cbuf::depthwiseChannels(size_t(d.kernel_w) * d.kernel_h, C);
+      if (n == C) return;
+      for (Task t : tasks)
+        for (t.k0 = 0; t.k0 < unsigned(d.out_c); t.k0 += n) {
+          t.kn = std::min(unsigned(d.out_c) - t.k0, n);
+          cut.push_back(t);
+        }
+      tasks = std::move(cut);
+      return;
+    }
+    if (!ringed()) return;
+    for (Task t : tasks) {
+      const unsigned k0 = t.k0, end = k0 + (t.kn ? t.kn : unsigned(d.out_c));
+      for (unsigned k = k0; k < end;) {
+        const unsigned n = rk3576    ? cbuf::taskKernels(ringWeights(), end - k)
+                           : t.reuse ? end - k  // (kept: weightBanks() has room for them all)
+                                     : cbuf::streamedKernels(ringWeights(), end - k, kCbufEntrySize * cbufEpb(), t.weights_banks);
+        if (n < end - k0) t.k0 = k, t.kn = n;
+        cut.push_back(t);
+        k += n;
+      }
+    }
+    tasks = std::move(cut);
   }
 
   void splitTasks() {
@@ -853,7 +925,17 @@ struct Conv2d::Impl {
     // Column bands go through rowTasks(): by output channels on all cores,
     // or one core.
     const bool bands = columnBands() > 1;
-    if (parts > 1 && bands && !(d.out_c >= int(parts) * int(wa()) && !d.depthwise)) {
+    // A task computes fewer than 8192 output channels (aligned to the
+    // groups the DPU writes): one of 8192 completes, but leaves the NPU in
+    // a state where the next job hangs or computes wrong values, until a
+    // reset (measured, one token through an fp16 1x1 1024 -> 8191 or 8192:
+    // the next layer, any precision, hung; 1024 -> 8176 left nothing).
+    // More channels than that go in runs of whole groups, one after another;
+    // half groups (rk_half) go one to a task, here too: a band of columns
+    // with both halves in its task hangs (measured: a 9x1 688 -> 31).
+    const unsigned n32 = divUp(unsigned(d.out_c), wa());
+    const bool chunked = !d.depthwise && n32 > maxTaskGroups();
+    if (parts > 1 && bands && !chunked && !(d.out_c >= int(parts) * int(wa()) && !d.depthwise)) {
       // Too few kernels to give each core a group of them (a depthwise
       // convolution: a softmax's exponentials over a row of 4096): the
       // column bands to the cores instead, band b on core b % parts, each its
@@ -873,14 +955,6 @@ struct Conv2d::Impl {
       share = kShareNone;
       return;
     }
-    // A task computes fewer than 8192 output channels (aligned to the
-    // groups the DPU writes): one of 8192 completes, but leaves the NPU in
-    // a state where the next job hangs or computes wrong values, until a
-    // reset (measured, one token through an fp16 1x1 1024 -> 8191 or 8192:
-    // the next layer, any precision, hung; 1024 -> 8176 left nothing).
-    // More channels than that go in runs of whole groups, one after another.
-    const unsigned n32 = divUp(unsigned(d.out_c), wa());
-    const bool chunked = !d.depthwise && n32 > maxTaskGroups();
     if (parts > 1 && (kernelSplit() || bands || chunked)) {
       // Core b computes kernels [k0, k0 + kn): a run of whole groups of 32
       // (the DPU writes 32 channels at a time, so groups never overlap).
@@ -1033,7 +1107,7 @@ struct Conv2d::Impl {
                 const unsigned ic = ic1 * groups + ic2;
                 if (d.out_c > 2 && oc >= alignUp(d.out_c, 2) && !d.depthwise) continue;
                 if (!d.depthwise && oc >= unsigned(d.out_c)) {
-                  order.push_back(-1);
+                  if (ic < w_c) order.push_back(-1);  // (as wide as the others)
                 } else if (ic >= IC) {
                   const bool keep = d.depthwise ? ic2 < dwLastGroupPad(IC, eb()) || ic < (IC / groups) * groups
                                                 : ic < w_c;
@@ -1374,7 +1448,8 @@ struct Conv2d::Impl {
     // second SDP operand (0x5024 target): 0x0E0E, as the vendor runtime
     // writes (selects the Q14 per-channel BS multiply); zeros after it.
     uint32_t* op2 = reinterpret_cast<uint32_t*>(b8 + total_tables + dw_fp16_bytes);
-    op2[0] = prelu8pc() ? 0x1002u : 0x0E0Eu;
+    // (PReLU: the shift of the positive and of the negative values, 2 and 16)
+    op2[0] = prelu8pc() ? 0x1002u + prelu_down * 0x0101u : 0x0E0Eu;
     biases->syncToDevice();
   }
 
@@ -1674,7 +1749,8 @@ struct Conv2d::Impl {
     const unsigned inw = d.in_w, inh = d.in_h, ow = d.outW(), oh = d.outH();
     const unsigned IC = d.in_c, OC = d.out_c, kh = d.kernel_h, kw = d.kernel_w;
     const unsigned sx = d.stride, sy = d.strideH();
-    const unsigned ic_pad = alignUp(std::max(IC, 16u), 16u);
+    // (a depthwise task of some of the channels reads only those)
+    const unsigned ic_pad = alignUp(std::max(dw && t.kn ? t.kn : IC, 16u), 16u);
     // A channel-chunk task computes t.kn output channels starting at t.k0
     // (multiples of 32, the 32-channel group atom of the weight packing).
     // (float_output: whole groups of 32, or the task never ends: measured, 7800 channels)
@@ -1738,8 +1814,10 @@ struct Conv2d::Impl {
     }
     const size_t fc_pitch = fc ? size_t(fc_row_units) * 16u : 0;
     const uint32_t feature_addr =
-        uint32_t(inputBase() + (fc ? size_t(t.top_slice) * fc_pitch + size_t(t.x0) * pbpp() : t.input_offset));
-    const size_t w_off = t.k0
+        uint32_t(inputBase() + (fc ? size_t(t.top_slice) * fc_pitch + size_t(t.x0) * pbpp() : t.input_offset) +
+                 (dw ? size_t(t.k0) * inw * full_inh : 0));
+    const size_t w_off = dw ? size_t(t.k0) * kh * kw * 2  // (each beside its zero point)
+                         : t.k0
                              ? (kh == 1 && kw == 1
                                     ? size_t(t.k0) * alignUp(std::max(IC, 16u), 16u)
                                     : size_t(t.k0) * ic_pad * kh * kw)
@@ -1755,7 +1833,7 @@ struct Conv2d::Impl {
     const unsigned total_tables = sets * set_stride;
     const unsigned dw_fp16_bytes = dw ? alignUp(OC * 2, 64u) : 0;
     const uint32_t task_bias_addr =
-        bias_addr + uint32_t(t.set) * set_stride + uint32_t((!dw ? t.k0 / 8u * 64u : 0u));
+        bias_addr + uint32_t(t.set) * set_stride + t.k0 / 8u * (dw ? 48u : 64u);
     const bool lut = lutFn() != 0;
     const uint32_t sptr = lut ? 0x00000030u : 0x0000000eu;
 
@@ -2059,7 +2137,7 @@ struct Conv2d::Impl {
       return;
     }
     const unsigned kh = d.kernel_h, kw = d.kernel_w, IC = d.in_c;
-    const unsigned oc_count = d.depthwise ? 1 : alignUp(d.out_c, 2);
+    const unsigned oc_count = d.depthwise ? 1 : alignUp(d.out_c, kernelUnit());
     // Channels per group: 32 (64 when depthwise, int8); kernels per group wa().
     const unsigned groups = d.depthwise ? 64 / eb() : 32;
     const unsigned ic1_n = divUp(d.depthwise ? in_c_aligned : w_c, groups);
@@ -2125,9 +2203,9 @@ struct Conv2d::Impl {
               for (unsigned ic2 = 0; ic2 < ic2_n; ++ic2) {
                 const unsigned oc = oc1 * wa() + oc2;
                 const unsigned ic = ic1 * groups + ic2;
-                if (d.out_c > 2 && oc >= alignUp(d.out_c, 2) && !d.depthwise) continue;
+                if (d.out_c > 2 && oc >= oc_count && !d.depthwise) continue;
                 if (!d.depthwise && oc >= unsigned(d.out_c)) {
-                  put(0, 0);
+                  if (ic < w_c) put(0, 0);  // (the kernel that makes the count even, as wide as the others)
                 } else if (ic >= IC) {
                   // Padding channels hold the channel's zero point (no
                   // contribution; 0 in fp16), up to in_c_aligned: a regular
@@ -2414,6 +2492,10 @@ struct Conv2d::Impl {
       rq.mul = rq.set_mul[0];
     }
     s -= int(rq.truncate);
+    if (rk3576 && prelu8pc()) {
+      prelu_down = rk3576PreluDown(s, scale);
+      s -= int(prelu_down);
+    }
     if (s < 0 || s > 0xfff) fail("requantization shift out of range");
     rq.scale = uint32_t(scale);
     rq.shift = uint32_t(s);
@@ -2423,6 +2505,21 @@ struct Conv2d::Impl {
       rq.prelu_shift = 14;
     }
     if (d.add && !d.fp16) computeAddendConvert();
+  }
+
+  /// RK3576, int8 PReLU: its stage works in 2^-12 of an accumulator step, 32
+  /// bits wide (measured: values past 2^31 there come out wrong). How many of
+  /// the 12 bits to give up so that the largest value fits: the accumulator's
+  /// bound, or twice the calibrated range before the PReLU where that is
+  /// less; but no more than cost a negative value 1/16 of an output step
+  /// (its low 2 bits, and these, are dropped before the slope).
+  unsigned rk3576PreluDown(int shift, long long scale) const {
+    const double per_step = std::ldexp(1.0, shift) / double(scale);  // accumulator steps in one of the output
+    double most = double(bias_worst_ < 0 ? 0 : bias_worst_) * (perChannel() || regions() ? 2.0 : 1.0);
+    if (d.prelu_in_absmax > 0.f) most = std::min(most, 2.0 * double(d.prelu_in_absmax) / d.output.scale * per_step);
+    unsigned t = 0;
+    while (t < 12 && std::ldexp(most, 12 - int(t)) >= 2147483648.0 && std::ldexp(1.0, int(t) + 3) * 16.0 <= per_step) ++t;
+    return t;
   }
 
   /// An int8 PReLU with a slope outside [0, 1) (Requant::slope_shift): the
@@ -2566,7 +2663,7 @@ struct Conv2d::Impl {
     // A group of the kernels: its own count, its weights and biases, and its
     // channels' surfaces of the output and the addend.
     const unsigned kn = t.kn ? t.kn : unsigned(d.out_c);
-    const unsigned t_kernels = t.kn ? alignUp(kn, 2) : kernels;
+    const unsigned t_kernels = t.kn ? alignUp(kn, kernelUnit()) : kernels;
     const unsigned t_oc_aligned = t.kn ? alignUp(std::max(kn, wa()), wa()) : out_c_aligned;
     const uint32_t ch_off = t.k0 / oc2() * out_plane * 16;
     const uint32_t add_addr = d.add ? addendBase() + t.output_offset + ch_off : 0;
@@ -3230,7 +3327,7 @@ Conv2d::Conv2d(const Device& dev, const Conv2dDesc& desc, const uint8_t* weights
     if (unsigned(n.out_c) <= p.wa()) p.out_c_aligned *= 2;
     p.out_c_aligned = alignUp(p.out_c_aligned, 2 * p.wa());
   }
-  p.kernels = n.depthwise ? 1 : alignUp(n.out_c, 2);
+  p.kernels = n.depthwise ? 1 : alignUp(unsigned(n.out_c), p.kernelUnit());
   if (p.rkPadRows())
     p.pkIn = std::make_unique<Buffer>(p.dev, size_t(p.user.in_h) * p.fcPitchBytes(), Buffer::kCacheable, p.core_mask);
 
@@ -3243,11 +3340,25 @@ Conv2d::Conv2d(const Device& dev, const Conv2dDesc& desc, const uint8_t* weights
     if (p.poolH() <= 0 || p.poolW() <= 0) fail("fused pool: kernel larger than the padded output");
     if (unsigned(p.poolW()) > detail::maxPoolTaskWidth(unsigned(m.kernel), unsigned(m.stride)))
       fail("fused pool: too wide for one pooling task");
+    if (m.stride > m.kernel) fail("fused pool: a stride at most as large as the kernel (Pool2d)");
+    // The pool is an operator of its own where the pooling unit does not take
+    // the output stage's data right (measured): after a depthwise convolution
+    // (wrong values on an RK3588; no end or wrong values on an RK3576), after
+    // an addend with a lookup table (wrong values; no end), and on an RK3576
+    // with an odd number of 16-channel surfaces (no end).
+    if (d.depthwise) fail("fused pool: not after a depthwise convolution");
+    if (d.add && d.activation != Activation::kNone && d.activation != Activation::kRelu)
+      fail("fused pool: not after an addend with a lookup-table activation");
+    if (p.rk3576 && divUp(unsigned(n.out_c), 16u) % 2 != 0)
+      fail("fused pool: on an RK3576 after an even number of 16-channel groups only");
   }
-  if (p.rk3576 && !d.depthwise && !d.deconv && p.kernelGroupBanks() > 3) p.rk_half = true;
+  if (p.rk3576 && p.ringed() && p.needsHalfGroups()) p.rk_half = true;
   if (p.rk_half && d.float_output)
     fail("float_output on an RK3576: at most 6144 input channels (its kernels go 32 at a time): split the layer");
+  if (p.rk3576 && p.ringed() && !cbuf::groupFits(p.ringWeights(), std::min(p.kernels, p.wa())))
+    fail("RK3576: the weights of " + std::to_string(std::min(p.kernels, p.wa())) + " kernels need more than the 192 KB of convolution buffer there are: split the layer by its input channels into two and add their outputs");
   p.splitTasks();
+  p.cutForBuffer();
   if (d.max_pool.enabled && p.tasks.size() != 1)
     fail("a fused max pool needs the convolution to fit in one task");
   if (shared) {

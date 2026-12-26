@@ -217,8 +217,9 @@ inline void packGroupRegular(const Spec& s, unsigned oc1, const uint8_t* w, uint
         for (unsigned oc2 = 0; oc2 < oc2_valid; ++oc2) {
           const unsigned oc = oc_start + oc2;
           if (oc >= s.out_c) {
-            std::memset(p, 0, size_t(s.ic2_n) * eb);
-            p += size_t(s.ic2_n) * eb;
+            // (as wide as the others: the engine reads every kernel w_c channels wide)
+            std::memset(p, 0, size_t(ic_keep) * eb);
+            p += size_t(ic_keep) * eb;
             continue;
           }
           const size_t src_off = size_t(oc) * row_stride + tap_off;
@@ -254,11 +255,9 @@ inline size_t packRegular(const Spec& s, const uint8_t* w, uint8_t* out,
     group_offset[oc1] = byte_off;
     const unsigned oc_start = oc1 * s.wa;
     const unsigned oc_end = std::min(oc_start + s.wa, s.oc_count);
-    const unsigned n_real = oc_start < s.out_c ? (std::min(oc_end, s.out_c) - oc_start) : 0u;
-    const unsigned n_pad_oc = (oc_end - oc_start) - n_real;
     const size_t group_elems =
         size_t(s.kh) * size_t(s.kw) *
-        (size_t(n_real) * size_t(s.w_c) + size_t(n_pad_oc) * size_t(s.ic1_n) * size_t(s.ic2_n));
+        size_t(oc_end - oc_start) * size_t(s.w_c);
     byte_off += group_elems * eb;
   }
   if (byte_off > s.out_capacity) return byte_off;

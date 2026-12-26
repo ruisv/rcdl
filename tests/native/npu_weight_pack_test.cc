@@ -56,7 +56,7 @@ size_t packReference(const Spec& s, const uint8_t* w, uint8_t* out,
               const unsigned ic = ic1 * s.groups + ic2;
               if (s.out_c > 2 && oc >= alignUp(s.out_c, 2)) continue;
               if (oc >= s.out_c) {
-                put(0, 0);
+                if (ic < s.w_c) put(0, 0);  // (as wide as the other kernels)
               } else if (ic >= IC) {
                 if (ic < s.w_c) put(s.wzp(oc) - 0x80, 0);
               } else {
@@ -251,6 +251,43 @@ void testRk3576RegularParity() {
   }
 }
 
+// Where the engine reads each weight, written down as a formula and not as the
+// packing loops: kernels in groups of `wa` (an odd count made even), input
+// channels in groups of 32 (the last one as wide as w_c leaves it), then
+// kernel position, kernel, channel. Every kernel is w_c channels wide, also the
+// one that makes the count even. All remainders of the input and output counts.
+void testLayoutFormula() {
+  std::mt19937 rng(4711);
+  for (bool fp16 : {false, true})
+    for (auto [kh, kw] : {std::pair{1u, 1u}, {3u, 3u}, {1u, 7u}, {5u, 2u}})
+      for (unsigned in_c = 1; in_c <= 100; ++in_c)
+        for (unsigned out_c : {1u, 2u, 3u, 8u, 15u, 16u, 17u, 31u, 32u, 33u, 47u, 48u, 55u, 64u, 65u}) {
+          const Spec s = makeSpec(fp16, false, kh, kw, in_c, out_c, 0, {}, 1);
+          const size_t taps = size_t(kh) * kw, eb = s.elemBytes(), n = size_t(s.oc_count) * taps * s.w_c;
+          std::vector<uint8_t> w(size_t(out_c) * taps * in_c * eb);
+          for (uint8_t& b : w) b = uint8_t(rng() & 0xffu);
+          std::vector<uint8_t> want(n * eb, 0), got(s.out_capacity, 0x5A);
+          for (unsigned oc = 0; oc < s.oc_count; ++oc)
+            for (size_t tap = 0; tap < taps; ++tap)
+              for (unsigned ic = 0; ic < in_c && oc < out_c; ++ic) {
+                const unsigned first = oc / s.wa * s.wa, kernels = std::min(s.wa, s.oc_count - first);
+                const unsigned c0 = ic / 32u * 32u, wide = std::min(32u, s.w_c - c0);
+                const size_t at = first * taps * s.w_c + c0 * taps * kernels + (tap * kernels + (oc - first)) * wide + (ic - c0);
+                const size_t from = (size_t(oc) * taps + tap) * in_c + ic;
+                if (fp16)
+                  std::memcpy(&want[at * 2], &w[from * 2], 2);
+                else
+                  want[at] = uint8_t(w[from] ^ 0x80u);
+              }
+          std::vector<size_t> off;
+          const size_t written = packRegular(s, w.data(), got.data(), off);
+          char msg[128];
+          std::snprintf(msg, sizeof(msg), "formula fp16=%d k=%ux%u in=%u out=%u", int(fp16), kh, kw, in_c, out_c);
+          check(written == n * eb, msg);
+          check(std::memcmp(want.data(), got.data(), n * eb) == 0, msg);
+        }
+}
+
 void testOverflowGuard() {
   Spec s = makeSpec(false, true, 1, 1, 64, 64, 0, {}, 1);
   s.out_capacity -= 1;
@@ -264,6 +301,7 @@ void testOverflowGuard() {
 int main() {
   testAllShapes();
   testRk3576RegularParity();
+  testLayoutFormula();
   testOverflowGuard();
   if (failures) {
     std::fprintf(stderr, "npu_weight_pack_test: %d failure(s)\n", failures);

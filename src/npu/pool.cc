@@ -173,6 +173,8 @@ Pool2d::Pool2d(const Device& dev, const Pool2dDesc& desc, int core) : p_(std::ma
   if (d.kernel_h < 1 || d.kernel_h > 16 || d.kernel_w < 1 || d.kernel_w > 16)
     fail("kernel must be 1..16");
   if (d.stride < 1 || d.stride > 16) fail("stride must be 1..16");
+  // (measured on an RK3588 and an RK3576: no end, or wrong values and the next pool wrong too)
+  if (d.stride > d.kernel_h || d.stride > d.kernel_w) fail("a stride larger than the kernel, which the pooling unit does not do");
   if (d.pad_top < 0 || d.pad_left < 0 || d.pad_bottom < 0 || d.pad_right < 0 || d.pad_top > 7 ||
       d.pad_left > 7 || d.pad_bottom > 7 || d.pad_right > 7)
     fail("padding must be 0..7");
