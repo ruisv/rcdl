@@ -1441,8 +1441,14 @@ r = tts.speak(ps)                           # one chunk -> KokoroResult
 
 ## Errors
 
-Everything raises `RuntimeError` carrying the vendor's message and, for the
-preprocessing layer, a description of both buffers:
+A model, a device or a vendor library that fails raises `rcdl.Error`, a
+`RuntimeError`. `e.code` is the error code of the layer below (`RKNN_ERR_*`,
+`MPP_ERR_*`, RGA's `IM_STATUS`, or a negative `errno` of the open NPU backend)
+and -1 for RCDL's own checks. A wrong argument is a `ValueError` or a
+`TypeError`. Test the type and the code, not the text.
+
+The text carries the vendor's message and, for the preprocessing layer, a
+description of both buffers:
 
 ```
 RCDL: RGA letterbox failed: Unsupported function: src unsupport width stride 810,

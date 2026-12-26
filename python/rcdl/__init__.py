@@ -23,6 +23,7 @@ except ImportError as _e:
         ) from _e
     raise
 from rcdl_py import (
+    Error,
     MoonshineConfig,
     KokoroConfig,
     KokoroFrontend,
@@ -218,6 +219,7 @@ __version__ = rcdl_py.__version__
 WITH_RKNN = rcdl_py.WITH_RKNN
 
 __all__ = [
+    "Error",
     "Engine",
     "Detection",
     "DetectionPipeline",

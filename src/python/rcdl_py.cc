@@ -23,6 +23,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <exception>
 #include <initializer_list>
 #include <memory>
 #include <stdexcept>
@@ -912,10 +913,38 @@ struct TrackerTask {
     enc->infer();
   }
 };
+/// rcdl::Error -> rcdl.Error, a RuntimeError with the C++ exception's code().
+/// (nb::exception<> gives the class, but no attribute.) `cls` is the Python class.
+void raiseError(const std::exception_ptr& p, void* cls) {
+  try {
+    std::rethrow_exception(p);
+  } catch (const rcdl::Error& e) {
+    const char* what = e.what();
+    const nb::object text = nb::steal(PyUnicode_DecodeUTF8(what, static_cast<Py_ssize_t>(std::strlen(what)), "replace"));
+    const nb::object error = text.is_valid() ? nb::steal(PyObject_CallOneArg(static_cast<PyObject*>(cls), text.ptr()))
+                                             : nb::object();
+    const nb::object code = nb::steal(PyLong_FromLong(e.code()));
+    if (error.is_valid() && code.is_valid() && PyObject_SetAttrString(error.ptr(), "code", code.ptr()) == 0)
+      PyErr_SetObject(static_cast<PyObject*>(cls), error.ptr());
+  }
+}
+
 }  // namespace
 
 NB_MODULE(rcdl_py, m) {
   m.doc() = "RCDL — RKNPU inference & media library (compiled core)";
+
+  nb::dict members;
+  members["code"] = -1;
+  const nb::object error = nb::steal(PyErr_NewExceptionWithDoc(
+      "rcdl.Error",
+      "What RCDL raises when a model, a device or a vendor library fails. A RuntimeError; `code` is the error "
+      "code of the layer below (RKNN_ERR_*, MPP_ERR_*, IM_STATUS), -1 for RCDL's own checks. Wrong arguments are a "
+      "ValueError or TypeError.",
+      PyExc_RuntimeError, members.ptr()));
+  if (!error.is_valid()) throw nb::python_error();
+  m.attr("Error") = error;
+  nb::register_exception_translator(raiseError, error.ptr());  // (the module keeps the class)
   m.attr("__version__") = RCDL_VERSION_STRING;
   m.attr("WITH_RKNN") = rcdl::Engine::rknnSupported();
 
