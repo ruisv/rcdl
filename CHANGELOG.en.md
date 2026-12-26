@@ -12,6 +12,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - `scripts/fetch_models.sh FILE` often refused a file that is in its list with `not in the registry`. Without arguments, or with a directory such as `qwen3.5`, it worked.
 - **When you compile an `.rnpu` as fp16 yourself, a model with a batch of more than one could give wrong results, without a warning.** In a model with very large values (above 32768), such as the attention scores of a vision transformer, the compiler lost the range of these tensors when it split the batch into single images, and put operators on the NPU that have to stay on the CPU. The split tensors now keep the range. Models with a batch of 1 are not affected, and the published models need no new download. Update `scripts/rnpu` in the repository and compile again. Thanks to @SuperSivan ([#14](https://github.com/ruisv/rcdl/pull/14)).
+- **On a full disk `MediaWriter` could crash the program, or lose data without a word.** When the header of an MP4 could not be written, the first `write()` raised and the next one crashed (segmentation fault). An error that a quota or a network file system reports only as the file is closed was not passed on by `close()`. Now `close()` raises whenever a local file was not written in full, also when a `write()` said so before; network streams behave as they did. The destructor (in Python, an object that is collected) still says nothing, so call `close()` yourself or use `with`.
 
 ## [0.13.0] - 2026-12-25
 
