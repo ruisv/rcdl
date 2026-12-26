@@ -383,11 +383,13 @@ def _two_convs(tmp_path, k, c, size, hw, precision, w, core="0", pads=None, slop
     ("fp16", 104, 63, (3, 5), (28, 18)), ("fp16", 100, 63, (3, 5), (60, 18)), ("fp16", 104, 62, (3, 5), (28, 18)),
     ("fp16", 40, 273, (3, 3), (47, 40)), ("fp16", 40, 98, (5, 5), (33, 40)), ("fp16", 80, 25, (7, 7), (32, 40)),
     ("fp16", 208, 35, (3, 3), (43, 40)), ("int8", 16, 489, (5, 5), (39, 40)), ("int8", 208, 63, (3, 5), (28, 18)),
-    ("int8", 768, 256, (1, 1), (20, 20)), ("fp16", 96, 64, (4, 4), (32, 24))])
+    ("int8", 768, 256, (1, 1), (20, 20)), ("fp16", 96, 64, (4, 4), (32, 24)), ("fp16", 104, 210, (3, 3), (52, 15)),
+    ("fp16", 640, 80, (3, 3), (12, 12)), ("int8", 640, 160, (3, 3), (12, 12))])
 def test_weights_that_nearly_fill_the_buffer(tmp_path, precision, k, c, size, hw, core):
-    """An RK3576 keeps weights whose size fits its buffer; the last group of
-    kernels takes more room there than its size when it is not a whole one,
-    and overwrote the first group: wrong values, differently each run."""
+    """An RK3576's weights pass through its buffer a bank of 64 KB at a time. The
+    last group of kernels takes more room there than its size when it is not a
+    whole one, and past the end of a bank it overwrote the group in use: wrong
+    values, differently each run. A group in more banks than there are hung."""
     w = np.random.default_rng(k * c).standard_normal((c, k, *size)) / np.sqrt(k * size[0] * size[1])
     _two_convs(tmp_path, k, c, size, hw, precision, w, core=core)
 
@@ -395,10 +397,12 @@ def test_weights_that_nearly_fill_the_buffer(tmp_path, precision, k, c, size, hw
 @board
 @pytest.mark.parametrize("core", ["0", "3"])
 @pytest.mark.parametrize("precision", ["int8", "fp16"])
-@pytest.mark.parametrize("k,s,p", [(1, 2, 0), (1, 7, 0), (2, 3, 0), (2, 3, 1), (2, 5, 0), (2, 8, 1), (3, 4, 1), (3, 7, 0), (4, 6, 0), (4, 7, 2), (5, 8, 2), (7, 8, 3)])
-def test_a_max_pool_that_strides_past_its_kernel(tmp_path, k, s, p, precision, core):
+@pytest.mark.parametrize("k,s,p", [(1, 2, 0), (1, 7, 0), (2, 3, 0), (2, 3, 1), (2, 5, 0), (2, 8, 1), (3, 4, 1), (3, 7, 0), (4, 6, 0), (4, 7, 2), (5, 8, 2), (7, 8, 3), (1, 11, 0), (3, 13, 1), (3, 17, 1),
+                                   (16, 8, 8), (17, 4, 2), (20, 20, 0)])
+def test_a_max_pool_the_pooling_unit_does_not_do(tmp_path, k, s, p, precision, core):
     """The pooling unit hung with a stride larger than the kernel, or gave
-    wrong values and left the next pool wrong too."""
+    wrong values and left the next pool wrong too; windows past 16 and a
+    padding past 7 do not fit its registers. These run on the CPU."""
     rng = np.random.default_rng(10 * k + s)
     f = (rng.standard_normal((40, 3, 1, 1)) / 2).astype(np.float32)
     H, W = (41 + 2 * p - k) // s + 1, (50 + 2 * p - k) // s + 1
@@ -421,7 +425,7 @@ def test_a_max_pool_that_strides_past_its_kernel(tmp_path, k, s, p, precision, c
 
 @board
 @pytest.mark.parametrize("core", ["0", "3"])
-@pytest.mark.parametrize("precision,k,c", [("int8", 688, 31), ("int8", 688, 17), ("fp16", 688, 15), ("fp16", 688, 9), ("int8", 640, 31)])
+@pytest.mark.parametrize("precision,k,c", [("int8", 688, 31), ("int8", 688, 17), ("fp16", 688, 15), ("fp16", 688, 9), ("int8", 640, 31), ("fp16", 912, 11)])
 def test_few_kernels_over_a_wide_map_on_all_cores(tmp_path, precision, k, c, core):
     """With too few kernels for each core, the cores take columns of the map:
     an RK3576 hung when these tasks held more than half a group of kernels

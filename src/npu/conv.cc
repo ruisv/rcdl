@@ -29,6 +29,7 @@
 // RCDL's own, from the vendor runtime's register programming and measurement,
 // as are non-square kernels with separate strides across and down, the
 // splitting across the three cores, and the row packing of narrow layers.
+#include "cbuf_ring.h"
 #include "const_pool.h"
 #include "rcdl/npu/conv.h"
 
@@ -520,18 +521,10 @@ struct Conv2d::Impl {
     return std::max(1u, divUp(divUp(bytes, kCbufEntrySize), cbufEpb()));
   }
 
-  /// RK3576: whether the kernels must go in halves of a group. The 3 weight
-  /// banks (192 KB) hold any group up to 2 of them. A larger one can leave the
-  /// engine waiting for ever once more groups follow: measured with 152, 168,
-  /// 176 and 184 KB, and among others 3x3 over 480, 528 or 640 channels, not
-  /// for every kernel shape and count. No simple quantity separates the sizes
-  /// that hang from those that run, so only the measured ones stay whole.
-  bool kernelGroupHangs() const {
-    if (kernelGroupBanks() <= 2) return false;
-    if (kernelGroupBanks() > 3) return true;
-    if (kernels < wa()) return overfillsBuffer(kernels);
-    const size_t bytes = bytesOf(size_t(d.kernel_w) * d.kernel_h * w_c) * wa();
-    return kernels > wa() && bytes != 144 * 1024 && bytes != 160 * 1024 && bytes != 192 * 1024;
+  /// RK3576: whether the kernels must go in halves of a group: a group is past
+  /// the 3 weight banks (192 KB), or a layer's only one is, as they hold it.
+  bool needsHalfGroups() const {
+    return kernelGroupBanks() > 3 || (kernels < wa() && !cbuf::groupFits(ringWeights(), kernels));
   }
 
   /// Fills in a task's sizes and offsets from its input rows and padding;
@@ -877,39 +870,26 @@ struct Conv2d::Impl {
     share = kShareNone;
   }
 
-  /// RK3576: whether the weights of `kn` kernels fit the convolution buffer by
-  /// their size but not as it holds them: at every kernel position 32 input
-  /// channels of a group of kernels, rounded up to 64 bytes. Such a task is
-  /// told that they fit, and the last ones overwrite the first group, which
-  /// may still be in use (measured: a 3x5 104 -> 63 in fp16, 196560 bytes in
-  /// 3 banks of 65536, gets its first 16 channels wrong from the 18th row on,
-  /// differently each run). Of whole groups both sizes are the same.
-  bool overfillsBuffer(unsigned kn) const {
-    if (!rk3576 || d.depthwise || (pix && !pk)) return false;
-    const size_t positions = size_t(d.kernel_w) * d.kernel_h;
-    if (!d.fp16) kn = alignUp(kn, f32out() ? 32u : 2u);
-    const size_t size = positions * w_c * kn * eb();
-    const unsigned part = kn % wa();
-    size_t held = positions * w_c * (kn - part) * eb();
-    for (unsigned c = 0; part && c < w_c; c += 32) held += positions * alignUp(std::min(w_c - c, 32u) * part * eb(), 64u);
-    const auto over = [&](size_t room) { return size <= room && held > room; };
-    return over(3u << 16) || (kn > wa() && over(2u << 16));  // (2 banks: beside 5 of data, never for a lone large group)
+  /// RK3576: the weights as cbuf_ring.h counts them.
+  cbuf::Weights ringWeights() const {
+    return {size_t(d.kernel_w) * d.kernel_h, w_c, eb(), wa(), d.fp16 ? 1u : f32out() ? 32u : 2u};
   }
-  /// ... so the kernels past the last whole group get a task of their own (a
-  /// part of a group that overfills it alone goes in halves, kernelGroupHangs).
-  void cutOverfilling() {
+  /// RK3576: whether the weights pass through the buffer as a ring (an image's
+  /// convolution has 3 or 4 channels and small groups).
+  bool ringed() const { return rk3576 && !d.depthwise && !(pix && !pk); }
+  /// ... then a task computes as many kernels as cbuf::taskKernels() allows, and
+  /// the ones past them get a task of their own.
+  void cutForBuffer() {
+    if (!ringed()) return;
     std::vector<Task> cut;
     for (Task t : tasks) {
-      const unsigned kn = t.kn ? t.kn : unsigned(d.out_c), whole = kn / wa() * wa();
-      if (!whole || !overfillsBuffer(kn)) {
+      const unsigned k0 = t.k0, end = k0 + (t.kn ? t.kn : unsigned(d.out_c));
+      for (unsigned k = k0; k < end;) {
+        const unsigned n = cbuf::taskKernels(ringWeights(), end - k);
+        if (n < end - k0) t.k0 = k, t.kn = n;
         cut.push_back(t);
-        continue;
+        k += n;
       }
-      t.kn = whole;
-      cut.push_back(t);
-      t.k0 += whole;
-      t.kn = kn - whole;
-      cut.push_back(t);
     }
     tasks = std::move(cut);
   }
@@ -3350,13 +3330,13 @@ Conv2d::Conv2d(const Device& dev, const Conv2dDesc& desc, const uint8_t* weights
     if (p.rk3576 && divUp(unsigned(n.out_c), 16u) % 2 != 0)
       fail("fused pool: on an RK3576 after an even number of 16-channel groups only");
   }
-  if (p.rk3576 && !d.depthwise && p.kernelGroupHangs()) p.rk_half = true;
+  if (p.ringed() && p.needsHalfGroups()) p.rk_half = true;
   if (p.rk_half && d.float_output)
-    fail("float_output on an RK3576: at most 4096 input channels, or 4608, 5120 or 6144 (its kernels go 32 at a time): split the layer");
-  if (p.kernels < p.wa() && p.overfillsBuffer(p.kernels))
-    fail("RK3576: the weights of " + std::to_string(p.kernels) + " kernels need more than the 192 KB of convolution buffer there are: split the layer by its input channels into two and add their outputs");
+    fail("float_output on an RK3576: at most 6144 input channels (its kernels go 32 at a time): split the layer");
+  if (p.ringed() && !cbuf::groupFits(p.ringWeights(), std::min(p.kernels, p.wa())))
+    fail("RK3576: the weights of " + std::to_string(std::min(p.kernels, p.wa())) + " kernels need more than the 192 KB of convolution buffer there are: split the layer by its input channels into two and add their outputs");
   p.splitTasks();
-  p.cutOverfilling();
+  p.cutForBuffer();
   if (d.max_pool.enabled && p.tasks.size() != 1)
     fail("a fused max pool needs the convolution to fit in one task");
   if (shared) {
