@@ -72,6 +72,8 @@ struct AsyncConfig {
 ///   }
 ///   p.finish();
 ///   while (p.next(dets)) { /* the last in-flight results */ }
+///
+/// THREADING: one thread may submit while another takes the results; not two for either.
 class AsyncDetectionPipeline {
  public:
   /// Duplicate `engine` into a pool of `async.workers` contexts and start them.

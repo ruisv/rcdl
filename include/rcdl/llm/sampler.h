@@ -48,7 +48,9 @@ struct TokenConstraint {
 };
 
 // Sampling knobs. Defaults are the "disabled" values, so a zero-initialised params object
-// samples greedily. The names follow llama.cpp's sampling parameters.
+// samples greedily. The names follow llama.cpp's sampling parameters; Python's (rcdl.llm) are
+// temperature (temp), typical_p (typ_p), max_new_tokens (max_new), repetition_penalty (rep_pen),
+// frequency_penalty (penalty_freq) and presence_penalty (penalty_present), the others the same.
 struct SamplingParams {
   float temp = 0.0f;             // <= 0 => greedy (argmax); else divides logits
   float top_p = 1.0f;            // 1.0 = disabled (nucleus)

@@ -27,6 +27,8 @@ namespace rcdl {
 /// Leases are the ownership rule: an Engine handed out must not be touched by
 /// anyone else until the lease is released, because a context has a single
 /// thread of use.
+///
+/// THREADING: any thread may lease() and give back; what it leased is its own until then.
 class EnginePool {
  public:
   /// Load `path` once and duplicate it to `size` contexts. With `pin_cores`,

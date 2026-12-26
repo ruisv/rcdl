@@ -34,6 +34,8 @@ struct JpegEncConfig {
 };
 
 /// One context per (size, format, quality), reused for every image.
+///
+/// THREADING: any thread may call encode(); the images are encoded one at a time.
 class JpegEncoder {
  public:
   explicit JpegEncoder(const JpegEncConfig& cfg);
@@ -68,6 +70,9 @@ class JpegEncoder {
 /// Hardware JPEG decoder. Output lands in a dma-buf like any decoded video
 /// frame, so a decoded JPEG can be letterboxed by RGA into an NPU input tensor
 /// with no CPU touch — the batch-inference path for a directory of images.
+///
+/// THREADING: any thread may call decode(); the images are decoded one at a time. lastError() is
+/// about the last one, whichever thread it came from: with several, give each its own decoder.
 class JpegDecoder {
  public:
   /// `format` is the output pixel format. The VPU itself writes NV12, NV21,

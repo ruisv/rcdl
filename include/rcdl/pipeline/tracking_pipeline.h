@@ -50,6 +50,8 @@ struct TrackingReidConfig {
 /// identities through the occlusions and crossings that motion alone loses. The
 /// crop preprocessing is a CPU path on purpose (small crops, NCHW float32 output
 /// that RGA cannot produce); the detector's own letterbox stays on RGA.
+///
+/// THREADING: one thread at a time, as for the Engines it is bound to.
 class TrackingPipeline {
  public:
   /// Geometry-only tracking.

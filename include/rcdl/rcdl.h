@@ -12,6 +12,8 @@
 //             ASR · voice commands · TTS · vocoder
 //   tracks/   ByteTrack · ReID · path history · line and zone counting · overlay
 //   pipeline/ sync / async detection · async video detection · tracking
+//
+// Not in here: llm/model.h and llm/sampler.h, the language models.
 
 #include "rcdl/version.h"
 #include "rcdl/core/status.h"

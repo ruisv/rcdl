@@ -121,6 +121,8 @@ class HeadDecoder {
 /// Cache discipline: on the RGA path neither side is CPU-touched, so nothing is
 /// flushed; on the CPU fallback the input tensor is written through its mapping
 /// and the RKNN runtime flushes its own I/O around rknn_run.
+///
+/// THREADING: one thread at a time, as for the Engine it is bound to.
 class DetectionPipeline {
  public:
   /// Build the pipeline; resolves the config and the head decoder once.

@@ -337,7 +337,7 @@ print(m.chat([{"role": "user", "content": [
 | `npu_core` | −1 | −1 使用全部 NPU 核；0、1 或 2（RK3576 为 0 或 1）只用那一个核（见[与视觉模型共用 NPU](#与视觉模型共用-npu)） |
 | `overlap` | True | 多于一块的 prompt 同时算两块、相差一层（见[工作原理](#工作原理)）：结果相同，更快；False 一次一块 |
 | `npu_attention` | True | 上下文达到 1024 个 token 后，prompt 的注意力里的矩阵乘在 NPU 上以 float16 计算（见[工作原理](#工作原理)）；False 全部留在 CPU 上，也省下缓存副本占用的 NPU 内存 |
-| `prefix_cache` | 4 | 保存多少个可以接着算的上下文（0 不保存） |
+| `prefix_cache` | 4 | 保存多少个可以接着算的上下文（0 不保存）。每个都占内存；服务要应付多段对话，它的 `--prefix-cache` 默认是 8 |
 | `front` | `""` | `"主机:端口"`：模型的前几层在另一块板上运行（见[一个模型跑在两块板上](#一个模型跑在两块板上)） |
 | `threads` | 4 | CPU 工作线程数，绑定在大核上（`pin_threads=True`） |
 | `prefill_chunk` | 64 | prompt 一次送进 NPU 的 token 数 |

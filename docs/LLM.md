@@ -389,7 +389,7 @@ keeps at most two of its own, besides the one at its system prompt.
 | `npu_core` | −1 | −1 uses all the NPU cores; 0, 1 or 2 (an RK3576: 0 or 1) runs on that core alone ([sharing the NPU](#sharing-the-npu-with-vision-models)) |
 | `overlap` | True | a prompt of more than one block runs two blocks at once, a layer apart ([How it works](#how-it-works)): the same results, faster; False feeds one block at a time |
 | `npu_attention` | True | a prompt over a context of 1024 tokens or more computes its attention's matrix products on the NPU, in float16 ([How it works](#how-it-works)); False keeps all of it on the CPU, and the NPU memory for the cache's copy |
-| `prefix_cache` | 4 | how many contexts are saved to continue from (0 saves none) |
+| `prefix_cache` | 4 | how many contexts are saved to continue from (0 saves none). Each takes memory; the server's `--prefix-cache` is 8, as it serves several conversations |
 | `front` | `""` | `"host:port"`: the model's first layers run on another board ([one model over two boards](#one-model-over-two-boards)) |
 | `threads` | 4 | the CPU worker threads, pinned to the big cores (`pin_threads=True`) |
 | `prefill_chunk` | 64 | how many prompt tokens are fed to the NPU at once |

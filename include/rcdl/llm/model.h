@@ -121,6 +121,7 @@ struct Timing {
   int spec_steps = 0, spec_accepted = 0;  // speculative steps, and the ones whose draft was taken
 };
 
+/// THREADING: one thread at a time uses a Model; its worker threads are its own.
 class Model {
  public:
   /// Loads `dir` (a converted model directory).

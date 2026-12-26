@@ -34,6 +34,9 @@ class FrameCopies;
 /// touching the CPU caches. Reading them with the CPU therefore needs
 /// `syncStart()` / `syncEnd()` around the access; handing the fd to RGA or the
 /// NPU needs neither.
+///
+/// THREADING: a frame may be handed to another thread and released there, also while the decoder
+/// is at work; one thread at a time uses it.
 class VideoFrame {
  public:
   VideoFrame() = default;
