@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <fstream>
 #include <iterator>
@@ -231,6 +232,23 @@ struct Model::Impl {
     return T.raw ? T.raw_bytes : size_t((T.c + T.ca() - 1) / T.ca()) * 16 * size_t(T.h) * size_t(T.w);
   }
 
+  /// To call before the CPU writes NPU tensor t. A part of a larger tensor (a
+  /// Concat) can share its first and last cache line with parts the NPU writes:
+  /// these lines must come from memory first, or the values of an earlier run
+  /// go back with them. (Everything between is written whole.)
+  std::function<void()> ownLines(int t) const {
+    if (npu[size_t(t)].root < 0) return [] {};
+    return ownLines(buf(t), offsetBytes(t), offsetBytes(t) + plainBytes(t));
+  }
+  static std::function<void()> ownLines(const Buffer* b, size_t a, size_t e) {
+    constexpr size_t line = 64;
+    const bool head = a % line != 0, tail = e % line != 0 && (!head || e / line != a / line);
+    return [=] {
+      if (head) b->syncFromDevice(a / line * line, line);
+      if (tail) b->syncFromDevice(e / line * line, line);
+    };
+  }
+
   /// A run-time-weight convolution's weights from its CPU tensor: [K][N]
   /// there (or [N][K], dyn_t), rows dyn_stride apart, [N][K] fp16 (OHWI of a
   /// 1x1) for the convolution.
@@ -436,8 +454,10 @@ struct Model::Impl {
         for (size_t q = 0; q < 256; ++q) tab[ch * 256 + q] = q8[((ch / 16) * 256 + q) * 16 + ch % 16];
       const int8_t pad = int8_t(TO.q.zero_point - 128);
       const size_t G = (C + 15) / 16, nb = (HW + 1023) / 1024;
+      const auto own = ownLines(o);
       c.kernel = [=] {
         bi->syncFromDevice(oi, bytes);
+        own();
         const int8_t* src = bi->as<const int8_t>() + oi;
         int8_t* dst = bo->as<int8_t>() + oo;
         cpu::parallelFor(int64_t(G * nb), [&](int64_t a, int64_t e) {
@@ -790,7 +810,9 @@ struct Model::Impl {
           const size_t off = offsetBytes(out_t);
           const size_t bytes = plainBytes(out_t);
           const float inv_s = 1.f / T.q.scale;
+          const auto own = ownLines(out_t);
           s7.kernel = [=] {
+            own();
             const float* X = x->ptr();
             const float* W = w->ptr();
             uint16_t* dst = reinterpret_cast<uint16_t*>(b->as<uint8_t>() + off);
@@ -1012,9 +1034,6 @@ struct Model::Impl {
 
   /// A max pool on the CPU from one NPU tensor to another, in their own layout
   /// and format: the maximum of the stored values is that of the real ones.
-  /// The output may be a part of a larger tensor (a Concat) whose other parts the
-  /// NPU writes, and share a cache line with one of them: such a line must come
-  /// from memory before it is written, or an earlier run's values go back with it.
   cpu::Kernel npuPoolOnCpu(int in, int out, int k, int stride, int pad_top, int pad_left) {
     const NpuTensor X = npu[size_t(in)], Y = npu[size_t(out)];
     Buffer *bi = buf(in), *bo = buf(out);
@@ -1043,9 +1062,10 @@ struct Model::Impl {
         }
       }, 4);
     };
+    const auto own = ownLines(out);
     return [=] {
       bi->syncFromDevice(oi, ni);
-      bo->syncFromDevice(oo, no);
+      own();
       if (X.f16) run(__fp16(0));
       else run(int8_t(0));
       bo->syncToDevice(oo, no);
@@ -1062,8 +1082,10 @@ struct Model::Impl {
   if (slice >= 0 ? x->numel() < at + size_t(T.c) * T.h * T.w : x->numel() != size_t(T.c) * T.h * T.w)
     fail("CpuToNpu: element counts differ");
   if (slice >= 0 && !rows) fail("CpuToNpu: a slice needs the rows layout");
+  const auto own = p.ownLines(t);
   if (rows)
     return [=] {
+      own();
       const size_t HW = size_t(T.h) * T.w, C = size_t(T.c);
       uint8_t* base = b->as<uint8_t>() + off;
       const float* X = x->ptr() + at;
@@ -1081,6 +1103,7 @@ struct Model::Impl {
     };
   if (T.f16)
     return [=] {
+      own();
       uint16_t* raw = reinterpret_cast<uint16_t*>(b->as<uint8_t>() + off);
       const float* X = x->ptr();
       const size_t HW = size_t(T.h) * T.w;
@@ -1096,6 +1119,7 @@ struct Model::Impl {
       b->syncToDevice(off, sync_bytes);
     };
   return [=] {
+    own();
     int8_t* raw = b->as<int8_t>() + off;
     const float* X = x->ptr();
     const size_t HW = size_t(T.h) * T.w;

@@ -436,7 +436,7 @@ def test_a_max_pool_the_pooling_unit_does_not_do(tmp_path, k, s, p, precision, c
     assert np.abs(got[0].reshape(want.shape) - want).max() < (3e-2 if precision == "int8" else 3e-3) * np.abs(want).max()
 
 
-def _run_in_turn(m, tmp_path, precision, core, hw, swap=False):
+def _run_in_turn(m, tmp_path, precision, core, hw, swap=False, node="NpuPool"):
     """Four images in turn, 12 runs of one Engine, every output against onnxruntime's for that
     image; with swap, swap_input() before each run. How often it moved to the other buffer."""
     rcdl = pytest.importorskip("rcdl")
@@ -448,7 +448,7 @@ def _run_in_turn(m, tmp_path, precision, core, hw, swap=False):
     (tmp_path / "cal.txt").write_text("".join(f"{tmp_path}/cal{k}.npy\n" for k in range(4)))
     calib = ["--calib", str(tmp_path / "cal.txt")] if precision == "int8" else []
     _, text = _compile_run(m, tmp_path, [x[0]], ["--precision", precision, "--mean", "128,128,128", "--std", "64,64,64"] + calib, core=core)
-    assert "NpuPool" in text, text[-200:]
+    assert node in text, text[-200:]
     e = rcdl.Engine(str(tmp_path / "m.rnpu"), core=rcdl.NpuCore.ALL if core == "3" else rcdl.NpuCore.CORE_0)
     swaps, top = 0, max(np.abs(w).max() for w in want)
     for t in range(12):
@@ -494,6 +494,24 @@ def test_a_pool_on_the_cpu_reads_the_input_of_this_run(tmp_path, beside, precisi
     m = _model(nodes, [h.make_tensor_value_info("x", T.FLOAT, [1, 3, 38, 38])],
                [h.make_tensor_value_info("y", T.FLOAT, [1, 19 if beside else 3, 13, 13])], [nh.from_array(w, "w")] if beside else [])
     _run_in_turn(m, tmp_path, precision, core, (38, 38), swap=True)
+
+
+@board
+@pytest.mark.parametrize("core", ["0", "3"])
+@pytest.mark.parametrize("precision", ["int8", "fp16"])
+@pytest.mark.parametrize("hw", [(21, 23), (13, 13), (7, 5)])
+def test_a_tensor_from_the_cpu_beside_one_of_the_npu_in_a_concat(tmp_path, hw, precision, core):
+    """As above, with a part the CPU brings over: it wrote back the neighbour's
+    values of the run before, where the two share a cache line."""
+    rng = np.random.default_rng(hw[0])
+    f = (rng.standard_normal((16, 3, 1, 1)) / 2).astype(np.float32)
+    w = (rng.standard_normal((16, 16, 3, 3)) / 12).astype(np.float32)
+    m = _model([h.make_node("Conv", ["x", "f"], ["i"]), h.make_node("Softplus", ["i"], ["c"]),
+                h.make_node("Conv", ["i", "w"], ["a"], pads=[1] * 4), h.make_node("Conv", ["i", "w"], ["b"], pads=[1] * 4),
+                h.make_node("Concat", ["a", "c", "b"], ["t"], axis=1), h.make_node("Conv", ["t", "v"], ["y"])],
+               [h.make_tensor_value_info("x", T.FLOAT, [1, 3, *hw])], [h.make_tensor_value_info("y", T.FLOAT, [1, 48, *hw])],
+               [nh.from_array(f, "f"), nh.from_array(w, "w"), nh.from_array(np.eye(48, dtype=np.float32)[:, :, None, None], "v")])
+    _run_in_turn(m, tmp_path, precision, core, hw, node="CpuToNpu")
 
 
 @board
