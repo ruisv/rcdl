@@ -515,6 +515,19 @@ struct Conv2d::Impl {
     return std::max(1u, divUp(divUp(bytes, kCbufEntrySize), cbufEpb()));
   }
 
+  /// RK3576: whether the kernels must go in halves of a group. The 3 weight
+  /// banks (192 KB) hold any group up to 2 of them. A larger one can leave the
+  /// engine waiting for ever once more groups follow: measured with 152, 168,
+  /// 176 and 184 KB, and among others 3x3 over 480, 528 or 640 channels, not
+  /// for every kernel shape and count. No simple quantity separates the sizes
+  /// that hang from those that run, so only the measured ones stay whole.
+  bool kernelGroupHangs() const {
+    if (kernelGroupBanks() <= 2) return false;
+    if (kernelGroupBanks() > 3) return true;
+    const size_t bytes = bytesOf(size_t(d.kernel_w) * d.kernel_h * w_c) * wa();
+    return kernels > wa() && bytes != 144 * 1024 && bytes != 160 * 1024 && bytes != 192 * 1024;
+  }
+
   /// Fills in a task's sizes and offsets from its input rows and padding;
   /// `out_row` is its first output row.
   void finishTask(Task& t, unsigned out_row) const {
@@ -1033,7 +1046,7 @@ struct Conv2d::Impl {
                 const unsigned ic = ic1 * groups + ic2;
                 if (d.out_c > 2 && oc >= alignUp(d.out_c, 2) && !d.depthwise) continue;
                 if (!d.depthwise && oc >= unsigned(d.out_c)) {
-                  order.push_back(-1);
+                  if (ic < w_c) order.push_back(-1);  // (as wide as the others)
                 } else if (ic >= IC) {
                   const bool keep = d.depthwise ? ic2 < dwLastGroupPad(IC, eb()) || ic < (IC / groups) * groups
                                                 : ic < w_c;
@@ -3254,9 +3267,9 @@ Conv2d::Conv2d(const Device& dev, const Conv2dDesc& desc, const uint8_t* weights
     if (p.rk3576 && divUp(unsigned(n.out_c), 16u) % 2 != 0)
       fail("fused pool: on an RK3576 after an even number of 16-channel groups only");
   }
-  if (p.rk3576 && !d.depthwise && !d.deconv && p.kernelGroupBanks() > 3) p.rk_half = true;
+  if (p.rk3576 && !d.depthwise && !d.deconv && p.kernelGroupHangs()) p.rk_half = true;
   if (p.rk_half && d.float_output)
-    fail("float_output on an RK3576: at most 6144 input channels (its kernels go 32 at a time): split the layer");
+    fail("float_output on an RK3576: at most 4096 input channels, or 4608, 5120 or 6144 (its kernels go 32 at a time): split the layer");
   p.splitTasks();
   if (d.max_pool.enabled && p.tasks.size() != 1)
     fail("a fused max pool needs the convolution to fit in one task");

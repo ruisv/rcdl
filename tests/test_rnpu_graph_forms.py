@@ -293,6 +293,33 @@ def test_an_odd_number_of_channels_out_of_part_of_a_group(tmp_path, k, c, precis
     assert np.abs(got[0].reshape(want.shape) - want).max() < (4e-2 if precision == "int8" else 5e-3) * np.abs(want).max()
 
 
+@board
+@pytest.mark.parametrize("precision", ["int8", "fp16"])
+@pytest.mark.parametrize("k,c,size", [(480, 208, (3, 3)), (512, 208, (3, 3)), (528, 208, (3, 3)), (640, 64, (3, 3)), (192, 208, (5, 5)),
+                                      (240, 40, (5, 5)), (112, 64, (7, 7)), (4864, 96, (1, 1)), (5376, 64, (1, 1))])
+def test_a_convolution_with_large_groups_of_kernels(tmp_path, k, c, size, precision):
+    """More than 128 KB for the kernels the engine takes at once (32 in int8,
+    16 in fp16): an RK3576 hung with most of these sizes."""
+    rng = np.random.default_rng(k + c)
+    f32 = lambda *s: rng.standard_normal(s).astype(np.float32)  # noqa: E731
+    w = (f32(c, k, *size) / np.sqrt(k * size[0] * size[1])).astype(np.float32)
+    pads = [(size[0] - 1) // 2, (size[1] - 1) // 2] * 2
+    m = _model([h.make_node("Conv", ["x", "f"], ["i"]), h.make_node("Conv", ["i", "w"], ["y"], kernel_shape=list(size), pads=pads)],
+               [h.make_tensor_value_info("x", T.FLOAT, [1, 3, 14, 12])], [h.make_tensor_value_info("y", T.FLOAT, [1, c, 14, 12])],
+               [nh.from_array(f32(k, 3, 1, 1) / 2, "f"), nh.from_array(w, "w")])
+    x = rng.integers(0, 256, (1, 14, 12, 3), dtype=np.uint8)
+    planar = ((x.astype(np.float32) - 128) / 64).transpose(0, 3, 1, 2)
+    if precision == "int8":
+        np.save(tmp_path / "cal.npy", x)
+        (tmp_path / "cal.txt").write_text(str(tmp_path / "cal.npy") + "\n")
+        got, _ = _compile_run(m, tmp_path, [x], ["--precision", "int8", "--mean", "128,128,128", "--std", "64,64,64",
+                                                 "--calib", str(tmp_path / "cal.txt")])
+    else:
+        got, _ = _compile_run(m, tmp_path, [planar], ["--precision", "fp16", "--plain-inputs", "--input-type", "f32"])
+    want = _ort(m, [planar])[0]
+    assert np.abs(got[0].reshape(want.shape) - want).max() < (6e-2 if precision == "int8" else 1e-2) * np.abs(want).max()
+
+
 def test_splitting_a_batch_takes_each_element_of_a_constant():
     """Zipformer's frame counter [1..6] of shape [6, 1] added per element of
     a batch of 6: every element got the counter's first value."""
