@@ -45,6 +45,221 @@ index f5e1fbb..493603c 100755
  enabled libtwolame        && require libtwolame twolame.h twolame_init -ltwolame &&
                               { check_lib libtwolame twolame.h twolame_encode_buffer_float32_interleaved -ltwolame ||
                                 die "ERROR: libtwolame must be installed and version must be >= 0.3.10"; }
+diff --git a/libavcodec/rkmppdec.c b/libavcodec/rkmppdec.c
+--- a/libavcodec/rkmppdec.c
++++ b/libavcodec/rkmppdec.c
+@@ -21,6 +21,7 @@
+ 
+ #include <drm_fourcc.h>
+ #include <pthread.h>
++#include <stdatomic.h>
+ #include <rockchip/mpp_buffer.h>
+ #include <rockchip/rk_mpi.h>
+ #include <time.h>
+@@ -40,10 +41,15 @@
+ #include "libavutil/imgutils.h"
+ #include "libavutil/log.h"
+ #include "libavutil/mem.h"
++#include "libavutil/time.h"
+ 
+ #define RECEIVE_FRAME_TIMEOUT   100
+ #define FRAMEGROUP_MAX_FRAMES   16
+ #define INPUT_MAX_PACKETS       4
++// How long MPP may give and take nothing before that is an error (us), and the
++// same while the caller holds frames, whose buffers MPP may be waiting for
++#define SILENT_MAX              (5  * INT64_C(1000000))
++#define SILENT_MAX_HELD         (60 * INT64_C(1000000))
+ 
+ typedef struct {
+     MppCtx ctx;
+@@ -51,7 +57,11 @@
+     MppBufferGroup frame_group;
+ 
+     char first_packet;
+-    char eos_reached;
++    char eos_reached;       ///< the end of the stream was sent to MPP
++    char eos_received;      ///< and MPP has given everything back
++    int64_t silent_since;   ///< since when nothing has gone in or come out, 0: it has
++    int silent_held;        ///< frames_held at that time
++    atomic_int frames_held; ///< frames the caller has not released yet
+ 
+     AVBufferRef *frames_ref;
+     AVBufferRef *device_ref;
+@@ -64,7 +74,7 @@
+ 
+ typedef struct {
+     MppFrame frame;
+-    const RKMPPDecoder *decoder_ref; ///< RefStruct reference
++    RKMPPDecoder *decoder_ref;       ///< RefStruct reference
+ } RKMPPFrameContext;
+ 
+ static MppCodingType rkmpp_get_codingtype(AVCodecContext *avctx)
+@@ -269,9 +279,11 @@
+     // handle EOF
+     if (!avpkt->size) {
+         av_log(avctx, AV_LOG_DEBUG, "End of stream.\n");
+-        decoder->eos_reached = 1;
+         ret = rkmpp_write_data(avctx, NULL, 0, 0);
+-        if (ret)
++        // with its input queue full, MPP has not got it: once more later
++        if (ret != AVERROR(EAGAIN))
++            decoder->eos_reached = 1;
++        if (ret && ret != AVERROR(EAGAIN))
+             av_log(avctx, AV_LOG_ERROR, "Failed to send EOS to decoder (code = %d)\n", ret);
+         return ret;
+     }
+@@ -306,6 +318,7 @@
+     RKMPPFrameContext *framecontext = opaque;
+ 
+     mpp_frame_deinit(&framecontext->frame);
++    atomic_fetch_sub(&framecontext->decoder_ref->frames_held, 1);
+     av_refstruct_unref(&framecontext->decoder_ref);
+ 
+     av_free(desc);
+@@ -323,6 +336,9 @@
+     MppFrameFormat mppformat;
+     uint32_t drmformat;
+ 
++    if (decoder->eos_received)
++        return AVERROR_EOF;
++
+     ret = decoder->mpi->decode_get_frame(decoder->ctx, &mppframe);
+     if (ret != MPP_OK && ret != MPP_ERR_TIMEOUT) {
+         av_log(avctx, AV_LOG_ERROR, "Failed to get a frame from MPP (code = %d)\n", ret);
+@@ -330,6 +346,7 @@
+     }
+ 
+     if (mppframe) {
++        decoder->silent_since = 0;
+         // Check whether we have a special frame or not
+         if (mpp_frame_get_info_change(mppframe)) {
+             AVHWFramesContext *hwframes;
+@@ -366,12 +383,23 @@
+             // here decoder is fully initialized, we need to feed it again with data
+             ret = AVERROR(EAGAIN);
+             goto fail;
+-        } else if (mpp_frame_get_eos(mppframe)) {
++        }
++
++        if (mpp_frame_get_eos(mppframe)) {
+             av_log(avctx, AV_LOG_DEBUG, "Received a EOS frame.\n");
+             decoder->eos_reached = 1;
+-            ret = AVERROR_EOF;
+-            goto fail;
+-        } else if (mpp_frame_get_discard(mppframe)) {
++            // The mark may come with a picture. The deinterlacer makes two of the
++            // last frame, and gives a mark without a picture after them.
++            if (!mpp_frame_get_buffer(mppframe) ||
++                !(mpp_frame_get_mode(mppframe) & MPP_FRAME_FLAG_IEP_DEI_MASK))
++                decoder->eos_received = 1;
++            if (!mpp_frame_get_buffer(mppframe)) {
++                ret = AVERROR_EOF;
++                goto fail;
++            }
++        }
++
++        if (mpp_frame_get_discard(mppframe)) {
+             av_log(avctx, AV_LOG_DEBUG, "Received a discard frame.\n");
+             ret = AVERROR(EAGAIN);
+             goto fail;
+@@ -452,6 +480,7 @@
+                 goto fail;
+             }
+             framecontext->decoder_ref = av_refstruct_ref(rk_context->decoder);
++            atomic_fetch_add(&decoder->frames_held, 1);
+ 
+             frame->hw_frames_ctx = av_buffer_ref(decoder->frames_ref);
+             if (!frame->hw_frames_ctx) {
+@@ -464,8 +493,6 @@
+             av_log(avctx, AV_LOG_ERROR, "Failed to retrieve the frame buffer, frame is dropped (code = %d)\n", ret);
+             mpp_frame_deinit(&mppframe);
+         }
+-    } else if (decoder->eos_reached) {
+-        return AVERROR_EOF;
+     } else if (ret == MPP_ERR_TIMEOUT) {
+         av_log(avctx, AV_LOG_DEBUG, "Timeout when trying to get a frame from MPP\n");
+     }
+@@ -479,13 +506,40 @@
+     return ret;
+ }
+ 
++// Nothing came in time. That is no end and no error: the hardware may be busy
++// with other streams, or MPP may wait for a buffer the caller still holds.
++static int rkmpp_silent_too_long(AVCodecContext *avctx)
++{
++    RKMPPDecodeContext *rk_context = avctx->priv_data;
++    RKMPPDecoder *decoder = rk_context->decoder;
++    int held = atomic_load(&decoder->frames_held);
++    int64_t now = av_gettime_relative();
++
++    if (!decoder->silent_since || held != decoder->silent_held) {
++        decoder->silent_since = now;
++        decoder->silent_held  = held;
++    }
++    if (now - decoder->silent_since < (held ? SILENT_MAX_HELD : SILENT_MAX))
++        return 0;
++
++    av_log(avctx, AV_LOG_ERROR, "MPP stands still%s, frames may be missing\n",
++           decoder->eos_reached ? " at the end of the stream" : "");
++    decoder->silent_since = 0;
++    // that was all: the next call says so
++    decoder->eos_reached = decoder->eos_received = 1;
++    return AVERROR_EXTERNAL;
++}
++
+ static int rkmpp_receive_frame(AVCodecContext *avctx, AVFrame *frame)
+ {
+     RKMPPDecodeContext *rk_context = avctx->priv_data;
+     RKMPPDecoder *decoder = rk_context->decoder;
+     int ret = MPP_NOK;
+     RK_S32 usedslots, freeslots;
++    int full;
+ 
++again:
++    full = 0;
+     if (!decoder->eos_reached) {
+         // we get the available slots in decoder
+         ret = decoder->mpi->control(decoder->ctx, MPP_DEC_GET_STREAM_COUNT, &usedslots);
+@@ -514,18 +568,26 @@
+                 // Input queue is full, don't queue more packet.
+                 freeslots = 0;
+             } else {
++                decoder->silent_since = 0;
+                 av_packet_unref(pkt);
+             }
+         }
++        full = freeslots <= 0;
+ 
+         // make sure we keep decoder full
+         if (freeslots > 1 && !decoder->eos_reached)
+             return AVERROR(EAGAIN);
+     }
+ 
+-    do {
+-        ret = rkmpp_retrieve_frame(avctx, frame);
+-    } while (decoder->eos_reached && ret == AVERROR(EAGAIN));
++    ret = rkmpp_retrieve_frame(avctx, frame);
++    // EAGAIN asks for the next packet: not while there is no room for it, and
++    // not after the last one.
++    if (ret == AVERROR(EAGAIN) && (full || decoder->eos_reached)) {
++        ret = rkmpp_silent_too_long(avctx);
++        if (ret < 0)
++            return ret;
++        goto again;
++    }
+ 
+     return ret;
+ }
+@@ -541,6 +603,9 @@
+     ret = decoder->mpi->reset(decoder->ctx);
+     if (ret == MPP_OK) {
+         decoder->first_packet = 1;
++        decoder->eos_reached  = 0;
++        decoder->eos_received = 0;
++        decoder->silent_since = 0;
+     } else
+         av_log(avctx, AV_LOG_ERROR, "Failed to reset MPI (code = %d)\n", ret);
+ }
 diff --git a/libavfilter/Makefile b/libavfilter/Makefile
 index e00652e..ba0a307 100644
 --- a/libavfilter/Makefile
