@@ -776,7 +776,8 @@ SHIM = r"""
 #include <string.h>
 #include <unistd.h>
 /* RCDL_TEST_SLOW=vpu:MS, every wait for a job of the VPU late, as when another program's jobs hang in the
-   unit; job<N>:MS, only the N-th of them; heap:MS, every frame buffer slow to get; noend, MPP does not report the end of a stream. */
+   unit; job<N>:MS, only the N-th of them; heap:MS, every frame buffer slow to get; noend, MPP does not report the end of a stream; nomark, not
+   but for the mark that its last pictures bear; iep, the deinterlacer fails every time. */
 static const char* want(const char* what) {
   const char* v = getenv("RCDL_TEST_SLOW");
   return v && !strncmp(v, what, strlen(what)) ? v + strlen(what) : NULL;
@@ -791,12 +792,18 @@ int ioctl(int fd, unsigned long req, ...) {
   const char* job = want("job");
   const char* ms = waiting ? (job ? (++waits == atoi(job) ? strchr(job, ':') + 1 : NULL) : want("vpu:")) : kind == 'H' && (req & 0xff) == 0 ? want("heap:") : NULL;
   if (ms) usleep(atoi(ms) * 1000);
+  static int iep = -1; /* the deinterlacer's file: the one that asks for client type 28 */
+  struct { unsigned cmd, flag, size, offset; unsigned long long data; }* r = arg;
+  if (kind == 'v' && r && r->cmd == 0x100 && *(unsigned*)(size_t)r->data == 28) iep = fd;
+  else if (kind == 'v' && fd == iep && want("iep")) return -1;
   return real(fd, req, arg);
 }
 unsigned mpp_frame_get_eos(void* frame) {
   static unsigned (*real)(void*);
   if (!real) real = (unsigned (*)(void*))dlsym(dlopen("librockchip_mpp.so.1", RTLD_NOW | RTLD_NOLOAD), "mpp_frame_get_eos");
-  return want("noend") ? 0 : real(frame);
+  static void* (*buffer)(void*);
+  if (!buffer) buffer = (void* (*)(void*))dlsym(dlopen("librockchip_mpp.so.1", RTLD_NOW | RTLD_NOLOAD), "mpp_frame_get_buffer");
+  return want("noend") || (want("nomark") && !buffer(frame)) ? 0 : real(frame);
 }
 """
 
@@ -817,7 +824,7 @@ def shimmed(tmp_path, slow, code, bframes=0, frames=6, codec="h264"):
             f"A = {AUD[codec]}\n"
             "aus = [A + a for a in es.split(A)[1:]]\ndef slow(): os.environ['RCDL_TEST_SLOW'] = sys.argv[2]\n")
     r = subprocess.run([sys.executable, "-c", head + code, str(name), slow], capture_output=True, text=True,
-                       timeout=60, env=dict(os.environ, LD_PRELOAD=str(tmp_path / "slow.so")))
+                       timeout=60, env=dict(os.environ, LD_PRELOAD=f"{tmp_path / 'slow.so'} {os.environ.get('LD_PRELOAD', '')}"))
     assert r.returncode == 0, r.stderr[-800:]
     return r.stdout.split(), r.stderr
 
@@ -1012,6 +1019,65 @@ def test_an_end_that_mpp_does_not_report_is_found(tmp_path, bframes):
         out, err = shimmed(tmp_path, "noend", "slow(); t = time.monotonic()\n"
                            "print(sum(1 for _ in rcdl.MediaReader(sys.argv[1])), time.monotonic() - t)", bframes, 20)
         assert out[0] == "20" and float(out[1]) < 9 and err.count("did not report the end") == 1
+
+
+# Each picture that comes when the end is fed long after the last frame, and when it is fed right behind it. Before
+# the second time the decoder is reset: it also has to be ready for another stream then.
+ENDS = """
+import hashlib
+def pictures(late, d):
+    got, more = [], (lambda: d.receive(500)) if late else (lambda: d.receive(0))
+    def take(p):
+        if p is not None: got.append(hashlib.md5(p.to_numpy().tobytes()).hexdigest()); p.release()
+        return p is not None
+    # (one more access unit delimiter: the decoder then knows that the last frame is whole)
+    for a in aus + ([A + b"\\xf0" if CODEC == 'h264' else A + b"\\x01\\x50"] if late else []):
+        while not d.feed(a): take(d.receive(5))
+    while take(more()): pass
+    t = time.monotonic()
+    while take(d.flush()): pass
+    took = time.monotonic() - t
+    assert d.end_of_stream and d.flush() is None and d.receive(0) is None
+    return got, took, d.frames_dropped
+CHANGE
+slow(); new = lambda: rcdl.VideoDecoder(codec=CODEC); d = new()
+late, _, lost = pictures(True, new())
+once, first, lost1 = pictures(False, d); d.reset()
+again, second, lost2 = pictures(False, d)  # (only counted: MPP's deinterlacer still uses what it saw before the reset)
+print(len(late), len(once), len(again), late == once, lost, lost1, lost2 - lost1, max(first, second))
+"""
+PROGRESSIVE = "f = subprocess.run([FFMPEG, '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=s=320x192:r=25', '-frames:v', '5', '-pix_fmt', " \
+              "'yuv420p', '-c:v', 'libx264', '-x264-params', 'bframes=0:sliced-threads=0:aud=1', '-f', 'h264', '-'], capture_output=True).stdout\n" \
+              "prog = [A + a for a in f.split(A)[1:]]\n"
+
+
+@pytest.mark.parametrize("name, codec, slow, change", [
+    ("interlaced", "h264", "none", ""),
+    ("interlaced", "h265", "none", ""),
+    ("one frame", "h264", "none", "aus = aus[:1]"),
+    ("two frames", "h264", "none", "aus = aus[:2]"),
+    ("damaged end", "h264", "none", "aus[-1] = aus[-1][:len(aus[-1]) // 2] + bytes(40)"),
+    ("cut off", "h264", "none", "aus[-1] = aus[-1][:60]"),
+    ("progressive end", "h264", "none", PROGRESSIVE + "aus = aus + prog"),
+    ("interlaced end", "h264", "none", PROGRESSIVE + "aus = prog + aus"),
+    ("deinterlacer fails", "h264", "iep", ""),
+    ("no deinterlacer", "h264", "none", "os.environ['enable_deinterlace'] = '0'"),
+    ("no mark", "h264", "nomark", ""),
+])
+def test_an_interlaced_stream_comes_whole_and_ends(tmp_path, name, codec, slow, change):
+    """Two pictures are made of the last frame, and the first already bears the mark of the end: the second was
+    lost when the end was fed right behind the data. The end itself has to be told, and in time, whatever is wrong
+    with the last frame, and even without the mark that MPP puts behind the pictures."""
+    code = (f"import subprocess\nCODEC, FFMPEG = {codec!r}, {FFMPEG!r}\n" + ENDS.replace("CHANGE", change))
+    kind = "2:tff=1" if codec == "h264" else "2:interlace=tff"
+    out, err = shimmed(tmp_path, slow, code, kind, 12, codec)
+    n, once, again, equal, lost, lost_once, lost_again, took = out
+    # (after the reset one more may come: the deinterlacer is there from the start)
+    assert int(n) == int(once) <= int(again) <= int(n) + 1 and lost == lost_once == lost_again, (" ".join(out), err[-600:])
+    # (what the VPU makes of a damaged frame, and what is in a picture that the deinterlacer did not write, is not certain)
+    assert equal == "True" or name in ("damaged end", "cut off", "deinterlacer fails"), (" ".join(out), err[-600:])
+    whole = {"interlaced": 20 if codec == "h264" else 12, "deinterlacer fails": 1, "no deinterlacer": 12, "no mark": 20}
+    assert int(n) >= whole.get(name, 1) and float(took) < (1.5 if name == "no mark" else 0.4), out
 
 
 def test_the_end_goes_in_though_the_caller_holds_every_buffer(tmp_path):

@@ -1447,9 +1447,12 @@ NB_MODULE(rcdl_py, m) {
             if (yuv) {
               const std::uint8_t* uv = src + v.uvOffset();
               std::uint8_t* dst = buf + dst_row * static_cast<std::size_t>(rows);
-              for (int r = 0; r < chroma_rows; ++r) {
-                std::memcpy(dst + static_cast<std::size_t>(r) * dst_row,
-                            uv + static_cast<std::size_t>(r) * src_row, dst_row);
+              // YUV420P: two planes of half the width, one after the other, instead of one of the full width
+              const int planes = v.format == rcdl::PixelFormat::YUV420P ? 2 : 1;
+              const std::size_t to = dst_row / planes, from = src_row / planes;
+              for (int p = 0; p < planes; ++p) {
+                const std::uint8_t* plane = uv + static_cast<std::size_t>(p) * from * (v.effHStride() / 2);
+                for (int r = 0; r < chroma_rows; ++r, dst += to) std::memcpy(dst, plane + static_cast<std::size_t>(r) * from, to);
               }
             }
             f.endCpuRead();
@@ -1472,7 +1475,7 @@ NB_MODULE(rcdl_py, m) {
             return nb::ndarray<nb::numpy, std::uint8_t>(buf, 3, shape, owner);
           },
           "keep_stride"_a = false,
-          "Copy the frame out as a numpy array: (H*3//2, W) for NV12, (H, W, C) for "
+          "Copy the frame out as a numpy array: (H*3//2, W) for NV12 and YUV420P, (H, W, C) for "
           "packed formats. Stride padding is removed unless keep_stride is set.")
       .def(
           "letterbox",

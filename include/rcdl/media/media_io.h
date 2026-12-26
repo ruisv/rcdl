@@ -154,7 +154,10 @@ class MediaWriter {
   /// one frame after the last packet, and the time after it counts on from there.
   void write(const std::uint8_t* data, std::size_t size, std::int64_t pts_us, bool key);
   void write(const MediaPacket& p) { write(p.data.data(), p.data.size(), p.pts_us, p.key); }
-  /// Finishes the file (an MP4's index) or ends the stream. Idempotent.
+  /// Finishes the file (an MP4's index) or ends the stream. Throws when a local file could not be
+  /// written in full, also if a write() said so before. Of a network stream it reports what fails
+  /// while the last data is sent, not how the connection ends: a server may hang up first.
+  /// Idempotent: only the first call throws. The destructor closes without a word.
   void close();
 
   std::uint64_t packets() const noexcept;
