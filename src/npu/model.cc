@@ -1690,6 +1690,9 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
         if (v.asInt() >= 0 && p.npu[size_t(v.asInt())].on) ++root_writers[size_t(p.rootOf(int(v.asInt())))];
     }
   }
+  // A constant is brought over once, for all runs, only into a buffer that nothing
+  // else writes: a part beside it could be written over it in every run (toPlace, or
+  // an operator's whole groups), and it would not come back.
   std::vector<char> once(nt, 0);
   for (const Pending& pd : order)
     if (pd.node && (*pd.node)["op"].asStr() == "CpuToNpu" && T[size_t((*pd.node)["in"][0].asInt())].has("data") &&
