@@ -12,7 +12,8 @@ namespace rcdl::detail {
 
 /// The format a picture in `f` goes to the unit in: `f` itself where the unit reads it, else NV12.
 /// Of RCDL's eight formats the RK3588's unit (the RK356x has the same) reads NV12, YUV420P, RGBA8888
-/// and BGRA8888, and the RK3576's reads NV12, NV21, YUV420P and GRAY8.
+/// and BGRA8888. On RK3576 use NV12, NV21 or YUV420P. Direct GRAY8 input there can time out
+/// and reset the JPEG encoder even though MPP lists it as supported.
 inline PixelFormat jpegUnitFormat(Soc soc, PixelFormat f) noexcept {
   switch (f) {
     case PixelFormat::RGB888:
@@ -20,9 +21,11 @@ inline PixelFormat jpegUnitFormat(Soc soc, PixelFormat f) noexcept {
       return PixelFormat::NV12;
     case PixelFormat::RGBA8888:
     case PixelFormat::BGRA8888:
-      return soc == Soc::Rk3576 ? PixelFormat::NV12 : f;
-    case PixelFormat::NV21:
+      // If chip identification is unavailable, use the common input format.
+      return soc == Soc::Rk3588 || soc == Soc::Rk356x ? f : PixelFormat::NV12;
     case PixelFormat::GRAY8:
+      return PixelFormat::NV12;
+    case PixelFormat::NV21:
       return soc == Soc::Rk3576 ? f : PixelFormat::NV12;
     default:
       return f;

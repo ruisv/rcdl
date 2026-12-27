@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -13,6 +14,7 @@
 #include "../core/rga_gate.h"
 #include "../core/soc.h"
 #include "../preproc/cpu_view.h"
+#include "bitrate_bounds.h"
 #include "jpeg_input.h"
 #include "mpp_common.h"
 #include "rcdl/core/status.h"
@@ -257,7 +259,6 @@ struct VideoEncoder::Impl {
 
     const int fps = cfg.fps > 0 ? cfg.fps : 30;
     const int gop = cfg.gop > 0 ? cfg.gop : fps * 2;
-    const int bps = cfg.bitrate_kbps * 1000;
 
     setCfg(enc_cfg, "rc:mode", static_cast<int>(toMppRcMode(cfg.rc)));
     // Fixed input and output frame rate. The denominator key is spelled
@@ -279,19 +280,11 @@ struct VideoEncoder::Impl {
     // controller is tuned for them: CBR gets a narrow +/- 1/16 corridor around
     // the target, VBR/AVBR keep the ceiling but drop the floor to 1/16 so a
     // static scene can spend almost nothing. FIXQP ignores the bounds entirely.
-    setCfg(enc_cfg, "rc:bps_target", bps);
-    switch (cfg.rc) {
-      case RcMode::Cbr:
-        setCfg(enc_cfg, "rc:bps_max", bps * 17 / 16);
-        setCfg(enc_cfg, "rc:bps_min", bps * 15 / 16);
-        break;
-      case RcMode::Vbr:
-      case RcMode::AvBr:
-        setCfg(enc_cfg, "rc:bps_max", bps * 17 / 16);
-        setCfg(enc_cfg, "rc:bps_min", bps * 1 / 16);
-        break;
-      case RcMode::FixQp:
-        break;
+    if (cfg.rc != RcMode::FixQp) {
+      const auto bps = detail::bitrateBounds(cfg.bitrate_kbps, cfg.rc == RcMode::Cbr);
+      setCfg(enc_cfg, "rc:bps_target", bps.target);
+      setCfg(enc_cfg, "rc:bps_max", bps.max);
+      setCfg(enc_cfg, "rc:bps_min", bps.min);
     }
 
     setCfg(enc_cfg, "codec:type", static_cast<int>(mpp::codingType(cfg.codec)));
@@ -601,6 +594,16 @@ struct VideoEncoder::Impl {
     RCDL_REQUIRE(src.width == cfg.width && src.height == cfg.height,
                  "VideoEncoder.feed: source size != encoder size");
 
+    // Check the source layout before either mapping it for conversion or handing
+    // it to MPP. The staging format may have fewer bytes per pixel than the source.
+    const int ws = src.effWStride(), hs = src.effHStride();
+    RCDL_REQUIRE(ws >= src.width && hs >= src.height && src.rowBytes() <= std::numeric_limits<int>::max(),
+                 "VideoEncoder.feed: invalid source strides");
+    RCDL_REQUIRE(!isPlanarYuv(src.format) || (ws % 2 == 0 && hs % 2 == 0),
+                 "VideoEncoder.feed: 4:2:0 source strides must be even");
+    RCDL_REQUIRE(src.bytes() >= imageBytes(src.format, ws, hs),
+                 "VideoEncoder.feed: source buffer is smaller than its strides describe");
+
     FrameGuard frame;
     mpp::check(mpp_frame_init(&frame.f), "mpp_frame_init");
     BufferGuard buf;
@@ -618,11 +621,7 @@ struct VideoEncoder::Impl {
       RCDL_REQUIRE((src_hor % 16) == 0,
                    "VideoEncoder.feed: dma-buf row stride must be a multiple of 16 bytes "
                    "(the VEPU programs its input pitch in 16-byte units)");
-      RCDL_REQUIRE(src_ver >= src.height && (src_ver % 2) == 0,
-                   "VideoEncoder.feed: dma-buf plane height must be even and >= height");
-      const std::size_t need = mpp::frameBufferBytes(fmt, src_hor, src_ver);
-      RCDL_REQUIRE(src.bytes() >= need,
-                   "VideoEncoder.feed: dma-buf is smaller than its own strides describe");
+      RCDL_REQUIRE((src_ver % 2) == 0, "VideoEncoder.feed: dma-buf plane height must be even");
       if (src_hor != hor_stride || src_ver != ver_stride) applyStrides(src_hor, src_ver);
       buf.b = importDmaBuf(src.fd, src.bytes());
     } else {
@@ -773,13 +772,19 @@ VideoEncoder::VideoEncoder(const VideoEncConfig& cfg) {
   RCDL_REQUIRE(cfg.width >= kMinDim && cfg.width <= kMaxDim && cfg.height >= kMinDim &&
                    cfg.height <= kMaxDim,
                "VideoEncoder: width and height must be within [16, 8192]");
+  // MPP allocates 384 bytes per 16x16 block for MJPEG. One block cannot even
+  // hold the header (~623 bytes), and two leave too little room for the scan.
+  if (cfg.codec == VideoCodec::MJPEG) {
+    const int blocks = ((cfg.width + 15) / 16) * ((cfg.height + 15) / 16);
+    RCDL_REQUIRE(blocks >= 3, "VideoEncoder: JPEG needs at least three 16x16 blocks for MPP's output buffer");
+  }
   // 4:2:0 has one chroma sample per 2x2 luma block, so an odd edge has no
   // chroma to code and the hardware refuses the frame.
   RCDL_REQUIRE(!needsEvenDims(cfg.format) || ((cfg.width % 2) == 0 && (cfg.height % 2) == 0),
                "VideoEncoder: 4:2:0 input (NV12/NV21/YUV420P) needs even width and height");
   RCDL_REQUIRE(cfg.fps > 0 && cfg.fps <= 240, "VideoEncoder: fps must be within [1, 240]");
-  RCDL_REQUIRE(cfg.bitrate_kbps > 0 && cfg.bitrate_kbps <= 200000,
-               "VideoEncoder: bitrate_kbps must be within [1, 200000]");
+  RCDL_REQUIRE(cfg.rc == RcMode::FixQp || detail::bitrateBounds(cfg.bitrate_kbps, cfg.rc == RcMode::Cbr).ok,
+               "VideoEncoder: bitrate_kbps must be within [2, 104857] for CBR, VBR and AVBR");
   RCDL_REQUIRE(cfg.gop >= 0, "VideoEncoder: gop must be >= 0");
   RCDL_REQUIRE(cfg.qp >= 0 && cfg.qp <= 99, "VideoEncoder: qp must be within [0, 99]");
   impl_ = std::make_unique<Impl>(cfg);

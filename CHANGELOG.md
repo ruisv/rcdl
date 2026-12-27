@@ -20,7 +20,17 @@ RCDL 的所有重要变更都记录在这里。格式遵循 [Keep a Changelog](h
 - **Android 10+ SELinux 下识别 SoC**。devicetree 的 `compatible` 节点不可读时，改从 `ro.board.platform` / `ro.soc.model` / `ro.product.board` 判断芯片。来自 [#12](https://github.com/ruisv/rcdl/pull/12) 的贡献；**我们没有在 Android 上测试过 RCDL**，只在 Linux 上检查了它能识别的芯片名。
 - **Python 读大模型的分词器时，漏掉了只写在 `tokenizer_config.json` 里的 token**。Qwen3.5 有 7 个这样的 token，都是语音用的（如 `<|audio_start|>`），文本里直接写出它们时会被拆成几段；普通文本不受影响。现在与 Hugging Face transformers 和 C++ 分词器一致。
 - **没有权限打开 NPU 时，报错会说明原因**。自研 NPU 运行时原来说找不到设备，现在给出是哪个设备，以及要把用户加进哪些组。
-- **JPEG 编码：硬件不认的输入格式得到错误的图像，没有报错**。RK3588 上是 `nv21`、`gray8`、`rgb888`、`bgr888`，RK3576 上是全部 RGB 格式；`JpegEncoder` 和编 MJPEG 的 `VideoEncoder` 都受影响。MPP 把这些数据当成 `yuv420p` 去编，并报告成功。现在 RCDL 先把它们转成 NV12（全范围 BT.601，JPEG 文件的规定），用 RGA，RGA 做不了的由 CPU 做。`nv12` 和 `yuv420p` 一直是对的。
+- **自编译的 `.rnpu` 模型**。在部分 fp16 模型里，激活结果经拆分或池化后再加常量，0.13.1 可能拒绝这样的计算图。现在编译器会把需要恢复数值尺度的加法交给 CPU。遇到这一问题请更新 `scripts/rnpu` 并重新编译模型。
+- **JPEG 和 MJPEG 编码**。RK3588 的 `nv21`、`gray8`、`rgb888`、`bgr888` 和 RK3576 的 RGB 输入可能产生损坏的图片，RK3576 直接编码 `gray8` 还可能超时。现在先用 RGA 或 CPU 把这些格式转为全范围 BT.601 的 NV12。
+- MPP 给极小的 JPEG 分配的输出缓冲区可能放不下文件头或图像数据。现在创建编码器时拒绝只占一到两个 16×16 块的 JPEG 和 MJPEG，例如 16×16、16×32、32×16。
+- **视频编码码率**。以前目标码率高于约 98.7 Mbit/s，或 VBR、AVBR 目标不超过 16 kbit/s 时，MPP 会悄悄改用 2 Mbit/s。现在 CBR、VBR 和 AVBR 支持 2 到 104857 kbit/s，超出范围会在创建编码器时报错。FIXQP 忽略目标码率。
+- 从源码构建时，`rcdl-cli` 和示例程序会优先加载同目录的新库。以前环境中已有的旧版 `librcdl` 可能导致程序无法启动。
+
+### 已知限制
+
+- **RK3576 的 AV1 解码**。用 libaom 的 good 模式并手动指定 `aq-mode=1` 或 `2` 编码的部分视频，解码后可能出现杂点、色块或亮度错误，解码器不会报错。编码时可保留默认设置。已有文件可用带 libdav1d 的 FFmpeg 在 CPU 上解码转为 H.264。
+- 在 RK3576 上，带胶片颗粒的 HDR AV1 视频可能丢失颗粒效果。普通 SDR 视频不受这一项影响。
+- [0.13.1 的其他已知限制](#0131---2026-12-27)仍适用。
 
 ## [0.13.1] - 2026-12-27
 

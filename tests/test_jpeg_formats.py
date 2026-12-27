@@ -1,6 +1,6 @@
 """JPEG from each of the eight pixel formats: the picture in the file is the one that was given.
 
-The chips' JPEG units read four of them each, and MPP takes the others for YUV420P without an error, so a file that
+MPP can accept an unsupported input as YUV420P or time out on direct grayscale input, so a file that
 exists, or has a plausible size, says nothing. Without a VPU a stand-in for MPP shows what the unit would be given, by
 the rules of both chips; on a board the file is decoded in software."""
 import io
@@ -151,3 +151,33 @@ def test_a_decoded_picture_is_encoded_from_its_buffer(fmt):
         n = 16 if name == "Y" else 8
         mid = lambda p: p.reshape(p.shape[0] // n, n, -1, n)[:, n // 2, :, n // 2].astype(int)  # noqa: E731,B023
         assert np.abs(mid(a) - mid(b)).max() <= 10, name
+
+
+@pytest.mark.parametrize("how", ["jpeg", "mjpeg", "h264"])
+@pytest.mark.parametrize("w,h", [(16, 16), (16, 18), (16, 32), (32, 16), (16, 34), (34, 16), (32, 32)])
+def test_jpeg_packet_buffer_size(stand_in, how, w, h):
+    """Only the stand-in sees these sizes. The smallest JPEG can overrun MPP's packet buffer."""
+    code = ("import rcdl; rcdl.JpegEncoder" if how == "jpeg" else "import rcdl; rcdl.VideoEncoder")
+    codec = "" if how == "jpeg" else f", codec='{how}'"
+    r = stand_in(f"{code}({w}, {h}{codec})")
+    if how != "h264" and max(w, h) <= 32 and min(w, h) == 16:
+        assert r.returncode != 0 and "three 16x16 blocks" in r.stderr
+    else:
+        assert r.returncode == 0, r.stderr[-2000:]
+
+
+def test_input_layout_before_conversion(stand_in, tmp_path):
+    """Exercise C++ ImageView layouts that a contiguous numpy array cannot describe."""
+    cc = shutil.which("c++")
+    if not cc or not rcdl.mpp_available():
+        pytest.skip("needs C++ and MPP support")
+    with open("/proc/self/maps") as maps:
+        lib = next((l.split()[-1] for l in maps if "/librcdl.so" in l), None)
+    if not lib:
+        pytest.skip("needs the shared library")
+    exe = tmp_path / "encoder_views"
+    subprocess.run([cc, "-std=c++17", "-I", os.path.join(HERE, "../include"), "-I", os.path.join(HERE, "../src"),
+                    os.path.join(HERE, "native", "encoder_views.cc"), lib,
+                    "-Wl,-rpath," + os.path.dirname(lib), "-o", str(exe)], check=True)
+    r = stand_in("import sys, os; os.execv(sys.argv[1], sys.argv[1:])", exe)
+    assert r.returncode == 0, r.stderr[-2000:]

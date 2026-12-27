@@ -22,7 +22,17 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **SoC detection on Android 10+ with SELinux.** When the device-tree `compatible` node cannot be read, the chip is taken from `ro.board.platform` / `ro.soc.model` / `ro.product.board`. Contributed with [#12](https://github.com/ruisv/rcdl/pull/12); **RCDL on Android is untested by us**: we only checked the chip names it recognizes, on Linux.
 - **Python left out tokens of a language model that only `tokenizer_config.json` lists.** Qwen3.5 has seven, all for speech (such as `<|audio_start|>`): written out in a text they were split into pieces. Ordinary text is not affected. Python now reads what Hugging Face's transformers and the C++ tokenizer read.
 - **Without permission to open the NPU, the error says so.** RCDL's own NPU runtime said it found no device; it now names the device and the groups the user has to be in.
-- **JPEG encoding: input in a format the hardware cannot read gave a wrong picture, without an error.** On an RK3588 these are `nv21`, `gray8`, `rgb888` and `bgr888`, on an RK3576 all RGB formats, in `JpegEncoder` and in a `VideoEncoder` that makes MJPEG. MPP coded the bytes as if they were `yuv420p` and reported success. RCDL now converts them to NV12 first (full-range BT.601, as JPEG files have it), with RGA, or with the CPU where RGA cannot. `nv12` and `yuv420p` were always right.
+- **Compiling `.rnpu` models.** Version 0.13.1 could reject some fp16 graphs that add a constant after splitting or pooling an activation. The compiler now runs the addition on the CPU when the input scale requires it. Update `scripts/rnpu` and recompile affected models.
+- **JPEG and MJPEG encoding.** On RK3588, `nv21`, `gray8`, `rgb888` and `bgr888` could yield broken images. On RK3576, RGB input could corrupt the image and `gray8` could time out. RCDL now converts these inputs to full-range BT.601 NV12 using RGA or the CPU.
+- MPP may allocate too little room for the header or image data of a tiny JPEG. JPEG and MJPEG encoders now reject sizes that cover only one or two 16×16 blocks, including 16×16, 16×32 and 32×16.
+- **Video bitrate.** MPP could silently fall back to 2 Mbit/s above about 98.7 Mbit/s, or at 16 kbit/s or less with VBR and AVBR. CBR, VBR and AVBR now accept 2 through 104857 kbit/s and reject other targets when the encoder is created. FIXQP ignores the target.
+- In a source build, `rcdl-cli` and the examples now load the library beside them first. An older `librcdl` in the build environment could prevent these programs from starting.
+
+### Known limits
+
+- **AV1 decoding on RK3576.** Some streams encoded by libaom in good mode with `aq-mode=1` or `2` can show speckles, blocks or changes in brightness without a decoder error. Use the default setting when encoding. For existing files, use FFmpeg with libdav1d to decode on the CPU and transcode to H.264.
+- On RK3576, HDR AV1 playback may omit film grain. This particular issue does not affect ordinary SDR video.
+- The [other known limits in 0.13.1](#0131---2026-12-27) still apply.
 
 ## [0.13.1] - 2026-12-27
 
