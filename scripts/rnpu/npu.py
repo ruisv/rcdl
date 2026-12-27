@@ -1961,6 +1961,12 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
                     scales = {P.q(t)[0] for t in op.ins}
                     put(op.out, next(iter(scales)) if len(scales) == 1 else 1.0)
                     op.rescale = {t for t in op.ins if P.q(t)[0] != 1.0} if len(scales) > 1 else set()
+                elif op.kind == "conv" and op.anchor.op == "Add" and op.members == [op.anchor] and \
+                        op.add and not getattr(op, "add_mul", False) and P.q(op.add)[0] != 1.0:
+                    # (const_map: the EW stage adds x as it is, and x had real values when this was taken)
+                    P.ops.remove(op)
+                    _untake(P, op, taken)
+                    put(op.out, 1.0)
                 elif op.kind == "ew":  # (on integers of one step; taken when an input's was not settled yet)
                     scales = {P.q(t)[0] for t in op.ins}
                     if len(scales) > 1 or (scales != {1.0} and op.anchor.op in ("Floor", "Ceil")):

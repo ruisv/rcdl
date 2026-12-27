@@ -244,6 +244,39 @@ def test_a_pool_behind_a_cancelled_transpose(tmp_path, op):
         assert np.abs(g.reshape(want.shape) - want).max() < 0.15 * np.abs(want).max()
 
 
+def _plus_constant(how):
+    """An activation's output behind a residual sum, cut or pooled, plus a constant map."""
+    r = np.random.default_rng(3)
+    w = [nh.from_array((r.standard_normal((o, i, 1, 1)) / np.sqrt(i)).astype(np.float32), k)
+         for k, o, i in (("k0", 64, 32), ("k1", 64, 64), ("k2", 16, 32 if how == "Split" else 64))]
+    w.append(nh.from_array(r.standard_normal((1, 1, 16, 16)).astype(np.float32), "m"))
+    n = [h.make_node("Conv", ["x", "k0"], ["a"]), h.make_node("Conv", ["a", "k1"], ["b"]), h.make_node("Add", ["a", "b"], ["c"]),
+         h.make_node("Sigmoid", ["c"], ["d"]),
+         h.make_node("Split", ["d"], ["e", "f"], axis=1) if how == "Split" else h.make_node("MaxPool", ["d"], ["e"], kernel_shape=[3, 3], pads=[1] * 4),
+         h.make_node("Add", ["e", "m"], ["g"]), h.make_node("Conv", ["g", "k2"], ["y"])]
+    m = forms._model(n, [h.make_tensor_value_info("x", T.FLOAT, [1, 32, 16, 16])], [h.make_tensor_value_info("y", T.FLOAT, [1, 16, 16, 16])], w)
+    return m, r.uniform(-1, 1, (1, 32, 16, 16)).astype(np.float32)
+
+
+@pytest.mark.parametrize("how", ["Split", "MaxPool"])
+def test_a_constant_is_added_to_values(tmp_path, how):
+    """The sum on the NPU was planned while the activation's output still had real values: it is the CPU's, not refused."""
+    m, x = _plus_constant(how)
+    save(m, str(tmp_path / "m.onnx"))
+    np.savez(tmp_path / "s.npz", in0=x)
+    with contextlib.redirect_stdout(io.StringIO()):
+        compiler.main([str(tmp_path / "m.onnx"), str(tmp_path / "m.rnpu"), "--sample", str(tmp_path / "s.npz")] + _args(x, tmp_path, "fp16"))
+
+
+@forms.board
+@pytest.mark.parametrize("how", ["Split", "MaxPool"])
+def test_a_constant_added_to_an_activation(tmp_path, how):
+    m, x = _plus_constant(how)
+    got, _ = forms._compile_run(m, tmp_path, [x], _args(x, tmp_path, "fp16"))
+    want = forms._ort(m, [x])[0]
+    assert np.abs(got[0].reshape(want.shape) - want).max() < 0.01 * np.abs(want).max()
+
+
 def test_a_difference_is_taken_in_one_unit(tmp_path):
     """A Split's part of a table's output minus a convolution of it: integers of the table's step, and real values."""
     m, x, _ = _graph(1622)
