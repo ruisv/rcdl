@@ -1,6 +1,8 @@
 """rcdl-cli without a model or an NPU: what it prints for --version and --help, and what it says about mistakes.
 Needs the built program (RCDL_CLI, or build/rcdl-cli)."""
 import os
+import re
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -13,7 +15,29 @@ pytestmark = pytest.mark.skipif(not CLI.is_file(), reason="rcdl-cli is not built
 
 def run(*args):
     r = subprocess.run([str(CLI), *map(str, args)], capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60)
-    return r.returncode, r.stdout, r.stderr
+    # On a non-Rockchip build host MPP prints this probe result before main().
+    # Keep all other diagnostics, including any warning about a Rockchip board.
+    err = r.stderr
+    if not Path("/dev/mpp_service").exists():
+        err = re.sub(r"^mpp\[\d+\]: mpp_platform: can not found match soc name: (?!.*rockchip,).*\n", "", err, count=1)
+    return r.returncode, r.stdout, err
+
+
+def test_build_uses_its_own_library():
+    """A previously installed librcdl may be too old to provide the CLI's symbols."""
+    library = CLI.parent / "librcdl.so"
+    if not library.is_file() or not shutil.which("ldd"):
+        pytest.skip("requires a shared library in the build directory and ldd")
+    env = os.environ.copy()
+    env.pop("LD_PRELOAD", None)
+    env.pop("LD_LIBRARY_PATH", None)
+    deps = subprocess.check_output(["ldd", str(CLI)], text=True, env=env)
+    for line in deps.splitlines():
+        if line.strip().startswith("librcdl.so "):
+            loaded = line.split("=>", 1)[1].rsplit(" (", 1)[0].strip()
+            assert Path(loaded).resolve() == library.resolve(), deps
+            return
+    pytest.fail(deps)
 
 
 def test_version_and_help():
