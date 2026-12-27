@@ -1,0 +1,39 @@
+// What the VPU's JPEG encoding unit can read. Internal.
+//
+// MPP does not refuse the other formats: it logs a line, codes the bytes as YUV420P and reports success.
+#pragma once
+
+#include <cstddef>
+
+#include "../core/soc.h"
+#include "rcdl/preproc/image.h"
+
+namespace rcdl::detail {
+
+/// The format a picture in `f` goes to the unit in: `f` itself where the unit reads it, else NV12.
+/// Of RCDL's eight formats the RK3588's unit (the RK356x has the same) reads NV12, YUV420P, RGBA8888
+/// and BGRA8888, and the RK3576's reads NV12, NV21, YUV420P and GRAY8.
+inline PixelFormat jpegUnitFormat(Soc soc, PixelFormat f) noexcept {
+  switch (f) {
+    case PixelFormat::RGB888:
+    case PixelFormat::BGR888:
+      return PixelFormat::NV12;
+    case PixelFormat::RGBA8888:
+    case PixelFormat::BGRA8888:
+      return soc == Soc::Rk3576 ? PixelFormat::NV12 : f;
+    case PixelFormat::NV21:
+    case PixelFormat::GRAY8:
+      return soc == Soc::Rk3576 ? f : PixelFormat::NV12;
+    default:
+      return f;
+  }
+}
+
+/// Whether the unit can read rows this far apart in `f`, a format it reads. The RK3588's counts in 8
+/// pixels, which are 32 bytes in RGBA: MPP rounds another stride, and every row is then shifted a bit more.
+inline bool jpegUnitStride(Soc soc, PixelFormat f, std::size_t row_bytes) noexcept {
+  const bool rgba = f == PixelFormat::RGBA8888 || f == PixelFormat::BGRA8888;
+  return !rgba || soc == Soc::Rk3576 || row_bytes % 32 == 0;
+}
+
+}  // namespace rcdl::detail

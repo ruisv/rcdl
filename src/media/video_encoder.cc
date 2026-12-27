@@ -10,9 +10,14 @@
 #include <string>
 #include <vector>
 
+#include "../core/rga_gate.h"
+#include "../core/soc.h"
+#include "../preproc/cpu_view.h"
+#include "jpeg_input.h"
 #include "mpp_common.h"
 #include "rcdl/core/status.h"
 #include "rcdl/media/video_codec.h"
+#include "rcdl/preproc/letterbox.h"
 
 namespace rcdl {
 
@@ -146,15 +151,17 @@ struct VideoEncoder::Impl {
   MppCtx ctx = nullptr;
   MppApi* mpi = nullptr;
   MppEncCfg enc_cfg = nullptr;
-  MppFrameFormat fmt = MPP_FMT_BUTT;
+  /// What the encoding unit is given: cfg.format, or for JPEG what jpegUnitFormat() makes of it.
+  PixelFormat unit_format = PixelFormat::Unknown;
+  MppFrameFormat fmt = MPP_FMT_BUTT;  ///< the same for MPP
 
   /// Buffer type that worked for importing a caller's dma-buf fd. Probed once:
   /// the first import walks the candidate list, the rest go straight to the hit.
   MppBufferType import_type = MPP_BUFFER_TYPE_DMA_HEAP;
   bool import_type_known = false;
 
-  /// Staging pool for host-only sources (fd < 0). Created on first use, so a
-  /// pipeline that only ever feeds dma-bufs never allocates it.
+  /// Staging pool for host-only sources (fd < 0) and for pictures the unit cannot read as
+  /// they are. Created on first use, so a pipeline that needs neither never allocates it.
   MppBufferGroup host_group = nullptr;
 
   /// Layout currently programmed into `prep:`. Starts at the rule above and is
@@ -190,8 +197,9 @@ struct VideoEncoder::Impl {
 
   explicit Impl(const VideoEncConfig& c) : cfg(c) {
     const MppCodingType coding = mpp::codingType(cfg.codec);
-    fmt = mpp::frameFormat(cfg.format);
-    hor_stride = horStrideBytes(cfg.width, cfg.format);
+    unit_format = cfg.codec == VideoCodec::MJPEG ? detail::jpegUnitFormat(detail::soc(), cfg.format) : cfg.format;
+    fmt = mpp::frameFormat(unit_format);
+    hor_stride = horStrideBytes(cfg.width, unit_format);
     ver_stride = verStrideRows(cfg.height);
 
     RCDL_REQUIRE(mpp_check_support_format(MPP_CTX_ENC, coding) == MPP_OK,
@@ -221,7 +229,10 @@ struct VideoEncoder::Impl {
     // nothing can still be reading the staging pool when it is released.
     if (ctx) mpp_destroy(ctx);
     if (enc_cfg) mpp_enc_cfg_deinit(enc_cfg);
-    if (host_group) mpp_buffer_group_put(host_group);
+    if (host_group) {
+      const detail::RgaPause pause;  // (RGA may have written into it: see convertInto)
+      mpp_buffer_group_put(host_group);
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -538,6 +549,52 @@ struct VideoEncoder::Impl {
     mpp_buffer_sync_end(buf);
   }
 
+  /// Whether the unit can be given the picture as it is, as far as format and stride go.
+  bool unitReads(const ImageView& src) const noexcept {
+    return src.format == unit_format &&
+           (cfg.codec != VideoCodec::MJPEG || detail::jpegUnitStride(detail::soc(), unit_format, src.rowBytes()));
+  }
+
+  /// Convert a picture the JPEG unit cannot read into an encoder-owned buffer, by RGA or else by
+  /// the CPU. A JPEG file (JFIF) is full-range BT.601, so that is what RGB becomes.
+  void convertInto(MppBuffer buf, const ImageView& src) {
+    ImageView dst;
+    dst.data = mpp_buffer_get_ptr(buf);
+    dst.fd = mpp_buffer_get_fd(buf);
+    RCDL_REQUIRE(dst.data != nullptr, "VideoEncoder.feed: staging buffer has no CPU mapping");
+    const bool yuv = isPlanarYuv(unit_format);
+    dst.format = unit_format;
+    dst.width = yuv ? alignUp(src.width, 2) : src.width;
+    dst.height = yuv ? alignUp(src.height, 2) : src.height;
+    dst.wstride = hor_stride / std::max(bytesPerPixel(unit_format), 1);
+    dst.hstride = ver_stride;
+    dst.size = mpp_buffer_get_size(buf);
+    dst.yuv_range = YuvRange::kAsIs;
+    dst.yuv_matrix = YuvMatrix::kBt601;
+    const YuvColorSpace jfif{YuvRange::kAsIs, YuvMatrix::kBt601};
+    if (dst.width == src.width && dst.height == src.height) {
+      cvtColor(dst, src, PreprocBackend::Auto, jfif);
+      return;
+    }
+    // An odd edge (of a packed format: 4:2:0 has none) has no chroma of its own: the last column
+    // and row are there twice, and the file still states the size of the source.
+    const std::size_t bpp = static_cast<std::size_t>(bytesPerPixel(src.format));
+    const std::size_t row = static_cast<std::size_t>(dst.width) * bpp;
+    const std::size_t have = static_cast<std::size_t>(src.width) * bpp;
+    std::vector<std::uint8_t> even(row * static_cast<std::size_t>(dst.height));
+    {
+      const detail::CpuView from(src, /*write=*/false);
+      for (int y = 0; y < dst.height; ++y) {
+        const std::uint8_t* s =
+            from.view().bytePtr() + static_cast<std::size_t>(std::min(y, src.height - 1)) * src.rowBytes();
+        std::uint8_t* d = even.data() + static_cast<std::size_t>(y) * row;
+        std::memcpy(d, s, have);
+        if (row > have) std::memcpy(d + have, s + have - bpp, bpp);
+      }
+    }
+    cvtColor(dst, hostView(even.data(), dst.width, dst.height, src.format), PreprocBackend::Auto, jfif);
+  }
+
   bool feedFrame(const ImageView& src, std::uint64_t pts_us, int timeout_ms) {
     RCDL_REQUIRE(src.valid(), "VideoEncoder.feed: source image is empty");
     RCDL_REQUIRE(src.format == cfg.format, "VideoEncoder.feed: source format != encoder format");
@@ -548,7 +605,10 @@ struct VideoEncoder::Impl {
     mpp::check(mpp_frame_init(&frame.f), "mpp_frame_init");
     BufferGuard buf;
 
-    if (src.fd >= 0) {
+    if (!unitReads(src)) {
+      buf.b = stagingBuffer(mpp::frameBufferBytes(fmt, hor_stride, ver_stride));
+      convertInto(buf.b, src);
+    } else if (src.fd >= 0) {
       // Zero copy: the VPU reads the caller's buffer in place. Its layout wins,
       // so the encoder is re-programmed to match rather than the other way
       // round. No cache maintenance here — whoever produced the pixels (RGA, the

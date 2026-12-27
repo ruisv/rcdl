@@ -6,6 +6,10 @@ RCDL 的所有重要变更都记录在这里。格式遵循 [Keep a Changelog](h
 
 ## [Unreleased]
 
+### 修复
+
+- **JPEG 编码：硬件不认的输入格式得到错误的图像，没有报错**。RK3588 上是 `nv21`、`gray8`、`rgb888`、`bgr888`，RK3576 上是全部 RGB 格式；`JpegEncoder` 和编 MJPEG 的 `VideoEncoder` 都受影响。MPP 把这些数据当成 `yuv420p` 去编，并报告成功。现在 RCDL 先把它们转成 NV12（全范围 BT.601，JPEG 文件的规定），用 RGA，RGA 做不了的由 CPU 做。`nv12` 和 `yuv420p` 一直是对的。
+
 ## [0.13.1] - 2026-12-27
 
 ### 修复

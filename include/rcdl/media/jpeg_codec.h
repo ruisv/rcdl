@@ -25,8 +25,9 @@ namespace rcdl {
 struct JpegEncConfig {
   int width = 0;
   int height = 0;
-  /// Source format. NV12 is what the VPU decoder and RGA produce; the packed
-  /// RGB formats are converted by MPP on the way in.
+  /// Source format, any of RCDL's eight. NV12 is what the VPU decoder and RGA produce. A format
+  /// the chip's JPEG unit cannot read is converted to NV12 first, by RGA or else by the CPU:
+  /// RGB888 and BGR888 everywhere, NV21 and GRAY8 on an RK3588, RGBA8888 and BGRA8888 on an RK3576.
   PixelFormat format = PixelFormat::NV12;
   int quality = 80;
 };
@@ -44,8 +45,8 @@ class JpegEncoder {
 
   /// Encode one image into a complete JPEG file (JFIF, with headers).
   ///
-  /// A `src` carrying a dma-buf fd is read in place by the VPU; a host-only view
-  /// is copied into an encoder-owned buffer first. The returned bytes are always
+  /// A `src` carrying a dma-buf fd is read in place by the VPU, unless its format has to be
+  /// converted (JpegEncConfig::format); a host-only view is copied into an encoder-owned buffer first. The returned bytes are always
   /// the caller's own copy, taken before the codec buffer is returned.
   std::vector<std::uint8_t> encode(const ImageView& src);
 
