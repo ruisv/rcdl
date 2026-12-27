@@ -9,6 +9,9 @@ files the compiler makes now, and of files as it made them up to 0.13.0, which
 the runtime has to make right."""
 import contextlib
 import io
+import os
+import subprocess
+import sys
 
 import numpy as np
 import pytest
@@ -252,6 +255,44 @@ def test_a_difference_is_taken_in_one_unit(tmp_path):
     for n in model["nodes"]:
         if n["op"] == "NpuDpu" and n["ew_cfg"] & ~0xF0000 == 0x108002C0 and len(n["in"]) == 2:
             assert len({model["tensors"][t]["q"][0] for t in n["in"] + n["out"]}) == 1
+
+
+def _taken_back():
+    """Abs on the NPU gives one input of the Max a table's step: the Max, written for the NPU a round before, is the CPU's again."""
+    r = np.random.default_rng(2)
+    sizes = {"k0": (8, 8, 1, 1), "k1": (8, 8, 1, 1), "k2": (8, 8, 3, 3), "k3": (16, 8, 1, 1), "k4": (16, 8, 1, 1), "k5": (16, 16, 1, 1),
+             "m": (1, 1, 6, 18)}
+    w = [nh.from_array((r.standard_normal(s) * (0.5 if k == "m" else 1 / np.sqrt(np.prod(s[1:])))).astype(np.float32), k) for k, s in sizes.items()]
+    w.append(nh.from_array(np.array([1, 1, 2, 2], np.float32), "sc"))
+    half = dict(kernel_shape=[2, 2], strides=[2, 2])
+    up = dict(mode="nearest", nearest_mode="floor", coordinate_transformation_mode="asymmetric")
+    n = [h.make_node("Conv", ["x", "k0"], ["t0"]), h.make_node("Conv", ["t0", "k1"], ["t1"]), h.make_node("Add", ["t0", "t1"], ["t2"]),
+         h.make_node("Relu", ["t2"], ["t3"]), h.make_node("MaxPool", ["t3"], ["t4"], **half), h.make_node("Resize", ["t4", "", "sc"], ["t5"], **up),
+         h.make_node("Conv", ["t5", "k2"], ["t6"], pads=[1] * 4), h.make_node("Sub", ["t6", "t5"], ["t7"]),
+         h.make_node("MaxPool", ["t7"], ["t8"], **half), h.make_node("Resize", ["t8", "", "sc"], ["t9"], **up), h.make_node("Add", ["t9", "m"], ["t10"]),
+         h.make_node("Abs", ["t7"], ["t11"]), h.make_node("MaxPool", ["t11"], ["t12"], **half), h.make_node("Resize", ["t12", "", "sc"], ["t13"], **up),
+         h.make_node("Max", ["t10", "t13"], ["t14"]), h.make_node("Conv", ["t14", "k3"], ["t15"]), h.make_node("Conv", ["t11", "k4"], ["t16"]),
+         h.make_node("Add", ["t15", "t16"], ["t17"]), h.make_node("Conv", ["t17", "k5"], ["y"])]
+    m = forms._model(n, [h.make_tensor_value_info("x", T.FLOAT, [1, 8, 6, 18])], [h.make_tensor_value_info("y", T.FLOAT, [1, 16, 6, 18])], w)
+    return m, r.uniform(-1, 1, (1, 8, 6, 18)).astype(np.float32)
+
+
+def test_an_operator_taken_back_does_not_stall_the_compiler(tmp_path):
+    m, x = _taken_back()
+    save(m, str(tmp_path / "m.onnx"))
+    np.savez(tmp_path / "s.npz", in0=x)
+    code = "import sys; from rnpu import __main__ as c; c.main(sys.argv[1:])"
+    scripts = os.path.dirname(os.path.dirname(os.path.abspath(compiler.__file__)))
+    subprocess.run([sys.executable, "-c", code, str(tmp_path / "m.onnx"), str(tmp_path / "m.rnpu"), "--sample", str(tmp_path / "s.npz")] +
+                   _args(x, tmp_path, "fp16"), check=True, timeout=120, env=dict(os.environ, PYTHONPATH=scripts))
+
+
+@forms.board
+def test_an_operator_taken_back(tmp_path):
+    m, x = _taken_back()
+    got, _ = forms._compile_run(m, tmp_path, [x], _args(x, tmp_path, "fp16"))
+    want = forms._ort(m, [x])[0]
+    assert np.abs(got[0].reshape(want.shape) - want).max() < 0.01 * np.abs(want).max()
 
 
 @forms.board
