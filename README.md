@@ -66,6 +66,12 @@ Python 绑定、C++ 库、`librga` 和 `rockchip-mpp` 一起装好。跑 `.rnpu`
 的镜像自带在 `/usr/lib`；没有或太旧时的安装方法见 [`docs/INSTALL.zh.md`](docs/INSTALL.zh.md#librknnrt)）。已经有 conda 环境的话，把 `create -n rcdl` 换成 `install` 装进当前环境；
 只用 C++ 的话装 `librcdl`，其中带有不用 Python 就能跑大模型的 `rcdl-cli`。
 
+已有[下载好的 Qwen3.5 模型](docs/LLM.zh.md#快速上手)时，传入模型目录就能提问。把 `-p` 和问题换成 `-i` 可多轮对话，带视觉编码器的 0.8B 还可以用 [`--image` 看图](docs/LLM.zh.md#rcdl-cli不用-python)。
+
+```bash
+rcdl-cli -m qwen3.5-0.8b-w8 -p "为什么天空是蓝色的？"
+```
+
 板子上还没有 conda，就先装一次 [Miniforge](https://github.com/conda-forge/miniforge)：
 
 ```bash
