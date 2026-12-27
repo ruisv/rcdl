@@ -46,9 +46,9 @@ class JpegEncoder {
 
   /// Encode one image into a complete JPEG file (JFIF, with headers).
   ///
-  /// A `src` carrying a dma-buf fd is read in place by the VPU, unless its format has to be
-  /// converted (JpegEncConfig::format); a host-only view is copied into an encoder-owned buffer first. The returned bytes are always
-  /// the caller's own copy, taken before the codec buffer is returned.
+  /// The VPU reads dma-buf input in place when it accepts both the format
+  /// and row stride. Otherwise, as for host-only input, the encoder stages
+  /// the image in its own buffer. The caller owns the returned bytes.
   std::vector<std::uint8_t> encode(const ImageView& src);
 
   /// Encode and write it to `path`. Throws rcdl::Error if the file cannot be

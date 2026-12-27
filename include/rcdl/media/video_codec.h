@@ -239,11 +239,10 @@ struct VideoEncConfig {
 /// controller may buffer a frame and emit nothing, so "one frame in, one packet
 /// out" is not a contract any encoder keeps.
 ///
-/// Input frames are taken by `ImageView`. When the view carries a dma-buf fd
-/// (a decoded VideoFrame, an RGA destination, an `rcdl::Image`) the encoder
-/// wraps that buffer and reads it in place — no copy. A host-only view is
-/// copied into an encoder-owned buffer, which is the cost of not having a
-/// dma-buf; the examples take the zero-copy path.
+/// An input ImageView with a dma-buf fd (a decoded VideoFrame, an RGA
+/// destination or an Image) is read in place when the encoder accepts its
+/// layout. MJPEG uses an encoder-owned buffer when the JPEG unit needs a
+/// different format or row stride. Host-only input always uses that buffer.
 ///
 /// The elementary stream is the concatenation of the packets in order.
 /// `extraData()` returns the SPS/PPS (H.264) or VPS/SPS/PPS (H.265) header for
