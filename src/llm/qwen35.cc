@@ -3068,6 +3068,46 @@ struct Model::Impl {
       });
       P.mid->syncToDevice(0, size_t(P.M) * I * ieb());
       tm.io_ms += msSince(c1);
+    } else if (L.gate_up.w4 && L.down.w4) {
+      // w4 fused row path: unpack gate_up's int16 block sums, SwiGLU, rotateDown and pack down's
+      // int4 input row by row in L1/L2 cache, avoiding DRAM round trips through gu and mid.
+      const auto c1 = Clock::now();
+      const size_t W = 2 * size_t(P.M), N = size_t(L.gate_up.N), ng = size_t(I) / 8;
+      const int nb = L.gate_up.nb;
+      P.out16->syncFromDevice(0, size_t(nb) * N * W * 2);
+      const int16_t* base = P.out16->as<const int16_t>();
+      forRows(P.M, [&](int t0, int t1, int w) {
+        for (int t = t0; t < t1; ++t) {
+          if (t < rows) {
+            float* o = &mid[size_t(t) * I];
+            const float32x4_t sv = vdupq_n_f32(P.xs[size_t(t)]);
+            for (size_t g = 0; g < ng; ++g) {
+              const size_t ig = (g * W + 2 * size_t(t)) * 8;
+              const size_t iu = ((g + ng) * W + 2 * size_t(t)) * 8;
+              int32x4_t g0 = vdupq_n_s32(0), g1 = g0, u0 = g0, u1 = g0;
+              for (int bl = 0; bl < nb; ++bl) {
+                const int16_t* ob = base + size_t(bl) * N * W;
+                const int16x8_t gh = vld1q_s16(ob + ig), gl = vld1q_s16(ob + ig + 8);
+                g0 = vmlal_n_s16(vaddw_s16(g0, vget_low_s16(gl)), vget_low_s16(gh), 16);
+                g1 = vmlal_n_s16(vaddw_s16(g1, vget_high_s16(gl)), vget_high_s16(gh), 16);
+                const int16x8_t uh = vld1q_s16(ob + iu), ul = vld1q_s16(ob + iu + 8);
+                u0 = vmlal_n_s16(vaddw_s16(u0, vget_low_s16(ul)), vget_low_s16(uh), 16);
+                u1 = vmlal_n_s16(vaddw_s16(u1, vget_high_s16(ul)), vget_high_s16(uh), 16);
+              }
+              const float32x4_t gv0 = vmulq_f32(vmulq_f32(vcvtq_f32_s32(g0), sv), vld1q_f32(L.gate_up.ws + g * 8));
+              const float32x4_t gv1 = vmulq_f32(vmulq_f32(vcvtq_f32_s32(g1), sv), vld1q_f32(L.gate_up.ws + g * 8 + 4));
+              const float32x4_t uv0 = vmulq_f32(vmulq_f32(vcvtq_f32_s32(u0), sv), vld1q_f32(L.gate_up.ws + I + g * 8));
+              const float32x4_t uv1 = vmulq_f32(vmulq_f32(vcvtq_f32_s32(u1), sv), vld1q_f32(L.gate_up.ws + I + g * 8 + 4));
+              vst1q_f32(o + g * 8, vmulq_f32(vsiluq(gv0), uv0));
+              vst1q_f32(o + g * 8 + 4, vmulq_f32(vsiluq(gv1), uv1));
+            }
+            if (rotated) rotateDown(o, tmp_down.data() + size_t(w) * I);
+          }
+          toNpu4(mid.data(), I, rows, P.M, I, P.mid4->as<uint8_t>(), nullptr, P.xs.data(), t, t + 1);
+        }
+      });
+      P.mid4->syncToDevice(0, size_t(I) * P.M);
+      tm.io_ms += msSince(c1);
     } else {
       getOut(P, L.gate_up, *P.gu, rows, gu.data(), 2 * I, nullptr);
       forRows(rows, [&](int t0, int t1, int w) {
