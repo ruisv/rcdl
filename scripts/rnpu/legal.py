@@ -1355,7 +1355,7 @@ def legalize(g, plan, rounds=4, log=None, mode=None):
         # replacement is whole.
         while todo:
             t, after, gone = attempt(todo)
-            if not gone:
+            if gone.isdisjoint(todo):  # (all whole, or only what an earlier round wrote is not: below)
                 break
             refused |= gone
             todo = [y for y in todo if y not in gone]
@@ -1363,7 +1363,7 @@ def legalize(g, plan, rounds=4, log=None, mode=None):
             return g
         # ... and none may take from the NPU what was on it: where the
         # whole set does, the ones that do it, one at a time.
-        if made & {o for n in t.nodes for o in n.outputs} - after:
+        if gone or made & {o for n in t.nodes for o in n.outputs} - after:
             kept, base = [], made
             for y in todo:
                 t1, after1, gone1 = attempt(kept + [y])
