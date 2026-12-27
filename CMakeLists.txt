@@ -343,13 +343,17 @@ set_target_properties(rcdl PROPERTIES
   POSITION_INDEPENDENT_CODE ON
   BUILD_WITH_INSTALL_RPATH ON INSTALL_RPATH "${RCDL_RPATH}")
 
+# In the build tree, prefer the library next to the program. The dependency
+# prefix can already contain a different version of librcdl.
+set(_rcdl_build_rpath "$ORIGIN" ${RCDL_RPATH})
+
 # --- rcdl-cli: a converted language model from the shell, without Python -------
 if(RCDL_BUILD_CLI)
   add_executable(rcdl-cli src/cli/rcdl_cli.cc)
   target_link_libraries(rcdl-cli PRIVATE rcdl::rcdl)
   target_compile_options(rcdl-cli PRIVATE -Wall -Wextra)
   set_target_properties(rcdl-cli PROPERTIES
-    BUILD_RPATH "${RCDL_RPATH}" INSTALL_RPATH "$ORIGIN/../${CMAKE_INSTALL_LIBDIR};${RCDL_RPATH}")
+    BUILD_RPATH "${_rcdl_build_rpath}" INSTALL_RPATH "$ORIGIN/../${CMAKE_INSTALL_LIBDIR};${RCDL_RPATH}")
 endif()
 
 # --- examples ----------------------------------------------------------------
@@ -358,14 +362,14 @@ if(RCDL_BUILD_EXAMPLES)
     add_executable(${name} examples/${name}.cc)
     target_link_libraries(${name} PRIVATE rcdl::rcdl)
     set_target_properties(${name} PROPERTIES
-      BUILD_RPATH "${RCDL_RPATH}" INSTALL_RPATH "${RCDL_RPATH}")
+      BUILD_RPATH "${_rcdl_build_rpath}" INSTALL_RPATH "${RCDL_RPATH}")
   endfunction()
   # On a vendor kernel RGA is librga, not V4L2: the RGA -> NPU probe gets that
   # path (and dma-heap frames the NPU imports) in builds with RGA.
   if(RCDL_HAVE_RGA)
     target_link_libraries(npu_rga_probe PRIVATE rcdl::rcdl)
     set_target_properties(npu_rga_probe PROPERTIES
-      BUILD_RPATH "${RCDL_RPATH}" INSTALL_RPATH "${RCDL_RPATH}")
+      BUILD_RPATH "${_rcdl_build_rpath}" INSTALL_RPATH "${RCDL_RPATH}")
   endif()
   rcdl_example(model_info)
   rcdl_example(llm_run)  # a converted language model: perplexity, greedy tokens, timing
