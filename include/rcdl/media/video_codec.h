@@ -89,8 +89,8 @@ struct VideoDecConfig {
   /// one or two when the stream says how many, else up to the size of its reference buffer.
   std::optional<bool> fast_first_frame;
   /// Decode in software (FFmpeg's libavcodec, on the CPU) what the VPU cannot: monochrome AV1; on
-  /// the RK3588 VP9 below 64 pixels in width or height, AV1 up to 64, and VP8 above 1920 wide or
-  /// 8160 blocks of 16x16; on the RK3576 all VP8. Chosen at the first key picture, with one line on
+  /// the RK3588 VP9 below 64 pixels in width or up to 64 in height, AV1 up to 64 in either, and VP8
+  /// above 1920 wide or 8160 blocks of 16x16; on the RK3576 all VP8. Chosen at the first key picture, with one line on
   /// stderr; the frames are the same kind (NV12, or the VPU's packed 10 bit) in dma-bufs. Off, or
   /// in a build without FFmpeg or without a decoder for it, such a stream is an error.
   bool software_fallback = true;

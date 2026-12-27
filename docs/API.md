@@ -278,7 +278,7 @@ the setting. The detection pipeline sets it by itself.
 | H.264 and H.265, 4:2:0 with 8 or 10 bits | VPU | VPU |
 | MJPEG | VPU | VPU |
 | VP8 | VPU; **software** above 1920 wide or 8160 blocks of 16x16 | **software** |
-| VP9, 4:2:0 with 8 or 10 bits | VPU; **software** below 64 pixels in width or height | VPU |
+| VP9, 4:2:0 with 8 or 10 bits | VPU; **software** below 64 pixels in width, or up to 64 in height | VPU |
 | AV1, 4:2:0 with 8 or 10 bits | VPU; **software** up to 64 pixels in width or height | VPU |
 | AV1, monochrome with 8 or 10 bits | **software** | **software** |
 | VP9 and AV1 in 4:2:2, 4:4:0, 4:4:4 or with 12 bits | refused by `feed()` | refused by `feed()` |

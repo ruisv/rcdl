@@ -343,7 +343,9 @@ inline SoftwareCase softwareCase(VideoCodec codec, Soc chip, const std::uint8_t*
     c.width = v.width;
     c.height = v.height;
     name = "VP9";
+    // (With 57 to 64 rows it predicts wrongly from other pictures too, depending on what it decoded before.)
     if (below(64)) c.reason = "the VPU needs at least 64x64";
+    else if (chip != Soc::Rk3576 && v.height <= 64) c.reason = "the VPU needs more than 64 rows";
   } else if (codec == VideoCodec::AV1) {
     std::size_t n = 0;
     const std::uint8_t* header = av1SequenceHeader(p, size, &n);
