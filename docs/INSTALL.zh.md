@@ -146,7 +146,7 @@ conda config --env --add channels https://mirrors.ruis.ai/conda
 请写明想要的版本：
 
 ```bash
-conda install -c https://mirrors.ruis.ai/conda -c conda-forge "rcdl>=0.13.1"     # 只用 C++：librcdl>=0.13.1
+conda install -c https://mirrors.ruis.ai/conda -c conda-forge "rcdl>=0.14.0"     # 只用 C++：librcdl>=0.14.0
 python -c "import rcdl; print(rcdl.__version__)"
 ```
 
@@ -156,7 +156,7 @@ python -c "import rcdl; print(rcdl.__version__)"
 `package ffmpeg-rcdl-0.12.1-... requires librcdl ...`，什么也不改。这时把两个包都写上：
 
 ```bash
-conda install -c https://mirrors.ruis.ai/conda -c conda-forge "rcdl>=0.13.1" "ffmpeg-rcdl>=0.13.1"
+conda install -c https://mirrors.ruis.ai/conda -c conda-forge "rcdl>=0.14.0" "ffmpeg-rcdl>=0.14.0"
 ```
 
 C++ 程序在升级后要不要重新编译，看 [CHANGELOG](../CHANGELOG.md)。

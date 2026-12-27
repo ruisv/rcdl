@@ -73,6 +73,13 @@ driver. Rockchip's `.rknn` models also need its NPU runtime, `librknnrt.so`
 [`docs/INSTALL.md`](docs/INSTALL.md#librknnrt) says how to get it otherwise). To add RCDL to an environment you already
 have, replace `create -n rcdl` with `install`. For C++ only, install `librcdl`; it brings `rcdl-cli`, which runs language models without Python.
 
+Once you have [downloaded Qwen3.5](docs/LLM.md#quick-start), pass the model directory to ask a question.
+Replace `-p` and the question with `-i` for an interactive session. The 0.8B download includes a vision encoder for [questions about images](docs/LLM.md#rcdl-cli-without-python).
+
+```bash
+rcdl-cli -m qwen3.5-0.8b-w8 -p "Why is the sky blue?"
+```
+
 No conda on the board yet? Install [Miniforge](https://github.com/conda-forge/miniforge) once:
 
 ```bash

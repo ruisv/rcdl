@@ -1,5 +1,12 @@
 # Models
 
+For language models, [download the converted model directory](LLM.md#quick-start) and pass it to
+[`rcdl-cli -m`](LLM.md#rcdl-cli-without-python) or `rcdl.llm.load()`. Keep the tokenizer, model manifest,
+weights and any vision files together. The Qwen3.5-0.8B W8 download includes a vision encoder.
+The Qwen3.5-2B W8 download is text only.
+
+## RKNN models
+
 RCDL consumes finished `.rknn` files. The verified builds whose licences allow
 it are published on Hugging Face, ready to load. The list, the download
 commands, and the reason each other model is not published are in

@@ -12,7 +12,7 @@ also runs LiquidAI's LFM3-1.7B, LFM3-VL-2B and the decision model d1-2B, under t
 ([see below](#liquidais-lfm3-models-and-d1)), and PaddleOCR-VL-1.8, which reads documents
 ([document recognition](#document-recognition-paddleocr-vl)).
 
-- [Quick start](#quick-start)
+- [Quick start](#quick-start) · [Chat without Python](#rcdl-cli-without-python)
 - [Which model](#which-model)
 - [Python](#python): [a conversation](#a-conversation), [streaming](#streaming),
   [sampling](#sampling), [thinking](#thinking), [tools](#tools), [images](#images),
