@@ -212,7 +212,8 @@ struct VideoEncConfig {
   int width = 0;
   int height = 0;
   /// Input format. NV12 is what the VPU decoder emits and what RGA converts
-  /// into cheapest; the packed RGB formats are accepted and converted by MPP.
+  /// into cheapest; the packed RGB formats are accepted and converted by the VPU.
+  /// For MJPEG see JpegEncConfig::format.
   PixelFormat format = PixelFormat::NV12;
   int fps = 30;
   int bitrate_kbps = 4000;

@@ -20,6 +20,7 @@ RCDL 的所有重要变更都记录在这里。格式遵循 [Keep a Changelog](h
 - **Android 10+ SELinux 下识别 SoC**。devicetree 的 `compatible` 节点不可读时，改从 `ro.board.platform` / `ro.soc.model` / `ro.product.board` 判断芯片。来自 [#12](https://github.com/ruisv/rcdl/pull/12) 的贡献；**我们没有在 Android 上测试过 RCDL**，只在 Linux 上检查了它能识别的芯片名。
 - **Python 读大模型的分词器时，漏掉了只写在 `tokenizer_config.json` 里的 token**。Qwen3.5 有 7 个这样的 token，都是语音用的（如 `<|audio_start|>`），文本里直接写出它们时会被拆成几段；普通文本不受影响。现在与 Hugging Face transformers 和 C++ 分词器一致。
 - **没有权限打开 NPU 时，报错会说明原因**。自研 NPU 运行时原来说找不到设备，现在给出是哪个设备，以及要把用户加进哪些组。
+- **JPEG 编码：硬件不认的输入格式得到错误的图像，没有报错**。RK3588 上是 `nv21`、`gray8`、`rgb888`、`bgr888`，RK3576 上是全部 RGB 格式；`JpegEncoder` 和编 MJPEG 的 `VideoEncoder` 都受影响。MPP 把这些数据当成 `yuv420p` 去编，并报告成功。现在 RCDL 先把它们转成 NV12（全范围 BT.601，JPEG 文件的规定），用 RGA，RGA 做不了的由 CPU 做。`nv12` 和 `yuv420p` 一直是对的。
 
 ## [0.13.1] - 2026-12-27
 

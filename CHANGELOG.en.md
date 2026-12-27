@@ -22,6 +22,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **SoC detection on Android 10+ with SELinux.** When the device-tree `compatible` node cannot be read, the chip is taken from `ro.board.platform` / `ro.soc.model` / `ro.product.board`. Contributed with [#12](https://github.com/ruisv/rcdl/pull/12); **RCDL on Android is untested by us**: we only checked the chip names it recognizes, on Linux.
 - **Python left out tokens of a language model that only `tokenizer_config.json` lists.** Qwen3.5 has seven, all for speech (such as `<|audio_start|>`): written out in a text they were split into pieces. Ordinary text is not affected. Python now reads what Hugging Face's transformers and the C++ tokenizer read.
 - **Without permission to open the NPU, the error says so.** RCDL's own NPU runtime said it found no device; it now names the device and the groups the user has to be in.
+- **JPEG encoding: input in a format the hardware cannot read gave a wrong picture, without an error.** On an RK3588 these are `nv21`, `gray8`, `rgb888` and `bgr888`, on an RK3576 all RGB formats, in `JpegEncoder` and in a `VideoEncoder` that makes MJPEG. MPP coded the bytes as if they were `yuv420p` and reported success. RCDL now converts them to NV12 first (full-range BT.601, as JPEG files have it), with RGA, or with the CPU where RGA cannot. `nv12` and `yuv420p` were always right.
 
 ## [0.13.1] - 2026-12-27
 
