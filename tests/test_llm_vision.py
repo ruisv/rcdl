@@ -141,7 +141,16 @@ def test_the_cpp_encoder_is_fed_what_python_feeds_it(tmp_path):
         assert got.size == sum(a.size for a in want)
         for name, a in zip(("patches", "pos", "cos", "sin", "mask", "positions"), want):
             x, got = got[:a.size], got[a.size:]
-            if name in ("cos", "sin"):  # (the C library's and NumPy's may differ in the last place)
+            if name in ("cos", "sin"):
+                # The first frequency is 1. Check its first four rows against vector float32
+                # NumPy on AArch64: even one bit matters before q and k are rounded to fp16.
+                # Other NumPy builds may use a different math library.
+                if (h, w) == (1080, 810):
+                    ref = {"cos": [0x3F800000, 0x3F0A5140, 0xBED51132, 0xBF7D7026],
+                           "sin": [0, 0x3F576AA5, 0x3F68C7B7, 0x3E1081C3]}
+                    stride = 2 * (W // vision.PATCH)
+                    first = x.reshape(v.capacity, -1)[[0, 2, stride, stride + 2], 0]
+                    np.testing.assert_array_equal(first.view(np.uint32), ref[name])
                 np.testing.assert_allclose(x, a, rtol=0, atol=1.2e-7, err_msg=f"{h} x {w} {name}")
             else:
                 np.testing.assert_array_equal(x, a, err_msg=f"{h} x {w} {name}")

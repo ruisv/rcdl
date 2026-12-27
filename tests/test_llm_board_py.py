@@ -62,6 +62,37 @@ def _expected(llm):
     return _OWN["greedy"]
 
 
+def test_cli_and_python_describe_the_same_pixels(tmp_path):
+    """The same Qwen3.5 prompt and image through both vision encoders and 96 greedy tokens."""
+    import pathlib
+    import subprocess
+
+    root = pathlib.Path(__file__).resolve().parents[1]
+    cli = pathlib.Path(os.environ.get("RCDL_CLI", root / "build" / "rcdl-cli"))
+    meta = pathlib.Path(MODEL) / "model.json"
+    if not cli.is_file() or not meta.is_file():
+        pytest.skip("requires rcdl-cli and a converted model")
+    model = json.loads(meta.read_text())
+    if model.get("arch") != "qwen35_hybrid" or not model.get("vision"):
+        pytest.skip("requires Qwen3.5 with a vision encoder")
+    Image = pytest.importorskip("PIL.Image")
+    pytest.importorskip("tokenizers")
+    llm = pytest.importorskip("rcdl.llm")
+    # Decode the JPEG once. PPM gives both paths the same RGB without requiring zlib.
+    pic = tmp_path / "bus.ppm"
+    with Image.open(root / "data" / "images" / "bus.jpg") as image:
+        image.convert("RGB").save(pic)
+    text = "Describe this image."
+    r = subprocess.run([str(cli), "-m", MODEL, "-p", text, "--image", str(pic), "-n", "96", "-c", "4096",
+                        "--no-spec", "--no-stats"], capture_output=True, text=True, timeout=180)
+    assert r.returncode == 0, r.stderr
+    m = llm.load(MODEL, max_context=4096, speculative=False)
+    parts = [{"type": "image", "image": str(pic)}, {"type": "text", "text": text}]
+    ids = m.chat_ids([{"role": "user", "content": parts}])
+    reply = m.decode(list(m.generate_ids(ids, max_new_tokens=96)), skip_special_tokens=True)
+    assert reply.strip() and r.stdout.strip() == reply.strip()
+
+
 def test_the_chat_prompt_tokenizes_as_the_reference(llm):
     pytest.importorskip("tokenizers")
     text = llm.chat_prompt([{"role": "user", "content": PROMPT}])

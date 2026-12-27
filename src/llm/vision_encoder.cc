@@ -127,6 +127,29 @@ std::vector<std::pair<std::string, Npy>> readNpz(const std::string& path) {
   return out;
 }
 
+/// Python's vision tower applies these tables to float32 queries and keys on the CPU,
+/// before any rounding to fp16. A last-bit difference can change the next token. Use the
+/// float32 coefficients of NumPy's vector sin/cos on AArch64 (see NOTICE).
+std::pair<float, float> rotaryCosSin(float angle) {
+  // Cody-Waite reduction to the quarter-turn nearest the angle. Vision angles are small.
+  if (!(std::abs(angle) <= 71476.0625f)) return {std::cos(angle), std::sin(angle)};
+  const float turn = float(std::nearbyint(double(angle) * 0x1.45f306p-1));
+  float x = std::fma(-turn, 0x1.921fb0p+0f, angle);
+  x = std::fma(-turn, 0x1.5110b4p-22f, x);
+  x = std::fma(-turn, 0x1.846988p-48f, x);
+  const float t = x * x;
+  const float c4 = std::fma(t, std::fma(t, 0x1.98e616p-16f, -0x1.6c06dcp-10f), 0x1.55553cp-5f);
+  const float c = std::fma(t, std::fma(t, c4, -0.5f), 1.0f);
+  const float s5 = std::fma(t, std::fma(t, 0x1.7d3bbcp-19f, -0x1.a06bbap-13f), 0x1.11119ap-7f);
+  const float s = std::fma(x, t * std::fma(t, s5, -0x1.555556p-3f), x);
+  switch (static_cast<int>(turn) & 3) {
+    case 0: return {c, s};
+    case 1: return {-s, c};
+    case 2: return {-c, -s};
+    default: return {s, -c};
+  }
+}
+
 int pyRound(double x) { return int(std::nearbyint(x)); }  // Python round(): ties to even
 
 }  // namespace
@@ -400,7 +423,8 @@ std::vector<float> VisionEncoder::embed(const std::uint8_t* rgb, int h, int w) c
           for (int j = 0; j < inv_n; ++j) {
             const float a = float(r) * d.inv_freq[size_t(j)];
             const float b = float(c) * d.inv_freq[size_t(j)];
-            const float ca = std::cos(a), sa = std::sin(a), cb = std::cos(b), sb = std::sin(b);
+            const auto [ca, sa] = rotaryCosSin(a);
+            const auto [cb, sb] = rotaryCosSin(b);
             cs[j] = ca;
             cs[inv_n + j] = cb;
             cs[2 * inv_n + j] = ca;
