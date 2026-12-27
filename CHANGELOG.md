@@ -6,6 +6,8 @@ RCDL 的所有重要变更都记录在这里。格式遵循 [Keep a Changelog](h
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-28
+
 ### 新增
 - **不依赖 Python 的 `rcdl-cli`，以及 C++ 分词器与对话模板**。`rcdl::llm::Tokenizer`（`include/rcdl/llm/tokenizer.h`）读 Hugging Face `tokenizer.json`：ByteLevel BPE、Metaspace 与 byte-fallback BPE、NFC 归一化（Unicode 16 表）、added tokens，覆盖 RCDL 转换的各模型族；`rcdl::llm::ChatFormat`（`include/rcdl/llm/chat_format.h`）按 `model.json` 指定的 dialect（qwen3.5、qwen3、qwen2.5、qwen3-instruct、lfm3、paddleocr_vl、minicpm、nanbeige、spark）渲染对话，支持思考模式与工具调用，与 `_chatfmt.py` 逐字节一致。`rcdl-cli` 随 C++ 包 `librcdl` 安装，支持单轮、交互式多轮、纯补全、流式输出、采样参数、投机解码，以及不加载模型的 `--show-prompt` / `--tokenize`。见 `docs/LLM.md`。
 - **`rcdl-cli --image` 与 C++ `VisionEncoder`**。`rcdl::llm::VisionEncoder`（`include/rcdl/llm/vision.h`）按模型处理器的方式准备图像（smart_resize、与 Pillow 一致的 bicubic 缩放、补丁、位置表与旋转位置表），通过 NPU 运行模型目录里的 `.rnpu` 视觉编码器，返回 `Model::feedMixed` 所需的行；实现 Qwen3.5 与 StartLux-Decision 的视觉塔。`--image` 可传一张或多张图：JPEG 用 VPU 解码（MPP 构建），PNG 需要构建时有 zlib，PPM 始终可读。视觉编码器导出支持 2,048 patch（Qwen3.5-2B 与 StartLux-Decision 0.8B / 2B / 4B，最多 524,288 像素），导出时只读取视觉塔的权重。

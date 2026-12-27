@@ -8,6 +8,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-28
+
 ### Added
 - **A `rcdl-cli` command line tool without Python, with C++ tokenizers and chat templates.** `rcdl::llm::Tokenizer` (`include/rcdl/llm/tokenizer.h`) reads a Hugging Face `tokenizer.json` — ByteLevel BPE, Metaspace and byte-fallback BPE, NFC normalization (Unicode 16 tables), added tokens — for the model families RCDL converts; `rcdl::llm::ChatFormat` (`include/rcdl/llm/chat_format.h`) renders conversations in the dialect `model.json` names (qwen3.5, qwen3, qwen2.5, qwen3-instruct, lfm3, paddleocr_vl, minicpm, nanbeige, spark), with thinking and tools, byte for byte what `_chatfmt.py` renders. `rcdl-cli`, installed with the C++ package `librcdl`, does single turns, interactive multi-turn chat, raw completion, streaming output, sampling, speculative decoding, and `--show-prompt` / `--tokenize` without loading the model. See `docs/LLM.md`.
 - **Images in `rcdl-cli` and a C++ `VisionEncoder`.** `rcdl::llm::VisionEncoder` (`include/rcdl/llm/vision.h`) prepares an image the way the model's processor does (smart_resize, Pillow's bicubic resize, patches, position and rotary tables) and runs the model directory's `.rnpu` vision encoder through the NPU, returning the rows `Model::feedMixed` takes; it implements Qwen3.5's and StartLux-Decision's vision towers. `--image` takes one or more images: JPEG decoded on the VPU (in an MPP build), PNG (in a build with zlib) or PPM. The vision export supports 2,048-patch encoders (Qwen3.5-2B and StartLux-Decision 0.8B / 2B / 4B, at most 524,288 pixels) and reads only the tower's weights.
