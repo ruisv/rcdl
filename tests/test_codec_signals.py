@@ -275,3 +275,38 @@ def test_after_a_lost_picture_comes_a_key_picture(codec, tmp_path):
     assert p.returncode == 0, p.stderr[-2000:]
     # (the refresh that is due anyway comes much later: a second K is the answer to the loss)
     assert p.stdout.split()[-1] == "Kpppp-Kppppppp"
+
+
+FLUSH = """
+import sys, numpy as np, rcdl
+e = rcdl.VideoEncoder(640, 480, codec=sys.argv[1])
+for i in range(7):
+    assert e.feed(np.full((720, 640), 16 + i, np.uint8), 640, 480, "nv12", i * 1000)
+n = 0
+while e.flush():
+    n += 1
+print(n)
+"""
+
+
+@pytest.mark.parametrize("codec", CODECS)
+@pytest.mark.parametrize("lost", [0, 3, 6])
+def test_flush_goes_on_behind_a_picture_without_data(codec, lost, stand_in):  # noqa: F811
+    p = stand_in(FLUSH, codec, STAND_IN_LOSE=str(lost))
+    assert p.returncode == 0, p.stderr[-2000:]
+    assert p.stdout.split()[-1] == "6"
+
+
+@needs_vpu
+@pytest.mark.parametrize("codec", CODECS)
+def test_flush_goes_on_behind_a_lost_picture(codec, tmp_path):
+    cc = shutil.which("cc") or shutil.which("gcc")
+    if cc is None:
+        pytest.skip("needs a C compiler")
+    src, so = tmp_path / "lossy.c", tmp_path / "lossy.so"
+    src.write_text(SHIM)
+    subprocess.run([cc, "-shared", "-fPIC", "-w", "-DAT=3", "-DGET=5", "-o", str(so), str(src), "-ldl"], check=True)
+    env = dict(os.environ, LD_PRELOAD=" ".join(filter(None, [str(so), os.environ.get("LD_PRELOAD", "").replace(":", " ")])))
+    p = subprocess.run([sys.executable, "-c", FLUSH, codec], capture_output=True, text=True, env=env, timeout=120)
+    assert p.returncode == 0, p.stderr[-2000:]
+    assert p.stdout.split()[-1] == "6"

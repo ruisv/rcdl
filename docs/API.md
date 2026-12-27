@@ -327,6 +327,13 @@ before its first key picture, are no damage and are not counted. An intact
 stream can give a count when it uses something the chip cannot decode, or has
 single fields without their partner.
 
+A picture that the encoder could not encode has no packet: `receive()` returns
+`None`, without an exception, and the next picture is a key picture. The one
+known case is H.264 at 2 Mbit/s and more with pictures of nothing but random
+bytes, at full contrast in luma and chroma; the pictures after them are complete.
+So do not count packets to find the frame of one: where every packet needs its
+frame's time, feed and receive in turns.
+
 `VideoEncoder`'s `studio_range` and `matrix` say what its input's YUV is, and
 are written into the stream (the VUI), so the encoded video reads back as it
 was: for a camera's frames, `studio_range={"studio": True, "full": False}.get(frame.yuv_range)`,

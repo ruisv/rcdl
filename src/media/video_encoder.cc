@@ -823,7 +823,12 @@ std::vector<std::uint8_t> VideoEncoder::encode(const ImageView& frame, std::uint
 
 bool VideoEncoder::flush(std::vector<std::uint8_t>& out) {
   impl_->feedEos(0);
-  return impl_->recv(out, kFlushWaitMs);
+  for (;;) {
+    const std::uint64_t before = impl_->drained.load();
+    if (impl_->recv(out, kFlushWaitMs)) return true;
+    // (a picture that failed is not the end: there may be more behind it)
+    if (impl_->eos_received || impl_->drained.load() == before) return false;
+  }
 }
 
 void VideoEncoder::feedEndOfStream() { impl_->feedEos(kEosWaitMs); }

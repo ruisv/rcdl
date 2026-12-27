@@ -266,12 +266,16 @@ class VideoEncoder {
   /// reused, except when nobody drains: with 8 packets waiting, one more frame is taken and
   /// is read only after a packet was received.
   bool feed(const ImageView& frame, std::uint64_t pts_us = 0, int timeout_ms = 20);
-  /// Drain one compressed packet. `timeout_ms == 0` is non-blocking.
+  /// Drain one compressed packet. `timeout_ms == 0` is non-blocking. False: nothing yet, or a
+  /// picture that could not be encoded. That one has no packet, there is no exception, and the
+  /// next picture is a key picture. So do not count packets to find the frame of one: feed and
+  /// receive in turns (encode()) where every packet needs its frame's time. Known case: H.264 at
+  /// 2 Mbit/s and more, pictures of nothing but random bytes at full contrast in luma and chroma.
   bool receive(std::vector<std::uint8_t>& out, int timeout_ms = 0);
   /// Feed one frame and wait briefly for a packet. May return empty; the tail
   /// still needs flush().
   std::vector<std::uint8_t> encode(const ImageView& frame, std::uint64_t pts_us = 0);
-  /// End of stream, then drain — call until it returns false.
+  /// End of stream, then drain — call until it returns false. Pictures that failed are left out.
   bool flush(std::vector<std::uint8_t>& out);
   void feedEndOfStream();
 
