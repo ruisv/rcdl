@@ -595,3 +595,110 @@ def test_the_converter_writes_no_new_keys_for_models_it_already_converted(tmp_pa
     m = cv.convert(str(src), str(dst), "fp16")
     assert "qk_norm" not in m["config"]["attention"] and m["config"]["tie_embeddings"] is True
     assert "head" not in _header(dst / "weights.safetensors")
+
+
+def _tiny_qwen3_vl(d, tied=True):
+    """A Qwen3-VL-shaped checkpoint: dense Qwen3 decoder (no output gate, q/k norms, interleaved
+    mrope in text_config.rope_scaling) plus dummy vision tensors (ignored by convert.py)."""
+    rng = np.random.default_rng(11)
+    H, I, V, L = 64, 96, 80, 2
+    cfg = {
+        "architectures": ["Qwen3VLForConditionalGeneration"],
+        "model_type": "qwen3_vl",
+        "tie_word_embeddings": tied,
+        "image_token_id": 78,
+        "vision_start_token_id": 76,
+        "vision_end_token_id": 77,
+        "text_config": {
+            "hidden_size": H, "intermediate_size": I, "vocab_size": V, "num_hidden_layers": L,
+            "rms_norm_eps": 1e-6, "tie_word_embeddings": tied,
+            "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 16,
+            "rope_theta": 5000000,
+            "rope_scaling": {"rope_type": "default", "mrope_section": [4, 2, 2], "mrope_interleaved": True},
+            "max_position_embeddings": 4096,
+        },
+        "vision_config": {"hidden_size": 32, "deepstack_visual_indexes": [0, 1]},
+    }
+    (d / "config.json").write_text(json.dumps(cfg))
+    p = "model.language_model."
+    t = {p + "embed_tokens.weight": rng.standard_normal((V, H)), p + "norm.weight": rng.random(H) + 0.5,
+         "model.visual.pos_embed.weight": np.ones((4, 32))}
+    if not tied:
+        t["lm_head.weight"] = rng.standard_normal((V, H))
+    for i in range(L):
+        q = f"{p}layers.{i}."
+        t[q + "input_layernorm.weight"] = rng.random(H) + 0.5
+        t[q + "post_attention_layernorm.weight"] = rng.random(H) + 0.5
+        t[q + "mlp.gate_proj.weight"] = rng.standard_normal((I, H))
+        t[q + "mlp.up_proj.weight"] = rng.standard_normal((I, H))
+        t[q + "mlp.down_proj.weight"] = rng.standard_normal((H, I))
+        a = q + "self_attn."
+        t[a + "q_proj.weight"] = rng.standard_normal((4 * 16, H))
+        t[a + "k_proj.weight"] = rng.standard_normal((2 * 16, H))
+        t[a + "v_proj.weight"] = rng.standard_normal((2 * 16, H))
+        t[a + "o_proj.weight"] = rng.standard_normal((H, 4 * 16))
+        t[a + "q_norm.weight"] = rng.random(16) + 0.5
+        t[a + "k_norm.weight"] = rng.random(16) + 0.5
+    cv.write_safetensors(str(d / "model.safetensors"), [(k, v.astype(np.float32)) for k, v in t.items()])
+    tok = {"added_tokens": [
+        {"id": 75, "content": "<|endoftext|>"}, {"id": 76, "content": "<|vision_start|>"},
+        {"id": 77, "content": "<|vision_end|>"}, {"id": 78, "content": "<|image_pad|>"},
+        {"id": 79, "content": "<|im_end|>"},
+    ]}
+    (d / "tokenizer.json").write_text(json.dumps(tok))
+    (d / "tokenizer_config.json").write_text(json.dumps({"eos_token": "<|im_end|>"}))
+    return t
+
+
+@pytest.mark.parametrize("precision,tied", [("fp16", True), ("w8", True), ("w8", False)])
+def test_qwen3_vl_converts_as_qwen3_dense(tmp_path, precision, tied):
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    src.mkdir()
+    _tiny_qwen3_vl(src, tied=tied)
+    m = cv.convert(str(src), str(dst), precision)
+    head = _header(dst / "weights.safetensors")
+    assert m["arch"] == "qwen3_dense"
+    assert m["tokenizer"]["chat_dialect"] == "qwen3-instruct"
+    assert m["tokenizer"]["stop_ids"] == [79, 75]
+    c = m["config"]
+    assert c["tie_embeddings"] is tied and "gdn" not in c and "mtp" not in c
+    assert c["attention"]["output_gate"] is False
+    assert c["attention"]["mrope_section"] == [4, 2, 2]
+    assert c["attention"]["mrope_interleaved"] is True
+    assert c["attention"]["rope_theta"] == 5000000.0
+    assert c["attention"]["rotary_dim"] == 16
+    assert ("head" in head) == (not tied)
+    assert not [k for k in head if "visual" in k]
+
+
+@pytest.mark.parametrize("tied", [True, False])
+def test_qwen3_vl_w4_keeps_ungated_qkv_order(tmp_path, tied):
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    src.mkdir()
+    _tiny_qwen3_vl(src, tied=tied)
+    rng = np.random.default_rng(12)
+    rows = {"q_proj": 64, "k_proj": 32, "v_proj": 32, "o_proj": 64, "gate_proj": 96, "up_proj": 96, "down_proj": 64}
+    exp = []
+    for i in range(2):
+        for k, r in rows.items():
+            K = 96 if k == "down_proj" else 64
+            exp.append((f"L{i}.{k}", rng.integers(-7, 8, (r, K)).astype(np.int8)))
+            exp.append((f"L{i}.{k}.scale", rng.random(r).astype(np.float32) + 0.01))
+    w4_path = tmp_path / "w4.safetensors"
+    cv.write_safetensors(str(w4_path), exp)
+    m = cv.convert(str(src), str(dst), "w4", True, 0, str(w4_path))
+    assert m["precision"] == "w4" and "GDN" not in m["config"]["quant"]["weights"]
+    e = dict(exp)
+    w = cv.SafeTensors([str(dst / "weights.safetensors")])
+    mm, base, meta = w.index["l0.qkv"]
+    a, b = meta["data_offsets"]
+    qkv = np.frombuffer(mm[base + a: base + b], dtype=np.int8).reshape(meta["shape"])
+    np.testing.assert_array_equal(qkv, np.concatenate([e["L0.q_proj"], e["L0.k_proj"], e["L0.v_proj"]]))
+    head = _header(dst / "weights.safetensors")
+    assert head["embed"]["dtype"] == "I8" and ("head" in head) == (not tied)
+    if not tied:
+        assert head["head"]["dtype"] == "I8"
+    with pytest.raises(ValueError, match="w4_export"):
+        cv.convert(str(src), str(tmp_path / "d_bad"), "w4", True, 0, "")
+    with pytest.raises(ValueError, match="w4_export"):
+        cv.convert(str(src), str(tmp_path / "d_seed"), "w4", True, 1, str(w4_path))

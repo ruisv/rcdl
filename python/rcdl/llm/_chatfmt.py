@@ -153,7 +153,9 @@ class ChatFormat:
         """The generation prompt: the assistant marker plus the template's think tail."""
         if self.dialect == "paddleocr_vl":     # (it does not think: enable_thinking changes nothing)
             return "Assistant:\n"
-        if self.dialect == "qwen3.5":          # the template's own, whatever the manifest says
+        if self.dialect == "qwen3-instruct":
+            tail = ""
+        elif self.dialect == "qwen3.5":          # the template's own, whatever the manifest says
             tail = "<think>\n" if enable_thinking else _CLOSED_THINK
         elif self.dialect == "lfm3":
             tail = THINK_OPEN if enable_thinking else THINK_OPEN + THINK_CLOSE

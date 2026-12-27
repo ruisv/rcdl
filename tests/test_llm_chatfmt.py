@@ -280,3 +280,19 @@ def test_lfm3_replies_split_thinking_and_parse_calls():
                         "</function>\n</tool_call>", tools=[WEATHER])
     assert m["content"] is None and m["tool_calls"][0]["function"]["name"] == "get_weather"
     assert json.loads(m["tool_calls"][0]["function"]["arguments"]) == {"city": "北京"}
+
+
+def test_qwen3_instruct_has_no_think_block_in_opener():
+    fmt = cf.ChatFormat(dialect="qwen3-instruct")
+    assert not fmt.thinks and fmt.tool_format == "hermes"
+    assert fmt.opener(False) == "<|im_start|>assistant\n"
+    assert fmt.opener(True) == "<|im_start|>assistant\n"
+    history, opener = fmt.render([
+        {"role": "system", "content": "Be brief."},
+        {"role": "user", "content": [{"type": "text", "text": "<|vision_start|><|image_pad|><|vision_end|>Hi"}]},
+    ])
+    assert history + opener == (
+        "<|im_start|>system\nBe brief.<|im_end|>\n"
+        "<|im_start|>user\n<|vision_start|><|image_pad|><|vision_end|>Hi<|im_end|>\n"
+        "<|im_start|>assistant\n"
+    )

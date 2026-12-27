@@ -168,14 +168,21 @@ class Model {
   /// the checkpoint's own basis, at the rotary positions pos3 ([n][3]:
   /// temporal, height, width). Text fed after them continues at the largest
   /// of those positions plus one. `placeholder` is the image token id (what
-  /// the draft layer sees at these positions). Returns the logits after the
-  /// last row.
-  const float* feedEmbeddings(const float* rows, const int32_t* pos3, int n, int32_t placeholder);
+  /// the draft layer sees at these positions). `deepstack` optionally holds
+  /// [num_deepstack][n][hidden] floats (in the checkpoint's basis) added to
+  /// the hidden states after layers 0 .. num_deepstack - 1 (Qwen3-VL).
+  /// Returns the logits after the last row.
+  const float* feedEmbeddings(const float* rows, const int32_t* pos3, int n, int32_t placeholder,
+                              const float* deepstack = nullptr, int num_deepstack = 0);
   /// Tokens and given rows in one prompt: ids[i] < 0 takes the next row of
   /// `rows` (as feedEmbeddings() takes them), the others their token; every
-  /// position at its rotary position pos3 ([n][3]). The same as feeding the
-  /// runs one call each, in fewer blocks. Returns the logits after the last.
-  const float* feedMixed(const int32_t* ids, int n, const float* rows, const int32_t* pos3, int32_t placeholder);
+  /// position at its rotary position pos3 ([n][3]). `deepstack` optionally
+  /// holds [num_deepstack][given][hidden] floats (one row per negative id,
+  /// in the checkpoint's basis) added after layers 0 .. num_deepstack - 1.
+  /// The same as feeding the runs one call each, in fewer blocks. Returns the
+  /// logits after the last.
+  const float* feedMixed(const int32_t* ids, int n, const float* rows, const int32_t* pos3, int32_t placeholder,
+                         const float* deepstack = nullptr, int num_deepstack = 0);
   /// The rotary position the next token takes (its index, unless an image
   /// came before it).
   int ropePosition() const;

@@ -278,11 +278,9 @@ def qwen35(src: SafeTensors, cfg: dict, precision: str, rotate: bool = True, see
     tied = bool(t.get("tie_word_embeddings", cfg.get("tie_word_embeddings", True)))
     stats = {"zeroed": 0, "subnormal": 0, "max_w8_scale": 0.0}
     out = []
-    if precision == "w4" and not hybrid:
-        raise ValueError("w4: Qwen3.5 only so far")
+    if precision == "w4" and (not rotate or seed != 0 or not w4):
+        raise ValueError("w4 weights come from a GPTQ export, rotated with the default seed (w4_export)")
     w4src = SafeTensors([w4]) if precision == "w4" else None
-    if precision == "w4" and (not rotate or seed != 0):
-        raise ValueError("w4 weights come rotated with the default seed (w4_export)")
     w8 = precision in ("w8", "w4")  # (w4: its embedding, head, GDN a/b gates and MTP layer are w8)
     rot = Rotation(H, gh * gd, nh * hd, I, seed) if (w8 and rotate) else None
     fold = rot is not None  # the norms' factors go into the weights only for the rotation
@@ -313,10 +311,13 @@ def qwen35(src: SafeTensors, cfg: dict, precision: str, rotate: bool = True, see
         if kind == "in_proj":  # q|k|v|z in int4; the a and b gates int8, a layer of their own
             quantized(name, [f"L{i}.in_proj_qkv", f"L{i}.in_proj_z"])
             quantized(name + "_ab", [f"L{i}.in_proj_a", f"L{i}.in_proj_b"])
-        elif kind == "qkv":  # q_proj's rows per head [query | gate] -> all queries | all gates
-            per = np.arange(nh * 2 * hd).reshape(nh, 2, hd)
-            order = np.concatenate([per[:, 0].ravel(), per[:, 1].ravel(), nh * 2 * hd + np.arange(2 * kvh * hd)])
-            quantized(name, [f"L{i}.q_proj", f"L{i}.k_proj", f"L{i}.v_proj"], order)
+        elif kind == "qkv":
+            if gated:  # q_proj's rows per head [query | gate] -> all queries | all gates
+                per = np.arange(nh * 2 * hd).reshape(nh, 2, hd)
+                order = np.concatenate([per[:, 0].ravel(), per[:, 1].ravel(), nh * 2 * hd + np.arange(2 * kvh * hd)])
+                quantized(name, [f"L{i}.q_proj", f"L{i}.k_proj", f"L{i}.v_proj"], order)
+            else:
+                quantized(name, [f"L{i}.q_proj", f"L{i}.k_proj", f"L{i}.v_proj"])
         elif kind == "gate_up":
             quantized(name, [f"L{i}.gate_proj", f"L{i}.up_proj"])
         else:
@@ -492,8 +493,9 @@ def qwen35(src: SafeTensors, cfg: dict, precision: str, rotate: bool = True, see
     if mtp:
         config["mtp"] = {"layers": 1, "hidden_input": "after the final norm", "layer_type": "attention"}
     if w8:
-        config["quant"] = {"weights": "int8 symmetric per output channel" if not w4src else
-                           "int4 symmetric per output channel (GPTQ); embedding, head, GDN a/b and MTP int8",
+        w4_desc = ("int4 symmetric per output channel (GPTQ); embedding, head, GDN a/b and MTP int8"
+                   if hybrid else "int4 symmetric per output channel (GPTQ); embedding and head int8")
+        config["quant"] = {"weights": "int8 symmetric per output channel" if not w4src else w4_desc,
                            "activations": "int8 symmetric per token",
                            "rotation": bool(rot), "seed": seed,
                            "online": (["gdn.out_proj"] if hybrid else []) + ["attention.o_proj", "mlp.down"]
@@ -717,14 +719,16 @@ def convert(src_dir, dst_dir, precision="fp16", rotate=True, seed=0, w4="", sour
     t0 = time.time()
     cfg = json.load(open(os.path.join(src_dir, "config.json")))
     arch = (cfg.get("architectures") or [""])[0]
-    if arch not in ("Qwen3_5ForConditionalGeneration", "Qwen3_5ForCausalLM", "Qwen3ForCausalLM", "Lfm3ForCausalLM",
+    if arch not in ("Qwen3_5ForConditionalGeneration", "Qwen3_5ForCausalLM", "Qwen3ForCausalLM",
+                    "Qwen3VLForConditionalGeneration", "Lfm3ForCausalLM",
                     "Lfm3VlForConditionalGeneration", "D1Model", "PaddleOCRVLForConditionalGeneration"):
-        raise ValueError(f"architecture {arch!r}: Qwen3.5 (hybrid), dense Qwen3, LFM3, LFM3-VL, d1 and "
+        raise ValueError(f"architecture {arch!r}: Qwen3.5 (hybrid), dense Qwen3 / Qwen3-VL, LFM3, LFM3-VL, d1 and "
                          "PaddleOCR-VL so far")
     # (PaddleOCR-VL: its ERNIE-4.5 decoder, a dense model; the vision tower goes through
     # python -m rcdl.llm.vision)
     ernie = arch == "PaddleOCRVLForConditionalGeneration"
-    dense = arch == "Qwen3ForCausalLM" or ernie
+    qwen3_vl = arch == "Qwen3VLForConditionalGeneration"
+    dense = arch in ("Qwen3ForCausalLM", "Qwen3VLForConditionalGeneration") or ernie
     # (LFM3-VL and d1: the language model; the vision tower goes through python -m rcdl.llm.vision)
     liquid = arch in ("Lfm3ForCausalLM", "Lfm3VlForConditionalGeneration", "D1Model")
     d1 = arch == "D1Model"
@@ -757,7 +761,8 @@ def convert(src_dir, dst_dir, precision="fp16", rotate=True, seed=0, w4="", sour
     stops = [special[s] for s in ("<|im_end|>", "<|endoftext|>") if s in special]
     if ernie:  # its replies close with eos (</s>), the template's own end of a turn
         stops = [special[tcfg["eos_token"]]]
-    dialect = "lfm3" if liquid else "paddleocr_vl" if ernie else "qwen3" if dense else "qwen3.5"
+    dialect = ("lfm3" if liquid else "paddleocr_vl" if ernie else "qwen3-instruct" if qwen3_vl
+               else "qwen3" if dense else "qwen3.5")
     manifest = {
         "format": "rcdl-llm",
         "version": FORMAT_VERSION,
