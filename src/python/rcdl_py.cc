@@ -1784,11 +1784,10 @@ NB_MODULE(rcdl_py, m) {
           [](rcdl::VideoEncoder& e, const rcdl::VideoFrame& f, std::uint64_t pts_us,
              int timeout_ms) {
             nb::gil_scoped_release nogil;
-            // The decoder's dma-buf fd goes straight to the VPU: no copy.
             return e.feed(f.view(), pts_us, timeout_ms);
           },
           "frame"_a, "pts_us"_a = 0, "timeout_ms"_a = 20,
-          "Encode a decoded frame in place (zero copy)")
+          "Read the decoded frame in place when its format and stride are supported")
       .def("receive", &receivePacket<rcdl::VideoEncoder>, "timeout_ms"_a = 0,
            "Next compressed packet as bytes, or None")
       .def(
@@ -1848,11 +1847,11 @@ NB_MODULE(rcdl_py, m) {
             std::vector<std::uint8_t> out;
             {
               nb::gil_scoped_release nogil;
-              out = j.encode(f.view());  // the VPU reads the decoder's buffer in place
+              out = j.encode(f.view());
             }
             return nb::bytes(reinterpret_cast<const char*>(out.data()), out.size());
           },
-          "frame"_a, "Encode a decoded frame in place (zero copy)");
+          "frame"_a, "Read the decoded frame in place when its format and stride are supported");
 
   nb::class_<rcdl::JpegDecoder>(m, "JpegDecoder")
       .def(
