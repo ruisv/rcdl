@@ -113,7 +113,8 @@ struct Timing {
   double decode_ms = 0, prefill_ms = 0;  // wall time inside feed() / feedAll()
   double npu_ms = 0;                     // NPU submissions (wall, blocking)
   double gdn_ms = 0, attention_ms = 0;   // CPU heads (gdn_ms: the Gated DeltaNet's, or the short convolution's)
-  double io_ms = 0;  // NPU inputs and outputs: conversion, quantization, cache maintenance
+  double io_ms = 0;  // NPU inputs and outputs: conversion, quantization, cache maintenance, and in W8 models
+                     // the norms, rotations and the MLP's activation done in the same pass over the rows
   double front_ms = 0;  // waiting for the front board's rows of single blocks (LoadOptions::front)
   int npu_submissions = 0;
   int spec_steps = 0, spec_accepted = 0;  // speculative steps, and the ones whose draft was taken

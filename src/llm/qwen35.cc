@@ -3929,8 +3929,9 @@ struct Model::Impl {
       fn(0, rows, 0);
       return;
     }
-    if (rows >= 16) {
-      // Align thread ranges to 4-row (64B) boundaries to eliminate false sharing on NPU layouts.
+    if (rows >= 4 * n) {
+      // Align thread ranges to 4-row (64B) boundaries to eliminate false sharing on NPU layouts
+      // (not with fewer rows: some workers would get none).
       const int blocks = (rows + 3) / 4;
       const int q = blocks / n, rem = blocks % n;
       pool->run(n, [&](int i, int w) {
