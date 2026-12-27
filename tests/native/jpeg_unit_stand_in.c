@@ -77,7 +77,7 @@ static MPP_RET put_frame(MppCtx ctx, MppFrame frame) {
   const unsigned char* p = f->b->p; int fmt = f->fmt;
   const int rgba = fmt == MPP_FMT_RGBA8888 || fmt == MPP_FMT_BGRA8888;
   if (fmt != MPP_FMT_YUV420SP && fmt != MPP_FMT_YUV420P &&
-      !(is76() ? fmt == MPP_FMT_YUV420SP_VU || fmt == MPP_FMT_YUV400 : rgba && s % 32 == 0)) fmt = MPP_FMT_YUV420P;
+      !(is76() ? fmt == MPP_FMT_YUV420SP_VU : rgba && s % 32 == 0)) fmt = MPP_FMT_YUV420P;
   k->p = malloc(64 + w * h + 2 * cw * ch); unsigned char* o = k->p + sprintf((char*)k->p, "%d %d\n", w, h);
   unsigned char *U = o + w * h, *V = U + cw * ch;
   #define AT(off) ((size_t)(off) < f->b->size ? p[off] : 0)
@@ -91,8 +91,7 @@ static MPP_RET put_frame(MppCtx ctx, MppFrame frame) {
     o[y * w + x] = AT(y * s + x);
     if ((x & 1) || (y & 1)) continue;
     const size_t c = (size_t)s * v, at = y / 2 * cw + x / 2;
-    if (fmt == MPP_FMT_YUV400) U[at] = V[at] = 128;
-    else if (fmt == MPP_FMT_YUV420P) { U[at] = AT(c + y / 2 * (s / 2) + x / 2); V[at] = AT(c + (size_t)(s / 2) * (v / 2) + y / 2 * (s / 2) + x / 2); }
+    if (fmt == MPP_FMT_YUV420P) { U[at] = AT(c + y / 2 * (s / 2) + x / 2); V[at] = AT(c + (size_t)(s / 2) * (v / 2) + y / 2 * (s / 2) + x / 2); }
     else { const int vu = fmt == MPP_FMT_YUV420SP_VU; U[at] = AT(c + y / 2 * s + x / 2 * 2 + vu); V[at] = AT(c + y / 2 * s + x / 2 * 2 + !vu); }
   }
   k->len = V + cw * ch - k->p;

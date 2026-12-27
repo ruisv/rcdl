@@ -23,11 +23,12 @@ namespace rcdl {
 
 /// Quantization quality, 1 (smallest) .. 99 (best). MPP's default is 80.
 struct JpegEncConfig {
+  /// MPP needs at least three 16x16 blocks, counting a partial block as a whole one.
   int width = 0;
   int height = 0;
   /// Source format, any of RCDL's eight. NV12 is what the VPU decoder and RGA produce. A format
   /// the chip's JPEG unit cannot read is converted to NV12 first, by RGA or else by the CPU:
-  /// RGB888 and BGR888 everywhere, NV21 and GRAY8 on an RK3588, RGBA8888 and BGRA8888 on an RK3576.
+  /// RGB888, BGR888 and GRAY8 on both chips, NV21 on RK3588, RGBA8888 and BGRA8888 on RK3576.
   PixelFormat format = PixelFormat::NV12;
   int quality = 80;
 };

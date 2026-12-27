@@ -213,7 +213,7 @@ struct VideoEncConfig {
   int height = 0;
   /// Input format. NV12 is what the VPU decoder emits and what RGA converts
   /// into cheapest; the packed RGB formats are accepted and converted by the VPU.
-  /// For MJPEG see JpegEncConfig::format.
+  /// For MJPEG see JpegEncConfig for the input formats and minimum block count.
   PixelFormat format = PixelFormat::NV12;
   int fps = 30;
   /// Target in kbit/s for CBR, VBR and AVBR, from 2 through 104857. FIXQP ignores this field.

@@ -151,3 +151,16 @@ def test_a_decoded_picture_is_encoded_from_its_buffer(fmt):
         n = 16 if name == "Y" else 8
         mid = lambda p: p.reshape(p.shape[0] // n, n, -1, n)[:, n // 2, :, n // 2].astype(int)  # noqa: E731,B023
         assert np.abs(mid(a) - mid(b)).max() <= 10, name
+
+
+@pytest.mark.parametrize("how", ["jpeg", "mjpeg", "h264"])
+@pytest.mark.parametrize("w,h", [(16, 16), (16, 18), (16, 32), (32, 16), (16, 34), (34, 16), (32, 32)])
+def test_jpeg_packet_buffer_size(stand_in, how, w, h):
+    """Only the stand-in sees these sizes. The smallest JPEG can overrun MPP's packet buffer."""
+    code = ("import rcdl; rcdl.JpegEncoder" if how == "jpeg" else "import rcdl; rcdl.VideoEncoder")
+    codec = "" if how == "jpeg" else f", codec='{how}'"
+    r = stand_in(f"{code}({w}, {h}{codec})")
+    if how != "h264" and max(w, h) <= 32 and min(w, h) == 16:
+        assert r.returncode != 0 and "three 16x16 blocks" in r.stderr
+    else:
+        assert r.returncode == 0, r.stderr[-2000:]

@@ -765,6 +765,12 @@ VideoEncoder::VideoEncoder(const VideoEncConfig& cfg) {
   RCDL_REQUIRE(cfg.width >= kMinDim && cfg.width <= kMaxDim && cfg.height >= kMinDim &&
                    cfg.height <= kMaxDim,
                "VideoEncoder: width and height must be within [16, 8192]");
+  // MPP allocates 384 bytes per 16x16 block for MJPEG. One block cannot even
+  // hold the header (~623 bytes), and two leave too little room for the scan.
+  if (cfg.codec == VideoCodec::MJPEG) {
+    const int blocks = ((cfg.width + 15) / 16) * ((cfg.height + 15) / 16);
+    RCDL_REQUIRE(blocks >= 3, "VideoEncoder: JPEG needs at least three 16x16 blocks for MPP's output buffer");
+  }
   // 4:2:0 has one chroma sample per 2x2 luma block, so an odd edge has no
   // chroma to code and the hardware refuses the frame.
   RCDL_REQUIRE(!needsEvenDims(cfg.format) || ((cfg.width % 2) == 0 && (cfg.height % 2) == 0),

@@ -10,7 +10,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
-- **JPEG encoding: input in a format the hardware cannot read gave a wrong picture, without an error.** On an RK3588 these are `nv21`, `gray8`, `rgb888` and `bgr888`, on an RK3576 all RGB formats, in `JpegEncoder` and in a `VideoEncoder` that makes MJPEG. MPP coded the bytes as if they were `yuv420p` and reported success. RCDL now converts them to NV12 first (full-range BT.601, as JPEG files have it), with RGA, or with the CPU where RGA cannot. `nv12` and `yuv420p` were always right.
+- **JPEG and MJPEG encoding.** On RK3588, `nv21`, `gray8`, `rgb888` and `bgr888` could yield broken images. On RK3576, RGB input could corrupt the image and `gray8` could time out. RCDL now converts these inputs to full-range BT.601 NV12 using RGA or the CPU.
+- MPP may allocate too little room for the header or image data of a tiny JPEG. JPEG and MJPEG encoders now reject sizes that cover only one or two 16×16 blocks, including 16×16, 16×32 and 32×16.
 - **Video bitrate.** MPP could silently fall back to 2 Mbit/s above about 98.7 Mbit/s, or at 16 kbit/s or less with VBR and AVBR. CBR, VBR and AVBR now accept 2 through 104857 kbit/s and reject other targets when the encoder is created. FIXQP ignores the target.
 
 ## [0.13.1] - 2026-12-27
