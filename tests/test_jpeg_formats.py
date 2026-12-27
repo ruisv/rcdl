@@ -175,9 +175,11 @@ def test_input_layout_before_conversion(stand_in, tmp_path):
         lib = next((l.split()[-1] for l in maps if "/librcdl.so" in l), None)
     if not lib:
         pytest.skip("needs the shared library")
+    # Importing cv2 during collection can prepend another installation to
+    # LD_LIBRARY_PATH. Match the library loaded in this process even then.
     exe = tmp_path / "encoder_views"
     subprocess.run([cc, "-std=c++17", "-I", os.path.join(HERE, "../include"), "-I", os.path.join(HERE, "../src"),
                     os.path.join(HERE, "native", "encoder_views.cc"), lib,
-                    "-Wl,-rpath," + os.path.dirname(lib), "-o", str(exe)], check=True)
+                    "-Wl,--disable-new-dtags,-rpath," + os.path.dirname(lib), "-o", str(exe)], check=True)
     r = stand_in("import sys, os; os.execv(sys.argv[1], sys.argv[1:])", exe)
     assert r.returncode == 0, r.stderr[-2000:]
