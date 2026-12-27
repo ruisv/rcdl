@@ -54,6 +54,10 @@ int main(int argc, char** argv) {
   expect("a board whose own name says another chip", "vendor,rk3576-like" + nul + "rockchip,rk3588" + nul, Soc::Rk3588, 3);
   expect("another vendor's chip", "raspberrypi,5-model-b" + nul + "brcm,bcm2712" + nul, Soc::Unknown, 3);
   expect("nothing readable", "", Soc::Unknown, 3);
+  for (const auto& [name, want] : {std::pair<const char*, Soc>{"rk3576", Soc::Rk3576}, {"RK3588S", Soc::Rk3588},
+                                   {"rk3588_box", Soc::Rk3588}, {"rk356x", Soc::Rk356x}, {"RK3568", Soc::Rk356x},
+                                   {"rk3399", Soc::Unknown}, {"", Soc::Unknown}})  // (Android's properties)
+    if (rcdl::detail::socFromBoardName(name) != want) ++bad, std::printf("%s: another chip\n", name);
   if (argc > 1) {
     const std::string d = argv[1], t88 = "vendor,board" + nul + "rockchip,rk3588" + nul, t88s = "vendor,board" + nul + "rockchip,rk3588s" + nul,
                       t76 = "vendor,board" + nul + "rockchip,rk3576" + nul, other = "raspberrypi,5-model-b" + nul + "brcm,bcm2712" + nul, empty;

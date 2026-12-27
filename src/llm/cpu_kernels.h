@@ -190,6 +190,11 @@ inline void fwht(float* x, int n) {
 }
 
 inline void rotate(float* x, const float* s, int n) {
+  const int b = n & -n;
+  if (b != n) {  // block-diagonal Walsh-Hadamard (a width that is not a power of 2)
+    for (int i = 0; i < n; i += b) rotateScalar(x + i, s + i, b);
+    return;
+  }
 #if defined(__ARM_NEON)
   int i = 0;
   for (; i + 8 <= n; i += 8) {

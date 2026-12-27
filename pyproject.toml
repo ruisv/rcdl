@@ -32,6 +32,6 @@ test = ["pytest"]
 [tool.scikit-build]
 minimum-version = "0.10"
 cmake.version = ">=3.18"
-cmake.args = ["-DRCDL_BUILD_EXAMPLES=OFF"]
+cmake.args = ["-DRCDL_BUILD_EXAMPLES=OFF", "-DRCDL_BUILD_CLI=OFF"]
 build-dir = "build/skbuild"
 wheel.packages = ["python/rcdl"]

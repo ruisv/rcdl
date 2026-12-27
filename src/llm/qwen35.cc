@@ -40,6 +40,16 @@
 #include <sstream>
 #include <thread>
 
+#if defined(__ANDROID__)
+// RCDL-Android: bionic has no pthread_{get,set}affinity_np; on bionic pthread_t is the tid.
+static inline int pthread_getaffinity_np(pthread_t th, size_t sz, cpu_set_t* set) {
+  return sched_getaffinity(static_cast<pid_t>(th), sz, set);
+}
+static inline int pthread_setaffinity_np(pthread_t th, size_t sz, const cpu_set_t* set) {
+  return sched_setaffinity(static_cast<pid_t>(th), sz, set);
+}
+#endif
+
 #include "../npu/cpu_ops.h"
 #include "cpu_kernels.h"
 #include "json.h"
@@ -214,6 +224,80 @@ inline float32x4_t vexpq16(float32x4_t x) {
 
 /// silu(x) = x / (1 + e^-x) and sigmoid(x) = 1 / (1 + e^-x), four at a time (vexpq's precision).
 inline float32x4_t vsiluq(float32x4_t x) { return vdivq_f32(x, vaddq_f32(vdupq_n_f32(1.f), vexpq(vnegq_f32(x)))); }
+/// gelu(x) = x * 0.5 * (1 + erf(x / sqrt(2))) (the exact erf activation of Spark's MLP).
+inline float gelu_f(float x) { return 0.5f * x * (1.f + std::erff(x * 0.7071067811865475244f)); }
+inline float32x4_t vgeluq(float32x4_t x) {
+  alignas(16) float v[4];
+  vst1q_f32(v, x);
+  for (int i = 0; i < 4; ++i) v[i] = gelu_f(v[i]);
+  return vld1q_f32(v);
+}
+/// One row of the MLP's gated product, out[i] = act(gate[i]) up[i], act gelu or silu. Functions of their
+/// own on plain pointers, the activation chosen outside the loop: erff's call beside vsiluq, or the
+/// caller's captures, would cost register spills and reloads for each four values.
+template <bool Gelu>
+inline float32x4_t vmlpact(float32x4_t x) {
+  if constexpr (Gelu)
+    return vgeluq(x);
+  else
+    return vsiluq(x);
+}
+/// From the W8 accumulators as the NPU wrote them ([channel / 4][M][4], gate then up; acc at the row):
+/// each times xs and its channel's weight scale.
+template <bool Gelu>
+[[gnu::noinline]] void mlpGateW8(const float* acc, size_t M, float xs, const float* ws, int I, float* out) {
+  const size_t step = M * 4;
+  const float *g = acc, *u = acc + size_t(I / 4) * step, *wu = ws + I;
+  for (int i = 0; i < I; i += 4, g += step, u += step) {
+    const float32x4_t gv = vmulq_f32(vmulq_n_f32(vld1q_f32(g), xs), vld1q_f32(ws + i));
+    const float32x4_t uv = vmulq_f32(vmulq_n_f32(vld1q_f32(u), xs), vld1q_f32(wu + i));
+    vst1q_f32(out + i, vmulq_f32(vmlpact<Gelu>(gv), uv));
+  }
+}
+/// mlpGateW8 over rows t0 .. t1 of a block (their scales in xs), 16 channels of every row before the next.
+template <bool Gelu>
+[[gnu::noinline]] void mlpGateW8Rows(const float* acc, size_t M, const float* xs, const float* ws, int I, int t0, int t1,
+                                     float* out) {
+  const float* wu = ws + I;
+  int i = 0;
+  for (; i + 16 <= I; i += 16) {
+    const float *pg = acc + size_t(i / 4) * M * 4, *pu = acc + size_t((I + i) / 4) * M * 4;
+    for (int t = t0; t < t1; ++t) {
+      float* o = out + size_t(t) * size_t(I) + i;
+      for (int j = 0; j < 4; ++j) {
+        const size_t at = (size_t(j) * M + size_t(t)) * 4;
+        const float32x4_t gv = vmulq_f32(vmulq_n_f32(vld1q_f32(pg + at), xs[t]), vld1q_f32(ws + i + 4 * j));
+        const float32x4_t uv = vmulq_f32(vmulq_n_f32(vld1q_f32(pu + at), xs[t]), vld1q_f32(wu + i + 4 * j));
+        vst1q_f32(o + 4 * j, vmulq_f32(vmlpact<Gelu>(gv), uv));
+      }
+    }
+  }
+  for (; i < I; i += 4)
+    for (int t = t0; t < t1; ++t) {
+      const float32x4_t gv =
+          vmulq_f32(vmulq_n_f32(vld1q_f32(acc + (size_t(i / 4) * M + size_t(t)) * 4), xs[t]), vld1q_f32(ws + i));
+      const float32x4_t uv =
+          vmulq_f32(vmulq_n_f32(vld1q_f32(acc + (size_t((I + i) / 4) * M + size_t(t)) * 4), xs[t]), vld1q_f32(wu + i));
+      vst1q_f32(out + size_t(t) * size_t(I) + i, vmulq_f32(vmlpact<Gelu>(gv), uv));
+    }
+}
+/// From the fp16 output as the NPU wrote it ([channel / 8][M][8]).
+template <bool Gelu>
+[[gnu::noinline]] void mlpGateF16(const half* acc, size_t M, int I, float* out) {
+  const size_t step = M * 8;
+  const half *g = acc, *u = acc + size_t(I / 8) * step;
+  for (int i = 0; i < I; i += 8, g += step, u += step) {
+    const float16x8_t gh = vld1q_f16(g), uh = vld1q_f16(u);
+    vst1q_f32(out + i, vmulq_f32(vmlpact<Gelu>(vcvt_f32_f16(vget_low_f16(gh))), vcvt_f32_f16(vget_low_f16(uh))));
+    vst1q_f32(out + i + 4, vmulq_f32(vmlpact<Gelu>(vcvt_high_f32_f16(gh)), vcvt_high_f32_f16(uh)));
+  }
+}
+/// From gate and up already in float, one after the other.
+template <bool Gelu>
+[[gnu::noinline]] void mlpGateF32(const float* gu, int I, float* out) {
+  for (int i = 0; i < I; i += 4)
+    vst1q_f32(out + i, vmulq_f32(vmlpact<Gelu>(vld1q_f32(gu + i)), vld1q_f32(gu + I + i)));
+}
 inline float32x4_t vsigmoidq(float32x4_t x) {
   return vdivq_f32(vdupq_n_f32(1.f), vaddq_f32(vdupq_n_f32(1.f), vexpq(vnegq_f32(x))));
 }
@@ -344,25 +428,88 @@ inline float windowSoftmax(const float* s, int a, int b, int jn, float scale, fl
 
 /// spanSoftmax for the keys [0, end) but [lo, hi) (d1's set mask, keys from position 0): s[j] *
 /// scale for those, the rest out; their max, e^(x - max) into p[j * 4] for j < jn (0 outside), and
-/// the sum.
-inline float maskedSoftmax(const float* s, int end, int lo, int hi, int jn, float scale, float* p) {
+/// the sum. When skip0 < skip1 (both multiples of 16 strictly inside [lo, hi)), `s` and `p` hold
+/// only the compacted active tiles [0, skip0) and [skip1, jn), skipping [skip0, skip1) bit-exactly.
+inline float maskedSoftmaxCompact(const float* s, int end, int lo, int hi, int skip0, int skip1, int jn, float scale,
+                                  float* p) {
   const float32x4_t sc = vdupq_n_f32(scale), ninf = vdupq_n_f32(-INFINITY), step = {0.f, 1.f, 2.f, 3.f};
   const float32x4_t ev = vdupq_n_f32(float(end)), lv = vdupq_n_f32(float(lo)), hv = vdupq_n_f32(float(hi));
+  const float32x4_t zero = vdupq_n_f32(0.f);
   auto live = [&](int j) {
     const float32x4_t jj = vaddq_f32(vdupq_n_f32(float(j)), step);
     return vandq_u32(vcltq_f32(jj, ev), vmvnq_u32(vandq_u32(vcgeq_f32(jj, lv), vcltq_f32(jj, hv))));
   };
   float32x4_t m4 = ninf;
-  for (int j = 0; j < jn; j += 4) m4 = vmaxq_f32(m4, vbslq_f32(live(j), vmulq_f32(vld1q_f32(s + j), sc), ninf));
+  if (lo >= end) {  // state row: contiguous [0, end), no hole
+    const int end4 = end & ~3;
+    for (int j = 0; j < end4; j += 4) m4 = vmaxq_f32(m4, vmulq_f32(vld1q_f32(s + j), sc));
+    for (int j = end4; j < jn; j += 4) {
+      const uint32x4_t lv_e = vcltq_f32(vaddq_f32(vdupq_n_f32(float(j)), step), ev);
+      m4 = vmaxq_f32(m4, vbslq_f32(lv_e, vmulq_f32(vld1q_f32(s + j), sc), ninf));
+    }
+    const float32x4_t mv = vdupq_n_f32(vmaxvq_f32(m4));
+    float32x4_t sum = zero;
+    for (int j = 0; j < end4; j += 4) {
+      const float32x4_t e = vexpq(vsubq_f32(vmulq_f32(vld1q_f32(s + j), sc), mv));
+      sum = vaddq_f32(sum, e);
+      p[size_t(j) * 4] = vgetq_lane_f32(e, 0);
+      p[size_t(j + 1) * 4] = vgetq_lane_f32(e, 1);
+      p[size_t(j + 2) * 4] = vgetq_lane_f32(e, 2);
+      p[size_t(j + 3) * 4] = vgetq_lane_f32(e, 3);
+    }
+    for (int j = end4; j < jn; j += 4) {
+      const uint32x4_t lv_e = vcltq_f32(vaddq_f32(vdupq_n_f32(float(j)), step), ev);
+      const float32x4_t e = vbslq_f32(lv_e, vexpq(vsubq_f32(vmulq_f32(vld1q_f32(s + j), sc), mv)), zero);
+      sum = vaddq_f32(sum, e);
+      p[size_t(j) * 4] = vgetq_lane_f32(e, 0);
+      p[size_t(j + 1) * 4] = vgetq_lane_f32(e, 1);
+      p[size_t(j + 2) * 4] = vgetq_lane_f32(e, 2);
+      p[size_t(j + 3) * 4] = vgetq_lane_f32(e, 3);
+    }
+    return vaddvq_f32(sum);
+  }
+  const int lo4 = lo & ~3;
+  const int seg0_end = skip0 < skip1 ? skip0 : jn;
+  const int hi4 = std::min(jn, (hi + 3) & ~3);
+  const int end4 = end & ~3;
+  // Pass 1: max
+  for (int j = 0; j < std::min(lo4, seg0_end); j += 4) m4 = vmaxq_f32(m4, vmulq_f32(vld1q_f32(s + j), sc));
+  for (int j = std::min(lo4, seg0_end); j < seg0_end; j += 4)
+    m4 = vmaxq_f32(m4, vbslq_f32(live(j), vmulq_f32(vld1q_f32(s + j), sc), ninf));
+  if (skip0 < skip1) {
+    const int d_off = skip0 - skip1;
+    const int mid0 = std::max(skip1, hi4);
+    const int mid1 = std::max(mid0, end4);
+    for (int j = skip1; j < mid0; j += 4)
+      m4 = vmaxq_f32(m4, vbslq_f32(live(j), vmulq_f32(vld1q_f32(s + j + d_off), sc), ninf));
+    for (int j = mid0; j < mid1; j += 4) m4 = vmaxq_f32(m4, vmulq_f32(vld1q_f32(s + j + d_off), sc));
+    for (int j = mid1; j < jn; j += 4)
+      m4 = vmaxq_f32(m4, vbslq_f32(live(j), vmulq_f32(vld1q_f32(s + j + d_off), sc), ninf));
+  }
   const float32x4_t mv = vdupq_n_f32(vmaxvq_f32(m4));
-  float32x4_t sum = vdupq_n_f32(0.f);
-  for (int j = 0; j < jn; j += 4) {
-    const float32x4_t e = vbslq_f32(live(j), vexpq(vsubq_f32(vmulq_f32(vld1q_f32(s + j), sc), mv)), vdupq_n_f32(0.f));
+  float32x4_t sum = zero;
+  auto emit = [&](int c, float32x4_t e) {
     sum = vaddq_f32(sum, e);
-    p[size_t(j) * 4] = vgetq_lane_f32(e, 0);
-    p[size_t(j + 1) * 4] = vgetq_lane_f32(e, 1);
-    p[size_t(j + 2) * 4] = vgetq_lane_f32(e, 2);
-    p[size_t(j + 3) * 4] = vgetq_lane_f32(e, 3);
+    p[size_t(c) * 4] = vgetq_lane_f32(e, 0);
+    p[size_t(c + 1) * 4] = vgetq_lane_f32(e, 1);
+    p[size_t(c + 2) * 4] = vgetq_lane_f32(e, 2);
+    p[size_t(c + 3) * 4] = vgetq_lane_f32(e, 3);
+  };
+  // Pass 2: exp + sum
+  for (int j = 0; j < std::min(lo4, seg0_end); j += 4)
+    emit(j, vexpq(vsubq_f32(vmulq_f32(vld1q_f32(s + j), sc), mv)));
+  for (int j = std::min(lo4, seg0_end); j < seg0_end; j += 4)
+    emit(j, vbslq_f32(live(j), vexpq(vsubq_f32(vmulq_f32(vld1q_f32(s + j), sc), mv)), zero));
+  if (skip0 < skip1) {
+    const int d_off = skip0 - skip1;
+    const int mid0 = std::max(skip1, hi4);
+    const int mid1 = std::max(mid0, end4);
+    for (int j = skip1; j < mid0; j += 4)
+      emit(j + d_off, vbslq_f32(live(j), vexpq(vsubq_f32(vmulq_f32(vld1q_f32(s + j + d_off), sc), mv)), zero));
+    for (int j = mid0; j < mid1; j += 4)
+      emit(j + d_off, vexpq(vsubq_f32(vmulq_f32(vld1q_f32(s + j + d_off), sc), mv)));
+    for (int j = mid1; j < jn; j += 4)
+      emit(j + d_off, vbslq_f32(live(j), vexpq(vsubq_f32(vmulq_f32(vld1q_f32(s + j + d_off), sc), mv)), zero));
   }
   return vaddvq_f32(sum);
 }
@@ -420,34 +567,122 @@ void fromNpu(const half* src, int M, int rows, int N, float* y, int ld, int t0 =
     }
 }
 
+/// Single-row fallback for toNpu8 (used when M < 4, decode M=1/2, and unaligned/tail rows).
+inline void toNpu8Row(const float* x, int ld, int rows, int M, int K, int8_t* dst, float* xs, int t) {
+  if (t >= rows) {
+    for (int g = 0; g < K / 16; ++g) std::memset(dst + (size_t(g) * M + t) * 16, 0, 16);
+    xs[t] = 0.f;
+    return;
+  }
+  const float* s = x + size_t(t) * ld;
+  float32x4_t m4 = vdupq_n_f32(0.f);
+  for (int c = 0; c < K; c += 4) m4 = vmaxq_f32(m4, vabsq_f32(vld1q_f32(s + c)));
+  const float m = vmaxvq_f32(m4);
+  const float sc = m > 0.f ? m / 127.f : 1.f, inv = 1.f / sc;
+  xs[t] = sc;
+  // clamp, then round to nearest even (vcvtnq, as nearbyint): the same as rounding first
+  const float32x4_t iv = vdupq_n_f32(inv), lim = vdupq_n_f32(127.f), nlim = vdupq_n_f32(-127.f);
+  for (int g = 0; g < K / 16; ++g) {
+    const float* sg = s + g * 16;
+    int32x4_t q[4];
+    for (int u = 0; u < 4; ++u)
+      q[u] = vcvtnq_s32_f32(vminq_f32(vmaxq_f32(vmulq_f32(vld1q_f32(sg + 4 * u), iv), nlim), lim));
+    const int16x8_t h0 = vcombine_s16(vmovn_s32(q[0]), vmovn_s32(q[1]));
+    const int16x8_t h1 = vcombine_s16(vmovn_s32(q[2]), vmovn_s32(q[3]));
+    vst1q_s8(dst + (size_t(g) * M + t) * 16, vcombine_s8(vmovn_s16(h0), vmovn_s16(h1)));
+  }
+}
+
 /// Rows of K floats -> int8 per row (symmetric, scale = max|x| / 127, round
 /// half to even) in the NPU's int8 layout, [K/16][M][16]; the scales to `xs`.
-/// Pixels t0..t1 (all: t1 < 0).
+/// Pixels t0..t1 (all: t1 < 0). Tiles 4 aligned rows into full 64B cache-line writes.
 void toNpu8(const float* x, int ld, int rows, int M, int K, int8_t* dst, float* xs, int t0 = 0, int t1 = -1) {
   if (t1 < 0) t1 = M;
-  for (int t = t0; t < t1; ++t) {
+  if (M < 4 || t1 - t0 < 4) {
+    for (int t = t0; t < t1; ++t) toNpu8Row(x, ld, rows, M, K, dst, xs, t);
+    return;
+  }
+  int t = t0;
+  while (t < t1 && (t & 3) != 0) toNpu8Row(x, ld, rows, M, K, dst, xs, t++);
+  const float32x4_t lim = vdupq_n_f32(127.f), nlim = vdupq_n_f32(-127.f);
+  const int ng = K / 16;
+  for (; t + 4 <= t1; t += 4) {
     if (t >= rows) {
-      for (int g = 0; g < K / 16; ++g) std::memset(dst + (size_t(g) * M + t) * 16, 0, 16);
-      xs[t] = 0.f;
+      xs[t] = xs[t + 1] = xs[t + 2] = xs[t + 3] = 0.f;
+      for (int g = 0; g < ng; ++g) std::memset(dst + (size_t(g) * M + t) * 16, 0, 64);
       continue;
     }
-    const float* s = x + size_t(t) * ld;
-    float32x4_t m4 = vdupq_n_f32(0.f);
-    for (int c = 0; c < K; c += 4) m4 = vmaxq_f32(m4, vabsq_f32(vld1q_f32(s + c)));
-    const float m = vmaxvq_f32(m4);
-    const float sc = m > 0.f ? m / 127.f : 1.f, inv = 1.f / sc;
-    xs[t] = sc;
-    // clamp, then round to nearest even (vcvtnq, as nearbyint): the same as rounding first
-    const float32x4_t iv = vdupq_n_f32(inv), lim = vdupq_n_f32(127.f), nlim = vdupq_n_f32(-127.f);
-    for (int g = 0; g < K / 16; ++g) {
-      const float* sg = s + g * 16;
-      int32x4_t q[4];
-      for (int u = 0; u < 4; ++u)
-        q[u] = vcvtnq_s32_f32(vminq_f32(vmaxq_f32(vmulq_f32(vld1q_f32(sg + 4 * u), iv), nlim), lim));
-      const int16x8_t h0 = vcombine_s16(vmovn_s32(q[0]), vmovn_s32(q[1]));
-      const int16x8_t h1 = vcombine_s16(vmovn_s32(q[2]), vmovn_s32(q[3]));
-      vst1q_s8(dst + (size_t(g) * M + t) * 16, vcombine_s8(vmovn_s16(h0), vmovn_s16(h1)));
+    if (t + 4 <= rows) {
+      float32x4_t iv[4];
+      const float* sr[4];
+      for (int r = 0; r < 4; ++r) {
+        const float* s = x + size_t(t + r) * ld;
+        sr[r] = s;
+        float32x4_t m4 = vdupq_n_f32(0.f);
+        for (int c = 0; c < K; c += 4) m4 = vmaxq_f32(m4, vabsq_f32(vld1q_f32(s + c)));
+        const float m = vmaxvq_f32(m4);
+        const float sc = m > 0.f ? m / 127.f : 1.f;
+        xs[t + r] = sc;
+        iv[r] = vdupq_n_f32(1.f / sc);
+      }
+      for (int g = 0; g < ng; ++g) {
+        int8x16_t out[4];
+        for (int r = 0; r < 4; ++r) {
+          const float* sg = sr[r] + g * 16;
+          int32x4_t q[4];
+          for (int u = 0; u < 4; ++u)
+            q[u] = vcvtnq_s32_f32(vminq_f32(vmaxq_f32(vmulq_f32(vld1q_f32(sg + 4 * u), iv[r]), nlim), lim));
+          const int16x8_t h0 = vcombine_s16(vmovn_s32(q[0]), vmovn_s32(q[1]));
+          const int16x8_t h1 = vcombine_s16(vmovn_s32(q[2]), vmovn_s32(q[3]));
+          out[r] = vcombine_s8(vmovn_s16(h0), vmovn_s16(h1));
+        }
+        int8_t* o = dst + (size_t(g) * M + t) * 16;
+        vst1q_s8(o, out[0]);
+        vst1q_s8(o + 16, out[1]);
+        vst1q_s8(o + 32, out[2]);
+        vst1q_s8(o + 48, out[3]);
+      }
+    } else {
+      const int live = rows - t;
+      float32x4_t iv[4];
+      const float* sr[4] = {};
+      for (int r = 0; r < live; ++r) {
+        const float* s = x + size_t(t + r) * ld;
+        sr[r] = s;
+        float32x4_t m4 = vdupq_n_f32(0.f);
+        for (int c = 0; c < K; c += 4) m4 = vmaxq_f32(m4, vabsq_f32(vld1q_f32(s + c)));
+        const float m = vmaxvq_f32(m4);
+        const float sc = m > 0.f ? m / 127.f : 1.f;
+        xs[t + r] = sc;
+        iv[r] = vdupq_n_f32(1.f / sc);
+      }
+      for (int r = live; r < 4; ++r) xs[t + r] = 0.f;
+      const int8x16_t z = vdupq_n_s8(0);
+      for (int g = 0; g < ng; ++g) {
+        int8_t* o = dst + (size_t(g) * M + t) * 16;
+        for (int r = 0; r < live; ++r) {
+          const float* sg = sr[r] + g * 16;
+          int32x4_t q[4];
+          for (int u = 0; u < 4; ++u)
+            q[u] = vcvtnq_s32_f32(vminq_f32(vmaxq_f32(vmulq_f32(vld1q_f32(sg + 4 * u), iv[r]), nlim), lim));
+          const int16x8_t h0 = vcombine_s16(vmovn_s32(q[0]), vmovn_s32(q[1]));
+          const int16x8_t h1 = vcombine_s16(vmovn_s32(q[2]), vmovn_s32(q[3]));
+          vst1q_s8(o + r * 16, vcombine_s8(vmovn_s16(h0), vmovn_s16(h1)));
+        }
+        for (int r = live; r < 4; ++r) vst1q_s8(o + r * 16, z);
+      }
     }
+  }
+  for (; t < t1; ++t) toNpu8Row(x, ld, rows, M, K, dst, xs, t);
+}
+
+inline void zeroNpu8Tail(int8_t* dst, float* xs, int rows, int M, int K) {
+  const int live_pad = std::min(M, (rows + 3) & ~3);
+  if (live_pad < M) {
+    for (int t = live_pad; t < M; ++t) xs[t] = 0.f;
+    const int ng = K / 16;
+    const size_t bytes = size_t(M - live_pad) * 16;
+    for (int g = 0; g < ng; ++g) std::memset(dst + (size_t(g) * M + live_pad) * 16, 0, bytes);
   }
 }
 
@@ -478,16 +713,272 @@ void toNpu4(const float* x, int ld, int rows, int M, int K, uint8_t* dst, int8_t
   for (int t = rows; t < M; ++t) xs[t] = 0.f;
 }
 
+/// Unpack [nb][N/4][M][4] float32 accumulators into [rows][ld] (or add into y when Add=true).
+/// Uses g4-outer x t4-inner tiling for contiguous 64B reads and writes; for nb > 1, stages
+/// 16x16 accumulators in L1 slice-by-slice to avoid 512KB/1MB-stride L1D set conflicts.
+/// Falls back to the original single-row loop when M < 4 or t1 - t0 < 4.
+template <bool Add = false>
+inline void fromNpu32Tile(const float* src, int M, int N, int nb, const float* xs, const float* ws, float* y, int ld,
+                          int t0, int t1) {
+  auto store4 = [](float* p, float32x4_t v) {
+    if constexpr (Add) {
+      // Materialize rounded (a * xs) * ws before adding to the residual stream so -O3 cannot
+      // contract vmulq_f32 + vaddq_f32 into fmla (preserves bit-exactness with hr[i] += tmp[i]).
+      __asm__("" : "+w"(v));
+      vst1q_f32(p, vaddq_f32(vld1q_f32(p), v));
+    } else {
+      vst1q_f32(p, v);
+    }
+  };
+  const int ng = N / 4;
+  const size_t stride = size_t(M) * size_t(N);
+  auto singleRange = [&](int a, int b) {
+    if (a >= b) return;
+    for (int g = 0; g < ng; ++g) {
+      const float32x4_t w = vld1q_f32(ws + g * 4);
+      const size_t off = size_t(g) * size_t(M) * 4;
+      for (int t = a; t < b; ++t) {
+        float32x4_t acc = vld1q_f32(src + off + size_t(t) * 4);
+        for (int bl = 1; bl < nb; ++bl)
+          acc = vaddq_f32(acc, vld1q_f32(src + size_t(bl) * stride + off + size_t(t) * 4));
+        store4(y + size_t(t) * ld + g * 4, vmulq_f32(vmulq_n_f32(acc, xs[t]), w));
+      }
+    }
+  };
+  if (M < 4 || t1 - t0 < 4) {
+    singleRange(t0, t1);
+    return;
+  }
+  int th = t0;
+  while (th < t1 && (th & 3) != 0) ++th;
+  const int te = th + ((t1 - th) & ~3);
+  if (th == te) {
+    singleRange(t0, t1);
+    return;
+  }
+  singleRange(t0, th);
+  int g = 0;
+  if (nb == 1) {
+    for (; g + 4 <= ng; g += 4) {
+      const float32x4_t w0 = vld1q_f32(ws + g * 4);
+      const float32x4_t w1 = vld1q_f32(ws + g * 4 + 4);
+      const float32x4_t w2 = vld1q_f32(ws + g * 4 + 8);
+      const float32x4_t w3 = vld1q_f32(ws + g * 4 + 12);
+      const int c = g * 4;
+      const float* p0 = src + size_t(g) * size_t(M) * 4;
+      const float* p1 = p0 + size_t(M) * 4;
+      const float* p2 = p1 + size_t(M) * 4;
+      const float* p3 = p2 + size_t(M) * 4;
+      for (int t = th; t < te; t += 4) {
+        const size_t to = size_t(t) * 4;
+        const float32x4_t x0 = vdupq_n_f32(xs[t]);
+        const float32x4_t x1 = vdupq_n_f32(xs[t + 1]);
+        const float32x4_t x2 = vdupq_n_f32(xs[t + 2]);
+        const float32x4_t x3 = vdupq_n_f32(xs[t + 3]);
+        float* y0 = y + size_t(t) * ld + c;
+        float* y1 = y0 + ld;
+        float* y2 = y1 + ld;
+        float* y3 = y2 + ld;
+        const float32x4_t a00 = vld1q_f32(p0 + to), a01 = vld1q_f32(p0 + to + 4), a02 = vld1q_f32(p0 + to + 8),
+                          a03 = vld1q_f32(p0 + to + 12);
+        const float32x4_t a10 = vld1q_f32(p1 + to), a11 = vld1q_f32(p1 + to + 4), a12 = vld1q_f32(p1 + to + 8),
+                          a13 = vld1q_f32(p1 + to + 12);
+        const float32x4_t a20 = vld1q_f32(p2 + to), a21 = vld1q_f32(p2 + to + 4), a22 = vld1q_f32(p2 + to + 8),
+                          a23 = vld1q_f32(p2 + to + 12);
+        const float32x4_t a30 = vld1q_f32(p3 + to), a31 = vld1q_f32(p3 + to + 4), a32 = vld1q_f32(p3 + to + 8),
+                          a33 = vld1q_f32(p3 + to + 12);
+        store4(y0, vmulq_f32(vmulq_f32(a00, x0), w0));
+        store4(y0 + 4, vmulq_f32(vmulq_f32(a10, x0), w1));
+        store4(y0 + 8, vmulq_f32(vmulq_f32(a20, x0), w2));
+        store4(y0 + 12, vmulq_f32(vmulq_f32(a30, x0), w3));
+        store4(y1, vmulq_f32(vmulq_f32(a01, x1), w0));
+        store4(y1 + 4, vmulq_f32(vmulq_f32(a11, x1), w1));
+        store4(y1 + 8, vmulq_f32(vmulq_f32(a21, x1), w2));
+        store4(y1 + 12, vmulq_f32(vmulq_f32(a31, x1), w3));
+        store4(y2, vmulq_f32(vmulq_f32(a02, x2), w0));
+        store4(y2 + 4, vmulq_f32(vmulq_f32(a12, x2), w1));
+        store4(y2 + 8, vmulq_f32(vmulq_f32(a22, x2), w2));
+        store4(y2 + 12, vmulq_f32(vmulq_f32(a32, x2), w3));
+        store4(y3, vmulq_f32(vmulq_f32(a03, x3), w0));
+        store4(y3 + 4, vmulq_f32(vmulq_f32(a13, x3), w1));
+        store4(y3 + 8, vmulq_f32(vmulq_f32(a23, x3), w2));
+        store4(y3 + 12, vmulq_f32(vmulq_f32(a33, x3), w3));
+      }
+    }
+  } else {
+    alignas(64) float acc_buf[16][16];
+    for (; g + 4 <= ng; g += 4) {
+      const float32x4_t w0 = vld1q_f32(ws + g * 4);
+      const float32x4_t w1 = vld1q_f32(ws + g * 4 + 4);
+      const float32x4_t w2 = vld1q_f32(ws + g * 4 + 8);
+      const float32x4_t w3 = vld1q_f32(ws + g * 4 + 12);
+      const int c = g * 4;
+      for (int tb = th; tb < te; tb += 16) {
+        const int tc = std::min(16, te - tb);
+        for (int bl = 0; bl < nb; ++bl) {
+          const float* base = src + size_t(bl) * stride + size_t(g) * size_t(M) * 4 + size_t(tb) * 4;
+          const float* p0 = base;
+          const float* p1 = p0 + size_t(M) * 4;
+          const float* p2 = p1 + size_t(M) * 4;
+          const float* p3 = p2 + size_t(M) * 4;
+          if (bl == 0) {
+            for (int r = 0; r < tc; ++r) {
+              const size_t ro = size_t(r) * 4;
+              vst1q_f32(acc_buf[r], vld1q_f32(p0 + ro));
+              vst1q_f32(acc_buf[r] + 4, vld1q_f32(p1 + ro));
+              vst1q_f32(acc_buf[r] + 8, vld1q_f32(p2 + ro));
+              vst1q_f32(acc_buf[r] + 12, vld1q_f32(p3 + ro));
+            }
+          } else {
+            for (int r = 0; r < tc; ++r) {
+              const size_t ro = size_t(r) * 4;
+              vst1q_f32(acc_buf[r], vaddq_f32(vld1q_f32(acc_buf[r]), vld1q_f32(p0 + ro)));
+              vst1q_f32(acc_buf[r] + 4, vaddq_f32(vld1q_f32(acc_buf[r] + 4), vld1q_f32(p1 + ro)));
+              vst1q_f32(acc_buf[r] + 8, vaddq_f32(vld1q_f32(acc_buf[r] + 8), vld1q_f32(p2 + ro)));
+              vst1q_f32(acc_buf[r] + 12, vaddq_f32(vld1q_f32(acc_buf[r] + 12), vld1q_f32(p3 + ro)));
+            }
+          }
+        }
+        for (int r = 0; r < tc; ++r) {
+          const float32x4_t xv = vdupq_n_f32(xs[tb + r]);
+          float* yr = y + size_t(tb + r) * ld + c;
+          store4(yr, vmulq_f32(vmulq_f32(vld1q_f32(acc_buf[r]), xv), w0));
+          store4(yr + 4, vmulq_f32(vmulq_f32(vld1q_f32(acc_buf[r] + 4), xv), w1));
+          store4(yr + 8, vmulq_f32(vmulq_f32(vld1q_f32(acc_buf[r] + 8), xv), w2));
+          store4(yr + 12, vmulq_f32(vmulq_f32(vld1q_f32(acc_buf[r] + 12), xv), w3));
+        }
+      }
+    }
+  }
+  for (; g < ng; ++g) {
+    const float32x4_t w = vld1q_f32(ws + g * 4);
+    const size_t off = size_t(g) * size_t(M) * 4;
+    for (int t = th; t < te; ++t) {
+      float32x4_t acc = vld1q_f32(src + off + size_t(t) * 4);
+      for (int bl = 1; bl < nb; ++bl)
+        acc = vaddq_f32(acc, vld1q_f32(src + size_t(bl) * stride + off + size_t(t) * 4));
+      store4(y + size_t(t) * ld + g * 4, vmulq_f32(vmulq_n_f32(acc, xs[t]), w));
+    }
+  }
+  singleRange(te, t1);
+}
+
+/// Same arithmetic as cpu::addNormedRotated/addNormedPlain using a precomputed rms factor r.
+inline void addNormedWithRms(float* h, float* x, const float* g, const float* s0, int n, float r, bool rotated) {
+  const float32x4_t rv = vdupq_n_f32(r);
+  if (rotated) {
+    int i = 0;
+    for (; i + 8 <= n; i += 8) {
+      const float32x4_t x0 = vmulq_f32(vmulq_f32(vld1q_f32(x + i), rv), vld1q_f32(g + i));
+      const float32x4_t x1 = vmulq_f32(vmulq_f32(vld1q_f32(x + i + 4), rv), vld1q_f32(g + i + 4));
+      vst1q_f32(x + i, vmulq_f32(x0, vld1q_f32(s0 + i)));
+      vst1q_f32(x + i + 4, vmulq_f32(x1, vld1q_f32(s0 + i + 4)));
+    }
+    for (; i < n; ++i) x[i] = x[i] * r * g[i] * s0[i];
+    cpu::fwht(x, n);
+    const float k = 1.f / std::sqrt(float(n));
+    const float32x4_t kv = vdupq_n_f32(k);
+    for (i = 0; i + 8 <= n; i += 8) {
+      vst1q_f32(x + i, vmulq_f32(vld1q_f32(x + i), kv));
+      vst1q_f32(x + i + 4, vmulq_f32(vld1q_f32(x + i + 4), kv));
+    }
+    for (; i < n; ++i) x[i] *= k;
+    for (i = 0; i + 8 <= n; i += 8) {
+      vst1q_f32(h + i, vaddq_f32(vld1q_f32(h + i), vld1q_f32(x + i)));
+      vst1q_f32(h + i + 4, vaddq_f32(vld1q_f32(h + i + 4), vld1q_f32(x + i + 4)));
+    }
+    for (; i < n; ++i) h[i] += x[i];
+  } else {
+    int i = 0;
+    for (; i + 8 <= n; i += 8) {
+      vst1q_f32(h + i, vfmaq_f32(vld1q_f32(h + i), vmulq_f32(vld1q_f32(x + i), rv), vld1q_f32(g + i)));
+      vst1q_f32(h + i + 4, vfmaq_f32(vld1q_f32(h + i + 4), vmulq_f32(vld1q_f32(x + i + 4), rv), vld1q_f32(g + i + 4)));
+    }
+    for (; i < n; ++i) h[i] = std::fma(x[i] * r, g[i], h[i]);
+  }
+}
+
+/// Unpack rows [tb, tb + tc) (tc <= 4) into a contiguous L1/L2 buffer while accumulating the
+/// exact scalar-order double sum of squares so sandwich_norm skips the rmsFactor pass.
+inline void unpack4WithSumSq(const float* src, int M, int N, int nb, const float* xs, const float* ws, float* buf,
+                             int tb, int tc, double ss[4]) {
+  const int ng = N / 4;
+  const size_t stride = size_t(M) * size_t(N);
+  ss[0] = ss[1] = ss[2] = ss[3] = 0.0;
+  auto acc_sq = [](double& s, float32x4_t v) {
+    const float64x2_t lo = vcvt_f64_f32(vget_low_f32(v)), hi = vcvt_high_f64_f32(v);
+    const float64x2_t p0 = vmulq_f64(lo, lo), p1 = vmulq_f64(hi, hi);
+    s += vgetq_lane_f64(p0, 0);
+    s += vgetq_lane_f64(p0, 1);
+    s += vgetq_lane_f64(p1, 0);
+    s += vgetq_lane_f64(p1, 1);
+  };
+  if (nb == 1 && tc == 4) {
+    const float32x4_t x0 = vdupq_n_f32(xs[tb]), x1 = vdupq_n_f32(xs[tb + 1]);
+    const float32x4_t x2 = vdupq_n_f32(xs[tb + 2]), x3 = vdupq_n_f32(xs[tb + 3]);
+    double s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+    for (int g = 0; g < ng; ++g) {
+      const float32x4_t w = vld1q_f32(ws + g * 4);
+      const float* p = src + (size_t(g) * size_t(M) + size_t(tb)) * 4;
+      const float32x4_t v0 = vmulq_f32(vmulq_f32(vld1q_f32(p), x0), w);
+      const float32x4_t v1 = vmulq_f32(vmulq_f32(vld1q_f32(p + 4), x1), w);
+      const float32x4_t v2 = vmulq_f32(vmulq_f32(vld1q_f32(p + 8), x2), w);
+      const float32x4_t v3 = vmulq_f32(vmulq_f32(vld1q_f32(p + 12), x3), w);
+      const int c = g * 4;
+      vst1q_f32(buf + c, v0);
+      vst1q_f32(buf + size_t(N) + c, v1);
+      vst1q_f32(buf + size_t(2) * N + c, v2);
+      vst1q_f32(buf + size_t(3) * N + c, v3);
+      acc_sq(s0, v0);
+      acc_sq(s1, v1);
+      acc_sq(s2, v2);
+      acc_sq(s3, v3);
+    }
+    ss[0] = s0;
+    ss[1] = s1;
+    ss[2] = s2;
+    ss[3] = s3;
+    return;
+  }
+  for (int bl = 0; bl < nb; ++bl) {
+    const float* bsrc = src + size_t(bl) * stride + size_t(tb) * 4;
+    if (bl == 0) {
+      for (int g = 0; g < ng; ++g) {
+        const float* p = bsrc + size_t(g) * size_t(M) * 4;
+        const int c = g * 4;
+        for (int r = 0; r < tc; ++r) vst1q_f32(buf + size_t(r) * N + c, vld1q_f32(p + size_t(r) * 4));
+      }
+    } else {
+      for (int g = 0; g < ng; ++g) {
+        const float* p = bsrc + size_t(g) * size_t(M) * 4;
+        const int c = g * 4;
+        for (int r = 0; r < tc; ++r) {
+          float* dst = buf + size_t(r) * N + c;
+          vst1q_f32(dst, vaddq_f32(vld1q_f32(dst), vld1q_f32(p + size_t(r) * 4)));
+        }
+      }
+    }
+  }
+  for (int r = 0; r < tc; ++r) {
+    float* row = buf + size_t(r) * N;
+    const float32x4_t xv = vdupq_n_f32(xs[tb + r]);
+    double s = 0;
+    for (int g = 0; g < ng; ++g) {
+      const int c = g * 4;
+      const float32x4_t v = vmulq_f32(vmulq_f32(vld1q_f32(row + c), xv), vld1q_f32(ws + c));
+      vst1q_f32(row + c, v);
+      acc_sq(s, v);
+    }
+    ss[r] = s;
+  }
+}
+
 /// The NPU's float32 accumulators, [N/4][M][4], times the row's input scale
 /// and the channel's weight scale. Rows t0..t1 (all: t1 < 0).
 void fromNpu32(const float* src, int M, int rows, int N, const float* xs, const float* ws, float* y, int ld,
                int t0 = 0, int t1 = -1) {
   if (t1 < 0) t1 = rows;
-  for (int g = 0; g < N / 4; ++g) {
-    const float32x4_t w = vld1q_f32(ws + g * 4);
-    for (int t = t0; t < t1; ++t)  // (a x_scale) w_scale, as before
-      vst1q_f32(y + size_t(t) * ld + g * 4, vmulq_f32(vmulq_n_f32(vld1q_f32(src + (size_t(g) * M + t) * 4), xs[t]), w));
-  }
+  fromNpu32Tile(src, M, N, 1, xs, ws, y, ld, t0, t1);
 }
 
 /// The unnormalised Walsh-Hadamard transform in place (Sylvester order, n a
@@ -566,7 +1057,7 @@ struct Model::Impl {
   // kFour: a row of each sequence at once (decodeBatch), M = LoadOptions::sequences.
   enum { kOne = 0, kTwo = 1, kTail16 = 2, kTail32 = 3, kTail48 = 4, kBlock = 5, kBlock2 = 6, kFour = 7, kPasses = 8 };
   struct Lin {
-    std::unique_ptr<Conv2d> conv[kPasses];
+    std::shared_ptr<Conv2d> conv[kPasses];
     int K = 0, N = 0;
     const float* ws = nullptr;  // w8: the weight scale of each output channel
     // w4: int4 weights, the input channels in blocks of kb (each block's sum
@@ -576,7 +1067,7 @@ struct Model::Impl {
     // input channels (planKSplit), their partial sums added up in getOut.
     bool w4 = false;
     int kb = 0, nb = 0;
-    std::vector<std::unique_ptr<Conv2d>> blk[kPasses];
+    std::vector<std::shared_ptr<Conv2d>> blk[kPasses];
   };
   // The NPU buffers of one pass shape.
   struct Pass {
@@ -600,7 +1091,7 @@ struct Model::Impl {
     const float *sand_op = nullptr, *sand_ffn = nullptr;
     Lin in_proj, out_proj, gate_up, down;
     Lin ab;  // w4: int8 rows beside the int4 rest of in_proj (Gated DeltaNet: the a and b gates; LFM3: the head gates)
-    std::unique_ptr<Program> prog[kPasses][4];
+    std::shared_ptr<Program> prog[kPasses][4];
     // Gated DeltaNet: two copies of the state, `cur` the live one (a
     // speculative step writes its first token's state to the other, kept
     // when its draft is rejected).
@@ -647,6 +1138,7 @@ struct Model::Impl {
   std::unique_ptr<WeightFile> wf;
 
   int H = 0, I = 0, V = 0, NL = 0;
+  int physLayers = 0, loops = 1;  // physical layers and their passes (Nanbeige's looped layers)
   // The layers this board runs, [L0, L1) of the model's NL: `layers` holds those. All of them,
   // or the first ones (the front board: no head), or the rest (behind a front board).
   int L0 = 0, L1 = 0;
@@ -667,6 +1159,7 @@ struct Model::Impl {
   // projection, gate_rows of them (the heads, padded to whole NPU output groups)
   bool head_gate = false;
   int gate_rows = 0;
+  bool mlp_gelu = false;  // the MLP's gate activation: gelu (Spark) or silu (the others)
   int scK = 0;  // the short convolution layers' taps (LFM3)
   // Rotary tables (each attention layer names one), and the rotary positions: three per
   // position (temporal, height, width; one number for text).
@@ -742,7 +1235,7 @@ struct Model::Impl {
   int pos = 0;
 
   // float32 scratch, a block of rows each
-  LineVec h, xn, proj, mix, tmp, gu, mid, logits, q, tmp_down;
+  LineVec h, xn, proj, mix, tmp, gu, mid, logits, q, tmp_down, io_buf4;
   LineVec h2;  // feedOverlap: the other block's residual stream
   static constexpr int kAttnSpan = 512;    // positions per attention task
   static constexpr int kAttnRows = 16;     // rows of a prompt block per attention task
@@ -866,19 +1359,19 @@ struct Model::Impl {
         const int k0 = ks_plan.sliceOffset(b), kn = ks_plan.sliceWidth(b, K);
         const uint8_t* slice = t.data + size_t(k0);
         L.blk[kOne].push_back(
-            std::make_unique<Conv2d>(*bdev, linearDesc(kn, N, 1, w8, size_t(K)), slice, nullptr, ncore));
+            std::make_shared<Conv2d>(*bdev, linearDesc(kn, N, 1, w8, size_t(K)), slice, nullptr, ncore));
         for (int k = kTwo; k < kPasses; ++k)
           if (pass[k].used)
-            L.blk[k].push_back(std::make_unique<Conv2d>(*bdev, linearDesc(kn, N, pass[k].M, w8, size_t(K)), slice,
+            L.blk[k].push_back(std::make_shared<Conv2d>(*bdev, linearDesc(kn, N, pass[k].M, w8, size_t(K)), slice,
                                                         nullptr, ncore, *L.blk[kOne][size_t(b)]));
       }
       return L;
     }
     const uint8_t* w = t.data;
-    L.conv[kOne] = std::make_unique<Conv2d>(*bdev, linearDesc(K, N, 1, w8), w, nullptr, ncore);
+    L.conv[kOne] = std::make_shared<Conv2d>(*bdev, linearDesc(K, N, 1, w8), w, nullptr, ncore);
     for (int k = kTwo; k < kPasses; ++k)
       if (pass[k].used)
-        L.conv[k] = std::make_unique<Conv2d>(*bdev, linearDesc(K, N, pass[k].M, w8), w, nullptr, ncore,
+        L.conv[k] = std::make_shared<Conv2d>(*bdev, linearDesc(K, N, pass[k].M, w8), w, nullptr, ncore,
                                              *L.conv[kOne]);
     return L;
   }
@@ -918,8 +1411,8 @@ struct Model::Impl {
         d.float_output = false;
         d.int4 = true;
         d.signed_weights = false;
-        L.blk[k].push_back(k == kOne ? std::make_unique<Conv2d>(*bdev, d, w.data(), nullptr, ncore)
-                                     : std::make_unique<Conv2d>(*bdev, d, w.data(), nullptr, ncore,
+        L.blk[k].push_back(k == kOne ? std::make_shared<Conv2d>(*bdev, d, w.data(), nullptr, ncore)
+                                     : std::make_shared<Conv2d>(*bdev, d, w.data(), nullptr, ncore,
                                                                 *L.blk[kOne][size_t(b)]));
       }
     }
@@ -997,7 +1490,7 @@ struct Model::Impl {
     Buffer* in4[4] = {P.x4.get(), P.mix4.get(), P.x4.get(), P.mid4.get()};
     for (int s = 0; s < 4; ++s) {
       Lin& lin = *st[s].lin;
-      L.prog[k][s] = std::make_unique<Program>(L.dom ? *dev1 : dev, ncore);
+      L.prog[k][s] = std::make_shared<Program>(L.dom ? *dev1 : dev, ncore);
       if (lin.w4) {  // every block (and the a/b gates beside them) in one job
         const size_t W = 2 * M;
 
@@ -1043,8 +1536,11 @@ struct Model::Impl {
   void load(const std::string& dir) {
     const json::Value m = json::parse(readFile(dir + "/model.json"));
     if (m.at("format").string() != "rcdl-llm") fail(dir + "/model.json: not an rcdl language model");
-    if (m.at("version").integer() != 1) fail("model format version " + std::to_string(m.at("version").integer()) +
-                                             " (this build reads 1): convert the model again");
+    // 2: the same format with looped layers or another MLP activation in it ("loops", "mlp_act"),
+    // which an engine that reads 1 only would leave out without a word.
+    const int version = m.at("version").integer();
+    if (version != 1 && version != 2)
+      fail("model format version " + std::to_string(version) + " (this build reads 1 and 2): convert the model again");
     info.arch = m.at("arch").string();
     info.precision = m.at("precision").string();
     if (info.arch != "qwen35_hybrid" && info.arch != "qwen3_dense" && info.arch != "lfm3_hybrid")
@@ -1061,7 +1557,17 @@ struct Model::Impl {
     H = c.at("hidden").integer();
     I = c.at("intermediate").integer();
     V = c.at("vocab").integer();
-    NL = c.at("layers").integer();
+    physLayers = c.at("layers").integer();
+    loops = 1;
+    if (const json::Value* lv = c.find("loops")) {
+      if (lv->type != json::Value::kNumber || lv->integer() < 1 || lv->integer() > 4)
+        fail("loops: 1 to 4 passes over the layers expected");
+      loops = lv->integer();
+    }
+    NL = physLayers * loops;
+    if (loops > 1 && c.find("mtp") != nullptr) fail("looped layers with a draft layer: not supported");
+    if (loops > 1 && (!opt.front.empty() || opt.front_layers)) fail("looped layers: one board");
+    if (loops > 1) opt.overlap = false;  // (the norm between passes is a barrier)
     eps = float(c.at("rms_eps").number());
     if (const json::Value* g = c.find("gdn")) {  // (none: a dense model)
       gHeads = g->at("v_heads").integer();
@@ -1150,6 +1656,11 @@ struct Model::Impl {
     }
     const json::Value* sn = c.find("sandwich_norm");
     const bool sandwich = sn && sn->b;
+    if (const json::Value* ma = c.find("mlp_act")) {
+      if (ma->type != json::Value::kString) fail("mlp_act must be a string");
+      if (ma->str == "gelu") mlp_gelu = true;
+      else if (ma->str != "silu") fail("mlp_act: silu or gelu");
+    }
     rpos.assign(size_t(opt.max_context) * 3, 0);
     if (H % 8 || I % 8 || gHeads * gDim % 8 || aHeads * aDim % 8) fail("channel counts must be multiples of 8");
     if (aHeads % aKv || aHeads / aKv > 16) fail("attention: query heads must be a multiple (up to 16) of key heads");
@@ -1216,8 +1727,7 @@ struct Model::Impl {
           rm = (*rb)[0].integer();
           rblock = (*rb)[1].integer();
         }
-        if (rm * rblock != H || rblock & (rblock - 1) || (gHeads * gDim) & (gHeads * gDim - 1) ||
-            (aHeads * aDim) & (aHeads * aDim - 1))
+        if (rm * rblock != H || rblock & (rblock - 1))
           fail("rotations need power-of-2 widths (the residual one in blocks)");
         if (sandwich && rm != 1) fail("sandwich norms with a residual rotation in blocks: not handled");
         if (rm > 1) o_res = f32("rot.o0", {rm, rm});
@@ -1247,17 +1757,19 @@ struct Model::Impl {
     final_norm = f32("final_norm", {H});
 
     const json::Value& types = c.at("layer_types");
-    if (int(types.size()) != NL) fail("layer_types does not match the layer count");
+    if (int(types.size()) != physLayers) fail("layer_types does not match the layer count");
     layers.resize(size_t(L1 - L0));
     size_t bytes = 0;
-    if (opt.address_space_split < 0 || opt.address_space_split >= NL) fail("address_space_split: a layer index");
+    if (opt.address_space_split < 0 || opt.address_space_split >= (loops > 1 ? physLayers : NL))
+      fail("address_space_split: a layer index");
     if (opt.address_space_split > 0) dev1 = std::make_unique<npu::Device>(npu::Device::open(dev.path(), 1));
-    for (int l = L0; l < L1; ++l) {
+    const int loadEnd = loops > 1 ? physLayers : L1;
+    for (int l = L0; l < loadEnd; ++l) {
       Layer& L = layers[size_t(l - L0)];
       L.dom = dev1 && l >= opt.address_space_split;
       bdev = L.dom ? dev1.get() : &dev;
       const std::string p = "l" + std::to_string(l) + ".";
-      const std::string& ty = types[size_t(l)].string();
+      const std::string& ty = types[size_t(l % physLayers)].string();
       if (ty == "attention" || ty == "sliding_attention") {
         const auto r = rope_of.find(ty);
         if (r == rope_of.end()) fail("layer " + std::to_string(l) + ": no rotary table for " + ty);
@@ -1299,6 +1811,17 @@ struct Model::Impl {
       }
       for (const Lin* x : {&L.in_proj, &L.out_proj, &L.gate_up, &L.down, &L.ab})
         bytes += x->w4 ? size_t(x->K) * x->N / 2 : size_t(x->K) * x->N * ieb();
+    }
+    if (loops > 1) {  // logical layers: the physical layers one after another, `loops` times; shared weights
+      for (int q = 1; q < loops; ++q)
+        for (int i = 0; i < physLayers; ++i) {
+          Layer& src = layers[size_t(i)];
+          Layer& dst = layers[size_t(q * physLayers + i)];
+          dst = src;
+          for (int k = 0; k < kPasses; ++k)
+            for (int s4 = 0; s4 < 4; ++s4) dst.prog[k][s4].reset();
+          if (src.attn && !src.window) dst.attn_index = n_attn++;
+        }
     }
     bdev = &dev;
     if (mtp) {
@@ -1450,6 +1973,7 @@ struct Model::Impl {
     mid.assign(C * I, 0.f);
     q.assign(C * aHeads * aDim, 0.f);
     tmp_down.assign(size_t(threads) * I, 0.f);  // (one per worker: rotateDown's scratch)
+    io_buf4.assign(size_t(threads) * 4 * size_t(H), 0.f);  // (4-row L1/L2 buffer for fused sandwich_norm)
     logits.assign(size_t(V), 0.f);
     if (gHeads) {
       const size_t R = size_t(gHeads / gKHeads), D = size_t(gDim);
@@ -1602,7 +2126,10 @@ struct Model::Impl {
       embedRow(toks[r], &h[size_t(r) * H]);
     }
     const int k = n == 1 ? kOne : kFour;
-    for (int l = L0; l < L1; ++l) layerForward(layers[size_t(l - L0)], k, n, 0, h.data(), false, sq, prow);
+    for (int l = L0; l < L1; ++l) {
+      if (isLoopBoundary(l)) loopNormRows(h.data(), n);
+      layerForward(layers[size_t(l - L0)], k, n, 0, h.data(), false, sq, prow);
+    }
     for (int r = 0; r < n; ++r) finalNorm(&h[size_t(r) * H], &xn[size_t(r) * H], final_norm);
     Pass& P = pass[k];
     put(P, *P.x, xn.data(), H, n, H);
@@ -2101,55 +2628,126 @@ struct Model::Impl {
   }
 
   /// A sliding-window layer's attention, rows pos0 .. pos0+rows-1 (their keys and values already in
-  /// the cache): each (row, kv head) a task of its own over the key tiles holding its window (the
-  /// window's keys and at most 15 on each side, masked), so a token gives the same bits fed alone
-  /// or in a block. The group's query vectors in fours (qkTile / pvTile, as attention()).
+  /// the cache): batched up to kAttnRows rows per task so each key/value tile converts fp16 -> fp32
+  /// once across the batch, with kvh-major scheduling for L2/L3 residency. Every query vector's sums
+  /// run in the same order as a single row, so a token gives the same bits fed alone or in a block.
   void attentionLocal(Layer& L, int rows, int pos0, int r0) {
-    const int D = aDim, QH = aHeads * D, group = aHeads / aKv, nv4 = (group + 3) / 4 * 4, W = L.window;
+    const int D = aDim, QH = aHeads * D, group = aHeads / aKv, W = L.window;
     const float scale = 1.f / std::sqrt(float(D));
-    pool->run(rows * aKv, [&](int task, int w) {
-      const int t = task / aKv, kvh = task % aKv, p = pos0 + t;
-      const int lo = std::max(0, p - W + 1), j0 = lo / 16 * 16, jn = (p / 16 + 1) * 16 - j0;  // keys j0 ..
+    const int max_span = std::min(L.ring, kAttnSpan);
+    const int max_br = std::max(1, std::min(kAttnRows, max_span - W - 30));
+    const int nb = (rows + max_br - 1) / max_br;
+    auto runBatch = [&](int kvh, int bi, int w) {
+      const int tb = bi * max_br, br = std::min(max_br, rows - tb);
+      const int nv = br * group, nv4 = (nv + 3) / 4 * 4;
+      const int p_first = pos0 + tb, p_last = p_first + br - 1;
+      const int lo_min = std::max(0, p_first - W + 1);
+      const int j0 = lo_min / 16 * 16, j1 = (p_last / 16 + 1) * 16, jn_all = j1 - j0;
+      const int s0 = j0 % L.ring;
       AttnScratch& ws = attn_ws[size_t(w)];
-      std::memcpy(ws.q.data(), &q[(size_t(t) * aHeads + size_t(kvh) * group) * D], sizeof(float) * size_t(group) * D);
-      std::fill(ws.q.begin() + long(group) * D, ws.q.begin() + long(nv4) * D, 0.f);
-      const int s0 = j0 % L.ring;                 // the keys j0 .. j0+jn-1 in slots s0 .. s0+jn-1
-      const half* kt = &L.kc[rkAt(L, s0, kvh, 0)];  // the tiles, [jn/16][D][16]
-      for (int j = 0; j < jn; j += 16)
-        for (int m = 0; m < nv4; m += 4)
-          qkTile(&ws.q[size_t(m) * D], D, kt + size_t(j / 16) * D * 16, &ws.s[size_t(m) * kAttnSpan + size_t(j)],
-                 kAttnSpan);
-      float sum[16];
+      int row_lo[kAttnRows], row_end[kAttnRows], row_j0[kAttnRows], row_j1[kAttnRows];
+      for (int r = 0; r < br; ++r) {
+        const int p = p_first + r;
+        row_lo[r] = std::max(0, p - W + 1) - j0;
+        row_end[r] = p - j0 + 1;
+        row_j0[r] = row_lo[r] / 16 * 16;
+        row_j1[r] = ((p / 16 + 1) * 16) - j0;
+        std::memcpy(&ws.q[size_t(r) * group * D], &q[(size_t(tb + r) * aHeads + size_t(kvh) * group) * D],
+                    sizeof(float) * size_t(group) * D);
+      }
+      if (nv < nv4) std::fill(&ws.q[size_t(nv) * D], &ws.q[size_t(nv4) * D], 0.f);
+      const bool conv_once = nv4 > 4;
+      const half* kt_base = &L.kc[rkAt(L, s0, kvh, 0)];
+      // Compute active [g_j0, g_j1) per group of 4 vectors
+      int g_j0[kAttnRows * 4], g_j1[kAttnRows * 4];
+      for (int m = 0; m < nv4; m += 4) {
+        int a = jn_all, b = 0;
+        for (int u = 0; u < 4 && m + u < nv; ++u) {
+          const int r = (m + u) / group;
+          a = std::min(a, row_j0[r]);
+          b = std::max(b, row_j1[r]);
+        }
+        g_j0[m / 4] = a;
+        g_j1[m / 4] = b;
+      }
+      for (int j = 0; j < jn_all; j += 16) {
+        const half* kt16 = kt_base + size_t(j / 16) * D * 16;
+        if (conv_once) {
+          for (int i = 0; i < D * 16; i += 8) {
+            const float16x8_t x = vld1q_f16(kt16 + i);
+            vst1q_f32(&ws.kt[size_t(i)], vcvt_f32_f16(vget_low_f16(x)));
+            vst1q_f32(&ws.kt[size_t(i) + 4], vcvt_high_f32_f16(x));
+          }
+        }
+        for (int m = 0; m < nv4; m += 4) {
+          if (j < g_j0[m / 4] || j >= g_j1[m / 4]) continue;
+          float* sm = &ws.s[size_t(m) * kAttnSpan + size_t(j)];
+          if (conv_once)
+            qkTile(&ws.q[size_t(m) * D], D, ws.kt.data(), sm, kAttnSpan);
+          else
+            qkTile(&ws.q[size_t(m) * D], D, kt16, sm, kAttnSpan);
+        }
+      }
+      float sum[kAttnRows * 16];
+      float hg_cache[kAttnRows * 16];
       for (int m = 0; m < nv4; ++m) {
         float* pm = &ws.p[size_t(m / 4) * kAttnSpan * 4 + size_t(m % 4)];
-        if (m < group) {
+        const int ga = g_j0[m / 4], gb = g_j1[m / 4];
+        if (m < nv) {
+          const int r = m / group, rj0 = row_j0[r], rj1 = row_j1[r];
+          for (int j = ga; j < rj0; ++j) pm[size_t(j) * 4] = 0.f;
           float mx;
-          sum[m] = windowSoftmax(&ws.s[size_t(m) * kAttnSpan], lo - j0, p - j0 + 1, jn, scale, pm, mx);
+          sum[m] = windowSoftmax(&ws.s[size_t(m) * kAttnSpan + size_t(rj0)], row_lo[r] - rj0, row_end[r] - rj0,
+                                 rj1 - rj0, scale, pm + size_t(rj0) * 4, mx);
+          for (int j = rj1; j < gb; ++j) pm[size_t(j) * 4] = 0.f;
+          if (!gated) {
+            const int hh = kvh * group + (m % group);
+            hg_cache[m] = head_gate ? headGate(r0 + tb + r, hh) : 1.f;
+          }
         } else {
-          for (int j = 0; j < jn; ++j) pm[size_t(j) * 4] = 0.f;  // the padding vectors: no weight
+          for (int j = ga; j < gb; ++j) pm[size_t(j) * 4] = 0.f;
         }
       }
       float o[4 * 16];
       for (int d = 0; d < D; d += 16) {
-        const half* vt = &L.vc[rvAt(L, s0, kvh, d)];  // dims d .. d+15 over the keys, [jn][16]
+        const half* vt16 = &L.vc[rvAt(L, s0, kvh, d)];
+        if (conv_once) {
+          for (int i = 0; i < jn_all * 16; i += 8) {
+            const float16x8_t x = vld1q_f16(vt16 + i);
+            vst1q_f32(&ws.vt[size_t(i)], vcvt_f32_f16(vget_low_f16(x)));
+            vst1q_f32(&ws.vt[size_t(i) + 4], vcvt_high_f32_f16(x));
+          }
+        }
         for (int m = 0; m < nv4; m += 4) {
-          pvTile(&ws.p[size_t(m / 4) * kAttnSpan * 4], vt, jn, o, 16);
-          for (int u = 0; u < 4 && m + u < group; ++u) {
-            const int hh = kvh * group + m + u;
+          const int ga = g_j0[m / 4], gb = g_j1[m / 4];
+          const float* pg = &ws.p[size_t(m / 4) * kAttnSpan * 4 + size_t(ga) * 4];
+          if (conv_once)
+            pvTile(pg, ws.vt.data() + size_t(ga) * 16, gb - ga, o, 16);
+          else
+            pvTile(pg, vt16 + size_t(ga) * 16, gb - ga, o, 16);
+          for (int u = 0; u < 4 && m + u < nv; ++u) {
+            const int r = (m + u) / group, hh = kvh * group + (m + u) % group;
             const float inv = 1.f / sum[m + u];
-            float* out = &mix[size_t(r0 + t) * QH + size_t(hh) * D + d];
+            float* out = &mix[size_t(r0 + tb + r) * QH + size_t(hh) * D + d];
             if (gated) {
               float sg[16];
-              sigmoidN(&proj[size_t(r0 + t) * aProj + QH + size_t(hh) * D + d], sg, 16);
+              sigmoidN(&proj[size_t(r0 + tb + r) * aProj + QH + size_t(hh) * D + d], sg, 16);
               for (int i = 0; i < 16; ++i) out[i] = o[u * 16 + i] * inv * sg[i];
             } else {
-              const float hg = head_gate ? headGate(r0 + t, hh) : 1.f;
+              const float hg = hg_cache[m + u];
               for (int i = 0; i < 16; ++i) out[i] = o[u * 16 + i] * inv * hg;
             }
           }
         }
       }
-    });
+    };
+    if (aKv >= pool->size()) {
+      pool->run(aKv, [&](int kvh, int w) {
+        for (int bi = 0; bi < nb; ++bi) runBatch(kvh, bi, w);
+      });
+    } else {
+      pool->run(aKv * nb, [&](int task, int w) { runBatch(task / nb, task % nb, w); });
+    }
   }
 
   void attention(Layer& L, int rows, int pos0, int r0 = 0) {
@@ -2161,21 +2759,34 @@ struct Model::Impl {
     }
     attentionGlobal(L, rows, pos0, r0);
   }
-  /// The rows' queries (normed, rotated: into q) and their keys and values into the cache.
-  void attentionKV(Layer& L, int rows, int pos0, int r0) {
+  /// The rows' queries (normed, rotated: into q_dst, default q) and their keys and values into the
+  /// cache; when gate_dst is given, also saves only the output-gate slice (head_gate or gated).
+  /// When need_q is given, skips Q norm/RoPE and gate copy for positions where need_q[p] == 0.
+  void attentionKV(Layer& L, int rows, int pos0, int r0, float* q_dst = nullptr, float* gate_dst = nullptr,
+                   const uint8_t* need_q = nullptr) {
     const int P = aProj, D = aDim, QH = aHeads * D, KO = gated ? 2 * QH : QH;  // KO: the keys' offset
+    const int gate_off = (gated ? 2 : 1) * QH + 2 * aKv * D;
+    float* qout = q_dst ? q_dst : q.data();
     const Rope& rt = ropes[size_t(L.rope)];
     forRows(rows, [&](int t0, int t1, int) {
       for (int t = t0; t < t1; ++t) {
         const float* pr = &proj[size_t(r0 + t) * P];
         const int32_t* p3 = &rpos[size_t(pos0 + t) * 3];
-        for (int hh = 0; hh < aHeads; ++hh) {
-          float* qq = &q[(size_t(t) * aHeads + hh) * D];
-          if (L.q_norm)
-            rmsnorm(pr + hh * D, L.q_norm, qq, D, eps);
-          else
-            std::memcpy(qq, pr + hh * D, size_t(D) * sizeof(float));
-          rope(qq, p3, rt);
+        if (!need_q || need_q[pos0 + t]) {
+          for (int hh = 0; hh < aHeads; ++hh) {
+            float* qq = &qout[(size_t(t) * aHeads + hh) * D];
+            if (L.q_norm)
+              rmsnorm(pr + hh * D, L.q_norm, qq, D, eps);
+            else
+              std::memcpy(qq, pr + hh * D, size_t(D) * sizeof(float));
+            rope(qq, p3, rt);
+          }
+          if (gate_dst) {
+            if (gated)
+              std::memcpy(gate_dst + size_t(t) * QH, pr + QH, size_t(QH) * sizeof(float));
+            else if (head_gate)
+              std::memcpy(gate_dst + size_t(t) * aHeads, pr + gate_off, size_t(aHeads) * sizeof(float));
+          }
         }
         for (int kvh = 0; kvh < aKv; ++kvh) {
           float k[512];
@@ -2374,12 +2985,13 @@ struct Model::Impl {
 
   // ---- d1: a whole sequence through each layer before the next ---------------------
   /// encode()'s per-worker scratch: scores [vectors][keys], numerators [vectors/4][keys][4],
-  /// query vectors [vectors][dim] (vectors: a kv head's group rounded up to 4).
+  /// query vectors [vectors][dim], plus float32 key/value tiles converted once per same-mask batch.
   struct EncScratch {
-    LineVec s, p, q;
+    LineVec s, p, q, kt, vt;
   };
   std::vector<EncScratch> enc_ws;
-  LineVec enc_q, enc_proj;  // every position's queries (normed, rotated) and input projections
+  LineVec enc_q, enc_gate;  // every position's queries (normed, rotated) and output-gate slice
+  int encGateStride() const { return gated ? aHeads * aDim : head_gate ? aHeads : 0; }
   std::vector<float> last_h;           // the final norm's output after the last position fed
   // feedMixed: per position from emb_from_base, whether its row is the one given (else its token's embedding)
   const uint8_t* emb_from = nullptr;
@@ -2416,75 +3028,262 @@ struct Model::Impl {
     rope_delta = top + 1 - pos;  // the next position after the largest given
   }
 
-  /// A global layer's attention under d1's set mask, rows pos0.. of a sequence of n positions whose
-  /// keys and values are all in the cache, the rows' queries in q and projections in proj: position p
-  /// sees the keys [0, end) but [lo, hi): a state position (p < state) all n, a question's the state
-  /// and its own question (the keys [state, its start) are the questions before it). Sums in one
-  /// order per vector (qkTile, pvTile), the masked keys' numerators zero.
-  void attentionMasked(Layer& L, int rows, int pos0, int n, int state, const int32_t* qlo, const int32_t* qhi) {
+  /// A global layer's attention under d1's set mask for `rows` query positions (either contiguous
+  /// pos0 .. pos0+rows-1 when row_pos == nullptr, or arbitrary sorted positions row_pos[0..rows-1]).
+  /// Reads queries directly from enc_q and output gates from enc_gate, writes mix[0..rows*QH).
+  /// Groups consecutive same-mask rows into batches of up to 64 query vectors so each fp16 key/value
+  /// tile converts to fp32 once per batch, skips the masked-out [state, qlo) tiles, and dispatches
+  /// kvh-major for L2/L3 residency. Bit-exact with the per-row scalar/fp16 reference.
+  void attentionMasked(Layer& L, int rows, int pos0, int n, int state, const int32_t* qlo, const int32_t* qhi,
+                       const int32_t* row_pos = nullptr) {
     // (On the CPU at any length: the NPU's float16 scores and numerators, which a long causal prompt
     // takes, cost a state row reading thousands of keys both ways up to 1% of its output.)
-    const int D = aDim, QH = aHeads * D, group = aHeads / aKv, nv4 = (group + 3) / 4 * 4;
+    const int D = aDim, QH = aHeads * D, group = aHeads / aKv;
+    const int max_br = std::max(1, 64 / group);
+    const int nv_max = ((max_br * group + 3) / 4) * 4;
     const int npad = (n + 15) / 16 * 16;
     const float scale = 1.f / std::sqrt(float(D));
+    const int gstride = encGateStride();
+    auto posOf = [&](int t) { return row_pos ? row_pos[t] : pos0 + t; };
+    // state == -2: StartLux's prompt-bidirectional attention (every position sees the whole
+    // sequence); state >= 0: d1's set mask (a state position sees all, a question its state
+    // and itself).
+    auto seesAll = [&](int p) { return state == -2 || p < state; };
+    struct Batch {
+      int t0, br, end, lo, hi, skip0, skip1, jn, j_eff;
+    };
+    Batch batches[512];
+    int nb = 0;
+    for (int t = 0; t < rows;) {
+      const int p0 = posOf(t);
+      const bool is_st = seesAll(p0);
+      const int end = is_st ? n : qhi[p0], lo = is_st ? n : state, hi = is_st ? n : qlo[p0];
+      int e = t + 1;
+      while (e < rows && e - t < max_br) {
+        const int pe = posOf(e);
+        if (is_st ? !seesAll(pe) : (seesAll(pe) || qlo[pe] != hi)) break;
+        ++e;
+      }
+      const int jn = (end + 15) / 16 * 16;
+      const int s0 = (lo + 15) / 16 * 16, s1 = hi / 16 * 16;
+      const int skip0 = s0 < s1 ? s0 : jn, skip1 = s0 < s1 ? s1 : jn;
+      batches[nb++] = {t, e - t, end, lo, hi, skip0, skip1, jn, skip0 + (jn - skip1)};
+      t = e;
+    }
     if (enc_ws.size() < size_t(pool->size())) enc_ws.resize(size_t(pool->size()));
     for (EncScratch& ws : enc_ws) {
-      if (ws.s.size() < size_t(nv4) * npad) ws.s.resize(size_t(nv4) * npad), ws.p.resize(size_t(nv4) * npad);
-      if (ws.q.size() < size_t(nv4) * D) ws.q.resize(size_t(nv4) * D);
+      if (ws.s.size() < size_t(nv_max) * npad) ws.s.resize(size_t(nv_max) * npad), ws.p.resize(size_t(nv_max) * npad);
+      if (ws.q.size() < size_t(nv_max) * D) ws.q.resize(size_t(nv_max) * D);
+      if (ws.kt.size() < size_t(D) * 16) ws.kt.resize(size_t(D) * 16);
+      if (ws.vt.size() < size_t(npad) * 16) ws.vt.resize(size_t(npad) * 16);
     }
-    pool->run(rows * aKv, [&](int task, int w) {
-      const int t = task / aKv, kvh = task % aKv, p = pos0 + t;
-      const int end = p < state ? n : qhi[p], lo = p < state ? n : state, hi = p < state ? n : qlo[p];
-      const int jn = (end + 15) / 16 * 16;
+    auto runBatch = [&](int kvh, int bi, int w) {
+      const Batch& B = batches[bi];
+      const int nv = B.br * group, nv4 = (nv + 3) / 4 * 4;
+      const int jeff = B.j_eff;
       EncScratch& ws = enc_ws[size_t(w)];
-      std::memcpy(ws.q.data(), &q[(size_t(t) * aHeads + size_t(kvh) * group) * D], sizeof(float) * size_t(group) * D);
-      std::fill(ws.q.begin() + long(group) * D, ws.q.begin() + long(nv4) * D, 0.f);
-      for (int j = 0; j < jn; j += 16)
-        for (int m = 0; m < nv4; m += 4)
-          qkTile(&ws.q[size_t(m) * D], D, &L.kc[kAt(j, kvh, 0)], &ws.s[size_t(m) * npad + size_t(j)], size_t(npad));
-      float sum[16];
+      for (int r = 0; r < B.br; ++r) {
+        const int p = posOf(B.t0 + r);
+        std::memcpy(&ws.q[size_t(r) * group * D], &enc_q[(size_t(p) * aHeads + size_t(kvh) * group) * D],
+                    sizeof(float) * size_t(group) * D);
+      }
+      if (nv < nv4) std::fill(&ws.q[size_t(nv) * D], &ws.q[size_t(nv4) * D], 0.f);
+      const bool conv_once = nv4 > 4;
+      auto doQkRange = [&](int j_start, int j_end, int c_start) {
+        for (int j = j_start, c = c_start; j < j_end; j += 16, c += 16) {
+          const half* kt16 = &L.kc[kAt(j, kvh, 0)];
+          if (conv_once) {
+            for (int i = 0; i < D * 16; i += 8) {
+              const float16x8_t x = vld1q_f16(kt16 + i);
+              vst1q_f32(&ws.kt[size_t(i)], vcvt_f32_f16(vget_low_f16(x)));
+              vst1q_f32(&ws.kt[size_t(i) + 4], vcvt_high_f32_f16(x));
+            }
+            for (int m = 0; m < nv4; m += 4)
+              qkTile(&ws.q[size_t(m) * D], D, ws.kt.data(), &ws.s[size_t(m) * jeff + size_t(c)], size_t(jeff));
+          } else {
+            for (int m = 0; m < nv4; m += 4)
+              qkTile(&ws.q[size_t(m) * D], D, kt16, &ws.s[size_t(m) * jeff + size_t(c)], size_t(jeff));
+          }
+        }
+      };
+      doQkRange(0, B.skip0, 0);
+      if (B.skip1 < B.jn) doQkRange(B.skip1, B.jn, B.skip0);
+      float sum[64];
+      float hg_cache[64];
       for (int m = 0; m < nv4; ++m) {
-        float* pm = &ws.p[size_t(m / 4) * npad * 4 + size_t(m % 4)];
-        if (m < group)
-          sum[m] = maskedSoftmax(&ws.s[size_t(m) * npad], end, lo, hi, jn, scale, pm);
-        else
-          for (int j = 0; j < jn; ++j) pm[size_t(j) * 4] = 0.f;  // the padding vectors: no weight
+        float* pm = &ws.p[size_t(m / 4) * jeff * 4 + size_t(m % 4)];
+        if (m < nv) {
+          sum[m] = maskedSoftmaxCompact(&ws.s[size_t(m) * jeff], B.end, B.lo, B.hi, B.skip0, B.skip1, B.jn, scale, pm);
+          if (!gated) {
+            const int r = m / group, hh = kvh * group + (m % group), p = posOf(B.t0 + r);
+            hg_cache[m] = head_gate ? sigmoid(enc_gate[size_t(p) * gstride + size_t(hh)]) : 1.f;
+          }
+        } else {
+          for (int j = 0; j < jeff; ++j) pm[size_t(j) * 4] = 0.f;  // the padding vectors: no weight
+        }
       }
       float o[4 * 16];
+      const bool has_skip = B.skip0 < B.skip1;
       for (int d = 0; d < D; d += 16) {
-        const half* vt = &L.vc[vAt(0, kvh, d)];  // dims d .. d+15 over the keys, [j][16]
+        const half* vt16 = &L.vc[vAt(0, kvh, d)];  // dims d .. d+15 over the keys, [j][16]
+        if (conv_once || has_skip) {
+          for (int i = 0; i < B.skip0 * 16; i += 8) {
+            const float16x8_t x = vld1q_f16(vt16 + i);
+            vst1q_f32(&ws.vt[size_t(i)], vcvt_f32_f16(vget_low_f16(x)));
+            vst1q_f32(&ws.vt[size_t(i) + 4], vcvt_high_f32_f16(x));
+          }
+          if (has_skip) {
+            const half* vt_hi = vt16 + size_t(B.skip1) * 16;
+            float* dst_hi = &ws.vt[size_t(B.skip0) * 16];
+            for (int i = 0; i < (B.jn - B.skip1) * 16; i += 8) {
+              const float16x8_t x = vld1q_f16(vt_hi + i);
+              vst1q_f32(dst_hi + i, vcvt_f32_f16(vget_low_f16(x)));
+              vst1q_f32(dst_hi + i + 4, vcvt_high_f32_f16(x));
+            }
+          }
+        }
         for (int m = 0; m < nv4; m += 4) {
-          pvTile(&ws.p[size_t(m / 4) * npad * 4], vt, jn, o, 16);
-          for (int u = 0; u < 4 && m + u < group; ++u) {
-            const int hh = kvh * group + m + u;
+          if (conv_once || has_skip)
+            pvTile(&ws.p[size_t(m / 4) * jeff * 4], ws.vt.data(), jeff, o, 16);
+          else
+            pvTile(&ws.p[size_t(m / 4) * jeff * 4], vt16, jeff, o, 16);
+          for (int u = 0; u < 4 && m + u < nv; ++u) {
+            const int r = (m + u) / group, hh = kvh * group + (m + u) % group;
+            const int t = B.t0 + r, p = posOf(t);
             const float inv = 1.f / sum[m + u];
             float* out = &mix[size_t(t) * QH + size_t(hh) * D + d];
             if (gated) {
               float sg[16];
-              sigmoidN(&proj[size_t(t) * aProj + QH + size_t(hh) * D + d], sg, 16);
+              sigmoidN(&enc_gate[size_t(p) * gstride + size_t(hh) * D + d], sg, 16);
               for (int i = 0; i < 16; ++i) out[i] = o[u * 16 + i] * inv * sg[i];
             } else {
-              const float hg = head_gate ? headGate(t, hh) : 1.f;
+              const float hg = hg_cache[m + u];
               for (int i = 0; i < 16; ++i) out[i] = o[u * 16 + i] * inv * hg;
             }
           }
         }
       }
-    });
+    };
+    if (aKv >= pool->size()) {
+      pool->run(aKv, [&](int kvh, int w) {
+        for (int bi = 0; bi < nb; ++bi) runBatch(kvh, bi, w);
+      });
+    } else {
+      pool->run(aKv * nb, [&](int task, int w) { runBatch(task / nb, task % nb, w); });
+    }
+  }
+
+  /// Reverse-dependency pruning plan for encode()'s tail layers (NL-2 global attention + NL-1 sconv):
+  /// only rows in `w_last` (unique want) are read by finalNorm, and sconv at `t` only reads [t-(scK-1), t].
+  struct EncodePrune {
+    bool last_sconv = false;  // prune Layer NL-1 (sconv) to u_last (in/conv) and w_last (out/MLP)
+    bool prev_glob = false;   // prune Layer NL-2 (global set-attn) Pass 2 (attn/out/MLP) to u_last
+    std::vector<int32_t> w_last, u_last;
+    std::vector<uint8_t> need_u;  // [n]: 1 iff position is in u_last
+  };
+
+  EncodePrune planEncodePrune(int n, int state, const int32_t* want, int n_want) const {
+    EncodePrune pr;
+    if (L0 != 0 || L1 != NL || NL < 1 || n_want <= 0) return pr;
+    pr.w_last.assign(want, want + n_want);
+    std::sort(pr.w_last.begin(), pr.w_last.end());
+    pr.w_last.erase(std::unique(pr.w_last.begin(), pr.w_last.end()), pr.w_last.end());
+    if (int(pr.w_last.size()) >= n) return pr;
+    if (!layers[size_t(NL - 1)].sconv) return pr;
+    pr.last_sconv = true;
+    pr.need_u.assign(size_t(n), 0);
+    for (int32_t t : pr.w_last) {
+      const int a = std::max(0, int(t) - (scK - 1));
+      for (int p = a; p <= t; ++p) pr.need_u[size_t(p)] = 1;
+    }
+    pr.u_last.reserve(size_t(n));
+    for (int p = 0; p < n; ++p)
+      if (pr.need_u[size_t(p)]) pr.u_last.push_back(int32_t(p));
+    if (NL >= 2 && (state >= 0 || state == -2) && layers[size_t(NL - 2)].attn && !layers[size_t(NL - 2)].window &&
+        int(pr.u_last.size()) < n) {
+      pr.prev_glob = true;
+    }
+    return pr;
+  }
+
+  /// Compacted Pass 2 of Layer NL-2 (global set-attention) over only u_last rows.
+  void encodePrunedPrevGlobal(float* hs, int n, int state, const int32_t* qlo, const int32_t* qhi,
+                              const EncodePrune& pr) {
+    Layer& L = layers[size_t(NL - 2)];
+    const int C = pass[kBlock].M, nu = int(pr.u_last.size());
+    for (int i0 = 0; i0 < nu; i0 += C) {
+      const int rows = std::min(C, nu - i0), k = passFor(rows);
+      const int32_t* pos = pr.u_last.data() + i0;
+      const auto c0 = Clock::now();
+      {
+        HoldCpu hold;
+        attentionMasked(L, rows, 0, n, state, qlo, qhi, pos);
+      }
+      tm.attention_ms += msSince(c0);
+      for (int t = 0; t < rows; ++t)
+        std::memcpy(&h[size_t(t) * H], hs + size_t(pos[t]) * H, size_t(H) * sizeof(float));
+      layerOut(L, k, rows, h.data());
+      for (int t = 0; t < rows; ++t)
+        std::memcpy(hs + size_t(pos[t]) * H, &h[size_t(t) * H], size_t(H) * sizeof(float));
+    }
+  }
+
+  /// Compacted Layer NL-1 (sconv): in_proj + shortConv on u_last, out_proj + MLP on w_last.
+  void encodePrunedLastSconv(float* hs, const EncodePrune& pr) {
+    Layer& L = layers[size_t(NL - 1)];
+    const int C = pass[kBlock].M, nu = int(pr.u_last.size()), nw = int(pr.w_last.size());
+    std::vector<float> compact_mix(size_t(nw) * H);
+    int w_cursor = 0, prev_u = -2;
+    for (int i0 = 0; i0 < nu; i0 += C) {
+      const int rows = std::min(C, nu - i0), k = passFor(rows);
+      const int32_t* up = pr.u_last.data() + i0;
+      for (int t = 0; t < rows; ++t)
+        std::memcpy(&h[size_t(t) * H], hs + size_t(up[t]) * H, size_t(H) * sizeof(float));
+      layerIn(L, k, rows, h.data());
+      const auto c0 = Clock::now();
+      for (int t = 0; t < rows;) {
+        if (up[t] != prev_u + 1) std::fill(L.conv_state[L.cur].begin(), L.conv_state[L.cur].end(), 0.f);
+        int e = t + 1;
+        while (e < rows && up[e] == up[e - 1] + 1) ++e;
+        shortConv(L, e - t, false, t);
+        prev_u = up[e - 1];
+        t = e;
+      }
+      tm.gdn_ms += msSince(c0);
+      for (int t = 0; t < rows && w_cursor < nw; ++t) {
+        if (up[t] == pr.w_last[size_t(w_cursor)]) {
+          std::memcpy(&compact_mix[size_t(w_cursor) * H], &mix[size_t(t) * H], size_t(H) * sizeof(float));
+          ++w_cursor;
+        }
+      }
+    }
+    for (int j0 = 0; j0 < nw; j0 += C) {
+      const int rows = std::min(C, nw - j0), k = passFor(rows);
+      const int32_t* wp = pr.w_last.data() + j0;
+      std::memcpy(mix.data(), &compact_mix[size_t(j0) * H], size_t(rows) * H * sizeof(float));
+      for (int t = 0; t < rows; ++t)
+        std::memcpy(&h[size_t(t) * H], hs + size_t(wp[t]) * H, size_t(H) * sizeof(float));
+      layerOut(L, k, rows, h.data());
+      for (int t = 0; t < rows; ++t)
+        std::memcpy(hs + size_t(wp[t]) * H, &h[size_t(t) * H], size_t(H) * sizeof(float));
+    }
   }
 
   /// Model::encode: every position's residual stream (its token's embedding, or the next given row),
   /// then layer by layer every block of positions (layerForward: feed()'s arithmetic for a block);
-  /// under the set mask (state >= 0) a global attention layer's keys and values for every position
-  /// first, then its attention (attentionMasked) and the rest of it. The final norm of the wanted
-  /// positions into out. The context is emptied before and after.
+  /// under the set mask (state >= 0) or StartLux's bidirectional prompt mask (state == -2) a global
+  /// attention layer's keys and values for every position first, then its attention
+  /// (attentionMasked) and the rest of it. The final norm of the wanted positions into out. The
+  /// context is emptied before and after.
   void encode(const int32_t* ids, int n, const float* emb, int state, const int32_t* group, const int32_t* want,
-              int n_want, float* out) {
+              int n_want, float* out, const int32_t* pos3) {
     if (n <= 0) fail("encode: no tokens");
     if (L0 != 0 || L1 != NL || !opt.front.empty()) fail("encode: every layer on this board");
     if (n > opt.max_context)
       fail("encode: " + std::to_string(n) + " tokens past max_context " + std::to_string(opt.max_context));
     if (state > n) fail("encode: a state past the sequence");
+    // state -2: StartLux's bidirectional prompt attention on the global attention layers (every
+    // position sees every position), linear and sliding-window layers causal, as in state -1.
     std::vector<int32_t> qlo, qhi;  // each question position's question: [start, end)
     if (state >= 0) {
       qlo.assign(size_t(n), 0), qhi.assign(size_t(n), 0);
@@ -2520,13 +3319,21 @@ struct Model::Impl {
         if (rotated) rotateResidual(x);
       }
       int32_t* r = &rpos[size_t(i) * 3];
-      r[0] = r[1] = r[2] = i;
+      if (pos3) {
+        r[0] = pos3[size_t(i) * 3 + 0];
+        r[1] = pos3[size_t(i) * 3 + 1];
+        r[2] = pos3[size_t(i) * 3 + 2];
+      } else {
+        r[0] = r[1] = r[2] = i;
+      }
     }
+    if (n_want == 0) return;  // (nothing to compute; the ids are checked all the same)
+    const EncodePrune pr = planEncodePrune(n, state, want, n_want);
     try {
       if (opt.overlap && n > pass[kBlock].M)
-        encodeLanes(hs.data(), n, state, qlo.data(), qhi.data());
+        encodeLanes(hs.data(), n, state, qlo.data(), qhi.data(), pr);
       else
-        encodeLayers(hs.data(), n, state, qlo.data(), qhi.data());
+        encodeLayers(hs.data(), n, state, qlo.data(), qhi.data(), pr);
     } catch (...) {
       reset();
       for (AttnNpu& A : attn_npu) A.synced = 0;
@@ -2540,30 +3347,36 @@ struct Model::Impl {
   }
 
   /// encode's layers one block after another (LoadOptions::overlap off, or one block).
-  void encodeLayers(float* hs, int n, int state, const int32_t* qlo, const int32_t* qhi) {
-    const int C = pass[kBlock].M, QH = aHeads * aDim;
-    for (int l = L0; l < L1; ++l) {
+  void encodeLayers(float* hs, int n, int state, const int32_t* qlo, const int32_t* qhi, const EncodePrune& pr) {
+    const int C = pass[kBlock].M, QH = aHeads * aDim, gstride = encGateStride();
+    const bool masked = state >= 0 || state == -2;
+    const int loop_end = pr.last_sconv ? NL - 1 : L1;
+    for (int l = L0; l < loop_end; ++l) {
+      if (isLoopBoundary(l)) loopNormRows(hs, n);
       Layer& L = layers[size_t(l)];
-      if (state < 0 || !L.attn || L.window) {
+      if (!masked || !L.attn || L.window) {
         for (int p0 = 0; p0 < n; p0 += C) {
           const int rows = std::min(C, n - p0);
           layerForward(L, passFor(rows), rows, p0, hs + size_t(p0) * H, false);
         }
         continue;
       }
-      enc_q.resize(size_t(n) * QH);
-      enc_proj.resize(size_t(n) * aProj);
+      if (enc_q.size() < size_t(n) * QH) enc_q.resize(size_t(n) * QH);
+      if (gstride && enc_gate.size() < size_t(n) * gstride) enc_gate.resize(size_t(n) * gstride);
+      const bool prune_this = pr.prev_glob && l == NL - 2;
+      const uint8_t* need_q = prune_this ? pr.need_u.data() : nullptr;
       for (int p0 = 0; p0 < n; p0 += C) {
         const int rows = std::min(C, n - p0);
         layerIn(L, passFor(rows), rows, hs + size_t(p0) * H);
-        attentionKV(L, rows, p0, 0);
-        std::copy(q.begin(), q.begin() + long(rows) * QH, enc_q.begin() + long(p0) * QH);
-        std::copy(proj.begin(), proj.begin() + long(rows) * aProj, enc_proj.begin() + long(p0) * aProj);
+        attentionKV(L, rows, p0, 0, &enc_q[size_t(p0) * QH], gstride ? &enc_gate[size_t(p0) * gstride] : nullptr,
+                    need_q);
+      }
+      if (prune_this) {
+        encodePrunedPrevGlobal(hs, n, state, qlo, qhi, pr);
+        continue;
       }
       for (int p0 = 0; p0 < n; p0 += C) {
         const int rows = std::min(C, n - p0), k = passFor(rows);
-        std::copy(enc_q.begin() + long(p0) * QH, enc_q.begin() + long(p0 + rows) * QH, q.begin());
-        std::copy(enc_proj.begin() + long(p0) * aProj, enc_proj.begin() + long(p0 + rows) * aProj, proj.begin());
         const auto c0 = Clock::now();
         {
           HoldCpu hold;
@@ -2573,6 +3386,7 @@ struct Model::Impl {
         layerOut(L, k, rows, hs + size_t(p0) * H);
       }
     }
+    if (pr.last_sconv) encodePrunedLastSconv(hs, pr);
   }
   /// encode's layers over two lanes of blocks, the even ones and the odd ones, as feedOverlap
   /// runs a prompt: the CPU's work on one block goes on while the NPU runs the other's. Each
@@ -2582,13 +3396,15 @@ struct Model::Impl {
   /// block's arithmetic is encodeLayers', so the results are the same. Shared scratch (proj, q,
   /// mix, ...) never holds a block's values across a wait or an NPU run, which let the other
   /// lane in: those wait in the lane's own NPU buffers (kBlock, kBlock2), in hs, or in enc_q and
-  /// enc_proj (each position its own place).
-  void encodeLanes(float* hs, int n, int state, const int32_t* qlo, const int32_t* qhi) {
-    const int C = pass[kBlock].M, nb = (n + C - 1) / C, QH = aHeads * aDim;
-    if (state >= 0) {
-      enc_q.resize(size_t(n) * QH);
-      enc_proj.resize(size_t(n) * aProj);
+  /// enc_gate (each position its own place).
+  void encodeLanes(float* hs, int n, int state, const int32_t* qlo, const int32_t* qhi, const EncodePrune& pr) {
+    const int C = pass[kBlock].M, nb = (n + C - 1) / C, QH = aHeads * aDim, gstride = encGateStride();
+    const bool masked = state >= 0 || state == -2;
+    if (masked) {
+      if (enc_q.size() < size_t(n) * QH) enc_q.resize(size_t(n) * QH);
+      if (gstride && enc_gate.size() < size_t(n) * gstride) enc_gate.resize(size_t(n) * gstride);
     }
+    const int loop_end = pr.last_sconv ? NL - 1 : L1;
     std::vector<int> mixed(size_t(nb), -1);   // per block: the last layer whose mixer has run on it
     std::vector<int> kv_in(size_t(NL), 0);    // per layer (set mask): blocks whose keys and values are in
     std::mutex mu;
@@ -2598,18 +3414,19 @@ struct Model::Impl {
       std::unique_lock<std::mutex> cpu(mu);
       lane_cpu = &cpu;
       try {
-        for (int l = L0; l < L1 && !err; ++l) {
+        for (int l = L0; l < loop_end && !err; ++l) {
           Layer& L = layers[size_t(l)];
-          const bool set = state >= 0 && L.attn && !L.window;
+          const bool set = masked && L.attn && !L.window;
+          const bool prune_this = pr.prev_glob && l == NL - 2;
+          const uint8_t* need_q = prune_this ? pr.need_u.data() : nullptr;
           for (int b = which; b < nb && !err; b += 2) {
             const int p0 = b * C, rows = std::min(C, n - p0);
             const int k = lanePass(rows, which);
             float* hr = hs + size_t(p0) * H;
             if (set) {  // its queries, keys and values (the attention waits for every block's)
               layerIn(L, k, rows, hr);
-              attentionKV(L, rows, p0, 0);
-              std::copy(q.begin(), q.begin() + long(rows) * QH, enc_q.begin() + long(p0) * QH);
-              std::copy(proj.begin(), proj.begin() + long(rows) * aProj, enc_proj.begin() + long(p0) * aProj);
+              attentionKV(L, rows, p0, 0, &enc_q[size_t(p0) * QH], gstride ? &enc_gate[size_t(p0) * gstride] : nullptr,
+                          need_q);
               ++kv_in[size_t(l)];
               cv.notify_all();
               continue;
@@ -2623,13 +3440,11 @@ struct Model::Impl {
             cv.notify_all();
             layerOut(L, k, rows, hr);
           }
-          if (!set || err) continue;
+          if (!set || prune_this || err) continue;
           cv.wait(cpu, [&] { return err || kv_in[size_t(l)] == nb; });
           for (int b = which; b < nb && !err; b += 2) {
             const int p0 = b * C, rows = std::min(C, n - p0);
             const int k = lanePass(rows, which);
-            std::copy(enc_q.begin() + long(p0) * QH, enc_q.begin() + long(p0 + rows) * QH, q.begin());
-            std::copy(enc_proj.begin() + long(p0) * aProj, enc_proj.begin() + long(p0 + rows) * aProj, proj.begin());
             const auto c0 = Clock::now();
             {
               HoldCpu hold;
@@ -2652,6 +3467,8 @@ struct Model::Impl {
     lane(0);
     other.join();
     if (err) std::rethrow_exception(err);
+    if (pr.prev_glob) encodePrunedPrevGlobal(hs, n, state, qlo, qhi, pr);
+    if (pr.last_sconv) encodePrunedLastSconv(hs, pr);
   }
 
   void tokenLogits(const float* hidden, int n, const int32_t* tokens, int n_tokens, float* out) const {
@@ -2736,17 +3553,7 @@ struct Model::Impl {
         const int nb = L.nb;
         b.syncFromDevice(0, size_t(nb) * stride * oeb());
         forRows(rows, [&](int t0, int t1, int) {
-          const float* src = b.as<const float>();
-          for (int g = 0; g < L.N / 4; ++g) {
-            const float32x4_t w = vld1q_f32(L.ws + g * 4);
-            const size_t off = size_t(g) * size_t(P.M) * 4;
-            for (int t = t0; t < t1; ++t) {
-              float32x4_t acc = vld1q_f32(src + off + size_t(t) * 4);
-              for (int bl = 1; bl < nb; ++bl)
-                acc = vaddq_f32(acc, vld1q_f32(src + size_t(bl) * stride + off + size_t(t) * 4));
-              vst1q_f32(dst + size_t(t) * ld + g * 4, vmulq_f32(vmulq_n_f32(acc, P.xs[size_t(t)]), w));
-            }
-          }
+          fromNpu32Tile(b.as<const float>(), P.M, L.N, nb, P.xs.data(), L.ws, dst, ld, t0, t1);
         });
         tm.io_ms += msSince(t0);
         return;
@@ -2831,6 +3638,19 @@ struct Model::Impl {
     }
   }
 
+  /// Whether logical layer `l` starts a new pass over the physical layers (looped models).
+  bool isLoopBoundary(int l) const { return loops > 1 && l > 0 && l % physLayers == 0; }
+  /// The final norm applied between two passes over looped layers: each row of hr in place.
+  void loopNormRows(float* hr, int rows) const {
+    if (loops <= 1) return;
+    std::vector<float> tmp(static_cast<size_t>(H));
+    for (int t = 0; t < rows; ++t) {
+      float* row = hr + size_t(t) * H;
+      finalNorm(row, tmp.data(), final_norm);
+      std::memcpy(row, tmp.data(), size_t(H) * sizeof(float));
+    }
+  }
+
   /// The vocabulary head's row for a token (the embedding's when the two are tied).
   void headRow(int id, float* o) const {
     if (head_tied) {
@@ -2899,6 +3719,21 @@ struct Model::Impl {
   /// layerIn up to the input projection's NPU run; its output waits in the pass's buffer.
   void layerInRun(Layer& L, int k, int rows, const float* hr) {
     Pass& P = passOf(L, k);
+    if (w8 && !L.in_proj.w4 && P.M >= 4 && rows >= 4) {
+      const auto a0 = Clock::now();
+      int8_t* xdst = P.x->as<int8_t>();
+      const int live_pad = std::min(P.M, (rows + 3) & ~3);
+      forRows(rows, [&](int t0, int t1, int) {
+        for (int t = t0; t < t1; ++t) rmsnorm(&hr[size_t(t) * H], L.in_norm, &xn[size_t(t) * H], H, eps);
+        const int q1 = (t1 == rows && rows < live_pad) ? live_pad : t1;
+        toNpu8(xn.data(), H, rows, P.M, H, xdst, P.xs.data(), t0, q1);
+      });
+      zeroNpu8Tail(xdst, P.xs.data(), rows, P.M, H);
+      P.x->syncToDevice(0, size_t(P.M) * H * ieb());
+      tm.io_ms += msSince(a0);  // (includes fused in_norm on the same pass)
+      runProg(*L.prog[k][0]);
+      return;
+    }
     forRows(rows, [&](int t0, int t1, int) {
       for (int t = t0; t < t1; ++t) rmsnorm(&hr[size_t(t) * H], L.in_norm, &xn[size_t(t) * H], H, eps);
     });
@@ -2915,83 +3750,164 @@ struct Model::Impl {
   void layerOut(Layer& L, int k, int rows, float* hr) {
     Pass& P = passOf(L, k);
     const int MX = L.attn ? aHeads * aDim : L.sconv ? H : gHeads * gDim;
-    if (rotated)
+    if (w8 && !L.out_proj.w4 && P.M >= 4 && rows >= 4) {
+      const auto a0 = Clock::now();
+      int8_t* md = P.mix->as<int8_t>();
+      const int live_pad = std::min(P.M, (rows + 3) & ~3);
       forRows(rows, [&](int t0, int t1, int) {
-        for (int t = t0; t < t1; ++t) rotate(&mix[size_t(t) * MX], L.attn ? s_o : s_out, MX);
+        if (rotated)
+          for (int t = t0; t < t1; ++t) rotate(&mix[size_t(t) * MX], L.attn ? s_o : s_out, MX);
+        const int q1 = (t1 == rows && rows < live_pad) ? live_pad : t1;
+        toNpu8(mix.data(), MX, rows, P.M, MX, md, P.xs.data(), t0, q1);
       });
-    putIn(P, L.out_proj, *P.mix, P.mix4.get(), mix.data(), MX, rows, MX, false);
+      zeroNpu8Tail(md, P.xs.data(), rows, P.M, MX);
+      P.mix->syncToDevice(0, size_t(P.M) * MX * ieb());
+      tm.io_ms += msSince(a0);  // (includes fused output rotation on the same pass)
+    } else {
+      if (rotated)
+        forRows(rows, [&](int t0, int t1, int) {
+          for (int t = t0; t < t1; ++t) rotate(&mix[size_t(t) * MX], L.attn ? s_o : s_out, MX);
+        });
+      putIn(P, L.out_proj, *P.mix, P.mix4.get(), mix.data(), MX, rows, MX, false);
+    }
     runProg(*L.prog[k][1]);
-    getOut(P, L.out_proj, *P.o, rows, tmp.data(), H, nullptr);
-    forRows(rows, [&](int t0, int t1, int) {
-      if (L.sand_op) {
-        for (int t = t0; t < t1; ++t) addNormed(&hr[size_t(t) * H], &tmp[size_t(t) * H], L.sand_op);
-      } else {
-        for (size_t i = size_t(t0) * H; i < size_t(t1) * H; ++i) hr[i] += tmp[i];
-      }
-      for (int t = t0; t < t1; ++t) rmsnorm(&hr[size_t(t) * H], L.post_norm, &xn[size_t(t) * H], H, eps);
-    });
-    putIn(P, L.gate_up, *P.x, P.x4.get(), xn.data(), H, rows, H, false);
+    if (w8 && !L.out_proj.w4 && !L.gate_up.w4 && P.M >= 4 && rows >= 4) {
+      const auto a0 = Clock::now();
+      const int onb = std::max(1, L.out_proj.nb);
+      P.o->syncFromDevice(0, size_t(onb) * size_t(P.M) * size_t(H) * oeb());
+      const float* osrc = P.o->as<const float>();
+      int8_t* xdst = P.x->as<int8_t>();
+      const int live_pad = std::min(P.M, (rows + 3) & ~3);
+      forRows(rows, [&](int t0, int t1, int w) {
+        if (L.sand_op) {
+          float* b4 = io_buf4.data() + size_t(w) * 4 * size_t(H);
+          for (int tb = t0; tb < t1; tb += 4) {
+            const int tc = std::min(4, t1 - tb);
+            double ss[4];
+            unpack4WithSumSq(osrc, P.M, H, onb, P.xs.data(), L.out_proj.ws, b4, tb, tc, ss);
+            for (int r = 0; r < tc; ++r) {
+              const float rf = 1.f / std::sqrt(float(ss[r] / H) + eps);
+              addNormedWithRms(&hr[size_t(tb + r) * H], b4 + size_t(r) * H, L.sand_op, s0, H, rf, rotated);
+              rmsnorm(&hr[size_t(tb + r) * H], L.post_norm, &xn[size_t(tb + r) * H], H, eps);
+            }
+            const int q1 = (tb + tc == rows && rows < live_pad) ? live_pad : tb + tc;
+            toNpu8(xn.data(), H, rows, P.M, H, xdst, P.xs.data(), tb, q1);
+          }
+        } else {
+          fromNpu32Tile<true>(osrc, P.M, H, onb, P.xs.data(), L.out_proj.ws, hr, H, t0, t1);
+          for (int t = t0; t < t1; ++t) rmsnorm(&hr[size_t(t) * H], L.post_norm, &xn[size_t(t) * H], H, eps);
+          const int q1 = (t1 == rows && rows < live_pad) ? live_pad : t1;
+          toNpu8(xn.data(), H, rows, P.M, H, xdst, P.xs.data(), t0, q1);
+        }
+      });
+      zeroNpu8Tail(xdst, P.xs.data(), rows, P.M, H);
+      P.x->syncToDevice(0, size_t(P.M) * H * ieb());
+      tm.io_ms += msSince(a0);  // (includes fused residual/sandwich_norm + post_norm on the same pass)
+    } else {
+      getOut(P, L.out_proj, *P.o, rows, tmp.data(), H, nullptr);
+      forRows(rows, [&](int t0, int t1, int) {
+        if (L.sand_op) {
+          for (int t = t0; t < t1; ++t) addNormed(&hr[size_t(t) * H], &tmp[size_t(t) * H], L.sand_op);
+        } else {
+          for (size_t i = size_t(t0) * H; i < size_t(t1) * H; ++i) hr[i] += tmp[i];
+        }
+        for (int t = t0; t < t1; ++t) rmsnorm(&hr[size_t(t) * H], L.post_norm, &xn[size_t(t) * H], H, eps);
+      });
+      putIn(P, L.gate_up, *P.x, P.x4.get(), xn.data(), H, rows, H, false);
+    }
     runProg(*L.prog[k][2]);
+    const bool gelu = mlp_gelu;
     if (!L.gate_up.w4 && !L.down.w4) {
       // gate_up's output read row by row where the NPU wrote it, then SwiGLU, the rotation and the
       // down projection's input at once: the arithmetic of converting it first, without the round
       // trip through memory
       const auto c1 = Clock::now();
       P.gu->syncFromDevice(0, size_t(P.M) * 2 * I * oeb());
-      forRows(P.M, [&](int t0, int t1, int w) {
-        for (int t = t0; t < t1; ++t) {
-          float* o = &mid[size_t(t) * I];
-          if (t < rows) {
-            if (w8) {
-              const float* acc = P.gu->as<const float>();
-              const float xs = P.xs[size_t(t)];
-              for (int i = 0; i < I; i += 4) {
-                const float32x4_t gv = vmulq_f32(vmulq_n_f32(vld1q_f32(acc + (size_t(i / 4) * P.M + t) * 4), xs),
-                                                 vld1q_f32(L.gate_up.ws + i));
-                const float32x4_t uv = vmulq_f32(vmulq_n_f32(vld1q_f32(acc + (size_t((I + i) / 4) * P.M + t) * 4), xs),
-                                                 vld1q_f32(L.gate_up.ws + I + i));
-                vst1q_f32(o + i, vmulq_f32(vsiluq(gv), uv));
-              }
-            } else {
-              const half* acc = P.gu->as<const half>();
-              for (int i = 0; i < I; i += 8) {
-                const float16x8_t gh = vld1q_f16(acc + (size_t(i / 8) * P.M + t) * 8);
-                const float16x8_t uh = vld1q_f16(acc + (size_t((I + i) / 8) * P.M + t) * 8);
-                vst1q_f32(o + i, vmulq_f32(vsiluq(vcvt_f32_f16(vget_low_f16(gh))), vcvt_f32_f16(vget_low_f16(uh))));
-                vst1q_f32(o + i + 4, vmulq_f32(vsiluq(vcvt_high_f32_f16(gh)), vcvt_high_f32_f16(uh)));
-              }
-            }
-            if (rotated) rotateDown(o, tmp_down.data() + size_t(w) * I);
+      if (w8 && P.M >= 4 && rows >= 4) {
+        const float* acc = P.gu->as<const float>();
+        int8_t* mdst = P.mid->as<int8_t>();
+        const int live_pad = std::min(P.M, (rows + 3) & ~3);
+        forRows(rows, [&](int t0, int t1, int w) {
+          // Pass 1: i+=16 outer, t inner so all cores stream P.gu sequentially and write full 64B lines to mid.
+          (gelu ? mlpGateW8Rows<true> : mlpGateW8Rows<false>)(acc, size_t(P.M), P.xs.data(), L.gate_up.ws, I, t0, t1,
+                                                              mid.data());
+          // Pass 2: 4-row chunks keep mid[tb..tb+3] hot in L2 between rotateDown and 64B-aligned toNpu8.
+          for (int tb = t0; tb < t1; tb += 4) {
+            const int te = std::min(t1, tb + 4);
+            if (rotated)
+              for (int t = tb; t < te; ++t) rotateDown(&mid[size_t(t) * I], tmp_down.data() + size_t(w) * I);
+            const int q1 = (te == rows && rows < live_pad) ? live_pad : te;
+            toNpu8(mid.data(), I, rows, P.M, I, mdst, P.xs.data(), tb, q1);
           }
-          if (w8)
-            toNpu8(mid.data(), I, rows, P.M, I, P.mid->as<int8_t>(), P.xs.data(), t, t + 1);
-          else
-            toNpu(mid.data(), I, rows, P.M, I, P.mid->as<half>(), t, t + 1);
-        }
-      });
+        });
+        zeroNpu8Tail(mdst, P.xs.data(), rows, P.M, I);
+      } else {
+        forRows(P.M, [&](int t0, int t1, int w) {
+          for (int t = t0; t < t1; ++t) {
+            float* o = &mid[size_t(t) * I];
+            if (t < rows) {
+              if (w8) {
+                const float* acc = P.gu->as<const float>() + size_t(t) * 4;
+                (gelu ? mlpGateW8<true> : mlpGateW8<false>)(acc, size_t(P.M), P.xs[size_t(t)], L.gate_up.ws, I, o);
+              } else {
+                const half* acc = P.gu->as<const half>() + size_t(t) * 8;
+                (gelu ? mlpGateF16<true> : mlpGateF16<false>)(acc, size_t(P.M), I, o);
+              }
+              if (rotated) rotateDown(o, tmp_down.data() + size_t(w) * I);
+            }
+            if (w8)
+              toNpu8(mid.data(), I, rows, P.M, I, P.mid->as<int8_t>(), P.xs.data(), t, t + 1);
+            else
+              toNpu(mid.data(), I, rows, P.M, I, P.mid->as<half>(), t, t + 1);
+          }
+        });
+      }
       P.mid->syncToDevice(0, size_t(P.M) * I * ieb());
       tm.io_ms += msSince(c1);
     } else {
       getOut(P, L.gate_up, *P.gu, rows, gu.data(), 2 * I, nullptr);
       forRows(rows, [&](int t0, int t1, int w) {
         for (int t = t0; t < t1; ++t) {
-          const float* g = &gu[size_t(t) * 2 * I];
           float* o = &mid[size_t(t) * I];
-          for (int i = 0; i < I; i += 4) vst1q_f32(o + i, vmulq_f32(vsiluq(vld1q_f32(g + i)), vld1q_f32(g + I + i)));
+          (gelu ? mlpGateF32<true> : mlpGateF32<false>)(&gu[size_t(t) * 2 * I], I, o);
           if (rotated) rotateDown(o, tmp_down.data() + size_t(w) * I);
         }
       });
       putIn(P, L.down, *P.mid, P.mid4.get(), mid.data(), I, rows, I, false);
     }
     runProg(*L.prog[k][3]);
-    getOut(P, L.down, *P.d, rows, tmp.data(), H, nullptr);
-    forRows(rows, [&](int t0, int t1, int) {
-      if (L.sand_ffn) {
-        for (int t = t0; t < t1; ++t) addNormed(&hr[size_t(t) * H], &tmp[size_t(t) * H], L.sand_ffn);
-      } else {
-        for (size_t i = size_t(t0) * H; i < size_t(t1) * H; ++i) hr[i] += tmp[i];
-      }
-    });
+    if (w8 && !L.down.w4 && P.M >= 4 && rows >= 4) {
+      const auto a0 = Clock::now();
+      const int dnb = std::max(1, L.down.nb);
+      P.d->syncFromDevice(0, size_t(dnb) * size_t(P.M) * size_t(H) * oeb());
+      const float* dsrc = P.d->as<const float>();
+      forRows(rows, [&](int t0, int t1, int w) {
+        if (L.sand_ffn) {
+          float* b4 = io_buf4.data() + size_t(w) * 4 * size_t(H);
+          for (int tb = t0; tb < t1; tb += 4) {
+            const int tc = std::min(4, t1 - tb);
+            double ss[4];
+            unpack4WithSumSq(dsrc, P.M, H, dnb, P.xs.data(), L.down.ws, b4, tb, tc, ss);
+            for (int r = 0; r < tc; ++r) {
+              const float rf = 1.f / std::sqrt(float(ss[r] / H) + eps);
+              addNormedWithRms(&hr[size_t(tb + r) * H], b4 + size_t(r) * H, L.sand_ffn, s0, H, rf, rotated);
+            }
+          }
+        } else {
+          fromNpu32Tile<true>(dsrc, P.M, H, dnb, P.xs.data(), L.down.ws, hr, H, t0, t1);
+        }
+      });
+      tm.io_ms += msSince(a0);  // (includes fused residual/sandwich_norm on the same pass)
+    } else {
+      getOut(P, L.down, *P.d, rows, tmp.data(), H, nullptr);
+      forRows(rows, [&](int t0, int t1, int) {
+        if (L.sand_ffn) {
+          for (int t = t0; t < t1; ++t) addNormed(&hr[size_t(t) * H], &tmp[size_t(t) * H], L.sand_ffn);
+        } else {
+          for (size_t i = size_t(t0) * H; i < size_t(t1) * H; ++i) hr[i] += tmp[i];
+        }
+      });
+    }
   }
   /// A sandwich norm: h += rmsnorm(x) g (a block's output normed before it joins the stream). With
   /// the rotations x comes in the original basis (its layer's weights are not rotated on the output
@@ -3011,6 +3927,19 @@ struct Model::Impl {
     const int n = pool->size();
     if (rows < 8 || n == 1) {
       fn(0, rows, 0);
+      return;
+    }
+    if (rows >= 4 * n) {
+      // Align thread ranges to 4-row (64B) boundaries to eliminate false sharing on NPU layouts
+      // (not with fewer rows: some workers would get none).
+      const int blocks = (rows + 3) / 4;
+      const int q = blocks / n, rem = blocks % n;
+      pool->run(n, [&](int i, int w) {
+        const int b0 = i * q + std::min(i, rem);
+        const int b1 = b0 + q + (i < rem ? 1 : 0);
+        const int t0 = b0 * 4, t1 = std::min(rows, b1 * 4);
+        if (t0 < t1) fn(t0, t1, w);
+      });
       return;
     }
     const int per = (rows + n - 1) / n;
@@ -3146,6 +4075,7 @@ struct Model::Impl {
       embedBlock(ids, rows, pos, emb, pos3, h.data());
     }
     for (int l = L0; l < L1; ++l) {
+      if (isLoopBoundary(l)) loopNormRows(h.data(), rows);
       layerForward(layers[size_t(l - L0)], k, rows, pos, h.data(), spec);
       if (capture) cap[size_t(l)].insert(cap[size_t(l)].end(), h.begin(), h.begin() + size_t(rows) * H);
     }
@@ -3487,7 +4417,10 @@ struct Model::Impl {
             const int k = spec ? kTwo : passFor(n);
             const auto t0 = Clock::now();
             embedBlock(ids.data(), n, pos, e, q, h.data());
-            for (int l = L0; l < L1; ++l) layerForward(layers[size_t(l - L0)], k, n, pos, h.data(), spec);
+            for (int l = L0; l < L1; ++l) {
+              if (isLoopBoundary(l)) loopNormRows(h.data(), n);
+              layerForward(layers[size_t(l - L0)], k, n, pos, h.data(), spec);
+            }
             pos += n;
             msg.assign(4 + size_t(n) * H * 4, 0);
             std::memcpy(msg.data() + 4, h.data(), size_t(n) * H * 4);
@@ -3507,7 +4440,10 @@ struct Model::Impl {
               for (int d0 = 0; d0 < n; d0 += C) {
                 const int rows = std::min(C, n - d0), k = passFor(rows);
                 embedBlock(ids.data() + d0, rows, pos, e ? e + size_t(d0) * H : nullptr, q ? q + size_t(d0) * 3 : nullptr, h.data());
-                for (int l = L0; l < L1; ++l) layerForward(layers[size_t(l - L0)], k, rows, pos, h.data(), false);
+                for (int l = L0; l < L1; ++l) {
+                  if (isLoopBoundary(l)) loopNormRows(h.data(), rows);
+                  layerForward(layers[size_t(l - L0)], k, rows, pos, h.data(), false);
+                }
                 pos += rows;
                 msg.assign(4 + size_t(rows) * H * 4, 0);
                 std::memcpy(msg.data() + 4, h.data(), size_t(rows) * H * 4);
@@ -3810,6 +4746,100 @@ struct Model::Impl {
     if (f != s.f.size() || kv != s.kv.size()) fail("restore: a state of another model");
   }
 
+  // ---- streaming sessions -----------------------------------------------------------
+  /// Rotates x by `delta` positions (the inverse of rope()'s rotation when negative): every
+  /// pair turns by delta * inv_freq[i], whichever of the three position numbers it reads.
+  void ropeDelta(float* x, const Rope& rt, int delta) const {
+    const int R = rt.dim / 2;
+    for (int i = 0; i < rt.active; ++i) {
+      const float f = float(delta) * rt.inv_freq[size_t(i)];
+      const float c = std::cos(f), s = std::sin(f), a = x[i], b = x[i + R];
+      x[i] = a * c - b * s;
+      x[i + R] = a * s + b * c;
+    }
+  }
+  /// The streaming calls know global attention and Gated DeltaNet layers on this board, one
+  /// context, and no draft layer (its cache would be left behind).
+  void streamingModel(const char* call) const {
+    const char* why = nullptr;
+    if (!opt.front.empty() || opt.front_layers || L1 != NL) why = "every layer on this board";
+    else if (opt.sequences > 1) why = "one sequence";
+    else if (loops > 1) why = "layers that run once";
+    else if (mtp) why = "no draft layer (LoadOptions::speculative = false)";
+    for (const Layer& L : layers)
+      if (L.ring || L.sconv) why = "no sliding window and no short convolution";
+    if (why) fail(std::string(call) + " needs " + why);
+  }
+  /// Model::deleteKVRange: shifts the attention layers' caches and rewrites their keys'
+  /// rotation; Gated DeltaNet states stay (full-history memory).
+  void deleteKVRange(int deleteStart, int deleteLen, int posDelta) {
+    streamingModel("deleteKVRange");
+    if (deleteStart < 0 || deleteStart > pos || deleteLen <= 0 || deleteLen > pos)
+      fail("deleteKVRange: a range outside the context");
+    const int deleteEnd = deleteStart + deleteLen;
+    if (deleteEnd > pos)
+      fail("deleteKVRange: range [" + std::to_string(deleteStart) + ", " + std::to_string(deleteEnd) +
+           ") outside the context (" + std::to_string(pos) + " tokens)");
+    if (posDelta < 0) fail("deleteKVRange: negative position delta");
+    for (Layer& L : layers) {
+      if (!L.attn || L.ring) continue;
+      const Rope& rt = ropes[size_t(L.rope)];
+      std::vector<float> kt(static_cast<size_t>(aDim));
+      for (int kvh = 0; kvh < aKv; ++kvh) {
+        for (int j = deleteEnd; j < pos; ++j) {
+          const int jn = j - deleteLen;
+          for (int d = 0; d < aDim; ++d) kt[size_t(d)] = float(L.kc[kAt(j, kvh, d)]);
+          if (posDelta != 0) ropeDelta(kt.data(), rt, -posDelta);
+          for (int d = 0; d < aDim; ++d) L.kc[kAt(jn, kvh, d)] = half(kt[size_t(d)]);
+          for (int d = 0; d < aDim; d += 16)
+            std::memcpy(&L.vc[vAt(jn, kvh, d)], &L.vc[vAt(j, kvh, d)], 16 * sizeof(half));
+        }
+      }
+      if (L.attn_index >= 0 && L.attn_index < int(attn_npu.size()))
+        attn_npu[size_t(L.attn_index)].synced = std::min(attn_npu[size_t(L.attn_index)].synced, deleteStart);
+    }
+    for (int j = deleteEnd; j < pos; ++j) {
+      const int32_t* src = &rpos[size_t(j) * 3];
+      int32_t* dst = &rpos[size_t(j - deleteLen) * 3];
+      dst[0] = src[0] - posDelta, dst[1] = src[1] - posDelta, dst[2] = src[2] - posDelta;
+    }
+    pos -= deleteLen;
+    rope_delta += deleteLen - posDelta;  // the next text rotary position minus its index
+  }
+  std::vector<float> saveRecurrent() const {
+    streamingModel("saveRecurrent");
+    std::vector<float> s;
+    for (const Layer& L : layers) {
+      if (L.attn) continue;
+      s.insert(s.end(), L.conv_state[size_t(L.cur)].begin(), L.conv_state[size_t(L.cur)].end());
+      s.insert(s.end(), L.state[size_t(L.cur)].begin(), L.state[size_t(L.cur)].end());
+    }
+    return s;
+  }
+  void restoreRecurrent(const std::vector<float>& s) {
+    streamingModel("restoreRecurrent");
+    size_t want = 0;  // (checked before anything is written)
+    for (const Layer& L : layers)
+      if (!L.attn) want += L.conv_state[size_t(L.cur)].size() + L.state[size_t(L.cur)].size();
+    if (s.size() != want) fail("restoreRecurrent: state of another shape");
+    size_t off = 0;
+    for (Layer& L : layers) {
+      if (L.attn || L.sconv) continue;
+      LineVec& cv = L.conv_state[size_t(L.cur)];
+      LineVec& st = L.state[size_t(L.cur)];
+      std::copy(s.begin() + long(off), s.begin() + long(off + cv.size()), cv.begin());
+      off += cv.size();
+      std::copy(s.begin() + long(off), s.begin() + long(off + st.size()), st.begin());
+      off += st.size();
+    }
+  }
+  void truncatePosition(int newPos) {
+    streamingModel("truncatePosition");
+    if (newPos < 0 || newPos > pos)
+      fail("truncatePosition: " + std::to_string(newPos) + " outside [0, " + std::to_string(pos) + "]");
+    pos = newPos;  // rope_delta stays: text continues at the rotary position it would have
+  }
+
   void reset() {
     if (!opt.front.empty()) {
       bool ok = false;
@@ -3956,7 +4986,11 @@ int Model::ropePosition() const { return p_->pos + p_->rope_delta; }
 
 void Model::encode(const int32_t* ids, int n, const float* rows, int state, const int32_t* group,
                    const int32_t* want, int n_want, float* out) {
-  p_->encode(ids, n, rows, state, group, want, n_want, out);
+  p_->encode(ids, n, rows, state, group, want, n_want, out, nullptr);
+}
+void Model::encode(const int32_t* ids, int n, const float* rows, int state, const int32_t* group,
+                   const int32_t* want, int n_want, float* out, const int32_t* pos3) {
+  p_->encode(ids, n, rows, state, group, want, n_want, out, pos3);
 }
 void Model::tokenLogits(const float* hidden, int n, const int32_t* tokens, int n_tokens, float* out) const {
   p_->tokenLogits(hidden, n, tokens, n_tokens, out);
@@ -3966,6 +5000,13 @@ const float* Model::feedMixed(const int32_t* ids, int n, const float* rows, cons
   p_->feedMixed(ids, n, rows, pos3, placeholder);
   return p_->logits.data();
 }
+
+void Model::deleteKVRange(int32_t deleteStart, int32_t deleteLen, int32_t posDelta) {
+  p_->deleteKVRange(deleteStart, deleteLen, posDelta);
+}
+std::vector<float> Model::saveRecurrent() const { return p_->saveRecurrent(); }
+void Model::restoreRecurrent(const std::vector<float>& state) { p_->restoreRecurrent(state); }
+void Model::truncatePosition(int32_t newPos) { p_->truncatePosition(newPos); }
 
 void Model::serveFront(const std::string& host, int port) { p_->serveFront(host, port); }
 

@@ -35,6 +35,13 @@ import time
 import numpy as np
 
 FORMAT_VERSION = 1
+FORMAT_VERSION_NEW_LAYERS = 2  # model.json with "loops" or "mlp_act": engines that read 1 only would ignore them
+
+
+def format_version(config):
+    """The model.json version a config needs: engines of RCDL 0.13 and before refuse a 2 instead of
+    leaving out what they do not know (and folders without these keys stay readable by them)."""
+    return FORMAT_VERSION_NEW_LAYERS if "loops" in config or "mlp_act" in config else FORMAT_VERSION
 
 
 # --------------------------------------------------------------------------- safetensors
@@ -116,12 +123,15 @@ def hf_revision(src_dir):
     return line if len(line) == 40 and all(c in "0123456789abcdef" for c in line) else None
 
 
-def liquid_notice(m):
+def liquid_notice(m, kind=None):
     """NOTICE.md for a model made from one of Liquid AI's checkpoints (model.json's dict m). Their
     LFM Open License v1.0 asks that changed files carry a notice that they were changed
-    (section 4 (b)): this one says which files RCDL changed, and how."""
+    (section 4 (b)): this one says which files RCDL changed, and how. `kind` is "d1", "LFM3-VL"
+    or "LFM3"; when omitted it is inferred from the manifest (an attached LFM3 vision tower makes
+    it LFM3-VL). The tokenizer alone cannot tell LFM3 from LFM3-VL: LFM3-1.7B carries <|image|> too."""
     src = m.get("source", {})
-    kind = "d1" if "d1" in m else "LFM3-VL" if "<|image|>" in m.get("tokenizer", {}).get("special", {}) else "LFM3"
+    if kind is None:
+        kind = "d1" if "d1" in m else "LFM3-VL" if (m.get("vision") or {}).get("kind") == "lfm3" else "LFM3"
     name = src.get("name") or ("a d1 checkpoint" if kind == "d1" else f"an {kind} checkpoint")
     rev = f" (revision {src['revision']})" if src.get("revision") else ""
     q = m.get("config", {}).get("quant", {})
@@ -150,6 +160,33 @@ def liquid_notice(m):
     return "\n\n".join(["# What RCDL changed"] + [wrap(t) for t in paras] +
                        ["\n".join(wrap(t, initial_indent="- ", subsequent_indent="  ") for t in items),
                         wrap(tail)]) + "\n"
+
+
+def change_notice(m):
+    """NOTICE.md for the other model families whose license asks that changes be stated (Apache-2.0
+    section 4 (b), CC BY-NC 4.0 section 3 (a)(1)(B)): what was converted, from where, and which files
+    are the publisher's own. m is model.json's dict."""
+    src = m.get("source", {})
+    name = src.get("name") or "a published checkpoint"
+    rev = f" (revision {src['revision']})" if src.get("revision") else ""
+    rotated = m.get("config", {}).get("quant", {}).get("rotation")
+    how = {"fp16": "in float16",
+           "w8": "in int8 with a scale per output channel" +
+                 (", after Hadamard rotations of the residual stream and of some layers' inputs" if rotated else "")}
+    how = how.get(m.get("precision"), "in int4 and int8")
+    v = m.get("vision") or {}
+    made = [f for f in (v.get("file"), v.get("tables")) if f]  # (an encoder attached later: made here, not copied)
+    same = [f for f in m.get("files", {}) if f not in ("weights.safetensors", "LICENSE", *made)]
+    encoder = (f" `{made[0]}` is the model's vision encoder, compiled for the NPU in float16 by RCDL's compiler, and "
+               f"`{made[1]}` holds the tables it needs, computed from the model's weights." if len(made) == 2 else "")
+    paras = [f"This directory holds a conversion of {name}{rev}, made by RCDL (https://github.com/ruisv/rcdl). It "
+             "stays under the original model's license, in `LICENSE`. The model's publisher did not make or review "
+             "this conversion.",
+             "Changed: `weights.safetensors` holds the model's weights " + how + ", in the layout of RCDL's engine; "
+             "`model.json` was written by RCDL." + encoder,
+             "Copied unchanged from the checkpoint: " + ", ".join(f"`{f}`" for f in same) + "."]
+    return "# What RCDL changed\n\n" + "\n\n".join(
+        textwrap.fill(t, 100, break_long_words=False, break_on_hyphens=False) for t in paras) + "\n"
 
 
 # --------------------------------------------------------------------------- rotations
@@ -224,7 +261,14 @@ class Rotation:
     @staticmethod
     def online(W, s):
         n = W.shape[1]
-        return fwht(W * s[None, :], 1) / np.sqrt(n)
+        b = n & -n  # the largest power of 2 dividing n (the whole width for a power of 2)
+        if b == n:
+            return fwht(W * s[None, :], 1) / np.sqrt(n)
+        # block-diagonal Hadamard: each `b`-wide chunk transformed on its own (engine: rotate())
+        m = n // b
+        V = (W * s[None, :]).reshape(W.shape[0], m, b)
+        V = fwht(V, axis=-1)
+        return (V / np.sqrt(b)).reshape(W.shape)
 
     def online_down(self, W):
         b, m = self.block, self.m
@@ -267,7 +311,14 @@ def qwen35(src: SafeTensors, cfg: dict, precision: str, rotate: bool = True, see
     hybrid = "layer_types" in t and "linear_num_value_heads" in t
     pre = "model.language_model." if any(k.startswith("model.language_model.") for k in src.index) else "model."
     H, L, I = t["hidden_size"], t["num_hidden_layers"], t["intermediate_size"]
-    types = t["layer_types"] if hybrid else ["full_attention"] * L
+    loops = len(t["loop_loss_weights"]) + 1 if t.get("loop_loss_weights") else int(t.get("num_loops", 1))
+    if loops < 1 or loops > 4:
+        raise ValueError(f"num_loops {loops}: 1 to 4 passes over the layers so far")
+    if loops > 1 and t.get("skip_loop_final_norm", False):
+        raise ValueError("skip_loop_final_norm: not handled yet")
+    types = t["layer_types"] if "layer_types" in t else ["full_attention"] * L
+    if len(types) != L:
+        raise ValueError(f"layer_types has {len(types)} entries for {L} layers")
     nh, kvh = t["num_attention_heads"], t["num_key_value_heads"]
     hd = t.get("head_dim") or H // nh
     gh, gd = (t["linear_num_value_heads"], t["linear_value_head_dim"]) if hybrid else (0, 0)
@@ -340,7 +391,10 @@ def qwen35(src: SafeTensors, cfg: dict, precision: str, rotate: bool = True, see
     def writer(W):  # one adding to it
         return rot.writer(W) if rot else W
 
-    E = src.get(pre + "embed_tokens.weight")
+    embed_key = pre + "embed_tokens.weight"
+    if embed_key not in src.index and pre + "embedding.weight" in src.index:
+        embed_key = pre + "embedding.weight"  # (Spark)
+    E = src.get(embed_key)
     if w8:  # (in blocks of rows: the table is 254 M values)
         qs, ss = [], []
         for r0 in range(0, E.shape[0], 16384):
@@ -367,6 +421,7 @@ def qwen35(src: SafeTensors, cfg: dict, precision: str, rotate: bool = True, see
         else:
             lin("head", Wh)
         del Wh
+    head_gate_model = False
     for i in range(L):
         p = f"{pre}layers.{i}."
         g1 = off + src.get(p + "input_layernorm.weight").astype(np.float64)
@@ -391,21 +446,42 @@ def qwen35(src: SafeTensors, cfg: dict, precision: str, rotate: bool = True, see
             lin(f"l{i}.out_proj", W)
         else:
             a = p + "self_attn."
-            if gated:
-                q = src.get(a + "q_proj.weight").reshape(nh, 2, hd, H)  # per head [query | gate]
-                qs = [q[:, 0].reshape(nh * hd, H), q[:, 1].reshape(nh * hd, H)]
+            if a + "q_k_v_proj.weight" in src.index:  # Spark: fused q | k | v and a per-head scalar gate
+                if gated:
+                    raise ValueError("fused q_k_v_proj with a per-channel output gate: not handled")
+                if t.get("gate_attn_act_mode", "sigmoid") != "sigmoid":
+                    raise ValueError(f"gate_attn_act_mode {t.get('gate_attn_act_mode')!r}: only sigmoid is handled")
+                qkv = src.get(a + "q_k_v_proj.weight")
+                qkv_rows = (nh + 2 * kvh) * hd
+                if qkv.shape != (qkv_rows, H):
+                    raise ValueError(f"layer {i}: fused q_k_v_proj shape {qkv.shape}, expected ({qkv_rows}, {H})")
+                if a + "g_proj.weight" in src.index:
+                    gate = src.get(a + "g_proj.weight")
+                    gate_rows = (nh + 31) // 32 * 32
+                    if gate.shape != (nh, H):
+                        raise ValueError(f"layer {i}: head gate shape {gate.shape}, expected ({nh}, {H})")
+                    W = np.concatenate([qkv, gate, np.zeros((gate_rows - nh, H), dtype=qkv.dtype)])
+                    head_gate_model = True
+                else:
+                    W = qkv
+                W = W.astype(np.float64)
             else:
-                qs = [src.get(a + "q_proj.weight")]
-            if any(a + x + "_proj.bias" in src.index for x in "qkv"):
-                raise ValueError("attention with biases (Qwen2.5): not handled yet")
-            W = np.concatenate(qs + [src.get(a + "k_proj.weight"), src.get(a + "v_proj.weight")]).astype(np.float64)
+                if gated:
+                    q = src.get(a + "q_proj.weight").reshape(nh, 2, hd, H)  # per head [query | gate]
+                    qs = [q[:, 0].reshape(nh * hd, H), q[:, 1].reshape(nh * hd, H)]
+                else:
+                    qs = [src.get(a + "q_proj.weight")]
+                if any(a + x + "_proj.bias" in src.index for x in "qkv"):
+                    raise ValueError("attention with biases (Qwen2.5): not handled yet")
+                W = np.concatenate(qs + [src.get(a + "k_proj.weight"), src.get(a + "v_proj.weight")]).astype(np.float64)
             lin(f"l{i}.qkv", reader(W, g1) if fold else W)
             if qk_norm:
                 f32(f"l{i}.q_norm", off + src.get(a + "q_norm.weight"))
                 f32(f"l{i}.k_norm", off + src.get(a + "k_norm.weight"))
             elif a + "q_norm.weight" in src.index:
                 raise ValueError(f"layer {i}: query / key norms where the first attention layer has none")
-            W = src.get(a + "o_proj.weight").astype(np.float64)
+            W = src.get(a + ("out_proj.weight" if a + "out_proj.weight" in src.index else "o_proj.weight"))
+            W = W.astype(np.float64)
             if fold:
                 W = writer(rot.online(W, rot.s_o))
             lin(f"l{i}.o_proj", W)
@@ -464,13 +540,35 @@ def qwen35(src: SafeTensors, cfg: dict, precision: str, rotate: bool = True, see
     rope = t.get("rope_parameters") or t.get("rope_scaling") or {}
     if rope.get("rope_type", "default") not in ("default", "mrope") and rope.get("type") not in (None, "default", "mrope"):
         raise ValueError(f"RoPE scaling {rope!r}: not handled yet")
+    rope_by_kind = {}
+    if isinstance(rope.get("full_attention"), dict) or isinstance(rope.get("sliding_attention"), dict):
+        # per layer type (Spark): full_attention / sliding_attention tables
+        for kind, key in (("full_attention", "attention"), ("sliding_attention", "sliding_attention")):
+            r = rope.get(kind)
+            if not isinstance(r, dict):
+                continue
+            if r.get("rope_type", "default") != "default":
+                raise ValueError(f"RoPE scaling {kind}: {r!r} is not handled")
+            rd = int(hd * float(r.get("partial_rotary_factor", 1.0)))
+            rope_by_kind[key] = {"theta": float(r.get("rope_theta", t.get("rope_theta", 1e7))),
+                                 "rotary_dim": rd, "freqs": rd // 2}
     theta = float(rope.get("rope_theta", t.get("rope_theta", 1e7)))
+    engine_types = []
+    for x in types:
+        if x == "linear_attention":
+            engine_types.append("gdn")
+        elif x == "sliding_attention":
+            engine_types.append("sliding_attention")
+        elif x in ("full_attention", "attention"):
+            engine_types.append("attention")
+        else:
+            raise ValueError(f"layer type {x!r}: not handled")
     config = {
         "hidden": H,
         "intermediate": I,
         "vocab": t["vocab_size"],
         "layers": L,
-        "layer_types": ["gdn" if x == "linear_attention" else "attention" for x in types],
+        "layer_types": engine_types,
         "rms_eps": t["rms_norm_eps"],
         "tie_embeddings": tied,
         "attention": {"heads": nh, "kv_heads": kvh, "head_dim": hd, "output_gate": gated,
@@ -479,6 +577,20 @@ def qwen35(src: SafeTensors, cfg: dict, precision: str, rotate: bool = True, see
                                                       t.get("partial_rotary_factor", 0.25 if hybrid else 1.0)))},
         "max_position_embeddings": t["max_position_embeddings"],
     }
+    if head_gate_model:
+        config["attention"]["head_gate"] = True
+    if rope_by_kind:
+        config["attention"]["rope"] = rope_by_kind
+    if any(x == "sliding_attention" for x in types):
+        sw = int(t.get("sliding_window") or 0)
+        if sw < 1:
+            raise ValueError("sliding_attention layers without sliding_window")
+        config["attention"]["sliding_window"] = sw
+    act = t.get("hidden_act")
+    if act == "gelu":
+        config["mlp_act"] = "gelu"
+    elif act not in (None, "silu"):
+        raise ValueError(f"hidden_act {act!r}: not handled yet")
     if not qk_norm:  # (written only when off: the other models' manifests stay as they were)
         config["attention"]["qk_norm"] = False
     if rope.get("mrope_section"):  # (text turns by one position; an image's rows by three)
@@ -489,6 +601,8 @@ def qwen35(src: SafeTensors, cfg: dict, precision: str, rotate: bool = True, see
     if hybrid:
         config["gdn"] = {"k_heads": t["linear_num_key_heads"], "v_heads": gh, "k_dim": t["linear_key_head_dim"],
                          "v_dim": gd, "conv_kernel": t["linear_conv_kernel_dim"]}
+    if loops > 1:
+        config["loops"] = loops
     if mtp:
         config["mtp"] = {"layers": 1, "hidden_input": "after the final norm", "layer_type": "attention"}
     if w8:
@@ -713,23 +827,42 @@ def lfm3(src: SafeTensors, cfg: dict, precision: str, rotate: bool = True, seed:
     return out, config, stats
 
 
-def convert(src_dir, dst_dir, precision="fp16", rotate=True, seed=0, w4="", source=""):
+def convert(src_dir, dst_dir, precision="fp16", rotate=True, seed=0, w4="", source="", license_file=""):
     t0 = time.time()
-    cfg = json.load(open(os.path.join(src_dir, "config.json")))
+    cfg = json.load(open(os.path.join(src_dir, "config.json"), encoding="utf-8"))
     arch = (cfg.get("architectures") or [""])[0]
     if arch not in ("Qwen3_5ForConditionalGeneration", "Qwen3_5ForCausalLM", "Qwen3ForCausalLM", "Lfm3ForCausalLM",
-                    "Lfm3VlForConditionalGeneration", "D1Model", "PaddleOCRVLForConditionalGeneration"):
-        raise ValueError(f"architecture {arch!r}: Qwen3.5 (hybrid), dense Qwen3, LFM3, LFM3-VL, d1 and "
-                         "PaddleOCR-VL so far")
+                    "Lfm3VlForConditionalGeneration", "D1Model", "PaddleOCRVLForConditionalGeneration",
+                    "LlamaForCausalLM", "NanbeigeForCausalLM", "Spark2_5ForCausalLM"):
+        raise ValueError(f"architecture {arch!r}: Qwen3.5 (hybrid), dense Qwen3, LFM3, LFM3-VL, d1, "
+                         "PaddleOCR-VL, Llama (MiniCPM5), Nanbeige and Spark so far")
     # (PaddleOCR-VL: its ERNIE-4.5 decoder, a dense model; the vision tower goes through
     # python -m rcdl.llm.vision)
     ernie = arch == "PaddleOCRVLForConditionalGeneration"
-    dense = arch == "Qwen3ForCausalLM" or ernie
+    llama = arch == "LlamaForCausalLM"   # MiniCPM5-2B: a dense Llama with MiniCPM's chat template
+    nanbeige = arch == "NanbeigeForCausalLM"  # Nanbeige4.3: a dense looped model
+    spark = arch == "Spark2_5ForCausalLM"     # Spark-X2.6: dense sliding/full attention, GELU, head gates
+    dense = arch == "Qwen3ForCausalLM" or ernie or llama or nanbeige or spark
     # (LFM3-VL and d1: the language model; the vision tower goes through python -m rcdl.llm.vision)
     liquid = arch in ("Lfm3ForCausalLM", "Lfm3VlForConditionalGeneration", "D1Model")
     d1 = arch == "D1Model"
+    lfm3_vl = arch == "Lfm3VlForConditionalGeneration"
     if "text_config" not in cfg:
         cfg = {"text_config": cfg}
+    if llama:  # the architecture name is every Llama's; the chat format and the stops here are MiniCPM5's only
+        with open(os.path.join(src_dir, "tokenizer.json"), encoding="utf-8") as f:
+            have = {a["content"] for a in json.load(f).get("added_tokens", [])}
+        if not {"<|im_end|>", "<function", "<param"} <= have:
+            raise ValueError("LlamaForCausalLM: only MiniCPM5 is handled, and this tokenizer is not MiniCPM5's")
+    # New families: the license, and the publisher's notices and chat template, travel with the weights
+    decides = os.path.exists(os.path.join(src_dir, "decision_config.json"))
+    licensed = llama or nanbeige or spark or decides
+    if license_file and not licensed:
+        raise ValueError(f"--license: not used for {arch} (its folder carries the checkpoint's own LICENSE, or none)")
+    if licensed and not license_file:
+        license_file = os.path.join(src_dir, "LICENSE")
+    if licensed and not os.path.exists(license_file):
+        raise ValueError(f"no LICENSE in {src_dir}: give the text of the model's license with --license FILE")
     files = sorted(f for f in os.listdir(src_dir) if f.endswith(".safetensors"))
     if not files:
         raise ValueError(f"no .safetensors in {src_dir}")
@@ -751,16 +884,53 @@ def convert(src_dir, dst_dir, precision="fp16", rotate=True, seed=0, w4="", sour
             if os.path.exists(os.path.join(src_dir, f)):
                 shutil.copyfile(os.path.join(src_dir, f), os.path.join(dst_dir, f))
                 copied.append(f)
-    tok = json.load(open(os.path.join(src_dir, "tokenizer.json")))
+    if licensed:
+        shutil.copyfile(license_file, os.path.join(dst_dir, "LICENSE"))
+        copied.append("LICENSE")
+        for f in ("NOTICE", "chat_template.jinja"):
+            if os.path.exists(os.path.join(src_dir, f)):
+                shutil.copyfile(os.path.join(src_dir, f), os.path.join(dst_dir, f))
+                copied.append(f)
+    tok = json.load(open(os.path.join(src_dir, "tokenizer.json"), encoding="utf-8"))
     special = {a["content"]: a["id"] for a in tok.get("added_tokens", [])}
-    tcfg = json.load(open(os.path.join(src_dir, "tokenizer_config.json")))
+    tcfg = json.load(open(os.path.join(src_dir, "tokenizer_config.json"), encoding="utf-8"))
     stops = [special[s] for s in ("<|im_end|>", "<|endoftext|>") if s in special]
     if ernie:  # its replies close with eos (</s>), the template's own end of a turn
         stops = [special[tcfg["eos_token"]]]
-    dialect = "lfm3" if liquid else "paddleocr_vl" if ernie else "qwen3" if dense else "qwen3.5"
+    if llama:  # MiniCPM5 closes turns with <|im_end|> or </s> (config eos_token_id [1, 130073])
+        stops = [special[s] for s in ("<|im_end|>", "</s>", "<|endoftext|>") if s in special]
+    if nanbeige:  # its template closes turns with the tokenizer's eos (<|im_end|>)
+        stops = [special[tcfg["eos_token"]]] if tcfg.get("eos_token") in special else stops
+    if spark:  # eos_token in tokenizer_config is an AddedToken object
+        e = tcfg.get("eos_token")
+        e = e.get("content") if isinstance(e, dict) else e
+        if e in special:
+            stops = [special[e]]
+    dialect = ("lfm3" if liquid else "paddleocr_vl" if ernie else "minicpm" if llama else
+               "nanbeige" if nanbeige else "spark" if spark else "qwen3" if dense else "qwen3.5")
+    # StartLux-Decision folders: the typed-question read-out config travels with the weights, and
+    # model.json records how the prompt is read (Instant folders read it bidirectionally).
+    decision = None
+    if decides:
+        shutil.copyfile(os.path.join(src_dir, "decision_config.json"),
+                        os.path.join(dst_dir, "decision_config.json"))
+        copied.append("decision_config.json")
+        dcfg = json.load(open(os.path.join(src_dir, "decision_config.json"), encoding="utf-8"))
+        # as the reference package reads a folder: config.json decides, the other file must agree
+        # (a text-only checkpoint's config was put under "text_config" above)
+        mode = cfg.get("jev_prompt_attention", cfg["text_config"].get("jev_prompt_attention", "causal"))
+        if mode not in ("causal", "bidirectional"):
+            raise ValueError(f"config.json: unknown jev_prompt_attention {mode!r}")
+        if dcfg.get("prompt_attention", mode) != mode:
+            raise ValueError(f"prompt attention is {mode!r} in config.json (jev_prompt_attention) but "
+                             f"{dcfg['prompt_attention']!r} in decision_config.json")
+        if mode == "bidirectional" and "auto_think" in dcfg:
+            raise ValueError("decision_config.json: a bidirectional (Instant) folder does not think: auto_think")
+        decision = {"config": "decision_config.json", "prompt_attention": mode,
+                    "format": dcfg.get("format"), "auto_think": dcfg.get("auto_think")}
     manifest = {
         "format": "rcdl-llm",
-        "version": FORMAT_VERSION,
+        "version": format_version(config),
         "arch": "lfm3_hybrid" if liquid else "qwen3_dense" if dense else "qwen35_hybrid",
         "precision": precision,
         "config": config,
@@ -772,6 +942,8 @@ def convert(src_dir, dst_dir, precision="fp16", rotate=True, seed=0, w4="", sour
         "converter": {"fp16_rounded_to_zero": stats["zeroed"], "fp16_subnormal": stats["subnormal"]}
         if precision == "fp16" else {"largest_weight_scale": stats["max_w8_scale"]},
     }
+    if decision is not None:
+        manifest["decision"] = decision
     if d1:
         if "calibration.json" not in copied:
             raise ValueError(f"calibration.json missing in {src_dir}: d1's answers need its calibration")
@@ -790,7 +962,7 @@ def convert(src_dir, dst_dir, precision="fp16", rotate=True, seed=0, w4="", sour
                           "calibration": "calibration.json", "specials": sorted(names)}
     if source:
         manifest["source"]["name"] = source
-    if liquid or ernie:
+    if liquid or ernie or licensed:
         # the commit it came from (Liquid AI's license asks that the changes be noted: NOTICE.md)
         rev = hf_revision(src_dir)
         if rev:
@@ -802,11 +974,15 @@ def convert(src_dir, dst_dir, precision="fp16", rotate=True, seed=0, w4="", sour
             g = json.load(open(gpath))
             manifest["generation"] = {k: g[k] for k in ("do_sample", "temperature", "top_k", "top_p",
                                                         "repetition_penalty") if k in g}
-    with open(os.path.join(dst_dir, "model.json"), "w") as f:
+    with open(os.path.join(dst_dir, "model.json"), "w", encoding="utf-8") as f:
         json.dump(manifest, f, indent=1, ensure_ascii=False)
     if liquid:
+        kind = "d1" if d1 else "LFM3-VL" if lfm3_vl else "LFM3"
         with open(os.path.join(dst_dir, "NOTICE.md"), "w", encoding="utf-8") as f:
-            f.write(liquid_notice(manifest))
+            f.write(liquid_notice(manifest, kind))
+    elif licensed:
+        with open(os.path.join(dst_dir, "NOTICE.md"), "w", encoding="utf-8") as f:
+            f.write(change_notice(manifest))
     what = (f"{stats['zeroed']} weights rounded to 0 in fp16" if precision == "fp16"
             else ("int4/int8" if precision == "w4" else "int8") + " per channel" +
             (", rotated" if config.get("quant", {}).get("rotation") else ""))
@@ -832,8 +1008,10 @@ def main(argv=None):
     ap.add_argument("--seed", type=int, default=0, help="the rotations' random signs")
     ap.add_argument("--source", default="", help="what the checkpoint is, e.g. LiquidAI/LFM3-1.7B: recorded in "
                     "model.json, and for Liquid AI's models in the NOTICE.md of the changes")
+    ap.add_argument("--license", default="", metavar="FILE", help="the text of the model's license, for a checkpoint "
+                    "that states its license without a LICENSE file (MiniCPM5, Nanbeige)")
     a = ap.parse_args(argv)
-    convert(a.src, a.dst, a.precision, not a.no_rotate, a.seed, a.w4_weights, a.source)
+    convert(a.src, a.dst, a.precision, not a.no_rotate, a.seed, a.w4_weights, a.source, a.license)
 
 
 if __name__ == "__main__":

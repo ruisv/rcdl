@@ -10,7 +10,7 @@ drivers, so there is nothing to install on an x86 workstation except an editor.
 | | |
 |---|---|
 | SoC | RCDL's own NPU stack (`.rnpu`): RK3588 / RK3588S and RK3576, language models included. Rockchip's runtime (`.rknn`): RK3588 / RK3588S, RK3576, RK356x (the RKNPU2 runtime's platforms), tested on RK3588 / RK3588S and, with a few models (ResNet-18, YOLOv8n, Silero VAD, Vocos) and 1080p video, on one RK3576 board; RK356x not tested. On another SoC, use `.rknn` files compiled for it |
-| OS | Linux, aarch64, glibc ≥ 2.28 |
+| OS | Linux, aarch64, glibc ≥ 2.28. **Android is untested by us**: the source has some code for it, but we have never built or run RCDL there, and there is no package |
 | Kernel drivers | a Rockchip BSP kernel's RKNPU 0.9.x (a `/dev/dri/renderD*` node; Rockchip's own build or RCDL's [rknpu-rcdl](NPU_DRIVER.md)), RGA (`/dev/rga`), MPP (`/dev/mpp_service`) |
 | NPU runtime | none for `.rnpu` models (RCDL's own); for `.rknn` models, `librknnrt.so` ≥ 2.3.2, in `/usr/lib` on Rockchip's images ([below](#librknnrt)) |
 | dma-heap | every node in `/dev/dma_heap/` readable and writable by your user ([which ones are used](#permissions)) |
@@ -134,7 +134,7 @@ python -c "import rcdl; print(rcdl.__version__); print(rcdl.rga_version())"
 | package | what it is |
 |---|---|
 | `rcdl` | Python bindings (3.10–3.14); depends on `librcdl` |
-| `librcdl` | `librcdl.so`, headers, `find_package(rcdl)` CMake config |
+| `librcdl` | `librcdl.so`, headers, `find_package(rcdl)` CMake config, and [`rcdl-cli`](LLM.md#rcdl-cli-without-python), a chat with a language model without Python |
 | `librga` · `rockchip-mpp` | Rockchip's 2-D and codec libraries and headers, pulled in automatically |
 | `ffmpeg-rcdl` | optional: the programs `ffmpeg-rcdl` / `ffprobe-rcdl`, FFmpeg with the board's codecs, RGA and NPU detection ([guide](../ffmpeg/README.md)) |
 
@@ -199,7 +199,7 @@ On the board:
 
 ```bash
 git clone https://github.com/ruisv/rcdl.git && cd rcdl
-conda env create -f env/environment.yml && conda activate rcdl   # cmake, ninja, nanobind, numpy, OpenCV
+conda env create -f env/environment.yml && conda activate rcdl   # cmake, ninja, nanobind, numpy, OpenCV, zlib
 scripts/fetch_sdk.sh      # optional: rknn_api.h, for .rknn models (most board images ship librknnrt.so without it)
 scripts/build.sh          # --no-python, --no-examples, --install PREFIX, --pip
 ```

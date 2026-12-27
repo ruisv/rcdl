@@ -85,12 +85,12 @@ def test_w8_rounds_each_row_to_its_own_scale():
     assert np.abs(q * s[:, None].astype(np.float64) - W).max() <= s.max() / 2 + 1e-7
 
 
-def _tiny_checkpoint(d, H=64, kh=2):
+def _tiny_checkpoint(d, H=64, kh=2, vh=2):
     rng = np.random.default_rng(4)
     I, V, L = 112, 96, 4
     text = {"hidden_size": H, "intermediate_size": I, "vocab_size": V, "num_hidden_layers": L,
             "layer_types": ["linear_attention"] * 3 + ["full_attention"], "rms_norm_eps": 1e-6,
-            "tie_word_embeddings": True, "linear_num_key_heads": kh, "linear_num_value_heads": 2,
+            "tie_word_embeddings": True, "linear_num_key_heads": kh, "linear_num_value_heads": vh,
             "linear_key_head_dim": 16, "linear_value_head_dim": 16, "linear_conv_kernel_dim": 4,
             "num_attention_heads": 2, "num_key_value_heads": 1, "head_dim": 16, "attn_output_gate": True,
             "rope_parameters": {"rope_theta": 1e7, "partial_rotary_factor": 0.25, "mrope_section": [1, 1, 0],
@@ -100,7 +100,7 @@ def _tiny_checkpoint(d, H=64, kh=2):
     p = "model.language_model."
     t[p + "embed_tokens.weight"] = rng.standard_normal((V, H))
     t[p + "norm.weight"] = rng.standard_normal(H) * 0.1
-    kd, vd = kh * 16, 2 * 16
+    kd, vd = kh * 16, vh * 16
     for i in range(L):
         q = f"{p}layers.{i}."
         t[q + "input_layernorm.weight"] = rng.standard_normal(H) * 0.1
@@ -112,11 +112,11 @@ def _tiny_checkpoint(d, H=64, kh=2):
             a = q + "linear_attn."
             t[a + "in_proj_qkv.weight"] = rng.standard_normal((2 * kd + vd, H))
             t[a + "in_proj_z.weight"] = rng.standard_normal((vd, H))
-            t[a + "in_proj_a.weight"] = rng.standard_normal((2, H))
-            t[a + "in_proj_b.weight"] = rng.standard_normal((2, H))
+            t[a + "in_proj_a.weight"] = rng.standard_normal((vh, H))
+            t[a + "in_proj_b.weight"] = rng.standard_normal((vh, H))
             t[a + "conv1d.weight"] = rng.standard_normal((2 * kd + vd, 1, 4))
-            t[a + "A_log"] = rng.standard_normal(2)
-            t[a + "dt_bias"] = rng.standard_normal(2)
+            t[a + "A_log"] = rng.standard_normal(vh)
+            t[a + "dt_bias"] = rng.standard_normal(vh)
             t[a + "norm.weight"] = rng.random(16) + 0.5
             t[a + "out_proj.weight"] = rng.standard_normal((H, vd))
         else:
@@ -283,13 +283,12 @@ def test_fewer_key_heads_and_a_wide_residual_convert(tmp_path):
     assert m["config"]["quant"]["residual_blocks"] == [3, 32] and head["rot.o0"]["shape"] == [3, 3]
 
 
-def _tiny_lfm3(d):
+def _tiny_lfm3(d, types=("conv", "full_attention", "conv", "sliding_attention")):
     """An LFM3-shaped checkpoint: convolution, global and sliding attention layers, sandwich norms."""
     rng = np.random.default_rng(7)
     H, I, V = 64, 96, 80
-    types = ["conv", "full_attention", "conv", "sliding_attention"]
     text = {"hidden_size": H, "intermediate_size": I, "vocab_size": V, "num_hidden_layers": len(types),
-            "layer_types": types, "norm_eps": 1e-5, "tie_word_embeddings": True, "conv_L_cache": 7,
+            "layer_types": list(types), "norm_eps": 1e-5, "tie_word_embeddings": True, "conv_L_cache": 7,
             "conv_bias": False, "use_sandwich_norm": True, "num_attention_heads": 4, "num_key_value_heads": 2,
             "head_dim": 16, "sliding_window": 8, "max_position_embeddings": 4096,
             "rope_parameters": {"full_attention": {"rope_type": "default", "rope_theta": 1e6,
@@ -382,6 +381,34 @@ def test_an_lfm3_conversion_names_its_source_and_revision(tmp_path):
     notice = " ".join((dst / "NOTICE.md").read_text().split())
     assert "a conversion of LiquidAI/LFM3-1.7B (revision f382538cba9c99c6706a608e91c567c7b530b751)" in notice
     assert "in int8 with a scale per output channel, after Hadamard rotations" in notice
+
+
+def test_lfm3_notice_is_not_lfm3_vl_just_because_its_tokenizer_has_the_image_token(tmp_path):
+    # LFM3-1.7B's tokenizer carries <|image|> (and the image row tokens) like LFM3-VL's; the
+    # checkpoint's architecture decides the notice, not the vocabulary.
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    src.mkdir()
+    _tiny_lfm3(src)
+    tok = json.loads((src / "tokenizer.json").read_text())
+    tok["added_tokens"].append({"id": 73, "content": "<|image|>"})
+    (src / "tokenizer.json").write_text(json.dumps(tok))
+    m = cv.convert(str(src), str(dst), "fp16")
+    assert m["tokenizer"]["special"]["<|image|>"] == 73
+    notice = " ".join((dst / "NOTICE.md").read_text().split())
+    assert "an LFM3 checkpoint, a model by Liquid AI" in notice
+    assert "LFM3-VL" not in notice
+
+
+def test_an_lfm3_vl_checkpoint_is_named_in_the_notice(tmp_path):
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    src.mkdir()
+    _tiny_lfm3(src)
+    cfg = json.loads((src / "config.json").read_text())
+    cfg["architectures"] = ["Lfm3VlForConditionalGeneration"]
+    (src / "config.json").write_text(json.dumps(cfg))
+    cv.convert(str(src), str(dst), "fp16")
+    notice = " ".join((dst / "NOTICE.md").read_text().split())
+    assert "an LFM3-VL checkpoint, a model by Liquid AI" in notice
 
 
 @pytest.mark.parametrize("rotate", [True, False])
@@ -595,3 +622,98 @@ def test_the_converter_writes_no_new_keys_for_models_it_already_converted(tmp_pa
     m = cv.convert(str(src), str(dst), "fp16")
     assert "qk_norm" not in m["config"]["attention"] and m["config"]["tie_embeddings"] is True
     assert "head" not in _header(dst / "weights.safetensors")
+
+
+def _tiny_minicpm(d, tools=True):
+    """A Llama checkpoint: a dense model without query / key norms; with MiniCPM5's tool tokens or without."""
+    t = _tiny_dense(d)
+    cv.write_safetensors(str(d / "model.safetensors"),
+                         [(k, v.astype(np.float32)) for k, v in t.items() if "_norm" not in k.split("self_attn.")[-1]])
+    cfg = json.loads((d / "config.json").read_text())
+    cfg["architectures"] = ["LlamaForCausalLM"]
+    (d / "config.json").write_text(json.dumps(cfg))
+    names = ["</s>", "<|im_end|>"] + (["<function", "</function>", "<param", "</param>"] if tools else [])
+    (d / "tokenizer.json").write_text(json.dumps({"added_tokens": [{"id": 60 + i, "content": n}
+                                                                   for i, n in enumerate(names)]}))
+
+
+def test_a_new_family_carries_its_license_and_a_notice_of_the_changes(tmp_path):
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    src.mkdir()
+    _tiny_minicpm(src)
+    meta = src / ".cache" / "huggingface" / "download"
+    meta.mkdir(parents=True)
+    (meta / "config.json.metadata").write_text("d51d4c66ed6602a87bb6db31e61f0517e04cac22\netag\n1.0\n")
+    (src / "chat_template.jinja").write_text("{{ messages }}")
+    with pytest.raises(ValueError, match="--license"):  # the checkpoint has no LICENSE file
+        cv.convert(str(src), str(dst), "w8")
+    assert not dst.exists()
+    lic = tmp_path / "apache.txt"
+    lic.write_text("Apache License")
+    m = cv.convert(str(src), str(dst), "w8", source="openbmb/MiniCPM5-2B", license_file=str(lic))
+    assert (dst / "LICENSE").read_text() == "Apache License"
+    assert {"LICENSE", "chat_template.jinja"} <= set(m["files"])
+    assert m["source"]["revision"] == "d51d4c66ed6602a87bb6db31e61f0517e04cac22"
+    notice = " ".join((dst / "NOTICE.md").read_text().split())
+    assert "openbmb/MiniCPM5-2B (revision d51d4c66" in notice and "after Hadamard rotations" in notice
+    assert "`LICENSE`, `chat" not in notice and "`chat_template.jinja`" in notice
+
+
+def test_another_llama_is_refused(tmp_path):
+    src = tmp_path / "src"
+    src.mkdir()
+    _tiny_minicpm(src, tools=False)
+    (src / "LICENSE").write_text("x")
+    with pytest.raises(ValueError, match="only MiniCPM5"):
+        cv.convert(str(src), str(tmp_path / "dst"), "fp16")
+
+
+def test_a_model_converted_before_gets_no_license_or_notice_of_its_own(tmp_path):
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    src.mkdir()
+    _tiny_dense(src)
+    (src / "LICENSE").write_text("x")
+    m = cv.convert(str(src), str(dst), "w8")
+    assert set(m["files"]) == {"weights.safetensors", "tokenizer.json", "tokenizer_config.json"}
+    assert sorted(p.name for p in dst.iterdir()) == ["model.json", "tokenizer.json", "tokenizer_config.json",
+                                                     "weights.safetensors"]
+
+
+def test_only_new_layer_kinds_raise_the_format_version(tmp_path):
+    """Engines that read version 1 ignore "loops" and "mlp_act": such folders say 2, all others stay 1."""
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    src.mkdir()
+    _tiny_dense(src)
+    with pytest.raises(ValueError, match="--license"):
+        cv.convert(str(src), str(dst), "w8", license_file=str(src / "config.json"))
+    assert cv.convert(str(src), str(dst), "w8")["version"] == 1
+    cfg = json.loads((src / "config.json").read_text())
+    for key, value in (("num_loops", 2), ("hidden_act", "gelu")):
+        (src / "config.json").write_text(json.dumps({**cfg, key: value}))
+        assert cv.convert(str(src), str(dst), "w8")["version"] == 2
+
+
+def test_a_decision_folder_s_two_files_must_agree_on_the_prompt_s_attention(tmp_path):
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    src.mkdir()
+    _tiny_checkpoint(src)
+    (src / "LICENSE").write_text("x")
+    cfg = json.loads((src / "config.json").read_text())
+    both = {"prompt_attention": "bidirectional"}
+    for said, dec, want in (("bidirectional", both, "bidirectional"), ("bidirectional", {}, "bidirectional"),
+                            (None, {}, "causal"), (None, {"auto_think": {}}, "causal"),
+                            (None, both, "in config.json"), ("bidirectional", {"prompt_attention": "causal"}, "in config.json"),
+                            ("bidirectional", {**both, "auto_think": {}}, "does not think"), ("both", {}, "unknown")):
+        (src / "config.json").write_text(json.dumps({**cfg, **({"jev_prompt_attention": said} if said else {})}))
+        (src / "decision_config.json").write_text(json.dumps(dec))
+        if want in ("causal", "bidirectional"):
+            m = cv.convert(str(src), str(dst), "w8")
+            assert m["decision"]["prompt_attention"] == want and m["version"] == 1
+        else:
+            with pytest.raises(ValueError, match=want):
+                cv.convert(str(src), str(dst), "w8")
+    # a config with no "text_config" level
+    (src / "config.json").write_text(json.dumps({**cfg["text_config"], "architectures": cfg["architectures"],
+                                                 "jev_prompt_attention": "bidirectional"}))
+    (src / "decision_config.json").write_text("{}")
+    assert cv.convert(str(src), str(dst), "w8")["decision"]["prompt_attention"] == "bidirectional"

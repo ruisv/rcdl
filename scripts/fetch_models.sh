@@ -10,7 +10,7 @@
 # reach also falls back to the conversion host when one is configured. Anything
 # left unavailable is reported as MISSING rather than silently skipped.
 #
-#   scripts/fetch_models.sh                       # stage everything available
+#   scripts/fetch_models.sh                       # stage everything available (but NAMED_ONLY, below)
 #   scripts/fetch_models.sh yolov8n_rk3588.rknn   # only the files named
 #   scripts/fetch_models.sh qwen3.5-0.8b-w8       # a directory: all its files
 #   scripts/fetch_models.sh --list                # show the registry
@@ -463,6 +463,10 @@ fi
 # files (a language model's). (A plain string, not an associative array: macOS
 # still ships bash 3.2.)
 WANT=" $* "
+
+# Fetched only when named, never by a run without arguments: models whose license forbids
+# commercial use. StartLux-Decision: CC BY-NC 4.0 (StartLux Labs), attribution required.
+NAMED_ONLY='startlux-decision-*'
 known() {  # a name in the registry, or the directory of some
   # No `| grep -q` here: it stops reading at the first match, and pipefail then
   # reports the writer's SIGPIPE as "not found".
@@ -495,6 +499,11 @@ for entry in "${REGISTRY[@]}"; do
   IFS='|' read -r name kind rel sha <<<"${entry}"
   if [ "$#" -gt 0 ] && [[ "${WANT}" != *" ${name} "* ]] && \
      { [[ "${name}" != */* ]] || [[ "${WANT}" != *" ${name%%/*} "* && "${WANT}" != *" ${name%%/*}/ "* ]]; }; then
+    continue
+  fi
+  # shellcheck disable=SC2053  # (a pattern on purpose)
+  if [ "$#" -eq 0 ] && [[ "${name}" == ${NAMED_ONLY} ]]; then
+    echo " skip  ${name}  — non-commercial license; name it to fetch it"
     continue
   fi
   out="${DEST}/${name}"

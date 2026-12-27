@@ -93,14 +93,15 @@ and the same chat format; the 2B is twice as wide (a hidden size of 2048 against
 | tool calls, BFCL v3 (1240 questions) | 63.8% | 75.0% |
 | the right call among 100 tools | 63 of 100 | 71 of 100 |
 | MMLU / C-Eval, 0-shot | 43.2% / 51.4% | 57.6% / 61.0% |
-| images | yes | not yet |
+| images | yes (576-patch encoder) | with an attached 2,048-patch encoder |
 | download, free memory | 0.95 GB, 2.5 GB | 1.96 GB, 5 GB |
 
 - **Take the 0.8B** for a chat that should answer fast, a voice assistant, images, or a board that
   also runs vision models.
 - **Take the 2B** for tool calls and agents, and for questions that need knowledge or reasoning:
   it calls the right function with the right arguments more often, in a long list of tools too,
-  and knows more. It writes about half as fast.
+  and knows more. It writes about half as fast; with a vision encoder attached it also reads
+  images.
 
 **Tool calls.** BFCL v3, the Berkeley Function-Calling Leaderboard's sets that run offline
 (Apache-2.0), scored by its own checker: the function's name, every required argument, no unknown
@@ -143,10 +144,13 @@ request after the first) and peaked at 5.7 GB.
 Its context is as cheap as the 0.8B's: only the six attention layers and the MTP layer keep keys
 and values, 14 KiB a token (448 MB for 32,768 tokens).
 
-**The 2B reads text only, for now.** Its vision encoder is twice as deep as the 0.8B's (24 layers);
-compiled for the NPU in float16, its rows come out at a mean cosine of 0.994 to 0.9995 against
-float32 on five photos, short of the 0.999 the 0.8B's meets on every one. For images, use the
-0.8B.
+**The 2B's vision encoder.** Its tower is twice as deep as the 0.8B's (24 layers) and writes
+2,048-wide rows (the text hidden size). In float16, as the NPU runs it, it reads pictures about as
+well as in float32: TextVQA 76.3 against 76.9, DocVQA 87.9 against 87.7, ChartQA 79.7 against 80.1
+(1,000 questions each; the NPU's arithmetic computed on a PC, the language model in float32 on both
+sides). The ready-made 2B download is
+text-only: attach a 2,048-patch encoder (up to 524,288 pixels) as described under
+[The vision encoder](#making-the-model-yourself), and `--image` uses it like the 0.8B's.
 
 ## Python
 
@@ -311,8 +315,9 @@ print(m.chat([{"role": "user", "content": [
 - **Several images:** put them in one message, or in successive messages.
 - **OpenAI's form also works:** `{"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,..."}}`.
   Images given by an http(s) URL are not fetched; open the file yourself or send a data: URL.
-- **Size:** an image keeps its aspect ratio and is resized to at most 147,456 pixels. Small
-  images are enlarged to 65,536. It takes up 130 to 144 tokens of the context.
+- **Size:** an image keeps its aspect ratio and is resized to at most the vision encoder's
+  `max_pixels` (147,456 pixels for the 0.8B's 576 patches; 524,288 for a 2,048-patch encoder) and
+  at least 65,536. At 576 patches it takes 130 to 144 tokens of the context; at 2,048, 64 to 512.
 - **Time:** an image takes about 0.3 s. A later turn about the same picture does not encode it again.
 
 ### The context
@@ -668,10 +673,162 @@ the request.
 **The sampler** (`include/rcdl/llm/sampler.h`) picks the next token. It supports temperature,
 top-k, top-p, min-p, typical-p, the repetition, frequency and presence penalties, and logit bias.
 
-The model works on token ids; tokenizing is the caller's job. CMake finds the library with
-`find_package(rcdl)` ([INSTALL.md](INSTALL.md)).
+**Tokenizer and chat templates** (no Python needed):
 
-`llm_run` (built with the examples) runs a converted model on token ids:
+- `include/rcdl/llm/tokenizer.h`: `rcdl::llm::Tokenizer::load(path)` loads a Hugging Face
+  `tokenizer.json`; `loadModel(dir)` loads the one `model.json` names in a converted model
+  directory. `encode(text)` (like Python's `Model.encode`: no special tokens added) and
+  `decode(ids)`. The pipelines of the model families RCDL converts are supported: ByteLevel BPE
+  (Qwen3.5, Qwen3, LFM3, MiniCPM5, Spark — the GPT-style Split regex, MiniCPM5's number /
+  Digits splits, Spark's CJK / punctuation splits, LFM3's `ignore_merges`), Metaspace and
+  byte-fallback BPE (PaddleOCR-VL's ERNIE, Nanbeige), NFC normalization, added tokens (special
+  and not).
+- `include/rcdl/llm/chat_format.h`: `rcdl::llm::ChatFormat::loadModel(dir)` renders conversations
+  in the dialect `model.json` names (`tokenizer.chat_dialect`: qwen3.5, qwen3, qwen2.5,
+  qwen3-instruct, lfm3, paddleocr_vl, minicpm, nanbeige, spark; empty is ChatML), with
+  system/developer/user/assistant/tool messages, thinking and tools — byte for byte what Python's
+  `_chatfmt.py` renders.
+- `include/rcdl/llm/vision.h`: `rcdl::llm::VisionEncoder::load(model_dir)` reads `model.json`'s
+  `vision` block, prepares an image and runs the `.rnpu` vision encoder through `rcdl::Engine`,
+  returning the rows and rotary positions `Model::feedMixed` and `Model::encode` take (Qwen3.5's
+  and StartLux-Decision's ViT).
+
+The model itself works on token ids; use these two classes for the text side in your own C++.
+CMake finds the library with `find_package(rcdl)` ([INSTALL.md](INSTALL.md)).
+
+#### rcdl-cli: without Python
+
+`rcdl-cli` chats with a model from the shell, like llama.cpp's `llama-cli`. It comes with the C++ package, which
+needs no Python; a build from source installs it too (`cmake --install`; `-DRCDL_BUILD_CLI=OFF` leaves it out).
+
+```bash
+conda install -c https://mirrors.ruis.ai/conda -c conda-forge librcdl
+rcdl-cli --version
+rcdl-cli -m qwen3.5-0.8b-w8                       # a conversation; -p "..." asks one question
+```
+
+`-m` takes the model's directory, the one with `model.json` ([download one](#quick-start) or convert it). It says what is
+wrong when the directory is not a model, an option is out of range or the NPU may not be opened, and exits with 1
+(2 for wrong options). More:
+
+```bash
+rcdl-cli -m qwen3.5-0.8b-w8 -p "Introduce the Yangtze in two sentences."  # one turn, streaming
+rcdl-cli -m qwen3.5-0.8b-w8 -i                    # a conversation, one message a line (/exit, /reset)
+rcdl-cli -m qwen3.5-0.8b-w8 -s "You are a poet." -p "Write a poem" -n 128 --temp 0.7 --top-p 0.9
+rcdl-cli -m qwen3.5-0.8b-w8 --raw -p "The capital of France is"   # completion, no chat template
+rcdl-cli -m qwen3.5-0.8b-w8 -p "Hello" --show-prompt --tokenize   # rendered prompt / token ids, no model load
+rcdl-cli -m qwen3.5-0.8b-w8 --image data/images/bus.jpg -p "Describe this image."  # vision (Qwen3.5)
+```
+
+`--image PATH` (repeatable, before `-p`; single-turn) feeds images to a vision model: images go through
+`VisionEncoder` (`include/rcdl/llm/vision.h`: smart_resize, the same bicubic resize as PIL, the
+patches / position / rotary tables, the NPU `.rnpu` encoder) into the language model's rows, fed with
+the text through `Model::feedMixed`. JPEG is decoded on the VPU (`rcdl::JpegDecoder`; baseline only,
+a build with MPP); PNG (non-interlaced, 8-bit RGB / gray + alpha / RGBA and 1, 2, 4 or 8-bit gray or
+palette) needs a build with zlib, PPM P6 always works; an image has at most 64 megapixels
+(`include/rcdl/llm/image.h`). `VisionEncoder` implements Qwen3.5's
+(and StartLux-Decision's) ViT; LFM3-VL and PaddleOCR-VL's multi-piece towers remain in Python's
+`rcdl.llm.vision`. `data/images/` holds the test pictures (`bus.jpg`, `bird.jpg`, `zidane.jpg`,
+`doc_page.jpg`, ...).
+
+Greedy by default (`--temp 0`), thinking off (`--think` turns it on); `-n/--predict -1` generates
+until EOS or the context is full; `--top-k`, `--min-p`, `--repeat-penalty`, `--repeat-last-n`,
+`--presence-penalty`, `--frequency-penalty` and `--seed` are the sampling knobs;
+`-c/--ctx-size`, `-t/--threads`, `--chunk`, `--core`, `--no-spec`, `--no-overlap`,
+`--cpu-attention` and `--front HOST:PORT` map to `LoadOptions`. The reply goes to stdout;
+load info, timings (`--no-stats` off) and the prompt preview of `-v` go to stderr. `rcdl-cli
+--help` lists everything.
+
+**StartLux-Decision models** (`include/rcdl/llm/startlux.h`): `rcdl::llm::StartLuxDecider::load(dir, options)`
+loads a converted StartLux folder and its `decide(request_json)` answers one `/v1/systemone` request — a
+state, named `choice` / `noul` (yes-no) / `score` questions, and controls such as `allow_none`, `none_check`,
+`think_mode`, `gate`, `mix` and `think_budget` — with the same prompt, letter read-out, knock-out (>26 options)
+and answer JSON as StartLuxLabs' reference package. The answer comes from the option letters' logits right
+after the prompt (`Model::encode` + `Model::tokenLogits`), not from generated text. Instant folders (0.8B, 2B)
+read the prompt with bidirectional attention in the global attention layers (`Model::encode`'s state `-2`:
+linear-attention and short-convolution layers stay causal); AutoThink folders (4B) read it causally and, when
+the first read-out is unsure, write a thought and read the letters again after it, mixing the two read-outs. A thought that repeats itself is cut where the reference cuts it.
+`convert.py` copies `decision_config.json` into the converted folder and records the prompt attention in
+`model.json`'s `decision` block. A folder may also carry a vision encoder (Qwen3.5's ViT, attached with
+`python -m rcdl.llm.vision attach`); requests then read images, as below.
+
+**License: CC BY-NC 4.0, not Apache-2.0.** The StartLux-Decision models are StartLux Labs' and may be used for
+non-commercial purposes only, with attribution; commercial use needs a license from StartLux Labs. The conversion and
+quantization are RCDL's; StartLux Labs did not make or review them. RCDL itself is Apache-2.0.
+
+```bash
+rcdl-cli -m startlux-decision-v1.1-0.8b-instant-w8 --decide request.json
+rcdl-cli -m startlux-decision-v1.1-4b-autothink-w8 --decide request.json
+```
+
+`--decide FILE` reads a request JSON (`FILE` or `-` for stdin) and prints the response JSON
+(`answers`, `usage`, `model`); it cannot be combined with `-p` / `-i` / `--image` / `--raw` /
+`--show-prompt` (images go in the request JSON). `--space-split L` puts the layers from `L` on in a second
+NPU address space, for a model whose weights do not fit one: when loading the 4B fails to allocate
+memory, try half of its layers. A request:
+
+```json
+{
+  "state": {"ticket": "I was charged twice for order #4411 and the app still shows it as unpaid."},
+  "questions": {
+    "team": {"type": "choice", "instructions": "Which team should handle this ticket?",
+             "criteria": {"billing": "Payments and refunds", "shipping": "Delivery", "technical": "App and login"}},
+    "urgent": {"type": "noul", "instructions": "Should this ticket be answered today?"},
+    "severity": {"type": "score", "instructions": "How severe is the impact?",
+                 "criteria": ["cosmetic", "annoying", "blocks the customer"]}
+  }
+}
+```
+
+**Images.** A request with a vision-encoder folder may carry up to 8 images in `"images"`: base64
+strings or data URIs of JPEG (baseline; decoded on the VPU in an MPP build), PNG (non-interlaced:
+8-bit RGB / gray + alpha / RGBA, and 1, 2, 4 or 8-bit gray or palette) or PPM P6. `<image>` marks
+in the state place them in order (a JSON state's strings may hold the marks); without marks they
+come first, as `Image 1: ...` lines when there are several, then a blank line and the state. Every
+question reads every image, once embedded per request; `usage.input_tokens` counts the image rows.
+Each image is resized to between 65,536 and the encoder's `max_pixels` (524,288 for the 2,048-patch
+encoders, at most 512 rows) keeping its aspect ratio. A folder without a vision encoder refuses
+images (`this model folder has no vision tower: it reads text only`):
+
+```bash
+rcdl-cli -m startlux-decision-v1.1-0.8b-instant-w8 --decide request-with-images.json
+```
+
+**Other dense families** converted with the same `convert.py` (all text-only):
+
+- **MiniCPM5-2B** (`LlamaForCausalLM`, dialect `minicpm`): a Llama-style dense model (42 layers,
+  GQA, 130,560-token byte-level BPE vocabulary) and MiniCPM5's ChatML-like template with a BOS,
+  empty closed think blocks and `<function name=...><param ...>` tool calls.
+- **Nanbeige4.3-3B** (`NanbeigeForCausalLM`, dialect `nanbeige`): a dense model whose 22 physical
+  layers run `num_loops = 2` times with the final RMSNorm between passes. The converted
+  `model.json` stores `"layers": 22, "loops": 2`; the engine shares the physical layers' weights
+  and keeps a KV cache per logical layer (44 caches total), applying the final norm between
+  passes. Its template adds a default Nanbeige system prompt and an always-present `<think>` block.
+  We offer no converted folder for it, you convert it yourself: our W8 build missed our accuracy
+  limit (the same next token as the fp32 model in 94.5% of positions, the limit is 95.8%).
+- **Spark-X2.6-4B** (`Spark2_5ForCausalLM`, dialect `spark`): a dense hybrid of 512-token sliding
+  window and full attention layers, per-layer-type RoPE (partial 25% on full-attention layers),
+  a per-head sigmoid output gate and a GELU MLP. Its template uses `<｜start▁of▁sentence｜>` turns
+  with `<|System|>`, `<|User|>`, `<|Bot|>` and `<|Tool|>` markers.
+
+```bash
+# These two state Apache-2.0 without a LICENSE file: give its text (https://www.apache.org/licenses/LICENSE-2.0.txt)
+python python/rcdl/llm/convert.py MiniCPM5-2B minicpm5-2b-w8 --precision w8 --license LICENSE-2.0.txt
+python python/rcdl/llm/convert.py Nanbeige4.3-3B nanbeige4.3-3b-w8 --precision w8 --license LICENSE-2.0.txt
+python python/rcdl/llm/convert.py Spark-X2.6-4B spark-x2.6-4b-w8 --precision w8
+rcdl-cli -m minicpm5-2b-w8 -p "用两句话介绍一下长江。"
+rcdl-cli -m nanbeige4.3-3b-w8 -p "用两句话介绍一下长江。"
+rcdl-cli -m spark-x2.6-4b-w8 -p "用两句话介绍一下长江。"
+```
+
+The weights of Nanbeige4.3-3B and Spark-X2.6-4B are over 4 GB, more than one NPU address space
+holds: when loading fails to allocate memory, put the later layers in a second one, with
+`--space-split L` here and in `rcdl.llm.serve`, or `address_space_split=L` in Python. Start with
+half of the layers; each side has to fit its own space. These families are converted from unmodified Hugging Face checkpoints; Qwen3.5 and StartLux-Decision have
+C++ vision encoders ([`VisionEncoder`](#c-and-the-command-line-tool)), the other families above
+are text-only.
+
+`llm_run` (built with the examples) runs a converted model on token ids, for evaluation:
 
 ```bash
 llm_run qwen3.5-0.8b-w8 bench --prompt 512 --tokens 64      # prompt and decode speed
@@ -1424,6 +1581,10 @@ python -m rcdl.llm.convert Qwen3.5-0.8B qwen3.5-0.8b-fp16 --precision fp16
   - the two tokenizer files.
 - **Options:** `--no-rotate` makes a `w8` model without the rotations, for comparison (it loses
   more; see [Accuracy](#accuracy)). `--seed` picks the rotations' random signs.
+- **Architectures:** the converter reads the Hugging Face `config.json` architecture and accepts
+  Qwen3.5 (hybrid and dense Qwen3), LFM3 / LFM3-VL, d1, PaddleOCR-VL's ERNIE-4.5,
+  `LlamaForCausalLM` (MiniCPM5), `NanbeigeForCausalLM` (looped layers, `num_loops`) and
+  `Spark2_5ForCausalLM` (sliding/full attention, partial RoPE, head gates, GELU).
 
 **The draft vocabulary:**
 
@@ -1434,23 +1595,35 @@ python -m rcdl.llm.draft_vocab qwen3.5-0.8b-w8      # about 20 minutes on the bo
 It counts the tokens in the model's own replies to built-in prompts, in Chinese and English (add
 your own text with `--text FILE`). It keeps the 65536 most common and fills up with the lowest ids.
 
-**The vision encoder.** The checkpoint's vision encoder (a 12-layer vision transformer) runs on
-the NPU in float16. (The 2B's, of 24 layers, is not offered yet: see [Which model](#which-model).)
+**The vision encoder.** Qwen3.5-0.8B's vision tower is a 12-layer vision transformer (768 wide);
+Qwen3.5-2B's is 24 layers (1,024 wide, projecting to 2,048). StartLux-Decision's 0.8B / 2B / 4B
+folders each carry their own tower of the same architecture (2B's is identical to Qwen3.5-2B's;
+0.8B's differs in its position table and merger; 4B's projects to 2,560). They run on the NPU in
+float16.
 
 - **How images become input.** Images are resized the way Hugging Face's image processor for this
   model resizes them: the sides become a multiple of 32, and the image keeps its aspect ratio.
   Each image is cut into 16 x 16 patches, and every 2 x 2 patches become one row of the language
-  model's input: 144 rows for a square or 16:9 photo, 130 for a 4:3 one.
-- **One compiled size.** The encoder is compiled once, for 576 patches. A smaller image is padded,
-  and the padding is masked out of the attention, so it changes nothing.
-- **What making it takes:** a PC with torch and transformers for the export, then this
-  repository's NPU compiler.
+  model's input: 144 rows for a square or 16:9 photo, 130 for a 4:3 one at 576 patches.
+- **Compiled sizes.** An encoder is compiled once, for a fixed patch budget: 576 patches (at most
+  144 rows, 147,456 pixels) for the 0.8B's; 2,048 patches (at most 512 rows, 524,288 pixels) for
+  the 2B's and the StartLux-Decision folders'. A smaller image is padded, and the padding is masked
+  out of the attention, so it changes nothing. `model.json`'s `vision` block records the budget
+  (`patches`, `min_pixels`, `max_pixels`); a larger image is scaled down to fit.
+- **What making it takes:** a PC with torch and transformers with Qwen3.5's classes (5.8) for the
+  export (only the tower's `model.visual.*` weights are read, so the 2B and 4B take
+  about 6 GB of memory), then this repository's NPU compiler.
 
 ```bash
-python -m rcdl.llm.vision export Qwen3.5-0.8B out/   # vision_576.onnx, .npz, _sample.npz
+python -m rcdl.llm.vision export Qwen3.5-0.8B out/                 # vision_576.onnx, .npz, _sample.npz
+python -m rcdl.llm.vision export Qwen3.5-2B out2/ --patches 2048   # vision_2048.* (StartLux checkpoints the same way)
 PYTHONPATH=scripts python -m rnpu out/vision_576.onnx out/vision_576.rnpu --precision fp16 \
     --sample out/vision_576_sample.npz
+PYTHONPATH=scripts python -m rnpu out2/vision_2048.onnx out2/vision_2048.rnpu --precision fp16 \
+    --sample out2/vision_2048_sample.npz
 python -m rcdl.llm.vision attach qwen3.5-0.8b-w8 out/vision_576.rnpu
+python -m rcdl.llm.vision attach qwen3.5-2b-w8 out2/vision_2048.rnpu
+python -m rcdl.llm.vision attach startlux-decision-v1.1-0.8b-instant-w8 out3/vision_2048.rnpu  # exported from its checkpoint
 ```
 
 - **`--sample`:** the compiler sets its float16 ranges from it. Without it, the encoder's rows
@@ -1631,8 +1804,10 @@ the DDR at 2736 MHz and the CPU governor `performance`:
 
 - **The chip:** RK3588 / RK3588S and [RK3576](#on-an-rk3576).
 - **The models:** Qwen3.5-0.8B and Qwen3.5-2B, and LiquidAI's ([above](#liquidais-lfm3-models-and-d1)).
-  The 2B reads text only.
-- **Images:** up to 147,456 pixels; larger ones are scaled down. There is no video.
+  The ready-made 2B download is text-only; its vision encoder can be attached ([above](#making-the-model-yourself)).
+- **Images:** up to the vision encoder's patch budget: 147,456 pixels for the 0.8B's 576 patches,
+  524,288 for the 2,048-patch encoders (2B and StartLux-Decision); larger ones are scaled down.
+  There is no video.
 - **Long prompts:** the CPU limits them: the Gated DeltaNet's recurrence and the attention's
   softmax run there for every token (see [The context](#the-context)).
 - **Requests:** up to four generating together (`--sequences`).

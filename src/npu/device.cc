@@ -109,10 +109,12 @@ Device Device::open(const std::string& path, int domain) {
     for (int i = 128; i < 192; ++i) candidates.push_back("/dev/dri/renderD" + std::to_string(i));
     for (int i = 0; i < 16; ++i) candidates.push_back("/dev/dri/card" + std::to_string(i));
   }
+  std::string denied;
   for (const auto& p : candidates) {
     const int fd = ::open(p.c_str(), O_RDWR | O_CLOEXEC);
     if (fd < 0) {
       if (!path.empty()) sysFail("open " + p);
+      if ((errno == EACCES || errno == EPERM) && denied.empty()) denied = p;
       continue;
     }
     if (drmDriverName(fd) != "rknpu") {
@@ -135,6 +137,9 @@ Device Device::open(const std::string& path, int domain) {
     d.rk3576_ = chip == rcdl::detail::Soc::Rk3576;
     return d;
   }
+  if (!denied.empty())
+    throw Error(-1, "RCDL npu: no permission to open " + denied + ": add the user to the groups render and video "
+                    "(sudo usermod -aG render,video $USER, then log in again)");
   throw Error(-1,
               "RCDL npu: no rknpu DRM node found under /dev/dri "
               "(is the rknpu kernel module loaded?)");

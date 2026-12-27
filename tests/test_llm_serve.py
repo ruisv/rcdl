@@ -22,7 +22,7 @@ def _post(srv, body):
     return r.status, r.read()
 
 
-def _main(monkeypatch, serve, argv):
+def _main(monkeypatch, serve, argv, load=lambda *a, **kw: None):
     """serve.main with these options, without a model or a socket."""
 
     class Server:
@@ -34,7 +34,7 @@ def _main(monkeypatch, serve, argv):
 
     for k in ("MODEL", "BATCHER", "NAME", "API_KEY", "DEFAULTS"):
         monkeypatch.setattr(serve, k, getattr(serve, k))  # (put back after the test)
-    monkeypatch.setattr(serve, "load", lambda *a, **kw: None)
+    monkeypatch.setattr(serve, "load", load)
     monkeypatch.setattr(serve, "ThreadingHTTPServer", Server)
     serve.main(["model"] + argv)
 
@@ -86,6 +86,16 @@ def test_without_the_options_a_request_without_sampling_fields_is_greedy(tmp_pat
     replies = _post_all(monkeypatch, serve, m, [{"messages": USER}])
     assert replies[0][0] == 200, replies
     assert seen == [(0.0, 0, 1.0, 0.0, 1.0, 0.0, 0.0)]
+
+
+def test_the_model_is_loaded_with_the_options(monkeypatch):
+    _, _, serve = _import_llm_with_stub(monkeypatch)
+    seen = []
+    monkeypatch.setattr(serve, "load", lambda *a, **kw: seen.append((a, kw)))
+    main = {"max_context": 8192, "prefix_cache": 8, "front": "", "sequences": 1, "address_space_split": 0}
+    for argv, want in (([], main), (["--space-split", "18"], {**main, "address_space_split": 18})):
+        _main(monkeypatch, serve, argv, load=serve.load)
+        assert seen.pop() == (("model",), want)
 
 
 def test_a_developer_message_is_taken_as_the_system_message(tmp_path, monkeypatch):

@@ -22,6 +22,7 @@ include(GNUInstallDirs)
 
 option(RCDL_BUILD_PYTHON "Build the nanobind Python module" ON)
 option(RCDL_BUILD_EXAMPLES "Build example executables" ON)
+option(RCDL_BUILD_CLI "Build (and install) the rcdl-cli program for language models" ON)
 option(RCDL_INSTALL "Generate install + find_package(rcdl) export rules" ON)
 option(RCDL_WITH_RGA "Use the RGA 2-D engine for preprocessing when available" ON)
 option(RCDL_WITH_MPP "Use MPP (VPU) for video/JPEG codecs when available" ON)
@@ -105,6 +106,7 @@ message(STATUS "RCDL_WITH_RKNN: ${RCDL_WITH_RKNN}")
 # target's dependencies, so RCDL loads, and runs .rnpu models, without it.
 add_link_options("LINKER:--as-needed")
 find_package(Threads REQUIRED)   # std::thread in the async pipelines
+find_package(ZLIB)               # PNG images for the language models. Optional.
 # OpenMP parallelizes the CPU preproc fallbacks. Optional.
 find_package(OpenMP)
 find_package(RockchipMedia QUIET)
@@ -255,9 +257,17 @@ add_library(rcdl SHARED
   src/pipeline/tracking_pipeline.cc
   src/llm/weights.cc
   src/llm/vision.cc
+  src/llm/vision_encoder.cc
+  src/llm/image.cc
+  src/llm/startlux.cc
+  src/llm/tokenizer.cc
+  src/llm/chat_format.cc
   src/llm/qwen35.cc)
 target_link_libraries(rcdl PRIVATE $<BUILD_INTERFACE:rcdl_npu>)  # Engine runs .rnpu models on the open backend
 add_library(rcdl::rcdl ALIAS rcdl)
+# The vision encoder's inputs are Python's to the bit: NumPy rounds after each multiplication; fused
+# with the addition after it, some values of the position embedding end up a step of fp16 away.
+set_source_files_properties(src/llm/vision_encoder.cc PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
 
 configure_file(
   "${CMAKE_CURRENT_SOURCE_DIR}/cmake/version.h.in"
@@ -268,6 +278,13 @@ target_include_directories(rcdl PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/include>
   $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
 target_link_libraries(rcdl PUBLIC Threads::Threads ${CMAKE_DL_LIBS})
+if(ZLIB_FOUND)  # privately: RCDL's headers carry no zlib type
+  target_link_libraries(rcdl PRIVATE ZLIB::ZLIB)
+  target_compile_definitions(rcdl PRIVATE RCDL_HAVE_ZLIB=1)
+  message(STATUS "PNG images for language models: enabled")
+else()
+  message(STATUS "PNG images for language models: disabled (zlib not found)")
+endif()
 if(RCDL_WITH_RKNN)
   target_sources(rcdl PRIVATE src/backend/rknn_session.cc src/backend/rknn_dl.cc src/backend/custom_ops.cc)
   target_include_directories(rcdl PRIVATE "${RKNN_INCLUDE_DIR}")
@@ -325,6 +342,15 @@ target_compile_options(rcdl PRIVATE -Wall -Wextra)
 set_target_properties(rcdl PROPERTIES
   POSITION_INDEPENDENT_CODE ON
   BUILD_WITH_INSTALL_RPATH ON INSTALL_RPATH "${RCDL_RPATH}")
+
+# --- rcdl-cli: a converted language model from the shell, without Python -------
+if(RCDL_BUILD_CLI)
+  add_executable(rcdl-cli src/cli/rcdl_cli.cc)
+  target_link_libraries(rcdl-cli PRIVATE rcdl::rcdl)
+  target_compile_options(rcdl-cli PRIVATE -Wall -Wextra)
+  set_target_properties(rcdl-cli PROPERTIES
+    BUILD_RPATH "${RCDL_RPATH}" INSTALL_RPATH "$ORIGIN/../${CMAKE_INSTALL_LIBDIR};${RCDL_RPATH}")
+endif()
 
 # --- examples ----------------------------------------------------------------
 if(RCDL_BUILD_EXAMPLES)
@@ -429,6 +455,9 @@ if(RCDL_INSTALL)
     LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
     RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
     INCLUDES DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}")
+  if(RCDL_BUILD_CLI)
+    install(TARGETS rcdl-cli RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
+  endif()
   # include/rcdl/npu belongs to the experimental rcdl_npu, which is not installed.
   install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/include/rcdl"
     DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}"

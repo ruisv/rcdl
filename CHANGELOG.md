@@ -6,6 +6,21 @@ RCDL 的所有重要变更都记录在这里。格式遵循 [Keep a Changelog](h
 
 ## [Unreleased]
 
+### 新增
+- **不依赖 Python 的 `rcdl-cli`，以及 C++ 分词器与对话模板**。`rcdl::llm::Tokenizer`（`include/rcdl/llm/tokenizer.h`）读 Hugging Face `tokenizer.json`：ByteLevel BPE、Metaspace 与 byte-fallback BPE、NFC 归一化（Unicode 16 表）、added tokens，覆盖 RCDL 转换的各模型族；`rcdl::llm::ChatFormat`（`include/rcdl/llm/chat_format.h`）按 `model.json` 指定的 dialect（qwen3.5、qwen3、qwen2.5、qwen3-instruct、lfm3、paddleocr_vl、minicpm、nanbeige、spark）渲染对话，支持思考模式与工具调用，与 `_chatfmt.py` 逐字节一致。`rcdl-cli` 随 C++ 包 `librcdl` 安装，支持单轮、交互式多轮、纯补全、流式输出、采样参数、投机解码，以及不加载模型的 `--show-prompt` / `--tokenize`。见 `docs/LLM.md`。
+- **`rcdl-cli --image` 与 C++ `VisionEncoder`**。`rcdl::llm::VisionEncoder`（`include/rcdl/llm/vision.h`）按模型处理器的方式准备图像（smart_resize、与 Pillow 一致的 bicubic 缩放、补丁、位置表与旋转位置表），通过 NPU 运行模型目录里的 `.rnpu` 视觉编码器，返回 `Model::feedMixed` 所需的行；实现 Qwen3.5 与 StartLux-Decision 的视觉塔。`--image` 可传一张或多张图：JPEG 用 VPU 解码（MPP 构建），PNG 需要构建时有 zlib，PPM 始终可读。视觉编码器导出支持 2,048 patch（Qwen3.5-2B 与 StartLux-Decision 0.8B / 2B / 4B，最多 524,288 像素），导出时只读取视觉塔的权重。
+- **StartLux-Decision 支持**。`convert.py` 转换 StartLux-Decision 目录、复制 `decision_config.json` 并在 `model.json` 记录 prompt 注意力；`StartLuxDecider::decide`（`include/rcdl/llm/startlux.h`）按 `/v1/systemone` 请求返回回答 JSON（一段 state，`choice` / `noul` / `score` 问题，字母读出，超过 26 个选项的淘汰赛）。Instant 目录（0.8B、2B）的全局注意力层以双向注意力读 prompt（`Model::encode` 的 state `-2`），AutoThink 目录（4B）在不确信时先写一段思考并混合两次读出。请求可带最多 8 张图片。用 `rcdl-cli --decide` 运行。`rcdl-cli` 与 `python -m rcdl.llm.serve` 的 `--space-split L` 把第 L 层及之后的层放进第二个 NPU 地址空间，用于权重放不进一个地址空间的模型。
+- **MiniCPM5-2B、Nanbeige4.3-3B 与 Spark-X2.6-4B 支持**。`convert.py` 识别 `LlamaForCausalLM`（MiniCPM5）、`NanbeigeForCausalLM`（循环层共享权重，每遍独立的 KV cache）与 `Spark2_5ForCausalLM`（滑窗 / 全注意力混合、部分 RoPE、head gate、GELU）；引擎新增循环层、非 2 的幂宽度的分块 Hadamard 在线旋转、GELU MLP 及所需配置；分词器新增 Spark 的 CJK / 标点 / Digits 切分，Python 与 C++ 的对话模板新增 minicpm、nanbeige、spark 三种 dialect。转换出的目录会带上 checkpoint 的许可证、声明与来源；checkpoint 没有附带许可证时用 `--license FILE` 补上。带循环层或 GELU MLP 的目录格式版本为 2，更早版本的 RCDL 会拒绝加载；其他目录仍是版本 1。本条与上面三条的最初实现来自 [#12](https://github.com/ruisv/rcdl/pull/12)（感谢 Smaug175）。
+
+### 变更
+- **W8 语言模型读写 NPU 张量时更省内存访问，结果逐位不变**。每次处理四行，正好一条缓存行；归一化、旋转与残差相加并入同一遍。`Timing::io_ms` 因此也包含这几步。来自 [#15](https://github.com/ruisv/rcdl/pull/15)（感谢 crouchggj）。
+- **`Model::encode`（d1）的 CPU 计算更少，结果逐位不变**。注意力按组处理各行，并跳过所需位置用不到的计算。来自 [#13](https://github.com/ruisv/rcdl/pull/13)（感谢 crouchggj）。
+
+### 修复
+- **Android 10+ SELinux 下识别 SoC**。devicetree 的 `compatible` 节点不可读时，改从 `ro.board.platform` / `ro.soc.model` / `ro.product.board` 判断芯片。来自 [#12](https://github.com/ruisv/rcdl/pull/12) 的贡献；**我们没有在 Android 上测试过 RCDL**，只在 Linux 上检查了它能识别的芯片名。
+- **Python 读大模型的分词器时，漏掉了只写在 `tokenizer_config.json` 里的 token**。Qwen3.5 有 7 个这样的 token，都是语音用的（如 `<|audio_start|>`），文本里直接写出它们时会被拆成几段；普通文本不受影响。现在与 Hugging Face transformers 和 C++ 分词器一致。
+- **没有权限打开 NPU 时，报错会说明原因**。自研 NPU 运行时原来说找不到设备，现在给出是哪个设备，以及要把用户加进哪些组。
+
 ## [0.13.1] - 2026-12-27
 
 ### 修复

@@ -10,7 +10,7 @@ RCDL **在板子上**运行。它的库要直接和 RKNPU、RGA、MPP 的内核�
 | | |
 |---|---|
 | 芯片 | RCDL 自己的 NPU 栈（`.rnpu`）：RK3588 / RK3588S 和 RK3576，包括大语言模型。瑞芯微的运行时（`.rknn`）：RK3588 / RK3588S、RK3576、RK356x（RKNPU2 运行时支持的平台），在 RK3588 / RK3588S 上测过；RK3576 在一块板子上用少量模型（ResNet-18、YOLOv8n、Silero VAD、Vocos）和 1080p 视频测过；RK356x 没有测过。换一种芯片，就要用为它编译的 `.rknn` 文件 |
-| 系统 | Linux，aarch64，glibc ≥ 2.28 |
+| 系统 | Linux，aarch64，glibc ≥ 2.28。**我们没有在 Android 上测试过**：源码里有一些相关代码，但我们从未在上面编译或运行过 RCDL，也没有安装包 |
 | 内核驱动 | 瑞芯微 BSP 内核的 RKNPU 0.9.x（有 `/dev/dri/renderD*` 节点；瑞芯微自己的构建或 RCDL 的 [rknpu-rcdl](NPU_DRIVER.zh.md)）、RGA（`/dev/rga`）、MPP（`/dev/mpp_service`） |
 | NPU 运行时 | `.rnpu` 模型不需要（用 RCDL 自己的）；`.rknn` 模型需要 `librknnrt.so` ≥ 2.3.2，瑞芯微的镜像放在 `/usr/lib`（[见下](#librknnrt)） |
 | dma-heap | 当前用户能读写 `/dev/dma_heap/` 下的每一个节点（[各由谁使用](#permissions)） |
@@ -121,7 +121,7 @@ python -c "import rcdl; print(rcdl.__version__); print(rcdl.rga_version())"
 | 包 | 内容 |
 |---|---|
 | `rcdl` | Python 绑定（3.10–3.14），依赖 `librcdl` |
-| `librcdl` | `librcdl.so`、头文件、`find_package(rcdl)` 用的 CMake 配置 |
+| `librcdl` | `librcdl.so`、头文件、`find_package(rcdl)` 用的 CMake 配置，以及不用 Python 就能和语言模型对话的 [`rcdl-cli`](LLM.zh.md#rcdl-cli不用-python) |
 | `librga` · `rockchip-mpp` | 瑞芯微的 2D 加速库和编解码库及头文件，自动装上 |
 | `ffmpeg-rcdl` | 可选：`ffmpeg-rcdl` / `ffprobe-rcdl` 两个程序，即带板上编解码、RGA 和 NPU 检测的 FFmpeg（[说明](../ffmpeg/README.md)） |
 
