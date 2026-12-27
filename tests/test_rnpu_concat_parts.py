@@ -283,8 +283,9 @@ def test_an_operator_taken_back_does_not_stall_the_compiler(tmp_path):
     np.savez(tmp_path / "s.npz", in0=x)
     code = "import sys; from rnpu import __main__ as c; c.main(sys.argv[1:])"
     scripts = os.path.dirname(os.path.dirname(os.path.abspath(compiler.__file__)))
+    path = os.pathsep.join(p for p in (scripts, os.environ.get("PYTHONPATH")) if p)
     subprocess.run([sys.executable, "-c", code, str(tmp_path / "m.onnx"), str(tmp_path / "m.rnpu"), "--sample", str(tmp_path / "s.npz")] +
-                   _args(x, tmp_path, "fp16"), check=True, timeout=120, env=dict(os.environ, PYTHONPATH=scripts))
+                   _args(x, tmp_path, "fp16"), check=True, timeout=120, env=dict(os.environ, PYTHONPATH=path))
 
 
 @forms.board
