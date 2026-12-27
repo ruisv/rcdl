@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -593,6 +594,16 @@ struct VideoEncoder::Impl {
     RCDL_REQUIRE(src.width == cfg.width && src.height == cfg.height,
                  "VideoEncoder.feed: source size != encoder size");
 
+    // Check the source layout before either mapping it for conversion or handing
+    // it to MPP. The staging format may have fewer bytes per pixel than the source.
+    const int ws = src.effWStride(), hs = src.effHStride();
+    RCDL_REQUIRE(ws >= src.width && hs >= src.height && src.rowBytes() <= std::numeric_limits<int>::max(),
+                 "VideoEncoder.feed: invalid source strides");
+    RCDL_REQUIRE(!isPlanarYuv(src.format) || (ws % 2 == 0 && hs % 2 == 0),
+                 "VideoEncoder.feed: 4:2:0 source strides must be even");
+    RCDL_REQUIRE(src.bytes() >= imageBytes(src.format, ws, hs),
+                 "VideoEncoder.feed: source buffer is smaller than its strides describe");
+
     FrameGuard frame;
     mpp::check(mpp_frame_init(&frame.f), "mpp_frame_init");
     BufferGuard buf;
@@ -610,11 +621,7 @@ struct VideoEncoder::Impl {
       RCDL_REQUIRE((src_hor % 16) == 0,
                    "VideoEncoder.feed: dma-buf row stride must be a multiple of 16 bytes "
                    "(the VEPU programs its input pitch in 16-byte units)");
-      RCDL_REQUIRE(src_ver >= src.height && (src_ver % 2) == 0,
-                   "VideoEncoder.feed: dma-buf plane height must be even and >= height");
-      const std::size_t need = mpp::frameBufferBytes(fmt, src_hor, src_ver);
-      RCDL_REQUIRE(src.bytes() >= need,
-                   "VideoEncoder.feed: dma-buf is smaller than its own strides describe");
+      RCDL_REQUIRE((src_ver % 2) == 0, "VideoEncoder.feed: dma-buf plane height must be even");
       if (src_hor != hor_stride || src_ver != ver_stride) applyStrides(src_hor, src_ver);
       buf.b = importDmaBuf(src.fd, src.bytes());
     } else {

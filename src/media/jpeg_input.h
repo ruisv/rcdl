@@ -21,7 +21,8 @@ inline PixelFormat jpegUnitFormat(Soc soc, PixelFormat f) noexcept {
       return PixelFormat::NV12;
     case PixelFormat::RGBA8888:
     case PixelFormat::BGRA8888:
-      return soc == Soc::Rk3576 ? PixelFormat::NV12 : f;
+      // If chip identification is unavailable, use the common input format.
+      return soc == Soc::Rk3588 || soc == Soc::Rk356x ? f : PixelFormat::NV12;
     case PixelFormat::GRAY8:
       return PixelFormat::NV12;
     case PixelFormat::NV21:
