@@ -14,6 +14,7 @@ RCDL 的所有重要变更都记录在这里。格式遵循 [Keep a Changelog](h
 
 ### 变更
 - **`Model::encode`（d1）的 CPU 计算更少，结果逐位不变**。注意力按组处理各行，并跳过所需位置用不到的计算。来自 [#13](https://github.com/ruisv/rcdl/pull/13)（感谢 crouchggj）。
+- **W8 语言模型读写 NPU 张量时更省内存访问，结果逐位不变**。每次处理四行，正好一条缓存行；归一化、旋转与残差相加并入同一遍。`Timing::io_ms` 因此也包含这几步。来自 [#15](https://github.com/ruisv/rcdl/pull/15)（感谢 crouchggj）。
 
 ### 修复
 - **Android 10+ SELinux 下识别 SoC**。devicetree 的 `compatible` 节点不可读时，改从 `ro.board.platform` / `ro.soc.model` / `ro.product.board` 判断芯片。来自 [#12](https://github.com/ruisv/rcdl/pull/12) 的贡献；**我们没有在 Android 上测试过 RCDL**，只在 Linux 上检查了它能识别的芯片名。

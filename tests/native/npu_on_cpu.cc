@@ -4,6 +4,8 @@
 // (tests/test_llm_engine_host.py). No int4 (w4 models), and no claim about the NPU's own rounding.
 #include <arm_neon.h>
 
+#include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
@@ -14,6 +16,11 @@
 #include "rcdl/npu/conv.h"
 #include "rcdl/npu/device.h"
 #include "rcdl/npu/program.h"
+
+/// The rows of int8 input with a value other than zero, and the runs they were in, since the last call: a
+/// block of n rows has at most n in each run, whatever the buffers held before.
+static std::atomic<long> g_rows{0}, g_runs{0};
+void npuOnCpuRows(long* rows, long* runs) { *rows = g_rows.exchange(0), *runs = g_runs.exchange(0); }
 
 namespace rcdl::npu {
 
@@ -126,6 +133,7 @@ std::vector<TaskCommands> Conv2d::commands() const {
       std::vector<int8_t> x(K);
       for (size_t t = 0; t < M; ++t) {
         for (size_t k = 0; k < K; ++k) x[k] = reinterpret_cast<const int8_t*>(src)[(k / 16 * M + t) * 16 + k % 16];
+        g_rows += std::any_of(x.begin(), x.end(), [](int8_t v) { return v != 0; });
         for (size_t n = 0; n < N; ++n) {
           const int8_t* wn = &w->i8[n * K];
           int32_t s = 0;
@@ -133,6 +141,7 @@ std::vector<TaskCommands> Conv2d::commands() const {
           reinterpret_cast<float*>(dst)[(n / 4 * M + t) * 4 + n % 4] = float(s);
         }
       }
+      ++g_runs;
     };
   }
   std::lock_guard<std::mutex> lk(g_mu);

@@ -16,6 +16,7 @@
 #include "rcdl/llm/sampler.h"
 
 using rcdl::llm::Model;
+void npuOnCpuRows(long* rows, long* runs);  // npu_on_cpu.cc
 
 int main(int argc, char** argv) {
   if (argc != 6 && argc != 7) return 2;
@@ -149,6 +150,29 @@ int main(int argc, char** argv) {
       }
       std::fprintf(stderr, "encode took the id %d\n", bad);
       return 1;
+    }
+  }
+  if (argc == 7) {
+    // A block of any number of rows gives each token the bits it gets fed alone, and the NPU sees no
+    // row of the longer block before it.
+    long live, runs;
+    for (int n = 70; n > 0; --n) {
+      const auto t = tokens(n);
+      std::vector<float> all(size_t(n) * size_t(V));
+      m.reset();
+      npuOnCpuRows(&live, &runs);
+      m.feedAll(t.data(), n, all.data());
+      npuOnCpuRows(&live, &runs);
+      if (live > n * runs) {
+        std::fprintf(stderr, "%d tokens: %ld rows in %ld NPU runs\n", n, live, runs);
+        return 1;
+      }
+      m.reset();
+      for (int i = 0; i < n; ++i)
+        if (std::memcmp(m.feed(&t[size_t(i)], 1), &all[size_t(i) * size_t(V)], size_t(V) * sizeof(float))) {
+          std::fprintf(stderr, "%d tokens: token %d differs from the one fed alone\n", n, i);
+          return 1;
+        }
     }
   }
   if (argc == 7) {

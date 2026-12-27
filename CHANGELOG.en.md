@@ -16,6 +16,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 - **`Model::encode` (d1) does less work on the CPU, with the same results to the bit.** It takes the attention's rows in groups and leaves out what the wanted positions do not need. From [#13](https://github.com/ruisv/rcdl/pull/13) (thanks to crouchggj).
+- **W8 language models read and write the NPU's tensors with fewer trips to memory; the results are the same to the bit**. Four rows, a whole cache line, are handled at a time, and the norms, the rotations and the residual sum are done in the same pass. `Timing::io_ms` now includes these steps. From [#15](https://github.com/ruisv/rcdl/pull/15) (thanks to crouchggj).
 
 ### Fixed
 - **SoC detection on Android 10+ with SELinux.** When the device-tree `compatible` node cannot be read, the chip is taken from `ro.board.platform` / `ro.soc.model` / `ro.product.board`. Contributed with [#12](https://github.com/ruisv/rcdl/pull/12); **RCDL on Android is untested by us**: we only checked the chip names it recognizes, on Linux.

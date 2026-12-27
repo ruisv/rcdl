@@ -70,6 +70,16 @@ def dump(tmp_path_factory):
     return exe
 
 
+def test_npu_layouts(dump, tmp_path):
+    """The NPU's layouts, the sandwich norm and the MLP's gate against plain loops, any number of rows and any range of them."""
+    exe = tmp_path / "llm_io_test"
+    objs = [str(dump.parent / (Path(s).name + ".o")) for s in SOURCES[1:4]]
+    subprocess.run(["c++", "-std=gnu++17", "-O3", "-pthread", "-w", "-I", str(ROOT / "include"), "-I", str(ROOT / "src"),
+                    str(ROOT / "tests/native/llm_io_test.cc"), *objs, "-o", str(exe)], check=True)
+    r = subprocess.run([str(exe)], capture_output=True, text=True)
+    assert r.returncode == 0, r.stdout
+
+
 def _small(path, tensors, write=ck.cv.write_safetensors):
     """The checkpoint at a trained model's magnitudes (rows of about unit length), within fp16."""
     if str(path).endswith("model.safetensors"):
