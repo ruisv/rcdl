@@ -670,9 +670,9 @@ def test_a_caller_that_holds_too_many_is_told(tmp_path):
 
 
 TWO_THREADS = """
-import random, sys, threading, rcdl
+import random, sys, threading, time, rcdl
 es, codec, rounds = open(sys.argv[1], "rb").read(), sys.argv[2], int(sys.argv[3])
-rnd, out, waits, errors = random.Random(1), 0, 0, []
+rnd, out, waits, errors, longest = random.Random(1), 0, 0, [], 0
 
 def feed(dec, stop, at, size):
     global waits
@@ -696,7 +696,9 @@ for i in range(rounds):
                 out += 1
                 held = (held + [f])[-rnd.randrange(1, 5):]
         if part < 2:
+            t0 = time.monotonic()
             dec.reset()  # (while the other thread feeds, or waits in feed())
+            longest = max(longest, time.monotonic() - t0)
     if i % 2:
         del dec          # the thread that feeds has the last hold of it now
     stop.set()
@@ -704,7 +706,7 @@ for i in range(rounds):
     assert not t.is_alive(), "feed() never came back"
     dec = f = None
 assert not errors, errors[0]
-print("ROUNDS", rounds, "PICTURES", out, "WAITS", waits)
+print("ROUNDS", rounds, "PICTURES", out, "WAITS", waits, "RESET", longest)
 """
 
 
@@ -718,7 +720,80 @@ def test_two_threads_with_reset_and_an_early_end(codec, tmp_path):
     assert r.returncode == 0 and "ROUNDS 200" in r.stdout, r.stdout + r.stderr[-3000:]
     pictures, waits = int(r.stdout.split()[3]), int(r.stdout.split()[5])
     assert pictures > 1000 and waits > 50, r.stdout  # (or it has not tried what it is for)
+    assert float(r.stdout.split()[7]) < 1, r.stdout  # (2 ms; seconds when the thread that feeds does not let it in)
     same(pump(rcdl.VideoDecoder(codec=codec), [es]), want)
+
+
+HELD_BY_FEED = """
+import random, sys, threading, time, rcdl
+es, codec, rounds = open(sys.argv[1], "rb").read(), sys.argv[2], int(sys.argv[3])
+mark = b"\\0\\0\\0\\1" + {"h264": b"\\x09", "h265": b"\\x46"}[codec]
+at = [i for i in range(len(es)) if es.startswith(mark, i)] + [len(es)]
+units = [es[a:b] for a, b in zip(at, at[1:])]
+assert len(units) > 20
+rnd, dec, log, out, resets, stop = random.Random(2), rcdl.VideoDecoder(codec=codec), [], [], [], threading.Event()
+
+def feed():
+    n = 0
+    while not stop.is_set():
+        t = time.monotonic()
+        ok = dec.feed(units[n % len(units)], pts_us=n * 1000, timeout_ms=20)
+        log.append((n, ok, t, time.monotonic()))
+        n += 1  # (a refused one is not given again)
+
+def take(ms):
+    f = dec.receive(ms)
+    if f is not None:
+        out.append((f.pts_us // 1000, len(resets)))
+    return f is not None
+
+t = threading.Thread(target=feed)
+t.start()
+for i in range(rounds):
+    for _ in range(rnd.randrange(1, 12)):
+        take(5)
+    if i % 3 == 0:
+        time.sleep(0.03)  # (the input is full, and feed() waits for room)
+    a = time.monotonic()
+    dec.reset()
+    resets.append((a, time.monotonic()))
+time.sleep(0.05)
+stop.set()
+t.join(10)
+assert not t.is_alive()
+dec.feed_end_of_stream()
+while take(1000):
+    pass
+fed = {n: (ok, a, b) for n, ok, a, b in log}
+held = taken = 0
+for n, (ok, a, b) in fed.items():
+    held += any(a < c < b for c, d in resets)
+    taken += ok and any(a < c < b for c, d in resets)
+for n, after in out:
+    ok, a, b = fed[n]  # (called shortly before reset(), feed() may begin behind it)
+    assert ok, f"picture {n} was refused and came out"
+    assert after == 0 or a > resets[after - 1][0] - 0.003, f"picture {n} was held when reset {after} began, and came out behind it"
+numbers = [n for n, _ in out]
+assert len(set(numbers)) == len(numbers), "a picture came twice"
+last = [n for n, (ok, a, b) in fed.items() if ok and a > resets[-1][1]]
+assert set(last) <= set(numbers), f"lost behind the last reset: {sorted(set(last) - set(numbers))[:9]} of {len(last)}"
+print("HELD", held, "TAKEN", taken, "OUT", len(out), "LAST", len(last))
+"""
+
+
+@pytest.mark.parametrize("codec", ["h264", "h265"])
+def test_what_feed_holds_during_a_reset_is_of_the_old_stream(codec, tmp_path):
+    """Key pictures only, each with its own time: none that feed() held when reset() began comes out behind it, none
+    comes twice, and all that is fed after it does come."""
+    if FFMPEG is None:
+        pytest.skip("no ffmpeg program")
+    name, more = {"h264": ("libx264", ["-x264-params", "keyint=1:aud=1"]), "h265": ("libx265", ["-x265-params", "keyint=1:aud=1:log-level=error"])}[codec]
+    es = run("-f", "lavfi", "-i", "testsrc2=s=640x368:r=25", "-frames:v", "40", "-pix_fmt", "yuv420p", "-c:v", name, "-preset", "ultrafast",
+             *more, "-f", {"h264": "h264", "h265": "hevc"}[codec], "-")
+    (tmp_path / "v").write_bytes(es)
+    r = subprocess.run([sys.executable, "-c", HELD_BY_FEED, str(tmp_path / "v"), codec, "150"], capture_output=True, text=True, timeout=120)
+    assert r.returncode == 0 and "HELD" in r.stdout, r.stdout + r.stderr[-3000:]
+    assert int(r.stdout.split()[1]) > 30, r.stdout  # (or it has not tried what it is for)
 
 
 def test_a_stream_that_changes_its_size_often_keeps_no_old_buffers():

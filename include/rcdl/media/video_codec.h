@@ -162,7 +162,9 @@ class VideoDecoder {
   void growForSpeed(bool on) noexcept;
 
   /// Discard queued input and buffered frames without ending the stream — for
-  /// seeking. Frames already handed out stay valid.
+  /// seeking. Frames already handed out stay valid. Another thread may be in feed() meanwhile: the
+  /// data it holds then still belongs to the old stream. No picture of it comes out after reset(),
+  /// whether that feed() returns true or false (not taken); what is fed after reset() is decoded.
   void reset();
 
   /// Resolution reported by the stream. 0 until the first info-change.
