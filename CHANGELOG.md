@@ -13,8 +13,8 @@ RCDL 的所有重要变更都记录在这里。格式遵循 [Keep a Changelog](h
 - **MiniCPM5-2B、Nanbeige4.3-3B 与 Spark-X2.6-4B 支持**。`convert.py` 识别 `LlamaForCausalLM`（MiniCPM5）、`NanbeigeForCausalLM`（循环层共享权重，每遍独立的 KV cache）与 `Spark2_5ForCausalLM`（滑窗 / 全注意力混合、部分 RoPE、head gate、GELU）；引擎新增循环层、非 2 的幂宽度的分块 Hadamard 在线旋转、GELU MLP 及所需配置；分词器新增 Spark 的 CJK / 标点 / Digits 切分，Python 与 C++ 的对话模板新增 minicpm、nanbeige、spark 三种 dialect。转换出的目录会带上 checkpoint 的许可证、声明与来源；checkpoint 没有附带许可证时用 `--license FILE` 补上。带循环层或 GELU MLP 的目录格式版本为 2，更早版本的 RCDL 会拒绝加载；其他目录仍是版本 1。本条与上面三条的最初实现来自 [#12](https://github.com/ruisv/rcdl/pull/12)（感谢 Smaug175）。
 
 ### 变更
-- **`Model::encode`（d1）的 CPU 计算更少，结果逐位不变**。注意力按组处理各行，并跳过所需位置用不到的计算。来自 [#13](https://github.com/ruisv/rcdl/pull/13)（感谢 crouchggj）。
 - **W8 语言模型读写 NPU 张量时更省内存访问，结果逐位不变**。每次处理四行，正好一条缓存行；归一化、旋转与残差相加并入同一遍。`Timing::io_ms` 因此也包含这几步。来自 [#15](https://github.com/ruisv/rcdl/pull/15)（感谢 crouchggj）。
+- **`Model::encode`（d1）的 CPU 计算更少，结果逐位不变**。注意力按组处理各行，并跳过所需位置用不到的计算。来自 [#13](https://github.com/ruisv/rcdl/pull/13)（感谢 crouchggj）。
 
 ### 修复
 - **Android 10+ SELinux 下识别 SoC**。devicetree 的 `compatible` 节点不可读时，改从 `ro.board.platform` / `ro.soc.model` / `ro.product.board` 判断芯片。来自 [#12](https://github.com/ruisv/rcdl/pull/12) 的贡献；**我们没有在 Android 上测试过 RCDL**，只在 Linux 上检查了它能识别的芯片名。
