@@ -32,6 +32,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Known limits
 
+- **Fixed QP for H.264 and H.265.** In this release and 0.13.1, the keyframe QP submitted to the driver may differ from the requested value. With the packaged MPP, requesting 26 sends 24 for H.264 and 22 for H.265. Avoid 1 for H.264 and 1 through 3 for H.265, which send a value outside the 0–51 range. We verified the driver requests. The QP in the final bitstream has yet to be checked. JPEG and MJPEG use a separate path.
 - **AV1 decoding on RK3576.** Some streams encoded by libaom in good mode with `aq-mode=1` or `2` can show speckles, blocks or changes in brightness without a decoder error. Use the default setting when encoding. For existing files, use FFmpeg with libdav1d to decode on the CPU and transcode to H.264.
 - On RK3576, HDR AV1 playback may omit film grain. This particular issue does not affect ordinary SDR video.
 - The [other known limits in 0.13.1](#0131---2026-12-27) still apply.
