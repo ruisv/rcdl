@@ -200,6 +200,68 @@ def _products():
     return m, r.standard_normal((1, 8, 12, 14)).astype(np.float32)
 
 
+def _behind_transposes(op):
+    """A MaxPool or Resize behind a pair of Transposes that cancel out, into a Concat with a part of ten times its range."""
+    r = np.random.default_rng(4)
+    w = [nh.from_array((r.standard_normal((32, 32, 1, 1)) / np.sqrt(32) * s).astype(np.float32), k) for k, s in (("w", 1), ("w2", 10))]
+    n = [h.make_node("Conv", ["x", "w"], ["a"]), h.make_node("Transpose", ["a"], ["b"], perm=[0, 2, 3, 1]),
+         h.make_node("Transpose", ["b"], ["c"], perm=[0, 3, 1, 2])]
+    size, part = 16, "x"
+    if op == "MaxPool":
+        n.append(h.make_node("MaxPool", ["c"], ["p"], kernel_shape=[3, 3], pads=[1] * 4))
+    else:
+        w.append(nh.from_array(np.array([1, 1, 2, 2], np.float32), "sc"))
+        up = dict(mode="nearest", nearest_mode="floor", coordinate_transformation_mode="asymmetric")
+        n += [h.make_node("Resize", ["c", "", "sc"], ["p"], **up), h.make_node("Resize", ["x", "", "sc"], ["x2"], **up)]
+        size, part = 32, "x2"
+    n += [h.make_node("Conv", [part, "w2"], ["d"]), h.make_node("Relu", ["p"], ["z"]), h.make_node("Concat", ["p", "d"], ["y"], axis=1)]
+    m = forms._model(n, [h.make_tensor_value_info("x", T.FLOAT, [1, 32, 16, 16])],
+                     [h.make_tensor_value_info("z", T.FLOAT, [1, 32, size, size]), h.make_tensor_value_info("y", T.FLOAT, [1, 64, size, size])], w)
+    return m, r.uniform(-1, 1, (1, 32, 16, 16)).astype(np.float32)
+
+
+@pytest.mark.parametrize("op", ["MaxPool", "Resize"])
+def test_a_pool_behind_a_cancelled_transpose_keeps_its_scale(tmp_path, op):
+    m, x = _behind_transposes(op)
+    save(m, str(tmp_path / "m.onnx"))
+    np.savez(tmp_path / "s.npz", in0=x)
+    with contextlib.redirect_stdout(io.StringIO()):
+        compiler.main([str(tmp_path / "m.onnx"), str(tmp_path / "m.rnpu"), "--sample", str(tmp_path / "s.npz")] + _args(x, tmp_path, "int8"))
+    model = mpack.loads((tmp_path / "m.rnpu").read_bytes())
+    ends = [(model["tensors"][n["in"][0]]["q"], model["tensors"][n["out"][0]]["q"]) for n in model["nodes"] if n["op"] in ("NpuPool", "NpuUpsample")]
+    assert ends and all(a == b for a, b in ends)
+
+
+@forms.board
+@pytest.mark.parametrize("op", ["MaxPool", "Resize"])
+def test_a_pool_behind_a_cancelled_transpose(tmp_path, op):
+    m, x = _behind_transposes(op)
+    got, _ = forms._compile_run(m, tmp_path, [x], _args(x, tmp_path, "int8"))
+    for g, want in zip(got, forms._ort(m, [x])):  # (8 bits for ten times the range: a step is 0.03 of the smaller part's largest value)
+        assert np.abs(g.reshape(want.shape) - want).max() < 0.15 * np.abs(want).max()
+
+
+def test_a_difference_is_taken_in_one_unit(tmp_path):
+    """A Split's part of a table's output minus a convolution of it: integers of the table's step, and real values."""
+    m, x, _ = _graph(1622)
+    save(m, str(tmp_path / "m.onnx"))
+    np.savez(tmp_path / "s.npz", in0=x)
+    with contextlib.redirect_stdout(io.StringIO()):
+        compiler.main([str(tmp_path / "m.onnx"), str(tmp_path / "m.rnpu"), "--sample", str(tmp_path / "s.npz")] + _args(x, tmp_path, "fp16"))
+    model = mpack.loads((tmp_path / "m.rnpu").read_bytes())
+    for n in model["nodes"]:
+        if n["op"] == "NpuDpu" and n["ew_cfg"] & ~0xF0000 == 0x108002C0 and len(n["in"]) == 2:
+            assert len({model["tensors"][t]["q"][0] for t in n["in"] + n["out"]}) == 1
+
+
+@forms.board
+def test_a_difference_of_two_units(tmp_path):
+    m, x, _ = _graph(1622)
+    got, _ = forms._compile_run(m, tmp_path, [x], _args(x, tmp_path, "fp16"))
+    for g, want in zip(got, forms._ort(m, [x])):
+        assert np.abs(g.reshape(want.shape) - want).max() < 0.01 * np.abs(want).max()
+
+
 def test_a_product_of_two_tables_stays_in_range(tmp_path):
     m, x = _products()
     save(m, str(tmp_path / "m.onnx"))

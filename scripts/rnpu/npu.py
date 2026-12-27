@@ -1961,6 +1961,14 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
                     scales = {P.q(t)[0] for t in op.ins}
                     put(op.out, next(iter(scales)) if len(scales) == 1 else 1.0)
                     op.rescale = {t for t in op.ins if P.q(t)[0] != 1.0} if len(scales) > 1 else set()
+                elif op.kind == "ew":  # (on integers of one step; taken when an input's was not settled yet)
+                    scales = {P.q(t)[0] for t in op.ins}
+                    if len(scales) > 1 or (scales != {1.0} and op.anchor.op in ("Floor", "Ceil")):
+                        P.ops.remove(op)
+                        _untake(P, op, taken)
+                        put(op.out, 1.0)
+                        continue
+                    put(op.out, scales.pop())
                 elif op.kind == "add" and len(op.ins) == 2:
                     sa, sb = P.q(op.ins[0])[0], P.q(op.ins[1])[0]
                     so = sa * sb if op.mul else max(sa, sb)
@@ -2140,20 +2148,23 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
 
     # 4. One quantization per group of tensors a view, pool or upsample joins.
     uf = UnionFind()
+
+    def join(a, b):
+        uf.union(P.resolve(a), P.resolve(b))  # (an alias has the scale of the tensor it stands for, see Plan.q)
     for op in P.ops if not fp16 else []:
         if op.kind == "concat":
             for t in op.slot_ins:
-                uf.union(op.out, t)
+                join(op.out, t)
         elif op.kind == "split":
             for t in op.outs:
-                uf.union(op.ins[0], t)
+                join(op.ins[0], t)
         elif op.kind in ("pool", "up"):
-            uf.union(op.ins[0], op.out)
+            join(op.ins[0], op.out)
             for t in getattr(op, "mids", []):
-                uf.union(op.ins[0], t)
+                join(op.ins[0], t)
         elif op.kind == "conv" and getattr(op, "copy", False) and op.act == ACT_NONE and not op.relu and \
                 getattr(op, "add", None) is None:
-            uf.union(op.ins[0], op.out)  # (a pixel shuffle keeps the values)
+            join(op.ins[0], op.out)  # (a pixel shuffle keeps the values)
         # (the tensors ir.fusion_blocks adds: the quantization of their rnpu_q)
         for m in getattr(op, "members", []) or []:
             if m.attr("rnpu_q", None) and op.out and P.has_q(m.attr("rnpu_q")):
