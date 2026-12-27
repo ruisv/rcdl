@@ -298,4 +298,90 @@ inline size_t packRegular(const Spec& s, const uint8_t* w, uint8_t* out,
   return byte_off;
 }
 
+/// Packs one 32-channel row of int4 weights (each element in [-8, 7] if signed_int8, or
+/// [120, 135] with zero_point 128 otherwise; low 4 bits are identical in both cases) into 16
+/// bytes: even channels in low nibbles, odd channels in high nibbles.
+inline void packInt4Row32(uint8_t* dst, const uint8_t* src) {
+#if defined(__aarch64__)
+  const uint8x16_t mask0f = vdupq_n_u8(0x0f);
+  const uint8x16_t u0 = vandq_u8(vld1q_u8(src), mask0f);
+  const uint8x16_t u1 = vandq_u8(vld1q_u8(src + 16), mask0f);
+  vst1q_u8(dst, vorrq_u8(vuzp1q_u8(u0, u1), vshlq_n_u8(vuzp2q_u8(u0, u1), 4)));
+#else
+  for (unsigned i = 0; i < 16; ++i)
+    dst[i] = uint8_t((src[2 * i] & 0x0fu) | ((src[2 * i + 1] & 0x0fu) << 4));
+#endif
+}
+
+inline void packGroupInt4(const Spec& s, unsigned oc1, const uint8_t* w, uint8_t* group_out) {
+  const unsigned oc_start = oc1 * s.wa;
+  const unsigned oc_end = std::min(oc_start + s.wa, s.oc_count);
+  const unsigned oc2_valid = oc_end - oc_start;
+  const size_t row_stride = s.rowStride();
+  const unsigned full_ic1 = s.in_c / 32u;
+  for (unsigned ic1 = 0; ic1 < full_ic1; ++ic1) {
+    uint8_t* base = group_out + size_t(ic1) * size_t(oc2_valid) * 16u;
+    const unsigned ic_off = ic1 * 32u;
+    for (unsigned oc2 = 0; oc2 < oc2_valid; ++oc2) {
+      const unsigned oc = oc_start + oc2;
+      uint8_t* dst = base + size_t(oc2) * 16u;
+      if (oc >= s.out_c) {
+        std::memset(dst, 0, 16);
+      } else {
+        packInt4Row32(dst, w + size_t(oc) * row_stride + ic_off);
+      }
+    }
+  }
+}
+
+/// Parallel NEON weight packing for 1x1 non-depthwise int4 convolutions with in_c == w_c a
+/// multiple of 32. Returns total bytes written (guaranteed <= spec.out_capacity, else > out_capacity).
+inline size_t packInt4(const Spec& s, const uint8_t* w, uint8_t* out,
+                       std::vector<size_t>& group_offset) {
+  const unsigned n_groups = (s.oc_count + s.wa - 1u) / s.wa;
+  group_offset.resize(n_groups);
+  size_t byte_off = 0;
+  for (unsigned oc1 = 0; oc1 < n_groups; ++oc1) {
+    group_offset[oc1] = byte_off;
+    const unsigned oc_start = oc1 * s.wa;
+    const unsigned oc2_valid = std::min(oc_start + s.wa, s.oc_count) - oc_start;
+    byte_off += size_t(s.ic1_n) * size_t(oc2_valid) * 16u;
+  }
+  if (byte_off > s.out_capacity) return byte_off;
+
+  unsigned threads = s.threads;
+  if (threads == 0) {
+    const unsigned hw = std::thread::hardware_concurrency();
+    threads = hw ? std::min(hw, 8u) : 1u;
+  }
+  constexpr size_t kMinParallelBytes = size_t(128) * 1024u;
+  if (threads <= 1 || n_groups < 2 || byte_off < kMinParallelBytes) {
+    for (unsigned oc1 = 0; oc1 < n_groups; ++oc1)
+      packGroupInt4(s, oc1, w, out + group_offset[oc1]);
+    return byte_off;
+  }
+
+  threads = std::min(threads, n_groups);
+  const unsigned chunk = std::max(1u, std::min(4u, n_groups / (threads * 4u)));
+  std::atomic<unsigned> next{0};
+  auto worker = [&] {
+    for (;;) {
+      const unsigned g0 = next.fetch_add(chunk, std::memory_order_relaxed);
+      if (g0 >= n_groups) break;
+      const unsigned g1 = std::min(g0 + chunk, n_groups);
+      for (unsigned oc1 = g0; oc1 < g1; ++oc1)
+        packGroupInt4(s, oc1, w, out + group_offset[oc1]);
+    }
+  };
+  std::vector<std::thread> pool;
+  pool.reserve(threads - 1);
+  try {
+    for (unsigned t = 1; t < threads; ++t) pool.emplace_back(worker);
+  } catch (const std::system_error&) {
+  }
+  worker();
+  for (std::thread& th : pool) th.join();
+  return byte_off;
+}
+
 }  // namespace rcdl::npu::weight_pack

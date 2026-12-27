@@ -925,32 +925,71 @@ struct Model::Impl {
     L.w4 = true;
     L.ws = f32(name + ".scale", {N});
     const int8_t* q = t.as<int8_t>();
-    for (L.nb = 1;; ++L.nb) {
+    auto absSum = [](const int8_t* p, int len) {
+      int k = 0;
+      uint32_t total = 0;
+      // Each |q| <= 8, so 16-bit lane sums stay well below 65535 for up to 65536 elements.
+      while (k < len) {
+        const int end = std::min(len, k + 4096);
+        uint16x8_t acc = vdupq_n_u16(0);
+        for (; k + 16 <= end; k += 16) acc = vpadalq_u8(acc, vreinterpretq_u8_s8(vabsq_s8(vld1q_s8(p + k))));
+        total += vaddlvq_u16(acc);
+        for (; k < end; ++k) total += uint32_t(std::abs(int(p[k])));
+      }
+      return int(total);
+    };
+    const unsigned hw = std::thread::hardware_concurrency();
+    const int nthreads = (size_t(N) * size_t(K) >= size_t(1 << 20) && hw > 1) ? int(std::min(hw, 8u)) : 1;
+    // Lower bound on nb from the worst full-row |w| sum (avoids scanning nb = 1, 2, ...).
+    int max_row = 0;
+    {
+      std::vector<int> partial(size_t(nthreads), 0);
+      auto scan = [&](int tid) {
+        const int r0 = N * tid / nthreads, r1 = N * (tid + 1) / nthreads;
+        int mx = 0;
+        for (int n = r0; n < r1; ++n) mx = std::max(mx, absSum(q + size_t(n) * K, K));
+        partial[size_t(tid)] = mx;
+      };
+      std::vector<std::thread> ths;
+      for (int i = 1; i < nthreads; ++i) ths.emplace_back(scan, i);
+      scan(0);
+      for (auto& th : ths) th.join();
+      for (int v : partial) max_row = std::max(max_row, v);
+    }
+    for (L.nb = std::max(1, (max_row * 8 + 32766) / 32767);; ++L.nb) {
       L.kb = (K / 32 + L.nb - 1) / L.nb * 32;
-      bool ok = true;
-      for (int n = 0; n < N && ok; ++n)
-        for (int k0 = 0; k0 < K && ok; k0 += L.kb) {
-          int sum = 0;
-          for (int k = k0; k < std::min(K, k0 + L.kb); ++k) sum += std::abs(int(q[size_t(n) * K + k]));
-          ok = sum * 8 <= 32767;
+      if (L.nb == 1 && max_row * 8 <= 32767) break;
+      std::atomic<bool> ok{true};
+      auto check = [&](int tid) {
+        const int r0 = N * tid / nthreads, r1 = N * (tid + 1) / nthreads;
+        for (int n = r0; n < r1 && ok.load(std::memory_order_relaxed); ++n) {
+          const int8_t* row = q + size_t(n) * K;
+          for (int k0 = 0; k0 < K; k0 += L.kb) {
+            if (absSum(row + k0, std::min(K - k0, L.kb)) * 8 > 32767) {
+              ok.store(false, std::memory_order_relaxed);
+              return;
+            }
+          }
         }
-      if (ok) break;
+      };
+      std::vector<std::thread> ths;
+      for (int i = 1; i < nthreads; ++i) ths.emplace_back(check, i);
+      check(0);
+      for (auto& th : ths) th.join();
+      if (ok.load()) break;
       if (L.kb <= 32) fail(name + ": int4 weights too large for an int16 sum");
     }
     L.nb = (K + L.kb - 1) / L.kb;
     for (int b = 0; b < L.nb; ++b) {
       const int k0 = b * L.kb, kn = std::min(L.kb, K - k0);
-      std::vector<uint8_t> w(size_t(N) * kn);
-      for (int n = 0; n < N; ++n)
-        for (int k = 0; k < kn; ++k) w[size_t(n) * kn + k] = uint8_t(int(q[size_t(n) * K + k0 + k]) + 128);
+      const uint8_t* slice = t.data + size_t(k0);
       for (int k = 0; k < kPasses; ++k) {
         if (!pass[k].used) continue;
-        Conv2dDesc d = linearDesc(kn, N, 2 * pass[k].M, true);
+        Conv2dDesc d = linearDesc(kn, N, 2 * pass[k].M, true, size_t(K));
         d.float_output = false;
         d.int4 = true;
-        d.signed_weights = false;
-        L.blk[k].push_back(k == kOne ? std::make_unique<Conv2d>(*bdev, d, w.data(), nullptr, ncore)
-                                     : std::make_unique<Conv2d>(*bdev, d, w.data(), nullptr, ncore,
+        L.blk[k].push_back(k == kOne ? std::make_unique<Conv2d>(*bdev, d, slice, nullptr, ncore)
+                                     : std::make_unique<Conv2d>(*bdev, d, slice, nullptr, ncore,
                                                                 *L.blk[kOne][size_t(b)]));
       }
     }
