@@ -1,6 +1,6 @@
 <h1 align="center">RCDL<br><sub><b>R</b>eal-Time <b>C</b>ompute for <b>D</b>eep <b>L</b>earning</sub></h1>
-<h3 align="center">RK3588 / RK3576 NPU 通用 AI 开发框架：视觉 + 语音 + 大模型</h3>
-<p align="center"><b>在 Rockchip RK3588 / RK3576 上，几分钟做出一个跑满硬件的视觉、语音或大模型应用。</b><br>
+<h3 align="center">端侧与物理 AI 开发框架</h3>
+<p align="center"><b>用 C++、Python 或 ROS 2 为机器人、智能相机和边缘设备开发本地视觉与语音交互应用。当前支持 Rockchip RK3588（含 RK3588S）和 RK3576。</b><br>
 统一的 C++ / Python API：VPU 硬件编解码 → RGA 硬件预处理 → NPU 推理 → 后处理，整条链路零拷贝。<br>
 大模型也在 NPU 上：对话、看图、工具调用、整页文档解析，带 OpenAI 兼容服务。<br>
 <b>NPU 这一层是自研的：编译器、量化工具、运行时、内核驱动，全部开源；官方 <code>.rknn</code> 也能直接加载。</b></p>
@@ -10,12 +10,14 @@
 <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue.svg" alt="license"></a>
 <img src="https://img.shields.io/badge/C%2B%2B-17-00599C.svg" alt="C++17">
 <img src="https://img.shields.io/badge/python-3.10%E2%80%933.14-3776AB.svg" alt="python">
-<img src="https://img.shields.io/badge/platform-RK3588%20%C2%B7%20RK3576%20%C2%B7%20RK356x-0A7BBB.svg" alt="platform">
+<img src="https://img.shields.io/badge/platform-RK3588%20%C2%B7%20RK3588S%20%C2%B7%20RK3576-0A7BBB.svg" alt="platform">
 <img src="https://img.shields.io/badge/tested%20on-RK3588%20%C2%B7%20RK3576-2ea44f.svg" alt="tested on RK3588 and RK3576">
 <a href="model_zoo/README.md"><img src="https://img.shields.io/badge/%F0%9F%A4%97%20models-Hugging%20Face-FFD21E.svg" alt="models on Hugging Face"></a>
 </p>
 
 <p align="center"><a href="README.en.md">English</a> | <b>简体中文</b></p>
+
+<p align="center"><a href="https://rcdl.org/">官网</a> · <a href="https://docs.rcdl.org/">使用文档</a> · <a href="mailto:support@rcdl.org">support@rcdl.org</a></p>
 
 <p align="center"><a href="#安装">安装</a> · <a href="#快速上手">快速上手</a> · <a href="#支持的任务">支持的任务</a> · <a href="#性能">性能</a> · <a href="#模型">模型</a> · <a href="#文档">文档</a> · <a href="#社区交流">社区交流</a></p>
 

@@ -1,6 +1,6 @@
 <h1 align="center">RCDL<br><sub><b>R</b>eal-Time <b>C</b>ompute for <b>D</b>eep <b>L</b>earning</sub></h1>
-<h3 align="center">A general AI framework for the RK3588 / RK3576 NPU: vision + speech + LLMs</h3>
-<p align="center"><b>A vision, speech or LLM application on Rockchip RK3588 or RK3576 in minutes, with every hardware block doing its job.</b><br>
+<h3 align="center">A framework for edge and physical AI</h3>
+<p align="center"><b>Build local AI applications for robots, cameras and edge devices with C++, Python or ROS 2. RCDL currently supports Rockchip RK3588, RK3588S and RK3576.</b><br>
 One C++ / Python API over VPU codecs → RGA preprocessing → NPU inference → post-processing, zero-copy end to end.<br>
 Language models run on the NPU too: chat, images, tool calls and whole-page document parsing, with an OpenAI-compatible server.<br>
 <b>Its NPU layer is its own: compiler, quantizer, runtime and kernel driver, all open source; Rockchip's <code>.rknn</code> models load too.</b></p>
@@ -10,12 +10,14 @@ Language models run on the NPU too: chat, images, tool calls and whole-page docu
 <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue.svg" alt="license"></a>
 <img src="https://img.shields.io/badge/C%2B%2B-17-00599C.svg" alt="C++17">
 <img src="https://img.shields.io/badge/python-3.10%E2%80%933.14-3776AB.svg" alt="python">
-<img src="https://img.shields.io/badge/platform-RK3588%20%C2%B7%20RK3576%20%C2%B7%20RK356x-0A7BBB.svg" alt="platform">
+<img src="https://img.shields.io/badge/platform-RK3588%20%C2%B7%20RK3588S%20%C2%B7%20RK3576-0A7BBB.svg" alt="platform">
 <img src="https://img.shields.io/badge/tested%20on-RK3588%20%C2%B7%20RK3576-2ea44f.svg" alt="tested on RK3588 and RK3576">
 <a href="model_zoo/README.md"><img src="https://img.shields.io/badge/%F0%9F%A4%97%20models-Hugging%20Face-FFD21E.svg" alt="models on Hugging Face"></a>
 </p>
 
 <p align="center"><b>English</b> | <a href="README.md">简体中文</a></p>
+
+<p align="center"><a href="https://rcdl.org/en/">Website</a> · <a href="https://docs.rcdl.org/en/">Documentation</a> · <a href="mailto:support@rcdl.org">support@rcdl.org</a></p>
 
 <p align="center"><a href="#install">Install</a> · <a href="#quick-start">Quick start</a> · <a href="#tasks">Tasks</a> · <a href="#performance">Performance</a> · <a href="#models">Models</a> · <a href="#documentation">Documentation</a> · <a href="#community">Community</a></p>
 
