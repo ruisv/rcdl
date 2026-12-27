@@ -13,6 +13,7 @@
 #include "../core/rga_gate.h"
 #include "../core/soc.h"
 #include "../preproc/cpu_view.h"
+#include "bitrate_bounds.h"
 #include "jpeg_input.h"
 #include "mpp_common.h"
 #include "rcdl/core/status.h"
@@ -257,7 +258,6 @@ struct VideoEncoder::Impl {
 
     const int fps = cfg.fps > 0 ? cfg.fps : 30;
     const int gop = cfg.gop > 0 ? cfg.gop : fps * 2;
-    const int bps = cfg.bitrate_kbps * 1000;
 
     setCfg(enc_cfg, "rc:mode", static_cast<int>(toMppRcMode(cfg.rc)));
     // Fixed input and output frame rate. The denominator key is spelled
@@ -279,19 +279,11 @@ struct VideoEncoder::Impl {
     // controller is tuned for them: CBR gets a narrow +/- 1/16 corridor around
     // the target, VBR/AVBR keep the ceiling but drop the floor to 1/16 so a
     // static scene can spend almost nothing. FIXQP ignores the bounds entirely.
-    setCfg(enc_cfg, "rc:bps_target", bps);
-    switch (cfg.rc) {
-      case RcMode::Cbr:
-        setCfg(enc_cfg, "rc:bps_max", bps * 17 / 16);
-        setCfg(enc_cfg, "rc:bps_min", bps * 15 / 16);
-        break;
-      case RcMode::Vbr:
-      case RcMode::AvBr:
-        setCfg(enc_cfg, "rc:bps_max", bps * 17 / 16);
-        setCfg(enc_cfg, "rc:bps_min", bps * 1 / 16);
-        break;
-      case RcMode::FixQp:
-        break;
+    if (cfg.rc != RcMode::FixQp) {
+      const auto bps = detail::bitrateBounds(cfg.bitrate_kbps, cfg.rc == RcMode::Cbr);
+      setCfg(enc_cfg, "rc:bps_target", bps.target);
+      setCfg(enc_cfg, "rc:bps_max", bps.max);
+      setCfg(enc_cfg, "rc:bps_min", bps.min);
     }
 
     setCfg(enc_cfg, "codec:type", static_cast<int>(mpp::codingType(cfg.codec)));
@@ -778,8 +770,8 @@ VideoEncoder::VideoEncoder(const VideoEncConfig& cfg) {
   RCDL_REQUIRE(!needsEvenDims(cfg.format) || ((cfg.width % 2) == 0 && (cfg.height % 2) == 0),
                "VideoEncoder: 4:2:0 input (NV12/NV21/YUV420P) needs even width and height");
   RCDL_REQUIRE(cfg.fps > 0 && cfg.fps <= 240, "VideoEncoder: fps must be within [1, 240]");
-  RCDL_REQUIRE(cfg.bitrate_kbps > 0 && cfg.bitrate_kbps <= 200000,
-               "VideoEncoder: bitrate_kbps must be within [1, 200000]");
+  RCDL_REQUIRE(cfg.rc == RcMode::FixQp || detail::bitrateBounds(cfg.bitrate_kbps, cfg.rc == RcMode::Cbr).ok,
+               "VideoEncoder: bitrate_kbps must be within [2, 104857] for CBR, VBR and AVBR");
   RCDL_REQUIRE(cfg.gop >= 0, "VideoEncoder: gop must be >= 0");
   RCDL_REQUIRE(cfg.qp >= 0 && cfg.qp <= 99, "VideoEncoder: qp must be within [0, 99]");
   impl_ = std::make_unique<Impl>(cfg);

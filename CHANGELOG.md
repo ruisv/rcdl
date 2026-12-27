@@ -9,6 +9,7 @@ RCDL 的所有重要变更都记录在这里。格式遵循 [Keep a Changelog](h
 ### 修复
 
 - **JPEG 编码：硬件不认的输入格式得到错误的图像，没有报错**。RK3588 上是 `nv21`、`gray8`、`rgb888`、`bgr888`，RK3576 上是全部 RGB 格式；`JpegEncoder` 和编 MJPEG 的 `VideoEncoder` 都受影响。MPP 把这些数据当成 `yuv420p` 去编，并报告成功。现在 RCDL 先把它们转成 NV12（全范围 BT.601，JPEG 文件的规定），用 RGA，RGA 做不了的由 CPU 做。`nv12` 和 `yuv420p` 一直是对的。
+- **视频编码码率**。以前目标码率高于约 98.7 Mbit/s，或 VBR、AVBR 目标不超过 16 kbit/s 时，MPP 会悄悄改用 2 Mbit/s。现在 CBR、VBR 和 AVBR 支持 2 到 104857 kbit/s，超出范围会在创建编码器时报错。FIXQP 忽略目标码率。
 
 ## [0.13.1] - 2026-12-27
 

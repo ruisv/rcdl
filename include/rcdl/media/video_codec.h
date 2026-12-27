@@ -216,6 +216,7 @@ struct VideoEncConfig {
   /// For MJPEG see JpegEncConfig::format.
   PixelFormat format = PixelFormat::NV12;
   int fps = 30;
+  /// Target in kbit/s for CBR, VBR and AVBR, from 2 through 104857. FIXQP ignores this field.
   int bitrate_kbps = 4000;
   /// I-frame interval in frames. 0 => fps * 2.
   int gop = 0;
