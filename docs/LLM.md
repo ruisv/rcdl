@@ -1781,15 +1781,15 @@ square of the length, which is why its matrix products move to the NPU past 1024
 
 The same model directories load on an RK3576, on its two NPU cores or on one. Tokens per second
 on one board (kernel 6.1.141, 16 GB), 64 tokens after a prompt of 512, with the NPU at 950 MHz,
-the DDR at 2736 MHz and the CPU governor `performance`:
+the DDR at 2736 MHz and the CPU governor `performance`. The table gives the median of three runs after one warm-up on RCDL 0.14.0.
 
 | `w8` | decode | prompt |
 |---|---:|---:|
-| Qwen3.5-0.8B + speculative, with the draft vocabulary | **26.0** | |
-| Qwen3.5-0.8B | 17.4 | 215 |
-| Qwen3.5-2B | 8.2 | 157 |
-| LFM3-1.7B | 9.1 | 182 |
-| PaddleOCR-VL-1.8's decoder | 34.9 | 290 |
+| Qwen3.5-0.8B + speculative, with the draft vocabulary | **26.2** | 243 |
+| Qwen3.5-0.8B | 17.6 | 251 |
+| Qwen3.5-2B | 8.3 | 192 |
+| LFM3-1.7B | 9.2 | 243 |
+| PaddleOCR-VL-1.8's decoder | 35.2 | 455 |
 
 - **The results are the RK3588's:** after prompts of 100 and 1500 tokens the logits of Qwen3.5-0.8B
   and 2B, LFM3-1.7B, LFM3-VL-2B, d1-2B and PaddleOCR-VL-1.8 are equal to the bit. Replies about an
