@@ -120,6 +120,42 @@ def test_closing_it_ends_the_generation(stub):
     assert list(r) == [] and r.new_tokens == 0
 
 
+@pytest.mark.parametrize("during", [False, True], ids=["before-start", "during-prefill"])
+def test_local_cancel_before_the_first_piece(stub, monkeypatch, during):
+    """A sample still in flight when the caller cancels must not start a reply."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    entered, resume = threading.Event(), threading.Event()
+    pick = stub._m.feed_sample
+
+    def paused(ids, sampler):
+        entered.set()
+        assert resume.wait(5)
+        return pick(ids, sampler)
+
+    stub.say("One sentence.")
+    r = stub.reply(USER)
+    with monkeypatch.context() as patch:
+        patch.setattr(stub._m, "feed_sample", paused)
+        if during:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pieces = pool.submit(list, r)
+                try:
+                    assert entered.wait(5)
+                    r.cancel()
+                finally:
+                    resume.set()
+                assert pieces.result(timeout=5) == []
+        else:
+            r.cancel()
+            resume.set()
+            assert list(r) == [] and not entered.is_set()
+    assert r.message["content"] == "" and r.finish_reason == "" and r.new_tokens == 0
+    stub.say("Next.")
+    assert "".join(t for _, t in stub.reply(USER)) == "Next."
+
+
 def test_cancel_from_another_thread(ask, stub):
     """Also while a tool call is held back, when nothing comes out."""
     import threading

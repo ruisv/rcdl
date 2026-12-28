@@ -78,6 +78,9 @@ class TextRun:
 
     def _counted(self, it):
         for t in it:
+            # The caller can cancel while the model is still reading the prompt.
+            if self.cancelled:
+                return
             self.tokens += 1
             if t == self._mark and not self.marked_at:
                 self.marked_at = self.tokens
@@ -234,6 +237,8 @@ class ModelReply(Reply):
             self.thinking_tokens = run.marked_at or run.tokens
 
     def _pieces(self):
+        if self._cancelled:
+            return
         pieces = iter(self._run)
         try:
             for piece, _ in pieces:
