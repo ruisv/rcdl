@@ -748,6 +748,17 @@ until EOS or the context is full; `--top-k`, `--min-p`, `--repeat-penalty`, `--r
 load info, timings (`--no-stats` off) and the prompt preview of `-v` go to stderr. `rcdl-cli
 --help` lists everything.
 
+#### StartLux-Decision v1.1
+
+[Download the text-only models](https://huggingface.co/ruisv/rcdl-startlux-decision)
+(CC BY-NC 4.0, noncommercial use only). Choose 0.8B or 2B Instant, or 4B AutoThink.
+The prebuilt directories accept text and JSON. The image example below needs a
+separate vision encoder. Request the model by name when using the download script.
+
+```bash
+hf download ruisv/rcdl-startlux-decision --include "startlux-decision-v1.1-0.8b-instant-w8/*" --local-dir .
+```
+
 **StartLux-Decision models** (`include/rcdl/llm/startlux.h`): `rcdl::llm::StartLuxDecider::load(dir, options)`
 loads a converted StartLux folder and its `decide(request_json)` answers one `/v1/systemone` request — a
 state, named `choice` / `noul` (yes-no) / `score` questions, and controls such as `allow_none`, `none_check`,
@@ -767,7 +778,7 @@ quantization are RCDL's; StartLux Labs did not make or review them. RCDL itself 
 
 ```bash
 rcdl-cli -m startlux-decision-v1.1-0.8b-instant-w8 --decide request.json
-rcdl-cli -m startlux-decision-v1.1-4b-autothink-w8 --decide request.json
+rcdl-cli -m startlux-decision-v1.1-4b-autothink-w8 --space-split 12 --decide request.json
 ```
 
 `--decide FILE` reads a request JSON (`FILE` or `-` for stdin) and prints the response JSON
@@ -838,6 +849,8 @@ For long prompts, keep `--space-split 21` (`address_space_split=21` in Python). 
   window and full attention layers, per-layer-type RoPE (partial 25% on full-attention layers),
   a per-head sigmoid output gate and a GELU MLP. Its template uses `<｜start▁of▁sentence｜>` turns
   with `<|System|>`, `<|User|>`, `<|Bot|>` and `<|Tool|>` markers.
+
+**Known limitation in 0.14.0.** Spark can return incorrect results beyond the 512-token sliding window. Avoid long prompts or conversations on this version. The fix and preconverted weights are planned for 1.0.
 
 ```bash
 # These two state Apache-2.0 without a LICENSE file: give its text (https://www.apache.org/licenses/LICENSE-2.0.txt)

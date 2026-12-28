@@ -647,6 +647,16 @@ Python 的 `rcdl.llm.vision`。仓库的 `data/images/` 有测试图（`bus.jpg`
 stdout，加载信息、耗时统计（`--no-stats` 关闭）和 `-v` 的 prompt 预览写到 stderr。`rcdl-cli --help`
 列出全部选项。
 
+#### StartLux-Decision v1.1
+
+[下载纯文本决策模型](https://huggingface.co/ruisv/rcdl-startlux-decision)（CC BY-NC 4.0，仅限非商业用途）。
+0.8B 和 2B 是 Instant 版，4B 是 AutoThink 版。预转换目录只接收文本和 JSON，下面的图像示例需要另行挂载视觉编码器。
+从源码仓库运行下载脚本时要写出模型名。
+
+```bash
+hf download ruisv/rcdl-startlux-decision --include "startlux-decision-v1.1-0.8b-instant-w8/*" --local-dir .
+```
+
 **StartLux-Decision 模型**（`include/rcdl/llm/startlux.h`）：`rcdl::llm::StartLuxDecider::load(dir, options)`
 加载转换好的 StartLux 目录，`decide(request_json)` 回答一个 `/v1/systemone` 请求 —— 一段 state、若干个有名字
 的 `choice` / `noul`（是/否）/ `score` 问题，以及 `allow_none`、`none_check`、`think_mode`、`gate`、`mix`、
@@ -663,7 +673,7 @@ stdout，加载信息、耗时统计（`--no-stats` 关闭）和 `-v` 的 prompt
 
 ```bash
 rcdl-cli -m startlux-decision-v1.1-0.8b-instant-w8 --decide request.json
-rcdl-cli -m startlux-decision-v1.1-4b-autothink-w8 --decide request.json
+rcdl-cli -m startlux-decision-v1.1-4b-autothink-w8 --space-split 12 --decide request.json
 ```
 
 `--decide FILE` 读入请求 JSON（`FILE`，或 `-` 表示 stdin），输出回答 JSON（`answers`、`usage`、`model`）；
@@ -730,6 +740,8 @@ python -m rcdl.llm.serve minicpm5-2b-w8 --host 127.0.0.1 --port 8000 --max-conte
   混合的 dense 模型，按层类型使用不同的 RoPE（全注意力层 25% 部分旋转），每头一个 sigmoid 输出门，
   MLP 使用 GELU。模板用 `<｜start▁of▁sentence｜>` 包裹对话轮次，角色标记为 `<|System|>`、
   `<|User|>`、`<|Bot|>` 和 `<|Tool|>`。
+
+**0.14.0 已知限制**。Spark 的滑动窗口在超过 512 个 token 后可能给出错误结果。请避免在本版使用长输入或长对话。修复和预转换权重计划随 1.0 一起发布。
 
 ```bash
 # 这两个写明是 Apache-2.0，但没有带 LICENSE 文件：要给出许可证全文（https://www.apache.org/licenses/LICENSE-2.0.txt）

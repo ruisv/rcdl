@@ -5,12 +5,12 @@ files on Rockchip's librknnrt. This directory is about getting them: which
 builds are published ready to load, what each one's licence allows, and the
 model cards those downloads carry.
 
-Every file here was decoded and checked on an RK3588 board by RCDL's own tests.
+We tested these models on Rockchip boards. The model cards name the boards we used.
 The `.rnpu` builds come from RCDL's compiler (`scripts/rnpu`) and need nothing
 but RCDL and the board's NPU kernel driver; the first ten repos carry one beside
 each `.rknn`, and the other thirteen have only `.rnpu`. The `.rknn` files were
 built with rknn-toolkit2 2.3.2, so they need librknnrt 2.3.2 or newer. The
-language models (`rcdl-qwen3.5`, `rcdl-minicpm5`, `rcdl-lfm3`, `rcdl-d1`, `rcdl-paddleocr-vl`) are directories of
+language models (`rcdl-qwen3.5`, `rcdl-minicpm5`, `rcdl-startlux-decision`, `rcdl-lfm3`, `rcdl-d1`, `rcdl-paddleocr-vl`) are directories of
 converted weights for RCDL's own engine, with their vision encoders as `.rnpu`.
 How to feed and decode each model, and the conversion traps behind each build,
 are in [`docs/MODELS.md`](../docs/MODELS.md).
@@ -44,6 +44,7 @@ are in [`docs/MODELS.md`](../docs/MODELS.md).
 | [`ruisv/rcdl-edgetam`](https://huggingface.co/ruisv/rcdl-edgetam) | EdgeTAM video object tracking: five builds | Apache-2.0 |
 | [`ruisv/rcdl-qwen3.5`](https://huggingface.co/ruisv/rcdl-qwen3.5) | Qwen3.5-0.8B (with its vision encoder) and Qwen3.5-2B (text) language models (int8): directories for `rcdl.llm.load` | Apache-2.0 |
 | [`ruisv/rcdl-minicpm5`](https://huggingface.co/ruisv/rcdl-minicpm5) | MiniCPM5-2B W8 for chat, thinking and tool calls. Requires RCDL 0.14.0 or later. | Apache-2.0 |
+| [`ruisv/rcdl-startlux-decision`](https://huggingface.co/ruisv/rcdl-startlux-decision) | StartLux-Decision v1.1 text decisions, 0.8B / 2B Instant and 4B AutoThink. Download by name. | **CC BY-NC 4.0, noncommercial use only** |
 | [`ruisv/rcdl-lfm3`](https://huggingface.co/ruisv/rcdl-lfm3) | LFM3-1.7B and LFM3-VL-2B language models (int8), LFM3-VL-2B with its vision encoder: directories for `rcdl.llm.load` | **LFM Open License v1.0** (commercial use only below US$10 million in annual revenue) |
 | [`ruisv/rcdl-d1`](https://huggingface.co/ruisv/rcdl-d1) | d1-2B decision model (int8) with its vision encoder: a directory for `rcdl.llm.d1.Decider` | **LFM Open License v1.0** (as above) |
 | [`ruisv/rcdl-paddleocr-vl`](https://huggingface.co/ruisv/rcdl-paddleocr-vl) | PaddleOCR-VL-1.8 document recognition (int8) with its vision encoder: a directory for `rcdl.llm.load` | Apache-2.0 (as its model card states) |
@@ -54,11 +55,13 @@ in [`hf/`](hf/).
 
 ### Getting them
 
-From a checkout of this repository, one command fetches every published file
-into `models/` and checks each against its recorded SHA-256:
+The download script checks files against the recorded SHA-256 digests. It skips
+StartLux-Decision unless you request a specific model. Those weights require
+attribution and are for noncommercial use only.
 
 ```bash
-scripts/fetch_models.sh                          # everything published
+scripts/fetch_models.sh                          # default downloads
+scripts/fetch_models.sh startlux-decision-v1.1-0.8b-instant-w8  # CC BY-NC 4.0
 scripts/fetch_models.sh yolov8n_rk3588.rknn      # just the files named
 ```
 
@@ -93,7 +96,7 @@ published: silence is not permission.
 | **Redistribute; commercial use only below a revenue threshold** | LFM3-1.7B, LFM3-VL-2B and d1-2B (Liquid AI, LFM Open License v1.0): a legal entity with annual revenue of US$10 million or more (counting the entities it controls, is controlled by or shares control with) needs a license from Liquid AI for commercial use; non-profits may use them for research. A copy must carry the license, and changed files must say so: each directory has the `LICENSE` and a `NOTICE.md` of what the conversion changed | yes |
 | **Redistribute under copyleft** | YOLOv8n, YOLO11n, YOLO26n and their seg / pose / obb / cls variants (Ultralytics, **AGPL-3.0**): software that ships them falls under AGPL-3.0; a closed or commercial product needs Ultralytics' Enterprise licence | yes |
 | **Not yet checked to the end** | RTMW-s (Apache-2.0, trained on a mix of datasets) · LVFace-T (MIT code and weights, trained on Glint360K, a face dataset released for research) · RTMO-s (Apache-2.0, OpenMMLab; trained on Body7, seven pose datasets whose terms differ) · RetinaFace (MIT code, trained on WIDER FACE) · ResNet-18 (ImageNet) | not yet |
-| **Non-commercial** | PP-LiteSeg and YOLO26n-sem (trained on **Cityscapes**, which bars commercial use of models trained on it; YOLO26n-sem is also AGPL-3.0) · YOLOP (MIT code, but **BDD100K** limits commercial use) · ArcFace R50 (InsightFace weights are non-commercial research only) · YOLOE-11s (AGPL-3.0, and its vocabulary is embedded with Apple's MobileCLIP text encoder, whose weights are licensed for **non-commercial research only**) | no |
+| **Non-commercial** | StartLux-Decision v1.1 (StartLux Labs, CC BY-NC 4.0) · PP-LiteSeg and YOLO26n-sem (trained on **Cityscapes**, which bars commercial use of models trained on it; YOLO26n-sem is also AGPL-3.0) · YOLOP (MIT code, but **BDD100K** limits commercial use) · ArcFace R50 (InsightFace weights are non-commercial research only) · YOLOE-11s (AGPL-3.0, and its vocabulary is embedded with Apple's MobileCLIP text encoder, whose weights are licensed for **non-commercial research only**) | no |
 | **Unresolved** | sherpa-onnx KWS zipformer zh-en 3M (the wake word; released with no model licence and no word on its training data) · NeuFlow v2 (Apache-2.0 code; trained on FlyingThings3D, whose terms are research-only and silent about trained models) · OSNet (MIT code; every ReID-useful checkpoint is trained on MSMT17 or Market-1501 under academic-only terms) · EdgeSAM (the upstream repository states no licence at all) | no |
 
 Unpublished models stay convertible: the input contract and the conversion notes

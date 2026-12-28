@@ -8,6 +8,11 @@ The Qwen3.5-2B W8 download is text only.
 [MiniCPM5-2B W8](https://huggingface.co/ruisv/rcdl-minicpm5) supports text chat and tool
 calls with RCDL 0.14.0 or later. See the [download and server example](LLM.md#minicpm5-2b-w8).
 
+[StartLux-Decision v1.1](https://huggingface.co/ruisv/rcdl-startlux-decision) takes text
+or JSON and returns structured decisions. Use `rcdl-cli --decide` as shown in the
+[decision guide](LLM.md#startlux-decision-v11). These models are licensed by
+StartLux Labs for noncommercial use under CC BY-NC 4.0. Download by name.
+
 ## RKNN models
 
 RCDL consumes finished `.rknn` files. The verified builds whose licences allow

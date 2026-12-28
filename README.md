@@ -229,7 +229,7 @@ target_link_libraries(app PRIVATE rcdl::rcdl)
 
 ## 模型
 
-编译好、在板上验证过的模型发布在 Hugging Face，下载即可加载：前 10 个仓库同时有 `.rknn`（官方运行时）和 `.rnpu`（自研运行时），接下来 13 个只有 `.rnpu`，只需要 RCDL 和板子自带的 NPU 内核驱动。其余仓库提供大模型目录，可以用 `rcdl-cli` 或 `rcdl.llm.load` 直接加载。每个仓库的 model card 写明了实测速度和精度、可运行的示例，以及部署前要知道的事：
+编译好、在板上验证过的模型发布在 Hugging Face，下载即可加载：前 10 个仓库同时有 `.rknn`（官方运行时）和 `.rnpu`（自研运行时），接下来 13 个只有 `.rnpu`，只需要 RCDL 和板子自带的 NPU 内核驱动。其余仓库提供大模型目录，加载方法见各模型卡。每个仓库的 model card 写明了实测速度和精度、可运行的示例，以及部署前要知道的事：
 
 | 仓库 | 内容 | 许可证 |
 |---|---|---|
@@ -258,6 +258,7 @@ target_link_libraries(app PRIVATE rcdl::rcdl)
 | [`ruisv/rcdl-edgetam`](https://huggingface.co/ruisv/rcdl-edgetam) | 视频目标跟踪（EdgeTAM）：五个构建 | Apache-2.0 |
 | [`ruisv/rcdl-qwen3.5`](https://huggingface.co/ruisv/rcdl-qwen3.5) | 大语言模型 Qwen3.5-0.8B（带视觉编码器）与 Qwen3.5-2B（文字），W8 | Apache-2.0 |
 | [`ruisv/rcdl-minicpm5`](https://huggingface.co/ruisv/rcdl-minicpm5) | MiniCPM5-2B W8，文本对话、思考和工具调用，需要 RCDL 0.14.0 或更新版本 | Apache-2.0 |
+| [`ruisv/rcdl-startlux-decision`](https://huggingface.co/ruisv/rcdl-startlux-decision) | StartLux-Decision v1.1，0.8B / 2B Instant、4B AutoThink。纯文本决策，需按模型名下载 | **CC BY-NC 4.0，仅限非商业用途** |
 | [`ruisv/rcdl-paddleocr-vl`](https://huggingface.co/ruisv/rcdl-paddleocr-vl) | 文档识别 PaddleOCR-VL-1.8，W8，带视觉编码器 | Apache-2.0（按其模型卡的声明） |
 | [`ruisv/rcdl-lfm3`](https://huggingface.co/ruisv/rcdl-lfm3) | LiquidAI 的 LFM3-1.7B 与 LFM3-VL-2B（带视觉编码器），W8 | **LFM Open License v1.0**（年收入超过 1000 万美元的公司商用要另获授权） |
 | [`ruisv/rcdl-d1`](https://huggingface.co/ruisv/rcdl-d1) | LiquidAI 的 d1-2B 决策模型，W8，带视觉编码器 | **LFM Open License v1.0**（同上） |

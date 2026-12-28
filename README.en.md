@@ -268,7 +268,7 @@ Compiled models, verified on the board, are published on Hugging Face and load a
 downloaded. The first ten repos carry both an `.rknn` (Rockchip's runtime) and an
 `.rnpu` (RCDL's own runtime) of each model; the next thirteen have only `.rnpu`,
 which needs only RCDL and the board's NPU kernel driver. The remaining repos contain
-language model directories for `rcdl-cli` and `rcdl.llm.load`. Each repo's model
+language model directories with instructions for each model. Each repo's model
 card gives the measured speed and accuracy, a working snippet, and what to know
 before deploying:
 
@@ -299,6 +299,7 @@ before deploying:
 | [`ruisv/rcdl-edgetam`](https://huggingface.co/ruisv/rcdl-edgetam) | Video object tracking (EdgeTAM): five builds | Apache-2.0 |
 | [`ruisv/rcdl-qwen3.5`](https://huggingface.co/ruisv/rcdl-qwen3.5) | Language models Qwen3.5-0.8B (with its vision encoder) and Qwen3.5-2B (text), W8 | Apache-2.0 |
 | [`ruisv/rcdl-minicpm5`](https://huggingface.co/ruisv/rcdl-minicpm5) | MiniCPM5-2B W8 for chat, thinking and tool calls. Requires RCDL 0.14.0 or later. | Apache-2.0 |
+| [`ruisv/rcdl-startlux-decision`](https://huggingface.co/ruisv/rcdl-startlux-decision) | StartLux-Decision v1.1 text decisions, 0.8B / 2B Instant and 4B AutoThink. Download by name. | **CC BY-NC 4.0, noncommercial use only** |
 | [`ruisv/rcdl-paddleocr-vl`](https://huggingface.co/ruisv/rcdl-paddleocr-vl) | Document recognition with PaddleOCR-VL-1.8, W8, with its vision encoder | Apache-2.0 (as its model card states) |
 | [`ruisv/rcdl-lfm3`](https://huggingface.co/ruisv/rcdl-lfm3) | LiquidAI's LFM3-1.7B and LFM3-VL-2B (with its vision encoder), W8 | **LFM Open License v1.0** (commercial use only below US$10 million in annual revenue) |
 | [`ruisv/rcdl-d1`](https://huggingface.co/ruisv/rcdl-d1) | LiquidAI's d1-2B decision model, W8, with its vision encoder | **LFM Open License v1.0** (as above) |
