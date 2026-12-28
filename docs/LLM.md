@@ -803,6 +803,25 @@ images (`this model folder has no vision tower: it reads text only`):
 rcdl-cli -m startlux-decision-v1.1-0.8b-instant-w8 --decide request-with-images.json
 ```
 
+#### MiniCPM5-2B W8
+
+The [MiniCPM5-2B W8 download](https://huggingface.co/ruisv/rcdl-minicpm5) is about 2.53 GB and runs on RK3588 or RK3588S with RCDL 0.14.0 or later. Install the [quick start dependencies](#quick-start) and run these commands in the same directory.
+
+```bash
+hf download ruisv/rcdl-minicpm5 --include "minicpm5-2b-w8/*" --local-dir .
+rcdl-cli -m minicpm5-2b-w8 --space-split 21 -i
+```
+
+Type `/exit` to leave the chat. To use a local OpenAI-compatible client, start the server below. Set the base URL to `http://127.0.0.1:8000/v1` and the model ID to `minicpm5-2b-w8`. The client receives calls in `message.tool_calls`. Your application validates the arguments and runs the tools.
+
+```bash
+python -m rcdl.llm.serve minicpm5-2b-w8 --host 127.0.0.1 --port 8000 --max-context 8192 --space-split 21
+```
+
+For long prompts, keep `--space-split 21` (`address_space_split=21` in Python). On RK3588S, a single 8,192-token input exhausted one NPU address space and succeeded with two. Leave room in the context for your reply.
+
+#### Converting other text models
+
 **Other dense families** converted with the same `convert.py` (all text-only):
 
 - **MiniCPM5-2B** (`LlamaForCausalLM`, dialect `minicpm`): a Llama-style dense model (42 layers,

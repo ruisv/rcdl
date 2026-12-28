@@ -5,6 +5,9 @@ For language models, [download the converted model directory](LLM.md#quick-start
 weights and any vision files together. The Qwen3.5-0.8B W8 download includes a vision encoder.
 The Qwen3.5-2B W8 download is text only.
 
+[MiniCPM5-2B W8](https://huggingface.co/ruisv/rcdl-minicpm5) supports text chat and tool
+calls with RCDL 0.14.0 or later. See the [download and server example](LLM.md#minicpm5-2b-w8).
+
 ## RKNN models
 
 RCDL consumes finished `.rknn` files. The verified builds whose licences allow

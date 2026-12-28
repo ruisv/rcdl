@@ -452,6 +452,14 @@ REGISTRY=(
   "paddleocr-vl-1.8-w8/tokenizer_config.json|hf|ruisv/rcdl-paddleocr-vl|60a639c9e6933f4b4f14fa53a57bc15eb3d14ea6909637577582c27975d37c23"
   "paddleocr-vl-1.8-w8/pocr_vision_1024.rnpu|hf|ruisv/rcdl-paddleocr-vl|bb60ac8e289cf4daaaa46aafbc792fad70abf232785751062ec9a4f9bc6e98a1"
   "paddleocr-vl-1.8-w8/pocr_vision_tables.npz|hf|ruisv/rcdl-paddleocr-vl|5f2fd19a80805b219a7f5defe0e33a65ccbe31053d31131efdb68370ede284cf"
+  # MiniCPM5-2B, text and tool calls (OpenBMB, Apache-2.0).
+  "minicpm5-2b-w8/LICENSE|hf|ruisv/rcdl-minicpm5|cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+  "minicpm5-2b-w8/NOTICE.md|hf|ruisv/rcdl-minicpm5|7e053141fc6dfa2d693dabcb9c12e9f3dc7e3a165f4540ef3be7fc104685b958"
+  "minicpm5-2b-w8/chat_template.jinja|hf|ruisv/rcdl-minicpm5|bc1f78ef8a86b6bdf64a056cf89dd0ac506db4f198ab363d85168e2500ab44dd"
+  "minicpm5-2b-w8/model.json|hf|ruisv/rcdl-minicpm5|653673c650168103f4c4368650115ebf2e9400a8c806a23a7e1345d6a5a857f8"
+  "minicpm5-2b-w8/tokenizer.json|hf|ruisv/rcdl-minicpm5|3e065a558a034185fe299917b398685c1facd0169a9eea1e629eb30c171fed81"
+  "minicpm5-2b-w8/tokenizer_config.json|hf|ruisv/rcdl-minicpm5|e9b1064649e771d7a8e15637c68b2d2749724877ba3648bd74a4ece31c26303b"
+  "minicpm5-2b-w8/weights.safetensors|hf|ruisv/rcdl-minicpm5|cdd43e1e456bd88c12353e5925c0174bcb2cdbc90ff8926d6a46ff58a1a682b7"
 )
 
 if [ "${1:-}" = "--list" ]; then

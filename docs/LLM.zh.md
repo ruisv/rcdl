@@ -696,6 +696,25 @@ JPEG（baseline；MPP 构建下由 VPU 解码）、PNG（非隔行：8 位 RGB /
 rcdl-cli -m startlux-decision-v1.1-0.8b-instant-w8 --decide request-with-images.json
 ```
 
+#### MiniCPM5-2B W8
+
+[下载 MiniCPM5-2B 的 W8 模型](https://huggingface.co/ruisv/rcdl-minicpm5)（约 2.53 GB），可在 RK3588 或 RK3588S 上用 RCDL 0.14.0 或更新版本运行。按[快速上手](#快速上手)安装依赖后，在同一目录运行下面的命令。
+
+```bash
+hf download ruisv/rcdl-minicpm5 --include "minicpm5-2b-w8/*" --local-dir .
+rcdl-cli -m minicpm5-2b-w8 --space-split 21 -i
+```
+
+输入 `/exit` 退出对话。接入本机的 OpenAI 兼容客户端时，在终端运行下方服务，将客户端地址设为 `http://127.0.0.1:8000/v1`，模型名设为 `minicpm5-2b-w8`。工具调用在 `message.tool_calls` 中返回，由应用检查参数并执行。
+
+```bash
+python -m rcdl.llm.serve minicpm5-2b-w8 --host 127.0.0.1 --port 8000 --max-context 8192 --space-split 21
+```
+
+长输入请保留 `--space-split 21`（Python 用 `address_space_split=21`）。在 RK3588S 上一次输入 8,192 个 token 时，单个 NPU 地址空间分配失败，拆成两个地址空间后通过。实际使用时还要给回复留出空间。
+
+#### 转换其他文本模型
+
 **其他 dense 模型族**（用同一个 `convert.py` 转换，目前均为纯文本）：
 
 - **MiniCPM5-2B**（`LlamaForCausalLM`，方言 `minicpm`）：Llama 式 dense 模型（42 层、GQA、

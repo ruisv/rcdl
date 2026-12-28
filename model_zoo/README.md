@@ -10,7 +10,7 @@ The `.rnpu` builds come from RCDL's compiler (`scripts/rnpu`) and need nothing
 but RCDL and the board's NPU kernel driver; the first ten repos carry one beside
 each `.rknn`, and the other thirteen have only `.rnpu`. The `.rknn` files were
 built with rknn-toolkit2 2.3.2, so they need librknnrt 2.3.2 or newer. The
-language models (`rcdl-qwen3.5`, `rcdl-lfm3`, `rcdl-d1`, `rcdl-paddleocr-vl`) are directories of
+language models (`rcdl-qwen3.5`, `rcdl-minicpm5`, `rcdl-lfm3`, `rcdl-d1`, `rcdl-paddleocr-vl`) are directories of
 converted weights for RCDL's own engine, with their vision encoders as `.rnpu`.
 How to feed and decode each model, and the conversion traps behind each build,
 are in [`docs/MODELS.md`](../docs/MODELS.md).
@@ -43,6 +43,7 @@ are in [`docs/MODELS.md`](../docs/MODELS.md).
 | [`ruisv/rcdl-minifasnet`](https://huggingface.co/ruisv/rcdl-minifasnet) | MiniFASNet V2 and V1SE face liveness | Apache-2.0 |
 | [`ruisv/rcdl-edgetam`](https://huggingface.co/ruisv/rcdl-edgetam) | EdgeTAM video object tracking: five builds | Apache-2.0 |
 | [`ruisv/rcdl-qwen3.5`](https://huggingface.co/ruisv/rcdl-qwen3.5) | Qwen3.5-0.8B (with its vision encoder) and Qwen3.5-2B (text) language models (int8): directories for `rcdl.llm.load` | Apache-2.0 |
+| [`ruisv/rcdl-minicpm5`](https://huggingface.co/ruisv/rcdl-minicpm5) | MiniCPM5-2B W8 for chat, thinking and tool calls. Requires RCDL 0.14.0 or later. | Apache-2.0 |
 | [`ruisv/rcdl-lfm3`](https://huggingface.co/ruisv/rcdl-lfm3) | LFM3-1.7B and LFM3-VL-2B language models (int8), LFM3-VL-2B with its vision encoder: directories for `rcdl.llm.load` | **LFM Open License v1.0** (commercial use only below US$10 million in annual revenue) |
 | [`ruisv/rcdl-d1`](https://huggingface.co/ruisv/rcdl-d1) | d1-2B decision model (int8) with its vision encoder: a directory for `rcdl.llm.d1.Decider` | **LFM Open License v1.0** (as above) |
 | [`ruisv/rcdl-paddleocr-vl`](https://huggingface.co/ruisv/rcdl-paddleocr-vl) | PaddleOCR-VL-1.8 document recognition (int8) with its vision encoder: a directory for `rcdl.llm.load` | Apache-2.0 (as its model card states) |
