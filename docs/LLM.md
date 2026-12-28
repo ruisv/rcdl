@@ -951,7 +951,8 @@ For long prompts, keep `--space-split 21` (`address_space_split=21` in Python). 
   a per-head sigmoid output gate and a GELU MLP. Its template uses `<｜start▁of▁sentence｜>` turns
   with `<|System|>`, `<|User|>`, `<|Bot|>` and `<|Tool|>` markers.
 
-**Known limitation in 0.14.0.** Spark can return incorrect results beyond the 512-token sliding window. Avoid long prompts or conversations on this version. The fix and preconverted weights are planned for 1.0.
+**Version 0.14.0 only:** Spark can return incorrect results beyond its 512-token sliding window. This is
+fixed in later versions; folders converted before stay valid.
 
 ```bash
 # These two state Apache-2.0 without a LICENSE file: give its text (https://www.apache.org/licenses/LICENSE-2.0.txt)
