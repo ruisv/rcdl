@@ -44,7 +44,7 @@ an NPU layer of its own:
 - **Ten lines to a result.** An `Engine` plus a task class. Detection, segmentation, pose, OCR, faces, depth, tracking — 28 vision tasks and 10 speech tasks work out of the box.
 - **The whole voice chain is on the board too.** Wake word, voice activity, speech recognition, command matching and speech synthesis use the same `Engine` + task-class model as the vision tasks. The networks run on the NPU; feature extraction, search, decoding and the text front end run on the CPU, with no third-party library.
 - **Language models on the same stack.** `rcdl.llm` has an inference engine of its own, not rkllm's, with every linear layer on the NPU, on all its cores ([guide](docs/LLM.md)):
-  - **Chat:** Qwen3.5-0.8B and 2B, W8 within about 0.3% of float32's perplexity. The 0.8B decodes speculatively with the model's own MTP layer, losslessly, at about 38 tokens/s: 1.6× rkllm on the same board (about 2.8× under the default governors), and more accurately; with its own vision encoder (on the NPU too) it reads images. The 2B is the one for tool calls (75% of BFCL v3) and agents. Streaming, conversations and thinking.
+  - **Chat, images and tool calls.** The W8 versions of Qwen3.5-0.8B and 2B come within about 0.3% of float32 perplexity. On RK3588S at default clock settings, the 0.8B model generates about 37 tokens/s using its MTP layer for lossless speculative decoding. Its vision encoder also runs on the NPU. The 2B model scored 75% on BFCL v3 tool calls. Both models support streaming, multi-turn conversations and thinking mode.
   - **Document recognition:** PaddleOCR-VL-1.8, its vision encoder and decoder both on the NPU, gives the first token for a layout element (text, a table, a formula) after 2.2 s, where llama.cpp on the same board's CPU takes 23 to 44 s to encode the image alone. `ocr.DocParser` finds a page's elements with PP-DocLayout_plus-L, reads them in reading order and joins them as Markdown.
   - **And more:** LiquidAI's LFM3-1.7B, LFM3-VL-2B and the d1-2B decision model (optional, LFM licence); an OpenAI-compatible server and a voice assistant; one model over two boards, reading long prompts twice as fast. The converted models are on Hugging Face, ready to load.
 own aspect ratio) through the 0.8B's own vision encoder on the NPU, tool calls (the 2B for agents), thinking, and an
@@ -256,9 +256,11 @@ stack are in [`docs/OPEN_NPU.md`](docs/OPEN_NPU.md) and [`docs/MODELS.md`](docs/
 | 1080p H.264 encode, reading decoded frames directly | **197 fps** |
 | Compressed video → detections (1080p H.264, YOLOv8n `.rnpu`, CPU at its highest clock) | **about 233 fps** |
 | Speech: wake word / one utterance recognised / one sentence synthesised | real-time factor 0.21 · 0.76 s · real-time factor 0.27, all on the board |
-| Language model: Qwen3.5-0.8B W8 generating (speculative) | **38.2 tokens/s** (rkllm on the same board: 23.4) |
-| Language model: Qwen3.5-2B W8 reading 16,384 tokens at once | 55 s, then 10 tokens/s |
+| Qwen3.5-0.8B W8 speculative decoding, default / maximum clocks | **37.0 / 39.2 tokens/s** |
+| Qwen3.5-2B W8 reading 16,384 tokens at once, default clocks | 48.6 s, then 10.0 tokens/s |
 | Document recognition: PaddleOCR-VL encoding an image / reading a whole page | **2.0 s** (llama.cpp on the CPU: 23 to 44 s) · 60 s on average |
+
+We measured both Qwen3.5 rows with a source build of 0.14.0. The 0.8B figure averages eight chats, each requesting 128 new tokens. The 2B row gives medians from three independent runs, each processing the full prompt and then generating 64 tokens one at a time. See the [language model benchmarks](docs/LLM.md#speed-2).
 
 ## Models
 

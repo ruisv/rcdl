@@ -5,9 +5,9 @@
 RCDL runs large language models on the RK3588 NPU with its own NPU stack: no librknnrt and no
 rkllm. The models are **Qwen3.5-0.8B** and **Qwen3.5-2B**, ready to download in `w8` (int8 on
 the NPU). They chat in Chinese, English and other languages, call **tools** and can think before
-they answer; the 0.8B also reads **images**. They draft tokens with their own
-multi-token-prediction layer, which makes replies faster: 38 tokens/s for the 0.8B and 20 for
-the 2B on an RK3588S. The 2B is the one for tools and agents ([which model](#which-model)). RCDL
+they answer. The 0.8B also reads **images**. Both use their multi-token prediction layer to
+draft tokens. In [0.14.0 chat tests](#speed-2) on an RK3588S at pinned clocks, the 0.8B
+averaged 39.2 tokens/s and the 2B 20.4 tokens/s. For tools and agents, see [Which model](#which-model). RCDL
 also runs LiquidAI's LFM3-1.7B, LFM3-VL-2B and the decision model d1-2B, under their own license
 ([see below](#liquidais-lfm3-models-and-d1)), and PaddleOCR-VL-1.8, which reads documents
 ([document recognition](#document-recognition-paddleocr-vl)).
@@ -28,8 +28,11 @@ also runs LiquidAI's LFM3-1.7B, LFM3-VL-2B and the decision model d1-2B, under t
 - [How it works](#how-it-works)
 - [Making the model yourself](#making-the-model-yourself)
 - [Accuracy](#accuracy)
-- [Speed](#speed)
+- [Speed](#speed-2)
 - [Limits](#limits)
+
+Timings marked **0.14.0** use a source build of this release. Other timings come from
+earlier tests, including model loading, tool use, the voice assistant and multi-board serving.
 
 ## Quick start
 
@@ -88,8 +91,8 @@ and the same chat format; the 2B is twice as wide (a hidden size of 2048 against
 
 | RK3588S | `qwen3.5-0.8b-w8` | `qwen3.5-2b-w8` |
 |---|---:|---:|
-| replies, speculative decoding, pinned clocks | 38.2 tokens/s | 20.4 tokens/s |
-| a 512-token prompt | 540 tokens/s | 360 tokens/s |
+| 0.14.0 chat, speculative decoding, pinned clocks | 39.2 tokens/s | 20.4 tokens/s |
+| 0.14.0 prefill, 512 tokens, pinned clocks | 625 tokens/s | 435 tokens/s |
 | tool calls, BFCL v3 (1240 questions) | 63.8% | 75.0% |
 | the right call among 100 tools | 63 of 100 | 71 of 100 |
 | MMLU / C-Eval, 0-shot | 43.2% / 51.4% | 57.6% / 61.0% |
@@ -121,8 +124,8 @@ Half of the 2B's misses and 60% of the 0.8B's are replies in words where a call 
 0.8B's `w8` answers in words more often than its float32 model (simple, parallel), and so also calls
 a function where none fits less often (irrelevance); the 2B's `w8` scores as its float32 model does.
 
-**An agent's tool list.** 100 of the simple questions, each asked with one list of all their 100
-functions: 14,858 tokens of tools, as an agent's requests carry. Through `rcdl.llm.serve`
+**An agent's tool list.** In an earlier test, each of 100 simple questions came with a list
+of all 100 functions. The tool definitions alone took 14,858 tokens. Through `rcdl.llm.serve`
 (`--max-context 16384`, the board's default governors) the 2B made the right call 71 times and the 0.8B 63 (float32: 75 and 58);
 given only its own function, they answer 82 and 70 of the same questions. The server keeps the
 context at the end of the tools, so only the first request feeds them: about 49 s on the 2B (37 s
@@ -132,17 +135,19 @@ keeps the last 8 (`--prefix-cache`). In this test the 2B's server peaked at 7.1 
 0.8B's at 4.6 GB; with `--prefix-cache 2` the 2B's kept the tools' context all the same (5 to 10 s a
 request after the first) and peaked at 5.7 GB.
 
-**Long prompts on the 2B** (RK3588S, default governors), fed at once:
+**Long prompts on the 2B.** RCDL 0.14.0, RK3588S, default governors. Each run fed one complete
+prompt and generated 64 tokens. Times and rates are medians of three fresh processes, excluding
+model loading. Memory is the highest peak resident set size (RSS) of the three processes.
 
-| prompt | before the reply starts | decoding after it, a token at a time | process memory |
+| Prompt | Prefill time | Decode, one token per step | Peak RSS |
 |---|---:|---:|---:|
-| 4,096 tokens | 12 s | 11.7 tokens/s | 4.0 GB |
-| 8,192 tokens | 25 s | 11.1 tokens/s | 4.1 GB |
-| 16,384 tokens | 55 s | 10.0 tokens/s | 4.3 GB |
-| 32,768 tokens | 2.2 min | 8.4 tokens/s | 4.8 GB |
+| 4,096 tokens | 10.1 s | 11.7 tokens/s | 4.1 GB |
+| 8,192 tokens | 21.6 s | 11.0 tokens/s | 4.2 GB |
+| 16,384 tokens | 48.6 s | 10.0 tokens/s | 4.5 GB |
+| 32,768 tokens | 120.3 s | 8.5 tokens/s | 5.0 GB |
 
-Its context is as cheap as the 0.8B's: only the six attention layers and the MTP layer keep keys
-and values, 14 KiB a token (448 MB for 32,768 tokens).
+As on the 0.8B, only six attention layers and the MTP layer store keys and values.
+Their cache uses 14 KiB per token, or 448 MiB for a capacity of 32,768 tokens.
 
 **The 2B's vision encoder.** Its tower is twice as deep as the 0.8B's (24 layers) and writes
 2,048-wide rows (the text hidden size). In float16, as the NPU runs it, it reads pictures about as
@@ -239,7 +244,7 @@ print(reply["reasoning_content"])     # the reasoning
 print(reply["content"])               # the answer: "No, 91 is not a prime number. ..."
 ```
 
-The reasoning is long. With Qwen's settings (one sample per question), whole replies took:
+An earlier test used Qwen's settings and sampled one complete reply per question.
 
 | question | tokens | time |
 |---|---:|---:|
@@ -342,28 +347,31 @@ token, and an English word is about 1.3 tokens.
 - **Anything else starts over.** Editing an earlier message, for example, feeds the whole
   conversation again. `m.reset()` empties the context.
 
-What a larger context costs on this board (RK3588S, default governors; the 0.8B, and the 2B in
-[Which model](#which-model)):
+**Qwen3.5-0.8B W8 on RCDL 0.14.0.** These [speed tests](#speed-2) used an RK3588S at default
+clocks. Each run fed one complete prompt and generated 64 tokens. The 64-token row uses three
+runs after warm-up. Longer prompts use three fresh processes. Both columns show medians and
+exclude model loading. For the 2B, see [Which model](#which-model).
 
-| prompt fed at once | before the reply starts | decoding after it, a token at a time | key / value cache |
+| Prompt | Prefill time | Decode, one token per step | KV cache at this capacity |
 |---|---:|---:|---:|
-| a chat prompt (64 tokens) | 0.13 s | 29.2 tokens/s | |
-| 4,096 tokens | 8.8 s | 26.5 tokens/s | 56 MB |
-| 8,192 tokens (the default context) | 18 s | 23.7 tokens/s | 112 MB |
-| 16,384 tokens | 42 s | 21.2 tokens/s | 224 MB |
-| 32,768 tokens | 1.8 min | 16.4 tokens/s | 448 MB |
+| 64 tokens | 0.11 s | 29.3 tokens/s | — |
+| 4,096 tokens | 7.3 s | 26.6 tokens/s | 56 MiB |
+| 8,192 tokens | 16.1 s | 24.8 tokens/s | 112 MiB |
+| 16,384 tokens | 37.4 s | 21.4 tokens/s | 224 MiB |
+| 32,768 tokens | 98.4 s | 16.8 tokens/s | 448 MiB |
 
-The key / value cache column is the context's memory at that `max_context`, taken when the model
-loads. Once a context passes 1024 tokens, a prompt's attention runs on the NPU (`npu_attention`,
-see [How it works](#how-it-works)), which keeps a copy of the cache in NPU memory, as large again
-for the part in use. Speculative decoding, the default, is faster than the decoding column.
+The last column gives the KV cache size for `max_context` equal to the listed length.
+The timing runs reserved additional room for the reply. The model allocates the cache at
+load time. With `npu_attention` enabled and `max_context` above 1,024, long prompts also use
+an NPU copy of the active part of the cache for attention matrix products
+([How it works](#how-it-works)).
 
 **Which size to use:**
 
 - **The default, 8192,** holds a long conversation, a few pages of text, or most thinking
   replies (six of the seven in [Thinking](#thinking)).
 - **A larger context is just as accurate** (see [Accuracy](#accuracy)), but it is slow to fill
-  on this board: a 16,384-token document waits about 40 seconds before the reply starts. Raise it
+  on this board. Prefill took about 37 seconds for 16,384 tokens in the test above. Raise it
   for thinking replies (`max_context=16384`), or for work that can wait.
 - **To save memory, lower it.** The voice assistant uses 2048.
 
@@ -531,8 +539,8 @@ json.loads(r.choices[0].message.content)        # {"city": "...", "temp_c": ...}
 - `grammar` (llama.cpp's field) takes a GBNF grammar instead, for any other format.
 - With thinking on, the thinking block stays free text; the grammar applies to the reply after it.
 - A `max_tokens` too small for the whole document cuts it short (`finish_reason` `"length"`).
-- The constraint costs 10–15% of the generation speed (RK3588S, default clocks: 36–38 tokens/s
-  against 43).
+- In an earlier RK3588S test at default clocks, constrained replies reached 36–38 tokens/s
+  and unconstrained replies reached 43 tokens/s.
 - In Python: `m.chat(messages, grammar=rcdl.llm.json_grammar(schema))`, or
   `rcdl.llm.json_object_grammar()`.
 
@@ -542,8 +550,9 @@ N most likely tokens at that step, in OpenAI's shape.
 
 - These are the model's own probabilities: before temperature, penalties, `logit_bias` and any
   grammar. A sampled token may not be the most likely one.
-- A request that asks for them is decoded one token a step, without the speculative step: 26
-  tokens/s instead of 43 (RK3588S, default clocks). Other requests are not affected.
+- Requests for log probabilities decode one token per step. In an earlier RK3588S test at
+  default clocks they reached 26 tokens/s. Speculative replies reached 43 tokens/s in that test.
+  The option only affects the request that sets it.
 
 **The fields of a request:**
 
@@ -589,10 +598,10 @@ penalties) takes the server's default, set with the option of the same name.
 **One request at a time, or several together:** by default the others wait their turn. With
 `--sequences N` (2 to 4), up to N requests generate together: a new request's prompt is read on its
 own, then every step takes one token of each request through the model at once, reading the
-weights once for all of them. Generation is limited by the memory bandwidth those reads take, so
-this is nearly free throughput. A request alone still uses the speculative step.
+weights once for all of them. Sharing these reads can improve total throughput when memory
+bandwidth limits generation. A request alone still uses the speculative step.
 
-| RK3588S, default clocks, Qwen3.5-0.8B W8 | tokens/s |
+| Earlier RK3588S test, default clocks, Qwen3.5-0.8B W8 | tokens/s |
 |---|---:|
 | one request, speculative | 36 |
 | one request, one token a step | 28 |
@@ -648,8 +657,8 @@ Run `examples/voice_assistant.py --llm models/qwen3.5-0.8b-w8`.
 - **Speaking early:** the system prompt is fed once at start. The reply is spoken a sentence at a
   time, each sentence as soon as the model has written it.
 
-From the end of a 1.1 s request to the first audio takes 1.84 s under the board's default
-governors, or 1.42 s at pinned clocks. Under the default governors, that 1.84 s is:
+In an earlier test, the time from the end of a 1.1 s request to the first audio was 1.84 s
+at default clocks and 1.42 s at pinned clocks. The table breaks down the 1.84 s.
 
 | stage | time |
 |---|---:|
@@ -658,8 +667,8 @@ governors, or 1.42 s at pinned clocks. Under the default governors, that 1.84 s 
 | the reply's first sentence | 719 ms |
 | synthesising it | 271 ms |
 
-Recognition is the largest part: the recogniser always reads its full 24 s window, however short
-the request.
+Generating the first sentence took the longest in this example. Recognition took 639 ms
+because the recogniser reads its full 24 s window even for a short request.
 
 ## C++ and the command-line tool
 
@@ -841,7 +850,7 @@ llm_run qwen3.5-0.8b-w8 mc tasks.txt                        # multiple choice by
 
 A step of the language model is about a hundred short NPU jobs on all three cores. When a vision
 model runs back to back on any core, each of those jobs waits behind the vision model's jobs.
-With yolo11n on one core, `w8` decoding falls from 28.6 to 8.0 tokens/s (pinned clocks).
+In an earlier test with yolo11n on one core, `w8` decoding fell from 28.6 to 8.0 tokens/s at pinned clocks.
 
 Give them cores of their own instead. `load(..., npu_core=0)` runs the language model on core 0
 alone (in C++ `LoadOptions::npu_core`, in `llm_run` `--core 0`).
@@ -860,13 +869,13 @@ model; the third runs one model over two boards.
 
 | you have | use | what you get |
 |---|---|---|
-| several people talking to the model at once | [a router](#a-router-in-front-of-several-boards) in front of boards that each run the whole model | each board answers one person: two boards, twice the tokens per second |
+| several people talking to the model at once | [a router](#a-router-in-front-of-several-boards) in front of boards that each run the whole model | each board serves a different person |
 | speech or vision models beside the language model | [the language model on a board of its own](#the-language-model-on-a-board-of-its-own) | neither waits for the other's NPU jobs |
-| long prompts from one person | [one model over two boards](#one-model-over-two-boards) | a long prompt is read about twice as fast; generation keeps its speed |
+| long prompts from one person | [one model over two boards](#one-model-over-two-boards) | the boards can process different blocks of a long prompt at once |
 
-The numbers below are from an RK3588S and an RK3588 board on gigabit Ethernet through a switch,
-Qwen3.5-0.8B `w8`, at pinned clocks unless stated. In the commands, `board-a` and `board-b` stand
-for the boards' host names or addresses.
+These earlier tests connected an RK3588S and an RK3588 through a gigabit Ethernet switch.
+Both ran Qwen3.5-0.8B `w8` at pinned clocks unless stated. In the commands, `board-a` and
+`board-b` stand for the boards' host names or addresses.
 
 ### A router in front of several boards
 
@@ -1064,10 +1073,9 @@ Restart=on-failure
 WantedBy=multi-user.target
 ```
 
-If power matters more than generation speed, leave the governors alone and use the two boards
-for what does not depend on them: long prompts are read twice as fast either way. Or keep the
-whole model on each board behind a router: one board alone is busy all the time while it
-generates, and needs none of this.
+If power matters more than generation speed, leave the governors alone. In these earlier
+tests, splitting the model still reduced prefill time on long prompts. To serve multiple
+people, each board can also run the whole model behind a router.
 
 ## LiquidAI's LFM3 models and d1
 
@@ -1140,7 +1148,8 @@ python -m rcdl.llm.vision attach lfm3-vl-2b-w8 out/vision_576_p0.rnpu
   picture to 147,456 pixels and then rounds its sides to multiples of 32, which can take it past
   576 patches (a 3:2 photo takes 600).
 - **A larger budget:** `--patches 2304` (and for d1 `--patches 2560 ... --max-pixels 589824`)
-  reads images of up to 589,824 pixels, at about 2.1 s per image instead of 0.4 s.
+  reads images of up to 589,824 pixels. Earlier tests took about 2.1 s per image at this
+  budget and 0.4 s at the smaller budget.
 
 ### LFM3-1.7B and LFM3-VL-2B
 
@@ -1220,34 +1229,41 @@ Against Hugging Face's models in float32 on the same inputs:
 
 ### Speed
 
-On the RK3588S at pinned clocks, `w8`:
+**LFM3-1.7B.** With RCDL 0.14.0, the `w8` model read a 512-token prompt at **500 tokens/s**
+on an RK3588S at pinned clocks. This uses the median prefill time of 18 runs with a 1,024-token
+context. Each run generated 128 tokens after prefill.
 
-| | RCDL | llama.cpp (4 big cores) |
+The following measurements are from earlier tests at pinned clocks on the same chip.
+The RCDL models used `w8`. llama.cpp used four big CPU cores. An earlier llama.cpp
+Q8_0 run read a 512-token LFM3-1.7B prompt at 85 tokens/s.
+
+| Earlier test | RCDL | llama.cpp |
 |---|---:|---:|
-| LFM3-1.7B, generating (tokens/s, 64 / 2048 / 8192 tokens of context) | 15.3 / 15.0 / 13.8 | Q8_0: 13.2 / 11.3 / 6.5 |
-| LFM3-1.7B, a 512-token prompt (tokens/s) | 363 | Q8_0: 85 |
+| LFM3-1.7B decode, 64 / 2,048 / 8,192 tokens of context (tokens/s) | 15.3 / 15.0 / 13.8 | Q8_0 13.2 / 11.3 / 6.5 |
 | LFM3-VL-2B, encoding an image (147,456 pixels) | 0.38 s | about 2.3 s (Q8_0 projector) |
-| LFM3-VL-2B, first token after "Describe this image." | 1.4 s | Q8_0: 3.9 to 4.3 s |
+| LFM3-VL-2B, first token after "Describe this image." | 1.4 s | Q8_0 3.9 to 4.3 s |
 
-d1-2B, one decision (the state and its questions in one pass):
+An earlier 10-minute LFM3-1.7B generation test at default clocks measured 13.1 tokens/s
+with RCDL at 69 °C. With llama.cpp, the board reached 90 °C and the rate fell from 12.8 to 9.5 tokens/s.
 
-| state | 1 question | 4 questions | 16 questions |
-|---|---:|---:|---:|
-| 180 tokens of text | 0.66 s | 1.0 s | 2.6 s |
-| 960 tokens | 3.5 s | 4.0 s | 6.1 s |
-| 3850 tokens | 22.4 s | 23.6 s | 28.0 s |
-| a picture (147,456 pixels), 3 questions | 1.2 s | | |
-| a picture (589,824 pixels), 3 questions | 4.8 s | | |
+**d1-2B decisions.** RCDL 0.14.0, `w8`, RK3588S at pinned clocks. Each call to `decide`
+evaluates the state and all questions in one pass. Timings include tokenisation, image processing
+where applicable, encoding and reading the answers. Each cell gives the median of three calls
+after one warm-up. Earlier tests reported the fastest call.
 
-- **Where the time goes:** a decision reads its whole prompt once, about 320 tokens a second (the
-  CPU works on one block of 64 tokens while the NPU runs the next), and more questions add only
-  their own tokens. Past a thousand tokens the attention grows with the
-  square of the length: every state token reads every other one, in float32 on the CPU (on the
-  NPU's float16 the state's rows drift too far).
+| State tokens | 1 question | 4 questions | 16 questions | Total input tokens for 1 / 4 / 16 |
+|---:|---:|---:|---:|---:|
+| 183 | 0.409 s | 0.641 s | 1.553 s | 211 / 326 / 810 |
+| 963 | 2.104 s | 2.441 s | 3.692 s | 991 / 1,106 / 1,590 |
+| 3,849 | 13.308 s | 13.996 s | 16.634 s | 3,877 / 3,992 / 4,476 |
 
-- **Generating for minutes:** RCDL keeps its speed (13.1 tokens/s for 10 minutes at default
-  clocks, the board at 69 °C). llama.cpp's CPU heats the board to 90 °C and slows down, from 12.8
-  to 9.5 tokens/s.
+The 183-token state ran at 508–522 tokens/s including the questions. The 3,849-token
+state ran at 269–291 tokens/s. Each state token attends to all the others, so this part
+of the work grows quadratically with state length. It runs in float32 on the CPU.
+
+For three questions about one image with a 147,456-pixel budget, the full decision took
+**0.831 s** (237 input tokens). An earlier test at a 589,824-pixel budget took 4.8 s.
+The larger budget was not retested for 0.14.0.
 
 ### Limits
 
@@ -1369,7 +1385,7 @@ On 145 layout elements cut from OmniDocBench pages (80 text blocks, 40 formulas,
 
 ### Speed
 
-On the RK3588S at pinned clocks (the default governors give the same: the NPU sets the pace):
+These image and decoder timings come from earlier RK3588S tests at pinned clocks.
 
 | | RCDL | llama.cpp (4 big cores) |
 |---|---:|---:|
@@ -1417,7 +1433,7 @@ for b in page.blocks:          # every element, in reading order
   with `read_furniture=True`, and stays out of the Markdown.
 - **The Markdown:** `#` for the document's title and `##` for section titles. Formulas go
   between `$$`, and a formula number beside a formula becomes its `\tag`. Tables are HTML.
-- **Speed:** a page takes as long as its elements: about 2.3 s each for the encoder and the
+- **Earlier page timings.** Each element took about 2.3 s for the encoder and the
   prompt, plus the reply. On 50 pages of OmniDocBench (below), a page held 16 elements on average
   and took 60 s (median 49 s; a full newspaper page up to 4 minutes).
 
@@ -1476,7 +1492,7 @@ settings, which include a `presence_penalty` (see [Sampling](#sampling)).
 
 - Another program may be using the NPU: see [sharing the NPU](#sharing-the-npu-with-vision-models).
 - The first load reads 950 MB from disk; later loads take about 1 s.
-- The tables were measured on an RK3588S with the clocks given there.
+- Check the board, model, clock settings and prompt length listed for each test.
 
 **The model gets facts wrong**: these are small models, the 0.8B most of all. They are fluent,
 but they can be confidently wrong about facts, names and numbers. Check what matters, or give the
@@ -1720,62 +1736,75 @@ boards the engine was tested on, an RK3588S and an RK3588, give bit-identical pe
 
 ## Speed
 
-On an RK3588S, in tokens per second: 64 tokens generated after a prompt of 64, 512 or 2048 tokens.
+**Qwen3.5 W8 on RCDL 0.14.0.** The following tests used one RK3588S with all three
+NPU cores, four worker threads and 64-token prefill blocks. Rates are in tokens/s,
+excluding model loading.
 
-- **Pinned:** the NPU at 1 GHz, the DDR at its highest clock (2112 MHz), the CPU on the
-  `performance` governor.
-- **Default:** the board's own governors.
+- **Pinned clocks** used a 1 GHz NPU, 2,112 MHz DDR and the CPU's `performance` governor.
+- **Default clocks** used the board's governors, including `schedutil` for the CPU.
 
-| | decode, 64 / 512 / 2048 | prompt, 64 / 512 / 2048 |
-|---|---|---|
-| RCDL `w8` + speculative, pinned³ | **38.2 / 42.7 / 34.1** | |
-| RCDL `w8` + speculative, default³ | 35.6 / — / — | |
-| RCDL `w8`, pinned | 29.3 / 28.9 / 28.4 | 494 / 510 / 521 |
-| RCDL `w8`, default | 29.2 / 28.8 / 28.1 | 497 / 538 / 509 |
-| RCDL `fp16`, pinned | 17.4 / 16.8 / 16.9 | 415 / 466 / 446 |
-| RCDL 2B `w8` + speculative, pinned³ | 20.4 / — / — | |
-| RCDL 2B `w8` + speculative, default³ | 17.0 / — / — | |
-| RCDL 2B `w8`, pinned | 14.0 / 13.9 / 13.4 | 302 / 360 / 369 |
-| RCDL 2B `w8`, default | 12.3 / 11.9 / 12.0 | 233 / 363 / 351 |
-| rkllm 1.3.1 W8A8, pinned² | 23.4 / 23.3 / 22.2 | 137 / 178 / 200 |
-| rkllm 1.3.1 W8A8, default² | 12.4 / 12.9 / 13.2 | 105 / 150 / 168 |
+**Fixed-length inputs.** `llm_run bench` read a fixed sequence of token IDs and generated
+64 tokens, one per step. Each run started with an empty context. For each input length,
+the table gives the median decode rate and the input length divided by the median prefill
+time over three runs after one warm-up. Context capacity was 1,024 tokens for the two
+shorter prompts and 2,304 for the longest.
 
-² rkllm's own timing, with prompts of 39, 266 and 746 tokens.
+| Model | Clocks | Decode after 64 / 512 / 2,048 tokens | Prefill of 64 / 512 / 2,048 tokens |
+|---|---|---:|---:|
+| 0.8B | Pinned | 29.4 / 28.9 / 28.0 | 563 / 625 / 597 |
+| 0.8B | Default | 29.3 / 28.9 / 28.3 | 572 / 629 / 597 |
+| 2B | Pinned | 14.1 / 14.0 / 13.8 | 379 / 435 / 420 |
+| 2B | Default | 12.5 / 12.3 / 12.2 | 352 / 432 / 425 |
 
-³ With the draft vocabulary.
+For longer prompts, see [the 0.8B](#the-context) and [the 2B](#which-model).
 
-- "64" is the mean over 8 chat prompts of 24 to 323 tokens (32.0 to 42.4 tok/s; 0.68 of the
-  drafts taken).
-- 512 and 2048 continue WikiText text, where drafts are right more often (0.94 and 0.83).
-- Without a draft vocabulary: 34.3 on the chat prompts.
+**Chat.** Each of eight prompts (24–323 tokens) was run once per mode with
+128 tokens of greedy output (`--suppress 248044`). The table gives arithmetic means
+over the eight prompts for decode speed and draft acceptance. The first token comes from prefill.
+Speculative decoding used the draft vocabulary and returned the same tokens as
+ordinary decoding on every prompt in this test.
 
-For prompts of 4096 tokens and more, see [The context](#the-context).
+| Model | Clocks | One token per step | Speculative | Drafts accepted |
+|---|---|---:|---:|---:|
+| 0.8B | Pinned | 29.0 | **39.2** | 65.6% |
+| 0.8B | Default | 28.9 | **37.0** | 65.6% |
+| 2B | Pinned | 14.0 | **20.4** | 70.2% |
+| 2B | Default | 12.4 | **17.4** | 70.2% |
 
-**Why decoding has this speed.** Decoding reads every weight once per token, so its speed is the
-DDR bandwidth divided by the weight bytes. `w8` reads 752 MB a token at about 29 GB/s, close to
-what the DDR delivers; the 2B reads 1881 MB at about 26 GB/s. Speculative decoding gets past that limit by taking
-more than one token from one read of the weights.
+**Weight traffic.** For a 512-token prompt at pinned clocks, ordinary decoding read
+751.9 MB of weights per step on the 0.8B and 1,881.3 MB on the 2B. Multiplying by the
+decode rates gives effective weight bandwidths of 21.7 and 26.3 GB/s respectively.
+A successful speculative step can produce two output tokens from a single read.
 
-**The default governors.** Under them, rkllm decodes at about half its pinned speed, while RCDL's
-speed hardly changes: its load keeps the DDR governor at the top clock.
+**Prefill breakdown.** The 0.8B processed 8,192 input tokens at default clocks in
+17.54 s with `--no-overlap` and 16.14 s with the default overlap between blocks.
+Each time is the median of three fresh processes. The breakdown below uses the
+prefill-only run with overlap disabled. Each stage has its own median.
 
-**Loading and memory.** Loading takes about 2 s (`fp16`) or 1 s (`w8`) when the files are in
-the page cache, the 2B about 2 s (on an RK3576 1.5 s and 3.3 s in `w8`). The memory used is the weights (1.5 GB `fp16`, 0.75 GB `w8`, the 2B
-1.9 GB) plus the key / value cache.
-
-**Where a prompt's time goes.** Most of a prompt's work is the CPU's, on its four big cores. For
-an 8192-token prompt, one block at a time (default governors):
-
-| work | time |
+| Stage | Time |
 |---|---:|
-| the NPU: the linear layers, and attention's matrix products past 1024 tokens | 7.4 s |
-| the Gated DeltaNet's recurrence (CPU) | 5.4 s |
-| getting the NPU's inputs and outputs ready (CPU) | 3.7 s |
-| the rest of attention: masks, softmax, sums (CPU) | 3.0 s |
+| NPU linear layers and long-context attention matrix products | 5.37 s |
+| Gated DeltaNet recurrence on the CPU | 5.33 s |
+| Preparing NPU inputs and handling outputs on the CPU | 4.18 s |
+| Remaining attention work on the CPU, including masks and softmax | 2.65 s |
 
-With two blocks in flight the NPU's share runs while the CPU works on the other block, and the
-prompt takes 18.5 s instead of 19.8 s; the CPU's work is then the limit. Attention grows with the
-square of the length, which is why its matrix products move to the NPU past 1024 tokens.
+**Earlier comparisons.** These measurements used different inputs or model formats
+and were not repeated for 0.14.0. The RCDL runs used Qwen3.5-0.8B.
+
+| Earlier test | Prompt lengths | Decode (tokens/s) | Prefill (tokens/s) |
+|---|---:|---:|---:|
+| RCDL `fp16`, pinned | 64 / 512 / 2,048 | 17.4 / 16.8 / 16.9 | 415 / 466 / 446 |
+| RCDL `w8`, speculative WikiText continuation, pinned | 512 / 2,048 | 42.7 / 34.1 | — |
+| rkllm 1.3.1 W8A8, pinned | 39 / 266 / 746 | 23.4 / 23.3 / 22.2 | 137 / 178 / 200 |
+| rkllm 1.3.1 W8A8, default | 39 / 266 / 746 | 12.4 / 12.9 / 13.2 | 105 / 150 / 168 |
+
+rkllm supplied its own timings. Draft acceptance on the two WikiText continuations was
+94% and 83%. An earlier chat test without a draft vocabulary reached 34.3 tokens/s.
+
+**Loading and memory.** Earlier tests with cached files took about 1 s to load the
+0.8B `w8`, 2 s for its `fp16` version and 2 s for the 2B `w8`. The weights account
+for about 0.75, 1.5 and 1.9 GB respectively. The KV cache and working buffers use
+additional memory. Earlier RK3576 load times for the two `w8` models were 1.5 and 3.3 s.
 
 ### On an RK3576
 
