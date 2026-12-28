@@ -224,7 +224,15 @@ class Vision:
         self.image_token = int(spec["image_token"])
         self.placeholder = spec.get("placeholder", "<|vision_start|><|image_pad|><|vision_end|>")
         self.mean, self.std = spec.get("mean", (0.5,) * 3), spec.get("std", (0.5,) * 3)
+        self.deepstack = int(spec.get("deepstack", 0))
         tables = np.load(os.path.join(model_dir, spec["tables"]))
+        if spec.get("kind") == "qwen3_vl" or self.deepstack or "deepstack_visual_indexes" in tables:
+            idx = spec.get("deepstack_visual_indexes", [])
+            if (spec.get("kind") != "qwen3_vl" or not 0 < self.deepstack == len(idx)
+                    or any(type(i) is not int or i < 0 for i in idx) or sorted(set(idx)) != idx
+                    or "deepstack_visual_indexes" not in tables
+                    or not np.array_equal(tables["deepstack_visual_indexes"], idx)):
+                raise ValueError("vision: inconsistent DeepStack indexes in manifest and tables")
         self._pos, self._inv_freq = tables["pos_embed"].astype(np.float32), tables["inv_freq"]
         self._path = os.path.join(model_dir, spec["file"])
         self._core = core
@@ -266,9 +274,24 @@ class Vision:
 
     def embed(self, rgb: np.ndarray) -> np.ndarray:
         """A prepared image -> its rows, [tokens, hidden] float32."""
-        out = np.asarray(self.engine.infer(self.inputs(rgb))[0])
-        out = out.reshape(self.capacity // (MERGE * MERGE), -1)
-        return np.ascontiguousarray(out[:self.tokens(rgb.shape)], dtype=np.float32)
+        return self.embed_with_deepstack(rgb)[0]
+
+    def embed_with_deepstack(self, rgb: np.ndarray) -> Tuple[np.ndarray, Optional[np.ndarray]]:
+        """A prepared image -> (embeds [tokens, hidden], deepstack [D, tokens, hidden] or None) float32."""
+        outs = self.engine.infer(self.inputs(rgb))
+        n = self.tokens(rgb.shape)
+        cap_tok = self.capacity // (MERGE * MERGE)
+        if len(outs) != 1 + self.deepstack:
+            raise ValueError(f"vision encoder returned {len(outs)} outputs, expected {1 + self.deepstack} "
+                             f"(embeds + {self.deepstack} deepstack)")
+        first = np.asarray(outs[0])
+        if first.size == 0 or first.size % cap_tok or any(np.shape(a) != first.shape for a in outs[1:]):
+            raise ValueError("vision: inconsistent output shapes for DeepStack")
+        embeds = np.ascontiguousarray(first.reshape(cap_tok, -1)[:n], dtype=np.float32)
+        if not self.deepstack:
+            return embeds, None
+        ds = np.stack([np.asarray(outs[1 + k]).reshape(cap_tok, -1)[:n] for k in range(self.deepstack)], axis=0)
+        return embeds, np.ascontiguousarray(ds, dtype=np.float32)
 
     def positions(self, shape, start: int) -> np.ndarray:
         return positions(shape, start)
@@ -636,20 +659,29 @@ def open_vision(model_dir: str, spec: dict, core: Optional[int] = None):
         return Lfm3Vision(model_dir, spec, core)
     if kind == "paddleocr_vl":
         return PaddleOcrVision(model_dir, spec, core)
-    if kind != "qwen3.5":
-        raise ValueError(f"a vision encoder of kind {kind!r}: this version reads qwen3.5, lfm3 and paddleocr_vl")
+    if kind not in ("qwen3.5", "qwen3_vl"):
+        raise ValueError(f"a vision encoder of kind {kind!r}: this version reads qwen3.5, qwen3_vl, lfm3 and "
+                         "paddleocr_vl")
     return Vision(model_dir, spec, core)
 
 
 # ── making the encoder ───────────────────────────────────────────────────────────────
 def tower(vis):  # pragma: no cover (torch)
     """A checkpoint's vision tower (transformers' model.model.visual) as the graph the NPU runs:
-    forward(patches, pos, cos, sin, mask) -> rows, the inputs those of Vision.inputs."""
+    forward(patches, pos, cos, sin, mask) -> rows (or (rows, *deepstack) for Qwen3-VL), the inputs
+    those of Vision.inputs."""
     import torch
 
     def rotate_half(x):
         a, b = x.chunk(2, dim=-1)
         return torch.cat((-b, a), dim=-1)
+
+    ds_idx = list(getattr(vis, "deepstack_visual_indexes", ()) or ())
+    if ds_idx:
+        mergers = getattr(vis, "deepstack_merger_list", None)
+        if mergers is None or len(mergers) != len(ds_idx):
+            raise ValueError("deepstack_visual_indexes does not match deepstack_merger_list")
+    ds_pos = {layer: k for k, layer in enumerate(ds_idx)}
 
     class Tower(torch.nn.Module):
         def __init__(self):
@@ -662,7 +694,8 @@ def tower(vis):  # pragma: no cover (torch)
         def forward(self, x, pos, cos, sin, mask):
             n = x.shape[0]
             h = x @ self.w.T + self.b + pos
-            for blk in self.vis.blocks:
+            ds = []
+            for idx, blk in enumerate(self.vis.blocks):
                 at = blk.attn
                 qkv = at.qkv(blk.norm1(h)).reshape(n, 3, at.num_heads, at.head_dim)
                 q, k, v = qkv[:, 0], qkv[:, 1], qkv[:, 2]
@@ -672,7 +705,10 @@ def tower(vis):  # pragma: no cover (torch)
                 a = torch.softmax((q @ k.transpose(1, 2)) * at.scaling + mask, dim=-1) @ v
                 h = h + at.proj(a.transpose(0, 1).reshape(n, -1))
                 h = h + blk.mlp(blk.norm2(h))
-            return self.vis.merger(h)
+                if idx in ds_pos:
+                    ds.append(self.vis.deepstack_merger_list[ds_pos[idx]](h))
+            out = self.vis.merger(h)
+            return (out, *ds) if ds else out
 
     if not (vis.interpolation_mode == "bilinear" and vis.interpolation_align_corners):
         raise ValueError("the tower's position table is not resampled bilinear with aligned corners")
@@ -688,11 +724,14 @@ def _vision_tower(ckpt: str):  # pragma: no cover (torch)
     import torch
     try:
         from transformers import AutoConfig
-        from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5VisionModel
         cfg = AutoConfig.from_pretrained(ckpt, local_files_only=True)
+        if cfg.model_type == "qwen3_vl":
+            from transformers.models.qwen3_vl.modeling_qwen3_vl import Qwen3VLVisionModel as Tower
+        else:
+            from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5VisionModel as Tower
         if not hasattr(cfg, "vision_config"):
             raise ValueError("the checkpoint has no vision_config")
-        vis = Qwen3_5VisionModel(cfg.vision_config)
+        vis = Tower(cfg.vision_config)
         sd = {}
         for f in sorted(glob.glob(os.path.join(ckpt, "*.safetensors"))):
             from safetensors import safe_open
@@ -711,35 +750,47 @@ def _vision_tower(ckpt: str):  # pragma: no cover (torch)
         vis.interpolation_align_corners = True
         return vis
     except ImportError:
-        from transformers import Qwen3_5ForConditionalGeneration
-        model = Qwen3_5ForConditionalGeneration.from_pretrained(ckpt, dtype=torch.float32).eval()
+        with open(os.path.join(ckpt, "config.json"), encoding="utf-8") as f:
+            arch = json.load(f).get("model_type")
+        if arch == "qwen3_vl":
+            from transformers import Qwen3VLForConditionalGeneration as Model
+        else:
+            from transformers import Qwen3_5ForConditionalGeneration as Model
+        model = Model.from_pretrained(ckpt, dtype=torch.float32, local_files_only=True).eval()
         return model.model.visual
 
 
-def export(ckpt: str, out_dir: str, capacity: int = 576) -> str:  # pragma: no cover (torch)
+def export(ckpt: str, out_dir: str, capacity: int = 576, image: Optional[str] = None) -> str:  # pragma: no cover (torch)
     """The checkpoint's vision tower over `capacity` patches -> out_dir/vision_<capacity>.onnx
-    (inputs: patches, position embedding, rotary cos and sin, attention mask) and the tables
-    Vision.inputs needs -> out_dir/vision_<capacity>.npz."""
+    (inputs: patches, position embedding, rotary cos and sin, attention mask; outputs: embeds, plus
+    deepstack_0..k for Qwen3-VL) and the tables Vision.inputs needs -> out_dir/vision_<capacity>.npz."""
     import torch
 
     vis = _vision_tower(ckpt)
+    ds_idx = list(getattr(vis, "deepstack_visual_indexes", ()) or ())
     os.makedirs(out_dir, exist_ok=True)
     stem = os.path.join(out_dir, f"vision_{capacity}")
     dim, hd = vis.config.hidden_size, vis.config.hidden_size // vis.config.num_heads
     args = (torch.zeros(capacity, 3 * TEMPORAL * PATCH * PATCH), torch.zeros(capacity, dim),
             torch.ones(capacity, 1, hd), torch.zeros(capacity, 1, hd), torch.zeros(1, 1, capacity))
+    out_names = ["embeds"] + [f"deepstack_{k}" for k in range(len(ds_idx))]
     with torch.no_grad():  # (the exporter traces forward only; kept activations only cost memory)
         torch.onnx.export(tower(vis), args, stem + ".onnx", input_names=["patches", "pos", "cos", "sin", "mask"],
-                          output_names=["embeds"], opset_version=17, dynamo=False)
+                          output_names=out_names, opset_version=17, dynamo=False)
     table = vis.pos_embed.weight.detach().float().numpy()
     inv = vis.rotary_pos_emb.inv_freq.detach().float().numpy()
-    np.savez(stem + ".npz", pos_embed=table, inv_freq=inv, patches=np.int64(capacity))
-    # The compiler's sample (--sample), which it sets the fp16 ranges by: random patches, the
-    # tables and the mask of a 4:3 image's grid (padded). Random tables instead cost the
-    # encoder's rows a cosine of 0.993 against float32, where these give 0.9995.
-    h, w = smart_resize(480, 640, FACTOR * FACTOR, capacity * PATCH * PATCH)
-    x = encoder_inputs(np.zeros((h, w, 3), np.uint8), table, inv, capacity)
-    x[0] = np.random.default_rng(0).standard_normal(x[0].shape).astype(np.float32)
+    extra = {"deepstack_visual_indexes": np.asarray(ds_idx, dtype=np.int64)} if ds_idx else {}
+    np.savez(stem + ".npz", pos_embed=table, inv_freq=inv, patches=np.int64(capacity), **extra)
+    # The compiler's sample (--sample), which it sets the fp16 ranges by: a real image when given,
+    # else random patches with the tables and mask of a 4:3 image's grid (padded).
+    if image:
+        rgb = load_image(image)
+        h, w = smart_resize(rgb.shape[0], rgb.shape[1], FACTOR * FACTOR, capacity * PATCH * PATCH)
+        x = encoder_inputs(resize(rgb, h, w), table, inv, capacity)
+    else:
+        h, w = smart_resize(480, 640, FACTOR * FACTOR, capacity * PATCH * PATCH)
+        x = encoder_inputs(np.zeros((h, w, 3), np.uint8), table, inv, capacity)
+        x[0] = np.random.default_rng(0).standard_normal(x[0].shape).astype(np.float32)
     np.savez(stem + "_sample.npz", **{f"in{k}": a for k, a in enumerate(x)})
     return stem + ".onnx"
 
@@ -1070,6 +1121,14 @@ def attach(model_dir: str, rnpu: str, min_pixels: int = 65536, max_pixels: Optio
         raise ValueError(f"no {os.path.basename(tables)} beside the encoder (python -m rcdl.llm.vision export)")
     z = np.load(tables)
     capacity = int(z["patches"])
+    indexes = z.get("deepstack_visual_indexes")
+    qwen3_vl = m.get("arch") == "qwen3_dense" and m.get("tokenizer", {}).get("chat_dialect") == "qwen3-instruct"
+    if qwen3_vl or indexes is not None:
+        if (not qwen3_vl or indexes is None or indexes.ndim != 1 or indexes.dtype.kind != "i"
+                or not 0 < indexes.size <= m["config"].get("layers", 256)
+                or indexes[0] < 0 or np.any(indexes[1:] <= indexes[:-1])):
+            raise ValueError("vision: expected ordered DeepStack indexes for a Qwen3-VL language model")
+        m["version"] = 3
     if lfm3:
         srcs = [f"{base[:-len('_p0')]}_p{k}.rnpu" for k in range(int(z["pieces"]))]
         missing = [os.path.basename(f) for f in srcs if not os.path.isfile(f)]
@@ -1096,6 +1155,11 @@ def attach(model_dir: str, rnpu: str, min_pixels: int = 65536, max_pixels: Optio
                        "min_pixels": lo, "max_pixels": hi,
                        "patch": PATCH, "merge": MERGE, "temporal": TEMPORAL,
                        "image_token": special["<|image_pad|>"], "mean": [0.5] * 3, "std": [0.5] * 3}
+        if "deepstack_visual_indexes" in z and len(z["deepstack_visual_indexes"]):
+            ds_idx = [int(i) for i in z["deepstack_visual_indexes"]]
+            m["vision"]["kind"] = "qwen3_vl"
+            m["vision"]["deepstack"] = len(ds_idx)
+            m["vision"]["deepstack_visual_indexes"] = ds_idx
     from .convert import change_notice, liquid_notice, sha256
     files = m.setdefault("files", {})
     for f in [f for f in files if f.startswith("vision_")]:  # (an encoder attached before)
@@ -1163,6 +1227,7 @@ def main(argv=None):
     e.add_argument("ckpt")
     e.add_argument("out_dir")
     e.add_argument("--patches", type=int, default=576, help="the encoder's patch count (576: 384 x 384)")
+    e.add_argument("--image", default=None, help="optional photo: the compiler sets the fp16 ranges by it")
     x = sub.add_parser("export-lfm3", help="an LFM3-VL tower -> ONNX pieces and their tables (torch)")
     x.add_argument("ckpt")
     x.add_argument("out_dir")
@@ -1183,7 +1248,7 @@ def main(argv=None):
     if args.cmd in ("export", "export-lfm3", "export-pocr") and args.patches % (MERGE * MERGE):
         sys.exit(f"--patches must be a multiple of {MERGE * MERGE}")
     if args.cmd == "export":
-        print(export(args.ckpt, args.out_dir, args.patches))
+        print(export(args.ckpt, args.out_dir, args.patches, args.image))
     elif args.cmd == "export-pocr":
         print(export_pocr(args.ckpt, args.out_dir, args.image, args.patches))
     elif args.cmd == "export-lfm3":

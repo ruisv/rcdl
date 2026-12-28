@@ -2153,7 +2153,7 @@ struct Conv2d::Impl {
     // (size(): the allocation, rounded up to whole pages.)
     if (!weights || weights->size() < size) weights = detail::constAlloc(dev, size, core_mask);
     const bool nib = i4();
-    if (!d.depthwise && !nib) {
+    if (!d.depthwise && (!nib || (kh == 1 && kw == 1 && groups == 32 && ic2_n == 32 && IC == w_c && IC % 32 == 0))) {
       weight_pack::Spec s;
       s.fp16 = d.fp16;
       s.signed_int8 = d.signed_weights;
@@ -2173,7 +2173,8 @@ struct Conv2d::Impl {
       s.wzp_per_oc = d.weight_zero_points.empty() ? nullptr : d.weight_zero_points.data();
       s.wzp_count = d.weight_zero_points.size();
       s.out_capacity = size;
-      const size_t written = weight_pack::packRegular(s, w, weights->as<uint8_t>(), group_offset);
+      const size_t written = nib ? weight_pack::packInt4(s, w, weights->as<uint8_t>(), group_offset)
+                                 : weight_pack::packRegular(s, w, weights->as<uint8_t>(), group_offset);
       if (written > size) fail("weight packing overran its buffer");
       weights->syncToDevice();
       return;
@@ -2219,7 +2220,8 @@ struct Conv2d::Impl {
                                                 : ic < w_c;
                   if (keep) put(int(wzp(d.depthwise ? ic : oc)) - 0x80, 0);
                 } else {
-                  const size_t idx = ((size_t(oc) * kh + y) * kw + x) * IC + ic;
+                  const size_t stride = d.weight_row_stride ? d.weight_row_stride : size_t(kh) * kw * IC;
+                  const size_t idx = size_t(oc) * stride + (size_t(y) * kw + x) * IC + ic;
                   if (d.fp16) put(0, w16[idx]);
                   else put(d.signed_weights ? int(int8_t(w[idx])) : int(w[idx]) - 0x80, 0);
                 }
@@ -2256,15 +2258,18 @@ struct Conv2d::Impl {
       rq.truncate = t;
       return;
     }
-    // When izp == 128, bias == nullptr and float_output is enabled, corrected_bias
+    // When izp == 128, bias == nullptr and float_output or int4 is enabled, corrected_bias
     // is identically 0; skip the weight scan whenever the worst-case bound proves
     // the 32-bit accumulator cannot overflow.
-    if (izp == 0x80 && !bias && f32out()) {
+    if (izp == 0x80 && !bias && (f32out() || i4())) {
       const uint64_t taps = uint64_t(kh) * uint64_t(kw) * (d.depthwise ? 1ULL : uint64_t(IC));
-      const uint64_t max_w = (d.weight_zero_points.empty() && d.weight.zero_point == 0x80) ? 128ULL : 255ULL;
-      const uint64_t factor = max_w * 255ULL * (pcMul() ? 2ULL : 1ULL);
+      const uint64_t max_w = i4() ? 8ULL
+                                  : ((d.weight_zero_points.empty() && d.weight.zero_point == 0x80) ? 128ULL : 255ULL);
+      const uint64_t max_x = i4() ? 8ULL : 255ULL;
+      const uint64_t factor = max_w * max_x * (pcMul() ? 2ULL : 1ULL);
       if (taps <= 0x7fffffffULL / factor) {
         corrected_bias.assign(OC, 0);
+        bias_worst_ = int64_t(taps * max_w * max_x);
         rq.truncate = 0;
         return;
       }
@@ -3245,11 +3250,11 @@ Conv2d::Conv2d(const Device& dev, const Conv2dDesc& desc, const uint8_t* weights
       fail("row / column factors: one per output row / column");
   }
   if (d.signed_weights &&
-      (d.fp16 || d.int4 || d.weight.zero_point != 0x80 || !d.weight_zero_points.empty() || d.deconv ||
+      (d.fp16 || d.weight.zero_point != 0x80 || !d.weight_zero_points.empty() || d.deconv ||
        d.in_c == 1 || d.pixels.enabled || d.packed_input))
-    fail("signed_weights: an int8 convolution with zero point 128, no per-channel zero points, deconv or pixel input");
+    fail("signed_weights: an int8/int4 convolution with zero point 128, no per-channel zero points, deconv or pixel input");
   if (d.weight_row_stride &&
-      (d.depthwise || d.int4 || d.deconv || d.kernel_h != 1 || d.kernel_w != 1 || d.pixels.enabled ||
+      (d.depthwise || d.deconv || d.kernel_h != 1 || d.kernel_w != 1 || d.pixels.enabled ||
        d.packed_input || d.in_c == 1 || d.weight_row_stride < size_t(d.in_c)))
     fail("weight_row_stride: a 1x1 non-depthwise convolution with stride >= in_c");
   if (d.int4 && (d.fp16 || d.float_output || d.kernel_h != 1 || d.kernel_w != 1 || d.stride != 1 || d.strideH() != 1 ||

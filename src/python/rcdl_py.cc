@@ -5992,41 +5992,61 @@ NB_MODULE(rcdl_py, m) {
       .def(
           "feed_embeddings",
           [](rcdl::llm::Model& x, nb::ndarray<const float, nb::ndim<2>, nb::c_contig, nb::device::cpu> rows,
-             nb::ndarray<const int32_t, nb::ndim<2>, nb::c_contig, nb::device::cpu> pos3, int32_t placeholder) {
-            if (rows.shape(1) != static_cast<size_t>(x.info().hidden) || pos3.shape(0) != rows.shape(0) ||
-                pos3.shape(1) != 3)
+             nb::ndarray<const int32_t, nb::ndim<2>, nb::c_contig, nb::device::cpu> pos3, int32_t placeholder,
+             std::optional<nb::ndarray<const float, nb::ndim<3>, nb::c_contig, nb::device::cpu>> deepstack) {
+            const size_t n = rows.shape(0), H = static_cast<size_t>(x.info().hidden);
+            if (rows.shape(1) != H || pos3.shape(0) != n || pos3.shape(1) != 3)
               throw std::invalid_argument("feed_embeddings: rows [n, hidden] float32 and pos3 [n, 3] int32");
+            const float* ds_ptr = nullptr;
+            int ds_num = 0;
+            if (deepstack && deepstack->shape(0) > 0) {
+              if (deepstack->shape(1) != n || deepstack->shape(2) != H)
+                throw std::invalid_argument("feed_embeddings: deepstack [layers, n, hidden] float32");
+              ds_ptr = deepstack->data();
+              ds_num = static_cast<int>(deepstack->shape(0));
+            }
             const float* l;
             {
               nb::gil_scoped_release nogil;
-              l = x.feedEmbeddings(rows.data(), pos3.data(), static_cast<int>(rows.shape(0)), placeholder);
+              l = x.feedEmbeddingsDeepStack(rows.data(), pos3.data(), static_cast<int>(n), placeholder, ds_ptr, ds_num);
             }
             return ownedArray<float>(l, {static_cast<size_t>(x.info().vocab)});
           },
-          "rows"_a, "pos3"_a, "placeholder"_a,
+          "rows"_a, "pos3"_a, "placeholder"_a, "deepstack"_a = nb::none(),
           "Appends positions given as input rows (an image's, [n, hidden] float32) at rotary positions pos3 "
-          "([n, 3] int32) -> the logits after the last.")
+          "([n, 3] int32), optionally with DeepStack features ([layers, n, hidden] float32) -> the logits after "
+          "the last.")
       .def(
           "feed_mixed",
           [](rcdl::llm::Model& x, nb::ndarray<const int32_t, nb::ndim<1>, nb::c_contig, nb::device::cpu> ids,
              nb::ndarray<const float, nb::ndim<2>, nb::c_contig, nb::device::cpu> rows,
-             nb::ndarray<const int32_t, nb::ndim<2>, nb::c_contig, nb::device::cpu> pos3, int32_t placeholder) {
+             nb::ndarray<const int32_t, nb::ndim<2>, nb::c_contig, nb::device::cpu> pos3, int32_t placeholder,
+             std::optional<nb::ndarray<const float, nb::ndim<3>, nb::c_contig, nb::device::cpu>> deepstack) {
             const int n = static_cast<int>(ids.shape(0));
+            const size_t H = static_cast<size_t>(x.info().hidden);
             size_t given = 0;
             for (int i = 0; i < n; ++i) given += ids.data()[i] < 0;
-            if (rows.shape(0) != given || rows.shape(1) != static_cast<size_t>(x.info().hidden) ||
-                pos3.shape(0) != size_t(n) || pos3.shape(1) != 3)
+            if (rows.shape(0) != given || rows.shape(1) != H || pos3.shape(0) != size_t(n) || pos3.shape(1) != 3)
               throw std::invalid_argument("feed_mixed: rows [one per negative id, hidden] float32, pos3 [n, 3] int32");
+            const float* ds_ptr = nullptr;
+            int ds_num = 0;
+            if (deepstack && deepstack->shape(0) > 0) {
+              if (deepstack->shape(1) != given || deepstack->shape(2) != H)
+                throw std::invalid_argument("feed_mixed: deepstack [layers, one per negative id, hidden] float32");
+              ds_ptr = deepstack->data();
+              ds_num = static_cast<int>(deepstack->shape(0));
+            }
             const float* l;
             {
               nb::gil_scoped_release nogil;
-              l = x.feedMixed(ids.data(), n, rows.data(), pos3.data(), placeholder);
+              l = x.feedMixedDeepStack(ids.data(), n, rows.data(), pos3.data(), placeholder, ds_ptr, ds_num);
             }
             return ownedArray<float>(l, {static_cast<size_t>(x.info().vocab)});
           },
-          "ids"_a, "rows"_a, "pos3"_a, "placeholder"_a,
+          "ids"_a, "rows"_a, "pos3"_a, "placeholder"_a, "deepstack"_a = nb::none(),
           "Tokens and given rows (an image's: a negative id each, in order) in one prompt, at rotary positions pos3 "
-          "([n, 3] int32) -> the logits after the last.")
+          "([n, 3] int32), optionally with DeepStack features ([layers, one per negative id, hidden] float32) -> "
+          "the logits after the last.")
       .def_prop_ro("rope_position", &rcdl::llm::Model::ropePosition)
       .def(
           "encode",

@@ -180,7 +180,7 @@ struct Conv2dDesc {
   bool int4 = false;
   /// int8: `weights` already holds signed int8 values (uint8 - 128, zero
   /// point 128) as raw bytes, so packing reads them directly without
-  /// subtracting 128. Requires !fp16, !int4, weight.zero_point == 128 and
+  /// subtracting 128. Requires !fp16, weight.zero_point == 128 and
   /// empty weight_zero_points.
   bool signed_weights = false;
   /// Row stride in elements between consecutive output channels in `weights`

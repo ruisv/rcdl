@@ -690,27 +690,58 @@ inline void zeroNpu8Tail(int8_t* dst, float* xs, int rows, int M, int K) {
 /// that each splits into two int4 halves, x = 16 hi + lo, both in -8..7), in
 /// the NPU's int4 layout of 2M rows, [K/32][2M][32] nibbles (row 2t the high
 /// half, 2t+1 the low one); also the plain int8 layout when q8 is given (an
-/// int8 layer reading the same input). The scales to xs.
-void toNpu4(const float* x, int ld, int rows, int M, int K, uint8_t* dst, int8_t* q8, float* xs) {
+/// int8 layer reading the same input). The scales to xs. Rows t0..t1 (all: t1 < 0).
+void toNpu4(const float* x, int ld, int rows, int M, int K, uint8_t* dst, int8_t* q8, float* xs, int t0 = 0,
+            int t1 = -1) {
+  if (t1 < 0) t1 = M;
   const int W = 2 * M;
-  std::memset(dst, 0, size_t(K) * W / 2);
-  if (q8) std::memset(q8, 0, size_t(K) * M);
-  for (int t = 0; t < rows; ++t) {
+  const float32x4_t lim = vdupq_n_f32(119.f), nlim = vdupq_n_f32(-119.f);
+  const int8x16_t eight = vdupq_n_s8(8);
+  const uint8x16_t mask0f = vdupq_n_u8(0x0f);
+  for (int t = t0; t < t1; ++t) {
+    if (t >= rows) {
+      for (int g = 0; g < K / 32; ++g) std::memset(dst + (size_t(g) * W + 2 * size_t(t)) * 16, 0, 32);
+      if (q8)
+        for (int g = 0; g < K / 16; ++g) std::memset(q8 + (size_t(g) * M + size_t(t)) * 16, 0, 16);
+      xs[t] = 0.f;
+      continue;
+    }
     const float* s = x + size_t(t) * ld;
-    float m = 0.f;
-    for (int c = 0; c < K; ++c) m = std::max(m, std::fabs(s[c]));
+    float32x4_t m4 = vdupq_n_f32(0.f);
+    for (int c = 0; c < K; c += 4) m4 = vmaxq_f32(m4, vabsq_f32(vld1q_f32(s + c)));
+    const float m = vmaxvq_f32(m4);
     const float sc = m > 0.f ? m / 119.f : 1.f, inv = 1.f / sc;
     xs[t] = sc;
-    for (int c = 0; c < K; ++c) {
-      const int q = int(std::clamp(std::nearbyint(s[c] * inv), -119.f, 119.f));
-      const int hi = (q + 8) >> 4, lo = q - 16 * hi;  // (arithmetic shift: floor)
-      const size_t a = (size_t(c / 32) * W + 2 * t) * 32 + c % 32, b = a + 32;
-      dst[a / 2] |= uint8_t((hi & 0xf) << (a & 1 ? 4 : 0));
-      dst[b / 2] |= uint8_t((lo & 0xf) << (b & 1 ? 4 : 0));
-      if (q8) q8[(size_t(c / 16) * M + t) * 16 + c % 16] = int8_t(q);
+    const float32x4_t iv = vdupq_n_f32(inv);
+    auto quant16 = [&](const float* sg) {
+      int32x4_t q[4];
+      for (int u = 0; u < 4; ++u)
+        q[u] = vcvtnq_s32_f32(vminq_f32(vmaxq_f32(vmulq_f32(vld1q_f32(sg + 4 * u), iv), nlim), lim));
+      const int16x8_t h0 = vcombine_s16(vmovn_s32(q[0]), vmovn_s32(q[1]));
+      const int16x8_t h1 = vcombine_s16(vmovn_s32(q[2]), vmovn_s32(q[3]));
+      return vcombine_s8(vmovn_s16(h0), vmovn_s16(h1));
+    };
+    auto pack32 = [&](int8x16_t a, int8x16_t b) {
+      const uint8x16_t ua = vandq_u8(vreinterpretq_u8_s8(a), mask0f);
+      const uint8x16_t ub = vandq_u8(vreinterpretq_u8_s8(b), mask0f);
+      return vorrq_u8(vuzp1q_u8(ua, ub), vshlq_n_u8(vuzp2q_u8(ua, ub), 4));
+    };
+    for (int g = 0; g < K / 32; ++g) {
+      const float* sg = s + g * 32;
+      const int8x16_t qa = quant16(sg), qb = quant16(sg + 16);
+      const int8x16_t ha = vshrq_n_s8(vaddq_s8(qa, eight), 4);
+      const int8x16_t hb = vshrq_n_s8(vaddq_s8(qb, eight), 4);
+      const int8x16_t la = vsubq_s8(qa, vshlq_n_s8(ha, 4));
+      const int8x16_t lb = vsubq_s8(qb, vshlq_n_s8(hb, 4));
+      uint8_t* out = dst + (size_t(g) * W + 2 * size_t(t)) * 16;
+      vst1q_u8(out, pack32(ha, hb));
+      vst1q_u8(out + 16, pack32(la, lb));
+      if (q8) {
+        vst1q_s8(q8 + (size_t(2 * g) * M + size_t(t)) * 16, qa);
+        vst1q_s8(q8 + (size_t(2 * g + 1) * M + size_t(t)) * 16, qb);
+      }
     }
   }
-  for (int t = rows; t < M; ++t) xs[t] = 0.f;
 }
 
 /// Unpack [nb][N/4][M][4] float32 accumulators into [rows][ld] (or add into y when Add=true).
@@ -1380,6 +1411,7 @@ struct Model::Impl {
   /// int16 sums cannot overflow: per row, sum |w| times 8 (the largest half)
   /// within 32767.
   Lin linear4(const std::string& name, int K, int N) {
+    if (K <= 0 || K % 32 != 0) fail(name + ": int4 input width must be a positive multiple of 32");
     const Tensor& t = wf->get(name, "I8", {N, K});
     Lin L;
     L.K = K;
@@ -1387,32 +1419,81 @@ struct Model::Impl {
     L.w4 = true;
     L.ws = f32(name + ".scale", {N});
     const int8_t* q = t.as<int8_t>();
-    for (L.nb = 1;; ++L.nb) {
+    auto absSum = [](const int8_t* p, int len) {
+      int k = 0;
+      uint32_t total = 0;
+      // Each |q| <= 8, so 16-bit lane sums stay well below 65535 for up to 65536 elements.
+      while (k < len) {
+        const int end = std::min(len, k + 4096);
+        uint16x8_t acc = vdupq_n_u16(0);
+        for (; k + 16 <= end; k += 16) acc = vpadalq_u8(acc, vreinterpretq_u8_s8(vabsq_s8(vld1q_s8(p + k))));
+        total += vaddlvq_u16(acc);
+        for (; k < end; ++k) total += uint32_t(std::abs(int(p[k])));
+      }
+      return int(total);
+    };
+    const unsigned hw = std::thread::hardware_concurrency();
+    const int nthreads = (size_t(N) * size_t(K) >= size_t(1 << 20) && hw > 1) ? int(std::min(hw, 8u)) : 1;
+    // Finish the still unassigned ranges locally if the OS cannot start another thread.
+    const auto parallel = [nthreads](auto& task) {
+      std::vector<std::thread> workers;
+      workers.reserve(size_t(nthreads - 1));
+      int next = 1;
+      try {
+        for (; next < nthreads; ++next) workers.emplace_back(task, next);
+      } catch (...) {
+        for (auto& worker : workers) worker.join();
+        for (; next < nthreads; ++next) task(next);
+        task(0);
+        return;
+      }
+      task(0);
+      for (auto& worker : workers) worker.join();
+    };
+    // Lower bound on nb from the worst full-row |w| sum (avoids scanning nb = 1, 2, ...).
+    int max_row = 0;
+    {
+      std::vector<int> partial(size_t(nthreads), 0);
+      auto scan = [&](int tid) {
+        const int r0 = N * tid / nthreads, r1 = N * (tid + 1) / nthreads;
+        int mx = 0;
+        for (int n = r0; n < r1; ++n) mx = std::max(mx, absSum(q + size_t(n) * K, K));
+        partial[size_t(tid)] = mx;
+      };
+      parallel(scan);
+      for (int v : partial) max_row = std::max(max_row, v);
+    }
+    for (L.nb = std::max(1, (max_row * 8 + 32766) / 32767);; ++L.nb) {
       L.kb = (K / 32 + L.nb - 1) / L.nb * 32;
-      bool ok = true;
-      for (int n = 0; n < N && ok; ++n)
-        for (int k0 = 0; k0 < K && ok; k0 += L.kb) {
-          int sum = 0;
-          for (int k = k0; k < std::min(K, k0 + L.kb); ++k) sum += std::abs(int(q[size_t(n) * K + k]));
-          ok = sum * 8 <= 32767;
+      if (L.nb == 1 && max_row * 8 <= 32767) break;
+      std::atomic<bool> ok{true};
+      auto check = [&](int tid) {
+        const int r0 = N * tid / nthreads, r1 = N * (tid + 1) / nthreads;
+        for (int n = r0; n < r1 && ok.load(std::memory_order_relaxed); ++n) {
+          const int8_t* row = q + size_t(n) * K;
+          for (int k0 = 0; k0 < K; k0 += L.kb) {
+            if (absSum(row + k0, std::min(K - k0, L.kb)) * 8 > 32767) {
+              ok.store(false, std::memory_order_relaxed);
+              return;
+            }
+          }
         }
-      if (ok) break;
+      };
+      parallel(check);
+      if (ok.load()) break;
       if (L.kb <= 32) fail(name + ": int4 weights too large for an int16 sum");
     }
     L.nb = (K + L.kb - 1) / L.kb;
     for (int b = 0; b < L.nb; ++b) {
       const int k0 = b * L.kb, kn = std::min(L.kb, K - k0);
-      std::vector<uint8_t> w(size_t(N) * kn);
-      for (int n = 0; n < N; ++n)
-        for (int k = 0; k < kn; ++k) w[size_t(n) * kn + k] = uint8_t(int(q[size_t(n) * K + k0 + k]) + 128);
+      const uint8_t* slice = t.data + size_t(k0);
       for (int k = 0; k < kPasses; ++k) {
         if (!pass[k].used) continue;
-        Conv2dDesc d = linearDesc(kn, N, 2 * pass[k].M, true);
+        Conv2dDesc d = linearDesc(kn, N, 2 * pass[k].M, true, size_t(K));
         d.float_output = false;
         d.int4 = true;
-        d.signed_weights = false;
-        L.blk[k].push_back(k == kOne ? std::make_shared<Conv2d>(*bdev, d, w.data(), nullptr, ncore)
-                                     : std::make_shared<Conv2d>(*bdev, d, w.data(), nullptr, ncore,
+        L.blk[k].push_back(k == kOne ? std::make_shared<Conv2d>(*bdev, d, slice, nullptr, ncore)
+                                     : std::make_shared<Conv2d>(*bdev, d, slice, nullptr, ncore,
                                                                 *L.blk[kOne][size_t(b)]));
       }
     }
@@ -1539,8 +1620,8 @@ struct Model::Impl {
     // 2: the same format with looped layers or another MLP activation in it ("loops", "mlp_act"),
     // which an engine that reads 1 only would leave out without a word.
     const int version = m.at("version").integer();
-    if (version != 1 && version != 2)
-      fail("model format version " + std::to_string(version) + " (this build reads 1 and 2): convert the model again");
+    if (version != 1 && version != 2 && version != 3)
+      fail("model format version " + std::to_string(version) + " (this build reads versions 1 to 3): convert the model again");
     info.arch = m.at("arch").string();
     info.precision = m.at("precision").string();
     if (info.arch != "qwen35_hybrid" && info.arch != "qwen3_dense" && info.arch != "lfm3_hybrid")
@@ -2996,29 +3077,91 @@ struct Model::Impl {
   // feedMixed: per position from emb_from_base, whether its row is the one given (else its token's embedding)
   const uint8_t* emb_from = nullptr;
   int emb_from_base = 0;
+  // DeepStack (Qwen3-VL): optional [ds_num][ds_rows][H] floats in the checkpoint's basis, added to
+  // the residual stream after layers 0 .. ds_num - 1 at visual positions. ds_map maps prompt
+  // positions relative to ds_base to rows of ds_data (-1: text); null means direct index (all visual).
+  const float* ds_data = nullptr;
+  const int32_t* ds_map = nullptr;
+  int ds_num = 0, ds_rows = 0, ds_base = 0;
+  float* ds_rot = nullptr;
+
+  struct DeepStackGuard {
+    Impl& m;
+    DeepStackGuard(Impl& m, const float* data, const int32_t* map, int num, int rows, int base, float* rot) : m(m) {
+      m.ds_data = data;
+      m.ds_map = map;
+      m.ds_num = num;
+      m.ds_rows = rows;
+      m.ds_base = base;
+      m.ds_rot = rot;
+    }
+    ~DeepStackGuard() {
+      m.ds_data = nullptr;
+      m.ds_map = nullptr;
+      m.ds_num = m.ds_rows = m.ds_base = 0;
+      m.ds_rot = nullptr;
+    }
+  };
+
+  void validateDeepStack(const float* deepstack, int num_deepstack) const {
+    if (num_deepstack < 0) fail("deepstack: negative layer count");
+    if (!num_deepstack) return;
+    if (!deepstack) fail("deepstack: null pointer with non-zero layer count");
+    if (num_deepstack > NL) fail("deepstack: more layers than the model has");
+    if (!opt.front.empty()) fail("deepstack: every layer on this board");
+  }
+
+  /// Adds layer l's DeepStack visual features to visual positions in hr (called under lane_cpu).
+  void addDeepStack(int l, int pos0, int rows, float* hr) const {
+    const float* layer_ds = ds_data + size_t(l) * size_t(ds_rows) * size_t(H);
+    for (int t = 0; t < rows; ++t) {
+      const int idx = pos0 + t - ds_base;
+      const int slot = ds_map ? ds_map[idx] : idx;
+      if (slot < 0) continue;
+      const float* src = layer_ds + size_t(slot) * size_t(H);
+      float* dst = hr + size_t(t) * size_t(H);
+      if (rotated) {
+        std::copy(src, src + H, ds_rot);
+        rotateResidual(ds_rot);
+        for (int c = 0; c < H; ++c) dst[c] += ds_rot[c];
+      } else {
+        for (int c = 0; c < H; ++c) dst[c] += src[c];
+      }
+    }
+  }
 
   /// Model::feedMixed: one prompt of tokens and given rows (an image's), in blocks as feed() takes a
   /// prompt, each row as feeding it alone gives.
-  void feedMixed(const int32_t* ids, int n, const float* rows, const int32_t* pos3, int32_t placeholder) {
+  void feedMixed(const int32_t* ids, int n, const float* rows, const int32_t* pos3, int32_t placeholder,
+                 const float* deepstack = nullptr, int num_deepstack = 0) {
     if (n <= 0) fail("feedMixed: no positions");
     if (!opt.front.empty()) fail("feedMixed: every layer on this board (feedEmbeddings across two)");
     if (rotated && !s0) fail("feedMixed: the model's residual rotation signs are missing (convert it again)");
+    validateDeepStack(deepstack, num_deepstack);
     std::vector<int32_t> tok(static_cast<size_t>(n));
     std::vector<float> emb(size_t(n) * H, 0.f);
     std::vector<uint8_t> from(size_t(n), 0);
-    int top = 0;
-    for (int i = 0, e = 0; i < n; ++i) {
+    std::vector<int32_t> map;
+    if (num_deepstack > 0) map.assign(static_cast<size_t>(n), -1);
+    int top = 0, given = 0;
+    for (int i = 0; i < n; ++i) {
       tok[size_t(i)] = ids[i] < 0 ? placeholder : ids[i];  // (the draft layer's view of an image row)
       if (ids[i] < 0) {
-        std::copy(rows + size_t(e) * H, rows + size_t(e + 1) * H, emb.begin() + long(i) * H);
+        std::copy(rows + size_t(given) * H, rows + size_t(given + 1) * H, emb.begin() + long(i) * H);
         from[size_t(i)] = 1;
-        ++e;
+        if (num_deepstack > 0) map[size_t(i)] = given;
+        ++given;
       }
     }
     for (int i = 0; i < 3 * n; ++i) top = std::max(top, pos3[i]);
+    std::vector<float> rot_buf;
+    if (num_deepstack > 0 && given > 0 && rotated) rot_buf.resize(size_t(H));
     emb_from = from.data();
     emb_from_base = pos;
     try {
+      DeepStackGuard ds(*this, num_deepstack > 0 && given > 0 ? deepstack : nullptr, map.empty() ? nullptr : map.data(),
+                        num_deepstack > 0 && given > 0 ? num_deepstack : 0, given, pos,
+                        rot_buf.empty() ? nullptr : rot_buf.data());
       feed(tok.data(), n, nullptr, emb.data(), pos3);
     } catch (...) {
       emb_from = nullptr;
@@ -3538,7 +3681,9 @@ struct Model::Impl {
       return;
     }
     const auto t0 = Clock::now();
-    toNpu4(src, ld, rows, P.M, K, b4->as<uint8_t>(), also8 ? b8.as<int8_t>() : nullptr, P.xs.data());
+    forRows(P.M, [&](int r0, int r1, int) {
+      toNpu4(src, ld, rows, P.M, K, b4->as<uint8_t>(), also8 ? b8.as<int8_t>() : nullptr, P.xs.data(), r0, r1);
+    });
     b4->syncToDevice(0, size_t(K) * P.M);
     if (also8) b8.syncToDevice(0, size_t(K) * P.M);
     tm.io_ms += msSince(t0);
@@ -3566,23 +3711,25 @@ struct Model::Impl {
     Buffer& o = *P.out16;
     o.syncFromDevice(0, size_t(L.nb) * N * W * 2);
     const int16_t* base = o.as<const int16_t>();
-    for (int t = 0; t < rows; ++t) {
-      float* y = dst + size_t(t) * ld;
-      const float sx = P.xs[size_t(t)];
-      const float32x4_t sv = vdupq_n_f32(sx);
-      for (size_t g = 0; g < N / 8; ++g) {  // 8 channels: 16 hi + lo over the blocks, as int32
-        const size_t i = (g * W + 2 * size_t(t)) * 8;
-        int32x4_t a0 = vdupq_n_s32(0), a1 = a0;
-        for (int bl = 0; bl < L.nb; ++bl) {
-          const int16_t* ob = base + size_t(bl) * N * W + i;
-          const int16x8_t hi = vld1q_s16(ob), lo = vld1q_s16(ob + 8);
-          a0 = vmlal_n_s16(vaddw_s16(a0, vget_low_s16(lo)), vget_low_s16(hi), 16);
-          a1 = vmlal_n_s16(vaddw_s16(a1, vget_high_s16(lo)), vget_high_s16(hi), 16);
+    forRows(rows, [&](int r0, int r1, int) {
+      for (int t = r0; t < r1; ++t) {
+        float* y = dst + size_t(t) * ld;
+        const float sx = P.xs[size_t(t)];
+        const float32x4_t sv = vdupq_n_f32(sx);
+        for (size_t g = 0; g < N / 8; ++g) {  // 8 channels: 16 hi + lo over the blocks, as int32
+          const size_t i = (g * W + 2 * size_t(t)) * 8;
+          int32x4_t a0 = vdupq_n_s32(0), a1 = a0;
+          for (int bl = 0; bl < L.nb; ++bl) {
+            const int16_t* ob = base + size_t(bl) * N * W + i;
+            const int16x8_t hi = vld1q_s16(ob), lo = vld1q_s16(ob + 8);
+            a0 = vmlal_n_s16(vaddw_s16(a0, vget_low_s16(lo)), vget_low_s16(hi), 16);
+            a1 = vmlal_n_s16(vaddw_s16(a1, vget_high_s16(lo)), vget_high_s16(hi), 16);
+          }
+          vst1q_f32(y + g * 8, vmulq_f32(vmulq_f32(vcvtq_f32_s32(a0), sv), vld1q_f32(L.ws + g * 8)));
+          vst1q_f32(y + g * 8 + 4, vmulq_f32(vmulq_f32(vcvtq_f32_s32(a1), sv), vld1q_f32(L.ws + g * 8 + 4)));
         }
-        vst1q_f32(y + g * 8, vmulq_f32(vmulq_f32(vcvtq_f32_s32(a0), sv), vld1q_f32(L.ws + g * 8)));
-        vst1q_f32(y + g * 8 + 4, vmulq_f32(vmulq_f32(vcvtq_f32_s32(a1), sv), vld1q_f32(L.ws + g * 8 + 4)));
       }
-    }
+    });
     tm.io_ms += msSince(t0);
     if (ab) get(P, *P.ab, rows, ab->N, ab->ws, dst + N, ld);
   }
@@ -3864,6 +4011,46 @@ struct Model::Impl {
       }
       P.mid->syncToDevice(0, size_t(P.M) * I * ieb());
       tm.io_ms += msSince(c1);
+    } else if (L.gate_up.w4 && L.down.w4 && !gelu) {
+      // w4 fused row path: unpack gate_up's int16 block sums, SwiGLU, rotateDown and pack down's
+      // int4 input row by row in L1/L2 cache, avoiding DRAM round trips through gu and mid.
+      const auto c1 = Clock::now();
+      const size_t W = 2 * size_t(P.M), N = size_t(L.gate_up.N), ng = size_t(I) / 8;
+      const int nb = L.gate_up.nb;
+      P.out16->syncFromDevice(0, size_t(nb) * N * W * 2);
+      const int16_t* base = P.out16->as<const int16_t>();
+      forRows(P.M, [&](int t0, int t1, int w) {
+        for (int t = t0; t < t1; ++t) {
+          if (t < rows) {
+            float* o = &mid[size_t(t) * I];
+            const float32x4_t sv = vdupq_n_f32(P.xs[size_t(t)]);
+            for (size_t g = 0; g < ng; ++g) {
+              const size_t ig = (g * W + 2 * size_t(t)) * 8;
+              const size_t iu = ((g + ng) * W + 2 * size_t(t)) * 8;
+              int32x4_t g0 = vdupq_n_s32(0), g1 = g0, u0 = g0, u1 = g0;
+              for (int bl = 0; bl < nb; ++bl) {
+                const int16_t* ob = base + size_t(bl) * N * W;
+                const int16x8_t gh = vld1q_s16(ob + ig), gl = vld1q_s16(ob + ig + 8);
+                g0 = vmlal_n_s16(vaddw_s16(g0, vget_low_s16(gl)), vget_low_s16(gh), 16);
+                g1 = vmlal_n_s16(vaddw_s16(g1, vget_high_s16(gl)), vget_high_s16(gh), 16);
+                const int16x8_t uh = vld1q_s16(ob + iu), ul = vld1q_s16(ob + iu + 8);
+                u0 = vmlal_n_s16(vaddw_s16(u0, vget_low_s16(ul)), vget_low_s16(uh), 16);
+                u1 = vmlal_n_s16(vaddw_s16(u1, vget_high_s16(ul)), vget_high_s16(uh), 16);
+              }
+              const float32x4_t gv0 = vmulq_f32(vmulq_f32(vcvtq_f32_s32(g0), sv), vld1q_f32(L.gate_up.ws + g * 8));
+              const float32x4_t gv1 = vmulq_f32(vmulq_f32(vcvtq_f32_s32(g1), sv), vld1q_f32(L.gate_up.ws + g * 8 + 4));
+              const float32x4_t uv0 = vmulq_f32(vmulq_f32(vcvtq_f32_s32(u0), sv), vld1q_f32(L.gate_up.ws + I + g * 8));
+              const float32x4_t uv1 = vmulq_f32(vmulq_f32(vcvtq_f32_s32(u1), sv), vld1q_f32(L.gate_up.ws + I + g * 8 + 4));
+              vst1q_f32(o + g * 8, vmulq_f32(vsiluq(gv0), uv0));
+              vst1q_f32(o + g * 8 + 4, vmulq_f32(vsiluq(gv1), uv1));
+            }
+            if (rotated) rotateDown(o, tmp_down.data() + size_t(w) * I);
+          }
+          toNpu4(mid.data(), I, rows, P.M, I, P.mid4->as<uint8_t>(), nullptr, P.xs.data(), t, t + 1);
+        }
+      });
+      P.mid4->syncToDevice(0, size_t(I) * P.M);
+      tm.io_ms += msSince(c1);
     } else {
       getOut(P, L.gate_up, *P.gu, rows, gu.data(), 2 * I, nullptr);
       forRows(rows, [&](int t0, int t1, int w) {
@@ -4077,6 +4264,7 @@ struct Model::Impl {
     for (int l = L0; l < L1; ++l) {
       if (isLoopBoundary(l)) loopNormRows(h.data(), rows);
       layerForward(layers[size_t(l - L0)], k, rows, pos, h.data(), spec);
+      if (ds_data && l < ds_num) addDeepStack(l, pos, rows, h.data());
       if (capture) cap[size_t(l)].insert(cap[size_t(l)].end(), h.begin(), h.begin() + size_t(rows) * H);
     }
     if (capture) cap_tokens += rows;
@@ -4150,6 +4338,7 @@ struct Model::Impl {
             if (err) break;
             if (l < L1) {
               layerForward(layers[size_t(l - L0)], k, rows, pos0, hr, false);
+              if (ds_data && l < ds_num) addDeepStack(l, pos0, rows, hr);
             } else if (out) {
               std::vector<char> msg(4 + size_t(rows) * H * 4, 0);  // status 0, the rows
               std::memcpy(msg.data() + 4, hr, size_t(rows) * H * 4);
@@ -4972,12 +5161,22 @@ TokenLogprobs logprobs(const float* l, int n, int id, int top_n) {
 }
 
 const float* Model::feedEmbeddings(const float* rows, const int32_t* pos3, int n, int32_t placeholder) {
+  return feedEmbeddingsDeepStack(rows, pos3, n, placeholder, nullptr, 0);
+}
+
+const float* Model::feedEmbeddingsDeepStack(const float* rows, const int32_t* pos3, int n, int32_t placeholder,
+                                   const float* deepstack, int num_deepstack) {
   Impl& m = *p_;
   if (n <= 0) fail("feedEmbeddings: no rows");
   if (m.rotated && !m.s0) fail("feedEmbeddings: the model's residual rotation signs are missing (convert it again)");
+  m.validateDeepStack(deepstack, num_deepstack);
   int top = 0;
   for (int i = 0; i < 3 * n; ++i) top = std::max(top, pos3[i]);
   const std::vector<int32_t> ids(size_t(n), placeholder);  // (the draft layer's view of these positions)
+  std::vector<float> rot_buf;
+  if (num_deepstack > 0 && m.rotated) rot_buf.resize(size_t(m.H));
+  Impl::DeepStackGuard ds(m, num_deepstack > 0 ? deepstack : nullptr, nullptr, num_deepstack, n, m.pos,
+                          rot_buf.empty() ? nullptr : rot_buf.data());
   m.feed(ids.data(), n, nullptr, rows, pos3);
   m.rope_delta = top + 1 - m.pos;  // text continues after the largest position
   return m.logits.data();
@@ -4997,7 +5196,12 @@ void Model::tokenLogits(const float* hidden, int n, const int32_t* tokens, int n
 }
 const std::vector<float>& Model::lastHidden() const { return p_->last_h; }
 const float* Model::feedMixed(const int32_t* ids, int n, const float* rows, const int32_t* pos3, int32_t placeholder) {
-  p_->feedMixed(ids, n, rows, pos3, placeholder);
+  return feedMixedDeepStack(ids, n, rows, pos3, placeholder, nullptr, 0);
+}
+
+const float* Model::feedMixedDeepStack(const int32_t* ids, int n, const float* rows, const int32_t* pos3, int32_t placeholder,
+                              const float* deepstack, int num_deepstack) {
+  p_->feedMixed(ids, n, rows, pos3, placeholder, deepstack, num_deepstack);
   return p_->logits.data();
 }
 

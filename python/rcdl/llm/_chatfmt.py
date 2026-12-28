@@ -169,7 +169,9 @@ class ChatFormat:
             return "Assistant:\n"
         if self.dialect == "spark":
             return "<｜start▁of▁sentence｜><|Bot|>" + ("<think>" if enable_thinking else "</think>")
-        if self.dialect in ("qwen3.5", "minicpm", "nanbeige"):   # the templates' own, whatever the manifest says
+        if self.dialect == "qwen3-instruct":
+            tail = ""
+        elif self.dialect in ("qwen3.5", "minicpm", "nanbeige"):   # the templates' own, whatever the manifest says
             tail = "<think>\n" if enable_thinking else _CLOSED_THINK
         elif self.dialect == "lfm3":
             tail = THINK_OPEN if enable_thinking else THINK_OPEN + THINK_CLOSE

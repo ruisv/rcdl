@@ -750,6 +750,7 @@ bool ChatFormat::thinks() const {
 }
 
 std::string ChatFormat::opener(bool enable_thinking) const {
+  if (dialect_ == "qwen3-instruct") return std::string(kImStart) + "assistant\n";
   if (dialect_ == "paddleocr_vl") return "Assistant:\n";
   if (dialect_ == "spark")
     return std::string(kSparkBos) + "<|Bot|>" + (enable_thinking ? "<think>" : "</think>");

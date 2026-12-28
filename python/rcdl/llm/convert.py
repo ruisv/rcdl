@@ -329,11 +329,11 @@ def qwen35(src: SafeTensors, cfg: dict, precision: str, rotate: bool = True, see
     tied = bool(t.get("tie_word_embeddings", cfg.get("tie_word_embeddings", True)))
     stats = {"zeroed": 0, "subnormal": 0, "max_w8_scale": 0.0}
     out = []
-    if precision == "w4" and not hybrid:
-        raise ValueError("w4: Qwen3.5 only so far")
+    if precision == "w4" and (not rotate or seed != 0 or not w4):
+        raise ValueError("w4 weights come from a GPTQ export, rotated with the default seed (w4_export)")
+    if precision == "w4" and any(k <= 0 or k % 32 for k in (H, I, nh * hd, gh * gd if hybrid else H)):
+        raise ValueError("w4: linear input widths must be positive multiples of 32")
     w4src = SafeTensors([w4]) if precision == "w4" else None
-    if precision == "w4" and (not rotate or seed != 0):
-        raise ValueError("w4 weights come rotated with the default seed (w4_export)")
     w8 = precision in ("w8", "w4")  # (w4: its embedding, head, GDN a/b gates and MTP layer are w8)
     rot = Rotation(H, gh * gd, nh * hd, I, seed) if (w8 and rotate) else None
     fold = rot is not None  # the norms' factors go into the weights only for the rotation
@@ -348,15 +348,23 @@ def qwen35(src: SafeTensors, cfg: dict, precision: str, rotate: bool = True, see
         for k in keys:
             mm, base, meta = w4src.index[k]
             a, b = meta["data_offsets"]
-            qs.append(np.frombuffer(mm[base + a: base + b], dtype=np.int8).reshape(meta["shape"]))
-            ss.append(w4src.get(k + ".scale"))
+            if meta["dtype"] != "I8" or len(meta["shape"]) != 2:
+                raise ValueError(f"{k}: w4 expects a two-dimensional int8 tensor")
+            weights = np.frombuffer(mm[base + a: base + b], dtype=np.int8).reshape(meta["shape"])
+            scales = w4src.get(k + ".scale")
+            if scales.shape != (weights.shape[0],) or not np.isfinite(scales).all() or np.any(scales <= 0):
+                raise ValueError(f"{k}: expected a positive finite scale per row")
+            if not name.endswith("_ab") and (weights.min() < -8 or weights.max() > 7):
+                raise ValueError(f"{k}: weight outside the signed int4 range")
+            qs.append(weights)
+            ss.append(scales)
         q, sc = np.concatenate(qs), np.concatenate(ss).astype(np.float32)
         if reorder is not None:
             q, sc = q[reorder], sc[reorder]
         out.append((name, np.ascontiguousarray(q)))
         out.append((name + ".scale", sc))
 
-    def from_w4(name):
+    def from_w4(name, expected_shape):
         """The w4 export's rows for an engine linear layer (False: not one of the body's)."""
         if not w4src or not name.startswith("l"):
             return False
@@ -364,18 +372,23 @@ def qwen35(src: SafeTensors, cfg: dict, precision: str, rotate: bool = True, see
         if kind == "in_proj":  # q|k|v|z in int4; the a and b gates int8, a layer of their own
             quantized(name, [f"L{i}.in_proj_qkv", f"L{i}.in_proj_z"])
             quantized(name + "_ab", [f"L{i}.in_proj_a", f"L{i}.in_proj_b"])
-        elif kind == "qkv":  # q_proj's rows per head [query | gate] -> all queries | all gates
-            per = np.arange(nh * 2 * hd).reshape(nh, 2, hd)
-            order = np.concatenate([per[:, 0].ravel(), per[:, 1].ravel(), nh * 2 * hd + np.arange(2 * kvh * hd)])
-            quantized(name, [f"L{i}.q_proj", f"L{i}.k_proj", f"L{i}.v_proj"], order)
+        elif kind == "qkv":
+            if gated:  # q_proj's rows per head [query | gate] -> all queries | all gates
+                per = np.arange(nh * 2 * hd).reshape(nh, 2, hd)
+                order = np.concatenate([per[:, 0].ravel(), per[:, 1].ravel(), nh * 2 * hd + np.arange(2 * kvh * hd)])
+                quantized(name, [f"L{i}.q_proj", f"L{i}.k_proj", f"L{i}.v_proj"], order)
+            else:
+                quantized(name, [f"L{i}.q_proj", f"L{i}.k_proj", f"L{i}.v_proj"])
         elif kind == "gate_up":
             quantized(name, [f"L{i}.gate_proj", f"L{i}.up_proj"])
         else:
             quantized(name, [f"L{i}." + {"out_proj": "out_proj", "o_proj": "o_proj", "down": "down_proj"}[kind]])
+        if kind != "in_proj" and out[-2][1].shape != expected_shape:
+            raise ValueError(f"{name}: w4 shape {out[-2][1].shape} does not match {expected_shape}")
         return True
 
     def lin(name, x):
-        if from_w4(name):
+        if from_w4(name, x.shape):
             return
         if w8:
             q, sc = to_w8(x)
@@ -606,8 +619,9 @@ def qwen35(src: SafeTensors, cfg: dict, precision: str, rotate: bool = True, see
     if mtp:
         config["mtp"] = {"layers": 1, "hidden_input": "after the final norm", "layer_type": "attention"}
     if w8:
-        config["quant"] = {"weights": "int8 symmetric per output channel" if not w4src else
-                           "int4 symmetric per output channel (GPTQ); embedding, head, GDN a/b and MTP int8",
+        w4_desc = ("int4 symmetric per output channel (GPTQ); embedding, head, GDN a/b and MTP int8"
+                   if hybrid else "int4 symmetric per output channel (GPTQ); embedding and head int8")
+        config["quant"] = {"weights": "int8 symmetric per output channel" if not w4src else w4_desc,
                            "activations": "int8 symmetric per token",
                            "rotation": bool(rot), "seed": seed,
                            "online": (["gdn.out_proj"] if hybrid else []) + ["attention.o_proj", "mlp.down"]
@@ -831,10 +845,11 @@ def convert(src_dir, dst_dir, precision="fp16", rotate=True, seed=0, w4="", sour
     t0 = time.time()
     cfg = json.load(open(os.path.join(src_dir, "config.json"), encoding="utf-8"))
     arch = (cfg.get("architectures") or [""])[0]
-    if arch not in ("Qwen3_5ForConditionalGeneration", "Qwen3_5ForCausalLM", "Qwen3ForCausalLM", "Lfm3ForCausalLM",
+    if arch not in ("Qwen3_5ForConditionalGeneration", "Qwen3_5ForCausalLM", "Qwen3ForCausalLM",
+                    "Qwen3VLForConditionalGeneration", "Lfm3ForCausalLM",
                     "Lfm3VlForConditionalGeneration", "D1Model", "PaddleOCRVLForConditionalGeneration",
                     "LlamaForCausalLM", "NanbeigeForCausalLM", "Spark2_5ForCausalLM"):
-        raise ValueError(f"architecture {arch!r}: Qwen3.5 (hybrid), dense Qwen3, LFM3, LFM3-VL, d1, "
+        raise ValueError(f"architecture {arch!r}: Qwen3.5 (hybrid), dense Qwen3 / Qwen3-VL, LFM3, LFM3-VL, d1, "
                          "PaddleOCR-VL, Llama (MiniCPM5), Nanbeige and Spark so far")
     # (PaddleOCR-VL: its ERNIE-4.5 decoder, a dense model; the vision tower goes through
     # python -m rcdl.llm.vision)
@@ -842,11 +857,14 @@ def convert(src_dir, dst_dir, precision="fp16", rotate=True, seed=0, w4="", sour
     llama = arch == "LlamaForCausalLM"   # MiniCPM5-2B: a dense Llama with MiniCPM's chat template
     nanbeige = arch == "NanbeigeForCausalLM"  # Nanbeige4.3: a dense looped model
     spark = arch == "Spark2_5ForCausalLM"     # Spark-X2.6: dense sliding/full attention, GELU, head gates
-    dense = arch == "Qwen3ForCausalLM" or ernie or llama or nanbeige or spark
+    qwen3_vl = arch == "Qwen3VLForConditionalGeneration"
+    dense = qwen3_vl or arch == "Qwen3ForCausalLM" or ernie or llama or nanbeige or spark
     # (LFM3-VL and d1: the language model; the vision tower goes through python -m rcdl.llm.vision)
     liquid = arch in ("Lfm3ForCausalLM", "Lfm3VlForConditionalGeneration", "D1Model")
     d1 = arch == "D1Model"
     lfm3_vl = arch == "Lfm3VlForConditionalGeneration"
+    if precision == "w4" and dense and not (qwen3_vl or arch == "Qwen3ForCausalLM"):
+        raise ValueError(f"{arch}: dense w4 is supported only for Qwen3 and Qwen3-VL")
     if "text_config" not in cfg:
         cfg = {"text_config": cfg}
     if llama:  # the architecture name is every Llama's; the chat format and the stops here are MiniCPM5's only
@@ -907,7 +925,8 @@ def convert(src_dir, dst_dir, precision="fp16", rotate=True, seed=0, w4="", sour
         if e in special:
             stops = [special[e]]
     dialect = ("lfm3" if liquid else "paddleocr_vl" if ernie else "minicpm" if llama else
-               "nanbeige" if nanbeige else "spark" if spark else "qwen3" if dense else "qwen3.5")
+               "nanbeige" if nanbeige else "spark" if spark else "qwen3-instruct" if qwen3_vl
+               else "qwen3" if dense else "qwen3.5")
     # StartLux-Decision folders: the typed-question read-out config travels with the weights, and
     # model.json records how the prompt is read (Instant folders read it bidirectionally).
     decision = None
@@ -930,7 +949,7 @@ def convert(src_dir, dst_dir, precision="fp16", rotate=True, seed=0, w4="", sour
                     "format": dcfg.get("format"), "auto_think": dcfg.get("auto_think")}
     manifest = {
         "format": "rcdl-llm",
-        "version": format_version(config),
+        "version": 3 if qwen3_vl else format_version(config),
         "arch": "lfm3_hybrid" if liquid else "qwen3_dense" if dense else "qwen35_hybrid",
         "precision": precision,
         "config": config,

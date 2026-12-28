@@ -57,6 +57,10 @@ class VisionEncoder {
   /// The language model's input rows for a prepared RGB888 image (height x width x 3, sides
   /// multiples of factor()): [tokens(height, width), hidden] float32, row-major.
   std::vector<float> embed(const std::uint8_t* rgb, int height, int width) const;
+  /// Returns the embedding rows and writes the additional image rows in layer order.
+  /// Each inner vector has the same shape as the returned embedding.
+  std::vector<float> embedWithDeepStack(const std::uint8_t* rgb, int height, int width,
+                                        std::vector<std::vector<float>>& layers) const;
   /// The rotary positions of the rows in the language model's input, [tokens, 3] int32
   /// (temporal, height, width), starting at `start` (what Model::feedMixed takes).
   std::vector<int32_t> positions(int height, int width, int start) const;

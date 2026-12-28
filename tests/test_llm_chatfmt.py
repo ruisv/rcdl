@@ -326,3 +326,19 @@ def test_minicpm_writes_lists_and_objects_as_python_does(text, want):
         f'<function name="f"><param name="v">{text}</param><param name="s">{text}</param></function>', tools=tools)
     args = json.loads(m["tool_calls"][0]["function"]["arguments"])
     assert args == {"v": text if want is None else want, "s": text}  # (a string parameter is never read)
+
+
+def test_qwen3_instruct_has_no_think_block_in_opener():
+    fmt = cf.ChatFormat(dialect="qwen3-instruct")
+    assert not fmt.thinks and fmt.tool_format == "hermes"
+    assert fmt.opener(False) == "<|im_start|>assistant\n"
+    assert fmt.opener(True) == "<|im_start|>assistant\n"
+    history, opener = fmt.render([
+        {"role": "system", "content": "Be brief."},
+        {"role": "user", "content": [{"type": "text", "text": "<|vision_start|><|image_pad|><|vision_end|>Hi"}]},
+    ])
+    assert history + opener == (
+        "<|im_start|>system\nBe brief.<|im_end|>\n"
+        "<|im_start|>user\n<|vision_start|><|image_pad|><|vision_end|>Hi<|im_end|>\n"
+        "<|im_start|>assistant\n"
+    )

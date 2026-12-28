@@ -288,12 +288,118 @@ void testLayoutFormula() {
         }
 }
 
+void testInt4Parity() {
+  std::mt19937 rng(54321);
+  auto packInt4Ref = [](const Spec& s, const uint8_t* w, uint8_t* out,
+                        std::vector<size_t>& group_offset) -> size_t {
+    const size_t row_stride = s.rowStride();
+    size_t n = 0;
+    auto put = [&](int v8) {
+      uint8_t& b = out[n / 2];
+      b = (n & 1) ? uint8_t((b & 0x0f) | ((v8 & 0xf) << 4)) : uint8_t(v8 & 0xf);
+      ++n;
+    };
+    group_offset.clear();
+    for (unsigned oc1 = 0; oc1 < divUp(s.oc_count, s.wa); ++oc1) {
+      group_offset.push_back(n / 2);
+      for (unsigned ic1 = 0; ic1 < s.ic1_n; ++ic1)
+        for (unsigned oc2 = 0; oc2 < s.oc2_n; ++oc2)
+          for (unsigned ic2 = 0; ic2 < s.ic2_n; ++ic2) {
+            const unsigned oc = oc1 * s.wa + oc2;
+            const unsigned ic = ic1 * s.groups + ic2;
+            if (s.out_c > 2 && oc >= s.oc_count) continue;
+            if (oc >= s.out_c) {
+              put(0);
+            } else {
+              const size_t idx = size_t(oc) * row_stride + ic;
+              put(s.signed_int8 ? int(int8_t(w[idx])) : int(w[idx]) - 0x80);
+            }
+          }
+    }
+    return n / 2;
+  };
+
+  auto runInt4 = [&](unsigned wa, unsigned in_c, unsigned out_c, size_t extra_stride,
+                     unsigned threads) {
+    const size_t row_stride = extra_stride ? size_t(in_c) + extra_stride : 0;
+    const size_t actual_stride = row_stride ? row_stride : size_t(in_c);
+    Spec s;
+    s.fp16 = false;
+    s.signed_int8 = false;
+    s.kh = 1;
+    s.kw = 1;
+    s.in_c = in_c;
+    s.out_c = out_c;
+    s.w_c = in_c;
+    s.wa = wa;
+    s.groups = 32u;
+    s.ic1_n = in_c / 32u;
+    s.ic2_n = 32u;
+    s.oc_count = alignUp(out_c, 4u);
+    s.oc2_n = std::min(s.oc_count, s.wa);
+    s.row_stride = row_stride;
+    s.default_wzp = 128;
+    s.out_capacity = size_t(s.oc_count) * in_c / 2u;
+    s.threads = threads;
+
+    std::vector<uint8_t> src_u(size_t(out_c) * actual_stride);
+    for (uint8_t& b : src_u) b = uint8_t(120 + int(rng() % 16u));  // [120..135]
+
+    const uint8_t sentinel = 0xA5;
+    std::vector<uint8_t> ref_buf(s.out_capacity, sentinel);
+    std::vector<uint8_t> got_buf(s.out_capacity, sentinel);
+    std::vector<size_t> ref_off, got_off;
+
+    const size_t ref_n = packInt4Ref(s, src_u.data(), ref_buf.data(), ref_off);
+    const size_t got_n = packInt4(s, src_u.data(), got_buf.data(), got_off);
+    char msg[256];
+    std::snprintf(msg, sizeof(msg), "int4 wa=%u in=%u out=%u stride=%zu th=%u",
+                  wa, in_c, out_c, row_stride, threads);
+    check(ref_n == got_n, msg);
+    check(ref_off == got_off, msg);
+    check(std::memcmp(ref_buf.data(), got_buf.data(), s.out_capacity) == 0, msg);
+
+    // Signed int8 [-8..7] must pack identically to unsigned [120..135].
+    std::vector<uint8_t> src_s(src_u.size());
+    for (size_t i = 0; i < src_u.size(); ++i) src_s[i] = uint8_t(int(src_u[i]) - 128);
+    s.signed_int8 = true;
+    std::vector<uint8_t> got_s(s.out_capacity, sentinel);
+    std::vector<size_t> got_s_off;
+    const size_t got_sn = packInt4(s, src_s.data(), got_s.data(), got_s_off);
+    check(ref_n == got_sn, "int4 signed length");
+    check(ref_off == got_s_off, "int4 signed group_offset");
+    check(std::memcmp(ref_buf.data(), got_s.data(), s.out_capacity) == 0, "int4 signed parity");
+  };
+
+  for (unsigned wa : {16u, 32u}) {
+    for (unsigned in_c : {32u, 64u, 128u, 256u}) {
+      for (unsigned out_c : {1u, 2u, 3u, 15u, 16u, 17u, 32u, 33u, 64u}) {
+        runInt4(wa, in_c, out_c, 0, 1);
+      }
+    }
+    runInt4(wa, 128, 33, 64, 1);
+  }
+  // Multi-threaded large buffer (>= 256 KB to trigger parallel worker pool).
+  for (unsigned th : {1u, 2u, 4u, 8u, 0u}) {
+    runInt4(16u, 512, 1024, 0, th);
+    runInt4(16u, 512, 1025, 128, th);
+    runInt4(32u, 512, 1024, 64, th);
+  }
+}
+
 void testOverflowGuard() {
   Spec s = makeSpec(false, true, 1, 1, 64, 64, 0, {}, 1);
   s.out_capacity -= 1;
   std::vector<uint8_t> src(64 * 64, 0), dst(s.out_capacity, 0);
   std::vector<size_t> off;
   check(packRegular(s, src.data(), dst.data(), off) > s.out_capacity, "overflow guard");
+
+  Spec s4 = s;
+  s4.wa = 16u;
+  s4.oc2_n = 16u;
+  s4.out_capacity = 64 * 64 / 2 - 1;
+  std::vector<uint8_t> dst4(s4.out_capacity, 0);
+  check(packInt4(s4, src.data(), dst4.data(), off) > s4.out_capacity, "int4 overflow guard");
 }
 
 }  // namespace
@@ -302,6 +408,7 @@ int main() {
   testAllShapes();
   testRk3576RegularParity();
   testLayoutFormula();
+  testInt4Parity();
   testOverflowGuard();
   if (failures) {
     std::fprintf(stderr, "npu_weight_pack_test: %d failure(s)\n", failures);

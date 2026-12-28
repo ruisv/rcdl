@@ -163,6 +163,7 @@ struct VisionEncoder::Impl {
   std::string placeholder = "<|vision_start|><|image_pad|><|vision_end|>";
   std::vector<float> pos_embed, inv_freq;
   int pos_rows = 0, pos_dim = 0, pos_side = 0;
+  std::vector<int> indexes;
   int npu_core = -1;
   mutable std::unique_ptr<Engine> engine;
 
@@ -219,7 +220,7 @@ struct VisionEncoder::Impl {
 
   void loadTables() {
     const auto npz = readNpz(model_dir + "/" + tables);
-    bool got_pos = false, got_inv = false;
+    bool got_pos = false, got_inv = false, got_indexes = false;
     for (const auto& kv : npz) {
       if (kv.first == "pos_embed") {
         RCDL_REQUIRE(kv.second.descr == "<f4" || kv.second.descr == "=f4" || kv.second.descr == "|f4",
@@ -234,6 +235,17 @@ struct VisionEncoder::Impl {
         pos_side = int(std::lround(std::sqrt(double(pos_rows))));
         RCDL_REQUIRE(pos_side * pos_side == pos_rows, "vision tables: pos_embed is not a square grid");
         got_pos = true;
+      } else if (kv.first == "deepstack_visual_indexes") {
+        const auto& a = kv.second;
+        RCDL_REQUIRE(!got_indexes && !indexes.empty() && a.descr == "<i8" && a.shape.size() == 1 &&
+                         a.shape[0] == int64_t(indexes.size()) && a.data.size() == indexes.size() * sizeof(int64_t),
+                     "vision tables: invalid DeepStack table");
+        for (size_t i = 0; i < indexes.size(); ++i) {
+          int64_t value = 0;
+          std::memcpy(&value, a.data.data() + i * sizeof(value), sizeof(value));
+          RCDL_REQUIRE(value == indexes[i], "vision tables: DeepStack index mismatch");
+        }
+        got_indexes = true;
       } else if (kv.first == "inv_freq") {
         RCDL_REQUIRE(kv.second.descr == "<f4" || kv.second.descr == "=f4" || kv.second.descr == "|f4",
                      "vision tables: inv_freq is not float32");
@@ -244,6 +256,7 @@ struct VisionEncoder::Impl {
         got_inv = true;
       }
     }
+    RCDL_REQUIRE(indexes.empty() || got_indexes, "vision tables: missing DeepStack indexes");
     RCDL_REQUIRE(got_pos && got_inv, "vision tables: pos_embed / inv_freq missing");
     RCDL_REQUIRE(!inv_freq.empty(), "vision tables: inv_freq is empty");
   }
@@ -277,6 +290,22 @@ VisionEncoder VisionEncoder::load(const std::string& model_dir, int npu_core) {
     const json::Value* v = vis->find(k);
     return v && v->type == json::Value::kNumber ? v->integer() : def;
   };
+  const std::string kind = str("kind", "qwen3.5");
+  RCDL_REQUIRE(kind == "qwen3.5" || kind == "qwen3_vl", "unsupported vision encoder kind");
+  if (kind == "qwen3_vl") {
+    const auto* indexes = vis->find("deepstack_visual_indexes");
+    const int count = num("deepstack");
+    RCDL_REQUIRE(count > 0 && count <= root.at("config").at("layers").integer() && indexes &&
+                     indexes->type == json::Value::kArray && indexes->arr.size() == size_t(count),
+                 "vision: missing or inconsistent DeepStack layers");
+    for (const auto& entry : indexes->arr) {
+      int i = entry.integer();
+      RCDL_REQUIRE(i >= 0 && (impl->indexes.empty() || i > impl->indexes.back()), "invalid DeepStack layer order");
+      impl->indexes.push_back(i);
+    }
+  } else {
+    RCDL_REQUIRE(!vis->find("deepstack") && !vis->find("deepstack_visual_indexes"), "unexpected DeepStack metadata");
+  }
   impl->file = str("file");
   impl->tables = str("tables");
   RCDL_REQUIRE(!impl->file.empty() && !impl->tables.empty(),
@@ -329,6 +358,13 @@ std::vector<int32_t> VisionEncoder::positions(int height, int width, int start) 
 }
 
 std::vector<float> VisionEncoder::embed(const std::uint8_t* rgb, int h, int w) const {
+  std::vector<std::vector<float>> extra;
+  return embedWithDeepStack(rgb, h, w, extra);
+}
+
+std::vector<float> VisionEncoder::embedWithDeepStack(const std::uint8_t* rgb, int h, int w,
+                                                      std::vector<std::vector<float>>& layers) const {
+  layers.clear();
   const Impl& d = *p_;
   int gh = 0, gw = 0;
   d.checkGrid(h, w, &gh, &gw);
@@ -443,7 +479,8 @@ std::vector<float> VisionEncoder::embed(const std::uint8_t* rgb, int h, int w) c
   for (int i = 0; i < n; ++i) mask[size_t(i)] = 0.0f;
 
   Engine& eng = d.getEngine();
-  RCDL_REQUIRE(eng.numInputs() == 5 && eng.numOutputs() >= 1, "vision encoder: expected 5 inputs and an output");
+  RCDL_REQUIRE(eng.numInputs() == 5 && eng.numOutputs() == 1 + int(d.indexes.size()),
+               "vision encoder: unexpected input or output count");
   // Python passes [x, pos, cos, sin, mask]; Engine input order is the model's.
   eng.setInput(0, x.data(), x.size() * sizeof(float));
   eng.setInput(1, pos.data(), pos.size() * sizeof(float));
@@ -456,7 +493,14 @@ std::vector<float> VisionEncoder::embed(const std::uint8_t* rgb, int h, int w) c
   RCDL_REQUIRE(out.size() % size_t(out_rows) == 0, "vision encoder: unexpected output size");
   const int hidden = int(out.size() / size_t(out_rows));
   const int tokens = n / (M * M);
-  return std::vector<float>(out.begin(), out.begin() + size_t(tokens) * size_t(hidden));
+  RCDL_REQUIRE(hidden > 0, "vision encoder: empty embedding");
+  const size_t live = size_t(tokens) * size_t(hidden);
+  for (int k = 1; k < eng.numOutputs(); ++k) {
+    const auto row = eng.outputAsFloat(k);
+    RCDL_REQUIRE(row.size() == out.size(), "vision encoder: DeepStack layer width mismatch");
+    layers.emplace_back(row.begin(), row.begin() + live);
+  }
+  return std::vector<float>(out.begin(), out.begin() + live);
 }
 
 }  // namespace rcdl::llm

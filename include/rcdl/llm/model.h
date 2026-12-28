@@ -169,14 +169,21 @@ class Model {
   /// the checkpoint's own basis, at the rotary positions pos3 ([n][3]:
   /// temporal, height, width). Text fed after them continues at the largest
   /// of those positions plus one. `placeholder` is the image token id (what
-  /// the draft layer sees at these positions). Returns the logits after the
-  /// last row.
+  /// the draft layer sees at these positions). `deepstack` optionally holds
+  /// [num_deepstack][n][hidden] floats (in the checkpoint's basis) added to
+  /// the hidden states after layers 0 .. num_deepstack - 1 (Qwen3-VL).
+  /// Returns the logits after the last row.
   const float* feedEmbeddings(const float* rows, const int32_t* pos3, int n, int32_t placeholder);
+  const float* feedEmbeddingsDeepStack(const float* rows, const int32_t* pos3, int n, int32_t placeholder,
+                                       const float* deepstack, int num_deepstack);
   /// Tokens and given rows in one prompt: ids[i] < 0 takes the next row of
   /// `rows` (as feedEmbeddings() takes them), the others their token; every
   /// position at its rotary position pos3 ([n][3]). The same as feeding the
   /// runs one call each, in fewer blocks. Returns the logits after the last.
   const float* feedMixed(const int32_t* ids, int n, const float* rows, const int32_t* pos3, int32_t placeholder);
+
+  const float* feedMixedDeepStack(const int32_t* ids, int n, const float* rows, const int32_t* pos3, int32_t placeholder,
+                         const float* deepstack, int num_deepstack);
 
   /// Internal, as are the three calls after it: a session over a sliding window (video).
   /// They throw for a model with sliding-window, short-convolution or looped layers, with its

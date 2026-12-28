@@ -690,3 +690,70 @@ def test_attaching_an_encoder_states_it_in_the_notice(tmp_path, noticed):
         text = " ".join((d / "NOTICE.md").read_text().split())
         changed, copied = text.split("Copied unchanged from the checkpoint: ")
         assert "`vision_2048.rnpu`" in changed and "`vision_2048.npz`" in changed and copied == "`tokenizer.json`."
+
+
+def test_qwen3_vl_deepstack_attaches_and_feeds_multi_image(tmp_path, monkeypatch):
+    import collections
+    import threading
+    llm, _, _ = _import_llm_with_stub(monkeypatch)
+    from rcdl.llm import vision as pkg_vision
+
+    model_dir = tmp_path / "qwen3_vl"
+    model_dir.mkdir()
+    (model_dir / "model.json").write_text(json.dumps({
+        "arch": "qwen3_dense",
+        "config": {"attention": {"mrope_section": [4, 2, 2], "mrope_interleaved": True}},
+        "tokenizer": {"chat_dialect": "qwen3-instruct", "special": {"<|image_pad|>": 999}},
+    }))
+    rnpu = tmp_path / "vision_32.rnpu"
+    rnpu.write_bytes(b"rnpu")
+    np.savez(tmp_path / "vision_32.npz", pos_embed=np.ones((48 * 48, 8), np.float32),
+             inv_freq=np.asarray([1.0, 0.5], np.float32), patches=np.int64(32),
+             deepstack_visual_indexes=np.asarray([5, 11, 17], np.int64))
+    spec = pkg_vision.attach(str(model_dir), str(rnpu), min_pixels=1024)
+    assert spec["kind"] == "qwen3_vl" and spec["deepstack"] == 3
+    assert spec["deepstack_visual_indexes"] == [5, 11, 17]
+    v = pkg_vision.open_vision(str(model_dir), spec)
+    assert isinstance(v, pkg_vision.Vision) and v.deepstack == 3
+
+    calls = {"infer": 0, "ds": None, "rows": None}
+
+    class FakeEngine:
+        def infer(self, ins):
+            calls["infer"] += 1
+            base = np.full((8, 4), float(calls["infer"]), np.float32)
+            return [base, base + 10.0, base + 20.0, base + 30.0]
+
+    v._engine = FakeEngine()
+    rgb = np.zeros((32, 32, 3), np.uint8)
+    emb, ds = v.embed_with_deepstack(rgb)
+    assert emb.shape == (1, 4) and ds.shape == (3, 1, 4)
+    np.testing.assert_array_equal(ds[0], emb + 10.0)
+    np.testing.assert_array_equal(ds[2], emb + 30.0)
+    assert calls["infer"] == 1
+    np.testing.assert_array_equal(v.embed(rgb), emb + 1.0)
+    assert calls["infer"] == 2
+
+    # Multi-image prompt through Model._feed passes deepstack concatenated on token axis.
+    m = _make_stub_model(llm, tmp_path, sequences=1)
+    m._vision = v
+    m._deepstack = collections.OrderedDict()
+    m.chat_format = llm._chatfmt.ChatFormat(dialect="qwen3-instruct")
+    orig_mixed = m._m.feed_mixed
+
+    def check_mixed(ids, rows, pos3, image_token, deepstack=None):
+        calls["rows"] = rows.copy()
+        calls["ds"] = deepstack.copy() if deepstack is not None else None
+        return orig_mixed(ids, rows, pos3, image_token)
+
+    m._m.feed_mixed = check_mixed
+    calls["infer"] = 0
+    ids = m.chat_ids(_asking(_pictures(0, 2)))
+    list(m.generate_ids(ids, max_new_tokens=2))
+    assert calls["rows"].shape == (2, 4) and calls["ds"].shape == (3, 2, 4)
+    np.testing.assert_array_equal(calls["ds"][0, 0], np.full(4, 11.0, np.float32))
+    np.testing.assert_array_equal(calls["ds"][2, 1], np.full(4, 32.0, np.float32))
+    # Re-feeding hits cache (no extra ViT inference).
+    assert calls["infer"] == 2
+    list(m.generate_ids(ids, max_new_tokens=2))
+    assert calls["infer"] == 2

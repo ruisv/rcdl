@@ -265,6 +265,8 @@ struct PreparedPrompt {
   bool mixed = false;
   int32_t placeholder = 0;
   size_t image_rows = 0;
+  int deepstack_count = 0;
+  std::vector<float> deepstack;
 };
 
 PreparedPrompt prepare_text(const Tokenizer& tok, std::string text) {
@@ -277,6 +279,7 @@ PreparedPrompt prepare_text(const Tokenizer& tok, std::string text) {
 struct PreparedImage {
   int height = 0, width = 0, tokens = 0;
   std::vector<float> rows;
+  std::vector<std::vector<float>> deepstack;
 };
 
 PreparedImage prepare_image(const VisionEncoder& vis, const std::string& path, int hidden, bool verbose) {
@@ -289,7 +292,7 @@ PreparedImage prepare_image(const VisionEncoder& vis, const std::string& path, i
   out.height = th;
   out.width = tw;
   out.tokens = vis.tokens(th, tw);
-  out.rows = vis.embed(prep.rgb.data(), th, tw);
+  out.rows = vis.embedWithDeepStack(prep.rgb.data(), th, tw, out.deepstack);
   if (out.rows.size() != size_t(out.tokens) * size_t(hidden))
     throw std::runtime_error("the vision encoder's rows are not of this language model's width");
   if (verbose) {
@@ -341,6 +344,16 @@ PreparedPrompt prepare_with_images(const Tokenizer& tok, const VisionEncoder& vi
   if (k != images.size())
     throw std::runtime_error("the prompt holds " + std::to_string(k) + " image marker(s) for " +
                              std::to_string(images.size()) + " --image argument(s)");
+  // The language model consumes [layer, all image tokens, hidden], in prompt order.
+  p.deepstack_count = images.empty() ? 0 : int(images.front().deepstack.size());
+  for (const auto& im : images)
+    if (int(im.deepstack.size()) != p.deepstack_count)
+      throw std::runtime_error("inconsistent number of DeepStack layers");
+  for (int layer = 0; layer < p.deepstack_count; ++layer)
+    for (const auto& im : images) {
+      const auto& rows = im.deepstack[size_t(layer)];
+      p.deepstack.insert(p.deepstack.end(), rows.begin(), rows.end());
+    }
   p.mixed = true;
   p.placeholder = pad;
   return p;
@@ -387,8 +400,10 @@ std::string generate(Model& m, const Tokenizer& tok, const PreparedPrompt& p, co
   auto is_stop = [&](int id) { return std::find(stops.begin(), stops.end(), id) != stops.end(); };
 
   const auto t0 = std::chrono::steady_clock::now();
-  const float* logits = p.mixed ? m.feedMixed(ids.data(), int(ids.size()), p.rows.data(), p.pos3.data(), p.placeholder)
-                                : m.feed(ids.data(), int(ids.size()));
+  const float* logits =
+      p.mixed ? m.feedMixedDeepStack(ids.data(), int(ids.size()), p.rows.data(), p.pos3.data(),
+                                    p.placeholder, p.deepstack.data(), p.deepstack_count)
+              : m.feed(ids.data(), int(ids.size()));
   const double prefill_wall =
       std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
   int nxt = sampler.pick([logits](int i) { return logits[i]; }, V);

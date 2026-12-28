@@ -123,6 +123,7 @@ class Model:
         self._vision = None
         self._images: "collections.OrderedDict[int, object]" = collections.OrderedDict()
         self._rows: "collections.OrderedDict[int, object]" = collections.OrderedDict()
+        self._deepstack: "collections.OrderedDict[int, object]" = collections.OrderedDict()
 
     @property
     def vision(self):
@@ -402,9 +403,9 @@ class Model:
         self._ctx.extend(todo)
         return nxt, kept
 
-    def _image_rows(self, ids: list, i: int, images: Optional[dict]) -> tuple:
-        """The image whose negative id starts at ids[i]: its rows (encoded once, then cached), its
-        prepared shape and the index past its run."""
+    def _image_data(self, ids: list, i: int, images: Optional[dict]) -> tuple:
+        """The image whose negative id starts at ids[i]: its rows (and optional DeepStack features,
+        encoded once and cached), its prepared shape and the index past its run."""
         v = self.vision
         rgb = images.get(ids[i]) if images else None
         if rgb is None:
@@ -418,13 +419,29 @@ class Model:
             j += 1
         if j - i != count:
             raise ValueError("an image's rows are fed whole")
-        rows = self._rows.get(ids[i])
-        if rows is None:
-            rows = v.embed(rgb)
-            self._rows[ids[i]] = rows
+        key = ids[i]
+        rows = self._rows.get(key)
+        ds_cache = getattr(self, "_deepstack", None)
+        has_ds = getattr(v, "deepstack", 0) > 0
+        ds = ds_cache.get(key) if (has_ds and ds_cache is not None) else None
+        if rows is None or (has_ds and ds is None):
+            if has_ds:
+                rows, ds = v.embed_with_deepstack(rgb)
+            else:
+                rows, ds = v.embed(rgb), None
+            self._rows[key] = rows
+            if has_ds and ds_cache is not None:
+                ds_cache[key] = ds
             while len(self._rows) > 8:
-                self._rows.popitem(last=False)
-        return rows, rgb.shape, j
+                old = self._rows.popitem(last=False)[0]
+                if ds_cache is not None:
+                    ds_cache.pop(old, None)
+        return rows, ds, rgb.shape, j
+
+    def _image_rows(self, ids: list, i: int, images: Optional[dict]) -> tuple:
+        """The image whose negative id starts at ids[i]: (rows, shape, end_index)."""
+        rows, _, shape, j = self._image_data(ids, i, images)
+        return rows, shape, j
 
     def _feed(self, ids: list, sampler=None, images: Optional[dict] = None):
         """Feeds ids, an image's rows where its negative id stands (its pixels from `images`, else
@@ -433,20 +450,28 @@ class Model:
         feeding the runs one by one gives."""
         if any(t < 0 for t in ids) and not self._front:
             v = self.vision
-            rows, pos3, cur, i = [], [], self._m.rope_position, 0
+            rows, ds_list, pos3, cur, i = [], [], [], self._m.rope_position, 0
             while i < len(ids):
                 if ids[i] >= 0:
                     pos3.append((cur, cur, cur))
                     cur, i = cur + 1, i + 1
                     continue
-                r, shape, i = self._image_rows(ids, i, images)
+                r, ds, shape, i = self._image_data(ids, i, images)
                 p = v.positions(shape, cur)
                 rows.append(r)
+                if ds is not None:
+                    ds_list.append(ds)
                 pos3.extend(map(tuple, p))
                 cur = int(p.max()) + 1
-            self._m.feed_mixed(np.array(ids, np.int32),
-                               np.ascontiguousarray(np.concatenate(rows), dtype=np.float32),
-                               np.ascontiguousarray(pos3, dtype=np.int32), v.image_token)
+            if ds_list and len(ds_list) != len(rows):
+                raise ValueError("deepstack features missing for one or more images")
+            cat_rows = np.ascontiguousarray(np.concatenate(rows), dtype=np.float32)
+            pos_arr = np.ascontiguousarray(pos3, dtype=np.int32)
+            if ds_list:
+                cat_ds = np.ascontiguousarray(np.concatenate(ds_list, axis=1), dtype=np.float32)
+                self._m.feed_mixed(np.array(ids, np.int32), cat_rows, pos_arr, v.image_token, deepstack=cat_ds)
+            else:
+                self._m.feed_mixed(np.array(ids, np.int32), cat_rows, pos_arr, v.image_token)
             return self._m.sample(sampler) if sampler is not None else None
         i, n = 0, len(ids)
         while i < n:
@@ -459,8 +484,12 @@ class Model:
                 self._m.feed(ids[i:j])
             else:
                 v = self.vision
-                rows, shape, j = self._image_rows(ids, i, images)
-                self._m.feed_embeddings(rows, v.positions(shape, self._m.rope_position), v.image_token)
+                rows, ds, shape, j = self._image_data(ids, i, images)
+                if ds is not None:
+                    self._m.feed_embeddings(rows, v.positions(shape, self._m.rope_position), v.image_token,
+                                            deepstack=ds)
+                else:
+                    self._m.feed_embeddings(rows, v.positions(shape, self._m.rope_position), v.image_token)
             i = j
         return self._m.sample(sampler) if sampler is not None else None
 
