@@ -811,7 +811,8 @@ struct Conv2d::Impl {
     if (d.depthwise || pix || d.out_c < 3 * int(wa())) return false;
     const size_t w_bytes = size_t(d.kernel_w) * d.kernel_h * in_c_aligned * d.out_c;
     const size_t in_bytes = size_t(in_c_aligned) * d.in_h * d.in_w;
-    return w_bytes > in_bytes || d.outH() < 3;
+    const int rows = d.keep_channel_split && user.in_h == 1 ? user.outH() : d.outH();
+    return w_bytes > in_bytes || rows < 3;
   }
 
   /// A transposed convolution (kernel == stride, no padding): input row i

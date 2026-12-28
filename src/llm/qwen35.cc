@@ -2496,8 +2496,11 @@ struct Model::Impl {
     if (v.size() <= size_t(c)) v.resize(size_t(c) + 1);
     if (!v[size_t(c)]) {
       const std::vector<uint16_t> zero(size_t(aDim) * kPChunk, 0);
-      v[size_t(c)] = std::make_unique<Conv2d>(dev, linearDesc(kPChunk, aDim, npu_m, false),
-                                              reinterpret_cast<const uint8_t*>(zero.data()), nullptr, ncore);
+      // P x V can fold into enough rows to split by query instead of output
+      // channel. A different core's fp16 rounding can change the next token.
+      Conv2dDesc d = linearDesc(kPChunk, aDim, npu_m, false);
+      d.keep_channel_split = true;
+      v[size_t(c)] = std::make_unique<Conv2d>(dev, d, reinterpret_cast<const uint8_t*>(zero.data()), nullptr, ncore);
       Conv2d& cv = *v[size_t(c)];
       cv.bindInput(sbuf[size_t(kvh)].get(), size_t(c) * kPChunk * npu_m * 2);
       cv.bindOutput(obuf[size_t(kvh)].get(), size_t(c) * aDim * npu_m * 2);
