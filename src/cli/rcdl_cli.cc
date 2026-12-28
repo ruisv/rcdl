@@ -30,21 +30,29 @@
 #include <unistd.h>
 
 #include "rcdl/llm/chat_format.h"
+#include "rcdl/llm/jev.h"
 #include "rcdl/llm/model.h"
+#include "rcdl/llm/sage.h"
 #include "rcdl/llm/sampler.h"
 #include "rcdl/llm/startlux.h"
 #include "rcdl/llm/tokenizer.h"
+#include "rcdl/llm/unlimited_svg.h"
 #include "rcdl/llm/image.h"
 #include "rcdl/llm/vision.h"
 #include "rcdl/version.h"
 
 using rcdl::llm::ChatFormat;
 using rcdl::llm::ChatMessage;
+using rcdl::llm::JevDecider;
+using rcdl::llm::UnlimitedSvgGenerator;
 using rcdl::llm::LoadOptions;
 using rcdl::llm::Model;
 using rcdl::llm::Sampler;
 using rcdl::llm::SamplingParams;
+using rcdl::llm::SageDecider;
 using rcdl::llm::StartLuxDecider;
+using rcdl::llm::isJevDecisionModel;
+using rcdl::llm::isSageDecisionModel;
 using rcdl::llm::Tokenizer;
 using rcdl::llm::VisionEncoder;
 using rcdl::llm::RgbImage;
@@ -60,6 +68,7 @@ struct Options {
   bool think = false, no_spec = false, no_overlap = false, cpu_attention = false;
   bool no_stats = false, verbose = false, tokenize = false, show_prompt = false;
   int max_new = 256, ctx = 8192, threads = 4, chunk = 64, core = -1, space_split = 0;
+  bool max_new_set = false;
   int top_k = 0, repeat_last_n = -1;
   float temp = 0.0f, top_p = 1.0f, min_p = 0.0f, typ_p = 1.0f;
   float repeat_penalty = 1.0f, presence_penalty = 0.0f, frequency_penalty = 0.0f;
@@ -102,6 +111,7 @@ void print_help() {
       "\n"
       "  rcdl-cli -m qwen3.5-0.8b-w8 -p \"Why is the sky blue?\"    one question\n"
       "  rcdl-cli -m qwen3.5-0.8b-w8                               a conversation\n"
+      "  rcdl-cli -m rcdl-unlimited-svg-w8 --image pic.png -p \"SVG:\"   image to SVG (CPU)\n"
       "\n"
       "Prompt and mode:\n"
       "  -m, --model DIR        converted model directory (required)\n"
@@ -110,12 +120,16 @@ void print_help() {
       "                         (/exit to quit, /reset to clear the conversation)\n"
       "  -s, --system TEXT      system prompt (chat mode)\n"
       "  --image PATH           image for a vision model (repeatable, before the prompt;\n"
-      "                         needs --prompt; the model folder's vision encoder)\n"
+      "                         needs --prompt; the model folder's vision encoder).\n"
+      "                         Unlimited-SVG takes exactly one image, e.g. -p \"SVG:\";\n"
+      "                         vision runs on CPU + NPU when available (1024x1024 input;\n"
+      "                         default 4096 tokens; RCDL_UNLIMITED_SVG_CPU=1 forces CPU)\n"
       "  --raw                  completion mode: the prompt as written, no chat template\n"
-      "  --decide FILE          StartLux-Decision model: a /v1/systemone request JSON in FILE\n"
-      "                         (or - for stdin); prints the response JSON and exits. A\n"
-      "                         request may carry base64 images (\"images\") when the model\n"
-      "                         folder has a vision encoder\n"
+      "  --decide FILE          decision model (StartLux-Decision, Sage-Decision-1.5 or\n"
+      "                         Qwen-Audio-Jev): a request JSON in FILE (or - for stdin);\n"
+      "                         prints the response JSON and exits. A request may carry\n"
+      "                         base64 images (\"images\") when the model folder has a\n"
+      "                         vision encoder; Qwen-Audio-Jev requests take audio paths\n"
       "  --think                let a thinking model think (default: off, like rcdl.llm)\n"
       "  --no-think             thinking off (the default)\n"
       "  --show-prompt          print the rendered prompt (stdout) and exit; no model load\n"
@@ -196,8 +210,10 @@ Options parse_args(int argc, char** argv) {
     else if (key == "--no-stats") o.no_stats = true;
     else if (key == "-v" || key == "--verbose") o.verbose = true;
     else if (key == "--front") o.front = val();
-    else if (key == "-n" || key == "--predict" || key == "--max-tokens" || key == "--max-new-tokens")
+    else if (key == "-n" || key == "--predict" || key == "--max-tokens" || key == "--max-new-tokens") {
       o.max_new = parse_int(val(), key);
+      o.max_new_set = true;
+    }
     else if (key == "-c" || key == "--ctx-size" || key == "--max-context" || key == "--ctx")
       o.ctx = parse_int(val(), key);
     else if (key == "-t" || key == "--threads") o.threads = parse_int(val(), key);
@@ -520,17 +536,55 @@ int main(int argc, char** argv) {
   try {
     const Options o = parse_args(argc, argv);
     check_model_dir(o.model);
+    if (rcdl::llm::isUnlimitedSvgModel(o.model)) {
+      if (!o.decide.empty()) throw std::runtime_error("Unlimited-SVG does not take --decide");
+      if (o.show_prompt || o.tokenize)
+        throw std::runtime_error("Unlimited-SVG does not support --show-prompt / --tokenize");
+      if (o.has_prompt == false)
+        throw std::runtime_error("Unlimited-SVG needs -p/--prompt TEXT (for example -p \"SVG:\") and one --image PATH");
+      if (o.images.size() != 1)
+        throw std::runtime_error("Unlimited-SVG needs exactly one --image PATH");
+      auto gen = UnlimitedSvgGenerator::load(o.model, o.threads);
+      const int max_new = o.max_new_set ? o.max_new : 4096;
+      const auto t0 = std::chrono::steady_clock::now();
+      const std::string out = gen.generate(o.images[0], o.prompt, max_new, o.ctx, [](const std::string& piece) {
+        std::fwrite(piece.data(), 1, piece.size(), stdout);
+        std::fflush(stdout);
+      });
+      const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+      if (out.empty() || out.back() != '\n') std::fputc('\n', stdout);
+      std::fflush(stdout);
+      std::string accel;
+      if (gen.usingNpuVision()) accel += ", NPU vision";
+      if (gen.usingNpuText()) accel += ", NPU text";
+      if (accel.empty()) accel = " vision";
+      std::fprintf(stderr, "rcdl-cli: Unlimited-SVG generated %zu bytes in %.1f s (CPU%s)\n", out.size(), sec,
+                   accel.c_str());
+      return 0;
+    }
     if (!o.decide.empty()) {
-      StartLuxDecider dec = StartLuxDecider::load(o.model, make_load_options(o));
       std::string req;
+      std::string base_dir;
       if (o.decide == "-") {
         req.assign(std::istreambuf_iterator<char>(std::cin), std::istreambuf_iterator<char>());
       } else {
         std::ifstream f(o.decide, std::ios::binary);
         if (!f) throw std::runtime_error("cannot open request file " + o.decide);
         req.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+        const size_t slash = o.decide.find_last_of('/');
+        if (slash != std::string::npos) base_dir = slash == 0 ? "/" : o.decide.substr(0, slash);
       }
-      const std::string resp = dec.decide(req);
+      std::string resp;
+      if (isJevDecisionModel(o.model)) {
+        JevDecider dec = JevDecider::load(o.model, make_load_options(o));
+        resp = dec.decide(req, base_dir);
+      } else if (isSageDecisionModel(o.model)) {
+        SageDecider dec = SageDecider::load(o.model, make_load_options(o));
+        resp = dec.decide(req);
+      } else {
+        StartLuxDecider dec = StartLuxDecider::load(o.model, make_load_options(o));
+        resp = dec.decide(req);
+      }
       std::fwrite(resp.data(), 1, resp.size(), stdout);
       std::fputc('\n', stdout);
       return 0;

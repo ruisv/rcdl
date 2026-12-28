@@ -65,7 +65,7 @@ const Tensor& WeightFile::get(const std::string& name, const char* dtype, const 
     if (t.name != name) continue;
     if (t.dtype != dtype) throw Error(-1, "RCDL llm: " + name + " is " + t.dtype + ", " + dtype + " expected");
     if (!shape.empty() && t.shape != shape) throw Error(-1, "RCDL llm: " + name + " has an unexpected shape");
-    const size_t el = t.dtype == "F32" ? 4 : t.dtype == "F16" ? 2 : 1;
+    const size_t el = t.dtype == "F32" ? 4 : (t.dtype == "F16" || t.dtype == "BF16") ? 2 : 1;
     if (size_t(t.numel()) * el != t.bytes) throw Error(-1, "RCDL llm: " + name + ": size and shape disagree");
     return t;
   }

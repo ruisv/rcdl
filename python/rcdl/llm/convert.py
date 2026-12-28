@@ -23,8 +23,10 @@ numpy is needed: the checkpoint is read with a small safetensors reader.
 from __future__ import annotations
 
 import argparse
+import ast
 import hashlib
 import json
+import math
 import os
 import shutil
 import struct
@@ -79,12 +81,21 @@ class SafeTensors:
             raise ValueError(f"{k}: dtype {dt} not handled")
         return x.reshape(meta["shape"])
 
+    def raw_bf16(self, k) -> np.ndarray:
+        """A BF16 tensor's raw uint16 bits (the values as the checkpoint stores them)."""
+        mm, base, meta = self.index[k]
+        if meta["dtype"] != "BF16":
+            raise ValueError(f"{k}: dtype {meta['dtype']} is not BF16")
+        a, b = meta["data_offsets"]
+        return mm[base + a: base + b].view("<u2").reshape(meta["shape"])
+
 
 def write_safetensors(path, tensors, metadata=None):
     """tensors: list of (name, ndarray) in file order (the engine's load order)."""
     head, off = {}, 0
     for name, a in tensors:
-        dt = {np.dtype(np.float16): "F16", np.dtype(np.float32): "F32", np.dtype(np.int8): "I8"}[a.dtype]
+        dt = {np.dtype(np.float16): "F16", np.dtype(np.float32): "F32", np.dtype(np.int8): "I8",
+              np.dtype(np.uint16): "BF16"}[a.dtype]
         head[name] = {"dtype": dt, "shape": list(a.shape), "data_offsets": [off, off + a.nbytes]}
         off += a.nbytes
         off += (-off) % 64  # every tensor 64-byte aligned in the file
@@ -175,10 +186,18 @@ def change_notice(m):
                  (", after Hadamard rotations of the residual stream and of some layers' inputs" if rotated else "")}
     how = how.get(m.get("precision"), "in int4 and int8")
     v = m.get("vision") or {}
-    made = [f for f in (v.get("file"), v.get("tables")) if f]  # (an encoder attached later: made here, not copied)
+    vision_made = [f for f in (v.get("file"), v.get("tables")) if f]
+    audio_made = (m.get("audio") or {}).get("weights")
+    made = vision_made + ([audio_made] if audio_made else [])  # (an encoder attached later: made here, not copied)
     same = [f for f in m.get("files", {}) if f not in ("weights.safetensors", "LICENSE", *made)]
-    encoder = (f" `{made[0]}` is the model's vision encoder, compiled for the NPU in float16 by RCDL's compiler, and "
-               f"`{made[1]}` holds the tables it needs, computed from the model's weights." if len(made) == 2 else "")
+    encoder = (f" `{vision_made[0]}` is the model's vision encoder, compiled for the NPU in float16 by RCDL's "
+               f"compiler, and `{vision_made[1]}` holds the tables it needs, computed from the model's weights."
+               if len(vision_made) == 2 else "")
+    if audio_made:
+        rotated_heads = (m.get("audio") or {}).get("head_basis") == "rotated"
+        encoder += (f" `{audio_made}` holds the audio encoder, adaptor and decision-head weights in float32"
+                    + (" (the decision heads turned into the rotated residual basis)" if rotated_heads else "")
+                    + ", and the checkpoint's mel filter bank.")
     paras = [f"This directory holds a conversion of {name}{rev}, made by RCDL (https://github.com/ruisv/rcdl). It "
              "stays under the original model's license, in `LICENSE`. The model's publisher did not make or review "
              "this conversion.",
@@ -302,14 +321,20 @@ def to_w8(W):
     return q, s.astype(np.float32)
 
 
-def qwen35(src: SafeTensors, cfg: dict, precision: str, rotate: bool = True, seed: int = 0, w4: str = ""):
+def qwen35(src: SafeTensors, cfg: dict, precision: str, rotate: bool = True, seed: int = 0, w4: str = "",
+           tied_override=None):
     t = cfg["text_config"]
     # Qwen3.5 (hybrid: Gated DeltaNet and gated attention, norms scaled by 1 + w) or a dense model
     # (attention only, no output gate, norms scaled by w): Qwen3, or PaddleOCR-VL's ERNIE-4.5
     # decoder (no query / key norms, a vocabulary head of its own, contiguous multimodal RoPE
     # sections); the same engine runs them all.
     hybrid = "layer_types" in t and "linear_num_value_heads" in t
-    pre = "model.language_model." if any(k.startswith("model.language_model.") for k in src.index) else "model."
+    if any(k.startswith("model.language_model.") for k in src.index):
+        pre = "model.language_model."
+    elif any(k.startswith("language_model.") for k in src.index):  # Jev-Tiny: the text model has no AR head
+        pre = "language_model."
+    else:
+        pre = "model."
     H, L, I = t["hidden_size"], t["num_hidden_layers"], t["intermediate_size"]
     loops = len(t["loop_loss_weights"]) + 1 if t.get("loop_loss_weights") else int(t.get("num_loops", 1))
     if loops < 1 or loops > 4:
@@ -326,7 +351,8 @@ def qwen35(src: SafeTensors, cfg: dict, precision: str, rotate: bool = True, see
     off = 1.0 if hybrid else 0.0  # the norms' factor is off + w
     qk_norm = f"{pre}layers.{[i for i, x in enumerate(types) if x != 'linear_attention'][0]}.self_attn.q_norm.weight" \
         in src.index
-    tied = bool(t.get("tie_word_embeddings", cfg.get("tie_word_embeddings", True)))
+    tied = (bool(tied_override) if tied_override is not None else
+            bool(t.get("tie_word_embeddings", cfg.get("tie_word_embeddings", True))))
     stats = {"zeroed": 0, "subnormal": 0, "max_w8_scale": 0.0}
     out = []
     if precision == "w4" and (not rotate or seed != 0 or not w4):
@@ -841,16 +867,380 @@ def lfm3(src: SafeTensors, cfg: dict, precision: str, rotate: bool = True, seed:
     return out, config, stats
 
 
+def sage_settings(src_dir, cfg):
+    """Sage-Decision-1.5's settings: the attention policy from config.json's
+    sage_decision_attention, and the constants its inference.py fixes (model name, temperature,
+    answer codebook size, system prompt, decision marker). The language model is Qwen3.5
+    (converted by qwen35), with the global attention layers read non-causally over a prompt."""
+    policy = cfg.get("sage_decision_attention")
+    if not isinstance(policy, dict):
+        raise ValueError("config.json: sage_decision_attention must be an object")
+    if policy.get("version") != 1:
+        raise ValueError(f"config.json: sage_decision_attention version {policy.get('version')!r} is not handled")
+    mode = policy.get("mode")
+    if mode not in ("causal", "noncausal_full_attention"):
+        raise ValueError(f"config.json: unknown sage_decision_attention mode {mode!r}")
+    if policy.get("head", "marker") != "marker":
+        raise ValueError(f"config.json: sage_decision_attention head {policy.get('head')!r} is not handled")
+    t = cfg["text_config"]
+    types = t.get("layer_types", [])
+    full = sum(1 for x in types if x == "full_attention")
+    linear = sum(1 for x in types if x == "linear_attention")
+    if "full_attention_layers" in policy and int(policy["full_attention_layers"]) != full:
+        raise ValueError(f"config.json: sage_decision_attention full_attention_layers is "
+                         f"{policy['full_attention_layers']} but layer_types has {full} full_attention layers")
+    if "gated_delta_net_layers" in policy and int(policy["gated_delta_net_layers"]) != linear:
+        raise ValueError(f"config.json: sage_decision_attention gated_delta_net_layers is "
+                         f"{policy['gated_delta_net_layers']} but layer_types has {linear} linear_attention layers")
+    ipath = os.path.join(src_dir, "inference.py")
+    if not os.path.exists(ipath):
+        raise ValueError("Sage-Decision: inference.py is missing from the checkpoint folder "
+                         "(its constants set the temperature, codebook and prompt)")
+    with open(ipath, encoding="utf-8") as f:
+        tree = ast.parse(f.read(), filename=ipath)
+    names = ("MODEL_NAME", "DEFAULT_TEMPERATURE", "CODEBOOK_CAPACITY", "SYSTEM_PROMPT", "DECISION_TOKEN",
+             "OPTION_TOKEN")
+    vals = {}
+    for node in tree.body:
+        if (isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)
+                and node.targets[0].id in names):
+            try:
+                vals[node.targets[0].id] = ast.literal_eval(node.value)
+            except (ValueError, SyntaxError):
+                pass
+    missing = [n for n in names if n not in vals]
+    if missing:
+        raise ValueError("inference.py: Sage-Decision constants missing: " + ", ".join(missing))
+    temperature = float(vals["DEFAULT_TEMPERATURE"])
+    if not math.isfinite(temperature) or temperature <= 0:
+        raise ValueError("inference.py: DEFAULT_TEMPERATURE must be finite and positive")
+    capacity = int(vals["CODEBOOK_CAPACITY"])
+    if capacity < 1:
+        raise ValueError("inference.py: CODEBOOK_CAPACITY must be positive")
+    if not isinstance(vals["MODEL_NAME"], str) or not vals["MODEL_NAME"]:
+        raise ValueError("inference.py: MODEL_NAME must be a nonempty string")
+    if not isinstance(vals["SYSTEM_PROMPT"], str):
+        raise ValueError("inference.py: SYSTEM_PROMPT must be a string")
+    if not isinstance(vals["DECISION_TOKEN"], str) or not vals["DECISION_TOKEN"]:
+        raise ValueError("inference.py: DECISION_TOKEN must be a nonempty string")
+    if not isinstance(vals["OPTION_TOKEN"], str) or not vals["OPTION_TOKEN"]:
+        raise ValueError("inference.py: OPTION_TOKEN must be a nonempty string")
+    return {"mode": mode, "temperature": temperature, "codebook_capacity": capacity,
+            "model": vals["MODEL_NAME"], "system_prompt": vals["SYSTEM_PROMPT"],
+            "marker_token": vals["DECISION_TOKEN"], "option_token": vals["OPTION_TOKEN"]}
+
+
+def jev_audio_tensors(src: SafeTensors, src_dir: str, cfg: dict, rot):
+    """Qwen-Audio-3.1-Jev-Tiny's audio encoder, adaptor, decision heads and mel filter bank, in the
+    layout jev.cc reads (float32): every linear weight transposed to [in][out] for sgemm, the decision
+    heads in the text engine's residual basis when the text model is rotated."""
+    a = cfg.get("audio_config")
+    if not isinstance(a, dict):
+        raise ValueError("Jev: audio_config missing in config.json")
+    need = ("input_size", "encoder_dim", "conv_dim", "attention_heads", "kv_heads", "head_dim", "num_blocks",
+            "intermediate_size", "block_causal_size", "rms_norm_eps", "rope_theta", "adaptor_downsample_rate",
+            "adaptor_num_layers", "adaptor_ffn_dim", "window_size", "bin_threshold", "max_windows_per_batch")
+    missing = [k for k in need if k not in a]
+    if missing:
+        raise ValueError("Jev: audio_config is missing " + ", ".join(missing))
+    if int(a["adaptor_num_layers"]) != 0:
+        raise ValueError("Jev-Tiny: an audio adaptor with attention layers is not handled")
+    if int(a["adaptor_downsample_rate"]) < 1 or int(a["block_causal_size"]) < 1:
+        raise ValueError("Jev-Tiny: adaptor_downsample_rate and block_causal_size must be positive")
+    E, C, M = int(a["encoder_dim"]), int(a["conv_dim"]), int(a["input_size"])
+    nh, kvh, D = int(a["attention_heads"]), int(a["kv_heads"]), int(a["head_dim"])
+    qd, kd, L, I = nh * D, kvh * D, int(a["num_blocks"]), int(a["intermediate_size"])
+    K, FF = int(a["adaptor_downsample_rate"]), int(a["adaptor_ffn_dim"])
+    H = int(cfg["text_config"]["hidden_size"])
+    max_choice = int(cfg.get("max_choice_options", 64))
+    max_score = int(cfg.get("max_score_levels", 10))
+    out = []
+
+    def add(name, arr):
+        out.append((name, np.ascontiguousarray(arr, dtype=np.float32)))
+
+    def tensor(name, shape):
+        if name not in src.index:
+            raise ValueError(f"Jev-Tiny: {name} missing in the checkpoint")
+        x = src.get(name)
+        if tuple(x.shape) != tuple(shape):
+            raise ValueError(f"Jev-Tiny: {name} has shape {tuple(x.shape)}, expected {tuple(shape)}")
+        return x
+
+    def wt(name, key, shape):  # [out][in] -> [in][out]
+        add(name, tensor(key, shape).T)
+
+    # Whisper log-mel front end (n_fft 400, hop 160, 16 kHz, 128 mel bins)
+    npz_path = os.path.join(src_dir, "mel_filters.npz")
+    if not os.path.exists(npz_path):
+        raise ValueError("Jev-Tiny: mel_filters.npz missing in the checkpoint folder")
+    with np.load(npz_path, allow_pickle=False) as z:
+        if "mel_128" not in z.files:
+            raise ValueError("Jev-Tiny: mel_filters.npz has no mel_128 array")
+        mel = np.asarray(z["mel_128"], dtype=np.float32)
+    if mel.shape != (M, 201):
+        raise ValueError(f"Jev-Tiny: mel_filters.npz mel_128 has shape {mel.shape}, expected {(M, 201)}")
+    add("mel_filters", mel)
+
+    c1 = tensor("audio_encoder.conv1.conv.weight", (C, M, 3))
+    add("conv1.wt", c1.reshape(C, M * 3).T)
+    add("conv1.bias", tensor("audio_encoder.conv1.conv.bias", (C,)))
+    c2 = tensor("audio_encoder.conv2.conv.weight", (E, C, 3))
+    add("conv2.wt", c2.reshape(E, C * 3).T)
+    add("conv2.bias", tensor("audio_encoder.conv2.conv.bias", (E,)))
+    for i in range(L):
+        p = f"audio_encoder.layers.{i}."
+        add(f"l{i}.in_norm", tensor(p + "input_layernorm.weight", (E,)))
+        add(f"l{i}.post_norm", tensor(p + "post_attention_layernorm.weight", (E,)))
+        add(f"l{i}.q_norm", tensor(p + "self_attn.q_norm.weight", (D,)))
+        add(f"l{i}.k_norm", tensor(p + "self_attn.k_norm.weight", (D,)))
+        wt(f"l{i}.q.wt", p + "self_attn.q_proj.weight", (qd, E))
+        wt(f"l{i}.k.wt", p + "self_attn.k_proj.weight", (kd, E))
+        wt(f"l{i}.v.wt", p + "self_attn.v_proj.weight", (kd, E))
+        wt(f"l{i}.o.wt", p + "self_attn.o_proj.weight", (E, qd))
+        wt(f"l{i}.gate.wt", p + "mlp.gate_proj.weight", (I, E))
+        wt(f"l{i}.up.wt", p + "mlp.up_proj.weight", (I, E))
+        wt(f"l{i}.down.wt", p + "mlp.down_proj.weight", (E, I))
+    add("norm", tensor("audio_encoder.norm.weight", (E,)))
+    wt("adaptor.l1.wt", "audio_adaptor.linear1.weight", (FF, E * K))
+    add("adaptor.l1.bias", tensor("audio_adaptor.linear1.bias", (FF,)))
+    wt("adaptor.l2.wt", "audio_adaptor.linear2.weight", (H, FF))
+    add("adaptor.l2.bias", tensor("audio_adaptor.linear2.bias", (H,)))
+    for name, rows in (("choice", max_choice), ("noul", 1), ("score", max_score)):
+        W = tensor(f"jev_decision_head.{name}.weight", (rows, H)).astype(np.float64)
+        if rot is not None:
+            W = rot.residual(W, 1)  # W Q: the hidden state comes out of finalNorm in the stream's basis
+        add(f"head.{name}.wt", W.T)
+        add(f"head.{name}.bias", tensor(f"jev_decision_head.{name}.bias", (rows,)))
+    return out
+
+
+def convert_unlimited_svg(src_dir, dst_dir, precision, source, license_file):
+    """baidu/Unlimited-SVG: a 12-layer DeepSeek-V2-style MoE text model (standard MHA, 64 routed
+    experts top-6 + 2 shared, dense first layer) with DeepEncoder (SAM ViT-B + CLIP ViT-L/14) and
+    a linear projector. Writes text.safetensors (int8 per output channel + float32 scales; the
+    embedding and router gates stay bfloat16), vision.safetensors (the vision towers' bfloat16
+    weights) and a model.json whose "unlimited_svg" block describes the layout."""
+    t0 = time.time()
+    if precision != "w8":
+        raise ValueError("Unlimited-SVG: only --precision w8 is handled")
+    cfg = json.load(open(os.path.join(src_dir, "config.json"), encoding="utf-8"))
+    lang = cfg.get("language_config") or cfg
+    want = {"hidden_size": 1280, "num_hidden_layers": 12, "num_attention_heads": 10,
+            "num_key_value_heads": 10, "vocab_size": 129280, "intermediate_size": 6848,
+            "moe_intermediate_size": 896, "n_routed_experts": 64, "num_experts_per_tok": 6,
+            "n_shared_experts": 2, "first_k_dense_replace": 1}
+    for k, v in want.items():
+        if int(lang.get(k, cfg.get(k, -1))) != v:
+            raise ValueError(f"Unlimited-SVG: {k} is {lang.get(k, cfg.get(k))!r}, expected {v}")
+    if lang.get("use_mla", cfg.get("use_mla", True)):
+        raise ValueError("Unlimited-SVG: multi-latent attention is not handled (MHA expected)")
+    for k, default, want_v in (("moe_layer_freq", 1, 1), ("norm_topk_prob", False, False),
+                               ("topk_method", "greedy", "greedy"), ("scoring_func", "softmax", "softmax"),
+                               ("hidden_act", "silu", "silu"), ("tie_word_embeddings", False, False)):
+        got = lang.get(k, cfg.get(k, default))
+        if got != want_v:
+            raise ValueError(f"Unlimited-SVG: {k} is {got!r}, expected {want_v!r}")
+    if float(lang.get("routed_scaling_factor", cfg.get("routed_scaling_factor", 1.0))) != 1.0:
+        raise ValueError("Unlimited-SVG: only routed_scaling_factor 1.0 is handled")
+    if float(lang.get("rms_norm_eps", cfg.get("rms_norm_eps", 1e-6))) != 1e-6:
+        raise ValueError("Unlimited-SVG: only rms_norm_eps 1e-6 is handled")
+    if float(lang.get("rope_theta", cfg.get("rope_theta", 10000.0))) != 10000.0:
+        raise ValueError("Unlimited-SVG: only rope_theta 10000 is handled")
+    vc = cfg.get("vision_config") or {}
+    widths = vc.get("width") or {}
+    sam_cfg = widths.get("sam_vit_b") or {}
+    clip_cfg = widths.get("clip-l-14-224") or {}
+    if (int(vc.get("image_size", 0)) != 1024 or int(sam_cfg.get("layers", 0)) != 12 or
+            int(sam_cfg.get("width", 0)) != 768 or int(sam_cfg.get("heads", 0)) != 12 or
+            list(sam_cfg.get("global_attn_indexes") or []) != [2, 5, 8, 11] or
+            int(clip_cfg.get("layers", 0)) != 24 or int(clip_cfg.get("width", 0)) != 1024 or
+            int(clip_cfg.get("heads", 0)) != 16):
+        raise ValueError("Unlimited-SVG: unexpected vision_config (SAM ViT-B + CLIP ViT-L/14 expected)")
+    proj = cfg.get("projector_config") or {}
+    if (proj.get("projector_type") != "linear" or int(proj.get("input_dim", 0)) != 2048 or
+            int(proj.get("n_embed", 0)) != 1280):
+        raise ValueError("Unlimited-SVG: unexpected projector_config (linear 2048 -> 1280 expected)")
+
+    files = sorted(f for f in os.listdir(src_dir) if f.endswith(".safetensors"))
+    if not files:
+        raise ValueError(f"no .safetensors in {src_dir}")
+    src = SafeTensors([os.path.join(src_dir, f) for f in files])
+    for f in ("tokenizer.json", "tokenizer_config.json", "LICENSE"):
+        if not os.path.exists(os.path.join(src_dir, f)):
+            raise ValueError(f"Unlimited-SVG: {f} missing in {src_dir}")
+
+    def req(key, shape=None):
+        if key not in src.index:
+            raise ValueError(f"Unlimited-SVG: {key} missing in the checkpoint")
+        if shape is not None:
+            meta = src.index[key][2]
+            if tuple(meta["shape"]) != tuple(shape):
+                raise ValueError(f"Unlimited-SVG: {key} has shape {tuple(meta['shape'])}, expected {tuple(shape)}")
+        return key
+
+    def q8_rows(W):
+        W = np.asarray(W, dtype=np.float32)
+        s = np.abs(W).max(axis=1) / 127.0
+        s[s == 0] = 1.0
+        q = np.clip(np.rint(W / s[:, None]), -127, 127).astype(np.int8)
+        return q, s.astype(np.float32)
+
+    H, L, V = 1280, 12, 129280
+    text, vision = [], []
+
+    def add_q(name, key, shape):
+        req(key, shape)
+        q, s = q8_rows(src.get(key))
+        text.append((name, q))
+        text.append((name + ".scale", s))
+
+    def add_f32(name, key, shape):
+        req(key, shape)
+        text.append((name, np.asarray(src.get(key), dtype=np.float32)))
+
+    req("model.embed_tokens.weight", (V, H))
+    text.append(("embed", src.raw_bf16("model.embed_tokens.weight")))
+    add_q("lm_head", "lm_head.weight", (V, H))
+    for i in range(L):
+        p = f"model.layers.{i}."
+        add_f32(f"layers.{i}.in_norm", p + "input_layernorm.weight", (H,))
+        add_f32(f"layers.{i}.post_norm", p + "post_attention_layernorm.weight", (H,))
+        for part in ("q", "k", "v", "o"):
+            add_q(f"layers.{i}.attn.{part}", p + f"self_attn.{part}_proj.weight", (H, H))
+        if i < 1:  # dense first layer
+            add_q(f"layers.{i}.dense.gate", p + "mlp.gate_proj.weight", (6848, H))
+            add_q(f"layers.{i}.dense.up", p + "mlp.up_proj.weight", (6848, H))
+            add_q(f"layers.{i}.dense.down", p + "mlp.down_proj.weight", (H, 6848))
+        else:
+            text.append((f"layers.{i}.router", src.raw_bf16(req(p + "mlp.gate.weight", (64, H)))))
+            for part, rows, K in (("gate", 896, H), ("up", 896, H), ("down", H, 896)):
+                Q = np.empty((64, rows, K), dtype=np.int8)
+                S = np.empty((64, rows), dtype=np.float32)
+                for e in range(64):
+                    key = req(p + f"mlp.experts.{e}.{part}_proj.weight", (rows, K))
+                    q, s = q8_rows(src.get(key))
+                    Q[e] = q
+                    S[e] = s
+                text.append((f"layers.{i}.experts.{part}", Q))
+                text.append((f"layers.{i}.experts.{part}.scale", S))
+            add_q(f"layers.{i}.shared.gate", p + "mlp.shared_experts.gate_proj.weight", (1792, H))
+            add_q(f"layers.{i}.shared.up", p + "mlp.shared_experts.up_proj.weight", (1792, H))
+            add_q(f"layers.{i}.shared.down", p + "mlp.shared_experts.down_proj.weight", (H, 1792))
+    add_f32("norm", "model.norm.weight", (H,))
+
+    for k in sorted(src.index):
+        if k.startswith(("model.sam_model.", "model.vision_model.", "model.projector.")) or \
+                k in ("model.image_newline", "model.view_seperator"):
+            meta = src.index[k][2]
+            if meta["dtype"] != "BF16":
+                raise ValueError(f"Unlimited-SVG: vision tensor {k} is {meta['dtype']}, BF16 expected")
+            vision.append((k, src.raw_bf16(k)))
+    for k in ("model.sam_model.patch_embed.proj.weight", "model.sam_model.patch_embed.proj.bias",
+              "model.sam_model.pos_embed", "model.sam_model.neck.0.weight", "model.sam_model.neck.1.weight",
+              "model.sam_model.neck.1.bias", "model.sam_model.neck.2.weight", "model.sam_model.neck.3.weight",
+              "model.sam_model.neck.3.bias", "model.sam_model.net_2.weight", "model.sam_model.net_3.weight",
+              "model.vision_model.embeddings.class_embedding",
+              "model.vision_model.embeddings.position_embedding.weight",
+              "model.vision_model.pre_layrnorm.weight", "model.vision_model.pre_layrnorm.bias",
+              "model.projector.layers.weight", "model.projector.layers.bias",
+              "model.image_newline", "model.view_seperator"):
+        if k not in src.index:
+            raise ValueError(f"Unlimited-SVG: {k} missing in the checkpoint")
+
+    os.makedirs(dst_dir, exist_ok=True)
+    write_safetensors(os.path.join(dst_dir, "text.safetensors"), text,
+                      {"format": "rcdl-llm-unlimited-svg-text", "version": 1})
+    del text
+    write_safetensors(os.path.join(dst_dir, "vision.safetensors"), vision,
+                      {"format": "rcdl-llm-unlimited-svg-vision", "version": 1})
+    del vision
+    copied = ["tokenizer.json", "tokenizer_config.json", "LICENSE"]
+    for f in copied:
+        shutil.copyfile(os.path.join(src_dir, f), os.path.join(dst_dir, f))
+    tok = json.load(open(os.path.join(src_dir, "tokenizer.json"), encoding="utf-8"))
+    tcfg = json.load(open(os.path.join(src_dir, "tokenizer_config.json"), encoding="utf-8"))
+    special = {a["content"]: a["id"] for a in tok.get("added_tokens", [])}
+    if special.get("<image>") != 128815:
+        raise ValueError("Unlimited-SVG: tokenizer has no <image> token 128815")
+    src_name = source or "baidu/Unlimited-SVG"
+    manifest = {
+        "format": "rcdl-llm",
+        "version": 1,
+        "arch": "unlimited_svg",
+        "precision": "w8",
+        "config": {
+            "hidden": H, "layers": L, "vocab": V, "rms_eps": 1e-6,
+            "attention": {"heads": 10, "kv_heads": 10, "head_dim": 128, "rope_theta": 10000.0,
+                          "max_position_embeddings": 32768},
+            "mlp": {"hidden_act": "silu", "dense_layers": 1, "dense_intermediate": 6848,
+                    "moe_intermediate": 896, "n_experts": 64, "top_k": 6,
+                    "n_shared_experts": 2, "shared_intermediate": 1792,
+                    "scoring_func": "softmax", "norm_topk_prob": False, "routed_scaling_factor": 1.0},
+            "quant": {"text_weights": "int8 symmetric per output channel",
+                      "activations": "int8 symmetric per token (decode); float32 (prefill)",
+                      "embedding": "BF16", "router_gates": "BF16", "vision_weights": "BF16"},
+        },
+        "tokenizer": {"file": "tokenizer.json", "chat_dialect": "deepseek",
+                      "stop_ids": [1], "eos": tcfg.get("eos_token"),
+                      "special": {k: v for k, v in special.items() if k.startswith("<")}},
+        "files": {f: sha256(os.path.join(dst_dir, f))
+                  for f in ["text.safetensors", "vision.safetensors"] + copied},
+        "source": {"files": {f: os.path.getsize(os.path.join(src_dir, f)) for f in files},
+                   "name": src_name},
+        "unlimited_svg": {
+            "image_size": 1024, "image_token_id": 128815, "bos_id": 0, "eos_id": 1,
+            "prompt_text": " SVG:", "text_weights": "text.safetensors",
+            "vision_weights": "vision.safetensors",
+            "text": {"hidden": H, "layers": L, "vocab": V, "heads": 10, "kv_heads": 10, "head_dim": 128,
+                     "rope_theta": 10000.0, "rms_eps": 1e-6, "dense_layers": 1,
+                     "dense_intermediate": 6848, "moe_intermediate": 896, "n_experts": 64,
+                     "top_k": 6, "shared_experts": 2, "shared_intermediate": 1792,
+                     "scoring_func": "softmax", "topk_method": "greedy", "norm_topk_prob": False,
+                     "routed_scaling_factor": 1.0, "hidden_act": "silu"},
+            "sam": {"image_size": 1024, "patch_size": 16, "embed_dim": 768, "depth": 12,
+                    "heads": 12, "window_size": 14, "global_attn_indexes": [2, 5, 8, 11]},
+            "clip": {"image_size": 224, "patch_size": 14, "hidden": 1024, "layers": 24,
+                     "heads": 16, "intermediate": 4096, "layernorm_eps": 1e-5,
+                     "pre_layernorm_eps": 1e-5},
+            "projector": {"input_dim": 2048, "n_embed": 1280, "type": "linear"},
+            "image_newline": "model.image_newline", "view_separator": "model.view_seperator",
+        },
+    }
+    rev = hf_revision(src_dir)
+    if rev:
+        manifest["source"]["revision"] = rev
+    with open(os.path.join(dst_dir, "model.json"), "w", encoding="utf-8") as f:
+        json.dump(manifest, f, indent=1, ensure_ascii=False)
+    notice = (
+        "# What RCDL changed\n\n"
+        f"This directory holds a conversion of {src_name} made by RCDL (https://github.com/ruisv/rcdl). "
+        "It stays under the original model's license, in `LICENSE`. The model's publisher did not make or review "
+        "this conversion.\n\n"
+        "Changed: `text.safetensors` holds the text model's weights in int8 with a scale per output channel "
+        "(the embedding table and the MoE router gates stay bfloat16); `vision.safetensors` holds the SAM ViT-B, "
+        "CLIP ViT-L/14, projector and image marker weights in bfloat16; `model.json` was written by RCDL.\n\n"
+        "Copied unchanged from the checkpoint: `tokenizer.json`, `tokenizer_config.json`, `LICENSE`.\n")
+    with open(os.path.join(dst_dir, "NOTICE.md"), "w", encoding="utf-8") as f:
+        f.write(notice)
+    print(f"{dst_dir}: text {os.path.getsize(os.path.join(dst_dir, 'text.safetensors')) / 1e9:.2f} GB, "
+          f"vision {os.path.getsize(os.path.join(dst_dir, 'vision.safetensors')) / 1e9:.2f} GB, "
+          f"{time.time() - t0:.0f} s", file=sys.stderr)
+    return manifest
+
+
 def convert(src_dir, dst_dir, precision="fp16", rotate=True, seed=0, w4="", source="", license_file=""):
     t0 = time.time()
     cfg = json.load(open(os.path.join(src_dir, "config.json"), encoding="utf-8"))
     arch = (cfg.get("architectures") or [""])[0]
+    if arch in ("UnlimitedSVGForCausalLM", "DeepseekOCRForCausalLM"):
+        return convert_unlimited_svg(src_dir, dst_dir, precision, source, license_file)
     if arch not in ("Qwen3_5ForConditionalGeneration", "Qwen3_5ForCausalLM", "Qwen3ForCausalLM",
                     "Qwen3VLForConditionalGeneration", "Lfm3ForCausalLM",
                     "Lfm3VlForConditionalGeneration", "D1Model", "PaddleOCRVLForConditionalGeneration",
-                    "LlamaForCausalLM", "NanbeigeForCausalLM", "Spark2_5ForCausalLM"):
+                    "LlamaForCausalLM", "NanbeigeForCausalLM", "Spark2_5ForCausalLM", "JevForAudioDecision"):
         raise ValueError(f"architecture {arch!r}: Qwen3.5 (hybrid), dense Qwen3 / Qwen3-VL, LFM3, LFM3-VL, d1, "
-                         "PaddleOCR-VL, Llama (MiniCPM5), Nanbeige and Spark so far")
+                         "PaddleOCR-VL, Llama (MiniCPM5), Nanbeige, Spark and Qwen-Audio-Jev so far")
     # (PaddleOCR-VL: its ERNIE-4.5 decoder, a dense model; the vision tower goes through
     # python -m rcdl.llm.vision)
     ernie = arch == "PaddleOCRVLForConditionalGeneration"
@@ -858,6 +1248,7 @@ def convert(src_dir, dst_dir, precision="fp16", rotate=True, seed=0, w4="", sour
     nanbeige = arch == "NanbeigeForCausalLM"  # Nanbeige4.3: a dense looped model
     spark = arch == "Spark2_5ForCausalLM"     # Spark-X2.6: dense sliding/full attention, GELU, head gates
     qwen3_vl = arch == "Qwen3VLForConditionalGeneration"
+    jev = arch == "JevForAudioDecision"       # Qwen-Audio-3.1-Jev-Tiny: Qwen3.5 text + audio encoder + heads
     dense = qwen3_vl or arch == "Qwen3ForCausalLM" or ernie or llama or nanbeige or spark
     # (LFM3-VL and d1: the language model; the vision tower goes through python -m rcdl.llm.vision)
     liquid = arch in ("Lfm3ForCausalLM", "Lfm3VlForConditionalGeneration", "D1Model")
@@ -865,6 +1256,15 @@ def convert(src_dir, dst_dir, precision="fp16", rotate=True, seed=0, w4="", sour
     lfm3_vl = arch == "Lfm3VlForConditionalGeneration"
     if precision == "w4" and dense and not (qwen3_vl or arch == "Qwen3ForCausalLM"):
         raise ValueError(f"{arch}: dense w4 is supported only for Qwen3 and Qwen3-VL")
+    if jev:
+        if cfg.get("variant") != "tiny":
+            raise ValueError(f"Jev variant {cfg.get('variant')!r}: only tiny is handled "
+                             "(the base variant is MoE)")
+        tc = cfg.get("text_config")
+        if not isinstance(tc, dict) or tc.get("model_type") != "qwen3_5_text":
+            raise ValueError("Jev-Tiny: text_config must be qwen3_5_text")
+        if not isinstance(cfg.get("audio_config"), dict):
+            raise ValueError("Jev-Tiny: audio_config missing in config.json")
     if "text_config" not in cfg:
         cfg = {"text_config": cfg}
     if llama:  # the architecture name is every Llama's; the chat format and the stops here are MiniCPM5's only
@@ -874,7 +1274,8 @@ def convert(src_dir, dst_dir, precision="fp16", rotate=True, seed=0, w4="", sour
             raise ValueError("LlamaForCausalLM: only MiniCPM5 is handled, and this tokenizer is not MiniCPM5's")
     # New families: the license, and the publisher's notices and chat template, travel with the weights
     decides = os.path.exists(os.path.join(src_dir, "decision_config.json"))
-    licensed = llama or nanbeige or spark or decides
+    sage = isinstance(cfg.get("sage_decision_attention"), dict)
+    licensed = llama or nanbeige or spark or decides or sage or jev
     if license_file and not licensed:
         raise ValueError(f"--license: not used for {arch} (its folder carries the checkpoint's own LICENSE, or none)")
     if licensed and not license_file:
@@ -887,11 +1288,25 @@ def convert(src_dir, dst_dir, precision="fp16", rotate=True, seed=0, w4="", sour
     src = SafeTensors([os.path.join(src_dir, f) for f in files])
     if liquid:
         tensors, config, stats = lfm3(src, cfg, precision, rotate, seed, w4=w4)
+    elif jev:
+        tensors, config, stats = qwen35(src, cfg, precision, rotate, seed, w4, tied_override=True)
     else:
         tensors, config, stats = qwen35(src, cfg, precision, rotate, seed, w4)
     os.makedirs(dst_dir, exist_ok=True)
     wpath = os.path.join(dst_dir, "weights.safetensors")
     write_safetensors(wpath, tensors, {"format": "rcdl-llm", "version": FORMAT_VERSION})
+    audio_present = False
+    if jev:
+        rot = None
+        if precision in ("w8", "w4") and rotate:
+            g = config["gdn"]
+            at = config["attention"]
+            rot = Rotation(config["hidden"], g["v_heads"] * g["v_dim"], at["heads"] * at["head_dim"],
+                           config["intermediate"], seed)
+        audio_tensors = jev_audio_tensors(src, src_dir, cfg, rot)
+        write_safetensors(os.path.join(dst_dir, "audio.safetensors"), audio_tensors,
+                          {"format": "rcdl-llm-audio", "version": 1})
+        audio_present = True
     copied = ["tokenizer.json", "tokenizer_config.json"]
     for f in copied:
         if not os.path.exists(os.path.join(src_dir, f)):
@@ -909,9 +1324,18 @@ def convert(src_dir, dst_dir, precision="fp16", rotate=True, seed=0, w4="", sour
             if os.path.exists(os.path.join(src_dir, f)):
                 shutil.copyfile(os.path.join(src_dir, f), os.path.join(dst_dir, f))
                 copied.append(f)
+        if jev:  # Qwen-Audio-Jev's implementation notices travel with the weights
+            for f in ("THIRD_PARTY_NOTICES.md", "LICENSE_CODE.txt", "LICENSE_MEGATRON.txt"):
+                if os.path.exists(os.path.join(src_dir, f)):
+                    shutil.copyfile(os.path.join(src_dir, f), os.path.join(dst_dir, f))
+                    copied.append(f)
     tok = json.load(open(os.path.join(src_dir, "tokenizer.json"), encoding="utf-8"))
-    special = {a["content"]: a["id"] for a in tok.get("added_tokens", [])}
     tcfg = json.load(open(os.path.join(src_dir, "tokenizer_config.json"), encoding="utf-8"))
+    special = {a["content"]: a["id"] for a in tok.get("added_tokens", [])}
+    if jev:  # the audio tokens are only in tokenizer_config.json's added_tokens_decoder
+        for k, v in (tcfg.get("added_tokens_decoder") or {}).items():
+            if k.isdecimal() and isinstance(v, dict) and isinstance(v.get("content"), str):
+                special.setdefault(v["content"], int(k))
     stops = [special[s] for s in ("<|im_end|>", "<|endoftext|>") if s in special]
     if ernie:  # its replies close with eos (</s>), the template's own end of a turn
         stops = [special[tcfg["eos_token"]]]
@@ -947,6 +1371,48 @@ def convert(src_dir, dst_dir, precision="fp16", rotate=True, seed=0, w4="", sour
             raise ValueError("decision_config.json: a bidirectional (Instant) folder does not think: auto_think")
         decision = {"config": "decision_config.json", "prompt_attention": mode,
                     "format": dcfg.get("format"), "auto_think": dcfg.get("auto_think")}
+    if sage:
+        # Sage-Decision-1.5: the fields are scored in one prompt whose assistant turn holds a
+        # <decision> marker per field; the answer symbol's logit is read before each marker.
+        scfg = sage_settings(src_dir, cfg)
+        if scfg["marker_token"] not in special:
+            raise ValueError(f"tokenizer.json has no added token {scfg['marker_token']!r} "
+                             "(Sage-Decision's decision marker)")
+        decision = {"format": "sage-decision-1.5", "version": 1, "model": scfg["model"],
+                    "prompt_attention": scfg["mode"], "temperature": scfg["temperature"],
+                    "codebook_capacity": scfg["codebook_capacity"], "system_prompt": scfg["system_prompt"],
+                    "marker_token": scfg["marker_token"], "marker_token_id": special[scfg["marker_token"]],
+                    "option_token": scfg["option_token"]}
+    audio = None
+    if jev:
+        for name in ("<decide>", "<|audio_start|>", "<|audio_end|>"):
+            if name not in special:
+                raise ValueError(f"Jev-Tiny: tokenizer has no {name!r} token")
+        a = cfg["audio_config"]
+        audio = {
+            "format": "qwen-audio-jev-tiny", "model": "qwen-audio-3.1-jev-tiny",
+            "system_prompt": "You are an audio decision model. Base each answer on the supplied audio.",
+            "weights": "audio.safetensors",
+            "head_basis": "rotated" if config.get("quant", {}).get("rotation") else "native",
+            "sample_rate": 16000, "n_fft": 400, "hop_length": 160, "mel_bins": int(a["input_size"]),
+            "encoder_dim": int(a["encoder_dim"]), "conv_dim": int(a["conv_dim"]),
+            "attention_heads": int(a["attention_heads"]), "kv_heads": int(a["kv_heads"]),
+            "head_dim": int(a["head_dim"]), "layers": int(a["num_blocks"]),
+            "intermediate": int(a["intermediate_size"]), "block_causal_size": int(a["block_causal_size"]),
+            "rms_norm_eps": float(a["rms_norm_eps"]), "rope_theta": float(a["rope_theta"]),
+            "adaptor_downsample_rate": int(a["adaptor_downsample_rate"]),
+            "adaptor_ffn_dim": int(a["adaptor_ffn_dim"]),
+            "window_size": int(a["window_size"]), "bin_threshold": int(a["bin_threshold"]),
+            "max_windows_per_batch": int(a["max_windows_per_batch"]),
+            "max_choice_options": int(cfg.get("max_choice_options", 64)),
+            "max_score_levels": int(cfg.get("max_score_levels", 10)),
+            "decision_token": "<decide>", "decision_token_id": special["<decide>"],
+            "audio_start_token": "<|audio_start|>", "audio_start_id": special["<|audio_start|>"],
+            "audio_end_token": "<|audio_end|>", "audio_end_id": special["<|audio_end|>"],
+        }
+        if "<decide_streaming>" in special:
+            audio["streaming_token"] = "<decide_streaming>"
+            audio["streaming_token_id"] = special["<decide_streaming>"]
     manifest = {
         "format": "rcdl-llm",
         "version": 3 if qwen3_vl else format_version(config),
@@ -956,13 +1422,16 @@ def convert(src_dir, dst_dir, precision="fp16", rotate=True, seed=0, w4="", sour
         "tokenizer": {"file": "tokenizer.json", "chat_dialect": dialect,
                       "stop_ids": stops, "eos": tcfg.get("eos_token"),
                       "special": {k: v for k, v in special.items() if k.startswith("<")}},
-        "files": {f: sha256(os.path.join(dst_dir, f)) for f in ["weights.safetensors"] + copied},
+        "files": {f: sha256(os.path.join(dst_dir, f))
+                  for f in ["weights.safetensors"] + (["audio.safetensors"] if audio_present else []) + copied},
         "source": {"files": {f: os.path.getsize(os.path.join(src_dir, f)) for f in files}},
         "converter": {"fp16_rounded_to_zero": stats["zeroed"], "fp16_subnormal": stats["subnormal"]}
         if precision == "fp16" else {"largest_weight_scale": stats["max_w8_scale"]},
     }
     if decision is not None:
         manifest["decision"] = decision
+    if audio is not None:
+        manifest["audio"] = audio
     if d1:
         if "calibration.json" not in copied:
             raise ValueError(f"calibration.json missing in {src_dir}: d1's answers need its calibration")

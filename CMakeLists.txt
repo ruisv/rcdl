@@ -260,6 +260,9 @@ add_library(rcdl SHARED
   src/llm/vision_encoder.cc
   src/llm/image.cc
   src/llm/startlux.cc
+  src/llm/jev.cc
+  src/llm/unlimited_svg.cc
+  src/llm/sage.cc
   src/llm/tokenizer.cc
   src/llm/chat_format.cc
   src/llm/qwen35.cc)

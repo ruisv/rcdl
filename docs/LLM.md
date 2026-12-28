@@ -778,6 +778,42 @@ the first read-out is unsure, write a thought and read the letters again after i
 non-commercial purposes only, with attribution; commercial use needs a license from StartLux Labs. The conversion and
 quantization are RCDL's; StartLux Labs did not make or review them. RCDL itself is Apache-2.0.
 
+**Sage-Decision-1.5 models** (`include/rcdl/llm/sage.h`): `rcdl::llm::SageDecider::load(dir, options)` loads a
+converted Sage-Decision-1.5 folder and its `decide(request_json)` answers one request (`state`, named `questions` of
+`choice` / `noul` / `score`, optional `images`) with the same prompt, answer-symbol codebook (A-Z, a-z, 0-9 and
+single-token CJK symbols, 1,203 in all), temperature scaling and response JSON as Shanghai AI Laboratory's reference
+`inference.py`. One prompt holds the state, the decision schema and an assistant JSON skeleton with a `<decision>`
+marker per field; the full-attention layers read it without a causal mask (`Model::encode`'s state `-2`; the Gated
+DeltaNet layers stay causal) and each field's distribution is the softmax over its candidate symbols' logits at the
+position before its marker. `convert.py` reads the checkpoint's `config.json` (`sage_decision_attention`) and
+`inference.py` (model name, fitted temperature, prompt, marker), and records them in `model.json`'s `decision` block.
+A folder may carry a vision encoder (Qwen3.5's ViT, attached with `python -m rcdl.llm.vision attach`). The converted
+folders follow the checkpoint's Apache-2.0 `LICENSE`.
+
+**Qwen-Audio-3.1-Jev-Tiny models** (`include/rcdl/llm/jev.h`): `rcdl::llm::JevDecider::load(dir, options)` loads a
+converted Qwen-Audio-Jev-Tiny folder and its `decide(request_json)` answers one audio decision request: either the
+SDK's simple request (`task`, `question`, `criteria`, one or two `audio` paths, optional `question_id`, `audio_roles`,
+`score_values`) or the Transformers decision-pipeline request (`state`, `assets`, `questions`). The Whisper log-mel
+front end (16 kHz, 400-point FFT, 160 hop, 128 mel bins), the audio encoder and adaptor (five Qwen3
+attention/MLP layers and a 4x linear adaptor), and the decision heads run in float32 on the CPU; the Qwen3.5 text
+backbone runs on the NPU with the audio rows standing in for the `<|audio_start|>..<|audio_end|>` tokens, and the
+heads (`choice` / `noul` / `score`) are read at `<decide>` (`Model::encode`, `load_head=false`). Answer probabilities
+use the first N logits of the head (softmax), or the `noul` logit's sigmoid, matching `protocol.py`. Audio files are
+decoded with FFmpeg (relative paths in a request file resolve against its directory); inline base64 audio assets are
+accepted in pipeline requests. Streaming (`streaming: true`) is not supported. `convert.py` writes the audio encoder,
+adaptor, decision heads (turned into the rotated residual basis for w8) and mel filters to `audio.safetensors`, and
+records the configuration in `model.json`'s `audio` block; the converted folder follows the checkpoint's
+CC BY-NC-SA 4.0 `LICENSE`. `rcdl-cli --decide` chooses `JevDecider` for these folders, `SageDecider` for
+Sage-Decision-1.5 ones and `StartLuxDecider` for StartLux ones.
+
+```bash
+rcdl-cli -m sage-decision-1.5-0.8b-w8 --decide request.json
+```
+
+```bash
+rcdl-cli -m qwen-audio-3.1-jev-tiny-w8 --decide audio_request.json
+```
+
 ```bash
 rcdl-cli -m startlux-decision-v1.1-0.8b-instant-w8 --decide request.json
 rcdl-cli -m startlux-decision-v1.1-4b-autothink-w8 --space-split 12 --decide request.json
@@ -814,6 +850,68 @@ images (`this model folder has no vision tower: it reads text only`):
 
 ```bash
 rcdl-cli -m startlux-decision-v1.1-0.8b-instant-w8 --decide request-with-images.json
+```
+
+**Unlimited-SVG** (`include/rcdl/llm/unlimited_svg.h`): `rcdl::llm::UnlimitedSvgGenerator::load(dir, threads)` loads a
+converted `baidu/Unlimited-SVG` folder, and `generate(image_path, prompt, max_new_tokens, max_context, on_text)` turns one
+image into SVG text. It is a hybrid NPU/CPU runtime:
+- **NPU vision** (`vision_npu/`, 49 graphs, ~790 MB, float16): when the folder has the assets and an RK3588 NPU is
+  available (the default), every SAM block's LayerNorm1 + qkv projection (`pre`) and projection + residual + LayerNorm2 +
+  MLP (`post`), all 24 full CLIP ViT-L/14 blocks (attention included) and the projector run on the NPU.
+- **NPU text prefill** (`text_npu/`, 36 graphs, ~350 MB, float16): attention qkv and o projections (12 layers), the 11
+  shared-expert MLPs and the dense first-layer MLP run on the NPU for fixed 276-token chunks (shorter prompts are
+  zero-padded, longer ones chunked). These graphs live in NPU address space 1 because the vision graphs fill much of
+  space 0.
+- **CPU:** image patch extraction, SAM window/global attention with relative position bias, the SAM neck, the tokenizer,
+  text RMSNorm/RoPE/attention/KV cache, MoE router/top-6 and routed experts, decode's int8 dot-product GEMV and `lm_head`.
+The CPU keeps the dynamic top-6 MoE routing and the per-token int8 GEMV decode because the static `.rnpu` graph engine
+does not represent those data-dependent shapes. Without `vision_npu`/`text_npu` assets, on a machine without the RK NPU,
+or with `RCDL_UNLIMITED_SVG_CPU=1`, the complete float32 CPU vision + CPU text path runs; `RCDL_UNLIMITED_SVG_TEXT_CPU=1`
+keeps the NPU vision graphs but runs text prefill on the CPU. `usingNpuVision()` / `usingNpuText()` report the active
+paths; `rcdl-cli` prints `(CPU, NPU vision, NPU text)`, `(CPU, NPU vision)` or `(CPU vision)` on stderr.
+
+The vision preprocessing pads the image to 1024x1024 (bicubic, gray 127 background). SAM ViT-B has 12 blocks (window-14
+attention except global blocks 2/5/8/11, relative position bias); CLIP ViT-L/14 has 24 blocks; the projector produces 273
+image rows (16x16 tokens with an `image_newline` per row and a `view_separator`). The text model (standard MHA 10 heads x
+128, RoPE theta 10000, a dense 6848-hidden first MLP, then 64 routed experts top-6 with 896 hidden + 2 shared experts with
+1792 hidden per layer) takes the rows in place of `<image>` (token id 128815) and decodes greedily to eos id 1. Text linear
+weights are int8 per output channel: prefill uses the NPU fp16 graphs when available (else `sgemm` on dequantized float32
+weights), decode uses int8 dot-product GEMV with per-token int8 activations; the embedding and MoE router gates stay
+bfloat16. `convert.py` writes `text.safetensors` (int8/float32/BF16), `vision.safetensors` (BF16) and `model.json`'s
+`unlimited_svg` block, and copies the tokenizer (dialect `deepseek`; `tokenizer.cc` handles DeepSeek's Split regex) and the
+Apache-2.0 `LICENSE`. Text after `<image>` in the prompt is tokenized as-is; `-p "SVG:"` and `-p "<image> SVG:"` both
+produce the model's ` SVG:` prompt. `rcdl-cli` defaults to 4096 generated tokens for this architecture (bounded by
+`--ctx-size`; pass `-n` to override).
+
+With native 1024x1024 input on an RK3588 (4 A76 + 4 A55, 4 threads), the combined NPU runtime takes ~4.2 s to load
+(vision ~3.5 s opening 49 graphs, text ~0.7 s opening 36 graphs in address space 1), ~6.7 s for vision (NPU SAM pre/post
+1.2 s, NPU CLIP 0.27 s, CPU SAM attention 5.0 s, neck 0.12 s), ~4.2 s prefill (down from ~5.2 s with CPU prefill), and
+~40-44 ms/token decode. On the `shapes.ppm` example (276-token prompt, 200 generated tokens) the CLI takes ~25.1 s total
+(~18.9 s generation); on a 1024x1024 house/sun/text scene (342 generated tokens) it takes ~32.0 s total (~25.8 s
+generation). The float32 CPU path takes ~31.6 s total for `shapes.ppm`. NPU float16 vision/prefill produces slightly
+different numbers than the CPU path (still valid SVGs with the same elements/text). Other image sizes are resized/padded as
+the reference processor does; images far from 1024x1024 lose detail and may generate inaccurate drawings.
+
+```bash
+# convert the checkpoint (source directory here is models/baidu/Unlimited-SVG)
+python python/rcdl/llm/convert.py models/baidu/Unlimited-SVG rcdl-unlimited-svg-w8 --precision w8 --source baidu/Unlimited-SVG
+
+# build the NPU graphs (needs torch, onnx, onnxruntime, safetensors; no board needed; ~2 min on a PC)
+python python/rcdl/llm/unlimited_svg_npu.py export-vision rcdl-unlimited-svg-w8 --image sample.png --jobs 4
+python python/rcdl/llm/unlimited_svg_npu.py export-text rcdl-unlimited-svg-w8 --jobs 4
+# (--samples-dir DIR can supply representative prefill activations xnorm_XX.bin/mix_XX.bin/postnorm_XX.bin;
+#  otherwise deterministic normal samples are used for the fp16 ranges)
+
+# image to SVG on the board (PNG/JPEG/PPM P6; PNG needs a zlib-enabled build, PPM always works)
+rcdl-cli -m rcdl-unlimited-svg-w8 --image shapes.png -p "SVG:" -n 300 --ctx-size 1024 > shapes.svg
+
+# disable text prefill NPU graphs, or all NPU graphs
+RCDL_UNLIMITED_SVG_TEXT_CPU=1 rcdl-cli -m rcdl-unlimited-svg-w8 --image shapes.png -p "SVG:" -n 300 --ctx-size 1024
+RCDL_UNLIMITED_SVG_CPU=1 rcdl-cli -m rcdl-unlimited-svg-w8 --image shapes.png -p "SVG:" -n 300 --ctx-size 1024
+
+# C++ API: auto gen = rcdl::llm::UnlimitedSvgGenerator::load(dir, 4);
+#          bool npu_vision = gen.usingNpuVision(), npu_text = gen.usingNpuText();
+#          std::string svg = gen.generate("shapes.png", "SVG:", 300, 1024, [](const std::string& piece) { ... });
 ```
 
 #### MiniCPM5-2B W8
@@ -1633,8 +1731,10 @@ python -m rcdl.llm.convert Qwen3.5-0.8B qwen3.5-0.8b-fp16 --precision fp16
   more; see [Accuracy](#accuracy)). `--seed` picks the rotations' random signs.
 - **Architectures:** the converter reads the Hugging Face `config.json` architecture and accepts
   Qwen3.5 (hybrid and dense Qwen3), LFM3 / LFM3-VL, d1, PaddleOCR-VL's ERNIE-4.5,
-  `LlamaForCausalLM` (MiniCPM5), `NanbeigeForCausalLM` (looped layers, `num_loops`) and
-  `Spark2_5ForCausalLM` (sliding/full attention, partial RoPE, head gates, GELU).
+  `LlamaForCausalLM` (MiniCPM5), `NanbeigeForCausalLM` (looped layers, `num_loops`),
+  `Spark2_5ForCausalLM` (sliding/full attention, partial RoPE, head gates, GELU) and
+  `JevForAudioDecision` (Qwen-Audio-3.1-Jev-Tiny: a Qwen3.5 text model plus the audio encoder,
+  adaptor and decision heads written to `audio.safetensors`).
 
 **The draft vocabulary:**
 
