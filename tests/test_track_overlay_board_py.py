@@ -98,13 +98,27 @@ def test_the_pipeline_takes_frame_times():
     engine = m.Engine(path)
     a, b, late = (engine.tracker(track_config=cfg) for _ in range(3))
     key = lambda ts: [(t.track_id, t.x1, t.y1, t.x2, t.y2) for t in ts]
-    for i in range(12):
-        moved = np.ascontiguousarray(np.roll(img, 6 * i, axis=1))
+    # Keep every object inside the frame. Rolling the image clips the right edge of
+    # the bus and wraps it to the left, so its detected centre need not move by 6 px.
+    frames, dx, margin = 12, 6, 64
+    h, w = img.shape[:2]
+    moved = np.empty((h, w + dx * (frames - 1) + 2 * margin, 3), dtype=img.dtype)
+    replay = m.ByteTracker(cfg)
+    for i in range(frames):
+        moved.fill(114)  # the detector's letterbox colour
+        left = margin + dx * i
+        moved[:, left:left + w] = img
         x = m.track(a, moved)
         assert len(x) >= 3
         assert key(m.track(b, moved, time_us=i * FRAME)) == key(x)
         assert [p.track_id for p in b.tracker.predict(0.1)] == [t.track_id for t in x]
-        m.track(late, moved, time_us=2 * i * FRAME)
-    speed = np.median([p.vx for p in b.tracker.predict(0)])
-    assert speed == pytest.approx(150, rel=0.2)  # 6 pixels a frame, 25 frames a second
-    assert np.median([p.vx for p in late.tracker.predict(0)]) == pytest.approx(75, rel=0.2)
+        t = 2 * i * FRAME
+        slow = m.track(late, moved, time_us=t)
+        # Isolate delivery of frame times from the detector's localisation error.
+        assert key(slow) == key(replay.update(late.last_detections, time_us=t))
+        assert [(p.track_id, p.vx, p.vy) for p in late.tracker.predict(0)] == [
+            (p.track_id, p.vx, p.vy) for p in replay.predict(0)]
+    for pipeline, expected in ((b, 150), (late, 75)):
+        speeds = {p.track_id: p.vx for p in pipeline.tracker.predict(0)}
+        assert len(speeds) >= 3
+        assert np.median(list(speeds.values())) == pytest.approx(expected, rel=0.2), speeds

@@ -125,6 +125,21 @@ def test_velocity_is_per_second_and_prediction_changes_nothing():
         a.predict(1.0), a.predict(0.013, include_lost=True)
 
 
+@pytest.mark.parametrize("interval_us, speed", [(40000, 150.0), (80000, 75.0)])
+def test_six_pixel_steps_with_a_known_clock(interval_us, speed):
+    """The board test's displacement and clocks, without detection or image clipping."""
+    t = tracker(rate=25)
+    for i in range(60):
+        track, = t.update([det(120 + 6 * i, 200)], time_us=i * interval_us)
+        assert track.track_id == 1
+        p, = t.predict(0)
+        assert p.vy == 0
+        if i == 11:
+            # The filter starts at zero velocity and has had 11 corrections.
+            assert p.vx == pytest.approx(speed, rel=0.06)
+    assert p.vx == pytest.approx(speed, rel=0.001)
+
+
 def test_predict_steps_add_up_and_spread_grows():
     t = tracker()
     for i in range(20):
