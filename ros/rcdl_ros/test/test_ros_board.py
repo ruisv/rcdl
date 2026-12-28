@@ -609,7 +609,16 @@ def test_each_vision_node_gives_the_librarys_results(task):
 
 
 # The tracker's predictions, and the overlay's paths and counts: what the messages and pictures must be like.
-TRACK_EXTRAS = r"""
+TRACK_LUMA = r"""
+def luma(m):
+    # NV12 and NV21 carry chroma after the height rows of luma. Only compare visible luma.
+    assert m.encoding in ("nv12", "nv21") and 0 < m.width <= m.step and m.height > 0
+    assert len(m.data) == (m.height + m.height // 2) * m.step
+    y = np.frombuffer(m.data, np.uint8, count=m.height * m.step).reshape(m.height, m.step)
+    return y[:, :m.width].copy()
+"""
+
+TRACK_EXTRAS = TRACK_LUMA + r"""
 import sys, time
 import numpy as np, rclpy
 from rclpy.node import Node
@@ -626,7 +635,7 @@ tracks, ahead, pictures, plain, counts = {}, {}, {}, {}, []
 def keep(d):
     def on(m):
         if len(d) < 25:
-            d[us(m)] = np.frombuffer(bytes(m.data), np.uint8).reshape(m.height, m.step).copy(), m.encoding
+            d[us(m)] = luma(m), m.encoding
     return on
 n.create_subscription(Detection2DArray, "tracks", lambda m: tracks.__setitem__(us(m), m), qos)
 if sys.argv[1] == "predict":
@@ -689,6 +698,22 @@ def test_the_tracker_s_predictions_and_what_the_overlay_draws(what):
         _stop(p)
         log.seek(0)
         assert "FINE" in out.stdout, out.stdout + out.stderr[-3000:] + log.read()[-3000:]
+
+
+def test_overlay_recorder_reads_only_the_visible_luma():
+    """No board needed. Include row padding and the chroma plane in the recorder's input."""
+    import numpy as np
+    from sensor_msgs.msg import Image
+
+    scope = {"np": np}
+    exec(TRACK_LUMA, scope)
+    for encoding in ("nv12", "nv21"):
+        m = Image(encoding=encoding, width=4, height=2, step=6, data=bytes(range(18)))
+        y = scope["luma"](m)
+        assert y.tolist() == [[0, 1, 2, 3], [6, 7, 8, 9]]
+        m.data.pop()
+        with pytest.raises(AssertionError):
+            scope["luma"](m)
 
 
 # --- the rest of the tasks, on streams made from the repository's pictures ---------------------------------------
