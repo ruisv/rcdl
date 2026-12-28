@@ -139,7 +139,7 @@ void printTiming(const Model& m) {
 
 }  // namespace
 
-int main(int argc, char** argv) {
+int main(int argc, char** argv) try {
   if (argc < 3) {
     std::fprintf(stderr, "usage: %s MODEL_DIR ppl|greedy|layers|bench ... (see the source)\n", argv[0]);
     return 2;
@@ -376,4 +376,7 @@ int main(int argc, char** argv) {
     return 2;
   }
   return 0;
+} catch (const std::exception& e) {
+  std::fprintf(stderr, "llm_run: %s\n", e.what());
+  return 1;
 }

@@ -700,7 +700,8 @@ top-k, top-p, min-p, typical-p, the repetition, frequency and presence penalties
 - `include/rcdl/llm/vision.h`: `rcdl::llm::VisionEncoder::load(model_dir)` reads `model.json`'s
   `vision` block, prepares an image and runs the `.rnpu` vision encoder through `rcdl::Engine`,
   returning the rows and rotary positions `Model::feedMixed` and `Model::encode` take (Qwen3.5's
-  and StartLux-Decision's ViT).
+  and StartLux-Decision's ViT). For Qwen3-VL, use `embedWithDeepStack` and
+  `feedMixedDeepStack` to pass the additional rows in layer order.
 
 The model itself works on token ids; use these two classes for the text side in your own C++.
 CMake finds the library with `find_package(rcdl)` ([INSTALL.md](INSTALL.md)).
@@ -735,8 +736,9 @@ patches / position / rotary tables, the NPU `.rnpu` encoder) into the language m
 the text through `Model::feedMixed`. JPEG is decoded on the VPU (`rcdl::JpegDecoder`; baseline only,
 a build with MPP); PNG (non-interlaced, 8-bit RGB / gray + alpha / RGBA and 1, 2, 4 or 8-bit gray or
 palette) needs a build with zlib, PPM P6 always works; an image has at most 64 megapixels
-(`include/rcdl/llm/image.h`). `VisionEncoder` implements Qwen3.5's
-(and StartLux-Decision's) ViT; LFM3-VL and PaddleOCR-VL's multi-piece towers remain in Python's
+(`include/rcdl/llm/image.h`). `VisionEncoder` supports Qwen3.5, StartLux-Decision and Qwen3-VL.
+For Qwen3-VL, the CLI passes each image's DeepStack features to the early text layers.
+LFM3-VL and PaddleOCR-VL's multi-piece towers remain in Python's
 `rcdl.llm.vision`. `data/images/` holds the test pictures (`bus.jpg`, `bird.jpg`, `zidane.jpg`,
 `doc_page.jpg`, ...).
 
@@ -1686,6 +1688,22 @@ python -m rcdl.llm.vision attach startlux-decision-v1.1-0.8b-instant-w8 out3/vis
   - Compiled the usual way, its rows come out wrong: a cosine of 0.1 to 0.4.
   - It would save at most a fifth of the time. Most of the encoder's time goes to its hand-offs
     between the CPU and the NPU, not to its matrix products.
+
+### Qwen3-VL
+
+Use a matching `Qwen3VLForConditionalGeneration` checkpoint for the language model
+and vision tower. Convert the text weights with `rcdl.llm.convert`, then follow the
+vision export, compilation and attachment steps above with the same checkpoint.
+The 576-patch export produces `embeds` followed by one output per DeepStack layer.
+Keep the `.rnpu` and `.npz` together. Rebuild both if you change the tower or patch budget.
+
+The resulting directory uses model format 3. Use a build with Qwen3-VL support for
+both the Python package and native library. With a converted model, try
+`rcdl-cli -m MODEL_DIR --image data/images/bird.jpg --image data/images/bus.jpg -p "Name the main object in each image, in order."`
+
+The experimental W4 path needs an independently calibrated GPTQ export using the
+converter's matching rotation and scales. It runs on RK3588. Use W8 on RK3576.
+The converter does not create a GPTQ export from the original checkpoint.
 
 ## Accuracy
 

@@ -28,6 +28,7 @@ void Engine::setInput(int, const void* data, std::size_t bytes) {
   g_capacity = bytes / 4;  // (the last one is the mask: a number per patch)
 }
 void Engine::infer() {}
+std::string Engine::outputName(int) const { return "embeds"; }
 std::vector<float> Engine::outputAsFloat(int) const { return std::vector<float>(g_capacity / 4 * 8); }
 }  // namespace rcdl
 

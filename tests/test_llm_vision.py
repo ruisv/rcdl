@@ -694,7 +694,6 @@ def test_attaching_an_encoder_states_it_in_the_notice(tmp_path, noticed):
 
 def test_qwen3_vl_deepstack_attaches_and_feeds_multi_image(tmp_path, monkeypatch):
     import collections
-    import threading
     llm, _, _ = _import_llm_with_stub(monkeypatch)
     from rcdl.llm import vision as pkg_vision
 
@@ -715,6 +714,11 @@ def test_qwen3_vl_deepstack_attaches_and_feeds_multi_image(tmp_path, monkeypatch
     assert spec["deepstack_visual_indexes"] == [5, 11, 17]
     v = pkg_vision.open_vision(str(model_dir), spec)
     assert isinstance(v, pkg_vision.Vision) and v.deepstack == 3
+    assert json.loads((model_dir / "model.json").read_text())["version"] == 3
+    for change in ({"deepstack": 2}, {"kind": "qwen3.5"}, {"deepstack_visual_indexes": [5, 17, 11]},
+                   {"deepstack_visual_indexes": [5, 11, 18]}, {"deepstack_visual_indexes": None}):
+        with pytest.raises(ValueError, match="DeepStack"):
+            pkg_vision.open_vision(str(model_dir), {**spec, **change})
 
     calls = {"infer": 0, "ds": None, "rows": None}
 

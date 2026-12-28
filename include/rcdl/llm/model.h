@@ -182,8 +182,9 @@ class Model {
   /// runs one call each, in fewer blocks. Returns the logits after the last.
   const float* feedMixed(const int32_t* ids, int n, const float* rows, const int32_t* pos3, int32_t placeholder);
 
+  /// As feedMixed, with additional image rows in [layers, negative IDs, hidden] order.
   const float* feedMixedDeepStack(const int32_t* ids, int n, const float* rows, const int32_t* pos3, int32_t placeholder,
-                         const float* deepstack, int num_deepstack);
+                                  const float* deepstack, int num_deepstack);
 
   /// Internal, as are the three calls after it: a session over a sliding window (video).
   /// They throw for a model with sliding-window, short-convolution or looped layers, with its

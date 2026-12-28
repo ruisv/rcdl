@@ -1619,10 +1619,13 @@ struct Model::Impl {
     if (m.at("format").string() != "rcdl-llm") fail(dir + "/model.json: not an rcdl language model");
     // 2: the same format with looped layers or another MLP activation in it ("loops", "mlp_act"),
     // which an engine that reads 1 only would leave out without a word.
+    // 3: Qwen3-VL uses additional visual rows after early decoder layers.
+    // Older engines must reject the folder instead of ignoring these rows.
     const int version = m.at("version").integer();
     if (version != 1 && version != 2 && version != 3)
       fail("model format version " + std::to_string(version) + " (this build reads versions 1 to 3): convert the model again");
     info.arch = m.at("arch").string();
+    if (version == 3 && info.arch != "qwen3_dense") fail("model format version 3 requires a dense Qwen3 model");
     info.precision = m.at("precision").string();
     if (info.arch != "qwen35_hybrid" && info.arch != "qwen3_dense" && info.arch != "lfm3_hybrid")
       fail("architecture " + info.arch + " is not supported");

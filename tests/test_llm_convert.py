@@ -818,6 +818,7 @@ def test_qwen3_vl_w4_keeps_ungated_qkv_order(tmp_path, tied):
     w4_path = tmp_path / "w4.safetensors"
     cv.write_safetensors(str(w4_path), exp)
     m = cv.convert(str(src), str(dst), "w4", True, 0, str(w4_path))
+    assert m["version"] == 3
     assert m["precision"] == "w4" and "GDN" not in m["config"]["quant"]["weights"]
     e = dict(exp)
     w = cv.SafeTensors([str(dst / "weights.safetensors")])

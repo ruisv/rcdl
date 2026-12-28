@@ -2,7 +2,7 @@
 //
 // Vision encoders for the language models (rcdl.llm.vision in Python):
 //
-//  * VisionEncoder: a model directory's vision tower in C++ — Qwen3.5's ViT
+//  * VisionEncoder: the Qwen3.5 and Qwen3-VL vision towers in C++
 //    (the "file" + "tables" kind model.json's "vision" block describes). It
 //    prepares a RGB image into the tower's inputs (patches, position table,
 //    rotary cos / sin, attention mask), runs the .rnpu encoder on the NPU
@@ -28,7 +28,7 @@ namespace rcdl::llm {
 void visionGatedConv(const float* bx, const float* c, const float* taps, int gh, int gw, int channels,
                      float* z);
 
-/// A model directory's vision encoder (model.json's "vision" block). Currently Qwen3.5's ViT;
+/// A model directory's vision encoder (model.json's "vision" block). Qwen3.5 and Qwen3-VL;
 /// the multi-piece LFM3-VL and PaddleOCR-VL towers are refused with a clear message.
 /// One thread at a time: it runs one encoder.
 class VisionEncoder {

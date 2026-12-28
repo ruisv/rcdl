@@ -224,11 +224,13 @@ class Vision:
         self.image_token = int(spec["image_token"])
         self.placeholder = spec.get("placeholder", "<|vision_start|><|image_pad|><|vision_end|>")
         self.mean, self.std = spec.get("mean", (0.5,) * 3), spec.get("std", (0.5,) * 3)
-        self.deepstack = int(spec.get("deepstack", 0))
+        self.deepstack = spec.get("deepstack", 0)
+        if type(self.deepstack) is not int or self.deepstack < 0:
+            raise ValueError("vision: invalid DeepStack layer count")
         tables = np.load(os.path.join(model_dir, spec["tables"]))
         if spec.get("kind") == "qwen3_vl" or self.deepstack or "deepstack_visual_indexes" in tables:
             idx = spec.get("deepstack_visual_indexes", [])
-            if (spec.get("kind") != "qwen3_vl" or not 0 < self.deepstack == len(idx)
+            if (spec.get("kind") != "qwen3_vl" or not isinstance(idx, list) or not 0 < self.deepstack == len(idx)
                     or any(type(i) is not int or i < 0 for i in idx) or sorted(set(idx)) != idx
                     or "deepstack_visual_indexes" not in tables
                     or not np.array_equal(tables["deepstack_visual_indexes"], idx)):
@@ -244,7 +246,12 @@ class Vision:
         if self._engine is None:
             from .. import Engine, NpuCore
             core = {None: NpuCore.ALL, 0: NpuCore.CORE_0, 1: NpuCore.CORE_1, 2: NpuCore.CORE_2}[self._core]
-            self._engine = Engine(self._path, core)
+            engine = Engine(self._path, core)
+            if self.deepstack:
+                names = [engine.output_name(k) for k in range(engine.num_outputs)]
+                if names != ["embeds"] + [f"deepstack_{k}" for k in range(self.deepstack)]:
+                    raise ValueError(f"vision: unexpected DeepStack output order {names}")
+            self._engine = engine
         return self._engine
 
     def prepare(self, image) -> np.ndarray:
@@ -678,6 +685,8 @@ def tower(vis):  # pragma: no cover (torch)
 
     ds_idx = list(getattr(vis, "deepstack_visual_indexes", ()) or ())
     if ds_idx:
+        if sorted(set(ds_idx)) != ds_idx or ds_idx[0] < 0 or ds_idx[-1] >= len(vis.blocks):
+            raise ValueError("DeepStack indexes must name distinct vision blocks in ascending order")
         mergers = getattr(vis, "deepstack_merger_list", None)
         if mergers is None or len(mergers) != len(ds_idx):
             raise ValueError("deepstack_visual_indexes does not match deepstack_merger_list")

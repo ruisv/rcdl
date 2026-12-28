@@ -602,7 +602,8 @@ WantedBy=multi-user.target
   与工具（渲染结果与 `_chatfmt.py` 逐字节一致）。
 - `include/rcdl/llm/vision.h`：`rcdl::llm::VisionEncoder::load(model_dir)` 读 `model.json` 的
   `vision` 块，准备图像并用 `rcdl::Engine` 跑 `.rnpu` 视觉编码器，返回 `Model::feedMixed` 与
-  `Model::encode` 所需的图像行与旋转位置（支持 Qwen3.5 与 StartLux-Decision 的 ViT）。
+  `Model::encode` 所需的图像行与旋转位置（支持 Qwen3.5 与 StartLux-Decision 的 ViT）。Qwen3-VL 可用 `embedWithDeepStack` 和
+  `feedMixedDeepStack` 按层传入额外的图像特征。
 
 模型本身只处理 token id；构建自己的程序时用上面这两个类做文本接口即可。CMake 用
 `find_package(rcdl)` 找到这个库（见 [INSTALL.zh.md](INSTALL.zh.md)）。
@@ -636,7 +637,7 @@ rcdl-cli -m qwen3.5-0.8b-w8 --image data/images/bus.jpg -p "描述这张图片�
 （`rcdl::JpegDecoder`，只支持 baseline，需要构建时启用 MPP）；PNG（非隔行；8 位 RGB / 灰度+alpha / RGBA，
 以及 1、2、4、8 位灰度或调色板）需要构建时有 zlib，PPM P6 始终可读；一张图最多 6400 万像素
 （`include/rcdl/llm/image.h`）。`VisionEncoder`
-实现的是 Qwen3.5（以及 StartLux-Decision）的 ViT；LFM3-VL 与 PaddleOCR-VL 的多段编码器暂时仍只能用
+支持 Qwen3.5、StartLux-Decision 和 Qwen3-VL 的视觉编码器。LFM3-VL 与 PaddleOCR-VL 的多段编码器暂时仍只能用
 Python 的 `rcdl.llm.vision`。仓库的 `data/images/` 有测试图（`bus.jpg`、`bird.jpg`、`zidane.jpg`、
 `doc_page.jpg` 等）。
 
@@ -1433,6 +1434,19 @@ python -m rcdl.llm.vision attach startlux-decision-v1.1-0.8b-instant-w8 out3/vis
 - **不提供 int8 编码器：**
   - 按常规方式编译出来，输出是错的：余弦只有 0.1–0.4。
   - 它最多只省五分之一的时间。编码器的时间大头花在 CPU 与 NPU 之间的交接上，不在矩阵乘法上。
+
+### Qwen3-VL
+
+语言模型和视觉编码器需要来自同一份 `Qwen3VLForConditionalGeneration` 权重。
+用 `rcdl.llm.convert` 转换文字权重，然后按照上面的步骤导出、编译和挂接视觉编码器。
+使用 576 个图像块导出时，第一个输出为 `embeds`，后面依次是各个 DeepStack 层的输出。
+请将 `.rnpu` 与 `.npz` 配套使用。更换视觉编码器或调整图像块数量时，两份文件都要重新生成。
+
+转换后的目录使用模型格式 3，Python 包和原生库均需支持 Qwen3-VL。准备好模型后可以运行
+`rcdl-cli -m MODEL_DIR --image data/images/bird.jpg --image data/images/bus.jpg -p "请按顺序说出两张图片中的主要物体。"`
+
+实验性 W4 路径在 RK3588 上运行，需另外准备经过校准的 GPTQ 权重，旋转方式和缩放系数要与转换器匹配。
+转换器本身不执行 GPTQ 校准。RK3576 请用 W8。
 
 ## 精度
 

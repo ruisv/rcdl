@@ -481,6 +481,12 @@ std::vector<float> VisionEncoder::embedWithDeepStack(const std::uint8_t* rgb, in
   Engine& eng = d.getEngine();
   RCDL_REQUIRE(eng.numInputs() == 5 && eng.numOutputs() == 1 + int(d.indexes.size()),
                "vision encoder: unexpected input or output count");
+  if (!d.indexes.empty()) {
+    RCDL_REQUIRE(eng.outputName(0) == "embeds", "vision encoder: missing embedding output");
+    for (int k = 1; k < eng.numOutputs(); ++k)
+      RCDL_REQUIRE(eng.outputName(k) == "deepstack_" + std::to_string(k - 1),
+                   "vision encoder: unexpected DeepStack output order");
+  }
   // Python passes [x, pos, cos, sin, mask]; Engine input order is the model's.
   eng.setInput(0, x.data(), x.size() * sizeof(float));
   eng.setInput(1, pos.data(), pos.size() * sizeof(float));
