@@ -8,6 +8,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- **Sage-Decision-1.5 support.** `SageDecider` (`include/rcdl/llm/sage.h`) loads a converted Sage-Decision-1.5 folder and answers named `choice` / `noul` / `score` questions with the prompt, answer-symbol codebook, temperature scaling and response JSON of the reference `inference.py`; a request may carry images. `convert.py` converts the Qwen3.5 backbone and records the prompt attention and decision constants in `model.json`'s `decision` block; `rcdl-cli --decide` selects it.
+- **Qwen-Audio-3.1-Jev-Tiny support.** `JevDecider` (`include/rcdl/llm/jev.h`) runs the Whisper log-mel front end, the audio encoder/adaptor and the decision heads on the CPU and the Qwen3.5 text backbone on the NPU. `convert.py` writes the audio weights to `audio.safetensors` and records the `audio` block in `model.json`. Both the SDK's simple request and the Transformers decision-pipeline request are accepted; `rcdl-cli --decide` selects it.
+- **Unlimited-SVG support.** `UnlimitedSvgGenerator` (`include/rcdl/llm/unlimited_svg.h`) turns one image into SVG text greedily: the vision towers (SAM ViT-B, CLIP ViT-L/14, projector) and the text prefill linears can run in float16 on the NPU using the `vision_npu/` and `text_npu/` graphs, with a float32 CPU fallback. `convert.py` converts the DeepSeek-V2-style MoE text model and vision towers, and `python -m rcdl.llm.unlimited_svg_npu` exports the NPU graphs. The tokenizer adds DeepSeek's Split splitting, weight reading supports BF16, and `rcdl-cli --image ... -p "SVG:"` generates up to 4096 tokens by default.
+
 ## [0.14.0] - 2026-12-28
 
 ### Added
