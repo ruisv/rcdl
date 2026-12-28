@@ -74,10 +74,14 @@ Made from the checkpoints by `python -m rcdl.llm.convert ... --precision w8` and
 
 ## Measured on RK3588S and RK3588
 
+The LFM3-1.7B prefill rate uses a source build of **RCDL 0.14.0** on RK3588S at pinned clocks.
+It uses the median prefill time of 18 runs with a 1,024-token context. Each run generated 128
+tokens after prefill. Other timings and comparisons come from earlier tests.
+
 | | |
 |---|---|
 | generating (64 / 2048 / 8192 tokens of context) | **15.3 / 15.0 / 13.8 tokens/s** (13.2 at 64 under the default governors) |
-| a 512-token prompt | 363 tokens/s |
+| LFM3-1.7B prefill, 512 tokens | **500 tokens/s** |
 | 10 minutes of generation, default governors | 13.1 tokens/s throughout; the board settles at 69 °C |
 | perplexity, WikiText-2, against float32 | **−0.02%** (13.850 against 13.853); next-token agreement 97.8% |
 | MMLU / C-Eval, 500 questions each, 0-shot | 52.4% / 44.0% (float32: 52.6% / 44.6%) |
@@ -216,7 +220,9 @@ Hadamard 旋转后按输出通道量化，激活按 token 动态量化）；卷�
 
 ### 实测
 
-- 生成：上下文 64 / 2048 / 8192 时 **15.3 / 15.0 / 13.8 token/s**（默认调频下 64 时 13.2）；512 个 token 的 prompt 363 token/s；
+- 在 RK3588S 固定频率下，RCDL 0.14.0 源码构建的 LFM3-1.7B 预填 512 个 token 的速度为 **500 token/s**。
+  上下文容量为 1,024 个 token，按 18 次预填时间的中位数换算。每次预填后生成 128 个 token。其余耗时和对照数据来自早期测试。
+- 上下文为 64 / 2048 / 8192 个 token 时，生成速度为 **15.3 / 15.0 / 13.8 token/s**（默认调频下 64 时为 13.2）。
   默认调频下连续生成 10 分钟一直是 13.1 token/s，板温稳定在 69 °C。
 - 精度：WikiText-2 困惑度比 float32 **低 0.02%**（13.850 对 13.853），下一个 token 与 float32 一致 97.8%；MMLU / C-Eval
   （各 500 题，0-shot）52.4% / 44.0%（float32 为 52.6% / 44.6%）；20 条工具调用全部能解析，调用的函数与参数都与 float32 相同。

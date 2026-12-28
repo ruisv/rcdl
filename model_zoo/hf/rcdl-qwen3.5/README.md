@@ -39,11 +39,11 @@ fail on text with it.
 
 Qwen3.5 is a hybrid of Gated DeltaNet and gated-attention layers; the 2B is twice as wide as the
 0.8B. In this build every linear layer runs on the NPU in int8 (weights per channel, activations
-quantized per token as they come); the recurrences, the attention and the norms run on the CPU in
-float32. The model's own multi-token-prediction layer drafts a second token at each step, which
-the model checks, so replies come faster and are unchanged. The 0.8B's images keep their aspect
-ratio and go through the checkpoint's vision encoder on the NPU (float16). The 2B's vision encoder
-is not included yet: compiled in float16 it is not yet as accurate as the 0.8B's.
+quantized per token as they come). The CPU handles recurrences, softmax and normalization
+in float32. For long prompts the NPU also runs the two attention matrix products in float16.
+The model's own multi-token-prediction layer drafts a second token at each step, which
+the model checks. The 0.8B's images keep their aspect ratio and go through the checkpoint's
+vision encoder on the NPU (float16). The 2B download contains the text model only.
 
 Upstream: [Qwen/Qwen3.5-0.8B](https://huggingface.co/Qwen/Qwen3.5-0.8B) (revision `2fc06364`) and
 [Qwen/Qwen3.5-2B](https://huggingface.co/Qwen/Qwen3.5-2B) (revision `15852e8c`), Apache-2.0.
@@ -67,11 +67,16 @@ Made from the checkpoints by `python -m rcdl.llm.convert ... --precision w8`,
 
 ## Measured on RK3588S and RK3588
 
+Chat and prefill rates below use a **source build of RCDL 0.14.0** on RK3588S.
+Chat rates average eight prompts of 24–323 tokens, each with 128 tokens of greedy output.
+Prefill rates use the median of three runs after one warm-up. Both exclude model loading.
+Other timings and comparisons come from earlier tests.
+
 | | Qwen3.5-0.8B | Qwen3.5-2B |
 |---|---:|---:|
-| reply speed, speculative (the default) | **38.2 tokens/s** (35.6 under the default governor) | **20.4 tokens/s** (17.0 under the default governor) |
-| reply speed, a token at a time | 28.6 tokens/s | 14.0 tokens/s |
-| prompt speed (512 tokens) | 540 tokens/s | 360 tokens/s |
+| chat, speculative (the default) | **39.2 tokens/s** (37.0 at default clocks) | **20.4 tokens/s** (17.4 at default clocks) |
+| chat, one token per step | 29.0 tokens/s | 14.0 tokens/s |
+| prefill, 512 tokens | 625 tokens/s | 435 tokens/s |
 | an image | 277 ms on the NPU, about 25 ms on the CPU | |
 | perplexity, WikiText-2, against float32 | **+0.23%** (15.263 against 15.228); next-token agreement 97.6% | **+0.31%** (10.665 against 10.633); 97.8% |
 | MMLU / C-Eval, 500 questions each, 0-shot | 43.2% / 51.4% (float32: 43.4% / 51.6%) | 57.6% / 61.0% (float32: 57.8% / 61.0%) |
@@ -82,8 +87,8 @@ Made from the checkpoints by `python -m rcdl.llm.convert ... --precision w8`,
 For comparison, Rockchip's rkllm 1.3.1 (W8A8) with the 0.8B on the same board and clocks: 23.4
 tokens/s, perplexity +2.94%, MMLU / C-Eval 39.0% / 47.6%.
 
-Speeds on an RK3588S (BSP kernel 6.1.118, NPU driver 0.9.8) with the NPU at 1 GHz,
-the memory at its top clock and the CPU governor `performance`. An RK3588 board
+Unless noted, speeds use pinned clocks on an RK3588S (BSP kernel 6.1.118, NPU driver 0.9.8)
+with the NPU at 1 GHz, DDR at 2,112 MHz and the CPU governor set to `performance`. An RK3588 board
 (kernel 6.1.141) gives the same tokens and the same perplexity to the last bit.
 The perplexity is over 32 windows of 512 tokens (8160 targets) against Hugging
 Face transformers' model in float32 on the same token ids.
@@ -204,15 +209,16 @@ system prompt and tools, feeds only the new tokens.
 A longer context is just as accurate (two windows of 32,768 tokens: the 0.8B +0.07% perplexity
 against float32, top-1 agreement 97.7%; the 2B +0.26%, 98.0%), but a long prompt still takes a while to feed
 on this board: the CPU computes the Gated DeltaNet's recurrence and the attention's softmax for
-every token. Fed in one go (RK3588S, the board's default governors), with decoding a token at a
-time after it:
+every token. On RCDL 0.14.0, the RK3588S at default clocks read the full prompt and then
+generated 64 tokens, one per step. Both columns per model show medians over three fresh
+processes, excluding model loading.
 
-| prompt | 0.8B: before the reply starts | decoding after it | 2B: before the reply starts | decoding after it |
+| Prompt | 0.8B prefill | 0.8B decode | 2B prefill | 2B decode |
 |---|---:|---:|---:|---:|
-| 4,096 tokens | 8.8 s | 26.5 tokens/s | 12 s | 11.7 tokens/s |
-| 8,192 tokens | 18 s | 23.7 tokens/s | 25 s | 11.1 tokens/s |
-| 16,384 tokens | 42 s | 21.2 tokens/s | 55 s | 10.0 tokens/s |
-| 32,768 tokens | 1.8 min | 16.4 tokens/s | 2.2 min | 8.4 tokens/s |
+| 4,096 tokens | 7.3 s | 26.6 tokens/s | 10.1 s | 11.7 tokens/s |
+| 8,192 tokens | 16.1 s | 24.8 tokens/s | 21.6 s | 11.0 tokens/s |
+| 16,384 tokens | 37.4 s | 21.4 tokens/s | 48.6 s | 10.0 tokens/s |
+| 32,768 tokens | 98.4 s | 16.8 tokens/s | 120.3 s | 8.5 tokens/s |
 
 A conversation does not pay this, since each turn feeds only its new tokens. A thinking reply
 runs from 1,000 to 9,500 tokens, so load the model with `max_context=16384` for thinking.
@@ -255,9 +261,9 @@ rknn-toolkit2（[自研栈介绍](https://github.com/ruisv/rcdl/blob/main/docs/O
 | `qwen3.5-2b-w8/` | **Qwen3.5-2B**：对话、思考、工具调用，只有文字；工具调用和 agent 用它 | 1.96 GB |
 
 Qwen3.5 由 Gated DeltaNet 层和门控注意力层混合而成；2B 比 0.8B 宽一倍。这个构建里所有线性层在 NPU 上以 int8 运行
-（权重按通道量化，激活按 token 动态量化）；递推、注意力和 norm 在 CPU 上以 float32 运行。模型自带的多 token 预测层每步多起草一个
-token、由模型验证，所以回复更快且内容不变。0.8B 的图像保持宽高比，经 checkpoint 自带的视觉编码器在 NPU 上（float16）处理。2B 的
-视觉编码器暂不提供：以 float16 编译后精度还达不到 0.8B 的水平。上游是 [Qwen/Qwen3.5-0.8B](https://huggingface.co/Qwen/Qwen3.5-0.8B)
+（权重按通道量化，激活按 token 动态量化）。递推、softmax 和归一化在 CPU 上以 float32 运行。
+长 prompt 的注意力中，两次矩阵乘在 NPU 上以 float16 运行。模型自带的多 token 预测层每步多起草一个 token，由模型验证。
+0.8B 的图像保持宽高比，经 checkpoint 自带的视觉编码器在 NPU 上以 float16 处理。2B 下载包仅含文字模型。上游是 [Qwen/Qwen3.5-0.8B](https://huggingface.co/Qwen/Qwen3.5-0.8B)
 （revision `2fc06364`）和 [Qwen/Qwen3.5-2B](https://huggingface.co/Qwen/Qwen3.5-2B)（revision `15852e8c`），Apache-2.0。
 
 ### 文件
@@ -278,8 +284,17 @@ token、由模型验证，所以回复更快且内容不变。0.8B 的图像保�
 
 ### 实测
 
-- 回复速度：0.8B 投机解码（默认）**38.2 token/s**（默认调频下 35.6），逐 token 28.6 token/s，prompt 512 个 token 时 540 token/s，
-  一张图在 NPU 上 277 ms、CPU 约 25 ms；2B 投机解码 **20.4 token/s**（默认调频下 17.0），逐 token 14.0 token/s，prompt 512 个 token 时 360 token/s。
+在 RK3588S 上用 **RCDL 0.14.0 源码构建**测试对话和预填。对话速度取 8 条 prompt 的平均值，每条输入
+24–323 个 token，贪心生成 128 个 token。预填速度按预热一次后三次预填时间的中位数换算。两项都不含模型加载。
+其余耗时和对照数据来自早期测试。
+
+| | Qwen3.5-0.8B | Qwen3.5-2B |
+|---|---:|---:|
+| 对话，投机解码（默认） | **39.2 token/s**（默认调频 37.0） | **20.4 token/s**（默认调频 17.4） |
+| 对话，逐 token 生成 | 29.0 token/s | 14.0 token/s |
+| 预填 512 个 token | 625 token/s | 435 token/s |
+
+- 早期图像测试中，0.8B 处理一张图在 NPU 上用时 277 ms，在 CPU 上约 25 ms。
 - 精度：WikiText-2 困惑度比 float32 高 0.8B **0.23%**（15.263 对 15.228，下一个 token 一致 97.6%）、2B **0.31%**（10.665 对 10.633，97.8%）；
   MMLU / C-Eval（各 500 题，0-shot）0.8B 43.2% / 51.4%（float32 为 43.4% / 51.6%），2B 57.6% / 61.0%（float32 为 57.8% / 61.0%）；
   0.8B 的图像编码器输出与 float32 的平均余弦相似度 0.9995–0.9997（四种形状的五张照片）。
@@ -288,8 +303,8 @@ token、由模型验证，所以回复更快且内容不变。0.8B 的图像保�
   （float32 75）；同样的题只给自己那个函数时，两者答对 70 和 82 次。服务随第一个请求喂入工具定义（2B 上约 49 秒），之后每个请求从那里接着算
   （平均 6.8 秒）。0.8B 的 `w8` 比它的 float32 模型更常在该调用时用文字回答，在没有合适函数时也更少乱调用；2B 的 `w8` 与 float32 得分相当。
 - 对比：同板同频率下瑞芯微的 rkllm 1.3.1（W8A8）跑 0.8B 为 23.4 token/s，困惑度 +2.94%，MMLU / C-Eval 39.0% / 47.6%。
-- 测量条件：RK3588S（BSP 内核 6.1.118，NPU 驱动 0.9.8），NPU 固定 1 GHz、内存最高频率、CPU 调频
-  `performance`。RK3588 板（内核 6.1.141）给出的 token 和困惑度逐位相同。
+- 除另有说明外，RK3588S（BSP 内核 6.1.118，NPU 驱动 0.9.8）使用固定频率，NPU 为 1 GHz，内存为 2,112 MHz，CPU 用
+  `performance` 调频。RK3588 板（内核 6.1.141）给出的 token 和困惑度逐位相同。
 
 ### 用法
 
@@ -377,8 +392,17 @@ python -m rcdl.llm.serve qwen3.5-2b-w8 --host 0.0.0.0 --port 8000 --api-key chan
 
 - **上下文**。引擎保存一个 `max_context` 个 token 的上下文，默认 8192，在加载时设定。同一段对话的下一轮、或系统提示与工具相同的新对话，只喂新增的 token。
   更长的上下文精度一样（2 个 32,768 token 的窗口：0.8B 困惑度比 float32 高 0.07%、top-1 一致率 97.7%；2B 高 0.26%、98.0%），但在这块板子上喂入长 prompt
-  仍要一些时间：每个 token 的 Gated DeltaNet 递推和注意力的 softmax 都在 CPU 上算。一次喂入时（RK3588S，板子默认调频），回复开始前的等待和之后的逐 token 生成速度：
-  0.8B 4,096 个 token 8.8 秒、26.5 token/s，8,192 个 18 秒、23.7 token/s，16,384 个 42 秒、21.2 token/s，32,768 个 1.8 分钟、16.4 token/s；2B 依次为 12 秒、11.7 token/s，25 秒、11.1 token/s，55 秒、10.0 token/s，2.2 分钟、8.4 token/s。多轮对话不付这个代价，因为每轮只喂新增的 token。思考模式的回复有 1,000 到 9,500 个 token，用思考模式时以 `max_context=16384` 加载。
+  仍要一些时间：每个 token 的 Gated DeltaNet 递推和注意力的 softmax 都在 CPU 上算。用 RCDL 0.14.0 在 RK3588S 默认调频下读入整段
+  prompt，再逐个生成 64 个 token。每个长度分别在三个独立进程中测试，预填时间和生成速度都取中位数，计时不含模型加载。
+
+  | 输入 token 数 | 0.8B 预填 | 0.8B 生成 | 2B 预填 | 2B 生成 |
+  |---|---:|---:|---:|---:|
+  | 4,096 | 7.3 秒 | 26.6 token/s | 10.1 秒 | 11.7 token/s |
+  | 8,192 | 16.1 秒 | 24.8 token/s | 21.6 秒 | 11.0 token/s |
+  | 16,384 | 37.4 秒 | 21.4 token/s | 48.6 秒 | 10.0 token/s |
+  | 32,768 | 98.4 秒 | 16.8 token/s | 120.3 秒 | 8.5 token/s |
+
+  多轮对话每轮只喂新增的 token。思考模式的回复有 1,000 到 9,500 个 token，用思考模式时以 `max_context=16384` 加载。
 - **一次一段对话**。服务端会排队（`--sequences` 最多让四个请求一起生成）。
 - **默认关闭思考**。`enable_thinking=True` 让模型先推理（Qwen3.5 的做法），回复会更慢。
 - **与视觉模型共用 NPU**。和视觉模型跑在同样的核上时，语言模型大量很短的 NPU 作业都要排在视觉模型后面。给它单独一个核：

@@ -79,22 +79,23 @@ two levels (a cumulative probability of 0.492 in float32 and 0.503 here, either 
 spans and counts the same, its boxes overlap float32's at an IoU of 0.97 or more. The prompts are
 the runner's, token for token.
 
-One decision (the state and its questions in one pass), at pinned clocks:
+**RCDL 0.14.0, d1-2B W8.** Each call to `decide` evaluates the state and all questions
+together. Times include tokenization, image processing where applicable, encoding and reading
+the answers. Each cell shows the median of three calls after one warm-up. Earlier tests used
+the fastest call.
 
-| state | 1 question | 4 questions | 16 questions |
-|---|---:|---:|---:|
-| 180 tokens of text | 0.66 s | 1.0 s | 2.6 s |
-| 960 tokens | 3.5 s | 4.0 s | 6.1 s |
-| 3850 tokens | 22 s | 24 s | 28 s |
-| a picture (147,456 pixels), 3 questions | 1.2 s | | |
+| State tokens | 1 question | 4 questions | 16 questions | Total input tokens for 1 / 4 / 16 |
+|---:|---:|---:|---:|---:|
+| 183 | 0.409 s | 0.641 s | 1.553 s | 211 / 326 / 810 |
+| 963 | 2.104 s | 2.441 s | 3.692 s | 991 / 1,106 / 1,590 |
+| 3,849 | 13.308 s | 13.996 s | 16.634 s | 3,877 / 3,992 / 4,476 |
 
-A decision reads its whole prompt once, about 320 tokens a second; more questions add only their
-own tokens. Past a thousand tokens the attention grows with the square of the length: every state
-token reads every other one, in float32 on the CPU.
+Three questions about one image with a 147,456-pixel budget took **0.831 s** in total
+(237 input tokens).
 
-Speeds on an RK3588S (BSP kernel 6.1.118, NPU driver 0.9.8) with the NPU at 1 GHz, the memory at its
-top clock and the CPU governor `performance`; under the default governors a decision takes 5% to 16%
-longer. An RK3588 board (kernel 6.1.141) gives the same answers to the last bit.
+The source build ran on an RK3588S (BSP kernel 6.1.118, NPU driver 0.9.8) with the NPU at
+1 GHz, DDR at 2,112 MHz and the CPU governor set to `performance`. In earlier tests an
+RK3588 board (kernel 6.1.141) gave the same answers to the last bit.
 
 ## Use it
 
@@ -149,10 +150,9 @@ change. Everything else is in [the guide](https://github.com/ruisv/rcdl/blob/mai
 
 ## What to know before deploying
 
-- **Seconds, not milliseconds.** The board reads the prompt in one pass at about 320 tokens a
-  second; the millisecond times on Liquid AI's card are a data-centre GPU's.
-- **Long states cost more than their length.** Past about a thousand tokens the attention, in
-  float32 on the CPU, grows with the square of the length: 3850 tokens take about 22 s.
+- **State length affects latency.** Each state token attends to all the others. This part of
+  the computation runs in float32 on the CPU and grows quadratically with state length.
+  With one question, a 183-token state took 0.409 s and a 3,849-token state took 13.308 s.
 - **Pictures** of up to 147,456 pixels; larger ones are scaled down, keeping their aspect ratio. A
   `box` or `boxes` question reads exactly one picture.
 - **The answers** are calibrated by `calibration.json`, as Liquid AI's runner calibrates them;
@@ -210,11 +210,20 @@ d1-2B 是在 LFM3-VL-2B 上为决策继续训练的模型。这个构建里语�
   运行的结果：这个构建只有一个问题的答案不同，是一个 score，float32 的分布正落在两个等级的分界上（累积概率 float32 是 0.492、这里是 0.503，
   分在中位数 0.5 的两边）；概率相差
   不超过 0.03，片段与数量相同，框与 float32 的 IoU 在 0.97 以上。提示与 runner 的逐 token 相同。
-- 一次决策（状态与它的问题一次前向），固定频率：180 个 token 的文本，1 / 4 / 16 个问题 0.66 / 1.0 / 2.6 s；960 个 token 3.5 / 4.0 /
-  6.1 s；3850 个 token 22 / 24 / 28 s；一张图（147,456 像素）加 3 个问题 1.2 s。一次决策把整个 prompt 读一遍，
-  每秒约 320 个 token，多加问题只多它们自己的 token；超过一千个 token 后注意力随长度的平方增长，在 CPU 上以 float32 计算。
-- 测量条件：RK3588S（BSP 内核 6.1.118，NPU 驱动 0.9.8），NPU 固定 1 GHz、内存最高频率、CPU 调频 `performance`；默认调频下一次决策
-  慢 5% 到 16%。RK3588 板（内核 6.1.141）给出的答案逐位相同。
+
+**RCDL 0.14.0，d1-2B W8**。每次调用 `decide` 把状态和所有问题一起送入模型，计时包括分词、图像处理（如有）、
+编码和读出答案。每格预热一次后测三次，取中位数。早期测试取最快一次。
+
+| 状态 token 数 | 1 个问题 | 4 个问题 | 16 个问题 | 1 / 4 / 16 题时的总输入 token 数 |
+|---:|---:|---:|---:|---:|
+| 183 | 0.409 s | 0.641 s | 1.553 s | 211 / 326 / 810 |
+| 963 | 2.104 s | 2.441 s | 3.692 s | 991 / 1,106 / 1,590 |
+| 3,849 | 13.308 s | 13.996 s | 16.634 s | 3,877 / 3,992 / 4,476 |
+
+一张图配 3 个问题，像素预算 147,456，总输入 237 个 token，整次决策耗时 **0.831 s**。
+
+源码构建运行在 RK3588S 上（BSP 内核 6.1.118，NPU 驱动 0.9.8），NPU 固定 1 GHz，内存 2,112 MHz，CPU 用
+`performance` 调频。早期测试中，RK3588 板（内核 6.1.141）给出的答案逐位相同。
 
 ### 用法
 
@@ -257,8 +266,8 @@ print(out["answers"]["where"]["box"])    # top、bottom、left、right，图片�
 
 ### 部署前须知
 
-- **是秒级，不是毫秒级**。板子每秒约读 320 个 token；Liquid AI 模型卡上的毫秒级时间是数据中心 GPU 的。
-- **长状态的代价高于它的长度**。超过约一千个 token 后，注意力（CPU 上的 float32）随长度的平方增长：3850 个 token 约 22 s。
+- **状态长度会影响用时**。每个状态 token 都要关注所有其他状态 token。这部分运算在 CPU 上以 float32 进行，
+  计算量随状态长度的平方增长。回答 1 个问题时，183 个 token 的状态用时 0.409 秒，3,849 个 token 的状态用时 13.308 秒。
 - **图片**最多 147,456 像素，更大的保持宽高比缩小。`box` 与 `boxes` 问题要求正好一张图片。
 - **答案**经过 `calibration.json` 校准，与 Liquid AI 的 runner 相同；`decide(..., score_readout="mean")` 给出 score 的期望等级，而不是中位数。
 
