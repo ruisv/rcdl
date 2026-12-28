@@ -91,3 +91,19 @@ for _ in range(4):
     assert a.shape == (h + h // 2, w) and (a[:h] == 16 + (3 * x + 5 * y) % 200).all()
     assert (a[h:] == 128).all(), f"{(a[h:] != 128).sum()} bytes of the chroma"
 """, w, h)
+
+
+def test_an_mjpeg_picture_has_the_time_of_its_first_byte(core):
+    """Not that of bytes before it that belong to no picture."""
+    core("""
+data = file(160, 120)
+d = rcdl.VideoDecoder("mjpeg")
+for junk in (b"x", b"junk", b"junk\\xff", b"junk\\xffX"):
+    assert d.feed(junk, pts_us=10) and d.feed(data, pts_us=20)
+    assert d.receive(0).pts_us == 20, junk
+assert d.feed(b"junk" + data[:1], pts_us=30)
+assert d.feed(data[1:] + b"x", pts_us=40)
+assert d.feed(data, pts_us=50)
+assert d.feed(data[:50], pts_us=60) and d.feed(data[50:] + data[:9], pts_us=70) and d.feed(data[9:], pts_us=80)
+assert [d.receive(0).pts_us for _ in range(4)] == [30, 50, 60, 70]
+""")

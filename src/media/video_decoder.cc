@@ -274,7 +274,12 @@ struct MjpegStream {
       // An image starts with SOI: what comes before one is not an image.
       std::size_t start = 0;
       while (start + 1 < buf.size() && !(buf[start] == 0xFF && buf[start + 1] == 0xD8)) ++start;
-      if (start > 0) buf.erase(buf.begin(), buf.begin() + std::ptrdiff_t(start));
+      if (start > 0) {
+        // (what is left of an earlier chunk is at most a 0xFF, so this one has the SOI)
+        buf_pts = pts_us;
+        buf.erase(buf.begin(), buf.begin() + std::ptrdiff_t(start));
+      }
+      if (buf.size() == 1 && buf.front() != 0xFF) buf.clear();
       const std::size_t end = imageEnd();
       if (end == 0) break;
       decodeOne(end);
