@@ -25,6 +25,7 @@
 #if defined(__aarch64__)
 #include <arm_neon.h>
 #endif
+#include <pthread.h>
 #include <sched.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -264,9 +265,31 @@ class Pool {
   std::atomic<bool> spin_{false}, quit_a_{false};
 };
 
+// After fork() the parent's workers no longer exist in the child. A lock
+// they held can never be acquired there, and even joining them at exit()
+// can crash. Forget the inherited pool without locking or allocating in
+// the child hook. Each process still joins its own workers on normal exit.
+struct PoolOwner {
+  std::atomic<Pool*> current{nullptr};
+  ~PoolOwner() { delete current.load(std::memory_order_relaxed); }
+};
+PoolOwner owner;
+static_assert(std::atomic<Pool*>::is_always_lock_free);
+
 Pool& pool() {
-  static Pool p;
-  return p;
+  Pool* p = owner.current.load(std::memory_order_acquire);
+  if (p) return *p;
+  static pthread_once_t once = PTHREAD_ONCE_INIT;
+  static int error = 0;
+  pthread_once(&once, [] {
+    error = pthread_atfork(nullptr, nullptr, [] { owner.current.store(nullptr, std::memory_order_relaxed); });
+  });
+  if (error) fail("cannot register the CPU pool's fork handler");
+  // Several callers can start together, including in the child. A losing
+  // candidate has not started any threads yet.
+  auto candidate = std::make_unique<Pool>();
+  if (owner.current.compare_exchange_strong(p, candidate.get())) p = candidate.release();
+  return *p;
 }
 
 // --- shapes -----------------------------------------------------------------
