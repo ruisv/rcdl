@@ -1468,6 +1468,8 @@ NB_MODULE(rcdl_py, m) {
                 const std::uint8_t* plane = uv + static_cast<std::size_t>(p) * from * (v.effHStride() / 2);
                 for (int r = 0; r < chroma_rows; ++r, dst += to) std::memcpy(dst, plane + static_cast<std::size_t>(r) * from, to);
               }
+              // Two planes of half an odd width leave one byte per row at the end of the array.
+              if (planes == 2 && dst_row % 2 != 0) std::memset(dst, 128, static_cast<std::size_t>(chroma_rows));
             }
             f.endCpuRead();
 

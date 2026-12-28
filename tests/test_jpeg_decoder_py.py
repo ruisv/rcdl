@@ -10,9 +10,11 @@ import pytest
 
 rcdl = pytest.importorskip("rcdl", reason="build the module on the board first")
 cv2 = pytest.importorskip("cv2", reason="OpenCV makes the JPEGs and is what they are compared with")
+from test_jpeg_formats import no_vpu_here  # noqa: E402
+
 if not hasattr(rcdl, "JpegDecoder"):
     pytest.skip("built without MPP", allow_module_level=True)
-if not rcdl.mpp_available():
+if no_vpu_here():
     pytest.skip("needs the VPU", allow_module_level=True)
 
 SIZES = [(640, 480), (634, 474), (1920, 1080)]  # (the second is smaller than its strides)
@@ -168,3 +170,23 @@ def test_a_stream_may_change_between_grey_and_colour(how, fmt, tmp_path):
         frame.release()
         n += 1
     assert n == len(images)
+
+
+@pytest.mark.parametrize("size", [(321, 240), (333, 235)])
+@pytest.mark.parametrize("colour", [True, False])
+def test_an_odd_width_keeps_both_planes_and_the_rest_is_grey(size, colour):
+    w, h = size
+    frame = rcdl.JpegDecoder("yuv420p").decode(jpeg((colours if colour else grey)(w, h)))
+    assert frame is not None
+    tight = frame.to_numpy()
+    full = frame.to_numpy(keep_stride=True)
+    ws, hs = frame.width_stride, frame.height_stride
+    assert tight.shape == (h + h // 2, w)
+    assert np.array_equal(tight[:h], full[:h, :w])
+    uv = full[hs:].reshape(2, hs // 2, ws // 2)
+    used = uv[:, :h // 2, :w // 2].ravel()
+    chroma = tight[h:].ravel()
+    assert np.array_equal(chroma[:used.size], used)
+    assert chroma.size - used.size == h // 2
+    assert (chroma[used.size:] == 128).all()
+    frame.release()

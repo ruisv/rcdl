@@ -75,3 +75,19 @@ for cut in (b"", b"\\xff"):
     assert d.decode(file(96, 16, end=cut)) is None, "a file without its end was taken"
 assert d.decode(file(96, 16)) is not None
 """, chip=chip)
+
+
+@pytest.mark.parametrize("w, h", [(320, 240), (321, 240), (333, 235)])
+def test_nothing_of_a_planar_array_is_left_unset(core, w, h):
+    """Two chroma planes of half an odd width leave one byte per row at the end of the array."""
+    core("""
+w, h = map(int, sys.argv[1:])
+d = rcdl.JpegDecoder("yuv420p")
+for _ in range(4):
+    dirt = [np.full((h + h // 2) * w, 1, np.uint8) for _ in range(4)]
+    del dirt
+    a = d.decode(file(w, h)).to_numpy()
+    y, x = np.mgrid[0:h, 0:w]
+    assert a.shape == (h + h // 2, w) and (a[:h] == 16 + (3 * x + 5 * y) % 200).all()
+    assert (a[h:] == 128).all(), f"{(a[h:] != 128).sum()} bytes of the chroma"
+""", w, h)
