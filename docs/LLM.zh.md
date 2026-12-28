@@ -367,6 +367,10 @@ print(m.chat([{"role": "user", "content": [
 
 ## OpenAI 兼容服务
 
+服务端向客户端单次写入响应超过 30 秒就会关闭该连接并释放生成任务。
+可用 `--write-timeout 秒数` 调整。每次写入单独计时，包括流式回复的每个事件。
+等待模型生成内容和处理长提示词的时间不计入这个限制。
+
 ```bash
 python -m rcdl.llm.serve qwen3.5-0.8b-w8 --host 0.0.0.0 --port 8000 --api-key change-me
 ```

@@ -424,6 +424,10 @@ against the checkpoint's Jinja template.
 
 ## An OpenAI-compatible server
 
+The server closes a connection when a single response write takes longer than 30 seconds.
+Use `--write-timeout SECONDS` to change that limit. It applies separately to each write,
+including each streaming event. A slow generation or a long prompt does not consume this limit.
+
 ```bash
 python -m rcdl.llm.serve qwen3.5-0.8b-w8 --host 0.0.0.0 --port 8000 --api-key change-me
 ```

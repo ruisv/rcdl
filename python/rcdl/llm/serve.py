@@ -33,6 +33,8 @@ bias and grammar); a request that asks for them is decoded one token a step.
 from __future__ import annotations
 
 import argparse
+import contextlib
+import math
 import json
 import os
 import threading
@@ -176,8 +178,33 @@ def _usage(prompt_tokens: int, completion_tokens: int) -> dict:
             "total_tokens": prompt_tokens + completion_tokens}
 
 
+def _write_timeout(value):
+    seconds = float(value)
+    if not math.isfinite(seconds) or seconds <= 0 or seconds > threading.TIMEOUT_MAX:
+        raise argparse.ArgumentTypeError("write timeout must be a positive, finite number of seconds")
+    return seconds
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+
+    @contextlib.contextmanager
+    def _writing(self):
+        # Bound each sendall, including the headers. A timeout unwinds _run
+        # and closes its generator before another request acquires LOCK.
+        previous = self.connection.gettimeout()
+        self.connection.settimeout(getattr(self.server, "write_timeout", 30.0))
+        try:
+            yield
+        except OSError:
+            self.close_connection = True
+            raise
+        finally:
+            self.connection.settimeout(previous)
+
+    def flush_headers(self):
+        with self._writing():
+            super().flush_headers()
 
     def log_message(self, fmt, *args):  # quiet
         pass
@@ -188,7 +215,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
-        self.wfile.write(data)
+        with self._writing():
+            self.wfile.write(data)
 
     def _error(self, code: int, msg: str, kind: str = "invalid_request_error"):
         self._json(code, {"error": {"message": msg, "type": kind}})
@@ -291,9 +319,10 @@ class Handler(BaseHTTPRequestHandler):
         self._sse_open = True
 
     def _sse(self, obj):
-        self.wfile.write(b"data: " + (obj if isinstance(obj, bytes) else json.dumps(obj, ensure_ascii=False).encode())
-                         + b"\n\n")
-        self.wfile.flush()
+        data = obj if isinstance(obj, bytes) else json.dumps(obj, ensure_ascii=False).encode()
+        with self._writing():
+            self.wfile.write(b"data: " + data + b"\n\n")
+            self.wfile.flush()
 
     # ── /v1/chat/completions ────────────────────────────────────────────────────────
     def _chat(self, body: dict):
@@ -424,6 +453,8 @@ def main(argv=None):
     ap.add_argument("model_dir")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8000)
+    ap.add_argument("--write-timeout", type=_write_timeout, default=30.0, metavar="SECONDS",
+                    help="maximum time for a response write to a slow client (default: 30 s)")
     ap.add_argument("--api-key", default=os.environ.get("RCDL_LLM_API_KEY"))
     ap.add_argument("--max-context", type=int, default=8192)
     ap.add_argument("--prefix-cache", type=int, default=8, help="contexts kept to continue from (0: none)")
@@ -448,6 +479,7 @@ def main(argv=None):
     NAME = a.name or os.path.basename(os.path.normpath(a.model_dir))
     API_KEY = a.api_key
     srv = ThreadingHTTPServer((a.host, a.port), Handler)
+    srv.write_timeout = a.write_timeout
     print(f"serving {NAME} on http://{a.host}:{a.port}/v1"
           + (" (sampling by default: " + ", ".join(f"{k} {v}" for k, v in DEFAULTS.items()) + ")" if DEFAULTS else ""),
           flush=True)
