@@ -185,8 +185,19 @@ def _write_timeout(value):
     return seconds
 
 
+class _ClientGone(Exception):
+    """The client closed its connection during a response write."""
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+
+    def handle_one_request(self):
+        try:
+            super().handle_one_request()
+        except _ClientGone:
+            # Let _run close the generator under LOCK before ending the request.
+            self.close_connection = True
 
     @contextlib.contextmanager
     def _writing(self):
@@ -196,6 +207,8 @@ class Handler(BaseHTTPRequestHandler):
         self.connection.settimeout(getattr(self.server, "write_timeout", 30.0))
         try:
             yield
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError) as exc:
+            raise _ClientGone from exc
         except OSError:
             self.close_connection = True
             raise

@@ -137,6 +137,8 @@ def test_a_stream_broken_off_is_ended_while_its_request_has_the_model(tmp_path, 
     m.save_context = lambda **kw: owned.append(lock._is_owned()) or save(**kw)
     monkeypatch.setattr(serve, "LOCK", lock)
     srv = _serve(monkeypatch, serve, m)
+    reported = []
+    monkeypatch.setattr(srv, "handle_error", lambda request, address: reported.append(address))
     try:
         body = json.dumps({"prompt": "hi", "max_tokens": 900, "stream": True}).encode()
         first = socket.create_connection(srv.server_address, timeout=30)
@@ -160,6 +162,7 @@ def test_a_stream_broken_off_is_ended_while_its_request_has_the_model(tmp_path, 
         srv.server_close()
     assert len(steps) < 800  # (the first one was broken off, not run to its end)
     assert owned == [True, True]
+    assert not reported
 
 
 def test_nonreading_client_releases_generation_before_next_request(tmp_path, monkeypatch):
