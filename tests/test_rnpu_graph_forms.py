@@ -7,6 +7,7 @@ Needs the compile env (onnx, onnxruntime), build/npu_run and the NPU; the
 IR-level ones only the compile env."""
 import contextlib
 import io
+import os
 import pathlib
 import platform
 import subprocess
@@ -24,7 +25,7 @@ from onnx import TensorProto as T, helper as h, numpy_helper as nh, save  # noqa
 import rnpu.__main__ as compiler  # noqa: E402
 from rnpu import ir, mpack, npu  # noqa: E402
 
-RUN = ROOT / "build" / "npu_run"
+RUN = pathlib.Path(os.environ.get("RCDL_NPU_RUN", ROOT / "build" / "npu_run"))
 ON_BOARD = RUN.exists() and platform.machine() == "aarch64" and sys.platform == "linux"
 board = pytest.mark.skipif(not ON_BOARD, reason="no build/npu_run on the board")
 
@@ -342,6 +343,19 @@ def test_a_convolution_with_large_groups_of_kernels(tmp_path, k, c, size, precis
     assert np.abs(got[0].reshape(want.shape) - want).max() < (6e-2 if precision == "int8" else 1e-2) * np.abs(want).max()
 
 
+def _rk3588_target():
+    """A host using an external npu_run may have a different device tree than the target."""
+    tree = pathlib.Path("/proc/device-tree/compatible")
+    compatible = tree.read_bytes() if tree.exists() else b""
+    if b"rk3588" in compatible or b"rk3576" in compatible:
+        return b"rk3588" in compatible
+    chip = os.environ.get("RCDL_NPU_TEST_CHIP")
+    if chip is None:
+        return False
+    assert os.environ.get("RCDL_NPU_RUN") and chip in ("rk3588", "rk3576")
+    return chip == "rk3588"
+
+
 @board
 @pytest.mark.parametrize("precision", ["int8", "fp16"])
 @pytest.mark.parametrize("k,c,s", [(1152, 64, 2), (1216, 208, 2), (1344, 64, 2), (1472, 33, 2), (1536, 64, 2), (1664, 64, 2), (304, 64, 4),
@@ -361,7 +375,7 @@ def test_a_transposed_convolution_with_large_groups_of_kernels(tmp_path, k, c, s
         (tmp_path / "cal.txt").write_text(str(tmp_path / "cal.npy") + "\n")
         got, _ = _compile_run(m, tmp_path, [x], ["--precision", "int8", "--mean", "128,128,128", "--std", "64,64,64",
                                                  "--calib", str(tmp_path / "cal.txt")])
-    elif k == 1664 and "rk3588" in pathlib.Path("/proc/device-tree/compatible").read_text():
+    elif k == 1664 and _rk3588_target():
         # One row of 10 x 1664 fp16 values is more than the bank these weights leave there: refused, never wrong.
         with pytest.raises(AssertionError, match="a single input row does not fit the convolution buffer"):
             _compile_run(m, tmp_path, [planar], ["--precision", "fp16", "--plain-inputs", "--input-type", "f32"])
