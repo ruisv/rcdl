@@ -155,6 +155,7 @@ struct Model::Impl {
   std::vector<In> ins;
   std::map<int, std::unique_ptr<Buffer>> spare;  // swapInput(): the other buffer of an input's tensor
   std::vector<int> outs;
+  std::map<size_t, size_t> input_transposes;  // omitted tensor -> model input, for explicit dumpTensors()
   std::set<int> const_tensors;  // of `cpu`: the file's values, nothing writes them
   std::vector<ModelTensorInfo> in_info, out_info;
   struct NpuOp {
@@ -732,6 +733,42 @@ struct Model::Impl {
     for (Step& s : steps)
       if (!gone[at++]) left.push_back(std::move(s));
     steps = std::move(left);
+  }
+
+  // [1, W, C] -> [1, C, W] -> fp16 [C/8, W, 8] is a rows upload.
+  // Only plain model inputs have storage guaranteed to survive until the
+  // second step (and to remain available for an explicit tensor dump).
+  void fuseInputTranspose(const mpack::Value& inputs, const std::vector<int>& readers,
+                          const std::vector<int>& slices, const std::vector<int>& writers) {
+    if (std::getenv("RCDL_NPU_NO_FUSE") || std::getenv("RCDL_NPU_DUMP") ||
+        std::getenv("RCDL_NPU_POISON") || std::getenv("RCDL_NPU_NO_REUSE")) return;
+    for (size_t i = 1; i < steps.size(); ++i) {
+      Step& a = steps[i - 1];
+      Step& b = steps[i];
+      if (!a.node || !b.node || a.node + 1 != b.node || (*a.node)["op"].asStr() != "Transpose" ||
+          (*b.node)["op"].asStr() != "CpuToNpu") continue;
+      if (a.in.size() != 1 || !a.in[0] || a.out.size() != 1 || b.in != a.out || b.out.size() != 1) continue;
+      const int x = int(a.in[0] - cpu.data());
+      const size_t y = size_t(a.out[0] - cpu.data()), z = size_t(b.out[0] - cpu.data());
+      if (npu[y].on || readers[y] != 1 || std::find(outs.begin(), outs.end(), x) != outs.end()) continue;
+      if (std::none_of(inputs.list.begin(), inputs.list.end(), [x](const mpack::Value& in) {
+            return in["tensor"].asInt() == x && in["layout"].asStr() == "plain" && in["dtype"].asStr() == "f32";
+          })) continue;
+      const auto& n = *b.node;
+      const NpuTensor& t = npu[z];
+      // Unit scale only: the two kernels otherwise divide by the scale
+      // and multiply by its reciprocal, which need not round alike.
+      if (!t.on || !t.f16 || t.raw || t.root >= 0 || t.off || slices[z] || writers[z] != 1 ||
+          t.q.scale != 1.f || t.q.zero_point != 0 || t.h != 1 || n.getInt("rows", 0) ||
+          n.getInt("at", -1) != -1 || n.has("pc_scale") || n.has("pc_zp")) continue;
+      if ((*a.node)["perm"].ints() != cpu::Shape{0, 2, 1} || a.in[0]->shape != cpu::Shape{1, t.w, t.c} ||
+          cpu[y].shape != cpu::Shape{1, t.c, t.w} || cpu[z].shape != cpu[y].shape) continue;
+      input_transposes[y] = size_t(x);
+      a.kernel = [] {};
+      a.what += " (fused into rows upload)";
+      b.kernel = cpuToNpu(a.in[0], int(z), true);
+      b.what += " (rows from input)";
+    }
   }
 
   // Fuses decomposed RMSNorm subgraphs:
@@ -2174,6 +2211,7 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
   p.tabulateUnary();
   p.fuseRmsNorm();
   p.fuseNpuToCpuBinary();
+  p.fuseInputTranspose(F["inputs"], readers, slices, root_writers);
   for (Impl::Step& s : p.steps) s.node = nullptr;  // (the tree goes now)
 } catch (const Error&) {
   throw;
@@ -2407,6 +2445,14 @@ void Model::dumpTensors(const std::string& dir) const {
               N.f16 ? fromHalf(raw16[size_t(c / 8) * HW * 8 + k * 8 + c % 8]) * N.q.scale
                     : float(int(raw[size_t(c / 16) * HW * 16 + k * 16 + c % 16]) + 128 - N.q.zero_point) * N.q.scale;
       shape = {1, N.c, N.h, N.w};
+    } else if (auto it = p.input_transposes.find(t); it != p.input_transposes.end()) {
+      // No fp16 round-trip and no writes into the shared arena.
+      const float* x = p.cpu[it->second].ptr();
+      shape = p.cpu[t].shape;
+      v.resize(p.cpu[t].numel());
+      const size_t C = size_t(shape[1]), W = size_t(shape[2]);
+      for (size_t c = 0; c < C; ++c)
+        for (size_t w = 0; w < W; ++w) v[c * W + w] = x[w * C + c];
     } else if (p.cpu[t].ext || !p.cpu[t].data.empty()) {
       v.assign(p.cpu[t].ptr(), p.cpu[t].ptr() + p.cpu[t].numel());
       shape = p.cpu[t].shape;
