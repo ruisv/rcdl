@@ -162,6 +162,13 @@ Do not copy such a context with `rknn_dup_context`, which does not pass the flag
   - int8: per-channel weights and per-tensor uint8 activations;
   - fp16: the NPU's float path;
   - float32: on the CPU, for what the NPU does not run.
+- **Comparing fp16 results across cores.** On RK3588 and RK3588S, the same input
+  can produce slightly different values on different NPU cores. For example, with
+  every input element set to 0.25, SigLIP B/16 produced identical embeddings on
+  cores 0 and 1. Core 2 differed by at most 0.000117 per element. With the sample
+  bus and bird photos on RK3588, all three cores agreed byte for byte. For a
+  byte-level regression test, select the same core for both runs (for example,
+  `rcdl.NpuCore.CORE_0` in Python) and keep a separate reference for each core.
 - **Speed:** CNNs that run mostly on the NPU are faster than librknnrt.
   ResNet-18 takes 2.94 ms against 3.90 ms on one core. YOLOv8n takes 11.0 ms
   on one core and 4.25 ms on three, against librknnrt's 16.1-16.7 ms. These
@@ -468,7 +475,7 @@ PYTHONPATH=scripts python3 -m rnpu.check model.rnpu model.npz --repeat 5
 | Variable | Effect |
 |---|---|
 | `RCDL_NPU_ONE_BY_ONE=1` | Every NPU operator in its own submission. A hang then names the operator. |
-| `RCDL_NPU_DUMP=dir` | Writes every tensor of the run as float32 `.npy`, with NPU tensors dequantized. Use it with `RCDL_NPU_NO_REUSE=1`, so that no tensor's memory is reused before the dump. |
+| `RCDL_NPU_DUMP=dir` | Writes every tensor of the run as float32 `.npy`, with NPU tensors dequantized. Use it with `RCDL_NPU_NO_REUSE=1`, so that no tensor's memory is reused before the dump. Call `dumpTensors()` before writing the next input. The runtime can reconstruct a fused transpose from the current input. |
 | `RCDL_NPU_NO_REUSE=1` | Every tensor gets memory of its own. |
 | `RCDL_NPU_POISON=1` | Fills the CPU arena with NaN before each run. It names the first operator that reads memory it never wrote, or that makes NaN from inputs without any. With `=warn` it reports and continues. |
 | `RCDL_NPU_LEAKY_LUT=1` | int8 LeakyReLU through the lookup table, not the BN stage, for comparison. |
