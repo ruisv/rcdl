@@ -346,6 +346,20 @@ def _export_inputs(root, name, kind, jobs):
     return original, root / weight, out_dir
 
 
+def _cpu_ops(summary: str) -> str:
+    # rnpu prints "N nodes, M tensors; CpuToNpu:1 Mul:2 NpuConv:4 ...".
+    # Copies across the device boundary do not indicate CPU computation.
+    if "cpu:" in summary:  # older compiler summaries listed CPU ops separately
+        cpu = summary.split("cpu:", 1)[1].split(";", 1)[0].strip()
+        return cpu if any(c.isalpha() for c in cpu.replace("CpuToNpu", "").replace("NpuToCpu", "")) else ""
+    ops = []
+    for token in summary.rpartition(";")[2].split():
+        op, _, count = token.partition(":")
+        if op and op != "CpuToNpu" and not op.startswith("Npu") and count.isdecimal() and int(count):
+            ops.append(token)
+    return " ".join(ops)
+
+
 def _compile_all(tasks, tmp, scripts_dir, jobs):
     # Compile away from the published graphs. A failed conversion must
     # leave the previous manifest, graph set and unrelated files intact.
@@ -361,10 +375,9 @@ def _compile_all(tasks, tmp, scripts_dir, jobs):
             graph = staged / name
             if not graph.is_file() or graph.is_symlink() or graph.stat().st_size == 0:
                 raise RuntimeError(f"{name}: missing compiler output")
-            if summary and "cpu:" in summary:
-                cpu = summary.split("cpu:", 1)[1].split(";", 1)[0]
-                if any(ch.isalpha() for ch in cpu.replace("CpuToNpu", "").replace("NpuToCpu", "")):
-                    print(f"warning: {name}: {summary}", file=sys.stderr)
+            cpu = _cpu_ops(summary or "")
+            if cpu:
+                print(f"warning: {name}: CPU operators: {cpu}", file=sys.stderr)
             if done % 10 == 0 or done == len(tasks):
                 print(f"compiled {done}/{len(tasks)}", file=sys.stderr, flush=True)
     return staged

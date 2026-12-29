@@ -273,3 +273,29 @@ def test_compile_projection_with_real_rnpu(tmp_path):
     np.savez(sample, in0=rng.standard_normal(shape).astype(np.float32))
     staged = svg._compile_all([("proj.rnpu", source, sample)], tmp_path, None, 1)
     assert (staged/"proj.rnpu").read_bytes().startswith(b"RNPU")
+
+
+def test_compiler_cpu_warnings(tmp_path, monkeypatch, capsys):
+    # Summaries from the compiled vision and text graphs, with temporary paths omitted.
+    summaries = {
+        "clip_block_00.rnpu": "275 nodes, 265 tensors; CpuToNpu:1 NpuAdd:12 NpuConv:118 NpuDpu:142 NpuToCpu:2",
+        "clip_block_22.rnpu": "286 nodes, 275 tensors; CpuToNpu:9 Mul:1 NpuAdd:11 NpuConv:118 NpuDpu:142 NpuToCpu:4 Split:1",
+        "qkv_00.rnpu": "3 nodes, 4 tensors; CpuToNpu:1 NpuConv:1 NpuToCpu:1",
+        "shared_11.rnpu": "15 nodes, 17 tensors; CpuToNpu:3 Mul:1 NpuAdd:2 NpuConv:5 NpuToCpu:3 Split:1",
+        "dense_mlp.rnpu": "12 nodes, 13 tensors; CpuToNpu:2 Mul:2 NpuConv:4 NpuToCpu:4",
+    }
+
+    def compile_one(_onnx, target, _sample, _scripts):
+        target.write_bytes(b"graph")
+        return f"rnpu: {target}: {summaries[target.name]}"
+
+    monkeypatch.setattr(svg, "_compile_rnpu", compile_one)
+    svg._compile_all([(name, None, None) for name in summaries], tmp_path, None, 2)
+    warnings = [line for line in capsys.readouterr().err.splitlines() if line.startswith("warning:")]
+    assert sorted(warnings) == [
+        "warning: clip_block_22.rnpu: CPU operators: Mul:1 Split:1",
+        "warning: dense_mlp.rnpu: CPU operators: Mul:2",
+        "warning: shared_11.rnpu: CPU operators: Mul:1 Split:1",
+    ]
+    assert not svg._cpu_ops("rnpu: cpu: CpuToNpu:1 NpuToCpu:1; npu: NpuConv:1")
+    assert svg._cpu_ops("rnpu: cpu: Mul:1; npu: NpuConv:1") == "Mul:1"
