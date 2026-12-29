@@ -13,7 +13,7 @@
 namespace rcdl::llm {
 
 struct Tensor {
-  std::string name, dtype;  // "F16", "F32", "I8"
+  std::string name, dtype;  // "F16", "BF16", "F32", "I8"
   std::vector<int64_t> shape;
   const uint8_t* data = nullptr;
   size_t bytes = 0;
