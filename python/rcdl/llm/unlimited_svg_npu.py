@@ -1,13 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """NPU graph assets for baidu/Unlimited-SVG's DeepEncoder.
 
-The vision part of Unlimited-SVG runs in two kinds of graphs on the RK3588 NPU
+The vision part of Unlimited-SVG runs in three kinds of graphs on the RK3588 NPU
 (fp16, RCDL's own compiler ``scripts/rnpu``):
 
   * every SAM ViT-B block: ``pre`` (LayerNorm1 + qkv projection) and ``post``
     (projection + residual + LayerNorm2 + MLP + residual);
-  * every CLIP ViT-L/14 block: ``pre`` (LayerNorm1 + qkv projection) and
-    ``post`` (out projection + residual + LayerNorm2 + MLP + residual);
+  * each complete CLIP ViT-L/14 block including its attention;
   * the linear projector (2048 -> 1280).
 
 The CPU keeps the window/global attention (with relative position bias), the
@@ -28,6 +27,8 @@ import argparse
 import concurrent.futures
 import hashlib
 import json
+import mmap
+import struct
 import os
 import shutil
 import subprocess
@@ -57,19 +58,19 @@ def _load_state(path: Path):
 
 
 def _prep_image(image_path: str, torch):
-    from PIL import Image, ImageOps
-    import torchvision.transforms as T
-    with Image.open(image_path) as im:
-        if im.mode in ("RGBA", "LA", "PA") or "transparency" in im.info:
-            rgba = im.convert("RGBA")
-            white = Image.new("RGB", rgba.size, (255, 255, 255))
-            white.paste(rgba, mask=rgba.getchannel("A"))
-            im = white
-        else:
-            im = im.convert("RGB")
-        im = ImageOps.pad(im, (1024, 1024), method=Image.Resampling.BICUBIC, color=(127, 127, 127))
-    tf = T.Compose([T.ToTensor(), T.Normalize(mean=(0.5, 0.5, 0.5), std=(0.5, 0.5, 0.5))])
-    return tf(im).unsqueeze(0)
+    from PIL import Image
+    with Image.open(image_path) as original:
+        # Match loadImage and prepareImage in the C++ runtime, including
+        # transparent RGB pixels and dimensions that would round to zero.
+        im = original.convert("RGB")
+        width, height = im.size
+        side = max(width, height)
+        target = tuple(max(1, round(n / side * 1024)) for n in im.size)
+        im = im.resize(target, Image.Resampling.BICUBIC)
+        canvas = Image.new("RGB", (1024, 1024), (127, 127, 127))
+        canvas.paste(im, tuple(round((1024 - n) / 2) for n in target))
+        pixels = np.asarray(canvas, dtype=np.float32) / 127.5 - 1.0
+        return torch.from_numpy(np.ascontiguousarray(pixels.transpose(2, 0, 1)[None]))
 
 
 def _ln2d(x, w, b, eps=1e-6):
@@ -143,7 +144,7 @@ def _reference_vision(state, x_img, torch):
         x = F.conv2d(x_img, patch_w, patch_b, stride=16)  # [1,768,64,64]
         x = x.flatten(2).transpose(1, 2).reshape(4096, 768) + pos
 
-    sam_caps = []  # (x_in, qkv_in, mix, x_next) for each block
+    sam_caps = []  # (x_in, mix, x_next) for each block
     for i in range(12):
         p = f"model.sam_model.blocks.{i}."
         n1w, n1b = T(p + "norm1.weight"), T(p + "norm1.bias")
@@ -319,11 +320,116 @@ def _compile_rnpu(onnx_path: Path, rnpu_path: Path, sample_path: Path, scripts_d
     return summary
 
 
+def _export_inputs(root, name, kind, jobs):
+    if not isinstance(jobs, int) or jobs < 1:
+        raise ValueError("jobs must be positive")
+    if not name or Path(name).parts != (name,) or name == "..":
+        raise ValueError("out-name must be a single directory under the model")
+    out_dir = root / name
+    if out_dir.is_symlink() or (out_dir.exists() and not out_dir.is_dir()):
+        raise ValueError("invalid export directory")
+    original = (root / "model.json").read_bytes()
+    model = json.loads(original)
+    if not isinstance(model, dict):
+        raise ValueError("invalid model.json")
+    u = model.get("unlimited_svg")
+    if not isinstance(u, dict) or model.get("arch") != "unlimited_svg" or model.get("precision") != "w8":
+        raise ValueError("expected a converted Unlimited-SVG w8 model")
+    other = u.get("vision_npu" if kind == "text" else "text_npu", {})
+    if not isinstance(other, dict) or other.get("dir") == name:
+        raise ValueError("the two graph sets need distinct directories")
+    if not isinstance(model.get("files", {}), dict):
+        raise ValueError("invalid model files")
+    weight = u.get(kind + "_weights", kind + ".safetensors")
+    if not isinstance(weight, str) or len(Path(weight).parts) != 1 or Path(weight).name != weight or weight == "..":
+        raise ValueError("invalid weight name")
+    return original, root / weight, out_dir
+
+
+def _compile_all(tasks, tmp, scripts_dir, jobs):
+    # Compile away from the published graphs. A failed conversion must
+    # leave the previous manifest, graph set and unrelated files intact.
+    scripts = Path(scripts_dir) if scripts_dir else Path(__file__).resolve().parents[3] / "scripts"
+    staged = tmp / "graphs"
+    staged.mkdir()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
+        futures = {pool.submit(_compile_rnpu, onnx, staged / name, sample, scripts): name
+                   for name, onnx, sample in tasks}
+        for done, fut in enumerate(concurrent.futures.as_completed(futures), 1):
+            name = futures[fut]
+            summary = fut.result()
+            graph = staged / name
+            if not graph.is_file() or graph.is_symlink() or graph.stat().st_size == 0:
+                raise RuntimeError(f"{name}: missing compiler output")
+            if summary and "cpu:" in summary:
+                cpu = summary.split("cpu:", 1)[1].split(";", 1)[0]
+                if any(ch.isalpha() for ch in cpu.replace("CpuToNpu", "").replace("NpuToCpu", "")):
+                    print(f"warning: {name}: {summary}", file=sys.stderr)
+            if done % 10 == 0 or done == len(tasks):
+                print(f"compiled {done}/{len(tasks)}", file=sys.stderr, flush=True)
+    return staged
+
+
+def _publish(out, staged, original, kind, manifest, details):
+    mp = out.parent / "model.json"
+    model = json.loads(original)
+    files = model.setdefault("files", {})
+    model["unlimited_svg"][kind + "_npu"] = {
+        "dir": out.name, "format": manifest["format"], "version": 1, "precision": "fp16", **details,
+    }
+    (staged / "manifest.json").write_text(json.dumps(manifest, indent=1) + "\n", encoding="utf-8")
+    assets = sorted(staged.iterdir())
+    for path in assets:
+        if path.is_symlink() or not path.is_file():
+            raise ValueError(f"{path.name}: not a graph or manifest")
+        target = out / path.name
+        if target.is_symlink() or (target.exists() and not target.is_file()):
+            raise ValueError(f"{path.name}: invalid output file")
+        files[f"{out.name}/{path.name}"] = _sha256(path)
+    updated = staged.parent / "model.json"
+    updated.write_text(json.dumps(model, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+    shutil.copymode(mp, updated)
+    if mp.read_bytes() != original:
+        raise RuntimeError("model.json changed during export")
+    backup = staged.parent / "previous"
+    backup.mkdir()
+    pending = staged.parent / "publishing"
+    pending.touch()
+    replaced = []
+    try:
+        for path in assets:
+            target = out / path.name
+            old = backup / path.name
+            if target.exists():
+                target.replace(old)
+            replaced.append((target, old))
+            path.replace(target)
+        updated.replace(mp)
+    except BaseException:
+        for target, old in reversed(replaced):
+            if old.exists():
+                old.replace(target)
+            else:
+                target.unlink(missing_ok=True)
+        pending.unlink()
+        raise
+    pending.unlink()
+
+
+def _cleanup(tmp, keep_tmp):
+    if (tmp / "publishing").exists():
+        # A second failure during rollback must not delete the remaining backups.
+        print(f"export interrupted: retained previous graphs in {tmp / 'previous'}", file=sys.stderr)
+    elif not keep_tmp:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def export_vision(model_dir: str, image: str, out_name: str = "vision_npu", jobs: int = 4,
                   keep_tmp: bool = False, scripts_dir: str | None = None) -> dict:
-    import torch
     model_path = Path(model_dir)
-    state = _load_state(model_path / "vision.safetensors")
+    original, weight, out_dir = _export_inputs(model_path, out_name, "vision", jobs)
+    import torch
+    state = _load_state(weight)
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     x_img = _prep_image(image, torch).to(dev)
     with torch.no_grad():
@@ -337,10 +443,9 @@ def export_vision(model_dir: str, image: str, out_name: str = "vision_npu", jobs
     state_cpu = {k: v.cpu() for k, v in state.items()}
     SamPre, SamPost, ClipBlock, Projector = _make_modules(state_cpu, torch)
 
-    out_dir = model_path / out_name
     out_dir.mkdir(parents=True, exist_ok=True)
     tmp = Path(tempfile.mkdtemp(prefix="unlimited_svg_npu_", dir=str(out_dir)))
-    tasks = []  # (rnpu filename, onnx path, sample path, kind, index)
+    tasks = []  # (rnpu filename, onnx path, sample path)
     try:
         def prep(name, module, inputs, pos_ref=None):
             module = module.eval()
@@ -378,62 +483,22 @@ def export_vision(model_dir: str, image: str, out_name: str = "vision_npu", jobs
         pin = torch.from_numpy(np.ascontiguousarray(proj_input.numpy()))
         prep("projector", Projector(), (pin,), proj_ref)
 
-        scripts = Path(scripts_dir) if scripts_dir else Path(__file__).resolve().parents[3] / "scripts"
-        summaries = {}
-        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, jobs)) as ex:
-            futs = {}
-            for rnpu_name, onnx_path, sample_path in tasks:
-                fut = ex.submit(_compile_rnpu, onnx_path, out_dir / rnpu_name, sample_path, scripts)
-                futs[fut] = rnpu_name
-            done = 0
-            for fut in concurrent.futures.as_completed(futs):
-                name = futs[fut]
-                summaries[name] = fut.result()
-                done += 1
-                if done % 10 == 0 or done == len(tasks):
-                    print(f"compiled {done}/{len(tasks)}", file=sys.stderr, flush=True)
-        for name, s in summaries.items():
-            if s and "cpu:" in s:
-                cpu = s.split("cpu:", 1)[1].split(";", 1)[0]
-                extra = cpu.replace("CpuToNpu", "").replace("NpuToCpu", "")
-                if any(ch.isalpha() for ch in extra):
-                    print(f"warning: {name}: {s}", file=sys.stderr)
+        staged = _compile_all(tasks, tmp, scripts_dir, jobs)
+        manifest = {
+            "format": "rcdl-unlimited-svg-vision-npu",
+            "version": 1,
+            "precision": "fp16",
+            "sam": {"blocks": 12,
+                    "pre": [f"sam_pre_{i:02d}.rnpu" for i in range(12)],
+                    "post": [f"sam_post_{i:02d}.rnpu" for i in range(12)]},
+            "clip": {"blocks": 24, "files": [f"clip_block_{i:02d}.rnpu" for i in range(24)]},
+            "projector": "projector.rnpu",
+        }
+        _publish(out_dir, staged, original, "vision", manifest,
+                 {"sam_blocks": 12, "clip_blocks": 24, "projector": "projector.rnpu"})
+        return manifest
     finally:
-        if not keep_tmp:
-            shutil.rmtree(tmp, ignore_errors=True)
-
-    manifest = {
-        "format": "rcdl-unlimited-svg-vision-npu",
-        "version": 1,
-        "precision": "fp16",
-        "sam": {"blocks": 12,
-                "pre": [f"sam_pre_{i:02d}.rnpu" for i in range(12)],
-                "post": [f"sam_post_{i:02d}.rnpu" for i in range(12)]},
-        "clip": {"blocks": 24, "files": [f"clip_block_{i:02d}.rnpu" for i in range(24)]},
-        "projector": "projector.rnpu",
-    }
-    manifest_path = out_dir / "manifest.json"
-    manifest_path.write_text(json.dumps(manifest, indent=1) + "\n", encoding="utf-8")
-    keep_names = set(manifest["sam"]["pre"] + manifest["sam"]["post"] + manifest["clip"]["files"] + [manifest["projector"]])
-    for old in out_dir.glob("*.rnpu"):
-        if old.name not in keep_names:
-            old.unlink()
-
-    # Record in model.json and hash every asset.
-    mp = model_path / "model.json"
-    m = json.loads(mp.read_text(encoding="utf-8"))
-    u = m.setdefault("unlimited_svg", {})
-    u["vision_npu"] = {"dir": out_name, "format": manifest["format"], "version": 1,
-                       "precision": "fp16", "sam_blocks": 12, "clip_blocks": 24,
-                       "projector": "projector.rnpu"}
-    files = {k: v for k, v in m.get("files", {}).items() if not k.startswith(out_name + "/")}
-    for f in sorted(out_dir.iterdir()):
-        if f.is_file():
-            files[f"{out_name}/{f.name}"] = _sha256(f)
-    m["files"] = files
-    mp.write_text(json.dumps(m, indent=1, ensure_ascii=False), encoding="utf-8")
-    return manifest
-
+        _cleanup(tmp, keep_tmp)
 
 
 # ---------------------------------------------------------------------------
@@ -442,78 +507,59 @@ def export_vision(model_dir: str, image: str, out_name: str = "vision_npu", jobs
 TEXT_PREFILL_TOKENS = 276
 
 
-def _st_reader(path: Path):
-    """Read selected tensors from a safetensors file without loading the whole file."""
-    import mmap
-    import struct
-    import torch
-    f = open(path, "rb")
-    n = struct.unpack("<Q", f.read(8))[0]
-    header = json.loads(f.read(n))
-    data_start = 8 + n
-    mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
-    dt = {"I8": np.int8, "F32": np.float32, "BF16": np.uint16, "F16": np.uint16}
-
-    def get_i8_f32(name):
-        meta = header[name]
-        if meta["dtype"] != "I8":
-            raise RuntimeError(f"{name}: I8 expected, got {meta['dtype']}")
-        shape = [int(x) for x in meta["shape"]]
-        a, b = meta["data_offsets"]
-        arr = np.frombuffer(mm, dtype=np.int8, count=b - a, offset=data_start + a).reshape(shape).copy()
-        return torch.from_numpy(arr.astype(np.float32))
-    return f, mm, header, get_i8_f32
-
-
-def _text_linear(state_get, prefix):
-    import torch
-    q = state_get(prefix)  # [out, in] float32
-    return q
-
-
 class _TextLayerReader:
+    """Read one projection at a time from the padded converted safetensors file."""
     def __init__(self, text_path: Path):
         self.text_path = text_path
+        self._mm = None
 
     def load(self):
-        import torch
-        f, mm, header, get_i8 = _st_reader(self.text_path)
-        self._f, self._mm, self._header = f, mm, header
-        self._get_i8 = get_i8
-        self._cache = {}
+        self.close()
+        with self.text_path.open("rb") as f:
+            raw = f.read(8)
+            if len(raw) != 8:
+                raise ValueError("truncated text weight header")
+            length = struct.unpack("<Q", raw)[0]
+            if not 0 < length <= min(os.fstat(f.fileno()).st_size - 8, 100_000_000):
+                raise ValueError("invalid text weight header length")
+            self._header = json.loads(f.read(length))
+            if not isinstance(self._header, dict):
+                raise ValueError("invalid text weight header")
+            self._start = 8 + length
+            self._mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
 
     def close(self):
-        try:
+        if self._mm is not None:
             self._mm.close()
-        finally:
-            self._f.close()
+            self._mm = None
+
+    def _array(self, name, kind, rank):
+        meta = self._header.get(name)
+        if not isinstance(meta, dict) or meta.get("dtype") != kind:
+            raise ValueError(f"{name}: {kind} expected")
+        shape = meta.get("shape")
+        offsets = meta.get("data_offsets")
+        if (not isinstance(shape, list) or len(shape) != rank
+                or any(type(n) is not int or n <= 0 for n in shape)
+                or not isinstance(offsets, list) or len(offsets) != 2
+                or any(type(n) is not int for n in offsets)):
+            raise ValueError(f"{name}: invalid shape or offsets")
+        a, b = offsets
+        dtype = np.dtype("i1" if kind == "I8" else "<f4")
+        count = shape[0] if rank == 1 else shape[0] * shape[1]
+        if not 0 <= a < b <= len(self._mm) - self._start or b - a != count * dtype.itemsize:
+            raise ValueError(f"{name}: inconsistent shape and byte extent")
+        return np.frombuffer(self._mm, dtype=dtype, count=count, offset=self._start + a).reshape(shape).copy()
 
     def qmat_t(self, name):
-        # int8 [out, in] * scale [out] -> float32 [out, in]
         import torch
-        if name in self._cache:
-            return self._cache[name]
-        q = self._get_i8(name)
-        sc = self.scale(name + ".scale")
-        w = q * sc[:, None]
-        self._cache[name] = w
-        return w
-
-    def scale(self, name):
-        import torch
-        meta = self._header[name]
-        if meta["dtype"] != "F32":
-            raise RuntimeError(f"{name}: F32 expected")
-        shape = [int(x) for x in meta["shape"]]
-        a, b = meta["data_offsets"]
-        arr = np.frombuffer(self._mm, dtype=np.float32, count=(b - a) // 4, offset=8 + self._hdr_len() + a).reshape(shape).copy()
-        return torch.from_numpy(arr)
-
-    def _hdr_len(self):
-        import struct
-        # data_start - 8; header length is the first uint64
-        cur = self._mm[:8]
-        return struct.unpack("<Q", cur)[0]
+        q = self._array(name, "I8", 2)
+        scale = self._array(name + ".scale", "F32", 1)
+        if len(scale) != q.shape[0] or not np.isfinite(scale).all() or not (scale > 0).all():
+            raise ValueError(f"{name}: expected one positive finite scale per output channel")
+        # The exporter visits each matrix only once. Retaining all of them
+        # in float32 would cost another copy of every text graph's weights.
+        return torch.from_numpy(q.astype(np.float32) * scale[:, None])
 
 
 def _make_text_modules(reader):
@@ -573,9 +619,12 @@ def _load_prefill_samples(samples_dir: str | None, torch):
     def one(kind, layer):
         if samples_dir:
             p = Path(samples_dir) / f"{kind}_{layer:02d}.bin"
-            a = np.fromfile(p, dtype=np.float32)
-            if a.size != TEXT_PREFILL_TOKENS * 1280:
-                raise RuntimeError(f"{p}: expected {TEXT_PREFILL_TOKENS * 1280} floats, got {a.size}")
+            expected = TEXT_PREFILL_TOKENS * 1280
+            if p.stat().st_size != expected * 4:
+                raise RuntimeError(f"{p}: expected {expected} floats")
+            a = np.fromfile(p, dtype="<f4", count=expected)
+            if a.size != expected or not np.isfinite(a).all():
+                raise RuntimeError(f"{p}: invalid activation sample")
             a = a.reshape(TEXT_PREFILL_TOKENS, 1280)
         else:
             a = rng.standard_normal((TEXT_PREFILL_TOKENS, 1280)).astype(np.float32)
@@ -587,15 +636,15 @@ def export_text(model_dir: str, samples_dir: str | None = None, out_name: str = 
                 keep_tmp: bool = False, scripts_dir: str | None = None) -> dict:
     """Compile the static text prefill graphs: qkv/o projections (12 layers), shared experts
     (11 layers) and the dense first-layer MLP. They run on NPU fp16 for 276-token chunks."""
-    import torch
     model_path = Path(model_dir)
-    reader = _TextLayerReader(model_path / "text.safetensors")
-    reader.load()
-    out_dir = model_path / out_name
+    original, weight, out_dir = _export_inputs(model_path, out_name, "text", jobs)
+    import torch
+    reader = _TextLayerReader(weight)
     out_dir.mkdir(parents=True, exist_ok=True)
     tmp = Path(tempfile.mkdtemp(prefix="unlimited_svg_text_npu_", dir=str(out_dir)))
     tasks = []
     try:
+        reader.load()
         QKV, OProj, Shared, Dense = _make_text_modules(reader)
         one = _load_prefill_samples(samples_dir, torch)
 
@@ -616,62 +665,24 @@ def export_text(model_dir: str, samples_dir: str | None = None, out_name: str = 
         prep("dense_mlp", Dense(), one("postnorm", 0))
         reader.close()
 
-        scripts = Path(scripts_dir) if scripts_dir else Path(__file__).resolve().parents[3] / "scripts"
-        summaries = {}
-        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, jobs)) as ex:
-            futs = {ex.submit(_compile_rnpu, onnx_path, out_dir / rnpu_name, sample_path, scripts): rnpu_name
-                    for rnpu_name, onnx_path, sample_path in tasks}
-            done = 0
-            for fut in concurrent.futures.as_completed(futs):
-                name = futs[fut]
-                summaries[name] = fut.result()
-                done += 1
-                if done % 10 == 0 or done == len(tasks):
-                    print(f"compiled {done}/{len(tasks)}", file=sys.stderr, flush=True)
-        for name, sm in summaries.items():
-            if sm and "cpu:" in sm:
-                cpu = sm.split("cpu:", 1)[1].split(";", 1)[0]
-                extra = cpu.replace("CpuToNpu", "").replace("NpuToCpu", "")
-                if any(ch.isalpha() for ch in extra):
-                    print(f"warning: {name}: {sm}", file=sys.stderr)
+        staged = _compile_all(tasks, tmp, scripts_dir, jobs)
+        manifest = {
+            "format": "rcdl-unlimited-svg-text-npu",
+            "version": 1,
+            "precision": "fp16",
+            "prefill_tokens": TEXT_PREFILL_TOKENS,
+            "attn_qkv": [f"qkv_{i:02d}.rnpu" for i in range(12)],
+            "attn_o": [f"o_{i:02d}.rnpu" for i in range(12)],
+            "shared": [f"shared_{i:02d}.rnpu" for i in range(1, 12)],
+            "dense": "dense_mlp.rnpu",
+        }
+        _publish(out_dir, staged, original, "text", manifest,
+                 {"prefill_tokens": TEXT_PREFILL_TOKENS, "attn_qkv": 12, "attn_o": 12,
+                  "shared": 11, "dense": "dense_mlp.rnpu"})
+        return manifest
     finally:
-        try:
-            reader.close()
-        except Exception:
-            pass
-        if not keep_tmp:
-            shutil.rmtree(tmp, ignore_errors=True)
-
-    manifest = {
-        "format": "rcdl-unlimited-svg-text-npu",
-        "version": 1,
-        "precision": "fp16",
-        "prefill_tokens": TEXT_PREFILL_TOKENS,
-        "attn_qkv": [f"qkv_{i:02d}.rnpu" for i in range(12)],
-        "attn_o": [f"o_{i:02d}.rnpu" for i in range(12)],
-        "shared": [f"shared_{i:02d}.rnpu" for i in range(1, 12)],
-        "dense": "dense_mlp.rnpu",
-    }
-    manifest_path = out_dir / "manifest.json"
-    manifest_path.write_text(json.dumps(manifest, indent=1) + "\n", encoding="utf-8")
-    keep_names = set(manifest["attn_qkv"] + manifest["attn_o"] + manifest["shared"] + [manifest["dense"]])
-    for old in out_dir.glob("*.rnpu"):
-        if old.name not in keep_names:
-            old.unlink()
-
-    mp = model_path / "model.json"
-    m = json.loads(mp.read_text(encoding="utf-8"))
-    u = m.setdefault("unlimited_svg", {})
-    u["text_npu"] = {"dir": out_name, "format": manifest["format"], "version": 1,
-                     "precision": "fp16", "prefill_tokens": TEXT_PREFILL_TOKENS,
-                     "attn_qkv": 12, "attn_o": 12, "shared": 11, "dense": "dense_mlp.rnpu"}
-    files = {k: v for k, v in m.get("files", {}).items() if not k.startswith(out_name + "/")}
-    for f in sorted(out_dir.iterdir()):
-        if f.is_file():
-            files[f"{out_name}/{f.name}"] = _sha256(f)
-    m["files"] = files
-    mp.write_text(json.dumps(m, indent=1, ensure_ascii=False), encoding="utf-8")
-    return manifest
+        reader.close()
+        _cleanup(tmp, keep_tmp)
 
 
 def main(argv=None):

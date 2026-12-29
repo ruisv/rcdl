@@ -35,7 +35,9 @@ class UnlimitedSvgGenerator {
 
   /// Generates SVG text for one image with a greedy decoder. `prompt` is the text prompt
   /// (e.g. "SVG:" or "<image> SVG:"; an <image> marker is inserted when missing).
-  /// `max_new_tokens`: -1 to stop at EOS or `max_context`. `on_text`, when given, receives
+  /// `max_new_tokens`: a positive count or -1 to stop at EOS or `max_context`.
+  /// `max_context` includes the prompt and up to 32768 tokens in total.
+  /// One generation at a time per instance. `on_text`, when given, receives
   /// decoded text pieces as tokens are generated. Returns the full generated text.
   std::string generate(const std::string& image_path, const std::string& prompt, int max_new_tokens,
                        int max_context = 8192,

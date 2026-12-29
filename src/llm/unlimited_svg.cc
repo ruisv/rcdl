@@ -5,9 +5,9 @@
 // projector produce 273 image rows; the 12-layer DeepSeek-V2-style MoE text model consumes
 // them with a greedy decoder. With vision_npu assets the NPU runs the SAM pre/post graphs,
 // full CLIP blocks and projector in float16 (rcdl::Engine); the CPU keeps SAM attention,
-// neck and patch extraction. The CPU fallback vision path is float32. The text model runs
-// on the CPU: float32/int8 prefill with sgemm on dequantized weights, int8 dot-product GEMV
-// decode.
+// neck and patch extraction. Text prefill can offload its projections and shared/dense
+// layers. The CPU fallback uses float32 vision and dequantized prefill weights. Decode
+// uses int8 dot products on the CPU.
 #include "rcdl/llm/unlimited_svg.h"
 
 #include <algorithm>
@@ -25,6 +25,7 @@
 #include <memory>
 #include <numeric>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -58,8 +59,13 @@ std::string readFile(const std::string& path) {
 
 using json::Value;
 
+bool enabled(const char* name) {
+  const char* v = std::getenv(name);
+  return v && *v && std::strcmp(v, "0") != 0;
+}
+
 bool profiling() {
-  static const bool on = std::getenv("RCDL_UNLIMITED_SVG_PROFILE") != nullptr;
+  static const bool on = enabled("RCDL_UNLIMITED_SVG_PROFILE");
   return on;
 }
 double nowSec() {
@@ -80,8 +86,112 @@ std::string fieldStr(const Value& obj, const char* key, const std::string& def =
     if (!def.empty()) return def;
     fail(std::string("model.json: unlimited_svg.") + key + " missing");
   }
-  if (v->type != Value::kString) fail(std::string("model.json: unlimited_svg.") + key + " must be a string");
+  if (v->type != Value::kString || v->str.empty() || v->str.find('\0') != std::string::npos)
+    fail(std::string("model.json: unlimited_svg.") + key + " must be a nonempty string");
   return v->str;
+}
+
+constexpr int kMaxContext = 32768;
+constexpr int kImageRows = 273;
+
+void checkConfig(const Value& m, const Value& u) {
+  // Constants are fixed by convert_unlimited_svg. Check them before loading
+  // the tokenizer, mapping tensors, creating a thread pool or opening devices.
+  auto number = [](const Value& object, const char* key, double expected) {
+    const Value* v = object.find(key);
+    if (v && (v->type != Value::kNumber || v->num != expected))
+      fail(std::string("model.json: unsupported ") + key);
+  };
+  auto name = [](const Value& object, const char* key, const char* expected) {
+    if (fieldStr(object, key, expected) != expected)
+      fail(std::string("model.json: unsupported ") + key);
+  };
+  auto section = [&](const char* key) {
+    const Value* v = u.find(key);
+    if (v && v->type != Value::kObject) fail(std::string("model.json: expected object ") + key);
+    return v;
+  };
+  name(m, "format", "rcdl-llm");
+  name(m, "arch", "unlimited_svg");
+  name(m, "precision", "w8");
+  number(m, "version", 1);
+  number(u, "image_size", 1024);
+  if (const Value* t = section("text")) {
+    number(*t, "hidden", 1280);
+    number(*t, "layers", 12);
+    number(*t, "vocab", 129280);
+    number(*t, "heads", 10);
+    number(*t, "kv_heads", 10);
+    number(*t, "head_dim", 128);
+    number(*t, "dense_layers", 1);
+    number(*t, "dense_intermediate", 6848);
+    number(*t, "moe_intermediate", 896);
+    number(*t, "n_experts", 64);
+    number(*t, "top_k", 6);
+    number(*t, "shared_experts", 2);
+    number(*t, "shared_intermediate", 1792);
+    number(*t, "routed_scaling_factor", 1);
+    number(*t, "rms_eps", 1e-6);
+    number(*t, "rope_theta", 10000);
+    name(*t, "scoring_func", "softmax");
+    name(*t, "hidden_act", "silu");
+    name(*t, "topk_method", "greedy");
+    if (const Value* norm = t->find("norm_topk_prob"); norm && (norm->type != Value::kBool || norm->b))
+      fail("model.json: unsupported norm_topk_prob");
+  }
+  if (const Value* sam = section("sam")) {
+    number(*sam, "image_size", 1024);
+    number(*sam, "depth", 12);
+    number(*sam, "embed_dim", 768);
+    number(*sam, "window_size", 14);
+    number(*sam, "patch_size", 16);
+    number(*sam, "heads", 12);
+    if (const Value* indices = sam->find("global_attn_indexes")) {
+      if (indices->type != Value::kArray || indices->arr.size() != 4)
+        fail("model.json: unsupported global_attn_indexes");
+      for (int i = 0; i < 4; ++i)
+        if ((*indices)[i].integer() != 2 + i * 3) fail("model.json: unsupported global_attn_indexes");
+    }
+  }
+  if (const Value* clip = section("clip")) {
+    number(*clip, "hidden", 1024);
+    number(*clip, "layers", 24);
+    number(*clip, "heads", 16);
+    number(*clip, "intermediate", 4096);
+    number(*clip, "layernorm_eps", 1e-5);
+    number(*clip, "pre_layernorm_eps", 1e-5);
+  }
+  if (const Value* proj = section("projector")) {
+    name(*proj, "type", "linear");
+    number(*proj, "input_dim", 2048);
+    number(*proj, "n_embed", 1280);
+  }
+  const int image = fieldInt(u, "image_token_id", 128815);
+  const int bos = fieldInt(u, "bos_id", 0), eos = fieldInt(u, "eos_id", 1);
+  if (std::max({image, bos, eos}) >= 129280 || image == bos || image == eos || bos == eos)
+    fail("model.json: invalid image, BOS or EOS token id");
+}
+
+int generationLimit(size_t tokens, int requested, int context) {
+  if (context <= 0 || context > kMaxContext) fail("max_context must be in 1..32768");
+  if (requested != -1 && requested <= 0) fail("max_new_tokens must be positive or -1");
+  if (tokens >= size_t(context)) fail("prompt leaves no room for generated tokens in this context");
+  const int room = context - int(tokens);
+  if (requested > room)
+    fail("prompt (" + std::to_string(tokens) + ") + max_new_tokens (" + std::to_string(requested) +
+         ") exceeds context " + std::to_string(context) + "; raise --ctx-size");
+  return requested == -1 ? room : requested;
+}
+
+void emitAvailable(const std::string& text, size_t& emitted, bool final,
+                   const std::function<void(const std::string&)>& onText) {
+  if (!onText || text.size() <= emitted) return;
+  // Tokenizer::decode replaces an incomplete byte-level sequence with
+  // U+FFFD. Emitting that placeholder would consume three bytes of the
+  // real character when the next token supplies the remaining bytes.
+  if (!final && text.size() >= 3 && text.compare(text.size() - 3, 3, "\xef\xbf\xbd") == 0) return;
+  onText(text.substr(emitted));
+  emitted = text.size();
 }
 
 float bf16ToF32(uint16_t h) {
@@ -244,8 +354,7 @@ std::vector<float> conv2dNhwc(const std::vector<float>& x, int H, int W, const C
           const int ix = ox * stride + kw - pad;
           if (ix < 0 || ix >= W) continue;
           const float* src = &x[(size_t(iy) * W + ix) * c.in];
-          int p = kh * k + kw;
-          for (int ci = 0; ci < c.in; ++ci, p += k * k)
+          for (int ci = 0; ci < c.in; ++ci)
             dst[ci * k * k + (kh * k + kw)] = src[ci];
         }
       }
@@ -547,7 +656,8 @@ std::vector<float> samNeckForward(const std::vector<float>& x, const Conv& neck0
 
 std::vector<float> assembleImageRows(const std::vector<float>& proj, const std::vector<float>& imageNewline,
                                      const std::vector<float>& viewSeparator) {
-  if (proj.size() != size_t(256) * 1280) fail("internal: projector output size");
+  if (proj.size() != size_t(256) * 1280 || imageNewline.size() != 1280 || viewSeparator.size() != 1280)
+    fail("internal: projector output or separator size");
   std::vector<float> rows(size_t(273) * 1280);
   size_t dst = 0;
   for (int r = 0; r < 16; ++r) {
@@ -764,6 +874,11 @@ struct VisionNpu {
       if (e->inputType(int(i)) != TensorType::Float32) fail(path + ": NPU graph input is not float32");
     }
     if (e->outputShape(0) != outShape) fail(path + ": unexpected NPU graph output shape");
+    for (size_t i = 0; i < inShapes.size(); ++i) {
+      const auto bytes = std::accumulate(inShapes[i].begin(), inShapes[i].end(), sizeof(float),
+                                         std::multiplies<size_t>());
+      if (e->inputPackedBytes(int(i)) != bytes) fail(path + ": unexpected NPU graph input length");
+    }
     return e;
   }
 
@@ -771,7 +886,8 @@ struct VisionNpu {
     const std::string npuDir = model_dir + "/" + dirname;
     const Value mf = json::parse(readFile(npuDir + "/manifest.json"));
     const Value* fmt = mf.find("format");
-    if (!fmt || fmt->type != Value::kString || fmt->str != "rcdl-unlimited-svg-vision-npu")
+    if (!fmt || fmt->type != Value::kString || fmt->str != "rcdl-unlimited-svg-vision-npu" ||
+        mf.at("version").integer() != 1 || mf.at("precision").string() != "fp16")
       fail(npuDir + "/manifest.json: not a vision NPU manifest");
     const Value* samV = mf.find("sam");
     const Value* clipV = mf.find("clip");
@@ -919,10 +1035,11 @@ struct TextNpu {
     const std::string npuDir = model_dir + "/" + dirname;
     const Value mf = json::parse(readFile(npuDir + "/manifest.json"));
     const Value* fmt = mf.find("format");
-    if (!fmt || fmt->type != Value::kString || fmt->str != "rcdl-unlimited-svg-text-npu")
+    if (!fmt || fmt->type != Value::kString || fmt->str != "rcdl-unlimited-svg-text-npu" ||
+        mf.at("version").integer() != 1 || mf.at("precision").string() != "fp16")
       fail(npuDir + "/manifest.json: not a text NPU manifest");
     const Value* pt = mf.find("prefill_tokens");
-    if (!pt || pt->type != Value::kNumber || int(pt->num) != M)
+    if (!pt || pt->type != Value::kNumber || pt->num != M)
       fail(npuDir + "/manifest.json: unsupported prefill_tokens");
     const Value* denseV = mf.find("dense");
     if (!denseV || denseV->type != Value::kString) fail(npuDir + "/manifest.json: missing dense");
@@ -1015,16 +1132,20 @@ struct QMat {
   const float* scale = nullptr; // [out]
 };
 
-QMat qmat(WeightFile& wf, const std::string& name, int out, int in) {
-  const Tensor& wt = wf.get(name, "I8");
-  if (wt.numel() != int64_t(out) * in) fail(name + " has an unexpected shape");
-  const Tensor& st = wf.get(name + ".scale", "F32");
-  if (st.numel() != out) fail(name + ".scale has an unexpected shape");
+QMat qmat(WeightFile& wf, const std::string& name, int out, int in, int experts = 1) {
+  std::vector<int64_t> shape;
+  if (experts != 1) shape.push_back(experts);
+  shape.push_back(out);
+  const Tensor& st = wf.get(name + ".scale", "F32", shape);
+  shape.push_back(in);
+  const Tensor& wt = wf.get(name, "I8", shape);
   QMat m;
-  m.out = out;
+  m.out = experts * out;
   m.in = in;
   m.w = wt.as<int8_t>();
   m.scale = st.as<float>();
+  if (!std::all_of(m.scale, m.scale + m.out, [](float s) { return std::isfinite(s) && s > 0; }))
+    fail(name + ": expected positive finite quantization scales");
   return m;
 }
 
@@ -1106,9 +1227,9 @@ struct TextWeights {
       } else {
         const Tensor& rt = wf.get(p + "router", "BF16", {nExperts, H});
         t.router = bf16TensorToF32(rt);
-        t.expertsGate = qmat(wf, p + "experts.gate", nExperts * moeInter, H);
-        t.expertsUp = qmat(wf, p + "experts.up", nExperts * moeInter, H);
-        t.expertsDown = qmat(wf, p + "experts.down", nExperts * H, moeInter);
+        t.expertsGate = qmat(wf, p + "experts.gate", moeInter, H, nExperts);
+        t.expertsUp = qmat(wf, p + "experts.up", moeInter, H, nExperts);
+        t.expertsDown = qmat(wf, p + "experts.down", H, moeInter, nExperts);
         t.sharedGate = qmat(wf, p + "shared.gate", sharedInter, H);
         t.sharedUp = qmat(wf, p + "shared.up", sharedInter, H);
         t.sharedDown = qmat(wf, p + "shared.down", H, sharedInter);
@@ -1131,7 +1252,6 @@ struct UnlimitedSvgGenerator::Impl {
   int imageSize = 1024, imageTokenId = 128815, bosId = 0, eosId = 1;
   bool dot = false;
   mutable std::vector<std::vector<float>> kcache, vcache;
-  std::vector<int8_t> xqbuf;
 
   Impl(Tokenizer&& t, std::unique_ptr<WeightFile> twf, std::unique_ptr<WeightFile> vwf)
       : tok(std::move(t)), textWf(std::move(twf)), visionWf(std::move(vwf)) {}
@@ -1141,7 +1261,9 @@ struct UnlimitedSvgGenerator::Impl {
     const int out = M.out;
     const int in = M.in;
     const int64_t chunk = std::max<int64_t>(16, int64_t(out) / (std::max(1, threads) * 4));
+#if defined(__aarch64__)
     const bool dotp = dot;
+#endif
     rcdl::npu::cpu::parallelFor(out, [&](int64_t rb, int64_t re) {
       for (int64_t r = rb; r < re; ++r) {
         const int8_t* wr = M.w + size_t(r) * in;
@@ -1166,7 +1288,9 @@ struct UnlimitedSvgGenerator::Impl {
     const int out = M.out;
     const int in = M.in;
     const int64_t chunk = std::max<int64_t>(16, int64_t(out) / (std::max(1, threads) * 4));
+#if defined(__aarch64__)
     const bool dotp = dot;
+#endif
     rcdl::npu::cpu::parallelFor(out, [&](int64_t rb, int64_t re) {
       for (int64_t r = rb; r < re; ++r) {
         const int8_t* wr = M.w + size_t(r) * in;
@@ -1185,9 +1309,10 @@ struct UnlimitedSvgGenerator::Impl {
     float mx = 0.f;
     for (int i = 0; i < K; ++i) {
       const float a = std::fabs(x[i]);
+      if (!std::isfinite(a)) fail("non-finite text activation");
       if (a > mx) mx = a;
     }
-    const float scale = mx > 0.f ? mx / 127.0f : 1.0f;
+    const float scale = mx > 0.f ? std::max(mx / 127.0f, std::numeric_limits<float>::min()) : 1.0f;
     const float inv = 1.0f / scale;
     for (int i = 0; i < K; ++i) {
       float v = std::nearbyint(x[i] * inv);
@@ -1273,32 +1398,55 @@ struct UnlimitedSvgGenerator::Impl {
     }
   }
 
-  std::vector<int> tokenizePrompt(const std::string& prompt, int* imageStartOut) const {
+  static std::vector<int> tokenizePrompt(const Tokenizer& tok, const std::string& prompt,
+                                         int bosId, int imageTokenId, int* imageStartOut) {
     std::string full = prompt;
-    if (full.find("<image>") == std::string::npos) full = "<image> " + full;
     const std::string marker = "<image>";
-    std::vector<size_t> pos;
-    size_t at = 0;
-    while ((at = full.find(marker, at)) != std::string::npos) {
-      pos.push_back(at);
-      at += marker.size();
-    }
-    if (pos.size() != 1) fail("prompt must contain exactly one <image> marker");
-    const std::string before = full.substr(0, pos[0]);
-    const std::string after = full.substr(pos[0] + marker.size());
+    if (full.find(marker) == std::string::npos) full = marker + " " + full;
+    const size_t pos = full.find(marker);
+    if (full.find(marker, pos + marker.size()) != std::string::npos)
+      fail("prompt must contain exactly one <image> marker");
+    const std::string before = full.substr(0, pos);
+    const std::string after = full.substr(pos + marker.size());
     std::vector<int> ids;
     ids.push_back(bosId);
     if (!before.empty()) {
       const std::vector<int> b = tok.encode(before);
       ids.insert(ids.end(), b.begin(), b.end());
     }
+    if (ids.size() > kMaxContext - kImageRows) fail("prompt exceeds model context");
     *imageStartOut = int(ids.size());
-    for (int i = 0; i < 273; ++i) ids.push_back(imageTokenId);
+    ids.insert(ids.end(), kImageRows, imageTokenId);
     if (!after.empty()) {
       const std::vector<int> a = tok.encode(after);
       ids.insert(ids.end(), a.begin(), a.end());
     }
     return ids;
+  }
+
+  // Block the query rows, retaining the dot-product and reduction order
+  // within every row. A 32768-token prompt would otherwise need a 4 GiB
+  // score matrix, on top of the weights, KV cache and layer activations.
+  static void causalHead(const float* q, const float* kt, const float* v, int T, int D,
+                         float* out, std::vector<float>& scores) {
+    constexpr int kBlock = 512;
+    scores.resize(size_t(std::min(T, kBlock)) * T);
+    const float scale = 1.0f / std::sqrt(float(D));
+    for (int first = 0; first < T; first += kBlock) {
+      const int rows = std::min(T - first, kBlock);
+      rcdl::npu::cpu::sgemm(rows, T, D, q + size_t(first) * D, D, kt, T, scores.data(), T, false);
+      for (int i = 0; i < rows; ++i) {
+        float* sr = scores.data() + size_t(i) * T;
+        for (int j = 0; j < T; ++j) sr[j] = (j <= first + i) ? sr[j] * scale : -1e30f;
+        const float mx = rcdl::npu::maxRun(sr, T);
+        rcdl::npu::expRun(sr, mx, sr, T);
+        float sum = 0.f;
+        for (int j = 0; j < T; ++j) sum += sr[j];
+        const float inv = 1.0f / sum;
+        for (int j = 0; j < T; ++j) sr[j] *= inv;
+      }
+      rcdl::npu::cpu::sgemm(rows, D, T, scores.data(), T, v, D, out + size_t(first) * D, D, false);
+    }
   }
 
   // Attention over one prompt (T tokens) for one layer from precomputed q/k/v; fills KV
@@ -1312,8 +1460,7 @@ struct UnlimitedSvgGenerator::Impl {
 
     std::vector<float> mix(size_t(T) * H, 0.0f);
     std::vector<float> qh(size_t(T) * D), kh(size_t(T) * D), vh(size_t(T) * D);
-    std::vector<float> kt(size_t(D) * T), scores(size_t(T) * T), outw(size_t(T) * D);
-    const float scale = 1.0f / std::sqrt(float(D));
+    std::vector<float> kt(size_t(D) * T), scores, outw(size_t(T) * D);
     for (int h = 0; h < NH; ++h) {
       for (int t = 0; t < T; ++t) {
         std::memcpy(&qh[size_t(t) * D], &q[size_t(t) * H + h * D], sizeof(float) * D);
@@ -1322,18 +1469,7 @@ struct UnlimitedSvgGenerator::Impl {
       }
       for (int t = 0; t < T; ++t)
         for (int d = 0; d < D; ++d) kt[size_t(d) * T + t] = kh[size_t(t) * D + d];
-      rcdl::npu::cpu::sgemm(T, T, D, qh.data(), D, kt.data(), T, scores.data(), T, false);
-      for (int i = 0; i < T; ++i) {
-        float* sr = &scores[size_t(i) * T];
-        for (int j = 0; j < T; ++j) sr[j] = (j <= i) ? sr[j] * scale : -1e30f;
-        const float mx = rcdl::npu::maxRun(sr, T);
-        rcdl::npu::expRun(sr, mx, sr, T);
-        float sum = 0.f;
-        for (int j = 0; j < T; ++j) sum += sr[j];
-        const float inv = 1.0f / sum;
-        for (int j = 0; j < T; ++j) sr[j] *= inv;
-      }
-      rcdl::npu::cpu::sgemm(T, D, T, scores.data(), T, vh.data(), D, outw.data(), D, false);
+      causalHead(qh.data(), kt.data(), vh.data(), T, D, outw.data(), scores);
       for (int t = 0; t < T; ++t)
         std::memcpy(&mix[size_t(t) * H + h * D], &outw[size_t(t) * D], sizeof(float) * D);
     }
@@ -1369,6 +1505,7 @@ struct UnlimitedSvgGenerator::Impl {
       const float* rw = &L.router[size_t(e) * H];
       float s = 0.f;
       for (int k = 0; k < H; ++k) s += x[pos * H + k] * rw[k];
+      if (!std::isfinite(s)) fail("non-finite MoE router score");
       logits[e] = s;
       if (s > mx) mx = s;
     }
@@ -1394,16 +1531,12 @@ struct UnlimitedSvgGenerator::Impl {
   void moePrefill(const TextLayerW& L, const float* xn, int T, float* y, std::vector<float>& wbuf,
                   const float* sharedOut = nullptr) const {
     const int H = tw.H, MI = tw.moeInter, SI = tw.sharedInter;
-    std::vector<std::array<int, 6>> topIdx(T);
-    std::vector<std::array<float, 6>> topW(T);
     std::vector<std::vector<std::pair<int, float>>> byExpert(tw.nExperts);
     for (int t = 0; t < T; ++t) {
       int idx[6];
       float w[6];
       moeRouter(L, xn, t, idx, w);
       for (int k = 0; k < 6; ++k) {
-        topIdx[t][k] = idx[k];
-        topW[t][k] = w[k];
         byExpert[idx[k]].push_back({t, w[k]});
       }
     }
@@ -1662,41 +1795,21 @@ UnlimitedSvgGenerator UnlimitedSvgGenerator::load(const std::string& model_dir, 
   const Value* u = m.find("unlimited_svg");
   if (!u || u->type != Value::kObject)
     fail(model_dir + ": model.json has no \"unlimited_svg\" block");
+  checkConfig(m, *u);
   const int imageSize = fieldInt(*u, "image_size", 1024);
-  if (imageSize != 1024) fail("model.json: only image_size 1024 is supported");
   const int imageTok = fieldInt(*u, "image_token_id", 128815);
   const int bosId = fieldInt(*u, "bos_id", 0);
   const int eosId = fieldInt(*u, "eos_id", 1);
   const std::string textFile = fieldStr(*u, "text_weights", "text.safetensors");
   const std::string visionFile = fieldStr(*u, "vision_weights", "vision.safetensors");
-  // Validate the few config numbers the fixed implementation relies on.
-  if (const Value* t = u->find("text")) {
-    if (t->type == Value::kObject) {
-      auto check = [&](const char* key, int want) {
-        const Value* v = t->find(key);
-        if (v && v->type == Value::kNumber && int(v->num) != want)
-          fail(std::string("model.json: unlimited_svg.text.") + key + " must be " + std::to_string(want));
-      };
-      check("hidden", 1280);
-      check("layers", 12);
-      check("vocab", 129280);
-      check("heads", 10);
-      check("kv_heads", 10);
-      check("head_dim", 128);
-      check("dense_intermediate", 6848);
-      check("moe_intermediate", 896);
-      check("n_experts", 64);
-      check("top_k", 6);
-      check("shared_intermediate", 1792);
-    }
-  }
-  rcdl::npu::cpu::setThreads(std::max(1, threads));
   Tokenizer tok = Tokenizer::loadModel(model_dir);
+  if (tok.tokenToId("<image>") != imageTok) fail("model.json: image_token_id disagrees with tokenizer");
   auto twf = std::make_unique<WeightFile>(model_dir + "/" + textFile);
   auto vwf = std::make_unique<WeightFile>(model_dir + "/" + visionFile);
   auto impl = std::make_unique<Impl>(std::move(tok), std::move(twf), std::move(vwf));
   impl->dir = model_dir;
-  impl->threads = std::max(1, threads);
+  impl->threads = std::min(std::max(1, threads), std::max(1, int(std::thread::hardware_concurrency())));
+  rcdl::npu::cpu::setThreads(impl->threads);
   impl->imageSize = imageSize;
   impl->imageTokenId = imageTok;
   impl->bosId = bosId;
@@ -1704,7 +1817,7 @@ UnlimitedSvgGenerator UnlimitedSvgGenerator::load(const std::string& model_dir, 
   impl->dot = cpuHasDotprod();
   const double tl0 = profiling() ? nowSec() : 0.0;
   if (const Value* vn = u->find("vision_npu"); vn && vn->type == Value::kObject &&
-                                                   std::getenv("RCDL_UNLIMITED_SVG_CPU") == nullptr) {
+                                                   !enabled("RCDL_UNLIMITED_SVG_CPU")) {
     try {
       const std::string ndir = fieldStr(*vn, "dir", "vision_npu");
       auto npu = std::make_unique<VisionNpu>();
@@ -1718,8 +1831,8 @@ UnlimitedSvgGenerator UnlimitedSvgGenerator::load(const std::string& model_dir, 
   if (!impl->visionNpu) impl->vision.load(*impl->visionWf);
   const double tl2 = profiling() ? nowSec() : 0.0;
   if (const Value* tn = u->find("text_npu"); tn && tn->type == Value::kObject &&
-                                                    std::getenv("RCDL_UNLIMITED_SVG_CPU") == nullptr &&
-                                                    std::getenv("RCDL_UNLIMITED_SVG_TEXT_CPU") == nullptr) {
+                                                    !enabled("RCDL_UNLIMITED_SVG_CPU") &&
+                                                    !enabled("RCDL_UNLIMITED_SVG_TEXT_CPU")) {
     try {
       const std::string tdir = fieldStr(*tn, "dir", "text_npu");
       auto npu = std::make_unique<TextNpu>();
@@ -1746,23 +1859,18 @@ UnlimitedSvgGenerator UnlimitedSvgGenerator::load(const std::string& model_dir, 
 std::string UnlimitedSvgGenerator::generate(const std::string& image_path, const std::string& prompt,
                                             int max_new_tokens, int max_context,
                                             const std::function<void(const std::string&)>& on_text) {
+  if (!p_) fail("generator has been moved");
   Impl& I = *p_;
-  if (max_context < 1) fail("max_context must be positive");
+  int imageStart = 1;
+  const std::vector<int> ids = Impl::tokenizePrompt(I.tok, prompt, I.bosId, I.imageTokenId, &imageStart);
+  const int limit = generationLimit(ids.size(), max_new_tokens, max_context);
+  const int T = int(ids.size());
   const double tp0 = profiling() ? nowSec() : 0.0;
   RgbImage prep = prepareImage(image_path, I.imageSize);
   const std::vector<float> imageRows =
       I.visionNpu ? I.visionNpu->forward(prep) : I.vision.forward(prep);
   const double tp1 = profiling() ? nowSec() : 0.0;
   if (profiling()) std::fprintf(stderr, "[unlimited-svg] vision %.2f s\n", tp1 - tp0);
-  int imageStart = 1;
-  const std::vector<int> ids = I.tokenizePrompt(prompt, &imageStart);
-  const int T = int(ids.size());
-  if (T > max_context) fail("prompt (" + std::to_string(T) + " tokens) exceeds context " + std::to_string(max_context));
-  int limit = max_new_tokens < 0 ? max_context - T : max_new_tokens;
-  if (limit <= 0) fail("max_new_tokens must be positive (or -1 for until EOS / context)");
-  if (T + limit > max_context)
-    fail("prompt (" + std::to_string(T) + ") + max_new_tokens (" + std::to_string(limit) +
-         ") exceeds context " + std::to_string(max_context) + "; raise --ctx-size");
   const int maxSeq = T + limit;
   I.kcache.assign(I.tw.L, std::vector<float>(size_t(maxSeq) * I.tw.H));
   I.vcache.assign(I.tw.L, std::vector<float>(size_t(maxSeq) * I.tw.H));
@@ -1774,46 +1882,20 @@ std::string UnlimitedSvgGenerator::generate(const std::string& image_path, const
 
   std::vector<float> logits;
   std::vector<int> generated;
-  std::string text, emitted;
-  auto completeUtf8 = [](const std::string& s) -> size_t {
-    const size_t n = s.size();
-    size_t i = n;
-    int cont = 0;
-    while (i > 0 && cont < 3 && (uint8_t(s[i - 1]) & 0xC0) == 0x80) {
-      --i;
-      ++cont;
-    }
-    if (i == 0) return n;
-    const uint8_t lead = uint8_t(s[i - 1]);
-    size_t need = 1;
-    if (lead < 0x80) need = 1;
-    else if ((lead & 0xE0) == 0xC0) need = 2;
-    else if ((lead & 0xF0) == 0xE0) need = 3;
-    else if ((lead & 0xF8) == 0xF0) need = 4;
-    else return n;
-    const size_t have = n - (i - 1);
-    return have < need ? i - 1 : n;
-  };
-  auto emitUpTo = [&](size_t upto) {
-    if (upto > emitted.size()) {
-      const std::string piece = text.substr(emitted.size(), upto - emitted.size());
-      if (on_text) on_text(piece);
-      emitted = text.substr(0, upto);
-    }
-  };
+  size_t emitted = 0;
   int next = I.argmaxLogits(hidden.data(), logits);
   int pos = T;
   while (int(generated.size()) < limit) {
     if (next == I.eosId) break;
     generated.push_back(next);
-    text = I.tok.decode(generated);
-    emitUpTo(completeUtf8(text));
+    if (on_text) emitAvailable(I.tok.decode(generated), emitted, false, on_text);
     if (int(generated.size()) >= limit) break;
     I.decodeToken(next, pos, hidden.data());
     ++pos;
     next = I.argmaxLogits(hidden.data(), logits);
   }
-  emitUpTo(text.size());
+  const std::string text = I.tok.decode(generated);
+  emitAvailable(text, emitted, true, on_text);
   if (profiling()) {
     const int n = int(generated.size());
     std::fprintf(stderr, "[unlimited-svg] decode %d tokens %.2f s (%.1f ms/token)\n", n, nowSec() - tp2,
