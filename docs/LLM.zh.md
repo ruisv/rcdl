@@ -672,6 +672,37 @@ hf download ruisv/rcdl-startlux-decision --include "startlux-decision-v1.1-0.8b-
 **许可证：CC BY-NC 4.0，不是 Apache-2.0。** StartLux-Decision 模型属于 StartLux Labs，只能用于非商业用途，并须署名；
 商用要向 StartLux Labs 另取许可。权重由 RCDL 转换并量化，StartLux Labs 没有参与制作或审核。RCDL 本身是 Apache-2.0。
 
+**Sage-Decision-1.5 模型**（`include/rcdl/llm/sage.h`）：`rcdl::llm::SageDecider::load(dir, options)` 加载转换好的
+Sage-Decision-1.5 目录，`decide(request_json)` 回答一个请求（`state`、有名字的 `choice` / `noul` / `score` 问题、
+可选的 `images`），提示格式、答案符号词表（A-Z、a-z、0-9 及单 token 的中文字符，共 1,203 个）、温度校准和
+回答 JSON 都与上海人工智能实验室参考实现 `inference.py` 一致。所有字段在同一个提示里读出：state、决策 schema
+和一段每字段一个 `<decision>` 标记的 assistant JSON 骨架；全注意力层以非因果方式读提示（`Model::encode` 的
+state `-2`；Gated DeltaNet 层保持因果），每个字段的概率是各字段标记前一位的隐藏状态在各候选符号 logits 上的
+softmax。`convert.py` 读取 checkpoint 的 `config.json`（`sage_decision_attention`）和 `inference.py`（模型名、
+拟合温度、提示词、标记），并记录在 `model.json` 的 `decision` 块里。目录也可以附带视觉编码器（Qwen3.5 的
+ViT，用 `python -m rcdl.llm.vision attach` 挂接）。转换目录沿用 checkpoint 的 Apache-2.0 `LICENSE`。
+
+**Qwen-Audio-3.1-Jev-Tiny 模型**（`include/rcdl/llm/jev.h`）：`rcdl::llm::JevDecider::load(dir, options)` 加载转换好的
+Qwen-Audio-Jev-Tiny 目录，`decide(request_json)` 回答一个音频决策请求：可以是 SDK 的简单请求（`task`、`question`、
+`criteria`、一段或两段 `audio` 路径，以及可选的 `question_id`、`audio_roles`、`score_values`），也可以是
+Transformers 决策 pipeline 的请求（`state`、`assets`、`questions`）。Whisper log-mel 前端（16 kHz、400 点 FFT、
+跳长 160、128 mel）、音频编码器与适配器（5 层 Qwen3 注意力/MLP 和 4 倍线性下采样）以及决策头都在 CPU 上以 float32
+运行；Qwen3.5 文本主干在 NPU 上运行，音频行替代 `<|audio_start|>..<|audio_end|>` 之间的占位 token，在 `<decide>`
+位置读取决策头（`Model::encode`，`load_head=false`）。答案概率取决策头前 N 个 logits 的 softmax，`noul` 取单 logit
+的 sigmoid，与 `protocol.py` 一致。音频文件用 FFmpeg 解码（请求文件里的相对路径相对于请求文件目录解析）；pipeline
+请求还接受内联 base64 音频。暂不支持流式（`streaming: true`）。`convert.py` 把音频编码器、适配器、决策头（w8
+时转到旋转后的残差基）与 mel 滤波器写入 `audio.safetensors`，配置写入 `model.json` 的 `audio` 块；转换目录沿用
+checkpoint 的 CC BY-NC-SA 4.0 `LICENSE`。`rcdl-cli --decide` 会为这类目录选用 `JevDecider`，Sage-Decision-1.5
+目录用 `SageDecider`，StartLux 目录用 `StartLuxDecider`。
+
+```bash
+rcdl-cli -m sage-decision-1.5-0.8b-w8 --decide request.json
+```
+
+```bash
+rcdl-cli -m qwen-audio-3.1-jev-tiny-w8 --decide audio_request.json
+```
+
 ```bash
 rcdl-cli -m startlux-decision-v1.1-0.8b-instant-w8 --decide request.json
 rcdl-cli -m startlux-decision-v1.1-4b-autothink-w8 --space-split 12 --decide request.json
@@ -705,6 +736,62 @@ JPEG（baseline；MPP 构建下由 VPU 解码）、PNG（非隔行：8 位 RGB /
 
 ```bash
 rcdl-cli -m startlux-decision-v1.1-0.8b-instant-w8 --decide request-with-images.json
+```
+
+**Unlimited-SVG**（`include/rcdl/llm/unlimited_svg.h`）：`rcdl::llm::UnlimitedSvgGenerator::load(dir, threads)` 加载转换好的
+`baidu/Unlimited-SVG` 目录，`generate(image_path, prompt, max_new_tokens, max_context, on_text)` 把一张图片转成 SVG 文本。
+它是 NPU/CPU 混合运行时：
+- **NPU 视觉**（`vision_npu/`，49 个图、约 790 MB、float16）：目录有资源且板端有 RK3588 NPU 时（默认），每个 SAM 块的
+  LayerNorm1 + qkv 投影（`pre`）与投影 + 残差 + LayerNorm2 + MLP（`post`）、全部 24 层 CLIP ViT-L/14（含注意力）以及
+  projector 都在 NPU 上运行。
+- **NPU 文本 prefill**（`text_npu/`，36 个图、约 350 MB、float16）：注意力的 qkv 与 o 投影（12 层）、11 层 shared experts
+  的 MLP、第 0 层 dense MLP 按固定 276 token 分块在 NPU 上运行（更短 prompt 零填充，更长 prompt 分块）；这些图放在 NPU
+  地址空间 1，因为视觉图已占用地址空间 0 的大部分。
+- **CPU：** 图像 patch 提取、带相对位置偏置的 SAM window/global 注意力、SAM neck、分词、文本 RMSNorm/RoPE/注意力/KV cache、
+  MoE router/top-6 与路由专家、decode 的 int8 点积 GEMV 以及 `lm_head`。动态 top-6 MoE 路由和逐 token int8 GEMV decode
+  留在 CPU，因为静态 `.rnpu` 图执行方式不覆盖这些数据相关形状。没有 `vision_npu`/`text_npu` 资源、机器没有 RK NPU，或
+  设置 `RCDL_UNLIMITED_SVG_CPU=1` 时，回退到完整的 float32 CPU 视觉 + CPU 文本路径；`RCDL_UNLIMITED_SVG_TEXT_CPU=1`
+  保留 NPU 视觉图但让文本 prefill 在 CPU 上运行。`usingNpuVision()` / `usingNpuText()` 可查询当前模式，`rcdl-cli` 在
+  stderr 打印 `(CPU, NPU vision, NPU text)`、`(CPU, NPU vision)` 或 `(CPU vision)`。
+
+视觉预处理把图片 pad 到 1024x1024（双三次缩放、灰底 127）。SAM ViT-B 12 层（除第 2/5/8/11 层为全局注意力外均为 window 14
+注意力，带相对位置偏置）、CLIP ViT-L/14 24 层、线性 projector 得到 273 行图像 embedding（16x16 个 token，每行末尾加
+`image_newline`，最后加 `view_separator`）。12 层 DeepSeek-V2 风格文本模型（标准 MHA 10 头×128、RoPE theta 10000、第 0 层
+dense MLP 隐层 6848，其余 11 层为 64 路由专家 top-6 隐层 896 + 2 共享专家隐层 1792）在 `<image>`（token id 128815）位置
+读入图像行，并贪心解码到 eos id 1。文本线性层权重按输出通道 int8 量化：prefill 有 NPU fp16 图时用 NPU 图（否则用反量化
+float32 权重的 `sgemm`），decode 用 int8 点积 GEMV（每 token int8 激活）；embedding 与 MoE router gate 保持 bfloat16。
+`convert.py` 写出 `text.safetensors`（int8/float32/BF16）、`vision.safetensors`（BF16）以及 `model.json` 的
+`unlimited_svg` 块，并复制 tokenizer（方言 `deepseek`；`tokenizer.cc` 支持 DeepSeek 的 Split 正则）和 Apache-2.0
+`LICENSE`。prompt 中 `<image>` 之后的文本原样分词，`-p "SVG:"` 与 `-p "<image> SVG:"` 都对应模型的 ` SVG:`。
+`rcdl-cli` 对该模型默认最多生成 4096 token（受 `--ctx-size` 限制，可用 `-n` 覆盖）。
+
+在 RK3588（4 A76 + 4 A55、4 线程）上，全部 NPU 路径的加载约 4.2 s（视觉约 3.5 s 打开 49 个图，文本约 0.7 s 在地址空间 1
+打开 36 个图），视觉约 6.7 s（NPU SAM pre/post 1.2 s、NPU CLIP 0.27 s、CPU SAM 注意力 5.0 s、neck 0.12 s），prefill
+约 4.2 s（CPU prefill 时约 5.2 s），decode 约 40-44 ms/token。`shapes.ppm` 示例（276 token prompt，生成 200 token）CLI
+总耗时约 25.1 s（生成阶段约 18.9 s）；1024x1024 房子/太阳/文字场景（生成 342 token）总耗时约 32.0 s（生成约 25.8 s）。
+纯 CPU 路径在 `shapes.ppm` 上总耗时约 31.6 s。NPU float16 视觉/prefill 的数值与 CPU 路径略有差异（仍是包含相同元素的
+有效 SVG）。其他尺寸图片按参考处理器缩放/pad；离 1024x1024 较远的输入会丢细节，可能生成不准确的图形。
+
+```bash
+# 转换 checkpoint（这里源目录为 models/baidu/Unlimited-SVG）
+python python/rcdl/llm/convert.py models/baidu/Unlimited-SVG rcdl-unlimited-svg-w8 --precision w8 --source baidu/Unlimited-SVG
+
+# 生成 NPU 图（需要 torch、onnx、onnxruntime、safetensors；不依赖板子；PC 上约 2 分钟）
+python python/rcdl/llm/unlimited_svg_npu.py export-vision rcdl-unlimited-svg-w8 --image sample.png --jobs 4
+python python/rcdl/llm/unlimited_svg_npu.py export-text rcdl-unlimited-svg-w8 --jobs 4
+# （--samples-dir DIR 可提供有代表性的 prefill 激活 xnorm_XX.bin/mix_XX.bin/postnorm_XX.bin；
+#   否则用确定性正态样本设定 fp16 范围）
+
+# 板端把图片转成 SVG（PNG/JPEG/PPM P6；PNG 需要带 zlib 的构建，PPM 一定可用）
+rcdl-cli -m rcdl-unlimited-svg-w8 --image shapes.png -p "SVG:" -n 300 --ctx-size 1024 > shapes.svg
+
+# 仅关闭文本 prefill NPU 图，或关闭全部 NPU 图
+RCDL_UNLIMITED_SVG_TEXT_CPU=1 rcdl-cli -m rcdl-unlimited-svg-w8 --image shapes.png -p "SVG:" -n 300 --ctx-size 1024
+RCDL_UNLIMITED_SVG_CPU=1 rcdl-cli -m rcdl-unlimited-svg-w8 --image shapes.png -p "SVG:" -n 300 --ctx-size 1024
+
+# C++ API: auto gen = rcdl::llm::UnlimitedSvgGenerator::load(dir, 4);
+#          bool npu_vision = gen.usingNpuVision(), npu_text = gen.usingNpuText();
+#          std::string svg = gen.generate("shapes.png", "SVG:", 300, 1024, [](const std::string& piece) { ... });
 ```
 
 #### MiniCPM5-2B W8
@@ -1393,7 +1480,9 @@ python -m rcdl.llm.convert Qwen3.5-0.8B qwen3.5-0.8b-fp16 --precision fp16
 - **选项**：`--no-rotate` 生成不带旋转的 `w8` 模型，用于对比（损失更大，见[精度](#精度)）；`--seed` 选择旋转的随机符号。
 - **架构**：转换器读取 Hugging Face `config.json` 里的 architecture，支持 Qwen3.5（hybrid 与 dense Qwen3）、
   LFM3 / LFM3-VL、d1、PaddleOCR-VL 的 ERNIE-4.5、`LlamaForCausalLM`（MiniCPM5）、
-  `NanbeigeForCausalLM`（循环层，`num_loops`）以及 `Spark2_5ForCausalLM`（滑窗/全注意力、部分 RoPE、头门控、GELU）。
+  `NanbeigeForCausalLM`（循环层，`num_loops`）、`Spark2_5ForCausalLM`（滑窗/全注意力、部分 RoPE、头门控、GELU）
+  以及 `JevForAudioDecision`（Qwen-Audio-3.1-Jev-Tiny：Qwen3.5 文本模型加音频编码器、适配器与决策头，后三者写入
+  `audio.safetensors`）。
 
 **草稿词表：**
 

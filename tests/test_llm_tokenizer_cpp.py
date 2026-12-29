@@ -6,7 +6,8 @@ library loaded with the same tokenizer.json. The synthetic tokenizers cover the
 pipelines of the model families RCDL converts:
 
   * byte-level BPE with the GPT-style Split regex (LFM3's and Qwen3.5's
-    variants; Qwen3.5's NFC normalizer), added tokens special and not;
+    variants; Qwen3.5's NFC normalizer; DeepSeek's punctuation/whitespace
+    split with trailing-newline rules), added tokens special and not;
   * byte-fallback BPE with a Replace normalizer and the ByteFallback/Strip
     decoder (PaddleOCR-VL's ERNIE tokenizer, Nanbeige's);
   * ignore_merges (LFM3).
@@ -76,6 +77,12 @@ GPT_LFM = (r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}|"
            r" ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+")
 GPT_QWEN35 = (r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}|"
               r" ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+")
+# DeepSeek's tokenizer.json stores actual CR/LF characters in its Split regex (see
+# kDeepseek in src/llm/tokenizer.cc); punctuation runs keep trailing newlines.
+GPT_DEEPSEEK = (
+    '[!"#$%&\'()*+,\\-./:;<=>?@\\[\\\\\\]^_`{|}~][A-Za-z]+|[^\r\n\\p{L}\\p{P}\\p{S}]?'
+    '[\\p{L}\\p{M}]+| ?[\\p{P}\\p{S}]+[\r\n]*|\\s*[\r\n]+|\\s+(?!\\S)|\\s+'
+)
 
 
 def _write(tmp: Path, name: str, spec: dict) -> Path:
@@ -201,6 +208,7 @@ def _decodes_for(tok_path: Path, seed: int = 7):
 @pytest.mark.parametrize("kind,args", [
     ("lfm", (GPT_LFM, None, False)),
     ("qwen35", (GPT_QWEN35, {"type": "NFC"}, False)),
+    ("deepseek", (GPT_DEEPSEEK, None, False)),
     ("ignore", (GPT_LFM, None, True)),
 ])
 def test_synthetic_bytelevel(driver, tmp_path, kind, args):

@@ -6,6 +6,11 @@ RCDL 的所有重要变更都记录在这里。格式遵循 [Keep a Changelog](h
 
 ## [Unreleased]
 
+### 新增
+- **Sage-Decision-1.5 支持**。`SageDecider`（`include/rcdl/llm/sage.h`）加载转换后的 Sage-Decision-1.5 目录，按参考 `inference.py` 的提示、答案符号词表、温度校准和回答 JSON 回答带名字的 `choice` / `noul` / `score` 问题，请求可带图片；`convert.py` 转换 Qwen3.5 主干并把提示注意力与决策常量记录在 `model.json` 的 `decision` 块，`rcdl-cli --decide` 自动选用它。
+- **Qwen-Audio-3.1-Jev-Tiny 支持**。`JevDecider`（`include/rcdl/llm/jev.h`）在 CPU 上运行 Whisper log-mel 前端、音频编码器/适配器和决策头，Qwen3.5 文本主干在 NPU 上运行；`convert.py` 把音频权重写入 `audio.safetensors` 并在 `model.json` 记录 `audio` 块；支持 SDK 简单请求与 Transformers 决策 pipeline 请求，`rcdl-cli --decide` 自动选用它。
+- **Unlimited-SVG 支持**。`UnlimitedSvgGenerator`（`include/rcdl/llm/unlimited_svg.h`）把一张图片贪心解码为 SVG 文本：视觉塔（SAM ViT-B、CLIP ViT-L/14、projector）和文本 prefill 的线性层可用 `vision_npu/`、`text_npu/` 图在 NPU 上以 float16 运行，也可回退到纯 CPU；`convert.py` 转换 DeepSeek-V2 风格 MoE 文本模型与视觉塔，`python -m rcdl.llm.unlimited_svg_npu` 导出 NPU 图；分词器新增 DeepSeek 的 Split 切分，权重读取支持 BF16；`rcdl-cli --image ... -p "SVG:"` 默认最多生成 4096 token。
+
 ## [0.14.0] - 2026-12-28
 
 ### 新增

@@ -834,3 +834,162 @@ def test_qwen3_vl_w4_keeps_ungated_qkv_order(tmp_path, tied):
         cv.convert(str(src), str(tmp_path / "d_bad"), "w4", True, 0, "")
     with pytest.raises(ValueError, match="w4_export"):
         cv.convert(str(src), str(tmp_path / "d_seed"), "w4", True, 1, str(w4_path))
+
+
+def _tiny_jev(d, variant="tiny", adaptor_layers=0, mel=True):
+    """A Qwen-Audio-Jev-Tiny checkpoint: hybrid Qwen3.5 text (language_model.*, no AR head),
+    a small audio encoder/adaptor/decision heads, and the mel filter bank."""
+    rng = np.random.default_rng(61)
+    H, I, V, L = 64, 112, 96, 4
+    text = {"model_type": "qwen3_5_text", "hidden_size": H, "intermediate_size": I, "vocab_size": V,
+            "num_hidden_layers": L, "layer_types": ["linear_attention"] * 3 + ["full_attention"],
+            "rms_norm_eps": 1e-6, "tie_word_embeddings": False, "linear_num_key_heads": 2,
+            "linear_num_value_heads": 2, "linear_key_head_dim": 16, "linear_value_head_dim": 16,
+            "linear_conv_kernel_dim": 4, "num_attention_heads": 2, "num_key_value_heads": 1,
+            "head_dim": 16, "attn_output_gate": True, "max_position_embeddings": 4096,
+            "rope_parameters": {"rope_theta": 1e7, "partial_rotary_factor": 0.25,
+                                "mrope_section": [1, 1, 0], "mrope_interleaved": True}}
+    audio = {"input_size": 128, "encoder_dim": 32, "conv_dim": 16, "attention_heads": 2,
+             "kv_heads": 1, "head_dim": 8, "num_blocks": 1, "intermediate_size": 48,
+             "block_causal_size": 4, "rms_norm_eps": 1e-6, "rope_theta": 1e6,
+             "adaptor_downsample_rate": 4, "adaptor_num_layers": adaptor_layers,
+             "adaptor_ffn_dim": 24, "window_size": 6000, "bin_threshold": 200,
+             "max_windows_per_batch": 48}
+    cfg = {"architectures": ["JevForAudioDecision"], "model_type": "qwen_audio_jev", "variant": variant,
+           "text_config": text, "audio_config": audio, "hidden_size": H, "max_choice_options": 4,
+           "max_score_levels": 3, "tie_word_embeddings": False}
+    (d / "config.json").write_text(json.dumps(cfg))
+    t = {}
+    p = "language_model."
+    t[p + "embed_tokens.weight"] = rng.standard_normal((V, H))
+    t[p + "norm.weight"] = rng.standard_normal(H) * 0.1
+    kd = vd = 2 * 16
+    for i in range(L):
+        q = f"{p}layers.{i}."
+        t[q + "input_layernorm.weight"] = rng.standard_normal(H) * 0.1
+        t[q + "post_attention_layernorm.weight"] = rng.standard_normal(H) * 0.1
+        t[q + "mlp.gate_proj.weight"] = rng.standard_normal((I, H))
+        t[q + "mlp.up_proj.weight"] = rng.standard_normal((I, H))
+        t[q + "mlp.down_proj.weight"] = rng.standard_normal((H, I))
+        if i < 3:
+            a = q + "linear_attn."
+            t[a + "in_proj_qkv.weight"] = rng.standard_normal((2 * kd + vd, H))
+            t[a + "in_proj_z.weight"] = rng.standard_normal((vd, H))
+            t[a + "in_proj_a.weight"] = rng.standard_normal((2, H))
+            t[a + "in_proj_b.weight"] = rng.standard_normal((2, H))
+            t[a + "conv1d.weight"] = rng.standard_normal((2 * kd + vd, 1, 4))
+            t[a + "A_log"] = rng.standard_normal(2)
+            t[a + "dt_bias"] = rng.standard_normal(2)
+            t[a + "norm.weight"] = rng.random(16) + 0.5
+            t[a + "out_proj.weight"] = rng.standard_normal((H, vd))
+        else:
+            a = q + "self_attn."
+            t[a + "q_proj.weight"] = rng.standard_normal((2 * 2 * 16, H))
+            t[a + "k_proj.weight"] = rng.standard_normal((16, H))
+            t[a + "v_proj.weight"] = rng.standard_normal((16, H))
+            t[a + "o_proj.weight"] = rng.standard_normal((H, 2 * 16))
+            t[a + "q_norm.weight"] = rng.standard_normal(16) * 0.1
+            t[a + "k_norm.weight"] = rng.standard_normal(16) * 0.1
+    E, C, qd, kv, D, rows = 32, 16, 16, 8, 8, 48
+    t["audio_encoder.conv1.conv.weight"] = rng.standard_normal((C, 128, 3))
+    t["audio_encoder.conv1.conv.bias"] = rng.standard_normal(C)
+    t["audio_encoder.conv2.conv.weight"] = rng.standard_normal((E, C, 3))
+    t["audio_encoder.conv2.conv.bias"] = rng.standard_normal(E)
+    a = "audio_encoder.layers.0."
+    t[a + "input_layernorm.weight"] = rng.random(E) + 0.5
+    t[a + "post_attention_layernorm.weight"] = rng.random(E) + 0.5
+    t[a + "self_attn.q_proj.weight"] = rng.standard_normal((qd, E))
+    t[a + "self_attn.k_proj.weight"] = rng.standard_normal((kv, E))
+    t[a + "self_attn.v_proj.weight"] = rng.standard_normal((kv, E))
+    t[a + "self_attn.o_proj.weight"] = rng.standard_normal((E, qd))
+    t[a + "self_attn.q_norm.weight"] = rng.standard_normal(D) * 0.1
+    t[a + "self_attn.k_norm.weight"] = rng.standard_normal(D) * 0.1
+    t[a + "mlp.gate_proj.weight"] = rng.standard_normal((rows, E))
+    t[a + "mlp.up_proj.weight"] = rng.standard_normal((rows, E))
+    t[a + "mlp.down_proj.weight"] = rng.standard_normal((E, rows))
+    t["audio_encoder.norm.weight"] = rng.random(E) + 0.5
+    t["audio_adaptor.linear1.weight"] = rng.standard_normal((24, E * 4))
+    t["audio_adaptor.linear1.bias"] = rng.standard_normal(24)
+    t["audio_adaptor.linear2.weight"] = rng.standard_normal((H, 24))
+    t["audio_adaptor.linear2.bias"] = rng.standard_normal(H)
+    for name, r in (("choice", 4), ("noul", 1), ("score", 3)):
+        t[f"jev_decision_head.{name}.weight"] = rng.standard_normal((r, H))
+        t[f"jev_decision_head.{name}.bias"] = rng.standard_normal(r)
+    cv.write_safetensors(str(d / "model.safetensors"), [(k, v.astype(np.float32)) for k, v in t.items()])
+    if mel:
+        np.savez(str(d / "mel_filters.npz"), mel_128=rng.random((128, 201)).astype(np.float32))
+    (d / "LICENSE").write_text("license text")
+    (d / "THIRD_PARTY_NOTICES.md").write_text("third-party notices")
+    (d / "tokenizer.json").write_text(json.dumps({
+        "added_tokens": [{"id": 90, "content": "<|endoftext|>"}, {"id": 100, "content": "<decide>"}]}))
+    (d / "tokenizer_config.json").write_text(json.dumps({
+        "eos_token": "<|endoftext|>",
+        "added_tokens_decoder": {"101": {"content": "<|audio_start|>", "special": True},
+                                 "102": {"content": "<|audio_end|>", "special": True}}}))
+    return t
+
+
+def test_a_jev_tiny_checkpoint_converts_with_its_audio_weights(tmp_path):
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    src.mkdir()
+    t = _tiny_jev(src)
+    m = cv.convert(str(src), str(dst), "fp16")
+    a = m["audio"]
+    assert m["arch"] == "qwen35_hybrid" and m["config"]["tie_embeddings"] is True
+    assert a["format"] == "qwen-audio-jev-tiny" and a["head_basis"] == "native"
+    assert a["decision_token_id"] == 100 and a["audio_start_id"] == 101 and a["audio_end_id"] == 102
+    assert {"audio.safetensors", "LICENSE", "THIRD_PARTY_NOTICES.md"} <= set(m["files"])
+    head = _header(dst / "audio.safetensors")
+    assert head["mel_filters"]["shape"] == [128, 201] and head["mel_filters"]["dtype"] == "F32"
+    assert head["conv1.wt"]["shape"] == [128 * 3, 16] and head["conv2.wt"]["shape"] == [16 * 3, 32]
+    assert head["l0.q.wt"]["shape"] == [32, 16] and head["l0.o.wt"]["shape"] == [16, 32]
+    assert head["adaptor.l1.wt"]["shape"] == [32 * 4, 24] and head["adaptor.l2.wt"]["shape"] == [24, 64]
+    assert head["head.choice.wt"]["shape"] == [64, 4] and head["head.score.wt"]["shape"] == [64, 3]
+    w = cv.SafeTensors([str(dst / "audio.safetensors")])
+    np.testing.assert_allclose(w.get("conv1.wt"), t["audio_encoder.conv1.conv.weight"].reshape(16, 384).T,
+                               rtol=1e-6)
+    np.testing.assert_allclose(w.get("head.choice.wt"),
+                               t["jev_decision_head.choice.weight"].T, rtol=1e-6)
+    np.testing.assert_allclose(w.get("conv1.bias"), t["audio_encoder.conv1.conv.bias"], rtol=1e-6)
+    # the text model has no AR head: the embedding is used as the head (and no "head" tensor is written)
+    assert "head" not in _header(dst / "weights.safetensors")
+    notice = " ".join((dst / "NOTICE.md").read_text().split())
+    assert "audio.safetensors" in notice and "float32" in notice
+
+
+def test_jev_w8_heads_are_turned_into_the_rotated_residual_basis(tmp_path):
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    src.mkdir()
+    t = _tiny_jev(src)
+    m = cv.convert(str(src), str(dst), "w8")
+    assert m["audio"]["head_basis"] == "rotated" and m["config"]["tie_embeddings"] is True
+    rot = cv.Rotation(64, 2 * 16, 2 * 16, 112, 0)
+    w = cv.SafeTensors([str(dst / "audio.safetensors")])
+    for name, rows in (("choice", 4), ("noul", 1), ("score", 3)):
+        original = t[f"jev_decision_head.{name}.weight"].astype(np.float64)
+        want = rot.residual(original, 1).T
+        np.testing.assert_allclose(w.get(f"head.{name}.wt"), want, rtol=1e-5, atol=1e-6)
+        np.testing.assert_allclose(w.get(f"head.{name}.bias"), t[f"jev_decision_head.{name}.bias"], rtol=1e-6)
+        # the engine's hidden state comes out in the stream's basis (h @ Q): the rotated head gives
+        # the same logits as the checkpoint's head on the original hidden state
+        h = np.random.default_rng(7).standard_normal((3, 64))
+        h_engine = rot.residual(h, 1)
+        np.testing.assert_allclose(h_engine @ w.get(f"head.{name}.wt"), h @ original.T, rtol=1e-4, atol=1e-5)
+
+
+def test_jev_refuses_the_base_variant_an_adaptor_with_layers_and_missing_mel_filters(tmp_path):
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    src.mkdir()
+    _tiny_jev(src)
+    cfg = json.loads((src / "config.json").read_text())
+    (src / "config.json").write_text(json.dumps({**cfg, "variant": "base"}))
+    with pytest.raises(ValueError, match="only tiny"):
+        cv.convert(str(src), str(dst), "w8")
+    (src / "config.json").write_text(json.dumps({**cfg, "audio_config": {**cfg["audio_config"],
+                                                                        "adaptor_num_layers": 1}}))
+    with pytest.raises(ValueError, match="adaptor"):
+        cv.convert(str(src), str(dst), "w8")
+    (src / "config.json").write_text(json.dumps(cfg))
+    (src / "mel_filters.npz").unlink()
+    with pytest.raises(ValueError, match="mel_filters.npz"):
+        cv.convert(str(src), str(dst), "w8")

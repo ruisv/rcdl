@@ -264,6 +264,7 @@ struct SplitCfg {
   int num = 0;            // 0: \p{N}, 1: \p{N}{1,3}, 2: \p{N}+
   bool cjk = false;       // [一-龥぀-ゟ゠-ヿ]+ (Spark)
   bool spark = false;     // Spark's letter / punctuation / whitespace split
+  bool deepseek = false;  // DeepSeek's letter / punctuation / whitespace split
 };
 
 const char* kContractionHead = "(?i:'s|'t|'re|'ve|'m|'ll|'d)|";
@@ -299,6 +300,12 @@ bool classify_split(const std::string& pat, SplitCfg* gpt, int* numbers_max) {
       "[!\"#$%&'()*+,\\-./:;<=>?@\\[\\\\\\]^_`{|}~][A-Za-z]+|[^\r\n\\p{L}\\p{P}\\p{S}]?[\\p{L}\\p{M}]+| ?[\\p{P}\\p{S}]+|[\r\n]|\\s+(?!\\S)|\\s+";
   if (pat == kSpark) {
     gpt->spark = true;
+    return true;
+  }
+  static const char* kDeepseek =
+      "[!\"#$%&'()*+,\\-./:;<=>?@\\[\\\\\\]^_`{|}~][A-Za-z]+|[^\r\n\\p{L}\\p{P}\\p{S}]?[\\p{L}\\p{M}]+| ?[\\p{P}\\p{S}]+[\r\n]*|\\s*[\r\n]+|\\s+(?!\\S)|\\s+";
+  if (pat == kDeepseek) {
+    gpt->deepseek = true;
     return true;
   }
   return false;
@@ -523,6 +530,72 @@ void split_spark(const std::string& s, std::vector<std::string>& out) {
   if (seg < cps.size()) out.push_back(s.substr(off[seg]));
 }
 
+// DeepSeek's split: like Spark's, with punctuation runs keeping trailing newlines and
+// whitespace runs matched up to their last newline (\s*[\r\n]+).
+size_t deepseek_match_at(const std::vector<uint32_t>& c, size_t i) {
+  const size_t n = c.size();
+  const uint32_t ch = c[i];
+  auto is_letter = [](uint32_t x) { return cls_letter(x); };
+  auto is_mark = [](uint32_t x) { return cls_mark(x); };
+  auto is_ps = [](uint32_t x) { return x < kRawByte && unicode::is_punct_or_symbol(x); };
+  auto is_ascii_punct = [](uint32_t x) {
+    return x >= 0x21 && x <= 0x7E && !(x >= '0' && x <= '9') && !(x >= 'A' && x <= 'Z') && !(x >= 'a' && x <= 'z');
+  };
+  if (is_ascii_punct(ch)) {
+    size_t j = i + 1;
+    while (j < n && ((c[j] >= 'A' && c[j] <= 'Z') || (c[j] >= 'a' && c[j] <= 'z'))) ++j;
+    if (j > i + 1) return j;
+  }
+  if (is_letter(ch) || is_mark(ch)) {
+    size_t j = i;
+    while (j < n && (is_letter(c[j]) || is_mark(c[j]))) ++j;
+    return j;
+  }
+  if (ch != '\r' && ch != '\n' && !is_ps(ch) && i + 1 < n && (is_letter(c[i + 1]) || is_mark(c[i + 1]))) {
+    size_t j = i + 1;
+    while (j < n && (is_letter(c[j]) || is_mark(c[j]))) ++j;
+    return j;
+  }
+  {
+    size_t j = i;
+    if (c[j] == ' ') ++j;
+    if (j < n && is_ps(c[j])) {
+      while (j < n && is_ps(c[j])) ++j;
+      while (j < n && (c[j] == '\r' || c[j] == '\n')) ++j;
+      return j;
+    }
+  }
+  if (cls_space(ch)) {
+    size_t e = i;
+    while (e < n && cls_space(c[e])) ++e;
+    long last = -1;
+    for (size_t k = i; k < e; ++k)
+      if (c[k] == '\r' || c[k] == '\n') last = long(k);
+    if (last >= 0) return size_t(last) + 1;
+    if (e == n) return e;
+    if (e - i >= 2) return e - 1;
+    return e;
+  }
+  return 0;
+}
+
+void split_deepseek(const std::string& s, std::vector<std::string>& out) {
+  std::vector<size_t> off;
+  const std::vector<uint32_t> cps = codepoints_of(s, &off);
+  size_t i = 0, seg = 0;
+  while (i < cps.size()) {
+    const size_t e = deepseek_match_at(cps, i);
+    if (e > i) {
+      if (off[i] > off[seg]) out.push_back(s.substr(off[seg], off[i] - off[seg]));
+      out.push_back(utf8_slice(cps, off, s, i, e));
+      i = seg = e;
+    } else {
+      ++i;
+    }
+  }
+  if (seg < cps.size()) out.push_back(s.substr(off[seg]));
+}
+
 void split_digits_individual(const std::string& s, std::vector<std::string>& out) {
   std::vector<size_t> off;
   const std::vector<uint32_t> cps = codepoints_of(s, &off);
@@ -576,7 +649,7 @@ struct Tokenizer::Impl {
   };
   using AddedIndex = std::unordered_map<unsigned char, std::vector<const Added*>>;  // by first byte
   struct PreTok {
-    enum Kind { kSplitGpt, kSplitNumbers, kSplitCjk, kSplitSpark, kDigits, kByteLevel, kMetaspace } kind;
+    enum Kind { kSplitGpt, kSplitNumbers, kSplitCjk, kSplitSpark, kSplitDeepSeek, kDigits, kByteLevel, kMetaspace } kind;
     SplitCfg split;
     int numbers_max = 0;
     bool add_prefix_space = false;
@@ -774,6 +847,7 @@ void Tokenizer::Impl::load_json(const Value& root) {
           if (classify_split(rx->string(), &p.split, &p.numbers_max)) {
             if (p.split.cjk) p.kind = PreTok::kSplitCjk;
             else if (p.split.spark) p.kind = PreTok::kSplitSpark;
+            else if (p.split.deepseek) p.kind = PreTok::kSplitDeepSeek;
             else p.kind = p.numbers_max != 0 ? PreTok::kSplitNumbers : PreTok::kSplitGpt;
             self.pretoks.push_back(p);
           } else {
@@ -968,6 +1042,9 @@ void Tokenizer::Impl::apply_pretok(const PreTok& p, const std::string& s, bool a
       break;
     case PreTok::kSplitSpark:
       split_spark(s, out);
+      break;
+    case PreTok::kSplitDeepSeek:
+      split_deepseek(s, out);
       break;
     case PreTok::kDigits:
       split_digits_individual(s, out);
