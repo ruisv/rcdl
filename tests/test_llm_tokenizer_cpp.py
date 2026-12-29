@@ -217,6 +217,26 @@ def test_synthetic_bytelevel(driver, tmp_path, kind, args):
     _run(driver, p, TEXTS, _decodes_for(p))
 
 
+@pytest.mark.parametrize("pattern", [GPT_DEEPSEEK, GPT_DEEPSEEK.replace("\r\n", r"\r\n")], ids=["literal", "escaped"])
+def test_deepseek_split_boundaries(driver, tmp_path, pattern):
+    # Include merges across boundaries too. A byte-only vocabulary by itself
+    # would give the same ids even if the split were removed.
+    p = _bytelevel(tmp_path, "deepseek.json", pattern)
+    spec = json.loads(p.read_text())
+    model = spec["model"]
+    vocab = model["vocab"]
+    b2u = _byte_to_unicode()
+    texts = ["!abc", " !abc", "abc?\r\n", "a\r\n\tb", "ab?\n b", "1a", "12a",
+             "x!!\n\n", "y \t\n  a", "中!abβ", "é\u0301\n  z", "🧭\r\n"]
+    for text in texts:
+        chars = [b2u[b] for b in text.encode()]
+        for a, b in zip(chars, chars[1:]):
+            if a + b not in vocab:
+                vocab[a + b] = len(vocab)
+                model["merges"].append([a, b])
+    _run(driver, _write(tmp_path, "deepseek.json", spec), texts, [])
+
+
 @made_up
 def test_synthetic_metaspace_bytefallback(driver, tmp_path):
     p = _metaspace(tmp_path, "sp.json")
@@ -285,7 +305,7 @@ def _random_text(rng, extra=(), n=40):
 
 
 @pytest.mark.parametrize("seed", range(6))
-@pytest.mark.parametrize("pre", [GPT_LFM, GPT_QWEN35, SPARK, CJK, r"\p{N}{1,3}", "digits"], ids=range(6))
+@pytest.mark.parametrize("pre", [GPT_LFM, GPT_QWEN35, SPARK, CJK, r"\p{N}{1,3}", "digits", GPT_DEEPSEEK], ids=range(7))
 @made_up
 def test_random_bytelevel(driver, tmp_path, pre, seed):
     """Random merges, added tokens of every kind, all the splits: the ids Hugging Face's library gives."""
@@ -361,7 +381,8 @@ def test_long_pieces_are_not_quadratic(driver, tmp_path):
     lambda s: s["model"]["vocab"].update(x=1.5), lambda s: s["model"]["merges"].append(["h", "nowhere"]),
     lambda s: s["model"]["merges"].append("h"), lambda s: s["added_tokens"][0].update(id=1 << 30),
     lambda s: s["added_tokens"][0].update(id=-5), lambda s: s["added_tokens"][0].update(single_word=True), lambda s: s.update(model=[]),
-    lambda s: s.update(pre_tokenizer={"type": "Whitespace"})], ids=range(10))
+    lambda s: s.update(pre_tokenizer={"type": "Whitespace"}), lambda s: s["model"].update(dropout=0.25),
+    lambda s: s["model"].update(dropout={"p": 0.25})], ids=range(12))
 def test_files_that_are_refused(driver, tmp_path, change):
     path = _bytelevel(tmp_path, "t.json", GPT_LFM)
     spec = json.loads(path.read_text(encoding="utf-8"))

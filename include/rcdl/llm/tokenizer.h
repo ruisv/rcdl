@@ -13,8 +13,8 @@
 // Supported pipelines (those of the model families RCDL converts): byte-level
 // BPE (Qwen3.5, Qwen3, LFM3, MiniCPM-style regex + ByteLevel) and byte-fallback
 // BPE with a Metaspace or Replace normalizer (PaddleOCR-VL's ERNIE tokenizer,
-// Nanbeige). Normalizers: NFC, Replace, Sequence. Pre-tokenizers: the GPT-style
-// Split regex, \p{N} splits, ByteLevel, Metaspace, Sequence. Decoders: ByteLevel,
+// Nanbeige). Normalizers: NFC, Replace, Sequence. Pre-tokenizers: the GPT-style,
+// Spark and DeepSeek Split regexes, \p{N} splits, ByteLevel, Metaspace, Sequence. Decoders: ByteLevel,
 // Replace, ByteFallback, Fuse, Strip, Sequence. Added tokens (special or not)
 // are matched in the input as Hugging Face's tokenizer does. What is not in this
 // list is refused when the tokenizer is loaded (rcdl::Error). The post-processor
