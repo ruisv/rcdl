@@ -162,15 +162,15 @@ bool regular_nonempty(const std::string& path) {
   return S_ISREG(st.st_mode) && st.st_size > 0;
 }
 
-// ── audio decoding: WAV header duration + FFmpeg to mono 16 kHz float32 ────────────────
+// ── audio decoding: FFmpeg to mono 16 kHz float32 ─────────────────────────────────────
 
 uint16_t le16(const uint8_t* p) { return uint16_t(p[0]) | (uint16_t(p[1]) << 8); }
 uint32_t le32(const uint8_t* p) {
   return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
 }
 
-double wav_duration(const uint8_t* d, size_t n) {
-  if (n < 12 || std::memcmp(d, "RIFF", 4) != 0 || std::memcmp(d + 8, "WAVE", 4) != 0) return -1.0;
+std::optional<size_t> wav_samples(const uint8_t* d, size_t n) {
+  if (n < 12 || std::memcmp(d, "RIFF", 4) != 0 || std::memcmp(d + 8, "WAVE", 4) != 0) return std::nullopt;
   size_t pos = 12;
   uint32_t channels = 0, rate = 0, bits = 0;
   uint64_t data_bytes = 0;
@@ -180,6 +180,9 @@ double wav_duration(const uint8_t* d, size_t n) {
     const uint32_t sz = le32(d + pos + 4);
     const size_t body = pos + 8;
     if (std::memcmp(id, "fmt ", 4) == 0 && sz >= 16 && body + 16 <= n) {
+      const auto format = le16(d + body);
+      // Compressed audio does not have a constant number of bytes per sample.
+      if (format != 1 && format != 3 && format != 0xfffe) return std::nullopt;
       channels = le16(d + body + 2);
       rate = le32(d + body + 4);
       bits = le16(d + body + 14);
@@ -192,71 +195,67 @@ double wav_duration(const uint8_t* d, size_t n) {
     if (next <= pos) break;
     pos = next;
   }
-  if (!fmt || !data || channels == 0 || rate == 0 || bits == 0 || (bits % 8) != 0) return -1.0;
+  if (!fmt || !data || channels == 0 || rate == 0 || bits == 0 || (bits % 8) != 0) return std::nullopt;
   const uint64_t block = uint64_t(channels) * uint64_t(bits / 8);
-  if (block == 0) return -1.0;
-  return double(data_bytes / block) / double(rate);
+  if (block == 0) return std::nullopt;
+  // Do not round a whole hop down by converting via fractional seconds.
+  return size_t((data_bytes / block) * 16000 / rate);
 }
 
-std::vector<float> run_ffmpeg(const std::string& input, double duration, const std::vector<uint8_t>* bytes) {
+std::vector<float> run_ffmpeg(const std::string& input, const std::vector<uint8_t>* bytes,
+                              std::optional<size_t> keep, size_t max_samples) {
   std::string path = input;
-  std::string tmp;
+  struct Temporary {
+    std::string path;
+    ~Temporary() { if (!path.empty()) ::unlink(path.c_str()); }
+  } tmp;
   if (bytes) {
     char tmpl[] = "/tmp/rcdl-jev-XXXXXX";
     const int fd = ::mkstemp(tmpl);
     if (fd < 0) fail("cannot create a temporary audio file");
-    tmp = tmpl;
+    tmp.path = tmpl;
     size_t off = 0;
     while (off < bytes->size()) {
       const ssize_t w = ::write(fd, bytes->data() + off, bytes->size() - off);
-      if (w < 0) {
-        if (errno == EINTR) continue;
+      if (w <= 0) {
+        if (w < 0 && errno == EINTR) continue;
         ::close(fd);
-        ::unlink(tmp.c_str());
         fail("cannot write a temporary audio file");
       }
       off += size_t(w);
     }
     ::close(fd);
-    path = tmp;
+    path = tmp.path;
   }
-  auto cleanup = [&]() {
-    if (!tmp.empty()) ::unlink(tmp.c_str());
-  };
-  std::vector<std::string> args = {"ffmpeg", "-nostdin", "-threads", "1", "-i", path, "-map", "0:a:0"};
-  if (duration >= 0.0) {
-    char buf[64];
-    std::snprintf(buf, sizeof buf, "%.17g", duration + 1.0);
-    args.push_back("-t");
-    args.push_back(buf);
-  }
-  for (const char* a : {"-f", "f32le", "-acodec", "pcm_f32le", "-ac", "1", "-ar", "16000", "-"}) args.push_back(a);
+  // Paths and inline data are both local files. Only the output is a pipe.
+  // Apply the whitelist to the input, including URLs a demuxer may discover.
+  std::vector<std::string> args = {"ffmpeg", "-nostdin", "-threads", "1", "-protocol_whitelist", "file",
+                                   "-i", "file:" + path, "-map", "0:a:0", "-f", "f32le",
+                                   "-acodec", "pcm_f32le", "-ac", "1", "-ar", "16000", "-"};
+  // The model can own worker threads. Allocate before fork, never in the child.
+  std::vector<char*> argv;
+  for (auto& arg : args) argv.push_back(arg.data());
+  argv.push_back(nullptr);
   int pipefd[2];
-  if (::pipe(pipefd) != 0) {
-    cleanup();
-    fail("cannot make a pipe for FFmpeg");
-  }
+  if (::pipe(pipefd) != 0) fail("cannot make a pipe for FFmpeg");
   const pid_t pid = ::fork();
   if (pid < 0) {
     ::close(pipefd[0]);
     ::close(pipefd[1]);
-    cleanup();
     fail("cannot start FFmpeg");
   }
   if (pid == 0) {
     ::close(pipefd[0]);
-    if (::dup2(pipefd[1], STDOUT_FILENO) < 0) ::_exit(126);
-    ::close(pipefd[1]);
+    if (pipefd[1] != STDOUT_FILENO) {
+      if (::dup2(pipefd[1], STDOUT_FILENO) < 0) ::_exit(126);
+      ::close(pipefd[1]);
+    }
     const int dn = ::open("/dev/null", O_RDWR);
     if (dn >= 0) {
       ::dup2(dn, STDIN_FILENO);
       ::dup2(dn, STDERR_FILENO);
-      ::close(dn);
+      if (dn > STDERR_FILENO) ::close(dn);
     }
-    std::vector<char*> argv;
-    argv.reserve(args.size() + 1);
-    for (auto& a : args) argv.push_back(const_cast<char*>(a.c_str()));
-    argv.push_back(nullptr);
     ::execvp("ffmpeg", argv.data());
     ::execv("/usr/bin/ffmpeg", argv.data());
     ::_exit(127);
@@ -264,14 +263,20 @@ std::vector<float> run_ffmpeg(const std::string& input, double duration, const s
   ::close(pipefd[1]);
   std::vector<uint8_t> raw;
   uint8_t buf[65536];
+  bool too_long = false, read_error = false;
   for (;;) {
     const ssize_t r = ::read(pipefd[0], buf, sizeof buf);
     if (r > 0) {
+      if (size_t(r) > max_samples * sizeof(float) - raw.size()) {
+        too_long = true;
+        break;
+      }
       raw.insert(raw.end(), buf, buf + r);
       continue;
     }
     if (r == 0) break;
     if (errno == EINTR) continue;
+    read_error = true;
     break;
   }
   ::close(pipefd[0]);
@@ -280,32 +285,33 @@ std::vector<float> run_ffmpeg(const std::string& input, double duration, const s
   do {
     w = ::waitpid(pid, &status, 0);
   } while (w < 0 && errno == EINTR);
-  cleanup();
-  if (w < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0)
+  if (too_long) fail("Audio exceeds the model context");
+  if (read_error || raw.size() % sizeof(float) != 0 || w < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0)
     fail("Audio decoding failed; check the audio file and FFmpeg installation");
   const size_t samples = raw.size() / sizeof(float);
   std::vector<float> out(samples);
   if (samples) std::memcpy(out.data(), raw.data(), samples * sizeof(float));
-  if (duration >= 0.0) {
-    const size_t keep = size_t(duration * 16000.0);
-    if (out.size() > keep) out.resize(keep);
-  }
+  if (keep && out.size() > *keep) out.resize(*keep);
+  for (float sample : out)
+    if (!std::isfinite(sample)) fail("non-finite decoded audio sample");
   if (out.empty()) fail("FFmpeg did not decode any audio samples");
   return out;
 }
 
-std::vector<float> load_pcm_bytes(const std::vector<uint8_t>& bytes) {
-  if (bytes.empty()) fail("audio asset is empty");
-  const double duration = wav_duration(bytes.data(), bytes.size());
-  return run_ffmpeg("", duration, &bytes);
-}
-
-std::vector<float> load_pcm_path(const std::string& path) {
+std::vector<float> decode_audio(const std::string& path, const std::vector<uint8_t>* bytes, size_t max_samples) {
+  if (bytes) {
+    if (bytes->empty()) fail("audio asset is empty");
+    return run_ffmpeg("", bytes, wav_samples(bytes->data(), bytes->size()), max_samples);
+  }
+  if (path.find('\0') != std::string::npos || path.find("://") != std::string::npos)
+    fail("Audio must be a local file path");
   if (!regular_nonempty(path)) fail("Local audio file is missing or empty: " + path);
   std::ifstream f(path, std::ios::binary);
   if (!f) fail("cannot open audio file " + path);
-  std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-  return load_pcm_bytes(bytes);
+  // Read the common RIFF header without making a second copy of the recording.
+  uint8_t head[65536];
+  f.read(reinterpret_cast<char*>(head), sizeof head);
+  return run_ffmpeg(path, nullptr, wav_samples(head, size_t(f.gcount())), max_samples);
 }
 
 // ── audio model: Whisper mel, conv downsampling, Qwen3 blocks, adaptor, heads ──────────
@@ -546,7 +552,7 @@ struct AudioNet {
 
   std::vector<float> embed(const std::vector<float>& pcm) const {
     const std::vector<float> feats = features(pcm);
-    const int frames = int(feats.size()) / mel_bins;
+    const int frames = int(feats.size() / size_t(mel_bins));
     std::vector<float> rows;
     for (int start = 0; start < frames; start += window) {
       const int n = std::min(window, frames - start);
@@ -668,6 +674,36 @@ struct JevDecider::Impl {
       : model_(std::move(*model)), tok_(std::move(tok)), weights_(std::move(wf)) {}
 
   // ── request helpers ──
+  using Attachments = std::vector<std::vector<float>>;
+
+  void add_audio(Attachments& audios, const std::string& path, const std::vector<uint8_t>* bytes = nullptr) const {
+    // Even without the prompt, each clip needs two boundary tokens and at least
+    // one row per four convolution steps times the adaptor downsample rate.
+    int remaining = std::min(2048, model_.info().max_context) - 2;
+    for (const auto& a : audios) remaining -= 2 + int(a.size() / size_t(hidden));
+    if (remaining <= 0) fail("Audio exceeds the model context");
+    const int64_t step = int64_t(net_.downsample) * 4;
+    const auto samples = (remaining * step + 1) * net_.hop - 1;
+    const auto limit = size_t(std::min<int64_t>(samples, std::numeric_limits<int>::max() / 2));
+    const std::vector<float> pcm = decode_audio(path, bytes, limit);
+    // Every window pads its own final group. Check before the STFT and attention.
+    const int64_t frames = pcm.size() / size_t(net_.hop);
+    const auto count = [step](int64_t n) { return (n + step - 1) / step; };
+    const auto rows = frames / net_.window * count(net_.window) + count(frames % net_.window);
+    if (rows > remaining) fail("Audio exceeds the model context");
+    auto result = net_.embed(pcm);
+    if (result.empty() || result.size() != size_t(rows) * size_t(hidden))
+      fail("the audio encoder returned invalid rows");
+    for (float x : result)
+      if (!std::isfinite(x)) fail("non-finite audio embedding");
+    audios.push_back(std::move(result));
+  }
+
+  void check_head(const std::string& kind, int count) const {
+    if ((kind == "choice" && count > choice_rows) || (kind == "score" && count > score_rows))
+      fail("question has too many options for the model's decision head");
+  }
+
   std::vector<int32_t> build_prompt(const Value& payload, const std::vector<std::vector<float>>& audios,
                                     std::vector<float>* rows_out) const {
     const std::string text = json_text::dumpJson(payload, true);
@@ -711,6 +747,7 @@ struct JevDecider::Impl {
     if (kind == "noul") {
       double acc = double(net_.noul_b[0]);
       for (int k = 0; k < hidden; ++k) acc += double(hidden_vec[size_t(k)]) * double(net_.noul_w[size_t(k)]);
+      if (!std::isfinite(acc)) fail("non-finite noul logit");
       const double p = 1.0 / (1.0 + std::exp(-acc));
       return {p};
     }
@@ -723,6 +760,7 @@ struct JevDecider::Impl {
     for (int r = 0; r < count; ++r) {
       double acc = b ? double(b[r]) : 0.0;
       for (int k = 0; k < hidden; ++k) acc += double(hidden_vec[size_t(k)]) * double(w[size_t(k) * size_t(stride) + size_t(r)]);
+      if (!std::isfinite(acc)) fail("non-finite decision logit");
       logits[size_t(r)] = acc;
     }
     double mx = logits[0];
@@ -771,10 +809,11 @@ struct JevDecider::Impl {
     if (score_values) {
       double mapped = 0.0;
       for (size_t i = 0; i < p.size(); ++i) mapped += score_values->arr[i].num * p[i];
+      if (!std::isfinite(mapped)) fail("non-finite mapped score");
       ans.obj.emplace_back("mapped_score", jnum(mapped));
       Value mapping = jobj();
       Value values = jobj();
-      for (size_t i = 0; i < p.size(); ++i) values.obj.emplace_back(std::to_string(i), jnum(score_values->arr[i].num, score_values->arr[i].is_int));
+      for (size_t i = 0; i < p.size(); ++i) values.obj.emplace_back(std::to_string(i), score_values->arr[i]);
       mapping.obj.emplace_back("values", std::move(values));
       mapping.obj.emplace_back("formula", jstr("mapped_score = sum(probabilities[i] * values[i])"));
       ans.obj.emplace_back("score_mapping", std::move(mapping));
@@ -852,6 +891,7 @@ struct JevDecider::Impl {
       count = int(score_levels.size());
     }
 
+    check_head(task, count);
     // audio paths and roles
     const Value* av = req.find("audio");
     std::vector<std::string> audio_paths;
@@ -915,15 +955,8 @@ struct JevDecider::Impl {
       if (pad->b) fail("pad_final_chunk must be a boolean and requires streaming");
     }
 
-    std::vector<std::vector<float>> per_audio;
-    per_audio.reserve(audio_paths.size());
-    for (const std::string& p : audio_paths) {
-      const std::string full = expand_path(p, base_dir);
-      const std::vector<float> pcm = load_pcm_path(full);
-      std::vector<float> rows = net_.embed(pcm);
-      if (rows.empty() || rows.size() % size_t(hidden) != 0) fail("the audio encoder returned invalid rows");
-      per_audio.push_back(std::move(rows));
-    }
+    Attachments per_audio;
+    for (const auto& p : audio_paths) add_audio(per_audio, expand_path(p, base_dir));
 
     Value state = jobj(), audio_arr = jarr();
     for (size_t i = 0; i < audio_paths.size(); ++i) {
@@ -1007,39 +1040,6 @@ struct JevDecider::Impl {
       if (std::find(ids_state.begin(), ids_state.end(), kv.first) == ids_state.end())
         fail("Match audio_0 and optional audio_1 to assets, with input/reference/comparison roles");
     }
-    std::vector<std::vector<float>> per_audio;
-    per_audio.reserve(ids_state.size());
-    for (const std::string& id : ids_state) {
-      const Value* assetv = assetsv->find(id);
-      if (!assetv) fail("Match audio_0 and optional audio_1 to assets, with input/reference/comparison roles");
-      if (assetv->type == Value::kString) {
-        if (assetv->str.empty()) fail("Audio path must be nonempty");
-        if (assetv->str.rfind("http://", 0) == 0 || assetv->str.rfind("https://", 0) == 0)
-          fail("URL audio assets are not supported; use a local file path or inline base64");
-        const std::vector<float> pcm = load_pcm_path(expand_path(assetv->str, base_dir));
-        std::vector<float> rows = net_.embed(pcm);
-        if (rows.empty() || rows.size() % size_t(hidden) != 0) fail("the audio encoder returned invalid rows");
-        per_audio.push_back(std::move(rows));
-      } else if (assetv->type == Value::kObject) {
-        const Value* typev = assetv->find("type");
-        const Value* datav = assetv->find("data_base64");
-        if (!typev || typev->type != Value::kString || typev->str != "audio" || !datav || datav->type != Value::kString)
-          fail("An inline audio asset needs type='audio' and data_base64");
-        std::vector<uint8_t> bytes;
-        try {
-          bytes = decodeBase64(datav->str);
-        } catch (const std::exception& e) {
-          fail(std::string("audio asset base64: ") + e.what());
-        }
-        const std::vector<float> pcm = load_pcm_bytes(bytes);
-        std::vector<float> rows = net_.embed(pcm);
-        if (rows.empty() || rows.size() % size_t(hidden) != 0) fail("the audio encoder returned invalid rows");
-        per_audio.push_back(std::move(rows));
-      } else {
-        fail("An audio asset must be a local file path or an inline base64 object");
-      }
-    }
-
     const Value* questionsv = req.find("questions");
     if (!questionsv || questionsv->type != Value::kObject || object_entries(*questionsv).empty())
       fail("questions must map at least one nonempty question ID to a typed question");
@@ -1076,7 +1076,35 @@ struct JevDecider::Impl {
         pq.criteria = normalize_score(*critv);
         pq.count = int(pq.criteria.arr.size());
       }
+      check_head(pq.kind, pq.count);
       pqs.push_back(std::move(pq));
+    }
+
+    Attachments per_audio;
+    per_audio.reserve(ids_state.size());
+    for (const std::string& id : ids_state) {
+      const Value* assetv = assetsv->find(id);
+      if (!assetv) fail("Match audio_0 and optional audio_1 to assets, with input/reference/comparison roles");
+      if (assetv->type == Value::kString) {
+        if (assetv->str.empty()) fail("Audio path must be nonempty");
+        if (assetv->str.rfind("http://", 0) == 0 || assetv->str.rfind("https://", 0) == 0)
+          fail("URL audio assets are not supported; use a local file path or inline base64");
+        add_audio(per_audio, expand_path(assetv->str, base_dir));
+      } else if (assetv->type == Value::kObject) {
+        const Value* typev = assetv->find("type");
+        const Value* datav = assetv->find("data_base64");
+        if (!typev || typev->type != Value::kString || typev->str != "audio" || !datav || datav->type != Value::kString)
+          fail("An inline audio asset needs type='audio' and data_base64");
+        std::vector<uint8_t> bytes;
+        try {
+          bytes = decodeBase64(datav->str);
+        } catch (const std::exception& e) {
+          fail(std::string("audio asset base64: ") + e.what());
+        }
+        add_audio(per_audio, "", &bytes);
+      } else {
+        fail("An audio asset must be a local file path or an inline base64 object");
+      }
     }
 
     Value results = jobj();
@@ -1165,7 +1193,7 @@ bool isJevDecisionModel(const std::string& model_dir) {
     const Value* audio = m.find("audio");
     if (!audio || audio->type != Value::kObject) return false;
     const Value* fmt = audio->find("format");
-    return fmt && fmt->type == Value::kString && fmt->str.rfind("qwen-audio-jev", 0) == 0;
+    return fmt && fmt->type == Value::kString && fmt->str == "qwen-audio-jev-tiny";
   } catch (...) {
     return false;
   }
@@ -1182,7 +1210,7 @@ JevDecider JevDecider::load(const std::string& model_dir, const LoadOptions& opt
   if (!audio || audio->type != Value::kObject)
     fail(model_dir + ": model.json has no \"audio\" block (not a converted Qwen-Audio-Jev model)");
   const Value* fmt = audio->find("format");
-  if (!fmt || fmt->type != Value::kString || fmt->str.rfind("qwen-audio-jev", 0) != 0)
+  if (!fmt || fmt->type != Value::kString || fmt->str != "qwen-audio-jev-tiny")
     fail(model_dir + ": model.json's audio block is not Qwen-Audio-Jev");
   auto field_str = [&](const Value& obj, const char* key, const std::string& def = "") -> std::string {
     const Value* v = obj.find(key);
@@ -1227,13 +1255,16 @@ JevDecider JevDecider::load(const std::string& model_dir, const LoadOptions& opt
   impl->audio_end_id = field_int(*audio, "audio_end_id");
   auto check_token = [&](const std::string& tokstr, int expected, const char* what) {
     const int got = impl->tok_.tokenToId(tokstr);
-    if (got != expected)
+    if (expected >= impl->model_.info().vocab || got != expected)
       fail(std::string("tokenizer: ") + what + " " + tokstr + " is token " + std::to_string(got) +
            ", model.json says " + std::to_string(expected));
   };
   check_token(impl->decision_token, impl->decision_id, "decision token");
   check_token(impl->audio_start_token, impl->audio_start_id, "audio start token");
   check_token(impl->audio_end_token, impl->audio_end_id, "audio end token");
+  if (impl->decision_id == impl->audio_start_id || impl->decision_id == impl->audio_end_id ||
+      impl->audio_start_id == impl->audio_end_id)
+    fail("model.json: audio boundary and decision tokens must be distinct");
   impl->user_prefix_ids = impl->tok_.encode("<|im_start|>user\n");
 
   AudioNet& net = impl->net_;
@@ -1262,7 +1293,11 @@ JevDecider JevDecider::load(const std::string& model_dir, const LoadOptions& opt
   if (net.encoder_dim <= 0 || net.conv_dim <= 0 || net.heads <= 0 || net.kv_heads <= 0 || net.head_dim <= 0 ||
       net.heads % net.kv_heads != 0 || net.head_dim % 2 != 0 || net.n_layers <= 0 || net.intermediate <= 0 ||
       net.block_size <= 0 || net.downsample <= 0 || net.ffn <= 0 || net.window <= 0 || impl->hidden <= 0 ||
-      impl->choice_rows <= 0 || impl->score_rows <= 0 || net.eps <= 0.0f || net.rope_theta <= 0.0)
+      impl->choice_rows <= 0 || impl->score_rows <= 0 || !std::isfinite(net.eps) || net.eps <= 0.0f ||
+      !std::isfinite(float(net.rope_theta)) || float(net.rope_theta) <= 0.0f ||
+      net.conv_dim > std::numeric_limits<int>::max() / 3 ||
+      net.heads > std::numeric_limits<int>::max() / net.head_dim ||
+      net.downsample > std::numeric_limits<int>::max() / net.encoder_dim)
     fail("model.json: audio block has invalid dimensions");
 
   // The decision heads are stored in the residual basis the engine's finalNorm uses.
@@ -1289,10 +1324,9 @@ JevDecider JevDecider::load(const std::string& model_dir, const LoadOptions& opt
   net.conv1b = f32("conv1.bias", {C});
   net.conv2w = f32("conv2.wt", {C * 3, E});
   net.conv2b = f32("conv2.bias", {E});
-  net.layers.resize(size_t(net.n_layers));
   for (int i = 0; i < net.n_layers; ++i) {
     const std::string p = "l" + std::to_string(i) + ".";
-    AudioNet::LayerW& L = net.layers[size_t(i)];
+    AudioNet::LayerW& L = net.layers.emplace_back();
     L.in_norm = f32(p + "in_norm", {E});
     L.post_norm = f32(p + "post_norm", {E});
     L.q_norm = f32(p + "q_norm", {D});

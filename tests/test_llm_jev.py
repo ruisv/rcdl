@@ -363,3 +363,153 @@ def test_bad_requests_are_refused(driver, fixture):
     ]
     got = ask(driver, d, [json.dumps(x, ensure_ascii=False) if not isinstance(x, str) else x for x in bad])
     assert [k for k, *_ in got] == ["ERR"] * len(bad), got
+
+
+def audio_reference(wav, tensors, window):
+    """Independent NumPy FFT and attention reference for the tiny one-layer audio fixture."""
+    with wave.open(str(wav), "rb") as f:
+        pcm = np.frombuffer(f.readframes(f.getnframes()), "<i2") / 32768.0
+    t = {k: np.asarray(v, dtype=np.float32).astype(np.float64) for k, v in tensors.items()}
+    sliding = np.lib.stride_tricks.sliding_window_view
+    windows = sliding(np.pad(pcm, 200, mode="reflect"), 400)[::160][:-1]
+    spec = np.fft.rfft(windows * np.hanning(401)[:-1])
+    logmel = np.log10(np.maximum(1e-10, np.square(np.abs(spec)) @ t["mel_filters"].T))
+    features = (np.maximum(logmel, logmel.max() - 8) + 4) / 4
+
+    def rms(x, name):
+        return x * t[name] / np.sqrt(np.mean(x ** 2, axis=-1, keepdims=True) + 1e-6)
+
+    def conv(x, name):
+        a = sliding(np.pad(x, ((1, 1), (0, 0))), 3, axis=0)[::2]
+        y = a.reshape(len(a), -1) @ t[name + ".wt"] + t[name + ".bias"]
+        return y * 0.5 * (1 + np.vectorize(math.erf)(y / math.sqrt(2)))
+
+    def encode(x):
+        x = conv(conv(x, "conv1"), "conv2")
+        n = len(x)
+        z = rms(x, "l0.in_norm")
+        # Each head has two components. Rotate the pair as a complex value.
+        def rotary(name):
+            p = rms((z @ t["l0." + name + ".wt"]).reshape(n, -1, 2), "l0." + name + "_norm")
+            r = (p[..., 0] + 1j * p[..., 1]) * np.exp(1j * np.arange(n)[:, None])
+            return np.stack((r.real, r.imag), axis=-1).transpose(1, 0, 2)
+        query, key = rotary("q"), rotary("k")
+        scores = (query @ key.transpose(0, 2, 1)) / math.sqrt(2)
+        block = np.arange(n) // 4
+        scores[:, block[None, :] > block[:, None]] = -np.inf
+        weights = np.exp(scores - scores.max(axis=-1, keepdims=True))
+        mix = (weights / weights.sum(axis=-1, keepdims=True)) @ (z @ t["l0.v.wt"])
+        x = x + mix.transpose(1, 0, 2).reshape(n, -1) @ t["l0.o.wt"]
+        z = rms(x, "l0.post_norm")
+        gate = z @ t["l0.gate.wt"]
+        x = x + (gate / (1 + np.exp(-gate)) * (z @ t["l0.up.wt"])) @ t["l0.down.wt"]
+        flat = np.pad(rms(x, "norm"), ((0, -n % 4), (0, 0))).reshape(-1, 32)
+        mid = np.maximum(0, flat @ t["adaptor.l1.wt"] + t["adaptor.l1.bias"])
+        return mid @ t["adaptor.l2.wt"] + t["adaptor.l2.bias"]
+    return np.vstack([encode(features[i:i + window]) for i in range(0, len(features), window)])
+
+
+@pytest.mark.parametrize("window", [6000, 12])
+def test_audio_embeddings_match_independent_reference(driver, fixture, tmp_path, window):
+    d, wav, tensors = fixture
+    shutil.copytree(d, tmp_path, dirs_exist_ok=True)
+    config = json.loads((d / "model.json").read_text())
+    config["audio"]["window_size"] = window
+    (tmp_path / "model.json").write_text(json.dumps(config))
+    req = json.dumps({"task": "noul", "question": "speech?", "audio": [wav.name, wav.name]})
+    r = subprocess.run([driver, tmp_path, d, "--dump-rows"], input=req + "\n", text=True,
+                       capture_output=True, check=True)
+    assert r.stdout.startswith("OK "), r.stdout
+    got = np.fromstring(r.stdout.split("\tDATA ")[1], sep=" ").reshape(-1, H)
+    wanted = audio_reference(wav, tensors, window)
+    np.testing.assert_allclose(got, np.vstack([wanted, wanted]), atol=0.0002, rtol=0.0001)
+
+
+def test_audio_bounds_before_inference(driver, fixture):
+    d, wav, _ = fixture
+    req = {"task": "choice", "question": "q", "audio": [str(wav)]}
+    bad = [{**req, "criteria": ["1", "2", "3", "4", "5"], "audio": ["missing.wav"]},
+           {**req, "criteria": ["1", "2"], "audio": [str(wav) + "\x00tail"]},
+           {"state": {"audio": [{"id": "audio_0", "role": "input"}]}, "assets": {"audio_0": "missing.wav"},
+            "questions": {"q": {"type": "score", "instructions": "q", "criteria": ["a", "b", "c", "d"]}}}]
+    got = ask(driver, d, [json.dumps(x) for x in bad])
+    assert all(x[0] == "ERR" for x in got)
+    assert "decision head" in got[0][1] and "decision head" in got[2][1]
+    assert "local file" in got[1][1]
+
+
+@pytest.mark.parametrize("field,value", [("format", "qwen-audio-jev-other"), ("layers", 100000000),
+                                          ("rms_norm_eps", 1e100), ("attention_heads", 0),
+                                          ("head_dim", 1000000000), ("adaptor_downsample_rate", 1000000000)])
+def test_invalid_config_does_not_allocate_large_audio_layers(driver, fixture, tmp_path, field, value):
+    d, _, _ = fixture
+    shutil.copytree(d, tmp_path, dirs_exist_ok=True)
+    cfg = json.loads((d / "model.json").read_text())
+    cfg["audio"][field] = value
+    (tmp_path / "model.json").write_text(json.dumps(cfg))
+    r = subprocess.run([driver, tmp_path], input="", text=True, capture_output=True, timeout=10)
+    assert r.returncode == 1 and "RCDL" in r.stderr
+
+
+@pytest.mark.parametrize("tensor", ["head.choice.bias", "head.noul.bias", "adaptor.l2.bias"])
+def test_invalid_numeric_results_do_not_escape_as_json(driver, fixture, tmp_path, tensor):
+    d, wav, tensors = fixture
+    shutil.copytree(d, tmp_path, dirs_exist_ok=True)
+    bad = tensors[tensor].copy()
+    bad[0] = np.nan
+    _write_safetensors(tmp_path / "audio.safetensors", {**tensors, tensor: bad})
+    req = {"task": "noul", "question": "q", "audio": str(wav)}
+    if "choice" in tensor:
+        req.update(task="choice", criteria=["a", "b"])
+    (kind, text, *_), = ask(driver, tmp_path, [json.dumps(req)])
+    assert kind == "ERR" and "non-finite" in text
+
+
+def test_ffmpeg_inputs_are_local_files_only(driver, fixture, tmp_path, monkeypatch):
+    import os
+    import sys
+
+    d, wav, _ = fixture
+    log = tmp_path / "args.jsonl"
+    executable = shutil.which("ffmpeg")
+    wrapper = tmp_path / "ffmpeg"
+    wrapper.write_text(
+        f"#!{sys.executable}\nimport json, os, sys\n"
+        f"with open({str(log)!r}, 'a') as f:\n    print(json.dumps(sys.argv[1:]), file=f)\n"
+        f"os.execv({executable!r}, sys.argv)\n")
+    wrapper.chmod(0o700)
+    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
+    test_pipeline_inline_base64_audio_and_two_attachments(driver, fixture)
+    arguments = [json.loads(s) for s in log.read_text().splitlines()]
+    assert len(arguments) == 2
+    for args in arguments:
+        before = args[:args.index("-i")]
+        assert before[before.index("-protocol_whitelist") + 1] == "file"
+        assert args[args.index("-i") + 1].startswith("file:")
+    local, direct = [a[a.index("-i") + 1][5:] for a in arguments]
+    assert not Path(local).exists() and Path(direct) == wav
+
+
+def test_excessive_recording_is_rejected_and_the_next_one_still_works(driver, fixture, tmp_path):
+    d, wav, _ = fixture
+    long_clip = tmp_path / "long.wav"
+    with wave.open(str(long_clip), "wb") as f:
+        f.setnchannels(1)
+        f.setsampwidth(1)
+        f.setframerate(16000)
+        f.writeframes(bytes([128]) * (16000 * 328))
+    msgs = [json.dumps({"task": "noul", "question": "q", "audio": str(p)}) for p in (long_clip, wav)]
+    failed, valid = ask(driver, d, msgs)
+    assert failed[0] == "ERR" and "context" in failed[1]
+    assert valid[0] == "OK" and valid[3] == 2
+
+
+def test_large_integer_score_values_are_preserved_in_the_response(driver, fixture):
+    d, wav, _ = fixture
+    levels = [-10**24, 10**24]
+    req = {"task": "score", "question": "q", "criteria": ["first", "second"],
+           "audio": str(wav), "score_values": levels}
+    (kind, text, *_), = ask(driver, d, [json.dumps(req)])
+    assert kind == "OK"
+    result = json.loads(text)["answers"]["q1"]
+    assert result["score_mapping"]["values"] == {"0": levels[0], "1": levels[1]}

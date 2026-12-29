@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <functional>
+#include <iomanip>
 #include <iostream>
 #include <memory>
 #include <string>
@@ -59,8 +60,10 @@ void Model::encode(const int32_t* ids, int n, const float* rows, int state, cons
                    const int32_t* want, int n_want, float* out) {
   encode(ids, n, rows, state, group, want, n_want, out, nullptr);
 }
-void Model::encode(const int32_t* ids, int n, const float* rows, int, const int32_t*, const int32_t* want,
+void Model::encode(const int32_t* ids, int n, const float* rows, int state, const int32_t*, const int32_t* want,
                    int n_want, float* out, const int32_t*) {
+  if (state != -1 || n < 1 || n_want != 1 || want[0] != n - 1 || ids[n - 1] != 258)
+    throw Error(-1, "expected the final decision marker with causal attention");
   g_ids.assign(ids, ids + n);
   int neg = 0;
   for (int i = 0; i < n; ++i)
@@ -69,7 +72,6 @@ void Model::encode(const int32_t* ids, int n, const float* rows, int, const int3
   if (rows && neg > 0) g_rows.assign(rows, rows + size_t(neg) * kHidden);
   for (int j = 0; j < n_want; ++j)
     for (int h = 0; h < kHidden; ++h) out[size_t(j) * kHidden + h] = 0.25f * float(h + 1);
-  (void)want;
 }
 void Model::reset() {}
 void Model::resetTiming() {}
@@ -84,6 +86,7 @@ int main(int argc, char** argv) {
   try {
     auto d = rcdl::llm::JevDecider::load(argv[1]);
     const std::string base = argc > 2 ? argv[2] : "";
+    const bool dump = argc > 3 && std::string(argv[3]) == "--dump-rows";
     for (std::string line; std::getline(std::cin, line);) {
       rcdl::llm::g_ids.clear();
       rcdl::llm::g_rows.clear();
@@ -91,7 +94,12 @@ int main(int argc, char** argv) {
         const std::string answer = d.decide(line, base);
         std::cout << "OK " << answer << "\tIDS";
         for (int32_t x : rcdl::llm::g_ids) std::cout << " " << x;
-        std::cout << "\tROWS " << (rcdl::llm::g_rows.size() / rcdl::llm::kHidden) << "\n";
+        std::cout << "\tROWS " << (rcdl::llm::g_rows.size() / rcdl::llm::kHidden);
+        if (dump) {
+          std::cout << "\tDATA" << std::setprecision(9);
+          for (float x : rcdl::llm::g_rows) std::cout << " " << x;
+        }
+        std::cout << "\n";
       } catch (const rcdl::Error& e) {
         std::string why = e.what();
         std::replace(why.begin(), why.end(), '\n', ' ');
