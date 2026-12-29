@@ -875,7 +875,7 @@ def sage_settings(src_dir, cfg):
     policy = cfg.get("sage_decision_attention")
     if not isinstance(policy, dict):
         raise ValueError("config.json: sage_decision_attention must be an object")
-    if policy.get("version") != 1:
+    if type(policy.get("version")) is not int or policy["version"] != 1:
         raise ValueError(f"config.json: sage_decision_attention version {policy.get('version')!r} is not handled")
     mode = policy.get("mode")
     if mode not in ("causal", "noncausal_full_attention"):
@@ -886,10 +886,12 @@ def sage_settings(src_dir, cfg):
     types = t.get("layer_types", [])
     full = sum(1 for x in types if x == "full_attention")
     linear = sum(1 for x in types if x == "linear_attention")
-    if "full_attention_layers" in policy and int(policy["full_attention_layers"]) != full:
+    if "full_attention_layers" in policy and (type(policy["full_attention_layers"]) is not int or
+            policy["full_attention_layers"] != full):
         raise ValueError(f"config.json: sage_decision_attention full_attention_layers is "
                          f"{policy['full_attention_layers']} but layer_types has {full} full_attention layers")
-    if "gated_delta_net_layers" in policy and int(policy["gated_delta_net_layers"]) != linear:
+    if "gated_delta_net_layers" in policy and (type(policy["gated_delta_net_layers"]) is not int or
+            policy["gated_delta_net_layers"] != linear):
         raise ValueError(f"config.json: sage_decision_attention gated_delta_net_layers is "
                          f"{policy['gated_delta_net_layers']} but layer_types has {linear} linear_attention layers")
     ipath = os.path.join(src_dir, "inference.py")
@@ -911,11 +913,13 @@ def sage_settings(src_dir, cfg):
     missing = [n for n in names if n not in vals]
     if missing:
         raise ValueError("inference.py: Sage-Decision constants missing: " + ", ".join(missing))
+    if type(vals["DEFAULT_TEMPERATURE"]) not in (int, float):
+        raise ValueError("inference.py: DEFAULT_TEMPERATURE must be a number")
     temperature = float(vals["DEFAULT_TEMPERATURE"])
     if not math.isfinite(temperature) or temperature <= 0:
         raise ValueError("inference.py: DEFAULT_TEMPERATURE must be finite and positive")
-    capacity = int(vals["CODEBOOK_CAPACITY"])
-    if capacity < 1:
+    capacity = vals["CODEBOOK_CAPACITY"]
+    if type(capacity) is not int or capacity < 1:
         raise ValueError("inference.py: CODEBOOK_CAPACITY must be positive")
     if not isinstance(vals["MODEL_NAME"], str) or not vals["MODEL_NAME"]:
         raise ValueError("inference.py: MODEL_NAME must be a nonempty string")
@@ -943,10 +947,16 @@ def jev_audio_tensors(src: SafeTensors, src_dir: str, cfg: dict, rot):
     missing = [k for k in need if k not in a]
     if missing:
         raise ValueError("Jev: audio_config is missing " + ", ".join(missing))
-    if int(a["adaptor_num_layers"]) != 0:
+    for key in need:
+        if key in ("rms_norm_eps", "rope_theta"):
+            if type(a[key]) not in (int, float) or not math.isfinite(a[key]) or a[key] <= 0:
+                raise ValueError(f"Jev-Tiny: {key} must be finite and positive")
+        elif type(a[key]) is not int or a[key] < (0 if key == "adaptor_num_layers" else 1):
+            raise ValueError(f"Jev-Tiny: invalid integer for {key}")
+    if a["attention_heads"] % a["kv_heads"] or a["head_dim"] % 2:
+        raise ValueError("Jev-Tiny: incompatible attention heads or rotary dimensions")
+    if a["adaptor_num_layers"] != 0:
         raise ValueError("Jev-Tiny: an audio adaptor with attention layers is not handled")
-    if int(a["adaptor_downsample_rate"]) < 1 or int(a["block_causal_size"]) < 1:
-        raise ValueError("Jev-Tiny: adaptor_downsample_rate and block_causal_size must be positive")
     E, C, M = int(a["encoder_dim"]), int(a["conv_dim"]), int(a["input_size"])
     nh, kvh, D = int(a["attention_heads"]), int(a["kv_heads"]), int(a["head_dim"])
     qd, kd, L, I = nh * D, kvh * D, int(a["num_blocks"]), int(a["intermediate_size"])
@@ -1031,9 +1041,14 @@ def convert_unlimited_svg(src_dir, dst_dir, precision, source, license_file):
             "moe_intermediate_size": 896, "n_routed_experts": 64, "num_experts_per_tok": 6,
             "n_shared_experts": 2, "first_k_dense_replace": 1}
     for k, v in want.items():
-        if int(lang.get(k, cfg.get(k, -1))) != v:
+        got = lang.get(k, cfg.get(k))
+        if type(got) is not int or got != v:
             raise ValueError(f"Unlimited-SVG: {k} is {lang.get(k, cfg.get(k))!r}, expected {v}")
-    if lang.get("use_mla", cfg.get("use_mla", True)):
+    for k, v in (("bos_token_id", 0), ("eos_token_id", 1), ("max_position_embeddings", 32768)):
+        got = lang.get(k, cfg.get(k, v))
+        if type(got) is not int or got != v:
+            raise ValueError(f"Unlimited-SVG: {k} is {got!r}, expected {v}")
+    if lang.get("use_mla", cfg.get("use_mla", True)) is not False:
         raise ValueError("Unlimited-SVG: multi-latent attention is not handled (MHA expected)")
     for k, default, want_v in (("moe_layer_freq", 1, 1), ("norm_topk_prob", False, False),
                                ("topk_method", "greedy", "greedy"), ("scoring_func", "softmax", "softmax"),
@@ -1051,24 +1066,30 @@ def convert_unlimited_svg(src_dir, dst_dir, precision, source, license_file):
     widths = vc.get("width") or {}
     sam_cfg = widths.get("sam_vit_b") or {}
     clip_cfg = widths.get("clip-l-14-224") or {}
-    if (int(vc.get("image_size", 0)) != 1024 or int(sam_cfg.get("layers", 0)) != 12 or
-            int(sam_cfg.get("width", 0)) != 768 or int(sam_cfg.get("heads", 0)) != 12 or
+    if (vc.get("image_size", 0) != 1024 or sam_cfg.get("layers", 0) != 12 or
+            sam_cfg.get("width", 0) != 768 or sam_cfg.get("heads", 0) != 12 or
             list(sam_cfg.get("global_attn_indexes") or []) != [2, 5, 8, 11] or
-            int(clip_cfg.get("layers", 0)) != 24 or int(clip_cfg.get("width", 0)) != 1024 or
-            int(clip_cfg.get("heads", 0)) != 16):
+            clip_cfg.get("layers", 0) != 24 or clip_cfg.get("width", 0) != 1024 or
+            clip_cfg.get("heads", 0) != 16):
         raise ValueError("Unlimited-SVG: unexpected vision_config (SAM ViT-B + CLIP ViT-L/14 expected)")
     proj = cfg.get("projector_config") or {}
-    if (proj.get("projector_type") != "linear" or int(proj.get("input_dim", 0)) != 2048 or
-            int(proj.get("n_embed", 0)) != 1280):
+    if (proj.get("projector_type") != "linear" or proj.get("input_dim", 0) != 2048 or
+            proj.get("n_embed", 0) != 1280):
         raise ValueError("Unlimited-SVG: unexpected projector_config (linear 2048 -> 1280 expected)")
 
+    license_path = license_file or os.path.join(src_dir, "LICENSE")
+    for path in (license_path, os.path.join(src_dir, "tokenizer.json"), os.path.join(src_dir, "tokenizer_config.json")):
+        if not os.path.isfile(path):
+            raise ValueError(f"Unlimited-SVG: missing file {path}")
+    tok = json.load(open(os.path.join(src_dir, "tokenizer.json"), encoding="utf-8"))
+    tcfg = json.load(open(os.path.join(src_dir, "tokenizer_config.json"), encoding="utf-8"))
+    special = {a["content"]: a["id"] for a in tok.get("added_tokens", [])}
+    if special.get("<image>") != 128815:
+        raise ValueError("Unlimited-SVG: tokenizer has no <image> token 128815")
     files = sorted(f for f in os.listdir(src_dir) if f.endswith(".safetensors"))
     if not files:
         raise ValueError(f"no .safetensors in {src_dir}")
     src = SafeTensors([os.path.join(src_dir, f) for f in files])
-    for f in ("tokenizer.json", "tokenizer_config.json", "LICENSE"):
-        if not os.path.exists(os.path.join(src_dir, f)):
-            raise ValueError(f"Unlimited-SVG: {f} missing in {src_dir}")
 
     def req(key, shape=None):
         if key not in src.index:
@@ -1157,12 +1178,8 @@ def convert_unlimited_svg(src_dir, dst_dir, precision, source, license_file):
     del vision
     copied = ["tokenizer.json", "tokenizer_config.json", "LICENSE"]
     for f in copied:
-        shutil.copyfile(os.path.join(src_dir, f), os.path.join(dst_dir, f))
-    tok = json.load(open(os.path.join(src_dir, "tokenizer.json"), encoding="utf-8"))
-    tcfg = json.load(open(os.path.join(src_dir, "tokenizer_config.json"), encoding="utf-8"))
-    special = {a["content"]: a["id"] for a in tok.get("added_tokens", [])}
-    if special.get("<image>") != 128815:
-        raise ValueError("Unlimited-SVG: tokenizer has no <image> token 128815")
+        path = license_path if f == "LICENSE" else os.path.join(src_dir, f)
+        shutil.copyfile(path, os.path.join(dst_dir, f))
     src_name = source or "baidu/Unlimited-SVG"
     manifest = {
         "format": "rcdl-llm",
@@ -1274,7 +1291,10 @@ def convert(src_dir, dst_dir, precision="fp16", rotate=True, seed=0, w4="", sour
             raise ValueError("LlamaForCausalLM: only MiniCPM5 is handled, and this tokenizer is not MiniCPM5's")
     # New families: the license, and the publisher's notices and chat template, travel with the weights
     decides = os.path.exists(os.path.join(src_dir, "decision_config.json"))
-    sage = isinstance(cfg.get("sage_decision_attention"), dict)
+    sage = "sage_decision_attention" in cfg
+    if sage and (decides or jev or arch not in ("Qwen3_5ForConditionalGeneration", "Qwen3_5ForCausalLM")):
+        raise ValueError("Sage-Decision: conflicting decision metadata or unsupported architecture")
+    scfg = sage_settings(src_dir, cfg) if sage else None
     licensed = llama or nanbeige or spark or decides or sage or jev
     if license_file and not licensed:
         raise ValueError(f"--license: not used for {arch} (its folder carries the checkpoint's own LICENSE, or none)")
@@ -1292,9 +1312,6 @@ def convert(src_dir, dst_dir, precision="fp16", rotate=True, seed=0, w4="", sour
         tensors, config, stats = qwen35(src, cfg, precision, rotate, seed, w4, tied_override=True)
     else:
         tensors, config, stats = qwen35(src, cfg, precision, rotate, seed, w4)
-    os.makedirs(dst_dir, exist_ok=True)
-    wpath = os.path.join(dst_dir, "weights.safetensors")
-    write_safetensors(wpath, tensors, {"format": "rcdl-llm", "version": FORMAT_VERSION})
     audio_present = False
     if jev:
         rot = None
@@ -1304,6 +1321,10 @@ def convert(src_dir, dst_dir, precision="fp16", rotate=True, seed=0, w4="", sour
             rot = Rotation(config["hidden"], g["v_heads"] * g["v_dim"], at["heads"] * at["head_dim"],
                            config["intermediate"], seed)
         audio_tensors = jev_audio_tensors(src, src_dir, cfg, rot)
+    os.makedirs(dst_dir, exist_ok=True)
+    wpath = os.path.join(dst_dir, "weights.safetensors")
+    write_safetensors(wpath, tensors, {"format": "rcdl-llm", "version": FORMAT_VERSION})
+    if jev:
         write_safetensors(os.path.join(dst_dir, "audio.safetensors"), audio_tensors,
                           {"format": "rcdl-llm-audio", "version": 1})
         audio_present = True
@@ -1320,7 +1341,7 @@ def convert(src_dir, dst_dir, precision="fp16", rotate=True, seed=0, w4="", sour
     if licensed:
         shutil.copyfile(license_file, os.path.join(dst_dir, "LICENSE"))
         copied.append("LICENSE")
-        for f in ("NOTICE", "chat_template.jinja"):
+        for f in ("NOTICE", "chat_template.jinja") + (("LICENSE-QWEN",) if sage else ()):
             if os.path.exists(os.path.join(src_dir, f)):
                 shutil.copyfile(os.path.join(src_dir, f), os.path.join(dst_dir, f))
                 copied.append(f)
@@ -1374,7 +1395,6 @@ def convert(src_dir, dst_dir, precision="fp16", rotate=True, seed=0, w4="", sour
     if sage:
         # Sage-Decision-1.5: the fields are scored in one prompt whose assistant turn holds a
         # <decision> marker per field; the answer symbol's logit is read before each marker.
-        scfg = sage_settings(src_dir, cfg)
         if scfg["marker_token"] not in special:
             raise ValueError(f"tokenizer.json has no added token {scfg['marker_token']!r} "
                              "(Sage-Decision's decision marker)")

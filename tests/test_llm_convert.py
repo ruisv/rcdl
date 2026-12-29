@@ -993,3 +993,84 @@ def test_jev_refuses_the_base_variant_an_adaptor_with_layers_and_missing_mel_fil
     (src / "mel_filters.npz").unlink()
     with pytest.raises(ValueError, match="mel_filters.npz"):
         cv.convert(str(src), str(dst), "w8")
+
+
+def _tiny_sage(src):
+    _tiny_checkpoint(src)
+    cfg = json.loads((src / "config.json").read_text())
+    cfg["sage_decision_attention"] = {"version": 1, "mode": "noncausal_full_attention",
+                                      "full_attention_layers": 1, "gated_delta_net_layers": 3}
+    (src / "config.json").write_text(json.dumps(cfg))
+    (src / "LICENSE").write_text("decision license")
+    (src / "LICENSE-QWEN").write_text("backbone license")
+    (src / "inference.py").write_text(
+        'MODEL_NAME = "tiny"\nDEFAULT_TEMPERATURE = 1.5\nCODEBOOK_CAPACITY = 12\n'
+        'SYSTEM_PROMPT = "score"\nDECISION_TOKEN = "<decision>"\nOPTION_TOKEN = "<option>"\n'
+        'raise AssertionError("checkpoint code must never run")\n')
+    tok = json.loads((src / "tokenizer.json").read_text())
+    tok["added_tokens"].extend([{"id": 92, "content": "<decision>"}, {"id": 93, "content": "<option>"}])
+    (src / "tokenizer.json").write_text(json.dumps(tok))
+    return cfg
+
+
+def test_sage_preserves_both_licenses_and_reads_only_literal_settings(tmp_path):
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    src.mkdir()
+    _tiny_sage(src)
+    m = cv.convert(str(src), str(dst), "w8")
+    assert m["decision"] == {"format": "sage-decision-1.5", "model": "tiny", "version": 1,
+                              "prompt_attention": "noncausal_full_attention", "temperature": 1.5,
+                              "codebook_capacity": 12, "system_prompt": "score", "marker_token": "<decision>",
+                              "marker_token_id": 92, "option_token": "<option>"}
+    for name in ("LICENSE", "LICENSE-QWEN"):
+        assert (dst / name).read_bytes() == (src / name).read_bytes()
+        assert m["files"][name] == cv.sha256(str(src / name))
+
+
+@pytest.mark.parametrize("bad", [None, {"version": True}, {"full_attention_layers": 1.5}])
+def test_bad_sage_policy_does_not_replace_existing_weights(tmp_path, bad):
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    src.mkdir()
+    dst.mkdir()
+    out = dst / "weights.safetensors"
+    out.write_bytes(b"original")
+    cfg = _tiny_sage(src)
+    cfg["sage_decision_attention"] = None if bad is None else {**cfg["sage_decision_attention"], **bad}
+    (src / "config.json").write_text(json.dumps(cfg))
+    with pytest.raises(ValueError, match="sage_decision_attention"):
+        cv.convert(str(src), str(dst), "w8")
+    assert out.read_bytes() == b"original"
+
+
+def test_jev_rejects_fractional_dimensions_before_writing(tmp_path):
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    src.mkdir()
+    _tiny_jev(src)
+    cfg = json.loads((src / "config.json").read_text())
+    cfg["audio_config"]["attention_heads"] = 2.5
+    (src / "config.json").write_text(json.dumps(cfg))
+    with pytest.raises(ValueError, match="attention_heads"):
+        cv.convert(str(src), str(dst), "w8")
+    assert not (dst / "weights.safetensors").exists()
+
+
+def test_svg_rejects_incompatible_config_and_tokenizer_before_reading_weights(tmp_path):
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    src.mkdir()
+    cfg = dict(architectures=["UnlimitedSVGForCausalLM"], hidden_size=1280, num_hidden_layers=12,
+               num_attention_heads=10, num_key_value_heads=10, vocab_size=129280, intermediate_size=6848,
+               moe_intermediate_size=896, n_routed_experts=64, num_experts_per_tok=6, n_shared_experts=2,
+               first_k_dense_replace=1, use_mla=False,
+               vision_config={"image_size": 1024, "width": {
+                   "sam_vit_b": dict(layers=12, width=768, heads=12, global_attn_indexes=[2, 5, 8, 11]),
+                   "clip-l-14-224": dict(layers=24, width=1024, heads=16)}},
+               projector_config=dict(projector_type="linear", input_dim=2048, n_embed=1280))
+    (src / "tokenizer.json").write_text("{}")
+    (src / "tokenizer_config.json").write_text("{}")
+    (src / "LICENSE").write_text("model license")
+    for changes, message in (({"hidden_size": 1280.5}, "hidden_size"), ({"eos_token_id": 9}, "eos_token_id"),
+                             ({}, "<image>")):
+        (src / "config.json").write_text(json.dumps({**cfg, **changes}))
+        with pytest.raises(ValueError, match=message):
+            cv.convert(str(src), str(dst), "w8")
+    assert not dst.exists()
