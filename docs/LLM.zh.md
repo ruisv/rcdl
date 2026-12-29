@@ -680,7 +680,7 @@ Sage-Decision-1.5 目录，`decide(request_json)` 回答一个请求（`state`�
 state `-2`；Gated DeltaNet 层保持因果），每个字段的概率是各字段标记前一位的隐藏状态在各候选符号 logits 上的
 softmax。`convert.py` 读取 checkpoint 的 `config.json`（`sage_decision_attention`）和 `inference.py`（模型名、
 拟合温度、提示词、标记），并记录在 `model.json` 的 `decision` 块里。目录也可以附带视觉编码器（Qwen3.5 的
-ViT，用 `python -m rcdl.llm.vision attach` 挂接）。转换目录沿用 checkpoint 的 Apache-2.0 `LICENSE`。
+ViT，用 `python -m rcdl.llm.vision attach` 挂接）。转换目录保留原模型的 Apache-2.0 `LICENSE`，若有 `LICENSE-QWEN` 也会一并复制。
 
 **Qwen-Audio-3.1-Jev-Tiny 模型**（`include/rcdl/llm/jev.h`）：`rcdl::llm::JevDecider::load(dir, options)` 加载转换好的
 Qwen-Audio-Jev-Tiny 目录，`decide(request_json)` 回答一个音频决策请求：可以是 SDK 的简单请求（`task`、`question`、
@@ -692,7 +692,7 @@ Transformers 决策 pipeline 的请求（`state`、`assets`、`questions`）。W
 的 sigmoid，与 `protocol.py` 一致。音频文件用 FFmpeg 解码（请求文件里的相对路径相对于请求文件目录解析）；pipeline
 请求还接受内联 base64 音频。暂不支持流式（`streaming: true`）。`convert.py` 把音频编码器、适配器、决策头（w8
 时转到旋转后的残差基）与 mel 滤波器写入 `audio.safetensors`，配置写入 `model.json` 的 `audio` 块；转换目录沿用
-checkpoint 的 CC BY-NC-SA 4.0 `LICENSE`。`rcdl-cli --decide` 会为这类目录选用 `JevDecider`，Sage-Decision-1.5
+checkpoint 的 [CC BY-NC-SA 4.0 许可证](https://huggingface.co/FunAudioLLM/Qwen-Audio-3.1-Jev-Tiny/blob/7337ca43a6a2337867b87cf7c4c772e35d00a4bc/LICENSE)。`rcdl-cli --decide` 会为这类目录选用 `JevDecider`，Sage-Decision-1.5
 目录用 `SageDecider`，StartLux 目录用 `StartLuxDecider`。
 
 ```bash
@@ -761,11 +761,12 @@ dense MLP 隐层 6848，其余 11 层为 64 路由专家 top-6 隐层 896 + 2 �
 读入图像行，并贪心解码到 eos id 1。文本线性层权重按输出通道 int8 量化：prefill 有 NPU fp16 图时用 NPU 图（否则用反量化
 float32 权重的 `sgemm`），decode 用 int8 点积 GEMV（每 token int8 激活）；embedding 与 MoE router gate 保持 bfloat16。
 `convert.py` 写出 `text.safetensors`（int8/float32/BF16）、`vision.safetensors`（BF16）以及 `model.json` 的
-`unlimited_svg` 块，并复制 tokenizer（方言 `deepseek`；`tokenizer.cc` 支持 DeepSeek 的 Split 正则）和 Apache-2.0
-`LICENSE`。prompt 中 `<image>` 之后的文本原样分词，`-p "SVG:"` 与 `-p "<image> SVG:"` 都对应模型的 ` SVG:`。
-`rcdl-cli` 对该模型默认最多生成 4096 token（受 `--ctx-size` 限制，可用 `-n` 覆盖）。
+`unlimited_svg` 块，并复制 tokenizer（方言 `deepseek`；`tokenizer.cc` 支持 DeepSeek 的 Split 正则）和
+[MIT 许可证](https://huggingface.co/baidu/Unlimited-SVG/blob/63a509cb38ff64917dbc76662bf2fdf4856e47b2/LICENSE)。prompt 中 `<image>` 之后的文本原样分词，`-p "SVG:"` 与 `-p "<image> SVG:"` 都对应模型的 ` SVG:`。
+`rcdl-cli` 默认预留 4096 个输出 token。提示与输出合计不能超过 `--ctx-size`（最大 32768）。可以用 `-n` 指定较小的值，或用 `-n -1` 生成到结束标记或上下文上限。
 
-在 RK3588（4 A76 + 4 A55、4 线程）上，全部 NPU 路径的加载约 4.2 s（视觉约 3.5 s 打开 49 个图，文本约 0.7 s 在地址空间 1
+以下数据来自[贡献者](https://github.com/ruisv/rcdl/pull/17)在 RK3588 上使用 4 线程和 1024×1024 输入的测量。
+启用两组 NPU 图后的加载约 4.2 s（视觉约 3.5 s 打开 49 个图，文本约 0.7 s 在地址空间 1
 打开 36 个图），视觉约 6.7 s（NPU SAM pre/post 1.2 s、NPU CLIP 0.27 s、CPU SAM 注意力 5.0 s、neck 0.12 s），prefill
 约 4.2 s（CPU prefill 时约 5.2 s），decode 约 40-44 ms/token。`shapes.ppm` 示例（276 token prompt，生成 200 token）CLI
 总耗时约 25.1 s（生成阶段约 18.9 s）；1024x1024 房子/太阳/文字场景（生成 342 token）总耗时约 32.0 s（生成约 25.8 s）。

@@ -788,7 +788,7 @@ DeltaNet layers stay causal) and each field's distribution is the softmax over i
 position before its marker. `convert.py` reads the checkpoint's `config.json` (`sage_decision_attention`) and
 `inference.py` (model name, fitted temperature, prompt, marker), and records them in `model.json`'s `decision` block.
 A folder may carry a vision encoder (Qwen3.5's ViT, attached with `python -m rcdl.llm.vision attach`). The converted
-folders follow the checkpoint's Apache-2.0 `LICENSE`.
+folders keep the checkpoint's Apache-2.0 `LICENSE` and `LICENSE-QWEN` when present.
 
 **Qwen-Audio-3.1-Jev-Tiny models** (`include/rcdl/llm/jev.h`): `rcdl::llm::JevDecider::load(dir, options)` loads a
 converted Qwen-Audio-Jev-Tiny folder and its `decide(request_json)` answers one audio decision request: either the
@@ -803,7 +803,7 @@ decoded with FFmpeg (relative paths in a request file resolve against its direct
 accepted in pipeline requests. Streaming (`streaming: true`) is not supported. `convert.py` writes the audio encoder,
 adaptor, decision heads (turned into the rotated residual basis for w8) and mel filters to `audio.safetensors`, and
 records the configuration in `model.json`'s `audio` block; the converted folder follows the checkpoint's
-CC BY-NC-SA 4.0 `LICENSE`. `rcdl-cli --decide` chooses `JevDecider` for these folders, `SageDecider` for
+[CC BY-NC-SA 4.0 license](https://huggingface.co/FunAudioLLM/Qwen-Audio-3.1-Jev-Tiny/blob/7337ca43a6a2337867b87cf7c4c772e35d00a4bc/LICENSE). `rcdl-cli --decide` chooses `JevDecider` for these folders, `SageDecider` for
 Sage-Decision-1.5 ones and `StartLuxDecider` for StartLux ones.
 
 ```bash
@@ -879,11 +879,12 @@ weights are int8 per output channel: prefill uses the NPU fp16 graphs when avail
 weights), decode uses int8 dot-product GEMV with per-token int8 activations; the embedding and MoE router gates stay
 bfloat16. `convert.py` writes `text.safetensors` (int8/float32/BF16), `vision.safetensors` (BF16) and `model.json`'s
 `unlimited_svg` block, and copies the tokenizer (dialect `deepseek`; `tokenizer.cc` handles DeepSeek's Split regex) and the
-Apache-2.0 `LICENSE`. Text after `<image>` in the prompt is tokenized as-is; `-p "SVG:"` and `-p "<image> SVG:"` both
-produce the model's ` SVG:` prompt. `rcdl-cli` defaults to 4096 generated tokens for this architecture (bounded by
-`--ctx-size`; pass `-n` to override).
+[MIT license](https://huggingface.co/baidu/Unlimited-SVG/blob/63a509cb38ff64917dbc76662bf2fdf4856e47b2/LICENSE). Text after `<image>` in the prompt is tokenized as-is; `-p "SVG:"` and `-p "<image> SVG:"` both
+produce the model's ` SVG:` prompt. `rcdl-cli` requests 4096 generated tokens by default. The prompt and output must fit in
+`--ctx-size` (at most 32768). Set `-n` to a smaller count or use `-n -1` to generate until EOS or the context limit.
 
-With native 1024x1024 input on an RK3588 (4 A76 + 4 A55, 4 threads), the combined NPU runtime takes ~4.2 s to load
+The [contributor](https://github.com/ruisv/rcdl/pull/17) measured the following on an RK3588 with native 1024x1024 input and four threads.
+With these settings, the combined NPU runtime takes ~4.2 s to load
 (vision ~3.5 s opening 49 graphs, text ~0.7 s opening 36 graphs in address space 1), ~6.7 s for vision (NPU SAM pre/post
 1.2 s, NPU CLIP 0.27 s, CPU SAM attention 5.0 s, neck 0.12 s), ~4.2 s prefill (down from ~5.2 s with CPU prefill), and
 ~40-44 ms/token decode. On the `shapes.ppm` example (276-token prompt, 200 generated tokens) the CLI takes ~25.1 s total
