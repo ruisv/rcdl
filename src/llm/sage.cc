@@ -184,7 +184,8 @@ struct Option {
 };
 
 bool is_finite_number(const std::string& s) {
-  if (s.empty()) return false;
+  // strtod also accepts C hexadecimal floats. They are not decimal score labels.
+  if (s.empty() || s.find_first_of("xX") != std::string::npos) return false;
   char* end = nullptr;
   errno = 0;
   const double v = std::strtod(s.c_str(), &end);
@@ -203,22 +204,20 @@ bool python_truthy(const Value& v) {
   return false;
 }
 
-std::vector<double> scale_probabilities(const std::vector<double>& p, double temperature) {
-  if (temperature == 1.0) return p;
-  std::vector<double> logs(p.size());
-  double mx = -std::numeric_limits<double>::infinity();
-  for (size_t i = 0; i < p.size(); ++i) {
-    logs[i] = p[i] > 0 ? std::log(p[i]) : -std::numeric_limits<double>::infinity();
-    mx = std::max(mx, logs[i]);
+// softmax(log(softmax(x)) / temperature) is softmax(x / temperature).
+// Scale the logits directly: a small probability lost to float underflow in
+// the first softmax might be significant after temperature scaling.
+std::vector<double> calibrated(const std::vector<float>& logits, double temperature) {
+  const double mx = *std::max_element(logits.begin(), logits.end());
+  std::vector<double> p(logits.size());
+  double sum = 0.0;
+  for (size_t i = 0; i < logits.size(); ++i) {
+    if (!std::isfinite(logits[i])) fail("the model gave a logit that is no number");
+    p[i] = std::exp((double(logits[i]) - mx) / temperature);
+    sum += p[i];
   }
-  std::vector<double> w(p.size());
-  double sum = 0;
-  for (size_t i = 0; i < p.size(); ++i) {
-    w[i] = std::isinf(logs[i]) && logs[i] < 0 ? 0.0 : std::exp((logs[i] - mx) / temperature);
-    sum += w[i];
-  }
-  for (double& x : w) x = sum > 0 ? x / sum : 0.0;
-  return w;
+  for (double& x : p) x /= sum;
+  return p;
 }
 
 size_t argmax_label(const std::vector<Option>& options, const std::vector<double>& p) {
@@ -446,14 +445,17 @@ struct SageDecider::Impl {
     const Value* imgs = req.find("images");
     const std::vector<Value> image_values =
         imgs && imgs->type == Value::kArray ? imgs->arr : std::vector<Value>{};
-    std::vector<PreparedImage> images;
-    if (!image_values.empty()) images = prepare_images(image_values);
-
     std::vector<std::vector<Option>> all_options;
     std::vector<std::string> fields;
     const std::string prompt = prompt_text(req, image_values.size(), &all_options, &fields);
 
     const std::vector<int> raw = tok_.encode(prompt);
+    if (raw.size() > size_t(model_.info().max_context))
+      fail("Example has " + std::to_string(raw.size()) + " tokens, above max_length " +
+           std::to_string(model_.info().max_context) + "; truncation is forbidden");
+    std::vector<PreparedImage> images;
+    if (!image_values.empty()) images = prepare_images(image_values);
+
     std::vector<int32_t> ids;
     std::vector<float> rows;
     std::vector<int32_t> pos3;
@@ -513,20 +515,7 @@ struct SageDecider::Impl {
       const size_t k = all_options[j].size();
       std::vector<float> logits(k);
       model_.tokenLogits(&hidden[j * size_t(H)], 1, symbol_ids_.data(), int(k), logits.data());
-      float mx = logits[0];
-      for (size_t i = 0; i < k; ++i) {
-        if (!std::isfinite(logits[i])) fail("the model gave a logit that is no number");
-        mx = std::max(mx, logits[i]);
-      }
-      std::vector<float> e(k);
-      float sum = 0;
-      for (size_t i = 0; i < k; ++i) {
-        e[i] = std::exp(logits[i] - mx);
-        sum += e[i];
-      }
-      std::vector<double> p(k);
-      for (size_t i = 0; i < k; ++i) p[i] = double(e[i]) / double(sum);
-      scaled[j] = scale_probabilities(p, temperature_);
+      scaled[j] = calibrated(logits, temperature_);
     }
     const auto t1 = std::chrono::steady_clock::now();
     const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -553,6 +542,7 @@ struct SageDecider::Impl {
       } else if (kind == "score") {
         double score = 0;
         for (size_t i = 0; i < opts.size(); ++i) score += std::strtod(opts[i].value.c_str(), nullptr) * probs[i];
+        if (!std::isfinite(score)) fail("weighted score is not finite");
         ans.obj.emplace_back("score", jnum(score));
         Value legend = jobj();
         for (const auto& o : opts) legend.obj.emplace_back(o.value, jstr(o.description));
@@ -597,7 +587,7 @@ bool isSageDecisionModel(const std::string& model_dir) {
     const Value* dec = m.find("decision");
     if (!dec || dec->type != Value::kObject) return false;
     const Value* fmt = dec->find("format");
-    return fmt && fmt->type == Value::kString && fmt->str.rfind("sage-decision", 0) == 0;
+    return fmt && fmt->type == Value::kString && fmt->str == "sage-decision-1.5";
   } catch (...) {
     return false;
   }
@@ -609,7 +599,7 @@ SageDecider SageDecider::load(const std::string& model_dir, const LoadOptions& o
   if (!dec || dec->type != Value::kObject)
     fail(model_dir + ": model.json has no \"decision\" block (not a converted Sage-Decision model)");
   const Value* fmt = dec->find("format");
-  if (!fmt || fmt->type != Value::kString || fmt->str.rfind("sage-decision", 0) != 0)
+  if (!fmt || fmt->type != Value::kString || fmt->str != "sage-decision-1.5")
     fail(model_dir + ": model.json's decision block is not Sage-Decision-1.5");
   auto model = std::make_unique<Model>(Model::load(model_dir, options));
   Tokenizer tok = Tokenizer::loadModel(model_dir);
@@ -661,7 +651,10 @@ SageDecider SageDecider::load(const std::string& model_dir, const LoadOptions& o
     impl->vision_.emplace(VisionEncoder::load(model_dir, options.npu_core));
 
   impl->marker_id_ = impl->tok_.tokenToId(impl->marker_token);
-  if (impl->marker_id_ < 0) fail("tokenizer: the decision marker " + impl->marker_token + " is not a token");
+  if (impl->marker_id_ < 0 || impl->marker_id_ >= impl->model_.info().vocab)
+    fail("tokenizer: the decision marker " + impl->marker_token + " is not in the model vocabulary");
+  if (const Value* id = dec->find("marker_token_id"); id && id->integer() != impl->marker_id_)
+    fail("model.json: decision.marker_token_id disagrees with the tokenizer");
 
   // Answer codebook: the 62 ASCII symbols, then single-token CJK characters until capacity.
   std::unordered_set<int32_t> seen;
@@ -669,6 +662,7 @@ SageDecider SageDecider::load(const std::string& model_dir, const LoadOptions& o
     const std::vector<int> one = impl->tok_.encode(s);
     if (one.size() != 1) fail("tokenizer: the answer symbol \"" + s + "\" is not a single token");
     const int32_t id = one[0];
+    if (id < 0 || id >= impl->model_.info().vocab) fail("tokenizer: answer symbol outside the model vocabulary");
     if (!seen.insert(id).second) fail("tokenizer: answer symbols share token id " + std::to_string(id));
     impl->symbols_.push_back(s);
     impl->symbol_ids_.push_back(id);

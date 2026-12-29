@@ -218,3 +218,27 @@ def test_requests_that_are_refused(driver, folder):
            + ",".join(f'"k{i}":"v{i}"' for i in range(len(SYMBOLS) + 1)) + "}}}}"]
     got = ask(driver, folder, bad)
     assert all(kind == "ERR" for kind, *_rest in got), got
+
+
+def test_temperature_is_applied_before_probabilities_can_underflow(driver, folder, tmp_path):
+    for name in ("tokenizer.json", "model.json"):
+        (tmp_path / name).write_bytes((folder / name).read_bytes())
+    config = json.loads((folder / "model.json").read_text())
+    config["decision"]["temperature"] = 120.0
+    (tmp_path / "model.json").write_text(json.dumps(config))
+    question = {"state": "x", "questions": {"q": {"type": "noul"}}}
+    r = subprocess.run([driver, tmp_path, "--wide"], input=json.dumps(question) + "\n",
+                       text=True, capture_output=True, check=True)
+    a = json.loads(r.stdout.split("\t")[0][3:])["answers"]["q"]
+    assert a["noul"] == pytest.approx(1 / (1 + math.exp(-1)), abs=1e-8)
+    assert a["probabilities"]["no"] == pytest.approx(1 / (1 + math.exp(1)), abs=1e-8)
+
+
+@pytest.mark.parametrize("change", [{"marker_token_id": 42}, {"temperature": 0}, {"format": "sage-decision-unknown"}])
+def test_wrong_decision_metadata(driver, folder, tmp_path, change):
+    config = json.loads((folder / "model.json").read_text())
+    config["decision"].update(change)
+    (tmp_path / "model.json").write_text(json.dumps(config))
+    (tmp_path / "tokenizer.json").write_bytes((folder / "tokenizer.json").read_bytes())
+    r = subprocess.run([driver, tmp_path], input="", text=True, capture_output=True)
+    assert r.returncode == 1 and "RCDL sage" in r.stderr

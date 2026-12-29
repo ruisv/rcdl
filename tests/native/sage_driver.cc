@@ -16,6 +16,7 @@
 namespace rcdl::llm {
 
 static std::vector<int32_t> g_ids;
+static bool g_wide = false;
 static std::vector<int32_t> g_want;
 static constexpr int kHidden = 4;
 
@@ -34,8 +35,9 @@ Model Model::load(const std::string&, const LoadOptions&) {
   return Model(std::move(p));
 }
 const ModelInfo& Model::info() const { return p_->info; }
-void Model::encode(const int32_t* ids, int n, const float*, int, const int32_t*, const int32_t* want, int n_want,
+void Model::encode(const int32_t* ids, int n, const float*, int state, const int32_t*, const int32_t* want, int n_want,
                    float* out, const int32_t*) {
+  if (state != -2) throw Error(-1, "expected noncausal full attention");
   g_ids.assign(ids, ids + n);
   g_want.assign(want, want + n_want);
   for (int j = 0; j < n_want; ++j)
@@ -43,7 +45,7 @@ void Model::encode(const int32_t* ids, int n, const float*, int, const int32_t*,
 }
 void Model::tokenLogits(const float* hidden, int n, const int32_t*, int n_tokens, float* out) const {
   for (int r = 0; r < n; ++r)
-    for (int i = 0; i < n_tokens; ++i) out[r * n_tokens + i] = hidden[r * kHidden] * 0.5f + float(i) * 0.25f;
+    for (int i = 0; i < n_tokens; ++i) out[r * n_tokens + i] = hidden[r * kHidden] * 0.5f + float(i) * (g_wide ? 120.0f : 0.25f);
 }
 void Model::reset() {}
 void Model::resetTiming() {}
@@ -68,7 +70,8 @@ std::vector<int32_t> VisionEncoder::positions(int, int, int) const { none(); }
 }  // namespace rcdl::llm
 
 int main(int argc, char** argv) {
-  if (argc != 2) return 2;
+  if (argc == 3 && std::string(argv[2]) == "--wide") rcdl::llm::g_wide = true;
+  else if (argc != 2) return 2;
   try {
     auto d = rcdl::llm::SageDecider::load(argv[1]);
     for (std::string line; std::getline(std::cin, line);) {
