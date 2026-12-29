@@ -111,7 +111,7 @@ void print_help() {
       "\n"
       "  rcdl-cli -m qwen3.5-0.8b-w8 -p \"Why is the sky blue?\"    one question\n"
       "  rcdl-cli -m qwen3.5-0.8b-w8                               a conversation\n"
-      "  rcdl-cli -m rcdl-unlimited-svg-w8 --image pic.png -p \"SVG:\"   image to SVG (CPU)\n"
+      "  rcdl-cli -m rcdl-unlimited-svg-w8 --image pic.png -p \"SVG:\"   image to SVG\n"
       "\n"
       "Prompt and mode:\n"
       "  -m, --model DIR        converted model directory (required)\n"
@@ -540,7 +540,7 @@ int main(int argc, char** argv) {
       if (!o.decide.empty()) throw std::runtime_error("Unlimited-SVG does not take --decide");
       if (o.show_prompt || o.tokenize)
         throw std::runtime_error("Unlimited-SVG does not support --show-prompt / --tokenize");
-      if (o.has_prompt == false)
+      if (!o.has_prompt)
         throw std::runtime_error("Unlimited-SVG needs -p/--prompt TEXT (for example -p \"SVG:\") and one --image PATH");
       if (o.images.size() != 1)
         throw std::runtime_error("Unlimited-SVG needs exactly one --image PATH");
@@ -551,15 +551,13 @@ int main(int argc, char** argv) {
         std::fwrite(piece.data(), 1, piece.size(), stdout);
         std::fflush(stdout);
       });
-      const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
       if (out.empty() || out.back() != '\n') std::fputc('\n', stdout);
       std::fflush(stdout);
-      std::string accel;
-      if (gen.usingNpuVision()) accel += ", NPU vision";
-      if (gen.usingNpuText()) accel += ", NPU text";
-      if (accel.empty()) accel = " vision";
-      std::fprintf(stderr, "rcdl-cli: Unlimited-SVG generated %zu bytes in %.1f s (CPU%s)\n", out.size(), sec,
-                   accel.c_str());
+      if (!o.no_stats) {
+        const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        std::fprintf(stderr, "rcdl-cli: Unlimited-SVG generated %zu bytes in %.1f s (%s vision, %s prefill)\n",
+                     out.size(), sec, gen.usingNpuVision() ? "NPU" : "CPU", gen.usingNpuText() ? "NPU" : "CPU");
+      }
       return 0;
     }
     if (!o.decide.empty()) {

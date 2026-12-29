@@ -868,7 +868,7 @@ The CPU keeps the dynamic top-6 MoE routing and the per-token int8 GEMV decode b
 does not represent those data-dependent shapes. Without `vision_npu`/`text_npu` assets, on a machine without the RK NPU,
 or with `RCDL_UNLIMITED_SVG_CPU=1`, the complete float32 CPU vision + CPU text path runs; `RCDL_UNLIMITED_SVG_TEXT_CPU=1`
 keeps the NPU vision graphs but runs text prefill on the CPU. `usingNpuVision()` / `usingNpuText()` report the active
-paths; `rcdl-cli` prints `(CPU, NPU vision, NPU text)`, `(CPU, NPU vision)` or `(CPU vision)` on stderr.
+paths. The CLI reports the vision and text prefill back ends separately on stderr, unless you pass `--no-stats`.
 
 The vision preprocessing pads the image to 1024x1024 (bicubic, gray 127 background). SAM ViT-B has 12 blocks (window-14
 attention except global blocks 2/5/8/11, relative position bias); CLIP ViT-L/14 has 24 blocks; the projector produces 273

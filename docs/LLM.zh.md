@@ -752,7 +752,7 @@ rcdl-cli -m startlux-decision-v1.1-0.8b-instant-w8 --decide request-with-images.
   留在 CPU，因为静态 `.rnpu` 图执行方式不覆盖这些数据相关形状。没有 `vision_npu`/`text_npu` 资源、机器没有 RK NPU，或
   设置 `RCDL_UNLIMITED_SVG_CPU=1` 时，回退到完整的 float32 CPU 视觉 + CPU 文本路径；`RCDL_UNLIMITED_SVG_TEXT_CPU=1`
   保留 NPU 视觉图但让文本 prefill 在 CPU 上运行。`usingNpuVision()` / `usingNpuText()` 可查询当前模式，`rcdl-cli` 在
-  stderr 打印 `(CPU, NPU vision, NPU text)`、`(CPU, NPU vision)` 或 `(CPU vision)`。
+  stderr 分别显示视觉和文本预填使用的后端，指定 `--no-stats` 可关闭这行输出。
 
 视觉预处理把图片 pad 到 1024x1024（双三次缩放、灰底 127）。SAM ViT-B 12 层（除第 2/5/8/11 层为全局注意力外均为 window 14
 注意力，带相对位置偏置）、CLIP ViT-L/14 24 层、线性 projector 得到 273 行图像 embedding（16x16 个 token，每行末尾加
