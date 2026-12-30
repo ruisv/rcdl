@@ -1694,7 +1694,7 @@ def gemm_on_tokens(g):
     return done
 
 
-def split_wide_linear(g, width=512, at_least=1536):
+def split_wide_linear(g, width=512, at_least=1536, uneven=True):
     """A MatMul by a constant of K >= at_least rows, on token sequences, as
     MatMuls of `width` columns of the input each, their results added (an Add
     of the bias after it goes into the last). The weights of a wide layer do
@@ -1702,9 +1702,11 @@ def split_wide_linear(g, width=512, at_least=1536):
     of them again for every few tokens (K 2048 to 512 over 400 tokens: 13
     times 2 MB, 2.5 ms of which 0.8 are arithmetic); a group's weights stay
     for hundreds of tokens. The sum is the same number, its terms in another
-    order. Only where K is a multiple of 16 * the groups (the channel block),
-    and the MatMul's result goes only on as a tensor of its own. Returns how
-    many it split."""
+    order. Only where K is a multiple of 16 (the channel block), the first
+    groups a block wider than the last where it does not divide (4304 = 269
+    blocks: five of 544 and three of 528; not with uneven=False), and the
+    MatMul's result goes only on as a tensor of its own. Returns how many it
+    split."""
     done = 0
     for n in list(g.nodes):
         if n.op != "MatMul" or len(n.inputs) != 2 or n.inputs[1] not in g.consts or n.inputs[0] in g.consts:
@@ -1716,13 +1718,10 @@ def split_wide_linear(g, width=512, at_least=1536):
             continue
         K, D = W.shape
         parts = int(round(K / width)) if K >= 4 * width else 2  # (measured: 1536 is best in two)
-        if K % 16:
+        if K % 16 or (K % (16 * parts) and not uneven):
             continue
-        blocks = K // 16
-        if blocks < parts:
-            continue
-        base_b, rem_b = divmod(blocks, parts)
-        ks = [(base_b + (1 if i < rem_b else 0)) * 16 for i in range(parts)]
+        blocks, wider = divmod(K // 16, parts)
+        ks = [16 * (blocks + (i < wider)) for i in range(parts)]
         base, m = n.outputs[0] + "::wide", n.outputs[0]
         readers = [c for c in g.nodes if m in c.inputs]
         bias = None
@@ -1736,23 +1735,21 @@ def split_wide_linear(g, width=512, at_least=1536):
             return nm
 
         pre = list(xs[:-1])
-        cols = [tensor(f"{base}/x{i}", pre + [ks[i]]) for i in range(parts)]
+        cols = [tensor(f"{base}/x{i}", pre + [k]) for i, k in enumerate(ks)]
         if g.opset >= 13:  # (the sizes an input from opset 13, an attribute before)
             sizes = base + "/sizes"
             g.consts[sizes] = np.array(ks, np.int64)
             g.shape[sizes], g.dtype[sizes] = [parts], np.dtype(np.int64)
             new = [Node("Split", [n.inputs[0], sizes], cols, dict(axis=len(xs) - 1), n.name + "/split")]
         else:
-            new = [Node("Split", [n.inputs[0]], cols, dict(axis=len(xs) - 1, split=list(ks)), n.name + "/split")]
+            new = [Node("Split", [n.inputs[0]], cols, dict(axis=len(xs) - 1, split=ks), n.name + "/split")]
         out = bias[0].outputs[0] if bias else m
-        last = None
-        c0 = 0
-        for i in range(parts):
-            ki = ks[i]
+        last, c0 = None, 0
+        for i, k in enumerate(ks):
             w = f"{base}/w{i}"
-            g.consts[w] = W[c0:c0 + ki]
-            c0 += ki
-            g.shape[w], g.dtype[w] = [ki, D], W.dtype
+            g.consts[w] = W[c0:c0 + k]
+            g.shape[w], g.dtype[w] = [k, D], W.dtype
+            c0 += k
             t = tensor(f"{base}/m{i}", pre + [D])
             new.append(Node("MatMul", [cols[i], w], [t], {}, f"{n.name}/{i}"))
             if bias and i == parts - 1:

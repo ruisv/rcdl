@@ -378,7 +378,7 @@ non-empty value; `=0` counts as set too.
 | `RNPU_INT8_SE16` | unset | int8 | Set: the same as `--int8-se16`. | tuning |
 | `RNPU_W16` | on | fp16 | A large constant Gemm (≥ 2^20 weights), or a MatMul by constant `[K, N]` weights (≥ 2^18) against at most 16 rows, that the CPU runs reads its weights in fp16, halving the memory traffic. `0` keeps float32 weights. | tuning |
 | `RNPU_GEMM_TOKENS` | on | fp16 | The Reshape → Gemm → Reshape rewrite to a linear layer on tokens. | tuning |
-| `RNPU_WIDE` | on | fp16 | Split MatMuls by constant weights with K ≥ 1536 into column groups. | tuning |
+| `RNPU_WIDE` | on | fp16 | Split MatMuls by constant weights with K ≥ 1536, a multiple of 16, into column groups. Where the groups do not divide K, the first are 16 columns wider. | tuning |
 | `RNPU_WIDE_COLS` | `512` | fp16 | The group width of that split. | tuning |
 | `RNPU_FOCUS` | on | int8 | YOLOv5's Focus as one stride-2 convolution. | tuning |
 | `RNPU_PSA` | on | int8 | The PSA attention rewrite (with `--int8-linear`, not for QDQ models). | tuning |

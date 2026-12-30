@@ -328,7 +328,7 @@ onnxruntime 没有某个算子的内核时，编译器退回到 ONNX 自带的�
 | `RNPU_INT8_SE16` | 未设置 | int8 | 设置即生效：等同 `--int8-se16`。 | 调优 |
 | `RNPU_W16` | 开 | fp16 | 由 CPU 运行的大型常量 Gemm（权重 ≥ 2^20 个），或对至多 16 行做的常量 `[K, N]` 权重（≥ 2^18 个）MatMul，以 fp16 读取权重，内存流量减半。`0` 保持 float32 权重。 | 调优 |
 | `RNPU_GEMM_TOKENS` | 开 | fp16 | 把 Reshape → Gemm → Reshape 改写为 token 上的线性层。 | 调优 |
-| `RNPU_WIDE` | 开 | fp16 | 把 K ≥ 1536 的常量权重 MatMul 按列分组拆开。 | 调优 |
+| `RNPU_WIDE` | 开 | fp16 | 把 K ≥ 1536 且为 16 的倍数的常量权重 MatMul 按列分组拆开。不能均分时，前几组各多 16 列。 | 调优 |
 | `RNPU_WIDE_COLS` | `512` | fp16 | 上述拆分的分组宽度。 | 调优 |
 | `RNPU_FOCUS` | 开 | int8 | 把 YOLOv5 的 Focus 合并为一个步长 2 的卷积。 | 调优 |
 | `RNPU_PSA` | 开 | int8 | PSA 注意力改写（需 `--int8-linear`，不用于 QDQ 模型）。 | 调优 |
