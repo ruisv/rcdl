@@ -57,7 +57,24 @@ class Graph:
         self.outputs = []
         self.opset = 17
         self.psa = set()  # psa_attention's views of one map
+        # {tensor a rewrite made: the tensor whose values it holds (all, a part
+        # or means of them)}: its range on the sample is at most that one's.
+        # The sample runs on the graph before those rewrites (lower_forms), so
+        # their tensors have no statistics of their own.
+        self.origin = {}
         self.ir_version = 8
+
+    def softmax_axis(self, n):
+        """The one axis a Softmax or LogSoftmax runs over, None where it has
+        several or its input's shape is not known: below opset 13 it takes
+        every axis from `axis` (1 where it is not said) on as one."""
+        s = self.shape.get(n.inputs[0])
+        if not s:
+            return None
+        if self.opset >= 13:
+            return int(n.attr("axis", -1)) % len(s)
+        ax = [a for a in range(int(n.attr("axis", 1)) % len(s), len(s)) if s[a] != 1] or [len(s) - 1]
+        return ax[0] if len(ax) == 1 else None
 
     # -- structure ---------------------------------------------------------
     def producers(self):
@@ -79,6 +96,13 @@ class Graph:
         for n in self.nodes:
             n.inputs = [new if i == old else i for i in n.inputs]
         self.outputs = [new if o == old else o for o in self.outputs]
+
+    def origins(self, t):
+        """t, the tensor it was made from, that one's origin, ..."""
+        out = [t]
+        while (t := self.origin.get(t)) is not None and t not in out:
+            out.append(t)
+        return out
 
     def fresh(self, base):
         k = 0
@@ -597,20 +621,77 @@ def fold_batchnorm(g):
     g.nodes = keep
 
 
-def _per_channel(g, name, C):
-    """A constant broadcastable over channel axis 1 of [1, C, ...]: its C
-    values, or None."""
-    if name not in g.consts:
+def along(g, name, x, axis):
+    """A constant that broadcasts over tensor x and differs along `axis`
+    alone: its value for each index there, or None. Broadcasting aligns the
+    last axes: on [1, C, H, W] a [C] lies along the width and a [C, 1] along
+    the height, also where these are as long as there are channels, so the
+    number of its values says nothing."""
+    if name not in g.consts or len(g.shape.get(x) or []) < 2:
         return None
-    v = np.asarray(g.consts[name], np.float64)
+    v, xs = np.asarray(g.consts[name], np.float64), g.shape[x]
+    axis %= len(xs)
     if v.size == 1:
-        return np.full(C, float(v.reshape(-1)[0]))
-    shp = list(v.shape)
-    while shp and shp[0] == 1 and len(shp) > 3:
-        shp = shp[1:]
-    if v.size == C and (shp in ([C], [C, 1, 1], [1, C, 1, 1], [C, 1], [1, C, 1])):
+        return np.full(xs[axis], float(v.reshape(-1)[0]))
+    if v.ndim <= len(xs) and [1] * (len(xs) - v.ndim) + list(v.shape) == [d if k == axis else 1 for k, d in enumerate(xs)]:
         return v.reshape(-1)
     return None
+
+
+def _per_channel(g, name, x):
+    """The constant's value for each channel of x = [1, C, ...], or None."""
+    return along(g, name, x, 1)
+
+
+def last_axis_constants(g):
+    """int8: a [C] added to (multiplied by, ...) a [1, C, H, W] with W = C is
+    written as [1, C]. The same values, along the width; the runtimes up to
+    0.13.0 took a [C] for a value per channel in their int8 tables."""
+    for n in g.nodes:
+        s = g.shape.get(n.outputs[0]) if n.op in ("Add", "Sub", "Mul", "Div") else None
+        for k, t in enumerate(n.inputs if s and len(s) == 4 and s[1] > 1 else []):
+            if t in g.consts and list(np.shape(g.consts[t])) == [s[1]]:
+                n.inputs[k] = _const(g, g.fresh(t + ":last"), np.asarray(g.consts[t]).reshape(1, -1))
+
+
+def layernorm_constants(g):
+    """A LayerNormalization's scale and bias broadcast over its input as a
+    Mul's and an Add's constants do; the runtime and the NPU's form take one
+    value per normalised element. Those that vary in no other axis are
+    spread, the others multiplied and added after it."""
+    nodes = []
+    for n in g.nodes:
+        nodes.append(n)
+        if n.op != "LayerNormalization" or any(o for o in n.outputs[1:]):
+            continue
+        xs, y, ins = list(g.shape[n.inputs[0]]), n.outputs[0], list(n.inputs) + [""] * (3 - len(n.inputs))
+        inner = xs[int(n.attr("axis", -1)) % len(xs):]
+
+        def spread(t):
+            """t's values over `inner`, None where it is no such constant (one that fits as it is: itself)."""
+            if not t or list(g.shape[t]) == inner:
+                return t
+            v = np.asarray(g.consts[t]) if t in g.consts else None
+            if v is None or v.ndim > len(xs) or np.prod(v.shape[:max(0, v.ndim - len(inner))]) != 1:
+                return None
+            c = g.fresh(t + ":ln")
+            _const(g, c, np.broadcast_to(v.reshape(v.shape[max(0, v.ndim - len(inner)):]), inner).copy())
+            return c
+
+        sc, bi = spread(ins[1]), spread(ins[2])
+        if None not in (sc, bi):
+            n.inputs = [ins[0], sc] + ([bi] if bi else [])
+            continue
+        one, t, k = g.fresh(y + ":one"), g.fresh(y + ":norm"), g.fresh(y + ":scaled")
+        _const(g, one, np.ones(inner, np.float32))
+        n.inputs, n.outputs = [ins[0], one], [t]
+        g.shape[t], g.dtype[t] = xs, g.dtype[y]
+        if ins[2]:
+            g.shape[k], g.dtype[k] = xs, g.dtype[y]
+        nodes.append(Node("Mul", [t, ins[1]], [k if ins[2] else y], {}, n.name))
+        if ins[2]:
+            nodes.append(Node("Add", [k, ins[2]], [y], {}, n.name))
+    g.nodes = nodes
 
 
 def fold_affine(g):
@@ -635,7 +716,7 @@ def fold_affine(g):
                 O = w.shape[0]
                 if len(g.shape.get(x, [])) not in (3, 4) or g.shape[x][1] != O or g.shape[n.outputs[0]] != g.shape[x]:
                     continue
-                v = _per_channel(g, c, O)
+                v = _per_channel(g, c, x)
                 if v is None:
                     continue
                 b = np.asarray(g.consts[p.inputs[2]], np.float64).reshape(-1) if len(p.inputs) > 2 and p.inputs[2] \
@@ -946,6 +1027,7 @@ def split_pools(g):
         mid = y + "::pool"
         g.shape[mid] = [s[0], s[1], s[2] // a[0], s[3] // a[1]]
         g.dtype[mid] = g.dtype.get(x, np.dtype(np.float32))
+        g.origin[mid] = x
         b = [v // f for v, f in zip(k, a)]
         i = g.nodes.index(n)
         g.nodes[i:i + 1] = [Node("AveragePool", [x], [mid], dict(kernel_shape=a, strides=a), n.name + "/a"),
@@ -984,6 +1066,7 @@ def pixel_shuffle(g):
         g.dtype[wr] = g.dtype[wc] = np.dtype(np.float32)
         g.shape[mid] = [1, O * b, H, W * b]
         g.dtype[mid] = g.dtype.get(x, np.dtype(np.float32))
+        g.origin[mid] = x
         k = g.nodes.index(n)
         g.nodes[k:k + 1] = [
             Node("ConvTranspose", [x, wr], [mid], dict(kernel_shape=[1, b], strides=[1, b], rnpu_copy=1),
@@ -1022,6 +1105,7 @@ def patch_convs(g):
             for c in (c0, c1, ca):
                 g.shape[c], g.dtype[c] = [2], np.dtype(np.int64)
             g.shape[xc], g.dtype[xc] = [1, C, Ho * P, Wo * P], dt
+            g.origin[xc] = x
             pre = [Node("Slice", [x, c0, c1, ca], [xc], {}, (n.name or y) + "/patch_crop")]
             x = xc
         x6, t6, x2 = (g.fresh(f"{y}::patch_{t}") for t in ("x6", "t6", "x2"))
@@ -1033,6 +1117,7 @@ def patch_convs(g):
             g.shape[c], g.dtype[c] = list(np.shape(g.consts[c])), np.asarray(g.consts[c]).dtype
         g.shape[x6], g.shape[t6], g.shape[x2] = [1, C, Ho, P, Wo, P], [1, C, P, P, Ho, Wo], [1, C * P * P, Ho, Wo]
         g.dtype[x6] = g.dtype[t6] = g.dtype[x2] = dt
+        g.origin[x6] = g.origin[t6] = g.origin[x2] = x
         at = g.nodes.index(n)
         name = n.name or y
         g.nodes[at:at + 1] = pre + [
@@ -1070,7 +1155,7 @@ def psa_attention(g):
             return n if n is not None and n.op == op and len(cons.get(t, [])) == 1 and t not in g.outputs else None
 
         s = g.shape.get(sm.inputs[0])
-        if not s or len(s) != 4 or s[0] != 1 or s[2] != s[3] or int(sm.attr("axis", -1)) % 4 != 3:
+        if not s or len(s) != 4 or s[0] != 1 or s[2] != s[3] or g.softmax_axis(sm) != 3:
             continue
         def scaled(t):
             """t = x * scalar or x / scalar: (x, [node], (op, constant))."""
@@ -1392,7 +1477,7 @@ def canonical(g):
                 rd = cons.get(yd, [])
                 if gamma is None and beta is None and axis == r - 1 and len(rd) >= 2 and yd not in g.outputs and \
                         all(c.op == "Mul" and (gn := next((t for t in c.inputs if t != yd), None)) in g.consts and
-                            np.size(g.consts[gn]) == K for c in rd):
+                            np.size(g.consts[gn]) == K and along(g, gn, yd, -1) is not None for c in rd):
                     lns, gone = [], []
                     for c in rd:
                         gn = next(t for t in c.inputs if t != yd)
@@ -1401,7 +1486,7 @@ def canonical(g):
                         c2 = cons.get(yy, [])
                         if len(c2) == 1 and yy not in g.outputs and c2[0].op == "Add" and \
                                 (b2 := next((t for t in c2[0].inputs if t != yy), None)) in g.consts and \
-                                np.size(g.consts[b2]) == K:
+                                np.size(g.consts[b2]) == K and along(g, b2, yy, -1) is not None:
                             bn, yy = b2, c2[0].outputs[0]
                             gone.append(c2[0])
                         gk = f"{yy}:ln_gamma"
@@ -1433,6 +1518,7 @@ def canonical(g):
                     inv = [0, 2, 1] if r == 3 else [0, 3, 1, 2]
                     t1, t2 = f"{x}:chlast", f"{last.outputs[0]}:chlast"
                     g.shape[t1] = g.shape[t2] = [g.shape[x][p] for p in perm]
+                    g.origin[t1], g.origin[t2] = x, last.outputs[0]
                     ins[0] = t1
                     g.nodes[at:at + 1] = [Node("Transpose", [x], [t1], {"perm": perm}, last.name + "/to_last"),
                                           Node("LayerNormalization", ins, [t2], {"axis": -1, "epsilon": eps},
@@ -1582,7 +1668,7 @@ def gemm_on_tokens(g):
                 xs[2] != K or ys[2] != N or g.shape[n.inputs[0]] != [xs[1], K] or g.shape[n.outputs[0]] != [xs[1], N]:
             continue
         b = np.asarray(g.consts[n.inputs[2]]) if len(n.inputs) > 2 and n.inputs[2] else None
-        if b is not None and b.size not in (1, N):
+        if b is not None and (b := along(g, n.inputs[2], n.outputs[0], -1)) is None:
             continue
         wn = y + "::linear_w"
         g.consts[wn] = np.ascontiguousarray(W.T if n.attr("transB", 0) else W)
@@ -1592,7 +1678,7 @@ def gemm_on_tokens(g):
             new.append(Node("MatMul", [x, wn], [y], {}, n.name + "/linear"))
         else:
             bn, t = y + "::linear_b", y + "::linear"
-            g.consts[bn] = np.broadcast_to(b.reshape(-1), (N,)).astype(W.dtype).copy()
+            g.consts[bn] = b.astype(W.dtype)
             g.shape[bn], g.dtype[bn] = [N], W.dtype
             g.shape[t], g.dtype[t] = list(ys), g.dtype.get(y, W.dtype)
             new += [Node("MatMul", [x, wn], [t], {}, n.name + "/linear"), Node("Add", [t, bn], [y], {}, n.name + "/bias")]
@@ -1748,6 +1834,7 @@ def simplify(g):
     fold(g)
     drop_noop_pads(g)
     fold_batchnorm(g)
+    layernorm_constants(g)
     fold_affine(g)
     fold_pad_into_conv(g)
     cascade_maxpools(g)
@@ -1881,7 +1968,7 @@ def equalize(g, iters=4):
             O = w1.shape[0]
             g2 = n2.attr("group", 1)
             if g2 == 1 and w2.shape[1] == O:
-                r2 = np.abs(w2).transpose(1, 0, 2, 3).reshape(O, -1).max(1)
+                r2 = np.abs(w2).swapaxes(0, 1).reshape(O, -1).max(1)
             elif g2 == O and w2.shape[0] == O and w2.shape[1] == 1:
                 r2 = np.abs(w2).reshape(O, -1).max(1)
             else:
@@ -1893,12 +1980,13 @@ def equalize(g, iters=4):
             sc = np.clip(sc, 1e-3, 1e3)
             b1 = np.asarray(g.consts[n1.inputs[2]], np.float64).reshape(-1) if len(n1.inputs) > 2 and n1.inputs[2] \
                 else np.zeros(O)
-            w1n = w1 / sc.reshape(-1, 1, 1, 1)
+            each = lambda w, ax: sc.reshape([-1 if k == ax else 1 for k in range(w.ndim)])  # (1-D convolutions too)
+            w1n = w1 / each(w1, 0)
             b1n = b1 / sc
             if g2 == 1:
-                w2n = w2 * sc.reshape(1, -1, 1, 1)
+                w2n = w2 * each(w2, 1)
             else:
-                w2n = w2 * sc.reshape(-1, 1, 1, 1)
+                w2n = w2 * each(w2, 0)
             k1, kb, k2 = g.fresh(n1.inputs[1] + ":cle"), g.fresh(y + ":cle_b"), g.fresh(n2.inputs[1] + ":cle")
             g.consts[k1], g.consts[kb], g.consts[k2] = w1n.astype(np.float32), b1n.astype(np.float32), w2n.astype(np.float32)
             n1.inputs = [n1.inputs[0], k1, kb]
@@ -1962,17 +2050,15 @@ def _layernorm_chain(g, div, prod, cons, cval, only):
     y = div.outputs[0]
     cs = cons.get(y, [])
     if only(y) and cs[0].op == "Mul" and (gn := next((t for t in cs[0].inputs if t != y), None)) in g.consts and \
-            np.size(g.consts[gn]) == K:
+            np.size(g.consts[gn]) == K and along(g, gn, y, axis) is not None:
         chain.append(cs[0])
         gamma, y = gn, cs[0].outputs[0]
         cs = cons.get(y, [])
     if only(y) and cs[0].op == "Add" and (bn := next((t for t in cs[0].inputs if t != y), None)) in g.consts and \
-            np.size(g.consts[bn]) == K:
+            np.size(g.consts[bn]) == K and along(g, bn, y, axis) is not None:
         chain.append(cs[0])
         beta = bn
-    for t in (gamma, beta):
-        if t is not None:
-            g.consts[t] = np.asarray(g.consts[t], np.float32).reshape(-1)
+    gamma, beta = (None if t is None else _const(g, g.fresh(t + ":ln"), along(g, t, x, axis)) for t in (gamma, beta))
     return chain, x, float(eps), gamma, beta, axis
 
 
@@ -2008,6 +2094,10 @@ def unroll_batch(g):
         for i in n.inputs:
             if i and i not in g.consts and batch_of(i) not in (B, 1):
                 return 0
+            # (an operand of fewer axes is broadcast: its first axis is not the batch, though it may be as long)
+            if n.op in _ELEMENTWISE and i and i not in g.consts and batch_of(i) != 1 and \
+                    len(g.shape[i]) != len(g.shape[n.outputs[0]]):
+                return 0
         # the batch enters through the first input, or for an elementwise
         # operator through any (a Linear's bias first: Add(b, x W), RF-DETR)
         lead = [i for i in n.inputs if i and i not in g.consts] if n.op in _ELEMENTWISE else list(n.inputs[:1])
@@ -2030,7 +2120,8 @@ def unroll_batch(g):
             # two tensors whose first axis is the batch in both (NeuFlow's
             # cross-attention of its two frames: each element times its own)
             ss = [g.shape.get(i) for i in n.inputs]
-            const_w = len(n.inputs) == 2 and n.inputs[1] in g.consts and np.ndim(g.consts[n.inputs[1]]) == 2
+            const_w = len(n.inputs) == 2 and n.inputs[1] in g.consts and np.ndim(g.consts[n.inputs[1]]) == 2 and \
+                len(ss[0] or []) >= 2  # (a vector's one axis is what the product sums over)
             both = len(n.inputs) == 2 and not any(i in g.consts for i in n.inputs) and all(ss) and \
                 len(ss[0]) == len(ss[1]) == r and r >= 3 and batch_of(n.inputs[1]) == B
             if not (const_w or both):
@@ -2059,6 +2150,7 @@ def unroll_batch(g):
             names = [g.fresh(f"{t}#b{b}") for b in range(B)]
             for nm in names:
                 g.shape[nm] = [1] + list(g.shape[t][1:])
+                g.origin[nm] = t
                 if t in g.dtype:
                     g.dtype[nm] = g.dtype[t]
             nodes.append(Node("Split", [t], names, {"axis": 0}, f"{t}/unbatch"))
@@ -2085,6 +2177,7 @@ def unroll_batch(g):
             names = [g.fresh(f"{o}#b{b}") for b in range(B)]
             for nm in names:
                 g.shape[nm] = [1] + list(g.shape[o][1:])
+                g.origin[nm] = o
                 if o in g.dtype:
                     g.dtype[nm] = g.dtype[o]
             per[o] = names
@@ -2093,10 +2186,11 @@ def unroll_batch(g):
         rank = len(g.shape[n.outputs[0]])
         for b in range(B):
             bins = [p[b] for p in ins]
-            if n.op in _ELEMENTWISE:
+            if n.op in _ELEMENTWISE or n.op == "Concat":
                 # A constant operand along the batch axis itself (the frame
                 # counter [1..6] of shape [6, 1] in Zipformer's running
-                # averages): its element b, not the whole of it.
+                # averages; a class token per element before a Concat): its
+                # element b, not the whole of it.
                 for k, t in enumerate(bins):
                     if t and t in g.consts and np.ndim(g.consts[t]) == rank and np.shape(g.consts[t])[0] == B:
                         nm = g.fresh(f"{t}#b{b}")

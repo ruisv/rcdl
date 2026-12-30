@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+#include "../core/soc.h"
 #include "cpu_ops.h"
 #include "gemm.h"
 #include "cpu_opt.h"
@@ -24,6 +25,7 @@
 #if defined(__aarch64__)
 #include <arm_neon.h>
 #endif
+#include <pthread.h>
 #include <sched.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -263,9 +265,33 @@ class Pool {
   std::atomic<bool> spin_{false}, quit_a_{false};
 };
 
+// After fork() the parent's workers no longer exist in the child. A lock
+// they held can never be acquired there, and even joining them at exit()
+// can crash. Forget the inherited pool without locking or allocating in
+// the child hook. Each process still joins its own workers on normal exit.
+struct PoolOwner {
+  std::atomic<Pool*> current{nullptr};
+  ~PoolOwner() { delete current.load(std::memory_order_relaxed); }
+};
+PoolOwner owner;
+static_assert(std::atomic<Pool*>::is_always_lock_free);
+
+// Registered when the library is loaded, before any thread can use it. What
+// a run reads only once (the CPUs' capacities, the settings) may be half
+// read by another thread at the fork, and the child would wait for ever for
+// a thread that it does not have: the parent finishes these reads first.
+const int fork_error = pthread_atfork([] { bigCores(), runUtilMin(), spinWanted(); }, nullptr,
+                                      [] { owner.current.store(nullptr, std::memory_order_relaxed); });
+
 Pool& pool() {
-  static Pool p;
-  return p;
+  Pool* p = owner.current.load(std::memory_order_acquire);
+  if (p) return *p;
+  if (fork_error) fail("cannot register the CPU pool's fork handler");
+  // Several callers can start together, including in the child. A losing
+  // candidate has not started any threads yet.
+  auto candidate = std::make_unique<Pool>();
+  if (owner.current.compare_exchange_strong(p, candidate.get())) p = candidate.release();
+  return *p;
 }
 
 // --- shapes -----------------------------------------------------------------
@@ -1132,19 +1158,16 @@ Kernel buildGroupNormCoef(const Value& n, Tensor* x, Tensor* m, Tensor* cnt, Ten
     float* Y = y->ptr();
     const int64_t cg = C / G;
     const double count = cnt ? double(cnt->ptr()[0]) : double(cg * S);
+    // Groups side by side: measured faster on the RK3588's A76 only. The
+    // RK3576's A72 gains little in short groups and loses a third in long
+    // ones (Kokoro's decoder: 128 -> 190 ms), so there one after the other.
+    static const int64_t together = rcdl::detail::soc() == rcdl::detail::Soc::Rk3588 ? cpu_opt::kStatGroups : 1;
     parallelFor(G, [&](int64_t a, int64_t e) {
+      double sums[cpu_opt::kStatGroups], vars[cpu_opt::kStatGroups];
       for (int64_t gi = a; gi < e; ++gi) {
-        const float* p = X + gi * cg * S;
-        double s = 0;
-        for (int64_t c = 0; c < cg; ++c)
-          for (int64_t k = 0; k < S; ++k) s += double(p[c * S + k]) * (M ? M[k] : 1.f);
-        const double mean = count > 0 ? s / count : 0.0;
-        double v = 0;
-        for (int64_t c = 0; c < cg; ++c)
-          for (int64_t k = 0; k < S; ++k) {
-            const double d = (double(p[c * S + k]) - mean) * (M ? M[k] : 1.f);
-            v += d * d;
-          }
+        const int64_t at = (gi - a) % together;
+        if (at == 0) cpu_opt::groupStats(X + gi * cg * S, std::min(together, e - gi), cg, S, M, count, sums, vars);
+        const double mean = count > 0 ? sums[at] / count : 0.0, v = vars[at];
         const double inv = 1.0 / std::sqrt((count > 0 ? v / count : 0.0) + eps);
         for (int64_t c = gi * cg; c < (gi + 1) * cg; ++c) {
           double A = double(gamma[size_t(c)]) * inv, B = double(beta[size_t(c)]) - mean * A;
@@ -1598,7 +1621,16 @@ Kernel buildConcat(const Value& n, const std::vector<Tensor*>& in, Tensor* y) {
   for (int64_t d = 0; d < axis; ++d) outer *= y->shape[size_t(d)];
   std::vector<int64_t> blk;
   for (Tensor* t : in) blk.push_back(outer ? int64_t(t->numel()) / std::max<int64_t>(1, outer) : 0);
-  const int64_t oblk = std::accumulate(blk.begin(), blk.end(), int64_t(0));
+  int64_t oblk = std::accumulate(blk.begin(), blk.end(), int64_t(0));
+  if (outer * oblk > int64_t(y->numel())) {
+    // A part with more outer rows than the output gives its leading ones (cpu_check.cc: leading()).
+    oblk = 0;
+    for (size_t k = 0; k < in.size(); ++k) {
+      blk[k] = 1;
+      for (size_t d = size_t(axis); d < in[k]->shape.size(); ++d) blk[k] *= in[k]->shape[d];
+      oblk += blk[k];
+    }
+  }
   return [=] {
     float* Y = y->ptr();
     // Outer rows on all cores; a short block (NeuFlow's coordinates: one
@@ -1672,7 +1704,7 @@ Kernel buildSlice(const Value& n, Tensor* x, Tensor* y) {
   int64_t base = 0;
   for (size_t d = 0; d < ist.size(); ++d) {
     base += starts[d] * ist[d];
-    st[d] = steps[d] * ist[d];
+    st[d] = y->shape[d] > 1 ? steps[d] * ist[d] : 0;  // (one element: its step may be anything)
   }
   return strided(x, y, base, st);
 }
@@ -1793,6 +1825,7 @@ Kernel buildGatherElements(const Value& n, Tensor* x, Tensor* ind, Tensor* y) {
         if (int64_t(d) == axis) {
           int64_t v = int64_t(ind->ptr()[q]);
           if (v < 0) v += dim;
+          if (v < 0 || v >= dim) fail("GatherElements: index out of range");
           off += v * ist[d];
         } else {
           off += i * ist[d];
@@ -1911,7 +1944,7 @@ Taps resizeTaps(const std::string& mode, const std::string& ctm, const std::stri
       t.w.push_back(1.f);
     } else if (mode == "linear") {
       const float xc = std::min(std::max(x, 0.f), float(in - 1));
-      const int64_t x0 = int64_t(std::floor(xc));
+      const int64_t x0 = std::min<int64_t>(std::max<int64_t>(int64_t(std::floor(xc)), 0), in - 1);
       const int64_t x1 = std::min(x0 + 1, in - 1);
       const float f = xc - float(x0);
       t.idx.push_back(x0);
@@ -2419,6 +2452,7 @@ Kernel buildPreprocess(const Value& n, Tensor* x, Tensor* y) {
 }  // namespace
 
 Kernel build(const Value& n, const std::vector<Tensor*>& in, const std::vector<Tensor*>& out) {
+  check(n, in, out);
   const std::string op = n["op"].asStr();
   auto I = [&](size_t k) -> Tensor* { return k < in.size() ? in[k] : nullptr; };
   Tensor* y = out.empty() ? nullptr : out[0];

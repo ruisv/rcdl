@@ -14,13 +14,15 @@ import os
 import numpy as np
 import pytest
 
+import board_models as bm
+
 rcdl = pytest.importorskip("rcdl")
 cv2 = pytest.importorskip("cv2")
 
 _REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _MODELS = os.environ.get("RCDL_MODELS", os.path.join(_REPO, "models"))
 _MODEL = os.path.join(_MODELS, "lvface_t_112_fp16.rnpu")
-_DETECTOR = os.path.join(_MODELS, "retinaface_rk3588.rknn")
+_DETECTOR = bm.model_path("retinaface_rk3588.rknn")
 
 pytestmark = pytest.mark.skipif(not os.path.exists(_MODEL), reason="LVFace build missing")
 
@@ -32,7 +34,7 @@ def rec():
 
 def _faces(names=("zidane.jpg", "bus.jpg")):
     if not os.path.exists(_DETECTOR):
-        pytest.skip("RetinaFace build missing")
+        pytest.skip(bm.missing(_DETECTOR))
     det = rcdl.Engine(_DETECTOR).face_detector()
     out = []
     for name in names:

@@ -385,13 +385,10 @@ def test_the_hardware_takes_the_frames():
     assert len(back) == n and max(np.abs(b - w[0]).mean() for b, w in zip(back, want)) < 6
 
 
-@pytest.mark.parametrize("model", ["yolo11n_rk3588.rnpu", "yolo11n_rk3588.rknn", "yolo11n_rk3576.rknn"])
+@pytest.mark.parametrize("model", ["yolo11n_rk3588.rnpu", "yolo11n_rk3588.rknn"])
 def test_the_npu_takes_the_frames(model):
     """VP8 larger than either chip's VPU takes, of a photo with a bus and four people."""
     import board_models as bm
-    chip = "rk3576" if b"rk3576" in CHIP else "rk3588"
-    if model.endswith(".rknn") and chip not in model:
-        pytest.skip("a model for the other chip")
     path = bm.require_model(model)
     w, h, lib = 1984, 1088, ENCODER["vp8"][0]
     ivf = run("-loop", "1", "-i", bm.require_image("bus.jpg"), "-frames:v", "6", "-vf",

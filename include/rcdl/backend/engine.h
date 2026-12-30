@@ -26,7 +26,8 @@ enum class NpuCore : int {
 };
 
 /// How many NPU cores this board's chip has: 3 on an RK3588, 2 on an RK3576, 1
-/// on an RK356x (from the device tree; 3 when it cannot be read).
+/// on an RK356x (from the device tree; 3 when it cannot be read). An RK3588 whose
+/// third core is off (RK3583) has 2.
 int npuCoreCount() noexcept;
 
 namespace detail {

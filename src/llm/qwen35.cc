@@ -51,6 +51,7 @@ static inline int pthread_setaffinity_np(pthread_t th, size_t sz, const cpu_set_
 #endif
 
 #include "../npu/cpu_ops.h"
+#include "attention_layout.h"
 #include "cpu_kernels.h"
 #include "json.h"
 #include "ksplit.h"
@@ -1306,8 +1307,8 @@ struct Model::Impl {
   int n_attn = 0, npu_m = 0;  // attention layers (with the MTP layer's); query vectors per kv head in a block
   std::vector<std::unique_ptr<Buffer>> qbuf, sbuf, obuf;  // per kv head: queries, scores / numerators, value sums
   std::vector<int32_t> inv_s, inv_p;  // [key][dim] / [dim][key] -> the weight's place in a chunk's NPU layout
-  LineVec attn_sum;        // per kv head and query vector: the numerators' sum
-  LineVec attn_pmax, attn_gmax, attn_acc;  // the softmax's parts; the value sums [kv][D/8][M][8]
+  LineVec attn_inv;        // per KV head and query: reciprocal of the numerators' sum
+  LineVec attn_pmax, attn_gmax;  // the softmax's parts
   std::vector<int> attn_valid;        // per query vector of a block: the keys it sees
   struct AttnTask {
     int t, kvh, j0, j1;
@@ -2089,10 +2090,9 @@ struct Model::Impl {
         sbuf.push_back(npuBuffer(sk * npu_m * 2));
         obuf.push_back(npuBuffer(size_t(ctx_pad + kPChunk - 1) / kPChunk * aDim * npu_m * 2));
       }
-      attn_sum.assign(size_t(aKv) * npu_m, 0.f);
+      attn_inv.assign(size_t(aKv) * npu_m, 0.f);
       attn_pmax.assign(size_t(aKv) * 2 * threads * npu_m, 0.f);
       attn_gmax.assign(size_t(aKv) * npu_m, 0.f);
-      attn_acc.assign(size_t(aKv) * aDim * npu_m, 0.f);
       attn_valid.assign(size_t(npu_m), 0);
     }
     cap.resize(size_t(NL));
@@ -2496,8 +2496,11 @@ struct Model::Impl {
     if (v.size() <= size_t(c)) v.resize(size_t(c) + 1);
     if (!v[size_t(c)]) {
       const std::vector<uint16_t> zero(size_t(aDim) * kPChunk, 0);
-      v[size_t(c)] = std::make_unique<Conv2d>(dev, linearDesc(kPChunk, aDim, npu_m, false),
-                                              reinterpret_cast<const uint8_t*>(zero.data()), nullptr, ncore);
+      // P x V can fold into enough rows to split by query instead of output
+      // channel. A different core's fp16 rounding can change the next token.
+      Conv2dDesc d = linearDesc(kPChunk, aDim, npu_m, false);
+      d.keep_channel_split = true;
+      v[size_t(c)] = std::make_unique<Conv2d>(dev, d, reinterpret_cast<const uint8_t*>(zero.data()), nullptr, ncore);
       Conv2d& cv = *v[size_t(c)];
       cv.bindInput(sbuf[size_t(kvh)].get(), size_t(c) * kPChunk * npu_m * 2);
       cv.bindOutput(obuf[size_t(kvh)].get(), size_t(c) * aDim * npu_m * 2);
@@ -2578,11 +2581,7 @@ struct Model::Impl {
     // queries x scale, float16, [D/8][M][8]; the vectors past the block's rows zero
     for (int kvh = 0; kvh < aKv; ++kvh) {
       half* qb = qbuf[size_t(kvh)]->as<half>();
-      for (int m = 0; m < M; ++m) {
-        const int r = m / group, g = m % group;
-        const float* src = r < rows ? &q[(size_t(r) * aHeads + size_t(kvh) * group + g) * D] : nullptr;
-        for (int d = 0; d < D; ++d) qb[(size_t(d / 8) * M + m) * 8 + d % 8] = half(src ? src[d] * scale : 0.f);
-      }
+      cpu::packQueries(q.data() + size_t(kvh) * group * D, rows, aHeads, group, D, M, scale, qb);
       qbuf[size_t(kvh)]->syncToDevice(0, size_t(M) * D * 2);
     }
     runProg(npuScoreProg(A, kS));
@@ -2658,48 +2657,35 @@ struct Model::Impl {
         }
       }
     });
+    const int used = rows * group;
+    float* head_gates = head_gate ? gmax : nullptr;  // the maxima are no longer needed
     for (int kvh = 0; kvh < aKv; ++kvh)
-      for (int m = 0; m < M; ++m) {
+      for (int m = 0; m < used; ++m) {
         float x = 0.f;
         for (int r = 0; r < nr; ++r) x += psum[(size_t(kvh) * nr + r) * M + m];
-        attn_sum[size_t(kvh) * M + size_t(m)] = x;
+        attn_inv[size_t(kvh) * M + size_t(m)] = 1.f / x;
+        if (head_gates) head_gates[size_t(kvh) * M + m] = headGate(m / group, kvh * group + m % group);
       }
     for (int kvh = 0; kvh < aKv; ++kvh) sbuf[size_t(kvh)]->syncToDevice(0, size_t(kn) * M * 2);
     for (int g = 0; g * kPGroup < kP; ++g) runProg(npuValueProg(A, g, std::min(kPGroup, kP - g * kPGroup)));
-    // the chunks' weighted values summed, over the numerators' sum, gated
     for (int kvh = 0; kvh < aKv; ++kvh) obuf[size_t(kvh)]->syncFromDevice(0, size_t(kP) * D * M * 2);
-    // tasks: (kv head, 8 dims): every chunk's [M][8] block of them streamed into a float32 sum
-    const int ndg = D / 8;
-    pool->run(aKv * ndg, [&](int task, int) {
-      const int kvh = task / ndg, dg = task % ndg;
-      const half* ob = obuf[size_t(kvh)]->as<const half>();
-      float* acc = &attn_acc[(size_t(kvh) * ndg + dg) * M * 8];  // [M][8]
-      const int mn = std::min(M, rows * group);
-      for (int c = 0; c < kP; ++c) {
-        const half* blk = ob + size_t(c) * D * M + size_t(dg) * M * 8;
-        for (int m = 0; m < mn; ++m) {
-          const float16x8_t h = vld1q_f16(blk + size_t(m) * 8);
-          float* a = acc + size_t(m) * 8;
-          const float32x4_t lo = vcvt_f32_f16(vget_low_f16(h)), hi = vcvt_high_f32_f16(h);
-          if (c == 0) {
-            vst1q_f32(a, lo), vst1q_f32(a + 4, hi);
-          } else {
-            vst1q_f32(a, vaddq_f32(vld1q_f32(a), lo)), vst1q_f32(a + 4, vaddq_f32(vld1q_f32(a + 4), hi));
-          }
-        }
-      }
-    });
-    pool->run(rows, [&](int t, int) {
-      for (int hh = 0; hh < aHeads; ++hh) {
-        const int kvh = hh / group, m = t * group + hh % group;
-        const float inv = 1.f / attn_sum[size_t(kvh) * M + size_t(m)];
-        float* out = &mix[size_t(t) * QH + size_t(hh) * D];
-        float sg[512];
-        if (gated) sigmoidN(&proj[size_t(t) * P + QH + size_t(hh) * D], sg, D);
-        const float hg = head_gate ? headGate(t, hh) : 1.f;
-        for (int d = 0; d < D; ++d) {
-          const float o = attn_acc[((size_t(kvh) * ndg + size_t(d / 8)) * M + size_t(m)) * 8 + size_t(d % 8)] * inv;
-          out[d] = gated ? o * sg[d] : head_gate ? o * hg : o;
+    // A task owns 16 dimensions for one KV head. The CPU attention's
+    // per-worker value tile holds at least kAttnSpan queries of that width.
+    const int ndg = D / 16;
+    pool->run(aKv * ndg, [&](int task, int w) {
+      const int kvh = task / ndg, d = task % ndg * 16;
+      const half* ob = obuf[size_t(kvh)]->as<const half>() + size_t(d) * M;
+      float* sums = attn_ws[size_t(w)].vt.data();
+      for (int m0 = 0; m0 < used; m0 += kAttnSpan) {
+        const int count = std::min(kAttnSpan, used - m0);
+        cpu::sumValues(ob + size_t(m0) * 8, M, D, kP, count, sums);
+        for (int i = 0; i < count; ++i) {
+          const int m = m0 + i, t = m / group, hh = kvh * group + m % group;
+          const size_t at = size_t(kvh) * M + m, col = size_t(hh) * D + d;
+          float sg[16];
+          if (gated) sigmoidN(&proj[size_t(t) * P + QH + col], sg, 16);
+          cpu::storeValues(sums, count, i, attn_inv[at], gated ? sg : nullptr, head_gates ? head_gates[at] : 1.f,
+                           &mix[size_t(t) * QH + col]);
         }
       }
     });

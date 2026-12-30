@@ -11,11 +11,14 @@
 using rcdl::detail::Soc;
 
 static int bad = 0;
-static void expect(const char* what, const std::string& compatible, Soc want, int cores) {
-  const Soc got = rcdl::detail::socFromCompatible(compatible);
-  if (got == want && rcdl::detail::npuCores(got) == cores) return;
+static void expect(const char* what, const std::string& compatible, Soc want, int cores, const char* chip = nullptr,
+                   const std::string& cells = {}) {
+  std::string name;
+  const Soc got = rcdl::detail::socFromCompatible(compatible, &name);
+  const int n = rcdl::detail::npuCores(got, cells);
+  if (got == want && n == cores && (!chip || name == chip)) return;
   ++bad;
-  std::printf("%s: got %s, %d cores\n", what, rcdl::detail::socName(got), rcdl::detail::npuCores(got));
+  std::printf("%s: got %s (%s), %d cores\n", what, rcdl::detail::socName(got), name.c_str(), n);
 }
 
 struct Node {
@@ -47,6 +50,24 @@ int main(int argc, char** argv) {
   const std::string nul(1, '\0');
   expect("RK3588 board", "friendlyelec,nanopc-t6" + nul + "rockchip,rk3588" + nul, Soc::Rk3588, 3);
   expect("RK3588S named as such", "vendor,board" + nul + "rockchip,rk3588s" + nul, Soc::Rk3588, 3);
+  expect("RK3588 variants: RK3588S2", "vendor,board" + nul + "rockchip,rk3588s2" + nul, Soc::Rk3588, 3, "rk3588s2");
+  expect("RK3588J", "vendor,board" + nul + "rockchip,rk3588j" + nul, Soc::Rk3588, 3);
+  expect("RK3588M", "vendor,board" + nul + "rockchip,rk3588m" + nul, Soc::Rk3588, 3);
+  expect("RK3582 as Linux names it", "radxa,e52c" + nul + "rockchip,rk3582" + nul + "rockchip,rk3588s" + nul, Soc::Rk3588, 3);
+  expect("RK3582 alone", "vendor,board" + nul + "rockchip,rk3582" + nul, Soc::Rk3588, 3, "rk3582");
+  expect("RK3583: the driver leaves the third core out", "vendor,board" + nul + "rockchip,rk3583" + nul, Soc::Rk3588, 2, "rk3583",
+         "specification_serial_number" + nul + "cores" + nul);
+  expect("an RK3588 with other cells", "vendor,board" + nul + "rockchip,rk3588" + nul, Soc::Rk3588, 3, "rk3588",
+         "leakage" + nul + "opp-info" + nul + "specification_serial_number" + nul);
+  expect("a cell of that name on an RK3576 changes nothing", "vendor,board" + nul + "rockchip,rk3576" + nul, Soc::Rk3576, 2, nullptr, "cores" + nul);
+  expect("Rockchip's own RK3576S board", "rockchip,rk3576s-evb1-v10" + nul + "rockchip,rk3576s" + nul, Soc::Rk3576, 2, "rk3576s");
+  expect("RK3576J", "vendor,board" + nul + "rockchip,rk3576j" + nul, Soc::Rk3576, 2);
+  for (const char* other : {"rk3572", "rk3572s", "rk3528", "rk3399", "rk3668", "rk3688", "rv1126b"})
+    expect(other, "vendor,board" + nul + "rockchip," + other + nul, Soc::Other, 3, other);
+  expect("Rockchip's own board with an unlisted chip", "rockchip,rk3572s-evb1-v10" + nul + "rockchip,rk3572s" + nul, Soc::Other, 3, "rk3572s");
+  expect("a board name of Rockchip's before a listed chip", "rockchip,some-kit" + nul + "rockchip,rk3588" + nul, Soc::Rk3588, 3, "rk3588");
+  expect("a name after a listed chip", "rockchip,rk3588" + nul + "rockchip,some-kit" + nul, Soc::Rk3588, 3, "rk3588");
+  expect("RK3567", "vendor,board" + nul + "rockchip,rk3567" + nul, Soc::Rk356x, 1);
   expect("RK3576 board", "friendlyelec,nanopi-r76s" + nul + "rockchip,rk3576" + nul, Soc::Rk3576, 2);
   expect("no NUL at the end", "vendor,board" + nul + "rockchip,rk3576", Soc::Rk3576, 2);
   expect("RK3568", "vendor,board" + nul + "rockchip,rk3568" + nul, Soc::Rk356x, 1);

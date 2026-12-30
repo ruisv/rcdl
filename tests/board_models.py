@@ -6,36 +6,90 @@ board tests carry no absolute paths and no board-specific asset locations. Both
 roots are env-overridable: `RCDL_MODELS`, `RCDL_IMAGES`.
 
 A test that needs a model it cannot find SKIPS — the suite must stay green on a
-machine that has only some of the registry staged.
+machine that has only some of the registry staged. The reason names the file that
+was looked for. Tests write the RK3588's names; find_model() turns them into the
+files for the chip they run on.
 """
 
 import os
+import re
 
 _REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MODELS = os.environ.get("RCDL_MODELS", os.path.join(_REPO, "models"))
 IMAGES = os.environ.get("RCDL_IMAGES", os.path.join(_REPO, "data", "images"))
 
 
-def find_model(*names):
-    """First of `names` that exists under MODELS, else None.
+def _chip():
+    """The chip's name in model files, from the device tree: "rk3588", "rk3576", ... or "" elsewhere."""
+    try:
+        with open("/proc/device-tree/compatible", "rb") as f:
+            names = f.read().split(b"\0")
+    except OSError:
+        return ""
+    return next((n[9:15].decode() for n in names if n.startswith(b"rockchip,rk3")), "")
+
+
+CHIP = _chip()
+_TAG = re.compile(r"_rk\d{4}(?=\.(?:rknn|rnpu)$)")
+
+
+def _open_wanted():
+    """RCDL_OPEN_NPU as rcdl.Engine reads it."""
+    return os.environ.get("RCDL_OPEN_NPU", "") not in ("", "0")
+
+
+def names_for_chip(name, rknn_only=False):
+    """The files that may stand for `name` on this chip, the best one first.
+
+    An `.rknn` is made for one chip, so `x_rk3588.rknn` stands for `x_rk3576.rknn` on an RK3576; the
+    RK3588's file is never taken there. An `.rnpu` runs on both chips whatever its name says. With
+    RCDL_OPEN_NPU set an `.rknn` name also means the `.rnpu`, which is what Engine would load then
+    (not with `rknn_only`, for tests that need librknnrt itself).
+    """
+    own = _TAG.sub("_" + CHIP, name) if CHIP else name
+    if name.endswith(".rnpu"):
+        return list(dict.fromkeys([own, name]))
+    if not name.endswith(".rknn") or rknn_only or not _open_wanted():
+        return [own]
+    rnpu = [n[:-5] + ".rnpu" for n in (own, name)]
+    if own != name and not os.path.isfile(os.path.join(MODELS, rnpu[0])):
+        return [rnpu[1], own]  # (Engine would run own on librknnrt, although the .rnpu is there under the other name)
+    return list(dict.fromkeys([own, *rnpu]))
+
+
+def _candidates(names, rknn_only=False):
+    return list(dict.fromkeys(c for n in names for c in ([n] if os.path.isabs(n) else names_for_chip(n, rknn_only))))
+
+
+def find_model(*names, rknn_only=False):
+    """First of `names` that exists under MODELS, for this chip (names_for_chip()), else None.
 
     Several names are accepted because the same network reaches the board under
     slightly different file names depending on how it was converted.
     """
-    for n in names:
-        if os.path.isabs(n) and os.path.isfile(n):
-            return n
-        p = os.path.join(MODELS, n)
+    for n in _candidates(names, rknn_only):
+        p = os.path.join(MODELS, n)  # (an absolute n stays as it is)
         if os.path.isfile(p):
             return p
     return None
 
 
-def require_model(*names):
+def model_path(name):
+    """find_model(), or where the file for this chip would be: for a module's constants, whose
+    tests are skipped when it does not exist."""
+    return find_model(name) or os.path.join(MODELS, _candidates([name])[0])
+
+
+def missing(*paths):
+    """The reason to skip: which files of `paths` are not there."""
+    return "model not staged: " + ", ".join(os.path.basename(p) for p in paths if not os.path.exists(p)) + " (scripts/fetch_models.sh)"
+
+
+def require_model(*names, rknn_only=False):
     import pytest
-    p = find_model(*names)
+    p = find_model(*names, rknn_only=rknn_only)
     if p is None:
-        pytest.skip(f"model not staged in {MODELS}: {' | '.join(names)} "
+        pytest.skip(f"model not staged in {MODELS}: {' | '.join(_candidates(names, rknn_only))} "
                     f"(run scripts/fetch_models.sh)")
     return p
 

@@ -48,6 +48,7 @@
 #include "rcdl/npu/program.h"
 #include "regs.h"
 #include "rknpu_abi.h"
+#include "tiling.h"
 #include "weight_pack.h"
 
 namespace rcdl::npu {
@@ -463,6 +464,8 @@ struct Conv2d::Impl {
     }
     return b;
   }
+  /// The most input rows one task may read (taskRowLimit, tiling.h).
+  unsigned maxTaskRows() const { return detail::taskRowLimit(unsigned(d.extentH()), bool(pix), rk3576); }
   unsigned inputBanks(unsigned width = 0) const {
     return divUp(entriesPerSlice(width) * d.in_h, cbufEpb());
   }
@@ -681,7 +684,7 @@ struct Conv2d::Impl {
     const unsigned kh = d.extentH(), s = d.strideH(), H = d.in_h;
     std::vector<Task> ts;
 
-    if (in_banks_needed <= avail_in) {
+    if (in_banks_needed <= avail_in && H <= maxTaskRows()) {
       Task t;
       t.top_slice = 0;
       t.bottom_slice = H - 1;
@@ -698,7 +701,7 @@ struct Conv2d::Impl {
       // tasks start at input rows that are multiples of 16 / gcd(bytes, 16),
       // each holding whole output rows (measured: a task from row 42 of a
       // 518-wide image read its rows shifted, cosine 0.85).
-      const unsigned avail_slices = epb * avail_in / eps;
+      const unsigned avail_slices = std::min(epb * avail_in / eps, maxTaskRows());
       const unsigned A = 16 / std::gcd(row_bytes, 16u), OH = unsigned(d.outH());
       const int pt = int(d.pad_top);
       unsigned o0 = 0;
@@ -731,7 +734,7 @@ struct Conv2d::Impl {
         o0 = o1;
       }
     } else {
-      const unsigned avail_slices = epb * avail_in / eps;
+      const unsigned avail_slices = std::min(epb * avail_in / eps, maxTaskRows());
       if (avail_slices < (rk3576 ? kh : kh + s)) fail("a single input row does not fit the convolution buffer");
       Task first;
       first.top_slice = 0;
@@ -808,7 +811,8 @@ struct Conv2d::Impl {
     if (d.depthwise || pix || d.out_c < 3 * int(wa())) return false;
     const size_t w_bytes = size_t(d.kernel_w) * d.kernel_h * in_c_aligned * d.out_c;
     const size_t in_bytes = size_t(in_c_aligned) * d.in_h * d.in_w;
-    return w_bytes > in_bytes || d.outH() < 3;
+    const int rows = d.keep_channel_split && user.in_h == 1 ? user.outH() : d.outH();
+    return w_bytes > in_bytes || rows < 3;
   }
 
   /// A transposed convolution (kernel == stride, no padding): input row i
@@ -835,7 +839,7 @@ struct Conv2d::Impl {
     if (min_w >= cbuf_banks) fail("deconvolution: one group of kernels does not fit the convolution buffer");
     const unsigned avail_in = cbuf_banks - min_w;
     const bool whole = in_banks_needed <= avail_in;
-    const unsigned max_rows = whole ? H : cbuf_epb * avail_in / eps;
+    const unsigned max_rows = std::min(whole ? H : cbuf_epb * avail_in / eps, maxTaskRows());
     if (max_rows < 1) fail("deconvolution: a single input row does not fit the convolution buffer");
     const unsigned np = std::min(parts, H);
     for (unsigned b = 0; b < np; ++b) {
@@ -874,6 +878,60 @@ struct Conv2d::Impl {
       }
     }
     share = kShareNone;
+  }
+
+  // ---- token rows (RCDL_NPU_FOLD_ROWS) -------------------------------------
+  // A linear layer over M tokens is a 1x1 convolution over one row of M
+  // pixels. A row of the convolution buffer holds 2048 64-byte entries, so
+  // a long one is cut into column bands, and every band streams the weights
+  // again. The same memory is h rows of w pixels ([C/atom][h * w][atom] has
+  // no padding between rows): of those, a task takes as many as fit all the
+  // data banks, and weights that fit beside them are kept between tasks.
+  /// Sets d's input to the h x w with the fewest weight fetches, then the
+  /// fewest tasks, then the widest rows. Leaves d alone where none is better.
+  void foldRow() {
+    // 0: off. 1, the default: for a convolution spread over several cores,
+    // which share the DRAM's bandwidth: no measured model loses. 2 ("all"): on
+    // one core too, where some models lose a little, and the layers' sizes do
+    // not tell which. The output was the same bits in all three for every
+    // model tested, core by core (two cores may round a last fp16 bit apart).
+    static const int mode = [] {
+      const char* e = std::getenv("RCDL_NPU_FOLD_ROWS");
+      if (!e || !*e) return 1;
+      return std::strcmp(e, "0") == 0 ? 0 : std::strcmp(e, "all") == 0 ? 2 : 1;
+    }();
+    // (RK3576: its row limit is not what cuts a row, and its weights are always streamed)
+    if (mode == 0 || (mode == 1 && parts < 2) || rk3576) return;
+    if (d.in_h != 1 || d.in_w < 2 || d.kernel_h != 1 || d.kernel_w != 1 || d.stride != 1 || d.strideH() != 1 ||
+        d.pad_top || d.pad_bottom || d.pad_left || d.pad_right || d.deconv || d.depthwise || d.int4 ||
+        pix || pack_in > 1 || pack_out > 1 || regions() || d.max_pool.enabled || d.float_output)
+      return;
+    const int M = d.in_w;
+    const auto cost = [&] {  // {weight fetches, tasks}
+      const std::vector<Task> ts = rowTasks(kernels);
+      unsigned f = 0;
+      for (const Task& t : ts) f += (t.first_on_core || !t.reuse) ? 1u : 0u;
+      return std::make_pair(f, unsigned(ts.size()));
+    };
+    auto best = cost();
+    if (best.second < 2) return;
+    int bw = M;
+    // The data buffer is read in 64-byte entries, four pixels: a narrower row
+    // leaves part of each unused, and one core then loses more time than the
+    // weights take. Cores that share the DRAM's bandwidth still gain.
+    for (int w = std::min(M / 2, 2047); w >= (parts > 1 ? 1 : 4); --w) {
+      if (M % w != 0 || unsigned(M / w) > maxTaskRows()) continue;
+      d.in_h = M / w;
+      d.in_w = w;
+      if (columnBands() > 1) continue;
+      const auto c = cost();
+      if (c < best) {
+        best = c;
+        bw = w;
+      }
+    }
+    d.in_h = M / bw;
+    d.in_w = bw;
   }
 
   /// The weights as cbuf_ring.h counts them.
@@ -1024,9 +1082,10 @@ struct Conv2d::Impl {
       if (min_w >= banks) fail("one group of kernels does not fit the convolution buffer");
       const unsigned avail_in = banks - min_w;
       const bool whole = in_banks_needed <= avail_in;
-      const unsigned max_slices = whole ? H : epb * avail_in / eps;
-      if (!whole && max_slices < kh) fail("a single input row does not fit the convolution buffer");
-      const unsigned max_out = whole ? OH : (max_slices - kh) / s + 1;
+      const bool one = whole && H <= maxTaskRows();  // (a core's rows in one task)
+      const unsigned max_slices = one ? H : std::min(whole ? H : epb * avail_in / eps, maxTaskRows());
+      if (!one && max_slices < kh) fail("a single input row does not fit the convolution buffer");
+      const unsigned max_out = one ? OH : (max_slices - kh) / s + 1;
       // The same number of tasks in every band, so core 0 can fetch each
       // task's weights for all three (they are the same weights).
       unsigned n = 1;
@@ -2700,11 +2759,10 @@ struct Conv2d::Impl {
     // (a narrow 16-channel map fits 64 rows in a bank) wraps it, and the
     // first output rows read rows already overwritten, differently each run
     // (measured). The vendor runtime gives a task that fits its rows plus
-    // the kernel's: input_height + kh + 1.
+    // the kernel's: input_height + kh + 1. Its limit: tiling.h.
     emit(REG_CNA_CONV_CON2,
          CNA_CONV_CON2_FEATURE_GRAINS(pix ? t.input_height
-                                          : std::min(1023u, std::max(unsigned(50 + d.strideH() + 1),
-                                                                     t.input_height + unsigned(d.extentH()) + 1))));
+                                          : detail::featureGrains(t.input_height, unsigned(d.extentH()), unsigned(d.strideH()))));
     emit(REG_CNA_CONV_CON3,
          CNA_CONV_CON3_CONV_X_STRIDE(d.stride) | CNA_CONV_CON3_CONV_Y_STRIDE(d.strideH()) |
              (d.deconv ? CNA_CONV_CON3_DECONV_X_STRIDE(unsigned(d.deconv) - 1) |
@@ -3362,6 +3420,7 @@ Conv2d::Conv2d(const Device& dev, const Conv2dDesc& desc, const uint8_t* weights
     fail("float_output on an RK3576: at most 6144 input channels (its kernels go 32 at a time): split the layer");
   if (p.rk3576 && p.ringed() && !cbuf::groupFits(p.ringWeights(), std::min(p.kernels, p.wa())))
     fail("RK3576: the weights of " + std::to_string(std::min(p.kernels, p.wa())) + " kernels need more than the 192 KB of convolution buffer there are: split the layer by its input channels into two and add their outputs");
+  p.foldRow();
   p.splitTasks();
   p.cutForBuffer();
   if (d.max_pool.enabled && p.tasks.size() != 1)

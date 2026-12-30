@@ -26,7 +26,7 @@ def test_contexts_that_begin_together_start_the_pool_once(tmp_path):
         subprocess.run(
             ["c++", "-std=gnu++17", "-O2", "-I", str(ROOT / "include"), "-I", str(npu),
              "-I", str(ROOT / "src"), str(ROOT / "tests" / "native" / "npu_pool_test.cc"), str(npu / "cpu_ops.cc"),
-             str(npu / "cpu_index.cc"), "-lpthread", "-o", str(exe)],
+             str(npu / "cpu_check.cc"), str(npu / "cpu_index.cc"), "-lpthread", "-o", str(exe)],
             check=True, capture_output=True, text=True,
         )
     except OSError as e:
@@ -81,7 +81,7 @@ def test_contexts_of_a_model_make_their_first_runs_together():
     crashed on an RK3588S, so a pass here says little about it: the test above is the sure one.)"""
     pytest.importorskip("rcdl")
     import rcdl
-    model = bm.require_model(f"yolov8n_{'rk3576' if rcdl.npu_core_count() == 2 else 'rk3588'}.rnpu")
+    model = bm.require_model("yolov8n_rk3588.rnpu")
     p = subprocess.run([sys.executable, "-c", _TOGETHER, model, "100"], capture_output=True, text=True, timeout=600)
     print("\n" + p.stdout)
     assert p.returncode == 0, p.stdout + p.stderr

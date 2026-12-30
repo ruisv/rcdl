@@ -219,6 +219,38 @@ void testTransposeSwap2D() {
   check(std::memcmp(ref.data(), got.data(), ref.size() * sizeof(float)) == 0, "transposeSwap2DBlocks bit-exact");
 }
 
+// A group normalisation's sums, eight groups side by side: the values of the plain loop over each group.
+void testGroupStats() {
+  std::mt19937 r(5);
+  bool ok = true;
+  for (int t = 0; t < 600; ++t) {
+    const int64_t cg = 1 + int64_t(r() % 4), S = 1 + int64_t(r() % 70), len = cg * S, n = 1 + int64_t(r() % 8);
+    const int64_t groups = t % 2 ? cpu_opt::kStatGroups : n;
+    std::normal_distribution<float> g(t % 5 == 1 ? 1e4f : 0.f, t % 5 == 2 ? 1e-20f : 3.f);
+    std::vector<float> x(size_t(groups * len)), m(static_cast<size_t>(S));
+    for (float& f : x) f = t % 5 == 3 && r() % 40 == 0 ? 1e30f : g(r);
+    for (float& f : m) f = r() % 4 ? 1.f : (r() % 2 ? 0.f : 0.37f);
+    const float* M = r() % 2 ? m.data() : nullptr;
+    const double count = t % 50 == 0 ? 0.0 : double(len);
+    double s[cpu_opt::kStatGroups], v[cpu_opt::kStatGroups];
+    cpu_opt::groupStats(x.data(), groups, cg, S, M, count, s, v);
+    for (int64_t i = 0; i < groups; ++i) {
+      double a = 0, b = 0;
+      const float* p = x.data() + i * len;
+      for (int64_t c = 0; c < cg; ++c)
+        for (int64_t k = 0; k < S; ++k) a = std::fma(double(p[c * S + k]), double(M ? M[k] : 1.f), a);
+      const double mean = count > 0 ? a / count : 0.0;
+      for (int64_t c = 0; c < cg; ++c)
+        for (int64_t k = 0; k < S; ++k) {
+          const double d = (double(p[c * S + k]) - mean) * (M ? M[k] : 1.f);
+          b = std::fma(d, d, b);
+        }
+      ok = ok && same(&a, &s[i], sizeof a) && same(&b, &v[i], sizeof b);
+    }
+  }
+  check(ok, "groupStats bit-exact");
+}
+
 }  // namespace
 
 int main() {
@@ -228,6 +260,7 @@ int main() {
   testRowsLayoutRoundtrip();
   testRowsHalfToFloatBinOp();
   testTransposeSwap2D();
+  testGroupStats();
   if (failures == 0) {
     std::printf("npu_cpu_opt_test: ALL PASSED\n");
     return 0;

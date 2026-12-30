@@ -1190,6 +1190,9 @@ inputs, outputs, tensors and nodes. The version is 3, or 4 when a weight blob
 of 64 KiB or more repeats and is stored once (ALBERT's repeated layer in
 Kokoro). Every shape is static, the NPU nodes carry their integer or fp16
 weights and quantization, and the CPU nodes keep their ONNX operator names with
-resolved attributes. In Python, `rnpu.mpack.loads(open(path, "rb").read())`
-returns the tree for inspection. The format, and how the runtime loads and
-schedules it, are described in [NPU_RUNTIME.md](NPU_RUNTIME.md).
+resolved attributes; `compiler` says which version of RCDL made the file. A
+file of a newer compiler that an older RCDL would run wrongly gets a higher
+format version, and the older one refuses it and says so. In Python,
+`rnpu.mpack.loads(open(path, "rb").read())` returns the tree for inspection.
+The format, and how the runtime loads and schedules it, are described in
+[NPU_RUNTIME.md](NPU_RUNTIME.md).

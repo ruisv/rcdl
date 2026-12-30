@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <random>
 #include <vector>
 
@@ -24,7 +25,33 @@ static void same(const char* what, const std::vector<T>& a, const std::vector<T>
   std::printf("%s (%zu, %zu): differs\n", what, n1, n2);
 }
 
+/// Infinity in a table's output (integers times its step) is its last value on the CPU, in real values infinity.
+static void tableEnds() {
+  const float inf = std::numeric_limits<float>::infinity();
+  for (const float s : {1.f / 4096, 0.3f, 1.f})
+    for (const size_t HW : {size_t(5), size_t(16)}) {
+      const size_t C = 24;
+      std::vector<uint16_t> h(HW * C);
+      std::vector<float> rows(HW * C), want(HW * C), planes(HW * 8), wp(HW * 8);
+      for (size_t g = 0; g < C / 8; ++g)
+        for (size_t m = 0; m < HW; ++m)
+          for (size_t j = 0; j < 8; ++j) {
+            const uint16_t v = (m + j) % 4 == 0 ? 0x7c00 : (m + j) % 4 == 1 ? 0xfc00 : (m + j) % 4 == 2 ? 0x7bff : toHalf(-3.f);
+            h[(g * HW + m) * 8 + j] = v;
+            const float end = s == 1.f ? inf : 65504.f * s;
+            const float w = v == 0x7c00 ? end : v == 0xfc00 ? -end : fromHalf(v) * s;
+            want[m * C + g * 8 + j] = w;
+            if (g == 0) wp[j * HW + m] = w;
+          }
+      layout::rowsHalfToFloat(h.data(), rows.data(), HW, C, 0, HW, s);
+      layout::halfToFloat(h.data(), planes.data(), HW, 8, 0, HW, s);
+      same("rowsHalfToFloat, infinite", rows, want, HW, C);
+      same("halfToFloat, infinite", planes, wp, HW, 8);
+    }
+}
+
 int main() {
+  tableEnds();
   std::mt19937 rng(3);
   std::normal_distribution<float> nd(0.f, 20.f);
   for (size_t HW : {1u, 15u, 16u, 100u, 256u, 271u, 1024u, 1500u})
