@@ -229,6 +229,9 @@ becomes an NPU operator:
    into the convolution that finishes last.
 4. Max pools, additions, upsampling, concatenation, splits and slices along
    channels, sums over channels, and free transposes and reshapes.
+5. fp16: a sum of a convolution's or linear layer's output goes into that
+   convolution, once it is known which tensors hold multiples of a lookup
+   table's step.
 
 Concatenations and splits become channel slices of one buffer. In int8 their
 slices start at multiples of 16 channels, and in fp16 at multiples of 8. One
@@ -331,7 +334,7 @@ model, and `OUT` is the `.rnpu` to write.
 | Option | Default | What it does |
 |---|---|---|
 | `--legal 0\|1\|all` | `RNPU_LEGAL`, else `1` | Which operators without an NPU unit are rewritten with the units the NPU has (see [Legalization](#legalization)). `0`: none. `1`: those not measured slower than the CPU's own operator. `all`: every one that can be. |
-| `--lut-once` | off | Load the lookup table once a run. Hard sigmoids of small outputs (at most 65536 values, squeeze-and-excitation gates) run without the table, as the EW stage's minimum with ones and a ReLU, which is exact. Every hard swish then shares one table step, the coarsest the sample needs. It means fewer NPU tasks, at the cost of coarser steps. |
+| `--lut-once` | off | Load the lookup table once a run. Hard sigmoids of small outputs (at most 65536 values, squeeze-and-excitation gates) run without the table, as the EW stage's minimum with ones and a ReLU, which is exact; so does a `Clip(0, hi)` (ReLU6) of as few values, as the minimum with `hi`. Every hard swish then shares one table step, the coarsest the sample needs. It means fewer NPU tasks, at the cost of coarser steps. |
 | `--gate-step-max STEP` | off | An activation x·g(x) (GELU, SiLU, Mish, HardSwish) whose table would hold its outputs in steps coarser than STEP is computed as x times its gate instead: g from a table in steps of 2^-13, the product on the DPU. The table truncates its interpolated outputs to whole steps, which biases large outputs. Example: `--gate-step-max 0.00390625` (2^-8). |
 | `--cpu-attention` | off | Products of two activations (attention's scores and values) stay on the CPU. fp16 only: in an int8 build, attention runs on the NPU only with `--int8-linear`, and this option does not change that. |
 | `--ksplit-linear K` | off | A linear layer over more than K input channels runs as several convolutions over slices of K / 2 channels or fewer, each adding the one before it. Whole, such a layer's weights pass through the convolution buffer again for every narrow band of tokens the buffer has room for. A vision transformer's MLP projects 4,304 channels back to 1,152; over 1,024 tokens that takes 51.5 ms whole and 7.6 ms in five slices (`2048`). The partial sums are rounded to fp16 between slices, so the outputs change slightly: the relative error of that layer goes from 2.1e-4 to 3.6e-4. A layer with an activation after it gets the activation as a depthwise convolution of its own. Without this option a layer of 1,536 channels or more after token sequences is split into groups of about 512 already (`RNPU_WIDE`); with it, widths that such equal groups do not divide are left to it. |
@@ -743,7 +746,7 @@ condition fails, the node runs on the CPU.
 | `AveragePool` | As a depthwise convolution (kernel ≤ 16, stride ≤ 7). In int8 a pool that excludes the padding its windows reach takes a factor per output row and column; in fp16 that form comes through legalization. |
 | `GlobalAveragePool`, `ReduceMean` over H and W | A map up to 16×16 in one step; larger maps through staged block means. |
 | `Gemm` / `MatMul` of one vector `[1, K]` by constant weights | A 1x1 convolution. |
-| `Add` of two tensors of one shape | int8 and fp16 (int8 also `Mul` and `Max`). In int8 a residual Add (and its ReLU) goes into the convolution that finishes last, if that convolution has no activation and is not depthwise. |
+| `Add` of two tensors of one shape | int8 and fp16 (int8 also `Mul` and `Max`). In int8 a residual Add (and its ReLU) goes into the convolution that finishes last, if that convolution has no activation and is not depthwise. In fp16 the same, for an ordinary convolution or a linear layer whose output nothing else reads, unless an operand comes from a lookup table (its values are multiples of the table's step). |
 | Per-channel scale and shift (BatchNormalization, Mul / Add / Sub / Div by a constant) after an NPU tensor | fp16: always. int8: with an activation after it, or alone between two NPU operators (otherwise one more requantization would cost accuracy). |
 | An activation alone after an NPU tensor | As an identity depthwise convolution with the activation. In int8, not when its result is a model output (`RNPU_INT8_HEAD_ACT`). |
 | `Resize` nearest ×2, ×4, ×8, ×16 | A chain of ×2. |

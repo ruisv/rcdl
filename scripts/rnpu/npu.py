@@ -502,11 +502,11 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
          amax=None, int8_linear=False, pc_outputs=False, int8_gates=False, lut_once=False, npu_until=None,
          int8_se16=False, gate_step_max=None, ksplit_linear=0, apart=(), target="both"):
     """Decides which ONNX nodes become NPU nodes. Returns the Plan. With
-    fp16, the float path: convolutions with ReLU, LeakyReLU or PReLU (the
-    lookup table, the fused addend and the DPU-only operators are int8 only
-    so far), and views; everything else on the CPU. apart: by their
-    output, concats whose inputs do not share a buffer, and additions no
-    convolution takes in."""
+    fp16, the float path: the activations' tables hold multiples of a step
+    (P.f16s), and a sum goes into its convolution at the end (fuse_sums).
+    apart: by their output, concats whose inputs do not share a buffer, and
+    additions no convolution takes in. target: "rk3576" chooses a large
+    convolution's slices for that chip."""
     P = Plan(g, ranges, act_q, wq, pixel_input, fp16)
     atom = 8 if fp16 else 16  # channels per 16-byte atom
     # --float-outputs: the convolutions that make a graph output (through
@@ -1744,50 +1744,32 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
     # A residual Add(conv, other) [+ Relu] goes into the convolution that
     # finishes last (its other input is then ready), if it has no
     # activation and nothing else reads it; else it is an NPU Add of its own.
+    # (int8. In fp16 once every unit is settled: fuse_sums.)
     conv_by_out = {op.out: op for op in P.ops if op.kind == "conv"}
     for n in g.nodes:
-        if id(n) in taken or n.op != "Add" or len(n.inputs) != 2 or n.outputs[0] in apart:
-            continue
-        if fp16 and P.q(n.outputs[0])[0] != 1.0:
+        if fp16 or id(n) in taken or n.op != "Add" or len(n.inputs) != 2 or n.outputs[0] in apart:
             continue
         cands = []
         for t, other in ((n.inputs[0], n.inputs[1]), (n.inputs[1], n.inputs[0])):
             op = conv_by_out.get(t)
-            out_sh = g.shape.get(n.outputs[0])
-            if op is None or op.act != ACT_NONE or op.relu or getattr(op, "prelu", None) or \
-                    op.add is not None or readers(t) != 1 or other == t or other in g.consts or \
-                    out_sh is None or g.shape.get(other) != out_sh or g.shape.get(t) != out_sh or \
-                    getattr(op, "gap", False) or op.dw or getattr(op, "bf16", False) or getattr(op, "packed_input", False):
-                continue
-            if fp16:
-                if P.q(t)[0] != 1.0 or P.q(other)[0] != 1.0:
-                    continue
-                if not (is_act4(other) or (t in P.rows and other in P.rows)):
-                    continue
-            elif not is_act4(other):
-                continue
-            # (A depthwise convolution with an addend hangs the NPU: measured.)
-            cands.append((order[id(op.anchor)], op, other))
+            if op is not None and op.act == ACT_NONE and not op.relu and not getattr(op, "prelu", None) and \
+                    op.add is None and readers(t) == 1 and \
+                    other != t and other in g.shape and g.shape[other] == g.shape[n.outputs[0]] == g.shape[t] and \
+                    is_act4(other) and not getattr(op, "gap", False) and not op.dw:
+                # (A depthwise convolution with an addend hangs the NPU: measured.)
+                cands.append((order[id(op.anchor)], op, other))
         if not cands:
             continue
         _, op, other = max(cands, key=lambda c: c[0])
-        prev_out = op.out
         op.members.append(n)
         taken.add(id(n))
         op.add, op.out = other, n.outputs[0]
         op.ins = op.ins[:1] + [other]
-        if prev_out in P.rows:
-            P.rows.add(op.out)
-        conv_by_out[op.out] = op
         r = single_reader(op.out, "Relu")
         if r is not None and id(r) not in taken:
             op.members.append(r)
             taken.add(id(r))
-            prev_out = op.out
             op.out, op.relu = r.outputs[0], True
-            if prev_out in P.rows:
-                P.rows.add(op.out)
-            conv_by_out[op.out] = op
         op.anchor = op.members[-1]
 
     # 2. Pools, additions, upsampling, concat / split views, reshapes.
@@ -2056,6 +2038,42 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
             if P.f16s == before:
                 break
 
+    def fuse_sums():
+        """fp16: a sum the NPU makes of a convolution's (or linear layer's)
+        output that nothing else reads goes into that convolution's EW stage:
+        no pass of its own through the memory, and the convolution's result
+        is not rounded to fp16 before the addition. Only here, once restep()
+        has settled every unit: the EW stage adds the other operand's numbers
+        as they are, and a map cut out of a lookup table's output (YOLO11's
+        attention block, a Split) is known to hold multiples of the table's
+        step only after the passes above. Of two convolutions the one that
+        runs last. Only convolutions by weights, as they are tested: no
+        depthwise one (with an addend it hangs the NPU, measured), no
+        transposed or dilated one, no mean or copy the planner made."""
+        made = {op.out: op for op in P.ops if op.kind == "conv"}
+        for s in sorted((op for op in P.ops if op.kind == "add" and not op.mul and len(op.ins) == 2),
+                        key=lambda op: order[id(op.anchor)]):
+            if s.out in apart or any(P.q(t)[0] != 1.0 for t in (*s.ins, s.out)):
+                continue
+            cands = []
+            for t, other in (s.ins, s.ins[::-1]):
+                c = made.get(t)
+                if c is None or t == other or t in apart or readers(t) != 1 or c.rows != s.rows or \
+                        not any(m.op in ("Conv", "MatMul", "Gemm") for m in c.members) or c.act != ACT_NONE or \
+                        c.relu or c.add is not None or c.dw or c.pix or any(
+                            getattr(c, a, None) for a in ("prelu", "lut_step", "gap", "ones", "ident", "copy", "gn", "dil",
+                                                          "deconv", "row_scale", "col_scale", "post_mul")):
+                    continue
+                cands.append((order[id(c.anchor)], c, other))
+            if not cands:
+                continue
+            _, c, other = max(cands, key=lambda k: k[0])
+            P.ops.remove(c)
+            P.ops[P.ops.index(s)] = c
+            c.members, c.anchor = c.members + s.members, s.anchor
+            c.ins, c.add, c.out, c.relu = [c.ins[0], other], other, s.out, s.relu
+            made[c.out] = c
+
     if fp16:
         restep()
         elementwise_pass()
@@ -2070,6 +2088,7 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
                 break
             elementwise_pass()
         restep()
+        fuse_sums()
 
     # 3. Views: concat inputs and split outputs are slices of one buffer, at
     #    channel offsets in multiples of 16, all with one quantization. Drop

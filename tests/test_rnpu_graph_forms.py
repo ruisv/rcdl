@@ -1098,20 +1098,24 @@ def test_a_frame_mask_over_a_long_row(C, L, tmp_path):
 
 
 @board
-def test_a_sum_of_two_long_rows_on_the_npu(tmp_path):
-    """a + b of two [1, C, 61441] maps the NPU makes (the DPU alone, its
-    cube width 13 bits): column bands of the one row."""
+@pytest.mark.parametrize("apart", [True, False])
+def test_a_sum_of_two_long_rows_on_the_npu(tmp_path, apart):
+    """a + b of two [1, C, 61441] maps the NPU makes, in column bands of the
+    one row: the DPU alone (its cube width 13 bits) where both have an
+    activation, else in the convolution's EW stage."""
     rng = np.random.default_rng(5)
     C, L = 64, 61441
     ws = [(rng.standard_normal((C, C, 1)) / np.sqrt(C)).astype(np.float32) for _ in range(3)]
-    m = _model([h.make_node("Conv", ["x", "w0"], ["a"], kernel_shape=[1]), h.make_node("Conv", ["x", "w1"], ["b"], kernel_shape=[1]),
-                h.make_node("Add", ["a", "b"], ["s"]), h.make_node("Conv", ["s", "w2"], ["y"], kernel_shape=[1])],
+    act = [h.make_node("Sigmoid", ["a_"], ["a"]), h.make_node("Sigmoid", ["b_"], ["b"])] if apart else []
+    s = "_" if apart else ""
+    m = _model([h.make_node("Conv", ["x", "w0"], ["a" + s], kernel_shape=[1]), h.make_node("Conv", ["x", "w1"], ["b" + s], kernel_shape=[1])] +
+               act + [h.make_node("Add", ["a", "b"], ["s"]), h.make_node("Conv", ["s", "w2"], ["y"], kernel_shape=[1])],
                [h.make_tensor_value_info("x", T.FLOAT, [1, C, L])], [h.make_tensor_value_info("y", T.FLOAT, [1, C, L])],
                [nh.from_array(w, f"w{k}") for k, w in enumerate(ws)])
     x = rng.standard_normal((1, C, L)).astype(np.float32)
     want = _ort(m, [x])[0]
     got, text = _compile_run(m, tmp_path, [x], ["--precision", "fp16", "--plain-inputs", "--input-type", "f32"])
-    assert "NpuAdd" in text and " Add:" not in text, text
+    assert ("NpuAdd" in text) == apart and " Add:" not in text, text
     assert _cos(got[0], want) > 0.9999
 
 
