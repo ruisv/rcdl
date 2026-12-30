@@ -404,11 +404,12 @@ The model's methods:
 - `stream_chat(...)` yields the reply's raw text as it is written.
 - `reply(...)` gives it with the thinking apart from the text, and stop texts: iterate for `("reasoning" | "content", text)`,
   then read `message` (tool calls included), `finish_reason`, `prompt_tokens`, `cached_tokens`, `new_tokens` and
-  `thinking_tokens`. `cancel()` ends it from any thread, at the next token (a prompt that is being read is read to its end).
-  `rcdl.llm.client.reply()` does the same with a server; there the iteration ends at once, or, while the
-  connection is still being made, as soon as it stands or has failed.
+  `thinking_tokens`. Call `cancel()` from any thread to stop at the next prompt block boundary
+  (`prefill_chunk`, 64 tokens by default) or generated token. The client of a server,
+  `rcdl.llm.client.reply()`, ends iteration immediately once connected or once the connection attempt fails.
 - `generate(prompt, ...)` and `stream(prompt, ...)` take a raw prompt, without the chat template.
-- `generate_ids(ids, ...)` works on token ids.
+- `generate_ids(ids, ...)` works on token ids. It and the streaming methods accept
+  `cancelled=event.is_set` for a `threading.Event` that another thread can set.
 - `encode(text)` and `decode(ids)` convert between text and token ids. `chat_prompt(messages)`
   returns the prompt the chat template renders.
 - `reset()` empties the context. `position` is how many tokens the context holds.
@@ -419,10 +420,28 @@ The model's methods:
   - `save()` and `restore(state)` save and restore a context;
   - `timing()` shows where the time went.
 
+**Cancelling a prompt.** On one board, `reply.cancel()`, a batch job's `close()` and
+`cancelled` stop prefill after at most the current block. The engine discards any work on the
+overlapping block and clears the current sequence. Other sequences and complete saved prefixes
+are still usable. The same applies to image rows and speculative models. Image encoding itself
+finishes the current image. With `front` (a model split across boards), an ongoing feed finishes
+before cancellation takes effect.
+
+In C++, use `Model::feedCancellable` or `feedMixedCancellable` with a quick check such as
+`[&] { return stop.load(); }` for an atomic flag. In Python the native `feed`, `feed_sample`
+and `feed_mixed` take `cancelled`. These low-level options require one board. The check
+runs on the thread calling the model and must never call the model itself. Cancellation returns `nullptr`
+in C++ or `None` in Python, without sampling a token.
+
 The chat template is the model's own, rendered in Python. The tests check it byte for byte
 against the checkpoint's Jinja template.
 
 ## An OpenAI-compatible server
+
+The server checks for a disconnect during prefill and generation, even before writing a
+response. This applies to both completion endpoints with or without streaming or batching.
+Keep the sending side of the connection open until the reply arrives. The server treats an
+end of input as cancellation.
 
 The server closes a connection when a single response write takes longer than 30 seconds.
 Use `--write-timeout SECONDS` to change that limit. It applies separately to each write,

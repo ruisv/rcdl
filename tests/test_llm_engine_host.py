@@ -108,3 +108,18 @@ def test_threads_overlap_and_pruning_change_no_bit(dump, tmp_path, monkeypatch, 
     assert len(got[0]) > 100_000
     for i, g in enumerate(got[1:], 1):
         assert g == got[0], f"run {i} differs from one thread, one block at a time"
+
+
+def test_cancel_prompt(dump, tmp_path, monkeypatch):
+    """Each prefill schedule with and without a draft layer, images, saved state and another sequence."""
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    src.mkdir()
+    with monkeypatch.context() as mp:
+        mp.setattr(ck.cv, "write_safetensors", _small)
+        MODELS["qwen35"](src)
+    ck.cv.convert(str(src), str(dst), "w8")
+    exe = tmp_path / "cancel"
+    objs = [str(dump.parent / (Path(s).name + ".o")) for s in SOURCES[:-1]]
+    subprocess.run(["c++", "-std=gnu++17", "-O3", "-pthread", "-I", str(ROOT / "include"),
+                    str(ROOT / "tests/native/llm_cancel.cc"), *objs, "-o", str(exe)], check=True)
+    subprocess.run([str(exe), str(dst)], check=True, timeout=60)

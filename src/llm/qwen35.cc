@@ -1080,6 +1080,7 @@ struct Model::State::Data {
 };
 
 struct Model::Impl {
+  using CancelCheck = std::function<bool()>;
   // The NPU command sets: one token, two (a speculative step: the token and
   // its draft), a block of LoadOptions::prefill_chunk. One set of weights.
   // kTail16/32/48: smaller passes sharing kOne's weights for short prompt tail blocks.
@@ -3136,7 +3137,7 @@ struct Model::Impl {
   /// Model::feedMixed: one prompt of tokens and given rows (an image's), in blocks as feed() takes a
   /// prompt, each row as feeding it alone gives.
   void feedMixed(const int32_t* ids, int n, const float* rows, const int32_t* pos3, int32_t placeholder,
-                 const float* deepstack = nullptr, int num_deepstack = 0) {
+                 const float* deepstack = nullptr, int num_deepstack = 0, const CancelCheck* cancel = nullptr) {
     if (n <= 0) fail("feedMixed: no positions");
     if (!opt.front.empty()) fail("feedMixed: every layer on this board (feedEmbeddings across two)");
     if (rotated && !s0) fail("feedMixed: the model's residual rotation signs are missing (convert it again)");
@@ -3165,7 +3166,7 @@ struct Model::Impl {
       DeepStackGuard ds(*this, num_deepstack > 0 && given > 0 ? deepstack : nullptr, map.empty() ? nullptr : map.data(),
                         num_deepstack > 0 && given > 0 ? num_deepstack : 0, given, pos,
                         rot_buf.empty() ? nullptr : rot_buf.data());
-      feed(tok.data(), n, nullptr, emb.data(), pos3);
+      feed(tok.data(), n, nullptr, emb.data(), pos3, cancel);
     } catch (...) {
       emb_from = nullptr;
       throw;
@@ -4287,12 +4288,16 @@ struct Model::Impl {
   /// the rows that board sends (it was given the whole prompt, and sends each block as its
   /// layers finish it); on the front board (`out`), a block ends by being sent.
   void feedOverlap(const int32_t* ids, int n, float* all_logits, const float* emb, const int32_t* pos3,
-                   Link* out = nullptr) {
+                   Link* out = nullptr, const CancelCheck* cancel = nullptr) {
     const int C = pass[kBlock].M, nb = (n + C - 1) / C, pos_start = pos;
     std::vector<int> done(size_t(nb), 0);  // per block: its layers done, L1 + 1 once it has ended
     std::mutex mu;
     std::condition_variable cv;
     std::exception_ptr err;
+    // Run even the helper's checks on the caller (Python callbacks can be expensive on a
+    // new thread). Under mu, at most one is pending: a block cannot finish until the preceding
+    // block's end is visible. Check it on the caller's next layer, before it can finish too.
+    bool check_pending = false;
     std::vector<float> arrived;  // behind a front board: its rows of every block,
     std::vector<char> got;       // and which blocks have come
     std::thread reader;
@@ -4339,6 +4344,10 @@ struct Model::Impl {
           for (int l = L0; l <= L1; ++l) {
             cv.wait(cpu, [&] { return err || b == 0 || done[size_t(b - 1)] > l; });
             if (err) break;
+            if (!which && check_pending) {
+              check_pending = false;
+              if ((*cancel)()) throw Cancelled{};
+            }
             if (l < L1) {
               layerForward(layers[size_t(l - L0)], k, rows, pos0, hr, false);
               if (ds_data && l < ds_num) addDeepStack(l, pos0, rows, hr);
@@ -4358,6 +4367,10 @@ struct Model::Impl {
               finishBlock(rows, k, hr, all_logits ? all_logits + size_t(d0) * V : nullptr, false,
                           b == nb - 1 || all_logits);
               if (mtp) mtpAfterBlock(ids + d0, rows, k == kBlock2 ? kBlock2 : kBlock);
+              if (cancel) {
+                if (which) check_pending = true;
+                else if ((*cancel)()) throw Cancelled{};
+              }
             }
             done[size_t(b)] = l + 1;
             cv.notify_all();
@@ -4384,6 +4397,7 @@ struct Model::Impl {
       if (front) front.reset();  // the two boards are out of step: reset() connects again
       std::rethrow_exception(err);
     }
+    if (check_pending && (*cancel)()) throw Cancelled{};  // the helper finished the last block
     pos = pos_start + n;
   }
 
@@ -4753,7 +4767,32 @@ struct Model::Impl {
     mtp_t.clear();
   }
 
-  void feed(const int32_t* ids, int n, float* all_logits, const float* emb = nullptr, const int32_t* pos3 = nullptr) {
+  struct Cancelled {};
+
+  template <class Feed>
+  const float* cancellable(const CancelCheck& cancelled, Feed run) {
+    if (!opt.front.empty() || opt.front_layers) fail("cancellable prefill needs every layer on this board");
+    auto discard = [&] {
+      reset();
+      for (AttnNpu& a : attn_npu) a.synced = 0;
+      last_h.clear();
+      std::fill(logits.begin(), logits.end(), 0.f);
+    };
+    try {
+      if (cancelled && cancelled()) throw Cancelled{};
+      run(cancelled ? &cancelled : nullptr);
+      return logits.data();
+    } catch (const Cancelled&) {
+      discard();
+      return nullptr;
+    } catch (...) {
+      discard();
+      throw;
+    }
+  }
+
+  void feed(const int32_t* ids, int n, float* all_logits, const float* emb = nullptr, const int32_t* pos3 = nullptr,
+            const CancelCheck* cancel = nullptr) {
     if (n <= 0) fail("feed: no tokens");
     needHead();
     if (L1 != NL) fail("this board runs the model's first layers for another one (serveFront()), not the model");
@@ -4766,7 +4805,7 @@ struct Model::Impl {
     const auto t0 = Clock::now();
     const int C = pass[kBlock].M;
     if (opt.overlap && !capture && n > C) {
-      feedOverlap(ids, n, all_logits, emb, pos3);
+      feedOverlap(ids, n, all_logits, emb, pos3, nullptr, cancel);
     } else {
       for (int done = 0; done < n;) {
         const int rows = std::min(C, n - done);
@@ -4774,6 +4813,7 @@ struct Model::Impl {
               emb ? emb + size_t(done) * H : nullptr, pos3 ? pos3 + size_t(done) * 3 : nullptr,
               done + rows == n || all_logits);
         if (mtp) mtpAfterBlock(ids + done, rows);
+        if (cancel && (*cancel)()) throw Cancelled{};
         done += rows;
       }
     }
@@ -5099,6 +5139,10 @@ const float* Model::feed(const int32_t* ids, int n) {
   return p_->logits.data();
 }
 
+const float* Model::feedCancellable(const int32_t* ids, int n, const std::function<bool()>& cancelled) {
+  return p_->cancellable(cancelled, [&](const auto* check) { p_->feed(ids, n, nullptr, nullptr, nullptr, check); });
+}
+
 void Model::feedAll(const int32_t* ids, int n, float* logits) {
   if (!logits) fail("feedAll: no output");
   p_->feed(ids, n, logits);
@@ -5206,6 +5250,14 @@ const float* Model::feedMixedDeepStack(const int32_t* ids, int n, const float* r
                               const float* deepstack, int num_deepstack) {
   p_->feedMixed(ids, n, rows, pos3, placeholder, deepstack, num_deepstack);
   return p_->logits.data();
+}
+
+const float* Model::feedMixedCancellable(const int32_t* ids, int n, const float* rows, const int32_t* pos3,
+                                         int32_t placeholder, const std::function<bool()>& cancelled,
+                                         const float* deepstack, int num_deepstack) {
+  return p_->cancellable(cancelled, [&](const auto* check) {
+    p_->feedMixed(ids, n, rows, pos3, placeholder, deepstack, num_deepstack, check);
+  });
 }
 
 void Model::deleteKVRange(int32_t deleteStart, int32_t deleteLen, int32_t posDelta) {

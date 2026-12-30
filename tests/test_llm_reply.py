@@ -129,10 +129,10 @@ def test_local_cancel_before_the_first_piece(stub, monkeypatch, during):
     entered, resume = threading.Event(), threading.Event()
     pick = stub._m.feed_sample
 
-    def paused(ids, sampler):
+    def paused(ids, sampler, **kw):
         entered.set()
         assert resume.wait(5)
-        return pick(ids, sampler)
+        return pick(ids, sampler, **kw)
 
     stub.say("One sentence.")
     r = stub.reply(USER)
@@ -161,7 +161,7 @@ def test_cancel_from_another_thread(ask, stub):
     import threading
     import time
     pick = stub._m.feed_sample
-    stub._m.feed_sample = lambda ids, sampler: time.sleep(0.02) or pick(ids, sampler)
+    stub._m.feed_sample = lambda ids, sampler, **kw: time.sleep(0.02) or pick(ids, sampler, **kw)
     for reply, first in (("one two three " * 40, "one"), ("go " + CALL * 20, "go")):
         stub.say(reply)
         r = ask(tools=TOOLS)
@@ -188,7 +188,7 @@ def test_cancel_before_the_server_answers(stub, monkeypatch):
     url = f"http://127.0.0.1:{srv.server_address[1]}"
     stub.say("one two three " * 40)
     fed, pick = [], stub._m.feed_sample
-    stub._m.feed_sample = lambda ids, sampler: fed.append(1) or pick(ids, sampler)
+    stub._m.feed_sample = lambda ids, sampler, **kw: fed.append(1) or pick(ids, sampler, **kw)
 
     def cancelled_after(seconds):
         r, out, errors = client.reply(url, USER), [], []

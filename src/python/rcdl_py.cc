@@ -7,6 +7,7 @@
 
 #include <nanobind/nanobind.h>
 #include <nanobind/ndarray.h>
+#include <nanobind/stl/function.h>
 #include <nanobind/stl/map.h>
 #include <nanobind/stl/optional.h>
 #include <nanobind/stl/pair.h>
@@ -6209,15 +6210,20 @@ NB_MODULE(rcdl_py, m) {
           "state"_a, "Returns the context to a saved one.")
       .def(
           "feed",
-          [](rcdl::llm::Model& x, const std::vector<int32_t>& ids) {
+          [](rcdl::llm::Model& x, const std::vector<int32_t>& ids, const std::function<bool()>& cancelled)
+              -> std::optional<nb::ndarray<nb::numpy, float>> {
             const float* l;
             {
               nb::gil_scoped_release nogil;
-              l = x.feed(ids.data(), static_cast<int>(ids.size()));
+              const int n = static_cast<int>(ids.size());
+              l = cancelled ? x.feedCancellable(ids.data(), n, cancelled) : x.feed(ids.data(), n);
             }
+            if (!l) return std::nullopt;
             return ownedArray<float>(l, {static_cast<size_t>(x.info().vocab)});
           },
-          "ids"_a, "Appends tokens to the context -> the logits after the last (float32 [vocab]).")
+          "ids"_a, "cancelled"_a = nb::none(),
+          "Appends tokens -> last logits (float32 [vocab]). On one board, cancelled() is checked at block "
+          "boundaries. True clears this sequence and returns None.")
       .def(
           "feed_embeddings",
           [](rcdl::llm::Model& x, nb::ndarray<const float, nb::ndim<2>, nb::c_contig, nb::device::cpu> rows,
@@ -6250,7 +6256,8 @@ NB_MODULE(rcdl_py, m) {
           [](rcdl::llm::Model& x, nb::ndarray<const int32_t, nb::ndim<1>, nb::c_contig, nb::device::cpu> ids,
              nb::ndarray<const float, nb::ndim<2>, nb::c_contig, nb::device::cpu> rows,
              nb::ndarray<const int32_t, nb::ndim<2>, nb::c_contig, nb::device::cpu> pos3, int32_t placeholder,
-             std::optional<nb::ndarray<const float, nb::ndim<3>, nb::c_contig, nb::device::cpu>> deepstack) {
+             std::optional<nb::ndarray<const float, nb::ndim<3>, nb::c_contig, nb::device::cpu>> deepstack,
+             const std::function<bool()>& cancelled) -> std::optional<nb::ndarray<nb::numpy, float>> {
             const int n = static_cast<int>(ids.shape(0));
             const size_t H = static_cast<size_t>(x.info().hidden);
             size_t given = 0;
@@ -6268,14 +6275,17 @@ NB_MODULE(rcdl_py, m) {
             const float* l;
             {
               nb::gil_scoped_release nogil;
-              l = x.feedMixedDeepStack(ids.data(), n, rows.data(), pos3.data(), placeholder, ds_ptr, ds_num);
+              l = cancelled ? x.feedMixedCancellable(ids.data(), n, rows.data(), pos3.data(), placeholder,
+                                                     cancelled, ds_ptr, ds_num)
+                            : x.feedMixedDeepStack(ids.data(), n, rows.data(), pos3.data(), placeholder, ds_ptr, ds_num);
             }
+            if (!l) return std::nullopt;
             return ownedArray<float>(l, {static_cast<size_t>(x.info().vocab)});
           },
-          "ids"_a, "rows"_a, "pos3"_a, "placeholder"_a, "deepstack"_a = nb::none(),
+          "ids"_a, "rows"_a, "pos3"_a, "placeholder"_a, "deepstack"_a = nb::none(), "cancelled"_a = nb::none(),
           "Tokens and given rows (an image's: a negative id each, in order) in one prompt, at rotary positions pos3 "
           "([n, 3] int32), optionally with DeepStack features ([layers, one per negative id, hidden] float32) -> "
-          "the logits after the last.")
+          "the logits after the last. Cancellation works as in feed().")
       .def_prop_ro("rope_position", &rcdl::llm::Model::ropePosition)
       .def(
           "encode",
@@ -6352,14 +6362,18 @@ NB_MODULE(rcdl_py, m) {
           "ids"_a, "Appends tokens -> the logits after every one (float32 [n, vocab]); needs all_logits.")
       .def(
           "feed_sample",
-          [](rcdl::llm::Model& x, const std::vector<int32_t>& ids, rcdl::llm::Sampler& s) {
+          [](rcdl::llm::Model& x, const std::vector<int32_t>& ids, rcdl::llm::Sampler& s,
+             const std::function<bool()>& cancelled) -> std::optional<int> {
             nb::gil_scoped_release nogil;
-            const float* l = x.feed(ids.data(), static_cast<int>(ids.size()));
+            const int n = static_cast<int>(ids.size());
+            const float* l = cancelled ? x.feedCancellable(ids.data(), n, cancelled) : x.feed(ids.data(), n);
+            if (!l) return std::nullopt;
             const int id = s.pick([l](int i) { return l[i]; }, x.info().vocab);
             if (id >= 0) s.record(id);
             return id;
           },
-          "ids"_a, "sampler"_a, "Appends tokens, then picks the next one with `sampler` (not fed yet).")
+          "ids"_a, "sampler"_a, "cancelled"_a = nb::none(),
+          "Appends tokens and picks the next one. Cancellation works as in feed() and skips sampling.")
       .def(
           "sample",
           [](rcdl::llm::Model& x, rcdl::llm::Sampler& s) {

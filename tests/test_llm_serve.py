@@ -131,7 +131,7 @@ def test_a_stream_broken_off_is_ended_while_its_request_has_the_model(tmp_path, 
     m = _make_stub_model(llm, tmp_path, sequences=1, steps=1000)
     step, save, lock = m._m.feed_sample, m.save_context, threading.RLock()
     steps = []
-    m._m.feed_sample = lambda ids, sampler: steps.append(time.sleep(0.002)) or step(ids, sampler)
+    m._m.feed_sample = lambda ids, sampler, **kw: steps.append(time.sleep(0.002)) or step(ids, sampler, **kw)
     m.decode = lambda ids, skip_special_tokens=False: "x" * len(ids)  # (every token is a piece to send)
     owned = []  # (per save: does the thread that saves have the model?)
     m.save_context = lambda **kw: owned.append(lock._is_owned()) or save(**kw)

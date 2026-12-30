@@ -351,10 +351,11 @@ print(m.chat([{"role": "user", "content": [
 - `stream_chat(...)` 在生成时逐段返回回复的原始文本。
 - `reply(...)` 同样逐段返回，但思考和正文分开，并支持停止文本：迭代得到 `("reasoning" | "content", 文本)`，结束后可读
   `message`（含工具调用）、`finish_reason`、`prompt_tokens`、`cached_tokens`、`new_tokens` 和 `thinking_tokens`。
-  `cancel()` 可以从任意线程结束它，在下一个 token 处停下（正在读入的 prompt 会先读完）。`rcdl.llm.client.reply()`
-  对服务端做同样的事，那里 `cancel()` 之后迭代立即结束；连接还在建立时，要等它建立或失败。
+  可从任意线程调用 `cancel()`，读提示时在当前块结束处停下（`prefill_chunk` 默认 64 个 token），生成时在下一个 token 处停下。
+  使用 `rcdl.llm.client.reply()` 时，取消会立即结束客户端迭代。若仍在连接，则等连接建立或失败。
 - `generate(prompt, ...)` 和 `stream(prompt, ...)` 接受原始 prompt，不套对话模板。
-- `generate_ids(ids, ...)` 直接处理 token id。
+- `generate_ids(ids, ...)` 直接处理 token id。它和流式接口可传入 `cancelled=event.is_set`，
+  由另一个线程设置这个 `threading.Event`。
 - `encode(text)` 和 `decode(ids)` 在文本和 token id 之间转换。`chat_prompt(messages)` 返回对话模板渲染出的 prompt。
 - `reset()` 清空上下文。`position` 是上下文里现有的 token 数。
 - `perplexity(ids)` 给一段 token 序列打分。要用它，加载模型时设 `all_logits=True`。
@@ -363,9 +364,21 @@ print(m.chat([{"role": "user", "content": [
   - `save()` 和 `restore(state)` 保存、恢复上下文；
   - `timing()` 给出时间都花在了哪里。
 
+**取消正在读入的提示。** 单板上，调用回复的 `cancel()`、批处理任务的 `close()` 或让 `cancelled` 返回真后，
+预填最多再完成当前一块。引擎丢弃并行计算的下一块，清空当前序列。其他序列和已保存的完整前缀仍可使用。
+图片对应的输入行和启用推测解码的模型也按块停止。若正在做图片编码，则先处理完当前图片。
+用 `front` 拆分到两块板时，正在执行的整次 `feed` 仍会先完成。
+
+C++ 用 `Model::feedCancellable` 或 `feedMixedCancellable`，可用 `[&] { return stop.load(); }` 读取原子标志。
+Python 底层的 `feed`、`feed_sample`、`feed_mixed` 可传入 `cancelled`。这些底层取消接口仅支持单板。
+检查函数在调用模型的线程上运行，应尽快返回，不能在里面调用模型。取消时 C++ 返回 `nullptr`，Python 返回 `None`，跳过采样。
+
 对话模板是模型自带的那一个，在 Python 中渲染。测试里会把它与 checkpoint 的 Jinja 模板逐字节比对。
 
 ## OpenAI 兼容服务
+
+服务端从预填起就检查客户端是否断开，无需等到第一次写回复。两个补全接口都支持，流式、非流式和批处理均适用。
+收到回复前请保持连接的发送端打开，服务端将输入结束视为取消。
 
 服务端向客户端单次写入响应超过 30 秒就会关闭该连接并释放生成任务。
 可用 `--write-timeout 秒数` 调整。每次写入单独计时，包括流式回复的每个事件。

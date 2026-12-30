@@ -28,7 +28,7 @@ import io
 import json
 import os
 import threading
-from typing import Iterator, Optional, Sequence
+from typing import Callable, Iterator, Optional, Sequence
 
 import numpy as np
 
@@ -304,8 +304,13 @@ class Model:
                      logit_bias: Optional[dict] = None, seed: Optional[int] = None,
                      stop_ids: Optional[Sequence[int]] = None, save_at: int = 0,
                      keep_at: int = 0, grammar: Optional[str] = None, grammar_after: Optional[int] = None,
-                     logprobs: int = -1) -> Iterator[int]:
+                     logprobs: int = -1, cancelled: Optional[Callable[[], bool]] = None) -> Iterator[int]:
         """Yields generated token ids (a stop id ends it and is not yielded).
+
+        cancelled: a quick check such as threading.Event.is_set, on the model thread. True
+        ends generation. On one board it stops prefill at the next block boundary, clearing the
+        active sequence. Completed prefix saves remain usable. With a front board, a feed already
+        in progress runs to completion.
 
         The penalties look at the tokens this call generates (the last penalty_last_n of them;
         -1: all): repetition_penalty divides a positive logit of a token already generated
@@ -333,7 +338,7 @@ class Model:
         self.last_logprobs = []
         try:
             yield from self._generate(g.ids, g.sampler, g.stops, g.max_new_tokens, g.save_at, g.keep_at, g.later,
-                                      g.logprobs, g.images)
+                                      g.logprobs, g.images, cancelled)
         except RuntimeError as e:
             if self.front and "front board" in str(e):
                 # The other board went away: what this one holds no longer matches anything
@@ -375,18 +380,37 @@ class Model:
         return images
 
     def _generate(self, ids, sampler, stops, max_new_tokens, save_at, keep_at, later=None,
-                  logprobs=-1, images=None) -> Iterator[int]:
-        nxt, kept = self._prefill(ids, sampler, save_at, keep_at, images)
+                  logprobs=-1, images=None, cancelled=None) -> Iterator[int]:
+        nxt, kept = self._prefill(ids, sampler, save_at, keep_at, images, cancelled)
+        if nxt is None:
+            return
         try:
-            yield from self._decode(nxt, sampler, stops, max_new_tokens, later, logprobs)
+            yield from self._decode(nxt, sampler, stops, max_new_tokens, later, logprobs, cancelled)
         finally:
             if not kept:
                 self.save_context()
 
-    def _prefill(self, ids, sampler, save_at, keep_at, images=None) -> tuple:
+    def _prefill(self, ids, sampler, save_at, keep_at, images=None, cancelled=None) -> tuple:
         """The prompt into the context (from a saved one where it can), saving it at save_at and
         keep_at on the way: (the token sampled after it, whether the context the next turn wants
-        is saved already). images: its images' pixels by id (_images_of)."""
+        is saved already). None in place of a token means cancelled. images: its images'
+        pixels by id (_images_of)."""
+        def feed(part, pick=None):
+            # Only a complete feed can extend the Python context or become a cache key.
+            try:
+                token = self._feed(part, pick, images, cancelled)
+            except BaseException:
+                if cancelled is not None and not self._front:
+                    self.reset()  # a failed cancellation check also discards native state
+                raise
+            if token is None:
+                self._ctx = []  # the native call has emptied the current sequence
+            else:
+                self._ctx.extend(part)
+            return token
+
+        if cancelled is not None and cancelled():
+            return None, False
         todo = self._resume(ids)
         self.last_cached = len(ids) - len(todo)
         kept = False
@@ -397,14 +421,12 @@ class Model:
             if cut == 0 and tuple(self._ctx) in self._saved:
                 kept = kept or not system  # (resumed from that very save)
             elif 0 < cut < len(todo) and todo[cut - 1] >= 0 and todo[cut] >= 0:
-                self._feed(todo[:cut], images=images)
-                self._ctx.extend(todo[:cut])
+                if feed(todo[:cut]) is None:
+                    return None, False
                 self.save_context(system=system)
                 todo = todo[cut:]
                 kept = kept or not system
-        nxt = self._feed(todo, sampler, images)
-        self._ctx.extend(todo)
-        return nxt, kept
+        return feed(todo, sampler), kept
 
     def _image_data(self, ids: list, i: int, images: Optional[dict]) -> tuple:
         """The image whose negative id starts at ids[i]: its rows (and optional DeepStack features,
@@ -446,11 +468,12 @@ class Model:
         rows, _, shape, j = self._image_data(ids, i, images)
         return rows, shape, j
 
-    def _feed(self, ids: list, sampler=None, images: Optional[dict] = None):
+    def _feed(self, ids: list, sampler=None, images: Optional[dict] = None, cancelled=None):
         """Feeds ids, an image's rows where its negative id stands (its pixels from `images`, else
         from the cache of recent images); with a sampler, returns the token sampled after them.
         Tokens and images go in as one prompt (in blocks across them), each row's numbers what
-        feeding the runs one by one gives."""
+        feeding the runs one by one gives. Returns True without a sampler, None on cancellation."""
+        checks = {"cancelled": cancelled} if cancelled is not None and not self._front else {}
         if any(t < 0 for t in ids) and not self._front:
             v = self.vision
             rows, ds_list, pos3, cur, i = [], [], [], self._m.rope_position, 0
@@ -459,6 +482,9 @@ class Model:
                     pos3.append((cur, cur, cur))
                     cur, i = cur + 1, i + 1
                     continue
+                if cancelled is not None and cancelled():
+                    self.reset()
+                    return None
                 r, ds, shape, i = self._image_data(ids, i, images)
                 p = v.positions(shape, cur)
                 rows.append(r)
@@ -471,20 +497,23 @@ class Model:
             cat_rows = np.ascontiguousarray(np.concatenate(rows), dtype=np.float32)
             pos_arr = np.ascontiguousarray(pos3, dtype=np.int32)
             if ds_list:
-                cat_ds = np.ascontiguousarray(np.concatenate(ds_list, axis=1), dtype=np.float32)
-                self._m.feed_mixed(np.array(ids, np.int32), cat_rows, pos_arr, v.image_token, deepstack=cat_ds)
-            else:
-                self._m.feed_mixed(np.array(ids, np.int32), cat_rows, pos_arr, v.image_token)
-            return self._m.sample(sampler) if sampler is not None else None
+                checks["deepstack"] = np.ascontiguousarray(np.concatenate(ds_list, axis=1), dtype=np.float32)
+            if self._m.feed_mixed(np.array(ids, np.int32), cat_rows, pos_arr, v.image_token, **checks) is None:
+                return None
+            return self._m.sample(sampler) if sampler is not None else True
         i, n = 0, len(ids)
         while i < n:
+            if self._front and cancelled is not None and cancelled():
+                self.reset()
+                return None
             j = i
             if ids[i] >= 0:
                 while j < n and ids[j] >= 0:
                     j += 1
                 if j == n and sampler is not None:
-                    return self._m.feed_sample(ids[i:j], sampler)
-                self._m.feed(ids[i:j])
+                    return self._m.feed_sample(ids[i:j], sampler, **checks)
+                if self._m.feed(ids[i:j], **checks) is None:
+                    return None
             else:
                 v = self.vision
                 rows, ds, shape, j = self._image_data(ids, i, images)
@@ -494,13 +523,15 @@ class Model:
                 else:
                     self._m.feed_embeddings(rows, v.positions(shape, self._m.rope_position), v.image_token)
             i = j
-        return self._m.sample(sampler) if sampler is not None else None
+        return self._m.sample(sampler) if sampler is not None else True
 
     def _decode(self, nxt: int, sampler, stops: set, max_new_tokens: int, later=None,
-                logprobs: int = -1) -> Iterator[int]:
+                logprobs: int = -1, cancelled=None) -> Iterator[int]:
         spec = self._m.speculative and logprobs < 0  # (logprobs read every step's logits)
         emitted = 0
         while emitted < max_new_tokens:
+            if cancelled is not None and cancelled():
+                return
             if nxt < 0 or nxt in stops:
                 if nxt >= 0:  # the stop token closes the turn in the context too
                     self._m.feed([nxt])
@@ -511,7 +542,7 @@ class Model:
                 self.last_logprobs.append((nxt, lp, top))
             yield nxt
             emitted += 1
-            if emitted >= max_new_tokens:
+            if emitted >= max_new_tokens or (cancelled is not None and cancelled()):
                 return
             if later is not None and nxt == later[0]:  # (the grammar starts here)
                 sampler, later = later[1](), None
@@ -521,7 +552,7 @@ class Model:
                 self._ctx.append(cur)
                 if len(toks) == 2:
                     self._ctx.append(toks[0])
-                    if toks[0] in stops:
+                    if toks[0] in stops or (cancelled is not None and cancelled()):
                         return
                     yield toks[0]
                     emitted += 1

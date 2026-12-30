@@ -74,7 +74,13 @@ class TextRun:
         self.tokens = 0
         self.finish = "stop"
         self.rest: list = []
-        self.cancelled = False  # set by any thread: the generation ends at the next token
+        self.cancelled = False  # set by any thread
+        self._check = sampling.get("cancelled")
+
+    def _stopped(self):
+        if not self.cancelled and self._check is not None and self._check():
+            self.cancelled = True
+        return self.cancelled
 
     def _counted(self, it):
         for t in it:
@@ -91,6 +97,7 @@ class TextRun:
     def __iter__(self) -> Iterator[tuple]:
         model, ids, sampling, stops, save_at, keep_at, batcher = self._args
         st = StopText(stops)
+        sampling = dict(sampling, cancelled=self._stopped)
         if batcher:
             job = batcher.submit(ids, save_at=save_at, keep_at=keep_at, **sampling)
             tokens, entries = job.tokens(), job.logprobs
@@ -158,8 +165,8 @@ class Reply:
         self._cancelled = False
 
     def cancel(self) -> None:
-        """Ends it from any thread: at the next token the iteration stops, with what there is by then
-        (finish_reason stays empty)."""
+        """Ends it from any thread. A local model stops at the next prompt block (one board)
+        or generated token. The iteration ends with what there is by then (finish_reason stays empty)."""
         self._cancelled = True
 
     def _pieces(self) -> Iterator[tuple]:
@@ -248,7 +255,7 @@ class ModelReply(Reply):
             for kind, text in self._split.finish():
                 if text:
                     yield kind, text
-            if self._cancelled:
+            if self._cancelled or self._run.cancelled:
                 return
             self._tool_calls = self._split.tool_calls
             self.finish_reason = "tool_calls" if self._tool_calls else self._run.finish

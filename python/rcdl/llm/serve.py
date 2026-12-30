@@ -37,6 +37,8 @@ import contextlib
 import math
 import json
 import os
+import select
+import socket
 import threading
 import time
 import uuid
@@ -186,7 +188,7 @@ def _write_timeout(value):
 
 
 class _ClientGone(Exception):
-    """The client closed its connection during a response write."""
+    """The client closed its connection before the response finished."""
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -290,13 +292,32 @@ class Handler(BaseHTTPRequestHandler):
         """Generates; on_text(piece, logprobs) for each piece of text, with the logprob entries of
         the tokens generated since the last piece (empty unless asked for). Returns
         (tokens, finish_reason, the logprob entries no piece took)."""
-        run = TextRun(MODEL, ids, sampling, stops, save_at, keep_at, BATCHER)
+        # No response write to signal a disconnect during prefill. Poll without consuming
+        # bytes of a pipelined request. On Linux POLLRDHUP also catches EOF behind data.
+        peer = select.poll()
+        peer.register(self.connection, getattr(select, "POLLRDHUP", select.POLLIN))
+
+        def disconnected():
+            if not peer.poll(0):
+                return False
+            if hasattr(select, "POLLRDHUP"):
+                return True
+            try:
+                return not self.connection.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT)
+            except BlockingIOError:
+                return False
+            except OSError:
+                return True
+
+        run = TextRun(MODEL, ids, dict(sampling, cancelled=disconnected), stops, save_at, keep_at, BATCHER)
         pieces = iter(run)
         try:
             for piece, entries in pieces:
                 on_text(piece, entries)
         finally:
             pieces.close()  # (the client may be gone: the generation ends here, while this request has the model)
+        if run.cancelled:
+            raise _ClientGone
         return run.tokens, run.finish, run.rest
 
     @staticmethod
