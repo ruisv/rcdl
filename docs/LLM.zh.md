@@ -27,7 +27,7 @@ RCDL 用自研 NPU 栈在 RK3588 的 NPU 上运行大语言模型，不需要 li
 - [速度](#速度-2)
 - [限制](#限制)
 
-标注 **0.14.0** 的速度和耗时来自本版源码构建的实测结果。其余时间数据取自早期测试，包括模型加载、工具调用、语音助手和多板服务。
+标注 **0.14.0** 的速度和耗时来自 0.14.0 源码构建的实测结果。其余时间数据取自早期测试，包括模型加载、工具调用、语音助手和多板服务。
 
 ## 快速上手
 
@@ -629,7 +629,7 @@ WantedBy=multi-user.target
 模型本身只处理 token id；构建自己的程序时用上面这两个类做文本接口即可。CMake 用
 `find_package(rcdl)` 找到这个库（见 [INSTALL.zh.md](INSTALL.zh.md)）。
 
-#### rcdl-cli：不用 Python
+### rcdl-cli：不用 Python
 
 `rcdl-cli` 在命令行里和模型对话，类似 llama.cpp 的 `llama-cli`。它随 C++ 包安装，不需要 Python；从源码构建时
 `cmake --install` 也会装上（`-DRCDL_BUILD_CLI=OFF` 则不构建）。
@@ -669,7 +669,7 @@ Python 的 `rcdl.llm.vision`。仓库的 `data/images/` 有测试图（`bus.jpg`
 stdout，加载信息、耗时统计（`--no-stats` 关闭）和 `-v` 的 prompt 预览写到 stderr。`rcdl-cli --help`
 列出全部选项。
 
-#### StartLux-Decision v1.1
+### StartLux-Decision v1.1
 
 [下载纯文本决策模型](https://huggingface.co/ruisv/rcdl-startlux-decision)（CC BY-NC 4.0，仅限非商业用途）。
 0.8B 和 2B 是 Instant 版，4B 是 AutoThink 版。预转换目录只接收文本和 JSON，下面的图像示例需要另行挂载视觉编码器。
@@ -693,6 +693,8 @@ hf download ruisv/rcdl-startlux-decision --include "startlux-decision-v1.1-0.8b-
 **许可证：CC BY-NC 4.0，不是 Apache-2.0。** StartLux-Decision 模型属于 StartLux Labs，只能用于非商业用途，并须署名；
 商用要向 StartLux Labs 另取许可。权重由 RCDL 转换并量化，StartLux Labs 没有参与制作或审核。RCDL 本身是 Apache-2.0。
 
+### Sage-Decision-1.5
+
 **Sage-Decision-1.5 模型**（`include/rcdl/llm/sage.h`）：`rcdl::llm::SageDecider::load(dir, options)` 加载转换好的
 Sage-Decision-1.5 目录，`decide(request_json)` 回答一个请求（`state`、有名字的 `choice` / `noul` / `score` 问题、
 可选的 `images`），提示格式、答案符号词表（A-Z、a-z、0-9 及单 token 的中文字符，共 1,203 个）、温度校准和
@@ -702,6 +704,8 @@ state `-2`；Gated DeltaNet 层保持因果），每个字段的概率是各字�
 softmax。`convert.py` 读取 checkpoint 的 `config.json`（`sage_decision_attention`）和 `inference.py`（模型名、
 拟合温度、提示词、标记），并记录在 `model.json` 的 `decision` 块里。目录也可以附带视觉编码器（Qwen3.5 的
 ViT，用 `python -m rcdl.llm.vision attach` 挂接）。转换目录保留原模型的 Apache-2.0 `LICENSE`，若有 `LICENSE-QWEN` 也会一并复制。
+
+### Qwen-Audio-3.1-Jev-Tiny
 
 **Qwen-Audio-3.1-Jev-Tiny 模型**（`include/rcdl/llm/jev.h`）：`rcdl::llm::JevDecider::load(dir, options)` 加载转换好的
 Qwen-Audio-Jev-Tiny 目录，`decide(request_json)` 回答一个音频决策请求：可以是 SDK 的简单请求（`task`、`question`、
@@ -713,8 +717,12 @@ Transformers 决策 pipeline 的请求（`state`、`assets`、`questions`）。W
 的 sigmoid，与 `protocol.py` 一致。音频文件用 FFmpeg 解码（请求文件里的相对路径相对于请求文件目录解析）；pipeline
 请求还接受内联 base64 音频。暂不支持流式（`streaming: true`）。`convert.py` 把音频编码器、适配器、决策头（w8
 时转到旋转后的残差基）与 mel 滤波器写入 `audio.safetensors`，配置写入 `model.json` 的 `audio` 块；转换目录沿用
-checkpoint 的 [CC BY-NC-SA 4.0 许可证](https://huggingface.co/FunAudioLLM/Qwen-Audio-3.1-Jev-Tiny/blob/7337ca43a6a2337867b87cf7c4c772e35d00a4bc/LICENSE)。`rcdl-cli --decide` 会为这类目录选用 `JevDecider`，Sage-Decision-1.5
-目录用 `SageDecider`，StartLux 目录用 `StartLuxDecider`。
+checkpoint 的 [CC BY-NC-SA 4.0 许可证](https://huggingface.co/FunAudioLLM/Qwen-Audio-3.1-Jev-Tiny/blob/7337ca43a6a2337867b87cf7c4c772e35d00a4bc/LICENSE)。
+
+### 用命令行做决策
+
+`rcdl-cli --decide` 按目录选用：StartLux 用 `StartLuxDecider`，Sage-Decision-1.5 用 `SageDecider`，
+Qwen-Audio-3.1-Jev-Tiny 用 `JevDecider`。
 
 ```bash
 rcdl-cli -m sage-decision-1.5-0.8b-w8 --decide request.json
@@ -758,6 +766,8 @@ JPEG（baseline；MPP 构建下由 VPU 解码）、PNG（非隔行：8 位 RGB /
 ```bash
 rcdl-cli -m startlux-decision-v1.1-0.8b-instant-w8 --decide request-with-images.json
 ```
+
+### Unlimited-SVG
 
 **Unlimited-SVG**（`include/rcdl/llm/unlimited_svg.h`）：`rcdl::llm::UnlimitedSvgGenerator::load(dir, threads)` 加载转换好的
 `baidu/Unlimited-SVG` 目录，`generate(image_path, prompt, max_new_tokens, max_context, on_text)` 把一张图片转成 SVG 文本。
@@ -816,7 +826,7 @@ RCDL_UNLIMITED_SVG_CPU=1 rcdl-cli -m rcdl-unlimited-svg-w8 --image shapes.png -p
 #          std::string svg = gen.generate("shapes.png", "SVG:", 300, 1024, [](const std::string& piece) { ... });
 ```
 
-#### MiniCPM5-2B W8
+### MiniCPM5-2B W8
 
 [下载 MiniCPM5-2B 的 W8 模型](https://huggingface.co/ruisv/rcdl-minicpm5)（约 2.53 GB），可在 RK3588 或 RK3588S 上用 RCDL 0.14.0 或更新版本运行。按[快速上手](#快速上手)安装依赖后，在同一目录运行下面的命令。
 
@@ -833,7 +843,7 @@ python -m rcdl.llm.serve minicpm5-2b-w8 --host 127.0.0.1 --port 8000 --max-conte
 
 长输入请保留 `--space-split 21`（Python 用 `address_space_split=21`）。在 RK3588S 上一次输入 8,192 个 token 时，单个 NPU 地址空间分配失败，拆成两个地址空间后通过。实际使用时还要给回复留出空间。
 
-#### 转换其他文本模型
+### 转换其他文本模型
 
 **其他 dense 模型族**（用同一个 `convert.py` 转换，目前均为纯文本）：
 

@@ -31,7 +31,7 @@ also runs LiquidAI's LFM3-1.7B, LFM3-VL-2B and the decision model d1-2B, under t
 - [Speed](#speed-2)
 - [Limits](#limits)
 
-Timings marked **0.14.0** use a source build of this release. Other timings come from
+Timings marked **0.14.0** use a source build of that release. Other timings come from
 earlier tests, including model loading, tool use, the voice assistant and multi-board serving.
 
 ## Quick start
@@ -734,7 +734,7 @@ top-k, top-p, min-p, typical-p, the repetition, frequency and presence penalties
 The model itself works on token ids; use these two classes for the text side in your own C++.
 CMake finds the library with `find_package(rcdl)` ([INSTALL.md](INSTALL.md)).
 
-#### rcdl-cli: without Python
+### rcdl-cli: without Python
 
 `rcdl-cli` chats with a model from the shell, like llama.cpp's `llama-cli`. It comes with the C++ package, which
 needs no Python; a build from source installs it too (`cmake --install`; `-DRCDL_BUILD_CLI=OFF` leaves it out).
@@ -778,7 +778,7 @@ until EOS or the context is full; `--top-k`, `--min-p`, `--repeat-penalty`, `--r
 load info, timings (`--no-stats` off) and the prompt preview of `-v` go to stderr. `rcdl-cli
 --help` lists everything.
 
-#### StartLux-Decision v1.1
+### StartLux-Decision v1.1
 
 [Download the text-only models](https://huggingface.co/ruisv/rcdl-startlux-decision)
 (CC BY-NC 4.0, noncommercial use only). Choose 0.8B or 2B Instant, or 4B AutoThink.
@@ -806,6 +806,8 @@ the first read-out is unsure, write a thought and read the letters again after i
 non-commercial purposes only, with attribution; commercial use needs a license from StartLux Labs. The conversion and
 quantization are RCDL's; StartLux Labs did not make or review them. RCDL itself is Apache-2.0.
 
+### Sage-Decision-1.5
+
 **Sage-Decision-1.5 models** (`include/rcdl/llm/sage.h`): `rcdl::llm::SageDecider::load(dir, options)` loads a
 converted Sage-Decision-1.5 folder and its `decide(request_json)` answers one request (`state`, named `questions` of
 `choice` / `noul` / `score`, optional `images`) with the same prompt, answer-symbol codebook (A-Z, a-z, 0-9 and
@@ -817,6 +819,8 @@ position before its marker. `convert.py` reads the checkpoint's `config.json` (`
 `inference.py` (model name, fitted temperature, prompt, marker), and records them in `model.json`'s `decision` block.
 A folder may carry a vision encoder (Qwen3.5's ViT, attached with `python -m rcdl.llm.vision attach`). The converted
 folders keep the checkpoint's Apache-2.0 `LICENSE` and `LICENSE-QWEN` when present.
+
+### Qwen-Audio-3.1-Jev-Tiny
 
 **Qwen-Audio-3.1-Jev-Tiny models** (`include/rcdl/llm/jev.h`): `rcdl::llm::JevDecider::load(dir, options)` loads a
 converted Qwen-Audio-Jev-Tiny folder and its `decide(request_json)` answers one audio decision request: either the
@@ -831,8 +835,12 @@ decoded with FFmpeg (relative paths in a request file resolve against its direct
 accepted in pipeline requests. Streaming (`streaming: true`) is not supported. `convert.py` writes the audio encoder,
 adaptor, decision heads (turned into the rotated residual basis for w8) and mel filters to `audio.safetensors`, and
 records the configuration in `model.json`'s `audio` block; the converted folder follows the checkpoint's
-[CC BY-NC-SA 4.0 license](https://huggingface.co/FunAudioLLM/Qwen-Audio-3.1-Jev-Tiny/blob/7337ca43a6a2337867b87cf7c4c772e35d00a4bc/LICENSE). `rcdl-cli --decide` chooses `JevDecider` for these folders, `SageDecider` for
-Sage-Decision-1.5 ones and `StartLuxDecider` for StartLux ones.
+[CC BY-NC-SA 4.0 license](https://huggingface.co/FunAudioLLM/Qwen-Audio-3.1-Jev-Tiny/blob/7337ca43a6a2337867b87cf7c4c772e35d00a4bc/LICENSE).
+
+### Decisions on the command line
+
+`rcdl-cli --decide` chooses `StartLuxDecider` for StartLux folders, `SageDecider` for Sage-Decision-1.5 ones and
+`JevDecider` for Qwen-Audio-3.1-Jev-Tiny ones.
 
 ```bash
 rcdl-cli -m sage-decision-1.5-0.8b-w8 --decide request.json
@@ -879,6 +887,8 @@ images (`this model folder has no vision tower: it reads text only`):
 ```bash
 rcdl-cli -m startlux-decision-v1.1-0.8b-instant-w8 --decide request-with-images.json
 ```
+
+### Unlimited-SVG
 
 **Unlimited-SVG** (`include/rcdl/llm/unlimited_svg.h`): `rcdl::llm::UnlimitedSvgGenerator::load(dir, threads)` loads a
 converted `baidu/Unlimited-SVG` folder, and `generate(image_path, prompt, max_new_tokens, max_context, on_text)` turns one
@@ -943,7 +953,7 @@ RCDL_UNLIMITED_SVG_CPU=1 rcdl-cli -m rcdl-unlimited-svg-w8 --image shapes.png -p
 #          std::string svg = gen.generate("shapes.png", "SVG:", 300, 1024, [](const std::string& piece) { ... });
 ```
 
-#### MiniCPM5-2B W8
+### MiniCPM5-2B W8
 
 The [MiniCPM5-2B W8 download](https://huggingface.co/ruisv/rcdl-minicpm5) is about 2.53 GB and runs on RK3588 or RK3588S with RCDL 0.14.0 or later. Install the [quick start dependencies](#quick-start) and run these commands in the same directory.
 
@@ -960,7 +970,7 @@ python -m rcdl.llm.serve minicpm5-2b-w8 --host 127.0.0.1 --port 8000 --max-conte
 
 For long prompts, keep `--space-split 21` (`address_space_split=21` in Python). On RK3588S, a single 8,192-token input exhausted one NPU address space and succeeded with two. Leave room in the context for your reply.
 
-#### Converting other text models
+### Converting other text models
 
 **Other dense families** converted with the same `convert.py` (all text-only):
 
