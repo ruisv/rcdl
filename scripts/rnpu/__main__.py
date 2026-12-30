@@ -936,7 +936,8 @@ def main(argv=None, apart=()):
     ap.add_argument("--cpu-attention", action="store_true",
                     help="fp16: products of two activations (attention) stay on the CPU")
     ap.add_argument("--target", default="both", choices=["both", "rk3588", "rk3576"],
-                    help="target SoC CBUF rules for planning (default: both)")
+                    help="fp16: the chip to choose the slices of a large convolution for (one whose weights do not fit "
+                         "the convolution buffer); the file runs on both either way (rk3588: the same as both)")
     ap.add_argument("--ksplit-linear", type=int, default=0, metavar="K",
                     help="fp16: a linear layer over more than K input channels runs over slices of K / 2 or fewer, "
                          "each adding the last (a ViT MLP's 4304 -> 1152 with 2048: five slices, 6.8x faster over "
@@ -1058,8 +1059,7 @@ def main(argv=None, apart=()):
                        int8=os.environ.get("RNPU_FUSION", "1") != "0")
         P = npu.plan(g, ranges, act_q, wq, pixel_input=pix, float_outputs=args.float_outputs, int8_gates=args.int8_gates,
                      npu_until=args.npu_until, int8_se16=args.int8_se16,
-                     int8_linear=args.int8_linear, pc_outputs=args.pc_outputs and bool(cal), apart=apart,
-                     target=args.target)
+                     int8_linear=args.int8_linear, pc_outputs=args.pc_outputs and bool(cal), apart=apart)
         if args.pc_outputs and cal:
             names = [op.out for op in P.ops if getattr(op, "pc", False)]
             rng_ch = calib.calibrate_channels(g_ref, cal, names, args.calib_method)

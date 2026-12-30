@@ -339,28 +339,16 @@ def mean_stages(C, H, W, fp16):
     return stages, h, w
 
 
-def fits_cbuf(C, W, kh, kw, sh, O, fp16, dw, H=None, ekh=None, ekw=None, target="both"):
-    """Whether the convolution buffer can run a convolution at all.
-    RK3588: 12 banks of 32 KiB. RK3576: 7 banks of 64 KiB (2 or 3 for streamed
-    weights, 4 or 5 for data; half-groups when a group exceeds 192 KiB).
-    target: 'rk3588', 'rk3576', or 'both' (RK3588 check for compatibility)."""
+def fits_cbuf(C, W, kh, kw, sh, O, fp16, dw, H=None, ekh=None, ekw=None):
+    """Whether the convolution buffer (12 banks of 32 KiB) can run a
+    convolution at all: two groups of kernels streamed (one when they are
+    all one group) beside the rows of one output row's window. Mirrors the
+    runtime's tiling (src/npu/conv.cc) closely enough to keep the NPU from
+    being given what it cannot take; the CPU runs the rest. ekh, ekw: the
+    rows and columns a dilated kernel's taps span (default kh, kw)."""
     eb = 2 if fp16 else 1
     atom = 16 // eb
     wa = 16 if fp16 else 32
-    ekh, ekw = ekh or kh, ekw or kw
-    if target == "rk3576":
-        cin = align(max(C, atom), atom) if not dw else (align(C, atom) if fp16 else align(C, 64))
-        w_c = cin + (8 if fp16 and not dw and (cin // 8) % 4 == 3 else 0)
-        group = kh * kw * (cin if dw else w_c) * eb * (1 if dw else min(O, wa))
-        if not dw and group > 3 * 65536:
-            group = kh * kw * w_c * eb * min(O, wa // 2)
-        gbanks = max(1, -(-group // 65536))
-        wbanks = 2 if gbanks == 1 else gbanks
-        if wbanks > 3:
-            return False
-        need_rows = ekh if H is None else min(ekh, H)
-        row = min(W, ekw) * -(-cin // atom) * 16
-        return (7 - wbanks) * 65536 >= need_rows * row
     cin = align(max(C, atom), atom) if not dw else align(C, 64 // eb)
     group = kh * kw * cin * eb * (1 if dw else min(O, wa))
     gbanks = -(-group // 32768)
@@ -370,6 +358,7 @@ def fits_cbuf(C, W, kh, kw, sh, O, fp16, dw, H=None, ekh=None, ekw=None, target=
     wbanks = total_banks if total_banks < 12 else min(2 * gbanks, max(gbanks, 11))
     # A row wider than one buffer line (2048 64-byte entries) runs in column
     # bands (src/npu/conv.cc): what has to fit is one band's rows.
+    ekh, ekw = ekh or kh, ekw or kw
     need_rows = ekh + sh if H is None else min(ekh + sh, H)  # (a task never takes more rows than there are)
     # Column bands (src/npu/conv.cc): as narrow as one output column, so what
     # has to fit is kw input columns of the task's rows.
@@ -1040,12 +1029,14 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
             if not ok and fp16 and grp == 1 and not pix and list(dil) == [1, 1] and 1 <= kh <= 16 and \
                     1 <= kw <= 16 and max(st) <= 7 and pads is not None and max(pads) <= 15 and \
                     g.shape[n.inputs[0]][0] == 1 and C >= 32 and n.outputs[0] not in outputs:
-                ck = next((c for c in (256, 192, 128, 96, 64, 32, 16) if c < C and
-                           kh * kw * c * 32 <= 196608 and
-                           fits_cbuf(c, Wi, kh, kw, st[0], O, True, False, H=Hi, target=target)), None)
-                if ck is None:
-                    ck = next((c for c in (256, 192, 128, 96, 64, 32, 16) if c < C and
-                               fits_cbuf(c, Wi, kh, kw, st[0], O, True, False, H=Hi, target=target)), None)
+                fits = [c for c in (256, 192, 128, 96, 64, 32, 16) if c < C and
+                        fits_cbuf(c, Wi, kh, kw, st[0], O, True, False, H=Hi)]
+                ck = next((c for c in fits if c not in (192, 96)), None)
+                if target == "rk3576":
+                    # (its buffer has three 64 KiB banks at most for 16
+                    # kernels; past them they run as twice eight, each task a
+                    # pass over the input: 7 x 7 over 96 channels, not 128)
+                    ck = next((c for c in fits if kh * kw * c * 16 * 2 <= 3 * 65536), ck)
                 if ck is not None:
                     b = g.consts[n.inputs[2]] if len(n.inputs) > 2 and n.inputs[2] else None
                     parts = [(c0, min(C, c0 + ck)) for c0 in range(0, C, ck)]
