@@ -2036,7 +2036,7 @@ NB_MODULE(rcdl_py, m) {
           "engine"_a, "codec"_a = "h264", "model_input"_a = "rgb888", "conf_thresh"_a = 0.25f,
           "iou_thresh"_a = 0.45f, "max_dets"_a = 300, "num_classes"_a = 80,
           "apply_sigmoid"_a = false, "pad"_a = std::uint8_t(114), "backend"_a = "auto",
-          "workers"_a = 3, "pin_cores"_a = true, "reorder_depth"_a = 0, "queue_depth"_a = 2,
+          "workers"_a = 0, "pin_cores"_a = true, "reorder_depth"_a = 0, "queue_depth"_a = 2,
           "external_buffers"_a = true, "extra_buffers"_a = 4, "pool_heap"_a = "system",
           "immediate_out"_a = false, "fast_first_frame"_a = nb::none(), "prepared"_a = -1, nb::keep_alive<1, 2>())
       .def(

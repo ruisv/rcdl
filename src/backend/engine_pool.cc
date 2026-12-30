@@ -67,6 +67,7 @@ EnginePool::EnginePool(Engine& primary, int size, bool pin_cores) {
 }
 
 void EnginePool::build(int size, bool pin_cores) {
+  if (size <= 0) size = npuCoreCount();
   RCDL_REQUIRE(size >= 1,
                ("EnginePool: size must be at least 1, got " + std::to_string(size)).c_str());
   // Both constructors seed context 0 before calling this; duplicating from it
@@ -77,6 +78,12 @@ void EnginePool::build(int size, bool pin_cores) {
     engines_.push_back(src.dup(pin_cores ? coreForIndex(i) : src.core()));
   }
   free_.assign(engines_.size(), 1);
+  core_of_.assign(engines_.size(), -1);
+  const int cores = npuCoreCount();
+  if (pin_cores && cores > 1) {
+    for (int i = 0; i < size; ++i) core_of_[static_cast<std::size_t>(i)] = i % cores;
+  }
+  core_active_[0] = core_active_[1] = core_active_[2] = 0;
   in_use_ = 0;
 }
 
@@ -93,12 +100,23 @@ const Engine& EnginePool::at(int i) const {
 EnginePool::Lease EnginePool::acquire() {
   std::unique_lock<std::mutex> lk(mu_);
   cv_.wait(lk, [this] { return in_use_ < static_cast<int>(engines_.size()); });
+  int best = -1, best_load = 0;
   for (std::size_t i = 0; i < free_.size(); ++i) {
-    if (free_[i]) {
-      free_[i] = 0;
-      ++in_use_;
-      return Lease(this, static_cast<int>(i));
+    if (!free_[i]) continue;
+    const int c = core_of_[i];
+    const int load = c >= 0 ? core_active_[c] : 0;
+    if (best < 0 || load < best_load) {
+      best = static_cast<int>(i);
+      best_load = load;
+      if (load == 0) break;
     }
+  }
+  if (best >= 0) {
+    free_[static_cast<std::size_t>(best)] = 0;
+    const int c = core_of_[static_cast<std::size_t>(best)];
+    if (c >= 0) ++core_active_[c];
+    ++in_use_;
+    return Lease(this, best);
   }
   // in_use_ and free_ are updated together under mu_, so the predicate above
   // guarantees the scan finds one. Reaching here would mean they disagree.
@@ -108,12 +126,23 @@ EnginePool::Lease EnginePool::acquire() {
 
 EnginePool::Lease EnginePool::tryAcquire() {
   std::lock_guard<std::mutex> lk(mu_);
+  int best = -1, best_load = 0;
   for (std::size_t i = 0; i < free_.size(); ++i) {
-    if (free_[i]) {
-      free_[i] = 0;
-      ++in_use_;
-      return Lease(this, static_cast<int>(i));
+    if (!free_[i]) continue;
+    const int c = core_of_[i];
+    const int load = c >= 0 ? core_active_[c] : 0;
+    if (best < 0 || load < best_load) {
+      best = static_cast<int>(i);
+      best_load = load;
+      if (load == 0) break;
     }
+  }
+  if (best >= 0) {
+    free_[static_cast<std::size_t>(best)] = 0;
+    const int c = core_of_[static_cast<std::size_t>(best)];
+    if (c >= 0) ++core_active_[c];
+    ++in_use_;
+    return Lease(this, best);
   }
   return Lease();
 }
@@ -129,6 +158,8 @@ void EnginePool::give_back(int index) noexcept {
     if (index < 0 || index >= static_cast<int>(free_.size())) return;  // never throw from a dtor
     if (free_[static_cast<std::size_t>(index)]) return;                // already returned
     free_[static_cast<std::size_t>(index)] = 1;
+    const int c = core_of_[static_cast<std::size_t>(index)];
+    if (c >= 0 && core_active_[c] > 0) --core_active_[c];
     --in_use_;
   }
   // Notify outside the lock: a waiter woken here would immediately block on mu_

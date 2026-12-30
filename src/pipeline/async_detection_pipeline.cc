@@ -39,7 +39,7 @@ PipelineConfig prepare(Engine& engine, PipelineConfig cfg) {
 }
 
 int clampWorkers(const AsyncConfig& async) {
-  return async.workers > 0 ? async.workers : 1;
+  return async.workers > 0 ? async.workers : npuCoreCount();
 }
 
 }  // namespace
@@ -219,11 +219,27 @@ struct AsyncDetectionPipeline::Impl {
   /// there is none, the second input of the one that will probably be done first.
   int freeSlot() const {
     const int n = workerCount();
+    const int cores = npuCoreCount();
+    int core_busy[3] = {0, 0, 0};
+    if (n > cores && cores > 1) {
+      for (int i = 0; i < n; ++i) {
+        if (!slots[static_cast<std::size_t>(i)]->empty()) ++core_busy[i % cores];
+      }
+    }
+    int best_empty = -1, best_load = 0;
     int prepared = 0, best = -1;
     std::uint64_t first = 0;
     for (int i = 0; i < n; ++i) {
       const Slot& s = *slots[static_cast<std::size_t>(i)];
-      if (s.empty()) return i;
+      if (s.empty()) {
+        const int load = (n > cores && cores > 1) ? core_busy[i % cores] : 0;
+        if (best_empty < 0 || load < best_load) {
+          best_empty = i;
+          best_load = load;
+          if (load == 0) return i;
+        }
+        continue;
+      }
       const bool a = s.side[0].state == kQueued, b = s.side[1].state == kQueued;
       if (!a && !b) continue;  // a caller is still writing its first picture
       if (s.side[0].state != kFree && s.side[1].state != kFree) {
@@ -236,6 +252,7 @@ struct AsyncDetectionPipeline::Impl {
         first = seq;
       }
     }
+    if (best_empty >= 0) return best_empty;
     return prepared < most_prepared ? best : -1;
   }
 
