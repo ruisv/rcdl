@@ -42,6 +42,14 @@ RCDL 的所有重要变更都记录在这里。格式遵循 [Keep a Changelog](h
 - **ROS 2 `overlay` 画轨迹时的颜色变了**，现在与 `rcdl.track_color` 一致，相邻编号更容易区分。检测框的颜色不变。
 - `python -m rcdl.llm.front` 监听网络时，会在标准错误输出上提醒：这个连接没有密码，也不加密。
 - **C++：直接使用 `rcdl/npu/` 头文件的程序要重新编译**，`Conv2dDesc` 和 `npu::Device` 多了成员。只用 Python 或 `rcdl::Engine` 的程序不受影响。
+- **RK3576：视频流水线处理 `.rnpu` 模型更快**。YOLOv8n（int8）处理 1080p H.264 从 163 帧/秒到 171，处理 4K H.265 从 130 到 143；YOLO11n 是 146 到 152 和 120 到 123（厂商内核，CPU 固定在最高频率）。有两处改动：画面由两个线程同时准备，对应芯片的两个 RGA 核；默认的上下文从 3 个改为 2 个，每个 NPU 核一个，也少占一份模型内存。`.rknn` 模型和其他芯片仍是 3 个，因为 `.rknn` 用 2 个反而更慢。`AsyncVideoDetectionPipeline` 和 `engine.video_detector()` 新增 `letterbox_threads`：0（默认）在 RK3576 上是两个线程（RK3588 见下一条），其他情况是一个，和以前一样；每多一个线程，多占用一张解码画面。结果仍按显示顺序给出。要用以前的设置，写 `workers=3, letterbox_threads=1`。来自 [#19](https://github.com/ruisv/rcdl/pull/19)（感谢 crouchggj）。
+- **RK3588：视频流水线用 `.rnpu` 模型处理 4K 更快**。画面默认由两个线程同时准备：4K H.265 上 YOLOv8n（int8）从 149 帧/秒到 195，YOLO11n 从 141 到 174；1080p 不变。代价是每帧的 CPU 时间变多，4K 时 YOLOv8n 多 32 %，YOLO11n 多 79 %；想省 CPU 就写 `letterbox_threads=1`。`.rknn` 模型用两个线程没有好处，仍是一个。由 [#19](https://github.com/ruisv/rcdl/pull/19) 促成（感谢 crouchggj）。
+- **RK3576：`.rknn` 模型也能在推理期间准备下一张画面**。YOLOv8n（int8）处理 1080p H.264 从 100 帧/秒到 103。`swap_input()`（C++：`Engine::swapInput()`）以前在 RK3576 上对 `.rknn` 总是返回 `False`，因为曾经有结果出错；原因在 0.13.0 里已经修好，这次重新验证过。视频流水线自动使用；不想多占一份输入缓冲，用 `prepared=0`。来自 [#19](https://github.com/ruisv/rcdl/pull/19)（感谢 crouchggj）。
+- **异步流水线和 `EnginePool` 的个数可以写 0**，这也是新的默认值：3 个上下文，RK3576 上的 `.rnpu` 模型是 2 个。上下文比核多时，下一个取的是最闲的核上的。来自 [#19](https://github.com/ruisv/rcdl/pull/19)（感谢 crouchggj）。
+- **RK3576：含 `Softmax` 的 `.rnpu` 模型用两个核运行时略快，结果逐位不变**。`Softmax` 的求最大值现在分到两个核上；量过 12 个模型，11 个快 0.5 % 到 2.8 %，1 个持平，例如 Depth Anything V2（室内，518）从 480.8 ms 到 467.1 ms，SigLIP 从 65.9 ms 到 64.9 ms。现有的模型文件不用重新转换。来自 [#20](https://github.com/ruisv/rcdl/pull/20)（感谢 crouchggj）。
+- **自己编译 `.rnpu`（`fp16`）：残差加法并入前面的卷积或线性层**，少读写一次内存。用全部的核，EdgeSAM 的图像编码器在 RK3588 上从 70.3 ms 到 64.3 ms，在 RK3576 上从 101.4 ms 到 93.3 ms；PP-OCRv6 识别是 10.5 到 10.0 ms 和 15.5 到 14.7 ms；Depth Anything V2 和 RF-DETR 快 1 % 到 2 %；D-FINE、YOLO11n 和 YOLO26n 基本不变。输出会有舍入量级的变化，精度平均不变。已发布的模型不变；要用到这一项，请更新 `scripts/rnpu` 并重新编译。来自 [#18](https://github.com/ruisv/rcdl/pull/18)（感谢 crouchggj）。
+- **自己编译 `.rnpu`（`fp16`）：输入通道超过 2048 的线性层默认分段计算**。`--ksplit-linear` 的默认值从关闭改为 2048。4304 → 1152、1024 个 token 的一层用全部的核，在 RK3588 上从 53.9 ms 到 9.4 ms，在 RK3576 上从 34.7 ms 到 13.6 ms。各段的和要舍入到 `fp16`，这样一层的误差从 3.5e-4 变为 4.6e-4，与普通卷积层同一量级。不足 64 个 token 的层不拆。`--ksplit-linear 0` 恢复以前的做法。已发布的模型不变；重新编译 Qwen3.5、LFM3-VL 的图像编码器时，输出会有这样的微小变化。由 [#18](https://github.com/ruisv/rcdl/pull/18) 促成（感谢 crouchggj）。
+- **自己编译 `.rnpu`（`fp16`）：大卷积更快，多数快一倍以上**。权重放不进 NPU 卷积缓冲的卷积本来就按输入通道切片计算，现在切得更小，例如 512 个输入通道的 7×7 每片 96 个，原来是 128 个。7×7、512 → 512、16×16 的一层用全部的核，在 RK3588 上从 5.0 ms 到 2.6 ms，在 RK3576 上从 10.8 ms 到 5.8 ms；这一层的误差从 5.7e-4 变为 6.1e-4。来自 [#18](https://github.com/ruisv/rcdl/pull/18)（感谢 crouchggj）。
 
 ### 修复
 
@@ -75,6 +83,9 @@ RCDL 的所有重要变更都记录在这里。格式遵循 [Keep a Changelog](h
 - **`fp16`，batch 为 2 到 8 时，有两种写法会算错而不报错**。一种是每个元素各有一份的常量通过 `Concat` 接到 batch 上：所有元素都用了第一份。另一种是运行时的操作数维数较少、第一维又恰好与 batch 一样长：它被当成 batch 拆开了。
 - **`fp16`：编译器自己生成的一些张量丢失了范围信息**，影响计算精度的选择。0.13.1 修好了 batch 拆分的情况；现在 `LayerNorm` 的最小方差、大卷积核的 patch 嵌入、大窗口平均池化、按通道归一化的中间张量和模型的输入也都有了范围。
 - **一些模型以前不能编译或编译出的文件不能运行，现在可以**：`int8` 下批次大于 1 的卷积和转置卷积（转置卷积在 `fp16` 下批次大于 8 时也一样）、长度 2 到 8 的一维向量乘以常量矩阵、对转置后的张量做 `Split`、对 `Split` 出的一段做 `Softmax` 或 `Concat`、没有写 `kernel_shape` 而后面跟着 `BatchNormalization` 或按通道乘法的卷积（`cpu` 精度）、含一维卷积的模型使用 `--equalize`。
+- **大模型：`npu_core=` 现在对图像编码器也有效**。以前只有语言部分用指定的核，编码器总是用全部的核。来自 [#20](https://github.com/ruisv/rcdl/pull/20)（感谢 crouchggj）。
+- `.rnpu` 编译器：模型里两个以上没有名字的节点要拆开时（例如两个宽 `MatMul`），编译失败，报 `two nodes with same node name`。
+- C++：RK3576 上直接使用 `npu::Conv2d` 并带 `add` 的程序，换绑加数的缓冲后，不相干的一个寄存器也被改写。`.rnpu` 模型不受影响。来自 [#20](https://github.com/ruisv/rcdl/pull/20)（感谢 crouchggj）。
 
 ### 已知限制
 
