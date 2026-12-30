@@ -355,8 +355,8 @@ def test_what_the_runtime_would_refuse(change, says):
 @pytest.mark.parametrize("factor", [False, True], ids=["", "factor"])
 @pytest.mark.parametrize("act", ["", "Relu", "HardSwish", "Tanh"])
 def test_a_layer_split_over_its_inputs(act, factor, behind, tmp_path):
-    """--ksplit-linear: the slices' sum goes to the activation under a name of its own."""
-    net = Net((1, 40, 128), 5)
+    """--ksplit-linear: the slices' sum goes to the activation under a name of its own. (Fewer than 64 tokens stay whole.)"""
+    net = Net((1, 72, 128), 5)
     y = net.add("Add", [linear(net, "x", 128, 48), net.k(net.rng.uniform(-1, 1, 48).astype(F))])
     if factor:
         y = net.add("Mul", [y, net.k(net.rng.uniform(.5, 2, 48).astype(F))])
