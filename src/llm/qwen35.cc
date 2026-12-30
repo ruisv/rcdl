@@ -1389,7 +1389,7 @@ struct Model::Impl {
     // slices keeps each slice at 1 column band (shared weights across passes, summed on CPU).
     // int8 only: its slices write float32 accumulators, summed exactly (the same bits as one
     // convolution); an fp16 slice would write its partial sums rounded to fp16.
-    const KSplitPlan ks_plan = planKSplit(K, w8 && (split || (bdev->isRk3576() && K > 6144)));
+    const KSplitPlan ks_plan = planKSplit(K, split && w8);
     if (ks_plan.nb > 1) {
       L.kb = ks_plan.kb;
       L.nb = ks_plan.nb;
@@ -1998,24 +1998,15 @@ struct Model::Impl {
         P.M = int(M);
         P.used = true;
         P.x = npuBuffer(M * size_t(std::max(H, I)) * ie);
-        int proj_ks = 1, o_ks = 1, gu_ks = 1, down_ks = 1;
-        for (const Layer& L : layers) {
-          if (!L.in_proj.w4 && L.in_proj.nb > 1) proj_ks = std::max(proj_ks, L.in_proj.nb);
-          if (!L.out_proj.w4 && L.out_proj.nb > 1) o_ks = std::max(o_ks, L.out_proj.nb);
-          if (!L.gate_up.w4 && L.gate_up.nb > 1) gu_ks = std::max(gu_ks, L.gate_up.nb);
-          if (!L.down.w4 && L.down.nb > 1) down_ks = std::max(down_ks, L.down.nb);
-        }
-        if (mtp) {
-          if (!mtp_layer.in_proj.w4 && mtp_layer.in_proj.nb > 1) proj_ks = std::max(proj_ks, mtp_layer.in_proj.nb);
-          if (!mtp_layer.out_proj.w4 && mtp_layer.out_proj.nb > 1) o_ks = std::max(o_ks, mtp_layer.out_proj.nb);
-          if (!mtp_layer.gate_up.w4 && mtp_layer.gate_up.nb > 1) gu_ks = std::max(gu_ks, mtp_layer.gate_up.nb);
-          if (!mtp_layer.down.w4 && mtp_layer.down.nb > 1) down_ks = std::max(down_ks, mtp_layer.down.nb);
-        }
-        P.proj = npuBuffer(size_t(proj_ks) * M * size_t(projWidth()) * oe);
+        P.proj = npuBuffer(M * size_t(projWidth()) * oe);
         P.mix = npuBuffer(M * size_t(mixWidth()) * ie);
-        P.o = npuBuffer(size_t(o_ks) * M * size_t(H) * oe);
-        P.gu = npuBuffer(size_t(gu_ks) * M * size_t(2 * I) * oe);
+        P.o = npuBuffer(M * size_t(H) * oe);
+        P.gu = npuBuffer(M * size_t(2 * I) * oe);
         P.mid = npuBuffer(M * size_t(I) * ie);
+        int down_ks = 1;
+        for (const Layer& L : layers)
+          if (!L.down.w4 && L.down.nb > 1) down_ks = std::max(down_ks, L.down.nb);
+        if (mtp && !mtp_layer.down.w4 && mtp_layer.down.nb > 1) down_ks = std::max(down_ks, mtp_layer.down.nb);
         P.d = npuBuffer(size_t(down_ks) * M * size_t(H) * oe);
         P.xs.assign(M, 1.f);
         if (w4) {  // (int4: the NPU reads past a tensor; mapped guards after them)
@@ -2069,15 +2060,17 @@ struct Model::Impl {
 
     // CPU side.
     const long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
-    if (opt.pin_threads) {
-      big_cpus = rcdl::npu::cpu::bigCores();
-      if (big_cpus.empty() && ncpu >= 8) {
+    // The four fast cores (4..7 of an RK3588 or RK3576), as the kernel reports them. A chip with fewer
+    // leaves the threads where the scheduler puts them.
+    if (opt.pin_threads && ncpu >= 8) {
+      big_cpus = npu::cpu::bigCores();
+      if (big_cpus.size() < 4) {  // (not told apart, or RCDL_NPU_BIG_CORES=0)
+        big_cpus.clear();
         for (int c = int(ncpu) - 4; c < int(ncpu); ++c) big_cpus.push_back(c);
       }
     }
     first_cpu = big_cpus.empty() ? -1 : big_cpus[0];
-    const int threads =
-        std::max(1, std::min(opt.threads, !big_cpus.empty() ? int(big_cpus.size()) : int(ncpu)));
+    const int threads = std::max(1, std::min(opt.threads, big_cpus.empty() ? int(ncpu) : 4));
     pool = std::make_unique<Pool>(threads, big_cpus);
     const size_t C = size_t(pass[kBlock].M);
     h.assign(C * H, 0.f);
