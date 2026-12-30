@@ -1364,8 +1364,10 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
         # (SigLIP's 4304 over 1024 tokens: 441 tasks, 51.5 ms; in five slices
         # 7.6 ms), the partial sums rounded to fp16 on the way (relative error
         # 2.1e-4 -> 3.6e-4). An activation after it (the EW stage is the
-        # last slice's addition) is a depthwise convolution of its own.
-        if fp16 and ksplit_linear and K > ksplit_linear and N <= 8191:
+        # last slice's addition) is a depthwise convolution of its own. Over
+        # few tokens there is nothing to gain (2816 to 768 over 8: 0.44 ms on
+        # one core of the RK3588 whole, 4 % more in slices).
+        if fp16 and ksplit_linear and K > ksplit_linear and N <= 8191 and M >= 64:
             al = 32 if K % 32 == 0 else 16
             ns = -(-K // max(al, ksplit_linear // 2))
             kb = -(-(K // al) // ns) * al

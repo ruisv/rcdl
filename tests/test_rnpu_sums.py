@@ -226,6 +226,12 @@ def test_the_groups_of_a_wide_layer(tmp_path, k, args, widths):
     assert (_count(nodes), _sums(nodes)) == (0, len(widths) - 1)
 
 
+@pytest.mark.parametrize("tokens,parts", [(63, 1), (64, 5)])
+def test_a_wide_layer_over_few_tokens_stays_whole(tmp_path, tokens, parts):
+    nodes, _ = _compile(_wide(4304, 128, tokens), tmp_path, ["y"])
+    assert sum(n["op"] == "NpuConv" for n in nodes) == parts
+
+
 def test_two_wide_layers_without_names(tmp_path):
     """The parts of both were called the same, which onnxruntime refuses."""
     s = Net([1, 96, 2048])
