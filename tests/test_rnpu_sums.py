@@ -217,8 +217,8 @@ def _wide(k, n, m):
 
 
 @pytest.mark.parametrize("k,args,widths", [
-    (2048, [], [512] * 4), (4304, [], [4304]), (4304, ["--ksplit-linear", "2048"], [864] * 4 + [848]),
-    (2816, ["--ksplit-linear", "2048"], [960] * 2 + [896]), (4096, ["--ksplit-linear", "2048"], [512] * 8)])
+    (2048, [], [512] * 4), (4304, [], [864] * 4 + [848]), (2816, [], [960] * 2 + [896]), (4096, [], [512] * 8),
+    (4304, ["--ksplit-linear", "0"], [4304]), (4304, ["--ksplit-linear", "4096"], [1440] * 2 + [1424])])
 def test_the_groups_of_a_wide_layer(tmp_path, k, args, widths):
     nodes, _ = _compile(_wide(k, 128, 96), tmp_path, ["y"], *args)
     convs = [n for n in nodes if n["op"] == "NpuConv"]
@@ -226,11 +226,32 @@ def test_the_groups_of_a_wide_layer(tmp_path, k, args, widths):
     assert (_count(nodes), _sums(nodes)) == (0, len(widths) - 1)
 
 
+def _gemm(k, n, m):
+    """A vision encoder's rows are a matrix, and its linear layers export as Gemm."""
+    s = Net([m, k])
+    s.op("Gemm", ["x", s.const("w", s.r.standard_normal((n, k)) / np.sqrt(k)), s.const("b", s.r.standard_normal(n) / 4)],
+         "y", transB=1)
+    return s
+
+
+@pytest.mark.parametrize("args,widths", [([], [1024] * 3), (["--ksplit-linear", "0"], [3072])])
+def test_a_wide_gemm_over_rows(tmp_path, args, widths):
+    nodes, _ = _compile(_gemm(3072, 128, 96), tmp_path, ["y"], *args)
+    assert [n["in_c"] for n in nodes if n["op"] == "NpuConv"] == widths
+
+
+@board
+@pytest.mark.parametrize("core", ["0", "3"])
+def test_the_numbers_of_a_wide_gemm(tmp_path, core):
+    _, want = _compile(_gemm(3072, 128, 96), tmp_path, ["y"])
+    _close(_run(tmp_path, core), want)
+
+
 @board
 @pytest.mark.parametrize("core", ["0", "3"])
 @pytest.mark.parametrize("k", [2048, 4304, 2816])
 def test_the_numbers_of_a_wide_layer(tmp_path, k, core):
-    _, want = _compile(_wide(k, 128, 96), tmp_path, ["y"], "--ksplit-linear", "2048")
+    _, want = _compile(_wide(k, 128, 96), tmp_path, ["y"])
     _close(_run(tmp_path, core), want)
 
 
