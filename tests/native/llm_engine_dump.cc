@@ -1,7 +1,7 @@
 // Runs a converted model through every way the engine computes (npu_on_cpu.cc in place of the NPU)
 // and writes each result's bytes to a file: "name count" lines, then the floats. Two builds of the
 // engine, or two settings of one, compare by their files (tests/test_llm_engine_host.py).
-//   llm_engine_dump MODEL_DIR OUT THREADS OVERLAP(0|1) CHUNK [checks]
+//   llm_engine_dump MODEL_DIR OUT THREADS OVERLAP(0|1) CHUNK [checks|window]
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -27,7 +27,8 @@ int main(int argc, char** argv) {
     std::fwrite(x, sizeof(float), n, f);
   };
   rcdl::llm::LoadOptions o;
-  o.max_context = 512;
+  const bool window = argc == 7 && !std::strcmp(argv[6], "window");
+  o.max_context = window ? 1280 : 512;
   o.threads = std::atoi(argv[3]);
   o.overlap = std::atoi(argv[4]) != 0;
   o.prefill_chunk = std::atoi(argv[5]);
@@ -42,6 +43,20 @@ int main(int argc, char** argv) {
     for (int32_t& x : t) x = pick(0, V - 1);
     return t;
   };
+
+  if (window) {
+    // Two ordinary prompts differ only in their first token. In a single
+    // sliding layer the first token must have no effect after eviction.
+    auto t = tokens(o.max_context);
+    std::vector<float> logits(t.size() * size_t(V));
+    for (int i = 0; i < 2; ++i) {
+      m.reset();
+      m.feedAll(t.data(), int(t.size()), logits.data());
+      if (std::fwrite(logits.data(), sizeof(float), logits.size(), f) != logits.size()) return 1;
+      t[0] = (t[0] + 1) % V;
+    }
+    return std::fclose(f) != 0;
+  }
 
   for (int n : {1, 2, 3, 5, 16, 17, 64, 65, 200}) {  // prompts, then decoding after them
     m.reset();

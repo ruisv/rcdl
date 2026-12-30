@@ -123,3 +123,33 @@ def test_cancel_prompt(dump, tmp_path, monkeypatch):
     subprocess.run(["c++", "-std=gnu++17", "-O3", "-pthread", "-I", str(ROOT / "include"),
                     str(ROOT / "tests/native/llm_cancel.cc"), *objs, "-o", str(exe)], check=True)
     subprocess.run([str(exe), str(dst)], check=True, timeout=60)
+
+
+@pytest.mark.parametrize("window", [256, 512, 513, 768])
+@pytest.mark.parametrize("precision", ["fp16", "w8"])
+def test_sliding_layer_forgets_the_first_key(dump, tmp_path, window, precision):
+    """Compare all logits through tile and ring boundaries, including a window of 512 keys."""
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    src.mkdir()
+    tensors = ck._tiny_dense(src)
+    cfg = ck.json.loads((src / "config.json").read_text())
+    cfg.update(num_hidden_layers=1, layer_types=["sliding_attention"], sliding_window=window, num_key_value_heads=1,
+               rope_parameters={"sliding_attention": {"rope_type": "default", "rope_theta": 1e4}})
+    (src / "config.json").write_text(ck.json.dumps(cfg))
+    for part in ("k_proj", "v_proj"):
+        k = f"model.layers.0.self_attn.{part}.weight"
+        tensors[k] = tensors[k][:16]
+    _small(src / "model.safetensors", [(k, v.astype(np.float32)) for k, v in tensors.items()
+                                       if not k.startswith("model.layers.1.")])
+    ck.cv.convert(str(src), str(dst), precision)
+    baseline = None
+    for chunk, overlap in ((64, 1), (13, 0)):
+        out = tmp_path / "out"
+        subprocess.run([str(dump), str(dst), str(out), "2", str(overlap), str(chunk), "window"], check=True)
+        logits = np.fromfile(out, dtype=np.float32).reshape(2, 1280, cfg["vocab_size"])
+        assert np.isfinite(logits).all()
+        assert not np.array_equal(logits[0, 0], logits[1, 0])
+        np.testing.assert_array_equal(logits[0, window:], logits[1, window:])
+        if baseline is not None:
+            np.testing.assert_array_equal(logits, baseline)
+        baseline = logits

@@ -851,7 +851,7 @@ python -m rcdl.llm.serve minicpm5-2b-w8 --host 127.0.0.1 --port 8000 --max-conte
   MLP 使用 GELU。模板用 `<｜start▁of▁sentence｜>` 包裹对话轮次，角色标记为 `<|System|>`、
   `<|User|>`、`<|Bot|>` 和 `<|Tool|>`。
 
-**0.14.0 已知限制**。Spark 的滑动窗口在超过 512 个 token 后可能给出错误结果。请避免在本版使用长输入或长对话。修复和预转换权重计划随 1.0 一起发布。
+**仅 0.14.0 版**：Spark 的滑动窗口在超过 512 个 token 后可能给出错误结果。之后的版本已修复，已转换的模型文件夹可以继续使用。
 
 ```bash
 # 这两个写明是 Apache-2.0，但没有带 LICENSE 文件：要给出许可证全文（https://www.apache.org/licenses/LICENSE-2.0.txt）

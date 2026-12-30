@@ -35,6 +35,7 @@
 #include <cstring>
 #include <fstream>
 #include <functional>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <sstream>
@@ -1273,7 +1274,10 @@ struct Model::Impl {
   static constexpr int kAttnSpan = 512;    // positions per attention task
   static constexpr int kAttnRows = 16;     // rows of a prompt block per attention task
   int ctx_pad = 0;                         // max_context rounded up to 16: the cache's positions
-  /// Per worker: scores [vectors][kAttnSpan], softmax numerators [vectors/4][kAttnSpan][4], query
+  // Global attention merges fixed-size spans. Local attention needs the entire
+  // window, rounded out to key tiles, in one pass. Keep its row stride separate.
+  int local_span = kAttnSpan;
+  /// Per worker: scores [vectors][span], softmax numerators [vectors/4][span][4], query
   /// vectors [vectors][dim] (vectors: a task's query vectors, at most kAttnRows x the group,
   /// rounded up to 4), and a key tile and a value tile in float32.
   struct AttnScratch {
@@ -1535,7 +1539,17 @@ struct Model::Impl {
     // A row at p reads the key tiles from (p - window + 1) / 16 * 16 (>= p - window - 14) while the
     // newest key written is its block's last row (< p + rows): the ring holds every position in
     // between, rows up to a prompt block.
-    if (window) L.ring = (std::max(opt.prefill_chunk, 4) + window + 14 + 15) / 16 * 16;
+    if (window) {
+      // A batch of B rows sees at most W+B-1 keys. The first key may lie
+      // 15 positions into a tile, so round W+B+14 up to a multiple of 16.
+      const auto slots = [window](int batch) {
+        return (int64_t(window) + batch + 14 + 15) / 16 * 16;
+      };
+      const int64_t ring = slots(std::max(opt.prefill_chunk, 4));
+      if (ring > std::numeric_limits<int>::max() / 2) fail("sliding-window cache too large");
+      L.ring = int(ring);
+      local_span = std::max(local_span, int(std::min(ring, slots(kAttnRows))));
+    }
     L.kc.assign(size_t(window ? 2 * L.ring : ctx_pad) * aKv * aDim, half(0.f));
     L.vc.assign(L.kc.size(), half(0.f));
     L.gate_up = lin(p + "gate_up", H, 2 * I);
@@ -2073,11 +2087,11 @@ struct Model::Impl {
       const size_t nv = size_t(kAttnRows * (aHeads / aKv) + 3) / 4 * 4;
       attn_ws.resize(size_t(threads));
       for (AttnScratch& w : attn_ws) {
-        w.s.assign(nv * kAttnSpan, 0.f);
-        w.p.assign(nv * kAttnSpan, 0.f);
+        w.s.assign(nv * local_span, 0.f);
+        w.p.assign(nv * local_span, 0.f);
         w.q.assign(nv * size_t(aDim), 0.f);
         w.kt.assign(size_t(aDim) * 16, 0.f);
-        w.vt.assign(size_t(kAttnSpan) * 16, 0.f);
+        w.vt.assign(size_t(local_span) * 16, 0.f);
         w.valid.assign(nv, 0);
         w.jn.assign(nv, 0);
       }
@@ -2705,8 +2719,9 @@ struct Model::Impl {
   void attentionLocal(Layer& L, int rows, int pos0, int r0) {
     const int D = aDim, QH = aHeads * D, group = aHeads / aKv, W = L.window;
     const float scale = 1.f / std::sqrt(float(D));
-    const int max_span = std::min(L.ring, kAttnSpan);
-    const int max_br = std::max(1, std::min(kAttnRows, max_span - W - 30));
+    const int max_span = std::min(L.ring, local_span);
+    const int max_br = std::min(kAttnRows, max_span - W - 14);
+    if (max_br < 1) fail("sliding-window attention scratch too small");
     const int nb = (rows + max_br - 1) / max_br;
     auto runBatch = [&](int kvh, int bi, int w) {
       const int tb = bi * max_br, br = std::min(max_br, rows - tb);
@@ -2752,23 +2767,23 @@ struct Model::Impl {
         }
         for (int m = 0; m < nv4; m += 4) {
           if (j < g_j0[m / 4] || j >= g_j1[m / 4]) continue;
-          float* sm = &ws.s[size_t(m) * kAttnSpan + size_t(j)];
+          float* sm = &ws.s[size_t(m) * local_span + size_t(j)];
           if (conv_once)
-            qkTile(&ws.q[size_t(m) * D], D, ws.kt.data(), sm, kAttnSpan);
+            qkTile(&ws.q[size_t(m) * D], D, ws.kt.data(), sm, local_span);
           else
-            qkTile(&ws.q[size_t(m) * D], D, kt16, sm, kAttnSpan);
+            qkTile(&ws.q[size_t(m) * D], D, kt16, sm, local_span);
         }
       }
       float sum[kAttnRows * 16];
       float hg_cache[kAttnRows * 16];
       for (int m = 0; m < nv4; ++m) {
-        float* pm = &ws.p[size_t(m / 4) * kAttnSpan * 4 + size_t(m % 4)];
+        float* pm = &ws.p[size_t(m / 4) * local_span * 4 + size_t(m % 4)];
         const int ga = g_j0[m / 4], gb = g_j1[m / 4];
         if (m < nv) {
           const int r = m / group, rj0 = row_j0[r], rj1 = row_j1[r];
           for (int j = ga; j < rj0; ++j) pm[size_t(j) * 4] = 0.f;
           float mx;
-          sum[m] = windowSoftmax(&ws.s[size_t(m) * kAttnSpan + size_t(rj0)], row_lo[r] - rj0, row_end[r] - rj0,
+          sum[m] = windowSoftmax(&ws.s[size_t(m) * local_span + size_t(rj0)], row_lo[r] - rj0, row_end[r] - rj0,
                                  rj1 - rj0, scale, pm + size_t(rj0) * 4, mx);
           for (int j = rj1; j < gb; ++j) pm[size_t(j) * 4] = 0.f;
           if (!gated) {
@@ -2791,7 +2806,7 @@ struct Model::Impl {
         }
         for (int m = 0; m < nv4; m += 4) {
           const int ga = g_j0[m / 4], gb = g_j1[m / 4];
-          const float* pg = &ws.p[size_t(m / 4) * kAttnSpan * 4 + size_t(ga) * 4];
+          const float* pg = &ws.p[size_t(m / 4) * local_span * 4 + size_t(ga) * 4];
           if (conv_once)
             pvTile(pg, ws.vt.data() + size_t(ga) * 16, gb - ga, o, 16);
           else
