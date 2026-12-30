@@ -912,6 +912,8 @@ def main(argv=None, apart=()):
                          "operators would split it: Lite Any Stereo's InstanceNorm before its correlation)")
     ap.add_argument("--cpu-attention", action="store_true",
                     help="fp16: products of two activations (attention) stay on the CPU")
+    ap.add_argument("--target", default="both", choices=["both", "rk3588", "rk3576"],
+                    help="target SoC CBUF rules for planning (default: both)")
     ap.add_argument("--ksplit-linear", type=int, default=0, metavar="K",
                     help="fp16: a linear layer over more than K input channels runs over slices of K / 2 or fewer, "
                          "each adding the last (a ViT MLP's 4304 -> 1152 with 2048: five slices, 6.8x faster over "
@@ -982,7 +984,8 @@ def main(argv=None, apart=()):
         # there (half the memory traffic; ArcFace's 25088 -> 512: 51 MB of fp32)
         for n in g.nodes:
             if n.op == "Gemm" and len(n.inputs) > 1 and g.is_const(n.inputs[1]) and \
-                    np.asarray(g.consts[n.inputs[1]]).size >= 1 << 20:
+                    np.asarray(g.consts[n.inputs[1]]).size >= 1 << 18 and \
+                    (n.inputs[0] not in g.shape or int(np.prod(g.shape[n.inputs[0]][:-1] or [1])) <= 16):
                 n.attrs["rnpu_w16"] = 1
             # and a MatMul by constant [K, N] weights against a few rows in all
             # (a decoder's one token: Moonshine's 512 -> 32768 logits)
@@ -1031,7 +1034,8 @@ def main(argv=None, apart=()):
                        int8=os.environ.get("RNPU_FUSION", "1") != "0")
         P = npu.plan(g, ranges, act_q, wq, pixel_input=pix, float_outputs=args.float_outputs, int8_gates=args.int8_gates,
                      npu_until=args.npu_until, int8_se16=args.int8_se16,
-                     int8_linear=args.int8_linear, pc_outputs=args.pc_outputs and bool(cal), apart=apart)
+                     int8_linear=args.int8_linear, pc_outputs=args.pc_outputs and bool(cal), apart=apart,
+                     target=args.target)
         if args.pc_outputs and cal:
             names = [op.out for op in P.ops if getattr(op, "pc", False)]
             rng_ch = calib.calibrate_channels(g_ref, cal, names, args.calib_method)
@@ -1095,7 +1099,8 @@ def main(argv=None, apart=()):
             del vals
             return g, npu.plan(g, {}, {}, {}, pixel_input=None, fp16=True, big=big, npu_attention=not args.cpu_attention,
                                lut_once=args.lut_once, npu_until=args.npu_until,
-                               amax=amax, gate_step_max=args.gate_step_max, ksplit_linear=args.ksplit_linear, apart=apart)
+                               amax=amax, gate_step_max=args.gate_step_max, ksplit_linear=args.ksplit_linear, apart=apart,
+                               target=args.target)
         # (operators the NPU has no unit for, written with the ones it has)
         g = legal.legalize(g, planned, log=lambda m: print("rnpu: " + m), mode=args.legal)
         g, P = planned(g)

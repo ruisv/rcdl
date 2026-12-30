@@ -49,7 +49,8 @@ def _run(g, x):
     return ir.run(g, {"x": x})
 
 
-@pytest.mark.parametrize("K,D,M,parts", [(2048, 512, 400, 4), (3072, 768, 196, 6), (1536, 384, 400, 2)])
+@pytest.mark.parametrize("K,D,M,parts", [(2048, 512, 400, 4), (3072, 768, 196, 6), (1536, 384, 400, 2),
+                                       (4304, 1152, 128, 8), (2816, 768, 128, 6)])
 @pytest.mark.parametrize("bias", [True, False])
 def test_same_numbers(tmp_path, K, D, M, parts, bias):
     g, x = _load(tmp_path, K, D, M, bias=bias)
