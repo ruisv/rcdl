@@ -735,8 +735,9 @@ class Engine:
         default, is three, or two for an ``.rnpu`` on an RK3576), ``prepared`` (frames
         letterboxed ahead while every context is busy: 1 unless you say
         otherwise, 0 to save the second input buffer of every context),
-        ``letterbox_threads`` (0: two on an RK3576, for its two RGA cores, one
-        elsewhere), ``queue_depth`` (decoded frames buffered between the VPU and RGA) and the
+        ``letterbox_threads`` (0: two on an RK3576, and on an RK3588 for an
+        ``.rnpu``, one elsewhere; two are faster with 4K pictures and take more
+        CPU time), ``queue_depth`` (decoded frames buffered between the VPU and RGA) and the
         decoder's ``external_buffers`` / ``extra_buffers``.
         """
         return AsyncVideoDetectionPipeline(self._e, codec=codec, **kwargs)

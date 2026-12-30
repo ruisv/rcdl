@@ -561,6 +561,8 @@ void AsyncDetectionPipeline::finish() {
 
 int AsyncDetectionPipeline::workers() const noexcept { return impl_->workerCount(); }
 
+bool AsyncDetectionPipeline::openNpu() const noexcept { return impl_->pool->at(0).handle() == 0; }
+
 int AsyncDetectionPipeline::inFlight() const {
   std::lock_guard<std::mutex> lk(impl_->mu);
   return static_cast<int>(impl_->next_in - impl_->next_out);

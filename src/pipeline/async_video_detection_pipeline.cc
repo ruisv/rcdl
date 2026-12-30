@@ -48,9 +48,13 @@ AsyncConfig prepareOne(AsyncConfig async) {
   return async;
 }
 
-int letterboxThreads(const VideoAsyncConfig& vcfg) {
-  if (vcfg.letterbox_threads > 0) return vcfg.letterbox_threads;
-  return detail::soc() == detail::Soc::Rk3576 ? 2 : 1;
+/// The number of letterbox threads put in for 0. Two on an RK3576, and on an RK3588 for an .rnpu (YOLOv8n int8,
+/// 4K H.265: 149 frames a second with one, 195 with two; level at 1080p). An .rknn gains nothing there.
+VideoAsyncConfig chooseThreads(VideoAsyncConfig vcfg, const AsyncDetectionPipeline& detect) {
+  const detail::Soc soc = detail::soc();
+  const bool two = soc == detail::Soc::Rk3576 || (soc == detail::Soc::Rk3588 && detect.openNpu());
+  if (vcfg.letterbox_threads <= 0) vcfg.letterbox_threads = two ? 2 : 1;
+  return vcfg;
 }
 
 /// Size the decoder's pool against what this pipeline holds at once: the frames
@@ -59,7 +63,7 @@ int letterboxThreads(const VideoAsyncConfig& vcfg) {
 /// buffers — which looks exactly like a slow stream, so it is worth doing here
 /// rather than leaving to the caller.
 VideoDecConfig sizePool(VideoDecConfig dec, const VideoAsyncConfig& vcfg) {
-  const int held = (vcfg.queue_depth > 0 ? vcfg.queue_depth : 1) + 1 + letterboxThreads(vcfg);
+  const int held = (vcfg.queue_depth > 0 ? vcfg.queue_depth : 1) + 1 + vcfg.letterbox_threads;
   if (dec.extra_buffers < held) dec.extra_buffers = held;
   return dec;
 }
@@ -196,7 +200,7 @@ struct AsyncVideoDetectionPipeline::Impl {
     // With the NPU as the slower part, a decoder that runs ahead only makes the letterbox slower,
     // and with it everything, by about 1 %. letterboxLoop() says when it is the other way round.
     dec.growForSpeed(false);
-    const int n_lb = letterboxThreads(vcfg);
+    const int n_lb = vcfg.letterbox_threads;
     lb_alive = n_lb;
     try {
       drain_thr = std::thread([this] { drainLoop(); });
@@ -429,6 +433,7 @@ AsyncVideoDetectionPipeline::AsyncVideoDetectionPipeline(Engine& engine, Pipelin
                                                          VideoDecConfig dec,
                                                          VideoAsyncConfig vcfg) {
   auto detect = std::make_unique<AsyncDetectionPipeline>(engine, std::move(cfg), prepareOne(vcfg.async));
+  vcfg = chooseThreads(std::move(vcfg), *detect);
   impl_ = std::make_unique<Impl>(std::move(detect), sizePool(dec, vcfg), vcfg);
 }
 
@@ -436,6 +441,7 @@ AsyncVideoDetectionPipeline::AsyncVideoDetectionPipeline(const std::string& mode
                                                          PipelineConfig cfg, VideoDecConfig dec,
                                                          VideoAsyncConfig vcfg) {
   auto detect = std::make_unique<AsyncDetectionPipeline>(model_path, std::move(cfg), prepareOne(vcfg.async));
+  vcfg = chooseThreads(std::move(vcfg), *detect);
   impl_ = std::make_unique<Impl>(std::move(detect), sizePool(dec, vcfg), vcfg);
 }
 

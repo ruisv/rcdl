@@ -474,8 +474,10 @@ of 143, with 20% more frames than they could take). `prepared=-1`, the default, 
 (1.2 MB for each context at 640×640).
 
 `workers=0` is three NPU contexts, or two for an `.rnpu` model on an RK3576, which has two cores. `letterbox_threads=0` is two
-threads on an RK3576, whose two RGA cores then prepare two frames at the same time, and one elsewhere;
-frames stay in display order whatever the number, and each further thread holds one more decoded frame.
+threads on an RK3576, and on an RK3588 for an `.rnpu` model, and one elsewhere: two RGA cores then prepare
+two frames at the same time. On an RK3588 that takes YOLOv8n int8 on 4K H.265 from 149 to 195 fps, with a third
+more CPU time for each frame; at 1080p there is no difference. `letterbox_threads=1` keeps the CPU time down.
+Frames stay in display order whatever the number, and each further thread holds one more decoded frame.
 
 A raw elementary stream carries no timestamps, so `.pts_us` is 0 on one —
 `.frame_index` is what identifies a frame there.

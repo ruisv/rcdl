@@ -30,8 +30,9 @@ struct VideoAsyncConfig {
   /// throughput.
   int drain_poll_ms = 10;
   /// Threads that letterbox, each a picture of its own; the results stay in display order.
-  /// 0: two on an RK3576, whose two RGA cores then work at the same time, one elsewhere. Each
-  /// holds one decoded picture, so the decoder's pool grows with it.
+  /// 0: two on an RK3576, and on an RK3588 for an .rnpu, so that two RGA cores work at the same
+  /// time; one elsewhere. Faster with 4K pictures, at more CPU time for each. Every thread holds one
+  /// decoded picture, so the decoder's pool grows with it.
   int letterbox_threads = 0;
 };
 

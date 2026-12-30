@@ -132,6 +132,8 @@ class AsyncDetectionPipeline {
   const PipelineConfig& config() const noexcept { return cfg_; }
   DetectHead head() const noexcept { return cfg_.head; }
   int workers() const noexcept;
+  /// Whether the model is an .rnpu, run by RCDL's own NPU backend; false: an .rknn, by librknnrt.
+  bool openNpu() const noexcept;
   /// Frames submitted but not yet drained.
   int inFlight() const;
 
