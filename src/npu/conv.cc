@@ -827,7 +827,7 @@ struct Conv2d::Impl {
   /// and 10 input rows, each one PAD_CON0 = 0x11).
   void deconvTasks() {
     const unsigned s = unsigned(d.deconvH()), H = d.in_h, W = d.in_w;  // (s: the rows each input row makes)
-    if (rowEntries64(W) > (rk3576 ? 5120u : 2048u)) fail("deconvolution: a row too wide for the convolution buffer");
+    if (rowEntries64(W) > 2048) fail("deconvolution: a row too wide for the convolution buffer");
     const unsigned eps = entriesPerSlice();
     const unsigned in_banks_needed = inputBanks();
     const unsigned w_banks_needed = weightBanks(kernels);
