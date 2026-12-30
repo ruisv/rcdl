@@ -500,13 +500,12 @@ def _matmul_dyn(g, n):
 
 def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False, big=(), npu_attention=True,
          amax=None, int8_linear=False, pc_outputs=False, int8_gates=False, lut_once=False, npu_until=None,
-         int8_se16=False, gate_step_max=None, ksplit_linear=0, apart=(), target="both"):
+         int8_se16=False, gate_step_max=None, ksplit_linear=0, apart=()):
     """Decides which ONNX nodes become NPU nodes. Returns the Plan. With
     fp16, the float path: the activations' tables hold multiples of a step
     (P.f16s), and a sum goes into its convolution at the end (fuse_sums).
     apart: by their output, concats whose inputs do not share a buffer, and
-    additions no convolution takes in. target: "rk3576" chooses a large
-    convolution's slices for that chip."""
+    additions no convolution takes in."""
     P = Plan(g, ranges, act_q, wq, pixel_input, fp16)
     atom = 8 if fp16 else 16  # channels per 16-byte atom
     # --float-outputs: the convolutions that make a graph output (through
@@ -1019,14 +1018,12 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
             if not ok and fp16 and grp == 1 and not pix and list(dil) == [1, 1] and 1 <= kh <= 16 and \
                     1 <= kw <= 16 and max(st) <= 7 and pads is not None and max(pads) <= 15 and \
                     g.shape[n.inputs[0]][0] == 1 and C >= 32 and n.outputs[0] not in outputs:
-                fits = [c for c in (256, 192, 128, 96, 64, 32, 16) if c < C and
-                        fits_cbuf(c, Wi, kh, kw, st[0], O, True, False, H=Hi)]
-                ck = next((c for c in fits if c not in (192, 96)), None)
-                if target == "rk3576":
-                    # (its buffer has three 64 KiB banks at most for 16
-                    # kernels; past them they run as twice eight, each task a
-                    # pass over the input: 7 x 7 over 96 channels, not 128)
-                    ck = next((c for c in fits if kh * kw * c * 16 * 2 <= 3 * 65536), ck)
+                # 16 kernels of a slice within three of the RK3576's 64 KiB
+                # banks: past them it runs them as twice eight, each task a
+                # pass over the input. The RK3588 is faster so as well (7 x 7
+                # over 512 channels: slices of 96, not 128).
+                ck = next((c for c in (256, 192, 128, 96, 64, 32, 16) if c < C and kh * kw * c * 16 * 2 <= 3 * 65536 and
+                           fits_cbuf(c, Wi, kh, kw, st[0], O, True, False, H=Hi)), None)
                 if ck is not None:
                     b = g.consts[n.inputs[2]] if len(n.inputs) > 2 and n.inputs[2] else None
                     parts = [(c0, min(C, c0 + ck)) for c0 in range(0, C, ck)]

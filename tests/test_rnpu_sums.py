@@ -265,23 +265,32 @@ def test_the_numbers_of_a_wide_layer(tmp_path, k, core):
     _close(_run(tmp_path, core), want)
 
 
-def _large(c=512, hw=16):
+def _large(kh=7, kw=7, c=512, hw=16, stride=1):
     s = Net([1, 16, hw, hw])
     s.conv("x", "a", 16, c, 1)
-    s.conv("a", "b", c, 64, 7)
-    s.conv("b", "y", 64, 16, 1)
+    s.op("Conv", ["a", s.const("w", s.r.standard_normal((64, c, kh, kw)) / np.sqrt(c * kh * kw)),
+                  s.const("b", s.r.standard_normal(64) / 4)], "b_", kernel_shape=[kh, kw], strides=[stride] * 2,
+         pads=[kh // 2, kw // 2] * 2)
+    s.conv("b_", "y", 64, 16, 1)
     return s
 
 
-@pytest.mark.parametrize("target,widths", [("both", [128] * 4), ("rk3588", [128] * 4), ("rk3576", [96] * 5 + [32])])
-def test_the_slices_of_a_large_kernel(tmp_path, target, widths):
-    nodes, _ = _compile(_large(), tmp_path, ["y"], "--target", target)
-    assert [n["in_c"] for n in nodes if n["op"] == "NpuConv" and n["kh"] == 7] == widths
+# (kernel, input channels, the slices: 16 kernels of one take three 64 KiB banks at most)
+LARGE = [((7, 7), 512, [96] * 5 + [32]), ((5, 5), 512, [192] * 2 + [128]), ((9, 9), 256, [64] * 4),
+         ((11, 11), 128, [32] * 4), ((3, 13), 512, [128] * 4), ((5, 11), 512, [96] * 5 + [32]), ((3, 15), 512, [128] * 4),
+         ((16, 16), 64, [16] * 4)]
+
+
+@pytest.mark.parametrize("kernel,c,widths", LARGE)
+def test_the_slices_of_a_large_kernel(tmp_path, kernel, c, widths):
+    nodes, _ = _compile(_large(*kernel, c), tmp_path, ["y"])
+    assert [n["in_c"] for n in nodes if n["op"] == "NpuConv" and (n["kh"], n["kw"]) == kernel] == widths
 
 
 @board
 @pytest.mark.parametrize("core", ["0", "3"])
-@pytest.mark.parametrize("target", ["both", "rk3576"])
-def test_the_numbers_of_a_large_kernel(tmp_path, target, core):
-    _, want = _compile(_large(), tmp_path, ["y"], "--target", target)
+@pytest.mark.parametrize("kernel,c,stride", [((7, 7), 512, 1), ((7, 7), 256, 2), ((5, 5), 512, 1), ((11, 11), 128, 1),
+                                             ((3, 13), 512, 1)])
+def test_the_numbers_of_a_large_kernel(tmp_path, kernel, c, stride, core):
+    _, want = _compile(_large(*kernel, c, stride=stride), tmp_path, ["y"])
     _close(_run(tmp_path, core), want)
