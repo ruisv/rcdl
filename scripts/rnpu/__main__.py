@@ -1017,8 +1017,7 @@ def main(argv=None, apart=()):
                     n.inputs[0] in g.shape and int(np.prod(g.shape[n.inputs[0]][:-1] or [1])) <= 16:
                 n.attrs["rnpu_w16"] = 1
     if args.precision == "fp16" and os.environ.get("RNPU_WIDE", "1") != "0":
-        # (with --ksplit-linear the widths that do not divide are left to it)
-        ir.split_wide_linear(g, width=int(os.environ.get("RNPU_WIDE_COLS", "512")), uneven=not args.ksplit_linear)
+        ir.split_wide_linear(g, width=int(os.environ.get("RNPU_WIDE_COLS", "512")))
     if args.precision == "int8" and args.int8_linear and not qdq and os.environ.get("RNPU_PSA", "1") != "0":
         ir.psa_attention(g)  # (before the calibration: its tensors get ranges)
 

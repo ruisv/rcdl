@@ -217,8 +217,8 @@ def _wide(k, n, m):
 
 
 @pytest.mark.parametrize("k,args,widths", [
-    (2048, [], [512] * 4), (4304, [], [544] * 5 + [528] * 3), (2816, [], [480] * 2 + [464] * 4),
-    (4304, ["--ksplit-linear", "2048"], [864] * 4 + [848]), (4096, ["--ksplit-linear", "2048"], [512] * 8)])
+    (2048, [], [512] * 4), (4304, [], [4304]), (4304, ["--ksplit-linear", "2048"], [864] * 4 + [848]),
+    (2816, ["--ksplit-linear", "2048"], [960] * 2 + [896]), (4096, ["--ksplit-linear", "2048"], [512] * 8)])
 def test_the_groups_of_a_wide_layer(tmp_path, k, args, widths):
     nodes, _ = _compile(_wide(k, 128, 96), tmp_path, ["y"], *args)
     convs = [n for n in nodes if n["op"] == "NpuConv"]
@@ -230,7 +230,7 @@ def test_the_groups_of_a_wide_layer(tmp_path, k, args, widths):
 @pytest.mark.parametrize("core", ["0", "3"])
 @pytest.mark.parametrize("k", [2048, 4304, 2816])
 def test_the_numbers_of_a_wide_layer(tmp_path, k, core):
-    _, want = _compile(_wide(k, 128, 96), tmp_path, ["y"])
+    _, want = _compile(_wide(k, 128, 96), tmp_path, ["y"], "--ksplit-linear", "2048")
     _close(_run(tmp_path, core), want)
 
 
