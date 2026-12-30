@@ -114,10 +114,10 @@ class CallerPin {
 /// hundred microseconds apart), then sleep.
 class Pool {
  public:
-  Pool(int n, int first_cpu) : n_(std::max(1, n)) {
+  Pool(int n, const std::vector<int>& cpus) : n_(std::max(1, n)) {
     for (int i = 1; i < n_; ++i)
-      th_.emplace_back([this, i, first_cpu] {
-        if (first_cpu >= 0) pinTo(first_cpu + i);
+      th_.emplace_back([this, i, cpu = (size_t(i) < cpus.size() ? cpus[size_t(i)] : -1)] {
+        if (cpu >= 0) pinTo(cpu);
         int seen = 0;
         for (;;) {
           int g, spins = 0;
@@ -1266,6 +1266,7 @@ struct Model::Impl {
 
   std::unique_ptr<Pool> pool;
   int first_cpu = -1;
+  std::vector<int> big_cpus;
   int pos = 0;
 
   // float32 scratch, a block of rows each
@@ -1388,7 +1389,7 @@ struct Model::Impl {
     // slices keeps each slice at 1 column band (shared weights across passes, summed on CPU).
     // int8 only: its slices write float32 accumulators, summed exactly (the same bits as one
     // convolution); an fp16 slice would write its partial sums rounded to fp16.
-    const KSplitPlan ks_plan = planKSplit(K, split && w8);
+    const KSplitPlan ks_plan = planKSplit(K, w8 && (split || (bdev->isRk3576() && K > 6144)));
     if (ks_plan.nb > 1) {
       L.kb = ks_plan.kb;
       L.nb = ks_plan.nb;
@@ -1997,15 +1998,24 @@ struct Model::Impl {
         P.M = int(M);
         P.used = true;
         P.x = npuBuffer(M * size_t(std::max(H, I)) * ie);
-        P.proj = npuBuffer(M * size_t(projWidth()) * oe);
-        P.mix = npuBuffer(M * size_t(mixWidth()) * ie);
-        P.o = npuBuffer(M * size_t(H) * oe);
-        P.gu = npuBuffer(M * size_t(2 * I) * oe);
-        P.mid = npuBuffer(M * size_t(I) * ie);
-        int down_ks = 1;
-        for (const Layer& L : layers)
+        int proj_ks = 1, o_ks = 1, gu_ks = 1, down_ks = 1;
+        for (const Layer& L : layers) {
+          if (!L.in_proj.w4 && L.in_proj.nb > 1) proj_ks = std::max(proj_ks, L.in_proj.nb);
+          if (!L.out_proj.w4 && L.out_proj.nb > 1) o_ks = std::max(o_ks, L.out_proj.nb);
+          if (!L.gate_up.w4 && L.gate_up.nb > 1) gu_ks = std::max(gu_ks, L.gate_up.nb);
           if (!L.down.w4 && L.down.nb > 1) down_ks = std::max(down_ks, L.down.nb);
-        if (mtp && !mtp_layer.down.w4 && mtp_layer.down.nb > 1) down_ks = std::max(down_ks, mtp_layer.down.nb);
+        }
+        if (mtp) {
+          if (!mtp_layer.in_proj.w4 && mtp_layer.in_proj.nb > 1) proj_ks = std::max(proj_ks, mtp_layer.in_proj.nb);
+          if (!mtp_layer.out_proj.w4 && mtp_layer.out_proj.nb > 1) o_ks = std::max(o_ks, mtp_layer.out_proj.nb);
+          if (!mtp_layer.gate_up.w4 && mtp_layer.gate_up.nb > 1) gu_ks = std::max(gu_ks, mtp_layer.gate_up.nb);
+          if (!mtp_layer.down.w4 && mtp_layer.down.nb > 1) down_ks = std::max(down_ks, mtp_layer.down.nb);
+        }
+        P.proj = npuBuffer(size_t(proj_ks) * M * size_t(projWidth()) * oe);
+        P.mix = npuBuffer(M * size_t(mixWidth()) * ie);
+        P.o = npuBuffer(size_t(o_ks) * M * size_t(H) * oe);
+        P.gu = npuBuffer(size_t(gu_ks) * M * size_t(2 * I) * oe);
+        P.mid = npuBuffer(M * size_t(I) * ie);
         P.d = npuBuffer(size_t(down_ks) * M * size_t(H) * oe);
         P.xs.assign(M, 1.f);
         if (w4) {  // (int4: the NPU reads past a tensor; mapped guards after them)
@@ -2059,9 +2069,16 @@ struct Model::Impl {
 
     // CPU side.
     const long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
-    first_cpu = opt.pin_threads && ncpu >= 8 ? int(ncpu) - 4 : -1;  // RK3588: cores 4..7 are the big ones
-    const int threads = std::max(1, std::min(opt.threads, first_cpu >= 0 ? 4 : int(ncpu)));
-    pool = std::make_unique<Pool>(threads, first_cpu);
+    if (opt.pin_threads) {
+      big_cpus = rcdl::npu::cpu::bigCores();
+      if (big_cpus.empty() && ncpu >= 8) {
+        for (int c = int(ncpu) - 4; c < int(ncpu); ++c) big_cpus.push_back(c);
+      }
+    }
+    first_cpu = big_cpus.empty() ? -1 : big_cpus[0];
+    const int threads =
+        std::max(1, std::min(opt.threads, !big_cpus.empty() ? int(big_cpus.size()) : int(ncpu)));
+    pool = std::make_unique<Pool>(threads, big_cpus);
     const size_t C = size_t(pass[kBlock].M);
     h.assign(C * H, 0.f);
     if (opt.overlap) h2.assign(C * H, 0.f);
@@ -4148,14 +4165,14 @@ struct Model::Impl {
   }
 
   void pinLane1() const {
-    if (first_cpu < 0) return;
+    if (big_cpus.empty()) return;
     // lane(0) and lane(1) never enter pool->run() concurrently (both hold lane_cpu), and Pool pins
-    // workers 1..n-1 to first_cpu+1 .. first_cpu+n-1. Pinning lane(1) to first_cpu+1 when n == 4
-    // collides with worker 1 while leaving first_cpu idle (measured +14..74% slower on Qwen3.5 and
-    // +5..35% slower on d1). Use an unused big core when n < 4, and worker 0's slot (first_cpu)
-    // when all 4 big cores are in use.
+    // workers 1..n-1 to big_cpus[1..n-1]. Pinning lane(1) to big_cpus[1] when n == big_cpus.size()
+    // collides with worker 1 while leaving big_cpus[0] idle (measured +14..74% slower on Qwen3.5 and
+    // +5..35% slower on d1). Use an unused big core when n < big_cpus.size(), and worker 0's slot
+    // (big_cpus[0]) when all big cores are in use.
     const int n = pool ? pool->size() : 1;
-    pinTo(n < 4 ? first_cpu + n : first_cpu);
+    pinTo(size_t(n) < big_cpus.size() ? big_cpus[size_t(n)] : big_cpus[0]);
   }
   int tailPassFor(int rows) const {
     if (pass[kTail16].used && rows <= pass[kTail16].M) return kTail16;

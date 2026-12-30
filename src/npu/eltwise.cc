@@ -641,7 +641,10 @@ struct DpuOp::Impl {
   detail::ConstSlice pc;  // bn_mul_pc as fp16
   std::unique_ptr<Buffer> rkR0, rkR1, rkP;  // RK3576 reduce scratch
   detail::ConstSlice rkPad;                       // (and the limits of a last group's lanes)
-  std::unique_ptr<Conv2d> rkFold[3];              // the 8 lanes' maxima
+  std::unique_ptr<Conv2d> rkFold[2][3];           // the 8 lanes' maxima (per core when kAllCores)
+  unsigned rkReduceParts() const {
+    return (core == kAllCores && d.w >= 2) ? unsigned(dev.coreCount()) : 1u;
+  }
   std::unique_ptr<Buffer> rkIn;             // RK3576 int8->fp16: padded input
   detail::ConstSlice rkBnTab;  // RK3576 scalar BS/BN record (folded into BN)
   detail::ConstSlice rkBsTab;  // RK3576: the scalar beside a per-channel multiply (BS stage)
@@ -672,41 +675,50 @@ struct DpuOp::Impl {
       for (size_t k = 0; k < size_t(d.w) * 8; ++k) v[k] = int(k % 8) < d.c % 8 ? 0x7bff : 0xfbff;
       rkPad.syncToDevice();
     }
-    for (int k = 0; k < 3; ++k) {
-      Conv2dDesc f;
-      f.in_h = 1, f.in_w = d.w, f.in_c = f.out_c = 8, f.kernel_h = f.kernel_w = 1;
-      f.fp16 = f.add = f.add_max = true;
-      f.input = f.weight = f.output = f.addend = {1.f, 0};
-      f.pack_rows = false;
-      std::vector<uint16_t> w(64, 0);
-      for (int c = 0; c < 8; ++c) w[size_t(c * 8 + (c ^ (4 >> k)))] = 0x3c00;  // channel c: the lane 4, 2 or 1 from it
-      const std::vector<int32_t> none(8, 0);
-      rkFold[k] = std::make_unique<Conv2d>(dev, f, reinterpret_cast<const uint8_t*>(w.data()), none.data(),
-                                           core == kAllCores ? 0 : core);
+    const unsigned nparts = rkReduceParts();
+    const unsigned M = unsigned(d.w);
+    for (unsigned p = 0; p < nparts; ++p) {
+      const unsigned x0 = M * p / nparts, x1 = M * (p + 1) / nparts;
+      const int c_core = core == kAllCores ? int(p) : core;
+      for (int k = 0; k < 3; ++k) {
+        Conv2dDesc f;
+        f.in_h = 1, f.in_w = int(x1 - x0), f.in_c = f.out_c = 8, f.kernel_h = f.kernel_w = 1;
+        f.fp16 = f.add = f.add_max = true;
+        f.input = f.weight = f.output = f.addend = {1.f, 0};
+        f.pack_rows = false;
+        std::vector<uint16_t> w(64, 0);
+        for (int c = 0; c < 8; ++c) w[size_t(c * 8 + (c ^ (4 >> k)))] = 0x3c00;  // channel c: the lane 4, 2 or 1 from it
+        const std::vector<int32_t> none(8, 0);
+        rkFold[p][k] = std::make_unique<Conv2d>(dev, f, reinterpret_cast<const uint8_t*>(w.data()), none.data(),
+                                                c_core);
+      }
     }
   }
 
-  /// The larger (`min`: the smaller) of n surfaces' values at src and at opbase, to dst.
-  TaskCommands rkEwTask(uint32_t src, uint32_t opbase, uint32_t dst, unsigned n, bool min = false) const {
+  /// The larger (`min`: the smaller) of n surfaces' values at src and at opbase, to dst,
+  /// over columns [x0, x0 + bw) of a row of M pixels.
+  TaskCommands rkEwTask(uint32_t src, uint32_t opbase, uint32_t dst, unsigned n, unsigned x0, unsigned bw,
+                        bool min = false) const {
     const unsigned M = unsigned(d.w);
+    const uint32_t skip = x0 * 16;
     DpuJob j;
     j.rk3576 = true;
-    j.dst = dst;
+    j.dst = dst + skip;
     j.dst_surf_stride = M;
-    j.width = M;
+    j.width = bw;
     j.height = 1;
     j.channels = 8 * n;
     j.orig_channels = 8 * n;
     j.surface_add = M;
-    j.rdma_width = M;
+    j.rdma_width = bw;
     j.rdma_height = 1;
     j.rdma_channels = 8 * n;
-    j.src = src;
+    j.src = src + skip;
     j.erdma = true;
     j.erdma_size = 2;
-    j.ew_base = opbase;
+    j.ew_base = opbase + skip;
     j.ew_surf_stride = M;
-    j.surf_notch = 0;
+    j.surf_notch = (M - bw) * 16;
     j.feature_mode = 0x1e5;
     j.offset_pend = 0;
     j.out_scale = 0x10001;
@@ -722,7 +734,7 @@ struct DpuOp::Impl {
     j.rk_bn_cfg = 0x903;
     j.rk_ew_cfg = min ? 0x0001c0c0 : 0x0000c0c0;
     j.rk_relu = false;
-    j.rk_40b8 = 0;
+    j.rk_40b8 = M - bw;
     j.rk_40c0 = 0x04440000;
     j.rk_40c8 = 0;
     j.rk_40cc = 0;
@@ -745,41 +757,48 @@ struct DpuOp::Impl {
   /// which is a feature tensor of one channel for the convolution that subtracts it.
   /// A last group of fewer than 8 channels has zeros in its other lanes: brought down to the
   /// lowest value first, or a pixel whose channels are all negative came out 0.
+  /// On kAllCores, the M pixels are split across both cores independently.
   std::vector<TaskCommands> rk3576ReduceCommands() const {
     const unsigned M = unsigned(d.w), full = unsigned(d.c) / 8, K = rkReduceBlock();
+    const unsigned nparts = rkReduceParts();
     const uint32_t surf = M * 16, in = ba.addr(a);
     std::vector<TaskCommands> tasks;
-    const Buffer* at = nullptr;  // where the maxima are: in one of the scratch buffers, or still in the input
-    const auto addr = [&] { return at ? uint32_t(at->dmaAddr()) : in; };
-    const auto larger = [&](uint32_t other, unsigned n) {
-      const Buffer* to = at == rkR0.get() ? rkR1.get() : rkR0.get();
-      tasks.push_back(rkEwTask(addr(), other, uint32_t(to->dmaAddr()), n));
-      at = to;
-    };
-    if (full > 1) {
-      for (unsigned g = K; g < full; g += K) larger(in + std::min(g, full - K) * surf, K);
-      for (unsigned n = K; n > 1; n = divUp(n, 2u)) larger(addr() + (n - divUp(n, 2u)) * surf, divUp(n, 2u));
-    }
-    if (d.c % 8 != 0) {
-      tasks.push_back(rkEwTask(in + full * surf, rkPad.dmaAddr(), rkP->dmaAddr(), 1, true));
-      if (full == 0)
-        at = rkP.get();
-      else
-        larger(rkP->dmaAddr(), 1);
-    }
-    if (!at) larger(in, 1);  // (one group: a copy, with the surface the folds want after it)
-    for (int k = 0; k < 3; ++k) {
-      const bool last = k == 2;
-      const Buffer* to = last ? bo.buf : at == rkR0.get() ? rkR1.get() : rkR0.get();
-      rkFold[k]->bindInput(at);
-      rkFold[k]->bindAddend(at);
-      rkFold[k]->bindOutput(to, last ? bo.off : 0);
-      for (TaskCommands& t : rkFold[k]->commands()) tasks.push_back(std::move(t));
-      at = to;
-    }
-    for (auto& t : tasks) {
-      t.core = 0;
-      t.share = kShareNone;
+    for (unsigned p = 0; p < nparts; ++p) {
+      const unsigned x0 = M * p / nparts, x1 = M * (p + 1) / nparts, bw = x1 - x0;
+      const size_t xoff = size_t(x0) * 16;
+      const size_t start = tasks.size();
+      const Buffer* at = nullptr;  // where the maxima are: in one of the scratch buffers, or still in the input
+      const auto addr = [&] { return at ? uint32_t(at->dmaAddr()) : in; };
+      const auto larger = [&](uint32_t other, unsigned n) {
+        const Buffer* to = at == rkR0.get() ? rkR1.get() : rkR0.get();
+        tasks.push_back(rkEwTask(addr(), other, uint32_t(to->dmaAddr()), n, x0, bw));
+        at = to;
+      };
+      if (full > 1) {
+        for (unsigned g = K; g < full; g += K) larger(in + std::min(g, full - K) * surf, K);
+        for (unsigned n = K; n > 1; n = divUp(n, 2u)) larger(addr() + (n - divUp(n, 2u)) * surf, divUp(n, 2u));
+      }
+      if (d.c % 8 != 0) {
+        tasks.push_back(rkEwTask(in + full * surf, rkPad.dmaAddr(), rkP->dmaAddr(), 1, x0, bw, true));
+        if (full == 0)
+          at = rkP.get();
+        else
+          larger(rkP->dmaAddr(), 1);
+      }
+      if (!at) larger(in, 1);  // (one group: a copy, with the surface the folds want after it)
+      for (int k = 0; k < 3; ++k) {
+        const bool last = k == 2;
+        const Buffer* to = last ? bo.buf : at == rkR0.get() ? rkR1.get() : rkR0.get();
+        rkFold[p][k]->bindInput(at, xoff);
+        rkFold[p][k]->bindAddend(at, xoff);
+        rkFold[p][k]->bindOutput(to, (last ? bo.off : 0) + xoff);
+        for (TaskCommands& t : rkFold[p][k]->commands()) tasks.push_back(std::move(t));
+        at = to;
+      }
+      for (size_t i = start; i < tasks.size(); ++i) {
+        tasks[i].core = core == kAllCores ? int(p) : 0;
+        tasks[i].share = kShareNone;
+      }
     }
     return tasks;
   }
@@ -794,7 +813,7 @@ struct DpuOp::Impl {
   // (a reduction writes whole 16-byte cells: the last one past the width too;
   // on an RK3576 one a pixel, rk3576ReduceCommands)
   size_t outBytes() const {
-    if (rkReduce()) return rkFold[2] ? rkFold[2]->outputBytes() : 0;
+    if (rkReduce()) return size_t(d.w) * 16 * 2;
     return d.reduce ? size_t(2) * d.h * ((unsigned(d.w) + 7) / 8 * 8)
                     : size_t(movedChannels() / outAtom()) * 16 * d.h * d.w;
   }
