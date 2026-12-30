@@ -23,6 +23,7 @@
 #include "../core/rga_gate.h"
 #include "../core/soc.h"
 #include "cpu_view.h"
+#include "heap_probe.h"
 
 #if RCDL_HAVE_RGA
 // im2d's public headers define imcheck()/wrapbuffer_*()/imStrError() as
@@ -477,31 +478,19 @@ constexpr double kRga3MaxScale = 8.0;
 // band fed to the model. Colour fill is also RGA2's own feature, so the probe
 // answers "can RGA2 fill this heap" and "can RGA2 reach this heap" at once.
 bool fillProbe(DmaBuf::Heap heap) noexcept {
-  static std::atomic<int> cache[4] = {-1, -1, -1, -1};
-  const int idx = static_cast<int>(heap);
-  if (idx >= 0 && idx < 4) {
-    const int v = cache[idx].load(std::memory_order_acquire);
-    if (v >= 0) return v != 0;
-  }
-  static std::mutex mu;
-  std::lock_guard<std::mutex> lock(mu);
-  if (idx >= 0 && idx < 4) {
-    const int v = cache[idx].load(std::memory_order_relaxed);
-    if (v >= 0) return v != 0;
-  }
-  bool ok = false;
-  try {
-    constexpr int kW = 64, kH = 64;
-    DmaBuf scratch = DmaBuf::alloc(static_cast<std::size_t>(kW) * kH * 4, heap);
-    rga_buffer_t d = wrapbuffer_fd_t(scratch.fd(), kW, kH, kW, kH, RK_FORMAT_RGBA_8888);
-    const im_rect r{0, 0, kW, kH};
-    pinCore(kMaskRga2);
-    ok = imOk(submit([&] { return imfill_t(d, r, 0, /*sync=*/1); }));
-  } catch (...) {
-    ok = false;  // no such heap, or no access to it
-  }
-  if (idx >= 0 && idx < 4) cache[idx].store(ok ? 1 : 0, std::memory_order_release);
-  return ok;
+  static detail::HeapProbe probe;
+  return probe(heap, [heap] {
+    try {
+      constexpr int kW = 64, kH = 64;
+      DmaBuf scratch = DmaBuf::alloc(static_cast<std::size_t>(kW) * kH * 4, heap);
+      rga_buffer_t d = wrapbuffer_fd_t(scratch.fd(), kW, kH, kW, kH, RK_FORMAT_RGBA_8888);
+      const im_rect r{0, 0, kW, kH};
+      pinCore(kMaskRga2);
+      return imOk(submit([&] { return imfill_t(d, r, 0, /*sync=*/1); }));
+    } catch (...) {
+      return false;  // no such heap, or no access to it
+    }
+  });
 }
 
 // Can RGA2 address this buffer? Known-low pages, or a board where the ordinary
@@ -1081,16 +1070,12 @@ LetterboxInfo rgaLetterbox(const ImageView& dst, const ImageView& src, std::uint
   //    same queue, in order. See the comment on greySource() for what the CPU
   //    fill measured before this replaced it.
   const im_rect whole{0, 0, dst.width, dst.height};
-  // On RK3576, both RGA2 cores have an IOMMU so imfill_t reaches System and NPU
-  // buffers directly without allocating or reading a cached grey source texture.
-  // Restrict to RGB/BGR/RGBA/BGRA/RGBX/BGRX (NV12 hw fill can be off by 1 LSB).
-  const bool rk3576_rgb_fill =
-      detail::soc() == detail::Soc::Rk3576 &&
-      (dst.format == PixelFormat::RGB888 || dst.format == PixelFormat::BGR888 ||
-       dst.format == PixelFormat::RGBA8888 || dst.format == PixelFormat::BGRA8888);
-  const bool hw_border =
-      has_border &&
-      ((rk3576_rgb_fill && tryHwFill(d, whole, greyAbgr(pad), out)) || tryGreyBlit(out, whole, pad));
+  // On an RK3576 the RGA2 cores reach every buffer, so the colour fill does it there without a source
+  // to read. RGB and BGR only: the fill's alpha is not the `pad` the other ways write, and its NV12 can
+  // be one level off.
+  const bool fill = detail::soc() == detail::Soc::Rk3576 &&
+                    (dst.format == PixelFormat::RGB888 || dst.format == PixelFormat::BGR888);
+  const bool hw_border = has_border && ((fill && tryHwFill(d, whole, greyAbgr(pad), out)) || tryGreyBlit(out, whole, pad));
 
   // 2. Crop, scale and colour-convert into the centred rectangle in one pass,
   //    on top of the grey the step above laid down.
