@@ -808,14 +808,11 @@ struct Conv2d::Impl {
   /// the weights are the larger (the last stages of a network), and when
   /// there are too few rows for three bands.
   bool kernelSplit() const {
-    if (d.depthwise || pix || d.out_c < int(parts) * int(wa())) return false;
+    if (d.depthwise || pix || d.out_c < 3 * int(wa())) return false;
     const size_t w_bytes = size_t(d.kernel_w) * d.kernel_h * in_c_aligned * d.out_c;
     const size_t in_bytes = size_t(in_c_aligned) * d.in_h * d.in_w;
-    // On RK3576, duplicating a huge fp16 input across 2 cores for only 2 kernel groups (32 ch)
-    // is input-bandwidth-bound and slower than 1 core (measured: 1x1024 1024->32 fp16: 0.86x).
-    if (rk3576 && d.fp16 && d.out_c < 3 * int(wa()) && in_bytes > 4 * w_bytes) return false;
     const int rows = d.keep_channel_split && user.in_h == 1 ? user.outH() : d.outH();
-    return w_bytes > in_bytes || rows < int(parts);
+    return w_bytes > in_bytes || rows < 3;
   }
 
   /// A transposed convolution (kernel == stride, no padding): input row i
