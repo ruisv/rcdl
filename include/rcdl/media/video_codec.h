@@ -219,8 +219,7 @@ struct VideoEncConfig {
   PixelFormat format = PixelFormat::NV12;
   int fps = 30;
   /// Target in kbit/s for CBR, VBR and AVBR, from 2 through 104857. FIXQP ignores this field.
-  /// MJPEG: MPP 1.1.0 does not keep to it (CBR and AVBR give quality 49, VBR the starting one);
-  /// use FIXQP with `qp` as the quality.
+  /// MJPEG: MPP 1.1.0 does not keep to it in any of the three; use FIXQP with `qp` as the quality.
   int bitrate_kbps = 4000;
   /// I-frame interval in frames. 0 => fps * 2.
   int gop = 0;
