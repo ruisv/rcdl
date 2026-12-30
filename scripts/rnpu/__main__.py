@@ -935,9 +935,6 @@ def main(argv=None, apart=()):
                          "operators would split it: Lite Any Stereo's InstanceNorm before its correlation)")
     ap.add_argument("--cpu-attention", action="store_true",
                     help="fp16: products of two activations (attention) stay on the CPU")
-    ap.add_argument("--target", default="both", choices=["both", "rk3588", "rk3576"],
-                    help="fp16: the chip to choose the slices of a large convolution for (one whose weights do not fit "
-                         "the convolution buffer); the file runs on both either way (rk3588: the same as both)")
     ap.add_argument("--ksplit-linear", type=int, default=2048, metavar="K",
                     help="fp16: a linear layer over more than K input channels (default 2048) runs over slices of "
                          "K / 2 or fewer, each adding the last (a ViT MLP's 4304 -> 1152: five slices, 6.8x faster "
@@ -1118,8 +1115,7 @@ def main(argv=None, apart=()):
             del vals
             P = npu.plan(g, {}, {}, {}, pixel_input=None, fp16=True, big=big, npu_attention=not args.cpu_attention,
                          lut_once=args.lut_once, npu_until=args.npu_until,
-                         amax=amax, gate_step_max=args.gate_step_max, ksplit_linear=args.ksplit_linear, apart=apart,
-                         target=args.target)
+                         amax=amax, gate_step_max=args.gate_step_max, ksplit_linear=args.ksplit_linear, apart=apart)
             P.amax = amax
             return g, P
         # (operators the NPU has no unit for, written with the ones it has)
