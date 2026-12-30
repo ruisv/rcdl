@@ -8,6 +8,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-30
+
 ### Added
 
 - **Qwen3-VL support** (RK3588, W4). `convert.py` converts `Qwen3VLForConditionalGeneration`; the vision encoder is exported with its DeepStack features, for C++, Python and `rcdl-cli --image`, with one or several images. We tested Qwen3-VL-4B-Instruct on an RK3588 with 8 GB. Converted weights are not provided: [convert them yourself](docs/LLM.md#qwen3-vl). W4 is experimental and needs calibrated GPTQ weights that you prepare; the RK3576 does not run W4, use W8 there. From [#16](https://github.com/ruisv/rcdl/pull/16) (thanks to crouchggj).
@@ -92,6 +94,7 @@ The following concern only models **you compile yourself with `scripts/rnpu`**, 
 ### Known limits
 
 - **A picture that `VideoEncoder` cannot encode has no data, and there is no exception**: `receive()` returns `None` (false in C++), and the next picture is a key picture. One case is known: H.264 at 2 Mbit/s and more, with pictures whose luma and chroma are nothing but random numbers at full contrast. The pictures after them are complete. Earlier versions do the same. Where every packet needs the time of its frame, feed one and receive one instead of counting packets.
+- **The RK3588 decodes no H.265 without colour** (4:0:0, luma only): the chip reports an error for each picture. Use ordinary 4:2:0, which carries black-and-white pictures too. The RK3576 decodes it. Earlier versions are the same.
 - The three of 0.14.0 (fixed QP, AV1 with `aq-mode` on the RK3576, the film grain of HDR AV1) and "Interlaced video" of 0.13.1 still apply.
 - The two `fp16` limits stated in 0.13.1 still apply: an average pooling right behind an activation comes out too large or too small as a whole, and a product of two tensors that itself passes 65,504 gives infinite values. The notes of 0.13.1 say how to avoid them.
 

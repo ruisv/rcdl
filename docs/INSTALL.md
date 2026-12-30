@@ -157,7 +157,7 @@ conda config --env --add channels https://mirrors.ruis.ai/conda
 Name the version you want:
 
 ```bash
-conda install -c https://mirrors.ruis.ai/conda -c conda-forge "rcdl>=0.14.0"     # C++ only: librcdl>=0.14.0
+conda install -c https://mirrors.ruis.ai/conda -c conda-forge "rcdl>=0.15.0"     # C++ only: librcdl>=0.15.0
 python -c "import rcdl; print(rcdl.__version__)"
 ```
 
@@ -168,7 +168,7 @@ command above moves them together. If `ffmpeg-rcdl` was installed with an exact 
 `package ffmpeg-rcdl-0.12.1-... requires librcdl ...` and changes nothing. Name both then:
 
 ```bash
-conda install -c https://mirrors.ruis.ai/conda -c conda-forge "rcdl>=0.14.0" "ffmpeg-rcdl>=0.14.0"
+conda install -c https://mirrors.ruis.ai/conda -c conda-forge "rcdl>=0.15.0" "ffmpeg-rcdl>=0.15.0"
 ```
 
 Whether a C++ program has to be recompiled after an
