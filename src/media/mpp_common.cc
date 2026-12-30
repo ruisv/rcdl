@@ -9,6 +9,9 @@
 
 #include "mpp_common.h"
 
+#include <unistd.h>
+
+#include <cerrno>
 #include <cstdio>
 #include <string>
 
@@ -59,6 +62,22 @@ void check(MPP_RET ret, const char* what) {
   std::string msg = std::string("RCDL: ") + what + " failed: " + retName(ret) + " (" +
                     std::to_string(static_cast<int>(ret)) + ")";
   throw Error(static_cast<int>(ret), msg);
+}
+
+void checkInit(MPP_RET ret, const char* what) {
+  // (The second name is that of older kernels; MPP looks for both.)
+  const auto usable = [](const char* node) { return ::access(node, R_OK | W_OK) == 0; };
+  if (ret == MPP_OK || usable("/dev/mpp_service") || usable("/dev/mpp-service")) return check(ret, what);
+  const char* node = "/dev/mpp_service";
+  if (::access(node, F_OK) != 0 && ::access("/dev/mpp-service", F_OK) == 0) node = "/dev/mpp-service";
+  const bool there = ::access(node, F_OK) == 0 || errno == EACCES || errno == EPERM;
+  throw Error(static_cast<int>(ret),
+              std::string("RCDL: ") + what + " failed: " +
+                  (there ? std::string("no permission to read and write ") + node +
+                               ", the VPU. The user must be in the group that owns it, `video` on most systems; a "
+                               "container needs the device passed to it"
+                         : std::string("there is no ") + node +
+                               ", the VPU: it comes with Rockchip's kernel, and a container needs it passed to it"));
 }
 
 MppCodingType codingType(VideoCodec c) {

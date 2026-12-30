@@ -258,9 +258,10 @@ units and want each picture without waiting for the next, use
 `split_parse=False`. `pts_us` belongs to the pictures that begin in the chunk.
 
 The decoder starts with a few buffers and adds more when the stream needs them,
-to go on at all or to go on at full speed: up to 26 beside the `extra_buffers`,
-which is how many frames you may hold at once. If there is no memory for one it
-needs, `receive()` raises an error. A progressive stream without B-pictures
+to go on at all or to go on at full speed: up to 26 for an intact stream, and up to
+40 (H.264) or 30 (the others) for a damaged one that would stand still otherwise.
+The `extra_buffers`, which is how many frames you may hold at once, come on top.
+If there is no memory for one it needs, `receive()` raises an error. A progressive stream without B-pictures
 usually keeps the buffers it started with; if you hold several of its frames and decode a file as
 fast as it goes, a larger `buffer_count` makes that much faster. So it does for VP9 and
 AV1, which do not say how many pictures they keep: with `buffer_count=24` an RK3588S (CPU
@@ -277,7 +278,7 @@ the setting. The detection pipeline sets it by itself.
 | H.264 and H.265, 4:2:0 with 8 or 10 bits | VPU | VPU |
 | MJPEG | VPU | VPU |
 | VP8 | VPU; **software** above 1920 wide or 8160 blocks of 16x16 | **software** |
-| VP9, 4:2:0 with 8 or 10 bits | VPU; **software** below 64 pixels in width or height | VPU |
+| VP9, 4:2:0 with 8 or 10 bits | VPU; **software** below 64 pixels in width, or up to 64 in height | VPU |
 | AV1, 4:2:0 with 8 or 10 bits | VPU; **software** up to 64 pixels in width or height | VPU |
 | AV1, monochrome with 8 or 10 bits | **software** | **software** |
 | VP9 and AV1 in 4:2:2, 4:4:0, 4:4:4 or with 12 bits | refused by `feed()` | refused by `feed()` |
@@ -325,6 +326,13 @@ out at the very start of a stream, because they need earlier ones or are shown
 before its first key picture, are no damage and are not counted. An intact
 stream can give a count when it uses something the chip cannot decode, or has
 single fields without their partner.
+
+A picture that the encoder could not encode has no packet: `receive()` returns
+`None`, without an exception, and the next picture is a key picture. The one
+known case is H.264 at 2 Mbit/s and more with pictures of nothing but random
+bytes, at full contrast in luma and chroma; the pictures after them are complete.
+So do not count packets to find the frame of one: where every packet needs its
+frame's time, feed and receive in turns.
 
 `VideoEncoder`'s `studio_range` and `matrix` say what its input's YUV is, and
 are written into the stream (the VUI), so the encoded video reads back as it
@@ -404,7 +412,9 @@ before the first key frame are dropped; `close()` finishes the file (an MP4's
 index). Packets go in decode order, which is presentation order for
 `VideoEncoder`'s (it makes no B-frames). A key frame whose time goes back (a
 source that started over: a file looping, a camera reconnected) is put a frame
-after the last packet, and the time goes on from there.
+after the last packet, and the time goes on from there. `timeout_ms` limits how
+long opening, one `write()` or `close()` waits for the network (0: without end);
+after that it raises, and the writer is of no more use.
 
 A frame from a reader holds on to the reader (its buffer is the reader's
 decoder's): letting the reader go does not invalidate frames still held.
@@ -412,7 +422,7 @@ decoder's): letting the reader go does not invalidate frames still held.
 | | |
 |---|---|
 | `MediaReader(url, options={}, timeout_ms=10000, low_latency=True, reconnect=-1, reconnect_delay_ms=1000, loop=False, format="nv12", extra_buffers=4, pool_heap="system", immediate_out=False, fast_first_frame=None, software_fallback=True)` | iterate, `.read()`, `.read_packet()`, `.stop()`, `.info`, `.frames .packets .reconnects .last_error .dropped .uses_software` |
-| `MediaWriter(url, codec="h264", width, height, fps=30.0, extradata=b"", format="", options={})` | `.write(bytes, pts_us, key)`, `.close()`, `.packets`, a context manager |
+| `MediaWriter(url, codec="h264", width, height, fps=30.0, extradata=b"", format="", options={}, timeout_ms=0)` | `.write(bytes, pts_us, key)`, `.close()`, `.packets`, a context manager |
 | `media_io_available()` | whether this build has FFmpeg's libavformat |
 
 What may be secret in a URL is never repeated: `info["url"]` and the error

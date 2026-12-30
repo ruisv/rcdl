@@ -4,6 +4,9 @@
 // public headers (media/video_codec.h, media/jpeg_codec.h) deliberately keep
 // MPP's types out of the API so a consumer never needs rockchip/rk_mpi.h.
 
+#include <pthread.h>
+#include <signal.h>
+
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -20,6 +23,44 @@ namespace mpp {
 
 /// Throw rcdl::Error unless `ret == MPP_OK`, naming the call and the MPP code.
 void check(MPP_RET ret, const char* what);
+/// The same for mpp_init(), which says no more than MPP_NOK when the VPU's device node is missing or
+/// may not be used: this says it.
+void checkInit(MPP_RET ret, const char* what);
+
+/// Blocks signals in the calling thread while it lives, then puts the caller's mask back. Hold one
+/// around mpp_create() / mpp_init(): the threads MPP starts there inherit the mask, and so do the
+/// ones they start later. MPP's threads wait for the hardware in the kernel, and the vendor's driver
+/// ends such a wait at a signal and reports success: the picture would count as done while the
+/// hardware still works on it. The program's signals go to its own threads instead.
+/// Left alone: the signals of a crash, which a handler has to see in the thread where it happens.
+class SignalsBlocked {
+ public:
+  SignalsBlocked() noexcept {
+    sigset_t s;
+    sigfillset(&s);
+    for (int n : {SIGSEGV, SIGBUS, SIGFPE, SIGILL, SIGTRAP, SIGSYS, SIGABRT}) sigdelset(&s, n);
+    changed_ = pthread_sigmask(SIG_BLOCK, &s, &before_) == 0;
+  }
+  ~SignalsBlocked() {
+    if (changed_) pthread_sigmask(SIG_SETMASK, &before_, nullptr);
+  }
+  SignalsBlocked(const SignalsBlocked&) = delete;
+  SignalsBlocked& operator=(const SignalsBlocked&) = delete;
+
+ private:
+  sigset_t before_;
+  bool changed_ = false;
+};
+
+/// mpp_create() and mpp_init() with signals blocked in the threads they start.
+inline MPP_RET createContext(MppCtx* ctx, MppApi** mpi) noexcept {
+  SignalsBlocked guard;
+  return mpp_create(ctx, mpi);
+}
+inline MPP_RET initContext(MppCtx ctx, MppCtxType type, MppCodingType coding) noexcept {
+  SignalsBlocked guard;
+  return mpp_init(ctx, type, coding);
+}
 /// Human-readable MPP_RET name ("MPP_ERR_NULL_PTR", ...), or the number.
 const char* retName(MPP_RET ret) noexcept;
 

@@ -109,7 +109,6 @@ class VideoEncoder : public ManagedNode {
         const std::vector<std::uint8_t> img = jpeg_->encode(v);
         frame.reset();
         emit(img, last_);
-        ++frames_;
         return;
       }
       if (!enc_ || v.width != cfg_.width || v.height != cfg_.height || v.format != cfg_.format ||
@@ -126,12 +125,12 @@ class VideoEncoder : public ManagedNode {
       last_ = frame->header;
       const std::vector<std::uint8_t> pkt = enc_->encode(v);
       if (!pkt.empty()) emit(pkt, frame->header);
-      ++frames_;
     } catch (const std::exception& e) {
       RCLCPP_ERROR_THROTTLE(get_logger(), *get_clock(), 5000, "%s", e.what());
     }
   }
   void emit(const std::vector<std::uint8_t>& pkt, const std_msgs::msg::Header& header) {
+    ++frames_;
     if (file_) {
       if (enc_ && !wrote_header_ && !enc_->extraData().empty() && !enc_->lastPacketWasKeyframe())
         std::fwrite(enc_->extraData().data(), 1, enc_->extraData().size(), file_);

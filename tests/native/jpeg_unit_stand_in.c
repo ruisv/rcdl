@@ -3,6 +3,8 @@
 // Its "file" is the picture as the unit of STAND_IN_CHIP reads it: "width height\n", then Y, U and V (4:2:0,
 // rounded up). As with MPP, a format the unit cannot read is no error: the bytes are taken for YUV420P.
 // The rate limits are MPP's too: outside them its default of 2 Mbit/s is used, without an error.
+// STAND_IN_LOSE: the number of a picture (from 0) that fails: its packet comes back without data. The first
+// picture is a key picture, and so is one that the frame's metadata asks for.
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <rockchip/rk_mpi.h>
@@ -11,11 +13,12 @@
 #include <string.h>
 
 typedef struct { int refs; size_t size; unsigned char* p; } Buf;
-typedef struct { int w, h, hs, vs, fmt, eos; Buf* b; } Frame;
-typedef struct { unsigned char* p; size_t len; int own, eos; } Pkt;
+typedef struct { int w, h, hs, vs, fmt, eos, idr; Buf* b; } Frame;
+typedef struct { unsigned char* p; size_t len; int own, eos, key; } Pkt;
 typedef struct { int mode, target, max, min; } Cfg;
 static Cfg cfg;
-static Pkt* ready;
+static Pkt* ready[64];
+static unsigned put, taken;
 
 static int is76(void) { const char* c = getenv("STAND_IN_CHIP"); return c && !strcmp(c, "rk3576"); }
 static unsigned char u8(double v) { return v < 0 ? 0 : v > 255 ? 255 : (unsigned char)(v + 0.5); }
@@ -50,14 +53,16 @@ void mpp_frame_set_fmt(MppFrame f, MppFrameFormat v) { ((Frame*)f)->fmt = v; }
 void mpp_frame_set_pts(MppFrame f, RK_S64 v) {}
 void mpp_frame_set_eos(MppFrame f, RK_U32 v) { ((Frame*)f)->eos = v; }
 void mpp_frame_set_buffer(MppFrame f, MppBuffer b) { if (b) ++((Buf*)b)->refs; ((Frame*)f)->b = b; }
-MppMeta mpp_frame_get_meta(MppFrame f) { return NULL; }
+MppMeta mpp_frame_get_meta(MppFrame f) { return f; }  // (the keys that are used are fields of the frame and the packet)
+MPP_RET mpp_meta_set_s32(MppMeta m, MppMetaKey k, RK_S32 v) { if (k == KEY_INPUT_IDR_REQ) ((Frame*)m)->idr = v; return MPP_OK; }
+MPP_RET mpp_meta_get_s32(MppMeta m, MppMetaKey k, RK_S32* v) { if (k == KEY_OUTPUT_INTRA) *v = ((Pkt*)m)->key; return MPP_OK; }
 MPP_RET mpp_packet_init(MppPacket* p, void* d, size_t n) { *p = calloc(1, sizeof(Pkt)); return MPP_OK; }
 MPP_RET mpp_packet_deinit(MppPacket* p) { Pkt* x = *p; if (x) free(x->p); free(x); *p = NULL; return MPP_OK; }
 void mpp_packet_set_length(MppPacket p, size_t n) {}
 void* mpp_packet_get_pos(const MppPacket p) { return ((Pkt*)p)->p; }
 size_t mpp_packet_get_length(const MppPacket p) { return ((Pkt*)p)->len; }
 RK_U32 mpp_packet_get_eos(MppPacket p) { return ((Pkt*)p)->eos; }
-MppMeta mpp_packet_get_meta(const MppPacket p) { return NULL; }
+MppMeta mpp_packet_get_meta(const MppPacket p) { return p; }
 
 // --- the encoder
 MPP_RET mpp_enc_cfg_init(MppEncCfg* c) { *c = (MppEncCfg)&cfg; return MPP_OK; }
@@ -71,8 +76,12 @@ MPP_RET mpp_enc_cfg_set_s32(MppEncCfg c, const char* k, RK_S32 v) {
 static int in(int v) { return v > 1024 && v < 100 * (1 << 20); }
 
 static MPP_RET put_frame(MppCtx ctx, MppFrame frame) {
-  Frame* f = frame; Pkt* k = calloc(1, sizeof *k); ready = k;
+  Frame* f = frame; Pkt* k = calloc(1, sizeof *k); const char* lose = getenv("STAND_IN_LOSE");
+  k->key = put == 0 || f->idr;
+  const int lost = lose && put == (unsigned)atoi(lose);
+  ready[put++ % 64] = k;
   if (!f->b) { k->eos = 1; return MPP_OK; }
+  if (lost) return MPP_OK;
   const int w = f->w, h = f->h, cw = (w + 1) / 2, ch = (h + 1) / 2, s = f->hs, v = f->vs;
   const unsigned char* p = f->b->p; int fmt = f->fmt;
   const int rgba = fmt == MPP_FMT_RGBA8888 || fmt == MPP_FMT_BGRA8888;
@@ -97,7 +106,7 @@ static MPP_RET put_frame(MppCtx ctx, MppFrame frame) {
   k->len = V + cw * ch - k->p;
   return MPP_OK;
 }
-static MPP_RET get_packet(MppCtx ctx, MppPacket* p) { *p = ready; ready = NULL; return MPP_OK; }
+static MPP_RET get_packet(MppCtx ctx, MppPacket* p) { *p = taken < put ? ready[taken++ % 64] : NULL; return MPP_OK; }
 static MPP_RET poll_(MppCtx ctx, MppPortType t, MppPollType w) { return MPP_OK; }
 static MPP_RET control(MppCtx ctx, MpiCmd cmd, MppParam p) {
   if (cmd == MPP_ENC_SET_CFG) {

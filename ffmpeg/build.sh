@@ -33,13 +33,14 @@ if [ ! -d "${SRC}" ]; then
   git clone -q --depth 1 --branch "${VERSION}" https://git.ffmpeg.org/ffmpeg.git "${SRC}"
 fi
 cd "${SRC}"
-# The registry edits (configure, the filter list, the DNN interface), once; then RCDL's sources.
+# The edits (configure, the rkmpp codecs, the filter list, the DNN interface), once; then RCDL's sources.
 if ! git apply --reverse --check "${HERE}/rcdl.patch" 2>/dev/null; then
   git apply "${HERE}/rcdl.patch"
 fi
 cp "${HERE}/rcdl/rcdl_glue.h" "${HERE}/rcdl/rcdl_glue.cpp" "${HERE}/rcdl/vf_scale_rcdl.c" \
    "${HERE}/rcdl/vf_drawbox_rcdl.c" libavfilter/
 cp "${HERE}/rcdl/dnn_backend_rcdl.c" libavfilter/dnn/
+cp "${HERE}/rcdl/rkmpp_signals.h" libavcodec/
 
 # MPP's and libdrm's pkg-config files: the conda environment's first, then the system's.
 export PKG_CONFIG_PATH="${RCDL_PREFIX}/lib/pkgconfig:${PKG_CONFIG_PATH:-}:/usr/lib/aarch64-linux-gnu/pkgconfig:/usr/share/pkgconfig"

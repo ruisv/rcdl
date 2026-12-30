@@ -184,6 +184,9 @@ struct VideoEncoder::Impl {
   std::atomic<std::uint64_t> frames{0};
   std::atomic<std::uint64_t> drained{0};  ///< packets taken out, empty ones too
   std::atomic<bool> last_keyframe{false};
+  /// A picture came back without data: it failed, and the ones after it may refer to it. The next
+  /// frame that is fed is coded as a key picture. Set by the drainer, taken by the feeder.
+  std::atomic<bool> want_key{false};
   bool eos_received = false;  ///< drainer-only
 
   /// Guards `eos_fed` only. Never held across an MPP call: feedEndOfStream()
@@ -207,12 +210,12 @@ struct VideoEncoder::Impl {
     RCDL_REQUIRE(mpp_check_support_format(MPP_CTX_ENC, coding) == MPP_OK,
                  "VideoEncoder: this MPP build cannot encode this codec");
 
-    mpp::check(mpp_create(&ctx, &mpi), "mpp_create");
+    mpp::check(mpp::createContext(&ctx, &mpi), "mpp_create");
     // From here on the context exists, and a throwing constructor never runs
     // ~Impl — so every failure below must tear it down by hand or it leaks one
     // VPU context per attempt.
     try {
-      mpp::check(mpp_init(ctx, MPP_CTX_ENC, coding), "mpp_init(encoder)");
+      mpp::checkInit(mpp::initContext(ctx, MPP_CTX_ENC, coding), "mpp_init(encoder)");
       mpp::check(mpp_enc_cfg_init(&enc_cfg), "mpp_enc_cfg_init");
       configure();
       captureExtraData(coding);
@@ -644,6 +647,9 @@ struct VideoEncoder::Impl {
 
     // Full because packets are not being drained: back-pressure, not an error.
     if (!inputFree(timeout_ms)) return false;
+    if (want_key.exchange(false, std::memory_order_relaxed)) {
+      if (MppMeta meta = mpp_frame_get_meta(frame.f)) mpp_meta_set_s32(meta, KEY_INPUT_IDR_REQ, 1);
+    }
     const bool done = put(&frame.f, timeout_ms);
     const std::uint64_t fed = frames.fetch_add(1, std::memory_order_relaxed) + 1;
     // The frame is MPP's now, so the answer is yes. The caller takes that as leave to reuse
@@ -677,6 +683,7 @@ struct VideoEncoder::Impl {
     const MPP_RET ret = mpi->encode_put_frame(ctx, *frame);
     if (ret == MPP_OK) return true;
     if (ret != MPP_ERR_BUFFER_FULL && ret != MPP_ERR_TIMEOUT && ret != MPP_NOK) {
+      want_key.store(true, std::memory_order_relaxed);
       mpp::check(ret, "encode_put_frame");
     }
     in_flight = *frame;
@@ -727,6 +734,7 @@ struct VideoEncoder::Impl {
     // with a null packet depending on the runtime version. None of the three is
     // a failure: a configuration error would already have thrown at construction.
     if (ret == MPP_ERR_TIMEOUT || ret == MPP_NOK) return false;
+    if (ret != MPP_OK) want_key.store(true, std::memory_order_relaxed);
     mpp::check(ret, "encode_get_packet");
     if (!pkt.p) return false;
     drained.fetch_add(1, std::memory_order_relaxed);
@@ -735,7 +743,13 @@ struct VideoEncoder::Impl {
 
     const auto* data = static_cast<const std::uint8_t*>(mpp_packet_get_pos(pkt.p));
     const std::size_t len = mpp_packet_get_length(pkt.p);
-    if (!data || len == 0) return false;  // bare end-of-stream marker
+    if (!data || len == 0) {
+      // The bare end-of-stream marker, or a picture that failed. (The rate controller drops none:
+      // MPP's rc:drop_mode is off.) MPP makes the next one a key picture itself only for some of the
+      // failures: with the RK3588's H.264 and a job that the kernel lost it does not.
+      if (!eos_received) want_key.store(true, std::memory_order_relaxed);
+      return false;
+    }
 
     // MPP reports intra through the packet's metadata, not a packet flag.
     RK_S32 is_intra = 0;
@@ -804,12 +818,17 @@ std::vector<std::uint8_t> VideoEncoder::encode(const ImageView& frame, std::uint
   std::vector<std::uint8_t> out;
   if (!impl_->feedFrame(frame, pts_us, kEncodeWaitMs)) return out;  // back-pressure
   impl_->recv(out, kEncodeWaitMs);
-  return out;  // empty => the rate controller kept the frame; drain again later
+  return out;  // empty => the frame failed (the next is a key picture), or it is not ready yet
 }
 
 bool VideoEncoder::flush(std::vector<std::uint8_t>& out) {
   impl_->feedEos(0);
-  return impl_->recv(out, kFlushWaitMs);
+  for (;;) {
+    const std::uint64_t before = impl_->drained.load();
+    if (impl_->recv(out, kFlushWaitMs)) return true;
+    // (a picture that failed is not the end: there may be more behind it)
+    if (impl_->eos_received || impl_->drained.load() == before) return false;
+  }
 }
 
 void VideoEncoder::feedEndOfStream() { impl_->feedEos(kEosWaitMs); }

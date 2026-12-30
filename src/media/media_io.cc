@@ -516,6 +516,19 @@ struct MediaWriter::Impl {
   std::uint64_t n_packets = 0;
   std::string no_header;  // a file whose first write failed: why
   std::string not_open;   // a file that could not be opened, so far: why
+  std::mutex mu;          // write() and close() may come from two threads
+  Clock::time_point deadline;
+  bool gone = false;  // it was too slow once: nothing waits for it again
+
+  static int interrupt(void* self) {
+    auto* s = static_cast<Impl*>(self);
+    if (!s->gone && Clock::now() > s->deadline) s->gone = true;
+    return s->gone ? 1 : 0;
+  }
+  void arm() { deadline = Clock::now() + std::chrono::milliseconds(cfg.timeout_ms); }
+  std::string why(int r) const {
+    return gone ? "no progress for " + std::to_string(cfg.timeout_ms) + " ms" : avError(r);
+  }
 
   ~Impl() {
     try {
@@ -536,6 +549,10 @@ struct MediaWriter::Impl {
     if (r < 0 || oc == nullptr)
       throw Error(-1, "MediaWriter: no container for " + redact(url) + (format.empty() ? "" : " (" + format + ")") +
                           ": " + avError(r));
+    if (cfg.timeout_ms > 0 && !isLocalFile(url)) {
+      oc->interrupt_callback.callback = &Impl::interrupt;
+      oc->interrupt_callback.opaque = this;
+    }
     st = avformat_new_stream(oc, nullptr);
     RCDL_REQUIRE(st != nullptr, "MediaWriter: out of memory");
     st->codecpar->codec_type = AVMEDIA_TYPE_VIDEO;
@@ -568,10 +585,10 @@ struct MediaWriter::Impl {
     AVDictionary* opts = nullptr;
     for (const auto& [k, v] : cfg.options) av_dict_set(&opts, k.c_str(), v.c_str(), 0);
     if (!(oc->oformat->flags & AVFMT_NOFILE)) {
-      const int r = avio_open2(&oc->pb, url.c_str(), AVIO_FLAG_WRITE, nullptr, &opts);
+      const int r = avio_open2(&oc->pb, url.c_str(), AVIO_FLAG_WRITE, &oc->interrupt_callback, &opts);
       if (r < 0) {
         av_dict_free(&opts);
-        const std::string text = "MediaWriter: cannot open " + redact(url) + ": " + avError(r);
+        const std::string text = "MediaWriter: cannot open " + redact(url) + ": " + why(r);
         if (isLocalFile(url)) not_open = text;
         throw Error(-1, text);
       }
@@ -582,7 +599,7 @@ struct MediaWriter::Impl {
     if (r < 0) {
       // libavformat cannot use the context again: the next key frame to a network stream begins with
       // a new one. A file is given up, its error is close()'s too.
-      const std::string text = "MediaWriter: " + redact(url) + ": cannot write the header: " + avError(r);
+      const std::string text = "MediaWriter: " + redact(url) + ": cannot write the header: " + why(r);
       if (isLocalFile(url)) no_header = text;
       dropContext();
       throw Error(-1, text);
@@ -596,15 +613,17 @@ struct MediaWriter::Impl {
     if (!no_header.empty()) throw Error(-1, no_header);
     if (oc == nullptr) return;
     int r = 0;
+    arm();
     if (header) r = av_write_trailer(oc);
     // A file: any write that failed, and what the system says only at the end (a quota, a network
     // file system). Of a network stream only what the trailer met: a server may hang up first.
     const bool file = !(oc->oformat->flags & AVFMT_NOFILE) && isLocalFile(url);
     if (r >= 0 && file && oc->pb != nullptr) r = std::min(oc->pb->error, 0);
     const int c = dropContext();
+    if (r >= 0 && gone) r = c < 0 ? c : AVERROR_EXIT;
     if (r >= 0 && file) r = std::min(c, 0);
     if (!not_open.empty()) throw Error(-1, not_open);
-    if (r < 0) throw Error(-1, "MediaWriter: " + redact(url) + ": cannot finish: " + avError(r));
+    if (r < 0) throw Error(-1, "MediaWriter: " + redact(url) + ": cannot finish: " + why(r));
   }
 };
 
@@ -628,8 +647,10 @@ MediaWriter::~MediaWriter() = default;
 
 void MediaWriter::write(const std::uint8_t* data, std::size_t size, std::int64_t pts_us, bool key) {
   Impl& s = *impl_;
+  std::lock_guard<std::mutex> lk(s.mu);
   RCDL_REQUIRE(!s.closed, "MediaWriter::write after close");
   RCDL_REQUIRE(data != nullptr && size > 0, "MediaWriter::write given an empty packet");
+  s.arm();
   if (!s.header) {
     if (!key) return;  // (nothing could decode it)
     s.writeHeader(data, size);
@@ -661,11 +682,14 @@ void MediaWriter::write(const std::uint8_t* data, std::size_t size, std::int64_t
   if (key) pkt->flags |= AV_PKT_FLAG_KEY;
   const int r = av_interleaved_write_frame(s.oc, pkt);
   av_packet_free(&pkt);
-  if (r < 0) throw Error(-1, "MediaWriter: " + redact(s.url) + ": " + avError(r));
+  if (r < 0) throw Error(-1, "MediaWriter: " + redact(s.url) + ": " + s.why(r));
   ++s.n_packets;
 }
 
-void MediaWriter::close() { impl_->finish(); }
+void MediaWriter::close() {
+  std::lock_guard<std::mutex> lk(impl_->mu);
+  impl_->finish();
+}
 std::uint64_t MediaWriter::packets() const noexcept { return impl_->n_packets; }
 
 #else  // !RCDL_HAVE_FFMPEG

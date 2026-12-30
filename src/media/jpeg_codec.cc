@@ -3,6 +3,7 @@
 // fallback — every translation unit that uses them has to name itself first.
 #define MODULE_TAG "rcdl_jpeg"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -12,6 +13,7 @@
 #include <vector>
 
 #include "../core/rga_gate.h"
+#include "../core/soc.h"
 #include "mpp_common.h"
 #include "rcdl/core/status.h"
 #include "rcdl/media/jpeg_codec.h"
@@ -69,6 +71,8 @@ struct JpegInfo {
   int height = 0;
   int components = 0;
   int marker = 0;  ///< the SOFn byte: 0xC0 baseline, 0xC2 progressive, ...
+  int block = 8;   ///< how many pixels wide a coded block (MCU) is: 32 for 4:1:1
+  std::size_t width_at = 0;  ///< where the two bytes of the width are
 };
 
 /// Walk the marker segments as far as the frame header. Cheap — it stops before
@@ -97,6 +101,11 @@ bool scanJpegHeader(const std::uint8_t* d, std::size_t n, JpegInfo* out) noexcep
       out->height = (d[i + 5] << 8) | d[i + 6];
       out->width = (d[i + 7] << 8) | d[i + 8];
       out->components = d[i + 9];
+      out->width_at = i + 7;
+      if (out->components > 1) {  // (a single component has blocks of 8, whatever it says)
+        for (std::size_t c = 0, at = i + 11; c < static_cast<std::size_t>(out->components) && at < n; ++c, at += 3)
+          out->block = std::max(out->block, 8 * (d[at] >> 4));
+      }
       return out->width > 0 && out->height > 0;
     }
     if (m == 0xDA) return false;  // scan data before any frame header
@@ -260,10 +269,10 @@ struct JpegDecoder::Impl {
     // MPP takes YUV420P and labels the frame so, but does not convert the data.
     planar = format == PixelFormat::YUV420P;
     fmt = mpp::frameFormat(planar ? PixelFormat::NV12 : format);
-    mpp::check(mpp_create(&ctx, &mpi), "mpp_create");
+    mpp::check(mpp::createContext(&ctx, &mpi), "mpp_create");
     try {
       // Same rk_mpi decoder as H.264, only the coding type differs.
-      mpp::check(mpp_init(ctx, MPP_CTX_DEC, MPP_VIDEO_CodingMJPEG), "mpp_init(jpeg decoder)");
+      mpp::checkInit(mpp::initContext(ctx, MPP_CTX_DEC, MPP_VIDEO_CodingMJPEG), "mpp_init(jpeg decoder)");
 
       // One packet is one whole file, so MPP's frame splitter must stay off.
       // This goes through MppDecCfg (read-modify-write) rather than the legacy
@@ -376,7 +385,14 @@ struct JpegDecoder::Impl {
     // generous — this buffer is committed before the chroma sampling is known,
     // and 4:2:0, 4:2:2 and 4:4:4 need 1.5, 2 and 3 bytes per pixel. MPP's own
     // sample commits exactly the same 4x for exactly this reason.
-    const int hor_stride = alignUp(info.width, 16);
+    //
+    // The core writes whole coded blocks. Those of 4:1:1 are 32 pixels wide, and its lines are the
+    // width aligned to 16, whatever the frame asks for: with a width of 1 to 16 more than a multiple
+    // of 32 the end of each line would land on the start of the next. So the core is told the full
+    // width of the blocks, which is what the file holds anyway, and the frame gets its own back.
+    const int coded_width = info.block > 16 ? alignUp(info.width, info.block) : info.width;
+    if (coded_width > 0xFFFF) return fail("a 4:1:1 picture this wide cannot be decoded");
+    const int hor_stride = alignUp(coded_width, 16);
     const int ver_stride = alignUp(info.height, 16);
     const std::size_t need =
         static_cast<std::size_t>(hor_stride) * static_cast<std::size_t>(ver_stride) * 4u;
@@ -401,18 +417,28 @@ struct JpegDecoder::Impl {
     // Padded to a page: the bitstream DMA may fetch past the last byte of the
     // file, and the pool reuses one buffer for images of similar size.
     constexpr std::size_t kPktAlign = 4096;
-    const std::size_t pkt_bytes = ((size + kPktAlign - 1) / kPktAlign) * kPktAlign;
+    // The RK3576's core fetches ahead. When a file of a few hundred bytes ends, it now and then says that
+    // its input ran out although the picture is complete, and MPP takes that for an error. With some more
+    // bytes behind the end it does not. A file without its end is left alone: there the error is right.
+    const bool whole = data[size - 2] == 0xFF && data[size - 1] == 0xD9;
+    const std::size_t more = whole && detail::soc() == detail::Soc::Rk3576 ? 256 : 0;
+    const std::size_t pkt_bytes = ((size + more + kPktAlign - 1) / kPktAlign) * kPktAlign;
     mpp::check(mpp_buffer_get(pkt_grp, &pkt_buf.b, pkt_bytes), "mpp_buffer_get(jpeg input)");
     RCDL_REQUIRE(pkt_buf.b != nullptr, "JpegDecoder: MPP returned a null input buffer");
     auto* pkt_ptr = static_cast<std::uint8_t*>(mpp_buffer_get_ptr(pkt_buf.b));
     RCDL_REQUIRE(pkt_ptr != nullptr, "JpegDecoder: input buffer has no CPU mapping");
     std::memcpy(pkt_ptr, data, size);
+    if (coded_width != info.width) {
+      pkt_ptr[info.width_at] = static_cast<std::uint8_t>(coded_width >> 8);
+      pkt_ptr[info.width_at + 1] = static_cast<std::uint8_t>(coded_width & 0xFF);
+    }
+    std::memset(pkt_ptr + size, 0, more);
     mpp_buffer_sync_end(pkt_buf.b);  // CPU wrote it, the VPU will DMA-read it
 
     PacketGuard pkt;
     mpp::check(mpp_packet_init_with_buffer(&pkt.p, pkt_buf.b), "mpp_packet_init_with_buffer");
     mpp_packet_set_pos(pkt.p, pkt_ptr);
-    mpp_packet_set_length(pkt.p, size);  // the buffer is padded; the file is not
+    mpp_packet_set_length(pkt.p, size + more);  // the buffer is padded; the file is not
     mpp_packet_set_pts(pkt.p, static_cast<RK_S64>(pts_us));
     // One packet is one whole file: tell the decoder there is nothing more
     // coming, so it emits the picture instead of waiting for the next image.
@@ -454,6 +480,7 @@ struct JpegDecoder::Impl {
         if (got != frame.f) mpp_frame_deinit(&frame.f);
         frame.f = got;
 
+        if (coded_width != info.width) mpp_frame_set_width(got, static_cast<RK_U32>(info.width));
         ImageView view = mpp::viewOfFrame(got);
         // (JFIF: full-range BT.601, whatever the decoder says or leaves unsaid)
         view.yuv_range = YuvRange::kAsIs;

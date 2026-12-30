@@ -89,8 +89,8 @@ struct VideoDecConfig {
   /// one or two when the stream says how many, else up to the size of its reference buffer.
   std::optional<bool> fast_first_frame;
   /// Decode in software (FFmpeg's libavcodec, on the CPU) what the VPU cannot: monochrome AV1; on
-  /// the RK3588 VP9 below 64 pixels in width or height, AV1 up to 64, and VP8 above 1920 wide or
-  /// 8160 blocks of 16x16; on the RK3576 all VP8. Chosen at the first key picture, with one line on
+  /// the RK3588 VP9 below 64 pixels in width or up to 64 in height, AV1 up to 64 in either, and VP8
+  /// above 1920 wide or 8160 blocks of 16x16; on the RK3576 all VP8. Chosen at the first key picture, with one line on
   /// stderr; the frames are the same kind (NV12, or the VPU's packed 10 bit) in dma-bufs. Off, or
   /// in a build without FFmpeg or without a decoder for it, such a stream is an error.
   bool software_fallback = true;
@@ -162,7 +162,9 @@ class VideoDecoder {
   void growForSpeed(bool on) noexcept;
 
   /// Discard queued input and buffered frames without ending the stream — for
-  /// seeking. Frames already handed out stay valid.
+  /// seeking. Frames already handed out stay valid. Another thread may be in feed() meanwhile: the
+  /// data it holds then still belongs to the old stream. No picture of it comes out after reset(),
+  /// whether that feed() returns true or false (not taken); what is fed after reset() is decoded.
   void reset();
 
   /// Resolution reported by the stream. 0 until the first info-change.
@@ -264,12 +266,16 @@ class VideoEncoder {
   /// reused, except when nobody drains: with 8 packets waiting, one more frame is taken and
   /// is read only after a packet was received.
   bool feed(const ImageView& frame, std::uint64_t pts_us = 0, int timeout_ms = 20);
-  /// Drain one compressed packet. `timeout_ms == 0` is non-blocking.
+  /// Drain one compressed packet. `timeout_ms == 0` is non-blocking. False: nothing yet, or a
+  /// picture that could not be encoded. That one has no packet, there is no exception, and the
+  /// next picture is a key picture. So do not count packets to find the frame of one: feed and
+  /// receive in turns (encode()) where every packet needs its frame's time. Known case: H.264 at
+  /// 2 Mbit/s and more, pictures of nothing but random bytes at full contrast in luma and chroma.
   bool receive(std::vector<std::uint8_t>& out, int timeout_ms = 0);
   /// Feed one frame and wait briefly for a packet. May return empty; the tail
   /// still needs flush().
   std::vector<std::uint8_t> encode(const ImageView& frame, std::uint64_t pts_us = 0);
-  /// End of stream, then drain — call until it returns false.
+  /// End of stream, then drain — call until it returns false. Pictures that failed are left out.
   bool flush(std::vector<std::uint8_t>& out);
   void feedEndOfStream();
 

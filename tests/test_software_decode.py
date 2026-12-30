@@ -30,7 +30,7 @@ def in_software(codec, w, h, pix_fmt="yuv420p"):
     """Is this one the chip's VPU cannot decode?"""
     if codec == "vp8":
         return b"rk3576" in CHIP or w > 1920 or ((w + 15) // 16) * ((h + 15) // 16) > 8160
-    return pix_fmt.startswith("gray") or (b"rk3576" not in CHIP and min(w, h) < (65 if codec == "av1" else 64))
+    return pix_fmt.startswith("gray") or (b"rk3576" not in CHIP and (min(w, h) < (65 if codec == "av1" else 64) or h < 65))
 
 
 @pytest.fixture(autouse=True)
@@ -142,7 +142,7 @@ def test_pictures_order_and_times(codec, w, h, pix_fmt, capfd):
     assert equal(got, want) and times[0] == 4000000
 
 
-@pytest.mark.parametrize("codec, w, h", [("av1", 66, 66), ("av1", 64, 64), ("av1", 256, 64), ("vp9", 64, 64)])
+@pytest.mark.parametrize("codec, w, h", [("av1", 66, 66), ("av1", 64, 64), ("av1", 256, 64), ("vp9", 64, 64), ("vp9", 64, 66)])
 def test_the_smallest_the_vpu_can_do(codec, w, h):
     packets, want = make(codec, w, h)
     dec = rcdl.VideoDecoder(codec=codec)

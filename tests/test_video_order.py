@@ -670,9 +670,9 @@ def test_a_caller_that_holds_too_many_is_told(tmp_path):
 
 
 TWO_THREADS = """
-import random, sys, threading, rcdl
+import random, sys, threading, time, rcdl
 es, codec, rounds = open(sys.argv[1], "rb").read(), sys.argv[2], int(sys.argv[3])
-rnd, out, waits, errors = random.Random(1), 0, 0, []
+rnd, out, waits, errors, longest = random.Random(1), 0, 0, [], 0
 
 def feed(dec, stop, at, size):
     global waits
@@ -696,7 +696,9 @@ for i in range(rounds):
                 out += 1
                 held = (held + [f])[-rnd.randrange(1, 5):]
         if part < 2:
+            t0 = time.monotonic()
             dec.reset()  # (while the other thread feeds, or waits in feed())
+            longest = max(longest, time.monotonic() - t0)
     if i % 2:
         del dec          # the thread that feeds has the last hold of it now
     stop.set()
@@ -704,7 +706,7 @@ for i in range(rounds):
     assert not t.is_alive(), "feed() never came back"
     dec = f = None
 assert not errors, errors[0]
-print("ROUNDS", rounds, "PICTURES", out, "WAITS", waits)
+print("ROUNDS", rounds, "PICTURES", out, "WAITS", waits, "RESET", longest)
 """
 
 
@@ -718,7 +720,80 @@ def test_two_threads_with_reset_and_an_early_end(codec, tmp_path):
     assert r.returncode == 0 and "ROUNDS 200" in r.stdout, r.stdout + r.stderr[-3000:]
     pictures, waits = int(r.stdout.split()[3]), int(r.stdout.split()[5])
     assert pictures > 1000 and waits > 50, r.stdout  # (or it has not tried what it is for)
+    assert float(r.stdout.split()[7]) < 1, r.stdout  # (2 ms; seconds when the thread that feeds does not let it in)
     same(pump(rcdl.VideoDecoder(codec=codec), [es]), want)
+
+
+HELD_BY_FEED = """
+import random, sys, threading, time, rcdl
+es, codec, rounds = open(sys.argv[1], "rb").read(), sys.argv[2], int(sys.argv[3])
+mark = b"\\0\\0\\0\\1" + {"h264": b"\\x09", "h265": b"\\x46"}[codec]
+at = [i for i in range(len(es)) if es.startswith(mark, i)] + [len(es)]
+units = [es[a:b] for a, b in zip(at, at[1:])]
+assert len(units) > 20
+rnd, dec, log, out, resets, stop = random.Random(2), rcdl.VideoDecoder(codec=codec), [], [], [], threading.Event()
+
+def feed():
+    n = 0
+    while not stop.is_set():
+        t = time.monotonic()
+        ok = dec.feed(units[n % len(units)], pts_us=n * 1000, timeout_ms=20)
+        log.append((n, ok, t, time.monotonic()))
+        n += 1  # (a refused one is not given again)
+
+def take(ms):
+    f = dec.receive(ms)
+    if f is not None:
+        out.append((f.pts_us // 1000, len(resets)))
+    return f is not None
+
+t = threading.Thread(target=feed)
+t.start()
+for i in range(rounds):
+    for _ in range(rnd.randrange(1, 12)):
+        take(5)
+    if i % 3 == 0:
+        time.sleep(0.03)  # (the input is full, and feed() waits for room)
+    a = time.monotonic()
+    dec.reset()
+    resets.append((a, time.monotonic()))
+time.sleep(0.05)
+stop.set()
+t.join(10)
+assert not t.is_alive()
+dec.feed_end_of_stream()
+while take(1000):
+    pass
+fed = {n: (ok, a, b) for n, ok, a, b in log}
+held = taken = 0
+for n, (ok, a, b) in fed.items():
+    held += any(a < c < b for c, d in resets)
+    taken += ok and any(a < c < b for c, d in resets)
+for n, after in out:
+    ok, a, b = fed[n]  # (called shortly before reset(), feed() may begin behind it)
+    assert ok, f"picture {n} was refused and came out"
+    assert after == 0 or a > resets[after - 1][0] - 0.003, f"picture {n} was held when reset {after} began, and came out behind it"
+numbers = [n for n, _ in out]
+assert len(set(numbers)) == len(numbers), "a picture came twice"
+last = [n for n, (ok, a, b) in fed.items() if ok and a > resets[-1][1]]
+assert set(last) <= set(numbers), f"lost behind the last reset: {sorted(set(last) - set(numbers))[:9]} of {len(last)}"
+print("HELD", held, "TAKEN", taken, "OUT", len(out), "LAST", len(last))
+"""
+
+
+@pytest.mark.parametrize("codec", ["h264", "h265"])
+def test_what_feed_holds_during_a_reset_is_of_the_old_stream(codec, tmp_path):
+    """Key pictures only, each with its own time: none that feed() held when reset() began comes out behind it, none
+    comes twice, and all that is fed after it does come."""
+    if FFMPEG is None:
+        pytest.skip("no ffmpeg program")
+    name, more = {"h264": ("libx264", ["-x264-params", "keyint=1:aud=1"]), "h265": ("libx265", ["-x265-params", "keyint=1:aud=1:log-level=error"])}[codec]
+    es = run("-f", "lavfi", "-i", "testsrc2=s=640x368:r=25", "-frames:v", "40", "-pix_fmt", "yuv420p", "-c:v", name, "-preset", "ultrafast",
+             *more, "-f", {"h264": "h264", "h265": "hevc"}[codec], "-")
+    (tmp_path / "v").write_bytes(es)
+    r = subprocess.run([sys.executable, "-c", HELD_BY_FEED, str(tmp_path / "v"), codec, "150"], capture_output=True, text=True, timeout=120)
+    assert r.returncode == 0 and "HELD" in r.stdout, r.stdout + r.stderr[-3000:]
+    assert int(r.stdout.split()[1]) > 30, r.stdout  # (or it has not tried what it is for)
 
 
 def test_a_stream_that_changes_its_size_often_keeps_no_old_buffers():
@@ -771,13 +846,15 @@ def test_a_stream_that_changes_its_size_often_keeps_no_old_buffers():
 SHIM = r"""
 #define _GNU_SOURCE
 #include <dlfcn.h>
+#include <errno.h>
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 /* RCDL_TEST_SLOW=vpu:MS, every wait for a job of the VPU late, as when another program's jobs hang in the
    unit; job<N>:MS, only the N-th of them; heap:MS, every frame buffer slow to get; noend, MPP does not report the end of a stream; nomark, not
-   but for the mark that its last pictures bear; iep, the deinterlacer fails every time. */
+   but for the mark that its last pictures bear; iep, the deinterlacer fails every time;
+   none:N, no frame buffer is ever free and the fifth job takes nine seconds; there is memory for N of them. */
 static const char* want(const char* what) {
   const char* v = getenv("RCDL_TEST_SLOW");
   return v && !strncmp(v, what, strlen(what)) ? v + strlen(what) : NULL;
@@ -796,6 +873,9 @@ int ioctl(int fd, unsigned long req, ...) {
   struct { unsigned cmd, flag, size, offset; unsigned long long data; }* r = arg;
   if (kind == 'v' && r && r->cmd == 0x100 && *(unsigned*)(size_t)r->data == 28) iep = fd;
   else if (kind == 'v' && fd == iep && want("iep")) return -1;
+  static int jobs, made;
+  if (want("none:") && waiting && ++jobs == 5) sleep(9);
+  if (want("none:") && kind == 'H' && (req & 0xff) == 0 && ++made > atoi(want("none:"))) { errno = ENOMEM; return -1; }
   return real(fd, req, arg);
 }
 unsigned mpp_frame_get_eos(void* frame) {
@@ -804,6 +884,11 @@ unsigned mpp_frame_get_eos(void* frame) {
   static void* (*buffer)(void*);
   if (!buffer) buffer = (void* (*)(void*))dlsym(dlopen("librockchip_mpp.so.1", RTLD_NOW | RTLD_NOLOAD), "mpp_frame_get_buffer");
   return want("noend") || (want("nomark") && !buffer(frame)) ? 0 : real(frame);
+}
+int mpp_buffer_group_unused(void* group) {
+  static int (*real)(void*);
+  if (!real) real = (int (*)(void*))dlsym(dlopen("librockchip_mpp.so.1", RTLD_NOW | RTLD_NOLOAD), "mpp_buffer_group_unused");
+  return want("none:") ? 0 : real(group);
 }
 """
 
@@ -909,6 +994,7 @@ def test_the_pool_grows_for_a_feeder_that_only_waits(tmp_path, codec, kind):
     kinds = {"p": 0, "b": "3:b-adapt=0", "16-refs": "3:b-adapt=0:ref=16:level=51", "interlaced": "0:tff=1"}
     out, err = shimmed(tmp_path, "vpu:8", POOL.replace("CODEC", repr(codec)), kinds[kind], 90, codec)
     first, last = map(int, out)
+    assert first <= 6 and last <= 30  # (it starts small, and no intact stream goes further than this)
     more = {"p": (0, 0), "b": (2, 6), "16-refs": (21 - first, 23 - first), "interlaced": (2, 6)}[kind]
     assert more[0] <= last - first <= more[1], (out, err[-600:])
     if kind == "b":
@@ -960,6 +1046,24 @@ def test_buffers_for_speed_stop_coming_when_they_are_no_longer_wanted(tmp_path):
     code = code.replace("f.release()", "f.release()\n            if sizes[-1] > sizes[0]: d.grow_for_speed(False)", 1)
     off = list(map(int, shimmed(tmp_path, "vpu:8", code, kind, 90)[0]))
     assert on[1] - on[0] > 8 and 1 <= off[1] - off[0] <= 4, (on, off)
+
+
+@pytest.mark.parametrize("codec, extra, memory_for, says", [
+    ("h264", 4, 99, "takes all 44 frame buffers"), ("h264", 40, 99, "takes all 80 frame buffers"),
+    ("h265", 4, 99, "takes all 34 frame buffers"), ("h264", 4, 30, "Cannot allocate memory")])
+def test_a_stream_that_stands_still_gets_all_mpp_can_hold_and_then_an_error(tmp_path, codec, extra, memory_for, says):
+    """What MPP can hold at most is 40 for H.264 and 30 for the others, and the caller's come on top. No stream is
+    known to need that many, so here MPP says all the time that not one is free. Never a wait without an end."""
+    out, err = shimmed(tmp_path, f"none:{memory_for}", f"""
+slow(); d = rcdl.VideoDecoder(codec={codec!r}, extra_buffers={extra}); t = time.monotonic()
+try:
+    for i in range(0, len(aus) * 100):
+        while not d.feed(aus[i % len(aus)], timeout_ms=20):
+            assert time.monotonic() - t < 20, "stands still"
+            f = d.receive(5); f and f.release()
+except RuntimeError as e: print(e)
+""", 0, 6, codec)
+    assert says in " ".join(out), (out, err[-600:])
 
 
 def test_a_vpu_that_others_hold_does_not_fill_the_memory(tmp_path):
