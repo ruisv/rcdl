@@ -8,9 +8,10 @@ RCDL 的所有重要变更都记录在这里。格式遵循 [Keep a Changelog](h
 
 ### 新增
 
+- **Qwen3-VL 支持**（RK3588，W4）。`convert.py` 转换 `Qwen3VLForConditionalGeneration`，视觉编码器导出 DeepStack 的多路特征，C++、Python 和 `rcdl-cli --image` 都能用，一次可以看多张图。我们用 Qwen3-VL-4B-Instruct 在 8 GB 的 RK3588 上测过；不提供转换好的权重，请[自己转换](docs/LLM.zh.md#qwen3-vl)。W4 是实验性的，要另外准备校准过的 GPTQ 权重；RK3576 不支持 W4，请用 W8。来自 [#16](https://github.com/ruisv/rcdl/pull/16)（感谢 crouchggj）。
 - **Sage-Decision-1.5 支持**。`SageDecider`（`include/rcdl/llm/sage.h`）加载转换后的 Sage-Decision-1.5 目录，按参考 `inference.py` 的提示、答案符号词表、温度校准和回答 JSON 回答带名字的 `choice` / `noul` / `score` 问题，请求可带图片；`convert.py` 转换 Qwen3.5 主干并把提示注意力与决策常量记录在 `model.json` 的 `decision` 块，`rcdl-cli --decide` 自动选用它。
 - **Qwen-Audio-3.1-Jev-Tiny 支持**。`JevDecider`（`include/rcdl/llm/jev.h`）在 CPU 上运行 Whisper log-mel 前端、音频编码器/适配器和决策头，Qwen3.5 文本主干在 NPU 上运行；`convert.py` 把音频权重写入 `audio.safetensors` 并在 `model.json` 记录 `audio` 块；支持 SDK 简单请求与 Transformers 决策 pipeline 请求，`rcdl-cli --decide` 自动选用它。
-- **Unlimited-SVG 支持**。`UnlimitedSvgGenerator`（`include/rcdl/llm/unlimited_svg.h`）把一张图片贪心解码为 SVG 文本：视觉塔（SAM ViT-B、CLIP ViT-L/14、projector）和文本 prefill 的线性层可用 `vision_npu/`、`text_npu/` 图在 NPU 上以 float16 运行，也可回退到纯 CPU；`convert.py` 转换 DeepSeek-V2 风格 MoE 文本模型与视觉塔，`python -m rcdl.llm.unlimited_svg_npu` 导出 NPU 图；分词器新增 DeepSeek 的 Split 切分，权重读取支持 BF16；`rcdl-cli --image ... -p "SVG:"` 默认最多生成 4096 token。
+- **Unlimited-SVG 支持**。`UnlimitedSvgGenerator`（`include/rcdl/llm/unlimited_svg.h`）把一张图片贪心解码为 SVG 文本：视觉塔（SAM ViT-B、CLIP ViT-L/14、projector）和文本 prefill 的线性层可用 `vision_npu/`、`text_npu/` 图在 NPU 上以 float16 运行，也可回退到纯 CPU；`convert.py` 转换 DeepSeek-V2 风格 MoE 文本模型与视觉塔，`python -m rcdl.llm.unlimited_svg_npu` 导出 NPU 图；分词器新增 DeepSeek 的 Split 切分，权重读取支持 BF16；`rcdl-cli --image ... -p "SVG:"` 默认最多生成 4096 token。本条与 Sage-Decision-1.5、Qwen-Audio-3.1-Jev-Tiny 两条来自 [#17](https://github.com/ruisv/rcdl/pull/17)（感谢 Smaug175）。
 - **轨迹、短时预测、越线和区域计数，不需要额外的模型（C++ 与 Python）。** `TrackHistory` 记录每个目标走过的路径，长度按点数和时间限制，长时间运行内存不增长。`LineCounter` 按方向和类别统计越线，`ZoneCounter` 报告谁进入、离开多边形区域、谁在里面、停留多久；框的抖动不会重复计数，两帧之间越过去的目标也能数到。`ByteTracker.predict(ahead_s)` 按当前速度给出之后某一时刻的框：固定摄像头大约一秒以内有用，移动的摄像头大约三分之一秒。`Overlay` 把路径、线、区域和计数画到解码帧（`frame.draw_overlay()`）或 numpy 图像（`rcdl.draw_overlay()`）上，同一个目标颜色不变。用法见 `docs/API.md`，完整程序见 `examples/track_count.py`。
 - **跟踪可以使用每帧的时间。** `tracker.process_frame(frame, time_us=frame.pts_us)`（C++：`TrackingPipeline::processAt()`、`ByteTracker::updateAt()`）让目标按实际经过的时间移动。摄像头、网络流或者会丢帧的程序应该传入时间，丢帧后位置更准。不传时结果和以前完全一样。没有时间的帧按一帧计算。
 - **大模型：`Model.reply()` 和 `rcdl.llm.client.reply()`。** 边写边返回，思考和正文分开；支持停止文本；结束后给出完整消息（含工具调用）、结束原因和 token 数（包括命中缓存的和用于思考的）；可以从任意线程取消。
@@ -30,6 +31,7 @@ RCDL 的所有重要变更都记录在这里。格式遵循 [Keep a Changelog](h
 
 ### 变更
 
+- **W4 语言模型加载快约十倍，读长输入也更快，结果逐位不变**。权重打包改用 NEON 和多线程，并省掉一份约 3.6 GB 的临时拷贝：同一块 8 GB 的 RK3588 上，文件已在缓存里时，加载 Qwen3-VL-4B 从 33–35 秒降到 3.2–3.3 秒。来自 [#16](https://github.com/ruisv/rcdl/pull/16)（感谢 crouchggj）。
 - **RK3588 上，用全部三个 NPU 核运行的 `.rnpu` Transformer 模型更快**。现有的模型文件不用重新转换。已发布的模型逐个比较过，输出都相同，只有 Depth Anything V2 metric indoor（ViT-S）输入随机噪声时有最多 0.005 的差别：现在用三个核与只用一个核的结果一致。token 序列上的线性层改用另一种方式读同一块内存，权重不用反复读那么多遍。RK3588 上（厂商内核 6.1，CPU 频率固定在最高）Qwen3.5-0.8B 的图像编码器快 18%，LFM3-VL 的快 17% 到 20%，Depth Anything V2（518）快 14%，SigLIP 快 9%；测过的 27 个模型没有变慢的，有几个没有变化。只用一个核的模型和 RK3576 不变。`RCDL_NPU_FOLD_ROWS=0` 关闭。
 - **注意力在 NPU 上算的语言模型，读长输入稍快，结果逐位相同**。RK3588S 上 MiniCPM5-2B（W8）读输入的时间少 2.7%，生成速度不变。
 - **RCDL 自带的 NPU 运行时遇到不认识的 Rockchip 芯片会明确报错**。以前当作 RK3588 处理，任务会超时，NPU 会被驱动复位。RK3582、RK3583 按 RK3588 处理；第三个核没有启用的 RK3583 只用两个核（这些型号没有实测）。
