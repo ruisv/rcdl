@@ -90,7 +90,8 @@ def test_the_codecs_threads_take_no_signals(bus_video, tmp_path):
         p.kill()
         p.communicate()
     names = {name for name, _ in found}
-    assert any("dec" in n for n in names) and any("enc" in n for n in names), names
+    # (the encoder's thread is mpp_enc_... or mpp_h264e_..., by the library's version)
+    assert any("dec" in n for n in names) and any("enc" in n or "h264e" in n for n in names), names
     for who, mask in found.items():
         assert want <= mask, who
         assert not mask & crash, who
