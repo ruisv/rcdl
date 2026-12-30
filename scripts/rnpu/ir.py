@@ -1716,9 +1716,14 @@ def split_wide_linear(g, width=512, at_least=1536):
             continue
         K, D = W.shape
         parts = int(round(K / width)) if K >= 4 * width else 2  # (measured: 1536 is best in two)
-        if K % (16 * parts):
+        if K % 16:
             continue
-        k, base, m = K // parts, n.outputs[0] + "::wide", n.outputs[0]
+        blocks = K // 16
+        if blocks < parts:
+            continue
+        base_b, rem_b = divmod(blocks, parts)
+        ks = [(base_b + (1 if i < rem_b else 0)) * 16 for i in range(parts)]
+        base, m = n.outputs[0] + "::wide", n.outputs[0]
         readers = [c for c in g.nodes if m in c.inputs]
         bias = None
         if len(readers) == 1 and readers[0].op == "Add" and m not in g.outputs:
@@ -1731,20 +1736,23 @@ def split_wide_linear(g, width=512, at_least=1536):
             return nm
 
         pre = list(xs[:-1])
-        cols = [tensor(f"{base}/x{i}", pre + [k]) for i in range(parts)]
+        cols = [tensor(f"{base}/x{i}", pre + [ks[i]]) for i in range(parts)]
         if g.opset >= 13:  # (the sizes an input from opset 13, an attribute before)
             sizes = base + "/sizes"
-            g.consts[sizes] = np.array([k] * parts, np.int64)
+            g.consts[sizes] = np.array(ks, np.int64)
             g.shape[sizes], g.dtype[sizes] = [parts], np.dtype(np.int64)
             new = [Node("Split", [n.inputs[0], sizes], cols, dict(axis=len(xs) - 1), n.name + "/split")]
         else:
-            new = [Node("Split", [n.inputs[0]], cols, dict(axis=len(xs) - 1, split=[k] * parts), n.name + "/split")]
+            new = [Node("Split", [n.inputs[0]], cols, dict(axis=len(xs) - 1, split=list(ks)), n.name + "/split")]
         out = bias[0].outputs[0] if bias else m
         last = None
+        c0 = 0
         for i in range(parts):
+            ki = ks[i]
             w = f"{base}/w{i}"
-            g.consts[w] = W[i * k:(i + 1) * k]
-            g.shape[w], g.dtype[w] = [k, D], W.dtype
+            g.consts[w] = W[c0:c0 + ki]
+            c0 += ki
+            g.shape[w], g.dtype[w] = [ki, D], W.dtype
             t = tensor(f"{base}/m{i}", pre + [D])
             new.append(Node("MatMul", [cols[i], w], [t], {}, f"{n.name}/{i}"))
             if bias and i == parts - 1:

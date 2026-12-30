@@ -339,16 +339,28 @@ def mean_stages(C, H, W, fp16):
     return stages, h, w
 
 
-def fits_cbuf(C, W, kh, kw, sh, O, fp16, dw, H=None, ekh=None, ekw=None):
-    """Whether the convolution buffer (12 banks of 32 KiB) can run a
-    convolution at all: two groups of kernels streamed (one when they are
-    all one group) beside the rows of one output row's window. Mirrors the
-    runtime's tiling (src/npu/conv.cc) closely enough to keep the NPU from
-    being given what it cannot take; the CPU runs the rest. ekh, ekw: the
-    rows and columns a dilated kernel's taps span (default kh, kw)."""
+def fits_cbuf(C, W, kh, kw, sh, O, fp16, dw, H=None, ekh=None, ekw=None, target="both"):
+    """Whether the convolution buffer can run a convolution at all.
+    RK3588: 12 banks of 32 KiB. RK3576: 7 banks of 64 KiB (2 or 3 for streamed
+    weights, 4 or 5 for data; half-groups when a group exceeds 192 KiB).
+    target: 'rk3588', 'rk3576', or 'both' (RK3588 check for compatibility)."""
     eb = 2 if fp16 else 1
     atom = 16 // eb
     wa = 16 if fp16 else 32
+    ekh, ekw = ekh or kh, ekw or kw
+    if target == "rk3576":
+        cin = align(max(C, atom), atom) if not dw else (align(C, atom) if fp16 else align(C, 64))
+        w_c = cin + (8 if fp16 and not dw and (cin // 8) % 4 == 3 else 0)
+        group = kh * kw * (cin if dw else w_c) * eb * (1 if dw else min(O, wa))
+        if not dw and group > 3 * 65536:
+            group = kh * kw * w_c * eb * min(O, wa // 2)
+        gbanks = max(1, -(-group // 65536))
+        wbanks = 2 if gbanks == 1 else gbanks
+        if wbanks > 3:
+            return False
+        need_rows = ekh if H is None else min(ekh, H)
+        row = min(W, ekw) * -(-cin // atom) * 16
+        return (7 - wbanks) * 65536 >= need_rows * row
     cin = align(max(C, atom), atom) if not dw else align(C, 64 // eb)
     group = kh * kw * cin * eb * (1 if dw else min(O, wa))
     gbanks = -(-group // 32768)
@@ -358,7 +370,6 @@ def fits_cbuf(C, W, kh, kw, sh, O, fp16, dw, H=None, ekh=None, ekw=None):
     wbanks = total_banks if total_banks < 12 else min(2 * gbanks, max(gbanks, 11))
     # A row wider than one buffer line (2048 64-byte entries) runs in column
     # bands (src/npu/conv.cc): what has to fit is one band's rows.
-    ekh, ekw = ekh or kh, ekw or kw
     need_rows = ekh + sh if H is None else min(ekh + sh, H)  # (a task never takes more rows than there are)
     # Column bands (src/npu/conv.cc): as narrow as one output column, so what
     # has to fit is kw input columns of the task's rows.
@@ -500,7 +511,7 @@ def _matmul_dyn(g, n):
 
 def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False, big=(), npu_attention=True,
          amax=None, int8_linear=False, pc_outputs=False, int8_gates=False, lut_once=False, npu_until=None,
-         int8_se16=False, gate_step_max=None, ksplit_linear=0, apart=()):
+         int8_se16=False, gate_step_max=None, ksplit_linear=0, apart=(), target="both"):
     """Decides which ONNX nodes become NPU nodes. Returns the Plan. With
     fp16, the float path: convolutions with ReLU, LeakyReLU or PReLU (the
     lookup table, the fused addend and the DPU-only operators are int8 only
@@ -878,6 +889,16 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
             g.consts[add] = np.ones(g.shape[out], np.float32)
             g.shape[add] = list(g.shape[out])
             act, relu, act_a, act_b = ACT_NONE, True, 0.0, 0.0
+        elif fp16 and act == ACT_CLIP and act_a == 0.0 and act_b > 0.0 and conv.get("w") is not None and \
+                len(g.shape.get(out, [])) == 4 and int(np.prod(g.shape[out])) <= 65536 and \
+                not conv.get("dw") and not any(conv.get(k) for k in ("gap", "ones", "ident", "deconv",
+                                                                     "pix", "row_scale", "col_scale")) \
+                and lut_once:
+            # lut_once (fp16): Clip(0, hi) (e.g. ReLU6) via EW min(x, hi) + ReLU: exact, no LUT load.
+            add, add_min = out + ":clip_hi", True
+            g.consts[add] = np.full(g.shape[out], np.float32(act_b), np.float32)
+            g.shape[add] = list(g.shape[out])
+            act, relu, act_a, act_b = ACT_NONE, True, 0.0, 0.0
         conv["act_a"], conv["act_b"] = act_a, act_b
         step = lut_step(act, out)
         if step is not None:
@@ -1019,8 +1040,12 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
             if not ok and fp16 and grp == 1 and not pix and list(dil) == [1, 1] and 1 <= kh <= 16 and \
                     1 <= kw <= 16 and max(st) <= 7 and pads is not None and max(pads) <= 15 and \
                     g.shape[n.inputs[0]][0] == 1 and C >= 32 and n.outputs[0] not in outputs:
-                ck = next((c for c in (256, 128, 64, 32, 16) if c < C and
-                           fits_cbuf(c, Wi, kh, kw, st[0], O, True, False, H=Hi)), None)
+                ck = next((c for c in (256, 192, 128, 96, 64, 32, 16) if c < C and
+                           kh * kw * c * 32 <= 196608 and
+                           fits_cbuf(c, Wi, kh, kw, st[0], O, True, False, H=Hi, target=target)), None)
+                if ck is None:
+                    ck = next((c for c in (256, 192, 128, 96, 64, 32, 16) if c < C and
+                               fits_cbuf(c, Wi, kh, kw, st[0], O, True, False, H=Hi, target=target)), None)
                 if ck is not None:
                     b = g.consts[n.inputs[2]] if len(n.inputs) > 2 and n.inputs[2] else None
                     parts = [(c0, min(C, c0 + ck)) for c0 in range(0, C, ck)]
@@ -1730,29 +1755,48 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
     # activation and nothing else reads it; else it is an NPU Add of its own.
     conv_by_out = {op.out: op for op in P.ops if op.kind == "conv"}
     for n in g.nodes:
-        if fp16 or id(n) in taken or n.op != "Add" or len(n.inputs) != 2 or n.outputs[0] in apart:
+        if id(n) in taken or n.op != "Add" or len(n.inputs) != 2 or n.outputs[0] in apart:
+            continue
+        if fp16 and P.q(n.outputs[0])[0] != 1.0:
             continue
         cands = []
         for t, other in ((n.inputs[0], n.inputs[1]), (n.inputs[1], n.inputs[0])):
             op = conv_by_out.get(t)
-            if op is not None and op.act == ACT_NONE and not op.relu and not getattr(op, "prelu", None) and \
-                    op.add is None and readers(t) == 1 and \
-                    other != t and other in g.shape and g.shape[other] == g.shape[n.outputs[0]] == g.shape[t] and \
-                    is_act4(other) and not getattr(op, "gap", False) and not op.dw:
-                # (A depthwise convolution with an addend hangs the NPU: measured.)
-                cands.append((order[id(op.anchor)], op, other))
+            out_sh = g.shape.get(n.outputs[0])
+            if op is None or op.act != ACT_NONE or op.relu or getattr(op, "prelu", None) or \
+                    op.add is not None or readers(t) != 1 or other == t or other in g.consts or \
+                    out_sh is None or g.shape.get(other) != out_sh or g.shape.get(t) != out_sh or \
+                    getattr(op, "gap", False) or op.dw or getattr(op, "bf16", False) or getattr(op, "packed_input", False):
+                continue
+            if fp16:
+                if P.q(t)[0] != 1.0 or P.q(other)[0] != 1.0:
+                    continue
+                if not (is_act4(other) or (t in P.rows and other in P.rows)):
+                    continue
+            elif not is_act4(other):
+                continue
+            # (A depthwise convolution with an addend hangs the NPU: measured.)
+            cands.append((order[id(op.anchor)], op, other))
         if not cands:
             continue
         _, op, other = max(cands, key=lambda c: c[0])
+        prev_out = op.out
         op.members.append(n)
         taken.add(id(n))
         op.add, op.out = other, n.outputs[0]
         op.ins = op.ins[:1] + [other]
+        if prev_out in P.rows:
+            P.rows.add(op.out)
+        conv_by_out[op.out] = op
         r = single_reader(op.out, "Relu")
         if r is not None and id(r) not in taken:
             op.members.append(r)
             taken.add(id(r))
+            prev_out = op.out
             op.out, op.relu = r.outputs[0], True
+            if prev_out in P.rows:
+                P.rows.add(op.out)
+            conv_by_out[op.out] = op
         op.anchor = op.members[-1]
 
     # 2. Pools, additions, upsampling, concat / split views, reshapes.
