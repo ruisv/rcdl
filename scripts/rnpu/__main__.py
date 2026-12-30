@@ -1008,8 +1008,7 @@ def main(argv=None, apart=()):
         # there (half the memory traffic; ArcFace's 25088 -> 512: 51 MB of fp32)
         for n in g.nodes:
             if n.op == "Gemm" and len(n.inputs) > 1 and g.is_const(n.inputs[1]) and \
-                    np.asarray(g.consts[n.inputs[1]]).size >= 1 << 18 and \
-                    (n.inputs[0] not in g.shape or int(np.prod(g.shape[n.inputs[0]][:-1] or [1])) <= 16):
+                    np.asarray(g.consts[n.inputs[1]]).size >= 1 << 20:
                 n.attrs["rnpu_w16"] = 1
             # and a MatMul by constant [K, N] weights against a few rows in all
             # (a decoder's one token: Moonshine's 512 -> 32768 logits)
