@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """fp16: a sum the NPU makes of a convolution's or linear layer's output runs in that convolution's EW stage
-(npu.plan, fuse_sums), a wide layer's groups and a large kernel's slices included, and Clip(0, hi) without the lookup
-table under --lut-once. Which sums, the numbers against onnxruntime, and what has to stay apart.
+(npu.plan, fuse_sums), a wide layer's groups and a large kernel's slices included. Which sums, the numbers against
+onnxruntime, and what has to stay apart.
 
 Needs the compile env (onnx, onnxruntime); the numbers build/npu_run and the NPU as well."""
 import contextlib
@@ -253,29 +253,4 @@ def test_the_slices_of_a_large_kernel(tmp_path, target, widths):
 @pytest.mark.parametrize("target", ["both", "rk3576"])
 def test_the_numbers_of_a_large_kernel(tmp_path, target, core):
     _, want = _compile(_large(), tmp_path, ["y"], "--target", target)
-    _close(_run(tmp_path, core), want)
-
-
-# ---------------------------------------------------------------- Clip(0, hi) without the table
-
-
-def _clip(hi, hw=20):
-    s = Net([1, 32, hw, hw])
-    s.conv("x", "a", 32, 32, 3)
-    s.op("Clip", ["a", s.const("lo", 0.0), s.const("hi", float(hi))], "c")
-    s.conv("c", "y", 32, 16, 1)
-    return s
-
-
-@pytest.mark.parametrize("args,hw,tables", [([], 20, 1), (["--lut-once"], 20, 0), (["--lut-once"], 60, 1)])
-def test_a_clip_without_the_table(tmp_path, args, hw, tables):
-    nodes, _ = _compile(_clip(0.5, hw), tmp_path, ["y"], *args)
-    assert sum(n["op"] == "NpuConv" and n["act"] > 1 for n in nodes) == tables
-
-
-@board
-@pytest.mark.parametrize("core", ["0", "3"])
-@pytest.mark.parametrize("hi", [6.0, 1.0, 0.3])
-def test_the_numbers_of_a_clip(tmp_path, hi, core):
-    _, want = _compile(_clip(hi), tmp_path, ["y"], "--lut-once")
     _close(_run(tmp_path, core), want)

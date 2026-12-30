@@ -878,16 +878,6 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
             g.consts[add] = np.ones(g.shape[out], np.float32)
             g.shape[add] = list(g.shape[out])
             act, relu, act_a, act_b = ACT_NONE, True, 0.0, 0.0
-        elif fp16 and act == ACT_CLIP and act_a == 0.0 and act_b > 0.0 and conv.get("w") is not None and \
-                len(g.shape.get(out, [])) == 4 and int(np.prod(g.shape[out])) <= 65536 and \
-                not conv.get("dw") and not any(conv.get(k) for k in ("gap", "ones", "ident", "deconv",
-                                                                     "pix", "row_scale", "col_scale")) \
-                and lut_once:
-            # lut_once (fp16): Clip(0, hi) (e.g. ReLU6) via EW min(x, hi) + ReLU: exact, no LUT load.
-            add, add_min = out + ":clip_hi", True
-            g.consts[add] = np.full(g.shape[out], np.float32(act_b), np.float32)
-            g.shape[add] = list(g.shape[out])
-            act, relu, act_a, act_b = ACT_NONE, True, 0.0, 0.0
         conv["act_a"], conv["act_b"] = act_a, act_b
         step = lut_step(act, out)
         if step is not None:
