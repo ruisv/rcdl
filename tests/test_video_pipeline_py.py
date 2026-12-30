@@ -172,8 +172,10 @@ def same_detection(a, b, eps=1e-3):
 
 
 @pytest.mark.parametrize("models", ["yolov8n_rk3588.rknn", "yolov8n_rk3588.rnpu"])
-@pytest.mark.parametrize("prepared, workers", [(-1, 3), (0, 3), (2, 3), (1, 1)])
-def test_async_video_matches_the_synchronous_path_frame_by_frame(rcdl, stream, models, prepared, workers):
+@pytest.mark.parametrize("prepared, workers, letterbox_threads",
+                         [(-1, 3, 1), (0, 3, 1), (2, 3, 1), (1, 1, 1), (-1, 0, 0), (-1, 3, 2), (2, 3, 4), (0, 1, 2)])
+def test_async_video_matches_the_synchronous_path_frame_by_frame(rcdl, stream, models, prepared, workers,
+                                                                letterbox_threads):
     """Every frame, every box: the overlapped pipeline must decode to the same thing.
 
     Three stages run concurrently on different frames and three NPU contexts
@@ -191,7 +193,8 @@ def test_async_video_matches_the_synchronous_path_frame_by_frame(rcdl, stream, m
     expected = sync_reference(rcdl, engine, data)
     assert len(expected) >= FRAMES - 2, f"the reference only decoded {len(expected)} frames"
 
-    pipe = engine.video_detector(codec="h264", prepared=prepared, workers=workers)
+    pipe = engine.video_detector(codec="h264", prepared=prepared, workers=workers,
+                                 letterbox_threads=letterbox_threads)
     got = async_run(pipe, data, max_frames=len(expected))
 
     assert len(got) == len(expected), (
@@ -638,12 +641,12 @@ print("fine")
 
 
 @BOTH
-@pytest.mark.parametrize("workers", [1, 3])
-def test_an_error_of_the_letterbox_is_raised_and_the_engine_still_works(rcdl, stream, models, workers, tmp_path):
+@pytest.mark.parametrize("workers, threads", [(1, 1), (3, 1), (1, 2), (3, 2), (3, 4)])
+def test_an_error_of_the_letterbox_is_raised_and_the_engine_still_works(rcdl, stream, models, workers, threads, tmp_path):
     need(rcdl, "AsyncVideoDetectionPipeline")
     with_failures(tmp_path, stream, models, f"""
 want = results(engine.video_detector(codec="h264", prepared=0))
-kw = dict(codec="h264", workers={workers}, prepared=1, backend="rga")
+kw = dict(codec="h264", workers={workers}, prepared=1, backend="rga", letterbox_threads={threads})
 shim.arm(3, 0, ALL, ALL)
 assert results(engine.video_detector(**kw)) == want
 jobs = shim.seen()
@@ -665,12 +668,14 @@ print("fine")
 
 
 @BOTH
-def test_it_can_be_destroyed_with_pictures_prepared(rcdl, stream, models, tmp_path):
+@pytest.mark.parametrize("threads", [1, 3])
+def test_it_can_be_destroyed_with_pictures_prepared(rcdl, stream, models, threads, tmp_path):
     need(rcdl, "AsyncVideoDetectionPipeline")
-    with_failures(tmp_path, stream, models, """
+    with_failures(tmp_path, stream, models, f"""
 want = results(engine.video_detector(codec="h264", prepared=0))
 for i in range(24):
-    p = engine.video_detector(codec="h264", workers=(1, 3)[i % 2], prepared=2, reorder_depth=64)
+    p = engine.video_detector(codec="h264", workers=(1, 3)[i % 2], prepared=2, reorder_depth=64,
+                              letterbox_threads={threads})
     assert p.submit(data * 3, 5000)
     time.sleep(0.02 + 0.006 * i)
     del p

@@ -29,8 +29,9 @@ struct VideoAsyncConfig {
   /// bounds only how quickly the thread notices end-of-stream or shutdown, not
   /// throughput.
   int drain_poll_ms = 10;
-  /// Concurrent RGA letterbox threads (0 => 2 on multi-core RGA chips like RK3576/RK3588,
-  /// else 1). Lets both RGA cores run in parallel while preserving display order.
+  /// Threads that letterbox, each a picture of its own; the results stay in display order.
+  /// 0: two on an RK3576, whose two RGA cores then work at the same time, one elsewhere. Each
+  /// holds one decoded picture, so the decoder's pool grows with it.
   int letterbox_threads = 0;
 };
 
@@ -43,7 +44,7 @@ struct VideoAsyncConfig {
 ///   workers : rknn_run x N contexts      -> head decode + NMS  (AsyncDetectionPipeline)
 ///   caller  : next()                     -> detections, in display order
 ///
-/// The four stages run concurrently on different frames, so steady-state
+/// The stages run concurrently on different frames, so steady-state
 /// throughput approaches 1 / max(stage) rather than the sum of the stages that
 /// `video_det_demo` measures synchronously. This is the class form of that
 /// example's path minus the overlay/encode tail: a caller that only pumps bytes

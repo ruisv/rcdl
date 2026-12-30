@@ -206,6 +206,11 @@ keeps up; when it does not, results come slightly later, and 0 turns it off.
 `AsyncVideoDetectionPipeline` does this by itself. Not for an `.rknn` on the RK3576. The buffers are
 changed with `Engine::swapInput()`, which you can use in a loop of your own.
 
+`AsyncConfig::workers` and `EnginePool`'s size are 0 by default: one context per NPU core (3 on
+an RK3588, 2 on an RK3576; 3 on a chip with one core). With more contexts than cores the next one taken is
+on the core with the fewest at work. `VideoAsyncConfig::letterbox_threads` is the number of threads that
+letterbox; 0 means two on an RK3576, which has two RGA cores for it, and one elsewhere.
+
 `Engine::dup()` may be called while other threads are in `infer()`: where librknnrt needs it, one
 waits for the other.
 

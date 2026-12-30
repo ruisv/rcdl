@@ -460,7 +460,7 @@ after draining; `.finished` tells you when `False` means "closed" instead.
 
 | | |
 |---|---|
-| `engine.video_detector(codec="h264", workers=3, queue_depth=2, prepared=-1, immediate_out=False, fast_first_frame=None, **detector_kwargs)` | `.submit(bytes, timeout_ms=20)` / `.next()` / `.try_next()` / `.finish()` |
+| `engine.video_detector(codec="h264", workers=0, queue_depth=2, prepared=-1, letterbox_threads=0, immediate_out=False, fast_first_frame=None, **detector_kwargs)` | `.submit(bytes, timeout_ms=20)` / `.next()` / `.try_next()` / `.finish()` |
 | result metadata | `.frame_index .pts_us .letterbox .finished` |
 | stream | `.width .height .frames_decoded .using_external_buffers .workers .head` |
 | `.profile` | `(decode_ms, preproc_ms, infer_ms, postproc_ms, frames)`, per frame |
@@ -472,6 +472,10 @@ the NPU keeps up with, goes there directly. When the NPU does not keep up, frame
 and results come a little later than without (measured with 3 workers: 147 ms instead
 of 143, with 20% more frames than they could take). `prepared=-1`, the default, means one; `prepared=0` turns this off and saves those buffers
 (1.2 MB for each context at 640×640). An `.rknn` on the RK3576 always runs without.
+
+`workers=0` is one NPU context per core: 3 on an RK3588, 2 on an RK3576. `letterbox_threads=0` is two
+threads on an RK3576, whose two RGA cores then prepare two frames at the same time, and one elsewhere;
+frames stay in display order whatever the number, and each further thread holds one more decoded frame.
 
 A raw elementary stream carries no timestamps, so `.pts_us` is 0 on one —
 `.frame_index` is what identifies a frame there.

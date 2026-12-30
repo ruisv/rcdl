@@ -14,6 +14,7 @@
 #include "rcdl/backend/engine.h"
 #include "rcdl/core/status.h"
 #include "rcdl/media/video_frame.h"
+#include "../core/soc.h"
 
 namespace rcdl {
 
@@ -47,18 +48,18 @@ AsyncConfig prepareOne(AsyncConfig async) {
   return async;
 }
 
-int resolveLbThreads(const VideoAsyncConfig& vcfg) {
+int letterboxThreads(const VideoAsyncConfig& vcfg) {
   if (vcfg.letterbox_threads > 0) return vcfg.letterbox_threads;
-  return npuCoreCount() >= 2 ? 2 : 1;
+  return detail::soc() == detail::Soc::Rk3576 ? 2 : 1;
 }
 
 /// Size the decoder's pool against what this pipeline holds at once: the frames
-/// parked in the queue, the one the drain thread is receiving into, and the ones
-/// the letterbox threads are reading concurrently. Too few and the decoder stalls
-/// on its own buffers — which looks exactly like a slow stream, so it is worth
-/// doing here rather than leaving to the caller.
+/// parked in the queue, the one the drain thread is receiving into, and the one
+/// each letterbox thread is reading. Too few and the decoder stalls on its own
+/// buffers — which looks exactly like a slow stream, so it is worth doing here
+/// rather than leaving to the caller.
 VideoDecConfig sizePool(VideoDecConfig dec, const VideoAsyncConfig& vcfg) {
-  const int held = (vcfg.queue_depth > 0 ? vcfg.queue_depth : 1) + 1 + resolveLbThreads(vcfg);
+  const int held = (vcfg.queue_depth > 0 ? vcfg.queue_depth : 1) + 1 + letterboxThreads(vcfg);
   if (dec.extra_buffers < held) dec.extra_buffers = held;
   return dec;
 }
@@ -118,11 +119,11 @@ class Channel {
 // Impl
 // ---------------------------------------------------------------------------
 //
-// FOUR STAGES, three of them threads here and the fourth inside the detector:
+// FOUR STAGES, three of them on threads here and the fourth inside the detector:
 //
 //   caller thread  submit()  -> VideoDecoder::feed        (MPP parser + VPU)
 //   drain thread   receive() -> frames_ channel           (display order)
-//   lb thread      acquireSlot / letterboxIntoSlot / commitSlot   (RGA)
+//   lb threads     acquireSlot / letterboxIntoSlot / commitSlot   (RGA)
 //   detector       N workers: rknn_run + head decode + NMS        (NPU + CPU)
 //
 // One feeder and one drainer, which is exactly the threading VideoDecoder
@@ -132,6 +133,12 @@ class Channel {
 // inside submit() while holding a decoded frame would keep that buffer out of
 // the decoder's pool, starving the very producer it is waiting for. Waiting for
 // the NPU slot FIRST holds nothing.
+//
+// Several letterbox threads: one at a time takes a slot and the next frame (under
+// pop_mu), which gives the frame its number; they letterbox side by side; and they
+// commit by number (commit_mu), so the detector sees the frames in display order.
+// pop_mu may be held for as long as the detector has no room; what makes room
+// (workers, next(), the commits of the other threads) never takes it.
 struct AsyncVideoDetectionPipeline::Impl {
   /// What the detector cannot carry for us. The decoded buffer is recycled the
   /// moment it has been letterboxed, so the pts and index have to travel beside
@@ -142,18 +149,27 @@ struct AsyncVideoDetectionPipeline::Impl {
     std::uint64_t index = 0;
   };
 
+  /// Which part is the slower one, see letterboxLoop().
+  struct Look {
+    int frames = -kLookAt;  ///< of the present look (the first ones only fill the pipeline)
+    int slow = 0;           ///< looks in a row that found the decoder the slower part
+    double waited = 0;
+    std::chrono::steady_clock::time_point since = std::chrono::steady_clock::now();
+  };
+
   VideoDecoder dec;
   std::unique_ptr<AsyncDetectionPipeline> detect;
   Channel<VideoFrame> frames;
 
   std::thread drain_thr;
   std::vector<std::thread> lb_thrs;
-  std::mutex pop_mu;             ///< serializes frame pop + slot acquire + sequence assignment
-  std::uint64_t next_lb_seq = 0;
-  std::mutex commit_mu;          ///< serializes ordered meta + commitSlot handoff
+  std::mutex pop_mu;                ///< taking a slot and a frame; guards the next three
+  std::uint64_t taken = 0;          ///< frames taken so far: the next one's number
+  Look look;
+  std::mutex commit_mu;             ///< committing; guards `committed`. Taken before `mu`, never after
   std::condition_variable commit_cv;
-  std::uint64_t next_commit_seq = 0;
-  std::atomic<int> lb_alive{0};
+  std::uint64_t committed = 0;      ///< the number of the frame whose turn it is
+  std::atomic<int> lb_alive{0};     ///< letterbox threads that have not ended
   /// Set by finish() on the caller's thread and read by submit()/finished().
   /// Atomic because finished() is the one accessor a second thread has a
   /// reason to call — a driver that feeds on one thread and drains on another.
@@ -180,12 +196,14 @@ struct AsyncVideoDetectionPipeline::Impl {
     // With the NPU as the slower part, a decoder that runs ahead only makes the letterbox slower,
     // and with it everything, by about 1 %. letterboxLoop() says when it is the other way round.
     dec.growForSpeed(false);
-    const int n_lb = resolveLbThreads(vcfg);
-    lb_alive.store(n_lb, std::memory_order_release);
-    drain_thr = std::thread([this] { drainLoop(); });
-    lb_thrs.reserve(static_cast<std::size_t>(n_lb));
-    for (int i = 0; i < n_lb; ++i) {
-      lb_thrs.emplace_back([this, lead = (i == 0)] { letterboxLoop(lead); });
+    const int n_lb = letterboxThreads(vcfg);
+    lb_alive = n_lb;
+    try {
+      drain_thr = std::thread([this] { drainLoop(); });
+      for (int i = 0; i < n_lb; ++i) lb_thrs.emplace_back([this] { letterboxLoop(); });
+    } catch (...) {  // (a thread that cannot be made: the others end before the members do)
+      shutdown();
+      throw;
     }
   }
 
@@ -207,8 +225,15 @@ struct AsyncVideoDetectionPipeline::Impl {
       stopping = true;
     }
     frames.close();
-    commit_cv.notify_all();
+    wakeCommits();
     detect->finish();
+  }
+
+  /// After setting `stopping`: end the waits for a frame's turn. (Under their mutex, or a thread
+  /// that has just looked at the flag and is about to sleep would not hear it.)
+  void wakeCommits() {
+    std::lock_guard<std::mutex> lk(commit_mu);
+    commit_cv.notify_all();
   }
 
   /// Rethrow, on the CALLER's thread, whatever a pipeline thread failed with.
@@ -286,87 +311,72 @@ struct AsyncVideoDetectionPipeline::Impl {
   /// decoder the instant the letterbox has read it. The slot is only asked for once there is a
   /// frame: one asked for earlier could be the second input of a busy context, while another
   /// context gets free before the frame comes.
-  void letterboxLoop(bool lead) {
-    using Clock = std::chrono::steady_clock;
-    int looked = -kLookAt;  // frames of the present look (the first ones only fill the pipeline)
-    int slow = 0;  // looks in a row that found the decoder the slower part
-    double waited = 0;
-    Clock::time_point since = Clock::now();
+  void letterboxLoop() {
     try {
-      for (;;) {
-        VideoFrame frame;
-        int slot = -1;
-        std::uint64_t my_seq = 0;
-        {
-          std::lock_guard<std::mutex> pop_lk(pop_mu);
-          const double empty = lead ? detect->emptyMs() : 0.0;
-          if (!frames.wait()) break;  // decoder drained
-          if (lead) waited += detect->emptyMs() - empty;
-          const auto t1 = Clock::now();
-          slot = detect->acquireSlot();
-          if (slot < 0) break;  // finished or shutting down
-          if (!frames.pop(frame)) {
-            detect->releaseSlot(slot);
-            break;
-          }
-          my_seq = next_lb_seq++;
-          if (lead && (++looked == 0 || looked == kLookAt)) {
-            if (looked == kLookAt) {
-              slow = waited > kSlotsEmpty * msBetween(since, t1) ? std::min(slow + 1, kLooks) : 0;
-              dec.growForSpeed(slow == kLooks);
-            }
-            looked = 0;
-            waited = 0;
-            since = t1;
-          }
-        }
-        LetterboxInfo lb;
-        try {
-          lb = detect->letterboxIntoSlot(slot, frame.view());
-        } catch (...) {
-          detect->releaseSlot(slot);  // keep acquire/commit paired
-          {
-            std::lock_guard<std::mutex> clk(commit_mu);
-            ++next_commit_seq;
-          }
-          commit_cv.notify_all();
-          throw;
-        }
-        const FrameMeta fm{frame.ptsUs(), frame.index()};
-        frame.reset();  // one buffer back in the decoder's pool, now
-        {
-          std::unique_lock<std::mutex> clk(commit_mu);
-          commit_cv.wait(clk, [&] { return next_commit_seq == my_seq || stopped(); });
-          if (stopped()) {
-            detect->releaseSlot(slot);
-            ++next_commit_seq;
-            commit_cv.notify_all();
-            break;
-          }
-          {
-            // Published BEFORE the commit: a worker can finish and next() can
-            // deliver the moment the frame is queued, and a result whose metadata
-            // has not landed yet would pop the wrong entry.
-            std::lock_guard<std::mutex> lk(mu);
-            meta.push_back(fm);
-          }
-          const bool ok = detect->commitSlot(slot, lb);
-          ++next_commit_seq;
-          commit_cv.notify_all();
-          if (!ok) {
-            std::lock_guard<std::mutex> lk(mu);
-            meta.pop_back();  // finish() won the race; the frame was dropped
-            break;
-          }
-        }
+      while (letterboxOne()) {
       }
     } catch (const std::exception& e) {
       fail(e.what());
       return;
     }
-    if (lb_alive.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-      detect->finish();  // no more frames will reach the detector
+    if (--lb_alive == 0) detect->finish();  // no more frames will reach the detector
+  }
+
+  /// One frame; false: there are no more.
+  bool letterboxOne() {
+    VideoFrame frame;
+    int slot = -1;
+    std::uint64_t number = 0;
+    {
+      std::lock_guard<std::mutex> lk(pop_mu);
+      const double empty = detect->emptyMs();
+      if (!frames.wait()) return false;  // decoder drained
+      look.waited += detect->emptyMs() - empty;
+      const auto now = std::chrono::steady_clock::now();
+      slot = detect->acquireSlot();
+      if (slot < 0) return false;  // finished or shutting down
+      frames.pop(frame);
+      number = taken++;
+      if (++look.frames == 0 || look.frames == kLookAt) {
+        if (look.frames == kLookAt) {
+          look.slow = look.waited > kSlotsEmpty * msBetween(look.since, now) ? std::min(look.slow + 1, kLooks) : 0;
+          dec.growForSpeed(look.slow == kLooks);
+        }
+        look.frames = 0;
+        look.waited = 0;
+        look.since = now;
+      }
     }
+    LetterboxInfo lb;
+    try {
+      lb = detect->letterboxIntoSlot(slot, frame.view());
+    } catch (...) {
+      detect->releaseSlot(slot);  // keep acquire/commit paired
+      throw;  // (the frame's turn never ends: fail() wakes the threads that wait for theirs)
+    }
+    const FrameMeta fm{frame.ptsUs(), frame.index()};
+    frame.reset();  // one buffer back in the decoder's pool, now
+    std::unique_lock<std::mutex> turn(commit_mu);
+    commit_cv.wait(turn, [&] { return committed == number || stopped(); });
+    if (committed != number) {  // shutting down with frames before this one undone
+      detect->releaseSlot(slot);
+      return false;
+    }
+    {
+      // Published BEFORE the commit: a worker can finish and next() can
+      // deliver the moment the frame is queued, and a result whose metadata
+      // has not landed yet would pop the wrong entry.
+      std::lock_guard<std::mutex> lk(mu);
+      meta.push_back(fm);
+    }
+    const bool ok = detect->commitSlot(slot, lb);
+    if (!ok) {
+      std::lock_guard<std::mutex> lk(mu);
+      meta.pop_back();  // finish() won the race; the frame was dropped
+    }
+    ++committed;
+    commit_cv.notify_all();
+    return ok;
   }
 
   /// Pair a delivered result with the metadata queued for it.
@@ -400,7 +410,7 @@ struct AsyncVideoDetectionPipeline::Impl {
       input_done = true;
     }
     frames.close();
-    commit_cv.notify_all();
+    wakeCommits();
     // The letterbox threads may be parked inside acquireSlot() on the detector's
     // own back-pressure, which closing our channel cannot reach.
     detect->finish();
