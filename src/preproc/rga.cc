@@ -462,6 +462,7 @@ bool clipRect(const ImageView& dst, int x, int y, int w, int h, im_rect* out) no
 // RGA3's own scaling limit. im2d's documented range is [1/16, 16], but the
 // outer half belongs to RGA2; RGA3 does [1/8, 8].
 constexpr double kRga3MaxScale = 8.0;
+constexpr double kRga2MaxScale = 16.0;
 
 // --- what RGA2 can reach ------------------------------------------------------
 //
@@ -552,6 +553,14 @@ bool coreFor(const ImageView& src, const ImageView& dst, int* core, std::string*
            " (its MMU is 32-bit; allocate from the system-dma32 heap, see docs/RGA.md)";
   }
   return false;
+}
+
+/// Refuses w x h -> dst where no RGA core scales as far (imcheck does not look): the driver would refuse the
+/// job, with an error in the kernel's log each time. For the callers whose job has just this ratio.
+void requireScale(int w, int h, const ImageView& dst) {
+  const double sx = static_cast<double>(dst.width) / w, sy = static_cast<double>(dst.height) / h;
+  if (std::min(sx, sy) < 1.0 / kRga2MaxScale || std::max(sx, sy) > kRga2MaxScale)
+    throw Error(-1, "RCDL: RGA: scale " + std::to_string(sx) + " x " + std::to_string(sy) + " is outside [1/16, 16]");
 }
 
 int requireCore(const ImageView& src, const ImageView& dst) {
@@ -1117,6 +1126,7 @@ LetterboxInfo rgaLetterbox(const ImageView& dst, const ImageView& src, std::uint
 LetterboxInfo rgaResize(const ImageView& dst, const ImageView& src, YuvColorSpace yuv) {
   requireRga();
   RCDL_REQUIRE(src.valid() && dst.valid(), "rgaResize: src or dst view is not usable");
+  requireScale(src.width, src.height, dst);
 
   HostStage stage(dst, /*keep=*/false);
   const HostSource in(src);
@@ -1172,6 +1182,7 @@ void rgaCropResize(const ImageView& dst, const ImageView& src, int x, int y, int
   RCDL_REQUIRE(!isPlanarYuv(src.format) || (x % 2 == 0 && y % 2 == 0 && w % 2 == 0 && h % 2 == 0),
                "rgaCropResize: a 4:2:0 source needs an even crop origin and extent — a 2x2 "
                "chroma sample cannot be split");
+  requireScale(w, h, dst);
 
   HostStage stage(dst, /*keep=*/false);
   const HostSource in(src, x, y, w, h);

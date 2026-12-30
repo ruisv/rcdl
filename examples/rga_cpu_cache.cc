@@ -50,6 +50,7 @@
 namespace {
 bool g_fail_grey = false;
 long g_failed = 0;
+long g_too_far = 0;  // jobs that scale by more than 16, which every core refuses
 int g_sync_fd = -1;  // count the synchronisations of this buffer
 long g_syncs = 0;
 }  // namespace
@@ -77,7 +78,18 @@ IM_API IM_STATUS improcess(rga_buffer_t src, rga_buffer_t dst, rga_buffer_t pat,
     return IM_STATUS_FAILED;
   }
   if (real == nullptr) return IM_STATUS_NOT_SUPPORTED;
+  const auto far = [](int a, int b) { return a > 0 && b > 0 && (a > 16 * b || b > 16 * a); };
+  if (far(srect.width, drect.width) || far(srect.height, drect.height)) ++g_too_far;
   return real(src, dst, pat, srect, drect, prect, acquire_fence_fd, release_fence_fd, opt, usage);
+}
+
+// The border of an RK3576 is a colour fill, and a blit only where that fails.
+extern "C" IM_STATUS imfill_t(rga_buffer_t dst, im_rect rect, int color, int sync) {
+  using Fn = IM_STATUS (*)(rga_buffer_t, im_rect, int, int);
+  static const Fn real = reinterpret_cast<Fn>(::dlsym(RTLD_NEXT, "imfill_t"));
+  if (g_fail_grey && rect.width == dst.width && rect.height == dst.height) return IM_STATUS_FAILED;
+  if (real == nullptr) return IM_STATUS_NOT_SUPPORTED;
+  return real(dst, rect, color, sync);
 }
 
 namespace {
@@ -718,6 +730,7 @@ int main(int argc, char** argv) {
     return 1;
   }
   std::printf("the border's blit was made to fail %ld times\n", g_failed);
-  if (g_failed == 0) return 1;
+  std::printf("jobs that no RGA core scales as far as: %ld\n", g_too_far);
+  if (g_failed == 0 || g_too_far != 0) return 1;
   return wrong ? 1 : 0;
 }
