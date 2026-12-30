@@ -32,8 +32,7 @@ struct AsyncConfig {
   /// context a second input buffer, and lets a picture wait in it instead of with the caller.
   /// No picture waits there while a context is free, so a live source loses no time as long as the
   /// NPU keeps up; when it does not, results come slightly later than with 0.
-  /// (Without effect for a model whose image is not read by the NPU itself, and for an .rknn on the
-  /// RK3576.)
+  /// (Without effect for a model whose image is not read by the NPU itself.)
   /// -1: none here, one in AsyncVideoDetectionPipeline.
   int prepared = -1;
 };
