@@ -100,6 +100,7 @@ class Model:
                                           speculative, npu_core, npu_attention, overlap, front, front_layers,
                                           address_space_split, sequences, load_head)
         self._front = bool(front)
+        self._npu_core = npu_core
         tok = self.manifest.get("tokenizer", {})
         self._tok = None
         self._tok_file = os.path.join(path, tok.get("file", "tokenizer.json"))
@@ -132,7 +133,8 @@ class Model:
             with self._lock:
                 if self._vision is None and "vision" in self.manifest:
                     from .vision import open_vision
-                    self._vision = open_vision(self.path, self.manifest["vision"])
+                    vcore = None if self._npu_core < 0 else self._npu_core
+                    self._vision = open_vision(self.path, self.manifest["vision"], core=vcore)
         return self._vision
 
     # ── tokens ────────────────────────────────────────────────────────────────────────

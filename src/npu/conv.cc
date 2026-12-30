@@ -215,7 +215,7 @@ struct Conv2d::Impl {
            std::any_of(d.prelu.begin(), d.prelu.end(), [](float a) { return !(a >= 0.f && a < 1.f); });
   }
   detail::ConstSlice slopes;  // PReLU slopes, one per output channel (fp16; int8: int16 multipliers)
-  std::unique_ptr<Buffer> lut_bn;  // RK3576: BN/LUT parameter record read by the DPU_RDMA (0x5030)
+  detail::ConstSlice lut_bn;  // RK3576: BN/LUT parameter record read by the DPU_RDMA (0x5030)
 
   bool perChannel() const { return !d.weight_scales.empty(); }
   int lut_id = -1;
@@ -805,10 +805,13 @@ struct Conv2d::Impl {
   /// the weights are the larger (the last stages of a network), and when
   /// there are too few rows for three bands.
   bool kernelSplit() const {
-    if (d.depthwise || pix || d.out_c < 3 * int(wa())) return false;
+    if (d.depthwise || pix || d.out_c < int(parts) * int(wa())) return false;
     const size_t w_bytes = size_t(d.kernel_w) * d.kernel_h * in_c_aligned * d.out_c;
     const size_t in_bytes = size_t(in_c_aligned) * d.in_h * d.in_w;
-    return w_bytes > in_bytes || d.outH() < 3;
+    // On RK3576, duplicating a huge fp16 input across 2 cores for only 2 kernel groups (32 ch)
+    // is input-bandwidth-bound and slower than 1 core (measured: 1x1024 1024->32 fp16: 0.86x).
+    if (rk3576 && d.fp16 && d.out_c < 3 * int(wa()) && in_bytes > 4 * w_bytes) return false;
+    return w_bytes > in_bytes || d.outH() < int(parts);
   }
 
   /// A transposed convolution (kernel == stride, no padding): input row i
@@ -820,7 +823,7 @@ struct Conv2d::Impl {
   /// and 10 input rows, each one PAD_CON0 = 0x11).
   void deconvTasks() {
     const unsigned s = unsigned(d.deconvH()), H = d.in_h, W = d.in_w;  // (s: the rows each input row makes)
-    if (rowEntries64(W) > 2048) fail("deconvolution: a row too wide for the convolution buffer");
+    if (rowEntries64(W) > (rk3576 ? 5120u : 2048u)) fail("deconvolution: a row too wide for the convolution buffer");
     const unsigned eps = entriesPerSlice();
     const unsigned in_banks_needed = inputBanks();
     const unsigned w_banks_needed = weightBanks(kernels);
@@ -1404,8 +1407,8 @@ struct Conv2d::Impl {
       // the positive and negative branch shift offsets (one byte each), 12
       // neutralising the +12 fixed-point bits the PReLU stage adds.
       const size_t ptab_bytes = 0x480;
-      lut_bn = std::make_unique<Buffer>(dev, ptab_bytes, Buffer::kCacheable, core_mask);
-      uint8_t* tb = reinterpret_cast<uint8_t*>(lut_bn->data());
+      lut_bn = detail::constAlloc(dev, ptab_bytes, core_mask);
+      uint8_t* tb = lut_bn->as<uint8_t>();
       std::memset(tb, 0, ptab_bytes);
       tb[0] = 0x0c;
       tb[1] = 0x0c;
@@ -3054,7 +3057,7 @@ struct Conv2d::Impl {
           // With a fused pool the DPU writes nothing, but its address must
           // still be a valid one: the pool's output, patched with it.
           role = kOutput;
-        } else if (d.add && (reg == REG_DPU_RDMA_RDMA_SRC_BASE_ADDR || reg == REG_DPU_RDMA_RDMA_EW_BASE_ADDR)) {
+        } else if (d.add && ((!rk3576 && reg == REG_DPU_RDMA_RDMA_SRC_BASE_ADDR) || reg == REG_DPU_RDMA_RDMA_EW_BASE_ADDR)) {
           role = kAddend;
         } else {
           continue;
@@ -3385,7 +3388,7 @@ Conv2d::Conv2d(const Device& dev, const Conv2dDesc& desc, const uint8_t* weights
   p.computeRequant();
   p.writeBiases();
   if (p.rk3576 && p.lutFn() != 0) {
-    p.lut_bn = std::make_unique<Buffer>(p.dev, 256, Buffer::kCacheable, p.core_mask);
+    p.lut_bn = detail::constAlloc(p.dev, 256, p.core_mask);
     uint8_t* b = p.lut_bn->as<uint8_t>();
     std::memset(b, 0, 256);
     uint32_t* w = reinterpret_cast<uint32_t*>(b);
