@@ -211,6 +211,9 @@ write to the destination then comes from one engine, in order. It costs one
 extra RGA op — letterboxing 1080p into a 640x640 canvas went from 2.39 ms/frame
 to 2.8-2.9 ms across four runs, so about **+0.4 ms/frame** — and buys a pipeline
 whose output does not depend on timing.
+On an RK3576, whose RGA2 cores reach every page, an RGB or BGR canvas is filled
+with the colour fill instead, still before the image blit and on the same
+engine: the same bytes without a source to read.
 The CPU band fill remains as the fallback for a destination RGA will not take as
 a blit target, which is not the NPU-input path.
 

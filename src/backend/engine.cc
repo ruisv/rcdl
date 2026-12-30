@@ -425,9 +425,6 @@ int Engine::inputFd(int i) const {
 bool Engine::swapInput(int i) {
   checkInput(i);
   if (!open_) {
-    // Not on this chip: librknnrt's outputs lost cache lines there, with and without this (cured in
-    // RknnSession), and changing buffers between its runs has not been measured again since.
-    if (detail::soc() == detail::Soc::Rk3576) return false;
     return rk_->swapInput(i, inputs_[size_t(i)]);
   }
   if (!open_->u8_stage[size_t(i)].empty() || !open_->model->swapInput(i)) return false;

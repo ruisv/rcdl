@@ -31,11 +31,13 @@ namespace rcdl {
 /// THREADING: any thread may lease() and give back; what it leased is its own until then.
 class EnginePool {
  public:
-  /// Load `path` once and duplicate it to `size` contexts. With `pin_cores`,
+  /// Load `path` once and duplicate it to `size` contexts; 0: three, except for
+  /// an `.rnpu` on an RK3576, which gets one per NPU core, two. With `pin_cores`,
   /// context i is pinned to NPU core i (wrapping around when size exceeds the
-  /// chip's core count, npuCoreCount()); without it every context runs on
+  /// chip's core count, npuCoreCount(); a lease then takes a free context on
+  /// the core with the fewest leased ones); without it every context runs on
   /// `base.core` (NpuCore::Auto by default: the driver schedules them).
-  EnginePool(const std::string& path, int size = 3, bool pin_cores = true,
+  EnginePool(const std::string& path, int size = 0, bool pin_cores = true,
              EngineOptions base = EngineOptions());
 
   /// Duplicate an existing Engine into `size` NEW contexts. `primary` itself is
@@ -44,7 +46,7 @@ class EnginePool {
   /// leaves `size + 1` live RKNN contexts in total. Budget NPU I/O memory
   /// accordingly. Without `pin_cores` the contexts run on `primary`'s core.
   /// `primary` must outlive the pool.
-  EnginePool(Engine& primary, int size = 3, bool pin_cores = true);
+  EnginePool(Engine& primary, int size = 0, bool pin_cores = true);
 
   EnginePool(const EnginePool&) = delete;
   EnginePool& operator=(const EnginePool&) = delete;
@@ -92,6 +94,7 @@ class EnginePool {
   friend class Lease;
   void give_back(int index) noexcept;
   void build(int size, bool pin_cores);
+  int take();  ///< a free context, now taken; -1: none (mu_ held)
 
   /// Every context the pool hands out, owned. When the pool loaded the model
   /// itself, index 0 IS that Engine (a core mask can only be chosen at
@@ -101,6 +104,7 @@ class EnginePool {
   /// Engine stays free for its own single thread of use.
   std::vector<std::unique_ptr<Engine>> engines_;
   std::vector<char> free_;
+  int cores_ = 1;  ///< context i is on core i % cores_
   mutable std::mutex mu_;
   std::condition_variable cv_;
   int in_use_ = 0;

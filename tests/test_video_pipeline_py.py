@@ -172,8 +172,10 @@ def same_detection(a, b, eps=1e-3):
 
 
 @pytest.mark.parametrize("models", ["yolov8n_rk3588.rknn", "yolov8n_rk3588.rnpu"])
-@pytest.mark.parametrize("prepared, workers", [(-1, 3), (0, 3), (2, 3), (1, 1)])
-def test_async_video_matches_the_synchronous_path_frame_by_frame(rcdl, stream, models, prepared, workers):
+@pytest.mark.parametrize("prepared, workers, letterbox_threads",
+                         [(-1, 3, 1), (0, 3, 1), (2, 3, 1), (1, 1, 1), (-1, 0, 0), (-1, 3, 2), (2, 3, 4), (0, 1, 2)])
+def test_async_video_matches_the_synchronous_path_frame_by_frame(rcdl, stream, models, prepared, workers,
+                                                                letterbox_threads):
     """Every frame, every box: the overlapped pipeline must decode to the same thing.
 
     Three stages run concurrently on different frames and three NPU contexts
@@ -191,7 +193,8 @@ def test_async_video_matches_the_synchronous_path_frame_by_frame(rcdl, stream, m
     expected = sync_reference(rcdl, engine, data)
     assert len(expected) >= FRAMES - 2, f"the reference only decoded {len(expected)} frames"
 
-    pipe = engine.video_detector(codec="h264", prepared=prepared, workers=workers)
+    pipe = engine.video_detector(codec="h264", prepared=prepared, workers=workers,
+                                 letterbox_threads=letterbox_threads)
     got = async_run(pipe, data, max_frames=len(expected))
 
     assert len(got) == len(expected), (
@@ -205,11 +208,6 @@ def test_async_video_matches_the_synchronous_path_frame_by_frame(rcdl, stream, m
         for j, (da, de) in enumerate(zip(a, e)):
             assert same_detection(da, de), (
                 f"frame {i} detection {j}: async {da} vs sync {de}")
-
-
-def one_input_only(rcdl, engine):
-    """An .rknn on the RK3576 has one input buffer (Engine::swapInput). By chip and runtime, not by the file's name."""
-    return rcdl.npu_core_count() == 2 and engine.sdk_version() != "rcdl open npu"
 
 
 @pytest.mark.parametrize("models", ["yolov8n_rk3588.rknn", "yolov8n_rk3588.rnpu"])
@@ -230,12 +228,6 @@ def test_a_second_input_buffer_is_read_and_the_first_one_kept(rcdl, models):
     assert any((p != q).any() for p, q in zip(*want))
     e.set_input(0, a)
     fds = [e.input_fd(0)]
-    if one_input_only(rcdl, e):  # refused, and nothing has changed: the picture, the buffer, the next ones
-        for turn in (0, 1, 0, 1):
-            assert e.swap_input(0) is False and e.input_fd(0) == fds[0]
-            assert all((p == q).all() for p, q in zip(outputs(e), want[turn])), turn
-            e.set_input(0, (b, a)[turn])
-        return
     assert e.swap_input(0)
     fds.append(e.input_fd(0))
     e.set_input(0, b)
@@ -262,13 +254,6 @@ def test_the_next_picture_written_during_a_run(rcdl, models):
         ref.run()
         want.append(outputs(ref))
     fd = [engine.input_fd(0)]
-    if one_input_only(rcdl, engine):  # the pattern stops at the first swap; one picture after the other works
-        assert engine.swap_input(0) is False and engine.input_fd(0) == fd[0]
-        for n in range(60):
-            engine._e.set_input(0, pictures[n % 3])
-            engine.run()
-            assert outputs(engine) == want[n % 3], n
-        return
     assert engine.swap_input(0)
     fd.append(engine.input_fd(0))
     maps = [mmap.mmap(f, size) for f in fd]  # (the CPU in the place of other hardware)
@@ -468,7 +453,7 @@ def test_profile_reports_every_stage(rcdl, stream):
     for name, v in (("decode", decode_ms), ("preproc", preproc_ms), ("infer", infer_ms),
                     ("postproc", postproc_ms)):
         assert v < 1000.0, f"{name} reported {v:.1f} ms/frame"
-    assert pipe.workers == 3
+    assert pipe.workers == (rcdl.npu_core_count() if rcdl.npu_core_count() > 1 and engine.path.endswith(".rnpu") else 3)
     assert pipe.head == "yolo-ltrb"
 
 
@@ -515,7 +500,6 @@ shim.arm.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_int, ctypes.c_int]
 ALL = 1 << 30
 data, engine = open(sys.argv[1], "rb").read(), rcdl.Engine(sys.argv[2])
 def key(dets): return [(d.class_id, d.score, d.x1, d.y1, d.x2, d.y2) for d in dets]
-def one_input_only(rcdl, engine): return rcdl.npu_core_count() == 2 and engine.sdk_version() != "rcdl open npu"
 def feed(p):
     assert p.submit(data, 5000)
     p.finish()
@@ -552,20 +536,14 @@ shim.arm(1, size, 0, ALL)
 for _ in range(2):
     fd = engine.input_fd(0)
     assert engine.swap_input(0) is False and engine.input_fd(0) == fd
-if one_input_only(rcdl, engine):   # no second one is asked for, so none can be missing: the pipeline runs with one
-    assert shim.seen() == 0
-    assert all((a == b).all() for a, b in zip(before, engine.infer(img)))
-    shim.arm(1, size, ALL, ALL)   # (its workers have inputs of their own to make)
-    want = results(engine.video_detector(codec="h264"))
-    assert results(engine.video_detector(codec="h264")) == want and len(want) == 16
-    print("fine"); sys.exit()
 assert shim.seen() >= 2, "the call that should have failed was not made"
 assert all((a == b).all() for a, b in zip(before, engine.infer(img)))
 shim.arm(1, size, ALL, ALL)
-want = results(engine.video_detector(codec="h264"))   # the last three of these are the second inputs
+p = engine.video_detector(codec="h264")
+second, want = p.workers, results(p)   # the last ones made, one a context, are the second inputs
 n = shim.seen()
-assert len(want) == 16 and n >= 3
-shim.arm(1, size, n - 3, ALL)
+assert len(want) == 16 and n >= second
+shim.arm(1, size, n - second, ALL)
 p = engine.video_detector(codec="h264")
 assert shim.seen() == n
 assert results(p) == want
@@ -638,12 +616,12 @@ print("fine")
 
 
 @BOTH
-@pytest.mark.parametrize("workers", [1, 3])
-def test_an_error_of_the_letterbox_is_raised_and_the_engine_still_works(rcdl, stream, models, workers, tmp_path):
+@pytest.mark.parametrize("workers, threads", [(1, 1), (3, 1), (1, 2), (3, 2), (3, 4)])
+def test_an_error_of_the_letterbox_is_raised_and_the_engine_still_works(rcdl, stream, models, workers, threads, tmp_path):
     need(rcdl, "AsyncVideoDetectionPipeline")
     with_failures(tmp_path, stream, models, f"""
 want = results(engine.video_detector(codec="h264", prepared=0))
-kw = dict(codec="h264", workers={workers}, prepared=1, backend="rga")
+kw = dict(codec="h264", workers={workers}, prepared=1, backend="rga", letterbox_threads={threads})
 shim.arm(3, 0, ALL, ALL)
 assert results(engine.video_detector(**kw)) == want
 jobs = shim.seen()
@@ -665,12 +643,14 @@ print("fine")
 
 
 @BOTH
-def test_it_can_be_destroyed_with_pictures_prepared(rcdl, stream, models, tmp_path):
+@pytest.mark.parametrize("threads", [1, 3])
+def test_it_can_be_destroyed_with_pictures_prepared(rcdl, stream, models, threads, tmp_path):
     need(rcdl, "AsyncVideoDetectionPipeline")
-    with_failures(tmp_path, stream, models, """
+    with_failures(tmp_path, stream, models, f"""
 want = results(engine.video_detector(codec="h264", prepared=0))
 for i in range(24):
-    p = engine.video_detector(codec="h264", workers=(1, 3)[i % 2], prepared=2, reorder_depth=64)
+    p = engine.video_detector(codec="h264", workers=(1, 3)[i % 2], prepared=2, reorder_depth=64,
+                              letterbox_threads={threads})
     assert p.submit(data * 3, 5000)
     time.sleep(0.02 + 0.006 * i)
     del p

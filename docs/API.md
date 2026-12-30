@@ -36,7 +36,7 @@ nothing inside the runtime. Outputs come back dequantized.
 | `.infer(inputs)` / `.run()` / `.output(i)` | run; `set_input` + `run` + `output` for the explicit form |
 | `.input_shape(i)` `.output_shape(i)` `.input_dtype(i)` `.output_quant(i)` | introspection |
 | `.input_fd(i)` `.output_fd(i)` | the dma-buf fds, for hardware hand-off. Not for the CPU: the NPU driver's buffers accept `DMA_BUF_IOCTL_SYNC` and do nothing; use `.set_input()` and `.output()` |
-| `.swap_input(i)` | change input `i`'s buffer for a second one, and back the next time, so that hardware can write the next picture while `.run()` reads the other ([how](#two-input-buffers)); `False` if the model does not read this input in place, there is no memory for it, or it is an `.rknn` on the RK3576. Not during `.run()` |
+| `.swap_input(i)` | change input `i`'s buffer for a second one, and back the next time, so that hardware can write the next picture while `.run()` reads the other ([how](#two-input-buffers)); `False` if the model does not read this input in place, or there is no memory for it. Not during `.run()` |
 | `.last_run_micros()` `.perf_detail()` `.sdk_version()` `.driver_version()` | diagnostics |
 
 <a id="two-input-buffers"></a>**Writing the next picture during a run.** `.set_input(i)` and
@@ -460,7 +460,7 @@ after draining; `.finished` tells you when `False` means "closed" instead.
 
 | | |
 |---|---|
-| `engine.video_detector(codec="h264", workers=3, queue_depth=2, prepared=-1, immediate_out=False, fast_first_frame=None, **detector_kwargs)` | `.submit(bytes, timeout_ms=20)` / `.next()` / `.try_next()` / `.finish()` |
+| `engine.video_detector(codec="h264", workers=0, queue_depth=2, prepared=-1, letterbox_threads=0, immediate_out=False, fast_first_frame=None, **detector_kwargs)` | `.submit(bytes, timeout_ms=20)` / `.next()` / `.try_next()` / `.finish()` |
 | result metadata | `.frame_index .pts_us .letterbox .finished` |
 | stream | `.width .height .frames_decoded .using_external_buffers .workers .head` |
 | `.profile` | `(decode_ms, preproc_ms, infer_ms, postproc_ms, frames)`, per frame |
@@ -471,7 +471,13 @@ without waiting for it. A frame that finds a free context, as from a live camera
 the NPU keeps up with, goes there directly. When the NPU does not keep up, frames queue
 and results come a little later than without (measured with 3 workers: 147 ms instead
 of 143, with 20% more frames than they could take). `prepared=-1`, the default, means one; `prepared=0` turns this off and saves those buffers
-(1.2 MB for each context at 640×640). An `.rknn` on the RK3576 always runs without.
+(1.2 MB for each context at 640×640).
+
+`workers=0` is three NPU contexts, or two for an `.rnpu` model on an RK3576, which has two cores. `letterbox_threads=0` is two
+threads on an RK3576, and on an RK3588 for an `.rnpu` model, and one elsewhere: two RGA cores then prepare
+two frames at the same time. On an RK3588 that takes YOLOv8n int8 on 4K H.265 from 149 to 195 fps, with a third
+more CPU time for each frame; at 1080p there is no difference. `letterbox_threads=1` keeps the CPU time down.
+Frames stay in display order whatever the number, and each further thread holds one more decoded frame.
 
 A raw elementary stream carries no timestamps, so `.pts_us` is 0 on one —
 `.frame_index` is what identifies a frame there.

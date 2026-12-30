@@ -23,6 +23,7 @@
 #include "../core/rga_gate.h"
 #include "../core/soc.h"
 #include "cpu_view.h"
+#include "heap_probe.h"
 
 #if RCDL_HAVE_RGA
 // im2d's public headers define imcheck()/wrapbuffer_*()/imStrError() as
@@ -461,6 +462,7 @@ bool clipRect(const ImageView& dst, int x, int y, int w, int h, im_rect* out) no
 // RGA3's own scaling limit. im2d's documented range is [1/16, 16], but the
 // outer half belongs to RGA2; RGA3 does [1/8, 8].
 constexpr double kRga3MaxScale = 8.0;
+constexpr double kRga2MaxScale = 16.0;
 
 // --- what RGA2 can reach ------------------------------------------------------
 //
@@ -477,24 +479,19 @@ constexpr double kRga3MaxScale = 8.0;
 // band fed to the model. Colour fill is also RGA2's own feature, so the probe
 // answers "can RGA2 fill this heap" and "can RGA2 reach this heap" at once.
 bool fillProbe(DmaBuf::Heap heap) noexcept {
-  static std::mutex mu;
-  static std::map<int, bool> cache;
-  std::lock_guard<std::mutex> lock(mu);
-  const auto it = cache.find(static_cast<int>(heap));
-  if (it != cache.end()) return it->second;
-  bool ok = false;
-  try {
-    constexpr int kW = 64, kH = 64;
-    DmaBuf scratch = DmaBuf::alloc(static_cast<std::size_t>(kW) * kH * 4, heap);
-    rga_buffer_t d = wrapbuffer_fd_t(scratch.fd(), kW, kH, kW, kH, RK_FORMAT_RGBA_8888);
-    const im_rect r{0, 0, kW, kH};
-    pinCore(kMaskRga2);
-    ok = imOk(submit([&] { return imfill_t(d, r, 0, /*sync=*/1); }));
-  } catch (...) {
-    ok = false;  // no such heap, or no access to it
-  }
-  cache.emplace(static_cast<int>(heap), ok);
-  return ok;
+  static detail::HeapProbe probe;
+  return probe(heap, [heap] {
+    try {
+      constexpr int kW = 64, kH = 64;
+      DmaBuf scratch = DmaBuf::alloc(static_cast<std::size_t>(kW) * kH * 4, heap);
+      rga_buffer_t d = wrapbuffer_fd_t(scratch.fd(), kW, kH, kW, kH, RK_FORMAT_RGBA_8888);
+      const im_rect r{0, 0, kW, kH};
+      pinCore(kMaskRga2);
+      return imOk(submit([&] { return imfill_t(d, r, 0, /*sync=*/1); }));
+    } catch (...) {
+      return false;  // no such heap, or no access to it
+    }
+  });
 }
 
 // Can RGA2 address this buffer? Known-low pages, or a board where the ordinary
@@ -504,8 +501,8 @@ bool fillProbe(DmaBuf::Heap heap) noexcept {
 // spares the process the failed job and the page of kernel log the probe
 // would cost. On an RK3576 the RGA2 cores have an IOMMU and reach every page.
 bool rga2Reaches(const ImageView& v) noexcept {
-  if (v.below4g) return fillProbe(DmaBuf::Heap::SystemDma32);
   if (detail::soc() == detail::Soc::Rk3576) return fillProbe(DmaBuf::Heap::System);
+  if (v.below4g) return fillProbe(DmaBuf::Heap::SystemDma32);
   static const bool small_board = []() noexcept {
     struct sysinfo si {};
     if (::sysinfo(&si) != 0) return false;
@@ -556,6 +553,14 @@ bool coreFor(const ImageView& src, const ImageView& dst, int* core, std::string*
            " (its MMU is 32-bit; allocate from the system-dma32 heap, see docs/RGA.md)";
   }
   return false;
+}
+
+/// Refuses w x h -> dst where no RGA core scales as far (imcheck does not look): the driver would refuse the
+/// job, with an error in the kernel's log each time. For the callers whose job has just this ratio.
+void requireScale(int w, int h, const ImageView& dst) {
+  const double sx = static_cast<double>(dst.width) / w, sy = static_cast<double>(dst.height) / h;
+  if (std::min(sx, sy) < 1.0 / kRga2MaxScale || std::max(sx, sy) > kRga2MaxScale)
+    throw Error(-1, "RCDL: RGA: scale " + std::to_string(sx) + " x " + std::to_string(sy) + " is outside [1/16, 16]");
 }
 
 int requireCore(const ImageView& src, const ImageView& dst) {
@@ -1073,7 +1078,13 @@ LetterboxInfo rgaLetterbox(const ImageView& dst, const ImageView& src, std::uint
   //    bandwidth and buys an ordering that is simply not racy: same engine,
   //    same queue, in order. See the comment on greySource() for what the CPU
   //    fill measured before this replaced it.
-  const bool hw_border = has_border && tryGreyBlit(out, im_rect{0, 0, dst.width, dst.height}, pad);
+  const im_rect whole{0, 0, dst.width, dst.height};
+  // On an RK3576 the RGA2 cores reach every buffer, so the colour fill does it there without a source
+  // to read. RGB and BGR only: the fill's alpha is not the `pad` the other ways write, and its NV12 can
+  // be one level off.
+  const bool fill = detail::soc() == detail::Soc::Rk3576 &&
+                    (dst.format == PixelFormat::RGB888 || dst.format == PixelFormat::BGR888);
+  const bool hw_border = has_border && ((fill && tryHwFill(d, whole, greyAbgr(pad), out)) || tryGreyBlit(out, whole, pad));
 
   // 2. Crop, scale and colour-convert into the centred rectangle in one pass,
   //    on top of the grey the step above laid down.
@@ -1115,6 +1126,7 @@ LetterboxInfo rgaLetterbox(const ImageView& dst, const ImageView& src, std::uint
 LetterboxInfo rgaResize(const ImageView& dst, const ImageView& src, YuvColorSpace yuv) {
   requireRga();
   RCDL_REQUIRE(src.valid() && dst.valid(), "rgaResize: src or dst view is not usable");
+  requireScale(src.width, src.height, dst);
 
   HostStage stage(dst, /*keep=*/false);
   const HostSource in(src);
@@ -1170,6 +1182,7 @@ void rgaCropResize(const ImageView& dst, const ImageView& src, int x, int y, int
   RCDL_REQUIRE(!isPlanarYuv(src.format) || (x % 2 == 0 && y % 2 == 0 && w % 2 == 0 && h % 2 == 0),
                "rgaCropResize: a 4:2:0 source needs an even crop origin and extent — a 2x2 "
                "chroma sample cannot be split");
+  requireScale(w, h, dst);
 
   HostStage stage(dst, /*keep=*/false);
   const HostSource in(src, x, y, w, h);

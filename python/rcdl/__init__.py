@@ -731,11 +731,14 @@ class Engine:
                 use(d)
 
         Keyword arguments are :meth:`detector`'s, plus ``workers`` /
-        ``pin_cores`` / ``reorder_depth`` (NPU contexts), ``prepared`` (frames
+        ``pin_cores`` / ``reorder_depth`` (NPU contexts; ``workers=0``, the
+        default, is three, or two for an ``.rnpu`` on an RK3576), ``prepared`` (frames
         letterboxed ahead while every context is busy: 1 unless you say
         otherwise, 0 to save the second input buffer of every context),
-        ``queue_depth`` (decoded frames buffered between the VPU and RGA) and the decoder's
-        ``external_buffers`` / ``extra_buffers``.
+        ``letterbox_threads`` (0: two on an RK3576, and on an RK3588 for an
+        ``.rnpu``, one elsewhere; two are faster with 4K pictures and take more
+        CPU time), ``queue_depth`` (decoded frames buffered between the VPU and RGA) and the
+        decoder's ``external_buffers`` / ``extra_buffers``.
         """
         return AsyncVideoDetectionPipeline(self._e, codec=codec, **kwargs)
 

@@ -203,8 +203,13 @@ before you take a frame.
 frame be letterboxed while all of them are busy, so the NPU does not wait for the
 letterbox. A free context is always preferred, so this adds no latency while the NPU
 keeps up; when it does not, results come slightly later, and 0 turns it off.
-`AsyncVideoDetectionPipeline` does this by itself. Not for an `.rknn` on the RK3576. The buffers are
+`AsyncVideoDetectionPipeline` does this by itself. The buffers are
 changed with `Engine::swapInput()`, which you can use in a loop of your own.
+
+`AsyncConfig::workers` and `EnginePool`'s size are 0 by default: three contexts, or two for an `.rnpu`
+model on an RK3576, which has two cores (an `.rknn` is faster with three there as well). With more contexts than cores the next one taken is
+on the core with the fewest at work. `VideoAsyncConfig::letterbox_threads` is the number of threads that
+letterbox; 0 means two on an RK3576, and on an RK3588 for an `.rnpu` model, and one elsewhere.
 
 `Engine::dup()` may be called while other threads are in `infer()`: where librknnrt needs it, one
 waits for the other.

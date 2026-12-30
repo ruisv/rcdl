@@ -1513,7 +1513,7 @@ python -m rcdl.llm.vision attach paddleocr-vl-1.8-w8 out/pocr_vision_1024.rnpu
   the projector's, from 4,608) run in slices of their inputs, each adding the one before, which
   takes the encoder from 3.2 s to 2.0 s an image. The partial sums are rounded to float16 between
   slices: the replies stay as accurate (see the table below), but a few more of them differ from
-  float32's. Without the option the encoder is the slower one, bit for bit as before.
+  float32's. 2048 is the default; with `--ksplit-linear 0` the encoder is the slower one.
   [NPU_COMPILER.md](NPU_COMPILER.md#fp16-options) explains it.
 - **A larger budget:** export and attach `--patches 2048` as well (401,408 pixels). An image runs
   on the smallest encoder that takes it, and `attach --max-pixels` sets the budget. Each encoder is
@@ -1540,7 +1540,7 @@ On 145 layout elements cut from OmniDocBench pages (80 text blocks, 40 formulas,
   out differently.
 - **The vision encoder:** its rows have a mean cosine of 0.9998 with float32's over the 145 crops.
   The worst crop's is 0.993, from low-detail patches that float16 reads about as badly on a GPU.
-- **The encoder's slices** (`--ksplit-linear`): compiled without them, the encoder gave `w8`
+- **The encoder's slices** (`--ksplit-linear`): compiled without them (`--ksplit-linear 0`), the encoder gave `w8`
   0.0537, 0.1785 and 0.9758 (98.8% / 95.0% / 89.1% identical) and `fp16` 0.0535, 0.1784 and
   0.9767 (98.8% / 100% / 90.1%). Against the ground truth that is the same; a few more replies
   differ from float32's.

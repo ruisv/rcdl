@@ -502,11 +502,10 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
          amax=None, int8_linear=False, pc_outputs=False, int8_gates=False, lut_once=False, npu_until=None,
          int8_se16=False, gate_step_max=None, ksplit_linear=0, apart=()):
     """Decides which ONNX nodes become NPU nodes. Returns the Plan. With
-    fp16, the float path: convolutions with ReLU, LeakyReLU or PReLU (the
-    lookup table, the fused addend and the DPU-only operators are int8 only
-    so far), and views; everything else on the CPU. apart: by their
-    output, concats whose inputs do not share a buffer, and additions no
-    convolution takes in."""
+    fp16, the float path: the activations' tables hold multiples of a step
+    (P.f16s), and a sum goes into its convolution at the end (fuse_sums).
+    apart: by their output, concats whose inputs do not share a buffer, and
+    additions no convolution takes in."""
     P = Plan(g, ranges, act_q, wq, pixel_input, fp16)
     atom = 8 if fp16 else 16  # channels per 16-byte atom
     # --float-outputs: the convolutions that make a graph output (through
@@ -1019,7 +1018,11 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
             if not ok and fp16 and grp == 1 and not pix and list(dil) == [1, 1] and 1 <= kh <= 16 and \
                     1 <= kw <= 16 and max(st) <= 7 and pads is not None and max(pads) <= 15 and \
                     g.shape[n.inputs[0]][0] == 1 and C >= 32 and n.outputs[0] not in outputs:
-                ck = next((c for c in (256, 128, 64, 32, 16) if c < C and
+                # 16 kernels of a slice within three of the RK3576's 64 KiB
+                # banks: past them it runs them as twice eight, each task a
+                # pass over the input. The RK3588 is faster so as well (7 x 7
+                # over 512 channels: slices of 96, not 128).
+                ck = next((c for c in (256, 192, 128, 96, 64, 32, 16) if c < C and kh * kw * c * 16 * 2 <= 3 * 65536 and
                            fits_cbuf(c, Wi, kh, kw, st[0], O, True, False, H=Hi)), None)
                 if ck is not None:
                     b = g.consts[n.inputs[2]] if len(n.inputs) > 2 and n.inputs[2] else None
@@ -1361,8 +1364,10 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
         # (SigLIP's 4304 over 1024 tokens: 441 tasks, 51.5 ms; in five slices
         # 7.6 ms), the partial sums rounded to fp16 on the way (relative error
         # 2.1e-4 -> 3.6e-4). An activation after it (the EW stage is the
-        # last slice's addition) is a depthwise convolution of its own.
-        if fp16 and ksplit_linear and K > ksplit_linear and N <= 8191:
+        # last slice's addition) is a depthwise convolution of its own. Over
+        # few tokens there is nothing to gain (2816 to 768 over 8: 0.44 ms on
+        # one core of the RK3588 whole, 4 % more in slices).
+        if fp16 and ksplit_linear and K > ksplit_linear and N <= 8191 and M >= 64:
             al = 32 if K % 32 == 0 else 16
             ns = -(-K // max(al, ksplit_linear // 2))
             kb = -(-(K // al) // ns) * al
@@ -1728,6 +1733,7 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
     # A residual Add(conv, other) [+ Relu] goes into the convolution that
     # finishes last (its other input is then ready), if it has no
     # activation and nothing else reads it; else it is an NPU Add of its own.
+    # (int8. In fp16 once every unit is settled: fuse_sums.)
     conv_by_out = {op.out: op for op in P.ops if op.kind == "conv"}
     for n in g.nodes:
         if fp16 or id(n) in taken or n.op != "Add" or len(n.inputs) != 2 or n.outputs[0] in apart:
@@ -2021,6 +2027,42 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
             if P.f16s == before:
                 break
 
+    def fuse_sums():
+        """fp16: a sum the NPU makes of a convolution's (or linear layer's)
+        output that nothing else reads goes into that convolution's EW stage:
+        no pass of its own through the memory, and the convolution's result
+        is not rounded to fp16 before the addition. Only here, once restep()
+        has settled every unit: the EW stage adds the other operand's numbers
+        as they are, and a map cut out of a lookup table's output (YOLO11's
+        attention block, a Split) is known to hold multiples of the table's
+        step only after the passes above. Of two convolutions the one that
+        runs last. Only convolutions by weights, as they are tested: no
+        depthwise one (with an addend it hangs the NPU, measured), no
+        transposed or dilated one, no mean or copy the planner made."""
+        made = {op.out: op for op in P.ops if op.kind == "conv"}
+        for s in sorted((op for op in P.ops if op.kind == "add" and not op.mul and len(op.ins) == 2),
+                        key=lambda op: order[id(op.anchor)]):
+            if s.out in apart or any(P.q(t)[0] != 1.0 for t in (*s.ins, s.out)):
+                continue
+            cands = []
+            for t, other in (s.ins, s.ins[::-1]):
+                c = made.get(t)
+                if c is None or t == other or t in apart or readers(t) != 1 or c.rows != s.rows or \
+                        not any(m.op in ("Conv", "MatMul", "Gemm") for m in c.members) or c.act != ACT_NONE or \
+                        c.relu or c.add is not None or c.dw or c.pix or any(
+                            getattr(c, a, None) for a in ("prelu", "lut_step", "gap", "ones", "ident", "copy", "gn", "dil",
+                                                          "deconv", "row_scale", "col_scale", "post_mul")):
+                    continue
+                cands.append((order[id(c.anchor)], c, other))
+            if not cands:
+                continue
+            _, c, other = max(cands, key=lambda k: k[0])
+            P.ops.remove(c)
+            P.ops[P.ops.index(s)] = c
+            c.members, c.anchor = c.members + s.members, s.anchor
+            c.ins, c.add, c.out, c.relu = [c.ins[0], other], other, s.out, s.relu
+            made[c.out] = c
+
     if fp16:
         restep()
         elementwise_pass()
@@ -2035,6 +2077,7 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
                 break
             elementwise_pass()
         restep()
+        fuse_sums()
 
     # 3. Views: concat inputs and split outputs are slices of one buffer, at
     #    channel offsets in multiples of 16, all with one quantization. Drop

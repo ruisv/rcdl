@@ -2007,7 +2007,8 @@ NB_MODULE(rcdl_py, m) {
              float iou_thresh, int max_dets, int num_classes, bool apply_sigmoid,
              std::uint8_t pad, const std::string& backend, int workers, bool pin_cores,
              int reorder_depth, int queue_depth, bool external_buffers, int extra_buffers,
-             const std::string& pool_heap, bool immediate_out, std::optional<bool> fast_first_frame, int prepared) {
+             const std::string& pool_heap, bool immediate_out, std::optional<bool> fast_first_frame, int prepared,
+             int letterbox_threads) {
             rcdl::Engine& engine = engineFrom(engine_arg);
             rcdl::PipelineConfig cfg;
             cfg.model_input = formatFromName(model_input);
@@ -2031,14 +2032,16 @@ NB_MODULE(rcdl_py, m) {
             vcfg.async.reorder_depth = reorder_depth;
             vcfg.async.prepared = prepared;
             vcfg.queue_depth = queue_depth;
+            vcfg.letterbox_threads = letterbox_threads;
             new (self) rcdl::AsyncVideoDetectionPipeline(engine, cfg, dec, vcfg);
           },
           "engine"_a, "codec"_a = "h264", "model_input"_a = "rgb888", "conf_thresh"_a = 0.25f,
           "iou_thresh"_a = 0.45f, "max_dets"_a = 300, "num_classes"_a = 80,
           "apply_sigmoid"_a = false, "pad"_a = std::uint8_t(114), "backend"_a = "auto",
-          "workers"_a = 3, "pin_cores"_a = true, "reorder_depth"_a = 0, "queue_depth"_a = 2,
+          "workers"_a = 0, "pin_cores"_a = true, "reorder_depth"_a = 0, "queue_depth"_a = 2,
           "external_buffers"_a = true, "extra_buffers"_a = 4, "pool_heap"_a = "system",
-          "immediate_out"_a = false, "fast_first_frame"_a = nb::none(), "prepared"_a = -1, nb::keep_alive<1, 2>())
+          "immediate_out"_a = false, "fast_first_frame"_a = nb::none(), "prepared"_a = -1,
+          "letterbox_threads"_a = 0, nb::keep_alive<1, 2>())
       .def(
           "submit",
           [](rcdl::AsyncVideoDetectionPipeline& p, nb::bytes data, int timeout_ms) {

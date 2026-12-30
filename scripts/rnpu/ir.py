@@ -145,8 +145,13 @@ class Graph:
     # -- onnx round trip ---------------------------------------------------
     def to_onnx(self, all_outputs=False):
         inits = [numpy_helper.from_array(np.asarray(v), k) for k, v in self.consts.items()]
-        nodes = [helper.make_node(n.op, n.inputs, n.outputs, name=n.name, domain=n.domain or None,
-                                  **_onnx_attrs(n.attrs)) for n in self.nodes]
+        # (onnxruntime refuses two nodes of one name, which the passes give the parts of nodes that have none)
+        used, names = set(), []
+        for i, n in enumerate(self.nodes):
+            names.append(f"{n.name}#{i}" if n.name in used else n.name)
+            used.update(names[-1:] if n.name else ())
+        nodes = [helper.make_node(n.op, n.inputs, n.outputs, name=name, domain=n.domain or None,
+                                  **_onnx_attrs(n.attrs)) for n, name in zip(self.nodes, names)]
         ins = [helper.make_tensor_value_info(i, helper.np_dtype_to_tensor_dtype(np.dtype(self.dtype[i])),
                                              self.shape[i]) for i in self.inputs]
         outs = [onnx.ValueInfoProto(name=o) for o in self.outputs]

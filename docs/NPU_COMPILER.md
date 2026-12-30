@@ -229,6 +229,9 @@ becomes an NPU operator:
    into the convolution that finishes last.
 4. Max pools, additions, upsampling, concatenation, splits and slices along
    channels, sums over channels, and free transposes and reshapes.
+5. fp16: a sum of a convolution's or linear layer's output goes into that
+   convolution, once it is known which tensors hold multiples of a lookup
+   table's step.
 
 Concatenations and splits become channel slices of one buffer. In int8 their
 slices start at multiples of 16 channels, and in fp16 at multiples of 8. One
@@ -334,7 +337,7 @@ model, and `OUT` is the `.rnpu` to write.
 | `--lut-once` | off | Load the lookup table once a run. Hard sigmoids of small outputs (at most 65536 values, squeeze-and-excitation gates) run without the table, as the EW stage's minimum with ones and a ReLU, which is exact. Every hard swish then shares one table step, the coarsest the sample needs. It means fewer NPU tasks, at the cost of coarser steps. |
 | `--gate-step-max STEP` | off | An activation x·g(x) (GELU, SiLU, Mish, HardSwish) whose table would hold its outputs in steps coarser than STEP is computed as x times its gate instead: g from a table in steps of 2^-13, the product on the DPU. The table truncates its interpolated outputs to whole steps, which biases large outputs. Example: `--gate-step-max 0.00390625` (2^-8). |
 | `--cpu-attention` | off | Products of two activations (attention's scores and values) stay on the CPU. fp16 only: in an int8 build, attention runs on the NPU only with `--int8-linear`, and this option does not change that. |
-| `--ksplit-linear K` | off | A linear layer over more than K input channels runs as several convolutions over slices of K / 2 channels or fewer, each adding the one before it. Whole, such a layer's weights pass through the convolution buffer again for every narrow band of tokens the buffer has room for. A vision transformer's MLP projects 4,304 channels back to 1,152; over 1,024 tokens that takes 51.5 ms whole and 7.6 ms in five slices (`2048`). The partial sums are rounded to fp16 between slices, so the outputs change slightly: the relative error of that layer goes from 2.1e-4 to 3.6e-4. A layer with an activation after it gets the activation as a depthwise convolution of its own. |
+| `--ksplit-linear K` | `2048` | A linear layer over more than K input channels runs as several convolutions over slices of K / 2 channels or fewer, each adding the one before it. Whole, such a layer's weights pass through the convolution buffer again for every narrow band of tokens the buffer has room for. A vision transformer's MLP projects 4,304 channels back to 1,152; over 1,024 tokens that takes 51.5 ms whole and 7.6 ms in five slices on the RK3588. On the RK3576 the layer by itself takes 34.7 ms and 13.6 ms on both cores. The partial sums are rounded to fp16 between slices, so the outputs change slightly: the relative error of that layer goes from 2.1e-4 to 3.6e-4. A layer with an activation after it gets the activation as a depthwise convolution of its own. A layer over fewer than 64 tokens stays whole, for it would gain nothing. `0` keeps such layers whole. A `MatMul` that `RNPU_WIDE` splits into even groups (3,072 or 4,096 channels over at least 64 tokens) is not affected; a `Gemm` of that width over rows is sliced here. |
 
 ### Placement
 
@@ -378,7 +381,7 @@ non-empty value; `=0` counts as set too.
 | `RNPU_INT8_SE16` | unset | int8 | Set: the same as `--int8-se16`. | tuning |
 | `RNPU_W16` | on | fp16 | A large constant Gemm (≥ 2^20 weights), or a MatMul by constant `[K, N]` weights (≥ 2^18) against at most 16 rows, that the CPU runs reads its weights in fp16, halving the memory traffic. `0` keeps float32 weights. | tuning |
 | `RNPU_GEMM_TOKENS` | on | fp16 | The Reshape → Gemm → Reshape rewrite to a linear layer on tokens. | tuning |
-| `RNPU_WIDE` | on | fp16 | Split MatMuls by constant weights with K ≥ 1536 into column groups. | tuning |
+| `RNPU_WIDE` | on | fp16 | Split MatMuls by constant weights with K ≥ 1536 into column groups, where the groups divide K evenly. `--ksplit-linear` takes the others past 2,048 channels. | tuning |
 | `RNPU_WIDE_COLS` | `512` | fp16 | The group width of that split. | tuning |
 | `RNPU_FOCUS` | on | int8 | YOLOv5's Focus as one stride-2 convolution. | tuning |
 | `RNPU_PSA` | on | int8 | The PSA attention rewrite (with `--int8-linear`, not for QDQ models). | tuning |
@@ -742,7 +745,7 @@ condition fails, the node runs on the CPU.
 | `AveragePool` | As a depthwise convolution (kernel ≤ 16, stride ≤ 7). In int8 a pool that excludes the padding its windows reach takes a factor per output row and column; in fp16 that form comes through legalization. |
 | `GlobalAveragePool`, `ReduceMean` over H and W | A map up to 16×16 in one step; larger maps through staged block means. |
 | `Gemm` / `MatMul` of one vector `[1, K]` by constant weights | A 1x1 convolution. |
-| `Add` of two tensors of one shape | int8 and fp16 (int8 also `Mul` and `Max`). In int8 a residual Add (and its ReLU) goes into the convolution that finishes last, if that convolution has no activation and is not depthwise. |
+| `Add` of two tensors of one shape | int8 and fp16 (int8 also `Mul` and `Max`). In int8 a residual Add (and its ReLU) goes into the convolution that finishes last, if that convolution has no activation and is not depthwise. In fp16 the same, for an ordinary convolution or a linear layer whose output nothing else reads, unless an operand comes from a lookup table (its values are multiples of the table's step). |
 | Per-channel scale and shift (BatchNormalization, Mul / Add / Sub / Div by a constant) after an NPU tensor | fp16: always. int8: with an activation after it, or alone between two NPU operators (otherwise one more requantization would cost accuracy). |
 | An activation alone after an NPU tensor | As an identity depthwise convolution with the activation. In int8, not when its result is a model output (`RNPU_INT8_HEAD_ACT`). |
 | `Resize` nearest ×2, ×4, ×8, ×16 | A chain of ×2. |

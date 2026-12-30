@@ -935,10 +935,11 @@ def main(argv=None, apart=()):
                          "operators would split it: Lite Any Stereo's InstanceNorm before its correlation)")
     ap.add_argument("--cpu-attention", action="store_true",
                     help="fp16: products of two activations (attention) stay on the CPU")
-    ap.add_argument("--ksplit-linear", type=int, default=0, metavar="K",
-                    help="fp16: a linear layer over more than K input channels runs over slices of K / 2 or fewer, "
-                         "each adding the last (a ViT MLP's 4304 -> 1152 with 2048: five slices, 6.8x faster over "
-                         "1024 tokens; the partial sums are rounded to fp16, so the outputs change slightly)")
+    ap.add_argument("--ksplit-linear", type=int, default=2048, metavar="K",
+                    help="fp16: a linear layer over more than K input channels (default 2048) runs over slices of "
+                         "K / 2 or fewer, each adding the last (a ViT MLP's 4304 -> 1152: five slices, 6.8x faster "
+                         "over 1024 tokens; the partial sums are rounded to fp16, so the outputs change slightly); "
+                         "0: whole")
     ap.add_argument("--float-outputs", action="store_true",
                     help="int8: the convolutions that make the graph's outputs run on the CPU in float32")
     ap.add_argument("--pc-outputs", action="store_true",

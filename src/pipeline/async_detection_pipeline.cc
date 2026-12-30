@@ -16,6 +16,7 @@
 #include "rcdl/backend/engine_pool.h"
 #include "rcdl/core/status.h"
 #include "rcdl/preproc/letterbox.h"
+#include "../backend/least_loaded.h"
 
 namespace rcdl {
 
@@ -39,7 +40,7 @@ PipelineConfig prepare(Engine& engine, PipelineConfig cfg) {
 }
 
 int clampWorkers(const AsyncConfig& async) {
-  return async.workers > 0 ? async.workers : 1;
+  return async.workers > 0 ? async.workers : 0;  // (0: the pool's own default)
 }
 
 }  // namespace
@@ -135,6 +136,7 @@ struct AsyncDetectionPipeline::Impl {
   bool finished = false;       ///< no more frames will be submitted
   bool stopping = false;       ///< destructor: abandon everything and exit
   LetterboxInfo last_lb;       ///< geometry of the last delivered result
+  int cores = 1;               ///< context i runs on core i % cores
   int most_prepared = 0;       ///< pictures that may be ready while every context is busy
   double empty_ms = 0;         ///< see emptyMs()
   std::optional<std::chrono::steady_clock::time_point> empty_since;
@@ -180,6 +182,7 @@ struct AsyncDetectionPipeline::Impl {
       s->decoder = std::make_unique<HeadDecoder>(e, cfg);
       slots.push_back(std::move(s));
     }
+    cores = async.pin_cores ? npuCoreCount() : 1;
     most_prepared = async.prepared;
     empty_since = std::chrono::steady_clock::now();
     // Threads start only once every slot is fully built: a worker touches
@@ -219,11 +222,13 @@ struct AsyncDetectionPipeline::Impl {
   /// there is none, the second input of the one that will probably be done first.
   int freeSlot() const {
     const int n = workerCount();
+    std::vector<char> nothing(static_cast<std::size_t>(n));
+    for (int i = 0; i < n; ++i) nothing[static_cast<std::size_t>(i)] = slots[static_cast<std::size_t>(i)]->empty();
+    if (const int i = detail::leastLoaded(nothing, cores); i >= 0) return i;
     int prepared = 0, best = -1;
     std::uint64_t first = 0;
     for (int i = 0; i < n; ++i) {
       const Slot& s = *slots[static_cast<std::size_t>(i)];
-      if (s.empty()) return i;
       const bool a = s.side[0].state == kQueued, b = s.side[1].state == kQueued;
       if (!a && !b) continue;  // a caller is still writing its first picture
       if (s.side[0].state != kFree && s.side[1].state != kFree) {
@@ -555,6 +560,8 @@ void AsyncDetectionPipeline::finish() {
 // ---------------------------------------------------------------------------
 
 int AsyncDetectionPipeline::workers() const noexcept { return impl_->workerCount(); }
+
+bool AsyncDetectionPipeline::openNpu() const noexcept { return impl_->pool->at(0).handle() == 0; }
 
 int AsyncDetectionPipeline::inFlight() const {
   std::lock_guard<std::mutex> lk(impl_->mu);
