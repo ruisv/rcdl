@@ -33,7 +33,7 @@ class EnginePool {
   /// context i is pinned to NPU core i (wrapping around when size exceeds the
   /// chip's core count, npuCoreCount()); without it every context runs on
   /// `base.core` (NpuCore::Auto by default: the driver schedules them).
-  EnginePool(const std::string& path, int size = 3, bool pin_cores = true,
+  EnginePool(const std::string& path, int size = 0, bool pin_cores = true,
              EngineOptions base = EngineOptions());
 
   /// Duplicate an existing Engine into `size` NEW contexts. `primary` itself is
@@ -41,8 +41,8 @@ class EnginePool {
   /// a fully-built Engine cannot be re-pinned to another core anyway — so this
   /// leaves `size + 1` live RKNN contexts in total. Budget NPU I/O memory
   /// accordingly. Without `pin_cores` the contexts run on `primary`'s core.
-  /// `primary` must outlive the pool.
-  EnginePool(Engine& primary, int size = 3, bool pin_cores = true);
+  /// `primary` must outlive the pool. `size <= 0` defaults to npuCoreCount().
+  EnginePool(Engine& primary, int size = 0, bool pin_cores = true);
 
   EnginePool(const EnginePool&) = delete;
   EnginePool& operator=(const EnginePool&) = delete;
@@ -99,6 +99,8 @@ class EnginePool {
   /// Engine stays free for its own single thread of use.
   std::vector<std::unique_ptr<Engine>> engines_;
   std::vector<char> free_;
+  std::vector<int> core_of_;  ///< NPU core index (0..2) per context when pinned, else -1
+  int core_active_[3] = {0, 0, 0};
   mutable std::mutex mu_;
   std::condition_variable cv_;
   int in_use_ = 0;

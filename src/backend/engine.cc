@@ -419,9 +419,10 @@ int Engine::inputFd(int i) const {
 bool Engine::swapInput(int i) {
   checkInput(i);
   if (!open_) {
-    // Not on this chip: librknnrt's outputs lost cache lines there, with and without this (cured in
-    // RknnSession), and changing buffers between its runs has not been measured again since.
-    if (detail::soc() == detail::Soc::Rk3576) return false;
+    // RknnSession::syncOutputs() now handles output cache maintenance on RK3576;
+    // allow swapInput() there too (escape hatch: RCDL_RK3576_NO_SWAP_INPUT=1).
+    static const bool rk3576_no_swap = std::getenv("RCDL_RK3576_NO_SWAP_INPUT") != nullptr;
+    if (detail::soc() == detail::Soc::Rk3576 && rk3576_no_swap) return false;
     return rk_->swapInput(i, inputs_[size_t(i)]);
   }
   if (!open_->u8_stage[size_t(i)].empty() || !open_->model->swapInput(i)) return false;

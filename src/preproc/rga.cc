@@ -477,11 +477,18 @@ constexpr double kRga3MaxScale = 8.0;
 // band fed to the model. Colour fill is also RGA2's own feature, so the probe
 // answers "can RGA2 fill this heap" and "can RGA2 reach this heap" at once.
 bool fillProbe(DmaBuf::Heap heap) noexcept {
+  static std::atomic<int> cache[4] = {-1, -1, -1, -1};
+  const int idx = static_cast<int>(heap);
+  if (idx >= 0 && idx < 4) {
+    const int v = cache[idx].load(std::memory_order_acquire);
+    if (v >= 0) return v != 0;
+  }
   static std::mutex mu;
-  static std::map<int, bool> cache;
   std::lock_guard<std::mutex> lock(mu);
-  const auto it = cache.find(static_cast<int>(heap));
-  if (it != cache.end()) return it->second;
+  if (idx >= 0 && idx < 4) {
+    const int v = cache[idx].load(std::memory_order_relaxed);
+    if (v >= 0) return v != 0;
+  }
   bool ok = false;
   try {
     constexpr int kW = 64, kH = 64;
@@ -493,7 +500,7 @@ bool fillProbe(DmaBuf::Heap heap) noexcept {
   } catch (...) {
     ok = false;  // no such heap, or no access to it
   }
-  cache.emplace(static_cast<int>(heap), ok);
+  if (idx >= 0 && idx < 4) cache[idx].store(ok ? 1 : 0, std::memory_order_release);
   return ok;
 }
 
@@ -504,8 +511,8 @@ bool fillProbe(DmaBuf::Heap heap) noexcept {
 // spares the process the failed job and the page of kernel log the probe
 // would cost. On an RK3576 the RGA2 cores have an IOMMU and reach every page.
 bool rga2Reaches(const ImageView& v) noexcept {
-  if (v.below4g) return fillProbe(DmaBuf::Heap::SystemDma32);
   if (detail::soc() == detail::Soc::Rk3576) return fillProbe(DmaBuf::Heap::System);
+  if (v.below4g) return fillProbe(DmaBuf::Heap::SystemDma32);
   static const bool small_board = []() noexcept {
     struct sysinfo si {};
     if (::sysinfo(&si) != 0) return false;
@@ -1073,7 +1080,17 @@ LetterboxInfo rgaLetterbox(const ImageView& dst, const ImageView& src, std::uint
   //    bandwidth and buys an ordering that is simply not racy: same engine,
   //    same queue, in order. See the comment on greySource() for what the CPU
   //    fill measured before this replaced it.
-  const bool hw_border = has_border && tryGreyBlit(out, im_rect{0, 0, dst.width, dst.height}, pad);
+  const im_rect whole{0, 0, dst.width, dst.height};
+  // On RK3576, both RGA2 cores have an IOMMU so imfill_t reaches System and NPU
+  // buffers directly without allocating or reading a cached grey source texture.
+  // Restrict to RGB/BGR/RGBA/BGRA/RGBX/BGRX (NV12 hw fill can be off by 1 LSB).
+  const bool rk3576_rgb_fill =
+      detail::soc() == detail::Soc::Rk3576 &&
+      (dst.format == PixelFormat::RGB888 || dst.format == PixelFormat::BGR888 ||
+       dst.format == PixelFormat::RGBA8888 || dst.format == PixelFormat::BGRA8888);
+  const bool hw_border =
+      has_border &&
+      ((rk3576_rgb_fill && tryHwFill(d, whole, greyAbgr(pad), out)) || tryGreyBlit(out, whole, pad));
 
   // 2. Crop, scale and colour-convert into the centred rectangle in one pass,
   //    on top of the grey the step above laid down.
