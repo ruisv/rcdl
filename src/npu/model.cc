@@ -232,7 +232,6 @@ struct Model::Impl {
   size_t arena_bytes = 0;
   double run_us = 0, npu_us = 0;
   uint64_t runs = 0;  // how many the rings hold (past kProfileRuns they wrap)
-  bool has_cpu_work = false;  // any CPU step, dynamic-weight repack or RK3576 row-pad copy
 
   explicit Impl(const Device& d) : dev(d) {}
 
@@ -2213,10 +2212,7 @@ Model::Model(const Device& dev, const std::string& path, int core, bool fuse_poo
   p.fuseRmsNorm();
   p.fuseNpuToCpuBinary();
   p.fuseInputTranspose(F["inputs"], readers, slices, root_writers);
-  for (Impl::Step& s : p.steps) {
-    s.node = nullptr;  // (the tree goes now)
-    if (!s.prog || !s.dyn.empty() || !s.prep.empty()) p.has_cpu_work = true;
-  }
+  for (Impl::Step& s : p.steps) s.node = nullptr;  // (the tree goes now)
 } catch (const Error&) {
   throw;
 } catch (const std::bad_alloc&) {
@@ -2324,29 +2320,21 @@ void Model::run() {
   // The CPU operators also run on this thread: on the fast cores for the
   // run, the caller's affinity restored after.
   struct Clamp {
-    bool on = false;
+    bool on = cpu::runUtilMin() > 0 && cpu::setUtilMin(cpu::runUtilMin());
     cpu_set_t saved;
     bool pinned = false;
-    bool spin = false;
-    explicit Clamp(bool cpu_work) {
-      if (!cpu_work) return;
-      on = cpu::runUtilMin() > 0 && cpu::setUtilMin(cpu::runUtilMin());
-      const auto& big = cpu::bigCores();
-      if (!big.empty() && sched_getaffinity(0, sizeof(saved), &saved) == 0) {
-        cpu_set_t want;
-        CPU_ZERO(&want);
-        for (int c : big) CPU_SET(c, &want);
-        if (!CPU_EQUAL(&saved, &want)) pinned = cpu::pinThread(big);
-      }
-      spin = cpu::spinWanted();
+    Clamp() {
+      if (!cpu::bigCores().empty() && sched_getaffinity(0, sizeof(saved), &saved) == 0)
+        pinned = cpu::pinThread(cpu::bigCores());
       if (spin) cpu::setSpin(true);
     }
+    bool spin = cpu::spinWanted();
     ~Clamp() {
       if (on) cpu::setUtilMin(0);
       if (pinned) sched_setaffinity(0, sizeof(saved), &saved);
       if (spin) cpu::setSpin(false);
     }
-  } clamp(p.has_cpu_work);
+  } clamp;
   const cpu::KeepAwake awake;
   const double t0 = nowUs();
   for (const Impl::In& in : p.ins)  // what was written in place

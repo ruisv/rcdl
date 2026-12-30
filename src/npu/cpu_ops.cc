@@ -177,19 +177,11 @@ class Pool {
   /// while the caller waits for the NPU, so schedutil keeps the clock up
   /// for the CPU operators in between, and a job starts without a wake-up.
   void setSpin(bool on) {
-    if (on) {
-      start();
-      if (spin_users_.fetch_add(1, std::memory_order_acq_rel) == 0) {
-        std::lock_guard<std::mutex> lk(m_);
-        cv_.notify_all();
-      }
-    } else {
-      int cur = spin_users_.load(std::memory_order_acquire);
-      while (cur > 0 && !spin_users_.compare_exchange_weak(cur, cur - 1, std::memory_order_acq_rel)) {}
-      if (cur == 1) {
-        std::lock_guard<std::mutex> lk(m_);
-        cv_.notify_all();
-      }
+    if (on) start();
+    spin_.store(on, std::memory_order_release);
+    if (!on) {
+      std::lock_guard<std::mutex> lk(m_);
+      cv_.notify_all();
     }
   }
 
@@ -230,14 +222,14 @@ class Pool {
         if (runUtilMin() > 0) setUtilMin(runUtilMin());
         uint64_t seen = 0;
         for (;;) {
-          while (spin_users_.load(std::memory_order_acquire) > 0 && gen_a_.load(std::memory_order_acquire) == seen &&
+          while (spin_.load(std::memory_order_acquire) && gen_a_.load(std::memory_order_acquire) == seen &&
                  !quit_a_.load(std::memory_order_acquire)) {
 #if defined(__aarch64__)
             asm volatile("yield");
 #endif
           }
           std::unique_lock<std::mutex> lk(m_);
-          cv_.wait(lk, [&] { return quit_ || gen_ != seen || spin_users_.load(std::memory_order_acquire) > 0; });
+          cv_.wait(lk, [&] { return quit_ || gen_ != seen || spin_.load(std::memory_order_acquire); });
           if (quit_) return;
           if (gen_ == seen) continue;  // woken to spin
           seen = gen_;
@@ -270,8 +262,7 @@ class Pool {
   uint64_t gen_ = 0;
   bool quit_ = false;
   std::atomic<uint64_t> gen_a_{0};  // gen_, for the spinning workers
-  std::atomic<int> spin_users_{0};
-  std::atomic<bool> quit_a_{false};
+  std::atomic<bool> spin_{false}, quit_a_{false};
 };
 
 // After fork() the parent's workers no longer exist in the child. A lock
