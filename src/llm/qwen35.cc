@@ -2060,11 +2060,11 @@ struct Model::Impl {
 
     // CPU side.
     const long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
-    // The four fast cores (4..7 of an RK3588 or RK3576), as the kernel reports them. A chip with fewer
-    // leaves the threads where the scheduler puts them.
+    // The fast cores (4..7 of an RK3588 or RK3576) as the kernel reports them, or the last four where it
+    // reports fewer. With fewer than eight cores the threads stay where the scheduler puts them.
     if (opt.pin_threads && ncpu >= 8) {
       big_cpus = npu::cpu::bigCores();
-      if (big_cpus.size() < 4) {  // (not told apart, or RCDL_NPU_BIG_CORES=0)
+      if (big_cpus.size() < 4) {  // (also RCDL_NPU_BIG_CORES=0)
         big_cpus.clear();
         for (int c = int(ncpu) - 4; c < int(ncpu); ++c) big_cpus.push_back(c);
       }
