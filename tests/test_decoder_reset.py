@@ -43,7 +43,7 @@ def test_what_feed_holds_when_reset_begins_is_not_decoded(decoder, codec, how):
     said, seen = decoder("""
 import ctypes, sys, threading, time, rcdl
 unit = b"\\0\\0\\0\\1" + {"h264": b"\\x65", "h265": b"\\x26\\x01"}[sys.argv[1]] + bytes(range(1, 60))
-d, took, waiting = rcdl.VideoDecoder(sys.argv[1]), [], ctypes.c_int.in_dll(ctypes.CDLL(None), "waiting")
+d, took, waiting = rcdl.VideoDecoder(sys.argv[1]), [], ctypes.c_int.in_dll(ctypes.CDLL(None), "stand_in_waiting")
 def feed():
     try: took.append(d.feed(unit + b"\\x07", timeout_ms=5000))
     except RuntimeError as e: took.append(str(e).replace(" ", "_"))
@@ -76,3 +76,16 @@ stop.set(); t.join(10)
 print(longest)
 """, codec, how="always")
     assert float(said[0]) < 2, said  # (0.1 s; the 5 s of a feed() when it has to wait for one)
+
+
+def test_other_python_threads_go_on_during_a_reset(decoder):
+    _, seen = decoder("""
+import ctypes, threading, time, rcdl
+resetting, go = (ctypes.c_int.in_dll(ctypes.CDLL(None), "stand_in_" + n) for n in ("resetting", "go"))
+def other():
+    while not resetting.value: time.sleep(0.001)
+    go.value = 1
+threading.Thread(target=other, daemon=True).start()
+rcdl.VideoDecoder("h264").reset()
+""", how="beside")
+    assert seen and "reset alone" not in seen, seen

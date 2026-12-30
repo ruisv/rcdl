@@ -3,6 +3,7 @@
 // What becomes of a put that waits for room when a reset comes: nothing (it is not taken), with STAND_IN=nok
 // MPP_NOK, as from MPP when the reset takes away the room it had just seen, with STAND_IN=lands it is taken.
 // STAND_IN=always: a reset makes no room, and a put gives up after 50 ms.
+// STAND_IN=beside: a reset ends when the program says so meanwhile, or alone after two seconds.
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <rockchip/rk_mpi.h>
@@ -12,7 +13,8 @@
 #include <unistd.h>
 
 static volatile int full = 1;
-volatile int waiting;  // a put waits for room (the test looks at it)
+// For the test: a put waits for room; a reset is at work, and may end.
+volatile int stand_in_waiting, stand_in_resetting, stand_in_go;
 
 // Python loads its modules with RTLD_LOCAL: the library is not in the global scope, only its handle finds it.
 static void* real(const char* name) {
@@ -24,9 +26,9 @@ static int is(const char* what) { const char* v = getenv("STAND_IN"); return v &
 
 static MPP_RET put_packet(MppCtx ctx, MppPacket pkt) {
   if (full) {
-    waiting = 1;
+    stand_in_waiting = 1;
     for (int ms = 0; full && ms < (is("always") ? 50 : 20000); ++ms) usleep(1000);
-    waiting = 0;
+    stand_in_waiting = 0;
     if (full || !is("lands")) return !full && is("nok") ? MPP_NOK : MPP_ERR_BUFFER_FULL;
   }
   const size_t n = ((__typeof__(&mpp_packet_get_length))real("mpp_packet_get_length"))(pkt);
@@ -37,6 +39,12 @@ static MPP_RET put_packet(MppCtx ctx, MppPacket pkt) {
 static MPP_RET get_frame(MppCtx ctx, MppFrame* f) { *f = NULL; return MPP_ERR_TIMEOUT; }
 static MPP_RET reset(MppCtx ctx) {
   fputs("reset\n", stderr);
+  if (is("beside")) {
+    stand_in_resetting = 1;
+    for (int ms = 0; !stand_in_go && ms < 2000; ++ms) usleep(1000);
+    if (!stand_in_go) fputs("reset alone\n", stderr);
+    return MPP_OK;
+  }
   if (!is("always")) full = 0;
   usleep(30000);  // (the put that waits sees the room first)
   return MPP_OK;
