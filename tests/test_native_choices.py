@@ -1,5 +1,6 @@
-"""Host-runnable unit tests of small decisions, compiled from the real C++ headers:
+"""Host-runnable unit tests of two small decisions, compiled from the real C++ headers:
 
+* ``src/backend/least_loaded.h``: which context of a pool is taken next;
 * ``src/preproc/heap_probe.h``: a dma-heap is measured once, not in front of every RGA job."""
 from __future__ import annotations
 
@@ -11,7 +12,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 
 
-@pytest.mark.parametrize("name,include", [("heap_probe_test", "preproc")])
+@pytest.mark.parametrize("name,include", [("least_loaded_test", "backend"), ("heap_probe_test", "preproc")])
 def test_native_unit(tmp_path, name, include):
     exe = tmp_path / name
     try:

@@ -468,7 +468,7 @@ def test_profile_reports_every_stage(rcdl, stream):
     for name, v in (("decode", decode_ms), ("preproc", preproc_ms), ("infer", infer_ms),
                     ("postproc", postproc_ms)):
         assert v < 1000.0, f"{name} reported {v:.1f} ms/frame"
-    assert pipe.workers == 3
+    assert pipe.workers == (rcdl.npu_core_count() if rcdl.npu_core_count() > 1 else 3)
     assert pipe.head == "yolo-ltrb"
 
 

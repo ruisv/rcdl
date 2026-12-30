@@ -79,11 +79,12 @@ def test_core_count_is_the_chips(rcdl_mod):
 
 
 def test_a_pool_of_three_loads_on_every_chip(rcdl_mod):
-    """The pipelines' default matches npu_core_count(), and an explicit pool of three contexts
-    loads on every chip (sharing cores when the chip has fewer)."""
+    """The pipelines' default is one context a core (three on a chip with one), and an explicit pool
+    of three loads on every chip, sharing cores when the chip has fewer."""
     model = bm.require_model("yolov8n_rk3588.rknn")
     pipe = rcdl_mod.Engine(model).video_detector("h264")
-    assert pipe.workers == rcdl_mod.npu_core_count()
+    cores = rcdl_mod.npu_core_count()
+    assert pipe.workers == (cores if cores > 1 else 3)
     pipe3 = rcdl_mod.Engine(model).video_detector("h264", workers=3)
     assert pipe3.workers == 3
 
