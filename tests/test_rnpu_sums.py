@@ -226,6 +226,16 @@ def test_the_groups_of_a_wide_layer(tmp_path, k, args, widths):
     assert (_count(nodes), _sums(nodes)) == (0, len(widths) - 1)
 
 
+def test_two_wide_layers_without_names(tmp_path):
+    """The parts of both were called the same, which onnxruntime refuses."""
+    s = Net([1, 96, 2048])
+    s.linear("x", "a", 2048, 2048)
+    s.linear("a", "y", 2048, 64)
+    assert not any(n.name for n in s.nodes)
+    nodes, _ = _compile(s, tmp_path, ["y"])
+    assert [n["in_c"] for n in nodes if n["op"] == "NpuConv"] == [512] * 8
+
+
 def _gemm(k, n, m):
     """A vision encoder's rows are a matrix, and its linear layers export as Gemm."""
     s = Net([m, k])
