@@ -282,7 +282,10 @@ Pool& pool() {
   static pthread_once_t once = PTHREAD_ONCE_INIT;
   static int error = 0;
   pthread_once(&once, [] {
-    error = pthread_atfork(nullptr, nullptr, [] { owner.current.store(nullptr, std::memory_order_relaxed); });
+    // A worker that has just started may still be reading the CPUs' capacities. A child forked then would wait for ever for a
+    // thread that it does not have. So what the workers read once is there before the fork.
+    error = pthread_atfork([] { bigCores(); runUtilMin(); }, nullptr,
+                           [] { owner.current.store(nullptr, std::memory_order_relaxed); });
   });
   if (error) fail("cannot register the CPU pool's fork handler");
   // Several callers can start together, including in the child. A losing

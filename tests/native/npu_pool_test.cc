@@ -16,7 +16,7 @@
 
 namespace cpu = rcdl::npu::cpu;
 
-constexpr int kContexts = 2, kRounds = 4000, kChildren = 500;
+constexpr int kContexts = 2, kRounds = 4000, kChildren = 500, kFirstForks = 300;
 
 static int round() {
   std::atomic<int> ready{0};
@@ -58,6 +58,18 @@ static bool usedWorker() {
       while (!worker) std::this_thread::yield();  // bounded by the child's alarm
   }, 1);
   return worker && total == 1024;
+}
+
+// The caller can finish the first job before a worker has run at all. A child forked at that moment must not inherit a worker's
+// unfinished start. Only the first fork of a process can meet it, so each round is a new process.
+static int forkedAtOnce() {
+  if (round()) return 1;
+  const pid_t child = fork();
+  if (child == 0) {
+    alarm(5);
+    std::exit(round());
+  }
+  return child > 0 && exitedNormally(child) ? 0 : 1;
 }
 
 static int afterFork() {
@@ -108,6 +120,18 @@ int main() {
     bad += !exitedNormally(child);
   }
   std::printf("npu_pool_test: %d of %d rounds failed\n", bad, kRounds);
+  std::fflush(stdout);
+  if (bad) return 1;
+  for (int k = 0; k < kFirstForks && !bad; ++k) {
+    const pid_t child = fork();
+    if (child < 0) return 2;
+    if (child == 0) {
+      alarm(10);
+      std::_Exit(forkedAtOnce());
+    }
+    bad += !exitedNormally(child);
+  }
+  std::printf("npu_pool_test: a child forked right after the first job: %s\n", bad ? "failed" : "passed");
   std::fflush(stdout);
   if (bad) return 1;
   alarm(120);
