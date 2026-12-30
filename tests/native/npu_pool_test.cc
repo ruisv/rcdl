@@ -72,6 +72,25 @@ static int forkedAtOnce() {
   return child > 0 && exitedNormally(child) ? 0 : 1;
 }
 
+// A run reads the CPUs' capacities before it touches the pool. A child forked while another thread reads them for the first time
+// must be able to read them too.
+static int forkedDuringFirstRead() {
+  std::atomic<bool> begun{false};
+  std::thread other([&] {
+    begun = true;
+    cpu::bigCores();
+  });
+  while (!begun) {
+  }
+  const pid_t child = fork();
+  if (child == 0) {
+    alarm(5);
+    std::exit(round() || cpu::bigCores() != cpu::bigCores());
+  }
+  other.join();
+  return child > 0 && exitedNormally(child) ? 0 : 1;
+}
+
 static int afterFork() {
   if (round()) return 1;
   for (int k = 0; k < kChildren; ++k) {
@@ -132,6 +151,18 @@ int main() {
     bad += !exitedNormally(child);
   }
   std::printf("npu_pool_test: a child forked right after the first job: %s\n", bad ? "failed" : "passed");
+  std::fflush(stdout);
+  if (bad) return 1;
+  for (int k = 0; k < kFirstForks && !bad; ++k) {
+    const pid_t child = fork();
+    if (child < 0) return 2;
+    if (child == 0) {
+      alarm(10);
+      std::_Exit(forkedDuringFirstRead());
+    }
+    bad += !exitedNormally(child);
+  }
+  std::printf("npu_pool_test: a child forked during the first read of the CPUs: %s\n", bad ? "failed" : "passed");
   std::fflush(stdout);
   if (bad) return 1;
   alarm(120);

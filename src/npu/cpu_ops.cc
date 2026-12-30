@@ -276,18 +276,17 @@ struct PoolOwner {
 PoolOwner owner;
 static_assert(std::atomic<Pool*>::is_always_lock_free);
 
+// Registered when the library is loaded, before any thread can use it. What
+// a run reads only once (the CPUs' capacities, the settings) may be half
+// read by another thread at the fork, and the child would wait for ever for
+// a thread that it does not have: the parent finishes these reads first.
+const int fork_error = pthread_atfork([] { bigCores(), runUtilMin(), spinWanted(); }, nullptr,
+                                      [] { owner.current.store(nullptr, std::memory_order_relaxed); });
+
 Pool& pool() {
   Pool* p = owner.current.load(std::memory_order_acquire);
   if (p) return *p;
-  static pthread_once_t once = PTHREAD_ONCE_INIT;
-  static int error = 0;
-  pthread_once(&once, [] {
-    // A worker that has just started may still be reading the CPUs' capacities. A child forked then would wait for ever for a
-    // thread that it does not have. So what the workers read once is there before the fork.
-    error = pthread_atfork([] { bigCores(); runUtilMin(); }, nullptr,
-                           [] { owner.current.store(nullptr, std::memory_order_relaxed); });
-  });
-  if (error) fail("cannot register the CPU pool's fork handler");
+  if (fork_error) fail("cannot register the CPU pool's fork handler");
   // Several callers can start together, including in the child. A losing
   // candidate has not started any threads yet.
   auto candidate = std::make_unique<Pool>();
