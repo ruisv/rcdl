@@ -732,7 +732,7 @@ class Engine:
 
         Keyword arguments are :meth:`detector`'s, plus ``workers`` /
         ``pin_cores`` / ``reorder_depth`` (NPU contexts; ``workers=0``, the
-        default, is one per NPU core), ``prepared`` (frames
+        default, is three, or two for an ``.rnpu`` on an RK3576), ``prepared`` (frames
         letterboxed ahead while every context is busy: 1 unless you say
         otherwise, 0 to save the second input buffer of every context),
         ``letterbox_threads`` (0: two on an RK3576, for its two RGA cores, one

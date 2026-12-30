@@ -25,11 +25,12 @@ NpuCore coreForIndex(int i) {
   }
 }
 
-/// One context per NPU core. Where there is only one core three as before: the others prepare and
-/// decode while it is busy.
-int defaultContexts() {
+/// An .rnpu model on a chip with several NPU cores: one context per core. Else three: with a single core
+/// the others prepare and decode while it is busy, and librknnrt needs the third on the RK3576's two
+/// cores (YOLOv8n int8, 1080p H.264: 103 frames a second with three, 90 with two; the .rnpu 162 and 170).
+int defaultContexts(const Engine& e) {
   const int cores = npuCoreCount();
-  return cores > 1 ? cores : 3;
+  return cores > 1 && e.handle() == 0 ? cores : 3;
 }
 
 /// Range check for a context index. The message is built only on the failure
@@ -75,7 +76,7 @@ EnginePool::EnginePool(Engine& primary, int size, bool pin_cores) {
 }
 
 void EnginePool::build(int size, bool pin_cores) {
-  if (size == 0) size = defaultContexts();
+  if (size == 0) size = defaultContexts(*engines_.front());
   RCDL_REQUIRE(size >= 1,
                ("EnginePool: size must be at least 1 (or 0: the default), got " + std::to_string(size)).c_str());
   // Both constructors seed context 0 before calling this; duplicating from it

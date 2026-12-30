@@ -473,7 +473,7 @@ and results come a little later than without (measured with 3 workers: 147 ms in
 of 143, with 20% more frames than they could take). `prepared=-1`, the default, means one; `prepared=0` turns this off and saves those buffers
 (1.2 MB for each context at 640×640).
 
-`workers=0` is one NPU context per core: 3 on an RK3588, 2 on an RK3576. `letterbox_threads=0` is two
+`workers=0` is three NPU contexts, or two for an `.rnpu` model on an RK3576, which has two cores. `letterbox_threads=0` is two
 threads on an RK3576, whose two RGA cores then prepare two frames at the same time, and one elsewhere;
 frames stay in display order whatever the number, and each further thread holds one more decoded frame.
 

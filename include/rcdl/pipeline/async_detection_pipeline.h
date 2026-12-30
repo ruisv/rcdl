@@ -16,9 +16,9 @@ class EnginePool;  // backend/engine_pool.h
 
 /// Threading and pool settings for AsyncDetectionPipeline.
 struct AsyncConfig {
-  /// NPU contexts, and therefore worker threads. 0: one per NPU core (3 on an
-  /// RK3588, 2 on an RK3576), 3 where there is only one core. 1 gives an ordinary
-  /// pipeline with a background infer stage.
+  /// NPU contexts, and therefore worker threads. 0: three, except for an .rnpu
+  /// on an RK3576, where two, one per core, are faster (an .rknn is faster with
+  /// three there too). 1 gives an ordinary pipeline with a background infer stage.
   int workers = 0;
   /// Pin worker i to NPU core i. This is what turns N contexts into N times the
   /// throughput on a small model — leaving it to the driver's Auto scheduling

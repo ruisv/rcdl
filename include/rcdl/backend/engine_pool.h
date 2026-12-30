@@ -31,8 +31,8 @@ namespace rcdl {
 /// THREADING: any thread may lease() and give back; what it leased is its own until then.
 class EnginePool {
  public:
-  /// Load `path` once and duplicate it to `size` contexts; 0: one per NPU core
-  /// (three on a chip with a single core). With `pin_cores`,
+  /// Load `path` once and duplicate it to `size` contexts; 0: three, except for
+  /// an `.rnpu` on an RK3576, which gets one per NPU core, two. With `pin_cores`,
   /// context i is pinned to NPU core i (wrapping around when size exceeds the
   /// chip's core count, npuCoreCount(); a lease then takes a free context on
   /// the core with the fewest leased ones); without it every context runs on
