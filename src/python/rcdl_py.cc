@@ -7,6 +7,7 @@
 
 #include <nanobind/nanobind.h>
 #include <nanobind/ndarray.h>
+#include <nanobind/stl/function.h>
 #include <nanobind/stl/map.h>
 #include <nanobind/stl/optional.h>
 #include <nanobind/stl/pair.h>
@@ -15,17 +16,21 @@
 #include <nanobind/stl/tuple.h>
 #include <nanobind/stl/unique_ptr.h>
 #include <nanobind/stl/unordered_map.h>
+#include <nanobind/stl/variant.h>
 #include <nanobind/stl/vector.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <exception>
 #include <initializer_list>
 #include <memory>
 #include <stdexcept>
 #include <optional>
 #include <string>
+#include <variant>
 #include <vector>
 
 #include "rcdl/backend/engine.h"
@@ -80,7 +85,10 @@
 #include "rcdl/tasks/vad.h"
 #include "rcdl/tasks/vocoder.h"
 #include "rcdl/tracks/byte_tracker.h"
+#include "rcdl/tracks/counting.h"
+#include "rcdl/tracks/overlay.h"
 #include "rcdl/tracks/reid.h"
+#include "rcdl/tracks/track_history.h"
 #include "rcdl/version.h"
 
 namespace nb = nanobind;
@@ -127,7 +135,15 @@ LbTuple lbToTuple(const rcdl::LetterboxInfo& lb) {
   return LbTuple(lb.scale, lb.padX, lb.padY, lb.srcW, lb.srcH, lb.dstW, lb.dstH);
 }
 
-rcdl::PixelFormat formatFromName(const std::string& n) {
+// Names of formats, codecs and rate-control modes are taken in any case: C++ and
+// MediaReader.info spell them "H264", "BGR888".
+std::string lower(std::string s) {
+  for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  return s;
+}
+
+rcdl::PixelFormat formatFromName(const std::string& name) {
+  const std::string n = lower(name);
   if (n == "rgb888") return rcdl::PixelFormat::RGB888;
   if (n == "bgr888") return rcdl::PixelFormat::BGR888;
   if (n == "rgba8888") return rcdl::PixelFormat::RGBA8888;
@@ -136,7 +152,7 @@ rcdl::PixelFormat formatFromName(const std::string& n) {
   if (n == "nv12") return rcdl::PixelFormat::NV12;
   if (n == "nv21") return rcdl::PixelFormat::NV21;
   if (n == "yuv420p") return rcdl::PixelFormat::YUV420P;
-  throw std::invalid_argument("unknown pixel format: " + n);
+  throw std::invalid_argument("unknown pixel format: " + name);
 }
 
 // dma-heap names as /dev/dma_heap/ spells them.
@@ -202,6 +218,29 @@ std::vector<rcdl::RectSpec> rectsFrom(nb::handle boxes, nb::handle colour, int t
   return out;
 }
 
+rcdl::TrackAnchor anchorFrom(const std::string& name) {
+  if (name == "center") return rcdl::TrackAnchor::kCenter;
+  if (name == "bottom_center") return rcdl::TrackAnchor::kBottomCenter;
+  throw std::invalid_argument("anchor: \"bottom_center\" or \"center\", not \"" + name + "\"");
+}
+rcdl::CountingConfig countingConfig(const std::string& anchor, float margin, double forget_after_s) {
+  rcdl::CountingConfig c;
+  c.anchor = anchorFrom(anchor);
+  c.margin = margin;
+  c.forget_after_s = forget_after_s;
+  return c;
+}
+rcdl::PointF pointFrom(const std::pair<float, float>& p) { return {p.first, p.second}; }
+const char* zoneEventName(rcdl::ZoneEventType t) noexcept {
+  switch (t) {
+    case rcdl::ZoneEventType::kEntered: return "entered";
+    case rcdl::ZoneEventType::kLeft: return "left";
+    case rcdl::ZoneEventType::kAppeared: return "appeared";
+    case rcdl::ZoneEventType::kVanished: return "vanished";
+  }
+  return "";
+}
+
 // The Python API names formats and codecs with the lower-case tokens
 // formatFromName()/codecFromName() accept, so a value read off an object can be
 // passed straight back in (`rcdl.letterbox(x, ..., src_fmt=frame.format)`).
@@ -242,10 +281,23 @@ rcdl::PreprocBackend backendFromName(const std::string& n) {
 
 // The Python layer spells the YUV side as two keyword arguments: `studio_range`
 // (True: studio swing, False: full range, None: what the frame says, studio swing
-// when it says nothing) and `matrix` ("bt601", "bt709", or "auto": the frame's).
-rcdl::YuvColorSpace yuvFromArgs(std::optional<bool> studio_range, const std::string& matrix) {
+// when it says nothing; or what VideoFrame.yuv_range gives: "studio", "full", "auto") and `matrix`
+// ("bt601", "bt709", or "auto": the frame's).
+using StudioRange = std::optional<std::variant<bool, std::string>>;
+
+rcdl::YuvColorSpace yuvFromArgs(const StudioRange& studio_range, const std::string& matrix) {
   rcdl::YuvColorSpace c;
-  if (studio_range) c.range = *studio_range ? rcdl::YuvRange::kStudioToFull : rcdl::YuvRange::kAsIs;
+  if (studio_range) {
+    if (const bool* b = std::get_if<bool>(&*studio_range)) {
+      c.range = *b ? rcdl::YuvRange::kStudioToFull : rcdl::YuvRange::kAsIs;
+    } else {
+      const std::string& n = std::get<std::string>(*studio_range);
+      if (n == "studio") c.range = rcdl::YuvRange::kStudioToFull;
+      else if (n == "full") c.range = rcdl::YuvRange::kAsIs;
+      else if (n != "auto")
+        throw std::invalid_argument("unknown studio_range: " + n + " (expected True, False, None, studio, full or auto)");
+    }
+  }
   if (matrix == "bt601") c.matrix = rcdl::YuvMatrix::kBt601;
   else if (matrix == "bt709") c.matrix = rcdl::YuvMatrix::kBt709;
   else if (matrix != "auto") throw std::invalid_argument("unknown YUV matrix: " + matrix + " (expected bt601, bt709 or auto)");
@@ -300,22 +352,24 @@ rcdl::ImageView viewFromArray(const Contig& a, int width, int height, const std:
   return v;
 }
 
-rcdl::VideoCodec codecFromName(const std::string& n) {
+rcdl::VideoCodec codecFromName(const std::string& name) {
+  const std::string n = lower(name);
   if (n == "h264") return rcdl::VideoCodec::H264;
   if (n == "h265" || n == "hevc") return rcdl::VideoCodec::H265;
   if (n == "vp8") return rcdl::VideoCodec::VP8;
   if (n == "vp9") return rcdl::VideoCodec::VP9;
   if (n == "av1") return rcdl::VideoCodec::AV1;
   if (n == "mjpeg" || n == "jpeg") return rcdl::VideoCodec::MJPEG;
-  throw std::invalid_argument("unknown video codec: " + n);
+  throw std::invalid_argument("unknown video codec: " + name);
 }
 
-rcdl::RcMode rcFromName(const std::string& n) {
+rcdl::RcMode rcFromName(const std::string& name) {
+  const std::string n = lower(name);
   if (n == "cbr") return rcdl::RcMode::Cbr;
   if (n == "vbr") return rcdl::RcMode::Vbr;
   if (n == "fixqp") return rcdl::RcMode::FixQp;
   if (n == "avbr") return rcdl::RcMode::AvBr;
-  throw std::invalid_argument("unknown rate-control mode: " + n);
+  throw std::invalid_argument("unknown rate-control mode: " + name);
 }
 
 // receive() shapes: None when nothing is ready, so a caller can poll in a loop.
@@ -888,10 +942,38 @@ struct PyMediaWriter : rcdl::MediaWriter {
   }
 };
 
+/// rcdl::Error -> rcdl.Error, a RuntimeError with the C++ exception's code().
+/// (nb::exception<> gives the class, but no attribute.) `cls` is the Python class.
+void raiseError(const std::exception_ptr& p, void* cls) {
+  try {
+    std::rethrow_exception(p);
+  } catch (const rcdl::Error& e) {
+    const char* what = e.what();
+    const nb::object text = nb::steal(PyUnicode_DecodeUTF8(what, static_cast<Py_ssize_t>(std::strlen(what)), "replace"));
+    const nb::object error = text.is_valid() ? nb::steal(PyObject_CallOneArg(static_cast<PyObject*>(cls), text.ptr()))
+                                             : nb::object();
+    const nb::object code = nb::steal(PyLong_FromLong(e.code()));
+    if (error.is_valid() && code.is_valid() && PyObject_SetAttrString(error.ptr(), "code", code.ptr()) == 0)
+      PyErr_SetObject(static_cast<PyObject*>(cls), error.ptr());
+  }
+}
+
 }  // namespace
 
 NB_MODULE(rcdl_py, m) {
   m.doc() = "RCDL — RKNPU inference & media library (compiled core)";
+
+  nb::dict members;
+  members["code"] = -1;
+  const nb::object error = nb::steal(PyErr_NewExceptionWithDoc(
+      "rcdl.Error",
+      "What RCDL raises when a model, a device or a vendor library fails. A RuntimeError; `code` is the error "
+      "code of the layer below (RKNN_ERR_*, MPP_ERR_*, IM_STATUS), -1 for RCDL's own checks. Wrong arguments are a "
+      "ValueError or TypeError.",
+      PyExc_RuntimeError, members.ptr()));
+  if (!error.is_valid()) throw nb::python_error();
+  m.attr("Error") = error;
+  nb::register_exception_translator(raiseError, error.ptr());  // (the module keeps the class)
   m.attr("__version__") = RCDL_VERSION_STRING;
   m.attr("WITH_RKNN") = rcdl::Engine::rknnSupported();
 
@@ -1092,7 +1174,7 @@ NB_MODULE(rcdl_py, m) {
       "letterbox",
       [](const Contig& src, int src_w, int src_h, const std::string& src_fmt, int dst_w,
          int dst_h, const std::string& dst_fmt, std::uint8_t pad, const std::string& backend,
-         std::optional<bool> studio_range, const std::string& matrix, int src_wstride, int src_hstride) {
+         const StudioRange& studio_range, const std::string& matrix, int src_wstride, int src_hstride) {
         const rcdl::YuvColorSpace color = yuvFromArgs(studio_range, matrix);
         const rcdl::ImageView sv = viewFromArray(src, src_w, src_h, src_fmt, src_wstride, src_hstride);
         const rcdl::PixelFormat df = formatFromName(dst_fmt);
@@ -1120,7 +1202,7 @@ NB_MODULE(rcdl_py, m) {
   m.def(
       "cvt_color",
       [](const Contig& src, int w, int h, const std::string& src_fmt, const std::string& dst_fmt,
-         const std::string& backend, std::optional<bool> studio_range, const std::string& matrix,
+         const std::string& backend, const StudioRange& studio_range, const std::string& matrix,
          int src_wstride, int src_hstride) {
         const rcdl::YuvColorSpace color = yuvFromArgs(studio_range, matrix);
         const rcdl::ImageView sv = viewFromArray(src, w, h, src_fmt, src_wstride, src_hstride);
@@ -1309,7 +1391,7 @@ NB_MODULE(rcdl_py, m) {
           "__init__",
           [](rcdl::DetectionPipeline* self, nb::handle engine_arg, const std::string& model_input,
              float conf_thresh, float iou_thresh, int max_dets, int num_classes,
-             bool apply_sigmoid, std::uint8_t pad, const std::string& backend, std::optional<bool> studio_range,
+             bool apply_sigmoid, std::uint8_t pad, const std::string& backend, const StudioRange& studio_range,
              const std::string& matrix) {
             rcdl::Engine& engine = engineFrom(engine_arg);
             rcdl::PipelineConfig cfg;
@@ -1333,7 +1415,7 @@ NB_MODULE(rcdl_py, m) {
       .def(
           "process",
           [](rcdl::DetectionPipeline& p, const Contig& img, int w, int h,
-             const std::string& fmt, int wstride, int hstride, std::optional<bool> studio_range,
+             const std::string& fmt, int wstride, int hstride, const StudioRange& studio_range,
              const std::string& matrix) {
             const rcdl::ImageView v = viewFromArray(img, w, h, fmt, wstride, hstride, yuvFromArgs(studio_range, matrix));
             nb::gil_scoped_release nogil;  // preproc + NPU infer + decode
@@ -1421,12 +1503,24 @@ NB_MODULE(rcdl_py, m) {
           "make_writable; its fd changes): boxes are (x1, y1, x2, y2) in "
           "frame pixels, color one (r, g, b) or one per box. Returns the backend that drew "
           "(\"cpu\" — the measured fast path — or \"rga\", which needs a system-dma32 pool)")
+      .def(
+          "draw_overlay",
+          [](rcdl::VideoFrame& f, const rcdl::Overlay& overlay) {
+            if (overlay.empty()) return;
+            nb::gil_scoped_release nogil;
+            f.makeWritable();  // (the decoder still predicts from its own buffer)
+            rcdl::drawOverlay(f.view(), overlay);
+          },
+          "overlay"_a,
+          "Draw an Overlay on the frame with the CPU. Like draw_rects, it first gives the frame a dma-buf "
+          "of its own; its fd changes")
       .def("make_writable", &rcdl::VideoFrame::makeWritable, nb::call_guard<nb::gil_scoped_release>(),
            "Give the frame a dma-buf of its own, copied by the hardware once, for code that writes to "
            "its fd: the decoder predicts the next frames from the buffer it handed out, and whatever "
            "is written there shows up in them. draw_rects does this itself; fd changes")
       .def("release", &rcdl::VideoFrame::reset,
            "Return the buffer to the decoder pool now; holding frames stalls decoding")
+      .def("reset", &rcdl::VideoFrame::reset, "The same as release(), under its C++ name")
       .def("__repr__", [](const rcdl::VideoFrame& f) { return f.describe(); })
       .def(
           "to_numpy",
@@ -1496,7 +1590,7 @@ NB_MODULE(rcdl_py, m) {
       .def(
           "letterbox",
           [](const rcdl::VideoFrame& f, int dst_w, int dst_h, const std::string& dst_fmt,
-             std::uint8_t pad, const std::string& backend, std::optional<bool> studio_range,
+             std::uint8_t pad, const std::string& backend, const StudioRange& studio_range,
              const std::string& matrix) {
             const rcdl::YuvColorSpace color = yuvFromArgs(studio_range, matrix);
             // Reads the VPU's buffer by fd — the frame is never copied to the
@@ -1770,7 +1864,7 @@ NB_MODULE(rcdl_py, m) {
           "__init__",
           [](rcdl::VideoEncoder* self, int width, int height, const std::string& codec,
              const std::string& fmt, int fps, int bitrate_kbps, int gop, const std::string& rc,
-             int qp, int profile, std::optional<bool> studio_range, const std::string& matrix) {
+             int qp, int profile, const StudioRange& studio_range, const std::string& matrix) {
             rcdl::VideoEncConfig c;
             c.yuv = yuvFromArgs(studio_range, matrix);
             c.codec = codecFromName(codec);
@@ -1789,8 +1883,7 @@ NB_MODULE(rcdl_py, m) {
           "bitrate_kbps"_a = 4000, "gop"_a = 0, "rc"_a = "cbr", "qp"_a = 0, "profile"_a = 100,
           "studio_range"_a = nb::none(), "matrix"_a = "auto",
           "studio_range / matrix: what the input's YUV is, written into the stream so that it reads back "
-          "as it was (a decoded frame's own: {\"studio\": True, \"full\": False}.get(frame.yuv_range), "
-          "frame.yuv_matrix); None / "
+          "as it was (a decoded frame's own: frame.yuv_range, frame.yuv_matrix); None / "
           "\"auto\": nothing written")
       .def(
           "feed",
@@ -1848,13 +1941,14 @@ NB_MODULE(rcdl_py, m) {
           "width"_a, "height"_a, "format"_a = "nv12", "quality"_a = 80)
       .def(
           "encode",
-          [](rcdl::JpegEncoder& j, const Contig& img, int w, int h, const std::string& fmt,
+          [](rcdl::JpegEncoder& j, const Contig& img, int w, int h, const std::optional<std::string>& fmt,
              int wstride, int hstride) {
-            // The encoder already knows its size; -1 means "use it", so a caller
-            // does not have to repeat what it passed to the constructor.
+            // The encoder already knows its size and format; -1 and None mean "use them",
+            // so a caller does not have to repeat what it passed to the constructor.
             if (w <= 0) w = j.width();
             if (h <= 0) h = j.height();
-            const rcdl::ImageView v = viewFromArray(img, w, h, fmt, wstride, hstride);
+            const rcdl::ImageView v =
+                viewFromArray(img, w, h, fmt ? *fmt : std::string(pyFormatName(j.format())), wstride, hstride);
             std::vector<std::uint8_t> out;
             {
               nb::gil_scoped_release nogil;
@@ -1862,8 +1956,8 @@ NB_MODULE(rcdl_py, m) {
             }
             return nb::bytes(reinterpret_cast<const char*>(out.data()), out.size());
           },
-          "image"_a, "w"_a = -1, "h"_a = -1, "fmt"_a = "nv12", "wstride"_a = 0,
-          "hstride"_a = 0)
+          "image"_a, "w"_a = -1, "h"_a = -1, "fmt"_a = nb::none(), "wstride"_a = 0,
+          "hstride"_a = 0, "One image as a JPEG file (bytes); fmt: what the encoder was made for")
       .def(
           "encode_frame",
           [](rcdl::JpegEncoder& j, const rcdl::VideoFrame& f) {
@@ -2008,6 +2102,13 @@ NB_MODULE(rcdl_py, m) {
 
   // --- tracking -----------------------------------------------------------------
   nb::class_<rcdl::Track>(m, "Track")
+      .def(
+          "__init__",
+          [](rcdl::Track* self, int id, float x1, float y1, float x2, float y2, float score, int class_id) {
+            new (self) rcdl::Track{id, x1, y1, x2, y2, score, class_id};
+          },
+          "track_id"_a, "x1"_a, "y1"_a, "x2"_a, "y2"_a, "score"_a = 1.0f, "class_id"_a = 0,
+          "A track of another tracker, for TrackHistory, LineCounter and ZoneCounter")
       .def_ro("track_id", &rcdl::Track::track_id)
       .def_ro("x1", &rcdl::Track::x1)
       .def_ro("y1", &rcdl::Track::y1)
@@ -2022,6 +2123,179 @@ NB_MODULE(rcdl_py, m) {
                       t.class_id, t.score, t.x1, t.y1, t.x2, t.y2);
         return std::string(buf);
       });
+
+  nb::class_<rcdl::TrackPrediction>(m, "TrackPrediction")
+      .def_ro("track_id", &rcdl::TrackPrediction::track_id)
+      .def_ro("class_id", &rcdl::TrackPrediction::class_id)
+      .def_ro("x1", &rcdl::TrackPrediction::x1)
+      .def_ro("y1", &rcdl::TrackPrediction::y1)
+      .def_ro("x2", &rcdl::TrackPrediction::x2)
+      .def_ro("y2", &rcdl::TrackPrediction::y2)
+      .def_ro("vx", &rcdl::TrackPrediction::vx, "Of the box's centre, pixels per second")
+      .def_ro("vy", &rcdl::TrackPrediction::vy)
+      .def_ro("spread_x", &rcdl::TrackPrediction::spread_x,
+              "How far off the centre may be, in pixels: the filter's own spread, a wide bound and not a measured error")
+      .def_ro("spread_y", &rcdl::TrackPrediction::spread_y)
+      .def_ro("unseen_s", &rcdl::TrackPrediction::unseen_s,
+              "How long the track had not been matched at the last update; 0: matched in it");
+
+  nb::class_<rcdl::TrackPoint>(m, "TrackPoint")
+      .def_ro("x", &rcdl::TrackPoint::x)
+      .def_ro("y", &rcdl::TrackPoint::y)
+      .def_ro("time_us", &rcdl::TrackPoint::time_us)
+      .def_ro("gap", &rcdl::TrackPoint::gap,
+              "The track was missing in an update between the point before and this one");
+
+  nb::class_<rcdl::TrackHistory>(m, "TrackHistory")
+      .def(
+          "__init__",
+          [](rcdl::TrackHistory* self, const std::string& anchor, int max_points, double max_age_s) {
+            new (self) rcdl::TrackHistory({anchorFrom(anchor), max_points, max_age_s});
+          },
+          "anchor"_a = "bottom_center", "max_points"_a = 64, "max_age_s"_a = 2.0,
+          "The latest points of every track, `max_points` at most and none older than `max_age_s`. `anchor` "
+          "is the point of the box: \"bottom_center\" or \"center\"")
+      .def("update", &rcdl::TrackHistory::update, "tracks"_a, "time_us"_a,
+           "Take a frame's tracks (also when there are none) and its time")
+      .def("path", &rcdl::TrackHistory::path, "track_id"_a, "A track's TrackPoints, oldest first; [] for an unknown id")
+      .def("ids", &rcdl::TrackHistory::ids, "The ids that have a path")
+      .def_prop_ro("now_us", &rcdl::TrackHistory::nowUs, "The last update's time, on the scale of TrackPoint.time_us")
+      .def("reset", &rcdl::TrackHistory::reset);
+
+  nb::class_<rcdl::LineCrossing>(m, "LineCrossing")
+      .def_ro("track_id", &rcdl::LineCrossing::track_id)
+      .def_ro("class_id", &rcdl::LineCrossing::class_id)
+      .def_prop_ro("direction",
+                   [](const rcdl::LineCrossing& c) { return c.direction == rcdl::LineDirection::kIn ? "in" : "out"; })
+      .def_ro("x", &rcdl::LineCrossing::x)
+      .def_ro("y", &rcdl::LineCrossing::y)
+      .def_ro("time_us", &rcdl::LineCrossing::time_us);
+  nb::class_<rcdl::LineCounts>(m, "LineCounts")
+      .def_ro("in_", &rcdl::LineCounts::in)
+      .def_ro("out", &rcdl::LineCounts::out)
+      .def("__repr__", [](const rcdl::LineCounts& c) {
+        return "LineCounts(in_=" + std::to_string(c.in) + ", out=" + std::to_string(c.out) + ")";
+      });
+  nb::class_<rcdl::LineCounter>(m, "LineCounter")
+      .def(
+          "__init__",
+          [](rcdl::LineCounter* self, std::pair<float, float> a, std::pair<float, float> b, const std::string& anchor,
+             float margin, double forget_after_s) {
+            new (self) rcdl::LineCounter(pointFrom(a), pointFrom(b), countingConfig(anchor, margin, forget_after_s));
+          },
+          "a"_a, "b"_a, "anchor"_a = "bottom_center", "margin"_a = 0.05f, "forget_after_s"_a = 2.0,
+          "Count the tracks crossing the segment from `a` to `b`, (x, y) each. \"in\" is from its right side to "
+          "its left, looking from a to b: upwards over a line drawn from left to right. A track has changed "
+          "sides once it is `margin` box sizes beyond the line")
+      .def("update", &rcdl::LineCounter::update, "tracks"_a, "time_us"_a,
+           "Take a frame's tracks (also when there are none) and its time; returns its LineCrossings")
+      .def_prop_ro("counts", &rcdl::LineCounter::counts)
+      .def_prop_ro("counts_by_class", [](const rcdl::LineCounter& c) { return c.countsByClass(); })
+      .def_prop_ro("track_count", &rcdl::LineCounter::trackCount, "Tracks remembered now")
+      .def("reset", &rcdl::LineCounter::reset);
+
+  nb::class_<rcdl::ZoneEvent>(m, "ZoneEvent")
+      .def_ro("track_id", &rcdl::ZoneEvent::track_id)
+      .def_ro("class_id", &rcdl::ZoneEvent::class_id)
+      .def_prop_ro("type", [](const rcdl::ZoneEvent& e) { return zoneEventName(e.type); },
+                   "\"entered\", \"left\", \"appeared\" (inside when first seen) or \"vanished\" (lost inside)")
+      .def_ro("time_us", &rcdl::ZoneEvent::time_us)
+      .def_ro("dwell_s", &rcdl::ZoneEvent::dwell_s, "How long the stay was, for \"left\" and \"vanished\"")
+      .def_ro("x", &rcdl::ZoneEvent::x, "Where the track was then: on the border, or where it was seen")
+      .def_ro("y", &rcdl::ZoneEvent::y);
+  nb::class_<rcdl::ZoneStay>(m, "ZoneStay")
+      .def_ro("track_id", &rcdl::ZoneStay::track_id)
+      .def_ro("class_id", &rcdl::ZoneStay::class_id)
+      .def_ro("since_us", &rcdl::ZoneStay::since_us)
+      .def_ro("dwell_s", &rcdl::ZoneStay::dwell_s, "Up to when the track was last seen");
+  nb::class_<rcdl::ZoneCounts>(m, "ZoneCounts")
+      .def_ro("entered", &rcdl::ZoneCounts::entered)
+      .def_ro("left", &rcdl::ZoneCounts::left)
+      .def_ro("appeared", &rcdl::ZoneCounts::appeared)
+      .def_ro("vanished", &rcdl::ZoneCounts::vanished)
+      .def_ro("inside", &rcdl::ZoneCounts::inside)
+      .def("__repr__", [](const rcdl::ZoneCounts& c) {
+        return "ZoneCounts(entered=" + std::to_string(c.entered) + ", left=" + std::to_string(c.left) + ", appeared=" +
+               std::to_string(c.appeared) + ", vanished=" + std::to_string(c.vanished) + ", inside=" +
+               std::to_string(c.inside) + ")";
+      });
+  nb::class_<rcdl::ZoneCounter>(m, "ZoneCounter")
+      .def(
+          "__init__",
+          [](rcdl::ZoneCounter* self, const std::vector<std::pair<float, float>>& polygon, const std::string& anchor,
+             float margin, double forget_after_s) {
+            std::vector<rcdl::PointF> p;
+            for (const auto& c : polygon) p.push_back(pointFrom(c));
+            new (self) rcdl::ZoneCounter(std::move(p), countingConfig(anchor, margin, forget_after_s));
+          },
+          "polygon"_a, "anchor"_a = "bottom_center", "margin"_a = 0.05f, "forget_after_s"_a = 2.0,
+          "Watch a polygon, [(x, y), ...] in order: who enters and leaves, who is inside, for how long. A track "
+          "has changed sides once it is `margin` box sizes beyond the border; one missing for longer than "
+          "`forget_after_s` is forgotten")
+      .def("update", &rcdl::ZoneCounter::update, "tracks"_a, "time_us"_a,
+           "Take a frame's tracks (also when there are none) and its time; returns its ZoneEvents")
+      .def("inside", &rcdl::ZoneCounter::inside, "The ZoneStays going on now")
+      .def_prop_ro("counts", &rcdl::ZoneCounter::counts, "entered + appeared - left - vanished = inside")
+      .def_prop_ro("counts_by_class", [](const rcdl::ZoneCounter& c) { return c.countsByClass(); })
+      .def_prop_ro("track_count", &rcdl::ZoneCounter::trackCount, "Tracks remembered now")
+      .def("reset", &rcdl::ZoneCounter::reset);
+
+  m.def("track_color", [](int id) {
+        const std::uint32_t c = rcdl::trackColor(id);
+        return nb::make_tuple(int(c & 0xFF), int((c >> 8) & 0xFF), int((c >> 16) & 0xFF));
+      }, "track_id"_a, "The (r, g, b) an Overlay draws a track in: always the same for an id");
+  nb::class_<rcdl::Overlay>(m, "Overlay")
+      .def(nb::init<>())
+      .def(
+          "add_path",
+          [](rcdl::Overlay& o, const std::vector<rcdl::TrackPoint>& path, nb::handle color, float thickness,
+             double fade_s, std::int64_t now_us) { o.addPath(path, abgrFrom(color), thickness, fade_s, now_us); },
+          "path"_a, "color"_a, "thickness"_a = 3.0f, "fade_s"_a = 0.0, "now_us"_a = 0,
+          "A path; it fades out over the `fade_s` seconds before `now_us` (0: opaque)")
+      .def("add_paths", &rcdl::Overlay::addPaths, "history"_a, "thickness"_a = 3.0f,
+           "Every path of a TrackHistory in its track's colour, fading out over its max_age_s")
+      .def(
+          "add_line",
+          [](rcdl::Overlay& o, const rcdl::LineCounter& l, nb::handle color, float thickness, int text_scale) {
+            o.addLine(l, abgrFrom(color), thickness, text_scale);
+          },
+          "line"_a, "color"_a = nb::make_tuple(255, 215, 0), "thickness"_a = 3.0f, "text_scale"_a = 3,
+          "A LineCounter's line, an arrow for the way in, and its counts")
+      .def(
+          "add_zone",
+          [](rcdl::Overlay& o, const rcdl::ZoneCounter& z, nb::handle color, float thickness, int text_scale) {
+            o.addZone(z, abgrFrom(color), thickness, text_scale);
+          },
+          "zone"_a, "color"_a = nb::make_tuple(0, 176, 255), "thickness"_a = 3.0f, "text_scale"_a = 3,
+          "A ZoneCounter's border and how many are inside")
+      .def(
+          "add_text",
+          [](rcdl::Overlay& o, const std::string& text, float x, float y, nb::handle color, int scale) {
+            o.addText(text, x, y, abgrFrom(color), scale);
+          },
+          "text"_a, "x"_a, "y"_a, "color"_a = nb::make_tuple(255, 255, 255), "scale"_a = 2,
+          "Text at (x, y), its top left corner; digits, capitals and simple punctuation")
+      .def_prop_ro("empty", &rcdl::Overlay::empty)
+      .def("clear", &rcdl::Overlay::clear)
+      .def("_lines", [](const rcdl::Overlay& o) {
+        nb::list out;
+        for (const auto& l : o.lines()) {
+          nb::list pts;
+          for (const auto& p : l.points) pts.append(nb::make_tuple(p.x, p.y));
+          out.append(nb::make_tuple(pts, l.opacity, l.abgr, l.thickness, l.closed));
+        }
+        return out;
+      });
+  m.def(
+      "draw_overlay",
+      [](nb::ndarray<nb::numpy, std::uint8_t, nb::c_contig, nb::device::cpu> img, int w, int h, const std::string& fmt,
+         const rcdl::Overlay& overlay) {
+        const rcdl::ImageView v = rcdl::hostView(img.data(), w, h, formatFromName(fmt));
+        if (img.size() < v.bytes()) throw std::invalid_argument("draw_overlay: the array is smaller than " + v.describe());
+        nb::gil_scoped_release nogil;
+        rcdl::drawOverlay(v, overlay);
+      },
+      "image"_a, "w"_a, "h"_a, "fmt"_a, "overlay"_a);
 
   nb::class_<rcdl::BoostConfig>(m, "BoostConfig")
       .def(nb::init<>())
@@ -2056,13 +2330,20 @@ NB_MODULE(rcdl_py, m) {
       .def(
           "update",
           [](rcdl::ByteTracker& t, const std::vector<rcdl::Detection>& dets,
-             const std::vector<std::vector<float>>& embeddings) {
+             const std::vector<std::vector<float>>& embeddings, std::optional<std::int64_t> time_us) {
+            if (time_us) return embeddings.empty() ? t.updateAt(*time_us, dets) : t.updateAt(*time_us, dets, embeddings);
             if (embeddings.empty()) return t.update(dets);
             return t.update(dets, embeddings);
           },
-          "detections"_a, "embeddings"_a = std::vector<std::vector<float>>(),
+          "detections"_a, "embeddings"_a = std::vector<std::vector<float>>(), "time_us"_a = nb::none(),
           "Advance one frame; returns the active tracks. `embeddings` runs parallel to "
-          "`detections` (an empty entry means geometry-only for that detection)")
+          "`detections` (an empty entry means geometry-only for that detection). `time_us` is the "
+          "frame's time (VideoFrame.pts_us): tracks then move by the time that has really passed, for "
+          "streams whose frames do not come evenly or are dropped; without it every call is one frame")
+      .def("predict", &rcdl::ByteTracker::predict, "ahead_s"_a, "include_lost"_a = false,
+           "Where the active tracks will be `ahead_s` seconds (0 to 60) after the last update, if they go on "
+           "as they move now: TrackPredictions. n frames are n / frame_rate. With `include_lost` also the "
+           "tracks being kept without a match")
       .def(
           "apply_camera_motion",
           [](rcdl::ByteTracker& t, const std::vector<float>& affine) {
@@ -2114,27 +2395,32 @@ NB_MODULE(rcdl_py, m) {
       .def(
           "process",
           [](rcdl::TrackingPipeline& p, const Contig& img, int w, int h, const std::string& fmt,
-             int wstride, int hstride, std::optional<bool> studio_range,
-             const std::string& matrix) {
+             int wstride, int hstride, const StudioRange& studio_range,
+             const std::string& matrix, std::optional<std::int64_t> time_us) {
             const rcdl::ImageView v = viewFromArray(img, w, h, fmt, wstride, hstride, yuvFromArgs(studio_range, matrix));
             nb::gil_scoped_release nogil;  // preproc + NPU infer + decode + assoc (+ ReID)
-            return p.process(v);
+            return time_us ? p.processAt(*time_us, v) : p.process(v);
           },
           "image"_a, "w"_a, "h"_a, "fmt"_a = "bgr888", "wstride"_a = 0, "hstride"_a = 0, "studio_range"_a = nb::none(), "matrix"_a = "auto",
-          "Detect and associate one frame; returns this frame's Tracks in source pixels")
+          "time_us"_a = nb::none(),
+          "Detect and associate one frame; returns this frame's Tracks in source pixels. `time_us` as in "
+          "ByteTracker.update")
       .def(
           "process_frame",
-          [](rcdl::TrackingPipeline& p, rcdl::VideoFrame& f) {
+          [](rcdl::TrackingPipeline& p, rcdl::VideoFrame& f, std::optional<std::int64_t> time_us) {
             nb::gil_scoped_release nogil;
-            return p.process(f);
+            return time_us ? p.processAt(*time_us, f) : p.process(f);
           },
-          "frame"_a,
-          "Track on a decoded VideoFrame. With ReID on, the frame is mapped so the "
+          "frame"_a, "time_us"_a = nb::none(),
+          "Pass `time_us=frame.pts_us` for a camera or whenever frames are left out: without it "
+          "every frame counts as one step, whatever its time. Track on a decoded VideoFrame. With ReID on, the frame is mapped so the "
           "CPU can read the crops; geometry-only tracking never touches it")
       .def("reset", &rcdl::TrackingPipeline::reset,
            "Drop every tracklet and restart ids at 1 (e.g. on a stream cut)")
       .def_prop_ro("last_detections", &rcdl::TrackingPipeline::lastDetections,
                    "This frame's detections BEFORE association")
+      .def_prop_ro("tracker", &rcdl::TrackingPipeline::tracker, nb::rv_policy::reference_internal,
+                   "The ByteTracker inside, for predict()")
       .def_prop_ro("has_reid", &rcdl::TrackingPipeline::hasReid)
       .def_prop_ro("last_embed_count", &rcdl::TrackingPipeline::lastEmbedCount,
                    "Crops embedded on the last frame (0 without ReID) — this is the term "
@@ -2167,7 +2453,7 @@ NB_MODULE(rcdl_py, m) {
   m.def(
       "reid_preprocess",
       [](const Contig& img, float x1, float y1, float x2, float y2, const std::string& fmt,
-         int out_w, int out_h, std::optional<bool> studio_range,
+         int out_w, int out_h, const StudioRange& studio_range,
              const std::string& matrix) {
         if (img.ndim() != 3 || img.shape(2) != 3) {
           throw std::invalid_argument("reid_preprocess: expected an (H, W, 3) uint8 array");
@@ -2284,7 +2570,7 @@ NB_MODULE(rcdl_py, m) {
       .def(
           "classify",
           [](rcdl::Classifier& c, const Contig& img, int w, int h, const std::string& fmt,
-             int wstride, int hstride, std::optional<bool> studio_range,
+             int wstride, int hstride, const StudioRange& studio_range,
              const std::string& matrix) {
             const rcdl::ImageView v = viewFromArray(img, w, h, fmt, wstride, hstride, yuvFromArgs(studio_range, matrix));
             nb::gil_scoped_release nogil;  // RGA crop+resize + NPU infer + decode
@@ -2404,7 +2690,7 @@ NB_MODULE(rcdl_py, m) {
       .def(
           "embed",
           [](rcdl::ImageEmbedder& e, const Contig& img, int w, int h, const std::string& fmt,
-             float x1, float y1, float x2, float y2, int wstride, int hstride, std::optional<bool> studio_range,
+             float x1, float y1, float x2, float y2, int wstride, int hstride, const StudioRange& studio_range,
              const std::string& matrix) {
             const rcdl::ImageView v = viewFromArray(img, w, h, fmt, wstride, hstride, yuvFromArgs(studio_range, matrix));
             std::vector<float> out;
@@ -2608,7 +2894,7 @@ NB_MODULE(rcdl_py, m) {
       .def(
           "process",
           [](PyInstanceSegmenter& p, const Contig& img, int w, int h, const std::string& fmt,
-             int wstride, int hstride, std::optional<bool> studio_range,
+             int wstride, int hstride, const StudioRange& studio_range,
              const std::string& matrix) {
             const rcdl::ImageView v = viewFromArray(img, w, h, fmt, wstride, hstride, yuvFromArgs(studio_range, matrix));
             nb::gil_scoped_release nogil;  // RGA letterbox + NPU infer + decode
@@ -2747,7 +3033,7 @@ NB_MODULE(rcdl_py, m) {
       .def(
           "process",
           [](PySegmenter& p, const Contig& img, int w, int h, const std::string& fmt, int wstride,
-             int hstride, std::optional<bool> studio_range,
+             int hstride, const StudioRange& studio_range,
              const std::string& matrix) {
             const rcdl::ImageView v = viewFromArray(img, w, h, fmt, wstride, hstride, yuvFromArgs(studio_range, matrix));
             nb::gil_scoped_release nogil;  // RGA letterbox + NPU infer + argmax
@@ -2916,7 +3202,7 @@ NB_MODULE(rcdl_py, m) {
       .def(
           "process",
           [](PyDepthEstimator& p, const Contig& img, int w, int h, const std::string& fmt,
-             int wstride, int hstride, std::optional<bool> studio_range,
+             int wstride, int hstride, const StudioRange& studio_range,
              const std::string& matrix) {
             const rcdl::ImageView v = viewFromArray(img, w, h, fmt, wstride, hstride, yuvFromArgs(studio_range, matrix));
             nb::gil_scoped_release nogil;  // RGA letterbox + NPU infer + decode
@@ -3101,7 +3387,7 @@ NB_MODULE(rcdl_py, m) {
           nb::keep_alive<1, 3>())
       .def(
           "process",
-          [](PyRtmo& p, const Contig& img, int w, int h, const std::string& fmt, int wstride, int hstride, std::optional<bool> studio_range,
+          [](PyRtmo& p, const Contig& img, int w, int h, const std::string& fmt, int wstride, int hstride, const StudioRange& studio_range,
              const std::string& matrix) {
             const rcdl::ImageView v = viewFromArray(img, w, h, fmt, wstride, hstride, yuvFromArgs(studio_range, matrix));
             nb::gil_scoped_release nogil;  // letterbox + both NPU builds + NMS
@@ -3154,7 +3440,7 @@ NB_MODULE(rcdl_py, m) {
       .def(
           "process",
           [](PyPoseEstimator& p, const Contig& img, int w, int h, const std::string& fmt,
-             int wstride, int hstride, std::optional<bool> studio_range,
+             int wstride, int hstride, const StudioRange& studio_range,
              const std::string& matrix) {
             const rcdl::ImageView v = viewFromArray(img, w, h, fmt, wstride, hstride, yuvFromArgs(studio_range, matrix));
             nb::gil_scoped_release nogil;  // RGA letterbox + NPU infer + decode
@@ -3379,7 +3665,7 @@ NB_MODULE(rcdl_py, m) {
       .def(
           "process",
           [](PyObbDetector& p, const Contig& img, int w, int h, const std::string& fmt,
-             int wstride, int hstride, std::optional<bool> studio_range,
+             int wstride, int hstride, const StudioRange& studio_range,
              const std::string& matrix) {
             const rcdl::ImageView v = viewFromArray(img, w, h, fmt, wstride, hstride, yuvFromArgs(studio_range, matrix));
             nb::gil_scoped_release nogil;  // RGA letterbox + NPU infer + decode
@@ -3459,7 +3745,7 @@ NB_MODULE(rcdl_py, m) {
       .def(
           "process",
           [](PyDetrDetector& p, const Contig& img, int w, int h, const std::string& fmt, int wstride,
-             int hstride, std::optional<bool> studio_range,
+             int hstride, const StudioRange& studio_range,
              const std::string& matrix) {
             const rcdl::ImageView v = viewFromArray(img, w, h, fmt, wstride, hstride, yuvFromArgs(studio_range, matrix));
             nb::gil_scoped_release nogil;  // resize + NPU infer + decode
@@ -3545,7 +3831,7 @@ NB_MODULE(rcdl_py, m) {
           nb::keep_alive<1, 4>(), nb::keep_alive<1, 5>(), nb::keep_alive<1, 6>())
       .def(
           "start_click",
-          [](TrackerTask& p, const Contig& img, int w, int h, float x, float y, const std::string& fmt, std::optional<bool> studio_range,
+          [](TrackerTask& p, const Contig& img, int w, int h, float x, float y, const std::string& fmt, const StudioRange& studio_range,
              const std::string& matrix) {
             const rcdl::ImageView v = viewFromArray(img, w, h, fmt, 0, 0, yuvFromArgs(studio_range, matrix));
             nb::gil_scoped_release nogil;
@@ -3557,7 +3843,7 @@ NB_MODULE(rcdl_py, m) {
       .def(
           "start_box",
           [](TrackerTask& p, const Contig& img, int w, int h, float x1, float y1, float x2, float y2,
-             const std::string& fmt, std::optional<bool> studio_range,
+             const std::string& fmt, const StudioRange& studio_range,
              const std::string& matrix) {
             const rcdl::ImageView v = viewFromArray(img, w, h, fmt, 0, 0, yuvFromArgs(studio_range, matrix));
             nb::gil_scoped_release nogil;
@@ -3568,7 +3854,7 @@ NB_MODULE(rcdl_py, m) {
           "Prompt with a box (source pixels) on this frame; its mask")
       .def(
           "track",
-          [](TrackerTask& p, const Contig& img, int w, int h, const std::string& fmt, std::optional<bool> studio_range,
+          [](TrackerTask& p, const Contig& img, int w, int h, const std::string& fmt, const StudioRange& studio_range,
              const std::string& matrix) {
             const rcdl::ImageView v = viewFromArray(img, w, h, fmt, 0, 0, yuvFromArgs(studio_range, matrix));
             nb::gil_scoped_release nogil;
@@ -3602,7 +3888,7 @@ NB_MODULE(rcdl_py, m) {
           "engine"_a, "model_input"_a = "rgb888", "backend"_a = "cpu", nb::keep_alive<1, 2>())
       .def(
           "process",
-          [](StereoTask& p, const Contig& left, const Contig& right, int w, int h, const std::string& fmt, std::optional<bool> studio_range,
+          [](StereoTask& p, const Contig& left, const Contig& right, int w, int h, const std::string& fmt, const StudioRange& studio_range,
              const std::string& matrix) {
             const rcdl::ImageView l = viewFromArray(left, w, h, fmt, 0, 0, yuvFromArgs(studio_range, matrix));
             const rcdl::ImageView r = viewFromArray(right, w, h, fmt, 0, 0, yuvFromArgs(studio_range, matrix));
@@ -3647,7 +3933,7 @@ NB_MODULE(rcdl_py, m) {
           "coco_category_ids"_a = true, "model_input"_a = "rgb888", "backend"_a = "auto", nb::keep_alive<1, 2>())
       .def(
           "process",
-          [](PyDetrSegmenter& p, const Contig& img, int w, int h, const std::string& fmt, int wstride, int hstride, std::optional<bool> studio_range,
+          [](PyDetrSegmenter& p, const Contig& img, int w, int h, const std::string& fmt, int wstride, int hstride, const StudioRange& studio_range,
              const std::string& matrix) {
             const rcdl::ImageView v = viewFromArray(img, w, h, fmt, wstride, hstride, yuvFromArgs(studio_range, matrix));
             nb::gil_scoped_release nogil;
@@ -3715,7 +4001,7 @@ NB_MODULE(rcdl_py, m) {
       .def(
           "process",
           [](PyBoxScoreDetector& p, const Contig& img, int w, int h, const std::string& fmt, int wstride,
-             int hstride, std::optional<bool> studio_range,
+             int hstride, const StudioRange& studio_range,
              const std::string& matrix) {
             const rcdl::ImageView v = viewFromArray(img, w, h, fmt, wstride, hstride, yuvFromArgs(studio_range, matrix));
             nb::gil_scoped_release nogil;  // resize + NPU infer + decode
@@ -3891,7 +4177,7 @@ NB_MODULE(rcdl_py, m) {
       .def(
           "process",
           [](PyTextDetector& p, const Contig& img, int w, int h, const std::string& fmt,
-             int wstride, int hstride, std::optional<bool> studio_range,
+             int wstride, int hstride, const StudioRange& studio_range,
              const std::string& matrix) {
             const rcdl::ImageView v = viewFromArray(img, w, h, fmt, wstride, hstride, yuvFromArgs(studio_range, matrix));
             nb::gil_scoped_release nogil;  // RGA letterbox + NPU infer + decode
@@ -3958,7 +4244,7 @@ NB_MODULE(rcdl_py, m) {
       .def(
           "process",
           [](PyTextRecognizer& p, const Contig& img, int w, int h, const std::string& fmt,
-             int wstride, int hstride, std::optional<bool> studio_range,
+             int wstride, int hstride, const StudioRange& studio_range,
              const std::string& matrix) {
             const rcdl::ImageView v = viewFromArray(img, w, h, fmt, wstride, hstride, yuvFromArgs(studio_range, matrix));
             nb::gil_scoped_release nogil;  // resize + NPU infer + CTC collapse
@@ -4044,7 +4330,7 @@ NB_MODULE(rcdl_py, m) {
       .def(
           "process",
           [](PyTextAngleClassifier& p, const Contig& img, int w, int h, const std::string& fmt,
-             int wstride, int hstride, std::optional<bool> studio_range,
+             int wstride, int hstride, const StudioRange& studio_range,
              const std::string& matrix) {
             const rcdl::ImageView v = viewFromArray(img, w, h, fmt, wstride, hstride, yuvFromArgs(studio_range, matrix));
             nb::gil_scoped_release nogil;  // RGA letterbox -> NPU -> argmax
@@ -4206,7 +4492,7 @@ NB_MODULE(rcdl_py, m) {
       .def(
           "embed",
           [](rcdl::FaceRecognizer& r, const Contig& img, int w, int h, const std::string& fmt,
-             const Contig& landmarks, std::optional<bool> studio_range,
+             const Contig& landmarks, const StudioRange& studio_range,
              const std::string& matrix) {
             float l[10];
             quadOrFive(landmarks, l, "FaceRecognizer.embed landmarks");
@@ -4224,7 +4510,7 @@ NB_MODULE(rcdl_py, m) {
       .def(
           "run_transform",
           [](rcdl::FaceRecognizer& r, const Contig& img, int w, int h, const std::string& fmt,
-             const std::vector<float>& m, std::optional<bool> studio_range,
+             const std::vector<float>& m, const StudioRange& studio_range,
              const std::string& matrix) {
             if (m.size() != 6) throw std::invalid_argument("run_transform: m must have 6 values (2x3)");
             const rcdl::ImageView v = viewFromArray(img, w, h, fmt, 0, 0, yuvFromArgs(studio_range, matrix));
@@ -4239,7 +4525,7 @@ NB_MODULE(rcdl_py, m) {
           "Run the model on the crop the 2x3 affine m (source to input pixels) takes; raw output")
       .def(
           "embed_aligned",
-          [](rcdl::FaceRecognizer& r, const Contig& img, int w, int h, const std::string& fmt, std::optional<bool> studio_range,
+          [](rcdl::FaceRecognizer& r, const Contig& img, int w, int h, const std::string& fmt, const StudioRange& studio_range,
              const std::string& matrix) {
             const rcdl::ImageView v = viewFromArray(img, w, h, fmt, 0, 0, yuvFromArgs(studio_range, matrix));
             std::vector<float> e;
@@ -4286,7 +4572,7 @@ NB_MODULE(rcdl_py, m) {
       .def(
           "process",
           [](PyFaceDetector& p, const Contig& img, int w, int h, const std::string& fmt,
-             int wstride, int hstride, std::optional<bool> studio_range,
+             int wstride, int hstride, const StudioRange& studio_range,
              const std::string& matrix) {
             const rcdl::ImageView v = viewFromArray(img, w, h, fmt, wstride, hstride, yuvFromArgs(studio_range, matrix));
             nb::gil_scoped_release nogil;  // RGA letterbox + NPU infer + decode
@@ -4746,7 +5032,7 @@ NB_MODULE(rcdl_py, m) {
       .def(
           "set_image",
           [](rcdl::PromptableSegmenter& p, const Contig& img, int w, int h,
-             const std::string& fmt, int wstride, int hstride, std::optional<bool> studio_range,
+             const std::string& fmt, int wstride, int hstride, const StudioRange& studio_range,
              const std::string& matrix) {
             const rcdl::ImageView v = viewFromArray(img, w, h, fmt, wstride, hstride, yuvFromArgs(studio_range, matrix));
             nb::gil_scoped_release nogil;  // letterbox + the ~300 ms encoder pass
@@ -4869,7 +5155,7 @@ NB_MODULE(rcdl_py, m) {
       .def(
           "estimate",
           [](rcdl::WholeBodyEstimator& e, const Contig& img, int w, int h,
-             const std::string& fmt, float x1, float y1, float x2, float y2, std::optional<bool> studio_range,
+             const std::string& fmt, float x1, float y1, float x2, float y2, const StudioRange& studio_range,
              const std::string& matrix) {
             const rcdl::ImageView v = viewFromArray(img, w, h, fmt, 0, 0, yuvFromArgs(studio_range, matrix));
             std::vector<rcdl::Keypoint> kp;
@@ -5365,7 +5651,7 @@ NB_MODULE(rcdl_py, m) {
       .def(
           "score",
           [](rcdl::FaceLiveness& l, const Contig& img, int w, int h, const std::string& fmt, float x1, float y1,
-             float x2, float y2, std::optional<bool> studio_range,
+             float x2, float y2, const StudioRange& studio_range,
              const std::string& matrix) {
             const rcdl::ImageView v = viewFromArray(img, w, h, fmt, 0, 0, yuvFromArgs(studio_range, matrix));
             nb::gil_scoped_release nogil;
@@ -5376,7 +5662,7 @@ NB_MODULE(rcdl_py, m) {
       .def(
           "probabilities",
           [](rcdl::FaceLiveness& l, const Contig& img, int w, int h, const std::string& fmt, float x1, float y1,
-             float x2, float y2, std::optional<bool> studio_range,
+             float x2, float y2, const StudioRange& studio_range,
              const std::string& matrix) {
             const rcdl::ImageView v = viewFromArray(img, w, h, fmt, 0, 0, yuvFromArgs(studio_range, matrix));
             std::vector<std::vector<float>> p;
@@ -6003,15 +6289,20 @@ NB_MODULE(rcdl_py, m) {
           "state"_a, "Returns the context to a saved one.")
       .def(
           "feed",
-          [](rcdl::llm::Model& x, const std::vector<int32_t>& ids) {
+          [](rcdl::llm::Model& x, const std::vector<int32_t>& ids, const std::function<bool()>& cancelled)
+              -> std::optional<nb::ndarray<nb::numpy, float>> {
             const float* l;
             {
               nb::gil_scoped_release nogil;
-              l = x.feed(ids.data(), static_cast<int>(ids.size()));
+              const int n = static_cast<int>(ids.size());
+              l = cancelled ? x.feedCancellable(ids.data(), n, cancelled) : x.feed(ids.data(), n);
             }
+            if (!l) return std::nullopt;
             return ownedArray<float>(l, {static_cast<size_t>(x.info().vocab)});
           },
-          "ids"_a, "Appends tokens to the context -> the logits after the last (float32 [vocab]).")
+          "ids"_a, "cancelled"_a = nb::none(),
+          "Appends tokens -> last logits (float32 [vocab]). On one board, cancelled() is checked at block "
+          "boundaries. True clears this sequence and returns None.")
       .def(
           "feed_embeddings",
           [](rcdl::llm::Model& x, nb::ndarray<const float, nb::ndim<2>, nb::c_contig, nb::device::cpu> rows,
@@ -6044,7 +6335,8 @@ NB_MODULE(rcdl_py, m) {
           [](rcdl::llm::Model& x, nb::ndarray<const int32_t, nb::ndim<1>, nb::c_contig, nb::device::cpu> ids,
              nb::ndarray<const float, nb::ndim<2>, nb::c_contig, nb::device::cpu> rows,
              nb::ndarray<const int32_t, nb::ndim<2>, nb::c_contig, nb::device::cpu> pos3, int32_t placeholder,
-             std::optional<nb::ndarray<const float, nb::ndim<3>, nb::c_contig, nb::device::cpu>> deepstack) {
+             std::optional<nb::ndarray<const float, nb::ndim<3>, nb::c_contig, nb::device::cpu>> deepstack,
+             const std::function<bool()>& cancelled) -> std::optional<nb::ndarray<nb::numpy, float>> {
             const int n = static_cast<int>(ids.shape(0));
             const size_t H = static_cast<size_t>(x.info().hidden);
             size_t given = 0;
@@ -6062,14 +6354,17 @@ NB_MODULE(rcdl_py, m) {
             const float* l;
             {
               nb::gil_scoped_release nogil;
-              l = x.feedMixedDeepStack(ids.data(), n, rows.data(), pos3.data(), placeholder, ds_ptr, ds_num);
+              l = cancelled ? x.feedMixedCancellable(ids.data(), n, rows.data(), pos3.data(), placeholder,
+                                                     cancelled, ds_ptr, ds_num)
+                            : x.feedMixedDeepStack(ids.data(), n, rows.data(), pos3.data(), placeholder, ds_ptr, ds_num);
             }
+            if (!l) return std::nullopt;
             return ownedArray<float>(l, {static_cast<size_t>(x.info().vocab)});
           },
-          "ids"_a, "rows"_a, "pos3"_a, "placeholder"_a, "deepstack"_a = nb::none(),
+          "ids"_a, "rows"_a, "pos3"_a, "placeholder"_a, "deepstack"_a = nb::none(), "cancelled"_a = nb::none(),
           "Tokens and given rows (an image's: a negative id each, in order) in one prompt, at rotary positions pos3 "
           "([n, 3] int32), optionally with DeepStack features ([layers, one per negative id, hidden] float32) -> "
-          "the logits after the last.")
+          "the logits after the last. Cancellation works as in feed().")
       .def_prop_ro("rope_position", &rcdl::llm::Model::ropePosition)
       .def(
           "encode",
@@ -6146,14 +6441,18 @@ NB_MODULE(rcdl_py, m) {
           "ids"_a, "Appends tokens -> the logits after every one (float32 [n, vocab]); needs all_logits.")
       .def(
           "feed_sample",
-          [](rcdl::llm::Model& x, const std::vector<int32_t>& ids, rcdl::llm::Sampler& s) {
+          [](rcdl::llm::Model& x, const std::vector<int32_t>& ids, rcdl::llm::Sampler& s,
+             const std::function<bool()>& cancelled) -> std::optional<int> {
             nb::gil_scoped_release nogil;
-            const float* l = x.feed(ids.data(), static_cast<int>(ids.size()));
+            const int n = static_cast<int>(ids.size());
+            const float* l = cancelled ? x.feedCancellable(ids.data(), n, cancelled) : x.feed(ids.data(), n);
+            if (!l) return std::nullopt;
             const int id = s.pick([l](int i) { return l[i]; }, x.info().vocab);
             if (id >= 0) s.record(id);
             return id;
           },
-          "ids"_a, "sampler"_a, "Appends tokens, then picks the next one with `sampler` (not fed yet).")
+          "ids"_a, "sampler"_a, "cancelled"_a = nb::none(),
+          "Appends tokens and picks the next one. Cancellation works as in feed() and skips sampling.")
       .def(
           "sample",
           [](rcdl::llm::Model& x, rcdl::llm::Sampler& s) {

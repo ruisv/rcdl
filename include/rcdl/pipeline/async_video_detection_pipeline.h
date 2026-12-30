@@ -74,7 +74,8 @@ struct VideoAsyncConfig {
 ///   while (p.next(dets)) { /* the reorder tail and the frames in flight */ }
 ///
 /// A caller that drains on a SEPARATE thread has no such constraint and may
-/// pass a negative timeout to make submit() block until the bytes land.
+/// pass a negative timeout to make submit() block until the bytes land. One thread submits, one
+/// takes the results; not two for either.
 class AsyncVideoDetectionPipeline {
  public:
   /// Duplicate `engine` into the detector's context pool and start the decoder

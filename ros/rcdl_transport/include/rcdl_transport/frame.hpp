@@ -63,7 +63,7 @@ void toImage(const FramePtr& frame, sensor_msgs::msg::Image& out);
 /// sensor_msgs' encoding name of an RCDL pixel format ("" when it has none), and back.
 std::string encodingOf(rcdl::PixelFormat format);
 rcdl::PixelFormat formatOf(const std::string& encoding);
-/// RCDL's own name of a pixel format (rcdl::formatName), parsed.
+/// RCDL's own name of a pixel format (rcdl::formatName), parsed; in any case.
 rcdl::PixelFormat formatFromName(const std::string& name);
 
 /// What tells this machine (this boot of it) from another.

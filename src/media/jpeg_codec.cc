@@ -199,6 +199,7 @@ struct JpegEncoder::Impl {
   VideoEncoder enc;
   int width;
   int height;
+  PixelFormat format;
   /// encode() is a feed AND a drain, so it is one transaction: two threads
   /// sharing the encoder would otherwise collect each other's images. The
   /// header promises nothing about concurrency here, and serialising is
@@ -206,7 +207,7 @@ struct JpegEncoder::Impl {
   std::mutex mu;
 
   explicit Impl(const JpegEncConfig& cfg)
-      : enc(toEncConfig(cfg)), width(cfg.width), height(cfg.height) {}
+      : enc(toEncConfig(cfg)), width(cfg.width), height(cfg.height), format(cfg.format) {}
 };
 
 JpegEncoder::JpegEncoder(const JpegEncConfig& cfg) {
@@ -247,6 +248,7 @@ void JpegEncoder::encodeToFile(const ImageView& src, const std::string& path) {
 }
 
 int JpegEncoder::width() const noexcept { return impl_->width; }
+PixelFormat JpegEncoder::format() const noexcept { return impl_->format; }
 int JpegEncoder::height() const noexcept { return impl_->height; }
 
 // ---------------------------------------------------------------------------
@@ -547,6 +549,7 @@ void JpegEncoder::encodeToFile(const ImageView&, const std::string&) {
   throw Error(-1, mpp::kUnavailable);
 }
 int JpegEncoder::width() const noexcept { return 0; }
+PixelFormat JpegEncoder::format() const noexcept { return PixelFormat::Unknown; }
 int JpegEncoder::height() const noexcept { return 0; }
 
 JpegDecoder::JpegDecoder(PixelFormat) { throw Error(-1, mpp::kUnavailable); }

@@ -13,6 +13,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -120,6 +121,7 @@ struct Timing {
   int spec_steps = 0, spec_accepted = 0;  // speculative steps, and the ones whose draft was taken
 };
 
+/// THREADING: one thread at a time uses a Model; its worker threads are its own.
 class Model {
  public:
   /// Loads `dir` (a converted model directory).
@@ -139,6 +141,19 @@ class Model {
   /// or one token: decoding) and returns the logits that follow the last
   /// (info().vocab floats, valid until the next call).
   const float* feed(const int32_t* ids, int n);
+  /// Like feed(), with a cancellation check before starting and after each
+  /// prefill_chunk (including the last, possibly short, block). The check
+  /// runs on the calling thread, even with overlap enabled. It must be quick
+  /// and must not call the model. For cancellation from another thread use
+  /// e.g. a lambda that reads an atomic flag.
+  ///
+  /// On true, discards any overlapping work and returns nullptr without
+  /// starting another block. Only the current sequence is emptied, including
+  /// the context it had before the call. position() and ropePosition() are
+  /// zero, logits() are zero and lastHidden() is empty. Saved states and
+  /// other sequences remain usable. A throwing check leaves the same state
+  /// and propagates its exception. Requires a single board.
+  const float* feedCancellable(const int32_t* ids, int n, const std::function<bool()>& cancelled);
   /// Appends `n` tokens and writes the logits after every one of them,
   /// [n][vocab] floats. Needs LoadOptions::all_logits.
   void feedAll(const int32_t* ids, int n, float* logits);
@@ -185,6 +200,11 @@ class Model {
   /// As feedMixed, with additional image rows in [layers, negative IDs, hidden] order.
   const float* feedMixedDeepStack(const int32_t* ids, int n, const float* rows, const int32_t* pos3, int32_t placeholder,
                                   const float* deepstack, int num_deepstack);
+
+  /// As feedMixedDeepStack, with feedCancellable's checks and reset on cancellation.
+  const float* feedMixedCancellable(const int32_t* ids, int n, const float* rows, const int32_t* pos3,
+                                    int32_t placeholder, const std::function<bool()>& cancelled,
+                                    const float* deepstack = nullptr, int num_deepstack = 0);
 
   /// Internal, as are the three calls after it: a session over a sliding window (video).
   /// They throw for a model with sliding-window, short-convolution or looped layers, with its

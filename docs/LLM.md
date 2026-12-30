@@ -389,7 +389,7 @@ keeps at most two of its own, besides the one at its system prompt.
 | `npu_core` | −1 | −1 uses all the NPU cores; 0, 1 or 2 (an RK3576: 0 or 1) runs on that core alone ([sharing the NPU](#sharing-the-npu-with-vision-models)) |
 | `overlap` | True | a prompt of more than one block runs two blocks at once, a layer apart ([How it works](#how-it-works)): the same results, faster; False feeds one block at a time |
 | `npu_attention` | True | a prompt over a context of 1024 tokens or more computes its attention's matrix products on the NPU, in float16 ([How it works](#how-it-works)); False keeps all of it on the CPU, and the NPU memory for the cache's copy |
-| `prefix_cache` | 4 | how many contexts are saved to continue from (0 saves none) |
+| `prefix_cache` | 4 | how many contexts are saved to continue from (0 saves none). Each takes memory; the server's `--prefix-cache` is 8, as it serves several conversations |
 | `front` | `""` | `"host:port"`: the model's first layers run on another board ([one model over two boards](#one-model-over-two-boards)) |
 | `threads` | 4 | the CPU worker threads, pinned to the big cores (`pin_threads=True`) |
 | `prefill_chunk` | 64 | how many prompt tokens are fed to the NPU at once |
@@ -402,8 +402,14 @@ The model's methods:
 - `chat_message(...)` returns the reply as a message: `content`, plus `reasoning_content` and
   `tool_calls` when the reply has them.
 - `stream_chat(...)` yields the reply's raw text as it is written.
+- `reply(...)` gives it with the thinking apart from the text, and stop texts: iterate for `("reasoning" | "content", text)`,
+  then read `message` (tool calls included), `finish_reason`, `prompt_tokens`, `cached_tokens`, `new_tokens` and
+  `thinking_tokens`. Call `cancel()` from any thread to stop at the next prompt block boundary
+  (`prefill_chunk`, 64 tokens by default) or generated token. The client of a server,
+  `rcdl.llm.client.reply()`, ends iteration immediately once connected or once the connection attempt fails.
 - `generate(prompt, ...)` and `stream(prompt, ...)` take a raw prompt, without the chat template.
-- `generate_ids(ids, ...)` works on token ids.
+- `generate_ids(ids, ...)` works on token ids. It and the streaming methods accept
+  `cancelled=event.is_set` for a `threading.Event` that another thread can set.
 - `encode(text)` and `decode(ids)` convert between text and token ids. `chat_prompt(messages)`
   returns the prompt the chat template renders.
 - `reset()` empties the context. `position` is how many tokens the context holds.
@@ -414,10 +420,32 @@ The model's methods:
   - `save()` and `restore(state)` save and restore a context;
   - `timing()` shows where the time went.
 
+**Cancelling a prompt.** On one board, `reply.cancel()`, a batch job's `close()` and
+`cancelled` stop prefill after at most the current block. The engine discards any work on the
+overlapping block and clears the current sequence. Other sequences and complete saved prefixes
+are still usable. The same applies to image rows and speculative models. Image encoding itself
+finishes the current image. With `front` (a model split across boards), an ongoing feed finishes
+before cancellation takes effect.
+
+In C++, use `Model::feedCancellable` or `feedMixedCancellable` with a quick check such as
+`[&] { return stop.load(); }` for an atomic flag. In Python the native `feed`, `feed_sample`
+and `feed_mixed` take `cancelled`. These low-level options require one board. The check
+runs on the thread calling the model and must never call the model itself. Cancellation returns `nullptr`
+in C++ or `None` in Python, without sampling a token.
+
 The chat template is the model's own, rendered in Python. The tests check it byte for byte
 against the checkpoint's Jinja template.
 
 ## An OpenAI-compatible server
+
+The server checks for a disconnect during prefill and generation, even before writing a
+response. This applies to both completion endpoints with or without streaming or batching.
+Keep the sending side of the connection open until the reply arrives. The server treats an
+end of input as cancellation.
+
+The server closes a connection when a single response write takes longer than 30 seconds.
+Use `--write-timeout SECONDS` to change that limit. It applies separately to each write,
+including each streaming event. A slow generation or a long prompt does not consume this limit.
 
 ```bash
 python -m rcdl.llm.serve qwen3.5-0.8b-w8 --host 0.0.0.0 --port 8000 --api-key change-me

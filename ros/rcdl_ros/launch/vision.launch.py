@@ -15,6 +15,10 @@ results: detect, segment and obb on /detections (segment also /mask), pose on /p
 frames (/overlay/image). `extra` sets the task node's other parameters, e.g.
 extra:="keypoint_decode=cell_relative_whole" for yolo26n-pose, extra:="decoder=detr" for RF-DETR,
 extra:="recognition_model=ppocrv4_rec_rk3588.rnpu,dictionary=ppocr_keys_v1_6625.txt" for text.
+With task:=track, line:="0,540,1920,540" (x, y of its two ends, in pixels) and zone:="600,600,1300,600,..."
+(three corners or more) add a track_counter: /track_events, /track_counts. An overlay then draws them with
+their numbers, and with paths:=true the way each track has come. More lines and zones: the
+track_counter's own parameters.
 Every node runs in one process; `separate:=true` gives each its own. Frames are not copied
 either way. `autostart:=false` leaves every node unconfigured, for a lifecycle manager.
 """
@@ -52,6 +56,17 @@ def _value(text):
     return text
 
 
+def _points(name, text, least, most):
+    """The numbers of line:= or zone:=, checked."""
+    try:
+        v = [float(x) for x in text.split(",")]
+    except ValueError:
+        v = []
+    if len(v) % 2 or not least <= len(v) // 2 <= most:
+        raise RuntimeError(f"{name}:={text}: x,y,x,y,... of " + ("two ends" if most == 2 else "three corners or more"))
+    return v
+
+
 def _nodes(context):
     arg = lambda name: LaunchConfiguration(name).perform(context)  # noqa: E731
     task = arg("task")
@@ -71,13 +86,24 @@ def _nodes(context):
     else:
         raise RuntimeError("give video:=<a .h264 / .h265 file> or camera:=/dev/videoN")
     specs = [source, (exe, plugin, params, [])]
+    counter = {}
+    for kind, least, most in (("line", 2, 2), ("zone", 3, 10000)):
+        if arg(kind):
+            counter[kind + "s"] = [kind]
+            counter[kind + ".points"] = _points(kind, arg(kind), least, most)
+    paths = arg("paths").lower() in ("1", "true", "yes")
+    if (counter or paths) and task != "track":
+        raise RuntimeError("line:=, zone:= and paths:= are for task:=track")
+    if counter:
+        specs.append(("track_counter", "rcdl_ros::TrackCounter", counter, []))
     autostart = arg("autostart").lower() in ("1", "true", "yes")
     for _, _, p, _ in specs:
         p["autostart"] = autostart
     if arg("overlay").lower() in ("1", "true", "yes"):
         if not boxes:
             raise RuntimeError(f"overlay:=true: task {task} has no boxes to draw")
-        specs.append(("overlay", "rcdl_ros::Overlay", {"autostart": autostart}, [("detections", boxes), ("image_out", "overlay/image"),
+        drawn = {"autostart": autostart, "draw_paths": paths, "draw_counts": bool(counter)}
+        specs.append(("overlay", "rcdl_ros::Overlay", drawn, [("detections", boxes), ("image_out", "overlay/image"),
                                                            ("image_out/rcdl", "overlay/image/rcdl")]))
     # The source last: frames flow from the moment it is up, and a container busy with them may not get
     # round to loading another component.
@@ -102,6 +128,9 @@ def generate_launch_description():
         DeclareLaunchArgument("format", default_value="auto", description="(camera) nv12 | nv21 | bgr24 | rgb24 | grey | mjpeg | yuyv"),
         DeclareLaunchArgument("fps", default_value="30.0", description="frames a second; 0: (video) as fast as it goes"),
         DeclareLaunchArgument("overlay", default_value="false", description="draw the boxes on the frames"),
+        DeclareLaunchArgument("line", default_value="", description="(track) count at this line: x,y,x,y"),
+        DeclareLaunchArgument("zone", default_value="", description="(track) and in this zone: x,y,x,y,x,y,..."),
+        DeclareLaunchArgument("paths", default_value="false", description="(track, with overlay) draw the tracks' paths"),
         DeclareLaunchArgument("separate", default_value="false", description="one process per node"),
         DeclareLaunchArgument("extra", default_value="", description="the task node's other parameters: k=v,k=v"),
         DeclareLaunchArgument("autostart", default_value="true",

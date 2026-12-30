@@ -2,6 +2,7 @@
 #include "rcdl_transport/frame.hpp"
 
 #include <linux/dma-buf.h>
+#include <strings.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -98,7 +99,7 @@ rcdl::PixelFormat formatFromName(const std::string& name) {
   for (rcdl::PixelFormat f : {rcdl::PixelFormat::RGB888, rcdl::PixelFormat::BGR888, rcdl::PixelFormat::RGBA8888,
                               rcdl::PixelFormat::BGRA8888, rcdl::PixelFormat::GRAY8, rcdl::PixelFormat::NV12,
                               rcdl::PixelFormat::NV21, rcdl::PixelFormat::YUV420P})
-    if (name == rcdl::formatName(f)) return f;
+    if (::strcasecmp(name.c_str(), rcdl::formatName(f)) == 0) return f;
   return rcdl::PixelFormat::Unknown;
 }
 

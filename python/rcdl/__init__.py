@@ -23,6 +23,7 @@ except ImportError as _e:
         ) from _e
     raise
 from rcdl_py import (
+    Error,
     MoonshineConfig,
     KokoroConfig,
     KokoroFrontend,
@@ -180,6 +181,18 @@ from rcdl_py import (
     JpegDecoder,
     JpegEncoder,
     Track,
+    TrackPrediction,
+    TrackPoint,
+    TrackHistory,
+    LineCounter,
+    LineCounts,
+    LineCrossing,
+    ZoneCounter,
+    ZoneCounts,
+    ZoneEvent,
+    ZoneStay,
+    Overlay,
+    track_color,
     VideoDecoder,
     VideoEncoder,
     VideoFrame,
@@ -206,6 +219,7 @@ __version__ = rcdl_py.__version__
 WITH_RKNN = rcdl_py.WITH_RKNN
 
 __all__ = [
+    "Error",
     "Engine",
     "Detection",
     "DetectionPipeline",
@@ -240,6 +254,19 @@ __all__ = [
     "ByteTrackConfig",
     "BoostConfig",
     "Track",
+    "TrackPrediction",
+    "TrackPoint",
+    "TrackHistory",
+    "LineCounter",
+    "LineCounts",
+    "LineCrossing",
+    "ZoneCounter",
+    "ZoneCounts",
+    "ZoneEvent",
+    "ZoneStay",
+    "Overlay",
+    "draw_overlay",
+    "track_color",
     "cosine_similarity",
     "normalize_embedding",
     "reid_preprocess",
@@ -1008,13 +1035,14 @@ _PACKED_CHANNELS = {"rgb888": 3, "bgr888": 3, "rgba8888": 4, "bgra8888": 4, "gra
 def _as_buffer(img: np.ndarray, fmt: str) -> tuple[np.ndarray, int, int]:
     """Flatten an image array to (bytes, width, height) for the compiled layer."""
     a = np.ascontiguousarray(img, dtype=np.uint8)
-    if fmt in _PACKED_CHANNELS:
+    channels = _PACKED_CHANNELS.get(fmt.lower())
+    if channels:
         if a.ndim == 2:
             h, w = a.shape
         elif a.ndim == 3:
             h, w = a.shape[0], a.shape[1]
-            if a.shape[2] != _PACKED_CHANNELS[fmt]:
-                raise ValueError(f"{fmt} expects {_PACKED_CHANNELS[fmt]} channels, got {a.shape[2]}")
+            if a.shape[2] != channels:
+                raise ValueError(f"{fmt} expects {channels} channels, got {a.shape[2]}")
         else:
             raise ValueError(f"{fmt} expects a 2-D or 3-D array, got {a.ndim}-D")
         return a.reshape(-1), w, h
@@ -1027,8 +1055,8 @@ def _as_buffer(img: np.ndarray, fmt: str) -> tuple[np.ndarray, int, int]:
 
 def _unpack(buf: np.ndarray, w: int, h: int, wstride: int, fmt: str) -> np.ndarray:
     """Shape a flat destination buffer back into a numpy image, dropping padding."""
-    if fmt in _PACKED_CHANNELS:
-        c = _PACKED_CHANNELS[fmt]
+    c = _PACKED_CHANNELS.get(fmt.lower())
+    if c:
         img = buf.reshape(h, wstride, c)[:, :w, :]
         return img[:, :, 0] if c == 1 else img
     return buf.reshape(h * 3 // 2, wstride)[:, :w]
@@ -1041,7 +1069,8 @@ def letterbox(img, dst_w, dst_h, src_fmt="bgr888", dst_fmt="rgb888", pad=114,
     ``backend`` is "auto" (RGA when the hardware accepts the request, CPU
     otherwise), "rga" (raise if it cannot) or "cpu".
 
-    ``studio_range`` (True: studio swing, False: full range) and ``matrix``
+    ``studio_range`` (True: studio swing, False: full range; or a frame's own
+    ``yuv_range``: "studio", "full" or "auto") and ``matrix``
     ("bt601" or "bt709") describe the YUV side of any colour conversion the
     formats imply. Left as None / "auto" they are what the image says it is (a
     decoded frame carries what its stream signals); a numpy buffer says nothing,
@@ -1078,11 +1107,21 @@ def detect(pipeline: DetectionPipeline, img, fmt: str = "bgr888"):
 # in HxWxC numpy land, exactly as `detect()` does.
 
 
-def track(pipeline: TrackingPipeline, img, fmt: str = "bgr888"):
+def track(pipeline: TrackingPipeline, img, fmt: str = "bgr888", time_us: "int | None" = None):
     """Detect and associate one numpy frame. Returns this frame's Tracks, each
-    with a stable ``track_id``, in source pixels."""
+    with a stable ``track_id``, in source pixels. ``time_us``: the frame's time, for frames
+    that do not come evenly (see :meth:`ByteTracker.update`)."""
     flat, w, h = _as_buffer(img, fmt)
-    return pipeline.process(flat, w, h, fmt)
+    return pipeline.process(flat, w, h, fmt, time_us=time_us)
+
+
+def draw_overlay(img: np.ndarray, overlay: Overlay, fmt: str = "bgr888") -> None:
+    """Draw an :class:`Overlay` on a numpy image, in place. (On a :class:`VideoFrame`:
+    ``frame.draw_overlay(overlay)``.)"""
+    if not isinstance(img, np.ndarray) or img.dtype != np.uint8 or not img.flags.c_contiguous or not img.flags.writeable:
+        raise ValueError("draw_overlay draws in place: it needs a writable, contiguous uint8 array")
+    flat, w, h = _as_buffer(img, fmt)
+    rcdl_py.draw_overlay(flat, w, h, fmt, overlay)
 
 
 def classify(classifier: Classifier, img, fmt: str = "bgr888"):

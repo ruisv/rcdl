@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <memory>
 #include <vector>
 
@@ -58,6 +59,18 @@ struct Track {
   float x1, y1, x2, y2;  ///< tlbr box (Kalman-filtered current estimate)
   float score;    ///< score of the detection last associated to this track
   int class_id;   ///< class of the last associated detection (passed through)
+};
+
+/// Where a track will be (ByteTracker::predict), in ORIGINAL-image pixels.
+struct TrackPrediction {
+  int track_id;
+  int class_id;
+  float x1, y1, x2, y2;  ///< the box then; it moves, and keeps about its size
+  float vx, vy;          ///< how the box's centre moves, pixels per second
+  /// How far off the centre may be, in pixels: the filter's own spread, a wide bound and not a
+  /// measured error. With a fixed camera the truth is usually many times closer.
+  float spread_x, spread_y;
+  double unseen_s;       ///< how long the track had not been matched at the last update; 0: matched in it
 };
 
 /// BoostTrack++ additions, layered on top of the BoT-SORT association above.
@@ -193,6 +206,27 @@ class ByteTracker {
   /// ragged embedding list would otherwise degrade matching invisibly.
   std::vector<Track> update(const std::vector<Detection>& detections,
                             const std::vector<std::vector<float>>& embeddings);
+
+  /// The same with the frame's time (microseconds, as VideoFrame::ptsUs() gives it), for streams
+  /// whose frames do not come evenly or are dropped: every track is moved by the time that has
+  /// really passed, and a lost one is kept for `track_buffer / 30` seconds. n frames left out come
+  /// to the same as n updates without a detection. With evenly spaced times at `frame_rate` this is
+  /// update(); the two may be mixed, update() counting as one frame.
+  ///
+  /// No time (below zero), or one that has not advanced (a file that starts over, a reconnect),
+  /// counts as one frame; the next time that is known covers the frames without one. A zero after a
+  /// later time is no time either: that is what VideoFrame::ptsUs() gives for a picture that came
+  /// without one. After a jump forward by more than the time a lost track is kept, every track is
+  /// over and the objects get new ids.
+  std::vector<Track> updateAt(std::int64_t time_us, const std::vector<Detection>& detections);
+  std::vector<Track> updateAt(std::int64_t time_us, const std::vector<Detection>& detections,
+                              const std::vector<std::vector<float>>& embeddings);
+
+  /// Where the active tracks will be `ahead_s` seconds (0 to 60) after the last update, if they go
+  /// on as they move now; n frames are `n / frame_rate`. With `include_lost` also the tracks that
+  /// are being kept without a match, for which this is the guess since they were last seen.
+  /// Changes nothing in the tracker. Speeds are per second only if `frame_rate` is the stream's.
+  std::vector<TrackPrediction> predict(double ahead_s, bool include_lost = false) const;
 
   /// Warp every tracklet's predicted position by a camera-motion transform,
   /// before the next update(). `affine` is a row-major 2x3 matrix mapping a

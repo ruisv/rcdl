@@ -133,10 +133,10 @@ _SAYS = """
 import sys, rcdl
 make, *words = sys.argv[1:]
 try: {"decoder": lambda: rcdl.VideoDecoder("h264"), "encoder": lambda: rcdl.VideoEncoder(256, 256),
-      "jpeg": lambda: rcdl.JpegDecoder()}[make]()
-except RuntimeError as e: text = str(e)
+      "jpeg": lambda: rcdl.JpegDecoder()}.get(make, lambda: rcdl.Engine(make))()
+except rcdl.Error as e: text = str(e)
 else: raise SystemExit("no error")
-if "built without MPP" not in text:  # (a build that has no codec)
+if "built without MPP" not in text and "RK3576 only" not in text:  # (a build or a chip that has none of it)
     for w in words: assert w in text, (w, text)
 print("RIGHT", text)
 """
@@ -146,3 +146,15 @@ print("RIGHT", text)
 def test_the_error_names_the_vpu_and_the_permission(deny, make):
     deny("/dev/mpp", 13, _SAYS, make, "no permission", "/dev/mpp_service", "video")
     deny("/dev/mpp", 2, _SAYS, make, "there is no /dev/mpp_service")
+
+
+def test_the_error_names_the_npu_and_the_permission(deny, tmp_path):
+    model = tmp_path / "m.rnpu"
+    model.write_bytes(b"x")
+    deny("/dev/dri", 13, _SAYS, str(model), "no permission", "/dev/dri/", "render")
+    deny("/dev/dri", 2, _SAYS, str(model), "kernel module")
+
+
+@pytest.mark.parametrize("name", ["none.rnpu", "none.rknn"])
+def test_a_missing_model_is_reported_before_a_missing_device(deny, name):
+    deny("/dev/dri", 2, _SAYS, "/nonexistent/" + name, "cannot open model", "/nonexistent/" + name)

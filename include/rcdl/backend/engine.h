@@ -91,6 +91,9 @@ struct EngineOptions {
   bool custom_ops = true;
 };
 
+/// THREADING: one thread at a time uses an Engine, and that counts the task objects and pipelines
+/// bound to it as well (a Detector reads the Engine's outputs). To run a model from several threads,
+/// give each a dup() of its own; dup() itself may be called while another thread is in infer().
 class Engine {
  public:
   using Options = EngineOptions;

@@ -65,7 +65,10 @@ aligned up, and `strideAlign()` aligns what RCDL allocates — assuming
 | `media/video_codec.h`, `media/video_frame.h`, `media/jpeg_codec.h` | VPU codecs |
 | `media/media_io.h` | `MediaReader` / `MediaWriter`: containers and network streams (FFmpeg's libavformat), decoded and encoded by the VPU |
 | `tasks/*.h` | detection, classification, pose, instance seg, semantic seg, OBB, depth, OCR, embedding; speech: `vad.h`, `kws.h`, `asr.h`, `command.h`, `vocoder.h`, `tts.h` |
-| `tracks/byte_tracker.h`, `tracks/reid.h` | ByteTrack + appearance |
+| `tracks/byte_tracker.h`, `tracks/reid.h` | ByteTrack + appearance; `updateAt()` with frame times, `predict()` |
+| `tracks/track_history.h` | `TrackHistory`: each track's path |
+| `tracks/counting.h` | `LineCounter`, `ZoneCounter` |
+| `tracks/overlay.h`, `preproc/draw.h` | `Overlay` + `drawOverlay()`: paths, lines, zones, text; `drawShapes()` underneath |
 | `pipeline/detection_pipeline.h`, `pipeline/async_detection_pipeline.h` | streaming |
 
 ---
@@ -253,6 +256,42 @@ has to come back first.
 Measured on an RK3588S (1080p H.264 → YOLOv8n `.rnpu`, 3 workers, CPU at its
 highest clock): **about 233 fps**, with the per-frame detections identical to the
 synchronous pipeline's.
+
+---
+
+## Tracks: times, paths, counting
+
+```c++
+rcdl::ByteTrackConfig tcfg;
+tcfg.frame_rate = 25;                                       // the stream's
+rcdl::TrackingPipeline pipe(engine, cfg, tcfg);
+rcdl::TrackHistory history;
+rcdl::LineCounter line({0, 540}, {1920, 540});
+rcdl::ZoneCounter zone({{600, 600}, {1300, 600}, {1500, 1000}, {400, 1000}});
+
+const auto t = static_cast<std::int64_t>(frame.ptsUs());
+const std::vector<rcdl::Track> tracks = pipe.processAt(t, frame);   // not process(): see below
+history.update(tracks, t);
+for (const rcdl::LineCrossing& c : line.update(tracks, t)) { /* c.track_id, c.direction ... */ }
+for (const rcdl::ZoneEvent& e : zone.update(tracks, t)) { /* e.type, e.dwell_s ... */ }
+for (const rcdl::TrackPrediction& p : pipe.tracker().predict(0.2)) { /* 0.2 s ahead */ }
+
+rcdl::Overlay overlay;
+overlay.addPaths(history);
+overlay.addLine(line);
+overlay.addZone(zone);
+frame.makeWritable();                                       // the decoder predicts from its own buffer
+rcdl::drawOverlay(frame.view(), overlay);
+```
+
+**For a camera, a network stream, or whenever frames are left out, use `processAt()`** (on a
+`ByteTracker` of your own, `updateAt()`) with the frame's time: tracks then move by the time that
+has really passed. `process()` and `update()` take every call for one step of the same length.
+
+Nothing here but `drawOverlay()` touches a picture, and nothing takes an `Engine`. What the classes count
+and how, what happens when a track is lost or the clock jumps, and how far ahead a prediction is of
+use: [`docs/API.md`](API.md#prediction), the same in both languages. The classes are not thread-safe;
+use one per stream.
 
 ---
 

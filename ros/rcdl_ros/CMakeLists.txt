@@ -16,6 +16,7 @@ find_package(rclcpp_lifecycle REQUIRED)
 find_package(lifecycle_msgs REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(std_msgs REQUIRED)
+find_package(std_srvs REQUIRED)
 find_package(vision_msgs REQUIRED)
 find_package(diagnostic_msgs REQUIRED)
 find_package(rcdl_msgs REQUIRED)
@@ -27,11 +28,11 @@ add_library(rcdl_ros_components SHARED
   src/video_source.cpp src/video_decoder.cpp src/video_encoder.cpp src/image_converter.cpp src/detector.cpp
   src/overlay.cpp src/camera.cpp src/segmenter.cpp src/pose_estimator.cpp src/depth_estimator.cpp src/tracker.cpp
   src/classifier.cpp src/semantic_segmenter.cpp src/obb_detector.cpp src/face_detector.cpp src/text_reader.cpp
-  src/stereo_matcher.cpp)
+  src/stereo_matcher.cpp src/track_counter.cpp)
 # (targets, not ament_target_dependencies: ROS 2 Lyrical has dropped that)
 target_link_libraries(rcdl_ros_components PUBLIC rcdl::rcdl rclcpp::rclcpp rclcpp_components::component
   rclcpp_lifecycle::rclcpp_lifecycle ${lifecycle_msgs_TARGETS} ${sensor_msgs_TARGETS} ${std_msgs_TARGETS}
-  ${vision_msgs_TARGETS} ${diagnostic_msgs_TARGETS} ${rcdl_msgs_TARGETS} rcdl_transport::rcdl_transport)
+  ${std_srvs_TARGETS} ${vision_msgs_TARGETS} ${diagnostic_msgs_TARGETS} ${rcdl_msgs_TARGETS} rcdl_transport::rcdl_transport)
 rclcpp_components_register_node(rcdl_ros_components PLUGIN "rcdl_ros::VideoSource" EXECUTABLE video_source)
 rclcpp_components_register_node(rcdl_ros_components PLUGIN "rcdl_ros::Detector" EXECUTABLE detector)
 rclcpp_components_register_node(rcdl_ros_components PLUGIN "rcdl_ros::VideoEncoder" EXECUTABLE video_encoder)
@@ -49,6 +50,7 @@ rclcpp_components_register_node(rcdl_ros_components PLUGIN "rcdl_ros::ObbDetecto
 rclcpp_components_register_node(rcdl_ros_components PLUGIN "rcdl_ros::FaceDetector" EXECUTABLE face_detector)
 rclcpp_components_register_node(rcdl_ros_components PLUGIN "rcdl_ros::TextReader" EXECUTABLE text_reader)
 rclcpp_components_register_node(rcdl_ros_components PLUGIN "rcdl_ros::StereoMatcher" EXECUTABLE stereo_matcher)
+rclcpp_components_register_node(rcdl_ros_components PLUGIN "rcdl_ros::TrackCounter" EXECUTABLE track_counter)
 
 add_executable(frame_bench src/frame_bench.cpp)
 target_link_libraries(frame_bench rcdl::rcdl rclcpp::rclcpp ${sensor_msgs_TARGETS} ${rcdl_msgs_TARGETS}

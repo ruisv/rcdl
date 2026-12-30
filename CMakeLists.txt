@@ -207,6 +207,7 @@ add_library(rcdl SHARED
   src/preproc/rga.cc
   src/preproc/letterbox_cpu.cc
   src/preproc/letterbox.cc
+  src/preproc/draw.cc
   src/tasks/detection.cc
   src/tasks/classification.cc
   src/tasks/embedding.cc
@@ -251,6 +252,9 @@ add_library(rcdl SHARED
   src/media/media_io.cc
   src/tracks/byte_tracker.cc
   src/tracks/reid.cc
+  src/tracks/track_history.cc
+  src/tracks/counting.cc
+  src/tracks/overlay.cc
   src/backend/engine_pool.cc
   src/pipeline/detection_pipeline.cc
   src/pipeline/async_detection_pipeline.cc

@@ -49,7 +49,7 @@ The binding surface these tests assume
         .extra_data -> bytes   .width .height .frames_encoded -> int  .codec -> str
 
     rcdl.JpegEncoder(width, height, format="nv12", quality=80)
-        .encode(image, fmt="nv12") -> bytes
+        .encode(image, fmt=None) -> bytes   # None: the format it was made for
         .encode_frame(frame: VideoFrame) -> bytes                       # zero copy
     rcdl.JpegDecoder(format="nv12")
         .decode(data: bytes) -> VideoFrame | None
@@ -363,6 +363,16 @@ def test_jpeg_encode_decode_roundtrip():
         frame.release()
 
 
+def test_the_jpeg_encoder_takes_its_own_format_by_default():
+    require_bindings("JpegEncoder")
+    w, h = 640, 480
+    bgr = np.random.default_rng(1).integers(0, 256, (h, w, 3), dtype=np.uint8)
+    assert rcdl.JpegEncoder(w, h, format="bgr888").encode(bgr) == rcdl.JpegEncoder(w, h, format="bgr888").encode(
+        bgr, fmt="bgr888")
+    with pytest.raises((ValueError, RuntimeError)):
+        rcdl.JpegEncoder(w, h, format="bgr888").encode(synthetic_nv12(w, h), fmt="nv12")
+
+
 def test_an_mjpeg_stream_decodes_through_the_video_decoder():
     """MJPEG through VideoDecoder: a byte stream of JPEG images (a .mjpeg file, images off a
     topic) fed in any chunks comes out a frame per image, each with the pts its first bytes
@@ -463,7 +473,7 @@ def _letterbox_paths(frame, size=640):
     a host copy of the same pixels, and the CPU reference."""
     nv12 = frame.to_numpy()
     # (a numpy copy no longer says what its stream signals: it is told, so all three convert alike)
-    studio = {"full": False, "studio": True}.get(frame.yuv_range)
+    studio = frame.yuv_range
     hw_fd, lb_fd, used_fd = frame.letterbox(size, size, dst_fmt="rgb888", backend="rga")
     hw_host, lb_host, used_host = rcdl.letterbox(nv12, size, size, src_fmt="nv12",
                                                  dst_fmt="rgb888", backend="rga", studio_range=studio)
