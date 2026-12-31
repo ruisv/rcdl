@@ -1550,7 +1550,7 @@ decode 870→550 ms/10 tok（−36%），130 项总耗时 383.3→283.9 s（1.35
 130 条回复只有 6 条与 w8 逐字相同，可比坐标 token 的 87.4% 在 1% 内、最坏 43.6%。W4 只在上述 5 个任务上
 验收过，OCR、referring、ocr_grounding、visual_prompt、segmentation、matting、freeform 与 mask 未在 w4 下
 验收；`w4_export` 只覆盖 2 的幂 hidden（WeVisOne-VL-2B）的旋转，4B 未验证。**默认用 `w8`，不要把 w4 当作与
-w8 精度持平的档位。**
+w8 精度持平的档位。** 这 130 项基准的脚本、`gt.json` 与逐任务对照脚本在 `benchmarks/wevisone/`。
 
 ### 限制
 

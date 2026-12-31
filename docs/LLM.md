@@ -1818,7 +1818,8 @@ byte-identical to w8, 87.4% of comparable coordinate tokens are within 1% and th
 W4 was accepted only on those 5 tasks; OCR, referring, ocr_grounding, visual_prompt,
 segmentation, matting, freeform and masks were not checked under w4. `w4_export` covers only the
 power-of-two hidden size (WeVisOne-VL-2B), not 4B. **Use `w8` by default; do not treat w4 as
-accuracy-equivalent to w8.**
+accuracy-equivalent to w8.** The 130-call benchmark scripts, `gt.json` and the per-task
+comparison script are in `benchmarks/wevisone/`.
 
 ### Limits
 
