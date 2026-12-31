@@ -7,7 +7,8 @@ RCDL 用自研 NPU 栈在 RK3588 的 NPU 上运行大语言模型，不需要 li
 0.8B 还能看**图像**。两者都用自带的多 token 预测层起草 token。[0.14.0 对话测试](#速度-2)中，RK3588S 固定频率下，
 0.8B 平均每秒生成 39.2 个 token，2B 为 20.4 个。
 工具调用和 agent 用 2B（[选哪个模型](#选哪个模型)）。RCDL 还能运行 LiquidAI 的 LFM3-1.7B、LFM3-VL-2B 和决策模型 d1-2B，
-它们有自己的许可证（[见下文](#liquidai-的-lfm3-模型与-d1)）；还有读文档的 PaddleOCR-VL-1.8（[文档识别](#文档识别paddleocr-vl)）。
+它们有自己的许可证（[见下文](#liquidai-的-lfm3-模型与-d1)）；还有读文档的 PaddleOCR-VL-1.8（[文档识别](#文档识别paddleocr-vl)），
+以及在图像里定位和计数物体的腾讯 WeVisOne-VL（[视觉任务](#视觉任务wevisone-vl)）。
 
 - [快速上手](#快速上手) · [不用 Python 的命令行对话](#rcdl-cli不用-python)
 - [选哪个模型](#选哪个模型)
@@ -20,6 +21,7 @@ RCDL 用自研 NPU 栈在 RK3588 的 NPU 上运行大语言模型，不需要 li
 - [LiquidAI 的 LFM3 模型与 d1](#liquidai-的-lfm3-模型与-d1)：[制作模型](#制作模型)、[LFM3](#lfm3-17b-与-lfm3-vl-2b)、
   [用 d1 做决策](#用-d1-做决策)
 - [文档识别：PaddleOCR-VL](#文档识别paddleocr-vl)
+- [视觉任务：WeVisOne-VL](#视觉任务wevisone-vl)
 - [常见问题](#常见问题)
 - [工作原理](#工作原理)
 - [自己制作模型](#自己制作模型)
@@ -1374,6 +1376,87 @@ for b in page.blocks:          # 每个元素，按阅读顺序
 - `w8` 与 `fp16`（Hugging Face 上是 `w8`）；视觉编码器只有 float16。
 - 许可证：Apache-2.0，依据 PaddleOCR-VL-1.8 模型卡的声明（它的仓库里没有单独的 LICENSE 文件）。
 
+## 视觉任务：WeVisOne-VL
+
+RCDL 能运行腾讯微信视觉（Tencent WeChat Vision）的 **WeVisOne-VL**（2B 或 4B，Apache-2.0），它是 Qwen3-VL 的检查点，
+解码器针对一族固定的任务提示，用紧凑、可解析的格式回答关于一张图的问题。两半都在 NPU 上运行：视觉塔用 float16，
+Qwen3-VL 解码器用 `w8` 或 `fp16`。`rcdl.llm.wevisone` 负责生成提示、跑一项任务，并把回复变成目标级的结果。
+
+```python
+import rcdl.llm
+from rcdl.llm import wevisone
+
+m = rcdl.llm.load("wevisone-vl-2b-w8")
+
+r = wevisone.run(m, "street.jpg", task="detection", query=["person", "car"])
+for obj in r.objects:
+    print(obj.label, obj.coords)          # 像素坐标 [x1, y1, x2, y2]
+print(wevisone.run(m, "street.jpg", task="count_point", query="person").count())
+```
+
+- **任务**（`wevisone.TASKS`）：提示就是检查点自己的提示，一字不差（由 `wevisone.build_prompt` 生成）。
+  - `detection`：一个或多个类别（列表，或每行一个）→ 每个实例一个框。
+  - `referring`：一个短语 → 它指到的实例，各给一个框。
+  - `point`：类别 → 每个实例一个点。`count_box` / `count_point`：一个类别 → 每个实例一个框或一个点。
+  - `ocr`：所有文字各给一个框。`ocr_grounding`：一段文字 → 包含它的框。
+  - `visual_prompt`：像素坐标的参考框 `reference_boxes` → 相似物体的框；提示把它们写成
+    `<ref>object 1</ref><box>...</box>`，坐标在 0..1000 的格子上。
+  - `segmentation` / `matting`（`wevisone.PIXEL_TASKS`）：请求 alpha 分支的提示。回复里带框和一个 `<OBJ>` 标记；
+    RCDL 还不运行 mask 解码器（见[限制](#限制-2)）。
+  - `freeform`：原样使用输入文字；回复照常解析，也始终保存在 `result.response` 里。
+- **对话**。`run` 发送系统消息 `"You are a helpful assistant."`、图像、再是任务提示，贪心解码（温度 0），
+  沿用参考引擎的默认值：重复惩罚 1.05、top-k 50、top-p 0.95。关键字参数可以覆盖它们。
+- **回复**。每条标注是 `<ref>label</ref>` 后跟 `<box>`、`<point>` 或 `<polygon>`，里面是模型的坐标 token
+  `<0>`..`<1000>`。`wevisone.parse_result(text, task, width=..., height=...)` 返回 `VisualTaskResult`：
+  - `.objects`：`VisualObject`，有 `label`、`kind`、`normalized`（0..1）和 `coords`（已知图像尺寸时为像素坐标；
+    点是 `[x, y]`，多边形是平铺的成对坐标）、`has_obj`（后面是否有 `<OBJ>` 标记）和 `raw`（整数 token）；
+  - `.obj_boxes` 与 `.raw_boxes`：紧挨 `<OBJ>` 的框，读法与参考实现 `parse_seg_boxes` 相同：每个 `<box>` 内容按
+    `<OBJ>` 切开，每个标记前最后四个坐标 token 给出一个 xyxy 框；
+  - `.rejected`：回复是 `None` 或为空（检查点表示「没有」的方式）；`.warnings`：读不出来的部分（例如 `<OBJ>` 前没有
+    合法的框）；`.count()`：目标数，点逐个计数。
+- **会丢弃的情况**：框要满足 x2 > x1 且 y2 > y1；点与多边形要有偶数个且在范围内的坐标 token（多边形至少 6 个）。
+  其余跳过。回复再畸形，解析也不抛异常。`point` 与 `count_point` 允许没有 `<ref>` 块的形状（`allow_bare=True`），
+  检查点在那里有时会省掉标签。
+- **图像尺寸**。`run` 从图像读取宽高（PIL 图像、路径或 numpy 数组）；其他对象请传 `width=`/`height=`。
+  像素坐标按原图宽高换算。
+- **命令行**：`python -m rcdl.llm.wevisone --model wevisone-vl-2b-w8 --image street.jpg --task detection
+  --query "person"` 输出一个 JSON 对象（task、objects、count、obj_boxes、warnings、rejected、response）。
+  `visual_prompt` 用 `--reference-boxes '[[10,20,100,200]]'`；`--max-new-tokens`、`--address-space-split`、
+  `--npu-core` 与其他模型相同。
+
+### 制作模型
+
+WeVisOne-VL 就是普通的 `Qwen3VLForConditionalGeneration` 检查点，带自己的 `lm_head`，词表扩展了形状与坐标 token
+（`<0>`..`<1000>`、`<ref>`、`<box>`、`<point>`、`<polygon>`、`<OBJ>`）。转换和挂接视觉塔与
+[Qwen3-VL](#qwen3-vl) 相同：
+
+```bash
+hf download tencent/WeVisOne-VL-2B --local-dir WeVisOne-VL-2B
+python -m rcdl.llm.convert WeVisOne-VL-2B wevisone-vl-2b-w8 --precision w8 \
+    --source tencent/WeVisOne-VL-2B
+python -m rcdl.llm.vision export WeVisOne-VL-2B out/ --patches 576
+PYTHONPATH=scripts python -m rnpu out/vision_576.onnx out/vision_576.rnpu --precision fp16 \
+    --sample out/vision_576_sample.npz
+python -m rcdl.llm.vision attach wevisone-vl-2b-w8 out/vision_576.rnpu
+```
+
+- **解码器**（`w8` 或 `fp16`）写成模型格式 3，`tie_embeddings: false`。分词器把新增的任务 token 保持为单个 token，
+  并选用 `qwen3-instruct` 对话模板，渲染结果与检查点的 `chat_template.jinja` 逐字节一致。
+- **视觉塔**是 24 层（宽 1,024，投影到 2,048），在第 5、11、17 层有三处 DeepStack。`export` 写出 `embeds` 和
+  `deepstack_0..2`；`.rnpu` 与 `.npz` 要放在一起。与 Qwen3-VL 一样，`--patches` 决定预算（576 个 patch 是
+  147,456 像素）；更大的预算要另行导出和编译。
+- **mask 解码器**（`mask_decoder.pt`，9.6M 参数，38 MB）在检查点仓库里，但 `convert` 与 `vision export` 都不读它。
+
+### 限制
+
+- **没有像素级 mask。** `segmentation` 与 `matting` 只返回框和 `<OBJ>` 标记；RCDL 不运行 WeVisOne 的 mask 解码器，
+  所以没有 mask 输出。`obj_boxes` 与 `raw_boxes` 留给单独运行它的调用方。
+- **没有板上数字。** 这里没有测 WeVisOne-VL 在 RK3588 上的精度和速度；检查点的基准数字来自腾讯。提示与解析层有
+  numpy 测试覆盖；`tests/test_llm_wevisone_board.py` 在板上运行，用 `RCDL_LLM_WEVISONE` 指向转换后的目录。
+- **`w8` 与 `fp16`**；Qwen3-VL 的实验性 `w4` GPTQ 路径不从原始检查点生成。
+- **一次一张图**，不支持视频。
+- **许可证**：Apache-2.0，见检查点仓库的 `LICENSE`。
+
 ## 常见问题
 
 **`ImportError: rcdl.llm needs the tokenizers package`**：运行 `conda install -c conda-forge tokenizers`（或 `pip install tokenizers`）。
@@ -1537,6 +1620,9 @@ python -m rcdl.llm.vision attach startlux-decision-v1.1-0.8b-instant-w8 out3/vis
 
 实验性 W4 路径在 RK3588 上运行，需另外准备经过校准的 GPTQ 权重，旋转方式和缩放系数要与转换器匹配。
 转换器本身不执行 GPTQ 校准。RK3576 请用 W8。
+
+腾讯的 WeVisOne-VL 转换和挂接方式相同；`rcdl.llm.wevisone` 提供它的任务提示与回复解析
+（[视觉任务：WeVisOne-VL](#视觉任务wevisone-vl)）。
 
 ## 精度
 

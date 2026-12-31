@@ -9,8 +9,10 @@ they answer. The 0.8B also reads **images**. Both use their multi-token predicti
 draft tokens. In [0.14.0 chat tests](#speed-2) on an RK3588S at pinned clocks, the 0.8B
 averaged 39.2 tokens/s and the 2B 20.4 tokens/s. For tools and agents, see [Which model](#which-model). RCDL
 also runs LiquidAI's LFM3-1.7B, LFM3-VL-2B and the decision model d1-2B, under their own license
-([see below](#liquidais-lfm3-models-and-d1)), and PaddleOCR-VL-1.8, which reads documents
-([document recognition](#document-recognition-paddleocr-vl)).
+([see below](#liquidais-lfm3-models-and-d1)), PaddleOCR-VL-1.8, which reads documents
+([document recognition](#document-recognition-paddleocr-vl)), and Tencent's WeVisOne-VL, which
+locates and counts objects in an image
+([visual tasks](#visual-tasks-wevisone-vl)).
 
 - [Quick start](#quick-start) · [Chat without Python](#rcdl-cli-without-python)
 - [Which model](#which-model)
@@ -24,6 +26,7 @@ also runs LiquidAI's LFM3-1.7B, LFM3-VL-2B and the decision model d1-2B, under t
 - [LiquidAI's LFM3 models and d1](#liquidais-lfm3-models-and-d1): [making them](#making-the-models),
   [LFM3](#lfm3-17b-and-lfm3-vl-2b), [decisions with d1](#decisions-with-d1)
 - [Document recognition: PaddleOCR-VL](#document-recognition-paddleocr-vl)
+- [Visual tasks: WeVisOne-VL](#visual-tasks-wevisone-vl)
 - [Troubleshooting](#troubleshooting)
 - [How it works](#how-it-works)
 - [Making the model yourself](#making-the-model-yourself)
@@ -1595,6 +1598,108 @@ numbers say how the pipeline does, not where it would rank on the full benchmark
 - `w8` and `fp16` (Hugging Face has the `w8`); the vision encoder in float16 only.
 - The licence: Apache-2.0, as PaddleOCR-VL-1.8's model card states (its repository has no LICENSE
   file of its own).
+
+## Visual tasks: WeVisOne-VL
+
+RCDL runs Tencent WeChat Vision's **WeVisOne-VL** (2B or 4B, Apache-2.0), a Qwen3-VL checkpoint
+whose decoder answers a fixed family of task prompts about one image with a compact, parseable
+reply. Both halves run on the NPU: the vision tower in float16 and the Qwen3-VL decoder in `w8`
+or `fp16`. `rcdl.llm.wevisone` builds the prompts, runs a task and turns the reply into
+target-level objects.
+
+```python
+import rcdl.llm
+from rcdl.llm import wevisone
+
+m = rcdl.llm.load("wevisone-vl-2b-w8")
+
+r = wevisone.run(m, "street.jpg", task="detection", query=["person", "car"])
+for obj in r.objects:
+    print(obj.label, obj.coords)          # pixel-space [x1, y1, x2, y2]
+print(wevisone.run(m, "street.jpg", task="count_point", query="person").count())
+```
+
+- **The tasks** (`wevisone.TASKS`): the prompts are the checkpoint's own, word for word
+  (`wevisone.build_prompt` builds them).
+  - `detection`: one or more labels (a list, or newline-separated) → every instance as a box.
+  - `referring`: one phrase → the instances it picks, as boxes.
+  - `point`: labels → a point per instance. `count_box` / `count_point`: one label → a box or a
+    point per instance.
+  - `ocr`: all words as boxes. `ocr_grounding`: a text → the box that holds it.
+  - `visual_prompt`: pixel-space reference boxes as `reference_boxes` → boxes of similar objects;
+    the prompt carries them as `<ref>object 1</ref><box>...</box>` on the 0..1000 grid.
+  - `segmentation` / `matting` (`wevisone.PIXEL_TASKS`): prompts that ask for the alpha branch.
+    The reply carries the box and an `<OBJ>` marker; RCDL does not run the mask decoder yet (see
+    [Limits](#limits-2)).
+  - `freeform`: the query verbatim; the reply is parsed like any other, and is always in
+    `result.response`.
+- **The conversation.** `run` sends the system message `"You are a helpful assistant."`, the image,
+  then the task prompt, greedy (temperature 0) with the reference engine's defaults: repetition
+  penalty 1.05, top-k 50, top-p 0.95. Keyword arguments override them.
+- **The reply.** Each annotation is `<ref>label</ref>` followed by a `<box>`, `<point>` or
+  `<polygon>` holding the model's coordinate tokens `<0>`..`<1000>`. `wevisone.parse_result(text,
+  task, width=..., height=...)` returns a `VisualTaskResult`:
+  - `.objects`: `VisualObject`s with `label`, `kind`, `normalized` (0..1) and `coords` (pixels
+    when the image size is known; `[x, y]` for a point, flat pairs for a polygon), `has_obj`
+    (whether an `<OBJ>` marker follows) and `raw` (the integer tokens);
+  - `.obj_boxes` and `.raw_boxes`: the boxes next to `<OBJ>`, read the way the reference
+    `parse_seg_boxes` does it — each `<box>` body is split at `<OBJ>`, and the last four
+    coordinate tokens before each marker give one xyxy box;
+  - `.rejected`: the reply was `None` or empty (the checkpoint's way of saying no); `.warnings`:
+    what could not be read (e.g. `<OBJ>` without a valid box); `.count()`: targets, points
+    counted individually.
+- **What is dropped.** A box must have x2 > x1 and y2 > y1, a point and a polygon must have even,
+  in-range tokens (at least 6 for a polygon). Anything else is skipped. Parsing never raises on a
+  malformed reply. For `point` and `count_point`, shapes without a `<ref>` block are accepted
+  (`allow_bare=True`), as the checkpoint sometimes omits the label there.
+- **Image size.** `run` takes width and height from the image (a PIL image, a path, or a numpy
+  array); pass `width=`/`height=` for anything else. Pixel coordinates are scaled by the original
+  image's width and height.
+- **The CLI.** `python -m rcdl.llm.wevisone --model wevisone-vl-2b-w8 --image street.jpg --task
+  detection --query "person"` prints one JSON object (task, objects, count, obj_boxes, warnings,
+  rejected, response). `--reference-boxes '[[10,20,100,200]]'` for `visual_prompt`;
+  `--max-new-tokens`, `--address-space-split` and `--npu-core` as for the other models.
+
+### Making the model
+
+WeVisOne-VL is an ordinary `Qwen3VLForConditionalGeneration` checkpoint with its own `lm_head` and
+a vocabulary extended by the shape and coordinate tokens (`<0>`..`<1000>`, `<ref>`, `<box>`,
+`<point>`, `<polygon>`, `<OBJ>`). Convert it and attach its tower as for
+[Qwen3-VL](#qwen3-vl):
+
+```bash
+hf download tencent/WeVisOne-VL-2B --local-dir WeVisOne-VL-2B
+python -m rcdl.llm.convert WeVisOne-VL-2B wevisone-vl-2b-w8 --precision w8 \
+    --source tencent/WeVisOne-VL-2B
+python -m rcdl.llm.vision export WeVisOne-VL-2B out/ --patches 576
+PYTHONPATH=scripts python -m rnpu out/vision_576.onnx out/vision_576.rnpu --precision fp16 \
+    --sample out/vision_576_sample.npz
+python -m rcdl.llm.vision attach wevisone-vl-2b-w8 out/vision_576.rnpu
+```
+
+- **The decoder** (`w8` or `fp16`) is written in model format 3 with `tie_embeddings: false`. The
+  tokenizer keeps the added task tokens as single tokens and selects the `qwen3-instruct` dialect,
+  which renders the checkpoint's `chat_template.jinja` byte for byte.
+- **The vision tower** is 24 layers (1,024 wide, projecting to 2,048) with three DeepStack taps at
+  layers 5, 11 and 17. `export` writes `embeds` and `deepstack_0..2`; keep the `.rnpu` and `.npz`
+  together. As for Qwen3-VL, `--patches` fixes the budget (576 patches is 147,456 pixels); a larger
+  budget is a separate export and compile.
+- **The mask decoder** (`mask_decoder.pt`, 9.6M parameters, 38 MB) is in the checkpoint repository
+  but neither `convert` nor `vision export` reads it.
+
+### Limits
+
+- **No pixel masks.** `segmentation` and `matting` return the box and the `<OBJ>` marker only;
+  RCDL does not run WeVisOne's mask decoder, so there is no mask output. `obj_boxes` and
+  `raw_boxes` are there for a caller that runs it separately.
+- **No board numbers.** Accuracy and speed of WeVisOne-VL on an RK3588 are not measured here; the
+  checkpoint's benchmark figures are Tencent's. The prompt and parser layer is covered by numpy
+  tests; `tests/test_llm_wevisone_board.py` runs on the board when `RCDL_LLM_WEVISONE` points at a
+  converted directory.
+- **`w8` and `fp16`**; the experimental `w4` GPTQ path of Qwen3-VL is not produced from the
+  original checkpoint.
+- **One image per call**, no video.
+- **The licence:** Apache-2.0, as the checkpoint repository's `LICENSE` states.
 
 ## Troubleshooting
 
