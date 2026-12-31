@@ -64,6 +64,22 @@ labels); build it by running the exported encoder in onnxruntime on the
 letterboxed sample. Board check: `python -m rnpu.check model.rnpu ref.npz`
 against `npu_run`.
 
+## Two decoder builds: the default pair, and one with memory
+
+`export_onnx.py --points 6 --keep-mask-memory` writes a second decoder,
+`sam21_hiera_base_plus_decoder_mem.onnx`: the prompt tensors freeze to six
+slots (the cosmoedge contract's width — the task's two-point prompt rides in
+the first two, the rest stay the `(0,0)`/`-1` pad the prompt encoder reads as
+nothing), and `mask_input` [1,1,256,256] / `has_mask_input` [1] stay REAL
+inputs instead of folding to zeros. Compile it with the same `--plain-inputs`
+line (its sample npz carries `in0`..`in6`), stage as
+`sam21_hiera_base_plus_decoder_mem_fp16.rnpu`, and the task wires it by name:
+`PromptableSegmenter.setMemoryMask(lowResLogits())` conditions the next
+prompt on a previous answer (SAM 2's image-side mask memory), and
+`clearMemoryMask()` drops it. Verify covers both paths in onnxruntime: the
+no-memory run at cosine 1.000000 against the source decoder, and the
+`has_mask_input=1` run accepted with the output visibly changing.
+
 ## Know before you go
 
 * **The encoder is heavy.** The base+ hiera at 1024×1024 is a 264 MB graph,

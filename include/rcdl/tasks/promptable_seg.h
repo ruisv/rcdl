@@ -125,6 +125,19 @@ class PromptableSegmenter {
   /// ambiguous click, where the right nesting is the caller's to choose.
   std::vector<PromptMask> masks() const;
 
+  /// The last prompt's best mask as raw logits, at the decoder's own low
+  /// resolution (row-major mask_w * mask_h floats). This is the form SAM's
+  /// refinement path consumes: feed it back with setMemoryMask() and the next
+  /// prompt resolves its ambiguity against the previous answer.
+  std::vector<float> lowResLogits() const;
+
+  /// Refinement memory. `logits` is a previous lowResLogits() (or any logits of
+  /// the decoder's own mask resolution); the next prompt is conditioned on it,
+  /// the way SAM 2's mask-memory path works for images. clearMemoryMask()
+  /// returns to the plain prompt, and this pair's default is no memory.
+  void setMemoryMask(const float* logits);
+  void clearMemoryMask();
+
   const LetterboxInfo& letterbox() const { return lb_; }
   PreprocBackend lastBackend() const { return last_backend_; }
   int inputWidth() const { return in_w_; }
@@ -143,6 +156,7 @@ class PromptableSegmenter {
   int in_w_ = 0, in_h_ = 0;      ///< encoder canvas
   int mask_w_ = 0, mask_h_ = 0;  ///< decoder mask resolution
   int num_masks_ = 0;
+  int best_pick_ = 0;            ///< the last prompt's chosen mask, for lowResLogits()
   bool have_image_ = false;
   LetterboxInfo lb_;
   Image stage_;                  ///< u8 canvas the hardware letterbox writes
@@ -152,6 +166,12 @@ class PromptableSegmenter {
   std::vector<float> scores_;
   PreprocBackend last_backend_ = PreprocBackend::Auto;
 
+  // Refinement memory (SAM 2.1 only, when the decoder kept mask_input). The
+  // zero-filled buffer rides along even when has_mem_ is false, because the
+  // exported graph takes both tensors unconditionally.
+  bool has_mem_ = false;
+  std::vector<float> mem_mask_;
+
   // The wiring, resolved once from the pair's own tensor names: an EdgeSAM /
   // SAM-1 decoder takes (embedding, coords, labels); a SAM 2.1 decoder takes
   // the two high-resolution features as well, and the encoder emits them.
@@ -159,6 +179,9 @@ class PromptableSegmenter {
   int enc_embed_out_ = 0;
   int enc_hr_out_[2] = {-1, -1};   ///< encoder outputs carrying the high-res features
   int dec_embed_in_ = 0, dec_coords_in_ = 1, dec_labels_in_ = 2;
+  int prompt_points_ = 2;          ///< the exported prompt width (2, or 6 with --points 6)
+  int dec_mask_in_ = -1, dec_has_mask_in_ = -1;
+  std::vector<float> prompt_coords_, prompt_labels_;  ///< 6-slot staging when prompt_points_ > 2
   int dec_masks_out_ = -1, dec_scores_out_ = -1;  ///< resolved by shape, either generation
   int dec_hr_in_[2] = {-1, -1};
   std::vector<float> hr_[2];     ///< the high-res features, decoder layout

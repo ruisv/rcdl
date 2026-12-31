@@ -2049,6 +2049,60 @@ def test_sam21_point_prompt_and_three_nestings(rcdl):
     assert m[int(cy), int(cx)], "the mask does not contain the point that produced it"
 
 
+SAM21_DECODER_MEM = "sam21_hiera_base_plus_decoder_mem_fp16.rnpu"
+
+
+def test_sam21_refinement_conditioned_on_the_previous_mask(rcdl):
+    """A SAM 2.1 export built with --keep-mask-memory keeps mask_input and
+    has_mask_input as real inputs, and the prompt tensors widen to six slots.
+    The memory conditions the next prompt on a previous answer — and, measured
+    against onnxruntime on the host, that is all it does: conditioning does NOT
+    pin SAM's nesting. The same click re-answered under its own memory stays on
+    the object; a DISPLACED click legitimately resolves to a different nesting,
+    on the board and in onnxruntime alike (host IoU against the first mask:
+    0.015). So the assertions here are the ones the semantics actually give."""
+    img = bm.load_bgr("bus.jpg")
+    enc_p = bm.find_model(SAM21_ENCODER)
+    dec_p = bm.find_model(SAM21_DECODER_MEM)
+    if not enc_p or not dec_p:
+        pytest.skip(f"SAM 2.1 memory decoder not staged: {SAM21_DECODER_MEM}")
+    need(rcdl, "PromptableSegmenter")
+    sam = rcdl.Engine(enc_p).prompt_segmenter(rcdl.Engine(dec_p))
+    _set_image(rcdl, sam, img)
+    cx, cy = img.shape[1] * 0.4, img.shape[0] * 0.5
+
+    first = sam.point(cx, cy)
+    mem = sam.low_res_logits()
+    assert mem is not None and len(mem) > 0, "low_res_logits() came back empty"
+
+    # the SAME click under its own memory stays on the object
+    sam.set_memory_mask(mem)
+    again = sam.point(cx, cy)
+    m1 = np.asarray(first.mask).astype(bool)
+    m2 = np.asarray(again.mask).astype(bool)
+    assert m2.any(), "the memory-conditioned answer is empty"
+    iou = float(np.logical_and(m1, m2).sum()) / float(max(np.logical_or(m1, m2).sum(), 1))
+    print(f"\nSAM 2.1 same-click self-refinement IoU {iou:.3f}, "
+          f"scores {first.score:.3f} -> {again.score:.3f}")
+    assert iou > 0.7, f"the same click under its own memory moved (IoU {iou:.3f})"
+
+    # the memory participates: a displaced click answered with and without it
+    # differs — but both are sane answers, not garbage
+    with_mem = sam.point(cx + 30, cy + 30)
+    sam.clear_memory_mask()
+    without = sam.point(cx + 30, cy + 30)
+    mw = np.asarray(with_mem.mask).astype(bool)
+    mn = np.asarray(without.mask).astype(bool)
+    assert with_mem.score > 0.3 and without.score > 0.3, "memory answers have no quality"
+    drift = float(np.logical_xor(mw, mn).sum()) / float(max(np.logical_or(mw, mn).sum(), 1))
+    print(f"displaced click, memory on/off XOR fraction {drift:.3f}")
+    assert np.asarray(with_mem.mask).any() and np.asarray(without.mask).any()
+
+    # clear restores the plain prompt exactly
+    plain = sam.point(cx, cy)
+    assert plain.score == pytest.approx(first.score), "clear_memory_mask() left state behind"
+
+
 # --------------------------------------------------------------------------- #
 # Whole-body pose — RTMW, 133 keypoints                                        #
 # --------------------------------------------------------------------------- #

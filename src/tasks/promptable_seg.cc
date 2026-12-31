@@ -190,6 +190,27 @@ PromptableSegmenter::PromptableSegmenter(Engine& encoder, Engine& decoder, Promp
     RCDL_REQUIRE(decoder.inputType(i) == TensorType::Float32,
                  "PromptableSegmenter: the decoder's prompt inputs must be float32");
   }
+  // The exported graph freezes a prompt width (2 by default; --points 6 widens
+  // it, the cosmoedge contract's shape). Whatever it is, the task's two-point
+  // prompt rides in the first two slots and the rest stay the (0,0,-1) pad the
+  // prompt encoder reads as nothing.
+  const std::vector<int> cs = detail::logicalInputShape(decoder, dec_coords_in_);
+  if (cs.size() == 3 && cs[1] >= 2) prompt_points_ = cs[1];
+
+  // Refinement memory: a SAM 2.1 export built with --keep-mask-memory keeps
+  // mask_input/has_mask_input as real inputs. Resolve by name; their absence
+  // is the default and means prompts are answered without memory.
+  dec_mask_in_ = detail::inputIndex(decoder, "mask_input");
+  dec_has_mask_in_ = detail::inputIndex(decoder, "has_mask_input");
+  if (dec_mask_in_ >= 0) {
+    RCDL_REQUIRE(dec_has_mask_in_ >= 0,
+                 "PromptableSegmenter: this decoder takes mask_input but not has_mask_input");
+    const std::vector<int> ms = detail::logicalInputShape(decoder, dec_mask_in_);
+    const std::size_t elems = ms.size() == 4
+                                  ? static_cast<std::size_t>(ms[1]) * ms[2] * ms[3]
+                                  : static_cast<std::size_t>(mask_w_) * mask_h_;
+    mem_mask_.assign(elems, 0.0f);
+  }
 }
 
 void PromptableSegmenter::setImage(const ImageView& src, PreprocBackend backend) {
@@ -262,8 +283,26 @@ void PromptableSegmenter::runDecoder(const float* coords, const float* labels) {
       decoder_.setInput(dec_hr_in_[k], hr_[k].data(), hr_[k].size() * sizeof(float));
     }
   }
-  decoder_.setInput(dec_coords_in_, coords, 4 * sizeof(float));
-  decoder_.setInput(dec_labels_in_, labels, 2 * sizeof(float));
+  if (prompt_points_ > 2) {
+    // Wider prompt tensors: the task's two points in the first slots, the
+    // rest the (0,0,-1) pad the prompt encoder treats as nothing.
+    prompt_coords_.assign(static_cast<std::size_t>(prompt_points_) * 2, 0.0f);
+    prompt_labels_.assign(static_cast<std::size_t>(prompt_points_), -1.0f);
+    std::copy_n(coords, 4, prompt_coords_.begin());
+    std::copy_n(labels, 2, prompt_labels_.begin());
+    decoder_.setInput(dec_coords_in_, prompt_coords_.data(),
+                      prompt_coords_.size() * sizeof(float));
+    decoder_.setInput(dec_labels_in_, prompt_labels_.data(),
+                      prompt_labels_.size() * sizeof(float));
+  } else {
+    decoder_.setInput(dec_coords_in_, coords, 4 * sizeof(float));
+    decoder_.setInput(dec_labels_in_, labels, 2 * sizeof(float));
+  }
+  if (dec_mask_in_ >= 0) {
+    decoder_.setInput(dec_mask_in_, mem_mask_.data(), mem_mask_.size() * sizeof(float));
+    const float has = has_mem_ ? 1.0f : 0.0f;
+    decoder_.setInput(dec_has_mask_in_, &has, sizeof(float));
+  }
   decoder_.infer();
 
   std::vector<float> s_scratch, m_scratch;
@@ -272,6 +311,13 @@ void PromptableSegmenter::runDecoder(const float* coords, const float* labels) {
   const float* masks = outputAsFloat(decoder_, dec_masks_out_, m_scratch, m_shape);
   scores_.assign(scores, scores + num_masks_);
   logits_.assign(masks, masks + static_cast<std::size_t>(num_masks_) * mask_w_ * mask_h_);
+
+  best_pick_ = 0;
+  if (cfg_.multimask) {
+    for (int i = 1; i < num_masks_; ++i) {
+      if (scores_[i] > scores_[best_pick_]) best_pick_ = i;
+    }
+  }
 }
 
 PromptMask PromptableSegmenter::box(float x1, float y1, float x2, float y2) {
@@ -320,5 +366,23 @@ std::vector<PromptMask> PromptableSegmenter::masks() const {
   }
   return out;
 }
+
+std::vector<float> PromptableSegmenter::lowResLogits() const {
+  RCDL_REQUIRE(!logits_.empty(), "PromptableSegmenter::lowResLogits: no prompt has been run");
+  const std::size_t plane = static_cast<std::size_t>(mask_w_) * mask_h_;
+  return {logits_.begin() + static_cast<std::ptrdiff_t>(best_pick_) * plane,
+          logits_.begin() + static_cast<std::ptrdiff_t>(best_pick_ + 1) * plane};
+}
+
+void PromptableSegmenter::setMemoryMask(const float* logits) {
+  RCDL_REQUIRE(dec_mask_in_ >= 0,
+               "PromptableSegmenter::setMemoryMask: this decoder has no mask_input "
+               "(export with --keep-mask-memory)");
+  RCDL_REQUIRE(logits != nullptr, "setMemoryMask: null logits");
+  mem_mask_.assign(logits, logits + static_cast<std::ptrdiff_t>(mem_mask_.size()));
+  has_mem_ = true;
+}
+
+void PromptableSegmenter::clearMemoryMask() { has_mem_ = false; }
 
 }  // namespace rcdl

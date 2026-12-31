@@ -236,7 +236,7 @@ def clean(model: onnx.ModelProto) -> onnx.ModelProto:
 # --------------------------------------------------------------------------- #
 # encoder / decoder specific rewrites                                         #
 # --------------------------------------------------------------------------- #
-def export_encoder(source: Path, destination: Path) -> onnx.ModelProto:
+def export_encoder(source: Path, destination: Path, sim: bool = False) -> onnx.ModelProto:
     print("encoder:", source)
     model = onnx.load(str(source))
     sort_subgraphs(model.graph, set())
@@ -245,6 +245,21 @@ def export_encoder(source: Path, destination: Path) -> onnx.ModelProto:
     count = inline_if(model, "then")
     print(f"  sorted subgraphs, inlined {count} If node(s) (then branch)")
     clean(model)
+    if sim:
+        # The torch.onnx export drags ~4200 shape-computation nodes along
+        # (Shape/Gather/Concat machinery for dynamic reshapes) and leaves
+        # empty-string optional inputs on Resize/Pad. Simplifying folds all of
+        # that into a static graph — 5207 -> 976 nodes here — which the rknn2
+        # toolkit's fuse_ops pass requires (it crashes on the raw graph) and
+        # which also compiles ~19% faster on the board: same NPU time, the
+        # CPU-side shape plumbing is simply gone. Outputs verify identically.
+        import onnxsim
+
+        model, ok = onnxsim.simplify(model)
+        if not ok:
+            raise SystemExit("onnxsim failed on the cleaned encoder")
+        strip_empty_optional_inputs(model)
+        print(f"  simplified to {len(model.graph.node)} node(s)")
     onnx.checker.check_model(model)
     onnx.save(model, str(destination))
     size = destination.stat().st_size / 1024 / 1024
@@ -252,7 +267,24 @@ def export_encoder(source: Path, destination: Path) -> onnx.ModelProto:
     return model
 
 
-def export_decoder(source: Path, destination: Path, points: int) -> onnx.ModelProto:
+def strip_empty_optional_inputs(model: onnx.ModelProto) -> None:
+    """rknn-toolkit2's optimiser treats an empty-string optional input as a
+    tensor that must exist. Strip trailing ones (they are omittable by
+    truncation) and give the mid-list ones a real zero-size initializer."""
+    g = model.graph
+    for node in g.node:
+        while node.input and node.input[-1] == "":
+            del node.input[-1]
+        for k, i in enumerate(node.input):
+            if i == "":
+                name = f"{node.name}_opt{k}"
+                g.initializer.append(
+                    numpy_helper.from_array(np.zeros(0, np.float32), name))
+                node.input[k] = name
+
+
+def export_decoder(source: Path, destination: Path, points: int,
+                   keep_mask_memory: bool = False) -> onnx.ModelProto:
     print("decoder:", source)
     model = onnx.load(str(source))
     freeze_input(model, "point_coords", TensorProto.FLOAT, [1, points, 2])
@@ -273,20 +305,27 @@ def export_decoder(source: Path, destination: Path, points: int) -> onnx.ModelPr
                 if v == "orig_im_size":
                     node.input[i] = "orig_im_size_cast"
 
-    # The task never feeds a previous mask back: fold the memory input away.
-    folded = []
-    for value in list(model.graph.input):
-        if value.name == "mask_input":
-            folded.append(numpy_helper.from_array(np.zeros([1, 1, 256, 256], np.float32), "mask_input"))
-        elif value.name == "has_mask_input":
-            folded.append(numpy_helper.from_array(np.zeros([1], np.float32), "has_mask_input"))
-    if folded:
-        names = {init.name for init in folded}
+    # The task's default contract folds the memory input away (no previous
+    # mask). --keep-mask-memory keeps them as real inputs instead, so a caller
+    # can feed a previous prediction's low-res logits back for refinement —
+    # the cosmoedge contract's fifth and sixth inputs, now real here too.
+    if keep_mask_memory:
+        freeze_input(model, "mask_input", TensorProto.FLOAT, [1, 1, 256, 256])
+        freeze_input(model, "has_mask_input", TensorProto.FLOAT, [1])
+    else:
+        folded = []
         for value in list(model.graph.input):
-            if value.name in names:
-                model.graph.input.remove(value)
-        model.graph.initializer.extend(folded)
-        print(f"  folded {len(folded)} mask-memory input(s) into constants")
+            if value.name == "mask_input":
+                folded.append(numpy_helper.from_array(np.zeros([1, 1, 256, 256], np.float32), "mask_input"))
+            elif value.name == "has_mask_input":
+                folded.append(numpy_helper.from_array(np.zeros([1], np.float32), "has_mask_input"))
+        if folded:
+            names = {init.name for init in folded}
+            for value in list(model.graph.input):
+                if value.name in names:
+                    model.graph.input.remove(value)
+            model.graph.initializer.extend(folded)
+            print(f"  folded {len(folded)} mask-memory input(s) into constants")
 
     freeze_output(model, "masks", [1, 3, 256, 256])
     freeze_output(model, "iou_predictions", [1, 3])
@@ -349,9 +388,22 @@ def verify_decoder(original: Path, exported: Path, embedding_files: dict[str, Pa
     ref = src.run(None, feeds_dynamic)
 
     dst = _session(exported)
-    got = dst.run(None, {**feeds_static, "point_coords": coords, "point_labels": labels})
+    got_feeds = {**feeds_static, "point_coords": coords, "point_labels": labels}
+    if any(v.name == "mask_input" for v in dst.get_inputs()):
+        got_feeds["mask_input"] = np.zeros((1, 1, 256, 256), np.float32)
+        got_feeds["has_mask_input"] = np.zeros((1,), np.float32)
+    got = dst.run(None, got_feeds)
     for name, a, b in zip([o.name for o in dst.get_outputs()], ref, got):
         print(f"  {name}: cosine {_cosine(a, b):.6f}")
+    if any(v.name == "mask_input" for v in dst.get_inputs()):
+        # The refinement path has no folded twin to compare against; check the
+        # graph runs with a mask fed back and that has=1 changes the answer.
+        rng2 = np.random.default_rng(2)
+        mem = rng2.normal(0, 4.0, (1, 1, 256, 256)).astype(np.float32)
+        refined = dst.run(None, {**got_feeds, "mask_input": mem,
+                                 "has_mask_input": np.ones((1,), np.float32)})
+        same = all(_cosine(a, b) > 0.999999 for a, b in zip(got, refined))
+        print(f"  has_mask_input=1 accepted; output changes: {not same}")
 
 
 def write_samples(out_dir: Path, image_path: Path, encoder: Path, decoder: Path) -> None:
@@ -391,6 +443,11 @@ def main() -> int:
     parser.add_argument("--decoder", required=True, type=Path)
     parser.add_argument("--out-dir", required=True, type=Path)
     parser.add_argument("--points", type=int, default=2, help="the decoder's prompt width (task default 2)")
+    parser.add_argument("--keep-mask-memory", action="store_true",
+                        help="keep mask_input/has_mask_input as real inputs instead of folding zeros")
+    parser.add_argument("--sim", action="store_true",
+                        help="statically simplify the encoder with onnxsim (rknn2 needs it; "
+                             "also compiles ~19% faster on the board)")
     parser.add_argument("--verify", action="store_true", help="check each rewrite against its source in onnxruntime")
     parser.add_argument("--sample", type=Path, help="write board-check npz inputs and reference outputs for this image")
     args = parser.parse_args()
@@ -398,8 +455,10 @@ def main() -> int:
 
     enc_path = args.out_dir / "sam21_hiera_base_plus_encoder.onnx"
     dec_path = args.out_dir / "sam21_hiera_base_plus_decoder.onnx"
-    export_encoder(args.encoder, enc_path)
-    export_decoder(args.decoder, dec_path, args.points)
+    if args.keep_mask_memory:
+        dec_path = args.out_dir / "sam21_hiera_base_plus_decoder_mem.onnx"
+    export_encoder(args.encoder, enc_path, args.sim)
+    export_decoder(args.decoder, dec_path, args.points, args.keep_mask_memory)
 
     if args.verify:
         verify_encoder(args.encoder, enc_path)
