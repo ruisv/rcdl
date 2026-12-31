@@ -130,8 +130,20 @@ PromptableSegmenter::PromptableSegmenter(Engine& encoder, Engine& decoder, Promp
                "PromptableSegmenter: the decoder takes (embedding, point_coords, point_labels)");
   RCDL_REQUIRE(decoder.numOutputs() >= 2,
                "PromptableSegmenter: the decoder returns (scores, masks)");
-  const std::vector<int> ms = decoder.outputShape(1);
-  RCDL_REQUIRE(ms.size() == 4, "PromptableSegmenter: expected [1,N,H,W] masks");
+  // EdgeSAM's decoder puts the scores first ([1,N]) and the masks second
+  // ([1,N,H,W]); SAM 2.1's puts the three masks first and the IoU predictions
+  // second. Resolve the pair by shape, so either generation wires.
+  dec_masks_out_ = -1;
+  dec_scores_out_ = -1;
+  for (int o = 0; o < decoder.numOutputs(); ++o) {
+    const std::vector<int> s = decoder.outputShape(o);
+    if (s.size() == 4 && dec_masks_out_ < 0) dec_masks_out_ = o;
+    if (s.size() == 2 && s[0] == 1 && dec_scores_out_ < 0) dec_scores_out_ = o;
+  }
+  RCDL_REQUIRE(dec_masks_out_ >= 0 && dec_scores_out_ >= 0,
+               "PromptableSegmenter: the decoder returns neither a [1,N] score "
+               "tensor beside a [1,N,H,W] mask tensor");
+  const std::vector<int> ms = decoder.outputShape(dec_masks_out_);
   num_masks_ = ms[1];
   mask_h_ = ms[2];
   mask_w_ = ms[3];
@@ -256,8 +268,8 @@ void PromptableSegmenter::runDecoder(const float* coords, const float* labels) {
 
   std::vector<float> s_scratch, m_scratch;
   std::vector<int> s_shape, m_shape;
-  const float* scores = outputAsFloat(decoder_, 0, s_scratch, s_shape);
-  const float* masks = outputAsFloat(decoder_, 1, m_scratch, m_shape);
+  const float* scores = outputAsFloat(decoder_, dec_scores_out_, s_scratch, s_shape);
+  const float* masks = outputAsFloat(decoder_, dec_masks_out_, m_scratch, m_shape);
   scores_.assign(scores, scores + num_masks_);
   logits_.assign(masks, masks + static_cast<std::size_t>(num_masks_) * mask_w_ * mask_h_);
 }

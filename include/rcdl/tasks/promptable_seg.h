@@ -159,6 +159,7 @@ class PromptableSegmenter {
   int enc_embed_out_ = 0;
   int enc_hr_out_[2] = {-1, -1};   ///< encoder outputs carrying the high-res features
   int dec_embed_in_ = 0, dec_coords_in_ = 1, dec_labels_in_ = 2;
+  int dec_masks_out_ = -1, dec_scores_out_ = -1;  ///< resolved by shape, either generation
   int dec_hr_in_[2] = {-1, -1};
   std::vector<float> hr_[2];     ///< the high-res features, decoder layout
 };
