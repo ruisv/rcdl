@@ -97,6 +97,21 @@ no-memory run at cosine 1.000000 against the source decoder, and the
   near-identical encodings can answer with masks at binary IoU ~0.6. With a
   decisive prompt (a box, or several clicks) the same chain reproduces at
   IoU 0.999+. Feed it prompts that say what you want.
+* **Where the 5.1 s goes (fp16 build, `npu_run --profile` on RK3588):** the
+  NPU takes 3.13 s (86 segments — the conv stack plus every qkv/proj/MLP
+  projection as 1×1 linears), the **CPU the remaining ~2.0 s** (706 nodes:
+  the window attention's dynamic matmuls, softmax, head transposes, and the
+  NpuToCpu/CpuToNpu DMAs around them). The compiler's fused NPU `attention`
+  unit cannot take over: a dynamic matmul is NPU-legal only up to **batch
+  64** (`_matmul_dyn` in scripts/rnpu/npu.py), and windowed attention's
+  batch is windows × heads — thousands. So the attention stack stays CPU in
+  every variant tried: full int8 is worse overall (its conv legalization
+  collapses to CPU float, 14.5 s total, embedding cos 0.772 — matching the
+  earlier small-object measurement), `--ksplit-linear` changes nothing
+  (the CPU matmuls are dynamic, not linears), and folding the qkv bias via
+  a Gemm rewrite only adds reshapes and DMAs. The remaining levers are
+  model-level: a smaller checkpoint or a lower input resolution, both
+  ~linear in compute.
 * **For anything interactive, EdgeSAM stays the default**; SAM 2.1 buys
   quality (occlusion, thin structures) at encoder-time cost.
 * **The task handles both generations.** `PromptableSegmenter` detects a
