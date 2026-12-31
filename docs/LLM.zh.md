@@ -1380,7 +1380,9 @@ for b in page.blocks:          # 每个元素，按阅读顺序
 
 RCDL 能运行腾讯微信视觉（Tencent WeChat Vision）的 **WeVisOne-VL**（2B 或 4B，Apache-2.0），它是 Qwen3-VL 的检查点，
 解码器针对一族固定的任务提示，用紧凑、可解析的格式回答关于一张图的问题。两半都在 NPU 上运行：视觉塔用 float16，
-Qwen3-VL 解码器用 `w8` 或 `fp16`。`rcdl.llm.wevisone` 负责生成提示、跑一项任务，并把回复变成目标级的结果。
+Qwen3-VL 解码器用 `w8` 或 `fp16`；`segmentation` / `matting` 还可以再挂一个 NPU coarse mask 解码器
+（`mask_coarse.rnpu`），为每个框输出像素级概率 mask。`rcdl.llm.wevisone` 负责生成提示、跑一项任务，并把回复变成
+目标级的结果。
 
 ```python
 import rcdl.llm
@@ -1402,7 +1404,7 @@ print(wevisone.run(m, "street.jpg", task="count_point", query="person").count())
   - `visual_prompt`：像素坐标的参考框 `reference_boxes` → 相似物体的框；提示把它们写成
     `<ref>object 1</ref><box>...</box>`，坐标在 0..1000 的格子上。
   - `segmentation` / `matting`（`wevisone.PIXEL_TASKS`）：请求 alpha 分支的提示。回复里带框和一个 `<OBJ>` 标记；
-    RCDL 还不运行 mask 解码器（见[限制](#限制-2)）。
+    模型目录挂了 mask 解码器时，`result.masks` 里还有每个框对应的 `[H, W]` float32 概率 mask（否则只有框和 `<OBJ>`）。
   - `freeform`：原样使用输入文字；回复照常解析，也始终保存在 `result.response` 里。
 - **对话**。`run` 发送系统消息 `"You are a helpful assistant."`、图像、再是任务提示，贪心解码（温度 0），
   沿用参考引擎的默认值：重复惩罚 1.05、top-k 50、top-p 0.95。关键字参数可以覆盖它们。
@@ -1419,10 +1421,22 @@ print(wevisone.run(m, "street.jpg", task="count_point", query="person").count())
   检查点在那里有时会省掉标签。
 - **图像尺寸**。`run` 从图像读取宽高（PIL 图像、路径或 numpy 数组）；其他对象请传 `width=`/`height=`。
   像素坐标按原图宽高换算。
+- **像素 mask**（`segmentation` / `matting`，模型目录的 `model.json` 带 `mask` 块时）。`run` 把图像缩放成
+  解码器要求的 `grid × patch`（默认 28 × 16 = 448）方形图送进语言模型，生成时抓取每个 `<OBJ>` token 位置的最终
+  归一化隐状态（`generate_ids(..., capture_hidden=[<OBJ>])`），取出视觉塔为该图缓存的前合并特征
+  `[4, 1024, 28, 28]`，再跑 `mask_coarse.rnpu`（7 个输入：448² 图重采样到 1024² 的 RGB、4 层前合并特征、
+  `t_seg`、归一化 xyxy 框，各按 `queries=8` 补零；输出 coarse logits `[8, 512, 512]`）→ sigmoid → 双线性
+  上采样回原图尺寸。每个 `obj_boxes` 条目对应 `result.masks` 里一张 `[H, W]` float32 概率图（0..1）；
+  没有挂解码器、`decode_masks=False` 或抓不到 `<OBJ>` 隐状态时 `masks` 为空，其余结果照旧（缺 premerge
+  特征或网格不匹配时在 `.warnings` 里说明）。`wevisone.MaskDecoder.decode(...)` 与 `wevisone.attach_mask(...)`
+  也可以单独使用。RCDL 只集成 coarse 分支（512×512），没有移植检查点的 highres_refine 精修分支。
 - **命令行**：`python -m rcdl.llm.wevisone --model wevisone-vl-2b-w8 --image street.jpg --task detection
-  --query "person"` 输出一个 JSON 对象（task、objects、count、obj_boxes、warnings、rejected、response）。
-  `visual_prompt` 用 `--reference-boxes '[[10,20,100,200]]'`；`--max-new-tokens`、`--address-space-split`、
-  `--npu-core` 与其他模型相同。
+  --query "person"` 输出一个 JSON 对象（task、objects、count、obj_boxes、masks（各 mask 的形状）、warnings、
+  rejected、response）。像素任务加 `--masks DIR` 把每张概率图写成 8-bit PNG（概率 × 255），`--no-masks`
+  跳过 mask 解码。`visual_prompt` 用 `--reference-boxes '[[10,20,100,200]]'`；`--max-new-tokens`、
+  `--address-space-split`、`--npu-core` 与其他模型相同。
+  `python -m rcdl.llm.wevisone attach-mask <model_dir> <rnpu>` 把编译好的 mask 解码器挂到模型目录
+  （写 `model.json` 的 `mask` 块与 `files` 中的 sha256）。
 
 ### 制作模型
 
@@ -1434,30 +1448,71 @@ WeVisOne-VL 就是普通的 `Qwen3VLForConditionalGeneration` 检查点，带自
 hf download tencent/WeVisOne-VL-2B --local-dir WeVisOne-VL-2B
 python -m rcdl.llm.convert WeVisOne-VL-2B wevisone-vl-2b-w8 --precision w8 \
     --source tencent/WeVisOne-VL-2B
-python -m rcdl.llm.vision export WeVisOne-VL-2B out/ --patches 576
-PYTHONPATH=scripts python -m rnpu out/vision_576.onnx out/vision_576.rnpu --precision fp16 \
-    --sample out/vision_576_sample.npz
-python -m rcdl.llm.vision attach wevisone-vl-2b-w8 out/vision_576.rnpu
+python -m rcdl.llm.vision export WeVisOne-VL-2B out/ --patches 1024 --premerge
+PYTHONPATH=scripts python -m rnpu out/vision_1024.onnx out/vision_1024.rnpu --precision fp16 \
+    --sample out/vision_1024_sample.npz
+python -m rcdl.llm.vision attach wevisone-vl-2b-w8 out/vision_1024.rnpu
+
+# 可选：coarse mask 解码器（像素任务出 mask 才需要）
+python scripts/wevisone_mask_export.py WeVisOne-VL-2B/upstream/src WeVisOne-VL-2B/mask_decoder.pt \
+    out/mask_coarse.onnx
+PYTHONPATH=scripts python -m rnpu out/mask_coarse.onnx out/mask_coarse.rnpu --precision fp16 \
+    --plain-inputs --sample out/mask_sample.npz
+python -m rcdl.llm.wevisone attach-mask wevisone-vl-2b-w8 out/mask_coarse.rnpu
 ```
 
 - **解码器**（`w8` 或 `fp16`）写成模型格式 3，`tie_embeddings: false`。分词器把新增的任务 token 保持为单个 token，
   并选用 `qwen3-instruct` 对话模板，渲染结果与检查点的 `chat_template.jinja` 逐字节一致。
 - **视觉塔**是 24 层（宽 1,024，投影到 2,048），在第 5、11、17 层有三处 DeepStack。`export` 写出 `embeds` 和
-  `deepstack_0..2`；`.rnpu` 与 `.npz` 要放在一起。与 Qwen3-VL 一样，`--patches` 决定预算（576 个 patch 是
-  147,456 像素）；更大的预算要另行导出和编译。
-- **mask 解码器**（`mask_decoder.pt`，9.6M 参数，38 MB）在检查点仓库里，但 `convert` 与 `vision export` 都不读它。
+  `deepstack_0..2`；`.rnpu` 与 `.npz` 要放在一起。与 Qwen3-VL 一样，`--patches` 决定预算（1,024 个 patch 是
+  262,144 像素的方形上限，`vision_1024.rnpu` 约 848 MB）；更大的预算要另行导出和编译。加 `--premerge` 时还写出
+  `premerge_0..3`：第 5、11、17 层（DeepStack 层）与最后一层（第 23 层）在 merger 之前的隐藏状态，每层
+  `[gh*gw, 1024]`，RCDL 运行时还原成 `[4, 1024, gh, gw]` 的前合并网格（`gh = gw = side / 16`）；`.npz` 里同时记
+  `premerge_layers=[5, 11, 17, 23]`，`attach` 把 `premerge` 与 `premerge_layers` 写进 `model.json` 的 `vision` 块。
+  不加 `--premerge` 也能跑，只是没有 mask。
+- **mask 解码器**（检查点里的 `mask_decoder.pt`，9.6M 参数，38 MB）`convert` 与 `vision export` 都不读它。
+  `scripts/wevisone_mask_export.py` 只用它的 coarse 分支（`visual_encoder`、`query_builder`、`transformer`、
+  `pixel_fusion`、`mask_predictor`，把 kernel/bias 写成矩阵乘），导出 7 个输入（`image [1,3,1024,1024]`、
+  `f0..f3 [1,1024,28,28]`、`t_seg [8,2048]`、`boxes [8,4]`）、1 个输出 `[8,512,512]` coarse logits 的 ONNX。
+  编译必须带 `--plain-inputs`：`f0..f3` 是 NCHW，而 `rnpu` 默认把 4-D 输入当 NHWC 解释；`--sample` 的 npz 用
+  `in0..in6` 七个键按上面顺序与原始形状给出输入（图与真实前合并特征、`t_seg`/`boxes` 置零即可）。`attach-mask`
+  把 `.rnpu` 复制进模型目录、在 `files` 里记 sha256，并写 `mask` 块（`grid=28`、`queries=8`、`image_size=1024`、
+  `layers=4`、`patch=16`、`obj_token`、`premerge_layers`）。板端 coarse logits 相对 CPU float32 参考的
+  IoU@0.5 为 0.988–0.998（8 个 query 全非空时），单次调用约 0.61 s（RK3588，全部 NPU 核）。
 
 ### 限制
 
-- **没有像素级 mask。** `segmentation` 与 `matting` 只返回框和 `<OBJ>` 标记；RCDL 不运行 WeVisOne 的 mask 解码器，
-  所以没有 mask 输出。`obj_boxes` 与 `raw_boxes` 留给单独运行它的调用方。
-- **板端数字只是速度与格式检查。** 在两块 RK3588 板上用转换后的 `w8` 模型和 1,024-patch 视觉编码器（`--patches 1024`）
-  实测：全部 11 项任务在 `data/images/bus.jpg`（810×1080）或 640×480 的 OCR 图上跑通，两板输出的框一致。
-  权重文件已在页缓存时加载约 2 s，否则 14–16 s；峰值内存 4.7–5.8 GiB。热态 `detection`（person 与 bus）约 3.3 s
-  （首次处理一张图另加 10–13 s 图像编码），`point` 2.3–2.6 s、`segmentation` 1.9–2.2 s、`matting` 3.4–3.8 s、
-  `count_point` 3.0–3.2 s、`ocr` 13.8–14.6 s、`freeform` 7.0–7.3 s。每条回复都解析成功、无警告、无拒绝，标签与图面
-  相符；但这里不做精度基准，精度数字以腾讯为准。`tests/test_llm_wevisone_board.py` 与 `tests/test_llm_wevisone.py`
-  在板上用 `RCDL_LLM_WEVISONE`、`RCDL_WEVISONE_TOKENIZER` 指向转换后的目录通过（16 项）。`fp16` 未在板上实测。
+- **mask 只有 coarse 分支。** `segmentation` 与 `matting` 输出的 `[H, W]` 概率图来自 512×512 的 coarse logits
+  放大到原图，没有检查点的 highres_refine（1,024×1,024 的 s1/s2 精修）。COCO val2017 8 张单人/双人图（11 个 GT
+  实例）上实测：预测 9 个 mask，IoU≥0.5 匹配 3 个（mask recall@0.5 = 0.273），mean best IoU = 0.398；5 张单实例图
+  mean best IoU = 0.509。箱体粗糙、小目标（IoU 0.16–0.39）尤其弱；2 张双人图各有 1 个实例没有被检测框覆盖。
+  参考：旧 rkllm 栈的 coarse 掩码对 fp32 宏平均 IoU@0.5 记为 0.33（8 实例）/ 0.71（单实例），子集与口径不同，
+  不能直接横比。
+- **精度基准只到「能对上标签」这一层。** 板端 `w8` 实测（COCO val2017 子集，框坐标按原图归一化映射，
+  IoU 0.5 贪心匹配）：`person` 30 张 P=0.928 / R=0.733 / F1=0.819 / meanIoU=0.860；`car`+`bus` 10 张
+  P=0.900 / R=0.750 / F1=0.818；`count_box` 30 张 19 张完全正确（MAE 0.567，系统偏少 0.567）；`count_point`
+  17/30 完全正确（MAE 0.600）；`point` 83 个点中 81 个落在 GT 框内（点精度 0.976），实例召回 0.781。
+  同一批图若按「缩成方形再映射回原图」（expand2square）解释坐标，`person` F1 掉到 0.564、`car`+`bus` 掉到 0.400；
+  RCDL 的原图归一化映射（`smart_resize` 语义）就是模型要的坐标基准。130 条回复里有 4 条是模型的空答案
+  （`<box>none</box>` / `<point>none</point>`），解析器记一条 `reply produced no parseable box / point` 警告，
+  不是解析失败。
+- **板端速度与内存（`w8` + 1,024-patch 视觉塔）。** 两板 11 项任务矩阵实测：热态 `detection` 约 3.3 s（首次处理
+  一张图另加 10–13 s），`point` 2.3–2.6 s、`segmentation` 1.9–2.2 s、`matting` 3.4–3.8 s、`count_point`
+  3.0–3.2 s、`ocr` 13.8–14.6 s、`freeform` 7.0–7.3 s。130 次 COCO 子集调用平均：`person` detection 4.67 s
+  （3.29–13.24）、`point` 1.96 s、`count_point` 2.50 s、`count_box` 3.11 s。挂 mask 解码器后每张图
+  `segmentation` 16.8–17.4 s（解码器本身 0.61 s，其余是新视觉塔 1,024-patch 编码与生成）。
+  加载 `w8` 约 17.5 s；峰值内存 VmHWM 5.09 GB、VmRSS 4.0 GB。8 GB 的 RK3588 板（另有常驻 rtsp/webserver
+  等占用 ~1.3 GB）上加载后只剩约 3.2 GB 可用，单图推理期间会掉到 ~1.0 GB；**跑之前先 `echo 3 >
+  /proc/sys/vm/drop_caches`**，否则加载后仅剩 ~1.2 GB、第一张图就会触发 OOM killer。`--address-space-split`
+  在本任务不需要。`tests/test_llm_wevisone_board.py`（5 项，含 2 项 mask 解码）与 `tests/test_llm_wevisone.py`
+  （18 项通过、1 项跳过）在 `.4` 板上用 `RCDL_LLM_WEVISONE`、`RCDL_WEVISONE_TOKENIZER` 指向转换后的目录通过；
+  上文的 11 任务矩阵是两块 RK3588 板（`.4`、`.14`）的结果，基准、mask 与 fp16 只在 `.4` 上实测（`.14` 的
+  w8 目录尚未同步 premerge 视觉塔与 mask 解码器）。
+- **`fp16` 在 8 GB 的 RK3588 板上跑不起来。** `fp16` 解码器权重 `weights.safetensors` 4.07 GB：默认加载
+  （27 s）成功后第一层卷积就报 `RCDL npu: allocate 6291456 bytes of NPU memory (4083 MB in 502 buffers held
+  already): Bad address (errno 14)`——NPU 单地址空间是 4 GB；改用 `--address-space-split 8` 加载
+  （35 s）后，推理时进程被内核 OOM killer 杀死（`shmem-rss 4.5 GB`，8 GB 内存装不下两套地址空间）。
+  这次只在 `.4`（8 GB V15B）上实测；`w8` 是这些板子的可用档位。
 - **`w8` 与 `fp16`**；Qwen3-VL 的实验性 `w4` GPTQ 路径不从原始检查点生成。
 - **一次一张图**，不支持视频。
 - **许可证**：Apache-2.0，见检查点仓库的 `LICENSE`。

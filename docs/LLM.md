@@ -1604,8 +1604,9 @@ numbers say how the pipeline does, not where it would rank on the full benchmark
 RCDL runs Tencent WeChat Vision's **WeVisOne-VL** (2B or 4B, Apache-2.0), a Qwen3-VL checkpoint
 whose decoder answers a fixed family of task prompts about one image with a compact, parseable
 reply. Both halves run on the NPU: the vision tower in float16 and the Qwen3-VL decoder in `w8`
-or `fp16`. `rcdl.llm.wevisone` builds the prompts, runs a task and turns the reply into
-target-level objects.
+or `fp16`; `segmentation` / `matting` can also attach an NPU coarse mask decoder
+(`mask_coarse.rnpu`) that gives every box a pixel-level probability mask. `rcdl.llm.wevisone`
+builds the prompts, runs a task and turns the reply into target-level objects.
 
 ```python
 import rcdl.llm
@@ -1629,8 +1630,9 @@ print(wevisone.run(m, "street.jpg", task="count_point", query="person").count())
   - `visual_prompt`: pixel-space reference boxes as `reference_boxes` → boxes of similar objects;
     the prompt carries them as `<ref>object 1</ref><box>...</box>` on the 0..1000 grid.
   - `segmentation` / `matting` (`wevisone.PIXEL_TASKS`): prompts that ask for the alpha branch.
-    The reply carries the box and an `<OBJ>` marker; RCDL does not run the mask decoder yet (see
-    [Limits](#limits-2)).
+    The reply carries the box and an `<OBJ>` marker; when the model directory has a mask decoder
+    attached, `result.masks` also holds one `[H, W]` float32 probability map per box (otherwise
+    just the boxes and `<OBJ>`).
   - `freeform`: the query verbatim; the reply is parsed like any other, and is always in
     `result.response`.
 - **The conversation.** `run` sends the system message `"You are a helpful assistant."`, the image,
@@ -1655,10 +1657,28 @@ print(wevisone.run(m, "street.jpg", task="count_point", query="person").count())
 - **Image size.** `run` takes width and height from the image (a PIL image, a path, or a numpy
   array); pass `width=`/`height=` for anything else. Pixel coordinates are scaled by the original
   image's width and height.
+- **Pixel masks** (`segmentation` / `matting`, when `model.json` has a `mask` block). `run`
+  resizes the image to the decoder's `grid × patch` square (28 × 16 = 448 by default) for the
+  language model, captures the final-norm hidden state at every `<OBJ>` token during generation
+  (`generate_ids(..., capture_hidden=[<OBJ>])`), takes the pre-merge features the vision tower
+  cached for that image (`[4, 1024, 28, 28]`), and runs `mask_coarse.rnpu` (7 inputs: the 448²
+  image resampled to 1024² RGB, the 4 pre-merge maps, `t_seg` and normalized xyxy boxes, zero
+  padded to `queries=8`; output coarse logits `[8, 512, 512]`) → sigmoid → bilinear resize to
+  the photo's own size. Each `obj_boxes` entry gets a `[H, W]` float32 probability map (0..1)
+  in `result.masks`; without an attached decoder, with `decode_masks=False`, or when no `<OBJ>`
+  hidden state was captured, `masks` stays empty and the rest of the result is unchanged
+  (missing pre-merge features or a grid mismatch are reported in `.warnings`).
+  `wevisone.MaskDecoder.decode(...)` and `wevisone.attach_mask(...)` can also be used on their
+  own. RCDL integrates the coarse branch only (512×512); the checkpoint's highres_refine pass
+  is not ported.
 - **The CLI.** `python -m rcdl.llm.wevisone --model wevisone-vl-2b-w8 --image street.jpg --task
-  detection --query "person"` prints one JSON object (task, objects, count, obj_boxes, warnings,
-  rejected, response). `--reference-boxes '[[10,20,100,200]]'` for `visual_prompt`;
-  `--max-new-tokens`, `--address-space-split` and `--npu-core` as for the other models.
+  detection --query "person"` prints one JSON object (task, objects, count, obj_boxes, masks
+  (each mask's shape), warnings, rejected, response). For pixel tasks `--masks DIR` writes each
+  probability map as an 8-bit PNG (probability × 255) and `--no-masks` skips the mask decoder.
+  `--reference-boxes '[[10,20,100,200]]'` for `visual_prompt`; `--max-new-tokens`,
+  `--address-space-split` and `--npu-core` as for the other models.
+  `python -m rcdl.llm.wevisone attach-mask <model_dir> <rnpu>` attaches a compiled mask decoder
+  to a model directory (writes the `mask` block and the file's sha256 in `model.json`).
 
 ### Making the model
 
@@ -1671,10 +1691,17 @@ a vocabulary extended by the shape and coordinate tokens (`<0>`..`<1000>`, `<ref
 hf download tencent/WeVisOne-VL-2B --local-dir WeVisOne-VL-2B
 python -m rcdl.llm.convert WeVisOne-VL-2B wevisone-vl-2b-w8 --precision w8 \
     --source tencent/WeVisOne-VL-2B
-python -m rcdl.llm.vision export WeVisOne-VL-2B out/ --patches 576
-PYTHONPATH=scripts python -m rnpu out/vision_576.onnx out/vision_576.rnpu --precision fp16 \
-    --sample out/vision_576_sample.npz
-python -m rcdl.llm.vision attach wevisone-vl-2b-w8 out/vision_576.rnpu
+python -m rcdl.llm.vision export WeVisOne-VL-2B out/ --patches 1024 --premerge
+PYTHONPATH=scripts python -m rnpu out/vision_1024.onnx out/vision_1024.rnpu --precision fp16 \
+    --sample out/vision_1024_sample.npz
+python -m rcdl.llm.vision attach wevisone-vl-2b-w8 out/vision_1024.rnpu
+
+# optional: the coarse mask decoder (needed only for masks on pixel tasks)
+python scripts/wevisone_mask_export.py WeVisOne-VL-2B/upstream/src WeVisOne-VL-2B/mask_decoder.pt \
+    out/mask_coarse.onnx
+PYTHONPATH=scripts python -m rnpu out/mask_coarse.onnx out/mask_coarse.rnpu --precision fp16 \
+    --plain-inputs --sample out/mask_sample.npz
+python -m rcdl.llm.wevisone attach-mask wevisone-vl-2b-w8 out/mask_coarse.rnpu
 ```
 
 - **The decoder** (`w8` or `fp16`) is written in model format 3 with `tie_embeddings: false`. The
@@ -1682,28 +1709,72 @@ python -m rcdl.llm.vision attach wevisone-vl-2b-w8 out/vision_576.rnpu
   which renders the checkpoint's `chat_template.jinja` byte for byte.
 - **The vision tower** is 24 layers (1,024 wide, projecting to 2,048) with three DeepStack taps at
   layers 5, 11 and 17. `export` writes `embeds` and `deepstack_0..2`; keep the `.rnpu` and `.npz`
-  together. As for Qwen3-VL, `--patches` fixes the budget (576 patches is 147,456 pixels); a larger
-  budget is a separate export and compile.
-- **The mask decoder** (`mask_decoder.pt`, 9.6M parameters, 38 MB) is in the checkpoint repository
-  but neither `convert` nor `vision export` reads it.
+  together. As for Qwen3-VL, `--patches` fixes the budget (1,024 patches is a 262,144-pixel square
+  cap; `vision_1024.rnpu` is about 848 MB); a larger budget is a separate export and compile.
+  With `--premerge` it also writes `premerge_0..3`: the hidden states before the merger at layers
+  5, 11, 17 (the DeepStack layers) and 23 (the last block), `[gh*gw, 1024]` each, which RCDL
+  reshapes into the `[4, 1024, gh, gw]` pre-merge grid (`gh = gw = side / 16`); the `.npz` also
+  records `premerge_layers=[5, 11, 17, 23]` and `attach` writes `premerge` and `premerge_layers`
+  into the `vision` block of `model.json`. Without `--premerge` the model still runs, just without
+  masks.
+- **The mask decoder** (`mask_decoder.pt` in the checkpoint, 9.6M parameters, 38 MB) is read by
+  neither `convert` nor `vision export`. `scripts/wevisone_mask_export.py` exports its coarse
+  branch only (`visual_encoder`, `query_builder`, `transformer`, `pixel_fusion`,
+  `mask_predictor` with its kernel/bias written as a matmul) as an ONNX model with 7 inputs
+  (`image [1,3,1024,1024]`, `f0..f3 [1,1024,28,28]`, `t_seg [8,2048]`, `boxes [8,4]`) and one
+  output `[8,512,512]` coarse logits. Compile with `--plain-inputs`: `f0..f3` are NCHW and `rnpu`
+  would otherwise read 4-D inputs as NHWC; the `--sample` npz carries keys `in0..in6` in the
+  input order and shapes above (an image and its real pre-merge features, zeros for
+  `t_seg`/`boxes` will do). `attach-mask` copies the `.rnpu` into the model directory, records
+  its sha256 in `files`, and writes the `mask` block (`grid=28`, `queries=8`, `image_size=1024`,
+  `layers=4`, `patch=16`, `obj_token`, `premerge_layers`). On the board the coarse logits agree
+  with the CPU float32 reference at IoU@0.5 0.988–0.998 (8 non-empty queries), about 0.61 s per
+  call on RK3588 with all NPU cores.
 
 ### Limits
 
-- **No pixel masks.** `segmentation` and `matting` return the box and the `<OBJ>` marker only;
-  RCDL does not run WeVisOne's mask decoder, so there is no mask output. `obj_boxes` and
-  `raw_boxes` are there for a caller that runs it separately.
-- **Board numbers are speed and format checks only.** On two RK3588 boards with the converted `w8`
-  model and a 1,024-patch vision encoder (`--patches 1024`), all eleven tasks ran on
-  `data/images/bus.jpg` (810×1080) or a 640×480 OCR image and both boards produced the same boxes.
-  Loading took 2 s with the weight file in the page cache and 14–16 s otherwise; peak memory was
-  4.7–5.8 GiB. Warm `detection` of person and bus took about 3.3 s (the first call on an image adds
-  10–13 s for the image encoder), `point` 2.3–2.6 s, `segmentation` 1.9–2.2 s, `matting` 3.4–3.8 s,
-  `count_point` 3.0–3.2 s, `ocr` 13.8–14.6 s and `freeform` 7.0–7.3 s. Every reply parsed without
-  warnings or rejections and the labels matched the pictures, but accuracy is not benchmarked here;
-  the checkpoint's accuracy figures are Tencent's. `tests/test_llm_wevisone_board.py` and
-  `tests/test_llm_wevisone.py` passed on a board with `RCDL_LLM_WEVISONE` and
-  `RCDL_WEVISONE_TOKENIZER` pointing at the converted directory (16 tests). `fp16` was not measured
-  on a board.
+- **Coarse masks only.** The `[H, W]` probability maps from `segmentation` and `matting` come
+  from 512×512 coarse logits upscaled to the photo; the checkpoint's highres_refine pass
+  (1,024×1,024 s1/s2) is not ported. On 8 COCO val2017 images (11 GT instances, one or two
+  people each): 9 predicted masks, 3 matched at IoU≥0.5 (mask recall@0.5 = 0.273), mean best
+  IoU = 0.398; on the 5 single-instance images mean best IoU = 0.509. Boxes are rough and small
+  instances are weak (IoU 0.16–0.39); on both two-person images one instance had no box. For
+  reference, the older rkllm stack recorded macro IoU@0.5 0.33 (8 instances) / 0.71 (single
+  instance) for coarse masks against fp32 — a different subset and definition, not directly
+  comparable.
+- **Accuracy is benchmarked only at the "labels match the picture" level.** On the board with
+  `w8` (COCO val2017 subset, box coordinates on the original-image grid, greedy IoU 0.5
+  matching): `person` on 30 images P=0.928 / R=0.733 / F1=0.819 / meanIoU=0.860; `car`+`bus` on
+  10 images P=0.900 / R=0.750 / F1=0.818; `count_box` 19/30 exact (MAE 0.567, biased low by
+  0.567); `count_point` 17/30 exact (MAE 0.600); `point` 81 of 83 points inside the GT box
+  (precision 0.976), instance recall 0.781. Reading the same replies as boxes on an
+  expand2square canvas instead drops `person` F1 to 0.564 and `car`+`bus` to 0.400; RCDL's
+  original-image normalization (`smart_resize` semantics) is the grid the model was trained on.
+  4 of the 130 replies were the model's empty answers (`<box>none</box>` / `<point>none</point>`),
+  reported as the warning `reply produced no parseable box / point`, not a parse failure.
+- **Speed and memory on the board (`w8` + 1,024-patch vision tower).** The 11-task matrix on both
+  boards: warm `detection` about 3.3 s (10–13 s extra for the first image encoder pass), `point`
+  2.3–2.6 s, `segmentation` 1.9–2.2 s, `matting` 3.4–3.8 s, `count_point` 3.0–3.2 s, `ocr`
+  13.8–14.6 s, `freeform` 7.0–7.3 s. Across 130 COCO subset calls: `person` detection averages
+  4.67 s (3.29–13.24), `point` 1.96 s, `count_point` 2.50 s, `count_box` 3.11 s. With the mask
+  decoder attached, `segmentation` takes 16.8–17.4 s per image (the decoder itself 0.61 s; the
+  rest is the 1,024-patch vision pass and generation). Loading `w8` takes about 17.5 s; peak
+  memory VmHWM 5.09 GB, VmRSS 4.0 GB. On an 8 GB RK3588 board (with ~1.3 GB of resident
+  rtsp/webserver services) about 3.2 GB is available after loading and ~1.0 GB remains during
+  one image; **run `echo 3 > /proc/sys/vm/drop_caches` first**, otherwise only ~1.2 GB is left
+  after loading and the first image is OOM-killed. `--address-space-split` is not needed here.
+  `tests/test_llm_wevisone_board.py` (5 tests, 2 of them mask decoding) and
+  `tests/test_llm_wevisone.py` (18 passed, 1 skipped) pass on the `.4` board with
+  `RCDL_LLM_WEVISONE` and `RCDL_WEVISONE_TOKENIZER` pointing at the converted directory; the
+  11-task matrix above was run on both RK3588 boards (`.4`, `.14`), while the benchmark, masks
+  and fp16 measurements are from `.4` only (`.14`'s w8 directory does not yet carry the premerge
+  vision tower and mask decoder).
+- **`fp16` does not run on an 8 GB RK3588 board.** The `fp16` decoder's `weights.safetensors` is
+  4.07 GB: loading it (27 s) succeeds, but the first convolution fails with `RCDL npu: allocate
+  6291456 bytes of NPU memory (4083 MB in 502 buffers held already): Bad address (errno 14)` —
+  one NPU address space is 4 GB. With `--address-space-split 8` loading works (35 s) but
+  inference is OOM-killed by the kernel (`shmem-rss 4.5 GB`; 8 GB of RAM cannot hold two address
+  spaces). Measured on the 8 GB V15B (`.4`) only; `w8` is the usable tier on these boards.
 - **`w8` and `fp16`**; the experimental `w4` GPTQ path of Qwen3-VL is not produced from the
   original checkpoint.
 - **One image per call**, no video.
