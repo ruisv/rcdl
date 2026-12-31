@@ -390,6 +390,7 @@ keeps at most two of its own, besides the one at its system prompt.
 | `max_context` | 8192 | the context's size in tokens ([The context](#the-context)) |
 | `speculative` | True | decode with the model's multi-token-prediction layer: the same tokens, faster |
 | `npu_core` | −1 | −1 uses all the NPU cores; 0, 1 or 2 (an RK3576: 0 or 1) runs on that core alone ([sharing the NPU](#sharing-the-npu-with-vision-models)) |
+| `vision_core` | −1 | the vision encoder's NPU core: −1 uses all cores; 0, 1 or 2 pins one core (independent of `npu_core`; on WeVisOne-VL splitting cores is slower, see [Vision tasks](#vision-taskswevisone-vl)) |
 | `overlap` | True | a prompt of more than one block runs two blocks at once, a layer apart ([How it works](#how-it-works)): the same results, faster; False feeds one block at a time |
 | `npu_attention` | True | a prompt over a context of 1024 tokens or more computes its attention's matrix products on the NPU, in float16 ([How it works](#how-it-works)); False keeps all of it on the CPU, and the NPU memory for the cache's copy |
 | `prefix_cache` | 4 | how many contexts are saved to continue from (0 saves none) |
@@ -1675,7 +1676,11 @@ print(wevisone.run(m, "street.jpg", task="count_point", query="person").count())
   `wevisone.MaskDecoder.decode(...)` and `wevisone.attach_mask(...)` can also be used on their
   own. RCDL integrates the coarse branch only (512×512); the checkpoint's highres_refine pass
   is not ported. On the official reference, coarse and refined s1 differ by only 0.005 IoU
-  (0.914 vs 0.909), so coarse already matches the checkpoint's mask accuracy.
+  (0.914 vs 0.909), so coarse already matches the checkpoint's mask accuracy. On all 8 COCO images
+  (11 GT) with the host official engine decoding both branches on the same board boxes, s1 scores
+  0.818 / 0.715 and coarse 0.818 / 0.719 (recall@0.5 / mean best IoU); per-GT s1−coarse averages
+  −0.004 and the two branches' pixel masks agree at IoU@0.5 0.973 on average (mean |Δp| 0.0015),
+  so porting highres_refine brings no gain.
 - **Image-prefix reuse for multiple tasks on one photo.** `run` puts the context save point at
   the end of the image rows (`save_at` = system text + image rows), so switching task or query
   on the same photo prefills only the task text instead of recomputing the 247 image tokens;
@@ -1685,7 +1690,13 @@ print(wevisone.run(m, "street.jpg", task="count_point", query="person").count())
   (each mask's shape), warnings, rejected, response). For pixel tasks `--masks DIR` writes each
   probability map as an 8-bit PNG (probability × 255) and `--no-masks` skips the mask decoder.
   `--reference-boxes '[[10,20,100,200]]'` for `visual_prompt`; `--max-new-tokens`,
-  `--address-space-split` and `--npu-core` as for the other models.
+  `--address-space-split`, `--npu-core` and `--vision-core` as for the other models.
+  For multiple photos use `--batch DIR` (mutually exclusive with `--image`): it processes every
+  image in the directory in one process, printing one JSON object per line (with an extra `image`
+  field), reusing the loaded NPU engines; with `--masks DIR` each photo's probability maps go to
+  `DIR/<stem>/`. Restarting the process per photo repeats the vision/mask engine's first-call
+  initialization; in batch mode the second and later photos take 5.93–6.04 s (first photo 11.03 s,
+  see [Limits](#limits)).
   `python -m rcdl.llm.wevisone attach-mask <model_dir> <rnpu>` attaches a compiled mask decoder
   to a model directory (writes the `mask` block and the file's sha256 in `model.json`).
 
@@ -1779,6 +1790,17 @@ python -m rcdl.llm.wevisone attach-mask wevisone-vl-2b-w8 out/mask_coarse.rnpu
   (3–19 tokens) and 0.91–1.72 s wall time (before the change: 2.44 s prefill, 2.37 s `count_box`).
   A pixel task on a new 448² square image adds 2.45 s vision, 0.85 s prefill and 0.64–1.49 s
   mask decoding (5.85 s total); a repeat segmentation/matting on the same image takes 1.72 s.
+  Switching images (multi-photo batch) measured on `.14` (`address_space_split=2`, three different
+  COCO images in one warm process, `segmentation` person): first image 11.03 s (vision 6.68 s,
+  prefill 1.22 s, decode 0.98 s, mask 1.48 s), second/third 5.93 / 6.04 s (vision 2.74 / 2.95 s,
+  prefill 1.09 / 1.07 s, decode 0.95 s, mask 1.07 / 1.00 s) — 45% faster per image after the first.
+  The extra ~3.9 s on the first vision pass is the tower's one-time NPU initialization, so use
+  `--batch DIR` or a long-lived `Model` instead of restarting the process per photo. Splitting NPU
+  cores was measured and rejected: vision on one core takes 4.05–4.36 s (2.72 s on all cores,
+  49–60% slower), LLM on one core decodes in 1680 ms (900 ms on all cores, 87% slower), and
+  `vision_core=0` / `npu_core=1` runs detection in 8.04 s (6.02 s on all cores, 34% slower).
+  `vision_core` remains available for multi-model core sharing; do not split cores for WeVisOne's
+  single-image pipeline.
   Loading `w8` takes about 17.5 s; peak
   memory VmHWM 5.09 GB, VmRSS 4.0 GB. On an 8 GB RK3588 board (with ~1.3 GB of resident
   rtsp/webserver services) about 3.2 GB is available after loading and ~1.0 GB remains during

@@ -337,6 +337,7 @@ print(m.chat([{"role": "user", "content": [
 | `max_context` | 8192 | 上下文大小，单位 token（见[上下文](#上下文)） |
 | `speculative` | True | 用模型的多 token 预测层解码：token 相同，更快 |
 | `npu_core` | −1 | −1 使用全部 NPU 核；0、1 或 2（RK3576 为 0 或 1）只用那一个核（见[与视觉模型共用 NPU](#与视觉模型共用-npu)） |
+| `vision_core` | −1 | 视觉编码器的 NPU 核：−1 使用全部核；0、1 或 2 只用那一个核（与 `npu_core` 独立；WeVisOne-VL 上实测分核反而更慢，见[视觉任务](#视觉任务wevisone-vl)） |
 | `overlap` | True | 多于一块的 prompt 同时算两块、相差一层（见[工作原理](#工作原理)）：结果相同，更快；False 一次一块 |
 | `npu_attention` | True | 上下文达到 1024 个 token 后，prompt 的注意力里的矩阵乘在 NPU 上以 float16 计算（见[工作原理](#工作原理)）；False 全部留在 CPU 上，也省下缓存副本占用的 NPU 内存 |
 | `prefix_cache` | 4 | 保存多少个可以接着算的上下文（0 不保存） |
@@ -1434,14 +1435,22 @@ print(wevisone.run(m, "street.jpg", task="count_point", query="person").count())
   特征或网格不匹配时在 `.warnings` 里说明）。`wevisone.MaskDecoder.decode(...)` 与 `wevisone.attach_mask(...)`
   也可以单独使用。RCDL 只集成 coarse 分支（512×512），没有移植检查点的 highres_refine 精修分支；
   官方参考里 coarse 与 s1 精修的 IoU 只差 0.005（0.914 vs 0.909），不需要精修即可对齐官方精度。
+  进一步用主机官方引擎在同一批 8 图 COCO 子集（11 个 GT）、同一批板端框上分别解码 coarse 与 s1：
+  s1 为 0.818 / 0.715、coarse 为 0.818 / 0.719（recall@0.5 / mean best IoU），逐 GT 的 s1−coarse
+  均值 −0.004，同一 query 两分支掩码的 IoU@0.5 平均 0.973、平均概率差 0.0015；s1 没有收益，
+  因此不移植 highres_refine。
 - **同图多任务前缀复用**。`run` 把上下文保存点设在图像行结束处（`save_at` = 系统文本 + 图像行），
   因此同一张图换任务/换查询时只重新 prefill 任务文字，不重算 247 行图像 token；
   `_prefill` 允许保存点落在图像行之后。
 - **命令行**：`python -m rcdl.llm.wevisone --model wevisone-vl-2b-w8 --image street.jpg --task detection
   --query "person"` 输出一个 JSON 对象（task、objects、count、obj_boxes、masks（各 mask 的形状）、warnings、
   rejected、response）。像素任务加 `--masks DIR` 把每张概率图写成 8-bit PNG（概率 × 255），`--no-masks`
-  跳过 mask 解码。`visual_prompt` 用 `--reference-boxes '[[10,20,100,200]]'`；`--max-new-tokens`、
-  `--address-space-split`、`--npu-core` 与其他模型相同。
+  跳过 mask 解码。`visual_prompt` 用   `--reference-boxes '[[10,20,100,200]]'`；`--max-new-tokens`、
+  `--address-space-split`、`--npu-core`、`--vision-core` 与其他模型相同。
+  多图请用 `--batch DIR`（与 `--image` 二选一）：在同一个进程里按文件名顺序处理目录下所有图片，
+  每行一个 JSON 对象（多一个 `image` 字段），复用已加载的 NPU 引擎；`--masks DIR` 时每张图的概率图
+  写到 `DIR/<文件名>/`。逐图重启进程会每次重付视觉塔/mask 引擎的首次初始化开销，批量模式第 2 张起
+  换图只需 5.93–6.04 s（首图 11.03 s，见[限制](#限制)）。
   `python -m rcdl.llm.wevisone attach-mask <model_dir> <rnpu>` 把编译好的 mask 解码器挂到模型目录
   （写 `model.json` 的 `mask` 块与 `files` 中的 sha256）。
 
@@ -1515,6 +1524,14 @@ python -m rcdl.llm.wevisone attach-mask wevisone-vl-2b-w8 out/mask_coarse.rnpu
   同一张图换任务时 prefill 只需 91–214 ms（3–19 token），总耗时 0.91–1.72 s（优化前同一位置 prefill 2.44 s、
   `count_box` 2.37 s）。像素任务切到 448² 方形图时视觉编码 2.45 s、prefill 0.85 s、mask 解码 0.64–1.49 s，
   整图 5.85 s；再次同图 segmentation/matting 只需 1.72 s。
+  换图（多图批量）实测（`.14`，`address_space_split=2`，同一进程连续 3 张不同 COCO 图做
+  `segmentation` person）：首图 11.03 s（视觉编码 6.68 s、prefill 1.22 s、decode 0.98 s、
+  mask 1.48 s），第 2/3 张 5.93 / 6.04 s（视觉编码 2.74 / 2.95 s、prefill 1.09 / 1.07 s、
+  decode 0.95 s、mask 1.07 / 1.00 s），换图耗时下降 45%。首图视觉编码比稳态多出的约 3.9 s 是
+  视觉塔首次 NPU 初始化，所以多图要用 `--batch DIR` 或长驻 `Model`，不要逐图重启进程。
+  分核并行实测否决：视觉塔单核 4.05–4.36 s（全部核 2.72 s，慢 49–60%）；LLM 单核 decode
+  1680 ms（全部核 900 ms，慢 87%）；`vision_core=0` / `npu_core=1` 的 detection 总耗时 8.04 s
+  （全部核 6.02 s，慢 34%）。`vision_core` 保留给多模型共核场景，WeVisOne 单图流水线不建议分核。
   加载 `w8` 约 17.5 s；峰值内存 VmHWM 5.09 GB、VmRSS 4.0 GB。8 GB 的 RK3588 板（另有常驻 rtsp/webserver
   等占用 ~1.3 GB）上加载后只剩约 3.2 GB 可用，单图推理期间会掉到 ~1.0 GB；**跑之前先 `echo 3 >
   /proc/sys/vm/drop_caches`**，否则加载后仅剩 ~1.2 GB、第一张图就会触发 OOM killer。`--address-space-split`
