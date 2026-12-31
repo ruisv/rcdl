@@ -7,6 +7,13 @@ RCDL 的所有重要变更都记录在这里。格式遵循 [Keep a Changelog](h
 ## [Unreleased]
 
 ### 新增
+- **WeVisOne-VL W4 权重档(decode −36%)**。`python/rcdl/llm/w4_export.py` 在主机上对 HF 检查点跑 GPTQ 校准(36 个
+  校准样本 = COCO 子集图 + 真实检测提示 + 合成的 `<ref>/<box>` 回复,同时覆盖 prefill 与 decode 的激活分布;GPU 上
+  22 s 跑完),每个 body 线性层在与 `convert.py` w8 旋转逐位同源的基下(reader 侧 W·diag(g)·Q,writer 侧
+  Q^T·W·R_online)累积 Hessian,块 128、阻尼自适应的 GPTQ 误差反馈量化为 int4(±7,每输出行一个 scale),再以
+  `convert.py --precision w4 --w4-weights ...` 打包(2.04 GB)。`.3` 板(8 GB RK3588)实测:decode 870→550 ms/10 tok
+  (−36%),KV 前缀复用后单图稳态 0.97→0.64 s(−34%),130 项 COCO 基准 recall@0.5 与 w8 完全一致(37.1%)、mean best
+  IoU 略优(0.333 vs 0.324),坐标 token 87.4% 与 w8 差 ≤1%,130 项总耗时 383→284 s(1.35×)。
 - **Sage-Decision-1.5 支持**。`SageDecider`（`include/rcdl/llm/sage.h`）加载转换后的 Sage-Decision-1.5 目录，按参考 `inference.py` 的提示、答案符号词表、温度校准和回答 JSON 回答带名字的 `choice` / `noul` / `score` 问题，请求可带图片；`convert.py` 转换 Qwen3.5 主干并把提示注意力与决策常量记录在 `model.json` 的 `decision` 块，`rcdl-cli --decide` 自动选用它。
 - **Qwen-Audio-3.1-Jev-Tiny 支持**。`JevDecider`（`include/rcdl/llm/jev.h`）在 CPU 上运行 Whisper log-mel 前端、音频编码器/适配器和决策头，Qwen3.5 文本主干在 NPU 上运行；`convert.py` 把音频权重写入 `audio.safetensors` 并在 `model.json` 记录 `audio` 块；支持 SDK 简单请求与 Transformers 决策 pipeline 请求，`rcdl-cli --decide` 自动选用它。
 - **Unlimited-SVG 支持**。`UnlimitedSvgGenerator`（`include/rcdl/llm/unlimited_svg.h`）把一张图片贪心解码为 SVG 文本：视觉塔（SAM ViT-B、CLIP ViT-L/14、projector）和文本 prefill 的线性层可用 `vision_npu/`、`text_npu/` 图在 NPU 上以 float16 运行，也可回退到纯 CPU；`convert.py` 转换 DeepSeek-V2 风格 MoE 文本模型与视觉塔，`python -m rcdl.llm.unlimited_svg_npu` 导出 NPU 图；分词器新增 DeepSeek 的 Split 切分，权重读取支持 BF16；`rcdl-cli --image ... -p "SVG:"` 默认最多生成 4096 token。
