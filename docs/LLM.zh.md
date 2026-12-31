@@ -1531,7 +1531,18 @@ python -m rcdl.llm.wevisone attach-mask wevisone-vl-2b-w8 out/mask_coarse.rnpu
   视觉塔首次 NPU 初始化，所以多图要用 `--batch DIR` 或长驻 `Model`，不要逐图重启进程。
   分核并行实测否决：视觉塔单核 4.05–4.36 s（全部核 2.72 s，慢 49–60%）；LLM 单核 decode
   1680 ms（全部核 900 ms，慢 87%）；`vision_core=0` / `npu_core=1` 的 detection 总耗时 8.04 s
-  （全部核 6.02 s，慢 34%）。`vision_core` 保留给多模型共核场景，WeVisOne 单图流水线不建议分核。
+  （全部核 6.02 s，慢 34%）。  `vision_core` 保留给多模型共核场景，WeVisOne 单图流水线不建议分核。
+  **与 RKNN2（RKLLM + `vision.rknn`）同板对照**（同为 WeVisOne-VL-2B W8A8、`detection` person、
+  稳态、3 张 COCO 图均值）：RCDL 4.315 s（视觉 2.476 s、prefill 0.856 s、decode 0.860 s），
+  RKNN2 3.455 s（ViT 2.420 s、prefill 0.109 s、gen 0.926 s），RKNN2 快 0.86 s / 19.9%；
+  crowd5（2 人、15 decode token）RCDL 4.721 s vs RKNN2 3.905 s。差距全部来自 prefill：
+  RKNN2 的 448² 输入只有 196 个图像 token、RKLLM 热态 prefill 约 0.11 s，RCDL 的 1,024-patch
+  视觉塔产生 226–281 个图像 token、prefill 0.77–0.95 s（换取原图归一化坐标精度，COCO `person` F1
+  0.830 vs 方形映射 0.564）；视觉编码基本持平，decode RCDL 反而略快（10 token 0.86 vs 0.93 s，
+  15 token 1.29 vs 1.42 s）。首次可用 RCDL 约 33 s（`llm.load` 17.8 s + 首图视觉初始化 12.5 s），
+  RKNN2 约 16.6 s（视觉 3.9 s + RKLLM 8.1 s + 首轮 4.6 s）。但同图第二次查询 RCDL 只需 1.01 s
+  （KV 前缀复用），RKNN2 无前缀缓存需 3.44 s；像素级 mask 也是 RCDL 独有。结论：单图单次检测
+  RKNN2 快约 20%，同图多任务 / 像素级任务 RCDL 更合适，常驻服务下两者的冷启动差异被摊薄。
   加载 `w8` 约 17.5 s；峰值内存 VmHWM 5.09 GB、VmRSS 4.0 GB。8 GB 的 RK3588 板（另有常驻 rtsp/webserver
   等占用 ~1.3 GB）上加载后只剩约 3.2 GB 可用，单图推理期间会掉到 ~1.0 GB；**跑之前先 `echo 3 >
   /proc/sys/vm/drop_caches`**，否则加载后仅剩 ~1.2 GB、第一张图就会触发 OOM killer。`--address-space-split`

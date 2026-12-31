@@ -1801,6 +1801,20 @@ python -m rcdl.llm.wevisone attach-mask wevisone-vl-2b-w8 out/mask_coarse.rnpu
   `vision_core=0` / `npu_core=1` runs detection in 8.04 s (6.02 s on all cores, 34% slower).
   `vision_core` remains available for multi-model core sharing; do not split cores for WeVisOne's
   single-image pipeline.
+  **Same-board comparison with RKNN2 (RKLLM + `vision.rknn`)** (both WeVisOne-VL-2B W8A8,
+  `detection` person, steady state, mean over three COCO images): RCDL 4.315 s (vision 2.476 s,
+  prefill 0.856 s, decode 0.860 s) vs RKNN2 3.455 s (ViT 2.420 s, prefill 0.109 s, gen 0.926 s) —
+  RKNN2 is 0.86 s / 19.9% faster; on crowd5 (2 people, 15 decode tokens) RCDL 4.721 s vs RKNN2
+  3.905 s. The entire gap is prefill: RKNN2's 448² input has 196 image tokens and RKLLM's warm
+  prefill is about 0.11 s, while RCDL's 1,024-patch tower produces 226–281 image tokens and takes
+  0.77–0.95 s (buying original-image coordinate accuracy: COCO `person` F1 0.830 vs 0.564 with
+  square mapping). Vision encoding is essentially tied, and RCDL's decode is slightly faster
+  (10 tokens 0.86 vs 0.93 s; 15 tokens 1.29 vs 1.42 s). Time to first result is about 33 s for
+  RCDL (`llm.load` 17.8 s + first vision initialization 12.5 s) vs 16.6 s for RKNN2 (vision 3.9 s
+  + RKLLM 8.1 s + first iteration 4.6 s). However, a second task on the same image takes 1.01 s
+  with RCDL's KV-prefix reuse versus 3.44 s for RKNN2 without prefix caching, and pixel masks are
+  RCDL-only. Use RKNN2 for single-image single-shot detection (~20% faster), and RCDL for
+  same-image multi-task or pixel-level work; a resident service amortizes the cold-start gap.
   Loading `w8` takes about 17.5 s; peak
   memory VmHWM 5.09 GB, VmRSS 4.0 GB. On an 8 GB RK3588 board (with ~1.3 GB of resident
   rtsp/webserver services) about 3.2 GB is available after loading and ~1.0 GB remains during
