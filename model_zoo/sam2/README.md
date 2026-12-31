@@ -82,11 +82,12 @@ no-memory run at cosine 1.000000 against the source decoder, and the
 
 ## Know before you go
 
-* **The encoder is heavy.** The base+ hiera at 1024×1024 is a 264 MB graph,
-  ~2.4 G params of conv stack; on RK3588 the fp16 encoder is seconds a frame,
-  not EdgeSAM's 350 ms. Measured on two RK3588 boards: **6.3–7.5 s a frame**
-  (NPU segment ~3.3 s of it — the hiera attention stack runs on the CPU: 741
-  CPU nodes beside 529 NPU convolutions). The decoder is **56–278 ms** a
+* **The 1024 encoder is heavy.** The base+ hiera at 1024×1024 is a 264 MB
+  graph, ~2.4 G params of conv stack; on RK3588 the fp16 encoder is seconds a
+  frame, not EdgeSAM's 350 ms. Measured on two RK3588 boards without static
+  simplification: **6.3–7.5 s a frame**; `--sim` brings it to **5.1 s** (NPU
+  segment ~3.1 s of it — the hiera attention stack runs on the CPU: hundreds
+  of CPU nodes beside hundreds of NPU convolutions). The decoder is **56–278 ms** a
   prompt depending on the board (NPU 28–136 ms). The three encoder outputs
   reproduce the float graph at cos 0.999989–0.999997; the decoder at
   0.999999; the full chain (identical input, board encoder → board decoder)
@@ -112,24 +113,30 @@ no-memory run at cosine 1.000000 against the source decoder, and the
   a Gemm rewrite only adds reshapes and DMAs. The remaining levers are
   model-level: a smaller checkpoint or a lower input resolution, both
   ~linear in compute.
-* **For anything interactive, EdgeSAM stays the default**; SAM 2.1 buys
-  quality (occlusion, thin structures) at encoder-time cost.
+* **For latency-sensitive interactive and video use, EdgeSAM stays the
+  default.** SAM 2.1 is expected to buy quality (occlusion, thin structures)
+  at encoder-time cost, but this repository has not yet run a labelled quality
+  comparison proving that gain; its current tests establish plumbing and
+  numerical parity, not semantic superiority.
 * **The task handles both generations.** `PromptableSegmenter` detects a
   SAM-2-shaped pair by the decoder's high-resolution-feature inputs and wires
   five inputs; a SAM-1-shaped pair (EdgeSAM) keeps the plain three-input path.
   The embedding / feature NCHW→NHWC transposition is per tensor, by name.
-* **The decoder is prompt-shape frozen.** Two points is the task's width: a
-  box, or a click and its pad. Multi-point prompts (SAM 2's six-point form)
-  are a different export, not a flag here.
+* **The decoder is prompt-shape frozen.** The public task API accepts one box
+  or one click. With `--points 6` the graph's wider prompt tensors are filled
+  with `(0,0)/-1` padding; this is not yet an API for arbitrary multi-point or
+  box-plus-negative-click combinations.
 
 ## On-board task tests, and why the cosmoedge `.rknn` package is not it
 
-`tests/test_tasks_board_py.py` carries two SAM 2.1 cases (box prompt vs the
-instance segmenter; point prompt and the three nestings). They need the pair
-staged under `models/` by the names above and a build of the branch; on
-RK3588 both pass, and the non-depth board suite stays green with them in
-(26 passed / 54 skipped on a board without EdgeSAM staged). They found one
-real bug before passing: the head resolved the decoder's outputs by fixed
+`tests/test_tasks_board_py.py` carries SAM 2.1 cases for the 1024 pair (box
+prompt vs the instance segmenter; a point and its three nestings), for the
+separate memory decoder (memory participates; a new image drops both the old
+answer and the memory), and for the optional 512 pair. The 512 case checks the
+`orig_im_size` canvas wiring on a non-square image. Cases skip when their model
+is not staged under `models/`; the 512 pair is recognised under either the
+`sam21_hiera_base_plus_512_*` or `bp512_*` names. The earlier 1024 cases found
+one real bug before passing: the head resolved the decoder's outputs by fixed
 index, EdgeSAM's order, and refused SAM 2.1's masks-first pair.
 
 The cosmoedge production package `prod_RK3588_6000001_SAM2_V1.0.0`
@@ -138,11 +145,12 @@ alternative build**: a sam2_hiera_**tiny** export from the Meta checkpoint
 through `forward_image` (conv_s0/s1 projections), whose outputs share nothing
 with this hiera base+ export (cos ≈ 0.02 between the two embeddings of the
 same image), with an NHWC float32 encoder input and a six-point decoder —
-the task's contract freezes two. It is also a `.rknn` compiled by a toolkit
-newer than the librknnrt 2.0.0b0 these boards ship, so its decoder does not
-even load there (`rknn_set_io_mem` fails). RCDL's route is the `.rnpu`
-compiled from this directory's ONNX, which the task wires and the board
-tests cover.
+the task can wire a six-slot graph, but its public API still supplies only a
+box or one click in two slots. The package is also a `.rknn` compiled by a
+toolkit newer than the librknnrt 2.0.0b0 these boards ship, so its decoder
+does not even load there (`rknn_set_io_mem` fails). RCDL's route is the
+`.rnpu` compiled from this directory's ONNX, which the task wires and the
+board tests cover.
 
 ## RKNN2 adaptation: converting this pair with toolkit 2.5.0
 
@@ -222,7 +230,11 @@ NORMALISED image and returns the fpn's three maps (the 32/64-channel
 high-res pair is the mask decoder's own `conv_s0`/`conv_s1` 1×1 projections
 applied here, `image_embed` gets `no_mem_embed` added — exactly what
 `SAM2ImagePredictor` does), the decoder takes the memory inputs plus
-original-scale coords and an `orig_im_size` vector and folds them itself.
+coords in its declared coordinate frame and an `orig_im_size` vector and
+folds them itself. `PromptableSegmenter` already maps prompts into the
+letterboxed encoder canvas, so it feeds `[inputWidth(), inputHeight()]` as
+`orig_im_size`; feeding the source image's dimensions there would scale the
+coords a second time on a non-square image.
 Verified against the official predictor on the same image and the same
 6-slot prompt: cosine 0.99999999999, iou identical.
 
@@ -231,8 +243,10 @@ Two things differ from the 1024 chain:
 * torch 2.13 exports `nn.Linear` as a proper `Gemm` (bias fused) —
   **`gemmify2.py` is not needed**; the 2.5.0 fuse_ops crash never triggers.
 * `onnxsim` needs **two rounds** (each round folds the shape machinery the
-  previous one exposed); after round 2 the 512 encoder is 934 nodes, Mod and
-  Shape both gone.
+  previous one exposed); `export_sam2_ckpt.py` now applies them by default
+  (`--sim-rounds 2`, or 0 for the raw graph). After round 2 the 512 encoder
+  is 934 nodes, Mod and Shape both gone. The script saves the verified
+  reference npz after simplification.
 
 Board results (RK3588 192.168.111.3, NPU core0, fp16, same image):
 
@@ -245,10 +259,14 @@ Board results (RK3588 192.168.111.3, NPU core0, fp16, same image):
 | **hiera_small @1024** | enc | **2891.5 ms** | **3670.9 ms** | RCDL 1.76× / RKNN2 2.0× |
 | **hiera_small @1024** | dec | **55.5 ms** | **94.3 ms** | RCDL 1.4× / RKNN2 1.7× |
 
-Accuracy holds everywhere: `.rnpu` cos ≥ 0.999886 (encoder) / 0.999999
-(decoder) vs the float reference; `.rknn` cos ≥ 0.9994 / 0.99968. If the
-task can live with 512-side inputs, that is the answer — E2E ≈ **1.0 s**
-(RCDL) for the whole encode-prompt-decode cycle at cos 0.9999.
+Numerical parity to each resolution's float graph is `.rnpu` cos ≥ 0.999886
+(encoder) / 0.999999 (decoder); `.rknn` cos ≥ 0.9994 / 0.99968. This is not a
+quality comparison against 1024 or a labelled benchmark: small-object, thin
+structure and ambiguous-prompt quality still need measurement at 512. The
+**≈1.0 s** figure is the sum of the encoder and decoder stage medians, not a
+whole-task timing (preprocessing, projection and postprocessing are extra).
+For a still image the encoder runs once and each prompt is ~14 ms; at ~1 fps
+it is not a video-rate replacement for EdgeSAM.
 
 The head-reshuffle rewrite stays a paper option: at 512 the RKNN2 encoder
 already sits 14 % behind RCDL (the transposes shrink with the token count),

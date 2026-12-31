@@ -17,8 +17,9 @@ those ONNX files from the checkpoint, which this script does not do.
 The upstream pair cannot be compiled as-is. The encoder was exported with If
 control flow and its nodes out of topological order; the compiler wants a flat,
 ordered, static graph. The decoder's prompt tensors are dynamic in the batch /
-label / point axes and it carries a mask-memory input the task never feeds.
-So the script walks each graph through:
+label / point axes, and it carries mask-memory inputs which the default export
+folds away. --keep-mask-memory preserves them for explicit feedback. So the
+script walks each graph through:
 
   encoder  topologically sort every subgraph (the exporter emitted nodes out of
            order, If bodies included), inline each If's then-branch (the
@@ -26,14 +27,14 @@ So the script walks each graph through:
            to the untaken-branch run at cosine 0.9998), give every node a
            unique name, drop the dead condition subgraphs, freeze the three
            outputs to [1,32,256,256] / [1,64,128,128] / [1,256,64,64].
-  decoder  freeze point_coords to [1,P,2] and point_labels to [1,P] (P = 2, the
-           task's prompt width: a box is two corners, a click is one point and
-           one -1-labelled pad — SAM 2's prompt encoder zeroes the embedding of
-           a -1 label, same as SAM 1's), fold mask_input (zeros) and
-           has_mask_input (0) into initializers so the decoder takes five
-           inputs (embedding, the two high-resolution features, the two prompt
-           tensors), freeze masks to [1,3,256,256] and iou_predictions to
-           [1,3], rename, prune.
+  decoder  freeze point_coords to [1,P,2] and point_labels to [1,P] (P = 2 by
+           default; --points 6 pads the task's two slots). A box is two corners,
+           a click is one point and -1-labelled pads — SAM 2's prompt encoder
+           zeroes the embedding of a -1 label, same as SAM 1's. By default fold
+           mask_input (zeros) and has_mask_input (0) into initializers so the
+           decoder takes five inputs; --keep-mask-memory keeps both real.
+           Freeze masks to [1,3,256,256] and iou_predictions to [1,3], rename,
+           prune. --verify and --sample feed the selected P and memory width.
 
 The encoder's input is the NORMALISED image — the upstream export does
 (x/255 - ImageNet mean) / ImageNet std in Python. Nothing is folded here: the
@@ -359,11 +360,44 @@ def verify_encoder(original: Path, exported: Path) -> None:
     ref = src.run(None, {"image": image})
     got = dst.run(None, {"image": image})
     names = [o.name for o in dst.get_outputs()]
+    bad = []
     for name, a, b in zip(names, ref, got):
-        print(f"  {name}: cosine {_cosine(a, b):.6f}")
+        cosine = _cosine(a, b)
+        print(f"  {name}: cosine {cosine:.6f}")
+        if cosine < 0.9999:
+            bad.append(f"{name} ({cosine:.6f})")
+    if bad:
+        raise SystemExit("encoder rewrite lost accuracy: " + ", ".join(bad))
 
 
-def verify_decoder(original: Path, exported: Path, embedding_files: dict[str, Path] | None) -> None:
+def _decoder_feed(session, feats: dict[str, np.ndarray], coords: np.ndarray, labels: np.ndarray,
+                  mem: np.ndarray | None = None, has_mem: float = 0.0) -> dict[str, np.ndarray]:
+    """Feed a decoder by input name: the upstream and exported pairs differ in
+    which mask-memory and original-size inputs they keep."""
+    feed = {}
+    for value in session.get_inputs():
+        name = value.name
+        if name in feats:
+            tensor = feats[name]
+        elif name == "point_coords":
+            tensor = coords
+        elif name == "point_labels":
+            tensor = labels
+        elif name == "mask_input":
+            tensor = (np.zeros((1, 1, 256, 256), np.float32) if mem is None else mem)
+        elif name == "has_mask_input":
+            tensor = np.array([1.0 if has_mem else 0.0], np.float32)
+        elif name == "orig_im_size":
+            dtype = np.int32 if "int32" in value.type else np.int64 if "int64" in value.type else np.float32
+            tensor = np.array([1024, 1024], dtype)
+        else:
+            raise SystemExit(f"verify_decoder: no sample value for decoder input {name!r}")
+        feed[name] = np.ascontiguousarray(tensor)
+    return feed
+
+
+def verify_decoder(original: Path, exported: Path, embedding_files: dict[str, Path] | None,
+                   points: int = 2) -> None:
     print("verify decoder (onnxruntime)...")
     rng = np.random.default_rng(1)
     feeds_static = {}
@@ -376,37 +410,39 @@ def verify_decoder(original: Path, exported: Path, embedding_files: dict[str, Pa
             "high_res_feats_0": rng.normal(0, 1, (1, 32, 256, 256)).astype(np.float32),
             "high_res_feats_1": rng.normal(0, 1, (1, 64, 128, 128)).astype(np.float32),
         }
-    coords = np.array([[[512.0, 480.0], [0.0, 0.0]]], np.float32)
-    labels = np.array([[1.0, -1.0]], np.float32)
+    coords = np.zeros((1, points, 2), np.float32)
+    coords[0, 0] = (512.0, 480.0)
+    labels = np.full((1, points), -1.0, np.float32)
+    labels[0, 0] = 1.0
 
     src = _session(original)
-    feeds_dynamic = dict(feeds_static)
-    feeds_dynamic["point_coords"] = coords
-    feeds_dynamic["point_labels"] = labels
-    feeds_dynamic["mask_input"] = np.zeros((1, 1, 256, 256), np.float32)
-    feeds_dynamic["has_mask_input"] = np.zeros((1,), np.float32)
-    ref = src.run(None, feeds_dynamic)
+    ref = src.run(None, _decoder_feed(src, feeds_static, coords, labels))
 
     dst = _session(exported)
-    got_feeds = {**feeds_static, "point_coords": coords, "point_labels": labels}
-    if any(v.name == "mask_input" for v in dst.get_inputs()):
-        got_feeds["mask_input"] = np.zeros((1, 1, 256, 256), np.float32)
-        got_feeds["has_mask_input"] = np.zeros((1,), np.float32)
+    got_feeds = _decoder_feed(dst, feeds_static, coords, labels)
     got = dst.run(None, got_feeds)
+    bad = []
     for name, a, b in zip([o.name for o in dst.get_outputs()], ref, got):
-        print(f"  {name}: cosine {_cosine(a, b):.6f}")
+        cosine = _cosine(a, b)
+        print(f"  {name}: cosine {cosine:.6f}")
+        if cosine < 0.9999:
+            bad.append(f"{name} ({cosine:.6f})")
+    if bad:
+        raise SystemExit("decoder rewrite lost accuracy: " + ", ".join(bad))
     if any(v.name == "mask_input" for v in dst.get_inputs()):
         # The refinement path has no folded twin to compare against; check the
         # graph runs with a mask fed back and that has=1 changes the answer.
         rng2 = np.random.default_rng(2)
         mem = rng2.normal(0, 4.0, (1, 1, 256, 256)).astype(np.float32)
-        refined = dst.run(None, {**got_feeds, "mask_input": mem,
-                                 "has_mask_input": np.ones((1,), np.float32)})
+        refined = dst.run(None, _decoder_feed(dst, feeds_static, coords, labels, mem, 1.0))
         same = all(_cosine(a, b) > 0.999999 for a, b in zip(got, refined))
         print(f"  has_mask_input=1 accepted; output changes: {not same}")
+        if same:
+            raise SystemExit("mask_input/has_mask_input did not change the decoder's answer")
 
 
-def write_samples(out_dir: Path, image_path: Path, encoder: Path, decoder: Path) -> None:
+def write_samples(out_dir: Path, image_path: Path, encoder: Path, decoder: Path,
+                  points: int = 2) -> None:
     """The raw-input npz files and float reference outputs a board check runs on."""
     import cv2
 
@@ -425,13 +461,16 @@ def write_samples(out_dir: Path, image_path: Path, encoder: Path, decoder: Path)
     enc = _session(encoder)
     feats = dict(zip([o.name for o in enc.get_outputs()], enc.run(None, {"image": normalised})))
     # The centre of the letterboxed image: the task's default prompt.
-    coords = np.array([[[x + resized.shape[1] / 2, y + resized.shape[0] / 2], [0.0, 0.0]]], np.float32)
-    labels = np.array([[1.0, -1.0]], np.float32)
+    coords = np.zeros((1, points, 2), np.float32)
+    coords[0, 0] = (x + resized.shape[1] / 2, y + resized.shape[0] / 2)
+    labels = np.full((1, points), -1.0, np.float32)
+    labels[0, 0] = 1.0
     dec = _session(decoder)
-    ref = dec.run(None, {**feats, "point_coords": coords, "point_labels": labels})
+    dec_feed = _decoder_feed(dec, feats, coords, labels)
+    ref = dec.run(None, dec_feed)
     np.savez_compressed(
         out_dir / "sam21_decoder_input.npz",
-        **feats, point_coords=coords, point_labels=labels,
+        **dec_feed,
         **{f"ref_{i}": o for i, o in enumerate(ref)},
     )
     print("  wrote sam21_encoder_input.npz / sam21_decoder_input.npz (with ref_*)")
@@ -462,11 +501,11 @@ def main() -> int:
 
     if args.verify:
         verify_encoder(args.encoder, enc_path)
-        verify_decoder(args.decoder, dec_path, None)
+        verify_decoder(args.decoder, dec_path, None, points=args.points)
     if args.sample:
         if not enc_path.exists():
             raise SystemExit("--sample needs the exported graphs")
-        write_samples(args.out_dir, args.sample, enc_path, dec_path)
+        write_samples(args.out_dir, args.sample, enc_path, dec_path, points=args.points)
     return 0
 
 

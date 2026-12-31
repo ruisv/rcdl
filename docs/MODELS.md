@@ -559,25 +559,33 @@ encoder with If control flow and out-of-order nodes, so `export_onnx.py`
 topologically sorts every subgraph, inlines the (constant) If conditions,
 renames and dead-prunes — **all three outputs cosine 1.000000 against the
 source in onnxruntime**. The decoder's dynamic prompt axes are frozen to the
-task's two points and its mask-memory inputs folded to constants — masks and
-IoU cosine 1.000000 as well. The encoder's ONNX takes the NORMALISED image;
+task's two points by default (or six with `--points 6`, where the extra slots
+are padding), and its mask-memory inputs are folded to constants unless
+`--keep-mask-memory` is used — masks and IoU cosine 1.000000 as well. The
+encoder's ONNX takes the NORMALISED image;
 the compiler's `--mean/--std` folds the ImageNet constants from raw 0..255
 floats, exactly what the head feeds (`model_zoo/sam2/README.md` holds the
 commands).
 
-Measured on an RK3588 (fp16, open NPU backend): the encoder is **the price of
-the quality** — 6.3 s a frame, where EdgeSAM takes 350–450 ms — with the
-attention stack of the hiera trunk on the CPU (741 CPU nodes beside 529 NPU
-convolutions). Its three outputs reproduce the float graph at cos
-0.999989–0.999997. The decoder is ~56 ms a prompt at cos 0.999999, and the
-full chain (board encoder → board decoder, one bus-box prompt, identical
-input) agrees with the onnxruntime chain at **binary mask IoU 0.999+**. One
-sensitivity to know: the decoder's attention amplifies sub-0.001 % embedding
-differences on ambiguous prompts, so masks from two near-identical encodings
-can disagree on where the boundary sits — a decisive prompt (a box, several
-clicks) is what pins it. For
-interactive annotation EdgeSAM stays the default; SAM 2.1 buys occlusion and
-thin-structure quality at encoder-time cost. Note the licence: the SAM 2.1
+Measured on an RK3588 (fp16, open NPU backend): the 1024×1024 base+ encoder is
+**5.1 s** a frame after static simplification (6.3–7.5 s before it), where
+EdgeSAM takes 350–450 ms, with the attention stack of the hiera trunk on the
+CPU. Its three outputs reproduce the float graph at cos 0.999989–0.999997.
+The decoder is ~56 ms a prompt at cos 0.999999, and the full 1024 chain
+(board encoder → board decoder, one bus-box prompt, identical input) agrees
+with the onnxruntime chain at **binary mask IoU 0.999+**. A 512-side
+re-export cuts the measured encoder to **1.0 s** and a prompt to **~14 ms**;
+that is ~1 fps per frame, useful for encode-once still-image annotation, not
+video rate. Those 512 numbers are stage benchmarks and cosine parity, not a
+labelled quality comparison against 1024.
+
+One sensitivity to know: the decoder's attention amplifies sub-0.001 %
+embedding differences on ambiguous prompts, so masks from two near-identical
+encodings can disagree on where the boundary sits — a decisive prompt (a box,
+or several clicks) is what pins it. For latency-sensitive interactive and
+video use EdgeSAM stays the default; SAM 2.1 is intended to buy occlusion and
+thin-structure quality at encoder-time cost, but that quality advantage still
+needs a labelled comparison in this repository. Note the licence: the SAM 2.1
 checkpoint is **non-commercial**.
 
 **Whole-body pose is top-down, and its two conventions are both invisible in the

@@ -211,10 +211,33 @@ PromptableSegmenter::PromptableSegmenter(Engine& encoder, Engine& decoder, Promp
                                   : static_cast<std::size_t>(mask_w_) * mask_h_;
     mem_mask_.assign(elems, 0.0f);
   }
+
+  // export_sam2_ckpt.py's decoder takes the coordinate frame beside the prompt.
+  // This task already maps prompts into the encoder's letterbox canvas, so the
+  // frame fed there is that canvas — never the source image's dimensions.
+  dec_orig_size_in_ = detail::inputIndex(decoder, "orig_im_size");
+  if (dec_orig_size_in_ >= 0) {
+    const std::vector<int> os = detail::logicalInputShape(decoder, dec_orig_size_in_);
+    RCDL_REQUIRE(os.size() == 1 && os[0] == 2,
+                 "PromptableSegmenter: orig_im_size must hold two values (width, height)");
+    const TensorType t = decoder.inputType(dec_orig_size_in_);
+    RCDL_REQUIRE(t == TensorType::Float32 || t == TensorType::Int32,
+                 "PromptableSegmenter: orig_im_size must be float32 or int32");
+  }
 }
 
 void PromptableSegmenter::setImage(const ImageView& src, PreprocBackend backend) {
   RCDL_REQUIRE(src.width > 0 && src.height > 0, "setImage: empty source image");
+  // An image and a result/memory made against another image must never be
+  // mixed. Invalidate first, so an encoder failure cannot leave the old image
+  // usable under the new letterbox.
+  have_image_ = false;
+  logits_.clear();
+  scores_.clear();
+  best_pick_ = 0;
+  has_mem_ = false;
+  embedding_.clear();
+  for (std::vector<float>& f : hr_) f.clear();
   if (!stage_.valid() || stage_.width() != in_w_ || stage_.height() != in_h_) {
     // A dma-buf canvas so RGA can do the resize; the CPU then widens it into the
     // float tensor. The encoder is a FLOAT model, so its input cannot be written
@@ -277,6 +300,11 @@ void PromptableSegmenter::stageDecoderTensor(const float* src, const std::vector
 
 void PromptableSegmenter::runDecoder(const float* coords, const float* labels) {
   RCDL_REQUIRE(have_image_, "PromptableSegmenter: call setImage() before prompting");
+  // A failed decoder run must not expose the previous prompt's result as this
+  // prompt's answer.
+  logits_.clear();
+  scores_.clear();
+  best_pick_ = 0;
   decoder_.setInput(dec_embed_in_, embedding_.data(), embedding_.size() * sizeof(float));
   if (sam2_) {
     for (int k = 0; k < 2; ++k) {
@@ -302,6 +330,17 @@ void PromptableSegmenter::runDecoder(const float* coords, const float* labels) {
     decoder_.setInput(dec_mask_in_, mem_mask_.data(), mem_mask_.size() * sizeof(float));
     const float has = has_mem_ ? 1.0f : 0.0f;
     decoder_.setInput(dec_has_mask_in_, &has, sizeof(float));
+  }
+  if (dec_orig_size_in_ >= 0) {
+    // The wrapper maps coords/orig_im_size*image_size. Prompts here are already
+    // in encoder-canvas coordinates, so the identity frame is the canvas itself.
+    if (decoder_.inputType(dec_orig_size_in_) == TensorType::Int32) {
+      const std::int32_t size[2] = {in_w_, in_h_};
+      decoder_.setInput(dec_orig_size_in_, size, sizeof(size));
+    } else {
+      const float size[2] = {static_cast<float>(in_w_), static_cast<float>(in_h_)};
+      decoder_.setInput(dec_orig_size_in_, size, sizeof(size));
+    }
   }
   decoder_.infer();
 
@@ -379,7 +418,19 @@ void PromptableSegmenter::setMemoryMask(const float* logits) {
                "PromptableSegmenter::setMemoryMask: this decoder has no mask_input "
                "(export with --keep-mask-memory)");
   RCDL_REQUIRE(logits != nullptr, "setMemoryMask: null logits");
-  mem_mask_.assign(logits, logits + static_cast<std::ptrdiff_t>(mem_mask_.size()));
+  setMemoryMask(logits, mem_mask_.size());
+}
+
+void PromptableSegmenter::setMemoryMask(const float* logits, std::size_t count) {
+  RCDL_REQUIRE(dec_mask_in_ >= 0,
+               "PromptableSegmenter::setMemoryMask: this decoder has no mask_input "
+               "(export with --keep-mask-memory)");
+  RCDL_REQUIRE(logits != nullptr, "setMemoryMask: null logits");
+  if (count != mem_mask_.size()) {
+    throw Error(-1, "setMemoryMask: expected " + std::to_string(mem_mask_.size()) +
+                        " float32 logits, got " + std::to_string(count));
+  }
+  mem_mask_.assign(logits, logits + count);
   has_mem_ = true;
 }
 

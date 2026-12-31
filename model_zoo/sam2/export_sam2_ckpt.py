@@ -21,6 +21,25 @@
 import argparse, numpy as np, torch, torch.nn as nn
 from pathlib import Path
 
+
+def simplify_rounds(path, rounds):
+    """Fold torch.onnx's shape machinery, round by round. The 512 graphs need a
+    second round: the first exposes shape constants the next pass can fold."""
+    if rounds <= 0:
+        return
+    import onnx
+    import onnxsim
+    model = onnx.load(str(path))
+    for index in range(rounds):
+        before = len(model.graph.node)
+        model, ok = onnxsim.simplify(model)
+        if not ok:
+            raise SystemExit(f'onnxsim failed on {path} round {index + 1}')
+        print(f'  {path.name}: onnxsim round {index + 1}, {before} -> {len(model.graph.node)} nodes')
+    onnx.checker.check_model(model)
+    onnx.save(model, str(path))
+
+
 class EncWrap(nn.Module):
     def __init__(self, model):
         super().__init__()
@@ -61,6 +80,8 @@ def main():
     ap.add_argument('--config', required=True)
     ap.add_argument('--img-size', type=int, required=True)
     ap.add_argument('--points', type=int, default=6)
+    ap.add_argument('--sim-rounds', type=int, default=2,
+                    help='onnxsim passes after export (default 2; 0 leaves the raw graph)')
     ap.add_argument('--out-dir', required=True)
     ap.add_argument('--tag', required=True)
     args = ap.parse_args()
@@ -80,6 +101,7 @@ def main():
         input_names=['image'],
         output_names=['high_res_feats_0', 'high_res_feats_1', 'image_embed'],
         opset_version=17, dynamo=False, do_constant_folding=True)
+    simplify_rounds(enc_path, args.sim_rounds)
     print('encoder exported', enc_path.stat().st_size // 1024 // 1024, 'MB')
 
     # ---- decoder (mem) ----
@@ -104,6 +126,7 @@ def main():
                      'has_mask_input','point_coords','point_labels','orig_im_size'],
         output_names=['masks', 'iou_predictions'],
         opset_version=17, dynamo=False, do_constant_folding=True)
+    simplify_rounds(dec_path, args.sim_rounds)
     print('decoder exported', dec_path.stat().st_size // 1024 // 1024, 'MB')
 
     # ---- reference npz (raw 0..255 input + ORT outputs) ----
