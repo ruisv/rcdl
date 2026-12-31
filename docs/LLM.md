@@ -1815,6 +1815,23 @@ python -m rcdl.llm.wevisone attach-mask wevisone-vl-2b-w8 out/mask_coarse.rnpu
   with RCDL's KV-prefix reuse versus 3.44 s for RKNN2 without prefix caching, and pixel masks are
   RCDL-only. Use RKNN2 for single-image single-shot detection (~20% faster), and RCDL for
   same-image multi-task or pixel-level work; a resident service amortizes the cold-start gap.
+  **Equal-resolution retest (448×448, 196 image tokens on both sides, boxes verified)**: with RCDL fed
+  the exact RKNN2 pre-processing (`expand2square` + 448² cv2 resize; 448 is a multiple of the vision
+  factor, so `smart_resize` keeps it: grid 28×28, 196 image tokens, `prefill_tokens` 230), both stacks
+  produce the same boxes (mutual IoU 0.95–0.997, GT IoU 0.95–0.99 on the three COCO images) and the
+  steady-state gap holds at 0.66 s / 17.8% (RCDL 4.371 s: vision 2.460, prefill 0.791, decode 1.011;
+  RKNN2 3.710 s: 2.448, 0.125, 1.137). **The prefill gap is not the token count**: at the same 230
+  tokens RCDL still takes 0.79 s versus RKLLM's 0.125 s — the token numbers of the dynamic input
+  (226–281 tokens, 0.77–0.95 s) and of the 448² input (0.79 s) prefill almost identically. The cause
+  is compute precision: rnpu compiles every linear layer as a 1×1 **fp16** convolution (w8 shrinks
+  the weights' memory, the compute stays fp16, about 1.2 TFLOPS effective — near the RK3588 NPU's
+  fp16 peak), while RKLLM runs int8 (W8A8, ~6 TOPS, 3–4× the arithmetic). A 14-config sweep of the
+  load options (`prefill_chunk` 32/64/76/115/128/230/256 × `overlap` × `npu_attention` × `threads`)
+  found the defaults already optimal: `prefill_chunk=64` with `overlap` on gives 0.79 s, larger
+  chunks only shrink the NPU time while growing the serial CPU share, `overlap` off costs 7%,
+  `npu_attention` off is slower, more threads change nothing. Closing the prefill gap needs int8
+  NPU convolutions in the rnpu toolchain (int8 compute with in-graph per-token activation
+  quantization), not a configuration change or a lower resolution.
   Loading `w8` takes about 17.5 s; peak
   memory VmHWM 5.09 GB, VmRSS 4.0 GB. On an 8 GB RK3588 board (with ~1.3 GB of resident
   rtsp/webserver services) about 3.2 GB is available after loading and ~1.0 GB remains during

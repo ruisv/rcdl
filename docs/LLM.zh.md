@@ -1543,6 +1543,19 @@ python -m rcdl.llm.wevisone attach-mask wevisone-vl-2b-w8 out/mask_coarse.rnpu
   RKNN2 约 16.6 s（视觉 3.9 s + RKLLM 8.1 s + 首轮 4.6 s）。但同图第二次查询 RCDL 只需 1.01 s
   （KV 前缀复用），RKNN2 无前缀缓存需 3.44 s；像素级 mask 也是 RCDL 独有。结论：单图单次检测
   RKNN2 快约 20%，同图多任务 / 像素级任务 RCDL 更合适，常驻服务下两者的冷启动差异被摊薄。
+  **等分辨率复测（两边都是 448×448 / 196 图像 token，框已验证）**：把 RCDL 的输入精确对齐到 RKNN2 的
+  预处理（`expand2square` + cv2 缩到 448²；448 是视觉 factor 的倍数，`smart_resize` 原样保留：grid
+  28×28、196 图像 token、`prefill_tokens` 230），两套栈输出同样的框（互检 IoU 0.95–0.997，三张 COCO
+  图的 GT IoU 0.95–0.99），稳态差距仍是 0.66 s / 17.8%（RCDL 4.371 s：视觉 2.460、prefill 0.791、
+  decode 1.011；RKNN2 3.710 s：2.448、0.125、1.137）。**prefill 差距与 token 数无关**：同样 230 token，
+  RCDL 仍要 0.79 s，RKLLM 只要 0.125 s——动态输入的 226–281 token（0.77–0.95 s）与 448² 的 196 token
+  （0.79 s）prefill 几乎相同。根因是计算精度：rnpu 把每个线性层编译成 1×1 的 **fp16** 卷积（w8 只压缩
+  权重内存，计算仍是 fp16，约 1.2 TFLOPS 等效——已接近 RK3588 NPU 的 fp16 峰值），而 RKLLM 走 int8
+  （W8A8，约 6 TOPS，算力是 fp16 的 3–4 倍）。对加载参数做了 14 组扫描（`prefill_chunk`
+  32/64/76/115/128/230/256 × `overlap` × `npu_attention` × `threads`）：**默认值已是最优**——
+  `prefill_chunk=64` 加 `overlap` 得 0.79 s；更大的 chunk 只减少 NPU 时间、CPU 串行份额反增；
+  `overlap` 关掉慢 7%，`npu_attention` 关掉更慢，加线程无效。要消掉这段 prefill 差距，需要 rnpu
+  工具链支持 int8 NPU 卷积（int8 计算加图内逐 token 激活量化），不是改配置或降分辨率能解决的。
   加载 `w8` 约 17.5 s；峰值内存 VmHWM 5.09 GB、VmRSS 4.0 GB。8 GB 的 RK3588 板（另有常驻 rtsp/webserver
   等占用 ~1.3 GB）上加载后只剩约 3.2 GB 可用，单图推理期间会掉到 ~1.0 GB；**跑之前先 `echo 3 >
   /proc/sys/vm/drop_caches`**，否则加载后仅剩 ~1.2 GB、第一张图就会触发 OOM killer。`--address-space-split`
