@@ -2074,8 +2074,9 @@ def test_sam21_new_image_invalidates_the_previous_prompt(rcdl):
 def test_sam21_512_decoder_takes_the_canvas_frame_and_segments(rcdl):
     """The checkpoint re-export has an eighth input, orig_im_size. The task
     already maps prompts into the encoder canvas, so it must feed that canvas
-    (not the source image size) or a non-square image is scaled twice. This
-    runs the real 512 pair through the task; the existing cases cover 1024."""
+    (not the source image size) or a non-square image is scaled twice. It must
+    also agree with the 1024 pair on the same bus box, which makes this check
+    self-contained instead of needing an unrelated segmentation model."""
     enc_p = bm.find_model(*SAM21_512_ENCODERS)
     dec_p = bm.find_model(*SAM21_512_DECODERS)
     if not enc_p or not dec_p:
@@ -2083,25 +2084,28 @@ def test_sam21_512_decoder_takes_the_canvas_frame_and_segments(rcdl):
                                                                 SAM21_512_DECODERS))
     need(rcdl, "PromptableSegmenter")
     img = bm.load_bgr("bus.jpg")
-    seg_model = bm.require_model("yolov8n-seg_rk3588.rknn")
-    inst = rcdl.segment_instances(rcdl.Engine(seg_model).instance_segmenter(), img)
-    bus = max((d for d in inst if rcdl.coco_class_name(d.class_id) == "bus"),
-              key=lambda d: d.score, default=None)
-    if bus is None:
-        pytest.skip("the instance segmenter found no bus to compare against")
-    ref = np.asarray(bus.mask).astype(bool)
+    base_enc = bm.find_model(SAM21_ENCODER)
+    base_dec = bm.find_model(SAM21_DECODER)
+    if not base_enc or not base_dec:
+        pytest.skip("SAM 2.1 1024 pair is needed for the 512 comparison")
+    box = (36, 230, 799, 771)
 
     sam = rcdl.Engine(enc_p).prompt_segmenter(rcdl.Engine(dec_p))
     assert (sam.input_width, sam.input_height) == (512, 512)
     _set_image(rcdl, sam, img)
-    got = sam.box(bus.x1, bus.y1, bus.x2, bus.y2)
+    got = sam.box(*box)
     m = np.asarray(got.mask).astype(bool)
+
+    base = rcdl.Engine(base_enc).prompt_segmenter(rcdl.Engine(base_dec))
+    _set_image(rcdl, base, img)
+    ref = np.asarray(base.box(*box).mask).astype(bool)
     iou = float(np.logical_and(m, ref).sum()) / float(max(np.logical_or(m, ref).sum(), 1))
-    print(f"\nSAM 2.1 512 box vs yolov8n-seg: IoU {iou:.3f}, "
+    print(f"\nSAM 2.1 512 vs 1024 on the bus box: IoU {iou:.3f}, "
           f"{100 * got.area:.1f}% of frame, score {got.score:.3f}")
     assert m.any(), "the 512 decoder returned an empty mask"
     assert got.width == img.shape[1] and got.height == img.shape[0]
-    assert iou > 0.65, f"the 512 chain did not segment the bus (IoU {iou:.3f})"
+    assert got.score > 0.5, f"the 512 chain has no usable quality ({got.score:.3f})"
+    assert iou > 0.8, f"the 512 and 1024 chains disagree about the bus (IoU {iou:.3f})"
     assert len(sam.masks()) == 3
 
 

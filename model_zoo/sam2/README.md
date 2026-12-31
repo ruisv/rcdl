@@ -133,11 +133,21 @@ no-memory run at cosine 1.000000 against the source decoder, and the
 prompt vs the instance segmenter; a point and its three nestings), for the
 separate memory decoder (memory participates; a new image drops both the old
 answer and the memory), and for the optional 512 pair. The 512 case checks the
-`orig_im_size` canvas wiring on a non-square image. Cases skip when their model
-is not staged under `models/`; the 512 pair is recognised under either the
-`sam21_hiera_base_plus_512_*` or `bp512_*` names. The earlier 1024 cases found
-one real bug before passing: the head resolved the decoder's outputs by fixed
-index, EdgeSAM's order, and refused SAM 2.1's masks-first pair.
+`orig_im_size` canvas wiring on a non-square image and compares its bus-box
+mask with the 1024 pair, so it needs no unrelated segmentation model. Cases
+skip when their model is not staged under `models/`; the 512 pair is
+recognised under either the `sam21_hiera_base_plus_512_*` or `bp512_*` names.
+The earlier 1024 cases found one real bug before passing: the head resolved
+the decoder's outputs by fixed index, EdgeSAM's order, and refused SAM 2.1's
+masks-first pair.
+
+On 2027-01-01, RK3588 `192.168.111.3`, this branch built with Python, RKNN and
+FFmpeg enabled (optional RGA/MPP disabled because that board's system headers
+are older than these sources) gives **5 passed, 1 skipped** for
+`pytest -k sam21`. The skipped case is the box-vs-yolov8n-seg comparison because
+that external model was not staged. On the same board the memory decoder's
+displaced click differs with memory on/off (XOR fraction 0.081), same-click
+self-refinement is IoU 0.952, and the 512-vs-1024 bus mask is IoU 0.896.
 
 The cosmoedge production package `prod_RK3588_6000001_SAM2_V1.0.0`
 (`sam2_encoder.rknn` / `sam2_decoder.rknn`) is a **different model, not an
@@ -284,13 +294,22 @@ Board results (RK3588 192.168.111.3, NPU core0, fp16, same image):
 | **hiera_small @1024** | dec | **55.5 ms** | **94.3 ms** | RCDL 1.4× / RKNN2 1.7× |
 
 Numerical parity to each resolution's float graph is `.rnpu` cos ≥ 0.999886
-(encoder) / 0.999999 (decoder); `.rknn` cos ≥ 0.9994 / 0.99968. This is not a
-quality comparison against 1024 or a labelled benchmark: small-object, thin
-structure and ambiguous-prompt quality still need measurement at 512. The
-**≈1.0 s** figure is the sum of the encoder and decoder stage medians, not a
-whole-task timing (preprocessing, projection and postprocessing are extra).
-For a still image the encoder runs once and each prompt is ~14 ms; at ~1 fps
-it is not a video-rate replacement for EdgeSAM.
+(encoder) / 0.999999 (decoder); `.rknn` cos ≥ 0.9994 / 0.99968. Those numbers
+are numerical parity, not semantic quality. A **task-level** run through
+`PromptableSegmenter` on RK3588 `192.168.111.3` (Release; Python/RKNN enabled,
+optional RGA/MPP disabled) measured on `bus.jpg`, warm, three-run medians:
+
+| config | encode | box prompt | all three masks projected | encode + box |
+|---|---:|---:|---:|---:|
+| base+ @512 | 973.2 ms | 23.4 ms | 25.4 ms | **996.5 ms** |
+| base+ @1024 | 5226.7 ms | 60.6 ms | 24.8 ms | **5287.1 ms** |
+
+The same task call gives a 512-vs-1024 binary mask IoU of **0.8964** on that
+one bus box (scores 0.890 / 0.978). That is one sample, not a labelled
+quality benchmark: small-object, thin-structure and ambiguous-prompt quality
+still need a labelled comparison. For a still image the encoder runs once and
+each prompt is ~14–23 ms; at ~1 fps it is not a video-rate replacement for
+EdgeSAM.
 
 The head-reshuffle rewrite stays a paper option: at 512 the RKNN2 encoder
 already sits 14 % behind RCDL (the transposes shrink with the token count),

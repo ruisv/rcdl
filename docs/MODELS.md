@@ -574,10 +574,14 @@ CPU. Its three outputs reproduce the float graph at cos 0.999989–0.999997.
 The decoder is ~56 ms a prompt at cos 0.999999, and the full 1024 chain
 (board encoder → board decoder, one bus-box prompt, identical input) agrees
 with the onnxruntime chain at **binary mask IoU 0.999+**. A 512-side
-re-export cuts the measured encoder to **1.0 s** and a prompt to **~14 ms**;
-that is ~1 fps per frame, useful for encode-once still-image annotation, not
-video rate. Those 512 numbers are stage benchmarks and cosine parity, not a
-labelled quality comparison against 1024.
+re-export measured through `PromptableSegmenter` on RK3588 `192.168.111.3`
+cuts the warm task-level encode+box cycle from **5287 ms** (1024) to
+**996.5 ms** (512); the box prompt alone is 60.6 ms vs 23.4 ms. On the same
+`bus.jpg` box the 512 mask agrees with the 1024 mask at **IoU 0.896**.
+The 512 timing includes CPU preprocess, encoder, decoder and source-frame mask
+projection on a Release build with optional RGA/MPP disabled; it is one-sample
+integration evidence, not a labelled quality benchmark. At ~1 frame/s it is
+useful for encode-once still-image annotation, not video rate.
 
 One sensitivity to know: the decoder's attention amplifies sub-0.001 %
 embedding differences on ambiguous prompts, so masks from two near-identical
