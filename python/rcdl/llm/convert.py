@@ -1501,7 +1501,7 @@ def convert(src_dir, dst_dir, precision="fp16", rotate=True, seed=0, w4="", sour
 
 def _precision(v: str) -> str:
     if v not in ("fp16", "w8", "w4"):
-        raise argparse.ArgumentTypeError(f"{v!r}: fp16 or w8")
+        raise argparse.ArgumentTypeError(f"{v!r}: fp16, w8 or w4")
     return v
 
 
@@ -1509,9 +1509,11 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("src")
     ap.add_argument("dst")
-    ap.add_argument("--precision", default="fp16", type=_precision, metavar="{fp16,w8}",
-                    help="fp16: the reference; w8: int8 weights per output channel, int8 activations per token")
-    ap.add_argument("--w4-weights", default="", help=argparse.SUPPRESS)  # (not offered yet)
+    ap.add_argument("--precision", default="fp16", type=_precision, metavar="{fp16,w8,w4}",
+                    help="fp16: the reference; w8: int8 weights per output channel, int8 activations per token; "
+                         "w4: experimental int4 GPTQ weights (with --w4-weights, from rcdl.llm.w4_export)")
+    ap.add_argument("--w4-weights", default="",
+                    help="experimental: GPTQ int4 weights from rcdl.llm.w4_export, for --precision w4")
     ap.add_argument("--no-rotate", action="store_true", help="w8 without the Hadamard rotations")
     ap.add_argument("--seed", type=int, default=0, help="the rotations' random signs")
     ap.add_argument("--source", default="", help="what the checkpoint is, e.g. LiquidAI/LFM3-1.7B: recorded in "

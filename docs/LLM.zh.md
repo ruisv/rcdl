@@ -1410,7 +1410,7 @@ for b in page.blocks:          # 每个元素，按阅读顺序
 
 ## 视觉任务：WeVisOne-VL
 
-RCDL 能运行腾讯微信视觉（Tencent WeChat Vision）的 **WeVisOne-VL**（2B 或 4B，Apache-2.0），它是 Qwen3-VL 的检查点，
+RCDL 能运行腾讯微信视觉（Tencent WeChat Vision）的 **WeVisOne-VL**（2B 或 4B，Apache-2.0；本页实测均为 2B，4B 未验证），它是 Qwen3-VL 的检查点，
 解码器针对一族固定的任务提示，用紧凑、可解析的格式回答关于一张图的问题。两半都在 NPU 上运行：视觉塔用 float16，
 Qwen3-VL 解码器用 `w8` 或 `fp16`（`w4` 是实验档，见[限制](#限制)）；`segmentation` / `matting` 还可以再挂一个 NPU coarse mask 解码器
 （`mask_coarse.rnpu`），为每个框输出像素级概率 mask。`rcdl.llm.wevisone` 负责生成提示、跑一项任务，并把回复变成

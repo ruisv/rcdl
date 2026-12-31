@@ -55,6 +55,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `ValueError`); `wevisone.run` and the CLI default `max_new_tokens` to 4096, matching the reference engine.
   `rcdl.llm.w4_export` is now a host CLI (`--checkpoint/--images/--out/--processor/--device`, no hardcoded paths
   or import side effects, 36 samples by default), and the docs mark w4 as experimental with the per-task numbers.
+  The `convert.py --precision w4` / `--w4-weights` options are now shown as experimental instead of being hidden.
   The 130-call benchmark, `gt.json` and the per-task comparison script are now in `benchmarks/wevisone/`.
 - **Source builds with GCC 10.** `src/llm/json_text.h` used the floating-point `std::to_chars`, which libstdc++ provides only from GCC 11 on; it now falls back to a shortest round-trip scientific formatter built with `printf` when `__cpp_lib_to_chars` is undefined. Syntax and number formatting were checked on GCC 10.2.
 

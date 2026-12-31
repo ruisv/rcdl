@@ -1641,7 +1641,7 @@ numbers say how the pipeline does, not where it would rank on the full benchmark
 
 ## Visual tasks: WeVisOne-VL
 
-RCDL runs Tencent WeChat Vision's **WeVisOne-VL** (2B or 4B, Apache-2.0), a Qwen3-VL checkpoint
+RCDL runs Tencent WeChat Vision's **WeVisOne-VL** (2B or 4B, Apache-2.0; every measurement on this page is 2B, 4B has not been tested), a Qwen3-VL checkpoint
 whose decoder answers a fixed family of task prompts about one image with a compact, parseable
 reply. Both halves run on the NPU: the vision tower in float16 and the Qwen3-VL decoder in `w8`
 or `fp16` (`w4` is experimental: see [Limits](#limits)); `segmentation` / `matting` can also attach an NPU coarse mask decoder

@@ -43,6 +43,7 @@ RCDL 的所有重要变更都记录在这里。格式遵循 [Keep a Changelog](h
   个一组分批调用并拼接 mask（此前第 9 个框直接 `ValueError`）；`wevisone.run` 与 CLI 的 `max_new_tokens` 默认值
   从 512 对齐参考引擎的 4096。`rcdl.llm.w4_export` 改为纯主机 CLI（`--checkpoint/--images/--out/--processor`/
   `--device`，去掉硬编码路径与导入副作用，默认 36 样本），文档把 w4 标为实验档并写入逐任务实测数字。
+  `convert.py` 的 `--precision w4` / `--w4-weights` 也从隐藏参数改为公开的实验选项。
   130 项基准、`gt.json` 与逐任务对照脚本（`compare_runs.py`）入库 `benchmarks/wevisone/`。
 - **GCC 10 下从源码构建失败**。`src/llm/json_text.h` 使用浮点 `std::to_chars`，而 libstdc++ 自 GCC 11 才提供；现在 `__cpp_lib_to_chars` 未定义时改用 `printf` 实现的最短往返科学计数，GCC 10.2 上通过语法与数值检查。
 
