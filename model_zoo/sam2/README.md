@@ -90,3 +90,25 @@ against `npu_run`.
 * **The decoder is prompt-shape frozen.** Two points is the task's width: a
   box, or a click and its pad. Multi-point prompts (SAM 2's six-point form)
   are a different export, not a flag here.
+
+## On-board task tests, and why the cosmoedge `.rknn` package is not it
+
+`tests/test_tasks_board_py.py` carries two SAM 2.1 cases (box prompt vs the
+instance segmenter; point prompt and the three nestings). They need the pair
+staged under `models/` by the names above and a build of the branch; on
+RK3588 both pass, and the non-depth board suite stays green with them in
+(26 passed / 54 skipped on a board without EdgeSAM staged). They found one
+real bug before passing: the head resolved the decoder's outputs by fixed
+index, EdgeSAM's order, and refused SAM 2.1's masks-first pair.
+
+The cosmoedge production package `prod_RK3588_6000001_SAM2_V1.0.0`
+(`sam2_encoder.rknn` / `sam2_decoder.rknn`) is a **different model, not an
+alternative build**: a sam2_hiera_**tiny** export from the Meta checkpoint
+through `forward_image` (conv_s0/s1 projections), whose outputs share nothing
+with this hiera base+ export (cos ≈ 0.02 between the two embeddings of the
+same image), with an NHWC float32 encoder input and a six-point decoder —
+the task's contract freezes two. It is also a `.rknn` compiled by a toolkit
+newer than the librknnrt 2.0.0b0 these boards ship, so its decoder does not
+even load there (`rknn_set_io_mem` fails). RCDL's route is the `.rnpu`
+compiled from this directory's ONNX, which the task wires and the board
+tests cover.
