@@ -151,6 +151,12 @@ build, 2026-12-31, `bus.jpg` 810×1080):
 | score difference vs float | ≤ 0.008 |
 | box difference vs float | ≤ 0.7 px |
 
+A second RK3588 board (kernel 6.1 with the DRM `rknpu` driver, same `.rnpu`
+build, three `rknn3_transfer_proxy` processes and the cosmo engine running)
+reproduces the same 5 detections (IoU 0.997 – 0.999, scores within 0.008,
+boxes within 0.7 px) at 9 – 10 s per frame on one core and 9.2 s on all three:
+the host CPU, not the NPU, sets the pace.
+
 The CPU side dominates: the NPU part is under a second, and the 48
 deformable-attention `GridSample` nodes with their surrounding scatter /
 gather / reshape / transpose traffic stay on the CPU. Raw logits and boxes of
