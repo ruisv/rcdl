@@ -1659,9 +1659,13 @@ print(wevisone.run(m, "street.jpg", task="count_point", query="person").count())
   image's width and height.
 - **Pixel masks** (`segmentation` / `matting`, when `model.json` has a `mask` block). `run`
   resizes the image to the decoder's `grid × patch` square (28 × 16 = 448 by default) for the
-  language model, captures the final-norm hidden state at every `<OBJ>` token during generation
-  (`generate_ids(..., capture_hidden=[<OBJ>])`), takes the pre-merge features the vision tower
-  cached for that image (`[4, 1024, 28, 28]`), and runs `mask_coarse.rnpu` (7 inputs: the 448²
+  language model, captures the hidden state at every `<OBJ>` token from the **last decoder layer's
+  output (before the final norm)** during generation (`generate_ids(..., capture_hidden=[<OBJ>])`,
+  through `capture_layers` / `layer_outputs()`). The converted `w8` model rotates its residual
+  stream by a Hadamard matrix, so the captured vector is un-rotated with an FWHT using
+  `model.json`'s `config.quant` (`rotation`, `residual_blocks`, `seed`) back into the checkpoint's
+  basis before being passed as `t_seg`. It also takes the pre-merge features the vision tower
+  cached for that image (`[4, 1024, 28, 28]`) and runs `mask_coarse.rnpu` (7 inputs: the 448²
   image resampled to 1024² RGB, the 4 pre-merge maps, `t_seg` and normalized xyxy boxes, zero
   padded to `queries=8`; output coarse logits `[8, 512, 512]`) → sigmoid → bilinear resize to
   the photo's own size. Each `obj_boxes` entry gets a `[H, W]` float32 probability map (0..1)
@@ -1670,7 +1674,12 @@ print(wevisone.run(m, "street.jpg", task="count_point", query="person").count())
   (missing pre-merge features or a grid mismatch are reported in `.warnings`).
   `wevisone.MaskDecoder.decode(...)` and `wevisone.attach_mask(...)` can also be used on their
   own. RCDL integrates the coarse branch only (512×512); the checkpoint's highres_refine pass
-  is not ported.
+  is not ported. On the official reference, coarse and refined s1 differ by only 0.005 IoU
+  (0.914 vs 0.909), so coarse already matches the checkpoint's mask accuracy.
+- **Image-prefix reuse for multiple tasks on one photo.** `run` puts the context save point at
+  the end of the image rows (`save_at` = system text + image rows), so switching task or query
+  on the same photo prefills only the task text instead of recomputing the 247 image tokens;
+  `_prefill` allows a save boundary right after an image's rows.
 - **The CLI.** `python -m rcdl.llm.wevisone --model wevisone-vl-2b-w8 --image street.jpg --task
   detection --query "person"` prints one JSON object (task, objects, count, obj_boxes, masks
   (each mask's shape), warnings, rejected, response). For pixel tasks `--masks DIR` writes each
@@ -1736,10 +1745,15 @@ python -m rcdl.llm.wevisone attach-mask wevisone-vl-2b-w8 out/mask_coarse.rnpu
 - **Coarse masks only.** The `[H, W]` probability maps from `segmentation` and `matting` come
   from 512×512 coarse logits upscaled to the photo; the checkpoint's highres_refine pass
   (1,024×1,024 s1/s2) is not ported. On 8 COCO val2017 images (11 GT instances, one or two
-  people each): 9 predicted masks, 3 matched at IoU≥0.5 (mask recall@0.5 = 0.273), mean best
-  IoU = 0.398; on the 5 single-instance images mean best IoU = 0.509. Boxes are rough and small
-  instances are weak (IoU 0.16–0.39); on both two-person images one instance had no box. For
-  reference, the older rkllm stack recorded macro IoU@0.5 0.33 (8 instances) / 0.71 (single
+  people each): 9 predicted masks, 9 matched at IoU≥0.5 (mask recall@0.5 = **0.818**), mean best
+  IoU = **0.696**, in line with the host official engine's result on the same subset
+  (0.818 / 0.719). On `coco_785` the board mask agrees with the official mask at IoU 0.998–0.999
+  and reaches IoU 0.917 against GT (official 0.914). The two remaining misses are in two-person
+  images where the box itself was not detected, not mask-decoder errors. An earlier build scored
+  0.273 / 0.398 because `capture_hidden` took the post-final-norm output and left the `w8`
+  residual rotation in place; taking the last layer's residual before the final norm and
+  un-rotating it with FWHT brought the board up to the official engine.
+  For reference, the older rkllm stack recorded macro IoU@0.5 0.33 (8 instances) / 0.71 (single
   instance) for coarse masks against fp32 — a different subset and definition, not directly
   comparable.
 - **Accuracy is benchmarked only at the "labels match the picture" level.** On the board with
@@ -1751,24 +1765,35 @@ python -m rcdl.llm.wevisone attach-mask wevisone-vl-2b-w8 out/mask_coarse.rnpu
   expand2square canvas instead drops `person` F1 to 0.564 and `car`+`bus` to 0.400; RCDL's
   original-image normalization (`smart_resize` semantics) is the grid the model was trained on.
   4 of the 130 replies were the model's empty answers (`<box>none</box>` / `<point>none</point>`),
-  reported as the warning `reply produced no parseable box / point`, not a parse failure.
+  parsed as empty results without a warning, not a parse failure.
 - **Speed and memory on the board (`w8` + 1,024-patch vision tower).** The 11-task matrix on both
   boards: warm `detection` about 3.3 s (10–13 s extra for the first image encoder pass), `point`
   2.3–2.6 s, `segmentation` 1.9–2.2 s, `matting` 3.4–3.8 s, `count_point` 3.0–3.2 s, `ocr`
-  13.8–14.6 s, `freeform` 7.0–7.3 s. Across 130 COCO subset calls: `person` detection averages
-  4.67 s (3.29–13.24), `point` 1.96 s, `count_point` 2.50 s, `count_box` 3.11 s. With the mask
-  decoder attached, `segmentation` takes 16.8–17.4 s per image (the decoder itself 0.61 s; the
-  rest is the 1,024-patch vision pass and generation). Loading `w8` takes about 17.5 s; peak
+  13.8–14.6 s, `freeform` 7.0–7.3 s. Across 130 COCO subset calls (four tasks per image):
+  `person` detection averages 5.52 s (including each image's first vision pass), `point` 1.44 s,
+  `count_point` 2.03 s, `count_box` 2.66 s — the last three are 14–27% faster than before
+  prefix reuse (1.96 / 2.50 / 3.11 s), with accuracy within run-to-run variance (`person` F1
+  0.830, `vehicle` F1 0.727, `point` precision 0.976).
+  A single-process phase profile on `.4` (`coco_785`): first vision pass 12.62 s, prefill 1.18 s
+  (281 tokens), decode 0.89 s; switching task on the same photo needs only 91–214 ms of prefill
+  (3–19 tokens) and 0.91–1.72 s wall time (before the change: 2.44 s prefill, 2.37 s `count_box`).
+  A pixel task on a new 448² square image adds 2.45 s vision, 0.85 s prefill and 0.64–1.49 s
+  mask decoding (5.85 s total); a repeat segmentation/matting on the same image takes 1.72 s.
+  Loading `w8` takes about 17.5 s; peak
   memory VmHWM 5.09 GB, VmRSS 4.0 GB. On an 8 GB RK3588 board (with ~1.3 GB of resident
   rtsp/webserver services) about 3.2 GB is available after loading and ~1.0 GB remains during
   one image; **run `echo 3 > /proc/sys/vm/drop_caches` first**, otherwise only ~1.2 GB is left
-  after loading and the first image is OOM-killed. `--address-space-split` is not needed here.
+  after loading and the first image is OOM-killed. `--address-space-split` is not needed on `.4`.
+  On `.14` (kernel 6.1) the three engines coexisting in one process fail to allocate 32–64 MB of
+  contiguous NPU DMA (`rknpu_gem_get_pages: dma map ... fail`); `address_space_split=2` fixes it,
+  and the board test fixture accepts `RCDL_LLM_ADDRESS_SPACE_SPLIT=2`.
   `tests/test_llm_wevisone_board.py` (5 tests, 2 of them mask decoding) and
-  `tests/test_llm_wevisone.py` (18 passed, 1 skipped) pass on the `.4` board with
-  `RCDL_LLM_WEVISONE` and `RCDL_WEVISONE_TOKENIZER` pointing at the converted directory; the
-  11-task matrix above was run on both RK3588 boards (`.4`, `.14`), while the benchmark, masks
-  and fp16 measurements are from `.4` only (`.14`'s w8 directory does not yet carry the premerge
-  vision tower and mask decoder).
+  `tests/test_llm_wevisone.py` pass on `.4` (27 passed / 1 skipped) and on `.14` with
+  `address_space_split=2` (26 passed / 2 skipped) with `RCDL_LLM_WEVISONE` and
+  `RCDL_WEVISONE_TOKENIZER` pointing at the converted directory; the
+  11-task matrix above was run on both RK3588 boards (`.4`, `.14`), while the benchmark and
+  fp16 measurements are from `.4` only; `.14` now carries the premerge vision tower and mask
+  decoder and passes the board mask tests.
 - **`fp16` does not run on an 8 GB RK3588 board.** The `fp16` decoder's `weights.safetensors` is
   4.07 GB: loading it (27 s) succeeds, but the first convolution fails with `RCDL npu: allocate
   6291456 bytes of NPU memory (4083 MB in 502 buffers held already): Bad address (errno 14)` —

@@ -1422,14 +1422,21 @@ print(wevisone.run(m, "street.jpg", task="count_point", query="person").count())
 - **图像尺寸**。`run` 从图像读取宽高（PIL 图像、路径或 numpy 数组）；其他对象请传 `width=`/`height=`。
   像素坐标按原图宽高换算。
 - **像素 mask**（`segmentation` / `matting`，模型目录的 `model.json` 带 `mask` 块时）。`run` 把图像缩放成
-  解码器要求的 `grid × patch`（默认 28 × 16 = 448）方形图送进语言模型，生成时抓取每个 `<OBJ>` token 位置的最终
-  归一化隐状态（`generate_ids(..., capture_hidden=[<OBJ>])`），取出视觉塔为该图缓存的前合并特征
-  `[4, 1024, 28, 28]`，再跑 `mask_coarse.rnpu`（7 个输入：448² 图重采样到 1024² 的 RGB、4 层前合并特征、
+  解码器要求的 `grid × patch`（默认 28 × 16 = 448）方形图送进语言模型，生成时抓取每个 `<OBJ>` token 位置在
+  **最后一个 decoder 层输出（final norm 之前）**的隐状态（`generate_ids(..., capture_hidden=[<OBJ>])`，
+  经 `capture_layers` / `layer_outputs()` 取得）；转换后的 `w8` 模型默认对残差流做 Hadamard 旋转，因此还会按
+  `model.json` 的 `config.quant`（`rotation`、`residual_blocks`、`seed`）做 FWHT 逆旋转还原到检查点基，
+  再作为 `t_seg` 送进 mask 解码器。视觉塔为该图缓存的前合并特征 `[4, 1024, 28, 28]` 一并取出，
+  跑 `mask_coarse.rnpu`（7 个输入：448² 图重采样到 1024² 的 RGB、4 层前合并特征、
   `t_seg`、归一化 xyxy 框，各按 `queries=8` 补零；输出 coarse logits `[8, 512, 512]`）→ sigmoid → 双线性
   上采样回原图尺寸。每个 `obj_boxes` 条目对应 `result.masks` 里一张 `[H, W]` float32 概率图（0..1）；
   没有挂解码器、`decode_masks=False` 或抓不到 `<OBJ>` 隐状态时 `masks` 为空，其余结果照旧（缺 premerge
   特征或网格不匹配时在 `.warnings` 里说明）。`wevisone.MaskDecoder.decode(...)` 与 `wevisone.attach_mask(...)`
-  也可以单独使用。RCDL 只集成 coarse 分支（512×512），没有移植检查点的 highres_refine 精修分支。
+  也可以单独使用。RCDL 只集成 coarse 分支（512×512），没有移植检查点的 highres_refine 精修分支；
+  官方参考里 coarse 与 s1 精修的 IoU 只差 0.005（0.914 vs 0.909），不需要精修即可对齐官方精度。
+- **同图多任务前缀复用**。`run` 把上下文保存点设在图像行结束处（`save_at` = 系统文本 + 图像行），
+  因此同一张图换任务/换查询时只重新 prefill 任务文字，不重算 247 行图像 token；
+  `_prefill` 允许保存点落在图像行之后。
 - **命令行**：`python -m rcdl.llm.wevisone --model wevisone-vl-2b-w8 --image street.jpg --task detection
   --query "person"` 输出一个 JSON 对象（task、objects、count、obj_boxes、masks（各 mask 的形状）、warnings、
   rejected、response）。像素任务加 `--masks DIR` 把每张概率图写成 8-bit PNG（概率 × 255），`--no-masks`
@@ -1484,8 +1491,11 @@ python -m rcdl.llm.wevisone attach-mask wevisone-vl-2b-w8 out/mask_coarse.rnpu
 
 - **mask 只有 coarse 分支。** `segmentation` 与 `matting` 输出的 `[H, W]` 概率图来自 512×512 的 coarse logits
   放大到原图，没有检查点的 highres_refine（1,024×1,024 的 s1/s2 精修）。COCO val2017 8 张单人/双人图（11 个 GT
-  实例）上实测：预测 9 个 mask，IoU≥0.5 匹配 3 个（mask recall@0.5 = 0.273），mean best IoU = 0.398；5 张单实例图
-  mean best IoU = 0.509。箱体粗糙、小目标（IoU 0.16–0.39）尤其弱；2 张双人图各有 1 个实例没有被检测框覆盖。
+  实例）上实测：预测 9 个 mask，IoU≥0.5 匹配 9 个（mask recall@0.5 = **0.818**），mean best IoU = **0.696**；
+  与主机官方引擎在同一子集的结果（0.818 / 0.719）持平。`coco_785` 单图与官方 mask 的 IoU 为 0.998–0.999、
+  对 GT 的 IoU 为 0.917（官方 0.914）。剩余 2 个漏检发生在双人图，是框没有检出，不是 mask 解码误差。
+  早期版本（0.273 / 0.398）的原因是 `capture_hidden` 取了 final norm 之后的输出、且没有还原 `w8` 的残差
+  旋转基；改为取最后一层 residual（final norm 前）+ FWHT 逆旋转后与官方一致。
   参考：旧 rkllm 栈的 coarse 掩码对 fp32 宏平均 IoU@0.5 记为 0.33（8 实例）/ 0.71（单实例），子集与口径不同，
   不能直接横比。
 - **精度基准只到「能对上标签」这一层。** 板端 `w8` 实测（COCO val2017 子集，框坐标按原图归一化映射，
@@ -1494,20 +1504,27 @@ python -m rcdl.llm.wevisone attach-mask wevisone-vl-2b-w8 out/mask_coarse.rnpu
   17/30 完全正确（MAE 0.600）；`point` 83 个点中 81 个落在 GT 框内（点精度 0.976），实例召回 0.781。
   同一批图若按「缩成方形再映射回原图」（expand2square）解释坐标，`person` F1 掉到 0.564、`car`+`bus` 掉到 0.400；
   RCDL 的原图归一化映射（`smart_resize` 语义）就是模型要的坐标基准。130 条回复里有 4 条是模型的空答案
-  （`<box>none</box>` / `<point>none</point>`），解析器记一条 `reply produced no parseable box / point` 警告，
-  不是解析失败。
+  （`<box>none</box>` / `<point>none</point>`），解析器把它当作空结果、不记警告，不是解析失败。
 - **板端速度与内存（`w8` + 1,024-patch 视觉塔）。** 两板 11 项任务矩阵实测：热态 `detection` 约 3.3 s（首次处理
   一张图另加 10–13 s），`point` 2.3–2.6 s、`segmentation` 1.9–2.2 s、`matting` 3.4–3.8 s、`count_point`
-  3.0–3.2 s、`ocr` 13.8–14.6 s、`freeform` 7.0–7.3 s。130 次 COCO 子集调用平均：`person` detection 4.67 s
-  （3.29–13.24）、`point` 1.96 s、`count_point` 2.50 s、`count_box` 3.11 s。挂 mask 解码器后每张图
-  `segmentation` 16.8–17.4 s（解码器本身 0.61 s，其余是新视觉塔 1,024-patch 编码与生成）。
+  3.0–3.2 s、`ocr` 13.8–14.6 s、`freeform` 7.0–7.3 s。130 次 COCO 子集调用（每张图 4 个任务）平均：
+  `person` detection 5.52 s（含每张图首次视觉编码）、`point` 1.44 s、`count_point` 2.03 s、`count_box` 2.66 s；
+  前缀复用后后三项比优化前（1.96 / 2.50 / 3.11 s）快 14–27%，精度在单实例波动内（`person` F1 0.830、
+  `vehicle` F1 0.727、`point` 精度 0.976）。
+  单进程分阶段剖析（`.4`，`coco_785`）：首图视觉编码 12.62 s、prefill 1.18 s（281 token）、decode 0.89 s；
+  同一张图换任务时 prefill 只需 91–214 ms（3–19 token），总耗时 0.91–1.72 s（优化前同一位置 prefill 2.44 s、
+  `count_box` 2.37 s）。像素任务切到 448² 方形图时视觉编码 2.45 s、prefill 0.85 s、mask 解码 0.64–1.49 s，
+  整图 5.85 s；再次同图 segmentation/matting 只需 1.72 s。
   加载 `w8` 约 17.5 s；峰值内存 VmHWM 5.09 GB、VmRSS 4.0 GB。8 GB 的 RK3588 板（另有常驻 rtsp/webserver
   等占用 ~1.3 GB）上加载后只剩约 3.2 GB 可用，单图推理期间会掉到 ~1.0 GB；**跑之前先 `echo 3 >
   /proc/sys/vm/drop_caches`**，否则加载后仅剩 ~1.2 GB、第一张图就会触发 OOM killer。`--address-space-split`
-  在本任务不需要。`tests/test_llm_wevisone_board.py`（5 项，含 2 项 mask 解码）与 `tests/test_llm_wevisone.py`
-  （18 项通过、1 项跳过）在 `.4` 板上用 `RCDL_LLM_WEVISONE`、`RCDL_WEVISONE_TOKENIZER` 指向转换后的目录通过；
-  上文的 11 任务矩阵是两块 RK3588 板（`.4`、`.14`）的结果，基准、mask 与 fp16 只在 `.4` 上实测（`.14` 的
-  w8 目录尚未同步 premerge 视觉塔与 mask 解码器）。
+  在 `.4` 不需要。`.14`（kernel 6.1）上三引擎共存时 NPU 连续 DMA 分配 32–64 MB 会失败
+  （`rknpu_gem_get_pages: dma map ... fail`），加 `address_space_split=2` 即可跑通；板端测试 fixture 支持
+  `RCDL_LLM_ADDRESS_SPACE_SPLIT=2`。`tests/test_llm_wevisone_board.py`（5 项，含 2 项 mask 解码）与
+  `tests/test_llm_wevisone.py` 在 `.4` 上通过（27 passed / 1 skipped），在 `.14` 上用
+  `address_space_split=2` 通过（26 passed / 2 skipped）；`RCDL_LLM_WEVISONE`、`RCDL_WEVISONE_TOKENIZER`
+  指向转换后的目录。上文的 11 任务矩阵是两块 RK3588 板（`.4`、`.14`）的结果，基准、mask 与 fp16 在 `.4`
+  上实测；`.14` 已同步带 premerge 的视觉塔与 mask 解码器，并跑通完整板端测试（含 mask 解码）。
 - **`fp16` 在 8 GB 的 RK3588 板上跑不起来。** `fp16` 解码器权重 `weights.safetensors` 4.07 GB：默认加载
   （27 s）成功后第一层卷积就报 `RCDL npu: allocate 6291456 bytes of NPU memory (4083 MB in 502 buffers held
   already): Bad address (errno 14)`——NPU 单地址空间是 4 GB；改用 `--address-space-split 8` 加载
