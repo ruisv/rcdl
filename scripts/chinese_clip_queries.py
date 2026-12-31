@@ -21,7 +21,17 @@ mask — cn_clip's encoder runs without one, and padding rows are part of what
 the reference saw, so nothing may strip them here.
 
 Requires torch and transformers. The table is text only: regenerating it for
-another vocabulary is this script, not a conversion."""
+another vocabulary is this script, not a conversion.
+
+The torch-free path: pass --vocab-txt (vocab.txt) together with --emb-table
+(the [21128,768] word-embedding table `chinese_clip_export.py` writes as
+emb_table.npy) and --text-onnx (the exported text-tower ONNX). The ids then
+come from the pure-python `chinese_clip_tokenizer.py` — byte-identical to
+transformers on everything tested, CJK, punctuation, fullwidth and mixed
+English included — and the tower runs through onnxruntime, so a query table
+can be rebuilt on any machine without torch. The board does the same steps
+with its own copy of the tokenizer script and the .rnpu tower, which is how
+cc_e2e.py verified ids and query vectors against the host's."""
 import argparse
 import os
 import sys
@@ -39,6 +49,9 @@ def main():
     ap.add_argument("queries", nargs="*", help="one query per argument")
     ap.add_argument("--queries-file", help="one query per line (UTF-8); overrides positional")
     ap.add_argument("--no-labels", action="store_true", help="skip the labels sidecar")
+    ap.add_argument("--vocab-txt", help="torch-free path: vocab.txt for the pure-python tokenizer")
+    ap.add_argument("--emb-table", help="torch-free path: emb_table.npy ([21128,768])")
+    ap.add_argument("--text-onnx", help="torch-free path: text-tower ONNX for onnxruntime")
     args = ap.parse_args()
 
     queries = args.queries
@@ -48,19 +61,34 @@ def main():
     if not queries:
         ap.error("no queries given")
 
-    from transformers import BertTokenizerFast, ChineseCLIPModel
-    model = ChineseCLIPModel.from_pretrained(args.weights).eval()
-    tokz = BertTokenizerFast.from_pretrained(args.weights)
-    enc = tokz(queries, max_length=SEQ, padding="max_length",
-               truncation=True, return_tensors="pt")
-    with torch.no_grad():
-        # Not model.get_text_features(): it reads pooler_output, which is None
-        # for this checkpoint (transformers builds the text model without a
-        # pooler). cn_clip's own pooling takes the last hidden state at the
-        # argmax of input_ids — the [CLS] token, id largest, at position 0.
-        hidden = model.text_model(input_ids=enc["input_ids"], attention_mask=None,
-                                  return_dict=True).last_hidden_state
-        feats = model.text_projection(hidden[:, 0]).numpy()  # [N,512]
+    if args.vocab_txt:
+        if not (args.emb_table and args.text_onnx):
+            ap.error("--vocab-txt needs --emb-table and --text-onnx too")
+        import onnxruntime as ort
+        from chinese_clip_tokenizer import BertTokenizer
+        tok = BertTokenizer(args.vocab_txt, SEQ)
+        table = np.load(args.emb_table)
+        sess = ort.InferenceSession(args.text_onnx, providers=["CPUExecutionProvider"])
+        feats = np.empty((len(queries), 512), np.float32)
+        for i, q in enumerate(queries):
+            ids = tok.pad(tok.encode(q))
+            te = table[np.asarray(ids, dtype=np.int64)].astype(np.float32)[None]
+            feats[i] = sess.run(None, {"token_emb": te})[0][0]
+    else:
+        import torch
+        from transformers import BertTokenizerFast, ChineseCLIPModel
+        model = ChineseCLIPModel.from_pretrained(args.weights).eval()
+        tokz = BertTokenizerFast.from_pretrained(args.weights)
+        enc = tokz(queries, max_length=SEQ, padding="max_length",
+                   truncation=True, return_tensors="pt")
+        with torch.no_grad():
+            # Not model.get_text_features(): it reads pooler_output, which is None
+            # for this checkpoint (transformers builds the text model without a
+            # pooler). cn_clip's own pooling takes the last hidden state at the
+            # argmax of input_ids — the [CLS] token, id largest, at position 0.
+            hidden = model.text_model(input_ids=enc["input_ids"], attention_mask=None,
+                                      return_dict=True).last_hidden_state
+            feats = model.text_projection(hidden[:, 0]).numpy()  # [N,512]
 
     feats /= np.linalg.norm(feats, axis=1, keepdims=True)
     np.save(args.out, feats.astype(np.float32))
