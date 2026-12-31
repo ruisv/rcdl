@@ -10,6 +10,15 @@
 A model whose weights repeat (ALBERT runs one layer twelve times: Kokoro's
 text side) stores each large blob once; one without repeats is written as
 format 3, byte for byte what it was.
+
+A runtime reads a file's names one by one, so it does not notice one it does
+not know. Hence the rule for a new name (an attribute of a node, a tensor's or
+the model's): if a runtime that ignores it would give other results, the files
+that carry it are written as format 5, which older runtimes refuse with a
+clear message, and the runtime reads 5 beside 3 and 4. If ignoring it only
+costs speed, the format stays. Either way the name goes into KNOWN; the tests
+compile with RNPU_STRICT=1, which stops at a name that is not there. (All of
+KNOWN's belong to formats 3 and 4 so far: there is no format 5 yet.)
 """
 import hashlib
 import struct
@@ -17,6 +26,20 @@ import struct
 import numpy as np
 
 MAGIC, VERSION = b"RNPU", 3
+KNOWN = set("""
+a_q act act_alpha act_beta activations add add_min add_mul add_q align_corners alpha at axes axis b_q batch
+batch_axis beta bf16 bias bits block blocksize bn_alu bn_cfg bn_mul bn_mul_operand bn_mul_pc bs_alu bs_cfg
+bs_mul bs_ow_cfg c channels chips col_scale count_include_pad ctm cubic_a data data_format deconv deconv_h
+depth depthwise dil dilations direction dtype dyn_b dyn_b_off dyn_off dyn_scale dyn_stride dyn_t dyn_w epsilon
+equation ew_cfg exclude_outside exclusive feature_mode flatten fmod fmt fp16 gamma group groups h hi hidden in
+in_c in_h in_q in_w inputs integer k kernel kh kind kw largest last layout left linear_before_reset lo
+lut_step lut_table max mean min minmax mode mul name nearest negative nodes npu_raw off offset_pend on op out
+out_c out_q out_scale out_shift outputs p packed_input padding pads pc_scale pc_zp perm pixels positive
+post_add post_mul prelu prelu_in_absmax q rdma_mode reduce reduction relu reverse root row_scale rows scales
+sh shape size starts std steps stride strides sw tanh tensor tensors time_axis to transA transB upper value w
+w16 w_q w_scales w_zps weights where
+""".split())  # what src/npu reads
+FOR_READERS = {"compiler", "output_padding"}  # the runtime needs neither: the version; and the shapes are resolved
 SHARED = 1 << 16  # (bytes values this long or longer are shared when they repeat)
 
 
@@ -60,6 +83,12 @@ def _w(v, out, seen=None):
             _w(x, out, seen)
     else:
         raise TypeError(f"cannot pack {type(v)}")
+
+
+def unknown(model):
+    """The names in a model's tree that no rule has been decided for (above)."""
+    parts = [model] + [x for k in ("inputs", "tensors", "nodes") for x in model.get(k, []) if isinstance(x, dict)]
+    return sorted({k for p in parts for k in p} - KNOWN - FOR_READERS)
 
 
 def dumps(v):

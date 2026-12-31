@@ -849,15 +849,15 @@ def forms(g, n):
     elif op == "Einsum" and len(act) == 2 and len(s) == 3 and n.attr("equation", "").replace(" ", "") == "bnc,bmc->bnm":
         sb = g.shape[n.inputs[1]]
         r = B.add("MatMul", [x, B.add("Transpose", [n.inputs[1]], [sb[0], sb[2], sb[1]], perm=[0, 2, 1])], so, y)
-    elif op == "LogSoftmax" and four and n.attr("axis", -1) % 4 in (1, 2, 3):
-        ax = [n.attr("axis", -1) % 4]
+    elif op == "LogSoftmax" and four and g.softmax_axis(n) in (1, 2, 3):
+        ax = [g.softmax_axis(n)]
         so1 = list(s)
         so1[ax[0]] = 1
         t = _log_sum_exp(B, x, s, ax, so1, None)
         t = None if t is None else _spread(B, B.alone(t, so1), so1, s)
         r = None if t is None else B.add("Sub", [x, t], s, y)
-    elif op == "Softmax" and four and n.attr("axis", -1) % 4 in (2, 3):
-        ax = n.attr("axis", -1) % 4
+    elif op == "Softmax" and four and g.softmax_axis(n) in (2, 3):
+        ax = g.softmax_axis(n)
         so1 = list(s)
         so1[ax] = 1
         m = _axis_max(B, x, s, [ax], None)
@@ -994,15 +994,15 @@ def forms(g, n):
     elif op == "Sub" and four and len(act) == 2 and list(g.shape[n.inputs[1]]) == s == so:
         r = B.add("Sub", [x, n.inputs[1]], s, y)
     elif op == "Sub" and len(act) == 1 and x in g.consts and len(so) == 4 and list(g.shape[n.inputs[1]]) == so and so[0] == 1:
-        v = ir._per_channel(g, x, so[1])
+        v = ir._per_channel(g, x, y)
         r = None if v is None else B.shift(B.scale(n.inputs[1], -1.0, so), v, so, y)
     elif op == "Div" and len(so) == 4 and so[0] == 1 and n.inputs[1] in act and list(g.shape[n.inputs[1]]) == so and \
             lower_bound(g, n.inputs[1]) > 0:
         q = B.unary("Reciprocal", n.inputs[1], so)
         if x in act and s == so:
             r = B.add("Mul", [x, B.alone(q, so)], so, y)
-        elif x in g.consts and ir._per_channel(g, x, so[1]) is not None:
-            r = B.scale(q, ir._per_channel(g, x, so[1]), so, y)
+        elif x in g.consts and ir._per_channel(g, x, y) is not None:
+            r = B.scale(q, ir._per_channel(g, x, y), so, y)
     elif op in ("Sum", "Mean") and four and len(act) == len(n.inputs) >= 2 and all(list(g.shape[i]) == so for i in act):
         cur = x
         for k, i in enumerate(n.inputs[1:]):
@@ -1013,7 +1013,7 @@ def forms(g, n):
             r = B.add(op, list(n.inputs), so, y)
         elif len(act) == 1 and list(g.shape[act[0]]) == so:
             c = next(i for i in n.inputs if i in g.consts)
-            v = ir._per_channel(g, c, so[1])
+            v = ir._per_channel(g, c, y)
             if v is not None:
                 sg = 1.0 if op == "Max" else -1.0
                 t = B.add("Relu", [B.shift(B.scale(act[0], sg, so), -sg * np.asarray(v), so)], so)
@@ -1028,7 +1028,7 @@ def forms(g, n):
                 t = B.add("Add", [B.scale(act[0], -sg, so), B.const(sg * m)], so)
                 r = B.add("Add", [act[0], B.scale(B.add("Relu", [t], so), sg, so)], so, y)
     elif op in ("Add", "Mul", "Sub", "Div") and len(act) == 1 and len(so) == 4 and so[0] == 1 and \
-            list(g.shape[act[0]]) == so and ir._per_channel(g, next(i for i in n.inputs if i in g.consts), so[1]) is None:
+            list(g.shape[act[0]]) == so and ir._per_channel(g, next(i for i in n.inputs if i in g.consts), y) is None:
         # A constant map: converted to the NPU once a run, like an input.
         c = next(i for i in n.inputs if i in g.consts)
         v = np.asarray(g.consts[c], np.float32)
@@ -1274,8 +1274,10 @@ def slower(g, n):
     ax = (_ints(g, n, 1, "axes") or []) if n.op.startswith("Reduce") else []  # (input 1 is axes only there)
     if n.op in ("Max", "Min"):  # (with a constant: x + relu(c - x))
         return any(i in g.consts for i in n.inputs)
-    if n.op in ("Softmax", "LogSoftmax", "Concat", "Split"):
-        return n.attr("axis", -1 if n.op in ("Softmax", "LogSoftmax") else 0) % 4 in (2, 3)
+    if n.op in ("Softmax", "LogSoftmax"):
+        return g.softmax_axis(n) in (2, 3)
+    if n.op in ("Concat", "Split"):
+        return n.attr("axis", 0) % 4 in (2, 3)
     if n.op == "ReduceMax":
         return sorted(a % 4 for a in ax) != [2, 3]
     if n.op == "ReduceL2":
@@ -1296,7 +1298,7 @@ def _copy(g):
     h = copy.copy(g)
     h.nodes = [Node(n.op, n.inputs, n.outputs, n.attrs, n.name, n.domain) for n in g.nodes]
     h.consts, h.shape, h.dtype = dict(g.consts), {k: list(v) for k, v in g.shape.items()}, dict(g.dtype)
-    h.inputs, h.outputs, h.psa = list(g.inputs), list(g.outputs), set(g.psa)
+    h.inputs, h.outputs, h.psa, h.origin = list(g.inputs), list(g.outputs), set(g.psa), dict(g.origin)
     return h
 
 

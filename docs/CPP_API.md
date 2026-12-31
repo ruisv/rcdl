@@ -65,7 +65,10 @@ aligned up, and `strideAlign()` aligns what RCDL allocates — assuming
 | `media/video_codec.h`, `media/video_frame.h`, `media/jpeg_codec.h` | VPU codecs |
 | `media/media_io.h` | `MediaReader` / `MediaWriter`: containers and network streams (FFmpeg's libavformat), decoded and encoded by the VPU |
 | `tasks/*.h` | detection, classification, pose, instance seg, semantic seg, OBB, depth, OCR, embedding; speech: `vad.h`, `kws.h`, `asr.h`, `command.h`, `vocoder.h`, `tts.h` |
-| `tracks/byte_tracker.h`, `tracks/reid.h` | ByteTrack + appearance |
+| `tracks/byte_tracker.h`, `tracks/reid.h` | ByteTrack + appearance; `updateAt()` with frame times, `predict()` |
+| `tracks/track_history.h` | `TrackHistory`: each track's path |
+| `tracks/counting.h` | `LineCounter`, `ZoneCounter` |
+| `tracks/overlay.h`, `preproc/draw.h` | `Overlay` + `drawOverlay()`: paths, lines, zones, text; `drawShapes()` underneath |
 | `pipeline/detection_pipeline.h`, `pipeline/async_detection_pipeline.h` | streaming |
 
 ---
@@ -200,8 +203,13 @@ before you take a frame.
 frame be letterboxed while all of them are busy, so the NPU does not wait for the
 letterbox. A free context is always preferred, so this adds no latency while the NPU
 keeps up; when it does not, results come slightly later, and 0 turns it off.
-`AsyncVideoDetectionPipeline` does this by itself. Not for an `.rknn` on the RK3576. The buffers are
+`AsyncVideoDetectionPipeline` does this by itself. The buffers are
 changed with `Engine::swapInput()`, which you can use in a loop of your own.
+
+`AsyncConfig::workers` and `EnginePool`'s size are 0 by default: three contexts, or two for an `.rnpu`
+model on an RK3576, which has two cores (an `.rknn` is faster with three there as well). With more contexts than cores the next one taken is
+on the core with the fewest at work. `VideoAsyncConfig::letterbox_threads` is the number of threads that
+letterbox; 0 means two on an RK3576, and on an RK3588 for an `.rnpu` model, and one elsewhere.
 
 `Engine::dup()` may be called while other threads are in `infer()`: where librknnrt needs it, one
 waits for the other.
@@ -256,6 +264,42 @@ synchronous pipeline's.
 
 ---
 
+## Tracks: times, paths, counting
+
+```c++
+rcdl::ByteTrackConfig tcfg;
+tcfg.frame_rate = 25;                                       // the stream's
+rcdl::TrackingPipeline pipe(engine, cfg, tcfg);
+rcdl::TrackHistory history;
+rcdl::LineCounter line({0, 540}, {1920, 540});
+rcdl::ZoneCounter zone({{600, 600}, {1300, 600}, {1500, 1000}, {400, 1000}});
+
+const auto t = static_cast<std::int64_t>(frame.ptsUs());
+const std::vector<rcdl::Track> tracks = pipe.processAt(t, frame);   // not process(): see below
+history.update(tracks, t);
+for (const rcdl::LineCrossing& c : line.update(tracks, t)) { /* c.track_id, c.direction ... */ }
+for (const rcdl::ZoneEvent& e : zone.update(tracks, t)) { /* e.type, e.dwell_s ... */ }
+for (const rcdl::TrackPrediction& p : pipe.tracker().predict(0.2)) { /* 0.2 s ahead */ }
+
+rcdl::Overlay overlay;
+overlay.addPaths(history);
+overlay.addLine(line);
+overlay.addZone(zone);
+frame.makeWritable();                                       // the decoder predicts from its own buffer
+rcdl::drawOverlay(frame.view(), overlay);
+```
+
+**For a camera, a network stream, or whenever frames are left out, use `processAt()`** (on a
+`ByteTracker` of your own, `updateAt()`) with the frame's time: tracks then move by the time that
+has really passed. `process()` and `update()` take every call for one step of the same length.
+
+Nothing here but `drawOverlay()` touches a picture, and nothing takes an `Engine`. What the classes count
+and how, what happens when a track is lost or the clock jumps, and how far ahead a prediction is of
+use: [`docs/API.md`](API.md#prediction), the same in both languages. The classes are not thread-safe;
+use one per stream.
+
+---
+
 ## Media
 
 ```c++
@@ -279,7 +323,7 @@ off for files).
 **Release frames promptly.** Every frame you hold is one buffer the decoder
 cannot reuse; holding more than `VideoDecConfig::extra_buffers` can stall
 decoding. The pool grows by what the stream itself needs, up to 26 buffers beside
-`extra_buffers`; `VideoDecConfig::buffer_count` is only where it starts. `growForSpeed(false)` (on by
+`extra_buffers`, or 40 (H.264) and 30 (the others) if a damaged stream would stand still otherwise; `VideoDecConfig::buffer_count` is only where it starts. `growForSpeed(false)` (on by
 default; the detection pipeline sets it by itself) keeps the decoder from adding
 buffers that only make it faster. A stream that cannot be
 decoded throws: a codec the chip lacks in the constructor, an AV1 or VP9

@@ -3,6 +3,7 @@
 #include <string>
 #include <utility>
 
+#include "least_loaded.h"
 #include "rcdl/core/status.h"
 
 namespace rcdl {
@@ -22,6 +23,14 @@ NpuCore coreForIndex(int i) {
     case 1: return NpuCore::Core1;
     default: return NpuCore::Core2;
   }
+}
+
+/// An .rnpu model on a chip with several NPU cores: one context per core. Else three: with a single core
+/// the others prepare and decode while it is busy, and librknnrt needs the third on the RK3576's two
+/// cores (YOLOv8n int8, 1080p H.264: 103 frames a second with three, 90 with two; the .rnpu 162 and 170).
+int defaultContexts(const Engine& e) {
+  const int cores = npuCoreCount();
+  return cores > 1 && e.handle() == 0 ? cores : 3;
 }
 
 /// Range check for a context index. The message is built only on the failure
@@ -67,8 +76,9 @@ EnginePool::EnginePool(Engine& primary, int size, bool pin_cores) {
 }
 
 void EnginePool::build(int size, bool pin_cores) {
+  if (size == 0) size = defaultContexts(*engines_.front());
   RCDL_REQUIRE(size >= 1,
-               ("EnginePool: size must be at least 1, got " + std::to_string(size)).c_str());
+               ("EnginePool: size must be at least 1 (or 0: the default), got " + std::to_string(size)).c_str());
   // Both constructors seed context 0 before calling this; duplicating from it
   // gives every other context the same shared weights. (A duplicate is itself a
   // valid parent, so it does not matter that context 0 may be one.)
@@ -77,6 +87,7 @@ void EnginePool::build(int size, bool pin_cores) {
     engines_.push_back(src.dup(pin_cores ? coreForIndex(i) : src.core()));
   }
   free_.assign(engines_.size(), 1);
+  cores_ = pin_cores ? npuCoreCount() : 1;
   in_use_ = 0;
 }
 
@@ -90,16 +101,19 @@ const Engine& EnginePool::at(int i) const {
   return *engines_[static_cast<std::size_t>(i)];
 }
 
+int EnginePool::take() {
+  const int i = detail::leastLoaded(free_, cores_);
+  if (i < 0) return -1;
+  free_[static_cast<std::size_t>(i)] = 0;
+  ++in_use_;
+  return i;
+}
+
 EnginePool::Lease EnginePool::acquire() {
   std::unique_lock<std::mutex> lk(mu_);
   cv_.wait(lk, [this] { return in_use_ < static_cast<int>(engines_.size()); });
-  for (std::size_t i = 0; i < free_.size(); ++i) {
-    if (free_[i]) {
-      free_[i] = 0;
-      ++in_use_;
-      return Lease(this, static_cast<int>(i));
-    }
-  }
+  const int i = take();
+  if (i >= 0) return Lease(this, i);
   // in_use_ and free_ are updated together under mu_, so the predicate above
   // guarantees the scan finds one. Reaching here would mean they disagree.
   RCDL_REQUIRE(false, "EnginePool: free-list and in-use count disagree");
@@ -108,13 +122,8 @@ EnginePool::Lease EnginePool::acquire() {
 
 EnginePool::Lease EnginePool::tryAcquire() {
   std::lock_guard<std::mutex> lk(mu_);
-  for (std::size_t i = 0; i < free_.size(); ++i) {
-    if (free_[i]) {
-      free_[i] = 0;
-      ++in_use_;
-      return Lease(this, static_cast<int>(i));
-    }
-  }
+  const int i = take();
+  if (i >= 0) return Lease(this, i);
   return Lease();
 }
 

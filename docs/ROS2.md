@@ -305,7 +305,7 @@ inverse depth (big is near), here scaled to [0, 1] in each frame.
 Objects detected and followed from frame to frame (ByteTrack; with a re-identification model,
 by appearance too). Frames in on `image`; out on `tracks`, a `vision_msgs/Detection2DArray` whose
 each detection's `id` is its track's number, kept while the object stays in view. An `overlay`
-fed with tracks colours each by its number.
+fed with tracks colours each by its number, as `rcdl.track_color` does.
 
 | parameter | default | |
 |---|---|---|
@@ -316,6 +316,53 @@ fed with tracks colours each by its number.
 | `match_threshold` | 0.8 | |
 | `track_buffer` | 30 | frames a lost track is kept |
 | `frame_rate` | 30 | the stream's, for `track_buffer` |
+| `use_stamps` | false | move the tracks by the time between the frames' stamps instead of one step a frame. **Set it for a camera, a network stream, or whenever frames are left out** |
+| `predict_ahead` | 0.0 | above 0: also publish on `predicted_tracks` (`Detection2DArray`, the same ids) where the tracks will be so many seconds after the frame; the message's stamp is that moment |
+
+How far ahead a prediction is of use: [API.md](API.md#prediction).
+
+### `track_counter` (`rcdl_ros::TrackCounter`)
+
+Counts tracked objects at lines and in zones. Tracks in on `tracks`, from the `tracker` node or
+any other that gives its detections ids; it takes no frames and no NPU, so it may run on any machine.
+
+```bash
+ros2 launch rcdl_ros vision.launch.py task:=track model:=models/yolo11n_rk3588.rnpu video:=street.h264 \
+    line:="0,540,1920,540" zone:="600,600,1300,600,1500,1000,400,1000" overlay:=true paths:=true
+ros2 topic echo /track_events
+```
+
+- `track_events` (`rcdl_msgs/TrackEvent`): one message for each object that crosses a line
+  (`LINE_IN`, `LINE_OUT`), enters or leaves a zone, is inside when first seen (`ZONE_APPEARED`)
+  or lost inside (`ZONE_VANISHED`); with the moment and the place, the object's box, how long it was inside, and the
+  count after it. `header` is that of the tracks message the box is from: its `frame_id` names the
+  source, its stamp fits one picture. `time` is the moment itself, between two frames.
+- `track_counts` (`rcdl_msgs/TrackCounts`, latched: a late subscriber gets the last one): every line and zone
+  with its position, its counts, and the same by class. Sent when a count changes.
+- The service `~/reset` (`std_srvs/Trigger`) starts from zero, and so does activating the node. In both
+  messages `counting_since` says when that was, and `seq` numbers the events since: a gap means
+  events were lost; another `counting_since`, or a `seq` that goes back, that the counting began anew.
+
+| parameter | default | |
+|---|---|---|
+| `lines`, `zones` | `[]` | names, e.g. `["gate"]`; at least one |
+| `<name>.points` | | a line: `[x, y, x, y]`, its two ends; a zone: `x, y` of three corners or more. Pixels of the picture |
+| `anchor` | `bottom_center` | the point of a box that counts, where the object stands; or `center` |
+| `margin` | 0.05 | how far beyond the border it must be, in box sizes, so that a shaking box is not counted twice |
+| `forget_after` | 2.0 | seconds a missing track is waited for; longer than the tracker's `track_buffer` |
+| `publish_period` | 1.0 | seconds between two `track_counts` at least; 0: at every change |
+| `image_width`, `image_height` | 0 | the picture's size, passed on in the messages (the tracks do not say it); 0: not known |
+
+"In" is from the line's right side to its left, looking from its first end to its second: upwards over a
+line drawn from left to right. What counts, and what happens to lost tracks: [API.md](API.md#paths-lines-and-zones).
+
+- A track's id is unique only until its tracker is restarted. The node knows a restarted tracker by its
+  publisher and takes its tracks for new ones.
+- When the node is held up for longer than its queue lasts (100 messages), tracks messages are lost, and what happened
+  meanwhile may be missing from the counts. The log says so, and `messages_lost` in `track_counts` is how many
+  since the counting began. It is -1, not known, with a ROS middleware that does not number its messages, such as
+  Cyclone DDS; the log says that too. With Fast DDS, the default, it is exact.
+- A lost object is found missing at the next tracks message. While none come, nothing changes.
 
 ### `classifier` (`rcdl_ros::Classifier`)
 
@@ -468,7 +515,9 @@ It works only while somebody subscribes to its output.
 A frame with its detections' boxes drawn on it: `image` and `detections` in (matched by stamp),
 `image_out` out. RGA copies the frame into a buffer of the node's own and draws there; the source
 frame is not written to. Parameters: `thickness` (3), `pool` (6), `keep` (4: frames kept while
-their detections are awaited).
+their detections are awaited). Fed with tracks, `draw_paths` (false) also draws the way each has come in the last
+`path_age` (2.0) seconds, and `draw_counts` (false) the lines and zones of the topic `track_counts` with their numbers, as
+the `track_counter` publishes them.
 
 ### Every node that takes frames
 
@@ -860,7 +909,7 @@ not ship Rockchip's runtime ([INSTALL.md](INSTALL.md)). `.rnpu` models do not ne
 The packages are in `ros/` of the repository: a colcon workspace's `src`.
 
 ```
-ros/rcdl_msgs        FrameRef, Audio, Keypoint2D, PoseDetection(Array), TextLine(Array), the Chat action
+ros/rcdl_msgs        FrameRef, Audio, Keypoint2D, PoseDetection(Array), TextLine(Array), TrackEvent, TrackCounts, the Chat action
 ros/rcdl_transport   Frame, FramePublisher, FrameSubscriber, FramePool, the frame channel (C++)
 ros/rcdl_ros         the C++ nodes (src/), the Python nodes (scripts/), launch files,
                      rcdl_ros.frames and rcdl_ros.audio (Python), tests
@@ -908,6 +957,11 @@ and in several); that a Python node receives the frames; that the camera node ha
 capture buffers in each format, with the same picture in each; that the voice graph hears the wake
 word and the requests after it (and, with a model, answers them); and that the chat action streams
 its answer. A test without its assets is skipped.
+
+`test_track_counter.py` (events and counts against the library's) and `test_interfaces.py` need no board, only the
+built workspace and `rcdl`. The latter compares the type hash of every `rcdl_msgs` type with
+`ros/rcdl_msgs/type_hashes.txt`: another field, or another name for one, is another type, which old nodes
+and bags do not match.
 
 **The frame channel** (`rcdl_transport/channel.hpp`): a publisher listens on an abstract Unix
 socket (`SOCK_SEQPACKET`). Per frame, each connected subscriber gets one packet, the frame's

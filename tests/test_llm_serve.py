@@ -131,12 +131,14 @@ def test_a_stream_broken_off_is_ended_while_its_request_has_the_model(tmp_path, 
     m = _make_stub_model(llm, tmp_path, sequences=1, steps=1000)
     step, save, lock = m._m.feed_sample, m.save_context, threading.RLock()
     steps = []
-    m._m.feed_sample = lambda ids, sampler: steps.append(time.sleep(0.002)) or step(ids, sampler)
+    m._m.feed_sample = lambda ids, sampler, **kw: steps.append(time.sleep(0.002)) or step(ids, sampler, **kw)
     m.decode = lambda ids, skip_special_tokens=False: "x" * len(ids)  # (every token is a piece to send)
     owned = []  # (per save: does the thread that saves have the model?)
     m.save_context = lambda **kw: owned.append(lock._is_owned()) or save(**kw)
     monkeypatch.setattr(serve, "LOCK", lock)
     srv = _serve(monkeypatch, serve, m)
+    reported = []
+    monkeypatch.setattr(srv, "handle_error", lambda request, address: reported.append(address))
     try:
         body = json.dumps({"prompt": "hi", "max_tokens": 900, "stream": True}).encode()
         first = socket.create_connection(srv.server_address, timeout=30)
@@ -160,3 +162,57 @@ def test_a_stream_broken_off_is_ended_while_its_request_has_the_model(tmp_path, 
         srv.server_close()
     assert len(steps) < 800  # (the first one was broken off, not run to its end)
     assert owned == [True, True]
+    assert not reported
+
+
+def test_nonreading_client_releases_generation_before_next_request(tmp_path, monkeypatch):
+    """Force TCP backpressure without closing the first connection."""
+    llm, _, serve = _import_llm_with_stub(monkeypatch)
+    model = _make_stub_model(llm, tmp_path, sequences=1)
+    entered, closed = threading.Event(), threading.Event()
+    lock = threading.RLock()
+    ownership = []
+    real_run = serve.TextRun
+
+    class LargeStream:
+        def __iter__(self):
+            try:
+                entered.set()
+                while True:
+                    yield "x" * (1 << 20), []
+            finally:
+                ownership.append(lock._is_owned())
+                closed.set()
+
+    def run(*args):
+        return real_run(*args) if entered.is_set() else LargeStream()
+
+    monkeypatch.setattr(serve, "TextRun", run)
+    monkeypatch.setattr(serve, "LOCK", lock)
+    srv = _serve(monkeypatch, serve, model)
+    srv.write_timeout = 0.15
+    first = socket.socket()
+    first.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+    first.settimeout(5)
+    try:
+        first.connect(srv.server_address)
+        body = json.dumps({"prompt": "first", "stream": True, "max_tokens": 10}).encode()
+        first.sendall(b"POST /v1/completions HTTP/1.1\r\nHost: test\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
+        assert entered.wait(5)
+        assert closed.wait(4), "generation held by a non-reading client"
+        assert ownership == [True]
+        assert _post(srv, {"prompt": "second", "max_tokens": 2})[0] == 200
+    finally:
+        first.close()
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_write_timeout_setting(monkeypatch):
+    import argparse
+    import pytest
+    _, _, serve = _import_llm_with_stub(monkeypatch)
+    assert serve._write_timeout("0.25") == 0.25
+    for bad in ("0", "-1", "nan", "inf", "1e100"):
+        with pytest.raises(argparse.ArgumentTypeError):
+            serve._write_timeout(bad)

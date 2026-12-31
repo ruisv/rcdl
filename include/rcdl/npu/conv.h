@@ -183,6 +183,9 @@ struct Conv2dDesc {
   /// subtracting 128. Requires !fp16, weight.zero_point == 128 and
   /// empty weight_zero_points.
   bool signed_weights = false;
+  /// When folding a single row, keep each group of output channels on the
+  /// same core as before the fold. Cores can round an fp16 sum differently.
+  bool keep_channel_split = false;
   /// Row stride in elements between consecutive output channels in `weights`
   /// for a 1x1 non-depthwise convolution (0 = kh * kw * in_c). Lets a K-split
   /// slice read directly from a wider [N, K] matrix without copying.

@@ -29,7 +29,7 @@ RCDL 用自研 NPU 栈在 RK3588 的 NPU 上运行大语言模型，不需要 li
 - [速度](#速度-2)
 - [限制](#限制)
 
-标注 **0.14.0** 的速度和耗时来自本版源码构建的实测结果。其余时间数据取自早期测试，包括模型加载、工具调用、语音助手和多板服务。
+标注 **0.14.0** 的速度和耗时来自 0.14.0 源码构建的实测结果。其余时间数据取自早期测试，包括模型加载、工具调用、语音助手和多板服务。
 
 ## 快速上手
 
@@ -340,7 +340,7 @@ print(m.chat([{"role": "user", "content": [
 | `vision_core` | −1 | 视觉编码器的 NPU 核：−1 使用全部核；0、1 或 2 只用那一个核（与 `npu_core` 独立；WeVisOne-VL 上实测分核反而更慢，见[视觉任务](#视觉任务wevisone-vl)） |
 | `overlap` | True | 多于一块的 prompt 同时算两块、相差一层（见[工作原理](#工作原理)）：结果相同，更快；False 一次一块 |
 | `npu_attention` | True | 上下文达到 1024 个 token 后，prompt 的注意力里的矩阵乘在 NPU 上以 float16 计算（见[工作原理](#工作原理)）；False 全部留在 CPU 上，也省下缓存副本占用的 NPU 内存 |
-| `prefix_cache` | 4 | 保存多少个可以接着算的上下文（0 不保存） |
+| `prefix_cache` | 4 | 保存多少个可以接着算的上下文（0 不保存）。每个都占内存；服务要应付多段对话，它的 `--prefix-cache` 默认是 8 |
 | `front` | `""` | `"主机:端口"`：模型的前几层在另一块板上运行（见[一个模型跑在两块板上](#一个模型跑在两块板上)） |
 | `threads` | 4 | CPU 工作线程数，绑定在大核上（`pin_threads=True`） |
 | `prefill_chunk` | 64 | prompt 一次送进 NPU 的 token 数 |
@@ -352,8 +352,13 @@ print(m.chat([{"role": "user", "content": [
 - `chat(messages, enable_thinking=False, tools=None, **sampling)` 返回回复的文本。
 - `chat_message(...)` 以消息的形式返回回复：`content`，回复里有时还带 `reasoning_content` 和 `tool_calls`。
 - `stream_chat(...)` 在生成时逐段返回回复的原始文本。
+- `reply(...)` 同样逐段返回，但思考和正文分开，并支持停止文本：迭代得到 `("reasoning" | "content", 文本)`，结束后可读
+  `message`（含工具调用）、`finish_reason`、`prompt_tokens`、`cached_tokens`、`new_tokens` 和 `thinking_tokens`。
+  可从任意线程调用 `cancel()`，读提示时在当前块结束处停下（`prefill_chunk` 默认 64 个 token），生成时在下一个 token 处停下。
+  使用 `rcdl.llm.client.reply()` 时，取消会立即结束客户端迭代。若仍在连接，则等连接建立或失败。
 - `generate(prompt, ...)` 和 `stream(prompt, ...)` 接受原始 prompt，不套对话模板。
-- `generate_ids(ids, ...)` 直接处理 token id。
+- `generate_ids(ids, ...)` 直接处理 token id。它和流式接口可传入 `cancelled=event.is_set`，
+  由另一个线程设置这个 `threading.Event`。
 - `encode(text)` 和 `decode(ids)` 在文本和 token id 之间转换。`chat_prompt(messages)` 返回对话模板渲染出的 prompt。
 - `reset()` 清空上下文。`position` 是上下文里现有的 token 数。
 - `perplexity(ids)` 给一段 token 序列打分。要用它，加载模型时设 `all_logits=True`。
@@ -362,9 +367,25 @@ print(m.chat([{"role": "user", "content": [
   - `save()` 和 `restore(state)` 保存、恢复上下文；
   - `timing()` 给出时间都花在了哪里。
 
+**取消正在读入的提示。** 单板上，调用回复的 `cancel()`、批处理任务的 `close()` 或让 `cancelled` 返回真后，
+预填最多再完成当前一块。引擎丢弃并行计算的下一块，清空当前序列。其他序列和已保存的完整前缀仍可使用。
+图片对应的输入行和启用推测解码的模型也按块停止。若正在做图片编码，则先处理完当前图片。
+用 `front` 拆分到两块板时，正在执行的整次 `feed` 仍会先完成。
+
+C++ 用 `Model::feedCancellable` 或 `feedMixedCancellable`，可用 `[&] { return stop.load(); }` 读取原子标志。
+Python 底层的 `feed`、`feed_sample`、`feed_mixed` 可传入 `cancelled`。这些底层取消接口仅支持单板。
+检查函数在调用模型的线程上运行，应尽快返回，不能在里面调用模型。取消时 C++ 返回 `nullptr`，Python 返回 `None`，跳过采样。
+
 对话模板是模型自带的那一个，在 Python 中渲染。测试里会把它与 checkpoint 的 Jinja 模板逐字节比对。
 
 ## OpenAI 兼容服务
+
+服务端从预填起就检查客户端是否断开，无需等到第一次写回复。两个补全接口都支持，流式、非流式和批处理均适用。
+收到回复前请保持连接的发送端打开，服务端将输入结束视为取消。
+
+服务端向客户端单次写入响应超过 30 秒就会关闭该连接并释放生成任务。
+可用 `--write-timeout 秒数` 调整。每次写入单独计时，包括流式回复的每个事件。
+等待模型生成内容和处理长提示词的时间不计入这个限制。
 
 ```bash
 python -m rcdl.llm.serve qwen3.5-0.8b-w8 --host 0.0.0.0 --port 8000 --api-key change-me
@@ -611,7 +632,7 @@ WantedBy=multi-user.target
 模型本身只处理 token id；构建自己的程序时用上面这两个类做文本接口即可。CMake 用
 `find_package(rcdl)` 找到这个库（见 [INSTALL.zh.md](INSTALL.zh.md)）。
 
-#### rcdl-cli：不用 Python
+### rcdl-cli：不用 Python
 
 `rcdl-cli` 在命令行里和模型对话，类似 llama.cpp 的 `llama-cli`。它随 C++ 包安装，不需要 Python；从源码构建时
 `cmake --install` 也会装上（`-DRCDL_BUILD_CLI=OFF` 则不构建）。
@@ -651,7 +672,7 @@ Python 的 `rcdl.llm.vision`。仓库的 `data/images/` 有测试图（`bus.jpg`
 stdout，加载信息、耗时统计（`--no-stats` 关闭）和 `-v` 的 prompt 预览写到 stderr。`rcdl-cli --help`
 列出全部选项。
 
-#### StartLux-Decision v1.1
+### StartLux-Decision v1.1
 
 [下载纯文本决策模型](https://huggingface.co/ruisv/rcdl-startlux-decision)（CC BY-NC 4.0，仅限非商业用途）。
 0.8B 和 2B 是 Instant 版，4B 是 AutoThink 版。预转换目录只接收文本和 JSON，下面的图像示例需要另行挂载视觉编码器。
@@ -675,6 +696,8 @@ hf download ruisv/rcdl-startlux-decision --include "startlux-decision-v1.1-0.8b-
 **许可证：CC BY-NC 4.0，不是 Apache-2.0。** StartLux-Decision 模型属于 StartLux Labs，只能用于非商业用途，并须署名；
 商用要向 StartLux Labs 另取许可。权重由 RCDL 转换并量化，StartLux Labs 没有参与制作或审核。RCDL 本身是 Apache-2.0。
 
+### Sage-Decision-1.5
+
 **Sage-Decision-1.5 模型**（`include/rcdl/llm/sage.h`）：`rcdl::llm::SageDecider::load(dir, options)` 加载转换好的
 Sage-Decision-1.5 目录，`decide(request_json)` 回答一个请求（`state`、有名字的 `choice` / `noul` / `score` 问题、
 可选的 `images`），提示格式、答案符号词表（A-Z、a-z、0-9 及单 token 的中文字符，共 1,203 个）、温度校准和
@@ -684,6 +707,8 @@ state `-2`；Gated DeltaNet 层保持因果），每个字段的概率是各字�
 softmax。`convert.py` 读取 checkpoint 的 `config.json`（`sage_decision_attention`）和 `inference.py`（模型名、
 拟合温度、提示词、标记），并记录在 `model.json` 的 `decision` 块里。目录也可以附带视觉编码器（Qwen3.5 的
 ViT，用 `python -m rcdl.llm.vision attach` 挂接）。转换目录保留原模型的 Apache-2.0 `LICENSE`，若有 `LICENSE-QWEN` 也会一并复制。
+
+### Qwen-Audio-3.1-Jev-Tiny
 
 **Qwen-Audio-3.1-Jev-Tiny 模型**（`include/rcdl/llm/jev.h`）：`rcdl::llm::JevDecider::load(dir, options)` 加载转换好的
 Qwen-Audio-Jev-Tiny 目录，`decide(request_json)` 回答一个音频决策请求：可以是 SDK 的简单请求（`task`、`question`、
@@ -695,8 +720,12 @@ Transformers 决策 pipeline 的请求（`state`、`assets`、`questions`）。W
 的 sigmoid，与 `protocol.py` 一致。音频文件用 FFmpeg 解码（请求文件里的相对路径相对于请求文件目录解析）；pipeline
 请求还接受内联 base64 音频。暂不支持流式（`streaming: true`）。`convert.py` 把音频编码器、适配器、决策头（w8
 时转到旋转后的残差基）与 mel 滤波器写入 `audio.safetensors`，配置写入 `model.json` 的 `audio` 块；转换目录沿用
-checkpoint 的 [CC BY-NC-SA 4.0 许可证](https://huggingface.co/FunAudioLLM/Qwen-Audio-3.1-Jev-Tiny/blob/7337ca43a6a2337867b87cf7c4c772e35d00a4bc/LICENSE)。`rcdl-cli --decide` 会为这类目录选用 `JevDecider`，Sage-Decision-1.5
-目录用 `SageDecider`，StartLux 目录用 `StartLuxDecider`。
+checkpoint 的 [CC BY-NC-SA 4.0 许可证](https://huggingface.co/FunAudioLLM/Qwen-Audio-3.1-Jev-Tiny/blob/7337ca43a6a2337867b87cf7c4c772e35d00a4bc/LICENSE)。
+
+### 用命令行做决策
+
+`rcdl-cli --decide` 按目录选用：StartLux 用 `StartLuxDecider`，Sage-Decision-1.5 用 `SageDecider`，
+Qwen-Audio-3.1-Jev-Tiny 用 `JevDecider`。
 
 ```bash
 rcdl-cli -m sage-decision-1.5-0.8b-w8 --decide request.json
@@ -740,6 +769,8 @@ JPEG（baseline；MPP 构建下由 VPU 解码）、PNG（非隔行：8 位 RGB /
 ```bash
 rcdl-cli -m startlux-decision-v1.1-0.8b-instant-w8 --decide request-with-images.json
 ```
+
+### Unlimited-SVG
 
 **Unlimited-SVG**（`include/rcdl/llm/unlimited_svg.h`）：`rcdl::llm::UnlimitedSvgGenerator::load(dir, threads)` 加载转换好的
 `baidu/Unlimited-SVG` 目录，`generate(image_path, prompt, max_new_tokens, max_context, on_text)` 把一张图片转成 SVG 文本。
@@ -798,7 +829,7 @@ RCDL_UNLIMITED_SVG_CPU=1 rcdl-cli -m rcdl-unlimited-svg-w8 --image shapes.png -p
 #          std::string svg = gen.generate("shapes.png", "SVG:", 300, 1024, [](const std::string& piece) { ... });
 ```
 
-#### MiniCPM5-2B W8
+### MiniCPM5-2B W8
 
 [下载 MiniCPM5-2B 的 W8 模型](https://huggingface.co/ruisv/rcdl-minicpm5)（约 2.53 GB），可在 RK3588 或 RK3588S 上用 RCDL 0.14.0 或更新版本运行。按[快速上手](#快速上手)安装依赖后，在同一目录运行下面的命令。
 
@@ -815,7 +846,7 @@ python -m rcdl.llm.serve minicpm5-2b-w8 --host 127.0.0.1 --port 8000 --max-conte
 
 长输入请保留 `--space-split 21`（Python 用 `address_space_split=21`）。在 RK3588S 上一次输入 8,192 个 token 时，单个 NPU 地址空间分配失败，拆成两个地址空间后通过。实际使用时还要给回复留出空间。
 
-#### 转换其他文本模型
+### 转换其他文本模型
 
 **其他 dense 模型族**（用同一个 `convert.py` 转换，目前均为纯文本）：
 
@@ -833,7 +864,7 @@ python -m rcdl.llm.serve minicpm5-2b-w8 --host 127.0.0.1 --port 8000 --max-conte
   MLP 使用 GELU。模板用 `<｜start▁of▁sentence｜>` 包裹对话轮次，角色标记为 `<|System|>`、
   `<|User|>`、`<|Bot|>` 和 `<|Tool|>`。
 
-**0.14.0 已知限制**。Spark 的滑动窗口在超过 512 个 token 后可能给出错误结果。请避免在本版使用长输入或长对话。修复和预转换权重计划随 1.0 一起发布。
+**仅 0.14.0 版**：Spark 的滑动窗口在超过 512 个 token 后可能给出错误结果。之后的版本已修复，已转换的模型文件夹可以继续使用。
 
 ```bash
 # 这两个写明是 Apache-2.0，但没有带 LICENSE 文件：要给出许可证全文（https://www.apache.org/licenses/LICENSE-2.0.txt）
@@ -1288,7 +1319,7 @@ python -m rcdl.llm.vision attach paddleocr-vl-1.8-w8 out/pocr_vision_1024.rnpu
 - **`--image`**：一张文档切片，比如一段文字或一张表。编译器按它在编码器里产生的数值设定 float16 的范围。
 - **`--ksplit-linear 2048`**：编码器里最宽的几层（每层 MLP 的 4,304 → 1,152，以及投影里两层从 4,608 出发的）按输入切成几段计算，
   后一段加上前一段的结果，编码器每张图从 3.2 s 降到 2.0 s。各段之间的部分和舍入到 float16：回复的精度不变（见下面的表），只是与
-  float32 完全相同的回复少了几个。不加这个选项时编码器就是原来较慢的那个，逐位不变。说明见
+  float32 完全相同的回复少了几个。2048 是默认值；设为 `0` 时编码器就是较慢的那个。说明见
   [NPU_COMPILER.zh.md](NPU_COMPILER.zh.md#fp16-选项)。
 - **更大的预算**：再导出并挂上 `--patches 2048`（401,408 像素）。一张图用放得下它的最小一档，`attach --max-pixels` 设定预算。每档
   编码器 0.92 GB，第一次有图用到时才加载；2048 档每张图 5.3 s。4096 档能编译但加载不了：它要的 NPU 任务超过一个作业能放的 4,095
@@ -1312,7 +1343,7 @@ python -m rcdl.llm.vision attach paddleocr-vl-1.8-w8 out/pocr_vision_1024.rnpu
   的表格输出不同。
 - **视觉编码器**：145 张切片上，它的行与 float32 的平均余弦为 0.9998。最差的一张是 0.993，来自细节很少的 patch，GPU 上的 float16
   读它们也差不多一样差。
-- **编码器的分段**（`--ksplit-linear`）：不分段编译时，`w8` 是 0.0537、0.1785、0.9758（完全相同 98.8% / 95.0% / 89.1%），`fp16` 是
+- **编码器的分段**（`--ksplit-linear`）：不分段（`--ksplit-linear 0`）编译时，`w8` 是 0.0537、0.1785、0.9758（完全相同 98.8% / 95.0% / 89.1%），`fp16` 是
   0.0535、0.1784、0.9767（98.8% / 100% / 90.1%）。对真值来说一样；只是与 float32 不同的回复多了几个。
 
 ### 速度

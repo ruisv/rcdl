@@ -13,7 +13,8 @@ Pixel formats and codecs are lower-case tokens — `"rgb888"`, `"bgr888"`,
 `"rgba8888"`, `"bgra8888"`, `"gray8"`, `"nv12"`, `"nv21"`, `"yuv420p"`;
 `"h264"`, `"h265"`, `"vp9"`, `"av1"`, `"mjpeg"` — and they **round-trip**: a
 value read off an object (`frame.format`, `decoder.codec`) can be passed
-straight back in.
+straight back in. They are read in any case, so `reader.info["codec"]`
+(`"H264"`) works as well.
 
 ---
 
@@ -35,7 +36,7 @@ nothing inside the runtime. Outputs come back dequantized.
 | `.infer(inputs)` / `.run()` / `.output(i)` | run; `set_input` + `run` + `output` for the explicit form |
 | `.input_shape(i)` `.output_shape(i)` `.input_dtype(i)` `.output_quant(i)` | introspection |
 | `.input_fd(i)` `.output_fd(i)` | the dma-buf fds, for hardware hand-off. Not for the CPU: the NPU driver's buffers accept `DMA_BUF_IOCTL_SYNC` and do nothing; use `.set_input()` and `.output()` |
-| `.swap_input(i)` | change input `i`'s buffer for a second one, and back the next time, so that hardware can write the next picture while `.run()` reads the other ([how](#two-input-buffers)); `False` if the model does not read this input in place, there is no memory for it, or it is an `.rknn` on the RK3576. Not during `.run()` |
+| `.swap_input(i)` | change input `i`'s buffer for a second one, and back the next time, so that hardware can write the next picture while `.run()` reads the other ([how](#two-input-buffers)); `False` if the model does not read this input in place, or there is no memory for it. Not during `.run()` |
 | `.last_run_micros()` `.perf_detail()` `.sdk_version()` `.driver_version()` | diagnostics |
 
 <a id="two-input-buffers"></a>**Writing the next picture during a run.** `.set_input(i)` and
@@ -90,18 +91,19 @@ rcdl.npu_core_count()          # 3 on an RK3588, 2 on an RK3576, 1 on an RK356x
 
 `backend` is `"auto"` (default), `"rga"` (raise if the hardware refuses) or
 `"cpu"`. For a YUV source or destination, `studio_range` (`True`: studio swing,
-`False`: full range) and `matrix` (`"bt601"` or `"bt709"`) describe the YUV
-side. Left at their defaults (`None`, `"auto"`) they are what the image says: a
-decoded `VideoFrame` carries what its stream signals (`frame.yuv_range`,
+`False`: full range; or a frame's own `yuv_range`: `"studio"`, `"full"`,
+`"auto"`) and `matrix` (`"bt601"` or `"bt709"`) describe the YUV side. Left at
+their defaults (`None`, `"auto"`) they are what the image says: a decoded
+`VideoFrame` carries what its stream signals (`frame.yuv_range`,
 `frame.yuv_matrix`, from the H.264 / H.265 VUI or the container; JPEG and MJPEG
-are full-range BT.601), a numpy array says nothing and is taken as
-studio-swing BT.601. The tasks' entry points for numpy images (`process`,
-`classify`, `embed`, ...) take the same `studio_range=` and `matrix=`, to say
-what such a copy is; their `process_frame` takes the frame's own. `"auto"` runs BT.709 full
+are full-range BT.601), a numpy array says nothing and is taken as studio-swing
+BT.601. The tasks' entry points for numpy images (`process`, `classify`,
+`embed`, ...) take the same `studio_range=` and `matrix=`, to say what such a
+copy is; their `process_frame` takes the frame's own. `"auto"` runs BT.709 full
 range (what IP cameras send) and any BT.709 RGB → YUV on the CPU: RGA has no
-mode for them. `lb` is the 7-tuple `(scale, pad_x, pad_y, src_w, src_h, dst_w, dst_h)`
-that post-processing inverts. See `docs/RGA.md` for the constraints that decide
-the fallback and for how the two backends differ.
+mode for them. `lb` is the 7-tuple `(scale, pad_x, pad_y, src_w, src_h, dst_w,
+dst_h)` that post-processing inverts. See `docs/RGA.md` for the constraints that
+decide the fallback and for how the two backends differ.
 
 ---
 
@@ -225,9 +227,9 @@ picture ends.
 | | |
 |---|---|
 | `VideoDecoder(codec="h264", format="nv12", external_buffers=True, buffer_count=0, extra_buffers=4, immediate_out=False, fast_first_frame=None, pool_heap="system", software_fallback=True)` | `.feed(bytes)` / `.receive(timeout_ms)` / `.flush()` / `.reset()`, `.grow_for_speed(on)`, `.pool_heap`, `.frames_decoded`, `.frames_dropped`, `.uses_software` |
-| `VideoFrame` | `.width .height .width_stride .height_stride .fd .format .pts_us .below_4g .yuv_range .yuv_matrix`, `.to_numpy()`, `.letterbox(w, h)`, `.draw_rects(boxes, color, thickness=2, backend="auto")`, `.make_writable()`, `.release()` |
+| `VideoFrame` | `.width .height .width_stride .height_stride .fd .format .pts_us .below_4g .yuv_range .yuv_matrix`, `.to_numpy()`, `.letterbox(w, h)`, `.draw_rects(boxes, color, thickness=2, backend="auto")`, `.make_writable()`, `.release()` (the same as `.reset()`) |
 | `VideoEncoder(width, height, codec="h264", bitrate_kbps=4000, rc="cbr", studio_range=None, matrix="auto")` | `.feed_frame(frame)` (zero copy) / `.feed(array, w, h)` / `.receive()` / `.flush()` / `.extra_data` / `.last_packet_was_keyframe` |
-| `JpegEncoder(w, h, quality=80)` / `JpegDecoder()` | `.encode(array)` / `.encode_frame(frame)` / `.decode(bytes)` |
+| `JpegEncoder(w, h, format="nv12", quality=80)` / `JpegDecoder()` | `.encode(array)` / `.encode_frame(frame)` / `.decode(bytes)` |
 
 `feed()` returning `False` is **back-pressure, not an error**: drain and retry.
 
@@ -258,9 +260,10 @@ units and want each picture without waiting for the next, use
 `split_parse=False`. `pts_us` belongs to the pictures that begin in the chunk.
 
 The decoder starts with a few buffers and adds more when the stream needs them,
-to go on at all or to go on at full speed: up to 26 beside the `extra_buffers`,
-which is how many frames you may hold at once. If there is no memory for one it
-needs, `receive()` raises an error. A progressive stream without B-pictures
+to go on at all or to go on at full speed: up to 26 for an intact stream, and up to
+40 (H.264) or 30 (the others) for a damaged one that would stand still otherwise.
+The `extra_buffers`, which is how many frames you may hold at once, come on top.
+If there is no memory for one it needs, `receive()` raises an error. A progressive stream without B-pictures
 usually keeps the buffers it started with; if you hold several of its frames and decode a file as
 fast as it goes, a larger `buffer_count` makes that much faster. So it does for VP9 and
 AV1, which do not say how many pictures they keep: with `buffer_count=24` an RK3588S (CPU
@@ -277,7 +280,7 @@ the setting. The detection pipeline sets it by itself.
 | H.264 and H.265, 4:2:0 with 8 or 10 bits | VPU | VPU |
 | MJPEG | VPU | VPU |
 | VP8 | VPU; **software** above 1920 wide or 8160 blocks of 16x16 | **software** |
-| VP9, 4:2:0 with 8 or 10 bits | VPU; **software** below 64 pixels in width or height | VPU |
+| VP9, 4:2:0 with 8 or 10 bits | VPU; **software** below 64 pixels in width, or up to 64 in height | VPU |
 | AV1, 4:2:0 with 8 or 10 bits | VPU; **software** up to 64 pixels in width or height | VPU |
 | AV1, monochrome with 8 or 10 bits | **software** | **software** |
 | VP9 and AV1 in 4:2:2, 4:4:0, 4:4:4 or with 12 bits | refused by `feed()` | refused by `feed()` |
@@ -326,10 +329,17 @@ before its first key picture, are no damage and are not counted. An intact
 stream can give a count when it uses something the chip cannot decode, or has
 single fields without their partner.
 
+A picture that the encoder could not encode has no packet: `receive()` returns
+`None`, without an exception, and the next picture is a key picture. The one
+known case is H.264 at 2 Mbit/s and more with pictures of nothing but random
+bytes, at full contrast in luma and chroma; the pictures after them are complete.
+So do not count packets to find the frame of one: where every packet needs its
+frame's time, feed and receive in turns.
+
 `VideoEncoder`'s `studio_range` and `matrix` say what its input's YUV is, and
 are written into the stream (the VUI), so the encoded video reads back as it
-was: for a camera's frames, `studio_range={"studio": True, "full": False}.get(frame.yuv_range)`,
-`matrix=frame.yuv_matrix`. Left out, the stream says studio swing.
+was: for a camera's frames, `studio_range=frame.yuv_range, matrix=frame.yuv_matrix`.
+Left out, the stream says studio swing.
 
 **A decoded frame is read-only until it has a buffer of its own.** The decoder
 predicts the next frames from the very buffer it hands out, so whatever is
@@ -404,7 +414,9 @@ before the first key frame are dropped; `close()` finishes the file (an MP4's
 index). Packets go in decode order, which is presentation order for
 `VideoEncoder`'s (it makes no B-frames). A key frame whose time goes back (a
 source that started over: a file looping, a camera reconnected) is put a frame
-after the last packet, and the time goes on from there.
+after the last packet, and the time goes on from there. `timeout_ms` limits how
+long opening, one `write()` or `close()` waits for the network (0: without end);
+after that it raises, and the writer is of no more use.
 
 A frame from a reader holds on to the reader (its buffer is the reader's
 decoder's): letting the reader go does not invalidate frames still held.
@@ -412,7 +424,7 @@ decoder's): letting the reader go does not invalidate frames still held.
 | | |
 |---|---|
 | `MediaReader(url, options={}, timeout_ms=10000, low_latency=True, reconnect=-1, reconnect_delay_ms=1000, loop=False, format="nv12", extra_buffers=4, pool_heap="system", immediate_out=False, fast_first_frame=None, software_fallback=True)` | iterate, `.read()`, `.read_packet()`, `.stop()`, `.info`, `.frames .packets .reconnects .last_error .dropped .uses_software` |
-| `MediaWriter(url, codec="h264", width, height, fps=30.0, extradata=b"", format="", options={})` | `.write(bytes, pts_us, key)`, `.close()`, `.packets`, a context manager |
+| `MediaWriter(url, codec="h264", width, height, fps=30.0, extradata=b"", format="", options={}, timeout_ms=0)` | `.write(bytes, pts_us, key)`, `.close()`, `.packets`, a context manager |
 | `media_io_available()` | whether this build has FFmpeg's libavformat |
 
 What may be secret in a URL is never repeated: `info["url"]` and the error
@@ -448,7 +460,7 @@ after draining; `.finished` tells you when `False` means "closed" instead.
 
 | | |
 |---|---|
-| `engine.video_detector(codec="h264", workers=3, queue_depth=2, prepared=-1, immediate_out=False, fast_first_frame=None, **detector_kwargs)` | `.submit(bytes, timeout_ms=20)` / `.next()` / `.try_next()` / `.finish()` |
+| `engine.video_detector(codec="h264", workers=0, queue_depth=2, prepared=-1, letterbox_threads=0, immediate_out=False, fast_first_frame=None, **detector_kwargs)` | `.submit(bytes, timeout_ms=20)` / `.next()` / `.try_next()` / `.finish()` |
 | result metadata | `.frame_index .pts_us .letterbox .finished` |
 | stream | `.width .height .frames_decoded .using_external_buffers .workers .head` |
 | `.profile` | `(decode_ms, preproc_ms, infer_ms, postproc_ms, frames)`, per frame |
@@ -459,7 +471,13 @@ without waiting for it. A frame that finds a free context, as from a live camera
 the NPU keeps up with, goes there directly. When the NPU does not keep up, frames queue
 and results come a little later than without (measured with 3 workers: 147 ms instead
 of 143, with 20% more frames than they could take). `prepared=-1`, the default, means one; `prepared=0` turns this off and saves those buffers
-(1.2 MB for each context at 640×640). An `.rknn` on the RK3576 always runs without.
+(1.2 MB for each context at 640×640).
+
+`workers=0` is three NPU contexts, or two for an `.rnpu` model on an RK3576, which has two cores. `letterbox_threads=0` is two
+threads on an RK3576, and on an RK3588 for an `.rnpu` model, and one elsewhere: two RGA cores then prepare
+two frames at the same time. On an RK3588 that takes YOLOv8n int8 on 4K H.265 from 149 to 195 fps, with a third
+more CPU time for each frame; at 1080p there is no difference. `letterbox_threads=1` keeps the CPU time down.
+Frames stay in display order whatever the number, and each further thread holds one more decoded frame.
 
 A raw elementary stream carries no timestamps, so `.pts_us` is 0 on one —
 `.frame_index` is what identifies a frame there.
@@ -707,6 +725,132 @@ letterboxed — see `docs/MODELS.md`.
 
 With ReID on, `process_frame` maps the decoded frame so the CPU can read the
 crops; geometry-only tracking never touches it.
+
+**A camera, or frames left out? Pass the frame's time.** By default the tracker
+takes every call for one step of the same length. A camera's frames do not come
+evenly, a network stream loses some, and a slow model skips some; the objects
+then seem to jump. With the time, each track is moved by what has really passed:
+
+```python
+cfg = rcdl.ByteTrackConfig()
+cfg.frame_rate = 25                              # the stream's
+tracks = det.tracker(track_config=cfg)
+for frame in rcdl.MediaReader("rtsp://camera/stream"):
+    for t in tracks.process_frame(frame, time_us=frame.pts_us):
+        ...
+```
+
+`rcdl.track(tracks, img, time_us=...)` and `ByteTracker.update(dets, time_us=...)`
+take it too. With even times at `frame_rate` the result is the same as without.
+A frame without a time counts as one frame, and so does one whose time has not
+advanced (a file that starts over, a camera that reconnects). No time is a number
+below 0; `frame.pts_us` is 0 for a frame that came without one, so a 0 after later
+times is taken for none as well. A lost track is kept for `track_buffer / 30`
+seconds, one second by default; after a hole longer than that, or a jump of the
+clock, the objects get new ids.
+
+### Prediction
+
+```python
+for p in tracks.tracker.predict(0.2):       # 0.2 s after the last frame; n frames are n / fps
+    print(p.track_id, p.x1, p.y1, p.x2, p.y2, p.vx, p.vy, p.spread_x, p.spread_y)
+```
+
+`predict(ahead_s, include_lost=False)` says where each active track will be if it
+goes on as it moves now: to aim ahead of a moving object, or to make up for the
+time detection takes. `vx`, `vy` are pixels per second of the box's centre, right
+only if `frame_rate` is the stream's. With `include_lost`, tracks being kept
+without a match are predicted as well (`unseen_s` above 0). The box moves and keeps
+about its size: letting it grow or shrink on made predictions no better.
+
+How far ahead it is any use depends on how steadily things move in the picture:
+
+- fixed camera, people walking: better than "it stays where it is" up to a second
+  (farther was not measured);
+- moving or hand-held camera: up to about a third of a second. At one second it is
+  hardly better than no prediction, sometimes worse;
+- something that stops or turns is missed until it has done so: the filter knows a
+  constant speed and nothing else.
+
+Made-up tracks 100 pixels high, noise of 2 pixels, 30 frames a second of which 40%
+are dropped (`tests/test_track_prediction.py`); mean error in pixels:
+
+| motion | ahead | stays where it is | `predict` | `predict`, times not passed |
+|---|---|---|---|---|
+| straight | 0.1 / 0.33 / 1 s | 8.0 / 26 / 78 | 2.5 / 3.8 / 7.9 | 5.7 / 17 / 52 |
+| turning, a circle in 7 s | 0.1 / 0.33 / 1 s | 7.4 / 24 / 68 | 3.4 / 10 / 48 | 6.4 / 21 / 83 |
+| 1.5 s going, 1.5 s standing | 0.1 / 0.33 / 1 s | 4.7 / 13 / 35 | 3.5 / 9.2 / 38 | 5.2 / 16 / 55 |
+
+`spread_x`, `spread_y` are the filter's own idea of how far off the centre may be.
+Take them as a wide bound, not as a measured error: with a fixed camera the truth is
+usually many times closer.
+
+### Paths, lines and zones
+
+These take tracks and times, not pictures, and need no model of their own. Tracks
+from another tracker do too: `rcdl.Track(track_id, x1, y1, x2, y2, score, class_id)`.
+Call each `update` once per frame, also when there are no tracks.
+[`examples/track_count.py`](../examples/track_count.py) is all of it in one program.
+
+```python
+history = rcdl.TrackHistory(max_points=64, max_age_s=2.0)
+line = rcdl.LineCounter((0, 540), (1920, 540))
+zone = rcdl.ZoneCounter([(600, 600), (1300, 600), (1500, 1000), (400, 1000)])
+
+for frame in source:
+    now = tracks.process_frame(frame, time_us=frame.pts_us)
+    history.update(now, frame.pts_us)
+    for c in line.update(now, frame.pts_us):
+        print(c.track_id, c.direction, c.x, c.y, c.time_us)      # "in" or "out"
+    for e in zone.update(now, frame.pts_us):
+        print(e.track_id, e.type, e.time_us, e.dwell_s)          # "entered", "left" ...
+
+    overlay = rcdl.Overlay()
+    overlay.add_paths(history)
+    overlay.add_line(line)
+    overlay.add_zone(zone)
+    frame.draw_overlay(overlay)          # makes the frame writable itself, like draw_rects
+
+print(line.counts.in_, line.counts.out, line.counts_by_class)
+print(zone.counts, zone.inside())
+```
+
+An object is one point of its box: the middle of the lower edge, where it stands on
+the ground (`anchor="center"`: the middle of the box). Between two sightings it is
+taken to have moved straight, so a fast one is counted although no frame shows it on
+the line.
+
+| | |
+|---|---|
+| `TrackHistory(anchor="bottom_center", max_points=64, max_age_s=2.0)` | `.update(tracks, time_us)`, `.path(id)` (`x y time_us gap`, oldest first), `.ids()`, `.now_us`, `.reset()` |
+| `LineCounter(a, b, anchor="bottom_center", margin=0.05, forget_after_s=2.0)` | `.update()` gives crossings (`track_id class_id direction x y time_us`); `.counts` (`in_ out`), `.counts_by_class`, `.reset()` |
+| `ZoneCounter(polygon, anchor="bottom_center", margin=0.05, forget_after_s=2.0)` | `.update()` gives events (`track_id class_id type time_us dwell_s x y`); `.inside()`, `.counts`, `.counts_by_class`, `.reset()` |
+| `Overlay()` | `.add_paths(history)`, `.add_path(path, color)`, `.add_line(line)`, `.add_zone(zone)`, `.add_text(text, x, y)`, `.clear()` |
+| `frame.draw_overlay(overlay)`, `rcdl.draw_overlay(img, overlay, fmt="bgr888")` | draw it with the CPU, on a decoded frame or in place on a numpy image |
+| `rcdl.track_color(id)` | the `(r, g, b)` a track is drawn in; for `draw_rects` |
+
+- **Direction.** "in" is from the right side of the line to its left, looking from `a`
+  to `b`: upwards over a line drawn from left to right. The overlay's arrow shows it.
+  Swap the points to turn it round. Going round the line's end is no crossing.
+- **Boxes shake.** A track has changed sides only when it is `margin` box sizes (the
+  square root of the box's area) beyond the border, so one that stands on it is not
+  counted over and over. A track starts on the side it is first seen on, however
+  close, so an object first seen standing on a line can count once, when its box shifts
+  beyond the margin. Keep that much room between a line and the picture's edge.
+- **Zones** have four events. "entered" and "left" are crossings of the border;
+  "appeared" is a track that was inside when first seen, "vanished" one that was lost
+  inside. `entered + appeared - left - vanished` is always `inside`. `dwell_s` comes
+  with "left" and "vanished". The polygon may be concave; its edges must not cross.
+- **Lost tracks.** One that is missing is waited for, for `forget_after_s`; set it
+  longer than the tracker's buffer (`track_buffer / 30` seconds). A hole in the stream
+  longer than that ends every stay where the track was last seen, and a path does not
+  reach over a hole longer than `max_age_s`: a clock that jumps makes no long dwell
+  times. When the tracker finds an object again under a new id, it is a new object
+  here, and a crossing in between is not counted.
+- **Classes.** A track counts as the class it was detected as most often so far.
+- **The camera moves?** Paths, lines and zones are places in the picture, not in the
+  world.
+- After `reset()` of the tracker ids start at 1 again: reset these with it.
 
 ---
 
@@ -1314,8 +1458,14 @@ r = tts.speak(ps)                           # one chunk -> KokoroResult
 
 ## Errors
 
-Everything raises `RuntimeError` carrying the vendor's message and, for the
-preprocessing layer, a description of both buffers:
+A model, a device or a vendor library that fails raises `rcdl.Error`, a
+`RuntimeError`. `e.code` is the error code of the layer below (`RKNN_ERR_*`,
+`MPP_ERR_*`, RGA's `IM_STATUS`, or a negative `errno` of the open NPU backend)
+and -1 for RCDL's own checks. A wrong argument is a `ValueError` or a
+`TypeError`. Test the type and the code, not the text.
+
+The text carries the vendor's message and, for the preprocessing layer, a
+description of both buffers:
 
 ```
 RCDL: RGA letterbox failed: Unsupported function: src unsupport width stride 810,

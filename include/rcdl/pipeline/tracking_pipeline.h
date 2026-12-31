@@ -50,6 +50,8 @@ struct TrackingReidConfig {
 /// identities through the occlusions and crossings that motion alone loses. The
 /// crop preprocessing is a CPU path on purpose (small crops, NCHW float32 output
 /// that RGA cannot produce); the detector's own letterbox stays on RGA.
+///
+/// THREADING: one thread at a time, as for the Engines it is bound to.
 class TrackingPipeline {
  public:
   /// Geometry-only tracking.
@@ -78,6 +80,13 @@ class TrackingPipeline {
   /// crops must be read by the CPU, so the frame is mapped for the crop step.
   std::vector<Track> process(VideoFrame& frame);
 
+  /// The same with the frame's time in microseconds: tracks move by the time that has really
+  /// passed (ByteTracker::updateAt). For a camera, a network stream, or whenever frames are left
+  /// out, pass the frame's own: `processAt(frame.ptsUs(), frame)`. process() takes the frames to
+  /// be evenly spaced and never looks at their times.
+  std::vector<Track> processAt(std::int64_t time_us, const ImageView& src);
+  std::vector<Track> processAt(std::int64_t time_us, VideoFrame& frame);
+
   /// Detections from the most recent process(), before association — for
   /// overlays and for debugging an id that did not stick.
   const std::vector<Detection>& lastDetections() const noexcept { return last_dets_; }
@@ -97,6 +106,8 @@ class TrackingPipeline {
 
  private:
   void embedDetections(const ImageView& src);
+  std::vector<Track> run(const ImageView& src, const std::int64_t* time_us);
+  std::vector<Track> run(VideoFrame& frame, const std::int64_t* time_us);
 
   DetectionPipeline det_;
   ByteTracker tracker_;

@@ -42,7 +42,7 @@ import sys
 
 import numpy as np
 
-from . import ir, lower, mpack
+from . import ir, lower, mpack, verify, version
 from .ir import die
 
 
@@ -151,31 +151,48 @@ class Inputs:
         return out
 
 
-def ln_axes(g):
-    """{tensor: (axis,)}: the sample tensors whose variance ln_stats needs,
-    each LayerNorm input over the axis it normalises."""
+def _ln_source(g, n, known):
+    """(sample tensor, axis) a LayerNorm's input takes its values from: itself,
+    or what a rewrite made it of (a batch's element, the channels moved last:
+    then the sample's axis is 1)."""
+    chain = g.origins(n.inputs[0])
+    k = next((k for k, t in enumerate(chain) if t in known), len(chain) - 1)
+    return chain[k], 1 if any(t.endswith(":chlast") for t in chain[:k]) else -1
+
+
+def ln_axes(g, known):
+    """{tensor: (axis,)}: the sample tensors (known: the names the sample run
+    has) whose variance ln_stats needs, each LayerNorm input over the axis it
+    normalises."""
     need = {}
     for n in g.nodes:
         if n.op == "LayerNormalization":
-            x = n.inputs[0]
-            src = x[:-len(":chlast")] if x.endswith(":chlast") else x
-            need.setdefault(src, set()).add(1 if x.endswith(":chlast") else -1)
+            src, ax = _ln_source(g, n, known)
+            need.setdefault(src, set()).add(ax)
     return {k: tuple(sorted(v)) for k, v in need.items()}
 
 
 def ln_stats(g, vals, amax):
-    """Each LayerNorm input's largest magnitude and smallest variance on the
-    sample (over the axis it normalises), into amax as x and x#varmin:
-    whether fp16 holds its sums (npu.layernorm_steps). vals: {tensor: Stat}."""
+    """Each LayerNorm input's smallest variance on the sample (over the axis
+    it normalises), into amax as x#varmin: whether fp16 holds its sums
+    (npu.layernorm_steps). vals: {tensor: Stat}."""
     for n in g.nodes:
         if n.op == "LayerNormalization":
-            x = n.inputs[0]
-            src = x[:-len(":chlast")] if x.endswith(":chlast") else x
-            v = vals.get(src)
-            ax = 1 if x.endswith(":chlast") else -1
-            if v is not None and ax in v.varmin:
-                amax[x + "#varmin"] = v.varmin[ax]
-                amax.setdefault(x, v.amax if src not in amax else amax[src])
+            src, ax = _ln_source(g, n, vals)
+            if src in vals and ax in vals[src].varmin:
+                amax[n.inputs[0] + "#varmin"] = vals[src].varmin[ax]
+
+
+def inherit_ranges(g, amax, big):
+    """The largest magnitude, and the place in `big`, of every tensor a
+    rewrite made (g.origin), from the tensor its values come from."""
+    for t in g.origin:
+        src = next((s for s in g.origins(t) if s in amax), None)
+        if src is not None and src != t:
+            amax[t] = amax[src]
+            if src in big:
+                big.add(t)
+
 
 def emit(em, g, inputs, P=None, args_=None):
     """Every node in graph order: the NPU plan's nodes where it has them,
@@ -216,6 +233,7 @@ def emit(em, g, inputs, P=None, args_=None):
         return name
 
     def need_cpu(t):
+        t = P.relaid.get(t, t) if P else t
         if not t or t in g.consts:
             return t
         if t in lazy and "cpu" not in loc.get(t, ()):
@@ -241,8 +259,7 @@ def emit(em, g, inputs, P=None, args_=None):
         r = P.resolve(t)
         if "npu" in loc.get(r, ()):
             return npu_entry(r)
-        need_cpu(r)
-        em.node("CpuToNpu", [r], [npu_entry(r)], **({"rows": 1} if r in P.rows else {}))
+        em.node("CpuToNpu", [need_cpu(r)], [npu_entry(r)], **({"rows": 1} if r in P.rows else {}))
         loc.setdefault(r, set()).add("npu")
         return npu_name(r)
 
@@ -419,8 +436,7 @@ def emit(em, g, inputs, P=None, args_=None):
                                 bs_ow_cfg=0x126)
                     else:
                         r = P.resolve(op.ins[0])
-                        need_cpu(r)
-                        em.node("CpuToNpu", [r], [nm], rows=1)
+                        em.node("CpuToNpu", [need_cpu(r)], [nm], rows=1)
                 yk = "y" if P.resolve(op.out) in P.f16t else "yf"
                 steps = [(o, ["xf" if i == "x" else i for i in ins], yk if out == "y" else out, a)
                          for o, ins, out, a in steps]
@@ -651,7 +667,8 @@ def emit(em, g, inputs, P=None, args_=None):
             out_entry = made_npu(op.out)
             out_root, out_off = P.views.find(P.resolve(op.out))
             out_root_id = em.ids[npu_entry(out_root)]
-            q_base, att_scale = hd["q"][1], float(op.scale)
+            # (the scale times Q's unit: a table's output holds multiples of its step)
+            q_base, att_scale = hd["q"][1], float(op.scale) * (P.q(hd["q"][0])[0] if P.fp16 else 1.0)
             if not P.fp16:
                 # int8 model: the heads' Q channels converted to fp16 (the
                 # integers q - zp, the scale into the scores'), the heads'
@@ -677,7 +694,8 @@ def emit(em, g, inputs, P=None, args_=None):
 
             def view(nm, c, root_id, off):
                 em.g.shape[nm] = [1, c, th, tw]
-                em.tensor(nm, where="npu", c=c, h=th, w=tw, root=root_id, off=int(off), q=[1.0, 0], fmt="f16")
+                em.tensor(nm, where="npu", c=c, h=th, w=tw, root=root_id, off=int(off),
+                          q=list(em.tensors[root_id]["q"]), fmt="f16")
                 return nm
 
             def npu_t(nm, c, s=1.0):
@@ -800,7 +818,10 @@ def emit(em, g, inputs, P=None, args_=None):
 
             def row(t, nm):  # (the map's pixels as one row: the same memory)
                 em.g.shape[nm] = [1, C, 1, M]
-                em.tensor(nm, where="npu", c=C, h=1, w=M, root=em.ids[t], off=0, q=[1.0, 0], fmt="f16")
+                at = em.tensors[em.ids[t]]  # (itself a slice, after a Split or before a Concat)
+                sliced = at["root"] >= 0
+                em.tensor(nm, where="npu", c=C, h=1, w=M, root=at["root"] if sliced else em.ids[t],
+                          off=at["off"] if sliced else 0, q=[1.0, 0], fmt="f16")
                 return nm
             names = {"x": row(x, f"{op.out}:smx@npu"), "y": row(y, f"{op.out}:smy@npu")}
             for key, c in chans.items():
@@ -846,6 +867,8 @@ def emit(em, g, inputs, P=None, args_=None):
             for t in op.ins:
                 need_npu(t)
             for src, dst in getattr(op, "copies", []):
+                if dst in loc:  # (one concat inside another's buffer: they have the slot in common)
+                    continue
                 em.node("NpuConv", [], [], **npum.copy_attrs(P, src, dst))
                 em.nodes[-1]["in"] = [em.ids[need_npu(src)]]
                 em.nodes[-1]["out"] = [em.ids[made_npu(dst)]]
@@ -912,10 +935,11 @@ def main(argv=None, apart=()):
                          "operators would split it: Lite Any Stereo's InstanceNorm before its correlation)")
     ap.add_argument("--cpu-attention", action="store_true",
                     help="fp16: products of two activations (attention) stay on the CPU")
-    ap.add_argument("--ksplit-linear", type=int, default=0, metavar="K",
-                    help="fp16: a linear layer over more than K input channels runs over slices of K / 2 or fewer, "
-                         "each adding the last (a ViT MLP's 4304 -> 1152 with 2048: five slices, 6.8x faster over "
-                         "1024 tokens; the partial sums are rounded to fp16, so the outputs change slightly)")
+    ap.add_argument("--ksplit-linear", type=int, default=2048, metavar="K",
+                    help="fp16: a linear layer over more than K input channels (default 2048) runs over slices of "
+                         "K / 2 or fewer, each adding the last (a ViT MLP's 4304 -> 1152: five slices, 6.8x faster "
+                         "over 1024 tokens; the partial sums are rounded to fp16, so the outputs change slightly); "
+                         "0: whole")
     ap.add_argument("--float-outputs", action="store_true",
                     help="int8: the convolutions that make the graph's outputs run on the CPU in float32")
     ap.add_argument("--pc-outputs", action="store_true",
@@ -1077,50 +1101,62 @@ def main(argv=None, apart=()):
         def planned(g):
             gl = legal._copy(g)
             ir.lower_forms(gl, unroll=True)
-            vals = ir.stats(g, feeds, var_axes=ln_axes(gl))
+            known = set(g.inputs) | {o for n in g.nodes for o in n.outputs if o}
+            vals = ir.stats(g, feeds, var_axes=ln_axes(gl, known))
             amax = {k: v.amax for k, v in vals.items() if v.dtype.kind == "f" and v.size}
+            for k, v in feeds.items():  # (the sample run reports what nodes make, not the inputs)
+                if np.asarray(v).dtype.kind == "f" and np.size(v):
+                    amax[k] = float(np.abs(v).max())
             big = {k for k, m in amax.items() if m > 32768.0}
             big -= ir.large_negative_scores(g, vals, big)
             g = gl
-            # A tensor unrolled per batch element ("t#b<k>") has t's range.
-            import re
-            for t in list(g.shape):
-                src = re.sub(r"#b\d+(:\d+)?$", "", t)
-                if src != t:
-                    if src in amax:
-                        amax.setdefault(t, amax[src])
-                    if src in big:
-                        big.add(t)
+            inherit_ranges(g, amax, big)
             ln_stats(g, vals, amax)
             del vals
-            return g, npu.plan(g, {}, {}, {}, pixel_input=None, fp16=True, big=big, npu_attention=not args.cpu_attention,
-                               lut_once=args.lut_once, npu_until=args.npu_until,
-                               amax=amax, gate_step_max=args.gate_step_max, ksplit_linear=args.ksplit_linear, apart=apart)
+            P = npu.plan(g, {}, {}, {}, pixel_input=None, fp16=True, big=big, npu_attention=not args.cpu_attention,
+                         lut_once=args.lut_once, npu_until=args.npu_until,
+                         amax=amax, gate_step_max=args.gate_step_max, ksplit_linear=args.ksplit_linear, apart=apart)
+            P.amax = amax
+            return g, P
         # (operators the NPU has no unit for, written with the ones it has)
         g = legal.legalize(g, planned, log=lambda m: print("rnpu: " + m), mode=args.legal)
         g, P = planned(g)
+        room = npu.table_room(P, P.amax)
+        if room and room[0][0] < 6.0:
+            print(f"rnpu: note: the ranges come from the one sample. {sum(r < 6.0 for r, _ in room)} of {len(room)} activation tables end at "
+                  f"less than 6 times its largest value (the first: {room[0][1]}, {room[0][0]:.1f} times); an input that goes further gives "
+                  "NaN. Take a sample with the widest range the model will see.")
     else:
         ir.lower_forms(g)
 
+    if args.precision == "int8":
+        ir.last_axis_constants(g)
     em = lower.Emitter(g)
     in_specs = emit(em, g, inputs, P, args)
     model = {"inputs": in_specs, "outputs": [em.tensor(o) for o in g.outputs], "tensors": em.tensors,
-             "nodes": em.nodes}
+             "nodes": em.nodes, "compiler": version()}
     # The finished file is checked as well. What the plan missed is planned
-    # again, without the concats of that buffer.
+    # again, without the concats of that buffer, before any check gives up.
     from . import npu
-    for what, a, b in npu.clashes(model)[:1]:
+    shared = npu.clashes(model)[:1]
+    for what, a, b in shared:
         root = P.views.find(a.rsplit("@npu", 1)[0])[0]
         more = {op.out for op in P.ops if op.kind == "concat" and P.views.find(op.out)[0] == root} - set(apart)
-        if not more:
-            die(f"{a}: {what}, {b} (a fault of this compiler: please report the model)")
-        return main(argv, set(apart) | more)
+        if more:
+            return main(argv, set(apart) | more)
     faults = npu.refused(model)
     # (such an addition is an operator of its own: MobileViTv2)
     own = {n.outputs[0] for t, what in faults if what == npu.TOO_LARGE for op in P.ops
            if op.out and f"{op.out}@npu" == t for n in op.members if n.op == "Add"} - set(apart)
     if own:
         return main(argv, set(apart) | own)
+    verify.verify(model)
+    if os.environ.get("RNPU_STRICT") == "1" and mpack.unknown(model):
+        ir.die(f"names without a rule for older runtimes, see mpack.py: {', '.join(mpack.unknown(model))}")
+    for m in verify.limits(model):
+        print("rnpu: warning: the runtime will refuse this file: " + m)
+    for what, a, b in shared:
+        die(f"{a}: {what}, {b} (a fault of this compiler: please report the model)")
     for t, what in faults[:1]:
         die(f"{t}: {what}; the runtime would refuse this file (a fault of this compiler: please report the model)")
     with open(args.out, "wb") as f:

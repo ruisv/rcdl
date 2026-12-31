@@ -28,11 +28,12 @@ import io
 import json
 import os
 import threading
-from typing import Iterator, Optional, Sequence
+from typing import Callable, Iterator, Optional, Sequence
 
 import numpy as np
 
 from . import _chatfmt
+from . import reply as _reply
 from ._grammar import gbnf_literal, json_grammar, json_object_grammar
 from ._tokenizer import load_tokenizer
 
@@ -100,6 +101,7 @@ class Model:
                                           speculative, npu_core, npu_attention, overlap, front, front_layers,
                                           address_space_split, sequences, load_head)
         self._front = bool(front)
+        self._npu_core = npu_core
         tok = self.manifest.get("tokenizer", {})
         self._tok = None
         self._tok_file = os.path.join(path, tok.get("file", "tokenizer.json"))
@@ -113,6 +115,7 @@ class Model:
         self.last_logprobs: list = []
         # generate_ids(capture_hidden=...): (token id, hidden [hidden]) for each captured token
         self.last_hidden_captures: list = []
+        self.last_cached = 0  # how many of the last prompt's tokens a saved context held
         self.prefix_cache = prefix_cache
         self.front = front
         self._vision_core = vision_core
@@ -136,8 +139,11 @@ class Model:
             with self._lock:
                 if self._vision is None and "vision" in self.manifest:
                     from .vision import open_vision
-                    core = None if self._vision_core < 0 else self._vision_core
-                    self._vision = open_vision(self.path, self.manifest["vision"], core)
+                    # vision_core is independent of npu_core; when it is left at -1 the
+                    # language model's npu_core also pins the encoder (upstream behaviour).
+                    vcore = (self._vision_core if self._vision_core >= 0
+                             else (self._npu_core if self._npu_core >= 0 else None))
+                    self._vision = open_vision(self.path, self.manifest["vision"], core=vcore)
         return self._vision
 
     # ── tokens ────────────────────────────────────────────────────────────────────────
@@ -307,8 +313,14 @@ class Model:
                      logit_bias: Optional[dict] = None, seed: Optional[int] = None,
                      stop_ids: Optional[Sequence[int]] = None, save_at: int = 0,
                      keep_at: int = 0, grammar: Optional[str] = None, grammar_after: Optional[int] = None,
-                     logprobs: int = -1, capture_hidden: Optional[Sequence[int]] = None) -> Iterator[int]:
+                     logprobs: int = -1, cancelled: Optional[Callable[[], bool]] = None,
+                     capture_hidden: Optional[Sequence[int]] = None) -> Iterator[int]:
         """Yields generated token ids (a stop id ends it and is not yielded).
+
+        cancelled: a quick check such as threading.Event.is_set, on the model thread. True
+        ends generation. On one board it stops prefill at the next block boundary, clearing the
+        active sequence. Completed prefix saves remain usable. With a front board, a feed already
+        in progress runs to completion.
 
         The penalties look at the tokens this call generates (the last penalty_last_n of them;
         -1: all): repetition_penalty divides a positive logit of a token already generated
@@ -342,7 +354,7 @@ class Model:
         capture = set(capture_hidden) if capture_hidden else None
         try:
             yield from self._generate(g.ids, g.sampler, g.stops, g.max_new_tokens, g.save_at, g.keep_at, g.later,
-                                      g.logprobs, g.images, capture)
+                                      g.logprobs, g.images, cancelled, capture)
         except RuntimeError as e:
             if self.front and "front board" in str(e):
                 # The other board went away: what this one holds no longer matches anything
@@ -384,19 +396,39 @@ class Model:
         return images
 
     def _generate(self, ids, sampler, stops, max_new_tokens, save_at, keep_at, later=None,
-                  logprobs=-1, images=None, capture=None) -> Iterator[int]:
-        nxt, kept = self._prefill(ids, sampler, save_at, keep_at, images)
+                  logprobs=-1, images=None, cancelled=None, capture=None) -> Iterator[int]:
+        nxt, kept = self._prefill(ids, sampler, save_at, keep_at, images, cancelled)
+        if nxt is None:
+            return
         try:
-            yield from self._decode(nxt, sampler, stops, max_new_tokens, later, logprobs, capture)
+            yield from self._decode(nxt, sampler, stops, max_new_tokens, later, logprobs, cancelled, capture)
         finally:
             if not kept:
                 self.save_context()
 
-    def _prefill(self, ids, sampler, save_at, keep_at, images=None) -> tuple:
+    def _prefill(self, ids, sampler, save_at, keep_at, images=None, cancelled=None) -> tuple:
         """The prompt into the context (from a saved one where it can), saving it at save_at and
         keep_at on the way: (the token sampled after it, whether the context the next turn wants
-        is saved already). images: its images' pixels by id (_images_of)."""
+        is saved already). None in place of a token means cancelled. images: its images'
+        pixels by id (_images_of)."""
+        def feed(part, pick=None):
+            # Only a complete feed can extend the Python context or become a cache key.
+            try:
+                token = self._feed(part, pick, images, cancelled)
+            except BaseException:
+                if cancelled is not None and not self._front:
+                    self.reset()  # a failed cancellation check also discards native state
+                raise
+            if token is None:
+                self._ctx = []  # the native call has emptied the current sequence
+            else:
+                self._ctx.extend(part)
+            return token
+
+        if cancelled is not None and cancelled():
+            return None, False
         todo = self._resume(ids)
+        self.last_cached = len(ids) - len(todo)
         kept = False
         for at, system in sorted({(save_at, True), (keep_at, False)}, key=lambda x: (x[0], not x[1])):
             cut = at - len(self._ctx)
@@ -406,14 +438,12 @@ class Model:
                 kept = kept or not system  # (resumed from that very save)
             elif 0 < cut < len(todo) and (todo[cut - 1] >= 0 or todo[cut] >= 0):
                 # (a cut between text tokens, or right after an image's rows -- not inside one)
-                self._feed(todo[:cut], images=images)
-                self._ctx.extend(todo[:cut])
+                if feed(todo[:cut]) is None:
+                    return None, False
                 self.save_context(system=system)
                 todo = todo[cut:]
                 kept = kept or not system
-        nxt = self._feed(todo, sampler, images)
-        self._ctx.extend(todo)
-        return nxt, kept
+        return feed(todo, sampler), kept
 
     def _image_data(self, ids: list, i: int, images: Optional[dict]) -> tuple:
         """The image whose negative id starts at ids[i]: its rows (and optional DeepStack features,
@@ -462,11 +492,12 @@ class Model:
         rows, _, shape, j = self._image_data(ids, i, images)
         return rows, shape, j
 
-    def _feed(self, ids: list, sampler=None, images: Optional[dict] = None):
+    def _feed(self, ids: list, sampler=None, images: Optional[dict] = None, cancelled=None):
         """Feeds ids, an image's rows where its negative id stands (its pixels from `images`, else
         from the cache of recent images); with a sampler, returns the token sampled after them.
         Tokens and images go in as one prompt (in blocks across them), each row's numbers what
-        feeding the runs one by one gives."""
+        feeding the runs one by one gives. Returns True without a sampler, None on cancellation."""
+        checks = {"cancelled": cancelled} if cancelled is not None and not self._front else {}
         if any(t < 0 for t in ids) and not self._front:
             v = self.vision
             rows, ds_list, pos3, cur, i = [], [], [], self._m.rope_position, 0
@@ -475,6 +506,9 @@ class Model:
                     pos3.append((cur, cur, cur))
                     cur, i = cur + 1, i + 1
                     continue
+                if cancelled is not None and cancelled():
+                    self.reset()
+                    return None
                 r, ds, shape, i = self._image_data(ids, i, images)
                 p = v.positions(shape, cur)
                 rows.append(r)
@@ -487,20 +521,23 @@ class Model:
             cat_rows = np.ascontiguousarray(np.concatenate(rows), dtype=np.float32)
             pos_arr = np.ascontiguousarray(pos3, dtype=np.int32)
             if ds_list:
-                cat_ds = np.ascontiguousarray(np.concatenate(ds_list, axis=1), dtype=np.float32)
-                self._m.feed_mixed(np.array(ids, np.int32), cat_rows, pos_arr, v.image_token, deepstack=cat_ds)
-            else:
-                self._m.feed_mixed(np.array(ids, np.int32), cat_rows, pos_arr, v.image_token)
-            return self._m.sample(sampler) if sampler is not None else None
+                checks["deepstack"] = np.ascontiguousarray(np.concatenate(ds_list, axis=1), dtype=np.float32)
+            if self._m.feed_mixed(np.array(ids, np.int32), cat_rows, pos_arr, v.image_token, **checks) is None:
+                return None
+            return self._m.sample(sampler) if sampler is not None else True
         i, n = 0, len(ids)
         while i < n:
+            if self._front and cancelled is not None and cancelled():
+                self.reset()
+                return None
             j = i
             if ids[i] >= 0:
                 while j < n and ids[j] >= 0:
                     j += 1
                 if j == n and sampler is not None:
-                    return self._m.feed_sample(ids[i:j], sampler)
-                self._m.feed(ids[i:j])
+                    return self._m.feed_sample(ids[i:j], sampler, **checks)
+                if self._m.feed(ids[i:j], **checks) is None:
+                    return None
             else:
                 v = self.vision
                 rows, ds, shape, j = self._image_data(ids, i, images)
@@ -510,13 +547,16 @@ class Model:
                 else:
                     self._m.feed_embeddings(rows, v.positions(shape, self._m.rope_position), v.image_token)
             i = j
-        return self._m.sample(sampler) if sampler is not None else None
+        return self._m.sample(sampler) if sampler is not None else True
 
     def _decode(self, nxt: int, sampler, stops: set, max_new_tokens: int, later=None,
-                logprobs: int = -1, capture: Optional[set] = None) -> Iterator[int]:
-        spec = self._m.speculative and logprobs < 0 and not capture  # (logprobs/capture read every step)
+                logprobs: int = -1, cancelled=None, capture: Optional[set] = None) -> Iterator[int]:
+        # (logprobs and capture read every step's logits/hidden, so they disable speculative steps)
+        spec = self._m.speculative and logprobs < 0 and not capture
         emitted = 0
         while emitted < max_new_tokens:
+            if cancelled is not None and cancelled():
+                return
             if nxt < 0 or nxt in stops:
                 if nxt >= 0:  # the stop token closes the turn in the context too
                     self._m.feed([nxt])
@@ -527,7 +567,7 @@ class Model:
                 self.last_logprobs.append((nxt, lp, top))
             yield nxt
             emitted += 1
-            if emitted >= max_new_tokens:
+            if emitted >= max_new_tokens or (cancelled is not None and cancelled()):
                 return
             if later is not None and nxt == later[0]:  # (the grammar starts here)
                 sampler, later = later[1](), None
@@ -537,7 +577,7 @@ class Model:
                 self._ctx.append(cur)
                 if len(toks) == 2:
                     self._ctx.append(toks[0])
-                    if toks[0] in stops:
+                    if toks[0] in stops or (cancelled is not None and cancelled()):
                         return
                     yield toks[0]
                     emitted += 1
@@ -713,13 +753,19 @@ class Model:
         thinking block."""
         ids = self.chat_ids(messages, enable_thinking=enable_thinking, tools=tools)
         if kw.get("grammar") and enable_thinking and "grammar_after" not in kw:
-            end = self.tokenizer.token_to_id("</think>")
-            if end is None:
-                raise ValueError("this model has no </think> token: turn thinking off for a grammar")
-            kw["grammar_after"] = end
+            kw["grammar_after"] = _reply.after_thinking(self)
         kw.setdefault("save_at", self.system_length(messages, ids, tools=tools))
         kw.setdefault("keep_at", self.turn_length(messages, ids, enable_thinking=enable_thinking, tools=tools))
         return self._text(self.generate_ids(ids, **kw))
+
+    def reply(self, messages: list, *, enable_thinking: bool = False, tools: Optional[list] = None,
+              stop: Sequence[str] = (), max_new_tokens: Optional[int] = None, **kw) -> "_reply.Reply":
+        """The reply as it is generated, its thinking apart from its text: iterate for ("reasoning" |
+        "content", text); then its message, tool calls, finish_reason and token counts (rcdl.llm.reply).
+        stop: end it before any of these texts. Without max_new_tokens: up to 512, or what the
+        context has left. A prompt that does not fit raises rcdl.llm.reply.TooLong. kw: generate_ids'."""
+        return _reply.ModelReply(self, messages, enable_thinking=enable_thinking, tools=tools, stop=stop,
+                                 max_new_tokens=max_new_tokens, **kw)
 
     def chat(self, messages: list, *, enable_thinking: bool = False, tools: Optional[list] = None, **kw) -> str:
         """The reply's content (a thinking block, when enabled, is left out: chat_message has it,
@@ -762,7 +808,8 @@ def load(path: str, **kw) -> Model:
     """A converted model directory -> Model. Keywords: max_context (8192), prefill_chunk (64),
     threads (4), pin_threads (True), all_logits (False), speculative (True: decode with the model's
     multi-token-prediction layer when it has one; the same tokens, faster), prefix_cache (4: the
-    contexts kept to continue from), npu_core (-1: all the NPU cores; 0, 1 or 2: that one only,
+    contexts kept to continue from, each in memory; the server keeps 8, as it serves several
+    conversations), npu_core (-1: all the NPU cores; 0, 1 or 2: that one only,
     leaving the others to vision models running at the same time), npu_attention (True: a prompt
     block over a long context computes its attention's matrix products on the NPU, several times
     faster for long prompts, for a copy of the key / value cache in NPU memory), overlap (True: a

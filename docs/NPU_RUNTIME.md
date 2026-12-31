@@ -97,7 +97,7 @@ the rest of RCDL.
 
 | | |
 |---|---|
-| SoC | RK3588 and RK3588S (three cores: 0, 1, 2) and RK3576 (two cores: 0, 1), verified. The RK3576's convolution and DPU registers differ from the RK3588's, so it has task emitters of its own (`rk3576…` in `src/npu/conv.cc` and `src/npu/eltwise.cc`); the chip is read from the device tree. RK356x is not supported: `Device::open` refuses it and names the chip. |
+| SoC | RK3588 and RK3588S (three cores: 0, 1, 2) and RK3576 (two cores: 0, 1), verified. The RK3576's convolution and DPU registers differ from the RK3588's, so it has task emitters of its own (`rk3576…` in `src/npu/conv.cc` and `src/npu/eltwise.cc`); the chip is read from the device tree. The RK3588S2, J and M and the RK3576S, J and M count as the RK3588 and the RK3576. The RK3582 and the RK3583 count as RK3588s; where the vendor driver leaves the third core out (RK3583), RCDL uses two cores. None of these variants has been tested. RK356x and every other Rockchip chip are not supported: `Device::open` refuses them and names the chip. Where the device tree cannot be read (some containers), the chip is taken for an RK3588. |
 | Kernel | A Rockchip BSP 6.1 kernel with the rknpu DRM driver. Verified with rknpu 0.9.8 on 6.1.118 and 6.1.141 kernels, and with rknpu-rcdl. Mainline kernels (the `rocket` driver) are not supported. |
 | Driver interface | The structures in `src/npu/rknpu_abi.h` are rknpu 0.9.x's, and their sizes are checked at compile time. The runtime reads the driver's version (`Device::driverVersion()`) but does not refuse other versions. |
 | Device node | A DRM node of the rknpu driver, opened read-write. Without an explicit path the runtime tries `/dev/dri/renderD128` to `renderD191`, then `/dev/dri/card0` to `card15`. |
@@ -551,6 +551,12 @@ A `Model` is built for **one core** (`core` 0, 1 or 2) or for **all three**
     - by column bands, band b on core b mod 3, when a row needs column bands
       but there are too few kernels for that (or the convolution is
       depthwise).
+  - On the RK3588, a 1x1 convolution over one row of M pixels (a linear layer
+    over M tokens) is first read as h rows of w pixels, M = h x w, where
+    fewer tasks then fetch the weights: the memory is the same, a long row
+    no longer needs column bands, and the outputs of all published models
+    we tested are identical.
+    Off with `RCDL_NPU_FOLD_ROWS=0`.
   - A transposed convolution is split by input rows. A convolution with
     factors per output row or column runs on core 0.
   - A max pool and an upsample are split by channel groups; `Add` and
@@ -564,6 +570,7 @@ A `Model` is built for **one core** (`core` 0, 1 or 2) or for **all three**
 | `Core012`, `All` | All three (`kAllCores`) |
 | `Auto` (default) | The core with the fewest engines of this process (the lowest of equals), chosen when the engine is made |
 | `Core01` | Core 0 or 1, the one with fewer engines |
+| Any other mask, such as cores 0 and 2 | Refused |
 
 `Engine::assignedCore()` (Python: `assigned_core`) says which: 0, 1, 2, or 3
 for all three. Several engines with `Auto` spread over the cores: three
@@ -630,7 +637,7 @@ in the same Python module.
 The runtime reads formats 3 and 4. Format 4 is format 3 plus references to
 repeated blobs. Format 2 is the older layout read only by `Network`. Any
 other number fails with
-`.rnpu format N (this runtime reads formats 3 and 4)`.
+`.rnpu format N, ... (this version reads formats 3 and 4)`.
 
 ### Tagged values
 
@@ -686,6 +693,7 @@ stores each large blob once:
 | `nodes` | list of maps | Every operator, in execution order |
 | `inputs` | list of maps | The model's inputs, in order |
 | `outputs` | list of ints | The output tensors' ids, in order |
+| `chips` | list of strings, optional | The chips the file was compiled for (`rk3588`, `rk3576`); the runtime refuses the file on another. The compiler does not write it: without a list, both |
 
 ### Tensors
 
@@ -1158,6 +1166,7 @@ including `0`; the others say which values count.
 | `RCDL_NPU_LEAKY_LUT` | off | Set: int8 LeakyReLU through the lookup table instead of the BN stage's exact PReLU | First convolution built | Comparison, debugging |
 | `RCDL_NPU_UCLAMP` | 0 (off) | N in 0..1024: the scheduler's minimum utilisation (uclamp_min) for the thread that runs the model, during each run, and for the worker threads from their start. Silently not applied where the kernel or the permissions do not allow it. | Once per process | Tuning; off because it measured no better |
 | `RCDL_NPU_SPIN` | on | `0`: idle worker threads sleep during a run instead of spinning. That uses less CPU and runs slower under `schedutil`. | Once per process | Tuning |
+| `RCDL_NPU_FOLD_ROWS` | on | RK3588 only. `0`: a linear layer over M tokens always runs as one row of M pixels. By default a layer spread over the cores is read as h rows of w pixels where fewer tasks then fetch the weights. `all`: also in a model that runs on one core, where some models get slightly slower. The outputs of all published models we tested are identical in all three. | First convolution built | Comparison, tuning |
 | `RCDL_NPU_BIG_CORES` | on | `0`: no pinning of the run's thread and the worker threads to the fast cores | Once per process | Tuning |
 | `RCDL_NPU_KEEP_AWAKE` | off | Any non-empty value other than `0`: a thread of idle priority, pinned to the CPU that has served the most NPU interrupts (from the `.npu` lines of `/proc/interrupts`), spins while a model runs and for 2 ms after, so that the next interrupt finds that CPU awake | Once per process | Tuning; see below |
 
@@ -1304,7 +1313,7 @@ python3 -c "import numpy as np; r = np.load('model.npz'); np.save('in0.npy', r['
 | `no rknpu DRM node found under /dev/dri (is the rknpu kernel module loaded?)` | No node of the rknpu driver could be opened: the driver is not loaded, the kernel is mainline (`rocket`), or the user may not open the node (the scan skips nodes it cannot open). See [Requirements](#requirements). |
 | `open /dev/dri/renderDN: Permission denied` | An explicit path that the user may not open |
 | `/dev/dri/cardN is not an rknpu DRM node` | An explicit path that belongs to another driver |
-| `X is not an .rnpu file`, `.rnpu format N (this runtime reads formats 3 and 4)` | Not a file this runtime reads. Format 2 comes from `scripts/npu_compile.py` and is read by `Network`; recompile with `scripts/rnpu`. |
+| `X is not an .rnpu file`, `.rnpu format N, ... (this version reads formats 3 and 4)` | Not a file this runtime reads. Format 2 comes from `scripts/npu_compile.py` and is read by `Network`; recompile with `scripts/rnpu`. |
 | `truncated model file`, `corrupt model file (...)`, `missing field 'NAME'` | A damaged file, or a file and a runtime from different versions |
 | `RCDL npu cpu: operator X is not supported` | A CPU node this runtime has no kernel for |
 | `NpuConv -> T: ... does not fit the convolution buffer`, `value V does not fit register field F` | A layer the hardware cannot take as compiled, found at load time |

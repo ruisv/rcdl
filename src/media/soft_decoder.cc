@@ -86,6 +86,7 @@ std::string softDecoderName(VideoCodec codec) {
 struct SoftDecoder::Impl {
   VideoDecConfig cfg;
 
+  std::atomic<unsigned> resets{0};  // all that began
   std::mutex dec_mu_;  // the three below, taken before mu_
   AVCodecContext* ctx = nullptr;
   AVPacket* packet = nullptr;
@@ -284,6 +285,7 @@ SoftDecoder::~SoftDecoder() = default;
 
 bool SoftDecoder::feed(const std::uint8_t* data, std::size_t size, std::uint64_t pts_us, int timeout_ms) {
   Impl& s = *impl_;
+  const unsigned resets = s.resets.load();
   const auto deadline = Clock::now() + std::chrono::milliseconds(timeout_ms);
   for (;;) {  // (nothing tells when the caller lets go of a frame, hence the short sleeps)
     {
@@ -299,6 +301,7 @@ bool SoftDecoder::feed(const std::uint8_t* data, std::size_t size, std::uint64_t
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
   }
   std::lock_guard<std::mutex> dec(s.dec_mu_);
+  if (s.resets.load() != resets) return false;  // of the stream before that reset(): not taken
   if (!s.key_fed && !s.key_search.found(s.cfg.codec, data, size)) return true;
   s.key_fed = true;
   const int ret = av_new_packet(s.packet, int(size));
@@ -356,6 +359,7 @@ void SoftDecoder::endOfStream() {
 
 void SoftDecoder::reset() {
   Impl& s = *impl_;
+  ++s.resets;
   std::lock_guard<std::mutex> dec(s.dec_mu_);
   avcodec_flush_buffers(s.ctx);
   s.key_fed = false;

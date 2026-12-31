@@ -2,6 +2,7 @@
 #include "rknn_session.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <cstring>
 #include <fstream>
 #include <iterator>
@@ -108,8 +109,11 @@ int openCore(NpuCore c) {
     case NpuCore::Core01: return npu::kAllCores;  // (both of an RK3576's cores; see initOpen)
     case NpuCore::Core012:
     case NpuCore::All: return npu::kAllCores;
-    default: return 0;
+    case NpuCore::Auto:
+    case NpuCore::Core0: return 0;
   }
+  throw Error(-1, "RCDL: NpuCore mask " + std::to_string(int(c)) +
+                      " cannot run an .rnpu model: one core, Core012 or All (Core01: one of the two)");
 }
 
 /// How many open engines of this process hold each core. An engine whose
@@ -247,6 +251,8 @@ Engine::Engine(const std::string& path, const Options& opts) : path_(resolveMode
   core_ = opts.core;
   float_inputs_ = opts.float_inputs;
   if (endsWith(path_, ".rnpu")) {
+    // Before the device: on a machine without one, a wrong path is still a wrong path.
+    if (::access(path_.c_str(), R_OK) != 0) throw Error(-1, "RCDL: cannot open model " + path_ + ": " + std::strerror(errno));
     initOpen(path_);
     return;
   }
@@ -289,7 +295,7 @@ std::uint64_t Engine::handle() const noexcept { return rk_ ? rk_->handle() : 0; 
 
 bool Engine::rknnSupported() noexcept { return detail::rknnBuilt(); }
 
-int npuCoreCount() noexcept { return detail::npuCores(detail::soc()); }
+int npuCoreCount() noexcept { return detail::boardNpuCores(); }
 
 void detail::requireCores(NpuCore core) {
   if (core == NpuCore::Auto || core == NpuCore::All) return;
@@ -419,9 +425,6 @@ int Engine::inputFd(int i) const {
 bool Engine::swapInput(int i) {
   checkInput(i);
   if (!open_) {
-    // Not on this chip: librknnrt's outputs lost cache lines there, with and without this (cured in
-    // RknnSession), and changing buffers between its runs has not been measured again since.
-    if (detail::soc() == detail::Soc::Rk3576) return false;
     return rk_->swapInput(i, inputs_[size_t(i)]);
   }
   if (!open_->u8_stage[size_t(i)].empty() || !open_->model->swapInput(i)) return false;

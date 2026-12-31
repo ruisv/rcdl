@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.18)
-project(rcdl LANGUAGES CXX VERSION 0.14.0)
+project(rcdl LANGUAGES CXX VERSION 0.15.0)
 
 # --- Guard: this project only builds on an aarch64 Rockchip board -------------
 # The RKNPU2 runtime, RGA and MPP are aarch64 userspace libraries that talk to
@@ -41,6 +41,7 @@ add_library(rcdl_npu STATIC
   src/npu/eltwise.cc
   src/npu/network.cc
   src/npu/cpu_ops.cc
+  src/npu/cpu_check.cc
   src/npu/cpu_index.cc
   src/npu/model.cc)
 add_library(rcdl::npu ALIAS rcdl_npu)
@@ -206,6 +207,7 @@ add_library(rcdl SHARED
   src/preproc/rga.cc
   src/preproc/letterbox_cpu.cc
   src/preproc/letterbox.cc
+  src/preproc/draw.cc
   src/tasks/detection.cc
   src/tasks/classification.cc
   src/tasks/embedding.cc
@@ -250,6 +252,9 @@ add_library(rcdl SHARED
   src/media/media_io.cc
   src/tracks/byte_tracker.cc
   src/tracks/reid.cc
+  src/tracks/track_history.cc
+  src/tracks/counting.cc
+  src/tracks/overlay.cc
   src/backend/engine_pool.cc
   src/pipeline/detection_pipeline.cc
   src/pipeline/async_detection_pipeline.cc

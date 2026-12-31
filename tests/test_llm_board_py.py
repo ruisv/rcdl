@@ -354,3 +354,41 @@ def test_a_tool_call_comes_back_parsed_and_its_result_is_answered(llm):
     final = llm.chat_message(msgs, tools=WEATHER, max_new_tokens=64)
     assert "tool_calls" not in final and "23" in final["content"]
 
+
+def test_cancel_long_prompt_and_retry(llm, monkeypatch):
+    """The native callback, Python prefix cache and next generation with a real model."""
+    import collections
+    llm.reset()
+    monkeypatch.setattr(llm, "_saved", collections.OrderedDict())
+    monkeypatch.setattr(llm, "_system", set())
+    ids = [7, 9, 13, 11] * 65
+    opts = dict(max_new_tokens=12, stop_ids=[])
+    polls = []
+
+    def stop():
+        polls.append(1)
+        return len(polls) == 3  # before prefill, after 64 tokens, after 128
+
+    m = llm.native
+    assert m.feed(ids, cancelled=stop) is None
+    assert len(polls) == 3 and m.position == m.rope_position == 0
+    want = m.feed(ids)
+    m.reset()
+    assert m.feed(ids, cancelled=lambda: False).tobytes() == want.tobytes()
+    llm.reset()
+    monkeypatch.setattr(llm, "prefix_cache", 0)
+    tokens = list(llm.generate_ids(ids, **opts))
+    assert len(tokens) == opts["max_new_tokens"]
+    llm.reset()
+    llm.prefix_cache = 4
+
+    def after_prefix():
+        return bool(llm._saved) and stop()
+
+    polls.clear()
+    assert list(llm.generate_ids(ids, cancelled=after_prefix, save_at=7, **opts)) == []
+    assert llm.position == 0 and llm._ctx == []
+    assert list(llm._saved) == [tuple(ids[:7])]
+    assert list(llm.generate_ids(ids, **opts)) == tokens
+    assert llm.last_cached == 7
+    llm.reset()

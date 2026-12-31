@@ -76,9 +76,7 @@ def test_every_yolo_generation_reads_the_same_scene(rcdl_mod, bus, model_name):
     because "it found five objects" would also pass if the decoder had guessed
     the shape and been lucky.
     """
-    path = bm.find_model(model_name)
-    if path is None:
-        pytest.skip(f"{model_name} is not staged")
+    path = bm.require_model(model_name)
     pipe = rcdl_mod.Engine(path).detector(model_input="rgb888")
     dets = rcdl_mod.detect(pipe, bus, "bgr888")
     names = sorted(rcdl_mod.coco_class_name(d.class_id) for d in dets)

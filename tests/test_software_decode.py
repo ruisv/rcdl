@@ -30,7 +30,7 @@ def in_software(codec, w, h, pix_fmt="yuv420p"):
     """Is this one the chip's VPU cannot decode?"""
     if codec == "vp8":
         return b"rk3576" in CHIP or w > 1920 or ((w + 15) // 16) * ((h + 15) // 16) > 8160
-    return pix_fmt.startswith("gray") or (b"rk3576" not in CHIP and min(w, h) < (65 if codec == "av1" else 64))
+    return pix_fmt.startswith("gray") or (b"rk3576" not in CHIP and (min(w, h) < (65 if codec == "av1" else 64) or h < 65))
 
 
 @pytest.fixture(autouse=True)
@@ -142,7 +142,7 @@ def test_pictures_order_and_times(codec, w, h, pix_fmt, capfd):
     assert equal(got, want) and times[0] == 4000000
 
 
-@pytest.mark.parametrize("codec, w, h", [("av1", 66, 66), ("av1", 64, 64), ("av1", 256, 64), ("vp9", 64, 64)])
+@pytest.mark.parametrize("codec, w, h", [("av1", 66, 66), ("av1", 64, 64), ("av1", 256, 64), ("vp9", 64, 64), ("vp9", 64, 66)])
 def test_the_smallest_the_vpu_can_do(codec, w, h):
     packets, want = make(codec, w, h)
     dec = rcdl.VideoDecoder(codec=codec)
@@ -385,13 +385,10 @@ def test_the_hardware_takes_the_frames():
     assert len(back) == n and max(np.abs(b - w[0]).mean() for b, w in zip(back, want)) < 6
 
 
-@pytest.mark.parametrize("model", ["yolo11n_rk3588.rnpu", "yolo11n_rk3588.rknn", "yolo11n_rk3576.rknn"])
+@pytest.mark.parametrize("model", ["yolo11n_rk3588.rnpu", "yolo11n_rk3588.rknn"])
 def test_the_npu_takes_the_frames(model):
     """VP8 larger than either chip's VPU takes, of a photo with a bus and four people."""
     import board_models as bm
-    chip = "rk3576" if b"rk3576" in CHIP else "rk3588"
-    if model.endswith(".rknn") and chip not in model:
-        pytest.skip("a model for the other chip")
     path = bm.require_model(model)
     w, h, lib = 1984, 1088, ENCODER["vp8"][0]
     ivf = run("-loop", "1", "-i", bm.require_image("bus.jpg"), "-frames:v", "6", "-vf",

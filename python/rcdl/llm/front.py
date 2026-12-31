@@ -18,6 +18,7 @@ import argparse
 import json
 import os
 import signal
+import sys
 
 
 def main(argv=None):
@@ -34,6 +35,9 @@ def main(argv=None):
     import rcdl_py
     m = rcdl_py.LlmModel.load(a.model_dir, max_context=a.max_context, front_layers=layers)
     print(f"layers 0..{layers - 1} of {total} for the board that connects to {a.host}:{a.port}", flush=True)
+    if not (a.host in ("localhost", "::1") or a.host.startswith("127.")):
+        print(f"front: every machine that can reach {a.host}:{a.port} can use this model; the connection has no "
+              "password and is not encrypted. --host picks the address of one network.", file=sys.stderr, flush=True)
     try:  # serve_front does not come back to Python, which would never see a Ctrl-C: let it end the process
         signal.signal(signal.SIGINT, signal.SIG_DFL)
     except ValueError:  # (not the main thread)

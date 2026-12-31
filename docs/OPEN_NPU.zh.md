@@ -142,6 +142,11 @@ for (rknn_tensor_mem* out : outputs) {
   - int8：逐通道量化的权重，逐张量量化的 uint8 激活；
   - fp16：NPU 的浮点路径；
   - float32：在 CPU 上，用于 NPU 不运行的部分。
+- **跨核比较 fp16 结果。** RK3588 和 RK3588S 的不同 NPU 核心处理相同输入时，输出可能有细微差异。
+  以 SigLIP B/16 为例，把输入全部设为 0.25 时，核 0 和核 1 的图像向量完全一致，
+  核 2 与它们的单个元素最大绝对差小于 0.000117。在 RK3588 上用公交车和鸟两张示例图片测试，
+  三个核心的输出逐字节一致。需要逐字节回归时，请让两次测试使用相同的核
+  （例如在 Python 中指定 `rcdl.NpuCore.CORE_0`），并为各个核分别保存参考结果。
 - **速度：** 主要在 NPU 上运行的 CNN 比 librknnrt 快。单核上 ResNet-18 用时 2.94 ms，
   librknnrt 为 3.90 ms。YOLOv8n 单核 11.0 ms、三核 4.25 ms，librknnrt 为 16.1-16.7 ms。
   以上测量条件为：NPU 1 GHz，DDR 2112 MHz，CPU 调频策略 `performance`。
@@ -390,7 +395,7 @@ PYTHONPATH=scripts python3 -m rnpu.check model.rnpu model.npz --repeat 5
 | 变量 | 作用 |
 |---|---|
 | `RCDL_NPU_ONE_BY_ONE=1` | 每个 NPU 算子单独一次提交。这样一旦卡死，就能知道是哪个算子。 |
-| `RCDL_NPU_DUMP=dir` | 把运行中的每个张量写成 float32 `.npy`，NPU 张量先反量化。与 `RCDL_NPU_NO_REUSE=1` 一起用，这样在转储之前没有张量的内存会被复用。 |
+| `RCDL_NPU_DUMP=dir` | 把运行中的每个张量写成 float32 `.npy`，NPU 张量先反量化。与 `RCDL_NPU_NO_REUSE=1` 一起用，这样在转储之前没有张量的内存会被复用。手动调用 `dumpTensors()` 时，请在写入下一次输入前完成转储。运行时可能用当前输入重建已融合的转置结果。 |
 | `RCDL_NPU_NO_REUSE=1` | 每个张量都有自己独立的内存。 |
 | `RCDL_NPU_POISON=1` | 每次运行前用 NaN 填满 CPU arena。它会指出第一个读取了从未写入过的内存的算子，或第一个从不含 NaN 的输入算出 NaN 的算子。设为 `=warn` 时只报告并继续运行。 |
 | `RCDL_NPU_LEAKY_LUT=1` | int8 LeakyReLU 改走查找表而不是 BN 阶段，用于对比。 |

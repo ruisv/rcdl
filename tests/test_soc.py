@@ -54,7 +54,12 @@ def test_the_launch_files_count_the_same_cores(tmp_path, compatible, npu, cores)
         (tmp_path / "devices" / "10000000.npu" / "uevent").write_bytes(b"OF_COMPATIBLE_0=rockchip,rk3568-other\n")
         (tmp_path / "devices" / "27700000.npu" / "uevent").write_bytes(
             b"DRIVER=RKNPU\nOF_NAME=npu\nOF_COMPATIBLE_0=" + npu + b"\nOF_COMPATIBLE_N=1\n")
-    assert space["npu_cores"](str(path), str(tmp_path / "devices")) == cores
+    assert space["npu_cores"](str(path), str(tmp_path / "devices"), str(tmp_path / "none")) == cores
+    # an RK3583: an RK3588 whose NPU node names a cell "cores" has two
+    cells = tmp_path / "cells"
+    cells.write_bytes(b"specification_serial_number\0cores\0")
+    known = b"rk3588" in (compatible or b"") + (npu or b"")
+    assert space["npu_cores"](str(path), str(tmp_path / "devices"), str(cells)) == (2 if known else cores)
 
 
 def _chip():
@@ -74,11 +79,14 @@ def test_core_count_is_the_chips(rcdl_mod):
 
 
 def test_a_pool_of_three_loads_on_every_chip(rcdl_mod):
-    """The pipelines' default, three contexts pinned to a core each: on a chip with fewer cores
-    they share them."""
+    """The pipelines' default is three contexts, but one a core for an .rnpu on a chip with several,
+    and an explicit pool of three loads on every chip, sharing cores when the chip has fewer."""
     model = bm.require_model("yolov8n_rk3588.rknn")
     pipe = rcdl_mod.Engine(model).video_detector("h264")
-    assert pipe.workers == 3
+    cores = rcdl_mod.npu_core_count()
+    assert pipe.workers == (cores if cores > 1 and model.endswith(".rnpu") else 3)
+    pipe3 = rcdl_mod.Engine(model).video_detector("h264", workers=3)
+    assert pipe3.workers == 3
 
 
 def test_a_core_the_chip_lacks_is_named(rcdl_mod, model_path):

@@ -102,7 +102,7 @@ def test_infer_async_is_a_whole_run(rcdl_mod, model_path, ext):
     that goes away in between leaves the NPU working. (rknn_wait() is not supported by librknnrt: wait()
     raised for every .rknn, with the job still on the NPU.)"""
     if not model_path.endswith("." + ext):
-        model_path = bm.require_model(f"yolov8n_{'rk3576' if rcdl_mod.npu_core_count() == 2 else 'rk3588'}.{ext}")
+        model_path = bm.require_model(f"yolov8n_rk3588.{ext}", rknn_only=True)
     first = rcdl_mod.Engine(model_path)
     rng = np.random.default_rng(3)
 

@@ -17,6 +17,8 @@ import wave
 import numpy as np
 import pytest
 
+import board_models as bm
+
 rcdl = pytest.importorskip("rcdl")
 
 _REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -24,7 +26,7 @@ _MODELS = os.environ.get("RCDL_MODELS", os.path.join(_REPO, "models"))
 _AUDIO = os.environ.get("RCDL_AUDIO", os.path.join(_REPO, "data", "audio"))
 _MODEL = os.path.join(_MODELS, "campplus_zh_en_300_fp16.rnpu")
 _REF = os.path.join(_REPO, "data", "speaker", "campplus_zh_en_ref.npz")
-_TTS = {k: os.path.join(_MODELS, v) for k, v in {
+_TTS = {k: bm.model_path(v) for k, v in {
     "encoder": "matcha_zh_en_enc_l128_fp16_rk3588.rknn", "decoder": "matcha_zh_en_dec_t512_fp16_rk3588.rknn",
     "embedding": "matcha_zh_en_embedding.npy", "vocoder": "vocos_16k_t256_fp16_rk3588.rknn",
     "tokens": "matcha_zh_en_tokens.txt", "lexicon": "matcha_zh_en_lexicon.txt"}.items()}
@@ -74,7 +76,7 @@ def test_short_and_long_recordings(spk):
     assert np.all(spk.embed(np.zeros(0, np.float32)) == 0)
 
 
-@pytest.mark.skipif(not all(os.path.exists(p) for p in _TTS.values()), reason="TTS models missing")
+@pytest.mark.skipif(not all(os.path.exists(p) for p in _TTS.values()), reason=bm.missing(*_TTS.values()))
 def test_one_synthetic_voice_against_people(spk):
     tts = rcdl.TextToSpeech.from_files(_TTS["encoder"], _TTS["decoder"], _TTS["embedding"], _TTS["vocoder"],
                                        _TTS["tokens"], _TTS["lexicon"])

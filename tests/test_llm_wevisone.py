@@ -393,7 +393,7 @@ def test_capture_hidden_takes_the_last_layer_output_before_the_final_norm():
     m._m = Inner()
     m._ctx = []
     m.last_hidden_captures = []
-    out = list(Model._decode(m, 5, None, set(), 2, None, -1, {5}))
+    out = list(Model._decode(m, 5, None, set(), 2, None, -1, capture={5}))
     assert out == [5, 9]
     assert m._m.calls == [True, False] and not m._m.on
     assert len(m.last_hidden_captures) == 1

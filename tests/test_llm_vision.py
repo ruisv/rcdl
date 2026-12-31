@@ -287,10 +287,11 @@ def _make_stub_model(llm, tmp_path, sequences=2, steps=1, step_s=0.0):
         def reset(self):
             self.rope_position = 0
 
-        def feed(self, ids):
+        def feed(self, ids, cancelled=None):
             self.rope_position += len(ids)
+            return np.zeros(4, np.float32)
 
-        def feed_sample(self, ids, sampler):
+        def feed_sample(self, ids, sampler, cancelled=None):
             self.rope_position += len(ids)
             return sampler.pick(None)
 
@@ -301,11 +302,12 @@ def _make_stub_model(llm, tmp_path, sequences=2, steps=1, step_s=0.0):
             self.fed_images += 1
             self.rope_position += int(rows.shape[0])
 
-        def feed_mixed(self, ids, rows, pos3, image_token):
+        def feed_mixed(self, ids, rows, pos3, image_token, cancelled=None):
             ids = [int(t) for t in ids]
             assert sum(t < 0 for t in ids) == rows.shape[0] and len(pos3) == len(ids)
             self.fed_images += sum(t < 0 and (i == 0 or ids[i - 1] != t) for i, t in enumerate(ids))
             self.rope_position = int(np.max(pos3)) + 1
+            return np.zeros(4, np.float32)
 
         def save(self):
             return object()
@@ -533,7 +535,7 @@ def test_an_error_after_a_stream_started_ends_the_stream(tmp_path, monkeypatch):
     llm, batch, serve = _import_llm_with_stub(monkeypatch)
     m = _make_stub_model(llm, tmp_path, sequences=2)
 
-    def fails(ids, sampler=None, images=None):
+    def fails(ids, sampler=None, images=None, cancelled=None):
         raise ValueError("negative ids stand for images given in chat messages")
 
     m._feed = fails

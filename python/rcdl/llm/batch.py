@@ -29,7 +29,8 @@ class Job:
     """One generation in a Batcher: its tokens as they come (tokens()), and its logprob entries
     when asked for (logprobs: (id, logprob, [(id, logprob), ...]) per token, as Model.last_logprobs)."""
 
-    def __init__(self, gen):
+    def __init__(self, gen, cancelled=None):
+        self._cancelled = cancelled
         self.gen = gen
         self.logprobs: list = []
         self._q: "queue.Queue" = queue.Queue()
@@ -53,9 +54,12 @@ class Job:
             else:
                 raise value
 
+    def _stopped(self):
+        return self._closed or (self._cancelled is not None and self._cancelled())
+
     def close(self) -> None:
         """No more tokens wanted (a stop string came, or the client went): the generation ends at
-        its next step. Calling it after the end does nothing."""
+        its next prompt block or decoding step. Calling it after the end does nothing."""
         self._closed = True
 
 
@@ -73,12 +77,12 @@ class Batcher:
         self._thread = threading.Thread(target=self._loop, name="rcdl-llm-batcher", daemon=True)
         self._thread.start()
 
-    def submit(self, prompt_ids: Sequence[int], **kw) -> Job:
+    def submit(self, prompt_ids: Sequence[int], *, cancelled=None, **kw) -> Job:
         """A generation (Model.generate_ids' keyword arguments); its errors in the settings raise
         here, the rest from Job.tokens()."""
         if self._closing:
             raise RuntimeError("Batcher: closed")
-        job = Job(self.m._prepare(prompt_ids, **kw))
+        job = Job(self.m._prepare(prompt_ids, **kw), cancelled)
         self._pending.put(job)
         return job
 
@@ -134,7 +138,12 @@ class Batcher:
         job.seq = seq
         try:
             self.m.use(seq)
-            job.cur, job.kept = self.m._prefill(ids, job.sampler, job.gen.save_at, job.gen.keep_at, job.gen.images)
+            job.cur, job.kept = self.m._prefill(ids, job.sampler, job.gen.save_at, job.gen.keep_at,
+                                                job.gen.images, job._stopped)
+            if job.cur is None:
+                self._free.append(seq)
+                job._q.put(("end", None))
+                return
             if job.gen.logprobs >= 0 and job.cur >= 0:
                 job.cur_lp = (job.cur, *self.m._m.logprobs(job.cur, job.gen.logprobs))
         except Exception as e:
@@ -146,7 +155,12 @@ class Batcher:
     def _give(self, job: Job) -> bool:
         """Gives out job.cur, or ends the job; True when it needs the next token."""
         g, nxt = job.gen, job.cur
-        if job._closed:
+        try:
+            stopped = job._stopped()
+        except Exception as e:  # a request's callback must not stop other sequences
+            self._end(job, error=e)
+            return False
+        if stopped:
             self._end(job)
             return False
         if nxt < 0 or nxt in g.stops:

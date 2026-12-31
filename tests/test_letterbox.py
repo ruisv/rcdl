@@ -301,7 +301,7 @@ def test_the_cpu_and_rga_see_what_the_other_wrote(rga, request):
     assert p.returncode == 0, p.stdout + p.stderr
 
 
-@pytest.mark.parametrize("name", ["silero_vad_16k_fp16_{chip}.rknn", "yolov8n_{chip}.rknn", "yolov8n_{chip}.rnpu"])
+@pytest.mark.parametrize("name", ["silero_vad_16k_fp16_rk3588.rknn", "yolov8n_rk3588.rknn", "yolov8n_rk3588.rnpu"])
 def test_a_model_reads_what_rga_wrote_last(rga, name):
     """RGA writes a model's input that the CPU has filled, right away and after a run whose input the
     CPU has read back: the result is that of RGA's content. Without the synchronisation before a run,
@@ -309,7 +309,7 @@ def test_a_model_reads_what_rga_wrote_last(rga, name):
     exe = pathlib.Path(__file__).resolve().parent.parent / "build" / "rga_cpu_cache"
     if not exe.exists():
         pytest.skip("build/rga_cpu_cache is not built")
-    model = bm.require_model(name.format(chip="rk3576" if rga.npu_core_count() == 2 else "rk3588"))
+    model = bm.require_model(name, rknn_only=True)
     # (RCDL_OPEN_NPU=0: with it set, the .rnpu beside an .rknn would be loaded instead)
     p = subprocess.run([str(exe), "input", "100", str(model)], capture_output=True, text=True, timeout=300,
                        env=dict(os.environ, RCDL_OPEN_NPU="0"))
@@ -342,7 +342,7 @@ def test_what_rga_writes_after_a_failed_run(rga, tmp_path):
     cc = shutil.which("cc") or shutil.which("gcc")
     if not exe.exists() or cc is None:
         pytest.skip("needs build/rga_cpu_cache and a C compiler")
-    model = bm.require_model(f"yolov8n_{'rk3576' if rga.npu_core_count() == 2 else 'rk3588'}.rknn")
+    model = bm.require_model("yolov8n_rk3588.rknn", rknn_only=True)
     behind = os.environ.get("RCDL_RKNNRT") or "librknnrt.so"
     (tmp_path / "f.c").write_text(_FAILING_RUN)
     shim = tmp_path / "librknnrt_fails.so"
@@ -364,10 +364,9 @@ def test_an_rga_that_fails_is_reported_or_replaced(rga):
     exe = pathlib.Path(__file__).resolve().parent.parent / "build" / "rga_failure"
     if not exe.exists():
         pytest.skip("build/rga_failure is not built")
-    chip = "rk3576" if rga.npu_core_count() == 2 else "rk3588"
     ran = 0
     for ext in ("rknn", "rnpu"):
-        cls, enc, dec = (bm.find_model(f"{n}_{chip}.{ext}") for n in (
+        cls, enc, dec = (bm.find_model(f"{n}_rk3588.{ext}", rknn_only=True) for n in (
             "resnet18", "edge_sam_3x_encoder_fp16", "edge_sam_3x_decoder_fp16"))
         if ext == "rnpu" and cls is None:
             continue

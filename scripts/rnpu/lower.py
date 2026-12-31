@@ -80,7 +80,8 @@ def _spatial2d(n, g, x, kname="kernel_shape"):
     rank = len(g.shape[x]) - 2
     if rank not in (1, 2):
         die(f"{n.name}: {n.op} over {rank} spatial dimensions is not supported")
-    k = list(n.attr(kname) or g.shape[n.inputs[1]][2:] if len(n.inputs) > 1 else n.attr(kname))
+    k = list(n.attr(kname) or (np.shape(g.consts[n.inputs[1]]) if n.inputs[1] in g.consts else
+                               g.shape[n.inputs[1]])[2:] if len(n.inputs) > 1 else n.attr(kname))
     s = list(n.attr("strides", [1] * rank))
     d = list(n.attr("dilations", [1] * rank))
     p = list(n.attr("pads", [0] * (2 * rank)))

@@ -29,6 +29,11 @@ struct VideoAsyncConfig {
   /// bounds only how quickly the thread notices end-of-stream or shutdown, not
   /// throughput.
   int drain_poll_ms = 10;
+  /// Threads that letterbox, each a picture of its own; the results stay in display order.
+  /// 0: two on an RK3576, and on an RK3588 for an .rnpu, so that two RGA cores work at the same
+  /// time; one elsewhere. Faster with 4K pictures, at more CPU time for each. Every thread holds one
+  /// decoded picture, so the decoder's pool grows with it.
+  int letterbox_threads = 0;
 };
 
 /// Compressed video in, detections out, with every stage on the unit that owns
@@ -40,7 +45,7 @@ struct VideoAsyncConfig {
 ///   workers : rknn_run x N contexts      -> head decode + NMS  (AsyncDetectionPipeline)
 ///   caller  : next()                     -> detections, in display order
 ///
-/// The four stages run concurrently on different frames, so steady-state
+/// The stages run concurrently on different frames, so steady-state
 /// throughput approaches 1 / max(stage) rather than the sum of the stages that
 /// `video_det_demo` measures synchronously. This is the class form of that
 /// example's path minus the overlay/encode tail: a caller that only pumps bytes
@@ -74,7 +79,8 @@ struct VideoAsyncConfig {
 ///   while (p.next(dets)) { /* the reorder tail and the frames in flight */ }
 ///
 /// A caller that drains on a SEPARATE thread has no such constraint and may
-/// pass a negative timeout to make submit() block until the bytes land.
+/// pass a negative timeout to make submit() block until the bytes land. One thread submits, one
+/// takes the results; not two for either.
 class AsyncVideoDetectionPipeline {
  public:
   /// Duplicate `engine` into the detector's context pool and start the decoder

@@ -17,13 +17,15 @@ import wave
 import numpy as np
 import pytest
 
+import board_models as bm
+
 rcdl = pytest.importorskip("rcdl")
 
 _REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _MODELS = os.environ.get("RCDL_MODELS", os.path.join(_REPO, "models"))
 _AUDIO = os.environ.get("RCDL_AUDIO", os.path.join(_REPO, "data", "audio"))
 _DATA = os.environ.get("RCDL_KWS_DATA", os.path.join(_REPO, "data", "kws"))
-_ENC = os.path.join(_MODELS, "kws_zipformer_zh_en_3m_c16_fp16_rk3588.rknn")
+_ENC = bm.model_path("kws_zipformer_zh_en_3m_c16_fp16_rk3588.rknn")
 _TABLE = os.path.join(_MODELS, "kws_zipformer_zh_en_3m_decoder_joiner.npy")
 _TOKENS = os.path.join(_MODELS, "kws_zipformer_zh_en_3m_tokens.txt")
 _TTS = {
@@ -36,7 +38,7 @@ _TTS = {
 }
 
 pytestmark = pytest.mark.skipif(not all(os.path.exists(p) for p in (_ENC, _TABLE, _TOKENS)),
-                                reason="KWS build missing (scripts/fetch_models.sh)")
+                                reason=bm.missing(_ENC, _TABLE, _TOKENS))
 
 KEYWORDS = "n ǐ h ǎo x iǎo ch ē @你好小车\nx iǎo ch ē x iǎo ch ē @小车小车\n"
 SR = 16000
@@ -54,9 +56,9 @@ def kws():
 
 @pytest.fixture(scope="module")
 def tts():
-    paths = {k: os.path.join(_MODELS, v) for k, v in _TTS.items()}
+    paths = {k: bm.model_path(v) for k, v in _TTS.items()}
     if not all(os.path.exists(p) for p in paths.values()):
-        pytest.skip("Matcha/Vocos build missing")
+        pytest.skip(bm.missing(*paths.values()))
     return rcdl.TextToSpeech.from_files(paths["encoder"], paths["decoder"], paths["embedding"],
                                         paths["vocoder"], paths["tokens"], paths["lexicon"])
 
@@ -163,7 +165,7 @@ def test_keywords_parsing(kws):
 
 
 def test_wrong_model_refused():
-    vad = os.path.join(_MODELS, "silero_vad_16k_fp16_rk3588.rknn")
+    vad = bm.model_path("silero_vad_16k_fp16_rk3588.rknn")
     if not os.path.exists(vad):
         pytest.skip("no other build to try")
     with pytest.raises(Exception, match="KeywordSpotter"):

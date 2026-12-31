@@ -17,13 +17,14 @@ import wave
 import numpy as np
 import pytest
 
+import board_models as bm
+
 rcdl = pytest.importorskip("rcdl")
 
 _REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-_MODELS = os.environ.get("RCDL_MODELS", os.path.join(_REPO, "models"))
 _AUDIO = os.environ.get("RCDL_AUDIO", os.path.join(_REPO, "data", "audio"))
 _DATA = os.environ.get("RCDL_VAD_DATA", os.path.join(_REPO, "data", "vad"))
-_VAD = os.path.join(_MODELS, "silero_vad_16k_fp16_rk3588.rknn")
+_VAD = bm.model_path("silero_vad_16k_fp16_rk3588.rknn")
 _PARA = {
     "encoder": "paraformer_encoder_fp16_rk3588.rknn",
     "predictor": "paraformer_predictor_fp16_rk3588.rknn",
@@ -33,7 +34,7 @@ _PARA = {
 }
 
 pytestmark = pytest.mark.skipif(not os.path.exists(_VAD),
-                                reason="Silero VAD build missing (scripts/fetch_models.sh)")
+                                reason=bm.missing(_VAD))
 
 SR = 16000
 CHUNK = 512
@@ -129,9 +130,9 @@ def test_segments_cover_the_speech_and_transcribe(vad):
         assert a - SR // 10 <= s.start and s.end <= b + 4 * SR // 10
         assert s.end - s.start == len(s.pcm)
         np.testing.assert_array_equal(s.pcm, x[s.start:s.end])
-    paths = {k: os.path.join(_MODELS, v) for k, v in _PARA.items()}
+    paths = {k: bm.model_path(v) for k, v in _PARA.items()}
     if not all(os.path.exists(p) for p in paths.values()):
-        pytest.skip("Paraformer build missing")
+        pytest.skip(bm.missing(*paths.values()))
     asr = rcdl.ParaformerAsr.from_files(**paths)
     texts = _texts()
     for s, (_, _, name) in zip(segs, spans):
@@ -186,7 +187,7 @@ def test_bad_input_refused(vad):
 
 
 def test_wrong_model_refused():
-    voc = os.path.join(_MODELS, "vocos_16k_t256_fp16_rk3588.rknn")
+    voc = bm.model_path("vocos_16k_t256_fp16_rk3588.rknn")
     if not os.path.exists(voc):
         pytest.skip("no other build to try")
     with pytest.raises(Exception, match="SileroVad"):

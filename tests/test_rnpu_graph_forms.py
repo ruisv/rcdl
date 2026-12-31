@@ -7,6 +7,7 @@ Needs the compile env (onnx, onnxruntime), build/npu_run and the NPU; the
 IR-level ones only the compile env."""
 import contextlib
 import io
+import os
 import pathlib
 import platform
 import subprocess
@@ -24,7 +25,7 @@ from onnx import TensorProto as T, helper as h, numpy_helper as nh, save  # noqa
 import rnpu.__main__ as compiler  # noqa: E402
 from rnpu import ir, mpack, npu  # noqa: E402
 
-RUN = ROOT / "build" / "npu_run"
+RUN = pathlib.Path(os.environ.get("RCDL_NPU_RUN", ROOT / "build" / "npu_run"))
 ON_BOARD = RUN.exists() and platform.machine() == "aarch64" and sys.platform == "linux"
 board = pytest.mark.skipif(not ON_BOARD, reason="no build/npu_run on the board")
 
@@ -201,6 +202,28 @@ def test_an_unrolled_batch_keeps_wide_attention_scores_off_the_npu(tmp_path, B):
     assert _cos(got[0], _ort(m, feeds)[0]) > 0.999
 
 
+@board
+@pytest.mark.parametrize("B", [1, 2, 3, 4])
+def test_a_batch_of_tokens_with_a_constant_token_each(tmp_path, B):
+    """A class token per element (a constant [B, 1, K]) before the tokens, a
+    scale of fewer axes, a LayerNorm over values of a small variance and a
+    linear layer: each element as it is in a batch of 1."""
+    rng = np.random.default_rng(11)
+    f32 = lambda *s: rng.standard_normal(s).astype(np.float32)  # noqa: E731
+    nodes = [h.make_node("Concat", ["cls", "x"], ["t"], axis=1), h.make_node("Mul", ["t", "scale"], ["m"]),
+             h.make_node("LayerNormalization", ["m", "g", "b"], ["l"], axis=-1, epsilon=1e-6),
+             h.make_node("MatMul", ["l", "w"], ["y"])]
+    m = _model(nodes, [h.make_tensor_value_info("x", T.FLOAT, [B, 15, 64]), h.make_tensor_value_info("scale", T.FLOAT, [16, 64])],
+               [h.make_tensor_value_info("y", T.FLOAT, [B, 16, 32])],
+               [nh.from_array(f32(B, 1, 64), "cls"), nh.from_array(np.ones(64, np.float32), "g"),
+                nh.from_array(np.zeros(64, np.float32), "b"), nh.from_array(f32(64, 32) / 8, "w")], opset=17)
+    feeds = [f32(B, 15, 64), np.abs(f32(16, 64)) * 0.02 + 0.01]
+    got, _ = _compile_run(m, tmp_path, feeds, ["--precision", "fp16", "--plain-inputs", "--input-type", "f32"])
+    want = _ort(m, feeds)[0]
+    for b in range(B):
+        assert _cos(got[0][b], want[b]) > 0.999
+
+
 POOL_FORMS = ["conv", "depthwise", "hard swish", "depthwise hard swish", "addition", "addition hard swish",
               "transposed", "average pool", "wide window", "to an average pool", "to a global pool"]
 
@@ -320,6 +343,19 @@ def test_a_convolution_with_large_groups_of_kernels(tmp_path, k, c, size, precis
     assert np.abs(got[0].reshape(want.shape) - want).max() < (6e-2 if precision == "int8" else 1e-2) * np.abs(want).max()
 
 
+def _rk3588_target():
+    """A host using an external npu_run may have a different device tree than the target."""
+    tree = pathlib.Path("/proc/device-tree/compatible")
+    compatible = tree.read_bytes() if tree.exists() else b""
+    if b"rk3588" in compatible or b"rk3576" in compatible:
+        return b"rk3588" in compatible
+    chip = os.environ.get("RCDL_NPU_TEST_CHIP")
+    if chip is None:
+        return False
+    assert os.environ.get("RCDL_NPU_RUN") and chip in ("rk3588", "rk3576")
+    return chip == "rk3588"
+
+
 @board
 @pytest.mark.parametrize("precision", ["int8", "fp16"])
 @pytest.mark.parametrize("k,c,s", [(1152, 64, 2), (1216, 208, 2), (1344, 64, 2), (1472, 33, 2), (1536, 64, 2), (1664, 64, 2), (304, 64, 4),
@@ -339,7 +375,7 @@ def test_a_transposed_convolution_with_large_groups_of_kernels(tmp_path, k, c, s
         (tmp_path / "cal.txt").write_text(str(tmp_path / "cal.npy") + "\n")
         got, _ = _compile_run(m, tmp_path, [x], ["--precision", "int8", "--mean", "128,128,128", "--std", "64,64,64",
                                                  "--calib", str(tmp_path / "cal.txt")])
-    elif k == 1664 and "rk3588" in pathlib.Path("/proc/device-tree/compatible").read_text():
+    elif k == 1664 and _rk3588_target():
         # One row of 10 x 1664 fp16 values is more than the bank these weights leave there: refused, never wrong.
         with pytest.raises(AssertionError, match="a single input row does not fit the convolution buffer"):
             _compile_run(m, tmp_path, [planar], ["--precision", "fp16", "--plain-inputs", "--input-type", "f32"])
@@ -1062,20 +1098,24 @@ def test_a_frame_mask_over_a_long_row(C, L, tmp_path):
 
 
 @board
-def test_a_sum_of_two_long_rows_on_the_npu(tmp_path):
-    """a + b of two [1, C, 61441] maps the NPU makes (the DPU alone, its
-    cube width 13 bits): column bands of the one row."""
+@pytest.mark.parametrize("apart", [True, False])
+def test_a_sum_of_two_long_rows_on_the_npu(tmp_path, apart):
+    """a + b of two [1, C, 61441] maps the NPU makes, in column bands of the
+    one row: the DPU alone (its cube width 13 bits) where both have an
+    activation, else in the convolution's EW stage."""
     rng = np.random.default_rng(5)
     C, L = 64, 61441
     ws = [(rng.standard_normal((C, C, 1)) / np.sqrt(C)).astype(np.float32) for _ in range(3)]
-    m = _model([h.make_node("Conv", ["x", "w0"], ["a"], kernel_shape=[1]), h.make_node("Conv", ["x", "w1"], ["b"], kernel_shape=[1]),
-                h.make_node("Add", ["a", "b"], ["s"]), h.make_node("Conv", ["s", "w2"], ["y"], kernel_shape=[1])],
+    act = [h.make_node("Sigmoid", ["a_"], ["a"]), h.make_node("Sigmoid", ["b_"], ["b"])] if apart else []
+    s = "_" if apart else ""
+    m = _model([h.make_node("Conv", ["x", "w0"], ["a" + s], kernel_shape=[1]), h.make_node("Conv", ["x", "w1"], ["b" + s], kernel_shape=[1])] +
+               act + [h.make_node("Add", ["a", "b"], ["s"]), h.make_node("Conv", ["s", "w2"], ["y"], kernel_shape=[1])],
                [h.make_tensor_value_info("x", T.FLOAT, [1, C, L])], [h.make_tensor_value_info("y", T.FLOAT, [1, C, L])],
                [nh.from_array(w, f"w{k}") for k, w in enumerate(ws)])
     x = rng.standard_normal((1, C, L)).astype(np.float32)
     want = _ort(m, [x])[0]
     got, text = _compile_run(m, tmp_path, [x], ["--precision", "fp16", "--plain-inputs", "--input-type", "f32"])
-    assert "NpuAdd" in text and " Add:" not in text, text
+    assert ("NpuAdd" in text) == apart and " Add:" not in text, text
     assert _cos(got[0], want) > 0.9999
 
 

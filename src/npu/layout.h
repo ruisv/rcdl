@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 
 #include "half.h"
 #if defined(__aarch64__)
@@ -48,6 +49,21 @@ inline int8_t quant8(float v, int zp) {
 #endif
   return int8_t(std::min<int64_t>(255, std::max<int64_t>(0, q)) - 128);
 }
+
+// A tensor out of a lookup table is integers times the table's step `s`, and the NPU writes what
+// passes 65504 of them as infinity. Its own convolutions read that as a number again; on the CPU
+// it would be infinite, and NaN one operator later. So the table's last value holds there. A
+// tensor in real values (s = 1) keeps the infinities it has.
+inline float tableEnd(float s) { return s == 1.f ? std::numeric_limits<float>::infinity() : 65504.f * s; }
+inline float scaledHalf(uint16_t h, float s, float end) {
+  const float v = fromHalf(h) * s;
+  return v > end ? end : v < -end ? -end : v;
+}
+#if defined(__aarch64__)
+inline float32x4_t scaledHalf(float16x4_t h, float s, float32x4_t end) {
+  return vmaxq_f32(vminq_f32(vmulq_n_f32(vcvt_f32_f16(h), s), end), vnegq_f32(end));
+}
+#endif
 
 // The conversions of a channel group between its pixels' atoms and planes go through a block on
 // the stack: kStage pixels of one plane at a time, then of the next. Straight across, every
@@ -152,10 +168,12 @@ inline void floatToInt8(const float* src, int8_t* dst, size_t HW, int n, size_t 
           j >= n ? int8_t(zp - 128) : quant8(src[size_t(j) * HW + k] * inv, zp);
 }
 
-/// y = half * s; n of the 8 channels.
+/// y = half * s (tableEnd()); n of the 8 channels.
 inline void halfToFloat(const uint16_t* src, float* dst, size_t HW, int n, size_t k0, size_t k1, float s) {
   size_t k = k0;
+  const float end = tableEnd(s);
 #if defined(__aarch64__)
+  const float32x4_t end4 = vdupq_n_f32(end);
   alignas(64) uint16_t t[8][kStage];
   while (k + 8 <= k1) {
     const size_t nb = std::min(kStage, k1 - k) / 8;
@@ -169,15 +187,15 @@ inline void halfToFloat(const uint16_t* src, float* dst, size_t HW, int n, size_
       float* d = dst + size_t(j) * HW + k;
       for (size_t b = 0; b < nb; ++b, d += 8) {
         const uint16x8_t h = vld1q_u16(t[j] + b * 8);
-        vst1q_f32(d, vmulq_n_f32(vcvt_f32_f16(vreinterpret_f16_u16(vget_low_u16(h))), s));
-        vst1q_f32(d + 4, vmulq_n_f32(vcvt_f32_f16(vreinterpret_f16_u16(vget_high_u16(h))), s));
+        vst1q_f32(d, scaledHalf(vreinterpret_f16_u16(vget_low_u16(h)), s, end4));
+        vst1q_f32(d + 4, scaledHalf(vreinterpret_f16_u16(vget_high_u16(h)), s, end4));
       }
     }
     k += nb * 8;
   }
 #endif
   for (; k < k1; ++k)
-    for (int j = 0; j < n; ++j) dst[size_t(j) * HW + k] = fromHalf(src[k * 8 + size_t(j)]) * s;
+    for (int j = 0; j < n; ++j) dst[size_t(j) * HW + k] = scaledHalf(src[k * 8 + size_t(j)], s, end);
 }
 
 /// half = x / s; channels from n on get 0.
@@ -214,13 +232,14 @@ inline void floatToHalf(const float* src, uint16_t* dst, size_t HW, int n, size_
 // group's atoms contiguously and writes its rows at one offset.
 inline void rowsHalfToFloat(const uint16_t* src, float* Y, size_t HW, size_t C, size_t m0, size_t m1, float s) {
   const bool unit = s == 1.f;
+  const float end = tableEnd(s);
   size_t g0 = 0;
 #if defined(__aarch64__)
+  const float32x4_t end4 = vdupq_n_f32(end);
   const auto put = [&](const uint16_t* a, float* d) {
     const float16x8_t h = vreinterpretq_f16_u16(vld1q_u16(a));
-    const float32x4_t lo = vcvt_f32_f16(vget_low_f16(h)), hi = vcvt_f32_f16(vget_high_f16(h));
-    vst1q_f32(d, unit ? lo : vmulq_n_f32(lo, s));
-    vst1q_f32(d + 4, unit ? hi : vmulq_n_f32(hi, s));
+    vst1q_f32(d, unit ? vcvt_f32_f16(vget_low_f16(h)) : scaledHalf(vget_low_f16(h), s, end4));
+    vst1q_f32(d + 4, unit ? vcvt_f32_f16(vget_high_f16(h)) : scaledHalf(vget_high_f16(h), s, end4));
   };
   // Two groups at once fill a cache line of each row, and four rows at once stay within two ways
   // of a small cache (one group and 32 rows: 1.8 ms for 4096 x 256 on an RK3576, 1.1 so).
@@ -248,7 +267,7 @@ inline void rowsHalfToFloat(const uint16_t* src, float* Y, size_t HW, size_t C, 
         continue;
       }
 #endif
-      for (size_t j = 0; j < n; ++j) d[j] = unit ? fromHalf(a[j]) : fromHalf(a[j]) * s;
+      for (size_t j = 0; j < n; ++j) d[j] = unit ? fromHalf(a[j]) : scaledHalf(a[j], s, end);
     }
   }
 }

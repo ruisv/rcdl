@@ -74,6 +74,17 @@ def test_a_deconvolution_of_kernel_equal_to_stride(k, axes, tmp_path):
     assert ("NpuConv" in text) == (k in (2, 4, 8)), text[-200:]
 
 
+@pytest.mark.parametrize("rows", [1019, 1020, 1021, 1022, 1023, 1500, 2000])
+@pytest.mark.parametrize("k", [1, 3])
+def test_a_tall_narrow_convolution(rows, k, tmp_path):
+    """All its rows fit the convolution buffer, but one task may not read
+    them all: the buffer's row count is a register of 10 bits."""
+    w = (np.random.default_rng(k).standard_normal((32, 16, k, k)) / 8).astype(np.float32)
+    text = _check([h.make_node("Conv", ["x", "w"], ["y"], kernel_shape=[k, k], pads=[k // 2] * 4)],
+                  [nh.from_array(w, "w")], [1, 16, rows, 4], [1, 32, rows, 4], tmp_path)
+    assert "NpuConv" in text, text[-200:]
+
+
 @pytest.mark.parametrize("b", [2, 3, 4])
 def test_depth_to_space(b, tmp_path):
     """A pixel shuffle by 3 (x3 super-resolution) ran on the NPU, and wrong."""

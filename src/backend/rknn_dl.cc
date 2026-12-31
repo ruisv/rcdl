@@ -5,6 +5,7 @@
 
 #include <cerrno>
 #include <cstdlib>
+#include <exception>
 #include <mutex>
 #include <type_traits>
 
@@ -130,7 +131,13 @@ class CallerNice {
 
 int rknn_init(rknn_context* context, void* model, uint32_t size, uint32_t flag, rknn_init_extend* extend) {
   const CallerNice nice;
-  return need(lib().rknn_init, "rknn_init")(context, model, size, flag, extend);
+  const auto init = need(lib().rknn_init, "rknn_init");
+  try {
+    return init(context, model, size, flag, extend);
+  } catch (const std::exception&) {
+    // For some damaged files librknnrt 2.5.0 throws out of its C interface ("unexpected token") instead of returning a code.
+    return RKNN_ERR_MODEL_INVALID;
+  }
 }
 int rknn_destroy(rknn_context context) { return need(lib().rknn_destroy, "rknn_destroy")(context); }
 int rknn_query(rknn_context context, rknn_query_cmd cmd, void* info, uint32_t size) {

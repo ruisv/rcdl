@@ -35,6 +35,7 @@
 #include <cstring>
 #include <fstream>
 #include <functional>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <sstream>
@@ -51,6 +52,7 @@ static inline int pthread_setaffinity_np(pthread_t th, size_t sz, const cpu_set_
 #endif
 
 #include "../npu/cpu_ops.h"
+#include "attention_layout.h"
 #include "cpu_kernels.h"
 #include "json.h"
 #include "ksplit.h"
@@ -1083,6 +1085,7 @@ struct Model::State::Data {
 };
 
 struct Model::Impl {
+  using CancelCheck = std::function<bool()>;
   // The NPU command sets: one token, two (a speculative step: the token and
   // its draft), a block of LoadOptions::prefill_chunk. One set of weights.
   // kTail16/32/48: smaller passes sharing kOne's weights for short prompt tail blocks.
@@ -1274,7 +1277,10 @@ struct Model::Impl {
   static constexpr int kAttnSpan = 512;    // positions per attention task
   static constexpr int kAttnRows = 16;     // rows of a prompt block per attention task
   int ctx_pad = 0;                         // max_context rounded up to 16: the cache's positions
-  /// Per worker: scores [vectors][kAttnSpan], softmax numerators [vectors/4][kAttnSpan][4], query
+  // Global attention merges fixed-size spans. Local attention needs the entire
+  // window, rounded out to key tiles, in one pass. Keep its row stride separate.
+  int local_span = kAttnSpan;
+  /// Per worker: scores [vectors][span], softmax numerators [vectors/4][span][4], query
   /// vectors [vectors][dim] (vectors: a task's query vectors, at most kAttnRows x the group,
   /// rounded up to 4), and a key tile and a value tile in float32.
   struct AttnScratch {
@@ -1309,8 +1315,8 @@ struct Model::Impl {
   int n_attn = 0, npu_m = 0;  // attention layers (with the MTP layer's); query vectors per kv head in a block
   std::vector<std::unique_ptr<Buffer>> qbuf, sbuf, obuf;  // per kv head: queries, scores / numerators, value sums
   std::vector<int32_t> inv_s, inv_p;  // [key][dim] / [dim][key] -> the weight's place in a chunk's NPU layout
-  LineVec attn_sum;        // per kv head and query vector: the numerators' sum
-  LineVec attn_pmax, attn_gmax, attn_acc;  // the softmax's parts; the value sums [kv][D/8][M][8]
+  LineVec attn_inv;        // per KV head and query: reciprocal of the numerators' sum
+  LineVec attn_pmax, attn_gmax;  // the softmax's parts
   std::vector<int> attn_valid;        // per query vector of a block: the keys it sees
   struct AttnTask {
     int t, kvh, j0, j1;
@@ -1545,7 +1551,17 @@ struct Model::Impl {
     // A row at p reads the key tiles from (p - window + 1) / 16 * 16 (>= p - window - 14) while the
     // newest key written is its block's last row (< p + rows): the ring holds every position in
     // between, rows up to a prompt block.
-    if (window) L.ring = (std::max(opt.prefill_chunk, 4) + window + 14 + 15) / 16 * 16;
+    if (window) {
+      // A batch of B rows sees at most W+B-1 keys. The first key may lie
+      // 15 positions into a tile, so round W+B+14 up to a multiple of 16.
+      const auto slots = [window](int batch) {
+        return (int64_t(window) + batch + 14 + 15) / 16 * 16;
+      };
+      const int64_t ring = slots(std::max(opt.prefill_chunk, 4));
+      if (ring > std::numeric_limits<int>::max() / 2) fail("sliding-window cache too large");
+      L.ring = int(ring);
+      local_span = std::max(local_span, int(std::min(ring, slots(kAttnRows))));
+    }
     L.kc.assign(size_t(window ? 2 * L.ring : ctx_pad) * aKv * aDim, half(0.f));
     L.vc.assign(L.kc.size(), half(0.f));
     L.gate_up = lin(p + "gate_up", H, 2 * I);
@@ -2083,11 +2099,11 @@ struct Model::Impl {
       const size_t nv = size_t(kAttnRows * (aHeads / aKv) + 3) / 4 * 4;
       attn_ws.resize(size_t(threads));
       for (AttnScratch& w : attn_ws) {
-        w.s.assign(nv * kAttnSpan, 0.f);
-        w.p.assign(nv * kAttnSpan, 0.f);
+        w.s.assign(nv * local_span, 0.f);
+        w.p.assign(nv * local_span, 0.f);
         w.q.assign(nv * size_t(aDim), 0.f);
         w.kt.assign(size_t(aDim) * 16, 0.f);
-        w.vt.assign(size_t(kAttnSpan) * 16, 0.f);
+        w.vt.assign(size_t(local_span) * 16, 0.f);
         w.valid.assign(nv, 0);
         w.jn.assign(nv, 0);
       }
@@ -2101,10 +2117,9 @@ struct Model::Impl {
         sbuf.push_back(npuBuffer(sk * npu_m * 2));
         obuf.push_back(npuBuffer(size_t(ctx_pad + kPChunk - 1) / kPChunk * aDim * npu_m * 2));
       }
-      attn_sum.assign(size_t(aKv) * npu_m, 0.f);
+      attn_inv.assign(size_t(aKv) * npu_m, 0.f);
       attn_pmax.assign(size_t(aKv) * 2 * threads * npu_m, 0.f);
       attn_gmax.assign(size_t(aKv) * npu_m, 0.f);
-      attn_acc.assign(size_t(aKv) * aDim * npu_m, 0.f);
       attn_valid.assign(size_t(npu_m), 0);
     }
     cap.resize(size_t(NL));
@@ -2508,8 +2523,11 @@ struct Model::Impl {
     if (v.size() <= size_t(c)) v.resize(size_t(c) + 1);
     if (!v[size_t(c)]) {
       const std::vector<uint16_t> zero(size_t(aDim) * kPChunk, 0);
-      v[size_t(c)] = std::make_unique<Conv2d>(dev, linearDesc(kPChunk, aDim, npu_m, false),
-                                              reinterpret_cast<const uint8_t*>(zero.data()), nullptr, ncore);
+      // P x V can fold into enough rows to split by query instead of output
+      // channel. A different core's fp16 rounding can change the next token.
+      Conv2dDesc d = linearDesc(kPChunk, aDim, npu_m, false);
+      d.keep_channel_split = true;
+      v[size_t(c)] = std::make_unique<Conv2d>(dev, d, reinterpret_cast<const uint8_t*>(zero.data()), nullptr, ncore);
       Conv2d& cv = *v[size_t(c)];
       cv.bindInput(sbuf[size_t(kvh)].get(), size_t(c) * kPChunk * npu_m * 2);
       cv.bindOutput(obuf[size_t(kvh)].get(), size_t(c) * aDim * npu_m * 2);
@@ -2590,11 +2608,7 @@ struct Model::Impl {
     // queries x scale, float16, [D/8][M][8]; the vectors past the block's rows zero
     for (int kvh = 0; kvh < aKv; ++kvh) {
       half* qb = qbuf[size_t(kvh)]->as<half>();
-      for (int m = 0; m < M; ++m) {
-        const int r = m / group, g = m % group;
-        const float* src = r < rows ? &q[(size_t(r) * aHeads + size_t(kvh) * group + g) * D] : nullptr;
-        for (int d = 0; d < D; ++d) qb[(size_t(d / 8) * M + m) * 8 + d % 8] = half(src ? src[d] * scale : 0.f);
-      }
+      cpu::packQueries(q.data() + size_t(kvh) * group * D, rows, aHeads, group, D, M, scale, qb);
       qbuf[size_t(kvh)]->syncToDevice(0, size_t(M) * D * 2);
     }
     runProg(npuScoreProg(A, kS));
@@ -2670,48 +2684,35 @@ struct Model::Impl {
         }
       }
     });
+    const int used = rows * group;
+    float* head_gates = head_gate ? gmax : nullptr;  // the maxima are no longer needed
     for (int kvh = 0; kvh < aKv; ++kvh)
-      for (int m = 0; m < M; ++m) {
+      for (int m = 0; m < used; ++m) {
         float x = 0.f;
         for (int r = 0; r < nr; ++r) x += psum[(size_t(kvh) * nr + r) * M + m];
-        attn_sum[size_t(kvh) * M + size_t(m)] = x;
+        attn_inv[size_t(kvh) * M + size_t(m)] = 1.f / x;
+        if (head_gates) head_gates[size_t(kvh) * M + m] = headGate(m / group, kvh * group + m % group);
       }
     for (int kvh = 0; kvh < aKv; ++kvh) sbuf[size_t(kvh)]->syncToDevice(0, size_t(kn) * M * 2);
     for (int g = 0; g * kPGroup < kP; ++g) runProg(npuValueProg(A, g, std::min(kPGroup, kP - g * kPGroup)));
-    // the chunks' weighted values summed, over the numerators' sum, gated
     for (int kvh = 0; kvh < aKv; ++kvh) obuf[size_t(kvh)]->syncFromDevice(0, size_t(kP) * D * M * 2);
-    // tasks: (kv head, 8 dims): every chunk's [M][8] block of them streamed into a float32 sum
-    const int ndg = D / 8;
-    pool->run(aKv * ndg, [&](int task, int) {
-      const int kvh = task / ndg, dg = task % ndg;
-      const half* ob = obuf[size_t(kvh)]->as<const half>();
-      float* acc = &attn_acc[(size_t(kvh) * ndg + dg) * M * 8];  // [M][8]
-      const int mn = std::min(M, rows * group);
-      for (int c = 0; c < kP; ++c) {
-        const half* blk = ob + size_t(c) * D * M + size_t(dg) * M * 8;
-        for (int m = 0; m < mn; ++m) {
-          const float16x8_t h = vld1q_f16(blk + size_t(m) * 8);
-          float* a = acc + size_t(m) * 8;
-          const float32x4_t lo = vcvt_f32_f16(vget_low_f16(h)), hi = vcvt_high_f32_f16(h);
-          if (c == 0) {
-            vst1q_f32(a, lo), vst1q_f32(a + 4, hi);
-          } else {
-            vst1q_f32(a, vaddq_f32(vld1q_f32(a), lo)), vst1q_f32(a + 4, vaddq_f32(vld1q_f32(a + 4), hi));
-          }
-        }
-      }
-    });
-    pool->run(rows, [&](int t, int) {
-      for (int hh = 0; hh < aHeads; ++hh) {
-        const int kvh = hh / group, m = t * group + hh % group;
-        const float inv = 1.f / attn_sum[size_t(kvh) * M + size_t(m)];
-        float* out = &mix[size_t(t) * QH + size_t(hh) * D];
-        float sg[512];
-        if (gated) sigmoidN(&proj[size_t(t) * P + QH + size_t(hh) * D], sg, D);
-        const float hg = head_gate ? headGate(t, hh) : 1.f;
-        for (int d = 0; d < D; ++d) {
-          const float o = attn_acc[((size_t(kvh) * ndg + size_t(d / 8)) * M + size_t(m)) * 8 + size_t(d % 8)] * inv;
-          out[d] = gated ? o * sg[d] : head_gate ? o * hg : o;
+    // A task owns 16 dimensions for one KV head. The CPU attention's
+    // per-worker value tile holds at least kAttnSpan queries of that width.
+    const int ndg = D / 16;
+    pool->run(aKv * ndg, [&](int task, int w) {
+      const int kvh = task / ndg, d = task % ndg * 16;
+      const half* ob = obuf[size_t(kvh)]->as<const half>() + size_t(d) * M;
+      float* sums = attn_ws[size_t(w)].vt.data();
+      for (int m0 = 0; m0 < used; m0 += kAttnSpan) {
+        const int count = std::min(kAttnSpan, used - m0);
+        cpu::sumValues(ob + size_t(m0) * 8, M, D, kP, count, sums);
+        for (int i = 0; i < count; ++i) {
+          const int m = m0 + i, t = m / group, hh = kvh * group + m % group;
+          const size_t at = size_t(kvh) * M + m, col = size_t(hh) * D + d;
+          float sg[16];
+          if (gated) sigmoidN(&proj[size_t(t) * P + QH + col], sg, 16);
+          cpu::storeValues(sums, count, i, attn_inv[at], gated ? sg : nullptr, head_gates ? head_gates[at] : 1.f,
+                           &mix[size_t(t) * QH + col]);
         }
       }
     });
@@ -2730,8 +2731,9 @@ struct Model::Impl {
   void attentionLocal(Layer& L, int rows, int pos0, int r0) {
     const int D = aDim, QH = aHeads * D, group = aHeads / aKv, W = L.window;
     const float scale = 1.f / std::sqrt(float(D));
-    const int max_span = std::min(L.ring, kAttnSpan);
-    const int max_br = std::max(1, std::min(kAttnRows, max_span - W - 30));
+    const int max_span = std::min(L.ring, local_span);
+    const int max_br = std::min(kAttnRows, max_span - W - 14);
+    if (max_br < 1) fail("sliding-window attention scratch too small");
     const int nb = (rows + max_br - 1) / max_br;
     auto runBatch = [&](int kvh, int bi, int w) {
       const int tb = bi * max_br, br = std::min(max_br, rows - tb);
@@ -2777,23 +2779,23 @@ struct Model::Impl {
         }
         for (int m = 0; m < nv4; m += 4) {
           if (j < g_j0[m / 4] || j >= g_j1[m / 4]) continue;
-          float* sm = &ws.s[size_t(m) * kAttnSpan + size_t(j)];
+          float* sm = &ws.s[size_t(m) * local_span + size_t(j)];
           if (conv_once)
-            qkTile(&ws.q[size_t(m) * D], D, ws.kt.data(), sm, kAttnSpan);
+            qkTile(&ws.q[size_t(m) * D], D, ws.kt.data(), sm, local_span);
           else
-            qkTile(&ws.q[size_t(m) * D], D, kt16, sm, kAttnSpan);
+            qkTile(&ws.q[size_t(m) * D], D, kt16, sm, local_span);
         }
       }
       float sum[kAttnRows * 16];
       float hg_cache[kAttnRows * 16];
       for (int m = 0; m < nv4; ++m) {
-        float* pm = &ws.p[size_t(m / 4) * kAttnSpan * 4 + size_t(m % 4)];
+        float* pm = &ws.p[size_t(m / 4) * local_span * 4 + size_t(m % 4)];
         const int ga = g_j0[m / 4], gb = g_j1[m / 4];
         if (m < nv) {
           const int r = m / group, rj0 = row_j0[r], rj1 = row_j1[r];
           for (int j = ga; j < rj0; ++j) pm[size_t(j) * 4] = 0.f;
           float mx;
-          sum[m] = windowSoftmax(&ws.s[size_t(m) * kAttnSpan + size_t(rj0)], row_lo[r] - rj0, row_end[r] - rj0,
+          sum[m] = windowSoftmax(&ws.s[size_t(m) * local_span + size_t(rj0)], row_lo[r] - rj0, row_end[r] - rj0,
                                  rj1 - rj0, scale, pm + size_t(rj0) * 4, mx);
           for (int j = rj1; j < gb; ++j) pm[size_t(j) * 4] = 0.f;
           if (!gated) {
@@ -2816,7 +2818,7 @@ struct Model::Impl {
         }
         for (int m = 0; m < nv4; m += 4) {
           const int ga = g_j0[m / 4], gb = g_j1[m / 4];
-          const float* pg = &ws.p[size_t(m / 4) * kAttnSpan * 4 + size_t(ga) * 4];
+          const float* pg = &ws.p[size_t(m / 4) * local_span * 4 + size_t(ga) * 4];
           if (conv_once)
             pvTile(pg, ws.vt.data() + size_t(ga) * 16, gb - ga, o, 16);
           else
@@ -3148,7 +3150,7 @@ struct Model::Impl {
   /// Model::feedMixed: one prompt of tokens and given rows (an image's), in blocks as feed() takes a
   /// prompt, each row as feeding it alone gives.
   void feedMixed(const int32_t* ids, int n, const float* rows, const int32_t* pos3, int32_t placeholder,
-                 const float* deepstack = nullptr, int num_deepstack = 0) {
+                 const float* deepstack = nullptr, int num_deepstack = 0, const CancelCheck* cancel = nullptr) {
     if (n <= 0) fail("feedMixed: no positions");
     if (!opt.front.empty()) fail("feedMixed: every layer on this board (feedEmbeddings across two)");
     if (rotated && !s0) fail("feedMixed: the model's residual rotation signs are missing (convert it again)");
@@ -3177,7 +3179,7 @@ struct Model::Impl {
       DeepStackGuard ds(*this, num_deepstack > 0 && given > 0 ? deepstack : nullptr, map.empty() ? nullptr : map.data(),
                         num_deepstack > 0 && given > 0 ? num_deepstack : 0, given, pos,
                         rot_buf.empty() ? nullptr : rot_buf.data());
-      feed(tok.data(), n, nullptr, emb.data(), pos3);
+      feed(tok.data(), n, nullptr, emb.data(), pos3, cancel);
     } catch (...) {
       emb_from = nullptr;
       throw;
@@ -4325,12 +4327,16 @@ struct Model::Impl {
   /// the rows that board sends (it was given the whole prompt, and sends each block as its
   /// layers finish it); on the front board (`out`), a block ends by being sent.
   void feedOverlap(const int32_t* ids, int n, float* all_logits, const float* emb, const int32_t* pos3,
-                   Link* out = nullptr) {
+                   Link* out = nullptr, const CancelCheck* cancel = nullptr) {
     const int C = pass[kBlock].M, nb = (n + C - 1) / C, pos_start = pos;
     std::vector<int> done(size_t(nb), 0);  // per block: its layers done, L1 + 1 once it has ended
     std::mutex mu;
     std::condition_variable cv;
     std::exception_ptr err;
+    // Run even the helper's checks on the caller (Python callbacks can be expensive on a
+    // new thread). Under mu, at most one is pending: a block cannot finish until the preceding
+    // block's end is visible. Check it on the caller's next layer, before it can finish too.
+    bool check_pending = false;
     std::vector<float> arrived;  // behind a front board: its rows of every block,
     std::vector<char> got;       // and which blocks have come
     std::thread reader;
@@ -4377,6 +4383,10 @@ struct Model::Impl {
           for (int l = L0; l <= L1; ++l) {
             cv.wait(cpu, [&] { return err || b == 0 || done[size_t(b - 1)] > l; });
             if (err) break;
+            if (!which && check_pending) {
+              check_pending = false;
+              if ((*cancel)()) throw Cancelled{};
+            }
             if (l < L1) {
               layerForward(layers[size_t(l - L0)], k, rows, pos0, hr, false);
               if (ds_data && l < ds_num) addDeepStack(l, pos0, rows, hr);
@@ -4396,6 +4406,10 @@ struct Model::Impl {
               finishBlock(rows, k, hr, all_logits ? all_logits + size_t(d0) * V : nullptr, false,
                           b == nb - 1 || all_logits);
               if (mtp) mtpAfterBlock(ids + d0, rows, k == kBlock2 ? kBlock2 : kBlock);
+              if (cancel) {
+                if (which) check_pending = true;
+                else if ((*cancel)()) throw Cancelled{};
+              }
             }
             done[size_t(b)] = l + 1;
             cv.notify_all();
@@ -4422,6 +4436,7 @@ struct Model::Impl {
       if (front) front.reset();  // the two boards are out of step: reset() connects again
       std::rethrow_exception(err);
     }
+    if (check_pending && (*cancel)()) throw Cancelled{};  // the helper finished the last block
     pos = pos_start + n;
   }
 
@@ -4791,7 +4806,32 @@ struct Model::Impl {
     mtp_t.clear();
   }
 
-  void feed(const int32_t* ids, int n, float* all_logits, const float* emb = nullptr, const int32_t* pos3 = nullptr) {
+  struct Cancelled {};
+
+  template <class Feed>
+  const float* cancellable(const CancelCheck& cancelled, Feed run) {
+    if (!opt.front.empty() || opt.front_layers) fail("cancellable prefill needs every layer on this board");
+    auto discard = [&] {
+      reset();
+      for (AttnNpu& a : attn_npu) a.synced = 0;
+      last_h.clear();
+      std::fill(logits.begin(), logits.end(), 0.f);
+    };
+    try {
+      if (cancelled && cancelled()) throw Cancelled{};
+      run(cancelled ? &cancelled : nullptr);
+      return logits.data();
+    } catch (const Cancelled&) {
+      discard();
+      return nullptr;
+    } catch (...) {
+      discard();
+      throw;
+    }
+  }
+
+  void feed(const int32_t* ids, int n, float* all_logits, const float* emb = nullptr, const int32_t* pos3 = nullptr,
+            const CancelCheck* cancel = nullptr) {
     if (n <= 0) fail("feed: no tokens");
     needHead();
     if (L1 != NL) fail("this board runs the model's first layers for another one (serveFront()), not the model");
@@ -4804,7 +4844,7 @@ struct Model::Impl {
     const auto t0 = Clock::now();
     const int C = pass[kBlock].M;
     if (opt.overlap && !capture && n > C) {
-      feedOverlap(ids, n, all_logits, emb, pos3);
+      feedOverlap(ids, n, all_logits, emb, pos3, nullptr, cancel);
     } else {
       for (int done = 0; done < n;) {
         const int rows = std::min(C, n - done);
@@ -4812,6 +4852,7 @@ struct Model::Impl {
               emb ? emb + size_t(done) * H : nullptr, pos3 ? pos3 + size_t(done) * 3 : nullptr,
               done + rows == n || all_logits);
         if (mtp) mtpAfterBlock(ids + done, rows);
+        if (cancel && (*cancel)()) throw Cancelled{};
         done += rows;
       }
     }
@@ -5137,6 +5178,10 @@ const float* Model::feed(const int32_t* ids, int n) {
   return p_->logits.data();
 }
 
+const float* Model::feedCancellable(const int32_t* ids, int n, const std::function<bool()>& cancelled) {
+  return p_->cancellable(cancelled, [&](const auto* check) { p_->feed(ids, n, nullptr, nullptr, nullptr, check); });
+}
+
 void Model::feedAll(const int32_t* ids, int n, float* logits) {
   if (!logits) fail("feedAll: no output");
   p_->feed(ids, n, logits);
@@ -5244,6 +5289,14 @@ const float* Model::feedMixedDeepStack(const int32_t* ids, int n, const float* r
                               const float* deepstack, int num_deepstack) {
   p_->feedMixed(ids, n, rows, pos3, placeholder, deepstack, num_deepstack);
   return p_->logits.data();
+}
+
+const float* Model::feedMixedCancellable(const int32_t* ids, int n, const float* rows, const int32_t* pos3,
+                                         int32_t placeholder, const std::function<bool()>& cancelled,
+                                         const float* deepstack, int num_deepstack) {
+  return p_->cancellable(cancelled, [&](const auto* check) {
+    p_->feedMixed(ids, n, rows, pos3, placeholder, deepstack, num_deepstack, check);
+  });
 }
 
 void Model::deleteKVRange(int32_t deleteStart, int32_t deleteLen, int32_t posDelta) {

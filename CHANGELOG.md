@@ -17,9 +17,6 @@ RCDL 的所有重要变更都记录在这里。格式遵循 [Keep a Changelog](h
   `count_point` 完全正确 18/30→15/30、`point` 实例召回 0.781→0.762、`count_box` 18/30→19/30;130 条回复仅 6
   条与 w8 逐字一致,可比坐标 token 的 87.4% 在 1% 内、最坏 43.6%。w4 只在 5 个任务上验收,OCR/分割/matting/mask
   未验收,只覆盖 2 的幂 hidden 的 2B。**w4 标为实验档,默认仍用 w8。**
-- **Sage-Decision-1.5 支持**。`SageDecider`（`include/rcdl/llm/sage.h`）加载转换后的 Sage-Decision-1.5 目录，按参考 `inference.py` 的提示、答案符号词表、温度校准和回答 JSON 回答带名字的 `choice` / `noul` / `score` 问题，请求可带图片；`convert.py` 转换 Qwen3.5 主干并把提示注意力与决策常量记录在 `model.json` 的 `decision` 块，`rcdl-cli --decide` 自动选用它。
-- **Qwen-Audio-3.1-Jev-Tiny 支持**。`JevDecider`（`include/rcdl/llm/jev.h`）在 CPU 上运行 Whisper log-mel 前端、音频编码器/适配器和决策头，Qwen3.5 文本主干在 NPU 上运行；`convert.py` 把音频权重写入 `audio.safetensors` 并在 `model.json` 记录 `audio` 块；支持 SDK 简单请求与 Transformers 决策 pipeline 请求，`rcdl-cli --decide` 自动选用它。
-- **Unlimited-SVG 支持**。`UnlimitedSvgGenerator`（`include/rcdl/llm/unlimited_svg.h`）把一张图片贪心解码为 SVG 文本：视觉塔（SAM ViT-B、CLIP ViT-L/14、projector）和文本 prefill 的线性层可用 `vision_npu/`、`text_npu/` 图在 NPU 上以 float16 运行，也可回退到纯 CPU；`convert.py` 转换 DeepSeek-V2 风格 MoE 文本模型与视觉塔，`python -m rcdl.llm.unlimited_svg_npu` 导出 NPU 图；分词器新增 DeepSeek 的 Split 切分，权重读取支持 BF16；`rcdl-cli --image ... -p "SVG:"` 默认最多生成 4096 token。
 - **WeVisOne-VL 支持**。`rcdl.llm.wevisone` 为腾讯微信视觉的 WeVisOne-VL（Qwen3-VL 检查点，带独立 `lm_head`，词表扩展 `<0>`..`<1000>` 坐标与 `<ref>` / `<box>` / `<point>` / `<polygon>` / `<OBJ>` 形状 token）生成任务提示并解析回复：`build_prompt` 覆盖 detection、referring、point、count_box、count_point、segmentation、matting、ocr、ocr_grounding、visual_prompt、freeform；`parse_result` / `parse_objects` / `parse_obj_boxes` 把 `<ref>label</ref><box|point|polygon>` 回复转成归一化与像素坐标，越界或倒置的形状丢弃，空回复或 `None` 记为拒绝，畸形回复不抛异常；`run` 与 `python -m rcdl.llm.wevisone` 跑单图任务并输出 JSON。转换与视觉编码器沿用现有 Qwen3-VL 路径（`convert.py` 写格式 3、`rcdl.llm.vision export/attach` 挂接第 5、11、17 层 DeepStack）；像素任务（`segmentation` / `matting`）另有 coarse mask 解码器：`vision export --premerge` 增加三个 DeepStack 层与第 23 层的前合并特征 `premerge_0..3`（`model.json` 的 `vision.premerge` / `premerge_layers`），`scripts/wevisone_mask_export.py` 从检查点 `mask_decoder.pt` 只用 coarse 分支导出 ONNX（`image` + 4 层特征 + `t_seg` + `boxes` 共 7 个输入、`[8,512,512]` logits），`rnpu --plain-inputs` 编译后 `wevisone attach-mask` 写入 `model.json` 的 `mask` 块；`run` 生成时抓取 `<OBJ>` 位置在最后一个 decoder 层输出（final norm 之前）的隐状态（`generate_ids(..., capture_hidden=...)`，并按 `config.quant` 做 FWHT 逆旋转还原 `w8` 的残差旋转基），给每个 `obj_boxes` 条目返回一个 `[H, W]` float32 概率图（`result.masks`，CLI `--masks DIR` 写 PNG、`--no-masks` 关闭），未移植 `highres_refine` 精修。板端实测（`.4`，`w8` + 1,024-patch 视觉塔）：COCO val2017 子集 `person` detection P=0.940 / R=0.743 / F1=0.830 / meanIoU=0.855，`car`+`bus` P=0.800 / R=0.667 / F1=0.727，`count_box` 18/30 完全正确，`count_point` 18/30，`point` 点精度 0.976 / 实例召回 0.781；8 张图的 coarse mask recall@0.5 = 0.818、mean best IoU = 0.696（与主机官方引擎 0.818 / 0.719 持平）；图像行结束处保存 KV 前缀使同图多任务 prefill 从 2.44 s 降到 91–214 ms、`point` / `count_point` / `count_box` 平均耗时降 14–27%；`tests/test_llm_wevisone_board.py`（5 项）与 `tests/test_llm_wevisone.py` 在 `.4` 通过（27 passed / 1 skipped），在 `.14` 加 `address_space_split=2` 通过（26 passed / 2 skipped）。`fp16` 在 8 GB RK3588 板上跑不起来：4.07 GB 权重超出单 NPU 地址空间 4 GB（`Bad address`），`--address-space-split 8` 虽然能加载但推理时被内核 OOM 杀死。11 项任务矩阵在 `.4`、`.14` 两块板上均跑通且输出一致；`.14` 已同步 premerge 视觉塔与 mask 解码器。见 `docs/LLM.md`。
 - **WeVisOne-VL 多图批量提速与分核结论**。`rcdl.llm.load(..., vision_core=...)`、`wevisone.run(..., vision_core=...)` 与 `python -m rcdl.llm.wevisone --batch DIR` / `--vision-core` 让一个进程按目录顺序处理多张图并复用已加载的视觉塔与 mask 引擎（`--masks DIR` 时按图名分子目录）。`.14` 上连续 3 张不同 COCO 图做 `segmentation`：首图 11.03 s，第 2/3 张 5.93 / 6.04 s（换图降 45%；首图视觉编码比稳态多约 3.9 s 是一次性 NPU 初始化）。分核并行实测否决：视觉单核 4.05–4.36 s（全部核 2.72 s），LLM 单核 decode 1680 ms（全部核 900 ms），`vision_core=0` / `npu_core=1` 的 detection 8.04 s（全部核 6.02 s）。另在 8 图 COCO 子集用主机官方引擎分别解码 s1 与 coarse 做收益判定：s1 0.818 / 0.715、coarse 0.818 / 0.719（recall@0.5 / mean best IoU），逐 GT 差 −0.004、两分支像素掩码 IoU@0.5 平均 0.973，确认不移植 `highres_refine`。**等分辨率（448²/196 token）复测与 prefill 根因**：把 RCDL 输入对齐到 RKNN2 预处理（expand2square + cv2 448²，grid 28×28、196 图像 token），4 图检测框互检 IoU 0.95–0.997、GT IoU 0.95–0.99，稳态差距 0.66 s / 17.8%；同样 230 token 下 RCDL prefill 0.79 s vs RKLLM 0.125 s，证明差距与 token 数无关，根因是 rnpu 的块卷积在大 M 下的编排与 vendor 运行时有差距（micro-bench 证明权重流送在 M≤64 已达 DDR 极限、int8 计算引擎健康）；14 组加载参数扫描（prefill_chunk/overlap/npu_attention/threads）确认默认值已最优。见 `docs/LLM.md`。见 `docs/LLM.md`。
 - **LLM `Timing` 细分诊断与 SiLU 提速**。`Timing` 新增 `io_sync_ms`（NPU 输入输出路径里 cache 维护
@@ -40,12 +37,104 @@ RCDL 的所有重要变更都记录在这里。格式遵循 [Keep a Changelog](h
   前缀复用）vs RKNN2 3.44 s，且像素级 mask 只有 RCDL 提供。见 `docs/LLM.md`。
 
 ### 修复
+
 - **WeVisOne-VL 的批量 CLI、mask 解码与生成上限**。`python -m rcdl.llm.wevisone --batch DIR` 现在每个进程只加载
   一次模型（`_load_model`），不再每张图 `load()` 一次；`MaskDecoder.decode` 对超过编译 `queries=8` 的目标按 8
   个一组分批调用并拼接 mask（此前第 9 个框直接 `ValueError`）；`wevisone.run` 与 CLI 的 `max_new_tokens` 默认值
   从 512 对齐参考引擎的 4096。`rcdl.llm.w4_export` 改为纯主机 CLI（`--checkpoint/--images/--out/--processor`/
   `--device`，去掉硬编码路径与导入副作用，默认 36 样本），文档把 w4 标为实验档并写入逐任务实测数字。
 - **GCC 10 下从源码构建失败**。`src/llm/json_text.h` 使用浮点 `std::to_chars`，而 libstdc++ 自 GCC 11 才提供；现在 `__cpp_lib_to_chars` 未定义时改用 `printf` 实现的最短往返科学计数，GCC 10.2 上通过语法与数值检查。
+
+## [0.15.0] - 2026-12-30
+
+### 新增
+
+- **Qwen3-VL 支持**（RK3588，W4）。`convert.py` 转换 `Qwen3VLForConditionalGeneration`，视觉编码器导出 DeepStack 的多路特征，C++、Python 和 `rcdl-cli --image` 都能用，一次可以看多张图。我们用 Qwen3-VL-4B-Instruct 在 8 GB 的 RK3588 上测过；不提供转换好的权重，请[自己转换](docs/LLM.zh.md#qwen3-vl)。W4 是实验性的，要另外准备校准过的 GPTQ 权重；RK3576 不支持 W4，请用 W8。来自 [#16](https://github.com/ruisv/rcdl/pull/16)（感谢 crouchggj）。
+- **Sage-Decision-1.5 支持**。`SageDecider`（`include/rcdl/llm/sage.h`）加载转换后的 Sage-Decision-1.5 目录，按参考 `inference.py` 的提示、答案符号词表、温度校准和回答 JSON 回答带名字的 `choice` / `noul` / `score` 问题，请求可带图片；`convert.py` 转换 Qwen3.5 主干并把提示注意力与决策常量记录在 `model.json` 的 `decision` 块，`rcdl-cli --decide` 自动选用它。
+- **Qwen-Audio-3.1-Jev-Tiny 支持**。`JevDecider`（`include/rcdl/llm/jev.h`）在 CPU 上运行 Whisper log-mel 前端、音频编码器/适配器和决策头，Qwen3.5 文本主干在 NPU 上运行；`convert.py` 把音频权重写入 `audio.safetensors` 并在 `model.json` 记录 `audio` 块；支持 SDK 简单请求与 Transformers 决策 pipeline 请求，`rcdl-cli --decide` 自动选用它。
+- **Unlimited-SVG 支持**。`UnlimitedSvgGenerator`（`include/rcdl/llm/unlimited_svg.h`）把一张图片贪心解码为 SVG 文本：视觉塔（SAM ViT-B、CLIP ViT-L/14、projector）和文本 prefill 的线性层可用 `vision_npu/`、`text_npu/` 图在 NPU 上以 float16 运行，也可回退到纯 CPU；`convert.py` 转换 DeepSeek-V2 风格 MoE 文本模型与视觉塔，`python -m rcdl.llm.unlimited_svg_npu` 导出 NPU 图；分词器新增 DeepSeek 的 Split 切分，权重读取支持 BF16；`rcdl-cli --image ... -p "SVG:"` 默认最多生成 4096 token。本条与 Sage-Decision-1.5、Qwen-Audio-3.1-Jev-Tiny 两条来自 [#17](https://github.com/ruisv/rcdl/pull/17)（感谢 Smaug175）。
+- **轨迹、短时预测、越线和区域计数，不需要额外的模型（C++ 与 Python）。** `TrackHistory` 记录每个目标走过的路径，长度按点数和时间限制，长时间运行内存不增长。`LineCounter` 按方向和类别统计越线，`ZoneCounter` 报告谁进入、离开多边形区域、谁在里面、停留多久；框的抖动不会重复计数，两帧之间越过去的目标也能数到。`ByteTracker.predict(ahead_s)` 按当前速度给出之后某一时刻的框：固定摄像头大约一秒以内有用，移动的摄像头大约三分之一秒。`Overlay` 把路径、线、区域和计数画到解码帧（`frame.draw_overlay()`）或 numpy 图像（`rcdl.draw_overlay()`）上，同一个目标颜色不变。用法见 `docs/API.md`，完整程序见 `examples/track_count.py`。
+- **跟踪可以使用每帧的时间。** `tracker.process_frame(frame, time_us=frame.pts_us)`（C++：`TrackingPipeline::processAt()`、`ByteTracker::updateAt()`）让目标按实际经过的时间移动。摄像头、网络流或者会丢帧的程序应该传入时间，丢帧后位置更准。不传时结果和以前完全一样。没有时间的帧按一帧计算。
+- **大模型：`Model.reply()` 和 `rcdl.llm.client.reply()`。** 边写边返回，思考和正文分开；支持停止文本；结束后给出完整消息（含工具调用）、结束原因和 token 数（包括命中缓存的和用于思考的）；可以从任意线程取消。
+- **大模型：读长提示时也能取消。** `reply.cancel()`、批处理任务的 `close()`，以及 `generate_ids()` 和各个流式方法新增的 `cancelled=` 参数，都会让提示最多读完当前这一块（默认 64 个 token）就停下。以前要等整个提示读完。其他对话和已保存的完整前缀不受影响。C++ 对应 `Model::feedCancellable()` 和 `feedMixedCancellable()`。模型用 `front` 拆到两块板子上时，要等正在进行的这次读入结束。
+- **大模型服务器：客户端断开后，生成立即结束**，读提示时也是，不论是否流式、是否用 `--sequences`。以前只有流式请求在写下一段时才会发现。
+- `rcdl.llm.serve --write-timeout 秒数`（默认 30）：客户端长时间不接收数据时关闭连接。以前这样的客户端会一直占着模型，其他请求都得等。
+- **ROS 2：越线与区域计数节点 `track_counter`。** 从 `tracks` 收轨迹（`tracker` 节点的，或任何带编号的 `Detection2DArray`），在 `track_events` 上逐条发布事件，在 `track_counts` 上发布按类别的计数（新消息 `rcdl_msgs/TrackEvent`、`TrackCounts`），服务 `~/reset` 清零。节点被耽搁而丢失轨迹消息时，日志里有警告，`track_counts` 的 `messages_lost` 给出条数。不用 NPU，也不收帧。`vision.launch.py` 新增 `line:=`、`zone:=` 和 `paths:=`。原有的消息、action 和话题都没有变。
+- **ROS 2：`tracker` 可以使用帧的时间戳，也可以发布预测。** `use_stamps:=true` 适合相机、网络流和会丢帧的场合，默认关闭；`predict_ahead` 大于 0 时在 `predicted_tracks` 上发布之后若干秒的位置。`overlay` 可以画路径（`draw_paths`）和计数（`draw_counts`），默认都关闭。
+- `rcdl.Error`：RCDL 自己的异常类，是 `RuntimeError` 的子类，已有的 `except RuntimeError` 照样有效。`.code` 是底层返回的错误码（`RKNN_ERR_*`、`MPP_ERR_*` 等），RCDL 自己的检查是 -1。
+- 像素格式、视频编码和码率控制方式的名字不再区分大小写，`MediaReader.info["codec"]` 的值可以直接交给 `VideoDecoder`。ROS 的 `format` 和 `model_input` 参数也一样。
+- Python 的 `studio_range` 除了 `True`、`False`、`None`，也接受 `"studio"`、`"full"`、`"auto"`，即 `frame.yuv_range` 的值，可以直接转交。
+- Python：`VideoFrame.reset()`，与 `release()` 相同，名字与 C++ 一致。`JpegEncoder.encode()` 不写 `fmt` 时用构造时的格式；以前总是当作 `nv12`，编码器是别的格式时会报错。C++ 增加 `JpegEncoder::format()`。
+- 文档和头文件写明了哪些类同一时刻只能由一个线程使用，哪些操作可以同时进行。
+- **`MediaWriter` 可以限制等待网络的时间**：`timeout_ms`（C++ 是 `MediaWriterConfig::timeout_ms`）规定打开、一次 `write()` 或 `close()` 最多等多久，到时报错，之后这个 writer 不能再用。以前对方接了连接却不读数据时会一直等下去。默认 0，与以前相同；写文件不受影响。
+- **`.rnpu` 文件里记录了生成它的编译器版本**（`compiler` 字段）。格式号不变，0.14.0 能读新文件，新版也能读以前的文件。遇到更新的格式时，错误信息会说明要升级 RCDL；遇到过旧的格式，会说明要用 `scripts/rnpu` 重新编译。文件还可以列出它适用的芯片（`chips`），在别的芯片上拒绝加载；编译器目前不写这一项。
+- `.rnpu` 编译器：`fp16` 下，样本的取值接近激活函数查找表的上限时会提示；运行时会因芯片限制拒绝加载的文件，编译时就会警告。
+
+### 变更
+
+- **W4 语言模型加载快约十倍，读长输入也更快，结果逐位不变**。权重打包改用 NEON 和多线程，并省掉一份约 3.6 GB 的临时拷贝：同一块 8 GB 的 RK3588 上，文件已在缓存里时，加载 Qwen3-VL-4B 从 33–35 秒降到 3.2–3.3 秒。来自 [#16](https://github.com/ruisv/rcdl/pull/16)（感谢 crouchggj）。
+- **RK3588 上，用全部三个 NPU 核运行的 `.rnpu` Transformer 模型更快**。现有的模型文件不用重新转换。已发布的模型逐个比较过，输出都相同，只有 Depth Anything V2 metric indoor（ViT-S）输入随机噪声时有最多 0.005 的差别：现在用三个核与只用一个核的结果一致。token 序列上的线性层改用另一种方式读同一块内存，权重不用反复读那么多遍。RK3588 上（厂商内核 6.1，CPU 频率固定在最高）Qwen3.5-0.8B 和 LFM3-VL 的图像编码器、Depth Anything V2（518）耗时都少 16%，SigLIP 少 9%；测过的 27 个模型没有变慢的，有几个没有变化。只用一个核时，以及在 RK3576 上，这一项不起作用。`RCDL_NPU_FOLD_ROWS=0` 关闭。
+- **注意力在 NPU 上算的语言模型，读长输入稍快，结果逐位相同**。RK3588S 上 MiniCPM5-2B（W8）读输入的时间少 2.4%，生成速度不变。
+- **RCDL 自带的 NPU 运行时遇到不认识的 Rockchip 芯片会明确报错**。以前当作 RK3588 处理，任务会超时，NPU 会被驱动复位。RK3582、RK3583 按 RK3588 处理；第三个核没有启用的 RK3583 只用两个核（这些型号没有实测）。
+- `.rnpu` 模型：不能运行的核组合（例如核 0 加核 2）现在会报错，以前会不声不响地在核 0 上运行。
+- **没有权限使用 VPU，或者没有这个设备时，错误信息会直接说明**：给出设备节点、需要加入的组，以及容器里要把设备传进去。以前只有 `mpp_init failed: MPP_NOK`。`VideoDecoder`、`VideoEncoder`、`JpegEncoder` 和 `JpegDecoder` 都是这样。
+- **RK3588 上，高 64 行的 VP9 改用软件解码**，原因见“修复”。软件解码只输出 `nv12`；如果要求别的格式、关掉了 `software_fallback`，或者这个构建不带 FFmpeg，这样的码流现在会报错。
+- **`rcdl.llm.serve` 把客户端的输入结束当作断开。** 发完请求就关闭发送方向的客户端（`shutdown(SHUT_WR)`，例如 `nc -N`）以前能收到回答，现在请求会被取消。请在收到回答之前保持发送方向打开；常见的 HTTP 客户端（`curl`、`requests`、`openai`）本来就是这样。
+- **ROS 2 `overlay` 画轨迹时的颜色变了**，现在与 `rcdl.track_color` 一致，相邻编号更容易区分。检测框的颜色不变。
+- `python -m rcdl.llm.front` 监听网络时，会在标准错误输出上提醒：这个连接没有密码，也不加密。
+- **C++ 程序更新后都要重新编译。** `EnginePool`、`VideoAsyncConfig`、`MediaWriterConfig`、`Conv2dDesc` 和 `npu::Device` 多了成员。用到它们的旧程序（包括 `AsyncVideoDetectionPipeline` 和 `MediaWriter`，不传配置也算）不重新编译就换上新的库，会读写到对象之外的内存。Python 程序不受影响。
+- **RK3576：视频流水线处理 `.rnpu` 模型更快**。YOLOv8n（int8）处理 1080p H.264 从 163 帧/秒到 171，处理 4K H.265 从 130 到 143；YOLO11n 是 146 到 152 和 120 到 123（厂商内核，CPU 固定在最高频率）。有两处改动：画面由两个线程同时准备，对应芯片的两个 RGA 核；默认的上下文从 3 个改为 2 个，每个 NPU 核一个，也少占一份模型内存。`.rknn` 模型和其他芯片仍是 3 个，因为 `.rknn` 用 2 个反而更慢。`AsyncVideoDetectionPipeline` 和 `engine.video_detector()` 新增 `letterbox_threads`：0（默认）在 RK3576 上是两个线程（RK3588 见下一条），其他情况是一个，和以前一样；每多一个线程，多占用一张解码画面。结果仍按显示顺序给出。要用以前的设置，写 `workers=3, letterbox_threads=1`。来自 [#19](https://github.com/ruisv/rcdl/pull/19)（感谢 crouchggj）。
+- **RK3588：视频流水线用 `.rnpu` 模型处理 4K 更快**。画面默认由两个线程同时准备：4K H.265 上 YOLOv8n（int8）从 149 帧/秒到 195，YOLO11n 从 141 到 174；1080p 不变。代价是每帧的 CPU 时间变多，4K 时 YOLOv8n 多 32 %，YOLO11n 多 79 %；想省 CPU 就写 `letterbox_threads=1`。`.rknn` 模型用两个线程没有好处，仍是一个。由 [#19](https://github.com/ruisv/rcdl/pull/19) 促成（感谢 crouchggj）。
+- **RK3576：`.rknn` 模型也能在推理期间准备下一张画面**。YOLOv8n（int8）处理 1080p H.264 从 100 帧/秒到 103。`swap_input()`（C++：`Engine::swapInput()`）以前在 RK3576 上对 `.rknn` 总是返回 `False`，因为曾经有结果出错；原因在 0.13.0 里已经修好，这次重新验证过。视频流水线自动使用；不想多占一份输入缓冲，用 `prepared=0`。来自 [#19](https://github.com/ruisv/rcdl/pull/19)（感谢 crouchggj）。
+- **异步流水线和 `EnginePool` 的个数可以写 0**，这也是新的默认值：3 个上下文，RK3576 上的 `.rnpu` 模型是 2 个。上下文比核多时，下一个取的是最闲的核上的。来自 [#19](https://github.com/ruisv/rcdl/pull/19)（感谢 crouchggj）。
+- **RK3576：含 `Softmax` 的 `.rnpu` 模型用两个核运行时略快，结果逐位不变**。`Softmax` 的求最大值现在分到两个核上；量过 12 个模型，11 个快 0.5 % 到 2.8 %，1 个持平，例如 Depth Anything V2（室内，518）从 480.8 ms 到 467.1 ms，SigLIP 从 65.9 ms 到 64.9 ms。现有的模型文件不用重新转换。来自 [#20](https://github.com/ruisv/rcdl/pull/20)（感谢 crouchggj）。
+- **自己编译 `.rnpu`（`fp16`）：残差加法并入前面的卷积或线性层**，少读写一次内存。用全部的核，EdgeSAM 的图像编码器在 RK3588 上从 70.3 ms 到 64.3 ms，在 RK3576 上从 101.4 ms 到 93.3 ms；PP-OCRv6 识别是 10.5 到 10.0 ms 和 15.5 到 14.7 ms；Depth Anything V2 和 RF-DETR 快 1 % 到 2 %；D-FINE、YOLO11n 和 YOLO26n 基本不变。输出会有舍入量级的变化，精度平均不变。已发布的模型不变；要用到这一项，请更新 `scripts/rnpu` 并重新编译。来自 [#18](https://github.com/ruisv/rcdl/pull/18)（感谢 crouchggj）。
+- **自己编译 `.rnpu`（`fp16`）：输入通道超过 2048 的线性层默认分段计算**。`--ksplit-linear` 的默认值从关闭改为 2048。4304 → 1152、1024 个 token 的一层用全部的核，在 RK3588 上从 52.5 ms 到 7.4 ms，在 RK3576 上从 30.4 ms 到 9.2 ms。各段的和要舍入到 `fp16`，这样一层的误差从 4.4e-4 变为 5.4e-4，与普通卷积层同一量级。不足 64 个 token 的层不拆。`--ksplit-linear 0` 恢复以前的做法。已发布的模型不变；重新编译 Qwen3.5、LFM3-VL 的图像编码器时，输出会有这样的微小变化。由 [#18](https://github.com/ruisv/rcdl/pull/18) 促成（感谢 crouchggj）。
+- **自己编译 `.rnpu`（`fp16`）：大卷积更快**。量过 5×5 到 11×11 的 10 种卷积，用全部的核，RK3576 上耗时少 38 % 到 55 %，RK3588 上少 8 % 到 86 %。权重放不进 NPU 卷积缓冲的卷积本来就按输入通道切片计算，现在切得更小，例如 512 个输入通道的 7×7 每片 96 个，原来是 128 个。7×7、512 → 512、16×16 的一层用全部的核，在 RK3588 上从 5.0 ms 到 2.6 ms，在 RK3576 上从 10.8 ms 到 5.8 ms；这一层的误差从 5.7e-4 变为 6.1e-4。来自 [#18](https://github.com/ruisv/rcdl/pull/18)（感谢 crouchggj）。
+
+### 修复
+
+- **0.14.0 写明的已知限制：Spark-X2.6-4B 的输入超过 512 个 token 后结果可能是错的，现在修好了**。滑动窗口注意力的临时缓冲少算了窗口两端不满一组的部分，相邻的行互相覆盖，没有报错。只影响窗口为 512 的模型；LFM3、LFM3-VL 和 d1 的窗口是 256，不受影响。已经转换好的模型文件夹可以继续使用。
+- **用过 NPU 之后再 `fork()` 的程序，子进程可能卡住不动，或者崩溃**。子进程里没有父进程的 CPU 工作线程，运行时却还在等它们，退出时也会卡住。Python 的 `multiprocessing` 用 `fork` 方式启动时就会碰到。现在子进程会建立自己的工作线程，`fork()` 发生在第一次推理期间也没有问题。注意：NPU 设备和模型仍然不能跨进程共用，子进程要自己加载模型。以前的版本都有这个问题。
+- **损坏的 `.rnpu` 文件现在在加载时被拒绝**。以前很多数值不互相核对，例如 `Concat` 的几个输入加起来比输出还大，加载或运行时就会读写到缓冲之外：程序崩溃，或者内存被悄悄改坏。现在加载时检查每个算子的形状、轴、属性和常量是否与它的输出和缓冲相符，不符就报错并写明是哪个算子；需要的内存超过本机内存的文件也报错。模型自己算出来的下标（`GatherElements`、`ReverseSequence`）只能在运行时检查，越界时报错。已发布的模型文件都照常加载，不用重新转换。
+- **`fp16`：激活值远超转换时样本的范围，结果可能变成 `nan`**。查找表的输出最多 65504 步，超过的部分 NPU 写成无穷大，到了 CPU 上的下一个算子就成了 `nan`。现在 CPU 读到时保持表的最后一个值，已经转换好的文件也一样。其余结果逐位不变。
+- **int8 模型里，一维常量减去或除以卷积的输出时，结果可能是错的，而且不报错**。即 `c - x` 和 `c / x`，`c` 的形状是 `[C]`，`x` 是 `[1, C, H, W]` 且宽度碰巧等于通道数：按 ONNX 的规则 `c` 沿宽度，运行时却当成每个通道一个值。已发布的模型里没有这种情况。更新 RCDL 即可；用新的编译器重新转换，旧版运行时也能算对。
+- **视频和 JPEG 编解码：程序收到信号时，可能拿到没有解完或编完的画面，也可能一张都没有**。瑞芯微的内核驱动在等待硬件时遇到信号就提前返回，并且报告成功；定时器、性能分析工具或子进程结束的信号，如果落在 MPP 自己的线程上，就会这样。现在这些线程不再接收信号，由程序自己的线程处理；程序自己的信号设置不变，崩溃类信号照常送达。0.13.1 的已知限制里建议的做法（创建前屏蔽信号）不再需要，留着也没有害处。
+- **`ffmpeg-rcdl`：`rkmpp` 解码器和编码器有同样的问题**，也已修好，需要更新 `ffmpeg-rcdl` 包。
+- **C++：一个线程送数据时，另一个线程调用 `VideoDecoder::reset()`，H.265 可能卡住很久，`feed()` 也可能误报 `decode_put_packet failed: MPP_NOK`**（0.13.1 的已知限制）。现在两者可以同时进行：`reset()` 开始时 `feed()` 手里的数据算旧的，它的画面不会在 `reset()` 之后出现；`feed()` 返回 false 就是没有收下。
+- **4:1:1 的 JPEG，宽度除以 32 余 1 到 16 时，前 16 列的亮度是错的**（0.13.1 的已知限制）。现在是对的。
+- **RK3576：只有几百字节的 JPEG，偶尔有一张好的文件被拒**（0.13.1 的已知限制）。现在不会了；没有写完的文件照样被拒。
+- **RK3588 上高 64 行的 VP9，画面可能不对，也不报错**。VPU 在这个高度做帧间预测时会出错，错不错取决于它刚解过什么。更矮的 VP9 以前就用软件解码，现在 64 行的也是；RK3576 不受影响。
+- **视频编码：一张画面编码失败后，下一张现在总是关键帧**。以前有的失败之后没有关键帧，后面的画面参考了不存在的画面，要到下一个定期的关键帧才恢复。
+- **编码中有一张画面失败时，`VideoEncoder.flush()` 以前就此结束，后面已经编好的画面会丢掉**。现在跳过失败的那张，继续取完。ROS 2 的编码节点结束时报告的张数也不再包含失败的画面。
+- **损坏的 H.264 码流需要的帧缓冲可能超过原来的上限，那时解码会停住**。上限现在是解码器最多能占用的个数：H.264 40 个，其他格式 30 个，`extra_buffers` 另加（原来都是 26 个）。只有不加就会停住的码流才会用到；开始时的个数和完好码流用的内存不变。加到上限或内存不够时，`receive()` 给出明确的错误。
+- **Python：`MediaWriter.close()`（以及 `with` 结束时、对象被回收时）和 `VideoDecoder.reset()` 期间，其他线程可以继续运行**；以前网络慢时整个程序会停住。`MediaWriter` 的 `write()` 和 `close()` 可以来自不同的线程，C++ 也一样。
+- MJPEG：两张图片之间有不属于任何图片的字节时，后一张图片拿到的是这些字节的时间。现在是它自己第一个字节的时间。
+- 宽度是奇数的 JPEG 解成 `yuv420p` 时，`to_numpy()` 的数组末尾每行色度有一个字节没有赋值。现在是 128。
+- **错误信息会直接说明原因。** 没有权限使用 NPU 时，给出是哪个设备节点、需要加入哪些组、容器里要加什么参数；`.rnpu` 模型的路径写错时，直接说打不开这个文件，以前在没有 NPU 的机器上会报成没有 NPU。
+- **`rcdl.llm.serve --sequences`：同时要求停止文本和对数概率时，回答可能多带几个 token 的对数概率。** 它们属于停止文本之后已经生成、但没有交出的 token。文本一直是对的；不用 `--sequences` 时没有这个问题。
+
+以下几条只影响**自己用 `scripts/rnpu` 编译的模型**，0.14.0 及更早的版本都有。我们发布的模型不受影响。如果你的模型有所说的结构，请更新仓库里的 `scripts/rnpu` 并重新编译。
+
+- **某些常量被放到错误的维上，结果错误而且不报错**。ONNX 把常量与张量的最后几维对齐：在 `[1, C, H, W]` 的特征图上，`[C]` 沿宽度，`[C, 1]` 沿高度。编译器把它们当成每个通道一个值，只要宽度或高度碰巧等于通道数，就会出错：卷积后面的加、减、乘、除，以及 `PRelu`、`Max`、`Min` 和 `LayerNormalization` 的缩放与偏置；`fp16` 下，还有 token 序列上线性层后面的加法和乘法（行数碰巧等于特征数时）。PyTorch 导出的模型通常写成 `[C, 1, 1]`，不受影响。形状比归一化的维更小的 `LayerNormalization` 缩放（ONNX 允许）以前不能加载，现在可以。
+- **`fp16`：查表激活函数的输出经过 `Transpose`、`Split` 或 `Concat` 后，结果可能错误而且不报错**。`Sigmoid`、`Tanh`、`HardSwish`、GELU 等在 NPU 上的输出以查找表的步长为单位；在以下情况编译器把它当成了实际数值，结果会差几千倍或变成 `nan`：转置之后做乘法、加法或 `Softmax`；激活函数的输出直接作为注意力的 Q；`Split` 出的一段与其他张量 `Concat`。0.13.1 和 0.14.0 能发现其中一部分并停止编译（`a fault of this compiler`），其余的照样写出错误的文件。现在每个算子都声明它对输入的要求（单位、数值格式、排列方式），这些模型都能正确编译；写文件前还会对照成品文件检查一遍，不符就停止并报错。
+- **线性层与卷积类算子直接相邻时，结果可能错误而且不报错**。NPU 上，线性层把张量的最后一维当作通道，卷积、池化、`Resize` 等把第二维当作通道；两者读写同一个张量时，编译器没有转换。涉及 `fp16`（以及带 `--int8-linear` 的 `int8`），`[1, C, H, W]` 或 `[1, C, L]` 张量上的 `MatMul` 与这类算子相邻的模型。各维大小不同时，通常编译或加载时就报错；大小相等时结果是错的。现在编译器为每个张量记录排列方式，在需要时转换。
+- **`fp16`：`LayerNormalization` 的输入很小（最大值约 0.03 以下）时，输出全是 `nan`**。现在改用数值范围更大的 bf16 求和。
+- **opset 13 以下、`axis` 不是最后一维的 `Softmax` 在 `fp16` 下可能算错**（这些版本里它对从 `axis` 开始的所有维一起计算）。整数张量的 `MatMul` 也不再放到只能精确表示 2048 以内整数的 `fp16` 上。
+- **`fp16`，batch 为 2 到 8 时，有两种写法会算错而不报错**。一种是每个元素各有一份的常量通过 `Concat` 接到 batch 上：所有元素都用了第一份。另一种是运行时的操作数维数较少、第一维又恰好与 batch 一样长：它被当成 batch 拆开了。
+- **`fp16`：编译器自己生成的一些张量丢失了范围信息**，影响计算精度的选择。0.13.1 修好了 batch 拆分的情况；现在 `LayerNorm` 的最小方差、大卷积核的 patch 嵌入、大窗口平均池化、按通道归一化的中间张量和模型的输入也都有了范围。
+- **一些模型以前不能编译或编译出的文件不能运行，现在可以**：`int8` 下批次大于 1 的卷积和转置卷积（转置卷积在 `fp16` 下批次大于 8 时也一样）、长度 2 到 8 的一维向量乘以常量矩阵、对转置后的张量做 `Split`、对 `Split` 出的一段做 `Softmax` 或 `Concat`、没有写 `kernel_shape` 而后面跟着 `BatchNormalization` 或按通道乘法的卷积（`cpu` 精度）、含一维卷积的模型使用 `--equalize`。
+- **大模型：`npu_core=` 现在对图像编码器也有效**。以前只有语言部分用指定的核，编码器总是用全部的核。来自 [#20](https://github.com/ruisv/rcdl/pull/20)（感谢 crouchggj）。
+- `.rnpu` 编译器：模型里两个以上没有名字的节点要拆开时（例如两个宽 `MatMul`），编译失败，报 `two nodes with same node name`。
+- C++：RK3576 上直接使用 `npu::Conv2d` 并带 `add` 的程序，换绑加数的缓冲后，不相干的一个寄存器也被改写。`.rnpu` 模型不受影响。来自 [#20](https://github.com/ruisv/rcdl/pull/20)（感谢 crouchggj）。
+
+### 已知限制
+
+- **`VideoEncoder` 编不了的画面没有数据，也没有异常**：`receive()` 返回 `None`（C++ 返回 false），下一张是关键帧。已知只有一种情况：H.264，码率 2 Mbit/s 起，画面的亮度和颜色全是满幅随机数。之后的画面都完整。以前的版本也一样。需要给每个包配上原画面的时间时，请送一张、取一个，不要靠数包。
+- **RK3588 解不了没有颜色的 H.265**（只有亮度的 4:0:0 格式）：芯片对每一帧都报错，`VideoDecoder` 会抛出异常，说明一张画面也没有解出来。请改用普通的 4:2:0，黑白画面也可以这样编码。RK3576 可以解。以前的版本也一样。
+- **`VideoEncoder` 编 MJPEG 时不按 `bitrate_kbps` 控制码率**。用随包安装的 MPP，RK3588 上 CBR（默认）和 AVBR 每一张的质量都是 49；RK3576 上 CBR 从第二张起是 49，码率设得高时夹着 99，AVBR 从第二张起是 1，画面基本不能用；VBR 每一张都是起始质量（默认 80）。CBR 和 AVBR 的原因是 MPP 1.1.0 把 MJPEG 的质量上下限用反了。需要确定的画质时，请用 `rc="fixqp"` 并用 `qp` 指定质量（1 到 99），每一张都会照做。H.264、H.265 和单张 JPEG 不受影响。以前的版本也一样。
+- 0.14.0 的三条（FIXQP、RK3576 的 AV1 `aq-mode`、HDR AV1 的颗粒）和 0.13.1 的“隔行视频”仍然适用。
+- 0.13.1 写过的两条 `fp16` 限制仍适用：激活函数后面紧跟平均池化，结果整体偏大或偏小；两个张量的乘积本身超过 65504，结果里出现无穷大。绕开的办法见 0.13.1 的说明。
 
 ## [0.14.0] - 2026-12-28
 

@@ -2,6 +2,9 @@
 // results bit for bit (the scalar code is the engine's arithmetic before the kernels). Compiles on
 // an x86_64 host (scalar fallback) and on aarch64 (NEON).
 #include "cpu_kernels.h"
+#if defined(__aarch64__)
+#include "attention_layout.h"
+#endif
 
 #include <cmath>
 #include <cstdint>
@@ -168,6 +171,56 @@ void testRopeContiguous() {
   }
 }
 
+#if defined(__aarch64__)
+void testAttentionLayout() {
+  // NPU tensors are blocked by eight. Tail queries may cross a token
+  // boundary. Check the last KV head and the unused rows of short blocks.
+  std::mt19937 rng(777);
+  std::uniform_real_distribution<float> samples(-7.f, 7.f);
+  for (int D : {16, 128, 256, 512}) {
+    for (int group : {1, 3, 8, 16}) {
+      const int heads = 2 * group, M = 8 * group, valid = 7 * group;
+      const float scale = 1.f / std::sqrt(float(D));
+      std::vector<float> q(size_t(7) * heads * D);
+      std::vector<float16_t> packed(size_t(D) * M, 77), ref(size_t(D) * M);
+      for (float& v : q) v = samples(rng);
+      packQueries(q.data() + group * D, 7, heads, group, D, M, scale, packed.data());
+      for (int m = 0; m < valid; ++m)
+        for (int d = 0; d < D; ++d)
+          ref[(d / 8 * M + m) * 8 + d % 8] = float16_t(q[(m / group * heads + group + m % group) * D + d] * scale);
+      check(std::memcmp(packed.data(), ref.data(), packed.size() * 2) == 0, "packQueries layout");
+      constexpr int count = 7;
+      const int start = valid - count, d0 = D - 16;
+      for (int chunks : {1, 2, 5, 8, 9, 16}) {
+        std::vector<float16_t> ob(size_t(chunks) * M * D);
+        for (auto& v : ob) v = float16_t(samples(rng));
+        const size_t first = size_t(d0) * M + start * 8;
+        ob[first] = float16_t(-0.f);
+        float sums[count * 16];
+        sumValues(ob.data() + first, M, D, chunks, count, sums);
+        for (int gate : {0, 1, 2}) {
+          std::vector<float> got(count * 24, 99.f), want = got;
+          for (int i = 0; i < count; ++i) {
+            float sg[16];
+            for (float& g : sg) g = samples(rng);
+            const float inv = 1.f / (2.f + i), hg = gate == 2 ? samples(rng) : 1.f;
+            for (int d = 0; d < 16; ++d) {
+              const size_t at = first + size_t(d / 8) * M * 8 + i * 8 + d % 8;
+              float x = float(ob[at]);
+              for (int c = 1; c < chunks; ++c) x += float(ob[at + size_t(c) * M * D]);
+              const float o = x * inv;
+              want[i * 24 + d] = gate == 1 ? o * sg[d] : gate == 2 ? o * hg : o;
+            }
+            storeValues(sums, count, i, inv, gate == 1 ? sg : nullptr, hg, got.data() + i * 24);
+          }
+          check(same(got, want), "value chunk order and gate");
+        }
+      }
+    }
+  }
+}
+#endif
+
 }  // namespace
 
 int main() {
@@ -177,6 +230,9 @@ int main() {
   testRmsNorm();
   testAddNormed();
   testRopeContiguous();
+#if defined(__aarch64__)
+  testAttentionLayout();
+#endif
   if (failures == 0) {
     std::printf("cpu_kernels_test: ALL PASSED\n");
     return 0;

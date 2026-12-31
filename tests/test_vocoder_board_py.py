@@ -21,12 +21,13 @@ import wave
 import numpy as np
 import pytest
 
+import board_models as bm
+
 rcdl = pytest.importorskip("rcdl")
 
 _REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-_MODELS = os.environ.get("RCDL_MODELS", os.path.join(_REPO, "models"))
 _DATA = os.environ.get("RCDL_TTS_DATA", os.path.join(_REPO, "data", "tts"))
-_VOCOS = os.path.join(_MODELS, "vocos_16k_t256_fp16_rk3588.rknn")
+_VOCOS = bm.model_path("vocos_16k_t256_fp16_rk3588.rknn")
 _PARA = {
     "encoder": "paraformer_encoder_fp16_rk3588.rknn",
     "predictor": "paraformer_predictor_fp16_rk3588.rknn",
@@ -36,7 +37,7 @@ _PARA = {
 }
 
 pytestmark = pytest.mark.skipif(not os.path.exists(_VOCOS),
-                                reason="Vocos build missing (scripts/fetch_models.sh)")
+                                reason=bm.missing(_VOCOS))
 
 # The fp16 NPU build measures an audible-cell LSD of 0.17 and 0.32 dB on the
 # two reference mels. The bound keeps a 2x margin over the worse one.
@@ -103,9 +104,9 @@ def test_batch_dim_accepted(voc, cases):
 
 
 def test_round_trip_through_paraformer(voc, cases):
-    paths = {k: os.path.join(_MODELS, v) for k, v in _PARA.items()}
+    paths = {k: bm.model_path(v) for k, v in _PARA.items()}
     if not all(os.path.exists(p) for p in paths.values()):
-        pytest.skip("Paraformer build missing")
+        pytest.skip(bm.missing(*paths.values()))
     asr = rcdl.ParaformerAsr.from_files(paths["encoder"], paths["predictor"], paths["decoder"],
                                         paths["tokens"], paths["cmvn"])
     for name, (mel, _, text) in cases.items():
@@ -134,7 +135,7 @@ def test_context_must_leave_frames():
 
 
 def test_wrong_model_refused():
-    other = os.path.join(_MODELS, _PARA["encoder"])
+    other = bm.model_path(_PARA["encoder"])
     if not os.path.exists(other):
         pytest.skip("no other model to try")
     with pytest.raises(Exception, match="VocosVocoder"):

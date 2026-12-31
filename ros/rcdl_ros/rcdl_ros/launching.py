@@ -18,11 +18,13 @@ __all__ = ["container", "npu_cores"]
 _OLDER = ("humble", "iron", "jazzy", "kilted")
 
 
-def npu_cores(compatible="/proc/device-tree/compatible", devices="/sys/bus/platform/devices"):
-    """NPU cores of this board's chip, as rcdl.npu_core_count() counts them: 2 on an RK3576, 1 on an
-    RK356x, else 3. Where the device tree says nothing (Docker hides it), the NPU's own entry in sysfs does."""
+def npu_cores(compatible="/proc/device-tree/compatible", devices="/sys/bus/platform/devices",
+              cells="/proc/device-tree/npu@fdab0000/nvmem-cell-names"):
+    """NPU cores of this board's chip, as rcdl.npu_core_count() counts them: 2 on an RK3576 and on an
+    RK3588 whose third core is off (RK3583), 1 on an RK356x, else 3. Where the
+    device tree says nothing (Docker hides it), the NPU's own entry in sysfs does."""
     def cores(names):
-        for chips, n in (((b"3588",), 3), ((b"3576",), 2), ((b"3566", b"3568", b"3562"), 1)):
+        for chips, n in (((b"3588", b"3582", b"3583"), 3), ((b"3576",), 2), ((b"3566", b"3567", b"3568", b"3562"), 1)):
             if any(name.startswith(tuple(b"rockchip,rk" + c for c in chips)) for name in names):
                 return n
         return 0
@@ -40,7 +42,7 @@ def npu_cores(compatible="/proc/device-tree/compatible", devices="/sys/bus/platf
         lines = [k for u in glob.glob(os.path.join(devices, "*", "uevent")) for k in read(u).splitlines()]
         first = [k.partition(b"=")[2] for k in lines if k.startswith(b"OF_COMPATIBLE_0=")]
         found = cores([n for n in first if n.endswith(b"-rknpu") or b"-rknn-core" in n])
-    return found or 3
+    return 2 if found == 3 and b"cores" in read(cells).split(b"\0") else found or 3
 
 
 def container(nodes, name="rcdl", namespace=""):

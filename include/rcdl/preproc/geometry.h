@@ -6,6 +6,12 @@
 
 namespace rcdl {
 
+/// A point in a picture, in pixels.
+struct PointF {
+  float x = 0;
+  float y = 0;
+};
+
 /// The levels of the YUV SIDE of a conversion — not a one-way instruction.
 ///
 /// Video carries **studio-swing** YUV (Y in [16,235], chroma in [16,240]); models

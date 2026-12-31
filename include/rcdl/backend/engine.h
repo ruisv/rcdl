@@ -26,7 +26,8 @@ enum class NpuCore : int {
 };
 
 /// How many NPU cores this board's chip has: 3 on an RK3588, 2 on an RK3576, 1
-/// on an RK356x (from the device tree; 3 when it cannot be read).
+/// on an RK356x (from the device tree; 3 when it cannot be read). An RK3588 whose
+/// third core is off (RK3583) has 2.
 int npuCoreCount() noexcept;
 
 namespace detail {
@@ -90,6 +91,9 @@ struct EngineOptions {
   bool custom_ops = true;
 };
 
+/// THREADING: one thread at a time uses an Engine, and that counts the task objects and pipelines
+/// bound to it as well (a Detector reads the Engine's outputs). To run a model from several threads,
+/// give each a dup() of its own; dup() itself may be called while another thread is in infer().
 class Engine {
  public:
   using Options = EngineOptions;
@@ -163,8 +167,7 @@ class Engine {
   /// one that the next infer() reads, so ask for both beforehand, and during infer() write only to
   /// the one not in use. Never setInput() during infer(): it changes the picture being read. The
   /// second buffer is made by the first call. False, and nothing changes, when the model does not
-  /// read this input in place or there is no memory for a second buffer, and for an .rknn on the
-  /// RK3576. Not while infer() runs.
+  /// read this input in place or there is no memory for a second buffer. Not while infer() runs.
   bool swapInput(int i);
 
   /// Run one inference (blocking). Outputs are valid until the next infer().

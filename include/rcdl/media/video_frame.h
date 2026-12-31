@@ -34,6 +34,9 @@ class FrameCopies;
 /// touching the CPU caches. Reading them with the CPU therefore needs
 /// `syncStart()` / `syncEnd()` around the access; handing the fd to RGA or the
 /// NPU needs neither.
+///
+/// THREADING: a frame may be handed to another thread and released there, also while the decoder
+/// is at work; one thread at a time uses it.
 class VideoFrame {
  public:
   VideoFrame() = default;
@@ -58,7 +61,7 @@ class VideoFrame {
   std::uint64_t index() const noexcept { return index_; }
 
   /// Map the buffer for CPU access and open a coherency window. Returns the
-  /// mapped pointer. Pair with `endCpuAccess()`.
+  /// mapped pointer. Pair with `endCpuRead()`.
   const std::uint8_t* beginCpuRead();
   void endCpuRead();
 

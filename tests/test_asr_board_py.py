@@ -19,10 +19,11 @@ import wave
 import numpy as np
 import pytest
 
+import board_models as bm
+
 rcdl = pytest.importorskip("rcdl")
 
 _REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-_MODELS = os.environ.get("RCDL_MODELS", os.path.join(_REPO, "models"))
 _AUDIO = os.environ.get("RCDL_AUDIO", os.path.join(_REPO, "data", "audio"))
 _FILES = {
     "encoder": "paraformer_encoder_fp16_rk3588.rknn",
@@ -31,11 +32,11 @@ _FILES = {
     "tokens": "paraformer_tokens_8404.json",
     "cmvn": "paraformer_am.mvn",
 }
-_PATHS = {k: os.path.join(_MODELS, v) for k, v in _FILES.items()}
+_PATHS = {k: bm.model_path(v) for k, v in _FILES.items()}
 
 pytestmark = pytest.mark.skipif(
     not all(os.path.exists(p) for p in _PATHS.values()),
-    reason="Paraformer build missing (scripts/fetch_models.sh)")
+    reason=bm.missing(*_PATHS.values()))
 
 
 def _read(path):
@@ -161,9 +162,9 @@ def test_max_tokens_caps_the_output():
     assert len(got) <= 3
 
 
-_SHORT = [_PATHS[k].replace(k, k + "_t100", 1) for k in ("encoder", "predictor", "decoder")]
+_SHORT = [bm.model_path(_FILES[k].replace(k, k + "_t100", 1)) for k in ("encoder", "predictor", "decoder")]
 _short = pytest.mark.skipif(not all(os.path.exists(p) for p in _SHORT),
-                            reason="no 6 s window build (paraformer_*_t100_fp16_rk3588, scripts/fetch_models.sh)")
+                            reason=bm.missing(*_SHORT))
 
 
 @_short

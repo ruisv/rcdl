@@ -10,8 +10,10 @@
 //   media/    VideoDecoder · VideoEncoder · Jpeg (librockchip_mpp)
 //   tasks/    det · cls · pose · seg · obb · ocr · depth ... · VAD · wake word ·
 //             ASR · voice commands · TTS · vocoder
-//   tracks/   ByteTrack · ReID
+//   tracks/   ByteTrack · ReID · path history · line and zone counting · overlay
 //   pipeline/ sync / async detection · async video detection · tracking
+//
+// Not in here: llm/model.h and llm/sampler.h, the language models.
 
 #include "rcdl/version.h"
 #include "rcdl/core/status.h"
@@ -23,6 +25,7 @@
 #include "rcdl/preproc/rga.h"
 #include "rcdl/preproc/letterbox_cpu.h"
 #include "rcdl/preproc/letterbox.h"
+#include "rcdl/preproc/draw.h"
 #include "rcdl/media/video_frame.h"
 #include "rcdl/media/video_codec.h"
 #include "rcdl/media/jpeg_codec.h"
@@ -63,6 +66,9 @@
 #include "rcdl/tasks/video_tracker.h"
 #include "rcdl/tracks/byte_tracker.h"
 #include "rcdl/tracks/reid.h"
+#include "rcdl/tracks/track_history.h"
+#include "rcdl/tracks/counting.h"
+#include "rcdl/tracks/overlay.h"
 #include "rcdl/backend/engine_pool.h"
 #include "rcdl/pipeline/detection_pipeline.h"
 #include "rcdl/pipeline/async_detection_pipeline.h"

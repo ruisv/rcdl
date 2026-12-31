@@ -23,7 +23,7 @@ inline constexpr int kAllCores = 3;
 /// The core mask a layer built for `core` (0 .. coreCount()-1, or kAllCores)
 /// uses on `dev`.
 inline uint32_t coreMaskOf(int core, const Device& dev) {
-  return core == kAllCores ? (dev.isRk3576() ? 3u : 7u) : 1u << core;
+  return core == kAllCores ? (1u << dev.coreCount()) - 1u : 1u << core;
 }
 
 /// TaskCommands::share.

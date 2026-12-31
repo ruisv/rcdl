@@ -7,7 +7,9 @@ as well (its URL may carry credentials: it is never printed).
 """
 import os
 import re
+import signal
 import subprocess
+import time
 
 import numpy as np
 import pytest
@@ -55,6 +57,44 @@ def test_the_program_has_the_hardware_and_rcdl_in_it():
     assert "h264_rkmpp" in ff("-decoders").stdout and "h264_rkmpp" in ff("-encoders").stdout
     helps = ff("-h", "filter=dnn_detect").stdout
     assert re.search(r"\brcdl\b", helps) and "npu_core" in helps
+
+
+def test_the_codecs_threads_take_no_signals(bus_video, tmp_path):
+    """The vendor's driver ends a wait for the hardware at a signal and calls the picture done: no signal may
+    reach the threads of the codec library, which wait there. One decoder and one encoder are looked at."""
+    loop = str(tmp_path / "loop.mp4")  # (FFmpeg cannot play a bare .h264 again)
+    assert ff("-i", bus_video, "-c", "copy", loop).returncode == 0
+    p = subprocess.Popen([FFMPEG, "-hide_banner", "-nostats", "-nostdin", "-v", "error", "-re", "-stream_loop", "20", "-c:v", "h264_rkmpp",
+                          "-i", loop, "-c:v", "h264_rkmpp", "-f", "null", "-"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    want = {signal.SIGINT, signal.SIGTERM, signal.SIGALRM, signal.SIGCHLD, signal.SIGPROF, signal.SIGUSR1}
+    crash = {signal.SIGSEGV, signal.SIGBUS, signal.SIGFPE, signal.SIGILL, signal.SIGABRT}
+
+    def masks():
+        found = {}
+        for t in os.listdir(f"/proc/{p.pid}/task"):
+            try:
+                with open(f"/proc/{p.pid}/task/{t}/status") as f:
+                    s = dict(line.rstrip().split(":\t", 1) for line in f if line.startswith(("Name", "SigBlk")))
+            except OSError:
+                continue  # ended meanwhile
+            if s["Name"].startswith("mpp"):
+                mask = int(s["SigBlk"], 16)
+                found[s["Name"], t] = {n for n in range(1, 65) if mask >> (n - 1) & 1}
+        return found
+
+    try:
+        time.sleep(3)  # both are at work by then
+        assert p.poll() is None, p.stderr.read()[-2000:]
+        found = masks()
+    finally:
+        p.kill()
+        p.communicate()
+    names = {name for name, _ in found}
+    # (the encoder's thread is mpp_enc_... or mpp_h264e_..., by the library's version)
+    assert any("dec" in n for n in names) and any("enc" in n or "h264e" in n for n in names), names
+    for who, mask in found.items():
+        assert want <= mask, who
+        assert not mask & crash, who
 
 
 def boxes_by_ffmpeg(video, decoder, conf):

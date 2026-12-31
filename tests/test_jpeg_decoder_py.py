@@ -10,9 +10,11 @@ import pytest
 
 rcdl = pytest.importorskip("rcdl", reason="build the module on the board first")
 cv2 = pytest.importorskip("cv2", reason="OpenCV makes the JPEGs and is what they are compared with")
+from test_jpeg_formats import no_vpu_here  # noqa: E402
+
 if not hasattr(rcdl, "JpegDecoder"):
     pytest.skip("built without MPP", allow_module_level=True)
-if not rcdl.mpp_available():
+if no_vpu_here():
     pytest.skip("needs the VPU", allow_module_level=True)
 
 SIZES = [(640, 480), (634, 474), (1920, 1080)]  # (the second is smaller than its strides)
@@ -106,6 +108,41 @@ def test_yuv420p_is_planar(sampling, size):
 
 
 @pytest.mark.parametrize("fmt", ["nv12", "yuv420p"])
+@pytest.mark.parametrize("sampling", list(SAMPLING))
+@pytest.mark.parametrize("width", [320, 321, 333, 336, 337, 352, 641, 1000, 1009])
+def test_every_width(width, sampling, fmt):
+    """The blocks of 4:1:1 are 32 pixels wide and the lines a multiple of 16: the first pixels were the end of the
+    line before when the width is 1 to 16 more than a multiple of 32."""
+    data = jpeg(colours(width, 240), sampling)
+    frame = decode(rcdl.JpegDecoder(fmt), data, red_and_blue(width, 240))
+    assert (frame.width, frame.height) == (width, 240)
+    b, g, r = [c.astype(float) for c in np.moveaxis(cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR), -1, 0)]
+    wide = width // 2 * 2
+    y, u, v = planes(frame) if width == wide else (frame.to_numpy()[:240], None, None)
+    want = 0.299 * r + 0.587 * g + 0.114 * b
+    assert np.abs(y[:, :width] - want).max() <= 6
+    if u is not None:
+        for plane, full in ((u, (b - want) / 1.772 + 128), (v, (r - want) / 1.402 + 128)):
+            assert np.abs(plane - full.reshape(120, 2, width // 2, 2).mean((1, 3))).max() <= 12
+
+
+def test_a_tiny_file_is_never_refused():
+    """The RK3576 refused about one in a thousand of these."""
+    decoder = rcdl.JpegDecoder()
+    options = [cv2.IMWRITE_JPEG_QUALITY, 60, cv2.IMWRITE_JPEG_OPTIMIZE, 1, cv2.IMWRITE_JPEG_RST_INTERVAL, 3]
+    data = cv2.imencode(".jpg", grey(96, 16), options)[1].tobytes()
+    assert len(data) < 400
+    dirty, first = red_and_blue(96, 16), None
+    for _ in range(6000):
+        decoder.decode(dirty).release()
+        frame = decoder.decode(data)
+        assert frame is not None, "refused"
+        first = frame.to_numpy().copy() if first is None else first
+        assert np.array_equal(frame.to_numpy(), first)
+        frame.release()
+
+
+@pytest.mark.parametrize("fmt", ["nv12", "yuv420p"])
 @pytest.mark.parametrize("how", ["VideoDecoder", "MediaReader"])
 def test_a_stream_may_change_between_grey_and_colour(how, fmt, tmp_path):
     w, h = 640, 480
@@ -133,3 +170,23 @@ def test_a_stream_may_change_between_grey_and_colour(how, fmt, tmp_path):
         frame.release()
         n += 1
     assert n == len(images)
+
+
+@pytest.mark.parametrize("size", [(321, 240), (333, 235)])
+@pytest.mark.parametrize("colour", [True, False])
+def test_an_odd_width_keeps_both_planes_and_the_rest_is_grey(size, colour):
+    w, h = size
+    frame = rcdl.JpegDecoder("yuv420p").decode(jpeg((colours if colour else grey)(w, h)))
+    assert frame is not None
+    tight = frame.to_numpy()
+    full = frame.to_numpy(keep_stride=True)
+    ws, hs = frame.width_stride, frame.height_stride
+    assert tight.shape == (h + h // 2, w)
+    assert np.array_equal(tight[:h], full[:h, :w])
+    uv = full[hs:].reshape(2, hs // 2, ws // 2)
+    used = uv[:, :h // 2, :w // 2].ravel()
+    chroma = tight[h:].ravel()
+    assert np.array_equal(chroma[:used.size], used)
+    assert chroma.size - used.size == h // 2
+    assert (chroma[used.size:] == 128).all()
+    frame.release()

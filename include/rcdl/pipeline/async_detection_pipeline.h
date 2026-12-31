@@ -16,10 +16,10 @@ class EnginePool;  // backend/engine_pool.h
 
 /// Threading and pool settings for AsyncDetectionPipeline.
 struct AsyncConfig {
-  /// NPU contexts, and therefore worker threads. 3 matches RK3588's core count;
-  /// use 1 to get an ordinary pipeline with a background infer stage. On an
-  /// RK3576 (two cores) the third shares core 0.
-  int workers = 3;
+  /// NPU contexts, and therefore worker threads. 0: three, except for an .rnpu
+  /// on an RK3576, where two, one per core, are faster (an .rknn is faster with
+  /// three there too). 1 gives an ordinary pipeline with a background infer stage.
+  int workers = 0;
   /// Pin worker i to NPU core i. This is what turns N contexts into N times the
   /// throughput on a small model — leaving it to the driver's Auto scheduling
   /// measurably does not.
@@ -32,8 +32,7 @@ struct AsyncConfig {
   /// context a second input buffer, and lets a picture wait in it instead of with the caller.
   /// No picture waits there while a context is free, so a live source loses no time as long as the
   /// NPU keeps up; when it does not, results come slightly later than with 0.
-  /// (Without effect for a model whose image is not read by the NPU itself, and for an .rknn on the
-  /// RK3576.)
+  /// (Without effect for a model whose image is not read by the NPU itself.)
   /// -1: none here, one in AsyncVideoDetectionPipeline.
   int prepared = -1;
 };
@@ -72,6 +71,8 @@ struct AsyncConfig {
 ///   }
 ///   p.finish();
 ///   while (p.next(dets)) { /* the last in-flight results */ }
+///
+/// THREADING: one thread may submit while another takes the results; not two for either.
 class AsyncDetectionPipeline {
  public:
   /// Duplicate `engine` into a pool of `async.workers` contexts and start them.
@@ -131,6 +132,8 @@ class AsyncDetectionPipeline {
   const PipelineConfig& config() const noexcept { return cfg_; }
   DetectHead head() const noexcept { return cfg_.head; }
   int workers() const noexcept;
+  /// Whether the model is an .rnpu, run by RCDL's own NPU backend; false: an .rknn, by librknnrt.
+  bool openNpu() const noexcept;
   /// Frames submitted but not yet drained.
   int inFlight() const;
 

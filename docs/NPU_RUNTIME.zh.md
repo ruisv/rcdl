@@ -85,7 +85,7 @@ RCDL 的 NPU 运行时在 RK3588 的 NPU 上运行 `.rnpu` 模型。`.rnpu` 文�
 
 | | |
 |---|---|
-| SoC | RK3588 和 RK3588S（三个核：0、1、2）以及 RK3576（两个核：0、1），已验证。RK3576 的卷积和 DPU 寄存器与 RK3588 不同，所以有自己的任务生成代码（`src/npu/conv.cc` 和 `src/npu/eltwise.cc` 里的 `rk3576…`）；芯片型号从设备树读取。不支持 RK356x：`Device::open` 会拒绝并说明是哪种芯片。 |
+| SoC | RK3588 和 RK3588S（三个核：0、1、2）以及 RK3576（两个核：0、1），已验证。RK3576 的卷积和 DPU 寄存器与 RK3588 不同，所以有自己的任务生成代码（`src/npu/conv.cc` 和 `src/npu/eltwise.cc` 里的 `rk3576…`）；芯片型号从设备树读取。RK3588S2 / J / M 按 RK3588 处理，RK3576S / J / M 按 RK3576 处理。RK3582 和 RK3583 也按 RK3588 处理；厂商驱动不启用第三个核时（RK3583），RCDL 只用两个核。这些型号都没有实测过。不支持 RK356x 和其他 Rockchip 芯片：`Device::open` 会拒绝并说明是哪种芯片。读不到设备树时（某些容器里）当作 RK3588。 |
 | 内核 | 带 rknpu DRM 驱动的瑞芯微 BSP 6.1 内核。已在 6.1.118 和 6.1.141 内核上用 rknpu 0.9.8 验证，也在 rknpu-rcdl 上验证过。不支持主线内核（`rocket` 驱动）。 |
 | 驱动接口 | `src/npu/rknpu_abi.h` 中的结构体与 rknpu 0.9.x 一致，其大小在编译期检查。运行时会读取驱动版本（`Device::driverVersion()`），但不会拒绝其他版本。 |
 | 设备节点 | rknpu 驱动的一个 DRM 节点，以读写方式打开。不给路径时，运行时依次尝试 `/dev/dri/renderD128` 到 `renderD191`，然后是 `/dev/dri/card0` 到 `card15`。 |
@@ -445,6 +445,9 @@ CPU 内核（`src/npu/cpu_ops.cc`、`src/npu/cpu_index.cc`）都是 float32 的�
       或一行需要按列分带时，选用这种方式；
     - 按列分带，第 b 个带放在核 b mod 3 上：一行需要按列分带、但卷积核太少不够分组（或卷积是
       depthwise）时使用。
+  - 在 RK3588 上，一行 M 个像素的 1x1 卷积（M 个 token 上的线性层）如果改读成 h 行、每行 w 个像素（M = h x w）
+    能减少取权重的任务，就先这样改：内存不变，长行不再需要按列分带，测试过的所有已发布模型输出都相同。用
+    `RCDL_NPU_FOLD_ROWS=0` 关闭。
   - 转置卷积按输入行拆分。带有按输出行或列系数的卷积在核 0 上运行。
   - 最大池化和上采样按通道组拆分；`Add` 和 `DpuOp` 按行分带。
 
@@ -456,6 +459,7 @@ CPU 内核（`src/npu/cpu_ops.cc`、`src/npu/cpu_index.cc`）都是 float32 的�
 | `Core012`、`All` | 全部三个核（`kAllCores`） |
 | `Auto`（默认） | 本进程中 Engine 最少的那个核（数量相同时取编号最小的），在 Engine 创建时选定 |
 | `Core01` | 核 0 或核 1 中 Engine 较少的那个 |
+| 其他组合，例如核 0 加核 2 | 拒绝 |
 
 `Engine::assignedCore()`（Python 中为 `assigned_core`）给出结果：0、1、2，或者 3 表示三核。
 多个 `Auto` 的 Engine 会分散到各个核上：三个 YOLOv8n Engine 从全部挤在核 0 上的每秒 81 帧，
@@ -508,7 +512,7 @@ CPU 内核（`src/npu/cpu_ops.cc`、`src/npu/cpu_index.cc`）都是 float32 的�
 
 运行时读取格式 3 和格式 4。格式 4 就是格式 3 加上对重复数据块的引用。格式 2 是只有 `Network`
 读取的旧布局。其他任何格式号都会失败，报
-`.rnpu format N (this runtime reads formats 3 and 4)`。
+`.rnpu format N, ... (this version reads formats 3 and 4)`。
 
 ### 带标签的值
 
@@ -557,6 +561,7 @@ CPU 内核（`src/npu/cpu_ops.cc`、`src/npu/cpu_index.cc`）都是 float32 的�
 | `nodes` | 映射的列表 | 所有算子，按执行顺序 |
 | `inputs` | 映射的列表 | 模型的输入，按顺序 |
 | `outputs` | int 的列表 | 输出张量的 id，按顺序 |
+| `chips` | 字符串的列表，可选 | 文件是为哪些芯片编译的（`rk3588`、`rk3576`）；在其他芯片上运行时会拒绝加载。编译器目前不写这一项：没有时表示两种都可以 |
 
 ### 张量
 
@@ -1000,6 +1005,7 @@ onnxruntime 对比（见[调试与性能分析](#调试与性能分析)）。`sc
 | `RCDL_NPU_LEAKY_LUT` | 关 | 设置：int8 LeakyReLU 走查找表，而不是 BN 阶段精确的 PReLU | 构建第一个卷积时 | 对比、调试 |
 | `RCDL_NPU_UCLAMP` | 0（关） | 0..1024 之间的 N：调度器的最低利用率（uclamp_min），每次运行期间作用于运行模型的线程，工作线程则从启动起一直生效。内核或权限不允许时静默不生效。 | 每个进程一次 | 调优；默认关闭，因为实测没有更好 |
 | `RCDL_NPU_SPIN` | 开 | `0`：运行期间空闲的工作线程睡眠而不是自旋。占用的 CPU 更少，在 `schedutil` 下运行更慢。 | 每个进程一次 | 调优 |
+| `RCDL_NPU_FOLD_ROWS` | 开 | 仅 RK3588。`0`：M 个 token 上的线性层始终按一行 M 个像素运行。默认情况下，分到各核上运行的这种层，如果改成 h 行、每行 w 个像素能减少取权重的任务，就这样读。`all`：只用一个核的模型也这样做，其中有些模型会略微变慢。在测试过的所有已发布模型上，三种设置的输出相同。 | 构建第一个卷积时 | 对比、调优 |
 | `RCDL_NPU_BIG_CORES` | 开 | `0`：不把运行线程和工作线程绑定到快核 | 每个进程一次 | 调优 |
 | `RCDL_NPU_KEEP_AWAKE` | 关 | 任何非空且不为 `0` 的值：一个空闲优先级的线程，绑定到处理 NPU 中断最多的 CPU（依据 `/proc/interrupts` 中的 `.npu` 行），在模型运行期间及其后 2 ms 内自旋，让下一个中断到来时那个 CPU 处于唤醒状态 | 每个进程一次 | 调优；见下文 |
 
@@ -1129,7 +1135,7 @@ python3 -c "import numpy as np; r = np.load('model.npz'); np.save('in0.npy', r['
 | `no rknpu DRM node found under /dev/dri (is the rknpu kernel module loaded?)` | 打不开任何 rknpu 驱动的节点：驱动没有加载、内核是主线内核（`rocket`），或者用户无权打开节点（扫描时会跳过打不开的节点）。见[系统要求](#系统要求)。 |
 | `open /dev/dri/renderDN: Permission denied` | 显式给出的路径用户无权打开 |
 | `/dev/dri/cardN is not an rknpu DRM node` | 显式给出的路径属于别的驱动 |
-| `X is not an .rnpu file`、`.rnpu format N (this runtime reads formats 3 and 4)` | 不是这个运行时能读的文件。格式 2 来自 `scripts/npu_compile.py`，由 `Network` 读取；请用 `scripts/rnpu` 重新编译。 |
+| `X is not an .rnpu file`、`.rnpu format N, ... (this version reads formats 3 and 4)` | 不是这个运行时能读的文件。格式 2 来自 `scripts/npu_compile.py`，由 `Network` 读取；请用 `scripts/rnpu` 重新编译。 |
 | `truncated model file`、`corrupt model file (...)`、`missing field 'NAME'` | 文件损坏，或者文件和运行时来自不同版本 |
 | `RCDL npu cpu: operator X is not supported` | 这个运行时没有该 CPU 节点的内核 |
 | `NpuConv -> T: ... does not fit the convolution buffer`、`value V does not fit register field F` | 按编译结果，这个层硬件无法承接，在加载时发现 |

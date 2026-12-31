@@ -49,9 +49,9 @@ Rockchip 官方给的是三套互不相干的 C 库：`librknnrt`（NPU，闭源
 - **真正的零拷贝。** 解码帧、RGA、NPU 输入张量、编码器共用同一块 dma-buf，中间没有 `memcpy`。
 - **FFmpeg 里也有。** `ffmpeg-rcdl`：FFmpeg 加上板子的硬解硬编、RGA 和 NPU 检测与分类，一条命令从 RTSP 相机到带框的 MP4，帧不离开硬件缓冲（[说明](ffmpeg/README.md)）。
 - **IP 相机和容器文件直接进来。** RTSP、RTMP、SRT、HLS 网络流和 MP4、MKV、MPEG-TS 等文件由 FFmpeg 的 libavformat 拆包，VPU 解码，帧照样是 dma-buf，直接进 RGA 和 NPU；直播流低延迟、断开自动重连，帧带着码流标明的颜色范围和矩阵；画面按显示顺序给出，VPU 解不了的码流（如 RK3576 上的 VP8）自动改用 CPU 解（[说明](docs/API.md#containers-and-network-streams)）。
-- **ROS 2 里也是零拷贝。** 相机、硬解码 / 硬编码（含 JPEG）、RGA，以及 NPU 上的检测（YOLO、RF-DETR、旋转框）、实例 / 语义分割、姿态、深度、双目、跟踪、分类、人脸（含按图库认人）、文字识别都是标准的 ROS 2 节点，且都是受管（生命周期）节点；帧在节点之间不拷贝，跨进程也一样：一跳 0.8 ms，与分辨率无关（标准图像消息在 1080p 是 24 ms）。另有唤醒词、语音识别、语音合成和语言模型节点，一条 launch 就是一个语音助手。conda 一步安装，与 RoboStack 的 ROS 2 Jazzy 或 Lyrical 并列；用 apt 装的 ROS 2 也可以从源码编译（[说明](docs/ROS2.zh.md)）。
+- **ROS 2 里也是零拷贝。** 相机、硬解码 / 硬编码（含 JPEG）、RGA，以及 NPU 上的检测（YOLO、RF-DETR、旋转框）、实例 / 语义分割、姿态、深度、双目、跟踪（含越线与区域计数）、分类、人脸（含按图库认人）、文字识别都是标准的 ROS 2 节点，且都是受管（生命周期）节点；帧在节点之间不拷贝，跨进程也一样：一跳 0.8 ms，与分辨率无关（标准图像消息在 1080p 是 24 ms）。另有唤醒词、语音识别、语音合成和语言模型节点，一条 launch 就是一个语音助手。conda 一步安装，与 RoboStack 的 ROS 2 Jazzy 或 Lyrical 并列；用 apt 装的 ROS 2 也可以从源码编译（[说明](docs/ROS2.zh.md)）。
 - **三个 NPU 核都用上。** 异步流水线把帧分给各个核，1080p H.264 → YOLOv8n 约 233 fps（RK3588S），结果与同步版逐帧一致且保序。
-- **结果可复现。** 每个解码器都有 numpy 参考测试，整套约 2100 个测试，覆盖板上的完整硬件路径、编译器和运行时。RK3588 上那些文档没写的坑（RGA 的 4 GB 限制、两代 RGA 核缩放结果不一致等）已经替你踩过，见 [`docs/RGA.md`](docs/RGA.md)。
+- **结果可复现。** 每个解码器都有 numpy 参考测试，整套约 6600 个测试，覆盖板上的完整硬件路径、编译器和运行时。RK3588 上那些文档没写的坑（RGA 的 4 GB 限制、两代 RGA 核缩放结果不一致等）已经替你踩过，见 [`docs/RGA.md`](docs/RGA.md)。
 
 ## 安装
 
@@ -185,7 +185,7 @@ target_link_libraries(app PRIVATE rcdl::rcdl)
 | 稠密光流 | `engine.flow_estimator()` | NeuFlow v2 |
 | ×4 超分 | `engine.upscaler()` | Real-ESRGAN Compact |
 | 全景驾驶（检测 + 可行驶区域 + 车道线） | `engine.anchor_detector()` · `engine.segmenter()` | YOLOP |
-| 多目标跟踪 | `engine.tracker()` | ByteTrack + BoT-SORT 外观关联 |
+| 多目标跟踪、轨迹与短时预测、越线和区域计数 | `engine.tracker()` · `rcdl.TrackHistory` · `rcdl.LineCounter` · `rcdl.ZoneCounter` | ByteTrack + BoT-SORT 外观关联；计数在 CPU 上，不需要额外的模型（[示例](examples/track_count.py)） |
 | 唤醒词 | `rcdl.KeywordSpotter` | sherpa-onnx zipformer KWS（中英） |
 | 语音端点检测 | `rcdl.SileroVad` · `rcdl.VadSegmenter` | Silero VAD v6 |
 | 语音识别 | `rcdl.ParaformerAsr` | Paraformer-large（中文） |
