@@ -30,7 +30,8 @@ def wv():
         pytest.skip("RCDL_LLM_WEVISONE is not a WeVisOne-VL / Qwen3-VL model with its encoder attached")
     pytest.importorskip("PIL")
     mod = pytest.importorskip("rcdl.llm", reason="rcdl not importable (build on the board first)")
-    model = mod.load(MODEL, max_context=2048)
+    split = int(os.environ.get("RCDL_LLM_ADDRESS_SPACE_SPLIT", "0") or 0)
+    model = mod.load(MODEL, max_context=2048, address_space_split=split)
     yield model
     del model
     gc.collect()

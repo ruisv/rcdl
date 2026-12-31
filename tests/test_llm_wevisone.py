@@ -4,6 +4,7 @@ import os
 import pathlib
 import sys
 
+import numpy as np
 import pytest
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -45,6 +46,23 @@ def test_prompts_follow_the_checkpoint_family():
         "Locate all the instances that match the following description: cat. dog."
     )
     assert wv.build_prompt("freeform", "What is in the picture?") == "What is in the picture?"
+
+
+def test_image_prefix_end_covers_the_image_rows():
+    assert wv._image_prefix_end([1, 2, 3]) == 0
+    assert wv._image_prefix_end([1, -5, -5, -5, 4, 5]) == 4
+    assert wv._image_prefix_end([1, -5, -5, 4, -6, -6, -6, 7]) == 7
+    assert wv._image_prefix_end([-7, -7]) == 2
+
+
+def test_explicit_none_body_is_an_empty_answer_without_a_warning():
+    r = wv.parse_result("<ref>person</ref><box>none</box>", "detection", width=640, height=425)
+    assert not r.rejected and r.objects == [] and r.obj_boxes == []
+    assert r.warnings == []
+    r2 = wv.parse_result("<ref>person</ref><point>none</point>", "count_point")
+    assert r2.warnings == []
+    r3 = wv.parse_result("<ref>person</ref><box>garbage</box>", "detection")
+    assert r3.warnings == ["reply produced no parseable box / point"]
 
 
 def test_unknown_task_is_rejected():
@@ -326,6 +344,59 @@ def _fake_mask_model(*, with_premerge=True, reply=None, hidden=None, logits=None
         chat_format = types.SimpleNamespace(parse_reply=lambda text, **kw: {"content": text})
 
     return FakeModel(), seen_inputs, calls
+
+
+
+def test_capture_hidden_takes_the_last_layer_output_before_the_final_norm():
+    """A mask decoder reads the last decoder layer's residual stream (pre final norm), not
+    last_hidden() (the final norm's output): generate_ids(capture_hidden=...) keeps the former."""
+    try:
+        from rcdl.llm import Model
+    except Exception as exc:  # the compiled extension is absent on a plain host checkout
+        pytest.skip(f"rcdl.llm extension not available: {exc}")
+
+    class Inner:
+        speculative = False
+
+        def __init__(self):
+            self.on = False
+            self.calls = []
+
+        def capture_layers(self, on):
+            self.calls.append(bool(on))
+            self.on = bool(on)
+
+        def layer_outputs(self):
+            # [layers, tokens fed, hidden]: after layer 0 and after layer 1 (the last layer)
+            return np.arange(2 * 1 * 3, dtype=np.float32).reshape(2, 1, 3) + 10.0
+
+        def feed_sample(self, ids, sampler):
+            return 9
+
+    m = object.__new__(Model)
+    m._m = Inner()
+    m._ctx = []
+    m.last_hidden_captures = []
+    out = list(Model._decode(m, 5, None, set(), 2, None, -1, {5}))
+    assert out == [5, 9]
+    assert m._m.calls == [True, False] and not m._m.on
+    assert len(m.last_hidden_captures) == 1
+    token, hidden = m.last_hidden_captures[0]
+    assert token == 5 and hidden.dtype == np.float32
+    assert np.array_equal(hidden, np.array([13.0, 14.0, 15.0], np.float32))  # layers[-1, 0]
+
+def test_unrotate_hidden_undoes_the_converter_hadamard_signs():
+    fwht = wv.fwht
+    n = 2048
+    manifest = {"config": {"quant": {"rotation": True, "residual_blocks": [1, n], "seed": 0}}}
+    rng = np.random.default_rng(0)
+    s0 = rng.integers(0, 2, n) * 2 - 1
+    x = np.random.default_rng(7).standard_normal(n).astype(np.float32)
+    rotated = (fwht(x.astype(np.float64) * s0) / np.sqrt(n)).astype(np.float32)
+    assert np.allclose(wv._unrotate_hidden(rotated, manifest), x, atol=2e-5)
+    assert np.array_equal(wv._unrotate_hidden(x, {}), x)
+    with pytest.raises(ValueError):
+        wv._unrotate_hidden(x, {"config": {"quant": {"rotation": True, "residual_blocks": [2, n]}}})
 
 
 def test_mask_decoder_decode_pads_queries_and_returns_probabilities():

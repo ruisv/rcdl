@@ -77,6 +77,7 @@ _BARE = re.compile(
 _BOX = re.compile(r"<box>(.*?)(?:</box>|$)", re.DOTALL | re.IGNORECASE)
 _COORD = re.compile(r"<(\d{1,4})>")
 _NONE = re.compile(r"^\s*(?:none|no|nothing)\s*$", re.IGNORECASE)
+_EMPTY = re.compile(r"<(?:box|point)>\s*(?:none|nothing)\s*</(?:box|point)>", re.IGNORECASE)
 _OBJ = re.compile(r"<OBJ>", re.IGNORECASE)
 
 
@@ -310,7 +311,7 @@ def parse_result(
     boxes, raw = parse_obj_boxes(text)
     if _OBJ.search(text) and not boxes:
         warnings.append("reply contains <OBJ> but no valid xyxy box precedes it")
-    if not objects and not boxes:
+    if not objects and not boxes and not _EMPTY.search(text):
         warnings.append("reply produced no parseable box / point")
     return VisualTaskResult(
         task=task,
@@ -388,6 +389,45 @@ def _resize_bilinear(planes: "np.ndarray", height: int, width: int) -> np.ndarra
     bot = a[:, y1][:, :, x0] * (1 - wx)[None, None, :] + a[:, y1][:, :, x1] * wx[None, None, :]
     out = top * (1 - wy)[None, :, None] + bot * wy[None, :, None]
     return np.ascontiguousarray(out, dtype=np.float32)
+
+
+
+def _unrotate_hidden(hidden: np.ndarray, manifest: Optional[dict]) -> np.ndarray:
+    """A captured layer output in a converted model's rotated residual basis -> the checkpoint's
+    own basis.
+
+    The w8 converter (default) rotates the residual stream by Q = diag(s0) H_n / sqrt(n)
+    (``config.quant.rotation``); the layer outputs the engine captures are in that rotated
+    basis, while the mask decoder's weights expect the checkpoint's basis.  For a plain
+    Hadamard rotation (``residual_blocks = [1, n]``) the signs are the first draw of the
+    converter's RNG seeded with ``config.quant.seed``; the inverse is x H diag(s0) / sqrt(n).
+    """
+    q = ((manifest or {}).get("config") or {}).get("quant") or {}
+    x = np.asarray(hidden, dtype=np.float32)
+    if not q.get("rotation"):
+        return x
+    blocks = q.get("residual_blocks") or []
+    if len(blocks) != 2 or int(blocks[0]) != 1:
+        raise ValueError(f"residual rotation blocks {blocks} are not a plain Hadamard rotation")
+    n = int(blocks[1])
+    if x.size != n:
+        raise ValueError(f"hidden size {x.size} does not match the residual rotation width {n}")
+    rng = np.random.default_rng(int(q.get("seed", 0)))
+    s0 = rng.integers(0, 2, n).astype(np.float64) * 2 - 1
+    return (fwht(x.astype(np.float64)) * s0 / np.sqrt(n)).astype(np.float32)
+
+
+def fwht(x: np.ndarray) -> np.ndarray:
+    """Fast Walsh-Hadamard transform along the last axis (length a power of two)."""
+    x = np.asarray(x, dtype=np.float64).copy()
+    h = 1
+    while h < x.shape[-1]:
+        y = x.reshape(*x.shape[:-1], -1, 2, h)
+        a = y[..., 0, :].copy()
+        y[..., 0, :] += y[..., 1, :]
+        y[..., 1, :] = a - y[..., 1, :]
+        h *= 2
+    return x
 
 
 class MaskDecoder:
@@ -515,6 +555,17 @@ def _image_size(image: Any, width: int, height: int) -> tuple[int, int]:
     raise ValueError("image has no size; pass width and height")
 
 
+
+def _image_prefix_end(ids: Sequence[int]) -> int:
+    """The length of the part of a prompt's ids that prompts on the same image(s) share: the
+    system text and every image's rows, up to the end of the last image's run (0: no image)."""
+    end = 0
+    for i, t in enumerate(ids):
+        if t < 0 and (i + 1 == len(ids) or ids[i + 1] != t):
+            end = i + 1
+    return end
+
+
 def _mask_decoder(model, core: Optional[int] = None) -> Optional[MaskDecoder]:
     """The model's mask decoder, when it has one attached (model.json "mask"); cached on it."""
     spec = (getattr(model, "manifest", None) or {}).get("mask")
@@ -577,12 +628,17 @@ def run(
     generation_kwargs.setdefault("repetition_penalty", 1.05)
     generation_kwargs.setdefault("top_k", 50)
     generation_kwargs.setdefault("top_p", 0.95)
+    ids = None
+    if decoder is not None or hasattr(model, "chat_ids"):
+        ids = model.chat_ids(messages)
+        # Save the context after the image's rows: the next task on the same image resumes from
+        # them and prefills only its own text prompt (the image rows are the bulk of a prefill).
+        prefix = _image_prefix_end(ids)
+        generation_kwargs.setdefault("save_at", prefix or model.system_length(messages, ids))
+        generation_kwargs.setdefault("keep_at", model.turn_length(messages, ids))
     if decoder is None:
         response = model.chat(messages, max_new_tokens=max_new_tokens, **generation_kwargs)
         return parse_result(response, task, width=w, height=h, prompt=prompt)
-    ids = model.chat_ids(messages)
-    generation_kwargs.setdefault("save_at", model.system_length(messages, ids))
-    generation_kwargs.setdefault("keep_at", model.turn_length(messages, ids))
     out = list(model.generate_ids(ids, max_new_tokens=max_new_tokens,
                                   capture_hidden=[decoder.obj_token], **generation_kwargs))
     text = model.decode(out)
@@ -597,7 +653,9 @@ def run(
         result.warnings.append(f"pre-merge grid {tuple(pre.shape[2:])} does not match the decoder's "
                                f"{decoder.grid}; masks were not decoded")
         return result
-    t_seg = [hidden for token, hidden in model.last_hidden_captures if token == decoder.obj_token]
+    manifest = getattr(model, "manifest", None) or {}
+    t_seg = [_unrotate_hidden(hidden, manifest)
+             for token, hidden in model.last_hidden_captures if token == decoder.obj_token]
     count = min(len(result.obj_boxes), len(t_seg))
     if count:
         result.masks = decoder.decode(image, result.obj_boxes[:count], t_seg[:count], pre)

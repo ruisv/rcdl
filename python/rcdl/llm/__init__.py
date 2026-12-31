@@ -325,10 +325,10 @@ class Model:
         its log probability under the model's own distribution (before temperature, penalties,
         bias and grammar) and the `logprobs` most likely alternatives; decoding then goes one
         token a step (no speculative steps), since each step's logits are read. capture_hidden:
-        token ids whose final hidden state (the final norm's output at the token's own position,
-        [hidden] float32) is kept: after the generation, last_hidden_captures holds (token,
-        hidden) in emission order, one per emitted captured token (decoding then goes one token a
-        step too). A mask decoder reads it at its <OBJ> markers."""
+        token ids whose hidden state at the token's own position is kept -- the last decoder
+        layer's output before the final norm ([hidden] float32), which is what a mask decoder
+        reads: after the generation, last_hidden_captures holds (token, hidden) in emission
+        order, one per emitted captured token (decoding then goes one token a step too)."""
         g = self._prepare(prompt_ids, max_new_tokens=max_new_tokens, temperature=temperature, top_k=top_k,
                           top_p=top_p, min_p=min_p, repetition_penalty=repetition_penalty,
                           presence_penalty=presence_penalty, frequency_penalty=frequency_penalty,
@@ -402,7 +402,8 @@ class Model:
                 continue
             if cut == 0 and tuple(self._ctx) in self._saved:
                 kept = kept or not system  # (resumed from that very save)
-            elif 0 < cut < len(todo) and todo[cut - 1] >= 0 and todo[cut] >= 0:
+            elif 0 < cut < len(todo) and (todo[cut - 1] >= 0 or todo[cut] >= 0):
+                # (a cut between text tokens, or right after an image's rows -- not inside one)
                 self._feed(todo[:cut], images=images)
                 self._ctx.extend(todo[:cut])
                 self.save_context(system=system)
@@ -548,10 +549,19 @@ class Model:
                         nxt = self._m.sample(sampler)
                         continue
                 nxt = toks[-1]
+            elif capture and cur in capture:
+                # (before the final norm: the last decoder layer's residual stream, which is
+                # what the mask decoder reads; last_hidden() is the final norm's output)
+                self._m.capture_layers(True)
+                try:
+                    nxt = self._m.feed_sample([cur], sampler)
+                    layers = self._m.layer_outputs()
+                finally:
+                    self._m.capture_layers(False)
+                self.last_hidden_captures.append((cur, np.array(layers[-1, 0], dtype=np.float32)))
+                self._ctx.append(cur)
             else:
                 nxt = self._m.feed_sample([cur], sampler)
-                if capture and cur in capture:
-                    self.last_hidden_captures.append((cur, np.array(self._m.last_hidden(), dtype=np.float32)))
                 self._ctx.append(cur)
 
     def stream(self, prompt: str, **kw) -> Iterator[str]:
