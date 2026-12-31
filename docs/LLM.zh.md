@@ -1451,12 +1451,13 @@ python -m rcdl.llm.vision attach wevisone-vl-2b-w8 out/vision_576.rnpu
 
 - **没有像素级 mask。** `segmentation` 与 `matting` 只返回框和 `<OBJ>` 标记；RCDL 不运行 WeVisOne 的 mask 解码器，
   所以没有 mask 输出。`obj_boxes` 与 `raw_boxes` 留给单独运行它的调用方。
-- **板端数字只是速度与格式检查。** 在 RK3588 板上用转换后的 `w8` 模型和 1,024-patch 视觉编码器（`--patches 1024`）
-  实测：加载约 14 s，峰值内存约 5 GB。全部 11 项任务在 `data/images/bus.jpg`（810×1080）或 640×480 的 OCR 图上跑通：
-  热态 `detection`（person 与 bus）约 3.3 s（首次调用另加 10–13 s 图像编码），`point` 2.3 s、`segmentation` 1.9 s、
-  `matting` 3.4 s、`count_point` 3.0 s、`ocr` 13.8 s、`freeform` 7.0 s。每条回复都解析成功、无警告、无拒绝，框与图面
-  相符；但这里不做精度基准，精度数字以腾讯为准。`tests/test_llm_wevisone_board.py` 在板上用 `RCDL_LLM_WEVISONE`
-  指向转换后的目录通过，`tests/test_llm_wevisone.py` 用转换后的分词器通过。`fp16` 未在板上实测。
+- **板端数字只是速度与格式检查。** 在两块 RK3588 板上用转换后的 `w8` 模型和 1,024-patch 视觉编码器（`--patches 1024`）
+  实测：全部 11 项任务在 `data/images/bus.jpg`（810×1080）或 640×480 的 OCR 图上跑通，两板输出的框一致。
+  权重文件已在页缓存时加载约 2 s，否则 14–16 s；峰值内存 4.7–5.8 GiB。热态 `detection`（person 与 bus）约 3.3 s
+  （首次处理一张图另加 10–13 s 图像编码），`point` 2.3–2.6 s、`segmentation` 1.9–2.2 s、`matting` 3.4–3.8 s、
+  `count_point` 3.0–3.2 s、`ocr` 13.8–14.6 s、`freeform` 7.0–7.3 s。每条回复都解析成功、无警告、无拒绝，标签与图面
+  相符；但这里不做精度基准，精度数字以腾讯为准。`tests/test_llm_wevisone_board.py` 与 `tests/test_llm_wevisone.py`
+  在板上用 `RCDL_LLM_WEVISONE`、`RCDL_WEVISONE_TOKENIZER` 指向转换后的目录通过（16 项）。`fp16` 未在板上实测。
 - **`w8` 与 `fp16`**；Qwen3-VL 的实验性 `w4` GPTQ 路径不从原始检查点生成。
 - **一次一张图**，不支持视频。
 - **许可证**：Apache-2.0，见检查点仓库的 `LICENSE`。
