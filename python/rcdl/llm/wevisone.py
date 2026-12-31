@@ -26,9 +26,14 @@ extended vocabulary (the coordinate and shape tokens above): convert it with
 ``python -m rcdl.llm.convert`` and attach its vision tower with ``python -m rcdl.llm.vision``
 (see docs/LLM.md).
 
-The pixel / alpha branch (`segmentation`, `matting`) is *not* produced here: RCDL does not
-yet run WeVisOne's 9.6M-parameter mask decoder.  The parser still exposes ``obj_boxes``
-(normalized xyxy) and the ``<OBJ>`` positions so a caller can run that decoder separately.
+The pixel / alpha branch (`segmentation`, `matting`) runs WeVisOne's 9.6M-parameter coarse
+mask decoder on the NPU (``MaskDecoder``, an ``.rnpu`` compiled from the checkpoint's
+``mask_decoder.pt`` sidecar): for those tasks the language model sees the image resized to
+the decoder's pre-merge grid (448 x 448 for the 28 x 28 build), the reply's ``<OBJ>`` markers'
+hidden states and the normalized boxes it wrote are fed to the decoder with the vision
+encoder's pre-merge features, and ``VisualTaskResult.masks`` carries one float32 [H, W]
+probability map per box.  A model without a mask decoder still parses ``obj_boxes`` and
+``<OBJ>`` so a caller can run that decoder separately.
 """
 from __future__ import annotations
 
@@ -36,8 +41,11 @@ import argparse
 import json
 import os
 import re
+import sys
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Optional, Sequence
+
+import numpy as np
 
 
 # Released checkpoint task prompts.  `segmentation` and `matting` request the
@@ -108,6 +116,7 @@ class VisualTaskResult:
     warnings: list[str] = field(default_factory=list)
     obj_boxes: list[list[float]] = field(default_factory=list)
     raw_boxes: list[list[int]] = field(default_factory=list)
+    masks: list = field(default_factory=list)  # pixel tasks: float32 [H, W] probabilities, one per obj box
 
     @property
     def empty(self) -> bool:
@@ -314,6 +323,180 @@ def parse_result(
     )
 
 
+# ---- mask decoder --------------------------------------------------------------
+def _load_rgb(image: Any) -> np.ndarray:
+    """A path, a PIL image or an HxWx3 uint8 RGB array -> HxWx3 uint8 RGB."""
+    if isinstance(image, np.ndarray) and image.ndim == 3 and image.shape[2] == 3:
+        return np.ascontiguousarray(image if image.dtype == np.uint8 else image.astype(np.uint8))
+    try:
+        from PIL import Image
+    except ImportError:  # pragma: no cover
+        import cv2
+        a = cv2.imread(str(image), cv2.IMREAD_COLOR)
+        if a is None:
+            raise ValueError(f"cannot read image {image!r}")
+        return np.ascontiguousarray(a[:, :, ::-1])
+    img = image if hasattr(image, "convert") else Image.open(image)
+    return np.ascontiguousarray(np.asarray(img.convert("RGB")))
+
+
+def _resize_rgb(rgb: np.ndarray, height: int, width: int) -> np.ndarray:
+    """HxWx3 uint8 RGB -> height x width uint8 RGB (PIL's bicubic, as the decoder's reference)."""
+    if rgb.shape[:2] == (height, width):
+        return rgb
+    try:
+        from PIL import Image
+    except ImportError:  # pragma: no cover
+        import cv2
+        return np.ascontiguousarray(cv2.resize(rgb, (width, height), interpolation=cv2.INTER_CUBIC))
+    return np.ascontiguousarray(np.asarray(Image.fromarray(rgb).resize((width, height), Image.BICUBIC)))
+
+
+def _sigmoid(x: np.ndarray) -> np.ndarray:
+    """A logistic sigmoid over any shape (no overflow at large magnitudes)."""
+    x = np.asarray(x, dtype=np.float32)
+    pos, neg = x >= 0, x < 0
+    out = np.empty_like(x)
+    out[pos] = 1.0 / (1.0 + np.exp(-x[pos]))
+    ex = np.exp(x[neg])
+    out[neg] = ex / (1.0 + ex)
+    return out
+
+
+def _resize_bilinear(planes: "np.ndarray", height: int, width: int) -> np.ndarray:
+    """[Q, h, w] -> [Q, height, width] float32, bilinear with corners not aligned (torch's
+    F.interpolate(mode='bilinear', align_corners=False)): what the decoder reference resizes its
+    probability maps to the photo with."""
+    a = np.asarray(planes, dtype=np.float32)
+    if a.ndim == 2:
+        a = a[None]
+    q, h, w = a.shape
+    if (h, w) == (height, width):
+        return np.ascontiguousarray(a, dtype=np.float32)
+
+    def taps(dst, src):
+        y = (np.arange(dst, dtype=np.float64) + 0.5) * (src / dst) - 0.5
+        y = np.clip(y, 0.0, src - 1.0)
+        lo = np.floor(y).astype(np.int64)
+        hi = np.minimum(lo + 1, src - 1)
+        frac = (y - lo).astype(np.float32)
+        return lo, hi, frac
+
+    y0, y1, wy = taps(height, h)
+    x0, x1, wx = taps(width, w)
+    top = a[:, y0][:, :, x0] * (1 - wx)[None, None, :] + a[:, y0][:, :, x1] * wx[None, None, :]
+    bot = a[:, y1][:, :, x0] * (1 - wx)[None, None, :] + a[:, y1][:, :, x1] * wx[None, None, :]
+    out = top * (1 - wy)[None, :, None] + bot * wy[None, :, None]
+    return np.ascontiguousarray(out, dtype=np.float32)
+
+
+class MaskDecoder:
+    """WeVisOne-VL's coarse mask decoder, compiled for the NPU as an ``.rnpu`` (``model.json``
+    "mask").
+
+    Inputs (in order): the photo resized to ``image_size`` x ``image_size`` (RGB, [0, 1], NCHW),
+    the vision encoder's pre-merge features for layers ``premerge_layers`` ([1, C, g, g] each),
+    ``queries`` [hidden] vectors (the language model's hidden state at each ``<OBJ>``) and
+    ``queries`` normalized xyxy boxes.  Output: ``queries`` [S/2, S/2] coarse logits.  The
+    decoder is compiled for one pre-merge grid ``grid`` x ``grid``; the language model must see
+    an image with that patch grid (``side`` = grid x patch pixels a side)."""
+
+    def __init__(self, model_dir: str, spec: dict, core: Optional[int] = None):
+        self.spec = dict(spec)
+        self.path = os.path.join(model_dir, spec["file"])
+        self.patch = int(spec.get("patch", 16))
+        self.grid = int(spec.get("grid", 28))
+        self.image_size = int(spec.get("image_size", 1024))
+        self.queries = int(spec.get("queries", 8))
+        self.layers = int(spec.get("layers", 4))
+        self.obj_token = int(spec["obj_token"])
+        self.premerge_layers = list(spec.get("premerge_layers", []))
+        self._core = core
+        self._engine = None
+
+    @property
+    def side(self) -> int:
+        """The language-model image side whose patch grid the decoder was built for."""
+        return self.grid * self.patch
+
+    @property
+    def engine(self):
+        if self._engine is None:
+            from .. import Engine, NpuCore
+            core = {None: NpuCore.ALL, 0: NpuCore.CORE_0, 1: NpuCore.CORE_1, 2: NpuCore.CORE_2}[self._core]
+            engine = Engine(self.path, core)
+            want = self.layers + 3  # image, pre-merge features, t_seg, boxes
+            if engine.num_inputs != want or engine.num_outputs != 1:
+                raise ValueError(f"mask decoder: {engine.num_inputs} inputs / {engine.num_outputs} outputs, "
+                                 f"expected {want} / 1")
+            self._engine = engine
+        return self._engine
+
+    def decode(self, image: Any, boxes01: Sequence[Sequence[float]], t_seg: Sequence[Any],
+               premerge: Any) -> list[np.ndarray]:
+        """The photo (path, PIL image or RGB array), normalized xyxy boxes, the ``<OBJ>`` hidden
+        states and the image's pre-merge features -> one float32 [H, W] probability map per box,
+        in the photo's own size."""
+        rgb = _load_rgb(image)
+        h, w = rgb.shape[:2]
+        count = min(len(boxes01), len(t_seg))
+        if count <= 0:
+            return []
+        if count > self.queries:
+            raise ValueError(f"{count} masks past the decoder's {self.queries} queries a call")
+        pre = np.asarray(premerge)
+        if pre.ndim != 4 or pre.shape[0] < self.layers or tuple(pre.shape[2:]) != (self.grid, self.grid):
+            raise ValueError(f"pre-merge features {pre.shape}: expected [{self.layers}, C, {self.grid}, {self.grid}]")
+        s = self.image_size
+        img = _resize_rgb(rgb, s, s).astype(np.float32) / np.float32(255.0)
+        inputs = [np.ascontiguousarray(img.transpose(2, 0, 1)[None], dtype=np.float32)]
+        inputs += [np.ascontiguousarray(pre[k][None], dtype=np.float32) for k in range(self.layers)]
+        t = np.zeros((self.queries, int(np.asarray(t_seg[0]).size)), np.float32)
+        b = np.zeros((self.queries, 4), np.float32)
+        for i in range(count):
+            t[i] = np.asarray(t_seg[i], dtype=np.float32).reshape(-1)
+            b[i] = np.asarray(boxes01[i], dtype=np.float32).reshape(4)
+        inputs += [t, b]
+        out = np.asarray(self.engine.infer(inputs)[0], dtype=np.float32)
+        if out.ndim < 3 or out.shape[0] < count:
+            raise ValueError(f"mask decoder output {out.shape}: expected [{self.queries}, h, w]")
+        probs = _sigmoid(out[:count])
+        return [m for m in _resize_bilinear(probs, h, w)]
+
+
+def attach_mask(model_dir: str, rnpu: str, *, grid: int = 28, queries: int = 8,
+                image_size: int = 1024, layers: int = 4) -> dict:
+    """Copy a compiled mask decoder into a converted WeVisOne-VL model directory and record it
+    in model.json ("mask").  The vision encoder must have been exported with pre-merge outputs
+    (``python -m rcdl.llm.vision export --premerge``) and attached."""
+    import hashlib
+    import shutil
+    mpath = os.path.join(model_dir, "model.json")
+    with open(mpath, encoding="utf-8") as f:
+        m = json.load(f)
+    special = m.get("tokenizer", {}).get("special", {})
+    if "<OBJ>" not in special:
+        raise ValueError("this model's tokenizer has no <OBJ> token (not a WeVisOne-VL model)")
+    vis = m.get("vision", {})
+    if vis.get("kind") != "qwen3_vl" or int(vis.get("premerge", 0)) < int(layers):
+        raise ValueError("the vision encoder lacks pre-merge outputs: export it with --premerge and attach it first")
+    dst = os.path.join(model_dir, os.path.basename(rnpu))
+    if os.path.abspath(dst) != os.path.abspath(rnpu):
+        shutil.copyfile(rnpu, dst)
+    digest = hashlib.sha256()
+    with open(dst, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            digest.update(block)
+    m["mask"] = {"file": os.path.basename(rnpu), "image_size": int(image_size), "grid": int(grid),
+                 "queries": int(queries), "layers": int(layers), "patch": 16,
+                 "obj_token": int(special["<OBJ>"]),
+                 "premerge_layers": list(vis.get("premerge_layers", []))}
+    m.setdefault("files", {})[os.path.basename(rnpu)] = digest.hexdigest()
+    with open(mpath, "w", encoding="utf-8") as f:
+        json.dump(m, f, indent=1, ensure_ascii=False)
+    return m["mask"]
+
+
 # ---- inference adapter ---------------------------------------------------------
 def _image_size(image: Any, width: int, height: int) -> tuple[int, int]:
     if width and height:
@@ -332,6 +515,18 @@ def _image_size(image: Any, width: int, height: int) -> tuple[int, int]:
     raise ValueError("image has no size; pass width and height")
 
 
+def _mask_decoder(model, core: Optional[int] = None) -> Optional[MaskDecoder]:
+    """The model's mask decoder, when it has one attached (model.json "mask"); cached on it."""
+    spec = (getattr(model, "manifest", None) or {}).get("mask")
+    if not spec:
+        return None
+    dec = getattr(model, "_wv_mask", None)
+    if dec is None or getattr(model, "_wv_mask_path", None) != model.path:
+        dec = MaskDecoder(model.path, spec, core=core)
+        model._wv_mask, model._wv_mask_path = dec, model.path
+    return dec
+
+
 def run(
     model,
     image,
@@ -344,6 +539,7 @@ def run(
     max_new_tokens: int = 512,
     address_space_split: int = 0,
     npu_core: int = -1,
+    decode_masks: bool = True,
     **generation_kwargs,
 ) -> VisualTaskResult:
     """Run one WeVisOne task on a loaded ``rcdl.llm.Model``.
@@ -351,15 +547,29 @@ def run(
     ``model`` is a model directory or an already-loaded ``Model``.  The image is
     passed as an image content part exactly like ``Model.chat`` expects, with the
     WeVisOne prompt as the text part; the reply is parsed rather than printed.
+
+    For the pixel tasks (``segmentation``, ``matting``) on a model with a mask decoder
+    attached (``wevisone.attach_mask``), the image is resized to the decoder's square
+    pre-merge grid for the language model, the ``<OBJ>`` positions' hidden states are
+    captured during the generation, and ``result.masks`` holds one float32 [H, W]
+    probability map per ``obj_boxes`` entry (in the photo's own size).  Without a mask
+    decoder the result carries the boxes and ``<OBJ>`` markers only.
     """
     if isinstance(model, str):
         import rcdl.llm as _llm
         model = _llm.load(model, address_space_split=address_space_split, npu_core=npu_core)
     if not hasattr(model, "chat"):
         raise TypeError("wevisone.run expects an rcdl.llm.Model (got %s)" % type(model).__name__)
+    task = task.strip().lower()
     w, h = _image_size(image, width, height)
     prompt = build_prompt(task, query, reference_boxes=reference_boxes, image_size=(w, h))
-    content = [{"type": "image", "image": image}, {"type": "text", "text": prompt}]
+    decoder = _mask_decoder(model, core=npu_core if npu_core >= 0 else None) if (
+        decode_masks and task in PIXEL_TASKS) else None
+    img_part = image
+    if decoder is not None:
+        side = decoder.side
+        img_part = _resize_rgb(_load_rgb(image), side, side)
+    content = [{"type": "image", "image": img_part}, {"type": "text", "text": prompt}]
     # The released checkpoint was trained with this exact assistant system message and greedy,
     # mildly-penalised decoding; RCDL applies the same so structured coordinates stay calibrated.
     messages = [{"role": "system", "content": "You are a helpful assistant."},
@@ -367,8 +577,33 @@ def run(
     generation_kwargs.setdefault("repetition_penalty", 1.05)
     generation_kwargs.setdefault("top_k", 50)
     generation_kwargs.setdefault("top_p", 0.95)
-    response = model.chat(messages, max_new_tokens=max_new_tokens, **generation_kwargs)
-    return parse_result(response, task, width=w, height=h, prompt=prompt)
+    if decoder is None:
+        response = model.chat(messages, max_new_tokens=max_new_tokens, **generation_kwargs)
+        return parse_result(response, task, width=w, height=h, prompt=prompt)
+    ids = model.chat_ids(messages)
+    generation_kwargs.setdefault("save_at", model.system_length(messages, ids))
+    generation_kwargs.setdefault("keep_at", model.turn_length(messages, ids))
+    out = list(model.generate_ids(ids, max_new_tokens=max_new_tokens,
+                                  capture_hidden=[decoder.obj_token], **generation_kwargs))
+    text = model.decode(out)
+    response = model.chat_format.parse_reply(text, enable_thinking=False, tools=None).get("content") or ""
+    result = parse_result(response, task, width=w, height=h, prompt=prompt)
+    key = next((t for t in ids if t < 0), None)
+    pre = model._premerge.get(key) if key is not None else None
+    if pre is None:
+        result.warnings.append("no pre-merge features for the image; masks were not decoded")
+        return result
+    if tuple(pre.shape[2:]) != (decoder.grid, decoder.grid):
+        result.warnings.append(f"pre-merge grid {tuple(pre.shape[2:])} does not match the decoder's "
+                               f"{decoder.grid}; masks were not decoded")
+        return result
+    t_seg = [hidden for token, hidden in model.last_hidden_captures if token == decoder.obj_token]
+    count = min(len(result.obj_boxes), len(t_seg))
+    if count:
+        result.masks = decoder.decode(image, result.obj_boxes[:count], t_seg[:count], pre)
+    elif result.obj_boxes or _OBJ.search(response):
+        result.warnings.append("no <OBJ> hidden state was captured for the reply's boxes; masks were not decoded")
+    return result
 
 
 def _result_to_dict(result: VisualTaskResult) -> dict:
@@ -383,12 +618,40 @@ def _result_to_dict(result: VisualTaskResult) -> dict:
             for o in result.objects
         ],
         "obj_boxes": result.obj_boxes,
+        "masks": [list(m.shape) for m in result.masks],
         "response": result.response,
     }
 
 
+def _save_masks(masks: Sequence[Any], directory: str) -> list[str]:
+    """Write each [H, W] probability map as an 8-bit PNG (0..255) into `directory`."""
+    from PIL import Image
+    os.makedirs(directory, exist_ok=True)
+    paths = []
+    for k, m in enumerate(masks):
+        a = np.clip(np.asarray(m, dtype=np.float32), 0.0, 1.0)
+        p = os.path.join(directory, f"mask_{k}.png")
+        Image.fromarray(np.round(a * 255.0).astype(np.uint8)).save(p)
+        paths.append(p)
+    return paths
+
+
 def main(argv=None) -> int:
     """Run one image through a WeVisOne task and print the structured result as JSON."""
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] == "attach-mask":
+        ap = argparse.ArgumentParser(prog="wevisone attach-mask",
+                                     description="add a compiled mask decoder to a converted WeVisOne-VL model")
+        ap.add_argument("model_dir")
+        ap.add_argument("rnpu")
+        ap.add_argument("--grid", type=int, default=28, help="pre-merge grid the decoder was compiled for")
+        ap.add_argument("--queries", type=int, default=8, help="boxes per call the decoder was compiled for")
+        ap.add_argument("--image-size", type=int, default=1024)
+        ap.add_argument("--layers", type=int, default=4)
+        a = ap.parse_args(argv[1:])
+        print(json.dumps(attach_mask(a.model_dir, a.rnpu, grid=a.grid, queries=a.queries,
+                                     image_size=a.image_size, layers=a.layers)))
+        return 0
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--model", required=True, help="a converted rcdl model directory (or a model name)")
     ap.add_argument("--image", required=True)
@@ -399,6 +662,9 @@ def main(argv=None) -> int:
     ap.add_argument("--address-space-split", type=int, default=0,
                     help="layers at/after this index use a second NPU address space (for vision models)")
     ap.add_argument("--npu-core", type=int, default=-1, help="NPU core(s): -1 all, 0/1/2 one")
+    ap.add_argument("--masks", default="", metavar="DIR",
+                    help="pixel tasks: write each probability map as an 8-bit PNG into DIR")
+    ap.add_argument("--no-masks", action="store_true", help="pixel tasks: skip the mask decoder")
     args = ap.parse_args(argv)
     reference_boxes = json.loads(args.reference_boxes) if args.reference_boxes else None
     result = run(
@@ -410,8 +676,12 @@ def main(argv=None) -> int:
         max_new_tokens=args.max_new_tokens,
         address_space_split=args.address_space_split,
         npu_core=args.npu_core,
+        decode_masks=not args.no_masks,
     )
-    print(json.dumps(_result_to_dict(result), ensure_ascii=False, indent=2))
+    out = _result_to_dict(result)
+    if args.masks and result.masks:
+        out["mask_files"] = _save_masks(result.masks, args.masks)
+    print(json.dumps(out, ensure_ascii=False, indent=2))
     return 0
 
 
@@ -420,10 +690,12 @@ __all__ = [
     "PIXEL_TASKS",
     "VisualObject",
     "VisualTaskResult",
+    "MaskDecoder",
     "build_prompt",
     "parse_objects",
     "parse_obj_boxes",
     "parse_result",
+    "attach_mask",
     "run",
     "main",
 ]

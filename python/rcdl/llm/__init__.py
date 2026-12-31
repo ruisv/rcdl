@@ -111,6 +111,8 @@ class Model:
         self._table = None  # token bytes for grammars (token_table)
         # generate_ids(logprobs=N): one (id, logprob, [(id, logprob), ...]) per token yielded
         self.last_logprobs: list = []
+        # generate_ids(capture_hidden=...): (token id, hidden [hidden]) for each captured token
+        self.last_hidden_captures: list = []
         self.prefix_cache = prefix_cache
         self.front = front
         self._saved: "collections.OrderedDict[tuple, object]" = collections.OrderedDict()  # ids -> LlmState
@@ -124,6 +126,7 @@ class Model:
         self._images: "collections.OrderedDict[int, object]" = collections.OrderedDict()
         self._rows: "collections.OrderedDict[int, object]" = collections.OrderedDict()
         self._deepstack: "collections.OrderedDict[int, object]" = collections.OrderedDict()
+        self._premerge: "collections.OrderedDict[int, object]" = collections.OrderedDict()
 
     @property
     def vision(self):
@@ -302,7 +305,7 @@ class Model:
                      logit_bias: Optional[dict] = None, seed: Optional[int] = None,
                      stop_ids: Optional[Sequence[int]] = None, save_at: int = 0,
                      keep_at: int = 0, grammar: Optional[str] = None, grammar_after: Optional[int] = None,
-                     logprobs: int = -1) -> Iterator[int]:
+                     logprobs: int = -1, capture_hidden: Optional[Sequence[int]] = None) -> Iterator[int]:
         """Yields generated token ids (a stop id ends it and is not yielded).
 
         The penalties look at the tokens this call generates (the last penalty_last_n of them;
@@ -321,7 +324,11 @@ class Model:
         tokens up to it unconstrained. logprobs >= 0: last_logprobs gets, for each token yielded,
         its log probability under the model's own distribution (before temperature, penalties,
         bias and grammar) and the `logprobs` most likely alternatives; decoding then goes one
-        token a step (no speculative steps), since each step's logits are read."""
+        token a step (no speculative steps), since each step's logits are read. capture_hidden:
+        token ids whose final hidden state (the final norm's output at the token's own position,
+        [hidden] float32) is kept: after the generation, last_hidden_captures holds (token,
+        hidden) in emission order, one per emitted captured token (decoding then goes one token a
+        step too). A mask decoder reads it at its <OBJ> markers."""
         g = self._prepare(prompt_ids, max_new_tokens=max_new_tokens, temperature=temperature, top_k=top_k,
                           top_p=top_p, min_p=min_p, repetition_penalty=repetition_penalty,
                           presence_penalty=presence_penalty, frequency_penalty=frequency_penalty,
@@ -329,9 +336,11 @@ class Model:
                           save_at=save_at, keep_at=keep_at, grammar=grammar, grammar_after=grammar_after,
                           logprobs=logprobs)
         self.last_logprobs = []
+        self.last_hidden_captures = []
+        capture = set(capture_hidden) if capture_hidden else None
         try:
             yield from self._generate(g.ids, g.sampler, g.stops, g.max_new_tokens, g.save_at, g.keep_at, g.later,
-                                      g.logprobs, g.images)
+                                      g.logprobs, g.images, capture)
         except RuntimeError as e:
             if self.front and "front board" in str(e):
                 # The other board went away: what this one holds no longer matches anything
@@ -373,10 +382,10 @@ class Model:
         return images
 
     def _generate(self, ids, sampler, stops, max_new_tokens, save_at, keep_at, later=None,
-                  logprobs=-1, images=None) -> Iterator[int]:
+                  logprobs=-1, images=None, capture=None) -> Iterator[int]:
         nxt, kept = self._prefill(ids, sampler, save_at, keep_at, images)
         try:
-            yield from self._decode(nxt, sampler, stops, max_new_tokens, later, logprobs)
+            yield from self._decode(nxt, sampler, stops, max_new_tokens, later, logprobs, capture)
         finally:
             if not kept:
                 self.save_context()
@@ -422,20 +431,27 @@ class Model:
         key = ids[i]
         rows = self._rows.get(key)
         ds_cache = getattr(self, "_deepstack", None)
+        pre_cache = getattr(self, "_premerge", None)
         has_ds = getattr(v, "deepstack", 0) > 0
+        has_pre = getattr(v, "premerge", 0) > 0
         ds = ds_cache.get(key) if (has_ds and ds_cache is not None) else None
-        if rows is None or (has_ds and ds is None):
-            if has_ds:
-                rows, ds = v.embed_with_deepstack(rgb)
+        pre = pre_cache.get(key) if (has_pre and pre_cache is not None) else None
+        if rows is None or (has_ds and ds is None) or (has_pre and pre is None):
+            if has_ds or has_pre:
+                rows, ds, pre = v.embed_all(rgb)
             else:
-                rows, ds = v.embed(rgb), None
+                rows, ds, pre = v.embed(rgb), None, None
             self._rows[key] = rows
             if has_ds and ds_cache is not None:
                 ds_cache[key] = ds
+            if has_pre and pre_cache is not None:
+                pre_cache[key] = pre
             while len(self._rows) > 8:
                 old = self._rows.popitem(last=False)[0]
                 if ds_cache is not None:
                     ds_cache.pop(old, None)
+                if pre_cache is not None:
+                    pre_cache.pop(old, None)
         return rows, ds, rgb.shape, j
 
     def _image_rows(self, ids: list, i: int, images: Optional[dict]) -> tuple:
@@ -494,8 +510,8 @@ class Model:
         return self._m.sample(sampler) if sampler is not None else None
 
     def _decode(self, nxt: int, sampler, stops: set, max_new_tokens: int, later=None,
-                logprobs: int = -1) -> Iterator[int]:
-        spec = self._m.speculative and logprobs < 0  # (logprobs read every step's logits)
+                logprobs: int = -1, capture: Optional[set] = None) -> Iterator[int]:
+        spec = self._m.speculative and logprobs < 0 and not capture  # (logprobs/capture read every step)
         emitted = 0
         while emitted < max_new_tokens:
             if nxt < 0 or nxt in stops:
@@ -534,6 +550,8 @@ class Model:
                 nxt = toks[-1]
             else:
                 nxt = self._m.feed_sample([cur], sampler)
+                if capture and cur in capture:
+                    self.last_hidden_captures.append((cur, np.array(self._m.last_hidden(), dtype=np.float32)))
                 self._ctx.append(cur)
 
     def stream(self, prompt: str, **kw) -> Iterator[str]:

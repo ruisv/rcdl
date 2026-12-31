@@ -227,6 +227,8 @@ class Vision:
         self.deepstack = spec.get("deepstack", 0)
         if type(self.deepstack) is not int or self.deepstack < 0:
             raise ValueError("vision: invalid DeepStack layer count")
+        self.premerge = spec.get("premerge", 0)
+        self.premerge_layers = list(spec.get("premerge_layers", ()))
         tables = np.load(os.path.join(model_dir, spec["tables"]))
         if spec.get("kind") == "qwen3_vl" or self.deepstack or "deepstack_visual_indexes" in tables:
             idx = spec.get("deepstack_visual_indexes", [])
@@ -235,6 +237,14 @@ class Vision:
                     or "deepstack_visual_indexes" not in tables
                     or not np.array_equal(tables["deepstack_visual_indexes"], idx)):
                 raise ValueError("vision: inconsistent DeepStack indexes in manifest and tables")
+        if self.premerge:
+            pre = tables["premerge_layers"] if "premerge_layers" in tables else None
+            if (self.premerge != len(self.premerge_layers) or any(type(i) is not int or i < 0 for i in self.premerge_layers)
+                    or sorted(set(self.premerge_layers)) != self.premerge_layers or pre is None
+                    or not np.array_equal(pre, self.premerge_layers)):
+                raise ValueError("vision: inconsistent pre-merge layers in manifest and tables")
+        elif self.premerge_layers:
+            raise ValueError("vision: pre-merge layers without their count")
         self._pos, self._inv_freq = tables["pos_embed"].astype(np.float32), tables["inv_freq"]
         self._path = os.path.join(model_dir, spec["file"])
         self._core = core
@@ -247,10 +257,11 @@ class Vision:
             from .. import Engine, NpuCore
             core = {None: NpuCore.ALL, 0: NpuCore.CORE_0, 1: NpuCore.CORE_1, 2: NpuCore.CORE_2}[self._core]
             engine = Engine(self._path, core)
-            if self.deepstack:
-                names = [engine.output_name(k) for k in range(engine.num_outputs)]
-                if names != ["embeds"] + [f"deepstack_{k}" for k in range(self.deepstack)]:
-                    raise ValueError(f"vision: unexpected DeepStack output order {names}")
+            names = [engine.output_name(k) for k in range(engine.num_outputs)]
+            want = (["embeds"] + [f"deepstack_{k}" for k in range(self.deepstack)]
+                    + [f"premerge_{k}" for k in range(self.premerge)])
+            if names != want:
+                raise ValueError(f"vision: unexpected output order {names}, expected {want}")
             self._engine = engine
         return self._engine
 
@@ -285,20 +296,46 @@ class Vision:
 
     def embed_with_deepstack(self, rgb: np.ndarray) -> Tuple[np.ndarray, Optional[np.ndarray]]:
         """A prepared image -> (embeds [tokens, hidden], deepstack [D, tokens, hidden] or None) float32."""
+        embeds, ds, _ = self.embed_all(rgb)
+        return embeds, ds
+
+    def embed_all(self, rgb: np.ndarray) -> Tuple[np.ndarray, Optional[np.ndarray], Optional[np.ndarray]]:
+        """A prepared image -> (embeds, deepstack, premerge): rows [tokens, hidden]; DeepStack features
+        [D, tokens, hidden] or None; the pre-merge features a mask decoder reads, [P, hidden, rows,
+        columns] or None (layers `premerge_layers`, the pre-merge patch tokens unshuffled from the
+        merger's block order into a 2-D map), all float32."""
         outs = self.engine.infer(self.inputs(rgb))
-        n = self.tokens(rgb.shape)
+        gh, gw = grid(rgb.shape)
+        n = gh * gw // (MERGE * MERGE)
         cap_tok = self.capacity // (MERGE * MERGE)
-        if len(outs) != 1 + self.deepstack:
-            raise ValueError(f"vision encoder returned {len(outs)} outputs, expected {1 + self.deepstack} "
-                             f"(embeds + {self.deepstack} deepstack)")
+        want = 1 + self.deepstack + self.premerge
+        if len(outs) != want:
+            raise ValueError(f"vision encoder returned {len(outs)} outputs, expected {want} "
+                             f"(embeds + {self.deepstack} deepstack + {self.premerge} premerge)")
         first = np.asarray(outs[0])
-        if first.size == 0 or first.size % cap_tok or any(np.shape(a) != first.shape for a in outs[1:]):
+        if first.size == 0 or first.size % cap_tok or any(np.shape(a) != first.shape for a in outs[1:1 + self.deepstack]):
             raise ValueError("vision: inconsistent output shapes for DeepStack")
         embeds = np.ascontiguousarray(first.reshape(cap_tok, -1)[:n], dtype=np.float32)
         if not self.deepstack:
-            return embeds, None
-        ds = np.stack([np.asarray(outs[1 + k]).reshape(cap_tok, -1)[:n] for k in range(self.deepstack)], axis=0)
-        return embeds, np.ascontiguousarray(ds, dtype=np.float32)
+            ds = None
+        else:
+            ds = np.stack([np.asarray(outs[1 + k]).reshape(cap_tok, -1)[:n] for k in range(self.deepstack)], axis=0)
+            ds = np.ascontiguousarray(ds, dtype=np.float32)
+        pre = None
+        if self.premerge:
+            layers = []
+            for k in range(self.premerge):
+                a = np.asarray(outs[1 + self.deepstack + k])
+                if a.ndim != 2 or a.shape[0] != self.capacity:
+                    raise ValueError(f"vision: pre-merge output {k} has shape {a.shape}, expected "
+                                     f"[{self.capacity}, hidden]")
+                c = a.shape[1]
+                m = MERGE
+                # Qwen's merge-block patch order -> an ordinary row-major rows x columns map
+                x = a[:gh * gw].reshape(gh // m, gw // m, m, m, c).transpose(0, 2, 1, 3, 4).reshape(gh, gw, c)
+                layers.append(x.transpose(2, 0, 1))
+            pre = np.ascontiguousarray(np.stack(layers, axis=0).astype(np.float32))  # [P, C, gh, gw]
+        return embeds, ds, pre
 
     def positions(self, shape, start: int) -> np.ndarray:
         return positions(shape, start)
@@ -673,10 +710,12 @@ def open_vision(model_dir: str, spec: dict, core: Optional[int] = None):
 
 
 # ── making the encoder ───────────────────────────────────────────────────────────────
-def tower(vis):  # pragma: no cover (torch)
+def tower(vis, premerge: bool = False):  # pragma: no cover (torch)
     """A checkpoint's vision tower (transformers' model.model.visual) as the graph the NPU runs:
     forward(patches, pos, cos, sin, mask) -> rows (or (rows, *deepstack) for Qwen3-VL), the inputs
-    those of Vision.inputs."""
+    those of Vision.inputs. premerge: the tower also returns each capturable block's output before
+    its merger (the DeepStack layers' pre-merge tokens, then the last block's), the features a
+    mask decoder reads."""
     import torch
 
     def rotate_half(x):
@@ -690,12 +729,15 @@ def tower(vis):  # pragma: no cover (torch)
         mergers = getattr(vis, "deepstack_merger_list", None)
         if mergers is None or len(mergers) != len(ds_idx):
             raise ValueError("deepstack_visual_indexes does not match deepstack_merger_list")
+    if premerge and (not ds_idx or ds_idx[-1] == len(vis.blocks) - 1):
+        raise ValueError("a tower's pre-merge outputs need DeepStack layers before its last block")
     ds_pos = {layer: k for k, layer in enumerate(ds_idx)}
 
     class Tower(torch.nn.Module):
         def __init__(self):
             super().__init__()
             self.vis = vis
+            self.premerge = premerge
             p = vis.patch_embed.proj
             self.register_buffer("w", p.weight.detach().reshape(p.weight.shape[0], -1).clone())
             self.register_buffer("b", p.bias.detach().clone())
@@ -703,7 +745,7 @@ def tower(vis):  # pragma: no cover (torch)
         def forward(self, x, pos, cos, sin, mask):
             n = x.shape[0]
             h = x @ self.w.T + self.b + pos
-            ds = []
+            ds, pre = [], []
             for idx, blk in enumerate(self.vis.blocks):
                 at = blk.attn
                 qkv = at.qkv(blk.norm1(h)).reshape(n, 3, at.num_heads, at.head_dim)
@@ -716,7 +758,13 @@ def tower(vis):  # pragma: no cover (torch)
                 h = h + blk.mlp(blk.norm2(h))
                 if idx in ds_pos:
                     ds.append(self.vis.deepstack_merger_list[ds_pos[idx]](h))
+                    if self.premerge:
+                        pre.append(h)
+            if self.premerge:
+                pre.append(h)
             out = self.vis.merger(h)
+            if self.premerge:
+                return (out, *ds, *pre)
             return (out, *ds) if ds else out
 
     if not (vis.interpolation_mode == "bilinear" and vis.interpolation_align_corners):
@@ -769,26 +817,36 @@ def _vision_tower(ckpt: str):  # pragma: no cover (torch)
         return model.model.visual
 
 
-def export(ckpt: str, out_dir: str, capacity: int = 576, image: Optional[str] = None) -> str:  # pragma: no cover (torch)
+def export(ckpt: str, out_dir: str, capacity: int = 576, image: Optional[str] = None,
+           premerge: bool = False) -> str:  # pragma: no cover (torch)
     """The checkpoint's vision tower over `capacity` patches -> out_dir/vision_<capacity>.onnx
     (inputs: patches, position embedding, rotary cos and sin, attention mask; outputs: embeds, plus
-    deepstack_0..k for Qwen3-VL) and the tables Vision.inputs needs -> out_dir/vision_<capacity>.npz."""
+    deepstack_0..k for Qwen3-VL, plus premerge_0..k with `premerge`: the DeepStack layers' outputs
+    before their mergers and the last block's) and the tables Vision.inputs needs ->
+    out_dir/vision_<capacity>.npz."""
     import torch
 
     vis = _vision_tower(ckpt)
     ds_idx = list(getattr(vis, "deepstack_visual_indexes", ()) or ())
+    pre_layers = (ds_idx + [len(vis.blocks) - 1]) if premerge else []
+    if premerge and (not ds_idx or ds_idx[-1] == len(vis.blocks) - 1):
+        raise ValueError("premerge needs the checkpoint's DeepStack layers before its last block")
     os.makedirs(out_dir, exist_ok=True)
     stem = os.path.join(out_dir, f"vision_{capacity}")
     dim, hd = vis.config.hidden_size, vis.config.hidden_size // vis.config.num_heads
     args = (torch.zeros(capacity, 3 * TEMPORAL * PATCH * PATCH), torch.zeros(capacity, dim),
             torch.ones(capacity, 1, hd), torch.zeros(capacity, 1, hd), torch.zeros(1, 1, capacity))
-    out_names = ["embeds"] + [f"deepstack_{k}" for k in range(len(ds_idx))]
+    out_names = (["embeds"] + [f"deepstack_{k}" for k in range(len(ds_idx))]
+                 + [f"premerge_{k}" for k in range(len(pre_layers))])
     with torch.no_grad():  # (the exporter traces forward only; kept activations only cost memory)
-        torch.onnx.export(tower(vis), args, stem + ".onnx", input_names=["patches", "pos", "cos", "sin", "mask"],
+        torch.onnx.export(tower(vis, premerge=premerge), args, stem + ".onnx",
+                          input_names=["patches", "pos", "cos", "sin", "mask"],
                           output_names=out_names, opset_version=17, dynamo=False)
     table = vis.pos_embed.weight.detach().float().numpy()
     inv = vis.rotary_pos_emb.inv_freq.detach().float().numpy()
     extra = {"deepstack_visual_indexes": np.asarray(ds_idx, dtype=np.int64)} if ds_idx else {}
+    if pre_layers:
+        extra["premerge_layers"] = np.asarray(pre_layers, dtype=np.int64)
     np.savez(stem + ".npz", pos_embed=table, inv_freq=inv, patches=np.int64(capacity), **extra)
     # The compiler's sample (--sample), which it sets the fp16 ranges by: a real image when given,
     # else random patches with the tables and mask of a 4:3 image's grid (padded).
@@ -1169,6 +1227,12 @@ def attach(model_dir: str, rnpu: str, min_pixels: int = 65536, max_pixels: Optio
             m["vision"]["kind"] = "qwen3_vl"
             m["vision"]["deepstack"] = len(ds_idx)
             m["vision"]["deepstack_visual_indexes"] = ds_idx
+        if "premerge_layers" in z and len(z["premerge_layers"]):
+            if m["vision"].get("kind") != "qwen3_vl":
+                raise ValueError("pre-merge outputs need a Qwen3-VL tower with DeepStack")
+            pre = [int(i) for i in z["premerge_layers"]]
+            m["vision"]["premerge"] = len(pre)
+            m["vision"]["premerge_layers"] = pre
     from .convert import change_notice, liquid_notice, sha256
     files = m.setdefault("files", {})
     for f in [f for f in files if f.startswith("vision_")]:  # (an encoder attached before)
@@ -1237,6 +1301,8 @@ def main(argv=None):
     e.add_argument("out_dir")
     e.add_argument("--patches", type=int, default=576, help="the encoder's patch count (576: 384 x 384)")
     e.add_argument("--image", default=None, help="optional photo: the compiler sets the fp16 ranges by it")
+    e.add_argument("--premerge", action="store_true",
+                   help="Qwen3-VL: also output the pre-merge features (a mask decoder's inputs)")
     x = sub.add_parser("export-lfm3", help="an LFM3-VL tower -> ONNX pieces and their tables (torch)")
     x.add_argument("ckpt")
     x.add_argument("out_dir")
@@ -1257,7 +1323,7 @@ def main(argv=None):
     if args.cmd in ("export", "export-lfm3", "export-pocr") and args.patches % (MERGE * MERGE):
         sys.exit(f"--patches must be a multiple of {MERGE * MERGE}")
     if args.cmd == "export":
-        print(export(args.ckpt, args.out_dir, args.patches, args.image))
+        print(export(args.ckpt, args.out_dir, args.patches, args.image, premerge=args.premerge))
     elif args.cmd == "export-pocr":
         print(export_pocr(args.ckpt, args.out_dir, args.image, args.patches))
     elif args.cmd == "export-lfm3":

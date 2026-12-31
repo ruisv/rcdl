@@ -243,3 +243,183 @@ def test_wevisone_tokenizer_keeps_the_task_tokens_whole():
     reply = ("<ref>person</ref><box><100><200><300><400><OBJ></box>,"
              "<ref>car</ref><box><500><10><700><90></box>")
     assert tok.decode(enc(reply)) == reply
+
+
+def test_mask_helpers_sigmoid_and_bilinear_resize():
+    import numpy as np
+    z = np.array([-1000.0, -1.0, 0.0, 1.0, 1000.0], np.float32)
+    s = wv._sigmoid(z)
+    assert np.all(np.isfinite(s)) and s[0] == 0.0 and s[-1] == 1.0
+    assert abs(float(s[2]) - 0.5) < 1e-6
+    assert abs(float(s[1]) - 1 / (1 + np.e)) < 1e-5
+    # identity and constant maps come back unchanged; a checkerboard's mean is preserved
+    a = np.arange(6, dtype=np.float32).reshape(1, 2, 3)
+    assert np.array_equal(wv._resize_bilinear(a, 2, 3), a)
+    c = np.full((1, 4, 4), 0.25, np.float32)
+    out = wv._resize_bilinear(c, 9, 7)
+    assert out.shape == (1,9,7) and np.allclose(out, 0.25)
+    # matches torch's bilinear align_corners=False where torch is available
+    torch = pytest.importorskip("torch")
+    rng = np.random.default_rng(0)
+    src = rng.random((2, 8, 10), dtype=np.float32)
+    ref = torch.nn.functional.interpolate(torch.from_numpy(src)[None], size=(13, 17), mode="bilinear",
+                                          align_corners=False)[0].numpy()
+    assert np.allclose(wv._resize_bilinear(src, 13, 17), ref, atol=1e-6)
+
+
+def _fake_mask_model(*, with_premerge=True, reply=None, hidden=None, logits=None):
+    import types
+    import numpy as np
+    calls = {}
+    reply_id = 152678 if reply is None else reply
+    hidden = np.arange(2048, dtype=np.float32) if hidden is None else hidden
+    logits = np.zeros((8, 5, 6), np.float32) if logits is None else logits
+    seen_inputs = {}
+
+    class FakeEngine:
+        def infer(self, inputs):
+            seen_inputs["inputs"] = [np.asarray(a) for a in inputs]
+            return [logits]
+
+    dec = wv.MaskDecoder("m", {"file": "mask_coarse.rnpu", "image_size": 1024, "grid": 2, "queries": 8,
+                               "layers": 4, "patch": 16, "obj_token": 152678,
+                               "premerge_layers": [5, 11, 17, 23]})
+    dec._engine = FakeEngine()
+
+    class FakeModel:
+        path = "m"
+        manifest = {"mask": {"file": "mask_coarse.rnpu", "image_size": 1024, "grid": 2, "queries": 8,
+                             "layers": 4, "patch": 16, "obj_token": 152678,
+                             "premerge_layers": [5, 11, 17, 23]}}
+        _wv_mask = dec
+        _wv_mask_path = "m"
+
+        def __init__(self):
+            self._premerge = {}
+
+        def chat_ids(self, messages):
+            calls["messages"] = messages
+            return [-7, -7, 1, 2]
+
+        def system_length(self, messages, ids):
+            return 0
+
+        def turn_length(self, messages, ids):
+            return 0
+
+        def generate_ids(self, ids, *, max_new_tokens=1, capture_hidden=None, **kw):
+            calls["capture"] = list(capture_hidden or [])
+            calls["kw"] = kw
+            if with_premerge:
+                self._premerge[-7] = np.zeros((4, 8, 2, 2), np.float32)
+            self.last_hidden_captures = [(reply_id, hidden)]
+            for t in ([3, reply_id, 4] if reply_id in (capture_hidden or []) else [3, 4]):
+                yield t
+
+        def chat(self, messages, **kw):
+            raise AssertionError('the mask path generates ids, not chat')
+
+        def decode(self, out):
+            return ("<ref>person</ref><box><100><200><500><600><OBJ></box>" if reply is None
+                    else "<ref>person</ref><box><100><200><500><600></box>")
+
+        chat_format = types.SimpleNamespace(parse_reply=lambda text, **kw: {"content": text})
+
+    return FakeModel(), seen_inputs, calls
+
+
+def test_mask_decoder_decode_pads_queries_and_returns_probabilities():
+    import numpy as np
+    m, seen, calls = _fake_mask_model()
+    from PIL import Image
+    img = Image.new("RGB", (64, 32), (10, 20, 30))
+    boxes = [[0.1, 0.2, 0.5, 0.6], [0.0, 0.0, 1.0, 1.0]]
+    t_seg = [np.ones(2048, np.float32), np.zeros(2048, np.float32)]
+    dec = wv.MaskDecoder("m", {"file": "m.rnpu", "grid": 2, "image_size": 1024, "queries": 8,
+                               "layers": 4, "obj_token": 152678})
+    dec._engine = m._wv_mask._engine
+    pre = np.zeros((4, 8, 2, 2), np.float32)
+    masks = dec.decode(img, boxes, t_seg, pre)
+    assert len(masks) == 2 and masks[0].shape == (32, 64) and masks[0].dtype == np.float32
+    inp = seen["inputs"]
+    assert len(inp) == 7
+    assert inp[0].shape == (1, 3, 1024, 1024) and inp[0][0, 0].max() <= 1.0  # NCHW, /255
+    assert inp[1].shape == (1, 8, 2, 2) and inp[4].shape == (1, 8, 2, 2)
+    assert inp[5].shape == (8, 2048) and np.all(inp[5][2:] == 0) and inp[5][0].min() == 1.0
+    assert inp[6].shape == (8, 4) and np.allclose(inp[6][0], boxes[0]) and np.all(inp[6][2:] == 0)
+    # zeros -> sigmoid 0.5 everywhere
+    assert np.allclose(masks[0], 0.5)
+    with pytest.raises(ValueError):
+        dec.decode(img, boxes * 5, t_seg * 5, pre)
+
+
+def test_run_segmentation_decodes_masks_when_attached():
+    import numpy as np
+    m, seen, calls = _fake_mask_model()
+    from PIL import Image
+    img = Image.new("RGB", (640, 480))
+    r = wv.run(m, img, task="segmentation", query="person", max_new_tokens=32)
+    assert r.obj_boxes == [[0.1, 0.2, 0.5, 0.6]]
+    assert len(r.masks) == 1 and r.masks[0].shape == (480, 640)
+    assert calls["capture"] == [152678]
+    part = calls["messages"][1]["content"][0]["image"]
+    assert part.shape == (wv._mask_decoder(m).side,) * 2 + (3,)  # VLM sees the decoder's square grid
+    assert seen["inputs"][0].shape == (1, 3, 1024, 1024)
+
+
+def test_run_segmentation_without_decoder_or_premerge():
+    import numpy as np
+    m, seen, calls = _fake_mask_model(with_premerge=False)
+    from PIL import Image
+    img = Image.new("RGB", (40, 30))
+    r = wv.run(m, img, task="matting", query="person")
+    assert r.masks == [] and r.obj_boxes == [[0.1, 0.2, 0.5, 0.6]]
+    assert any("pre-merge" in w for w in r.warnings)
+    # a model without a mask decoder keeps the plain chat path
+    class Plain:
+        width, height = 30, 40
+
+        def chat(self, messages, **kw):
+            return "<ref>person</ref><box><100><200><500><600><OBJ></box>"
+
+    r2 = wv.run(Plain(), img, task="segmentation", query="person")
+    assert r2.masks == [] and r2.obj_boxes == [[0.1, 0.2, 0.5, 0.6]]
+
+
+def test_attach_mask_records_manifest_and_needs_premerge(tmp_path):
+    import hashlib
+    import json
+    import shutil
+    rnpu = tmp_path / "mask_coarse.rnpu"
+    rnpu.write_bytes(b"fake-rnpu-bytes")
+    model = tmp_path / "model"
+    model.mkdir()
+    manifest = {"tokenizer": {"special": {"<OBJ>": 152678}},
+                "vision": {"kind": "qwen3_vl", "deepstack": 3}}
+    (model / "model.json").write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(ValueError, match="pre-merge"):
+        wv.attach_mask(str(model), str(rnpu))
+    manifest["vision"].update({"premerge": 4, "premerge_layers": [5, 11, 17, 23]})
+    (model / "model.json").write_text(json.dumps(manifest), encoding="utf-8")
+    spec = wv.attach_mask(str(model), str(rnpu))
+    assert spec["file"] == "mask_coarse.rnpu" and spec["grid"] == 28 and spec["obj_token"] == 152678
+    assert spec["premerge_layers"] == [5, 11, 17, 23]
+    saved = json.loads((model / "model.json").read_text(encoding="utf-8"))
+    assert saved["mask"] == spec
+    assert saved["files"]["mask_coarse.rnpu"] == hashlib.sha256(b"fake-rnpu-bytes").hexdigest()
+    assert (model / "mask_coarse.rnpu").read_bytes() == b"fake-rnpu-bytes"
+    # no <OBJ> token: not a WeVisOne-VL model
+    bad = tmp_path / "bad"
+    bad.mkdir()
+    (bad / "model.json").write_text(json.dumps({"tokenizer": {"special": {}}}), encoding="utf-8")
+    with pytest.raises(ValueError, match="OBJ"):
+        wv.attach_mask(str(bad), str(rnpu))
+
+
+def test_result_dict_lists_mask_shapes():
+    import numpy as np
+    r = wv.parse_result("<ref>person</ref><box><0><0><500><1000><OBJ></box>", "segmentation",
+                        width=100, height=50)
+    r.masks = [np.zeros((50, 100), np.float32)]
+    d = wv._result_to_dict(r)
+    assert d["masks"] == [[50, 100]] and d["obj_boxes"] == [[0.0, 0.0, 0.5, 1.0]]
