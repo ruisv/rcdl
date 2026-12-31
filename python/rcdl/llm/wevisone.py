@@ -476,32 +476,36 @@ class MaskDecoder:
                premerge: Any) -> list[np.ndarray]:
         """The photo (path, PIL image or RGB array), normalized xyxy boxes, the ``<OBJ>`` hidden
         states and the image's pre-merge features -> one float32 [H, W] probability map per box,
-        in the photo's own size."""
+        in the photo's own size.  More boxes than the decoder's compiled ``queries`` are decoded
+        in successive calls and concatenated in order."""
         rgb = _load_rgb(image)
         h, w = rgb.shape[:2]
         count = min(len(boxes01), len(t_seg))
         if count <= 0:
             return []
-        if count > self.queries:
-            raise ValueError(f"{count} masks past the decoder's {self.queries} queries a call")
         pre = np.asarray(premerge)
         if pre.ndim != 4 or pre.shape[0] < self.layers or tuple(pre.shape[2:]) != (self.grid, self.grid):
             raise ValueError(f"pre-merge features {pre.shape}: expected [{self.layers}, C, {self.grid}, {self.grid}]")
         s = self.image_size
         img = _resize_rgb(rgb, s, s).astype(np.float32) / np.float32(255.0)
-        inputs = [np.ascontiguousarray(img.transpose(2, 0, 1)[None], dtype=np.float32)]
-        inputs += [np.ascontiguousarray(pre[k][None], dtype=np.float32) for k in range(self.layers)]
-        t = np.zeros((self.queries, int(np.asarray(t_seg[0]).size)), np.float32)
-        b = np.zeros((self.queries, 4), np.float32)
-        for i in range(count):
-            t[i] = np.asarray(t_seg[i], dtype=np.float32).reshape(-1)
-            b[i] = np.asarray(boxes01[i], dtype=np.float32).reshape(4)
-        inputs += [t, b]
-        out = np.asarray(self.engine.infer(inputs)[0], dtype=np.float32)
-        if out.ndim < 3 or out.shape[0] < count:
-            raise ValueError(f"mask decoder output {out.shape}: expected [{self.queries}, h, w]")
-        probs = _sigmoid(out[:count])
-        return [m for m in _resize_bilinear(probs, h, w)]
+        image_input = np.ascontiguousarray(img.transpose(2, 0, 1)[None], dtype=np.float32)
+        pre_inputs = [np.ascontiguousarray(pre[k][None], dtype=np.float32) for k in range(self.layers)]
+        dim = int(np.asarray(t_seg[0]).size)
+        probs = []
+        # The compiled decoder takes `queries` boxes per call; more boxes are decoded in
+        # chunked calls (a dense scene can have more targets than one call's fixed shape).
+        for start in range(0, count, self.queries):
+            stop = min(start + self.queries, count)
+            t = np.zeros((self.queries, dim), np.float32)
+            b = np.zeros((self.queries, 4), np.float32)
+            for j, i in enumerate(range(start, stop)):
+                t[j] = np.asarray(t_seg[i], dtype=np.float32).reshape(-1)
+                b[j] = np.asarray(boxes01[i], dtype=np.float32).reshape(4)
+            out = np.asarray(self.engine.infer([image_input] + pre_inputs + [t, b])[0], dtype=np.float32)
+            if out.ndim < 3 or out.shape[0] < stop - start:
+                raise ValueError(f"mask decoder output {out.shape}: expected [{self.queries}, h, w]")
+            probs.append(_sigmoid(out[: stop - start]))
+        return [m for m in _resize_bilinear(np.concatenate(probs, axis=0), h, w)]
 
 
 def attach_mask(model_dir: str, rnpu: str, *, grid: int = 28, queries: int = 8,
@@ -578,6 +582,14 @@ def _mask_decoder(model, core: Optional[int] = None) -> Optional[MaskDecoder]:
     return dec
 
 
+def _load_model(model: str, *, address_space_split: int = 0, npu_core: int = -1,
+                vision_core: int = -1):
+    """A converted model directory (or name) -> a loaded ``rcdl.llm.Model``."""
+    import rcdl.llm as _llm
+    return _llm.load(model, address_space_split=address_space_split, npu_core=npu_core,
+                     vision_core=vision_core)
+
+
 def run(
     model,
     image,
@@ -587,7 +599,7 @@ def run(
     reference_boxes: Sequence[Sequence[float]] | None = None,
     width: int = 0,
     height: int = 0,
-    max_new_tokens: int = 512,
+    max_new_tokens: int = 4096,
     address_space_split: int = 0,
     npu_core: int = -1,
     vision_core: int = -1,
@@ -608,9 +620,8 @@ def run(
     decoder the result carries the boxes and ``<OBJ>`` markers only.
     """
     if isinstance(model, str):
-        import rcdl.llm as _llm
-        model = _llm.load(model, address_space_split=address_space_split, npu_core=npu_core,
-                          vision_core=vision_core)
+        model = _load_model(model, address_space_split=address_space_split, npu_core=npu_core,
+                            vision_core=vision_core)
     if not hasattr(model, "chat"):
         raise TypeError("wevisone.run expects an rcdl.llm.Model (got %s)" % type(model).__name__)
     task = task.strip().lower()
@@ -720,7 +731,7 @@ def main(argv=None) -> int:
     ap.add_argument("--task", default="detection", choices=TASKS)
     ap.add_argument("--query", default="", help="label(s), one per line, or a phrase for referring / ocr_grounding")
     ap.add_argument("--reference-boxes", default="", help='pixel-space JSON boxes, e.g. "[[10,20,100,200]]"')
-    ap.add_argument("--max-new-tokens", type=int, default=512)
+    ap.add_argument("--max-new-tokens", type=int, default=4096)
     ap.add_argument("--address-space-split", type=int, default=0,
                     help="layers at/after this index use a second NPU address space (for vision models)")
     ap.add_argument("--npu-core", type=int, default=-1, help="NPU core(s): -1 all, 0/1/2 one")
@@ -742,8 +753,14 @@ def main(argv=None) -> int:
                        if f.lower().endswith(exts))
         if not paths:
             ap.error(f"no images in {args.batch}")
+        # One loaded model for the whole directory: loading per image would pay the
+        # engine's first-use setup again every time and defeat the image caches.
+        model = _load_model(args.model, address_space_split=args.address_space_split,
+                            npu_core=args.npu_core, vision_core=args.vision_core)
+        for k in ("address_space_split", "npu_core", "vision_core"):
+            kw.pop(k, None)
         for p in paths:
-            result = run(args.model, p, **kw)
+            result = run(model, p, **kw)
             out = {"image": os.path.basename(p), **_result_to_dict(result)}
             if args.masks and result.masks:
                 out["mask_files"] = _save_masks(

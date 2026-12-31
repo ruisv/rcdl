@@ -1381,7 +1381,7 @@ for b in page.blocks:          # 每个元素，按阅读顺序
 
 RCDL 能运行腾讯微信视觉（Tencent WeChat Vision）的 **WeVisOne-VL**（2B 或 4B，Apache-2.0），它是 Qwen3-VL 的检查点，
 解码器针对一族固定的任务提示，用紧凑、可解析的格式回答关于一张图的问题。两半都在 NPU 上运行：视觉塔用 float16，
-Qwen3-VL 解码器用 `w8` 或 `fp16`；`segmentation` / `matting` 还可以再挂一个 NPU coarse mask 解码器
+Qwen3-VL 解码器用 `w8` 或 `fp16`（`w4` 是实验档，见[限制](#限制)）；`segmentation` / `matting` 还可以再挂一个 NPU coarse mask 解码器
 （`mask_coarse.rnpu`），为每个框输出像素级概率 mask。`rcdl.llm.wevisone` 负责生成提示、跑一项任务，并把回复变成
 目标级的结果。
 
@@ -1496,6 +1496,31 @@ python -m rcdl.llm.wevisone attach-mask wevisone-vl-2b-w8 out/mask_coarse.rnpu
   `layers=4`、`patch=16`、`obj_token`、`premerge_layers`）。板端 coarse logits 相对 CPU float32 参考的
   IoU@0.5 为 0.988–0.998（8 个 query 全非空时），单次调用约 0.61 s（RK3588，全部 NPU 核）。
 
+### W4 权重档（实验）
+
+`w8` 仍是默认档。W4 只量化语言模型的 body 线性层（q/k/v/o/gate/up/down，int4 ±7、每输出行一个 scale），
+embedding 与 lm_head 仍是 int8，视觉塔和 mask 解码器与 w8 共用。W4 权重不在仓库里，在主机上对 HF 检查点做
+旋转基 GPTQ 校准后由 `convert` 打包（需要 torch / transformers，GPU 约 22 s）：
+
+```bash
+python -m rcdl.llm.w4_export --checkpoint WeVisOne-VL-2B --images calib_images \
+    --out w4.safetensors --hess-cache hess.npz
+python -m rcdl.llm.convert WeVisOne-VL-2B wevisone-vl-2b-w4 --precision w4 \
+    --w4-weights w4.safetensors --source tencent/WeVisOne-VL-2B
+python -m rcdl.llm.vision attach wevisone-vl-2b-w4 out/vision_1024.rnpu
+python -m rcdl.llm.wevisone attach-mask wevisone-vl-2b-w4 out/mask_coarse.rnpu
+```
+
+`w4_export` 的校准是 12 张图 ×（detection / point / ocr）共 36 个样本，回复为合成的 `<ref>/<box>`（不含
+`<point>`、`<polygon>`、`<OBJ>` 与真实回复）。`.3` 板（8 GB RK3588）实测，与 w8 同一视觉塔、同一批 130 项：
+decode 870→550 ms/10 tok（−36%），130 项总耗时 383.3→283.9 s（1.35×），同图第二次查询约 0.64 s。
+**精度不是逐任务持平**：按任务重算同一批回复，`person` detection F1@0.5 0.830→0.798、`car`+`bus` F1
+0.727→0.609、`count_point` 完全正确 18/30→15/30、`point` 实例召回 0.781→0.762、`count_box` 18/30→19/30；
+130 条回复只有 6 条与 w8 逐字相同，可比坐标 token 的 87.4% 在 1% 内、最坏 43.6%。W4 只在上述 5 个任务上
+验收过，OCR、referring、ocr_grounding、visual_prompt、segmentation、matting、freeform 与 mask 未在 w4 下
+验收；`w4_export` 只覆盖 2 的幂 hidden（WeVisOne-VL-2B）的旋转，4B 未验证。**默认用 `w8`，不要把 w4 当作与
+w8 精度持平的档位。**
+
 ### 限制
 
 - **mask 只有 coarse 分支。** `segmentation` 与 `matting` 输出的 `[H, W]` 概率图来自 512×512 的 coarse logits
@@ -1507,13 +1532,12 @@ python -m rcdl.llm.wevisone attach-mask wevisone-vl-2b-w8 out/mask_coarse.rnpu
   旋转基；改为取最后一层 residual（final norm 前）+ FWHT 逆旋转后与官方一致。
   参考：旧 rkllm 栈的 coarse 掩码对 fp32 宏平均 IoU@0.5 记为 0.33（8 实例）/ 0.71（单实例），子集与口径不同，
   不能直接横比。
-- **精度基准只到「能对上标签」这一层。** 板端 `w8` 实测（COCO val2017 子集，框坐标按原图归一化映射，
-  IoU 0.5 贪心匹配）：`person` 30 张 P=0.928 / R=0.733 / F1=0.819 / meanIoU=0.860；`car`+`bus` 10 张
-  P=0.900 / R=0.750 / F1=0.818；`count_box` 30 张 19 张完全正确（MAE 0.567，系统偏少 0.567）；`count_point`
-  17/30 完全正确（MAE 0.600）；`point` 83 个点中 81 个落在 GT 框内（点精度 0.976），实例召回 0.781。
-  同一批图若按「缩成方形再映射回原图」（expand2square）解释坐标，`person` F1 掉到 0.564、`car`+`bus` 掉到 0.400；
-  RCDL 的原图归一化映射（`smart_resize` 语义）就是模型要的坐标基准。130 条回复里有 4 条是模型的空答案
-  （`<box>none</box>` / `<point>none</point>`），解析器把它当作空结果、不记警告，不是解析失败。
+- **精度基准只到「能对上标签」这一层。** 板端 `w8` 实测（COCO val2017 子集，同一版视觉塔，框坐标按原图归一化映射，
+  IoU 0.5 贪心匹配）：`person` 30 张 P=0.940 / R=0.743 / F1=0.830 / meanIoU=0.855；`car`+`bus` 10 张
+  P=0.800 / R=0.667 / F1=0.727；`count_box` 30 张 18 张完全正确（MAE 0.600，系统偏少 0.600）；`count_point`
+  18/30 完全正确（MAE 0.700）；`point` 84 个点中 82 个落在 GT 框内（点精度 0.976），实例召回 0.781（82/105）。
+  同一批图若按「缩成方形再映射回原图」（expand2square）解释坐标，`person` F1 掉到 0.574、`car`+`bus` 掉到 0.364；
+  RCDL 的原图归一化映射（`smart_resize` 语义）就是模型要的坐标基准。130 条回复没有解析警告或拒绝。
 - **板端速度与内存（`w8` + 1,024-patch 视觉塔）。** 两板 11 项任务矩阵实测：热态 `detection` 约 3.3 s（首次处理
   一张图另加 10–13 s），`point` 2.3–2.6 s、`segmentation` 1.9–2.2 s、`matting` 3.4–3.8 s、`count_point`
   3.0–3.2 s、`ocr` 13.8–14.6 s、`freeform` 7.0–7.3 s。130 次 COCO 子集调用（每张图 4 个任务）平均：
@@ -1579,7 +1603,9 @@ python -m rcdl.llm.wevisone attach-mask wevisone-vl-2b-w8 out/mask_coarse.rnpu
   already): Bad address (errno 14)`——NPU 单地址空间是 4 GB；改用 `--address-space-split 8` 加载
   （35 s）后，推理时进程被内核 OOM killer 杀死（`shmem-rss 4.5 GB`，8 GB 内存装不下两套地址空间）。
   这次只在 `.4`（8 GB V15B）上实测；`w8` 是这些板子的可用档位。
-- **`w8` 与 `fp16`**；Qwen3-VL 的实验性 `w4` GPTQ 路径不从原始检查点生成。
+- **`w8` 是默认档**；`fp16` 在 8 GB 板上跑不起来（见上）；`w4` 是实验档（decode −36%、130 项 1.35×，但多个
+  任务精度低于 w8，只验收了 5 个任务、mask 未验收，只覆盖 2 的幂 hidden 的 2B、4B 未验证）。Qwen3-VL 的
+  w4 权重需要主机上 `rcdl.llm.w4_export` 自行校准导出，转换器本身不执行 GPTQ 校准。
 - **一次一张图**，不支持视频。
 - **许可证**：Apache-2.0，见检查点仓库的 `LICENSE`。
 

@@ -232,6 +232,20 @@ def test_cli_forwards_npu_load_options(monkeypatch, capsys):
     assert calls["vision_core"] == 1
 
 
+def test_cli_max_new_tokens_defaults_to_the_reference_engines_4096(monkeypatch, capsys):
+    import inspect
+    default = inspect.signature(wv.run).parameters["max_new_tokens"].default
+    calls = {}
+    def fake_run(model, image, **kw):
+        calls.update(kw)
+        return wv.parse_result("None", kw["task"])
+
+    monkeypatch.setattr(wv, "run", fake_run)
+    assert wv.main(["--model", "m", "--image", "x.jpg", "--task", "detection"]) == 0
+    assert calls["max_new_tokens"] == 4096
+    assert default == 4096
+
+
 def test_wevisone_tokenizer_keeps_the_task_tokens_whole():
     """The structured syntax must survive the checkpoint tokenizer as single tokens.
 
@@ -298,6 +312,7 @@ def _fake_mask_model(*, with_premerge=True, reply=None, hidden=None, logits=None
     class FakeEngine:
         def infer(self, inputs):
             seen_inputs["inputs"] = [np.asarray(a) for a in inputs]
+            seen_inputs.setdefault("calls", []).append(seen_inputs["inputs"])
             return [logits]
 
     dec = wv.MaskDecoder("m", {"file": "mask_coarse.rnpu", "image_size": 1024, "grid": 2, "queries": 8,
@@ -421,8 +436,14 @@ def test_mask_decoder_decode_pads_queries_and_returns_probabilities():
     assert inp[6].shape == (8, 4) and np.allclose(inp[6][0], boxes[0]) and np.all(inp[6][2:] == 0)
     # zeros -> sigmoid 0.5 everywhere
     assert np.allclose(masks[0], 0.5)
-    with pytest.raises(ValueError):
-        dec.decode(img, boxes * 5, t_seg * 5, pre)
+    # more boxes than the decoder's 8 queries are decoded in chunked calls, in order
+    assert len(seen.get("calls", [])) == 1
+    boxes10 = boxes * 5
+    t10 = (t_seg * 5)
+    masks10 = dec.decode(img, boxes10, t10, pre)
+    assert len(masks10) == 10 and all(m.shape == (32, 64) for m in masks10)
+    assert len(seen["calls"]) == 3   # the 2-box call, then 8 + 2
+    assert np.allclose(seen["calls"][2][5][0], t10[8]) and np.allclose(seen["calls"][2][6][0], boxes10[8])
 
 
 def test_run_segmentation_decodes_masks_when_attached():
@@ -493,17 +514,26 @@ def test_cli_batch_reuses_one_model_and_writes_jsonl(tmp_path, monkeypatch, caps
 
     for name in ("b.jpg", "a.png", "notes.txt"):
         (tmp_path / name).write_bytes(b"x")
-    calls = []
+    loads, calls, model = [], [], object()
 
-    def fake_run(model, image, **kw):
-        calls.append((model, image))
+    def fake_load(path, **kw):
+        loads.append((path, kw))
+        return model
+
+    def fake_run(m, image, **kw):
+        calls.append((m, image))
         return wv.parse_result("None", kw["task"])
 
+    monkeypatch.setattr(wv, "_load_model", fake_load)
     monkeypatch.setattr(wv, "run", fake_run)
-    rc = wv.main(["--model", "m", "--batch", str(tmp_path), "--task", "detection"])
+    rc = wv.main(["--model", "m", "--batch", str(tmp_path), "--task", "detection",
+                  "--address-space-split", "2", "--npu-core", "1", "--vision-core", "0"])
     assert rc == 0
+    assert len(loads) == 1 and loads[0][0] == "m"      # one load for the whole directory
+    assert loads[0][1]["address_space_split"] == 2 and loads[0][1]["npu_core"] == 1
+    assert loads[0][1]["vision_core"] == 0
     assert [os.path.basename(p) for _, p in calls] == ["a.png", "b.jpg"]
-    assert all(m == "m" for m, _ in calls)
+    assert all(m is model for m, _ in calls)            # the loaded model is reused
     lines = [json.loads(l) for l in capsys.readouterr().out.strip().splitlines()]
     assert [r["image"] for r in lines] == ["a.png", "b.jpg"]
     with pytest.raises(SystemExit):

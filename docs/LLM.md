@@ -1605,7 +1605,7 @@ numbers say how the pipeline does, not where it would rank on the full benchmark
 RCDL runs Tencent WeChat Vision's **WeVisOne-VL** (2B or 4B, Apache-2.0), a Qwen3-VL checkpoint
 whose decoder answers a fixed family of task prompts about one image with a compact, parseable
 reply. Both halves run on the NPU: the vision tower in float16 and the Qwen3-VL decoder in `w8`
-or `fp16`; `segmentation` / `matting` can also attach an NPU coarse mask decoder
+or `fp16` (`w4` is experimental: see [Limits](#limits)); `segmentation` / `matting` can also attach an NPU coarse mask decoder
 (`mask_coarse.rnpu`) that gives every box a pixel-level probability mask. `rcdl.llm.wevisone`
 builds the prompts, runs a task and turns the reply into target-level objects.
 
@@ -1751,6 +1751,36 @@ python -m rcdl.llm.wevisone attach-mask wevisone-vl-2b-w8 out/mask_coarse.rnpu
   with the CPU float32 reference at IoU@0.5 0.988–0.998 (8 non-empty queries), about 0.61 s per
   call on RK3588 with all NPU cores.
 
+### W4 weights (experimental)
+
+`w8` stays the default. W4 quantizes only the language model's body linears (q/k/v/o/gate/up/down,
+int4 ±7 with one scale per output row); the embedding and lm_head stay int8, and the vision tower
+and mask decoder are shared with the w8 folder. No W4 weights ship with the repository: calibrate
+the HF checkpoint on the host (torch / transformers; about 22 s on a GPU) and pack it with
+`convert`:
+
+```bash
+python -m rcdl.llm.w4_export --checkpoint WeVisOne-VL-2B --images calib_images \
+    --out w4.safetensors --hess-cache hess.npz
+python -m rcdl.llm.convert WeVisOne-VL-2B wevisone-vl-2b-w4 --precision w4 \
+    --w4-weights w4.safetensors --source tencent/WeVisOne-VL-2B
+python -m rcdl.llm.vision attach wevisone-vl-2b-w4 out/vision_1024.rnpu
+python -m rcdl.llm.wevisone attach-mask wevisone-vl-2b-w4 out/mask_coarse.rnpu
+```
+
+The calibration is 36 samples = 12 images × (detection / point / ocr), with synthesized
+`<ref>/<box>` replies (no `<point>`, `<polygon>`, `<OBJ>` or real replies). On the `.3` board
+(8 GB RK3588), same vision tower and same 130 items as w8: decode 870→550 ms per 10 tokens
+(−36%), 130-item total 383.3→283.9 s (1.35×), and about 0.64 s for a second task on the same
+image. **Accuracy is not at parity per task**: recomputing the same replies by task, `person`
+detection F1@0.5 0.830→0.798, `car`+`bus` F1 0.727→0.609, `count_point` exact 18/30→15/30,
+`point` instance recall 0.781→0.762, `count_box` 18/30→19/30; only 6 of the 130 replies are
+byte-identical to w8, 87.4% of comparable coordinate tokens are within 1% and the worst is 43.6%.
+W4 was accepted only on those 5 tasks; OCR, referring, ocr_grounding, visual_prompt,
+segmentation, matting, freeform and masks were not checked under w4. `w4_export` covers only the
+power-of-two hidden size (WeVisOne-VL-2B), not 4B. **Use `w8` by default; do not treat w4 as
+accuracy-equivalent to w8.**
+
 ### Limits
 
 - **Coarse masks only.** The `[H, W]` probability maps from `segmentation` and `matting` come
@@ -1768,15 +1798,14 @@ python -m rcdl.llm.wevisone attach-mask wevisone-vl-2b-w8 out/mask_coarse.rnpu
   instance) for coarse masks against fp32 — a different subset and definition, not directly
   comparable.
 - **Accuracy is benchmarked only at the "labels match the picture" level.** On the board with
-  `w8` (COCO val2017 subset, box coordinates on the original-image grid, greedy IoU 0.5
-  matching): `person` on 30 images P=0.928 / R=0.733 / F1=0.819 / meanIoU=0.860; `car`+`bus` on
-  10 images P=0.900 / R=0.750 / F1=0.818; `count_box` 19/30 exact (MAE 0.567, biased low by
-  0.567); `count_point` 17/30 exact (MAE 0.600); `point` 81 of 83 points inside the GT box
-  (precision 0.976), instance recall 0.781. Reading the same replies as boxes on an
-  expand2square canvas instead drops `person` F1 to 0.564 and `car`+`bus` to 0.400; RCDL's
-  original-image normalization (`smart_resize` semantics) is the grid the model was trained on.
-  4 of the 130 replies were the model's empty answers (`<box>none</box>` / `<point>none</point>`),
-  parsed as empty results without a warning, not a parse failure.
+  `w8` (COCO val2017 subset, the same vision-tower build, box coordinates on the original-image
+  grid, greedy IoU 0.5 matching): `person` on 30 images P=0.940 / R=0.743 / F1=0.830 /
+  meanIoU=0.855; `car`+`bus` on 10 images P=0.800 / R=0.667 / F1=0.727; `count_box` 18/30 exact
+  (MAE 0.600, biased low by 0.600); `count_point` 18/30 exact (MAE 0.700); `point` 82 of 84
+  points inside the GT box (precision 0.976), instance recall 0.781 (82/105). Reading the same
+  replies as boxes on an expand2square canvas instead drops `person` F1 to 0.574 and `car`+`bus`
+  to 0.364; RCDL's original-image normalization (`smart_resize` semantics) is the grid the model
+  was trained on. The 130 replies had no parser warnings or rejections.
 - **Speed and memory on the board (`w8` + 1,024-patch vision tower).** The 11-task matrix on both
   boards: warm `detection` about 3.3 s (10–13 s extra for the first image encoder pass), `point`
   2.3–2.6 s, `segmentation` 1.9–2.2 s, `matting` 3.4–3.8 s, `count_point` 3.0–3.2 s, `ocr`
@@ -1864,8 +1893,11 @@ python -m rcdl.llm.wevisone attach-mask wevisone-vl-2b-w8 out/mask_coarse.rnpu
   one NPU address space is 4 GB. With `--address-space-split 8` loading works (35 s) but
   inference is OOM-killed by the kernel (`shmem-rss 4.5 GB`; 8 GB of RAM cannot hold two address
   spaces). Measured on the 8 GB V15B (`.4`) only; `w8` is the usable tier on these boards.
-- **`w8` and `fp16`**; the experimental `w4` GPTQ path of Qwen3-VL is not produced from the
-  original checkpoint.
+- **`w8` is the default**; `fp16` does not fit on 8 GB boards (see above); `w4` is experimental
+  (decode −36%, 130 items 1.35×, but several tasks are below w8 accuracy; only 5 tasks were
+  checked and masks were not, and only the power-of-two hidden 2B is covered, not 4B). The
+  W4 weights must be calibrated and exported on the host with `rcdl.llm.w4_export`; the converter
+  itself does not run GPTQ calibration.
 - **One image per call**, no video.
 - **The licence:** Apache-2.0, as the checkpoint repository's `LICENSE` states.
 
