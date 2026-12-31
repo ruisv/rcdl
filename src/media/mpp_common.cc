@@ -19,6 +19,23 @@
 
 #if RCDL_HAVE_MPP
 
+// MPP >= 1.5 (2024) syncs dma-buf caches explicitly through
+// mpp_buffer_sync_{begin,end}_f; older libmpp does the sync inside
+// mpp_buffer_write / mpp_framedec_get_frame and does not export those symbols
+// at all. Board images in the wild still ship the old library, and the headers
+// on them already declare the new API, so the link fails for a symbol the
+// program would never reach. Weak definitions here keep the link whole: when
+// the board's libmpp exports the real functions its strong symbols win, and on
+// an old library these no-op — which is what that library was doing anyway.
+extern "C" {
+__attribute__((weak)) MPP_RET mpp_buffer_sync_begin_f(MppBuffer, RK_S32, const char*) {
+  return MPP_OK;
+}
+__attribute__((weak)) MPP_RET mpp_buffer_sync_end_f(MppBuffer, RK_S32, const char*) {
+  return MPP_OK;
+}
+}
+
 namespace rcdl {
 namespace mpp {
 

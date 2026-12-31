@@ -1978,6 +1978,225 @@ def test_sam_refuses_an_encoder_that_takes_image_bytes(rcdl):
 
 
 # --------------------------------------------------------------------------- #
+# Promptable segmentation — SAM 2.1 (five-input decoder, three masks)         #
+# --------------------------------------------------------------------------- #
+SAM21_ENCODER = "sam21_hiera_base_plus_encoder_fp16.rnpu"
+SAM21_DECODER = "sam21_hiera_base_plus_decoder_fp16.rnpu"
+SAM21_512_ENCODERS = ("sam21_hiera_base_plus_512_encoder_fp16.rnpu",
+                      "bp512_encoder_fp16.rnpu")
+SAM21_512_DECODERS = ("sam21_hiera_base_plus_512_decoder_mem_fp16.rnpu",
+                      "bp512_decoder_mem_fp16.rnpu")
+
+
+def _sam21(rcdl):
+    enc_p = bm.find_model(SAM21_ENCODER)
+    dec_p = bm.find_model(SAM21_DECODER)
+    if not enc_p or not dec_p:
+        pytest.skip(f"SAM 2.1 not staged: {SAM21_ENCODER} / {SAM21_DECODER} "
+                    "(model_zoo/sam2/export_onnx.py)")
+    need(rcdl, "PromptableSegmenter")
+    enc = rcdl.Engine(enc_p)
+    dec = rcdl.Engine(dec_p)
+    return enc, dec, enc.prompt_segmenter(dec)
+
+
+def test_sam21_box_prompt_agrees_with_the_instance_segmenter(rcdl):
+    """The same control the EdgeSAM builds pass, on the next generation's pair:
+    the head must wire the five-input decoder (embedding + two high-resolution
+    features + prompts) without a flag, and the mask it returns for the bus
+    box must agree with yolov8n-seg's silhouette — segmenting the bus, not
+    painting the prompt rectangle."""
+    seg_model = bm.require_model("yolov8n-seg_rk3588.rknn")
+    img = bm.load_bgr("bus.jpg")
+
+    inst = rcdl.segment_instances(rcdl.Engine(seg_model).instance_segmenter(), img)
+    bus = max((d for d in inst if rcdl.coco_class_name(d.class_id) == "bus"),
+              key=lambda d: d.score, default=None)
+    if bus is None:
+        pytest.skip("the instance segmenter found no bus to compare against")
+    ref = np.asarray(bus.mask).astype(bool)
+
+    _, _, sam = _sam21(rcdl)
+    _set_image(rcdl, sam, img)
+    got = sam.box(bus.x1, bus.y1, bus.x2, bus.y2)
+    m = np.asarray(got.mask).astype(bool)
+
+    inter = np.logical_and(m, ref).sum()
+    union = np.logical_or(m, ref).sum()
+    iou = float(inter) / float(union) if union else 0.0
+    box_area = (bus.x2 - bus.x1) * (bus.y2 - bus.y1)
+    print(f"\nSAM 2.1 box prompt vs yolov8n-seg on the bus: IoU {iou:.3f}, "
+          f"SAM 2.1 {100 * got.area:.1f}% of the frame, score {got.score:.3f}")
+
+    assert iou > 0.75, f"the two models disagree about the bus (IoU {iou:.3f})"
+    filled = float(m.sum()) / box_area
+    assert filled < 0.92, f"the mask fills {filled:.0%} of the prompt box — that is the box"
+
+
+def test_sam21_point_prompt_and_three_nestings(rcdl):
+    """SAM 2 answers a click with THREE masks (SAM 1's fourth slot is gone) —
+    masks() must hand all of them back best-first, and the best one must
+    contain what was clicked."""
+    img = bm.load_bgr("bus.jpg")
+    _, _, sam = _sam21(rcdl)
+    _set_image(rcdl, sam, img)
+    cx, cy = img.shape[1] * 0.4, img.shape[0] * 0.5
+    best = sam.point(cx, cy)
+    every = sam.masks()
+    print(f"\nSAM 2.1 nestings for one click: " +
+          ", ".join(f"{100 * m.area:.1f}% @ {m.score:.3f}" for m in every))
+    m = np.asarray(best.mask).astype(bool)
+
+    assert len(every) == 3, f"SAM 2.1 answers with 3 masks, got {len(every)}"
+    assert every[0].score >= every[-1].score, "masks() is not best-first"
+    assert best.score == pytest.approx(every[0].score)
+    assert m[int(cy), int(cx)], "the mask does not contain the point that produced it"
+
+
+def test_sam21_new_image_invalidates_the_previous_prompt(rcdl):
+    """Prompt coordinates, output masks, and the cached embedding all belong to
+    one image. After set_image() the old answer must not remain readable under
+    the new letterbox, even before the new image has been prompted."""
+    bus = bm.load_bgr("bus.jpg")
+    other = bm.load_bgr("zidane.jpg")
+    _, _, sam = _sam21(rcdl)
+    _set_image(rcdl, sam, bus)
+    sam.point(bus.shape[1] * 0.4, bus.shape[0] * 0.5)
+    assert len(sam.low_res_logits()) > 0
+
+    _set_image(rcdl, sam, other)
+    with pytest.raises(Exception):
+        sam.low_res_logits()
+    with pytest.raises(Exception):
+        sam.masks()
+
+
+def test_sam21_512_decoder_takes_the_canvas_frame_and_segments(rcdl):
+    """The checkpoint re-export has an eighth input, orig_im_size. The task
+    already maps prompts into the encoder canvas, so it must feed that canvas
+    (not the source image size) or a non-square image is scaled twice. It must
+    also agree with the 1024 pair on the same bus box, which makes this check
+    self-contained instead of needing an unrelated segmentation model."""
+    enc_p = bm.find_model(*SAM21_512_ENCODERS)
+    dec_p = bm.find_model(*SAM21_512_DECODERS)
+    if not enc_p or not dec_p:
+        pytest.skip("SAM 2.1 512 pair not staged: " + " / ".join(SAM21_512_ENCODERS +
+                                                                SAM21_512_DECODERS))
+    need(rcdl, "PromptableSegmenter")
+    img = bm.load_bgr("bus.jpg")
+    base_enc = bm.find_model(SAM21_ENCODER)
+    base_dec = bm.find_model(SAM21_DECODER)
+    if not base_enc or not base_dec:
+        pytest.skip("SAM 2.1 1024 pair is needed for the 512 comparison")
+    box = (36, 230, 799, 771)
+
+    sam = rcdl.Engine(enc_p).prompt_segmenter(rcdl.Engine(dec_p))
+    assert (sam.input_width, sam.input_height) == (512, 512)
+    _set_image(rcdl, sam, img)
+    got = sam.box(*box)
+    m = np.asarray(got.mask).astype(bool)
+
+    base = rcdl.Engine(base_enc).prompt_segmenter(rcdl.Engine(base_dec))
+    _set_image(rcdl, base, img)
+    ref = np.asarray(base.box(*box).mask).astype(bool)
+    iou = float(np.logical_and(m, ref).sum()) / float(max(np.logical_or(m, ref).sum(), 1))
+    print(f"\nSAM 2.1 512 vs 1024 on the bus box: IoU {iou:.3f}, "
+          f"{100 * got.area:.1f}% of frame, score {got.score:.3f}")
+    assert m.any(), "the 512 decoder returned an empty mask"
+    assert got.width == img.shape[1] and got.height == img.shape[0]
+    assert got.score > 0.5, f"the 512 chain has no usable quality ({got.score:.3f})"
+    assert iou > 0.8, f"the 512 and 1024 chains disagree about the bus (IoU {iou:.3f})"
+    assert len(sam.masks()) == 3
+
+
+SAM21_DECODER_MEM = "sam21_hiera_base_plus_decoder_mem_fp16.rnpu"
+
+
+def test_sam21_refinement_conditioned_on_the_previous_mask(rcdl):
+    """A SAM 2.1 export built with --keep-mask-memory keeps mask_input and
+    has_mask_input as real inputs, and the prompt tensors widen to six slots.
+    The memory conditions the next prompt on a previous answer — and, measured
+    against onnxruntime on the host, that is all it does: conditioning does NOT
+    pin SAM's nesting. The same click re-answered under its own memory stays on
+    the object; a DISPLACED click legitimately resolves to a different nesting,
+    on the board and in onnxruntime alike (host IoU against the first mask:
+    0.015). So the assertions here are the ones the semantics actually give."""
+    img = bm.load_bgr("bus.jpg")
+    enc_p = bm.find_model(SAM21_ENCODER)
+    dec_p = bm.find_model(SAM21_DECODER_MEM)
+    if not enc_p or not dec_p:
+        pytest.skip(f"SAM 2.1 memory decoder not staged: {SAM21_DECODER_MEM}")
+    need(rcdl, "PromptableSegmenter")
+    sam = rcdl.Engine(enc_p).prompt_segmenter(rcdl.Engine(dec_p))
+    _set_image(rcdl, sam, img)
+    cx, cy = img.shape[1] * 0.4, img.shape[0] * 0.5
+
+    first = sam.point(cx, cy)
+    mem = sam.low_res_logits()
+    assert mem is not None and len(mem) > 0, "low_res_logits() came back empty"
+    with pytest.raises(Exception, match="float32"):
+        sam.set_memory_mask(np.zeros(mem.size, np.float64))
+    with pytest.raises(Exception, match="expected"):
+        sam.set_memory_mask(np.zeros(1, np.float32))
+
+    # the SAME click under its own memory stays on the object
+    sam.set_memory_mask(mem)
+    again = sam.point(cx, cy)
+    m1 = np.asarray(first.mask).astype(bool)
+    m2 = np.asarray(again.mask).astype(bool)
+    assert m2.any(), "the memory-conditioned answer is empty"
+    iou = float(np.logical_and(m1, m2).sum()) / float(max(np.logical_or(m1, m2).sum(), 1))
+    print(f"\nSAM 2.1 same-click self-refinement IoU {iou:.3f}, "
+          f"scores {first.score:.3f} -> {again.score:.3f}")
+    assert iou > 0.7, f"the same click under its own memory moved (IoU {iou:.3f})"
+
+    # the memory participates: a displaced click answered with and without it
+    # differs — but both are sane answers, not garbage
+    with_mem = sam.point(cx + 30, cy + 30)
+    sam.clear_memory_mask()
+    without = sam.point(cx + 30, cy + 30)
+    mw = np.asarray(with_mem.mask).astype(bool)
+    mn = np.asarray(without.mask).astype(bool)
+    assert with_mem.score > 0.3 and without.score > 0.3, "memory answers have no quality"
+    drift = float(np.logical_xor(mw, mn).sum()) / float(max(np.logical_or(mw, mn).sum(), 1))
+    print(f"displaced click, memory on/off XOR fraction {drift:.3f}")
+    assert np.asarray(with_mem.mask).any() and np.asarray(without.mask).any()
+    assert drift > 0.01, "mask_input did not participate: memory on/off answers are the same"
+
+    # clear restores the plain prompt exactly
+    plain = sam.point(cx, cy)
+    assert plain.score == pytest.approx(first.score), "clear_memory_mask() left state behind"
+
+
+def test_sam21_new_image_drops_memory_as_well_as_the_answer(rcdl):
+    """Image-side mask memory cannot carry over to another exposure. After a
+    new set_image(), a prompt must equal a fresh no-memory segmenter's answer."""
+    img = bm.load_bgr("bus.jpg")
+    other = bm.load_bgr("zidane.jpg")
+    enc_p = bm.find_model(SAM21_ENCODER)
+    dec_p = bm.find_model(SAM21_DECODER_MEM)
+    if not enc_p or not dec_p:
+        pytest.skip(f"SAM 2.1 memory decoder not staged: {SAM21_DECODER_MEM}")
+    need(rcdl, "PromptableSegmenter")
+    sam = rcdl.Engine(enc_p).prompt_segmenter(rcdl.Engine(dec_p))
+    _set_image(rcdl, sam, img)
+    sam.point(img.shape[1] * 0.4, img.shape[0] * 0.5)
+    sam.set_memory_mask(sam.low_res_logits())
+
+    _set_image(rcdl, sam, other)
+    with pytest.raises(Exception):
+        sam.low_res_logits()
+    got = sam.point(other.shape[1] * 0.5, other.shape[0] * 0.5)
+
+    fresh = rcdl.Engine(enc_p).prompt_segmenter(rcdl.Engine(dec_p))
+    _set_image(rcdl, fresh, other)
+    plain = fresh.point(other.shape[1] * 0.5, other.shape[0] * 0.5)
+    assert np.array_equal(np.asarray(got.mask), np.asarray(plain.mask)), \
+        "memory from the previous image changed the new image's mask"
+    assert got.score == pytest.approx(plain.score)
+
+
+# --------------------------------------------------------------------------- #
 # Whole-body pose — RTMW, 133 keypoints                                        #
 # --------------------------------------------------------------------------- #
 WHOLEBODY_MODEL = "rtmw_s_133_256x192_fp16_rk3588.rknn"

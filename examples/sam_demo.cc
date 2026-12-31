@@ -3,13 +3,14 @@
 //   ./sam_demo encoder.rknn decoder.rknn image.jpg [--box x1,y1,x2,y2]
 //              [--point x,y] [--out mask.png] [--all]
 //
-// The encoder runs once (~300 ms) and every prompt after that is a decoder pass
-// (~140 ms) against the same embedding, which is why this demo encodes once and
-// then prompts several times. With no prompt given it uses the frame's centre.
+// The encoder runs once and every prompt after that is a decoder pass against
+// the same embedding, which is why this demo encodes once and then prompts
+// several times. With no prompt given it uses the frame's centre.
 //
-// `--all` prints all four masks the decoder returns instead of the best one:
-// SAM answers an ambiguous click with several nestings (the shirt, the person,
-// the crowd), each with its own predicted quality.
+// `--all` prints every mask the decoder returns instead of the best one (three
+// for SAM 2.1, four for SAM 1): SAM answers an ambiguous click with several
+// nestings (the shirt, the person, the crowd), each with its own predicted
+// quality.
 //
 // Image I/O (decode + encode) is the one thing RCDL leaves to OpenCV, so this
 // example needs a build where OpenCV was found.

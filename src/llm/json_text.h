@@ -23,8 +23,17 @@ inline std::string pyFloat(double x) {
   if (std::isnan(x)) return "NaN";  // (json.dumps' words)
   if (std::isinf(x)) return x < 0 ? "-Infinity" : "Infinity";
   char buf[64];
+#if defined(__GNUC__) && !defined(__clang__) && __GNUC__ < 11
+  // GCC 10's <charconv> has no floating-point to_chars (integer only). snprintf's
+  // %.16e is round-trip safe at the cost of the shortest form, so the digits may
+  // run longer than Python's repr would write; the format after the digits is
+  // the same.
+  std::snprintf(buf, sizeof buf, "%.16e", x);
+  std::string s(buf);
+#else
   const auto r = std::to_chars(buf, buf + sizeof buf, x, std::chars_format::scientific);
   std::string s(buf, r.ptr);  // d.ddde+XX
+#endif
   const std::string sign = s[0] == '-' ? "-" : "";
   if (!sign.empty()) s.erase(0, 1);
   const size_t e = s.find('e');

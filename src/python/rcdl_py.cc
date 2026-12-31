@@ -5059,7 +5059,40 @@ NB_MODULE(rcdl_py, m) {
           "x"_a, "y"_a, "positive"_a = true, "Mask of whatever is under the click")
       .def(
           "masks", [](const rcdl::PromptableSegmenter& p) { return p.masks(); },
-          "All four masks for the LAST prompt, best-scoring first")
+          "All decoder masks for the LAST prompt (three for SAM 2.1, four for SAM 1), "
+          "best-scoring first")
+      .def(
+          "low_res_logits",
+          [](const rcdl::PromptableSegmenter& p) {
+            std::vector<float> v = p.lowResLogits();
+            const std::size_t n = v.size();
+            return toNumpy(std::move(v), {n});
+          },
+          "The last prompt's best mask as raw low-resolution logits")
+      .def(
+          "set_memory_mask",
+          [](rcdl::PromptableSegmenter& p, const Contig& m) {
+            if (p.memoryMaskElements() == 0) {
+              throw std::runtime_error(
+                  "set_memory_mask: this decoder has no mask_input "
+                  "(export with --keep-mask-memory)");
+            }
+            if (m.dtype() != nb::dtype<float>()) {
+              throw std::invalid_argument("set_memory_mask: expected a float32 array");
+            }
+            const std::size_t n = elemCount(m);
+            if (n != p.memoryMaskElements()) {
+              throw std::invalid_argument(
+                  "set_memory_mask: expected " + std::to_string(p.memoryMaskElements()) +
+                  " float32 logits, got " + std::to_string(n));
+            }
+            p.setMemoryMask(static_cast<const float*>(m.data()), n);
+          },
+          "logits"_a,
+          "Condition the next prompt on a previous low-res logits map (float32, same "
+          "number of values as low_res_logits() returns)")
+      .def("clear_memory_mask", &rcdl::PromptableSegmenter::clearMemoryMask,
+           "Drop the refinement memory")
       .def_prop_ro("letterbox",
                    [](const rcdl::PromptableSegmenter& p) { return lbToTuple(p.letterbox()); })
       .def_prop_ro("backend",
