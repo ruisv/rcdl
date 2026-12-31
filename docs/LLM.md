@@ -1692,10 +1692,16 @@ python -m rcdl.llm.vision attach wevisone-vl-2b-w8 out/vision_576.rnpu
 - **No pixel masks.** `segmentation` and `matting` return the box and the `<OBJ>` marker only;
   RCDL does not run WeVisOne's mask decoder, so there is no mask output. `obj_boxes` and
   `raw_boxes` are there for a caller that runs it separately.
-- **No board numbers.** Accuracy and speed of WeVisOne-VL on an RK3588 are not measured here; the
-  checkpoint's benchmark figures are Tencent's. The prompt and parser layer is covered by numpy
-  tests; `tests/test_llm_wevisone_board.py` runs on the board when `RCDL_LLM_WEVISONE` points at a
-  converted directory.
+- **Board numbers are speed and format checks only.** On an RK3588 board with the converted `w8`
+  model and a 1,024-patch vision encoder (`--patches 1024`), loading took about 14 s and peak
+  memory was about 5 GB. All eleven tasks ran on `data/images/bus.jpg` (810×1080) or a 640×480
+  OCR image: warm `detection` of person and bus took about 3.3 s (the first call adds 10–13 s for
+  the image encoder), `point` 2.3 s, `segmentation` 1.9 s, `matting` 3.4 s, `count_point` 3.0 s,
+  `ocr` 13.8 s and `freeform` 7.0 s. Every reply parsed without warnings or rejections and the
+  boxes matched the picture, but accuracy is not benchmarked here; the checkpoint's accuracy
+  figures are Tencent's. `tests/test_llm_wevisone_board.py` passed on the board with
+  `RCDL_LLM_WEVISONE` pointing at the converted directory, and `tests/test_llm_wevisone.py`
+  passed with the converted tokenizer. `fp16` was not measured on a board.
 - **`w8` and `fp16`**; the experimental `w4` GPTQ path of Qwen3-VL is not produced from the
   original checkpoint.
 - **One image per call**, no video.
