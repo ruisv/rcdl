@@ -201,3 +201,56 @@ version downgrade needed, provided one converter bug is routed around.
   into the projection weights) would delete most of that; RCDL reaches
   5.1 s without it because it never materialises the transpose, it keeps
   the attention on the CPU instead.
+
+## The real lever: a 512-input re-export (`export_sam2_ckpt.py`)
+
+The speed question was answered by shrinking the input, not by shaving the
+1024 graph. SAM 2.1's absolute pos embed interpolates in `forward`, so the
+same checkpoint runs at any square input — `export_sam2_ckpt.py` builds the
+model straight from the Meta checkpoint with `model.image_size=512` (one hydra
+override; `PromptEncoder` derives its sizes from it) and exports the pair at
+any fixed size:
+
+```
+python export_sam2_ckpt.py --ckpt sam2.1_hiera_base_plus.pt \
+    --config configs/sam2.1/sam2.1_hiera_b+.yaml --img-size 512 \
+    --out-dir out --tag bp512
+```
+
+The wrapper keeps the X-AnyLabeling contract: the encoder takes the
+NORMALISED image and returns the fpn's three maps (the 32/64-channel
+high-res pair is the mask decoder's own `conv_s0`/`conv_s1` 1×1 projections
+applied here, `image_embed` gets `no_mem_embed` added — exactly what
+`SAM2ImagePredictor` does), the decoder takes the memory inputs plus
+original-scale coords and an `orig_im_size` vector and folds them itself.
+Verified against the official predictor on the same image and the same
+6-slot prompt: cosine 0.99999999999, iou identical.
+
+Two things differ from the 1024 chain:
+
+* torch 2.13 exports `nn.Linear` as a proper `Gemm` (bias fused) —
+  **`gemmify2.py` is not needed**; the 2.5.0 fuse_ops crash never triggers.
+* `onnxsim` needs **two rounds** (each round folds the shape machinery the
+  previous one exposed); after round 2 the 512 encoder is 934 nodes, Mod and
+  Shape both gone.
+
+Board results (RK3588 192.168.111.3, NPU core0, fp16, same image):
+
+| config | stage | RCDL `.rnpu` | RKNN2 `.rknn` (rt 2.3.0) | vs base+ @1024 |
+|---|---|---|---|---|
+| base+ @1024 (baseline) | enc | 5114 ms | 7219.8 ms | 1× |
+| base+ @1024 | dec | 76.5 ms | 158.7 ms | 1× |
+| **base+ @512** | enc | **1000.5 ms** | **1169.1 ms** | **RCDL 5.1× / RKNN2 6.2×** |
+| **base+ @512** | dec | **14.2 ms** | **23.2 ms** | RCDL 5.4× / RKNN2 6.8× |
+| **hiera_small @1024** | enc | **2891.5 ms** | **3670.9 ms** | RCDL 1.76× / RKNN2 2.0× |
+| **hiera_small @1024** | dec | **55.5 ms** | **94.3 ms** | RCDL 1.4× / RKNN2 1.7× |
+
+Accuracy holds everywhere: `.rnpu` cos ≥ 0.999886 (encoder) / 0.999999
+(decoder) vs the float reference; `.rknn` cos ≥ 0.9994 / 0.99968. If the
+task can live with 512-side inputs, that is the answer — E2E ≈ **1.0 s**
+(RCDL) for the whole encode-prompt-decode cycle at cos 0.9999.
+
+The head-reshuffle rewrite stays a paper option: at 512 the RKNN2 encoder
+already sits 14 % behind RCDL (the transposes shrink with the token count),
+so folding them into the weights is only worth it if a hard-1024
+requirement ever comes back.
