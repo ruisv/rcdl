@@ -254,10 +254,11 @@ PYTHONPATH=scripts python3 -m rnpu mm_gd_tiny_person_bus.onnx \
 ```
 
 `base_all`（Swin-B，window 12、depths 2,2,18,2）与各数据组合 checkpoint 走
-同一条命令，只换 `--model`：**导出链已验证架构兼容**（用 `base_all` 配置的随机
-权重导出成功，wrapper/ORT 输出形状与 tiny 一致、数值有限），但 Swin-B 的大特征图
-**尚未在板端编译/运行（未实测）**。板端模型、prompt 边车、任务类与 GroundingDINO
-的逐字节兼容。
+同一条命令，只换 `--model`：**主机侧导出与编译链已验证架构兼容**（用 `base_all`
+配置的随机权重：ONNX 导出 wrapper/ORT 形状同 tiny、数值有限；fp16 `.rnpu` 编译
+成功 6080 节点、1.46k NpuConv），但 Swin-B 的大特征图**尚未上板运行（未实测，
+无精度/耗时数据，也未用真实 checkpoint）**。板端模型、prompt 边车、任务类与
+GroundingDINO 的逐字节兼容。
 
 ### RK3588 实测（2027-01-01，192.168.111.3，RCDL 本分支源码构建，gcc 10.2.1）
 

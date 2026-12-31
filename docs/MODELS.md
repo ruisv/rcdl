@@ -1070,9 +1070,11 @@ three NPU cores agree, and the reference detections live in
 
 `mm_grounding_dino_base_all` (Swin-B) has **not** been measured on board:
 the export path is checkpoint-driven (only the backbone geometry changes),
-and export was verified with `base_all`'s architecture config and random
-weights (wrapper/ORT output shapes match tiny, values finite), but the larger
-Swin-B feature map has not been compiled or run on the board.
+and both host stages were verified with `base_all`'s architecture config and
+random weights — ONNX export (wrapper/ORT output shapes match tiny, values
+finite) and fp16 `.rnpu` compilation (6080 nodes, 1.46k NpuConv, 24 operator
+note) — but the larger Swin-B feature map has not been run on the board
+(no accuracy/speed figure, no real checkpoint).
 
 Where the 4.45 s goes, and why the remaining big chunk is not a flag: about
 1.29 s (29%) is the encoder's six bidirectional fusion-attention layers (one
