@@ -590,6 +590,7 @@ def run(
     max_new_tokens: int = 512,
     address_space_split: int = 0,
     npu_core: int = -1,
+    vision_core: int = -1,
     decode_masks: bool = True,
     **generation_kwargs,
 ) -> VisualTaskResult:
@@ -608,7 +609,8 @@ def run(
     """
     if isinstance(model, str):
         import rcdl.llm as _llm
-        model = _llm.load(model, address_space_split=address_space_split, npu_core=npu_core)
+        model = _llm.load(model, address_space_split=address_space_split, npu_core=npu_core,
+                          vision_core=vision_core)
     if not hasattr(model, "chat"):
         raise TypeError("wevisone.run expects an rcdl.llm.Model (got %s)" % type(model).__name__)
     task = task.strip().lower()
@@ -712,7 +714,9 @@ def main(argv=None) -> int:
         return 0
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--model", required=True, help="a converted rcdl model directory (or a model name)")
-    ap.add_argument("--image", required=True)
+    ap.add_argument("--image", default="")
+    ap.add_argument("--batch", default="", metavar="DIR",
+                    help="process every image in DIR in one process, reusing the loaded NPU engines")
     ap.add_argument("--task", default="detection", choices=TASKS)
     ap.add_argument("--query", default="", help="label(s), one per line, or a phrase for referring / ocr_grounding")
     ap.add_argument("--reference-boxes", default="", help='pixel-space JSON boxes, e.g. "[[10,20,100,200]]"')
@@ -720,22 +724,33 @@ def main(argv=None) -> int:
     ap.add_argument("--address-space-split", type=int, default=0,
                     help="layers at/after this index use a second NPU address space (for vision models)")
     ap.add_argument("--npu-core", type=int, default=-1, help="NPU core(s): -1 all, 0/1/2 one")
+    ap.add_argument("--vision-core", type=int, default=-1, help="vision encoder NPU core: -1 all, 0/1/2 one")
     ap.add_argument("--masks", default="", metavar="DIR",
                     help="pixel tasks: write each probability map as an 8-bit PNG into DIR")
     ap.add_argument("--no-masks", action="store_true", help="pixel tasks: skip the mask decoder")
     args = ap.parse_args(argv)
+    if bool(args.image) == bool(args.batch):
+        ap.error("give exactly one of --image or --batch")
     reference_boxes = json.loads(args.reference_boxes) if args.reference_boxes else None
-    result = run(
-        args.model,
-        args.image,
-        task=args.task,
-        query=args.query,
-        reference_boxes=reference_boxes,
-        max_new_tokens=args.max_new_tokens,
-        address_space_split=args.address_space_split,
-        npu_core=args.npu_core,
-        decode_masks=not args.no_masks,
-    )
+    kw = dict(task=args.task, query=args.query, reference_boxes=reference_boxes,
+              max_new_tokens=args.max_new_tokens, address_space_split=args.address_space_split,
+              npu_core=args.npu_core, vision_core=args.vision_core,
+              decode_masks=not args.no_masks)
+    if args.batch:
+        exts = (".jpg", ".jpeg", ".png", ".bmp", ".webp")
+        paths = sorted(os.path.join(args.batch, f) for f in os.listdir(args.batch)
+                       if f.lower().endswith(exts))
+        if not paths:
+            ap.error(f"no images in {args.batch}")
+        for p in paths:
+            result = run(args.model, p, **kw)
+            out = {"image": os.path.basename(p), **_result_to_dict(result)}
+            if args.masks and result.masks:
+                out["mask_files"] = _save_masks(
+                    result.masks, os.path.join(args.masks, os.path.splitext(os.path.basename(p))[0]))
+            print(json.dumps(out, ensure_ascii=False))
+        return 0
+    result = run(args.model, args.image, **kw)
     out = _result_to_dict(result)
     if args.masks and result.masks:
         out["mask_files"] = _save_masks(result.masks, args.masks)

@@ -225,10 +225,11 @@ def test_cli_forwards_npu_load_options(monkeypatch, capsys):
 
     monkeypatch.setattr(wv, "run", fake_run)
     rc = wv.main(["--model", "m", "--image", "x.jpg", "--task", "detection",
-                  "--address-space-split", "4", "--npu-core", "2"])
+                  "--address-space-split", "4", "--npu-core", "2", "--vision-core", "1"])
     assert rc == 0
     assert calls["address_space_split"] == 4
     assert calls["npu_core"] == 2
+    assert calls["vision_core"] == 1
 
 
 def test_wevisone_tokenizer_keeps_the_task_tokens_whole():
@@ -485,6 +486,64 @@ def test_attach_mask_records_manifest_and_needs_premerge(tmp_path):
     (bad / "model.json").write_text(json.dumps({"tokenizer": {"special": {}}}), encoding="utf-8")
     with pytest.raises(ValueError, match="OBJ"):
         wv.attach_mask(str(bad), str(rnpu))
+
+
+def test_cli_batch_reuses_one_model_and_writes_jsonl(tmp_path, monkeypatch, capsys):
+    import json
+
+    for name in ("b.jpg", "a.png", "notes.txt"):
+        (tmp_path / name).write_bytes(b"x")
+    calls = []
+
+    def fake_run(model, image, **kw):
+        calls.append((model, image))
+        return wv.parse_result("None", kw["task"])
+
+    monkeypatch.setattr(wv, "run", fake_run)
+    rc = wv.main(["--model", "m", "--batch", str(tmp_path), "--task", "detection"])
+    assert rc == 0
+    assert [os.path.basename(p) for _, p in calls] == ["a.png", "b.jpg"]
+    assert all(m == "m" for m, _ in calls)
+    lines = [json.loads(l) for l in capsys.readouterr().out.strip().splitlines()]
+    assert [r["image"] for r in lines] == ["a.png", "b.jpg"]
+    with pytest.raises(SystemExit):
+        wv.main(["--model", "m", "--image", "x.jpg", "--batch", str(tmp_path)])
+
+
+def test_model_forwards_vision_core_to_open_vision(tmp_path, monkeypatch):
+    """vision_core chooses the NPU core for the vision encoder independently of the LLM."""
+    import json
+    import sys
+    import types
+
+    pkg = types.ModuleType("rcdl")
+    pkg.__path__ = [str(ROOT / "python" / "rcdl")]
+    monkeypatch.setitem(sys.modules, "rcdl", pkg)
+    sys.modules.pop("rcdl.llm", None)
+    try:
+        import rcdl.llm as llm
+        from rcdl.llm import vision as vision_mod
+
+        (tmp_path / "model.json").write_text(json.dumps({"vision": {"kind": "qwen3_vl"}}),
+                                             encoding="utf-8")
+
+        _native = types.SimpleNamespace(
+            LlmModel=types.SimpleNamespace(load=lambda *a, **kw: types.SimpleNamespace(stop_ids=[]))
+        )
+        monkeypatch.setattr(llm, "_native", lambda: _native)
+        seen = {}
+
+        def fake_open_vision(model_dir, spec, core=None):
+            seen["core"] = core
+            return object()
+
+        monkeypatch.setattr(vision_mod, "open_vision", fake_open_vision)
+        pinned = llm.Model(str(tmp_path), vision_core=1)
+        assert pinned.vision is not None and seen["core"] == 1
+        default = llm.Model(str(tmp_path))
+        assert default.vision is not None and seen["core"] is None
+    finally:
+        sys.modules.pop("rcdl.llm", None)
 
 
 def test_result_dict_lists_mask_shapes():

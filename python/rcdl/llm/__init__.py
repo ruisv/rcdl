@@ -92,7 +92,7 @@ class Model:
                  pin_threads: bool = True, all_logits: bool = False, speculative: bool = True,
                  prefix_cache: int = 4, npu_core: int = -1, npu_attention: bool = True, overlap: bool = True,
                  front: str = "", front_layers: int = 0, address_space_split: int = 0, sequences: int = 1,
-                 load_head: bool = True):
+                 load_head: bool = True, vision_core: int = -1):
         self.path = path
         with open(os.path.join(path, "model.json"), encoding="utf-8") as f:
             self.manifest = json.load(f)
@@ -115,6 +115,7 @@ class Model:
         self.last_hidden_captures: list = []
         self.prefix_cache = prefix_cache
         self.front = front
+        self._vision_core = vision_core
         self._saved: "collections.OrderedDict[tuple, object]" = collections.OrderedDict()  # ids -> LlmState
         self._system: set = set()  # the saved contexts that end with a system prompt
         # Images: in a prompt's ids an image is its rows' count of one negative id, made from its
@@ -135,7 +136,8 @@ class Model:
             with self._lock:
                 if self._vision is None and "vision" in self.manifest:
                     from .vision import open_vision
-                    self._vision = open_vision(self.path, self.manifest["vision"])
+                    core = None if self._vision_core < 0 else self._vision_core
+                    self._vision = open_vision(self.path, self.manifest["vision"], core)
         return self._vision
 
     # ── tokens ────────────────────────────────────────────────────────────────────────
@@ -769,5 +771,6 @@ def load(path: str, **kw) -> Model:
     model's first layers run on another board, which serves them with `python -m rcdl.llm.front`,
     and this one runs the rest: the same results, a long prompt about twice as fast), load_head (True:
     set False for encode() / token_logits() callers such as Decider to skip packing the NPU vocabulary
-    head, saving ~262 MB of NPU memory on d1-2b-w8)."""
+    head, saving ~262 MB of NPU memory on d1-2b-w8), vision_core (-1: the vision encoder uses all the
+    NPU cores; 0, 1 or 2: that one only, so the language model on another core can overlap with it)."""
     return Model(path, **kw)
