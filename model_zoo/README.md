@@ -126,6 +126,8 @@ model_zoo/
   publish_hf.py      uploads a repo's files and card, then checks every byte arrived
   speech/            fp16 RK3588 builds of the speech models, and the rewrites they need
   npu_open/          models for the experimental open NPU backend (no librknnrt): ResNet18
+  sam2/              SAM 2.1 promptable segmentation: the export that turns the upstream
+                     ONNX pair into compilable graphs, and what the licence forbids
 ```
 
 The list of published files and their SHA-256 sums lives in one place, the

@@ -41,7 +41,17 @@ class Engine;  // backend/engine.h — referenced by ref, not owned.
 // FOUR MASKS COME BACK, not one. SAM's decoder answers an ambiguous prompt with
 // several nestings — a click on a shirt can mean the shirt, the person, or the
 // crowd — each with a predicted IoU. `multimask` picks the highest-scoring one;
-// `masks()` hands over all four when the caller wants to choose.
+// `masks()` hands over all of them when the caller wants to choose.
+//
+// SAM 2.1 RUNS HERE TOO, through the same two-model split and the same prompt
+// convention. Its encoder emits two high-resolution features beside the
+// embedding and its decoder takes all of them plus the prompts (five inputs);
+// the plumbing is resolved once, by tensor name, and anything SAM-1-shaped
+// falls back to the plain three-input wiring. Its decoder answers with three
+// masks, not four; `num_masks` in the shapes the pair reports is what the
+// code reads, so nothing else changes. The exported pair this ships against
+// comes from model_zoo/sam2/export_onnx.py, which also documents what the
+// compiler's --mean/--std has to fold for the encoder.
 //
 // Precision: the encoder is FLOAT here on measurement, not preference. Its int8
 // build keeps the shape of large objects (IoU 0.53-0.82 against the float model)
@@ -123,6 +133,8 @@ class PromptableSegmenter {
 
  private:
   void runDecoder(const float* coords, const float* labels);
+  void stageDecoderTensor(const float* src, const std::vector<int>& shape, int dec_input,
+                          std::vector<float>& buf);
   PromptMask best() const;
 
   Engine& encoder_;
@@ -139,6 +151,16 @@ class PromptableSegmenter {
   std::vector<float> logits_;    ///< the last prompt's masks
   std::vector<float> scores_;
   PreprocBackend last_backend_ = PreprocBackend::Auto;
+
+  // The wiring, resolved once from the pair's own tensor names: an EdgeSAM /
+  // SAM-1 decoder takes (embedding, coords, labels); a SAM 2.1 decoder takes
+  // the two high-resolution features as well, and the encoder emits them.
+  bool sam2_ = false;
+  int enc_embed_out_ = 0;
+  int enc_hr_out_[2] = {-1, -1};   ///< encoder outputs carrying the high-res features
+  int dec_embed_in_ = 0, dec_coords_in_ = 1, dec_labels_in_ = 2;
+  int dec_hr_in_[2] = {-1, -1};
+  std::vector<float> hr_[2];     ///< the high-res features, decoder layout
 };
 
 }  // namespace rcdl

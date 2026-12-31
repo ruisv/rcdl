@@ -1978,6 +1978,78 @@ def test_sam_refuses_an_encoder_that_takes_image_bytes(rcdl):
 
 
 # --------------------------------------------------------------------------- #
+# Promptable segmentation — SAM 2.1 (five-input decoder, three masks)         #
+# --------------------------------------------------------------------------- #
+SAM21_ENCODER = "sam21_hiera_base_plus_encoder_fp16.rnpu"
+SAM21_DECODER = "sam21_hiera_base_plus_decoder_fp16.rnpu"
+
+
+def _sam21(rcdl):
+    enc_p = bm.find_model(SAM21_ENCODER)
+    dec_p = bm.find_model(SAM21_DECODER)
+    if not enc_p or not dec_p:
+        pytest.skip(f"SAM 2.1 not staged: {SAM21_ENCODER} / {SAM21_DECODER} "
+                    "(model_zoo/sam2/export_onnx.py)")
+    need(rcdl, "PromptableSegmenter")
+    enc = rcdl.Engine(enc_p)
+    dec = rcdl.Engine(dec_p)
+    return enc, dec, enc.prompt_segmenter(dec)
+
+
+def test_sam21_box_prompt_agrees_with_the_instance_segmenter(rcdl):
+    """The same control the EdgeSAM builds pass, on the next generation's pair:
+    the head must wire the five-input decoder (embedding + two high-resolution
+    features + prompts) without a flag, and the mask it returns for the bus
+    box must agree with yolov8n-seg's silhouette — segmenting the bus, not
+    painting the prompt rectangle."""
+    seg_model = bm.require_model("yolov8n-seg_rk3588.rknn")
+    img = bm.load_bgr("bus.jpg")
+
+    inst = rcdl.segment_instances(rcdl.Engine(seg_model).instance_segmenter(), img)
+    bus = max((d for d in inst if rcdl.coco_class_name(d.class_id) == "bus"),
+              key=lambda d: d.score, default=None)
+    if bus is None:
+        pytest.skip("the instance segmenter found no bus to compare against")
+    ref = np.asarray(bus.mask).astype(bool)
+
+    _, _, sam = _sam21(rcdl)
+    _set_image(rcdl, sam, img)
+    got = sam.box(bus.x1, bus.y1, bus.x2, bus.y2)
+    m = np.asarray(got.mask).astype(bool)
+
+    inter = np.logical_and(m, ref).sum()
+    union = np.logical_or(m, ref).sum()
+    iou = float(inter) / float(union) if union else 0.0
+    box_area = (bus.x2 - bus.x1) * (bus.y2 - bus.y1)
+    print(f"\nSAM 2.1 box prompt vs yolov8n-seg on the bus: IoU {iou:.3f}, "
+          f"SAM 2.1 {100 * got.area:.1f}% of the frame, score {got.score:.3f}")
+
+    assert iou > 0.75, f"the two models disagree about the bus (IoU {iou:.3f})"
+    filled = float(m.sum()) / box_area
+    assert filled < 0.92, f"the mask fills {filled:.0%} of the prompt box — that is the box"
+
+
+def test_sam21_point_prompt_and_three_nestings(rcdl):
+    """SAM 2 answers a click with THREE masks (SAM 1's fourth slot is gone) —
+    masks() must hand all of them back best-first, and the best one must
+    contain what was clicked."""
+    img = bm.load_bgr("bus.jpg")
+    _, _, sam = _sam21(rcdl)
+    _set_image(rcdl, sam, img)
+    cx, cy = img.shape[1] * 0.4, img.shape[0] * 0.5
+    best = sam.point(cx, cy)
+    every = sam.masks()
+    print(f"\nSAM 2.1 nestings for one click: " +
+          ", ".join(f"{100 * m.area:.1f}% @ {m.score:.3f}" for m in every))
+    m = np.asarray(best.mask).astype(bool)
+
+    assert len(every) == 3, f"SAM 2.1 answers with 3 masks, got {len(every)}"
+    assert every[0].score >= every[-1].score, "masks() is not best-first"
+    assert best.score == pytest.approx(every[0].score)
+    assert m[int(cy), int(cx)], "the mask does not contain the point that produced it"
+
+
+# --------------------------------------------------------------------------- #
 # Whole-body pose — RTMW, 133 keypoints                                        #
 # --------------------------------------------------------------------------- #
 WHOLEBODY_MODEL = "rtmw_s_133_256x192_fp16_rk3588.rknn"

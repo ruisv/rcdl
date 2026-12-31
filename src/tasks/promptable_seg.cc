@@ -8,6 +8,7 @@
 #include "rcdl/backend/output_reader.h"
 #include "rcdl/core/status.h"
 #include "rcdl/preproc/letterbox.h"
+#include "float_io.h"
 
 namespace rcdl {
 
@@ -25,6 +26,20 @@ float sampleMap(const float* m, int w, int h, float x, float y) {
   const float c = m[static_cast<std::size_t>(y1) * w + x0];
   const float d = m[static_cast<std::size_t>(y1) * w + x1];
   return (a * (1 - fx) + b * fx) * (1 - fy) + (c * (1 - fx) + d * fx) * fy;
+}
+
+/// Index of the tensor named `name` (or, failing that, the one with exactly
+/// `shape`), on the engine's inputs or outputs. -1 when neither hits.
+int pickTensor(const Engine& e, bool output, const char* name, const std::vector<int>& shape) {
+  const int named = output ? detail::outputIndex(e, name) : detail::inputIndex(e, name);
+  if (named >= 0) return named;
+  const int count = output ? e.numOutputs() : e.numInputs();
+  for (int i = 0; i < count; ++i) {
+    const std::vector<int> s =
+        output ? detail::logicalOutputShape(e, i) : detail::logicalInputShape(e, i);
+    if (s == shape) return i;
+  }
+  return -1;
 }
 
 }  // namespace
@@ -129,7 +144,37 @@ PromptableSegmenter::PromptableSegmenter(Engine& encoder, Engine& decoder, Promp
   RCDL_REQUIRE(encoder.inputType(0) == TensorType::Float32,
                "PromptableSegmenter: this encoder's input is not float32 — an int8 build "
                "would take image bytes, and its embeddings are not usable (docs/MODELS.md)");
-  for (int i = 1; i <= 2; ++i) {
+
+  // SAM 2.1 (model_zoo/sam2): the decoder takes five inputs — the embedding,
+  // the encoder's two high-resolution features, and the prompt tensors — where
+  // a SAM-1-shaped decoder takes three. Detect by shape and resolve every
+  // index by name, so either generation plugs in without a flag.
+  const int hr0 = pickTensor(decoder, false, "high_res_feats_0", {1, 32, 256, 256});
+  const int hr1 = pickTensor(decoder, false, "high_res_feats_1", {1, 64, 128, 128});
+  if (hr0 >= 0 && hr1 >= 0) {
+    sam2_ = true;
+    dec_hr_in_[0] = hr0;
+    dec_hr_in_[1] = hr1;
+
+    dec_embed_in_ = pickTensor(decoder, false, "image_embed", {1, 256, 64, 64});
+    RCDL_REQUIRE(dec_embed_in_ >= 0,
+                 "PromptableSegmenter: this decoder takes the high-resolution features but no "
+                 "embedding input was found (expected image_embed [1,256,64,64])");
+    enc_embed_out_ = pickTensor(encoder, true, "image_embed", {1, 256, 64, 64});
+    RCDL_REQUIRE(enc_embed_out_ >= 0,
+                 "PromptableSegmenter: this decoder wants a SAM 2 embedding but the encoder "
+                 "has no image_embed output ([1,256,64,64])");
+    enc_hr_out_[0] = pickTensor(encoder, true, "high_res_feats_0", {1, 32, 256, 256});
+    enc_hr_out_[1] = pickTensor(encoder, true, "high_res_feats_1", {1, 64, 128, 128});
+    RCDL_REQUIRE(enc_hr_out_[0] >= 0 && enc_hr_out_[1] >= 0,
+                 "PromptableSegmenter: a SAM 2 encoder must emit the two high-resolution "
+                 "features beside the embedding");
+  }
+  dec_coords_in_ = pickTensor(decoder, false, "point_coords", {1, 2, 2});
+  dec_labels_in_ = pickTensor(decoder, false, "point_labels", {1, 2});
+  if (dec_coords_in_ < 0) dec_coords_in_ = sam2_ ? 3 : 1;
+  if (dec_labels_in_ < 0) dec_labels_in_ = sam2_ ? 4 : 2;
+  for (int i : {dec_coords_in_, dec_labels_in_}) {
     RCDL_REQUIRE(decoder.inputType(i) == TensorType::Float32,
                  "PromptableSegmenter: the decoder's prompt inputs must be float32");
   }
@@ -163,33 +208,50 @@ void PromptableSegmenter::setImage(const ImageView& src, PreprocBackend backend)
   encoder_.setInput(0, input_.data(), input_.size() * sizeof(float));
   encoder_.infer();
 
-  // The encoder emits [1,256,64,64] and the decoder's embedding input is
-  // reported NHWC, so the planes have to be interleaved on the way across.
-  // Handing the planar buffer over unchanged is accepted by every shape check
+  // The encoder emits its features [1,C,H,W] and the decoder's tensor inputs
+  // may be reported NHWC, so planes have to be interleaved on the way across.
+  // Handing a planar buffer over unchanged is accepted by every shape check
   // and produces masks that are simply wrong.
   std::vector<float> scratch;
   std::vector<int> shape;
-  const float* emb = outputAsFloat(encoder_, 0, scratch, shape);
+  const float* emb = outputAsFloat(encoder_, enc_embed_out_, scratch, shape);
   RCDL_REQUIRE(shape.size() == 4, "setImage: expected a [1,C,H,W] embedding");
-  const int c = shape[1], h = shape[2], w = shape[3];
-  const std::size_t plane = static_cast<std::size_t>(h) * w;
-  const bool dec_nhwc = decoder_.inputFormat(0) == TensorFormat::NHWC;
-  embedding_.resize(plane * c);
-  if (dec_nhwc) {
-    for (std::size_t p = 0; p < plane; ++p) {
-      for (int ch = 0; ch < c; ++ch) embedding_[p * c + ch] = emb[ch * plane + p];
+  stageDecoderTensor(emb, shape, dec_embed_in_, embedding_);
+  if (sam2_) {
+    for (int k = 0; k < 2; ++k) {
+      const float* feat = outputAsFloat(encoder_, enc_hr_out_[k], scratch, shape);
+      RCDL_REQUIRE(shape.size() == 4,
+                   "setImage: expected a [1,C,H,W] high-resolution feature");
+      stageDecoderTensor(feat, shape, dec_hr_in_[k], hr_[k]);
     }
-  } else {
-    std::copy(emb, emb + plane * c, embedding_.begin());
   }
   have_image_ = true;
 }
 
+void PromptableSegmenter::stageDecoderTensor(const float* src, const std::vector<int>& shape,
+                                             int dec_input, std::vector<float>& buf) {
+  const int c = shape[1], h = shape[2], w = shape[3];
+  const std::size_t plane = static_cast<std::size_t>(h) * w;
+  buf.resize(plane * c);
+  if (decoder_.inputFormat(dec_input) == TensorFormat::NHWC) {
+    for (std::size_t p = 0; p < plane; ++p) {
+      for (int ch = 0; ch < c; ++ch) buf[p * c + ch] = src[ch * plane + p];
+    }
+  } else {
+    std::copy(src, src + plane * c, buf.begin());
+  }
+}
+
 void PromptableSegmenter::runDecoder(const float* coords, const float* labels) {
   RCDL_REQUIRE(have_image_, "PromptableSegmenter: call setImage() before prompting");
-  decoder_.setInput(0, embedding_.data(), embedding_.size() * sizeof(float));
-  decoder_.setInput(1, coords, 4 * sizeof(float));
-  decoder_.setInput(2, labels, 2 * sizeof(float));
+  decoder_.setInput(dec_embed_in_, embedding_.data(), embedding_.size() * sizeof(float));
+  if (sam2_) {
+    for (int k = 0; k < 2; ++k) {
+      decoder_.setInput(dec_hr_in_[k], hr_[k].data(), hr_[k].size() * sizeof(float));
+    }
+  }
+  decoder_.setInput(dec_coords_in_, coords, 4 * sizeof(float));
+  decoder_.setInput(dec_labels_in_, labels, 2 * sizeof(float));
   decoder_.infer();
 
   std::vector<float> s_scratch, m_scratch;

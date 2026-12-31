@@ -542,6 +542,38 @@ with yolov8n's bus box, EdgeSAM's mask agrees with yolov8n-seg's bus mask at
 **IoU 0.944**, while filling only 74% of the prompt box — so it is segmenting the
 bus, not returning the rectangle it was given.
 
+**SAM 2.1 runs through the same head, same convention, different plumbing.**
+The exported pair (`model_zoo/sam2/export_onnx.py`) is Meta's hiera base+ at
+1024×1024: the encoder emits the embedding **plus two high-resolution feature
+maps** the decoder attends against, so its decoder takes five inputs where an
+EdgeSAM decoder takes three. The head resolves the wiring once by tensor name —
+a SAM-2-shaped pair gets the features staged beside the embedding, an
+EdgeSAM pair keeps the plain path — and no flag selects between them. Its
+decoder answers with **three** masks, not four (SAM 2 dropped SAM 1's fourth
+slot), and everything else is the task's usual contract: two-point prompts,
+−1-padded clicks (SAM 2's prompt encoder zeroes a −1 label exactly as SAM 1's
+does), NCHW planes interleaved per tensor wherever the decoder reports NHWC.
+
+The rewrite chain matters, and it is measured: the upstream export ships its
+encoder with If control flow and out-of-order nodes, so `export_onnx.py`
+topologically sorts every subgraph, inlines the (constant) If conditions,
+renames and dead-prunes — **all three outputs cosine 1.000000 against the
+source in onnxruntime**. The decoder's dynamic prompt axes are frozen to the
+task's two points and its mask-memory inputs folded to constants — masks and
+IoU cosine 1.000000 as well. The encoder's ONNX takes the NORMALISED image;
+the compiler's `--mean/--std` folds the ImageNet constants from raw 0..255
+floats, exactly what the head feeds (`model_zoo/sam2/README.md` holds the
+commands).
+
+Measured on an RK3588 (fp16, open NPU backend): the encoder is **the price of
+the quality** — 6.3 s a frame, where EdgeSAM takes 350–450 ms — with the
+attention stack of the hiera trunk on the CPU (741 CPU nodes beside 529 NPU
+convolutions). Its three outputs reproduce the float graph at cos
+0.999989–0.999997. The decoder is ~56 ms a prompt at cos 0.999999. For
+interactive annotation EdgeSAM stays the default; SAM 2.1 buys occlusion and
+thin-structure quality at encoder-time cost. Note the licence: the SAM 2.1
+checkpoint is **non-commercial**.
+
 **Whole-body pose is top-down, and its two conventions are both invisible in the
 tensor.** RTMW is handed one person's box and returns the COCO-WholeBody 133 (17
 body, 6 feet, 68 face, 21 per hand) as a SimCC pair — two 1-D distributions per
