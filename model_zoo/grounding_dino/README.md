@@ -214,6 +214,18 @@ logits 和框可能比保留下来的检测差得多：两阶段 proposal 的 to
 截断边界上的查询换掉，而它们远低于阈值。这是用来端到端验证任务的转换，不是
 实时构建。
 
+### 与 RKNN2 的对比
+
+同一块 RK3588 上用 rknn-toolkit2 的既有集成（cosmo-edge 的 8 输入切分 encoder
++ 自定义 CPU GridSample 算子 + 独立 CPU decoder）跑同一模型：encoder
+`rknn_run` 12.1–12.3 s（librknnrt 2.3.2 + 自定义算子，2026-12-31 复测），
+decoder 约 1.1 s，端到端约 13.2–13.5 s。rknn-toolkit2 2.5.0 的 GridSample
+(GPU) 支持只对 `--op-target` 专门转换的 GPU 模型生效：标准转换模型在 2.5.0
+运行时上仍报 "Unsupport CPU op: GridSample"（无法原生运行），且 GPU 路径实测
+（12.5–25.9 s）反而慢于 NPU + 自定义算子路径。对比细节见 cosmo-edge-css 的
+《RK3588-DINO-RCDL-vs-RKNN2框架对比-20261231》。RCDL 端到端约 4.45 s，约快
+3 倍，且不需要模型切分与自定义算子代码。
+
 ## 测试
 
 - `tests/test_grounding_dino.py` —— C++ 纯解码器和提示词解析器，对照 numpy
