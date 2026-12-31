@@ -245,8 +245,32 @@ Two things differ from the 1024 chain:
 * `onnxsim` needs **two rounds** (each round folds the shape machinery the
   previous one exposed); `export_sam2_ckpt.py` now applies them by default
   (`--sim-rounds 2`, or 0 for the raw graph). After round 2 the 512 encoder
-  is 934 nodes, Mod and Shape both gone. The script saves the verified
-  reference npz after simplification.
+  is 934 nodes, Mod and Shape both gone. The script saves a reference npz
+  after simplification, plus `*_enc_bench.npz` /
+  `*_dec_bench.npz` with inputs and outputs in model order (`in0..inK`,
+  `out0..`).
+
+Compile the exported pair and stage it under `models/` for the task tests:
+
+```
+PYTHONPATH=scripts python -m rnpu out/bp512_encoder.onnx bp512_encoder_fp16.rnpu \
+    --input-type f32 --precision fp16 \
+    --mean 123.675,116.28,103.53 --std 58.395,57.12,57.375 \
+    --sample out/bp512_enc_bench.npz --ref out/bp512_enc_ref.npz
+PYTHONPATH=scripts python -m rnpu out/bp512_decoder_mem.onnx bp512_decoder_mem_fp16.rnpu \
+    --precision fp16 --plain-inputs \
+    --sample out/bp512_dec_bench.npz --ref out/bp512_dec_ref.npz
+mkdir -p models
+cp bp512_encoder_fp16.rnpu models/sam21_hiera_base_plus_512_encoder_fp16.rnpu
+cp bp512_decoder_mem_fp16.rnpu models/sam21_hiera_base_plus_512_decoder_mem_fp16.rnpu
+```
+
+The 512 decoder's eight inputs are, in order, `image_embed`,
+`high_res_feats_0`, `high_res_feats_1`, `mask_input`, `has_mask_input`,
+`point_coords`, `point_labels`, `orig_im_size`. The task wires all eight;
+`orig_im_size` is `[512, 512]` (the encoder canvas). The board test finds the
+pair under either the `bp512_*` names or the longer
+`sam21_hiera_base_plus_512_*` staging names.
 
 Board results (RK3588 192.168.111.3, NPU core0, fp16, same image):
 

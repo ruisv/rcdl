@@ -146,7 +146,20 @@ def main():
     np.savez_compressed(out / f'{args.tag}_ref.npz',
                         enc_in_raw=raw, enc_in_norm=norm, **feats,
                         **{k: v for k, v in dec_feed.items() if k not in feats}, **{f'dec_out_{k}': v for k, v in dec_out.items()})
+    # inK/outK names are the order the board tools expect. rnpu --sample reads
+    # the model's inputs from these, and rknn2_bench.py uses them for timing and
+    # cosine checks, so the export leaves a directly reproducible pair.
+    np.savez_compressed(out / f'{args.tag}_enc_bench.npz', in0=raw,
+                        **{f'out{i}': feats[k] for i, k in
+                           enumerate(['high_res_feats_0', 'high_res_feats_1', 'image_embed'])})
+    dec_input_names = ['image_embed', 'high_res_feats_0', 'high_res_feats_1', 'mask_input',
+                       'has_mask_input', 'point_coords', 'point_labels', 'orig_im_size']
+    np.savez_compressed(out / f'{args.tag}_dec_bench.npz',
+                        **{f'in{i}': dec_feed[k] for i, k in enumerate(dec_input_names)},
+                        **{f'out{i}': dec_out[k] for i, k in enumerate(['masks', 'iou_predictions'])})
     print('ref npz written:', out / f'{args.tag}_ref.npz')
+    print('board bench npz written:', out / f'{args.tag}_enc_bench.npz',
+          out / f'{args.tag}_dec_bench.npz')
     print('shapes:', {k: v.shape for k, v in feats.items()},
           {k: v.shape for k, v in dec_out.items()})
 
