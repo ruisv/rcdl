@@ -183,6 +183,21 @@ version downgrade needed, provided one converter bug is routed around.
   cosines against a reference npz, and times it.
 * **Runtime note.** lite2 dlopens `/usr/lib/librknnrt.so` by absolute path —
   `LD_LIBRARY_PATH` and env tricks do not redirect it; the system library
-  must be swapped (back up and restore around the run). A 2.5.0-built
-  `.rknn` needs a ≥2.x runtime; it does not load on a 1.x/2.0.0b0 stock
-  library.
+  must be swapped (back up and restore around the run). Check the version
+  you actually deployed (`strings librknnrt.so | grep 'librknnrt version'`)
+  — the runtime used on the boards here reported **2.3.0** with the 2.5.0
+  toolkit, and that combination loads and runs the `.rknn`s correctly
+  (earlier attempts against 1.4.0 through eval_perf also executed them).
+  The board-side `eval_perf` needs a `rknn_server` whose protocol matches
+  (ship the one from `rknpu2/runtime/Linux/rknn_server/aarch64/`).
+* **Where RKNN2's 8 s goes (`eval_perf` per-layer, perf_debug):** RKNN2
+  *does* run the window attention on the NPU — `exSDPAttention`,
+  `exWindow`, `exNorm` — which RCDL's compiler refuses (batch > 64). What
+  it pays instead is a **giant per-block Transpose after each qkv**
+  (`attn/qkv/MatMul_output_0_2d_mm_tp`): 452 ms on the NPU or 384/373/301/
+  289 ms on the CPU for the first blocks, ~24 of them — the head reshuffle
+  moves the whole [tokens, 3·heads·D] tensor per block. Summed: NPU ~6.4 s
+  + CPU ~1.4 s. An export that lays qkv out per-head (fold the head swap
+  into the projection weights) would delete most of that; RCDL reaches
+  5.1 s without it because it never materialises the transpose, it keeps
+  the attention on the CPU instead.
