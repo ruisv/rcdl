@@ -1549,13 +1549,20 @@ python -m rcdl.llm.wevisone attach-mask wevisone-vl-2b-w8 out/mask_coarse.rnpu
   图的 GT IoU 0.95–0.99），稳态差距仍是 0.66 s / 17.8%（RCDL 4.371 s：视觉 2.460、prefill 0.791、
   decode 1.011；RKNN2 3.710 s：2.448、0.125、1.137）。**prefill 差距与 token 数无关**：同样 230 token，
   RCDL 仍要 0.79 s，RKLLM 只要 0.125 s——动态输入的 226–281 token（0.77–0.95 s）与 448² 的 196 token
-  （0.79 s）prefill 几乎相同。根因是计算精度：rnpu 把每个线性层编译成 1×1 的 **fp16** 卷积（w8 只压缩
-  权重内存，计算仍是 fp16，约 1.2 TFLOPS 等效——已接近 RK3588 NPU 的 fp16 峰值），而 RKLLM 走 int8
-  （W8A8，约 6 TOPS，算力是 fp16 的 3–4 倍）。对加载参数做了 14 组扫描（`prefill_chunk`
+  （0.79 s）prefill 几乎相同。**prefill 根因（M1 诊断修正）**：块卷积本来就走 int8 权重 + int8 激活 +
+  float32 累加（`linearDesc` 的 `w8` 路径），差距不是 fp16 计算档；C++ micro-bench 显示权重流送已达
+  20 GB/s 的 DDR 极限（M≤16 无固定提交开销、M=64 达 1.7–2.0 TOPS），M=230 流送崩到 3.9 GB/s；
+  `Timing` 细分实测 230-token prefill 0.79 s ≈ conv ~210 ms + attention ~180 ms + io ~360 ms，io 的
+  91% 是 CPU 侧 NEON 计算（量化/反量化与融合的 norm/SiLU/旋转，get→put 在 w8 快路径早已单遍融合），
+  cache 维护（新字段 `io_sync_ms`）只占 9%；最大段是 FFN 的 SwiGLU（NPU int32 累加器 `[c/4][M][4]`
+  布局的 gather 访存主导），新增 `io_in_ms` / `io_out_ms` / `io_ffn_ms` / `io_down_ms` 与 FFN 子项
+  可复测；`vsiluq` / `vsigmoidq` 的 exp 换 4 阶 `vexpq16`（补上限 clamp，相对误差 4e-5 ≪ int8 量化
+  步长 8e-3），mlpGate 核时 −5%。对加载参数做了 14 组扫描（`prefill_chunk`
   32/64/76/115/128/230/256 × `overlap` × `npu_attention` × `threads`）：**默认值已是最优**——
   `prefill_chunk=64` 加 `overlap` 得 0.79 s；更大的 chunk 只减少 NPU 时间、CPU 串行份额反增；
-  `overlap` 关掉慢 7%，`npu_attention` 关掉更慢，加线程无效。要消掉这段 prefill 差距，需要 rnpu
-  工具链支持 int8 NPU 卷积（int8 计算加图内逐 token 激活量化），不是改配置或降分辨率能解决的。
+  `overlap` 关掉慢 7%，`npu_attention` 关掉更慢，加线程无效。要消掉这段 prefill 差距，方向是
+  NPU 内 rescale 直连（conv 输出窄格式、链式 int8）与大 M 卷积编排对齐 vendor，不是改配置或降
+  分辨率能解决的。
   加载 `w8` 约 17.5 s；峰值内存 VmHWM 5.09 GB、VmRSS 4.0 GB。8 GB 的 RK3588 板（另有常驻 rtsp/webserver
   等占用 ~1.3 GB）上加载后只剩约 3.2 GB 可用，单图推理期间会掉到 ~1.0 GB；**跑之前先 `echo 3 >
   /proc/sys/vm/drop_caches`**，否则加载后仅剩 ~1.2 GB、第一张图就会触发 OOM killer。`--address-space-split`

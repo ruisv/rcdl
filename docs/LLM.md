@@ -1822,16 +1822,26 @@ python -m rcdl.llm.wevisone attach-mask wevisone-vl-2b-w8 out/mask_coarse.rnpu
   steady-state gap holds at 0.66 s / 17.8% (RCDL 4.371 s: vision 2.460, prefill 0.791, decode 1.011;
   RKNN2 3.710 s: 2.448, 0.125, 1.137). **The prefill gap is not the token count**: at the same 230
   tokens RCDL still takes 0.79 s versus RKLLM's 0.125 s — the token numbers of the dynamic input
-  (226–281 tokens, 0.77–0.95 s) and of the 448² input (0.79 s) prefill almost identically. The cause
-  is compute precision: rnpu compiles every linear layer as a 1×1 **fp16** convolution (w8 shrinks
-  the weights' memory, the compute stays fp16, about 1.2 TFLOPS effective — near the RK3588 NPU's
-  fp16 peak), while RKLLM runs int8 (W8A8, ~6 TOPS, 3–4× the arithmetic). A 14-config sweep of the
+  (226–281 tokens, 0.77–0.95 s) and of the 448² input (0.79 s) prefill almost identically. **The
+  prefill root cause (corrected by the M1 diagnosis)**: the block convolutions already run int8
+  weights with int8 activations and float32 accumulation (`linearDesc`'s `w8` path) — the gap is
+  not an fp16 compute tier; a C++ micro-bench shows the weight streaming already at the DDR limit
+  of 20 GB/s (M≤16 has no fixed submission cost, M=64 reaches 1.7–2.0 TOPS) while M=230 collapses
+  to 3.9 GB/s. A `Timing` breakdown of the same 230-token prefill (0.79 s) gives conv ~210 ms +
+  attention ~180 ms + io ~360 ms; 91% of the io is CPU-side NEON compute (de/quantization and the
+  fused norms/SiLU/rotations — get→put were already fused into one pass on the w8 fast paths),
+  while cache maintenance (new field `io_sync_ms`) is only 9%; the largest segment is the FFN's
+  SwiGLU (dominated by the gather access of the NPU int32 accumulator layout `[c/4][M][4]`).
+  New fields `io_in_ms` / `io_out_ms` / `io_ffn_ms` / `io_down_ms` plus the FFN sub-timings make
+  this reproducible; the exponentials of `vsiluq` / `vsigmoidq` now use the degree-4 `vexpq16`
+  (upper clamp added, relative error 4e-5 ≪ the int8 quantization step 8e-3), cutting mlpGate by
+  5%. A 14-config sweep of the
   load options (`prefill_chunk` 32/64/76/115/128/230/256 × `overlap` × `npu_attention` × `threads`)
   found the defaults already optimal: `prefill_chunk=64` with `overlap` on gives 0.79 s, larger
   chunks only shrink the NPU time while growing the serial CPU share, `overlap` off costs 7%,
-  `npu_attention` off is slower, more threads change nothing. Closing the prefill gap needs int8
-  NPU convolutions in the rnpu toolchain (int8 compute with in-graph per-token activation
-  quantization), not a configuration change or a lower resolution.
+  `npu_attention` off is slower, more threads change nothing. Closing the prefill gap needs
+  in-NPU rescale chains (narrow conv outputs, chained int8) and large-M convolution scheduling
+  aligned with the vendor runtime, not a configuration change or a lower resolution.
   Loading `w8` takes about 17.5 s; peak
   memory VmHWM 5.09 GB, VmRSS 4.0 GB. On an 8 GB RK3588 board (with ~1.3 GB of resident
   rtsp/webserver services) about 3.2 GB is available after loading and ~1.0 GB remains during

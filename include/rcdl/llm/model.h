@@ -115,7 +115,15 @@ struct Timing {
   double gdn_ms = 0, attention_ms = 0;   // CPU heads (gdn_ms: the Gated DeltaNet's, or the short convolution's)
   double io_ms = 0;  // NPU inputs and outputs: conversion, quantization, cache maintenance, and in W8 models
                      // the norms, rotations and the MLP's activation done in the same pass over the rows
-  double front_ms = 0;  // waiting for the front board's rows of single blocks (LoadOptions::front)
+  double io_sync_ms = 0;  // the cache maintenance ioctls inside io_ms (the rest is NEON compute)
+  double io_in_ms = 0;    // diagnostic: the input norm + quantization of the block's first put
+  double io_out_ms = 0;   // diagnostic: out_proj's output, residual, post norm and requantization
+  double io_ffn_ms = 0;   // diagnostic: gate_up's SwiGLU, the rotation and requantization
+  double io_down_ms = 0;  // diagnostic: down's output and the residual
+  double io_ffn_gate_ms = 0;  // diagnostic: gate_up's SwiGLU alone
+  double io_ffn_rot_ms = 0;   // diagnostic: rotateDown alone
+  double io_ffn_q_ms = 0;     // diagnostic: mid's requantization alone
+  double front_ms = 0;    // waiting for the front board's rows of single blocks (LoadOptions::front)
   int npu_submissions = 0;
   int spec_steps = 0, spec_accepted = 0;  // speculative steps, and the ones whose draft was taken
 };
