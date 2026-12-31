@@ -26,6 +26,7 @@ _MODEL = os.environ.get("RCDL_MM_GROUNDING_DINO_MODEL",
                         os.path.join(_MODELS, "mm_gd_tiny_person_bus_fp16.rnpu"))
 _IMG = os.path.join(_REPO, "data", "images", "bus.jpg")
 _REF = os.path.join(_REPO, "data", "grounding_dino", "mm_gd_tiny_person_bus_bus_ref.npz")
+_MULTI_REF = os.path.join(_REPO, "data", "grounding_dino", "mm_gd_tiny_person_bus_multi_ref.npz")
 
 model = pytest.mark.skipif(not (os.path.exists(_MODEL) and hasattr(rcdl, "GroundingDinoDetector")),
                            reason="MM-Grounding-DINO build or binding missing")
@@ -92,6 +93,33 @@ def test_all_three_cores_give_the_same():
                 key=lambda d: _iou((a.x1, a.y1, a.x2, a.y2), (d.x1, d.y1, d.x2, d.y2)))
         assert _iou((a.x1, a.y1, a.x2, a.y2), (b.x1, b.y1, b.x2, b.y2)) > 0.999
         assert a.score == pytest.approx(b.score, abs=0.005)
+
+
+@model
+def test_zidane_and_bird_expectations():
+    """The other two images of the three-image reference set (bird.jpg, zidane.jpg),
+    where the float model's detections are known: zidane.jpg has two persons,
+    bird.jpg has one at a score near the fp16 two-stage topk boundary. The
+    board model must not hallucinate phrases there (the bus prompt never
+    fires: its float score is 0.02), and the best person on each image must
+    keep the float model's score to within the usual fp16 boundary budget."""
+    ref = np.load(_MULTI_REF)
+    det = rcdl.Engine(_MODEL).grounding_dino_detector(prompt(), backend="cpu")
+    for image, refname in (("bird.jpg", 1), ("zidane.jpg", 2)):
+        img = cv2.imread(os.path.join(_REPO, "data", "images", image))
+        assert img is not None, image
+        got = rcdl.detect_grounding_dino(det, img)
+        names = [det.prompt.label(d.class_id) for d in got]
+        assert names.count("bus") == 0, (image, names)
+        logits = ref[f"out0_{refname}"][0]
+        probs = 1.0 / (1.0 + np.exp(-np.clip(logits, -80.0, 80.0)))
+        want = float(probs[:, 1:2].max())
+        person = [d for d in got if det.prompt.label(d.class_id) == "person"]
+        assert person, image
+        assert max(d.score for d in person) == pytest.approx(want, abs=0.05), image
+        # every box lies inside the frame the model stretched onto 800 x 800
+        for d in got:
+            assert 0 <= d.x1 < d.x2 <= img.shape[1] and 0 <= d.y1 < d.y2 <= img.shape[0], image
 
 
 @model

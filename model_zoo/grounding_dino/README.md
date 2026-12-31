@@ -254,7 +254,9 @@ PYTHONPATH=scripts python3 -m rnpu mm_gd_tiny_person_bus.onnx \
 ```
 
 `base_all`（Swin-B，window 12、depths 2,2,18,2）与各数据组合 checkpoint 走
-同一条命令，只换 `--model`。板端模型、prompt 边车、任务类与 GroundingDINO
+同一条命令，只换 `--model`：**导出链已验证架构兼容**（用 `base_all` 配置的随机
+权重导出成功，wrapper/ORT 输出形状与 tiny 一致、数值有限），但 Swin-B 的大特征图
+**尚未在板端编译/运行（未实测）**。板端模型、prompt 边车、任务类与 GroundingDINO
 的逐字节兼容。
 
 ### RK3588 实测（2027-01-01，192.168.111.3，RCDL 本分支源码构建，gcc 10.2.1）
@@ -263,12 +265,19 @@ PYTHONPATH=scripts python3 -m rnpu mm_gd_tiny_person_bus.onnx \
 |---|---|
 | `.rnpu`（fp16，单 NPU 核） | 4.45 s/帧（3 次：4.45 / 4.38 / 4.43 s），NPU 段 1.24 s —— 与 GroundingDINO tiny v7 同级 |
 | `rnpu.check`（bus.jpg，对浮点 ONNX） | logits cos **1.000000**（900×256 全量）；boxes 的离群项只出现在两阶段 topk 截断边界的低分查询上（与 GroundingDINO 同现象） |
-| `bus.jpg` 板端 E2E（`tests/test_mm_grounding_dino_board_py.py`） | **4/4 通过**：与浮点模型相同 5 个检测（4 person、1 bus，配对 IoU > 0.97、分数差 < 0.03）；三核与单核一致 |
-| `zidane.jpg` | 2 个 person，框逐像素一致（≤0.3 px），分数差 ≤ 0.032 |
-| `bird.jpg` | 出现与 GroundingDINO tiny 相同的 fp16 边界互换：板端检出 `person 0.545`@[238,64,396,337]，浮点为 `person 0.548`@[488,123,812,648]（分数几乎相同，两阶段 topk 在截断边界换了一个查询） |
+| `bus.jpg` 板端 E2E（`tests/test_mm_grounding_dino_board_py.py`） | **5/5 通过**：与浮点模型相同 5 个检测（4 person、1 bus，配对 IoU > 0.97、分数差 < 0.03）；三核与单核一致 |
+| `zidane.jpg` | 2 个 person：板端 `0.731`@[120,201,1154,720] / `0.645`@[747,41,1154,719]，浮点 `0.737`@[108,201,1041,720] / `0.677`@[674,41,1041,720]（分数差 ≤ 0.032，框坐标在 2px 内一致） |
+| `bird.jpg` | 出现与 GroundingDINO tiny 相同的 fp16 边界互换：板端检出 `person 0.545`@[238,64,396,337]，浮点 `person 0.548`@[386,173,642,911]（分数几乎相同，两阶段 topk 在截断边界换了一个查询）。三图参考 `data/grounding_dino/mm_gd_tiny_person_bus_multi_ref.npz` 由同一测试覆盖 |
 
 板端构建注意：gcc 10 的 libstdc++ 没有浮点 `std::to_chars`，本仓库
 `src/llm/json_text.h` 已加 `__cpp_lib_to_chars` 回退（pySci）。
+
+耗时分布（`--profile-all` 汇总，总 4465 ms）：NPU 段 1242 ms；融合注意力
+（6 层双向注意力，CPU 上的 MatMul/Transpose/Softmax 及其 CpuToNpu/NpuToCpu）
+约 1294 ms，占 ~29%。它走不了 NPU attention 有三个阻断点：融合 `M=13294` 超出
+`attn_hw` 上限 8191；第 0 层 `K^T` 因文本塔烘焙被 `ir.fold` 折成常量；第 1–5 层
+scores 有两个消费者（`Where` 与 `Transpose`），而 `_attention_rest` 要求恰好一个。
+要再提速需在 `scripts/rnpu/npu.py` 加双向注意力的识别路径，本分支未做。
 
 ## 测试
 

@@ -1062,9 +1062,28 @@ Measured with `mm_grounding_dino_tiny_o365v1_goldg_v3det` on RK3588 (fp16, one
 NPU core): 4.45 s a frame (NPU 1.24 s), the same speed class as GroundingDINO
 tiny as the architecture predicts. On `bus.jpg` the fp16 build returns the
 float model's 5 detections (4 person, 1 bus; matched IoU > 0.97, scores within
-0.03); the board test is `tests/test_mm_grounding_dino_board_py.py`, all three
-NPU cores agree, and the reference detections live in
+0.03); the board test is `tests/test_mm_grounding_dino_board_py.py` (5 tests:
+geometry, bus.jpg, three-core agreement, the zidane/bird expectations against
+`data/grounding_dino/mm_gd_tiny_person_bus_multi_ref.npz`, sidecar), all
+three NPU cores agree, and the reference detections live in
 `data/grounding_dino/mm_gd_tiny_person_bus_bus_ref.npz`.
+
+`mm_grounding_dino_base_all` (Swin-B) has **not** been measured on board:
+the export path is checkpoint-driven (only the backbone geometry changes),
+and export was verified with `base_all`'s architecture config and random
+weights (wrapper/ORT output shapes match tiny, values finite), but the larger
+Swin-B feature map has not been compiled or run on the board.
+
+Where the 4.45 s goes, and why the remaining big chunk is not a flag: about
+1.29 s (29%) is the encoder's six bidirectional fusion-attention layers (one
+`MatMul(Q, K^T)` whose scores feed both the vision→text softmax and, transposed,
+the text→vision softmax). rnpu's `_attention` recognizer does not take this
+graph: the scores row exceeds the NPU attention width (`attn_hw` caps at 8191,
+fusion M is 13294), layer 0's `K^T` is folded to a constant by `ir.fold` (the
+text tower is baked), and layers 1–5 give the scores two consumers (`Where`
+and `Transpose`), where `_attention_rest` requires exactly one. Enabling it
+needs a new bidirectional-attention path in `scripts/rnpu/npu.py`, not a
+export-side rewrite; it was left out of this branch.
 
 ### RTMO: one-stage pose in two builds
 
