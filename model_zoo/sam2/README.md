@@ -143,11 +143,16 @@ masks-first pair.
 
 On 2027-01-01, RK3588 `192.168.111.3`, this branch built with Python, RKNN and
 FFmpeg enabled (optional RGA/MPP disabled because that board's system headers
-are older than these sources) gives **5 passed, 1 skipped** for
-`pytest -k sam21`. The skipped case is the box-vs-yolov8n-seg comparison because
-that external model was not staged. On the same board the memory decoder's
-displaced click differs with memory on/off (XOR fraction 0.081), same-click
-self-refinement is IoU 0.952, and the 512-vs-1024 bus mask is IoU 0.896.
+are older than these sources) gives **6 passed** for `pytest -k sam21` with
+the registry's `yolov8n-seg_rk3588.rknn` staged (SHA-256
+`56f08877…` matches `scripts/fetch_models.sh`). That comparison is SAM bus
+mask IoU **0.945** against YOLOv8n-seg, with SAM covering 29.7 % of the frame.
+The board's system `librknnrt` is 1.4.0 and lacks `rknn_mem_sync`, so the
+`.rknn` comparison was run with `RCDL_RKNNRT=/home/linaro/rcdl-sam21/librknnrt.so`
+(2.3.0) for that process only; the system library was not replaced. On the
+same board the memory decoder's displaced click differs with memory on/off
+(XOR fraction 0.081), same-click self-refinement is IoU 0.952, and the
+512-vs-1024 bus mask is IoU 0.896.
 
 The cosmoedge production package `prod_RK3588_6000001_SAM2_V1.0.0`
 (`sam2_encoder.rknn` / `sam2_decoder.rknn`) is a **different model, not an
