@@ -61,7 +61,8 @@ def test_an_image_stands_between_its_markers(wv):
     assert rows and rows[-1] - rows[0] + 1 == len(rows)
     assert ids[rows[0] - 1] == special["<|vision_start|>"]
     assert ids[rows[-1] + 1] == special["<|vision_end|>"]
-    assert wv.chat_prompt(msgs).endswith("<|im_start|>assistant\n")
+    tail = wv.encode("<|im_start|>assistant\n")
+    assert ids[-len(tail):] == tail
 
 
 def test_detection_reply_is_parsed_into_pixel_boxes(wv):
