@@ -137,6 +137,13 @@ index 0 is person and 1 bus. 4 people and 1 bus.
 own pixels and raw outputs; `tests/test_grounding_dino_board_py.py` checks the
 `.rnpu` build against this file.
 
+`mm_gd_tiny_person_bus_bus_ref.npz` (`dets`, same row shape): the same for
+MM-Grounding-DINO (`openmmlab-community/mm_grounding_dino_tiny_o365v1_goldg_v3det`,
+Apache-2.0, the same prompt, spans, size and thresholds — its contrastive head
+is the token match scaled by `1/sqrt(d_model)` with a learned bias, which the
+exporter folds in). `tests/test_mm_grounding_dino_board_py.py` checks the
+`.rnpu` build against this file.
+
 ## coco_labels.txt
 
 The 80 COCO classes of RCDL's detection models, in index order, one a line

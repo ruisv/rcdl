@@ -7,7 +7,10 @@ token 概率，所以模型检出的就是提示词所说的东西：`person`、
 
 RCDL 运行 tiny 版本（`IDEA-Research/grounding-dino-tiny`，Apache-2.0，HuggingFace
 的 `GroundingDinoForObjectDetection`：Swin-T 主干、900 个查询、256 个文本
-token、800×800 输入），走自己的 NPU 运行时。任务类是 `GroundingDinoDetector`
+token、800×800 输入），走自己的 NPU 运行时。同一导出管线也支持
+**MM-Grounding-DINO**（`openmmlab-community/mm_grounding_dino_*`，Apache-2.0，
+同一架构、更多训练数据，指标更强，见下文 [MM-Grounding-DINO](#mm-grounding-dinoopenmmlab-community-同一管线更多数据)）。任务类是
+`GroundingDinoDetector`
 （Python 中为 `engine.grounding_dino_detector()`），见
 [`docs/API.md`](../../docs/API.md) 和 [`docs/CPP_API.md`](../../docs/CPP_API.md)。
 
@@ -227,6 +230,45 @@ decoder 约 1.1 s，端到端约 13.2–13.5 s。rknn-toolkit2 2.5.0 的 GridSam
 （12.5–25.9 s）反而慢于 NPU + 自定义算子路径。对比细节见 cosmo-edge-css 的
 《RK3588-DINO-RCDL-vs-RKNN2框架对比-20261231》。RCDL 端到端约 4.45 s，约快
 3 倍，且不需要模型切分与自定义算子代码。
+
+## MM-Grounding-DINO（openmmlab-community：同一管线，更多数据）
+
+`openmmlab-community/mm_grounding_dino_*`（Apache-2.0）与 GroundingDINO tiny
+同架构——Swin 主干、BERT 文本塔、900 查询、256 token、800×800——训练数据
+更多（O365/GoldG/V3Det/Cap4M），各基准全面更高（tiny 的 COCO 0-shot 50.4 vs
+48.4，LVIS +12.6）。与 GroundingDINO 唯一的数学差异在对比头：匹配值除以
+`sqrt(d_model)` 并加每层一个可学习的 bias，导出器把它们折进烘焙常量。
+
+```bash
+python model_zoo/grounding_dino/export_onnx.py \
+    --model openmmlab-community/mm_grounding_dino_tiny_o365v1_goldg_v3det \
+    --labels person bus \
+    --out mm_gd_tiny_person_bus.onnx \
+    --verify-image data/images/bus.jpg \
+    --verify-tensors mm_gd_tiny_person_bus_bus_ref.npz
+
+PYTHONPATH=scripts python3 -m rnpu mm_gd_tiny_person_bus.onnx \
+    mm_gd_tiny_person_bus_fp16.rnpu \
+    --shape 1,3,800,800 --mean 123.675,116.28,103.53 --std 58.395,57.12,57.375 \
+    --precision fp16 --sample data/images/bus.jpg --ref rnpu_ref_bus.npz
+```
+
+`base_all`（Swin-B，window 12、depths 2,2,18,2）与各数据组合 checkpoint 走
+同一条命令，只换 `--model`。板端模型、prompt 边车、任务类与 GroundingDINO
+的逐字节兼容。
+
+### RK3588 实测（2027-01-01，192.168.111.3，RCDL 本分支源码构建，gcc 10.2.1）
+
+| | |
+|---|---|
+| `.rnpu`（fp16，单 NPU 核） | 4.45 s/帧（3 次：4.45 / 4.38 / 4.43 s），NPU 段 1.24 s —— 与 GroundingDINO tiny v7 同级 |
+| `rnpu.check`（bus.jpg，对浮点 ONNX） | logits cos **1.000000**（900×256 全量）；boxes 的离群项只出现在两阶段 topk 截断边界的低分查询上（与 GroundingDINO 同现象） |
+| `bus.jpg` 板端 E2E（`tests/test_mm_grounding_dino_board_py.py`） | **4/4 通过**：与浮点模型相同 5 个检测（4 person、1 bus，配对 IoU > 0.97、分数差 < 0.03）；三核与单核一致 |
+| `zidane.jpg` | 2 个 person，框逐像素一致（≤0.3 px），分数差 ≤ 0.032 |
+| `bird.jpg` | 出现与 GroundingDINO tiny 相同的 fp16 边界互换：板端检出 `person 0.545`@[238,64,396,337]，浮点为 `person 0.548`@[488,123,812,648]（分数几乎相同，两阶段 topk 在截断边界换了一个查询） |
+
+板端构建注意：gcc 10 的 libstdc++ 没有浮点 `std::to_chars`，本仓库
+`src/llm/json_text.h` 已加 `__cpp_lib_to_chars` 回退（pySci）。
 
 ## 测试
 

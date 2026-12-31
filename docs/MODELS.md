@@ -74,6 +74,7 @@ rknn-toolkit2 2.3.2 from the airockchip model zoo.
 | `pp_doclayout_s_480_fp16.rnpu` | document layout, fast (PP-DocLayout-S, PicoDet-S); open NPU backend only | 480×480 u8 | rgb, **stretched** | `boxes[1,4789,4]` (x1, y1, x2, y2 in input pixels) + `scores[1,23,4789]` probabilities over the 23 classes of `data/pp_doclayout_s_labels.txt`; the export cut before its NMS, which runs on the CPU (IoU 0.6). ImageNet mean / std in the build. `engine.box_score_detector()` |
 | `rfdetr_seg_nano_312_fp16.rnpu` | instance seg, DETR (RF-DETR-Seg Nano); open NPU backend only | 312×312 u8 | rgb, **stretched** | `boxes[1,100,4]` + `logits[1,100,91]` (COCO category ids) + mask logits `[1,100,78,78]` over the whole input, resized bilinearly and kept where positive, within each box; no NMS. `engine.detr_segmenter()` |
 | `grounding_dino_tiny_person_bus_fp16.rnpu` | phrase detection (GroundingDINO tiny, prompt `person` / `bus`); open NPU backend only, prompt fixed at export | 800×800 u8 | rgb, **stretched** | `logits[1,900,256]` (pre-sigmoid token logits) + `boxes[1,900,4]` (cx, cy, w, h in 0..1); a phrase scores as the largest sigmoid over its token span, read from `<stem>.prompt.txt`; no NMS; `text_thresh` 0.25, `box_thresh` 0.35. ImageNet mean / std in the build. `engine.grounding_dino_detector()` |
+| `mm_gd_tiny_person_bus_fp16.rnpu` | phrase detection (MM-Grounding-DINO tiny, `openmmlab-community`, same prompt); open NPU backend only, prompt fixed at export | 800×800 u8 | rgb, **stretched** | same outputs and decode as `grounding_dino_tiny_*`; the contrastive match is scaled by `1/sqrt(d_model)` and biased per layer, folded in at export. Same task class |
 | `yolo26n-seg_rk3588.rknn` | instance seg | 640×640 u8 | rgb | 13 outputs, the v8-seg layout with 4-channel box branches. Prototypes are built from **all three scales**, not P3 alone |
 | `yolo26n-pose_rk3588.rknn` | pose | 640×640 u8 | rgb | 9 outputs: per scale box(4), cls(1, sigmoid on the CPU), keypoints(51) raw. **Decode with `kpt_decode="cell_relative_whole"`** — see below |
 | `yolo26n-obb_rk3588.rknn` | oriented boxes | 640×640 u8 | rgb | 9 outputs: per scale box(4), cls(15), angle(1). **The angle is in RADIANS** — decode with `angle_bias=0`, `angle_scale=1` |
@@ -1040,6 +1041,30 @@ core one 800×800 frame takes about 4.45 s (6.8 s before the export's attention
 rewrite; NPU under 1.3 s). It is an end-to-end conversion, not a real-time
 build; [`model_zoo/grounding_dino/`](../model_zoo/grounding_dino/README.md)
 has the export, compile and optimization steps.
+
+### MM-Grounding-DINO: the same pipeline, trained on more data
+
+`openmmlab-community/mm_grounding_dino_*` (Apache-2.0) is the same architecture
+as GroundingDINO tiny — Swin backbone, BERT text tower, 900 queries, 256-token
+captions, 800×800 — trained on more detection and grounding data, which scores
+higher on every benchmark (COCO 0-shot 50.4 vs 48.4, LVIS +12.6 for tiny). The
+exporter handles both families with one script: the only mathematical
+difference is the contrastive head, which MM-Grounding-DINO scales by
+`1/sqrt(d_model)` and biases with a learned constant per decoder layer; the
+exporter folds both into the baked constants. Pass
+`--model openmmlab-community/mm_grounding_dino_tiny_o365v1_goldg_v3det` (or any
+other `mm_grounding_dino_*` checkpoint, Swin-B `base_all` included) and the
+rest of the pipeline — prompt sidecar, `.rnpu` compilation, prompt-token
+decode, `GroundingDinoDetector` — is unchanged: the board model, the sidecar
+format and the task class are byte-compatible with GroundingDINO's.
+
+Measured with `mm_grounding_dino_tiny_o365v1_goldg_v3det` on RK3588 (fp16, one
+NPU core): 4.45 s a frame (NPU 1.24 s), the same speed class as GroundingDINO
+tiny as the architecture predicts. On `bus.jpg` the fp16 build returns the
+float model's 5 detections (4 person, 1 bus; matched IoU > 0.97, scores within
+0.03); the board test is `tests/test_mm_grounding_dino_board_py.py`, all three
+NPU cores agree, and the reference detections live in
+`data/grounding_dino/mm_gd_tiny_person_bus_bus_ref.npz`.
 
 ### RTMO: one-stage pose in two builds
 
