@@ -196,6 +196,15 @@ RK3588（8 核，RKNPU 驱动，`--precision fp16`，单 NPU 核，RCDL 0.15.0 �
 5 个检测（IoU 0.997 – 0.999、分数差 ≤ 0.008、框差 ≤ 0.7 px），单核 9 – 10 s/帧、
 三核 9.2 s/帧：瓶颈在主机 CPU，而不是 NPU。
 
+关于这处边界多检的两项对照实测：
+
+- **校准样例。** 过曝的 `bus_x2.2.png` 作 `--sample` 能把激活表不足 6× 倍率
+  的警告从 5/12 降到 4/12，但 `bus_x2.2` 上反而多出一个 `person 0.361`；
+  因此仍用 `bus.jpg`。
+- **阈值。** 把 `box_thresh` 从 0.35 提到 0.40 可以消掉 `bird.jpg` 的多检，
+  但会漏掉 `checker.png` 的 `person 0.388`（15 张图仍是 14 张一致），所以
+  默认阈值不变；需要压低误报的应用可自行按场景调阈值。
+
 CPU 一侧仍占大头：NPU 部分约 1.25 s，融合注意力与 48 个可变形注意力
 `GridSample` 节点及其周边的 scatter / gather / reshape / transpose 流量留在
 CPU 上（逐算子 profile 之和约 3.6 s：MatMul 831 ms、Transpose 522 ms、
