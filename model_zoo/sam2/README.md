@@ -128,3 +128,46 @@ newer than the librknnrt 2.0.0b0 these boards ship, so its decoder does not
 even load there (`rknn_set_io_mem` fails). RCDL's route is the `.rnpu`
 compiled from this directory's ONNX, which the task wires and the board
 tests cover.
+
+## RKNN2 adaptation: converting this pair with toolkit 2.5.0
+
+The same ONNX (after `--sim`) also converts to the RKNN2 stack
+(rknn-toolkit2 → `.rknn`, board side rknn-toolkit-lite2 + `librknnrt`),
+validated with **toolkit 2.5.0 / librknnrt 2.5.0 / lite2 2.5.0** — no
+version downgrade needed, provided one converter bug is routed around.
+
+* **The crash and the real trigger.** Converting the `_sim` encoder crashes
+  toolkit 2.5.0 in the `fuse_ops` pass
+  (`_p_convert_rs_elements_rs_to_rs_gather_elements`, reduce.py:7059) with
+  `ValueError: inputs or 'outputs' must be set!`. The suspicion falls on the
+  swin `Reshape→Transpose→Reshape` window patterns, but they are innocent:
+  the trigger is a **`MatMul(x, W) + Add(const bias)`** pair — the qkv/proj
+  projections, 99 of them. Folding mean/std via `config()`, or baking the
+  normalization in as an elementwise Mul/Add or a 1×1 Conv, all crash the
+  same way; a graph whose projections are fused `Gemm`s (e.g. a sam2-src
+  export) never does.
+* **The fix: `gemmify2.py`.** Rewrites each `MatMul+Add` into
+  `Reshape(x→2D) → Gemm(x2D, W, b) → Reshape(→3D)`, shape-inferred, verified
+  at cos 1.00000000 against the original in onnxruntime. After the rewrite
+  toolkit 2.5.0 builds the encoder cleanly, with or without mean/std
+  folding. `conv_test.py` / `conv_test_ms.py` are the smoke scripts
+  (without / with mean/std config; edit the paths in them for your run).
+* **Board results, same model same input (RK3588, NPU core0, fp16,
+  raw [0,255] RGB in for both stacks):**
+
+  | stage | RCDL `.rnpu` | RKNN2 `.rknn` (2.5.0) |
+  |---|---|---|
+  | encoder | **5114 ms** (median, `--sim` build) | 7219.8 ms (median, n=10) |
+  | decoder (mem build) | **76.5 ms** | 158.7 ms (median, n=20) |
+
+  Accuracy is equivalent (RKNN2 vs onnxruntime fp32: encoder cos ≥
+  0.999867, decoder cos ≥ 0.999953), so the gap is speed only. The decoder
+  must be fed with `data_format='nhwc'` or the 4-D NCHW inputs
+  transposed — the lite2 default silently answers otherwise.
+  `rknn2_bench.py` loads a `.rknn` over lite2, auto-transposes, checks
+  cosines against a reference npz, and times it.
+* **Runtime note.** lite2 dlopens `/usr/lib/librknnrt.so` by absolute path —
+  `LD_LIBRARY_PATH` and env tricks do not redirect it; the system library
+  must be swapped (back up and restore around the run). A 2.5.0-built
+  `.rknn` needs a ≥2.x runtime; it does not load on a 1.x/2.0.0b0 stock
+  library.
