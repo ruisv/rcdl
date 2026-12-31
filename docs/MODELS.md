@@ -73,6 +73,7 @@ rknn-toolkit2 2.3.2 from the airockchip model zoo.
 | `pp_doclayout_plus_l_800_fp16.rnpu` | document layout (PP-DocLayout_plus-L, RT-DETR-L); open NPU backend only | 800×800 u8 | rgb, **stretched** | `boxes[1,300,4]` + `logits[1,300,20]`, the 20 classes of `data/pp_doclayout_plus_l_labels.txt` (paragraph title, text, table, image, formula, header, footer, seal, chart ...); the published ONNX cut before its post-processing, x / 255 in the build. `engine.detr_detector(coco_category_ids=False)` |
 | `pp_doclayout_s_480_fp16.rnpu` | document layout, fast (PP-DocLayout-S, PicoDet-S); open NPU backend only | 480×480 u8 | rgb, **stretched** | `boxes[1,4789,4]` (x1, y1, x2, y2 in input pixels) + `scores[1,23,4789]` probabilities over the 23 classes of `data/pp_doclayout_s_labels.txt`; the export cut before its NMS, which runs on the CPU (IoU 0.6). ImageNet mean / std in the build. `engine.box_score_detector()` |
 | `rfdetr_seg_nano_312_fp16.rnpu` | instance seg, DETR (RF-DETR-Seg Nano); open NPU backend only | 312×312 u8 | rgb, **stretched** | `boxes[1,100,4]` + `logits[1,100,91]` (COCO category ids) + mask logits `[1,100,78,78]` over the whole input, resized bilinearly and kept where positive, within each box; no NMS. `engine.detr_segmenter()` |
+| `grounding_dino_tiny_person_bus_fp16.rnpu` | phrase detection (GroundingDINO tiny, prompt `person` / `bus`); open NPU backend only, prompt fixed at export | 800×800 u8 | rgb, **stretched** | `logits[1,900,256]` (pre-sigmoid token logits) + `boxes[1,900,4]` (cx, cy, w, h in 0..1); a phrase scores as the largest sigmoid over its token span, read from `<stem>.prompt.txt`; no NMS; `text_thresh` 0.25, `box_thresh` 0.35. ImageNet mean / std in the build. `engine.grounding_dino_detector()` |
 | `yolo26n-seg_rk3588.rknn` | instance seg | 640×640 u8 | rgb | 13 outputs, the v8-seg layout with 4-channel box branches. Prototypes are built from **all three scales**, not P3 alone |
 | `yolo26n-pose_rk3588.rknn` | pose | 640×640 u8 | rgb | 9 outputs: per scale box(4), cls(1, sigmoid on the CPU), keypoints(51) raw. **Decode with `kpt_decode="cell_relative_whole"`** — see below |
 | `yolo26n-obb_rk3588.rknn` | oriented boxes | 640×640 u8 | rgb | 9 outputs: per scale box(4), cls(15), angle(1). **The angle is in RADIANS** — decode with `angle_bias=0`, `angle_scale=1` |
@@ -901,6 +902,50 @@ through a host buffer and widens it rather than refusing — one class serving b
 input types, which matters precisely because the models that most need a float
 build (image-text towers, ViTs) are the ones int8 ruins.
 
+### Chinese-CLIP: the text side is a query, not a table
+
+SigLIP's zero-shot table answers one vocabulary. When the search the caller
+wants is free Chinese text against event snapshots — "没有戴安全帽的人" against
+a gallery of crops — the vocabulary changes per query list, and Chinese-CLIP
+ViT-B/16 (OFA-Sys, Apache-2.0, trained on ~200 million Chinese image-text
+pairs) is the lightest pair of towers for it: the image tower
+converts like any retrieval tower, and the text tower is 12 BERT-base layers
+whose vectors come out as a table per query list, from
+`scripts/chinese_clip_queries.py`, so the board keeps running exactly one
+model — the same shape as SigLIP, except the table is generated, not shipped.
+
+    python scripts/chinese_clip_export.py WEIGHTS OUT   # torch + transformers
+    PYTHONPATH=scripts python -m rnpu OUT/chinese_clip_b16_image_224.onnx \
+        chinese_clip_b16_image_224_fp16.rnpu --precision fp16 \
+        --input-type u8 --shape 1,3,224,224 \
+        --sample OUT/chinese_clip_b16_image_sample.npz
+    PYTHONPATH=scripts python -m rnpu OUT/chinese_clip_b16_text_layers.onnx \
+        chinese_clip_b16_text_layers_fp16.rnpu --precision fp16 \
+        --plain-inputs --shape 1,52,768 \
+        --sample OUT/chinese_clip_b16_text_sample.npz
+
+The image tower is 184 MB fp16 and takes a squashed 224x224 u8 RGB frame into
+`engine.embedder()` — no new task class, the SigLIP path unchanged. The text
+build starts at the token embeddings (`[1,52,768]`, the word-embedding Gather
+stays wherever the tokenizer runs, so the board needs no token-id input) and
+is 176 MB fp16. Both compile clean: attention fused per head, softmax along
+the token axis, no legalisation surprises. int8 is not part of this export —
+the image tower is a ViT, and SigLIP's int8 collapse above is exactly its
+failure mode.
+
+Measured on an RK3588 (RCDL 0.13.0 bindings, 2026-12-31): the image tower
+lands cosine 1.0000 against the f32 ONNX reference on four test frames at
+102–129 ms each; the text tower lands 0.999–1.000 against its reference on
+ten queries; the end-to-end search — board image vectors against board text
+vectors — ranks `bus.jpg` under `一辆公交车` and `bird.jpg` under `一只鸟`.
+What is not on the board yet is the tokenizer: cn_clip's BERT tokeniser
+(21128-entry vocab) runs with the query-table generation on the host, and a
+query list ships as a `.npy` the `EmbeddingBank` eats directly. Running
+arbitrary queries on the board needs the tokeniser ported (jieba-based, no
+torch) and is the next step, alongside a W8 text build (~100 MB) if the fp16
+one is too fat for the deployment.
+
+
 ### Three recognisers, and what they disagree about
 
 `ppocrv6_medium_rec` needed the same treatment as v5 — its softmax is 18710-way,
@@ -1013,6 +1058,32 @@ and `engine.box_score_detector()` thresholds the boxes and runs the NMS per
 class on the CPU (IoU 0.6, the export's own value), on the boxes scaled back
 to the image as PaddleDetection does. In its row above, both sides ran the
 same threshold and NMS (on the boxes in the input's pixels).
+
+### GroundingDINO: phrase detection with the prompt baked in
+
+GroundingDINO (IDEA-Research's tiny build, Apache-2.0: Swin-T backbone,
+900 queries, 256 text tokens, 800×800) scores each query against the **tokens
+of a text prompt** rather than a fixed class list. RCDL runs it on the open
+NPU backend as `engine.grounding_dino_detector()`. Its text tower is BERT, so
+the export runs the text tower once on the host and folds the prompt's text
+features, token mask, position ids and text self-attention mask into an
+image-only graph (`pixel_values[1,3,800,800]` → `logits[1,900,256]`,
+`pred_boxes[1,900,4]`); a different prompt is a new export. The token span of
+each phrase cannot be recovered from the file, so the exporter writes it as
+`<stem>.prompt.txt` (`<begin> <end> <label>` per line) beside the model, and
+the detector refuses a sidecar whose spans do not fit the model's token count.
+
+The image is stretched, as trained; a phrase scores as the largest sigmoid
+among its tokens, and becomes a detection when it reaches both `text_thresh`
+(0.25) and `box_thresh` (0.35). No NMS. On `bus.jpg` with the prompt
+`person bus` the fp16 `.rnpu` returns the float model's 5 detections
+(4 person, 1 bus; boxes IoU 0.9928–0.9970, within 1 px, scores within 0.062).
+Of the 48 deformable-attention `GridSample` nodes and the fusion attention's
+reshape / transpose traffic, much stays on the CPU: on an RK3588 with one NPU
+core one 800×800 frame takes about 4.45 s (6.8 s before the export's attention
+rewrite; NPU under 1.3 s). It is an end-to-end conversion, not a real-time
+build; [`model_zoo/grounding_dino/`](../model_zoo/grounding_dino/README.md)
+has the export, compile and optimization steps.
 
 ### RTMO: one-stage pose in two builds
 

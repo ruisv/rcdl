@@ -6,6 +6,11 @@ RCDL 的所有重要变更都记录在这里。格式遵循 [Keep a Changelog](h
 
 ## [Unreleased]
 
+### 新增
+
+- **Chinese-CLIP ViT-B/16 中文以文搜图（导出与查询表脚本）。** `scripts/chinese_clip_export.py` 把 OFA-Sys/chinese-clip-vit-base-patch16（Apache-2.0）导出为两个 ONNX：图像塔（squash 到 224×224 的 RGB，ImageNet 风格 mean/std 折进图里，输出 `[1,512]`）和文本塔的 12 层 transformer（输入是已查好的词向量 `[1,52,768]`，词嵌入 `Gather` 留在分词器一侧，embedding 模块的位置/token-type 表与其 LayerNorm 折在图内，取 `[CLS]` 位置后投影；cn_clip 的编码器不带 attention mask，填充行是参考输出的一部分，不要去掉）。fp16 编译后分别为 184 MB 与 176 MB（attention 逐头融合、softmax 走 token 轴，无需合法化改写；图像塔是 ViT，与 SigLIP 一样不做 int8）。`scripts/chinese_clip_queries.py` 在主机端把中文查询列表编成 `[N,512]` 单位长度查询表（`.npy` + 标签 sidecar），板端用已有的 `engine.embedder()` + `EmbeddingBank` 检索，不新增任务类。RK3588 实测（RCDL 0.13.0 bindings）：图像塔对 f32 ONNX 参考的 cosine 为 1.0000（4 张图，102–129 ms/帧），文本塔为 0.999–1.000（10 条查询），端到端 `bus.jpg`→「一辆公交车」、`bird.jpg`→「一只鸟」。板端还没有分词器（cn_clip 的 BERT 分词依赖 torch），查询表仍在主机端生成；文本塔 W8（约 100 MB）与板端分词器是后续步骤。导出脚本内置与 transformers 参考输出的逐项对比（交叉模态相似度矩阵误差 2.7e-5）；transformers 4.57 的 `get_text_features` 对该 checkpoint 读 `pooler_output`（构造时无 pooler，为 None），脚本自行按 cn_clip 的 argmax/`[CLS]` 语义取参考。步骤与实测数字见 `docs/MODELS.md` 的 "Chinese-CLIP: the text side is a query, not a table"。
+- **GroundingDINO 短语检测（提示词在导出时固化）。** `GroundingDinoDetector`（`include/rcdl/tasks/grounding_dino.h`）和 Python 的 `engine.grounding_dino_detector()` 运行 GroundingDINO tiny 的图像部分：文本塔（BERT）在主机端导出时运行一次，prompt 的文字特征、token 掩码、位置编码等折进图里，板端模型只有一个图像输入和 `logits[1,900,256]`、`boxes[1,900,4]` 两个输出；换 prompt 就是重新导出。每个短语占用的 token 区间由导出脚本写在模型旁的 `<名称>.prompt.txt`（`<begin> <end> <label>`）里，检测器校验区间不超过模型的 token 数；短语分数取区间内最大的 token 概率，同时达到 `text_thresh`（0.25）和 `box_thresh`（0.35）才算检测，无 NMS。纯函数 `decodeGroundingDino` / `rcdl.decode_grounding_dino`，导出脚本 `model_zoo/grounding_dino/export_onnx.py`（`F.grid_sample` 的网格转 float32、填充 token 用有限下限、常量掩码的缩放写成常量而不是 `Resize` 节点），步骤见 `model_zoo/grounding_dino/README.md`。导出时把融合注意力和可变形注意力两处前向改为数学等价的写法（去掉 softmax 前的全局最大值平移和恒为空的掩码、可变形注意力逐层加权累加），图节点由 5,817 变为 6,238（`Concat` 204→138、`ReduceMax` 13→1）。RK3588 上 800×800 fp16 模型单核每帧约 4.45 秒（改写前 6.8 秒；编译器的 `unroll_batch` 只展开模型输入的 batch、导出把可变形注意力采样点轴放到查询前面、`buildGridSample` 把偏移和权重提到通道循环外，分别降到 5.34 / 5.0 / 4.45 秒；v7 编译后 5,362 个节点，NPU 部分约 1.25 秒）；`bus.jpg` 上 5 个检测（4 person、1 bus）与浮点模型一致（框 IoU 0.9928–0.9970，分数差 ≤0.0621），15 张标准与极限图中 14 张全部一致（`bird.jpg` 有一个 fp16 边界多检 `person 0.398`）。
+
 ## [0.15.0] - 2026-12-30
 
 ### 新增
