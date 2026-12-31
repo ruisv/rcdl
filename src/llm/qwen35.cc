@@ -1336,9 +1336,16 @@ struct Model::Impl {
     } else {
       p.run();
     }
-    tm.npu_ms += msSince(a);
+    const double wall = msSince(a);
+    const double hw = p.lastHwUs() / 1000.0;
+    tm.npu_ms += wall;
+    tm.npu_hw_ms += hw;
     ++tm.npu_submissions;
+    if (npu_trace)  // RCDL_NPU_TRACE=1: one line per submission (wall vs hardware)
+      fprintf(stderr, "PROG wall_us=%.0f hw_us=%.0f tasks=%d\n", wall * 1000.0,
+              hw * 1000.0, p.taskCount());
   }
+  const bool npu_trace = std::getenv("RCDL_NPU_TRACE") != nullptr;
   /// feedOverlap: this thread's hold of the CPU lock (null outside it), and whether to keep it
   /// across NPU runs (attention and the MTP layer share state between the two blocks).
   static inline thread_local std::unique_lock<std::mutex>* lane_cpu = nullptr;

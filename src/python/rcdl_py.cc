@@ -5849,6 +5849,7 @@ NB_MODULE(rcdl_py, m) {
       .def_ro("decode_ms", &rcdl::llm::Timing::decode_ms)
       .def_ro("prefill_ms", &rcdl::llm::Timing::prefill_ms)
       .def_ro("npu_ms", &rcdl::llm::Timing::npu_ms)
+      .def_ro("npu_hw_ms", &rcdl::llm::Timing::npu_hw_ms)
       .def_ro("gdn_ms", &rcdl::llm::Timing::gdn_ms)
       .def_ro("attention_ms", &rcdl::llm::Timing::attention_ms)
       .def_ro("npu_submissions", &rcdl::llm::Timing::npu_submissions)

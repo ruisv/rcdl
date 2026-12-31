@@ -112,6 +112,7 @@ struct Timing {
   int decode_tokens = 0, prefill_tokens = 0;
   double decode_ms = 0, prefill_ms = 0;  // wall time inside feed() / feedAll()
   double npu_ms = 0;                     // NPU submissions (wall, blocking)
+  double npu_hw_ms = 0;                  // diagnostic: the jobs' reported hardware elapse inside npu_ms (the rest is driver/ioctl latency)
   double gdn_ms = 0, attention_ms = 0;   // CPU heads (gdn_ms: the Gated DeltaNet's, or the short convolution's)
   double io_ms = 0;  // NPU inputs and outputs: conversion, quantization, cache maintenance, and in W8 models
                      // the norms, rotations and the MLP's activation done in the same pass over the rows
