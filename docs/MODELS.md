@@ -966,6 +966,79 @@ table (≈420 MB resident) fits, and the mixed `--fp16-ops` route exists but
 its leave-one-out search alone took over 30 minutes without finishing —
 not worth the compile for, at best, tens of MB saved.
 
+### EmbeddingGemma 2: a text tower that runs, and an image side that is another model
+
+The survey's next candidate after Chinese-CLIP was EmbeddingGemma 2
+(google/embeddinggemma-2, Apache-2.0, 2026-09): a 740M-parameter omni embedder —
+a 270M text tower (a 24-layer Gemma 4-style backbone of 130M plus a 262144×512
+word-embedding table) with a 170M vision tower and a 300M audio tower, one
+768-d space (Matryoshka 128/256/512/768). It was evaluated on 2027-01-01. The
+outcome: the text tower converts and runs on the RK3588, the image side is not
+a drop-in tower, and on our eight-image set the quality is at parity with
+Chinese-CLIP — not enough to pay for the image-side port.
+
+The text side is `scripts/embeddinggemma2_export.py`. It cuts the 24 layers
+after the word-embedding Gather: inputs `inputs_embeds [1,128,512]` (the
+embedding already looked up and scaled by sqrt(512)) and `attention_mask
+[1,128]`, one output `embedding [1,768]` — the mean pool over valid tokens of
+the final hidden state (the model projects each token, so pooling is linear;
+normalise in numpy). Queries carry the instruction prefix
+`task: search result | query: `; the Gemma SentencePiece tokenizer (262144)
+adds bos/eos. The f32 graph is 548 MB and onnxruntime agrees with torch at
+cosine 1.00000000 (max |d| 1e-4). An export needs a transformers with the
+`embedding_gemma2` implementation (5.20.2 here; 4.57.6 has none), which is not
+the version the rest of the registry is pinned to. The word-embedding table is
+268 MB as raw bf16 bits (`uint16`, decoded by a shift), or 536 MB as f32. A pure
+python board tokenizer was not written.
+
+On the RK3588 (RCDL 0.13.0 bindings, 192.168.111.3): the fp16 build is 264 MB
+(3,529 nodes, 496 NpuConv, 24 Softmax) and lands cosine 0.999999 against the
+f32 reference on ten short queries, 0.999997–0.999998 on six long queries that
+fill the 128-token window, no NaN, 132.8 ms per query (engine 132.6 + table
+lookup 0.2; mean of 18 queries × 3 reps). The compiler warns that 17 of 48
+activation tables have less than 6× fp16 headroom on the sample, and the model
+card says to run bfloat16 or float32 and never float16; the tested inputs did
+not overflow, but the fixed 128-token export was not tried beyond that. The
+int8 build (`--precision int8 --int8-linear`, a 64-query domain calibration
+set) is 135 MB and lands cosine 0.9596–0.9858 (mean 0.9758) — better than
+Chinese-CLIP's int8 collapse but not free. It is not faster either (136.9 ms
+per query: at hidden 512 and 128 tokens the tower is dominated by CPU
+attention/PLE, not weight bandwidth), and on an 18-query × 8-image ranking it
+shrinks the top-1 margins about twofold (two non-target queries change their
+first image), so fp16 is the text build to keep.
+
+The image side is what makes this a different model rather than a second
+Chinese-CLIP. An image's vector is not the vision tower's output: the processor
+turns an image into `<|image|>` soft tokens (266 for bus.jpg, 252–272 across
+our eight frames), scatters them into `[<bos>, <|image|>…, <eoi>, <eos>]`, and
+the same 24-layer text tower runs over the ~270-token sequence before mean
+pooling. The board would need the Gemma 4 vision tower (170M, 16 layers of
+16×16 patches, 2D position ids, 3×3 spatial pooling) plus a text-tower forward
+over the image soft tokens for every frame, a new preprocessing/task contract,
+and a fixed-grid export (the pooling strips a data-dependent number of padded
+tokens). That port was not done; the host evaluation is here to say whether
+it would be worth doing.
+
+Quality: host fp32, the same 18 Chinese queries × 8 images as the Chinese-CLIP
+baseline (text with the query prefix, images through the processor; the
+SentenceTransformers 6.3 path agrees with our manual pooling at cosine ≈ 1.0
+for text and 0.9993 for the image). EmbeddingGemma 2 ranks the expected query
+first for 8 of 8 images; by query→image top-1 it is 7/9 against Chinese-CLIP's
+8/9 (EG2 misses 一辆公交车 by 0.007 and 一页英文论文 by 0.005, both to
+space_shuttle_224.jpg), while by image→query top-1 on the strict label it is
+8/8 against Chinese-CLIP's 6/8 (Chinese-CLIP picks a synonymous query for bird
+and space_shuttle; semantically both rank a correct query first on all eight).
+On this small, hand-built set the two are at parity, with EG2's margins often
+narrower. That does not justify replacing the Chinese-CLIP fp16 pair (184+176
+MB, one image tower at ~110 ms/frame) with EG2's two-stage image path.
+
+Verdict: keep Chinese-CLIP for on-board image search. EmbeddingGemma 2's text
+tower remains a viable candidate for a text-only semantic index
+(evidence/message search): 264 MB fp16 + 268 MB table, 133 ms per 128-token
+query, cosine 0.999999. Adopting it needs the Gemma SentencePiece tokenizer on
+the board and a small task/interface to feed `inputs_embeds`; neither is
+written yet. Its published MTEB/MMEB numbers are for the full model and were
+not re-run here.
 
 ### Three recognisers, and what they disagree about
 
