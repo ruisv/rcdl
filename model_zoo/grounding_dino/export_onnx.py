@@ -137,8 +137,13 @@ def fast_ms_deform_attn(self, value, value_spatial_shapes, value_spatial_shapes_
     _, num_queries, _, num_levels, num_points, _ = sampling_locations.shape
     value_list = value.split([height * width for height, width in value_spatial_shapes_list], dim=1)
     sampling_grids = 2 * sampling_locations - 1
-    weights = attention_weights.transpose(1, 2).reshape(
-        batch_size * num_heads, 1, num_queries, num_levels * num_points
+    # The points of a query go before it: GridSample then writes
+    # [batch*heads, head_dim, num_points, num_queries], a contiguous row of
+    # queries per point, and the sum over points is a reduction over a kept
+    # inner axis (the 0.15 CPU runtime reduces a trailing axis one scalar at a
+    # time). The values are the same as the trailing-axis form, bit for bit.
+    weights = attention_weights.permute(0, 2, 3, 4, 1).reshape(
+        batch_size * num_heads, num_levels * num_points, num_queries
     )
     output = None
     for level_id, (height, width) in enumerate(value_spatial_shapes_list):
@@ -148,14 +153,14 @@ def fast_ms_deform_attn(self, value, value_spatial_shapes, value_spatial_shapes_
             .transpose(1, 2)
             .reshape(batch_size * num_heads, hidden_dim, height, width)
         )
-        sampling_grid_l_ = sampling_grids[:, :, :, level_id].transpose(1, 2).flatten(0, 1)
+        sampling_grid_l_ = sampling_grids[:, :, :, level_id].permute(0, 2, 3, 1, 4).flatten(0, 1)
         sampled = nn.functional.grid_sample(
             value_l_, sampling_grid_l_, mode="bilinear", padding_mode="zeros", align_corners=False
         )
-        w_l = weights[..., level_id * num_points:(level_id + 1) * num_points]
-        part = (sampled * w_l).sum(-1)  # [batch*heads, hidden_dim, queries]
+        w_l = weights[:, level_id * num_points:(level_id + 1) * num_points]
+        part = (sampled * w_l.unsqueeze(1)).sum(2)  # [batch*heads, hidden_dim, queries]
         output = part if output is None else output + part
-    output = output.view(batch_size, num_heads * hidden_dim, num_queries)
+    output = output.reshape(batch_size, num_heads * hidden_dim, num_queries)
     return output.transpose(1, 2).contiguous()
 
 

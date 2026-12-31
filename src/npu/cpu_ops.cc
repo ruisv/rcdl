@@ -2174,21 +2174,40 @@ Kernel buildGridSample(const Value& n, Tensor* x, Tensor* grid, Tensor* y) {
             fx = std::min(std::max(fx, 0.f), float(W - 1));
             fy = std::min(std::max(fy, 0.f), float(H - 1));
           }
-          for (int64_t c = 0; c < C; ++c) {
-            const float* xp = X + (nn * C + c) * H * W;
-            auto at = [&](int64_t yy, int64_t xx) {
-              return (yy < 0 || yy >= H || xx < 0 || xx >= W) ? 0.f : xp[yy * W + xx];
-            };
-            float v;
-            if (nearest) {
-              v = at(int64_t(std::nearbyint(fy)), int64_t(std::nearbyint(fx)));
-            } else {
-              const int64_t x0 = int64_t(std::floor(fx)), y0 = int64_t(std::floor(fy));
-              const float ax = fx - float(x0), ay = fy - float(y0);
-              v = at(y0, x0) * (1 - ax) * (1 - ay) + at(y0, x0 + 1) * ax * (1 - ay) + at(y0 + 1, x0) * (1 - ax) * ay +
-                  at(y0 + 1, x0 + 1) * ax * ay;
+          const int64_t HW = H * W, ostride = OH * OW;
+          if (nearest) {
+            const int64_t ix = int64_t(std::nearbyint(fx)), iy = int64_t(std::nearbyint(fy));
+            const bool ok = iy >= 0 && iy < H && ix >= 0 && ix < W;
+            const float* xp = X + nn * C * HW + (ok ? iy * W + ix : 0);
+            float* yp = Y + (nn * C * OH + oy) * OW + ox;
+            for (int64_t c = 0; c < C; ++c, xp += HW, yp += ostride) *yp = ok ? *xp : 0.f;
+            continue;
+          }
+          const int64_t x0 = int64_t(std::floor(fx)), y0 = int64_t(std::floor(fy));
+          const float ax = fx - float(x0), ay = fy - float(y0);
+          const float ux = 1 - ax, uy = 1 - ay;
+          const bool inX0 = x0 >= 0 && x0 < W, inX1 = x0 + 1 >= 0 && x0 + 1 < W;
+          const bool inY0 = y0 >= 0 && y0 < H, inY1 = y0 + 1 >= 0 && y0 + 1 < H;
+          float* yp = Y + (nn * C * OH + oy) * OW + ox;
+          if (inX0 && inX1 && inY0 && inY1) {
+            // Interior: the offsets and the four weights are the same for
+            // every channel, so hoist them out of the channel loop. The sum
+            // keeps the reference expression's order (to the rounding a
+            // fused multiply-add can make).
+            const int64_t at = y0 * W + x0;
+            const float* xp = X + nn * C * HW + at;
+            for (int64_t c = 0; c < C; ++c, xp += HW, yp += ostride) {
+              *yp = *xp * ux * uy + xp[1] * ax * uy + xp[W] * ux * ay + xp[W + 1] * ax * ay;
             }
-            Y[((nn * C + c) * OH + oy) * OW + ox] = v;
+            continue;
+          }
+          const float* xp = X + nn * C * HW;
+          for (int64_t c = 0; c < C; ++c, xp += HW, yp += ostride) {
+            auto at = [&](int64_t yy, int64_t xx, bool in) {
+              return in ? xp[yy * W + xx] : 0.f;
+            };
+            *yp = at(y0, x0, inY0 && inX0) * ux * uy + at(y0, x0 + 1, inY0 && inX1) * ax * uy +
+                  at(y0 + 1, x0, inY1 && inX0) * ux * ay + at(y0 + 1, x0 + 1, inY1 && inX1) * ax * ay;
           }
         }
       }

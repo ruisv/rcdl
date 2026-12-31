@@ -1,4 +1,4 @@
-# GroundingDINO（短语检测，词表在导出时固化）
+# GroundingDINO（开放词汇检测，词表在导出时固化）
 
 GroundingDINO 固定输出 900 个查询，每个查询给出一个框和**文本提示词各 token**
 一个 logit——不是按类别给分。提示词中某个短语的得分，是它 token 区间内最大的
@@ -99,6 +99,10 @@ HuggingFace 原始模型的结果一致（按保留的检测框比较，框差 /
 导出图节点数从 5,817 变为 6,238（`Concat` 204→138，`ReduceMax` 13→1），板上
 单帧耗时从 6.8 s 降到 5.8 s，检测结果与浮点模型一致。
 
+在此基础上，可变形注意力又把“采样点”轴放到“查询”轴前面（`fast_ms_deform_attn`），
+使 `GridSample` 的输出按点连续、沿内层保留轴归约，而不必逐标量归约尾部轴；
+这一版导出（下文称 v7）与浮点模型的 5 个检测框差 8.559e-05、分数差 7.048e-05。
+
 ## 编译到开放 NPU 后端
 
 ```bash
@@ -113,12 +117,29 @@ mean / std 是 0–255 单位下的 ImageNet 数值：输入是 RGB u8 NHWC，�
 内部完成。（不传 `--bgr`：`bus.jpg` 与归一化后的像素都是 RGB，与 RCDL 的
 `model_input="rgb888"` 对应。）
 
-编译出的模型是 fp16：6,238 个节点、1,348 个卷积、48 个 `GridSample`
-（可变形注意力），以及 DETR 家族模型常见的 reshape / transpose 流量。
+编译出的模型是 fp16：v7 图编译后 5,362 个节点，其中 2,503 个 NPU 算子
+（293 段）、2,728 个 CPU 节点，含 48 个 `GridSample`（可变形注意力）和
+DETR 家族模型常见的 reshape / transpose 流量；101.1 MB NPU 张量、269.5 MB
+CPU 张量。
 `--sample` 把样例喂给 onnxruntime 里的浮点模型，`--ref` 保存其输出，供板端
 `rnpu.check` 对照（见 [`docs/NPU_COMPILER.md`](../../docs/NPU_COMPILER.md)）。
 在主机 CPU 上编译约两分钟，大部分时间花在那一次测量激活范围的 onnxruntime
 运行上。
+
+### 编译与运行时的提速
+
+RK3588 上把单帧耗时从 6.8 s 降到约 4.45 s，除导出层的两处注意力改写外还做了三处：
+
+| 改动 | 作用 | 实测 |
+|---|---|---|
+| `scripts/rnpu/ir.py` 的 `unroll_batch` 只展开模型输入自带的 batch | 图中间由 `Reshape` 拉出的 4/8 个注意力头不是调用方给的批，展开它会把每层 13294×256 的分数逐头整块复制（`Split` 178→6、`Concat` 139→62、CPU 张量 412→269.5 MB） | `.rnpu` 6,238→5,314 节点，5.8→5.34 s |
+| 导出层 `fast_ms_deform_attn` 点轴在前 | `GridSample` 输出按点连续，点上的归约落在保留的内层轴（CPU 尾轴逐标量归约 447→139 ms） | 5.34→约 5.0 s，`.rnpu` 5,362 节点 |
+| `src/npu/cpu_ops.cc` 的 `buildGridSample` 把偏移和四个双线性权重提到通道循环外 | 48 个 `GridSample` 的内部循环去掉每通道的边界判断与重复计算 | `GridSample` 930→426 ms，端到端约 4.45 s |
+
+`unroll_batch` 的守卫有主机测试（`tests/test_rnpu_graph_forms.py`），`GridSample`
+的新内核与参考公式有 72 组 CPU 算子测试（`tests/native/npu_grid_sample_test.cc` /
+`tests/test_npu_grid_sample.py`，覆盖 bilinear / nearest、三种 padding、
+`align_corners` 和 1 像素边界；最大差 2.38e-07，为乘加融合带来的舍入差别）。
 
 把 `.rnpu` 放到 `models/`，边车文件放在它旁边并保持**同一主文件名**：
 
@@ -156,19 +177,30 @@ RK3588（8 核，RKNPU 驱动，`--precision fp16`，单 NPU 核，RCDL 0.15.0 �
 
 | | |
 |---|---|
-| `.rnpu`（fp16） | 5.8 s/帧（改写前 6.8 s/帧），预热后 |
+| `.rnpu`（fp16，v7 + 新 `GridSample`） | 4.45 s/帧，预热后（优化轨迹：6.8 → 5.8 → 5.34 → 5.0 → 4.45 s） |
 | `bus.jpg` 上的检测 | 5 个（4 个 person、1 个 bus），与浮点模型相同的 5 个 |
-| 与浮点框的 IoU | 0.997 – 0.999 |
-| 分数差（对比浮点） | ≤ 0.008 |
-| 框差（对比浮点） | ≤ 0.7 px |
+| 与浮点框的 IoU | 0.9928 – 0.9970 |
+| 分数差（对比浮点） | ≤ 0.0621 |
+| 框差（对比浮点） | ≤ 0.9 px |
 
-另一台 RK3588 板（内核 6.1 + DRM `rknpu` 驱动，同一份 `.rnpu`，板上还在跑
-三个 `rknn3_transfer_proxy` 和 cosmo 引擎；量的是改写前的构建）复现了同样的
+用 15 张图（5 张标准验证图 + 10 张极限图：纯白/纯黑/纯灰/过曝 2.2×/欠曝
+0.1×/噪声/棋盘/条纹/渐变/直方图均衡）对照 HuggingFace 浮点模型：
+`bus`、`zidane`、`bus_bright`、`bus_dark`、`bus_x2.2`、`bus_x0.1`、
+`checker`、`equalized` 全部检测级一致（配对 IoU ≥ 0.9872，10 张极限图
+最小 IoU ≥ 0.9952、最大分数差 ≤ 0.0451），纯色与噪声图均为 0 检测。`bird.jpg`
+多出一个 `person 0.398`（与浮点参考不符）：两阶段 proposal 的 topk 会把阈值
+边界附近的查询换掉，这个 fp16 边界多检在 v4–v7 各版构建中都存在。
+
+另一台 RK3588 板（内核 6.1 + DRM `rknpu` 驱动，板上还在跑三个
+`rknn3_transfer_proxy` 和 cosmo 引擎；量的是改写前的构建）复现了同样的
 5 个检测（IoU 0.997 – 0.999、分数差 ≤ 0.008、框差 ≤ 0.7 px），单核 9 – 10 s/帧、
 三核 9.2 s/帧：瓶颈在主机 CPU，而不是 NPU。
 
-CPU 一侧占大头：NPU 部分不到一秒，48 个可变形注意力 `GridSample` 节点及其周边
-的 scatter / gather / reshape / transpose 流量都留在 CPU 上。低分查询的原始
+CPU 一侧仍占大头：NPU 部分约 1.25 s，融合注意力与 48 个可变形注意力
+`GridSample` 节点及其周边的 scatter / gather / reshape / transpose 流量留在
+CPU 上（逐算子 profile 之和约 3.6 s：MatMul 831 ms、Transpose 522 ms、
+NPU↔CPU 传输 753 ms、Softmax 272 ms、`GridSample` 426 ms，其余是 Mul /
+ReduceSum / Add 等）。低分查询的原始
 logits 和框可能比保留下来的检测差得多：两阶段 proposal 的 topk 会把正好落在
 截断边界上的查询换掉，而它们远低于阈值。这是用来端到端验证任务的转换，不是
 实时构建。

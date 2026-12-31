@@ -594,6 +594,32 @@ def test_splitting_a_batch_takes_each_element_of_a_constant():
     np.testing.assert_allclose(ir.run(g, {"x": x})["y"], want, rtol=1e-6)
 
 
+def test_a_batch_born_inside_the_graph_is_not_unrolled():
+    """A Reshape bringing out a head axis (4 here) is not a batch the model
+    was given: unrolling the CPU operators after it splits every tensor per
+    head and copies it whole (GroundingDINO's 13294 x 256 attention scores:
+    hundreds of MB a layer) for operators that stay on the CPU either way."""
+    m = _model([h.make_node("Reshape", ["x", "shape"], ["q"]),
+                h.make_node("Softmax", ["q"], ["s"], axis=-1),
+                h.make_node("Mul", ["s", "scale"], ["y"])],
+               [h.make_tensor_value_info("x", T.FLOAT, [1, 4, 8, 8]),
+                h.make_tensor_value_info("scale", T.FLOAT, [1, 1, 1])],
+               [h.make_tensor_value_info("y", T.FLOAT, [4, 8, 8])],
+               [nh.from_array(np.array([4, 8, 8], np.int64), "shape"),
+                nh.from_array(np.full((1, 1, 1), 2.0, np.float32), "scale")])
+    path = pathlib.Path(__import__("tempfile").mkdtemp()) / "m.onnx"
+    save(m, str(path))
+    g = ir.load(str(path))
+    x = np.random.default_rng(5).standard_normal((1, 4, 8, 8)).astype(np.float32)
+    ir.probe(g, {"x": x})
+    want = ir.run(g, {"x": x})["y"]
+    ir.unroll_batch(g)
+    g.prune()
+    g.toposort()
+    assert not any("#b" in n.name for n in g.nodes)
+    np.testing.assert_allclose(ir.run(g, {"x": x})["y"], want, rtol=1e-6)
+
+
 def test_cutting_a_graph_between_tensors():
     """--inputs / --outputs (rknn-toolkit's load_onnx inputs= / outputs=): a
     computed tensor becomes an input, what only fed the cut part goes."""

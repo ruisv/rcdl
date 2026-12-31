@@ -1033,13 +1033,13 @@ The image is stretched, as trained; a phrase scores as the largest sigmoid
 among its tokens, and becomes a detection when it reaches both `text_thresh`
 (0.25) and `box_thresh` (0.35). No NMS. On `bus.jpg` with the prompt
 `person bus` the fp16 `.rnpu` returns the float model's 5 detections
-(4 person, 1 bus at the same queries; boxes IoU 0.997–0.999 and within 1 px,
-scores within 0.008). Of the 48 deformable-attention `GridSample` nodes and
-the reshape / transpose traffic around them, all but a handful of operators
-stay on the CPU: on an RK3588 with one NPU core one 800×800 frame takes 5.8 s
-(6.8 s before the export's attention rewrite), the NPU part under a second.
-It is an end-to-end conversion, not a real-time build; [`model_zoo/grounding_dino/`](../model_zoo/grounding_dino/README.md)
-has the export and compile steps.
+(4 person, 1 bus; boxes IoU 0.9928–0.9970, within 1 px, scores within 0.062).
+Of the 48 deformable-attention `GridSample` nodes and the fusion attention's
+reshape / transpose traffic, much stays on the CPU: on an RK3588 with one NPU
+core one 800×800 frame takes about 4.45 s (6.8 s before the export's attention
+rewrite; NPU under 1.3 s). It is an end-to-end conversion, not a real-time
+build; [`model_zoo/grounding_dino/`](../model_zoo/grounding_dino/README.md)
+has the export, compile and optimization steps.
 
 ### RTMO: one-stage pose in two builds
 
