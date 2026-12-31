@@ -171,6 +171,29 @@ with `coco_category_ids=False`. So is document layout analysis
 (PP-DocLayout_plus-L): its 20 class names, in index order, are in
 `data/pp_doclayout_plus_l_labels.txt`.
 
+### GroundingDINO (phrase detection, prompt baked at export)
+
+```python
+det = rcdl.Engine("models/grounding_dino_tiny_person_bus_fp16.rnpu").grounding_dino_detector()
+for d in rcdl.detect_grounding_dino(det, bgr_image):
+    print(det.prompt.label(d.class_id), d.score, d.x1, d.y1, d.x2, d.y2)
+```
+
+GroundingDINO answers 900 queries, each a box and one logit per **token of a
+text prompt**. The text tower (BERT) ran on the host at export; the on-board
+model is image-only and the prompt is fixed in it, so a different prompt is a
+new export ([`model_zoo/grounding_dino/`](../model_zoo/grounding_dino/README.md)).
+A phrase scores as the largest sigmoid among its tokens' logits; it is a
+detection when that score reaches both `text_thresh` (0.25) and `box_thresh`
+(0.35), best first, at most `max_dets` (300). `class_id` is the phrase index;
+`det.prompt` is a `GroundingDinoPrompt` (`labels`, `spans`, `label(id)`).
+`grounding_dino_detector()` takes its prompt from the sidecar beside the
+model (`<stem>.prompt.txt`, one `<begin> <end> <label>` per phrase) or from a
+`GroundingDinoPrompt` / path. The image is **stretched** to the input (no
+letterbox); `num_queries`, `num_tokens`, `backend`; `process_frame(frame)`.
+Pure: `rcdl.decode_grounding_dino(boxes, logits, prompt, img_w, img_h,
+box_thresh=0.35, text_thresh=0.25, max_dets=300, apply_sigmoid=True)`.
+
 ### Decoded boxes and scores, then NMS (PP-DocLayout-S)
 
 ```python

@@ -64,7 +64,7 @@ aligned up, and `strideAlign()` aligns what RCDL allocates — assuming
 | `preproc/fbank.h`, `preproc/istft.h` | speech front ends: Kaldi `Fbank` + `lfrStack` + `Cmvn`, and `Istft` |
 | `media/video_codec.h`, `media/video_frame.h`, `media/jpeg_codec.h` | VPU codecs |
 | `media/media_io.h` | `MediaReader` / `MediaWriter`: containers and network streams (FFmpeg's libavformat), decoded and encoded by the VPU |
-| `tasks/*.h` | detection, classification, pose, instance seg, semantic seg, OBB, depth, OCR, embedding; speech: `vad.h`, `kws.h`, `asr.h`, `command.h`, `vocoder.h`, `tts.h` |
+| `tasks/*.h` | detection (YOLO, anchor, DETR, box-score and `grounding_dino.h`), classification, pose, instance seg, semantic seg, OBB, depth, OCR, embedding; speech: `vad.h`, `kws.h`, `asr.h`, `command.h`, `vocoder.h`, `tts.h` |
 | `tracks/byte_tracker.h`, `tracks/reid.h` | ByteTrack + appearance; `updateAt()` with frame times, `predict()` |
 | `tracks/track_history.h` | `TrackHistory`: each track's path |
 | `tracks/counting.h` | `LineCounter`, `ZoneCounter` |
@@ -161,6 +161,28 @@ at conversion time. `rcdl::LabelMap` carries the class_id → prompt table and
 `requireSize()` checks it against the class count the model declares, which is
 the only way to catch a labels file from a different vocabulary: it renames every
 detection without moving one.
+
+A DETR-family head likewise needs no new decoder when its outputs are
+`boxes[1,Q,4]` and `logits[1,Q,C]`: `rcdl::DetrDetector` (`tasks/detr.h`)
+covers RF-DETR, D-FINE and document layout. **GroundingDINO** (`tasks/grounding_dino.h`)
+is the exception, because its logits are per prompt token rather than per class.
+The text tower ran on the host at export, so the head is given the prompt the
+build was exported with:
+
+```c++
+rcdl::GroundingDinoPrompt prompt = rcdl::GroundingDinoPrompt::fromFile(
+    "models/grounding_dino_tiny_person_bus_fp16.prompt.txt");   // "<begin> <end> <label>" per phrase
+rcdl::GroundingDinoDetector det(engine, prompt);   // throws if a span lies past the model's tokens
+// after stretching the image to the model input and running it:
+for (const rcdl::Detection& d : det.postprocess(src_w, src_h))
+  std::printf("%s %.3f\n", prompt.label(d.class_id).c_str(), d.score);
+```
+
+Each phrase scores as its largest token probability inside its token span, and
+becomes a detection when it reaches both `text_thresh` and `box_thresh`
+(`GroundingDinoConfig`). Boxes are clamped to the source image and there is no
+NMS. Pure decode: `rcdl::decodeGroundingDino(boxes, logits, queries, tokens,
+prompt, cfg, img_w, img_h)`.
 
 ---
 

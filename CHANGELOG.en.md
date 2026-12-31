@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **GroundingDINO phrase detection with the prompt baked in at export.** `GroundingDinoDetector` (`include/rcdl/tasks/grounding_dino.h`) and Python's `engine.grounding_dino_detector()` run the image side of GroundingDINO tiny: the text tower (BERT) runs once on the host at export, its text features, token mask and position ids folded into the graph, so the on-board model has one image input and two outputs (`logits[1,900,256]`, `boxes[1,900,4]`); another prompt is another export. Each phrase's token span is written beside the model by the exporter as `<stem>.prompt.txt` (`<begin> <end> <label>`), and the detector checks the spans fit the model's token count; a phrase scores as its largest token probability inside the span and is kept when it reaches both `text_thresh` (0.25) and `box_thresh` (0.35), with no NMS. Pure function `decodeGroundingDino` / `rcdl.decode_grounding_dino`; export script `model_zoo/grounding_dino/export_onnx.py` (casts the `F.grid_sample` grid to float32, a finite floor for padded tokens, constant mask resizes written as constants instead of `Resize` nodes); steps in `model_zoo/grounding_dino/README.md`. On an RK3588 the 800×800 fp16 build takes about 6.8 s per frame on one NPU core (under a second on the NPU, the rest in the CPU's `GridSample` and other operators); on `bus.jpg` its 5 detections (4 person, 1 bus) match the float model's (IoU 0.997–0.999, scores within 0.008).
+
 ## [0.15.0] - 2026-12-30
 
 ### Added

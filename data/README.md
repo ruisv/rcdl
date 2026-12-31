@@ -125,6 +125,18 @@ RF-DETR-Seg Nano's rows for the five queries that pass 0.5 on
 `images/bus.jpg` stretched to 312 x 312 by OpenCV, its 78 x 78 mask logits
 among them.
 
+## grounding_dino/ — GroundingDINO reference
+
+`grounding_dino_tiny_person_bus_bus_ref.npz` (`dets`, rows x1, y1, x2, y2,
+score, phrase index): the float GroundingDINO tiny (prompt `person bus`,
+spans `1 2 person`, `3 4 bus`) on `images/bus.jpg` resized to 800 x 800 and
+normalised to ImageNet mean / std, decoded at `box_thresh` 0.35 /
+`text_thresh` 0.25; the boxes are in bus.jpg's pixels (810 x 1080), the phrase
+index 0 is person and 1 bus. 4 people and 1 bus.
+`model_zoo/grounding_dino/export_onnx.py --verify-tensors` writes the model's
+own pixels and raw outputs; `tests/test_grounding_dino_board_py.py` checks the
+`.rnpu` build against this file.
+
 ## coco_labels.txt
 
 The 80 COCO classes of RCDL's detection models, in index order, one a line
