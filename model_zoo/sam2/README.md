@@ -68,8 +68,21 @@ against `npu_run`.
 
 * **The encoder is heavy.** The base+ hiera at 1024×1024 is a 264 MB graph,
   ~2.4 G params of conv stack; on RK3588 the fp16 encoder is seconds a frame,
-  not EdgeSAM's 350 ms. For anything interactive, EdgeSAM stays the default;
-  SAM 2.1 buys quality (occlusion, thin structures) at that price.
+  not EdgeSAM's 350 ms. Measured on two RK3588 boards: **6.3–7.5 s a frame**
+  (NPU segment ~3.3 s of it — the hiera attention stack runs on the CPU: 741
+  CPU nodes beside 529 NPU convolutions). The decoder is **56–278 ms** a
+  prompt depending on the board (NPU 28–136 ms). The three encoder outputs
+  reproduce the float graph at cos 0.999989–0.999997; the decoder at
+  0.999999; the full chain (identical input, board encoder → board decoder)
+  at binary mask IoU **0.999+** against the onnxruntime chain.
+* **Ambiguous prompts amplify encoder error.** The decoder's attention turns
+  sub-0.001 % embedding differences into visibly different mask boundaries
+  when the click is genuinely ambiguous (a single click mid-scene): two
+  near-identical encodings can answer with masks at binary IoU ~0.6. With a
+  decisive prompt (a box, or several clicks) the same chain reproduces at
+  IoU 0.999+. Feed it prompts that say what you want.
+* **For anything interactive, EdgeSAM stays the default**; SAM 2.1 buys
+  quality (occlusion, thin structures) at encoder-time cost.
 * **The task handles both generations.** `PromptableSegmenter` detects a
   SAM-2-shaped pair by the decoder's high-resolution-feature inputs and wires
   five inputs; a SAM-1-shaped pair (EdgeSAM) keeps the plain three-input path.

@@ -569,7 +569,13 @@ Measured on an RK3588 (fp16, open NPU backend): the encoder is **the price of
 the quality** — 6.3 s a frame, where EdgeSAM takes 350–450 ms — with the
 attention stack of the hiera trunk on the CPU (741 CPU nodes beside 529 NPU
 convolutions). Its three outputs reproduce the float graph at cos
-0.999989–0.999997. The decoder is ~56 ms a prompt at cos 0.999999. For
+0.999989–0.999997. The decoder is ~56 ms a prompt at cos 0.999999, and the
+full chain (board encoder → board decoder, one bus-box prompt, identical
+input) agrees with the onnxruntime chain at **binary mask IoU 0.999+**. One
+sensitivity to know: the decoder's attention amplifies sub-0.001 % embedding
+differences on ambiguous prompts, so masks from two near-identical encodings
+can disagree on where the boundary sits — a decisive prompt (a box, several
+clicks) is what pins it. For
 interactive annotation EdgeSAM stays the default; SAM 2.1 buys occlusion and
 thin-structure quality at encoder-time cost. Note the licence: the SAM 2.1
 checkpoint is **non-commercial**.
