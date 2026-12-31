@@ -69,6 +69,9 @@ from rcdl_py import (
     DetrDetector,
     DetrSegmenter,
     decode_detr_seg,
+    GroundingDinoDetector,
+    GroundingDinoPrompt,
+    decode_grounding_dino,
     StereoMatcher,
     TrackedMask,
     decode_disparity,
@@ -341,6 +344,10 @@ __all__ = [
     "DetrDetector",
     "DetrSegmenter",
     "decode_detr_seg",
+    "GroundingDinoPrompt",
+    "GroundingDinoDetector",
+    "decode_grounding_dino",
+    "detect_grounding_dino",
     "StereoMatcher",
     "TrackedMask",
     "VideoObjectTracker",
@@ -912,6 +919,27 @@ class Engine:
         """
         return DetrSegmenter(self._e, **kwargs)
 
+    def grounding_dino_detector(self, prompt: "GroundingDinoPrompt | str | None" = None,
+                                **kwargs) -> GroundingDinoDetector:
+        """A GroundingDinoDetector driving this Engine (GroundingDINO: phrase
+        detection with a prompt baked at export; the text tower stayed on the
+        host). The image is stretched onto the model input.
+
+        ``prompt`` defaults to the sidecar beside the model
+        (``<model>.prompt.txt``, one ``<begin> <end> <label>`` per phrase) and
+        may be a :class:`GroundingDinoPrompt` or a path. Keyword arguments:
+        ``box_thresh`` (0.35), ``text_thresh`` (0.25), ``max_dets``,
+        ``apply_sigmoid``, ``model_input`` (``"rgb888"``), ``backend``.
+        Detections carry the phrase index as ``class_id``; name it with
+        ``detector.prompt.label(d.class_id)``.
+        """
+        if prompt is None:
+            stem = os.path.splitext(self.path)[0] if self.path.endswith((".rknn", ".rnpu")) else self.path
+            prompt = stem + ".prompt.txt"
+        if isinstance(prompt, str):
+            prompt = GroundingDinoPrompt.from_file(prompt)
+        return GroundingDinoDetector(self._e, prompt, **kwargs)
+
     def stereo_matcher(self, **kwargs) -> StereoMatcher:
         """A StereoMatcher driving this Engine (Lite Any Stereo: a rectified
         pair in, the left image's disparity out). Use with
@@ -1245,6 +1273,14 @@ def detect_obb(detector: ObbDetector, img, fmt: str = "bgr888"):
 def detect_detr(detector: DetrDetector, img, fmt: str = "bgr888"):
     """Detect objects in a numpy image with a DETR-family model. Detections
     in source pixels, best first."""
+    flat, w, h = _as_buffer(img, fmt)
+    return detector.process(flat, w, h, fmt)
+
+
+def detect_grounding_dino(detector: GroundingDinoDetector, img, fmt: str = "bgr888"):
+    """Detect the phrases of a GroundingDINO build's baked prompt in a numpy
+    image. Detections in source pixels, best first; ``class_id`` indexes
+    ``detector.prompt``."""
     flat, w, h = _as_buffer(img, fmt)
     return detector.process(flat, w, h, fmt)
 

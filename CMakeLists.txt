@@ -235,6 +235,7 @@ add_library(rcdl SHARED
   src/tasks/audio_tag.cc
   src/tasks/box_score.cc
   src/tasks/detr.cc
+  src/tasks/grounding_dino.cc
   src/tasks/rtmo.cc
   src/tasks/kokoro.cc
   src/tasks/kokoro_frontend.cc

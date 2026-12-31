@@ -64,6 +64,7 @@
 #include "rcdl/tasks/instance_seg.h"
 #include "rcdl/tasks/box_score.h"
 #include "rcdl/tasks/detr.h"
+#include "rcdl/tasks/grounding_dino.h"
 #include "rcdl/tasks/obb.h"
 #include "rcdl/tasks/rtmo.h"
 #include "rcdl/tasks/stereo.h"
@@ -3801,6 +3802,120 @@ NB_MODULE(rcdl_py, m) {
       "boxes"_a, "logits"_a, "masks"_a, "img_w"_a, "img_h"_a, "conf_thresh"_a = 0.5f, "max_dets"_a = 300,
       "apply_sigmoid"_a = true, "coco_category_ids"_a = true,
       "decode_detr with mask logits over the model input: resized bilinearly, kept where positive, within each box");
+
+  // --- GroundingDINO: text-conditioned detection (prompt baked at export) --------
+  nb::class_<rcdl::GroundingDinoPrompt>(m, "GroundingDinoPrompt")
+      .def_static("from_file", &rcdl::GroundingDinoPrompt::fromFile, "path"_a,
+                  "Load a prompt sidecar: '<begin> <end> <label>' per line (blank lines and # comments ignored)")
+      .def_static(
+          "from_list",
+          [](const std::vector<std::string>& labels, const std::vector<std::pair<int, int>>& spans) {
+            if (labels.size() != spans.size())
+              throw std::invalid_argument("GroundingDinoPrompt.from_list: labels and spans differ in length");
+            std::vector<rcdl::PhraseSpan> s;
+            s.reserve(spans.size());
+            for (const auto& p : spans) s.push_back(rcdl::PhraseSpan{p.first, p.second});
+            return rcdl::GroundingDinoPrompt::fromList(labels, std::move(s));
+          },
+          "labels"_a, "spans"_a, "Build from phrase labels and their token spans [begin, end)")
+      .def_prop_ro("labels", [](const rcdl::GroundingDinoPrompt& p) { return p.labels; })
+      .def_prop_ro(
+          "spans",
+          [](const rcdl::GroundingDinoPrompt& p) {
+            std::vector<std::pair<int, int>> v;
+            v.reserve(p.spans.size());
+            for (const rcdl::PhraseSpan& s : p.spans) v.emplace_back(s.begin, s.end);
+            return v;
+          })
+      .def("label", &rcdl::GroundingDinoPrompt::label, "class_id"_a, "Label of a phrase id, or '?' out of range")
+      .def("__len__", &rcdl::GroundingDinoPrompt::size)
+      .def("__getitem__",
+           [](const rcdl::GroundingDinoPrompt& p, int i) {
+             const int n = static_cast<int>(p.size());
+             if (i < 0) i += n;
+             if (i < 0 || i >= n) throw nb::index_error();
+             return p.labels[static_cast<std::size_t>(i)];
+           })
+      .def("__repr__", [](const rcdl::GroundingDinoPrompt& p) {
+        return "<GroundingDinoPrompt " + std::to_string(p.size()) + " phrases>";
+      });
+
+  m.def(
+      "decode_grounding_dino",
+      [](const Contig& boxes, const Contig& logits, const rcdl::GroundingDinoPrompt& prompt, float img_w,
+         float img_h, float box_thresh, float text_thresh, int max_dets, bool apply_sigmoid) {
+        if (boxes.ndim() < 2 || boxes.shape(boxes.ndim() - 1) != 4 || logits.ndim() < 2)
+          throw std::invalid_argument(
+              "decode_grounding_dino: expected boxes [..., Q, 4] and logits [..., Q, L]");
+        const int q = static_cast<int>(boxes.shape(boxes.ndim() - 2));
+        const int t = static_cast<int>(logits.shape(logits.ndim() - 1));
+        if (static_cast<int>(logits.shape(logits.ndim() - 2)) != q)
+          throw std::invalid_argument("decode_grounding_dino: boxes and logits answer different numbers of queries");
+        rcdl::GroundingDinoConfig cfg;
+        cfg.box_thresh = box_thresh;
+        cfg.text_thresh = text_thresh;
+        cfg.max_dets = max_dets;
+        cfg.apply_sigmoid = apply_sigmoid;
+        return rcdl::decodeGroundingDino(floatData(boxes, "decode_grounding_dino"),
+                                         floatData(logits, "decode_grounding_dino"), q, t, prompt, cfg, img_w, img_h);
+      },
+      "boxes"_a, "logits"_a, "prompt"_a, "img_w"_a, "img_h"_a, "box_thresh"_a = 0.35f, "text_thresh"_a = 0.25f,
+      "max_dets"_a = 300, "apply_sigmoid"_a = true,
+      "Decode GroundingDINO queries: each phrase scores as the largest token probability in its span");
+
+  using PyGroundingDinoDetector = StretchTask<rcdl::GroundingDinoDetector>;
+  nb::class_<PyGroundingDinoDetector>(m, "GroundingDinoDetector")
+      .def(
+          "__init__",
+          [](PyGroundingDinoDetector* self, nb::handle engine_arg, const rcdl::GroundingDinoPrompt& prompt,
+             float box_thresh, float text_thresh, int max_dets, bool apply_sigmoid, const std::string& model_input,
+             const std::string& backend) {
+            rcdl::Engine& engine = engineFrom(engine_arg);
+            rcdl::GroundingDinoConfig cfg;
+            cfg.box_thresh = box_thresh;
+            cfg.text_thresh = text_thresh;
+            cfg.max_dets = max_dets;
+            cfg.apply_sigmoid = apply_sigmoid;
+            new (self) PyGroundingDinoDetector(engine, model_input, backend, prompt, cfg);
+          },
+          "engine"_a, "prompt"_a, "box_thresh"_a = 0.35f, "text_thresh"_a = 0.25f, "max_dets"_a = 300,
+          "apply_sigmoid"_a = true, "model_input"_a = "rgb888", "backend"_a = "auto", nb::keep_alive<1, 2>())
+      .def(
+          "process",
+          [](PyGroundingDinoDetector& p, const Contig& img, int w, int h, const std::string& fmt, int wstride,
+             int hstride, const StudioRange& studio_range, const std::string& matrix) {
+            const rcdl::ImageView v =
+                viewFromArray(img, w, h, fmt, wstride, hstride, yuvFromArgs(studio_range, matrix));
+            nb::gil_scoped_release nogil;  // stretch + NPU infer + decode
+            p.run(v);
+            return p.task.postprocess(p.last_w, p.last_h);
+          },
+          "image"_a, "w"_a, "h"_a, "fmt"_a = "bgr888", "wstride"_a = 0, "hstride"_a = 0,
+          "studio_range"_a = nb::none(), "matrix"_a = "auto",
+          "Stretch onto the input, infer and decode one frame; boxes in source pixels")
+      .def(
+          "process_frame",
+          [](PyGroundingDinoDetector& p, const rcdl::VideoFrame& f) {
+            nb::gil_scoped_release nogil;  // RGA reads the decoder's dma-buf directly
+            p.run(f.view());
+            return p.task.postprocess(p.last_w, p.last_h);
+          },
+          "frame"_a, "Detect on a decoded VideoFrame without copying it out of the VPU's buffer")
+      .def(
+          "postprocess",
+          [](const PyGroundingDinoDetector& p, int src_w, int src_h) {
+            nb::gil_scoped_release nogil;
+            return p.task.postprocess(src_w, src_h);
+          },
+          "src_w"_a, "src_h"_a, "Decode the bound outputs as they stand, for a src_w x src_h source")
+      .def_prop_ro("backend",
+                   [](const PyGroundingDinoDetector& p) {
+                     return std::string(rcdl::backendName(p.last_backend));
+                   })
+      .def_prop_ro("num_queries", [](const PyGroundingDinoDetector& p) { return p.task.numQueries(); })
+      .def_prop_ro("num_tokens", [](const PyGroundingDinoDetector& p) { return p.task.numTokens(); })
+      .def_prop_ro("prompt",
+                   [](const PyGroundingDinoDetector& p) { return p.task.prompt(); }, nb::rv_policy::copy);
 
   nb::class_<rcdl::TrackedMask>(m, "TrackedMask")
       .def_ro("width", &rcdl::TrackedMask::width)

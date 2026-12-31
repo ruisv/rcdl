@@ -1,0 +1,239 @@
+# GroundingDINO（开放词汇检测，词表在导出时固化）
+
+GroundingDINO 固定输出 900 个查询，每个查询给出一个框和**文本提示词各 token**
+一个 logit——不是按类别给分。提示词中某个短语的得分，是它 token 区间内最大的
+token 概率，所以模型检出的就是提示词所说的东西：`person`、`bus`、
+`traffic light`、`red helmet`……
+
+RCDL 运行 tiny 版本（`IDEA-Research/grounding-dino-tiny`，Apache-2.0，HuggingFace
+的 `GroundingDinoForObjectDetection`：Swin-T 主干、900 个查询、256 个文本
+token、800×800 输入），走自己的 NPU 运行时。任务类是 `GroundingDinoDetector`
+（Python 中为 `engine.grounding_dino_detector()`），见
+[`docs/API.md`](../../docs/API.md) 和 [`docs/CPP_API.md`](../../docs/CPP_API.md)。
+
+## 提示词在导出时固化
+
+GroundingDINO 的文本塔是 BERT。板端 NPU 运行时接收的是图像字节而不是 token id，
+而且 BERT 本来也不适合它。所以文本塔**只在转换主机上跑一次**，导出的模型只含
+图像一侧——主干、特征增强器、解码器和两个头——并把提示词的文本特征、token
+掩码、position ids 和文本自注意力掩码固化为常量：
+
+```
+inputs   pixel_values   [1, 3, 800, 800]  float32  RGB，ImageNet mean / std
+outputs  logits         [1, 900, 256]     float32  sigmoid 之前的 token 相似度
+         pred_boxes     [1, 900, 4]       float32  相对输入的 cx, cy, w, h（0..1）
+```
+
+换提示词就是换一次导出（一个新的 `.rnpu`），与 YOLOE 的词表属于转换期参数
+是一个道理。
+
+每个短语的 token 区间——它的词片在 256 个 token 序列里的位置——取决于 BERT
+分词器，无法从模型文件里恢复，因此导出器把它作为 `<stem>.prompt.txt` 写在模型
+旁边：
+
+```
+# GroundingDINO prompt: <begin> <end> <label> (token span, end exclusive)
+1 2 person
+3 4 bus
+```
+
+对 `person bus`，caption 是 `person. bus.`，分词为
+`[CLS] person . bus . [SEP]`：`person` 是 token 1，`bus` 是 token 3。RCDL 读取
+这个边车文件（`GroundingDinoPrompt::fromFile`），检查每个 span 都在模型的
+token 数以内，并在每个短语自己的 span 上取分——即收尾分隔符之前的连续词片，
+与 GroundingDINO 自带的 `get_phrases_from_posmap` 一致。
+
+## 导出 ONNX
+
+在装有 `torch`、`transformers`（≥ 4.45，需有 `GroundingDinoForObjectDetection`）、
+`onnx`、`onnxruntime`（CPU 版要带 `GridSample`，如 1.32）和 `numpy` 的主机上：
+
+```bash
+python model_zoo/grounding_dino/export_onnx.py \
+    --model IDEA-Research/grounding-dino-tiny \
+    --labels person bus \
+    --out grounding_dino_tiny_person_bus.onnx \
+    --verify-image data/images/bus.jpg \
+    --verify-tensors grounding_dino_tiny_person_bus_bus_ref.npz
+```
+
+脚本会打印 caption、每个短语的 token 区间，检查“只含图像侧的包装模型”与
+HuggingFace 原始模型的结果一致（按保留的检测框比较，框差 / 分数差均有容差；
+见下文关于两阶段 topk 的说明），带 `--verify-image` 时再比较一张真实图像上的
+检测结果。带 `--verify-tensors` 时保存浮点模型的输入和原始输出，供板端对照
+（`data/grounding_dino/` 里存的是 `bus.jpg` + `person bus` 这份：默认阈值下
+4 个 person、1 个 bus）。
+
+导出脚本会拒绝两类提示词错误：总 token 数超过模型的 `max_text_len`（截断会悄悄
+丢掉短语），以及标签本身包含 `.` 或 `?`（它们是 GroundingDINO 的短语分隔符）。
+
+导出中有两点需要知道，脚本都已处理：
+
+- **可变形注意力的采样网格。** HuggingFace 用 float64 构造网格。ONNX Runtime
+  的 CPU `GridSample` 和 NPU 都只接受 float32，且 opset 17 把模式名写作
+  `bilinear` 而 PyTorch 2.9 写的是 `linear`。导出时把网格转成与数值同 dtype，
+  并统一模式名；不做这两步，图能编译成功，但会在第一个可变形注意力层出错。
+- **填充 token。** 原始对比头的填充位置是 `-inf`。解码器从不读这些位置（短语
+  span 在填充前就结束），但编译到 fp16 的图里出现 `-inf` 常量容易溢出，所以
+  导出用有限下界（`-1e4`）。两阶段 proposal 的 topk 不变：它只在有效 token
+  上取最大值。
+
+脚本还会把全 1 常量掩码的 resize（`F.interpolate`）直接写成常量而不是 `Resize`
+节点。若保留为节点，`scripts/rnpu` 会用 ONNX 的参考实现去折叠它，那个 Python
+循环在 800×800 掩码上要跑好几分钟。
+
+### 为提速改写了两处注意力前向
+
+导出包装模型在 `with fast_attention_paths():` 中把 HuggingFace 的两个注意力
+前向替换为数学等价的写法，减少逐元素搬运（只影响导出的图，原始模型校验仍走
+原始实现）：
+
+- **可变形注意力按层累加。** 原始实现把 4 层的采样值 `stack` 成一个
+  `[heads, head_dim, queries, levels*points]` 的大张量（800×800 下每层数百 MB）
+  再乘权重求和；改写后逐层乘权重累加，省去一次整块复制。
+- **融合注意力去掉冗余的预平移和恒为空的掩码。** 原始实现在每个 softmax 前
+  先减全局最大值并裁剪到 ±50000（那是给 fp16 CUDA kernel 的数值保护；softmax
+  本身平移不变且自带行最大值归约），并在图像键方向做一次全 False 的
+  `masked_fill`。改写只保留文本键掩码（常量，填充位置用 `-1e4`）。
+
+导出图节点数从 5,817 变为 6,238（`Concat` 204→138，`ReduceMax` 13→1），板上
+单帧耗时从 6.8 s 降到 5.8 s，检测结果与浮点模型一致。
+
+在此基础上，可变形注意力又把“采样点”轴放到“查询”轴前面（`fast_ms_deform_attn`），
+使 `GridSample` 的输出按点连续、沿内层保留轴归约，而不必逐标量归约尾部轴；
+这一版导出（下文称 v7）与浮点模型的 5 个检测框差 8.559e-05、分数差 7.048e-05。
+
+## 编译到开放 NPU 后端
+
+```bash
+PYTHONPATH=scripts python3 -m rnpu grounding_dino_tiny_person_bus.onnx \
+    grounding_dino_tiny_person_bus_fp16.rnpu \
+    --shape 1,3,800,800 --mean 123.675,116.28,103.53 --std 58.395,57.12,57.375 \
+    --precision fp16 --sample data/images/bus.jpg \
+    --ref ref_bus.npz
+```
+
+mean / std 是 0–255 单位下的 ImageNet 数值：输入是 RGB u8 NHWC，归一化在模型
+内部完成。（不传 `--bgr`：`bus.jpg` 与归一化后的像素都是 RGB，与 RCDL 的
+`model_input="rgb888"` 对应。）
+
+编译出的模型是 fp16：v7 图编译后 5,362 个节点，其中 2,503 个 NPU 算子
+（293 段）、2,728 个 CPU 节点，含 48 个 `GridSample`（可变形注意力）和
+DETR 家族模型常见的 reshape / transpose 流量；101.1 MB NPU 张量、269.5 MB
+CPU 张量。
+`--sample` 把样例喂给 onnxruntime 里的浮点模型，`--ref` 保存其输出，供板端
+`rnpu.check` 对照（见 [`docs/NPU_COMPILER.md`](../../docs/NPU_COMPILER.md)）。
+在主机 CPU 上编译约两分钟，大部分时间花在那一次测量激活范围的 onnxruntime
+运行上。
+
+### 编译与运行时的提速
+
+RK3588 上把单帧耗时从 6.8 s 降到约 4.45 s，除导出层的两处注意力改写外还做了三处：
+
+| 改动 | 作用 | 实测 |
+|---|---|---|
+| `scripts/rnpu/ir.py` 的 `unroll_batch` 只展开模型输入自带的 batch | 图中间由 `Reshape` 拉出的 4/8 个注意力头不是调用方给的批，展开它会把每层 13294×256 的分数逐头整块复制（`Split` 178→6、`Concat` 139→62、CPU 张量 412→269.5 MB） | `.rnpu` 6,238→5,314 节点，5.8→5.34 s |
+| 导出层 `fast_ms_deform_attn` 点轴在前 | `GridSample` 输出按点连续，点上的归约落在保留的内层轴（CPU 尾轴逐标量归约 447→139 ms） | 5.34→约 5.0 s，`.rnpu` 5,362 节点 |
+| `src/npu/cpu_ops.cc` 的 `buildGridSample` 把偏移和四个双线性权重提到通道循环外 | 48 个 `GridSample` 的内部循环去掉每通道的边界判断与重复计算 | `GridSample` 930→426 ms，端到端约 4.45 s |
+
+`unroll_batch` 的守卫有主机测试（`tests/test_rnpu_graph_forms.py`），`GridSample`
+的新内核与参考公式有 72 组 CPU 算子测试（`tests/native/npu_grid_sample_test.cc` /
+`tests/test_npu_grid_sample.py`，覆盖 bilinear / nearest、三种 padding、
+`align_corners` 和 1 像素边界；最大差 2.38e-07，为乘加融合带来的舍入差别）。
+
+把 `.rnpu` 放到 `models/`，边车文件放在它旁边并保持**同一主文件名**：
+
+```
+models/grounding_dino_tiny_person_bus_fp16.rnpu
+models/grounding_dino_tiny_person_bus_fp16.prompt.txt
+```
+
+## 板端使用
+
+```python
+import cv2, rcdl
+
+det = rcdl.Engine("models/grounding_dino_tiny_person_bus_fp16.rnpu") \
+          .grounding_dino_detector()          # 提示词取模型旁的边车文件
+img = cv2.imread("bus.jpg")
+for d in rcdl.detect_grounding_dino(det, img):
+    print(det.prompt.label(d.class_id), d.score, d.x1, d.y1, d.x2, d.y2)
+```
+
+`grounding_dino_detector()` 默认读 `<模型主名>.prompt.txt` 边车；也可以传
+`GroundingDinoPrompt` 或路径覆盖。默认参数：`box_thresh=0.35`、
+`text_thresh=0.25`、`max_dets=300`、`model_input="rgb888"`。图像**直接拉伸**
+到 800×800（不做 letterbox，与训练一致），框坐标换算回源图像素。没有 NMS——
+这是 DETR 系列的头。
+
+`tests/test_grounding_dino_board_py.py` 是板端测试：`bus.jpg` 上的 5 个检测
+对照浮点模型（`data/grounding_dino/grounding_dino_tiny_person_bus_bus_ref.npz`），
+要求 IoU > 0.97、分数差 < 0.03，并在单核与三核上各验证一遍。
+
+### RK3588 实测
+
+RK3588（8 核，RKNPU 驱动，`--precision fp16`，单 NPU 核，RCDL 0.15.0 构建，
+2026-12-31，`bus.jpg` 810×1080）：
+
+| | |
+|---|---|
+| `.rnpu`（fp16，v7 + 新 `GridSample`） | 4.45 s/帧，预热后（优化轨迹：6.8 → 5.8 → 5.34 → 5.0 → 4.45 s） |
+| `bus.jpg` 上的检测 | 5 个（4 个 person、1 个 bus），与浮点模型相同的 5 个 |
+| 与浮点框的 IoU | 0.9928 – 0.9970 |
+| 分数差（对比浮点） | ≤ 0.0621 |
+| 框差（对比浮点） | ≤ 0.9 px |
+
+用 15 张图（5 张标准验证图 + 10 张极限图：纯白/纯黑/纯灰/过曝 2.2×/欠曝
+0.1×/噪声/棋盘/条纹/渐变/直方图均衡）对照 HuggingFace 浮点模型：
+`bus`、`zidane`、`bus_bright`、`bus_dark`、`bus_x2.2`、`bus_x0.1`、
+`checker`、`equalized` 全部检测级一致（配对 IoU ≥ 0.9872，10 张极限图
+最小 IoU ≥ 0.9952、最大分数差 ≤ 0.0451），纯色与噪声图均为 0 检测。`bird.jpg`
+多出一个 `person 0.398`（与浮点参考不符）：两阶段 proposal 的 topk 会把阈值
+边界附近的查询换掉，这个 fp16 边界多检在 v4–v7 各版构建中都存在。
+
+另一台 RK3588 板（内核 6.1 + DRM `rknpu` 驱动）部署同一份 v7 `.rnpu` 和
+新 CPU 内核复测：5 张标准图与 10 张极限图的检测结果和逐框数值与上表
+完全一致（连 `bird.jpg` 边界多检的框都逐位相同：`person 0.398`，框
+[238.6, 63.6, 396.3, 336.8]），15 张图 14 张检测级一致；单帧 5.8 – 6.0 s
+（NPU 段 1.25 s 与上表相同，CPU 段慢约 1.4 s），板端 GroundingDINO
+测试 4/4 通过。改写前的构建在同板上是 9 – 10 s/帧：提速同样成立。
+
+关于这处边界多检的两项对照实测：
+
+- **校准样例。** 过曝的 `bus_x2.2.png` 作 `--sample` 能把激活表不足 6× 倍率
+  的警告从 5/12 降到 4/12，但 `bus_x2.2` 上反而多出一个 `person 0.361`；
+  因此仍用 `bus.jpg`。
+- **阈值。** 把 `box_thresh` 从 0.35 提到 0.40 可以消掉 `bird.jpg` 的多检，
+  但会漏掉 `checker.png` 的 `person 0.388`（15 张图仍是 14 张一致），所以
+  默认阈值不变；需要压低误报的应用可自行按场景调阈值。
+
+CPU 一侧仍占大头：NPU 部分约 1.25 s，融合注意力与 48 个可变形注意力
+`GridSample` 节点及其周边的 scatter / gather / reshape / transpose 流量留在
+CPU 上（逐算子 profile 之和约 3.6 s：MatMul 831 ms、Transpose 522 ms、
+NPU↔CPU 传输 753 ms、Softmax 272 ms、`GridSample` 426 ms，其余是 Mul /
+ReduceSum / Add 等）。低分查询的原始
+logits 和框可能比保留下来的检测差得多：两阶段 proposal 的 topk 会把正好落在
+截断边界上的查询换掉，而它们远低于阈值。这是用来端到端验证任务的转换，不是
+实时构建。
+
+### 与 RKNN2 的对比
+
+同一块 RK3588 上用 rknn-toolkit2 的既有集成（cosmo-edge 的 8 输入切分 encoder
++ 自定义 CPU GridSample 算子 + 独立 CPU decoder）跑同一模型：encoder
+`rknn_run` 12.1–12.3 s（librknnrt 2.3.2 + 自定义算子，2026-12-31 复测），
+decoder 约 1.1 s，端到端约 13.2–13.5 s。rknn-toolkit2 2.5.0 的 GridSample
+(GPU) 支持只对 `--op-target` 专门转换的 GPU 模型生效：标准转换模型在 2.5.0
+运行时上仍报 "Unsupport CPU op: GridSample"（无法原生运行），且 GPU 路径实测
+（12.5–25.9 s）反而慢于 NPU + 自定义算子路径。对比细节见 cosmo-edge-css 的
+《RK3588-DINO-RCDL-vs-RKNN2框架对比-20261231》。RCDL 端到端约 4.45 s，约快
+3 倍，且不需要模型切分与自定义算子代码。
+
+## 测试
+
+- `tests/test_grounding_dino.py` —— C++ 纯解码器和提示词解析器，对照 numpy
+  参考实现（编译 `tests/native/grounding_dino_driver.cc`，任何有 C++17
+  编译器的环境都能跑）。
+- `tests/test_grounding_dino_py.py` —— 同一套断言走编译后的 Python 模块
+  （`decode_grounding_dino`、`GroundingDinoPrompt`）。
+- `tests/test_grounding_dino_board_py.py` —— 上面的板端测试，没有 `.rnpu`
+  时跳过（可用 `RCDL_GROUNDING_DINO_MODEL` 指定路径）。
