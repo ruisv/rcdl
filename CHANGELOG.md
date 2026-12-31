@@ -18,8 +18,9 @@ RCDL 的所有重要变更都记录在这里。格式遵循 [Keep a Changelog](h
   累加后合并）。WeVisOne-VL 在 8 GB RK3588 上 230-token prefill 实测：`io_ms` 398 ms 里 cache 维护
   仅占 9%，其余 91% 是 CPU 侧 NEON 计算（get→put 的量化往返在 w8 快路径早已单遍融合），最大段是
   FFN 的 SwiGLU——NPU int32 累加器 `[c/4][M][4]` 布局的 gather 访存主导。`vsiluq` / `vsigmoidq`
-  的 `vexpq` 换成 4 阶多项式 `vexpq16`（补上限 clamp；相对误差 4e-5，远小于 int8 量化步长 8e-3），
-  mlpGate 核时 −5%，E2E 输出不变。顺带修正 `docs/LLM.md` / `docs/LLM.zh.md` 中 prefill 根因的过时
+  的 exp 降阶（4 阶 `vexpq16`，相对误差 4e-5）实测否决：误差经约 50 层累积翻转坐标 token 的
+  argmax，130 项 COCO 基准 89 项响应漂移（point 最大 5.1%），已回退保持输出与基线一致。
+  顺带修正 `docs/LLM.md` / `docs/LLM.zh.md` 中 prefill 根因的过时
   表述（块卷积走 int8 权重 + int8 激活 + float32 累加，而非 fp16 计算）。
 - **WeVisOne-VL 与 RKNN2 同板速度对照**。在同一块 8 GB RK3588 板上以同一 WeVisOne-VL-2B W8A8 权重档对比
   RCDL 与官方 `cosmo-edge` 的 RKNN2 路线（`model.rkllm` + `vision.rknn`，448² 输入）：`detection` person

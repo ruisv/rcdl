@@ -209,7 +209,7 @@ inline float32x4_t vexpq(float32x4_t x) {
 /// e^x for results stored as float16: a degree-4 polynomial (relative error about 4e-5, well
 /// inside float16's 2.4e-4 rounding).
 inline float32x4_t vexpq16(float32x4_t x) {
-  x = vminq_f32(vmaxq_f32(x, vdupq_n_f32(-87.3f)), vdupq_n_f32(88.f));
+  x = vmaxq_f32(x, vdupq_n_f32(-87.3f));
   const float32x4_t n = vrndnq_f32(vmulq_f32(x, vdupq_n_f32(1.44269504088896341f)));
   float32x4_t r = vfmsq_f32(x, n, vdupq_n_f32(0.693359375f));
   r = vfmsq_f32(r, n, vdupq_n_f32(-2.12194440e-4f));
@@ -222,10 +222,11 @@ inline float32x4_t vexpq16(float32x4_t x) {
   return vmulq_f32(p, vreinterpretq_f32_s32(e));
 }
 
-/// silu(x) = x / (1 + e^-x) and sigmoid(x) = 1 / (1 + e^-x), four at a time. The degree-4
-/// exponential keeps the relative error at 4e-5: the results are requantized to int8 (1/127)
-/// or added to a float16 stream, both far coarser than that.
-inline float32x4_t vsiluq(float32x4_t x) { return vdivq_f32(x, vaddq_f32(vdupq_n_f32(1.f), vexpq16(vnegq_f32(x)))); }
+/// silu(x) = x / (1 + e^-x) and sigmoid(x) = 1 / (1 + e^-x), four at a time (vexpq's precision).
+/// The cheaper degree-4 exponential was tried and reverted: its 4e-5 relative error drifts the
+/// coordinate tokens (the LM head's argmax flips neighbours over ~50 layers), changing 89/130
+/// COCO benchmark responses.
+inline float32x4_t vsiluq(float32x4_t x) { return vdivq_f32(x, vaddq_f32(vdupq_n_f32(1.f), vexpq(vnegq_f32(x)))); }
 /// gelu(x) = x * 0.5 * (1 + erf(x / sqrt(2))) (the exact erf activation of Spark's MLP).
 inline float gelu_f(float x) { return 0.5f * x * (1.f + std::erff(x * 0.7071067811865475244f)); }
 inline float32x4_t vgeluq(float32x4_t x) {
@@ -301,7 +302,7 @@ template <bool Gelu>
     vst1q_f32(out + i, vmulq_f32(vmlpact<Gelu>(vld1q_f32(gu + i)), vld1q_f32(gu + I + i)));
 }
 inline float32x4_t vsigmoidq(float32x4_t x) {
-  return vdivq_f32(vdupq_n_f32(1.f), vaddq_f32(vdupq_n_f32(1.f), vexpq16(vnegq_f32(x))));
+  return vdivq_f32(vdupq_n_f32(1.f), vaddq_f32(vdupq_n_f32(1.f), vexpq(vnegq_f32(x))));
 }
 /// dst[i] = silu(src[i]) (n a multiple of 4).
 inline void siluN(const float* src, float* dst, int n) {

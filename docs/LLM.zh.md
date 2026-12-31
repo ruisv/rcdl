@@ -1556,8 +1556,9 @@ python -m rcdl.llm.wevisone attach-mask wevisone-vl-2b-w8 out/mask_coarse.rnpu
   91% 是 CPU 侧 NEON 计算（量化/反量化与融合的 norm/SiLU/旋转，get→put 在 w8 快路径早已单遍融合），
   cache 维护（新字段 `io_sync_ms`）只占 9%；最大段是 FFN 的 SwiGLU（NPU int32 累加器 `[c/4][M][4]`
   布局的 gather 访存主导），新增 `io_in_ms` / `io_out_ms` / `io_ffn_ms` / `io_down_ms` 与 FFN 子项
-  可复测；`vsiluq` / `vsigmoidq` 的 exp 换 4 阶 `vexpq16`（补上限 clamp，相对误差 4e-5 ≪ int8 量化
-  步长 8e-3），mlpGate 核时 −5%。对加载参数做了 14 组扫描（`prefill_chunk`
+  可复测；`vsiluq` / `vsigmoidq` 的 exp 降阶（4 阶 `vexpq16`，相对误差 4e-5）实测否决——误差经约
+  50 层累积翻转坐标 token 的 argmax，130 项 COCO 基准 89 项响应漂移（point 最大 5.1%），已回退
+  保持输出与基线一致。对加载参数做了 14 组扫描（`prefill_chunk`
   32/64/76/115/128/230/256 × `overlap` × `npu_attention` × `threads`）：**默认值已是最优**——
   `prefill_chunk=64` 加 `overlap` 得 0.79 s；更大的 chunk 只减少 NPU 时间、CPU 串行份额反增；
   `overlap` 关掉慢 7%，`npu_attention` 关掉更慢，加线程无效。要消掉这段 prefill 差距，方向是

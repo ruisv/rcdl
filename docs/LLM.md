@@ -1833,9 +1833,10 @@ python -m rcdl.llm.wevisone attach-mask wevisone-vl-2b-w8 out/mask_coarse.rnpu
   while cache maintenance (new field `io_sync_ms`) is only 9%; the largest segment is the FFN's
   SwiGLU (dominated by the gather access of the NPU int32 accumulator layout `[c/4][M][4]`).
   New fields `io_in_ms` / `io_out_ms` / `io_ffn_ms` / `io_down_ms` plus the FFN sub-timings make
-  this reproducible; the exponentials of `vsiluq` / `vsigmoidq` now use the degree-4 `vexpq16`
-  (upper clamp added, relative error 4e-5 ≪ the int8 quantization step 8e-3), cutting mlpGate by
-  5%. A 14-config sweep of the
+  this reproducible; a cheaper degree-4 exponential in `vsiluq` / `vsigmoidq` (`vexpq16`,
+  relative error 4e-5) was measured and rejected — accumulated over ~50 layers it flips the
+  argmax of coordinate tokens, drifting 89/130 COCO benchmark responses (up to 5.1% on a
+  point), so it was reverted to keep the output identical to the baseline. A 14-config sweep of the
   load options (`prefill_chunk` 32/64/76/115/128/230/256 × `overlap` × `npu_attention` × `threads`)
   found the defaults already optimal: `prefill_chunk=64` with `overlap` on gives 0.79 s, larger
   chunks only shrink the NPU time while growing the serial CPU share, `overlap` off costs 7%,
