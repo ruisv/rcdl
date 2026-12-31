@@ -938,12 +938,33 @@ lands cosine 1.0000 against the f32 ONNX reference on four test frames at
 102–129 ms each; the text tower lands 0.999–1.000 against its reference on
 ten queries; the end-to-end search — board image vectors against board text
 vectors — ranks `bus.jpg` under `一辆公交车` and `bird.jpg` under `一只鸟`.
-What is not on the board yet is the tokenizer: cn_clip's BERT tokeniser
-(21128-entry vocab) runs with the query-table generation on the host, and a
-query list ships as a `.npy` the `EmbeddingBank` eats directly. Running
-arbitrary queries on the board needs the tokeniser ported (jieba-based, no
-torch) and is the next step, alongside a W8 text build (~100 MB) if the fp16
-one is too fat for the deployment.
+
+The tokenizer no longer needs the host, and needs no torch anywhere:
+`scripts/chinese_clip_tokenizer.py` re-implements BERT's basic + WordPiece
+pipeline in pure python over the same vocab.txt — CJK chars spaced out,
+lowercase, NFD accent stripping, punctuation split, greedy longest match —
+byte-identical to transformers 4.57 on every query tested (Chinese, mixed
+English, fullwidth, punctuation, digits). On the board it feeds the
+word-embedding table (`emb_table.npy`, 61 MB fp32) into the fp16 tower
+directly: ten queries encoded on-board in ~420 ms total, vectors cosine
+0.9988–0.9993 against the host-built table, same top-1 on every image.
+The host query-table script has the same torch-free path (`--vocab-txt` +
+`--emb-table` + `--text-onnx`, onnxruntime for the tower), so a vocabulary
+refresh is possible on any machine.
+
+The W8 text build was tried and rejected (2026-01-01). The 12-layer tower
+compiles to 92 MB int8 (`--precision int8 --int8-linear`, 58-query
+calibration set from the same script, rknn-toolkit dataset format: one
+`.npy` per line), but the embedding direction drifts: cosine against the
+f32 reference is 0.63–0.70 (minmax), 0.65–0.71 with `--calib-method mse`,
+and `--bias-correct 8` changes nothing — the same collapse class as SigLIP's
+int8, 12 transformer layers of rounding accumulated into a unit-length
+vector. Core retrieval survived (bus→公交车, bird→鸟) but two of four images
+re-ordered their top-1, which a snapshot search cannot ship. The text tower
+stays fp16 at 176 MB; on an 8 GB board the fp16 pair plus word-embedding
+table (≈420 MB resident) fits, and the mixed `--fp16-ops` route exists but
+its leave-one-out search alone took over 30 minutes without finishing —
+not worth the compile for, at best, tens of MB saved.
 
 
 ### Three recognisers, and what they disagree about
