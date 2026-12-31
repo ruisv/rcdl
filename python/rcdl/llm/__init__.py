@@ -93,7 +93,7 @@ class Model:
                  pin_threads: bool = True, all_logits: bool = False, speculative: bool = True,
                  prefix_cache: int = 4, npu_core: int = -1, npu_attention: bool = True, overlap: bool = True,
                  front: str = "", front_layers: int = 0, address_space_split: int = 0, sequences: int = 1,
-                 load_head: bool = True):
+                 load_head: bool = True, vision_core: int = -1):
         self.path = path
         with open(os.path.join(path, "model.json"), encoding="utf-8") as f:
             self.manifest = json.load(f)
@@ -113,9 +113,12 @@ class Model:
         self._table = None  # token bytes for grammars (token_table)
         # generate_ids(logprobs=N): one (id, logprob, [(id, logprob), ...]) per token yielded
         self.last_logprobs: list = []
+        # generate_ids(capture_hidden=...): (token id, hidden [hidden]) for each captured token
+        self.last_hidden_captures: list = []
         self.last_cached = 0  # how many of the last prompt's tokens a saved context held
         self.prefix_cache = prefix_cache
         self.front = front
+        self._vision_core = vision_core
         self._saved: "collections.OrderedDict[tuple, object]" = collections.OrderedDict()  # ids -> LlmState
         self._system: set = set()  # the saved contexts that end with a system prompt
         # Images: in a prompt's ids an image is its rows' count of one negative id, made from its
@@ -127,6 +130,7 @@ class Model:
         self._images: "collections.OrderedDict[int, object]" = collections.OrderedDict()
         self._rows: "collections.OrderedDict[int, object]" = collections.OrderedDict()
         self._deepstack: "collections.OrderedDict[int, object]" = collections.OrderedDict()
+        self._premerge: "collections.OrderedDict[int, object]" = collections.OrderedDict()
 
     @property
     def vision(self):
@@ -135,7 +139,10 @@ class Model:
             with self._lock:
                 if self._vision is None and "vision" in self.manifest:
                     from .vision import open_vision
-                    vcore = None if self._npu_core < 0 else self._npu_core
+                    # vision_core is independent of npu_core; when it is left at -1 the
+                    # language model's npu_core also pins the encoder (upstream behaviour).
+                    vcore = (self._vision_core if self._vision_core >= 0
+                             else (self._npu_core if self._npu_core >= 0 else None))
                     self._vision = open_vision(self.path, self.manifest["vision"], core=vcore)
         return self._vision
 
@@ -306,7 +313,8 @@ class Model:
                      logit_bias: Optional[dict] = None, seed: Optional[int] = None,
                      stop_ids: Optional[Sequence[int]] = None, save_at: int = 0,
                      keep_at: int = 0, grammar: Optional[str] = None, grammar_after: Optional[int] = None,
-                     logprobs: int = -1, cancelled: Optional[Callable[[], bool]] = None) -> Iterator[int]:
+                     logprobs: int = -1, cancelled: Optional[Callable[[], bool]] = None,
+                     capture_hidden: Optional[Sequence[int]] = None) -> Iterator[int]:
         """Yields generated token ids (a stop id ends it and is not yielded).
 
         cancelled: a quick check such as threading.Event.is_set, on the model thread. True
@@ -330,7 +338,11 @@ class Model:
         tokens up to it unconstrained. logprobs >= 0: last_logprobs gets, for each token yielded,
         its log probability under the model's own distribution (before temperature, penalties,
         bias and grammar) and the `logprobs` most likely alternatives; decoding then goes one
-        token a step (no speculative steps), since each step's logits are read."""
+        token a step (no speculative steps), since each step's logits are read. capture_hidden:
+        token ids whose hidden state at the token's own position is kept -- the last decoder
+        layer's output before the final norm ([hidden] float32), which is what a mask decoder
+        reads: after the generation, last_hidden_captures holds (token, hidden) in emission
+        order, one per emitted captured token (decoding then goes one token a step too)."""
         g = self._prepare(prompt_ids, max_new_tokens=max_new_tokens, temperature=temperature, top_k=top_k,
                           top_p=top_p, min_p=min_p, repetition_penalty=repetition_penalty,
                           presence_penalty=presence_penalty, frequency_penalty=frequency_penalty,
@@ -338,9 +350,11 @@ class Model:
                           save_at=save_at, keep_at=keep_at, grammar=grammar, grammar_after=grammar_after,
                           logprobs=logprobs)
         self.last_logprobs = []
+        self.last_hidden_captures = []
+        capture = set(capture_hidden) if capture_hidden else None
         try:
             yield from self._generate(g.ids, g.sampler, g.stops, g.max_new_tokens, g.save_at, g.keep_at, g.later,
-                                      g.logprobs, g.images, cancelled)
+                                      g.logprobs, g.images, cancelled, capture)
         except RuntimeError as e:
             if self.front and "front board" in str(e):
                 # The other board went away: what this one holds no longer matches anything
@@ -382,12 +396,12 @@ class Model:
         return images
 
     def _generate(self, ids, sampler, stops, max_new_tokens, save_at, keep_at, later=None,
-                  logprobs=-1, images=None, cancelled=None) -> Iterator[int]:
+                  logprobs=-1, images=None, cancelled=None, capture=None) -> Iterator[int]:
         nxt, kept = self._prefill(ids, sampler, save_at, keep_at, images, cancelled)
         if nxt is None:
             return
         try:
-            yield from self._decode(nxt, sampler, stops, max_new_tokens, later, logprobs, cancelled)
+            yield from self._decode(nxt, sampler, stops, max_new_tokens, later, logprobs, cancelled, capture)
         finally:
             if not kept:
                 self.save_context()
@@ -422,7 +436,8 @@ class Model:
                 continue
             if cut == 0 and tuple(self._ctx) in self._saved:
                 kept = kept or not system  # (resumed from that very save)
-            elif 0 < cut < len(todo) and todo[cut - 1] >= 0 and todo[cut] >= 0:
+            elif 0 < cut < len(todo) and (todo[cut - 1] >= 0 or todo[cut] >= 0):
+                # (a cut between text tokens, or right after an image's rows -- not inside one)
                 if feed(todo[:cut]) is None:
                     return None, False
                 self.save_context(system=system)
@@ -449,20 +464,27 @@ class Model:
         key = ids[i]
         rows = self._rows.get(key)
         ds_cache = getattr(self, "_deepstack", None)
+        pre_cache = getattr(self, "_premerge", None)
         has_ds = getattr(v, "deepstack", 0) > 0
+        has_pre = getattr(v, "premerge", 0) > 0
         ds = ds_cache.get(key) if (has_ds and ds_cache is not None) else None
-        if rows is None or (has_ds and ds is None):
-            if has_ds:
-                rows, ds = v.embed_with_deepstack(rgb)
+        pre = pre_cache.get(key) if (has_pre and pre_cache is not None) else None
+        if rows is None or (has_ds and ds is None) or (has_pre and pre is None):
+            if has_ds or has_pre:
+                rows, ds, pre = v.embed_all(rgb)
             else:
-                rows, ds = v.embed(rgb), None
+                rows, ds, pre = v.embed(rgb), None, None
             self._rows[key] = rows
             if has_ds and ds_cache is not None:
                 ds_cache[key] = ds
+            if has_pre and pre_cache is not None:
+                pre_cache[key] = pre
             while len(self._rows) > 8:
                 old = self._rows.popitem(last=False)[0]
                 if ds_cache is not None:
                     ds_cache.pop(old, None)
+                if pre_cache is not None:
+                    pre_cache.pop(old, None)
         return rows, ds, rgb.shape, j
 
     def _image_rows(self, ids: list, i: int, images: Optional[dict]) -> tuple:
@@ -528,8 +550,9 @@ class Model:
         return self._m.sample(sampler) if sampler is not None else True
 
     def _decode(self, nxt: int, sampler, stops: set, max_new_tokens: int, later=None,
-                logprobs: int = -1, cancelled=None) -> Iterator[int]:
-        spec = self._m.speculative and logprobs < 0  # (logprobs read every step's logits)
+                logprobs: int = -1, cancelled=None, capture: Optional[set] = None) -> Iterator[int]:
+        # (logprobs and capture read every step's logits/hidden, so they disable speculative steps)
+        spec = self._m.speculative and logprobs < 0 and not capture
         emitted = 0
         while emitted < max_new_tokens:
             if cancelled is not None and cancelled():
@@ -568,6 +591,17 @@ class Model:
                         nxt = self._m.sample(sampler)
                         continue
                 nxt = toks[-1]
+            elif capture and cur in capture:
+                # (before the final norm: the last decoder layer's residual stream, which is
+                # what the mask decoder reads; last_hidden() is the final norm's output)
+                self._m.capture_layers(True)
+                try:
+                    nxt = self._m.feed_sample([cur], sampler)
+                    layers = self._m.layer_outputs()
+                finally:
+                    self._m.capture_layers(False)
+                self.last_hidden_captures.append((cur, np.array(layers[-1, 0], dtype=np.float32)))
+                self._ctx.append(cur)
             else:
                 nxt = self._m.feed_sample([cur], sampler)
                 self._ctx.append(cur)
@@ -784,5 +818,6 @@ def load(path: str, **kw) -> Model:
     model's first layers run on another board, which serves them with `python -m rcdl.llm.front`,
     and this one runs the rest: the same results, a long prompt about twice as fast), load_head (True:
     set False for encode() / token_logits() callers such as Decider to skip packing the NPU vocabulary
-    head, saving ~262 MB of NPU memory on d1-2b-w8)."""
+    head, saving ~262 MB of NPU memory on d1-2b-w8), vision_core (-1: the vision encoder uses all the
+    NPU cores; 0, 1 or 2: that one only, so the language model on another core can overlap with it)."""
     return Model(path, **kw)

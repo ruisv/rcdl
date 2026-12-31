@@ -225,6 +225,9 @@ inline float32x4_t vexpq16(float32x4_t x) {
 }
 
 /// silu(x) = x / (1 + e^-x) and sigmoid(x) = 1 / (1 + e^-x), four at a time (vexpq's precision).
+/// The cheaper degree-4 exponential was tried and reverted: its 4e-5 relative error drifts the
+/// coordinate tokens (the LM head's argmax flips neighbours over ~50 layers), changing 89/130
+/// COCO benchmark responses.
 inline float32x4_t vsiluq(float32x4_t x) { return vdivq_f32(x, vaddq_f32(vdupq_n_f32(1.f), vexpq(vnegq_f32(x)))); }
 /// gelu(x) = x * 0.5 * (1 + erf(x / sqrt(2))) (the exact erf activation of Spark's MLP).
 inline float gelu_f(float x) { return 0.5f * x * (1.f + std::erff(x * 0.7071067811865475244f)); }
@@ -1327,6 +1330,8 @@ struct Model::Impl {
   int cap_tokens = 0;
 
   Timing tm;
+  // per-worker accumulators for the io_ffn sub-timings (merged on the calling thread afterwards)
+  double fdiag[16][3] = {};  // [worker][gate, rot, q]
 
   void runProg(Program& p) {
     const auto a = Clock::now();
@@ -1337,9 +1342,16 @@ struct Model::Impl {
     } else {
       p.run();
     }
-    tm.npu_ms += msSince(a);
+    const double wall = msSince(a);
+    const double hw = p.lastHwUs() / 1000.0;
+    tm.npu_ms += wall;
+    tm.npu_hw_ms += hw;
     ++tm.npu_submissions;
+    if (npu_trace)  // RCDL_NPU_TRACE=1: one line per submission (wall vs hardware)
+      fprintf(stderr, "PROG wall_us=%.0f hw_us=%.0f tasks=%d\n", wall * 1000.0,
+              hw * 1000.0, p.taskCount());
   }
+  const bool npu_trace = std::getenv("RCDL_NPU_TRACE") != nullptr;
   /// feedOverlap: this thread's hold of the CPU lock (null outside it), and whether to keep it
   /// across NPU runs (attention and the MTP layer share state between the two blocks).
   static inline thread_local std::unique_lock<std::mutex>* lane_cpu = nullptr;
@@ -3647,6 +3659,18 @@ struct Model::Impl {
   }
 
   // ---- NPU inputs and outputs of either precision ----------------------------
+  /// Cache maintenance on the shared NPU memory, timed separately (io_sync_ms):
+  /// the ioctls are proportional to the bytes, unlike the conversions around them.
+  void syncTo(Buffer& b, size_t bytes) {
+    const auto t0 = Clock::now();
+    b.syncToDevice(0, bytes);
+    tm.io_sync_ms += msSince(t0);
+  }
+  void syncFrom(Buffer& b, size_t bytes) {
+    const auto t0 = Clock::now();
+    b.syncFromDevice(0, bytes);
+    tm.io_sync_ms += msSince(t0);
+  }
   /// `rows` rows of K floats (ld apart) into an NPU input buffer: fp16, or
   /// int8 with a scale per row (kept in P.xs for the output).
   void put(Pass& P, Buffer& b, const float* src, int ld, int rows, int K) {
@@ -3666,11 +3690,11 @@ struct Model::Impl {
       else
         toNpu(src, ld, rows, P.M, K, b.as<half>(), t0, t1);
     });
-    b.syncToDevice(0, size_t(P.M) * K * ieb());
+    syncTo(b, size_t(P.M) * K * ieb());
   }
   /// The NPU's output of a linear layer (`ws`: its weight scales, w8) as floats.
   void getRaw(Pass& P, Buffer& b, int rows, int N, const float* ws, float* dst, int ld) {
-    b.syncFromDevice(0, size_t(P.M) * N * oeb());
+    syncFrom(b, size_t(P.M) * N * oeb());
     forRows(rows, [&](int t0, int t1, int) {
       if (w8)
         fromNpu32(b.as<const float>(), P.M, rows, N, P.xs.data(), ws, dst, ld, t0, t1);
@@ -3689,8 +3713,8 @@ struct Model::Impl {
     forRows(P.M, [&](int r0, int r1, int) {
       toNpu4(src, ld, rows, P.M, K, b4->as<uint8_t>(), also8 ? b8.as<int8_t>() : nullptr, P.xs.data(), r0, r1);
     });
-    b4->syncToDevice(0, size_t(K) * P.M);
-    if (also8) b8.syncToDevice(0, size_t(K) * P.M);
+    syncTo(*b4, size_t(K) * P.M);
+    if (also8) syncTo(b8, size_t(K) * P.M);
     tm.io_ms += msSince(t0);
   }
   /// Linear layer L's output as floats: an int4 layer's block sums of both
@@ -3701,7 +3725,7 @@ struct Model::Impl {
         const auto t0 = Clock::now();
         const size_t stride = size_t(P.M) * size_t(L.N);
         const int nb = L.nb;
-        b.syncFromDevice(0, size_t(nb) * stride * oeb());
+        syncFrom(b, size_t(nb) * stride * oeb());
         forRows(rows, [&](int t0, int t1, int) {
           fromNpu32Tile(b.as<const float>(), P.M, L.N, nb, P.xs.data(), L.ws, dst, ld, t0, t1);
         });
@@ -3714,7 +3738,7 @@ struct Model::Impl {
     const auto t0 = Clock::now();
     const size_t W = 2 * size_t(P.M), N = size_t(L.N);
     Buffer& o = *P.out16;
-    o.syncFromDevice(0, size_t(L.nb) * N * W * 2);
+    syncFrom(o, size_t(L.nb) * N * W * 2);
     const int16_t* base = o.as<const int16_t>();
     forRows(rows, [&](int r0, int r1, int) {
       for (int t = r0; t < r1; ++t) {
@@ -3881,8 +3905,10 @@ struct Model::Impl {
         toNpu8(xn.data(), H, rows, P.M, H, xdst, P.xs.data(), t0, q1);
       });
       zeroNpu8Tail(xdst, P.xs.data(), rows, P.M, H);
-      P.x->syncToDevice(0, size_t(P.M) * H * ieb());
-      tm.io_ms += msSince(a0);  // (includes fused in_norm on the same pass)
+      syncTo(*P.x, size_t(P.M) * H * ieb());
+      const double seg = msSince(a0);
+      tm.io_in_ms += seg;
+      tm.io_ms += seg;  // (includes fused in_norm on the same pass)
       runProg(*L.prog[k][0]);
       return;
     }
@@ -3913,8 +3939,8 @@ struct Model::Impl {
         toNpu8(mix.data(), MX, rows, P.M, MX, md, P.xs.data(), t0, q1);
       });
       zeroNpu8Tail(md, P.xs.data(), rows, P.M, MX);
-      P.mix->syncToDevice(0, size_t(P.M) * MX * ieb());
-      tm.io_ms += msSince(a0);  // (includes fused output rotation on the same pass)
+      syncTo(*P.mix, size_t(P.M) * MX * ieb());
+      { const double seg = msSince(a0); tm.io_out_ms += seg; tm.io_ms += seg; }  // (includes fused output rotation on the same pass)
     } else {
       if (rotated)
         forRows(rows, [&](int t0, int t1, int) {
@@ -3926,7 +3952,7 @@ struct Model::Impl {
     if (w8 && !L.out_proj.w4 && !L.gate_up.w4 && P.M >= 4 && rows >= 4) {
       const auto a0 = Clock::now();
       const int onb = std::max(1, L.out_proj.nb);
-      P.o->syncFromDevice(0, size_t(onb) * size_t(P.M) * size_t(H) * oeb());
+      syncFrom(*P.o, size_t(onb) * size_t(P.M) * size_t(H) * oeb());
       const float* osrc = P.o->as<const float>();
       int8_t* xdst = P.x->as<int8_t>();
       const int live_pad = std::min(P.M, (rows + 3) & ~3);
@@ -3953,8 +3979,8 @@ struct Model::Impl {
         }
       });
       zeroNpu8Tail(xdst, P.xs.data(), rows, P.M, H);
-      P.x->syncToDevice(0, size_t(P.M) * H * ieb());
-      tm.io_ms += msSince(a0);  // (includes fused residual/sandwich_norm + post_norm on the same pass)
+      syncTo(*P.x, size_t(P.M) * H * ieb());
+      { const double seg = msSince(a0); tm.io_out_ms += seg; tm.io_ms += seg; }  // (includes fused residual/sandwich_norm + post_norm on the same pass)
     } else {
       getOut(P, L.out_proj, *P.o, rows, tmp.data(), H, nullptr);
       forRows(rows, [&](int t0, int t1, int) {
@@ -3974,24 +4000,36 @@ struct Model::Impl {
       // down projection's input at once: the arithmetic of converting it first, without the round
       // trip through memory
       const auto c1 = Clock::now();
-      P.gu->syncFromDevice(0, size_t(P.M) * 2 * I * oeb());
+      syncFrom(*P.gu, size_t(P.M) * 2 * I * oeb());
       if (w8 && P.M >= 4 && rows >= 4) {
         const float* acc = P.gu->as<const float>();
         int8_t* mdst = P.mid->as<int8_t>();
         const int live_pad = std::min(P.M, (rows + 3) & ~3);
         forRows(rows, [&](int t0, int t1, int w) {
           // Pass 1: i+=16 outer, t inner so all cores stream P.gu sequentially and write full 64B lines to mid.
+          const auto g0 = Clock::now();
           (gelu ? mlpGateW8Rows<true> : mlpGateW8Rows<false>)(acc, size_t(P.M), P.xs.data(), L.gate_up.ws, I, t0, t1,
                                                               mid.data());
+          fdiag[w][0] += msSince(g0);
           // Pass 2: 4-row chunks keep mid[tb..tb+3] hot in L2 between rotateDown and 64B-aligned toNpu8.
           for (int tb = t0; tb < t1; tb += 4) {
             const int te = std::min(t1, tb + 4);
-            if (rotated)
+            if (rotated) {
+              const auto rr = Clock::now();
               for (int t = tb; t < te; ++t) rotateDown(&mid[size_t(t) * I], tmp_down.data() + size_t(w) * I);
+              fdiag[w][1] += msSince(rr);
+            }
+            const auto qq = Clock::now();
             const int q1 = (te == rows && rows < live_pad) ? live_pad : te;
             toNpu8(mid.data(), I, rows, P.M, I, mdst, P.xs.data(), tb, q1);
+            fdiag[w][2] += msSince(qq);
           }
         });
+        for (auto& row : fdiag) {
+          tm.io_ffn_gate_ms += std::exchange(row[0], 0.);
+          tm.io_ffn_rot_ms += std::exchange(row[1], 0.);
+          tm.io_ffn_q_ms += std::exchange(row[2], 0.);
+        }
         zeroNpu8Tail(mdst, P.xs.data(), rows, P.M, I);
       } else {
         forRows(P.M, [&](int t0, int t1, int w) {
@@ -4014,15 +4052,15 @@ struct Model::Impl {
           }
         });
       }
-      P.mid->syncToDevice(0, size_t(P.M) * I * ieb());
-      tm.io_ms += msSince(c1);
+      syncTo(*P.mid, size_t(P.M) * I * ieb());
+      { const double seg = msSince(c1); tm.io_ffn_ms += seg; tm.io_ms += seg; }
     } else if (L.gate_up.w4 && L.down.w4 && !gelu) {
       // w4 fused row path: unpack gate_up's int16 block sums, SwiGLU, rotateDown and pack down's
       // int4 input row by row in L1/L2 cache, avoiding DRAM round trips through gu and mid.
       const auto c1 = Clock::now();
       const size_t W = 2 * size_t(P.M), N = size_t(L.gate_up.N), ng = size_t(I) / 8;
       const int nb = L.gate_up.nb;
-      P.out16->syncFromDevice(0, size_t(nb) * N * W * 2);
+      syncFrom(*P.out16, size_t(nb) * N * W * 2);
       const int16_t* base = P.out16->as<const int16_t>();
       forRows(P.M, [&](int t0, int t1, int w) {
         for (int t = t0; t < t1; ++t) {
@@ -4054,7 +4092,7 @@ struct Model::Impl {
           toNpu4(mid.data(), I, rows, P.M, I, P.mid4->as<uint8_t>(), nullptr, P.xs.data(), t, t + 1);
         }
       });
-      P.mid4->syncToDevice(0, size_t(I) * P.M);
+      syncTo(*P.mid4, size_t(I) * P.M);
       tm.io_ms += msSince(c1);
     } else {
       getOut(P, L.gate_up, *P.gu, rows, gu.data(), 2 * I, nullptr);
@@ -4071,7 +4109,7 @@ struct Model::Impl {
     if (w8 && !L.down.w4 && P.M >= 4 && rows >= 4) {
       const auto a0 = Clock::now();
       const int dnb = std::max(1, L.down.nb);
-      P.d->syncFromDevice(0, size_t(dnb) * size_t(P.M) * size_t(H) * oeb());
+      syncFrom(*P.d, size_t(dnb) * size_t(P.M) * size_t(H) * oeb());
       const float* dsrc = P.d->as<const float>();
       forRows(rows, [&](int t0, int t1, int w) {
         if (L.sand_ffn) {
@@ -4089,7 +4127,7 @@ struct Model::Impl {
           fromNpu32Tile<true>(dsrc, P.M, H, dnb, P.xs.data(), L.down.ws, hr, H, t0, t1);
         }
       });
-      tm.io_ms += msSince(a0);  // (includes fused residual/sandwich_norm on the same pass)
+      { const double seg = msSince(a0); tm.io_down_ms += seg; tm.io_ms += seg; }  // (includes fused residual/sandwich_norm on the same pass)
     } else {
       getOut(P, L.down, *P.d, rows, tmp.data(), H, nullptr);
       forRows(rows, [&](int t0, int t1, int) {

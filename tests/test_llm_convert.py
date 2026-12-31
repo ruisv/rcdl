@@ -728,11 +728,11 @@ def test_a_decision_folder_s_two_files_must_agree_on_the_prompt_s_attention(tmp_
     assert cv.convert(str(src), str(dst), "w8")["decision"]["prompt_attention"] == "bidirectional"
 
 
-def _tiny_qwen3_vl(d, tied=True):
+def _tiny_qwen3_vl(d, tied=True, vocab=80, added=None):
     """A Qwen3-VL-shaped checkpoint: dense Qwen3 decoder (no output gate, q/k norms, interleaved
     mrope in text_config.rope_scaling) plus dummy vision tensors (ignored by convert.py)."""
     rng = np.random.default_rng(11)
-    H, I, V, L = 64, 96, 80, 2
+    H, I, V, L = 64, 96, vocab, 2
     cfg = {
         "architectures": ["Qwen3VLForConditionalGeneration"],
         "model_type": "qwen3_vl",
@@ -771,7 +771,7 @@ def _tiny_qwen3_vl(d, tied=True):
         t[a + "q_norm.weight"] = rng.random(16) + 0.5
         t[a + "k_norm.weight"] = rng.random(16) + 0.5
     cv.write_safetensors(str(d / "model.safetensors"), [(k, v.astype(np.float32)) for k, v in t.items()])
-    tok = {"added_tokens": [
+    tok = {"added_tokens": added if added is not None else [
         {"id": 75, "content": "<|endoftext|>"}, {"id": 76, "content": "<|vision_start|>"},
         {"id": 77, "content": "<|vision_end|>"}, {"id": 78, "content": "<|image_pad|>"},
         {"id": 79, "content": "<|im_end|>"},
@@ -800,6 +800,29 @@ def test_qwen3_vl_converts_as_qwen3_dense(tmp_path, precision, tied):
     assert c["attention"]["rotary_dim"] == 16
     assert ("head" in head) == (not tied)
     assert not [k for k in head if "visual" in k]
+
+
+def test_wevisone_qwen3_vl_checkpoint_keeps_shape_and_coordinate_tokens(tmp_path):
+    """WeVisOne-VL is a Qwen3-VL checkpoint with its own lm_head and the shape / coordinate
+    tokens (<ref>, <box>, <point>, <polygon>, <OBJ>, <0>..<1000>) added to the vocabulary."""
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    src.mkdir()
+    added = [{"id": 75, "content": "<|endoftext|>"}, {"id": 76, "content": "<|vision_start|>"},
+             {"id": 77, "content": "<|vision_end|>"}, {"id": 78, "content": "<|image_pad|>"},
+             {"id": 79, "content": "<|im_end|>"}]
+    added += [{"id": 80 + i, "content": t} for i, t in enumerate([
+        "<0>", "<1000>", "<ref>", "</ref>", "<box>", "</box>", "<point>", "</point>",
+        "<polygon>", "</polygon>", "<OBJ>"])]
+    _tiny_qwen3_vl(src, tied=False, vocab=128, added=added)
+    m = cv.convert(str(src), str(dst), "fp16")
+    assert m["arch"] == "qwen3_dense" and m["version"] == 3
+    assert m["config"]["tie_embeddings"] is False and m["config"]["vocab"] == 128
+    assert "head" in _header(dst / "weights.safetensors")
+    special = m["tokenizer"]["special"]
+    assert special["<0>"] == 80 and special["<1000>"] == 81 and special["<ref>"] == 82
+    assert special["<OBJ>"] == 90
+    assert m["tokenizer"]["stop_ids"] == [79, 75]
+    assert m["tokenizer"]["chat_dialect"] == "qwen3-instruct"
 
 
 @pytest.mark.parametrize("tied", [True, False])

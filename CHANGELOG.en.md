@@ -8,6 +8,57 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- **WeVisOne-VL W4 weights (decode −36%, experimental)**. `python -m rcdl.llm.w4_export` runs GPTQ calibration on
+  the host against the HF checkpoint (36 samples = 12 COCO-subset images × detection/point/ocr prompts + synthesized
+  `<ref>/<box>` replies, covering prefill and decode activations; about 22 s on a GPU), accumulates every body
+  linear's Hessian in the basis matching `convert.py`'s w8 rotation (readers W·diag(g)·Q, writers Q^T·W·R_online),
+  and quantizes to int4 (±7, one scale per output row) with block-128 error feedback and adaptive dampening;
+  `convert.py --precision w4 --w4-weights ...` packs it (2.04 GB). On the `.3` board (8 GB RK3588): decode 870→550 ms
+  per 10 tokens (−36%), about 0.64 s for a second task on the same image, and the 130-item total went 383→284 s
+  (1.35×). **Recomputing the same 130 items by task shows accuracy is not at parity**: `person` detection F1@0.5 0.830→0.798,
+  `car`+`bus` F1 0.727→0.609, `count_point` exact 18/30→15/30, `point` instance recall 0.781→0.762, `count_box`
+  18/30→19/30; only 6 of 130 replies are byte-identical to w8, 87.4% of comparable coordinate tokens are within 1%
+  and the worst is 43.6%. W4 was accepted only on those 5 tasks; OCR/segmentation/matting/masks were not checked,
+  and only the power-of-two-hidden 2B is covered. **w4 is experimental; w8 stays the default.**
+- **WeVisOne-VL support.** `rcdl.llm.wevisone` builds the task prompts and parses the replies of Tencent WeChat Vision's WeVisOne-VL, a Qwen3-VL checkpoint with its own `lm_head` and a vocabulary extended by the `<0>`..`<1000>` coordinate tokens and the `<ref>` / `<box>` / `<point>` / `<polygon>` / `<OBJ>` shape tokens. `build_prompt` covers detection, referring, point, count_box, count_point, segmentation, matting, ocr, ocr_grounding, visual_prompt and freeform; `parse_result` / `parse_objects` / `parse_obj_boxes` turn `<ref>label</ref><box|point|polygon>` replies into normalized and pixel coordinates, drop out-of-range or inverted shapes, record an empty or `None` reply as a rejection and never raise on malformed text; `run` and `python -m rcdl.llm.wevisone` run one image and print JSON. Conversion and the vision encoder follow the existing Qwen3-VL path (`convert.py` writes format 3, `rcdl.llm.vision export/attach` attaches the DeepStack taps at layers 5, 11 and 17); pixel tasks (`segmentation` / `matting`) also have a coarse mask decoder: `vision export --premerge` adds the pre-merge features `premerge_0..3` of the three DeepStack layers and layer 23 (`vision.premerge` / `premerge_layers` in `model.json`), `scripts/wevisone_mask_export.py` exports the coarse branch of the checkpoint's `mask_decoder.pt` as ONNX (7 inputs: `image`, 4 feature maps, `t_seg`, `boxes`; `[8,512,512]` logits), and after compiling with `rnpu --plain-inputs`, `wevisone attach-mask` writes the `mask` block of `model.json`; `run` captures the hidden state at each `<OBJ>` from the last decoder layer's output, before the final norm (`generate_ids(..., capture_hidden=...)`), and un-rotates it with an FWHT using `config.quant` to undo the `w8` residual rotation and gives each `obj_boxes` entry a `[H, W]` float32 probability map (`result.masks`; CLI `--masks DIR` writes PNGs, `--no-masks` turns it off). `highres_refine` is not ported. Measured on the `.4` board (`w8` + 1,024-patch vision tower): on COCO val2017 subsets, `person` detection P=0.940 / R=0.743 / F1=0.830 / meanIoU=0.855, `car`+`bus` P=0.800 / R=0.667 / F1=0.727, `count_box` 18/30 exact, `count_point` 18/30, `point` precision 0.976 / instance recall 0.781; coarse masks on 8 images reach recall@0.5 0.818 and mean best IoU 0.696 (matching the host official engine's 0.818 / 0.719); saving the KV prefix at the end of the image rows cuts same-image multi-task prefill from 2.44 s to 91–214 ms and `point` / `count_point` / `count_box` latency by 14–27%; `tests/test_llm_wevisone_board.py` (5 tests) and `tests/test_llm_wevisone.py` pass on `.4` (27 passed / 1 skipped) and on `.14` with `address_space_split=2` (26 passed / 2 skipped). `fp16` does not run on an 8 GB RK3588 board: its 4.07 GB of weights exceed the 4 GB NPU address space (`Bad address`), and while `--address-space-split 8` loads it, inference is OOM-killed by the kernel. The 11-task matrix ran on both `.4` and `.14` with the same boxes; `.14` now carries the premerge vision tower and mask decoder. See `docs/LLM.md`.
+- **LLM `Timing` sub-metrics and faster SiLU.** `Timing` gains `io_sync_ms` (the cache-maintenance
+  ioctls inside the NPU input/output path), `io_in_ms` / `io_out_ms` / `io_ffn_ms` / `io_down_ms`
+  (the four input/output segments of feed) and `io_ffn_gate_ms` / `io_ffn_rot_ms` /
+  `io_ffn_q_ms` (the FFN's SwiGLU, rotation and requantization, accumulated per worker and merged).
+  Measured on WeVisOne-VL, 230-token prefill on an 8 GB RK3588: only 9% of `io_ms` (398 ms) is
+  cache maintenance — the other 91% is CPU-side NEON compute (the get→put quantization round trip
+  was already fused into one pass on the w8 fast paths), and the largest segment is the FFN's
+  SwiGLU, dominated by the gather access of the NPU int32 accumulator layout `[c/4][M][4]`. A
+  cheaper degree-4 exponential in `vsiluq` / `vsigmoidq` (`vexpq16`, relative error 4e-5) was
+  measured and rejected: accumulated over ~50 layers it flips the argmax of coordinate tokens,
+  drifting 89/130 COCO benchmark responses (up to 5.1% on a point), so it was reverted to keep
+  the output identical to the baseline. Also corrects the outdated prefill root-cause wording in
+  `docs/LLM.md` / `docs/LLM.zh.md` (the block convolutions run int8 weights, int8 activations and
+  float32 accumulation, not fp16 compute).
+- **WeVisOne-VL multi-image batching and core-splitting findings.** `rcdl.llm.load(..., vision_core=...)`, `wevisone.run(..., vision_core=...)` and `python -m rcdl.llm.wevisone --batch DIR` / `--vision-core` process every image in a directory in one process, reusing the loaded vision and mask engines (`--masks DIR` writes each photo's maps into its own subdirectory). On `.14`, three different COCO images in one warm process running `segmentation` took 11.03 s for the first image and 5.93 / 6.04 s for the second and third (45% faster per image after the first; the extra ~3.9 s of first-call vision is one-time NPU initialization). Splitting NPU cores was measured and rejected: vision on one core 4.05–4.36 s (2.72 s on all cores), LLM on one core decodes in 1680 ms (900 ms on all cores), and `vision_core=0` / `npu_core=1` detection 8.04 s (6.02 s on all cores). A host official-engine comparison of the s1 and coarse branches on 8 COCO images scored s1 0.818 / 0.715 vs coarse 0.818 / 0.719 (recall@0.5 / mean best IoU), per-GT difference −0.004 and pixel-mask IoU@0.5 0.973, confirming that `highres_refine` is not worth porting. **Equal-resolution (448²/196-token) retest and the prefill root cause**: aligning RCDL's input with RKNN2's pre-processing (expand2square + cv2 448², grid 28×28, 196 image tokens), the four images' boxes agree (mutual IoU 0.95–0.997, GT IoU 0.95–0.99) and the steady-state gap holds at 0.66 s / 17.8%; at the same 230 tokens RCDL's prefill takes 0.79 s vs RKLLM's 0.125 s, proving the gap is not the token count — the block convolutions already run int8 weights with int8 activations and float32 accumulation while RKLLM schedules large-M convolutions better (its streaming reaches the DDR limit at every M); a 14-config sweep of the load options (prefill_chunk/overlap/npu_attention/threads) confirms the defaults are already optimal. See `docs/LLM.md`. See `docs/LLM.md`.
+- **Same-board speed comparison of WeVisOne-VL on RCDL vs RKNN2.** On the same 8 GB RK3588 board
+  with the same WeVisOne-VL-2B W8A8 weight tier, RCDL was compared against the official
+  `cosmo-edge` RKNN2 stack (`model.rkllm` + `vision.rknn`, 448² input): steady-state `detection`
+  person over three COCO images averaged 4.315 s on RCDL vs 3.455 s on RKNN2 (RKNN2 19.9% faster),
+  and 4.721 vs 3.905 s on crowd5 (15 decode tokens). The whole gap is prefill (0.856 vs 0.109 s);
+  vision encoding is tied (2.476 vs 2.420 s) and RCDL's decode is slightly faster (0.860 vs
+  0.926 s). Time to first result is about 33 s for RCDL vs 16.6 s for RKNN2, while a second task
+  on the same image takes 1.01 s on RCDL (KV-prefix reuse) vs 3.44 s on RKNN2 and pixel masks are
+  RCDL-only. See `docs/LLM.md`.
+
+### Fixed
+
+- **WeVisOne-VL batch CLI, mask decoding and generation limit.** `python -m rcdl.llm.wevisone --batch DIR` now loads
+  the model once per process instead of calling `load()` for every image; `MaskDecoder.decode` decodes more than
+  the compiled `queries=8` boxes in chunks of 8 and concatenates the masks (the 9th box previously raised
+  `ValueError`); `wevisone.run` and the CLI default `max_new_tokens` to 4096, matching the reference engine.
+  `rcdl.llm.w4_export` is now a host CLI (`--checkpoint/--images/--out/--processor/--device`, no hardcoded paths
+  or import side effects, 36 samples by default), and the docs mark w4 as experimental with the per-task numbers.
+  The `convert.py --precision w4` / `--w4-weights` options are now shown as experimental instead of being hidden.
+  The 130-call benchmark, `gt.json` and the per-task comparison script are now in `benchmarks/wevisone/`.
+- **Source builds with GCC 10.** `src/llm/json_text.h` used the floating-point `std::to_chars`, which libstdc++ provides only from GCC 11 on; it now falls back to a shortest round-trip scientific formatter built with `printf` when `__cpp_lib_to_chars` is undefined. Syntax and number formatting were checked on GCC 10.2.
+
 ## [0.15.0] - 2026-12-30
 
 ### Added

@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 
 #include "json.h"
@@ -17,14 +18,34 @@
 
 namespace rcdl::llm::json_text {
 
+namespace detail {
+
+/// The shortest scientific notation that reads back as x, built with printf (libstdc++ 10 has
+/// no floating-point std::to_chars: its __cpp_lib_to_chars stays undefined).
+inline std::string shortestScientific(double x) {
+  char buf[64];
+  for (int digits = 1; digits <= 17; ++digits) {
+    std::snprintf(buf, sizeof buf, "%.*e", digits - 1, x);
+    if (digits == 17 || std::strtod(buf, nullptr) == x) break;
+  }
+  return buf;
+}
+
+}  // namespace detail
+
 /// repr() of a float: the shortest digits that read back as it, with an exponent below 1e-4 and
 /// from 1e16 on.
 inline std::string pyFloat(double x) {
   if (std::isnan(x)) return "NaN";  // (json.dumps' words)
   if (std::isinf(x)) return x < 0 ? "-Infinity" : "Infinity";
   char buf[64];
+  std::string s;  // d.ddde+XX
+#if defined(__cpp_lib_to_chars)
   const auto r = std::to_chars(buf, buf + sizeof buf, x, std::chars_format::scientific);
-  std::string s(buf, r.ptr);  // d.ddde+XX
+  s.assign(buf, r.ptr);
+#else
+  s = detail::shortestScientific(x);
+#endif
   const std::string sign = s[0] == '-' ? "-" : "";
   if (!sign.empty()) s.erase(0, 1);
   const size_t e = s.find('e');
