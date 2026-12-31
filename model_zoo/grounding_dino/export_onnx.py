@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Export GroundingDINO as an image-only ONNX with its prompt baked in.
+"""Export GroundingDINO / MM-Grounding-DINO as an image-only ONNX with its prompt baked in.
 
 GroundingDINO scores boxes against the TOKENS of a text prompt: its text
 tower (BERT + a linear projection) turns "person . bus ." into features the
@@ -18,6 +18,13 @@ conversion-time parameter. Beside the ONNX (and beside the `.rnpu` or `.rknn`
 compiled from it) the script writes `<name>.prompt.txt`, the sidecar RCDL's
 `GroundingDinoDetector` reads: one `<begin> <end> <label>` per phrase, with the
 token span `[begin, end)` its words occupy in the 256-token sequence.
+
+Both families share the architecture (Swin backbone, BERT text tower, 900
+queries, 256-token captions) and differ in the contrastive head only —
+`MMGroundingDinoContrastiveEmbedding` scales the match by `1/sqrt(d_model)`
+and adds a learned bias. Pass `--model openmmlab-community/mm_grounding_dino_tiny_o365v1_goldg_v3det`
+(or another `openmmlab-community/mm_grounding_dino_*`) for the MM family;
+the wrapper check and the sidecar format are the same.
 
 The image is stretched to `--size` x `--size` (800 x 800) — the export is
 static-square, like RCDL's DETR models, not the aspect-preserving resize +
@@ -90,17 +97,19 @@ def interpolate_uniform(input: torch.Tensor, size=None, scale_factor=None, mode=
 
 
 def contrastive_logits(vision_hidden: torch.Tensor, text_hidden: torch.Tensor, text_token_mask: torch.Tensor,
-                       max_len: int) -> torch.Tensor:
-    """`GroundingDinoContrastiveEmbedding`, with padding filled by a finite
-    floor instead of -inf.
+                       max_len: int, scale: float = 1.0, bias: float | torch.Tensor = 0.0) -> torch.Tensor:
+    """The families' contrastive heads, with padding filled by a finite floor
+    instead of -inf.
 
-    The stock head masked_fill(-inf) on padded tokens and pads the token axis to
+    GroundingDINO's head is a plain match; MM-Grounding-DINO's scales it by
+    `1/sqrt(d_model)` and adds its learned `bias` — same math, either way. The
+    stock heads masked_fill(-inf) on padded tokens and pad the token axis to
     `max_len` with -inf. Those positions are never inside a phrase span, so the
     decoder never reads them — but -inf constants in a graph compiled to fp16
     are asking for trouble (inf * 0 / overflow). -1e4 is far below any real
     logit, so the two-stage proposal topk (over valid tokens) is unchanged.
     """
-    out = vision_hidden @ text_hidden.transpose(-1, -2)
+    out = (vision_hidden @ text_hidden.transpose(-1, -2)) * scale + bias
     out = out.masked_fill(~text_token_mask[:, None, :], -1e4)
     if out.shape[-1] == max_len:
         return out
@@ -109,6 +118,24 @@ def contrastive_logits(vision_hidden: torch.Tensor, text_hidden: torch.Tensor, t
     return padded
 
 from contextlib import contextmanager
+
+def hf_modeling_module(model_type: str):
+    """The `transformers.models.*.modeling_*` module of the family being exported.
+
+    Both families share the export design — image side only, text features baked
+    as buffers, one math for the contrastive head — and differ in the contrastive
+    head only: `MMGroundingDinoContrastiveEmbedding` scales the match by
+    `1/sqrt(d_model)` and adds a learned bias, `GroundingDinoContrastiveEmbedding`
+    does neither.
+    """
+    if model_type == "mm-grounding-dino":
+        from transformers.models.mm_grounding_dino import modeling_mm_grounding_dino as hf
+    elif model_type == "grounding-dino":
+        from transformers.models.grounding_dino import modeling_grounding_dino as hf
+    else:
+        raise ValueError(f"unsupported model_type {model_type!r} (expected grounding-dino or mm-grounding-dino)")
+    return hf
+
 
 # Two rewrites of HuggingFace's attention forwards, mathematically identical,
 # that cut the elementwise traffic the stock code adds:
@@ -207,19 +234,18 @@ def fast_bi_attn(self, vision_features, text_features, vision_attention_mask=Non
 
 
 @contextmanager
-def fast_attention_paths():
+def fast_attention_paths(hf):
     """Route the HF attention modules through the two rewrites above."""
-    from transformers.models.grounding_dino import modeling_grounding_dino as hf
-
+    bi_cls = getattr(hf, "GroundingDinoBiMultiHeadAttention", None) or hf.MMGroundingDinoBiMultiHeadAttention
     orig_ms = hf.MultiScaleDeformableAttention.forward
-    orig_bi = hf.GroundingDinoBiMultiHeadAttention.forward
+    orig_bi = bi_cls.forward
     hf.MultiScaleDeformableAttention.forward = fast_ms_deform_attn
-    hf.GroundingDinoBiMultiHeadAttention.forward = fast_bi_attn
+    bi_cls.forward = fast_bi_attn
     try:
         yield
     finally:
         hf.MultiScaleDeformableAttention.forward = orig_ms
-        hf.GroundingDinoBiMultiHeadAttention.forward = orig_bi
+        bi_cls.forward = orig_bi
 
 
 SPECIAL_TOKENS = (101, 102, 1012, 1029)  # [CLS], [SEP], ".", "?"
@@ -264,7 +290,7 @@ def phrase_spans(token_ids: list[int], labels: list[str]) -> list[tuple[int, int
     return spans
 
 
-def text_features(model, tokenizer, labels: list[str], max_len: int):
+def text_features(model, tokenizer, labels: list[str], max_len: int, hf_mod) -> dict:
     """Run the text tower once: token ids, masks, text features, phrase spans."""
     caption = merge_labels(labels)
     full_ids = tokenizer(caption, add_special_tokens=True)["input_ids"]
@@ -286,18 +312,18 @@ def text_features(model, tokenizer, labels: list[str], max_len: int):
     token_type_ids = enc.get("token_type_ids", torch.zeros_like(input_ids))
     spans = phrase_spans(input_ids[0].tolist(), labels)
 
-    from transformers.models.grounding_dino.modeling_grounding_dino import (
-        generate_masks_with_special_tokens_and_transfer_map,
-    )
-
-    text_self_attention_masks, position_ids = generate_masks_with_special_tokens_and_transfer_map(input_ids)
+    text_self_attention_masks, position_ids = hf_mod.generate_masks_with_special_tokens_and_transfer_map(input_ids)
     text_token_mask = attention_mask.bool()
     base = model.model
     with torch.no_grad():
-        # GroundingDinoModel.forward, text side: BERT sees the [B, 1, L, L] mask
-        # the tracker passes; `text_projection` maps 768 -> d_model (256).
-        mask4 = text_self_attention_masks[:, None, :, :] if text_self_attention_masks.ndim == 3 else text_self_attention_masks
-        out = base.text_backbone(input_ids, mask4, token_type_ids, position_ids, return_dict=True,
+        # GroundingDinoModel.forward, text side: BERT sees the self-attention
+        # mask exactly as the stock model passes it ([B, L, L]; wrap a [B, L]
+        # mask only if the family returns one), and `text_projection` maps
+        # 768 -> d_model (256).
+        text_mask = text_self_attention_masks
+        if text_mask.ndim == 2:
+            text_mask = text_mask[:, None, :, :]
+        out = base.text_backbone(input_ids, text_mask, token_type_ids, position_ids, return_dict=True,
                                  output_attentions=False, output_hidden_states=False)
         features = base.text_projection(out.last_hidden_state)
     return {
@@ -313,18 +339,31 @@ def text_features(model, tokenizer, labels: list[str], max_len: int):
 
 
 class GroundingDinoImageOnly(nn.Module):
-    """The image side of `GroundingDinoForObjectDetection` with the text tower's
-    output baked as buffers.
+    """The image side of `GroundingDinoForObjectDetection` / `MMGroundingDinoForObjectDetection`
+    with the text tower's output baked as buffers.
 
-    This mirrors `GroundingDinoModel.forward` from the point the vision backbone
-    starts, plus the `GroundingDinoForObjectDetection` head, replacing everything
-    that depends on `input_ids` by the precomputed text tensors.
+    This mirrors `<family>Model.forward` from the point the vision backbone
+    starts, plus the `*ForObjectDetection` head, replacing everything that
+    depends on `input_ids` by the precomputed text tensors.
     """
 
-    def __init__(self, model, text: dict):
+    def __init__(self, model, text: dict, hf_mod):
         super().__init__()
         self.base = model.model
         self.bbox_embed = model.bbox_embed
+        self.hf_mod = hf_mod
+        cfg = self.base.config
+        self.is_mm = cfg.model_type == "mm-grounding-dino"
+        # MM's head divides the match by sqrt(d_model) and adds a learned bias
+        # (one `MMGroundingDinoContrastiveEmbedding.bias` per decoder layer, plus
+        # one on the two-stage encoder head); GroundingDINO's head does neither.
+        self.contrastive_scale = cfg.d_model ** -0.5 if self.is_mm else 1.0
+        if isinstance(model.class_embed, nn.ModuleList):
+            self.class_biases = [ce.bias for ce in model.class_embed]
+        else:
+            self.class_biases = None
+        enc_head = getattr(self.base, "encoder_output_class_embed", None)
+        self.enc_class_bias = enc_head.bias if enc_head is not None else None
         self.register_buffer("text_features", text["text_features"])
         self.register_buffer("text_self_attention_masks", text["text_self_attention_masks"])
         self.register_buffer("position_ids", text["position_ids"])
@@ -378,7 +417,7 @@ class GroundingDinoImageOnly(nn.Module):
         valid_ratios = torch.stack([base.get_valid_ratio(m) for m in masks], 1).float()
 
         text_token_mask = self.text_token_mask
-        with fast_attention_paths():
+        with fast_attention_paths(self.hf_mod):
             encoder_outputs = base.encoder(
                 vision_features=source_flatten,
                 vision_attention_mask=~mask_flatten,
@@ -402,7 +441,8 @@ class GroundingDinoImageOnly(nn.Module):
                 encoder_outputs[0], ~mask_flatten, spatial_shapes_list
             )
             enc_outputs_class = contrastive_logits(
-                object_query_embedding, encoder_outputs[1], text_token_mask, cfg.max_text_len
+                object_query_embedding, encoder_outputs[1], text_token_mask, cfg.max_text_len,
+                self.contrastive_scale, self.enc_class_bias if self.enc_class_bias is not None else 0.0,
             )
             delta_bbox = base.encoder_output_bbox_embed(object_query_embedding)
             enc_outputs_coord_logits = delta_bbox + output_proposals
@@ -424,7 +464,7 @@ class GroundingDinoImageOnly(nn.Module):
             reference_points = base.reference_points.weight.unsqueeze(0).repeat(batch_size, 1, 1).sigmoid()
             init_reference_points = reference_points
 
-        with fast_attention_paths():
+        with fast_attention_paths(self.hf_mod):
             decoder_outputs = base.decoder(
                 inputs_embeds=target,
                 vision_encoder_hidden_states=encoder_outputs[0],
@@ -442,9 +482,9 @@ class GroundingDinoImageOnly(nn.Module):
                 return_dict=True,
             )
 
-        # GroundingDinoForObjectDetection's head: class logits are the
-        # contrastive match of each query against the text tokens; boxes are
-        # cx, cy, w, h in 0..1.
+        # The family head: class logits are the contrastive match of each query
+        # against the text tokens (scaled and biased per layer on MM-Grounding-DINO);
+        # boxes are cx, cy, w, h in 0..1.
         enc_text_hidden_state = encoder_outputs.last_hidden_state_text
         hidden_states = decoder_outputs.intermediate_hidden_states
         inter_references_points = decoder_outputs.intermediate_reference_points
@@ -452,8 +492,10 @@ class GroundingDinoImageOnly(nn.Module):
         for level in range(hidden_states.shape[1]):
             reference = init_reference_points if level == 0 else inter_references_points[:, level - 1]
             reference = torch.special.logit(reference, eps=1e-5)
+            bias = self.class_biases[level] if self.class_biases is not None else 0.0
             outputs_class = contrastive_logits(
-                hidden_states[:, level], enc_text_hidden_state, text_token_mask, cfg.max_text_len
+                hidden_states[:, level], enc_text_hidden_state, text_token_mask, cfg.max_text_len,
+                self.contrastive_scale, bias,
             )
             delta_bbox = self.bbox_embed[level](hidden_states[:, level])
             if reference.shape[-1] == 4:
@@ -589,15 +631,17 @@ def main(argv=None) -> int:
     tokenizer = AutoTokenizer.from_pretrained(args.model, local_files_only=local_only)
     tokenizer.do_lower_case = True
     max_len = int(getattr(model.config, "max_text_len", 256))
+    hf_mod = hf_modeling_module(model.config.model_type)
+    print(f"model family: {model.config.model_type} ({type(model).__name__})")
 
-    text = text_features(model, tokenizer, labels, max_len)
+    text = text_features(model, tokenizer, labels, max_len, hf_mod)
     spans = text["spans"]
     print(f"prompt: {merge_labels(labels)!r}  tokens: {int(text['attention_mask'].sum())}/{max_len}")
     for (b, e), label in zip(spans, labels):
         ids = text["input_ids"][0, b:e].tolist()
         print(f"  phrase {label!r}: tokens [{b}, {e}) = {ids}")
 
-    wrapper = GroundingDinoImageOnly(model, text).eval()
+    wrapper = GroundingDinoImageOnly(model, text, hf_mod).eval()
     pixel_values = torch.zeros(1, 3, args.size, args.size, dtype=torch.float32)
 
     # The wrapper must reproduce the stock model exactly, text tower included.
