@@ -316,27 +316,41 @@ Swin-B 的导出 ONNX 预估远超这两个余量，故**本轮未下载/导出/
 注意力在主机编译验证：成功发射 2 个 band，32 节点；`M=400` 单带 16 节点且
 无 band 后缀；`git diff` 下原路径未变）。
 
-**② 已核实仍阻塞：MM/tiny 的注意力本身不能被 `_attention` 增量融合。** 用
-主机 tiny ONNX（`gd_tiny_person_bus.onnx`，同架构、M=13294）实查图结构：
-- 多模态 `encoder_attn`（6 层）是**可变形注意力**：`value_proj→Where`、
-  `sampling_offsets→Div`、`attention_weights→Softmax`、`output_proj`，其
-  scores 并非 `Q@K^T`，`_attention` 的 `MatMul→Softmax→MatMul` 模式本就
-  匹配不上（也不是 `attention_weights` 那条 `MatMul→Add→Reshape→Softmax`
-  链，因为它在 `Reshape` 后才有单消费者的 Softmax 且 K 是常量）。
-- `self_attn` / `encoder_attn_text`（各 6 层）是标准 `Q@K^T`，原始 ONNX 里
-  K 是动态的（`encoder_attn_text/key` 仍经 `MatMul→Reshape→Transpose`），但
-  ① `M=13294` 超出 8191（其文本键经 `ir.fold` 后可能折成常量，触发
-  `_matmul_dyn` 的 `g.is_const` 拒绝），② 解码器自注意力往往带 mask，scores
-  会有多个消费者或被 `Where` 遮挡，`_attention_rest`（要求恰好一个 Softmax
-  消费者）会拒绝。
+**② 已核实仍阻塞：MM/tiny 的多模态注意力与文本自注意力不能被 `_attention`
+增量融合。** 用主机真实 MM ONNX（`mm_gd_tiny_person_bus.onnx`）经
+`ir.load + probe + simplify` 实查图结构（`_attention`/`_heads_source` 的
+ground-truth 判定）：
+- 多模态 `encoder_attn` / `fusion_layer/attn` / `deformable_layer/self_attn`
+  （共 18 层）的 K 都是**常量**（`fusion_layer/attn` 的 layer.0 或可变形
+  `sampling_offsets` 链，`[1,13294,256]×[256,128]` 之类），触发 `_matmul_dyn`
+  的 `g.is_const` 拒绝；`fusion_layer/attn` 的 layers.1-5 的 scores 还有多个
+  消费者或被 `Where` 遮挡，`_attention_rest`（要求恰好一个 Softmax 消费者）
+  也拒绝。
+- backbone `conv_encoder` 是**窗口注意力**（12 层）：`[841,3,49,32]×[841,3,32,49]`
+  等，batch = 窗口×头 >64，被 `_matmul_dyn` 拒绝。
+- 文本塔 `text_enhancer_layer/self_attn`（6 层）是标准 `Q@K^T`，但掩码
+  `/encoder/layers.N/text_enhancer_layer/Mul_output_0`（`[1,4,256,256]`）
+  **沿查询轴真逐行不同**（254 unique rows，因果/padding 随位置变），是最
+  **不是**按 key 偏置，正确保持 CPU。
 
-**这意味着**：即使 ① 已实现，`self_attn`/`encoder_attn_text`/`encoder_attn`
-三者在这两个模型里仍留在 CPU（分别被 mask/常量 K/可变形结构挡住），板端
-实测的 1294 ms 不会因本项目单独下降。要真正提速需在编译器里额外「识别并
-折叠文本塔 K 常量」+「放宽/分解多消费者 scores」+「为可变形注意力建专用
-识别路径」，三者都是正确性敏感且无 MM 真实权重端到端可对照的工作，故本分支
-只实现了通用且可验证的 ①（列带分割），并把 ② 的图级证据记录在
-`tests/test_rnpu_attn_bounds.py` 与本节。
+**③ 已实现：查询无关的广播掩码折叠（`encoder_attn_text` 6 层现在能融合）。**
+解码器的文本交叉注意力 `encoder_attn_text`（6 层，`[1,8,900,32]×[1,8,32,256]`）
+带掩码 `/decoder/Mul_output_0`（`[1,8,900,256]`），导出时广播成查询全形，但
+**沿查询轴恒为常数**（unique M-rows=1）——是文本 padding 掩码广播后逐查询
+相同。softmax 按查询独立，逐行相等意味着把整行加到每个查询等价于只加一行；
+`_attention` 新增：常量掩码沿查询轴（`-2`）逐行相同时折叠成 `[...,1,N]` 按
+key 偏置再融合。该改动**只新增**融合：查询相关掩码（如 `text_enhancer`）不
+折叠、仍返回 `None`，不会误融。真实 MM 编译后 `Softmax 49→43`（−6，正对
+这 6 层交叉注意力）、`NpuDpu`/`NpuConv` 增加、`CpuToNpu`/`NpuToCpu` 各 −102；
+板端 `tests/test_mm_grounding_dino_board_py.py` 5/5、`rnpu.check` 不变。
+
+**这意味着**：①（列带）与③（掩码折叠）落地后，`encoder_attn_text` 6 层已
+上 NPU；但 `self_attn`（文本塔，查询相关掩码）、`encoder_attn`/`fusion_layer`/
+`deformable_layer`（常量 K/多消费者/可变形）与 backbone 窗口注意力（batch>64）
+仍在 CPU。板端实测这 6 层交叉注意力很小（`M=900,K=32,N=256`），端到端提速
+仅约 0.5–1.3%（NPU 段 1242 ms 中占比小，端到端大头在预处理/后处理）。要再
+提速需在编译器额外「放宽 batch>64 的窗口注意力」+「分解多消费者 scores」+
+「为常量 K / 可变形结构建识别路径」，三者都是正确性敏感且改动面大的工作。
 
 **上板前必须先验证**：若日后实现 ②，先导出真实 MM ONNX（见上文导出命令），
 在主机用 `scripts/rnpu` 编译，再用 `evaluate.py eval --ref

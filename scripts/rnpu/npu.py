@@ -3019,6 +3019,14 @@ def _attention(g, n, cons, cval):
             return _attention_rest(g, cons, members, scale, mm1, c[0].outputs[0], dict(t=k, per_head=nb > 1))
         kv = np.asarray(g.consts[k], np.float64)
         kv = kv.reshape((1,) * (len(sh) - kv.ndim) + kv.shape)
+        # An attention mask an export broadcast to every query (a full
+        # [..., M, N] whose rows are identical: a text padding mask) is a
+        # per-key bias. Softmax runs per query, so the rows are independent
+        # and adding the broadcast rows equals adding one per-key row; the
+        # collapse is exact. A mask that varies by query keeps its rows and is
+        # not a bias, so it stays None (no wrong fusion).
+        if kv.shape[-2] > 1 and bool(np.all(kv[..., :1, :] == kv)):
+            kv = kv[..., :1, :]
         if kv.shape[-2] != 1 or kv.shape[-1] not in (1, mm1["N"]):
             return None
         heads = np.broadcast_to(kv, tuple(sh[:-2]) + (1, mm1["N"])).reshape(mm1["batch"], mm1["N"])
