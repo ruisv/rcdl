@@ -988,8 +988,8 @@ adds bos/eos. The f32 graph is 548 MB and onnxruntime agrees with torch at
 cosine 1.00000000 (max |d| 1e-4). An export needs a transformers with the
 `embedding_gemma2` implementation (5.20.2 here; 4.57.6 has none), which is not
 the version the rest of the registry is pinned to. The word-embedding table is
-268 MB as raw bf16 bits (`uint16`, decoded by a shift), or 536 MB as f32. A pure
-python board tokenizer was not written.
+268 MB as raw bf16 bits (`uint16`, decoded by a shift), or 536 MB as f32. The
+pure-python tokenizer and the text-encoding script are the next section.
 
 On the RK3588 (RCDL 0.13.0 bindings, 192.168.111.3): the fp16 build is 264 MB
 (3,529 nodes, 496 NpuConv, 24 Softmax) and lands cosine 0.999999 against the
@@ -1033,12 +1033,60 @@ narrower. That does not justify replacing the Chinese-CLIP fp16 pair (184+176
 MB, one image tower at ~110 ms/frame) with EG2's two-stage image path.
 
 Verdict: keep Chinese-CLIP for on-board image search. EmbeddingGemma 2's text
-tower remains a viable candidate for a text-only semantic index
-(evidence/message search): 264 MB fp16 + 268 MB table, 133 ms per 128-token
-query, cosine 0.999999. Adopting it needs the Gemma SentencePiece tokenizer on
-the board and a small task/interface to feed `inputs_embeds`; neither is
-written yet. Its published MTEB/MMEB numbers are for the full model and were
-not re-run here.
+tower is a working text-only semantic index (evidence/message search): 264 MB
+fp16 + 268 MB table, 133 ms per 128-token query, cosine 0.999999. Its
+published MTEB/MMEB numbers are for the full model and were not re-run here.
+
+### EmbeddingGemma 2's text tower on the board: a text-only semantic index
+
+The text tower works without the image side. Two scripts close the loop:
+`scripts/embeddinggemma2_tokenizer.py` is the zero-dependency board tokenizer,
+and `scripts/embeddinggemma2_text.py` turns a list of texts into unit-length
+768-d vectors — on the host through onnxruntime over `eg2_text_128.onnx`, or on
+the board through `rcdl.Engine` over `eg2_text_128_fp16.rnpu`. It reads the
+model's own `tokenizer.json` and the scaled f32 table or the 268 MB bf16-bit
+table; query and document texts take the model card's prefixes
+(`task: search result | query: ` / `title: none | text: `), and each vector is
+the mean pool over valid tokens, L2-normalised.
+
+The tokenizer re-implements the fast tokenizer's pipeline: added tokens first
+(24 specials including `<bos>`, `<eos>`, `<|image|>`), ASCII space -> U+2581,
+BPE over the 514,906 merges (one pair per step, the best rank, leftmost on
+ties), byte fallback `<0xXX>` for characters with no vocabulary entry, then
+`<bos> + ids + <eos>`. Truncation follows the post-processor: it keeps the
+special tokens (`<bos> + first 126 + <eos>` at the 128-token window), and the
+padding mask marks the real tokens. Against transformers 5.20.2 on 664 texts
+— every query and calibration line in this work plus mixed Chinese/English,
+punctuation, digits, fullwidth, emoji, tabs/newlines, special tokens and
+500-character texts — ids, no-special ids, truncation and pad/mask are all
+zero mismatches. On the RK3588 the same 18-query set is 0 id / 0 mask
+mismatches at 0.19 ms per text; parsing tokenizer.json (32 MB, 262,144 vocab,
+514,906 merges) takes 1.8 s once at startup.
+
+Board E2E (192.168.111.3, RCDL 0.13.0 bindings, `rcdl.Engine` over the fp16
+.rnpu + bf16 table): 8 Chinese queries and 24 candidate documents (a hand-built
+set with close negatives; the gold document is unique per query) encode in
+142.4 ms/query and 137.1 ms/document, tokenizer and lookup included, and are
+L2-normalised. Against the host fp32 ONNX reference the vectors agree at cosine
+0.999996–0.999999; `rcdl.EmbeddingBank` over the 24 board document vectors
+returns the gold document at top-1 for 8 of 8 queries (the host f32 does too),
+the top-3 sets are identical, the largest score difference is 6.8e-4 and the
+smallest top-1 margin is 0.0637 (host) vs 0.0636 (board). The dataset is small
+and hand-built — it shows the pipeline works end to end, not that the model
+beats another one.
+
+    # board, documents (queries use --kind query):
+    python3 scripts/embeddinggemma2_text.py docs.npy --kind document \
+        --tokenizer tokenizer.json --emb-table eg2_emb_table_bf16.npy \
+        --rnpu eg2_text_128_fp16.rnpu --rnpu-lib <site-packages> \
+        --queries-file docs.txt
+
+The export is fixed at 128 tokens and the tower is the fp16 build (see above);
+texts longer than that are cut at the window (the model's own 8K context would
+need a longer export and a re-run of the fp16 range check). One run of the
+script encodes however many texts are given; the board work directory
+/home/linaro/eg2 holds tokenizer.json, the table, the .rnpu and the verification
+scripts.
 
 ### Three recognisers, and what they disagree about
 
