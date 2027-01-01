@@ -226,6 +226,25 @@ def attn_hw(M):
     return (1, M) if 2 <= M <= 8191 else None
 
 
+def attn_bands(M):
+    """M queries split into column bands, each a legal attn_hw row (width
+    2..8191): [(start, width)] else None. The softmax runs per query, so the
+    bands are independent and the split is exact; M <= 8191 stays the single
+    band [(0, M)], which attn_hw would have used anyway. Bands are split as
+    evenly as possible, so no band is ever narrower than 2."""
+    M = int(M)
+    if M < 2:
+        return None
+    nb = -(-M // 8191)          # ceil(M / 8191)
+    base, rem = M // nb, M % nb
+    bands, start = [], 0
+    for i in range(nb):
+        w = base + (1 if i < rem else 0)
+        bands.append((start, w))
+        start += w
+    return bands
+
+
 def rows_chw(shape):
     """The NPU (C, H, W) of a tensor in the rows layout: [..., M, K] on the
     CPU (row-major, K innermost) is K channels of M pixels on the NPU. A
@@ -1275,7 +1294,8 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
                 t1 = cons.get(y, [])
                 t2 = cons.get(t1[0].outputs[0], []) if len(t1) == 1 else []
                 ok = q is not None and kk is not None and vv is not None and D % 8 == 0 and Dv % 16 == 0 and \
-                    npu_made(q[0]) and q[0] in P.rows and y not in outputs and len(t1) == 1 and \
+                    attn_hw(mm1["M"]) is not None and npu_made(q[0]) and q[0] in P.rows and y not in outputs and \
+                    len(t1) == 1 and \
                     t1[0].op == "Transpose" and list(t1[0].attr("perm", [])) == [0, 2, 1, 3] and \
                     t1[0].outputs[0] not in outputs and len(t2) == 1 and t2[0].op == "Reshape" and \
                     g.shape.get(t2[0].outputs[0], [0])[-1] == H * Dv and \
@@ -1300,7 +1320,8 @@ def plan(g, ranges, act_q, wq, pixel_input=None, fp16=False, float_outputs=False
                     not os.environ.get("RNPU_CPU_SOFTMAX"):  # (a debugging switch)
                 members, scale, mm1, mm2, bias = att
                 take(Op("attention", members[-1], members, [n.inputs[0], n.inputs[1], members[-1].inputs[1]],
-                        members[-1].outputs[0], scale=scale, mm1=mm1, mm2=mm2, bias=bias))
+                        members[-1].outputs[0], scale=scale, mm1=mm1, mm2=mm2, bias=bias,
+                        bands=attn_bands(mm1["M"])))
                 mm_nodes.add(id(members[-1]))
                 continue
             mm = _matmul_dyn(g, n) if npu_attention else None  # (fp16 on its own, in an int8 model too)
@@ -2967,7 +2988,7 @@ def _attention(g, n, cons, cval):
     (Matcha's mask from its frames' lengths) as dict(t, per_head), shaped
     [..., 1, N] and the same for every query."""
     mm1 = _matmul_dyn(g, n)
-    if mm1 is None or attn_hw(mm1["M"]) is None:
+    if mm1 is None or attn_bands(mm1["M"]) is None:
         return None
     members, scale, s = [n], 1.0, n.outputs[0]
     c = cons.get(s, [])
@@ -2998,6 +3019,14 @@ def _attention(g, n, cons, cval):
             return _attention_rest(g, cons, members, scale, mm1, c[0].outputs[0], dict(t=k, per_head=nb > 1))
         kv = np.asarray(g.consts[k], np.float64)
         kv = kv.reshape((1,) * (len(sh) - kv.ndim) + kv.shape)
+        # An attention mask an export broadcast to every query (a full
+        # [..., M, N] whose rows are identical: a text padding mask) is a
+        # per-key bias. Softmax runs per query, so the rows are independent
+        # and adding the broadcast rows equals adding one per-key row; the
+        # collapse is exact. A mask that varies by query keeps its rows and is
+        # not a bias, so it stays None (no wrong fusion).
+        if kv.shape[-2] > 1 and bool(np.all(kv[..., :1, :] == kv)):
+            kv = kv[..., :1, :]
         if kv.shape[-2] != 1 or kv.shape[-1] not in (1, mm1["N"]):
             return None
         heads = np.broadcast_to(kv, tuple(sh[:-2]) + (1, mm1["N"])).reshape(mm1["batch"], mm1["N"])

@@ -73,6 +73,8 @@ rknn-toolkit2 2.3.2 from the airockchip model zoo.
 | `pp_doclayout_plus_l_800_fp16.rnpu` | document layout (PP-DocLayout_plus-L, RT-DETR-L); open NPU backend only | 800×800 u8 | rgb, **stretched** | `boxes[1,300,4]` + `logits[1,300,20]`, the 20 classes of `data/pp_doclayout_plus_l_labels.txt` (paragraph title, text, table, image, formula, header, footer, seal, chart ...); the published ONNX cut before its post-processing, x / 255 in the build. `engine.detr_detector(coco_category_ids=False)` |
 | `pp_doclayout_s_480_fp16.rnpu` | document layout, fast (PP-DocLayout-S, PicoDet-S); open NPU backend only | 480×480 u8 | rgb, **stretched** | `boxes[1,4789,4]` (x1, y1, x2, y2 in input pixels) + `scores[1,23,4789]` probabilities over the 23 classes of `data/pp_doclayout_s_labels.txt`; the export cut before its NMS, which runs on the CPU (IoU 0.6). ImageNet mean / std in the build. `engine.box_score_detector()` |
 | `rfdetr_seg_nano_312_fp16.rnpu` | instance seg, DETR (RF-DETR-Seg Nano); open NPU backend only | 312×312 u8 | rgb, **stretched** | `boxes[1,100,4]` + `logits[1,100,91]` (COCO category ids) + mask logits `[1,100,78,78]` over the whole input, resized bilinearly and kept where positive, within each box; no NMS. `engine.detr_segmenter()` |
+| `grounding_dino_tiny_person_bus_fp16.rnpu` | phrase detection (GroundingDINO tiny, prompt `person` / `bus`); open NPU backend only, prompt fixed at export | 800×800 u8 | rgb, **stretched** | `logits[1,900,256]` (pre-sigmoid token logits) + `boxes[1,900,4]` (cx, cy, w, h in 0..1); a phrase scores as the largest sigmoid over its token span, read from `<stem>.prompt.txt`; no NMS; `text_thresh` 0.25, `box_thresh` 0.35. ImageNet mean / std in the build. `engine.grounding_dino_detector()` |
+| `mm_gd_tiny_person_bus_fp16.rnpu` | phrase detection (MM-Grounding-DINO tiny, `openmmlab-community`, same prompt); open NPU backend only, prompt fixed at export | 800×800 u8 | rgb, **stretched** | same outputs and decode as `grounding_dino_tiny_*`; the contrastive match is scaled by `1/sqrt(d_model)` and biased per layer, folded in at export. Same task class |
 | `yolo26n-seg_rk3588.rknn` | instance seg | 640×640 u8 | rgb | 13 outputs, the v8-seg layout with 4-channel box branches. Prototypes are built from **all three scales**, not P3 alone |
 | `yolo26n-pose_rk3588.rknn` | pose | 640×640 u8 | rgb | 9 outputs: per scale box(4), cls(1, sigmoid on the CPU), keypoints(51) raw. **Decode with `kpt_decode="cell_relative_whole"`** — see below |
 | `yolo26n-obb_rk3588.rknn` | oriented boxes | 640×640 u8 | rgb | 9 outputs: per scale box(4), cls(15), angle(1). **The angle is in RADIANS** — decode with `angle_bias=0`, `angle_scale=1` |
@@ -1013,6 +1015,77 @@ and `engine.box_score_detector()` thresholds the boxes and runs the NMS per
 class on the CPU (IoU 0.6, the export's own value), on the boxes scaled back
 to the image as PaddleDetection does. In its row above, both sides ran the
 same threshold and NMS (on the boxes in the input's pixels).
+
+### GroundingDINO: phrase detection with the prompt baked in
+
+GroundingDINO (IDEA-Research's tiny build, Apache-2.0: Swin-T backbone,
+900 queries, 256 text tokens, 800×800) scores each query against the **tokens
+of a text prompt** rather than a fixed class list. RCDL runs it on the open
+NPU backend as `engine.grounding_dino_detector()`. Its text tower is BERT, so
+the export runs the text tower once on the host and folds the prompt's text
+features, token mask, position ids and text self-attention mask into an
+image-only graph (`pixel_values[1,3,800,800]` → `logits[1,900,256]`,
+`pred_boxes[1,900,4]`); a different prompt is a new export. The token span of
+each phrase cannot be recovered from the file, so the exporter writes it as
+`<stem>.prompt.txt` (`<begin> <end> <label>` per line) beside the model, and
+the detector refuses a sidecar whose spans do not fit the model's token count.
+
+The image is stretched, as trained; a phrase scores as the largest sigmoid
+among its tokens, and becomes a detection when it reaches both `text_thresh`
+(0.25) and `box_thresh` (0.35). No NMS. On `bus.jpg` with the prompt
+`person bus` the fp16 `.rnpu` returns the float model's 5 detections
+(4 person, 1 bus; boxes IoU 0.9928–0.9970, within 1 px, scores within 0.062).
+Of the 48 deformable-attention `GridSample` nodes and the fusion attention's
+reshape / transpose traffic, much stays on the CPU: on an RK3588 with one NPU
+core one 800×800 frame takes about 4.45 s (6.8 s before the export's attention
+rewrite; NPU under 1.3 s). It is an end-to-end conversion, not a real-time
+build; [`model_zoo/grounding_dino/`](../model_zoo/grounding_dino/README.md)
+has the export, compile and optimization steps.
+
+### MM-Grounding-DINO: the same pipeline, trained on more data
+
+`openmmlab-community/mm_grounding_dino_*` (Apache-2.0) is the same architecture
+as GroundingDINO tiny — Swin backbone, BERT text tower, 900 queries, 256-token
+captions, 800×800 — trained on more detection and grounding data, which scores
+higher on every benchmark (COCO 0-shot 50.4 vs 48.4, LVIS +12.6 for tiny). The
+exporter handles both families with one script: the only mathematical
+difference is the contrastive head, which MM-Grounding-DINO scales by
+`1/sqrt(d_model)` and biases with a learned constant per decoder layer; the
+exporter folds both into the baked constants. Pass
+`--model openmmlab-community/mm_grounding_dino_tiny_o365v1_goldg_v3det` (or any
+other `mm_grounding_dino_*` checkpoint, Swin-B `base_all` included) and the
+rest of the pipeline — prompt sidecar, `.rnpu` compilation, prompt-token
+decode, `GroundingDinoDetector` — is unchanged: the board model, the sidecar
+format and the task class are byte-compatible with GroundingDINO's.
+
+Measured with `mm_grounding_dino_tiny_o365v1_goldg_v3det` on RK3588 (fp16, one
+NPU core): 4.45 s a frame (NPU 1.24 s), the same speed class as GroundingDINO
+tiny as the architecture predicts. On `bus.jpg` the fp16 build returns the
+float model's 5 detections (4 person, 1 bus; matched IoU > 0.97, scores within
+0.03); the board test is `tests/test_mm_grounding_dino_board_py.py` (5 tests:
+geometry, bus.jpg, three-core agreement, the zidane/bird expectations against
+`data/grounding_dino/mm_gd_tiny_person_bus_multi_ref.npz`, sidecar), all
+three NPU cores agree, and the reference detections live in
+`data/grounding_dino/mm_gd_tiny_person_bus_bus_ref.npz`.
+
+`mm_grounding_dino_base_all` (Swin-B) has **not** been measured on board:
+the export path is checkpoint-driven (only the backbone geometry changes),
+and both host stages were verified with `base_all`'s architecture config and
+random weights — ONNX export (wrapper/ORT output shapes match tiny, values
+finite) and fp16 `.rnpu` compilation (6080 nodes, 1.46k NpuConv, 24 operator
+note) — but the larger Swin-B feature map has not been run on the board
+(no accuracy/speed figure, no real checkpoint).
+
+Where the 4.45 s goes, and why the remaining big chunk is not a flag: about
+1.29 s (29%) is the encoder's six bidirectional fusion-attention layers (one
+`MatMul(Q, K^T)` whose scores feed both the vision→text softmax and, transposed,
+the text→vision softmax). rnpu's `_attention` recognizer does not take this
+graph: the scores row exceeds the NPU attention width (`attn_hw` caps at 8191,
+fusion M is 13294), layer 0's `K^T` is folded to a constant by `ir.fold` (the
+text tower is baked), and layers 1–5 give the scores two consumers (`Where`
+and `Transpose`), where `_attention_rest` requires exactly one. Enabling it
+needs a new bidirectional-attention path in `scripts/rnpu/npu.py`, not a
+export-side rewrite; it was left out of this branch.
 
 ### RTMO: one-stage pose in two builds
 

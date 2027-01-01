@@ -164,6 +164,7 @@ target_link_libraries(app PRIVATE rcdl::rcdl)
 |---|---|---|
 | 目标检测 | `engine.detector()` | YOLOv8 · YOLO11 · YOLO26 |
 | 目标检测，DETR（无 NMS） | `engine.detr_detector()` | RF-DETR Nano · D-FINE Nano（仅自研栈） |
+| 开放词表短语检测（提示词导出时固化） | `engine.grounding_dino_detector()` | GroundingDINO tiny · MM-Grounding-DINO tiny（仅自研栈，需自己导出） |
 | 实例分割，DETR（无 NMS） | `engine.detr_segmenter()` | RF-DETR-Seg Nano（仅自研栈） |
 | 文档版面分析（20 类） | `engine.detr_detector()` | PP-DocLayout_plus-L（仅自研栈） |
 | 文档版面分析，快速（23 类） | `engine.box_score_detector()` | PP-DocLayout-S（仅自研栈） |

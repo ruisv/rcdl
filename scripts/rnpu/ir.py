@@ -2087,6 +2087,8 @@ def unroll_batch(g):
         s = g.shape.get(t)
         return int(s[0]) if s and len(s) >= 1 else None
 
+    input_batches = {b for b in (batch_of(i) for i in g.inputs) if b and b > 1}
+
     def free(n):
         if n.op not in _BATCH_FREE or not n.outputs or any(not o for o in n.outputs):
             return 0
@@ -2107,6 +2109,15 @@ def unroll_batch(g):
         # operator through any (a Linear's bias first: Add(b, x W), RF-DETR)
         lead = [i for i in n.inputs if i and i not in g.consts] if n.op in _ELEMENTWISE else list(n.inputs[:1])
         if not any(batch_of(i) == B for i in lead):
+            return 0
+        # Only the graph's own batch (the frames of a video: a batch axis the
+        # caller gave the model) is unrolled. A batch born mid-graph (a head
+        # axis a Reshape brings out, 4 or 8 heads) is not a batch the NPU can
+        # use the elements of: unrolling it splits every tensor it touches,
+        # copies the whole thing per operator, and those operators (CPU
+        # GridSample, masked softmax, ...) stay on the CPU regardless.
+        # GroundingDINO: 13294 x 256 scores per head, hundreds of MB a layer.
+        if B not in input_batches:
             return 0
         r = len(g.shape[n.outputs[0]])
         if n.op in ("Concat", "Split", "Softmax", "LayerNormalization") and int(n.attr("axis", -1 if n.op != "Concat" else 0)) % r == 0:

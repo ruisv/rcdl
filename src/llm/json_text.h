@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 
 #include "json.h"
@@ -17,14 +18,44 @@
 
 namespace rcdl::llm::json_text {
 
-/// repr() of a float: the shortest digits that read back as it, with an exponent below 1e-4 and
-/// from 1e16 on.
-inline std::string pyFloat(double x) {
-  if (std::isnan(x)) return "NaN";  // (json.dumps' words)
-  if (std::isinf(x)) return x < 0 ? "-Infinity" : "Infinity";
+/// x in scientific form ("d.ddde+XX"), the shortest digits that read back as it —
+/// what `std::to_chars(..., chars_format::scientific)` writes. gcc 10's
+/// libstdc++ has no floating-point to_chars (gcc 11 got it), so there the
+/// digits come from the shortest %.*e that strtod reads back as x, with
+/// mantissa zeros trimmed.
+///
+/// The precision scan starts at zero on purpose: starting at 15 (16
+/// significant digits) still round-trips, but turns 0.009 into
+/// "8.999999999999999e-03" instead of Python's "9e-03" (repr "0.009"). This
+/// is also the gcc10 fallback used by pyFloat(); it stays callable on new
+/// compilers so tests exercise it everywhere.
+inline std::string pySciFallback(double x) {
+  char buf[64];
+  for (int prec = 0; prec <= 16; ++prec) {
+    std::snprintf(buf, sizeof buf, "%.*e", prec, x);
+    if (std::strtod(buf, nullptr) == x) break;
+  }
+  std::string s(buf);
+  const size_t e = s.find('e');
+  size_t last = e;
+  while (last > 2 && s[last - 1] == '0') --last;
+  if (last > 2 && s[last - 1] == '.') --last;
+  return s.substr(0, last) + s.substr(e);
+}
+
+inline std::string pySci(double x) {
+#if defined(__cpp_lib_to_chars) && __cpp_lib_to_chars >= 201611L
   char buf[64];
   const auto r = std::to_chars(buf, buf + sizeof buf, x, std::chars_format::scientific);
-  std::string s(buf, r.ptr);  // d.ddde+XX
+  return std::string(buf, r.ptr);
+#else
+  return pySciFallback(x);
+#endif
+}
+
+inline std::string pyFloatFromSci(double x, std::string s) {
+  if (std::isnan(x)) return "NaN";  // (json.dumps' words)
+  if (std::isinf(x)) return x < 0 ? "-Infinity" : "Infinity";
   const std::string sign = s[0] == '-' ? "-" : "";
   if (!sign.empty()) s.erase(0, 1);
   const size_t e = s.find('e');
@@ -39,6 +70,18 @@ inline std::string pyFloat(double x) {
   if (exp < 0) return sign + "0." + std::string(size_t(-exp - 1), '0') + digits;
   if (n <= exp + 1) return sign + digits + std::string(size_t(exp + 1 - n), '0') + ".0";
   return sign + digits.substr(0, size_t(exp) + 1) + "." + digits.substr(size_t(exp) + 1);
+}
+
+inline std::string pyFloatFallback(double x) {
+  if (std::isnan(x)) return "NaN";  // (json.dumps' words)
+  if (std::isinf(x)) return x < 0 ? "-Infinity" : "Infinity";
+  return pyFloatFromSci(x, pySciFallback(x));
+}
+
+/// repr() of a float: the shortest digits that read back as it, with an exponent below 1e-4 and
+/// from 1e16 on.
+inline std::string pyFloat(double x) {
+  return pyFloatFromSci(x, pySci(x));  // scientific is d.ddde+XX
 }
 
 /// A number: an integer as it was written (Python's are exact at any length), else pyFloat().

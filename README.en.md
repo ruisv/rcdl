@@ -195,6 +195,7 @@ video pipelines.
 |---|---|---|
 | Object detection | `engine.detector()` | YOLOv8 · YOLO11 · YOLO26 |
 | Object detection, DETR (no NMS) | `engine.detr_detector()` | RF-DETR Nano · D-FINE Nano (own stack only) |
+| Open-vocabulary phrase detection (prompt baked at export) | `engine.grounding_dino_detector()` | GroundingDINO tiny · MM-Grounding-DINO tiny (own stack only, export it yourself) |
 | Instance segmentation, DETR (no NMS) | `engine.detr_segmenter()` | RF-DETR-Seg Nano (own stack only) |
 | Document layout (20 classes) | `engine.detr_detector()` | PP-DocLayout_plus-L (own stack only) |
 | Document layout, fast (23 classes) | `engine.box_score_detector()` | PP-DocLayout-S (own stack only) |
