@@ -233,3 +233,52 @@ def test_require_within_rejects_a_span_past_the_model(driver):
             assert spans_out == [(2, 5, "x")]
         else:
             assert rc == 3 and errors
+
+
+def _prompt_digest(spans, labels):
+    h = 1469598103934665603
+    for (b, e), label in zip(spans, labels):
+        for byte in f"{b} {e} {label.strip()}\n".encode("utf-8"):
+            h ^= byte
+            h = (h * 1099511628211) & 0xFFFFFFFFFFFFFFFF
+    return h
+
+
+def test_prompt_sidecar_tokens_and_digest_headers(driver, tmp_path):
+    spans, labels = [(1, 2), (3, 4)], ["person", "bus"]
+    good = tmp_path / "good.prompt.txt"
+    good.write_text(
+        "# GroundingDINO prompt: <begin> <end> <label>\n"
+        "# tokens: 6\n"
+        f"# digest: 0x{_prompt_digest(spans, labels):016x}\n"
+        "1 2 person\n3 4 bus\n", encoding="utf-8")
+    rc, spans_out, _, errors = run_driver(driver, None, np.zeros((0, 0), np.float32), [], [], 100, 100,
+                                          prompt_file=good, require=True, tokens=8)
+    assert rc == 0 and not errors and spans_out == [(1, 2, "person"), (3, 4, "bus")]
+
+    # A sidecar claiming more caption tokens than the model was built with.
+    rc, _, _, errors = run_driver(driver, None, np.zeros((0, 0), np.float32), [], [], 100, 100,
+                                  prompt_file=good, require=True, tokens=4)
+    assert rc == 3 and errors
+
+    # Edit a label without updating the digest: refused.
+    bad = tmp_path / "edited.prompt.txt"
+    bad.write_text(good.read_text(encoding="utf-8").replace("3 4 bus", "3 4 car"), encoding="utf-8")
+    rc, _, _, errors = run_driver(driver, None, np.zeros((0, 0), np.float32), [], [], 100, 100,
+                                  prompt_file=bad, require=False, tokens=8)
+    assert rc == 3 and errors
+
+    # A malformed header is an error, not a silently ignored comment.
+    for header in ("# tokens: zero", "# tokens: 0", "# digest: xyz", "# digest: 0x"):
+        badh = tmp_path / "badh.prompt.txt"
+        badh.write_text(header + "\n1 2 person\n", encoding="utf-8")
+        rc, _, _, errors = run_driver(driver, None, np.zeros((0, 0), np.float32), [], [], 100, 100,
+                                      prompt_file=badh, require=False, tokens=8)
+        assert rc == 3 and errors, header
+
+    # A span must stay inside the recorded caption tokens, not just the model's.
+    badspan = tmp_path / "badspan.prompt.txt"
+    badspan.write_text("# tokens: 3\n2 4 person\n", encoding="utf-8")
+    rc, _, _, errors = run_driver(driver, None, np.zeros((0, 0), np.float32), [], [], 100, 100,
+                                  prompt_file=badspan, require=True, tokens=8)
+    assert rc == 3 and errors

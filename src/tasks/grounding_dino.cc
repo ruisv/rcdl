@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <fstream>
 #include <limits>
 #include <sstream>
@@ -34,6 +35,20 @@ float sigmoid(float x) {
   return e / (1.0f + e);
 }
 
+// FNV-1a over the canonical phrase lines. The exporter computes the same
+// bytes; it is an integrity check for the sidecar, not a signature.
+std::uint64_t promptDigest(const std::vector<std::string>& labels, const std::vector<PhraseSpan>& spans) {
+  std::uint64_t h = 1469598103934665603ULL;
+  for (std::size_t i = 0; i < labels.size() && i < spans.size(); ++i) {
+    const std::string line = std::to_string(spans[i].begin) + " " + std::to_string(spans[i].end) + " " + labels[i] + "\n";
+    for (const unsigned char c : line) {
+      h ^= c;
+      h *= 1099511628211ULL;
+    }
+  }
+  return h;
+}
+
 }  // namespace
 
 GroundingDinoPrompt GroundingDinoPrompt::fromFile(const std::string& path) {
@@ -45,7 +60,41 @@ GroundingDinoPrompt GroundingDinoPrompt::fromFile(const std::string& path) {
   while (std::getline(f, line)) {
     ++lineno;
     const std::string s = trim(line);
-    if (s.empty() || s[0] == '#') continue;
+    if (s.empty()) continue;
+    if (s[0] == '#') {
+      // Recognised headers bind the sidecar to the caption the model was
+      // exported with. Other comments stay free-form.
+      const std::string tokens_key = "# tokens:", digest_key = "# digest:";
+      if (s.compare(0, tokens_key.size(), tokens_key) == 0) {
+        std::istringstream ts(s.substr(tokens_key.size()));
+        int n = 0;
+        if (!(ts >> n) || n <= 0)
+          throw Error(-1, std::string(kPromptWho) + path + ":" + std::to_string(lineno) +
+                              ": '# tokens:' needs a positive token count");
+        if (p.tokens != 0 && p.tokens != n)
+          throw Error(-1, std::string(kPromptWho) + path + ":" + std::to_string(lineno) +
+                              ": conflicting '# tokens:' headers");
+        p.tokens = n;
+      } else if (s.compare(0, digest_key.size(), digest_key) == 0) {
+        const std::string hex = trim(s.substr(digest_key.size()));
+        std::size_t used = 0;
+        std::uint64_t d = 0;
+        try {
+          d = std::stoull(hex, &used, 16);
+        } catch (const std::exception&) {
+          used = 0;
+        }
+        if (hex.empty() || used != hex.size())
+          throw Error(-1, std::string(kPromptWho) + path + ":" + std::to_string(lineno) +
+                              ": '# digest:' needs 64-bit hex");
+        if (p.has_digest && p.digest != d)
+          throw Error(-1, std::string(kPromptWho) + path + ":" + std::to_string(lineno) +
+                              ": conflicting '# digest:' headers");
+        p.digest = d;
+        p.has_digest = true;
+      }
+      continue;
+    }
     std::istringstream ss(s);
     int begin = 0, end = 0;
     if (!(ss >> begin >> end))
@@ -63,6 +112,8 @@ GroundingDinoPrompt GroundingDinoPrompt::fromFile(const std::string& path) {
     p.spans.push_back({begin, end});
   }
   if (p.labels.empty()) throw Error(-1, std::string(kPromptWho) + "no phrases in " + path);
+  if (p.has_digest && promptDigest(p.labels, p.spans) != p.digest)
+    throw Error(-1, std::string(kPromptWho) + path + ": the prompt digest does not match its phrases — the sidecar was edited or is damaged");
   return p;
 }
 
@@ -92,7 +143,14 @@ void GroundingDinoPrompt::requireWithin(int tokens) const {
       throw Error(-1, std::string(kWho) + "phrase '" + labels[i] + "' has token span " + std::to_string(s.begin) + ".." +
                           std::to_string(s.end) + " outside the model's " + std::to_string(tokens) +
                           " tokens — a prompt file from another prompt or build");
+    if (this->tokens > 0 && s.end > this->tokens)
+      throw Error(-1, std::string(kWho) + "phrase '" + labels[i] + "' has token span " + std::to_string(s.begin) + ".." +
+                          std::to_string(s.end) + " outside the prompt's " + std::to_string(this->tokens) +
+                          " caption tokens recorded in the sidecar");
   }
+  if (this->tokens > tokens)
+    throw Error(-1, std::string(kWho) + "the prompt sidecar records " + std::to_string(this->tokens) +
+                        " caption tokens but the model has only " + std::to_string(tokens));
 }
 
 std::vector<Detection> decodeGroundingDino(const float* boxes, const float* logits, int queries, int tokens,
@@ -164,6 +222,19 @@ std::vector<Detection> GroundingDinoDetector::postprocess(int src_w, int src_h) 
   std::vector<int> shape;
   const float* b = detail::outputFloat(engine_, boxes_out_, sb, shape);
   const float* l = detail::outputFloat(engine_, logits_out_, sl, shape);
+  if (prompt_.tokens > 0) {
+    // The contrastive head fills padded tokens with a finite floor (-1e4) and
+    // keeps real caption tokens in the model's normal logit range. Counting
+    // the non-floor tokens of one query recovers the caption length baked into
+    // this build, without needing metadata in the .rnpu file.
+    int valid = 0;
+    for (int t = 0; t < tokens_; ++t)
+      if (std::isfinite(l[t]) && l[t] > -5000.0f) ++valid;
+    if (valid != prompt_.tokens)
+      throw Error(-1, std::string(kWho) + "the prompt sidecar records " + std::to_string(prompt_.tokens) +
+                          " caption tokens but this model's logits have " + std::to_string(valid) +
+                          " valid tokens — the sidecar belongs to another prompt or build");
+  }
   return decodeGroundingDino(b, l, queries_, tokens_, prompt_, cfg_, static_cast<float>(src_w),
                              static_cast<float>(src_h));
 }

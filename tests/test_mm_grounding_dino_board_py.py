@@ -97,29 +97,45 @@ def test_all_three_cores_give_the_same():
 
 @model
 def test_zidane_and_bird_expectations():
-    """The other two images of the three-image reference set (bird.jpg, zidane.jpg),
-    where the float model's detections are known: zidane.jpg has two persons,
-    bird.jpg has one at a score near the fp16 two-stage topk boundary. The
-    board model must not hallucinate phrases there (the bus prompt never
-    fires: its float score is 0.02), and the best person on each image must
-    keep the float model's score to within the usual fp16 boundary budget."""
+    """The other two images of the three-image reference set, checked box by box.
+
+    zidane.jpg has two persons and bird.jpg one. The checked-in float references
+    are raw outputs, so decode them with the same rule as the task here: every
+    kept (query, phrase) must have a board counterpart of the same class, the
+    same count, score within 0.05 and IoU >= 0.97. In particular this catches a
+    query swap that keeps the top score but moves the box.
+    """
     ref = np.load(_MULTI_REF)
     det = rcdl.Engine(_MODEL).grounding_dino_detector(prompt(), backend="cpu")
     for image, refname in (("bird.jpg", 1), ("zidane.jpg", 2)):
         img = cv2.imread(os.path.join(_REPO, "data", "images", image))
         assert img is not None, image
+        h, w = img.shape[:2]
         got = rcdl.detect_grounding_dino(det, img)
         names = [det.prompt.label(d.class_id) for d in got]
         assert names.count("bus") == 0, (image, names)
         logits = ref[f"out0_{refname}"][0]
+        boxes = ref[f"out1_{refname}"][0]
         probs = 1.0 / (1.0 + np.exp(-np.clip(logits, -80.0, 80.0)))
-        want = float(probs[:, 1:2].max())
-        person = [d for d in got if det.prompt.label(d.class_id) == "person"]
-        assert person, image
-        assert max(d.score for d in person) == pytest.approx(want, abs=0.05), image
+        want = []
+        for phrase, (begin, end) in enumerate(([1, 2], [3, 4])):
+            scores = probs[:, begin:end].max(axis=1)
+            for query in np.nonzero(scores >= 0.35)[0]:
+                cx, cy, bw, bh = boxes[query] * [w, h, w, h]
+                want.append((phrase, float(scores[query]),
+                             max(0.0, float(cx - bw / 2)), max(0.0, float(cy - bh / 2)),
+                             min(float(w), float(cx + bw / 2)), min(float(h), float(cy + bh / 2))))
+        assert len(got) == len(want), (image, names, want)
+        assert all(d.score >= 0.35 and d.class_id in (0, 1) for d in got), image
+        for phrase, score, x1, y1, x2, y2 in want:
+            best = max((d for d in got if d.class_id == phrase),
+                       key=lambda d: _iou((d.x1, d.y1, d.x2, d.y2), (x1, y1, x2, y2)), default=None)
+            assert best is not None, (image, phrase)
+            assert _iou((best.x1, best.y1, best.x2, best.y2), (x1, y1, x2, y2)) > 0.97, (image, best)
+            assert best.score == pytest.approx(score, abs=0.05), (image, best)
         # every box lies inside the frame the model stretched onto 800 x 800
         for d in got:
-            assert 0 <= d.x1 < d.x2 <= img.shape[1] and 0 <= d.y1 < d.y2 <= img.shape[0], image
+            assert 0 <= d.x1 < d.x2 <= w and 0 <= d.y1 < d.y2 <= h, image
 
 
 @model

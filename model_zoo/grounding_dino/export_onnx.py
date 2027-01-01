@@ -37,8 +37,12 @@ dtype: the same coordinates rounded to float32, which is what the model runs
 on. This is the difference between a model that compiles and one that stops at
 its first deformable layer.
 
-Requires on the conversion host: torch, transformers (>= 4.45, for
-`GroundingDinoForObjectDetection`), onnx, onnxruntime, numpy.
+Requires on the conversion host: torch, onnx, onnxruntime, numpy, and
+transformers. GroundingDINO needs transformers >= 4.45
+(`GroundingDinoForObjectDetection`); the MM family needs >= 4.55, when
+`transformers.models.mm_grounding_dino` was added. The exporter mirrors private
+image-side modules and masks, so pin the tested torch/transformers versions in a
+conversion environment instead of relying on an unbounded latest release.
 
     python model_zoo/grounding_dino/export_onnx.py \
         --model IDEA-Research/grounding-dino-tiny \
@@ -258,6 +262,23 @@ def merge_labels(labels: list[str]) -> str:
     return ". ".join(label.strip().lower() for label in labels) + "."
 
 
+def validate_labels(labels: list[str]) -> list[str]:
+    """Clean and check the prompt phrases. Raises SystemExit (the CLI's error
+    path) on a phrase GroundingDINO's caption syntax cannot represent: a '.' or
+    '?' (it uses them to split phrases) or a line break (the sidecar is one
+    line per phrase). Returns the trimmed, non-empty phrases.
+    """
+    labels = [label.strip() for label in labels if label.strip()]
+    if not labels:
+        raise SystemExit("--labels needs at least one phrase")
+    for label in labels:
+        if "." in label or "?" in label:
+            raise SystemExit(f"label {label!r} contains '.' or '?': GroundingDINO uses them to separate phrases")
+        if "\n" in label or "\r" in label:
+            raise SystemExit(f"label {label!r} contains a line break, which the prompt sidecar cannot represent")
+    return labels
+
+
 def phrase_spans(token_ids: list[int], labels: list[str]) -> list[tuple[int, int]]:
     """Token span [begin, end) of each phrase in the tokenized caption.
 
@@ -359,11 +380,13 @@ class GroundingDinoImageOnly(nn.Module):
         # one on the two-stage encoder head); GroundingDINO's head does neither.
         self.contrastive_scale = cfg.d_model ** -0.5 if self.is_mm else 1.0
         if isinstance(model.class_embed, nn.ModuleList):
-            self.class_biases = [ce.bias for ce in model.class_embed]
+            # GroundingDINO's contrastive embedding has no bias at all; MM's
+            # has one learned scalar per decoder layer.
+            self.class_biases = [getattr(ce, "bias", None) for ce in model.class_embed]
         else:
             self.class_biases = None
         enc_head = getattr(self.base, "encoder_output_class_embed", None)
-        self.enc_class_bias = enc_head.bias if enc_head is not None else None
+        self.enc_class_bias = getattr(enc_head, "bias", None)
         self.register_buffer("text_features", text["text_features"])
         self.register_buffer("text_self_attention_masks", text["text_self_attention_masks"])
         self.register_buffer("position_ids", text["position_ids"])
@@ -492,7 +515,7 @@ class GroundingDinoImageOnly(nn.Module):
         for level in range(hidden_states.shape[1]):
             reference = init_reference_points if level == 0 else inter_references_points[:, level - 1]
             reference = torch.special.logit(reference, eps=1e-5)
-            bias = self.class_biases[level] if self.class_biases is not None else 0.0
+            bias = self.class_biases[level] if self.class_biases is not None and self.class_biases[level] is not None else 0.0
             outputs_class = contrastive_logits(
                 hidden_states[:, level], enc_text_hidden_state, text_token_mask, cfg.max_text_len,
                 self.contrastive_scale, bias,
@@ -576,8 +599,31 @@ def phrase_detections_of(logits, boxes, spans, box_thresh: float = 0.35, text_th
     return phrase_detections(logits, boxes, spans, box_thresh, text_thresh)
 
 
-def write_prompt_sidecar(path: str, labels: list[str], spans: list[tuple[int, int]]) -> None:
+def prompt_digest(labels: list[str], spans: list[tuple[int, int]]) -> int:
+    """FNV-1a of the canonical phrase lines, matching the C++ sidecar reader.
+
+    This is an integrity check for an edited or truncated sidecar, not a
+    signature binding the file to one particular exported model.
+    """
+    h = 1469598103934665603
+    for (begin, end), label in zip(spans, labels):
+        for byte in f"{begin} {end} {label.strip()}\n".encode("utf-8"):
+            h ^= byte
+            h = (h * 1099511628211) & 0xFFFFFFFFFFFFFFFF
+    return h
+
+
+def write_prompt_sidecar(path: str, labels: list[str], spans: list[tuple[int, int]], tokens: int = 0) -> None:
+    """Write the prompt sidecar RCDL reads beside the model.
+
+    ``tokens`` is the caption's non-padding token count (attention_mask sum),
+    which the detector checks against the model's valid-token pattern. The
+    digest covers the phrase lines. Older readers ignore the two headers.
+    """
     lines = ["# GroundingDINO prompt: <begin> <end> <label> (token span, end exclusive)"]
+    if tokens:
+        lines.append(f"# tokens: {int(tokens)}")
+    lines.append(f"# digest: 0x{prompt_digest(labels, spans):016x}")
     lines += [f"{b} {e} {label.strip()}" for (b, e), label in zip(spans, labels)]
     with open(path, "w", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
@@ -616,12 +662,7 @@ def main(argv=None) -> int:
 
     from transformers import AutoModelForZeroShotObjectDetection, AutoTokenizer
 
-    labels = [label.strip() for label in args.labels if label.strip()]
-    if not labels:
-        raise SystemExit("--labels needs at least one phrase")
-    for label in labels:
-        if "." in label or "?" in label:
-            raise SystemExit(f"label {label!r} contains '.' or '?': GroundingDINO uses them to separate phrases")
+    labels = validate_labels(args.labels)
 
     local_only = os.path.isdir(args.model)
     model = AutoModelForZeroShotObjectDetection.from_pretrained(args.model, local_files_only=local_only)
@@ -636,6 +677,12 @@ def main(argv=None) -> int:
 
     text = text_features(model, tokenizer, labels, max_len, hf_mod)
     spans = text["spans"]
+    ids_in_spans = [int(i) for b, e in spans for i in text["input_ids"][0, b:e].tolist()]
+    if 100 in ids_in_spans:  # BERT's [UNK]: the text tower cannot represent that prompt token.
+        unknown = [label for (b, e), label in zip(spans, labels)
+                   if 100 in text["input_ids"][0, b:e].tolist()]
+        print(f"warning: tokenizer maps part of {unknown!r} to [UNK]; both families use an English BERT "
+              "tokenizer and the text tower cannot ground terms it cannot tokenize — use English prompt terms")
     print(f"prompt: {merge_labels(labels)!r}  tokens: {int(text['attention_mask'].sum())}/{max_len}")
     for (b, e), label in zip(spans, labels):
         ids = text["input_ids"][0, b:e].tolist()
@@ -710,7 +757,7 @@ def main(argv=None) -> int:
     os.makedirs(os.path.dirname(os.path.abspath(args.out)) or ".", exist_ok=True)
     out_base = os.path.splitext(args.out)[0]
     sidecar = out_base + ".prompt.txt"
-    write_prompt_sidecar(sidecar, labels, spans)
+    write_prompt_sidecar(sidecar, labels, spans, int(text["attention_mask"].sum()))
     print(f"prompt sidecar: {sidecar}")
     if args.verify_tensors:
         write_export_tensors(args.verify_tensors, pixel_values, text, w_logits, w_boxes)

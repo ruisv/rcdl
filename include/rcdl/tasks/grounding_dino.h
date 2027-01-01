@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -57,11 +58,24 @@ struct PhraseSpan {
 struct GroundingDinoPrompt {
   std::vector<std::string> labels;
   std::vector<PhraseSpan> spans;
+  /// Optional sidecar header: the caption's non-padding token count (the
+  /// `attention_mask` sum the exporter baked into the text tower). 0 when the
+  /// sidecar predates the header. A detector checks it against the model's
+  /// valid-token pattern at postprocess, so a prompt from another build with
+  /// a different caption length is refused instead of silently mislabelled.
+  int tokens = 0;
+  /// Optional FNV-1a digest of the "<begin> <end> <label>\n" lines, written
+  /// by the exporter as "# digest: 0x...". Catches an edited or truncated
+  /// sidecar even when its token count still fits.
+  std::uint64_t digest = 0;
+  bool has_digest = false;
 
   /// Load `<model>.prompt.txt`: one phrase per line, `<begin> <end> <label>`;
   /// blank lines and `#` comments are ignored, the label runs to the end of
-  /// the line (phrases may contain spaces). Throws Error(-1) on a bad line, a
-  /// negative or empty span, or a file with no phrases.
+  /// the line (phrases may contain spaces). The recognised comment headers
+  /// "# tokens: N" and "# digest: 0x..." are checked: a bad header, a digest
+  /// that does not match the phrases, a negative or empty span, or a file
+  /// with no phrases throws Error(-1).
   static GroundingDinoPrompt fromFile(const std::string& path);
 
   /// Build from a phrase list and its token spans.

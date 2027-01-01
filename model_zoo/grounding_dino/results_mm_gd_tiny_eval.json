@@ -1,0 +1,224 @@
+{
+  "box_thresh_sweep": [
+    0.25,
+    0.3,
+    0.35,
+    0.4,
+    0.45,
+    0.5
+  ],
+  "detection_counts": {},
+  "images": [
+    "bus.jpg",
+    "bird.jpg",
+    "zidane.jpg"
+  ],
+  "iou_thresh": 0.5,
+  "model": "/home/linaro/mm-gd-src/mm_gd_tiny_person_bus_fp16.rnpu",
+  "negative_samples": {
+    "blank": {
+      "max_score": 0.0,
+      "num_detections": 0
+    },
+    "noise": {
+      "max_score": 0.0,
+      "num_detections": 0
+    }
+  },
+  "overall": {
+    "f1": 1.0,
+    "fn": 0,
+    "fp": 0,
+    "precision": 1.0,
+    "recall": 1.0,
+    "tp": 8,
+    "truth": 8
+  },
+  "per_image": {
+    "bird.jpg": {
+      "detections": {
+        "0.250": 1,
+        "0.300": 1,
+        "0.350": 1,
+        "0.400": 1,
+        "0.450": 1,
+        "0.500": 1
+      },
+      "thresh_rows": {
+        "0.250": {
+          "f1": 1.0,
+          "fn": 0,
+          "fp": 0,
+          "precision": 1.0,
+          "recall": 1.0,
+          "tp": 1
+        },
+        "0.300": {
+          "f1": 1.0,
+          "fn": 0,
+          "fp": 0,
+          "precision": 1.0,
+          "recall": 1.0,
+          "tp": 1
+        },
+        "0.350": {
+          "f1": 1.0,
+          "fn": 0,
+          "fp": 0,
+          "precision": 1.0,
+          "recall": 1.0,
+          "tp": 1
+        },
+        "0.400": {
+          "f1": 1.0,
+          "fn": 0,
+          "fp": 0,
+          "precision": 1.0,
+          "recall": 1.0,
+          "tp": 1
+        },
+        "0.450": {
+          "f1": 1.0,
+          "fn": 0,
+          "fp": 0,
+          "precision": 1.0,
+          "recall": 1.0,
+          "tp": 1
+        },
+        "0.500": {
+          "f1": 1.0,
+          "fn": 0,
+          "fp": 0,
+          "precision": 1.0,
+          "recall": 1.0,
+          "tp": 1
+        }
+      },
+      "truth_count": 1
+    },
+    "bus.jpg": {
+      "detections": {
+        "0.250": 5,
+        "0.300": 5,
+        "0.350": 5,
+        "0.400": 5,
+        "0.450": 4,
+        "0.500": 4
+      },
+      "thresh_rows": {
+        "0.250": {
+          "f1": 1.0,
+          "fn": 0,
+          "fp": 0,
+          "precision": 1.0,
+          "recall": 1.0,
+          "tp": 5
+        },
+        "0.300": {
+          "f1": 1.0,
+          "fn": 0,
+          "fp": 0,
+          "precision": 1.0,
+          "recall": 1.0,
+          "tp": 5
+        },
+        "0.350": {
+          "f1": 1.0,
+          "fn": 0,
+          "fp": 0,
+          "precision": 1.0,
+          "recall": 1.0,
+          "tp": 5
+        },
+        "0.400": {
+          "f1": 1.0,
+          "fn": 0,
+          "fp": 0,
+          "precision": 1.0,
+          "recall": 1.0,
+          "tp": 5
+        },
+        "0.450": {
+          "f1": 0.8888888888888888,
+          "fn": 1,
+          "fp": 0,
+          "precision": 1.0,
+          "recall": 0.8,
+          "tp": 4
+        },
+        "0.500": {
+          "f1": 0.8888888888888888,
+          "fn": 1,
+          "fp": 0,
+          "precision": 1.0,
+          "recall": 0.8,
+          "tp": 4
+        }
+      },
+      "truth_count": 5
+    },
+    "zidane.jpg": {
+      "detections": {
+        "0.250": 2,
+        "0.300": 2,
+        "0.350": 2,
+        "0.400": 2,
+        "0.450": 2,
+        "0.500": 2
+      },
+      "thresh_rows": {
+        "0.250": {
+          "f1": 1.0,
+          "fn": 0,
+          "fp": 0,
+          "precision": 1.0,
+          "recall": 1.0,
+          "tp": 2
+        },
+        "0.300": {
+          "f1": 1.0,
+          "fn": 0,
+          "fp": 0,
+          "precision": 1.0,
+          "recall": 1.0,
+          "tp": 2
+        },
+        "0.350": {
+          "f1": 1.0,
+          "fn": 0,
+          "fp": 0,
+          "precision": 1.0,
+          "recall": 1.0,
+          "tp": 2
+        },
+        "0.400": {
+          "f1": 1.0,
+          "fn": 0,
+          "fp": 0,
+          "precision": 1.0,
+          "recall": 1.0,
+          "tp": 2
+        },
+        "0.450": {
+          "f1": 1.0,
+          "fn": 0,
+          "fp": 0,
+          "precision": 1.0,
+          "recall": 1.0,
+          "tp": 2
+        },
+        "0.500": {
+          "f1": 1.0,
+          "fn": 0,
+          "fp": 0,
+          "precision": 1.0,
+          "recall": 1.0,
+          "tp": 2
+        }
+      },
+      "truth_count": 2
+    }
+  },
+  "ref": "/home/linaro/mm-gd-src/data/grounding_dino/mm_gd_tiny_person_bus_multi_ref.npz",
+  "ref_thresh": 0.35
+}

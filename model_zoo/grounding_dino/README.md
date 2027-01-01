@@ -48,8 +48,12 @@ token 数以内，并在每个短语自己的 span 上取分——即收尾分�
 
 ## 导出 ONNX
 
-在装有 `torch`、`transformers`（≥ 4.45，需有 `GroundingDinoForObjectDetection`）、
-`onnx`、`onnxruntime`（CPU 版要带 `GridSample`，如 1.32）和 `numpy` 的主机上：
+在装有 `torch`、`onnx`、`onnxruntime`（CPU 版要带 `GridSample`，如 1.32）和
+`numpy` 的主机上。GroundingDINO 要求 `transformers` ≥ 4.45
+（`GroundingDinoForObjectDetection`），**MM-Grounding-DINO 要求 ≥ 4.55**：
+`mm_grounding_dino` 模块在 4.54.1 中仍不存在，4.55.0 才加入。导出脚本会镜像
+HF 的私有图像侧模块和掩码，请在独立的转换环境里固定已验证的
+`torch`/`transformers` 版本，不要依赖无上限的最新版。
 
 ```bash
 python model_zoo/grounding_dino/export_onnx.py \
@@ -238,6 +242,8 @@ decoder 约 1.1 s，端到端约 13.2–13.5 s。rknn-toolkit2 2.5.0 的 GridSam
 更多（O365/GoldG/V3Det/Cap4M），各基准全面更高（tiny 的 COCO 0-shot 50.4 vs
 48.4，LVIS +12.6）。与 GroundingDINO 唯一的数学差异在对比头：匹配值除以
 `sqrt(d_model)` 并加每层一个可学习的 bias，导出器把它们折进烘焙常量。
+两个家族都使用英文 BERT 分词器；非英文或词表外提示词会得到 `[UNK]` 警告
+（或让导出结果静默变差），要用其他语言需换多语言文本塔，而不是只改标签文件。
 
 ```bash
 python model_zoo/grounding_dino/export_onnx.py \
@@ -256,9 +262,30 @@ PYTHONPATH=scripts python3 -m rnpu mm_gd_tiny_person_bus.onnx \
 `base_all`（Swin-B，window 12、depths 2,2,18,2）与各数据组合 checkpoint 走
 同一条命令，只换 `--model`：**主机侧导出与编译链已验证架构兼容**（用 `base_all`
 配置的随机权重：ONNX 导出 wrapper/ORT 形状同 tiny、数值有限；fp16 `.rnpu` 编译
-成功 6080 节点、1.46k NpuConv），但 Swin-B 的大特征图**尚未上板运行（未实测，
-无精度/耗时数据，也未用真实 checkpoint）**。板端模型、prompt 边车、任务类与
-GroundingDINO 的逐字节兼容。
+成功 6080 节点、1.46k NpuConv），但 Swin-B 的**真实结果尚未实测**——无真实
+checkpoint、无精度/耗时数据。板端模型、prompt 边车、任务类与 GroundingDINO 的
+逐字节兼容。
+
+**阻塞（`base_all` 真实权重获取）**：主机 HF 缓存
+`models--openmmlab-community--mm_grounding_dino_base_all` 里只有一个约
+808 MB 的 `*.incomplete` blob 与若干配置/分词器文件（snapshot 里的
+`config.json` 等为 0 字节），即 Swin-B 权重从未完整下载，无 safetensors、无
+可加载 checkpoint。主机 `C:` 仅剩约 2.5 GB，板端 `/dev/shm` 剩约 3.0 GB，而
+Swin-B 的导出 ONNX 预估远超这两个余量，故**本轮未下载/导出/上板**。
+
+**可执行步骤**（资源具备后，按顺序）：
+1. 下载真实权重：
+   `huggingface-cli download openmmlab-community/mm_grounding_dino_base_all`
+   （需约 1 GB 以上磁盘，并补全当前 `.incomplete` 的分片；先确保 `C:` 有 ≥ 6 GB）。
+2. 主机导出 ONNX + 真实 checkpoint 校验（命令同 tiny，`--model` 指向
+   `base_all` 的 safetensors；见上文导出与 `--verify-tensors`）。
+3. 主机编译 fp16 `.rnpu`（`python -m rnpu ...`；Swin-B 图更大，需确认主内存
+   与 onnxruntime 校准不超限）。
+4. 板端上板：拷贝 `.rnpu` 到 `/dev/shm`（或用网络盘），用
+   `tests/test_mm_grounding_dino_board_py.py` 与
+   `evaluate.py eval`/`bench` 对照浮点参考测精度与性能。
+5. 把结果（P/R/F1、单/三核耗时、峰值 RSS）回填到本节与
+   `results_mm_gd_tiny_*.json` 旁的 `results_mm_gd_base_*.json`。
 
 ### RK3588 实测（2027-01-01，192.168.111.3，RCDL 本分支源码构建，gcc 10.2.1）
 
@@ -267,18 +294,71 @@ GroundingDINO 的逐字节兼容。
 | `.rnpu`（fp16，单 NPU 核） | 4.45 s/帧（3 次：4.45 / 4.38 / 4.43 s），NPU 段 1.24 s —— 与 GroundingDINO tiny v7 同级 |
 | `rnpu.check`（bus.jpg，对浮点 ONNX） | logits cos **1.000000**（900×256 全量）；boxes 的离群项只出现在两阶段 topk 截断边界的低分查询上（与 GroundingDINO 同现象） |
 | `bus.jpg` 板端 E2E（`tests/test_mm_grounding_dino_board_py.py`） | **5/5 通过**：与浮点模型相同 5 个检测（4 person、1 bus，配对 IoU > 0.97、分数差 < 0.03）；三核与单核一致 |
-| `zidane.jpg` | 2 个 person：板端 `0.731`@[120,201,1154,720] / `0.645`@[747,41,1154,719]，浮点 `0.737`@[108,201,1041,720] / `0.677`@[674,41,1041,720]（分数差 ≤ 0.032，框坐标在 2px 内一致） |
-| `bird.jpg` | 出现与 GroundingDINO tiny 相同的 fp16 边界互换：板端检出 `person 0.545`@[238,64,396,337]，浮点 `person 0.548`@[386,173,642,911]（分数几乎相同，两阶段 topk 在截断边界换了一个查询）。三图参考 `data/grounding_dino/mm_gd_tiny_person_bus_multi_ref.npz` 由同一测试覆盖 |
+| `zidane.jpg` | 2 个 person：板端 `0.731`@[119.8,201.2,1154.3,719.6] / `0.645`@[746.8,40.8,1154.3,719.5]，浮点 `0.737`@[119.9,201.2,1154.2,719.6] / `0.677`@[747.1,40.8,1154.1,719.5]（分数差 ≤ 0.033，配对 IoU ≥ 0.998，坐标差 ≤ 0.4px） |
+| `bird.jpg` | 1 个 person：板端 `0.545`@[238.2,63.9,396.3,337.4]，浮点 `0.548`@[238.2,63.9,396.3,337.4]（IoU 0.995，分数差 0.003；单核与三核一致）。三图参考 `data/grounding_dino/mm_gd_tiny_person_bus_multi_ref.npz` 由同一测试逐框覆盖 |
 
 板端构建注意：gcc 10 的 libstdc++ 没有浮点 `std::to_chars`，本仓库
 `src/llm/json_text.h` 已加 `__cpp_lib_to_chars` 回退（pySci）。
 
 耗时分布（`--profile-all` 汇总，总 4465 ms）：NPU 段 1242 ms；融合注意力
 （6 层双向注意力，CPU 上的 MatMul/Transpose/Softmax 及其 CpuToNpu/NpuToCpu）
-约 1294 ms，占 ~29%。它走不了 NPU attention 有三个阻断点：融合 `M=13294` 超出
-`attn_hw` 上限 8191；第 0 层 `K^T` 因文本塔烘焙被 `ir.fold` 折成常量；第 1–5 层
-scores 有两个消费者（`Where` 与 `Transpose`），而 `_attention_rest` 要求恰好一个。
-要再提速需在 `scripts/rnpu/npu.py` 加双向注意力的识别路径，本分支未做。
+约 1294 ms，占 ~29%。它走不了 NPU attention 有三个阻断点（`scripts/rnpu/npu.py`）：
+
+1. 融合 `M=13294` 超出 `attn_hw`（`npu.py:220`）的硬上限 8191，返回 `None`，
+   于是 `_attention`（`npu.py:2961`）从不创建 attention Op，注意力以通用
+   MatMul/Softmax/Transpose 留在 CPU。
+2. 第 0 层 `K^T` 因文本塔被烘焙常量、被 `ir.fold` 折成常量，`_attention`
+   不再把整段当作两边都动态的注意力。
+3. 第 1–5 层 scores 有两个消费者（`Where` 与 `Transpose`），而
+   `_attention_rest`（`npu.py:3010`，`len(c) != 1` 即返回 None）要求恰好一个。
+
+**可执行的下一条路径**（本分支未实现，属正确性敏感的编译器特性）：支持 `M>8191`
+需要在编译器里做“查询列带分割”——softmax 沿 key 轴、逐查询独立，可把查询拆成
+若干宽度 ≤8191 的列带分别计算。具体改动：在 `npu.py` 为 `_attention` 增加
+`attn_hw` 超限时的列带分割检测，并在 `scripts/rnpu/__main__.py` 行 651/731 的
+attention 降级循环里按列带分发（每带一个 attention 算子，带间在 CPU 用 `Concat`
+合并回单一 scores/输出）。第二个阻断点需在识别路径里对“K 为常量”单独处理；
+第三个需放宽 `_attention_rest` 的单消费者限制或先在 `Split`/`Concat` 处分解。
+
+**上板前必须先验证**：本分支无 MM 真实权重/ONNX，无法在主机或板端端到端对照。
+先导出真实 MM ONNX（见上文导出命令），在主机用 `scripts/rnpu` 编译，再用
+`evaluate.py eval --ref data/grounding_dino/mm_gd_tiny_person_bus_multi_ref.npz`
+在板端把融合后的输出与浮点参考逐框对（P/R/F1），确认改装不破坏精度后再合入。
+
+### 可复现评测（`evaluate.py`）
+
+`model_zoo/grounding_dino/evaluate.py` 在板端对真实 `.rnpu` 做可复现的精度与
+性能测量，数据来自浮点参考张量（`--verify-tensors` 保存的
+`mm_gd_tiny_person_bus_multi_ref.npz`）与真实图像。两个子命令：
+
+```bash
+# 精度：阈值扫描 + IoU 匹配 + 负样本
+PYTHONPATH=build:python python model_zoo/grounding_dino/evaluate.py eval \
+    --model ~/mm-gd-src/mm_gd_tiny_person_bus_fp16.rnpu \
+    --ref ~/mm-gd-src/data/grounding_dino/mm_gd_tiny_person_bus_multi_ref.npz \
+    --images ~/mm-gd-src/data/images --out /dev/shm/mm_gd_eval.json
+# 性能：单/三核、冷/热、p50/p95、端到端、峰值 RSS
+PYTHONPATH=build:python python model_zoo/grounding_dino/evaluate.py bench \
+    --model ~/mm-gd-src/mm_gd_tiny_person_bus_fp16.rnpu \
+    --image ~/mm-gd-src/data/images/bus.jpg --out /dev/shm/mm_gd_bench.json
+```
+
+参考解码与 C++ 任务 `decodeGroundingDino` 完全一致：短语得分 = span 内最大
+sigmoid token 概率，`>=` 同时满足 text 与 box 阈值才保留，框按源图像素换回。
+`eval` 把浮点参考在名义阈值下解码为真值，把板端在扫描的 `box_thresh` 下的检测
+按同短语 IoU（默认 ≥ 0.5）贪心匹配，逐图统计 TP/FP/FN 与 precision/recall/F1，
+并在纯色与随机噪声图上统计误检。
+
+板上基线（2027-01-01，`192.168.111.3`，本分支源码构建，gcc 10.2.1）：
+`results_mm_gd_tiny_eval.json` / `results_mm_gd_tiny_bench.json`。
+
+| | |
+|---|---|
+| eval 整体（参考阈值 0.35，IoU≥0.5） | 真值 8（bus.jpg 5 + bird.jpg 1 + zidane.jpg 2），板端 8/8 TP，P=R=F1=1.0；纯色/噪声 0 检测 |
+| 阈值扫描 | box_thresh∈{0.25…0.50}。bus.jpg 在 ≥0.45 时 1 个 person 掉出（分数落入 [0.40,0.45)），recall 0.8 / F1 0.889；其余图与其余阈值全 1.0 |
+| bench 单核（core0，hot，10 次） | 中位 4461.6 ms，均值 4465.6 ms，p95 4518.1 ms；cold 4492.4 ms |
+| bench 三核（all，hot，10 次） | 中位 4037.2 ms，均值 4041.1 ms，p95 4119.2 ms；cold 4047.8 ms（三核约快 9.5%） |
+| 峰值 RSS | 1616.2 MB |
 
 ## 测试
 
