@@ -991,7 +991,8 @@ the version the rest of the registry is pinned to. The word-embedding table is
 268 MB as raw bf16 bits (`uint16`, decoded by a shift), or 536 MB as f32. The
 pure-python tokenizer and the text-encoding script are the next section.
 
-On the RK3588 (RCDL 0.13.0 bindings, 192.168.111.3): the fp16 build is 264 MB
+On the RK3588 (RCDL 0.13.0 bindings, 192.168.111.3; re-checked on 0.15.0 in
+the text-only section below with the same vectors): the fp16 build is 264 MB
 (3,529 nodes, 496 NpuConv, 24 Softmax) and lands cosine 0.999999 against the
 f32 reference on ten short queries, 0.999997–0.999998 on six long queries that
 fill the 128-token window, no NaN, 132.8 ms per query (engine 132.6 + table
@@ -1074,6 +1075,21 @@ the top-3 sets are identical, the largest score difference is 6.8e-4 and the
 smallest top-1 margin is 0.0637 (host) vs 0.0636 (board). The dataset is small
 and hand-built — it shows the pipeline works end to end, not that the model
 beats another one.
+
+Re-checked on the RCDL 0.15.0 runtime (the board's `/home/linaro/mm-gd-src`
+build, built from 0.15.0 source; the 0.13.0 bindings were what the first
+Chinese-CLIP/EG2 runs used and are not the current release): the same 8
+queries and 24 documents encode in 138.7 ms/query and 135.1 ms/document,
+tokenizer 0 mismatches, retrieval still 8/8 at top-1, and the vectors are
+bit-identical to the 0.13.0 run (max |Δ| 0.0). In a same-window A/B on 18
+queries × 3 reps the tower takes 140.3 ms/query on 0.15.0 vs 149.0 ms on
+0.13.0, both cosine 0.999998–0.999999 against the f32 reference. The board is
+shared: another session's `cmake --build -j8` on the same 8 cores pushed a
+0.15.0 reading to 320 ms, so the figures above are from a load-2.6 window.
+The Chinese-CLIP board E2E re-run on 0.15.0 reproduces its 0.13.0 output:
+10 queries in 405 ms (~40 ms each), query-table cosine 0.9988–0.9993, image
+tower 100.9–103.3 ms, same top-1 labels. The `.rnpu` format (3/4) is read by
+both runtimes; no recompilation was needed.
 
     # board, documents (queries use --kind query):
     python3 scripts/embeddinggemma2_text.py docs.npy --kind document \
