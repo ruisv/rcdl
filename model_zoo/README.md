@@ -106,6 +106,22 @@ for each one are in [`docs/MODELS.md`](../docs/MODELS.md).
 general-purpose runtime that loads any `.rknn` or `.rnpu`; the terms in this table
 apply to the weights and the compiled files.
 
+## Text embedding models (converted by script, not published here)
+
+Two text-side models are converted by the repository's own scripts instead of
+being published as builds: `google/embeddinggemma-2` (Apache-2.0 as its model
+card states; the text tower is 264 MB fp16 `.rnpu` + a 268 MB bf16
+word-embedding table + `tokenizer.json`) and OFA-Sys
+`chinese-clip-vit-base-patch16` (Apache-2.0; image tower 184 MB, text tower
+176 MB). Neither is prebuilt in `models/`; the `embeddinggemma2/*` rows in
+`scripts/fetch_models.sh` only fill from the conversion host. Otherwise run
+`scripts/embeddinggemma2_export.py` / `scripts/chinese_clip_export.py` against
+the Hugging Face download and compile with `scripts/rnpu` — steps and measured
+numbers are in `docs/MODELS.md` ("EmbeddingGemma 2's text tower on the board:
+a text-only semantic index" and "Chinese-CLIP: the text side is a query, not a
+table"). EmbeddingGemma 2's image side is not converted: it needs the Gemma 4
+vision tower and the text tower again over image soft tokens.
+
 ## Speech models
 
 Voice activity, Paraformer recognition and Matcha + Vocos synthesis are

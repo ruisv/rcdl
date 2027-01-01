@@ -101,6 +101,7 @@ from rcdl_py import (
     TextAngleClassifier,
     TextBox,
     TextDetector,
+    TextEmbedder,
     TextLine,
     TextOrientation,
     TextRecognizer,
@@ -290,11 +291,13 @@ __all__ = [
     "EmbedMatch",
     "EmbeddingBank",
     "ImageEmbedder",
+    "TextEmbedder",
     "decode_embedding",
     "embedding_dim_from_shape",
     "cosine_distance",
     "euclidean_distance",
     "embed",
+    "embed_text",
     # tasks: instance segmentation
     "InstanceMask",
     "InstanceSegConfig",
@@ -759,6 +762,25 @@ class Engine:
         """
         return ImageEmbedder(self._e, **kwargs)
 
+    def text_embedder(self, **kwargs) -> TextEmbedder:
+        """A TextEmbedder driving this Engine (a text tower: token embeddings +
+        attention mask -> NPU -> one vector).
+
+        The Engine is an EmbeddingGemma 2 text-tower build
+        (``scripts/embeddinggemma2_export.py`` + ``scripts/rnpu``): two float32
+        inputs, token embeddings ``[1, seq, hidden]`` (already looked up and
+        scaled by ``sqrt(hidden)``) and an attention mask ``[1, seq]`` (1 real
+        token, 0 pad), one output ``[1, 768]`` mean-pooled over the valid
+        tokens. The tokenizer and the word-embedding lookup stay with the
+        caller — ``scripts/embeddinggemma2_tokenizer.py`` and
+        ``embeddinggemma2_text.py``.
+
+        Keyword arguments: ``l2_normalize`` (default True), ``output_index``.
+        Raises when the Engine is not such a tower (wrong number of inputs,
+        shapes, or dtypes).
+        """
+        return TextEmbedder(self._e, **kwargs)
+
     def feature_extractor(self, **kwargs) -> FeatureExtractor:
         """A FeatureExtractor driving this Engine (XFeat sparse features).
 
@@ -1138,6 +1160,21 @@ def embed(embedder: ImageEmbedder, img, box=None, fmt: str = "bgr888") -> np.nda
     flat, w, h = _as_buffer(img, fmt)
     x1, y1, x2, y2 = box if box is not None else (0.0, 0.0, 0.0, 0.0)
     return embedder.embed(flat, w, h, fmt, x1, y1, x2, y2)
+
+
+def embed_text(embedder: TextEmbedder, inputs_embeds, attention_mask) -> np.ndarray:
+    """One text sequence through a text tower -> one vector.
+
+    ``inputs_embeds`` is float32 ``[1, seq, hidden]`` (the word-embedding rows
+    of the tokens, already scaled by ``sqrt(hidden)``) and ``attention_mask``
+    float32 ``[1, seq]`` (1 real token, 0 pad); both shapes are fixed by the
+    export. The tokenizer and the lookup are the caller's:
+    ``scripts/embeddinggemma2_tokenizer.py`` / ``embeddinggemma2_text.py``.
+    Returns float32 ``[dim]`` (768 for EmbeddingGemma 2), unit length by default.
+    """
+    te = np.ascontiguousarray(inputs_embeds, dtype=np.float32)
+    mask = np.ascontiguousarray(attention_mask, dtype=np.float32)
+    return embedder.embed(te, mask)
 
 
 def extract_features(extractor: FeatureExtractor, img) -> FeatureSet:
@@ -2135,4 +2172,3 @@ class KokoroTts:
 
     def set_voice(self, voice: str) -> None:
         self._t.set_voice(voice)
-

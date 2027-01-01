@@ -374,4 +374,71 @@ std::vector<float> ImageEmbedder::embed(const std::uint8_t* bgr, int width, int 
                y1, x2, y2);
 }
 
+// ---------------------------------------------------------------------------
+// TextEmbedder
+// ---------------------------------------------------------------------------
+
+TextEmbedder::TextEmbedder(Engine& engine, EmbedConfig cfg, int output_index)
+    : engine_(engine), cfg_(cfg), out_idx_(output_index) {
+  RCDL_REQUIRE(out_idx_ >= 0 && out_idx_ < engine_.numOutputs(),
+               "RCDL TextEmbedder: output index out of range");
+  RCDL_REQUIRE(engine_.numInputs() == 2,
+               ("RCDL TextEmbedder: the engine must have two inputs (token embeddings + attention "
+                "mask); this one has " + std::to_string(engine_.numInputs())).c_str());
+  const std::vector<int> tok = engine_.inputShape(0);
+  const std::vector<int> mask = engine_.inputShape(1);
+  RCDL_REQUIRE(tok.size() == 3 && tok[0] == 1 && tok[1] > 0 && tok[2] > 0,
+               ("RCDL TextEmbedder: input 0 must be [1, seq, hidden], got " +
+                describeShape(tok)).c_str());
+  RCDL_REQUIRE(mask.size() == 2 && mask[0] == 1 && mask[1] == tok[1],
+               ("RCDL TextEmbedder: input 1 must be [1, " + std::to_string(tok[1]) + "], got " +
+                describeShape(mask)).c_str());
+  // A token tower is a float model: the embeddings are real-valued vectors, so
+  // an int8/u8 export is not something this class can feed.
+  RCDL_REQUIRE(engine_.inputType(0) == TensorType::Float32 &&
+                   engine_.inputType(1) == TensorType::Float32,
+               "RCDL TextEmbedder: both inputs must be float32 (export the tower with float inputs)");
+  seq_ = tok[1];
+  hidden_ = tok[2];
+  dim_ = embeddingDimFromShape(engine_.outputShape(out_idx_));
+}
+
+std::vector<float> TextEmbedder::postprocess() const {
+  std::vector<float> scratch;
+  std::vector<int> shape;
+  const float* data = outputAsFloat(engine_, out_idx_, scratch, shape);
+  std::int64_t total = 1;
+  for (int d : shape) total *= (d > 0 ? d : 1);
+  RCDL_REQUIRE(total >= dim_,
+               ("RCDL embedding: output " + describeShape(shape) + " is smaller than the " +
+                std::to_string(dim_) + "-d embedding resolved at construction")
+                   .c_str());
+  return decodeEmbedding(data, dim_, cfg_);
+}
+
+std::vector<float> TextEmbedder::embed(const float* token_embeddings, const float* attention_mask) {
+  RCDL_REQUIRE(token_embeddings != nullptr, "RCDL TextEmbedder::embed: null token embeddings");
+  RCDL_REQUIRE(attention_mask != nullptr, "RCDL TextEmbedder::embed: null attention mask");
+  engine_.setInput(0, token_embeddings,
+                   static_cast<std::size_t>(seq_) * static_cast<std::size_t>(hidden_) *
+                       sizeof(float));
+  engine_.setInput(1, attention_mask, static_cast<std::size_t>(seq_) * sizeof(float));
+  engine_.infer();
+  return postprocess();
+}
+
+std::vector<float> TextEmbedder::embed(const std::vector<float>& token_embeddings,
+                                       const std::vector<float>& attention_mask) {
+  RCDL_REQUIRE(static_cast<int>(attention_mask.size()) == seq_,
+               ("RCDL TextEmbedder::embed: attention mask has " +
+                std::to_string(attention_mask.size()) + " values, the model takes " +
+                std::to_string(seq_)).c_str());
+  RCDL_REQUIRE(token_embeddings.size() ==
+                   static_cast<std::size_t>(seq_) * static_cast<std::size_t>(hidden_),
+               ("RCDL TextEmbedder::embed: token embeddings have " +
+                std::to_string(token_embeddings.size()) + " floats, the model takes " +
+                std::to_string(static_cast<std::size_t>(seq_) * hidden_)).c_str());
+  return embed(token_embeddings.data(), attention_mask.data());
+}
+
 }  // namespace rcdl

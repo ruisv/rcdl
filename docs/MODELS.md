@@ -73,6 +73,7 @@ rknn-toolkit2 2.3.2 from the airockchip model zoo.
 | `pp_doclayout_plus_l_800_fp16.rnpu` | document layout (PP-DocLayout_plus-L, RT-DETR-L); open NPU backend only | 800×800 u8 | rgb, **stretched** | `boxes[1,300,4]` + `logits[1,300,20]`, the 20 classes of `data/pp_doclayout_plus_l_labels.txt` (paragraph title, text, table, image, formula, header, footer, seal, chart ...); the published ONNX cut before its post-processing, x / 255 in the build. `engine.detr_detector(coco_category_ids=False)` |
 | `pp_doclayout_s_480_fp16.rnpu` | document layout, fast (PP-DocLayout-S, PicoDet-S); open NPU backend only | 480×480 u8 | rgb, **stretched** | `boxes[1,4789,4]` (x1, y1, x2, y2 in input pixels) + `scores[1,23,4789]` probabilities over the 23 classes of `data/pp_doclayout_s_labels.txt`; the export cut before its NMS, which runs on the CPU (IoU 0.6). ImageNet mean / std in the build. `engine.box_score_detector()` |
 | `rfdetr_seg_nano_312_fp16.rnpu` | instance seg, DETR (RF-DETR-Seg Nano); open NPU backend only | 312×312 u8 | rgb, **stretched** | `boxes[1,100,4]` + `logits[1,100,91]` (COCO category ids) + mask logits `[1,100,78,78]` over the whole input, resized bilinearly and kept where positive, within each box; no NMS. `engine.detr_segmenter()` |
+| `grounding_dino_tiny_person_bus_fp16.rnpu` | phrase detection (GroundingDINO tiny, prompt `person` / `bus`); open NPU backend only, prompt fixed at export | 800×800 u8 | rgb, **stretched** | `logits[1,900,256]` (pre-sigmoid token logits) + `boxes[1,900,4]` (cx, cy, w, h in 0..1); a phrase scores as the largest sigmoid over its token span, read from `<stem>.prompt.txt`; no NMS; `text_thresh` 0.25, `box_thresh` 0.35. ImageNet mean / std in the build. `engine.grounding_dino_detector()` |
 | `yolo26n-seg_rk3588.rknn` | instance seg | 640×640 u8 | rgb | 13 outputs, the v8-seg layout with 4-channel box branches. Prototypes are built from **all three scales**, not P3 alone |
 | `yolo26n-pose_rk3588.rknn` | pose | 640×640 u8 | rgb | 9 outputs: per scale box(4), cls(1, sigmoid on the CPU), keypoints(51) raw. **Decode with `kpt_decode="cell_relative_whole"`** — see below |
 | `yolo26n-obb_rk3588.rknn` | oriented boxes | 640×640 u8 | rgb | 9 outputs: per scale box(4), cls(15), angle(1). **The angle is in RADIANS** — decode with `angle_bias=0`, `angle_scale=1` |
@@ -901,6 +902,265 @@ through a host buffer and widens it rather than refusing — one class serving b
 input types, which matters precisely because the models that most need a float
 build (image-text towers, ViTs) are the ones int8 ruins.
 
+### Chinese-CLIP: the text side is a query, not a table
+
+SigLIP's zero-shot table answers one vocabulary. When the search the caller
+wants is free Chinese text against event snapshots — "没有戴安全帽的人" against
+a gallery of crops — the vocabulary changes per query list, and Chinese-CLIP
+ViT-B/16 (OFA-Sys, Apache-2.0, trained on ~200 million Chinese image-text
+pairs) is the lightest pair of towers for it: the image tower
+converts like any retrieval tower, and the text tower is 12 BERT-base layers
+whose vectors come out as a table per query list, from
+`scripts/chinese_clip_queries.py`, so the board keeps running exactly one
+model — the same shape as SigLIP, except the table is generated, not shipped.
+
+    python scripts/chinese_clip_export.py WEIGHTS OUT   # torch + transformers
+    PYTHONPATH=scripts python -m rnpu OUT/chinese_clip_b16_image_224.onnx \
+        chinese_clip_b16_image_224_fp16.rnpu --precision fp16 \
+        --input-type u8 --shape 1,3,224,224 \
+        --sample OUT/chinese_clip_b16_image_sample.npz
+    PYTHONPATH=scripts python -m rnpu OUT/chinese_clip_b16_text_layers.onnx \
+        chinese_clip_b16_text_layers_fp16.rnpu --precision fp16 \
+        --plain-inputs --shape 1,52,768 \
+        --sample OUT/chinese_clip_b16_text_sample.npz
+
+The image tower is 184 MB fp16 and takes a squashed 224x224 u8 RGB frame into
+`engine.embedder()` — no new task class, the SigLIP path unchanged. The text
+build starts at the token embeddings (`[1,52,768]`, the word-embedding Gather
+stays wherever the tokenizer runs, so the board needs no token-id input) and
+is 176 MB fp16. Both compile clean: attention fused per head, softmax along
+the token axis, no legalisation surprises. int8 is not part of this export —
+the image tower is a ViT, and SigLIP's int8 collapse above is exactly its
+failure mode.
+
+Measured on an RK3588 (RCDL 0.13.0 bindings, 2026-12-31): the image tower
+lands cosine 1.0000 against the f32 ONNX reference on four test frames at
+102–129 ms each; the text tower lands 0.999–1.000 against its reference on
+ten queries; the end-to-end search — board image vectors against board text
+vectors — ranks `bus.jpg` under `一辆公交车` and `bird.jpg` under `一只鸟`.
+
+The tokenizer no longer needs the host, and needs no torch anywhere:
+`scripts/chinese_clip_tokenizer.py` re-implements BERT's basic + WordPiece
+pipeline in pure python over the same vocab.txt — CJK chars spaced out,
+lowercase, NFD accent stripping, punctuation split, greedy longest match —
+byte-identical to transformers 4.57 on every query tested (Chinese, mixed
+English, fullwidth, punctuation, digits). On the board it feeds the
+word-embedding table (`emb_table.npy`, 61 MB fp32) into the fp16 tower
+directly: ten queries encoded on-board in ~420 ms total, vectors cosine
+0.9988–0.9993 against the host-built table, same top-1 on every image.
+The host query-table script has the same torch-free path (`--vocab-txt` +
+`--emb-table` + `--text-onnx`, onnxruntime for the tower), so a vocabulary
+refresh is possible on any machine.
+
+The W8 text build was tried and rejected (2026-01-01). The 12-layer tower
+compiles to 92 MB int8 (`--precision int8 --int8-linear`, 58-query
+calibration set from the same script, rknn-toolkit dataset format: one
+`.npy` per line), but the embedding direction drifts: cosine against the
+f32 reference is 0.63–0.70 (minmax), 0.65–0.71 with `--calib-method mse`,
+and `--bias-correct 8` changes nothing — the same collapse class as SigLIP's
+int8, 12 transformer layers of rounding accumulated into a unit-length
+vector. Core retrieval survived (bus→公交车, bird→鸟) but two of four images
+re-ordered their top-1, which a snapshot search cannot ship. The text tower
+stays fp16 at 176 MB; on an 8 GB board the fp16 pair plus word-embedding
+table (≈420 MB resident) fits, and the mixed `--fp16-ops` route exists but
+its leave-one-out search alone took over 30 minutes without finishing —
+not worth the compile for, at best, tens of MB saved.
+
+### EmbeddingGemma 2: a text tower that runs, and an image side that is another model
+
+The survey's next candidate after Chinese-CLIP was EmbeddingGemma 2
+(google/embeddinggemma-2, Apache-2.0, 2026-09): a 740M-parameter omni embedder —
+a 270M text tower (a 24-layer Gemma 4-style backbone of 130M plus a 262144×512
+word-embedding table) with a 170M vision tower and a 300M audio tower, one
+768-d space (Matryoshka 128/256/512/768). It was evaluated on 2027-01-01. The
+outcome: the text tower converts and runs on the RK3588, the image side is not
+a drop-in tower, and on our eight-image set the quality is at parity with
+Chinese-CLIP — not enough to pay for the image-side port.
+
+The text side is `scripts/embeddinggemma2_export.py`. It cuts the 24 layers
+after the word-embedding Gather: inputs `inputs_embeds [1,128,512]` (the
+embedding already looked up and scaled by sqrt(512)) and `attention_mask
+[1,128]`, one output `embedding [1,768]` — the mean pool over valid tokens of
+the final hidden state (the model projects each token, so pooling is linear;
+normalise in numpy). Queries carry the instruction prefix
+`task: search result | query: `; the Gemma SentencePiece tokenizer (262144)
+adds bos/eos. The f32 graph is 548 MB and onnxruntime agrees with torch at
+cosine 1.00000000 (max |d| 1e-4). An export needs a transformers with the
+`embedding_gemma2` implementation (5.20.2 here; 4.57.6 has none), which is not
+the version the rest of the registry is pinned to. The word-embedding table is
+268 MB as raw bf16 bits (`uint16`, decoded by a shift), or 536 MB as f32. The
+pure-python tokenizer and the text-encoding script are the next section.
+
+On the RK3588 (RCDL 0.13.0 bindings, 192.168.111.3; re-checked on 0.15.0 in
+the text-only section below with the same vectors): the fp16 build is 264 MB
+(3,529 nodes, 496 NpuConv, 24 Softmax) and lands cosine 0.999999 against the
+f32 reference on ten short queries, 0.999997–0.999998 on six long queries that
+fill the 128-token window, no NaN, 132.8 ms per query (engine 132.6 + table
+lookup 0.2; mean of 18 queries × 3 reps). The compiler warns that 17 of 48
+activation tables have less than 6× fp16 headroom on the sample, and the model
+card says to run bfloat16 or float32 and never float16; the tested inputs did
+not overflow, but the fixed 128-token export was not tried beyond that. The
+int8 build (`--precision int8 --int8-linear`, a 64-query domain calibration
+set) is 135 MB and lands cosine 0.9596–0.9858 (mean 0.9758) — better than
+Chinese-CLIP's int8 collapse but not free. It is not faster either (136.9 ms
+per query: at hidden 512 and 128 tokens the tower is dominated by CPU
+attention/PLE, not weight bandwidth), and on an 18-query × 8-image ranking it
+shrinks the top-1 margins about twofold (two non-target queries change their
+first image), so fp16 is the text build to keep.
+
+The image side is what makes this a different model rather than a second
+Chinese-CLIP. An image's vector is not the vision tower's output: the processor
+turns an image into `<|image|>` soft tokens (266 for bus.jpg, 252–272 across
+our eight frames), scatters them into `[<bos>, <|image|>…, <eoi>, <eos>]`, and
+the same 24-layer text tower runs over the ~270-token sequence before mean
+pooling. The board needs the Gemma 4 vision tower (170M, 16 layers of 16×16 patches, 2D
+position ids, 3×3 spatial pooling) plus a text-tower forward over the image soft
+tokens for every frame, a new preprocessing/task contract, and a fixed-grid
+export (the pooling strips a data-dependent number of padded tokens). That port
+was done as a feasibility check and is the next section but one: it works (host
+cosine 1.0, board 0.99998) yet the two graphs run 13.5–17.4 s per frame on the
+board, which no on-board search can pay for — so the verdict here stands.
+
+Quality: host fp32, the same 18 Chinese queries × 8 images as the Chinese-CLIP
+baseline (text with the query prefix, images through the processor; the
+SentenceTransformers 6.3 path agrees with our manual pooling at cosine ≈ 1.0
+for text and 0.9993 for the image). EmbeddingGemma 2 ranks the expected query
+first for 8 of 8 images; by query→image top-1 it is 7/9 against Chinese-CLIP's
+8/9 (EG2 misses 一辆公交车 by 0.007 and 一页英文论文 by 0.005, both to
+space_shuttle_224.jpg), while by image→query top-1 on the strict label it is
+8/8 against Chinese-CLIP's 6/8 (Chinese-CLIP picks a synonymous query for bird
+and space_shuttle; semantically both rank a correct query first on all eight).
+On this small, hand-built set the two are at parity, with EG2's margins often
+narrower. That does not justify replacing the Chinese-CLIP fp16 pair (184+176
+MB, one image tower at ~110 ms/frame) with EG2's two-stage image path.
+
+Verdict: keep Chinese-CLIP for on-board image search. EmbeddingGemma 2's text
+tower is a working text-only semantic index (evidence/message search): 264 MB
+fp16 + 268 MB table, 133 ms per 128-token query, cosine 0.999999. Its
+published MTEB/MMEB numbers are for the full model and were not re-run here.
+
+### EmbeddingGemma 2's text tower on the board: a text-only semantic index
+
+The text tower works without the image side. Two scripts close the loop:
+`scripts/embeddinggemma2_tokenizer.py` is the zero-dependency board tokenizer,
+and `scripts/embeddinggemma2_text.py` turns a list of texts into unit-length
+768-d vectors — on the host through onnxruntime over `eg2_text_128.onnx`, or on
+the board through `rcdl.Engine` over `eg2_text_128_fp16.rnpu`. It reads the
+model's own `tokenizer.json` and the scaled f32 table or the 268 MB bf16-bit
+table; query and document texts take the model card's prefixes
+(`task: search result | query: ` / `title: none | text: `), and each vector is
+the mean pool over valid tokens, L2-normalised.
+
+The tokenizer re-implements the fast tokenizer's pipeline: added tokens first
+(24 specials including `<bos>`, `<eos>`, `<|image|>`), ASCII space -> U+2581,
+BPE over the 514,906 merges (one pair per step, the best rank, leftmost on
+ties), byte fallback `<0xXX>` for characters with no vocabulary entry, then
+`<bos> + ids + <eos>`. Truncation follows the post-processor: it keeps the
+special tokens (`<bos> + first 126 + <eos>` at the 128-token window), and the
+padding mask marks the real tokens. Against transformers 5.20.2 on 664 texts
+— every query and calibration line in this work plus mixed Chinese/English,
+punctuation, digits, fullwidth, emoji, tabs/newlines, special tokens and
+500-character texts — ids, no-special ids, truncation and pad/mask are all
+zero mismatches. On the RK3588 the same 18-query set is 0 id / 0 mask
+mismatches at 0.19 ms per text; parsing tokenizer.json (32 MB, 262,144 vocab,
+514,906 merges) takes 1.8 s once at startup.
+
+Board E2E (192.168.111.3, RCDL 0.13.0 bindings, `rcdl.Engine` over the fp16
+.rnpu + bf16 table): 8 Chinese queries and 24 candidate documents (a hand-built
+set with close negatives; the gold document is unique per query) encode in
+142.4 ms/query and 137.1 ms/document, tokenizer and lookup included, and are
+L2-normalised. Against the host fp32 ONNX reference the vectors agree at cosine
+0.999996–0.999999; `rcdl.EmbeddingBank` over the 24 board document vectors
+returns the gold document at top-1 for 8 of 8 queries (the host f32 does too),
+the top-3 sets are identical, the largest score difference is 6.8e-4 and the
+smallest top-1 margin is 0.0637 (host) vs 0.0636 (board). The dataset is small
+and hand-built — it shows the pipeline works end to end, not that the model
+beats another one.
+
+Re-checked on the RCDL 0.15.0 runtime (the board's `/home/linaro/mm-gd-src`
+build, built from 0.15.0 source; the 0.13.0 bindings were what the first
+Chinese-CLIP/EG2 runs used and are not the current release): the same 8
+queries and 24 documents encode in 138.7 ms/query and 135.1 ms/document,
+tokenizer 0 mismatches, retrieval still 8/8 at top-1, and the vectors are
+bit-identical to the 0.13.0 run (max |Δ| 0.0). In a same-window A/B on 18
+queries × 3 reps the tower takes 140.3 ms/query on 0.15.0 vs 149.0 ms on
+0.13.0, both cosine 0.999998–0.999999 against the f32 reference. The board is
+shared: another session's `cmake --build -j8` on the same 8 cores pushed a
+0.15.0 reading to 320 ms, so the figures above are from a load-2.6 window.
+The Chinese-CLIP board E2E re-run on 0.15.0 reproduces its 0.13.0 output:
+10 queries in 405 ms (~40 ms each), query-table cosine 0.9988–0.9993, image
+tower 100.9–103.3 ms, same top-1 labels. The `.rnpu` format (3/4) is read by
+both runtimes; no recompilation was needed.
+
+    # board, documents (queries use --kind query):
+    python3 scripts/embeddinggemma2_text.py docs.npy --kind document \
+        --tokenizer tokenizer.json --emb-table eg2_emb_table_bf16.npy \
+        --rnpu eg2_text_128_fp16.rnpu --rnpu-lib <site-packages> \
+        --queries-file docs.txt
+
+The export is fixed at 128 tokens and the tower is the fp16 build (see above);
+texts longer than that are cut at the window (the model's own 8K context would
+need a longer export and a re-run of the fp16 range check). One run of the
+script encodes however many texts are given; the board work directory
+/home/linaro/eg2 holds tokenizer.json, the table, the .rnpu and the verification
+scripts.
+
+### EmbeddingGemma 2's image side: a vision tower plus the text tower over soft tokens
+
+The image side of EmbeddingGemma 2 was ported as a feasibility check, though it
+is not taken for on-board image search. An image's vector is the SAME text tower
+run over the image's soft tokens: the Gemma 4 vision tower (16 layers, 16×16
+patches, 2-D axial RoPE, 3×3 spatial pooling) turns the image into 280 tokens in
+the text tower's 512-d space, the processor's `<|image|>` boundary tokens and the
+280 soft tokens go into the text tower, and its mean pool is the vector.
+
+Two graphs, because the text tower over image tokens is longer than the short
+text window (284 tokens vs 128):
+
+  eg2_vision_280.onnx   pixel_values [1,2520,768] f32 (the processor's output:
+                        2520 = 280·3·3 patch pixels; pads are zero) +
+                        image_position_ids [1,2520,2] f32 (integer patch positions,
+                        -1 = pad) -> soft [1,280,512] f32 (one vector per 3×3 patch
+                        group, scaled by sqrt(768), projected 768->512) and
+                        soft_mask [1,280] f32 (1 for a group the reference pooler
+                        keeps: 266 for bus.jpg).
+  eg2_text_284.onnx     inputs_embeds [1,284,512] + attention_mask [1,284] ->
+                        [1,768] (mean pool over valid tokens; position_ids =
+                        cumsum(mask)-1).
+
+The f32 graphs are 671.7 MB and 548.6 MB; the fp16 `.rnpu` builds are 358 MB
+(3,492 NpuConv) and 264 MB (3,620 NpuConv). The token ids are BOS=2,
+BOI(`<|image|>`)=255,999, EOI(`<image|>`)=258,882, EOS=1; the pipeline assembles
+`[<bos>, <|image|>, the valid soft tokens, padding slots (mask 0), <image|>, <eos>]`
+and mean-pools. Two scripts drive it: `scripts/embeddinggemma2_image_export.py`
+(export + a built-in ORT-vs-torch check) and `scripts/embeddinggemma2_image.py`
+(run it on the host through onnxruntime or on the board through `rcdl.Engine`;
+`--inputs` with the processor's tensors, or `--images` with a built-in PIL
+preprocessing).
+
+Host onnxruntime over the two graphs vs the full model (EmbeddingGemma2Model over
+the processor's output) is cosine 1.00000000 on bus.jpg and 1.0 on all eight eval
+images. On the RK3588 (RCDL 0.15.0) the fp16 builds land cosine min 0.999981 /
+mean 0.99999 on the same eight, norm 1, no NaN — the chain is numerically sound.
+But each image takes 13.5–17.4 s: the 358 MB vision tower in fp16 on the board's
+CPU/PL path plus the 284-token text tower. That is two orders of magnitude over
+Chinese-CLIP's ~110 ms image tower, so on-board image search keeps Chinese-CLIP
+fp16 and EmbeddingGemma 2 stays the text-only semantic index of the last section.
+The compiler warns that several activation tables have less than 6× fp16 headroom
+on the sample, so the sample must carry the widest range the model will see or a
+further input gives NaN.
+
+    # host export (needs a transformers with gemma4 + embedding_gemma2, 5.20.2 here)
+    python3 scripts/embeddinggemma2_image_export.py WEIGHTS_DIR OUT_DIR --image bus.jpg
+    # board run (processor tensors as .npz, or --images for PIL preprocessing)
+    python3 scripts/embeddinggemma2_image.py img8.npy \
+        --vision-graph eg2_vision_280_fp16.rnpu --text-graph eg2_text_284_fp16.rnpu \
+        --emb-table eg2_emb_table_bf16.npy --inputs bus.jpg.npz bird.jpg.npz ...
+
+The ONNX and the fp16 `.rnpu` graphs are large and are not in this repository; the
+converts are run from the conversion host. The processor's input tensors for the
+eight eval images are produced by a generator script (`make_img_inputs.py`, not
+committed).
 ### Three recognisers, and what they disagree about
 
 `ppocrv6_medium_rec` needed the same treatment as v5 — its softmax is 18710-way,
@@ -1013,6 +1273,32 @@ and `engine.box_score_detector()` thresholds the boxes and runs the NMS per
 class on the CPU (IoU 0.6, the export's own value), on the boxes scaled back
 to the image as PaddleDetection does. In its row above, both sides ran the
 same threshold and NMS (on the boxes in the input's pixels).
+
+### GroundingDINO: phrase detection with the prompt baked in
+
+GroundingDINO (IDEA-Research's tiny build, Apache-2.0: Swin-T backbone,
+900 queries, 256 text tokens, 800×800) scores each query against the **tokens
+of a text prompt** rather than a fixed class list. RCDL runs it on the open
+NPU backend as `engine.grounding_dino_detector()`. Its text tower is BERT, so
+the export runs the text tower once on the host and folds the prompt's text
+features, token mask, position ids and text self-attention mask into an
+image-only graph (`pixel_values[1,3,800,800]` → `logits[1,900,256]`,
+`pred_boxes[1,900,4]`); a different prompt is a new export. The token span of
+each phrase cannot be recovered from the file, so the exporter writes it as
+`<stem>.prompt.txt` (`<begin> <end> <label>` per line) beside the model, and
+the detector refuses a sidecar whose spans do not fit the model's token count.
+
+The image is stretched, as trained; a phrase scores as the largest sigmoid
+among its tokens, and becomes a detection when it reaches both `text_thresh`
+(0.25) and `box_thresh` (0.35). No NMS. On `bus.jpg` with the prompt
+`person bus` the fp16 `.rnpu` returns the float model's 5 detections
+(4 person, 1 bus; boxes IoU 0.9928–0.9970, within 1 px, scores within 0.062).
+Of the 48 deformable-attention `GridSample` nodes and the fusion attention's
+reshape / transpose traffic, much stays on the CPU: on an RK3588 with one NPU
+core one 800×800 frame takes about 4.45 s (6.8 s before the export's attention
+rewrite; NPU under 1.3 s). It is an end-to-end conversion, not a real-time
+build; [`model_zoo/grounding_dino/`](../model_zoo/grounding_dino/README.md)
+has the export, compile and optimization steps.
 
 ### RTMO: one-stage pose in two builds
 

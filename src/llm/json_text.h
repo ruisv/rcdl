@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 
 #include "json.h"
@@ -17,14 +18,36 @@
 
 namespace rcdl::llm::json_text {
 
+/// x in scientific form ("d.ddde+XX"), the shortest digits that read back as it —
+/// what `std::to_chars(..., chars_format::scientific)` writes. gcc 10's
+/// libstdc++ has no floating-point to_chars (gcc 11 got it), so there the
+/// digits come from the shortest %.*e that strtod reads back as x, with
+/// mantissa zeros trimmed.
+inline std::string pySci(double x) {
+  char buf[64];
+#if defined(__cpp_lib_to_chars) && __cpp_lib_to_chars >= 201611L
+  const auto r = std::to_chars(buf, buf + sizeof buf, x, std::chars_format::scientific);
+  return std::string(buf, r.ptr);
+#else
+  for (int prec = 15; prec <= 16; ++prec) {
+    std::snprintf(buf, sizeof buf, "%.*e", prec, x);
+    if (std::strtod(buf, nullptr) == x) break;
+  }
+  std::string s(buf);
+  const size_t e = s.find('e');
+  size_t last = e;
+  while (last > 2 && s[last - 1] == '0') --last;
+  if (last > 2 && s[last - 1] == '.') --last;
+  return s.substr(0, last) + s.substr(e);
+#endif
+}
+
 /// repr() of a float: the shortest digits that read back as it, with an exponent below 1e-4 and
 /// from 1e16 on.
 inline std::string pyFloat(double x) {
   if (std::isnan(x)) return "NaN";  // (json.dumps' words)
   if (std::isinf(x)) return x < 0 ? "-Infinity" : "Infinity";
-  char buf[64];
-  const auto r = std::to_chars(buf, buf + sizeof buf, x, std::chars_format::scientific);
-  std::string s(buf, r.ptr);  // d.ddde+XX
+  std::string s = pySci(x);  // d.ddde+XX
   const std::string sign = s[0] == '-' ? "-" : "";
   if (!sign.empty()) s.erase(0, 1);
   const size_t e = s.find('e');

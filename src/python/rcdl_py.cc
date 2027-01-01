@@ -2739,6 +2739,58 @@ NB_MODULE(rcdl_py, m) {
         return std::string(rcdl::backendName(e.lastBackend()));
       });
 
+  nb::class_<rcdl::TextEmbedder>(m, "TextEmbedder")
+      .def(
+          "__init__",
+          [](rcdl::TextEmbedder* self, nb::handle engine_arg, bool l2_normalize,
+             int output_index) {
+            rcdl::Engine& engine = engineFrom(engine_arg);
+            rcdl::EmbedConfig cfg;
+            cfg.l2_normalize = l2_normalize;
+            new (self) rcdl::TextEmbedder(engine, cfg, output_index);
+          },
+          "engine"_a, "l2_normalize"_a = true, "output_index"_a = 0, nb::keep_alive<1, 2>())
+      .def(
+          "embed",
+          [](rcdl::TextEmbedder& e, const Contig& token_embeddings, const Contig& attention_mask) {
+            const float* te = floatData(token_embeddings, "TextEmbedder.embed");
+            const float* mask = floatData(attention_mask, "TextEmbedder.embed");
+            if (elemCount(token_embeddings) !=
+                static_cast<std::size_t>(e.seq()) * static_cast<std::size_t>(e.hidden())) {
+              throw std::invalid_argument(
+                  "TextEmbedder.embed: inputs_embeds must hold seq*hidden = " +
+                  std::to_string(static_cast<std::size_t>(e.seq()) * e.hidden()) + " floats");
+            }
+            if (elemCount(attention_mask) != static_cast<std::size_t>(e.seq())) {
+              throw std::invalid_argument("TextEmbedder.embed: attention_mask must hold seq = " +
+                                          std::to_string(e.seq()) + " floats");
+            }
+            std::vector<float> out;
+            {
+              nb::gil_scoped_release nogil;  // NPU infer
+              out = e.embed(te, mask);
+            }
+            return ownedArray<float>(out.data(), {out.size()});
+          },
+          "inputs_embeds"_a, "attention_mask"_a,
+          "One sequence through the text tower: token embeddings [1,seq,hidden] (already looked "
+          "up and scaled) and a [1,seq] float mask (1 real token, 0 pad); returns one unit-length "
+          "vector when l2_normalize is on")
+      .def(
+          "postprocess",
+          [](const rcdl::TextEmbedder& e) {
+            std::vector<float> out;
+            {
+              nb::gil_scoped_release nogil;
+              out = e.postprocess();
+            }
+            return ownedArray<float>(out.data(), {out.size()});
+          },
+          "Decode the bound output as it stands (after the caller ran the Engine)")
+      .def_prop_ro("dim", &rcdl::TextEmbedder::dim)
+      .def_prop_ro("seq", &rcdl::TextEmbedder::seq)
+      .def_prop_ro("hidden", &rcdl::TextEmbedder::hidden);
+
   // --- instance segmentation ------------------------------------------------------
   nb::class_<rcdl::InstanceMask>(m, "InstanceMask")
       .def_ro("x1", &rcdl::InstanceMask::x1)
