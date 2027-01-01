@@ -2356,8 +2356,18 @@ void Model::run() {
         b->syncToDevice();
       }
   }
+  // Debugging: print every step (NPU segment or CPU operator) before it runs,
+  // so a run that hangs shows the last step it reached.
+  static const bool trace = std::getenv("RCDL_NPU_TRACE") != nullptr;
+  size_t step_i = 0;
+  const size_t step_n = p.steps.size();
   for (Impl::Step& s : p.steps) {
     const double a = nowUs();
+    if (trace) {
+      std::fprintf(stderr, "rcdl trace: step %zu/%zu %s\n", step_i, step_n, s.what.c_str());
+      std::fflush(stderr);
+    }
+    ++step_i;
     try {
       if (poison && !s.prog)
         for (size_t k = 0; k < s.in.size(); ++k) {
@@ -2415,6 +2425,10 @@ void Model::run() {
     if (s.prog) p.npu_us += s.us;
   }
   p.run_us = nowUs() - t0;
+  if (trace) {
+    std::fprintf(stderr, "rcdl trace: done %zu steps\n", step_n);
+    std::fflush(stderr);
+  }
   for (Impl::Step& s : p.steps) {
     s.us_runs[p.runs % kProfileRuns] = float(s.us);
     s.dyn_runs[p.runs % kProfileRuns] = float(s.dyn_us);
