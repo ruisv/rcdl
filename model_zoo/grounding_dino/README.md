@@ -302,28 +302,46 @@ Swin-B 的导出 ONNX 预估远超这两个余量，故**本轮未下载/导出/
 
 耗时分布（`--profile-all` 汇总，总 4465 ms）：NPU 段 1242 ms；融合注意力
 （6 层双向注意力，CPU 上的 MatMul/Transpose/Softmax 及其 CpuToNpu/NpuToCpu）
-约 1294 ms，占 ~29%。它走不了 NPU attention 有三个阻断点（`scripts/rnpu/npu.py`）：
+约 1294 ms，占 ~29%。这部分能否上 NPU 由 `scripts/rnpu/npu.py::_attention`
+识别，本分支做了两件事：
 
-1. 融合 `M=13294` 超出 `attn_hw`（`npu.py:220`）的硬上限 8191，返回 `None`，
-   于是 `_attention`（`npu.py:2961`）从不创建 attention Op，注意力以通用
-   MatMul/Softmax/Transpose 留在 CPU。
-2. 第 0 层 `K^T` 因文本塔被烘焙常量、被 `ir.fold` 折成常量，`_attention`
-   不再把整段当作两边都动态的注意力。
-3. 第 1–5 层 scores 有两个消费者（`Where` 与 `Transpose`），而
-   `_attention_rest`（`npu.py:3010`，`len(c) != 1` 即返回 None）要求恰好一个。
+**① 已实现：查询列带分割（`M>8191` 的标准注意力现在能融合）。**
+`attn_hw`（`npu.py:220`）只把 `2≤M≤8191` 当作一行像素，`M=13294` 超限回
+`None`，于是 `_attention` 从不建 attention Op。现已新增 `attn_bands(M)`
+（`npu.py`）把 M 个查询拆成若干宽度 ≤8191、逐查询独立的列带，并把
+`__main__.py` 的 plain attention 发射改为按列带循环（每带一个完整 attention
+段，Q 行偏移与输出写回偏移按带累加；softmax 沿 key 轴、逐查询独立，故分带
+在数学上等价）。该改动**只对 `M>8191` 生效**：`M≤8191` 仍返回单带
+`[(0,M)]`，发射的 tensor 名与节点与原路径逐字一致（用合成 `M=13294` 标准
+注意力在主机编译验证：成功发射 2 个 band，32 节点；`M=400` 单带 16 节点且
+无 band 后缀；`git diff` 下原路径未变）。
 
-**可执行的下一条路径**（本分支未实现，属正确性敏感的编译器特性）：支持 `M>8191`
-需要在编译器里做“查询列带分割”——softmax 沿 key 轴、逐查询独立，可把查询拆成
-若干宽度 ≤8191 的列带分别计算。具体改动：在 `npu.py` 为 `_attention` 增加
-`attn_hw` 超限时的列带分割检测，并在 `scripts/rnpu/__main__.py` 行 651/731 的
-attention 降级循环里按列带分发（每带一个 attention 算子，带间在 CPU 用 `Concat`
-合并回单一 scores/输出）。第二个阻断点需在识别路径里对“K 为常量”单独处理；
-第三个需放宽 `_attention_rest` 的单消费者限制或先在 `Split`/`Concat` 处分解。
+**② 已核实仍阻塞：MM/tiny 的注意力本身不能被 `_attention` 增量融合。** 用
+主机 tiny ONNX（`gd_tiny_person_bus.onnx`，同架构、M=13294）实查图结构：
+- 多模态 `encoder_attn`（6 层）是**可变形注意力**：`value_proj→Where`、
+  `sampling_offsets→Div`、`attention_weights→Softmax`、`output_proj`，其
+  scores 并非 `Q@K^T`，`_attention` 的 `MatMul→Softmax→MatMul` 模式本就
+  匹配不上（也不是 `attention_weights` 那条 `MatMul→Add→Reshape→Softmax`
+  链，因为它在 `Reshape` 后才有单消费者的 Softmax 且 K 是常量）。
+- `self_attn` / `encoder_attn_text`（各 6 层）是标准 `Q@K^T`，原始 ONNX 里
+  K 是动态的（`encoder_attn_text/key` 仍经 `MatMul→Reshape→Transpose`），但
+  ① `M=13294` 超出 8191（其文本键经 `ir.fold` 后可能折成常量，触发
+  `_matmul_dyn` 的 `g.is_const` 拒绝），② 解码器自注意力往往带 mask，scores
+  会有多个消费者或被 `Where` 遮挡，`_attention_rest`（要求恰好一个 Softmax
+  消费者）会拒绝。
 
-**上板前必须先验证**：本分支无 MM 真实权重/ONNX，无法在主机或板端端到端对照。
-先导出真实 MM ONNX（见上文导出命令），在主机用 `scripts/rnpu` 编译，再用
-`evaluate.py eval --ref data/grounding_dino/mm_gd_tiny_person_bus_multi_ref.npz`
-在板端把融合后的输出与浮点参考逐框对（P/R/F1），确认改装不破坏精度后再合入。
+**这意味着**：即使 ① 已实现，`self_attn`/`encoder_attn_text`/`encoder_attn`
+三者在这两个模型里仍留在 CPU（分别被 mask/常量 K/可变形结构挡住），板端
+实测的 1294 ms 不会因本项目单独下降。要真正提速需在编译器里额外「识别并
+折叠文本塔 K 常量」+「放宽/分解多消费者 scores」+「为可变形注意力建专用
+识别路径」，三者都是正确性敏感且无 MM 真实权重端到端可对照的工作，故本分支
+只实现了通用且可验证的 ①（列带分割），并把 ② 的图级证据记录在
+`tests/test_rnpu_attn_bounds.py` 与本节。
+
+**上板前必须先验证**：若日后实现 ②，先导出真实 MM ONNX（见上文导出命令），
+在主机用 `scripts/rnpu` 编译，再用 `evaluate.py eval --ref
+data/grounding_dino/mm_gd_tiny_person_bus_multi_ref.npz` 在板端把融合后的
+输出与浮点参考逐框对（P/R/F1），确认改装不破坏精度后再合入。
 
 ### 可复现评测（`evaluate.py`）
 
