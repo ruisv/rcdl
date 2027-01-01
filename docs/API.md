@@ -882,6 +882,31 @@ result. Vectors are unit length, so `rcdl.cosine_similarity` is a dot product an
 
 ---
 
+## Embedding a text (and an image) as a unit vector
+
+```python
+tower = rcdl.Engine("models/eg2_text_128_fp16.rnpu").text_embedder()
+# tokenise, look up and scale the word embeddings on the host (EmbeddingGemma 2:
+# scripts/embeddinggemma2_tokenizer.py + embeddinggemma2_text.py), then:
+vec = rcdl.embed_text(tower, inputs_embeds, attention_mask)   # (768,) unit length
+```
+
+`Engine.text_embedder()` wraps an EmbeddingGemma 2 text-tower build
+(`scripts/embeddinggemma2_export.py` + `scripts/rnpu`): a graph with two
+float32 inputs — token embeddings `[1,seq,hidden]` (already looked up and
+scaled by sqrt(hidden)) and an attention mask `[1,seq]` (1 real token, 0 pad)
+— and one `[1,768]` mean-pooled output. Constructing it checks the contract
+(two float32 inputs, `[1,seq,hidden]` and `[1,seq]` with the same seq) and
+resolves seq/hidden from the graph, so a mis-exported graph or an image tower
+fails there. `rcdl.embed_text(tower, te, mask)` runs it and returns the
+L2-normalised `[dim]` vector (unit length by default). The tokenizer and the
+word-embedding table stay with the caller; the C++ side holds no tokenizer
+format and no 262144-word vocabulary. Keyword arguments: `l2_normalize`
+(default True), `output_index`. Measured on the RK3588 (RCDL 0.15.0): see
+docs/MODELS.md, "EmbeddingGemma 2's text tower on the board".
+
+---
+
 ## Open-vocabulary detection
 
 ```python

@@ -1013,12 +1013,13 @@ Chinese-CLIP. An image's vector is not the vision tower's output: the processor
 turns an image into `<|image|>` soft tokens (266 for bus.jpg, 252–272 across
 our eight frames), scatters them into `[<bos>, <|image|>…, <eoi>, <eos>]`, and
 the same 24-layer text tower runs over the ~270-token sequence before mean
-pooling. The board would need the Gemma 4 vision tower (170M, 16 layers of
-16×16 patches, 2D position ids, 3×3 spatial pooling) plus a text-tower forward
-over the image soft tokens for every frame, a new preprocessing/task contract,
-and a fixed-grid export (the pooling strips a data-dependent number of padded
-tokens). That port was not done; the host evaluation is here to say whether
-it would be worth doing.
+pooling. The board needs the Gemma 4 vision tower (170M, 16 layers of 16×16 patches, 2D
+position ids, 3×3 spatial pooling) plus a text-tower forward over the image soft
+tokens for every frame, a new preprocessing/task contract, and a fixed-grid
+export (the pooling strips a data-dependent number of padded tokens). That port
+was done as a feasibility check and is the next section but one: it works (host
+cosine 1.0, board 0.99998) yet the two graphs run 13.5–17.4 s per frame on the
+board, which no on-board search can pay for — so the verdict here stands.
 
 Quality: host fp32, the same 18 Chinese queries × 8 images as the Chinese-CLIP
 baseline (text with the query prefix, images through the processor; the
@@ -1104,6 +1105,62 @@ script encodes however many texts are given; the board work directory
 /home/linaro/eg2 holds tokenizer.json, the table, the .rnpu and the verification
 scripts.
 
+### EmbeddingGemma 2's image side: a vision tower plus the text tower over soft tokens
+
+The image side of EmbeddingGemma 2 was ported as a feasibility check, though it
+is not taken for on-board image search. An image's vector is the SAME text tower
+run over the image's soft tokens: the Gemma 4 vision tower (16 layers, 16×16
+patches, 2-D axial RoPE, 3×3 spatial pooling) turns the image into 280 tokens in
+the text tower's 512-d space, the processor's `<|image|>` boundary tokens and the
+280 soft tokens go into the text tower, and its mean pool is the vector.
+
+Two graphs, because the text tower over image tokens is longer than the short
+text window (284 tokens vs 128):
+
+  eg2_vision_280.onnx   pixel_values [1,2520,768] f32 (the processor's output:
+                        2520 = 280·3·3 patch pixels; pads are zero) +
+                        image_position_ids [1,2520,2] f32 (integer patch positions,
+                        -1 = pad) -> soft [1,280,512] f32 (one vector per 3×3 patch
+                        group, scaled by sqrt(768), projected 768->512) and
+                        soft_mask [1,280] f32 (1 for a group the reference pooler
+                        keeps: 266 for bus.jpg).
+  eg2_text_284.onnx     inputs_embeds [1,284,512] + attention_mask [1,284] ->
+                        [1,768] (mean pool over valid tokens; position_ids =
+                        cumsum(mask)-1).
+
+The f32 graphs are 671.7 MB and 548.6 MB; the fp16 `.rnpu` builds are 358 MB
+(3,492 NpuConv) and 264 MB (3,620 NpuConv). The token ids are BOS=2,
+BOI(`<|image|>`)=255,999, EOI(`<image|>`)=258,882, EOS=1; the pipeline assembles
+`[<bos>, <|image|>, the valid soft tokens, padding slots (mask 0), <image|>, <eos>]`
+and mean-pools. Two scripts drive it: `scripts/embeddinggemma2_image_export.py`
+(export + a built-in ORT-vs-torch check) and `scripts/embeddinggemma2_image.py`
+(run it on the host through onnxruntime or on the board through `rcdl.Engine`;
+`--inputs` with the processor's tensors, or `--images` with a built-in PIL
+preprocessing).
+
+Host onnxruntime over the two graphs vs the full model (EmbeddingGemma2Model over
+the processor's output) is cosine 1.00000000 on bus.jpg and 1.0 on all eight eval
+images. On the RK3588 (RCDL 0.15.0) the fp16 builds land cosine min 0.999981 /
+mean 0.99999 on the same eight, norm 1, no NaN — the chain is numerically sound.
+But each image takes 13.5–17.4 s: the 358 MB vision tower in fp16 on the board's
+CPU/PL path plus the 284-token text tower. That is two orders of magnitude over
+Chinese-CLIP's ~110 ms image tower, so on-board image search keeps Chinese-CLIP
+fp16 and EmbeddingGemma 2 stays the text-only semantic index of the last section.
+The compiler warns that several activation tables have less than 6× fp16 headroom
+on the sample, so the sample must carry the widest range the model will see or a
+further input gives NaN.
+
+    # host export (needs a transformers with gemma4 + embedding_gemma2, 5.20.2 here)
+    python3 scripts/embeddinggemma2_image_export.py WEIGHTS_DIR OUT_DIR --image bus.jpg
+    # board run (processor tensors as .npz, or --images for PIL preprocessing)
+    python3 scripts/embeddinggemma2_image.py img8.npy \
+        --vision-graph eg2_vision_280_fp16.rnpu --text-graph eg2_text_284_fp16.rnpu \
+        --emb-table eg2_emb_table_bf16.npy --inputs bus.jpg.npz bird.jpg.npz ...
+
+The ONNX and the fp16 `.rnpu` graphs are large and are not in this repository; the
+converts are run from the conversion host. The processor's input tensors for the
+eight eval images are produced by a generator script (`make_img_inputs.py`, not
+committed).
 ### Three recognisers, and what they disagree about
 
 `ppocrv6_medium_rec` needed the same treatment as v5 — its softmax is 18710-way,
