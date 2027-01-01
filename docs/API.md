@@ -511,6 +511,50 @@ The decoder is also available as a pure function on the three raw maps —
 with `rcdl.xfeat_preprocess(bgr, in_w, in_h)` producing the input the model
 wants. `float_inputs=[0]` above is not optional: see the Inference section.
 
+### Sparse registration tasks
+
+The native tasks cover more sparse detectors and learned matchers. All return
+keypoints in **original-image pixels**, with L2-normalized descriptor rows:
+
+```python
+# NPU CNN backbone + CPU decoder
+e_sp = rcdl.Engine("models/superpoint_backbone_1024_fp16.rnpu")
+sp = e_sp.superpoint_extractor(config=rcdl.SuperPointConfig(top_k=2048))
+fa = rcdl.extract_superpoint_features(sp, frame_a)       # D=256
+
+e_al = rcdl.Engine("models/aliked_backbone_640_fp16.rnpu")
+al = e_al.aliked_extractor(config=rcdl.AlikedConfig(top_k=2000))
+fa_al = rcdl.extract_aliked_features(al, frame_a)        # D=128
+
+# Dimension-agnostic CPU baseline
+pairs, cosines = rcdl.match_features(fa_al, fb_al, 0.82)
+
+# Fixed-shape NPU matcher: LightGlue / MINIMA-LightGlue / LoMa use the same class
+e_lg = rcdl.Engine("models/lightglue_2048_fp16.rnpu")
+lg = e_lg.lightglue_matcher(config=rcdl.MatcherConfig(filter_threshold=0.1))
+pairs, scores = lg.match(fa, width_a, height_a, fb, width_b, height_b)
+
+# SuperGlue has one cost output; assignment stays on the CPU
+e_sg = rcdl.Engine("models/superglue_1024_fp16.rnpu")
+sg = e_sg.superglue_matcher(config=rcdl.MatcherConfig(sinkhorn_thr=0.2))
+pairs_sg, scores_sg = sg.match(fa, width_a, height_a, fb, width_b, height_b)
+```
+
+`MatcherConfig` holds `N` (fixed-width documentation default 2048),
+`filter_threshold` (LightGlue family), `sinkhorn_iters` / `sinkhorn_thr` and
+`bin_score` (SuperGlue). The width actually used by a native matcher is read
+from its compiled `[1,N,D]` descriptor input, which must match the model's
+fixed graph. A descriptor dimension mismatch raises rather than running with
+the wrong weights. `match_pair` is the array-level entry point; raw outputs can
+be post-processed with `sigmoid_log_double_softmax`, `filter_matches` and
+`log_sinkhorn`.
+
+ALIKED's model takes a 640x640 RGB `[0,1]` map, not image bytes; SuperPoint
+takes a normalized grayscale map. The model artifacts are not bundled. Export
+SuperPoint with `scripts/superpoint_export.py`; contracts, preparation steps,
+verified measurements and limitations are in
+[`docs/IMAGE_REGISTRATION.md`](IMAGE_REGISTRATION.md).
+
 ---
 
 ## Whole-body pose

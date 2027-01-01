@@ -6,6 +6,14 @@ RCDL 的所有重要变更都记录在这里。格式遵循 [Keep a Changelog](h
 
 ## [Unreleased]
 
+### 新增
+
+- **图像配准与稀疏匹配任务**：新增原生 `SuperPointFeatureExtractor`、`AlikedFeatureExtractor`（NPU 骨干 + CPU 解码，输出原图坐标与归一化描述子）以及固定形状的 `Matcher` / `LightGlueMatcher` / `SuperGlueMatcher`，覆盖 SuperPoint、ALIKED、LightGlue、MINIMA-LightGlue、LoMa、SuperGlue；XFeat 原有的余弦匹配仍可用于 ALIKED 等不同描述子维度。提供 `Engine.superpoint_extractor()`、`Engine.aliked_extractor()`、`Engine.lightglue_matcher()`、`Engine.superglue_matcher()`、数组级 `match_pair` 与纯函数后处理；`python/rcdl/matching.py`、`python/rcdl/aliked.py` 保留为 NumPy 参考测试。新增 `scripts/superpoint_export.py` 导出 SuperPoint 骨干。权重不随仓库分发，模型契约、准备步骤与实测见 [`docs/IMAGE_REGISTRATION.md`](docs/IMAGE_REGISTRATION.md)。五个模型（ALIKED、LightGlue、MINIMA-LightGlue、LoMa、SuperGlue）均已在 RK3588 上以真实权重完成实机复测，其中还包括用当前 `scripts/rnpu`（0.15）从原 ONNX 重编译产物的对照；LoMa 对 SuperPoint 特征返回 0 匹配是描述子域不匹配的预期行为，并非缺陷。
+
+### 修复
+
+- **RNPU 编译器：SuperGlue 注意力中的批量 Einsum 降级为 Transpose + MatMul**，避免通用 CPU Einsum 的逐元素循环让大矩阵推理看似挂起；`RCDL_NPU_TRACE=1` 会逐步打印 NPU 段与 CPU 算子，便于定位执行停在哪一步。
+
 ## [0.15.0] - 2026-12-30
 
 ### 新增

@@ -1145,6 +1145,15 @@ Licences, which decide what may be redistributed:
 | Matcha-TTS zh-en | The model card declares **Apache-2.0**; the Matcha-TTS code is MIT. The training data is not disclosed, and the author's earlier zh-en model was trained with a recipe built on the Baker corpus (BZNSYP, non-commercial); whether it is in this one is not stated. Check before a commercial build |
 | Vocos 16 kHz (published with Matcha-TTS zh-en) | The model card declares **Apache-2.0**; the Vocos code is MIT. Training data undisclosed |
 
+## Image registration and sparse matching
+
+SuperPoint and ALIKED backbone tasks, fixed-shape LightGlue-family and SuperGlue
+matcher tasks, their input/output contracts, model preparation, and the
+RK3588 verification results are described in
+[`docs/IMAGE_REGISTRATION.md`](IMAGE_REGISTRATION.md). These models are not in
+the RKNN registry above and their trained weights are not redistributed by
+this repository.
+
 ## Measured performance
 
 RK3588S, single-frame latency unless stated:
