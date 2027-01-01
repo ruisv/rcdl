@@ -2224,6 +2224,85 @@ def unroll_batch(g):
     g.nodes = nodes
 
 
+def lower_einsum(g):
+    """A two-operand Einsum that is a batched matrix product as Transpose and
+    MatMul (SuperGlue's attention scores bdhn,bdhm->bhnm and its weighted
+    sum bhnm,bdhm->bdhn). Indices in both operands and the output are
+    batches, in the output and one operand the rows or columns, in both
+    operands only the contraction. The CPU's MatMul kernel packs and tiles
+    the product; the general Einsum kernel loops over every index with a
+    division per axis and a vector allocation per product, so SuperGlue's
+    72 Einsums took tens of minutes (a run that looked hung). Returns how
+    many it rewrote."""
+    done = 0
+    for n in list(g.nodes):
+        if n.op != "Einsum" or len(n.inputs) != 2:
+            continue
+        eq = n.attr("equation", "").replace(" ", "")
+        if "..." in eq or "->" not in eq:
+            continue
+        lhs, right = eq.split("->", 1)
+        if lhs.count(",") != 1:
+            continue
+        ta, tb = lhs.split(",")
+        a, b = n.inputs
+        y = n.outputs[0]
+        sa, sb, sy = g.shape.get(a), g.shape.get(b), g.shape.get(y)
+        if not sa or not sb or not sy or len(ta) != len(sa) or len(tb) != len(sb) or len(right) != len(sy) or \
+                len(set(ta)) != len(ta) or len(set(tb)) != len(tb) or len(set(right)) != len(right) or \
+                g.is_const(a) or g.is_const(b):
+            continue
+        dims, ok = {}, True
+        for term, shp in ((ta, sa), (tb, sb)):
+            for c, d in zip(term, shp):
+                if c in dims and dims[c] != d:
+                    ok = False
+                dims[c] = d
+        for c, d in zip(right, sy):
+            if c not in dims or dims[c] != d:
+                ok = False
+        if not ok:
+            continue
+        aset, bset, oset = set(ta), set(tb), set(right)
+        batch = [c for c in right if c in aset and c in bset]
+        fa = [c for c in right if c in aset and c not in bset]
+        fb = [c for c in right if c in bset and c not in aset]
+        con = [c for c in ta if c in bset and c not in oset]
+        if not con or set(ta) != set(batch) | set(fa) | set(con) or \
+                set(tb) != set(batch) | set(fb) | set(con) or set(right) != set(batch) | set(fa) | set(fb):
+            continue
+        av, bv, cv = batch + fa + con, batch + con + fb, batch + fa + fb
+        pa = [ta.index(c) for c in av]
+        pb = [tb.index(c) for c in bv]
+        pc = [cv.index(c) for c in right]
+        dt = g.dtype.get(y, np.dtype(np.float32))
+        base = n.name or y
+        new, ta_, tb_ = [], a, b
+        if pa != list(range(len(ta))):
+            ta_ = g.fresh(y + "::ea")
+            g.shape[ta_] = [sa[i] for i in pa]
+            g.dtype[ta_] = g.dtype.get(a, dt)
+            new.append(Node("Transpose", [a], [ta_], {"perm": pa}, base + "/einsum_a"))
+        if pb != list(range(len(tb))):
+            tb_ = g.fresh(y + "::eb")
+            g.shape[tb_] = [sb[i] for i in pb]
+            g.dtype[tb_] = g.dtype.get(b, dt)
+            new.append(Node("Transpose", [b], [tb_], {"perm": pb}, base + "/einsum_b"))
+        if pc == list(range(len(cv))):
+            t = y
+        else:
+            t = g.fresh(y + "::em")
+            g.shape[t] = [dims[c] for c in cv]
+            g.dtype[t] = dt
+        new.append(Node("MatMul", [ta_, tb_], [t], {}, base + "/einsum_mm"))
+        if t != y:
+            new.append(Node("Transpose", [t], [y], {"perm": pc}, base + "/einsum_o"))
+        i = g.nodes.index(n)
+        g.nodes[i:i + 1] = new
+        done += 1
+    return done
+
+
 def lower_forms(g, unroll=False, bilinear=False, int8=False):
     """canonical(), for the compiler alone: the ops it writes (HardSwish,
     Gelu, Mish) may not exist at the model's opset, so onnxruntime runs
@@ -2242,5 +2321,6 @@ def lower_forms(g, unroll=False, bilinear=False, int8=False):
     if unroll:
         unroll_batch(g)
         patch_convs(g)  # (fp16 alone: int8 has no range for the patches)
+    lower_einsum(g)
     g.prune()
     g.toposort()

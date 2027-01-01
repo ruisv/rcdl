@@ -8,6 +8,14 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **Image registration and sparse matching tasks**: native `SuperPointFeatureExtractor` and `AlikedFeatureExtractor` (NPU backbone + CPU decoding, original-image coordinates and normalized descriptors), plus fixed-shape `Matcher` / `LightGlueMatcher` / `SuperGlueMatcher` tasks covering SuperPoint, ALIKED, LightGlue, MINIMA-LightGlue, LoMa, and SuperGlue; the existing XFeat cosine matcher remains available for ALIKED and other descriptor dimensions. Adds `Engine.superpoint_extractor()`, `Engine.aliked_extractor()`, `Engine.lightglue_matcher()`, `Engine.superglue_matcher()`, the array-level `match_pair`, and pure post-processing functions; `python/rcdl/matching.py` and `python/rcdl/aliked.py` remain as NumPy reference oracles for tests. Adds `scripts/superpoint_export.py` to export the SuperPoint backbone. Weights are not redistributed with the repository; see [`docs/IMAGE_REGISTRATION.md`](docs/IMAGE_REGISTRATION.md) for model contracts, preparation, and measurements. All five models (ALIKED, LightGlue, MINIMA-LightGlue, LoMa, SuperGlue) were re-measured on an RK3588 with real weights, including a comparison against artifacts recompiled with the current `scripts/rnpu` (0.15) from the same ONNX; LoMa returning 0 matches on SuperPoint features is the expected descriptor-domain mismatch, not a defect.
+
+### Fixed
+
+- **RNPU compiler: batched Einsum in SuperGlue attention is lowered to Transpose + MatMul**, avoiding the general CPU Einsum element loop that made large-matrix inference look hung; `RCDL_NPU_TRACE=1` prints each NPU segment and CPU operator as it starts, to locate where an execution stalls.
+
 ## [0.15.0] - 2026-12-30
 
 ### Added
