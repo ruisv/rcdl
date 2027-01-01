@@ -196,6 +196,16 @@ REGISTRY=(
   "siglip_b16_224_fp16_rk3588.rnpu|hf|ruisv/rcdl-siglip-b16|4e76f26c607cd5ef9967c436d84123adee0ba3f3972ebfd0ca8a0958c25a6737"
   "siglip_b16_224_text_coco80.npy|hf|ruisv/rcdl-siglip-b16|0cf7d3aeed35708dd0140f824ac6432ce51dd0a622daadd6eff787ed10bf48e8"
   "siglip_b16_224_labels.txt|hf|ruisv/rcdl-siglip-b16|bd17f1ee35d5f3c862a4894605855abbb9dda4b0621fdb0ac4c2c8c7bb7e730a"
+  # EmbeddingGemma 2 text tower (google/embeddinggemma-2, Apache-2.0; not
+  # published here): the 264 MB fp16 .rnpu of scripts/embeddinggemma2_export.py,
+  # its 268 MB bf16 word-embedding table (uint16 storage bits) and the
+  # tokenizer.json the zero-dependency scripts/embeddinggemma2_tokenizer.py
+  # reads. Build them from the Hugging Face download (docs/MODELS.md,
+  # "EmbeddingGemma 2's text tower on the board: a text-only semantic index");
+  # these rows only fill from the conversion host.
+  "embeddinggemma2/eg2_text_128_fp16.rnpu|convert|embeddinggemma2/eg2_text_128_fp16.rnpu"
+  "embeddinggemma2/eg2_emb_table_bf16.npy|convert|embeddinggemma2/eg2_emb_table_bf16.npy"
+  "embeddinggemma2/tokenizer.json|convert|embeddinggemma2/tokenizer.json"
   # --- speech: every graph is an fp16 build (int8 breaks these networks), and
   # every input is a computed tensor, so they all present as float32.
   # Silero VAD v6.2.3: one 32 ms chunk per call, LSTM state carried between

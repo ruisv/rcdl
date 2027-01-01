@@ -256,4 +256,63 @@ class ImageEmbedder {
   PreprocBackend last_backend_ = PreprocBackend::Auto;
 };
 
+// ---------------------------------------------------------------------------
+// Engine-bound text embedder
+// ---------------------------------------------------------------------------
+//
+// A TEXT tower exported with its word-embedding Gather kept outside the graph
+// (EmbeddingGemma 2's text tower: scripts/embeddinggemma2_export.py) takes two
+// float32 inputs instead of an image:
+//
+//   input 0  token embeddings  [1, seq, hidden]  — the looked-up and scaled
+//            word vectors, one token per row (the caller's lookup);
+//   input 1  attention mask    [1, seq]          — 1 for a real token, 0 for
+//            the padding of a shorter text.
+//
+// The model mean-pools over the valid tokens and returns one vector [1, dim]
+// (768 for EmbeddingGemma 2). The tokenizer and the word-embedding table stay
+// with the caller — the zero-dependency scripts/embeddinggemma2_tokenizer.py
+// and embeddinggemma2_text.py in this repository — so the C++ side holds no
+// tokenizer format and no 32 MB vocabulary.
+//
+// Construction checks the contract (exactly two float32 inputs, [1,seq,hidden]
+// and [1,seq] with the same seq) and resolves the embedding width from the
+// output shape, so an image tower or a mis-exported graph fails there instead
+// of returning a vector that matches nothing. Not thread-safe, because the
+// bound Engine is not.
+class TextEmbedder {
+ public:
+  explicit TextEmbedder(Engine& engine, EmbedConfig cfg = EmbedConfig(), int output_index = 0);
+
+  /// Decode the CURRENT contents of the bound output (i.e. after an infer()).
+  std::vector<float> postprocess() const;
+
+  /// Run the text tower on one sequence of seq() tokens.
+  /// `token_embeddings`: seq() * hidden() floats, row-major (one token per row).
+  /// `attention_mask`:   seq() floats, 1 = real token, 0 = padding.
+  /// Returns one embedding vector, L2-normalized when config().l2_normalize.
+  std::vector<float> embed(const float* token_embeddings, const float* attention_mask);
+
+  /// Vector overload: the mask's length is the sequence length.
+  std::vector<float> embed(const std::vector<float>& token_embeddings,
+                           const std::vector<float>& attention_mask);
+
+  /// Embedding width, from the bound output's shape.
+  int dim() const noexcept { return dim_; }
+  /// Token slots of the exported tower (fixed at export, 128 for the EG2 build).
+  int seq() const noexcept { return seq_; }
+  /// Hidden size of the token embeddings (512 for EmbeddingGemma 2).
+  int hidden() const noexcept { return hidden_; }
+
+  const EmbedConfig& config() const noexcept { return cfg_; }
+
+ private:
+  Engine& engine_;
+  EmbedConfig cfg_;
+  int out_idx_;
+  int dim_ = 0;
+  int seq_ = 0;
+  int hidden_ = 0;
+};
+
 }  // namespace rcdl
