@@ -30,6 +30,7 @@
 #include <stdexcept>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <variant>
 #include <vector>
 
@@ -4758,6 +4759,437 @@ NB_MODULE(rcdl_py, m) {
       .def_prop_ro("input_width", &rcdl::FeatureExtractor::inputWidth)
       .def_prop_ro("input_height", &rcdl::FeatureExtractor::inputHeight)
       .def_prop_ro("config", &rcdl::FeatureExtractor::config, nb::rv_policy::copy);
+  // ===========================================================================
+  // SuperPoint sparse local features — tasks/features.h
+  // ===========================================================================
+  //
+  // The hybrid route: the NPU runs the SuperPoint CNN backbone and returns two
+  // dense maps (raw logits 65ch, raw descriptors 256ch); the CPU decoder does
+  // softmax -> NMS -> top-k -> bilinear descriptor sampling.
+
+  nb::class_<rcdl::SuperPointConfig>(m, "SuperPointConfig")
+      .def(
+          "__init__",
+          [](rcdl::SuperPointConfig* self, float detection_thresh, int nms_radius,
+             int remove_borders, int top_k) {
+            new (self) rcdl::SuperPointConfig{detection_thresh, nms_radius, remove_borders,
+                                              top_k};
+          },
+          "detection_thresh"_a = rcdl::SuperPointConfig{}.detection_thresh,
+          "nms_radius"_a = rcdl::SuperPointConfig{}.nms_radius,
+          "remove_borders"_a = rcdl::SuperPointConfig{}.remove_borders,
+          "top_k"_a = rcdl::SuperPointConfig{}.top_k)
+      .def_rw("detection_thresh", &rcdl::SuperPointConfig::detection_thresh)
+      .def_rw("nms_radius", &rcdl::SuperPointConfig::nms_radius)
+      .def_rw("remove_borders", &rcdl::SuperPointConfig::remove_borders)
+      .def_rw("top_k", &rcdl::SuperPointConfig::top_k);
+
+  m.def(
+      "superpoint_preprocess",
+      [](const Contig& bgr, int in_w, int in_h) {
+        if (bgr.ndim() != 3 || bgr.shape(2) != 3 || bgr.dtype() != nb::dtype<std::uint8_t>()) {
+          throw std::invalid_argument("superpoint_preprocess: expected an HxWx3 uint8 BGR image");
+        }
+        const int h = static_cast<int>(bgr.shape(0));
+        const int w = static_cast<int>(bgr.shape(1));
+        std::vector<float> out;
+        float sx = 1.0f, sy = 1.0f;
+        rcdl::superpointPreprocess(static_cast<const std::uint8_t*>(bgr.data()), w, h, w * 3,
+                                   in_w, in_h, out, &sx, &sy);
+        return nb::make_tuple(
+            ownedArray<float>(out.data(), {1, 1, static_cast<std::size_t>(in_h),
+                                           static_cast<std::size_t>(in_w)}),
+            sx, sy);
+      },
+      "bgr"_a, "in_w"_a = 1024, "in_h"_a = 1024,
+      "Luma (Rec.601, BGR order) + bilinear resize + /255 into the model's [1,1,H,W] "
+      "input. Returns (input, scale_x, scale_y).");
+
+  m.def(
+      "decode_superpoint",
+      [](const Contig& logits, const Contig& desc, const rcdl::SuperPointConfig& cfg,
+         float scale_x, float scale_y) {
+        auto dim = [](const Contig& a, std::size_t i) {
+          return static_cast<int>(a.shape(a.ndim() - 3 + i));
+        };
+        for (const Contig* a : {&logits, &desc}) {
+          if (a->ndim() < 3 || a->ndim() > 4 || a->dtype() != nb::dtype<float>()) {
+            throw std::invalid_argument(
+                "decode_superpoint: expected float32 [C,H,W] or [1,C,H,W] maps");
+          }
+        }
+        const int fh = dim(logits, 1), fw = dim(logits, 2);
+        if (dim(logits, 0) != 65 || dim(desc, 0) != 256) {
+          throw std::invalid_argument(
+              "decode_superpoint: channel counts must be 65 / 256 (logits/descriptors)");
+        }
+        if (dim(desc, 1) != fh || dim(desc, 2) != fw) {
+          throw std::invalid_argument("decode_superpoint: the two maps must share (H,W)");
+        }
+        return rcdl::decodeSuperPoint(static_cast<const float*>(logits.data()),
+                                      static_cast<const float*>(desc.data()), fh, fw, fh * 8,
+                                      fw * 8, cfg, scale_x, scale_y);
+      },
+      "logits"_a, "descriptors"_a, "config"_a = rcdl::SuperPointConfig{}, "scale_x"_a = 1.0f,
+      "scale_y"_a = 1.0f,
+      "Decode raw SuperPoint maps into sparse features (softmax -> NMS -> top-k -> "
+      "bilinear descriptor sampling), in original-image pixels.");
+
+  nb::class_<rcdl::SuperPointFeatureExtractor>(m, "SuperPointFeatureExtractor")
+      .def(
+          "__init__",
+          [](rcdl::SuperPointFeatureExtractor* self, nb::handle engine_arg,
+             const rcdl::SuperPointConfig& cfg, int output_base) {
+            new (self) rcdl::SuperPointFeatureExtractor(engineFrom(engine_arg), cfg, output_base);
+          },
+          "engine"_a, "config"_a = rcdl::SuperPointConfig{}, "output_base"_a = 0,
+          nb::keep_alive<1, 2>())
+      .def(
+          "extract",
+          [](rcdl::SuperPointFeatureExtractor& e, const Contig& bgr) {
+            if (bgr.ndim() != 3 || bgr.shape(2) != 3 || bgr.dtype() != nb::dtype<std::uint8_t>()) {
+              throw std::invalid_argument("extract: expected an HxWx3 uint8 BGR image");
+            }
+            const int h = static_cast<int>(bgr.shape(0));
+            const int w = static_cast<int>(bgr.shape(1));
+            nb::gil_scoped_release nogil;  // CPU preproc + NPU infer + CPU decode
+            return e.extract(static_cast<const std::uint8_t*>(bgr.data()), w, h, w * 3);
+          },
+          "bgr"_a, "Preprocess + infer + decode one BGR frame")
+      .def("postprocess", &rcdl::SuperPointFeatureExtractor::postprocess, "scale_x"_a = 1.0f,
+           "scale_y"_a = 1.0f)
+      .def_prop_ro("input_width", &rcdl::SuperPointFeatureExtractor::inputWidth)
+      .def_prop_ro("input_height", &rcdl::SuperPointFeatureExtractor::inputHeight)
+      .def_prop_ro("config", &rcdl::SuperPointFeatureExtractor::config, nb::rv_policy::copy);
+
+  // ===========================================================================
+  // ALIKED sparse local features — tasks/features.h
+  // ===========================================================================
+  //
+  // Dense-map head: the NPU returns score_map [1,1,H,W] and feature_map
+  // [1,D,H,W]; the CPU does single-window local-max NMS -> top-k -> L2-normalized
+  // descriptor sampling.
+
+  nb::class_<rcdl::AlikedConfig>(m, "AlikedConfig")
+      .def(
+          "__init__",
+          [](rcdl::AlikedConfig* self, int top_k, int nms_kernel, float detection_thresh,
+             int input_size, int descriptor_dim) {
+            new (self) rcdl::AlikedConfig{top_k, nms_kernel, detection_thresh, input_size,
+                                          descriptor_dim};
+          },
+          "top_k"_a = rcdl::AlikedConfig{}.top_k,
+          "nms_kernel"_a = rcdl::AlikedConfig{}.nms_kernel,
+          "detection_thresh"_a = rcdl::AlikedConfig{}.detection_thresh,
+          "input_size"_a = rcdl::AlikedConfig{}.input_size,
+          "descriptor_dim"_a = rcdl::AlikedConfig{}.descriptor_dim)
+      .def_rw("top_k", &rcdl::AlikedConfig::top_k)
+      .def_rw("nms_kernel", &rcdl::AlikedConfig::nms_kernel)
+      .def_rw("detection_thresh", &rcdl::AlikedConfig::detection_thresh)
+      .def_rw("input_size", &rcdl::AlikedConfig::input_size)
+      .def_rw("descriptor_dim", &rcdl::AlikedConfig::descriptor_dim);
+
+  m.def(
+      "aliked_preprocess",
+      [](const Contig& bgr, int size) {
+        if (bgr.ndim() != 3 || bgr.shape(2) != 3 || bgr.dtype() != nb::dtype<std::uint8_t>()) {
+          throw std::invalid_argument("aliked_preprocess: expected an HxWx3 uint8 BGR image");
+        }
+        const int h = static_cast<int>(bgr.shape(0));
+        const int w = static_cast<int>(bgr.shape(1));
+        std::vector<float> out;
+        float sx = 1.0f, sy = 1.0f;
+        rcdl::alikedPreprocess(static_cast<const std::uint8_t*>(bgr.data()), w, h, w * 3, size,
+                               out, &sx, &sy);
+        return nb::make_tuple(
+            ownedArray<float>(out.data(), {1, 3, static_cast<std::size_t>(size),
+                                           static_cast<std::size_t>(size)}),
+            sx, sy);
+      },
+      "bgr"_a, "size"_a = 640,
+      "BGR -> bilinear resize to size x size, BGR->RGB, /255 -> [1,3,size,size] float. "
+      "Returns (input, scale_x, scale_y).");
+
+  m.def(
+      "decode_aliked",
+      [](const Contig& score, const Contig& feat, const rcdl::AlikedConfig& cfg, float scale_x,
+         float scale_y) {
+        auto dim = [](const Contig& a, std::size_t i) {
+          return static_cast<int>(a.shape(a.ndim() - 3 + i));
+        };
+        for (const Contig* a : {&score, &feat}) {
+          if (a->ndim() < 3 || a->ndim() > 4 || a->dtype() != nb::dtype<float>()) {
+            throw std::invalid_argument(
+                "decode_aliked: expected float32 [C,H,W] or [1,C,H,W] maps");
+          }
+        }
+        const int h = dim(score, 1), w = dim(score, 2);
+        if (dim(score, 0) != 1) {
+          throw std::invalid_argument("decode_aliked: score_map must have 1 channel");
+        }
+        const int d = dim(feat, 0);
+        if (dim(feat, 1) != h || dim(feat, 2) != w) {
+          throw std::invalid_argument("decode_aliked: score_map and feature_map must share (H,W)");
+        }
+        return rcdl::decodeAliked(static_cast<const float*>(score.data()),
+                                  static_cast<const float*>(feat.data()), d, h, w, cfg, scale_x,
+                                  scale_y);
+      },
+      "score_map"_a, "feature_map"_a, "config"_a = rcdl::AlikedConfig{}, "scale_x"_a = 1.0f,
+      "scale_y"_a = 1.0f,
+      "Decode dense ALIKED maps (local-max NMS -> top-k -> L2-normalized descriptors), in "
+      "original-image pixels.");
+
+  nb::class_<rcdl::AlikedFeatureExtractor>(m, "AlikedFeatureExtractor")
+      .def(
+          "__init__",
+          [](rcdl::AlikedFeatureExtractor* self, nb::handle engine_arg,
+             const rcdl::AlikedConfig& cfg, int output_base) {
+            new (self) rcdl::AlikedFeatureExtractor(engineFrom(engine_arg), cfg, output_base);
+          },
+          "engine"_a, "config"_a = rcdl::AlikedConfig{}, "output_base"_a = 0,
+          nb::keep_alive<1, 2>())
+      .def(
+          "extract",
+          [](rcdl::AlikedFeatureExtractor& e, const Contig& bgr) {
+            if (bgr.ndim() != 3 || bgr.shape(2) != 3 || bgr.dtype() != nb::dtype<std::uint8_t>()) {
+              throw std::invalid_argument("extract: expected an HxWx3 uint8 BGR image");
+            }
+            const int h = static_cast<int>(bgr.shape(0));
+            const int w = static_cast<int>(bgr.shape(1));
+            nb::gil_scoped_release nogil;  // CPU preproc + NPU infer + CPU decode
+            return e.extract(static_cast<const std::uint8_t*>(bgr.data()), w, h, w * 3);
+          },
+          "bgr"_a, "Preprocess + infer + decode one BGR frame")
+      .def("postprocess", &rcdl::AlikedFeatureExtractor::postprocess, "scale_x"_a = 1.0f,
+           "scale_y"_a = 1.0f)
+      .def_prop_ro("input_width", &rcdl::AlikedFeatureExtractor::inputWidth)
+      .def_prop_ro("input_height", &rcdl::AlikedFeatureExtractor::inputHeight)
+      .def_prop_ro("config", &rcdl::AlikedFeatureExtractor::config, nb::rv_policy::copy);
+
+  // ===========================================================================
+  // Neural matchers — LightGlue / MINIMA-LightGlue / LoMa and SuperGlue
+  // ===========================================================================
+  //
+  // The fixed-shape 6-input protocol is handled inside the C++ Matcher base; the
+  // Python side only supplies the two FeatureSets and their source image sizes.
+  // Post-processing primitives are exposed as free functions so they can be
+  // checked against the numpy reference in tests/test_matching.py.
+
+  nb::class_<rcdl::MatcherConfig>(m, "MatcherConfig")
+      .def(
+          "__init__",
+          [](rcdl::MatcherConfig* self, int N, float filter_threshold, int sinkhorn_iters,
+             float sinkhorn_thr, float bin_score) {
+            new (self) rcdl::MatcherConfig{N, filter_threshold, sinkhorn_iters, sinkhorn_thr,
+                                           bin_score};
+          },
+          "N"_a = rcdl::MatcherConfig{}.N,
+          "filter_threshold"_a = rcdl::MatcherConfig{}.filter_threshold,
+          "sinkhorn_iters"_a = rcdl::MatcherConfig{}.sinkhorn_iters,
+          "sinkhorn_thr"_a = rcdl::MatcherConfig{}.sinkhorn_thr,
+          "bin_score"_a = rcdl::MatcherConfig{}.bin_score)
+      .def_rw("N", &rcdl::MatcherConfig::N)
+      .def_rw("filter_threshold", &rcdl::MatcherConfig::filter_threshold)
+      .def_rw("sinkhorn_iters", &rcdl::MatcherConfig::sinkhorn_iters)
+      .def_rw("sinkhorn_thr", &rcdl::MatcherConfig::sinkhorn_thr)
+      .def_rw("bin_score", &rcdl::MatcherConfig::bin_score);
+
+  m.def(
+      "sigmoid_log_double_softmax",
+      [](const Contig& sim, const Contig& z0, const Contig& z1) {
+        if (sim.ndim() != 3 || sim.dtype() != nb::dtype<float>()) {
+          throw std::invalid_argument("sigmoid_log_double_softmax: expected float32 [b,m,n]");
+        }
+        const int b = static_cast<int>(sim.shape(0));
+        const int m = static_cast<int>(sim.shape(1));
+        const int n = static_cast<int>(sim.shape(2));
+        if (z0.dtype() != nb::dtype<float>() || z1.dtype() != nb::dtype<float>()) {
+          throw std::invalid_argument("sigmoid_log_double_softmax: z0/z1 must be float32");
+        }
+        std::size_t z0n = 1, z1n = 1;
+        for (std::size_t d = 0; d < z0.ndim(); ++d) z0n *= z0.shape(d);
+        for (std::size_t d = 0; d < z1.ndim(); ++d) z1n *= z1.shape(d);
+        if (z0n != static_cast<std::size_t>(b) * m ||
+            z1n != static_cast<std::size_t>(b) * n) {
+          throw std::invalid_argument(
+              "sigmoid_log_double_softmax: z0/z1 must hold b*m / b*n values");
+        }
+        std::vector<float> out;
+        rcdl::sigmoidLogDoubleSoftmax(static_cast<const float*>(sim.data()),
+                                      static_cast<const float*>(z0.data()),
+                                      static_cast<const float*>(z1.data()), b, m, n, out);
+        return ownedArray<float>(out.data(), {static_cast<std::size_t>(b),
+                                              static_cast<std::size_t>(m + 1),
+                                              static_cast<std::size_t>(n + 1)});
+      },
+      "sim"_a, "z0"_a, "z1"_a,
+      "Log assignment matrix [b,m+1,n+1] from sim [b,m,n], z0/z1 (b*m / b*n values).");
+
+  m.def(
+      "filter_matches",
+      [](const Contig& scores, float th) {
+        if (scores.ndim() != 3 || scores.dtype() != nb::dtype<float>()) {
+          throw std::invalid_argument("filter_matches: expected float32 [b,m+1,n+1]");
+        }
+        const int b = static_cast<int>(scores.shape(0));
+        const int m = static_cast<int>(scores.shape(1)) - 1;
+        const int n = static_cast<int>(scores.shape(2)) - 1;
+        if (m < 1 || n < 1) {
+          throw std::invalid_argument("filter_matches: need at least one row and column");
+        }
+        std::vector<int> m0, m1;
+        std::vector<float> ms0, ms1;
+        rcdl::filterMatches(static_cast<const float*>(scores.data()), b, m, n, th, m0, m1, ms0,
+                            ms1);
+        return nb::make_tuple(
+            ownedArray<int>(m0.data(),
+                            {static_cast<std::size_t>(b), static_cast<std::size_t>(m)}),
+            ownedArray<int>(m1.data(),
+                            {static_cast<std::size_t>(b), static_cast<std::size_t>(n)}),
+            ownedArray<float>(ms0.data(),
+                              {static_cast<std::size_t>(b), static_cast<std::size_t>(m)}),
+            ownedArray<float>(ms1.data(),
+                              {static_cast<std::size_t>(b), static_cast<std::size_t>(n)}));
+      },
+      "scores"_a, "th"_a = 0.1f,
+      "Mutual matches from a log assignment matrix [b,m+1,n+1]. Returns "
+      "(m0, m1, mscores0, mscores1).");
+
+  m.def(
+      "log_sinkhorn",
+      [](const Contig& cost, float bin_score, int iters) {
+        if (cost.ndim() != 3 || cost.dtype() != nb::dtype<float>()) {
+          throw std::invalid_argument("log_sinkhorn: expected float32 [b,m,n]");
+        }
+        const int b = static_cast<int>(cost.shape(0));
+        const int m = static_cast<int>(cost.shape(1));
+        const int n = static_cast<int>(cost.shape(2));
+        std::vector<float> out;
+        rcdl::logSinkhorn(static_cast<const float*>(cost.data()), b, m, n, bin_score, iters, out);
+        return ownedArray<float>(out.data(), {static_cast<std::size_t>(b),
+                                              static_cast<std::size_t>(m + 1),
+                                              static_cast<std::size_t>(n + 1)});
+      },
+      "cost"_a, "bin_score"_a = 4.4124f, "iters"_a = 50,
+      "SuperGlue log-space sinkhorn on [b,m,n] cost -> [b,m+1,n+1].");
+
+  auto matchTuple = [](const std::vector<rcdl::FeatureMatch>& ms) {
+    std::vector<int> pairs(ms.size() * 2);
+    std::vector<float> scores(ms.size());
+    for (std::size_t i = 0; i < ms.size(); ++i) {
+      pairs[2 * i] = ms[i].a;
+      pairs[2 * i + 1] = ms[i].b;
+      scores[i] = ms[i].score;
+    }
+    return nb::make_tuple(ownedArray<int>(pairs.data(), {ms.size(), 2}),
+                          ownedArray<float>(scores.data(), {ms.size()}));
+  };
+
+  nb::class_<rcdl::Matcher>(m, "Matcher")
+      .def(
+          "match",
+          [matchTuple](rcdl::Matcher& mt, const rcdl::FeatureSet& a, float aw, float ah,
+                       const rcdl::FeatureSet& b, float bw, float bh) {
+            std::vector<rcdl::FeatureMatch> ms;
+            {
+              nb::gil_scoped_release nogil;  // CPU pack + NPU infer + CPU post
+              ms = mt.match(a, aw, ah, b, bw, bh);
+            }
+            return matchTuple(ms);
+          },
+          "a"_a, "aw"_a, "ah"_a, "b"_a, "bw"_a, "bh"_a,
+          "Match two FeatureSets (pass each side's source image width/height). Returns "
+          "((M,2) int32 index pairs, (M,) scores).")
+      .def(
+          "match_pair",
+          [matchTuple](rcdl::Matcher& mt, const Contig& d0, const Contig& k0,
+                       std::tuple<float, float> size0, const Contig& d1, const Contig& k1,
+                       std::tuple<float, float> size1) {
+            auto build = [](const Contig& d, const Contig& k, rcdl::FeatureSet& fs) {
+              if (d.dtype() != nb::dtype<float>() || k.dtype() != nb::dtype<float>()) {
+                throw std::invalid_argument("match_pair: descriptors/keypoints must be float32");
+              }
+              if ((d.ndim() != 2 && d.ndim() != 3) || (k.ndim() != 2 && k.ndim() != 3)) {
+                throw std::invalid_argument(
+                    "match_pair: expected desc [K,D] or [1,K,D] and kpts [K,2] or [1,K,2]");
+              }
+              const std::size_t rows = d.ndim() == 3 ? d.shape(1) : d.shape(0);
+              const std::size_t dim = d.ndim() == 3 ? d.shape(2) : d.shape(1);
+              const std::size_t krows = k.ndim() == 3 ? k.shape(1) : k.shape(0);
+              const std::size_t kcols = k.ndim() == 3 ? k.shape(2) : k.shape(1);
+              if (krows != rows || kcols != 2) {
+                throw std::invalid_argument(
+                    "match_pair: keypoints must be [K,2] matching the descriptor rows");
+              }
+              if (rows > 0 && dim == 0) {
+                throw std::invalid_argument("match_pair: descriptors must have D > 0");
+              }
+              fs.keypoints.clear();
+              fs.descriptors.clear();
+              fs.dim = static_cast<int>(dim);
+              if (rows == 0) return;
+              const float* dp = static_cast<const float*>(d.data());
+              fs.descriptors.assign(dp, dp + rows * dim);
+              const float* kp = static_cast<const float*>(k.data());
+              fs.keypoints.resize(rows);
+              for (std::size_t i = 0; i < rows; ++i) {
+                fs.keypoints[i] = rcdl::Feature{kp[2 * i], kp[2 * i + 1], 1.0f};
+              }
+            };
+            rcdl::FeatureSet a, b;
+            build(d0, k0, a);
+            build(d1, k1, b);
+            if (a.size() == 0 || b.size() == 0) {
+              return matchTuple(std::vector<rcdl::FeatureMatch>{});
+            }
+            std::vector<rcdl::FeatureMatch> ms;
+            {
+              nb::gil_scoped_release nogil;  // CPU pack + NPU infer + CPU post
+              ms = mt.match(a, std::get<0>(size0), std::get<1>(size0), b, std::get<0>(size1),
+                            std::get<1>(size1));
+            }
+            return matchTuple(ms);
+          },
+          "desc0"_a, "kpts0"_a, "size0"_a, "desc1"_a, "kpts1"_a, "size1"_a,
+          "Array-level entry for the fixed-shape protocol: desc [K,D]/[1,K,D] float32, "
+          "kpts [K,2]/[1,K,2] float32 in ORIGINAL-image pixels, size=(width,height). "
+          "Returns ((M,2) int32 index pairs, (M,) scores).")
+      .def_prop_ro("width", &rcdl::Matcher::width)
+      .def_prop_ro("dim", &rcdl::Matcher::dim)
+      .def_prop_ro("config", &rcdl::Matcher::config, nb::rv_policy::copy);
+
+  nb::class_<rcdl::LightGlueMatcher, rcdl::Matcher>(m, "LightGlueMatcher")
+      .def(
+          "__init__",
+          [](rcdl::LightGlueMatcher* self, nb::handle engine_arg,
+             const rcdl::MatcherConfig& cfg, int output_base) {
+            new (self) rcdl::LightGlueMatcher(engineFrom(engine_arg), cfg, output_base);
+          },
+          "engine"_a, "config"_a = rcdl::MatcherConfig{}, "output_base"_a = 0,
+          nb::keep_alive<1, 2>())
+      .def(
+          "postprocess",
+          [matchTuple](const rcdl::LightGlueMatcher& mt, int n0, int n1) {
+            return matchTuple(mt.postprocess(n0, n1));
+          },
+          "n0"_a, "n1"_a);
+
+  nb::class_<rcdl::SuperGlueMatcher, rcdl::Matcher>(m, "SuperGlueMatcher")
+      .def(
+          "__init__",
+          [](rcdl::SuperGlueMatcher* self, nb::handle engine_arg, const rcdl::MatcherConfig& cfg,
+             int output_base) {
+            new (self) rcdl::SuperGlueMatcher(engineFrom(engine_arg), cfg, output_base);
+          },
+          "engine"_a, "config"_a = rcdl::MatcherConfig{}, "output_base"_a = 0,
+          nb::keep_alive<1, 2>())
+      .def(
+          "postprocess",
+          [matchTuple](const rcdl::SuperGlueMatcher& mt, int n0, int n1) {
+            return matchTuple(mt.postprocess(n0, n1));
+          },
+          "n0"_a, "n1"_a);
   // ===========================================================================
   // Super-resolution — tasks/superres.h
   // ===========================================================================

@@ -55,6 +55,14 @@ from rcdl_py import (
     LivenessConfig,
     FeatureExtractor,
     FeatureSet,
+    SuperPointFeatureExtractor,
+    SuperPointConfig,
+    AlikedFeatureExtractor,
+    AlikedConfig,
+    Matcher,
+    MatcherConfig,
+    LightGlueMatcher,
+    SuperGlueMatcher,
     ImageEmbedder,
     InstanceMask,
     InstanceSegConfig,
@@ -126,8 +134,15 @@ from rcdl_py import (
     flow_preprocess,
     face_align_transform,
     decode_xfeat,
+    decode_superpoint,
+    decode_aliked,
+    aliked_preprocess,
+    sigmoid_log_double_softmax,
+    filter_matches,
+    log_sinkhorn,
     match_features,
     xfeat_preprocess,
+    superpoint_preprocess,
     similarity_transform,
     decode_instance_seg,
     decode_obb,
@@ -212,6 +227,11 @@ from rcdl_py import (
     npu_core_count,
     rga_version,
 )
+# The pure-numpy modules ``rcdl.matching`` / ``rcdl.aliked`` stay as the
+# host-testable oracle (tests/test_matching.py, tests/test_aliked.py load them
+# by path). Public names below resolve to the native C++ tasks in rcdl_py; only
+# the two array helpers stay Python because they have no compiled counterpart.
+from rcdl.matching import normalize_keypoints, pad_to_length  # noqa: E402
 
 __version__ = rcdl_py.__version__
 #: Whether this build runs .rknn models (built with Rockchip's rknn_api.h);
@@ -405,10 +425,33 @@ __all__ = [
     "FeatureExtractor",
     "FeatureSet",
     "XfeatConfig",
+    "SuperPointFeatureExtractor",
+    "SuperPointConfig",
     "xfeat_preprocess",
     "decode_xfeat",
+    "superpoint_preprocess",
+    "decode_superpoint",
+    "aliked_preprocess",
     "match_features",
     "extract_features",
+    "extract_superpoint_features",
+    "extract_aliked_features",
+    "Matcher",
+    "MatcherConfig",
+    "normalize_keypoints",
+    "pad_to_length",
+    "sigmoid_log_double_softmax",
+    "filter_matches",
+    "log_sinkhorn",
+    "match_lightglue",
+    "match_superglue",
+    "LightGlueMatcher",
+    "SuperGlueMatcher",
+    "AlikedConfig",
+    "preprocess_aliked",
+    "decode_aliked",
+    "AlikedFeatureExtractor",
+    "aliked_extractor",
     # tasks: whole-body pose
     "BodyPart",
     "CropRect",
@@ -768,6 +811,46 @@ class Engine:
         than running if it was not.
         """
         return FeatureExtractor(self._e, **kwargs)
+
+    def superpoint_extractor(self, **kwargs) -> SuperPointFeatureExtractor:
+        """A SuperPointFeatureExtractor driving this Engine (SuperPoint CNN backbone).
+
+        Keyword arguments: ``config`` (a :class:`SuperPointConfig`), ``output_base``.
+        The Engine must have been opened with ``float_inputs=[0]`` for an int8
+        build (an fp16 ``--input-type f32`` build already presents float32), and
+        the model must expose two outputs: raw logits [1,65,H/8,W/8] and raw
+        descriptors [1,256,H/8,W/8]. Softmax/NMS/top-k/sampling stay on the CPU.
+        """
+        return SuperPointFeatureExtractor(self._e, **kwargs)
+
+    def aliked_extractor(self, **kwargs) -> "rcdl_py.AlikedFeatureExtractor":
+        """An AlikedFeatureExtractor driving this Engine (ALIKED dense-map head).
+
+        Keyword arguments: ``config`` (an :class:`AlikedConfig`), ``output_base``.
+        The Engine must have been opened with ``float_inputs=[0]``: the input is
+        a [0,1] RGB float tensor, not image bytes. The model must expose two
+        outputs: score_map [1,1,H,W] and feature_map [1,D,H,W]; local-max NMS,
+        top-k and descriptor normalization stay on the CPU.
+        """
+        return rcdl_py.AlikedFeatureExtractor(self._e, **kwargs)
+
+    def lightglue_matcher(self, **kwargs) -> "rcdl_py.LightGlueMatcher":
+        """A native LightGlueMatcher driving this Engine (6-input fixed-shape protocol).
+
+        Covers LightGlue / MINIMA-LightGlue / LoMa (sim [1,N,N] + z0/z1 [1,N,1]).
+        Keyword arguments: ``config`` (a :class:`MatcherConfig`), ``output_base``.
+        The returned matcher's ``.match(a, aw, ah, b, bw, bh)`` takes two
+        FeatureSets plus each side's source image width/height.
+        """
+        return rcdl_py.LightGlueMatcher(self._e, **kwargs)
+
+    def superglue_matcher(self, **kwargs) -> "rcdl_py.SuperGlueMatcher":
+        """A native SuperGlueMatcher driving this Engine (6-input fixed-shape protocol).
+
+        The model exposes one output cost [1,N,N] (log-sinkhorn on the CPU).
+        Keyword arguments: ``config`` (a :class:`MatcherConfig`), ``output_base``.
+        """
+        return rcdl_py.SuperGlueMatcher(self._e, **kwargs)
 
     def wholebody_estimator(self, **kwargs) -> WholeBodyEstimator:
         """A WholeBodyEstimator driving this Engine (133 keypoints, top-down).
@@ -1152,6 +1235,89 @@ def extract_features(extractor: FeatureExtractor, img) -> FeatureSet:
     if a.ndim != 3 or a.shape[2] != 3 or a.dtype != np.uint8:
         raise ValueError("extract_features: expected an HxWx3 uint8 image")
     return extractor.extract(a)
+
+
+def extract_superpoint_features(extractor: SuperPointFeatureExtractor, img) -> FeatureSet:
+    """Sparse SuperPoint features from a numpy BGR image (HxWx3 uint8).
+
+    The input is BGR uint8; the task computes Rec.601 luma (R*0.299 + G*0.587 +
+    B*0.114), resizes to the model's fixed input size and returns keypoints in
+    the ORIGINAL image pixels (reference half-pixel convention).
+    """
+    a = np.ascontiguousarray(img)
+    if a.ndim != 3 or a.shape[2] != 3 or a.dtype != np.uint8:
+        raise ValueError("extract_superpoint_features: expected an HxWx3 uint8 image")
+    return extractor.extract(a)
+
+
+def extract_aliked_features(extractor, img) -> FeatureSet:
+    """Sparse ALIKED features from a numpy BGR image (HxWx3 uint8).
+
+    Native C++ task: BGR -> RGB float [0,1] resized to the model's square input,
+    decoded into score_map/feature_map on the CPU. Keypoints come back in the
+    ORIGINAL image pixels.
+    """
+    a = np.ascontiguousarray(img)
+    if a.ndim != 3 or a.shape[2] != 3 or a.dtype != np.uint8:
+        raise ValueError("extract_aliked_features: expected an HxWx3 uint8 image")
+    return extractor.extract(a)
+
+
+# --------------------------------------------------------------------------- #
+# Sparse-feature task helpers (native C++ tasks; numpy-friendly thin wrappers)
+# --------------------------------------------------------------------------- #
+def preprocess_aliked(bgr: np.ndarray, size: int = 640):
+    """Alias of the native :func:`aliked_preprocess` (BGR -> [1,3,size,size] float)."""
+    return aliked_preprocess(bgr, size)
+
+
+def aliked_extractor(engine, config=None) -> AlikedFeatureExtractor:
+    """Wrap an Engine opened on the ALIKED backbone into a native extractor."""
+    return AlikedFeatureExtractor(engine, config if config is not None else AlikedConfig())
+
+
+def decode_aliked(score_map, feature_map, config=None, scale=None, scale_x=None, scale_y=None):
+    """Native ALIKED dense-map decode.
+
+    Accepts either the reference's ``scale=(sx, sy)`` pair or explicit
+    ``scale_x`` / ``scale_y``; delegates to ``rcdl_py.decode_aliked``.
+    """
+    cfg = config if config is not None else AlikedConfig()
+    if scale is not None and scale_x is None and scale_y is None:
+        scale_x, scale_y = scale[0], scale[1]
+    return rcdl_py.decode_aliked(
+        score_map,
+        feature_map,
+        cfg,
+        1.0 if scale_x is None else float(scale_x),
+        1.0 if scale_y is None else float(scale_y),
+    )
+
+
+def match_lightglue(engine, desc0, kpts0, size0, desc1, kpts1, size1, config=None):
+    """One LightGlue / MINIMA-LightGlue / LoMa pair through the native matcher."""
+    matcher = LightGlueMatcher(engine, config if config is not None else MatcherConfig())
+    return matcher.match_pair(
+        np.ascontiguousarray(desc0, dtype=np.float32),
+        np.ascontiguousarray(kpts0, dtype=np.float32),
+        size0,
+        np.ascontiguousarray(desc1, dtype=np.float32),
+        np.ascontiguousarray(kpts1, dtype=np.float32),
+        size1,
+    )
+
+
+def match_superglue(engine, desc0, kpts0, size0, desc1, kpts1, size1, config=None):
+    """One SuperGlue pair through the native matcher."""
+    matcher = SuperGlueMatcher(engine, config if config is not None else MatcherConfig())
+    return matcher.match_pair(
+        np.ascontiguousarray(desc0, dtype=np.float32),
+        np.ascontiguousarray(kpts0, dtype=np.float32),
+        size0,
+        np.ascontiguousarray(desc1, dtype=np.float32),
+        np.ascontiguousarray(kpts1, dtype=np.float32),
+        size1,
+    )
 
 
 def estimate_wholebody(estimator: WholeBodyEstimator, img, box, fmt: str = "bgr888") -> np.ndarray:
@@ -2135,4 +2301,3 @@ class KokoroTts:
 
     def set_voice(self, voice: str) -> None:
         self._t.set_voice(voice)
-
